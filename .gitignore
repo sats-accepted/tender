@@ -1,0 +1,16 @@
+.*
+
+# Builds
+target/
+result
+
+# Working files
+PLAN.md
+commit-message.txt
+*-prompt.md
+*-handoff.md
+*-report.md
+
+!.cargo/
+!.envrc
+!.git*

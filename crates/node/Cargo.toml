@@ -12,3 +12,5 @@ workspace = true
 # Spec 00, Constraints: the revision LDK Server d7e7a2e pins.
 ldk-node = { git = "https://github.com/lightningdevkit/ldk-node", rev = "179b4b263762155a7ff515ddad7e757a80807fd5", default-features = false, features = ["chain-electrum", "storage-filesystem"] }
 thiserror = "2"
+tokio = { version = "1", default-features = false, features = ["macros", "rt-multi-thread", "signal"] }
+wallet-core = { path = "../core" }

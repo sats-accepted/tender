@@ -1,6 +1,7 @@
 //! Spec 00: the node shell. Builds and runs LDK Node as the LSP's client; the
 //! configuration is pure and tested, the rest only calls LDK Node.
 
+mod receive;
 mod settings;
 
 use std::path::Path;
@@ -11,6 +12,7 @@ use ldk_node::config::{AnchorChannelsConfig, Config};
 use ldk_node::entropy::{EntropyError, NodeEntropy};
 pub use ldk_node::lightning::ln::msgs::SocketAddress;
 use ldk_node::{BuildError, Builder, Node, NodeError};
+pub use receive::{ReceiveError, Received, WaitError};
 pub use settings::{DataDir, ElectrumUrl, Lsp, Settings, SettingsError};
 
 #[derive(Debug, thiserror::Error)]

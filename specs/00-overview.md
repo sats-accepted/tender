@@ -234,7 +234,7 @@ service.
 | LSP goes silent after the wallet revealed the preimage of a payment it received | The payment shows as received but the channel stops updating | At risk: the LSP can wait for the payment's expiry and claim it on chain, and the wallet cannot confirm its own commitment and claim first without coins for the child transaction (Open Questions) |
 | LSP quotes over the user's limit | The receive is refused before an invoice exists, with the limit only; the quote is not known to the wallet (Open Questions) | Nothing moved |
 | The amount is outside every quote's payment-size range | The receive is refused before an invoice exists, as a failed liquidity request; the range is not known to the wallet (Open Questions) | Nothing moved |
-| LSP withholds more than it quoted | The payment is failed back | The payer keeps it; the LSP's splice or channel, if made, holds only the LSP's funds |
+| LSP withholds more than it quoted | The payment is failed back. The wallet is not told, so a receive waiting on it keeps waiting (Open Questions) | The payer keeps it; the LSP's splice or channel, if made, holds only the LSP's funds |
 | The wallet disconnects or rejects the open before it is signed, or the splice fails before `tx_signatures` | The LSP fails the payment back at once with `temporary_channel_failure` (bLIP-52 §5 for an open, lightning/blips#65 for a splice), so the payer can retry | The payer keeps it |
 | A splice or open fails after it is signed | The incoming payment is not claimed and fails back at its expiry | The payer keeps it |
 | LSP double-spends a zero-confirmation open | The new channel and the payment received through it disappear | The LSP. This is the trust the wallet places in it, and the reason it is placed in the LSP only |
@@ -267,8 +267,9 @@ lightning/blips#65, LDK 0.3's splice depths, ldk-node#1231, bLIP-55,
 ldk-node#993, bdk_wallet#259, ldk-node#1037, Optech #392, rbitcoin, LDK
 Node's LSPS2 client, bLIP-52's fee formula, LDK Server's pin, LDK 0.3-rc3's
 splice depth, LDK Node's chain source checks and electrs, read on
-2026-11-16, and the entries on LDK Node's inbound channel type and its
-SQLite store, read on 2026-11-17.
+2026-11-16, and the entries on LDK Node's inbound channel type, its
+SQLite store and its fail-back of an overcharged payment, read on
+2026-11-17.
 
 - bLIP-52 (LSPS2), "Flow (LSP Trusts Client Model)": "The LSP recognizes the
   next hop SCID as being a JIT channel request, and opens a 0-confirmation
@@ -475,6 +476,11 @@ SQLite store, read on 2026-11-17.
   to size its anchor reserve (`src/event.rs:1560-1700`). Inference: the
   wallet accepts a `static_remotekey` or `anchors_zero_fee_htlc_tx` channel
   from the LSP, both of which carry a commitment feerate.
+- LDK Node `179b4b2` fails back an inbound payment whose withheld fee is
+  over the quote it bought before recording the payment: the check
+  (`src/event.rs:920-952`) runs ahead of the payment store's insert
+  (`src/event.rs:1079-1111`), so `fail_claimable_payment`'s update finds no
+  record, and no event is queued. The only trace is a log line.
 - LDK Node `179b4b2`'s SQLite store comes from `rusqlite` 0.31 with SQLite
   bundled (`Cargo.toml:109`), and the SQLite it bundles is under
   RUSTSEC-2026-0459, fixed in `libsqlite3-sys` 0.39 for `rusqlite` 0.41. Its
@@ -564,6 +570,9 @@ SQLite store, read on 2026-11-17.
   broadcasts it. LDK Node requires Bitcoin Core v29 for it (Evidence).
   Settled by a force-close on the harness that confirms through the LSP's
   node.
+- **Telling the user a payment was failed back.** LDK Node fails back an
+  overcharged payment without an event or a record (Evidence). Settled by an
+  LDK Node event for it, upstream or as the wallet's patch.
 - **Refusing a channel that is not zero-fee.** LDK Node accepts the LSP's
   channel whatever its type (Evidence), so a channel with a commitment
   feerate would bring back the disagreement this spec rejects. Settled by an

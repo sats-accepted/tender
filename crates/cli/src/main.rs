@@ -2,9 +2,13 @@
 //! decides nothing.
 
 use std::error::Error;
+use std::fmt::Display;
+use std::io::{self, Write};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use wallet_core::amount::{Msat, Ppm};
+use wallet_core::fee_limit::LiquidityFeeLimits;
 use wallet_node::{DataDir, ElectrumUrl, Lsp, PublicKey, Settings, SocketAddress, Wallet};
 
 #[derive(Parser)]
@@ -30,6 +34,58 @@ struct Cli {
 enum Command {
     /// Start the node and print its node ID
     Info,
+    /// Print an invoice for an amount, then wait for it to be paid
+    Receive {
+        /// The amount, in millisatoshis
+        amount_msat: u64,
+        /// The most the LSP may charge for inbound liquidity, as parts per million of the amount
+        #[arg(long, env = "WALLET_MAX_LIQUIDITY_FEE_PPM")]
+        max_liquidity_fee_ppm: u32,
+        /// The most the LSP may charge for inbound liquidity, in millisatoshis
+        #[arg(long, env = "WALLET_MAX_LIQUIDITY_FEE_MSAT")]
+        max_liquidity_fee_msat: u64,
+        #[arg(long, default_value = "")]
+        description: String,
+        #[arg(long, default_value_t = 3600)]
+        expiry_secs: u32,
+    },
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("printing {what}")]
+struct OutputError {
+    what: String,
+    #[source]
+    source: io::Error,
+}
+
+fn print(what: impl Into<String>, line: impl Display) -> Result<(), OutputError> {
+    writeln!(io::stdout(), "{line}").map_err(|source| OutputError {
+        what: what.into(),
+        source,
+    })
+}
+
+/// An error and its sources, outermost first.
+fn causes(error: &(dyn Error + 'static)) -> String {
+    std::iter::successors(Some(error), |&e| e.source())
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(": ")
+}
+
+/// Runs `f` on a started wallet and stops the wallet after it. `f`'s result stands; a failure
+/// to stop is printed beside it.
+fn with_wallet<T>(
+    settings: &Settings,
+    f: impl FnOnce(&Wallet) -> Result<T, Box<dyn Error>>,
+) -> Result<T, Box<dyn Error>> {
+    let wallet = Wallet::start(settings)?;
+    let result = f(&wallet);
+    if let Err(stop) = wallet.stop() {
+        eprintln!("warning: {}", causes(&stop));
+    }
+    result
 }
 
 fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
@@ -43,10 +99,32 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
     };
     match cli.command {
         Command::Info => {
-            let wallet = Wallet::start(&settings)?;
-            let node_id = wallet.node_id();
-            wallet.stop()?;
-            println!("{node_id}");
+            let node_id = with_wallet(&settings, |wallet| Ok(wallet.node_id()))?;
+            print("the node ID", node_id)?;
+        }
+        Command::Receive {
+            amount_msat,
+            max_liquidity_fee_ppm,
+            max_liquidity_fee_msat,
+            description,
+            expiry_secs,
+        } => {
+            let amount = Msat(amount_msat);
+            let limits = LiquidityFeeLimits {
+                max_proportional: Ppm(max_liquidity_fee_ppm),
+                max_total: Msat(max_liquidity_fee_msat),
+            };
+            let received = with_wallet(&settings, |wallet| {
+                let invoice = wallet.receive(amount, &limits, &description, expiry_secs)?;
+                print(format!("the invoice for {amount}"), &invoice)?;
+                eprintln!("waiting for the payment; Ctrl-C stops waiting");
+                Ok(wallet.wait_for_payment(&invoice)?)
+            })?;
+            let line = format!(
+                "received {}, the LSP withheld {}",
+                received.amount, received.withheld
+            );
+            print("the payment received", line)?;
         }
     }
     Ok(())
@@ -56,10 +134,7 @@ fn main() -> ExitCode {
     match run(Cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            let causes: Vec<String> = std::iter::successors(Some(&*error), |&e| e.source())
-                .map(ToString::to_string)
-                .collect();
-            eprintln!("error: {}", causes.join(": "));
+            eprintln!("error: {}", causes(&*error));
             ExitCode::FAILURE
         }
     }

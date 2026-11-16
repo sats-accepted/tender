@@ -1,5 +1,7 @@
 //! Spec 00, Fees the user sets: the limits a quote is checked against.
 
+use std::fmt;
+
 use crate::amount::{Msat, Ppm};
 
 /// The most the user pays the LSP for inbound liquidity on one receive.
@@ -31,6 +33,17 @@ impl OpeningFeeCap {
 
     pub fn limit(&self) -> Limit {
         self.limit
+    }
+}
+
+impl fmt::Display for OpeningFeeCap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let limit = match self.limit {
+            Limit::Both => "both the rate and the total limit",
+            Limit::Rate => "the rate limit applied to the amount",
+            Limit::Total => "the total limit",
+        };
+        write!(f, "{}, set by {limit}", self.fee)
     }
 }
 

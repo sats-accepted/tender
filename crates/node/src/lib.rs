@@ -1,8 +1,10 @@
 //! Spec 00: the node shell. Builds and runs LDK Node as the LSP's client; the
 //! configuration is pure and tested, the rest only calls LDK Node.
 
+mod pay;
 mod receive;
 mod settings;
+mod wait;
 
 use std::path::Path;
 
@@ -11,9 +13,12 @@ pub use ldk_node::bitcoin::secp256k1::PublicKey;
 use ldk_node::config::{AnchorChannelsConfig, Config};
 use ldk_node::entropy::{EntropyError, NodeEntropy};
 pub use ldk_node::lightning::ln::msgs::SocketAddress;
+pub use ldk_node::lightning_invoice::Bolt11Invoice;
 use ldk_node::{BuildError, Builder, Node, NodeError};
-pub use receive::{ReceiveError, Received, WaitError};
+pub use pay::{PayError, Sent};
+pub use receive::{ArrivalError, ReceiveError, Received};
 pub use settings::{DataDir, ElectrumUrl, Lsp, Settings, SettingsError};
+pub use wait::WaitError;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StartError {

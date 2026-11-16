@@ -8,8 +8,10 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use wallet_core::amount::{Msat, Ppm};
-use wallet_core::fee_limit::LiquidityFeeLimits;
-use wallet_node::{DataDir, ElectrumUrl, Lsp, PublicKey, Settings, SocketAddress, Wallet};
+use wallet_core::fee_limit::{LiquidityFeeLimits, MaxRoutingFee};
+use wallet_node::{
+    Bolt11Invoice, DataDir, ElectrumUrl, Lsp, PublicKey, Settings, SocketAddress, Wallet,
+};
 
 #[derive(Parser)]
 #[command(about = "A self-custodial Lightning wallet, a client of one LSP")]
@@ -34,6 +36,13 @@ struct Cli {
 enum Command {
     /// Start the node and print its node ID
     Info,
+    /// Pay a BOLT11 invoice, then wait for the payment to settle
+    Pay {
+        invoice: Bolt11Invoice,
+        /// The most to pay in routing fees, in millisatoshis
+        #[arg(long, env = "WALLET_MAX_ROUTING_FEE_MSAT")]
+        max_routing_fee_msat: u64,
+    },
     /// Print an invoice for an amount, then wait for it to be paid
     Receive {
         /// The amount, in millisatoshis
@@ -101,6 +110,20 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
         Command::Info => {
             let node_id = with_wallet(&settings, |wallet| Ok(wallet.node_id()))?;
             print("the node ID", node_id)?;
+        }
+        Command::Pay {
+            invoice,
+            max_routing_fee_msat,
+        } => {
+            let max_fee = MaxRoutingFee(Msat(max_routing_fee_msat));
+            let sent = with_wallet(&settings, |wallet| Ok(wallet.pay(&invoice, max_fee)?))?;
+            let fee = sent
+                .fee
+                .map_or_else(|| "unknown".to_string(), |fee| fee.to_string());
+            print(
+                "the payment sent",
+                format!("paid {}, routing fee {fee}", sent.amount),
+            )?;
         }
         Command::Receive {
             amount_msat,

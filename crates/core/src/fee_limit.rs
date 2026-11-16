@@ -11,6 +11,16 @@ pub struct LiquidityFeeLimits {
     pub max_total: Msat,
 }
 
+/// The most the user pays in routing fees on one send.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MaxRoutingFee(pub Msat);
+
+impl fmt::Display for MaxRoutingFee {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} of routing fees", self.0)
+    }
+}
+
 /// Which of the user's limits sets an opening-fee cap.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Limit {

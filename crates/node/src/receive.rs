@@ -12,6 +12,7 @@ use wallet_core::amount::Msat;
 use wallet_core::fee_limit::{LiquidityFeeLimits, OpeningFeeCap};
 
 use crate::Wallet;
+use crate::wait::WaitError;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ReceiveError {
@@ -39,29 +40,17 @@ pub enum ReceiveError {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub enum WaitError {
-    #[error("handling the node's events while waiting for payment {payment_hash}")]
-    EventHandled {
-        payment_hash: PaymentHash,
-        #[source]
-        source: NodeError,
-    },
-    #[error("stopped waiting for payment {payment_hash} on an interrupt")]
-    Interrupted { payment_hash: PaymentHash },
+pub enum ArrivalError {
     #[error("reading payment {payment_id} after it was received")]
     Payment {
         payment_id: PaymentId,
         #[source]
         source: NodeError,
     },
-    #[error("starting a runtime to wait for payment {payment_hash}")]
-    Runtime {
-        payment_hash: PaymentHash,
-        #[source]
-        source: std::io::Error,
-    },
     #[error("payment {payment_id} was received but the node has no record of it")]
     Unrecorded { payment_id: PaymentId },
+    #[error(transparent)]
+    Wait(#[from] WaitError),
 }
 
 /// A payment the wallet claimed.
@@ -144,56 +133,20 @@ impl Wallet {
     /// # Errors
     ///
     /// An interrupt, or the node fails to hand over its events or the payment's record.
-    pub fn wait_for_payment(&self, invoice: &Bolt11Invoice) -> Result<Received, WaitError> {
+    pub fn wait_for_payment(&self, invoice: &Bolt11Invoice) -> Result<Received, ArrivalError> {
         let payment_hash = invoice.payment_hash();
-        // LDK Node's `event_handled` blocks in place, which needs the multi-threaded runtime.
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .map_err(|source| WaitError::Runtime {
-                payment_hash,
-                source,
-            })?;
-        runtime.block_on(async {
-            tokio::select! {
-                arrival = self.arrival(payment_hash) => arrival,
-                // Without a handler an interrupt kills the process, so a failed one only waits on.
-                () = async {
-                    if tokio::signal::ctrl_c().await.is_err() {
-                        std::future::pending::<()>().await;
-                    }
-                } => Err(WaitError::Interrupted { payment_hash }),
-            }
+        self.wait(payment_hash, |event| {
+            received(event, payment_hash).map(|(payment_id, amount)| {
+                self.node
+                    .payment(&payment_id)
+                    .map_err(|source| ArrivalError::Payment { payment_id, source })?
+                    .ok_or(ArrivalError::Unrecorded { payment_id })
+                    .map(|payment| Received {
+                        amount,
+                        withheld: withheld(&payment),
+                    })
+            })
         })
-    }
-
-    async fn arrival(&self, payment_hash: PaymentHash) -> Result<Received, WaitError> {
-        loop {
-            let event = self.node.next_event_async().await;
-            // The record is read before the event is handled, so a failed read leaves it queued.
-            let arrived = received(&event, payment_hash)
-                .map(|(payment_id, amount)| {
-                    self.node
-                        .payment(&payment_id)
-                        .map_err(|source| WaitError::Payment { payment_id, source })?
-                        .ok_or(WaitError::Unrecorded { payment_id })
-                        .map(|payment| Received {
-                            amount,
-                            withheld: withheld(&payment),
-                        })
-                })
-                .transpose()?;
-            self.node
-                .event_handled()
-                .map_err(|source| WaitError::EventHandled {
-                    payment_hash,
-                    source,
-                })?;
-            if let Some(received) = arrived {
-                return Ok(received);
-            }
-        }
     }
 }
 

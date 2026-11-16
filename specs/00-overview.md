@@ -246,7 +246,10 @@ service.
 
 - Lightning from LDK Node, pinned to a revision of its main branch on both the
   wallet and the LSP, on LDK 0.3: zero-fee commitments, splice records and
-  the per-contribution splice depths are in no release of LDK Node. Both pin
+  the per-contribution splice depths are in no release of LDK Node. The
+  per-contribution depths need LDK 0.3-rc4 or later; until both ends pin
+  such a revision, the splice depth rule under "Zero confirmations" cannot
+  hold (Open Questions). Both pin
   the same revision, and LDK Server is built against it: splicing moved
   feature bits between LDK 0.2 and 0.3 (Optech Newsletter #392), and two
   ends on different revisions can fail to splice. Every pre-release
@@ -262,7 +265,8 @@ channel types, the zero-fee commitment proposal for mobile wallets, LDK's
 anchor types, its feerate checks, LDK Node's zero-fee commitment option,
 lightning/blips#65, LDK 0.3's splice depths, ldk-node#1231, bLIP-55,
 ldk-node#993, bdk_wallet#259, ldk-node#1037, Optech #392, rbitcoin, LDK
-Node's LSPS2 client and bLIP-52's fee formula, read on 2026-11-16.
+Node's LSPS2 client, bLIP-52's fee formula, LDK Server's pin, LDK 0.3-rc3's
+splice depth and LDK Node's bitcoind version check, read on 2026-11-16.
 
 - bLIP-52 (LSPS2), "Flow (LSP Trusts Client Model)": "The LSP recognizes the
   next hop SCID as being a JIT channel request, and opens a 0-confirmation
@@ -424,6 +428,30 @@ Node's LSPS2 client and bLIP-52's fee formula, read on 2026-11-16.
   "We shouldn't open a new channel with a client if we already have one".
   Inference: in LDK a forward that needs the spliced capacity waits for the
   splice to lock, which is why both ends lock at zero confirmations.
+- LDK Server `d7e7a2e` (2026-11-12) pins LDK Node `179b4b2`
+  (`ldk-server/Cargo.toml:16`), which pins `lightning` 0.3.0-rc3 at
+  `d7a9806`, tag `v0.3-rc3` (LDK Node's `Cargo.toml:89`; LDK Server's
+  `Cargo.lock` agrees). LDK Node main `c9ead4e` is on the
+  same `lightning` revision. LDK Server sets `enable_zero_fee_commitments`
+  from its config (`ldk-server/src/main.rs:160-161`), and builds its LSPS2
+  service only with the `experimental-lsps2-support` feature
+  (`ldk-server/Cargo.toml:40`, `main.rs:261-264`).
+- LDK 0.3-rc3 has no per-contribution splice depths: they arrive in
+  `f34955afe` (2026-11-10), first tagged `v0.3-rc4`. At rc3 a splice locks at
+  the channel's `minimum_depth` (`lightning/src/ln/channel.rs:5101-5103`),
+  overridden only for a coinbase funding outside zero-conf
+  (`channel.rs:12540-12546`). The opener takes the acceptor's
+  `minimum_depth` as is when `trust_own_funding_0conf` is set
+  (`channel.rs:5329-5333`), which defaults to true
+  (`lightning/src/util/config.rs:406`) and which LDK Node `179b4b2` does not
+  change. Inference: on a channel the wallet accepted at zero confirmations,
+  both ends lock every splice at 0, the wallet's own coins included.
+- LDK Node `179b4b2` refuses zero-fee commitments on a bitcoind chain source
+  older than v29: "v26 first shipped the `submitpackage` RPC, but we need v29
+  to relay ephemeral dust" (`src/chain/bitcoind.rs:173-177`). Bitcoin Core's
+  own release notes are not yet checked. nixos-26.05's `bitcoind` is 31.1
+  (`nix eval nixpkgs#bitcoind.version` at this repo's `flake.lock`), which
+  the harness runs.
 - LDK 0.3 (branch `0.3`, `19d8185`, 2026-11-16) splits the splice depth by
   contribution. `ChannelConfig::inbound_splice_min_depth` is for "a splice
   which we do not contribute any inputs or outputs to" and
@@ -486,11 +514,12 @@ Node's LSPS2 client and bLIP-52's fee formula, read on 2026-11-16.
   how far to raise the limit or change the amount.
   Settled by an LDK Node client API that returns the `opening_fee_params`
   menu and buys a chosen quote, upstream or as the wallet's patch.
-- **Splice depths through LDK Node.** LDK Node's open PR bumping to LDK 0.3
-  fills its splice depth fields with their defaults, 6 and 6 (ldk-node#1231),
-  so the LSP would wait
-  six blocks on its own splices. Settled by whether LDK Node and LDK Server
-  expose the fields, or by a patch that does.
+- **Splice depths through LDK Node.** The revision both ends pin is on LDK
+  0.3-rc3, which has no splice depth fields (Evidence). LDK Node's open PR
+  bumping to rc4 fills them with their defaults, 6 and 6 (ldk-node#1231), so
+  the LSP would wait six blocks on its own splices. Settled by a revision of
+  LDK Node and LDK Server that exposes the fields, or by a patch that does,
+  before the first splice.
 - **Splices that cannot be RBFed.** With either splice depth at 0, LDK refuses
   to RBF a splice. A splice broadcast at too low a feerate can then only be
   bumped by CPFP on its change. Settled by the force-close and fee specs.
@@ -504,13 +533,15 @@ Node's LSPS2 client and bLIP-52's fee formula, read on 2026-11-16.
   extra signatures.
 - **Relay of zero-fee commitments.** A feerate-0 TRUC commitment and its
   pay-to-anchor child must relay as a package through the LSP's node, which
-  broadcasts it. Which Bitcoin Core version that needs is unchecked.
+  broadcasts it. LDK Node requires Bitcoin Core v29 for it (Evidence).
+  Settled by a force-close on the harness that confirms through the LSP's
+  node.
 - **The channel reserve.** Phoenix-like UX wants no reserve held against the
   user. Settled by what the LSP requires and what LDK Node main allows on a
   zero-fee commitment channel.
-- **The main revision.** The Evidence on LDK Node reads 0.7.1. Every claim it
-  makes is re-read at the revision both ends pin, coin selection and splice
-  depth first.
+- **The main revision.** Both ends pin LDK Node `179b4b2` (Evidence). Most of
+  the Evidence on LDK Node reads 0.7.1; every claim it makes is re-read at
+  `179b4b2`, coin selection first.
 - **On-chain receive at zero confirmations.** A splice-in of the wallet's own
   coins waits for the LSP's depth. Phoenix avoids this with swap-in-potentiam
   addresses that the user cannot spend alone before a timeout. Settled by a

@@ -43,6 +43,27 @@ test-one name:
 fix:
     cargo clippy --workspace --all-targets --fix --allow-dirty --allow-staged
 
+# Start bitcoind, the LSP and a payer on regtest under .regtest/, reusing their state
+regtest-up:
+    scripts/regtest up
+
+# Stop the regtest network, keeping its state
+regtest-down:
+    scripts/regtest down
+
+# Mine blocks on regtest
+regtest-mine blocks="1":
+    scripts/regtest mine {{quote(blocks)}}
+
+# Send a regtest node (lsp or payer) on-chain sats and confirm them
+regtest-fund node sats:
+    scripts/regtest fund {{quote(node)}} {{quote(sats)}}
+
+# Run ldk-server-cli against a regtest node (lsp or payer)
+[positional-arguments]
+regtest-cli node *args:
+    scripts/regtest cli "$@"
+
 # Format code
 fmt:
     cargo fmt

@@ -266,7 +266,8 @@ anchor types, its feerate checks, LDK Node's zero-fee commitment option,
 lightning/blips#65, LDK 0.3's splice depths, ldk-node#1231, bLIP-55,
 ldk-node#993, bdk_wallet#259, ldk-node#1037, Optech #392, rbitcoin, LDK
 Node's LSPS2 client, bLIP-52's fee formula, LDK Server's pin, LDK 0.3-rc3's
-splice depth and LDK Node's bitcoind version check, read on 2026-11-16.
+splice depth, LDK Node's chain source checks and electrs, read on
+2026-11-16.
 
 - bLIP-52 (LSPS2), "Flow (LSP Trusts Client Model)": "The LSP recognizes the
   next hop SCID as being a JIT channel request, and opens a 0-confirmation
@@ -452,6 +453,14 @@ splice depth and LDK Node's bitcoind version check, read on 2026-11-16.
   own release notes are not yet checked. nixos-26.05's `bitcoind` is 31.1
   (`nix eval nixpkgs#bitcoind.version` at this repo's `flake.lock`), which
   the harness runs.
+- With zero-fee commitments on, LDK Node `179b4b2` refuses an Electrum chain
+  source whose server rejects `transaction_broadcast_package`; the check
+  "could still accept an Electrum server running against Bitcoin Core v26
+  through v28" (`src/chain/electrum.rs:323-350`). electrs 0.11.0, the
+  nixos-26.05 package, serves `blockchain.transaction.broadcast_package`
+  (`src/electrum.rs:389, 669`) by passing it to bitcoind's `submitpackage`.
+  Inference: LDK Node accepts electrs if bitcoind answers its dummy package
+  without an RPC error.
 - LDK 0.3 (branch `0.3`, `19d8185`, 2026-11-16) splits the splice depth by
   contribution. `ChannelConfig::inbound_splice_min_depth` is for "a splice
   which we do not contribute any inputs or outputs to" and

@@ -43,7 +43,7 @@ test-one name:
 fix:
     cargo clippy --workspace --all-targets --fix --allow-dirty --allow-staged
 
-# Start bitcoind, the LSP and a payer on regtest under .regtest/, reusing their state
+# Start bitcoind, electrs, the LSP and a payer on regtest under .regtest/, reusing their state
 regtest-up:
     scripts/regtest up
 

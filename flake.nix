@@ -73,6 +73,7 @@
             cargo-deny
             # The regtest harness, scripts/regtest
             bitcoind
+            electrs
             jq
             ldkServer
             # Nix tooling

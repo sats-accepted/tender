@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# The regtest harness: bitcoind, the LSP and a payer, as local processes under .regtest/.
+# The regtest harness: bitcoind, electrs, the LSP and a payer, as local processes under .regtest/.
 # Ports are fixed, so one harness runs per machine.
 set -euo pipefail
 
 root="$(git rev-parse --show-toplevel)/.regtest"
 rpc_port=18543
 p2p_port=18544
+electrum_port=18545
 rpc=(bitcoin-cli -regtest -datadir="$root/bitcoind" -rpcport="$rpc_port" -rpcuser=harness -rpcpassword=harness)
 
 # Lightning and gRPC ports, by node
@@ -86,17 +87,22 @@ wait_exit() {
     exit 1
 }
 
-stop_node() {
+# Stops the process named $2 whose pid is in .regtest/$1/pid.
+stop_pid() {
     local pid_file="$root/$1/pid"
     [ -f "$pid_file" ] || return 0
     local pid
     pid="$(cat "$pid_file")"
-    # A pid left by a crash or reboot may now be another process: only signal our ldk-server.
-    if [ "$(ps -o comm= -p "$pid" 2> /dev/null)" = ldk-server ]; then
+    # A pid left by a crash or reboot may now be another process: only signal ours.
+    if [ "$(ps -o comm= -p "$pid" 2> /dev/null)" = "$2" ]; then
         kill "$pid"
         wait_exit "$pid"
     fi
     rm "$pid_file"
+}
+
+stop_node() {
+    stop_pid "$1" ldk-server
 }
 
 start_node() {
@@ -116,6 +122,41 @@ start_node() {
     exit 1
 }
 
+# electrs answers with bitcoind's tip once its index has caught up.
+electrum_synced() {
+    local tip height
+    tip="$("${rpc[@]}" getblockcount)"
+    height="$(
+        exec 2> /dev/null
+        exec 3<> "/dev/tcp/127.0.0.1/$electrum_port" || exit 1
+        echo '{"jsonrpc":"2.0","id":0,"method":"blockchain.headers.subscribe","params":[]}' >&3
+        read -r -t 2 line <&3 && jq -r .result.height <<< "$line"
+    )" || return 1
+    [ "$height" = "$tip" ]
+}
+
+# electrs serves the wallet's chain source; it takes RPC credentials only from a file.
+start_electrs() {
+    if electrum_synced; then return; fi
+    stop_pid electrs electrs
+    mkdir -p "$root/electrs"
+    echo 'auth = "harness:harness"' > "$root/electrs/config.toml"
+    electrs --skip-default-conf-files --conf "$root/electrs/config.toml" --network regtest \
+        --db-dir "$root/electrs" --daemon-rpc-addr "127.0.0.1:$rpc_port" \
+        --daemon-p2p-addr "127.0.0.1:$p2p_port" --electrum-rpc-addr "127.0.0.1:$electrum_port" \
+        > "$root/electrs/electrs.log" 2>&1 &
+    local pid=$!
+    echo "$pid" > "$root/electrs/pid"
+    for _ in $(seq 60); do
+        if electrum_synced; then return; fi
+        kill -0 "$pid" 2> /dev/null || break
+        sleep 0.5
+    done
+    stop_pid electrs electrs
+    echo "electrs did not start; see $root/electrs/electrs.log" >&2
+    exit 1
+}
+
 mine() {
     "${rpc[@]}" -rpcwallet=harness generatetoaddress "$1" "$("${rpc[@]}" -rpcwallet=harness getnewaddress)" > /dev/null
 }
@@ -123,13 +164,17 @@ mine() {
 up() {
     mkdir -p "$root/bitcoind"
     if ! "${rpc[@]}" getblockchaininfo > /dev/null 2>&1; then
-        bitcoind -regtest -daemon -datadir="$root/bitcoind" -rpcport="$rpc_port" -port="$p2p_port" \
-            -rpcuser=harness -rpcpassword=harness -fallbackfee=0.0001 -listen=0 > /dev/null
+        bitcoind -regtest -daemon -datadir="$root/bitcoind" -rpcport="$rpc_port" \
+            -bind="127.0.0.1:$p2p_port" -natpmp=0 -listenonion=0 -discover=0 \
+            -rpcuser=harness -rpcpassword=harness -fallbackfee=0.0001 > /dev/null
     fi
     "${rpc[@]}" -rpcwait getblockchaininfo > /dev/null
     "${rpc[@]}" loadwallet harness > /dev/null 2>&1 || "${rpc[@]}" createwallet harness > /dev/null 2>&1 || true
     # Coinbase outputs mature after 100 blocks.
     if [ "$("${rpc[@]}" getblockcount)" -lt 101 ]; then mine 101; fi
+    # A tip older than a day puts a restarted bitcoind in IBD, which electrs waits out.
+    if [ "$("${rpc[@]}" getblockchaininfo | jq .initialblockdownload)" = true ]; then mine 1; fi
+    start_electrs
 
     write_config lsp
     start_node lsp
@@ -138,10 +183,12 @@ up() {
     write_config payer "$lsp_id"
     start_node payer
     echo "lsp $lsp_id 127.0.0.1:${ln_port[lsp]}"
+    echo "electrum tcp://127.0.0.1:$electrum_port"
 }
 
 down() {
     for name in "${nodes[@]}"; do stop_node "$name"; done
+    stop_pid electrs electrs
     local pid_file="$root/bitcoind/regtest/bitcoind.pid"
     [ -f "$pid_file" ] || return 0
     local pid

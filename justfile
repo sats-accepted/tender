@@ -5,6 +5,18 @@ default:
 check:
     nix flake check
     @just check-nix
+    @just rust-check
+    @just audit
+
+# Fast inner loop on the working tree: the Rust part of `just check`, without the audit
+rust-check:
+    cargo fmt --check
+    @just lint
+    @just test
+
+# Supply-chain audit: advisories, yanked crates, sources, licenses (policy in deny.toml)
+audit:
+    cargo deny check
 
 # Check Nix code formatting and lint
 check-nix:
@@ -15,8 +27,25 @@ check-nix:
     for f in "${files[@]}"; do statix check "$f"; done
     deadnix --fail "${files[@]}"
 
+# Lint with clippy, both real and test builds
+lint:
+    cargo clippy --workspace --all-targets -- --deny warnings
+
+# Run tests
+test:
+    cargo test --workspace
+
+# Run tests matching a name (e.g. just test-one fee_limit)
+test-one name:
+    cargo test --workspace {{quote(name)}}
+
+# Auto-fix lint issues
+fix:
+    cargo clippy --workspace --all-targets --fix --allow-dirty --allow-staged
+
 # Format code
 fmt:
+    cargo fmt
     @just fmt-nix
 
 # Format Nix code

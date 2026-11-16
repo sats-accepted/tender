@@ -1,0 +1,5 @@
+//! Spec 00: the wallet's pure core. No I/O, no clock, no randomness and no
+//! network; the shell passes their results in as values.
+
+pub mod amount;
+pub mod fee_limit;

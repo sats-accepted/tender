@@ -38,6 +38,8 @@
           ++ (with pkgs; [
             just
             rust-analyzer
+            # Supply chain: advisories, sources, bans, licenses
+            cargo-deny
             # Nix tooling
             nixfmt
             statix

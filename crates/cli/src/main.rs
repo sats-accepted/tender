@@ -34,6 +34,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Print what the wallet can spend, and what is on its way beside it
+    Balance,
     /// Start the node and print its node ID
     Info,
     /// Pay a BOLT11 invoice, then wait for the payment to settle
@@ -107,6 +109,22 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
         },
     };
     match cli.command {
+        Command::Balance => {
+            let report = with_wallet(&settings, |wallet| Ok(wallet.balance()?))?;
+            let balance = report.balance;
+            print(
+                "the balance",
+                format!(
+                    "{} spendable, {} pending",
+                    balance.spendable, balance.pending
+                ),
+            )?;
+            if report.uncounted {
+                eprintln!(
+                    "warning: funds from a closed channel or on chain are not in this balance"
+                );
+            }
+        }
         Command::Info => {
             let node_id = with_wallet(&settings, |wallet| Ok(wallet.node_id()))?;
             print("the node ID", node_id)?;

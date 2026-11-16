@@ -130,7 +130,8 @@ see channels.
 ### One balance
 
 - The balance the user sees is what the wallet can spend: its side of the
-  channel. On-chain funds the wallet receives are spliced into the channel,
+  channel, less the reserve the LSP holds against it and any payment on its
+  way out. On-chain funds the wallet receives are spliced into the channel,
   and on-chain sends are spliced out of it. The wallet does not show the user
   a separate on-chain balance.
 - An amount that is on its way but not yet spendable (a splice-in waiting for

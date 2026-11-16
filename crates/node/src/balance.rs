@@ -1,0 +1,213 @@
+//! Spec 00, One balance: the open channels' funds, read into the core's balance.
+
+use std::collections::HashSet;
+
+use ldk_node::lightning::ln::channel_state::ChannelShutdownState;
+use ldk_node::lightning::ln::types::ChannelId;
+use ldk_node::{BalanceDetails, ChannelDetails, LightningBalance, NodeError};
+use wallet_core::amount::{Msat, Sat};
+use wallet_core::balance::Balance;
+
+use crate::Wallet;
+
+#[derive(Debug, thiserror::Error)]
+#[error("syncing the node with the chain before reading its balance")]
+pub struct BalanceError(#[source] NodeError);
+
+/// The balance, and whether funds exist that it leaves out.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BalanceReport {
+    pub balance: Balance,
+    /// Funds of a closing or closed channel, or on chain, which the balance does not count
+    /// until splicing can bring them back into the channel.
+    pub uncounted: bool,
+}
+
+/// What the balance needs of a listed channel.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Listed {
+    id: ChannelId,
+    outbound: Msat,
+    closing: bool,
+}
+
+impl From<&ChannelDetails> for Listed {
+    fn from(channel: &ChannelDetails) -> Self {
+        Self {
+            id: channel.channel_id,
+            outbound: Msat(channel.outbound_capacity_msat),
+            closing: channel
+                .channel_shutdown_state
+                .is_some_and(|state| state != ChannelShutdownState::NotShuttingDown),
+        }
+    }
+}
+
+fn channel_id(balance: &LightningBalance) -> ChannelId {
+    match balance {
+        LightningBalance::ClaimableAwaitingConfirmations { channel_id, .. }
+        | LightningBalance::ClaimableOnChannelClose { channel_id, .. }
+        | LightningBalance::ContentiousClaimable { channel_id, .. }
+        | LightningBalance::CounterpartyRevokedOutputClaimable { channel_id, .. }
+        | LightningBalance::MaybePreimageClaimableHTLC { channel_id, .. }
+        | LightningBalance::MaybeTimeoutClaimableHTLC { channel_id, .. } => *channel_id,
+    }
+}
+
+/// What of an open channel's claimable balance is inbound HTLCs still waiting for their
+/// preimage: their whole satoshis, and the sub-satoshi parts and dust LDK rounds away.
+fn incoming(balance: &LightningBalance) -> Msat {
+    match balance {
+        LightningBalance::ClaimableOnChannelClose {
+            inbound_htlc_rounded_msat,
+            ..
+        } => Msat(*inbound_htlc_rounded_msat),
+        LightningBalance::MaybePreimageClaimableHTLC {
+            amount_satoshis, ..
+        } => Sat(*amount_satoshis).into(),
+        _ => Msat(0),
+    }
+}
+
+/// The balance of the open channels in `listed`, and whether `balances` holds funds outside them.
+fn report(listed: &[Listed], balances: &BalanceDetails) -> BalanceReport {
+    let (open, closing): (Vec<&Listed>, Vec<&Listed>) =
+        listed.iter().partition(|channel| !channel.closing);
+    let open_ids: HashSet<ChannelId> = open.iter().map(|channel| channel.id).collect();
+    let (on_open, elsewhere): (Vec<_>, Vec<_>) = balances
+        .lightning_balances
+        .iter()
+        .partition(|balance| open_ids.contains(&channel_id(balance)));
+    BalanceReport {
+        balance: Balance::new(
+            open.iter().map(|channel| channel.outbound),
+            on_open.into_iter().map(incoming),
+        ),
+        uncounted: !closing.is_empty()
+            || !elsewhere.is_empty()
+            || !balances.pending_balances_from_channel_closures.is_empty()
+            || balances.total_onchain_balance_sats > 0,
+    }
+}
+
+impl Wallet {
+    /// # Errors
+    ///
+    /// The node fails to sync with the chain, without which a close made while it was
+    /// offline would go unseen.
+    pub fn balance(&self) -> Result<BalanceReport, BalanceError> {
+        self.node.sync_wallets().map_err(BalanceError)?;
+        // Channels first: a payment settling between the reads is missed, never counted twice.
+        let listed: Vec<Listed> = self.node.list_channels().iter().map(Listed::from).collect();
+        Ok(report(&listed, &self.node.list_balances()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ldk_node::bitcoin::secp256k1::PublicKey;
+    use ldk_node::lightning_types::payment::PaymentHash;
+
+    use super::*;
+
+    fn lsp() -> PublicKey {
+        "02eec7245d6b7d2ccb30380bfbe2a3648cd7a942653f5aa340edcea1f283686619"
+            .parse()
+            .unwrap()
+    }
+
+    fn htlc_awaiting_preimage(channel: u8, amount_satoshis: u64) -> LightningBalance {
+        LightningBalance::MaybePreimageClaimableHTLC {
+            channel_id: ChannelId([channel; 32]),
+            counterparty_node_id: lsp(),
+            amount_satoshis,
+            expiry_height: 200,
+            payment_hash: PaymentHash([2; 32]),
+        }
+    }
+
+    fn balances(lightning_balances: Vec<LightningBalance>) -> BalanceDetails {
+        BalanceDetails {
+            total_onchain_balance_sats: 0,
+            spendable_onchain_balance_sats: 0,
+            total_anchor_channels_reserve_sats: 0,
+            total_lightning_balance_sats: 0,
+            lightning_balances,
+            pending_balances_from_channel_closures: Vec::new(),
+        }
+    }
+
+    fn open(channel: u8, outbound: u64) -> Listed {
+        Listed {
+            id: ChannelId([channel; 32]),
+            outbound: Msat(outbound),
+            closing: false,
+        }
+    }
+
+    #[test]
+    fn open_channels_are_spendable_and_their_incoming_htlcs_pending() {
+        let report = report(
+            &[open(1, 48_000_000)],
+            &balances(vec![htlc_awaiting_preimage(1, 5)]),
+        );
+        let balance = Balance::new([Msat(48_000_000)], [Msat(5_000)]);
+        assert_eq!(
+            report,
+            BalanceReport {
+                balance,
+                uncounted: false
+            }
+        );
+    }
+
+    #[test]
+    fn an_outbound_htlc_is_not_pending() {
+        let htlc = LightningBalance::MaybeTimeoutClaimableHTLC {
+            channel_id: ChannelId([1; 32]),
+            counterparty_node_id: lsp(),
+            amount_satoshis: 5,
+            claimable_height: 200,
+            payment_hash: PaymentHash([2; 32]),
+            outbound_payment: true,
+        };
+        assert_eq!(incoming(&htlc), Msat(0));
+    }
+
+    #[test]
+    fn a_closing_channel_is_left_out_and_flagged() {
+        let closing = Listed {
+            closing: true,
+            ..open(1, 48_000_000)
+        };
+        let report = report(&[closing], &balances(Vec::new()));
+        assert_eq!(
+            report,
+            BalanceReport {
+                balance: Balance::new([], []),
+                uncounted: true
+            }
+        );
+    }
+
+    #[test]
+    fn funds_of_a_channel_no_longer_listed_are_flagged() {
+        let report = report(&[], &balances(vec![htlc_awaiting_preimage(9, 5)]));
+        assert_eq!(
+            report,
+            BalanceReport {
+                balance: Balance::new([], []),
+                uncounted: true
+            }
+        );
+    }
+
+    #[test]
+    fn funds_on_chain_are_flagged() {
+        let on_chain = BalanceDetails {
+            total_onchain_balance_sats: 1,
+            ..balances(Vec::new())
+        };
+        assert!(report(&[], &on_chain).uncounted);
+    }
+}

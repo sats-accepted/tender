@@ -2,4 +2,5 @@
 //! network; the shell passes their results in as values.
 
 pub mod amount;
+pub mod balance;
 pub mod fee_limit;

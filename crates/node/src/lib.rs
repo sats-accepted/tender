@@ -1,6 +1,7 @@
 //! Spec 00: the node shell. Builds and runs LDK Node as the LSP's client; the
 //! configuration is pure and tested, the rest only calls LDK Node.
 
+mod balance;
 mod pay;
 mod receive;
 mod settings;
@@ -8,6 +9,7 @@ mod wait;
 
 use std::path::Path;
 
+pub use balance::{BalanceError, BalanceReport};
 use ldk_node::bitcoin::Network;
 pub use ldk_node::bitcoin::secp256k1::PublicKey;
 use ldk_node::config::{AnchorChannelsConfig, Config};

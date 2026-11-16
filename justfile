@@ -64,6 +64,10 @@ regtest-fund node sats:
 regtest-cli node *args:
     scripts/regtest cli "$@"
 
+# Milestone 1 end to end on a fresh harness under .e2e/: receive over a JIT channel, then pay
+e2e:
+    scripts/e2e
+
 # Run the wallet CLI against the regtest harness
 [positional-arguments]
 wallet *args:

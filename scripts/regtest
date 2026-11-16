@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# The regtest harness: bitcoind, electrs, the LSP and a payer, as local processes under .regtest/.
+# The regtest harness: bitcoind, electrs, the LSP and a payer, as local processes under
+# $REGTEST_ROOT, by default .regtest/.
 # Ports are fixed, so one harness runs per machine.
 set -euo pipefail
 
-root="$(git rev-parse --show-toplevel)/.regtest"
+repo="$(git rev-parse --show-toplevel)"
+root="${REGTEST_ROOT:-$repo/.regtest}"
 rpc_port=18543
 p2p_port=18544
 electrum_port=18545
@@ -15,7 +17,7 @@ declare -A grpc_port=([lsp]=13536 [payer]=13537)
 nodes=(lsp payer)
 
 usage() {
-    echo "usage: $0 up | down | mine [blocks] | fund <node> <sats> | cli <node> <args...> | wallet <args...>" >&2
+    echo "usage: $0 up | down | mine [blocks] | fund <node> <sats> | cli <node> <args...> | bitcoin-cli <args...> | build | busy | wallet <args...>" >&2
     exit 2
 }
 
@@ -206,13 +208,27 @@ fund() {
     mine 6
 }
 
-# The wallet CLI, pointed at the harness's LSP and electrs.
+build() {
+    (cd "$repo" && cargo build -q -p wallet-cli)
+}
+
+# Whether anything answers on one of the harness's fixed ports, this harness or another.
+busy() {
+    local port
+    for port in "$rpc_port" "$p2p_port" "$electrum_port" "${ln_port[@]}" "${grpc_port[@]}"; do
+        if (exec 3<> "/dev/tcp/127.0.0.1/$port") 2> /dev/null; then return 0; fi
+    done
+    return 1
+}
+
+# The wallet CLI, pointed at the harness's LSP and electrs; it replaces this shell.
 wallet() {
     local lsp_id
     lsp_id="$(node_cli lsp get-node-info | jq -r .node_id)"
-    WALLET_DATA_DIR="$root/wallet" WALLET_ELECTRUM_URL="tcp://127.0.0.1:$electrum_port" \
+    build
+    exec env WALLET_DATA_DIR="$root/wallet" WALLET_ELECTRUM_URL="tcp://127.0.0.1:$electrum_port" \
         WALLET_LSP_ADDRESS="127.0.0.1:${ln_port[lsp]}" WALLET_LSP_NODE_ID="$lsp_id" \
-        cargo run -q -p wallet-cli -- "$@"
+        "${CARGO_TARGET_DIR:-$repo/target}/debug/wallet" "$@"
 }
 
 case "${1:-} $#" in
@@ -221,6 +237,9 @@ case "${1:-} $#" in
     "mine 1") mine 1 ;;
     "mine 2") mine "$2" ;;
     "fund 3") fund "$2" "$3" ;;
+    bitcoin-cli\ *) "${rpc[@]}" "${@:2}" ;;
+    "build 1") build ;;
+    "busy 1") busy ;;
     cli\ [2-9] | cli\ [1-9][0-9]) node_cli "$2" "${@:3}" ;;
     wallet\ *) wallet "${@:2}" ;;
     *) usage ;;

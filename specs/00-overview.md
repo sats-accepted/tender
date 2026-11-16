@@ -141,9 +141,19 @@ see channels.
 
 - Every fee the wallet can be charged has a limit the user sets: the LSP's
   liquidity fee (a maximum proportional rate and a maximum total), the
-  routing fee on a send, and the on-chain fee rate of a splice. A quote over a
-  limit is refused with an error that names the quote and the limit; the
-  wallet never pays it silently.
+  routing fee on a send, and the on-chain fee rate of a splice. A fee over its
+  limit is refused, never paid silently. The refusal names the limit, and the
+  quote wherever the wallet sees one.
+- The liquidity fee is checked against the amount received, so a receive
+  that may need inbound capacity has an amount; the wallet issues no
+  amountless LSPS2 invoice, since LDK Node's amountless path cannot enforce
+  the maximum total before the invoice exists (Evidence). The maximum
+  proportional rate is in parts per million, as bLIP-52's `proportional` is.
+  The wallet accepts a quote only if its `opening_fee` for the amount
+  (bLIP-52, "Computing The `opening_fee`") is at most the maximum total, and
+  at most the rate limit applied to the amount and rounded up as bLIP-52
+  rounds. A quote within the rate limit is still refused when its
+  `min_fee_msat` is over that rounded-up amount.
 
 ### Routing
 
@@ -222,7 +232,8 @@ service.
 |---|---|---|
 | LSP offline, no payments pending | Cannot send or receive; the balance is still shown | The wallet's. It can broadcast its commitment, but with no coins of its own it needs someone to pay for the child transaction before the commitment confirms. Nothing is at risk while it waits |
 | LSP goes silent after the wallet revealed the preimage of a payment it received | The payment shows as received but the channel stops updating | At risk: the LSP can wait for the payment's expiry and claim it on chain, and the wallet cannot confirm its own commitment and claim first without coins for the child transaction (Open Questions) |
-| LSP quotes over the user's limit | The receive is refused before an invoice exists, with the quote and the limit | Nothing moved |
+| LSP quotes over the user's limit | The receive is refused before an invoice exists, with the limit only; the quote is not known to the wallet (Open Questions) | Nothing moved |
+| The amount is outside every quote's payment-size range | The receive is refused before an invoice exists, as a failed liquidity request; the range is not known to the wallet (Open Questions) | Nothing moved |
 | LSP withholds more than it quoted | The payment is failed back | The payer keeps it; the LSP's splice or channel, if made, holds only the LSP's funds |
 | The wallet disconnects or rejects the open before it is signed, or the splice fails before `tx_signatures` | The LSP fails the payment back at once with `temporary_channel_failure` (bLIP-52 §5 for an open, lightning/blips#65 for a splice), so the payer can retry | The payer keeps it |
 | A splice or open fails after it is signed | The incoming payment is not claimed and fails back at its expiry | The payer keeps it |
@@ -250,8 +261,8 @@ Read on 2026-11-15, except the entries on coin reservation, Phoenix's
 channel types, the zero-fee commitment proposal for mobile wallets, LDK's
 anchor types, its feerate checks, LDK Node's zero-fee commitment option,
 lightning/blips#65, LDK 0.3's splice depths, ldk-node#1231, bLIP-55,
-ldk-node#993, bdk_wallet#259, ldk-node#1037, Optech #392 and rbitcoin, read
-on 2026-11-16.
+ldk-node#993, bdk_wallet#259, ldk-node#1037, Optech #392, rbitcoin, LDK
+Node's LSPS2 client and bLIP-52's fee formula, read on 2026-11-16.
 
 - bLIP-52 (LSPS2), "Flow (LSP Trusts Client Model)": "The LSP recognizes the
   next hop SCID as being a JIT channel request, and opens a 0-confirmation
@@ -305,6 +316,33 @@ on 2026-11-16.
   payment whose `counterparty_skimmed_fee_msat` exceeds the fee limit
   (`src/event.rs:704-712`). Inference: neither check depends on whether the
   capacity came from an open or a splice.
+- LDK Node `179b4b2` (2026-10-07, the revision LDK Server `d7e7a2e` pins)
+  does not show its caller the LSPS2 quote. `receive_via_jit_channel` takes
+  the amount and one `max_total_lsp_fee_limit_msat`
+  (`src/payment/bolt11.rs:636-639`). Inside it LDK Node fetches the menu,
+  skips quotes whose payment-size range excludes the amount or whose
+  `opening_fee` overflows, and picks the cheapest. It refuses with
+  `Error::LiquidityFeeTooHigh`, a variant with no fields, if that fee exceeds
+  the limit, and with `Error::LiquidityRequestFailed` if no quote is left;
+  the quote and the range reach only a log line
+  (`src/liquidity/client/lsps2.rs:59-104`). The public `Liquidity` handle
+  exposes LSPS1 alone (`src/liquidity/mod.rs:209`). LDK Node records the
+  chosen quote's fee in the invoice's payment metadata and checks the skimmed
+  fee against it on arrival (`src/event.rs:920-952`). The amountless
+  `receive_variable_amount_via_jit_channel` takes only a ppm limit, picks the
+  quote with the lowest `proportional` and ignores `min_fee_msat`
+  (`lsps2.rs:139-172`). Inference: on a receive with an amount, the wallet
+  can enforce its limits only as that one number, and cannot name the quote
+  or the range it was refused on. Line numbers are `179b4b2`'s; main
+  `c9ead4e` keeps the API, and also clamps the limit to the amount
+  (`lsps2.rs:97`).
+- bLIP-52, "Computing The `opening_fee`", prints the division as
+  `/ 10000000`, ten million, and the rounding constant as `999999` in the
+  formula and `9999999` in the bullet after it. Its two reference routines in
+  that section use `+ 999999` and `/ 1000000`, and "1. API Information"
+  defines `proportional` as millisatoshis "for every 1 million millisatoshis
+  of payment size". The wallet follows the routines. bkb `bkb_lookup_blip
+  52`.
 - LDK Node 0.7 records a splice-in as "a generic outbound send, fee often 0
   with the fee folded into the amount" and a splice-out to an external address
   as "no record at all". The comment reports a classified
@@ -442,6 +480,12 @@ on 2026-11-16.
   ldk-node#763 tracks, gated on lightning/blips#65. Settled when #1037 merges
   with its crash window closed and the LSPS2 splice branch lands in LDK
   Node; the LSP carries its own patch for either until then.
+- **The quote in a liquidity refusal.** LDK Node picks the LSPS2 quote and
+  checks the wallet's limit itself, and refuses without saying what the LSP
+  asked or which payment sizes it serves (Evidence), so the user cannot tell
+  how far to raise the limit or change the amount.
+  Settled by an LDK Node client API that returns the `opening_fee_params`
+  menu and buys a chosen quote, upstream or as the wallet's patch.
 - **Splice depths through LDK Node.** LDK Node's open PR bumping to LDK 0.3
   fills its splice depth fields with their defaults, 6 and 6 (ldk-node#1231),
   so the LSP would wait

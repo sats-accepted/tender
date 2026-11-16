@@ -11,9 +11,42 @@ yanked = "deny"
 multiple-versions = "warn"
 
 [licenses]
-allow = ["MIT", "Apache-2.0"]
+allow = [
+  "MIT",
+  "Apache-2.0",
+  # subtle, under rustls
+  "BSD-3-Clause",
+  # ring, rustls-webpki, untrusted and bitreq, under LDK Node's Electrum and HTTP clients
+  "ISC",
+  # unicode-ident and unicode-normalization
+  "Unicode-3.0",
+]
+# Scoped to the crates that need them, not allowed everywhere.
+exceptions = [
+  # rust-bitcoin, secp256k1 and BIP39, under LDK Node.
+  { allow = ["CC0-1.0"], crate = "base58ck" },
+  { allow = ["CC0-1.0"], crate = "bip39" },
+  { allow = ["CC0-1.0"], crate = "bitcoin" },
+  { allow = ["CC0-1.0"], crate = "bitcoin-io" },
+  { allow = ["CC0-1.0"], crate = "bitcoin-units" },
+  { allow = ["CC0-1.0"], crate = "bitcoin_hashes" },
+  { allow = ["CC0-1.0"], crate = "chacha20-poly1305" },
+  { allow = ["CC0-1.0"], crate = "hex-conservative" },
+  { allow = ["CC0-1.0"], crate = "miniscript" },
+  { allow = ["CC0-1.0"], crate = "secp256k1" },
+  { allow = ["CC0-1.0"], crate = "secp256k1-sys" },
+  # Under bitcoin; MITNFA is MIT plus a clause binding only modified copies (SPDX, read 2026-11-16).
+  { allow = ["MITNFA"], crate = "hex_lit@0.1.1" },
+  # Mozilla's root certificates as data, under rustls; sharing needs only the licence text.
+  { allow = ["CDLA-Permissive-2.0"], crate = "webpki-roots" },
+]
 
 # crates.io only; a git source is allowed here by name or fails the gate.
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+# Spec 00, Constraints: LDK Node and its LDK, pinned by commit to the revision LDK Server pins.
+allow-git = [
+  "https://github.com/lightningdevkit/ldk-node",
+  "https://github.com/lightningdevkit/rust-lightning",
+]

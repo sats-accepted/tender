@@ -267,7 +267,8 @@ lightning/blips#65, LDK 0.3's splice depths, ldk-node#1231, bLIP-55,
 ldk-node#993, bdk_wallet#259, ldk-node#1037, Optech #392, rbitcoin, LDK
 Node's LSPS2 client, bLIP-52's fee formula, LDK Server's pin, LDK 0.3-rc3's
 splice depth, LDK Node's chain source checks and electrs, read on
-2026-11-16.
+2026-11-16, and the entries on LDK Node's inbound channel type and its
+SQLite store, read on 2026-11-17.
 
 - bLIP-52 (LSPS2), "Flow (LSP Trusts Client Model)": "The LSP recognizes the
   next hop SCID as being a JIT channel request, and opens a 0-confirmation
@@ -459,8 +460,26 @@ splice depth, LDK Node's chain source checks and electrs, read on
   through v28" (`src/chain/electrum.rs:323-350`). electrs 0.11.0, the
   nixos-26.05 package, serves `blockchain.transaction.broadcast_package`
   (`src/electrum.rs:389, 669`) by passing it to bitcoind's `submitpackage`.
-  Inference: LDK Node accepts electrs if bitcoind answers its dummy package
-  without an RPC error.
+  On the harness, the wallet's LDK Node `179b4b2` starts with zero-fee
+  commitments on against electrs 0.11.0 and bitcoind 31.1.
+- LDK Node `179b4b2` maps `enable_zero_fee_commitments` to LDK's
+  `negotiate_anchor_zero_fee_commitments` (`src/config.rs:517-518`). On an
+  inbound channel the opener's `open_channel` picks the type, and the flag
+  only adds zero-fee commitments to the types the acceptor takes. LDK
+  refuses a type with optional bits, with neither `static_remote_key` nor
+  zero-fee commitments, with both anchor types, or with features the
+  acceptor does not support (`channel_type_from_open_channel`,
+  `lightning/src/ln/channel.rs:15857-15899` at `d7a9806`), and supports
+  `anchors_zero_fee_htlc_tx` by default (`lightning/src/util/config.rs:273`),
+  which LDK Node `179b4b2` leaves on. LDK Node's `OpenChannelRequest` handler reads the type only
+  to size its anchor reserve (`src/event.rs:1560-1700`). Inference: the
+  wallet accepts a `static_remotekey` or `anchors_zero_fee_htlc_tx` channel
+  from the LSP, both of which carry a commitment feerate.
+- LDK Node `179b4b2`'s SQLite store comes from `rusqlite` 0.31 with SQLite
+  bundled (`Cargo.toml:109`), and the SQLite it bundles is under
+  RUSTSEC-2026-0459, fixed in `libsqlite3-sys` 0.39 for `rusqlite` 0.41. Its
+  filesystem store (`build_with_fs_store`, `src/builder.rs:791`) needs no
+  SQLite; the wallet uses it.
 - LDK 0.3 (branch `0.3`, `19d8185`, 2026-11-16) splits the splice depth by
   contribution. `ChannelConfig::inbound_splice_min_depth` is for "a splice
   which we do not contribute any inputs or outputs to" and
@@ -545,6 +564,11 @@ splice depth, LDK Node's chain source checks and electrs, read on
   broadcasts it. LDK Node requires Bitcoin Core v29 for it (Evidence).
   Settled by a force-close on the harness that confirms through the LSP's
   node.
+- **Refusing a channel that is not zero-fee.** LDK Node accepts the LSP's
+  channel whatever its type (Evidence), so a channel with a commitment
+  feerate would bring back the disagreement this spec rejects. Settled by an
+  LDK Node hook that refuses an inbound channel by type, or a check once the
+  channel exists and what the wallet does on a mismatch.
 - **The channel reserve.** Phoenix-like UX wants no reserve held against the
   user. Settled by what the LSP requires and what LDK Node main allows on a
   zero-fee commitment channel.

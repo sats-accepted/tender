@@ -64,6 +64,11 @@ regtest-fund node sats:
 regtest-cli node *args:
     scripts/regtest cli "$@"
 
+# Run the wallet CLI against the regtest harness
+[positional-arguments]
+wallet *args:
+    scripts/regtest wallet "$@"
+
 # Format code
 fmt:
     cargo fmt

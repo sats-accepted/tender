@@ -15,7 +15,7 @@ declare -A grpc_port=([lsp]=13536 [payer]=13537)
 nodes=(lsp payer)
 
 usage() {
-    echo "usage: $0 up | down | mine [blocks] | fund <node> <sats> | cli <node> <args...>" >&2
+    echo "usage: $0 up | down | mine [blocks] | fund <node> <sats> | cli <node> <args...> | wallet <args...>" >&2
     exit 2
 }
 
@@ -206,6 +206,15 @@ fund() {
     mine 6
 }
 
+# The wallet CLI, pointed at the harness's LSP and electrs.
+wallet() {
+    local lsp_id
+    lsp_id="$(node_cli lsp get-node-info | jq -r .node_id)"
+    WALLET_DATA_DIR="$root/wallet" WALLET_ELECTRUM_URL="tcp://127.0.0.1:$electrum_port" \
+        WALLET_LSP_ADDRESS="127.0.0.1:${ln_port[lsp]}" WALLET_LSP_NODE_ID="$lsp_id" \
+        cargo run -q -p wallet-cli -- "$@"
+}
+
 case "${1:-} $#" in
     "up 1") up ;;
     "down 1") down ;;
@@ -213,5 +222,6 @@ case "${1:-} $#" in
     "mine 2") mine "$2" ;;
     "fund 3") fund "$2" "$3" ;;
     cli\ [2-9] | cli\ [1-9][0-9]) node_cli "$2" "${@:3}" ;;
+    wallet\ *) wallet "${@:2}" ;;
     *) usage ;;
 esac

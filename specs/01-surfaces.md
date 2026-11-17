@@ -32,10 +32,18 @@ payment to it is claimable, nor for a first payment refused for its fee
 the reasons would be split across two stores. The wallet keeps them all in
 its own records; LDK Node's store stays the truth for what a payment is.
 
+**Rejected, until a remote client exists: TCP with a credential.** Every
+client the design has runs as the user on the daemon's machine; the mobile
+app embeds the library instead. A TCP port is reachable by every local
+user, so it needs a credential the daemon stores and checks, a bearer token
+or a macaroon. A Unix socket only the user can open needs none. A macaroon,
+which can be narrowed (receive only, a spending cap), is the candidate once
+a remote client is designed (Open Questions).
+
 **Rejected: gRPC.** It needs a schema compiler and generated clients for
-every surface. HTTP with JSON bodies serves a CLI and anything else that
-speaks HTTP, and Server-Sent Events carry the event stream over plain
-HTTP.
+every surface. HTTP with JSON bodies needs neither, and Server-Sent Events
+carry the event stream over plain HTTP; a client needs only an HTTP client
+that can dial a Unix socket.
 
 ## Behavior
 
@@ -51,8 +59,23 @@ HTTP.
 
 ### The API
 
-- The daemon serves HTTP with JSON bodies. Amounts are integers in
+- The daemon serves HTTP with JSON bodies on a Unix socket, at the path its
+  configuration names, and on nothing else. Amounts are integers in
   millisatoshis, in fields whose names say so.
+- The socket is only the daemon's user's. Its directory must be owned by
+  that user and open to no one else: the daemon creates it so when it is
+  missing, and refuses to start, naming it, when it is not. The socket is
+  created with no permission for group or others, and the daemon refuses
+  a connection whose peer, by the credentials the system reports, is
+  another user. On Linux the directory alone keeps other users out; the
+  socket's mode and the peer check hold where the directory's does not
+  (Evidence).
+- At start the daemon tries its socket's path. If a daemon answers, it
+  refuses to start, naming the path. A socket file nothing answers on is
+  removed; anything else at the path refuses the start, so a mistyped path
+  never deletes a file. This is not a lock: two daemons starting together
+  can both pass it (Open Questions, A lock on the data dir).
+- On stopping, the daemon removes its socket file.
 - A command returns without waiting for a payment to settle:
   - `receive` returns the invoice once it exists;
   - `pay` returns the payment's ID once the node has accepted the send. A
@@ -111,38 +134,40 @@ listener. The CLI owns parsing commands, calling the API and rendering what
 comes back.
 
 The wallet's records of invoices and failed sends live in the data dir
-beside the node's store, and share its backup (spec 00, Open Questions, Recovery from the seed
-alone).
+beside the node's store, and share its backup (spec 00, Open Questions,
+Recovery from the seed alone).
 
 The daemon's configuration names the data dir, the chain source, the LSP,
-the default fee limits and where the API listens. The CLI needs only where
-the API listens and how to authenticate to it.
+the default fee limits and the API socket's path. The CLI needs only the
+socket's path.
 
-The API can spend the wallet's funds. A client that authenticates is
-trusted with everything the API does; how a client authenticates is an Open
-Question. The API never returns the seed or other key material.
+The API can spend the wallet's funds. A client that can open the socket is
+trusted with everything the API does, as the user. The API never returns
+the seed or other key material.
 
 ## Failure Modes
 
 | Failure | What the user sees | Who holds the funds |
 |---|---|---|
-| The daemon is not running | The CLI refuses each command, naming where it looked for the API | Unaffected; nothing moved |
+| The daemon is not running | The CLI refuses each command, naming the socket it tried | Unaffected; nothing moved |
+| A process of another user connects to the socket | The daemon refuses the connection | Unaffected; nothing moved |
+| The socket's directory is open to other users | The daemon refuses to start, naming the directory | Unaffected; nothing moved |
 | The CLI stops following (Ctrl-C, a closed terminal) | Nothing in the daemon changes: the invoice stays open, the send goes on | Unaffected |
 | The daemon restarts | Events in between are not replayed; the CLI reads state again | Unaffected |
 | The wallet's records are lost, the node's store kept | Open invoices are no longer listed, and why payments failed is gone. A payment to an open invoice is still claimed, since claiming needs no record of the wallet's (Evidence) | The wallet's, once claimed; the payer's until then |
 | The daemon is killed, or quit with a second signal while it stops | The next start resumes from what LDK Node last persisted. LDK Node writes the channel manager before the channel monitors it changed, so a kill does not leave the manager behind them (Evidence) | Unaffected |
-| A second daemon starts on the same data dir | Neither LDK Node nor its store refuses it (Evidence) | At risk: two nodes write one store, each over the other's channel state (inference; Open Questions) |
+| A second daemon starts on the same data dir | It refuses to start if the first already answers on the same socket path. Otherwise, with another path or while the first is still starting, neither the daemon, LDK Node nor its store refuses it (Evidence) | At risk: two nodes write one store, each over the other's channel state (inference; Open Questions) |
 | A client falls behind the event stream | It is told so and disconnected; it reconnects and reads again | Unaffected |
 
 ## Constraints
 
 - No client polls: a client waits on the event stream.
-- Only an authenticated client reaches the API (Open Questions).
+- Only the daemon's own user reaches the API.
 - Amounts on the API are integer millisatoshis, never floats (AGENTS.md).
 
 ## Evidence
 
-Read on 2026-11-17.
+Read on 2026-11-17, except unix(7), read on 2026-11-18.
 
 - A channel manager read back behind its channel monitors force-closes
   those channels: "If the deserialized version is out-of-date compared to
@@ -181,17 +206,25 @@ Read on 2026-11-17.
   `PaymentPurpose::Bolt11InvoicePayment`; LDK Node refuses as unknown only
   a payment with no record and no preimage (`src/event.rs:1065-1084` at
   `b94c8d3`). Inference: claiming needs no record of the wallet's own.
+- unix(7) (Linux man-pages 6.20, 2026-02-08), "Pathname socket ownership
+  and permissions": "In the Linux implementation, pathname sockets honor
+  the permissions of the directory they are in." "On Linux, connecting to
+  a stream socket object requires write permission on that socket ... on
+  some systems (e.g., older BSDs), the socket permissions are ignored.
+  Portable programs should not rely on this feature for security." A new
+  socket file "has all permissions enabled, other than those that are
+  turned off by the process umask(2)", so its mode is set by the umask at
+  bind, not after it. `SO_PEERCRED` "returns the credentials of the peer
+  process connected to this socket"; it is Linux's, and other systems have
+  their own call for it (unchecked).
 - Server-Sent Events: the HTML Living Standard, "Server-sent events"
   (`text/event-stream`), served over plain HTTP.
 
 ## Open Questions
 
-- **How a client authenticates.** A Unix socket whose file only the user
-  can open needs nothing more for a local CLI. A TCP listener, which a
-  remote client needs, needs a credential: a bearer token, or a macaroon,
-  which can be narrowed (receive only, a spending cap) when handed to a
-  less trusted client. Settled by which clients the API serves: the local
-  CLI only, or remote ones too.
+- **A remote client.** Nothing in the design has one. Settled by a surface
+  that needs one, with how it authenticates; a macaroon over TCP is the
+  candidate.
 - **A lock on the data dir.** LDK Node should refuse a second node on its
   storage dir, and release the lock only after its stop has awaited the
   tasks it aborts (`src/runtime.rs:206-231` at `b94c8d3`). Settled by a

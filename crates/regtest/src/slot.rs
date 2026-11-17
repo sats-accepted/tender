@@ -6,7 +6,7 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::{Error, now};
+use crate::{Error, Kind, now};
 
 /// Docker's address pools are finite and shared with other work on the machine.
 pub const CAP: usize = 12;
@@ -19,14 +19,14 @@ pub(crate) struct Slot(String);
 
 impl Slot {
     /// Takes the first free slot, waiting while all are held or Docker's pools are spent.
-    pub(crate) fn take() -> Result<Self, Error> {
+    pub(crate) fn take(kind: Kind) -> Result<Self, Error> {
         let deadline = Instant::now() + WAIT;
         let mut told = false;
         loop {
             let mut refused = String::new();
             for index in 0..CAP {
                 let name = format!("wallet-regtest-slot-{index}");
-                match create(&name) {
+                match create(&name, kind) {
                     Ok(()) => return Ok(Self(name)),
                     Err(Error::Failed { stderr, .. }) if unavailable(&stderr) => refused = stderr,
                     Err(error) => return Err(error),
@@ -55,6 +55,13 @@ impl Slot {
     pub(crate) fn name(&self) -> &str {
         &self.0
     }
+
+    /// Keeps the slot past this process, for a person's project, and gives its name.
+    pub(crate) fn keep(self) -> String {
+        let name = self.0.clone();
+        std::mem::forget(self);
+        name
+    }
 }
 
 impl Drop for Slot {
@@ -73,12 +80,12 @@ impl Drop for Slot {
 }
 
 /// Creates the slot, stamped as it is taken so e2e-clean's grace starts now.
-fn create(name: &str) -> Result<(), Error> {
+fn create(name: &str, kind: Kind) -> Result<(), Error> {
     let args = [
         "network".to_string(),
         "create".to_string(),
         "--label".to_string(),
-        "wallet.regtest=test".to_string(),
+        format!("wallet.regtest={}", kind.label()),
         "--label".to_string(),
         format!("wallet.regtest.started={}", now()),
         name.to_string(),

@@ -1,0 +1,92 @@
+//! A person's regtest network: one per checkout, kept up across commands until taken down,
+//! with the wallet's settings for it. The recipes `net-*` and `wallet` drive it.
+
+use std::error::Error;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use wallet_regtest::Project;
+
+// Apart from the local-process harness's state directly under .regtest/.
+const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.regtest/net");
+const USAGE: &str = "usage: wallet-regtest up | down | env | mine [blocks] | fund <node> <sats> \
+                     | cli <node> <args...>";
+
+fn state() -> PathBuf {
+    [ROOT, "net.env"].iter().collect()
+}
+
+fn data_dir() -> PathBuf {
+    [ROOT, "wallet"].iter().collect()
+}
+
+fn number<T: std::str::FromStr<Err = std::num::ParseIntError>>(
+    what: &str,
+    input: &str,
+) -> Result<T, String> {
+    input
+        .parse()
+        .map_err(|error| format!("{what} {input:?} is not a number: {error}"))
+}
+
+fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    match args.as_slice() {
+        ["up"] => {
+            let (project, fresh) = Project::person(&state())?;
+            if fresh {
+                project.bootstrap()?;
+                project.connect_payer(&project.lsp_id()?)?;
+                project.ready(&state())?;
+            }
+            println!(
+                "LSP {} at {}",
+                project.lsp_id()?,
+                project.port("lsp", 9735)?
+            );
+            println!("Electrum tcp://{}", project.port("electrs", 60401)?);
+        }
+        ["down"] => {
+            Project::take_down(&state())?;
+            // The wallet's channels lived on this network's chain.
+            let dir = data_dir();
+            if dir.exists() {
+                std::fs::remove_dir_all(&dir)
+                    .map_err(|error| format!("removing {}: {error}", dir.display()))?;
+            }
+        }
+        ["env"] => {
+            let project = Project::open(&state())?;
+            println!("export WALLET_DATA_DIR='{}'", data_dir().display());
+            println!(
+                "export WALLET_ELECTRUM_URL='tcp://{}'",
+                project.port("electrs", 60401)?
+            );
+            println!("export WALLET_LSP_ADDRESS='{}'", project.port("lsp", 9735)?);
+            println!("export WALLET_LSP_NODE_ID='{}'", project.lsp_id()?);
+        }
+        ["mine"] => Project::open(&state())?.mine(1)?,
+        ["mine", blocks] => Project::open(&state())?.mine(number("blocks", blocks)?)?,
+        ["fund", node, sats] => Project::open(&state())?.fund(node, number("sats", sats)?)?,
+        ["cli", node, rest @ ..] => {
+            let answer = Project::open(&state())?.node(node, rest)?;
+            println!("{}", serde_json::to_string_pretty(&answer)?);
+        }
+        _ => return Err(USAGE.into()),
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match run(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            let causes: Vec<String> = std::iter::successors(Some(&*error), |&e| e.source())
+                .map(ToString::to_string)
+                .collect();
+            eprintln!("error: {}", causes.join(": "));
+            ExitCode::FAILURE
+        }
+    }
+}

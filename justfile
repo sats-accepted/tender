@@ -105,10 +105,39 @@ e2e-clean which="":
         if [ "$held" = 0 ] && older "$started" 60; then docker network rm "$network" > /dev/null || true; fi
     done
 
-# Run the wallet CLI against the regtest harness
+# This checkout's own regtest network in Docker, kept up until net-down: bitcoind, electrs,
+# the LSP and a payer with a channel to it
+net-up: images
+    cargo run -q -p wallet-regtest -- up
+
+# Take this checkout's network down for good, with the wallet's state on it
+net-down:
+    cargo run -q -p wallet-regtest -- down
+
+# Mine blocks on this checkout's network
+net-mine blocks="1":
+    cargo run -q -p wallet-regtest -- mine {{quote(blocks)}}
+
+# Send a node (lsp or payer) on-chain sats and confirm them
+net-fund node sats:
+    cargo run -q -p wallet-regtest -- fund {{quote(node)}} {{quote(sats)}}
+
+# Run ldk-server-cli against a node (lsp or payer) on this checkout's network
+[positional-arguments]
+net-cli node *args:
+    cargo run -q -p wallet-regtest -- cli "$@"
+
+# Run the wallet CLI against this checkout's network
 [positional-arguments]
 wallet *args:
-    scripts/regtest wallet "$@"
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build -q -p wallet-cli -p wallet-regtest
+    bin="${CARGO_TARGET_DIR:-target}/debug"
+    # Apart from eval, so a network that is not up stops the recipe.
+    vars=$("$bin/wallet-regtest" env)
+    eval "$vars"
+    exec "$bin/wallet" "$@"
 
 # Format code
 fmt:

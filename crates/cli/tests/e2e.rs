@@ -9,7 +9,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 use std::{fs, thread};
 
-use wallet_regtest::{Project, until};
+use wallet_regtest::Project;
 
 const WAIT: Duration = Duration::from_secs(60);
 
@@ -87,59 +87,14 @@ fn lines(stdout: ChildStdout) -> Receiver<String> {
     receiver
 }
 
-fn mempool_size(project: &Project) -> Result<u64, wallet_regtest::Error> {
-    let output = project.bitcoin_cli(&["getmempoolinfo"])?;
-    let info: serde_json::Value =
-        serde_json::from_str(&output).map_err(|source| wallet_regtest::Error::Json {
-            command: "getmempoolinfo".to_string(),
-            output,
-            source,
-        })?;
-    info["size"].as_u64().ok_or(wallet_regtest::Error::Field {
-        command: "getmempoolinfo".to_string(),
-        field: "size",
-    })
-}
-
-/// The payer's channel to the LSP, through which it pays the wallet and the wallet pays it.
-fn connect_payer(project: &Project, lsp_id: &str) -> Result<(), Box<dyn Error>> {
-    project.fund("lsp", 10_000_000)?;
-    project.fund("payer", 3_000_000)?;
-    until("both nodes to see their funds", WAIT, || {
-        let funded = |node| {
-            project
-                .node(node, &["get-balances"])
-                .map(|balances| balances["spendable_onchain_balance_sats"].as_u64() > Some(0))
-        };
-        Ok(funded("lsp")? && funded("payer")?)
-    })?;
-    project.node("payer", &["open-channel", lsp_id, "lsp:9735", "1000000sat"])?;
-    until("the payer's funding transaction", WAIT, || {
-        Ok(mempool_size(project)? > 0)
-    })?;
-    project.mine(6)?;
-    until("the payer's channel to be usable", WAIT, || {
-        let channels = project.node("payer", &["list-channels"])?;
-        Ok(channels["channels"].as_array().is_some_and(|all| {
-            all.iter()
-                .any(|channel| channel["is_usable"].as_bool() == Some(true))
-        }))
-    })?;
-    Ok(())
-}
-
 #[test]
 #[ignore = "needs Docker and just images; run with just e2e"]
 fn the_first_receive_opens_a_jit_channel_and_the_wallet_pays_over_it() -> Result<(), Box<dyn Error>>
 {
     let project = Project::up()?;
     project.bootstrap()?;
-    let lsp = project.node("lsp", &["get-node-info"])?;
-    let lsp_id = lsp["node_id"]
-        .as_str()
-        .ok_or("the LSP has no node ID")?
-        .to_string();
-    connect_payer(&project, &lsp_id)?;
+    let lsp_id = project.lsp_id()?;
+    project.connect_payer(&lsp_id)?;
     let wallet = Wallet::new(&project, &lsp_id)?;
 
     // The LSP's terms charge their 1,000 sat minimum for the JIT channel.

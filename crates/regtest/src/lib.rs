@@ -7,7 +7,7 @@ use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -45,12 +45,6 @@ pub enum Error {
         #[source]
         source: io::Error,
     },
-    #[error("no slot was free in {waited:?} of {cap}; docker last said: {refused}")]
-    NoSlot {
-        cap: usize,
-        waited: Duration,
-        refused: String,
-    },
     #[error("`{command}` printed {output:?}, not JSON")]
     Json {
         command: String,
@@ -58,6 +52,18 @@ pub enum Error {
         #[source]
         source: serde_json::Error,
     },
+    #[error("no slot was free in {waited:?} of {cap}; docker last said: {refused}")]
+    NoSlot {
+        cap: usize,
+        waited: Duration,
+        refused: String,
+    },
+    #[error(
+        "the network {path} names is not ready: a net-up is running or failed; just net-down clears it"
+    )]
+    NotReady { path: PathBuf },
+    #[error("no person's network is up here ({path} is missing); just net-up starts one")]
+    NotUp { path: PathBuf },
     #[error("`{command}` printed {output:?}, not an address")]
     Port { command: String, output: String },
     #[error("running `{command}`")]
@@ -66,54 +72,239 @@ pub enum Error {
         #[source]
         source: io::Error,
     },
+    #[error("{action} {path}")]
+    State {
+        action: &'static str,
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("{path} has no valid {field}")]
+    StateField { path: PathBuf, field: &'static str },
     #[error("waited {after:?} for {what}")]
     Timeout { what: String, after: Duration },
 }
 
-/// A running regtest network of its own, in a slot it holds.
+/// Who a project is for: a test's is taken down when dropped, a person's outlives the
+/// process that started it and is never touched by e2e-clean.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Kind {
+    Person,
+    Test,
+}
+
+impl Kind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Person => "person",
+            Self::Test => "test",
+        }
+    }
+}
+
+/// A running regtest network of its own, in a slot.
 pub struct Project {
     name: String,
     env: Vec<(String, String)>,
-    // Dropped after `Project::drop` has taken the project down.
-    _slot: Slot,
+    // A test's slot, dropped after `Project::drop` has taken the project down; a person's
+    // project holds its slot by name in its state file instead.
+    slot: Option<Slot>,
 }
 
 impl Project {
-    /// Starts a network under a name no other project has; sandboxes have their own PID
-    /// namespaces, so the name takes random bits rather than a PID.
+    /// Starts a test's network under a name no other project has; sandboxes have their own
+    /// PID namespaces, so the name takes random bits rather than a PID.
     ///
     /// # Errors
     ///
     /// images.env is missing, no slot comes free, or a service does not come up healthy.
     pub fn up() -> Result<Self, Error> {
-        let images = fs::read_to_string(IMAGES).map_err(|source| Error::Images {
-            path: PathBuf::from(IMAGES),
-            source,
-        })?;
         // Stamped once the slot is held, so time spent waiting for one does not age it.
-        let slot = Slot::take()?;
-        let env = env_lines(&images)
-            .chain([
-                ("WALLET_REGTEST".to_string(), "test".to_string()),
-                ("WALLET_REGTEST_STARTED".to_string(), now().to_string()),
-                (
-                    "WALLET_REGTEST_NETWORK".to_string(),
-                    slot.name().to_string(),
-                ),
-            ])
-            .collect();
-        let name = format!(
-            "wallet-regtest-{:016x}",
-            RandomState::new().build_hasher().finish()
-        );
+        let slot = Slot::take(Kind::Test)?;
+        let env = env(Kind::Test, now(), slot.name())?;
         // Made before `up`, so a failed start is still taken down on drop.
         let project = Self {
-            name,
+            name: random_name(),
             env,
-            _slot: slot,
+            slot: Some(slot),
         };
         project.start(3)?;
         Ok(project)
+    }
+
+    /// A person's network, which `state` follows across processes: its name first, created
+    /// exclusively so two net-ups cannot both start one, then its slot and start time, then
+    /// a mark once it is ready. Brought back up as it was when `state` is ready, with the
+    /// same labels, so compose recreates only what changed images replace. Also says whether
+    /// it is fresh, for the caller to set it up and then call `ready`.
+    ///
+    /// # Errors
+    ///
+    /// `state` exists but is not ready, it or images.env cannot be read or written, no slot
+    /// comes free, or a service does not come up healthy.
+    pub fn person(state: &Path) -> Result<(Self, bool), Error> {
+        if state.exists() {
+            let saved = Saved::read(state)?;
+            if !saved.ready {
+                return Err(Error::NotReady {
+                    path: state.to_path_buf(),
+                });
+            }
+            let project = saved.project()?;
+            project.start(3)?;
+            return Ok((project, false));
+        }
+        let name = random_name();
+        let fail = |action| {
+            move |source| Error::State {
+                action,
+                path: state.to_path_buf(),
+                source,
+            }
+        };
+        fs::create_dir_all(state.parent().unwrap_or(Path::new(".")))
+            .map_err(fail("creating the directory of"))?;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(state)
+            .map_err(fail("creating"))?;
+        writeln!(file, "WALLET_REGTEST_PROJECT={name}").map_err(fail("writing"))?;
+        let slot = Slot::take(Kind::Person)?;
+        let started = now();
+        let env = env(Kind::Person, started, slot.name())?;
+        writeln!(
+            file,
+            "WALLET_REGTEST_NETWORK={}\nWALLET_REGTEST_STARTED={started}",
+            slot.name()
+        )
+        .map_err(fail("writing"))?;
+        // Kept only once `state` names it, so net-down can always free it.
+        slot.keep();
+        let project = Self {
+            name,
+            env,
+            slot: None,
+        };
+        project.start(3)?;
+        Ok((project, true))
+    }
+
+    /// Marks the person's network `state` follows as set up.
+    ///
+    /// # Errors
+    ///
+    /// `state` cannot be written.
+    pub fn ready(&self, state: &Path) -> Result<(), Error> {
+        let fail = |source| Error::State {
+            action: "writing",
+            path: state.to_path_buf(),
+            source,
+        };
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(state)
+            .map_err(fail)?;
+        writeln!(file, "WALLET_REGTEST_READY=1").map_err(fail)
+    }
+
+    /// The person's network `state` names, as it is.
+    ///
+    /// # Errors
+    ///
+    /// `state` is missing, unreadable or incomplete, or images.env is unreadable.
+    pub fn open(state: &Path) -> Result<Self, Error> {
+        Saved::read(state)?.project()
+    }
+
+    /// Takes a person's network down for good: its containers and volumes, its slot, and
+    /// `state`, however far its net-up got. A slot already gone counts as removed.
+    ///
+    /// # Errors
+    ///
+    /// `state` is unreadable, or docker fails to take the containers down, in which case
+    /// `state` is kept for a retry.
+    pub fn take_down(state: &Path) -> Result<(), Error> {
+        let saved = Saved::read(state)?;
+        if let Ok(project) = saved.project() {
+            project.compose(&["down", "-v", "-t", "0"])?;
+        }
+        if let Some(network) = &saved.network {
+            let line = format!("docker network rm {network}");
+            match run(
+                Command::new("docker").args(["network", "rm", network]),
+                &line,
+            ) {
+                Err(Error::Failed { stderr, .. }) if stderr.contains("not found") => {}
+                removed => removed.map(drop)?,
+            }
+        }
+        fs::remove_file(state).map_err(|source| Error::State {
+            action: "removing",
+            path: state.to_path_buf(),
+            source,
+        })
+    }
+
+    /// The LSP's node ID.
+    ///
+    /// # Errors
+    ///
+    /// The LSP does not answer with one.
+    pub fn lsp_id(&self) -> Result<String, Error> {
+        let info = self.node("lsp", &["get-node-info"])?;
+        info["node_id"]
+            .as_str()
+            .map(ToString::to_string)
+            .ok_or(Error::Field {
+                command: "lsp get-node-info".to_string(),
+                field: "node_id",
+            })
+    }
+
+    /// Funds both nodes and opens the payer's channel to the LSP, through which the payer
+    /// pays the wallet and the wallet pays it, then waits for the channel to be usable.
+    ///
+    /// # Errors
+    ///
+    /// A command fails, or a step does not happen within a minute.
+    pub fn connect_payer(&self, lsp_id: &str) -> Result<(), Error> {
+        let wait = Duration::from_secs(60);
+        self.fund("lsp", 10_000_000)?;
+        self.fund("payer", 3_000_000)?;
+        until("both nodes to see their funds", wait, || {
+            let funded = |node| {
+                self.node(node, &["get-balances"])
+                    .map(|balances| balances["spendable_onchain_balance_sats"].as_u64() > Some(0))
+            };
+            Ok(funded("lsp")? && funded("payer")?)
+        })?;
+        self.node("payer", &["open-channel", lsp_id, "lsp:9735", "1000000sat"])?;
+        until("the payer's funding transaction", wait, || {
+            Ok(self.mempool_size()? > 0)
+        })?;
+        self.mine(6)?;
+        until("the payer's channel to be usable", wait, || {
+            let channels = self.node("payer", &["list-channels"])?;
+            Ok(channels["channels"].as_array().is_some_and(|all| {
+                all.iter()
+                    .any(|channel| channel["is_usable"].as_bool() == Some(true))
+            }))
+        })
+    }
+
+    fn mempool_size(&self) -> Result<u64, Error> {
+        let output = self.bitcoin_cli(&["getmempoolinfo"])?;
+        let command = "getmempoolinfo".to_string();
+        let info: Value = serde_json::from_str(&output).map_err(|source| Error::Json {
+            command: command.clone(),
+            output,
+            source,
+        })?;
+        info["size"].as_u64().ok_or(Error::Field {
+            command,
+            field: "size",
+        })
     }
 
     /// Docker can publish a port that another project's start takes first; the start is
@@ -253,6 +444,9 @@ impl Project {
 
 impl Drop for Project {
     fn drop(&mut self) {
+        if self.slot.is_none() {
+            return;
+        }
         if let Err(error) = self.compose(&["down", "-v", "-t", "0"]) {
             // Past libtest's capture, which keeps eprintln! from a test that passed.
             let _ = writeln!(
@@ -262,6 +456,84 @@ impl Drop for Project {
             );
         }
     }
+}
+
+/// What a person's network's state file holds, as far as its net-up got.
+struct Saved {
+    path: PathBuf,
+    name: Option<String>,
+    network: Option<String>,
+    started: Option<u64>,
+    ready: bool,
+}
+
+impl Saved {
+    fn read(path: &Path) -> Result<Self, Error> {
+        if !path.exists() {
+            return Err(Error::NotUp {
+                path: path.to_path_buf(),
+            });
+        }
+        let text = fs::read_to_string(path).map_err(|source| Error::State {
+            action: "reading",
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let lines: Vec<_> = env_lines(&text).collect();
+        let get = |key: &str| lines.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+        Ok(Self {
+            path: path.to_path_buf(),
+            name: get("WALLET_REGTEST_PROJECT"),
+            network: get("WALLET_REGTEST_NETWORK"),
+            started: get("WALLET_REGTEST_STARTED").and_then(|v| v.parse().ok()),
+            ready: get("WALLET_REGTEST_READY").is_some(),
+        })
+    }
+
+    fn project(&self) -> Result<Project, Error> {
+        let missing = |field| Error::StateField {
+            path: self.path.clone(),
+            field,
+        };
+        let name = self
+            .name
+            .clone()
+            .ok_or_else(|| missing("WALLET_REGTEST_PROJECT"))?;
+        let network = self
+            .network
+            .as_ref()
+            .ok_or_else(|| missing("WALLET_REGTEST_NETWORK"))?;
+        let started = self
+            .started
+            .ok_or_else(|| missing("WALLET_REGTEST_STARTED"))?;
+        Ok(Project {
+            name,
+            env: env(Kind::Person, started, network)?,
+            slot: None,
+        })
+    }
+}
+
+/// The compose file's variables for a project of `kind` in `network`, started at `started`.
+fn env(kind: Kind, started: u64, network: &str) -> Result<Vec<(String, String)>, Error> {
+    let images = fs::read_to_string(IMAGES).map_err(|source| Error::Images {
+        path: PathBuf::from(IMAGES),
+        source,
+    })?;
+    Ok(env_lines(&images)
+        .chain([
+            ("WALLET_REGTEST".to_string(), kind.label().to_string()),
+            ("WALLET_REGTEST_STARTED".to_string(), started.to_string()),
+            ("WALLET_REGTEST_NETWORK".to_string(), network.to_string()),
+        ])
+        .collect())
+}
+
+fn random_name() -> String {
+    format!(
+        "wallet-regtest-{:016x}",
+        RandomState::new().build_hasher().finish()
+    )
 }
 
 /// Runs `command`, which `line` shows, and returns what it printed.

@@ -7,10 +7,9 @@ use std::process::ExitCode;
 
 use wallet_regtest::Project;
 
-// Apart from the local-process harness's state directly under .regtest/.
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.regtest/net");
 const USAGE: &str = "usage: wallet-regtest up | down | env | mine [blocks] | fund <node> <sats> \
-                     | cli <node> <args...>";
+                     | cli <node> <args...> | bitcoin-cli <args...>";
 
 fn state() -> PathBuf {
     [ROOT, "net.env"].iter().collect()
@@ -68,6 +67,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         ["mine"] => Project::open(&state())?.mine(1)?,
         ["mine", blocks] => Project::open(&state())?.mine(number("blocks", blocks)?)?,
         ["fund", node, sats] => Project::open(&state())?.fund(node, number("sats", sats)?)?,
+        ["bitcoin-cli", rest @ ..] => println!("{}", Project::open(&state())?.bitcoin_cli(rest)?),
         ["cli", node, rest @ ..] => {
             let answer = Project::open(&state())?.node(node, rest)?;
             println!("{}", serde_json::to_string_pretty(&answer)?);

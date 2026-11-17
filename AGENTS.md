@@ -47,6 +47,12 @@ DO NOT use `cargo` directly: the recipes are the single source of truth for
 features and flags, and remembered invocations go stale. If a common workflow
 has no recipe, add one.
 
+`just e2e` may run in any session at any time: every scenario runs on a
+regtest network of its own in Docker. `just e2e-clean` removes what a killed
+run left once it is 30 minutes old; `just e2e-clean all` removes every test
+network at once, other sessions' running ones included. `just net-up` gives a
+checkout a network of its own to drive by hand with `just wallet`.
+
 ## Workflow
 ### Planning
 - Break every plan into atomic verifiable commits. The human actually reviews

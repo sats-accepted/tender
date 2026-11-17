@@ -40,7 +40,7 @@
 
         craneLib = (crane.mkLib pkgs).overrideToolchain toolchain;
 
-        # The LSP's daemon and its CLI, for the regtest harness.
+        # The LSP's daemon and its CLI, for the regtest images.
         ldkServer = craneLib.buildPackage {
           pname = "ldk-server";
           version = "0-unstable-${builtins.substring 0 8 ldk-server.rev}";
@@ -76,11 +76,6 @@
             rust-analyzer
             # Supply chain: advisories, sources, bans, licenses
             cargo-deny
-            # The regtest harness, scripts/regtest
-            bitcoind
-            electrs
-            jq
-            ldkServer
             # Nix tooling
             nixfmt
             statix

@@ -53,27 +53,6 @@ images:
         docker image inspect "$ref" > /dev/null 2>&1 || ".regtest-images/${ref%%:*}" | docker load
     done 3<<< "$refs"
 
-# Start bitcoind, electrs, the LSP and a payer on regtest under .regtest/, reusing their state
-regtest-up:
-    scripts/regtest up
-
-# Stop the regtest network, keeping its state
-regtest-down:
-    scripts/regtest down
-
-# Mine blocks on regtest
-regtest-mine blocks="1":
-    scripts/regtest mine {{quote(blocks)}}
-
-# Send a regtest node (lsp or payer) on-chain sats and confirm them
-regtest-fund node sats:
-    scripts/regtest fund {{quote(node)}} {{quote(sats)}}
-
-# Run ldk-server-cli against a regtest node (lsp or payer)
-[positional-arguments]
-regtest-cli node *args:
-    scripts/regtest cli "$@"
-
 # The e2e scenarios, each on a regtest network of its own in Docker; a filter picks some
 e2e filter="": images
     cargo test -p wallet-cli --test e2e -- --ignored {{quote(filter)}}
@@ -105,8 +84,7 @@ e2e-clean which="":
         if [ "$held" = 0 ] && older "$started" 60; then docker network rm "$network" > /dev/null || true; fi
     done
 
-# This checkout's own regtest network in Docker, kept up until net-down: bitcoind, electrs,
-# the LSP and a payer with a channel to it
+# Start this checkout's own regtest network in Docker, LSP and payer connected, until net-down
 net-up: images
     cargo run -q -p wallet-regtest -- up
 
@@ -126,6 +104,11 @@ net-fund node sats:
 [positional-arguments]
 net-cli node *args:
     cargo run -q -p wallet-regtest -- cli "$@"
+
+# Run bitcoin-cli against this checkout's network
+[positional-arguments]
+net-bitcoin-cli *args:
+    cargo run -q -p wallet-regtest -- bitcoin-cli "$@"
 
 # Run the wallet CLI against this checkout's network
 [positional-arguments]

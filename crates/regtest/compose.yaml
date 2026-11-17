@@ -1,0 +1,112 @@
+# One regtest network: bitcoind, electrs, the LSP and a payer. A test or a person runs a
+# copy as a project of its own (`docker compose -p`); services keep their usual ports
+# inside it, and what the wallet on the host reaches is published on 127.0.0.1 at ports
+# Docker picks. Images and their tags come from images.env, which `just images` writes;
+# every compose call on a project needs it and the labels' variables.
+#
+#   wallet (host) ── lsp ── payer
+#        └── electrs ── bitcoind
+
+x-labels: &labels
+  # test or person: cleanup removes only tests.
+  wallet.regtest: ${WALLET_REGTEST:?test or person}
+  wallet.regtest.started: ${WALLET_REGTEST_STARTED:?unix seconds}
+
+x-node: &node
+  image: ${LDK_SERVER_IMAGE:?run just images}
+  labels: *labels
+  command: [/config.toml]
+  configs: [{ source: node, target: /config.toml }]
+  depends_on: { bitcoind: { condition: service_healthy } }
+  healthcheck:
+    # The CLI defaults to the config's 0.0.0.0, which the certificate does not name.
+    test: [CMD, ldk-server-cli, -c, /config.toml, -b, "localhost:3536", get-node-info]
+    interval: 1s
+    retries: 30
+    # A long-running copy syncs its chain and wallet before gRPC answers.
+    start_period: 60s
+
+services:
+  bitcoind:
+    image: ${BITCOIND_IMAGE:?run just images}
+    labels: *labels
+    command: [-regtest, -server, -fallbackfee=0.0001, -datadir=/data, -printtoconsole,
+      -listenonion=0, -rpcuser=harness, -rpcpassword=harness, -rpcbind=0.0.0.0,
+      -rpcallowip=0.0.0.0/0]
+    volumes: [bitcoind:/data]
+    healthcheck:
+      test: [CMD, bitcoin-cli, -regtest, -rpcuser=harness, -rpcpassword=harness, getblockchaininfo]
+      interval: 1s
+      retries: 30
+
+  # The wallet's chain source; it fetches blocks over bitcoind's P2P port. It has no
+  # healthcheck: it serves only once bitcoind leaves initial block download, which on a
+  # fresh chain takes a mined block.
+  electrs:
+    image: ${ELECTRS_IMAGE:?run just images}
+    labels: *labels
+    command: [--skip-default-conf-files, --conf, /electrs.toml, --network, regtest,
+      --db-dir, /data, --daemon-rpc-addr, "bitcoind:18443", --daemon-p2p-addr, "bitcoind:18444",
+      --electrum-rpc-addr, "0.0.0.0:60401"]
+    configs: [{ source: electrs, target: /electrs.toml }]
+    volumes: [electrs:/data]
+    depends_on: { bitcoind: { condition: service_healthy } }
+    ports: ["127.0.0.1::60401"]
+
+  lsp:
+    <<: *node
+    environment: { LDK_SERVER_NODE_ALIAS: lsp }
+    volumes: [lsp:/data]
+    # The wallet on the host connects to the LSP here.
+    ports: ["127.0.0.1::9735"]
+  payer:
+    <<: *node
+    environment: { LDK_SERVER_NODE_ALIAS: payer }
+    volumes: [payer:/data]
+
+networks:
+  default: { labels: *labels }
+
+volumes:
+  bitcoind: { labels: *labels }
+  electrs: { labels: *labels }
+  lsp: { labels: *labels }
+  payer: { labels: *labels }
+
+configs:
+  # electrs takes RPC credentials only from a file.
+  electrs:
+    content: |
+      auth = "harness:harness"
+  node:
+    content: |
+      [node]
+      network = "regtest"
+      listening_addresses = ["0.0.0.0:9735"]
+      grpc_service_address = "0.0.0.0:3536"
+      enable_zero_fee_commitments = true
+
+      [storage.disk]
+      dir_path = "/data"
+
+      [log]
+      level = "Debug"
+      log_to_file = false
+
+      [bitcoind]
+      rpc_address = "bitcoind:18443"
+      rpc_user = "harness"
+      rpc_password = "harness"
+
+      # The LSP's terms; built with the service, LDK Server requires the section on every node.
+      [liquidity.lsps2_service]
+      advertise_service = false
+      channel_opening_fee_ppm = 10000
+      channel_over_provisioning_ppm = 100000
+      min_channel_opening_fee_msat = 1000000
+      min_channel_lifetime = 100
+      max_client_to_self_delay = 1024
+      min_payment_size_msat = 1000000
+      max_payment_size_msat = 1000000000
+      client_trusts_lsp = false
+      disable_client_reserve = false

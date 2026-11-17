@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use ldk_node::lightning::ln::channelmanager::PaymentId;
 use ldk_node::lightning_types::payment::PaymentHash;
 use ldk_node::{Event, Node, NodeError, PaymentReceiveFailureReason};
-use tokio::runtime::Runtime;
+use tokio::runtime::Handle;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
@@ -24,10 +24,15 @@ pub enum WaitError {
         #[source]
         source: NodeError,
     },
-    #[error("stopped waiting for payment {payment_hash} on an interrupt; it may still settle")]
-    Interrupted { payment_hash: PaymentHash },
     #[error("the node's event loop ended while waiting for payment {payment_hash}")]
     LoopEnded { payment_hash: PaymentHash },
+}
+
+/// Why the loop ended.
+#[derive(Clone, Copy)]
+enum End {
+    Ended,
+    Unhandled(NodeError),
 }
 
 #[derive(Default)]
@@ -37,8 +42,17 @@ struct Shared {
     failures: Mutex<HashMap<PaymentId, Reason>>,
     /// Why an inbound payment was failed back, the first reason for its hash.
     receive_failures: Mutex<HashMap<PaymentHash, PaymentReceiveFailureReason>>,
-    /// The loop's end, when the node could not mark an event handled.
-    broken: Mutex<Option<NodeError>>,
+    end: Mutex<Option<End>>,
+}
+
+/// Marks the loop ended and wakes every waiter, however it ends: returned, aborted or panicked.
+struct Ending(Arc<Shared>);
+
+impl Drop for Ending {
+    fn drop(&mut self) {
+        lock(&self.0.end).get_or_insert(End::Ended);
+        self.0.wake.notify_waiters();
+    }
 }
 
 /// The loop over the node's events, running from the node's start to its stop.
@@ -48,21 +62,25 @@ pub(crate) struct Events {
 }
 
 impl Events {
-    pub(crate) fn start(runtime: &Runtime, node: Arc<Node>) -> Self {
+    pub(crate) fn start(runtime: &Handle, node: Arc<Node>) -> Self {
         let shared = Arc::new(Shared::default());
-        let task = runtime.spawn(run(node, Arc::clone(&shared)));
+        // Made here, so a loop dropped before its first poll still ends.
+        let ending = Ending(Arc::clone(&shared));
+        let task = runtime.spawn(run(node, ending));
         Self {
             task: Some(task),
             shared,
         }
     }
 
-    /// Ends the loop and waits until it has, so nothing of it runs while the node stops.
-    pub(crate) fn stop(&mut self, runtime: &Runtime) {
-        if let Some(task) = self.task.take() {
-            task.abort();
-            let _ = runtime.block_on(task);
-        }
+    /// Ends the loop; what it returns resolves once the loop has, so nothing of it runs while
+    /// the node stops. `None` once ended before.
+    pub(crate) fn end(&mut self) -> Option<impl Future<Output = ()> + Send + 'static> {
+        let task = self.task.take()?;
+        task.abort();
+        Some(async move {
+            let _ = task.await;
+        })
     }
 
     /// Forgets any failure recorded for `payment_id`, before a new attempt at it.
@@ -82,17 +100,14 @@ impl Events {
     pub(crate) fn take_failure(&self, payment_id: &PaymentId) -> Option<Reason> {
         lock(&self.shared.failures).remove(payment_id)
     }
-
-    fn ended(&self) -> bool {
-        self.task.as_ref().is_none_or(JoinHandle::is_finished)
-    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-async fn run(node: Arc<Node>, shared: Arc<Shared>) {
+async fn run(node: Arc<Node>, ending: Ending) {
+    let shared = &ending.0;
     loop {
         let event = node.next_event_async().await;
         match event {
@@ -115,54 +130,70 @@ async fn run(node: Arc<Node>, shared: Arc<Shared>) {
         // An event not yet marked handled replays on the next start, which waiters reading
         // the store take in their stride.
         if let Err(error) = node.event_handled() {
-            *lock(&shared.broken) = Some(error);
-            shared.wake.notify_waiters();
+            *lock(&shared.end) = Some(End::Unhandled(error));
             return;
         }
     }
 }
 
 impl Wallet {
-    /// Blocks until `check` finds `payment_hash`'s payment settled in the node's store,
-    /// checking again on each event, or until an interrupt.
-    pub(crate) fn wait_until<T, E: From<WaitError>>(
+    /// Waits until `check` finds `payment_hash`'s payment settled in the node's store,
+    /// checking again on each event; dropping the future ends the wait.
+    pub(crate) async fn wait_until<T, E: From<WaitError>>(
         &self,
         payment_hash: PaymentHash,
-        mut check: impl FnMut() -> Result<Option<T>, E>,
+        mut check: impl AsyncFnMut() -> Result<Option<T>, E>,
     ) -> Result<T, E> {
         let shared = &self.events.shared;
-        let settled = async {
-            loop {
-                // Armed before the store is read, so an event in between still wakes it.
-                let notified = shared.wake.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                if let Some(source) = *lock(&shared.broken) {
-                    return Err(WaitError::EventHandled {
+        loop {
+            // Armed before the store is read, so an event in between still wakes it.
+            let notified = shared.wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(end) = *lock(&shared.end) {
+                return Err(match end {
+                    End::Ended => WaitError::LoopEnded { payment_hash },
+                    End::Unhandled(source) => WaitError::EventHandled {
                         payment_hash,
                         source,
-                    }
-                    .into());
+                    },
                 }
-                if self.events.ended() {
-                    return Err(WaitError::LoopEnded { payment_hash }.into());
-                }
-                if let Some(done) = check()? {
-                    return Ok(done);
-                }
-                notified.await;
+                .into());
             }
-        };
-        self.runtime.block_on(async {
-            tokio::select! {
-                settled = settled => settled,
-                // Without a handler an interrupt kills the process, so a failed one only waits on.
-                () = async {
-                    if tokio::signal::ctrl_c().await.is_err() {
-                        std::future::pending::<()>().await;
-                    }
-                } => Err(WaitError::Interrupted { payment_hash }.into()),
+            if let Some(done) = check().await? {
+                return Ok(done);
             }
-        })
+            notified.await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_loop_ending_wakes_every_waiter() {
+        let shared = Arc::new(Shared::default());
+        let notified = shared.wake.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        drop(Ending(Arc::clone(&shared)));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(notified);
+        assert!(matches!(*lock(&shared.end), Some(End::Ended)));
+    }
+
+    #[test]
+    fn the_loop_ending_keeps_why_it_ended() {
+        let shared = Arc::new(Shared::default());
+        *lock(&shared.end) = Some(End::Unhandled(NodeError::PersistenceFailed));
+        drop(Ending(Arc::clone(&shared)));
+        assert!(matches!(
+            *lock(&shared.end),
+            Some(End::Unhandled(NodeError::PersistenceFailed))
+        ));
     }
 }

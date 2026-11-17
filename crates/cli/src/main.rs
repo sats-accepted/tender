@@ -1,16 +1,20 @@
 //! Spec 00, Surfaces: the desktop CLI. It parses input and renders output, and
 //! decides nothing.
 
+use std::cell::Cell;
 use std::error::Error;
 use std::fmt::Display;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use tokio::runtime::Handle;
+use tokio::signal::unix::{Signal, SignalKind, signal};
 use wallet_core::amount::{Msat, Ppm};
 use wallet_core::fee_limit::{LiquidityFeeLimits, MaxRoutingFee};
 use wallet_node::{
-    Bolt11Invoice, DataDir, ElectrumUrl, Lsp, PublicKey, Settings, SocketAddress, Wallet,
+    Bolt11Invoice, DataDir, ElectrumUrl, Lsp, PaymentHash, PublicKey, Settings, SocketAddress,
+    Wallet,
 };
 
 #[derive(Parser)]
@@ -85,21 +89,75 @@ fn causes(error: &(dyn Error + 'static)) -> String {
         .join(": ")
 }
 
-/// Runs `f` on a started wallet and stops the wallet after it. `f`'s result stands; a failure
-/// to stop is printed beside it.
-fn with_wallet<T>(
+/// What a Ctrl-C cut short.
+#[derive(Debug, thiserror::Error)]
+enum Interrupted {
+    #[error("interrupted reading the balance")]
+    Balance,
+    #[error("interrupted reading the node ID")]
+    Info,
+    #[error("interrupted making an invoice for {amount}")]
+    Invoice { amount: Msat },
+    #[error("interrupted paying {payment_hash}; if it was sent, it may still settle")]
+    Pay { payment_hash: PaymentHash },
+    #[error("stopped waiting for payment {payment_hash}")]
+    Receive { payment_hash: PaymentHash },
+    #[error("interrupted starting the wallet; nothing was done")]
+    Start,
+}
+
+/// Ctrl-C presses, listened for before the wallet starts, so none is missed.
+struct Interrupts(Option<Signal>);
+
+impl Interrupts {
+    fn listen() -> Self {
+        Self(
+            signal(SignalKind::interrupt())
+                .inspect_err(|error| {
+                    eprintln!("warning: Ctrl-C will kill the wallet, not stop it: {error}");
+                })
+                .ok(),
+        )
+    }
+
+    /// `work`'s output, or `None` if Ctrl-C is pressed first.
+    async fn unless<T>(&mut self, work: impl Future<Output = T>) -> Option<T> {
+        let Some(presses) = &mut self.0 else {
+            return Some(work.await);
+        };
+        tokio::select! {
+            biased;
+            _ = presses.recv() => None,
+            done = work => Some(done),
+        }
+    }
+}
+
+/// Runs `f` on a started wallet, then stops the wallet. Ctrl-C while `f` runs ends it with
+/// `interrupted()` and still stops the wallet; while the wallet starts or stops, Ctrl-C quits. `f`'s result stands; a failure to stop is printed beside it.
+async fn with_wallet<T>(
     settings: &Settings,
-    f: impl FnOnce(&Wallet) -> Result<T, Box<dyn Error>>,
+    interrupted: impl Fn() -> Interrupted,
+    f: impl AsyncFnOnce(&Wallet) -> Result<T, Box<dyn Error>>,
 ) -> Result<T, Box<dyn Error>> {
-    let wallet = Wallet::start(settings)?;
-    let result = f(&wallet);
-    if let Err(stop) = wallet.stop() {
-        eprintln!("warning: {}", causes(&stop));
+    let mut interrupts = Interrupts::listen();
+    let wallet = interrupts
+        .unless(Wallet::start(settings, Handle::current()))
+        .await
+        .ok_or(Interrupted::Start)??;
+    let result = interrupts
+        .unless(f(&wallet))
+        .await
+        .unwrap_or_else(|| Err(interrupted().into()));
+    match interrupts.unless(wallet.stop()).await {
+        Some(Ok(())) => {}
+        Some(Err(stop)) => eprintln!("warning: {}", causes(&stop)),
+        None => eprintln!("warning: quit before the wallet stopped"),
     }
     result
 }
 
-fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
+async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
     let settings = Settings {
         data_dir: cli.data_dir,
         electrum_url: cli.electrum_url,
@@ -110,7 +168,12 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
     };
     match cli.command {
         Command::Balance => {
-            let report = with_wallet(&settings, |wallet| Ok(wallet.balance()?))?;
+            let report = with_wallet(
+                &settings,
+                || Interrupted::Balance,
+                async |wallet| Ok(wallet.balance().await?),
+            )
+            .await?;
             let balance = report.balance;
             print(
                 "the balance",
@@ -126,7 +189,12 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
             }
         }
         Command::Info => {
-            let node_id = with_wallet(&settings, |wallet| Ok(wallet.node_id()))?;
+            let node_id = with_wallet(
+                &settings,
+                || Interrupted::Info,
+                async |wallet| Ok(wallet.node_id()),
+            )
+            .await?;
             print("the node ID", node_id)?;
         }
         Command::Pay {
@@ -134,7 +202,12 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
             max_routing_fee_msat,
         } => {
             let max_fee = MaxRoutingFee(Msat(max_routing_fee_msat));
-            let sent = with_wallet(&settings, |wallet| Ok(wallet.pay(&invoice, max_fee)?))?;
+            let payment_hash = invoice.payment_hash();
+            let interrupted = || Interrupted::Pay { payment_hash };
+            let sent = with_wallet(&settings, interrupted, async |wallet| {
+                Ok(wallet.pay(&invoice, max_fee).await?)
+            })
+            .await?;
             let fee = sent
                 .fee
                 .map_or_else(|| "unknown".to_string(), |fee| fee.to_string());
@@ -155,12 +228,24 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
                 max_proportional: Ppm(max_liquidity_fee_ppm),
                 max_total: Msat(max_liquidity_fee_msat),
             };
-            let received = with_wallet(&settings, |wallet| {
-                let invoice = wallet.receive(amount, &limits, &description, expiry_secs)?;
+            let invoiced = Cell::new(None);
+            let interrupted = || {
+                invoiced
+                    .get()
+                    .map_or(Interrupted::Invoice { amount }, |payment_hash| {
+                        Interrupted::Receive { payment_hash }
+                    })
+            };
+            let received = with_wallet(&settings, interrupted, async |wallet| {
+                let invoice = wallet
+                    .receive(amount, &limits, &description, expiry_secs)
+                    .await?;
+                invoiced.set(Some(invoice.payment_hash()));
                 print(format!("the invoice for {amount}"), &invoice)?;
                 eprintln!("waiting for the payment; Ctrl-C stops waiting");
-                Ok(wallet.wait_for_payment(&invoice)?)
-            })?;
+                Ok(wallet.wait_for_payment(&invoice).await?)
+            })
+            .await?;
             let line = format!(
                 "received {}, the LSP withheld {}",
                 received.amount, received.withheld
@@ -172,11 +257,21 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
 }
 
 fn main() -> ExitCode {
-    match run(Cli::parse()) {
-        Ok(()) => ExitCode::SUCCESS,
+    // Multi-threaded: LDK Node and the wallet's event loop run on it.
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
         Err(error) => {
-            eprintln!("error: {}", causes(&*error));
-            ExitCode::FAILURE
+            eprintln!("error: starting a runtime: {error}");
+            return ExitCode::FAILURE;
         }
+    };
+    let result = runtime.block_on(run(Cli::parse()));
+    if let Err(error) = &result {
+        eprintln!("error: {}", causes(&**error));
     }
+    // Without dropping the runtime: what a quit left running ends with the process, as in a kill.
+    std::process::exit(i32::from(result.is_err()))
 }

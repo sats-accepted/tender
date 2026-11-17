@@ -10,6 +10,7 @@ use ldk_node::lightning::routing::router::RouteParametersConfig;
 use ldk_node::lightning_invoice::Bolt11Invoice;
 use ldk_node::lightning_types::payment::PaymentHash;
 use ldk_node::payment::{PaymentDetails, PaymentStatus};
+use tokio::task::JoinError;
 use wallet_core::amount::Msat;
 use wallet_core::fee_limit::MaxRoutingFee;
 
@@ -55,6 +56,12 @@ pub enum PayError {
         #[source]
         source: NodeError,
     },
+    #[error("sending payment {payment_hash}: the runtime shut down")]
+    Shutdown {
+        payment_hash: PaymentHash,
+        #[source]
+        source: JoinError,
+    },
     #[error("payment {payment_id} was sent but the node has no record of its amount")]
     Unrecorded { payment_id: PaymentId },
     #[error(
@@ -99,19 +106,27 @@ fn standing(payment: &PaymentDetails) -> Standing {
 }
 
 impl Wallet {
-    /// Pays `invoice` with routing fees held to `max_fee`, blocking until the payment
-    /// settles or an interrupt.
+    /// Pays `invoice` with routing fees held to `max_fee`, and waits until the payment
+    /// settles. Dropping the future ends the wait, not the payment.
     ///
     /// # Errors
     ///
     /// The invoice has expired, there is no usable channel, the send is refused, no route
-    /// within `max_fee` succeeds, or waiting fails.
-    pub fn pay(&self, invoice: &Bolt11Invoice, max_fee: MaxRoutingFee) -> Result<Sent, PayError> {
+    /// within `max_fee` succeeds, waiting fails, or the runtime shuts down.
+    pub async fn pay(
+        &self,
+        invoice: &Bolt11Invoice,
+        max_fee: MaxRoutingFee,
+    ) -> Result<Sent, PayError> {
         let payment_hash = invoice.payment_hash();
         if invoice.is_expired() {
             return Err(PayError::Expired { payment_hash });
         }
-        match self.channels() {
+        let shutdown = |source| PayError::Shutdown {
+            payment_hash,
+            source,
+        };
+        match self.channels().await.map_err(shutdown)? {
             Channels::None => return Err(PayError::NoChannel { payment_hash }),
             Channels::Unusable { waited } => {
                 return Err(PayError::Unusable {
@@ -131,10 +146,11 @@ impl Wallet {
         };
         // An earlier attempt at this invoice has the same ID; its failure is not this one's.
         self.events.forget(&PaymentId(payment_hash.0));
+        let sending = invoice.clone();
         let payment_id = self
-            .node
-            .bolt11_payment()
-            .send(invoice, Some(route))
+            .blocking(move |node| node.bolt11_payment().send(&sending, Some(route)))
+            .await
+            .map_err(shutdown)?
             .map_err(|source| PayError::Send {
                 payment_hash,
                 max_fee,
@@ -142,10 +158,11 @@ impl Wallet {
             })?;
         // The store, not an event, says how it stands: a failure left queued for an
         // earlier attempt at this invoice finds this attempt still pending.
-        self.wait_until(payment_hash, || {
+        self.wait_until(payment_hash, async || {
             let payment = self
-                .node
-                .payment(&payment_id)
+                .blocking(move |node| node.payment(&payment_id))
+                .await
+                .map_err(shutdown)?
                 .map_err(|source| PayError::Payment { payment_id, source })?
                 .ok_or(PayError::Unrecorded { payment_id })?;
             match standing(&payment) {
@@ -163,6 +180,7 @@ impl Wallet {
                 Standing::Unrecorded => Err(PayError::Unrecorded { payment_id }),
             }
         })
+        .await
     }
 }
 

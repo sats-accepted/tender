@@ -9,6 +9,7 @@ use ldk_node::lightning_invoice::{
 use ldk_node::lightning_types::payment::PaymentHash;
 use ldk_node::payment::{PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus};
 use ldk_node::{Node, NodeError, PaymentReceiveFailureReason};
+use tokio::task::JoinError;
 use wallet_core::amount::Msat;
 use wallet_core::fee_limit::{LiquidityFeeLimits, OpeningFeeCap};
 
@@ -46,6 +47,12 @@ pub enum ReceiveError {
         #[source]
         source: NodeError,
     },
+    #[error("making an invoice for {amount}: the runtime shut down")]
+    Shutdown {
+        amount: Msat,
+        #[source]
+        source: JoinError,
+    },
     #[error("the channel to the LSP was not usable within {waited:?} to receive {amount}")]
     Unusable { amount: Msat, waited: Duration },
 }
@@ -72,6 +79,12 @@ pub enum ArrivalError {
         payment_hash: PaymentHash,
         #[source]
         source: NodeError,
+    },
+    #[error("reading the node's payments while waiting for {payment_hash}: the runtime shut down")]
+    Shutdown {
+        payment_hash: PaymentHash,
+        #[source]
+        source: JoinError,
     },
     #[error("payment {payment_hash} was received but the node recorded no amount for it")]
     Unrecorded { payment_hash: PaymentHash },
@@ -157,8 +170,9 @@ impl Wallet {
     /// # Errors
     ///
     /// The description is too long, the channel does not become usable, the LSP's fee is
-    /// over the cap `limits` set, or buying the liquidity or making the invoice fails.
-    pub fn receive(
+    /// over the cap `limits` set, buying the liquidity or making the invoice fails, or the
+    /// runtime shuts down.
+    pub async fn receive(
         &self,
         amount: Msat,
         limits: &LiquidityFeeLimits,
@@ -172,7 +186,8 @@ impl Wallet {
                 source,
             })?;
         // A channel that does not come back is refused, not replaced by a second one.
-        let channels = match self.channels() {
+        let shutdown = |source| ReceiveError::Shutdown { amount, source };
+        let channels = match self.channels().await.map_err(shutdown)? {
             Channels::None => Vec::new(),
             Channels::Unusable { waited } => return Err(ReceiveError::Unusable { amount, waited }),
             Channels::Usable(channels) => channels,
@@ -181,16 +196,15 @@ impl Wallet {
             .iter()
             .filter(|channel| channel.is_usable)
             .map(|channel| Msat(channel.inbound_capacity_msat));
-        match route(amount, inbound) {
-            Route::Channel => self
-                .node
+        let route = route(amount, inbound);
+        let cap = limits.opening_fee_cap(amount);
+        self.blocking(move |node| match route {
+            Route::Channel => node
                 .bolt11_payment()
                 .receive(amount.0, &description, expiry_secs)
                 .map_err(|source| ReceiveError::ChannelInvoice { amount, source }),
             Route::Lsps2 => {
-                let cap = limits.opening_fee_cap(amount);
-                self.node
-                    .bolt11_payment()
+                node.bolt11_payment()
                     .receive_via_jit_channel(amount.0, &description, expiry_secs, Some(cap.fee().0))
                     .map_err(|source| match source {
                         NodeError::LiquidityFeeTooHigh => ReceiveError::FeeOverCap { amount, cap },
@@ -203,23 +217,35 @@ impl Wallet {
                         source => ReceiveError::Invoice { amount, source },
                     })
             }
-        }
+        })
+        .await
+        .map_err(shutdown)?
     }
 
-    /// Blocks until the payment for `invoice` is claimed or failed back, or until an
-    /// interrupt; a claim that follows a failed attempt wins.
+    /// Waits until the payment for `invoice` is claimed or failed back; a claim that follows a
+    /// failed attempt wins. Dropping the future ends the wait.
     ///
     /// # Errors
     ///
-    /// A payment failed back, the LSP's overcharge among them, an interrupt, or the node's
-    /// events or store fail.
-    pub fn wait_for_payment(&self, invoice: &Bolt11Invoice) -> Result<Received, ArrivalError> {
+    /// A payment failed back, the LSP's overcharge among them, the node's events or store
+    /// fail, or the runtime shuts down.
+    pub async fn wait_for_payment(
+        &self,
+        invoice: &Bolt11Invoice,
+    ) -> Result<Received, ArrivalError> {
         let payment_hash = invoice.payment_hash();
-        self.wait_until(payment_hash, || {
-            let payments = payments(&self.node).map_err(|source| ArrivalError::Payments {
-                payment_hash,
-                source,
-            })?;
+        self.wait_until(payment_hash, async || {
+            let payments = self
+                .blocking(payments)
+                .await
+                .map_err(|source| ArrivalError::Shutdown {
+                    payment_hash,
+                    source,
+                })?
+                .map_err(|source| ArrivalError::Payments {
+                    payment_hash,
+                    source,
+                })?;
             if let Some(received) = arrival(&payments, payment_hash) {
                 return received.map(Some);
             }
@@ -227,6 +253,7 @@ impl Wallet {
                 .take_receive_failure(&payment_hash)
                 .map_or(Ok(None), |reason| Err(failed_back(payment_hash, reason)))
         })
+        .await
     }
 }
 

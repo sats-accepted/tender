@@ -1277,6 +1277,7 @@ dependencies = [
  "clap",
  "serde_json",
  "thiserror",
+ "tokio",
  "wallet-core",
  "wallet-node",
  "wallet-regtest",

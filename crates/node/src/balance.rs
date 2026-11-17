@@ -5,14 +5,19 @@ use std::collections::HashSet;
 use ldk_node::lightning::ln::channel_state::ChannelShutdownState;
 use ldk_node::lightning::ln::types::ChannelId;
 use ldk_node::{BalanceDetails, ChannelDetails, LightningBalance, NodeError};
+use tokio::task::JoinError;
 use wallet_core::amount::{Msat, Sat};
 use wallet_core::balance::Balance;
 
 use crate::Wallet;
 
 #[derive(Debug, thiserror::Error)]
-#[error("syncing the node with the chain before reading its balance")]
-pub struct BalanceError(#[source] NodeError);
+pub enum BalanceError {
+    #[error("reading the balance: the runtime shut down")]
+    Shutdown(#[source] JoinError),
+    #[error("syncing the node with the chain before reading its balance")]
+    Sync(#[source] NodeError),
+}
 
 /// The balance, and whether funds exist that it leaves out.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -94,12 +99,16 @@ impl Wallet {
     /// # Errors
     ///
     /// The node fails to sync with the chain, without which a close made while it was
-    /// offline would go unseen.
-    pub fn balance(&self) -> Result<BalanceReport, BalanceError> {
-        self.node.sync_wallets().map_err(BalanceError)?;
-        // Channels first: a payment settling between the reads is missed, never counted twice.
-        let listed: Vec<Listed> = self.node.list_channels().iter().map(Listed::from).collect();
-        Ok(report(&listed, &self.node.list_balances()))
+    /// offline would go unseen, or the runtime shuts down.
+    pub async fn balance(&self) -> Result<BalanceReport, BalanceError> {
+        self.blocking(|node| {
+            node.sync_wallets().map_err(BalanceError::Sync)?;
+            // Channels first: a payment settling between the reads is missed, never counted twice.
+            let listed: Vec<Listed> = node.list_channels().iter().map(Listed::from).collect();
+            Ok(report(&listed, &node.list_balances()))
+        })
+        .await
+        .map_err(BalanceError::Shutdown)?
     }
 }
 

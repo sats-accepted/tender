@@ -112,4 +112,5 @@ configs:
       min_payment_size_msat = 1000000
       max_payment_size_msat = 1000000000
       client_trusts_lsp = false
-      disable_client_reserve = false
+      # Spec 00, One balance: the wallet can send all of its side.
+      disable_client_reserve = true

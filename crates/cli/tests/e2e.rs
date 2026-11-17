@@ -181,10 +181,10 @@ fn the_first_receive_opens_a_jit_channel_and_the_wallet_pays_over_it() -> Result
     let paid = wallet.run(&["pay", invoice, "--max-routing-fee-msat", "5000"])?;
     assert_eq!(paid, "paid 10000000 msat, routing fee 1000 msat");
 
-    // 51,000 sat received less the channel's 1,000 sat reserve, less 10,001 sat sent.
+    // 51,000 sat received less 10,001 sat sent: the LSP holds no reserve against the wallet.
     assert_eq!(
         wallet.run(&["balance"])?,
-        "39999000 msat spendable, 0 msat pending"
+        "40999000 msat spendable, 0 msat pending"
     );
     Ok(())
 }

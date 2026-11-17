@@ -130,8 +130,10 @@ see channels.
 ### One balance
 
 - The balance the user sees is what the wallet can spend: its side of the
-  channel, less the reserve the LSP holds against it and any payment on its
-  way out. On-chain funds the wallet receives are spliced into the channel,
+  channel, less any payment on its way out. The LSP holds no channel reserve
+  against the wallet, so the user can send the whole balance; a reserve would
+  show only as funds the user owns but cannot spend, for a reason no user
+  needs to know. On-chain funds the wallet receives are spliced into the channel,
   and on-chain sends are spliced out of it. The wallet does not show the user
   a separate on-chain balance.
 - An amount that is on its way but not yet spendable (a splice-in waiting for
@@ -208,6 +210,8 @@ to:
   transaction confirms, across all its clients;
 - negotiate zero-fee commitments, and get a force-close of the wallet's
   channel confirmed when asked;
+- open its channel with no reserve held against the wallet, carrying the risk
+  that a client broadcasts an old state with nothing of its own to lose;
 - be reachable whenever the wallet sends or receives, since every payment
   crosses its channel.
 
@@ -242,6 +246,7 @@ service.
 | A splice or open fails after it is signed | The incoming payment is not claimed and fails back at its expiry | The payer keeps it |
 | LSP double-spends a zero-confirmation open | The new channel and the payment received through it disappear | The LSP. This is the trust the wallet places in it, and the reason it is placed in the LSP only |
 | LSP double-spends its input to a zero-confirmation splice, on purpose or because it reused a coin it had not reserved | The splice never confirms. The old funding output is still unspent, but the wallet's commitments on it were revoked by the updates made after the splice locked, so the channel can only be closed by the LSP or on a revoked state | The LSP can take the whole channel balance, not only what the splice added (inference from how splicing reuses commitment numbers; not traced in LDK's code) |
+| The wallet broadcasts a revoked state | Nothing; only a buggy or malicious wallet does this | The LSP claims the state's outputs with the revocation key. With no reserve the wallet's side of that state may be empty, so the wallet risks nothing by trying: this is the risk the LSP accepts for its clients |
 | RGS snapshot unavailable | Sends route on the last snapshot applied, or fail with a named error on a cold start | Unaffected |
 | Wallet state lost, seed kept | See Open Questions | See Open Questions |
 
@@ -271,8 +276,8 @@ ldk-node#993, bdk_wallet#259, ldk-node#1037, Optech #392, rbitcoin, LDK
 Node's LSPS2 client, bLIP-52's fee formula, LDK Server's pin, LDK 0.3-rc3's
 splice depth, LDK Node's chain source checks and electrs, read on
 2026-11-16, and the entries on LDK Node's inbound channel type, its
-SQLite store, its fail-back of an overcharged payment and its send,
-read on 2026-11-17.
+SQLite store, its fail-back of an overcharged payment, its send and its
+zero-reserve LSPS2 channels, read on 2026-11-17.
 
 - bLIP-52 (LSPS2), "Flow (LSP Trusts Client Model)": "The LSP recognizes the
   next hop SCID as being a JIT channel request, and opens a 0-confirmation
@@ -494,6 +499,13 @@ read on 2026-11-17.
   an invalid invoice or amount, and a stopped node, before that. On the harness, a node
   sending right after it starts, before its channel with the LSP is
   reestablished, fails with `RouteNotFound`.
+- LDK Node `179b4b2`'s LSPS2 service opens a JIT channel with
+  `create_channel_to_trusted_peer_0reserve` when `disable_client_reserve` is
+  set (`src/liquidity/service/lsps2.rs:495`), documented as allowing "clients
+  to try to steal your channel balance with no financial penalty, so this
+  should only be set if you trust your clients" (`lsps2.rs:101-108`). LDK
+  Server `d7e7a2e` exposes it as `[liquidity.lsps2_service]
+  disable_client_reserve` (`contrib/ldk-server-config.toml:141-145`).
 - LDK Node `179b4b2`'s SQLite store comes from `rusqlite` 0.31 with SQLite
   bundled (`Cargo.toml:109`), and the SQLite it bundles is under
   RUSTSEC-2026-0459, fixed in `libsqlite3-sys` 0.39 for `rusqlite` 0.41. Its
@@ -591,9 +603,6 @@ read on 2026-11-17.
   feerate would bring back the disagreement this spec rejects. Settled by an
   LDK Node hook that refuses an inbound channel by type, or a check once the
   channel exists and what the wallet does on a mismatch.
-- **The channel reserve.** Phoenix-like UX wants no reserve held against the
-  user. Settled by what the LSP requires and what LDK Node main allows on a
-  zero-fee commitment channel.
 - **The main revision.** Both ends pin LDK Node `179b4b2` (Evidence). Most of
   the Evidence on LDK Node reads 0.7.1; every claim it makes is re-read at
   `179b4b2`, coin selection first.

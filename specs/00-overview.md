@@ -257,11 +257,14 @@ service.
   the per-contribution splice depths are in no release of LDK Node. The
   per-contribution depths need LDK 0.3-rc4 or later; until both ends pin
   such a revision, the splice depth rule under "Zero confirmations" cannot
-  hold (Open Questions). Both pin
+  hold (Open Questions). Both run
   the same revision, and LDK Server is built against it: splicing moved
   feature bits between LDK 0.2 and 0.3 (Optech Newsletter #392), and two
-  ends on different revisions can fail to splice. Every pre-release
-  dependency is pinned to the commit its Evidence was read at.
+  ends on different revisions can fail to splice. Where the wallet needs
+  LDK Node to do more, it pins that revision plus its own patches, carried
+  in a fork and offered upstream, which change what LDK Node tells the
+  wallet and nothing it says to a peer. Every pre-release dependency is
+  pinned to the commit its Evidence was read at.
 - Fee limits are parameters the user sets, never constants in code.
 - Zero-confirmation trust is per peer and granted to the LSP alone.
 - Amounts are integers: millisatoshis or satoshis, the unit in the type.
@@ -276,8 +279,9 @@ ldk-node#993, bdk_wallet#259, ldk-node#1037, Optech #392, rbitcoin, LDK
 Node's LSPS2 client, bLIP-52's fee formula, LDK Server's pin, LDK 0.3-rc3's
 splice depth, LDK Node's chain source checks and electrs, read on
 2026-11-16, and the entries on LDK Node's inbound channel type, its
-SQLite store, its fail-back of an overcharged payment, its send and its
-zero-reserve LSPS2 channels, read on 2026-11-17.
+SQLite store, its fail-back of an overcharged payment, its send, its
+zero-reserve LSPS2 channels and the wallet's LDK Node fork, read on
+2026-11-17.
 
 - bLIP-52 (LSPS2), "Flow (LSP Trusts Client Model)": "The LSP recognizes the
   next hop SCID as being a JIT channel request, and opens a 0-confirmation
@@ -506,6 +510,30 @@ zero-reserve LSPS2 channels, read on 2026-11-17.
   should only be set if you trust your clients" (`lsps2.rs:101-108`). LDK
   Server `d7e7a2e` exposes it as `[liquidity.lsps2_service]
   disable_client_reserve` (`contrib/ldk-server-config.toml:141-145`).
+- The wallet's LDK Node is `b94c8d3` on the maintainer's fork
+  (`github.com/amackillop/ldk-node`, branch `inbound-payment-failed`):
+  upstream `179b4b2` plus one commit, to be offered upstream, that queues
+  `Event::PaymentReceiveFailed` from LDK's `HTLCHandlingFailed` with a
+  `Receive` type, carrying a `PaymentReceiveFailureReason` that names LDK
+  Node's own refusals, `ExcessiveSkimmedFee { counterparty_skimmed_fee_msat,
+  max_total_opening_fee_msat }` among them (`src/event.rs`). It changes no
+  message to a peer. LDK raises `HTLCHandlingFailed` for every inbound HTLC
+  it fails back, `fail_htlc_backwards` included
+  (`lightning/src/ln/channelmanager.rs:9366-9390` and
+  `fail_htlc_backwards_internal` at `d7a9806`). The event is `Event` variant
+  255 (`src/event.rs:411` at `b94c8d3`), clear of the numbers upstream
+  assigns next: `Event`'s reader fails on a variant it does not know
+  (`DecodeError::UnknownRequiredFeature`,
+  `lightning/src/util/ser_macros.rs:1315` at `d7a9806`). Renumbering it
+  upstream needs a drained queue or a reader that also accepts 255. The fork
+  keeps a reason in memory until its event is queued
+  (`src/event.rs:1640-1662`), so a replay within one run still carries it;
+  after a restart a replay reports `Other`. Inference from LDK handling each
+  event in turn (`process_events_body!`,
+  `lightning/src/ln/channelmanager.rs:3541-3600` at `d7a9806`), unchecked on
+  the harness: a part of a multi-part payment after the first, or a retry
+  already queued behind the first attempt, reports `Other` or the other
+  attempt's reason.
 - LDK Node `179b4b2`'s SQLite store comes from `rusqlite` 0.31 with SQLite
   bundled (`Cargo.toml:109`), and the SQLite it bundles is under
   RUSTSEC-2026-0459, fixed in `libsqlite3-sys` 0.39 for `rusqlite` 0.41. Its

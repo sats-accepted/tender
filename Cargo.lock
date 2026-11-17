@@ -468,7 +468,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -665,7 +665,7 @@ dependencies = [
 [[package]]
 name = "ldk-node"
 version = "0.8.0+git"
-source = "git+https://github.com/lightningdevkit/ldk-node?rev=179b4b263762155a7ff515ddad7e757a80807fd5#179b4b263762155a7ff515ddad7e757a80807fd5"
+source = "git+https://github.com/amackillop/ldk-node?rev=b94c8d3f401ddd7d38a1110c888d57dce269522c#b94c8d3f401ddd7d38a1110c888d57dce269522c"
 dependencies = [
  "async-trait",
  "base64 0.22.1",

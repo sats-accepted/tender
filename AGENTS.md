@@ -86,6 +86,14 @@ checkout a network of its own to drive by hand with `just wallet`.
   tool's default.
 
 ## Guidelines
+- **No shortcuts.** Build the design that is right for the finished wallet,
+  never one that only holds for the surface in front of you: the CLI comes
+  first because it is easy to exercise, not because it sets the bar. A
+  library that a CLI, an API and a mobile app all wrap must be as robust and
+  fast as the protocol allows. When a dependency forces a workaround (a poll
+  for something that should be an event, a guess for something it should
+  report), fix the dependency upstream, carry the patch in our fork until it
+  lands, and remove the workaround.
 - **Pure core, thin effectful shell.** Put the logic in pure, unit-testable
   modules with no I/O, no clock, no randomness and no network. The shell owns
   the node, the LSP connection, the chain source and the disk, and passes
@@ -96,8 +104,10 @@ checkout a network of its own to drive by hand with `just wallet`.
   touching the core.
 - **Build to a caller.** A type, function, dependency or recipe lands only when
   the current milestone's path calls it, in the same commit or the next. Tests
-  are not callers. A shape the spec describes but the path does not need waits
-  in `FUTURE.md`.
+  are not callers. The node library's public API is a caller of what every
+  surface will need from it, such as its async methods and its event
+  subscription, even before a surface uses them. A shape the spec describes
+  but no path or library API needs waits in `FUTURE.md`.
 - **The user sets the price.** Every fee the wallet can be charged (an LSP's
   channel-opening fee, a routing fee, an on-chain fee rate) is checked against
   a limit the user sets before the wallet accepts it. A limit is a parameter,

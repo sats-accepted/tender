@@ -17,7 +17,7 @@ declare -A grpc_port=([lsp]=13536 [payer]=13537)
 nodes=(lsp payer)
 
 usage() {
-    echo "usage: $0 up | down | mine [blocks] | fund <node> <sats> | cli <node> <args...> | bitcoin-cli <args...> | build | busy | wallet <args...>" >&2
+    echo "usage: $0 up | down | mine [blocks] | fund <node> <sats> | cli <node> <args...> | build | wallet <args...>" >&2
     exit 2
 }
 
@@ -212,15 +212,6 @@ build() {
     (cd "$repo" && cargo build -q -p wallet-cli)
 }
 
-# Whether anything answers on one of the harness's fixed ports, this harness or another.
-busy() {
-    local port
-    for port in "$rpc_port" "$p2p_port" "$electrum_port" "${ln_port[@]}" "${grpc_port[@]}"; do
-        if (exec 3<> "/dev/tcp/127.0.0.1/$port") 2> /dev/null; then return 0; fi
-    done
-    return 1
-}
-
 # The wallet CLI, pointed at the harness's LSP and electrs; it replaces this shell.
 wallet() {
     local lsp_id
@@ -237,9 +228,7 @@ case "${1:-} $#" in
     "mine 1") mine 1 ;;
     "mine 2") mine "$2" ;;
     "fund 3") fund "$2" "$3" ;;
-    bitcoin-cli\ *) "${rpc[@]}" "${@:2}" ;;
     "build 1") build ;;
-    "busy 1") busy ;;
     cli\ [2-9] | cli\ [1-9][0-9]) node_cli "$2" "${@:3}" ;;
     wallet\ *) wallet "${@:2}" ;;
     *) usage ;;

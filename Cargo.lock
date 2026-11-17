@@ -1275,9 +1275,11 @@ name = "wallet-cli"
 version = "0.0.1"
 dependencies = [
  "clap",
+ "serde_json",
  "thiserror",
  "wallet-core",
  "wallet-node",
+ "wallet-regtest",
 ]
 
 [[package]]
@@ -1292,6 +1294,14 @@ dependencies = [
  "thiserror",
  "tokio",
  "wallet-core",
+]
+
+[[package]]
+name = "wallet-regtest"
+version = "0.0.1"
+dependencies = [
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]

@@ -74,9 +74,9 @@ regtest-fund node sats:
 regtest-cli node *args:
     scripts/regtest cli "$@"
 
-# Milestone 1 end to end on a fresh harness under .e2e/: receive over a JIT channel, then pay
-e2e:
-    scripts/e2e
+# The e2e scenarios, each on a regtest network of its own in Docker; a filter picks some
+e2e filter="": images
+    cargo test -p wallet-cli --test e2e -- --ignored {{quote(filter)}}
 
 # Run the wallet CLI against the regtest harness
 [positional-arguments]

@@ -1,5 +1,7 @@
-//! Spec 00, Liquidity: a receive through LSPS2, refused before any invoice
-//! exists when the LSP's fee is over the user's limits.
+//! Spec 00, Liquidity: a receive over the channel when it has room, and otherwise through
+//! LSPS2, refused before any invoice exists when the LSP's fee is over the user's limits.
+
+use std::time::Duration;
 
 use ldk_node::lightning::ln::channelmanager::PaymentId;
 use ldk_node::lightning_invoice::{
@@ -11,11 +13,19 @@ use ldk_node::{Event, NodeError};
 use wallet_core::amount::Msat;
 use wallet_core::fee_limit::{LiquidityFeeLimits, OpeningFeeCap};
 
-use crate::Wallet;
+use wallet_core::receive::{Route, route};
+
 use crate::wait::WaitError;
+use crate::{Channels, Wallet};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ReceiveError {
+    #[error("making an invoice for {amount} over the channel")]
+    ChannelInvoice {
+        amount: Msat,
+        #[source]
+        source: NodeError,
+    },
     #[error("the description {description:?} does not fit in an invoice")]
     Description {
         description: String,
@@ -37,6 +47,8 @@ pub enum ReceiveError {
         #[source]
         source: NodeError,
     },
+    #[error("the channel to the LSP was not usable within {waited:?} to receive {amount}")]
+    Unusable { amount: Msat, waited: Duration },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -86,12 +98,13 @@ fn withheld(payment: &PaymentDetails) -> Msat {
 }
 
 impl Wallet {
-    /// An invoice for `amount` through a JIT channel, bought only within `limits`.
+    /// An invoice for `amount`: over a channel with room for it, or else through a JIT
+    /// channel bought only within `limits`.
     ///
     /// # Errors
     ///
-    /// The description is too long, the LSP's fee is over the cap `limits` set, or buying
-    /// the liquidity or making the invoice fails.
+    /// The description is too long, the channel does not become usable, the LSP's fee is
+    /// over the cap `limits` set, or buying the liquidity or making the invoice fails.
     pub fn receive(
         &self,
         amount: Msat,
@@ -99,32 +112,45 @@ impl Wallet {
         description: &str,
         expiry_secs: u32,
     ) -> Result<Bolt11Invoice, ReceiveError> {
-        let cap = limits.opening_fee_cap(amount);
-        let description = Description::new(description.to_string()).map_err(|source| {
-            ReceiveError::Description {
+        let description = Description::new(description.to_string())
+            .map(Bolt11InvoiceDescription::Direct)
+            .map_err(|source| ReceiveError::Description {
                 description: description.to_string(),
                 source,
+            })?;
+        // A channel that does not come back is refused, not replaced by a second one.
+        let channels = match self.channels() {
+            Channels::None => Vec::new(),
+            Channels::Unusable { waited } => return Err(ReceiveError::Unusable { amount, waited }),
+            Channels::Usable(channels) => channels,
+        };
+        let inbound = channels
+            .iter()
+            .filter(|channel| channel.is_usable)
+            .map(|channel| Msat(channel.inbound_capacity_msat));
+        match route(amount, inbound) {
+            Route::Channel => self
+                .node
+                .bolt11_payment()
+                .receive(amount.0, &description, expiry_secs)
+                .map_err(|source| ReceiveError::ChannelInvoice { amount, source }),
+            Route::Lsps2 => {
+                let cap = limits.opening_fee_cap(amount);
+                self.node
+                    .bolt11_payment()
+                    .receive_via_jit_channel(amount.0, &description, expiry_secs, Some(cap.fee().0))
+                    .map_err(|source| match source {
+                        NodeError::LiquidityFeeTooHigh => ReceiveError::FeeOverCap { amount, cap },
+                        NodeError::LiquidityRequestFailed
+                        | NodeError::LiquiditySourceUnavailable => ReceiveError::Liquidity {
+                            amount,
+                            cap,
+                            source,
+                        },
+                        source => ReceiveError::Invoice { amount, source },
+                    })
             }
-        })?;
-        self.node
-            .bolt11_payment()
-            .receive_via_jit_channel(
-                amount.0,
-                &Bolt11InvoiceDescription::Direct(description),
-                expiry_secs,
-                Some(cap.fee().0),
-            )
-            .map_err(|source| match source {
-                NodeError::LiquidityFeeTooHigh => ReceiveError::FeeOverCap { amount, cap },
-                NodeError::LiquidityRequestFailed | NodeError::LiquiditySourceUnavailable => {
-                    ReceiveError::Liquidity {
-                        amount,
-                        cap,
-                        source,
-                    }
-                }
-                source => ReceiveError::Invoice { amount, source },
-            })
+        }
     }
 
     /// Blocks until the payment for `invoice` is claimed, or until an interrupt. A payment

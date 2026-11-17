@@ -1,8 +1,7 @@
 //! Spec 00, Fees the user sets: a send whose routing fee is held to the user's limit.
 
 use std::fmt;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ldk_node::lightning::events::PaymentFailureReason;
 use ldk_node::lightning::ln::channelmanager::PaymentId;
@@ -14,12 +13,8 @@ use ldk_node::{Event, NodeError};
 use wallet_core::amount::Msat;
 use wallet_core::fee_limit::MaxRoutingFee;
 
-use crate::Wallet;
 use crate::wait::WaitError;
-
-/// How long a started node may take to reestablish its channel before a send gives up.
-const RECONNECT: Duration = Duration::from_secs(30);
-const POLL: Duration = Duration::from_millis(100);
+use crate::{Channels, Wallet};
 
 /// Why LDK gave up on a payment, as it said, if it said.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -121,7 +116,16 @@ impl Wallet {
         if invoice.is_expired() {
             return Err(PayError::Expired { payment_hash });
         }
-        self.usable(payment_hash)?;
+        match self.channels() {
+            Channels::None => return Err(PayError::NoChannel { payment_hash }),
+            Channels::Unusable { waited } => {
+                return Err(PayError::Unusable {
+                    payment_hash,
+                    waited,
+                });
+            }
+            Channels::Usable(_) => {}
+        }
         // Again: the invoice can expire during the wait.
         if invoice.is_expired() {
             return Err(PayError::Expired { payment_hash });
@@ -164,28 +168,6 @@ impl Wallet {
             .as_ref()
             .and_then(sent)
             .ok_or(PayError::Unrecorded { payment_id })
-    }
-
-    /// Waits for a channel to be usable: a node just started routes nothing until its
-    /// channel with the LSP is reestablished.
-    fn usable(&self, payment_hash: PaymentHash) -> Result<(), PayError> {
-        let deadline = Instant::now() + RECONNECT;
-        loop {
-            let channels = self.node.list_channels();
-            if channels.is_empty() {
-                return Err(PayError::NoChannel { payment_hash });
-            }
-            if channels.iter().any(|channel| channel.is_usable) {
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
-                return Err(PayError::Unusable {
-                    payment_hash,
-                    waited: RECONNECT,
-                });
-            }
-            thread::sleep(POLL);
-        }
     }
 }
 

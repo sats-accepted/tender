@@ -236,7 +236,7 @@ service.
 | LSP quotes over the user's limit | The receive is refused before an invoice exists, with the limit only; the quote is not known to the wallet (Open Questions) | Nothing moved |
 | The amount is outside every quote's payment-size range | The receive is refused before an invoice exists, as a failed liquidity request; the range is not known to the wallet (Open Questions) | Nothing moved |
 | No route to the payee within the user's routing-fee limit | The send is refused with the limit; LDK Node does not say that no route fit (Evidence) | Nothing moved |
-| The channel to the LSP is not reestablished after a start | The send waits briefly for it, then is refused | Nothing moved |
+| The channel to the LSP is not reestablished after a start | A send or receive waits briefly for it, then is refused; a receive never buys a second channel for it | Nothing moved |
 | LSP withholds more than it quoted | The payment is failed back. The wallet is not told, so a receive waiting on it keeps waiting (Open Questions) | The payer keeps it; the LSP's splice or channel, if made, holds only the LSP's funds |
 | The wallet disconnects or rejects the open before it is signed, or the splice fails before `tx_signatures` | The LSP fails the payment back at once with `temporary_channel_failure` (bLIP-52 §5 for an open, lightning/blips#65 for a splice), so the payer can retry | The payer keeps it |
 | A splice or open fails after it is signed | The incoming payment is not claimed and fails back at its expiry | The payer keeps it |

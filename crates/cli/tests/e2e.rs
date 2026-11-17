@@ -1,5 +1,6 @@
 //! Spec 00 end to end on regtest, driving the wallet's CLI against a network of its own:
-//! the first receive opens a JIT channel from the LSP, then the wallet pays over it.
+//! the first receive opens a JIT channel from the LSP, a second one that fits goes over
+//! that channel, then the wallet pays over it.
 
 use std::error::Error;
 use std::io::{BufRead, BufReader, Read};
@@ -87,21 +88,16 @@ fn lines(stdout: ChildStdout) -> Receiver<String> {
     receiver
 }
 
-#[test]
-#[ignore = "needs Docker and just images; run with just e2e"]
-fn the_first_receive_opens_a_jit_channel_and_the_wallet_pays_over_it() -> Result<(), Box<dyn Error>>
-{
-    let project = Project::up()?;
-    project.bootstrap()?;
-    let lsp_id = project.lsp_id()?;
-    project.connect_payer(&lsp_id)?;
-    let wallet = Wallet::new(&project, &lsp_id)?;
-
-    // The LSP's terms charge their 1,000 sat minimum for the JIT channel.
-    let args = ["receive", "50000000", "--max-liquidity-fee-ppm", "20000"];
+/// Runs `wallet receive amount_msat`, has the payer pay the invoice it prints, and returns
+/// what it printed once the payment arrived.
+fn receive(
+    wallet: &Wallet,
+    project: &Project,
+    amount_msat: &str,
+) -> Result<String, Box<dyn Error>> {
     let mut receive = Running(
         wallet
-            .command(&args)
+            .command(&["receive", amount_msat, "--max-liquidity-fee-ppm", "20000"])
             .args(["--max-liquidity-fee-msat", "2000000"])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -125,10 +121,42 @@ fn the_first_receive_opens_a_jit_channel_and_the_wallet_pays_over_it() -> Result
             .read_to_string(&mut stderr)?;
         return Err(format!("receive failed: {stderr}").into());
     }
+    Ok(received)
+}
+
+/// How many channels the LSP has opened, which are the wallet's: the payer opened its own.
+fn opened_by_lsp(project: &Project) -> Result<usize, Box<dyn Error>> {
+    let channels = project.node("lsp", &["list-channels"])?;
+    let channels = channels["channels"]
+        .as_array()
+        .ok_or("the LSP listed no channels")?;
+    Ok(channels
+        .iter()
+        .filter(|channel| channel["is_outbound"].as_bool() == Some(true))
+        .count())
+}
+
+#[test]
+#[ignore = "needs Docker and just images; run with just e2e"]
+fn the_first_receive_opens_a_jit_channel_and_the_wallet_pays_over_it() -> Result<(), Box<dyn Error>>
+{
+    let project = Project::up()?;
+    project.bootstrap()?;
+    let lsp_id = project.lsp_id()?;
+    project.connect_payer(&lsp_id)?;
+    let wallet = Wallet::new(&project, &lsp_id)?;
+
+    // The LSP's terms charge their 1,000 sat minimum for the JIT channel.
+    let first = receive(&wallet, &project, "50000000")?;
     assert_eq!(
-        received,
+        first,
         "received 49000000 msat, the LSP withheld 1000000 msat"
     );
+
+    // The LSP over-provisions by 10%, so 2,000 sat fits the channel: no fee, no second one.
+    let second = receive(&wallet, &project, "2000000")?;
+    assert_eq!(second, "received 2000000 msat, the LSP withheld 0 msat");
+    assert_eq!(opened_by_lsp(&project)?, 1);
 
     // The send crosses the LSP's hop to the payer, which costs 1,000 msat.
     let invoice = project.node("payer", &["bolt11-receive", "10000sat", "-d", "e2e"])?;
@@ -138,10 +166,10 @@ fn the_first_receive_opens_a_jit_channel_and_the_wallet_pays_over_it() -> Result
     let paid = wallet.run(&["pay", invoice, "--max-routing-fee-msat", "5000"])?;
     assert_eq!(paid, "paid 10000000 msat, routing fee 1000 msat");
 
-    // 49,000 sat less the channel's 1,000 sat reserve, less 10,001 sat sent.
+    // 51,000 sat received less the channel's 1,000 sat reserve, less 10,001 sat sent.
     assert_eq!(
         wallet.run(&["balance"])?,
-        "37999000 msat spendable, 0 msat pending"
+        "39999000 msat spendable, 0 msat pending"
     );
     Ok(())
 }

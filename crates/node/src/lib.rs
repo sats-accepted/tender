@@ -8,6 +8,8 @@ mod settings;
 mod wait;
 
 use std::path::Path;
+use std::thread;
+use std::time::{Duration, Instant};
 
 pub use balance::{BalanceError, BalanceReport};
 use ldk_node::bitcoin::Network;
@@ -16,7 +18,7 @@ use ldk_node::config::{AnchorChannelsConfig, Config};
 use ldk_node::entropy::{EntropyError, NodeEntropy};
 pub use ldk_node::lightning::ln::msgs::SocketAddress;
 pub use ldk_node::lightning_invoice::Bolt11Invoice;
-use ldk_node::{BuildError, Builder, Node, NodeError};
+use ldk_node::{BuildError, Builder, ChannelDetails, Node, NodeError};
 pub use pay::{PayError, Sent};
 pub use receive::{ArrivalError, ReceiveError, Received};
 pub use settings::{DataDir, ElectrumUrl, Lsp, Settings, SettingsError};
@@ -73,7 +75,19 @@ pub fn config(settings: &Settings) -> Config {
 /// A running node.
 pub struct Wallet {
     data_dir: DataDir,
+    lsp: PublicKey,
     node: Node,
+}
+
+/// How long a started node may take to reestablish its channel with the LSP.
+const RECONNECT: Duration = Duration::from_secs(30);
+const POLL: Duration = Duration::from_millis(100);
+
+/// The wallet's channels with the LSP, once one is usable.
+pub(crate) enum Channels {
+    None,
+    Unusable { waited: Duration },
+    Usable(Vec<ChannelDetails>),
 }
 
 impl Wallet {
@@ -114,8 +128,32 @@ impl Wallet {
         })?;
         Ok(Self {
             data_dir: settings.data_dir.clone(),
+            lsp: settings.lsp.node_id,
             node,
         })
+    }
+
+    /// The wallet's channels with the LSP, once one is usable or after `RECONNECT`.
+    pub(crate) fn channels(&self) -> Channels {
+        let deadline = Instant::now() + RECONNECT;
+        loop {
+            let channels: Vec<ChannelDetails> = self
+                .node
+                .list_channels()
+                .into_iter()
+                .filter(|channel| channel.counterparty.node_id == self.lsp)
+                .collect();
+            if channels.is_empty() {
+                return Channels::None;
+            }
+            if channels.iter().any(|channel| channel.is_usable) {
+                return Channels::Usable(channels);
+            }
+            if Instant::now() >= deadline {
+                return Channels::Unusable { waited: RECONNECT };
+            }
+            thread::sleep(POLL);
+        }
     }
 
     pub fn node_id(&self) -> PublicKey {

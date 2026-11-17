@@ -280,8 +280,8 @@ Node's LSPS2 client, bLIP-52's fee formula, LDK Server's pin, LDK 0.3-rc3's
 splice depth, LDK Node's chain source checks and electrs, read on
 2026-11-16, and the entries on LDK Node's inbound channel type, its
 SQLite store, its fail-back of an overcharged payment, its send, its
-zero-reserve LSPS2 channels, its store-before-event ordering and the
-wallet's LDK Node fork, read on 2026-11-17.
+zero-reserve LSPS2 channels, its store-before-event ordering, the
+wallet's LDK Node fork and the chrono advisory, read on 2026-11-17.
 
 - bLIP-52 (LSPS2), "Flow (LSP Trusts Client Model)": "The LSP recognizes the
   next hop SCID as being a JIT channel request, and opens a 0-confirmation
@@ -546,6 +546,15 @@ wallet's LDK Node fork, read on 2026-11-17.
   the harness: a part of a multi-part payment after the first, or a retry
   already queued behind the first attempt, reports `Other` or the other
   attempt's reason.
+- RUSTSEC-2026-0543 (2026-09-14, informational "unmaintained", no patched
+  version; chronotope/chrono#1768) marks every chrono release unmaintained,
+  with jiff and time as alternatives. The wallet does not depend on chrono:
+  LDK Node `179b4b2` does (`Cargo.toml:116`), for log timestamps
+  (`src/logger.rs:19`), and so does lightning-liquidity at `d7a9806`
+  (`Cargo.toml:32`), for LSPS0 timestamps (`src/lsps0/ser.rs:239-274`). No
+  issue or pull request on either repository replaces it (GitHub search,
+  2026-11-17). `deny.toml` ignores the advisory by ID and bans chrono under
+  any other parent; both go when LDK drops chrono.
 - LDK Node `179b4b2`'s SQLite store comes from `rusqlite` 0.31 with SQLite
   bundled (`Cargo.toml:109`), and the SQLite it bundles is under
   RUSTSEC-2026-0459, fixed in `libsqlite3-sys` 0.39 for `rusqlite` 0.41. Its

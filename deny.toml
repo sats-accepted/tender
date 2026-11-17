@@ -6,9 +6,16 @@ targets = ["x86_64-unknown-linux-gnu"]
 
 [advisories]
 yanked = "deny"
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono: unmaintained, not vulnerable; only LDK Node and lightning-liquidity use it" },
+]
 
 [bans]
 multiple-versions = "warn"
+deny = [
+    # RUSTSEC-2026-0543 is ignored only for these parents (spec 00, Evidence).
+    { crate = "chrono", wrappers = ["ldk-node", "lightning-liquidity"] },
+]
 
 [licenses]
 allow = [

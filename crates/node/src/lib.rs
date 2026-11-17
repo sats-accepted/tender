@@ -8,6 +8,7 @@ mod settings;
 mod wait;
 
 use std::path::Path;
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -22,6 +23,8 @@ use ldk_node::{BuildError, Builder, ChannelDetails, Node, NodeError};
 pub use pay::{PayError, Sent};
 pub use receive::{ArrivalError, ReceiveError, Received};
 pub use settings::{DataDir, ElectrumUrl, Lsp, Settings, SettingsError};
+use tokio::runtime::Runtime;
+use wait::Events;
 pub use wait::WaitError;
 
 #[derive(Debug, thiserror::Error)]
@@ -31,6 +34,12 @@ pub enum StartError {
         settings: Box<Settings>,
         #[source]
         source: BuildError,
+    },
+    #[error("starting a runtime for the node in {data_dir}")]
+    Runtime {
+        data_dir: DataDir,
+        #[source]
+        source: std::io::Error,
     },
     /// LDK Node reports every seed failure as one variant, with no cause.
     #[error("reading or creating the seed file {path}")]
@@ -76,7 +85,10 @@ pub fn config(settings: &Settings) -> Config {
 pub struct Wallet {
     data_dir: DataDir,
     lsp: PublicKey,
-    node: Node,
+    node: Arc<Node>,
+    events: Events,
+    runtime: Runtime,
+    stopped: bool,
 }
 
 /// How long a started node may take to reestablish its channel with the LSP.
@@ -106,7 +118,20 @@ impl Wallet {
                 path: seed_path,
                 source,
             })?;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(|source| StartError::Runtime {
+                data_dir: settings.data_dir.clone(),
+                source,
+            })?;
         let mut builder = Builder::from_config(config(settings));
+        builder
+            .set_runtime(runtime.handle().clone())
+            .map_err(|source| StartError::Build {
+                settings: Box::new(settings.clone()),
+                source,
+            })?;
         builder
             .set_chain_source_electrum(settings.electrum_url.to_string(), None)
             // Zero-conf trust comes from `Config::trusted_peers_0conf`.
@@ -126,10 +151,15 @@ impl Wallet {
             settings: Box::new(settings.clone()),
             source,
         })?;
+        let node = Arc::new(node);
+        let events = Events::start(&runtime, Arc::clone(&node));
         Ok(Self {
             data_dir: settings.data_dir.clone(),
             lsp: settings.lsp.node_id,
             node,
+            events,
+            runtime,
+            stopped: false,
         })
     }
 
@@ -163,11 +193,27 @@ impl Wallet {
     /// # Errors
     ///
     /// LDK Node fails to stop.
-    pub fn stop(self) -> Result<(), StopError> {
-        self.node.stop().map_err(|source| StopError {
-            data_dir: self.data_dir,
+    pub fn stop(mut self) -> Result<(), StopError> {
+        self.shutdown().map_err(|source| StopError {
+            data_dir: self.data_dir.clone(),
             source,
         })
+    }
+
+    /// Ends the event loop, and waits until it has, before stopping the node on the runtime
+    /// both run on.
+    fn shutdown(&mut self) -> Result<(), NodeError> {
+        self.stopped = true;
+        self.events.stop(&self.runtime);
+        self.node.stop()
+    }
+}
+
+impl Drop for Wallet {
+    fn drop(&mut self) {
+        if !self.stopped {
+            let _ = self.shutdown();
+        }
     }
 }
 

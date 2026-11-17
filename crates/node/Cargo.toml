@@ -13,5 +13,5 @@ workspace = true
 # PaymentReceiveFailed patch, to be offered upstream.
 ldk-node = { git = "https://github.com/amackillop/ldk-node", rev = "b94c8d3f401ddd7d38a1110c888d57dce269522c", default-features = false, features = ["chain-electrum", "storage-filesystem"] }
 thiserror = "2"
-tokio = { version = "1", default-features = false, features = ["macros", "rt-multi-thread", "signal"] }
+tokio = { version = "1", default-features = false, features = ["macros", "rt-multi-thread", "signal", "sync"] }
 wallet-core = { path = "../core" }

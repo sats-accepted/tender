@@ -241,7 +241,7 @@ service.
 | The amount is outside every quote's payment-size range | The receive is refused before an invoice exists, as a failed liquidity request; the range is not known to the wallet (Open Questions) | Nothing moved |
 | No route to the payee within the user's routing-fee limit | The send is refused with the limit; LDK Node does not say that no route fit (Evidence) | Nothing moved |
 | The channel to the LSP is not reestablished after a start | A send or receive waits briefly for it, then is refused; a receive never buys a second channel for it | Nothing moved |
-| LSP withholds more than it quoted | The payment is failed back. The wallet is not told, so a receive waiting on it keeps waiting (Open Questions) | The payer keeps it; the LSP's splice or channel, if made, holds only the LSP's funds |
+| LSP withholds more than it quoted | The payment is failed back, and the receive ends with an error naming the fee withheld and the fee quoted | The payer keeps it; the LSP's splice or channel, if made, holds only the LSP's funds |
 | The wallet disconnects or rejects the open before it is signed, or the splice fails before `tx_signatures` | The LSP fails the payment back at once with `temporary_channel_failure` (bLIP-52 §5 for an open, lightning/blips#65 for a splice), so the payer can retry | The payer keeps it |
 | A splice or open fails after it is signed | The incoming payment is not claimed and fails back at its expiry | The payer keeps it |
 | LSP double-spends a zero-confirmation open | The new channel and the payment received through it disappear | The LSP. This is the trust the wallet places in it, and the reason it is placed in the LSP only |
@@ -280,8 +280,8 @@ Node's LSPS2 client, bLIP-52's fee formula, LDK Server's pin, LDK 0.3-rc3's
 splice depth, LDK Node's chain source checks and electrs, read on
 2026-11-16, and the entries on LDK Node's inbound channel type, its
 SQLite store, its fail-back of an overcharged payment, its send, its
-zero-reserve LSPS2 channels and the wallet's LDK Node fork, read on
-2026-11-17.
+zero-reserve LSPS2 channels, its store-before-event ordering and the
+wallet's LDK Node fork, read on 2026-11-17.
 
 - bLIP-52 (LSPS2), "Flow (LSP Trusts Client Model)": "The LSP recognizes the
   next hop SCID as being a JIT channel request, and opens a 0-confirmation
@@ -492,7 +492,9 @@ zero-reserve LSPS2 channels and the wallet's LDK Node fork, read on
   over the quote it bought before recording the payment: the check
   (`src/event.rs:920-952`) runs ahead of the payment store's insert
   (`src/event.rs:1079-1111`), so `fail_claimable_payment`'s update finds no
-  record, and no event is queued. The only trace is a log line.
+  record, and no event is queued. The only trace is a log line, until the
+  wallet's fork's `PaymentReceiveFailed`, which reports it as
+  `ExcessiveSkimmedFee` with the fee withheld and the limit.
 - LDK's `RouteParametersConfig::max_total_routing_fee_msat` bounds the fees
   of a route and of the paths tried on its retries; "values below a few sats
   may result in some paths being spuriously ignored"
@@ -510,6 +512,16 @@ zero-reserve LSPS2 channels and the wallet's LDK Node fork, read on
   should only be set if you trust your clients" (`lsps2.rs:101-108`). LDK
   Server `d7e7a2e` exposes it as `[liquidity.lsps2_service]
   disable_client_reserve` (`contrib/ldk-server-config.toml:141-145`).
+- LDK Node `179b4b2` updates its payment store before it queues the event
+  for a claimed payment (`src/event.rs:1340-1393`: the store update, then
+  `add_event` of `PaymentReceived`) and for a sent one (`PaymentSent` at
+  `event.rs:1400-1470`), and marks a send failed before queuing
+  `PaymentFailed` (`event.rs:1474-1525`). The paths that fail an inbound
+  payment back mark its record failed with no event at all
+  (`fail_claimable_payment`, `event.rs:679-696`). The wallet's LDK Node fork
+  queues `PaymentReceiveFailed` for those (below). Inference: a wallet that
+  reads the store on each event, and takes failures from that event, sees
+  every settlement and every failure without polling.
 - The wallet's LDK Node is `b94c8d3` on the maintainer's fork
   (`github.com/amackillop/ldk-node`, branch `inbound-payment-failed`):
   upstream `179b4b2` plus one commit, to be offered upstream, that queues
@@ -623,9 +635,6 @@ zero-reserve LSPS2 channels and the wallet's LDK Node fork, read on
   broadcasts it. LDK Node requires Bitcoin Core v29 for it (Evidence).
   Settled by a force-close on the harness that confirms through the LSP's
   node.
-- **Telling the user a payment was failed back.** LDK Node fails back an
-  overcharged payment without an event or a record (Evidence). Settled by an
-  LDK Node event for it, upstream or as the wallet's patch.
 - **Refusing a channel that is not zero-fee.** LDK Node accepts the LSP's
   channel whatever its type (Evidence), so a channel with a commitment
   feerate would bring back the disagreement this spec rejects. Settled by an

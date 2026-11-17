@@ -3,13 +3,13 @@
 use std::fmt;
 use std::time::Duration;
 
+use ldk_node::NodeError;
 use ldk_node::lightning::events::PaymentFailureReason;
 use ldk_node::lightning::ln::channelmanager::PaymentId;
 use ldk_node::lightning::routing::router::RouteParametersConfig;
 use ldk_node::lightning_invoice::Bolt11Invoice;
 use ldk_node::lightning_types::payment::PaymentHash;
 use ldk_node::payment::{PaymentDetails, PaymentStatus};
-use ldk_node::{Event, NodeError};
 use wallet_core::amount::Msat;
 use wallet_core::fee_limit::MaxRoutingFee;
 
@@ -18,7 +18,7 @@ use crate::{Channels, Wallet};
 
 /// Why LDK gave up on a payment, as it said, if it said.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Reason(Option<PaymentFailureReason>);
+pub struct Reason(pub(crate) Option<PaymentFailureReason>);
 
 impl fmt::Display for Reason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -76,31 +76,26 @@ pub struct Sent {
     pub fee: Option<Msat>,
 }
 
-/// How a send ended, if `event` is its end.
+/// How a send stands in the node's store.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Settled {
-    Failed(Reason),
-    Paid,
+enum Standing {
+    Failed,
+    Paid(Sent),
+    Pending,
+    /// Settled, but with no amount recorded.
+    Unrecorded,
 }
 
-fn settled(event: &Event, payment_id: PaymentId) -> Option<Settled> {
-    match event {
-        Event::PaymentFailed {
-            payment_id: id,
-            reason,
-            ..
-        } if *id == payment_id => Some(Settled::Failed(Reason(*reason))),
-        Event::PaymentSuccessful { payment_id: id, .. } if *id == payment_id => Some(Settled::Paid),
-        _ => None,
+fn standing(payment: &PaymentDetails) -> Standing {
+    match (payment.status, payment.amount_msat) {
+        (PaymentStatus::Failed, _) => Standing::Failed,
+        (PaymentStatus::Pending, _) => Standing::Pending,
+        (PaymentStatus::Succeeded, Some(amount)) => Standing::Paid(Sent {
+            amount: Msat(amount),
+            fee: payment.fee_paid_msat.map(Msat),
+        }),
+        (PaymentStatus::Succeeded, None) => Standing::Unrecorded,
     }
-}
-
-/// What the record of a sent payment says it cost.
-fn sent(payment: &PaymentDetails) -> Option<Sent> {
-    payment.amount_msat.map(|amount| Sent {
-        amount: Msat(amount),
-        fee: payment.fee_paid_msat.map(Msat),
-    })
 }
 
 impl Wallet {
@@ -134,6 +129,8 @@ impl Wallet {
             max_total_routing_fee_msat: Some(max_fee.0.0),
             ..RouteParametersConfig::default()
         };
+        // An earlier attempt at this invoice has the same ID; its failure is not this one's.
+        self.events.forget(&PaymentId(payment_hash.0));
         let payment_id = self
             .node
             .bolt11_payment()
@@ -143,31 +140,29 @@ impl Wallet {
                 max_fee,
                 source,
             })?;
-        let settle = |event: &Event| {
-            settled(event, payment_id).and_then(|settled| match settled {
-                // A failure queued for an earlier attempt at this invoice, while this one is
-                // still pending, is not this attempt's.
-                Settled::Failed(_) => match self.node.payment(&payment_id) {
-                    Ok(Some(payment)) if payment.status == PaymentStatus::Pending => None,
-                    Ok(_) => Some(Ok(settled)),
-                    Err(source) => Some(Err(PayError::Payment { payment_id, source })),
+        // The store, not an event, says how it stands: a failure left queued for an
+        // earlier attempt at this invoice finds this attempt still pending.
+        self.wait_until(payment_hash, || {
+            let payment = self
+                .node
+                .payment(&payment_id)
+                .map_err(|source| PayError::Payment { payment_id, source })?
+                .ok_or(PayError::Unrecorded { payment_id })?;
+            match standing(&payment) {
+                // The store marks it failed before its event, which carries the reason, arrives.
+                Standing::Failed => match self.events.take_failure(&payment_id) {
+                    Some(reason) => Err(PayError::Failed {
+                        payment_hash,
+                        max_fee,
+                        reason,
+                    }),
+                    None => Ok(None),
                 },
-                Settled::Paid => Some(Ok(settled)),
-            })
-        };
-        if let Settled::Failed(reason) = self.wait(payment_hash, settle)? {
-            return Err(PayError::Failed {
-                payment_hash,
-                max_fee,
-                reason,
-            });
-        }
-        self.node
-            .payment(&payment_id)
-            .map_err(|source| PayError::Payment { payment_id, source })?
-            .as_ref()
-            .and_then(sent)
-            .ok_or(PayError::Unrecorded { payment_id })
+                Standing::Paid(sent) => Ok(Some(sent)),
+                Standing::Pending => Ok(None),
+                Standing::Unrecorded => Err(PayError::Unrecorded { payment_id }),
+            }
+        })
     }
 }
 
@@ -177,42 +172,8 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn a_successful_send_is_paid() {
-        let event = Event::PaymentSuccessful {
-            payment_id: PaymentId([3; 32]),
-            payment_hash: PaymentHash([1; 32]),
-            payment_preimage: None,
-            fee_paid_msat: Some(1_000),
-            bolt12_invoice: None,
-        };
-        assert_eq!(settled(&event, PaymentId([3; 32])), Some(Settled::Paid));
-    }
-
-    #[test]
-    fn a_failed_send_reports_why() {
-        let event = Event::PaymentFailed {
-            payment_id: PaymentId([3; 32]),
-            payment_hash: None,
-            reason: Some(PaymentFailureReason::RouteNotFound),
-        };
-        let failed = Settled::Failed(Reason(Some(PaymentFailureReason::RouteNotFound)));
-        assert_eq!(settled(&event, PaymentId([3; 32])), Some(failed));
-    }
-
-    #[test]
-    fn another_payment_settling_is_not_this_one() {
-        let event = Event::PaymentFailed {
-            payment_id: PaymentId([4; 32]),
-            payment_hash: None,
-            reason: None,
-        };
-        assert_eq!(settled(&event, PaymentId([3; 32])), None);
-    }
-
-    #[test]
-    fn a_sent_payment_costs_its_amount_and_fee() {
-        let payment = PaymentDetails {
+    fn outbound(status: PaymentStatus, amount_msat: Option<u64>) -> PaymentDetails {
+        PaymentDetails {
             id: PaymentId([3; 32]),
             kind: PaymentKind::Bolt11 {
                 hash: PaymentHash([1; 32]),
@@ -220,18 +181,47 @@ mod tests {
                 secret: None,
                 counterparty_skimmed_fee_msat: None,
             },
-            amount_msat: Some(10_000_000),
+            amount_msat,
             fee_paid_msat: Some(1_000),
             direction: PaymentDirection::Outbound,
-            status: PaymentStatus::Succeeded,
+            status,
             latest_update_timestamp: 0,
+        }
+    }
+
+    #[test]
+    fn a_sent_payment_costs_its_amount_and_fee() {
+        let paid = Sent {
+            amount: Msat(10_000_000),
+            fee: Some(Msat(1_000)),
         };
         assert_eq!(
-            sent(&payment),
-            Some(Sent {
-                amount: Msat(10_000_000),
-                fee: Some(Msat(1_000))
-            })
+            standing(&outbound(PaymentStatus::Succeeded, Some(10_000_000))),
+            Standing::Paid(paid)
+        );
+    }
+
+    #[test]
+    fn a_send_still_pending_is_waited_on() {
+        assert_eq!(
+            standing(&outbound(PaymentStatus::Pending, Some(10_000_000))),
+            Standing::Pending
+        );
+    }
+
+    #[test]
+    fn a_failed_send_is_failed() {
+        assert_eq!(
+            standing(&outbound(PaymentStatus::Failed, Some(10_000_000))),
+            Standing::Failed
+        );
+    }
+
+    #[test]
+    fn a_settled_send_with_no_amount_is_unrecorded() {
+        assert_eq!(
+            standing(&outbound(PaymentStatus::Succeeded, None)),
+            Standing::Unrecorded
         );
     }
 

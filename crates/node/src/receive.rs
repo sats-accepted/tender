@@ -3,13 +3,12 @@
 
 use std::time::Duration;
 
-use ldk_node::lightning::ln::channelmanager::PaymentId;
 use ldk_node::lightning_invoice::{
     Bolt11Invoice, Bolt11InvoiceDescription, CreationError, Description,
 };
 use ldk_node::lightning_types::payment::PaymentHash;
-use ldk_node::payment::{PaymentDetails, PaymentKind};
-use ldk_node::{Event, NodeError};
+use ldk_node::payment::{PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus};
+use ldk_node::{Node, NodeError, PaymentReceiveFailureReason};
 use wallet_core::amount::Msat;
 use wallet_core::fee_limit::{LiquidityFeeLimits, OpeningFeeCap};
 
@@ -53,14 +52,29 @@ pub enum ReceiveError {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ArrivalError {
-    #[error("reading payment {payment_id} after it was received")]
-    Payment {
-        payment_id: PaymentId,
+    #[error("payment {payment_hash} arrived and was failed back: {reason:?}")]
+    FailedBack {
+        payment_hash: PaymentHash,
+        reason: PaymentReceiveFailureReason,
+    },
+    /// Spec 00: the LSP is a counterparty, and what it delivers is checked against its quote.
+    #[error(
+        "payment {payment_hash} was failed back: the LSP withheld {withheld}, over the {quoted} \
+         it quoted"
+    )]
+    Overcharged {
+        payment_hash: PaymentHash,
+        withheld: Msat,
+        quoted: Msat,
+    },
+    #[error("reading the node's payments while waiting for {payment_hash}")]
+    Payments {
+        payment_hash: PaymentHash,
         #[source]
         source: NodeError,
     },
-    #[error("payment {payment_id} was received but the node has no record of it")]
-    Unrecorded { payment_id: PaymentId },
+    #[error("payment {payment_hash} was received but the node recorded no amount for it")]
+    Unrecorded { payment_hash: PaymentHash },
     #[error(transparent)]
     Wait(#[from] WaitError),
 }
@@ -73,27 +87,66 @@ pub struct Received {
     pub withheld: Msat,
 }
 
-/// The payment's ID and the amount claimed, if `event` is the arrival of `payment_hash`.
-fn received(event: &Event, payment_hash: PaymentHash) -> Option<(PaymentId, Msat)> {
-    match event {
-        Event::PaymentReceived {
-            payment_id,
-            payment_hash: hash,
-            amount_msat,
-            ..
-        } if *hash == payment_hash => Some((*payment_id, Msat(*amount_msat))),
-        _ => None,
+/// The payment for `payment_hash`, once the node's store records one as claimed. A payer can
+/// retry after a failure, so a failure is the event's to say, never the store's.
+fn arrival(
+    payments: &[PaymentDetails],
+    payment_hash: PaymentHash,
+) -> Option<Result<Received, ArrivalError>> {
+    payments.iter().find_map(
+        |payment| match (&payment.kind, payment.direction, payment.status) {
+            (
+                PaymentKind::Bolt11 {
+                    hash,
+                    counterparty_skimmed_fee_msat,
+                    ..
+                },
+                PaymentDirection::Inbound,
+                PaymentStatus::Succeeded,
+            ) if *hash == payment_hash => Some(
+                payment
+                    .amount_msat
+                    // LDK Node records a fee of zero as none.
+                    .map(|amount| Received {
+                        amount: Msat(amount),
+                        withheld: Msat(counterparty_skimmed_fee_msat.unwrap_or(0)),
+                    })
+                    .ok_or(ArrivalError::Unrecorded { payment_hash }),
+            ),
+            _ => None,
+        },
+    )
+}
+
+/// The error for a payment failed back for `reason`: an overcharge is the LSP's, and named.
+fn failed_back(payment_hash: PaymentHash, reason: PaymentReceiveFailureReason) -> ArrivalError {
+    match reason {
+        PaymentReceiveFailureReason::ExcessiveSkimmedFee {
+            counterparty_skimmed_fee_msat,
+            max_total_opening_fee_msat,
+        } => ArrivalError::Overcharged {
+            payment_hash,
+            withheld: Msat(counterparty_skimmed_fee_msat),
+            quoted: Msat(max_total_opening_fee_msat),
+        },
+        reason => ArrivalError::FailedBack {
+            payment_hash,
+            reason,
+        },
     }
 }
 
-/// What the LSP kept of an inbound payment; LDK Node records a fee of zero as none.
-fn withheld(payment: &PaymentDetails) -> Msat {
-    match payment.kind {
-        PaymentKind::Bolt11 {
-            counterparty_skimmed_fee_msat,
-            ..
-        } => Msat(counterparty_skimmed_fee_msat.unwrap_or(0)),
-        _ => Msat(0),
+/// Every payment in the store, across its pages.
+fn payments(node: &Node) -> Result<Vec<PaymentDetails>, NodeError> {
+    let mut payments = Vec::new();
+    let mut token = None;
+    loop {
+        let page = node.list_payments(token)?;
+        payments.extend(page.payments);
+        match page.next_page_token {
+            Some(next) => token = Some(next),
+            None => return Ok(payments),
+        }
     }
 }
 
@@ -153,49 +206,41 @@ impl Wallet {
         }
     }
 
-    /// Blocks until the payment for `invoice` is claimed, or until an interrupt. A payment
-    /// LDK Node fails back is never reported, so it waits through one.
+    /// Blocks until the payment for `invoice` is claimed or failed back, or until an
+    /// interrupt; a claim that follows a failed attempt wins.
     ///
     /// # Errors
     ///
-    /// An interrupt, or the node fails to hand over its events or the payment's record.
+    /// A payment failed back, the LSP's overcharge among them, an interrupt, or the node's
+    /// events or store fail.
     pub fn wait_for_payment(&self, invoice: &Bolt11Invoice) -> Result<Received, ArrivalError> {
         let payment_hash = invoice.payment_hash();
-        self.wait(payment_hash, |event| {
-            received(event, payment_hash).map(|(payment_id, amount)| {
-                self.node
-                    .payment(&payment_id)
-                    .map_err(|source| ArrivalError::Payment { payment_id, source })?
-                    .ok_or(ArrivalError::Unrecorded { payment_id })
-                    .map(|payment| Received {
-                        amount,
-                        withheld: withheld(&payment),
-                    })
-            })
+        self.wait_until(payment_hash, || {
+            let payments = payments(&self.node).map_err(|source| ArrivalError::Payments {
+                payment_hash,
+                source,
+            })?;
+            if let Some(received) = arrival(&payments, payment_hash) {
+                return received.map(Some);
+            }
+            self.events
+                .take_receive_failure(&payment_hash)
+                .map_or(Ok(None), |reason| Err(failed_back(payment_hash, reason)))
         })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use ldk_node::payment::{PaymentDirection, PaymentStatus};
+    use ldk_node::lightning::ln::channelmanager::PaymentId;
 
     use super::*;
 
-    fn arrival(hash: [u8; 32]) -> Event {
-        Event::PaymentReceived {
-            payment_id: PaymentId([7; 32]),
-            payment_hash: PaymentHash(hash),
-            amount_msat: 49_000_000,
-            custom_records: Vec::new(),
-        }
-    }
-
-    fn inbound(skimmed: Option<u64>) -> PaymentDetails {
+    fn inbound(hash: [u8; 32], status: PaymentStatus, skimmed: Option<u64>) -> PaymentDetails {
         PaymentDetails {
             id: PaymentId([7; 32]),
             kind: PaymentKind::Bolt11 {
-                hash: PaymentHash([1; 32]),
+                hash: PaymentHash(hash),
                 preimage: None,
                 secret: None,
                 counterparty_skimmed_fee_msat: skimmed,
@@ -203,29 +248,93 @@ mod tests {
             amount_msat: Some(49_000_000),
             fee_paid_msat: None,
             direction: PaymentDirection::Inbound,
-            status: PaymentStatus::Succeeded,
+            status,
             latest_update_timestamp: 0,
         }
     }
 
     #[test]
-    fn the_payment_for_the_invoice_is_received() {
-        let received = received(&arrival([1; 32]), PaymentHash([1; 32]));
-        assert_eq!(received, Some((PaymentId([7; 32]), Msat(49_000_000))));
-    }
-
-    #[test]
-    fn a_payment_for_another_invoice_is_not() {
-        assert_eq!(received(&arrival([2; 32]), PaymentHash([1; 32])), None);
-    }
-
-    #[test]
-    fn the_fee_the_lsp_skimmed_is_withheld() {
-        assert_eq!(withheld(&inbound(Some(1_000_000))), Msat(1_000_000));
+    fn a_claimed_payment_is_received_with_the_fee_withheld() {
+        let payments = [inbound([1; 32], PaymentStatus::Succeeded, Some(1_000_000))];
+        let received = arrival(&payments, PaymentHash([1; 32])).map(Result::ok);
+        let expected = Received {
+            amount: Msat(49_000_000),
+            withheld: Msat(1_000_000),
+        };
+        assert_eq!(received, Some(Some(expected)));
     }
 
     #[test]
     fn no_skimmed_fee_is_none_withheld() {
-        assert_eq!(withheld(&inbound(None)), Msat(0));
+        let payments = [inbound([1; 32], PaymentStatus::Succeeded, None)];
+        let withheld = arrival(&payments, PaymentHash([1; 32]))
+            .and_then(Result::ok)
+            .map(|r| r.withheld);
+        assert_eq!(withheld, Some(Msat(0)));
+    }
+
+    #[test]
+    fn a_payment_pending_or_failed_is_not_yet_received() {
+        for status in [PaymentStatus::Pending, PaymentStatus::Failed] {
+            assert!(arrival(&[inbound([1; 32], status, None)], PaymentHash([1; 32])).is_none());
+        }
+    }
+
+    #[test]
+    fn a_retry_that_succeeded_is_received_past_a_failed_attempt() {
+        let failed = inbound([1; 32], PaymentStatus::Failed, None);
+        let paid = PaymentDetails {
+            id: PaymentId([8; 32]),
+            ..inbound([1; 32], PaymentStatus::Succeeded, None)
+        };
+        assert!(matches!(
+            arrival(&[failed, paid], PaymentHash([1; 32])),
+            Some(Ok(_))
+        ));
+    }
+
+    #[test]
+    fn a_payment_for_another_invoice_is_not_the_one() {
+        let payments = [inbound([2; 32], PaymentStatus::Succeeded, None)];
+        assert!(arrival(&payments, PaymentHash([1; 32])).is_none());
+    }
+
+    #[test]
+    fn an_outbound_payment_is_not_the_one() {
+        let mut payment = inbound([1; 32], PaymentStatus::Succeeded, None);
+        payment.direction = PaymentDirection::Outbound;
+        assert!(arrival(&[payment], PaymentHash([1; 32])).is_none());
+    }
+
+    #[test]
+    fn an_lsp_withholding_more_than_it_quoted_overcharged() {
+        let reason = PaymentReceiveFailureReason::ExcessiveSkimmedFee {
+            counterparty_skimmed_fee_msat: 2_000_000,
+            max_total_opening_fee_msat: 1_000_000,
+        };
+        let error = failed_back(PaymentHash([1; 32]), reason);
+        assert!(matches!(
+            error,
+            ArrivalError::Overcharged {
+                withheld: Msat(2_000_000),
+                quoted: Msat(1_000_000),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn another_failure_is_reported_with_its_reason() {
+        let error = failed_back(
+            PaymentHash([1; 32]),
+            PaymentReceiveFailureReason::DuplicatePayment,
+        );
+        assert!(matches!(
+            error,
+            ArrivalError::FailedBack {
+                reason: PaymentReceiveFailureReason::DuplicatePayment,
+                ..
+            }
+        ));
     }
 }

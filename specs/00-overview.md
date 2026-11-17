@@ -21,8 +21,8 @@ The wallet has four parts, each specified in its own spec as it is built:
   sees one number.
 - **Payments**: sending and receiving over the one channel, with routes from
   Rapid Gossip Sync.
-- **Surfaces**: the desktop CLI first; a mobile surface later, over the same
-  core.
+- **Surfaces**: a desktop daemon with a CLI as its client first (spec 01);
+  a mobile surface later, embedding the same library.
 
 **Rejected: orange-sdk.** It keeps balances below a threshold in a trusted
 backend, Spark operators or a Cashu mint, and only larger ones in a
@@ -186,7 +186,7 @@ wallet and the wallet is offline:
 
 A notification only wakes the wallet. It carries no amount, and the wallet
 acts only on what it then learns over its connection to the LSP. The desktop
-CLI does not register a webhook.
+daemon does not register a webhook.
 
 ## Boundaries
 
@@ -240,8 +240,8 @@ service.
 | LSP quotes over the user's limit | The receive is refused before an invoice exists, with the limit only; the quote is not known to the wallet (Open Questions) | Nothing moved |
 | The amount is outside every quote's payment-size range | The receive is refused before an invoice exists, as a failed liquidity request; the range is not known to the wallet (Open Questions) | Nothing moved |
 | No route to the payee within the user's routing-fee limit | The send is refused with the limit; LDK Node does not say that no route fit (Evidence) | Nothing moved |
-| The channel to the LSP is not reestablished after a start | A send or receive waits briefly for it, then is refused; a receive never buys a second channel for it | Nothing moved |
-| LSP withholds more than it quoted | The payment is failed back, and the receive ends with an error naming the fee withheld and the fee quoted | The payer keeps it; the LSP's splice or channel, if made, holds only the LSP's funds |
+| The channel to the LSP is not reestablished after the node starts (a daemon start, a mobile wake) | A send or receive waits briefly for it, then is refused; a receive never buys a second channel for it | Nothing moved |
+| LSP withholds more than it quoted | The payment is failed back, and the wallet raises an event naming the fee withheld and the fee quoted; the invoice stays open for a retry (spec 01) | The payer keeps it; the LSP's splice or channel, if made, holds only the LSP's funds |
 | The wallet disconnects or rejects the open before it is signed, or the splice fails before `tx_signatures` | The LSP fails the payment back at once with `temporary_channel_failure` (bLIP-52 §5 for an open, lightning/blips#65 for a splice), so the payer can retry | The payer keeps it |
 | A splice or open fails after it is signed | The incoming payment is not claimed and fails back at its expiry | The payer keeps it |
 | LSP double-spends a zero-confirmation open | The new channel and the payment received through it disappear | The LSP. This is the trust the wallet places in it, and the reason it is placed in the LSP only |

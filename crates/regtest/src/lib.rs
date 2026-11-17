@@ -14,6 +14,10 @@ use std::time::{Duration, Instant, SystemTime};
 use std::{fs, io};
 
 use serde_json::Value;
+pub use slot::CAP;
+use slot::Slot;
+
+mod slot;
 
 const COMPOSE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/compose.yaml");
 const IMAGES: &str = concat!(
@@ -41,6 +45,12 @@ pub enum Error {
         #[source]
         source: io::Error,
     },
+    #[error("no slot was free in {waited:?} of {cap}; docker last said: {refused}")]
+    NoSlot {
+        cap: usize,
+        waited: Duration,
+        refused: String,
+    },
     #[error("`{command}` printed {output:?}, not JSON")]
     Json {
         command: String,
@@ -60,10 +70,12 @@ pub enum Error {
     Timeout { what: String, after: Duration },
 }
 
-/// A running regtest network of its own.
+/// A running regtest network of its own, in a slot it holds.
 pub struct Project {
     name: String,
     env: Vec<(String, String)>,
+    // Dropped after `Project::drop` has taken the project down.
+    _slot: Slot,
 }
 
 impl Project {
@@ -72,19 +84,22 @@ impl Project {
     ///
     /// # Errors
     ///
-    /// images.env is missing, or a service does not come up healthy.
+    /// images.env is missing, no slot comes free, or a service does not come up healthy.
     pub fn up() -> Result<Self, Error> {
         let images = fs::read_to_string(IMAGES).map_err(|source| Error::Images {
             path: PathBuf::from(IMAGES),
             source,
         })?;
-        let started = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map_or(0, |since| since.as_secs());
+        // Stamped once the slot is held, so time spent waiting for one does not age it.
+        let slot = Slot::take()?;
         let env = env_lines(&images)
             .chain([
                 ("WALLET_REGTEST".to_string(), "test".to_string()),
-                ("WALLET_REGTEST_STARTED".to_string(), started.to_string()),
+                ("WALLET_REGTEST_STARTED".to_string(), now().to_string()),
+                (
+                    "WALLET_REGTEST_NETWORK".to_string(),
+                    slot.name().to_string(),
+                ),
             ])
             .collect();
         let name = format!(
@@ -92,9 +107,27 @@ impl Project {
             RandomState::new().build_hasher().finish()
         );
         // Made before `up`, so a failed start is still taken down on drop.
-        let project = Self { name, env };
-        project.compose(&["up", "--wait", "--quiet-pull"])?;
+        let project = Self {
+            name,
+            env,
+            _slot: slot,
+        };
+        project.start(3)?;
         Ok(project)
+    }
+
+    /// Docker can publish a port that another project's start takes first; the start is
+    /// then refused as "address already in use", and run again. The running services keep
+    /// the slot held meanwhile.
+    fn start(&self, tries: u32) -> Result<(), Error> {
+        match self.compose(&["up", "--wait", "--quiet-pull"]) {
+            Err(Error::Failed { stderr, .. })
+                if tries > 1 && stderr.contains("address already in use") =>
+            {
+                self.start(tries - 1)
+            }
+            started => started.map(drop),
+        }
     }
 
     pub fn name(&self) -> &str {
@@ -211,20 +244,10 @@ impl Project {
             .args(["compose", "-f", COMPOSE, "-p", &self.name])
             .args(args)
             .envs(self.env.clone());
-        let line = format!("docker compose -p {} {}", self.name, args.join(" "));
-        let output = command.output().map_err(|source| Error::Spawn {
-            command: line.clone(),
-            source,
-        })?;
-        if output.status.success() {
-            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-        } else {
-            Err(Error::Failed {
-                command: line,
-                status: output.status,
-                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-            })
-        }
+        run(
+            &mut command,
+            &format!("docker compose -p {} {}", self.name, args.join(" ")),
+        )
     }
 }
 
@@ -239,6 +262,29 @@ impl Drop for Project {
             );
         }
     }
+}
+
+/// Runs `command`, which `line` shows, and returns what it printed.
+fn run(command: &mut Command, line: &str) -> Result<String, Error> {
+    let output = command.output().map_err(|source| Error::Spawn {
+        command: line.to_string(),
+        source,
+    })?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    } else {
+        Err(Error::Failed {
+            command: line.to_string(),
+            status: output.status,
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        })
+    }
+}
+
+pub(crate) fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
 }
 
 /// Polls `ready` until it holds, failing at its first error or after `timeout`.

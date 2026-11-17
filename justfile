@@ -78,6 +78,33 @@ regtest-cli node *args:
 e2e filter="": images
     cargo test -p wallet-cli --test e2e -- --ignored {{quote(filter)}}
 
+# Remove test networks over 30 minutes old (all of them with `all`) and slots nothing holds
+e2e-clean which="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    case "{{which}}" in "" | all) ;; *) echo "e2e-clean takes all or nothing, not {{which}}" >&2; exit 1 ;; esac
+    now=$(date +%s)
+    older() { (( now - $1 > $2 )); }
+    stale() { [ "{{which}}" = all ] || older "$1" 1800; }
+    # Another session's run may be in progress; the age guard leaves it be. Another session
+    # may also remove what was listed before it is reached, which is skipped.
+    docker ps -a --filter label=wallet.regtest=test \
+        --format '{{{{.Label "com.docker.compose.project"}} {{{{.Label "wallet.regtest.started"}}' |
+        sort -u | while read -r project started; do
+            if stale "$started"; then docker compose -p "$project" down -v -t 0 || true; fi
+        done
+    docker volume ls -q --filter label=wallet.regtest=test | while read -r volume; do
+        started=$(docker volume inspect -f '{{{{index .Labels "wallet.regtest.started"}}' "$volume") || continue
+        if stale "$started"; then docker volume rm "$volume" > /dev/null || true; fi
+    done
+    # Held while any container, running or not, is on it; a minute's grace, as a test
+    # takes its slot before it starts a container.
+    docker network ls -q --filter name=wallet-regtest-slot- --filter label=wallet.regtest=test | while read -r network; do
+        started=$(docker network inspect -f '{{{{index .Labels "wallet.regtest.started"}}' "$network") || continue
+        held=$(docker ps -aq --filter "network=$network" | wc -l)
+        if [ "$held" = 0 ] && older "$started" 60; then docker network rm "$network" > /dev/null || true; fi
+    done
+
 # Run the wallet CLI against the regtest harness
 [positional-arguments]
 wallet *args:

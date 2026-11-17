@@ -64,8 +64,11 @@ services:
     environment: { LDK_SERVER_NODE_ALIAS: payer }
     volumes: [payer:/data]
 
+# The slot network the harness created and holds for this project (src/slot.rs).
 networks:
-  default: { labels: *labels }
+  default:
+    name: ${WALLET_REGTEST_NETWORK:?a slot network}
+    external: true
 
 volumes:
   bitcoind: { labels: *labels }

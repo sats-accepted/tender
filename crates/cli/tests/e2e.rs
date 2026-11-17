@@ -124,8 +124,8 @@ fn receive(
     Ok(received)
 }
 
-/// How many channels the LSP has opened, which are the wallet's: the payer opened its own.
-fn opened_by_lsp(project: &Project) -> Result<usize, Box<dyn Error>> {
+/// The channels the LSP opened, which are the wallet's: the payer opened its own.
+fn opened_by_lsp(project: &Project) -> Result<Vec<serde_json::Value>, Box<dyn Error>> {
     let channels = project.node("lsp", &["list-channels"])?;
     let channels = channels["channels"]
         .as_array()
@@ -133,7 +133,20 @@ fn opened_by_lsp(project: &Project) -> Result<usize, Box<dyn Error>> {
     Ok(channels
         .iter()
         .filter(|channel| channel["is_outbound"].as_bool() == Some(true))
-        .count())
+        .cloned()
+        .collect())
+}
+
+/// Whether `channel`, as the LSP lists it, is zero-conf with zero-fee commitments.
+fn zero_conf_and_zero_fee(channel: &serde_json::Value) -> bool {
+    let zero_fee = channel["channel_type"].as_object().is_some_and(|features| {
+        features
+            .values()
+            .any(|feature| feature["name"] == "AnchorZeroFeeCommitments")
+    });
+    zero_fee
+        && channel["confirmations_required"].as_u64() == Some(0)
+        && channel["feerate_sat_per_1000_weight"].as_u64() == Some(0)
 }
 
 #[test]
@@ -156,7 +169,9 @@ fn the_first_receive_opens_a_jit_channel_and_the_wallet_pays_over_it() -> Result
     // The LSP over-provisions by 10%, so 2,000 sat fits the channel: no fee, no second one.
     let second = receive(&wallet, &project, "2000000")?;
     assert_eq!(second, "received 2000000 msat, the LSP withheld 0 msat");
-    assert_eq!(opened_by_lsp(&project)?, 1);
+    let opened = opened_by_lsp(&project)?;
+    assert_eq!(opened.len(), 1);
+    assert!(zero_conf_and_zero_fee(&opened[0]), "{:#}", opened[0]);
 
     // The send crosses the LSP's hop to the payer, which costs 1,000 msat.
     let invoice = project.node("payer", &["bolt11-receive", "10000sat", "-d", "e2e"])?;

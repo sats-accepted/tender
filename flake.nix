@@ -62,6 +62,11 @@
         };
       in
       {
+        # Linux images of Linux binaries.
+        packages = pkgs.lib.optionalAttrs pkgs.stdenv.isLinux {
+          regtest-images = import ./nix/regtest-images.nix { inherit pkgs ldkServer; };
+        };
+
         devShells.default = pkgs.mkShell {
           packages = [
             toolchain

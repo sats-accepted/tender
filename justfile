@@ -43,6 +43,16 @@ test-one name:
 fix:
     cargo clippy --workspace --all-targets --fix --allow-dirty --allow-staged
 
+# Build the regtest network's images and load those Docker lacks; a tag is its configuration's hash
+images:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    nix build .#regtest-images --out-link .regtest-images
+    refs=$(cut -d= -f2 .regtest-images/images.env)
+    while IFS= read -r -u 3 ref; do
+        docker image inspect "$ref" > /dev/null 2>&1 || ".regtest-images/${ref%%:*}" | docker load
+    done 3<<< "$refs"
+
 # Start bitcoind, electrs, the LSP and a payer on regtest under .regtest/, reusing their state
 regtest-up:
     scripts/regtest up

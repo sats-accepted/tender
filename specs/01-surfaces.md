@@ -103,6 +103,8 @@ that can dial a Unix socket.
   limit, `receive` the liquidity-fee limits (spec 00, Fees the user sets).
   A limit the request leaves out is the daemon's configured one; a limit
   missing from both refuses the request.
+- The daemon serves an OpenAPI document of its API, generated from the
+  routes it serves, at `/openapi.json`.
 - `events` is a stream of Server-Sent Events: every wallet event, to every
   client connected, in the order the wallet saw them.
 - An event says that something changed; what a payment or invoice now is
@@ -159,7 +161,10 @@ The daemon's configuration names the data dir, the chain source, the LSP,
 the default fee limits and the API socket's path. It comes from flags, each
 of which an environment variable can set instead, and from no file: a
 service manager sets either, and each value parses into the library's own
-type. The CLI needs only the socket's path.
+type. The socket's path defaults to `wallet/walletd.sock` under
+`XDG_RUNTIME_DIR`, a directory that is the user's alone; with neither a path
+nor that variable the daemon refuses to start (Evidence). The CLI needs only
+the socket's path.
 
 The API can spend the wallet's funds. A client that can open the socket is
 trusted with everything the API does, as the user. The API never returns
@@ -190,9 +195,11 @@ the seed or other key material.
 
 ## Evidence
 
-Read on 2026-11-17, except unix(7), read on 2026-11-18, and the entries
-on LDK Node's cancelled writes, tokio's shutdown, std's file lock,
-flock(2) and fcntl_locking(2), read on 2026-11-19.
+Read on 2026-11-17, except unix(7) on socket permissions, read on
+2026-11-18, and the entries on LDK Node's cancelled writes, tokio's
+shutdown, std's file lock, flock(2) and fcntl_locking(2), the XDG Base
+Directory Specification, unix(7) on a socket path's size and the HTTP
+crates, read on 2026-11-19.
 
 - A channel manager read back behind its channel monitors force-closes
   those channels: "If the deserialized version is out-of-date compared to
@@ -270,6 +277,19 @@ flock(2) and fcntl_locking(2), read on 2026-11-19.
   bind, not after it. `SO_PEERCRED` "returns the credentials of the peer
   process connected to this socket"; it is Linux's, and other systems have
   their own call for it (unchecked).
+- XDG Base Directory Specification 0.8 (2021-05-08), `$XDG_RUNTIME_DIR`:
+  "The directory MUST be owned by the user, and they MUST be the only one
+  having read and write access to it. Its Unix access mode MUST be 0700."
+  It is removed when the user fully logs out. unix(7): `sun_path` is "108
+  bytes in size" on Linux, so a socket's path holds at most 107 bytes and
+  its terminating NUL.
+- axum 0.8.9 serves a `tokio::net::UnixListener` through its `Listener`
+  trait (`src/serve/listener.rs:46-63`), which a wrapper can implement to
+  refuse a connection at accept; tokio 1.54.1's `UnixStream::peer_cred`
+  returns the peer's credentials (`src/net/unix/stream.rs:980-981`).
+  utoipa-axum 0.3.0's `OpenApiRouter::routes` adds each route to the axum
+  router and its utoipa 6.0.0 path to the OpenAPI document in one call
+  (`src/router.rs:215-239`), so the document lists the routes served. All pass the wallet's `cargo deny` policy.
 - Server-Sent Events: the HTML Living Standard, "Server-sent events"
   (`text/event-stream`), served over plain HTTP.
 

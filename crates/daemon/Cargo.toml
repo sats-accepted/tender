@@ -13,8 +13,14 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 clap = { version = "4", features = ["derive", "env"] }
+rustix = { version = "1", default-features = false, features = ["fs", "process", "std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 thiserror = "2"
-tokio = { version = "1", default-features = false, features = ["macros", "rt-multi-thread", "signal"] }
+tokio = { version = "1", default-features = false, features = ["macros", "net", "rt-multi-thread", "signal", "sync"] }
+utoipa = { version = "6", default-features = false, features = ["macros"] }
+utoipa-axum = "0.3"
 wallet-core = { path = "../core" }
 wallet-node = { path = "../node" }

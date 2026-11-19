@@ -1,10 +1,17 @@
 //! Spec 01, Boundaries: the daemon's configuration, from flags or their environment variables.
 
+use std::path::PathBuf;
+
 use clap::Parser;
 use wallet_node::{DataDir, ElectrumUrl, Lsp, PublicKey, Settings, SocketAddress};
 
+use crate::socket::{SocketPath, SocketPathError};
+
+/// The socket's path under `XDG_RUNTIME_DIR` when no `--socket` names one.
+const DEFAULT_SOCKET: &str = "wallet/walletd.sock";
+
 #[derive(Parser)]
-#[command(about = "The wallet's daemon: runs its node until a signal stops it")]
+#[command(about = "The wallet's daemon: runs its node and serves its API until a signal")]
 pub struct Config {
     /// Directory holding the seed and the node's state
     #[arg(long, env = "WALLET_DATA_DIR")]
@@ -18,18 +25,49 @@ pub struct Config {
     /// The LSP's node ID
     #[arg(long, env = "WALLET_LSP_NODE_ID")]
     lsp_node_id: PublicKey,
+    /// Unix socket the API is served on [default: `$XDG_RUNTIME_DIR/wallet/walletd.sock`]
+    #[arg(long, env = "WALLET_SOCKET")]
+    socket: Option<SocketPath>,
 }
 
-impl From<Config> for Settings {
-    fn from(config: Config) -> Self {
-        Self {
-            data_dir: config.data_dir,
-            electrum_url: config.electrum_url,
-            lsp: Lsp {
-                address: config.lsp_address,
-                node_id: config.lsp_node_id,
+/// What the daemon runs: the wallet, and the socket it serves the API on.
+#[derive(Debug, Eq, PartialEq)]
+pub struct Daemon {
+    pub settings: Settings,
+    pub socket: SocketPath,
+}
+
+#[derive(Debug, Eq, PartialEq, thiserror::Error)]
+pub enum ConfigError {
+    #[error("the default socket path is refused; name one with --socket")]
+    DefaultSocket(#[source] SocketPathError),
+    #[error("no --socket is given and XDG_RUNTIME_DIR, under which it defaults, is unset")]
+    NoSocket,
+}
+
+impl Config {
+    /// The daemon `config` describes, its socket defaulting under `runtime_dir`, the value of
+    /// `XDG_RUNTIME_DIR`.
+    pub fn daemon(self, runtime_dir: Option<PathBuf>) -> Result<Daemon, ConfigError> {
+        let socket = match (self.socket, runtime_dir) {
+            (Some(socket), _) => socket,
+            (None, Some(dir)) => dir
+                .join(DEFAULT_SOCKET)
+                .try_into()
+                .map_err(ConfigError::DefaultSocket)?,
+            (None, None) => return Err(ConfigError::NoSocket),
+        };
+        Ok(Daemon {
+            settings: Settings {
+                data_dir: self.data_dir,
+                electrum_url: self.electrum_url,
+                lsp: Lsp {
+                    address: self.lsp_address,
+                    node_id: self.lsp_node_id,
+                },
             },
-        }
+            socket,
+        })
     }
 }
 
@@ -45,17 +83,30 @@ mod tests {
         Config::try_parse_from(std::iter::once("walletd").chain(args.iter().copied()))
     }
 
+    fn required() -> Vec<String> {
+        vec![
+            "--data-dir=/wallet".to_string(),
+            "--electrum-url=tcp://127.0.0.1:60401".to_string(),
+            "--lsp-address=127.0.0.1:9735".to_string(),
+            format!("--lsp-node-id={NODE_ID}"),
+        ]
+    }
+
+    fn with(extra: &[&str]) -> Config {
+        let args: Vec<String> = required();
+        let args: Vec<&str> = args
+            .iter()
+            .map(String::as_str)
+            .chain(extra.iter().copied())
+            .collect();
+        parsed(&args).unwrap()
+    }
+
     #[test]
     fn flags_name_the_data_dir_the_chain_source_and_the_lsp() {
-        let config = parsed(&[
-            "--data-dir=/wallet",
-            "--electrum-url=tcp://127.0.0.1:60401",
-            "--lsp-address=127.0.0.1:9735",
-            &format!("--lsp-node-id={NODE_ID}"),
-        ])
-        .unwrap();
+        let daemon = with(&["--socket=/run/walletd.sock"]).daemon(None).unwrap();
         assert_eq!(
-            Settings::from(config),
+            daemon.settings,
             Settings {
                 data_dir: "/wallet".parse().unwrap(),
                 electrum_url: "tcp://127.0.0.1:60401".parse().unwrap(),
@@ -65,6 +116,37 @@ mod tests {
                 },
             }
         );
+    }
+
+    #[test]
+    fn the_socket_defaults_under_the_runtime_dir() {
+        let daemon = with(&[]).daemon(Some("/run/user/1000".into())).unwrap();
+        assert_eq!(
+            daemon.socket,
+            "/run/user/1000/wallet/walletd.sock".parse().unwrap()
+        );
+    }
+
+    #[test]
+    fn a_named_socket_overrides_the_default() {
+        let daemon = with(&["--socket=/tmp/w.sock"])
+            .daemon(Some("/run/user/1000".into()))
+            .unwrap();
+        assert_eq!(daemon.socket, "/tmp/w.sock".parse().unwrap());
+    }
+
+    #[test]
+    fn no_socket_and_no_runtime_dir_is_refused() {
+        assert_eq!(with(&[]).daemon(None), Err(ConfigError::NoSocket));
+    }
+
+    #[test]
+    fn a_default_socket_too_long_for_its_address_is_refused() {
+        let dir = format!("/{}", "r".repeat(100));
+        assert!(matches!(
+            with(&[]).daemon(Some(dir.into())),
+            Err(ConfigError::DefaultSocket(SocketPathError::TooLong { .. }))
+        ));
     }
 
     #[test]

@@ -63,6 +63,19 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
             );
             println!("export WALLET_LSP_ADDRESS='{}'", project.port("lsp", 9735)?);
             println!("export WALLET_LSP_NODE_ID='{}'", project.lsp_id()?);
+            let root = std::fs::canonicalize(ROOT)
+                .map_err(|error| format!("resolving {ROOT}: {error}"))?;
+            let socket = root.join("api/walletd.sock");
+            // unix(7): a socket's path holds at most 107 bytes.
+            let bytes = socket.as_os_str().len();
+            if bytes > 107 {
+                return Err(format!(
+                    "the socket path {} is {bytes} bytes, over 107; set WALLET_SOCKET",
+                    socket.display()
+                )
+                .into());
+            }
+            println!("export WALLET_SOCKET='{}'", socket.display());
         }
         ["mine"] => Project::open(&state())?.mine(1)?,
         ["mine", blocks] => Project::open(&state())?.mine(number("blocks", blocks)?)?,

@@ -1,21 +1,32 @@
-//! Spec 01: the desktop daemon. It hosts the library and keeps its node running until a
-//! signal stops it, and decides nothing.
+//! Spec 01: the desktop daemon. It hosts the library, keeps its node running and serves the API
+//! on a Unix socket until a signal stops it, and decides nothing.
 
+mod api;
 mod config;
+mod socket;
 
+use std::future::IntoFuture;
 use std::io;
 use std::pin::pin;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use clap::Parser;
-use config::Config;
+use config::{Config, ConfigError, Daemon};
+use rustix::fs::Mode;
+use socket::{SocketError, SocketPath};
 use tokio::runtime::Handle;
 use tokio::signal::unix::{Signal, SignalKind, signal};
+use tokio::sync::oneshot;
 use wallet_core::report::causes;
 use wallet_node::{DataDir, Settings, StartError, StopError, Wallet};
 
 #[derive(Debug, thiserror::Error)]
 enum DaemonError {
+    #[error("configuring the daemon")]
+    Config(#[source] ConfigError),
+    #[error("describing the API")]
+    Document(#[source] serde_json::Error),
     #[error("listening for {signal}")]
     Listen {
         signal: &'static str,
@@ -26,10 +37,34 @@ enum DaemonError {
     QuitStarting { data_dir: DataDir },
     #[error("quit before the wallet in {data_dir} had stopped")]
     QuitStopping { data_dir: DataDir },
+    #[error("serving the API on {socket}")]
+    Serve {
+        socket: SocketPath,
+        #[source]
+        source: io::Error,
+    },
+    #[error("serving the API")]
+    Socket(#[source] SocketError),
     #[error("starting the wallet")]
     Start(#[source] StartError),
+    #[error("stopping the wallet in {data_dir}: the API still holds it")]
+    StillServed { data_dir: DataDir },
     #[error("stopping the wallet")]
     Stop(#[source] StopError),
+}
+
+/// What the daemon does once the wallet has started.
+enum Then {
+    Serve,
+    /// A signal asked for a stop while it started.
+    Stop,
+}
+
+/// How the daemon's time running the wallet ended, short of a quit.
+enum Ended {
+    Clean,
+    /// Serving failed; the wallet still stops before the error is reported.
+    Failed(DaemonError),
 }
 
 /// SIGINT and SIGTERM, listened for before the wallet starts, so none is missed.
@@ -70,37 +105,116 @@ impl Signals {
     }
 }
 
+/// Starts the wallet, and says what follows.
+async fn start(signals: &mut Signals, settings: &Settings) -> Result<(Wallet, Then), DaemonError> {
+    let mut starting = pin!(Wallet::start(settings, Handle::current()));
+    if let Some(started) = signals.unless(&mut starting).await {
+        return Ok((started.map_err(DaemonError::Start)?, Then::Serve));
+    }
+    eprintln!("walletd: stopping once started");
+    let wallet = signals
+        .unless(starting)
+        .await
+        .ok_or_else(|| DaemonError::QuitStarting {
+            data_dir: settings.data_dir.clone(),
+        })?
+        .map_err(DaemonError::Start)?;
+    Ok((wallet, Then::Stop))
+}
+
+/// Serves the API on `socket` until a signal, then until its connections have closed; an
+/// error is a quit, with the socket file already removed.
+async fn serve(
+    signals: &mut Signals,
+    settings: &Settings,
+    socket: &SocketPath,
+    wallet: Arc<Wallet>,
+) -> Result<Ended, DaemonError> {
+    let (shared, mut released) = api::Served::new(wallet);
+    let router = match api::router(shared) {
+        Ok(router) => router,
+        Err(error) => return Ok(Ended::Failed(DaemonError::Document(error))),
+    };
+    let own = rustix::process::geteuid().as_raw();
+    let listener = match socket::bind(socket, own).await {
+        Ok(listener) => listener,
+        Err(error) => return Ok(Ended::Failed(DaemonError::Socket(error))),
+    };
+    eprintln!("walletd: serving on {socket}");
+    let (stop, stopped) = oneshot::channel::<()>();
+    let server = axum::serve(listener, router).with_graceful_shutdown(async {
+        let _ = stopped.await;
+    });
+    let outcome = {
+        let mut serving = pin!(server.into_future());
+        tokio::select! {
+            result = &mut serving => Some(result),
+            () = signals.next() => {
+                let _ = stop.send(());
+                signals.unless(serving).await
+            }
+        }
+    };
+    // Connection tasks can still hold a copy of the router once serving has returned.
+    let outcome = match outcome {
+        Some(result) => signals.unless(released.recv()).await.map(|_| result),
+        None => None,
+    };
+    if let Err(error) = socket::remove(socket) {
+        eprintln!("walletd: warning: {}", causes(&error));
+    }
+    match outcome {
+        None => Err(DaemonError::QuitStopping {
+            data_dir: settings.data_dir.clone(),
+        }),
+        Some(Ok(())) => Ok(Ended::Clean),
+        Some(Err(source)) => Ok(Ended::Failed(DaemonError::Serve {
+            socket: socket.clone(),
+            source,
+        })),
+    }
+}
+
 /// Runs the wallet from its start until a signal stops it (spec 01, Processes).
-async fn run(settings: Settings) -> Result<(), DaemonError> {
+async fn run(daemon: Daemon) -> Result<(), DaemonError> {
+    let Daemon { settings, socket } = daemon;
     let mut signals = Signals::listen()?;
-    let mut starting = pin!(Wallet::start(&settings, Handle::current()));
-    let wallet = if let Some(started) = signals.unless(&mut starting).await {
-        let wallet = started.map_err(DaemonError::Start)?;
-        eprintln!("walletd: node {} running ({settings})", wallet.node_id());
-        signals.next().await;
-        wallet
-    } else {
-        eprintln!("walletd: stopping once started");
-        signals
-            .unless(starting)
-            .await
-            .ok_or_else(|| DaemonError::QuitStarting {
-                data_dir: settings.data_dir.clone(),
-            })?
-            .map_err(DaemonError::Start)?
+    let (wallet, then) = start(&mut signals, &settings).await?;
+    let wallet = Arc::new(wallet);
+    let ended = match then {
+        Then::Serve => {
+            eprintln!("walletd: node {} running ({settings})", wallet.node_id());
+            serve(&mut signals, &settings, &socket, Arc::clone(&wallet)).await?
+        }
+        Then::Stop => Ended::Clean,
     };
     eprintln!("walletd: stopping");
+    let wallet = Arc::into_inner(wallet).ok_or_else(|| DaemonError::StillServed {
+        data_dir: settings.data_dir.clone(),
+    })?;
     signals
         .unless(wallet.stop())
         .await
         .ok_or_else(|| DaemonError::QuitStopping {
             data_dir: settings.data_dir.clone(),
         })?
-        .map_err(DaemonError::Stop)
+        .map_err(DaemonError::Stop)?;
+    match ended {
+        Ended::Clean => Ok(()),
+        Ended::Failed(error) => Err(error),
+    }
 }
 
 fn main() -> ExitCode {
-    let settings = Settings::from(Config::parse());
+    // The socket, and every file the node creates, are the daemon's user's alone.
+    rustix::process::umask(Mode::RWXG | Mode::RWXO);
+    let daemon = match Config::parse().daemon(std::env::var_os("XDG_RUNTIME_DIR").map(Into::into)) {
+        Ok(daemon) => daemon,
+        Err(error) => {
+            eprintln!("walletd: error: {}", causes(&DaemonError::Config(error)));
+            return ExitCode::FAILURE;
+        }
+    };
     // Multi-threaded: LDK Node and the wallet's event loop run on it.
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -112,7 +226,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let result = runtime.block_on(run(settings));
+    let result = runtime.block_on(run(daemon));
     if let Err(error) = &result {
         eprintln!("walletd: error: {}", causes(error));
     }

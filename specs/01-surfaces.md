@@ -40,6 +40,11 @@ or a macaroon. A Unix socket only the user can open needs none. A macaroon,
 which can be narrowed (receive only, a spending cap), is the candidate once
 a remote client is designed (Open Questions).
 
+**Rejected: an endpoint per command (`receive`, `pay`).** An invoice and a
+send each live past the request that made them and are read back later. As
+resources each has a path, the request that makes one is a `POST` to its
+collection, and its state is a `GET` of that path.
+
 **Rejected: gRPC.** It needs a schema compiler and generated clients for
 every surface. HTTP with JSON bodies needs neither, and Server-Sent Events
 carry the event stream over plain HTTP; a client needs only an HTTP client
@@ -76,8 +81,7 @@ that can dial a Unix socket.
 ### The API
 
 - The daemon serves HTTP with JSON bodies on a Unix socket, at the path its
-  configuration names, and on nothing else. Amounts are integers in
-  millisatoshis, in fields whose names say so.
+  configuration names, and on nothing else.
 - The socket is only the daemon's user's. Its directory must be owned by
   that user and open to no one else: the daemon creates it so when it is
   missing, and refuses to start, naming it, when it is not. The socket is
@@ -94,29 +98,81 @@ that can dial a Unix socket.
   reaches the socket. Daemons of different data dirs given one path can
   both pass it when they start together (Failure Modes).
 - On stopping, the daemon removes its socket file.
-- A command returns without waiting for a payment to settle:
-  - `receive` returns the invoice once it exists;
-  - `pay` returns the payment's ID once the node has accepted the send. A
-    send refused before it starts, for an expired invoice, no usable
-    channel or the node's own refusal, is the command's error.
-- A request carries the fee limits for what it does: `pay` the routing-fee
-  limit, `receive` the liquidity-fee limits (spec 00, Fees the user sets).
+- The API is resources, each at its own path, read with `GET` and created
+  with `POST` to its collection:
+
+  | Path | Method | What |
+  |---|---|---|
+  | `/node` | `GET` | The node: `id`, its public key |
+  | `/balance` | `GET` | `spendable_msat`, `pending_msat` (spec 00, One balance), and `uncounted`, whether funds of a closing or closed channel, or on chain, are left out because no splice has brought them into the channel yet |
+  | `/invoices` | `POST` | Makes an invoice from `amount_msat`, `description`, `expiry_secs` and the liquidity-fee limits |
+  | `/invoices/{payment_hash}` | `GET` | An invoice: `payment_hash`, `bolt11`, `amount_msat`, `description`, `expires_at` and `state`, one of `open`, `paid` or `expired`; once paid, `received_msat` and `withheld_msat`; while open, why its latest payment was failed back |
+  | `/payments` | `POST` | Sends to `bolt11` within the routing-fee limit, and `amount_msat` for an invoice that names no amount |
+  | `/payments/{payment_hash}` | `GET` | The send to an invoice, every attempt at it one resource: `payment_hash`, `amount_msat` and `state`, one of `pending`, `succeeded` or `failed`; once succeeded, `fee_msat`, null where LDK does not know it; once failed, why the latest attempt did |
+  | `/events` | `GET` | The event stream |
+  | `/openapi.json` | `GET` | An OpenAPI document of the API, generated from the routes it serves |
+
+- A `POST` returns without waiting for a payment to settle: `201 Created`,
+  the new resource's path in `Location`, and the resource. An invoice is
+  returned once it exists, open; a send once the node has accepted it,
+  pending. A send refused before it starts, for an expired invoice, no
+  usable channel or the node's own refusal, creates nothing and is the
+  request's error. A `POST` to `/payments` for an invoice whose send has
+  failed tries it again: `200 OK`, the same path, the send pending again.
+  One for an invoice whose send is pending or succeeded is `409 Conflict`,
+  with the send's path in `Location`.
+- Fields are `snake_case`, and the values of a field with a fixed set of
+  them are lowercase strings. Hashes are lowercase hex, as Lightning and
+  Bitcoin tools write them. Amounts
+  are integer millisatoshis in fields ending `_msat`, written as decimal
+  strings, since a JSON number is exact only to 2^53 and an amount in
+  millisatoshis can exceed it (Evidence). Times are RFC 3339 strings in UTC
+  (Evidence); a duration a request gives is whole seconds, in a field
+  ending `_secs`.
+- A request carries the fee limits for what it does: a send the routing-fee
+  limit, an invoice the liquidity-fee limits (spec 00, Fees the user sets).
   A limit the request leaves out is the daemon's configured one; a limit
   missing from both refuses the request.
-- The daemon serves an OpenAPI document of its API, generated from the
-  routes it serves, at `/openapi.json`.
-- `events` is a stream of Server-Sent Events: every wallet event, to every
-  client connected, in the order the wallet saw them.
+- An error is a Problem Details object (RFC 9457),
+  `application/problem+json`: `type` is a path under `/problems/`, one per
+  failure mode (Evidence); `title` summarizes it; `detail` says what
+  happened and what would let the request through; `causes` is the error
+  with every cause it carries, outermost first; and further members carry
+  its structured fields, such as the limit that refused it. A request the
+  router refuses before any route runs, for a body that is not JSON or
+  does not fit the route, is a Problem Details object too.
+- The status says who can fix it: `400` for a request that does not parse
+  or whose body has the wrong shape, `415` for a body that is not JSON,
+  `404` for a resource that does not exist, `409` for a request the
+  wallet's state refuses (no channel with the LSP yet for a send, a send
+  already pending or succeeded), `422` for one a rule refuses (a fee over
+  its limit, a limit missing from both the request and the daemon, an
+  amount outside what the LSP offers, an expired invoice, the node's own
+  refusal of a send), `503` while the wallet cannot answer for now (no
+  channel with the LSP usable after the wait for it, its chain source
+  failing, the wallet stopping), and `500` for a failure of the wallet's
+  own, such as a payment it sent that its store has no record of.
+- Why a payment failed, on an invoice, a send or an event, is an object
+  whose `reason` names it, with its own fields. An LSP that withheld more
+  than it quoted is its own `reason`, with the fee withheld and the fee
+  quoted, so a client can raise it apart from the rest.
+- `/events` is a stream of Server-Sent Events: every wallet event, to every
+  client connected, in the order the wallet saw them. An event's type is
+  its `event` field, one of `invoice_paid`, `invoice_expired`,
+  `invoice_payment_failed`, `payment_succeeded`, `payment_failed` and
+  `lagged`. The data of each but `lagged` names the resource it is about,
+  by path.
 - An event says that something changed; what a payment or invoice now is
   comes from the API's reads. A client subscribes before it reads, so a
   change between the two still reaches it. Events are not replayed to a
   client that connects later.
-- A client too slow to keep up with the stream is told it fell behind and
-  disconnected. It reconnects and reads again.
+- A client too slow to keep up with the stream is told it fell behind, by
+  an event of type `lagged`, and disconnected. It reconnects and reads
+  again.
 
 ### Invoices and sends
 
-- An invoice is open from when `receive` makes it until it is paid or it
+- An invoice is open from when the wallet makes it until it is paid or it
   expires; those are its only ends.
 - A payment to an open invoice that is failed back leaves the invoice open,
   since the payer can retry. Each one is an event naming why, as LDK Node
@@ -126,13 +182,15 @@ that can dial a Unix socket.
   fee quoted, the counterparty check of spec 00.
 - When an open invoice's expiry passes, the wallet raises an event for it,
   from its own clock; LDK raises none.
-- The wallet records each invoice it makes until it ends, with the reason
-  its latest failed payment was failed back. A failure for a payment hash
-  the wallet has no open invoice for is not recorded, so a payer cannot grow
-  what the wallet keeps.
-- A send is pending until it succeeds or fails. The wallet records why a
-  send failed, as LDK gave it. A send refused before it starts is the
-  command's error and leaves no record of the wallet's.
+- The wallet records each invoice it makes, with the reason its latest
+  failed payment was failed back while it is open; once it ends, the record
+  keeps how and drops the reason. A failure for a payment hash the wallet
+  has no open invoice for is not recorded, so a payer cannot grow what the
+  wallet keeps.
+- A send is pending until it succeeds or fails, and pending again when a
+  failed send is tried again. The wallet records why its latest attempt
+  failed, as LDK gave it. A send refused before it starts is the
+  request's error and leaves no record of the wallet's.
 - CLI `receive` prints the invoice, then follows the stream until the
   invoice is paid or expires, printing each failed payment. CLI `pay`
   follows its send until it settles. Ctrl-C stops the CLI following; the
@@ -179,7 +237,7 @@ the seed or other key material.
 | The socket's directory is open to other users | The daemon refuses to start, naming the directory | Unaffected; nothing moved |
 | The CLI stops following (Ctrl-C, a closed terminal) | Nothing in the daemon changes: the invoice stays open, the send goes on | Unaffected |
 | The daemon restarts | Events in between are not replayed; the CLI reads state again | Unaffected |
-| The wallet's records are lost, the node's store kept | Open invoices are no longer listed, and why payments failed is gone. A payment to an open invoice is still claimed, since claiming needs no record of the wallet's (Evidence) | The wallet's, once claimed; the payer's until then |
+| The wallet's records are lost, the node's store kept | No invoice the wallet made can be read, open or ended, and why payments failed is gone. A payment to an open invoice is still claimed, since claiming needs no record of the wallet's (Evidence) | The wallet's, once claimed; the payer's until then |
 | The daemon is killed, or quit with a second signal while it starts or stops | The next start resumes from what LDK Node last persisted. LDK Node writes the channel manager before the channel monitors it changed, so a kill does not leave the manager behind them (Evidence) | Unaffected |
 | A second daemon starts on the same data dir | It refuses to start, naming the data dir's lock file | Unaffected; nothing moved |
 | Two daemons of different data dirs, given one socket path, start together | One of them can replace the other's socket file; the CLI reaches only the daemon that bound last. When the other stops, it removes that socket file, and neither is reachable | Unaffected; each daemon has its own data dir |
@@ -198,8 +256,8 @@ the seed or other key material.
 Read on 2026-11-17, except unix(7) on socket permissions, read on
 2026-11-18, and the entries on LDK Node's cancelled writes, tokio's
 shutdown, std's file lock, flock(2) and fcntl_locking(2), the XDG Base
-Directory Specification, unix(7) on a socket path's size and the HTTP
-crates, read on 2026-11-19.
+Directory Specification, unix(7) on a socket path's size, the HTTP crates
+and RFCs 9110, 9457 and 7493, read on 2026-11-19.
 
 - A channel manager read back behind its channel monitors force-closes
   those channels: "If the deserialized version is out-of-date compared to
@@ -289,7 +347,35 @@ crates, read on 2026-11-19.
   returns the peer's credentials (`src/net/unix/stream.rs:980-981`).
   utoipa-axum 0.3.0's `OpenApiRouter::routes` adds each route to the axum
   router and its utoipa 6.0.0 path to the OpenAPI document in one call
-  (`src/router.rs:215-239`), so the document lists the routes served. All pass the wallet's `cargo deny` policy.
+  (`src/router.rs:215-239`), so the document lists the routes served. All
+  pass the wallet's `cargo deny` policy.
+- RFC 9110, HTTP Semantics: 201 "indicates that the request has been
+  fulfilled and has resulted in one or more new resources being created",
+  the primary one "identified by either a Location header field in the
+  response or ... the target URI" (§15.3.2); 409 "indicates that the
+  request could not be completed due to a conflict with the current state
+  of the target resource" (§15.5.10); 422: the request's syntax "is
+  correct, but it was unable to process the contained instructions"
+  (§15.5.21).
+- RFC 9457, Problem Details for HTTP APIs, serialized as
+  "application/problem+json": "Consumers MUST use the 'type' URI (after
+  resolution, if necessary) as the problem type's primary identifier"
+  (§3.1.1), and "it is RECOMMENDED that absolute URIs be used in 'type'
+  when possible and that when relative URIs are used, they include the
+  full path" (§3.1.1); a path on a Unix socket has no host to make it
+  absolute. "The 'detail' string, if present, ought to focus on helping
+  the client correct the problem, rather than giving debugging
+  information. Consumers SHOULD NOT parse the 'detail' member for
+  information; extensions are more suitable and less error-prone ways to
+  obtain such information" (§3.1.4).
+- RFC 7493, I-JSON, §2.2: "An I-JSON sender cannot expect a receiver to
+  treat an integer whose absolute value is greater than 9007199254740991
+  ... as an exact value", and for exact interchange "it is RECOMMENDED to
+  encode them in JSON string values". 21 million bitcoin is 2.1 × 10^18
+  msat, over that bound. §4.3: timestamps are "RECOMMENDED" as RFC 3339
+  strings, and so are durations; the API gives a duration as whole
+  seconds instead, in a field that says so, as a duration in a request is
+  only an invoice's expiry.
 - Server-Sent Events: the HTML Living Standard, "Server-sent events"
   (`text/event-stream`), served over plain HTTP.
 

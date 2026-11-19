@@ -4,6 +4,7 @@
 mod amount;
 mod body;
 mod invoices;
+mod payments;
 mod problem;
 
 use std::sync::Arc;
@@ -24,25 +25,33 @@ use wallet_node::{BalanceReport, Wallet};
 use self::amount::MsatString;
 pub use self::invoices::LiquidityDefaults;
 use self::problem::{Problem, ProblemDetails, ProblemType};
+use wallet_core::fee_limit::MaxRoutingFee;
 
 /// What every handler shares: the wallet, and a sender whose last copy closes `released`.
 #[derive(Clone)]
 pub struct Served {
     // Declared first, so it drops before the sender that says it has.
     wallet: Arc<Wallet>,
-    liquidity: LiquidityDefaults,
+    defaults: Defaults,
     _held: mpsc::Sender<()>,
+}
+
+/// The fee limits the daemon is configured with, for a request that leaves one out.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Defaults {
+    pub liquidity: LiquidityDefaults,
+    pub routing: Option<MaxRoutingFee>,
 }
 
 impl Served {
     /// The handlers' share of `wallet` and of the daemon's default limits; the receiver closes
     /// once every copy has been dropped.
-    pub fn new(wallet: Arc<Wallet>, liquidity: LiquidityDefaults) -> (Self, mpsc::Receiver<()>) {
+    pub fn new(wallet: Arc<Wallet>, defaults: Defaults) -> (Self, mpsc::Receiver<()>) {
         let (held, released) = mpsc::channel(1);
         (
             Self {
                 wallet,
-                liquidity,
+                defaults,
                 _held: held,
             },
             released,
@@ -110,6 +119,8 @@ fn routes() -> OpenApiRouter<Served> {
         .routes(routes!(invoices::create))
         .routes(routes!(invoices::read))
         .routes(routes!(node))
+        .routes(routes!(payments::create))
+        .routes(routes!(payments::read))
 }
 
 /// The API's routes on `served`, and `/openapi.json` describing them.
@@ -171,7 +182,14 @@ mod tests {
         let paths: Vec<_> = document.paths.paths.keys().collect();
         assert_eq!(
             paths,
-            ["/balance", "/invoices", "/invoices/{payment_hash}", "/node"]
+            [
+                "/balance",
+                "/invoices",
+                "/invoices/{payment_hash}",
+                "/node",
+                "/payments",
+                "/payments/{payment_hash}"
+            ]
         );
     }
 }

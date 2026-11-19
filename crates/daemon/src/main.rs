@@ -129,9 +129,9 @@ async fn serve(
     settings: &Settings,
     socket: &SocketPath,
     wallet: Arc<Wallet>,
-    liquidity: api::LiquidityDefaults,
+    defaults: api::Defaults,
 ) -> Result<Ended, DaemonError> {
-    let (shared, mut released) = api::Served::new(wallet, liquidity);
+    let (shared, mut released) = api::Served::new(wallet, defaults);
     let router = match api::router(shared) {
         Ok(router) => router,
         Err(error) => return Ok(Ended::Failed(DaemonError::Document(error))),
@@ -181,7 +181,7 @@ async fn run(daemon: Daemon) -> Result<(), DaemonError> {
     let Daemon {
         settings,
         socket,
-        liquidity,
+        defaults,
     } = daemon;
     let mut signals = Signals::listen()?;
     let (wallet, then) = start(&mut signals, &settings).await?;
@@ -194,7 +194,7 @@ async fn run(daemon: Daemon) -> Result<(), DaemonError> {
                 &settings,
                 &socket,
                 Arc::clone(&wallet),
-                liquidity,
+                defaults,
             )
             .await?
         }

@@ -4,8 +4,9 @@ use std::error::Error;
 
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
+use axum::http::HeaderValue;
 use axum::http::StatusCode;
-use axum::http::header::CONTENT_TYPE;
+use axum::http::header::{CONTENT_TYPE, LOCATION};
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -13,18 +14,23 @@ use utoipa::ToSchema;
 use wallet_core::amount::Msat;
 use wallet_core::fee_limit::Limit;
 use wallet_core::report::chain;
-use wallet_node::{BalanceError, InvoiceError, NodeError, ReceiveError};
+use wallet_node::{BalanceError, InvoiceError, NodeError, PayError, ReceiveError, WaitError};
 
 /// Each failure mode the API answers, with its status and wording.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProblemType {
+    AmountGiven,
+    AmountMissing,
     BodyNotJson,
     BodyTooLarge,
     ChainSyncFailed,
     ChannelUnusable,
     ClockBeforeEpoch,
     DescriptionTooLong,
+    EventsFailed,
+    InvoiceExpired,
     InvoiceFailed,
+    InvoiceUnparseable,
     InvoiceUnreadable,
     InvoiceUnrecorded,
     LimitMissing,
@@ -33,8 +39,14 @@ pub enum ProblemType {
     LspUnavailable,
     MalformedBody,
     MethodNotAllowed,
+    NoChannel,
     NotFound,
+    OwnInvoice,
+    PaymentExists,
+    PaymentFailed,
+    PaymentUnrecorded,
     PaymentsUnreadable,
+    SendRefused,
     Stopping,
     ZeroAmount,
 }
@@ -42,6 +54,16 @@ pub enum ProblemType {
 impl ProblemType {
     fn status(self) -> StatusCode {
         match self {
+            Self::AmountGiven
+            | Self::AmountMissing
+            | Self::DescriptionTooLong
+            | Self::InvoiceExpired
+            | Self::LimitMissing
+            | Self::LiquidityFeeOverLimit
+            | Self::OwnInvoice
+            | Self::PaymentFailed
+            | Self::SendRefused
+            | Self::ZeroAmount => StatusCode::UNPROCESSABLE_ENTITY,
             Self::BodyNotJson => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             Self::BodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::ChainSyncFailed
@@ -50,29 +72,33 @@ impl ProblemType {
             | Self::LspUnavailable
             | Self::Stopping => StatusCode::SERVICE_UNAVAILABLE,
             Self::ClockBeforeEpoch
+            | Self::EventsFailed
             | Self::InvoiceFailed
             | Self::InvoiceUnreadable
             | Self::InvoiceUnrecorded
+            | Self::PaymentUnrecorded
             | Self::PaymentsUnreadable => StatusCode::INTERNAL_SERVER_ERROR,
-            Self::DescriptionTooLong
-            | Self::LimitMissing
-            | Self::LiquidityFeeOverLimit
-            | Self::ZeroAmount => StatusCode::UNPROCESSABLE_ENTITY,
-            Self::MalformedBody => StatusCode::BAD_REQUEST,
+            Self::InvoiceUnparseable | Self::MalformedBody => StatusCode::BAD_REQUEST,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
+            Self::NoChannel | Self::PaymentExists => StatusCode::CONFLICT,
             Self::NotFound => StatusCode::NOT_FOUND,
         }
     }
 
     fn slug(self) -> &'static str {
         match self {
+            Self::AmountGiven => "amount-given",
+            Self::AmountMissing => "amount-missing",
             Self::BodyNotJson => "body-not-json",
             Self::BodyTooLarge => "body-too-large",
             Self::ChainSyncFailed => "chain-sync-failed",
             Self::ChannelUnusable => "channel-unusable",
             Self::ClockBeforeEpoch => "clock-before-epoch",
             Self::DescriptionTooLong => "description-too-long",
+            Self::EventsFailed => "events-failed",
+            Self::InvoiceExpired => "invoice-expired",
             Self::InvoiceFailed => "invoice-failed",
+            Self::InvoiceUnparseable => "invoice-unparseable",
             Self::InvoiceUnreadable => "invoice-unreadable",
             Self::InvoiceUnrecorded => "invoice-unrecorded",
             Self::LimitMissing => "limit-missing",
@@ -81,8 +107,14 @@ impl ProblemType {
             Self::LspUnavailable => "lsp-unavailable",
             Self::MalformedBody => "malformed-body",
             Self::MethodNotAllowed => "method-not-allowed",
+            Self::NoChannel => "no-channel",
             Self::NotFound => "not-found",
+            Self::OwnInvoice => "own-invoice",
+            Self::PaymentExists => "payment-exists",
+            Self::PaymentFailed => "payment-failed",
+            Self::PaymentUnrecorded => "payment-unrecorded",
             Self::PaymentsUnreadable => "payments-unreadable",
+            Self::SendRefused => "send-refused",
             Self::Stopping => "stopping",
             Self::ZeroAmount => "zero-amount",
         }
@@ -90,13 +122,18 @@ impl ProblemType {
 
     fn title(self) -> &'static str {
         match self {
+            Self::AmountGiven => "The invoice names its own amount",
+            Self::AmountMissing => "The invoice names no amount",
             Self::BodyNotJson => "The body is not JSON",
             Self::BodyTooLarge => "The body is too large",
             Self::ChainSyncFailed => "Syncing with the chain failed",
             Self::ChannelUnusable => "The channel with the LSP is not usable",
             Self::ClockBeforeEpoch => "The clock is before the Unix epoch",
             Self::DescriptionTooLong => "The description does not fit in an invoice",
+            Self::EventsFailed => "Handling the node's events failed",
+            Self::InvoiceExpired => "The invoice has expired",
             Self::InvoiceFailed => "Making the invoice failed",
+            Self::InvoiceUnparseable => "The invoice does not parse",
             Self::InvoiceUnreadable => "The invoice's record cannot be read",
             Self::InvoiceUnrecorded => "The invoice was made but not recorded",
             Self::LimitMissing => "A fee limit is missing",
@@ -105,8 +142,14 @@ impl ProblemType {
             Self::LspUnavailable => "The LSP is not reachable",
             Self::MalformedBody => "The body does not fit the request",
             Self::MethodNotAllowed => "Method not allowed",
+            Self::NoChannel => "The wallet has no channel yet",
             Self::NotFound => "No such resource",
+            Self::OwnInvoice => "The invoice is the wallet's own",
+            Self::PaymentExists => "A send to this invoice is pending or succeeded",
+            Self::PaymentFailed => "The payment failed",
+            Self::PaymentUnrecorded => "The payment has no record",
             Self::PaymentsUnreadable => "The node's payments cannot be read",
+            Self::SendRefused => "The node refused the send",
             Self::Stopping => "The wallet is stopping",
             Self::ZeroAmount => "The amount is zero",
         }
@@ -114,6 +157,8 @@ impl ProblemType {
 
     fn detail(self) -> &'static str {
         match self {
+            Self::AmountGiven => "Leave `amount_msat` out: this invoice names the amount it asks.",
+            Self::AmountMissing => "Name the amount to send in `amount_msat`.",
             Self::BodyNotJson => "Send the body as JSON, with Content-Type: application/json.",
             Self::BodyTooLarge => "Send a smaller body.",
             Self::ChainSyncFailed => {
@@ -124,7 +169,14 @@ impl ProblemType {
             }
             Self::ClockBeforeEpoch => "Set the system clock right.",
             Self::DescriptionTooLong => "Shorten the description.",
+            Self::EventsFailed => {
+                "The wallet could not handle an event of the node's; its causes say why."
+            }
+            Self::InvoiceExpired => "Ask the payee for a new invoice.",
             Self::InvoiceFailed => "The node could not make the invoice; its causes say why.",
+            Self::InvoiceUnparseable => {
+                "Send a BOLT11 invoice in `bolt11`; its causes say what is wrong."
+            }
             Self::InvoiceUnreadable => {
                 "The wallet's record of this invoice could not be read; its causes say why."
             }
@@ -148,9 +200,21 @@ impl ProblemType {
             Self::MethodNotAllowed => {
                 "This resource takes only the methods its Allow header lists."
             }
+            Self::NoChannel => "Receive a payment first: the first receive opens the channel.",
             Self::NotFound => "Nothing is at this path; /openapi.json lists the paths there are.",
+            Self::OwnInvoice => "Pay an invoice another wallet made.",
+            Self::PaymentExists => "Read the send at the path in Location.",
+            Self::PaymentFailed => {
+                "LDK gave up on the payment; its causes say why. Try again, perhaps with a higher fee limit."
+            }
+            Self::PaymentUnrecorded => {
+                "The node accepted the send but its store holds no amount for it."
+            }
             Self::PaymentsUnreadable => {
                 "The node's payment store could not be read; its causes say why."
+            }
+            Self::SendRefused => {
+                "Its causes say why; a route within the fee limit may be missing, so raising the limit may help."
             }
             Self::Stopping => "The wallet is stopping; ask again once it has started.",
             Self::ZeroAmount => "Ask for an amount above zero.",
@@ -161,15 +225,17 @@ impl ProblemType {
 /// A field of a request that a problem names.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RequestField {
-    MaxLiquidityFeeMsat,
-    MaxLiquidityFeePpm,
+    LiquidityFeeMsat,
+    LiquidityFeePpm,
+    RoutingFeeMsat,
 }
 
 impl RequestField {
     pub fn name(self) -> &'static str {
         match self {
-            Self::MaxLiquidityFeeMsat => "max_liquidity_fee_msat",
-            Self::MaxLiquidityFeePpm => "max_liquidity_fee_ppm",
+            Self::LiquidityFeeMsat => "max_liquidity_fee_msat",
+            Self::LiquidityFeePpm => "max_liquidity_fee_ppm",
+            Self::RoutingFeeMsat => "max_routing_fee_msat",
         }
     }
 }
@@ -208,6 +274,8 @@ pub struct Problem {
     kind: ProblemType,
     fields: Vec<Field>,
     causes: Vec<String>,
+    /// The resource the problem is about, for its `Location` header.
+    location: Option<String>,
 }
 
 /// The Problem Details object an error is written as.
@@ -233,7 +301,19 @@ impl Problem {
             kind,
             fields: Vec::new(),
             causes: error.map(chain).unwrap_or_default(),
+            location: None,
         }
+    }
+
+    /// A problem of `kind`, caused by `error`.
+    pub fn because(kind: ProblemType, error: &(dyn Error + 'static)) -> Self {
+        Self::new(kind, Some(error))
+    }
+
+    /// The problem, pointing at the resource at `path`.
+    pub fn at(mut self, path: String) -> Self {
+        self.location = Some(path);
+        self
     }
 
     pub fn of(kind: ProblemType) -> Self {
@@ -261,12 +341,17 @@ impl Problem {
 impl IntoResponse for Problem {
     fn into_response(self) -> Response {
         let status = self.kind.status();
-        (
+        let location = self.location.clone();
+        let mut response = (
             status,
             [(CONTENT_TYPE, "application/problem+json")],
             Json(self.details()),
         )
-            .into_response()
+            .into_response();
+        if let Some(value) = location.and_then(|path| HeaderValue::try_from(path).ok()) {
+            response.headers_mut().insert(LOCATION, value);
+        }
+        response
     }
 }
 
@@ -306,11 +391,11 @@ impl From<InvoiceError> for Problem {
 fn set_by(limit: Limit) -> Vec<RequestField> {
     match limit {
         Limit::Both => vec![
-            RequestField::MaxLiquidityFeeMsat,
-            RequestField::MaxLiquidityFeePpm,
+            RequestField::LiquidityFeeMsat,
+            RequestField::LiquidityFeePpm,
         ],
-        Limit::Rate => vec![RequestField::MaxLiquidityFeePpm],
-        Limit::Total => vec![RequestField::MaxLiquidityFeeMsat],
+        Limit::Rate => vec![RequestField::LiquidityFeePpm],
+        Limit::Total => vec![RequestField::LiquidityFeeMsat],
     }
 }
 
@@ -342,6 +427,43 @@ impl From<ReceiveError> for Problem {
             ReceiveError::Liquidity { .. } => problem(ProblemType::LiquidityRequestFailed),
             ReceiveError::Record { .. } => problem(ProblemType::InvoiceUnrecorded),
             ReceiveError::Unusable { .. } => problem(ProblemType::ChannelUnusable),
+        }
+    }
+}
+
+impl From<PayError> for Problem {
+    fn from(error: PayError) -> Self {
+        let problem = |kind| Self::new(kind, Some(&error));
+        match &error {
+            PayError::AmountGiven { .. } => problem(ProblemType::AmountGiven),
+            PayError::AmountMissing { .. } => problem(ProblemType::AmountMissing),
+            PayError::AmountZero { .. } => problem(ProblemType::ZeroAmount),
+            PayError::Duplicate { payment_hash, .. }
+            | PayError::Send {
+                payment_hash,
+                source: NodeError::DuplicatePayment,
+                ..
+            } => problem(ProblemType::PaymentExists).at(super::payments::path_of(*payment_hash)),
+            PayError::Expired { .. } => problem(ProblemType::InvoiceExpired),
+            PayError::Failed { .. } => problem(ProblemType::PaymentFailed),
+            PayError::NoChannel { .. } => problem(ProblemType::NoChannel),
+            PayError::OwnInvoice { .. } => problem(ProblemType::OwnInvoice),
+            PayError::Payment {
+                source: NodeError::NotRunning,
+                ..
+            }
+            | PayError::ReadShutdown { .. }
+            | PayError::Send {
+                source: NodeError::NotRunning,
+                ..
+            }
+            | PayError::Shutdown { .. }
+            | PayError::Wait(WaitError::LoopEnded { .. }) => problem(ProblemType::Stopping),
+            PayError::Payment { .. } => problem(ProblemType::PaymentsUnreadable),
+            PayError::Send { .. } => problem(ProblemType::SendRefused),
+            PayError::Unrecorded { .. } => problem(ProblemType::PaymentUnrecorded),
+            PayError::Unusable { .. } => problem(ProblemType::ChannelUnusable),
+            PayError::Wait(WaitError::EventHandled { .. }) => problem(ProblemType::EventsFailed),
         }
     }
 }
@@ -442,6 +564,35 @@ mod tests {
             503
         );
         assert_eq!(status(liquidity(NodeError::LiquidityRequestFailed)), 503);
+    }
+
+    #[test]
+    fn a_send_already_made_is_a_conflict_pointing_at_it() {
+        let hash = wallet_node::PaymentHash([7; 32]);
+        let path = format!("/payments/{}", "07".repeat(32));
+        let found = Problem::from(PayError::Duplicate {
+            payment_hash: hash,
+            state: wallet_node::SendState::Pending,
+        });
+        assert_eq!(found.location.as_deref(), Some(path.as_str()));
+        assert_eq!(found.details().status, 409);
+        let raced = Problem::from(PayError::Send {
+            payment_hash: hash,
+            max_fee: wallet_core::fee_limit::MaxRoutingFee(Msat(1)),
+            source: NodeError::DuplicatePayment,
+        });
+        assert_eq!(raced.location.as_deref(), Some(path.as_str()));
+        assert_eq!(raced.details().status, 409);
+    }
+
+    #[test]
+    fn a_send_the_node_refuses_is_the_requests_error() {
+        let refused = Problem::from(PayError::Send {
+            payment_hash: wallet_node::PaymentHash([7; 32]),
+            max_fee: wallet_core::fee_limit::MaxRoutingFee(Msat(1)),
+            source: NodeError::PaymentSendingFailed,
+        });
+        assert_eq!(refused.details().kind, "/problems/send-refused");
     }
 
     #[test]

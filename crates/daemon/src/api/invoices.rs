@@ -56,13 +56,13 @@ fn limits(
             .max_liquidity_fee_ppm
             .map(Ppm)
             .or(defaults.max_proportional)
-            .ok_or(RequestField::MaxLiquidityFeePpm)?,
+            .ok_or(RequestField::LiquidityFeePpm)?,
         max_total: request
             .max_liquidity_fee_msat
             .as_ref()
             .map(|total| total.0)
             .or(defaults.max_total)
-            .ok_or(RequestField::MaxLiquidityFeeMsat)?,
+            .ok_or(RequestField::LiquidityFeeMsat)?,
     })
 }
 
@@ -121,7 +121,7 @@ impl From<Invoice> for InvoiceResource {
 }
 
 /// The payment hash a path names, in lowercase hex.
-fn payment_hash(hex: &str) -> Option<PaymentHash> {
+pub(super) fn payment_hash(hex: &str) -> Option<PaymentHash> {
     let digit = |byte: u8| match byte {
         b'0'..=b'9' => Some(byte - b'0'),
         b'a'..=b'f' => Some(byte - b'a' + 10),
@@ -138,7 +138,7 @@ fn payment_hash(hex: &str) -> Option<PaymentHash> {
     bytes.try_into().ok().map(PaymentHash)
 }
 
-fn path(payment_hash: PaymentHash) -> String {
+pub(super) fn path_of(payment_hash: PaymentHash) -> String {
     format!("/invoices/{payment_hash}")
 }
 
@@ -149,6 +149,7 @@ fn path(payment_hash: PaymentHash) -> String {
     responses(
         (status = CREATED, body = InvoiceResource, headers(("Location" = String))),
         (status = BAD_REQUEST, body = ProblemDetails, content_type = "application/problem+json"),
+        (status = PAYLOAD_TOO_LARGE, body = ProblemDetails, content_type = "application/problem+json"),
         (status = UNSUPPORTED_MEDIA_TYPE, body = ProblemDetails, content_type = "application/problem+json"),
         (status = UNPROCESSABLE_ENTITY, body = ProblemDetails, content_type = "application/problem+json"),
         (status = INTERNAL_SERVER_ERROR, body = ProblemDetails, content_type = "application/problem+json"),
@@ -162,7 +163,7 @@ pub async fn create(
     if request.amount_msat.0 == Msat(0) {
         return Err(Problem::of(ProblemType::ZeroAmount));
     }
-    let limits = limits(&request, served.liquidity)
+    let limits = limits(&request, served.defaults.liquidity)
         .map_err(|limit| Problem::of(ProblemType::LimitMissing).with(Field::Limit(limit)))?;
     let bolt11 = served
         .wallet
@@ -173,7 +174,7 @@ pub async fn create(
             request.expiry_secs,
         )
         .await?;
-    let location = path(bolt11.payment_hash());
+    let location = path_of(bolt11.payment_hash());
     let invoice = Invoice {
         bolt11,
         state: InvoiceState::Open,
@@ -240,7 +241,7 @@ mod tests {
         let request = request(r#"{"amount_msat":"1000","max_liquidity_fee_ppm":100}"#);
         assert_eq!(
             limits(&request, LiquidityDefaults::default()),
-            Err(RequestField::MaxLiquidityFeeMsat)
+            Err(RequestField::LiquidityFeeMsat)
         );
     }
 

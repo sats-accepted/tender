@@ -4,9 +4,10 @@ use std::path::PathBuf;
 
 use clap::Parser;
 use wallet_core::amount::{Msat, Ppm};
+use wallet_core::fee_limit::MaxRoutingFee;
 use wallet_node::{DataDir, ElectrumUrl, Lsp, PublicKey, Settings, SocketAddress};
 
-use crate::api::LiquidityDefaults;
+use crate::api::{Defaults, LiquidityDefaults};
 use crate::socket::{SocketPath, SocketPathError};
 
 /// The socket's path under `XDG_RUNTIME_DIR` when no `--socket` names one.
@@ -35,6 +36,10 @@ pub struct Config {
     /// names no limit
     #[arg(long, env = "WALLET_MAX_LIQUIDITY_FEE_MSAT")]
     max_liquidity_fee_msat: Option<u64>,
+    /// The most a send pays in routing fees, in millisatoshis, for a request that names no
+    /// limit
+    #[arg(long, env = "WALLET_MAX_ROUTING_FEE_MSAT")]
+    max_routing_fee_msat: Option<u64>,
     /// Unix socket the API is served on [default: `$XDG_RUNTIME_DIR/wallet/walletd.sock`]
     #[arg(long, env = "WALLET_SOCKET")]
     socket: Option<SocketPath>,
@@ -45,7 +50,7 @@ pub struct Config {
 pub struct Daemon {
     pub settings: Settings,
     pub socket: SocketPath,
-    pub liquidity: LiquidityDefaults,
+    pub defaults: Defaults,
 }
 
 #[derive(Debug, Eq, PartialEq, thiserror::Error)]
@@ -78,9 +83,14 @@ impl Config {
                 },
             },
             socket,
-            liquidity: LiquidityDefaults {
-                max_proportional: self.max_liquidity_fee_ppm.map(Ppm),
-                max_total: self.max_liquidity_fee_msat.map(Msat),
+            defaults: Defaults {
+                liquidity: LiquidityDefaults {
+                    max_proportional: self.max_liquidity_fee_ppm.map(Ppm),
+                    max_total: self.max_liquidity_fee_msat.map(Msat),
+                },
+                routing: self
+                    .max_routing_fee_msat
+                    .map(|msat| MaxRoutingFee(Msat(msat))),
             },
         })
     }

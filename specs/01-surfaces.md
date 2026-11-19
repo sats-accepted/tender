@@ -52,7 +52,8 @@ that can dial a Unix socket.
 - One daemon runs the node for a data dir, from its start until it is
   stopped. No CLI command runs a node.
 - On SIGINT or SIGTERM the daemon ends its event loop, stops the node and
-  exits. A second signal while it stops exits at once, as a kill (Failure
+  exits. A signal while it starts stops the node once it has started. A
+  second signal while it starts or stops exits at once, as a kill (Failure
   Modes).
 - A mobile surface embeds the library and runs its node in the app's
   process; its own spec covers when it starts and stops.
@@ -155,8 +156,10 @@ beside the node's store, and share its backup (spec 00, Open Questions,
 Recovery from the seed alone).
 
 The daemon's configuration names the data dir, the chain source, the LSP,
-the default fee limits and the API socket's path. The CLI needs only the
-socket's path.
+the default fee limits and the API socket's path. It comes from flags, each
+of which an environment variable can set instead, and from no file: a
+service manager sets either, and each value parses into the library's own
+type. The CLI needs only the socket's path.
 
 The API can spend the wallet's funds. A client that can open the socket is
 trusted with everything the API does, as the user. The API never returns
@@ -172,7 +175,7 @@ the seed or other key material.
 | The CLI stops following (Ctrl-C, a closed terminal) | Nothing in the daemon changes: the invoice stays open, the send goes on | Unaffected |
 | The daemon restarts | Events in between are not replayed; the CLI reads state again | Unaffected |
 | The wallet's records are lost, the node's store kept | Open invoices are no longer listed, and why payments failed is gone. A payment to an open invoice is still claimed, since claiming needs no record of the wallet's (Evidence) | The wallet's, once claimed; the payer's until then |
-| The daemon is killed, or quit with a second signal while it stops | The next start resumes from what LDK Node last persisted. LDK Node writes the channel manager before the channel monitors it changed, so a kill does not leave the manager behind them (Evidence) | Unaffected |
+| The daemon is killed, or quit with a second signal while it starts or stops | The next start resumes from what LDK Node last persisted. LDK Node writes the channel manager before the channel monitors it changed, so a kill does not leave the manager behind them (Evidence) | Unaffected |
 | A second daemon starts on the same data dir | It refuses to start, naming the data dir's lock file | Unaffected; nothing moved |
 | Two daemons of different data dirs, given one socket path, start together | One of them can replace the other's socket file; the CLI reaches only the daemon that bound last. When the other stops, it removes that socket file, and neither is reachable | Unaffected; each daemon has its own data dir |
 | A host starts a second wallet in its own process on a data dir on NFS | Nothing refuses it (Evidence) | At risk: two nodes write one store (inference) |

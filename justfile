@@ -113,14 +113,26 @@ net-bitcoin-cli *args:
 # Run the wallet CLI against this checkout's network
 [positional-arguments]
 wallet *args:
+    @just on-net wallet-cli wallet "$@"
+
+# Run the wallet's daemon against this checkout's network, until Ctrl-C
+[positional-arguments]
+walletd *args:
+    @just on-net wallet-daemon walletd "$@"
+
+# Build a package's binary and run it with this checkout's network in its environment
+[private]
+[positional-arguments]
+on-net package binary *args:
     #!/usr/bin/env bash
     set -euo pipefail
-    cargo build -q -p wallet-cli -p wallet-regtest
+    package="$1" binary="$2"; shift 2
+    cargo build -q -p "$package" -p wallet-regtest
     bin="${CARGO_TARGET_DIR:-target}/debug"
     # Apart from eval, so a network that is not up stops the recipe.
     vars=$("$bin/wallet-regtest" env)
     eval "$vars"
-    exec "$bin/wallet" "$@"
+    exec "$bin/$binary" "$@"
 
 # Format code
 fmt:

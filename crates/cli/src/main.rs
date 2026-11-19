@@ -12,6 +12,7 @@ use tokio::runtime::Handle;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use wallet_core::amount::{Msat, Ppm};
 use wallet_core::fee_limit::{LiquidityFeeLimits, MaxRoutingFee};
+use wallet_core::report::causes;
 use wallet_node::{
     Bolt11Invoice, DataDir, ElectrumUrl, Lsp, PaymentHash, PublicKey, Settings, SocketAddress,
     Wallet,
@@ -79,14 +80,6 @@ fn print(what: impl Into<String>, line: impl Display) -> Result<(), OutputError>
         what: what.into(),
         source,
     })
-}
-
-/// An error and its sources, outermost first.
-fn causes(error: &(dyn Error + 'static)) -> String {
-    std::iter::successors(Some(error), |&e| e.source())
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join(": ")
 }
 
 /// What a Ctrl-C cut short.

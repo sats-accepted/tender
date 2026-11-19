@@ -1288,6 +1288,17 @@ name = "wallet-core"
 version = "0.0.1"
 
 [[package]]
+name = "wallet-daemon"
+version = "0.0.1"
+dependencies = [
+ "clap",
+ "thiserror",
+ "tokio",
+ "wallet-core",
+ "wallet-node",
+]
+
+[[package]]
 name = "wallet-node"
 version = "0.0.1"
 dependencies = [

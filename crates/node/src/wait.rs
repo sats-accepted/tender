@@ -1,20 +1,23 @@
-//! Spec 00: one loop over the node's events, which wakes whoever waits on a payment. What
-//! they read is the node's payment store, which LDK Node updates before it queues an event,
-//! so a waiter that starts late or misses a wake-up still finds the payment settled; why a
-//! payment failed, which only its event says, the loop keeps for the waiter to take.
+//! Spec 01, The API: one loop over the node's events, translated into the wallet's and sent to
+//! every subscriber. What a payment now is comes from the node's payment store, which LDK Node
+//! updates before it queues an event, so a subscriber that starts late still finds a payment
+//! settled; why a payment failed only its event says.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, OnceLock};
 
-use ldk_node::lightning::ln::channelmanager::PaymentId;
 use ldk_node::lightning_types::payment::PaymentHash;
 use ldk_node::{Event, Node, NodeError, PaymentReceiveFailureReason};
 use tokio::runtime::Handle;
-use tokio::sync::Notify;
+use tokio::sync::broadcast;
+use tokio::sync::broadcast::error::RecvError;
 use tokio::task::JoinHandle;
+use wallet_core::amount::Msat;
 
 use crate::Wallet;
 use crate::pay::Reason;
+
+/// How many events a subscriber may fall behind before it is told it has.
+const BACKLOG: usize = 256;
 
 #[derive(Debug, thiserror::Error)]
 pub enum WaitError {
@@ -28,48 +31,165 @@ pub enum WaitError {
     LoopEnded { payment_hash: PaymentHash },
 }
 
-/// Why the loop ended.
-#[derive(Clone, Copy)]
-enum End {
+/// Why a payment to the wallet was failed back.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FailedBack {
+    /// Spec 00: the LSP withheld more than it quoted, checked as a counterparty's would be.
+    Overcharged { withheld: Msat, quoted: Msat },
+    /// LDK Node's own refusal, or LDK's.
+    Refused(PaymentReceiveFailureReason),
+}
+
+impl FailedBack {
+    /// The reason's name, in `snake_case`.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Overcharged { .. }
+            | Self::Refused(PaymentReceiveFailureReason::ExcessiveSkimmedFee { .. }) => {
+                "lsp_overcharged"
+            }
+            Self::Refused(PaymentReceiveFailureReason::CircularPayment) => "circular_payment",
+            Self::Refused(PaymentReceiveFailureReason::DuplicatePayment) => "duplicate_payment",
+            Self::Refused(PaymentReceiveFailureReason::Other) => "other",
+            Self::Refused(PaymentReceiveFailureReason::UnexpectedSkimmedFee { .. }) => {
+                "unexpected_skimmed_fee"
+            }
+            Self::Refused(PaymentReceiveFailureReason::UnknownPaymentHash) => {
+                "unknown_payment_hash"
+            }
+            Self::Refused(PaymentReceiveFailureReason::UnknownPreimage) => "unknown_preimage",
+        }
+    }
+
+    /// What the LSP withheld from the payment, where that is why it failed.
+    pub fn withheld(&self) -> Option<Msat> {
+        match self {
+            Self::Overcharged { withheld, .. } => Some(*withheld),
+            Self::Refused(PaymentReceiveFailureReason::UnexpectedSkimmedFee {
+                counterparty_skimmed_fee_msat,
+            }) => Some(Msat(*counterparty_skimmed_fee_msat)),
+            Self::Refused(_) => None,
+        }
+    }
+}
+
+impl From<PaymentReceiveFailureReason> for FailedBack {
+    fn from(reason: PaymentReceiveFailureReason) -> Self {
+        match reason {
+            PaymentReceiveFailureReason::ExcessiveSkimmedFee {
+                counterparty_skimmed_fee_msat,
+                max_total_opening_fee_msat,
+            } => Self::Overcharged {
+                withheld: Msat(counterparty_skimmed_fee_msat),
+                quoted: Msat(max_total_opening_fee_msat),
+            },
+            reason => Self::Refused(reason),
+        }
+    }
+}
+
+/// Something that changed in the wallet; what it now is, its reads say.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WalletEvent {
+    /// A payment to the wallet was failed back; the payer may try again.
+    FailedBack {
+        payment_hash: PaymentHash,
+        reason: FailedBack,
+    },
+    /// A send the wallet made failed.
+    PaymentFailed {
+        payment_hash: PaymentHash,
+        reason: Reason,
+    },
+    /// A payment to the wallet was claimed.
+    PaymentReceived { payment_hash: PaymentHash },
+    /// A send the wallet made succeeded.
+    PaymentSucceeded { payment_hash: PaymentHash },
+}
+
+impl WalletEvent {
+    /// The payment the event is about.
+    pub fn payment_hash(&self) -> PaymentHash {
+        match self {
+            Self::FailedBack { payment_hash, .. }
+            | Self::PaymentFailed { payment_hash, .. }
+            | Self::PaymentReceived { payment_hash }
+            | Self::PaymentSucceeded { payment_hash } => *payment_hash,
+        }
+    }
+}
+
+/// The wallet's event for LDK Node's `event`, if it has one.
+fn translate(event: &Event) -> Option<WalletEvent> {
+    match event {
+        Event::PaymentFailed {
+            payment_hash: Some(payment_hash),
+            reason,
+            ..
+        } => Some(WalletEvent::PaymentFailed {
+            payment_hash: *payment_hash,
+            reason: Reason(*reason),
+        }),
+        Event::PaymentReceiveFailed {
+            payment_hash,
+            reason,
+        } => Some(WalletEvent::FailedBack {
+            payment_hash: *payment_hash,
+            reason: (*reason).into(),
+        }),
+        Event::PaymentReceived { payment_hash, .. } => Some(WalletEvent::PaymentReceived {
+            payment_hash: *payment_hash,
+        }),
+        Event::PaymentSuccessful { payment_hash, .. } => Some(WalletEvent::PaymentSucceeded {
+            payment_hash: *payment_hash,
+        }),
+        _ => None,
+    }
+}
+
+/// What a subscriber reads next.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Next {
+    /// The event loop ended: no event follows.
     Ended,
-    Unhandled(NodeError),
+    Event(WalletEvent),
+    /// The subscriber fell this many events behind, which are gone; it reads the state again.
+    Lagged(u64),
 }
 
-#[derive(Default)]
-struct Shared {
-    wake: Notify,
-    /// Why LDK gave up on a send, which only its event says.
-    failures: Mutex<HashMap<PaymentId, Reason>>,
-    /// Why an inbound payment was failed back, the first reason for its hash.
-    receive_failures: Mutex<HashMap<PaymentHash, PaymentReceiveFailureReason>>,
-    end: Mutex<Option<End>>,
-}
+/// The wallet's events from the moment of subscribing, in the order the wallet saw them.
+pub struct Subscription(broadcast::Receiver<WalletEvent>);
 
-/// Marks the loop ended and wakes every waiter, however it ends: returned, aborted or panicked.
-struct Ending(Arc<Shared>);
-
-impl Drop for Ending {
-    fn drop(&mut self) {
-        lock(&self.0.end).get_or_insert(End::Ended);
-        self.0.wake.notify_waiters();
+impl Subscription {
+    /// The next event, once there is one.
+    pub async fn next(&mut self) -> Next {
+        match self.0.recv().await {
+            Ok(event) => Next::Event(event),
+            Err(RecvError::Lagged(missed)) => Next::Lagged(missed),
+            Err(RecvError::Closed) => Next::Ended,
+        }
     }
 }
 
 /// The loop over the node's events, running from the node's start to its stop.
 pub(crate) struct Events {
     task: Option<JoinHandle<()>>,
-    shared: Arc<Shared>,
+    /// Why the loop ended, if it did not end because it was told to.
+    unhandled: Arc<OnceLock<NodeError>>,
+    /// Never read: it makes subscribers, and holds no sender, so they see the loop end.
+    template: broadcast::Receiver<WalletEvent>,
 }
 
 impl Events {
     pub(crate) fn start(runtime: &Handle, node: Arc<Node>) -> Self {
-        let shared = Arc::new(Shared::default());
-        // Made here, so a loop dropped before its first poll still ends.
-        let ending = Ending(Arc::clone(&shared));
-        let task = runtime.spawn(run(node, ending));
+        let unhandled = Arc::new(OnceLock::new());
+        // The loop holds the only sender, so however it ends, every subscriber sees it.
+        let (sender, template) = broadcast::channel(BACKLOG);
+        let task = runtime.spawn(run(node, sender, Arc::clone(&unhandled)));
         Self {
             task: Some(task),
-            shared,
+            unhandled,
+            template,
         }
     }
 
@@ -83,117 +203,208 @@ impl Events {
         })
     }
 
-    /// Forgets any failure recorded for `payment_id`, before a new attempt at it.
-    pub(crate) fn forget(&self, payment_id: &PaymentId) {
-        lock(&self.shared.failures).remove(payment_id);
+    pub(crate) fn subscribe(&self) -> Subscription {
+        Subscription(self.template.resubscribe())
     }
 
-    /// Takes why a payment for `payment_hash` was failed back, once its event has arrived.
-    pub(crate) fn take_receive_failure(
-        &self,
-        payment_hash: &PaymentHash,
-    ) -> Option<PaymentReceiveFailureReason> {
-        lock(&self.shared.receive_failures).remove(payment_hash)
-    }
-
-    /// Takes the failure recorded for `payment_id`, once its event has arrived.
-    pub(crate) fn take_failure(&self, payment_id: &PaymentId) -> Option<Reason> {
-        lock(&self.shared.failures).remove(payment_id)
+    /// What a wait on `payment_hash` ends with once the loop has.
+    fn ended(&self, payment_hash: PaymentHash) -> WaitError {
+        ended(payment_hash, self.unhandled.get().copied())
     }
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+/// What a wait on `payment_hash` ends with once the loop has, given the error it ended on.
+fn ended(payment_hash: PaymentHash, unhandled: Option<NodeError>) -> WaitError {
+    match unhandled {
+        None => WaitError::LoopEnded { payment_hash },
+        Some(source) => WaitError::EventHandled {
+            payment_hash,
+            source,
+        },
+    }
 }
 
-async fn run(node: Arc<Node>, ending: Ending) {
-    let shared = &ending.0;
+async fn run(
+    node: Arc<Node>,
+    sender: broadcast::Sender<WalletEvent>,
+    unhandled: Arc<OnceLock<NodeError>>,
+) {
     loop {
         let event = node.next_event_async().await;
-        match event {
-            Event::PaymentFailed {
-                payment_id, reason, ..
-            } => {
-                lock(&shared.failures).insert(payment_id, Reason(reason));
-            }
-            Event::PaymentReceiveFailed {
-                payment_hash,
-                reason,
-            } => {
-                lock(&shared.receive_failures)
-                    .entry(payment_hash)
-                    .or_insert(reason);
-            }
-            _ => {}
+        if let Some(event) = translate(&event) {
+            // None subscribed is no failure: what changed is in the store.
+            let _ = sender.send(event);
         }
-        shared.wake.notify_waiters();
-        // An event not yet marked handled replays on the next start, which waiters reading
-        // the store take in their stride.
+        // An event not yet marked handled replays on the next start, which subscribers
+        // reading the store take in their stride.
         if let Err(error) = node.event_handled() {
-            *lock(&shared.end) = Some(End::Unhandled(error));
+            // Set before the sender drops, so every subscriber that sees the end finds why.
+            let _ = unhandled.set(error);
             return;
         }
     }
 }
 
 impl Wallet {
-    /// Waits until `check` finds `payment_hash`'s payment settled in the node's store,
-    /// checking again on each event; dropping the future ends the wait.
+    /// The wallet's events from now on, to every subscriber, until its node stops.
+    pub fn subscribe(&self) -> Subscription {
+        self.events.subscribe()
+    }
+
+    /// Waits until `check` finds `payment_hash`'s payment settled, checking first and again
+    /// on each of `events`, which it is given; dropping the future ends the wait. Subscribed
+    /// before what is waited on began, `events` misses nothing of it.
     pub(crate) async fn wait_until<T, E: From<WaitError>>(
         &self,
         payment_hash: PaymentHash,
-        mut check: impl AsyncFnMut() -> Result<Option<T>, E>,
+        mut events: Subscription,
+        mut check: impl AsyncFnMut(Option<Next>) -> Result<Option<T>, E>,
     ) -> Result<T, E> {
-        let shared = &self.events.shared;
+        let mut next = None;
         loop {
-            // Armed before the store is read, so an event in between still wakes it.
-            let notified = shared.wake.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if let Some(end) = *lock(&shared.end) {
-                return Err(match end {
-                    End::Ended => WaitError::LoopEnded { payment_hash },
-                    End::Unhandled(source) => WaitError::EventHandled {
-                        payment_hash,
-                        source,
-                    },
-                }
-                .into());
-            }
-            if let Some(done) = check().await? {
+            if let Some(done) = check(next).await? {
                 return Ok(done);
             }
-            notified.await;
+            next = match events.next().await {
+                Next::Ended => return Err(self.events.ended(payment_hash).into()),
+                next => Some(next),
+            };
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use ldk_node::lightning::events::PaymentFailureReason;
+    use ldk_node::lightning::ln::channelmanager::PaymentId;
+
     use super::*;
 
+    const HASH: PaymentHash = PaymentHash([1; 32]);
+
     #[test]
-    fn the_loop_ending_wakes_every_waiter() {
-        let shared = Arc::new(Shared::default());
-        let notified = shared.wake.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        drop(Ending(Arc::clone(&shared)));
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        runtime.block_on(notified);
-        assert!(matches!(*lock(&shared.end), Some(End::Ended)));
+    fn a_send_that_failed_is_an_event_with_ldks_reason() {
+        let event = Event::PaymentFailed {
+            payment_id: PaymentId([1; 32]),
+            payment_hash: Some(HASH),
+            reason: Some(PaymentFailureReason::RouteNotFound),
+        };
+        assert_eq!(
+            translate(&event),
+            Some(WalletEvent::PaymentFailed {
+                payment_hash: HASH,
+                reason: Reason(Some(PaymentFailureReason::RouteNotFound)),
+            })
+        );
     }
 
     #[test]
-    fn the_loop_ending_keeps_why_it_ended() {
-        let shared = Arc::new(Shared::default());
-        *lock(&shared.end) = Some(End::Unhandled(NodeError::PersistenceFailed));
-        drop(Ending(Arc::clone(&shared)));
+    fn an_lsp_withholding_more_than_it_quoted_is_an_overcharge() {
+        let event = Event::PaymentReceiveFailed {
+            payment_hash: HASH,
+            reason: PaymentReceiveFailureReason::ExcessiveSkimmedFee {
+                counterparty_skimmed_fee_msat: 2_000_000,
+                max_total_opening_fee_msat: 1_000_000,
+            },
+        };
+        assert_eq!(
+            translate(&event),
+            Some(WalletEvent::FailedBack {
+                payment_hash: HASH,
+                reason: FailedBack::Overcharged {
+                    withheld: Msat(2_000_000),
+                    quoted: Msat(1_000_000),
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn a_payment_to_the_wallet_failed_back_names_why() {
+        let event = Event::PaymentReceiveFailed {
+            payment_hash: HASH,
+            reason: PaymentReceiveFailureReason::Other,
+        };
+        assert_eq!(
+            translate(&event),
+            Some(WalletEvent::FailedBack {
+                payment_hash: HASH,
+                reason: FailedBack::Refused(PaymentReceiveFailureReason::Other),
+            })
+        );
+    }
+
+    #[test]
+    fn a_send_failed_with_no_hash_is_no_wallet_event() {
+        let event = Event::PaymentFailed {
+            payment_id: PaymentId([1; 32]),
+            payment_hash: None,
+            reason: None,
+        };
+        assert_eq!(translate(&event), None);
+    }
+
+    #[test]
+    fn every_subscriber_sees_the_loop_end() {
+        let (sender, template) = broadcast::channel::<WalletEvent>(BACKLOG);
+        let mut subscription = Subscription(template.resubscribe());
+        sender
+            .send(WalletEvent::PaymentReceived { payment_hash: HASH })
+            .unwrap();
+        drop(sender);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            assert_eq!(
+                subscription.next().await,
+                Next::Event(WalletEvent::PaymentReceived { payment_hash: HASH })
+            );
+            assert_eq!(subscription.next().await, Next::Ended);
+        });
+    }
+
+    #[test]
+    fn a_loop_that_could_not_mark_an_event_handled_says_so_to_a_waiter() {
         assert!(matches!(
-            *lock(&shared.end),
-            Some(End::Unhandled(NodeError::PersistenceFailed))
+            ended(HASH, Some(NodeError::PersistenceFailed)),
+            WaitError::EventHandled {
+                source: NodeError::PersistenceFailed,
+                ..
+            }
         ));
+        assert!(matches!(ended(HASH, None), WaitError::LoopEnded { .. }));
+    }
+
+    #[test]
+    fn a_reason_is_named_in_snake_case() {
+        assert_eq!(
+            FailedBack::from(PaymentReceiveFailureReason::UnknownPaymentHash).code(),
+            "unknown_payment_hash"
+        );
+        let overcharged = FailedBack::Overcharged {
+            withheld: Msat(2),
+            quoted: Msat(1),
+        };
+        assert_eq!(overcharged.code(), "lsp_overcharged");
+        assert_eq!(overcharged.withheld(), Some(Msat(2)));
+        assert_eq!(
+            Reason(Some(PaymentFailureReason::RouteNotFound)).code(),
+            "route_not_found"
+        );
+        assert_eq!(Reason(None).code(), "unknown");
+    }
+
+    #[test]
+    fn a_subscriber_too_slow_is_told_how_far_it_fell_behind() {
+        let (sender, template) = broadcast::channel::<WalletEvent>(1);
+        let mut subscription = Subscription(template.resubscribe());
+        for _ in 0..3 {
+            let _ = sender.send(WalletEvent::PaymentReceived { payment_hash: HASH });
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        assert_eq!(runtime.block_on(subscription.next()), Next::Lagged(2));
     }
 }

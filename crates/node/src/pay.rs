@@ -16,12 +16,31 @@ use wallet_core::amount::Msat;
 use wallet_core::fee_limit::MaxRoutingFee;
 use wallet_core::send::{self, AmountError};
 
-use crate::wait::WaitError;
+use crate::wait::{Next, WaitError, WalletEvent};
 use crate::{Channels, Wallet};
 
 /// Why LDK gave up on a payment, as it said, if it said.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Reason(pub(crate) Option<PaymentFailureReason>);
+
+impl Reason {
+    /// The reason's name, in `snake_case`; `unknown` where LDK gave none.
+    pub fn code(&self) -> &'static str {
+        match self.0 {
+            None => "unknown",
+            Some(PaymentFailureReason::BlindedPathCreationFailed) => "blinded_path_creation_failed",
+            Some(PaymentFailureReason::InvoiceRequestExpired) => "invoice_request_expired",
+            Some(PaymentFailureReason::InvoiceRequestRejected) => "invoice_request_rejected",
+            Some(PaymentFailureReason::PaymentExpired) => "payment_expired",
+            Some(PaymentFailureReason::RecipientRejected) => "recipient_rejected",
+            Some(PaymentFailureReason::RetriesExhausted) => "retries_exhausted",
+            Some(PaymentFailureReason::RouteNotFound) => "route_not_found",
+            Some(PaymentFailureReason::UnexpectedError) => "unexpected_error",
+            Some(PaymentFailureReason::UnknownRequiredFeatures) => "unknown_required_features",
+            Some(PaymentFailureReason::UserAbandoned) => "user_abandoned",
+        }
+    }
+}
 
 impl fmt::Display for Reason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -280,10 +299,6 @@ impl Wallet {
             max_total_routing_fee_msat: Some(max_fee.0.0),
             ..RouteParametersConfig::default()
         };
-        if attempt == Attempt::Again {
-            // The earlier attempt has the same ID; its failure is not this one's.
-            self.events.forget(&PaymentId(payment_hash.0));
-        }
         let sending = invoice.clone();
         self.blocking(move |node| match amount {
             None => node.bolt11_payment().send(&sending, Some(route)),
@@ -314,29 +329,47 @@ impl Wallet {
         max_fee: MaxRoutingFee,
     ) -> Result<Sent, PayError> {
         let payment_hash = invoice.payment_hash();
+        // Before the send, so its failure's event, the only word of why, is not missed.
+        let events = self.subscribe();
         self.send(invoice, None, max_fee).await?;
-        // The store, not an event, says how it stands: a failure left queued for an
-        // earlier attempt at this invoice finds this attempt still pending.
-        self.wait_until(payment_hash, async || {
+        let mut failure = None;
+        // The store says how it stands, and the event why it failed: the store marks a send
+        // failed before its event arrives.
+        self.wait_until(payment_hash, events, async |next| {
+            if let Some(Next::Event(event)) = next
+                && event.payment_hash() != payment_hash
+            {
+                return Ok(None);
+            }
             let payment = self
                 .payment(payment_hash)
                 .await?
                 .ok_or(PayError::Unrecorded { payment_hash })?;
-            match (payment.state, payment.amount) {
-                // The store marks it failed before its event, which carries the reason, arrives.
-                (SendState::Failed, _) => {
-                    match self.events.take_failure(&PaymentId(payment_hash.0)) {
-                        Some(reason) => Err(PayError::Failed {
-                            payment_hash,
-                            max_fee,
-                            reason,
-                        }),
-                        None => Ok(None),
-                    }
+            match next {
+                // Taken only once the store says this attempt failed: an earlier attempt's
+                // event, replayed after a restart, finds this one still pending.
+                Some(Next::Event(WalletEvent::PaymentFailed { reason, .. }))
+                    if payment.state == SendState::Failed =>
+                {
+                    failure = Some(reason);
                 }
-                (SendState::Pending, _) => Ok(None),
-                (SendState::Succeeded { .. }, None) => Err(PayError::Unrecorded { payment_hash }),
-                (SendState::Succeeded { fee }, Some(amount)) => Ok(Some(Sent { amount, fee })),
+                // What was missed may have said why; the store says that it failed.
+                Some(Next::Lagged(_)) if payment.state == SendState::Failed => {
+                    failure = failure.or(Some(Reason(None)));
+                }
+                _ => {}
+            }
+            match (payment.state, payment.amount, failure) {
+                (SendState::Failed, _, None) | (SendState::Pending, _, _) => Ok(None),
+                (SendState::Failed, _, Some(reason)) => Err(PayError::Failed {
+                    payment_hash,
+                    max_fee,
+                    reason,
+                }),
+                (SendState::Succeeded { .. }, None, _) => {
+                    Err(PayError::Unrecorded { payment_hash })
+                }
+                (SendState::Succeeded { fee }, Some(amount), _) => Ok(Some(Sent { amount, fee })),
             }
         })
         .await

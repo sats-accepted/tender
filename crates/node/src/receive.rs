@@ -17,7 +17,7 @@ use wallet_core::invoice::Paid;
 use wallet_core::receive::{Route, route};
 
 use crate::invoices;
-use crate::wait::WaitError;
+use crate::wait::{FailedBack, Next, Subscription, WaitError, WalletEvent};
 use crate::{Channels, Wallet};
 
 #[derive(Debug, thiserror::Error)]
@@ -83,6 +83,12 @@ pub enum ArrivalError {
         withheld: Msat,
         quoted: Msat,
     },
+    /// A payment failed back may have been among them, and no store record says so.
+    #[error("missed {missed} of the wallet's events while waiting for payment {payment_hash}")]
+    Lagged {
+        payment_hash: PaymentHash,
+        missed: u64,
+    },
     #[error("reading the node's payments while waiting for {payment_hash}")]
     Payments {
         payment_hash: PaymentHash,
@@ -138,17 +144,14 @@ pub(crate) fn arrival(payments: &[PaymentDetails], payment_hash: PaymentHash) ->
 }
 
 /// The error for a payment failed back for `reason`: an overcharge is the LSP's, and named.
-fn failed_back(payment_hash: PaymentHash, reason: PaymentReceiveFailureReason) -> ArrivalError {
+fn failed_back(payment_hash: PaymentHash, reason: FailedBack) -> ArrivalError {
     match reason {
-        PaymentReceiveFailureReason::ExcessiveSkimmedFee {
-            counterparty_skimmed_fee_msat,
-            max_total_opening_fee_msat,
-        } => ArrivalError::Overcharged {
+        FailedBack::Overcharged { withheld, quoted } => ArrivalError::Overcharged {
             payment_hash,
-            withheld: Msat(counterparty_skimmed_fee_msat),
-            quoted: Msat(max_total_opening_fee_msat),
+            withheld,
+            quoted,
         },
-        reason => ArrivalError::FailedBack {
+        FailedBack::Refused(reason) => ArrivalError::FailedBack {
             payment_hash,
             reason,
         },
@@ -240,16 +243,26 @@ impl Wallet {
         .map_err(shutdown)?
     }
 
-    /// Waits until the payment for `invoice` is claimed or failed back; a claim that follows a
-    /// failed attempt wins. Dropping the future ends the wait.
+    /// Waits until the payment for `invoice` is claimed or failed back; a claim wins over a
+    /// failed attempt. `events`, subscribed before the invoice was handed out, misses no
+    /// failure. Dropping the future ends the wait.
     ///
     /// # Errors
     ///
-    /// A payment failed back, the LSP's overcharge among them, the node's events or store
-    /// fail, or the runtime shuts down.
-    pub async fn wait_for_payment(&self, invoice: &Bolt11Invoice) -> Result<Paid, ArrivalError> {
+    /// A payment failed back, the LSP's overcharge among them, events were missed with none
+    /// claimed, the node's events or store fail, or the runtime shuts down.
+    pub async fn wait_for_payment(
+        &self,
+        invoice: &Bolt11Invoice,
+        events: Subscription,
+    ) -> Result<Paid, ArrivalError> {
         let payment_hash = invoice.payment_hash();
-        self.wait_until(payment_hash, async || {
+        self.wait_until(payment_hash, events, async |next| {
+            if let Some(Next::Event(event)) = next
+                && event.payment_hash() != payment_hash
+            {
+                return Ok(None);
+            }
             let payments = self
                 .blocking(payments)
                 .await
@@ -261,14 +274,18 @@ impl Wallet {
                     payment_hash,
                     source,
                 })?;
-            match arrival(&payments, payment_hash) {
-                None => {}
-                Some(Arrival::Claimed(paid)) => return Ok(Some(paid)),
-                Some(Arrival::Unrecorded) => return Err(ArrivalError::Unrecorded { payment_hash }),
+            match (arrival(&payments, payment_hash), next) {
+                (Some(Arrival::Claimed(paid)), _) => Ok(Some(paid)),
+                (Some(Arrival::Unrecorded), _) => Err(ArrivalError::Unrecorded { payment_hash }),
+                (None, Some(Next::Event(WalletEvent::FailedBack { reason, .. }))) => {
+                    Err(failed_back(payment_hash, reason))
+                }
+                (None, Some(Next::Lagged(missed))) => Err(ArrivalError::Lagged {
+                    payment_hash,
+                    missed,
+                }),
+                (None, _) => Ok(None),
             }
-            self.events
-                .take_receive_failure(&payment_hash)
-                .map_or(Ok(None), |reason| Err(failed_back(payment_hash, reason)))
         })
         .await
     }
@@ -357,7 +374,7 @@ mod tests {
             counterparty_skimmed_fee_msat: 2_000_000,
             max_total_opening_fee_msat: 1_000_000,
         };
-        let error = failed_back(PaymentHash([1; 32]), reason);
+        let error = failed_back(PaymentHash([1; 32]), reason.into());
         assert!(matches!(
             error,
             ArrivalError::Overcharged {
@@ -372,7 +389,7 @@ mod tests {
     fn another_failure_is_reported_with_its_reason() {
         let error = failed_back(
             PaymentHash([1; 32]),
-            PaymentReceiveFailureReason::DuplicatePayment,
+            PaymentReceiveFailureReason::DuplicatePayment.into(),
         );
         assert!(matches!(
             error,

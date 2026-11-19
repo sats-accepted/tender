@@ -230,13 +230,15 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
                     })
             };
             let received = with_wallet(&settings, interrupted, async |wallet| {
+                // Before the invoice exists, so no failed payment to it goes unseen.
+                let events = wallet.subscribe();
                 let invoice = wallet
                     .receive(amount, &limits, &description, expiry_secs)
                     .await?;
                 invoiced.set(Some(invoice.payment_hash()));
                 print(format!("the invoice for {amount}"), &invoice)?;
                 eprintln!("waiting for the payment; Ctrl-C stops waiting");
-                Ok(wallet.wait_for_payment(&invoice).await?)
+                Ok(wallet.wait_for_payment(&invoice, events).await?)
             })
             .await?;
             let line = format!(

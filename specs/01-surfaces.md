@@ -143,16 +143,20 @@ that can dial a Unix socket.
   method the resource does not take, or a body that is not JSON or does
   not fit the route, is a Problem Details object too.
 - The status says who can fix it: `400` for a request that does not parse or
-  whose body has the wrong shape, `415` for a body that is not JSON, `404`
-  for a resource that does not exist, `405` for a method its resource does
-  not take, `409` for a request the wallet's state refuses (no channel with
-  the LSP yet for a send, a send already pending or succeeded), `422` for
-  one a rule refuses (a fee over its limit, a limit missing from both the
-  request and the daemon, an amount outside what the LSP offers, an expired
-  invoice, the node's own refusal of a send), `503` while the wallet cannot
-  answer for now (no channel with the LSP usable after the wait for it, its
+  whose body has the wrong shape, `413` for a body too large, `415` for a
+  body that is not JSON, `404` for a resource that does not exist, `405` for
+  a method its resource does not take, `409` for a request the wallet's
+  state refuses (no channel with the LSP yet for a send, a send already
+  pending or succeeded), `422` for one a rule refuses (an amount of zero, a
+  fee over its limit, a limit missing from both the request and the daemon,
+  an expired invoice, the node's own refusal of a send), `503` while the
+  wallet cannot answer for now (no channel with the LSP usable after the
+  wait for it, the LSP out of reach or its liquidity request failing, its
   chain source failing, the wallet stopping), and `500` for a failure of the
   wallet's own, such as a payment it sent that its store has no record of.
+  LDK Node answers an LSPS2 request that timed out and one the LSP made no
+  offer for, such as an amount outside its range, with one error, so both
+  are `503` (Evidence).
 - Why a payment failed, on an invoice, a send or an event, is an object
   whose `reason` names it, with its own fields. An LSP that withheld more
   than it quoted is its own `reason`, with the fee withheld and the fee
@@ -261,7 +265,8 @@ Read on 2026-11-17, except unix(7) on socket permissions, read on
 2026-11-18, and the entries on LDK Node's cancelled writes, tokio's
 shutdown, std's file lock, flock(2) and fcntl_locking(2), the XDG Base
 Directory Specification, unix(7) on a socket path's size, the HTTP crates,
-RFCs 9110, 9457 and 7493 and LDK's claim window, read on 2026-11-19.
+RFCs 9110, 9457 and 7493, LDK's claim window and LDK Node's LSPS2 errors,
+read on 2026-11-19.
 
 - A channel manager read back behind its channel monitors force-closes
   those channels: "If the deserialized version is out-of-date compared to
@@ -319,6 +324,9 @@ RFCs 9110, 9457 and 7493 and LDK's claim window, read on 2026-11-19.
   `MAX_FUTURE_BLOCK_TIME`, two hours, ahead of its clock (`2 * 60 * 60`;
   bitcoin/bitcoin `6b83576`). Inference: no payment is claimed later than
   four hours past the expiry an invoice states.
+- LDK Node's LSPS2 client answers a request the LSP did not answer in time
+  with `Error::LiquidityRequestFailed` (`src/liquidity/client/lsps2.rs:278-290`,
+  `325-337` at `b94c8d3`), the error it gives a request the LSP refused.
 - LDK Node syncs in the background by default: `ElectrumSyncConfig::default`
   sets `background_sync_config: Some(BackgroundSyncConfig::default())`
   (`src/config.rs:698-706` at `b94c8d3`), every 30 s for the Lightning wallet

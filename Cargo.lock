@@ -1585,6 +1585,7 @@ version = "0.0.1"
 dependencies = [
  "axum",
  "clap",
+ "ldk-node",
  "rustix",
  "serde",
  "serde_json",

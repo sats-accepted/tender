@@ -9,7 +9,9 @@ use std::str::FromStr;
 use std::time::{SystemTime, SystemTimeError, UNIX_EPOCH};
 
 use ldk_node::NodeError;
-use ldk_node::lightning_invoice::{Bolt11Invoice, ParseOrSemanticError};
+use ldk_node::lightning_invoice::{
+    Bolt11Invoice, Bolt11InvoiceDescriptionRef, ParseOrSemanticError,
+};
 use ldk_node::lightning_types::payment::PaymentHash;
 use tokio::task::JoinError;
 use wallet_core::invoice::{InvoiceState, state};
@@ -82,6 +84,17 @@ pub enum InvoiceError {
 pub struct Invoice {
     pub bolt11: Bolt11Invoice,
     pub state: InvoiceState,
+}
+
+impl Invoice {
+    /// The description as its maker gave it, which the description's `Display` would alter.
+    pub fn description(&self) -> String {
+        match self.bolt11.description() {
+            Bolt11InvoiceDescriptionRef::Direct(description) => description.as_inner().0.clone(),
+            // The wallet makes none; a hash describes nothing to show.
+            Bolt11InvoiceDescriptionRef::Hash(_) => String::new(),
+        }
+    }
 }
 
 /// Where the record of the invoice for `payment_hash` lives.
@@ -184,7 +197,7 @@ mod tests {
         let secp = Secp256k1::new();
         let key = SecretKey::from_slice(&[0x42; 32]).unwrap();
         InvoiceBuilder::new(Currency::Regtest)
-            .description("coffee".to_string())
+            .description("rent\nMay".to_string())
             .payment_hash(PaymentHash([7; 32]))
             .payment_secret(PaymentSecret([8; 32]))
             .current_timestamp()
@@ -203,6 +216,15 @@ mod tests {
             recorded(&path, invoice.payment_hash()).unwrap(),
             Some(invoice)
         );
+    }
+
+    #[test]
+    fn an_invoice_keeps_its_description_as_it_was_given() {
+        let invoice = Invoice {
+            bolt11: invoice(),
+            state: InvoiceState::Open,
+        };
+        assert_eq!(invoice.description(), "rent\nMay");
     }
 
     #[test]

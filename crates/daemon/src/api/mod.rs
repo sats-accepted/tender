@@ -2,6 +2,8 @@
 //! them.
 
 mod amount;
+mod body;
+mod invoices;
 mod problem;
 
 use std::sync::Arc;
@@ -20,6 +22,7 @@ use utoipa_axum::routes;
 use wallet_node::{BalanceReport, Wallet};
 
 use self::amount::MsatString;
+pub use self::invoices::LiquidityDefaults;
 use self::problem::{Problem, ProblemDetails, ProblemType};
 
 /// What every handler shares: the wallet, and a sender whose last copy closes `released`.
@@ -27,16 +30,19 @@ use self::problem::{Problem, ProblemDetails, ProblemType};
 pub struct Served {
     // Declared first, so it drops before the sender that says it has.
     wallet: Arc<Wallet>,
+    liquidity: LiquidityDefaults,
     _held: mpsc::Sender<()>,
 }
 
 impl Served {
-    /// The handlers' share of `wallet`; the receiver closes once every copy has been dropped.
-    pub fn new(wallet: Arc<Wallet>) -> (Self, mpsc::Receiver<()>) {
+    /// The handlers' share of `wallet` and of the daemon's default limits; the receiver closes
+    /// once every copy has been dropped.
+    pub fn new(wallet: Arc<Wallet>, liquidity: LiquidityDefaults) -> (Self, mpsc::Receiver<()>) {
         let (held, released) = mpsc::channel(1);
         (
             Self {
                 wallet,
+                liquidity,
                 _held: held,
             },
             released,
@@ -101,6 +107,8 @@ async fn balance(State(served): State<Served>) -> Result<Json<Balance>, Problem>
 fn routes() -> OpenApiRouter<Served> {
     OpenApiRouter::with_openapi(Api::openapi())
         .routes(routes!(balance))
+        .routes(routes!(invoices::create))
+        .routes(routes!(invoices::read))
         .routes(routes!(node))
 }
 
@@ -161,6 +169,9 @@ mod tests {
     fn the_openapi_document_describes_the_routes() {
         let (_, document) = routes().split_for_parts();
         let paths: Vec<_> = document.paths.paths.keys().collect();
-        assert_eq!(paths, ["/balance", "/node"]);
+        assert_eq!(
+            paths,
+            ["/balance", "/invoices", "/invoices/{payment_hash}", "/node"]
+        );
     }
 }

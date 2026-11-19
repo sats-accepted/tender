@@ -3,8 +3,10 @@
 use std::path::PathBuf;
 
 use clap::Parser;
+use wallet_core::amount::{Msat, Ppm};
 use wallet_node::{DataDir, ElectrumUrl, Lsp, PublicKey, Settings, SocketAddress};
 
+use crate::api::LiquidityDefaults;
 use crate::socket::{SocketPath, SocketPathError};
 
 /// The socket's path under `XDG_RUNTIME_DIR` when no `--socket` names one.
@@ -25,6 +27,14 @@ pub struct Config {
     /// The LSP's node ID
     #[arg(long, env = "WALLET_LSP_NODE_ID")]
     lsp_node_id: PublicKey,
+    /// The most the LSP may charge for inbound liquidity, as parts per million of the amount,
+    /// for a request that names no limit
+    #[arg(long, env = "WALLET_MAX_LIQUIDITY_FEE_PPM")]
+    max_liquidity_fee_ppm: Option<u32>,
+    /// The most the LSP may charge for inbound liquidity, in millisatoshis, for a request that
+    /// names no limit
+    #[arg(long, env = "WALLET_MAX_LIQUIDITY_FEE_MSAT")]
+    max_liquidity_fee_msat: Option<u64>,
     /// Unix socket the API is served on [default: `$XDG_RUNTIME_DIR/wallet/walletd.sock`]
     #[arg(long, env = "WALLET_SOCKET")]
     socket: Option<SocketPath>,
@@ -35,6 +45,7 @@ pub struct Config {
 pub struct Daemon {
     pub settings: Settings,
     pub socket: SocketPath,
+    pub liquidity: LiquidityDefaults,
 }
 
 #[derive(Debug, Eq, PartialEq, thiserror::Error)]
@@ -67,6 +78,10 @@ impl Config {
                 },
             },
             socket,
+            liquidity: LiquidityDefaults {
+                max_proportional: self.max_liquidity_fee_ppm.map(Ppm),
+                max_total: self.max_liquidity_fee_msat.map(Msat),
+            },
         })
     }
 }

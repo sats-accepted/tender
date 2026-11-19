@@ -4,6 +4,9 @@ use std::time::Duration;
 
 use crate::amount::Msat;
 
+/// How long an invoice stays payable when its maker names no expiry, in seconds.
+pub const DEFAULT_EXPIRY_SECS: u32 = 3_600;
+
 /// A claimed payment to an invoice.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Paid {

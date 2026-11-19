@@ -62,7 +62,7 @@ enum Command {
         max_liquidity_fee_msat: u64,
         #[arg(long, default_value = "")]
         description: String,
-        #[arg(long, default_value_t = 3600)]
+        #[arg(long, default_value_t = wallet_core::invoice::DEFAULT_EXPIRY_SECS)]
         expiry_secs: u32,
     },
 }

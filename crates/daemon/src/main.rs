@@ -129,8 +129,9 @@ async fn serve(
     settings: &Settings,
     socket: &SocketPath,
     wallet: Arc<Wallet>,
+    liquidity: api::LiquidityDefaults,
 ) -> Result<Ended, DaemonError> {
-    let (shared, mut released) = api::Served::new(wallet);
+    let (shared, mut released) = api::Served::new(wallet, liquidity);
     let router = match api::router(shared) {
         Ok(router) => router,
         Err(error) => return Ok(Ended::Failed(DaemonError::Document(error))),
@@ -177,14 +178,25 @@ async fn serve(
 
 /// Runs the wallet from its start until a signal stops it (spec 01, Processes).
 async fn run(daemon: Daemon) -> Result<(), DaemonError> {
-    let Daemon { settings, socket } = daemon;
+    let Daemon {
+        settings,
+        socket,
+        liquidity,
+    } = daemon;
     let mut signals = Signals::listen()?;
     let (wallet, then) = start(&mut signals, &settings).await?;
     let wallet = Arc::new(wallet);
     let ended = match then {
         Then::Serve => {
             eprintln!("walletd: node {} running ({settings})", wallet.node_id());
-            serve(&mut signals, &settings, &socket, Arc::clone(&wallet)).await?
+            serve(
+                &mut signals,
+                &settings,
+                &socket,
+                Arc::clone(&wallet),
+                liquidity,
+            )
+            .await?
         }
         Then::Stop => Ended::Clean,
     };

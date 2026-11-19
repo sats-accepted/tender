@@ -3,6 +3,7 @@
 
 mod amount;
 mod body;
+mod events;
 mod invoices;
 mod payments;
 mod problem;
@@ -15,7 +16,7 @@ use axum::http::header::CONTENT_TYPE;
 use axum::routing::get;
 use axum::{Json, Router};
 use serde::Serialize;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use utoipa::openapi::OpenApi as Document;
 use utoipa::{OpenApi, ToSchema};
 use utoipa_axum::router::OpenApiRouter;
@@ -33,6 +34,8 @@ pub struct Served {
     // Declared first, so it drops before the sender that says it has.
     wallet: Arc<Wallet>,
     defaults: Defaults,
+    /// Turns true as the daemon begins to stop, which ends every event stream.
+    stopping: watch::Receiver<bool>,
     _held: mpsc::Sender<()>,
 }
 
@@ -44,14 +47,19 @@ pub struct Defaults {
 }
 
 impl Served {
-    /// The handlers' share of `wallet` and of the daemon's default limits; the receiver closes
-    /// once every copy has been dropped.
-    pub fn new(wallet: Arc<Wallet>, defaults: Defaults) -> (Self, mpsc::Receiver<()>) {
+    /// The handlers' share of `wallet`, of the daemon's default limits and of whether it is
+    /// stopping; the receiver closes once every copy has been dropped.
+    pub fn new(
+        wallet: Arc<Wallet>,
+        defaults: Defaults,
+        stopping: watch::Receiver<bool>,
+    ) -> (Self, mpsc::Receiver<()>) {
         let (held, released) = mpsc::channel(1);
         (
             Self {
                 wallet,
                 defaults,
+                stopping,
                 _held: held,
             },
             released,
@@ -116,6 +124,7 @@ async fn balance(State(served): State<Served>) -> Result<Json<Balance>, Problem>
 fn routes() -> OpenApiRouter<Served> {
     OpenApiRouter::with_openapi(Api::openapi())
         .routes(routes!(balance))
+        .routes(routes!(events::subscribe))
         .routes(routes!(invoices::create))
         .routes(routes!(invoices::read))
         .routes(routes!(node))
@@ -184,6 +193,7 @@ mod tests {
             paths,
             [
                 "/balance",
+                "/events",
                 "/invoices",
                 "/invoices/{payment_hash}",
                 "/node",

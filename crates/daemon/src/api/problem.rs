@@ -27,6 +27,7 @@ pub enum ProblemType {
     ChannelUnusable,
     ClockBeforeEpoch,
     DescriptionTooLong,
+    EventsEnded,
     EventsFailed,
     InvoiceExpired,
     InvoiceFailed,
@@ -68,6 +69,7 @@ impl ProblemType {
             Self::BodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::ChainSyncFailed
             | Self::ChannelUnusable
+            | Self::EventsEnded
             | Self::LiquidityRequestFailed
             | Self::LspUnavailable
             | Self::Stopping => StatusCode::SERVICE_UNAVAILABLE,
@@ -95,6 +97,7 @@ impl ProblemType {
             Self::ChannelUnusable => "channel-unusable",
             Self::ClockBeforeEpoch => "clock-before-epoch",
             Self::DescriptionTooLong => "description-too-long",
+            Self::EventsEnded => "events-ended",
             Self::EventsFailed => "events-failed",
             Self::InvoiceExpired => "invoice-expired",
             Self::InvoiceFailed => "invoice-failed",
@@ -130,6 +133,7 @@ impl ProblemType {
             Self::ChannelUnusable => "The channel with the LSP is not usable",
             Self::ClockBeforeEpoch => "The clock is before the Unix epoch",
             Self::DescriptionTooLong => "The description does not fit in an invoice",
+            Self::EventsEnded => "The wallet's events have ended",
             Self::EventsFailed => "Handling the node's events failed",
             Self::InvoiceExpired => "The invoice has expired",
             Self::InvoiceFailed => "Making the invoice failed",
@@ -169,6 +173,9 @@ impl ProblemType {
             }
             Self::ClockBeforeEpoch => "Set the system clock right.",
             Self::DescriptionTooLong => "Shorten the description.",
+            Self::EventsEnded => {
+                "The wallet's event loop has ended, so no event follows; restart the daemon."
+            }
             Self::EventsFailed => {
                 "The wallet could not handle an event of the node's; its causes say why."
             }

@@ -34,7 +34,7 @@ pub use settings::{DataDir, ElectrumUrl, Lsp, Settings, SettingsError};
 use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::task::{JoinError, JoinHandle};
 use wait::Events;
-pub use wait::{FailedBack, Next, Subscription, WaitError, WalletEvent};
+pub use wait::{EventsEnded, FailedBack, Next, Refusal, Subscription, WaitError, WalletEvent};
 pub use wallet_core::invoice::{InvoiceState, Paid};
 
 #[derive(Debug, thiserror::Error)]

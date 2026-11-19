@@ -31,43 +31,61 @@ pub enum WaitError {
     LoopEnded { payment_hash: PaymentHash },
 }
 
+/// Why LDK Node or LDK refused a payment to the wallet, short of an overcharge.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Refusal {
+    /// A payment of the wallet's own, back to itself.
+    Circular,
+    /// A payment with the same hash was already received.
+    Duplicate,
+    /// LDK failed it back itself, for instance on a multi-part timeout; its reason is logged.
+    Other,
+    /// The LSP withheld a fee from a payment whose invoice allows none.
+    UnexpectedFee { withheld: Msat },
+    /// A payment hash the node does not know.
+    UnknownHash,
+    /// A payment whose preimage the node does not know.
+    UnknownPreimage,
+}
+
 /// Why a payment to the wallet was failed back.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FailedBack {
     /// Spec 00: the LSP withheld more than it quoted, checked as a counterparty's would be.
-    Overcharged { withheld: Msat, quoted: Msat },
-    /// LDK Node's own refusal, or LDK's.
-    Refused(PaymentReceiveFailureReason),
+    Overcharged {
+        withheld: Msat,
+        quoted: Msat,
+    },
+    Refused(Refusal),
 }
 
 impl FailedBack {
     /// The reason's name, in `snake_case`.
     pub fn code(&self) -> &'static str {
         match self {
-            Self::Overcharged { .. }
-            | Self::Refused(PaymentReceiveFailureReason::ExcessiveSkimmedFee { .. }) => {
-                "lsp_overcharged"
-            }
-            Self::Refused(PaymentReceiveFailureReason::CircularPayment) => "circular_payment",
-            Self::Refused(PaymentReceiveFailureReason::DuplicatePayment) => "duplicate_payment",
-            Self::Refused(PaymentReceiveFailureReason::Other) => "other",
-            Self::Refused(PaymentReceiveFailureReason::UnexpectedSkimmedFee { .. }) => {
-                "unexpected_skimmed_fee"
-            }
-            Self::Refused(PaymentReceiveFailureReason::UnknownPaymentHash) => {
-                "unknown_payment_hash"
-            }
-            Self::Refused(PaymentReceiveFailureReason::UnknownPreimage) => "unknown_preimage",
+            Self::Overcharged { .. } => "lsp_overcharged",
+            Self::Refused(Refusal::Circular) => "circular_payment",
+            Self::Refused(Refusal::Duplicate) => "duplicate_payment",
+            Self::Refused(Refusal::Other) => "other",
+            Self::Refused(Refusal::UnexpectedFee { .. }) => "unexpected_skimmed_fee",
+            Self::Refused(Refusal::UnknownHash) => "unknown_payment_hash",
+            Self::Refused(Refusal::UnknownPreimage) => "unknown_preimage",
         }
     }
 
     /// What the LSP withheld from the payment, where that is why it failed.
     pub fn withheld(&self) -> Option<Msat> {
         match self {
-            Self::Overcharged { withheld, .. } => Some(*withheld),
-            Self::Refused(PaymentReceiveFailureReason::UnexpectedSkimmedFee {
-                counterparty_skimmed_fee_msat,
-            }) => Some(Msat(*counterparty_skimmed_fee_msat)),
+            Self::Overcharged { withheld, .. }
+            | Self::Refused(Refusal::UnexpectedFee { withheld }) => Some(*withheld),
+            Self::Refused(_) => None,
+        }
+    }
+
+    /// What the LSP quoted, where it withheld more.
+    pub fn quoted(&self) -> Option<Msat> {
+        match self {
+            Self::Overcharged { quoted, .. } => Some(*quoted),
             Self::Refused(_) => None,
         }
     }
@@ -76,6 +94,8 @@ impl FailedBack {
 impl From<PaymentReceiveFailureReason> for FailedBack {
     fn from(reason: PaymentReceiveFailureReason) -> Self {
         match reason {
+            PaymentReceiveFailureReason::CircularPayment => Self::Refused(Refusal::Circular),
+            PaymentReceiveFailureReason::DuplicatePayment => Self::Refused(Refusal::Duplicate),
             PaymentReceiveFailureReason::ExcessiveSkimmedFee {
                 counterparty_skimmed_fee_msat,
                 max_total_opening_fee_msat,
@@ -83,9 +103,25 @@ impl From<PaymentReceiveFailureReason> for FailedBack {
                 withheld: Msat(counterparty_skimmed_fee_msat),
                 quoted: Msat(max_total_opening_fee_msat),
             },
-            reason => Self::Refused(reason),
+            PaymentReceiveFailureReason::Other => Self::Refused(Refusal::Other),
+            PaymentReceiveFailureReason::UnexpectedSkimmedFee {
+                counterparty_skimmed_fee_msat,
+            } => Self::Refused(Refusal::UnexpectedFee {
+                withheld: Msat(counterparty_skimmed_fee_msat),
+            }),
+            PaymentReceiveFailureReason::UnknownPaymentHash => Self::Refused(Refusal::UnknownHash),
+            PaymentReceiveFailureReason::UnknownPreimage => Self::Refused(Refusal::UnknownPreimage),
         }
     }
+}
+
+/// The wallet's event loop has ended, so no event follows.
+#[derive(Debug, thiserror::Error)]
+#[error("the wallet's event loop has ended")]
+pub struct EventsEnded {
+    /// The error it ended on, if it did not end because it was told to.
+    #[source]
+    pub source: Option<NodeError>,
 }
 
 /// Something that changed in the wallet; what it now is, its reads say.
@@ -251,6 +287,13 @@ impl Wallet {
         self.events.subscribe()
     }
 
+    /// Why the wallet's event loop ended, once it has; a subscription made then ends at once.
+    pub fn events_ended(&self) -> Option<EventsEnded> {
+        self.events.template.is_closed().then(|| EventsEnded {
+            source: self.events.unhandled.get().copied(),
+        })
+    }
+
     /// Waits until `check` finds `payment_hash`'s payment settled, checking first and again
     /// on each of `events`, which it is given; dropping the future ends the wait. Subscribed
     /// before what is waited on began, `events` misses nothing of it.
@@ -329,7 +372,7 @@ mod tests {
             translate(&event),
             Some(WalletEvent::FailedBack {
                 payment_hash: HASH,
-                reason: FailedBack::Refused(PaymentReceiveFailureReason::Other),
+                reason: FailedBack::Refused(Refusal::Other),
             })
         );
     }
@@ -388,6 +431,13 @@ mod tests {
         };
         assert_eq!(overcharged.code(), "lsp_overcharged");
         assert_eq!(overcharged.withheld(), Some(Msat(2)));
+        assert_eq!(overcharged.quoted(), Some(Msat(1)));
+        let unexpected = FailedBack::from(PaymentReceiveFailureReason::UnexpectedSkimmedFee {
+            counterparty_skimmed_fee_msat: 3,
+        });
+        assert_eq!(unexpected.code(), "unexpected_skimmed_fee");
+        assert_eq!(unexpected.withheld(), Some(Msat(3)));
+        assert_eq!(unexpected.quoted(), None);
         assert_eq!(
             Reason(Some(PaymentFailureReason::RouteNotFound)).code(),
             "route_not_found"

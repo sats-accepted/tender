@@ -8,7 +8,7 @@ use ldk_node::lightning_invoice::{
 };
 use ldk_node::lightning_types::payment::PaymentHash;
 use ldk_node::payment::{PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus};
-use ldk_node::{Node, NodeError, PaymentReceiveFailureReason};
+use ldk_node::{Node, NodeError};
 use tokio::task::JoinError;
 use wallet_core::amount::Msat;
 use wallet_core::fee_limit::{LiquidityFeeLimits, OpeningFeeCap};
@@ -17,7 +17,7 @@ use wallet_core::invoice::Paid;
 use wallet_core::receive::{Route, route};
 
 use crate::invoices;
-use crate::wait::{FailedBack, Next, Subscription, WaitError, WalletEvent};
+use crate::wait::{FailedBack, Next, Refusal, Subscription, WaitError, WalletEvent};
 use crate::{Channels, Wallet};
 
 #[derive(Debug, thiserror::Error)]
@@ -71,7 +71,7 @@ pub enum ArrivalError {
     #[error("payment {payment_hash} arrived and was failed back: {reason:?}")]
     FailedBack {
         payment_hash: PaymentHash,
-        reason: PaymentReceiveFailureReason,
+        reason: Refusal,
     },
     /// Spec 00: the LSP is a counterparty, and what it delivers is checked against its quote.
     #[error(
@@ -370,7 +370,7 @@ mod tests {
 
     #[test]
     fn an_lsp_withholding_more_than_it_quoted_overcharged() {
-        let reason = PaymentReceiveFailureReason::ExcessiveSkimmedFee {
+        let reason = ldk_node::PaymentReceiveFailureReason::ExcessiveSkimmedFee {
             counterparty_skimmed_fee_msat: 2_000_000,
             max_total_opening_fee_msat: 1_000_000,
         };
@@ -389,12 +389,12 @@ mod tests {
     fn another_failure_is_reported_with_its_reason() {
         let error = failed_back(
             PaymentHash([1; 32]),
-            PaymentReceiveFailureReason::DuplicatePayment.into(),
+            ldk_node::PaymentReceiveFailureReason::DuplicatePayment.into(),
         );
         assert!(matches!(
             error,
             ArrivalError::FailedBack {
-                reason: PaymentReceiveFailureReason::DuplicatePayment,
+                reason: Refusal::Duplicate,
                 ..
             }
         ));

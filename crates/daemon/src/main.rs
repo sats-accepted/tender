@@ -17,7 +17,7 @@ use rustix::fs::Mode;
 use socket::{SocketError, SocketPath};
 use tokio::runtime::Handle;
 use tokio::signal::unix::{Signal, SignalKind, signal};
-use tokio::sync::oneshot;
+use tokio::sync::watch;
 use wallet_core::report::causes;
 use wallet_node::{DataDir, Settings, StartError, StopError, Wallet};
 
@@ -131,7 +131,8 @@ async fn serve(
     wallet: Arc<Wallet>,
     defaults: api::Defaults,
 ) -> Result<Ended, DaemonError> {
-    let (shared, mut released) = api::Served::new(wallet, defaults);
+    let (stop, stopping) = watch::channel(false);
+    let (shared, mut released) = api::Served::new(wallet, defaults, stopping.clone());
     let router = match api::router(shared) {
         Ok(router) => router,
         Err(error) => return Ok(Ended::Failed(DaemonError::Document(error))),
@@ -142,20 +143,23 @@ async fn serve(
         Err(error) => return Ok(Ended::Failed(DaemonError::Socket(error))),
     };
     eprintln!("walletd: serving on {socket}");
-    let (stop, stopped) = oneshot::channel::<()>();
-    let server = axum::serve(listener, router).with_graceful_shutdown(async {
-        let _ = stopped.await;
+    let server = axum::serve(listener, router).with_graceful_shutdown(async move {
+        let mut stopping = stopping;
+        let _ = stopping.wait_for(|stopping| *stopping).await;
     });
     let outcome = {
         let mut serving = pin!(server.into_future());
         tokio::select! {
             result = &mut serving => Some(result),
             () = signals.next() => {
-                let _ = stop.send(());
+                // Stops taking connections and ends every event stream, so serving drains.
+                stop.send_replace(true);
                 signals.unless(serving).await
             }
         }
     };
+    // Ends every event stream even when serving returned on its own, so its connection ends.
+    stop.send_replace(true);
     // Connection tasks can still hold a copy of the router once serving has returned.
     let outcome = match outcome {
         Some(result) => signals.unless(released.recv()).await.map(|_| result),

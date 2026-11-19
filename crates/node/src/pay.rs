@@ -1,4 +1,5 @@
-//! Spec 00, Fees the user sets: a send whose routing fee is held to the user's limit.
+//! Spec 00, Fees the user sets: a send whose routing fee is held to the user's limit. Spec 01,
+//! Invoices and sends: a send returns once the node has it, and is read back by its invoice.
 
 use std::fmt;
 use std::time::Duration;
@@ -9,10 +10,11 @@ use ldk_node::lightning::ln::channelmanager::PaymentId;
 use ldk_node::lightning::routing::router::RouteParametersConfig;
 use ldk_node::lightning_invoice::Bolt11Invoice;
 use ldk_node::lightning_types::payment::PaymentHash;
-use ldk_node::payment::{PaymentDetails, PaymentStatus};
+use ldk_node::payment::{PaymentDetails, PaymentDirection, PaymentStatus};
 use tokio::task::JoinError;
 use wallet_core::amount::Msat;
 use wallet_core::fee_limit::MaxRoutingFee;
+use wallet_core::send::{self, AmountError};
 
 use crate::wait::WaitError;
 use crate::{Channels, Wallet};
@@ -32,6 +34,24 @@ impl fmt::Display for Reason {
 
 #[derive(Debug, thiserror::Error)]
 pub enum PayError {
+    #[error(
+        "the invoice for payment {payment_hash} names {invoice}, so a send to it names no \
+         amount; {given} was named"
+    )]
+    AmountGiven {
+        payment_hash: PaymentHash,
+        invoice: Msat,
+        given: Msat,
+    },
+    #[error("the invoice for payment {payment_hash} names no amount, and the send named none")]
+    AmountMissing { payment_hash: PaymentHash },
+    #[error("the invoice for payment {payment_hash} names no amount, and the send named zero")]
+    AmountZero { payment_hash: PaymentHash },
+    #[error("payment {payment_hash} is already {state}")]
+    Duplicate {
+        payment_hash: PaymentHash,
+        state: SendState,
+    },
     #[error("the invoice for payment {payment_hash} has expired")]
     Expired { payment_hash: PaymentHash },
     #[error("payment {payment_hash} failed within {max_fee}: {reason}")]
@@ -42,11 +62,19 @@ pub enum PayError {
     },
     #[error("no channel to send payment {payment_hash} over; receive first")]
     NoChannel { payment_hash: PaymentHash },
-    #[error("reading payment {payment_id} after it was sent")]
+    #[error("payment {payment_hash} is to an invoice this wallet made")]
+    OwnInvoice { payment_hash: PaymentHash },
+    #[error("reading payment {payment_hash}")]
     Payment {
-        payment_id: PaymentId,
+        payment_hash: PaymentHash,
         #[source]
         source: NodeError,
+    },
+    #[error("reading payment {payment_hash}: the runtime shut down")]
+    ReadShutdown {
+        payment_hash: PaymentHash,
+        #[source]
+        source: JoinError,
     },
     /// LDK Node reports a send with no route within the fee, among others, as one failure.
     #[error("sending payment {payment_hash} within {max_fee}")]
@@ -62,8 +90,8 @@ pub enum PayError {
         #[source]
         source: JoinError,
     },
-    #[error("payment {payment_id} was sent but the node has no record of its amount")]
-    Unrecorded { payment_id: PaymentId },
+    #[error("payment {payment_hash} was sent but the node has no record of its amount")]
+    Unrecorded { payment_hash: PaymentHash },
     #[error(
         "the channel to the LSP was not usable within {waited:?} to send payment {payment_hash}"
     )]
@@ -83,42 +111,149 @@ pub struct Sent {
     pub fee: Option<Msat>,
 }
 
-/// How a send stands in the node's store.
+/// Whether a send is the first to its invoice or tries a failed one again.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Standing {
-    Failed,
-    Paid(Sent),
-    Pending,
-    /// Settled, but with no amount recorded.
-    Unrecorded,
+pub enum Attempt {
+    Again,
+    First,
 }
 
-fn standing(payment: &PaymentDetails) -> Standing {
-    match (payment.status, payment.amount_msat) {
-        (PaymentStatus::Failed, _) => Standing::Failed,
-        (PaymentStatus::Pending, _) => Standing::Pending,
-        (PaymentStatus::Succeeded, Some(amount)) => Standing::Paid(Sent {
-            amount: Msat(amount),
-            fee: payment.fee_paid_msat.map(Msat),
+/// Where a send is in its life: pending, then succeeded or failed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SendState {
+    Failed,
+    Pending,
+    /// Its fee is unknown for a payment LDK abandoned and saw claimed before it tracked the fee.
+    Succeeded {
+        fee: Option<Msat>,
+    },
+}
+
+impl fmt::Display for SendState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Failed => "failed",
+            Self::Pending => "pending",
+            Self::Succeeded { .. } => "succeeded",
+        })
+    }
+}
+
+/// A send to an invoice, every attempt at it one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Payment {
+    pub payment_hash: PaymentHash,
+    pub amount: Option<Msat>,
+    pub state: SendState,
+}
+
+/// What the node's store holds under an invoice's payment ID.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Record {
+    /// A payment received to an invoice this wallet made.
+    Inbound,
+    Nothing,
+    Sent(Payment),
+}
+
+fn record(payment_hash: PaymentHash, details: Option<&PaymentDetails>) -> Record {
+    match details {
+        None => Record::Nothing,
+        Some(details) if details.direction == PaymentDirection::Inbound => Record::Inbound,
+        Some(details) => Record::Sent(Payment {
+            payment_hash,
+            amount: details.amount_msat.map(Msat),
+            state: match details.status {
+                PaymentStatus::Failed => SendState::Failed,
+                PaymentStatus::Pending => SendState::Pending,
+                PaymentStatus::Succeeded => SendState::Succeeded {
+                    fee: details.fee_paid_msat.map(Msat),
+                },
+            },
         }),
-        (PaymentStatus::Succeeded, None) => Standing::Unrecorded,
+    }
+}
+
+/// How a send to an invoice holding `record` may begin.
+fn attempt(payment_hash: PaymentHash, record: Record) -> Result<Attempt, PayError> {
+    match record {
+        Record::Inbound => Err(PayError::OwnInvoice { payment_hash }),
+        Record::Nothing => Ok(Attempt::First),
+        Record::Sent(Payment {
+            state: SendState::Failed,
+            ..
+        }) => Ok(Attempt::Again),
+        Record::Sent(Payment { state, .. }) => Err(PayError::Duplicate {
+            payment_hash,
+            state,
+        }),
     }
 }
 
 impl Wallet {
-    /// Pays `invoice` with routing fees held to `max_fee`, and waits until the payment
-    /// settles. Dropping the future ends the wait, not the payment.
+    /// What the store holds under the payment ID LDK Node gives a send to the invoice for
+    /// `payment_hash`.
+    async fn record(&self, payment_hash: PaymentHash) -> Result<Record, PayError> {
+        let payment_id = PaymentId(payment_hash.0);
+        let details = self
+            .blocking(move |node| node.payment(&payment_id))
+            .await
+            .map_err(|source| PayError::ReadShutdown {
+                payment_hash,
+                source,
+            })?
+            .map_err(|source| PayError::Payment {
+                payment_hash,
+                source,
+            })?;
+        Ok(record(payment_hash, details.as_ref()))
+    }
+
+    /// The send to the invoice for `payment_hash`, as the node's store has it; `None` if the
+    /// wallet sent none.
     ///
     /// # Errors
     ///
-    /// The invoice has expired, there is no usable channel, the send is refused, no route
-    /// within `max_fee` succeeds, waiting fails, or the runtime shuts down.
-    pub async fn pay(
+    /// The store cannot be read, or the runtime shuts down.
+    pub async fn payment(&self, payment_hash: PaymentHash) -> Result<Option<Payment>, PayError> {
+        Ok(match self.record(payment_hash).await? {
+            Record::Inbound | Record::Nothing => None,
+            Record::Sent(payment) => Some(payment),
+        })
+    }
+
+    /// Sends to `invoice`, naming `amount` only for an invoice that names none, with routing
+    /// fees held to `max_fee`; returns once the node has accepted the send, not once it
+    /// settles. A send whose earlier attempt failed is tried again. A send the node refuses at
+    /// once, for no route among others, it records as failed.
+    ///
+    /// # Errors
+    ///
+    /// A send to the invoice is pending or succeeded, it is the wallet's own, the amount is
+    /// named where the invoice names its own or missing or zero where it names none, the
+    /// invoice has expired, there is no usable channel, the node refuses the send, the store
+    /// cannot be read, or the runtime shuts down.
+    pub async fn send(
         &self,
         invoice: &Bolt11Invoice,
+        amount: Option<Msat>,
         max_fee: MaxRoutingFee,
-    ) -> Result<Sent, PayError> {
+    ) -> Result<Attempt, PayError> {
         let payment_hash = invoice.payment_hash();
+        // First, so a send repeated after its invoice expired still finds the one it repeats.
+        attempt(payment_hash, self.record(payment_hash).await?)?;
+        let amount =
+            send::amount(invoice.amount_milli_satoshis().map(Msat), amount).map_err(|error| {
+                match error {
+                    AmountError::Given { invoice, given } => PayError::AmountGiven {
+                        payment_hash,
+                        invoice,
+                        given,
+                    },
+                    AmountError::Missing => PayError::AmountMissing { payment_hash },
+                    AmountError::Zero => PayError::AmountZero { payment_hash },
+                }
+            })?;
         if invoice.is_expired() {
             return Err(PayError::Expired { payment_hash });
         }
@@ -136,48 +271,72 @@ impl Wallet {
             }
             Channels::Usable(_) => {}
         }
-        // Again: the invoice can expire during the wait.
+        // Again, after the wait: the invoice can expire, and another send can begin.
         if invoice.is_expired() {
             return Err(PayError::Expired { payment_hash });
         }
+        let attempt = attempt(payment_hash, self.record(payment_hash).await?)?;
         let route = RouteParametersConfig {
             max_total_routing_fee_msat: Some(max_fee.0.0),
             ..RouteParametersConfig::default()
         };
-        // An earlier attempt at this invoice has the same ID; its failure is not this one's.
-        self.events.forget(&PaymentId(payment_hash.0));
+        if attempt == Attempt::Again {
+            // The earlier attempt has the same ID; its failure is not this one's.
+            self.events.forget(&PaymentId(payment_hash.0));
+        }
         let sending = invoice.clone();
-        let payment_id = self
-            .blocking(move |node| node.bolt11_payment().send(&sending, Some(route)))
-            .await
-            .map_err(shutdown)?
-            .map_err(|source| PayError::Send {
-                payment_hash,
-                max_fee,
-                source,
-            })?;
+        self.blocking(move |node| match amount {
+            None => node.bolt11_payment().send(&sending, Some(route)),
+            Some(amount) => {
+                node.bolt11_payment()
+                    .send_using_amount(&sending, amount.0, Some(route))
+            }
+        })
+        .await
+        .map_err(shutdown)?
+        .map_err(|source| PayError::Send {
+            payment_hash,
+            max_fee,
+            source,
+        })?;
+        Ok(attempt)
+    }
+
+    /// Pays `invoice` with routing fees held to `max_fee`, and waits until the payment
+    /// settles. Dropping the future ends the wait, not the payment.
+    ///
+    /// # Errors
+    ///
+    /// As `send`, or no route within `max_fee` succeeds, or waiting fails.
+    pub async fn pay(
+        &self,
+        invoice: &Bolt11Invoice,
+        max_fee: MaxRoutingFee,
+    ) -> Result<Sent, PayError> {
+        let payment_hash = invoice.payment_hash();
+        self.send(invoice, None, max_fee).await?;
         // The store, not an event, says how it stands: a failure left queued for an
         // earlier attempt at this invoice finds this attempt still pending.
         self.wait_until(payment_hash, async || {
             let payment = self
-                .blocking(move |node| node.payment(&payment_id))
-                .await
-                .map_err(shutdown)?
-                .map_err(|source| PayError::Payment { payment_id, source })?
-                .ok_or(PayError::Unrecorded { payment_id })?;
-            match standing(&payment) {
+                .payment(payment_hash)
+                .await?
+                .ok_or(PayError::Unrecorded { payment_hash })?;
+            match (payment.state, payment.amount) {
                 // The store marks it failed before its event, which carries the reason, arrives.
-                Standing::Failed => match self.events.take_failure(&payment_id) {
-                    Some(reason) => Err(PayError::Failed {
-                        payment_hash,
-                        max_fee,
-                        reason,
-                    }),
-                    None => Ok(None),
-                },
-                Standing::Paid(sent) => Ok(Some(sent)),
-                Standing::Pending => Ok(None),
-                Standing::Unrecorded => Err(PayError::Unrecorded { payment_id }),
+                (SendState::Failed, _) => {
+                    match self.events.take_failure(&PaymentId(payment_hash.0)) {
+                        Some(reason) => Err(PayError::Failed {
+                            payment_hash,
+                            max_fee,
+                            reason,
+                        }),
+                        None => Ok(None),
+                    }
+                }
+                (SendState::Pending, _) => Ok(None),
+                (SendState::Succeeded { .. }, None) => Err(PayError::Unrecorded { payment_hash }),
+                (SendState::Succeeded { fee }, Some(amount)) => Ok(Some(Sent { amount, fee })),
             }
         })
         .await
@@ -186,15 +345,17 @@ impl Wallet {
 
 #[cfg(test)]
 mod tests {
-    use ldk_node::payment::{PaymentDirection, PaymentKind};
+    use ldk_node::payment::PaymentKind;
 
     use super::*;
 
+    const HASH: PaymentHash = PaymentHash([1; 32]);
+
     fn outbound(status: PaymentStatus, amount_msat: Option<u64>) -> PaymentDetails {
         PaymentDetails {
-            id: PaymentId([3; 32]),
+            id: PaymentId([1; 32]),
             kind: PaymentKind::Bolt11 {
-                hash: PaymentHash([1; 32]),
+                hash: HASH,
                 preimage: None,
                 secret: None,
                 counterparty_skimmed_fee_msat: None,
@@ -207,40 +368,52 @@ mod tests {
         }
     }
 
+    fn state(status: PaymentStatus) -> Option<SendState> {
+        match record(HASH, Some(&outbound(status, Some(10_000_000)))) {
+            Record::Sent(payment) => Some(payment.state),
+            _ => None,
+        }
+    }
+
     #[test]
-    fn a_sent_payment_costs_its_amount_and_fee() {
-        let paid = Sent {
-            amount: Msat(10_000_000),
-            fee: Some(Msat(1_000)),
-        };
+    fn a_send_is_read_with_its_state_and_fee() {
+        assert_eq!(state(PaymentStatus::Pending), Some(SendState::Pending));
+        assert_eq!(state(PaymentStatus::Failed), Some(SendState::Failed));
         assert_eq!(
-            standing(&outbound(PaymentStatus::Succeeded, Some(10_000_000))),
-            Standing::Paid(paid)
+            state(PaymentStatus::Succeeded),
+            Some(SendState::Succeeded {
+                fee: Some(Msat(1_000))
+            })
         );
     }
 
     #[test]
-    fn a_send_still_pending_is_waited_on() {
-        assert_eq!(
-            standing(&outbound(PaymentStatus::Pending, Some(10_000_000))),
-            Standing::Pending
-        );
+    fn a_first_send_is_first_and_one_after_a_failure_is_again() {
+        assert!(matches!(attempt(HASH, Record::Nothing), Ok(Attempt::First)));
+        let failed = record(HASH, Some(&outbound(PaymentStatus::Failed, Some(1))));
+        assert!(matches!(attempt(HASH, failed), Ok(Attempt::Again)));
     }
 
     #[test]
-    fn a_failed_send_is_failed() {
-        assert_eq!(
-            standing(&outbound(PaymentStatus::Failed, Some(10_000_000))),
-            Standing::Failed
-        );
+    fn a_send_pending_or_succeeded_is_not_sent_again() {
+        for status in [PaymentStatus::Pending, PaymentStatus::Succeeded] {
+            let earlier = record(HASH, Some(&outbound(status, Some(1))));
+            assert!(matches!(
+                attempt(HASH, earlier),
+                Err(PayError::Duplicate { .. })
+            ));
+        }
     }
 
     #[test]
-    fn a_settled_send_with_no_amount_is_unrecorded() {
-        assert_eq!(
-            standing(&outbound(PaymentStatus::Succeeded, None)),
-            Standing::Unrecorded
-        );
+    fn a_send_to_an_invoice_the_wallet_made_is_refused() {
+        let mut received = outbound(PaymentStatus::Succeeded, Some(1));
+        received.direction = PaymentDirection::Inbound;
+        assert_eq!(record(HASH, Some(&received)), Record::Inbound);
+        assert!(matches!(
+            attempt(HASH, Record::Inbound),
+            Err(PayError::OwnInvoice { .. })
+        ));
     }
 
     #[test]

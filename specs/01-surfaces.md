@@ -115,9 +115,12 @@ that can dial a Unix socket.
 - A `POST` returns without waiting for a payment to settle: `201 Created`,
   the new resource's path in `Location`, and the resource. An invoice is
   returned once it exists, open; a send once the node has accepted it,
-  pending. A send refused before it starts, for an expired invoice, no
-  usable channel or the node's own refusal, creates nothing and is the
-  request's error. A `POST` to `/payments` for an invoice whose send has
+  pending. A send the wallet refuses, for an expired invoice, no usable
+  channel or a rule of its own, creates nothing and is the request's
+  error. A send the node refuses as it begins, for no route within the
+  limit among others, is the request's error too, but the node records it
+  failed, so it reads as a failed send that a later `POST` tries again
+  (Evidence). A `POST` to `/payments` for an invoice whose send has
   failed tries it again: `200 OK`, the same path, the send pending again.
   One for an invoice whose send is pending or succeeded is `409 Conflict`,
   with the send's path in `Location`.
@@ -147,16 +150,17 @@ that can dial a Unix socket.
   body that is not JSON, `404` for a resource that does not exist, `405` for
   a method its resource does not take, `409` for a request the wallet's
   state refuses (no channel with the LSP yet for a send, a send already
-  pending or succeeded), `422` for one a rule refuses (an amount of zero, a
-  fee over its limit, a limit missing from both the request and the daemon,
-  an expired invoice, the node's own refusal of a send), `503` while the
-  wallet cannot answer for now (no channel with the LSP usable after the
-  wait for it, the LSP out of reach or its liquidity request failing, its
-  chain source failing, the wallet stopping), and `500` for a failure of the
-  wallet's own, such as a payment it sent that its store has no record of.
-  LDK Node answers an LSPS2 request that timed out and one the LSP made no
-  offer for, such as an amount outside its range, with one error, so both
-  are `503` (Evidence).
+  pending or succeeded), `422` for one a rule refuses (an amount of zero, an
+  amount named for an invoice that names its own or missing for one that
+  names none, a send to an invoice the wallet made, a fee over its limit, a
+  limit missing from both the request and the daemon, an expired invoice,
+  the node's own refusal of a send), `503` while the wallet cannot answer
+  for now (no channel with the LSP usable after the wait for it, the LSP out
+  of reach or its liquidity request failing, its chain source failing, the
+  wallet stopping), and `500` for a failure of the wallet's own, such as a
+  payment it sent that its store has no record of. LDK Node answers an LSPS2
+  request that timed out and one the LSP made no offer for, such as an
+  amount outside its range, with one error, so both are `503` (Evidence).
 - Why a payment failed, on an invoice, a send or an event, is an object
   whose `reason` names it, with its own fields. An LSP that withheld more
   than it quoted is its own `reason`, with the fee withheld and the fee
@@ -265,8 +269,8 @@ Read on 2026-11-17, except unix(7) on socket permissions, read on
 2026-11-18, and the entries on LDK Node's cancelled writes, tokio's
 shutdown, std's file lock, flock(2) and fcntl_locking(2), the XDG Base
 Directory Specification, unix(7) on a socket path's size, the HTTP crates,
-RFCs 9110, 9457 and 7493, LDK's claim window and LDK Node's LSPS2 errors,
-read on 2026-11-19.
+RFCs 9110, 9457 and 7493, LDK's claim window, LDK Node's LSPS2 errors and
+its BOLT11 send, read on 2026-11-19.
 
 - A channel manager read back behind its channel monitors force-closes
   those channels: "If the deserialized version is out-of-date compared to
@@ -324,6 +328,12 @@ read on 2026-11-19.
   `MAX_FUTURE_BLOCK_TIME`, two hours, ahead of its clock (`2 * 60 * 60`;
   bitcoin/bitcoin `6b83576`). Inference: no payment is claimed later than
   four hours past the expiry an invoice states.
+- LDK Node gives a send to a BOLT11 invoice the ID of its payment hash, and
+  refuses one whose earlier record is pending or succeeded with
+  `DuplicatePayment`; when LDK refuses the send as it begins, other than
+  as a duplicate, it records the payment `Failed` and returns
+  `PaymentSendingFailed` (`send_internal`, `src/payment/bolt11.rs:200-300`
+  at `b94c8d3`).
 - LDK Node's LSPS2 client answers a request the LSP did not answer in time
   with `Error::LiquidityRequestFailed` (`src/liquidity/client/lsps2.rs:278-290`,
   `325-337` at `b94c8d3`), the error it gives a request the LSP refused.

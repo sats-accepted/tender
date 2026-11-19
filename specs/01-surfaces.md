@@ -57,6 +57,21 @@ that can dial a Unix socket.
 - A mobile surface embeds the library and runs its node in the app's
   process; its own spec covers when it starts and stops.
 
+### The data dir
+
+- The wallet takes an exclusive lock on a lock file in the data dir, beside
+  its own records, before it reads the seed. Once the seed is read it holds
+  the lock until its process ends; a start that fails before then releases
+  it. A start on a data dir whose lock is held, by a wallet in this process
+  or another, is refused, naming the lock file, before the seed or the
+  node's store is read. A killed daemon leaves no lock behind (Evidence).
+- The lock outlives the node's stop because a store write the node started
+  can outlive it on the runtime's blocking pool (Evidence). A stopped
+  wallet's data dir is therefore not free for another start until its
+  process has ended (Open Questions).
+- The lock is the wallet's. LDK Node takes none, so another program running
+  LDK Node on the data dir is not refused (Open Questions).
+
 ### The API
 
 - The daemon serves HTTP with JSON bodies on a Unix socket, at the path its
@@ -73,8 +88,10 @@ that can dial a Unix socket.
 - At start the daemon tries its socket's path. If a daemon answers, it
   refuses to start, naming the path. A socket file nothing answers on is
   removed; anything else at the path refuses the start, so a mistyped path
-  never deletes a file. This is not a lock: two daemons starting together
-  can both pass it (Open Questions, A lock on the data dir).
+  never deletes a file. The daemon does this only while it holds the data
+  dir's lock, so a second daemon of the same data dir is refused before it
+  reaches the socket. Daemons of different data dirs given one path can
+  both pass it when they start together (Failure Modes).
 - On stopping, the daemon removes its socket file.
 - A command returns without waiting for a payment to settle:
   - `receive` returns the invoice once it exists;
@@ -156,7 +173,10 @@ the seed or other key material.
 | The daemon restarts | Events in between are not replayed; the CLI reads state again | Unaffected |
 | The wallet's records are lost, the node's store kept | Open invoices are no longer listed, and why payments failed is gone. A payment to an open invoice is still claimed, since claiming needs no record of the wallet's (Evidence) | The wallet's, once claimed; the payer's until then |
 | The daemon is killed, or quit with a second signal while it stops | The next start resumes from what LDK Node last persisted. LDK Node writes the channel manager before the channel monitors it changed, so a kill does not leave the manager behind them (Evidence) | Unaffected |
-| A second daemon starts on the same data dir | It refuses to start if the first already answers on the same socket path. Otherwise, with another path or while the first is still starting, neither the daemon, LDK Node nor its store refuses it (Evidence) | At risk: two nodes write one store, each over the other's channel state (inference; Open Questions) |
+| A second daemon starts on the same data dir | It refuses to start, naming the data dir's lock file | Unaffected; nothing moved |
+| Two daemons of different data dirs, given one socket path, start together | One of them can replace the other's socket file; the CLI reaches only the daemon that bound last. When the other stops, it removes that socket file, and neither is reachable | Unaffected; each daemon has its own data dir |
+| A host starts a second wallet in its own process on a data dir on NFS | Nothing refuses it (Evidence) | At risk: two nodes write one store (inference) |
+| A program other than the wallet runs LDK Node on the data dir while the wallet does | Nothing refuses it (Evidence) | At risk: two nodes write one store, each over the other's channel state (inference; Open Questions) |
 | A client falls behind the event stream | It is told so and disconnected; it reconnects and reads again | Unaffected |
 
 ## Constraints
@@ -167,7 +187,9 @@ the seed or other key material.
 
 ## Evidence
 
-Read on 2026-11-17, except unix(7), read on 2026-11-18.
+Read on 2026-11-17, except unix(7), read on 2026-11-18, and the entries
+on LDK Node's cancelled writes, tokio's shutdown, std's file lock,
+flock(2) and fcntl_locking(2), read on 2026-11-19.
 
 - A channel manager read back behind its channel monitors force-closes
   those channels: "If the deserialized version is out-of-date compared to
@@ -188,6 +210,34 @@ Read on 2026-11-17, except unix(7), read on 2026-11-18.
   storage dir: `build_with_fs_store` opens `fs_store` under it with no lock
   (`src/builder.rs:791-799`), and neither `src/` calls `flock`, `try_lock`
   or `lock_exclusive` on a file.
+- LDK Node can stop while a store write it started is still running. Its
+  channel monitor writes are spawned through `RuntimeSpawner`
+  (`MonitorUpdatingPersisterAsync`, `lightning/src/util/persist.rs:1267-1329`
+  at `d7a9806`), as cancellable tasks (`src/runtime.rs:117-142`, `397-411`
+  at `b94c8d3`), and `stop` cancels those (`src/lib.rs:896`). A write task
+  polled before the stop has already handed the write, with a clone of the
+  filesystem store's inner state, to `spawn_blocking`, which a cancelled
+  task does not stop (`lightning-persister/src/fs_store/common.rs:663-689`
+  at `d7a9806`).
+- tokio 1.54.1, `Runtime`, "# Shutdown": "Blocking functions spawned through
+  [`Runtime::spawn_blocking`] keep running until they return. The thread
+  initiating the shutdown blocks until all spawned work has been stopped.
+  This can take an indefinite amount of time. The `Drop` implementation
+  waits forever for this"
+  (`src/runtime/runtime.rs:30-44`). Inference: once the daemon's runtime has
+  shut down, no write the node started is still running.
+- std `File::try_lock` (stable since 1.89.0) "currently corresponds to the
+  `flock` function on Unix with the `LOCK_EX` and `LOCK_NB` flags"
+  (`library/std/src/fs.rs`, the toolchain in `flake.nix`). flock(2) (Linux
+  man-pages 6.20, 2026-02-08): the lock "is released either by an explicit
+  `LOCK_UN` operation ... or when all such file descriptors have been
+  closed", and a second descriptor for the same file, in the same process,
+  "may be denied by a lock that the calling process has already placed via
+  another file descriptor". On Linux it is denied, which the wallet's tests
+  check, except over NFS: there flock is emulated with fcntl(2) record
+  locks (flock(2), "NFS details"), which "are associated with the process"
+  (fcntl_locking(2), Linux man-pages 6.20), so a second start in the same
+  process is not refused.
 - LDK Node syncs in the background by default: `ElectrumSyncConfig::default`
   sets `background_sync_config: Some(BackgroundSyncConfig::default())`
   (`src/config.rs:698-706` at `b94c8d3`), every 30 s for the Lightning wallet
@@ -225,10 +275,19 @@ Read on 2026-11-17, except unix(7), read on 2026-11-18.
 - **A remote client.** Nothing in the design has one. Settled by a surface
   that needs one, with how it authenticates; a macaroon over TCP is the
   candidate.
-- **A lock on the data dir.** LDK Node should refuse a second node on its
-  storage dir, and release the lock only after its stop has awaited the
-  tasks it aborts (`src/runtime.rs:206-231` at `b94c8d3`). Settled by a
-  patch to LDK Node, upstream or the wallet's.
+- **LDK Node refusing a second node.** The wallet's lock refuses a second
+  wallet, not another program running LDK Node on the data dir. For the
+  filesystem store the lock belongs in lightning-persister's
+  `FilesystemStoreV2`, whose blocking writes hold its inner state, not the
+  store LDK Node holds (Evidence). The wallet runs that store only because
+  LDK Node's SQLite store bundles a SQLite under advisory (spec 00,
+  Evidence). Settled once the wallet chooses its store for good, by a lock
+  in that store, upstream.
+- **Starting again in one process.** The lock is released only when the
+  process ends, so a host cannot start a wallet on the same data dir twice
+  in one process, as a mobile surface that stops its node in the background
+  may need to. Settled by a release the host calls once the runtime the node
+  ran on has shut down (Evidence), when a surface needs one.
 - **Reasons LDK Node loses.** The fork reports `Other` for a payment
   replayed after a restart, and for the later parts of a refused multi-part
   payment (spec 00, Evidence on the fork). Settled by the fork's upstream

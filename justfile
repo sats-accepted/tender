@@ -55,6 +55,7 @@ images:
 
 # The e2e scenarios, each on a regtest network of its own in Docker; a filter picks some
 e2e filter="": images
+    cargo build -q -p wallet-daemon
     cargo test -p wallet-cli --test e2e -- --ignored {{quote(filter)}}
 
 # Remove test networks over 30 minutes old (all of them with `all`) and slots nothing holds

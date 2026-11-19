@@ -1,38 +1,36 @@
-//! Spec 00, Surfaces: the desktop CLI. It parses input and renders output, and
-//! decides nothing.
+//! Spec 01, Surfaces: the desktop CLI, a client of the daemon's API. It parses input, calls the
+//! API and renders what comes back, and decides nothing.
 
-use std::cell::Cell;
+mod client;
+mod wire;
+
 use std::error::Error;
 use std::fmt::Display;
 use std::io::{self, Write};
+use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use tokio::runtime::Handle;
+use client::{Client, ClientError, Events};
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
 use tokio::signal::unix::{Signal, SignalKind, signal};
-use wallet_core::amount::{Msat, Ppm};
-use wallet_core::fee_limit::{LiquidityFeeLimits, MaxRoutingFee};
 use wallet_core::report::causes;
-use wallet_node::{
-    Bolt11Invoice, DataDir, ElectrumUrl, Lsp, PaymentHash, PublicKey, Settings, SocketAddress,
-    Wallet,
-};
+use wire::{Balance, Changed, Failure, Invoice, InvoiceState, Kind, Node, Payment, PaymentState};
+
+/// How often a follower tries a daemon that stopped.
+const RETRY: Duration = Duration::from_secs(1);
+
+/// The socket's path under `XDG_RUNTIME_DIR` when no `--socket` names one, as the daemon's.
+const DEFAULT_SOCKET: &str = "wallet/walletd.sock";
 
 #[derive(Parser)]
 #[command(about = "A self-custodial Lightning wallet, a client of one LSP")]
 struct Cli {
-    /// Directory holding the seed and the node's state
-    #[arg(long, env = "WALLET_DATA_DIR")]
-    data_dir: DataDir,
-    /// Electrum server the node syncs from, as `tcp://host:port`
-    #[arg(long, env = "WALLET_ELECTRUM_URL")]
-    electrum_url: ElectrumUrl,
-    /// The LSP's Lightning address, host:port
-    #[arg(long, env = "WALLET_LSP_ADDRESS")]
-    lsp_address: SocketAddress,
-    /// The LSP's node ID
-    #[arg(long, env = "WALLET_LSP_NODE_ID")]
-    lsp_node_id: PublicKey,
+    /// The daemon's API socket [default: `$XDG_RUNTIME_DIR/wallet/walletd.sock`]
+    #[arg(long, env = "WALLET_SOCKET")]
+    socket: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -41,172 +39,358 @@ struct Cli {
 enum Command {
     /// Print what the wallet can spend, and what is on its way beside it
     Balance,
-    /// Start the node and print its node ID
+    /// Print the node's ID
     Info,
-    /// Pay a BOLT11 invoice, then wait for the payment to settle
+    /// Pay a BOLT11 invoice, then follow the payment until it settles
     Pay {
-        invoice: Bolt11Invoice,
-        /// The most to pay in routing fees, in millisatoshis
+        invoice: String,
+        /// The amount, in millisatoshis, for an invoice that names none
+        #[arg(long)]
+        amount_msat: Option<u64>,
+        /// The most to pay in routing fees, in millisatoshis [default: the daemon's]
         #[arg(long, env = "WALLET_MAX_ROUTING_FEE_MSAT")]
-        max_routing_fee_msat: u64,
+        max_routing_fee_msat: Option<u64>,
     },
-    /// Print an invoice for an amount, then wait for it to be paid
+    /// Print an invoice for an amount, then follow it until it is paid or expires
     Receive {
         /// The amount, in millisatoshis
         amount_msat: u64,
         /// The most the LSP may charge for inbound liquidity, as parts per million of the amount
+        /// [default: the daemon's]
         #[arg(long, env = "WALLET_MAX_LIQUIDITY_FEE_PPM")]
-        max_liquidity_fee_ppm: u32,
-        /// The most the LSP may charge for inbound liquidity, in millisatoshis
+        max_liquidity_fee_ppm: Option<u32>,
+        /// The most the LSP may charge for inbound liquidity, in millisatoshis [default: the
+        /// daemon's]
         #[arg(long, env = "WALLET_MAX_LIQUIDITY_FEE_MSAT")]
-        max_liquidity_fee_msat: u64,
+        max_liquidity_fee_msat: Option<u64>,
         #[arg(long, default_value = "")]
         description: String,
-        #[arg(long, default_value_t = wallet_core::invoice::DEFAULT_EXPIRY_SECS)]
-        expiry_secs: u32,
+        /// How long the invoice stays payable, in seconds [default: the daemon's]
+        #[arg(long)]
+        expiry_secs: Option<u32>,
     },
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("printing {what}")]
-struct OutputError {
-    what: String,
-    #[source]
-    source: io::Error,
+enum CliError {
+    #[error("Ctrl-C before posting to {path}; nothing was asked of the daemon")]
+    Cancelled { path: &'static str },
+    #[error("bad data in a {kind} event: {data}")]
+    EventData {
+        kind: String,
+        data: String,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("invoice {path} expired unpaid")]
+    Expired { path: String },
+    #[error("Ctrl-C while posting {request} to {path}; whatever the daemon began goes on there")]
+    Interrupted { path: &'static str, request: Value },
+    #[error("the daemon gave no Location for the {what} it made")]
+    NoLocation { what: &'static str },
+    #[error("no --socket is given and XDG_RUNTIME_DIR, under which it defaults, is unset")]
+    NoSocket,
+    #[error("printing {what}")]
+    Output {
+        what: String,
+        #[source]
+        source: io::Error,
+    },
+    #[error("payment {path} failed: {}", wire::because(.failure.as_ref()))]
+    PaymentFailed {
+        path: String,
+        failure: Option<Failure>,
+    },
+    #[error("stopped following {path}; it goes on in the daemon")]
+    Stopped { path: String },
 }
 
-fn print(what: impl Into<String>, line: impl Display) -> Result<(), OutputError> {
-    writeln!(io::stdout(), "{line}").map_err(|source| OutputError {
+fn print(what: impl Into<String>, line: impl Display) -> Result<(), CliError> {
+    writeln!(io::stdout(), "{line}").map_err(|source| CliError::Output {
         what: what.into(),
         source,
     })
 }
 
-/// What a Ctrl-C cut short.
-#[derive(Debug, thiserror::Error)]
-enum Interrupted {
-    #[error("interrupted reading the balance")]
-    Balance,
-    #[error("interrupted reading the node ID")]
-    Info,
-    #[error("interrupted making an invoice for {amount}")]
-    Invoice { amount: Msat },
-    #[error("interrupted paying {payment_hash}; if it was sent, it may still settle")]
-    Pay { payment_hash: PaymentHash },
-    #[error("stopped waiting for payment {payment_hash}")]
-    Receive { payment_hash: PaymentHash },
-    #[error("interrupted starting the wallet; nothing was done")]
-    Start,
+/// Ctrl-C from now on, so none between two steps is missed; without it, Ctrl-C ends the CLI
+/// at once.
+fn interrupts() -> Option<Signal> {
+    signal(SignalKind::interrupt())
+        .inspect_err(|error| eprintln!("warning: Ctrl-C ends the CLI at once: {error}"))
+        .ok()
 }
 
-/// Ctrl-C presses, listened for before the wallet starts, so none is missed.
-struct Interrupts(Option<Signal>);
-
-impl Interrupts {
-    fn listen() -> Self {
-        Self(
-            signal(SignalKind::interrupt())
-                .inspect_err(|error| {
-                    eprintln!("warning: Ctrl-C will kill the wallet, not stop it: {error}");
-                })
-                .ok(),
-        )
+/// Runs `work` unless Ctrl-C comes first, which ends only the CLI's part.
+async fn unless_interrupted<T>(
+    interrupts: &mut Option<Signal>,
+    interrupted: CliError,
+    work: impl Future<Output = Result<T, Box<dyn Error>>>,
+) -> Result<T, Box<dyn Error>> {
+    let interrupt = async {
+        if let Some(interrupts) = interrupts
+            && interrupts.recv().await.is_some()
+        {
+            return;
+        }
+        // No signal can come any more, so none ever interrupts.
+        std::future::pending::<()>().await;
+    };
+    tokio::select! {
+        () = interrupt => Err(interrupted.into()),
+        done = work => done,
     }
+}
 
-    /// `work`'s output, or `None` if Ctrl-C is pressed first.
-    async fn unless<T>(&mut self, work: impl Future<Output = T>) -> Option<T> {
-        let Some(presses) = &mut self.0 else {
-            return Some(work.await);
-        };
-        tokio::select! {
-            biased;
-            _ = presses.recv() => None,
-            done = work => Some(done),
+/// Makes `call` until the daemon answers it, waiting out a daemon that is away.
+async fn waiting_out<T, F>(mut call: impl FnMut() -> F) -> Result<T, ClientError>
+where
+    F: Future<Output = Result<T, ClientError>>,
+{
+    let mut told = false;
+    loop {
+        match call().await {
+            Err(error) if error.unavailable() => {
+                if !told {
+                    eprintln!(
+                        "walletd is away ({}); waiting for it to serve again",
+                        causes(&error)
+                    );
+                    told = true;
+                }
+                tokio::time::sleep(RETRY).await;
+            }
+            answered => {
+                if told {
+                    eprintln!("walletd serves again");
+                }
+                return answered;
+            }
         }
     }
 }
 
-/// Runs `f` on a started wallet, then stops the wallet. Ctrl-C while `f` runs ends it with
-/// `interrupted()` and still stops the wallet; while the wallet starts or stops, Ctrl-C quits. `f`'s result stands; a failure to stop is printed beside it.
-async fn with_wallet<T>(
-    settings: &Settings,
-    interrupted: impl Fn() -> Interrupted,
-    f: impl AsyncFnOnce(&Wallet) -> Result<T, Box<dyn Error>>,
-) -> Result<T, Box<dyn Error>> {
-    let mut interrupts = Interrupts::listen();
-    let wallet = interrupts
-        .unless(Wallet::start(settings, Handle::current()))
-        .await
-        .ok_or(Interrupted::Start)??;
-    let result = interrupts
-        .unless(f(&wallet))
-        .await
-        .unwrap_or_else(|| Err(interrupted().into()));
-    match interrupts.unless(wallet.stop()).await {
-        Some(Ok(())) => {}
-        Some(Err(stop)) => eprintln!("warning: {}", causes(&stop)),
-        None => eprintln!("warning: quit before the wallet stopped"),
+/// What an event on the stream means to a follower of the resource at `path`.
+#[derive(Debug)]
+enum Seen {
+    /// About it, and ends nothing.
+    Aside(Kind, Changed),
+    /// The stream ended or broke unlagged, as it does when the daemon stops.
+    Ended,
+    /// About it, and may have ended it.
+    Ending(Changed),
+    /// The stream fell behind, so events about it may be gone.
+    Lagged,
+    Other,
+}
+
+fn seen(kind: &str, data: &str, path: &str, ends: &[Kind]) -> Result<Seen, CliError> {
+    let known = match Kind::from(kind) {
+        Kind::Lagged => return Ok(Seen::Lagged),
+        Kind::Other => return Ok(Seen::Other),
+        known => known,
+    };
+    let changed = wire::changed(data).map_err(|source| CliError::EventData {
+        kind: kind.to_string(),
+        data: data.to_string(),
+        source,
+    })?;
+    Ok(if changed.path != path {
+        Seen::Other
+    } else if ends.contains(&known) {
+        Seen::Ending(changed)
+    } else {
+        Seen::Aside(known, changed)
+    })
+}
+
+/// Follows the resource at `path` on `events` until a read of it, as `ended` judges it, finds
+/// it ended, then returns that read and the last ending event about it. Each event about it
+/// that ends nothing is passed to `aside`.
+async fn follow<T: DeserializeOwned>(
+    client: &Client,
+    mut events: Events,
+    path: &str,
+    ends: &[Kind],
+    ended: impl Fn(&T) -> bool,
+    aside: impl Fn(Kind, &Changed),
+) -> Result<(T, Option<Changed>), Box<dyn Error>> {
+    let mut last = None;
+    loop {
+        let seen = match events.next().await {
+            Err(error) if error.unavailable() => Seen::Ended,
+            Err(error) => return Err(error.into()),
+            Ok(None) => Seen::Ended,
+            Ok(Some(event)) => seen(&event.kind, &event.data, path, ends)?,
+        };
+        let read = match seen {
+            Seen::Aside(kind, changed) => {
+                aside(kind, &changed);
+                false
+            }
+            Seen::Ended | Seen::Lagged => {
+                // A stopping daemon ends each new stream at once; pausing keeps that from spinning.
+                if matches!(seen, Seen::Ended) {
+                    tokio::time::sleep(RETRY).await;
+                }
+                // Subscribed before the read, so a change between the two is not missed.
+                events = waiting_out(|| client.events()).await?;
+                last = None;
+                true
+            }
+            // A send failed and tried again reads as pending, and its next event wakes this.
+            Seen::Ending(changed) => {
+                last = Some(changed);
+                true
+            }
+            Seen::Other => false,
+        };
+        if !read {
+            continue;
+        }
+        let resource: T = waiting_out(|| client.get(path)).await?;
+        if ended(&resource) {
+            return Ok((resource, last));
+        }
     }
-    result
+}
+
+async fn receive(client: &Client, request: Value) -> Result<Invoice, Box<dyn Error>> {
+    let mut interrupts = interrupts();
+    let cancelled = CliError::Cancelled { path: "/invoices" };
+    // Subscribed before it exists, so nothing about it goes unseen.
+    let events = unless_interrupted(&mut interrupts, cancelled, async {
+        Ok(client.events().await?)
+    })
+    .await?;
+    let interrupted = CliError::Interrupted {
+        path: "/invoices",
+        request: request.clone(),
+    };
+    let path = unless_interrupted(&mut interrupts, interrupted, async {
+        let made = client.post::<Invoice>("/invoices", &request).await?;
+        let path = made
+            .location
+            .ok_or(CliError::NoLocation { what: "invoice" })?;
+        print("the invoice", &made.resource.bolt11)?;
+        Ok(path)
+    })
+    .await?;
+    eprintln!("waiting for the payment; Ctrl-C stops waiting");
+    let stopped = CliError::Stopped { path: path.clone() };
+    let (invoice, _) = unless_interrupted(
+        &mut interrupts,
+        stopped,
+        follow::<Invoice>(
+            client,
+            events,
+            &path,
+            &[Kind::InvoiceExpired, Kind::InvoicePaid],
+            |invoice| invoice.state != InvoiceState::Open,
+            |kind, changed| {
+                if let (Kind::InvoicePaymentFailed, Some(failure)) = (kind, &changed.failure) {
+                    eprintln!("a payment was failed back, the invoice stays open: {failure}");
+                }
+            },
+        ),
+    )
+    .await?;
+    match invoice.state {
+        InvoiceState::Expired => Err(CliError::Expired { path }.into()),
+        InvoiceState::Open | InvoiceState::Paid => Ok(invoice),
+    }
+}
+
+async fn pay(client: &Client, request: Value) -> Result<Payment, Box<dyn Error>> {
+    let mut interrupts = interrupts();
+    let cancelled = CliError::Cancelled { path: "/payments" };
+    // Subscribed before it exists, so nothing about it goes unseen.
+    let events = unless_interrupted(&mut interrupts, cancelled, async {
+        Ok(client.events().await?)
+    })
+    .await?;
+    let interrupted = CliError::Interrupted {
+        path: "/payments",
+        request: request.clone(),
+    };
+    let path = unless_interrupted(&mut interrupts, interrupted, async {
+        let sent = client.post::<Payment>("/payments", &request).await?;
+        let path = sent
+            .location
+            .ok_or(CliError::NoLocation { what: "payment" })?;
+        Ok(path)
+    })
+    .await?;
+    let stopped = CliError::Stopped { path: path.clone() };
+    let (payment, last) = unless_interrupted(
+        &mut interrupts,
+        stopped,
+        follow::<Payment>(
+            client,
+            events,
+            &path,
+            &[Kind::PaymentFailed, Kind::PaymentSucceeded],
+            |payment| payment.state != PaymentState::Pending,
+            |_, _| {},
+        ),
+    )
+    .await?;
+    match payment.state {
+        PaymentState::Failed => {
+            let failure = last.and_then(|changed| changed.failure);
+            Err(CliError::PaymentFailed { path, failure }.into())
+        }
+        PaymentState::Pending | PaymentState::Succeeded => Ok(payment),
+    }
 }
 
 async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
-    let settings = Settings {
-        data_dir: cli.data_dir,
-        electrum_url: cli.electrum_url,
-        lsp: Lsp {
-            address: cli.lsp_address,
-            node_id: cli.lsp_node_id,
-        },
+    let socket = match cli.socket {
+        None => std::env::var_os("XDG_RUNTIME_DIR")
+            .map(|dir| PathBuf::from(dir).join(DEFAULT_SOCKET))
+            .ok_or(CliError::NoSocket)?,
+        Some(socket) => socket,
     };
+    let client = Client::new(socket);
     match cli.command {
         Command::Balance => {
-            let report = with_wallet(
-                &settings,
-                || Interrupted::Balance,
-                async |wallet| Ok(wallet.balance().await?),
-            )
-            .await?;
-            let balance = report.balance;
+            let balance: Balance = client.get("/balance").await?;
             print(
                 "the balance",
                 format!(
                     "{} spendable, {} pending",
-                    balance.spendable, balance.pending
+                    balance.spendable_msat, balance.pending_msat
                 ),
             )?;
-            if report.uncounted {
+            if balance.uncounted {
                 eprintln!(
                     "warning: funds from a closed channel or on chain are not in this balance"
                 );
             }
         }
         Command::Info => {
-            let node_id = with_wallet(
-                &settings,
-                || Interrupted::Info,
-                async |wallet| Ok(wallet.node_id()),
-            )
-            .await?;
-            print("the node ID", node_id)?;
+            let node: Node = client.get("/node").await?;
+            print("the node ID", node.id)?;
         }
         Command::Pay {
             invoice,
+            amount_msat,
             max_routing_fee_msat,
         } => {
-            let max_fee = MaxRoutingFee(Msat(max_routing_fee_msat));
-            let payment_hash = invoice.payment_hash();
-            let interrupted = || Interrupted::Pay { payment_hash };
-            let sent = with_wallet(&settings, interrupted, async |wallet| {
-                Ok(wallet.pay(&invoice, max_fee).await?)
-            })
-            .await?;
-            let fee = sent
-                .fee
-                .map_or_else(|| "unknown".to_string(), |fee| fee.to_string());
+            let mut request = json!({"bolt11": invoice});
+            if let Some(amount) = amount_msat {
+                request["amount_msat"] = amount.to_string().into();
+            }
+            if let Some(fee) = max_routing_fee_msat {
+                request["max_routing_fee_msat"] = fee.to_string().into();
+            }
+            let paid = pay(&client, request).await?;
             print(
                 "the payment sent",
-                format!("paid {}, routing fee {fee}", sent.amount),
+                format!(
+                    "paid {}, routing fee {}",
+                    wire::shown(paid.amount_msat),
+                    wire::shown(paid.fee_msat)
+                ),
             )?;
         }
         Command::Receive {
@@ -216,57 +400,103 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
             description,
             expiry_secs,
         } => {
-            let amount = Msat(amount_msat);
-            let limits = LiquidityFeeLimits {
-                max_proportional: Ppm(max_liquidity_fee_ppm),
-                max_total: Msat(max_liquidity_fee_msat),
-            };
-            let invoiced = Cell::new(None);
-            let interrupted = || {
-                invoiced
-                    .get()
-                    .map_or(Interrupted::Invoice { amount }, |payment_hash| {
-                        Interrupted::Receive { payment_hash }
-                    })
-            };
-            let received = with_wallet(&settings, interrupted, async |wallet| {
-                // Before the invoice exists, so no failed payment to it goes unseen.
-                let events = wallet.subscribe();
-                let invoice = wallet
-                    .receive(amount, &limits, &description, expiry_secs)
-                    .await?;
-                invoiced.set(Some(invoice.payment_hash()));
-                print(format!("the invoice for {amount}"), &invoice)?;
-                eprintln!("waiting for the payment; Ctrl-C stops waiting");
-                Ok(wallet.wait_for_payment(&invoice, events).await?)
-            })
-            .await?;
-            let line = format!(
-                "received {}, the LSP withheld {}",
-                received.received, received.withheld
-            );
-            print("the payment received", line)?;
+            let mut request = json!({
+                "amount_msat": amount_msat.to_string(),
+                "description": description,
+            });
+            if let Some(ppm) = max_liquidity_fee_ppm {
+                request["max_liquidity_fee_ppm"] = ppm.into();
+            }
+            if let Some(total) = max_liquidity_fee_msat {
+                request["max_liquidity_fee_msat"] = total.to_string().into();
+            }
+            if let Some(expiry) = expiry_secs {
+                request["expiry_secs"] = expiry.into();
+            }
+            let received = receive(&client, request).await?;
+            print(
+                "the payment received",
+                format!(
+                    "received {}, the LSP withheld {}",
+                    wire::shown(received.received_msat),
+                    wire::shown(received.withheld_msat)
+                ),
+            )?;
         }
     }
     Ok(())
 }
 
 fn main() -> ExitCode {
-    // Multi-threaded: LDK Node and the wallet's event loop run on it.
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
+    let cli = Cli::parse();
+    let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     {
-        Ok(runtime) => runtime,
         Err(error) => {
             eprintln!("error: starting a runtime: {error}");
             return ExitCode::FAILURE;
         }
+        Ok(runtime) => runtime,
     };
-    let result = runtime.block_on(run(Cli::parse()));
-    if let Err(error) = &result {
-        eprintln!("error: {}", causes(&**error));
+    match runtime.block_on(run(cli)) {
+        Err(error) => {
+            eprintln!("error: {}", causes(&*error));
+            ExitCode::FAILURE
+        }
+        Ok(()) => ExitCode::SUCCESS,
     }
-    // Without dropping the runtime: what a quit left running ends with the process, as in a kill.
-    std::process::exit(i32::from(result.is_err()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ENDS: &[Kind] = &[Kind::PaymentFailed, Kind::PaymentSucceeded];
+
+    fn seen_on(kind: &str, data: &str) -> Seen {
+        seen(kind, data, "/payments/07", ENDS).unwrap()
+    }
+
+    #[test]
+    fn an_end_of_the_followed_resource_is_ending() {
+        assert!(matches!(
+            seen_on("payment_succeeded", r#"{"path":"/payments/07"}"#),
+            Seen::Ending(_)
+        ));
+    }
+
+    #[test]
+    fn an_end_of_another_resource_is_other() {
+        assert!(matches!(
+            seen_on("payment_succeeded", r#"{"path":"/payments/08"}"#),
+            Seen::Other
+        ));
+    }
+
+    #[test]
+    fn an_event_about_it_that_ends_nothing_is_aside() {
+        assert!(matches!(
+            seen_on("invoice_payment_failed", r#"{"path":"/payments/07"}"#),
+            Seen::Aside(Kind::InvoicePaymentFailed, _)
+        ));
+    }
+
+    #[test]
+    fn a_known_event_with_bad_data_is_an_error_not_skipped() {
+        assert!(matches!(
+            seen("payment_succeeded", "{}", "/payments/07", ENDS),
+            Err(CliError::EventData { .. })
+        ));
+    }
+
+    #[test]
+    fn an_unknown_event_is_other_whatever_its_data() {
+        assert!(matches!(seen_on("channel_ready", "not json"), Seen::Other));
+    }
+
+    #[test]
+    fn a_lag_is_lagged_whatever_its_data() {
+        assert!(matches!(seen_on("lagged", r#"{"missed":3}"#), Seen::Lagged));
+    }
 }

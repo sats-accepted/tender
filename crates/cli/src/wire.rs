@@ -1,0 +1,190 @@
+//! Spec 01, The API: the resources and events the CLI reads, as the daemon writes them.
+
+use std::fmt;
+
+use serde::Deserialize;
+use serde::de::{self, Deserializer};
+use wallet_core::amount::Msat;
+
+/// An amount on the wire: a string of decimal digits, so no JSON reader rounds it.
+fn msat<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Msat, D::Error> {
+    String::deserialize(deserializer)?
+        .parse()
+        .map_err(de::Error::custom)
+}
+
+/// An amount that may be absent or null.
+fn maybe_msat<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Msat>, D::Error> {
+    #[derive(Deserialize)]
+    struct Digits(#[serde(deserialize_with = "msat")] Msat);
+    Ok(Option::<Digits>::deserialize(deserializer)?.map(|Digits(amount)| amount))
+}
+
+/// An amount the daemon may leave out, as the CLI prints it.
+pub fn shown(amount: Option<Msat>) -> String {
+    amount.map_or_else(|| "unknown".to_string(), |amount| amount.to_string())
+}
+
+#[derive(Deserialize)]
+pub struct Node {
+    pub id: String,
+}
+
+#[derive(Deserialize)]
+pub struct Balance {
+    #[serde(deserialize_with = "msat")]
+    pub spendable_msat: Msat,
+    #[serde(deserialize_with = "msat")]
+    pub pending_msat: Msat,
+    pub uncounted: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum InvoiceState {
+    Expired,
+    Open,
+    Paid,
+}
+
+#[derive(Deserialize)]
+pub struct Invoice {
+    pub bolt11: String,
+    pub state: InvoiceState,
+    #[serde(default, deserialize_with = "maybe_msat")]
+    pub received_msat: Option<Msat>,
+    #[serde(default, deserialize_with = "maybe_msat")]
+    pub withheld_msat: Option<Msat>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum PaymentState {
+    Failed,
+    Pending,
+    Succeeded,
+}
+
+#[derive(Deserialize)]
+pub struct Payment {
+    #[serde(default, deserialize_with = "maybe_msat")]
+    pub amount_msat: Option<Msat>,
+    pub state: PaymentState,
+    #[serde(default, deserialize_with = "maybe_msat")]
+    pub fee_msat: Option<Msat>,
+}
+
+/// Why a payment failed: the daemon's reason code, with what the LSP withheld and quoted where
+/// that is why.
+#[derive(Debug, Deserialize)]
+pub struct Failure {
+    pub reason: String,
+    #[serde(default, deserialize_with = "maybe_msat")]
+    pub withheld_msat: Option<Msat>,
+    #[serde(default, deserialize_with = "maybe_msat")]
+    pub quoted_msat: Option<Msat>,
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.reason)?;
+        if let Some(withheld) = self.withheld_msat {
+            write!(f, ", the LSP withheld {withheld}")?;
+        }
+        if let Some(quoted) = self.quoted_msat {
+            write!(f, " of the {quoted} it quoted")?;
+        }
+        Ok(())
+    }
+}
+
+/// Why, as the CLI prints it, where the event naming it may have been missed.
+pub fn because(failure: Option<&Failure>) -> String {
+    failure.map_or_else(
+        || "its reason went by while the CLI was not following".to_string(),
+        ToString::to_string,
+    )
+}
+
+/// An event's data: the resource it is about, by path, and why where a payment failed.
+#[derive(Debug, Deserialize)]
+pub struct Changed {
+    pub path: String,
+    pub failure: Option<Failure>,
+}
+
+/// The data of an event about a resource.
+pub fn changed(data: &str) -> Result<Changed, serde_json::Error> {
+    serde_json::from_str(data)
+}
+
+/// An event's type.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Kind {
+    InvoiceExpired,
+    InvoicePaid,
+    InvoicePaymentFailed,
+    Lagged,
+    /// A type this CLI does not know, from a newer daemon.
+    Other,
+    PaymentFailed,
+    PaymentSucceeded,
+}
+
+impl From<&str> for Kind {
+    fn from(kind: &str) -> Self {
+        match kind {
+            "invoice_expired" => Self::InvoiceExpired,
+            "invoice_paid" => Self::InvoicePaid,
+            "invoice_payment_failed" => Self::InvoicePaymentFailed,
+            "lagged" => Self::Lagged,
+            "payment_failed" => Self::PaymentFailed,
+            "payment_succeeded" => Self::PaymentSucceeded,
+            _ => Self::Other,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_amount_is_a_string_of_digits_and_nothing_else() {
+        let balance = |spendable: &str| {
+            serde_json::from_str::<Balance>(&format!(
+                r#"{{"spendable_msat":{spendable},"pending_msat":"0","uncounted":false}}"#
+            ))
+        };
+        assert_eq!(balance(r#""7""#).unwrap().spendable_msat, Msat(7));
+        assert!(balance("7").is_err());
+        assert!(balance(r#""+7""#).is_err());
+        assert!(balance(r#""""#).is_err());
+    }
+
+    #[test]
+    fn an_absent_or_null_amount_is_unknown() {
+        let payment: Payment =
+            serde_json::from_str(r#"{"amount_msat":null,"state":"succeeded"}"#).unwrap();
+        assert_eq!((payment.amount_msat, payment.fee_msat), (None, None));
+        assert_eq!(shown(payment.fee_msat), "unknown");
+    }
+
+    #[test]
+    fn a_failure_shows_its_reason_and_what_the_lsp_kept() {
+        let changed = changed(
+            r#"{"path":"/invoices/07","failure":{"reason":"lsp_overcharged","withheld_msat":"2000000","quoted_msat":"1000000"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            because(changed.failure.as_ref()),
+            "lsp_overcharged, the LSP withheld 2000000 msat of the 1000000 msat it quoted"
+        );
+    }
+
+    #[test]
+    fn an_unknown_event_type_is_other() {
+        assert_eq!(Kind::from("channel_ready"), Kind::Other);
+        assert_eq!(Kind::from("invoice_paid"), Kind::InvoicePaid);
+    }
+}

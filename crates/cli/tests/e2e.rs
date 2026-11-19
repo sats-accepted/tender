@@ -1,45 +1,76 @@
-//! Spec 00 end to end on regtest, driving the wallet's CLI against a network of its own:
-//! the first receive opens a JIT channel from the LSP, a second one that fits goes over
-//! that channel, then the wallet pays over it.
+//! Spec 00 end to end on regtest, driving the wallet's CLI against its daemon on a network of
+//! its own: the first receive opens a JIT channel from the LSP, a second one that fits goes
+//! over that channel, then the wallet pays over it.
 
 use std::error::Error;
 use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdout, Command, Output, Stdio};
 use std::sync::mpsc::{self, Receiver};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{fs, thread};
 
 use wallet_regtest::Project;
 
 const WAIT: Duration = Duration::from_secs(60);
 
-/// The wallet CLI against one project, with its state in a directory removed on drop.
+/// The wallet's daemon on one project and the CLI against it, with the daemon's state in a
+/// directory removed on drop.
 struct Wallet {
     data_dir: PathBuf,
-    env: [(&'static str, String); 4],
+    socket: PathBuf,
+    daemon: Running,
 }
 
 impl Wallet {
+    /// Starts `walletd` on `project` and waits until it serves its socket.
     fn new(project: &Project, lsp_id: &str) -> Result<Self, Box<dyn Error>> {
         let data_dir: PathBuf = [env!("CARGO_TARGET_TMPDIR"), project.name()]
             .iter()
             .collect();
-        let env = [
-            ("WALLET_DATA_DIR", data_dir.display().to_string()),
-            (
-                "WALLET_ELECTRUM_URL",
-                format!("tcp://{}", project.port("electrs", 60401)?),
-            ),
-            ("WALLET_LSP_ADDRESS", project.port("lsp", 9735)?.to_string()),
-            ("WALLET_LSP_NODE_ID", lsp_id.to_string()),
-        ];
-        Ok(Self { data_dir, env })
+        // A checkout's target dir can be too deep for a socket's 107 bytes; the temp dir is not.
+        let socket = std::env::temp_dir()
+            .join(project.name())
+            .join("walletd.sock");
+        // Beside the data dir, which the test removes, so the log outlives the run.
+        let log = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("{}.walletd.log", project.name()));
+        // `just e2e` builds it beside the CLI.
+        let walletd = PathBuf::from(env!("CARGO_BIN_EXE_wallet")).with_file_name("walletd");
+        let mut daemon = Running(
+            Command::new(walletd)
+                .env("WALLET_DATA_DIR", &data_dir)
+                .env(
+                    "WALLET_ELECTRUM_URL",
+                    format!("tcp://{}", project.port("electrs", 60401)?),
+                )
+                .env("WALLET_LSP_ADDRESS", project.port("lsp", 9735)?.to_string())
+                .env("WALLET_LSP_NODE_ID", lsp_id)
+                .env("WALLET_SOCKET", &socket)
+                .stderr(fs::File::create(&log)?)
+                .spawn()?,
+        );
+        let deadline = Instant::now() + WAIT;
+        while !socket.exists() {
+            if let Some(status) = daemon.0.try_wait()? {
+                let stderr = fs::read_to_string(&log)?;
+                return Err(format!("walletd exited {status}: {stderr}").into());
+            }
+            if Instant::now() > deadline {
+                return Err("walletd did not serve its socket in time".into());
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        Ok(Self {
+            data_dir,
+            socket,
+            daemon,
+        })
     }
 
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_wallet"));
-        command.envs(self.env.clone()).args(args);
+        command.env("WALLET_SOCKET", &self.socket).args(args);
         command
     }
 
@@ -60,19 +91,30 @@ impl Wallet {
 }
 
 impl Drop for Wallet {
+    /// Kills the daemon before it removes the dirs the daemon writes to.
     fn drop(&mut self) {
+        self.daemon.stop();
         let _ = fs::remove_dir_all(&self.data_dir);
+        if let Some(dir) = self.socket.parent() {
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 }
 
-/// A wallet command left running, killed if the test ends before it does: a receive waits
-/// for its payment without end.
+/// The daemon, or a wallet command left running, killed if the test ends before it does: a
+/// receive waits for its payment without end.
 struct Running(Child);
+
+impl Running {
+    fn stop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
 
 impl Drop for Running {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        self.stop();
     }
 }
 

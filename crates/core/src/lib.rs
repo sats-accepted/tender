@@ -4,5 +4,6 @@
 pub mod amount;
 pub mod balance;
 pub mod fee_limit;
+pub mod invoice;
 pub mod receive;
 pub mod report;

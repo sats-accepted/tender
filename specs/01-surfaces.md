@@ -174,15 +174,18 @@ that can dial a Unix socket.
 ### Invoices and sends
 
 - An invoice is open from when the wallet makes it until it is paid or it
-  expires; those are its only ends.
+  expires; those are its only ends. It expires once LDK can no longer
+  claim a payment to it, four hours past the expiry the invoice states
+  (Evidence), so neither end gives way to the other. `expires_at` is the
+  invoice's own expiry, the one a payer's wallet keeps to.
 - A payment to an open invoice that is failed back leaves the invoice open,
   since the payer can retry. Each one is an event naming why, as LDK Node
   reports it: one of its own refusals, or LDK's (spec 00, Evidence on the
   fork, which also says where it reports `Other` instead). An LSP that
   withheld more than it quoted is that event with the fee withheld and the
   fee quoted, the counterparty check of spec 00.
-- When an open invoice's expiry passes, the wallet raises an event for it,
-  from its own clock; LDK raises none.
+- When an open invoice expires, the wallet raises an event for it, from
+  its own clock; LDK raises none.
 - The wallet records each invoice it makes, with the reason its latest
   failed payment was failed back while it is open; once it ends, the record
   keeps how and drops the reason. A failure for a payment hash the wallet
@@ -257,8 +260,8 @@ the seed or other key material.
 Read on 2026-11-17, except unix(7) on socket permissions, read on
 2026-11-18, and the entries on LDK Node's cancelled writes, tokio's
 shutdown, std's file lock, flock(2) and fcntl_locking(2), the XDG Base
-Directory Specification, unix(7) on a socket path's size, the HTTP crates
-and RFCs 9110, 9457 and 7493, read on 2026-11-19.
+Directory Specification, unix(7) on a socket path's size, the HTTP crates,
+RFCs 9110, 9457 and 7493 and LDK's claim window, read on 2026-11-19.
 
 - A channel manager read back behind its channel monitors force-closes
   those channels: "If the deserialized version is out-of-date compared to
@@ -307,6 +310,15 @@ and RFCs 9110, 9457 and 7493, read on 2026-11-19.
   locks (flock(2), "NFS details"), which "are associated with the process"
   (fcntl_locking(2), Linux man-pages 6.20), so a second start in the same
   process is not refused.
+- LDK claims a payment to an invoice it made until "highest_seen_timestamp
+  + invoice_expiry_delta_secs as u64 + 7200", since it adds "two hours
+  here as a buffer to ensure we absolutely never fail a payment too early"
+  (`calculate_absolute_expiry`, `lightning/src/ln/inbound_payment.rs:271-279`
+  at `d7a9806`). `highest_seen_timestamp` is the latest block-header time
+  it has seen, and Bitcoin Core accepts a block timestamped up to
+  `MAX_FUTURE_BLOCK_TIME`, two hours, ahead of its clock (`2 * 60 * 60`;
+  bitcoin/bitcoin `6b83576`). Inference: no payment is claimed later than
+  four hours past the expiry an invoice states.
 - LDK Node syncs in the background by default: `ElectrumSyncConfig::default`
   sets `background_sync_config: Some(BackgroundSyncConfig::default())`
   (`src/config.rs:698-706` at `b94c8d3`), every 30 s for the Lightning wallet

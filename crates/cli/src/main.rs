@@ -241,7 +241,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
             .await?;
             let line = format!(
                 "received {}, the LSP withheld {}",
-                received.amount, received.withheld
+                received.received, received.withheld
             );
             print("the payment received", line)?;
         }

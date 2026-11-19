@@ -12,9 +12,11 @@ use ldk_node::{Node, NodeError, PaymentReceiveFailureReason};
 use tokio::task::JoinError;
 use wallet_core::amount::Msat;
 use wallet_core::fee_limit::{LiquidityFeeLimits, OpeningFeeCap};
+use wallet_core::invoice::Paid;
 
 use wallet_core::receive::{Route, route};
 
+use crate::invoices;
 use crate::wait::WaitError;
 use crate::{Channels, Wallet};
 
@@ -46,6 +48,13 @@ pub enum ReceiveError {
         cap: OpeningFeeCap,
         #[source]
         source: NodeError,
+    },
+    #[error("recording invoice {payment_hash} at {path}")]
+    Record {
+        payment_hash: PaymentHash,
+        path: String,
+        #[source]
+        source: std::io::Error,
     },
     #[error("making an invoice for {amount}: the runtime shut down")]
     Shutdown {
@@ -92,20 +101,17 @@ pub enum ArrivalError {
     Wait(#[from] WaitError),
 }
 
-/// A payment the wallet claimed.
+/// A payment the node's store records as claimed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Received {
-    pub amount: Msat,
-    /// What the LSP kept for the channel it opened.
-    pub withheld: Msat,
+pub(crate) enum Arrival {
+    Claimed(Paid),
+    /// Claimed, with no amount recorded.
+    Unrecorded,
 }
 
 /// The payment for `payment_hash`, once the node's store records one as claimed. A payer can
 /// retry after a failure, so a failure is the event's to say, never the store's.
-fn arrival(
-    payments: &[PaymentDetails],
-    payment_hash: PaymentHash,
-) -> Option<Result<Received, ArrivalError>> {
+pub(crate) fn arrival(payments: &[PaymentDetails], payment_hash: PaymentHash) -> Option<Arrival> {
     payments.iter().find_map(
         |payment| match (&payment.kind, payment.direction, payment.status) {
             (
@@ -116,16 +122,16 @@ fn arrival(
                 },
                 PaymentDirection::Inbound,
                 PaymentStatus::Succeeded,
-            ) if *hash == payment_hash => Some(
-                payment
-                    .amount_msat
-                    // LDK Node records a fee of zero as none.
-                    .map(|amount| Received {
-                        amount: Msat(amount),
+            ) if *hash == payment_hash => Some(payment.amount_msat.map_or(
+                Arrival::Unrecorded,
+                // LDK Node records a fee of zero as none.
+                |amount| {
+                    Arrival::Claimed(Paid {
+                        received: Msat(amount),
                         withheld: Msat(counterparty_skimmed_fee_msat.unwrap_or(0)),
                     })
-                    .ok_or(ArrivalError::Unrecorded { payment_hash }),
-            ),
+                },
+            )),
             _ => None,
         },
     )
@@ -150,7 +156,7 @@ fn failed_back(payment_hash: PaymentHash, reason: PaymentReceiveFailureReason) -
 }
 
 /// Every payment in the store, across its pages.
-fn payments(node: &Node) -> Result<Vec<PaymentDetails>, NodeError> {
+pub(crate) fn payments(node: &Node) -> Result<Vec<PaymentDetails>, NodeError> {
     let mut payments = Vec::new();
     let mut token = None;
     loop {
@@ -165,13 +171,14 @@ fn payments(node: &Node) -> Result<Vec<PaymentDetails>, NodeError> {
 
 impl Wallet {
     /// An invoice for `amount`: over a channel with room for it, or else through a JIT
-    /// channel bought only within `limits`.
+    /// channel bought only within `limits`. It is recorded in the data dir before it is
+    /// returned.
     ///
     /// # Errors
     ///
     /// The description is too long, the channel does not become usable, the LSP's fee is
-    /// over the cap `limits` set, buying the liquidity or making the invoice fails, or the
-    /// runtime shuts down.
+    /// over the cap `limits` set, buying the liquidity, making the invoice or recording it
+    /// fails, or the runtime shuts down.
     pub async fn receive(
         &self,
         amount: Msat,
@@ -198,13 +205,15 @@ impl Wallet {
             .map(|channel| Msat(channel.inbound_capacity_msat));
         let route = route(amount, inbound);
         let cap = limits.opening_fee_cap(amount);
-        self.blocking(move |node| match route {
-            Route::Channel => node
-                .bolt11_payment()
-                .receive(amount.0, &description, expiry_secs)
-                .map_err(|source| ReceiveError::ChannelInvoice { amount, source }),
-            Route::Lsps2 => {
-                node.bolt11_payment()
+        let data_dir = self.data_dir.clone();
+        self.blocking(move |node| {
+            let invoice = match route {
+                Route::Channel => node
+                    .bolt11_payment()
+                    .receive(amount.0, &description, expiry_secs)
+                    .map_err(|source| ReceiveError::ChannelInvoice { amount, source }),
+                Route::Lsps2 => node
+                    .bolt11_payment()
                     .receive_via_jit_channel(amount.0, &description, expiry_secs, Some(cap.fee().0))
                     .map_err(|source| match source {
                         NodeError::LiquidityFeeTooHigh => ReceiveError::FeeOverCap { amount, cap },
@@ -215,8 +224,17 @@ impl Wallet {
                             source,
                         },
                         source => ReceiveError::Invoice { amount, source },
-                    })
-            }
+                    }),
+            }?;
+            // In the same blocking call, so no dropped future leaves an invoice unrecorded.
+            invoices::record(&data_dir, &invoice).map_err(|source| ReceiveError::Record {
+                payment_hash: invoice.payment_hash(),
+                path: invoices::path(&data_dir, invoice.payment_hash())
+                    .display()
+                    .to_string(),
+                source,
+            })?;
+            Ok(invoice)
         })
         .await
         .map_err(shutdown)?
@@ -229,10 +247,7 @@ impl Wallet {
     ///
     /// A payment failed back, the LSP's overcharge among them, the node's events or store
     /// fail, or the runtime shuts down.
-    pub async fn wait_for_payment(
-        &self,
-        invoice: &Bolt11Invoice,
-    ) -> Result<Received, ArrivalError> {
+    pub async fn wait_for_payment(&self, invoice: &Bolt11Invoice) -> Result<Paid, ArrivalError> {
         let payment_hash = invoice.payment_hash();
         self.wait_until(payment_hash, async || {
             let payments = self
@@ -246,8 +261,10 @@ impl Wallet {
                     payment_hash,
                     source,
                 })?;
-            if let Some(received) = arrival(&payments, payment_hash) {
-                return received.map(Some);
+            match arrival(&payments, payment_hash) {
+                None => {}
+                Some(Arrival::Claimed(paid)) => return Ok(Some(paid)),
+                Some(Arrival::Unrecorded) => return Err(ArrivalError::Unrecorded { payment_hash }),
             }
             self.events
                 .take_receive_failure(&payment_hash)
@@ -283,20 +300,21 @@ mod tests {
     #[test]
     fn a_claimed_payment_is_received_with_the_fee_withheld() {
         let payments = [inbound([1; 32], PaymentStatus::Succeeded, Some(1_000_000))];
-        let received = arrival(&payments, PaymentHash([1; 32])).map(Result::ok);
-        let expected = Received {
-            amount: Msat(49_000_000),
+        let received = arrival(&payments, PaymentHash([1; 32]));
+        let expected = Paid {
+            received: Msat(49_000_000),
             withheld: Msat(1_000_000),
         };
-        assert_eq!(received, Some(Some(expected)));
+        assert_eq!(received, Some(Arrival::Claimed(expected)));
     }
 
     #[test]
     fn no_skimmed_fee_is_none_withheld() {
         let payments = [inbound([1; 32], PaymentStatus::Succeeded, None)];
-        let withheld = arrival(&payments, PaymentHash([1; 32]))
-            .and_then(Result::ok)
-            .map(|r| r.withheld);
+        let withheld = match arrival(&payments, PaymentHash([1; 32])) {
+            Some(Arrival::Claimed(paid)) => Some(paid.withheld),
+            _ => None,
+        };
         assert_eq!(withheld, Some(Msat(0)));
     }
 
@@ -316,7 +334,7 @@ mod tests {
         };
         assert!(matches!(
             arrival(&[failed, paid], PaymentHash([1; 32])),
-            Some(Ok(_))
+            Some(Arrival::Claimed(_))
         ));
     }
 

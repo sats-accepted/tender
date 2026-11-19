@@ -2,10 +2,13 @@
 //! configuration is pure and tested, the rest only calls LDK Node.
 
 mod balance;
+mod invoices;
 mod lock;
 mod pay;
 mod receive;
 mod settings;
+#[cfg(test)]
+mod temp_data_dir;
 mod wait;
 
 use std::io;
@@ -15,6 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub use balance::{BalanceError, BalanceReport};
+pub use invoices::{Invoice, InvoiceError};
 pub use ldk_node::NodeError;
 use ldk_node::bitcoin::Network;
 pub use ldk_node::bitcoin::secp256k1::PublicKey;
@@ -25,12 +29,13 @@ pub use ldk_node::lightning_invoice::Bolt11Invoice;
 pub use ldk_node::lightning_types::payment::PaymentHash;
 use ldk_node::{BuildError, Builder, ChannelDetails, Node};
 pub use pay::{PayError, Sent};
-pub use receive::{ArrivalError, ReceiveError, Received};
+pub use receive::{ArrivalError, ReceiveError};
 pub use settings::{DataDir, ElectrumUrl, Lsp, Settings, SettingsError};
 use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::task::{JoinError, JoinHandle};
 use wait::Events;
 pub use wait::WaitError;
+pub use wallet_core::invoice::{InvoiceState, Paid};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StartError {
@@ -57,6 +62,12 @@ pub enum StartError {
     #[error("opening the lock file {path}")]
     OpenLockFile {
         path: String,
+        #[source]
+        source: io::Error,
+    },
+    #[error("clearing what a crash left of the invoice records in {data_dir}")]
+    Records {
+        data_dir: DataDir,
         #[source]
         source: io::Error,
     },
@@ -143,6 +154,10 @@ pub(crate) enum Channels {
 /// until the process ends.
 fn started(settings: &Settings, runtime: Handle) -> Result<Node, StartError> {
     let lock = lock::locked(&settings.data_dir)?;
+    invoices::sweep(&settings.data_dir).map_err(|source| StartError::Records {
+        data_dir: settings.data_dir.clone(),
+        source,
+    })?;
     let build = |source| StartError::Build {
         settings: Box::new(settings.clone()),
         source,
@@ -305,6 +320,7 @@ impl Drop for Wallet {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::temp_data_dir::TempDataDir;
 
     fn settings() -> Settings {
         Settings {
@@ -357,23 +373,6 @@ mod tests {
                 flavor: RuntimeFlavor::CurrentThread
             })
         ));
-    }
-
-    /// A data dir of the test's own under the system's temp dir, removed when dropped.
-    struct TempDataDir(DataDir);
-
-    impl TempDataDir {
-        fn new(test: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("wallet-{test}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            Self(dir.display().to_string().parse().unwrap())
-        }
-    }
-
-    impl Drop for TempDataDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(self.0.as_ref());
-        }
     }
 
     #[test]

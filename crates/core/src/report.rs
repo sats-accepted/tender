@@ -3,11 +3,15 @@
 use std::error::Error;
 
 /// An error and its sources, outermost first.
-pub fn causes(error: &(dyn Error + 'static)) -> String {
+pub fn chain(error: &(dyn Error + 'static)) -> Vec<String> {
     std::iter::successors(Some(error), |&e| e.source())
         .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join(": ")
+        .collect()
+}
+
+/// An error and its sources, outermost first, on one line.
+pub fn causes(error: &(dyn Error + 'static)) -> String {
+    chain(error).join(": ")
 }
 
 #[cfg(test)]

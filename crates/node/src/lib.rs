@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub use balance::{BalanceError, BalanceReport};
+pub use ldk_node::NodeError;
 use ldk_node::bitcoin::Network;
 pub use ldk_node::bitcoin::secp256k1::PublicKey;
 use ldk_node::config::{AnchorChannelsConfig, Config};
@@ -22,7 +23,7 @@ use ldk_node::entropy::{EntropyError, NodeEntropy};
 pub use ldk_node::lightning::ln::msgs::SocketAddress;
 pub use ldk_node::lightning_invoice::Bolt11Invoice;
 pub use ldk_node::lightning_types::payment::PaymentHash;
-use ldk_node::{BuildError, Builder, ChannelDetails, Node, NodeError};
+use ldk_node::{BuildError, Builder, ChannelDetails, Node};
 pub use pay::{PayError, Sent};
 pub use receive::{ArrivalError, ReceiveError, Received};
 pub use settings::{DataDir, ElectrumUrl, Lsp, Settings, SettingsError};

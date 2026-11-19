@@ -139,19 +139,20 @@ that can dial a Unix socket.
   happened and what would let the request through; `causes` is the error
   with every cause it carries, outermost first; and further members carry
   its structured fields, such as the limit that refused it. A request the
-  router refuses before any route runs, for a body that is not JSON or
-  does not fit the route, is a Problem Details object too.
-- The status says who can fix it: `400` for a request that does not parse
-  or whose body has the wrong shape, `415` for a body that is not JSON,
-  `404` for a resource that does not exist, `409` for a request the
-  wallet's state refuses (no channel with the LSP yet for a send, a send
-  already pending or succeeded), `422` for one a rule refuses (a fee over
-  its limit, a limit missing from both the request and the daemon, an
-  amount outside what the LSP offers, an expired invoice, the node's own
-  refusal of a send), `503` while the wallet cannot answer for now (no
-  channel with the LSP usable after the wait for it, its chain source
-  failing, the wallet stopping), and `500` for a failure of the wallet's
-  own, such as a payment it sent that its store has no record of.
+  router refuses before any route runs, for a path with no resource, a
+  method the resource does not take, or a body that is not JSON or does
+  not fit the route, is a Problem Details object too.
+- The status says who can fix it: `400` for a request that does not parse or
+  whose body has the wrong shape, `415` for a body that is not JSON, `404`
+  for a resource that does not exist, `405` for a method its resource does
+  not take, `409` for a request the wallet's state refuses (no channel with
+  the LSP yet for a send, a send already pending or succeeded), `422` for
+  one a rule refuses (a fee over its limit, a limit missing from both the
+  request and the daemon, an amount outside what the LSP offers, an expired
+  invoice, the node's own refusal of a send), `503` while the wallet cannot
+  answer for now (no channel with the LSP usable after the wait for it, its
+  chain source failing, the wallet stopping), and `500` for a failure of the
+  wallet's own, such as a payment it sent that its store has no record of.
 - Why a payment failed, on an invoice, a send or an event, is an object
   whose `reason` names it, with its own fields. An LSP that withheld more
   than it quoted is its own `reason`, with the fee withheld and the fee

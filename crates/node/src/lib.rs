@@ -2,13 +2,15 @@
 //! configuration is pure and tested, the rest only calls LDK Node.
 
 mod balance;
+mod lock;
 mod pay;
 mod receive;
 mod settings;
 mod wait;
 
+use std::io;
+use std::mem;
 use std::panic::resume_unwind;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -36,6 +38,26 @@ pub enum StartError {
         settings: Box<Settings>,
         #[source]
         source: BuildError,
+    },
+    #[error("creating the data dir {data_dir}")]
+    CreateDataDir {
+        data_dir: DataDir,
+        #[source]
+        source: io::Error,
+    },
+    #[error("the data dir is in use: {path} is locked")]
+    InUse { path: String },
+    #[error("locking {path}")]
+    Lock {
+        path: String,
+        #[source]
+        source: io::Error,
+    },
+    #[error("opening the lock file {path}")]
+    OpenLockFile {
+        path: String,
+        #[source]
+        source: io::Error,
     },
     #[error("the runtime is {flavor:?}; LDK Node needs a multi-threaded one")]
     Runtime { flavor: RuntimeFlavor },
@@ -115,22 +137,23 @@ pub(crate) enum Channels {
     Usable(Vec<ChannelDetails>),
 }
 
-/// Builds the node from `settings` and starts it on `runtime`; blocking, it reads the seed
-/// and the store from disk.
+/// Locks the data dir, then builds the node from `settings` and starts it on `runtime`;
+/// blocking, it reads the seed and the store from disk. Once the seed is read, the lock is held
+/// until the process ends.
 fn started(settings: &Settings, runtime: Handle) -> Result<Node, StartError> {
+    let lock = lock::locked(&settings.data_dir)?;
     let build = |source| StartError::Build {
         settings: Box::new(settings.clone()),
         source,
     };
-    let seed_path = Path::new(settings.data_dir.as_ref())
-        .join("seed")
-        .to_string_lossy()
-        .into_owned();
+    let seed_path = settings.data_dir.file("seed").display().to_string();
     let entropy =
         NodeEntropy::from_seed_path(seed_path.clone()).map_err(|source| StartError::Seed {
             path: seed_path,
             source,
         })?;
+    // Held until the process ends: from the build on, a store write can outlive the node.
+    mem::forget(lock);
     let mut builder = Builder::from_config(config(settings));
     builder.set_runtime(runtime).map_err(build)?;
     builder
@@ -163,10 +186,14 @@ impl Wallet {
     /// `runtime`, which must be multi-threaded with its drivers enabled: LDK Node and the
     /// wallet's event loop run on it.
     ///
+    /// It first locks the data dir; once it has read the seed, it holds the lock until the
+    /// process ends.
+    ///
     /// # Errors
     ///
-    /// The runtime is not multi-threaded or shuts down, the seed cannot be read or created, or
-    /// LDK Node fails to build or start.
+    /// The runtime is not multi-threaded or shuts down, the data dir cannot be created or
+    /// locked or another wallet holds it, the seed cannot be read or created, or LDK Node fails
+    /// to build or start.
     pub async fn start(settings: &Settings, runtime: Handle) -> Result<Self, StartError> {
         let flavor = runtime.runtime_flavor();
         if flavor != RuntimeFlavor::MultiThread {
@@ -243,7 +270,8 @@ impl Wallet {
         }))
     }
 
-    /// Ends the event loop, and waits until it has, then stops the node.
+    /// Ends the event loop, and waits until it has, then stops the node. The data dir stays
+    /// locked until the process ends.
     ///
     /// # Errors
     ///
@@ -327,6 +355,76 @@ mod tests {
             Err(StartError::Runtime {
                 flavor: RuntimeFlavor::CurrentThread
             })
+        ));
+    }
+
+    /// A data dir of the test's own under the system's temp dir, removed when dropped.
+    struct TempDataDir(DataDir);
+
+    impl TempDataDir {
+        fn new(test: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("wallet-{test}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            Self(dir.display().to_string().parse().unwrap())
+        }
+    }
+
+    impl Drop for TempDataDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(self.0.as_ref());
+        }
+    }
+
+    #[test]
+    fn a_start_on_a_locked_data_dir_is_refused_before_the_seed_is_read() {
+        let dir = TempDataDir::new("locked-start");
+        let settings = Settings {
+            data_dir: dir.0.clone(),
+            ..settings()
+        };
+        let _held = lock::locked(&settings.data_dir).unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread().build().unwrap();
+        let started = runtime.block_on(Wallet::start(&settings, runtime.handle().clone()));
+        let lock_file = settings
+            .data_dir
+            .file(lock::LOCK_FILE)
+            .display()
+            .to_string();
+        assert!(matches!(started, Err(StartError::InUse { path }) if path == lock_file));
+        assert!(!settings.data_dir.file("seed").exists());
+    }
+
+    #[test]
+    fn a_data_dir_is_free_once_a_start_fails_before_the_seed_is_read() {
+        let dir = TempDataDir::new("unreadable-seed");
+        let settings = Settings {
+            data_dir: dir.0.clone(),
+            ..settings()
+        };
+        std::fs::create_dir_all(settings.data_dir.file("seed")).unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread().build().unwrap();
+        let started = runtime.block_on(Wallet::start(&settings, runtime.handle().clone()));
+        assert!(matches!(started, Err(StartError::Seed { .. })));
+        assert!(lock::locked(&settings.data_dir).is_ok());
+    }
+
+    #[test]
+    fn a_data_dir_stays_locked_once_the_seed_is_read() {
+        let dir = TempDataDir::new("seed-read");
+        let settings = Settings {
+            data_dir: dir.0.clone(),
+            ..settings()
+        };
+        std::fs::create_dir_all(settings.data_dir.as_ref()).unwrap();
+        std::fs::write(settings.data_dir.file("seed"), [7; 64]).unwrap();
+        // A file where the store's directory belongs fails the build after the seed is read.
+        std::fs::write(settings.data_dir.file("fs_store"), []).unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread().build().unwrap();
+        let started = runtime.block_on(Wallet::start(&settings, runtime.handle().clone()));
+        assert!(matches!(started, Err(StartError::Build { .. })));
+        assert!(matches!(
+            lock::locked(&settings.data_dir),
+            Err(StartError::InUse { .. })
         ));
     }
 

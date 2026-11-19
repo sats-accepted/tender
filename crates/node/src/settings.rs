@@ -1,6 +1,7 @@
 //! Spec 00, Boundaries: what the wallet connects to, parsed before the node is built.
 
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use ldk_node::bitcoin::secp256k1::PublicKey;
@@ -41,6 +42,13 @@ impl fmt::Display for DataDir {
 impl AsRef<str> for DataDir {
     fn as_ref(&self) -> &str {
         &self.0
+    }
+}
+
+impl DataDir {
+    /// The path of the file `name` in the data dir.
+    pub(crate) fn file(&self, name: &str) -> PathBuf {
+        Path::new(&self.0).join(name)
     }
 }
 

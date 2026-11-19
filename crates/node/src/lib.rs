@@ -28,13 +28,13 @@ pub use ldk_node::lightning::ln::msgs::SocketAddress;
 pub use ldk_node::lightning_invoice::Bolt11Invoice;
 pub use ldk_node::lightning_types::payment::PaymentHash;
 use ldk_node::{BuildError, Builder, ChannelDetails, Node};
-pub use pay::{Attempt, PayError, Payment, Reason, SendState, Sent};
-pub use receive::{ArrivalError, ReceiveError};
+pub use pay::{Attempt, PayError, Payment, Reason, SendState};
+pub use receive::ReceiveError;
 pub use settings::{DataDir, ElectrumUrl, Lsp, Settings, SettingsError};
 use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::task::{JoinError, JoinHandle};
 use wait::Events;
-pub use wait::{EventsEnded, FailedBack, Next, Refusal, Subscription, WaitError, WalletEvent};
+pub use wait::{EventsEnded, FailedBack, Next, Refusal, Subscription, WalletEvent};
 pub use wallet_core::invoice::{InvoiceState, Paid};
 
 #[derive(Debug, thiserror::Error)]

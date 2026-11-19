@@ -17,7 +17,6 @@ use wallet_core::invoice::Paid;
 use wallet_core::receive::{Route, route};
 
 use crate::invoices;
-use crate::wait::{FailedBack, Next, Refusal, Subscription, WaitError, WalletEvent};
 use crate::{Channels, Wallet};
 
 #[derive(Debug, thiserror::Error)]
@@ -66,47 +65,6 @@ pub enum ReceiveError {
     Unusable { amount: Msat, waited: Duration },
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum ArrivalError {
-    #[error("payment {payment_hash} arrived and was failed back: {reason:?}")]
-    FailedBack {
-        payment_hash: PaymentHash,
-        reason: Refusal,
-    },
-    /// Spec 00: the LSP is a counterparty, and what it delivers is checked against its quote.
-    #[error(
-        "payment {payment_hash} was failed back: the LSP withheld {withheld}, over the {quoted} \
-         it quoted"
-    )]
-    Overcharged {
-        payment_hash: PaymentHash,
-        withheld: Msat,
-        quoted: Msat,
-    },
-    /// A payment failed back may have been among them, and no store record says so.
-    #[error("missed {missed} of the wallet's events while waiting for payment {payment_hash}")]
-    Lagged {
-        payment_hash: PaymentHash,
-        missed: u64,
-    },
-    #[error("reading the node's payments while waiting for {payment_hash}")]
-    Payments {
-        payment_hash: PaymentHash,
-        #[source]
-        source: NodeError,
-    },
-    #[error("reading the node's payments while waiting for {payment_hash}: the runtime shut down")]
-    Shutdown {
-        payment_hash: PaymentHash,
-        #[source]
-        source: JoinError,
-    },
-    #[error("payment {payment_hash} was received but the node recorded no amount for it")]
-    Unrecorded { payment_hash: PaymentHash },
-    #[error(transparent)]
-    Wait(#[from] WaitError),
-}
-
 /// A payment the node's store records as claimed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Arrival {
@@ -141,21 +99,6 @@ pub(crate) fn arrival(payments: &[PaymentDetails], payment_hash: PaymentHash) ->
             _ => None,
         },
     )
-}
-
-/// The error for a payment failed back for `reason`: an overcharge is the LSP's, and named.
-fn failed_back(payment_hash: PaymentHash, reason: FailedBack) -> ArrivalError {
-    match reason {
-        FailedBack::Overcharged { withheld, quoted } => ArrivalError::Overcharged {
-            payment_hash,
-            withheld,
-            quoted,
-        },
-        FailedBack::Refused(reason) => ArrivalError::FailedBack {
-            payment_hash,
-            reason,
-        },
-    }
 }
 
 /// Every payment in the store, across its pages.
@@ -242,53 +185,6 @@ impl Wallet {
         .await
         .map_err(shutdown)?
     }
-
-    /// Waits until the payment for `invoice` is claimed or failed back; a claim wins over a
-    /// failed attempt. `events`, subscribed before the invoice was handed out, misses no
-    /// failure. Dropping the future ends the wait.
-    ///
-    /// # Errors
-    ///
-    /// A payment failed back, the LSP's overcharge among them, events were missed with none
-    /// claimed, the node's events or store fail, or the runtime shuts down.
-    pub async fn wait_for_payment(
-        &self,
-        invoice: &Bolt11Invoice,
-        events: Subscription,
-    ) -> Result<Paid, ArrivalError> {
-        let payment_hash = invoice.payment_hash();
-        self.wait_until(payment_hash, events, async |next| {
-            if let Some(Next::Event(event)) = next
-                && event.payment_hash() != payment_hash
-            {
-                return Ok(None);
-            }
-            let payments = self
-                .blocking(payments)
-                .await
-                .map_err(|source| ArrivalError::Shutdown {
-                    payment_hash,
-                    source,
-                })?
-                .map_err(|source| ArrivalError::Payments {
-                    payment_hash,
-                    source,
-                })?;
-            match (arrival(&payments, payment_hash), next) {
-                (Some(Arrival::Claimed(paid)), _) => Ok(Some(paid)),
-                (Some(Arrival::Unrecorded), _) => Err(ArrivalError::Unrecorded { payment_hash }),
-                (None, Some(Next::Event(WalletEvent::FailedBack { reason, .. }))) => {
-                    Err(failed_back(payment_hash, reason))
-                }
-                (None, Some(Next::Lagged(missed))) => Err(ArrivalError::Lagged {
-                    payment_hash,
-                    missed,
-                }),
-                (None, _) => Ok(None),
-            }
-        })
-        .await
-    }
 }
 
 #[cfg(test)]
@@ -366,37 +262,5 @@ mod tests {
         let mut payment = inbound([1; 32], PaymentStatus::Succeeded, None);
         payment.direction = PaymentDirection::Outbound;
         assert!(arrival(&[payment], PaymentHash([1; 32])).is_none());
-    }
-
-    #[test]
-    fn an_lsp_withholding_more_than_it_quoted_overcharged() {
-        let reason = ldk_node::PaymentReceiveFailureReason::ExcessiveSkimmedFee {
-            counterparty_skimmed_fee_msat: 2_000_000,
-            max_total_opening_fee_msat: 1_000_000,
-        };
-        let error = failed_back(PaymentHash([1; 32]), reason.into());
-        assert!(matches!(
-            error,
-            ArrivalError::Overcharged {
-                withheld: Msat(2_000_000),
-                quoted: Msat(1_000_000),
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn another_failure_is_reported_with_its_reason() {
-        let error = failed_back(
-            PaymentHash([1; 32]),
-            ldk_node::PaymentReceiveFailureReason::DuplicatePayment.into(),
-        );
-        assert!(matches!(
-            error,
-            ArrivalError::FailedBack {
-                reason: Refusal::Duplicate,
-                ..
-            }
-        ));
     }
 }

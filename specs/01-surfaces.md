@@ -157,8 +157,8 @@ that can dial a Unix socket.
   the node's own refusal of a send), `503` while the wallet cannot answer
   for now (no channel with the LSP usable after the wait for it, the LSP out
   of reach or its liquidity request failing, its chain source failing, the
-  wallet stopping), and `500` for a failure of the wallet's own, such as a
-  payment it sent that its store has no record of. LDK Node answers an LSPS2
+  wallet stopping), and `500` for a failure of the wallet's own, such as
+  its node's payment store failing to read. LDK Node answers an LSPS2
   request that timed out and one the LSP made no offer for, such as an
   amount outside its range, with one error, so both are `503` (Evidence).
 - Why a payment failed, on an invoice, a send or an event, is an object

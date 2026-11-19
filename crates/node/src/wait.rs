@@ -19,18 +19,6 @@ use crate::pay::Reason;
 /// How many events a subscriber may fall behind before it is told it has.
 const BACKLOG: usize = 256;
 
-#[derive(Debug, thiserror::Error)]
-pub enum WaitError {
-    #[error("handling the node's events while waiting for payment {payment_hash}")]
-    EventHandled {
-        payment_hash: PaymentHash,
-        #[source]
-        source: NodeError,
-    },
-    #[error("the node's event loop ended while waiting for payment {payment_hash}")]
-    LoopEnded { payment_hash: PaymentHash },
-}
-
 /// Why LDK Node or LDK refused a payment to the wallet, short of an overcharge.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Refusal {
@@ -143,18 +131,6 @@ pub enum WalletEvent {
     PaymentSucceeded { payment_hash: PaymentHash },
 }
 
-impl WalletEvent {
-    /// The payment the event is about.
-    pub fn payment_hash(&self) -> PaymentHash {
-        match self {
-            Self::FailedBack { payment_hash, .. }
-            | Self::PaymentFailed { payment_hash, .. }
-            | Self::PaymentReceived { payment_hash }
-            | Self::PaymentSucceeded { payment_hash } => *payment_hash,
-        }
-    }
-}
-
 /// The wallet's event for LDK Node's `event`, if it has one.
 fn translate(event: &Event) -> Option<WalletEvent> {
     match event {
@@ -242,22 +218,6 @@ impl Events {
     pub(crate) fn subscribe(&self) -> Subscription {
         Subscription(self.template.resubscribe())
     }
-
-    /// What a wait on `payment_hash` ends with once the loop has.
-    fn ended(&self, payment_hash: PaymentHash) -> WaitError {
-        ended(payment_hash, self.unhandled.get().copied())
-    }
-}
-
-/// What a wait on `payment_hash` ends with once the loop has, given the error it ended on.
-fn ended(payment_hash: PaymentHash, unhandled: Option<NodeError>) -> WaitError {
-    match unhandled {
-        None => WaitError::LoopEnded { payment_hash },
-        Some(source) => WaitError::EventHandled {
-            payment_hash,
-            source,
-        },
-    }
 }
 
 async fn run(
@@ -292,27 +252,6 @@ impl Wallet {
         self.events.template.is_closed().then(|| EventsEnded {
             source: self.events.unhandled.get().copied(),
         })
-    }
-
-    /// Waits until `check` finds `payment_hash`'s payment settled, checking first and again
-    /// on each of `events`, which it is given; dropping the future ends the wait. Subscribed
-    /// before what is waited on began, `events` misses nothing of it.
-    pub(crate) async fn wait_until<T, E: From<WaitError>>(
-        &self,
-        payment_hash: PaymentHash,
-        mut events: Subscription,
-        mut check: impl AsyncFnMut(Option<Next>) -> Result<Option<T>, E>,
-    ) -> Result<T, E> {
-        let mut next = None;
-        loop {
-            if let Some(done) = check(next).await? {
-                return Ok(done);
-            }
-            next = match events.next().await {
-                Next::Ended => return Err(self.events.ended(payment_hash).into()),
-                next => Some(next),
-            };
-        }
     }
 }
 
@@ -408,22 +347,14 @@ mod tests {
     }
 
     #[test]
-    fn a_loop_that_could_not_mark_an_event_handled_says_so_to_a_waiter() {
-        assert!(matches!(
-            ended(HASH, Some(NodeError::PersistenceFailed)),
-            WaitError::EventHandled {
-                source: NodeError::PersistenceFailed,
-                ..
-            }
-        ));
-        assert!(matches!(ended(HASH, None), WaitError::LoopEnded { .. }));
-    }
-
-    #[test]
     fn a_reason_is_named_in_snake_case() {
         assert_eq!(
             FailedBack::from(PaymentReceiveFailureReason::UnknownPaymentHash).code(),
             "unknown_payment_hash"
+        );
+        assert_eq!(
+            FailedBack::from(PaymentReceiveFailureReason::DuplicatePayment).code(),
+            "duplicate_payment"
         );
         let overcharged = FailedBack::Overcharged {
             withheld: Msat(2),

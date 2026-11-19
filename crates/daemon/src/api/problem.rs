@@ -14,7 +14,7 @@ use utoipa::ToSchema;
 use wallet_core::amount::Msat;
 use wallet_core::fee_limit::Limit;
 use wallet_core::report::chain;
-use wallet_node::{BalanceError, InvoiceError, NodeError, PayError, ReceiveError, WaitError};
+use wallet_node::{BalanceError, InvoiceError, NodeError, PayError, ReceiveError};
 
 /// Each failure mode the API answers, with its status and wording.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -28,7 +28,6 @@ pub enum ProblemType {
     ClockBeforeEpoch,
     DescriptionTooLong,
     EventsEnded,
-    EventsFailed,
     InvoiceExpired,
     InvoiceFailed,
     InvoiceUnparseable,
@@ -44,8 +43,6 @@ pub enum ProblemType {
     NotFound,
     OwnInvoice,
     PaymentExists,
-    PaymentFailed,
-    PaymentUnrecorded,
     PaymentsUnreadable,
     SendRefused,
     Stopping,
@@ -62,7 +59,6 @@ impl ProblemType {
             | Self::LimitMissing
             | Self::LiquidityFeeOverLimit
             | Self::OwnInvoice
-            | Self::PaymentFailed
             | Self::SendRefused
             | Self::ZeroAmount => StatusCode::UNPROCESSABLE_ENTITY,
             Self::BodyNotJson => StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -74,11 +70,9 @@ impl ProblemType {
             | Self::LspUnavailable
             | Self::Stopping => StatusCode::SERVICE_UNAVAILABLE,
             Self::ClockBeforeEpoch
-            | Self::EventsFailed
             | Self::InvoiceFailed
             | Self::InvoiceUnreadable
             | Self::InvoiceUnrecorded
-            | Self::PaymentUnrecorded
             | Self::PaymentsUnreadable => StatusCode::INTERNAL_SERVER_ERROR,
             Self::InvoiceUnparseable | Self::MalformedBody => StatusCode::BAD_REQUEST,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
@@ -98,7 +92,6 @@ impl ProblemType {
             Self::ClockBeforeEpoch => "clock-before-epoch",
             Self::DescriptionTooLong => "description-too-long",
             Self::EventsEnded => "events-ended",
-            Self::EventsFailed => "events-failed",
             Self::InvoiceExpired => "invoice-expired",
             Self::InvoiceFailed => "invoice-failed",
             Self::InvoiceUnparseable => "invoice-unparseable",
@@ -114,8 +107,6 @@ impl ProblemType {
             Self::NotFound => "not-found",
             Self::OwnInvoice => "own-invoice",
             Self::PaymentExists => "payment-exists",
-            Self::PaymentFailed => "payment-failed",
-            Self::PaymentUnrecorded => "payment-unrecorded",
             Self::PaymentsUnreadable => "payments-unreadable",
             Self::SendRefused => "send-refused",
             Self::Stopping => "stopping",
@@ -134,7 +125,6 @@ impl ProblemType {
             Self::ClockBeforeEpoch => "The clock is before the Unix epoch",
             Self::DescriptionTooLong => "The description does not fit in an invoice",
             Self::EventsEnded => "The wallet's events have ended",
-            Self::EventsFailed => "Handling the node's events failed",
             Self::InvoiceExpired => "The invoice has expired",
             Self::InvoiceFailed => "Making the invoice failed",
             Self::InvoiceUnparseable => "The invoice does not parse",
@@ -150,8 +140,6 @@ impl ProblemType {
             Self::NotFound => "No such resource",
             Self::OwnInvoice => "The invoice is the wallet's own",
             Self::PaymentExists => "A send to this invoice is pending or succeeded",
-            Self::PaymentFailed => "The payment failed",
-            Self::PaymentUnrecorded => "The payment has no record",
             Self::PaymentsUnreadable => "The node's payments cannot be read",
             Self::SendRefused => "The node refused the send",
             Self::Stopping => "The wallet is stopping",
@@ -175,9 +163,6 @@ impl ProblemType {
             Self::DescriptionTooLong => "Shorten the description.",
             Self::EventsEnded => {
                 "The wallet's event loop has ended, so no event follows; restart the daemon."
-            }
-            Self::EventsFailed => {
-                "The wallet could not handle an event of the node's; its causes say why."
             }
             Self::InvoiceExpired => "Ask the payee for a new invoice.",
             Self::InvoiceFailed => "The node could not make the invoice; its causes say why.",
@@ -211,12 +196,6 @@ impl ProblemType {
             Self::NotFound => "Nothing is at this path; /openapi.json lists the paths there are.",
             Self::OwnInvoice => "Pay an invoice another wallet made.",
             Self::PaymentExists => "Read the send at the path in Location.",
-            Self::PaymentFailed => {
-                "LDK gave up on the payment; its causes say why. Try again, perhaps with a higher fee limit."
-            }
-            Self::PaymentUnrecorded => {
-                "The node accepted the send but its store holds no amount for it."
-            }
             Self::PaymentsUnreadable => {
                 "The node's payment store could not be read; its causes say why."
             }
@@ -452,7 +431,6 @@ impl From<PayError> for Problem {
                 ..
             } => problem(ProblemType::PaymentExists).at(super::payments::path_of(*payment_hash)),
             PayError::Expired { .. } => problem(ProblemType::InvoiceExpired),
-            PayError::Failed { .. } => problem(ProblemType::PaymentFailed),
             PayError::NoChannel { .. } => problem(ProblemType::NoChannel),
             PayError::OwnInvoice { .. } => problem(ProblemType::OwnInvoice),
             PayError::Payment {
@@ -464,13 +442,10 @@ impl From<PayError> for Problem {
                 source: NodeError::NotRunning,
                 ..
             }
-            | PayError::Shutdown { .. }
-            | PayError::Wait(WaitError::LoopEnded { .. }) => problem(ProblemType::Stopping),
+            | PayError::Shutdown { .. } => problem(ProblemType::Stopping),
             PayError::Payment { .. } => problem(ProblemType::PaymentsUnreadable),
             PayError::Send { .. } => problem(ProblemType::SendRefused),
-            PayError::Unrecorded { .. } => problem(ProblemType::PaymentUnrecorded),
             PayError::Unusable { .. } => problem(ProblemType::ChannelUnusable),
-            PayError::Wait(WaitError::EventHandled { .. }) => problem(ProblemType::EventsFailed),
         }
     }
 }

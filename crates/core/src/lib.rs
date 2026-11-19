@@ -8,4 +8,5 @@ pub mod invoice;
 pub mod receive;
 pub mod report;
 pub mod send;
+pub mod sse;
 pub mod time;

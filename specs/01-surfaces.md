@@ -104,7 +104,7 @@ that can dial a Unix socket.
   | Path | Method | What |
   |---|---|---|
   | `/node` | `GET` | The node: `id`, its public key |
-  | `/balance` | `GET` | `spendable_msat`, `pending_msat` (spec 00, One balance), and `uncounted`, whether funds of a closing or closed channel, or on chain, are left out because no splice has brought them into the channel yet |
+  | `/balance` | `GET` | `spendable_msat`, `pending_msat` (spec 00, One balance), `uncounted`, whether funds of a closing or closed channel, or on chain, are left out because no splice has brought them into the channel yet, and `synced_at`, when its chain view last synced |
   | `/invoices` | `POST` | Makes an invoice from `amount_msat`, `description`, `expiry_secs` and the liquidity-fee limits |
   | `/invoices/{payment_hash}` | `GET` | An invoice: `payment_hash`, `bolt11`, `amount_msat`, `description`, `expires_at` and `state`, one of `open`, `paid` or `expired`; once paid, `received_msat` and `withheld_msat`; while open, why its latest payment was failed back |
   | `/payments` | `POST` | Sends to `bolt11` within the routing-fee limit, and `amount_msat` for an invoice that names no amount |
@@ -215,6 +215,17 @@ that can dial a Unix socket.
   bound, then is refused (spec 00, Failure Modes).
 - A balance is read from the running node. Its chain view is kept current by
   LDK Node's background sync, not by the read (Evidence).
+- A balance says how current it is: `synced_at` is the older of the node's
+  Lightning and on-chain wallets' last successful syncs, as a close or a
+  confirmation either has not seen is missing from it, and null until both
+  have synced. A failed background sync reaches no caller, event or status
+  of LDK Node's, only its log, and LDK Node keeps these times across
+  restarts (Evidence), so `synced_at` is how a client learns the view is
+  old. It says when the chain source last answered, not whether the chain
+  source is itself behind the chain's tip. A client warns when it is null or older
+  than an age the user sets; the CLI's is 300 s unless set, past three
+  missed on-chain syncs. The daemon and the CLI share a host, so its age is
+  read on the clock that timed the sync.
 
 ## Boundaries
 
@@ -341,6 +352,17 @@ its BOLT11 send, read on 2026-11-19.
   sets `background_sync_config: Some(BackgroundSyncConfig::default())`
   (`src/config.rs:698-706` at `b94c8d3`), every 30 s for the Lightning wallet
   and 80 s for the on-chain one (`src/config.rs:28-29`).
+- LDK Node's background loop awaits each sync in turn, the fee-rate update
+  every 10 min among them, and drops its result, `let _ =
+  self.sync_onchain_wallet(..)` and `let _ = self.sync_lightning_wallet(..)`
+  (`src/chain/mod.rs:414-437` at `b94c8d3`); the sync logs its failure
+  (`src/chain/electrum.rs:556-564`). A sync that succeeds sets the wallet's time in `NodeStatus`
+  (`latest_onchain_wallet_sync_timestamp`, `src/chain/electrum.rs:205-214`;
+  `latest_lightning_wallet_sync_timestamp`, `277-286`), documented as `None`
+  until the wallet has synced (`src/lib.rs:2457-2466`). The times are
+  persisted with the node's metrics (`update_and_persist_node_metrics`,
+  `src/io/utils.rs:479-500`) and read back when the node is built
+  (`src/builder.rs:1583`).
 - LDK Node creates no payment record when it makes a BOLT11 invoice
   (`receive_inner`, `src/payment/bolt11.rs:102-124` at `b94c8d3`). It
   creates one when a payment to the invoice is claimable

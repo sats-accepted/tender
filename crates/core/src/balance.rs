@@ -1,4 +1,7 @@
-//! Spec 00, One balance: what the wallet can spend, with what is on its way beside it.
+//! Spec 00, One balance: what the wallet can spend, with what is on its way beside it. Spec 01,
+//! The API: how current the chain view behind a balance is.
+
+use std::time::Duration;
 
 use crate::amount::Msat;
 
@@ -23,6 +26,44 @@ impl Balance {
     }
 }
 
+/// How current the chain view behind a balance is, against the most age the user allows.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Freshness {
+    Current,
+    /// Last synced `age` ago, longer than allowed.
+    Stale {
+        age: Duration,
+    },
+    /// Not yet synced by both of the node's wallets, so it may not know of a close or a
+    /// confirmation.
+    Unsynced,
+}
+
+/// When the chain view behind a balance last synced: the older of the node's Lightning and
+/// on-chain wallets' last syncs, as a close or a confirmation either has not seen is missing;
+/// `None` until both have synced.
+pub fn synced_at(lightning: Option<Duration>, onchain: Option<Duration>) -> Option<Duration> {
+    lightning
+        .zip(onchain)
+        .map(|(lightning, onchain)| lightning.min(onchain))
+}
+
+/// The freshness, at `now`, of a balance last synced at `synced_at`, both since the Unix epoch.
+pub fn freshness(now: Duration, synced_at: Option<Duration>, max_age: Duration) -> Freshness {
+    match synced_at {
+        None => Freshness::Unsynced,
+        Some(synced_at) => {
+            // A clock behind the one the sync was timed by reads as no age at all.
+            let age = now.saturating_sub(synced_at);
+            if age > max_age {
+                Freshness::Stale { age }
+            } else {
+                Freshness::Current
+            }
+        }
+    }
+}
+
 /// Saturates, though every bitcoin there will be fits in a `u64` of millisatoshis.
 fn total(amounts: impl IntoIterator<Item = Msat>) -> Msat {
     amounts
@@ -33,6 +74,10 @@ fn total(amounts: impl IntoIterator<Item = Msat>) -> Msat {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn secs(secs: u64) -> Duration {
+        Duration::from_secs(secs)
+    }
 
     #[test]
     fn spendable_and_pending_are_summed_apart() {
@@ -55,5 +100,42 @@ mod tests {
                 pending: Msat(0)
             }
         );
+    }
+
+    #[test]
+    fn a_balance_synced_within_its_allowed_age_is_current() {
+        assert_eq!(
+            freshness(secs(400), Some(secs(100)), secs(300)),
+            Freshness::Current
+        );
+        assert_eq!(
+            freshness(secs(100), Some(secs(400)), secs(300)),
+            Freshness::Current
+        );
+    }
+
+    #[test]
+    fn a_balance_synced_longer_ago_is_stale_by_its_age() {
+        assert_eq!(
+            freshness(secs(401), Some(secs(100)), secs(300)),
+            Freshness::Stale { age: secs(301) }
+        );
+    }
+
+    #[test]
+    fn a_balance_never_synced_is_unsynced() {
+        assert_eq!(freshness(secs(1), None, secs(300)), Freshness::Unsynced);
+    }
+
+    #[test]
+    fn a_balance_is_as_current_as_the_older_of_the_wallets_syncs() {
+        assert_eq!(synced_at(Some(secs(90)), Some(secs(30))), Some(secs(30)));
+        assert_eq!(synced_at(Some(secs(30)), Some(secs(90))), Some(secs(30)));
+    }
+
+    #[test]
+    fn a_balance_is_unsynced_until_both_wallets_have_synced() {
+        assert_eq!(synced_at(None, Some(secs(30))), None);
+        assert_eq!(synced_at(Some(secs(30)), None), None);
     }
 }

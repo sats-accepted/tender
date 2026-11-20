@@ -37,6 +37,78 @@ hakari:
     cargo hakari generate
     cargo hakari manage-deps -y
 
+# What a one-line edit to a file rebuilds: the flake checks it changes, and what each rebuilt derivation compiles
+rebuilds file:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    file=$(cd {{quote(invocation_directory())}} && realpath -m --relative-to={{quote(justfile_directory())}} -- {{quote(file)}})
+    if [ ! -f "$file" ]; then
+        echo "no such file: $file" >&2
+        exit 1
+    fi
+    if ! git ls-files --error-unmatch -- "$file" > /dev/null 2>&1; then
+        echo "$file is untracked, so the flake cannot see it: an edit rebuilds nothing"
+        exit 0
+    fi
+    # A fresh probe each run, so its derivations are never already built.
+    case "$file" in
+        *.rs) probe="// probe $(date +%s%N)" ;;
+        *.lock | *.json) echo "$file takes no comment line; edit it for real and compare by hand" >&2; exit 1 ;;
+        *) probe="# probe $(date +%s%N)" ;;
+    esac
+    checks=".#checks.$(nix eval --impure --raw --expr builtins.currentSystem)"
+    drvs() { nix eval --json "$checks" --apply 'cs: builtins.mapAttrs (_: c: c.drvPath) cs'; }
+    before=$(drvs)
+    # Everything built first, so what nix then plans to build is the edit's doing alone.
+    mapfile -t all < <(jq -r --arg c "$checks" 'keys[] | "\($c).\(.)"' <<< "$before")
+    nix build --no-link --quiet "${all[@]}"
+    backup=$(mktemp)
+    cp -p "$file" "$backup"
+    trap 'cp -p "$backup" "$file"; rm -f "$backup"' EXIT
+    echo "$probe" >> "$file"
+    after=$(drvs)
+    changed=$(jq -rn --argjson a "$before" --argjson b "$after" '$a | keys[] | select($a[.] != $b[.])')
+    if [ -z "$changed" ]; then
+        echo "an edit to $file changes no check"
+        exit 0
+    fi
+    mapfile -t changed <<< "$changed"
+    echo "an edit to $file changes: ${changed[*]}"
+    targets=("${changed[@]/#/$checks.}")
+    plan=$(nix build --dry-run "${targets[@]}" 2>&1)
+    built=$(sed -n '/will be built/,/will be fetched/p' <<< "$plan" | grep -o '/nix/store/[^ ]*\.drv') || {
+        echo "nix plans to build nothing for changed checks:" >&2
+        echo "$plan" >&2
+        exit 1
+    }
+    nix build --no-link --quiet "${targets[@]}"
+    members=$(cargo metadata --format-version 1 --no-deps | jq -r '.packages[].name')
+    status=0
+    while read -r drv; do
+        log=$(nix log "$drv" 2> /dev/null) || {
+            echo "  no build log for $drv" >&2
+            status=1
+            continue
+        }
+        # Cargo colours the stored log, as the builder runs on a pty.
+        crates=$(sed 's/\x1b\[[0-9;]*m//g' <<< "$log" | awk '$1 == "Compiling" || $1 == "Checking" { print $2 }' | sort -u)
+        if [ -z "$crates" ]; then
+            # A cargo run that finishes having compiled nothing took stale artifacts as fresh.
+            if sed 's/\x1b\[[0-9;]*m//g' <<< "$log" | grep -q '^ *Finished '; then
+                echo "  $drv compiles nothing" >&2
+                status=1
+            fi
+            continue
+        fi
+        name=$(basename "$drv" .drv)
+        echo "  ${name#*-} compiles: $(paste -sd ' ' <<< "$crates")"
+        if [ "$(wc -l <<< "$crates")" -gt 1 ] || ! grep -qxF "$crates" <<< "$members"; then
+            echo "    more than its own crate" >&2
+            status=1
+        fi
+    done <<< "$built"
+    exit "$status"
+
 # Build the regtest network's images and load those Docker lacks; a tag is its configuration's hash
 images:
     #!/usr/bin/env bash

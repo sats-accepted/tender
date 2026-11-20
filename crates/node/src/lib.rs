@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub use balance::{BalanceError, BalanceReport};
-pub use invoices::{Invoice, InvoiceError};
+pub use invoices::{Invoice, InvoiceError, RecordError};
 pub use ldk_node::NodeError;
 use ldk_node::bitcoin::Network;
 pub use ldk_node::bitcoin::secp256k1::PublicKey;
@@ -34,7 +34,9 @@ pub use settings::{DataDir, ElectrumUrl, Lsp, Settings, SettingsError};
 use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::task::{JoinError, JoinHandle};
 use wait::Events;
-pub use wait::{EventsEnded, FailedBack, Next, Refusal, Subscription, WalletEvent};
+pub use wait::{
+    EventsEnded, FailedBack, Next, NotFailedBack, Refusal, Subscription, Unhandled, WalletEvent,
+};
 pub use wallet_core::invoice::{InvoiceState, Paid};
 
 #[derive(Debug, thiserror::Error)]
@@ -226,7 +228,7 @@ impl Wallet {
             source,
         })??;
         let node = Arc::new(node);
-        let events = Events::start(&runtime, Arc::clone(&node));
+        let events = Events::start(&runtime, Arc::clone(&node), settings.data_dir.clone());
         Ok(Self {
             data_dir: settings.data_dir.clone(),
             lsp: settings.lsp.node_id,

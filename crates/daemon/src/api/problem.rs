@@ -348,6 +348,7 @@ impl From<InvoiceError> for Problem {
         let kind = match &error {
             InvoiceError::Clock { .. } => ProblemType::ClockBeforeEpoch,
             InvoiceError::Corrupt { .. }
+            | InvoiceError::CorruptFailure { .. }
             | InvoiceError::Mismatched { .. }
             | InvoiceError::Read { .. } => ProblemType::InvoiceUnreadable,
             InvoiceError::Payments {

@@ -106,7 +106,7 @@ that can dial a Unix socket.
   | `/node` | `GET` | The node: `id`, its public key |
   | `/balance` | `GET` | `spendable_msat`, `pending_msat` (spec 00, One balance), `uncounted`, whether funds of a closing or closed channel, or on chain, are left out because no splice has brought them into the channel yet, and `synced_at`, when its chain view last synced |
   | `/invoices` | `POST` | Makes an invoice from `amount_msat`, `description`, `expiry_secs` and the liquidity-fee limits |
-  | `/invoices/{payment_hash}` | `GET` | An invoice: `payment_hash`, `bolt11`, `amount_msat`, `description`, `expires_at` and `state`, one of `open`, `paid` or `expired`; once paid, `received_msat` and `withheld_msat`; while open, why its latest payment was failed back |
+  | `/invoices/{payment_hash}` | `GET` | An invoice: `payment_hash`, `bolt11`, `amount_msat`, `description`, `expires_at` and `state`, one of `open`, `paid` or `expired`; once paid, `received_msat` and `withheld_msat`; while open, `failure`, why its latest payment was failed back, as an event gives it |
   | `/payments` | `POST` | Sends to `bolt11` within the routing-fee limit, and `amount_msat` for an invoice that names no amount |
   | `/payments/{payment_hash}` | `GET` | The send to an invoice, every attempt at it one resource: `payment_hash`, `amount_msat` and `state`, one of `pending`, `succeeded` or `failed`; once succeeded, `fee_msat`, null where LDK does not know it; once failed, why the latest attempt did |
   | `/events` | `GET` | The event stream |
@@ -195,10 +195,10 @@ that can dial a Unix socket.
 - When an open invoice expires, the wallet raises an event for it, from
   its own clock; LDK raises none.
 - The wallet records each invoice it makes, with the reason its latest
-  failed payment was failed back while it is open; once it ends, the record
-  keeps how and drops the reason. A failure for a payment hash the wallet
-  has no open invoice for is not recorded, so a payer cannot grow what the
-  wallet keeps.
+  payment was failed back, which a read shows only while the invoice is
+  open; a payment received drops it. A failure for a payment hash the
+  wallet made no invoice for is not recorded, and a record holds one reason
+  at most, so a payer cannot grow what the wallet keeps.
 - A send is pending until it succeeds or fails, and pending again when a
   failed send is tried again. The wallet records why its latest attempt
   failed, as LDK gave it. A send refused before it starts is the
@@ -264,6 +264,8 @@ the seed or other key material.
 | The chain source stops answering a running daemon | The balance answers from the node's last chain view, `synced_at` saying when; the CLI warns once that is older than the age the user sets. A close the LSP tells the node of over their connection is seen; one it does not, and every confirmation, is not seen until the chain source answers | The wallet's while the outage is shorter than the `to_self_delay` the wallet set the LSP. Past it, a revoked commitment the LSP broadcast can go unpunished, and what it took becomes the LSP's (Evidence) |
 | A balance is read just after the daemon starts | Until both wallets' first background syncs end, the balance is the chain view the node last persisted and `synced_at` is from the run before, or null on a node's first start; the CLI warns if it is older than the age the user sets, or null | Unaffected |
 | The wallet's records are lost, the node's store kept | No invoice the wallet made can be read, open or ended, and why payments failed is gone. A payment to an open invoice is still claimed, since claiming needs no record of the wallet's (Evidence) | The wallet's, once claimed; the payer's until then |
+| An invoice's record holds something that is not one | Reading that invoice answers a `500` naming the record. The wallet records nothing to it, so a failed payment's reason is not kept, and its events still go out | Unaffected; a payment to it is still claimed |
+| An invoice's record cannot be read from disk or written | The wallet's events stop: the event being recorded is left unhandled and replays on the next start, and `/events` answers `503` naming the record | Unaffected; a payment is still claimed, and recorded when its event replays |
 | The daemon is killed, or quit with a second signal while it starts or stops | The next start resumes from what LDK Node last persisted. LDK Node writes the channel manager before the channel monitors it changed, so a kill does not leave the manager behind them (Evidence) | Unaffected |
 | A second daemon starts on the same data dir | It refuses to start, naming the data dir's lock file | Unaffected; nothing moved |
 | Two daemons of different data dirs, given one socket path, start together | One of them can replace the other's socket file; the CLI reaches only the daemon that bound last. When the other stops, it removes that socket file, and neither is reachable | Unaffected; each daemon has its own data dir |

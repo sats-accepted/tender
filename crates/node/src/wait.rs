@@ -1,20 +1,24 @@
 //! Spec 01, The API: one loop over the node's events, translated into the wallet's and sent to
 //! every subscriber. What a payment now is comes from the node's payment store, which LDK Node
 //! updates before it queues an event, so a subscriber that starts late still finds a payment
-//! settled; why a payment failed only its event says.
+//! settled; why a payment to an invoice of the wallet's was failed back, it records before it
+//! sends.
 
+use std::fmt;
+use std::str::FromStr;
 use std::sync::{Arc, OnceLock};
 
 use ldk_node::lightning_types::payment::PaymentHash;
 use ldk_node::{Event, Node, NodeError, PaymentReceiveFailureReason};
 use tokio::runtime::Handle;
-use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
-use tokio::task::JoinHandle;
-use wallet_core::amount::Msat;
+use tokio::sync::{broadcast, watch};
+use tokio::task::{JoinError, JoinHandle};
+use wallet_core::amount::{Msat, NotMsat};
 
-use crate::Wallet;
+use crate::invoices::{self, Change, RecordError};
 use crate::pay::Reason;
+use crate::{DataDir, Wallet};
 
 /// How many events a subscriber may fall behind before it is told it has.
 const BACKLOG: usize = 256;
@@ -79,6 +83,62 @@ impl FailedBack {
     }
 }
 
+/// Its record form: the code, then what the LSP withheld and quoted where they are why, in
+/// millisatoshis, as `lsp_overcharged 2000000 1000000`.
+impl fmt::Display for FailedBack {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.code())?;
+        [self.withheld(), self.quoted()]
+            .into_iter()
+            .flatten()
+            .try_for_each(|amount| write!(f, " {}", amount.0))
+    }
+}
+
+/// Text that is not a [`FailedBack`] in its record form.
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum NotFailedBack {
+    #[error("{text:?} names an amount that is not one")]
+    Amount {
+        text: String,
+        #[source]
+        source: NotMsat,
+    },
+    #[error("{0:?} is not a reason a payment was failed back")]
+    Form(String),
+}
+
+impl FromStr for FailedBack {
+    type Err = NotFailedBack;
+
+    fn from_str(text: &str) -> Result<Self, NotFailedBack> {
+        let refused = || NotFailedBack::Form(text.to_string());
+        let words: Vec<&str> = text.split(' ').collect();
+        let amount = |word: &str| {
+            word.parse::<Msat>()
+                .map_err(|source| NotFailedBack::Amount {
+                    text: text.to_string(),
+                    source,
+                })
+        };
+        match words.as_slice() {
+            ["circular_payment"] => Ok(Self::Refused(Refusal::Circular)),
+            ["duplicate_payment"] => Ok(Self::Refused(Refusal::Duplicate)),
+            ["lsp_overcharged", withheld, quoted] => Ok(Self::Overcharged {
+                withheld: amount(withheld)?,
+                quoted: amount(quoted)?,
+            }),
+            ["other"] => Ok(Self::Refused(Refusal::Other)),
+            ["unexpected_skimmed_fee", withheld] => Ok(Self::Refused(Refusal::UnexpectedFee {
+                withheld: amount(withheld)?,
+            })),
+            ["unknown_payment_hash"] => Ok(Self::Refused(Refusal::UnknownHash)),
+            ["unknown_preimage"] => Ok(Self::Refused(Refusal::UnknownPreimage)),
+            _ => Err(refused()),
+        }
+    }
+}
+
 impl From<PaymentReceiveFailureReason> for FailedBack {
     fn from(reason: PaymentReceiveFailureReason) -> Self {
         match reason {
@@ -109,7 +169,27 @@ impl From<PaymentReceiveFailureReason> for FailedBack {
 pub struct EventsEnded {
     /// The error it ended on, if it did not end because it was told to.
     #[source]
-    pub source: Option<NodeError>,
+    pub source: Option<Arc<Unhandled>>,
+}
+
+/// What failed the wallet's event loop, leaving the event it was on unhandled so that it
+/// replays on the next start.
+#[derive(Debug, thiserror::Error)]
+pub enum Unhandled {
+    #[error("marking an event of the node's handled")]
+    EventHandled(#[source] NodeError),
+    #[error("recording what changed for invoice {payment_hash}")]
+    Record {
+        payment_hash: PaymentHash,
+        #[source]
+        source: RecordError,
+    },
+    #[error("recording what changed for invoice {payment_hash}: its task did not finish")]
+    RecordUnfinished {
+        payment_hash: PaymentHash,
+        #[source]
+        source: JoinError,
+    },
 }
 
 /// Something that changed in the wallet; what it now is, its reads say.
@@ -186,20 +266,29 @@ impl Subscription {
 /// The loop over the node's events, running from the node's start to its stop.
 pub(crate) struct Events {
     task: Option<JoinHandle<()>>,
+    stop: watch::Sender<bool>,
     /// Why the loop ended, if it did not end because it was told to.
-    unhandled: Arc<OnceLock<NodeError>>,
+    unhandled: Arc<OnceLock<Arc<Unhandled>>>,
     /// Never read: it makes subscribers, and holds no sender, so they see the loop end.
     template: broadcast::Receiver<WalletEvent>,
 }
 
 impl Events {
-    pub(crate) fn start(runtime: &Handle, node: Arc<Node>) -> Self {
+    pub(crate) fn start(runtime: &Handle, node: Arc<Node>, data_dir: DataDir) -> Self {
         let unhandled = Arc::new(OnceLock::new());
         // The loop holds the only sender, so however it ends, every subscriber sees it.
         let (sender, template) = broadcast::channel(BACKLOG);
-        let task = runtime.spawn(run(node, sender, Arc::clone(&unhandled)));
+        let (stop, stopping) = watch::channel(false);
+        let task = runtime.spawn(run(
+            node,
+            data_dir,
+            sender,
+            Arc::clone(&unhandled),
+            stopping,
+        ));
         Self {
             task: Some(task),
+            stop,
             unhandled,
             template,
         }
@@ -209,7 +298,7 @@ impl Events {
     /// the node stops. `None` once ended before.
     pub(crate) fn end(&mut self) -> Option<impl Future<Output = ()> + Send + 'static> {
         let task = self.task.take()?;
-        task.abort();
+        let _ = self.stop.send(true);
         Some(async move {
             let _ = task.await;
         })
@@ -220,22 +309,59 @@ impl Events {
     }
 }
 
+/// Writes what `event` changes in the wallet's own records, on the blocking pool.
+async fn record(data_dir: &DataDir, event: WalletEvent) -> Result<(), Unhandled> {
+    let data_dir = data_dir.clone();
+    let (payment_hash, change) = match event {
+        WalletEvent::FailedBack {
+            payment_hash,
+            reason,
+        } => (payment_hash, Change::FailedBack(reason)),
+        WalletEvent::PaymentReceived { payment_hash } => (payment_hash, Change::Received),
+        WalletEvent::PaymentFailed { .. } | WalletEvent::PaymentSucceeded { .. } => return Ok(()),
+    };
+    // A panic is kept as the loop's end, not resumed, so the end says why.
+    Handle::current()
+        .spawn_blocking(move || invoices::change(&data_dir, payment_hash, change))
+        .await
+        .map_err(|source| Unhandled::RecordUnfinished {
+            payment_hash,
+            source,
+        })?
+        .map_err(|source| Unhandled::Record {
+            payment_hash,
+            source,
+        })
+}
+
 async fn run(
     node: Arc<Node>,
+    data_dir: DataDir,
     sender: broadcast::Sender<WalletEvent>,
-    unhandled: Arc<OnceLock<NodeError>>,
+    unhandled: Arc<OnceLock<Arc<Unhandled>>>,
+    mut stop: watch::Receiver<bool>,
 ) {
     loop {
-        let event = node.next_event_async().await;
+        // Told to stop only between events, so no record is half done when the node stops.
+        let event = tokio::select! {
+            biased;
+            _ = stop.changed() => return,
+            event = node.next_event_async() => event,
+        };
         if let Some(event) = translate(&event) {
+            // Recorded first, so a subscriber reading on the event finds it.
+            if let Err(error) = record(&data_dir, event).await {
+                // Set before the sender drops, so every subscriber that sees the end finds why.
+                let _ = unhandled.set(Arc::new(error));
+                return;
+            }
             // None subscribed is no failure: what changed is in the store.
             let _ = sender.send(event);
         }
         // An event not yet marked handled replays on the next start, which subscribers
         // reading the store take in their stride.
         if let Err(error) = node.event_handled() {
-            // Set before the sender drops, so every subscriber that sees the end finds why.
-            let _ = unhandled.set(error);
+            let _ = unhandled.set(Arc::new(Unhandled::EventHandled(error)));
             return;
         }
     }
@@ -250,7 +376,7 @@ impl Wallet {
     /// Why the wallet's event loop ended, once it has; a subscription made then ends at once.
     pub fn events_ended(&self) -> Option<EventsEnded> {
         self.events.template.is_closed().then(|| EventsEnded {
-            source: self.events.unhandled.get().copied(),
+            source: self.events.unhandled.get().cloned(),
         })
     }
 }
@@ -344,6 +470,65 @@ mod tests {
             );
             assert_eq!(subscription.next().await, Next::Ended);
         });
+    }
+
+    #[test]
+    fn a_reason_failed_back_reads_back_from_its_record_form() {
+        let every = [
+            FailedBack::Overcharged {
+                withheld: Msat(2_000_000),
+                quoted: Msat(1_000_000),
+            },
+            FailedBack::Refused(Refusal::Circular),
+            FailedBack::Refused(Refusal::Duplicate),
+            FailedBack::Refused(Refusal::Other),
+            FailedBack::Refused(Refusal::UnexpectedFee { withheld: Msat(5) }),
+            FailedBack::Refused(Refusal::UnknownHash),
+            FailedBack::Refused(Refusal::UnknownPreimage),
+        ];
+        for reason in every {
+            assert_eq!(reason.to_string().parse(), Ok(reason), "{reason}");
+        }
+        assert_eq!(every[0].to_string(), "lsp_overcharged 2000000 1000000");
+    }
+
+    #[test]
+    fn a_record_form_with_missing_extra_or_bad_fields_is_refused() {
+        for refused in [
+            "",
+            "lsp_overcharged 2000000",
+            "lsp_overcharged 2000000 1000000 7",
+            "unexpected_skimmed_fee",
+            "other 5",
+            "other  ",
+            "Other",
+            "no_such_reason",
+        ] {
+            assert_eq!(
+                refused.parse::<FailedBack>(),
+                Err(NotFailedBack::Form(refused.to_string())),
+                "{refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_record_form_with_an_amount_that_is_not_one_says_why() {
+        let text = "lsp_overcharged 18446744073709551616 1";
+        assert!(matches!(
+            text.parse::<FailedBack>(),
+            Err(NotFailedBack::Amount {
+                source: NotMsat::TooLarge(_),
+                ..
+            })
+        ));
+        assert!(matches!(
+            "lsp_overcharged +2 1".parse::<FailedBack>(),
+            Err(NotFailedBack::Amount {
+                source: NotMsat::NotDigits(_),
+                ..
+            })
+        ));
     }
 
     #[test]

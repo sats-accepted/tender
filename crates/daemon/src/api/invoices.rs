@@ -16,6 +16,7 @@ use wallet_node::{Invoice, PaymentHash};
 use super::Served;
 use super::amount::MsatString;
 use super::body::Body;
+use super::events::Failure;
 use super::problem::{Field, Problem, ProblemDetails, ProblemType, RequestField};
 
 /// The liquidity-fee limits the daemon is configured with, for a request that leaves one out.
@@ -94,12 +95,15 @@ pub struct InvoiceResource {
     /// What the LSP kept for the channel it opened, once it is paid.
     #[serde(skip_serializing_if = "Option::is_none")]
     withheld_msat: Option<MsatString>,
+    /// While it is open, why its latest payment was failed back.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failure: Option<Failure>,
 }
 
 impl From<Invoice> for InvoiceResource {
     fn from(invoice: Invoice) -> Self {
         let description = invoice.description();
-        let Invoice { bolt11, state } = invoice;
+        let (bolt11, state, failure) = (invoice.bolt11(), invoice.state(), invoice.failure());
         let (state, paid) = match state {
             InvoiceState::Expired => (Status::Expired, None),
             InvoiceState::Open => (Status::Open, None),
@@ -116,6 +120,7 @@ impl From<Invoice> for InvoiceResource {
             state,
             received_msat: paid.map(|paid| MsatString(paid.received)),
             withheld_msat: paid.map(|paid| MsatString(paid.withheld)),
+            failure: failure.map(Failure::from),
         }
     }
 }
@@ -175,10 +180,7 @@ pub async fn create(
         )
         .await?;
     let location = path_of(bolt11.payment_hash());
-    let invoice = Invoice {
-        bolt11,
-        state: InvoiceState::Open,
-    };
+    let invoice = Invoice::new(bolt11, InvoiceState::Open, None);
     Ok((
         StatusCode::CREATED,
         [(LOCATION, location)],
@@ -272,11 +274,8 @@ mod tests {
     #[test]
     fn an_invoice_names_what_arrived_only_once_it_is_paid() {
         let read = |state| {
-            serde_json::to_value(InvoiceResource::from(Invoice {
-                bolt11: bolt11(),
-                state,
-            }))
-            .unwrap()
+            serde_json::to_value(InvoiceResource::from(Invoice::new(bolt11(), state, None)))
+                .unwrap()
         };
         let open = read(InvoiceState::Open);
         assert_eq!(open["state"], "open");
@@ -299,5 +298,36 @@ mod tests {
         for refused in ["07", &"0G".repeat(32), &"AB".repeat(32), &"07".repeat(33)] {
             assert_eq!(payment_hash(refused), None, "{refused}");
         }
+    }
+
+    #[test]
+    fn an_open_invoice_says_why_its_latest_payment_was_failed_back() {
+        let overcharged = wallet_node::FailedBack::Overcharged {
+            withheld: Msat(2_000_000),
+            quoted: Msat(1_000_000),
+        };
+        let open = serde_json::to_value(InvoiceResource::from(Invoice::new(
+            bolt11(),
+            InvoiceState::Open,
+            Some(overcharged),
+        )))
+        .unwrap();
+        assert_eq!(
+            open["failure"],
+            serde_json::json!({
+                "reason": "lsp_overcharged",
+                "withheld_msat": "2000000",
+                "quoted_msat": "1000000"
+            })
+        );
+        let read = |state| {
+            serde_json::to_value(InvoiceResource::from(Invoice::new(
+                bolt11(),
+                state,
+                Some(overcharged),
+            )))
+            .unwrap()
+        };
+        assert!(read(InvoiceState::Expired).get("failure").is_none());
     }
 }

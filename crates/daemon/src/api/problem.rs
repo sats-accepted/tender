@@ -430,9 +430,9 @@ impl From<PayError> for Problem {
                 ..
             } => problem(ProblemType::PaymentExists).at(super::payments::path_of(*payment_hash)),
             PayError::Expired { .. } => problem(ProblemType::InvoiceExpired),
-            PayError::Failure { .. }
-            | PayError::FailureCorrupt { .. }
-            | PayError::Forget { .. } => problem(ProblemType::RecordFailed),
+            PayError::FailureCorrupt { .. }
+            | PayError::FailureNotText { .. }
+            | PayError::Store(_) => problem(ProblemType::RecordFailed),
             PayError::NoChannel { .. } => problem(ProblemType::NoChannel),
             PayError::OwnInvoice { .. } => problem(ProblemType::OwnInvoice),
             PayError::Payment {

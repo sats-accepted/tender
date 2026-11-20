@@ -215,12 +215,6 @@ pub enum RecordError {
     Payments(#[source] NodeError),
     #[error(transparent)]
     Store(StoreError),
-    #[error("writing the record {path}")]
-    Write {
-        path: String,
-        #[source]
-        source: std::io::Error,
-    },
 }
 
 /// Records `change` to the invoice for `payment_hash`, if the wallet made one; blocking. A
@@ -239,10 +233,10 @@ pub(crate) fn change(
     let failure = match rewrite(recorded, change) {
         Rewrite::Clear => None,
         Rewrite::Keep => return Ok(()),
-        Rewrite::Record(reason) => Some(reason.to_string()),
+        Rewrite::Record(reason) => Some(reason),
     };
     store
-        .set_invoice_failure(payment_hash, failure.as_deref())
+        .set_invoice_failure(payment_hash, failure)
         .map_err(RecordError::Store)
 }
 
@@ -357,10 +351,7 @@ mod tests {
     }
 
     fn store(name: &str) -> (TempDataDir, Store) {
-        let dir = TempDataDir::new(name);
-        std::fs::create_dir_all(dir.0.as_ref()).unwrap();
-        let store = Store::open(&dir.0).unwrap();
-        (dir, store)
+        TempDataDir::with_store(name)
     }
 
     #[test]
@@ -518,9 +509,10 @@ mod tests {
         let (_dir, store) = store("corrupt-failure");
         let invoice = invoice();
         record(&store, &invoice).unwrap();
-        store
-            .set_invoice_failure(invoice.payment_hash(), Some("no_such_reason"))
-            .unwrap();
+        store.execute(&format!(
+            "UPDATE invoices SET failure = 'no_such_reason' WHERE payment_hash = x'{}'",
+            "07".repeat(32)
+        ));
         assert!(matches!(
             recorded(&store, invoice.payment_hash()),
             Err(InvoiceError::CorruptFailure { .. })

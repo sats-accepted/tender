@@ -3,8 +3,6 @@
 //! the wallet records why its latest attempt failed.
 
 use std::fmt;
-use std::fs;
-use std::io::{self, ErrorKind};
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -20,10 +18,8 @@ use wallet_core::amount::Msat;
 use wallet_core::fee_limit::MaxRoutingFee;
 use wallet_core::send::{self, AmountError};
 
-use crate::{Channels, DataDir, Wallet, records};
-
-/// The directory of the wallet's send records, in the data dir.
-pub(crate) const DIR: &str = "payments";
+use crate::store::{Store, StoreError};
+use crate::{Channels, Wallet};
 
 /// Why LDK gave up on a payment, as it said, if it said.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -103,27 +99,14 @@ pub enum PayError {
     },
     #[error("the invoice for payment {payment_hash} has expired")]
     Expired { payment_hash: PaymentHash },
-    #[error("reading the record {path} of why payment {payment_hash} failed")]
-    Failure {
-        payment_hash: PaymentHash,
-        path: String,
-        #[source]
-        source: io::Error,
-    },
-    #[error("the record {path} of why payment {payment_hash} failed names no reason")]
+    #[error("the record of why payment {payment_hash} failed names no reason")]
     FailureCorrupt {
         payment_hash: PaymentHash,
-        path: String,
         #[source]
         source: NotReason,
     },
-    #[error("forgetting the record {path} of why payment {payment_hash} last failed")]
-    Forget {
-        payment_hash: PaymentHash,
-        path: String,
-        #[source]
-        source: io::Error,
-    },
+    #[error("the record of why payment {payment_hash} failed is not text")]
+    FailureNotText { payment_hash: PaymentHash },
     #[error("no channel to send payment {payment_hash} over; receive first")]
     NoChannel { payment_hash: PaymentHash },
     #[error("payment {payment_hash} is to an invoice this wallet made")]
@@ -154,6 +137,8 @@ pub enum PayError {
         #[source]
         source: JoinError,
     },
+    #[error(transparent)]
+    Store(StoreError),
     #[error(
         "the channel to the LSP was not usable within {waited:?} to send payment {payment_hash}"
     )]
@@ -246,44 +231,17 @@ fn attempt(payment_hash: PaymentHash, record: Record) -> Result<Attempt, PayErro
     }
 }
 
-/// Where the record of why the send for `payment_hash` last failed lives.
-pub(crate) fn failure_path(data_dir: &DataDir, payment_hash: PaymentHash) -> String {
-    data_dir
-        .file(DIR)
-        .join(payment_hash.to_string())
-        .display()
-        .to_string()
-}
-
-/// Records `reason` as why the latest attempt at the send for `payment_hash` failed; blocking.
-pub(crate) fn failed(
-    data_dir: &DataDir,
-    payment_hash: PaymentHash,
-    reason: Reason,
-) -> io::Result<()> {
-    records::write(data_dir, DIR, &payment_hash.to_string(), reason.code())
-}
-
 /// Why the latest attempt at the send for `payment_hash` failed, as recorded; blocking.
-fn recorded_failure(
-    data_dir: &DataDir,
-    payment_hash: PaymentHash,
-) -> Result<Option<Reason>, PayError> {
-    let path = failure_path(data_dir, payment_hash);
-    let code = match fs::read_to_string(&path) {
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        read => read.map_err(|source| PayError::Failure {
-            payment_hash,
-            path: path.clone(),
-            source,
-        })?,
+fn recorded_failure(store: &Store, payment_hash: PaymentHash) -> Result<Option<Reason>, PayError> {
+    let Some(code) = store.send_failure(payment_hash).map_err(PayError::Store)? else {
+        return Ok(None);
     };
-    code.trim()
+    String::from_utf8(code)
+        .map_err(|_| PayError::FailureNotText { payment_hash })?
         .parse()
         .map(Some)
         .map_err(|source| PayError::FailureCorrupt {
             payment_hash,
-            path,
             source,
         })
 }
@@ -312,11 +270,11 @@ impl Wallet {
     ///
     /// # Errors
     ///
-    /// The store cannot be read, the record of why it failed cannot be read or names no
-    /// reason, or the runtime shuts down.
+    /// The node's payment store cannot be read, the wallet's record of why it failed cannot be
+    /// read, is not text or names no reason, or the runtime shuts down.
     pub async fn payment(&self, payment_hash: PaymentHash) -> Result<Option<Payment>, PayError> {
         let payment_id = PaymentId(payment_hash.0);
-        let data_dir = self.data_dir.clone();
+        let store = self.store.clone();
         self.blocking(move |node| {
             let details = node
                 .payment(&payment_id)
@@ -334,7 +292,7 @@ impl Wallet {
                     payment_hash,
                     amount,
                     state: SendState::Failed {
-                        reason: recorded_failure(&data_dir, payment_hash)?,
+                        reason: recorded_failure(&store, payment_hash)?,
                     },
                 }),
                 Record::Sent(payment) => Some(payment),
@@ -404,15 +362,11 @@ impl Wallet {
         let attempt = attempt(payment_hash, self.record(payment_hash).await?)?;
         if attempt == Attempt::Again {
             // Gone before LDK can fail this attempt, so no reason outlives the attempt it was for.
-            let data_dir = self.data_dir.clone();
-            self.blocking(move |_| records::remove(&data_dir, DIR, &payment_hash.to_string()))
+            let store = self.store.clone();
+            self.blocking(move |_| store.forget_send_failure(payment_hash))
                 .await
                 .map_err(shutdown)?
-                .map_err(|source| PayError::Forget {
-                    payment_hash,
-                    path: failure_path(&self.data_dir, payment_hash),
-                    source,
-                })?;
+                .map_err(PayError::Store)?;
         }
         let route = RouteParametersConfig {
             max_total_routing_fee_msat: Some(max_fee.0.0),
@@ -524,22 +478,42 @@ mod tests {
         );
     }
 
+    fn store(name: &str) -> (crate::temp_data_dir::TempDataDir, Store) {
+        crate::temp_data_dir::TempDataDir::with_store(name)
+    }
+
     #[test]
     fn a_send_record_naming_no_reason_is_refused() {
-        let dir = crate::temp_data_dir::TempDataDir::new("send-failure-corrupt");
-        records::write(&dir.0, DIR, &HASH.to_string(), "no_such_reason").unwrap();
+        let (_dir, store) = store("send-failure-corrupt");
+        store.execute(&format!(
+            "INSERT INTO sends (payment_hash, failure) VALUES (x'{}', 'no_such_reason')",
+            "01".repeat(32)
+        ));
         assert!(matches!(
-            recorded_failure(&dir.0, HASH),
+            recorded_failure(&store, HASH),
             Err(PayError::FailureCorrupt { .. })
         ));
     }
 
     #[test]
+    fn a_send_record_that_is_not_text_is_refused_as_such() {
+        let (_dir, store) = store("send-failure-binary");
+        store.execute(&format!(
+            "INSERT INTO sends (payment_hash, failure) VALUES (x'{}', CAST(x'ff' AS TEXT))",
+            "01".repeat(32)
+        ));
+        assert!(matches!(
+            recorded_failure(&store, HASH),
+            Err(PayError::FailureNotText { .. })
+        ));
+    }
+
+    #[test]
     fn a_failure_recorded_for_a_send_reads_back() {
-        let dir = crate::temp_data_dir::TempDataDir::new("send-failure");
-        assert_eq!(recorded_failure(&dir.0, HASH).unwrap(), None);
+        let (_dir, store) = store("send-failure");
+        assert_eq!(recorded_failure(&store, HASH).unwrap(), None);
         let reason = Reason(Some(PaymentFailureReason::RouteNotFound));
-        failed(&dir.0, HASH, reason).unwrap();
-        assert_eq!(recorded_failure(&dir.0, HASH).unwrap(), Some(reason));
+        store.set_send_failure(HASH, reason).unwrap();
+        assert_eq!(recorded_failure(&store, HASH).unwrap(), Some(reason));
     }
 }

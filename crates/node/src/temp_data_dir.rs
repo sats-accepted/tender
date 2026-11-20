@@ -18,3 +18,14 @@ impl Drop for TempDataDir {
         let _ = std::fs::remove_dir_all(self.0.as_ref());
     }
 }
+
+impl TempDataDir {
+    /// A data dir of the test's own as the lock leaves it, made, with the wallet's store open
+    /// in it.
+    pub(crate) fn with_store(test: &str) -> (Self, crate::store::Store) {
+        let dir = Self::new(test);
+        std::fs::create_dir_all(dir.0.as_ref()).unwrap();
+        let store = crate::store::Store::open(&dir.0).unwrap();
+        (dir, store)
+    }
+}

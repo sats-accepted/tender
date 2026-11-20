@@ -6,7 +6,6 @@ mod invoices;
 mod lock;
 mod pay;
 mod receive;
-mod records;
 mod settings;
 mod store;
 #[cfg(test)]
@@ -68,12 +67,6 @@ pub enum StartError {
     #[error("opening the lock file {path}")]
     OpenLockFile {
         path: String,
-        #[source]
-        source: io::Error,
-    },
-    #[error("clearing what a crash left of the wallet's records in {data_dir}")]
-    Records {
-        data_dir: DataDir,
         #[source]
         source: io::Error,
     },
@@ -164,10 +157,6 @@ pub(crate) enum Channels {
 fn started(settings: &Settings, runtime: Handle) -> Result<(Node, Store), StartError> {
     let lock = lock::locked(&settings.data_dir)?;
     let store = Store::open(&settings.data_dir).map_err(StartError::Store)?;
-    records::sweep(&settings.data_dir, &[pay::DIR]).map_err(|source| StartError::Records {
-        data_dir: settings.data_dir.clone(),
-        source,
-    })?;
     let build = |source| StartError::Build {
         settings: Box::new(settings.clone()),
         source,
@@ -237,12 +226,7 @@ impl Wallet {
         })??;
         let node = Arc::new(node);
         let store = Arc::new(store);
-        let events = Events::start(
-            &runtime,
-            Arc::clone(&node),
-            settings.data_dir.clone(),
-            Arc::clone(&store),
-        );
+        let events = Events::start(&runtime, Arc::clone(&node), Arc::clone(&store));
         Ok(Self {
             data_dir: settings.data_dir.clone(),
             store,

@@ -60,12 +60,18 @@
           ];
           doCheck = false;
         };
+        workspace = import ./nix/workspace.nix {
+          inherit (pkgs) lib runCommand;
+          inherit craneLib;
+        };
       in
       {
-        # Linux images of Linux binaries.
-        packages = pkgs.lib.optionalAttrs pkgs.stdenv.isLinux {
-          regtest-images = import ./nix/regtest-images.nix { inherit pkgs ldkServer; };
-        };
+        packages =
+          workspace.packages
+          # Linux images of Linux binaries.
+          // pkgs.lib.optionalAttrs pkgs.stdenv.isLinux {
+            regtest-images = import ./nix/regtest-images.nix { inherit pkgs ldkServer; };
+          };
 
         devShells.default = pkgs.mkShell {
           packages = [

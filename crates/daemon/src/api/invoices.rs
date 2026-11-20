@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use wallet_core::amount::{Msat, Ppm};
 use wallet_core::fee_limit::LiquidityFeeLimits;
+use wallet_core::hex::bytes32;
 use wallet_core::invoice::{DEFAULT_EXPIRY_SECS, InvoiceState};
 use wallet_core::time::rfc3339;
 use wallet_node::{Invoice, PaymentHash};
@@ -127,20 +128,7 @@ impl From<Invoice> for InvoiceResource {
 
 /// The payment hash a path names, in lowercase hex.
 pub(super) fn payment_hash(hex: &str) -> Option<PaymentHash> {
-    let digit = |byte: u8| match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        _ => None,
-    };
-    let bytes: Vec<u8> = hex
-        .as_bytes()
-        .chunks(2)
-        .map(|pair| match pair {
-            [high, low] => Some(digit(*high)? << 4 | digit(*low)?),
-            _ => None,
-        })
-        .collect::<Option<_>>()?;
-    bytes.try_into().ok().map(PaymentHash)
+    bytes32(hex).map(PaymentHash)
 }
 
 pub(super) fn path_of(payment_hash: PaymentHash) -> String {
@@ -293,11 +281,8 @@ mod tests {
 
     #[test]
     fn a_path_names_a_payment_hash_in_lowercase_hex() {
-        let hex = "07".repeat(32);
-        assert_eq!(payment_hash(&hex), Some(PaymentHash([7; 32])));
-        for refused in ["07", &"0G".repeat(32), &"AB".repeat(32), &"07".repeat(33)] {
-            assert_eq!(payment_hash(refused), None, "{refused}");
-        }
+        assert_eq!(payment_hash(&"07".repeat(32)), Some(PaymentHash([7; 32])));
+        assert_eq!(payment_hash(&"AB".repeat(32)), None);
     }
 
     #[test]

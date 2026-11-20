@@ -76,6 +76,10 @@ fn named(event: WalletEvent) -> (&'static str, Changed) {
             "invoice_payment_failed",
             changed(invoices::path_of(payment_hash), Some(reason.into())),
         ),
+        WalletEvent::InvoiceExpired { payment_hash } => (
+            "invoice_expired",
+            changed(invoices::path_of(payment_hash), None),
+        ),
         WalletEvent::PaymentFailed {
             payment_hash,
             reason,
@@ -160,7 +164,7 @@ fn streamed<S: Source + Send + 'static>(
     responses(
         (
             status = OK,
-            description = "Server-Sent Events: invoice_paid, invoice_payment_failed, \
+            description = "Server-Sent Events: invoice_paid, invoice_expired, invoice_payment_failed, \
                            payment_succeeded and payment_failed, each with a Changed as its data, \
                            and lagged, with a Lagged, before the stream ends",
             content_type = "text/event-stream",
@@ -243,6 +247,14 @@ mod tests {
             reason: FailedBack::Refused(Refusal::Other),
         });
         assert_eq!(data["failure"], serde_json::json!({"reason": "other"}));
+    }
+
+    #[test]
+    fn an_invoice_that_expired_names_the_invoice_by_path() {
+        let (name, data) = json(WalletEvent::InvoiceExpired { payment_hash: HASH });
+        assert_eq!(name, "invoice_expired");
+        assert_eq!(data["path"], format!("/invoices/{}", "07".repeat(32)));
+        assert!(data.get("failure").is_none());
     }
 
     #[test]

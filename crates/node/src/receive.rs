@@ -1,6 +1,7 @@
 //! Spec 00, Liquidity: a receive over the channel when it has room, and otherwise through
 //! LSPS2, refused before any invoice exists when the LSP's fee is over the user's limits.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use ldk_node::lightning_invoice::{
@@ -12,7 +13,7 @@ use ldk_node::{Node, NodeError};
 use tokio::task::JoinError;
 use wallet_core::amount::Msat;
 use wallet_core::fee_limit::{LiquidityFeeLimits, OpeningFeeCap};
-use wallet_core::invoice::Paid;
+use wallet_core::invoice::{Paid, deadline};
 
 use wallet_core::receive::{Route, route};
 
@@ -101,6 +102,23 @@ pub(crate) fn arrival(payments: &[PaymentDetails], payment_hash: PaymentHash) ->
     )
 }
 
+/// The payment hashes the node's store records a claim for, as [`arrival`] finds them.
+pub(crate) fn claimed(payments: &[PaymentDetails]) -> HashSet<PaymentHash> {
+    payments
+        .iter()
+        .filter_map(
+            |payment| match (&payment.kind, payment.direction, payment.status) {
+                (
+                    PaymentKind::Bolt11 { hash, .. },
+                    PaymentDirection::Inbound,
+                    PaymentStatus::Succeeded,
+                ) => Some(*hash),
+                _ => None,
+            },
+        )
+        .collect()
+}
+
 /// Every payment in the store, across its pages.
 pub(crate) fn payments(node: &Node) -> Result<Vec<PaymentDetails>, NodeError> {
     let mut payments = Vec::new();
@@ -152,6 +170,7 @@ impl Wallet {
         let route = route(amount, inbound);
         let cap = limits.opening_fee_cap(amount);
         let data_dir = self.data_dir.clone();
+        let deadlines = self.events.deadlines();
         self.blocking(move |node| {
             let invoice = match route {
                 Route::Channel => node
@@ -172,7 +191,8 @@ impl Wallet {
                         source => ReceiveError::Invoice { amount, source },
                     }),
             }?;
-            // In the same blocking call, so no dropped future leaves an invoice unrecorded.
+            // In the same blocking call, so no dropped future leaves an invoice unrecorded or
+            // unwatched.
             invoices::record(&data_dir, &invoice).map_err(|source| ReceiveError::Record {
                 payment_hash: invoice.payment_hash(),
                 path: invoices::path(&data_dir, invoice.payment_hash())
@@ -180,6 +200,10 @@ impl Wallet {
                     .to_string(),
                 source,
             })?;
+            if let Some(ends) = invoice.expires_at().and_then(deadline) {
+                // A loop that has ended raises no event, which its end says.
+                let _ = deadlines.send((invoice.payment_hash(), ends));
+            }
             Ok(invoice)
         })
         .await
@@ -249,6 +273,27 @@ mod tests {
             arrival(&[failed, paid], PaymentHash([1; 32])),
             Some(Arrival::Claimed(_))
         ));
+    }
+
+    #[test]
+    fn a_hash_is_claimed_exactly_when_its_arrival_is_found() {
+        let mut outbound = inbound([4; 32], PaymentStatus::Succeeded, None);
+        outbound.direction = PaymentDirection::Outbound;
+        let payments = [
+            inbound([1; 32], PaymentStatus::Succeeded, Some(1)),
+            inbound([2; 32], PaymentStatus::Pending, None),
+            inbound([3; 32], PaymentStatus::Failed, None),
+            outbound,
+        ];
+        let claimed = claimed(&payments);
+        for hash in [[1; 32], [2; 32], [3; 32], [4; 32], [5; 32]] {
+            let hash = PaymentHash(hash);
+            assert_eq!(
+                claimed.contains(&hash),
+                arrival(&payments, hash).is_some(),
+                "{hash}"
+            );
+        }
     }
 
     #[test]

@@ -193,7 +193,11 @@ that can dial a Unix socket.
   withheld more than it quoted is that event with the fee withheld and the
   fee quoted, the counterparty check of spec 00.
 - When an open invoice expires, the wallet raises an event for it, from
-  its own clock; LDK raises none.
+  its own clock; LDK raises none. It sleeps to the next deadline, at most
+  60 s at a time, reading its wall clock on each wake: a monotonic timer
+  does not run while the machine is suspended, so an event is late by at
+  most that after a suspend. An invoice that expired while the daemon was
+  down raises no event; a read of it says it expired.
 - The wallet records each invoice it makes, with the reason its latest
   payment was failed back, which a read shows only while the invoice is
   open; a payment received drops it. A failure for a payment hash the

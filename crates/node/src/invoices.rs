@@ -6,7 +6,7 @@ use std::io::{self, ErrorKind, Write};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::time::{SystemTime, SystemTimeError, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, SystemTimeError, UNIX_EPOCH};
 
 use ldk_node::lightning_invoice::{
     Bolt11Invoice, Bolt11InvoiceDescriptionRef, ParseOrSemanticError,
@@ -14,9 +14,10 @@ use ldk_node::lightning_invoice::{
 use ldk_node::lightning_types::payment::PaymentHash;
 use ldk_node::{Node, NodeError};
 use tokio::task::JoinError;
-use wallet_core::invoice::{InvoiceState, state};
+use wallet_core::hex::bytes32;
+use wallet_core::invoice::{InvoiceState, deadline, state};
 
-use crate::receive::{Arrival, arrival, payments};
+use crate::receive::{Arrival, arrival, claimed, payments};
 use crate::wait::{FailedBack, NotFailedBack};
 use crate::{DataDir, Wallet};
 
@@ -269,6 +270,14 @@ fn rewrite(recorded: Option<FailedBack>, change: Change) -> Rewrite {
 /// An invoice's record could not be read or written, so a change to it is not recorded.
 #[derive(Debug, thiserror::Error)]
 pub enum RecordError {
+    #[error("listing the records in {path}")]
+    List {
+        path: String,
+        #[source]
+        source: io::Error,
+    },
+    #[error("reading the node's payments to tell which invoices are open")]
+    Payments(#[source] NodeError),
     #[error("reading the record {path}")]
     Read {
         path: String,
@@ -293,17 +302,9 @@ pub(crate) fn change(
     let path = path(data_dir, payment_hash);
     let (bolt11, recorded) = match recorded(&path, payment_hash) {
         Ok(Some(record)) => record,
-        // Not text, or not a file: as corrupt as a record that parses to nothing.
-        Err(InvoiceError::Read { source, .. })
-            if matches!(
-                source.kind(),
-                ErrorKind::InvalidData | ErrorKind::IsADirectory
-            ) =>
-        {
-            return Ok(());
-        }
+        // One that will fail the same way on every replay.
+        Err(error) if not_a_record(&error) => return Ok(()),
         Err(InvoiceError::Read { path, source }) => return Err(RecordError::Read { path, source }),
-        // None made, or one that will fail the same way on every replay.
         Ok(None) | Err(_) => return Ok(()),
     };
     let failure = match rewrite(recorded, change) {
@@ -315,6 +316,118 @@ pub(crate) fn change(
         path: path.display().to_string(),
         source,
     })
+}
+
+/// Whether `error`, reading a record's file, says it is not text or not a file.
+fn not_text(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::InvalidData | ErrorKind::IsADirectory
+    )
+}
+
+/// Whether `error`, from reading a record, says only that the record is not one, which every
+/// later read finds the same.
+fn not_a_record(error: &InvoiceError) -> bool {
+    match error {
+        InvoiceError::Read { source, .. } => not_text(source),
+        InvoiceError::Corrupt { .. }
+        | InvoiceError::CorruptFailure { .. }
+        | InvoiceError::Mismatched { .. } => true,
+        InvoiceError::Clock { .. }
+        | InvoiceError::Payments { .. }
+        | InvoiceError::Shutdown { .. }
+        | InvoiceError::Unrecorded { .. } => false,
+    }
+}
+
+/// When the wallet's open invoices each end if unpaid, since the Unix epoch, at `now`;
+/// blocking. A record that is not one, or a file that is not a record, is passed over, for a
+/// read of it to report.
+pub(crate) fn open_deadlines(
+    node: &Node,
+    data_dir: &DataDir,
+    now: Duration,
+) -> Result<Vec<(PaymentHash, Duration)>, RecordError> {
+    let dir = data_dir.file(DIR);
+    let listed = |source| RecordError::List {
+        path: dir.display().to_string(),
+        source,
+    };
+    let entries = match fs::read_dir(&dir) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        entries => entries.map_err(listed)?,
+    };
+    let names = entries
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<io::Result<Vec<_>>>()
+        .map_err(listed)?;
+    let mut bolt11s = Vec::new();
+    for hash in names
+        .iter()
+        .filter_map(|name| name.to_str().and_then(bytes32).map(PaymentHash))
+    {
+        match recorded(&path(data_dir, hash), hash) {
+            Ok(Some((bolt11, _))) => bolt11s.push(bolt11),
+            Err(InvoiceError::Read { path, source }) if !not_text(&source) => {
+                return Err(RecordError::Read { path, source });
+            }
+            // Gone since listed, or not a record, for a read of it to report.
+            Ok(None) | Err(_) => {}
+        }
+    }
+    // The cheap test first, as most records ended long ago.
+    let unended: Vec<(Bolt11Invoice, Duration)> = bolt11s
+        .into_iter()
+        .filter_map(|bolt11| {
+            let ends = bolt11.expires_at().and_then(deadline)?;
+            (now <= ends).then_some((bolt11, ends))
+        })
+        .collect();
+    if unended.is_empty() {
+        return Ok(Vec::new());
+    }
+    let claimed = claimed(&payments(node).map_err(RecordError::Payments)?);
+    Ok(unended
+        .into_iter()
+        .filter(|(bolt11, _)| !claimed.contains(&bolt11.payment_hash()))
+        .map(|(bolt11, ends)| (bolt11.payment_hash(), ends))
+        .collect())
+}
+
+/// What a check of an invoice past its deadline found.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Expiry {
+    /// Paid, or not an invoice the wallet can read: no end to raise, and nothing to watch.
+    Ended,
+    Expired,
+    /// Still open by the clock, which may have stepped back: watch it until this deadline.
+    Open(Duration),
+}
+
+/// Whether the invoice for `payment_hash`, its deadline passed, ended unpaid; blocking.
+pub(crate) fn expired(
+    node: &Node,
+    data_dir: &DataDir,
+    payment_hash: PaymentHash,
+) -> Result<Expiry, RecordError> {
+    match read(node, data_dir, payment_hash) {
+        Ok(Some(invoice)) => Ok(match invoice.state() {
+            InvoiceState::Expired => Expiry::Expired,
+            InvoiceState::Open => invoice
+                .bolt11()
+                .expires_at()
+                .and_then(deadline)
+                .map_or(Expiry::Ended, Expiry::Open),
+            InvoiceState::Paid(_) => Expiry::Ended,
+        }),
+        Err(InvoiceError::Payments { source, .. }) => Err(RecordError::Payments(source)),
+        Err(InvoiceError::Read { path, source }) if !not_text(&source) => {
+            Err(RecordError::Read { path, source })
+        }
+        // Gone, not a record, or claimed with no amount: no end of its own to raise.
+        Ok(None) | Err(_) => Ok(Expiry::Ended),
+    }
 }
 
 impl Wallet {

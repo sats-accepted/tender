@@ -7,16 +7,18 @@
 use std::fmt;
 use std::str::FromStr;
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, SystemTime, SystemTimeError, UNIX_EPOCH};
 
 use ldk_node::lightning_types::payment::PaymentHash;
 use ldk_node::{Event, Node, NodeError, PaymentReceiveFailureReason};
 use tokio::runtime::Handle;
 use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::{JoinError, JoinHandle};
 use wallet_core::amount::{Msat, NotMsat};
+use wallet_core::invoice::Deadlines;
 
-use crate::invoices::{self, Change, RecordError};
+use crate::invoices::{self, Change, Expiry, RecordError};
 use crate::pay::Reason;
 use crate::{DataDir, Wallet};
 
@@ -176,8 +178,26 @@ pub struct EventsEnded {
 /// replays on the next start.
 #[derive(Debug, thiserror::Error)]
 pub enum Unhandled {
+    #[error("reading the clock to tell which invoices have expired: it is before the Unix epoch")]
+    Clock(#[source] SystemTimeError),
     #[error("marking an event of the node's handled")]
     EventHandled(#[source] NodeError),
+    #[error("telling whether invoice {payment_hash} expired")]
+    Expiry {
+        payment_hash: PaymentHash,
+        #[source]
+        source: RecordError,
+    },
+    #[error("telling whether invoice {payment_hash} expired: its task did not finish")]
+    ExpiryUnfinished {
+        payment_hash: PaymentHash,
+        #[source]
+        source: JoinError,
+    },
+    #[error("finding the open invoices to watch for their expiry")]
+    Open(#[source] RecordError),
+    #[error("finding the open invoices to watch for their expiry: its task did not finish")]
+    OpenUnfinished(#[source] JoinError),
     #[error("recording what changed for invoice {payment_hash}")]
     Record {
         payment_hash: PaymentHash,
@@ -200,6 +220,8 @@ pub enum WalletEvent {
         payment_hash: PaymentHash,
         reason: FailedBack,
     },
+    /// An invoice the wallet made reached its end unpaid, by the wallet's clock.
+    InvoiceExpired { payment_hash: PaymentHash },
     /// A send the wallet made failed.
     PaymentFailed {
         payment_hash: PaymentHash,
@@ -267,6 +289,8 @@ impl Subscription {
 pub(crate) struct Events {
     task: Option<JoinHandle<()>>,
     stop: watch::Sender<bool>,
+    /// Tells the loop of each new invoice's deadline.
+    deadlines: mpsc::UnboundedSender<(PaymentHash, Duration)>,
     /// Why the loop ended, if it did not end because it was told to.
     unhandled: Arc<OnceLock<Arc<Unhandled>>>,
     /// Never read: it makes subscribers, and holds no sender, so they see the loop end.
@@ -279,16 +303,19 @@ impl Events {
         // The loop holds the only sender, so however it ends, every subscriber sees it.
         let (sender, template) = broadcast::channel(BACKLOG);
         let (stop, stopping) = watch::channel(false);
+        let (deadlines, new_deadlines) = mpsc::unbounded_channel();
         let task = runtime.spawn(run(
             node,
             data_dir,
             sender,
             Arc::clone(&unhandled),
             stopping,
+            new_deadlines,
         ));
         Self {
             task: Some(task),
             stop,
+            deadlines,
             unhandled,
             template,
         }
@@ -307,6 +334,11 @@ impl Events {
     pub(crate) fn subscribe(&self) -> Subscription {
         Subscription(self.template.resubscribe())
     }
+
+    /// What tells the loop of a new invoice's deadline, to raise its expiry.
+    pub(crate) fn deadlines(&self) -> mpsc::UnboundedSender<(PaymentHash, Duration)> {
+        self.deadlines.clone()
+    }
 }
 
 /// Writes what `event` changes in the wallet's own records, on the blocking pool.
@@ -318,7 +350,10 @@ async fn record(data_dir: &DataDir, event: WalletEvent) -> Result<(), Unhandled>
             reason,
         } => (payment_hash, Change::FailedBack(reason)),
         WalletEvent::PaymentReceived { payment_hash } => (payment_hash, Change::Received),
-        WalletEvent::PaymentFailed { .. } | WalletEvent::PaymentSucceeded { .. } => return Ok(()),
+        // Its end is recorded as it is found.
+        WalletEvent::InvoiceExpired { .. }
+        | WalletEvent::PaymentFailed { .. }
+        | WalletEvent::PaymentSucceeded { .. } => return Ok(()),
     };
     // A panic is kept as the loop's end, not resumed, so the end says why.
     Handle::current()
@@ -334,36 +369,103 @@ async fn record(data_dir: &DataDir, event: WalletEvent) -> Result<(), Unhandled>
         })
 }
 
+/// The time now, since the Unix epoch.
+fn now() -> Result<Duration, Unhandled> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(Unhandled::Clock)
+}
+
+/// Raises the end of each invoice in `deadlines` whose deadline has passed and that ended
+/// unpaid.
+async fn expire(
+    node: &Arc<Node>,
+    data_dir: &DataDir,
+    deadlines: &mut Deadlines<PaymentHash>,
+    sender: &broadcast::Sender<WalletEvent>,
+) -> Result<(), Unhandled> {
+    for payment_hash in deadlines.due(now()?) {
+        let (node, data_dir) = (Arc::clone(node), data_dir.clone());
+        let expired = Handle::current()
+            .spawn_blocking(move || invoices::expired(&node, &data_dir, payment_hash))
+            .await
+            .map_err(|source| Unhandled::ExpiryUnfinished {
+                payment_hash,
+                source,
+            })?
+            .map_err(|source| Unhandled::Expiry {
+                payment_hash,
+                source,
+            })?;
+        match expired {
+            Expiry::Ended => {}
+            Expiry::Expired => {
+                let _ = sender.send(WalletEvent::InvoiceExpired { payment_hash });
+            }
+            Expiry::Open(deadline) => deadlines.add(payment_hash, deadline),
+        }
+    }
+    Ok(())
+}
+
+/// The loop's work from start to stop; it ends, with why, only on a failure.
+async fn handle(
+    node: &Arc<Node>,
+    data_dir: &DataDir,
+    sender: &broadcast::Sender<WalletEvent>,
+    stop: &mut watch::Receiver<bool>,
+    new_deadlines: &mut mpsc::UnboundedReceiver<(PaymentHash, Duration)>,
+) -> Result<(), Unhandled> {
+    let mut deadlines = Deadlines::default();
+    let (loading, dir, at) = (Arc::clone(node), data_dir.clone(), now()?);
+    Handle::current()
+        .spawn_blocking(move || invoices::open_deadlines(&loading, &dir, at))
+        .await
+        .map_err(Unhandled::OpenUnfinished)?
+        .map_err(Unhandled::Open)?
+        .into_iter()
+        .for_each(|(payment_hash, deadline)| deadlines.add(payment_hash, deadline));
+    loop {
+        // First on every pass, so a run of ready events cannot hold an expiry back.
+        expire(node, data_dir, &mut deadlines, sender).await?;
+        let wait = deadlines.wait(now()?);
+        // Told to stop only between events, so no record is half done when the node stops.
+        let event = tokio::select! {
+            biased;
+            _ = stop.changed() => return Ok(()),
+            Some((payment_hash, deadline)) = new_deadlines.recv() => {
+                deadlines.add(payment_hash, deadline);
+                continue;
+            }
+            () = tokio::time::sleep(wait.unwrap_or_default()), if wait.is_some() => continue,
+            event = node.next_event_async() => event,
+        };
+        if let Some(event) = translate(&event) {
+            if let WalletEvent::PaymentReceived { payment_hash } = event {
+                deadlines.remove(payment_hash);
+            }
+            // Recorded first, so a subscriber reading on the event finds it.
+            record(data_dir, event).await?;
+            // None subscribed is no failure: what changed is in the store.
+            let _ = sender.send(event);
+        }
+        // An event not yet marked handled replays on the next start, which subscribers
+        // reading the store take in their stride.
+        node.event_handled().map_err(Unhandled::EventHandled)?;
+    }
+}
+
 async fn run(
     node: Arc<Node>,
     data_dir: DataDir,
     sender: broadcast::Sender<WalletEvent>,
     unhandled: Arc<OnceLock<Arc<Unhandled>>>,
     mut stop: watch::Receiver<bool>,
+    mut new_deadlines: mpsc::UnboundedReceiver<(PaymentHash, Duration)>,
 ) {
-    loop {
-        // Told to stop only between events, so no record is half done when the node stops.
-        let event = tokio::select! {
-            biased;
-            _ = stop.changed() => return,
-            event = node.next_event_async() => event,
-        };
-        if let Some(event) = translate(&event) {
-            // Recorded first, so a subscriber reading on the event finds it.
-            if let Err(error) = record(&data_dir, event).await {
-                // Set before the sender drops, so every subscriber that sees the end finds why.
-                let _ = unhandled.set(Arc::new(error));
-                return;
-            }
-            // None subscribed is no failure: what changed is in the store.
-            let _ = sender.send(event);
-        }
-        // An event not yet marked handled replays on the next start, which subscribers
-        // reading the store take in their stride.
-        if let Err(error) = node.event_handled() {
-            let _ = unhandled.set(Arc::new(Unhandled::EventHandled(error)));
-            return;
-        }
+    if let Err(error) = handle(&node, &data_dir, &sender, &mut stop, &mut new_deadlines).await {
+        // Set before the sender drops, so every subscriber that sees the end finds why.
+        let _ = unhandled.set(Arc::new(error));
     }
 }
 

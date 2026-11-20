@@ -7,3 +7,6 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+wallet-workspace-hack = { version = "0.0.1", path = "../workspace-hack" }

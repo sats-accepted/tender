@@ -17,3 +17,4 @@ rusqlite = { version = "0.41", features = ["bundled"] }
 thiserror = "2"
 tokio = { version = "1", default-features = false, features = ["rt", "sync", "time"] }
 wallet-core = { path = "../core" }
+wallet-workspace-hack = { version = "0.0.1", path = "../workspace-hack" }

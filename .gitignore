@@ -12,5 +12,6 @@ commit-message.txt
 *-report.md
 
 !.cargo/
+!.config/
 !.envrc
 !.git*

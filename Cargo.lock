@@ -1664,11 +1664,15 @@ dependencies = [
  "tokio",
  "wallet-core",
  "wallet-regtest",
+ "wallet-workspace-hack",
 ]
 
 [[package]]
 name = "wallet-core"
 version = "0.0.1"
+dependencies = [
+ "wallet-workspace-hack",
+]
 
 [[package]]
 name = "wallet-daemon"
@@ -1688,6 +1692,7 @@ dependencies = [
  "utoipa-axum",
  "wallet-core",
  "wallet-node",
+ "wallet-workspace-hack",
 ]
 
 [[package]]
@@ -1699,6 +1704,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "wallet-core",
+ "wallet-workspace-hack",
 ]
 
 [[package]]
@@ -1707,6 +1713,25 @@ version = "0.0.1"
 dependencies = [
  "serde_json",
  "thiserror",
+ "wallet-workspace-hack",
+]
+
+[[package]]
+name = "wallet-workspace-hack"
+version = "0.0.1"
+dependencies = [
+ "bitflags",
+ "hyper",
+ "hyper-util",
+ "memchr",
+ "proc-macro2",
+ "quote",
+ "serde",
+ "serde_core",
+ "serde_json",
+ "smallvec",
+ "syn 3.0.10",
+ "tokio",
 ]
 
 [[package]]

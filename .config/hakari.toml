@@ -1,0 +1,12 @@
+# `cargo hakari` settings: https://docs.rs/cargo-hakari/latest/cargo_hakari/config
+hakari-package = "wallet-workspace-hack"
+dep-format-version = "4"
+# Identical to the workspace's resolver 3, as hakari sees it.
+resolver = "2"
+# The systems the flake builds for (flake-utils' default systems).
+platforms = [
+    "aarch64-apple-darwin",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-apple-darwin",
+    "x86_64-unknown-linux-gnu",
+]

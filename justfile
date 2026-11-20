@@ -43,6 +43,11 @@ test-one name:
 fix:
     cargo clippy --workspace --all-targets --fix --allow-dirty --allow-staged
 
+# Regenerate the workspace-hack after a dependency or feature change
+hakari:
+    cargo hakari generate
+    cargo hakari manage-deps -y
+
 # Build the regtest network's images and load those Docker lacks; a tag is its configuration's hash
 images:
     #!/usr/bin/env bash

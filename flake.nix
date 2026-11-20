@@ -76,6 +76,8 @@
             rust-analyzer
             # Supply chain: advisories, sources, bans, licenses
             cargo-deny
+            # One feature set per dependency, whichever crates a build selects
+            cargo-hakari
             # Nix tooling
             nixfmt
             statix

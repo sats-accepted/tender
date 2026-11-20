@@ -83,6 +83,8 @@ pub struct Payment {
     pub state: PaymentState,
     #[serde(default, deserialize_with = "maybe_msat")]
     pub fee_msat: Option<Msat>,
+    #[serde(default)]
+    pub failure: Option<Failure>,
 }
 
 /// Why a payment failed: the daemon's reason code, with what the LSP withheld and quoted where
@@ -109,12 +111,9 @@ impl fmt::Display for Failure {
     }
 }
 
-/// Why, as the CLI prints it, where the event naming it may have been missed.
+/// Why, as the CLI prints it, where the wallet may have recorded no reason.
 pub fn because(failure: Option<&Failure>) -> String {
-    failure.map_or_else(
-        || "its reason went by while the CLI was not following".to_string(),
-        ToString::to_string,
-    )
+    failure.map_or_else(|| "no reason was recorded".to_string(), ToString::to_string)
 }
 
 /// An event's data: the resource it is about, by path, and why where a payment failed.

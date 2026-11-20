@@ -108,7 +108,7 @@ that can dial a Unix socket.
   | `/invoices` | `POST` | Makes an invoice from `amount_msat`, `description`, `expiry_secs` and the liquidity-fee limits |
   | `/invoices/{payment_hash}` | `GET` | An invoice: `payment_hash`, `bolt11`, `amount_msat`, `description`, `expires_at` and `state`, one of `open`, `paid` or `expired`; once paid, `received_msat` and `withheld_msat`; while open, `failure`, why its latest payment was failed back, as an event gives it |
   | `/payments` | `POST` | Sends to `bolt11` within the routing-fee limit, and `amount_msat` for an invoice that names no amount |
-  | `/payments/{payment_hash}` | `GET` | The send to an invoice, every attempt at it one resource: `payment_hash`, `amount_msat` and `state`, one of `pending`, `succeeded` or `failed`; once succeeded, `fee_msat`, null where LDK does not know it; once failed, why the latest attempt did |
+  | `/payments/{payment_hash}` | `GET` | The send to an invoice, every attempt at it one resource: `payment_hash`, `amount_msat` and `state`, one of `pending`, `succeeded` or `failed`; once succeeded, `fee_msat`, null where LDK does not know it; once failed, `failure`, why the latest attempt did, where the wallet recorded it |
   | `/events` | `GET` | The event stream |
   | `/openapi.json` | `GET` | An OpenAPI document of the API, generated from the routes it serves |
 
@@ -205,7 +205,12 @@ that can dial a Unix socket.
   at most, so a payer cannot grow what the wallet keeps.
 - A send is pending until it succeeds or fails, and pending again when a
   failed send is tried again. The wallet records why its latest attempt
-  failed, as LDK gave it. A send refused before it starts is the
+  failed, as LDK gave it, as it handles the failure's event, which LDK Node
+  queues after its store marks the send failed: a read between the two
+  finds the send failed with no reason, which the event names. A retry
+  removes the record before it begins, so a retry made before that event is
+  handled can find the earlier attempt's reason, and one the node refuses
+  as it stops loses it. A send refused before it starts is the
   request's error and leaves no record of the wallet's.
 - CLI `receive` prints the invoice, then follows the stream until the
   invoice is paid or expires, printing each failed payment. CLI `pay`
@@ -269,7 +274,9 @@ the seed or other key material.
 | A balance is read just after the daemon starts | Until both wallets' first background syncs end, the balance is the chain view the node last persisted and `synced_at` is from the run before, or null on a node's first start; the CLI warns if it is older than the age the user sets, or null | Unaffected |
 | The wallet's records are lost, the node's store kept | No invoice the wallet made can be read, open or ended, and why payments failed is gone. A payment to an open invoice is still claimed, since claiming needs no record of the wallet's (Evidence) | The wallet's, once claimed; the payer's until then |
 | An invoice's record holds something that is not one | Reading that invoice answers a `500` naming the record. The wallet records nothing to it, so a failed payment's reason is not kept, and its events still go out | Unaffected; a payment to it is still claimed |
-| An invoice's record cannot be read from disk or written | The wallet's events stop: the event being recorded is left unhandled and replays on the next start, and `/events` answers `503` naming the record | Unaffected; a payment is still claimed, and recorded when its event replays |
+| A record of an invoice's or a send's cannot be read from disk or written | The wallet's events stop: the event being recorded is left unhandled and replays on the next start, and `/events` answers `503` naming the record | Unaffected; a payment is still claimed, and recorded when its event replays |
+| A send's record holds something that is not a reason, or cannot be read | Reading that send answers a `500` naming the record | Unaffected; the send is the node's |
+| A send's record cannot be removed before a retry | The retry answers a `500` naming the record, and is not sent | Unaffected; nothing moved |
 | The daemon is killed, or quit with a second signal while it starts or stops | The next start resumes from what LDK Node last persisted. LDK Node writes the channel manager before the channel monitors it changed, so a kill does not leave the manager behind them (Evidence) | Unaffected |
 | A second daemon starts on the same data dir | It refuses to start, naming the data dir's lock file | Unaffected; nothing moved |
 | Two daemons of different data dirs, given one socket path, start together | One of them can replace the other's socket file; the CLI reaches only the daemon that bound last. When the other stops, it removes that socket file, and neither is reachable | Unaffected; each daemon has its own data dir |

@@ -43,6 +43,7 @@ pub enum ProblemType {
     OwnInvoice,
     PaymentExists,
     PaymentsUnreadable,
+    RecordFailed,
     SendRefused,
     Stopping,
     ZeroAmount,
@@ -71,7 +72,8 @@ impl ProblemType {
             | Self::InvoiceFailed
             | Self::InvoiceUnreadable
             | Self::InvoiceUnrecorded
-            | Self::PaymentsUnreadable => StatusCode::INTERNAL_SERVER_ERROR,
+            | Self::PaymentsUnreadable
+            | Self::RecordFailed => StatusCode::INTERNAL_SERVER_ERROR,
             Self::InvoiceUnparseable | Self::MalformedBody => StatusCode::BAD_REQUEST,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             Self::NoChannel | Self::PaymentExists => StatusCode::CONFLICT,
@@ -105,6 +107,7 @@ impl ProblemType {
             Self::OwnInvoice => "own-invoice",
             Self::PaymentExists => "payment-exists",
             Self::PaymentsUnreadable => "payments-unreadable",
+            Self::RecordFailed => "record-failed",
             Self::SendRefused => "send-refused",
             Self::Stopping => "stopping",
             Self::ZeroAmount => "zero-amount",
@@ -137,6 +140,7 @@ impl ProblemType {
             Self::OwnInvoice => "The invoice is the wallet's own",
             Self::PaymentExists => "A send to this invoice is pending or succeeded",
             Self::PaymentsUnreadable => "The node's payments cannot be read",
+            Self::RecordFailed => "A record of the wallet's cannot be read or written",
             Self::SendRefused => "The node refused the send",
             Self::Stopping => "The wallet is stopping",
             Self::ZeroAmount => "The amount is zero",
@@ -191,6 +195,9 @@ impl ProblemType {
             Self::PaymentExists => "Read the send at the path in Location.",
             Self::PaymentsUnreadable => {
                 "The node's payment store could not be read; its causes say why."
+            }
+            Self::RecordFailed => {
+                "The wallet could not read or write its record of a send; its causes say which."
             }
             Self::SendRefused => {
                 "Its causes say why; a route within the fee limit may be missing, so raising the limit may help."
@@ -422,6 +429,9 @@ impl From<PayError> for Problem {
                 ..
             } => problem(ProblemType::PaymentExists).at(super::payments::path_of(*payment_hash)),
             PayError::Expired { .. } => problem(ProblemType::InvoiceExpired),
+            PayError::Failure { .. }
+            | PayError::FailureCorrupt { .. }
+            | PayError::Forget { .. } => problem(ProblemType::RecordFailed),
             PayError::NoChannel { .. } => problem(ProblemType::NoChannel),
             PayError::OwnInvoice { .. } => problem(ProblemType::OwnInvoice),
             PayError::Payment {

@@ -15,6 +15,7 @@ use wallet_node::{Attempt, Bolt11Invoice, Payment, PaymentHash, SendState};
 use super::Served;
 use super::amount::MsatString;
 use super::body::Body;
+use super::events::Failure;
 use super::invoices::payment_hash;
 use super::problem::{Field, Problem, ProblemDetails, ProblemType, RequestField};
 
@@ -74,16 +75,21 @@ pub struct PaymentResource {
     #[serde(skip_serializing_if = "Fee::is_not_yet")]
     #[schema(value_type = Option<String>)]
     fee_msat: Fee,
+    /// Once it failed, why its latest attempt did, where the wallet recorded it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failure: Option<Failure>,
 }
 
 impl From<Payment> for PaymentResource {
     fn from(payment: Payment) -> Self {
-        let (state, fee_msat) = match payment.state {
-            SendState::Failed => (Status::Failed, Fee::NotYet),
-            SendState::Pending => (Status::Pending, Fee::NotYet),
-            SendState::Succeeded { fee: None } => (Status::Succeeded, Fee::Unknown),
+        let (state, fee_msat, failure) = match payment.state {
+            SendState::Failed { reason } => {
+                (Status::Failed, Fee::NotYet, reason.map(Failure::from))
+            }
+            SendState::Pending => (Status::Pending, Fee::NotYet, None),
+            SendState::Succeeded { fee: None } => (Status::Succeeded, Fee::Unknown, None),
             SendState::Succeeded { fee: Some(fee) } => {
-                (Status::Succeeded, Fee::Known(MsatString(fee)))
+                (Status::Succeeded, Fee::Known(MsatString(fee)), None)
             }
         };
         Self {
@@ -91,6 +97,7 @@ impl From<Payment> for PaymentResource {
             amount_msat: payment.amount.map(MsatString),
             state,
             fee_msat,
+            failure,
         }
     }
 }
@@ -199,12 +206,34 @@ mod tests {
         let pending = read(SendState::Pending);
         assert_eq!(pending["state"], "pending");
         assert!(pending.get("fee_msat").is_none());
-        assert!(read(SendState::Failed).get("fee_msat").is_none());
+        assert!(
+            read(SendState::Failed { reason: None })
+                .get("fee_msat")
+                .is_none()
+        );
         let paid = read(SendState::Succeeded {
             fee: Some(Msat(1_000)),
         });
         assert_eq!(paid["state"], "succeeded");
         assert_eq!(paid["fee_msat"], "1000");
+    }
+
+    #[test]
+    fn a_failed_send_says_why_where_the_wallet_recorded_it() {
+        let reason = wallet_node::Reason::from_str("route_not_found").unwrap();
+        let failed = read(SendState::Failed {
+            reason: Some(reason),
+        });
+        assert_eq!(
+            failed["failure"],
+            serde_json::json!({"reason": "route_not_found"})
+        );
+        assert!(
+            read(SendState::Failed { reason: None })
+                .get("failure")
+                .is_none()
+        );
+        assert!(read(SendState::Pending).get("failure").is_none());
     }
 
     #[test]

@@ -1,9 +1,8 @@
 //! Spec 01, Invoices and sends: the wallet's record of each invoice it makes, in the data dir,
 //! with why its latest payment was failed back, and what an invoice is now.
 
-use std::fs::{self, DirBuilder, File};
-use std::io::{self, ErrorKind, Write};
-use std::os::unix::fs::DirBuilderExt;
+use std::fs;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::{Duration, SystemTime, SystemTimeError, UNIX_EPOCH};
@@ -19,29 +18,10 @@ use wallet_core::invoice::{InvoiceState, deadline, state};
 
 use crate::receive::{Arrival, arrival, claimed, payments};
 use crate::wait::{FailedBack, NotFailedBack};
-use crate::{DataDir, Wallet};
+use crate::{DataDir, Wallet, records};
 
 /// The directory of the wallet's invoice records, in the data dir.
-const DIR: &str = "invoices";
-
-/// The extension of a record being written, renamed away once whole.
-const PARTIAL: &str = "partial";
-
-/// Removes what a crash left of records being written; blocking.
-pub(crate) fn sweep(data_dir: &DataDir) -> io::Result<()> {
-    let entries = match fs::read_dir(data_dir.file(DIR)) {
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-        entries => entries?,
-    };
-    entries
-        .map(|entry| entry.map(|entry| entry.path()))
-        .filter(|path| {
-            path.as_ref().map_or(true, |path| {
-                path.extension().is_some_and(|ext| ext == PARTIAL)
-            })
-        })
-        .try_for_each(|path| fs::remove_file(path?))
-}
+pub(crate) const DIR: &str = "invoices";
 
 #[derive(Debug, thiserror::Error)]
 pub enum InvoiceError {
@@ -147,22 +127,11 @@ fn write(
     invoice: &Bolt11Invoice,
     failure: Option<FailedBack>,
 ) -> io::Result<()> {
-    let path = path(data_dir, invoice.payment_hash());
-    let dir = data_dir.file(DIR);
-    if !dir.exists() {
-        DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
-        File::open(data_dir.as_ref())?.sync_all()?;
-    }
     let text = match failure {
         None => invoice.to_string(),
         Some(failure) => format!("{invoice}\n{failure}"),
     };
-    let partial = path.with_extension(PARTIAL);
-    let mut file = File::create(&partial)?;
-    file.write_all(text.as_bytes())?;
-    file.sync_all()?;
-    fs::rename(&partial, &path)?;
-    File::open(&dir)?.sync_all()
+    records::write(data_dir, DIR, &invoice.payment_hash().to_string(), &text)
 }
 
 /// The invoice recorded at `path`, which must be the one for `payment_hash`, and the failure
@@ -521,18 +490,6 @@ mod tests {
             recorded(&other, PaymentHash([9; 32])),
             Err(InvoiceError::Mismatched { .. })
         ));
-    }
-
-    #[test]
-    fn what_a_crash_left_of_a_record_is_swept() {
-        let dir = TempDataDir::new("partial-invoice");
-        let invoice = invoice();
-        record(&dir.0, &invoice).unwrap();
-        let partial = path(&dir.0, PaymentHash([9; 32])).with_extension(PARTIAL);
-        fs::write(&partial, "lnbcrt").unwrap();
-        sweep(&dir.0).unwrap();
-        assert!(!partial.exists());
-        assert!(path(&dir.0, invoice.payment_hash()).exists());
     }
 
     const OVERCHARGED: FailedBack = FailedBack::Overcharged {

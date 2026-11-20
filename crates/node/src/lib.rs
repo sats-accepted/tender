@@ -6,6 +6,7 @@ mod invoices;
 mod lock;
 mod pay;
 mod receive;
+mod records;
 mod settings;
 #[cfg(test)]
 mod temp_data_dir;
@@ -28,7 +29,7 @@ pub use ldk_node::lightning::ln::msgs::SocketAddress;
 pub use ldk_node::lightning_invoice::Bolt11Invoice;
 pub use ldk_node::lightning_types::payment::PaymentHash;
 use ldk_node::{BuildError, Builder, ChannelDetails, Node};
-pub use pay::{Attempt, PayError, Payment, Reason, SendState};
+pub use pay::{Attempt, NotReason, PayError, Payment, Reason, SendState};
 pub use receive::ReceiveError;
 pub use settings::{DataDir, ElectrumUrl, Lsp, Settings, SettingsError};
 use tokio::runtime::{Handle, RuntimeFlavor};
@@ -67,7 +68,7 @@ pub enum StartError {
         #[source]
         source: io::Error,
     },
-    #[error("clearing what a crash left of the invoice records in {data_dir}")]
+    #[error("clearing what a crash left of the wallet's records in {data_dir}")]
     Records {
         data_dir: DataDir,
         #[source]
@@ -156,9 +157,11 @@ pub(crate) enum Channels {
 /// until the process ends.
 fn started(settings: &Settings, runtime: Handle) -> Result<Node, StartError> {
     let lock = lock::locked(&settings.data_dir)?;
-    invoices::sweep(&settings.data_dir).map_err(|source| StartError::Records {
-        data_dir: settings.data_dir.clone(),
-        source,
+    records::sweep(&settings.data_dir, &[invoices::DIR, pay::DIR]).map_err(|source| {
+        StartError::Records {
+            data_dir: settings.data_dir.clone(),
+            source,
+        }
     })?;
     let build = |source| StartError::Build {
         settings: Box::new(settings.clone()),

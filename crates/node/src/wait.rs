@@ -1,8 +1,8 @@
 //! Spec 01, The API: one loop over the node's events, translated into the wallet's and sent to
 //! every subscriber. What a payment now is comes from the node's payment store, which LDK Node
 //! updates before it queues an event, so a subscriber that starts late still finds a payment
-//! settled; why a payment to an invoice of the wallet's was failed back, it records before it
-//! sends.
+//! settled; why a payment to an invoice of the wallet's was failed back, or why a send of its
+//! own failed, it records before it sends.
 
 use std::fmt;
 use std::str::FromStr;
@@ -20,7 +20,7 @@ use wallet_core::invoice::Deadlines;
 
 use crate::invoices::{self, Change, Expiry, RecordError};
 use crate::pay::Reason;
-use crate::{DataDir, Wallet};
+use crate::{DataDir, Wallet, pay};
 
 /// How many events a subscriber may fall behind before it is told it has.
 const BACKLOG: usize = 256;
@@ -198,13 +198,13 @@ pub enum Unhandled {
     Open(#[source] RecordError),
     #[error("finding the open invoices to watch for their expiry: its task did not finish")]
     OpenUnfinished(#[source] JoinError),
-    #[error("recording what changed for invoice {payment_hash}")]
+    #[error("recording what changed for payment {payment_hash}")]
     Record {
         payment_hash: PaymentHash,
         #[source]
         source: RecordError,
     },
-    #[error("recording what changed for invoice {payment_hash}: its task did not finish")]
+    #[error("recording what changed for payment {payment_hash}: its task did not finish")]
     RecordUnfinished {
         payment_hash: PaymentHash,
         #[source]
@@ -341,23 +341,43 @@ impl Events {
     }
 }
 
+/// A change an event makes to the wallet's own records.
+enum Write {
+    Invoice(Change),
+    SendFailed(Reason),
+}
+
 /// Writes what `event` changes in the wallet's own records, on the blocking pool.
 async fn record(data_dir: &DataDir, event: WalletEvent) -> Result<(), Unhandled> {
-    let data_dir = data_dir.clone();
-    let (payment_hash, change) = match event {
+    let (payment_hash, write) = match event {
         WalletEvent::FailedBack {
             payment_hash,
             reason,
-        } => (payment_hash, Change::FailedBack(reason)),
-        WalletEvent::PaymentReceived { payment_hash } => (payment_hash, Change::Received),
+        } => (payment_hash, Write::Invoice(Change::FailedBack(reason))),
+        WalletEvent::PaymentFailed {
+            payment_hash,
+            reason,
+        } => (payment_hash, Write::SendFailed(reason)),
+        WalletEvent::PaymentReceived { payment_hash } => {
+            (payment_hash, Write::Invoice(Change::Received))
+        }
         // Its end is recorded as it is found.
-        WalletEvent::InvoiceExpired { .. }
-        | WalletEvent::PaymentFailed { .. }
-        | WalletEvent::PaymentSucceeded { .. } => return Ok(()),
+        WalletEvent::InvoiceExpired { .. } | WalletEvent::PaymentSucceeded { .. } => {
+            return Ok(());
+        }
     };
+    let data_dir = data_dir.clone();
     // A panic is kept as the loop's end, not resumed, so the end says why.
     Handle::current()
-        .spawn_blocking(move || invoices::change(&data_dir, payment_hash, change))
+        .spawn_blocking(move || match write {
+            Write::Invoice(change) => invoices::change(&data_dir, payment_hash, change),
+            Write::SendFailed(reason) => {
+                pay::failed(&data_dir, payment_hash, reason).map_err(|source| RecordError::Write {
+                    path: pay::failure_path(&data_dir, payment_hash),
+                    source,
+                })
+            }
+        })
         .await
         .map_err(|source| Unhandled::RecordUnfinished {
             payment_hash,

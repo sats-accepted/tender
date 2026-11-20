@@ -212,8 +212,8 @@ fn seen(kind: &str, data: &str, path: &str, ends: &[Kind]) -> Result<Seen, CliEr
 }
 
 /// Follows the resource at `path` on `events` until a read of it, as `ended` judges it, finds
-/// it ended, then returns that read and the last ending event about it. Each event about it
-/// that ends nothing is passed to `aside`.
+/// it ended, then returns that read and the last ending event about it since the stream was
+/// last taken. Each event about it that ends nothing is passed to `aside`.
 async fn follow<T: DeserializeOwned>(
     client: &Client,
     mut events: Events,
@@ -343,10 +343,12 @@ async fn pay(client: &Client, request: Value) -> Result<Payment, Box<dyn Error>>
     )
     .await?;
     match payment.state {
-        PaymentState::Failed => {
-            let failure = last.and_then(|changed| changed.failure);
-            Err(CliError::PaymentFailed { path, failure }.into())
+        // The read can come before the wallet has recorded what the event already said.
+        PaymentState::Failed => Err(CliError::PaymentFailed {
+            path,
+            failure: payment.failure.or(last.and_then(|changed| changed.failure)),
         }
+        .into()),
         PaymentState::Pending | PaymentState::Succeeded => Ok(payment),
     }
 }

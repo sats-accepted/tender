@@ -61,7 +61,7 @@
           doCheck = false;
         };
         workspace = import ./nix/workspace.nix {
-          inherit (pkgs) lib runCommand;
+          inherit (pkgs) lib runCommand cargo-hakari;
           inherit craneLib;
         };
       in

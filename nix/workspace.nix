@@ -4,6 +4,7 @@
   lib,
   runCommand,
   craneLib,
+  cargo-hakari,
 }:
 let
   root = ../.;
@@ -211,6 +212,32 @@ in
     # The binaries as they ship, in release.
     // packages
     // {
+      # Advisories need the network; `just audit` checks them.
+      deny = craneLib.cargoDeny (
+        common
+        // {
+          pname = "wallet";
+          src = srcFor [ (root + "/deny.toml") ] [ ];
+        }
+      );
+
+      # The workspace-hack is current, and every member depends on it.
+      hakari = craneLib.mkCargoDerivation (
+        common
+        // {
+          pname = "wallet-hakari";
+          src = srcFor [ (root + "/.config/hakari.toml") ] [ ];
+          cargoArtifacts = null;
+          doInstallCargoArtifacts = false;
+          buildPhaseCargoCommand = ''
+            cargo hakari generate --diff
+            cargo hakari manage-deps --dry-run
+            cargo hakari verify
+          '';
+          nativeBuildInputs = [ cargo-hakari ];
+        }
+      );
+
       fmt = craneLib.cargoFmt (
         common
         // {

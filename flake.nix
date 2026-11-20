@@ -73,7 +73,30 @@
             regtest-images = import ./nix/regtest-images.nix { inherit pkgs ldkServer; };
           };
 
-        inherit (workspace) checks;
+        checks = workspace.checks // {
+          # The flake's Nix code: formatting and lints.
+          nix =
+            pkgs.runCommand "wallet-nix-lint"
+              {
+                nativeBuildInputs = with pkgs; [
+                  deadnix
+                  nixfmt
+                  statix
+                ];
+                src = pkgs.lib.fileset.toSource {
+                  root = ./.;
+                  fileset = pkgs.lib.fileset.fileFilter (f: f.hasExt "nix") ./.;
+                };
+              }
+              ''
+                cd $src
+                mapfile -t files < <(find . -name '*.nix' | sort)
+                nixfmt --check "''${files[@]}"
+                for f in "''${files[@]}"; do statix check "$f"; done
+                deadnix --fail "''${files[@]}"
+                touch $out
+              '';
+        };
 
         devShells.default = pkgs.mkShell {
           packages = [
@@ -86,10 +109,8 @@
             cargo-deny
             # One feature set per dependency, whichever crates a build selects
             cargo-hakari
-            # Nix tooling
+            # Nix formatting; `nix flake check` lints too
             nixfmt
-            statix
-            deadnix
           ]);
 
           shellHook = ''

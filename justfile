@@ -4,28 +4,17 @@ default:
 # Run all checks: the commit gate, also run by the pre-commit hook
 check:
     nix flake check
-    @just check-nix
-    @just rust-check
     @just audit
 
-# Fast inner loop on the working tree: the Rust part of `just check`, without the audit
+# Fast inner loop on the working tree, untracked files included: rustfmt, clippy and the tests
 rust-check:
     cargo fmt --check
     @just lint
     @just test
 
-# Supply-chain audit: advisories, yanked crates, sources, licenses (policy in deny.toml)
+# Advisories and yanked crates, which need the network; `nix flake check` covers the rest of deny.toml
 audit:
-    cargo deny check
-
-# Check Nix code formatting and lint
-check-nix:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    mapfile -t files < <(just nix-files)
-    nixfmt --check "${files[@]}"
-    for f in "${files[@]}"; do statix check "$f"; done
-    deadnix --fail "${files[@]}"
+    cargo deny check advisories
 
 # Lint with clippy, both real and test builds
 lint:

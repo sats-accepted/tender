@@ -1,4 +1,4 @@
-# Supply-chain policy for `cargo deny check`, run by `just audit`.
+# Supply-chain policy for `cargo deny`: advisories in `just audit`, the rest in `nix flake check`.
 
 # The host the wallet ships on; the lock's cross-platform union is noise.
 [graph]

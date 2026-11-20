@@ -73,6 +73,8 @@
             regtest-images = import ./nix/regtest-images.nix { inherit pkgs ldkServer; };
           };
 
+        inherit (workspace) checks;
+
         devShells.default = pkgs.mkShell {
           packages = [
             toolchain

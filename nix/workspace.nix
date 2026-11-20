@@ -19,15 +19,12 @@ let
       m: toString (root + "/${m}") == path
     ) (throw "${path} is not a workspace member") members;
 
-  # The members a member names by path in its dependency tables, target-specific ones included.
-  pathDeps =
-    dir:
+  # The members a member names by path in the given dependency tables, target-specific ones
+  # included.
+  pathDepsIn =
+    kinds: dir:
     let
       m = manifest dir;
-      kinds = [
-        "build-dependencies"
-        "dependencies"
-      ];
       tables = lib.concatMap (t: map (k: t.${k} or { }) kinds) (
         [ m ] ++ lib.attrValues (m.target or { })
       );
@@ -40,6 +37,13 @@ let
         )
       ) tables
     );
+  pathDeps = pathDepsIn [
+    "build-dependencies"
+    "dependencies"
+  ];
+  devDeps = pathDepsIn [ "dev-dependencies" ];
+  # What a member's tests and lints build on: its dependencies and its dev-dependencies.
+  allDeps = dir: lib.unique (pathDeps dir ++ devDeps dir);
 
   closure = dirs: lib.unique (dirs ++ lib.concatMap (d: closure (pathDeps d)) dirs);
   # Drops the members another one in the list already brings in.
@@ -60,12 +64,13 @@ let
   # manifests, so the derivation sees no edit outside the closure.
   stubs = craneLib.mkDummySrc { inherit src; };
   srcFor =
-    dirs:
+    extra: dirs:
     let
       real = lib.fileset.toSource {
         inherit root;
         fileset = lib.fileset.unions (
           cargoFiles
+          ++ extra
           ++ map (m: root + "/${m}/Cargo.toml") members
           ++ map (d: craneLib.fileset.commonCargoSources (root + "/${d}")) dirs
         );
@@ -84,56 +89,134 @@ let
     cargoVendorDir = craneLib.vendorCargoDeps { inherit src; };
   };
 
-  workspaceDeps = craneLib.buildDepsOnly (
-    common
-    // {
-      inherit src;
-      pname = "wallet";
-    }
-  );
-
-  artifactsFor =
-    dirs:
+  # A deps derivation and a chain of member artifacts per cargo profile: the binaries ship
+  # in release, and the tests and lints run in dev, as in the dev shell.
+  profiled =
+    profile:
     let
-      parents = reduce dirs;
+      args = common // {
+        CARGO_PROFILE = profile;
+      };
+      deps = craneLib.buildDepsOnly (
+        args
+        // {
+          inherit src;
+          pname = "wallet";
+        }
+      );
+      artifacts = lib.genAttrs members (
+        dir:
+        craneLib.cargoBuild (
+          args
+          // {
+            pname = pnameOf dir;
+            src = srcFor [ ] (closure [ dir ]);
+            cargoArtifacts = chain args deps artifacts (pathDeps dir);
+            cargoExtraArgs = "--locked -p ${pnameOf dir}";
+          }
+        )
+      );
+    in
+    {
+      inherit args deps artifacts;
+    };
+  release = profiled "release";
+  dev = profiled "dev";
+
+  # The artifacts of the given members, out of a set of per-member derivations.
+  chain =
+    args: deps: drvs: dirs:
+    let
+      parents = map (d: drvs.${d}) (reduce dirs);
     in
     if parents == [ ] then
-      workspaceDeps
+      deps
     else if lib.length parents == 1 then
-      artifacts.${lib.head parents}
+      lib.head parents
     else
-      throw "no one member brings in all of: ${toString dirs}";
+      merge args parents;
 
-  artifacts = lib.genAttrs members (
+  # One target directory out of several, for a member whose dependencies no one member brings in.
+  merge =
+    args: parents:
+    craneLib.mkCargoDerivation (
+      args
+      // {
+        pname = "wallet-merged";
+        src = stubs;
+        cargoArtifacts = lib.head parents;
+        buildPhaseCargoCommand = lib.concatMapStrings (p: "inheritCargoArtifacts ${p}\n") (
+          lib.tail parents
+        );
+        # The incremental archive keeps only files newer than the epoch; inherited ones are dated 1.
+        doCompressAndInstallFullArchive = true;
+      }
+    );
+
+  # Each holds its member's check artifacts, which the lints of the members above it reuse.
+  clippy = lib.genAttrs members (
     dir:
-    craneLib.cargoBuild (
-      common
+    craneLib.cargoClippy (
+      dev.args
       // {
         pname = pnameOf dir;
-        src = srcFor (closure [ dir ]);
-        cargoArtifacts = artifactsFor (pathDeps dir);
+        src = srcFor [ (root + "/clippy.toml") ] (closure [ dir ] ++ closure (devDeps dir));
+        cargoArtifacts = chain dev.args dev.deps clippy (allDeps dir);
         cargoExtraArgs = "--locked -p ${pnameOf dir}";
+        cargoClippyExtraArgs = "--all-targets -- --deny warnings";
       }
     )
   );
 
+  test =
+    dir:
+    craneLib.cargoTest (
+      dev.args
+      // {
+        pname = pnameOf dir;
+        src = srcFor [ ] (closure [ dir ] ++ closure (devDeps dir));
+        cargoArtifacts = chain dev.args dev.deps dev.artifacts (allDeps dir);
+        cargoExtraArgs = "--locked -p ${pnameOf dir}";
+      }
+    );
+
   package =
     dir: bin:
     craneLib.buildPackage (
-      common
+      release.args
       // {
         pname = bin;
-        src = srcFor (closure [ dir ]);
-        cargoArtifacts = artifactsFor (pathDeps dir);
+        src = srcFor [ ] (closure [ dir ]);
+        cargoArtifacts = chain release.args release.deps release.artifacts (pathDeps dir);
         cargoExtraArgs = "--locked -p ${pnameOf dir} --bin ${bin}";
         doCheck = false;
         meta.mainProgram = bin;
       }
     );
-in
-{
   packages = {
     wallet = package "crates/cli" "wallet";
     walletd = package "crates/daemon" "walletd";
   };
+in
+{
+  inherit packages;
+
+  checks =
+    lib.listToAttrs (
+      lib.concatMap (dir: [
+        (lib.nameValuePair "${pnameOf dir}-clippy" clippy.${dir})
+        (lib.nameValuePair "${pnameOf dir}-test" (test dir))
+      ]) members
+    )
+    # The binaries as they ship, in release.
+    // packages
+    // {
+      fmt = craneLib.cargoFmt (
+        common
+        // {
+          inherit src;
+          pname = "wallet";
+        }
+      );
+    };
 }

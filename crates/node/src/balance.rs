@@ -1,13 +1,15 @@
-//! Spec 00, One balance: the open channels' funds, read into the core's balance.
+//! Spec 00, One balance: the open channels' funds, read into the core's balance. Spec 01, The
+//! API: when the chain view behind it last synced.
 
 use std::collections::HashSet;
+use std::time::Duration;
 
 use ldk_node::lightning::ln::channel_state::ChannelShutdownState;
 use ldk_node::lightning::ln::types::ChannelId;
 use ldk_node::{BalanceDetails, ChannelDetails, LightningBalance, NodeError};
 use tokio::task::JoinError;
 use wallet_core::amount::{Msat, Sat};
-use wallet_core::balance::Balance;
+use wallet_core::balance::{Balance, synced_at};
 
 use crate::Wallet;
 
@@ -26,6 +28,9 @@ pub struct BalanceReport {
     /// Funds of a closing or closed channel, or on chain, which the balance does not count
     /// until splicing can bring them back into the channel.
     pub uncounted: bool,
+    /// When the chain view behind the balance last synced, since the Unix epoch, by the core's
+    /// `synced_at`.
+    pub synced_at: Option<Duration>,
 }
 
 /// What the balance needs of a listed channel.
@@ -92,6 +97,7 @@ fn report(listed: &[Listed], balances: &BalanceDetails) -> BalanceReport {
             || !elsewhere.is_empty()
             || !balances.pending_balances_from_channel_closures.is_empty()
             || balances.total_onchain_balance_sats > 0,
+        synced_at: None,
     }
 }
 
@@ -105,7 +111,19 @@ impl Wallet {
             node.sync_wallets().map_err(BalanceError::Sync)?;
             // Channels first: a payment settling between the reads is missed, never counted twice.
             let listed: Vec<Listed> = node.list_channels().iter().map(Listed::from).collect();
-            Ok(report(&listed, &node.list_balances()))
+            let status = node.status();
+            let synced_at = synced_at(
+                status
+                    .latest_lightning_wallet_sync_timestamp
+                    .map(Duration::from_secs),
+                status
+                    .latest_onchain_wallet_sync_timestamp
+                    .map(Duration::from_secs),
+            );
+            Ok(BalanceReport {
+                synced_at,
+                ..report(&listed, &node.list_balances())
+            })
         })
         .await
         .map_err(BalanceError::Shutdown)?
@@ -165,7 +183,8 @@ mod tests {
             report,
             BalanceReport {
                 balance,
-                uncounted: false
+                uncounted: false,
+                synced_at: None,
             }
         );
     }
@@ -194,7 +213,8 @@ mod tests {
             report,
             BalanceReport {
                 balance: Balance::new([], []),
-                uncounted: true
+                uncounted: true,
+                synced_at: None,
             }
         );
     }
@@ -206,7 +226,8 @@ mod tests {
             report,
             BalanceReport {
                 balance: Balance::new([], []),
-                uncounted: true
+                uncounted: true,
+                synced_at: None,
             }
         );
     }

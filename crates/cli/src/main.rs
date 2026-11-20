@@ -9,14 +9,16 @@ use std::fmt::Display;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, SystemTimeError, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
 use client::{Client, ClientError, Events};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::signal::unix::{Signal, SignalKind, signal};
+use wallet_core::balance::{Freshness, MaxAge, freshness};
 use wallet_core::report::causes;
+use wallet_core::time::rfc3339;
 use wire::{Balance, Changed, Failure, Invoice, InvoiceState, Kind, Node, Payment, PaymentState};
 
 /// How often a follower tries a daemon that stopped.
@@ -38,7 +40,11 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Print what the wallet can spend, and what is on its way beside it
-    Balance,
+    Balance {
+        /// The most age, in seconds, of the chain view behind the balance before it is warned of
+        #[arg(long, env = "WALLET_MAX_BALANCE_AGE_SECS", default_value_t = 300)]
+        max_age_secs: u64,
+    },
     /// Print the node's ID
     Info,
     /// Pay a BOLT11 invoice, then follow the payment until it settles
@@ -75,6 +81,8 @@ enum Command {
 enum CliError {
     #[error("Ctrl-C before posting to {path}; nothing was asked of the daemon")]
     Cancelled { path: &'static str },
+    #[error("reading the clock to age the balance: it is before the Unix epoch")]
+    ClockBeforeEpoch(#[source] SystemTimeError),
     #[error("bad data in a {kind} event: {data}")]
     EventData {
         kind: String,
@@ -343,6 +351,40 @@ async fn pay(client: &Client, request: Value) -> Result<Payment, Box<dyn Error>>
     }
 }
 
+/// Prints the balance, warning of funds it leaves out and of a chain view older than `max_age`.
+async fn balance(client: &Client, max_age: MaxAge) -> Result<(), Box<dyn Error>> {
+    // Read first, so a clock that fails prints no balance; whole seconds, as LDK Node times syncs.
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|now| Duration::from_secs(now.as_secs()))
+        .map_err(CliError::ClockBeforeEpoch)?;
+    let balance: Balance = client.get("/balance").await?;
+    print(
+        "the balance",
+        format!(
+            "{} spendable, {} pending",
+            balance.spendable_msat, balance.pending_msat
+        ),
+    )?;
+    if balance.uncounted {
+        eprintln!("warning: funds from a closed channel or on chain are not in this balance");
+    }
+    match freshness(now, balance.synced_at, max_age) {
+        Freshness::Current => {}
+        Freshness::Stale { synced_at, age } => eprintln!(
+            "warning: the balance is as of {}, {} s ago; a close or a confirmation since is \
+             not in it",
+            rfc3339(synced_at),
+            age.as_secs()
+        ),
+        Freshness::Unsynced => eprintln!(
+            "warning: the node's wallets have not both synced with the chain yet; a close or a \
+             confirmation may not be in this balance"
+        ),
+    }
+    Ok(())
+}
+
 async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
     let socket = match cli.socket {
         None => std::env::var_os("XDG_RUNTIME_DIR")
@@ -352,20 +394,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
     };
     let client = Client::new(socket);
     match cli.command {
-        Command::Balance => {
-            let balance: Balance = client.get("/balance").await?;
-            print(
-                "the balance",
-                format!(
-                    "{} spendable, {} pending",
-                    balance.spendable_msat, balance.pending_msat
-                ),
-            )?;
-            if balance.uncounted {
-                eprintln!(
-                    "warning: funds from a closed channel or on chain are not in this balance"
-                );
-            }
+        Command::Balance { max_age_secs } => {
+            balance(&client, MaxAge(Duration::from_secs(max_age_secs))).await?;
         }
         Command::Info => {
             let node: Node = client.get("/node").await?;

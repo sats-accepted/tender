@@ -1,10 +1,12 @@
 //! Spec 01, The API: the resources and events the CLI reads, as the daemon writes them.
 
 use std::fmt;
+use std::time::Duration;
 
 use serde::Deserialize;
 use serde::de::{self, Deserializer};
 use wallet_core::amount::Msat;
+use wallet_core::time::parse_rfc3339;
 
 /// An amount on the wire: a string of decimal digits, so no JSON reader rounds it.
 fn msat<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Msat, D::Error> {
@@ -18,6 +20,13 @@ fn maybe_msat<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Msat>
     #[derive(Deserialize)]
     struct Digits(#[serde(deserialize_with = "msat")] Msat);
     Ok(Option::<Digits>::deserialize(deserializer)?.map(|Digits(amount)| amount))
+}
+
+/// A time on the wire, as RFC 3339 in UTC, or null.
+fn maybe_time<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Duration>, D::Error> {
+    Option::<String>::deserialize(deserializer)?
+        .map(|text| parse_rfc3339(&text).map_err(de::Error::custom))
+        .transpose()
 }
 
 /// An amount the daemon may leave out, as the CLI prints it.
@@ -37,6 +46,8 @@ pub struct Balance {
     #[serde(deserialize_with = "msat")]
     pub pending_msat: Msat,
     pub uncounted: bool,
+    #[serde(default, deserialize_with = "maybe_time")]
+    pub synced_at: Option<Duration>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
@@ -153,7 +164,7 @@ mod tests {
     fn an_amount_is_a_string_of_digits_and_nothing_else() {
         let balance = |spendable: &str| {
             serde_json::from_str::<Balance>(&format!(
-                r#"{{"spendable_msat":{spendable},"pending_msat":"0","uncounted":false}}"#
+                r#"{{"spendable_msat":{spendable},"pending_msat":"0","uncounted":false,"synced_at":null}}"#
             ))
         };
         assert_eq!(balance(r#""7""#).unwrap().spendable_msat, Msat(7));
@@ -186,5 +197,20 @@ mod tests {
     fn an_unknown_event_type_is_other() {
         assert_eq!(Kind::from("channel_ready"), Kind::Other);
         assert_eq!(Kind::from("invoice_paid"), Kind::InvoicePaid);
+    }
+
+    #[test]
+    fn a_balance_reads_when_it_synced_or_that_it_never_has() {
+        let balance = |synced_at: &str| {
+            serde_json::from_str::<Balance>(&format!(
+                r#"{{"spendable_msat":"0","pending_msat":"0","uncounted":false,"synced_at":{synced_at}}}"#
+            ))
+        };
+        assert_eq!(
+            balance(r#""1970-01-01T00:01:40Z""#).unwrap().synced_at,
+            Some(Duration::from_secs(100))
+        );
+        assert_eq!(balance("null").unwrap().synced_at, None);
+        assert!(balance(r#""yesterday""#).is_err());
     }
 }

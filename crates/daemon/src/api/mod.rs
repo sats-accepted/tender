@@ -27,6 +27,7 @@ use self::amount::MsatString;
 pub use self::invoices::LiquidityDefaults;
 use self::problem::{Problem, ProblemDetails, ProblemType};
 use wallet_core::fee_limit::MaxRoutingFee;
+use wallet_core::time::rfc3339;
 
 /// What every handler shares: the wallet, and a sender whose last copy closes `released`.
 #[derive(Clone)]
@@ -97,6 +98,10 @@ struct Balance {
     pending_msat: MsatString,
     /// Whether funds of a closing or closed channel, or on chain, are left out.
     uncounted: bool,
+    /// When the node's chain view last synced, the older of its Lightning and on-chain
+    /// wallets', as RFC 3339 in UTC; null until both have. A close or a confirmation since is
+    /// not in the balance.
+    synced_at: Option<String>,
 }
 
 impl From<BalanceReport> for Balance {
@@ -105,6 +110,7 @@ impl From<BalanceReport> for Balance {
             spendable_msat: MsatString(report.balance.spendable),
             pending_msat: MsatString(report.balance.pending),
             uncounted: report.uncounted,
+            synced_at: report.synced_at.map(rfc3339),
         }
     }
 }

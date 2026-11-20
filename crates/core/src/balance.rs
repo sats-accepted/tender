@@ -26,12 +26,17 @@ impl Balance {
     }
 }
 
+/// The most age the user allows the chain view behind a balance before it is warned of.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MaxAge(pub Duration);
+
 /// How current the chain view behind a balance is, against the most age the user allows.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Freshness {
     Current,
-    /// Last synced `age` ago, longer than allowed.
+    /// Last synced at `synced_at`, since the Unix epoch, `age` ago, longer than allowed.
     Stale {
+        synced_at: Duration,
         age: Duration,
     },
     /// Not yet synced by both of the node's wallets, so it may not know of a close or a
@@ -49,14 +54,14 @@ pub fn synced_at(lightning: Option<Duration>, onchain: Option<Duration>) -> Opti
 }
 
 /// The freshness, at `now`, of a balance last synced at `synced_at`, both since the Unix epoch.
-pub fn freshness(now: Duration, synced_at: Option<Duration>, max_age: Duration) -> Freshness {
+pub fn freshness(now: Duration, synced_at: Option<Duration>, max_age: MaxAge) -> Freshness {
     match synced_at {
         None => Freshness::Unsynced,
         Some(synced_at) => {
             // A clock behind the one the sync was timed by reads as no age at all.
             let age = now.saturating_sub(synced_at);
-            if age > max_age {
-                Freshness::Stale { age }
+            if age > max_age.0 {
+                Freshness::Stale { synced_at, age }
             } else {
                 Freshness::Current
             }
@@ -105,11 +110,11 @@ mod tests {
     #[test]
     fn a_balance_synced_within_its_allowed_age_is_current() {
         assert_eq!(
-            freshness(secs(400), Some(secs(100)), secs(300)),
+            freshness(secs(400), Some(secs(100)), MaxAge(secs(300))),
             Freshness::Current
         );
         assert_eq!(
-            freshness(secs(100), Some(secs(400)), secs(300)),
+            freshness(secs(100), Some(secs(400)), MaxAge(secs(300))),
             Freshness::Current
         );
     }
@@ -117,14 +122,20 @@ mod tests {
     #[test]
     fn a_balance_synced_longer_ago_is_stale_by_its_age() {
         assert_eq!(
-            freshness(secs(401), Some(secs(100)), secs(300)),
-            Freshness::Stale { age: secs(301) }
+            freshness(secs(401), Some(secs(100)), MaxAge(secs(300))),
+            Freshness::Stale {
+                synced_at: secs(100),
+                age: secs(301)
+            }
         );
     }
 
     #[test]
     fn a_balance_never_synced_is_unsynced() {
-        assert_eq!(freshness(secs(1), None, secs(300)), Freshness::Unsynced);
+        assert_eq!(
+            freshness(secs(1), None, MaxAge(secs(300))),
+            Freshness::Unsynced
+        );
     }
 
     #[test]

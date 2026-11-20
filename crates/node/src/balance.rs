@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use ldk_node::lightning::ln::channel_state::ChannelShutdownState;
 use ldk_node::lightning::ln::types::ChannelId;
-use ldk_node::{BalanceDetails, ChannelDetails, LightningBalance, NodeError};
+use ldk_node::{BalanceDetails, ChannelDetails, LightningBalance};
 use tokio::task::JoinError;
 use wallet_core::amount::{Msat, Sat};
 use wallet_core::balance::{Balance, synced_at};
@@ -17,8 +17,6 @@ use crate::Wallet;
 pub enum BalanceError {
     #[error("reading the balance: the runtime shut down")]
     Shutdown(#[source] JoinError),
-    #[error("syncing the node with the chain before reading its balance")]
-    Sync(#[source] NodeError),
 }
 
 /// The balance, and whether funds exist that it leaves out.
@@ -102,13 +100,14 @@ fn report(listed: &[Listed], balances: &BalanceDetails) -> BalanceReport {
 }
 
 impl Wallet {
+    /// The balance as the node's chain view has it, which LDK Node's background sync keeps
+    /// current, and when that view last synced.
+    ///
     /// # Errors
     ///
-    /// The node fails to sync with the chain, without which a close made while it was
-    /// offline would go unseen, or the runtime shuts down.
+    /// The runtime shuts down.
     pub async fn balance(&self) -> Result<BalanceReport, BalanceError> {
         self.blocking(|node| {
-            node.sync_wallets().map_err(BalanceError::Sync)?;
             // Channels first: a payment settling between the reads is missed, never counted twice.
             let listed: Vec<Listed> = node.list_channels().iter().map(Listed::from).collect();
             let status = node.status();
@@ -120,13 +119,13 @@ impl Wallet {
                     .latest_onchain_wallet_sync_timestamp
                     .map(Duration::from_secs),
             );
-            Ok(BalanceReport {
+            BalanceReport {
                 synced_at,
                 ..report(&listed, &node.list_balances())
-            })
+            }
         })
         .await
-        .map_err(BalanceError::Shutdown)?
+        .map_err(BalanceError::Shutdown)
     }
 }
 

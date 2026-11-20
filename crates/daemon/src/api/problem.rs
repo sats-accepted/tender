@@ -23,7 +23,6 @@ pub enum ProblemType {
     AmountMissing,
     BodyNotJson,
     BodyTooLarge,
-    ChainSyncFailed,
     ChannelUnusable,
     ClockBeforeEpoch,
     DescriptionTooLong,
@@ -63,8 +62,7 @@ impl ProblemType {
             | Self::ZeroAmount => StatusCode::UNPROCESSABLE_ENTITY,
             Self::BodyNotJson => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             Self::BodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-            Self::ChainSyncFailed
-            | Self::ChannelUnusable
+            Self::ChannelUnusable
             | Self::EventsEnded
             | Self::LiquidityRequestFailed
             | Self::LspUnavailable
@@ -87,7 +85,6 @@ impl ProblemType {
             Self::AmountMissing => "amount-missing",
             Self::BodyNotJson => "body-not-json",
             Self::BodyTooLarge => "body-too-large",
-            Self::ChainSyncFailed => "chain-sync-failed",
             Self::ChannelUnusable => "channel-unusable",
             Self::ClockBeforeEpoch => "clock-before-epoch",
             Self::DescriptionTooLong => "description-too-long",
@@ -120,7 +117,6 @@ impl ProblemType {
             Self::AmountMissing => "The invoice names no amount",
             Self::BodyNotJson => "The body is not JSON",
             Self::BodyTooLarge => "The body is too large",
-            Self::ChainSyncFailed => "Syncing with the chain failed",
             Self::ChannelUnusable => "The channel with the LSP is not usable",
             Self::ClockBeforeEpoch => "The clock is before the Unix epoch",
             Self::DescriptionTooLong => "The description does not fit in an invoice",
@@ -153,9 +149,6 @@ impl ProblemType {
             Self::AmountMissing => "Name the amount to send in `amount_msat`.",
             Self::BodyNotJson => "Send the body as JSON, with Content-Type: application/json.",
             Self::BodyTooLarge => "Send a smaller body.",
-            Self::ChainSyncFailed => {
-                "The wallet could not sync with its chain source; ask again once it answers."
-            }
             Self::ChannelUnusable => {
                 "The channel with the LSP did not come back in time; ask again once it has."
             }
@@ -344,10 +337,7 @@ impl IntoResponse for Problem {
 impl From<BalanceError> for Problem {
     fn from(error: BalanceError) -> Self {
         let kind = match &error {
-            BalanceError::Shutdown(_) | BalanceError::Sync(NodeError::NotRunning) => {
-                ProblemType::Stopping
-            }
-            BalanceError::Sync(_) => ProblemType::ChainSyncFailed,
+            BalanceError::Shutdown(_) => ProblemType::Stopping,
         };
         Self::new(kind, Some(&error))
     }
@@ -471,31 +461,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_failed_sync_is_a_temporary_problem_with_its_causes() {
-        let problem = Problem::from(BalanceError::Sync(NodeError::WalletOperationFailed));
-        assert_eq!(
-            problem.details(),
-            ProblemDetails {
-                kind: "/problems/chain-sync-failed".to_string(),
-                title: "Syncing with the chain failed",
-                status: 503,
-                detail: ProblemType::ChainSyncFailed.detail(),
-                causes: vec![
-                    "syncing the node with the chain before reading its balance".to_string(),
-                    NodeError::WalletOperationFailed.to_string(),
-                ],
-                fields: Map::new(),
-            }
-        );
-    }
-
-    #[test]
-    fn a_sync_refused_by_a_stopped_node_is_the_wallet_stopping() {
-        let problem = Problem::from(BalanceError::Sync(NodeError::NotRunning));
-        assert_eq!(problem.details().kind, "/problems/stopping");
-    }
-
-    #[test]
     fn a_balance_cut_short_by_the_runtime_is_the_wallet_stopping() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
@@ -568,13 +533,29 @@ mod tests {
     }
 
     #[test]
-    fn a_send_the_node_refuses_is_the_requests_error() {
-        let refused = Problem::from(PayError::Send {
+    fn a_send_the_node_refuses_is_the_requests_error_with_its_causes() {
+        let error = PayError::Send {
             payment_hash: wallet_node::PaymentHash([7; 32]),
             max_fee: wallet_core::fee_limit::MaxRoutingFee(Msat(1)),
             source: NodeError::PaymentSendingFailed,
-        });
-        assert_eq!(refused.details().kind, "/problems/send-refused");
+        };
+        assert_eq!(
+            Problem::from(error).details(),
+            ProblemDetails {
+                kind: "/problems/send-refused".to_string(),
+                title: ProblemType::SendRefused.title(),
+                status: 422,
+                detail: ProblemType::SendRefused.detail(),
+                causes: vec![
+                    format!(
+                        "sending payment {} within 1 msat of routing fees",
+                        "07".repeat(32)
+                    ),
+                    NodeError::PaymentSendingFailed.to_string(),
+                ],
+                fields: Map::new(),
+            }
+        );
     }
 
     #[test]

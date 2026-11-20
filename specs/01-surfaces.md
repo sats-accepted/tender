@@ -156,9 +156,9 @@ that can dial a Unix socket.
   limit missing from both the request and the daemon, an expired invoice,
   the node's own refusal of a send), `503` while the wallet cannot answer
   for now (no channel with the LSP usable after the wait for it, the LSP out
-  of reach or its liquidity request failing, its chain source failing, the
-  wallet stopping), and `500` for a failure of the wallet's own, such as
-  its node's payment store failing to read. LDK Node answers an LSPS2
+  of reach or its liquidity request failing, the wallet stopping), and `500`
+  for a failure of the wallet's own, such as its node's payment store
+  failing to read. LDK Node answers an LSPS2
   request that timed out and one the LSP made no offer for, such as an
   amount outside its range, with one error, so both are `503` (Evidence).
 - Why a payment failed, on an invoice, a send or an event, is an object
@@ -222,10 +222,10 @@ that can dial a Unix socket.
   of LDK Node's, only its log, and LDK Node keeps these times across
   restarts (Evidence), so `synced_at` is how a client learns the view is
   old. It says when the chain source last answered, not whether the chain
-  source is itself behind the chain's tip. A client warns when it is null or older
-  than an age the user sets; the CLI's is 300 s unless set, past three
-  missed on-chain syncs. The daemon and the CLI share a host, so its age is
-  read on the clock that timed the sync.
+  source is itself behind the chain's tip. A client warns when it is null
+  or older than an age the user sets; the CLI's is 300 s unless set, past
+  three missed on-chain syncs. The daemon and the CLI share a host, so its
+  age is read on the clock that timed the sync.
 
 ## Boundaries
 
@@ -260,6 +260,9 @@ the seed or other key material.
 | The socket's directory is open to other users | The daemon refuses to start, naming the directory | Unaffected; nothing moved |
 | The CLI stops following (Ctrl-C, a closed terminal) | Nothing in the daemon changes: the invoice stays open, the send goes on | Unaffected |
 | The daemon restarts | Events in between are not replayed; the CLI reads state again | Unaffected |
+| The chain source is unreachable when the daemon starts | The daemon refuses to start, naming LDK Node's error: `Node::start` connects to it and asks it for fee rates first (Evidence) | Unaffected; nothing moved |
+| The chain source stops answering a running daemon | The balance answers from the node's last chain view, `synced_at` saying when; the CLI warns once that is older than the age the user sets. A close the LSP tells the node of over their connection is seen; one it does not, and every confirmation, is not seen until the chain source answers | The wallet's while the outage is shorter than the `to_self_delay` the wallet set the LSP. Past it, a revoked commitment the LSP broadcast can go unpunished, and what it took becomes the LSP's (Evidence) |
+| A balance is read just after the daemon starts | Until both wallets' first background syncs end, the balance is the chain view the node last persisted and `synced_at` is from the run before, or null on a node's first start; the CLI warns if it is older than the age the user sets, or null | Unaffected |
 | The wallet's records are lost, the node's store kept | No invoice the wallet made can be read, open or ended, and why payments failed is gone. A payment to an open invoice is still claimed, since claiming needs no record of the wallet's (Evidence) | The wallet's, once claimed; the payer's until then |
 | The daemon is killed, or quit with a second signal while it starts or stops | The next start resumes from what LDK Node last persisted. LDK Node writes the channel manager before the channel monitors it changed, so a kill does not leave the manager behind them (Evidence) | Unaffected |
 | A second daemon starts on the same data dir | It refuses to start, naming the data dir's lock file | Unaffected; nothing moved |
@@ -356,13 +359,27 @@ its BOLT11 send, read on 2026-11-19.
   every 10 min among them, and drops its result, `let _ =
   self.sync_onchain_wallet(..)` and `let _ = self.sync_lightning_wallet(..)`
   (`src/chain/mod.rs:414-437` at `b94c8d3`); the sync logs its failure
-  (`src/chain/electrum.rs:556-564`). A sync that succeeds sets the wallet's time in `NodeStatus`
-  (`latest_onchain_wallet_sync_timestamp`, `src/chain/electrum.rs:205-214`;
+  (`src/chain/electrum.rs:556-564`). A sync that succeeds sets the wallet's
+  time in `NodeStatus` (`latest_onchain_wallet_sync_timestamp`,
+  `src/chain/electrum.rs:205-214`;
   `latest_lightning_wallet_sync_timestamp`, `277-286`), documented as `None`
   until the wallet has synced (`src/lib.rs:2457-2466`). The times are
   persisted with the node's metrics (`update_and_persist_node_metrics`,
   `src/io/utils.rs:479-500`) and read back when the node is built
-  (`src/builder.rs:1583`).
+  (`src/builder.rs:1583`). `Node::start` connects to the Electrum server
+  (`chain_source.start`, `src/lib.rs:329`; `ElectrumClient::from_config`,
+  `src/chain/electrum.rs:500-504`) and blocks on the fee-rate update and the
+  zero-fee-commitment support check (`src/lib.rs:357-370`), failing if
+  either fails, but on no wallet sync; the loop's wallet intervals come from
+  `tokio::time::interval`, whose "first tick completes immediately" (tokio
+  1.54.1, `src/time/interval.rs:8-9`), so a node syncs once it starts but
+  serves its last persisted view until both wallets' syncs end.
+- BOLT 3, "`to_local` Output": the output paying the broadcaster of a
+  commitment is spendable by it only after `to_self_delay`, while "If a
+  revoked commitment transaction is published, the other party can spend
+  this output immediately". Inference: a wallet blind to the chain for
+  longer than the delay it set the LSP cannot punish a revoked state the
+  LSP broadcast.
 - LDK Node creates no payment record when it makes a BOLT11 invoice
   (`receive_inner`, `src/payment/bolt11.rs:102-124` at `b94c8d3`). It
   creates one when a payment to the invoice is claimable

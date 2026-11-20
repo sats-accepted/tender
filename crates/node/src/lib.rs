@@ -8,6 +8,7 @@ mod pay;
 mod receive;
 mod records;
 mod settings;
+mod store;
 #[cfg(test)]
 mod temp_data_dir;
 mod wait;
@@ -32,6 +33,8 @@ use ldk_node::{BuildError, Builder, ChannelDetails, Node};
 pub use pay::{Attempt, NotReason, PayError, Payment, Reason, SendState};
 pub use receive::ReceiveError;
 pub use settings::{DataDir, ElectrumUrl, Lsp, Settings, SettingsError};
+use store::Store;
+pub use store::StoreError;
 use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::task::{JoinError, JoinHandle};
 use wait::Events;
@@ -95,6 +98,8 @@ pub enum StartError {
         #[source]
         source: NodeError,
     },
+    #[error(transparent)]
+    Store(StoreError),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -135,6 +140,7 @@ pub fn config(settings: &Settings) -> Config {
 /// begins the shutdown.
 pub struct Wallet {
     data_dir: DataDir,
+    store: Arc<Store>,
     lsp: PublicKey,
     runtime: Handle,
     node: Arc<Node>,
@@ -155,13 +161,12 @@ pub(crate) enum Channels {
 /// Locks the data dir, then builds the node from `settings` and starts it on `runtime`;
 /// blocking, it reads the seed and the store from disk. Once the seed is read, the lock is held
 /// until the process ends.
-fn started(settings: &Settings, runtime: Handle) -> Result<Node, StartError> {
+fn started(settings: &Settings, runtime: Handle) -> Result<(Node, Store), StartError> {
     let lock = lock::locked(&settings.data_dir)?;
-    records::sweep(&settings.data_dir, &[invoices::DIR, pay::DIR]).map_err(|source| {
-        StartError::Records {
-            data_dir: settings.data_dir.clone(),
-            source,
-        }
+    let store = Store::open(&settings.data_dir).map_err(StartError::Store)?;
+    records::sweep(&settings.data_dir, &[pay::DIR]).map_err(|source| StartError::Records {
+        data_dir: settings.data_dir.clone(),
+        source,
     })?;
     let build = |source| StartError::Build {
         settings: Box::new(settings.clone()),
@@ -191,7 +196,7 @@ fn started(settings: &Settings, runtime: Handle) -> Result<Node, StartError> {
         settings: Box::new(settings.clone()),
         source,
     })?;
-    Ok(node)
+    Ok((node, store))
 }
 
 /// A spawned task's output, its panic resumed here; it fails only if its runtime shut down.
@@ -220,7 +225,7 @@ impl Wallet {
         if flavor != RuntimeFlavor::MultiThread {
             return Err(StartError::Runtime { flavor });
         }
-        let node = {
+        let (node, store) = {
             let settings = settings.clone();
             let handle = runtime.clone();
             joined(runtime.spawn_blocking(move || started(&settings, handle)))
@@ -231,9 +236,16 @@ impl Wallet {
             source,
         })??;
         let node = Arc::new(node);
-        let events = Events::start(&runtime, Arc::clone(&node), settings.data_dir.clone());
+        let store = Arc::new(store);
+        let events = Events::start(
+            &runtime,
+            Arc::clone(&node),
+            settings.data_dir.clone(),
+            Arc::clone(&store),
+        );
         Ok(Self {
             data_dir: settings.data_dir.clone(),
+            store,
             lsp: settings.lsp.node_id,
             runtime,
             node,

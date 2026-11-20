@@ -20,6 +20,7 @@ use wallet_core::invoice::Deadlines;
 
 use crate::invoices::{self, Change, Expiry, RecordError};
 use crate::pay::Reason;
+use crate::store::Store;
 use crate::{DataDir, Wallet, pay};
 
 /// How many events a subscriber may fall behind before it is told it has.
@@ -298,7 +299,12 @@ pub(crate) struct Events {
 }
 
 impl Events {
-    pub(crate) fn start(runtime: &Handle, node: Arc<Node>, data_dir: DataDir) -> Self {
+    pub(crate) fn start(
+        runtime: &Handle,
+        node: Arc<Node>,
+        data_dir: DataDir,
+        store: Arc<Store>,
+    ) -> Self {
         let unhandled = Arc::new(OnceLock::new());
         // The loop holds the only sender, so however it ends, every subscriber sees it.
         let (sender, template) = broadcast::channel(BACKLOG);
@@ -307,6 +313,7 @@ impl Events {
         let task = runtime.spawn(run(
             node,
             data_dir,
+            store,
             sender,
             Arc::clone(&unhandled),
             stopping,
@@ -348,7 +355,11 @@ enum Write {
 }
 
 /// Writes what `event` changes in the wallet's own records, on the blocking pool.
-async fn record(data_dir: &DataDir, event: WalletEvent) -> Result<(), Unhandled> {
+async fn record(
+    data_dir: &DataDir,
+    store: &Arc<Store>,
+    event: WalletEvent,
+) -> Result<(), Unhandled> {
     let (payment_hash, write) = match event {
         WalletEvent::FailedBack {
             payment_hash,
@@ -366,11 +377,11 @@ async fn record(data_dir: &DataDir, event: WalletEvent) -> Result<(), Unhandled>
             return Ok(());
         }
     };
-    let data_dir = data_dir.clone();
+    let (data_dir, store) = (data_dir.clone(), Arc::clone(store));
     // A panic is kept as the loop's end, not resumed, so the end says why.
     Handle::current()
         .spawn_blocking(move || match write {
-            Write::Invoice(change) => invoices::change(&data_dir, payment_hash, change),
+            Write::Invoice(change) => invoices::change(&store, payment_hash, change),
             Write::SendFailed(reason) => {
                 pay::failed(&data_dir, payment_hash, reason).map_err(|source| RecordError::Write {
                     path: pay::failure_path(&data_dir, payment_hash),
@@ -400,14 +411,14 @@ fn now() -> Result<Duration, Unhandled> {
 /// unpaid.
 async fn expire(
     node: &Arc<Node>,
-    data_dir: &DataDir,
+    store: &Arc<Store>,
     deadlines: &mut Deadlines<PaymentHash>,
     sender: &broadcast::Sender<WalletEvent>,
 ) -> Result<(), Unhandled> {
     for payment_hash in deadlines.due(now()?) {
-        let (node, data_dir) = (Arc::clone(node), data_dir.clone());
+        let (node, store) = (Arc::clone(node), Arc::clone(store));
         let expired = Handle::current()
-            .spawn_blocking(move || invoices::expired(&node, &data_dir, payment_hash))
+            .spawn_blocking(move || invoices::expired(&node, &store, payment_hash))
             .await
             .map_err(|source| Unhandled::ExpiryUnfinished {
                 payment_hash,
@@ -432,14 +443,15 @@ async fn expire(
 async fn handle(
     node: &Arc<Node>,
     data_dir: &DataDir,
+    store: &Arc<Store>,
     sender: &broadcast::Sender<WalletEvent>,
     stop: &mut watch::Receiver<bool>,
     new_deadlines: &mut mpsc::UnboundedReceiver<(PaymentHash, Duration)>,
 ) -> Result<(), Unhandled> {
     let mut deadlines = Deadlines::default();
-    let (loading, dir, at) = (Arc::clone(node), data_dir.clone(), now()?);
+    let (loading, open, at) = (Arc::clone(node), Arc::clone(store), now()?);
     Handle::current()
-        .spawn_blocking(move || invoices::open_deadlines(&loading, &dir, at))
+        .spawn_blocking(move || invoices::open_deadlines(&loading, &open, at))
         .await
         .map_err(Unhandled::OpenUnfinished)?
         .map_err(Unhandled::Open)?
@@ -447,7 +459,7 @@ async fn handle(
         .for_each(|(payment_hash, deadline)| deadlines.add(payment_hash, deadline));
     loop {
         // First on every pass, so a run of ready events cannot hold an expiry back.
-        expire(node, data_dir, &mut deadlines, sender).await?;
+        expire(node, store, &mut deadlines, sender).await?;
         let wait = deadlines.wait(now()?);
         // Told to stop only between events, so no record is half done when the node stops.
         let event = tokio::select! {
@@ -465,7 +477,7 @@ async fn handle(
                 deadlines.remove(payment_hash);
             }
             // Recorded first, so a subscriber reading on the event finds it.
-            record(data_dir, event).await?;
+            record(data_dir, store, event).await?;
             // None subscribed is no failure: what changed is in the store.
             let _ = sender.send(event);
         }
@@ -478,12 +490,22 @@ async fn handle(
 async fn run(
     node: Arc<Node>,
     data_dir: DataDir,
+    store: Arc<Store>,
     sender: broadcast::Sender<WalletEvent>,
     unhandled: Arc<OnceLock<Arc<Unhandled>>>,
     mut stop: watch::Receiver<bool>,
     mut new_deadlines: mpsc::UnboundedReceiver<(PaymentHash, Duration)>,
 ) {
-    if let Err(error) = handle(&node, &data_dir, &sender, &mut stop, &mut new_deadlines).await {
+    if let Err(error) = handle(
+        &node,
+        &data_dir,
+        &store,
+        &sender,
+        &mut stop,
+        &mut new_deadlines,
+    )
+    .await
+    {
         // Set before the sender drops, so every subscriber that sees the end finds why.
         let _ = unhandled.set(Arc::new(error));
     }

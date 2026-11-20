@@ -18,6 +18,7 @@ use wallet_core::invoice::{Paid, deadline};
 use wallet_core::receive::{Route, route};
 
 use crate::invoices;
+use crate::store::StoreError;
 use crate::{Channels, Wallet};
 
 #[derive(Debug, thiserror::Error)]
@@ -49,12 +50,11 @@ pub enum ReceiveError {
         #[source]
         source: NodeError,
     },
-    #[error("recording invoice {payment_hash} at {path}")]
+    #[error("invoice {payment_hash} was made but not recorded")]
     Record {
         payment_hash: PaymentHash,
-        path: String,
         #[source]
-        source: std::io::Error,
+        source: StoreError,
     },
     #[error("making an invoice for {amount}: the runtime shut down")]
     Shutdown {
@@ -169,7 +169,7 @@ impl Wallet {
             .map(|channel| Msat(channel.inbound_capacity_msat));
         let route = route(amount, inbound);
         let cap = limits.opening_fee_cap(amount);
-        let data_dir = self.data_dir.clone();
+        let store = self.store.clone();
         let deadlines = self.events.deadlines();
         self.blocking(move |node| {
             let invoice = match route {
@@ -193,11 +193,8 @@ impl Wallet {
             }?;
             // In the same blocking call, so no dropped future leaves an invoice unrecorded or
             // unwatched.
-            invoices::record(&data_dir, &invoice).map_err(|source| ReceiveError::Record {
+            invoices::record(&store, &invoice).map_err(|source| ReceiveError::Record {
                 payment_hash: invoice.payment_hash(),
-                path: invoices::path(&data_dir, invoice.payment_hash())
-                    .display()
-                    .to_string(),
                 source,
             })?;
             if let Some(ends) = invoice.expires_at().and_then(deadline) {

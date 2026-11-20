@@ -357,7 +357,8 @@ impl From<InvoiceError> for Problem {
             InvoiceError::Corrupt { .. }
             | InvoiceError::CorruptFailure { .. }
             | InvoiceError::Mismatched { .. }
-            | InvoiceError::Read { .. } => ProblemType::InvoiceUnreadable,
+            | InvoiceError::NotText { .. }
+            | InvoiceError::Store(_) => ProblemType::InvoiceUnreadable,
             InvoiceError::Payments {
                 source: NodeError::NotRunning,
                 ..
@@ -573,8 +574,11 @@ mod tests {
     fn an_invoice_made_but_not_recorded_says_so() {
         let details = Problem::from(ReceiveError::Record {
             payment_hash: wallet_node::PaymentHash([1; 32]),
-            path: "/wallet/invoices/01".to_string(),
-            source: std::io::Error::other("disk full"),
+            source: wallet_node::StoreError::Newer {
+                path: "/wallet/wallet.sqlite".to_string(),
+                found: 2,
+                known: 1,
+            },
         })
         .details();
         assert_eq!(details.status, 500);

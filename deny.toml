@@ -30,6 +30,8 @@ allow = [
 ]
 # Scoped to the crates that need them, not allowed everywhere.
 exceptions = [
+  # foldhash, under rusqlite's hashlink and hashbrown.
+  { allow = ["Zlib"], crate = "foldhash" },
   # rust-bitcoin, secp256k1 and BIP39, under LDK Node.
   { allow = ["CC0-1.0"], crate = "base58ck" },
   { allow = ["CC0-1.0"], crate = "bip39" },

@@ -1,9 +1,6 @@
-//! Spec 01, Invoices and sends: the wallet's record of each invoice it makes, in the data dir,
-//! with why its latest payment was failed back, and what an invoice is now.
+//! Spec 01, Invoices and sends: the wallet's record of each invoice it makes, in the wallet's
+//! store, with why its latest payment was failed back, and what an invoice is now.
 
-use std::fs;
-use std::io::{self, ErrorKind};
-use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::{Duration, SystemTime, SystemTimeError, UNIX_EPOCH};
 
@@ -13,15 +10,12 @@ use ldk_node::lightning_invoice::{
 use ldk_node::lightning_types::payment::PaymentHash;
 use ldk_node::{Node, NodeError};
 use tokio::task::JoinError;
-use wallet_core::hex::bytes32;
 use wallet_core::invoice::{InvoiceState, deadline, state};
 
+use crate::Wallet;
 use crate::receive::{Arrival, arrival, claimed, payments};
+use crate::store::{InvoiceRow, Store, StoreError};
 use crate::wait::{FailedBack, NotFailedBack};
-use crate::{DataDir, Wallet, records};
-
-/// The directory of the wallet's invoice records, in the data dir.
-pub(crate) const DIR: &str = "invoices";
 
 #[derive(Debug, thiserror::Error)]
 pub enum InvoiceError {
@@ -31,31 +25,30 @@ pub enum InvoiceError {
         #[source]
         source: SystemTimeError,
     },
-    #[error("the record {path} is not an invoice")]
+    #[error("the record of invoice {payment_hash} holds no invoice")]
     Corrupt {
-        path: String,
+        payment_hash: PaymentHash,
         #[source]
         source: ParseOrSemanticError,
     },
-    #[error("the record {path} holds no reason a payment was failed back on its second line")]
+    #[error("the record of invoice {payment_hash} holds no reason a payment was failed back")]
     CorruptFailure {
-        path: String,
+        payment_hash: PaymentHash,
         #[source]
         source: NotFailedBack,
     },
-    #[error("the record {path} holds invoice {recorded}, not the one its name says")]
-    Mismatched { path: String, recorded: PaymentHash },
+    #[error("the record of invoice {payment_hash} holds invoice {recorded}")]
+    Mismatched {
+        payment_hash: PaymentHash,
+        recorded: PaymentHash,
+    },
+    #[error("the record of invoice {payment_hash} is not text")]
+    NotText { payment_hash: PaymentHash },
     #[error("reading the node's payments for invoice {payment_hash}")]
     Payments {
         payment_hash: PaymentHash,
         #[source]
         source: NodeError,
-    },
-    #[error("reading the record {path}")]
-    Read {
-        path: String,
-        #[source]
-        source: io::Error,
     },
     #[error("reading invoice {payment_hash}: the runtime shut down")]
     Shutdown {
@@ -63,6 +56,8 @@ pub enum InvoiceError {
         #[source]
         source: JoinError,
     },
+    #[error(transparent)]
+    Store(StoreError),
     #[error("invoice {payment_hash} was paid but the node recorded no amount for it")]
     Unrecorded { payment_hash: PaymentHash },
 }
@@ -110,67 +105,44 @@ impl Invoice {
     }
 }
 
-/// Where the record of the invoice for `payment_hash` lives.
-pub(crate) fn path(data_dir: &DataDir, payment_hash: PaymentHash) -> PathBuf {
-    data_dir.file(DIR).join(payment_hash.to_string())
-}
-
-/// Writes the record of `invoice` so it survives a crash once this returns; blocking.
-pub(crate) fn record(data_dir: &DataDir, invoice: &Bolt11Invoice) -> io::Result<()> {
-    write(data_dir, invoice, None)
-}
-
-/// Writes the record of `invoice`, with `failure` on a second line, whole or not at all;
+/// Records `invoice`, which the wallet made, so it survives a crash once this returns;
 /// blocking.
-fn write(
-    data_dir: &DataDir,
-    invoice: &Bolt11Invoice,
-    failure: Option<FailedBack>,
-) -> io::Result<()> {
-    let text = match failure {
-        None => invoice.to_string(),
-        Some(failure) => format!("{invoice}\n{failure}"),
-    };
-    records::write(data_dir, DIR, &invoice.payment_hash().to_string(), &text)
+pub(crate) fn record(store: &Store, invoice: &Bolt11Invoice) -> Result<(), StoreError> {
+    store.add_invoice(invoice.payment_hash(), &invoice.to_string())
 }
 
-/// The invoice recorded at `path`, which must be the one for `payment_hash`, and the failure
-/// recorded with it.
+/// The invoice recorded for `payment_hash`, and the failure recorded with it; blocking.
 fn recorded(
-    path: &Path,
+    store: &Store,
     payment_hash: PaymentHash,
 ) -> Result<Option<(Bolt11Invoice, Option<FailedBack>)>, InvoiceError> {
-    let shown = || path.display().to_string();
-    let text = match fs::read_to_string(path) {
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        read => read.map_err(|source| InvoiceError::Read {
-            path: shown(),
-            source,
-        })?,
+    let Some(InvoiceRow { bolt11, failure }) =
+        store.invoice(payment_hash).map_err(InvoiceError::Store)?
+    else {
+        return Ok(None);
     };
-    let text = text.trim();
-    let (invoice, failure) = match text.split_once('\n') {
-        None => (text, None),
-        Some((invoice, failure)) => (invoice, Some(failure)),
+    let text = |bytes: Vec<u8>| {
+        String::from_utf8(bytes).map_err(|_| InvoiceError::NotText { payment_hash })
     };
-    let invoice = Bolt11Invoice::from_str(invoice).map_err(|source| InvoiceError::Corrupt {
-        path: shown(),
+    let (bolt11, failure) = (text(bolt11)?, failure.map(text).transpose()?);
+    let invoice = Bolt11Invoice::from_str(&bolt11).map_err(|source| InvoiceError::Corrupt {
+        payment_hash,
         source,
     })?;
     if invoice.payment_hash() != payment_hash {
         return Err(InvoiceError::Mismatched {
-            path: shown(),
+            payment_hash,
             recorded: invoice.payment_hash(),
         });
     }
-    let failure =
-        failure
-            .map(str::parse)
-            .transpose()
-            .map_err(|source| InvoiceError::CorruptFailure {
-                path: shown(),
-                source,
-            })?;
+    let failure = failure
+        .as_deref()
+        .map(str::parse)
+        .transpose()
+        .map_err(|source| InvoiceError::CorruptFailure {
+            payment_hash,
+            source,
+        })?;
     Ok(Some((invoice, failure)))
 }
 
@@ -198,10 +170,10 @@ fn state_of(node: &Node, bolt11: &Bolt11Invoice) -> Result<InvoiceState, Invoice
 /// The invoice for `payment_hash` the wallet made, as it is now; blocking.
 fn read(
     node: &Node,
-    data_dir: &DataDir,
+    store: &Store,
     payment_hash: PaymentHash,
 ) -> Result<Option<Invoice>, InvoiceError> {
-    let Some((bolt11, failure)) = recorded(&path(data_dir, payment_hash), payment_hash)? else {
+    let Some((bolt11, failure)) = recorded(store, payment_hash)? else {
         return Ok(None);
     };
     let state = state_of(node, &bolt11)?;
@@ -236,121 +208,66 @@ fn rewrite(recorded: Option<FailedBack>, change: Change) -> Rewrite {
     }
 }
 
-/// An invoice's record could not be read or written, so a change to it is not recorded.
+/// The wallet's records could not be read or written, so a change to them is not recorded.
 #[derive(Debug, thiserror::Error)]
 pub enum RecordError {
-    #[error("listing the records in {path}")]
-    List {
-        path: String,
-        #[source]
-        source: io::Error,
-    },
     #[error("reading the node's payments to tell which invoices are open")]
     Payments(#[source] NodeError),
-    #[error("reading the record {path}")]
-    Read {
-        path: String,
-        #[source]
-        source: io::Error,
-    },
+    #[error(transparent)]
+    Store(StoreError),
     #[error("writing the record {path}")]
     Write {
         path: String,
         #[source]
-        source: io::Error,
+        source: std::io::Error,
     },
 }
 
 /// Records `change` to the invoice for `payment_hash`, if the wallet made one; blocking. A
-/// record that reads but is not one is left as it is, for a read of the invoice to report.
+/// record that is not one is left as it is, for a read of the invoice to report.
 pub(crate) fn change(
-    data_dir: &DataDir,
+    store: &Store,
     payment_hash: PaymentHash,
     change: Change,
 ) -> Result<(), RecordError> {
-    let path = path(data_dir, payment_hash);
-    let (bolt11, recorded) = match recorded(&path, payment_hash) {
-        Ok(Some(record)) => record,
-        // One that will fail the same way on every replay.
-        Err(error) if not_a_record(&error) => return Ok(()),
-        Err(InvoiceError::Read { path, source }) => return Err(RecordError::Read { path, source }),
+    let recorded = match recorded(store, payment_hash) {
+        Ok(Some((_, recorded))) => recorded,
+        Err(InvoiceError::Store(source)) => return Err(RecordError::Store(source)),
+        // None made, or one that will fail the same way on every replay.
         Ok(None) | Err(_) => return Ok(()),
     };
     let failure = match rewrite(recorded, change) {
         Rewrite::Clear => None,
         Rewrite::Keep => return Ok(()),
-        Rewrite::Record(reason) => Some(reason),
+        Rewrite::Record(reason) => Some(reason.to_string()),
     };
-    write(data_dir, &bolt11, failure).map_err(|source| RecordError::Write {
-        path: path.display().to_string(),
-        source,
-    })
-}
-
-/// Whether `error`, reading a record's file, says it is not text or not a file.
-fn not_text(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        ErrorKind::InvalidData | ErrorKind::IsADirectory
-    )
-}
-
-/// Whether `error`, from reading a record, says only that the record is not one, which every
-/// later read finds the same.
-fn not_a_record(error: &InvoiceError) -> bool {
-    match error {
-        InvoiceError::Read { source, .. } => not_text(source),
-        InvoiceError::Corrupt { .. }
-        | InvoiceError::CorruptFailure { .. }
-        | InvoiceError::Mismatched { .. } => true,
-        InvoiceError::Clock { .. }
-        | InvoiceError::Payments { .. }
-        | InvoiceError::Shutdown { .. }
-        | InvoiceError::Unrecorded { .. } => false,
-    }
+    store
+        .set_invoice_failure(payment_hash, failure.as_deref())
+        .map_err(RecordError::Store)
 }
 
 /// When the wallet's open invoices each end if unpaid, since the Unix epoch, at `now`;
-/// blocking. A record that is not one, or a file that is not a record, is passed over, for a
-/// read of it to report.
+/// blocking. A record that is not one is passed over, for a read of it to report.
 pub(crate) fn open_deadlines(
     node: &Node,
-    data_dir: &DataDir,
+    store: &Store,
     now: Duration,
 ) -> Result<Vec<(PaymentHash, Duration)>, RecordError> {
-    let dir = data_dir.file(DIR);
-    let listed = |source| RecordError::List {
-        path: dir.display().to_string(),
-        source,
-    };
-    let entries = match fs::read_dir(&dir) {
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        entries => entries.map_err(listed)?,
-    };
-    let names = entries
-        .map(|entry| entry.map(|entry| entry.file_name()))
-        .collect::<io::Result<Vec<_>>>()
-        .map_err(listed)?;
-    let mut bolt11s = Vec::new();
-    for hash in names
-        .iter()
-        .filter_map(|name| name.to_str().and_then(bytes32).map(PaymentHash))
-    {
-        match recorded(&path(data_dir, hash), hash) {
-            Ok(Some((bolt11, _))) => bolt11s.push(bolt11),
-            Err(InvoiceError::Read { path, source }) if !not_text(&source) => {
-                return Err(RecordError::Read { path, source });
-            }
+    let mut recorded_invoices = Vec::new();
+    for payment_hash in store.invoices().map_err(RecordError::Store)? {
+        match recorded(store, payment_hash) {
+            Ok(Some((bolt11, _))) => recorded_invoices.push(bolt11),
+            Err(InvoiceError::Store(source)) => return Err(RecordError::Store(source)),
             // Gone since listed, or not a record, for a read of it to report.
             Ok(None) | Err(_) => {}
         }
     }
-    // The cheap test first, as most records ended long ago.
-    let unended: Vec<(Bolt11Invoice, Duration)> = bolt11s
+    // The cheap test first, as most invoices ended long ago.
+    let unended: Vec<(PaymentHash, Duration)> = recorded_invoices
         .into_iter()
         .filter_map(|bolt11| {
             let ends = bolt11.expires_at().and_then(deadline)?;
-            (now <= ends).then_some((bolt11, ends))
+            (now <= ends).then_some((bolt11.payment_hash(), ends))
         })
         .collect();
     if unended.is_empty() {
@@ -359,8 +276,7 @@ pub(crate) fn open_deadlines(
     let claimed = claimed(&payments(node).map_err(RecordError::Payments)?);
     Ok(unended
         .into_iter()
-        .filter(|(bolt11, _)| !claimed.contains(&bolt11.payment_hash()))
-        .map(|(bolt11, ends)| (bolt11.payment_hash(), ends))
+        .filter(|(payment_hash, _)| !claimed.contains(payment_hash))
         .collect())
 }
 
@@ -377,10 +293,10 @@ pub(crate) enum Expiry {
 /// Whether the invoice for `payment_hash`, its deadline passed, ended unpaid; blocking.
 pub(crate) fn expired(
     node: &Node,
-    data_dir: &DataDir,
+    store: &Store,
     payment_hash: PaymentHash,
 ) -> Result<Expiry, RecordError> {
-    match read(node, data_dir, payment_hash) {
+    match read(node, store, payment_hash) {
         Ok(Some(invoice)) => Ok(match invoice.state() {
             InvoiceState::Expired => Expiry::Expired,
             InvoiceState::Open => invoice
@@ -391,9 +307,7 @@ pub(crate) fn expired(
             InvoiceState::Paid(_) => Expiry::Ended,
         }),
         Err(InvoiceError::Payments { source, .. }) => Err(RecordError::Payments(source)),
-        Err(InvoiceError::Read { path, source }) if !not_text(&source) => {
-            Err(RecordError::Read { path, source })
-        }
+        Err(InvoiceError::Store(source)) => Err(RecordError::Store(source)),
         // Gone, not a record, or claimed with no amount: no end of its own to raise.
         Ok(None) | Err(_) => Ok(Expiry::Ended),
     }
@@ -410,8 +324,8 @@ impl Wallet {
         &self,
         payment_hash: PaymentHash,
     ) -> Result<Option<Invoice>, InvoiceError> {
-        let data_dir = self.data_dir.clone();
-        self.blocking(move |node| read(node, &data_dir, payment_hash))
+        let store = self.store.clone();
+        self.blocking(move |node| read(node, &store, payment_hash))
             .await
             .map_err(|source| InvoiceError::Shutdown {
                 payment_hash,
@@ -442,14 +356,20 @@ mod tests {
             .unwrap()
     }
 
+    fn store(name: &str) -> (TempDataDir, Store) {
+        let dir = TempDataDir::new(name);
+        std::fs::create_dir_all(dir.0.as_ref()).unwrap();
+        let store = Store::open(&dir.0).unwrap();
+        (dir, store)
+    }
+
     #[test]
     fn a_recorded_invoice_reads_back_as_it_was_made() {
-        let dir = TempDataDir::new("recorded-invoice");
+        let (_dir, store) = store("recorded-invoice");
         let invoice = invoice();
-        record(&dir.0, &invoice).unwrap();
-        let path = path(&dir.0, invoice.payment_hash());
+        record(&store, &invoice).unwrap();
         assert_eq!(
-            recorded(&path, invoice.payment_hash()).unwrap(),
+            recorded(&store, invoice.payment_hash()).unwrap(),
             Some((invoice, None))
         );
     }
@@ -462,32 +382,30 @@ mod tests {
 
     #[test]
     fn an_invoice_the_wallet_did_not_make_has_no_record() {
-        let dir = TempDataDir::new("no-invoice");
-        let path = path(&dir.0, PaymentHash([9; 32]));
-        assert!(recorded(&path, PaymentHash([9; 32])).unwrap().is_none());
+        let (_dir, store) = store("no-invoice");
+        assert!(recorded(&store, PaymentHash([9; 32])).unwrap().is_none());
     }
 
     #[test]
     fn a_record_that_is_not_an_invoice_is_refused() {
-        let dir = TempDataDir::new("corrupt-invoice");
-        let path = path(&dir.0, PaymentHash([9; 32]));
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, "lnbcrt1nonsense").unwrap();
+        let (_dir, store) = store("corrupt-invoice");
+        store
+            .add_invoice(PaymentHash([9; 32]), "lnbcrt1nonsense")
+            .unwrap();
         assert!(matches!(
-            recorded(&path, PaymentHash([9; 32])),
+            recorded(&store, PaymentHash([9; 32])),
             Err(InvoiceError::Corrupt { .. })
         ));
     }
 
     #[test]
-    fn a_record_of_another_invoice_than_its_name_says_is_refused() {
-        let dir = TempDataDir::new("mismatched-invoice");
-        let invoice = invoice();
-        record(&dir.0, &invoice).unwrap();
-        let other = path(&dir.0, PaymentHash([9; 32]));
-        fs::rename(path(&dir.0, invoice.payment_hash()), &other).unwrap();
+    fn a_record_of_another_invoice_than_its_key_says_is_refused() {
+        let (_dir, store) = store("mismatched-invoice");
+        store
+            .add_invoice(PaymentHash([9; 32]), &invoice().to_string())
+            .unwrap();
         assert!(matches!(
-            recorded(&other, PaymentHash([9; 32])),
+            recorded(&store, PaymentHash([9; 32])),
             Err(InvoiceError::Mismatched { .. })
         ));
     }
@@ -499,13 +417,23 @@ mod tests {
 
     #[test]
     fn a_failure_recorded_with_an_invoice_reads_back_with_it() {
-        let dir = TempDataDir::new("failed-invoice");
+        let (_dir, store) = store("failed-invoice");
         let invoice = invoice();
-        write(&dir.0, &invoice, Some(OVERCHARGED)).unwrap();
-        let path = path(&dir.0, invoice.payment_hash());
+        record(&store, &invoice).unwrap();
+        change(
+            &store,
+            invoice.payment_hash(),
+            Change::FailedBack(OVERCHARGED),
+        )
+        .unwrap();
         assert_eq!(
-            recorded(&path, invoice.payment_hash()).unwrap(),
-            Some((invoice, Some(OVERCHARGED)))
+            recorded(&store, invoice.payment_hash()).unwrap(),
+            Some((invoice.clone(), Some(OVERCHARGED)))
+        );
+        change(&store, invoice.payment_hash(), Change::Received).unwrap();
+        assert_eq!(
+            recorded(&store, invoice.payment_hash()).unwrap(),
+            Some((invoice, None))
         );
     }
 
@@ -526,44 +454,35 @@ mod tests {
 
     #[test]
     fn a_change_to_an_invoice_the_wallet_did_not_make_writes_nothing() {
-        let dir = TempDataDir::new("no-invoice-change");
+        let (_dir, store) = store("no-invoice-change");
         change(
-            &dir.0,
+            &store,
             PaymentHash([9; 32]),
             Change::FailedBack(OVERCHARGED),
         )
         .unwrap();
-        assert!(!path(&dir.0, PaymentHash([9; 32])).exists());
-    }
-
-    #[test]
-    fn a_change_to_a_record_that_is_not_text_leaves_it_for_a_read_to_report() {
-        let dir = TempDataDir::new("binary-change");
-        let path = path(&dir.0, PaymentHash([9; 32]));
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, [0xff, 0xfe]).unwrap();
-        change(
-            &dir.0,
-            PaymentHash([9; 32]),
-            Change::FailedBack(OVERCHARGED),
-        )
-        .unwrap();
-        assert_eq!(fs::read(&path).unwrap(), [0xff, 0xfe]);
+        assert_eq!(store.invoices().unwrap(), Vec::<PaymentHash>::new());
     }
 
     #[test]
     fn a_change_to_a_corrupt_record_leaves_it_for_a_read_to_report() {
-        let dir = TempDataDir::new("corrupt-change");
-        let path = path(&dir.0, PaymentHash([9; 32]));
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, "lnbcrt1nonsense").unwrap();
+        let (_dir, store) = store("corrupt-change");
+        store
+            .add_invoice(PaymentHash([9; 32]), "lnbcrt1nonsense")
+            .unwrap();
         change(
-            &dir.0,
+            &store,
             PaymentHash([9; 32]),
             Change::FailedBack(OVERCHARGED),
         )
         .unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), "lnbcrt1nonsense");
+        assert_eq!(
+            store.invoice(PaymentHash([9; 32])).unwrap(),
+            Some(InvoiceRow {
+                bolt11: b"lnbcrt1nonsense".to_vec(),
+                failure: None
+            })
+        );
     }
 
     #[test]
@@ -575,14 +494,35 @@ mod tests {
     }
 
     #[test]
-    fn a_record_whose_second_line_is_no_failure_is_refused() {
-        let dir = TempDataDir::new("corrupt-failure");
-        let invoice = invoice();
-        let path = path(&dir.0, invoice.payment_hash());
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, format!("{invoice}\nno_such_reason")).unwrap();
+    fn a_record_that_is_not_text_is_refused_and_left_as_it_is() {
+        let (_dir, store) = store("not-text");
+        let hash = PaymentHash([9; 32]);
+        store.add_invoice(hash, "lnbcrt1").unwrap();
+        store.execute(&format!(
+            "UPDATE invoices SET bolt11 = CAST(x'ff' AS TEXT) WHERE payment_hash = x'{}'",
+            "09".repeat(32)
+        ));
         assert!(matches!(
-            recorded(&path, invoice.payment_hash()),
+            recorded(&store, hash),
+            Err(InvoiceError::NotText { .. })
+        ));
+        change(&store, hash, Change::FailedBack(OVERCHARGED)).unwrap();
+        assert_eq!(
+            store.invoice(hash).unwrap().map(|row| row.failure),
+            Some(None)
+        );
+    }
+
+    #[test]
+    fn a_record_whose_failure_is_no_reason_is_refused() {
+        let (_dir, store) = store("corrupt-failure");
+        let invoice = invoice();
+        record(&store, &invoice).unwrap();
+        store
+            .set_invoice_failure(invoice.payment_hash(), Some("no_such_reason"))
+            .unwrap();
+        assert!(matches!(
+            recorded(&store, invoice.payment_hash()),
             Err(InvoiceError::CorruptFailure { .. })
         ));
     }

@@ -41,6 +41,8 @@ pub enum Refusal {
     UnknownHash,
     /// A payment whose preimage the node does not know.
     UnknownPreimage,
+    /// The payer sent a required TLV the node does not know; LDK Node logs its type.
+    UnknownRequiredTlv,
 }
 
 /// Why a payment to the wallet was failed back.
@@ -65,6 +67,7 @@ impl FailedBack {
             Self::Refused(Refusal::UnexpectedFee { .. }) => "unexpected_skimmed_fee",
             Self::Refused(Refusal::UnknownHash) => "unknown_payment_hash",
             Self::Refused(Refusal::UnknownPreimage) => "unknown_preimage",
+            Self::Refused(Refusal::UnknownRequiredTlv) => "unknown_required_tlv",
         }
     }
 
@@ -137,6 +140,7 @@ impl FromStr for FailedBack {
             })),
             ["unknown_payment_hash"] => Ok(Self::Refused(Refusal::UnknownHash)),
             ["unknown_preimage"] => Ok(Self::Refused(Refusal::UnknownPreimage)),
+            ["unknown_required_tlv"] => Ok(Self::Refused(Refusal::UnknownRequiredTlv)),
             _ => Err(refused()),
         }
     }
@@ -162,6 +166,9 @@ impl From<PaymentReceiveFailureReason> for FailedBack {
             }),
             PaymentReceiveFailureReason::UnknownPaymentHash => Self::Refused(Refusal::UnknownHash),
             PaymentReceiveFailureReason::UnknownPreimage => Self::Refused(Refusal::UnknownPreimage),
+            PaymentReceiveFailureReason::UnknownRequiredTlv { .. } => {
+                Self::Refused(Refusal::UnknownRequiredTlv)
+            }
         }
     }
 }
@@ -605,6 +612,7 @@ mod tests {
             FailedBack::Refused(Refusal::UnexpectedFee { withheld: Msat(5) }),
             FailedBack::Refused(Refusal::UnknownHash),
             FailedBack::Refused(Refusal::UnknownPreimage),
+            FailedBack::Refused(Refusal::UnknownRequiredTlv),
         ];
         for reason in every {
             assert_eq!(reason.to_string().parse(), Ok(reason), "{reason}");

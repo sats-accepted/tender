@@ -120,6 +120,7 @@ pub fn config(settings: &Settings) -> Config {
         network: Network::Regtest,
         listening_addresses: None,
         trusted_peers_0conf: lsp.clone(),
+        lsps2_max_total_lsp_fee_limit_msat: Some(settings.max_liquidity_fee.0.0),
         anchor_channels_config: AnchorChannelsConfig {
             trusted_peers_no_reserve: lsp,
             enable_zero_fee_commitments: true,

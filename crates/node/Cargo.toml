@@ -9,9 +9,9 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-# Spec 00, Constraints: upstream 179b4b2, which LDK Server d7e7a2e pins, plus our
-# PaymentReceiveFailed patch, to be offered upstream.
-ldk-node = { git = "https://github.com/amackillop/ldk-node", rev = "b94c8d3f401ddd7d38a1110c888d57dce269522c", default-features = false, features = ["chain-electrum", "storage-filesystem"] }
+# Spec 00, Constraints: upstream main 0fc5565 plus our PaymentReceiveFailed patch, to be
+# offered upstream.
+ldk-node = { git = "https://github.com/amackillop/ldk-node", rev = "ef03aee247221d55f9d6864bcba568ce89c7b92a", default-features = false, features = ["chain-electrum", "storage-filesystem"] }
 # Spec 01, The wallet's store: bundled SQLite 3.54.1, past RUSTSEC-2026-0459.
 rusqlite = { version = "0.41", features = ["bundled"] }
 thiserror = "2"

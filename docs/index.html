@@ -470,11 +470,14 @@ buys a second channel instead, for a channel merely slow to come back
 <dd>LDK Node picks the quote and checks the limit itself, and shows the wallet neither, so the
 user cannot tell how far to raise the limit; an LDK Node API that returns the menu and buys a
 chosen quote would settle it (<a href="../specs/00-overview.md#open-questions">spec 00, Open
-Questions</a>). Nor does the wallet make an amountless LSPS2 invoice: LDK Node's amountless path
-checks only the rate, so the total limit could not hold (<code class="commit">84cec8b</code>).</dd>
+Questions</a>). Nor does the wallet make an amountless LSPS2 invoice: LDK Node can hold one to
+the total limit only once the payment arrives, not before the invoice exists
+(<code class="commit">84cec8b</code>;
+<a href="../specs/00-overview.md#fees-the-user-sets">spec 00, Fees the user sets</a>).</dd>
 <dt id="s-503">An amount the LSP will not serve answers 503, as if the LSP were down.</dt>
 <dd>LDK Node gives one error for an LSPS2 request that timed out and for one the LSP made no
-offer for, so the API cannot tell an amount outside every quote's range from an outage
+offer for, so the API cannot tell an amount outside every quote's range, or an expiry longer
+than any quote stays valid, from an outage
 (<a href="../specs/01-surfaces.md#evidence">spec 01, Evidence</a>).</dd>
 </dl>
 </div>
@@ -565,7 +568,7 @@ find the earlier attempt's reason (<a href="../specs/01-surfaces.md#invoices-and
 <div class="block today">
 <p>Spec 00 has the wallet route from a Rapid Gossip Sync snapshot, so a cold start can pay at
 once. The wallet sets no gossip source, so LDK Node falls back to gossip from its peers, and
-its only peer is the LSP (<code>src/builder.rs:2293</code> at LDK Node <code>b94c8d3</code>).
+its only peer is the LSP (<code>src/builder.rs:2387</code> at LDK Node <code>ef03aee</code>).
 On regtest the only route is through the LSP anyway.</p>
 </div>
 <p class="refs">Rules: <a href="../specs/00-overview.md#routing">spec 00, Routing</a>,

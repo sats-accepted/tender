@@ -202,7 +202,8 @@ that can dial a Unix socket.
   for a failure of the wallet's own, such as its node's payment store
   failing to read. LDK Node answers an LSPS2
   request that timed out and one the LSP made no offer for, such as an
-  amount outside its range, with one error, so both are `503` (Evidence).
+  amount outside its range or an expiry longer than every quote's
+  validity allows, with one error, so all are `503` (Evidence).
 - Why a payment failed, on an invoice, a send or an event, is an object
   whose `reason` names it, with its own fields. An LSP that withheld more
   than it quoted is its own `reason`, with the fee withheld and the fee
@@ -312,9 +313,9 @@ the seed or other key material.
 | The socket's directory is open to other users | The daemon refuses to start, naming the directory | Unaffected; nothing moved |
 | The CLI stops following (Ctrl-C, a closed terminal) | Nothing in the daemon changes: the invoice stays open, the send goes on | Unaffected |
 | The daemon restarts | Events in between are not replayed; the CLI reads state again | Unaffected |
-| The chain source is unreachable when the daemon starts | The daemon refuses to start, naming LDK Node's error: `Node::start` connects to it and asks it for fee rates first (Evidence) | Unaffected; nothing moved |
+| The chain source is unreachable when the daemon starts | The daemon refuses to start, naming LDK Node's error: `Node::start` connects to it, asks it for fee rates and syncs the Lightning wallet from it first (Evidence) | Unaffected; nothing moved |
 | The chain source stops answering a running daemon | The balance answers from the node's last chain view, `synced_at` saying when; the CLI warns once that is older than the age the user sets. A close the LSP tells the node of over their connection is seen; one it does not, and every confirmation, is not seen until the chain source answers | The wallet's while the outage is shorter than the `to_self_delay` the wallet set the LSP. Past it, a revoked commitment the LSP broadcast can go unpunished, and what it took becomes the LSP's (Evidence) |
-| A balance is read just after the daemon starts | Until both wallets' first background syncs end, the balance is the chain view the node last persisted and `synced_at` is from the run before, or null on a node's first start; the CLI warns if it is older than the age the user sets, or null | Unaffected |
+| A balance is read just after the daemon starts | The Lightning wallet syncs as the node starts; until the on-chain wallet's first background sync ends, the balance is the on-chain view the node last persisted and `synced_at` is from the run before, or null on a node's first start; the CLI warns if it is older than the age the user sets, or null | Unaffected |
 | The wallet's records are lost, the node's store kept | No invoice the wallet made can be read, open or ended, and why payments failed is gone. A payment to an open invoice is still claimed, since claiming needs no record of the wallet's (Evidence) | The wallet's, once claimed; the payer's until then |
 | An invoice's record holds something that is not one | Reading that invoice answers a `500` naming the record. The wallet records nothing to it, so a failed payment's reason is not kept, and its events still go out | Unaffected; a payment to it is still claimed |
 | The wallet's store cannot be read or written as the event loop records an event | The wallet's events stop: the event being recorded is left unhandled and replays on the next start, and `/events` answers `503` naming the record | Unaffected; a payment is still claimed, and recorded when its event replays |
@@ -351,8 +352,8 @@ its BOLT11 send, read on 2026-11-19.
   the `ChannelMonitor` state" (`ChannelManager` docs, "# Persistence",
   `lightning/src/ln/channelmanager.rs:2753-2769` at `d7a9806`).
 - LDK Node builds its `ChainMonitor` deferred
-  (`ChainMonitor::new_async_beta(..., true)`, `src/builder.rs:2009-2021` at
-  `b94c8d3`). Deferred, monitor updates "are queued internally and must be
+  (`ChainMonitor::new_async_beta(..., true)`, `src/builder.rs:2090-2102` at
+  `ef03aee`). Deferred, monitor updates "are queued internally and must be
   flushed by the caller", which "allows the caller to ensure that the
   [`ChannelManager`] is persisted before its associated monitors, avoiding
   the risk of force closures from a crash between monitor and channel
@@ -360,15 +361,15 @@ its BOLT11 send, read on 2026-11-19.
   `d7a9806`). LDK's background processor writes the manager, then flushes
   the monitor operations queued before it
   (`lightning-background-processor/src/lib.rs:1133-1150` at `d7a9806`).
-- Neither LDK Node `b94c8d3` nor lightning-persister `d7a9806` locks its
+- Neither LDK Node `ef03aee` nor lightning-persister `d7a9806` locks its
   storage dir: `build_with_fs_store` opens `fs_store` under it with no lock
-  (`src/builder.rs:791-799`), and neither `src/` calls `flock`, `try_lock`
+  (`src/builder.rs:811-819`), and neither `src/` calls `flock`, `try_lock`
   or `lock_exclusive` on a file.
 - LDK Node can stop while a store write it started is still running. Its
   channel monitor writes are spawned through `RuntimeSpawner`
   (`MonitorUpdatingPersisterAsync`, `lightning/src/util/persist.rs:1267-1329`
   at `d7a9806`), as cancellable tasks (`src/runtime.rs:117-142`, `397-411`
-  at `b94c8d3`), and `stop` cancels those (`src/lib.rs:896`). A write task
+  at `ef03aee`), and `stop` cancels those (`src/lib.rs:1006`). A write task
   polled before the stop has already handed the write, with a clone of the
   filesystem store's inner state, to `spawn_blocking`, which a cancelled
   task does not stop (`lightning-persister/src/fs_store/common.rs:663-689`
@@ -405,11 +406,19 @@ its BOLT11 send, read on 2026-11-19.
   refuses one whose earlier record is pending or succeeded with
   `DuplicatePayment`; when LDK refuses the send as it begins, other than
   as a duplicate, it records the payment `Failed` and returns
-  `PaymentSendingFailed` (`send_internal`, `src/payment/bolt11.rs:200-300`
-  at `b94c8d3`).
+  `PaymentSendingFailed` (`send_internal`, `src/payment/bolt11.rs:156-254`
+  at `ef03aee`).
 - LDK Node's LSPS2 client answers a request the LSP did not answer in time
-  with `Error::LiquidityRequestFailed` (`src/liquidity/client/lsps2.rs:278-290`,
-  `325-337` at `b94c8d3`), the error it gives a request the LSP refused.
+  with `Error::LiquidityRequestFailed` (`src/liquidity/client/lsps2/mod.rs:904-916`
+  for the fee request, `961-973` for the buy, at `ef03aee`), the error it
+  gives a request the LSP refused (`mod.rs:100-107`). It tries a timed-out
+  negotiation, or one the LSP refused with bLIP-52's error 201, up to 3
+  times (`LEASE_NEGOTIATION_MAX_ATTEMPTS`, `mod.rs:76`, `85-91`,
+  `483-505`), each with a 5 s timeout (`src/liquidity/mod.rs:52`). It
+  takes only a quote valid for the invoice's expiry plus 10 minutes and the
+  5 s timeout (`min_lease_validity_secs`, `opening_fee_params_valid_for`,
+  `mod.rs:133-155`), and LDK Node `179b4b2`'s LSPS2 service quotes 24 hours
+  ahead (`LSPS2_GETINFO_REQUEST_EXPIRY`, `src/liquidity/service/lsps2.rs:29`).
 - rusqlite 0.41.1 with its `bundled` feature builds `libsqlite3-sys` 0.39.1,
   which bundles SQLite 3.54.1 (`sqlite3/sqlite3.h:149`), both crates under
   MIT; read 2026-11-20. RUSTSEC-2026-0459 lists `libsqlite3-sys`
@@ -422,9 +431,9 @@ its BOLT11 send, read on 2026-11-19.
   `-shm` file with the database's `st_mode & 0777` (`unixOpenSharedMemory`,
   `sqlite3.c:45688`).
 - Cargo links one package per `links` key, and `libsqlite3-sys` declares
-  `links = "sqlite3"`. LDK Node `b94c8d3`'s `storage-sqlite` takes rusqlite
-  0.31 (`Cargo.toml:109`), so it cannot build beside rusqlite 0.41 until
-  the fork moves to it (spec 00, Evidence).
+  `links = "sqlite3"`. LDK Node `ef03aee`'s `storage-sqlite` takes rusqlite
+  `>=0.31.0, <0.40.0` (`Cargo.toml:110`), so it cannot build beside rusqlite
+  0.41 until the fork moves to it (spec 00, Evidence).
 - SQLite's write-ahead log: "The WAL file is part of the persistent state of
   the database and should be kept with the database if the database is
   copied or moved", and "WAL does not work over a network filesystem"
@@ -438,27 +447,30 @@ its BOLT11 send, read on 2026-11-19.
   2026-11-20).
 - LDK Node syncs in the background by default: `ElectrumSyncConfig::default`
   sets `background_sync_config: Some(BackgroundSyncConfig::default())`
-  (`src/config.rs:698-706` at `b94c8d3`), every 30 s for the Lightning wallet
-  and 80 s for the on-chain one (`src/config.rs:28-29`).
+  (`src/config.rs:784-792` at `ef03aee`), every 30 s for the Lightning wallet
+  and 80 s for the on-chain one (`src/config.rs:29-30`).
 - LDK Node's background loop awaits each sync in turn, the fee-rate update
   every 10 min among them, and drops its result, `let _ =
   self.sync_onchain_wallet(..)` and `let _ = self.sync_lightning_wallet(..)`
-  (`src/chain/mod.rs:414-437` at `b94c8d3`); the sync logs its failure
-  (`src/chain/electrum.rs:556-564`). A sync that succeeds sets the wallet's
+  (`src/chain/mod.rs:566-590` at `ef03aee`); the sync logs its failure
+  (`src/chain/electrum.rs:586-594`). A sync that succeeds sets the wallet's
   time in `NodeStatus` (`latest_onchain_wallet_sync_timestamp`,
-  `src/chain/electrum.rs:205-214`;
-  `latest_lightning_wallet_sync_timestamp`, `277-286`), documented as `None`
-  until the wallet has synced (`src/lib.rs:2457-2466`). The times are
+  `src/chain/electrum.rs:215-224`;
+  `latest_lightning_wallet_sync_timestamp`, `297-306`), documented as `None`
+  until the wallet has synced (`src/lib.rs:2984-2993`). The times are
   persisted with the node's metrics (`update_and_persist_node_metrics`,
-  `src/io/utils.rs:479-500`) and read back when the node is built
-  (`src/builder.rs:1583`). `Node::start` connects to the Electrum server
-  (`chain_source.start`, `src/lib.rs:329`; `ElectrumClient::from_config`,
-  `src/chain/electrum.rs:500-504`) and blocks on the fee-rate update and the
-  zero-fee-commitment support check (`src/lib.rs:357-370`), failing if
-  either fails, but on no wallet sync; the loop's wallet intervals come from
-  `tokio::time::interval`, whose "first tick completes immediately" (tokio
-  1.54.1, `src/time/interval.rs:8-9`), so a node syncs once it starts but
-  serves its last persisted view until both wallets' syncs end.
+  `src/io/utils.rs:480-501`) and read back when the node is built
+  (`src/builder.rs:1626`). `Node::start` connects to the Electrum server
+  (`chain_source.start`, `src/lib.rs:340`; `ElectrumClient::from_config`,
+  `src/chain/electrum.rs:531-535`), then blocks on the fee-rate update, the
+  zero-fee-commitment support check and a Lightning wallet sync
+  (`initialize_wallets`, `src/chain/mod.rs:408-455`, called at
+  `src/lib.rs:421-431`), failing the start if any fails
+  (`src/lib.rs:317-326`), but on no on-chain sync. The loop's wallet
+  intervals come from `tokio::time::interval`, whose "first tick completes
+  immediately" (tokio 1.54.1, `src/time/interval.rs:8-9`), so a node serves
+  its last persisted on-chain view until the on-chain wallet's first sync
+  ends.
 - BOLT 3, "`to_local` Output": the output paying the broadcaster of a
   commitment is spendable by it only after `to_self_delay`, while "If a
   revoked commitment transaction is published, the other party can spend
@@ -466,19 +478,21 @@ its BOLT11 send, read on 2026-11-19.
   longer than the delay it set the LSP cannot punish a revoked state the
   LSP broadcast.
 - LDK Node creates no payment record when it makes a BOLT11 invoice
-  (`receive_inner`, `src/payment/bolt11.rs:102-124` at `b94c8d3`). It
+  (`receive_inner`, `src/payment/bolt11.rs:90-114` at `ef03aee`). It
   creates one when a payment to the invoice is claimable
-  (`src/event.rs:1121`, `1168-1205`), after its checks on a skimmed fee
-  (`src/event.rs:998-1063`), so a first payment refused for its fee leaves
-  no record. Inference: the store cannot say which invoices are open, nor
+  (`src/event.rs:1567`, `1614-1649`), after its checks on a skimmed fee
+  (`src/event.rs:1432-1491`) and on unknown required TLVs (`1361-1378`), so
+  a first payment refused for either leaves no record. The record's amount
+  is net of the fee the LSP withheld (`src/event.rs:1636`;
+  `src/payment/store.rs:68-76`). Inference: the store cannot say which invoices are open, nor
   hold why a first payment failed; the wallet records both.
 - LDK Node's `PaymentDetails` has no field for why a payment failed
-  (`src/payment/store.rs:62-86` at `b94c8d3`); the reason is only on the
+  (`src/payment/store.rs:61-91` at `ef03aee`); the reason is only on the
   `PaymentFailed` event.
 - An arriving payment to an invoice the node made carries its preimage in
   `PaymentPurpose::Bolt11InvoicePayment`; LDK Node refuses as unknown only
-  a payment with no record and no preimage (`src/event.rs:1065-1084` at
-  `b94c8d3`). Inference: claiming needs no record of the wallet's own.
+  a payment with no record and no preimage (`src/event.rs:1513-1532` at
+  `ef03aee`). Inference: claiming needs no record of the wallet's own.
 - unix(7) (Linux man-pages 6.20, 2026-02-08), "Pathname socket ownership
   and permissions": "In the Linux implementation, pathname sockets honor
   the permissions of the directory they are in." "On Linux, connecting to

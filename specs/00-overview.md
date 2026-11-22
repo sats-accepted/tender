@@ -169,8 +169,9 @@ see channels.
   set per receive, are later choices for a user who wants a tighter bound
   (Open Questions).
 - A receive that may need inbound capacity has an amount; the wallet issues
-  no amountless LSPS2 invoice, since LDK Node's amountless path cannot
-  enforce the maximum total before the invoice exists (Evidence).
+  no amountless LSPS2 invoice, since LDK Node can hold an amountless
+  receive to the maximum total only once the payment arrives, failing it
+  back, not before the invoice exists (Evidence).
 
 ### Routing
 
@@ -277,7 +278,9 @@ service.
   hold (Open Questions). Both run
   the same revision, and LDK Server is built against it: splicing moved
   feature bits between LDK 0.2 and 0.3 (Optech Newsletter #392), and two
-  ends on different revisions can fail to splice. Where the wallet needs
+  ends on different revisions can fail to splice. While one end has moved
+  and the other has not, both must still resolve the same LDK revision,
+  which is what carries the feature bits (Evidence). Where the wallet needs
   LDK Node to do more, it pins that revision plus its own patches, carried
   in a fork and offered upstream, which change what LDK Node tells the
   wallet and nothing it says to a peer. Every pre-release dependency is
@@ -370,7 +373,12 @@ read on 2026-11-22 or later say so.
   quote with the lowest `proportional` and ignores `min_fee_msat`
   (`lsps2.rs:139-172`). Inference: on a receive with an amount, the wallet
   can enforce only that one number, and cannot name the quote
-  or the range it was refused on. Line numbers are `179b4b2`'s.
+  or the range it was refused on. Line numbers are `179b4b2`'s. At
+  `ef03aee` the amountless path ranks quotes by `proportional`, checks only
+  `min_fee_msat` against the configured total before the invoice exists
+  (`variable_lease_fees`, `src/liquidity/client/lsps2/state.rs:514-530`),
+  and records the total in the invoice for the check on arrival
+  (`src/liquidity/client/lsps2/mod.rs:375-379`).
 - LDK Node main moved the LSPS2 fee limit from each receive call to the
   node's configuration: "Move LSPS2 fee policy out of individual BOLT11
   receive calls and into node configuration" (`1299d90`, in ldk-node#999,
@@ -560,7 +568,8 @@ read on 2026-11-22 or later say so.
   LDK Node `179b4b2`: LDK handles `splice_init` itself
   (`internal_splice_init`, `lightning/src/ln/channelmanager.rs:13673-13729`),
   LDK Node turns LDK's `reject_inbound_splices` (default true,
-  `lightning/src/util/config.rs:1152`) off (`src/config.rs:519`), and an
+  `lightning/src/util/config.rs:1152`) off (`src/config.rs:519`; 605 at
+  `ef03aee`), and an
   acceptor with nothing queued contributes nothing
   (`lightning/src/ln/channel.rs:13940`). LDK refuses no splice by channel
   type (`splice_channel`, `channel.rs:13209-13300`; `validate_splice_init`,
@@ -569,8 +578,9 @@ read on 2026-11-22 or later say so.
   reads the invoice's payment metadata, not the channel (`src/event.rs:998-1040`
   at `b94c8d3`), and `accept_underpaying_htlcs` is a channel config
   override set when the channel is accepted (`event.rs:1764` at `b94c8d3`,
-  1642 at `179b4b2`). Inference:
-  the wallet checks the fee withheld over a splice as over an open.
+  1642 at `179b4b2`; both hold at `ef03aee`, at `src/event.rs:1432-1487`
+  and `2241`). Inference: the wallet checks the fee withheld over a splice
+  as over an open.
 - A splice transaction is version 2 (`lightning/src/ln/interactivetxs.rs:323`
   at `d7a9806`), and so is an open's funding transaction: LDK Node's
   `create_funding_transaction` (`src/wallet/mod.rs:1919` at `0fc5565`) sets
@@ -648,7 +658,8 @@ read on 2026-11-22 or later say so.
   `lightning/src/ln/channel.rs:15857-15899` at `d7a9806`), and supports
   `anchors_zero_fee_htlc_tx` by default (`lightning/src/util/config.rs:273`),
   which LDK Node `179b4b2` leaves on. LDK Node's `OpenChannelRequest` handler reads the type only
-  to size its anchor reserve (`src/event.rs:1560-1700`). Inference: the
+  to size its anchor reserve (`src/event.rs:1560-1700`). The same holds at
+  `ef03aee` (`src/config.rs:603-604`; `src/event.rs:2159-2300`). Inference: the
   wallet accepts a `static_remotekey` or `anchors_zero_fee_htlc_tx` channel
   from the LSP, both of which carry a commitment feerate.
 - LDK Node `179b4b2` fails back an inbound payment whose withheld fee is
@@ -657,7 +668,10 @@ read on 2026-11-22 or later say so.
   (`src/event.rs:1079-1111`), so `fail_claimable_payment`'s update finds no
   record, and no event is queued. The only trace is a log line, until the
   wallet's fork's `PaymentReceiveFailed`, which reports it as
-  `ExcessiveSkimmedFee` with the fee withheld and the limit.
+  `ExcessiveSkimmedFee` with the fee withheld and the limit. Re-read at
+  `ef03aee` (2026-11-23): the check (`src/event.rs:1432-1490`) still runs
+  ahead of the insert (`1620-1650`), and upstream main `0fc5565` still
+  queues no event (its `HTLCHandlingFailed` arm, `src/event.rs:1974-1979`).
 - LDK's `RouteParametersConfig::max_total_routing_fee_msat` bounds the fees
   of a route and of the paths tried on its retries; "values below a few sats
   may result in some paths being spuriously ignored"
@@ -682,27 +696,38 @@ read on 2026-11-22 or later say so.
   `PaymentFailed` (`event.rs:1474-1525`). The paths that fail an inbound
   payment back mark its record failed with no event at all
   (`fail_claimable_payment`, `event.rs:679-696`). The wallet's LDK Node fork
-  queues `PaymentReceiveFailed` for those (below). Inference: a wallet that
+  queues `PaymentReceiveFailed` for those (below). Re-read at `ef03aee`
+  (2026-11-23), the ordering holds (`src/event.rs:1895-1944`, `1946-2016`,
+  `2020-2071`), and fewer paths write the record: only the skimmed-fee
+  refusals (`fail_claimable_payment`, `962-979`) and an unknown preimage
+  (`1766-1791`) mark it failed, while a circular or duplicate payment, an
+  unknown hash and an unknown required TLV leave it as it was
+  (`1361-1378`, `1380-1393`, `1417-1428`, `1520-1532`); the fork's event
+  covers all of them (`2087-2110`). Inference: a wallet that
   reads the store on each event, and takes failures from that event, sees
   every settlement and every failure without polling.
-- The wallet's LDK Node is `b94c8d3` on the maintainer's fork
-  (`github.com/amackillop/ldk-node`, branch `inbound-payment-failed`):
-  upstream `179b4b2` plus one commit, to be offered upstream, that queues
-  `Event::PaymentReceiveFailed` from LDK's `HTLCHandlingFailed` with a
-  `Receive` type, carrying a `PaymentReceiveFailureReason` that names LDK
+- The wallet's LDK Node is `ef03aee` on the maintainer's fork
+  (`github.com/amackillop/ldk-node`, branch `wallet-main`): upstream main
+  `0fc5565` (2026-11-19) plus one commit, to be offered upstream, that
+  queues `Event::PaymentReceiveFailed` from LDK's `HTLCHandlingFailed` with
+  a `Receive` type, carrying a `PaymentReceiveFailureReason` that names LDK
   Node's own refusals, `ExcessiveSkimmedFee { counterparty_skimmed_fee_msat,
-  max_total_opening_fee_msat }` among them (`src/event.rs`). It changes no
+  max_total_opening_fee_msat }` and `UnknownRequiredTlv { tlv_type }` among
+  them (`src/event.rs:619-649`). The earlier pin, `b94c8d3` on branch
+  `inbound-payment-failed`, is the same change on upstream `179b4b2`. Both
+  resolve LDK `d7a9806` (`Cargo.toml:89-96` at each), so a wallet on
+  `ef03aee` and an LSP on `179b4b2` negotiate the same feature bits. It changes no
   message to a peer. LDK raises `HTLCHandlingFailed` for every inbound HTLC
   it fails back, `fail_htlc_backwards` included
   (`lightning/src/ln/channelmanager.rs:9366-9390` and
   `fail_htlc_backwards_internal` at `d7a9806`). The event is `Event` variant
-  255 (`src/event.rs:411` at `b94c8d3`), clear of the numbers upstream
+  255 (`src/event.rs:610` at `ef03aee`), clear of the numbers upstream
   assigns next: `Event`'s reader fails on a variant it does not know
   (`DecodeError::UnknownRequiredFeature`,
   `lightning/src/util/ser_macros.rs:1315` at `d7a9806`). Renumbering it
   upstream needs a drained queue or a reader that also accepts 255. The fork
   keeps a reason in memory until its event is queued
-  (`src/event.rs:1640-1662`), so a replay within one run still carries it;
+  (`src/event.rs:2087-2109`), so a replay within one run still carries it;
   after a restart a replay reports `Other`. Inference from LDK handling each
   event in turn (`process_events_body!`,
   `lightning/src/ln/channelmanager.rs:3541-3600` at `d7a9806`), unchecked on
@@ -712,8 +737,8 @@ read on 2026-11-22 or later say so.
 - RUSTSEC-2026-0543 (2026-09-14, informational "unmaintained", no patched
   version; chronotope/chrono#1768) marks every chrono release unmaintained,
   with jiff and time as alternatives. The wallet does not depend on chrono:
-  LDK Node `179b4b2` does (`Cargo.toml:116`), for log timestamps
-  (`src/logger.rs:19`), and so does lightning-liquidity at `d7a9806`
+  LDK Node `179b4b2` does (`Cargo.toml:116`; 117 at `ef03aee`), for log
+  timestamps (`src/logger.rs:19`), and so does lightning-liquidity at `d7a9806`
   (`Cargo.toml:32`), for LSPS0 timestamps (`src/lsps0/ser.rs:239-274`). No
   issue or pull request on either repository replaces it (GitHub search,
   2026-11-17). `deny.toml` ignores the advisory by ID and bans chrono under
@@ -722,7 +747,9 @@ read on 2026-11-22 or later say so.
   bundled (`Cargo.toml:109`), and the SQLite it bundles is under
   RUSTSEC-2026-0459, fixed in `libsqlite3-sys` 0.39 for `rusqlite` 0.41. Its
   filesystem store (`build_with_fs_store`, `src/builder.rs:791`) needs no
-  SQLite; the wallet uses it.
+  SQLite; the wallet uses it. At `ef03aee` the range is `>=0.31.0, <0.40.0`
+  (`Cargo.toml:110`), still short of 0.41, and the filesystem store is at
+  `src/builder.rs:811`.
 - LDK 0.3 (branch `0.3`, `19d8185`, 2026-11-16) splits the splice depth by
   contribution. `ChannelConfig::inbound_splice_min_depth` is for "a splice
   which we do not contribute any inputs or outputs to" and
@@ -838,9 +865,11 @@ read on 2026-11-22 or later say so.
   feerate would bring back the disagreement this spec rejects. Settled by an
   LDK Node hook that refuses an inbound channel by type, or a check once the
   channel exists and what the wallet does on a mismatch.
-- **The main revision.** Both ends pin LDK Node `179b4b2` (Evidence). Most of
-  the Evidence on LDK Node reads 0.7.1; every claim it makes is re-read at
-  `179b4b2`, coin selection first.
+- **The main revision.** The wallet pins LDK Node main `0fc5565` with its
+  fork commit, and the LSP pins `179b4b2` through LDK Server `d7e7a2e`
+  (Evidence), so the two ends differ until LDK Server moves too. Most of
+  the Evidence on LDK Node reads 0.7.1 or `179b4b2`; every claim it makes
+  is re-read at the pin, coin selection first.
 - **On-chain receive at zero confirmations.** A splice-in of the wallet's own
   coins waits for the LSP's depth. Phoenix avoids this with swap-in-potentiam
   addresses that the user cannot spend alone before a timeout. Settled by a

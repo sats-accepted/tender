@@ -181,12 +181,7 @@ impl Wallet {
                     .map_err(|source| ReceiveError::ChannelInvoice { amount, source }),
                 Route::Lsps2 => node
                     .bolt11_payment()
-                    .receive_via_jit_channel(
-                        amount.0,
-                        &description,
-                        expiry_secs,
-                        Some(limit.cap(amount).0),
-                    )
+                    .receive_via_jit_channel(amount.0, &description, expiry_secs)
                     .map_err(|source| match source {
                         NodeError::LiquidityFeeTooHigh => {
                             ReceiveError::FeeOverLimit { amount, limit }

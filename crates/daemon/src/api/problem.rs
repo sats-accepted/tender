@@ -176,8 +176,9 @@ impl ProblemType {
                 "Give the limit `limit` names in the request, or configure the daemon with it."
             }
             Self::LiquidityFeeOverLimit => {
-                "The LSP asks more than `limit_msat`, the daemon's liquidity-fee limit, or more \
-                 than the amount itself; raise the limit, or receive an amount its fee fits."
+                "The LSP asks more than `limit_msat`, the daemon's liquidity-fee limit or the \
+                 amount itself, whichever is smaller; raise the limit, or receive an amount its \
+                 fee fits."
             }
             Self::LiquidityRequestFailed => {
                 "The LSP did not answer, or offered nothing for this amount; ask again, or try \
@@ -375,8 +376,9 @@ impl From<ReceiveError> for Problem {
                 problem(ProblemType::InvoiceFailed)
             }
             ReceiveError::Description { .. } => problem(ProblemType::DescriptionTooLong),
-            ReceiveError::FeeOverLimit { limit, .. } => {
-                problem(ProblemType::LiquidityFeeOverLimit).with(Field::LimitMsat(limit.0))
+            ReceiveError::FeeOverLimit { amount, limit } => {
+                problem(ProblemType::LiquidityFeeOverLimit)
+                    .with(Field::LimitMsat(limit.cap(*amount)))
             }
             // LDK Node also answers a request that timed out with `LiquidityRequestFailed`.
             ReceiveError::Liquidity {
@@ -469,6 +471,16 @@ mod tests {
         assert_eq!(details.status, 422);
         assert_eq!(details.kind, "/problems/liquidity-fee-over-limit");
         assert_eq!(details.fields["limit_msat"], "5000000");
+    }
+
+    #[test]
+    fn a_fee_over_an_amount_below_the_limit_names_the_amount() {
+        let details = Problem::from(ReceiveError::FeeOverLimit {
+            amount: Msat(1_000),
+            limit: MaxLiquidityFee(Msat(5_000_000)),
+        })
+        .details();
+        assert_eq!(details.fields["limit_msat"], "1000");
     }
 
     #[test]

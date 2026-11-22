@@ -100,9 +100,11 @@ checkout a network of its own to drive by hand with `just wallet`.
   the node, the LSP connection, the chain source and the disk, and passes
   their results in as values. It describes intent as data; the shell
   interprets it. Test the core; the shell should be too simple to fail.
-- **Surfaces are adapters.** The CLI parses input and renders output; it
-  decides nothing. A mobile surface must be able to replace it without
-  touching the core.
+- **Surfaces are adapters.** Every surface (the CLI, the daemon, a future
+  mobile app) translates its medium (flags, HTTP, a screen) into library
+  calls and back, and decides nothing. A decision another surface would
+  also need lives in the library, in the core if it can be pure. The test:
+  would the mobile app, which embeds the library, have to write it again?
 - **Build to a caller.** A type, function, dependency or recipe lands only when
   the current milestone's path calls it, in the same commit or the next. Tests
   are not callers. The node library's public API is a caller of what every

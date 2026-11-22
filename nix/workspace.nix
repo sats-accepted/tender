@@ -218,6 +218,12 @@ let
       dev.args
       // {
         pname = pnameOf dir;
+        # The member it checks, and whether its dev-dependencies are in it: `just rebuilds` holds an
+        # edit's reach against both.
+        passthru = {
+          member = pnameOf dir;
+          devDependencies = true;
+        };
         src = srcFor [ (root + "/clippy.toml") ] (closure [ dir ] ++ closure (devDeps dir));
         cargoArtifacts = chain dev.args dev.deps clippy (allDeps dir);
         cargoExtraArgs = "--locked -p ${pnameOf dir}";
@@ -232,6 +238,10 @@ let
       dev.args
       // {
         pname = pnameOf dir;
+        passthru = {
+          member = pnameOf dir;
+          devDependencies = true;
+        };
         src = srcFor [ ] (closure [ dir ] ++ closure (devDeps dir));
         cargoArtifacts = chain dev.args dev.deps dev.artifacts (allDeps dir);
         cargoExtraArgs = "--locked -p ${pnameOf dir}";
@@ -244,6 +254,7 @@ let
       release.args
       // {
         pname = bin;
+        passthru.member = pnameOf dir;
         src = srcFor [ ] (closure [ dir ]);
         cargoArtifacts = chain release.args release.deps release.artifacts (pathDeps dir);
         cargoExtraArgs = "--locked -p ${pnameOf dir} --bin ${bin}";

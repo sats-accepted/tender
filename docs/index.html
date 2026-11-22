@@ -107,6 +107,7 @@ the map.</p>
 <li><a href="#plumbing">The plumbing</a>: <a href="#events">The event loop, and why it reads the store</a>, <a href="#api">The API and its event stream</a>, <a href="#harness">The regtest harness</a></li>
 <li><a href="#decisions">Decisions</a></li>
 <li><a href="#design-space">Where it sits</a></li>
+<li><a href="#open">What's open</a></li>
 </ol>
 </nav>
 
@@ -959,7 +960,7 @@ beside the wallet's until the fork moves to the same one
 or a Cashu mint, and larger ones in an LDK Node channel. This wallet's only counterparty is the
 LSP, trusted only until a splice confirms, and orange-sdk is pre-release and wired to hosted
 Spark operators on every network. <strong>Costs:</strong> payments smaller than an open or a
-splice can pay for cannot buy capacity (What's open).</p>
+splice can pay for cannot buy capacity (<a href="#open">What's open</a>).</p>
 
 <h3 id="d-daemon">A daemon and an API</h3>
 <p><strong>Chosen:</strong> one long-running daemon per data dir, HTTP and JSON on a Unix socket,
@@ -1061,6 +1062,40 @@ counterparty" and splicing on its roadmap
 2026-10-28; <a href="https://docs.lexe.tech/roadmap/">roadmap</a>, undated). Mutiny shut down at
 the end of 2024 (<a href="https://blog.mutinywallet.com/mutiny-wallet-is-shutting-down/">Mutiny</a>,
 2024-08-05).</li>
+</ul>
+</section>
+
+<section id="open">
+<h2>What's open</h2>
+<p>Design questions no topic above holds. Each but the fee limits is in its spec's Open
+Questions with what would settle it; no spec asks the fee-limit question yet.</p>
+<ul>
+<li><strong>Recovery from the seed alone.</strong> Channel state cannot be rebuilt from the
+seed, so a lost device with only the seed kept does not bring the channel back. Which backup
+the wallet keeps (LDK peer storage with the LSP, a static channel backup, or a copy elsewhere)
+needs its own spec (<a href="../specs/00-overview.md#open-questions">spec 00</a>).</li>
+<li><strong>Fee limits on a fresh setup.</strong> Every limit is the user's and none is a
+constant in code, so a setup with no limits configured refuses every receive and send. No spec
+asks how a surface proposes limits for the user to accept, as Phoenix ships a default cap the
+user can change (<a href="#design-space">Where it sits</a>).</li>
+<li><strong>Micropayments.</strong> Every open or splice costs an on-chain transaction, and
+the LSP sets its minimum payment size at what one can pay for, so small payments cannot buy
+capacity, and a receive that does pays at least the LSP's minimum fee: 1,000 sat on 50,000 on
+the harness. Settled by a spec of its own, under the rule that the LSP is the only
+counterparty, or by changing that rule for a trust-minimized backend such as Spark or Ark
+(<a href="../specs/00-overview.md#open-questions">spec 00</a>).</li>
+<li><strong>On-chain receive at zero confirmations.</strong> A splice of the wallet's own coins
+waits for the LSP's depth, since the wallet could double-spend them; Phoenix avoids the wait
+with swap-in-potentiam addresses, then a zero-conf splice
+(<a href="https://acinq.co/blog/phoenix-swaproot">ACINQ, 2024-02-23</a>;
+<a href="../specs/00-overview.md#open-questions">spec 00</a>).</li>
+<li><strong>Waking a phone.</strong> The LSP holds an incoming payment while an LSPS5
+notification wakes the app, which keeps the payer waiting; how long, and who runs the
+notification delivery service, wait for measurements on target phones and the mobile spec
+(<a href="../specs/00-overview.md#open-questions">spec 00</a>).</li>
+<li><strong>The chain source.</strong> Electrum in front of Bitcoin Core, as the harness runs,
+or rbitcoin, a pre-1.0 node that serves Electrum itself; and whether the LSP's node may rely on
+it (<a href="../specs/00-overview.md#open-questions">spec 00</a>).</li>
 </ul>
 </section>
 

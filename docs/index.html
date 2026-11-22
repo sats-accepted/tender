@@ -106,6 +106,7 @@ the map.</p>
 <li><a href="#payment">The life of a payment</a>: <a href="#receiving">Receiving</a>, <a href="#sending">Sending</a>, <a href="#balance">The one balance</a></li>
 <li><a href="#plumbing">The plumbing</a>: <a href="#events">The event loop, and why it reads the store</a>, <a href="#api">The API and its event stream</a>, <a href="#harness">The regtest harness</a></li>
 <li><a href="#decisions">Decisions</a></li>
+<li><a href="#design-space">Where it sits</a></li>
 </ol>
 </nav>
 
@@ -976,6 +977,91 @@ generated clients for every surface.</p>
 <a href="../specs/00-overview.md#failure-modes">Failure Modes</a> for who holds the funds in each
 case, <a href="../specs/00-overview.md#constraints">Constraints</a>;
 <a href="../specs/01-surfaces.md#motivation">spec 01, Motivation</a>.</p>
+</section>
+
+<section id="design-space">
+<h2>Where it sits</h2>
+<p>Lightning wallets differ mostly in who holds the keys to the user's bitcoin and where
+inbound capacity comes from. Every fact below about another project was read on 2026-11-20
+from the source beside it; facts about third parties decay, so check the source before
+relying on one. Each row goes by the system's own statement of what it trusts: spec 00 calls
+Spark a trusted backend in its Motivation and a trust-minimized one in its Open Questions, and
+orange-sdk's README calls its Spark backend custodial.</p>
+<div class="scroll">
+<table>
+<thead><tr><th>Wallet</th><th>Keys</th><th>Inbound capacity</th><th>What the user sees</th><th>Trusted beyond the protocol</th></tr></thead>
+<tbody>
+<tr><td>This wallet</td><td>User</td><td>One LSP, LSPS2, then splices (spec)</td><td>One channel, one balance</td><td>The LSP, until a zero-conf open or splice confirms, and more (<a href="#d-trust">Decisions</a>)</td></tr>
+<tr><td>Phoenix</td><td>User</td><td>ACINQ, on-the-fly funding by splice</td><td>One channel, no on-chain balance</td><td>ACINQ, until a funding transaction confirms</td></tr>
+<tr><td>Spark wallets</td><td>User and operators, statechain</td><td>A Spark Service Provider gateways Lightning</td><td>A Spark balance</td><td>At least one operator deleting its old key share</td></tr>
+<tr><td>Cashu</td><td>The mint</td><td>The mint's own Lightning node</td><td>Ecash tokens</td><td>The mint, for everything</td></tr>
+<tr><td>orange-sdk</td><td>A trusted backend below a limit, user above</td><td>Spark or Cashu, then an LDK Node channel</td><td>Trusted and Lightning balances, summed</td><td>The backend, for balances under the limit</td></tr>
+<tr><td>Ark (bark, arkd)</td><td>User, with the Ark server</td><td>The Ark server's Lightning gateway</td><td>One off-chain balance of VTXOs</td><td>The server, after a VTXO expires unrefreshed</td></tr>
+<tr><td>Custodial (Strike)</td><td>The company</td><td>The company</td><td>An account balance</td><td>The company, for everything</td></tr>
+</tbody>
+</table>
+</div>
+<ul>
+<li><strong>Phoenix</strong>, the bar this wallet sets itself, gives "each user ... only one
+channel" and resizes it by splicing (<a href="https://acinq.co/blog/phoenix-splicing-update">ACINQ,
+2023-07-11</a>). A channel made by an incoming payment "requires trust until the funding tx is
+confirmed", "there is no on-chain balance", and by default Phoenix refuses an incoming payment
+whose fee is over 5,000 sat or 50% of the amount (<a href="https://phoenix.acinq.co/faq">Phoenix
+FAQ</a>, undated). Its
+funding protocol, on-the-fly funding, is <a href="https://github.com/lightning/blips/pull/36">lightning/blips#36</a>,
+an open pull request LDK does not implement; this wallet speaks LSPS2, so any LSP serving LSPS2
+with the splice option proposed in <a href="https://github.com/lightning/blips/pull/65">lightning/blips#65</a>
+could serve it.</li>
+<li><strong>Cashu</strong>: "Ecash wallets are always custodial ... the keys that control the
+actual satoshis on-chain are at the mint"
+(<a href="https://github.com/cashubtc/docs.cashu.space/blob/main/src/pages/faq.mdx">Cashu FAQ</a>,
+2026-09-23), and Lightning goes in and out through the mint's own invoices
+(<a href="https://github.com/cashubtc/nuts/blob/main/04.md">NUT-04</a>,
+<a href="https://github.com/cashubtc/nuts/blob/main/05.md">NUT-05</a>).</li>
+<li><strong>Spark</strong> moves UTXO ownership off-chain by key updates with a federation of
+operators, under a "1-of-N trust assumption" with "unilateral exit capability through
+pre-signed timelock transactions", and reaches Lightning through a Spark Service Provider
+(<a href="https://github.com/buildonspark/spark/blob/main/.claude/CLAUDE.md">the Spark
+repository's architecture notes</a>, written for coding agents, 2026-07-08; its documentation
+site could not be read).</li>
+<li><strong>orange-sdk</strong>, from the LDK project, keeps balances under
+<code>trusted_balance_limit</code>, 100,000 sat by default, in Spark or Cashu and larger ones in
+an LDK Node channel, and lists its Spark backend as "Custodial Lightning wallet (default)". It
+is not on crates.io; its last tag is <code>v0.1.0-alpha.1</code> of 2025-09-15
+(<a href="https://github.com/lightningdevkit/orange-sdk/blob/master/README.md">README</a>,
+2026-11-04; <a href="https://github.com/lightningdevkit/orange-sdk/tags">tags</a>).</li>
+<li><strong>Ark</strong> keeps funds in VTXOs that "have an expiry time, before which each vtxo
+has to be either spent or refreshed", after which "the server can sweep the tree"
+(<a href="https://delvingbitcoin.org/t/1602">Delving Bitcoin 1602</a>, 2025-04-15); in
+Second's bark they last 28 days, or 1 to 3 from a Lightning receive
+(<a href="https://gitlab.com/ark-bitcoin/docs/-/blob/master/learn/lifetime.mdx">bark docs</a>,
+2026-09-30), with the server as their Lightning gateway
+(<a href="https://gitlab.com/ark-bitcoin/docs/-/blob/master/learn/payments-lightning.mdx">bark
+docs</a>, 2026-10-13); Ark Labs' arkd says "DO NOT ATTEMPT TO USE IN PRODUCTION"
+(<a href="https://github.com/arkade-os/arkd">arkd</a>, 2026-11-10). This wallet's funds have no
+expiry; what an LSP can take from a wallet that stays offline is in the Failure Modes of
+<a href="../specs/00-overview.md#failure-modes">spec 00</a> and
+<a href="../specs/01-surfaces.md#failure-modes">spec 01</a>.</li>
+<li><strong>Custodial wallets</strong> hold the bitcoin: "Strike holds your bitcoin in full
+reserve" (<a href="https://strike.me/en/faq/where-is-my-bitcoin-held/">Strike FAQ</a>,
+undated), and Wallet of Satoshi is custodial where it offers that and self-custodial through
+Spark elsewhere (<a href="https://www.walletofsatoshi.com/disclosure">disclosure v1.23</a>,
+2026-08-25).</li>
+<li><strong>Other wallets on LDK.</strong> Bitkit's LSP no longer sells channels and Lightning
+without one now goes through Spark, so users with an older channel will see two Lightning
+balances (<a href="https://github.com/synonymdev/bitkit-android/pull/1696">bitkit-android#1696</a>,
+2026-10-28; <a href="https://github.com/synonymdev/bitkit-android/pull/1697">#1697</a>,
+2026-11-11; <a href="https://github.com/synonymdev/bitkit-android/issues/1768">#1768</a>,
+2026-11-04). Alby Hub leases capacity from several LSPs, recommends more than one channel, and
+shows Lightning and on-chain balances apart (<a href="https://github.com/getAlby/hub">Alby
+Hub</a> v1.24.8, 2026-11-19; <a href="https://guides.getalby.com/user-guide/alby-hub/node/increase-receiving-capacity">Alby
+guide</a>, undated). Lexe, closest in shape, has its LSP as "the user's sole channel
+counterparty" and splicing on its roadmap
+(<a href="https://github.com/lexe-app/lexe-public/blob/master/SECURITY.md">SECURITY.md</a>,
+2026-10-28; <a href="https://docs.lexe.tech/roadmap/">roadmap</a>, undated). Mutiny shut down at
+the end of 2024 (<a href="https://blog.mutinywallet.com/mutiny-wallet-is-shutting-down/">Mutiny</a>,
+2024-08-05).</li>
+</ul>
 </section>
 
 <footer>

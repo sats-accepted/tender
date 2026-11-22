@@ -103,6 +103,7 @@ the map.</p>
 <li><a href="#surprises">Surprises at a glance</a></li>
 <li><a href="#idea">The idea</a></li>
 <li><a href="#architecture">Architecture</a>: <a href="#crates">The crates</a>, <a href="#processes">Processes</a></li>
+<li><a href="#payment">The life of a payment</a>: <a href="#receiving">Receiving</a>, <a href="#sending">Sending</a>, <a href="#balance">The one balance</a></li>
 </ol>
 </nav>
 
@@ -114,6 +115,14 @@ the map.</p>
 <li><a href="#s-exit">walletd exits without shutting its runtime down.</a></li>
 <li><a href="#s-regtest">The wallet runs on regtest only, and listens on no port.</a></li>
 <li><a href="#s-nfs">A data dir on a network filesystem is refused, or worse.</a></li>
+<li><a href="#s-open-past-expiry">An invoice past its expiry still reads <code>open</code>.</a></li>
+<li><a href="#s-failed-back">A payment that fails does not fail its invoice.</a></li>
+<li><a href="#s-wait">Right after a start, a send or receive hangs for up to 30 seconds.</a></li>
+<li><a href="#s-quote">A refusal for the fee names the user's cap, not what the LSP asked.</a></li>
+<li><a href="#s-503">An amount the LSP will not serve answers 503, as if the LSP were down.</a></li>
+<li><a href="#s-send-fails-at-once">A send that fails at once is an error, and then reads back as failed.</a></li>
+<li><a href="#s-no-reason">A failed send can read back with no reason.</a></li>
+<li><a href="#s-chain-source">walletd will not start while its chain source is down, yet runs on through an outage.</a></li>
 </ul>
 </section>
 
@@ -343,6 +352,245 @@ this, and the desktop daemon registers no webhook.</p>
 <p class="refs">Rules: <a href="../specs/01-surfaces.md#processes">spec 01, Processes</a>,
 <a href="../specs/01-surfaces.md#boundaries">Boundaries</a>,
 <a href="../specs/00-overview.md#waking-a-mobile-surface">spec 00, Waking a mobile surface</a>.</p>
+</section>
+
+<section id="payment">
+<h2>The life of a payment</h2>
+
+<h3 id="receiving">Receiving</h3>
+<p><code>POST /invoices</code> carries an amount and, optionally, the two liquidity-fee
+limits; one left out is the daemon's configured limit, and one missing from both refuses the
+request. <a href="../crates/node/src/receive.rs"><code>Wallet::receive</code></a> then asks
+whether a usable channel's inbound capacity covers the whole amount
+(<a href="../crates/core/src/receive.rs"><code>receive::route</code></a>). If one does, the
+invoice is a plain one and the LSP takes only its routing fee. Each channel is judged alone:
+two that are each too small do not add up, since nothing makes a payer split a payment
+between them (<code class="commit">d9a6600</code>). Otherwise the wallet buys inbound capacity
+under LSPS2 (bLIP-52): the invoice routes through a short channel ID the LSP hands out, and
+when the payment reaches the LSP it opens a channel to the wallet at zero confirmations and
+forwards the payment, less its opening fee.</p>
+<figure>
+<svg viewBox="0 0 680 400" role="img" aria-label="A first receive: the wallet buys through LSPS2 within its fee cap and gets an invoice; the payer pays it; the LSP opens a zero-conf channel and forwards the amount less its fee; the wallet claims only if the fee withheld is at most the fee it bought.">
+<defs><marker id="a4" viewBox="0 0 8 8" refX="7" refY="4" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" orient="auto"><path d="M0,0 L8,4 L0,8 z" class="head"/></marker><marker id="a4h" viewBox="0 0 8 8" refX="7" refY="4" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" orient="auto"><path d="M0,0 L8,4 L0,8 z" class="head fill-accent"/></marker></defs>
+<text x="110" y="20" text-anchor="middle">wallet</text>
+<text x="360" y="20" text-anchor="middle">LSP</text>
+<text x="590" y="20" text-anchor="middle">payer</text>
+<line x1="110" y1="30" x2="110" y2="390" class="edge dashed"/>
+<line x1="360" y1="30" x2="360" y2="390" class="edge dashed"/>
+<line x1="590" y1="30" x2="590" y2="390" class="edge dashed"/>
+<rect x="10" y="40" width="200" height="36" rx="4" class="box core"/>
+<text x="110" y="56" text-anchor="middle" class="small">cap = opening_fee_cap(amount)</text>
+<text x="110" y="70" text-anchor="middle" class="small">route(amount, inbound) = Lsps2</text>
+<line x1="110" y1="96" x2="358" y2="96" class="edge" marker-end="url(#a4)"/>
+<text x="234" y="90" text-anchor="middle" class="small">lsps2.get_info</text>
+<line x1="360" y1="116" x2="112" y2="116" class="edge" marker-end="url(#a4)"/>
+<text x="234" y="110" text-anchor="middle" class="small">opening_fee_params menu</text>
+<line x1="110" y1="150" x2="358" y2="150" class="edge" marker-end="url(#a4)"/>
+<text x="234" y="144" text-anchor="middle" class="small">lsps2.buy, cheapest quote within cap</text>
+<line x1="360" y1="170" x2="112" y2="170" class="edge" marker-end="url(#a4)"/>
+<text x="234" y="164" text-anchor="middle" class="small">jit_channel_scid</text>
+<line x1="110" y1="210" x2="588" y2="210" class="edge dashed" marker-end="url(#a4)"/>
+<text x="470" y="204" text-anchor="middle" class="small">invoice, hinting the scid</text>
+<line x1="590" y1="240" x2="362" y2="240" class="edge" marker-end="url(#a4)"/>
+<text x="475" y="234" text-anchor="middle" class="small">HTLC for the amount</text>
+<line x1="360" y1="270" x2="112" y2="270" class="edge accent thick" marker-end="url(#a4h)"/>
+<text x="240" y="262" text-anchor="middle" class="small">open channel, zero-conf, 0-fee commitments</text>
+<line x1="360" y1="300" x2="112" y2="300" class="edge" marker-end="url(#a4)"/>
+<text x="234" y="294" text-anchor="middle" class="small">HTLC for amount − opening fee</text>
+<rect x="10" y="314" width="200" height="40" rx="4" class="box core"/>
+<text x="110" y="331" text-anchor="middle" class="small">withheld ≤ the fee it bought?</text>
+<text x="110" y="346" text-anchor="middle" class="small">claim, else fail back</text>
+<line x1="112" y1="374" x2="588" y2="374" class="edge dashed" marker-end="url(#a4)"/>
+<text x="470" y="368" text-anchor="middle" class="small">preimage, back across the LSP</text>
+</svg>
+<figcaption>A first receive. The wallet decides the route and the cap; LDK Node, inside the wallet, speaks LSPS2 and checks the withheld fee against the quote before it claims.</figcaption>
+</figure>
+<p><strong>The fee cap.</strong> The user sets a proportional rate in parts per million and a
+total in millisatoshis. LDK Node's JIT receive takes one number, so the core turns the two into
+a cap for this amount, rounding the rate up as bLIP-52 rounds, and remembers which limit set it
+so a refusal can name it
+(<a href="../crates/core/src/fee_limit.rs"><code>LiquidityFeeLimits::opening_fee_cap</code></a>).
+LDK Node picks the LSP's cheapest quote and refuses one over the cap before any invoice
+exists.</p>
+<p><strong>Checking what arrives.</strong> LDK Node records the quote's fee in the invoice's
+payment metadata and fails back a payment whose skimmed fee exceeds it, upstream with no event
+and no record. The wallet's fork of LDK Node adds the event, <code>PaymentReceiveFailed</code>
+(<code class="commit">fec6e02</code>), and the wallet turns it into
+<code>invoice_payment_failed</code> with reason <code>lsp_overcharged</code>, naming the fee
+withheld and the fee quoted (<code class="commit">595ed1c</code>,
+<code class="commit">05ff2d1</code>, <code class="commit">d09ac43</code>).</p>
+<p><strong>The record.</strong> LDK Node keeps no record of an invoice until a payment to it
+is claimable, so the wallet records each invoice it makes in its own store,
+<code>wallet.sqlite</code> in the data dir, in the same blocking call that makes it, and tells
+the event loop to watch its deadline (<a href="../crates/node/src/store.rs"><code>store.rs</code></a>,
+<code class="commit">06dd937</code>). <code>GET /invoices/{hash}</code> reads that record, with
+why its latest payment was failed back while it is open; LDK Node's payment store says whether
+it was paid. Files per record, LDK Node's own store and the system's SQLite were each rejected
+for the wallet's store (<a href="../specs/01-surfaces.md#motivation">spec 01, Motivation</a>;
+<a href="../specs/01-surfaces.md#the-wallets-store">The wallet's store</a>;
+<code class="commit">7740303</code>).</p>
+<p><strong>On the harness</strong> the LSP charges 1% with a 1,000 sat minimum and adds 10% more
+capacity than the payment needs. A first receive of 50,000
+sat arrives as 49,000 with 1,000 withheld, over one zero-conf channel with zero-fee
+commitments; a second of 2,000 sat fits that channel and arrives whole
+(<a href="../crates/cli/tests/e2e.rs"><code>e2e.rs</code></a>,
+<a href="../crates/regtest/compose.yaml"><code>compose.yaml</code></a>).</p>
+
+<h4>Surprises</h4>
+<div class="block">
+<dl class="surprises">
+<dt id="s-open-past-expiry">An invoice past its expiry still reads <code>open</code>.</dt>
+<dd>For four more hours. LDK claims a payment up to two hours past an invoice's expiry,
+counted from a block-header time that Bitcoin Core lets run two hours ahead of the clock. The
+wallet calls an invoice expired only once no payment to it can be claimed, so
+<code>paid</code> and <code>expired</code> are both final
+(<a href="../crates/core/src/invoice.rs"><code>LATE_CLAIM</code></a>,
+<code class="commit">5a50a3c</code>). <code>expires_at</code> stays the expiry a payer keeps to.</dd>
+<dt id="s-failed-back">A payment that fails does not fail its invoice.</dt>
+<dd>A payment failed back, an overcharge included, is an <code>invoice_payment_failed</code>
+event, and the invoice stays open for the payer to retry.</dd>
+<dt id="s-wait">Right after a start, a send or receive hangs for up to 30 seconds.</dt>
+<dd>LDK routes nothing over a channel not yet reestablished with the LSP. The wallet waits for
+it, polling every 100 ms because LDK Node raises no event when a channel becomes usable again,
+and refuses if it is not usable by then
+(<a href="../crates/node/src/lib.rs"><code>Wallet::channels</code></a>;
+<a href="../specs/01-surfaces.md#open-questions">spec 01, Open Questions</a>). A receive never
+buys a second channel instead, for a channel merely slow to come back
+(<code class="commit">d9a6600</code>).</dd>
+<dt id="s-quote">A refusal for the fee names the user's cap, not what the LSP asked.</dt>
+<dd>LDK Node picks the quote and checks the cap itself, and shows the wallet neither, so the
+user cannot tell how far to raise the limit; an LDK Node API that returns the menu and buys a
+chosen quote would settle it (<a href="../specs/00-overview.md#open-questions">spec 00, Open
+Questions</a>). Nor does the wallet make an amountless LSPS2 invoice: LDK Node's amountless path
+checks only the rate, so the total limit could not hold (<code class="commit">84cec8b</code>).</dd>
+<dt id="s-503">An amount the LSP will not serve answers 503, as if the LSP were down.</dt>
+<dd>LDK Node gives one error for an LSPS2 request that timed out and for one the LSP made no
+offer for, so the API cannot tell an amount outside every quote's range from an outage
+(<a href="../specs/01-surfaces.md#evidence">spec 01, Evidence</a>).</dd>
+</dl>
+</div>
+<h4>Today and the spec</h4>
+<div class="block today">
+<p>Spec 00 has the LSP answer a buy on a wallet that already has a channel by splicing at
+least the payment's amount into it at zero confirmations, the option proposed for bLIP-52 in
+<a href="https://github.com/lightning/blips/pull/65">lightning/blips#65</a>; the wire is the
+same either way, so the wallet checks both alike. The LSP runs LDK Node's LSPS2 service, which
+has no splice branch, so a receive that outgrows the channel gets a second channel
+(<code class="commit">d9a6600</code>).</p>
+</div>
+<figure>
+<svg viewBox="0 0 680 260" role="img" aria-label="A receive larger than the channel's room. Today the LSP opens a second channel, at a second opening fee and on-chain transaction, so the wallet has two. In the spec the LSP splices at least the payment's amount into the one channel at zero confirmations, and the wallet keeps one channel.">
+<defs><marker id="a7" viewBox="0 0 8 8" refX="7" refY="4" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" orient="auto"><path d="M0,0 L8,4 L0,8 z" class="head"/></marker></defs>
+<text x="165" y="20" text-anchor="middle">Today: a second channel</text>
+<text x="505" y="20" text-anchor="middle">Spec 00: a splice into the one channel</text>
+<rect x="20" y="60" width="80" height="100" rx="6" class="box core"/>
+<text x="60" y="114" text-anchor="middle">wallet</text>
+<rect x="230" y="60" width="80" height="100" rx="6" class="box shell"/>
+<text x="270" y="114" text-anchor="middle">LSP</text>
+<line x1="100" y1="85" x2="230" y2="85" class="edge"/>
+<text x="165" y="78" text-anchor="middle" class="small">channel 1, too small</text>
+<line x1="100" y1="135" x2="230" y2="135" class="edge risk thick"/>
+<text x="165" y="128" text-anchor="middle" class="small">channel 2, new</text>
+<text x="165" y="190" text-anchor="middle" class="small">a second opening fee and on-chain</text>
+<text x="165" y="205" text-anchor="middle" class="small">transaction, and a channel the spec</text>
+<text x="165" y="220" text-anchor="middle" class="small">says the user never manages</text>
+<line x1="340" y1="30" x2="340" y2="250" class="edge dashed"/>
+<rect x="360" y="60" width="80" height="100" rx="6" class="box core"/>
+<text x="400" y="114" text-anchor="middle">wallet</text>
+<rect x="580" y="60" width="80" height="100" rx="6" class="box shell"/>
+<text x="620" y="114" text-anchor="middle">LSP</text>
+<line x1="440" y1="110" x2="580" y2="110" class="edge accent thick"/>
+<text x="510" y="102" text-anchor="middle" class="small">one channel, grown</text>
+<rect x="560" y="190" width="100" height="34" rx="4" class="box"/>
+<text x="610" y="211" text-anchor="middle" class="small">LSP's coins</text>
+<line x1="575" y1="190" x2="525" y2="114" class="edge" marker-end="url(#a7)"/>
+<text x="548" y="232" text-anchor="end" class="small">splices in ≥ the payment,</text>
+<text x="548" y="246" text-anchor="end" class="small">locked at zero conf</text>
+</svg>
+<figcaption>Both arrive as an LSPS2 buy, both cost the quoted opening fee and an on-chain transaction, and the wallet checks both alike; what differs is one channel to the LSP or two.</figcaption>
+</figure>
+<p class="refs">Rules: <a href="../specs/00-overview.md#liquidity-lsps2-on-the-wire-a-splice-when-a-channel-exists">spec 00, Liquidity</a>,
+<a href="../specs/00-overview.md#fees-the-user-sets">Fees the user sets</a>,
+<a href="../specs/01-surfaces.md#invoices-and-sends">spec 01, Invoices and sends</a>.</p>
+
+<h3 id="sending">Sending</h3>
+<p><code>POST /payments</code> carries a BOLT11 invoice, an amount only if the invoice names
+none, and the routing-fee limit. <a href="../crates/node/src/pay.rs"><code>Wallet::send</code></a>
+reads LDK Node's store under the send's ID, the invoice's payment hash, and decides the
+attempt: a first send, a retry of a failed one, or a refusal for a send already pending or
+succeeded, or for an invoice of the wallet's own once a payment to it is recorded. It checks the amount
+(<a href="../crates/core/src/send.rs"><code>send::amount</code></a>) and the expiry, waits for
+the channel as a receive does, and hands the send to LDK Node with the limit as the route's
+maximum total fee, which LDK's router holds every path and retry to. It answers as soon as LDK
+Node has the send, <code>201</code> for a first attempt and <code>200</code> for a retry.
+How the send ends arrives on the event stream; the event loop records why an attempt failed,
+and a retry clears that before it begins (<code class="commit">2714eaa</code>,
+<code class="commit">66f2256</code>). On the harness, 10,000 sat to the payer costs the LSP's
+1,000 msat hop fee.</p>
+
+<h4>Surprises</h4>
+<div class="block">
+<dl class="surprises">
+<dt id="s-send-fails-at-once">A send that fails at once is an error, and then reads back as failed.</dt>
+<dd>When LDK refuses a send as it begins, LDK Node records it failed before returning the
+error. So the <code>POST</code> fails, a <code>GET</code> says <code>failed</code>, and the
+next <code>POST</code> is a retry answered <code>200</code> (<code class="commit">b740df4</code>).
+When the cause is no route within the limit, LDK Node reports only a bare send failure, so the
+refusal names the limit but cannot say "no route"
+(<a href="../specs/00-overview.md#failure-modes">spec 00, Failure Modes</a>).</dd>
+<dt id="s-no-reason">A failed send can read back with no reason.</dt>
+<dd>LDK Node marks a send failed before it queues the event, and the wallet records the reason
+only as it handles that event, so a read in between finds no reason; the
+<code>payment_failed</code> event carries it. A retry made before that event is handled can
+find the earlier attempt's reason (<a href="../specs/01-surfaces.md#invoices-and-sends">spec
+01, Invoices and sends</a>).</dd>
+</dl>
+</div>
+<h4>Today and the spec</h4>
+<div class="block today">
+<p>Spec 00 has the wallet route from a Rapid Gossip Sync snapshot, so a cold start can pay at
+once. The wallet sets no gossip source, so LDK Node falls back to gossip from its peers, and
+its only peer is the LSP (<code>src/builder.rs:2293</code> at LDK Node <code>b94c8d3</code>).
+On regtest the only route is through the LSP anyway.</p>
+</div>
+<p class="refs">Rules: <a href="../specs/00-overview.md#routing">spec 00, Routing</a>,
+<a href="../specs/01-surfaces.md#the-api">spec 01, The API</a>.</p>
+
+<h3 id="balance">The one balance</h3>
+<p>The balance is the outbound capacity of every channel not shutting down. With no reserve
+held against the wallet, that is its whole side of the channel, less any payment on its way
+out. Beside it, never added to it, is <em>pending</em>: inbound HTLCs still waiting for their
+preimage (<a href="../crates/node/src/balance.rs"><code>node/balance.rs</code></a> reads LDK
+Node, <a href="../crates/core/src/balance.rs"><code>core/balance.rs</code></a> sums it).
+Channels are read before balances, so a payment settling between the reads is missed for that
+call rather than counted twice.</p>
+<p>A read does not sync with the chain. LDK Node's background sync does, every 30 seconds for
+the Lightning wallet and 80 for the on-chain one, and only logs its failures
+(<code class="commit">136e081</code>). So a balance carries <code>synced_at</code>, the older of
+the two wallets' last successful syncs, and the CLI warns when that is unknown or older than
+an age the user sets, 300 seconds unless set (<code class="commit">5291472</code>).</p>
+
+<h4>Surprises</h4>
+<div class="block">
+<dl class="surprises">
+<dt id="s-chain-source">walletd will not start while its chain source is down, yet runs on through an outage.</dt>
+<dd>LDK Node's start connects to the Electrum server and waits on a fee-rate update, so a start
+refuses with LDK Node's error. Once running, an outage only stops the sync: the balance answers
+from the last chain view and <code>synced_at</code> grows old, while confirmations, and closes
+the LSP does not tell the node of, go unseen. Past the <code>to_self_delay</code> the wallet
+set the LSP, a revoked commitment could go unpunished
+(<a href="../specs/01-surfaces.md#failure-modes">spec 01, Failure Modes</a>).</dd>
+</dl>
+</div>
+<h4>Today and the spec</h4>
+<div class="block today">
+<p>Spec 00 splices on-chain funds into the channel and on-chain sends out of it, so there is no
+second balance. Nothing splices, so funds of a closing or closed channel and funds on chain
+are left out; <code>uncounted</code> says some exist, and the CLI warns. Adding LDK's claimable
+balances instead would count funds twice around a close (<code class="commit">6b0522e</code>).</p>
+</div>
+<p class="refs">Rules: <a href="../specs/00-overview.md#one-balance">spec 00, One balance</a>,
+<a href="../specs/01-surfaces.md#start">spec 01, Start</a>.</p>
 </section>
 
 <footer>

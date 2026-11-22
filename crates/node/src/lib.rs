@@ -331,7 +331,7 @@ mod tests {
     fn settings() -> Settings {
         Settings {
             data_dir: "/wallet".parse().unwrap(),
-            electrum_url: "tcp://127.0.0.1:60401".parse().unwrap(),
+            electrum_url: "tcp://127.0.0.1:50001".parse().unwrap(),
             lsp: Lsp {
                 address: "127.0.0.1:9735".parse().unwrap(),
                 node_id: "02eec7245d6b7d2ccb30380bfbe2a3648cd7a942653f5aa340edcea1f283686619"

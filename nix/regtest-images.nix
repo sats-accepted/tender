@@ -6,22 +6,22 @@
 }:
 let
   # `docker compose exec` finds commands by name in the image's packages; the entrypoint
-  # is `name` from the first.
+  # is `exe` from the first.
   image =
-    name: packages:
+    name: exe: packages:
     pkgs.dockerTools.streamLayeredImage {
       name = "wallet-regtest-${name}";
       config = {
-        Entrypoint = [ (pkgs.lib.getExe' (builtins.head packages) name) ];
+        Entrypoint = [ (pkgs.lib.getExe' (builtins.head packages) exe) ];
         Env = [ "PATH=${pkgs.lib.makeBinPath packages}" ];
       };
     };
 
   images = {
-    BITCOIND = image "bitcoind" [ pkgs.bitcoind ];
-    ELECTRS = image "electrs" [ pkgs.electrs ];
+    BITCOIND = image "bitcoind" "bitcoind" [ pkgs.bitcoind ];
+    ELECTRUM = image "fulcrum" "Fulcrum" [ (import ./fulcrum.nix { inherit pkgs; }) ];
     # cat hands the harness a node's macaroon and certificate.
-    LDK_SERVER = image "ldk-server" [
+    LDK_SERVER = image "ldk-server" "ldk-server" [
       ldkServer
       pkgs.coreutils
     ];

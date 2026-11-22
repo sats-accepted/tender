@@ -227,7 +227,7 @@ impl Project {
     pub fn take_down(state: &Path) -> Result<(), Error> {
         let saved = Saved::read(state)?;
         if let Ok(project) = saved.project() {
-            project.compose(&["down", "-v", "-t", "0"])?;
+            project.compose(&["down", "-v", "--remove-orphans", "-t", "0"])?;
         }
         if let Some(network) = &saved.network {
             let line = format!("docker network rm {network}");
@@ -392,19 +392,19 @@ impl Project {
             .map(drop)
     }
 
-    /// Makes the harness's wallet and matures coinbase for it, then waits for electrs to
-    /// serve bitcoind's tip: the mined blocks take bitcoind out of initial block download,
-    /// which electrs waits out before it serves at all.
+    /// Makes the harness's wallet and matures coinbase for it, then waits for the Electrum
+    /// server to serve bitcoind's tip: the mined blocks take bitcoind out of initial block
+    /// download, which the server waits out before it serves at all.
     ///
     /// # Errors
     ///
-    /// bitcoin-cli fails, or electrs does not catch up within a minute.
+    /// bitcoin-cli fails, or the Electrum server does not catch up within a minute.
     pub fn bootstrap(&self) -> Result<(), Error> {
         self.bitcoin_cli(&["createwallet", "harness"])?;
         self.mine(101)?;
-        let electrum = self.port("electrs", 60401)?;
+        let electrum = self.port("electrum", 50001)?;
         until(
-            "electrs to serve bitcoind's tip",
+            "the Electrum server to serve bitcoind's tip",
             Duration::from_secs(60),
             || {
                 let tip = self.bitcoin_cli(&["getblockcount"])?;
@@ -447,11 +447,11 @@ impl Drop for Project {
         if self.slot.is_none() {
             return;
         }
-        if let Err(error) = self.compose(&["down", "-v", "-t", "0"]) {
+        if let Err(error) = self.compose(&["down", "-v", "--remove-orphans", "-t", "0"]) {
             // Past libtest's capture, which keeps eprintln! from a test that passed.
             let _ = writeln!(
                 io::stderr(),
-                "taking down {name} failed; docker compose -p {name} down -v removes it: {error}",
+                "taking down {name} failed; docker compose -p {name} down -v --remove-orphans removes it: {error}",
                 name = self.name,
             );
         }
@@ -584,7 +584,7 @@ pub fn until(
     }
 }
 
-/// The tip electrs serves at `address`, if it answers.
+/// The tip the Electrum server at `address` serves, if it answers.
 fn electrum_height(address: SocketAddr) -> Option<u64> {
     let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(2)).ok()?;
     stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
@@ -614,7 +614,7 @@ mod tests {
 
     #[test]
     fn images_env_gives_each_image_its_tag() {
-        let images = "BITCOIND_IMAGE=wallet-regtest-bitcoind:abc\nELECTRS_IMAGE=e:1\n";
+        let images = "BITCOIND_IMAGE=wallet-regtest-bitcoind:abc\nELECTRUM_IMAGE=e:1\n";
         let env: Vec<_> = env_lines(images).collect();
         assert_eq!(
             env[0],

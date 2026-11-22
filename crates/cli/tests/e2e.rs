@@ -42,7 +42,7 @@ impl Wallet {
                 .env("WALLET_DATA_DIR", &data_dir)
                 .env(
                     "WALLET_ELECTRUM_URL",
-                    format!("tcp://{}", project.port("electrs", 60401)?),
+                    format!("tcp://{}", project.port("electrum", 50001)?),
                 )
                 .env("WALLET_LSP_ADDRESS", project.port("lsp", 9735)?.to_string())
                 .env("WALLET_LSP_NODE_ID", lsp_id)

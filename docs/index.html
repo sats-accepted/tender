@@ -814,8 +814,8 @@ macaroon over TCP the candidate.</p>
 <h3 id="harness">The regtest harness</h3>
 <p>The end-to-end test runs the real wallet against a real LSP. Each test gets a Docker Compose
 project of its own (<a href="../crates/regtest/compose.yaml"><code>compose.yaml</code></a>):
-bitcoind, electrs, and two LDK Server nodes, the LSP and a payer, LDK Server built by Nix at
-the commit the specs pin (<a href="../nix/regtest-images.nix"><code>regtest-images.nix</code></a>).
+bitcoind, Fulcrum as its Electrum server, and two LDK Server nodes, the LSP and a payer, LDK
+Server built by Nix at the commit the specs pin (<a href="../nix/regtest-images.nix"><code>regtest-images.nix</code></a>).
 <code>walletd</code> runs on the host, and the test drives it through the CLI
 (<a href="../crates/cli/tests/e2e.rs"><code>e2e.rs</code></a>). It checks the CLI's exact output
 for two receives, the second fitting the first's channel, a send across the LSP, and a final
@@ -1104,9 +1104,9 @@ notification delivery service, wait for measurements on target phones and the mo
 change it, so after the first open of value V no payment above about V crosses the channel,
 however much is spliced in. Settled by an LDK patch in which the cap follows each splice
 (<a href="../specs/00-overview.md#open-questions">spec 00</a>).</li>
-<li><strong>The chain source.</strong> Electrum in front of Bitcoin Core, as the harness runs,
-or rbitcoin, a pre-1.0 node that serves Electrum itself; and whether the LSP's node may rely on
-it (<a href="../specs/00-overview.md#open-questions">spec 00</a>).</li>
+<li><strong>The chain source.</strong> An Electrum server in front of Bitcoin Core, one that
+speaks protocol 1.6 as LDK Node now requires, Fulcrum on the harness; or rbitcoin, a pre-1.0
+node that serves Electrum itself; and whether the LSP's node may rely on it (<a href="../specs/00-overview.md#open-questions">spec 00</a>).</li>
 </ul>
 </section>
 

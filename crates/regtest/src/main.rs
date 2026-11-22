@@ -43,7 +43,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
                 project.lsp_id()?,
                 project.port("lsp", 9735)?
             );
-            println!("Electrum tcp://{}", project.port("electrs", 60401)?);
+            println!("Electrum tcp://{}", project.port("electrum", 50001)?);
         }
         ["down"] => {
             Project::take_down(&state())?;
@@ -59,7 +59,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
             println!("export WALLET_DATA_DIR='{}'", data_dir().display());
             println!(
                 "export WALLET_ELECTRUM_URL='tcp://{}'",
-                project.port("electrs", 60401)?
+                project.port("electrum", 50001)?
             );
             println!("export WALLET_LSP_ADDRESS='{}'", project.port("lsp", 9735)?);
             println!("export WALLET_LSP_NODE_ID='{}'", project.lsp_id()?);

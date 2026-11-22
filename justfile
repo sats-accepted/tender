@@ -164,7 +164,7 @@ e2e-clean which="":
     docker ps -a --filter label=wallet.regtest=test \
         --format '{{{{.Label "com.docker.compose.project"}} {{{{.Label "wallet.regtest.started"}}' |
         sort -u | while read -r project started; do
-            if stale "$started"; then docker compose -p "$project" down -v -t 0 || true; fi
+            if stale "$started"; then docker compose -p "$project" down -v --remove-orphans -t 0 || true; fi
         done
     docker volume ls -q --filter label=wallet.regtest=test | while read -r volume; do
         started=$(docker volume inspect -f '{{{{index .Labels "wallet.regtest.started"}}' "$volume") || continue

@@ -103,7 +103,7 @@ mod tests {
     fn required() -> Vec<String> {
         vec![
             "--data-dir=/wallet".to_string(),
-            "--electrum-url=tcp://127.0.0.1:60401".to_string(),
+            "--electrum-url=tcp://127.0.0.1:50001".to_string(),
             "--lsp-address=127.0.0.1:9735".to_string(),
             format!("--lsp-node-id={NODE_ID}"),
             "--max-liquidity-fee-msat=2000000".to_string(),
@@ -127,7 +127,7 @@ mod tests {
             daemon.settings,
             Settings {
                 data_dir: "/wallet".parse().unwrap(),
-                electrum_url: "tcp://127.0.0.1:60401".parse().unwrap(),
+                electrum_url: "tcp://127.0.0.1:50001".parse().unwrap(),
                 lsp: Lsp {
                     address: "127.0.0.1:9735".parse().unwrap(),
                     node_id: NODE_ID.parse().unwrap(),
@@ -172,7 +172,7 @@ mod tests {
     fn a_blank_data_dir_is_refused() {
         let refused = parsed(&[
             "--data-dir= ",
-            "--electrum-url=tcp://127.0.0.1:60401",
+            "--electrum-url=tcp://127.0.0.1:50001",
             "--lsp-address=127.0.0.1:9735",
             &format!("--lsp-node-id={NODE_ID}"),
             "--max-liquidity-fee-msat=2000000",

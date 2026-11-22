@@ -299,7 +299,7 @@ splice depth, LDK Node's chain source checks and electrs, read on
 SQLite store, its fail-back of an overcharged payment, its send, its
 zero-reserve LSPS2 channels, its store-before-event ordering, the
 wallet's LDK Node fork and the chrono advisory, read on 2026-11-17. Entries
-read on 2026-11-22 say so.
+read on 2026-11-22 or later say so.
 
 - bLIP-52 (LSPS2), "Flow (LSP Trusts Client Model)": "The LSP recognizes the
   next hop SCID as being a JIT channel request, and opens a 0-confirmation
@@ -611,8 +611,33 @@ read on 2026-11-22 say so.
   through v28" (`src/chain/electrum.rs:323-350`). electrs 0.11.0, the
   nixos-26.05 package, serves `blockchain.transaction.broadcast_package`
   (`src/electrum.rs:389, 669`) by passing it to bitcoind's `submitpackage`.
-  On the harness, the wallet's LDK Node `179b4b2` starts with zero-fee
-  commitments on against electrs 0.11.0 and bitcoind 31.1.
+  On the harness, the wallet's LDK Node `179b4b2` started with zero-fee
+  commitments on against electrs 0.11.0 and bitcoind 31.1 (2026-11-16), and
+  starts so against Fulcrum 2.1.4 (2026-11-23, below).
+- LDK Node main asks instead for protocol 1.6, the version that added
+  `broadcast_package`: "we now require the protocol version agreed with
+  the server to be at least 1.6" (ldk-node#1199, merged 2026-10-22;
+  `BROADCAST_PACKAGE_MIN_PROTOCOL_VERSION`, `src/chain/electrum.rs:49`,
+  checked at 378-388 at `0fc5565`), and fails `start` with
+  `ChainSourceNotSupported` below it. electrs announces protocol 1.4 even
+  where it serves `broadcast_package` (`PROTOCOL_VERSION`,
+  `src/electrum.rs:29` on master, 2026-11-23; 0.11.0 and 0.12.1 the same);
+  its 1.6 support is romanz/electrs#1241 (tnull, open since 2025-11-10).
+  Fulcrum 2.x announces 1.4 to 1.6 (`MaxProtocolVersion{1, 6, 0}`,
+  `src/ServerMisc.h:30` at `v2.1.4`) and serves `broadcast_package`; Fulcrum 2.1.4
+  (2026-10-18) built with nixpkgs' recipe prints "Protocol: version min:
+  1.4, version max: 1.6", and the harness runs it. rbitcoin `v0.9.2`
+  (`85b591a`) announces 1.4 to 1.6 (`PROTOCOL_MIN`, `PROTOCOL_MAX`,
+  `crates/rbitcoin-electrum/src/server.rs:27-29`) and serves
+  `broadcast_package` (`server.rs:1147`). Read 2026-11-23.
+- Esplora's REST API is losing LDK's support: TheBlueMatt, on BDK adding a
+  mempool.space client, "it probably makes sense to simply drop support for
+  oldschool esplora after we get a spec that makes sense, especially if we
+  can get rbitcoin to do whatever the New Thing is (I assume so) so we have
+  multiple clients" (bitcoindevkit/rust-esplora-client#238, 2026-10-26).
+  tnull "already started a branch to add rbitcoin as a chain source to LDK
+  Node" (ldk-server#310, 2026-10-29). Inference: an Electrum chain source,
+  an open protocol with several servers, outlasts an Esplora one.
 - LDK Node `179b4b2` maps `enable_zero_fee_commitments` to LDK's
   `negotiate_anchor_zero_fee_commitments` (`src/config.rs:517-518`). On an
   inbound channel the opener's `open_channel` picks the type, and the flag
@@ -825,8 +850,10 @@ read on 2026-11-22 say so.
   static channel backup, or a copy of the state elsewhere), and what a user
   with only the seed recovers, needs its own spec.
 - **Chain source.** Which implementation and protocol. Candidates: Bitcoin
-  Core with an Electrum server in front of it, or rbitcoin, which serves
-  Electrum and Esplora REST itself. rbitcoin is pre-1.0 with its own
+  Core with an Electrum server speaking protocol 1.6 in front of it
+  (Fulcrum 2.x today, as the harness runs; Evidence), or rbitcoin, which
+  serves Electrum 1.6 and Esplora REST itself. Not Esplora as the wallet's
+  protocol, which LDK expects to drop (Evidence). rbitcoin is pre-1.0 with its own
   consensus code, so whether the LSP's node may rely on it, or only the
   wallets' sync, is part of the question. Settled by running both on regtest
   in the harness, and by checking that the LSP's node relays a feerate-0

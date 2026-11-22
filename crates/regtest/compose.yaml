@@ -1,11 +1,12 @@
-# One regtest network: bitcoind, electrs, the LSP and a payer. A test or a person runs a
-# copy as a project of its own (`docker compose -p`); services keep their usual ports
-# inside it, and what the wallet on the host reaches is published on 127.0.0.1 at ports
-# Docker picks. Images and their tags come from images.env, which `just images` writes;
-# every compose call on a project needs it and the labels' variables.
+# One regtest network: bitcoind, an Electrum server, the LSP and a payer. A test or a
+# person runs a copy as a project of its own (`docker compose -p`); services keep their
+# usual ports inside it, and what the wallet on the host reaches is published on
+# 127.0.0.1 at ports Docker picks. Images and their tags come from images.env, which
+# `just images` writes; every compose call on a project needs it and the labels'
+# variables.
 #
 #   wallet (host) ── lsp ── payer
-#        └── electrs ── bitcoind
+#        └── electrum ── bitcoind
 
 x-labels: &labels
   # test or person: cleanup removes only tests.
@@ -39,19 +40,16 @@ services:
       interval: 1s
       retries: 30
 
-  # The wallet's chain source; it fetches blocks over bitcoind's P2P port. It has no
-  # healthcheck: it serves only once bitcoind leaves initial block download, which on a
-  # fresh chain takes a mined block.
-  electrs:
-    image: ${ELECTRS_IMAGE:?run just images}
+  # The wallet's chain source. It has no healthcheck: it serves only once bitcoind leaves
+  # initial block download, which on a fresh chain takes a mined block.
+  electrum:
+    image: ${ELECTRUM_IMAGE:?run just images}
     labels: *labels
-    command: [--skip-default-conf-files, --conf, /electrs.toml, --network, regtest,
-      --db-dir, /data, --daemon-rpc-addr, "bitcoind:18443", --daemon-p2p-addr, "bitcoind:18444",
-      --electrum-rpc-addr, "0.0.0.0:60401"]
-    configs: [{ source: electrs, target: /electrs.toml }]
-    volumes: [electrs:/data]
+    command: [--datadir, /data, --bitcoind, "bitcoind:18443", --rpcuser, harness,
+      --rpcpassword, harness, --tcp, "0.0.0.0:50001", --polltime, "0.5"]
+    volumes: [electrum:/data]
     depends_on: { bitcoind: { condition: service_healthy } }
-    ports: ["127.0.0.1::60401"]
+    ports: ["127.0.0.1::50001"]
 
   lsp:
     <<: *node
@@ -72,15 +70,11 @@ networks:
 
 volumes:
   bitcoind: { labels: *labels }
-  electrs: { labels: *labels }
+  electrum: { labels: *labels }
   lsp: { labels: *labels }
   payer: { labels: *labels }
 
 configs:
-  # electrs takes RPC credentials only from a file.
-  electrs:
-    content: |
-      auth = "harness:harness"
   node:
     content: |
       [node]

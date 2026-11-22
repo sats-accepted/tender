@@ -105,6 +105,7 @@ the map.</p>
 <li><a href="#architecture">Architecture</a>: <a href="#crates">The crates</a>, <a href="#processes">Processes</a></li>
 <li><a href="#payment">The life of a payment</a>: <a href="#receiving">Receiving</a>, <a href="#sending">Sending</a>, <a href="#balance">The one balance</a></li>
 <li><a href="#plumbing">The plumbing</a>: <a href="#events">The event loop, and why it reads the store</a>, <a href="#api">The API and its event stream</a>, <a href="#harness">The regtest harness</a></li>
+<li><a href="#decisions">Decisions</a></li>
 </ol>
 </nav>
 
@@ -182,7 +183,7 @@ Its chain view comes from a chain source the LSP's operator runs.</figcaption>
 confirmations: for the channel it opens, and later for each splice into it. And the channel
 uses zero-fee commitments, so the wallet needs no on-chain coins of its own and the two
 sides never argue over a commitment feerate. Both are argued under
-Decisions.</p>
+<a href="#decisions">Decisions</a>.</p>
 <p class="refs">Rules: <a href="../specs/00-overview.md#one-channel">spec 00, One channel</a>,
 <a href="../specs/00-overview.md#liquidity-lsps2-on-the-wire-a-splice-when-a-channel-exists">Liquidity</a>,
 <a href="../specs/00-overview.md#fees-the-user-sets">Fees the user sets</a>,
@@ -838,6 +839,143 @@ feerate-0 commitment and its child through the LSP's node is unshown
 </div>
 <p class="refs">Recipes: <a href="../justfile"><code>justfile</code></a>; rules for agents
 running them: <a href="../AGENTS.md">AGENTS.md</a>.</p>
+</section>
+
+<section id="decisions">
+<h2>Decisions</h2>
+<p>The choices no single topic owns, each with what it costs. The specs and the commits cited
+record what each rejected and why.</p>
+
+<h3 id="d-lsps2">LSPS2, with a splice instead of a second channel</h3>
+<p><strong>Chosen:</strong> LSPS2 (bLIP-52), which LDK implements on both ends, with the LSP
+splicing into an existing channel as lightning/blips#65 proposes, changing no LSPS2 message
+(<a href="#receiving">Receiving</a>). <strong>Costs:</strong> the splice branch is an open
+proposal, not in LDK Node's LSPS2 service, so the LSP carries it as a patch until it lands.
+<strong>Rejected:</strong> bLIP-36 on-the-fly funding, Phoenix's mechanism, which needs
+liquidity ads, which LDK does not implement, and dual funding, which LDK keeps behind a build
+flag; a protocol of the project's own, which nothing else would implement or hold the LSP to;
+and LSPS2 exactly as written, a new channel per shortfall, which splits the balance and shows
+the user channels.</p>
+
+<h3 id="d-zero-fee">Zero-fee commitments</h3>
+<figure>
+<svg viewBox="0 0 680 210" role="img" aria-label="On an anchor channel the LSP proposes a commitment feerate with update_fee and the wallet force-closes if it is below the wallet's own floor. With zero-fee commitments that message is gone: the commitment pays no fee and has a pay-to-anchor output anyone with coins can spend to confirm it.">
+<defs><marker id="a6" viewBox="0 0 8 8" refX="7" refY="4" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" orient="auto"><path d="M0,0 L8,4 L0,8 z" class="head"/></marker><marker id="a6h" viewBox="0 0 8 8" refX="7" refY="4" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" orient="auto"><path d="M0,0 L8,4 L0,8 z" class="head fill-risk"/></marker></defs>
+<text x="160" y="20" text-anchor="middle">Anchor channel (rejected)</text>
+<text x="510" y="20" text-anchor="middle">Zero-fee commitments (chosen)</text>
+<rect x="20" y="40" width="100" height="44" rx="4" class="box shell"/>
+<text x="70" y="67" text-anchor="middle">LSP</text>
+<rect x="200" y="40" width="100" height="44" rx="4" class="box core"/>
+<text x="250" y="67" text-anchor="middle">wallet</text>
+<line x1="120" y1="62" x2="198" y2="62" class="edge risk thick" marker-end="url(#a6h)"/>
+<text x="160" y="55" text-anchor="middle" class="small">update_fee</text>
+<rect x="150" y="110" width="150" height="44" rx="4" class="box"/>
+<text x="225" y="128" text-anchor="middle" class="small">below my own estimate's</text>
+<text x="225" y="143" text-anchor="middle" class="small">floor? force-close</text>
+<line x1="250" y1="84" x2="235" y2="108" class="edge risk" marker-end="url(#a6h)"/>
+<text x="160" y="185" text-anchor="middle" class="small">two fee sources can disagree in a spike</text>
+<line x1="340" y1="30" x2="340" y2="200" class="edge dashed"/>
+<rect x="370" y="40" width="100" height="44" rx="4" class="box shell"/>
+<text x="420" y="67" text-anchor="middle">LSP</text>
+<rect x="550" y="40" width="100" height="44" rx="4" class="box core"/>
+<text x="600" y="67" text-anchor="middle">wallet</text>
+<line x1="470" y1="62" x2="548" y2="62" class="edge"/>
+<text x="510" y="55" text-anchor="middle" class="small">no feerate</text>
+<rect x="400" y="110" width="220" height="44" rx="4" class="box"/>
+<text x="510" y="128" text-anchor="middle" class="small">commitment pays 0 fee, carries a</text>
+<text x="510" y="143" text-anchor="middle" class="small">keyless pay-to-anchor output</text>
+<text x="510" y="185" text-anchor="middle" class="small">whoever has coins confirms it with a child</text>
+</svg>
+<figcaption>What zero-fee commitments remove: the feerate message, and with it the one
+disagreement that closes a channel on its own.</figcaption>
+</figure>
+<p><strong>Chosen:</strong> a commitment that pays no fee and carries a keyless pay-to-anchor
+output, so neither side ever proposes a feerate. <strong>Costs:</strong> LDK documents these
+channels as needing on-chain funds to bump a force-close, and the wallet keeps none; it relies
+on the LSP, or anyone with coins, to get one confirmed. LDK Node also accepts types that carry
+a feerate, which only the <a href="#harness">harness</a> checks for. <strong>Rejected:</strong>
+non-anchor and anchor channels, where the LSP proposes a feerate and the wallet force-closes
+when its own estimate says it is too low; and the legacy anchors Phoenix started on, which LDK
+does not support.</p>
+
+<h3 id="d-trust">Zero confirmations, and how far the trust reaches</h3>
+<p><strong>Chosen:</strong> the wallet accepts the LSP's channel, and every splice the LSP
+funds alone, at zero confirmations, and from the LSP alone (<code>trusted_peers_0conf</code> in
+<a href="../crates/node/src/lib.rs"><code>config()</code></a>). A splice of the wallet's own
+coins is to wait for the LSP's depth, since the wallet could double-spend them; that needs the
+per-contribution splice depths of LDK 0.3-rc4, and at the rc3 both ends pin every splice on a
+zero-conf channel would lock at once (an inference in spec 00's Evidence). No code splices yet.
+<strong>Costs:</strong> until a splice confirms, the trust covers the whole channel balance, not
+only what the splice added.</p>
+<div class="scroll">
+<table>
+<thead><tr><th>The LSP is trusted for</th><th>What happens if it fails or cheats</th></tr></thead>
+<tbody>
+<tr><td>A zero-conf open, until it confirms</td><td>The channel and the payment received through it disappear</td></tr>
+<tr><td>A zero-conf splice, until it confirms</td><td>It can take the whole channel balance (an inference in spec 00, not traced in LDK's code)</td></tr>
+<tr><td>Liveness</td><td>No sends or receives while it is down; with no payment pending, nothing is at risk while it waits</td></tr>
+<tr><td>Confirming a force-close</td><td>The wallet has no coins for the child transaction, so it waits for someone who does</td></tr>
+<tr><td>Staying responsive after the wallet reveals a preimage</td><td>At risk: it can wait for the HTLC to expire and claim it on chain (an open question in spec 00)</td></tr>
+<tr><td>Privacy, as the chain source's operator</td><td>It sees every script the wallet watches</td></tr>
+</tbody>
+</table>
+</div>
+<p>Past those windows it is <em>not</em> trusted for custody, and it is never trusted for the
+amounts it reports: its quote is held to the user's cap, and what it withholds is compared with
+the quote before the wallet claims a payment
+(<a href="#receiving">Receiving</a>).</p>
+
+<h3 id="d-reserve">No reserve held against the wallet, none held by it</h3>
+<p><strong>Chosen:</strong> the LSP opens the channel with no reserve against the wallet, so the
+user can send the whole balance (<code>disable_client_reserve</code> in the harness's
+<a href="../crates/regtest/compose.yaml"><code>compose.yaml</code></a>), and the wallet holds no
+on-chain reserve for anchor fees (<code>trusted_peers_no_reserve</code>).
+<strong>Costs:</strong> the LSP risks a client broadcasting an old state with nothing of its own
+to lose, which LDK Node's documentation says to accept only from clients you trust.
+<strong>Rejected:</strong> a reserve the user owns but cannot spend, for a reason no user needs
+to know (<code class="commit">62d95b7</code>).</p>
+
+<h3 id="d-fork">A patched LDK Node, pinned with the LSP's</h3>
+<p><strong>Chosen:</strong> both ends pin one LDK Node revision on LDK 0.3, because splicing
+moved feature bits between LDK 0.2 and 0.3 and ends on different revisions can fail to splice.
+The wallet's copy adds one commit, in a fork, to be offered upstream, that raises an event for
+every inbound payment LDK fails back and changes nothing the node says to a peer
+(<a href="../crates/node/Cargo.toml"><code>node/Cargo.toml</code></a>,
+<code class="commit">fec6e02</code>). <strong>Costs:</strong> a fork to carry and rebase, and an
+event numbered 255 so it cannot collide with upstream's next variants.
+<strong>Rejected:</strong> polling LDK Node's store, which never learns of a payment failed back
+before it had a record, an overcharge among them (<code class="commit">fec6e02</code>); and failure reasons in LDK Node's payment
+store, which has no record for an invoice before a payment arrives
+(<a href="../specs/01-surfaces.md#motivation">spec 01, Motivation</a>). LDK Node keeps its state
+in its filesystem store: its SQLite store bundles a SQLite under a security advisory whose fix
+only LDK Node can take (<code class="commit">796c7dd</code>), and its rusqlite cannot build
+beside the wallet's until the fork moves to the same one
+(<a href="../specs/01-surfaces.md#evidence">spec 01, Evidence</a>,
+<code class="commit">06dd937</code>).</p>
+
+<h3 id="d-counterparty">The LSP is the only counterparty</h3>
+<p><strong>Rejected:</strong> orange-sdk, which keeps small balances in a trusted backend, Spark
+or a Cashu mint, and larger ones in an LDK Node channel. This wallet's only counterparty is the
+LSP, trusted only until a splice confirms, and orange-sdk is pre-release and wired to hosted
+Spark operators on every network. <strong>Costs:</strong> payments smaller than an open or a
+splice can pay for cannot buy capacity (What's open).</p>
+
+<h3 id="d-daemon">A daemon and an API</h3>
+<p><strong>Chosen:</strong> one long-running daemon per data dir, HTTP and JSON on a Unix socket,
+resources rather than command endpoints, and Server-Sent Events
+(<a href="#processes">Processes</a>, <a href="#api">the API</a>). A payment arriving, an LSP that
+withheld more than it quoted and an LSPS5 request happen when they happen, and a send or
+receive should not first pay for a node start and the channel's reestablishment.
+<strong>Costs:</strong> the CLI does nothing without <code>walletd</code>; it refuses each command,
+naming the socket it tried (<a href="../specs/01-surfaces.md#failure-modes">spec 01, Failure Modes</a>). <strong>Rejected:</strong> TCP
+with a token or macaroon, until a remote client exists; gRPC, which needs a schema compiler and
+generated clients for every surface.</p>
+<p class="refs"><a href="../specs/00-overview.md#motivation">spec 00, Motivation</a>,
+<a href="../specs/00-overview.md#channel-type-zero-fee-commitments">Channel type</a>,
+<a href="../specs/00-overview.md#zero-confirmations-and-whose-trust-it-is">Zero confirmations</a>,
+<a href="../specs/00-overview.md#failure-modes">Failure Modes</a> for who holds the funds in each
+case, <a href="../specs/00-overview.md#constraints">Constraints</a>;
+<a href="../specs/01-surfaces.md#motivation">spec 01, Motivation</a>.</p>
 </section>
 
 <footer>

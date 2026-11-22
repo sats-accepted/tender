@@ -127,6 +127,13 @@ checkout a network of its own to drive by hand with `just wallet`.
 - **The specs are contracts.** When code contradicts `specs/`, fix the spec.
   Stale docs are worse than no docs. Keep `README.md` current. Code that
   implements less than its spec is not divergent.
+- **The explainer is a map, kept current.** `docs/index.html` explains the
+  wallet to a newcomer and links the specs and code rather than restating
+  them. A commit that changes what it describes (a crate, a mechanism, a
+  decision, a surprising behaviour or an open question) updates it in the
+  same commit, and its "Checked against" stamp names the commit its
+  claims were last checked at. `just check-docs` catches a dead link, not a
+  stale sentence.
 - **Specs describe behaviour, never progress.** No spec carries an
   implementation status. Every module names the spec it implements in its doc
   comment; whether a rule holds is answered by a test named after it.

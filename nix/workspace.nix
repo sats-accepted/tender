@@ -20,23 +20,28 @@ let
       m: toString (root + "/${m}") == path
     ) (throw "${path} is not a workspace member") members;
 
-  # The members a member names by path in the given dependency tables, target-specific ones
-  # included.
-  pathDepsIn =
+  depKinds = [
+    "build-dependencies"
+    "dependencies"
+    "dev-dependencies"
+  ];
+  # A member's dependency tables of the given kinds, target-specific ones included.
+  tablesOf =
     kinds: dir:
     let
       m = manifest dir;
-      tables = lib.concatMap (t: map (k: t.${k} or { }) kinds) (
-        [ m ] ++ lib.attrValues (m.target or { })
-      );
     in
+    lib.concatMap (t: map (k: t.${k} or { }) kinds) ([ m ] ++ lib.attrValues (m.target or { }));
+  pathEntries = lib.filterAttrs (_: dep: dep ? path);
+
+  # The members a member names by path in the given dependency tables.
+  pathDepsIn =
+    kinds: dir:
     lib.unique (
       lib.concatMap (
         table:
-        lib.mapAttrsToList (_: dep: memberAt (toString (root + "/${dir}/${dep.path}"))) (
-          lib.filterAttrs (_: dep: dep ? path) table
-        )
-      ) tables
+        lib.mapAttrsToList (_: dep: memberAt (toString (root + "/${dir}/${dep.path}"))) (pathEntries table)
+      ) (tablesOf kinds dir)
     );
   pathDeps = pathDepsIn [
     "build-dependencies"
@@ -61,9 +66,59 @@ let
     );
   };
 
+  # The stubs hold no member version, so a version bump leaves them, and the deps derivations
+  # built from them, as they were: crane keeps versions in the manifests it trims, and copies
+  # whichever Cargo.lock its source holds.
+  pathDepKeys = lib.unique (
+    lib.concatMap (
+      dir: lib.concatMap (t: lib.attrNames (pathEntries t)) (tablesOf depKinds dir)
+    ) members
+  );
+  unversioned =
+    path:
+    let
+      n = lib.length path;
+    in
+    craneLib.filters.cargoTomlDefault path
+    &&
+      path != [
+        "package"
+        "version"
+      ]
+    &&
+      path != [
+        "workspace"
+        "package"
+        "version"
+      ]
+    # A member's requirement on another, as in `wallet-core = { version = "…", path = … }`.
+    && !(
+      n >= 3
+      && lib.last path == "version"
+      && lib.elem (lib.elemAt path (n - 2)) pathDepKeys
+      && lib.elem (lib.elemAt path (n - 3)) depKinds
+    );
+  lock = lib.importTOML (root + "/Cargo.lock");
+  unversionedLock = craneLib.writeTOML "Cargo.lock" (
+    lock
+    // {
+      # A member's version, omitted from its manifest, defaults to 0.0.0.
+      package = map (p: if p ? source then p else p // { version = "0.0.0"; }) lock.package;
+    }
+  );
+
   # Cargo loads every member: those outside the closure are crane's stubs under their real
   # manifests, so the derivation sees no edit outside the closure.
-  stubs = craneLib.mkDummySrc { inherit src; };
+  stubs = craneLib.mkDummySrc {
+    src = lib.fileset.toSource {
+      inherit root;
+      fileset = lib.fileset.unions (
+        [ (root + "/Cargo.toml") ] ++ map (m: craneLib.fileset.commonCargoSources (root + "/${m}")) members
+      );
+    };
+    cargoLock = unversionedLock;
+    cleanCargoTomlFilter = unversioned;
+  };
   srcFor =
     extra: dirs:
     let
@@ -101,8 +156,10 @@ let
       deps = craneLib.buildDepsOnly (
         args
         // {
-          inherit src;
+          dummySrc = stubs;
           pname = "wallet";
+          # Not the workspace's version, which would rebuild every dependency on a bump.
+          version = "0";
         }
       );
       artifacts = lib.genAttrs members (

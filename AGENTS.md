@@ -21,11 +21,12 @@ public and permanent: code, specs, commit messages and their history.
   its commit names the source.
 
 `specs/` is the design documentation, one spec per mechanism, following
-`specs/template.md`, mechanisms only. `PLAN.md` (what ships next) and
-`FUTURE.md` (what was deferred) sit at the root because they are not specs and
-decay on purpose. `PLAN.md` is not in git: ticking a step or rewriting the plan
-is an edit, never a commit, and `just wt` links the one file into every
-worktree. A reason that must outlast the plan goes in the spec it changes.
+`specs/template.md`, mechanisms only. `PLAN.md` (what ships next, and what
+waits for later) sits at the root because it is not a spec and decays on
+purpose. It is not in git: ticking a step or rewriting the plan is an edit,
+never a commit, and `just wt` links the one file into every worktree. A
+reason that must outlast the plan goes in the spec it changes, and what is
+undecided goes in the owning spec's Open Questions.
 Start at `specs/00-overview.md`, and read the owning spec before changing code
 it describes.
 
@@ -107,7 +108,8 @@ checkout a network of its own to drive by hand with `just wallet`.
   are not callers. The node library's public API is a caller of what every
   surface will need from it, such as its async methods and its event
   subscription, even before a surface uses them. A shape the spec describes
-  but no path or library API needs waits in `FUTURE.md`.
+  but no path or library API needs stays in the spec, and the plan takes it
+  up when a path calls it.
 - **The user sets the price.** Every fee the wallet can be charged (an LSP's
   channel-opening fee, a routing fee, an on-chain fee rate) is checked against
   a limit the user sets before the wallet accepts it. A limit is a parameter,

@@ -36,6 +36,8 @@ check-docs:
     if grep -niE "href[[:space:]]*=[[:space:]]*'|href[[:space:]]+=|href=[^\"]" "$page" >&2; then
         fail "write each link as href=\"...\""
     fi
+    # Captured first, so a failing docs-links stops the recipe instead of checking nothing.
+    links=$(just docs-links)
     while read -r href; do
         case "$href" in
             "" | "#") fail "an empty link: $href" ;;
@@ -51,16 +53,55 @@ check-docs:
                 esac
                 ;;
         esac
-    done < <(grep -oi 'href="[^"]*"' "$page" | sed -E 's/^href="//I; s/"$//')
+    done < <(cut -f2 <<< "$links")
     while read -r commit; do
         git merge-base --is-ancestor "$commit" HEAD 2> /dev/null || fail "commit $commit is not in this history"
-    done < <(grep -o '<code class="commit">[0-9a-f]*</code>' "$page" | sed 's/<[^>]*>//g')
+    done < <(grep -o '<code [^>]*class="commit"[^>]*>[0-9a-f]*</code>' "$page" | sed 's/<[^>]*>//g')
     # Readable offline: no scripts, stylesheets, media or frames, SVG references only to ids, and
     # CSS urls only to ids.
     if grep -niE "<(script|link|img|image|feimage|iframe|object|embed|video|audio|source)\\b|<use\\b[^>]*href=\"[^#]|\\b(src|poster)=|url\\([[:space:]]*[\"']?[^\"'#[:space:]]|image-set\\(|@import" "$page" >&2; then
         fail "fetches something; it must be self-contained"
     fi
     exit "$failed"
+
+# Each link on docs/index.html, after the id of the last section or heading before it ("top" if none)
+[private]
+docs-links:
+    @awk '{ \
+        lc = tolower($0); off = 0; \
+        while (match(substr(lc, off + 1), /<(section|h[1-6])([[:space:]][^>]*)?[[:space:]]id="[^"]*"|href="[^"]*"/)) { \
+            tok = substr($0, off + RSTART, RLENGTH); off += RSTART + RLENGTH - 1; \
+            val = tok; sub(/"$/, "", val); sub(/.*"/, "", val); \
+            if (tolower(substr(tok, 1, 5)) == "href=") print sec "\t" val; else sec = val; \
+        } \
+    }' sec=top docs/index.html
+
+# What a sync of docs/index.html must read: per section, the linked files changed since its stamp, and their commits
+docs-stale:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    page=docs/index.html
+    stamp=$(sed -n 's/.*id="checked-against"[^>]*>\([0-9a-f]*\)<.*/\1/p' "$page")
+    if ! git rev-parse -q --verify "${stamp:-none}^{commit}" > /dev/null; then
+        echo "$page: no element with id=\"checked-against\" names a commit, so every section is due"
+        exit 0
+    fi
+    links=$(just docs-links)
+    declare -A changed log
+    while read -r path; do changed[$path]=1; done < <(git diff --name-only "$stamp"..HEAD)
+    report="" section=""
+    declare -A shown
+    while IFS=$'\t' read -r sec href; do
+        case "$href" in "" | \#* | *:*) continue ;; esac
+        path=$(realpath -m --relative-to=. "docs/${href%%#*}")
+        [ -n "${changed[$path]+set}" ] || continue
+        [ "$sec" = "$section" ] || { report+="#$sec"$'\n'; section=$sec; shown=(); }
+        [ -z "${shown[$path]+set}" ] || continue
+        shown[$path]=1
+        [ -n "${log[$path]+set}" ] || log[$path]=$(git log --format='    %h %s' "$stamp"..HEAD -- "$path")
+        report+="  $path"$'\n'"${log[$path]}"$'\n'
+    done <<< "$links"
+    [ -z "$report" ] || printf 'Changed since %s, the stamp of %s:\n%s' "$stamp" "$page" "$report"
 
 # Lint with clippy, both real and test builds
 lint:

@@ -56,6 +56,11 @@ rebuilds file:
         *.lock | *.json) echo "$file takes no comment line; edit it for real and compare by hand" >&2; exit 1 ;;
         *) probe="# probe $(date +%s%N)" ;;
     esac
+    # crane's dummy source, which the deps derivations build from, drops what this probe adds.
+    if [ "$(basename "$file")" = Cargo.toml ]; then
+        echo "a comment stands in only for an edit crane drops: a comment, a lint or package metadata;"
+        echo "one it keeps (dependencies, features, profiles, edition, targets, patches) also rebuilds both deps derivations"
+    fi
     checks=".#checks.$(nix eval --impure --raw --expr builtins.currentSystem)"
     drvs() { nix eval --json "$checks" --apply 'cs: builtins.mapAttrs (_: c: c.drvPath) cs'; }
     before=$(drvs)

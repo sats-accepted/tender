@@ -98,7 +98,252 @@ together, why it is built this way, and where it sits among Lightning wallets.</
 the map.</p>
 </header>
 
+<nav aria-label="Contents">
+<ol>
+<li><a href="#surprises">Surprises at a glance</a></li>
+<li><a href="#idea">The idea</a></li>
+<li><a href="#architecture">Architecture</a>: <a href="#crates">The crates</a>, <a href="#processes">Processes</a></li>
+</ol>
+</nav>
 
+<section id="surprises">
+<h2>Surprises at a glance</h2>
+<p>Behaviour that looks wrong until you know why. Each entry is explained in its topic.</p>
+<ul class="index">
+<li><a href="#s-lock">A stopped wallet keeps its data dir locked.</a></li>
+<li><a href="#s-exit">walletd exits without shutting its runtime down.</a></li>
+<li><a href="#s-regtest">The wallet runs on regtest only, and listens on no port.</a></li>
+<li><a href="#s-nfs">A data dir on a network filesystem is refused, or worse.</a></li>
+</ul>
+</section>
+
+<section id="idea">
+<h2>The idea</h2>
+<p>Wallet is a self-custodial Lightning wallet in Rust. Its keys, its channel state and every
+payment decision stay on the user's device. Lightning comes from
+<a href="https://github.com/lightningdevkit/ldk-node">LDK Node</a>, and inbound liquidity
+from one LSP, a Lightning node that runs
+<a href="https://github.com/lightningdevkit/ldk-server">LDK Server</a> and sells capacity
+to the wallets that connect to it.</p>
+<p>The bar is Phoenix: one channel to the LSP, a single balance, and a first receive that
+works without the user knowing what a channel is. The LSP opens that channel at zero
+confirmations when the first payment arrives, and is meant to grow it by splicing from
+then on, never by opening a second one. Every fee the LSP or the network can charge is
+checked against a limit the user sets before the wallet accepts it, and every amount is an
+integer with its unit in its type: <code>Msat</code>, <code>Sat</code>, <code>Ppm</code>.</p>
+<figure>
+<svg viewBox="0 0 680 250" role="img" aria-label="The wallet holds its keys and one channel to the LSP. Payers reach it through the LSP. The LSP's operator runs the chain source the wallet syncs from.">
+<defs><marker id="a1" viewBox="0 0 8 8" refX="7" refY="4" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L8,4 L0,8 z" class="head"/></marker></defs>
+<rect x="20" y="40" width="190" height="120" rx="6" class="box core"/>
+<text x="115" y="64" text-anchor="middle">The wallet</text>
+<text x="115" y="86" text-anchor="middle" class="small">seed and keys</text>
+<text x="115" y="103" text-anchor="middle" class="small">channel state</text>
+<text x="115" y="120" text-anchor="middle" class="small">fee limits</text>
+<text x="115" y="145" text-anchor="middle">one balance</text>
+<rect x="290" y="40" width="150" height="120" rx="6" class="box shell"/>
+<text x="365" y="64" text-anchor="middle">The LSP</text>
+<text x="365" y="86" text-anchor="middle" class="small">LDK Server</text>
+<text x="365" y="103" text-anchor="middle" class="small">LSPS2 liquidity</text>
+<text x="365" y="120" text-anchor="middle" class="small">public channels</text>
+<rect x="520" y="70" width="140" height="60" rx="6" class="box"/>
+<text x="590" y="96" text-anchor="middle">Lightning</text>
+<text x="590" y="113" text-anchor="middle" class="small">payers, payees</text>
+<line x1="210" y1="100" x2="290" y2="100" class="edge accent thick"/>
+<text x="250" y="92" text-anchor="middle" class="small">one channel</text>
+<line x1="440" y1="100" x2="520" y2="100" class="edge" marker-start="url(#a1)" marker-end="url(#a1)"/>
+<text x="480" y="92" text-anchor="middle" class="small">routes</text>
+<rect x="290" y="195" width="150" height="40" rx="6" class="box"/>
+<text x="365" y="219" text-anchor="middle">chain source</text>
+<line x1="115" y1="160" x2="290" y2="210" class="edge dashed" marker-end="url(#a1)"/>
+<text x="180" y="205" text-anchor="middle" class="small">syncs (Electrum)</text>
+<line x1="365" y1="160" x2="365" y2="195" class="edge dashed" marker-end="url(#a1)"/>
+<text x="460" y="219" class="small">run by the LSP's operator</text>
+</svg>
+<figcaption>The wallet has one channel, to the LSP, and payments reach it across the LSP.
+Its chain view comes from a chain source the LSP's operator runs.</figcaption>
+</figure>
+<p>Two choices shape the rest. The wallet trusts the LSP, and only the LSP, at zero
+confirmations: for the channel it opens, and later for each splice into it. And the channel
+uses zero-fee commitments, so the wallet needs no on-chain coins of its own and the two
+sides never argue over a commitment feerate. Both are argued under
+Decisions.</p>
+<p class="refs">Rules: <a href="../specs/00-overview.md#one-channel">spec 00, One channel</a>,
+<a href="../specs/00-overview.md#liquidity-lsps2-on-the-wire-a-splice-when-a-channel-exists">Liquidity</a>,
+<a href="../specs/00-overview.md#fees-the-user-sets">Fees the user sets</a>,
+<a href="../specs/00-overview.md#boundaries">Boundaries</a>.</p>
+</section>
+
+<section id="architecture">
+<h2>Architecture</h2>
+<p>One rule from <a href="../AGENTS.md">AGENTS.md</a> shapes the code: a pure core, a thin
+effectful shell. The core makes every decision as a function of values, with no I/O, clock,
+randomness or network. The shell reads the node, the disk and the clock, passes what it read
+to the core, and does what the core decided. Tests cover the core; the shell is meant to be
+too simple to fail.</p>
+
+<h3 id="crates">The crates</h3>
+<ul>
+<li><a href="../crates/core/src/lib.rs"><code>wallet-core</code></a>, the pure core: amounts,
+fee caps, a receive's route, an invoice's state, the balance, the parsers a client needs.</li>
+<li><a href="../crates/node/src/lib.rs"><code>wallet-node</code></a>, the node shell: LDK Node,
+the data dir and its lock, the wallet's own store, the one event loop.</li>
+<li><a href="../crates/daemon/src/main.rs"><code>wallet-daemon</code></a>, the
+<code>walletd</code> binary: the process, its Unix socket, the HTTP API.</li>
+<li><a href="../crates/cli/src/main.rs"><code>wallet-cli</code></a>, the <code>wallet</code>
+binary, a client of that API.</li>
+<li><a href="../crates/regtest/src/lib.rs"><code>wallet-regtest</code></a>, the Docker harness
+the end-to-end test runs on.</li>
+<li><a href="../crates/workspace-hack/Cargo.toml"><code>wallet-workspace-hack</code></a>,
+generated by cargo-hakari: it unifies the features of each third-party crate the others ask
+for differently, so the per-crate Nix derivations (<code class="commit">e7643d4</code>) reuse
+one build of the dependencies and an edit rebuilds only what depends on it
+(<code class="commit">e50adc9</code>). It puts tokio, hyper and serde in the core's
+dependency graph, though the core uses none of them.</li>
+</ul>
+<figure>
+<svg viewBox="0 -4 680 304" role="img" aria-label="Dependencies between the wallet's crates, leaving out the generated workspace-hack every crate depends on: wallet-cli depends only on wallet-core; wallet-daemon depends on wallet-node and wallet-core; wallet-node depends on wallet-core and on the forked LDK Node. wallet-regtest is only a dev-dependency of the CLI, for its end-to-end test.">
+<defs><marker id="a2" viewBox="0 0 8 8" refX="7" refY="4" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" orient="auto"><path d="M0,0 L8,4 L0,8 z" class="head"/></marker></defs>
+<rect x="30" y="30" width="170" height="56" rx="6" class="box shell"/>
+<text x="115" y="54" text-anchor="middle">wallet-cli</text>
+<text x="115" y="72" text-anchor="middle" class="small">binary wallet</text>
+<rect x="255" y="30" width="170" height="56" rx="6" class="box shell"/>
+<text x="340" y="54" text-anchor="middle">wallet-daemon</text>
+<text x="340" y="72" text-anchor="middle" class="small">binary walletd</text>
+<rect x="480" y="30" width="170" height="56" rx="6" class="box"/>
+<text x="565" y="54" text-anchor="middle">wallet-regtest</text>
+<text x="565" y="72" text-anchor="middle" class="small">Docker harness</text>
+<rect x="255" y="130" width="170" height="56" rx="6" class="box shell"/>
+<text x="340" y="154" text-anchor="middle">wallet-node</text>
+<text x="340" y="172" text-anchor="middle" class="small">the node shell</text>
+<rect x="30" y="230" width="170" height="56" rx="6" class="box core"/>
+<text x="115" y="254" text-anchor="middle">wallet-core</text>
+<text x="115" y="272" text-anchor="middle" class="small">pure: no I/O, no clock</text>
+<rect x="480" y="230" width="170" height="56" rx="6" class="box"/>
+<text x="565" y="254" text-anchor="middle">LDK Node (fork)</text>
+<text x="565" y="272" text-anchor="middle" class="small">on LDK 0.3-rc3</text>
+<line x1="115" y1="86" x2="115" y2="228" class="edge" marker-end="url(#a2)"/>
+<line x1="340" y1="86" x2="340" y2="128" class="edge" marker-end="url(#a2)"/>
+<line x1="290" y1="86" x2="160" y2="228" class="edge" marker-end="url(#a2)"/>
+<line x1="300" y1="186" x2="190" y2="230" class="edge" marker-end="url(#a2)"/>
+<line x1="380" y1="186" x2="500" y2="230" class="edge" marker-end="url(#a2)"/>
+<path d="M115,30 V14 H565 V28" class="edge dashed" marker-end="url(#a2)"/>
+<text x="340" y="10" text-anchor="middle" class="small">dev-dependency, for the CLI's e2e test</text>
+</svg>
+<figcaption>Arrows point from a crate to what it depends on. The CLI does not depend on the
+node shell at all: it talks to the daemon over HTTP and needs only the core. Every
+crate also depends on <code>wallet-workspace-hack</code>, which holds no code, so it is not
+drawn.</figcaption>
+</figure>
+<p>In practice: an invoice's state is <code>invoice::state(expires_at, now, paid)</code>, with
+the clock and the payment store read by the shell and passed in; a receive's route is
+<code>receive::route(amount, inbound)</code>, given each channel's inbound capacity. Even the
+shell keeps its decisions pure where it can: LDK Node's <code>config()</code> is a function of
+the settings with a test for each choice, and the daemon's socket rules are functions such as
+<code>private_dir</code>, <code>take</code> and <code>admitted</code>, fed with what the system
+reports
+(<code class="commit">796c7dd</code>, <code class="commit">313b02d</code>). Each module of the four
+wallet crates, test helpers aside, names in its doc comment the spec it implements, mostly down
+to the section, and says what it owns. The workspace forbids
+<code>unsafe</code> and denies <code>unwrap</code>, <code>expect</code> and <code>panic</code>
+outside tests (<a href="../Cargo.toml"><code>Cargo.toml</code></a>).</p>
+
+<h3 id="processes">Processes</h3>
+<p>The wallet is a library, <code>wallet-node</code>, and a surface wraps it without deciding
+anything. On a desktop, <code>walletd</code> hosts the library and keeps its node running, and
+the <code>wallet</code> CLI is a client of its API.</p>
+<figure>
+<svg viewBox="0 0 680 300" role="img" aria-label="On a desktop, walletd runs the library and LDK Node and serves HTTP on a Unix socket; CLI processes connect to it. On a phone, the app embeds the library and is woken by an LSPS5 notification through a delivery service.">
+<defs><marker id="a3" viewBox="0 0 8 8" refX="7" refY="4" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" orient="auto"><path d="M0,0 L8,4 L0,8 z" class="head"/></marker></defs>
+<text x="170" y="20" text-anchor="middle">Desktop, today</text>
+<text x="520" y="20" text-anchor="middle">Phone, in the specs only</text>
+<rect x="20" y="35" width="300" height="160" rx="6" class="box shell"/>
+<text x="35" y="56">walletd</text>
+<rect x="40" y="70" width="260" height="50" rx="4" class="box core"/>
+<text x="170" y="91" text-anchor="middle">wallet-node + wallet-core</text>
+<text x="170" y="108" text-anchor="middle" class="small">event loop, wallet.sqlite</text>
+<rect x="40" y="132" width="260" height="46" rx="4" class="box"/>
+<text x="170" y="153" text-anchor="middle">LDK Node</text>
+<text x="170" y="169" text-anchor="middle" class="small">channel, store, chain sync</text>
+<rect x="20" y="240" width="130" height="44" rx="6" class="box shell"/>
+<text x="85" y="267" text-anchor="middle">wallet CLI</text>
+<rect x="190" y="240" width="130" height="44" rx="6" class="box"/>
+<text x="255" y="267" text-anchor="middle">curl, others</text>
+<line x1="85" y1="240" x2="85" y2="197" class="edge" marker-end="url(#a3)"/>
+<line x1="255" y1="240" x2="255" y2="197" class="edge" marker-end="url(#a3)"/>
+<text x="170" y="222" text-anchor="middle" class="small">HTTP + SSE, Unix socket</text>
+<rect x="370" y="35" width="290" height="160" rx="6" class="box shell dashed"/>
+<text x="385" y="56">the app's process</text>
+<rect x="390" y="70" width="250" height="50" rx="4" class="box core dashed"/>
+<text x="515" y="91" text-anchor="middle">wallet-node + wallet-core</text>
+<text x="515" y="108" text-anchor="middle" class="small">embedded, same library</text>
+<rect x="390" y="132" width="250" height="46" rx="4" class="box dashed"/>
+<text x="515" y="159" text-anchor="middle">LDK Node</text>
+<rect x="370" y="240" width="130" height="44" rx="6" class="box dashed"/>
+<text x="435" y="260" text-anchor="middle">the LSP</text>
+<text x="435" y="275" text-anchor="middle" class="small">LSPS5 webhook</text>
+<rect x="530" y="240" width="130" height="44" rx="6" class="box dashed"/>
+<text x="595" y="260" text-anchor="middle">delivery service</text>
+<text x="595" y="275" text-anchor="middle" class="small">to OS push</text>
+<line x1="500" y1="262" x2="528" y2="262" class="edge dashed" marker-end="url(#a3)"/>
+<line x1="595" y1="240" x2="560" y2="197" class="edge dashed" marker-end="url(#a3)"/>
+<text x="625" y="222" text-anchor="middle" class="small">wakes</text>
+</svg>
+<figcaption>Solid: what runs today. Dashed: the mobile surface spec 00 and spec 01 describe,
+which no code implements.</figcaption>
+</figure>
+<p><strong>The library.</strong> <code>Wallet::start</code> takes the settings and the host's
+tokio runtime, which must be multi-threaded because LDK Node runs on it. Every method that
+reaches the node is async: LDK Node's blocking calls run on the runtime's blocking pool, so an API server or a mobile
+binding can call the library from its own async code (<code class="commit">1261486</code>).
+The library installs no signal handler and owns no runtime; cancelling is dropping a future.
+<code>Wallet::subscribe</code> gives every surface the same event stream.</p>
+<p><strong>walletd</strong> reads flags, each settable by a <code>WALLET_*</code> variable, and
+no file. It sets its umask to 077, starts the wallet, and only then binds its socket, by
+default <code>$XDG_RUNTIME_DIR/wallet/walletd.sock</code>. On SIGINT or SIGTERM it stops taking
+connections, ends every event stream and stops the node; a second signal quits at once
+(<a href="../crates/daemon/src/main.rs"><code>main.rs</code></a>).</p>
+<p><strong>The CLI</strong> starts no node. Each command is a few HTTP requests over the
+socket, a fresh connection for each (<a href="../crates/cli/src/client.rs"><code>client.rs</code></a>);
+how it follows a payment is under the API.</p>
+
+<h4>Surprises</h4>
+<div class="block">
+<dl class="surprises">
+<dt id="s-lock">A stopped wallet keeps its data dir locked.</dt>
+<dd>Until the process ends. LDK Node's store writes can outlive its stop on the blocking pool,
+so the lock file is never closed once the seed is read
+(<a href="../crates/node/src/lock.rs"><code>lock.rs</code></a>, <code>mem::forget</code> in
+<a href="../crates/node/src/lib.rs"><code>lib.rs</code></a>).</dd>
+<dt id="s-exit">walletd exits without shutting its runtime down.</dt>
+<dd>Tearing the runtime down while LDK Node stops makes LDK Node panic, so the daemon calls
+<code>process::exit</code> and a quit ends like a kill. That is safe because LDK Node writes its
+channel manager before the channel monitors it changed (<code class="commit">14272e5</code>,
+<code class="commit">1261486</code>).</dd>
+<dt id="s-regtest">The wallet runs on regtest only, and listens on no port.</dt>
+<dd>LDK Node's configuration fixes <code>Network::Regtest</code>, held by a test named
+<code>the_network_is_regtest</code>, and sets no listening address
+(<a href="../crates/node/src/lib.rs"><code>config()</code></a>,
+<code class="commit">796c7dd</code>). The wallet connects to the LSP; no peer can connect to
+it.</dd>
+<dt id="s-nfs">A data dir on a network filesystem is refused, or worse.</dt>
+<dd>The wallet's store runs SQLite in write-ahead-log mode, which does not work over a network
+filesystem: it may fail to open, refusing the start, or lose the wallet's records, though not
+the node's funds (<a href="../specs/01-surfaces.md#failure-modes">spec 01, Failure Modes</a>,
+<code class="commit">06dd937</code>).</dd>
+</dl>
+</div>
+<h4>Today and the spec</h4>
+<div class="block today">
+<p>Spec 01 has a mobile app embed the library in its own process. A phone suspends a
+backgrounded app and drops its connections, so spec 00 has the wallet register an LSPS5
+webhook with the LSP, which calls it when a payment is waiting, an HTLC nears a timeout that
+would close the channel, the LSP wants liquidity back, or onion messages wait. No code does
+this, and the desktop daemon registers no webhook.</p>
+</div>
+<p class="refs">Rules: <a href="../specs/01-surfaces.md#processes">spec 01, Processes</a>,
+<a href="../specs/01-surfaces.md#boundaries">Boundaries</a>,
+<a href="../specs/00-overview.md#waking-a-mobile-surface">spec 00, Waking a mobile surface</a>.</p>
+</section>
 
 <footer>
 <p>Wallet is open source under MIT OR Apache-2.0. Read the

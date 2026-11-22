@@ -80,15 +80,27 @@ see channels.
 - When the payment arrives at the LSP:
   - If the wallet has no channel, the LSP opens one at zero confirmations, as
     bLIP-52 specifies.
-  - If the wallet has a channel, the LSP splices its own funds into it, at
-    least the amount of the payment, locks the splice at zero
-    confirmations, and then forwards the payment. This is the splice option of the bLIP-52
-    revision in lightning/blips#65.
+  - If the wallet has a channel, the LSP splices its own funds into it, the
+    same amount it would open a channel with, and both ends send
+    `splice_locked` as soon as `tx_signatures` are exchanged. The LSP
+    forwards the payment once it has sent and received `splice_locked`. This
+    is the splice option of the bLIP-52 revision in lightning/blips#65, which
+    forwards after `tx_signatures` alone; in LDK a payment larger than the
+    channel's old room cannot (Evidence).
 
   The wallet cannot tell the two apart on the wire until the channel or the
   splice arrives, and it checks both the same way. If the wallet disconnects
   or the splice fails before `tx_signatures` are exchanged, the LSP fails the
-  payment back with `temporary_channel_failure`.
+  payment back at once (Failure Modes).
+- When the wallet has a channel, a receive larger than the channel's
+  in-flight cap is refused before any invoice or buy exists, with the cap.
+  LDK fixes the cap when the channel opens and no splice raises it, so no
+  splice could carry the payment (Evidence, Open Questions). The wallet
+  reads the cap as LDK's inbound HTLC maximum, which equals it while no
+  splice has taken value out of the channel and neither side holds a
+  reserve. It compares the receive's amount, since it does not learn the
+  opening fee before it buys, so a receive less than that fee over the cap
+  is refused though its HTLC would fit.
 - Either way the LSP forwards the payment minus the quoted fee. The wallet
   claims it only if the fee withheld is at most the `opening_fee` it bought
   (bLIP-52 §5). Otherwise it fails the payment back to the payer.
@@ -97,7 +109,9 @@ see channels.
 - The LSP adds more inbound capacity than the payment needs, by its own
   policy, so that most receives find the channel already large enough and
   need no splice. Every splice costs an on-chain transaction; without the
-  margin, each receive that outgrows the channel would pay for one.
+  margin, each receive that outgrows the channel would pay for one. The
+  first open's margin also sets the in-flight cap, the largest receive the
+  channel will ever carry, until LDK's cap follows splices (Open Questions).
 
 ### Zero confirmations, and whose trust it is
 
@@ -216,11 +230,12 @@ to:
   crosses its channel.
 
 The LSP runs LDK Server on a patched LDK stack where upstream lacks what this
-spec needs: LDK Node main does not yet reserve the coins behind an open or
-a splice, and LDK Node's LSPS2 service, which LDK Server runs, has no splice
-branch (Evidence). Both are in
-progress upstream. Until they land, the patches are the LSP's, and each is
-offered upstream.
+spec needs: LDK Node's LSPS2 service, which LDK Server runs, has no splice
+branch, and the revision both ends pin predates ldk-node#1037, which
+reserves the coins behind an open or a splice on LDK Node main (Evidence).
+The splice branch is tracked upstream; until it lands, the patch is the
+LSP's, and it is offered upstream. Reservation comes with a pin past
+`a99d50c`.
 
 The LSP's operator runs the chain source the wallets sync from, and the
 LSP's node uses it too. Package broadcast of a zero-fee commitment and its
@@ -242,7 +257,9 @@ service.
 | No route to the payee within the user's routing-fee limit | The send is refused with the limit; LDK Node does not say that no route fit (Evidence) | Nothing moved |
 | The channel to the LSP is not reestablished after the node starts (a daemon start, a mobile wake) | A send or receive waits briefly for it, then is refused; a receive never buys a second channel for it | Nothing moved |
 | LSP withholds more than it quoted | The payment is failed back, and the wallet raises an event naming the fee withheld and the fee quoted; the invoice stays open for a retry (spec 01) | The payer keeps it; the LSP's splice or channel, if made, holds only the LSP's funds |
-| The wallet disconnects or rejects the open before it is signed, or the splice fails before `tx_signatures` | The LSP fails the payment back at once with `temporary_channel_failure` (bLIP-52 §5 for an open, lightning/blips#65 for a splice), so the payer can retry | The payer keeps it |
+| The wallet disconnects or rejects the open before it is signed, or the splice fails before `tx_signatures` | The LSP fails the payment back at once. bLIP-52 §5 for an open and lightning/blips#65 for a splice ask for `temporary_channel_failure`, so the payer can retry; LDK fails an intercepted payment with `unknown_next_peer`, a permanent failure, so a payer may give up instead (Evidence, Open Questions) | The payer keeps it |
+| A receive larger than the channel's in-flight cap | Refused before an invoice exists, with the cap; it lasts until LDK's in-flight cap follows splices (Open Questions). The wallet never buys a second channel for it, nor a splice that could not carry it | Nothing moved |
+| A force-close while the channel's open or latest splice is unconfirmed | No commitment confirms until that transaction does: the commitment is a TRUC (v3) transaction, the open or splice is not, and BIP 431 relays no TRUC transaction with an unconfirmed non-TRUC ancestor (inference from BIP 431 rule 2 and the v2 open and splice; not tried on the harness) | Unchanged, but locked in the channel until the open or splice confirms; if it never does, see the double-spend rows |
 | A splice or open fails after it is signed | The incoming payment is not claimed and fails back at its expiry | The payer keeps it |
 | LSP double-spends a zero-confirmation open | The new channel and the payment received through it disappear | The LSP. This is the trust the wallet places in it, and the reason it is placed in the LSP only |
 | LSP double-spends its input to a zero-confirmation splice, on purpose or because it reused a coin it had not reserved | The splice never confirms. The old funding output is still unspent, but the wallet's commitments on it were revoked by the updates made after the splice locked, so the channel can only be closed by the LSP or on a revoked state | The LSP can take the whole channel balance, not only what the splice added (inference from how splicing reuses commitment numbers; not traced in LDK's code) |
@@ -281,7 +298,8 @@ splice depth, LDK Node's chain source checks and electrs, read on
 2026-11-16, and the entries on LDK Node's inbound channel type, its
 SQLite store, its fail-back of an overcharged payment, its send, its
 zero-reserve LSPS2 channels, its store-before-event ordering, the
-wallet's LDK Node fork and the chrono advisory, read on 2026-11-17.
+wallet's LDK Node fork and the chrono advisory, read on 2026-11-17. Entries
+read on 2026-11-22 say so.
 
 - bLIP-52 (LSPS2), "Flow (LSP Trusts Client Model)": "The LSP recognizes the
   next hop SCID as being a JIT channel request, and opens a 0-confirmation
@@ -380,7 +398,8 @@ wallet's LDK Node fork and the chrono advisory, read on 2026-11-17.
   `list_locked_unspent` and `is_outpoint_locked`, persisted in the wallet's
   `ChangeSet`. "When a UTXO is locked, it won't be selected for a
   transaction."
-- LDK Node main (`c9ead4e`, 2026-11-12) depends on `bdk_wallet` 3.2.0 but
+- Read 2026-11-16, superseded by the next entry: LDK Node main (`c9ead4e`,
+  2026-11-12) depends on `bdk_wallet` 3.2.0 but
   calls no outpoint lock (no `lock_outpoint` in `src/`). ldk-node#1037
   (tnull, open, updated 2026-11-13), "Fix wallet UTXO reuse for funding
   transactions and onchain spends", uses the locks "to close this gap for
@@ -390,6 +409,15 @@ wallet's LDK Node fork and the chrono advisory, read on 2026-11-17.
   dropped, and "What remains is a crash window": a crash between persisting
   the locks and LDK's next manager write leaves the outpoints locked until
   something spends them, with a startup unlock proposed as the fix.
+- ldk-node#1037 merged as `a99d50c` (2026-11-17), read at main `0fc5565` on
+  2026-11-22. It locks channel funding inputs until they confirm (`4f31ca9`)
+  and splice inputs during negotiation (`32196eb`), applies the wallet's
+  sends to it before broadcast (`381ee4c`), selects splice inputs from
+  confirmed coins only (`exclude_unconfirmed`, `src/wallet/mod.rs:2744`), and
+  at startup unlocks what no channel refers to
+  (`unlock_unreferenced_outpoints`, `wallet/mod.rs:676-700`, called at
+  `src/lib.rs:391-415`). Inference from the code's own docs: the startup
+  unlock closes the crash window jkczyz raised.
 - Phoenix has no on-chain wallet to pay fees with, and its channels are built
   around that. Eclair: "Legacy option_anchor_outputs is used for Phoenix,
   because Phoenix doesn't have an on-chain wallet to pay for fees"
@@ -430,7 +458,8 @@ wallet's LDK Node fork and the chrono advisory, read on 2026-11-17.
   the counterparty offline: a "feerate-0 commitment + keyless P2A fee child"
   on Mutinynet. ldk-node#987, comment of 2026-07-17.
 - lightning/blips#65, "LSPS2: Support splice-in for JIT provisioning", open,
-  diff read 2026-11-16: "the LSP MAY satisfy an LSPS2 buy by performing a
+  diff read 2026-11-16 and again on 2026-11-22 at its head `d96ea05` (last
+  updated 2026-07-20), unchanged: "the LSP MAY satisfy an LSPS2 buy by performing a
   splice-in instead of opening a new channel. This choice does not change any
   LSPS2 messages or parameters and is transparent to the client"; "the LSP
   SHOULD splice-in the full amount of the incoming payment"; the LSP "MUST
@@ -441,8 +470,12 @@ wallet's LDK Node fork and the chrono advisory, read on 2026-11-17.
   parts with `temporary_channel_failure`". tnull (2026-07-20) will take it over once LDK has worked out
   "how exactly to integrate BOLT12 with bLIP-52". ldk-node#763 (2026-01-20):
   "We shouldn't open a new channel with a client if we already have one".
-  Inference: in LDK a forward that needs the spliced capacity waits for the
-  splice to lock, which is why both ends lock at zero confirmations.
+  tnull's review of 2025-09-08: the LSP should splice "exactly the same
+  liquidity to the channel as if it was opening a new channel", the new
+  balance at least "`old_balance` + `payment_size_msat` - `opening_fee`",
+  and the SHOULD a MUST, "1:1 the same contract as opening a new channel";
+  on the MUST NOT, "Hmm why MUST NOT here?"; and "how the `min_lifetime` of
+  the channel is changed during splice-in", unanswered in the text.
 - LDK Server `d7e7a2e` (2026-11-12) pins LDK Node `179b4b2`
   (`ldk-server/Cargo.toml:16`), which pins `lightning` 0.3.0-rc3 at
   `d7a9806`, tag `v0.3-rc3` (LDK Node's `Cargo.toml:89`; LDK Server's
@@ -461,6 +494,101 @@ wallet's LDK Node fork and the chrono advisory, read on 2026-11-17.
   (`lightning/src/util/config.rs:406`) and which LDK Node `179b4b2` does not
   change. Inference: on a channel the wallet accepted at zero confirmations,
   both ends lock every splice at 0, the wallet's own coins included.
+- Re-read at `d7a9806` on 2026-11-22, the zero-conf splice lock is in the
+  code, no longer an inference: the depth is
+  `minimum_depth_override.or(minimum_depth)`
+  (`lightning/src/ln/channel.rs:5101-5103`), the override is unset for a
+  splice (`channel.rs:2949`), and a depth of 0 always counts as met
+  (`check_funding_meets_minimum_depth`, `channel.rs:6979-6987`). On the
+  exchange of `tx_signatures`, `channel.rs:9854-9910` exits quiescence and
+  sends "0conf splice_locked" at once. BOLT 2 asks the same ("Splice
+  Completion", `splice_locked` requirements, bolts `1914628`): "If
+  `option_zeroconf` has been negotiated: SHOULD send `splice_locked`
+  immediately after exchanging `tx_signatures`". RBF of a splice is refused
+  on a channel whose depth is 0 ("has option_zeroconf, cannot RBF",
+  `is_rbf_compatible`, `channel.rs:13316-13323`). At `v0.3-rc4`
+  (`3c72f35a2`) the override is set to `splice_minimum_depth` on
+  `tx_signatures` (`channel.rs:9926`), the maximum of the configured depths
+  of the sides that contribute (`channel.rs:5130-5140`).
+- LDK cannot forward a payment over a splice's new capacity before both
+  `splice_locked`, at `d7a9806` (and the same at `v0.3-rc4` and main): an
+  HTLC is bounded by the minimum over the current funding and every pending
+  splice (`get_available_balances`, `lightning/src/ln/channel.rs:14709-14735`),
+  as BOLT 2 asks ("Splice Completion": "payments must be valid for all
+  splice transactions"). A splice is promoted only once `splice_locked` is
+  both sent and received (`maybe_promote_splice_funding`,
+  `channel.rs:12277-12296`), and only then is `Event::ChannelReady` raised
+  for it (`lightning/src/events/mod.rs:1691-1698`). Inference: blips#65's
+  "MUST NOT require the `splice_locked` message" cannot hold in LDK for a
+  payment above the channel's old room; at zero confirmations the cost is
+  one round trip.
+- LDK fixes both ends' `max_htlc_value_in_flight_msat` when the channel
+  opens and no splice path assigns either, at `d7a9806` and rust-lightning
+  main `c1ad32e7c`. The acceptor's own is a percentage of the opening value
+  (`lightning/src/ln/channel.rs:4522`, `get_holder_max_htlc_value_in_flight_msat`
+  7091-7108); the opener stores the acceptor's, clamped to the opening value
+  (`channel.rs:5321-5324`). A sender caps its HTLCs by the peer's
+  (`lightning/src/sign/tx_builder.rs:769-774`), and a receiver closes the
+  channel on an HTLC past its own ("Remote HTLC add would put them over our
+  max HTLC value", `channel.rs:5824-5829`). `splice_init` and `splice_ack`
+  carry no field to change it (BOLT 2, bolts `1914628`). The channel's
+  `ChannelDetails::inbound_htlc_maximum_msat` is the smaller of that cap and
+  the value less both reserves (`lightning/src/ln/channel_state.rs:622`,
+  `get_htlc_maximum_msat`). Inference: after an open of value V, no payment
+  above about V crosses the channel in either direction, however much is
+  spliced in.
+- LDK fails an intercepted HTLC back with `unknown_next_peer` whatever the
+  cause (`fail_intercepted_htlc`, `lightning/src/ln/channelmanager.rs:7545`
+  at `d7a9806`; the same at `v0.3-rc4` and main). lightning-liquidity's
+  `channel_open_failed` fails a buy's HTLCs through it
+  (`lightning-liquidity/src/lsps2/service.rs:1420-1461`), and LDK Node main
+  calls that when an open fails (`fail_channel_open`,
+  `src/liquidity/service/lsps2.rs:294-307` at `0fc5565`). bLIP-52 §5 and
+  blips#65 ask for `temporary_channel_failure` on a disconnect or a failed
+  negotiation, so LDK's open already departs from the bLIP there.
+- The wallet answers a splice with no code of its own, at `d7a9806` and
+  LDK Node `179b4b2`: LDK handles `splice_init` itself
+  (`internal_splice_init`, `lightning/src/ln/channelmanager.rs:13673-13729`),
+  LDK Node turns LDK's `reject_inbound_splices` (default true,
+  `lightning/src/util/config.rs:1152`) off (`src/config.rs:519`), and an
+  acceptor with nothing queued contributes nothing
+  (`lightning/src/ln/channel.rs:13940`). LDK refuses no splice by channel
+  type (`splice_channel`, `channel.rs:13209-13300`; `validate_splice_init`,
+  13774-13811), and its own tests splice zero-fee commitment channels
+  (`lightning/src/ln/splicing_tests.rs:7820`). The claim-time fee check
+  reads the invoice's payment metadata, not the channel (`src/event.rs:998-1040`
+  at `b94c8d3`), and `accept_underpaying_htlcs` is a channel config
+  override set when the channel is accepted (`event.rs:1764` at `b94c8d3`,
+  1642 at `179b4b2`). Inference:
+  the wallet checks the fee withheld over a splice as over an open.
+- A splice transaction is version 2 (`lightning/src/ln/interactivetxs.rs:323`
+  at `d7a9806`), and so is an open's funding transaction: LDK Node's
+  `create_funding_transaction` (`src/wallet/mod.rs:1919` at `0fc5565`) sets
+  no version, and `bdk_wallet` 3.2.0 defaults to 2
+  (`src/wallet/mod.rs:1359-1365`). A zero-fee commitment is a TRUC
+  transaction. BIP 431,
+  rule 2: "Any TRUC transaction's unconfirmed ancestors must all be TRUC".
+- LDK refuses to splice a channel that is not usable ("cannot be spliced as
+  it is either pending open/close", `channel.rs:13242-13249` at `d7a9806`).
+  It queues one splice behind one being negotiated
+  (`splice_channel`, 13219-13241), and an acceptor disconnects on a
+  `splice_init` while a splice is pending ("already has a splice pending",
+  `validate_splice_init`, 13789-13794).
+- lightning-liquidity's LSPS2 service, at `d7a9806`, advances a buy on
+  `channel_ready` keyed by the buy's `user_channel_id`
+  (`lightning-liquidity/src/lsps2/service.rs:1490-1574`); a buy already
+  forwarded rejects it ("No forwardable payment available when moving to
+  channel ready", 356-384). It emits one `OpenChannel` per buy (274-286).
+  Its `intercept_scid_by_channel_id` maps a channel to one buy (596), and
+  `remove_terminal_channel_state` prunes only that buy when the channel
+  closes (647-665). LDK fails held HTLCs near their CLTV expiry
+  (`lightning/src/ln/channelmanager.rs:16882`). Inference: a splice's
+  `ChannelReady` carries the existing channel's id, so without a patch the
+  new buy's payment waits until it expires; and every buy spliced into one
+  channel but the last stays persisted after the channel closes.
+- LDK Node main `0fc5565` (read 2026-11-22) opens a JIT channel of
+  `amt_to_forward_msat` plus `channel_over_provisioning_ppm` of it
+  (`src/liquidity/service/lsps2.rs`, the `OpenChannel` arm, 498-502).
 - LDK Node `179b4b2` refuses zero-fee commitments on a bitcoind chain source
   older than v29: "v26 first shipped the `submitpackage` RPC, but we need v29
   to relay ephemeral dust" (`src/chain/bitcoind.rs:173-177`). Bitcoin Core's
@@ -611,23 +739,43 @@ wallet's LDK Node fork and the chrono advisory, read on 2026-11-17.
 
 ## Open Questions
 
-- **The LSP's patches.** Coin reservation for opens and splices, which
-  ldk-node#1037 adds, and the splice branch of the LSPS2 service, which
-  ldk-node#763 tracks, gated on lightning/blips#65. Settled when #1037 merges
-  with its crash window closed and the LSPS2 splice branch lands in LDK
-  Node; the LSP carries its own patch for either until then.
+- **The LSP's patches.** The splice branch of the LSPS2 service, which
+  ldk-node#763 tracks, gated on lightning/blips#65. Settled when it lands in
+  LDK Node; the LSP carries its own patch until then. Coin reservation for
+  opens and splices is in ldk-node#1037, with its crash window closed at
+  startup (Evidence); settled once both ends pin a revision past
+  `a99d50c`.
+- **The in-flight cap across splices.** LDK fixes each end's
+  `max_htlc_value_in_flight_msat` at the opening value, so a splice adds
+  capacity no payment above that value can use, and the wallet refuses such
+  a receive (Failure Modes). Settled by an LDK patch, offered upstream, in
+  which the receiver's cap follows each funding scope and the sender clamps
+  the peer's advertised cap per funding scope when it uses it. That changes
+  what the wallet tells its peer, so the Constraints change with it.
+- **The failure code of a failed splice.** LDK fails an intercepted payment
+  with `unknown_next_peer`, where bLIP-52 and blips#65 ask for
+  `temporary_channel_failure` (Evidence). BOLT 4 ("Failure Messages")
+  flags the first PERM, a permanent failure, and the second transient, so a
+  payer may not retry through the invoice's route hint (inference). Settled by an LDK call that fails an
+  intercepted HTLC with a reason the caller gives.
+- **`min_lifetime` across a splice.** blips#65 does not say whether a
+  splice renews the channel's `min_lifetime` for the whole balance or only
+  for what it adds; tnull's review asks the same (Evidence). The wallet
+  depends on neither. Settled by blips#65's text.
 - **The quote in a liquidity refusal.** LDK Node picks the LSPS2 quote and
   checks the wallet's limit itself, and refuses without saying what the LSP
   asked or which payment sizes it serves (Evidence), so the user cannot tell
   how far to raise the limit or change the amount.
   Settled by an LDK Node client API that returns the `opening_fee_params`
   menu and buys a chosen quote, upstream or as the wallet's patch.
-- **Splice depths through LDK Node.** The revision both ends pin is on LDK
-  0.3-rc3, which has no splice depth fields (Evidence). LDK Node's open PR
-  bumping to rc4 fills them with their defaults, 6 and 6 (ldk-node#1231), so
-  the LSP would wait six blocks on its own splices. Settled by a revision of
-  LDK Node and LDK Server that exposes the fields, or by a patch that does,
-  before the first splice.
+- **Splice depths through LDK Node.** At LDK 0.3-rc3, which both ends pin,
+  both lock every splice on a zero-conf channel at 0, the wallet's own coins
+  included (Evidence), so the depth rule under "Zero confirmations" holds
+  only for splices the LSP funds alone. At rc4 a splice waits for the
+  configured depths, and LDK Node's open PR bumping to rc4 fills them with
+  their defaults, 6 and 6 (ldk-node#1231), so every splice would wait six
+  blocks. Settled by a revision of LDK Node and LDK Server that exposes the
+  fields, or by a patch that does, in the same pin move as rc4.
 - **Splices that cannot be RBFed.** With either splice depth at 0, LDK refuses
   to RBF a splice. A splice broadcast at too low a feerate can then only be
   bumped by CPFP on its change. Settled by the force-close and fee specs.

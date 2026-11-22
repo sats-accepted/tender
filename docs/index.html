@@ -481,15 +481,21 @@ offer for, so the API cannot tell an amount outside every quote's range from an 
 </div>
 <h4>Today and the spec</h4>
 <div class="block today">
-<p>Spec 00 has the LSP answer a buy on a wallet that already has a channel by splicing at
-least the payment's amount into it at zero confirmations, the option proposed for bLIP-52 in
+<p>Spec 00 has the LSP answer a buy on a wallet that already has a channel by splicing into
+it, at zero confirmations, what it would have opened a channel with, the option proposed for bLIP-52 in
 <a href="https://github.com/lightning/blips/pull/65">lightning/blips#65</a>; the wire is the
 same either way, so the wallet checks both alike. The LSP runs LDK Node's LSPS2 service, which
 has no splice branch, so a receive that outgrows the channel gets a second channel
 (<code class="commit">d9a6600</code>).</p>
+<p>The splice cannot do everything an open does. LDK forwards over a splice's new capacity only
+once both ends have sent <code>splice_locked</code>, which they do at once at zero
+confirmations, where the proposal forwards after <code>tx_signatures</code>. And LDK fixes a
+channel's in-flight cap at its opening value, so spec 00 has the wallet refuse a receive above
+the channel's in-flight cap, naming it, rather than buy a splice no payment that size
+can cross (<a href="../specs/00-overview.md#failure-modes">spec 00, Failure Modes</a>).</p>
 </div>
 <figure>
-<svg viewBox="0 0 680 260" role="img" aria-label="A receive larger than the channel's room. Today the LSP opens a second channel, at a second opening fee and on-chain transaction, so the wallet has two. In the spec the LSP splices at least the payment's amount into the one channel at zero confirmations, and the wallet keeps one channel.">
+<svg viewBox="0 0 680 260" role="img" aria-label="A receive larger than the channel's room. Today the LSP opens a second channel, at a second opening fee and on-chain transaction, so the wallet has two. In the spec the LSP splices what it would have opened into the one channel at zero confirmations, and the wallet keeps one channel.">
 <defs><marker id="a7" viewBox="0 0 8 8" refX="7" refY="4" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" orient="auto"><path d="M0,0 L8,4 L0,8 z" class="head"/></marker></defs>
 <text x="165" y="20" text-anchor="middle">Today: a second channel</text>
 <text x="505" y="20" text-anchor="middle">Spec 00: a splice into the one channel</text>
@@ -514,7 +520,7 @@ has no splice branch, so a receive that outgrows the channel gets a second chann
 <rect x="560" y="190" width="100" height="34" rx="4" class="box"/>
 <text x="610" y="211" text-anchor="middle" class="small">LSP's coins</text>
 <line x1="575" y1="190" x2="525" y2="114" class="edge" marker-end="url(#a7)"/>
-<text x="548" y="232" text-anchor="end" class="small">splices in ≥ the payment,</text>
+<text x="548" y="232" text-anchor="end" class="small">splices in an open's worth,</text>
 <text x="548" y="246" text-anchor="end" class="small">locked at zero conf</text>
 </svg>
 <figcaption>Both arrive as an LSPS2 buy, both cost the quoted opening fee and an on-chain transaction, and the wallet checks both alike; what differs is one channel to the LSP or two.</figcaption>
@@ -906,7 +912,7 @@ funds alone, at zero confirmations, and from the LSP alone (<code>trusted_peers_
 <a href="../crates/node/src/lib.rs"><code>config()</code></a>). A splice of the wallet's own
 coins is to wait for the LSP's depth, since the wallet could double-spend them; that needs the
 per-contribution splice depths of LDK 0.3-rc4, and at the rc3 both ends pin every splice on a
-zero-conf channel would lock at once (an inference in spec 00's Evidence). No code splices yet.
+zero-conf channel locks at once, as LDK's code shows (spec 00's Evidence). No code splices yet.
 <strong>Costs:</strong> until a splice confirms, the trust covers the whole channel balance, not
 only what the splice added.</p>
 <div class="scroll">
@@ -1092,6 +1098,11 @@ with swap-in-potentiam addresses, then a zero-conf splice
 <li><strong>Waking a phone.</strong> The LSP holds an incoming payment while an LSPS5
 notification wakes the app, which keeps the payer waiting; how long, and who runs the
 notification delivery service, wait for measurements on target phones and the mobile spec
+(<a href="../specs/00-overview.md#open-questions">spec 00</a>).</li>
+<li><strong>The in-flight cap across splices.</strong> LDK fixes each end's
+<code>max_htlc_value_in_flight_msat</code> when the channel opens and BOLT 2 has no message to
+change it, so after the first open of value V no payment above about V crosses the channel,
+however much is spliced in. Settled by an LDK patch in which the cap follows each splice
 (<a href="../specs/00-overview.md#open-questions">spec 00</a>).</li>
 <li><strong>The chain source.</strong> Electrum in front of Bitcoin Core, as the harness runs,
 or rbitcoin, a pre-1.0 node that serves Electrum itself; and whether the LSP's node may rely on

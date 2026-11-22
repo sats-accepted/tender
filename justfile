@@ -5,6 +5,7 @@ default:
 check:
     nix flake check
     @just audit
+    @just check-docs
 
 # Fast inner loop on the working tree, untracked files included: rustfmt, clippy and the tests
 rust-check:
@@ -15,6 +16,51 @@ rust-check:
 # Advisories and yanked crates, which need the network; `nix flake check` covers the rest of deny.toml
 audit:
     cargo deny check advisories
+
+# Fail when docs/index.html links a file, spec section, page id or commit that is gone, or fetches anything
+check-docs:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    page=docs/index.html
+    failed=0
+    fail() { echo "$page: $*" >&2; failed=1; }
+    # GitHub's heading anchors: lowercased, punctuation dropped, spaces to hyphens, repeats numbered.
+    anchors() {
+        sed -n 's/^#\{1,6\} //p' "$1" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9 _-]//g; s/ /-/g' |
+            awk '{ n = seen[$0]++; print (n ? $0 "-" n : $0) }'
+    }
+    # Ids of elements, not of text inside comments.
+    ids=$(sed -zE 's/<!--([^-]|-[^-])*-->//g' "$page" | grep -aoiE '(^|[[:space:]])id="[^"]*"' |
+        sed -E 's/^[[:space:]]*id="//I; s/"$//' || true)
+    # Links are written href="...", so the scan below sees every one.
+    if grep -niE "href[[:space:]]*=[[:space:]]*'|href[[:space:]]+=|href=[^\"]" "$page" >&2; then
+        fail "write each link as href=\"...\""
+    fi
+    while read -r href; do
+        case "$href" in
+            "" | "#") fail "an empty link: $href" ;;
+            http://* | https://* | mailto:*) ;;
+            \#*) grep -qxF "${href#\#}" <<< "$ids" || fail "no id for $href" ;;
+            *)
+                path=$(realpath -m --relative-to=. "docs/${href%%#*}")
+                if [ -z "$(git ls-files -- "$path")" ]; then fail "$href: $path is not in git"; continue; fi
+                [ "$href" = "${href%%#*}" ] && continue
+                case "$path" in
+                    *.md) anchors "$path" | grep -qxF "${href#*#}" || fail "$href: no such section in $path" ;;
+                    *) fail "$href: a fragment only names a Markdown section" ;;
+                esac
+                ;;
+        esac
+    done < <(grep -oi 'href="[^"]*"' "$page" | sed -E 's/^href="//I; s/"$//')
+    while read -r commit; do
+        git merge-base --is-ancestor "$commit" HEAD 2> /dev/null || fail "commit $commit is not in this history"
+    done < <(grep -o '<code class="commit">[0-9a-f]*</code>' "$page" | sed 's/<[^>]*>//g')
+    # Readable offline: no scripts, stylesheets, media or frames, SVG references only to ids, and
+    # CSS urls only to ids.
+    if grep -niE "<(script|link|img|image|feimage|iframe|object|embed|video|audio|source)\\b|<use\\b[^>]*href=\"[^#]|\\b(src|poster)=|url\\([[:space:]]*[\"']?[^\"'#[:space:]]|image-set\\(|@import" "$page" >&2; then
+        fail "fetches something; it must be self-contained"
+    fi
+    exit "$failed"
 
 # Lint with clippy, both real and test builds
 lint:

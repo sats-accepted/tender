@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Wallet explained</title>
+<style>
+:root {
+  --bg: #fbfaf7;
+  --fg: #1d1d1b;
+  --muted: #5d5b55;
+  --rule: #dedbd2;
+  --card: #f2f0ea;
+  --code: #ece9e1;
+  --accent: #b4530a;
+  --core: #2f6f4f;
+  --shell: #2f557f;
+  --risk: #a3262a;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #161614;
+    --fg: #e8e6e1;
+    --muted: #a6a39b;
+    --rule: #3a3934;
+    --card: #20201d;
+    --code: #2a2a26;
+    --accent: #f0a35e;
+    --core: #7cc49d;
+    --shell: #8fb3e0;
+    --risk: #ef8a8c;
+  }
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font: 17px/1.6 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+main { max-width: 46rem; margin: 0 auto; padding: 2rem 16px 4rem; }
+h1 { font-size: 2rem; line-height: 1.2; margin: 0 0 .5rem; }
+h2 { font-size: 1.45rem; line-height: 1.3; margin: 3rem 0 .75rem; padding-top: 1rem; border-top: 1px solid var(--rule); }
+h3 { font-size: 1.12rem; margin: 2rem 0 .5rem; }
+p, ul, ol { margin: 0 0 1rem; }
+li { margin: .25rem 0; }
+a { color: var(--accent); text-underline-offset: 2px; }
+code { font: .88em/1.4 ui-monospace, "SF Mono", Menlo, Consolas, monospace; background: var(--code); padding: .08em .3em; border-radius: 3px; overflow-wrap: anywhere; }
+a code { color: inherit; }
+.lede { font-size: 1.12rem; color: var(--muted); }
+.stamp { font-size: .9rem; color: var(--muted); }
+nav { background: var(--card); border-radius: 6px; padding: .75rem 1rem; margin: 1.5rem 0; font-size: .95rem; }
+nav ol { margin: 0; padding-left: 1.25rem; }
+.refs { font-size: .9rem; color: var(--muted); border-left: 3px solid var(--rule); padding-left: .75rem; }
+figure { margin: 1.5rem 0; overflow-x: auto; }
+figure svg { display: block; width: 100%; height: auto; min-width: 600px; }
+dt { font-weight: 600; margin-top: 1.25rem; }
+dd { margin: .25rem 0 0; }
+figcaption code, td code { white-space: nowrap; overflow-wrap: normal; }
+h4 { font-size: .95rem; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 1.5rem 0 .4rem; }
+.block { border-left: 3px solid var(--rule); padding: .1rem 0 .1rem .75rem; margin: 1rem 0; }
+.block.today { border-left-color: var(--accent); }
+.block > :last-child { margin-bottom: 0; }
+.index { columns: 2 18rem; font-size: .92rem; padding-left: 1.1rem; }
+.index li { break-inside: avoid; }
+figcaption { font-size: .9rem; color: var(--muted); margin-top: .5rem; }
+.scroll { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; font-size: .92rem; margin: 0 0 1rem; }
+th, td { text-align: left; vertical-align: top; padding: .4rem .5rem; border-bottom: 1px solid var(--rule); }
+th { font-weight: 600; }
+svg text { fill: currentColor; font: 12px ui-sans-serif, system-ui, sans-serif; }
+svg .small { font-size: 10.5px; fill: var(--muted); }
+svg .box { fill: var(--card); stroke: currentColor; stroke-width: 1; }
+svg .edge { fill: none; stroke: currentColor; stroke-width: 1.2; }
+svg .core { stroke: var(--core); stroke-width: 1.5; }
+svg .shell { stroke: var(--shell); stroke-width: 1.5; }
+svg .accent { stroke: var(--accent); }
+svg .risk { stroke: var(--risk); }
+svg .thick { stroke-width: 2.5; }
+svg .dashed { stroke-dasharray: 4 3; }
+svg .head { fill: currentColor; }
+svg .fill-accent { fill: var(--accent); }
+svg .fill-risk { fill: var(--risk); }
+footer { margin-top: 3rem; font-size: .9rem; color: var(--muted); }
+</style>
+</head>
+<body>
+<main>
+
+<header>
+<h1>Wallet, explained</h1>
+<p class="lede">How a self-custodial Lightning wallet with one channel and one balance is put
+together, why it is built this way, and where it sits among Lightning wallets.</p>
+<p class="stamp">Checked against the code at <code class="commit">aafddeb</code>. The
+<a href="../specs/00-overview.md">specs</a> hold the rules and their Evidence; this page is
+the map.</p>
+</header>
+
+
+
+<footer>
+<p>Wallet is open source under MIT OR Apache-2.0. Read the
+<a href="../specs/00-overview.md#motivation">overview spec</a> first, then
+<a href="../specs/01-surfaces.md#motivation">spec 01</a> for the surfaces.</p>
+</footer>
+
+</main>
+</body>
+</html>

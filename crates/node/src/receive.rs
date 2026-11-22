@@ -1,5 +1,5 @@
 //! Spec 00, Liquidity: a receive over the channel when it has room, and otherwise through
-//! LSPS2, refused before any invoice exists when the LSP's fee is over the user's limits.
+//! LSPS2, refused before any invoice exists when the LSP's fee is over the user's limit.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -12,7 +12,7 @@ use ldk_node::payment::{PaymentDetails, PaymentDirection, PaymentKind, PaymentSt
 use ldk_node::{Node, NodeError};
 use tokio::task::JoinError;
 use wallet_core::amount::Msat;
-use wallet_core::fee_limit::{LiquidityFeeLimits, OpeningFeeCap};
+use wallet_core::fee_limit::MaxLiquidityFee;
 use wallet_core::invoice::{Paid, deadline};
 
 use wallet_core::receive::{Route, route};
@@ -35,18 +35,21 @@ pub enum ReceiveError {
         #[source]
         source: CreationError,
     },
-    #[error("the LSP's opening fee for {amount} is over {cap}")]
-    FeeOverCap { amount: Msat, cap: OpeningFeeCap },
+    #[error("the LSP's opening fee for {amount} is over {limit} or the amount")]
+    FeeOverLimit {
+        amount: Msat,
+        limit: MaxLiquidityFee,
+    },
     #[error("making an invoice for {amount}")]
     Invoice {
         amount: Msat,
         #[source]
         source: NodeError,
     },
-    #[error("buying inbound liquidity for {amount} from the LSP, within {cap}")]
+    #[error("buying inbound liquidity for {amount} from the LSP, within {limit}")]
     Liquidity {
         amount: Msat,
-        cap: OpeningFeeCap,
+        limit: MaxLiquidityFee,
         #[source]
         source: NodeError,
     },
@@ -135,18 +138,17 @@ pub(crate) fn payments(node: &Node) -> Result<Vec<PaymentDetails>, NodeError> {
 
 impl Wallet {
     /// An invoice for `amount`: over a channel with room for it, or else through a JIT
-    /// channel bought only within `limits`. It is recorded in the data dir before it is
-    /// returned.
+    /// channel bought only within the wallet's liquidity-fee limit. It is recorded in the data
+    /// dir before it is returned.
     ///
     /// # Errors
     ///
     /// The description is too long, the channel does not become usable, the LSP's fee is
-    /// over the cap `limits` set, buying the liquidity, making the invoice or recording it
+    /// over the limit, buying the liquidity, making the invoice or recording it
     /// fails, or the runtime shuts down.
     pub async fn receive(
         &self,
         amount: Msat,
-        limits: &LiquidityFeeLimits,
         description: &str,
         expiry_secs: u32,
     ) -> Result<Bolt11Invoice, ReceiveError> {
@@ -168,7 +170,7 @@ impl Wallet {
             .filter(|channel| channel.is_usable)
             .map(|channel| Msat(channel.inbound_capacity_msat));
         let route = route(amount, inbound);
-        let cap = limits.opening_fee_cap(amount);
+        let limit = self.max_liquidity_fee;
         let store = self.store.clone();
         let deadlines = self.events.deadlines();
         self.blocking(move |node| {
@@ -179,13 +181,20 @@ impl Wallet {
                     .map_err(|source| ReceiveError::ChannelInvoice { amount, source }),
                 Route::Lsps2 => node
                     .bolt11_payment()
-                    .receive_via_jit_channel(amount.0, &description, expiry_secs, Some(cap.fee().0))
+                    .receive_via_jit_channel(
+                        amount.0,
+                        &description,
+                        expiry_secs,
+                        Some(limit.cap(amount).0),
+                    )
                     .map_err(|source| match source {
-                        NodeError::LiquidityFeeTooHigh => ReceiveError::FeeOverCap { amount, cap },
+                        NodeError::LiquidityFeeTooHigh => {
+                            ReceiveError::FeeOverLimit { amount, limit }
+                        }
                         NodeError::LiquidityRequestFailed
                         | NodeError::LiquiditySourceUnavailable => ReceiveError::Liquidity {
                             amount,
-                            cap,
+                            limit,
                             source,
                         },
                         source => ReceiveError::Invoice { amount, source },

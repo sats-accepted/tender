@@ -7,8 +7,7 @@ use axum::http::StatusCode;
 use axum::http::header::LOCATION;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
-use wallet_core::amount::{Msat, Ppm};
-use wallet_core::fee_limit::LiquidityFeeLimits;
+use wallet_core::amount::Msat;
 use wallet_core::hex::bytes32;
 use wallet_core::invoice::{DEFAULT_EXPIRY_SECS, InvoiceState};
 use wallet_core::time::rfc3339;
@@ -18,14 +17,7 @@ use super::Served;
 use super::amount::MsatString;
 use super::body::Body;
 use super::events::Failure;
-use super::problem::{Field, Problem, ProblemDetails, ProblemType, RequestField};
-
-/// The liquidity-fee limits the daemon is configured with, for a request that leaves one out.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct LiquidityDefaults {
-    pub max_proportional: Option<Ppm>,
-    pub max_total: Option<Msat>,
-}
+use super::problem::{Problem, ProblemDetails, ProblemType};
 
 /// An invoice to make.
 #[derive(Deserialize, ToSchema)]
@@ -37,35 +29,10 @@ pub struct NewInvoice {
     /// How long the invoice stays payable, in seconds; an hour if left out.
     #[serde(default = "default_expiry")]
     expiry_secs: u32,
-    /// The most the LSP may charge for inbound liquidity, as parts per million of the amount.
-    max_liquidity_fee_ppm: Option<u32>,
-    /// The most the LSP may charge for inbound liquidity in all.
-    max_liquidity_fee_msat: Option<MsatString>,
 }
 
 fn default_expiry() -> u32 {
     DEFAULT_EXPIRY_SECS
-}
-
-/// The limits for `request`, a limit it leaves out taken from `defaults`; else the one missing
-/// from both.
-fn limits(
-    request: &NewInvoice,
-    defaults: LiquidityDefaults,
-) -> Result<LiquidityFeeLimits, RequestField> {
-    Ok(LiquidityFeeLimits {
-        max_proportional: request
-            .max_liquidity_fee_ppm
-            .map(Ppm)
-            .or(defaults.max_proportional)
-            .ok_or(RequestField::LiquidityFeePpm)?,
-        max_total: request
-            .max_liquidity_fee_msat
-            .as_ref()
-            .map(|total| total.0)
-            .or(defaults.max_total)
-            .ok_or(RequestField::LiquidityFeeMsat)?,
-    })
 }
 
 /// Where an invoice is in its life: open, then paid or expired.
@@ -156,13 +123,10 @@ pub async fn create(
     if request.amount_msat.0 == Msat(0) {
         return Err(Problem::of(ProblemType::ZeroAmount));
     }
-    let limits = limits(&request, served.defaults.liquidity)
-        .map_err(|limit| Problem::of(ProblemType::LimitMissing).with(Field::Limit(limit)))?;
     let bolt11 = served
         .wallet
         .receive(
             request.amount_msat.0,
-            &limits,
             &request.description,
             request.expiry_secs,
         )
@@ -205,34 +169,18 @@ pub async fn read(
 mod tests {
     use super::*;
 
-    fn request(json: &str) -> NewInvoice {
-        serde_json::from_str(json).unwrap()
-    }
-
-    const DEFAULTS: LiquidityDefaults = LiquidityDefaults {
-        max_proportional: Some(Ppm(5_000)),
-        max_total: Some(Msat(2_000_000)),
-    };
-
     #[test]
-    fn a_limit_the_request_leaves_out_is_the_daemons() {
-        let request = request(r#"{"amount_msat":"1000","max_liquidity_fee_ppm":100}"#);
-        assert_eq!(
-            limits(&request, DEFAULTS),
-            Ok(LiquidityFeeLimits {
-                max_proportional: Ppm(100),
-                max_total: Msat(2_000_000),
-            })
-        );
-    }
-
-    #[test]
-    fn a_limit_missing_from_both_refuses_the_request_naming_it() {
-        let request = request(r#"{"amount_msat":"1000","max_liquidity_fee_ppm":100}"#);
-        assert_eq!(
-            limits(&request, LiquidityDefaults::default()),
-            Err(RequestField::LiquidityFeeMsat)
-        );
+    fn a_liquidity_fee_limit_in_the_request_is_refused_as_the_daemon_sets_it() {
+        for field in [
+            r#""max_liquidity_fee_msat":"1000""#,
+            r#""max_liquidity_fee_ppm":100"#,
+        ] {
+            let json = format!(r#"{{"amount_msat":"1000",{field}}}"#);
+            assert!(
+                serde_json::from_str::<NewInvoice>(&json).is_err(),
+                "{field}"
+            );
+        }
     }
 
     #[test]

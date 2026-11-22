@@ -46,6 +46,7 @@ impl Wallet {
                 )
                 .env("WALLET_LSP_ADDRESS", project.port("lsp", 9735)?.to_string())
                 .env("WALLET_LSP_NODE_ID", lsp_id)
+                .env("WALLET_MAX_LIQUIDITY_FEE_MSAT", "2000000")
                 .env("WALLET_SOCKET", &socket)
                 .stderr(fs::File::create(&log)?)
                 .spawn()?,
@@ -139,8 +140,7 @@ fn receive(
 ) -> Result<String, Box<dyn Error>> {
     let mut receive = Running(
         wallet
-            .command(&["receive", amount_msat, "--max-liquidity-fee-ppm", "20000"])
-            .args(["--max-liquidity-fee-msat", "2000000"])
+            .command(&["receive", amount_msat])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?,

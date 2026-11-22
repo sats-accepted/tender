@@ -122,7 +122,7 @@ the map.</p>
 <li><a href="#s-open-past-expiry">An invoice past its expiry still reads <code>open</code>.</a></li>
 <li><a href="#s-failed-back">A payment that fails does not fail its invoice.</a></li>
 <li><a href="#s-wait">Right after a start, a send or receive hangs for up to 30 seconds.</a></li>
-<li><a href="#s-quote">A refusal for the fee names the user's cap, not what the LSP asked.</a></li>
+<li><a href="#s-quote">A refusal for the fee names the user's limit, not what the LSP asked.</a></li>
 <li><a href="#s-503">An amount the LSP will not serve answers 503, as if the LSP were down.</a></li>
 <li><a href="#s-send-fails-at-once">A send that fails at once is an error, and then reads back as failed.</a></li>
 <li><a href="#s-no-reason">A failed send can read back with no reason.</a></li>
@@ -149,7 +149,7 @@ works without the user knowing what a channel is. The LSP opens that channel at 
 confirmations when the first payment arrives, and is meant to grow it by splicing from
 then on, never by opening a second one. Every fee the LSP or the network can charge is
 checked against a limit the user sets before the wallet accepts it, and every amount is an
-integer with its unit in its type: <code>Msat</code>, <code>Sat</code>, <code>Ppm</code>.</p>
+integer with its unit in its type: <code>Msat</code>, <code>Sat</code>.</p>
 <figure>
 <svg viewBox="0 0 680 250" role="img" aria-label="The wallet holds its keys and one channel to the LSP. Payers reach it through the LSP. The LSP's operator runs the chain source the wallet syncs from.">
 <defs><marker id="a1" viewBox="0 0 8 8" refX="7" refY="4" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L8,4 L0,8 z" class="head"/></marker></defs>
@@ -203,7 +203,7 @@ too simple to fail.</p>
 <h3 id="crates">The crates</h3>
 <ul>
 <li><a href="../crates/core/src/lib.rs"><code>wallet-core</code></a>, the pure core: amounts,
-fee caps, a receive's route, an invoice's state, the balance, the parsers a client needs.</li>
+fee limits, a receive's route, an invoice's state, the balance, the parsers a client needs.</li>
 <li><a href="../crates/node/src/lib.rs"><code>wallet-node</code></a>, the node shell: LDK Node,
 the data dir and its lock, the wallet's own store, the one event loop.</li>
 <li><a href="../crates/daemon/src/main.rs"><code>wallet-daemon</code></a>, the
@@ -368,9 +368,8 @@ this, and the desktop daemon registers no webhook.</p>
 <h2>The life of a payment</h2>
 
 <h3 id="receiving">Receiving</h3>
-<p><code>POST /invoices</code> carries an amount and, optionally, the two liquidity-fee
-limits; one left out is the daemon's configured limit, and one missing from both refuses the
-request. <a href="../crates/node/src/receive.rs"><code>Wallet::receive</code></a> then asks
+<p><code>POST /invoices</code> carries an amount; the liquidity-fee limit is the daemon's
+own, set when it starts, as LDK Node takes it when the node is built. <a href="../crates/node/src/receive.rs"><code>Wallet::receive</code></a> then asks
 whether a usable channel's inbound capacity covers the whole amount
 (<a href="../crates/core/src/receive.rs"><code>receive::route</code></a>). If one does, the
 invoice is a plain one and the LSP takes only its routing fee. Each channel is judged alone:
@@ -380,7 +379,7 @@ under LSPS2 (bLIP-52): the invoice routes through a short channel ID the LSP han
 when the payment reaches the LSP it opens a channel to the wallet at zero confirmations and
 forwards the payment, less its opening fee.</p>
 <figure>
-<svg viewBox="0 0 680 400" role="img" aria-label="A first receive: the wallet buys through LSPS2 within its fee cap and gets an invoice; the payer pays it; the LSP opens a zero-conf channel and forwards the amount less its fee; the wallet claims only if the fee withheld is at most the fee it bought.">
+<svg viewBox="0 0 680 400" role="img" aria-label="A first receive: the wallet buys through LSPS2 within its fee limit and gets an invoice; the payer pays it; the LSP opens a zero-conf channel and forwards the amount less its fee; the wallet claims only if the fee withheld is at most the fee it bought.">
 <defs><marker id="a4" viewBox="0 0 8 8" refX="7" refY="4" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" orient="auto"><path d="M0,0 L8,4 L0,8 z" class="head"/></marker><marker id="a4h" viewBox="0 0 8 8" refX="7" refY="4" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" orient="auto"><path d="M0,0 L8,4 L0,8 z" class="head fill-accent"/></marker></defs>
 <text x="110" y="20" text-anchor="middle">wallet</text>
 <text x="360" y="20" text-anchor="middle">LSP</text>
@@ -389,14 +388,14 @@ forwards the payment, less its opening fee.</p>
 <line x1="360" y1="30" x2="360" y2="390" class="edge dashed"/>
 <line x1="590" y1="30" x2="590" y2="390" class="edge dashed"/>
 <rect x="10" y="40" width="200" height="36" rx="4" class="box core"/>
-<text x="110" y="56" text-anchor="middle" class="small">cap = opening_fee_cap(amount)</text>
+<text x="110" y="56" text-anchor="middle" class="small">limit = max_liquidity_fee</text>
 <text x="110" y="70" text-anchor="middle" class="small">route(amount, inbound) = Lsps2</text>
 <line x1="110" y1="96" x2="358" y2="96" class="edge" marker-end="url(#a4)"/>
 <text x="234" y="90" text-anchor="middle" class="small">lsps2.get_info</text>
 <line x1="360" y1="116" x2="112" y2="116" class="edge" marker-end="url(#a4)"/>
 <text x="234" y="110" text-anchor="middle" class="small">opening_fee_params menu</text>
 <line x1="110" y1="150" x2="358" y2="150" class="edge" marker-end="url(#a4)"/>
-<text x="234" y="144" text-anchor="middle" class="small">lsps2.buy, cheapest quote within cap</text>
+<text x="234" y="144" text-anchor="middle" class="small">lsps2.buy, cheapest quote within limit</text>
 <line x1="360" y1="170" x2="112" y2="170" class="edge" marker-end="url(#a4)"/>
 <text x="234" y="164" text-anchor="middle" class="small">jit_channel_scid</text>
 <line x1="110" y1="210" x2="588" y2="210" class="edge dashed" marker-end="url(#a4)"/>
@@ -413,15 +412,15 @@ forwards the payment, less its opening fee.</p>
 <line x1="112" y1="374" x2="588" y2="374" class="edge dashed" marker-end="url(#a4)"/>
 <text x="470" y="368" text-anchor="middle" class="small">preimage, back across the LSP</text>
 </svg>
-<figcaption>A first receive. The wallet decides the route and the cap; LDK Node, inside the wallet, speaks LSPS2 and checks the withheld fee against the quote before it claims.</figcaption>
+<figcaption>A first receive. The wallet decides the route; LDK Node, inside the wallet, speaks LSPS2 and checks the withheld fee against the quote before it claims.</figcaption>
 </figure>
-<p><strong>The fee cap.</strong> The user sets a proportional rate in parts per million and a
-total in millisatoshis. LDK Node's JIT receive takes one number, so the core turns the two into
-a cap for this amount, rounding the rate up as bLIP-52 rounds, and remembers which limit set it
-so a refusal can name it
-(<a href="../crates/core/src/fee_limit.rs"><code>LiquidityFeeLimits::opening_fee_cap</code></a>).
-LDK Node picks the LSP's cheapest quote and refuses one over the cap before any invoice
-exists.</p>
+<p><strong>The fee limit.</strong> The user sets one total in millisatoshis, the most a
+receive pays the LSP (<code>--max-liquidity-fee-msat</code>,
+<a href="../crates/core/src/fee_limit.rs"><code>MaxLiquidityFee</code></a>). LDK Node picks the
+LSP's cheapest quote and refuses one over that total, or over the amount itself, before any
+invoice exists. A limit proportional to the amount, or set per receive, waits for LDK Node,
+which since ldk-node#999 takes one limit for the whole node
+(<a href="../specs/00-overview.md#fees-the-user-sets">spec 00, Fees the user sets</a>).</p>
 <p><strong>Checking what arrives.</strong> LDK Node records the quote's fee in the invoice's
 payment metadata and fails back a payment whose skimmed fee exceeds it, upstream with no event
 and no record. The wallet's fork of LDK Node adds the event, <code>PaymentReceiveFailed</code>
@@ -467,8 +466,8 @@ and refuses if it is not usable by then
 <a href="../specs/01-surfaces.md#open-questions">spec 01, Open Questions</a>). A receive never
 buys a second channel instead, for a channel merely slow to come back
 (<code class="commit">d9a6600</code>).</dd>
-<dt id="s-quote">A refusal for the fee names the user's cap, not what the LSP asked.</dt>
-<dd>LDK Node picks the quote and checks the cap itself, and shows the wallet neither, so the
+<dt id="s-quote">A refusal for the fee names the user's limit, not what the LSP asked.</dt>
+<dd>LDK Node picks the quote and checks the limit itself, and shows the wallet neither, so the
 user cannot tell how far to raise the limit; an LDK Node API that returns the menu and buys a
 chosen quote would settle it (<a href="../specs/00-overview.md#open-questions">spec 00, Open
 Questions</a>). Nor does the wallet make an amountless LSPS2 invoice: LDK Node's amountless path
@@ -929,7 +928,7 @@ only what the splice added.</p>
 </table>
 </div>
 <p>Past those windows it is <em>not</em> trusted for custody, and it is never trusted for the
-amounts it reports: its quote is held to the user's cap, and what it withholds is compared with
+amounts it reports: its quote is held to the user's limit, and what it withholds is compared with
 the quote before the wallet claims a payment
 (<a href="#receiving">Receiving</a>).</p>
 
@@ -1081,7 +1080,8 @@ seed, so a lost device with only the seed kept does not bring the channel back. 
 the wallet keeps (LDK peer storage with the LSP, a static channel backup, or a copy elsewhere)
 needs its own spec (<a href="../specs/00-overview.md#open-questions">spec 00</a>).</li>
 <li><strong>Fee limits on a fresh setup.</strong> Every limit is the user's and none is a
-constant in code, so a setup with no limits configured refuses every receive and send. No spec
+constant in code, so walletd will not start without a liquidity-fee limit, and a send with no
+routing-fee limit configured or given is refused. No spec
 asks how a surface proposes limits for the user to accept, as Phoenix ships a default cap the
 user can change (<a href="#design-space">Where it sits</a>).</li>
 <li><strong>Micropayments.</strong> Every open or splice costs an on-chain transaction, and

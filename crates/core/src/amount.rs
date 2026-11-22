@@ -61,10 +61,6 @@ impl From<Sat> for Msat {
     }
 }
 
-/// A proportional rate in parts per million, LSPS0's unit for proportions.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct Ppm(pub u32);
-
 #[cfg(test)]
 mod tests {
     use super::*;

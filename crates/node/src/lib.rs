@@ -40,6 +40,7 @@ use wait::Events;
 pub use wait::{
     EventsEnded, FailedBack, Next, NotFailedBack, Refusal, Subscription, Unhandled, WalletEvent,
 };
+use wallet_core::fee_limit::MaxLiquidityFee;
 pub use wallet_core::invoice::{InvoiceState, Paid};
 
 #[derive(Debug, thiserror::Error)]
@@ -135,6 +136,7 @@ pub struct Wallet {
     data_dir: DataDir,
     store: Arc<Store>,
     lsp: PublicKey,
+    max_liquidity_fee: MaxLiquidityFee,
     runtime: Handle,
     node: Arc<Node>,
     events: Events,
@@ -231,6 +233,7 @@ impl Wallet {
             data_dir: settings.data_dir.clone(),
             store,
             lsp: settings.lsp.node_id,
+            max_liquidity_fee: settings.max_liquidity_fee,
             runtime,
             node,
             events,
@@ -320,6 +323,8 @@ impl Drop for Wallet {
 
 #[cfg(test)]
 mod tests {
+    use wallet_core::amount::Msat;
+
     use super::*;
     use crate::temp_data_dir::TempDataDir;
 
@@ -333,6 +338,7 @@ mod tests {
                     .parse()
                     .unwrap(),
             },
+            max_liquidity_fee: MaxLiquidityFee(Msat(2_000_000)),
         }
     }
 

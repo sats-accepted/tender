@@ -6,6 +6,7 @@ use std::str::FromStr;
 
 use ldk_node::bitcoin::secp256k1::PublicKey;
 use ldk_node::lightning::ln::msgs::SocketAddress;
+use wallet_core::fee_limit::MaxLiquidityFee;
 
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum SettingsError {
@@ -98,20 +99,21 @@ impl fmt::Display for Lsp {
     }
 }
 
-/// Where the wallet keeps its state and what it connects to.
+/// Where the wallet keeps its state, what it connects to, and the most a receive pays the LSP.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Settings {
     pub data_dir: DataDir,
     pub electrum_url: ElectrumUrl,
     pub lsp: Lsp,
+    pub max_liquidity_fee: MaxLiquidityFee,
 }
 
 impl fmt::Display for Settings {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "data dir {}, Electrum {}, LSP {}",
-            self.data_dir, self.electrum_url, self.lsp
+            "data dir {}, Electrum {}, LSP {}, at most {}",
+            self.data_dir, self.electrum_url, self.lsp, self.max_liquidity_fee
         )
     }
 }

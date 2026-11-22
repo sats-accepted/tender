@@ -145,7 +145,7 @@ that can dial a Unix socket.
   |---|---|---|
   | `/node` | `GET` | The node: `id`, its public key |
   | `/balance` | `GET` | `spendable_msat`, `pending_msat` (spec 00, One balance), `uncounted`, whether funds of a closing or closed channel, or on chain, are left out because no splice has brought them into the channel yet, and `synced_at`, when its chain view last synced |
-  | `/invoices` | `POST` | Makes an invoice from `amount_msat`, `description`, `expiry_secs` and the liquidity-fee limits |
+  | `/invoices` | `POST` | Makes an invoice from `amount_msat`, `description` and `expiry_secs`, within the daemon's liquidity-fee limit |
   | `/invoices/{payment_hash}` | `GET` | An invoice: `payment_hash`, `bolt11`, `amount_msat`, `description`, `expires_at` and `state`, one of `open`, `paid` or `expired`; once paid, `received_msat` and `withheld_msat`; while open, `failure`, why its latest payment was failed back, as an event gives it |
   | `/payments` | `POST` | Sends to `bolt11` within the routing-fee limit, and `amount_msat` for an invoice that names no amount |
   | `/payments/{payment_hash}` | `GET` | The send to an invoice, every attempt at it one resource: `payment_hash`, `amount_msat` and `state`, one of `pending`, `succeeded` or `failed`; once succeeded, `fee_msat`, null where LDK does not know it; once failed, `failure`, why the latest attempt did, where the wallet recorded it |
@@ -172,10 +172,12 @@ that can dial a Unix socket.
   millisatoshis can exceed it (Evidence). Times are RFC 3339 strings in UTC
   (Evidence); a duration a request gives is whole seconds, in a field
   ending `_secs`.
-- A request carries the fee limits for what it does: a send the routing-fee
-  limit, an invoice the liquidity-fee limits (spec 00, Fees the user sets).
-  A limit the request leaves out is the daemon's configured one; a limit
-  missing from both refuses the request.
+- A send carries its routing-fee limit (spec 00, Fees the user sets). A
+  limit the request leaves out is the daemon's configured one; a limit
+  missing from both refuses the request. An invoice carries no
+  liquidity-fee limit: the daemon's configured one applies to every
+  receive, since LDK Node takes it when the node is built (spec 00,
+  Evidence), and the daemon refuses to start without it.
 - An error is a Problem Details object (RFC 9457),
   `application/problem+json`: `type` is a path under `/problems/`, one per
   failure mode (Evidence); `title` summarizes it; `detail` says what
@@ -288,7 +290,8 @@ beside the node's store, and share its backup (spec 00, Open Questions,
 Recovery from the seed alone).
 
 The daemon's configuration names the data dir, the chain source, the LSP,
-the default fee limits and the API socket's path. It comes from flags, each
+the liquidity-fee limit, the default routing-fee limit and the API socket's
+path. It comes from flags, each
 of which an environment variable can set instead, and from no file: a
 service manager sets either, and each value parses into the library's own
 type. The socket's path defaults to `wallet/walletd.sock` under

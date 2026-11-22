@@ -12,7 +12,6 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use utoipa::ToSchema;
 use wallet_core::amount::Msat;
-use wallet_core::fee_limit::Limit;
 use wallet_core::report::chain;
 use wallet_node::{BalanceError, InvoiceError, NodeError, PayError, ReceiveError};
 
@@ -177,8 +176,8 @@ impl ProblemType {
                 "Give the limit `limit` names in the request, or configure the daemon with it."
             }
             Self::LiquidityFeeOverLimit => {
-                "The LSP asks more than `limit_msat`, the cap the limits in `set_by` put on it; \
-                 raise them or receive less."
+                "The LSP asks more than `limit_msat`, the daemon's liquidity-fee limit, or more \
+                 than the amount itself; raise the limit, or receive an amount its fee fits."
             }
             Self::LiquidityRequestFailed => {
                 "The LSP did not answer, or offered nothing for this amount; ask again, or try \
@@ -211,16 +210,12 @@ impl ProblemType {
 /// A field of a request that a problem names.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RequestField {
-    LiquidityFeeMsat,
-    LiquidityFeePpm,
     RoutingFeeMsat,
 }
 
 impl RequestField {
     pub fn name(self) -> &'static str {
         match self {
-            Self::LiquidityFeeMsat => "max_liquidity_fee_msat",
-            Self::LiquidityFeePpm => "max_liquidity_fee_ppm",
             Self::RoutingFeeMsat => "max_routing_fee_msat",
         }
     }
@@ -233,8 +228,6 @@ pub enum Field {
     Limit(RequestField),
     /// A fee limit, in millisatoshis.
     LimitMsat(Msat),
-    /// The limits that set `limit_msat`.
-    SetBy(Vec<RequestField>),
 }
 
 impl Field {
@@ -242,13 +235,6 @@ impl Field {
         let (name, value) = match self {
             Self::Limit(field) => ("limit", field.name().into()),
             Self::LimitMsat(msat) => ("limit_msat", msat.0.to_string().into()),
-            Self::SetBy(fields) => (
-                "set_by",
-                fields
-                    .iter()
-                    .map(|field| Value::from(field.name()))
-                    .collect(),
-            ),
         };
         (name.to_string(), value)
     }
@@ -372,18 +358,6 @@ impl From<InvoiceError> for Problem {
     }
 }
 
-/// The request fields whose limit set an opening-fee cap.
-fn set_by(limit: Limit) -> Vec<RequestField> {
-    match limit {
-        Limit::Both => vec![
-            RequestField::LiquidityFeeMsat,
-            RequestField::LiquidityFeePpm,
-        ],
-        Limit::Rate => vec![RequestField::LiquidityFeePpm],
-        Limit::Total => vec![RequestField::LiquidityFeeMsat],
-    }
-}
-
 impl From<ReceiveError> for Problem {
     fn from(error: ReceiveError) -> Self {
         let problem = |kind| Self::new(kind, Some(&error));
@@ -401,9 +375,9 @@ impl From<ReceiveError> for Problem {
                 problem(ProblemType::InvoiceFailed)
             }
             ReceiveError::Description { .. } => problem(ProblemType::DescriptionTooLong),
-            ReceiveError::FeeOverCap { cap, .. } => problem(ProblemType::LiquidityFeeOverLimit)
-                .with(Field::LimitMsat(cap.fee()))
-                .with(Field::SetBy(set_by(cap.limit()))),
+            ReceiveError::FeeOverLimit { limit, .. } => {
+                problem(ProblemType::LiquidityFeeOverLimit).with(Field::LimitMsat(limit.0))
+            }
             // LDK Node also answers a request that timed out with `LiquidityRequestFailed`.
             ReceiveError::Liquidity {
                 source: NodeError::LiquiditySourceUnavailable,
@@ -467,8 +441,7 @@ impl From<JsonRejection> for Problem {
 
 #[cfg(test)]
 mod tests {
-    use wallet_core::amount::Ppm;
-    use wallet_core::fee_limit::LiquidityFeeLimits;
+    use wallet_core::fee_limit::MaxLiquidityFee;
 
     use super::*;
 
@@ -486,35 +459,23 @@ mod tests {
         assert_eq!(problem.details().kind, "/problems/stopping");
     }
 
-    fn limits() -> LiquidityFeeLimits {
-        LiquidityFeeLimits {
-            max_proportional: Ppm(10_000),
-            max_total: Msat(5_000_000),
-        }
-    }
-
     #[test]
-    fn a_fee_over_its_limit_names_the_cap_and_the_limits_that_set_it() {
-        let amount = Msat(1_000_000_000);
-        let details = Problem::from(ReceiveError::FeeOverCap {
-            amount,
-            cap: limits().opening_fee_cap(amount),
+    fn a_fee_over_its_limit_names_the_limit() {
+        let details = Problem::from(ReceiveError::FeeOverLimit {
+            amount: Msat(1_000_000_000),
+            limit: MaxLiquidityFee(Msat(5_000_000)),
         })
         .details();
         assert_eq!(details.status, 422);
         assert_eq!(details.kind, "/problems/liquidity-fee-over-limit");
         assert_eq!(details.fields["limit_msat"], "5000000");
-        assert_eq!(
-            details.fields["set_by"],
-            serde_json::json!(["max_liquidity_fee_msat"])
-        );
     }
 
     #[test]
     fn a_liquidity_request_that_failed_is_temporary_as_a_timeout_is_one() {
         let liquidity = |source| ReceiveError::Liquidity {
             amount: Msat(1),
-            cap: limits().opening_fee_cap(Msat(1)),
+            limit: MaxLiquidityFee(Msat(1)),
             source,
         };
         let status = |error| Problem::from(error).details().status;

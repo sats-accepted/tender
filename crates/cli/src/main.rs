@@ -61,14 +61,6 @@ enum Command {
     Receive {
         /// The amount, in millisatoshis
         amount_msat: u64,
-        /// The most the LSP may charge for inbound liquidity, as parts per million of the amount
-        /// [default: the daemon's]
-        #[arg(long, env = "WALLET_MAX_LIQUIDITY_FEE_PPM")]
-        max_liquidity_fee_ppm: Option<u32>,
-        /// The most the LSP may charge for inbound liquidity, in millisatoshis [default: the
-        /// daemon's]
-        #[arg(long, env = "WALLET_MAX_LIQUIDITY_FEE_MSAT")]
-        max_liquidity_fee_msat: Option<u64>,
         #[arg(long, default_value = "")]
         description: String,
         /// How long the invoice stays payable, in seconds [default: the daemon's]
@@ -427,8 +419,6 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
         }
         Command::Receive {
             amount_msat,
-            max_liquidity_fee_ppm,
-            max_liquidity_fee_msat,
             description,
             expiry_secs,
         } => {
@@ -436,12 +426,6 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
                 "amount_msat": amount_msat.to_string(),
                 "description": description,
             });
-            if let Some(ppm) = max_liquidity_fee_ppm {
-                request["max_liquidity_fee_ppm"] = ppm.into();
-            }
-            if let Some(total) = max_liquidity_fee_msat {
-                request["max_liquidity_fee_msat"] = total.to_string().into();
-            }
             if let Some(expiry) = expiry_secs {
                 request["expiry_secs"] = expiry.into();
             }

@@ -24,7 +24,6 @@ use utoipa_axum::routes;
 use wallet_node::{BalanceReport, Wallet};
 
 use self::amount::MsatString;
-pub use self::invoices::LiquidityDefaults;
 use self::problem::{Problem, ProblemDetails, ProblemType};
 use wallet_core::fee_limit::MaxRoutingFee;
 use wallet_core::time::rfc3339;
@@ -43,7 +42,6 @@ pub struct Served {
 /// The fee limits the daemon is configured with, for a request that leaves one out.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Defaults {
-    pub liquidity: LiquidityDefaults,
     pub routing: Option<MaxRoutingFee>,
 }
 

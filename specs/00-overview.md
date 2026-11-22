@@ -157,20 +157,20 @@ see channels.
 ### Fees the user sets
 
 - Every fee the wallet can be charged has a limit the user sets: the LSP's
-  liquidity fee (a maximum proportional rate and a maximum total), the
-  routing fee on a send, and the on-chain fee rate of a splice. A fee over its
-  limit is refused, never paid silently. The refusal names the limit, and the
-  quote wherever the wallet sees one.
-- The liquidity fee is checked against the amount received, so a receive
-  that may need inbound capacity has an amount; the wallet issues no
-  amountless LSPS2 invoice, since LDK Node's amountless path cannot enforce
-  the maximum total before the invoice exists (Evidence). The maximum
-  proportional rate is in parts per million, as bLIP-52's `proportional` is.
-  The wallet accepts a quote only if its `opening_fee` for the amount
-  (bLIP-52, "Computing The `opening_fee`") is at most the maximum total, and
-  at most the rate limit applied to the amount and rounded up as bLIP-52
-  rounds. A quote within the rate limit is still refused when its
-  `min_fee_msat` is over that rounded-up amount.
+  liquidity fee on a receive, the routing fee on a send, and the on-chain fee
+  rate of a splice. A fee over its limit is refused, never paid silently.
+  The refusal names the limit, and the quote wherever the wallet sees one.
+- The liquidity-fee limit is one maximum total per receive, set in the
+  wallet's configuration rather than with each receive, because LDK Node
+  takes it once, when the node is built (Evidence). The wallet accepts a
+  quote only if its `opening_fee` for the amount (bLIP-52, "Computing The
+  `opening_fee`") is at most that total and at most the amount itself.
+  One total is the default; a limit proportional to the amount, and limits
+  set per receive, are later choices for a user who wants a tighter bound
+  (Open Questions).
+- A receive that may need inbound capacity has an amount; the wallet issues
+  no amountless LSPS2 invoice, since LDK Node's amountless path cannot
+  enforce the maximum total before the invoice exists (Evidence).
 
 ### Routing
 
@@ -369,10 +369,20 @@ read on 2026-11-22 say so.
   `receive_variable_amount_via_jit_channel` takes only a ppm limit, picks the
   quote with the lowest `proportional` and ignores `min_fee_msat`
   (`lsps2.rs:139-172`). Inference: on a receive with an amount, the wallet
-  can enforce its limits only as that one number, and cannot name the quote
-  or the range it was refused on. Line numbers are `179b4b2`'s; main
-  `c9ead4e` keeps the API, and also clamps the limit to the amount
-  (`lsps2.rs:97`).
+  can enforce only that one number, and cannot name the quote
+  or the range it was refused on. Line numbers are `179b4b2`'s.
+- LDK Node main moved the LSPS2 fee limit from each receive call to the
+  node's configuration: "Move LSPS2 fee policy out of individual BOLT11
+  receive calls and into node configuration" (`1299d90`, in ldk-node#999,
+  merged as `d6f9564` on 2026-11-17). At main `0fc5565`,
+  `Config::lsps2_max_total_lsp_fee_limit_msat` (`src/config.rs:328-335`)
+  is the only limit, and a fixed-amount fee is also capped at the amount
+  (`max_fixed_amount_fee_msat`, `src/liquidity/client/lsps2/mod.rs:1027-1030`).
+  #999 builds BOLT12 invoices in the background, where no call could carry
+  a limit; jkczyz's review of 2026-10-21 noted the lost per-invoice control,
+  and on 2026-10-27 proposed a node-wide proportional cap beside the total,
+  with an optional per-call override for BOLT11; tnull (2026-10-29) left
+  finer control to "an eventual follow-up". Read 2026-11-23.
 - bLIP-52, "Computing The `opening_fee`", prints the division as
   `/ 10000000`, ten million, and the rounding constant as `999999` in the
   formula and `9999999` in the bullet after it. Its two reference routines in
@@ -762,6 +772,12 @@ read on 2026-11-22 say so.
   splice renews the channel's `min_lifetime` for the whole balance or only
   for what it adds; tnull's review asks the same (Evidence). The wallet
   depends on neither. Settled by blips#65's text.
+- **A liquidity-fee limit proportional to the amount, and per receive.** LDK
+  Node main takes one node-wide maximum total (Evidence), which cannot fit
+  a tip and a large receive at once. Settled by an LDK Node cap
+  proportional to the amount beside the total, as jkczyz proposed in
+  ldk-node#999, and a per-call override that can only tighten it; the
+  wallet waits for upstream rather than patching it.
 - **The quote in a liquidity refusal.** LDK Node picks the LSPS2 quote and
   checks the wallet's limit itself, and refuses without saying what the LSP
   asked or which payment sizes it serves (Evidence), so the user cannot tell

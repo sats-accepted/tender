@@ -73,11 +73,15 @@ channel open, for what that API gives from the seed alone.
   (`NodeEntropy::from_bip39_mnemonic`), and every key below derives from it.
 - The mnemonic lives in the data dir as the file `mnemonic`: the phrase and
   a newline, mode 0400, in a data dir that init and restore leave 0700.
-- A start reads `mnemonic` after it takes the data dir's lock (spec 01).
-  A file that is not a valid phrase refuses the start, naming the file and
-  what is wrong: the position of a word not in the list, a word count other
-  than 12 to 24 in threes, or a checksum that does not match. It never names
-  a word.
+- A start reads `mnemonic` after it takes the data dir's lock (spec 01). A
+  file whose mode lets other users read or write it, any group or other bit
+  set, refuses the start before its phrase is read, naming the file and its
+  mode. The mode is that of the file opened, so the check and the read are
+  of one file. The check is of the mode alone: not of the file's owner, nor
+  of the data dir's mode (Open Questions). A file that is not a valid phrase
+  refuses the start, naming the file and what is wrong: the position of a
+  word not in the list, a word count other than 12 to 24 in threes, or a
+  checksum that does not match. It never names a word.
 - A start refuses, naming the file:
   - a data dir holding LDK Node's raw `seed` file, which has no mnemonic;
   - a data dir with no `mnemonic`, naming `walletd init` and
@@ -111,11 +115,13 @@ channel open, for what that API gives from the seed alone.
 
 - `walletd show-seed` takes the data dir as the daemon does and prints the
   mnemonic's words, numbered, to standard output. It refuses before it reads
-  the file unless standard output is a terminal.
+  the file unless standard output is a terminal, and refuses a file open to
+  other users as a start does.
 - It reads the file without the data dir's lock, whether or not a daemon
   runs on the data dir: reading changes nothing a running node depends on.
-- The file's mode keeps every other user out; the terminal check keeps the
-  phrase out of pipes, files and the output of a process that captures it.
+- The file's mode keeps every other user out, and the check above holds it
+  to that; the terminal check keeps the phrase out of pipes, files and the
+  output of a process that captures it.
 
 ### What the mnemonic determines
 
@@ -218,6 +224,7 @@ library; its spec says how.
 | A restore while the original wallet still runs | The LSP force-closes the channel when the restored node connects; the original sees its channel close | The wallet's: both hold the same keys, and the original's node sweeps what its channel state claims to its on-chain wallet, which the restored one also sees |
 | Show-seed with standard output that is not a terminal | Refused before the file is read | Unaffected |
 | Another user on the machine | Cannot read `mnemonic` or the data dir | Unaffected |
+| `mnemonic`'s mode loosened, any group or other bit set | A start and show-seed refuse, naming the file and its mode, before the phrase is read. Mode 0400 lets the wallet start again; it does not undo what the loose mode let others read | At risk: anyone the mode let in may hold the phrase, and the user who cannot rule that out moves the funds to a new wallet |
 | Someone with the user's login, or a copy of the data dir | Holds the mnemonic | Theirs to take: the file is protected only by its mode |
 
 ## Constraints
@@ -390,5 +397,11 @@ Read on 2026-11-23, at LDK Node `ef03aee` (the wallet's pin, upstream main
   to check the phrase against the store's node key before writing it, which
   needs LDK Node to report the node key a store was written with. Open
   until it does.
+- **The mnemonic file's owner and the data dir's mode.** A start refuses a
+  mnemonic whose mode lets other users in, but not one another user owns,
+  nor one in a data dir whose mode lets other users replace it. Init and
+  restore leave the data dir 0700; nothing holds it there afterwards.
+  Settled by checking the owner against the process's user and the data
+  dir's mode, as for the file, if a case calls for it.
 - **The mobile keystore.** Which platform store holds the mnemonic and how
   the library takes it. Settled by the mobile surface's spec.

@@ -267,6 +267,24 @@ mod tests {
     }
 
     #[test]
+    fn show_seed_refuses_a_mnemonic_other_users_can_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = Dir::new("show-seed-unprotected");
+        Mnemonic::create(&dir.0).unwrap();
+        let file = std::path::Path::new(dir.0.as_ref()).join("mnemonic");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o440)).unwrap();
+        let mut shown = Vec::new();
+        assert!(matches!(
+            show_seed(&dir.0, Out::Terminal(&mut shown)),
+            Err(DaemonError::Read(ReadMnemonicError::Unprotected {
+                mode: 0o440,
+                ..
+            }))
+        ));
+        assert_eq!(shown.len(), 0);
+    }
+
+    #[test]
     fn show_seed_names_a_data_dir_with_no_wallet() {
         let dir = Dir::new("show-seed-missing");
         assert!(matches!(

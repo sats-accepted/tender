@@ -2,8 +2,8 @@
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions, Permissions};
-use std::io::{self, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::str::FromStr;
 
 use ldk_node::bip39::{self, Language, WordCount};
@@ -85,6 +85,14 @@ pub enum ReadMnemonicError {
         #[source]
         source: io::Error,
     },
+    #[error("{path} has mode {mode:04o}, with group or other bits set; it must be 0400")]
+    Unprotected { path: String, mode: u32 },
+}
+
+/// Whether a mnemonic file's `mode` keeps every other user out: no group or other bit set.
+#[expect(clippy::verbose_bit_mask, reason = "the mask states the rule")]
+fn protected(mode: u32) -> bool {
+    mode & 0o077 == 0
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -156,12 +164,13 @@ impl Mnemonic {
         Ok(mnemonic)
     }
 
-    /// Reads the mnemonic in `data_dir`, without its lock; blocking.
+    /// Reads the mnemonic in `data_dir`, without its lock; blocking. A file other users may
+    /// read or write is refused before its phrase is read.
     ///
     /// # Errors
     ///
-    /// The data dir holds LDK Node's raw seed or no mnemonic, or the file cannot be read or is
-    /// not a valid phrase.
+    /// The data dir holds LDK Node's raw seed or no mnemonic, or the file is open to other
+    /// users, cannot be read or is not a valid phrase.
     pub fn read(data_dir: &DataDir) -> Result<Self, ReadMnemonicError> {
         let seed = data_dir.file(RAW_SEED);
         match fs::symlink_metadata(&seed) {
@@ -179,13 +188,21 @@ impl Mnemonic {
             }
         }
         let path = data_dir.file(FILE).display().to_string();
-        let phrase = fs::read_to_string(&path).map_err(|source| match source.kind() {
+        let read = |source| ReadMnemonicError::Read {
+            path: path.clone(),
+            source,
+        };
+        let mut file = File::open(&path).map_err(|source| match source.kind() {
             io::ErrorKind::NotFound => ReadMnemonicError::Missing { path: path.clone() },
-            _ => ReadMnemonicError::Read {
-                path: path.clone(),
-                source,
-            },
+            _ => read(source),
         })?;
+        // The mode of the file opened, so no swap between the check and the read gets past it.
+        let mode = file.metadata().map_err(read)?.mode() & 0o7777;
+        if !protected(mode) {
+            return Err(ReadMnemonicError::Unprotected { path, mode });
+        }
+        let mut phrase = String::new();
+        file.read_to_string(&mut phrase).map_err(read)?;
         phrase
             .parse()
             .map_err(|source| ReadMnemonicError::Phrase { path, source })
@@ -281,8 +298,6 @@ impl Mnemonic {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::MetadataExt;
-
     use super::*;
     use crate::temp_data_dir::TempDataDir;
 
@@ -462,6 +477,7 @@ mod tests {
         let dir = TempDataDir::new("mnemonic-invalid");
         fs::create_dir(dir.0.as_ref()).unwrap();
         fs::write(dir.0.file(FILE), VECTOR.replace("about", "zzyzx")).unwrap();
+        fs::set_permissions(dir.0.file(FILE), Permissions::from_mode(0o400)).unwrap();
         let error = Mnemonic::read(&dir.0).unwrap_err();
         let shown = format!("{} {error:?}", wallet_core::report::causes(&error));
         assert!(matches!(
@@ -473,5 +489,19 @@ mod tests {
         ));
         assert!(!shown.contains("zzyzx"), "{shown}");
         assert!(!shown.contains("abandon"), "{shown}");
+    }
+
+    #[test]
+    fn a_mode_with_no_group_or_other_bit_is_protected() {
+        assert!([0o400, 0o600, 0o700].into_iter().all(protected));
+    }
+
+    #[test]
+    fn a_mode_with_any_group_or_other_bit_is_not_protected() {
+        assert!(
+            (0..6)
+                .map(|bit| 0o400 | (1 << bit))
+                .all(|mode| !protected(mode))
+        );
     }
 }

@@ -386,7 +386,10 @@ mod tests {
             data_dir: dir.0.clone(),
             ..settings()
         };
-        std::fs::create_dir_all(settings.data_dir.file(mnemonic::FILE)).unwrap();
+        // The owner's alone, so the read, not the mode check, is what fails.
+        std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700)
+            .create(settings.data_dir.file(mnemonic::FILE))
+            .unwrap();
         let runtime = tokio::runtime::Builder::new_multi_thread().build().unwrap();
         let started = runtime.block_on(Wallet::start(&settings, runtime.handle().clone()));
         assert!(matches!(
@@ -413,6 +416,72 @@ mod tests {
             lock::locked(&settings.data_dir),
             Err(LockError::InUse { .. })
         ));
+    }
+
+    /// A start on a wallet whose mnemonic file has `mode`, and the phrase's word pairs; its
+    /// store's directory is a file, so a start that gets past the mnemonic fails at the build.
+    fn started_with_mode(test: &str, mode: u32) -> (Result<Wallet, StartError>, Vec<String>) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDataDir::new(test);
+        let settings = Settings {
+            data_dir: dir.0.clone(),
+            ..settings()
+        };
+        let created = Mnemonic::create(&settings.data_dir).unwrap();
+        let words: Vec<&str> = created.words().collect();
+        let pairs = words.windows(2).map(|pair| pair.join(" ")).collect();
+        std::fs::set_permissions(
+            settings.data_dir.file(mnemonic::FILE),
+            std::fs::Permissions::from_mode(mode),
+        )
+        .unwrap();
+        std::fs::write(settings.data_dir.file("fs_store"), []).unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread().build().unwrap();
+        let started = runtime.block_on(Wallet::start(&settings, runtime.handle().clone()));
+        (started, pairs)
+    }
+
+    /// Asserts `started` refused a mnemonic of `mode`, naming the file and the mode and no part
+    /// of the phrase.
+    fn assert_refused_as_unprotected(
+        (started, pairs): (Result<Wallet, StartError>, Vec<String>),
+        mode: u32,
+    ) {
+        let error = match started {
+            Err(StartError::Mnemonic(error)) => error,
+            other => panic!("not refused for its mnemonic: {:?}", other.err()),
+        };
+        let shown = wallet_core::report::causes(&error);
+        let ReadMnemonicError::Unprotected { path, mode: found } = &error else {
+            panic!("not refused as unprotected: {shown}");
+        };
+        assert_eq!(*found, mode);
+        assert!(shown.contains(path.as_str()), "{shown}");
+        assert!(path.ends_with(mnemonic::FILE), "{path}");
+        let rest = shown.replace(path.as_str(), "");
+        assert!(rest.contains(&format!("{mode:04o}")), "{rest}");
+        assert!(pairs.iter().all(|pair| !shown.contains(pair.as_str())));
+    }
+
+    #[test]
+    fn a_start_takes_a_mnemonic_with_mode_0400() {
+        let (started, _) = started_with_mode("mode-owner-read", 0o400);
+        assert!(matches!(started, Err(StartError::Build { .. })));
+    }
+
+    #[test]
+    fn a_start_refuses_a_mnemonic_with_mode_0440() {
+        assert_refused_as_unprotected(started_with_mode("mode-group-read", 0o440), 0o440);
+    }
+
+    #[test]
+    fn a_start_refuses_a_mnemonic_with_mode_0404() {
+        assert_refused_as_unprotected(started_with_mode("mode-other-read", 0o404), 0o404);
+    }
+
+    #[test]
+    fn a_start_refuses_a_mnemonic_with_mode_0620() {
+        assert_refused_as_unprotected(started_with_mode("mode-group-write", 0o620), 0o620);
     }
 
     #[test]

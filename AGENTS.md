@@ -52,7 +52,8 @@ has no recipe, add one.
 regtest network of its own in Docker. `just e2e-clean` removes what a killed
 run left once it is 30 minutes old; `just e2e-clean all` removes every test
 network at once, other sessions' running ones included. `just net-up` gives a
-checkout a network of its own to drive by hand with `just wallet`.
+checkout a network of its own to drive by hand with `just wallet`, once
+`just walletd init` has created its wallet and `just walletd` runs it.
 
 ## Workflow
 ### Planning

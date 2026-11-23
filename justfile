@@ -178,7 +178,7 @@ e2e-clean which="":
         if [ "$held" = 0 ] && older "$started" 60; then docker network rm "$network" > /dev/null || true; fi
     done
 
-# Start this checkout's own regtest network in Docker, LSP and payer connected, until net-down
+# Start this checkout's own regtest network in Docker, LSP and payer connected, until net-down; `just walletd init` once then creates its wallet
 net-up: images
     cargo run -q -p wallet-regtest -- up
 

@@ -12,7 +12,6 @@ mod store;
 mod temp_data_dir;
 mod wait;
 
-use std::io;
 use std::mem;
 use std::panic::resume_unwind;
 use std::sync::Arc;
@@ -29,6 +28,7 @@ pub use ldk_node::lightning::ln::msgs::SocketAddress;
 pub use ldk_node::lightning_invoice::Bolt11Invoice;
 pub use ldk_node::lightning_types::payment::PaymentHash;
 use ldk_node::{BuildError, Builder, ChannelDetails, Node};
+pub use lock::LockError;
 pub use pay::{Attempt, NotReason, PayError, Payment, Reason, SendState};
 pub use receive::ReceiveError;
 pub use settings::{DataDir, ElectrumUrl, Lsp, Settings, SettingsError};
@@ -51,26 +51,8 @@ pub enum StartError {
         #[source]
         source: BuildError,
     },
-    #[error("creating the data dir {data_dir}")]
-    CreateDataDir {
-        data_dir: DataDir,
-        #[source]
-        source: io::Error,
-    },
-    #[error("the data dir is in use: {path} is locked")]
-    InUse { path: String },
-    #[error("locking {path}")]
-    Lock {
-        path: String,
-        #[source]
-        source: io::Error,
-    },
-    #[error("opening the lock file {path}")]
-    OpenLockFile {
-        path: String,
-        #[source]
-        source: io::Error,
-    },
+    #[error(transparent)]
+    Lock(LockError),
     #[error("the runtime is {flavor:?}; LDK Node needs a multi-threaded one")]
     Runtime { flavor: RuntimeFlavor },
     /// LDK Node reports every seed failure as one variant, with no cause.
@@ -158,7 +140,7 @@ pub(crate) enum Channels {
 /// blocking, it reads the seed and the store from disk. Once the seed is read, the lock is held
 /// until the process ends.
 fn started(settings: &Settings, runtime: Handle) -> Result<(Node, Store), StartError> {
-    let lock = lock::locked(&settings.data_dir)?;
+    let lock = lock::locked(&settings.data_dir).map_err(StartError::Lock)?;
     let store = Store::open(&settings.data_dir).map_err(StartError::Store)?;
     let build = |source| StartError::Build {
         settings: Box::new(settings.clone()),
@@ -398,7 +380,9 @@ mod tests {
             .file(lock::LOCK_FILE)
             .display()
             .to_string();
-        assert!(matches!(started, Err(StartError::InUse { path }) if path == lock_file));
+        assert!(
+            matches!(started, Err(StartError::Lock(LockError::InUse { path })) if path == lock_file)
+        );
         assert!(!settings.data_dir.file("seed").exists());
     }
 
@@ -432,7 +416,7 @@ mod tests {
         assert!(matches!(started, Err(StartError::Build { .. })));
         assert!(matches!(
             lock::locked(&settings.data_dir),
-            Err(StartError::InUse { .. })
+            Err(LockError::InUse { .. })
         ));
     }
 

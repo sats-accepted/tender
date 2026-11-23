@@ -287,8 +287,8 @@ listener. The CLI owns parsing commands, calling the API and rendering what
 comes back.
 
 The wallet's records of invoices and failed sends live in the data dir
-beside the node's store, and share its backup (spec 00, Open Questions,
-Recovery from the seed alone).
+beside the node's store. A restore needs none of them (spec 02, Recovery
+from the mnemonic alone).
 
 The daemon's configuration names the data dir, the chain source, the LSP,
 the liquidity-fee limit, the default routing-fee limit and the API socket's

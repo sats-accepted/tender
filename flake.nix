@@ -10,8 +10,9 @@
     crane.url = "github:ipetkov/crane";
     flake-utils.url = "github:numtide/flake-utils";
     # Spec 00, Constraints: pre-release, pinned to the commit its Evidence was read at.
+    # Upstream d7e7a2e plus a commit that builds it against our LDK Node fork.
     ldk-server = {
-      url = "github:lightningdevkit/ldk-server/d7e7a2e708664af922c53c786ad6a5df622f5dd8";
+      url = "github:amackillop/ldk-server/da5496aa9038505364b757a55809e7910c42807c";
       flake = false;
     };
   };

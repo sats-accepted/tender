@@ -417,8 +417,9 @@ its BOLT11 send, read on 2026-11-19.
   `483-505`), each with a 5 s timeout (`src/liquidity/mod.rs:52`). It
   takes only a quote valid for the invoice's expiry plus 10 minutes and the
   5 s timeout (`min_lease_validity_secs`, `opening_fee_params_valid_for`,
-  `mod.rs:133-155`), and LDK Node `179b4b2`'s LSPS2 service quotes 24 hours
-  ahead (`LSPS2_GETINFO_REQUEST_EXPIRY`, `src/liquidity/service/lsps2.rs:29`).
+  `mod.rs:133-155`), and the LSP's LDK Node `ef03aee` quotes 48 hours
+  ahead (`LSPS2_GETINFO_REQUEST_EXPIRY`, `src/liquidity/service/lsps2.rs:30`;
+  24 hours at `179b4b2`, extended in `cb8f52f`).
 - rusqlite 0.41.1 with its `bundled` feature builds `libsqlite3-sys` 0.39.1,
   which bundles SQLite 3.54.1 (`sqlite3/sqlite3.h:149`), both crates under
   MIT; read 2026-11-20. RUSTSEC-2026-0459 lists `libsqlite3-sys`

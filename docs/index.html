@@ -948,11 +948,13 @@ to know (<code class="commit">62d95b7</code>).</p>
 <h3 id="d-fork">A patched LDK Node, pinned with the LSP's</h3>
 <p><strong>Chosen:</strong> both ends pin one LDK Node revision on LDK 0.3, because splicing
 moved feature bits between LDK 0.2 and 0.3 and ends on different revisions can fail to splice.
-The wallet's copy adds one commit, in a fork, to be offered upstream, that raises an event for
+Both ends run a fork that adds one commit, to be offered upstream, that raises an event for
 every inbound payment LDK fails back and changes nothing the node says to a peer
 (<a href="../crates/node/Cargo.toml"><code>node/Cargo.toml</code></a>,
-<code class="commit">fec6e02</code>). <strong>Costs:</strong> a fork to carry and rebase, and an
-event numbered 255 so it cannot collide with upstream's next variants.
+<code class="commit">fec6e02</code>). The LSP's LDK Server is forked too, with a commit that
+builds it against that revision (<a href="../flake.nix"><code>flake.nix</code></a>).
+<strong>Costs:</strong> two forks to carry and rebase, and an event numbered 255 so it cannot
+collide with upstream's next variants.
 <strong>Rejected:</strong> polling LDK Node's store, which never learns of a payment failed back
 before it had a record, an overcharge among them (<code class="commit">fec6e02</code>); and failure reasons in LDK Node's payment
 store, which has no record for an invoice before a payment arrives

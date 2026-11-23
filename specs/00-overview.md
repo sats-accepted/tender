@@ -232,11 +232,11 @@ to:
 
 The LSP runs LDK Server on a patched LDK stack where upstream lacks what this
 spec needs: LDK Node's LSPS2 service, which LDK Server runs, has no splice
-branch, and the revision both ends pin predates ldk-node#1037, which
-reserves the coins behind an open or a splice on LDK Node main (Evidence).
-The splice branch is tracked upstream; until it lands, the patch is the
-LSP's, and it is offered upstream. Reservation comes with a pin past
-`a99d50c`.
+branch (Evidence). The splice branch is tracked upstream; until it lands,
+the patch is the LSP's, and it is offered upstream. Both ends pin LDK Node
+main past ldk-node#1037 (`a99d50c`), which reserves the coins behind an
+open or a splice, and the LSP's LDK Server carries a commit that builds it
+against that revision until upstream LDK Server moves to it (Evidence).
 
 The LSP's operator runs the chain source the wallets sync from, and the
 LSP's node uses it too. Package broadcast of a zero-fee commitment and its
@@ -280,7 +280,8 @@ service.
   feature bits between LDK 0.2 and 0.3 (Optech Newsletter #392), and two
   ends on different revisions can fail to splice. While one end has moved
   and the other has not, both must still resolve the same LDK revision,
-  which is what carries the feature bits (Evidence). Where the wallet needs
+  which carries the feature bits, and LDK Node must set them the same way
+  (Evidence). Where the wallet needs
   LDK Node to do more, it pins that revision plus its own patches, carried
   in a fork and offered upstream, which change what LDK Node tells the
   wallet and nothing it says to a peer. Every pre-release dependency is
@@ -502,6 +503,20 @@ read on 2026-11-22 or later say so.
   from its config (`ldk-server/src/main.rs:160-161`), and builds its LSPS2
   service only with the `experimental-lsps2-support` feature
   (`ldk-server/Cargo.toml:40`, `main.rs:261-264`).
+- The LSP's LDK Server is `da5496a` on the maintainer's fork
+  (`github.com/amackillop/ldk-server`, branch `wallet-main`): `d7e7a2e`
+  plus one commit that builds it against the wallet's LDK Node `ef03aee`
+  (`ldk-server/Cargo.toml:16`; its `Cargo.lock` resolves `lightning`
+  `d7a9806`). The commit adapts LDK Server to LDK Node main's API: a JIT
+  receive that sets a per-request fee limit is refused, the limit moves
+  to `liquidity.lsps2_max_total_lsp_fee_limit_msat`, and a manual claim
+  ignores its amount. Opens, splices and fee bumps pass no fee rate,
+  which keeps LDK Node's estimate. The fork's `PaymentReceiveFailed` is
+  logged and acknowledged, so the LSP's event queue can hold variant 255.
+  It changes nothing the LSPS2 service does. The zero-fee commitment
+  setting and the service's feature gate hold
+  (`ldk-server/src/main.rs:162-163`, `ldk-server/Cargo.toml:40`,
+  `main.rs:263-266`). Read 2026-11-23.
 - LDK 0.3-rc3 has no per-contribution splice depths: they arrive in
   `f34955afe` (2026-11-10), first tagged `v0.3-rc4`. At rc3 a splice locks at
   the channel's `minimum_depth` (`lightning/src/ln/channel.rs:5101-5103`),
@@ -611,7 +626,8 @@ read on 2026-11-22 or later say so.
   (`src/liquidity/service/lsps2.rs`, the `OpenChannel` arm, 498-502).
 - LDK Node `179b4b2` refuses zero-fee commitments on a bitcoind chain source
   older than v29: "v26 first shipped the `submitpackage` RPC, but we need v29
-  to relay ephemeral dust" (`src/chain/bitcoind.rs:173-177`). Bitcoin Core's
+  to relay ephemeral dust" (`src/chain/bitcoind.rs:173-177`; 250-254 at
+  `ef03aee`). Bitcoin Core's
   own release notes are not yet checked. nixos-26.05's `bitcoind` is 31.1
   (`nix eval nixpkgs#bitcoind.version` at this repo's `flake.lock`), which
   the harness runs.
@@ -688,7 +704,9 @@ read on 2026-11-22 or later say so.
   to try to steal your channel balance with no financial penalty, so this
   should only be set if you trust your clients" (`lsps2.rs:101-108`). LDK
   Server `d7e7a2e` exposes it as `[liquidity.lsps2_service]
-  disable_client_reserve` (`contrib/ldk-server-config.toml:141-145`).
+  disable_client_reserve` (`contrib/ldk-server-config.toml:141-145`). Both
+  hold at `ef03aee` (`lsps2.rs:578`, `103-105`) and `da5496a`
+  (`contrib/ldk-server-config.toml:147-152`).
 - LDK Node `179b4b2` updates its payment store before it queues the event
   for a claimed payment (`src/event.rs:1340-1393`: the store update, then
   `add_event` of `PaymentReceived`) and for a sent one (`PaymentSent` at
@@ -715,8 +733,10 @@ read on 2026-11-22 or later say so.
   max_total_opening_fee_msat }` and `UnknownRequiredTlv { tlv_type }` among
   them (`src/event.rs:619-649`). The earlier pin, `b94c8d3` on branch
   `inbound-payment-failed`, is the same change on upstream `179b4b2`. Both
-  resolve LDK `d7a9806` (`Cargo.toml:89-96` at each), so a wallet on
-  `ef03aee` and an LSP on `179b4b2` negotiate the same feature bits. It changes no
+  resolve LDK `d7a9806` (`Cargo.toml:89-96` at each), and both build the
+  same `UserConfig` for zero-fee commitments and inbound splices
+  (`src/config.rs:514-519` at `179b4b2`, `600-605` at `ef03aee`). The LSP
+  runs `ef03aee` through LDK Server `da5496a`. The commit changes no
   message to a peer. LDK raises `HTLCHandlingFailed` for every inbound HTLC
   it fails back, `fail_htlc_backwards` included
   (`lightning/src/ln/channelmanager.rs:9366-9390` and
@@ -803,10 +823,7 @@ read on 2026-11-22 or later say so.
 
 - **The LSP's patches.** The splice branch of the LSPS2 service, which
   ldk-node#763 tracks, gated on lightning/blips#65. Settled when it lands in
-  LDK Node; the LSP carries its own patch until then. Coin reservation for
-  opens and splices is in ldk-node#1037, with its crash window closed at
-  startup (Evidence); settled once both ends pin a revision past
-  `a99d50c`.
+  LDK Node; the LSP carries its own patch until then.
 - **The in-flight cap across splices.** LDK fixes each end's
   `max_htlc_value_in_flight_msat` at the opening value, so a splice adds
   capacity no payment above that value can use, and the wallet refuses such
@@ -865,11 +882,11 @@ read on 2026-11-22 or later say so.
   feerate would bring back the disagreement this spec rejects. Settled by an
   LDK Node hook that refuses an inbound channel by type, or a check once the
   channel exists and what the wallet does on a mismatch.
-- **The main revision.** The wallet pins LDK Node main `0fc5565` with its
-  fork commit, and the LSP pins `179b4b2` through LDK Server `d7e7a2e`
-  (Evidence), so the two ends differ until LDK Server moves too. Most of
-  the Evidence on LDK Node reads 0.7.1 or `179b4b2`; every claim it makes
-  is re-read at the pin, coin selection first.
+- **Leaving the forks.** Both ends run the fork's LDK Node `ef03aee`, and
+  the LSP a fork of LDK Server built against it (Evidence). Settled when
+  upstream LDK Node takes the `PaymentReceiveFailed` commit and upstream
+  LDK Server pins a revision with it. Either end's move needs its event
+  queue drained first, since only the fork reads variant 255.
 - **On-chain receive at zero confirmations.** A splice-in of the wallet's own
   coins waits for the LSP's depth. Phoenix avoids this with swap-in-potentiam
   addresses that the user cannot spend alone before a timeout. Settled by a

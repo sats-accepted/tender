@@ -80,11 +80,12 @@ that can dial a Unix socket.
 ### The data dir
 
 - The wallet takes an exclusive lock on a lock file in the data dir, beside
-  its own records, before it reads the seed. Once the seed is read it holds
-  the lock until its process ends; a start that fails before then releases
-  it. A start on a data dir whose lock is held, by a wallet in this process
-  or another, is refused, naming the lock file, before the seed or the
-  node's store is read. A killed daemon leaves no lock behind (Evidence).
+  its own records, before it reads the seed. Once the seed is read and its
+  records are open it holds the lock until its process ends; a start that
+  fails before then releases it. A start on a data dir whose lock is held,
+  by a wallet in this process or another, is refused, naming the lock file,
+  before the seed or the node's store is read. A killed daemon leaves no
+  lock behind (Evidence).
 - The lock outlives the node's stop because a store write the node started
   can outlive it on the runtime's blocking pool (Evidence). A stopped
   wallet's data dir is therefore not free for another start until its

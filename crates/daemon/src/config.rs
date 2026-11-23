@@ -1,8 +1,9 @@
 //! Spec 01, Boundaries: the daemon's configuration, from flags or their environment variables.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 
-use clap::Parser;
+use clap::{Args, FromArgMatches, Subcommand};
 use wallet_core::amount::Msat;
 use wallet_core::fee_limit::{MaxLiquidityFee, MaxRoutingFee};
 use wallet_node::{DataDir, ElectrumUrl, Lsp, PublicKey, Settings, SocketAddress};
@@ -13,10 +14,73 @@ use crate::socket::{SocketPath, SocketPathError};
 /// The socket's path under `XDG_RUNTIME_DIR` when no `--socket` names one.
 const DEFAULT_SOCKET: &str = "wallet/walletd.sock";
 
-#[derive(Parser)]
-#[command(about = "The wallet's daemon: runs its node and serves its API until a signal")]
+/// What the daemon's binary is asked to do: run the wallet, or one of its commands.
+#[derive(Debug)]
+pub enum Walletd {
+    Command(Command),
+    Run(Config),
+}
+
+impl Walletd {
+    /// Parses `args`, the binary's name first. A command named first is parsed on its own, so
+    /// the daemon's flags and their environment variables are neither needed nor read for it.
+    pub fn try_parse_from<T: Into<OsString>>(
+        args: impl IntoIterator<Item = T>,
+    ) -> Result<Self, clap::Error> {
+        let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+        let named = args
+            .get(1)
+            .and_then(|first| first.to_str())
+            .is_some_and(Command::has_subcommand);
+        if named {
+            let mut commands = Command::augment_subcommands(clap::Command::new("walletd"));
+            return commands
+                .try_get_matches_from_mut(args)
+                .and_then(|matches| Command::from_arg_matches(&matches))
+                .map(Self::Command)
+                .map_err(|error| error.format(&mut commands));
+        }
+        // The about comes last: augmenting takes the enum's doc comment as one.
+        let mut cli = Command::augment_subcommands(Config::augment_args(
+            clap::Command::new("walletd")
+                .args_conflicts_with_subcommands(true)
+                .subcommand_negates_reqs(true),
+        ))
+        .about("The wallet's daemon: runs its node and serves its API until a signal");
+        let matches = cli.try_get_matches_from_mut(args)?;
+        match matches.subcommand() {
+            Some(_) => Command::from_arg_matches(&matches).map(Self::Command),
+            None => Config::from_arg_matches(&matches).map(Self::Run),
+        }
+        .map_err(|error| error.format(&mut cli))
+    }
+
+    /// Parses the process's arguments, exiting with clap's message if they do not parse.
+    pub fn parse() -> Self {
+        Self::try_parse_from(std::env::args_os()).unwrap_or_else(|error| error.exit())
+    }
+}
+
+/// What the daemon's binary does instead of running the wallet (spec 02).
+#[derive(Debug, Eq, PartialEq, Subcommand)]
+pub enum Command {
+    /// Create a wallet in the data dir and show its words
+    Init(DataDirArgs),
+    /// Show the words of the wallet in the data dir, on a terminal only
+    ShowSeed(DataDirArgs),
+}
+
+/// The data dir a command acts on.
+#[derive(Args, Debug, Eq, PartialEq)]
+pub struct DataDirArgs {
+    /// Directory holding the mnemonic and the node's state
+    #[arg(long, env = "WALLET_DATA_DIR")]
+    pub data_dir: DataDir,
+}
+
+#[derive(Args, Debug)]
 pub struct Config {
-    /// Directory holding the seed and the node's state
+    /// Directory holding the mnemonic and the node's state
     #[arg(long, env = "WALLET_DATA_DIR")]
     data_dir: DataDir,
     /// Electrum server the node syncs from, as `tcp://host:port`
@@ -96,8 +160,22 @@ mod tests {
 
     const NODE_ID: &str = "02eec7245d6b7d2ccb30380bfbe2a3648cd7a942653f5aa340edcea1f283686619";
 
+    fn walletd(args: &[&str]) -> Result<Walletd, clap::Error> {
+        Walletd::try_parse_from(std::iter::once("walletd").chain(args.iter().copied()))
+    }
+
     fn parsed(args: &[&str]) -> Result<Config, clap::Error> {
-        Config::try_parse_from(std::iter::once("walletd").chain(args.iter().copied()))
+        walletd(args).map(|walletd| match walletd {
+            Walletd::Command(command) => panic!("parsed as {command:?}"),
+            Walletd::Run(config) => config,
+        })
+    }
+
+    fn command(args: &[&str]) -> Command {
+        match walletd(args).unwrap() {
+            Walletd::Command(command) => command,
+            Walletd::Run(config) => panic!("parsed as running {config:?}"),
+        }
     }
 
     fn required() -> Vec<String> {
@@ -166,6 +244,48 @@ mod tests {
             with(&[]).daemon(Some(dir.into())),
             Err(ConfigError::DefaultSocket(SocketPathError::TooLong { .. }))
         ));
+    }
+
+    fn data_dir(data_dir: &str) -> DataDirArgs {
+        DataDirArgs {
+            data_dir: data_dir.parse().unwrap(),
+        }
+    }
+
+    #[test]
+    fn init_takes_the_data_dir_alone() {
+        assert_eq!(
+            command(&["init", "--data-dir=/wallet"]),
+            Command::Init(data_dir("/wallet"))
+        );
+    }
+
+    #[test]
+    fn show_seed_takes_the_data_dir_alone() {
+        assert_eq!(
+            command(&["show-seed", "--data-dir=/wallet"]),
+            Command::ShowSeed(data_dir("/wallet"))
+        );
+    }
+
+    #[test]
+    fn a_daemon_flag_before_a_command_is_refused_rather_than_ignored() {
+        let refused = walletd(&["--data-dir=/elsewhere", "init", "--data-dir=/wallet"]);
+        assert_eq!(refused.err().unwrap().kind(), ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn the_help_describes_the_daemon() {
+        let help = walletd(&["--help"]).err().unwrap().to_string();
+        assert!(help.starts_with("The wallet's daemon"), "{help}");
+    }
+
+    #[test]
+    fn init_without_a_data_dir_is_refused() {
+        assert_eq!(
+            walletd(&["init"]).err().unwrap().kind(),
+            ErrorKind::MissingRequiredArgument
+        );
     }
 
     #[test]

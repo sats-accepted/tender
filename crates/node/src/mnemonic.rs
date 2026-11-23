@@ -1,0 +1,451 @@
+//! Spec 02, The mnemonic: the wallet's one secret, and its file in the data dir.
+
+use std::fmt;
+use std::fs::{self, File, OpenOptions, Permissions};
+use std::io::{self, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::str::FromStr;
+
+use ldk_node::bip39::{self, Language, WordCount};
+use ldk_node::entropy::NodeEntropy;
+
+use crate::DataDir;
+use crate::lock::{self, LOCK_FILE, LockError};
+
+/// The mnemonic's file in the data dir.
+pub(crate) const FILE: &str = "mnemonic";
+/// Where the mnemonic is written before it is renamed to [`FILE`].
+const TEMP: &str = "mnemonic.tmp";
+/// LDK Node's raw seed file, which has no mnemonic.
+const RAW_SEED: &str = "seed";
+
+/// A BIP39 mnemonic in English. Its `Debug` shows no word, and it has no `Display`.
+pub struct Mnemonic(bip39::Mnemonic);
+
+impl fmt::Debug for Mnemonic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Mnemonic(..)")
+    }
+}
+
+/// Why a phrase is not a mnemonic; it never holds a word.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum PhraseError {
+    /// `AmbiguousLanguages` or `BadEntropyBitCount`, which a parse in one language never returns.
+    #[error(transparent)]
+    Bip39(bip39::Error),
+    #[error("its checksum does not match its words")]
+    Checksum,
+    #[error("word {position} is not in the BIP39 English word list")]
+    UnknownWord { position: usize },
+    #[error("it has {count} words; a mnemonic has 12, 15, 18, 21 or 24")]
+    WordCount { count: usize },
+}
+
+impl FromStr for Mnemonic {
+    type Err = PhraseError;
+
+    /// Words separated by any whitespace, in any case.
+    fn from_str(phrase: &str) -> Result<Self, PhraseError> {
+        let words = phrase
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .collect::<Vec<_>>()
+            .join(" ");
+        bip39::Mnemonic::parse_in_normalized(Language::English, &words)
+            .map(Self)
+            .map_err(|error| match error {
+                bip39::Error::AmbiguousLanguages(_) | bip39::Error::BadEntropyBitCount(_) => {
+                    PhraseError::Bip39(error)
+                }
+                bip39::Error::BadWordCount(count) => PhraseError::WordCount { count },
+                bip39::Error::InvalidChecksum => PhraseError::Checksum,
+                bip39::Error::UnknownWord(index) => PhraseError::UnknownWord {
+                    position: index + 1,
+                },
+            })
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ReadMnemonicError {
+    #[error("no mnemonic at {path}: no wallet has been created or restored in the data dir")]
+    Missing { path: String },
+    #[error("{path} is not a valid mnemonic")]
+    Phrase {
+        path: String,
+        #[source]
+        source: PhraseError,
+    },
+    #[error("the data dir holds LDK Node's raw seed {path}, which has no mnemonic")]
+    RawSeed { path: String },
+    #[error("reading {path}")]
+    Read {
+        path: String,
+        #[source]
+        source: io::Error,
+    },
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum WriteMnemonicError {
+    #[error("the data dir already holds a wallet: {path}")]
+    Exists { path: String },
+    /// A word count BIP39 refuses, which 12 is not.
+    #[error("generating a mnemonic")]
+    Generate(#[source] bip39::Error),
+    #[error("listing the data dir {data_dir}")]
+    List {
+        data_dir: DataDir,
+        #[source]
+        source: io::Error,
+    },
+    #[error(transparent)]
+    Lock(LockError),
+    #[error("the data dir {data_dir} holds {entry}; a wallet is made only in an empty one")]
+    NotEmpty { data_dir: DataDir, entry: String },
+    #[error("removing {path}, left by an earlier write")]
+    RemoveTemp {
+        path: String,
+        #[source]
+        source: io::Error,
+    },
+    #[error("renaming {path} to {FILE}")]
+    Rename {
+        path: String,
+        #[source]
+        source: io::Error,
+    },
+    #[error("making the data dir {data_dir} the user's alone")]
+    SetMode {
+        data_dir: DataDir,
+        #[source]
+        source: io::Error,
+    },
+    #[error("syncing the data dir {data_dir}; its mnemonic is written but may not survive a crash")]
+    SyncDataDir {
+        data_dir: DataDir,
+        #[source]
+        source: io::Error,
+    },
+    #[error("writing {path}")]
+    Write {
+        path: String,
+        #[source]
+        source: io::Error,
+    },
+}
+
+/// Whether a data dir holding `entry` is empty enough to make a wallet in.
+fn spare(entry: &str) -> bool {
+    entry == LOCK_FILE || entry == TEMP
+}
+
+impl Mnemonic {
+    /// Generates a 12-word mnemonic from the operating system's randomness and writes it into
+    /// `data_dir`, as [`Mnemonic::write`] does; blocking.
+    ///
+    /// # Errors
+    ///
+    /// As [`Mnemonic::write`].
+    pub fn create(data_dir: &DataDir) -> Result<Self, WriteMnemonicError> {
+        let mnemonic = bip39::Mnemonic::generate_in(Language::English, WordCount::Words12)
+            .map(Self)
+            .map_err(WriteMnemonicError::Generate)?;
+        mnemonic.write(data_dir)?;
+        Ok(mnemonic)
+    }
+
+    /// Reads the mnemonic in `data_dir`, without its lock; blocking.
+    ///
+    /// # Errors
+    ///
+    /// The data dir holds LDK Node's raw seed or no mnemonic, or the file cannot be read or is
+    /// not a valid phrase.
+    pub fn read(data_dir: &DataDir) -> Result<Self, ReadMnemonicError> {
+        let seed = data_dir.file(RAW_SEED);
+        match fs::symlink_metadata(&seed) {
+            Ok(_) => {
+                return Err(ReadMnemonicError::RawSeed {
+                    path: seed.display().to_string(),
+                });
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(ReadMnemonicError::Read {
+                    path: seed.display().to_string(),
+                    source,
+                });
+            }
+        }
+        let path = data_dir.file(FILE).display().to_string();
+        let phrase = fs::read_to_string(&path).map_err(|source| match source.kind() {
+            io::ErrorKind::NotFound => ReadMnemonicError::Missing { path: path.clone() },
+            _ => ReadMnemonicError::Read {
+                path: path.clone(),
+                source,
+            },
+        })?;
+        phrase
+            .parse()
+            .map_err(|source| ReadMnemonicError::Phrase { path, source })
+    }
+
+    /// The words, in order.
+    pub fn words(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.0.words()
+    }
+
+    /// The node's entropy: the mnemonic's BIP39 seed, with no passphrase.
+    pub(crate) fn entropy(&self) -> NodeEntropy {
+        NodeEntropy::from_bip39_mnemonic(self.0.clone(), None)
+    }
+
+    /// Writes the mnemonic into `data_dir`, holding its lock, if the data dir is missing or
+    /// holds only the lock file and a temporary file an earlier write left; blocking.
+    fn write(&self, data_dir: &DataDir) -> Result<(), WriteMnemonicError> {
+        let _lock = lock::locked(data_dir).map_err(WriteMnemonicError::Lock)?;
+        let list = |source| WriteMnemonicError::List {
+            data_dir: data_dir.clone(),
+            source,
+        };
+        let existing = data_dir.file(FILE);
+        match fs::symlink_metadata(&existing) {
+            Ok(_) => {
+                return Err(WriteMnemonicError::Exists {
+                    path: existing.display().to_string(),
+                });
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => return Err(list(source)),
+        }
+        if let Some(entry) = fs::read_dir(data_dir.as_ref())
+            .map_err(list)?
+            .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
+            .find(|entry| entry.as_ref().map_or(true, |entry| !spare(entry)))
+            .transpose()
+            .map_err(list)?
+        {
+            return Err(WriteMnemonicError::NotEmpty {
+                data_dir: data_dir.clone(),
+                entry,
+            });
+        }
+        fs::set_permissions(data_dir.as_ref(), Permissions::from_mode(0o700)).map_err(
+            |source| WriteMnemonicError::SetMode {
+                data_dir: data_dir.clone(),
+                source,
+            },
+        )?;
+        let temp = data_dir.file(TEMP);
+        let path = temp.display().to_string();
+        match fs::remove_file(&temp) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                return Err(WriteMnemonicError::RemoveTemp {
+                    path,
+                    source: error,
+                });
+            }
+            _ => {}
+        }
+        let write = |source| WriteMnemonicError::Write {
+            path: path.clone(),
+            source,
+        };
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o400)
+            .open(&temp)
+            .map_err(write)?;
+        writeln!(file, "{}", self.0).map_err(write)?;
+        file.sync_all().map_err(write)?;
+        fs::rename(&temp, data_dir.file(FILE)).map_err(|source| WriteMnemonicError::Rename {
+            path: path.clone(),
+            source,
+        })?;
+        File::open(data_dir.as_ref())
+            .and_then(|dir| dir.sync_all())
+            .map_err(|source| WriteMnemonicError::SyncDataDir {
+                data_dir: data_dir.clone(),
+                source,
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::MetadataExt;
+
+    use super::*;
+    use crate::temp_data_dir::TempDataDir;
+
+    /// BIP39's first English test vector, entropy 0x00 x 16.
+    const VECTOR: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+
+    fn vector() -> Mnemonic {
+        VECTOR.parse().unwrap()
+    }
+
+    #[test]
+    fn a_phrase_parses_whatever_its_whitespace_and_case() {
+        let phrase = format!("  {}\n", VECTOR.to_uppercase().replace(' ', " \t "));
+        let parsed: Mnemonic = phrase.parse().unwrap();
+        assert_eq!(parsed.words().collect::<Vec<_>>().join(" "), VECTOR);
+    }
+
+    #[test]
+    fn a_24_word_phrase_parses() {
+        let phrase = [["abandon"; 23].as_slice(), &["art"]].concat().join(" ");
+        assert_eq!(phrase.parse::<Mnemonic>().unwrap().words().count(), 24);
+    }
+
+    #[test]
+    fn an_unknown_word_is_named_by_its_position_never_itself() {
+        let phrase = VECTOR.replacen("abandon abandon abandon", "abandon abandon zzyzx", 1);
+        let error = phrase.parse::<Mnemonic>().unwrap_err();
+        assert_eq!(error, PhraseError::UnknownWord { position: 3 });
+        assert!(!format!("{error} {error:?}").contains("zzyzx"));
+    }
+
+    #[test]
+    fn a_phrase_whose_checksum_does_not_match_is_refused() {
+        let phrase = VECTOR.replace("about", "abandon");
+        assert_eq!(
+            phrase.parse::<Mnemonic>().unwrap_err(),
+            PhraseError::Checksum
+        );
+    }
+
+    #[test]
+    fn a_word_count_bip39_does_not_have_is_refused() {
+        let phrase = VECTOR.replacen("abandon ", "", 1);
+        assert_eq!(
+            phrase.parse::<Mnemonic>().unwrap_err(),
+            PhraseError::WordCount { count: 11 }
+        );
+    }
+
+    #[test]
+    fn the_mnemonics_debug_shows_no_word() {
+        let shown = format!("{:?} {:#?}", vector(), vector());
+        assert!(!shown.contains("abandon"), "{shown}");
+        assert!(!shown.contains("about"), "{shown}");
+    }
+
+    #[test]
+    fn a_created_mnemonic_has_12_words_and_is_what_a_read_returns() {
+        let dir = TempDataDir::new("mnemonic-created");
+        let created = Mnemonic::create(&dir.0).unwrap();
+        assert_eq!(created.words().count(), 12);
+        let read = Mnemonic::read(&dir.0).unwrap();
+        assert!(created.words().eq(read.words()));
+    }
+
+    #[test]
+    fn the_mnemonic_file_is_the_users_alone_and_ends_its_line() {
+        let dir = TempDataDir::new("mnemonic-mode");
+        let created = Mnemonic::create(&dir.0).unwrap();
+        let file = dir.0.file(FILE);
+        assert_eq!(fs::metadata(&file).unwrap().mode() & 0o777, 0o400);
+        assert_eq!(fs::metadata(dir.0.as_ref()).unwrap().mode() & 0o777, 0o700);
+        let phrase = created.words().collect::<Vec<_>>().join(" ");
+        assert_eq!(fs::read_to_string(file).unwrap(), format!("{phrase}\n"));
+    }
+
+    #[test]
+    fn a_create_makes_an_existing_data_dir_the_users_alone() {
+        let dir = TempDataDir::new("mnemonic-dir-mode");
+        fs::create_dir(dir.0.as_ref()).unwrap();
+        fs::set_permissions(dir.0.as_ref(), Permissions::from_mode(0o755)).unwrap();
+        Mnemonic::create(&dir.0).unwrap();
+        assert_eq!(fs::metadata(dir.0.as_ref()).unwrap().mode() & 0o777, 0o700);
+    }
+
+    #[test]
+    fn a_create_writes_over_a_temporary_file_an_earlier_one_left() {
+        let dir = TempDataDir::new("mnemonic-stale-temp");
+        fs::create_dir(dir.0.as_ref()).unwrap();
+        let temp = dir.0.file(TEMP);
+        fs::write(&temp, "left\n").unwrap();
+        fs::set_permissions(&temp, Permissions::from_mode(0o400)).unwrap();
+        Mnemonic::create(&dir.0).unwrap();
+        assert!(!temp.exists());
+        assert!(Mnemonic::read(&dir.0).is_ok());
+    }
+
+    #[test]
+    fn a_create_refuses_a_data_dir_holding_anything_else() {
+        let dir = TempDataDir::new("mnemonic-not-empty");
+        fs::create_dir(dir.0.as_ref()).unwrap();
+        fs::write(dir.0.file("wallet.sqlite"), []).unwrap();
+        assert!(matches!(
+            Mnemonic::create(&dir.0),
+            Err(WriteMnemonicError::NotEmpty { entry, .. }) if entry == "wallet.sqlite"
+        ));
+        assert!(!dir.0.file(FILE).exists());
+    }
+
+    #[test]
+    fn a_create_never_replaces_a_mnemonic_whatever_else_the_data_dir_holds() {
+        let dir = TempDataDir::new("mnemonic-replace");
+        let first = Mnemonic::create(&dir.0).unwrap();
+        for file in ["a", "ldk_node.log", "wallet.sqlite", "z"] {
+            fs::write(dir.0.file(file), []).unwrap();
+        }
+        assert!(matches!(
+            Mnemonic::create(&dir.0),
+            Err(WriteMnemonicError::Exists { .. })
+        ));
+        assert!(first.words().eq(Mnemonic::read(&dir.0).unwrap().words()));
+    }
+
+    #[test]
+    fn a_create_on_a_locked_data_dir_is_refused() {
+        let dir = TempDataDir::new("mnemonic-locked");
+        let _held = lock::locked(&dir.0).unwrap();
+        assert!(matches!(
+            Mnemonic::create(&dir.0),
+            Err(WriteMnemonicError::Lock(LockError::InUse { .. }))
+        ));
+    }
+
+    #[test]
+    fn a_read_refuses_a_raw_seed() {
+        let dir = TempDataDir::new("mnemonic-raw-seed");
+        fs::create_dir(dir.0.as_ref()).unwrap();
+        fs::write(dir.0.file(RAW_SEED), [7; 64]).unwrap();
+        assert!(matches!(
+            Mnemonic::read(&dir.0),
+            Err(ReadMnemonicError::RawSeed { .. })
+        ));
+    }
+
+    #[test]
+    fn a_read_of_a_data_dir_with_no_mnemonic_says_it_is_missing() {
+        let dir = TempDataDir::new("mnemonic-missing");
+        fs::create_dir(dir.0.as_ref()).unwrap();
+        assert!(matches!(
+            Mnemonic::read(&dir.0),
+            Err(ReadMnemonicError::Missing { .. })
+        ));
+    }
+
+    #[test]
+    fn a_read_of_an_invalid_file_names_what_is_wrong_never_a_word() {
+        let dir = TempDataDir::new("mnemonic-invalid");
+        fs::create_dir(dir.0.as_ref()).unwrap();
+        fs::write(dir.0.file(FILE), VECTOR.replace("about", "zzyzx")).unwrap();
+        let error = Mnemonic::read(&dir.0).unwrap_err();
+        let shown = format!("{} {error:?}", wallet_core::report::causes(&error));
+        assert!(matches!(
+            error,
+            ReadMnemonicError::Phrase {
+                source: PhraseError::UnknownWord { position: 12 },
+                ..
+            }
+        ));
+        assert!(!shown.contains("zzyzx"), "{shown}");
+        assert!(!shown.contains("abandon"), "{shown}");
+    }
+}

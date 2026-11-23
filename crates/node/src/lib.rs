@@ -4,6 +4,7 @@
 mod balance;
 mod invoices;
 mod lock;
+mod mnemonic;
 mod pay;
 mod receive;
 mod settings;
@@ -23,12 +24,12 @@ pub use ldk_node::NodeError;
 use ldk_node::bitcoin::Network;
 pub use ldk_node::bitcoin::secp256k1::PublicKey;
 use ldk_node::config::{AnchorChannelsConfig, Config};
-use ldk_node::entropy::{EntropyError, NodeEntropy};
 pub use ldk_node::lightning::ln::msgs::SocketAddress;
 pub use ldk_node::lightning_invoice::Bolt11Invoice;
 pub use ldk_node::lightning_types::payment::PaymentHash;
 use ldk_node::{BuildError, Builder, ChannelDetails, Node};
 pub use lock::LockError;
+pub use mnemonic::{Mnemonic, PhraseError, ReadMnemonicError, WriteMnemonicError};
 pub use pay::{Attempt, NotReason, PayError, Payment, Reason, SendState};
 pub use receive::ReceiveError;
 pub use settings::{DataDir, ElectrumUrl, Lsp, Settings, SettingsError};
@@ -53,15 +54,10 @@ pub enum StartError {
     },
     #[error(transparent)]
     Lock(LockError),
+    #[error(transparent)]
+    Mnemonic(ReadMnemonicError),
     #[error("the runtime is {flavor:?}; LDK Node needs a multi-threaded one")]
     Runtime { flavor: RuntimeFlavor },
-    /// LDK Node reports every seed failure as one variant, with no cause.
-    #[error("reading or creating the seed file {path}")]
-    Seed {
-        path: String,
-        #[source]
-        source: EntropyError,
-    },
     #[error("starting the node ({settings}): the runtime shut down")]
     Shutdown {
         settings: Box<Settings>,
@@ -137,21 +133,18 @@ pub(crate) enum Channels {
 }
 
 /// Locks the data dir, then builds the node from `settings` and starts it on `runtime`;
-/// blocking, it reads the seed and the store from disk. Once the seed is read, the lock is held
-/// until the process ends.
+/// blocking, it reads the mnemonic and the store from disk. Once the store is open, the lock is
+/// held until the process ends.
 fn started(settings: &Settings, runtime: Handle) -> Result<(Node, Store), StartError> {
     let lock = lock::locked(&settings.data_dir).map_err(StartError::Lock)?;
+    let entropy = Mnemonic::read(&settings.data_dir)
+        .map_err(StartError::Mnemonic)?
+        .entropy();
     let store = Store::open(&settings.data_dir).map_err(StartError::Store)?;
     let build = |source| StartError::Build {
         settings: Box::new(settings.clone()),
         source,
     };
-    let seed_path = settings.data_dir.file("seed").display().to_string();
-    let entropy =
-        NodeEntropy::from_seed_path(seed_path.clone()).map_err(|source| StartError::Seed {
-            path: seed_path,
-            source,
-        })?;
     // Held until the process ends: from the build on, a store write can outlive the node.
     mem::forget(lock);
     let mut builder = Builder::from_config(config(settings));
@@ -182,18 +175,18 @@ async fn joined<T>(task: JoinHandle<T>) -> Result<T, JoinError> {
 }
 
 impl Wallet {
-    /// Builds the node from `settings`, creating its seed on first start, and starts it on
-    /// `runtime`, which must be multi-threaded with its drivers enabled: LDK Node and the
+    /// Builds the node from `settings` and the mnemonic [`Mnemonic::create`] wrote, and starts
+    /// it on `runtime`, which must be multi-threaded with its drivers enabled: LDK Node and the
     /// wallet's event loop run on it.
     ///
-    /// It first locks the data dir; once it has read the seed, it holds the lock until the
+    /// It first locks the data dir; once it has opened the store, it holds the lock until the
     /// process ends.
     ///
     /// # Errors
     ///
     /// The runtime is not multi-threaded or shuts down, the data dir cannot be created or
-    /// locked or another wallet holds it, the seed cannot be read or created, or LDK Node fails
-    /// to build or start.
+    /// locked or another wallet holds it, the mnemonic is missing or not valid or the data dir
+    /// holds LDK Node's raw seed, or LDK Node fails to build or start.
     pub async fn start(settings: &Settings, runtime: Handle) -> Result<Self, StartError> {
         let flavor = runtime.runtime_flavor();
         if flavor != RuntimeFlavor::MultiThread {
@@ -383,7 +376,7 @@ mod tests {
         assert!(
             matches!(started, Err(StartError::Lock(LockError::InUse { path })) if path == lock_file)
         );
-        assert!(!settings.data_dir.file("seed").exists());
+        assert!(!settings.data_dir.file(store::FILE).exists());
     }
 
     #[test]
@@ -393,10 +386,13 @@ mod tests {
             data_dir: dir.0.clone(),
             ..settings()
         };
-        std::fs::create_dir_all(settings.data_dir.file("seed")).unwrap();
+        std::fs::create_dir_all(settings.data_dir.file(mnemonic::FILE)).unwrap();
         let runtime = tokio::runtime::Builder::new_multi_thread().build().unwrap();
         let started = runtime.block_on(Wallet::start(&settings, runtime.handle().clone()));
-        assert!(matches!(started, Err(StartError::Seed { .. })));
+        assert!(matches!(
+            started,
+            Err(StartError::Mnemonic(ReadMnemonicError::Read { .. }))
+        ));
         assert!(lock::locked(&settings.data_dir).is_ok());
     }
 
@@ -407,8 +403,7 @@ mod tests {
             data_dir: dir.0.clone(),
             ..settings()
         };
-        std::fs::create_dir_all(settings.data_dir.as_ref()).unwrap();
-        std::fs::write(settings.data_dir.file("seed"), [7; 64]).unwrap();
+        Mnemonic::create(&settings.data_dir).unwrap();
         // A file where the store's directory belongs fails the build after the seed is read.
         std::fs::write(settings.data_dir.file("fs_store"), []).unwrap();
         let runtime = tokio::runtime::Builder::new_multi_thread().build().unwrap();
@@ -418,6 +413,122 @@ mod tests {
             lock::locked(&settings.data_dir),
             Err(LockError::InUse { .. })
         ));
+    }
+
+    #[test]
+    fn a_start_with_no_mnemonic_makes_none_and_leaves_the_data_dir_to_create_one_in() {
+        let dir = TempDataDir::new("no-mnemonic");
+        let settings = Settings {
+            data_dir: dir.0.clone(),
+            ..settings()
+        };
+        let runtime = tokio::runtime::Builder::new_multi_thread().build().unwrap();
+        let started = runtime.block_on(Wallet::start(&settings, runtime.handle().clone()));
+        assert!(matches!(
+            started,
+            Err(StartError::Mnemonic(ReadMnemonicError::Missing { .. }))
+        ));
+        assert!(!settings.data_dir.file(mnemonic::FILE).exists());
+        assert!(Mnemonic::create(&settings.data_dir).is_ok());
+    }
+
+    #[test]
+    fn a_start_on_a_data_dir_holding_a_raw_seed_is_refused() {
+        let dir = TempDataDir::new("raw-seed");
+        let settings = Settings {
+            data_dir: dir.0.clone(),
+            ..settings()
+        };
+        std::fs::create_dir_all(settings.data_dir.as_ref()).unwrap();
+        std::fs::write(settings.data_dir.file("seed"), [7; 64]).unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread().build().unwrap();
+        let started = runtime.block_on(Wallet::start(&settings, runtime.handle().clone()));
+        assert!(matches!(
+            started,
+            Err(StartError::Mnemonic(ReadMnemonicError::RawSeed { .. }))
+        ));
+    }
+
+    /// Every file under `dir`, its subdirectories' included.
+    fn files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .flat_map(|path| {
+                if path.is_dir() {
+                    files(&path)
+                } else {
+                    vec![path]
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn no_file_but_the_mnemonic_holds_the_phrase_or_a_key_once_the_node_is_built() {
+        let dir = TempDataDir::new("secret-on-disk");
+        let settings = Settings {
+            data_dir: dir.0.clone(),
+            // Nothing listens there.
+            electrum_url: "tcp://127.0.0.1:1".parse().unwrap(),
+            ..settings()
+        };
+        let created = Mnemonic::create(&settings.data_dir).unwrap();
+        let words: Vec<&str> = created.words().collect();
+        let seed = ldk_node::bip39::Mnemonic::parse(words.join(" "))
+            .unwrap()
+            .to_seed("");
+        let hex = |bytes: &[u8]| -> Vec<u8> {
+            bytes
+                .iter()
+                .flat_map(|byte| format!("{byte:02x}").into_bytes())
+                .collect()
+        };
+        let master = ldk_node::bitcoin::bip32::Xpriv::new_master(Network::Regtest, &seed).unwrap();
+        let keys_seed = master.private_key.secret_bytes();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            // No chain source answers, so the start fails once the build has written its files.
+            let started = Wallet::start(&settings, runtime.handle().clone()).await;
+            assert!(matches!(
+                started,
+                Err(StartError::Start {
+                    source: NodeError::ConnectionFailed,
+                    ..
+                })
+            ));
+        });
+        let secrets: Vec<Vec<u8>> = words
+            .windows(2)
+            .map(|pair| pair.join(" ").into_bytes())
+            .chain([
+                seed.to_vec(),
+                hex(&seed),
+                keys_seed.to_vec(),
+                hex(&keys_seed),
+                master.to_string().into_bytes(),
+            ])
+            .collect();
+        let leaks: Vec<_> = files(std::path::Path::new(settings.data_dir.as_ref()))
+            .into_iter()
+            .filter(|path| path != &settings.data_dir.file(mnemonic::FILE))
+            .filter(|path| {
+                let bytes = std::fs::read(path).unwrap();
+                secrets.iter().any(|secret| {
+                    bytes
+                        .windows(secret.len())
+                        .any(|window| window == secret.as_slice())
+                })
+            })
+            .collect();
+        assert!(
+            settings.data_dir.file("ldk_node.log").exists(),
+            "the node ran"
+        );
+        assert_eq!(leaks, Vec::<std::path::PathBuf>::new());
     }
 
     #[test]

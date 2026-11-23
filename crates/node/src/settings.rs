@@ -16,7 +16,7 @@ pub enum SettingsError {
     ElectrumUrl { url: String },
 }
 
-/// The directory holding the seed and the node's state; never blank.
+/// The directory holding the mnemonic and the node's state; never blank.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DataDir(String);
 

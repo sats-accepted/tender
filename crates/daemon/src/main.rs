@@ -3,6 +3,7 @@
 
 mod api;
 mod config;
+mod mnemonic;
 mod socket;
 
 use std::future::IntoFuture;
@@ -11,20 +12,23 @@ use std::pin::pin;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use clap::Parser;
-use config::{Config, ConfigError, Daemon};
+use config::{Command, ConfigError, Daemon, Walletd};
 use rustix::fs::Mode;
 use socket::{SocketError, SocketPath};
 use tokio::runtime::Handle;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::watch;
 use wallet_core::report::causes;
-use wallet_node::{DataDir, Settings, StartError, StopError, Wallet};
+use wallet_node::{
+    DataDir, ReadMnemonicError, Settings, StartError, StopError, Wallet, WriteMnemonicError,
+};
 
 #[derive(Debug, thiserror::Error)]
 enum DaemonError {
     #[error("configuring the daemon")]
     Config(#[source] ConfigError),
+    #[error("creating a wallet")]
+    Create(#[source] WriteMnemonicError),
     #[error("describing the API")]
     Document(#[source] serde_json::Error),
     #[error("listening for {signal}")]
@@ -33,13 +37,29 @@ enum DaemonError {
         #[source]
         source: io::Error,
     },
+    #[error("standard output is not a terminal; the words are shown only on one")]
+    NotTerminal,
     #[error("quit before the wallet in {data_dir} had started")]
     QuitStarting { data_dir: DataDir },
     #[error("quit before the wallet in {data_dir} had stopped")]
     QuitStopping { data_dir: DataDir },
+    #[error("reading the wallet's words")]
+    Read(#[source] ReadMnemonicError),
     #[error("serving the API on {socket}")]
     Serve {
         socket: SocketPath,
+        #[source]
+        source: io::Error,
+    },
+    #[error("showing the words of the wallet in {data_dir}")]
+    Show {
+        data_dir: DataDir,
+        #[source]
+        source: io::Error,
+    },
+    #[error("showing the words of the wallet just created in {data_dir}")]
+    ShowCreated {
+        data_dir: DataDir,
         #[source]
         source: io::Error,
     },
@@ -224,7 +244,16 @@ async fn run(daemon: Daemon) -> Result<(), DaemonError> {
 fn main() -> ExitCode {
     // The socket, and every file the node creates, are the daemon's user's alone.
     rustix::process::umask(Mode::RWXG | Mode::RWXO);
-    let daemon = match Config::parse().daemon(std::env::var_os("XDG_RUNTIME_DIR").map(Into::into)) {
+    let config = match Walletd::parse() {
+        Walletd::Command(Command::Init(args)) => {
+            return reported(mnemonic::init(&args.data_dir, mnemonic::stdout()));
+        }
+        Walletd::Command(Command::ShowSeed(args)) => {
+            return reported(mnemonic::show_seed(&args.data_dir, mnemonic::stdout()));
+        }
+        Walletd::Run(config) => config,
+    };
+    let daemon = match config.daemon(std::env::var_os("XDG_RUNTIME_DIR").map(Into::into)) {
         Ok(daemon) => daemon,
         Err(error) => {
             eprintln!("walletd: error: {}", causes(&DaemonError::Config(error)));
@@ -244,8 +273,37 @@ fn main() -> ExitCode {
     };
     let result = runtime.block_on(run(daemon));
     if let Err(error) = &result {
-        eprintln!("walletd: error: {}", causes(error));
+        report(error);
     }
     // Without dropping the runtime: what a quit left running ends with the process, as in a kill.
     std::process::exit(i32::from(result.is_err()))
+}
+
+/// Prints `error` and its causes, and the command that answers it, if one does.
+fn report(error: &DaemonError) {
+    eprintln!("walletd: error: {}", causes(error));
+    match error {
+        DaemonError::Create(
+            WriteMnemonicError::Exists { .. } | WriteMnemonicError::SyncDataDir { .. },
+        )
+        | DaemonError::ShowCreated { .. } => {
+            eprintln!("walletd: the wallet exists; `walletd show-seed` shows its words");
+        }
+        DaemonError::Read(ReadMnemonicError::Missing { .. })
+        | DaemonError::Start(StartError::Mnemonic(ReadMnemonicError::Missing { .. })) => {
+            eprintln!("walletd: create a wallet with `walletd init`");
+        }
+        _ => {}
+    }
+}
+
+/// `result` as the process's exit code, its error printed.
+fn reported(result: Result<(), DaemonError>) -> ExitCode {
+    result.map_or_else(
+        |error| {
+            report(&error);
+            ExitCode::FAILURE
+        },
+        |()| ExitCode::SUCCESS,
+    )
 }

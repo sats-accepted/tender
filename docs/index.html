@@ -330,7 +330,7 @@ how it follows a payment is under <a href="#api">the API</a>.</p>
 <dl class="surprises">
 <dt id="s-lock">A stopped wallet keeps its data dir locked.</dt>
 <dd>Until the process ends. LDK Node's store writes can outlive its stop on the blocking pool,
-so the lock file is never closed once the seed is read
+so the lock file is never closed once the mnemonic is read and the records are open
 (<a href="../crates/node/src/lock.rs"><code>lock.rs</code></a>, <code>mem::forget</code> in
 <a href="../crates/node/src/lib.rs"><code>lib.rs</code></a>).</dd>
 <dt id="s-exit">walletd exits without shutting its runtime down.</dt>

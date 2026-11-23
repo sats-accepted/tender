@@ -14,32 +14,62 @@ use wallet_regtest::Project;
 
 const WAIT: Duration = Duration::from_secs(60);
 
-/// The wallet's daemon on one project and the CLI against it, with the daemon's state in a
-/// directory removed on drop.
+/// The wallet's daemon on one project and the CLI against it.
 struct Wallet {
+    // Held for its drop; fields drop in order, so the daemon is killed before its dirs go.
+    _daemon: Running,
+    dirs: Dirs,
+}
+
+/// The daemon's data dir and its socket's dir, removed on drop.
+struct Dirs {
     data_dir: PathBuf,
     socket: PathBuf,
-    daemon: Running,
+}
+
+impl Drop for Dirs {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.data_dir);
+        if let Some(dir) = self.socket.parent() {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
 }
 
 impl Wallet {
-    /// Starts `walletd` on `project` and waits until it serves its socket.
+    /// Creates a wallet with `walletd init`, then starts `walletd` on `project` and waits until
+    /// it serves its socket.
     fn new(project: &Project, lsp_id: &str) -> Result<Self, Box<dyn Error>> {
-        let data_dir: PathBuf = [env!("CARGO_TARGET_TMPDIR"), project.name()]
-            .iter()
-            .collect();
-        // A checkout's target dir can be too deep for a socket's 107 bytes; the temp dir is not.
-        let socket = std::env::temp_dir()
-            .join(project.name())
-            .join("walletd.sock");
+        let dirs = Dirs {
+            data_dir: [env!("CARGO_TARGET_TMPDIR"), project.name()]
+                .iter()
+                .collect(),
+            // A checkout's target dir can be too deep for a socket's 107 bytes; the temp dir is
+            // not.
+            socket: std::env::temp_dir()
+                .join(project.name())
+                .join("walletd.sock"),
+        };
         // Beside the data dir, which the test removes, so the log outlives the run.
-        let log = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        let log_path = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
             .join(format!("{}.walletd.log", project.name()));
+        let log = fs::File::create(&log_path)?;
         // `just e2e` builds it beside the CLI.
         let walletd = PathBuf::from(env!("CARGO_BIN_EXE_wallet")).with_file_name("walletd");
+        // Its stdout is not a terminal, so it prints no word.
+        let init = Command::new(&walletd)
+            .arg("init")
+            .env("WALLET_DATA_DIR", &dirs.data_dir)
+            .stdout(Stdio::null())
+            .stderr(log.try_clone()?)
+            .status()?;
+        if !init.success() {
+            let stderr = String::from_utf8_lossy(&fs::read(&log_path)?).into_owned();
+            return Err(format!("walletd init exited {init}: {stderr}").into());
+        }
         let mut daemon = Running(
             Command::new(walletd)
-                .env("WALLET_DATA_DIR", &data_dir)
+                .env("WALLET_DATA_DIR", &dirs.data_dir)
                 .env(
                     "WALLET_ELECTRUM_URL",
                     format!("tcp://{}", project.port("electrum", 50001)?),
@@ -47,14 +77,14 @@ impl Wallet {
                 .env("WALLET_LSP_ADDRESS", project.port("lsp", 9735)?.to_string())
                 .env("WALLET_LSP_NODE_ID", lsp_id)
                 .env("WALLET_MAX_LIQUIDITY_FEE_MSAT", "2000000")
-                .env("WALLET_SOCKET", &socket)
-                .stderr(fs::File::create(&log)?)
+                .env("WALLET_SOCKET", &dirs.socket)
+                .stderr(log)
                 .spawn()?,
         );
         let deadline = Instant::now() + WAIT;
-        while !socket.exists() {
+        while !dirs.socket.exists() {
             if let Some(status) = daemon.0.try_wait()? {
-                let stderr = fs::read_to_string(&log)?;
+                let stderr = String::from_utf8_lossy(&fs::read(&log_path)?).into_owned();
                 return Err(format!("walletd exited {status}: {stderr}").into());
             }
             if Instant::now() > deadline {
@@ -63,15 +93,14 @@ impl Wallet {
             thread::sleep(Duration::from_millis(100));
         }
         Ok(Self {
-            data_dir,
-            socket,
-            daemon,
+            _daemon: daemon,
+            dirs,
         })
     }
 
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_wallet"));
-        command.env("WALLET_SOCKET", &self.socket).args(args);
+        command.env("WALLET_SOCKET", &self.dirs.socket).args(args);
         command
     }
 
@@ -88,17 +117,6 @@ impl Wallet {
             return Err(format!("wallet {} exited {status}: {stderr}", args.join(" ")).into());
         }
         Ok(String::from_utf8_lossy(&stdout).trim().to_string())
-    }
-}
-
-impl Drop for Wallet {
-    /// Kills the daemon before it removes the dirs the daemon writes to.
-    fn drop(&mut self) {
-        self.daemon.stop();
-        let _ = fs::remove_dir_all(&self.data_dir);
-        if let Some(dir) = self.socket.parent() {
-            let _ = fs::remove_dir_all(dir);
-        }
     }
 }
 

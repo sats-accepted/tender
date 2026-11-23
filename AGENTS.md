@@ -105,6 +105,13 @@ checkout a network of its own to drive by hand with `just wallet`.
   calls and back, and decides nothing. A decision another surface would
   also need lives in the library, in the core if it can be pure. The test:
   would the mobile app, which embeds the library, have to write it again?
+- **Wire types stay at the boundary.** A type shaped for the wire (an HTTP
+  body, an FFI record, anything a serializer fills) lives only where the
+  bytes cross. On receipt it is converted into domain types that cannot
+  hold an invalid value, and one that cannot convert is a named error
+  there; outgoing data is converted from domain types at the last step.
+  Logic, rendering and the library never see a wire type, even when a
+  crate shares the wire types between both ends.
 - **Build to a caller.** A type, function, dependency or recipe lands only when
   the current milestone's path calls it, in the same commit or the next. Tests
   are not callers. The node library's public API is a caller of what every

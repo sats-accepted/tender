@@ -66,6 +66,8 @@ impl Walletd {
 pub enum Command {
     /// Create a wallet in the data dir and show its words
     Init(DataDirArgs),
+    /// Restore a wallet into the data dir from its words, read from standard input
+    Restore(DataDirArgs),
     /// Show the words of the wallet in the data dir, on a terminal only
     ShowSeed(DataDirArgs),
 }
@@ -257,6 +259,14 @@ mod tests {
         assert_eq!(
             command(&["init", "--data-dir=/wallet"]),
             Command::Init(data_dir("/wallet"))
+        );
+    }
+
+    #[test]
+    fn restore_takes_the_data_dir_alone() {
+        assert_eq!(
+            command(&["restore", "--data-dir=/wallet"]),
+            Command::Restore(data_dir("/wallet"))
         );
     }
 

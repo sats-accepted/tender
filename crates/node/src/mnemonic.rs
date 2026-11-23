@@ -143,7 +143,7 @@ fn spare(entry: &str) -> bool {
 
 impl Mnemonic {
     /// Generates a 12-word mnemonic from the operating system's randomness and writes it into
-    /// `data_dir`, as [`Mnemonic::write`] does; blocking.
+    /// `data_dir` with [`Mnemonic::write`]; blocking.
     ///
     /// # Errors
     ///
@@ -202,8 +202,14 @@ impl Mnemonic {
     }
 
     /// Writes the mnemonic into `data_dir`, holding its lock, if the data dir is missing or
-    /// holds only the lock file and a temporary file an earlier write left; blocking.
-    fn write(&self, data_dir: &DataDir) -> Result<(), WriteMnemonicError> {
+    /// holds only the lock file and a temporary file an earlier write left; blocking. A restore
+    /// is this write of a parsed phrase.
+    ///
+    /// # Errors
+    ///
+    /// The data dir cannot be locked or listed, already holds a mnemonic or anything else, or
+    /// the file cannot be written, renamed or synced.
+    pub fn write(&self, data_dir: &DataDir) -> Result<(), WriteMnemonicError> {
         let _lock = lock::locked(data_dir).map_err(WriteMnemonicError::Lock)?;
         let list = |source| WriteMnemonicError::List {
             data_dir: data_dir.clone(),
@@ -395,6 +401,26 @@ mod tests {
         }
         assert!(matches!(
             Mnemonic::create(&dir.0),
+            Err(WriteMnemonicError::Exists { .. })
+        ));
+        assert!(first.words().eq(Mnemonic::read(&dir.0).unwrap().words()));
+    }
+
+    #[test]
+    fn a_restore_writes_the_phrase_it_is_given_at_its_length() {
+        let dir = TempDataDir::new("mnemonic-restore");
+        let phrase = [["abandon"; 23].as_slice(), &["art"]].concat().join(" ");
+        phrase.parse::<Mnemonic>().unwrap().write(&dir.0).unwrap();
+        let read = Mnemonic::read(&dir.0).unwrap();
+        assert_eq!(read.words().collect::<Vec<_>>().join(" "), phrase);
+    }
+
+    #[test]
+    fn a_restore_never_replaces_a_mnemonic() {
+        let dir = TempDataDir::new("mnemonic-restore-replace");
+        let first = Mnemonic::create(&dir.0).unwrap();
+        assert!(matches!(
+            vector().write(&dir.0),
             Err(WriteMnemonicError::Exists { .. })
         ));
         assert!(first.words().eq(Mnemonic::read(&dir.0).unwrap().words()));

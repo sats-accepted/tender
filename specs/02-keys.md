@@ -87,9 +87,11 @@ channel open, for what that API gives from the seed alone.
 ### Creating a wallet: init and restore
 
 - `walletd init` generates a 12-word mnemonic from the operating system's
-  randomness; `walletd restore` reads a phrase from standard input, with
-  echo off when standard input is a terminal. Each takes the data dir as
-  the daemon does and does not start the node.
+  randomness; `walletd restore` reads a phrase from standard input: one
+  line with echo off when standard input is a terminal, discarding what
+  is pending there as echo goes off and comes back on, and up to 1 KiB
+  otherwise. Each takes the data dir as the daemon does and does not start
+  the node.
 - Each refuses, naming the data dir, unless the data dir is missing or
   holds nothing but the wallet's lock file and `mnemonic.tmp`, and holds
   the lock while it writes. A data dir with a node store and no `mnemonic`
@@ -212,6 +214,7 @@ library; its spec says how.
 | Init or restore into a data dir that holds anything else | Refused, naming the data dir | Unaffected; nothing written |
 | Init with standard output that is not a terminal | The mnemonic is written and no word printed; the output names show-seed | Unaffected; the phrase is still unseen |
 | A restore with a phrase that is not valid | Refused, naming what is wrong as a start does; nothing written | Unaffected |
+| A hangup, interrupt, quit or terminate signal while restore reads the phrase | The terminal's echo comes back on, the rest of the line is discarded and nothing is written | Unaffected |
 | A restore while the original wallet still runs | The LSP force-closes the channel when the restored node connects; the original sees its channel close | The wallet's: both hold the same keys, and the original's node sweeps what its channel state claims to its on-chain wallet, which the restored one also sees |
 | Show-seed with standard output that is not a terminal | Refused before the file is read | Unaffected |
 | Another user on the machine | Cannot read `mnemonic` or the data dir | Unaffected |

@@ -18,9 +18,11 @@ use socket::{SocketError, SocketPath};
 use tokio::runtime::Handle;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::watch;
+use tokio::task::JoinError;
 use wallet_core::report::causes;
 use wallet_node::{
-    DataDir, ReadMnemonicError, Settings, StartError, StopError, Wallet, WriteMnemonicError,
+    DataDir, PhraseError, ReadMnemonicError, Settings, StartError, StopError, Wallet,
+    WriteMnemonicError,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -31,6 +33,10 @@ enum DaemonError {
     Create(#[source] WriteMnemonicError),
     #[error("describing the API")]
     Document(#[source] serde_json::Error),
+    #[error("turning off standard input's echo")]
+    Echo(#[source] io::Error),
+    #[error("interrupted before the phrase was read; nothing was written")]
+    Interrupted,
     #[error("listening for {signal}")]
     Listen {
         signal: &'static str,
@@ -39,12 +45,22 @@ enum DaemonError {
     },
     #[error("standard output is not a terminal; the words are shown only on one")]
     NotTerminal,
+    #[error("the phrase given is not a mnemonic")]
+    Phrase(#[source] PhraseError),
     #[error("quit before the wallet in {data_dir} had started")]
     QuitStarting { data_dir: DataDir },
     #[error("quit before the wallet in {data_dir} had stopped")]
     QuitStopping { data_dir: DataDir },
     #[error("reading the wallet's words")]
     Read(#[source] ReadMnemonicError),
+    #[error("reading the phrase from standard input: the reader did not finish")]
+    Reader(#[source] JoinError),
+    #[error("reading the phrase from standard input")]
+    ReadPhrase(#[source] io::Error),
+    #[error("restoring a wallet")]
+    Restore(#[source] WriteMnemonicError),
+    #[error("starting a runtime to read the phrase")]
+    Runtime(#[source] io::Error),
     #[error("serving the API on {socket}")]
     Serve {
         socket: SocketPath,
@@ -248,6 +264,11 @@ fn main() -> ExitCode {
         Walletd::Command(Command::Init(args)) => {
             return reported(mnemonic::init(&args.data_dir, mnemonic::stdout()));
         }
+        Walletd::Command(Command::Restore(args)) => {
+            return reported(
+                mnemonic::phrase().and_then(|phrase| mnemonic::restore(&args.data_dir, &phrase)),
+            );
+        }
         Walletd::Command(Command::ShowSeed(args)) => {
             return reported(mnemonic::show_seed(&args.data_dir, mnemonic::stdout()));
         }
@@ -291,7 +312,14 @@ fn report(error: &DaemonError) {
         }
         DaemonError::Read(ReadMnemonicError::Missing { .. })
         | DaemonError::Start(StartError::Mnemonic(ReadMnemonicError::Missing { .. })) => {
-            eprintln!("walletd: create a wallet with `walletd init`");
+            eprintln!(
+                "walletd: create a wallet with `walletd init`, or restore one with `walletd restore`"
+            );
+        }
+        DaemonError::Restore(WriteMnemonicError::Exists { .. }) => {
+            eprintln!(
+                "walletd: restore into an empty data dir; `walletd show-seed` shows the wallet already there"
+            );
         }
         _ => {}
     }

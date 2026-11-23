@@ -1,12 +1,107 @@
-//! Spec 02, Creating a wallet and Show-seed: the daemon binary's commands on the mnemonic, at
-//! the terminal.
+//! Spec 02, Creating a wallet: init and restore, and Show-seed: the daemon binary's commands on
+//! the mnemonic, at the terminal.
 
 use std::fmt::Write as _;
-use std::io::{self, IsTerminal, StdoutLock, Write};
+use std::io::{self, IsTerminal, Read, StdoutLock, Write};
 
+use futures_util::future::select_all;
+use rustix::termios::{self, LocalModes, OptionalActions, Termios};
+use tokio::signal::unix::{SignalKind, signal};
 use wallet_node::{DataDir, Mnemonic};
 
 use crate::DaemonError;
+
+/// The most of a piped standard input read as a phrase; 24 words take under 300 bytes.
+const MAX_PHRASE: u64 = 1024;
+
+/// The signals whose default action would end the process during the read, echo off.
+const ENDING: [(&str, SignalKind); 4] = [
+    ("SIGHUP", SignalKind::hangup()),
+    ("SIGINT", SignalKind::interrupt()),
+    ("SIGQUIT", SignalKind::quit()),
+    ("SIGTERM", SignalKind::terminate()),
+];
+
+/// Standard input's terminal, its echo off until dropped. Both changes discard pending input, as
+/// getpass does, so neither typeahead nor the rest of a paste is left for the shell.
+struct Unechoed(Termios);
+
+impl Unechoed {
+    fn new() -> io::Result<Self> {
+        let stdin = io::stdin();
+        let echoed = termios::tcgetattr(&stdin)?;
+        let mut unechoed = echoed.clone();
+        unechoed.local_modes.remove(LocalModes::ECHO);
+        termios::tcsetattr(&stdin, OptionalActions::Flush, &unechoed)?;
+        Ok(Self(echoed))
+    }
+}
+
+impl Drop for Unechoed {
+    fn drop(&mut self) {
+        // Nothing is left to try if it fails.
+        let _ = termios::tcsetattr(io::stdin(), OptionalActions::Flush, &self.0);
+    }
+}
+
+/// A line from the terminal on standard input, unechoed; a signal that would end the process
+/// ends the read instead, with the echo back on.
+fn unechoed_line() -> Result<String, DaemonError> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(DaemonError::Runtime)?;
+    let context = runtime.enter();
+    // Listened for before the echo goes off, so none leaves it off.
+    let mut ending = ENDING
+        .into_iter()
+        .map(|(name, kind)| {
+            signal(kind).map_err(|source| DaemonError::Listen {
+                signal: name,
+                source,
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    eprint!("walletd: the mnemonic's words, in order, then Enter: ");
+    let unechoed = Unechoed::new().map_err(DaemonError::Echo)?;
+    let reading = tokio::task::spawn_blocking(|| {
+        let mut line = String::new();
+        io::stdin().read_line(&mut line).map(|_| line)
+    });
+    let read = runtime.block_on(async {
+        let signalled = select_all(ending.iter_mut().map(|signal| Box::pin(signal.recv())));
+        tokio::select! {
+            read = reading => read.map_err(DaemonError::Reader)?.map_err(DaemonError::ReadPhrase),
+            _ = signalled => Err(DaemonError::Interrupted),
+        }
+    });
+    drop(unechoed);
+    eprintln!();
+    // The reader may still block on standard input; the process's end stops it.
+    drop(context);
+    runtime.shutdown_background();
+    read
+}
+
+/// The phrase on standard input: a line, unechoed, from a terminal, or up to [`MAX_PHRASE`]
+/// bytes of it otherwise.
+pub fn phrase() -> Result<String, DaemonError> {
+    if io::stdin().is_terminal() {
+        unechoed_line()
+    } else {
+        io::read_to_string(io::stdin().take(MAX_PHRASE)).map_err(DaemonError::ReadPhrase)
+    }
+}
+
+/// Restores the wallet `phrase` names into `data_dir`.
+pub fn restore(data_dir: &DataDir, phrase: &str) -> Result<(), DaemonError> {
+    let mnemonic: Mnemonic = phrase.parse().map_err(DaemonError::Phrase)?;
+    mnemonic.write(data_dir).map_err(DaemonError::Restore)?;
+    eprintln!(
+        "walletd: restored the wallet in {data_dir}; its next start scans the chain for its funds"
+    );
+    Ok(())
+}
 
 /// Where the words may be written: standard output, only if it is a terminal.
 pub enum Out<W> {
@@ -75,7 +170,7 @@ pub fn show_seed(data_dir: &DataDir, out: Out<impl Write>) -> Result<(), DaemonE
 
 #[cfg(test)]
 mod tests {
-    use wallet_node::ReadMnemonicError;
+    use wallet_node::{PhraseError, ReadMnemonicError, WriteMnemonicError};
 
     use super::*;
 
@@ -137,6 +232,37 @@ mod tests {
         assert!(matches!(
             show_seed(&dir.0, Out::<Vec<u8>>::NotTerminal),
             Err(DaemonError::NotTerminal)
+        ));
+    }
+
+    /// BIP39's first English test vector.
+    const VECTOR: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+
+    #[test]
+    fn a_restore_writes_the_phrase_it_is_given() {
+        let dir = Dir::new("restore");
+        restore(&dir.0, &format!("{VECTOR}\n")).unwrap();
+        let read = Mnemonic::read(&dir.0).unwrap();
+        assert_eq!(read.words().collect::<Vec<_>>().join(" "), VECTOR);
+    }
+
+    #[test]
+    fn a_restore_of_a_phrase_that_is_not_valid_writes_nothing() {
+        let dir = Dir::new("restore-invalid");
+        assert!(matches!(
+            restore(&dir.0, &VECTOR.replace("about", "abandon")),
+            Err(DaemonError::Phrase(PhraseError::Checksum))
+        ));
+        assert!(!std::path::Path::new(dir.0.as_ref()).exists());
+    }
+
+    #[test]
+    fn a_restore_into_a_wallet_is_refused() {
+        let dir = Dir::new("restore-exists");
+        Mnemonic::create(&dir.0).unwrap();
+        assert!(matches!(
+            restore(&dir.0, VECTOR),
+            Err(DaemonError::Restore(WriteMnemonicError::Exists { .. }))
         ));
     }
 

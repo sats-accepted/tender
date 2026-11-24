@@ -843,9 +843,9 @@ namespace, only Docker (<a href="../crates/regtest/src/slot.rs"><code>slot.rs</c
 <div class="block today">
 <p>The harness checks the channel's type, because LDK Node also accepts channel types that
 carry a commitment feerate and nothing else would catch one
-(<code class="commit">004efc4</code>). No force-close has run on it, so the package relay of a
-feerate-0 commitment and its child through the LSP's node is unshown
-(<a href="../specs/00-overview.md#open-questions">spec 00, Open Questions</a>).</p>
+(<code class="commit">004efc4</code>). No force-close runs in it; one run by hand relayed a
+feerate-0 commitment and its child through Bitcoin Core as a package
+(<a href="../specs/00-overview.md#evidence">spec 00, Evidence</a>).</p>
 </div>
 <p class="refs">Recipes: <a href="../justfile"><code>justfile</code></a>; rules for agents
 running them: <a href="../AGENTS.md">AGENTS.md</a>.</p>
@@ -971,6 +971,17 @@ or a Cashu mint, and larger ones in an LDK Node channel. This wallet's only coun
 LSP, trusted only until a splice confirms, and orange-sdk is pre-release and wired to hosted
 Spark operators on every network. <strong>Costs:</strong> payments smaller than an open or a
 splice can pay for cannot buy capacity (<a href="#open">What's open</a>).</p>
+
+<h3 id="d-chain-source">Bitcoin Core with Fulcrum as the chain source</h3>
+<p><strong>Chosen:</strong> Bitcoin Core, which the LSP's node uses over RPC and which relays a
+zero-fee commitment's package, with Fulcrum in front of it serving the wallets Electrum
+protocol 1.6, which LDK Node requires. <strong>Costs:</strong> two programs for the operator to run,
+43 GB together on signet against rbitcoin's 25 GB. <strong>Rejected, for now:</strong> rbitcoin, one Rust node serving
+Electrum itself, whose release refuses zero-fee commitments and whose consensus code is its own
+and pre-1.0; Esplora, which LDK expects to drop.</p>
+<p class="refs"><a href="../specs/00-overview.md#motivation">spec 00, Motivation</a>,
+<a href="../specs/00-overview.md#boundaries">Boundaries</a>,
+<a href="../specs/00-overview.md#evidence">Evidence</a></p>
 
 <h3 id="d-daemon">A daemon and an API</h3>
 <p><strong>Chosen:</strong> one long-running daemon per data dir, HTTP and JSON on a Unix socket,
@@ -1109,9 +1120,6 @@ notification delivery service, wait for measurements on target phones and the mo
 change it, so after the first open of value V no payment above about V crosses the channel,
 however much is spliced in. Settled by an LDK patch in which the cap follows each splice
 (<a href="../specs/00-overview.md#open-questions">spec 00</a>).</li>
-<li><strong>The chain source.</strong> An Electrum server in front of Bitcoin Core, one that
-speaks protocol 1.6 as LDK Node now requires, Fulcrum on the harness; or rbitcoin, a pre-1.0
-node that serves Electrum itself; and whether the LSP's node may rely on it (<a href="../specs/00-overview.md#open-questions">spec 00</a>).</li>
 </ul>
 </section>
 

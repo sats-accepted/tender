@@ -60,6 +60,18 @@ Every new channel splits the balance, costs an on-chain open, and leaves
 payments larger than any one channel to multi-part routing. The user would
 see channels.
 
+**Rejected, for now: rbitcoin as the chain source.** A full node that serves
+Electrum itself, it would replace both Bitcoin Core and Fulcrum. Its release
+refuses a zero-fee commitment on every path. Its fixes are unreleased, and
+the LSP's node gets past LDK Node's version check only by rbitcoin reporting
+itself as a Core version it is not. Its consensus code is its own and
+pre-1.0, and serving only the wallets through it would add a second full
+node beside the LSP's Core (Evidence). Inference: a wallet syncing through
+the release would not see the LSP's force-close until it confirmed, and a
+second consensus implementation would sit between the wallets and the LSP.
+Reopened by a release that carries its #1407, #1160 and #1159, and for the
+LSP's node by its 1.0.
+
 ## Behavior
 
 ### One channel
@@ -238,8 +250,10 @@ main past ldk-node#1037 (`a99d50c`), which reserves the coins behind an
 open or a splice, and the LSP's LDK Server carries a commit that builds it
 against that revision until upstream LDK Server moves to it (Evidence).
 
-The LSP's operator runs the chain source the wallets sync from, and the
-LSP's node uses it too. Package broadcast of a zero-fee commitment and its
+The LSP's operator runs the chain source: Bitcoin Core v29 or later, which
+the LSP's node uses over RPC, with Fulcrum 2.x in front of it serving the
+wallets over Electrum protocol 1.6. Not Esplora, which LDK expects to drop
+(Evidence). Package broadcast of a zero-fee commitment and its
 child goes through the LSP's node. The chain source sees every script the
 wallets watch; it is trusted for privacy as the LSP is for liquidity. The
 wallet also depends on an RGS server. A mobile surface adds a notification
@@ -296,7 +310,7 @@ Read on 2026-11-15, except the entries on coin reservation, Phoenix's
 channel types, the zero-fee commitment proposal for mobile wallets, LDK's
 anchor types, its feerate checks, LDK Node's zero-fee commitment option,
 lightning/blips#65, LDK 0.3's splice depths, ldk-node#1231, bLIP-55,
-ldk-node#993, bdk_wallet#259, ldk-node#1037, Optech #392, rbitcoin, LDK
+ldk-node#993, bdk_wallet#259, ldk-node#1037, Optech #392, LDK
 Node's LSPS2 client, bLIP-52's fee formula, LDK Server's pin, LDK 0.3-rc3's
 splice depth, LDK Node's chain source checks and electrs, read on
 2026-11-16, and the entries on LDK Node's inbound channel type, its
@@ -804,17 +818,44 @@ read on 2026-11-22 or later say so.
   splicing feature flag from the provisional bit 155 to the production bit
   63. LDK v0.2 used bit 155, which Eclair also uses for a custom,
   Phoenix-specific splice". Optech Newsletter #392, 2026-02-13.
-- rbitcoin README, read 2026-11-16: a "Bitcoin full node in Rust aimed at
-  production server-side use" with "in-process Electrum + optional Esplora
-  REST" and "a pure-Rust consensus/script path"; version 0.9.99, published
-  release 0.9.0, "1.0 is where further hardening, a support window, and
-  signed release binaries are planned"; "first-party code is AI-written";
-  not "Production multi-tenant Electrum or 'drop-in Core'"; MIT OR
-  Apache-2.0. tnull (ldk-server#310, 2026-10-29) "started a branch to add
-  rbitcoin as a chain source to LDK Node". TheBlueMatt
-  (rust-esplora-client#238, 2026-10-26) on dropping "support for oldschool
-  esplora after we get a spec that makes sense, especially if we can get
-  rbitcoin to do whatever the New Thing is".
+- rbitcoin, read 2026-11-23. Release v0.9.2 (`85b591a`, 2026-11-12) is on
+  patch line v0.9.x, cut from 0.9.0; master is 0.9.99. MIT OR Apache-2.0.
+  The tag is unsigned, the release carries unsigned SHA256SUMS and no
+  attestations, and signed binaries are planned for 1.0 (SECURITY.md).
+  Building its flake at `85b591a` reproduced `SHA256SUMS.linux-musl` byte
+  for byte. The default mainnet milestone skips scripts at or below Core
+  32.1's assumevalid block when two header lookups match, with no parent
+  walk or burial; `--milestone 0` checks every script, and signet checks
+  every script by default (`docs/operator/mainnet.md`). Its README (read
+  2026-11-16) describes "a pure-Rust consensus/script path" and says
+  "first-party code is AI-written".
+- rbitcoin v0.9.2 refuses a zero-fee commitment package on every path. RPC
+  submit allows nVersion 1 and 2 only (`rpc_tx_version_nonstandard`,
+  `crates/rbitcoin-rpc/src/methods/mempool.rs:892`). Its mempool rejects
+  the 0-sat P2A anchor as `dust` from P2P and from Electrum
+  `broadcast_package`. `getnetworkinfo.version` is a fixed 190000, below
+  LDK Node's v29 gate (`src/chain/bitcoind.rs:173-177` at `179b4b2`). On
+  the harness (2026-11-23), LDK Server `179b4b2` refused to start on its
+  RPC, and the LSP's force-close package was rejected over P2P, Electrum
+  and RPC alike. Master `c616c42` (2026-11-22) carries TRUC and ephemeral
+  spends (#1407), v3 RPC submit (#1160) and `--rpc-client-version` (#1159).
+  With `--rpc-client-version 310000` the harness e2e passed with LDK
+  Server on its RPC, and a force-close relayed to Bitcoin Core 31.1 as a
+  1p1c package and confirmed.
+- On the harness (2026-11-23), the wallet's e2e passes unchanged against
+  rbitcoin v0.9.2's Electrum, which announces protocol 1.4 to 1.6
+  (`server.version` returns "1.6").
+- On the harness (2026-11-23), LDK Server `179b4b2` force-closed a zero-fee
+  commitment channel through Bitcoin Core 31.1's `submitpackage`. The
+  commitment (v3, fee 0, a 0-sat P2A anchor) and its child (v3, 349 sat)
+  entered the mempool as one chunk and confirmed in the same block.
+- Global signet at height 332,156, synced side by side on one host
+  sharing CPU and disk, so the times are contended (2026-11-23): rbitcoin
+  0.9.2 with `--sh-index` used 25 GB and about 70 min, with 311 MiB
+  resident at the tip and 2.2 GiB at the highest sample. Bitcoin Core 31.1
+  with `-txindex` used 30 GB, 2.1 GiB at the tip, and 95 min with one
+  restart. Fulcrum 2.1.4 used 13 GB and 3.5 GiB at the tip, likely mostly
+  cache (inference), and finished 2 s after Core.
 - orange-sdk `main` at `4acb3bc` (2026-11-05): not on crates.io; last tag
   `v0.1.0-alpha.1` (2025-09-15); builds its Spark wallet with
   `spark_config: None`, i.e. the default hosted operators on every network.
@@ -872,11 +913,6 @@ read on 2026-11-22 or later say so.
   (Delving Bitcoin 1453). Both ends are ours, so it can ship before it is a
   bLIP. Settled by a spec for force-closes, and by whether LDK can carry the
   extra signatures.
-- **Relay of zero-fee commitments.** A feerate-0 TRUC commitment and its
-  pay-to-anchor child must relay as a package through the LSP's node, which
-  broadcasts it. LDK Node requires Bitcoin Core v29 for it (Evidence).
-  Settled by a force-close on the harness that confirms through the LSP's
-  node.
 - **Refusing a channel that is not zero-fee.** LDK Node accepts the LSP's
   channel whatever its type (Evidence), so a channel with a commitment
   feerate would bring back the disagreement this spec rejects. Settled by an
@@ -895,15 +931,6 @@ read on 2026-11-22 or later say so.
   seed. Which backup the wallet keeps (LDK peer storage with the LSP, a
   static channel backup, or a copy of the state elsewhere), and what a user
   with only the seed recovers, needs its own spec.
-- **Chain source.** Which implementation and protocol. Candidates: Bitcoin
-  Core with an Electrum server speaking protocol 1.6 in front of it
-  (Fulcrum 2.x today, as the harness runs; Evidence), or rbitcoin, which
-  serves Electrum 1.6 and Esplora REST itself. Not Esplora as the wallet's
-  protocol, which LDK expects to drop (Evidence). rbitcoin is pre-1.0 with its own
-  consensus code, so whether the LSP's node may rely on it, or only the
-  wallets' sync, is part of the question. Settled by running both on regtest
-  in the harness, and by checking that the LSP's node relays a feerate-0
-  TRUC package.
 - **Micropayments.** The LSP sets `min_payment_size_msat` at what an open or
   a splice can pay for, and a receive that needs inbound cannot buy it below
   that (bLIP-52 §2). A trust-minimized backend for small amounts, Spark or Ark, could

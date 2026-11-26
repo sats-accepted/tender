@@ -54,8 +54,8 @@ exceptions = [
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-# Spec 00, Constraints: LDK Node from our fork, carrying our patches, and its LDK upstream.
+# Spec 00, Constraints: LDK Node and LDK from our forks, carrying our patches.
 allow-git = [
   "https://github.com/amackillop/ldk-node",
-  "https://github.com/lightningdevkit/rust-lightning",
+  "https://github.com/amackillop/rust-lightning",
 ]

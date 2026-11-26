@@ -57,17 +57,17 @@
     "ldk-server": {
       "flake": false,
       "locked": {
-        "lastModified": 1795417310,
-        "narHash": "sha256-9iDNJaQf6F1GUIOywk3JIo5IUuR1vTTGWlfFMqM6RQk=",
+        "lastModified": 1795678454,
+        "narHash": "sha256-wHjSQdtOdoQ5tUGKbCtnezVz4aHg1I+uZ61jBfHHO98=",
         "owner": "amackillop",
         "repo": "ldk-server",
-        "rev": "da5496aa9038505364b757a55809e7910c42807c",
+        "rev": "421525dadf3a8533df114ed322a4db7213fe0684",
         "type": "github"
       },
       "original": {
         "owner": "amackillop",
         "repo": "ldk-server",
-        "rev": "da5496aa9038505364b757a55809e7910c42807c",
+        "rev": "421525dadf3a8533df114ed322a4db7213fe0684",
         "type": "github"
       }
     },

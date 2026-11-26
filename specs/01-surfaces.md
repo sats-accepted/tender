@@ -345,7 +345,8 @@ Read on 2026-11-17, except unix(7) on socket permissions, read on
 shutdown, std's file lock, flock(2) and fcntl_locking(2), the XDG Base
 Directory Specification, unix(7) on a socket path's size, the HTTP crates,
 RFCs 9110, 9457 and 7493, LDK's claim window, LDK Node's LSPS2 errors and
-its BOLT11 send, read on 2026-11-19.
+its BOLT11 send, read on 2026-11-19, and the lines cited at LDK Node
+`5138502`, read on 2026-11-26.
 
 - A channel manager read back behind its channel monitors force-closes
   those channels: "If the deserialized version is out-of-date compared to
@@ -370,10 +371,11 @@ its BOLT11 send, read on 2026-11-19.
   channel monitor writes are spawned through `RuntimeSpawner`
   (`MonitorUpdatingPersisterAsync`, `lightning/src/util/persist.rs:1267-1329`
   at `d7a9806`), as cancellable tasks (`src/runtime.rs:117-142`, `397-411`
-  at `ef03aee`), and `stop` cancels those (`src/lib.rs:1006`). A write task
-  polled before the stop has already handed the write, with a clone of the
-  filesystem store's inner state, to `spawn_blocking`, which a cancelled
-  task does not stop (`lightning-persister/src/fs_store/common.rs:663-689`
+  at `ef03aee`), and `stop` cancels those (`src/lib.rs:1020` at `5138502`).
+  A write task polled before the stop has already handed the write, with
+  a clone of the filesystem store's inner state, to `spawn_blocking`,
+  which a cancelled task does not stop
+  (`lightning-persister/src/fs_store/common.rs:663-689`
   at `d7a9806`).
 - tokio 1.54.1, `Runtime`, "# Shutdown": "Blocking functions spawned through
   [`Runtime::spawn_blocking`] keep running until they return. The thread
@@ -418,8 +420,8 @@ its BOLT11 send, read on 2026-11-19.
   `483-505`), each with a 5 s timeout (`src/liquidity/mod.rs:52`). It
   takes only a quote valid for the invoice's expiry plus 10 minutes and the
   5 s timeout (`min_lease_validity_secs`, `opening_fee_params_valid_for`,
-  `mod.rs:133-155`), and the LSP's LDK Node `ef03aee` quotes 48 hours
-  ahead (`LSPS2_GETINFO_REQUEST_EXPIRY`, `src/liquidity/service/lsps2.rs:30`;
+  `mod.rs:133-155`), and the LSP's LDK Node `5138502` quotes 48 hours
+  ahead (`LSPS2_GETINFO_REQUEST_EXPIRY`, `src/liquidity/service/lsps2.rs:42`;
   24 hours at `179b4b2`, extended in `cb8f52f`).
 - rusqlite 0.41.1 with its `bundled` feature builds `libsqlite3-sys` 0.39.1,
   which bundles SQLite 3.54.1 (`sqlite3/sqlite3.h:149`), both crates under
@@ -459,9 +461,10 @@ its BOLT11 send, read on 2026-11-19.
   time in `NodeStatus` (`latest_onchain_wallet_sync_timestamp`,
   `src/chain/electrum.rs:215-224`;
   `latest_lightning_wallet_sync_timestamp`, `297-306`), documented as `None`
-  until the wallet has synced (`src/lib.rs:2984-2993`). The times are
-  persisted with the node's metrics (`update_and_persist_node_metrics`,
-  `src/io/utils.rs:480-501`) and read back when the node is built
+  until the wallet has synced (`src/lib.rs:2998-3007` at `5138502`). The
+  times are persisted with the node's metrics
+  (`update_and_persist_node_metrics`, `src/io/utils.rs:480-501`) and read
+  back when the node is built
   (`src/builder.rs:1626`). `Node::start` connects to the Electrum server
   (`chain_source.start`, `src/lib.rs:340`; `ElectrumClient::from_config`,
   `src/chain/electrum.rs:531-535`), then blocks on the fee-rate update, the
@@ -482,10 +485,11 @@ its BOLT11 send, read on 2026-11-19.
 - LDK Node creates no payment record when it makes a BOLT11 invoice
   (`receive_inner`, `src/payment/bolt11.rs:90-114` at `ef03aee`). It
   creates one when a payment to the invoice is claimable
-  (`src/event.rs:1567`, `1614-1649`), after its checks on a skimmed fee
-  (`src/event.rs:1432-1491`) and on unknown required TLVs (`1361-1378`), so
-  a first payment refused for either leaves no record. The record's amount
-  is net of the fee the LSP withheld (`src/event.rs:1636`;
+  (`src/event.rs:1583`, `1630-1665` at `5138502`), after its checks on a
+  skimmed fee (`src/event.rs:1448-1507`) and on unknown required TLVs
+  (`1377-1394`), so a first payment refused for either leaves no record.
+  The record's amount is net of the fee the LSP withheld
+  (`src/event.rs:1652` at `5138502`;
   `src/payment/store.rs:68-76`). Inference: the store cannot say which invoices are open, nor
   hold why a first payment failed; the wallet records both.
 - LDK Node's `PaymentDetails` has no field for why a payment failed
@@ -493,8 +497,8 @@ its BOLT11 send, read on 2026-11-19.
   `PaymentFailed` event.
 - An arriving payment to an invoice the node made carries its preimage in
   `PaymentPurpose::Bolt11InvoicePayment`; LDK Node refuses as unknown only
-  a payment with no record and no preimage (`src/event.rs:1513-1532` at
-  `ef03aee`). Inference: claiming needs no record of the wallet's own.
+  a payment with no record and no preimage (`src/event.rs:1529-1548` at
+  `5138502`). Inference: claiming needs no record of the wallet's own.
 - unix(7) (Linux man-pages 6.20, 2026-02-08), "Pathname socket ownership
   and permissions": "In the Linux implementation, pathname sockets honor
   the permissions of the directory they are in." "On Linux, connecting to

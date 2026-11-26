@@ -1,6 +1,7 @@
-//! Spec 00 end to end on regtest, driving the wallet's CLI against its daemon on a network of
-//! its own: the first receive opens a JIT channel from the LSP, a second one that fits goes
-//! over that channel, then the wallet pays over it.
+//! Spec 00 end to end on regtest, driving the wallet's CLI against its daemon on networks of
+//! its own. The first receive opens a JIT channel from the LSP; then a second one that fits
+//! goes over that channel and the wallet pays over it, or one past its room is spliced into it,
+//! or one over its limit is refused. An LSP withholding more than it quoted is not driven.
 
 use std::error::Error;
 use std::io::{BufRead, BufReader, Read};
@@ -10,7 +11,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 use std::{fs, thread};
 
-use wallet_regtest::Project;
+use wallet_regtest::{Project, until};
 
 const WAIT: Duration = Duration::from_secs(60);
 
@@ -197,6 +198,84 @@ fn opened_by_lsp(project: &Project) -> Result<Vec<serde_json::Value>, Box<dyn Er
         .collect())
 }
 
+/// A network with the wallet on it, after a first receive of 50,000 sat opened its channel.
+fn with_a_channel() -> Result<(Project, Wallet), Box<dyn Error>> {
+    let project = Project::up()?;
+    project.bootstrap()?;
+    let lsp_id = project.lsp_id()?;
+    project.connect_payer(&lsp_id)?;
+    let wallet = Wallet::new(&project, &lsp_id)?;
+    // The LSP's terms charge their 1,000 sat minimum for the JIT channel.
+    let first = receive(&wallet, &project, "50000000")?;
+    assert_eq!(
+        first,
+        "received 49000000 msat, the LSP withheld 1000000 msat"
+    );
+    Ok((project, wallet))
+}
+
+/// Waits until the LSP has seen bitcoind's tip, so it can spend what the tip confirmed.
+fn lsp_at_tip(project: &Project) -> Result<(), Box<dyn Error>> {
+    until("the LSP to see the tip", WAIT, || {
+        let tip = project.bitcoin_cli(&["getblockcount"])?;
+        let info = project.node("lsp", &["get-node-info"])?;
+        Ok(info["current_best_block"]["height"]
+            .as_u64()
+            .map(|height| height.to_string())
+            == Some(tip))
+    })?;
+    Ok(())
+}
+
+/// Runs `wallet receive amount_msat`, which must be refused before it prints an invoice, and
+/// returns what it wrote to stderr.
+fn refused(wallet: &Wallet, amount_msat: &str) -> Result<String, Box<dyn Error>> {
+    let mut receive = Running(
+        wallet
+            .command(&["receive", amount_msat])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?,
+    );
+    let deadline = Instant::now() + WAIT;
+    let status = loop {
+        if let Some(status) = receive.0.try_wait()? {
+            break status;
+        }
+        if Instant::now() > deadline {
+            return Err(format!("receive {amount_msat} was not refused in time").into());
+        }
+        thread::sleep(Duration::from_millis(100));
+    };
+    let (mut stdout, mut stderr) = (String::new(), String::new());
+    receive
+        .0
+        .stdout
+        .take()
+        .ok_or("no stdout")?
+        .read_to_string(&mut stdout)?;
+    receive
+        .0
+        .stderr
+        .take()
+        .ok_or("no stderr")?
+        .read_to_string(&mut stderr)?;
+    if status.success() || !stdout.is_empty() {
+        return Err(format!("receive {amount_msat} exited {status}, printing {stdout:?}").into());
+    }
+    Ok(stderr)
+}
+
+/// The value of the one channel the LSP opened to the wallet.
+fn the_channels_value(project: &Project) -> Result<u64, Box<dyn Error>> {
+    match opened_by_lsp(project)?.as_slice() {
+        [channel] => Ok(channel["channel_value_sats"]
+            .as_u64()
+            .ok_or("the channel has no value")?),
+        channels => Err(format!("the LSP opened {} channels", channels.len()).into()),
+    }
+}
+
 /// Whether `channel`, as the LSP lists it, is zero-conf with zero-fee commitments.
 fn zero_conf_and_zero_fee(channel: &serde_json::Value) -> bool {
     let zero_fee = channel["channel_type"].as_object().is_some_and(|features| {
@@ -213,18 +292,7 @@ fn zero_conf_and_zero_fee(channel: &serde_json::Value) -> bool {
 #[ignore = "needs Docker and just images; run with just e2e"]
 fn the_first_receive_opens_a_jit_channel_and_the_wallet_pays_over_it() -> Result<(), Box<dyn Error>>
 {
-    let project = Project::up()?;
-    project.bootstrap()?;
-    let lsp_id = project.lsp_id()?;
-    project.connect_payer(&lsp_id)?;
-    let wallet = Wallet::new(&project, &lsp_id)?;
-
-    // The LSP's terms charge their 1,000 sat minimum for the JIT channel.
-    let first = receive(&wallet, &project, "50000000")?;
-    assert_eq!(
-        first,
-        "received 49000000 msat, the LSP withheld 1000000 msat"
-    );
+    let (project, wallet) = with_a_channel()?;
 
     // The LSP over-provisions by 10%, so 2,000 sat fits the channel: no fee, no second one.
     let second = receive(&wallet, &project, "2000000")?;
@@ -246,5 +314,45 @@ fn the_first_receive_opens_a_jit_channel_and_the_wallet_pays_over_it() -> Result
         wallet.run(&["balance"])?,
         "40999000 msat spendable, 0 msat pending"
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs Docker and just images; run with just e2e"]
+fn a_receive_past_the_channels_room_is_spliced_into_it() -> Result<(), Box<dyn Error>> {
+    let (project, wallet) = with_a_channel()?;
+    // 49,000 sat forwarded plus the LSP's 10% over-provisioning.
+    assert_eq!(the_channels_value(&project)?, 53_900);
+    // The open spent the harness LSP's one coin; a splice spends only confirmed ones.
+    project.mine(1)?;
+    lsp_at_tip(&project)?;
+
+    // Past the 3,900 sat of room and within the limit: the LSP splices in 19,000 sat forwarded
+    // plus 10%, for the same 1,000 sat minimum fee.
+    let second = receive(&wallet, &project, "20000000")?;
+    assert_eq!(
+        second,
+        "received 19000000 msat, the LSP withheld 1000000 msat"
+    );
+    // At least: LDK's splice-in adds no less than asked, and its coin selection can add more.
+    let value = the_channels_value(&project)?;
+    assert!(value >= 53_900 + 20_900, "{value}");
+    assert_eq!(
+        wallet.run(&["balance"])?,
+        "68000000 msat spendable, 0 msat pending"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs Docker and just images; run with just e2e"]
+fn a_receive_over_the_channels_limit_is_refused_without_a_splice() -> Result<(), Box<dyn Error>> {
+    let (project, wallet) = with_a_channel()?;
+
+    let stderr = refused(&wallet, "60000000")?;
+    assert!(stderr.contains("/problems/above-channel-limit"), "{stderr}");
+    // The 53,900 sat channel less the 1,000 sat reserve the wallet asks of the LSP.
+    assert!(stderr.contains("\n  limit_msat: 52900000\n"), "{stderr}");
+    assert_eq!(the_channels_value(&project)?, 53_900);
     Ok(())
 }

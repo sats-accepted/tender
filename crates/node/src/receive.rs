@@ -1,5 +1,6 @@
 //! Spec 00, Liquidity: a receive over the channel when it has room, and otherwise through
-//! LSPS2, refused before any invoice exists when the LSP's fee is over the user's limit.
+//! LSPS2, refused before any invoice exists when it is over the channel's inbound HTLC maximum
+//! or the LSP's fee is over the user's limit.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -15,7 +16,7 @@ use wallet_core::amount::Msat;
 use wallet_core::fee_limit::MaxLiquidityFee;
 use wallet_core::invoice::{Paid, deadline};
 
-use wallet_core::receive::{Route, route};
+use wallet_core::receive::{AboveChannelLimit, Inbound, Route, route};
 
 use crate::invoices;
 use crate::store::StoreError;
@@ -23,6 +24,8 @@ use crate::{Channels, Wallet};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ReceiveError {
+    #[error("{amount} is over {limit}, the most the channel to the LSP takes for now")]
+    AboveChannelLimit { amount: Msat, limit: Msat },
     #[error("making an invoice for {amount} over the channel")]
     ChannelInvoice {
         amount: Msat,
@@ -143,9 +146,9 @@ impl Wallet {
     ///
     /// # Errors
     ///
-    /// The description is too long, the channel does not become usable, the LSP's fee is
-    /// over the limit, buying the liquidity, making the invoice or recording it
-    /// fails, or the runtime shuts down.
+    /// The description is too long, the channel does not become usable, the amount is over
+    /// the channel's inbound HTLC maximum, the LSP's fee is over the limit, buying the
+    /// liquidity, making the invoice or recording it fails, or the runtime shuts down.
     pub async fn receive(
         &self,
         amount: Msat,
@@ -165,11 +168,20 @@ impl Wallet {
             Channels::Unusable { waited } => return Err(ReceiveError::Unusable { amount, waited }),
             Channels::Usable(channels) => channels,
         };
-        let inbound = channels
+        let inbound: Vec<_> = channels
             .iter()
             .filter(|channel| channel.is_usable)
-            .map(|channel| Msat(channel.inbound_capacity_msat));
-        let route = route(amount, inbound);
+            // LDK knows the maximum once the peer has accepted the channel, before it is usable.
+            .filter_map(|channel| {
+                channel.inbound_htlc_maximum_msat.map(|maximum| Inbound {
+                    room: Msat(channel.inbound_capacity_msat),
+                    htlc_maximum: Msat(maximum),
+                })
+            })
+            .collect();
+        let route = route(amount, &inbound).map_err(|AboveChannelLimit { limit }| {
+            ReceiveError::AboveChannelLimit { amount, limit }
+        })?;
         let limit = self.max_liquidity_fee;
         let store = self.store.clone();
         let deadlines = self.events.deadlines();

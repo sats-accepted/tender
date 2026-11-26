@@ -105,14 +105,16 @@ LSP's node by its 1.0.
   or the splice fails before `tx_signatures` are exchanged, the LSP fails the
   payment back at once (Failure Modes).
 - When the wallet has a channel, a receive larger than the channel's
-  in-flight cap is refused before any invoice or buy exists, with the cap.
-  LDK fixes the cap when the channel opens and no splice raises it, so no
-  splice could carry the payment (Evidence, Open Questions). The wallet
-  reads the cap as LDK's inbound HTLC maximum, which equals it while no
-  splice has taken value out of the channel and neither side holds a
-  reserve. It compares the receive's amount, since it does not learn the
-  opening fee before it buys, so a receive less than that fee over the cap
-  is refused though its HTLC would fit.
+  in-flight cap is refused before any invoice or buy exists, with the
+  limit. LDK fixes the cap when the channel opens and no splice raises it,
+  so no splice could carry the payment (Evidence, Open Questions). The
+  wallet reads the limit as LDK's inbound HTLC maximum: the cap, or the
+  channel's value less both reserves when that is smaller. Until the first
+  splice it is the smaller, by the reserve the wallet asks the LSP to
+  keep, so a receive within that reserve below the cap is refused though a
+  splice would carry it. The wallet compares the receive's amount, since
+  it does not learn the opening fee before it buys, so a receive less than
+  that fee over the limit is refused though its HTLC would fit.
 - Either way the LSP forwards the payment minus the quoted fee. The wallet
   claims it only if the fee withheld is at most the `opening_fee` it bought
   (bLIP-52 §5). Otherwise it fails the payment back to the payer.
@@ -273,7 +275,7 @@ service.
 | The channel to the LSP is not reestablished after the node starts (a daemon start, a mobile wake) | A send or receive waits briefly for it, then is refused; a receive never buys a second channel for it | Nothing moved |
 | LSP withholds more than it quoted | The payment is failed back, and the wallet raises an event naming the fee withheld and the fee quoted; the invoice stays open for a retry (spec 01) | The payer keeps it; the LSP's splice or channel, if made, holds only the LSP's funds |
 | The wallet disconnects or rejects the open before it is signed, or the splice fails before `tx_signatures` | The LSP fails the payment back at once. bLIP-52 §5 for an open and lightning/blips#65 for a splice ask for `temporary_channel_failure`, so the payer can retry; LDK fails an intercepted payment with `unknown_next_peer`, a permanent failure, so a payer may give up instead (Evidence, Open Questions) | The payer keeps it |
-| A receive larger than the channel's in-flight cap | Refused before an invoice exists, with the cap; it lasts until LDK's in-flight cap follows splices (Open Questions). The wallet never buys a second channel for it, nor a splice that could not carry it | Nothing moved |
+| A receive larger than the channel's in-flight cap | Refused before an invoice exists, with the limit LDK reports, which until the first splice is the cap less the LSP's reserve (Liquidity); it lasts until LDK's in-flight cap follows splices (Open Questions). The wallet never buys a second channel for it, nor a splice that could not carry it | Nothing moved |
 | A force-close while the channel's open or latest splice is unconfirmed | No commitment confirms until that transaction does: the commitment is a TRUC (v3) transaction, the open or splice is not, and BIP 431 relays no TRUC transaction with an unconfirmed non-TRUC ancestor (inference from BIP 431 rule 2 and the v2 open and splice; not tried on the harness) | Unchanged, but locked in the channel until the open or splice confirms; if it never does, see the double-spend rows |
 | A splice or open fails after it is signed | The incoming payment is not claimed and fails back at its expiry | The payer keeps it |
 | LSP double-spends a zero-confirmation open | The new channel and the payment received through it disappear | The LSP. This is the trust the wallet places in it, and the reason it is placed in the LSP only |
@@ -587,7 +589,19 @@ read on 2026-11-22 or later say so.
   the value less both reserves (`lightning/src/ln/channel_state.rs:622`,
   `get_htlc_maximum_msat`). Inference: after an open of value V, no payment
   above about V crosses the channel in either direction, however much is
-  spliced in.
+  spliced in. The acceptor's cap is by default the whole opening value of
+  an unannounced channel
+  (`unannounced_channel_max_inbound_htlc_value_in_flight_percentage: 100`,
+  `lightning/src/util/config.rs:268`), and LDK asks its counterparty to
+  keep a reserve of 1% of the value, at least 1,000 sat
+  (`their_channel_reserve_proportional_millionths: 10_000`, 272;
+  `get_holder_selected_channel_reserve_satoshis`, `channel.rs:7130-7152`;
+  `MIN_THEIR_CHAN_RESERVE_SATOSHIS`, 1028), each at `d7a9806` and
+  `9080ec8ed`. LDK Node changes neither (`default_user_config`,
+  `src/config.rs:594-610` at `5138502`). The wallet thus asks the LSP for a
+  reserve, while the LSP, with `disable_client_reserve`, asks none of the
+  wallet. On the harness a 53,900 sat JIT channel read 52,900,000 msat, its
+  value less the LSP's 1,000 sat reserve (2026-11-26).
 - LDK fails an intercepted HTLC back with `unknown_next_peer` whatever the
   cause (`fail_intercepted_htlc`, `lightning/src/ln/channelmanager.rs:7545`
   at `d7a9806`; the same at `v0.3-rc4` and main). lightning-liquidity's

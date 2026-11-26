@@ -18,6 +18,7 @@ use wallet_node::{BalanceError, InvoiceError, NodeError, PayError, ReceiveError}
 /// Each failure mode the API answers, with its status and wording.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProblemType {
+    AboveChannelLimit,
     AmountGiven,
     AmountMissing,
     BodyNotJson,
@@ -51,7 +52,8 @@ pub enum ProblemType {
 impl ProblemType {
     fn status(self) -> StatusCode {
         match self {
-            Self::AmountGiven
+            Self::AboveChannelLimit
+            | Self::AmountGiven
             | Self::AmountMissing
             | Self::DescriptionTooLong
             | Self::InvoiceExpired
@@ -82,6 +84,7 @@ impl ProblemType {
 
     fn slug(self) -> &'static str {
         match self {
+            Self::AboveChannelLimit => "above-channel-limit",
             Self::AmountGiven => "amount-given",
             Self::AmountMissing => "amount-missing",
             Self::BodyNotJson => "body-not-json",
@@ -115,6 +118,7 @@ impl ProblemType {
 
     fn title(self) -> &'static str {
         match self {
+            Self::AboveChannelLimit => "The amount is over the channel's limit",
             Self::AmountGiven => "The invoice names its own amount",
             Self::AmountMissing => "The invoice names no amount",
             Self::BodyNotJson => "The body is not JSON",
@@ -148,6 +152,11 @@ impl ProblemType {
 
     fn detail(self) -> &'static str {
         match self {
+            Self::AboveChannelLimit => {
+                "The channel with the LSP takes no payment over `limit_msat`, and for now no \
+                 splice lifts that limit past what the channel opened with; receive at most \
+                 `limit_msat` per invoice."
+            }
             Self::AmountGiven => "Leave `amount_msat` out: this invoice names the amount it asks.",
             Self::AmountMissing => "Name the amount to send in `amount_msat`.",
             Self::BodyNotJson => "Send the body as JSON, with Content-Type: application/json.",
@@ -227,7 +236,7 @@ impl RequestField {
 pub enum Field {
     /// The request field a missing limit belongs in.
     Limit(RequestField),
-    /// A fee limit, in millisatoshis.
+    /// The limit that refused the request, in millisatoshis.
     LimitMsat(Msat),
 }
 
@@ -363,6 +372,9 @@ impl From<ReceiveError> for Problem {
     fn from(error: ReceiveError) -> Self {
         let problem = |kind| Self::new(kind, Some(&error));
         match &error {
+            ReceiveError::AboveChannelLimit { limit, .. } => {
+                problem(ProblemType::AboveChannelLimit).with(Field::LimitMsat(*limit))
+            }
             ReceiveError::ChannelInvoice {
                 source: NodeError::NotRunning,
                 ..
@@ -459,6 +471,18 @@ mod tests {
         });
         let problem = Problem::from(BalanceError::Shutdown(cancelled));
         assert_eq!(problem.details().kind, "/problems/stopping");
+    }
+
+    #[test]
+    fn a_receive_over_the_channels_limit_is_refused_with_the_limit() {
+        let details = Problem::from(ReceiveError::AboveChannelLimit {
+            amount: Msat(6_000_000),
+            limit: Msat(5_000_000),
+        })
+        .details();
+        assert_eq!(details.status, 422);
+        assert_eq!(details.kind, "/problems/above-channel-limit");
+        assert_eq!(details.fields["limit_msat"], "5000000");
     }
 
     #[test]

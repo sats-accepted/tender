@@ -196,8 +196,9 @@ that can dial a Unix socket.
   pending or succeeded), `422` for one a rule refuses (an amount of zero, an
   amount named for an invoice that names its own or missing for one that
   names none, a send to an invoice the wallet made, a fee over its limit, a
-  limit missing from both the request and the daemon, an expired invoice,
-  the node's own refusal of a send), `503` while the wallet cannot answer
+  receive over the channel's inbound HTLC maximum, a limit missing from
+  both the request and the daemon, an expired invoice, the node's own
+  refusal of a send), `503` while the wallet cannot answer
   for now (no channel with the LSP usable after the wait for it, the LSP out
   of reach or its liquidity request failing, the wallet stopping), and `500`
   for a failure of the wallet's own, such as its node's payment store

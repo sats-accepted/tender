@@ -31,7 +31,7 @@ services:
   bitcoind:
     image: ${BITCOIND_IMAGE:?run just images}
     labels: *labels
-    command: [-regtest, -server, -fallbackfee=0.0001, -datadir=/data, -printtoconsole,
+    command: [-regtest, -server, -txindex, -fallbackfee=0.0001, -datadir=/data, -printtoconsole,
       -listenonion=0, -rpcuser=harness, -rpcpassword=harness, -rpcbind=0.0.0.0,
       -rpcallowip=0.0.0.0/0]
     volumes: [bitcoind:/data]

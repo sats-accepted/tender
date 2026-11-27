@@ -252,8 +252,9 @@ main past ldk-node#1037 (`a99d50c`), which reserves the coins behind an
 open or a splice, and the LSP's LDK Server carries a commit that builds it
 against that revision until upstream LDK Server moves to it (Evidence).
 
-The LSP's operator runs the chain source: Bitcoin Core v29 or later, which
-the LSP's node uses over RPC, with Fulcrum 2.x in front of it serving the
+The LSP's operator runs the chain source: Bitcoin Core v29 or later,
+unpruned and run with `-txindex` as Fulcrum requires (Evidence), which the
+LSP's node uses over RPC, with Fulcrum 2.x in front of it serving the
 wallets over Electrum protocol 1.6. Not Esplora, which LDK expects to drop
 (Evidence). Package broadcast of a zero-fee commitment and its
 child goes through the LSP's node. The chain source sees every script the
@@ -688,6 +689,20 @@ read on 2026-11-22 or later say so.
   (`85b591a`) announces 1.4 to 1.6 (`PROTOCOL_MIN`, `PROTOCOL_MAX`,
   `crates/rbitcoin-electrum/src/server.rs:27-29`) and serves
   `broadcast_package` (`server.rs:1147`). Read 2026-11-23.
+- Fulcrum's README, Requirements, at `v2.1.4` (read 2026-11-27): "The
+  node must have txindex enabled e.g. `txindex=1`." and "The node must not
+  be a pruning node." Without the index, Fulcrum answers
+  `blockchain.transaction.get` for a confirmed transaction with bitcoind's
+  "No such mempool transaction. Use -txindex or provide a block hash to
+  enable blockchain transaction queries." On the harness (2026-11-27),
+  `walletd` stopped after its channel's funding confirmed, its last sync
+  a block earlier, and could not start again. lightning-transaction-sync
+  logs the failed lookup as the transaction "unconfirmed during syncing"
+  (`lightning-transaction-sync/src/electrum.rs:409-416` at `9080ec8ed`),
+  restarts the sync on that inconsistency (`197-204`) and gives up after
+  10 tries (`99-104`), and LDK Node fails its start when that first sync
+  fails (`src/lib.rs:421-431` at `5138502`). Whether a `walletd` left
+  running hits the same lookup on a later sync was not checked.
 - Esplora's REST API is losing LDK's support: TheBlueMatt, on BDK adding a
   mempool.space client, "it probably makes sense to simply drop support for
   oldschool esplora after we get a spec that makes sense, especially if we

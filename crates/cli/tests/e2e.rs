@@ -1,25 +1,29 @@
 //! Spec 00 end to end on regtest, driving the wallet's CLI against its daemon on networks of
 //! its own. The first receive opens a JIT channel from the LSP; then a second one that fits
-//! goes over that channel and the wallet pays over it, or one past its room is spliced into it,
-//! or one over its limit is refused. An LSP withholding more than it quoted is not driven.
+//! goes over that channel and the wallet pays over it, or one past its room after the daemon
+//! restarts is spliced into it, or one over its limit is refused. An LSP withholding more than
+//! it quoted is not driven.
 
 use std::error::Error;
 use std::io::{BufRead, BufReader, Read};
-use std::path::PathBuf;
-use std::process::{Child, ChildStdout, Command, Output, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdout, Command, ExitStatus, Output, Stdio};
 use std::sync::mpsc::{self, Receiver};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use std::{fs, thread};
 
+use rustix::process::{Pid, Signal, kill_process};
 use wallet_regtest::{Project, until};
 
 const WAIT: Duration = Duration::from_secs(60);
 
 /// The wallet's daemon on one project and the CLI against it.
 struct Wallet {
-    // Held for its drop; fields drop in order, so the daemon is killed before its dirs go.
-    _daemon: Running,
+    // Fields drop in order, so the daemon is killed before its dirs go.
+    daemon: Running,
     dirs: Dirs,
+    log: PathBuf,
+    lsp_id: String,
 }
 
 /// The daemon's data dir and its socket's dir, removed on drop.
@@ -38,8 +42,7 @@ impl Drop for Dirs {
 }
 
 impl Wallet {
-    /// Creates a wallet with `walletd init`, then starts `walletd` on `project` and waits until
-    /// it serves its socket.
+    /// Creates a wallet with `walletd init`, then starts `walletd` on `project`.
     fn new(project: &Project, lsp_id: &str) -> Result<Self, Box<dyn Error>> {
         let dirs = Dirs {
             data_dir: [env!("CARGO_TARGET_TMPDIR"), project.name()]
@@ -52,51 +55,39 @@ impl Wallet {
                 .join("walletd.sock"),
         };
         // Beside the data dir, which the test removes, so the log outlives the run.
-        let log_path = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        let log = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
             .join(format!("{}.walletd.log", project.name()));
-        let log = fs::File::create(&log_path)?;
-        // `just e2e` builds it beside the CLI.
-        let walletd = PathBuf::from(env!("CARGO_BIN_EXE_wallet")).with_file_name("walletd");
         // Its stdout is not a terminal, so it prints no word.
-        let init = Command::new(&walletd)
+        let init = Command::new(walletd())
             .arg("init")
             .env("WALLET_DATA_DIR", &dirs.data_dir)
             .stdout(Stdio::null())
-            .stderr(log.try_clone()?)
+            .stderr(fs::File::create(&log)?)
             .status()?;
         if !init.success() {
-            let stderr = String::from_utf8_lossy(&fs::read(&log_path)?).into_owned();
+            let stderr = String::from_utf8_lossy(&fs::read(&log)?).into_owned();
             return Err(format!("walletd init exited {init}: {stderr}").into());
         }
-        let mut daemon = Running(
-            Command::new(walletd)
-                .env("WALLET_DATA_DIR", &dirs.data_dir)
-                .env(
-                    "WALLET_ELECTRUM_URL",
-                    format!("tcp://{}", project.port("electrum", 50001)?),
-                )
-                .env("WALLET_LSP_ADDRESS", project.port("lsp", 9735)?.to_string())
-                .env("WALLET_LSP_NODE_ID", lsp_id)
-                .env("WALLET_MAX_LIQUIDITY_FEE_MSAT", "2000000")
-                .env("WALLET_SOCKET", &dirs.socket)
-                .stderr(log)
-                .spawn()?,
-        );
-        let deadline = Instant::now() + WAIT;
-        while !dirs.socket.exists() {
-            if let Some(status) = daemon.0.try_wait()? {
-                let stderr = String::from_utf8_lossy(&fs::read(&log_path)?).into_owned();
-                return Err(format!("walletd exited {status}: {stderr}").into());
-            }
-            if Instant::now() > deadline {
-                return Err("walletd did not serve its socket in time".into());
-            }
-            thread::sleep(Duration::from_millis(100));
-        }
+        let daemon = start(project, lsp_id, &dirs, &log)?;
         Ok(Self {
-            _daemon: daemon,
+            daemon,
             dirs,
+            log,
+            lsp_id: lsp_id.to_owned(),
         })
+    }
+
+    /// Stops the daemon with SIGTERM, as a service manager does, and starts it again on the
+    /// same wallet.
+    fn restart(&mut self, project: &Project) -> Result<(), Box<dyn Error>> {
+        kill_process(Pid::from_child(&self.daemon.0), Signal::TERM)?;
+        let stopped = exited(&mut self.daemon, "walletd", "walletd to stop")?;
+        if !stopped.success() {
+            let stderr = String::from_utf8_lossy(&fs::read(&self.log)?).into_owned();
+            return Err(format!("walletd stopped with {stopped}: {stderr}").into());
+        }
+        self.daemon = start(project, &self.lsp_id, &self.dirs, &self.log)?;
+        Ok(())
     }
 
     fn command(&self, args: &[&str]) -> Command {
@@ -119,6 +110,65 @@ impl Wallet {
         }
         Ok(String::from_utf8_lossy(&stdout).trim().to_string())
     }
+}
+
+/// `just e2e` builds it beside the CLI.
+fn walletd() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_wallet")).with_file_name("walletd")
+}
+
+/// Starts `walletd` on `project` and the wallet in `dirs`, logging to `log`, and waits until
+/// it serves its socket.
+fn start(
+    project: &Project,
+    lsp_id: &str,
+    dirs: &Dirs,
+    log: &Path,
+) -> Result<Running, Box<dyn Error>> {
+    let mut daemon = Running(
+        Command::new(walletd())
+            .env("WALLET_DATA_DIR", &dirs.data_dir)
+            .env(
+                "WALLET_ELECTRUM_URL",
+                format!("tcp://{}", project.port("electrum", 50001)?),
+            )
+            .env("WALLET_LSP_ADDRESS", project.port("lsp", 9735)?.to_string())
+            .env("WALLET_LSP_NODE_ID", lsp_id)
+            .env("WALLET_MAX_LIQUIDITY_FEE_MSAT", "2000000")
+            .env("WALLET_SOCKET", &dirs.socket)
+            .stderr(fs::OpenOptions::new().append(true).open(log)?)
+            .spawn()?,
+    );
+    let mut died = None;
+    until("walletd to serve its socket", WAIT, || {
+        died = status(&mut daemon, "walletd")?;
+        Ok(died.is_some() || dirs.socket.exists())
+    })?;
+    if let Some(status) = died {
+        let stderr = String::from_utf8_lossy(&fs::read(log)?).into_owned();
+        return Err(format!("walletd exited {status}: {stderr}").into());
+    }
+    Ok(daemon)
+}
+
+/// Waits up to `WAIT` for `running`, the process `command`, to exit.
+fn exited(running: &mut Running, command: &str, what: &str) -> Result<ExitStatus, Box<dyn Error>> {
+    until(what, WAIT, || Ok(status(running, command)?.is_some()))?;
+    Ok(running.0.wait()?)
+}
+
+/// `running`'s exit status, if the process `command` has exited.
+fn status(
+    running: &mut Running,
+    command: &str,
+) -> Result<Option<ExitStatus>, wallet_regtest::Error> {
+    running
+        .0
+        .try_wait()
+        .map_err(|source| wallet_regtest::Error::Spawn {
+            command: command.to_string(),
+            source,
+        })
 }
 
 /// The daemon, or a wallet command left running, killed if the test ends before it does: a
@@ -237,16 +287,11 @@ fn refused(wallet: &Wallet, amount_msat: &str) -> Result<String, Box<dyn Error>>
             .stderr(Stdio::piped())
             .spawn()?,
     );
-    let deadline = Instant::now() + WAIT;
-    let status = loop {
-        if let Some(status) = receive.0.try_wait()? {
-            break status;
-        }
-        if Instant::now() > deadline {
-            return Err(format!("receive {amount_msat} was not refused in time").into());
-        }
-        thread::sleep(Duration::from_millis(100));
-    };
+    let status = exited(
+        &mut receive,
+        "wallet receive",
+        &format!("the refusal of receive {amount_msat}"),
+    )?;
     let (mut stdout, mut stderr) = (String::new(), String::new());
     receive
         .0
@@ -319,13 +364,17 @@ fn the_first_receive_opens_a_jit_channel_and_the_wallet_pays_over_it() -> Result
 
 #[test]
 #[ignore = "needs Docker and just images; run with just e2e"]
-fn a_receive_past_the_channels_room_is_spliced_into_it() -> Result<(), Box<dyn Error>> {
-    let (project, wallet) = with_a_channel()?;
+fn a_receive_past_the_channels_room_after_a_restart_is_spliced_into_it()
+-> Result<(), Box<dyn Error>> {
+    let (project, mut wallet) = with_a_channel()?;
     // 49,000 sat forwarded plus the LSP's 10% over-provisioning.
     assert_eq!(the_channels_value(&project)?, 53_900);
     // The open spent the harness LSP's one coin; a splice spends only confirmed ones.
     project.mine(1)?;
     lsp_at_tip(&project)?;
+    // The splice's HTLC is skimmed, which the channel takes only if its config outlasts the
+    // restart.
+    wallet.restart(&project)?;
 
     // Past the 3,900 sat of room and within the limit: the LSP splices in 19,000 sat forwarded
     // plus 10%, for the same 1,000 sat minimum fee.

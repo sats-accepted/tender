@@ -29,6 +29,6 @@ wallet-workspace-hack = { version = "0.0.1", path = "../workspace-hack" }
 
 [dev-dependencies]
 # The same LDK Node as wallet-node's, to build invoices in tests.
-ldk-node = { git = "https://github.com/amackillop/ldk-node", rev = "5138502f7ac3cc9f0b8a9abce23e970ca87b8c22", default-features = false, features = ["chain-electrum", "storage-filesystem"] }
+ldk-node = { git = "https://github.com/amackillop/ldk-node", rev = "6d0700473e5bc46943daccfd8eef6ba735b92864", default-features = false, features = ["chain-electrum", "storage-filesystem"] }
 tokio = { version = "1", default-features = false, features = ["macros", "rt"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }

@@ -25,4 +25,5 @@ wallet-core = { path = "../core" }
 wallet-workspace-hack = { version = "0.0.1", path = "../workspace-hack" }
 
 [dev-dependencies]
+rustix = { version = "1", default-features = false, features = ["process", "std"] }
 wallet-regtest = { path = "../regtest" }

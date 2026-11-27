@@ -14,6 +14,7 @@ bitflags = { version = "2", default-features = false, features = ["std"] }
 hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["http1", "server", "service", "tokio"] }
 memchr = { version = "2" }
+rustix = { version = "1", default-features = false, features = ["fs", "process", "std", "termios"] }
 serde = { version = "1", features = ["alloc", "derive", "rc"] }
 serde_core = { version = "1", features = ["alloc", "rc"] }
 serde_json = { version = "1", features = ["alloc", "raw_value"] }

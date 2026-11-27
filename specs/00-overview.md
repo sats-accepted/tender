@@ -520,24 +520,25 @@ read on 2026-11-22 or later say so.
   from its config (`ldk-server/src/main.rs:160-161`), and builds its LSPS2
   service only with the `experimental-lsps2-support` feature
   (`ldk-server/Cargo.toml:40`, `main.rs:261-264`).
-- The LSP's LDK Server is `421525d` on the maintainer's fork
+- The LSP's LDK Server is `83bd14d` on the maintainer's fork
   (`github.com/amackillop/ldk-server`, branch `wallet-main`): `d7e7a2e`
-  plus two commits. The second builds it against the wallet's LDK Node
-  `5138502` with no code change (`ldk-server/Cargo.toml:16`), and patches
-  the upstream rust-lightning that bitcoin-payment-instructions pulls in
-  to the fork LDK Node pins (`Cargo.toml:14-19`), so its `Cargo.lock`
-  resolves `lightning` only at `9080ec8ed`. The first, `da5496a`, built it
+  plus three commits. The last two build it against the wallet's LDK Node,
+  `5138502` in `421525d` and `6d07004` in `83bd14d`, with no code change
+  (`ldk-server/Cargo.toml:16`), and patch the upstream rust-lightning that
+  bitcoin-payment-instructions pulls in to the fork LDK Node pins
+  (`Cargo.toml:14-19`), so its `Cargo.lock` resolves `lightning` only at
+  `63710873e`. The first, `da5496a`, built it
   against LDK Node `ef03aee` and adapts LDK Server to main's API: a JIT
   receive that sets a per-request fee limit is refused, the limit moves
   to `liquidity.lsps2_max_total_lsp_fee_limit_msat`, and a manual claim
   ignores its amount. Opens, splices and fee bumps pass no fee rate,
   which keeps LDK Node's estimate. The fork's `PaymentReceiveFailed` is
   logged and acknowledged, so the LSP's event queue can hold variant 255.
-  Neither commit changes what the LSPS2 service does; LDK Node's commits
-  since `ef03aee` do. The zero-fee commitment setting and the service's
+  None of the three changes what the LSPS2 service does; LDK Node's
+  commits since `ef03aee` do. The zero-fee commitment setting and the service's
   feature gate hold (`ldk-server/src/main.rs:162-163`,
-  `ldk-server/Cargo.toml:40`, `main.rs:263-266`). Read 2026-11-23, and
-  the second commit 2026-11-26.
+  `ldk-server/Cargo.toml:40`, `main.rs:263-266`). Read 2026-11-23, the
+  second commit 2026-11-26 and the third 2026-11-27.
 - LDK 0.3-rc3 has no per-contribution splice depths: they arrive in
   `f34955afe` (2026-11-10), first tagged `v0.3-rc4`. At rc3 a splice locks at
   the channel's `minimum_depth` (`lightning/src/ln/channel.rs:5101-5103`),
@@ -629,6 +630,16 @@ read on 2026-11-22 or later say so.
   1642 at `179b4b2`; both hold at `5138502` (2026-11-26), at `src/event.rs:1448-1503`
   and `2257`). Inference: the wallet checks the fee withheld over a splice
   as over an open.
+- LDK persists a channel's config as `LegacyChannelConfig`, which left out
+  `accept_underpaying_htlcs` and read it back as false
+  (`lightning/src/util/config.rs:871` at `9080ec8ed`, as at `d7a9806`).
+  LDK Node sets the flag only at accept (above), so after a restart the
+  wallet refused every HTLC the LSP skimmed (`FinalIncorrectHTLCAmount`,
+  `lightning/src/ln/onion_payment.rs:412-419` at `9080ec8ed`). The fork's
+  `63710873e` writes and reads it as odd TLV 17 (`config.rs:833`, `860`),
+  defaulting to false, so a channel persisted before it stays off.
+  Upstream main (`6bc009479`, 2026-11-26) still reads it as false
+  (`config.rs:899`), and only the fork claims TLV 17. Read 2026-11-27.
 - A splice transaction is version 2 (`lightning/src/ln/interactivetxs.rs:323`
   at `d7a9806`), and so is an open's funding transaction: LDK Node's
   `create_funding_transaction` (`src/wallet/mod.rs:1919` at `0fc5565`) sets
@@ -771,8 +782,11 @@ read on 2026-11-22 or later say so.
   covers all of them (`2103-2126`). Inference: a wallet that
   reads the store on each event, and takes failures from that event, sees
   every settlement and every failure without polling.
-- The wallet's LDK Node is `5138502` (read 2026-11-26) on the maintainer's fork
-  (`github.com/amackillop/ldk-node`, branch `wallet-main`): upstream main
+- The wallet's LDK Node is `6d07004` (read 2026-11-27) on the maintainer's
+  fork (`github.com/amackillop/ldk-node`, branch `wallet-main`):
+  `5138502` (read 2026-11-26) with its rust-lightning pin moved, the only
+  change (`git diff 5138502 6d07004` touches `Cargo.toml` alone), so the
+  lines cited at `5138502` hold. `5138502` is upstream main
   `0fc5565` (2026-11-19) plus one commit, to be offered upstream, that
   queues `Event::PaymentReceiveFailed` from LDK's `HTLCHandlingFailed` with
   a `Receive` type, carrying a `PaymentReceiveFailureReason` that names LDK
@@ -794,10 +808,15 @@ read on 2026-11-22 or later say so.
   `d7a9806` lines these specs cite in those two read the same at
   `9080ec8ed`, up to 22 lines lower, and the rest at the same lines; those
   in lightning-liquidity's LSPS2 service describe upstream's, which the
-  fork changes. All three pins build the same `UserConfig` for
+  fork changes. `6d07004` resolves `63710873e`, `9080ec8ed` plus the
+  `accept_underpaying_htlcs` fix (above), which outside tests changes
+  only `lightning/src/util/config.rs`, and adds a note under
+  `pending_changelog/`. It replaces line 638 and adds 833, 849 and 860, so
+  of the lines these specs cite there only `reject_inbound_splices` moves,
+  from 1152 to 1155. All three pins build the same `UserConfig` for
   zero-fee commitments and inbound splices (`src/config.rs:514-519` at
-  `179b4b2`, `600-605` at `ef03aee` and `5138502`). The LSP runs `5138502`
-  through LDK Server `421525d`. The receive-failed commit changes no
+  `179b4b2`, `600-605` at `ef03aee` and `5138502`). The LSP runs `6d07004`
+  through LDK Server `83bd14d`. The receive-failed commit changes no
   message to a peer. LDK raises `HTLCHandlingFailed` for every inbound HTLC
   it fails back, `fail_htlc_backwards` included
   (`lightning/src/ln/channelmanager.rs:9366-9390` and
@@ -967,14 +986,16 @@ read on 2026-11-22 or later say so.
   feerate would bring back the disagreement this spec rejects. Settled by an
   LDK Node hook that refuses an inbound channel by type, or a check once the
   channel exists and what the wallet does on a mismatch.
-- **Leaving the forks.** Both ends run the fork's LDK Node `5138502` on
-  the fork's rust-lightning `9080ec8ed`, and the LSP a fork of LDK Server
+- **Leaving the forks.** Both ends run the fork's LDK Node `6d07004` on
+  the fork's rust-lightning `63710873e`, and the LSP a fork of LDK Server
   built against it (Evidence). Settled when upstream rust-lightning takes
-  the lightning-liquidity commits, upstream LDK Node takes the
-  `PaymentReceiveFailed` commit and the LSP's patches on an LDK with them,
-  and upstream LDK Server pins a revision with all of it. Either end's move
-  needs its event queue drained first, since only the fork reads variant
-  255.
+  the lightning-liquidity commits and the `accept_underpaying_htlcs` fix,
+  upstream LDK Node takes the `PaymentReceiveFailed` commit and the LSP's
+  patches on an LDK with them, and upstream LDK Server pins a revision with
+  all of it. Either end's move needs its event queue drained first, since
+  only the fork reads variant 255. If upstream stores the flag under
+  another TLV than 17, the wallet's channel reads it back as off; if it
+  gives 17 to a field of another type, the channel may fail to decode.
 - **On-chain receive at zero confirmations.** A splice-in of the wallet's own
   coins waits for the LSP's depth. Phoenix avoids this with swap-in-potentiam
   addresses that the user cannot spend alone before a timeout. Settled by a

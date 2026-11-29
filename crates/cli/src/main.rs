@@ -4,6 +4,7 @@
 mod client;
 mod wire;
 
+use std::borrow::Cow;
 use std::error::Error;
 use std::fmt::Display;
 use std::io::{self, Write};
@@ -19,7 +20,10 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 use wallet_core::balance::{Freshness, MaxAge, freshness};
 use wallet_core::report::causes;
 use wallet_core::time::rfc3339;
-use wire::{Balance, Changed, Failure, Invoice, InvoiceState, Kind, Node, Payment, PaymentState};
+use wire::{
+    Balance, Changed, Channel, ChannelState, Channels, Commitments, Failure, Funding, Invoice,
+    InvoiceState, Kind, Node, Payment, PaymentState,
+};
 
 /// How often a follower tries a daemon that stopped.
 const RETRY: Duration = Duration::from_secs(1);
@@ -45,6 +49,8 @@ enum Command {
         #[arg(long, env = "WALLET_MAX_BALANCE_AGE_SECS", default_value_t = 300)]
         max_age_secs: u64,
     },
+    /// Print the node's channels, one per line
+    Channels,
     /// Print the node's ID
     Info,
     /// Pay a BOLT11 invoice, then follow the payment until it settles
@@ -345,6 +351,57 @@ async fn pay(client: &Client, request: Value) -> Result<Payment, Box<dyn Error>>
     }
 }
 
+/// One line for `channel`: its ID, peer, state, amounts, funding and type.
+fn described(channel: &Channel) -> String {
+    let state = match channel.state {
+        ChannelState::Closing => "closing",
+        ChannelState::Offline => "offline",
+        ChannelState::Opening => "opening",
+        ChannelState::Usable => "usable",
+    };
+    let funding = channel.funding.as_ref().map_or_else(
+        || "no funding yet".to_string(),
+        |Funding {
+             txid,
+             vout,
+             confirmations,
+         }| {
+            let depth: Cow<str> = match confirmations {
+                Some(0) => "unconfirmed".into(),
+                Some(1) => "1 confirmation".into(),
+                Some(confirmations) => format!("{confirmations} confirmations").into(),
+                None => "confirmations unknown".into(),
+            };
+            format!("funding {txid}:{vout} {depth}")
+        },
+    );
+    let zero_conf = match channel.zero_conf {
+        Some(true) => "zero-conf",
+        Some(false) => "needs confirmations",
+        None => "zero-conf unknown",
+    };
+    let commitments = match channel.commitments {
+        Some(Commitments::Anchors) => "anchor commitments",
+        Some(Commitments::Other) => "other commitments",
+        Some(Commitments::ZeroFee) => "zero-fee commitments",
+        None => "commitments unknown",
+    };
+    format!(
+        "{} with {}: {state}, {} capacity, {} spendable, {} receivable, {funding}, {zero_conf}, \
+         {commitments}",
+        channel.id, channel.counterparty, channel.capacity, channel.spendable, channel.receivable
+    )
+}
+
+/// What `wallet channels` prints: a line per channel, or one saying there are none.
+fn listed(channels: &[Channel]) -> Vec<String> {
+    if channels.is_empty() {
+        vec!["no channels".to_string()]
+    } else {
+        channels.iter().map(described).collect()
+    }
+}
+
 /// Prints the balance, warning of funds it leaves out and of a chain view older than `max_age`.
 async fn balance(client: &Client, max_age: MaxAge) -> Result<(), Box<dyn Error>> {
     // Read first, so a clock that fails prints no balance; whole seconds, as LDK Node times syncs.
@@ -390,6 +447,12 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
     match cli.command {
         Command::Balance { max_age_secs } => {
             balance(&client, MaxAge(Duration::from_secs(max_age_secs))).await?;
+        }
+        Command::Channels => {
+            let Channels { channels } = client.get("/channels").await?;
+            listed(&channels)
+                .into_iter()
+                .try_for_each(|line| print("the channels", line))?;
         }
         Command::Info => {
             let node: Node = client.get("/node").await?;
@@ -466,7 +529,82 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use wallet_core::amount::Msat;
+
     use super::*;
+
+    fn usable() -> Channel {
+        Channel {
+            id: "01".repeat(32),
+            counterparty: "02".repeat(33),
+            state: ChannelState::Usable,
+            capacity: Msat(74_800_000),
+            spendable: Msat(68_000_000),
+            receivable: Msat(5_800_000),
+            funding: Some(Funding {
+                txid: "ab".repeat(32),
+                vout: 1,
+                confirmations: Some(0),
+            }),
+            zero_conf: Some(true),
+            commitments: Some(Commitments::ZeroFee),
+        }
+    }
+
+    #[test]
+    fn a_channel_is_one_line_of_its_details() {
+        assert_eq!(
+            listed(&[usable()]),
+            [format!(
+                "{} with {}: usable, 74800000 msat capacity, 68000000 msat spendable, 5800000 \
+                 msat receivable, funding {}:1 unconfirmed, zero-conf, zero-fee commitments",
+                "01".repeat(32),
+                "02".repeat(33),
+                "ab".repeat(32)
+            )]
+        );
+    }
+
+    #[test]
+    fn a_wallet_with_no_channel_says_so() {
+        assert_eq!(listed(&[]), ["no channels"]);
+    }
+
+    #[test]
+    fn what_the_daemon_does_not_know_yet_is_said() {
+        let opening = Channel {
+            state: ChannelState::Opening,
+            funding: None,
+            zero_conf: None,
+            commitments: None,
+            ..usable()
+        };
+        let line = described(&opening);
+        assert!(
+            line.ends_with(
+                "opening, 74800000 msat capacity, 68000000 msat spendable, 5800000 msat \
+                 receivable, no funding yet, zero-conf unknown, commitments unknown"
+            ),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn a_funding_says_how_deep_it_is() {
+        let at = |confirmations| {
+            described(&Channel {
+                funding: Some(Funding {
+                    txid: "ab".repeat(32),
+                    vout: 1,
+                    confirmations,
+                }),
+                ..usable()
+            })
+        };
+        assert!(at(Some(1)).contains(":1 1 confirmation,"));
+        assert!(at(Some(6)).contains(":1 6 confirmations,"));
+        assert!(at(None).contains(":1 confirmations unknown,"));
+    }
 
     const ENDS: &[Kind] = &[Kind::PaymentFailed, Kind::PaymentSucceeded];
 

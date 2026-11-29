@@ -378,6 +378,13 @@ fn value(channel: &serde_json::Value) -> Result<u64, Box<dyn Error>> {
         .ok_or("the channel has no value")?)
 }
 
+/// The output of its funding transaction that funds `channel`, as the LSP lists it.
+fn funding_vout(channel: &serde_json::Value) -> Result<u64, Box<dyn Error>> {
+    Ok(channel["funding_txo"]["vout"]
+        .as_u64()
+        .ok_or("the channel has no funding output")?)
+}
+
 /// The txid of the transaction that funds `channel`, as the LSP lists it.
 fn funding_txid(channel: &serde_json::Value) -> Result<&str, Box<dyn Error>> {
     Ok(channel["funding_txo"]["txid"]
@@ -401,6 +408,15 @@ fn unconfirmed(project: &Project, txid: &str) -> Result<bool, Box<dyn Error>> {
     let transaction: serde_json::Value =
         serde_json::from_str(&known.ok_or("bitcoind printed no transaction")?)?;
     Ok(transaction.get("blockhash").is_none())
+}
+
+/// The one channel the wallet lists, as `wallet channels` prints it.
+fn the_wallets_channel(wallet: &Wallet) -> Result<String, Box<dyn Error>> {
+    let listed = wallet.run(&["channels"])?;
+    match listed.lines().collect::<Vec<_>>().as_slice() {
+        [channel] => Ok((*channel).to_string()),
+        channels => Err(format!("the wallet lists {} channels: {listed}", channels.len()).into()),
+    }
 }
 
 /// Whether `channel`, as the LSP lists it, is zero-conf with zero-fee commitments.
@@ -427,6 +443,17 @@ fn the_first_receive_opens_a_jit_channel_and_the_wallet_pays_over_it() -> Result
     let opened = opened_by_lsp(&project)?;
     assert_eq!(opened.len(), 1);
     assert!(zero_conf_and_zero_fee(&opened[0]), "{:#}", opened[0]);
+    // The same from the wallet's side, its funding still unmined.
+    let channel = the_wallets_channel(&wallet)?;
+    assert!(
+        channel.contains(": usable, 53900000 msat capacity,")
+            && channel.ends_with(&format!(
+                "funding {}:{} unconfirmed, zero-conf, zero-fee commitments",
+                funding_txid(&opened[0])?,
+                funding_vout(&opened[0])?
+            )),
+        "{channel}"
+    );
 
     // The send crosses the LSP's hop to the payer, which costs 1,000 msat.
     let invoice = project.node("payer", &["bolt11-receive", "10000sat", "-d", "e2e"])?;
@@ -477,6 +504,18 @@ fn a_receive_past_the_channels_room_after_a_restart_is_spliced_into_it()
         unconfirmed(&project, txid)?,
         "the splice confirmed before this check"
     );
+    // The wallet's side lists the splice as its one channel's funding too.
+    let channel = the_wallets_channel(&wallet)?;
+    assert!(
+        channel.contains(&format!(
+            ": usable, {} msat capacity,",
+            spliced_value * 1_000
+        )) && channel.ends_with(&format!(
+            "funding {txid}:{} unconfirmed, zero-conf, zero-fee commitments",
+            funding_vout(&spliced)?
+        )),
+        "{channel}"
+    );
     assert_eq!(
         wallet.run(&["balance"])?,
         "68000000 msat spendable, 0 msat pending"
@@ -513,6 +552,11 @@ fn a_buy_made_before_the_channel_and_over_its_limit_fails_back_without_a_second_
     // Over the channel's 52,900,000 msat HTLC maximum, which the LSP checks before splicing.
     payment_fails(&project, &second.invoice)?;
     assert_eq!(the_channels_value(&project)?, 53_900);
+    let channel = the_wallets_channel(&wallet)?;
+    assert!(
+        channel.contains(": usable, 53900000 msat capacity,"),
+        "{channel}"
+    );
     assert_eq!(
         wallet.run(&["balance"])?,
         "49000000 msat spendable, 0 msat pending"

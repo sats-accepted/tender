@@ -52,6 +52,108 @@ pub struct Balance {
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
+pub enum ChannelState {
+    Closing,
+    Offline,
+    Opening,
+    Usable,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Commitments {
+    Anchors,
+    Other,
+    ZeroFee,
+}
+
+/// A channel as the daemon writes it, before it is checked.
+#[derive(Deserialize)]
+struct ChannelFields {
+    channel_id: String,
+    counterparty: String,
+    state: ChannelState,
+    #[serde(deserialize_with = "msat")]
+    capacity_msat: Msat,
+    #[serde(deserialize_with = "msat")]
+    spendable_msat: Msat,
+    #[serde(deserialize_with = "msat")]
+    receivable_msat: Msat,
+    funding_txid: Option<String>,
+    funding_vout: Option<u32>,
+    confirmations: Option<u32>,
+    zero_conf: Option<bool>,
+    commitments: Option<Commitments>,
+}
+
+/// A channel the daemon listed.
+#[derive(Debug, Deserialize)]
+#[serde(try_from = "ChannelFields")]
+pub struct Channel {
+    pub id: String,
+    pub counterparty: String,
+    pub state: ChannelState,
+    pub capacity: Msat,
+    pub spendable: Msat,
+    pub receivable: Msat,
+    pub funding: Option<Funding>,
+    pub zero_conf: Option<bool>,
+    pub commitments: Option<Commitments>,
+}
+
+/// The output that funds a channel, and its confirmations where the daemon knows them.
+#[derive(Debug)]
+pub struct Funding {
+    pub txid: String,
+    pub vout: u32,
+    pub confirmations: Option<u32>,
+}
+
+/// A channel whose funding names its transaction or its output without the other.
+#[derive(Debug, thiserror::Error)]
+#[error("channel {channel_id} names a funding txid or vout without the other")]
+pub struct HalfAFunding {
+    channel_id: String,
+}
+
+impl TryFrom<ChannelFields> for Channel {
+    type Error = HalfAFunding;
+
+    fn try_from(fields: ChannelFields) -> Result<Self, HalfAFunding> {
+        let funding = match (fields.funding_txid, fields.funding_vout) {
+            (Some(txid), Some(vout)) => Some(Funding {
+                txid,
+                vout,
+                confirmations: fields.confirmations,
+            }),
+            (None, None) => None,
+            _ => {
+                return Err(HalfAFunding {
+                    channel_id: fields.channel_id,
+                });
+            }
+        };
+        Ok(Self {
+            id: fields.channel_id,
+            counterparty: fields.counterparty,
+            state: fields.state,
+            capacity: fields.capacity_msat,
+            spendable: fields.spendable_msat,
+            receivable: fields.receivable_msat,
+            funding,
+            zero_conf: fields.zero_conf,
+            commitments: fields.commitments,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+pub struct Channels {
+    pub channels: Vec<Channel>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
 pub enum InvoiceState {
     Expired,
     Open,
@@ -158,6 +260,36 @@ impl From<&str> for Kind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn channel(funding: &str) -> Result<Channel, serde_json::Error> {
+        serde_json::from_str(&format!(
+            r#"{{"channel_id":"01","counterparty":"02","state":"usable","capacity_msat":"3",
+            "spendable_msat":"2","receivable_msat":"1",{funding},"confirmations":null,
+            "zero_conf":null,"commitments":"zero_fee"}}"#
+        ))
+    }
+
+    #[test]
+    fn a_channel_funded_by_an_output_reads_with_it() {
+        let read = channel(r#""funding_txid":"ab","funding_vout":1"#).unwrap();
+        let funding = read.funding.unwrap();
+        assert_eq!((funding.txid.as_str(), funding.vout), ("ab", 1));
+        assert!(
+            channel(r#""funding_txid":null,"funding_vout":null"#)
+                .unwrap()
+                .funding
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_funding_txid_without_its_vout_is_refused_naming_the_channel() {
+        let refused = channel(r#""funding_txid":"ab","funding_vout":null"#).unwrap_err();
+        assert!(
+            refused.to_string().contains("channel 01 names"),
+            "{refused}"
+        );
+    }
 
     #[test]
     fn an_amount_is_a_string_of_digits_and_nothing_else() {

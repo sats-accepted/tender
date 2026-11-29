@@ -250,9 +250,9 @@ one commit, which changes `src/event.rs` and moves `src/lib.rs` after its
 line 140 down by two), LDK
 `d7a9806` (`v0.3-rc3`, which it pins) unless another revision is named, BOLTs `1914628`, BIP 39 `0d1b892` and
 `bdk_wallet` 3.2.0, which the wallet's `Cargo.lock` resolves. The text
-cited reads the same at the wallet's pin, LDK Node `6d07004` on LDK
-`63710873e`, where `channelmanager.rs` lines sit up to 22 lower (spec 00,
-Evidence).
+cited reads the same at the wallet's pin, LDK Node `98e4856` on LDK
+`b1048f044`, where `channelmanager.rs` lines sit up to 75 lower and
+`channel.rs` lines up to 23 (spec 00, Evidence).
 
 - LDK Node's seed file is 64 bytes from `getrandom`, created `create_new`
   with mode 0400 (`read_or_generate_seed_file`, `src/io/utils.rs:64-100`,

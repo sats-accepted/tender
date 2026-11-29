@@ -11,8 +11,8 @@ workspace = true
 [dependencies]
 # Spec 00, Constraints: upstream main 0fc5565 plus our patches (PaymentReceiveFailed, the LSP's
 # LSPS2 splice), on our rust-lightning fork (its LSPS2 splice, accept_underpaying_htlcs kept
-# across a restart), all to be offered upstream.
-ldk-node = { git = "https://github.com/amackillop/ldk-node", rev = "6d0700473e5bc46943daccfd8eef6ba735b92864", default-features = false, features = ["chain-electrum", "storage-filesystem"] }
+# across a restart, queued forwards listed in ChannelDetails), all to be offered upstream.
+ldk-node = { git = "https://github.com/amackillop/ldk-node", rev = "98e48564207f8374f10098db1f1ad35c57802c18", default-features = false, features = ["chain-electrum", "storage-filesystem"] }
 # Spec 01, The wallet's store: bundled SQLite 3.54.1, past RUSTSEC-2026-0459.
 rusqlite = { version = "0.41", features = ["bundled"] }
 thiserror = "2"

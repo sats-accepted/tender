@@ -520,14 +520,18 @@ read on 2026-11-22 or later say so.
   from its config (`ldk-server/src/main.rs:160-161`), and builds its LSPS2
   service only with the `experimental-lsps2-support` feature
   (`ldk-server/Cargo.toml:40`, `main.rs:261-264`).
-- The LSP's LDK Server is `83bd14d` on the maintainer's fork
-  (`github.com/amackillop/ldk-server`, branch `wallet-main`): `d7e7a2e`
-  plus three commits. The last two build it against the wallet's LDK Node,
-  `5138502` in `421525d` and `6d07004` in `83bd14d`, with no code change
-  (`ldk-server/Cargo.toml:16`), and patch the upstream rust-lightning that
-  bitcoin-payment-instructions pulls in to the fork LDK Node pins
-  (`Cargo.toml:14-19`), so its `Cargo.lock` resolves `lightning` only at
-  `63710873e`. The first, `da5496a`, built it
+- The LSP's LDK Server is `16d6d36` (read 2026-11-29) on the maintainer's
+  fork (`github.com/amackillop/ldk-server`, branch `wallet-main`):
+  `d7e7a2e` plus six commits. Three build it against the wallet's LDK Node,
+  `5138502` in `421525d`, `6d07004` in `83bd14d` and `98e4856` in
+  `7061f23` (`ldk-server/Cargo.toml:16`), and patch the upstream
+  rust-lightning that bitcoin-payment-instructions pulls in to the fork
+  LDK Node pins (`Cargo.toml:14-19`), so its `Cargo.lock` resolves
+  `lightning` only at `b1048f044`. `7061f23` fills LDK Node's new
+  `splice_fallback` with `OpenChannel`, and `16d6d36` reads it from
+  `[liquidity.lsps2_service] splice_fallback` instead, `"open_channel"`
+  unless set (`ldk-server/src/util/config.rs:1102-1169`); `a68e762` changes
+  only its docs. The first, `da5496a`, built it
   against LDK Node `ef03aee` and adapts LDK Server to main's API: a JIT
   receive that sets a per-request fee limit is refused, the limit moves
   to `liquidity.lsps2_max_total_lsp_fee_limit_msat`, and a manual claim
@@ -782,11 +786,15 @@ read on 2026-11-22 or later say so.
   covers all of them (`2103-2126`). Inference: a wallet that
   reads the store on each event, and takes failures from that event, sees
   every settlement and every failure without polling.
-- The wallet's LDK Node is `6d07004` (read 2026-11-27) on the maintainer's
+- The wallet's LDK Node is `98e4856` (read 2026-11-29) on the maintainer's
   fork (`github.com/amackillop/ldk-node`, branch `wallet-main`):
-  `5138502` (read 2026-11-26) with its rust-lightning pin moved, the only
-  change (`git diff 5138502 6d07004` touches `Cargo.toml` alone), so the
-  lines cited at `5138502` hold. `5138502` is upstream main
+  `5138502` (read 2026-11-26) plus five commits, `6d07004` to `98e4856`,
+  that move its rust-lightning pin and change the LSP's LSPS2 service.
+  Outside tests they change only `Cargo.toml`,
+  `src/liquidity/service/lsps2.rs`, a re-export in `src/liquidity/mod.rs`
+  and the FFI mirror of an LDK enum in `src/ffi/types.rs`
+  (`git diff 5138502 98e4856`), so the lines cited at `5138502` hold
+  outside `src/liquidity/service/lsps2.rs`. `5138502` is upstream main
   `0fc5565` (2026-11-19) plus one commit, to be offered upstream, that
   queues `Event::PaymentReceiveFailed` from LDK's `HTLCHandlingFailed` with
   a `Receive` type, carrying a `PaymentReceiveFailureReason` that names LDK
@@ -813,10 +821,19 @@ read on 2026-11-22 or later say so.
   only `lightning/src/util/config.rs`, and adds a note under
   `pending_changelog/`. It replaces line 638 and adds 833, 849 and 860, so
   of the lines these specs cite there only `reject_inbound_splices` moves,
-  from 1152 to 1155. All three pins build the same `UserConfig` for
+  from 1152 to 1155. `98e4856` resolves `b1048f044`, `63710873e` plus
+  fixes to lightning-liquidity's LSPS2 service and a commit that lists
+  forwards queued for a channel in `ChannelDetails`, which outside tests
+  and lightning-liquidity changes `lightning/src/ln/channel.rs`,
+  `channel_state.rs` and `channelmanager.rs`. It inserts lines and edits
+  none these specs cite, so the cited text reads the same, lower than at
+  `d7a9806`: in `channel.rs` past line 338 by up to 23 lines, in
+  `channel_state.rs` outside its tests by up to 18, and in
+  `channelmanager.rs` by up to 75 (22 by `9080ec8ed`, then 53 more past
+  line 4104). All three pins build the same `UserConfig` for
   zero-fee commitments and inbound splices (`src/config.rs:514-519` at
-  `179b4b2`, `600-605` at `ef03aee` and `5138502`). The LSP runs `6d07004`
-  through LDK Server `83bd14d`. The receive-failed commit changes no
+  `179b4b2`, `600-605` at `ef03aee` and `5138502`). The LSP runs `98e4856`
+  through LDK Server `16d6d36`. The receive-failed commit changes no
   message to a peer. LDK raises `HTLCHandlingFailed` for every inbound HTLC
   it fails back, `fail_htlc_backwards` included
   (`lightning/src/ln/channelmanager.rs:9366-9390` and
@@ -986,13 +1003,16 @@ read on 2026-11-22 or later say so.
   feerate would bring back the disagreement this spec rejects. Settled by an
   LDK Node hook that refuses an inbound channel by type, or a check once the
   channel exists and what the wallet does on a mismatch.
-- **Leaving the forks.** Both ends run the fork's LDK Node `6d07004` on
-  the fork's rust-lightning `63710873e`, and the LSP a fork of LDK Server
+- **Leaving the forks.** Both ends run the fork's LDK Node `98e4856` on
+  the fork's rust-lightning `b1048f044`, and the LSP a fork of LDK Server
   built against it (Evidence). Settled when upstream rust-lightning takes
-  the lightning-liquidity commits and the `accept_underpaying_htlcs` fix,
-  upstream LDK Node takes the `PaymentReceiveFailed` commit and the LSP's
-  patches on an LDK with them, and upstream LDK Server pins a revision with
-  all of it. Either end's move needs its event queue drained first, since
+  the lightning-liquidity commits (one, `d732a04f3`, is upstream's
+  `d23310300` already), the `accept_underpaying_htlcs` fix and the queued
+  forwards in `ChannelDetails` (odd type 7 of `OutboundHTLCStateDetails`,
+  which only the fork claims), upstream LDK Node takes the
+  `PaymentReceiveFailed` commit and the LSP's patches on an LDK with them,
+  `LSPS2ServiceConfig::splice_fallback` among them, and upstream LDK Server
+  pins a revision with all of it and reads that setting. Either end's move needs its event queue drained first, since
   only the fork reads variant 255. If upstream stores the flag under
   another TLV than 17, the wallet's channel reads it back as off; if it
   gives 17 to a field of another type, the channel may fail to decode.

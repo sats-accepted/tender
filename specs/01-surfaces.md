@@ -423,7 +423,7 @@ its BOLT11 send, read on 2026-11-19, and the lines cited at LDK Node
   5 s timeout (`min_lease_validity_secs`, `opening_fee_params_valid_for`,
   `mod.rs:133-155`), and the LSP's LDK Node quotes 48 hours ahead
   (`LSPS2_GETINFO_REQUEST_EXPIRY`, `src/liquidity/service/lsps2.rs:42` at
-  `5138502`, as at its `6d07004`;
+  `5138502`, as at its `98e4856`;
   24 hours at `179b4b2`, extended in `cb8f52f`).
 - rusqlite 0.41.1 with its `bundled` feature builds `libsqlite3-sys` 0.39.1,
   which bundles SQLite 3.54.1 (`sqlite3/sqlite3.h:149`), both crates under

@@ -361,12 +361,46 @@ fn refused(wallet: &Wallet, amount_msat: &str) -> Result<String, Box<dyn Error>>
 
 /// The value of the one channel the LSP opened to the wallet.
 fn the_channels_value(project: &Project) -> Result<u64, Box<dyn Error>> {
-    match opened_by_lsp(project)?.as_slice() {
-        [channel] => Ok(channel["channel_value_sats"]
-            .as_u64()
-            .ok_or("the channel has no value")?),
-        channels => Err(format!("the LSP opened {} channels", channels.len()).into()),
-    }
+    value(&the_channel(project)?)
+}
+
+/// The one channel the LSP opened to the wallet, as the LSP lists it.
+fn the_channel(project: &Project) -> Result<serde_json::Value, Box<dyn Error>> {
+    <[_; 1]>::try_from(opened_by_lsp(project)?)
+        .map(|[channel]| channel)
+        .map_err(|channels| format!("the LSP opened {} channels", channels.len()).into())
+}
+
+/// `channel`'s value in satoshis, as the LSP lists it.
+fn value(channel: &serde_json::Value) -> Result<u64, Box<dyn Error>> {
+    Ok(channel["channel_value_sats"]
+        .as_u64()
+        .ok_or("the channel has no value")?)
+}
+
+/// The txid of the transaction that funds `channel`, as the LSP lists it.
+fn funding_txid(channel: &serde_json::Value) -> Result<&str, Box<dyn Error>> {
+    Ok(channel["funding_txo"]["txid"]
+        .as_str()
+        .ok_or("the channel has no funding transaction")?)
+}
+
+/// Whether `txid` is in no block yet, once bitcoind knows the transaction.
+fn unconfirmed(project: &Project, txid: &str) -> Result<bool, Box<dyn Error>> {
+    let mut known = None;
+    until("the transaction to reach bitcoind", WAIT, || {
+        match project.bitcoin_cli(&["getrawtransaction", txid, "true"]) {
+            Ok(output) => known = Some(output),
+            // RPC_INVALID_ADDRESS_OR_KEY: bitcoind has not seen it yet.
+            Err(wallet_regtest::Error::Failed { stderr, .. })
+                if stderr.contains("error code: -5") => {}
+            Err(error) => return Err(error),
+        }
+        Ok(known.is_some())
+    })?;
+    let transaction: serde_json::Value =
+        serde_json::from_str(&known.ok_or("bitcoind printed no transaction")?)?;
+    Ok(transaction.get("blockhash").is_none())
 }
 
 /// Whether `channel`, as the LSP lists it, is zero-conf with zero-fee commitments.
@@ -416,7 +450,8 @@ fn a_receive_past_the_channels_room_after_a_restart_is_spliced_into_it()
 -> Result<(), Box<dyn Error>> {
     let (project, mut wallet) = with_a_channel()?;
     // 49,000 sat forwarded plus the LSP's 10% over-provisioning.
-    assert_eq!(the_channels_value(&project)?, 53_900);
+    let opened = the_channel(&project)?;
+    assert_eq!(value(&opened)?, 53_900);
     // The open spent the harness LSP's one coin; a splice spends only confirmed ones.
     project.mine(1)?;
     lsp_at_tip(&project)?;
@@ -432,8 +467,16 @@ fn a_receive_past_the_channels_room_after_a_restart_is_spliced_into_it()
         "received 19000000 msat, the LSP withheld 1000000 msat"
     );
     // At least: LDK's splice-in adds no less than asked, and its coin selection can add more.
-    let value = the_channels_value(&project)?;
-    assert!(value >= 53_900 + 20_900, "{value}");
+    let spliced = the_channel(&project)?;
+    let spliced_value = value(&spliced)?;
+    assert!(spliced_value >= 53_900 + 20_900, "{spliced_value}");
+    // LDK lists a splice as the funding only once both ends have sent splice_locked.
+    let txid = funding_txid(&spliced)?;
+    assert_ne!(txid, funding_txid(&opened)?);
+    assert!(
+        unconfirmed(&project, txid)?,
+        "the splice confirmed before this check"
+    );
     assert_eq!(
         wallet.run(&["balance"])?,
         "68000000 msat spendable, 0 msat pending"

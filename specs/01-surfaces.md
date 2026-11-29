@@ -146,6 +146,7 @@ that can dial a Unix socket.
   |---|---|---|
   | `/node` | `GET` | The node: `id`, its public key |
   | `/balance` | `GET` | `spendable_msat`, `pending_msat` (spec 00, One balance), `uncounted`, whether funds of a closing or closed channel, or on chain, are left out because no splice has brought them into the channel yet, and `synced_at`, when its chain view last synced |
+  | `/channels` | `GET` | The node's channels, the one with the LSP among them: `channel_id`, `counterparty`, the peer's node ID, `state`, one of `opening`, `usable`, `offline` (ready but not live: its peer not connected or the channel not yet reestablished) or `closing` (a cooperative close begun and not yet signed; a channel whose close is signed or forced is not listed), `capacity_msat`, `spendable_msat` and `receivable_msat`, `funding_txid`, `funding_vout` and `confirmations`, the splice's once a splice locks and null until the funding is negotiated (`confirmations` also where LDK Node does not report it), `zero_conf`, whether its current funding locks unconfirmed, and `commitments`, one of `zero_fee`, `anchors` or `other`, these two null until the node knows them |
   | `/invoices` | `POST` | Makes an invoice from `amount_msat`, `description` and `expiry_secs`, within the daemon's liquidity-fee limit |
   | `/invoices/{payment_hash}` | `GET` | An invoice: `payment_hash`, `bolt11`, `amount_msat`, `description`, `expires_at` and `state`, one of `open`, `paid` or `expired`; once paid, `received_msat` and `withheld_msat`; while open, `failure`, why its latest payment was failed back, as an event gives it |
   | `/payments` | `POST` | Sends to `bolt11` within the routing-fee limit, and `amount_msat` for an invoice that names no amount |
@@ -153,6 +154,11 @@ that can dial a Unix socket.
   | `/events` | `GET` | The event stream |
   | `/openapi.json` | `GET` | An OpenAPI document of the API, generated from the routes it serves |
 
+- `/channels` gives a channel's details, for a client to show on request
+  and to check spec 00's One channel rules against. The balance a client
+  shows is `/balance` alone: a channel's `spendable_msat` and
+  `receivable_msat` are details of it, never shown as a second balance
+  (spec 00, One balance).
 - A `POST` returns without waiting for a payment to settle: `201 Created`,
   the new resource's path in `Location`, and the resource. An invoice is
   returned once it exists, open; a send once the node has accepted it,

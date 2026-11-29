@@ -2,6 +2,7 @@
 //! configuration is pure and tested, the rest only calls LDK Node.
 
 mod balance;
+mod channels;
 mod invoices;
 mod lock;
 mod mnemonic;
@@ -19,6 +20,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub use balance::{BalanceError, BalanceReport};
+pub use channels::{Channel, ChannelState, ChannelsError, Commitments, Funding};
 pub use invoices::{Invoice, InvoiceError, RecordError};
 pub use ldk_node::NodeError;
 use ldk_node::bitcoin::Network;

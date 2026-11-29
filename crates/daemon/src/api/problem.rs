@@ -13,7 +13,7 @@ use serde_json::{Map, Value};
 use utoipa::ToSchema;
 use wallet_core::amount::Msat;
 use wallet_core::report::chain;
-use wallet_node::{BalanceError, InvoiceError, NodeError, PayError, ReceiveError};
+use wallet_node::{BalanceError, ChannelsError, InvoiceError, NodeError, PayError, ReceiveError};
 
 /// Each failure mode the API answers, with its status and wording.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -346,6 +346,15 @@ impl From<BalanceError> for Problem {
     }
 }
 
+impl From<ChannelsError> for Problem {
+    fn from(error: ChannelsError) -> Self {
+        let kind = match &error {
+            ChannelsError::Shutdown(_) => ProblemType::Stopping,
+        };
+        Self::new(kind, Some(&error))
+    }
+}
+
 impl From<InvoiceError> for Problem {
     fn from(error: InvoiceError) -> Self {
         let kind = match &error {
@@ -459,17 +468,26 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn a_balance_cut_short_by_the_runtime_is_the_wallet_stopping() {
+    fn cancelled() -> tokio::task::JoinError {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
-        let cancelled = runtime.block_on(async {
+        runtime.block_on(async {
             let task = tokio::spawn(std::future::pending::<()>());
             task.abort();
             task.await.unwrap_err()
-        });
-        let problem = Problem::from(BalanceError::Shutdown(cancelled));
+        })
+    }
+
+    #[test]
+    fn a_balance_cut_short_by_the_runtime_is_the_wallet_stopping() {
+        let problem = Problem::from(BalanceError::Shutdown(cancelled()));
+        assert_eq!(problem.details().kind, "/problems/stopping");
+    }
+
+    #[test]
+    fn a_channel_list_cut_short_by_the_runtime_is_the_wallet_stopping() {
+        let problem = Problem::from(ChannelsError::Shutdown(cancelled()));
         assert_eq!(problem.details().kind, "/problems/stopping");
     }
 

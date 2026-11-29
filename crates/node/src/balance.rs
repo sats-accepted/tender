@@ -4,7 +4,6 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use ldk_node::lightning::ln::channel_state::ChannelShutdownState;
 use ldk_node::lightning::ln::types::ChannelId;
 use ldk_node::{BalanceDetails, ChannelDetails, LightningBalance};
 use tokio::task::JoinError;
@@ -12,6 +11,7 @@ use wallet_core::amount::{Msat, Sat};
 use wallet_core::balance::{Balance, synced_at};
 
 use crate::Wallet;
+use crate::channels::closing;
 
 #[derive(Debug, thiserror::Error)]
 pub enum BalanceError {
@@ -44,9 +44,7 @@ impl From<&ChannelDetails> for Listed {
         Self {
             id: channel.channel_id,
             outbound: Msat(channel.outbound_capacity_msat),
-            closing: channel
-                .channel_shutdown_state
-                .is_some_and(|state| state != ChannelShutdownState::NotShuttingDown),
+            closing: closing(channel),
         }
     }
 }

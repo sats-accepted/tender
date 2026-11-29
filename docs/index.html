@@ -699,6 +699,7 @@ Invoices and sends are resources, made by a <code>POST</code> to their collectio
 <tbody>
 <tr><td><code>GET /node</code></td><td>The node's ID</td></tr>
 <tr><td><code>GET /balance</code></td><td>Spendable, pending, <code>uncounted</code>, <code>synced_at</code></td></tr>
+<tr><td><code>GET /channels</code></td><td>The node's channels: state, capacity, funding and its depth, zero-conf, commitments</td></tr>
 <tr><td><code>POST /invoices</code>, <code>GET /invoices/{payment_hash}</code></td><td>Make an invoice; read it, open (with why its latest payment failed), paid or expired</td></tr>
 <tr><td><code>POST /payments</code>, <code>GET /payments/{payment_hash}</code></td><td>Send to an invoice; read the send, pending, succeeded or failed (with why)</td></tr>
 <tr><td><code>GET /events</code></td><td>Server-Sent Events: <code>invoice_paid</code>, <code>invoice_expired</code>, <code>invoice_payment_failed</code>, <code>payment_succeeded</code>, <code>payment_failed</code>, <code>lagged</code></td></tr>

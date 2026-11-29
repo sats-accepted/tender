@@ -3,6 +3,7 @@
 
 mod amount;
 mod body;
+mod channels;
 mod events;
 mod invoices;
 mod payments;
@@ -128,6 +129,7 @@ async fn balance(State(served): State<Served>) -> Result<Json<Balance>, Problem>
 fn routes() -> OpenApiRouter<Served> {
     OpenApiRouter::with_openapi(Api::openapi())
         .routes(routes!(balance))
+        .routes(routes!(channels::list))
         .routes(routes!(events::subscribe))
         .routes(routes!(invoices::create))
         .routes(routes!(invoices::read))
@@ -197,6 +199,7 @@ mod tests {
             paths,
             [
                 "/balance",
+                "/channels",
                 "/events",
                 "/invoices",
                 "/invoices/{payment_hash}",

@@ -108,3 +108,5 @@ configs:
       client_trusts_lsp = false
       # Spec 00, One balance: the wallet can send all of its side.
       disable_client_reserve = true
+      # Spec 00, One channel: a buy the LSP cannot splice fails back, never opening a second.
+      splice_fallback = "fail_payment"

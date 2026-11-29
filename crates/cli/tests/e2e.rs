@@ -1,8 +1,9 @@
 //! Spec 00 end to end on regtest, driving the wallet's CLI against its daemon on networks of
 //! its own. The first receive opens a JIT channel from the LSP; then a second one that fits
 //! goes over that channel and the wallet pays over it, or one past its room after the daemon
-//! restarts is spliced into it, or one over its limit is refused. An LSP withholding more than
-//! it quoted is not driven.
+//! restarts is spliced into it, or one over its limit is refused. One bought before the
+//! channel opened and over its limit is failed back by the LSP, which opens no second channel.
+//! An LSP withholding more than it quoted is not driven.
 
 use std::error::Error;
 use std::io::{BufRead, BufReader, Read};
@@ -94,6 +95,15 @@ impl Wallet {
         let mut command = Command::new(env!("CARGO_BIN_EXE_wallet"));
         command.env("WALLET_SOCKET", &self.dirs.socket).args(args);
         command
+    }
+
+    /// Starts `wallet receive amount_msat` with its output piped.
+    fn spawn_receive(&self, amount_msat: &str) -> Result<Running, std::io::Error> {
+        self.command(&["receive", amount_msat])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map(Running)
     }
 
     /// Runs a command to its end and returns what it printed, failing on any error or
@@ -200,6 +210,50 @@ fn lines(stdout: ChildStdout) -> Receiver<String> {
     receiver
 }
 
+/// A `wallet receive` that printed its invoice and waits for the payment.
+struct Receiving {
+    invoice: String,
+    printed: Receiver<String>,
+    receive: Running,
+}
+
+impl Receiving {
+    /// Runs `wallet receive amount_msat` until it prints its invoice.
+    fn new(wallet: &Wallet, amount_msat: &str) -> Result<Self, Box<dyn Error>> {
+        let mut receive = wallet.spawn_receive(amount_msat)?;
+        let printed = lines(receive.0.stdout.take().ok_or("no stdout")?);
+        let invoice = printed
+            .recv_timeout(WAIT)
+            .map_err(|_| "receive printed no invoice")?;
+        Ok(Self {
+            invoice,
+            printed,
+            receive,
+        })
+    }
+
+    /// Has the payer pay the invoice, and returns what the receive printed once the payment
+    /// arrived.
+    fn paid(mut self, project: &Project) -> Result<String, Box<dyn Error>> {
+        project.node("payer", &["bolt11-send", &self.invoice])?;
+        let received = self
+            .printed
+            .recv_timeout(WAIT)
+            .map_err(|_| "receive printed nothing after the invoice")?;
+        if !self.receive.0.wait()?.success() {
+            let mut stderr = String::new();
+            self.receive
+                .0
+                .stderr
+                .take()
+                .ok_or("no stderr")?
+                .read_to_string(&mut stderr)?;
+            return Err(format!("receive failed: {stderr}").into());
+        }
+        Ok(received)
+    }
+}
+
 /// Runs `wallet receive amount_msat`, has the payer pay the invoice it prints, and returns
 /// what it printed once the payment arrived.
 fn receive(
@@ -207,32 +261,26 @@ fn receive(
     project: &Project,
     amount_msat: &str,
 ) -> Result<String, Box<dyn Error>> {
-    let mut receive = Running(
-        wallet
-            .command(&["receive", amount_msat])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?,
-    );
-    let printed = lines(receive.0.stdout.take().ok_or("no stdout")?);
-    let invoice = printed
-        .recv_timeout(WAIT)
-        .map_err(|_| "receive printed no invoice")?;
-    project.node("payer", &["bolt11-send", &invoice])?;
-    let received = printed
-        .recv_timeout(WAIT)
-        .map_err(|_| "receive printed nothing after the invoice")?;
-    if !receive.0.wait()?.success() {
-        let mut stderr = String::new();
-        receive
-            .0
-            .stderr
-            .take()
-            .ok_or("no stderr")?
-            .read_to_string(&mut stderr)?;
-        return Err(format!("receive failed: {stderr}").into());
+    Receiving::new(wallet, amount_msat)?.paid(project)
+}
+
+/// Has the payer pay `invoice`, and waits for the payment to fail.
+fn payment_fails(project: &Project, invoice: &str) -> Result<(), Box<dyn Error>> {
+    let sent = project.node("payer", &["bolt11-send", invoice])?;
+    let id = sent["payment_id"]
+        .as_str()
+        .ok_or("the payer gave no payment id")?;
+    let mut succeeded = false;
+    until("the payer's payment to fail back", WAIT, || {
+        let details = project.node("payer", &["get-payment-details", id])?;
+        let status = details["payment"]["status"].as_str();
+        succeeded = status == Some("SUCCEEDED");
+        Ok(succeeded || status == Some("FAILED"))
+    })?;
+    if succeeded {
+        return Err("the payer's payment succeeded".into());
     }
-    Ok(received)
+    Ok(())
 }
 
 /// The channels the LSP opened, which are the wallet's: the payer opened its own.
@@ -248,19 +296,25 @@ fn opened_by_lsp(project: &Project) -> Result<Vec<serde_json::Value>, Box<dyn Er
         .collect())
 }
 
-/// A network with the wallet on it, after a first receive of 50,000 sat opened its channel.
-fn with_a_channel() -> Result<(Project, Wallet), Box<dyn Error>> {
+/// A network with a wallet on it that has no channel yet.
+fn fresh() -> Result<(Project, Wallet), Box<dyn Error>> {
     let project = Project::up()?;
     project.bootstrap()?;
     let lsp_id = project.lsp_id()?;
     project.connect_payer(&lsp_id)?;
     let wallet = Wallet::new(&project, &lsp_id)?;
-    // The LSP's terms charge their 1,000 sat minimum for the JIT channel.
-    let first = receive(&wallet, &project, "50000000")?;
-    assert_eq!(
-        first,
-        "received 49000000 msat, the LSP withheld 1000000 msat"
-    );
+    Ok((project, wallet))
+}
+
+/// The first receive, of 50,000 sat.
+const FIRST_MSAT: &str = "50000000";
+/// What it prints: the LSP's terms charge their 1,000 sat minimum for the JIT channel.
+const FIRST_RECEIVED: &str = "received 49000000 msat, the LSP withheld 1000000 msat";
+
+/// A network with the wallet on it, after a first receive of 50,000 sat opened its channel.
+fn with_a_channel() -> Result<(Project, Wallet), Box<dyn Error>> {
+    let (project, wallet) = fresh()?;
+    assert_eq!(receive(&wallet, &project, FIRST_MSAT)?, FIRST_RECEIVED);
     Ok((project, wallet))
 }
 
@@ -280,13 +334,7 @@ fn lsp_at_tip(project: &Project) -> Result<(), Box<dyn Error>> {
 /// Runs `wallet receive amount_msat`, which must be refused before it prints an invoice, and
 /// returns what it wrote to stderr.
 fn refused(wallet: &Wallet, amount_msat: &str) -> Result<String, Box<dyn Error>> {
-    let mut receive = Running(
-        wallet
-            .command(&["receive", amount_msat])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?,
-    );
+    let mut receive = wallet.spawn_receive(amount_msat)?;
     let status = exited(
         &mut receive,
         "wallet receive",
@@ -403,5 +451,28 @@ fn a_receive_over_the_channels_limit_is_refused_without_a_splice() -> Result<(),
     // The 53,900 sat channel less the 1,000 sat reserve the wallet asks of the LSP.
     assert!(stderr.contains("\n  limit_msat: 52900000\n"), "{stderr}");
     assert_eq!(the_channels_value(&project)?, 53_900);
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs Docker and just images; run with just e2e"]
+fn a_buy_made_before_the_channel_and_over_its_limit_fails_back_without_a_second_channel()
+-> Result<(), Box<dyn Error>> {
+    let (project, wallet) = fresh()?;
+    // Both are bought while the wallet has no channel, so it refuses neither.
+    let first = Receiving::new(&wallet, FIRST_MSAT)?;
+    let second = Receiving::new(&wallet, "60000000")?;
+    assert_eq!(first.paid(&project)?, FIRST_RECEIVED);
+    // Confirmed coins, so only the LSP's splice_fallback keeps it from a second channel.
+    project.mine(1)?;
+    lsp_at_tip(&project)?;
+
+    // Over the channel's 52,900,000 msat HTLC maximum, which the LSP checks before splicing.
+    payment_fails(&project, &second.invoice)?;
+    assert_eq!(the_channels_value(&project)?, 53_900);
+    assert_eq!(
+        wallet.run(&["balance"])?,
+        "49000000 msat spendable, 0 msat pending"
+    );
     Ok(())
 }

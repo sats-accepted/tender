@@ -56,6 +56,7 @@ let
   reduce = dirs: lib.filter (d: !lib.any (o: o != d && lib.elem d (closure (pathDeps o))) dirs) dirs;
 
   cargoFiles = [
+    (root + "/.cargo/config.toml")
     (root + "/Cargo.toml")
     (root + "/Cargo.lock")
   ];
@@ -113,7 +114,11 @@ let
     src = lib.fileset.toSource {
       inherit root;
       fileset = lib.fileset.unions (
-        [ (root + "/Cargo.toml") ] ++ map (m: craneLib.fileset.commonCargoSources (root + "/${m}")) members
+        [
+          (root + "/.cargo/config.toml")
+          (root + "/Cargo.toml")
+        ]
+        ++ map (m: craneLib.fileset.commonCargoSources (root + "/${m}")) members
       );
     };
     cargoLock = unversionedLock;

@@ -10,10 +10,10 @@
     crane.url = "github:ipetkov/crane";
     flake-utils.url = "github:numtide/flake-utils";
     # Spec 00, Constraints: pre-release, pinned to the commit its Evidence was read at.
-    # Upstream d7e7a2e plus commits that build it against our LDK Node fork and expose its
-    # LSPS2 splice_fallback.
+    # Upstream d7e7a2e plus commits that build it against our LDK Node wallet-0.3 fork and
+    # expose its LSPS2 splice_fallback and splice min-depth settings.
     ldk-server = {
-      url = "github:amackillop/ldk-server/16d6d361bb93da8ae77313a8b360ba306bd98b79";
+      url = "github:amackillop/ldk-server/86a22ab31f9334472ce03446ef3a76c1172f79d3";
       flake = false;
     };
   };

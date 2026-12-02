@@ -100,6 +100,8 @@ pub fn config(settings: &Settings) -> Config {
         network: Network::Regtest,
         listening_addresses: None,
         trusted_peers_0conf: lsp.clone(),
+        inbound_splice_min_depth: Some(0),
+        outbound_splice_min_depth: Some(0),
         lsps2_max_total_lsp_fee_limit_msat: Some(settings.max_liquidity_fee.0.0),
         anchor_channels_config: AnchorChannelsConfig {
             trusted_peers_no_reserve: lsp,
@@ -615,5 +617,12 @@ mod tests {
     #[test]
     fn state_lives_in_the_data_dir() {
         assert_eq!(config(&settings()).storage_dir_path, "/wallet");
+    }
+
+    #[test]
+    fn splices_lock_at_zero_confirmations() {
+        let cfg = config(&settings());
+        assert_eq!(cfg.inbound_splice_min_depth, Some(0));
+        assert_eq!(cfg.outbound_splice_min_depth, Some(0));
     }
 }

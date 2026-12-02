@@ -93,7 +93,7 @@ footer { margin-top: 3rem; font-size: .9rem; color: var(--muted); }
 <h1>Wallet, explained</h1>
 <p class="lede">How a self-custodial Lightning wallet with one channel and one balance is put
 together, why it is built this way, and where it sits among Lightning wallets.</p>
-<p class="stamp">Checked against the code at <code class="commit" id="checked-against">cb94675</code>. The
+<p class="stamp">Checked against the code at <code class="commit" id="checked-against">c44705f</code>. The
 <a href="../specs/00-overview.md">specs</a> hold the rules and their Evidence; this page is
 the map.</p>
 </header>
@@ -146,8 +146,8 @@ from one LSP, a Lightning node that runs
 to the wallets that connect to it.</p>
 <p>The bar is Phoenix: one channel to the LSP, a single balance, and a first receive that
 works without the user knowing what a channel is. The LSP opens that channel at zero
-confirmations when the first payment arrives, and is meant to grow it by splicing from
-then on, never by opening a second one. Every fee the LSP or the network can charge is
+confirmations when the first payment arrives, and grows it by splicing from then on, never
+by opening a second one. Every fee the LSP or the network can charge is
 checked against a limit the user sets before the wallet accepts it, and every amount is an
 integer with its unit in its type: <code>Msat</code>, <code>Sat</code>.</p>
 <figure>
@@ -239,7 +239,7 @@ dependency graph, though the core uses none of them.</li>
 <text x="115" y="272" text-anchor="middle" class="small">pure: no I/O, no clock</text>
 <rect x="480" y="230" width="170" height="56" rx="6" class="box"/>
 <text x="565" y="254" text-anchor="middle">LDK Node (fork)</text>
-<text x="565" y="272" text-anchor="middle" class="small">on LDK 0.3-rc3</text>
+<text x="565" y="272" text-anchor="middle" class="small">on LDK 0.3-rc4</text>
 <line x1="115" y1="86" x2="115" y2="228" class="edge" marker-end="url(#a2)"/>
 <line x1="340" y1="86" x2="340" y2="128" class="edge" marker-end="url(#a2)"/>
 <line x1="290" y1="86" x2="160" y2="228" class="edge" marker-end="url(#a2)"/>
@@ -317,8 +317,13 @@ binding can call the library from its own async code (<code class="commit">12614
 The library installs no signal handler and owns no runtime; cancelling is dropping a future.
 <code>Wallet::subscribe</code> gives every surface the same event stream.</p>
 <p><strong>walletd</strong> reads flags, each settable by a <code>WALLET_*</code> variable, and
-no file. It sets its umask to 077, starts the wallet, and only then binds its socket, by
-default <code>$XDG_RUNTIME_DIR/wallet/walletd.sock</code>. On SIGINT or SIGTERM it stops taking
+no file. Before its first run, <code>walletd init</code> creates the BIP39 mnemonic (mode 0400)
+or <code>walletd restore</code> imports one, and <code>walletd show-seed</code> prints it; a plain
+start refuses a missing or group/other-accessible mnemonic file (<code class="commit">e841570</code>,
+<code class="commit">3d6e7ca</code>, <code class="commit">6b89337</code>;
+<a href="../specs/02-keys.md">spec 02</a>). On start it sets its umask to 077, starts the
+wallet, and only then binds its socket, by default
+<code>$XDG_RUNTIME_DIR/wallet/walletd.sock</code>. On SIGINT or SIGTERM it stops taking
 connections, ends every event stream and stops the node; a second signal quits at once
 (<a href="../crates/daemon/src/main.rs"><code>main.rs</code></a>).</p>
 <p><strong>The CLI</strong> starts no node. Each command is a few HTTP requests over the
@@ -376,8 +381,9 @@ invoice is a plain one and the LSP takes only its routing fee. Each channel is j
 two that are each too small do not add up, since nothing makes a payer split a payment
 between them (<code class="commit">d9a6600</code>). Otherwise the wallet buys inbound capacity
 under LSPS2 (bLIP-52): the invoice routes through a short channel ID the LSP hands out, and
-when the payment reaches the LSP it opens a channel to the wallet at zero confirmations and
-forwards the payment, less its opening fee.</p>
+when the payment reaches the LSP it opens a channel to the wallet at zero confirmations, or
+splices that capacity into the existing channel at zero confirmations, and forwards the
+payment less its opening fee.</p>
 <figure>
 <svg viewBox="0 0 680 400" role="img" aria-label="A first receive: the wallet buys through LSPS2 within its fee limit and gets an invoice; the payer pays it; the LSP opens a zero-conf channel and forwards the amount less its fee; the wallet claims only if the fee withheld is at most the fee it bought.">
 <defs><marker id="a4" viewBox="0 0 8 8" refX="7" refY="4" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" orient="auto"><path d="M0,0 L8,4 L0,8 z" class="head"/></marker><marker id="a4h" viewBox="0 0 8 8" refX="7" refY="4" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" orient="auto"><path d="M0,0 L8,4 L0,8 z" class="head fill-accent"/></marker></defs>
@@ -483,24 +489,29 @@ than any quote stays valid, from an outage
 </div>
 <h4>Today and the spec</h4>
 <div class="block today">
-<p>Spec 00 has the LSP answer a buy on a wallet that already has a channel by splicing into
-it, at zero confirmations, what it would have opened a channel with, the option proposed for bLIP-52 in
-<a href="https://github.com/lightning/blips/pull/65">lightning/blips#65</a>; the wire is the
-same either way, so the wallet checks both alike. The LSP runs LDK Node's LSPS2 service, which
-has no splice branch, so a receive that outgrows the channel gets a second channel
-(<code class="commit">d9a6600</code>).</p>
+<p>The LSP runs our forks of rust-lightning, LDK Node and LDK Server, which implement the
+splice option proposed for bLIP-52 in
+<a href="https://github.com/lightning/blips/pull/65">lightning/blips#65</a>
+(<code class="commit">e131eeb</code>, <code class="commit">f9cace1</code>,
+<code class="commit">c44705f</code>): a buy on a wallet that already has a channel splices
+into it at zero confirmations, and <code>splice_fallback = "fail_payment"</code> fails back
+any buy that cannot be spliced rather than opening a second channel
+(<code class="commit">2a9f00e</code>). The wire is the same as an open, so the wallet checks
+both alike.</p>
 <p>The splice cannot do everything an open does. LDK forwards over a splice's new capacity only
 once both ends have sent <code>splice_locked</code>, which they do at once at zero
-confirmations, where the proposal forwards after <code>tx_signatures</code>. And LDK fixes a
-channel's in-flight cap at its opening value, so spec 00 has the wallet refuse a receive above
-the channel's in-flight cap, naming it, rather than buy a splice no payment that size
-can cross (<a href="../specs/00-overview.md#failure-modes">spec 00, Failure Modes</a>).</p>
+confirmations, where the proposal forwards after <code>tx_signatures</code>; if the wallet
+disconnects right after signing, the LSP holds the forward in persisted state until
+<code>channel_reestablish</code>. And LDK fixes a channel's in-flight cap at its opening
+value, so the wallet refuses a receive above that cap, naming it, before buying a splice no
+payment that size can cross (<code class="commit">7cf868f</code>;
+<a href="../specs/00-overview.md#failure-modes">spec 00, Failure Modes</a>).</p>
 </div>
 <figure>
-<svg viewBox="0 0 680 260" role="img" aria-label="A receive larger than the channel's room. Today the LSP opens a second channel, at a second opening fee and on-chain transaction, so the wallet has two. In the spec the LSP splices what it would have opened into the one channel at zero confirmations, and the wallet keeps one channel.">
+<svg viewBox="0 0 680 260" role="img" aria-label="A receive larger than the channel's room. Upstream LSPS2 opens a second channel, at a second opening fee and on-chain transaction, so the wallet has two. This wallet's LSP splices what it would have opened into the one channel at zero confirmations, and the wallet keeps one channel.">
 <defs><marker id="a7" viewBox="0 0 8 8" refX="7" refY="4" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" orient="auto"><path d="M0,0 L8,4 L0,8 z" class="head"/></marker></defs>
-<text x="165" y="20" text-anchor="middle">Today: a second channel</text>
-<text x="505" y="20" text-anchor="middle">Spec 00: a splice into the one channel</text>
+<text x="165" y="20" text-anchor="middle">Upstream LSPS2: a second channel</text>
+<text x="505" y="20" text-anchor="middle">This wallet: a splice into the one channel</text>
 <rect x="20" y="60" width="80" height="100" rx="6" class="box core"/>
 <text x="60" y="114" text-anchor="middle">wallet</text>
 <rect x="230" y="60" width="80" height="100" rx="6" class="box shell"/>
@@ -568,7 +579,7 @@ find the earlier attempt's reason (<a href="../specs/01-surfaces.md#invoices-and
 <div class="block today">
 <p>Spec 00 has the wallet route from a Rapid Gossip Sync snapshot, so a cold start can pay at
 once. The wallet sets no gossip source, so LDK Node falls back to gossip from its peers, and
-its only peer is the LSP (<code>src/builder.rs:2387</code> at LDK Node <code>ef03aee</code>).
+its only peer is the LSP (<code>src/builder.rs:2387</code> at LDK Node <code>ed9f725</code>).
 On regtest the only route is through the LSP anyway.</p>
 </div>
 <p class="refs">Rules: <a href="../specs/00-overview.md#routing">spec 00, Routing</a>,
@@ -603,9 +614,10 @@ set the LSP, a revoked commitment could go unpunished
 <h4>Today and the spec</h4>
 <div class="block today">
 <p>Spec 00 splices on-chain funds into the channel and on-chain sends out of it, so there is no
-second balance. Nothing splices, so funds of a closing or closed channel and funds on chain
-are left out; <code>uncounted</code> says some exist, and the CLI warns. Adding LDK's claimable
-balances instead would count funds twice around a close (<code class="commit">6b0522e</code>).</p>
+second balance. Nothing splices the wallet's own on-chain coins yet, so funds of a closing or
+closed channel and funds on chain are left out; <code>uncounted</code> says some exist, and the
+CLI warns. Adding LDK's claimable balances instead would count funds twice around a close
+(<code class="commit">6b0522e</code>).</p>
 </div>
 <p class="refs">Rules: <a href="../specs/00-overview.md#one-balance">spec 00, One balance</a>,
 <a href="../specs/01-surfaces.md#start">spec 01, Start</a>.</p>
@@ -821,11 +833,16 @@ project of its own (<a href="../crates/regtest/compose.yaml"><code>compose.yaml<
 bitcoind, Fulcrum as its Electrum server, and two LDK Server nodes, the LSP and a payer, LDK
 Server built by Nix at the commit the specs pin (<a href="../nix/regtest-images.nix"><code>regtest-images.nix</code></a>).
 <code>walletd</code> runs on the host, and the test drives it through the CLI
-(<a href="../crates/cli/tests/e2e.rs"><code>e2e.rs</code></a>). It checks the CLI's exact output
-for two receives, the second fitting the first's channel, a send across the LSP, and a final
-balance of 51,000 sat received less 10,001 sent; and it checks in the LSP's own listing that
-the one channel it opened is zero-conf, with zero-fee commitments and a commitment feerate
-of 0.</p>
+(<a href="../crates/cli/tests/e2e.rs"><code>e2e.rs</code></a>). Four scenarios run:
+two receives (the second fitting the first's channel), a send across the LSP, a final balance
+of 51,000 sat received less 10,001 sent, and a check via <code>wallet channels</code> and the
+LSP's listing that the one channel is zero-conf with zero-fee commitments
+(<code class="commit">5758c01</code>); a receive past the channel's inbound room after a restart
+that splices into the one channel and locks before any block is mined
+(<code class="commit">63ce1a0</code>, <code class="commit">96b6207</code>); a receive over the
+channel's HTLC maximum refused before buying a splice; and a buy made before the channel opened
+and over its eventual maximum that fails back without opening a second channel
+(<code class="commit">2a9f00e</code>).</p>
 <p>Any session may run <code>just e2e</code> at any time. <code>just net-up</code> gives a
 checkout its own long-running network to drive by hand with <code>just wallet</code> and
 <code>just walletd</code>, once <code>just walletd init</code> has created its wallet.</p>
@@ -860,8 +877,8 @@ record what each rejected and why.</p>
 <h3 id="d-lsps2">LSPS2, with a splice instead of a second channel</h3>
 <p><strong>Chosen:</strong> LSPS2 (bLIP-52), which LDK implements on both ends, with the LSP
 splicing into an existing channel as lightning/blips#65 proposes, changing no LSPS2 message
-(<a href="#receiving">Receiving</a>). <strong>Costs:</strong> the splice branch is an open
-proposal, not in LDK Node's LSPS2 service, so the LSP carries it as a patch until it lands.
+(<a href="#receiving">Receiving</a>). <strong>Costs:</strong> the splice branch is still an
+open proposal, not yet in upstream LDK or LDK Node, so our forks carry it until it lands.
 <strong>Rejected:</strong> bLIP-36 on-the-fly funding, Phoenix's mechanism, which needs
 liquidity ads, which LDK does not implement, and dual funding, which LDK keeps behind a build
 flag; a protocol of the project's own, which nothing else would implement or hold the LSP to;
@@ -911,11 +928,14 @@ does not support.</p>
 
 <h3 id="d-trust">Zero confirmations, and how far the trust reaches</h3>
 <p><strong>Chosen:</strong> the wallet accepts the LSP's channel, and every splice the LSP
-funds alone, at zero confirmations, and from the LSP alone (<code>trusted_peers_0conf</code> in
+funds alone, at zero confirmations, and from the LSP alone (<code>trusted_peers_0conf</code>,
+<code>inbound_splice_min_depth = Some(0)</code> and
+<code>outbound_splice_min_depth = Some(0)</code> in
 <a href="../crates/node/src/lib.rs"><code>config()</code></a>). A splice of the wallet's own
-coins is to wait for the LSP's depth, since the wallet could double-spend them; that needs the
-per-contribution splice depths of LDK 0.3-rc4, and at the rc3 both ends pin every splice on a
-zero-conf channel locks at once, as LDK's code shows (spec 00's Evidence). No code splices yet.
+coins waits for the LSP's depth, since the wallet could double-spend them: on LDK 0.3-rc4 the
+LSP sets <code>outbound_splice_min_depth = 0</code> and
+<code>inbound_splice_min_depth = 6</code> on LSPS2 client channels while keeping non-client
+routing channels at their defaults (<code class="commit">c44705f</code>).
 <strong>Costs:</strong> until a splice confirms, the trust covers the whole channel balance, not
 only what the splice added.</p>
 <div class="scroll">
@@ -946,16 +966,22 @@ to lose, which LDK Node's documentation says to accept only from clients you tru
 <strong>Rejected:</strong> a reserve the user owns but cannot spend, for a reason no user needs
 to know (<code class="commit">62d95b7</code>).</p>
 
-<h3 id="d-fork">A patched LDK Node, pinned with the LSP's</h3>
-<p><strong>Chosen:</strong> both ends pin one LDK Node revision on LDK 0.3, because splicing
+<h3 id="d-fork">Patched forks, pinned across both ends</h3>
+<p><strong>Chosen:</strong> both ends pin one LDK Node revision on LDK 0.3-rc4, because splicing
 moved feature bits between LDK 0.2 and 0.3 and ends on different revisions can fail to splice.
-Both ends run a fork that adds one commit, to be offered upstream, that raises an event for
-every inbound payment LDK fails back and changes nothing the node says to a peer
-(<a href="../crates/node/Cargo.toml"><code>node/Cargo.toml</code></a>,
-<code class="commit">fec6e02</code>). The LSP's LDK Server is forked too, with a commit that
-builds it against that revision (<a href="../flake.nix"><code>flake.nix</code></a>).
-<strong>Costs:</strong> two forks to carry and rebase, and an event numbered 255 so it cannot
-collide with upstream's next variants.
+Our three forks (all on branch <code>wallet-0.3</code>, to be offered upstream) carry the
+pieces upstream lacks: rust-lightning adds the hardened LSPS2 splice-in state machine,
+per-attempt splice IDs, caller-chosen HTLC failure reasons and persisted
+<code>pending_reestablish_forwards</code>; LDK Node adds <code>ldk-node#1231</code>,
+<code>PaymentReceiveFailed</code> (variant 255), splice min-depth knobs and the LSPS2 splice-in
+service (<a href="../crates/node/Cargo.toml"><code>node/Cargo.toml</code></a>,
+<code class="commit">fec6e02</code>, <code class="commit">c44705f</code>); and LDK Server
+builds against it without default <code>chain-electrum</code> and exposes
+<code>splice_fallback</code> and the splice min-depth settings
+(<a href="../flake.nix"><code>flake.nix</code></a>).
+<strong>Costs:</strong> three forks to carry and rebase, plus fork-only event variant 255 and
+odd TLV / state tags that must drain before switching back to upstream
+(<a href="../specs/00-overview.md#open-questions">spec 00, Open Questions</a>).
 <strong>Rejected:</strong> polling LDK Node's store, which never learns of a payment failed back
 before it had a record, an overcharge among them (<code class="commit">fec6e02</code>); and failure reasons in LDK Node's payment
 store, which has no record for an invoice before a payment arrives
@@ -974,12 +1000,18 @@ Spark operators on every network. <strong>Costs:</strong> payments smaller than 
 splice can pay for cannot buy capacity (<a href="#open">What's open</a>).</p>
 
 <h3 id="d-chain-source">Bitcoin Core with Fulcrum as the chain source</h3>
-<p><strong>Chosen:</strong> Bitcoin Core, which the LSP's node uses over RPC and which relays a
-zero-fee commitment's package, with Fulcrum in front of it serving the wallets Electrum
-protocol 1.6, which LDK Node requires. <strong>Costs:</strong> two programs for the operator to run,
-43 GB together on signet against rbitcoin's 25 GB. <strong>Rejected, for now:</strong> rbitcoin, one Rust node serving
-Electrum itself, whose release refuses zero-fee commitments and whose consensus code is its own
-and pre-1.0; Esplora, which LDK expects to drop.</p>
+<p><strong>Chosen:</strong> Bitcoin Core with <code>-txindex</code>, which the LSP's node uses
+over RPC and which relays a zero-fee commitment's package, with Fulcrum in front of it serving
+the wallets Electrum protocol 1.6, which LDK Node requires (<code class="commit">681749e</code>,
+<code class="commit">5abb0d0</code>). <strong>Costs:</strong> two programs for the operator to
+run, 43 GB together on signet against rbitcoin's 25 GB; and upstream rust-lightning 0.3 gates
+<code>ElectrumSyncClient</code> behind <code>--cfg buggy_electrum_sync</code> because Electrum
+&lt;= 1.6 watches outputs by script-hash history (vulnerable to script-spam DoS), so the wallet
+bridges via <a href="../.cargo/config.toml"><code>.cargo/config.toml</code></a> until Electrum
+v1.7 outpoint queries land in LDK 0.4 (<code class="commit">c44705f</code>).
+<strong>Rejected, for now:</strong> rbitcoin, one Rust node serving Electrum itself, whose
+release refuses zero-fee commitments and whose consensus code is its own and pre-1.0; Esplora,
+which LDK expects to drop.</p>
 <p class="refs"><a href="../specs/00-overview.md#motivation">spec 00, Motivation</a>,
 <a href="../specs/00-overview.md#boundaries">Boundaries</a>,
 <a href="../specs/00-overview.md#evidence">Evidence</a></p>
@@ -1014,7 +1046,7 @@ orange-sdk's README calls its Spark backend custodial.</p>
 <table>
 <thead><tr><th>Wallet</th><th>Keys</th><th>Inbound capacity</th><th>What the user sees</th><th>Trusted beyond the protocol</th></tr></thead>
 <tbody>
-<tr><td>This wallet</td><td>User</td><td>One LSP, LSPS2, then splices (spec)</td><td>One channel, one balance</td><td>The LSP, until a zero-conf open or splice confirms, and more (<a href="#d-trust">Decisions</a>)</td></tr>
+<tr><td>This wallet</td><td>User</td><td>One LSP, LSPS2, then splices</td><td>One channel, one balance</td><td>The LSP, until a zero-conf open or splice confirms, and more (<a href="#d-trust">Decisions</a>)</td></tr>
 <tr><td>Phoenix</td><td>User</td><td>ACINQ, on-the-fly funding by splice</td><td>One channel, no on-chain balance</td><td>ACINQ, until a funding transaction confirms</td></tr>
 <tr><td>Spark wallets</td><td>User and operators, statechain</td><td>A Spark Service Provider gateways Lightning</td><td>A Spark balance</td><td>At least one operator deleting its old key share</td></tr>
 <tr><td>Cashu</td><td>The mint</td><td>The mint's own Lightning node</td><td>Ecash tokens</td><td>The mint, for everything</td></tr>

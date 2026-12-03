@@ -111,12 +111,11 @@ fn max_fee(
     request: &NewPayment,
     default: Option<MaxRoutingFee>,
 ) -> Result<MaxRoutingFee, RequestField> {
-    request
+    let given = request
         .max_routing_fee_msat
         .as_ref()
-        .map(|fee| MaxRoutingFee(fee.0))
-        .or(default)
-        .ok_or(RequestField::RoutingFeeMsat)
+        .map(|fee| MaxRoutingFee(fee.0));
+    MaxRoutingFee::resolve(given, default).map_err(|_| RequestField::RoutingFeeMsat)
 }
 
 #[utoipa::path(

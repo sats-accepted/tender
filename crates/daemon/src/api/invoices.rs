@@ -120,9 +120,6 @@ pub async fn create(
     State(served): State<Served>,
     Body(request): Body<NewInvoice>,
 ) -> Result<(StatusCode, [(HeaderName, String); 1], Json<InvoiceResource>), Problem> {
-    if request.amount_msat.0 == Msat(0) {
-        return Err(Problem::of(ProblemType::ZeroAmount));
-    }
     let bolt11 = served
         .wallet
         .receive(

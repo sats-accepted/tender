@@ -1,5 +1,5 @@
 //! Spec 00, Liquidity: a receive buys inbound capacity only when no channel has room for it,
-//! and is refused when it is over every channel's inbound HTLC maximum.
+//! and is refused when its amount is zero or over every channel's inbound HTLC maximum.
 
 use crate::amount::Msat;
 
@@ -22,22 +22,44 @@ pub enum Route {
     Lsps2,
 }
 
-/// A receive over every channel's inbound HTLC maximum: `limit` is the largest of them.
+/// A receive of zero millisatoshis is refused.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct AboveChannelLimit {
-    pub limit: Msat,
+pub struct AmountZero;
+
+/// Why a receive is refused before any invoice exists.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RouteError {
+    /// Over every channel's inbound HTLC maximum; `limit` is the largest of them.
+    AboveChannelLimit { limit: Msat },
+    /// A receive must name a non-zero amount.
+    AmountZero,
+}
+
+/// Checks that a receive's `amount` is above zero.
+///
+/// # Errors
+///
+/// `amount` is zero.
+pub fn amount(amount: Msat) -> Result<Msat, AmountZero> {
+    if amount == Msat(0) {
+        Err(AmountZero)
+    } else {
+        Ok(amount)
+    }
 }
 
 /// The route for a receive of `amount`, given each usable channel, judged alone.
 ///
 /// # Errors
 ///
-/// The wallet has a channel and `amount` is over every channel's inbound HTLC maximum.
-pub fn route(amount: Msat, channels: &[Inbound]) -> Result<Route, AboveChannelLimit> {
+/// `amount` is zero, or the wallet has a channel and `amount` is over every channel's inbound
+/// HTLC maximum.
+pub fn route(amount: Msat, channels: &[Inbound]) -> Result<Route, RouteError> {
+    self::amount(amount).map_err(|AmountZero| RouteError::AmountZero)?;
     if let Some(limit) = channels.iter().map(|channel| channel.htlc_maximum).max()
         && limit < amount
     {
-        return Err(AboveChannelLimit { limit });
+        return Err(RouteError::AboveChannelLimit { limit });
     }
     let takes = |channel: &Inbound| channel.htlc_maximum >= amount && channel.room >= amount;
     Ok(if channels.iter().any(takes) {
@@ -102,10 +124,21 @@ mod tests {
     }
 
     #[test]
+    fn a_receive_of_zero_is_refused() {
+        assert_eq!(amount(Msat(0)), Err(AmountZero));
+        assert_eq!(amount(Msat(1)), Ok(Msat(1)));
+        assert_eq!(route(Msat(0), &[]), Err(RouteError::AmountZero));
+        assert_eq!(
+            route(Msat(0), &[channel(1_000_000, 5_000_000)]),
+            Err(RouteError::AmountZero)
+        );
+    }
+
+    #[test]
     fn a_receive_over_the_channels_limit_is_refused_with_the_limit() {
         assert_eq!(
             route(Msat(5_000_001), &[channel(1_000_000, 5_000_000)]),
-            Err(AboveChannelLimit {
+            Err(RouteError::AboveChannelLimit {
                 limit: Msat(5_000_000)
             })
         );
@@ -115,7 +148,7 @@ mod tests {
     fn room_over_the_limit_does_not_take_a_payment_over_the_limit() {
         assert_eq!(
             route(Msat(6_000_000), &[channel(9_000_000, 5_000_000)]),
-            Err(AboveChannelLimit {
+            Err(RouteError::AboveChannelLimit {
                 limit: Msat(5_000_000)
             })
         );
@@ -126,7 +159,7 @@ mod tests {
         let channels = [channel(1_000_000, 5_000_000), channel(1_000_000, 7_000_000)];
         assert_eq!(
             route(Msat(8_000_000), &channels),
-            Err(AboveChannelLimit {
+            Err(RouteError::AboveChannelLimit {
                 limit: Msat(7_000_000)
             })
         );

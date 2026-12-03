@@ -384,6 +384,7 @@ impl From<ReceiveError> for Problem {
             ReceiveError::AboveChannelLimit { limit, .. } => {
                 problem(ProblemType::AboveChannelLimit).with(Field::LimitMsat(*limit))
             }
+            ReceiveError::AmountZero => problem(ProblemType::ZeroAmount),
             ReceiveError::ChannelInvoice {
                 source: NodeError::NotRunning,
                 ..
@@ -489,6 +490,13 @@ mod tests {
     fn a_channel_list_cut_short_by_the_runtime_is_the_wallet_stopping() {
         let problem = Problem::from(ChannelsError::Shutdown(cancelled()));
         assert_eq!(problem.details().kind, "/problems/stopping");
+    }
+
+    #[test]
+    fn a_receive_of_zero_is_refused() {
+        let details = Problem::from(ReceiveError::AmountZero).details();
+        assert_eq!(details.status, 422);
+        assert_eq!(details.kind, "/problems/zero-amount");
     }
 
     #[test]

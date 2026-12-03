@@ -16,7 +16,7 @@ use wallet_core::amount::Msat;
 use wallet_core::fee_limit::MaxLiquidityFee;
 use wallet_core::invoice::{Paid, deadline};
 
-use wallet_core::receive::{AboveChannelLimit, Inbound, Route, route};
+use wallet_core::receive::{self, Inbound, Route, RouteError, route};
 
 use crate::invoices;
 use crate::store::StoreError;
@@ -26,6 +26,8 @@ use crate::{Channels, Wallet};
 pub enum ReceiveError {
     #[error("{amount} is over {limit}, the most the channel to the LSP takes for now")]
     AboveChannelLimit { amount: Msat, limit: Msat },
+    #[error("the receive amount is zero")]
+    AmountZero,
     #[error("making an invoice for {amount} over the channel")]
     ChannelInvoice {
         amount: Msat,
@@ -146,15 +148,16 @@ impl Wallet {
     ///
     /// # Errors
     ///
-    /// The description is too long, the channel does not become usable, the amount is over
-    /// the channel's inbound HTLC maximum, the LSP's fee is over the limit, buying the
-    /// liquidity, making the invoice or recording it fails, or the runtime shuts down.
+    /// The amount is zero, the description is too long, the channel does not become usable, the
+    /// amount is over the channel's inbound HTLC maximum, the LSP's fee is over the limit,
+    /// buying the liquidity, making the invoice or recording it fails, or the runtime shuts down.
     pub async fn receive(
         &self,
         amount: Msat,
         description: &str,
         expiry_secs: u32,
     ) -> Result<Bolt11Invoice, ReceiveError> {
+        receive::amount(amount).map_err(|_| ReceiveError::AmountZero)?;
         let description = Description::new(description.to_string())
             .map(Bolt11InvoiceDescription::Direct)
             .map_err(|source| ReceiveError::Description {
@@ -179,8 +182,11 @@ impl Wallet {
                 })
             })
             .collect();
-        let route = route(amount, &inbound).map_err(|AboveChannelLimit { limit }| {
-            ReceiveError::AboveChannelLimit { amount, limit }
+        let route = route(amount, &inbound).map_err(|error| match error {
+            RouteError::AboveChannelLimit { limit } => {
+                ReceiveError::AboveChannelLimit { amount, limit }
+            }
+            RouteError::AmountZero => ReceiveError::AmountZero,
         })?;
         let limit = self.max_liquidity_fee;
         let store = self.store.clone();

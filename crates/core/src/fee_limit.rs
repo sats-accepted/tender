@@ -3,6 +3,7 @@
 use std::fmt;
 
 use crate::amount::Msat;
+use crate::error::ErrorKind;
 
 /// The most the user pays the LSP for inbound liquidity on one receive.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -28,6 +29,12 @@ pub struct MaxRoutingFee(pub Msat);
 /// Neither the send nor the wallet's defaults named a routing-fee limit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MissingRoutingFee;
+
+impl MissingRoutingFee {
+    pub fn kind(&self) -> ErrorKind {
+        ErrorKind::Rule
+    }
+}
 
 impl fmt::Display for MissingRoutingFee {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -93,5 +100,6 @@ mod tests {
     #[test]
     fn a_send_with_no_routing_limit_and_no_default_is_refused() {
         assert_eq!(MaxRoutingFee::resolve(None, None), Err(MissingRoutingFee));
+        assert_eq!(MissingRoutingFee.kind(), ErrorKind::Rule);
     }
 }

@@ -8,6 +8,7 @@ use ldk_node::lightning::ln::types::ChannelId;
 use ldk_node::lightning_types::features::ChannelTypeFeatures;
 use tokio::task::JoinError;
 use wallet_core::amount::{Msat, Sat};
+use wallet_core::error::ErrorKind;
 
 use crate::Wallet;
 
@@ -15,6 +16,14 @@ use crate::Wallet;
 pub enum ChannelsError {
     #[error("listing the channels: the runtime shut down")]
     Shutdown(#[source] JoinError),
+}
+
+impl ChannelsError {
+    pub fn kind(&self) -> ErrorKind {
+        match self {
+            Self::Shutdown(_) => ErrorKind::Transient,
+        }
+    }
 }
 
 /// A channel of the wallet's, as it lists them.
@@ -289,6 +298,14 @@ mod tests {
         assert_eq!(
             commitments(ChannelTypeFeatures::only_static_remote_key()),
             Commitments::Other
+        );
+    }
+
+    #[test]
+    fn each_channels_error_reports_its_kind() {
+        assert_eq!(
+            ChannelsError::Shutdown(crate::cancelled()).kind(),
+            ErrorKind::Transient
         );
     }
 }

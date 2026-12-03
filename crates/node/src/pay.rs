@@ -15,6 +15,7 @@ use ldk_node::lightning_types::payment::PaymentHash;
 use ldk_node::payment::{PaymentDetails, PaymentDirection, PaymentStatus};
 use tokio::task::JoinError;
 use wallet_core::amount::Msat;
+use wallet_core::error::ErrorKind;
 use wallet_core::fee_limit::MaxRoutingFee;
 use wallet_core::send::{self, AmountError};
 
@@ -97,6 +98,13 @@ pub enum PayError {
         payment_hash: PaymentHash,
         state: SendState,
     },
+    #[error("sending payment {payment_hash} within {max_fee}: another send to it already exists")]
+    DuplicateRaced {
+        payment_hash: PaymentHash,
+        max_fee: MaxRoutingFee,
+        #[source]
+        source: NodeError,
+    },
     #[error("the invoice for payment {payment_hash} has expired")]
     Expired { payment_hash: PaymentHash },
     #[error("the record of why payment {payment_hash} failed names no reason")]
@@ -109,6 +117,12 @@ pub enum PayError {
     FailureNotText { payment_hash: PaymentHash },
     #[error("no channel to send payment {payment_hash} over; receive first")]
     NoChannel { payment_hash: PaymentHash },
+    #[error("payment {payment_hash}: the node is not running")]
+    NotRunning {
+        payment_hash: PaymentHash,
+        #[source]
+        source: NodeError,
+    },
     #[error("payment {payment_hash} is to an invoice this wallet made")]
     OwnInvoice { payment_hash: PaymentHash },
     #[error("reading payment {payment_hash}")]
@@ -146,6 +160,30 @@ pub enum PayError {
         payment_hash: PaymentHash,
         waited: Duration,
     },
+}
+
+impl PayError {
+    pub fn kind(&self) -> ErrorKind {
+        match self {
+            Self::AmountGiven { .. }
+            | Self::AmountMissing { .. }
+            | Self::AmountZero { .. }
+            | Self::Expired { .. }
+            | Self::OwnInvoice { .. }
+            | Self::Send { .. } => ErrorKind::Rule,
+            Self::Duplicate { .. } | Self::DuplicateRaced { .. } | Self::NoChannel { .. } => {
+                ErrorKind::State
+            }
+            Self::FailureCorrupt { .. }
+            | Self::FailureNotText { .. }
+            | Self::Payment { .. }
+            | Self::Store(_) => ErrorKind::Internal,
+            Self::NotRunning { .. }
+            | Self::ReadShutdown { .. }
+            | Self::Shutdown { .. }
+            | Self::Unusable { .. } => ErrorKind::Transient,
+        }
+    }
 }
 
 /// Whether a send is the first to its invoice or tries a failed one again.
@@ -231,6 +269,20 @@ fn attempt(payment_hash: PaymentHash, record: Record) -> Result<Attempt, PayErro
     }
 }
 
+/// Translates a `Node::payment` failure into the library's error.
+fn read_error(payment_hash: PaymentHash, source: NodeError) -> PayError {
+    match source {
+        NodeError::NotRunning => PayError::NotRunning {
+            payment_hash,
+            source,
+        },
+        source => PayError::Payment {
+            payment_hash,
+            source,
+        },
+    }
+}
+
 /// Why the latest attempt at the send for `payment_hash` failed, as recorded; blocking.
 fn recorded_failure(store: &Store, payment_hash: PaymentHash) -> Result<Option<Reason>, PayError> {
     let Some(code) = store.send_failure(payment_hash).map_err(PayError::Store)? else {
@@ -258,10 +310,7 @@ impl Wallet {
                 payment_hash,
                 source,
             })?
-            .map_err(|source| PayError::Payment {
-                payment_hash,
-                source,
-            })?;
+            .map_err(|source| read_error(payment_hash, source))?;
         Ok(record(payment_hash, details.as_ref()))
     }
 
@@ -278,10 +327,7 @@ impl Wallet {
         self.blocking(move |node| {
             let details = node
                 .payment(&payment_id)
-                .map_err(|source| PayError::Payment {
-                    payment_hash,
-                    source,
-                })?;
+                .map_err(|source| read_error(payment_hash, source))?;
             Ok(match record(payment_hash, details.as_ref()) {
                 Record::Inbound | Record::Nothing => None,
                 Record::Sent(Payment {
@@ -382,10 +428,21 @@ impl Wallet {
         })
         .await
         .map_err(shutdown)?
-        .map_err(|source| PayError::Send {
-            payment_hash,
-            max_fee,
-            source,
+        .map_err(|source| match source {
+            NodeError::DuplicatePayment => PayError::DuplicateRaced {
+                payment_hash,
+                max_fee,
+                source,
+            },
+            NodeError::NotRunning => PayError::NotRunning {
+                payment_hash,
+                source,
+            },
+            source => PayError::Send {
+                payment_hash,
+                max_fee,
+                source,
+            },
         })?;
         Ok(attempt)
     }
@@ -515,5 +572,108 @@ mod tests {
         let reason = Reason(Some(PaymentFailureReason::RouteNotFound));
         store.set_send_failure(HASH, reason).unwrap();
         assert_eq!(recorded_failure(&store, HASH).unwrap(), Some(reason));
+    }
+
+    #[test]
+    fn each_pay_error_reports_its_kind() {
+        let max_fee = MaxRoutingFee(Msat(1_000));
+        let cases = [
+            (
+                PayError::AmountGiven {
+                    payment_hash: HASH,
+                    invoice: Msat(10),
+                    given: Msat(20),
+                },
+                ErrorKind::Rule,
+            ),
+            (
+                PayError::AmountMissing { payment_hash: HASH },
+                ErrorKind::Rule,
+            ),
+            (PayError::AmountZero { payment_hash: HASH }, ErrorKind::Rule),
+            (
+                PayError::Duplicate {
+                    payment_hash: HASH,
+                    state: SendState::Pending,
+                },
+                ErrorKind::State,
+            ),
+            (
+                PayError::DuplicateRaced {
+                    payment_hash: HASH,
+                    max_fee,
+                    source: NodeError::DuplicatePayment,
+                },
+                ErrorKind::State,
+            ),
+            (PayError::Expired { payment_hash: HASH }, ErrorKind::Rule),
+            (
+                PayError::FailureCorrupt {
+                    payment_hash: HASH,
+                    source: NotReason("bad".to_string()),
+                },
+                ErrorKind::Internal,
+            ),
+            (
+                PayError::FailureNotText { payment_hash: HASH },
+                ErrorKind::Internal,
+            ),
+            (PayError::NoChannel { payment_hash: HASH }, ErrorKind::State),
+            (
+                PayError::NotRunning {
+                    payment_hash: HASH,
+                    source: NodeError::NotRunning,
+                },
+                ErrorKind::Transient,
+            ),
+            (PayError::OwnInvoice { payment_hash: HASH }, ErrorKind::Rule),
+            (
+                PayError::Payment {
+                    payment_hash: HASH,
+                    source: NodeError::PersistenceFailed,
+                },
+                ErrorKind::Internal,
+            ),
+            (
+                PayError::ReadShutdown {
+                    payment_hash: HASH,
+                    source: crate::cancelled(),
+                },
+                ErrorKind::Transient,
+            ),
+            (
+                PayError::Send {
+                    payment_hash: HASH,
+                    max_fee,
+                    source: NodeError::PaymentSendingFailed,
+                },
+                ErrorKind::Rule,
+            ),
+            (
+                PayError::Shutdown {
+                    payment_hash: HASH,
+                    source: crate::cancelled(),
+                },
+                ErrorKind::Transient,
+            ),
+            (
+                PayError::Store(StoreError::Newer {
+                    path: "/wallet/wallet.sqlite".to_string(),
+                    found: 2,
+                    known: 1,
+                }),
+                ErrorKind::Internal,
+            ),
+            (
+                PayError::Unusable {
+                    payment_hash: HASH,
+                    waited: Duration::from_secs(30),
+                },
+                ErrorKind::Transient,
+            ),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(error.kind(), expected, "{error}");
+        }
     }
 }

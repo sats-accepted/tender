@@ -9,7 +9,7 @@ use axum::http::{HeaderName, StatusCode};
 use serde::{Deserialize, Serialize, Serializer};
 use utoipa::ToSchema;
 use wallet_core::amount::Msat;
-use wallet_core::fee_limit::MaxRoutingFee;
+use wallet_core::fee_limit::{MaxRoutingFee, MissingRoutingFee};
 use wallet_node::{Attempt, Bolt11Invoice, Payment, PaymentHash, SendState};
 
 use super::Served;
@@ -17,7 +17,7 @@ use super::amount::MsatString;
 use super::body::Body;
 use super::events::Failure;
 use super::invoices::payment_hash;
-use super::problem::{Field, Problem, ProblemDetails, ProblemType, RequestField};
+use super::problem::{Field, HttpProblem, Problem, ProblemDetails, RequestField, WalletProblem};
 
 /// A send to make.
 #[derive(Deserialize, ToSchema)]
@@ -110,12 +110,12 @@ pub(super) fn path_of(payment_hash: PaymentHash) -> String {
 fn max_fee(
     request: &NewPayment,
     default: Option<MaxRoutingFee>,
-) -> Result<MaxRoutingFee, RequestField> {
+) -> Result<MaxRoutingFee, MissingRoutingFee> {
     let given = request
         .max_routing_fee_msat
         .as_ref()
         .map(|fee| MaxRoutingFee(fee.0));
-    MaxRoutingFee::resolve(given, default).map_err(|_| RequestField::RoutingFeeMsat)
+    MaxRoutingFee::resolve(given, default)
 }
 
 #[utoipa::path(
@@ -139,9 +139,11 @@ pub async fn create(
     Body(request): Body<NewPayment>,
 ) -> Result<(StatusCode, [(HeaderName, String); 1], Json<PaymentResource>), Problem> {
     let invoice = Bolt11Invoice::from_str(request.bolt11.trim())
-        .map_err(|error| Problem::because(ProblemType::InvoiceUnparseable, &error))?;
-    let max_fee = max_fee(&request, served.defaults.routing)
-        .map_err(|limit| Problem::of(ProblemType::LimitMissing).with(Field::Limit(limit)))?;
+        .map_err(|error| Problem::http_because(HttpProblem::InvoiceUnparseable, &error))?;
+    let max_fee = max_fee(&request, served.defaults.routing).map_err(|error| {
+        Problem::wallet_of(WalletProblem::LimitMissing, error.kind())
+            .with(Field::Limit(RequestField::RoutingFeeMsat))
+    })?;
     let amount = request.amount_msat.as_ref().map(|amount| amount.0);
     let payment_hash = invoice.payment_hash();
     let status = match served.wallet.send(&invoice, amount, max_fee).await? {
@@ -177,7 +179,7 @@ pub async fn read(
     State(served): State<Served>,
     Path(hex): Path<String>,
 ) -> Result<Json<PaymentResource>, Problem> {
-    let not_found = || Problem::of(ProblemType::NotFound);
+    let not_found = || Problem::http(HttpProblem::NotFound);
     let payment_hash = payment_hash(&hex).ok_or_else(not_found)?;
     let payment = served
         .wallet
@@ -246,6 +248,6 @@ mod tests {
         let request: NewPayment = serde_json::from_str(r#"{"bolt11":"lnbcrt1"}"#).unwrap();
         let default = MaxRoutingFee(Msat(5_000));
         assert_eq!(max_fee(&request, Some(default)), Ok(default));
-        assert_eq!(max_fee(&request, None), Err(RequestField::RoutingFeeMsat));
+        assert_eq!(max_fee(&request, None), Err(MissingRoutingFee));
     }
 }

@@ -9,6 +9,7 @@ use ldk_node::{BalanceDetails, ChannelDetails, LightningBalance};
 use tokio::task::JoinError;
 use wallet_core::amount::{Msat, Sat};
 use wallet_core::balance::{Balance, synced_at};
+use wallet_core::error::ErrorKind;
 
 use crate::Wallet;
 use crate::channels::closing;
@@ -17,6 +18,14 @@ use crate::channels::closing;
 pub enum BalanceError {
     #[error("reading the balance: the runtime shut down")]
     Shutdown(#[source] JoinError),
+}
+
+impl BalanceError {
+    pub fn kind(&self) -> ErrorKind {
+        match self {
+            Self::Shutdown(_) => ErrorKind::Transient,
+        }
+    }
 }
 
 /// The balance, and whether funds exist that it leaves out.
@@ -236,5 +245,13 @@ mod tests {
             ..balances(Vec::new())
         };
         assert!(report(&[], &on_chain).uncounted);
+    }
+
+    #[test]
+    fn each_balance_error_reports_its_kind() {
+        assert_eq!(
+            BalanceError::Shutdown(crate::cancelled()).kind(),
+            ErrorKind::Transient
+        );
     }
 }

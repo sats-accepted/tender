@@ -25,7 +25,7 @@ use utoipa_axum::routes;
 use wallet_node::{BalanceReport, Wallet};
 
 use self::amount::MsatString;
-use self::problem::{Problem, ProblemDetails, ProblemType};
+use self::problem::{HttpProblem, Problem, ProblemDetails};
 use wallet_core::fee_limit::MaxRoutingFee;
 use wallet_core::time::rfc3339;
 
@@ -157,8 +157,8 @@ pub fn router(served: Served) -> Result<Router, serde_json::Error> {
 /// Last: the method fallback covers only the routes added before it.
 fn with_refusals<S: Clone + Send + Sync + 'static>(router: Router<S>) -> Router<S> {
     router
-        .fallback(async || Problem::of(ProblemType::NotFound))
-        .method_not_allowed_fallback(async || Problem::of(ProblemType::MethodNotAllowed))
+        .fallback(async || Problem::http(HttpProblem::NotFound))
+        .method_not_allowed_fallback(async || Problem::http(HttpProblem::MethodNotAllowed))
 }
 
 #[cfg(test)]

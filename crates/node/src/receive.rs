@@ -13,6 +13,7 @@ use ldk_node::payment::{PaymentDetails, PaymentDirection, PaymentKind, PaymentSt
 use ldk_node::{Node, NodeError};
 use tokio::task::JoinError;
 use wallet_core::amount::Msat;
+use wallet_core::error::ErrorKind;
 use wallet_core::fee_limit::MaxLiquidityFee;
 use wallet_core::invoice::{Paid, deadline};
 
@@ -58,6 +59,21 @@ pub enum ReceiveError {
         #[source]
         source: NodeError,
     },
+    #[error(
+        "buying inbound liquidity for {amount} from the LSP, within {limit}: the LSP is unreachable"
+    )]
+    LspUnavailable {
+        amount: Msat,
+        limit: MaxLiquidityFee,
+        #[source]
+        source: NodeError,
+    },
+    #[error("making an invoice for {amount}: the node is not running")]
+    NotRunning {
+        amount: Msat,
+        #[source]
+        source: NodeError,
+    },
     #[error("invoice {payment_hash} was made but not recorded")]
     Record {
         payment_hash: PaymentHash,
@@ -72,6 +88,25 @@ pub enum ReceiveError {
     },
     #[error("the channel to the LSP was not usable within {waited:?} to receive {amount}")]
     Unusable { amount: Msat, waited: Duration },
+}
+
+impl ReceiveError {
+    pub fn kind(&self) -> ErrorKind {
+        match self {
+            Self::AboveChannelLimit { .. }
+            | Self::AmountZero
+            | Self::Description { .. }
+            | Self::FeeOverLimit { .. } => ErrorKind::Rule,
+            Self::ChannelInvoice { .. } | Self::Invoice { .. } | Self::Record { .. } => {
+                ErrorKind::Internal
+            }
+            Self::Liquidity { .. }
+            | Self::LspUnavailable { .. }
+            | Self::NotRunning { .. }
+            | Self::Shutdown { .. }
+            | Self::Unusable { .. } => ErrorKind::Transient,
+        }
+    }
 }
 
 /// A payment the node's store records as claimed.
@@ -196,7 +231,10 @@ impl Wallet {
                 Route::Channel => node
                     .bolt11_payment()
                     .receive(amount.0, &description, expiry_secs)
-                    .map_err(|source| ReceiveError::ChannelInvoice { amount, source }),
+                    .map_err(|source| match source {
+                        NodeError::NotRunning => ReceiveError::NotRunning { amount, source },
+                        source => ReceiveError::ChannelInvoice { amount, source },
+                    }),
                 Route::Lsps2 => node
                     .bolt11_payment()
                     .receive_via_jit_channel(amount.0, &description, expiry_secs)
@@ -204,12 +242,17 @@ impl Wallet {
                         NodeError::LiquidityFeeTooHigh => {
                             ReceiveError::FeeOverLimit { amount, limit }
                         }
-                        NodeError::LiquidityRequestFailed
-                        | NodeError::LiquiditySourceUnavailable => ReceiveError::Liquidity {
+                        NodeError::LiquidityRequestFailed => ReceiveError::Liquidity {
                             amount,
                             limit,
                             source,
                         },
+                        NodeError::LiquiditySourceUnavailable => ReceiveError::LspUnavailable {
+                            amount,
+                            limit,
+                            source,
+                        },
+                        NodeError::NotRunning => ReceiveError::NotRunning { amount, source },
                         source => ReceiveError::Invoice { amount, source },
                     }),
             }?;
@@ -326,5 +369,97 @@ mod tests {
         let mut payment = inbound([1; 32], PaymentStatus::Succeeded, None);
         payment.direction = PaymentDirection::Outbound;
         assert!(arrival(&[payment], PaymentHash([1; 32])).is_none());
+    }
+
+    #[test]
+    fn each_receive_error_reports_its_kind() {
+        let amount = Msat(1_000);
+        let limit = MaxLiquidityFee(Msat(500));
+        let cases = [
+            (
+                ReceiveError::AboveChannelLimit {
+                    amount,
+                    limit: Msat(500),
+                },
+                ErrorKind::Rule,
+            ),
+            (ReceiveError::AmountZero, ErrorKind::Rule),
+            (
+                ReceiveError::ChannelInvoice {
+                    amount,
+                    source: NodeError::InvoiceCreationFailed,
+                },
+                ErrorKind::Internal,
+            ),
+            (
+                ReceiveError::Description {
+                    description: "x".repeat(700),
+                    source: CreationError::DescriptionTooLong,
+                },
+                ErrorKind::Rule,
+            ),
+            (
+                ReceiveError::FeeOverLimit { amount, limit },
+                ErrorKind::Rule,
+            ),
+            (
+                ReceiveError::Invoice {
+                    amount,
+                    source: NodeError::InvoiceCreationFailed,
+                },
+                ErrorKind::Internal,
+            ),
+            (
+                ReceiveError::Liquidity {
+                    amount,
+                    limit,
+                    source: NodeError::LiquidityRequestFailed,
+                },
+                ErrorKind::Transient,
+            ),
+            (
+                ReceiveError::LspUnavailable {
+                    amount,
+                    limit,
+                    source: NodeError::LiquiditySourceUnavailable,
+                },
+                ErrorKind::Transient,
+            ),
+            (
+                ReceiveError::NotRunning {
+                    amount,
+                    source: NodeError::NotRunning,
+                },
+                ErrorKind::Transient,
+            ),
+            (
+                ReceiveError::Record {
+                    payment_hash: PaymentHash([1; 32]),
+                    source: StoreError::Newer {
+                        path: "/wallet/wallet.sqlite".to_string(),
+                        found: 2,
+                        known: 1,
+                    },
+                },
+                ErrorKind::Internal,
+            ),
+            (
+                ReceiveError::Shutdown {
+                    amount,
+                    source: crate::cancelled(),
+                },
+                ErrorKind::Transient,
+            ),
+            (
+                ReceiveError::Unusable {
+                    amount,
+                    waited: Duration::from_secs(30),
+                },
+                ErrorKind::Transient,
+            ),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(error.kind(), expected, "{error}");
+        }
     }
 }

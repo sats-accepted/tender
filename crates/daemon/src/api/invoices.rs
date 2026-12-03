@@ -17,7 +17,7 @@ use super::Served;
 use super::amount::MsatString;
 use super::body::Body;
 use super::events::Failure;
-use super::problem::{Problem, ProblemDetails, ProblemType};
+use super::problem::{HttpProblem, Problem, ProblemDetails};
 
 /// An invoice to make.
 #[derive(Deserialize, ToSchema)]
@@ -152,7 +152,7 @@ pub async fn read(
     State(served): State<Served>,
     Path(hex): Path<String>,
 ) -> Result<Json<InvoiceResource>, Problem> {
-    let not_found = || Problem::of(ProblemType::NotFound);
+    let not_found = || Problem::http(HttpProblem::NotFound);
     let payment_hash = payment_hash(&hex).ok_or_else(not_found)?;
     let invoice = served
         .wallet

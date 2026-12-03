@@ -10,6 +10,7 @@ use ldk_node::lightning_invoice::{
 use ldk_node::lightning_types::payment::PaymentHash;
 use ldk_node::{Node, NodeError};
 use tokio::task::JoinError;
+use wallet_core::error::ErrorKind;
 use wallet_core::invoice::{InvoiceState, deadline, state};
 
 use crate::Wallet;
@@ -42,6 +43,12 @@ pub enum InvoiceError {
         payment_hash: PaymentHash,
         recorded: PaymentHash,
     },
+    #[error("reading the node's payments for invoice {payment_hash}: the node is not running")]
+    NotRunning {
+        payment_hash: PaymentHash,
+        #[source]
+        source: NodeError,
+    },
     #[error("the record of invoice {payment_hash} is not text")]
     NotText { payment_hash: PaymentHash },
     #[error("reading the node's payments for invoice {payment_hash}")]
@@ -60,6 +67,22 @@ pub enum InvoiceError {
     Store(StoreError),
     #[error("invoice {payment_hash} was paid but the node recorded no amount for it")]
     Unrecorded { payment_hash: PaymentHash },
+}
+
+impl InvoiceError {
+    pub fn kind(&self) -> ErrorKind {
+        match self {
+            Self::Clock { .. }
+            | Self::Corrupt { .. }
+            | Self::CorruptFailure { .. }
+            | Self::Mismatched { .. }
+            | Self::NotText { .. }
+            | Self::Payments { .. }
+            | Self::Store(_)
+            | Self::Unrecorded { .. } => ErrorKind::Internal,
+            Self::NotRunning { .. } | Self::Shutdown { .. } => ErrorKind::Transient,
+        }
+    }
 }
 
 /// An invoice the wallet made, and its state when it was read.
@@ -149,9 +172,15 @@ fn recorded(
 /// The state now of the recorded invoice `bolt11`; blocking.
 fn state_of(node: &Node, bolt11: &Bolt11Invoice) -> Result<InvoiceState, InvoiceError> {
     let payment_hash = bolt11.payment_hash();
-    let payments = payments(node).map_err(|source| InvoiceError::Payments {
-        payment_hash,
-        source,
+    let payments = payments(node).map_err(|source| match source {
+        NodeError::NotRunning => InvoiceError::NotRunning {
+            payment_hash,
+            source,
+        },
+        source => InvoiceError::Payments {
+            payment_hash,
+            source,
+        },
     })?;
     let paid = match arrival(&payments, payment_hash) {
         None => None,
@@ -300,7 +329,9 @@ pub(crate) fn expired(
                 .map_or(Expiry::Ended, Expiry::Open),
             InvoiceState::Paid(_) => Expiry::Ended,
         }),
-        Err(InvoiceError::Payments { source, .. }) => Err(RecordError::Payments(source)),
+        Err(InvoiceError::NotRunning { source, .. } | InvoiceError::Payments { source, .. }) => {
+            Err(RecordError::Payments(source))
+        }
         Err(InvoiceError::Store(source)) => Err(RecordError::Store(source)),
         // Gone, not a record, or claimed with no amount: no end of its own to raise.
         Ok(None) | Err(_) => Ok(Expiry::Ended),
@@ -517,5 +548,84 @@ mod tests {
             recorded(&store, invoice.payment_hash()),
             Err(InvoiceError::CorruptFailure { .. })
         ));
+    }
+
+    #[test]
+    fn each_invoice_error_reports_its_kind() {
+        let hash = PaymentHash([7; 32]);
+        let before_epoch = UNIX_EPOCH
+            .duration_since(UNIX_EPOCH + Duration::from_secs(1))
+            .unwrap_err();
+        let corrupt = "lnbcrt1nonsense".parse::<Bolt11Invoice>().unwrap_err();
+        let cases = [
+            (
+                InvoiceError::Clock {
+                    payment_hash: hash,
+                    source: before_epoch,
+                },
+                ErrorKind::Internal,
+            ),
+            (
+                InvoiceError::Corrupt {
+                    payment_hash: hash,
+                    source: corrupt,
+                },
+                ErrorKind::Internal,
+            ),
+            (
+                InvoiceError::CorruptFailure {
+                    payment_hash: hash,
+                    source: NotFailedBack::Form("bad".to_string()),
+                },
+                ErrorKind::Internal,
+            ),
+            (
+                InvoiceError::Mismatched {
+                    payment_hash: hash,
+                    recorded: PaymentHash([8; 32]),
+                },
+                ErrorKind::Internal,
+            ),
+            (
+                InvoiceError::NotRunning {
+                    payment_hash: hash,
+                    source: NodeError::NotRunning,
+                },
+                ErrorKind::Transient,
+            ),
+            (
+                InvoiceError::NotText { payment_hash: hash },
+                ErrorKind::Internal,
+            ),
+            (
+                InvoiceError::Payments {
+                    payment_hash: hash,
+                    source: NodeError::PersistenceFailed,
+                },
+                ErrorKind::Internal,
+            ),
+            (
+                InvoiceError::Shutdown {
+                    payment_hash: hash,
+                    source: crate::cancelled(),
+                },
+                ErrorKind::Transient,
+            ),
+            (
+                InvoiceError::Store(StoreError::Newer {
+                    path: "/wallet/wallet.sqlite".to_string(),
+                    found: 2,
+                    known: 1,
+                }),
+                ErrorKind::Internal,
+            ),
+            (
+                InvoiceError::Unrecorded { payment_hash: hash },
+                ErrorKind::Internal,
+            ),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(error.kind(), expected, "{error}");
+        }
     }
 }

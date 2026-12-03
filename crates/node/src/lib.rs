@@ -43,6 +43,7 @@ use wait::Events;
 pub use wait::{
     EventsEnded, FailedBack, Next, NotFailedBack, Refusal, Subscription, Unhandled, WalletEvent,
 };
+pub use wallet_core::error::ErrorKind;
 use wallet_core::fee_limit::MaxLiquidityFee;
 pub use wallet_core::invoice::{InvoiceState, Paid};
 
@@ -299,6 +300,18 @@ impl Drop for Wallet {
     fn drop(&mut self) {
         drop(self.shut_down());
     }
+}
+
+#[cfg(test)]
+pub(crate) fn cancelled() -> JoinError {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let task = tokio::spawn(std::future::pending::<()>());
+        task.abort();
+        task.await.unwrap_err()
+    })
 }
 
 #[cfg(test)]

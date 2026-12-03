@@ -17,7 +17,7 @@ use super::Served;
 use super::amount::MsatString;
 use super::invoices;
 use super::payments;
-use super::problem::{Problem, ProblemDetails, ProblemType};
+use super::problem::{Problem, ProblemDetails, WalletProblem};
 
 /// Why a payment failed: `reason` names it, with what the LSP withheld and quoted where that is
 /// why.
@@ -177,7 +177,7 @@ pub async fn subscribe(State(served): State<Served>) -> Response {
     // Subscribed first, so the loop cannot end unseen between the check and the stream.
     let events = served.wallet.subscribe();
     if let Some(ended) = served.wallet.events_ended() {
-        return Problem::because(ProblemType::EventsEnded, &ended).into_response();
+        return Problem::wallet(WalletProblem::EventsEnded, ended.kind(), &ended).into_response();
     }
     let stream = Sse::new(streamed(events, served.stopping)).keep_alive(KeepAlive::default());
     // An ended stream closes its connection too, which is how a client falls behind: told, and

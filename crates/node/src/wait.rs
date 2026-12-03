@@ -16,6 +16,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::{JoinError, JoinHandle};
 use wallet_core::amount::{Msat, NotMsat};
+use wallet_core::error::ErrorKind;
 use wallet_core::invoice::Deadlines;
 
 use crate::Wallet;
@@ -180,6 +181,12 @@ pub struct EventsEnded {
     /// The error it ended on, if it did not end because it was told to.
     #[source]
     pub source: Option<Arc<Unhandled>>,
+}
+
+impl EventsEnded {
+    pub fn kind(&self) -> ErrorKind {
+        ErrorKind::Transient
+    }
 }
 
 /// What failed the wallet's event loop, leaving the event it was on unhandled so that it
@@ -700,5 +707,10 @@ mod tests {
             .build()
             .unwrap();
         assert_eq!(runtime.block_on(subscription.next()), Next::Lagged(2));
+    }
+
+    #[test]
+    fn ended_events_are_transient() {
+        assert_eq!(EventsEnded { source: None }.kind(), ErrorKind::Transient);
     }
 }

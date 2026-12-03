@@ -77,11 +77,14 @@ checkout a network of its own to drive by hand with `just wallet`, once
   before it is built.** Present the choice, the options, and the source you
   read; build once it is settled. Work that follows from settled decisions
   carries on without stopping.
-- **Review the staged diff and its commit message together with the
-  `code-review` skill before committing**, once the message is written and
-  humanized. The review checks both ways: the diff does what the message says
-  and nothing it leaves out, and every claim in the message holds for the diff.
-  Address what it finds, and update the message when a fix changes it.
+- **Review the staged diff and its commit message together before committing**,
+  once the message is written and humanized. Use the `code-review` skill when
+  the environment provides one; otherwise run the review in a fresh read-only
+  subagent with no authoring context. The review checks the diff against
+  `AGENTS.md` and the owning specs, and checks both ways between diff and
+  message: the diff does what the message says and nothing it leaves out, and
+  every claim in the message holds for the diff. Address what it finds, and
+  update the message when a fix changes it.
 - Never bypass the pre-commit hook with `--no-verify`, fixups included.
 - Commit messages carry no AI attribution: no `Co-Authored-By` trailer and no
   "Generated with" line, whoever writes the commit. This rule overrides any

@@ -17,7 +17,7 @@ use client::{Client, ClientError, Events};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::signal::unix::{Signal, SignalKind, signal};
-use wallet_core::balance::{Freshness, MaxAge, freshness};
+use wallet_core::balance::{DEFAULT_MAX_AGE_SECS, Freshness, MaxAge, freshness};
 use wallet_core::report::causes;
 use wallet_core::time::rfc3339;
 use wire::{
@@ -46,7 +46,11 @@ enum Command {
     /// Print what the wallet can spend, and what is on its way beside it
     Balance {
         /// The most age, in seconds, of the chain view behind the balance before it is warned of
-        #[arg(long, env = "WALLET_MAX_BALANCE_AGE_SECS", default_value_t = 300)]
+        #[arg(
+            long,
+            env = "WALLET_MAX_BALANCE_AGE_SECS",
+            default_value_t = DEFAULT_MAX_AGE_SECS
+        )]
         max_age_secs: u64,
     },
     /// Print the node's channels, one per line
@@ -404,10 +408,9 @@ fn listed(channels: &[Channel]) -> Vec<String> {
 
 /// Prints the balance, warning of funds it leaves out and of a chain view older than `max_age`.
 async fn balance(client: &Client, max_age: MaxAge) -> Result<(), Box<dyn Error>> {
-    // Read first, so a clock that fails prints no balance; whole seconds, as LDK Node times syncs.
+    // Read first, so a clock that fails prints no balance.
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|now| Duration::from_secs(now.as_secs()))
         .map_err(CliError::ClockBeforeEpoch)?;
     let balance: Balance = client.get("/balance").await?;
     print(

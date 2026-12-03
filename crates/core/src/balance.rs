@@ -26,6 +26,10 @@ impl Balance {
     }
 }
 
+/// The default age allowed for the chain view behind a balance, in seconds: past three missed
+/// on-chain syncs at LDK Node's 80 s interval (spec 01, Start).
+pub const DEFAULT_MAX_AGE_SECS: u64 = 300;
+
 /// The most age the user allows the chain view behind a balance before it is warned of.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MaxAge(pub Duration);
@@ -55,6 +59,8 @@ pub fn synced_at(lightning: Option<Duration>, onchain: Option<Duration>) -> Opti
 
 /// The freshness, at `now`, of a balance last synced at `synced_at`, both since the Unix epoch.
 pub fn freshness(now: Duration, synced_at: Option<Duration>, max_age: MaxAge) -> Freshness {
+    // Whole seconds, as LDK Node times syncs, so a balance just inside the limit stays current.
+    let now = Duration::from_secs(now.as_secs());
     match synced_at {
         None => Freshness::Unsynced,
         Some(synced_at) => {
@@ -115,6 +121,18 @@ mod tests {
         );
         assert_eq!(
             freshness(secs(100), Some(secs(400)), MaxAge(secs(300))),
+            Freshness::Current
+        );
+    }
+
+    #[test]
+    fn subsecond_time_does_not_age_a_balance_past_its_limit() {
+        assert_eq!(
+            freshness(
+                Duration::new(400, 999_999_999),
+                Some(secs(100)),
+                MaxAge(secs(300))
+            ),
             Freshness::Current
         );
     }

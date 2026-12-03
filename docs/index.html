@@ -93,7 +93,7 @@ footer { margin-top: 3rem; font-size: .9rem; color: var(--muted); }
 <h1>Wallet, explained</h1>
 <p class="lede">How a self-custodial Lightning wallet with one channel and one balance is put
 together, why it is built this way, and where it sits among Lightning wallets.</p>
-<p class="stamp">Checked against the code at <code class="commit" id="checked-against">c44705f</code>. The
+<p class="stamp">Checked against the code at <code class="commit" id="checked-against">d696eb7</code>. The
 <a href="../specs/00-overview.md">specs</a> hold the rules and their Evidence; this page is
 the map.</p>
 </header>
@@ -203,7 +203,11 @@ too simple to fail.</p>
 <h3 id="crates">The crates</h3>
 <ul>
 <li><a href="../crates/core/src/lib.rs"><code>wallet-core</code></a>, the pure core: amounts,
-fee limits, a receive's route, an invoice's state, the balance, the parsers a client needs.</li>
+fee limits, a receive's route, an invoice's state, the balance, failure kinds.</li>
+<li><a href="../crates/api/src/lib.rs"><code>wallet-api</code></a>, the HTTP API's shared wire
+structs, RFC 3339 timestamps, lowercase-hex hashes and the SSE parser, with OpenAPI schema
+derives behind an optional <code>openapi</code> feature only <code>wallet-daemon</code>
+enables.</li>
 <li><a href="../crates/node/src/lib.rs"><code>wallet-node</code></a>, the node shell: LDK Node,
 the data dir and its lock, the wallet's own store, the one event loop.</li>
 <li><a href="../crates/daemon/src/main.rs"><code>wallet-daemon</code></a>, the
@@ -220,7 +224,7 @@ one build of the dependencies and an edit rebuilds only what depends on it
 dependency graph, though the core uses none of them.</li>
 </ul>
 <figure>
-<svg viewBox="0 -4 680 304" role="img" aria-label="Dependencies between the wallet's crates, leaving out the generated workspace-hack every crate depends on: wallet-cli depends only on wallet-core; wallet-daemon depends on wallet-node and wallet-core; wallet-node depends on wallet-core and on the forked LDK Node. wallet-regtest is only a dev-dependency of the CLI, for its end-to-end test.">
+<svg viewBox="0 -4 680 304" role="img" aria-label="Dependencies between the wallet's crates, leaving out the generated workspace-hack every crate depends on: wallet-cli depends on wallet-api and wallet-core; wallet-api depends on wallet-core; wallet-daemon depends on wallet-api, wallet-node and wallet-core; wallet-node depends on wallet-core and on the forked LDK Node. wallet-regtest is only a dev-dependency of the CLI, for its end-to-end test.">
 <defs><marker id="a2" viewBox="0 0 8 8" refX="7" refY="4" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" orient="auto"><path d="M0,0 L8,4 L0,8 z" class="head"/></marker></defs>
 <rect x="30" y="30" width="170" height="56" rx="6" class="box shell"/>
 <text x="115" y="54" text-anchor="middle">wallet-cli</text>
@@ -231,6 +235,9 @@ dependency graph, though the core uses none of them.</li>
 <rect x="480" y="30" width="170" height="56" rx="6" class="box"/>
 <text x="565" y="54" text-anchor="middle">wallet-regtest</text>
 <text x="565" y="72" text-anchor="middle" class="small">Docker harness</text>
+<rect x="30" y="130" width="170" height="56" rx="6" class="box shell"/>
+<text x="115" y="154" text-anchor="middle">wallet-api</text>
+<text x="115" y="172" text-anchor="middle" class="small">shared wire types, SSE</text>
 <rect x="255" y="130" width="170" height="56" rx="6" class="box shell"/>
 <text x="340" y="154" text-anchor="middle">wallet-node</text>
 <text x="340" y="172" text-anchor="middle" class="small">the node shell</text>
@@ -240,18 +247,21 @@ dependency graph, though the core uses none of them.</li>
 <rect x="480" y="230" width="170" height="56" rx="6" class="box"/>
 <text x="565" y="254" text-anchor="middle">LDK Node (fork)</text>
 <text x="565" y="272" text-anchor="middle" class="small">on LDK 0.3-rc4</text>
-<line x1="115" y1="86" x2="115" y2="228" class="edge" marker-end="url(#a2)"/>
+<line x1="115" y1="86" x2="115" y2="128" class="edge" marker-end="url(#a2)"/>
+<line x1="115" y1="186" x2="115" y2="228" class="edge" marker-end="url(#a2)"/>
+<path d="M30,58 H12 V258 H28" class="edge" marker-end="url(#a2)"/>
+<line x1="275" y1="86" x2="185" y2="128" class="edge" marker-end="url(#a2)"/>
 <line x1="340" y1="86" x2="340" y2="128" class="edge" marker-end="url(#a2)"/>
-<line x1="290" y1="86" x2="160" y2="228" class="edge" marker-end="url(#a2)"/>
-<line x1="300" y1="186" x2="190" y2="230" class="edge" marker-end="url(#a2)"/>
-<line x1="380" y1="186" x2="500" y2="230" class="edge" marker-end="url(#a2)"/>
+<line x1="275" y1="86" x2="185" y2="228" class="edge" marker-end="url(#a2)"/>
+<line x1="300" y1="186" x2="195" y2="228" class="edge" marker-end="url(#a2)"/>
+<line x1="380" y1="186" x2="500" y2="228" class="edge" marker-end="url(#a2)"/>
 <path d="M115,30 V14 H565 V28" class="edge dashed" marker-end="url(#a2)"/>
 <text x="340" y="10" text-anchor="middle" class="small">dev-dependency, for the CLI's e2e test</text>
 </svg>
 <figcaption>Arrows point from a crate to what it depends on. The CLI does not depend on the
-node shell at all: it talks to the daemon over HTTP and needs only the core. Every
-crate also depends on <code>wallet-workspace-hack</code>, which holds no code, so it is not
-drawn.</figcaption>
+node shell at all: it talks to the daemon over HTTP through <code>wallet-api</code> and uses
+the core for pure rules. Every crate also depends on <code>wallet-workspace-hack</code>, which
+holds no code, so it is not drawn.</figcaption>
 </figure>
 <p>In practice: an invoice's state is <code>invoice::state(expires_at, now, paid)</code>, with
 the clock and the payment store read by the shell and passed in; a receive's route is
@@ -260,7 +270,7 @@ shell keeps its decisions pure where it can: LDK Node's <code>config()</code> is
 the settings with a test for each choice, and the daemon's socket rules are functions such as
 <code>private_dir</code>, <code>take</code> and <code>admitted</code>, fed with what the system
 reports
-(<code class="commit">796c7dd</code>, <code class="commit">313b02d</code>). Each module of the four
+(<code class="commit">796c7dd</code>, <code class="commit">313b02d</code>). Each module of the five
 wallet crates, test helpers aside, names in its doc comment the spec it implements, mostly down
 to the section, and says what it owns. The workspace forbids
 <code>unsafe</code> and denies <code>unwrap</code>, <code>expect</code> and <code>panic</code>
@@ -763,11 +773,16 @@ Invoices and sends are resources, made by a <code>POST</code> to their collectio
 <figcaption>An invoice ends only paid or expired; one that expired while the daemon was down raises no event, and a read says so. A send's failure is not an end: a later POST tries it again, and a POST for a send pending or succeeded is 409, with the send's path.</figcaption>
 </figure>
 <p>Three conventions run through it. Amounts are integer millisatoshis written as decimal
-strings. Errors are RFC 9457 Problem Details, one <code>type</code> per failure mode, and the
-status says who can fix it: <code>422</code> for a rule (a fee over its limit),
-<code>409</code> for the wallet's state (no channel yet), <code>503</code> for something that
-may pass (the LSP out of reach), <code>500</code> for the wallet's own fault
-(<a href="../crates/daemon/src/api/problem.rs"><code>problem.rs</code></a>). And an event names
+strings. Errors are RFC 9457 Problem Details, one <code>type</code> per failure mode, and each
+library error reports its own failure kind (<a href="../crates/core/src/error.rs"><code>ErrorKind</code></a>),
+which the daemon maps to a status saying who can fix it: <code>422</code> for a rule (a fee
+over its limit), <code>409</code> for the wallet's state (no channel yet), <code>503</code> for
+something that may pass (the LSP out of reach), <code>500</code> for the wallet's own fault
+(<a href="../crates/daemon/src/api/problem.rs"><code>problem.rs</code></a>). Wire types live
+in <a href="../crates/api/src/lib.rs"><code>wallet-api</code></a> and stay at each end's
+boundary: the daemon converts from library types on send, and the CLI converts responses and
+events into valid-only domain types on receipt
+(<a href="../crates/cli/src/domain.rs"><code>cli/domain.rs</code></a>). And an event names
 the resource it is about by path; what that resource is now, the client reads.</p>
 <p>A client subscribes to <code>/events</code> before it reads or posts, so nothing between the
 two is missed; events are not replayed to one that connects later. The CLI's

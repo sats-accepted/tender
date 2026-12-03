@@ -1651,6 +1651,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
+name = "wallet-api"
+version = "0.0.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "utoipa",
+ "wallet-core",
+ "wallet-workspace-hack",
+]
+
+[[package]]
 name = "wallet-cli"
 version = "0.0.1"
 dependencies = [
@@ -1663,6 +1674,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+ "wallet-api",
  "wallet-core",
  "wallet-regtest",
  "wallet-workspace-hack",
@@ -1691,6 +1703,7 @@ dependencies = [
  "tower",
  "utoipa",
  "utoipa-axum",
+ "wallet-api",
  "wallet-core",
  "wallet-node",
  "wallet-workspace-hack",
@@ -1722,6 +1735,7 @@ name = "wallet-workspace-hack"
 version = "0.0.1"
 dependencies = [
  "bitflags",
+ "hashbrown 0.17.1",
  "hyper",
  "hyper-util",
  "memchr",

@@ -1,0 +1,314 @@
+//! Spec 01, The API: shared wire types, RFC 3339 timestamps, lowercase-hex hashes and the SSE
+//! stream parser for `walletd`'s HTTP API.
+
+pub mod amount;
+pub mod hex;
+pub mod sse;
+pub mod time;
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::{Map, Value};
+use wallet_core::invoice::DEFAULT_EXPIRY_SECS;
+
+pub use self::amount::MsatString;
+
+/// Prefix of every RFC 9457 `type` URI the daemon answers.
+pub const PROBLEM_PREFIX: &str = "/problems/";
+/// RFC 9457 `type` URI when the wallet is stopping.
+pub const PROBLEM_STOPPING: &str = "/problems/stopping";
+
+pub const EVENT_INVOICE_EXPIRED: &str = "invoice_expired";
+pub const EVENT_INVOICE_PAID: &str = "invoice_paid";
+pub const EVENT_INVOICE_PAYMENT_FAILED: &str = "invoice_payment_failed";
+pub const EVENT_LAGGED: &str = "lagged";
+pub const EVENT_PAYMENT_FAILED: &str = "payment_failed";
+pub const EVENT_PAYMENT_SUCCEEDED: &str = "payment_succeeded";
+
+fn default_expiry() -> u32 {
+    DEFAULT_EXPIRY_SECS
+}
+
+/// The wallet's Lightning node.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct Node {
+    /// The node's ID: its public key, as hex.
+    pub id: String,
+}
+
+/// What the wallet can spend, and what is on its way beside it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct Balance {
+    /// What the wallet can send now.
+    pub spendable_msat: MsatString,
+    /// On its way but not yet spendable, and never added to `spendable_msat`.
+    pub pending_msat: MsatString,
+    /// Whether funds of a closing or closed channel, or on chain, are left out.
+    pub uncounted: bool,
+    /// When the node's chain view last synced, the older of its Lightning and on-chain
+    /// wallets', as RFC 3339 in UTC; null until both have. A close or a confirmation since is
+    /// not in the balance.
+    pub synced_at: Option<String>,
+}
+
+/// The wallet's channels.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct Channels {
+    pub channels: Vec<Channel>,
+}
+
+/// Where a channel is in its life. A channel is no longer listed once its close is signed or
+/// forced.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ChannelState {
+    /// A cooperative close begun and not yet signed.
+    Closing,
+    /// Ready, but not live: its peer is not connected, or the channel not yet reestablished.
+    Offline,
+    /// Not ready to carry payments: still opening, or waiting on a write of the node's.
+    Opening,
+    /// Ready, and its peer connected.
+    Usable,
+}
+
+/// How a channel's commitment transactions pay their fee.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum Commitments {
+    /// Anchor outputs, with the commitment paying a fee of its own: either anchor type.
+    Anchors,
+    /// Neither kind of anchor channel.
+    Other,
+    /// No fee on the commitment.
+    ZeroFee,
+}
+
+/// A channel of the wallet's.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct Channel {
+    /// The channel's ID, as lowercase hex.
+    pub channel_id: String,
+    /// The node ID of the peer at its other end, as lowercase hex.
+    pub counterparty: String,
+    pub state: ChannelState,
+    /// The channel's value: until a splice locks, the value before it.
+    pub capacity_msat: MsatString,
+    /// What the wallet can send over it now.
+    pub spendable_msat: MsatString,
+    /// What the wallet can receive over it now.
+    pub receivable_msat: MsatString,
+    /// The transaction whose output funds it, after a splice locks the splice's; null until
+    /// it is negotiated.
+    pub funding_txid: Option<String>,
+    pub funding_vout: Option<u32>,
+    /// The funding transaction's confirmations; null until it is negotiated, or where the
+    /// node does not report them.
+    pub confirmations: Option<u32>,
+    /// Whether its current funding, the splice's once one locks, locks unconfirmed; null until
+    /// the node knows.
+    pub zero_conf: Option<bool>,
+    /// Null until the node knows the channel's type.
+    pub commitments: Option<Commitments>,
+}
+
+/// An invoice to make.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct NewInvoice {
+    pub amount_msat: MsatString,
+    #[serde(default)]
+    pub description: String,
+    /// How long the invoice stays payable, in seconds; an hour if left out.
+    #[serde(default = "default_expiry")]
+    pub expiry_secs: u32,
+}
+
+/// Where an invoice is in its life: open, then paid or expired.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum InvoiceState {
+    Expired,
+    Open,
+    Paid,
+}
+
+/// An invoice the wallet made.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct Invoice {
+    /// The invoice's payment hash, as lowercase hex.
+    pub payment_hash: String,
+    pub bolt11: String,
+    pub amount_msat: Option<MsatString>,
+    pub description: String,
+    /// When a payer's wallet stops paying it, as RFC 3339 in UTC.
+    pub expires_at: Option<String>,
+    pub state: InvoiceState,
+    /// What arrived, once it is paid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub received_msat: Option<MsatString>,
+    /// What the LSP kept for the channel it opened, once it is paid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withheld_msat: Option<MsatString>,
+    /// While it is open, why its latest payment was failed back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<Failure>,
+}
+
+/// A send to make.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct NewPayment {
+    /// The BOLT11 invoice to pay.
+    pub bolt11: String,
+    /// The amount to send, for an invoice that names none; left out for one that does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amount_msat: Option<MsatString>,
+    /// The most the send pays in routing fees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_routing_fee_msat: Option<MsatString>,
+}
+
+/// Where a send is in its life: pending, then succeeded or failed.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum PaymentState {
+    Failed,
+    Pending,
+    Succeeded,
+}
+
+/// The routing fee a send paid: shown once it succeeded, null where LDK does not know it.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Fee {
+    Known(MsatString),
+    #[default]
+    NotYet,
+    Unknown,
+}
+
+impl Fee {
+    pub fn is_not_yet(&self) -> bool {
+        matches!(self, Self::NotYet)
+    }
+}
+
+impl Serialize for Fee {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Known(fee) => fee.serialize(serializer),
+            Self::NotYet | Self::Unknown => serializer.serialize_none(),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Fee {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Option::<MsatString>::deserialize(deserializer).map(|fee| match fee {
+            None => Self::Unknown,
+            Some(fee) => Self::Known(fee),
+        })
+    }
+}
+
+/// A send to an invoice, every attempt at it one.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct Payment {
+    /// The invoice's payment hash, as lowercase hex.
+    pub payment_hash: String,
+    pub amount_msat: Option<MsatString>,
+    pub state: PaymentState,
+    /// Once it succeeded: the routing fee, or null where LDK does not know it.
+    #[serde(default, skip_serializing_if = "Fee::is_not_yet")]
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<String>))]
+    pub fee_msat: Fee,
+    /// Once it failed, why its latest attempt did, where the wallet recorded it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<Failure>,
+}
+
+/// Why a payment failed: `reason` names it, with what the LSP withheld and quoted where that is
+/// why.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct Failure {
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withheld_msat: Option<MsatString>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quoted_msat: Option<MsatString>,
+}
+
+/// An event's data: the resource it is about, by path, and why where a payment failed.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct Changed {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<Failure>,
+}
+
+/// A `lagged` event's data.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct Lagged {
+    /// How many events the client missed.
+    pub missed: u64,
+}
+
+/// The Problem Details object an error is written as.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct ProblemDetails {
+    /// The problem's type: a path under `/problems/`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub title: String,
+    pub status: u16,
+    /// What happened, and what would let the request through.
+    pub detail: String,
+    /// The error with every cause it carries, outermost first.
+    pub causes: Vec<String>,
+    /// The problem's own fields, such as the limit that refused the request.
+    #[serde(flatten)]
+    pub fields: Map<String, Value>,
+}
+
+#[cfg(test)]
+mod tests {
+    use wallet_core::amount::Msat;
+
+    use super::*;
+
+    #[test]
+    fn a_payment_fee_distinguishes_absent_null_and_known() {
+        let parse = |json| serde_json::from_str::<Payment>(json).unwrap().fee_msat;
+        assert_eq!(
+            parse(r#"{"payment_hash":"07","amount_msat":null,"state":"pending"}"#),
+            Fee::NotYet
+        );
+        assert_eq!(
+            parse(
+                r#"{"payment_hash":"07","amount_msat":null,"state":"succeeded","fee_msat":null}"#
+            ),
+            Fee::Unknown
+        );
+        assert_eq!(
+            parse(
+                r#"{"payment_hash":"07","amount_msat":null,"state":"succeeded","fee_msat":"1000"}"#
+            ),
+            Fee::Known(MsatString(Msat(1_000)))
+        );
+    }
+}

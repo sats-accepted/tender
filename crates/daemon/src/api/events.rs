@@ -10,59 +10,31 @@ use futures_util::Stream;
 use futures_util::stream;
 use serde::Serialize;
 use tokio::sync::watch;
-use utoipa::ToSchema;
+use wallet_api::{
+    Changed, EVENT_INVOICE_EXPIRED, EVENT_INVOICE_PAID, EVENT_INVOICE_PAYMENT_FAILED, EVENT_LAGGED,
+    EVENT_PAYMENT_FAILED, EVENT_PAYMENT_SUCCEEDED, Failure, Lagged, MsatString, ProblemDetails,
+};
 use wallet_node::{FailedBack, Next, Reason, Subscription, WalletEvent};
 
 use super::Served;
-use super::amount::MsatString;
 use super::invoices;
 use super::payments;
-use super::problem::{Problem, ProblemDetails, WalletProblem};
+use super::problem::{Problem, WalletProblem};
 
-/// Why a payment failed: `reason` names it, with what the LSP withheld and quoted where that is
-/// why.
-#[derive(Serialize, ToSchema)]
-pub struct Failure {
-    reason: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    withheld_msat: Option<MsatString>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    quoted_msat: Option<MsatString>,
-}
-
-impl From<FailedBack> for Failure {
-    fn from(reason: FailedBack) -> Self {
-        Self {
-            reason: reason.code(),
-            withheld_msat: reason.withheld().map(MsatString),
-            quoted_msat: reason.quoted().map(MsatString),
-        }
+pub(super) fn failed_back_wire(reason: FailedBack) -> Failure {
+    Failure {
+        reason: reason.code().to_string(),
+        withheld_msat: reason.withheld().map(MsatString),
+        quoted_msat: reason.quoted().map(MsatString),
     }
 }
 
-impl From<Reason> for Failure {
-    fn from(reason: Reason) -> Self {
-        Self {
-            reason: reason.code(),
-            withheld_msat: None,
-            quoted_msat: None,
-        }
+pub(super) fn reason_wire(reason: Reason) -> Failure {
+    Failure {
+        reason: reason.code().to_string(),
+        withheld_msat: None,
+        quoted_msat: None,
     }
-}
-
-/// An event's data: the resource it is about, by path, and why where a payment failed.
-#[derive(Serialize, ToSchema)]
-pub struct Changed {
-    path: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    failure: Option<Failure>,
-}
-
-/// A `lagged` event's data.
-#[derive(Serialize, ToSchema)]
-pub struct Lagged {
-    /// How many events the client missed.
-    missed: u64,
 }
 
 /// An event's type and data.
@@ -73,26 +45,29 @@ fn named(event: WalletEvent) -> (&'static str, Changed) {
             payment_hash,
             reason,
         } => (
-            "invoice_payment_failed",
-            changed(invoices::path_of(payment_hash), Some(reason.into())),
+            EVENT_INVOICE_PAYMENT_FAILED,
+            changed(
+                invoices::path_of(payment_hash),
+                Some(failed_back_wire(reason)),
+            ),
         ),
         WalletEvent::InvoiceExpired { payment_hash } => (
-            "invoice_expired",
+            EVENT_INVOICE_EXPIRED,
             changed(invoices::path_of(payment_hash), None),
         ),
         WalletEvent::PaymentFailed {
             payment_hash,
             reason,
         } => (
-            "payment_failed",
-            changed(payments::path_of(payment_hash), Some(reason.into())),
+            EVENT_PAYMENT_FAILED,
+            changed(payments::path_of(payment_hash), Some(reason_wire(reason))),
         ),
         WalletEvent::PaymentReceived { payment_hash } => (
-            "invoice_paid",
+            EVENT_INVOICE_PAID,
             changed(invoices::path_of(payment_hash), None),
         ),
         WalletEvent::PaymentSucceeded { payment_hash } => (
-            "payment_succeeded",
+            EVENT_PAYMENT_SUCCEEDED,
             changed(payments::path_of(payment_hash), None),
         ),
     }
@@ -152,7 +127,7 @@ fn streamed<S: Source + Send + 'static>(
             }
             Next::Lagged(missed) => {
                 streaming.lagged = true;
-                Some((Ok(sse("lagged", &Lagged { missed })), streaming))
+                Some((Ok(sse(EVENT_LAGGED, &Lagged { missed })), streaming))
             }
         }
     })

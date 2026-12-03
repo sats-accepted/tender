@@ -17,9 +17,9 @@ use client::{Client, ClientError, Events};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::signal::unix::{Signal, SignalKind, signal};
+use wallet_api::time::rfc3339;
 use wallet_core::balance::{DEFAULT_MAX_AGE_SECS, Freshness, MaxAge, freshness};
 use wallet_core::report::causes;
-use wallet_core::time::rfc3339;
 use wire::{
     Balance, Changed, Channel, ChannelState, Channels, Commitments, Failure, Funding, Invoice,
     InvoiceState, Kind, Node, Payment, PaymentState,

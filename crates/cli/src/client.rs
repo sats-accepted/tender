@@ -15,7 +15,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 use tokio::net::UnixStream;
-use wallet_core::sse::{Event, Parser, TooLong};
+use wallet_api::sse::{Event, Parser, TooLong};
 
 /// A Problem Details answer (RFC 9457), as the daemon writes one.
 #[derive(Debug, Deserialize)]

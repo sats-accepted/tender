@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use serde::de::{self, Deserializer};
+use wallet_api::time::parse_rfc3339;
 use wallet_core::amount::Msat;
-use wallet_core::time::parse_rfc3339;
 
 /// An amount on the wire: a string of decimal digits, so no JSON reader rounds it.
 fn msat<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Msat, D::Error> {

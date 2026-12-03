@@ -11,6 +11,7 @@ publish.workspace = true
 ### BEGIN HAKARI SECTION
 [dependencies]
 bitflags = { version = "2", default-features = false, features = ["std"] }
+hashbrown = { version = "0.17", default-features = false, features = ["default-hasher"] }
 hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["http1", "server", "service", "tokio"] }
 memchr = { version = "2" }

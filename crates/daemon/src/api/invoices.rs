@@ -5,91 +5,41 @@ use axum::extract::{Path, State};
 use axum::http::HeaderName;
 use axum::http::StatusCode;
 use axum::http::header::LOCATION;
-use serde::{Deserialize, Serialize};
-use utoipa::ToSchema;
+use wallet_api::hex::bytes32;
+use wallet_api::time::rfc3339;
+use wallet_api::{
+    Invoice as InvoiceResource, InvoiceState as WireInvoiceState, MsatString, NewInvoice,
+    ProblemDetails,
+};
 use wallet_core::amount::Msat;
-use wallet_core::hex::bytes32;
-use wallet_core::invoice::{DEFAULT_EXPIRY_SECS, InvoiceState};
-use wallet_core::time::rfc3339;
+use wallet_core::invoice::InvoiceState;
 use wallet_node::{Invoice, PaymentHash};
 
 use super::Served;
-use super::amount::MsatString;
 use super::body::Body;
-use super::events::Failure;
-use super::problem::{HttpProblem, Problem, ProblemDetails};
+use super::events::failed_back_wire;
+use super::problem::{HttpProblem, Problem};
 
-/// An invoice to make.
-#[derive(Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
-pub struct NewInvoice {
-    amount_msat: MsatString,
-    #[serde(default)]
-    description: String,
-    /// How long the invoice stays payable, in seconds; an hour if left out.
-    #[serde(default = "default_expiry")]
-    expiry_secs: u32,
-}
-
-fn default_expiry() -> u32 {
-    DEFAULT_EXPIRY_SECS
-}
-
-/// Where an invoice is in its life: open, then paid or expired.
-#[derive(Serialize, ToSchema)]
-#[serde(rename_all = "snake_case")]
-#[schema(as = InvoiceState)]
-enum Status {
-    Expired,
-    Open,
-    Paid,
-}
-
-/// An invoice the wallet made.
-#[derive(Serialize, ToSchema)]
-#[schema(as = Invoice)]
-pub struct InvoiceResource {
-    /// The invoice's payment hash, as lowercase hex.
-    payment_hash: String,
-    bolt11: String,
-    amount_msat: Option<MsatString>,
-    description: String,
-    /// When a payer's wallet stops paying it, as RFC 3339 in UTC.
-    expires_at: Option<String>,
-    state: Status,
-    /// What arrived, once it is paid.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    received_msat: Option<MsatString>,
-    /// What the LSP kept for the channel it opened, once it is paid.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    withheld_msat: Option<MsatString>,
-    /// While it is open, why its latest payment was failed back.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    failure: Option<Failure>,
-}
-
-impl From<Invoice> for InvoiceResource {
-    fn from(invoice: Invoice) -> Self {
-        let description = invoice.description();
-        let (bolt11, state, failure) = (invoice.bolt11(), invoice.state(), invoice.failure());
-        let (state, paid) = match state {
-            InvoiceState::Expired => (Status::Expired, None),
-            InvoiceState::Open => (Status::Open, None),
-            InvoiceState::Paid(paid) => (Status::Paid, Some(paid)),
-        };
-        Self {
-            payment_hash: bolt11.payment_hash().to_string(),
-            amount_msat: bolt11
-                .amount_milli_satoshis()
-                .map(|msat| MsatString(Msat(msat))),
-            description,
-            expires_at: bolt11.expires_at().map(rfc3339),
-            bolt11: bolt11.to_string(),
-            state,
-            received_msat: paid.map(|paid| MsatString(paid.received)),
-            withheld_msat: paid.map(|paid| MsatString(paid.withheld)),
-            failure: failure.map(Failure::from),
-        }
+fn invoice_wire(invoice: &Invoice) -> InvoiceResource {
+    let description = invoice.description();
+    let (bolt11, state, failure) = (invoice.bolt11(), invoice.state(), invoice.failure());
+    let (state, paid) = match state {
+        InvoiceState::Expired => (WireInvoiceState::Expired, None),
+        InvoiceState::Open => (WireInvoiceState::Open, None),
+        InvoiceState::Paid(paid) => (WireInvoiceState::Paid, Some(paid)),
+    };
+    InvoiceResource {
+        payment_hash: bolt11.payment_hash().to_string(),
+        amount_msat: bolt11
+            .amount_milli_satoshis()
+            .map(|msat| MsatString(Msat(msat))),
+        description,
+        expires_at: bolt11.expires_at().map(rfc3339),
+        bolt11: bolt11.to_string(),
+        state,
+        received_msat: paid.map(|paid| MsatString(paid.received)),
+        withheld_msat: paid.map(|paid| MsatString(paid.withheld)),
+        failure: failure.map(failed_back_wire),
     }
 }
 
@@ -133,7 +83,7 @@ pub async fn create(
     Ok((
         StatusCode::CREATED,
         [(LOCATION, location)],
-        Json(invoice.into()),
+        Json(invoice_wire(&invoice)),
     ))
 }
 
@@ -159,7 +109,7 @@ pub async fn read(
         .invoice(payment_hash)
         .await?
         .ok_or_else(not_found)?;
-    Ok(Json(invoice.into()))
+    Ok(Json(invoice_wire(&invoice)))
 }
 
 #[cfg(test)]
@@ -207,8 +157,7 @@ mod tests {
     #[test]
     fn an_invoice_names_what_arrived_only_once_it_is_paid() {
         let read = |state| {
-            serde_json::to_value(InvoiceResource::from(Invoice::new(bolt11(), state, None)))
-                .unwrap()
+            serde_json::to_value(invoice_wire(&Invoice::new(bolt11(), state, None))).unwrap()
         };
         let open = read(InvoiceState::Open);
         assert_eq!(open["state"], "open");
@@ -236,7 +185,7 @@ mod tests {
             withheld: Msat(2_000_000),
             quoted: Msat(1_000_000),
         };
-        let open = serde_json::to_value(InvoiceResource::from(Invoice::new(
+        let open = serde_json::to_value(invoice_wire(&Invoice::new(
             bolt11(),
             InvoiceState::Open,
             Some(overcharged),
@@ -251,7 +200,7 @@ mod tests {
             })
         );
         let read = |state| {
-            serde_json::to_value(InvoiceResource::from(Invoice::new(
+            serde_json::to_value(invoice_wire(&Invoice::new(
                 bolt11(),
                 state,
                 Some(overcharged),

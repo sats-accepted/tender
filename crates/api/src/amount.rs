@@ -4,12 +4,15 @@ use std::fmt;
 
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use utoipa::ToSchema;
 use wallet_core::amount::Msat;
 
 /// Integer millisatoshis as a decimal string: a JSON number is exact only to 2^53.
-#[derive(ToSchema)]
-#[schema(as = Msat, value_type = String, pattern = "^[0-9]+$", example = "1000")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[cfg_attr(
+    feature = "openapi",
+    schema(as = Msat, value_type = String, pattern = "^[0-9]+$", example = "1000")
+)]
 pub struct MsatString(pub Msat);
 
 impl Serialize for MsatString {

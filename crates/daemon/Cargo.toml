@@ -23,6 +23,7 @@ thiserror = "2"
 tokio = { version = "1", default-features = false, features = ["macros", "net", "rt-multi-thread", "signal", "sync"] }
 utoipa = { version = "6", default-features = false, features = ["macros"] }
 utoipa-axum = "0.3"
+wallet-api = { path = "../api", features = ["openapi"] }
 wallet-core = { path = "../core" }
 wallet-node = { path = "../node" }
 wallet-workspace-hack = { version = "0.0.1", path = "../workspace-hack" }

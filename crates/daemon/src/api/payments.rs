@@ -6,99 +6,36 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::header::LOCATION;
 use axum::http::{HeaderName, StatusCode};
-use serde::{Deserialize, Serialize, Serializer};
-use utoipa::ToSchema;
+use wallet_api::{
+    Fee, MsatString, NewPayment, Payment as PaymentResource, PaymentState, ProblemDetails,
+};
 use wallet_core::amount::Msat;
 use wallet_core::fee_limit::{MaxRoutingFee, MissingRoutingFee};
 use wallet_node::{Attempt, Bolt11Invoice, Payment, PaymentHash, SendState};
 
 use super::Served;
-use super::amount::MsatString;
 use super::body::Body;
-use super::events::Failure;
+use super::events::reason_wire;
 use super::invoices::payment_hash;
-use super::problem::{Field, HttpProblem, Problem, ProblemDetails, RequestField, WalletProblem};
+use super::problem::{Field, HttpProblem, Problem, RequestField, WalletProblem};
 
-/// A send to make.
-#[derive(Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
-pub struct NewPayment {
-    /// The BOLT11 invoice to pay.
-    bolt11: String,
-    /// The amount to send, for an invoice that names none; left out for one that does.
-    amount_msat: Option<MsatString>,
-    /// The most the send pays in routing fees.
-    max_routing_fee_msat: Option<MsatString>,
-}
-
-/// Where a send is in its life: pending, then succeeded or failed.
-#[derive(Serialize, ToSchema)]
-#[serde(rename_all = "snake_case")]
-#[schema(as = PaymentState)]
-enum Status {
-    Failed,
-    Pending,
-    Succeeded,
-}
-
-/// The routing fee a send paid: shown once it succeeded, null where LDK does not know it.
-enum Fee {
-    Known(MsatString),
-    NotYet,
-    Unknown,
-}
-
-impl Fee {
-    fn is_not_yet(&self) -> bool {
-        matches!(self, Self::NotYet)
-    }
-}
-
-impl Serialize for Fee {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Self::Known(fee) => fee.serialize(serializer),
-            Self::NotYet | Self::Unknown => serializer.serialize_none(),
+fn payment_wire(payment: Payment) -> PaymentResource {
+    let (state, fee_msat, failure) = match payment.state {
+        SendState::Failed { reason } => {
+            (PaymentState::Failed, Fee::NotYet, reason.map(reason_wire))
         }
-    }
-}
-
-/// A send to an invoice, every attempt at it one.
-#[derive(Serialize, ToSchema)]
-#[schema(as = Payment)]
-pub struct PaymentResource {
-    /// The invoice's payment hash, as lowercase hex.
-    payment_hash: String,
-    amount_msat: Option<MsatString>,
-    state: Status,
-    /// Once it succeeded: the routing fee, or null where LDK does not know it.
-    #[serde(skip_serializing_if = "Fee::is_not_yet")]
-    #[schema(value_type = Option<String>)]
-    fee_msat: Fee,
-    /// Once it failed, why its latest attempt did, where the wallet recorded it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    failure: Option<Failure>,
-}
-
-impl From<Payment> for PaymentResource {
-    fn from(payment: Payment) -> Self {
-        let (state, fee_msat, failure) = match payment.state {
-            SendState::Failed { reason } => {
-                (Status::Failed, Fee::NotYet, reason.map(Failure::from))
-            }
-            SendState::Pending => (Status::Pending, Fee::NotYet, None),
-            SendState::Succeeded { fee: None } => (Status::Succeeded, Fee::Unknown, None),
-            SendState::Succeeded { fee: Some(fee) } => {
-                (Status::Succeeded, Fee::Known(MsatString(fee)), None)
-            }
-        };
-        Self {
-            payment_hash: payment.payment_hash.to_string(),
-            amount_msat: payment.amount.map(MsatString),
-            state,
-            fee_msat,
-            failure,
+        SendState::Pending => (PaymentState::Pending, Fee::NotYet, None),
+        SendState::Succeeded { fee: None } => (PaymentState::Succeeded, Fee::Unknown, None),
+        SendState::Succeeded { fee: Some(fee) } => {
+            (PaymentState::Succeeded, Fee::Known(MsatString(fee)), None)
         }
+    };
+    PaymentResource {
+        payment_hash: payment.payment_hash.to_string(),
+        amount_msat: payment.amount.map(MsatString),
+        state,
+        fee_msat,
+        failure,
     }
 }
 
@@ -160,7 +97,7 @@ pub async fn create(
     Ok((
         status,
         [(LOCATION, path_of(payment_hash))],
-        Json(payment.into()),
+        Json(payment_wire(payment)),
     ))
 }
 
@@ -186,7 +123,7 @@ pub async fn read(
         .payment(payment_hash)
         .await?
         .ok_or_else(not_found)?;
-    Ok(Json(payment.into()))
+    Ok(Json(payment_wire(payment)))
 }
 
 #[cfg(test)]
@@ -194,7 +131,7 @@ mod tests {
     use super::*;
 
     fn read(state: SendState) -> serde_json::Value {
-        serde_json::to_value(PaymentResource::from(Payment {
+        serde_json::to_value(payment_wire(Payment {
             payment_hash: PaymentHash([7; 32]),
             amount: Some(Msat(10_000_000)),
             state,

@@ -8,9 +8,8 @@ use axum::http::HeaderValue;
 use axum::http::StatusCode;
 use axum::http::header::{CONTENT_TYPE, LOCATION};
 use axum::response::{IntoResponse, Response};
-use serde::Serialize;
-use serde_json::{Map, Value};
-use utoipa::ToSchema;
+use serde_json::Value;
+use wallet_api::{PROBLEM_PREFIX, ProblemDetails};
 use wallet_core::amount::Msat;
 use wallet_core::error::ErrorKind;
 use wallet_core::report::chain;
@@ -307,23 +306,6 @@ pub struct Problem {
     location: Option<String>,
 }
 
-/// The Problem Details object an error is written as.
-#[derive(Debug, Eq, PartialEq, Serialize, ToSchema)]
-pub struct ProblemDetails {
-    /// The problem's type: a path under `/problems/`.
-    #[serde(rename = "type")]
-    kind: String,
-    title: &'static str,
-    status: u16,
-    /// What happened, and what would let the request through.
-    detail: &'static str,
-    /// The error with every cause it carries, outermost first.
-    causes: Vec<String>,
-    /// The problem's own fields, such as the limit that refused the request.
-    #[serde(flatten)]
-    fields: Map<String, Value>,
-}
-
 impl Problem {
     fn new(kind: Kind, error: Option<&(dyn Error + 'static)>) -> Self {
         Self {
@@ -370,10 +352,10 @@ impl Problem {
 
     fn details(self) -> ProblemDetails {
         ProblemDetails {
-            kind: format!("/problems/{}", self.kind.slug()),
-            title: self.kind.title(),
+            kind: format!("{PROBLEM_PREFIX}{}", self.kind.slug()),
+            title: self.kind.title().to_string(),
             status: self.kind.status().as_u16(),
-            detail: self.kind.detail(),
+            detail: self.kind.detail().to_string(),
             causes: self.causes,
             fields: self.fields.iter().map(Field::entry).collect(),
         }
@@ -641,9 +623,9 @@ mod tests {
             Problem::from(error).details(),
             ProblemDetails {
                 kind: "/problems/send-refused".to_string(),
-                title: WalletProblem::SendRefused.title(),
+                title: WalletProblem::SendRefused.title().to_string(),
                 status: 422,
-                detail: WalletProblem::SendRefused.detail(),
+                detail: WalletProblem::SendRefused.detail().to_string(),
                 causes: vec![
                     format!(
                         "sending payment {} within 1 msat of routing fees",
@@ -651,7 +633,7 @@ mod tests {
                     ),
                     NodeError::PaymentSendingFailed.to_string(),
                 ],
-                fields: Map::new(),
+                fields: serde_json::Map::new(),
             }
         );
     }

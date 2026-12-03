@@ -1,7 +1,6 @@
 //! Spec 01, The API: the routes the daemon serves, and the `OpenAPI` document generated from
 //! them.
 
-mod amount;
 mod body;
 mod channels;
 mod events;
@@ -16,18 +15,17 @@ use axum::extract::State;
 use axum::http::header::CONTENT_TYPE;
 use axum::routing::get;
 use axum::{Json, Router};
-use serde::Serialize;
 use tokio::sync::{mpsc, watch};
+use utoipa::OpenApi;
 use utoipa::openapi::OpenApi as Document;
-use utoipa::{OpenApi, ToSchema};
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
+use wallet_api::time::rfc3339;
+use wallet_api::{Balance, MsatString, Node, ProblemDetails};
+use wallet_core::fee_limit::MaxRoutingFee;
 use wallet_node::{BalanceReport, Wallet};
 
-use self::amount::MsatString;
-use self::problem::{HttpProblem, Problem, ProblemDetails};
-use wallet_core::fee_limit::MaxRoutingFee;
-use wallet_core::time::rfc3339;
+use self::problem::{HttpProblem, Problem};
 
 /// What every handler shares: the wallet, and a sender whose last copy closes `released`.
 #[derive(Clone)]
@@ -74,13 +72,6 @@ impl Served {
 ))]
 struct Api;
 
-/// The wallet's Lightning node.
-#[derive(Serialize, ToSchema)]
-struct Node {
-    /// The node's ID: its public key, as hex.
-    id: String,
-}
-
 #[utoipa::path(get, path = "/node", responses((status = OK, body = Node)))]
 async fn node(State(served): State<Served>) -> Json<Node> {
     Json(Node {
@@ -88,29 +79,12 @@ async fn node(State(served): State<Served>) -> Json<Node> {
     })
 }
 
-/// What the wallet can spend, and what is on its way beside it.
-#[derive(Serialize, ToSchema)]
-struct Balance {
-    /// What the wallet can send now.
-    spendable_msat: MsatString,
-    /// On its way but not yet spendable, and never added to `spendable_msat`.
-    pending_msat: MsatString,
-    /// Whether funds of a closing or closed channel, or on chain, are left out.
-    uncounted: bool,
-    /// When the node's chain view last synced, the older of its Lightning and on-chain
-    /// wallets', as RFC 3339 in UTC; null until both have. A close or a confirmation since is
-    /// not in the balance.
-    synced_at: Option<String>,
-}
-
-impl From<BalanceReport> for Balance {
-    fn from(report: BalanceReport) -> Self {
-        Self {
-            spendable_msat: MsatString(report.balance.spendable),
-            pending_msat: MsatString(report.balance.pending),
-            uncounted: report.uncounted,
-            synced_at: report.synced_at.map(rfc3339),
-        }
+fn balance_wire(report: BalanceReport) -> Balance {
+    Balance {
+        spendable_msat: MsatString(report.balance.spendable),
+        pending_msat: MsatString(report.balance.pending),
+        uncounted: report.uncounted,
+        synced_at: report.synced_at.map(rfc3339),
     }
 }
 
@@ -123,7 +97,7 @@ impl From<BalanceReport> for Balance {
     )
 )]
 async fn balance(State(served): State<Served>) -> Result<Json<Balance>, Problem> {
-    Ok(Json(served.wallet.balance().await?.into()))
+    Ok(Json(balance_wire(served.wallet.balance().await?)))
 }
 
 fn routes() -> OpenApiRouter<Served> {

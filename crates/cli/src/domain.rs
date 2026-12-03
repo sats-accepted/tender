@@ -1,0 +1,829 @@
+//! Spec 01, The API: the CLI's valid-only domain types, converted from `wallet_api` wire structs
+//! at the HTTP/SSE boundary so invalid combinations never reach logic or rendering.
+
+use std::fmt;
+use std::time::Duration;
+
+use wallet_api::time::{NotRfc3339, parse_rfc3339};
+use wallet_api::{
+    self as wire, EVENT_INVOICE_EXPIRED, EVENT_INVOICE_PAID, EVENT_INVOICE_PAYMENT_FAILED,
+    EVENT_LAGGED, EVENT_PAYMENT_FAILED, EVENT_PAYMENT_SUCCEEDED,
+};
+use wallet_core::amount::Msat;
+use wallet_core::fee_limit::MaxRoutingFee;
+use wallet_core::invoice::Paid;
+
+/// A response or event that parsed as JSON but broke the API's invariants.
+#[derive(Debug, Eq, PartialEq, thiserror::Error)]
+pub enum InvalidResponse {
+    #[error("channel {channel_id} reports {confirmations} confirmations with no funding output")]
+    ConfirmationsWithoutFunding {
+        channel_id: String,
+        confirmations: u32,
+    },
+    #[error("a failure object has an empty reason")]
+    EmptyFailureReason,
+    #[error("the daemon returned an empty node ID")]
+    EmptyNodeId,
+    #[error("invoice {payment_hash} is {state} yet carries a failure")]
+    EndedInvoiceWithFailure {
+        payment_hash: String,
+        state: &'static str,
+    },
+    #[error("event {kind} for {path} is missing its failure object")]
+    EventMissingFailure { kind: &'static str, path: String },
+    #[error("event {kind} for {path} carries an unexpected failure")]
+    EventWithUnexpectedFailure { kind: &'static str, path: String },
+    #[error("channel {channel_id} names a funding txid or vout without the other")]
+    HalfAFunding { channel_id: String },
+    #[error("payment {payment_hash} is {state} yet carries a failure")]
+    NonFailedPaymentWithFailure {
+        payment_hash: String,
+        state: &'static str,
+    },
+    #[error("invoice {payment_hash} is paid without received_msat and withheld_msat")]
+    PaidMissingAmounts { payment_hash: String },
+    #[error("failure {reason:?} names quoted_msat ({quoted}) without withheld_msat")]
+    QuotedWithoutWithheld { reason: String, quoted: Msat },
+    #[error("payment {payment_hash} succeeded without a fee_msat field")]
+    SucceededMissingFee { payment_hash: String },
+    #[error("balance synced_at is not an RFC 3339 UTC timestamp")]
+    SyncedAt(#[source] NotRfc3339),
+    #[error("invoice {payment_hash} is {state} yet carries received or withheld amounts")]
+    UnpaidWithAmounts {
+        payment_hash: String,
+        state: &'static str,
+    },
+    #[error("payment {payment_hash} is {state} yet carries a fee_msat field")]
+    UnsucceededWithFee {
+        payment_hash: String,
+        state: &'static str,
+    },
+}
+
+/// An optional amount as the CLI renders it.
+pub fn shown(amount: Option<Msat>) -> String {
+    amount.map_or_else(|| "unknown".to_string(), |amount| amount.to_string())
+}
+
+/// Outgoing invoice creation parameters.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InvoiceRequest {
+    pub amount: Msat,
+    pub description: String,
+    pub expiry_secs: Option<u32>,
+}
+
+impl fmt::Display for InvoiceRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "receive {}", self.amount)?;
+        if let Some(expiry) = self.expiry_secs {
+            write!(f, " (expiry {expiry}s)")?;
+        }
+        Ok(())
+    }
+}
+
+/// Outgoing send parameters.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PaymentRequest {
+    pub bolt11: String,
+    pub amount: Option<Msat>,
+    pub max_routing_fee: Option<MaxRoutingFee>,
+}
+
+impl fmt::Display for PaymentRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "pay {}", self.bolt11)?;
+        if let Some(amount) = self.amount {
+            write!(f, " ({amount})")?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Node {
+    pub id: String,
+}
+
+impl TryFrom<wire::Node> for Node {
+    type Error = InvalidResponse;
+
+    fn try_from(node: wire::Node) -> Result<Self, Self::Error> {
+        if node.id.is_empty() {
+            return Err(InvalidResponse::EmptyNodeId);
+        }
+        Ok(Self { id: node.id })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Balance {
+    pub spendable: Msat,
+    pub pending: Msat,
+    pub uncounted: bool,
+    pub synced_at: Option<Duration>,
+}
+
+impl TryFrom<wire::Balance> for Balance {
+    type Error = InvalidResponse;
+
+    fn try_from(balance: wire::Balance) -> Result<Self, Self::Error> {
+        let synced_at = balance
+            .synced_at
+            .as_deref()
+            .map(parse_rfc3339)
+            .transpose()
+            .map_err(InvalidResponse::SyncedAt)?;
+        Ok(Self {
+            spendable: balance.spendable_msat.0,
+            pending: balance.pending_msat.0,
+            uncounted: balance.uncounted,
+            synced_at,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ChannelState {
+    Closing,
+    Offline,
+    Opening,
+    Usable,
+}
+
+impl From<wire::ChannelState> for ChannelState {
+    fn from(state: wire::ChannelState) -> Self {
+        match state {
+            wire::ChannelState::Closing => Self::Closing,
+            wire::ChannelState::Offline => Self::Offline,
+            wire::ChannelState::Opening => Self::Opening,
+            wire::ChannelState::Usable => Self::Usable,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Commitments {
+    Anchors,
+    Other,
+    ZeroFee,
+}
+
+impl From<wire::Commitments> for Commitments {
+    fn from(commitments: wire::Commitments) -> Self {
+        match commitments {
+            wire::Commitments::Anchors => Self::Anchors,
+            wire::Commitments::Other => Self::Other,
+            wire::Commitments::ZeroFee => Self::ZeroFee,
+        }
+    }
+}
+
+/// The output that funds a channel, and its confirmations where the daemon knows them.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Funding {
+    pub txid: String,
+    pub vout: u32,
+    pub confirmations: Option<u32>,
+}
+
+/// A channel the daemon listed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Channel {
+    pub id: String,
+    pub counterparty: String,
+    pub state: ChannelState,
+    pub capacity: Msat,
+    pub spendable: Msat,
+    pub receivable: Msat,
+    pub funding: Option<Funding>,
+    pub zero_conf: Option<bool>,
+    pub commitments: Option<Commitments>,
+}
+
+impl TryFrom<wire::Channel> for Channel {
+    type Error = InvalidResponse;
+
+    fn try_from(channel: wire::Channel) -> Result<Self, Self::Error> {
+        let funding = match (
+            channel.funding_txid,
+            channel.funding_vout,
+            channel.confirmations,
+        ) {
+            (Some(txid), Some(vout), confirmations) => Some(Funding {
+                txid,
+                vout,
+                confirmations,
+            }),
+            (None, None, None) => None,
+            (None, None, Some(confirmations)) => {
+                return Err(InvalidResponse::ConfirmationsWithoutFunding {
+                    channel_id: channel.channel_id,
+                    confirmations,
+                });
+            }
+            _ => {
+                return Err(InvalidResponse::HalfAFunding {
+                    channel_id: channel.channel_id,
+                });
+            }
+        };
+        Ok(Self {
+            id: channel.channel_id,
+            counterparty: channel.counterparty,
+            state: channel.state.into(),
+            capacity: channel.capacity_msat.0,
+            spendable: channel.spendable_msat.0,
+            receivable: channel.receivable_msat.0,
+            funding,
+            zero_conf: channel.zero_conf,
+            commitments: channel.commitments.map(Commitments::from),
+        })
+    }
+}
+
+/// What the LSP withheld (and quoted, when overcharged) on a failed payment.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LspFee {
+    Overcharged { withheld: Msat, quoted: Msat },
+    Withheld(Msat),
+}
+
+/// Why a payment failed: non-empty reason code and any LSP fee mismatch.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Failure {
+    pub reason: String,
+    pub lsp_fee: Option<LspFee>,
+}
+
+impl TryFrom<wire::Failure> for Failure {
+    type Error = InvalidResponse;
+
+    fn try_from(failure: wire::Failure) -> Result<Self, Self::Error> {
+        if failure.reason.is_empty() {
+            return Err(InvalidResponse::EmptyFailureReason);
+        }
+        let lsp_fee = match (failure.withheld_msat, failure.quoted_msat) {
+            (None, None) => None,
+            (None, Some(quoted)) => {
+                return Err(InvalidResponse::QuotedWithoutWithheld {
+                    reason: failure.reason,
+                    quoted: quoted.0,
+                });
+            }
+            (Some(withheld), None) => Some(LspFee::Withheld(withheld.0)),
+            (Some(withheld), Some(quoted)) => Some(LspFee::Overcharged {
+                withheld: withheld.0,
+                quoted: quoted.0,
+            }),
+        };
+        Ok(Self {
+            reason: failure.reason,
+            lsp_fee,
+        })
+    }
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.reason)?;
+        match self.lsp_fee {
+            None => Ok(()),
+            Some(LspFee::Overcharged { withheld, quoted }) => {
+                write!(f, ", the LSP withheld {withheld} of the {quoted} it quoted")
+            }
+            Some(LspFee::Withheld(withheld)) => write!(f, ", the LSP withheld {withheld}"),
+        }
+    }
+}
+
+/// Why, as the CLI prints it, where the wallet may have recorded no reason.
+pub fn because(failure: Option<&Failure>) -> String {
+    failure.map_or_else(|| "no reason was recorded".to_string(), ToString::to_string)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum InvoiceState {
+    Expired,
+    Open { failure: Option<Failure> },
+    Paid(Paid),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Invoice {
+    pub bolt11: String,
+    pub state: InvoiceState,
+}
+
+impl TryFrom<wire::Invoice> for Invoice {
+    type Error = InvalidResponse;
+
+    fn try_from(invoice: wire::Invoice) -> Result<Self, Self::Error> {
+        let state = match invoice.state {
+            wire::InvoiceState::Expired => {
+                if invoice.received_msat.is_some() || invoice.withheld_msat.is_some() {
+                    return Err(InvalidResponse::UnpaidWithAmounts {
+                        payment_hash: invoice.payment_hash,
+                        state: "expired",
+                    });
+                }
+                if invoice.failure.is_some() {
+                    return Err(InvalidResponse::EndedInvoiceWithFailure {
+                        payment_hash: invoice.payment_hash,
+                        state: "expired",
+                    });
+                }
+                InvoiceState::Expired
+            }
+            wire::InvoiceState::Open => {
+                if invoice.received_msat.is_some() || invoice.withheld_msat.is_some() {
+                    return Err(InvalidResponse::UnpaidWithAmounts {
+                        payment_hash: invoice.payment_hash,
+                        state: "open",
+                    });
+                }
+                InvoiceState::Open {
+                    failure: invoice.failure.map(Failure::try_from).transpose()?,
+                }
+            }
+            wire::InvoiceState::Paid => {
+                if invoice.failure.is_some() {
+                    return Err(InvalidResponse::EndedInvoiceWithFailure {
+                        payment_hash: invoice.payment_hash,
+                        state: "paid",
+                    });
+                }
+                match (invoice.received_msat, invoice.withheld_msat) {
+                    (Some(received), Some(withheld)) => InvoiceState::Paid(Paid {
+                        received: received.0,
+                        withheld: withheld.0,
+                    }),
+                    _ => {
+                        return Err(InvalidResponse::PaidMissingAmounts {
+                            payment_hash: invoice.payment_hash,
+                        });
+                    }
+                }
+            }
+        };
+        Ok(Self {
+            bolt11: invoice.bolt11,
+            state,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PaymentState {
+    Failed { failure: Option<Failure> },
+    Pending,
+    Succeeded { fee: Option<Msat> },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Payment {
+    pub amount: Option<Msat>,
+    pub state: PaymentState,
+}
+
+impl TryFrom<wire::Payment> for Payment {
+    type Error = InvalidResponse;
+
+    fn try_from(payment: wire::Payment) -> Result<Self, Self::Error> {
+        let state = match payment.state {
+            wire::PaymentState::Failed => {
+                if !payment.fee_msat.is_not_yet() {
+                    return Err(InvalidResponse::UnsucceededWithFee {
+                        payment_hash: payment.payment_hash,
+                        state: "failed",
+                    });
+                }
+                PaymentState::Failed {
+                    failure: payment.failure.map(Failure::try_from).transpose()?,
+                }
+            }
+            wire::PaymentState::Pending => {
+                if !payment.fee_msat.is_not_yet() {
+                    return Err(InvalidResponse::UnsucceededWithFee {
+                        payment_hash: payment.payment_hash,
+                        state: "pending",
+                    });
+                }
+                if payment.failure.is_some() {
+                    return Err(InvalidResponse::NonFailedPaymentWithFailure {
+                        payment_hash: payment.payment_hash,
+                        state: "pending",
+                    });
+                }
+                PaymentState::Pending
+            }
+            wire::PaymentState::Succeeded => {
+                if payment.failure.is_some() {
+                    return Err(InvalidResponse::NonFailedPaymentWithFailure {
+                        payment_hash: payment.payment_hash,
+                        state: "succeeded",
+                    });
+                }
+                let fee = match payment.fee_msat {
+                    wire::Fee::Known(fee) => Some(fee.0),
+                    wire::Fee::NotYet => {
+                        return Err(InvalidResponse::SucceededMissingFee {
+                            payment_hash: payment.payment_hash,
+                        });
+                    }
+                    wire::Fee::Unknown => None,
+                };
+                PaymentState::Succeeded { fee }
+            }
+        };
+        Ok(Self {
+            amount: payment.amount_msat.map(|amount| amount.0),
+            state,
+        })
+    }
+}
+
+/// A validated event from the daemon's SSE stream.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum StreamEvent {
+    InvoiceExpired {
+        path: String,
+    },
+    InvoicePaid {
+        path: String,
+    },
+    InvoicePaymentFailed {
+        path: String,
+        failure: Failure,
+    },
+    Lagged,
+    /// An event type this CLI does not know, from a newer daemon.
+    Other,
+    PaymentFailed {
+        path: String,
+        failure: Failure,
+    },
+    PaymentSucceeded {
+        path: String,
+    },
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum EventError {
+    #[error("invalid {kind} event: {data}")]
+    Invalid {
+        kind: String,
+        data: String,
+        #[source]
+        source: InvalidResponse,
+    },
+    #[error("bad data in a {kind} event: {data}")]
+    Json {
+        kind: String,
+        data: String,
+        #[source]
+        source: serde_json::Error,
+    },
+}
+
+/// Parses and validates one SSE event into a domain [`StreamEvent`].
+pub fn parse_event(kind: &str, data: &str) -> Result<StreamEvent, EventError> {
+    if kind == EVENT_LAGGED {
+        return Ok(StreamEvent::Lagged);
+    }
+    let known = matches!(
+        kind,
+        EVENT_INVOICE_EXPIRED
+            | EVENT_INVOICE_PAID
+            | EVENT_INVOICE_PAYMENT_FAILED
+            | EVENT_PAYMENT_FAILED
+            | EVENT_PAYMENT_SUCCEEDED
+    );
+    if !known {
+        return Ok(StreamEvent::Other);
+    }
+    let changed: wire::Changed = serde_json::from_str(data).map_err(|source| EventError::Json {
+        kind: kind.to_string(),
+        data: data.to_string(),
+        source,
+    })?;
+    let invalid = |source| EventError::Invalid {
+        kind: kind.to_string(),
+        data: data.to_string(),
+        source,
+    };
+    let no_failure = |name: &'static str, changed: wire::Changed| {
+        if changed.failure.is_some() {
+            Err(invalid(InvalidResponse::EventWithUnexpectedFailure {
+                kind: name,
+                path: changed.path,
+            }))
+        } else {
+            Ok(changed.path)
+        }
+    };
+    let with_failure = |name: &'static str, changed: wire::Changed| {
+        let failure = changed.failure.ok_or_else(|| {
+            invalid(InvalidResponse::EventMissingFailure {
+                kind: name,
+                path: changed.path.clone(),
+            })
+        })?;
+        Ok((changed.path, Failure::try_from(failure).map_err(invalid)?))
+    };
+    match kind {
+        EVENT_INVOICE_EXPIRED => Ok(StreamEvent::InvoiceExpired {
+            path: no_failure(EVENT_INVOICE_EXPIRED, changed)?,
+        }),
+        EVENT_INVOICE_PAID => Ok(StreamEvent::InvoicePaid {
+            path: no_failure(EVENT_INVOICE_PAID, changed)?,
+        }),
+        EVENT_INVOICE_PAYMENT_FAILED => {
+            let (path, failure) = with_failure(EVENT_INVOICE_PAYMENT_FAILED, changed)?;
+            Ok(StreamEvent::InvoicePaymentFailed { path, failure })
+        }
+        EVENT_PAYMENT_FAILED => {
+            let (path, failure) = with_failure(EVENT_PAYMENT_FAILED, changed)?;
+            Ok(StreamEvent::PaymentFailed { path, failure })
+        }
+        EVENT_PAYMENT_SUCCEEDED => Ok(StreamEvent::PaymentSucceeded {
+            path: no_failure(EVENT_PAYMENT_SUCCEEDED, changed)?,
+        }),
+        _ => Ok(StreamEvent::Other),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_channel(funding: &str, confirmations: &str) -> Result<Channel, InvalidResponse> {
+        let raw: wire::Channel = serde_json::from_str(&format!(
+            r#"{{"channel_id":"01","counterparty":"02","state":"usable","capacity_msat":"3",
+            "spendable_msat":"2","receivable_msat":"1",{funding},"confirmations":{confirmations},
+            "zero_conf":null,"commitments":"zero_fee"}}"#
+        ))
+        .unwrap();
+        Channel::try_from(raw)
+    }
+
+    #[test]
+    fn a_channel_funded_by_an_output_reads_with_it() {
+        let read = parse_channel(r#""funding_txid":"ab","funding_vout":1"#, "null").unwrap();
+        let funding = read.funding.unwrap();
+        assert_eq!((funding.txid.as_str(), funding.vout), ("ab", 1));
+        assert!(
+            parse_channel(r#""funding_txid":null,"funding_vout":null"#, "null")
+                .unwrap()
+                .funding
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_funding_txid_without_its_vout_is_refused_naming_the_channel() {
+        let refused =
+            parse_channel(r#""funding_txid":"ab","funding_vout":null"#, "null").unwrap_err();
+        assert_eq!(
+            refused,
+            InvalidResponse::HalfAFunding {
+                channel_id: "01".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn confirmations_without_funding_are_refused() {
+        let refused = parse_channel(r#""funding_txid":null,"funding_vout":null"#, "3").unwrap_err();
+        assert_eq!(
+            refused,
+            InvalidResponse::ConfirmationsWithoutFunding {
+                channel_id: "01".to_string(),
+                confirmations: 3
+            }
+        );
+    }
+
+    #[test]
+    fn a_balance_reads_when_it_synced_or_that_it_never_has() {
+        let parse = |synced_at: &str| {
+            let raw: wire::Balance = serde_json::from_str(&format!(
+                r#"{{"spendable_msat":"0","pending_msat":"0","uncounted":false,"synced_at":{synced_at}}}"#
+            ))
+            .unwrap();
+            Balance::try_from(raw)
+        };
+        assert_eq!(
+            parse(r#""1970-01-01T00:01:40Z""#).unwrap().synced_at,
+            Some(Duration::from_secs(100))
+        );
+        assert_eq!(parse("null").unwrap().synced_at, None);
+        assert!(matches!(
+            parse(r#""yesterday""#),
+            Err(InvalidResponse::SyncedAt(_))
+        ));
+    }
+
+    #[test]
+    fn an_empty_node_id_is_refused() {
+        assert_eq!(
+            Node::try_from(wire::Node { id: String::new() }),
+            Err(InvalidResponse::EmptyNodeId)
+        );
+    }
+
+    fn parse_invoice(extra: &str) -> Result<Invoice, InvalidResponse> {
+        let raw: wire::Invoice = serde_json::from_str(&format!(
+            r#"{{"payment_hash":"07","bolt11":"lnbcrt1","amount_msat":"1000","description":"","expires_at":null,{extra}}}"#
+        ))
+        .unwrap();
+        Invoice::try_from(raw)
+    }
+
+    #[test]
+    fn a_paid_invoice_requires_received_and_withheld_amounts_and_no_failure() {
+        let paid =
+            parse_invoice(r#""state":"paid","received_msat":"900","withheld_msat":"100""#).unwrap();
+        assert_eq!(
+            paid.state,
+            InvoiceState::Paid(Paid {
+                received: Msat(900),
+                withheld: Msat(100)
+            })
+        );
+        assert_eq!(
+            parse_invoice(r#""state":"paid","received_msat":"900""#),
+            Err(InvalidResponse::PaidMissingAmounts {
+                payment_hash: "07".to_string()
+            })
+        );
+        assert_eq!(
+            parse_invoice(
+                r#""state":"paid","received_msat":"900","withheld_msat":"100","failure":{"reason":"other"}"#
+            ),
+            Err(InvalidResponse::EndedInvoiceWithFailure {
+                payment_hash: "07".to_string(),
+                state: "paid"
+            })
+        );
+    }
+
+    #[test]
+    fn an_open_or_expired_invoice_refuses_paid_amounts_and_expired_refuses_failure() {
+        assert_eq!(
+            parse_invoice(r#""state":"open","received_msat":"900""#),
+            Err(InvalidResponse::UnpaidWithAmounts {
+                payment_hash: "07".to_string(),
+                state: "open"
+            })
+        );
+        assert_eq!(
+            parse_invoice(r#""state":"expired","withheld_msat":"100""#),
+            Err(InvalidResponse::UnpaidWithAmounts {
+                payment_hash: "07".to_string(),
+                state: "expired"
+            })
+        );
+        assert_eq!(
+            parse_invoice(r#""state":"expired","failure":{"reason":"other"}"#),
+            Err(InvalidResponse::EndedInvoiceWithFailure {
+                payment_hash: "07".to_string(),
+                state: "expired"
+            })
+        );
+    }
+
+    fn parse_payment(extra: &str) -> Result<Payment, InvalidResponse> {
+        let raw: wire::Payment = serde_json::from_str(&format!(
+            r#"{{"payment_hash":"07","amount_msat":null,{extra}}}"#
+        ))
+        .unwrap();
+        Payment::try_from(raw)
+    }
+
+    #[test]
+    fn a_succeeded_payment_requires_fee_msat_and_no_failure() {
+        assert_eq!(
+            parse_payment(r#""state":"succeeded","fee_msat":null"#)
+                .unwrap()
+                .state,
+            PaymentState::Succeeded { fee: None }
+        );
+        assert_eq!(
+            parse_payment(r#""state":"succeeded","fee_msat":"1000""#)
+                .unwrap()
+                .state,
+            PaymentState::Succeeded {
+                fee: Some(Msat(1_000))
+            }
+        );
+        assert_eq!(
+            parse_payment(r#""state":"succeeded""#),
+            Err(InvalidResponse::SucceededMissingFee {
+                payment_hash: "07".to_string()
+            })
+        );
+        assert_eq!(
+            parse_payment(r#""state":"succeeded","fee_msat":"1000","failure":{"reason":"other"}"#),
+            Err(InvalidResponse::NonFailedPaymentWithFailure {
+                payment_hash: "07".to_string(),
+                state: "succeeded"
+            })
+        );
+    }
+
+    #[test]
+    fn a_pending_or_failed_payment_refuses_fee_msat_and_pending_refuses_failure() {
+        assert_eq!(
+            parse_payment(r#""state":"pending","fee_msat":"10""#),
+            Err(InvalidResponse::UnsucceededWithFee {
+                payment_hash: "07".to_string(),
+                state: "pending"
+            })
+        );
+        assert_eq!(
+            parse_payment(r#""state":"failed","fee_msat":null"#),
+            Err(InvalidResponse::UnsucceededWithFee {
+                payment_hash: "07".to_string(),
+                state: "failed"
+            })
+        );
+        assert_eq!(
+            parse_payment(r#""state":"pending","failure":{"reason":"other"}"#),
+            Err(InvalidResponse::NonFailedPaymentWithFailure {
+                payment_hash: "07".to_string(),
+                state: "pending"
+            })
+        );
+    }
+
+    #[test]
+    fn a_failure_refuses_an_empty_reason_or_a_quote_without_withheld() {
+        let raw: wire::Failure =
+            serde_json::from_str(r#"{"reason":"","withheld_msat":null}"#).unwrap();
+        assert_eq!(
+            Failure::try_from(raw),
+            Err(InvalidResponse::EmptyFailureReason)
+        );
+        let raw: wire::Failure =
+            serde_json::from_str(r#"{"reason":"lsp_overcharged","quoted_msat":"1000"}"#).unwrap();
+        assert_eq!(
+            Failure::try_from(raw),
+            Err(InvalidResponse::QuotedWithoutWithheld {
+                reason: "lsp_overcharged".to_string(),
+                quoted: Msat(1_000)
+            })
+        );
+    }
+
+    #[test]
+    fn a_failure_shows_its_reason_and_what_the_lsp_kept() {
+        let event = parse_event(
+            "invoice_payment_failed",
+            r#"{"path":"/invoices/07","failure":{"reason":"lsp_overcharged","withheld_msat":"2000000","quoted_msat":"1000000"}}"#,
+        )
+        .unwrap();
+        let StreamEvent::InvoicePaymentFailed { failure, .. } = event else {
+            panic!("unexpected {event:?}");
+        };
+        assert_eq!(
+            because(Some(&failure)),
+            "lsp_overcharged, the LSP withheld 2000000 msat of the 1000000 msat it quoted"
+        );
+    }
+
+    #[test]
+    fn an_event_refuses_missing_or_unexpected_failure() {
+        assert!(matches!(
+            parse_event("payment_failed", r#"{"path":"/payments/07"}"#),
+            Err(EventError::Invalid {
+                source: InvalidResponse::EventMissingFailure { .. },
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_event(
+                "payment_succeeded",
+                r#"{"path":"/payments/07","failure":{"reason":"other"}}"#
+            ),
+            Err(EventError::Invalid {
+                source: InvalidResponse::EventWithUnexpectedFailure { .. },
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn an_unknown_event_type_is_other_and_lagged_is_lagged() {
+        assert_eq!(
+            parse_event("channel_ready", "not json").unwrap(),
+            StreamEvent::Other
+        );
+        assert_eq!(
+            parse_event("lagged", r#"{"missed":3}"#).unwrap(),
+            StreamEvent::Lagged
+        );
+    }
+}

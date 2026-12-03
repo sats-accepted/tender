@@ -2,7 +2,7 @@
 //! API and renders what comes back, and decides nothing.
 
 mod client;
-mod wire;
+mod domain;
 
 use std::borrow::Cow;
 use std::error::Error;
@@ -14,16 +14,17 @@ use std::time::{Duration, SystemTime, SystemTimeError, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
 use client::{Client, ClientError, Events};
-use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
+use domain::{
+    Channel, ChannelState, Commitments, Failure, Funding, Invoice, InvoiceRequest, InvoiceState,
+    Payment, PaymentRequest, PaymentState, StreamEvent,
+};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use wallet_api::time::rfc3339;
+use wallet_core::amount::Msat;
 use wallet_core::balance::{DEFAULT_MAX_AGE_SECS, Freshness, MaxAge, freshness};
+use wallet_core::fee_limit::MaxRoutingFee;
+use wallet_core::invoice::Paid;
 use wallet_core::report::causes;
-use wire::{
-    Balance, Changed, Channel, ChannelState, Channels, Commitments, Failure, Funding, Invoice,
-    InvoiceState, Kind, Node, Payment, PaymentState,
-};
 
 /// How often a follower tries a daemon that stopped.
 const RETRY: Duration = Duration::from_secs(1);
@@ -85,17 +86,10 @@ enum CliError {
     Cancelled { path: &'static str },
     #[error("reading the clock to age the balance: it is before the Unix epoch")]
     ClockBeforeEpoch(#[source] SystemTimeError),
-    #[error("bad data in a {kind} event: {data}")]
-    EventData {
-        kind: String,
-        data: String,
-        #[source]
-        source: serde_json::Error,
-    },
     #[error("invoice {path} expired unpaid")]
     Expired { path: String },
     #[error("Ctrl-C while posting {request} to {path}; whatever the daemon began goes on there")]
-    Interrupted { path: &'static str, request: Value },
+    Interrupted { path: &'static str, request: String },
     #[error("the daemon gave no Location for the {what} it made")]
     NoLocation { what: &'static str },
     #[error("no --socket is given and XDG_RUNTIME_DIR, under which it defaults, is unset")]
@@ -106,7 +100,7 @@ enum CliError {
         #[source]
         source: io::Error,
     },
-    #[error("payment {path} failed: {}", wire::because(.failure.as_ref()))]
+    #[error("payment {path} failed: {}", domain::because(.failure.as_ref()))]
     PaymentFailed {
         path: String,
         failure: Option<Failure>,
@@ -179,62 +173,85 @@ where
     }
 }
 
-/// What an event on the stream means to a follower of the resource at `path`.
-#[derive(Debug)]
+/// What a validated stream event means to a follower of a resource.
+#[derive(Debug, Eq, PartialEq)]
 enum Seen {
     /// About it, and ends nothing.
-    Aside(Kind, Changed),
+    Aside(Failure),
     /// The stream ended or broke unlagged, as it does when the daemon stops.
     Ended,
-    /// About it, and may have ended it.
-    Ending(Changed),
+    /// About it, and may have ended it, with any failure carried on the event.
+    Ending(Option<Failure>),
     /// The stream fell behind, so events about it may be gone.
     Lagged,
     Other,
 }
 
-fn seen(kind: &str, data: &str, path: &str, ends: &[Kind]) -> Result<Seen, CliError> {
-    let known = match Kind::from(kind) {
-        Kind::Lagged => return Ok(Seen::Lagged),
-        Kind::Other => return Ok(Seen::Other),
-        known => known,
-    };
-    let changed = wire::changed(data).map_err(|source| CliError::EventData {
-        kind: kind.to_string(),
-        data: data.to_string(),
-        source,
-    })?;
-    Ok(if changed.path != path {
-        Seen::Other
-    } else if ends.contains(&known) {
-        Seen::Ending(changed)
-    } else {
-        Seen::Aside(known, changed)
-    })
+fn seen_invoice(event: StreamEvent, path: &str) -> Seen {
+    match event {
+        StreamEvent::InvoiceExpired { path: event_path }
+        | StreamEvent::InvoicePaid { path: event_path }
+            if event_path == path =>
+        {
+            Seen::Ending(None)
+        }
+        StreamEvent::InvoicePaymentFailed {
+            path: event_path,
+            failure,
+        } if event_path == path => Seen::Aside(failure),
+        StreamEvent::Lagged => Seen::Lagged,
+        StreamEvent::InvoiceExpired { .. }
+        | StreamEvent::InvoicePaid { .. }
+        | StreamEvent::InvoicePaymentFailed { .. }
+        | StreamEvent::Other
+        | StreamEvent::PaymentFailed { .. }
+        | StreamEvent::PaymentSucceeded { .. } => Seen::Other,
+    }
 }
 
-/// Follows the resource at `path` on `events` until a read of it, as `ended` judges it, finds
-/// it ended, then returns that read and the last ending event about it since the stream was
-/// last taken. Each event about it that ends nothing is passed to `aside`.
-async fn follow<T: DeserializeOwned>(
+fn seen_payment(event: StreamEvent, path: &str) -> Seen {
+    match event {
+        StreamEvent::Lagged => Seen::Lagged,
+        StreamEvent::PaymentFailed {
+            path: event_path,
+            failure,
+        } if event_path == path => Seen::Ending(Some(failure)),
+        StreamEvent::PaymentSucceeded { path: event_path } if event_path == path => {
+            Seen::Ending(None)
+        }
+        StreamEvent::InvoiceExpired { .. }
+        | StreamEvent::InvoicePaid { .. }
+        | StreamEvent::InvoicePaymentFailed { .. }
+        | StreamEvent::Other
+        | StreamEvent::PaymentFailed { .. }
+        | StreamEvent::PaymentSucceeded { .. } => Seen::Other,
+    }
+}
+
+/// Follows a resource on `events` until a read via `read`, judged by `ended`, finishes it,
+/// returning that outcome and the last ending event's failure since the stream was last taken.
+async fn follow<T, End, F>(
     client: &Client,
     mut events: Events,
-    path: &str,
-    ends: &[Kind],
-    ended: impl Fn(&T) -> bool,
-    aside: impl Fn(Kind, &Changed),
-) -> Result<(T, Option<Changed>), Box<dyn Error>> {
+    classify: impl Fn(StreamEvent) -> Seen,
+    mut read: impl FnMut() -> F,
+    ended: impl Fn(T) -> Option<End>,
+    aside: impl Fn(&Failure),
+) -> Result<(End, Option<Failure>), Box<dyn Error>>
+where
+    F: Future<Output = Result<T, ClientError>>,
+{
     let mut last = None;
     loop {
         let seen = match events.next().await {
             Err(error) if error.unavailable() => Seen::Ended,
             Err(error) => return Err(error.into()),
             Ok(None) => Seen::Ended,
-            Ok(Some(event)) => seen(&event.kind, &event.data, path, ends)?,
+            Ok(Some(event)) => classify(event),
         };
-        let read = match seen {
-            Seen::Aside(kind, changed) => {
-                aside(kind, &changed);
+        let should_read = match seen {
+            Seen::Aside(failure) => {
+                aside(&failure);
                 false
             }
             Seen::Ended | Seen::Lagged => {
@@ -248,23 +265,28 @@ async fn follow<T: DeserializeOwned>(
                 true
             }
             // A send failed and tried again reads as pending, and its next event wakes this.
-            Seen::Ending(changed) => {
-                last = Some(changed);
+            Seen::Ending(failure) => {
+                last = failure;
                 true
             }
             Seen::Other => false,
         };
-        if !read {
+        if !should_read {
             continue;
         }
-        let resource: T = waiting_out(|| client.get(path)).await?;
-        if ended(&resource) {
-            return Ok((resource, last));
+        let resource = waiting_out(&mut read).await?;
+        if let Some(done) = ended(resource) {
+            return Ok((done, last));
         }
     }
 }
 
-async fn receive(client: &Client, request: Value) -> Result<Invoice, Box<dyn Error>> {
+enum InvoiceEnd {
+    Expired,
+    Paid(Paid),
+}
+
+async fn receive(client: &Client, request: &InvoiceRequest) -> Result<Paid, Box<dyn Error>> {
     let mut interrupts = interrupts();
     let cancelled = CliError::Cancelled { path: "/invoices" };
     // Subscribed before it exists, so nothing about it goes unseen.
@@ -274,10 +296,10 @@ async fn receive(client: &Client, request: Value) -> Result<Invoice, Box<dyn Err
     .await?;
     let interrupted = CliError::Interrupted {
         path: "/invoices",
-        request: request.clone(),
+        request: request.to_string(),
     };
     let path = unless_interrupted(&mut interrupts, interrupted, async {
-        let made = client.post::<Invoice>("/invoices", &request).await?;
+        let made = client.create_invoice(request).await?;
         let path = made
             .location
             .ok_or(CliError::NoLocation { what: "invoice" })?;
@@ -287,30 +309,45 @@ async fn receive(client: &Client, request: Value) -> Result<Invoice, Box<dyn Err
     .await?;
     eprintln!("waiting for the payment; Ctrl-C stops waiting");
     let stopped = CliError::Stopped { path: path.clone() };
-    let (invoice, _) = unless_interrupted(
+    let (end, _) = unless_interrupted(
         &mut interrupts,
         stopped,
-        follow::<Invoice>(
+        follow(
             client,
             events,
-            &path,
-            &[Kind::InvoiceExpired, Kind::InvoicePaid],
-            |invoice| invoice.state != InvoiceState::Open,
-            |kind, changed| {
-                if let (Kind::InvoicePaymentFailed, Some(failure)) = (kind, &changed.failure) {
-                    eprintln!("a payment was failed back, the invoice stays open: {failure}");
-                }
+            |event| seen_invoice(event, &path),
+            || client.invoice(&path),
+            |invoice: Invoice| match invoice.state {
+                InvoiceState::Expired => Some(InvoiceEnd::Expired),
+                InvoiceState::Open { .. } => None,
+                InvoiceState::Paid(paid) => Some(InvoiceEnd::Paid(paid)),
+            },
+            |failure| {
+                eprintln!("a payment was failed back, the invoice stays open: {failure}");
             },
         ),
     )
     .await?;
-    match invoice.state {
-        InvoiceState::Expired => Err(CliError::Expired { path }.into()),
-        InvoiceState::Open | InvoiceState::Paid => Ok(invoice),
+    match end {
+        InvoiceEnd::Expired => Err(CliError::Expired { path }.into()),
+        InvoiceEnd::Paid(paid) => Ok(paid),
     }
 }
 
-async fn pay(client: &Client, request: Value) -> Result<Payment, Box<dyn Error>> {
+struct SucceededPayment {
+    amount: Option<Msat>,
+    fee: Option<Msat>,
+}
+
+enum PaymentEnd {
+    Failed(Option<Failure>),
+    Succeeded(SucceededPayment),
+}
+
+async fn pay(
+    client: &Client,
+    request: &PaymentRequest,
+) -> Result<SucceededPayment, Box<dyn Error>> {
     let mut interrupts = interrupts();
     let cancelled = CliError::Cancelled { path: "/payments" };
     // Subscribed before it exists, so nothing about it goes unseen.
@@ -320,10 +357,10 @@ async fn pay(client: &Client, request: Value) -> Result<Payment, Box<dyn Error>>
     .await?;
     let interrupted = CliError::Interrupted {
         path: "/payments",
-        request: request.clone(),
+        request: request.to_string(),
     };
     let path = unless_interrupted(&mut interrupts, interrupted, async {
-        let sent = client.post::<Payment>("/payments", &request).await?;
+        let sent = client.create_payment(request).await?;
         let path = sent
             .location
             .ok_or(CliError::NoLocation { what: "payment" })?;
@@ -331,27 +368,34 @@ async fn pay(client: &Client, request: Value) -> Result<Payment, Box<dyn Error>>
     })
     .await?;
     let stopped = CliError::Stopped { path: path.clone() };
-    let (payment, last) = unless_interrupted(
+    let (end, last) = unless_interrupted(
         &mut interrupts,
         stopped,
-        follow::<Payment>(
+        follow(
             client,
             events,
-            &path,
-            &[Kind::PaymentFailed, Kind::PaymentSucceeded],
-            |payment| payment.state != PaymentState::Pending,
-            |_, _| {},
+            |event| seen_payment(event, &path),
+            || client.payment(&path),
+            |payment: Payment| match payment.state {
+                PaymentState::Failed { failure } => Some(PaymentEnd::Failed(failure)),
+                PaymentState::Pending => None,
+                PaymentState::Succeeded { fee } => Some(PaymentEnd::Succeeded(SucceededPayment {
+                    amount: payment.amount,
+                    fee,
+                })),
+            },
+            |_| {},
         ),
     )
     .await?;
-    match payment.state {
+    match end {
         // The read can come before the wallet has recorded what the event already said.
-        PaymentState::Failed => Err(CliError::PaymentFailed {
+        PaymentEnd::Failed(failure) => Err(CliError::PaymentFailed {
             path,
-            failure: payment.failure.or(last.and_then(|changed| changed.failure)),
+            failure: failure.or(last),
         }
         .into()),
-        PaymentState::Pending | PaymentState::Succeeded => Ok(payment),
+        PaymentEnd::Succeeded(paid) => Ok(paid),
     }
 }
 
@@ -412,12 +456,12 @@ async fn balance(client: &Client, max_age: MaxAge) -> Result<(), Box<dyn Error>>
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(CliError::ClockBeforeEpoch)?;
-    let balance: Balance = client.get("/balance").await?;
+    let balance = client.balance().await?;
     print(
         "the balance",
         format!(
             "{} spendable, {} pending",
-            balance.spendable_msat, balance.pending_msat
+            balance.spendable, balance.pending
         ),
     )?;
     if balance.uncounted {
@@ -452,13 +496,13 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
             balance(&client, MaxAge(Duration::from_secs(max_age_secs))).await?;
         }
         Command::Channels => {
-            let Channels { channels } = client.get("/channels").await?;
+            let channels = client.channels().await?;
             listed(&channels)
                 .into_iter()
                 .try_for_each(|line| print("the channels", line))?;
         }
         Command::Info => {
-            let node: Node = client.get("/node").await?;
+            let node = client.node().await?;
             print("the node ID", node.id)?;
         }
         Command::Pay {
@@ -466,20 +510,18 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
             amount_msat,
             max_routing_fee_msat,
         } => {
-            let mut request = json!({"bolt11": invoice});
-            if let Some(amount) = amount_msat {
-                request["amount_msat"] = amount.to_string().into();
-            }
-            if let Some(fee) = max_routing_fee_msat {
-                request["max_routing_fee_msat"] = fee.to_string().into();
-            }
-            let paid = pay(&client, request).await?;
+            let request = PaymentRequest {
+                bolt11: invoice,
+                amount: amount_msat.map(Msat),
+                max_routing_fee: max_routing_fee_msat.map(|fee| MaxRoutingFee(Msat(fee))),
+            };
+            let paid = pay(&client, &request).await?;
             print(
                 "the payment sent",
                 format!(
                     "paid {}, routing fee {}",
-                    wire::shown(paid.amount_msat),
-                    wire::shown(paid.fee_msat)
+                    domain::shown(paid.amount),
+                    domain::shown(paid.fee)
                 ),
             )?;
         }
@@ -488,20 +530,17 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
             description,
             expiry_secs,
         } => {
-            let mut request = json!({
-                "amount_msat": amount_msat.to_string(),
-                "description": description,
-            });
-            if let Some(expiry) = expiry_secs {
-                request["expiry_secs"] = expiry.into();
-            }
-            let received = receive(&client, request).await?;
+            let request = InvoiceRequest {
+                amount: Msat(amount_msat),
+                description,
+                expiry_secs,
+            };
+            let paid = receive(&client, &request).await?;
             print(
                 "the payment received",
                 format!(
                     "received {}, the LSP withheld {}",
-                    wire::shown(received.received_msat),
-                    wire::shown(received.withheld_msat)
+                    paid.received, paid.withheld
                 ),
             )?;
         }
@@ -532,7 +571,7 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use wallet_core::amount::Msat;
+    use domain::{EventError, parse_event};
 
     use super::*;
 
@@ -609,51 +648,48 @@ mod tests {
         assert!(at(None).contains(":1 confirmations unknown,"));
     }
 
-    const ENDS: &[Kind] = &[Kind::PaymentFailed, Kind::PaymentSucceeded];
-
-    fn seen_on(kind: &str, data: &str) -> Seen {
-        seen(kind, data, "/payments/07", ENDS).unwrap()
-    }
-
     #[test]
     fn an_end_of_the_followed_resource_is_ending() {
-        assert!(matches!(
-            seen_on("payment_succeeded", r#"{"path":"/payments/07"}"#),
-            Seen::Ending(_)
-        ));
+        let event = parse_event("payment_succeeded", r#"{"path":"/payments/07"}"#).unwrap();
+        assert_eq!(seen_payment(event, "/payments/07"), Seen::Ending(None));
     }
 
     #[test]
     fn an_end_of_another_resource_is_other() {
-        assert!(matches!(
-            seen_on("payment_succeeded", r#"{"path":"/payments/08"}"#),
-            Seen::Other
-        ));
+        let event = parse_event("payment_succeeded", r#"{"path":"/payments/08"}"#).unwrap();
+        assert_eq!(seen_payment(event, "/payments/07"), Seen::Other);
     }
 
     #[test]
     fn an_event_about_it_that_ends_nothing_is_aside() {
+        let event = parse_event(
+            "invoice_payment_failed",
+            r#"{"path":"/invoices/07","failure":{"reason":"other"}}"#,
+        )
+        .unwrap();
         assert!(matches!(
-            seen_on("invoice_payment_failed", r#"{"path":"/payments/07"}"#),
-            Seen::Aside(Kind::InvoicePaymentFailed, _)
+            seen_invoice(event, "/invoices/07"),
+            Seen::Aside(_)
         ));
     }
 
     #[test]
     fn a_known_event_with_bad_data_is_an_error_not_skipped() {
         assert!(matches!(
-            seen("payment_succeeded", "{}", "/payments/07", ENDS),
-            Err(CliError::EventData { .. })
+            parse_event("payment_succeeded", "{}"),
+            Err(EventError::Json { .. })
         ));
     }
 
     #[test]
     fn an_unknown_event_is_other_whatever_its_data() {
-        assert!(matches!(seen_on("channel_ready", "not json"), Seen::Other));
+        let event = parse_event("channel_ready", "not json").unwrap();
+        assert_eq!(seen_payment(event, "/payments/07"), Seen::Other);
     }
 
     #[test]
     fn a_lag_is_lagged_whatever_its_data() {
-        assert!(matches!(seen_on("lagged", r#"{"missed":3}"#), Seen::Lagged));
+        let event = parse_event("lagged", r#"{"missed":3}"#).unwrap();
+        assert_eq!(seen_payment(event, "/payments/07"), Seen::Lagged);
     }
 }

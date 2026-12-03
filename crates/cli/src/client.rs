@@ -1,4 +1,5 @@
-//! Spec 01, The API: the CLI's client of the daemon, over its Unix socket.
+//! Spec 01, The API: the CLI's client of the daemon, over its Unix socket. Wire types from
+//! `wallet_api` are constructed and converted at this boundary alone.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -11,40 +12,35 @@ use hyper::client::conn::http1;
 use hyper::header::{ACCEPT, CONTENT_TYPE, HOST, LOCATION};
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use serde::Deserialize;
+use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::{Map, Value};
+use serde_json::Value;
 use tokio::net::UnixStream;
 use wallet_api::sse::{Event, Parser, TooLong};
+use wallet_api::{self as wire, MsatString, PROBLEM_STOPPING, ProblemDetails};
+use wallet_core::invoice::DEFAULT_EXPIRY_SECS;
 
-/// A Problem Details answer (RFC 9457), as the daemon writes one.
-#[derive(Debug, Deserialize)]
-pub struct Problem {
-    pub title: String,
-    pub detail: String,
-    #[serde(default)]
-    pub causes: Vec<String>,
-    /// What kind of problem it is, as a path under `/problems`.
-    #[serde(rename = "type")]
-    pub kind: String,
-    /// Its status, which the error names from the status line.
-    #[serde(rename = "status", default)]
-    _status: Option<Value>,
-    /// The fields its type adds, such as the amounts a fee limit was checked with.
-    #[serde(flatten)]
-    pub extensions: Map<String, Value>,
-}
+use crate::domain::{
+    Balance, Channel, EventError, InvalidResponse, Invoice, InvoiceRequest, Node, Payment,
+    PaymentRequest, StreamEvent, parse_event,
+};
+
+/// RFC 9457 Problem Details as the CLI formats one.
+#[derive(Debug)]
+pub struct Problem(pub ProblemDetails);
 
 impl fmt::Display for Problem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} ({}). {}", self.title, self.kind, self.detail)?;
-        self.extensions
+        write!(f, "{} ({}). {}", self.0.title, self.0.kind, self.0.detail)?;
+        self.0
+            .fields
             .iter()
             .try_for_each(|(field, value)| match value {
                 Value::String(text) => write!(f, "\n  {field}: {text}"),
                 value => write!(f, "\n  {field}: {value}"),
             })?;
-        self.causes
+        self.0
+            .causes
             .iter()
             .try_for_each(|cause| write!(f, "\n  because: {cause}"))
     }
@@ -88,6 +84,22 @@ pub enum ClientError {
         #[source]
         source: io::Error,
     },
+    #[error("encoding the request body for {method} {path}")]
+    Encode {
+        method: Method,
+        path: String,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error(transparent)]
+    Event(#[from] EventError),
+    #[error("the daemon's answer to {method} {path} broke the API contract")]
+    Invalid {
+        method: Method,
+        path: String,
+        #[source]
+        source: InvalidResponse,
+    },
     #[error("the daemon's answer to {method} {path} is not what the API describes")]
     Json {
         method: Method,
@@ -111,9 +123,12 @@ impl ClientError {
     /// that cannot be sent or answered in full is one its daemon went away under.
     pub fn unavailable(&self) -> bool {
         match self {
-            Self::Answered { problem, .. } => problem.kind == "/problems/stopping",
+            Self::Answered { problem, .. } => problem.0.kind == PROBLEM_STOPPING,
             Self::AnsweredUnexplained { .. }
             | Self::Build { .. }
+            | Self::Encode { .. }
+            | Self::Event(_)
+            | Self::Invalid { .. }
             | Self::Json { .. }
             | Self::Stream(_) => false,
             Self::Body { .. } | Self::Request { .. } => true,
@@ -215,16 +230,91 @@ impl Client {
         Ok(Answer { location, resource })
     }
 
-    pub async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, ClientError> {
+    async fn get_wire<W: DeserializeOwned>(&self, path: &str) -> Result<W, ClientError> {
         Ok(self.call(Method::GET, path, None).await?.resource)
     }
 
-    pub async fn post<T: DeserializeOwned>(
+    async fn post_wire<Req: Serialize, Res: DeserializeOwned>(
         &self,
         path: &str,
-        body: &serde_json::Value,
-    ) -> Result<Answer<T>, ClientError> {
-        self.call(Method::POST, path, Some(body.to_string())).await
+        body: &Req,
+    ) -> Result<Answer<Res>, ClientError> {
+        let encoded = serde_json::to_string(body).map_err(|source| ClientError::Encode {
+            method: Method::POST,
+            path: path.to_string(),
+            source,
+        })?;
+        self.call(Method::POST, path, Some(encoded)).await
+    }
+
+    pub async fn node(&self) -> Result<Node, ClientError> {
+        let path = "/node";
+        let raw: wire::Node = self.get_wire(path).await?;
+        Node::try_from(raw).map_err(|source| invalid(Method::GET, path, source))
+    }
+
+    pub async fn balance(&self) -> Result<Balance, ClientError> {
+        let path = "/balance";
+        let raw: wire::Balance = self.get_wire(path).await?;
+        Balance::try_from(raw).map_err(|source| invalid(Method::GET, path, source))
+    }
+
+    pub async fn channels(&self) -> Result<Vec<Channel>, ClientError> {
+        let path = "/channels";
+        let raw: wire::Channels = self.get_wire(path).await?;
+        raw.channels
+            .into_iter()
+            .map(Channel::try_from)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|source| invalid(Method::GET, path, source))
+    }
+
+    pub async fn create_invoice(
+        &self,
+        request: &InvoiceRequest,
+    ) -> Result<Answer<Invoice>, ClientError> {
+        let path = "/invoices";
+        let body = wire::NewInvoice {
+            amount_msat: MsatString(request.amount),
+            description: request.description.clone(),
+            expiry_secs: request.expiry_secs.unwrap_or(DEFAULT_EXPIRY_SECS),
+        };
+        let answer: Answer<wire::Invoice> = self.post_wire(path, &body).await?;
+        let resource = Invoice::try_from(answer.resource)
+            .map_err(|source| invalid(Method::POST, path, source))?;
+        Ok(Answer {
+            location: answer.location,
+            resource,
+        })
+    }
+
+    pub async fn invoice(&self, path: &str) -> Result<Invoice, ClientError> {
+        let raw: wire::Invoice = self.get_wire(path).await?;
+        Invoice::try_from(raw).map_err(|source| invalid(Method::GET, path, source))
+    }
+
+    pub async fn create_payment(
+        &self,
+        request: &PaymentRequest,
+    ) -> Result<Answer<Payment>, ClientError> {
+        let path = "/payments";
+        let body = wire::NewPayment {
+            bolt11: request.bolt11.clone(),
+            amount_msat: request.amount.map(MsatString),
+            max_routing_fee_msat: request.max_routing_fee.map(|fee| MsatString(fee.0)),
+        };
+        let answer: Answer<wire::Payment> = self.post_wire(path, &body).await?;
+        let resource = Payment::try_from(answer.resource)
+            .map_err(|source| invalid(Method::POST, path, source))?;
+        Ok(Answer {
+            location: answer.location,
+            resource,
+        })
+    }
+
+    pub async fn payment(&self, path: &str) -> Result<Payment, ClientError> {
+        let raw: wire::Payment = self.get_wire(path).await?;
+        Payment::try_from(raw).map_err(|source| invalid(Method::GET, path, source))
     }
 
     /// The daemon's event stream, from now on.
@@ -243,6 +333,14 @@ impl Client {
             parser: Parser::default(),
             ready: VecDeque::new(),
         })
+    }
+}
+
+fn invalid(method: Method, path: &str, source: InvalidResponse) -> ClientError {
+    ClientError::Invalid {
+        method,
+        path: path.to_string(),
+        source,
     }
 }
 
@@ -265,7 +363,7 @@ async fn body_of(
 
 /// The error a failed answer is: its problem, or its status and body where it holds none.
 fn refused(method: Method, path: &str, status: StatusCode, body: &[u8]) -> ClientError {
-    match serde_json::from_slice(body) {
+    match serde_json::from_slice::<ProblemDetails>(body) {
         Err(_) => ClientError::AnsweredUnexplained {
             method,
             path: path.to_string(),
@@ -276,12 +374,12 @@ fn refused(method: Method, path: &str, status: StatusCode, body: &[u8]) -> Clien
             method,
             path: path.to_string(),
             status,
-            problem: Box::new(problem),
+            problem: Box::new(Problem(problem)),
         },
     }
 }
 
-/// The daemon's events, as they arrive.
+/// The daemon's events, validated into domain [`StreamEvent`]s as they arrive.
 pub struct Events {
     body: Incoming,
     parser: Parser,
@@ -290,10 +388,10 @@ pub struct Events {
 
 impl Events {
     /// The next event; `None` once the daemon ends the stream.
-    pub async fn next(&mut self) -> Result<Option<Event>, ClientError> {
+    pub async fn next(&mut self) -> Result<Option<StreamEvent>, ClientError> {
         loop {
             if let Some(event) = self.ready.pop_front() {
-                return Ok(Some(event));
+                return Ok(Some(parse_event(&event.kind, &event.data)?));
             }
             let Some(frame) = self.body.frame().await else {
                 return Ok(None);
@@ -316,14 +414,15 @@ mod tests {
     use super::*;
 
     fn answered(kind: &str) -> ClientError {
+        let problem: ProblemDetails = serde_json::from_value(serde_json::json!({
+            "type": kind, "title": "t", "detail": "d", "status": 503, "causes": []
+        }))
+        .unwrap();
         ClientError::Answered {
             method: Method::GET,
             path: "/events".to_string(),
             status: StatusCode::SERVICE_UNAVAILABLE,
-            problem: serde_json::from_value(serde_json::json!({
-                "type": kind, "title": "t", "detail": "d", "status": 503
-            }))
-            .unwrap(),
+            problem: Box::new(Problem(problem)),
         }
     }
 
@@ -336,7 +435,7 @@ mod tests {
 
     #[test]
     fn a_stopping_daemon_is_away_and_one_whose_events_ended_is_not() {
-        assert!(answered("/problems/stopping").unavailable());
+        assert!(answered(PROBLEM_STOPPING).unavailable());
         assert!(!answered("/problems/events-ended").unavailable());
     }
 

@@ -688,7 +688,7 @@ mod tests {
     }
 
     #[test]
-    fn a_lag_is_lagged_whatever_its_data() {
+    fn a_lag_is_lagged() {
         let event = parse_event("lagged", r#"{"missed":3}"#).unwrap();
         assert_eq!(seen_payment(event, "/payments/07"), Seen::Lagged);
     }

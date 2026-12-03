@@ -8,7 +8,6 @@ pub mod time;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
-use wallet_core::invoice::DEFAULT_EXPIRY_SECS;
 
 pub use self::amount::MsatString;
 
@@ -23,10 +22,6 @@ pub const EVENT_INVOICE_PAYMENT_FAILED: &str = "invoice_payment_failed";
 pub const EVENT_LAGGED: &str = "lagged";
 pub const EVENT_PAYMENT_FAILED: &str = "payment_failed";
 pub const EVENT_PAYMENT_SUCCEEDED: &str = "payment_succeeded";
-
-fn default_expiry() -> u32 {
-    DEFAULT_EXPIRY_SECS
-}
 
 /// The wallet's Lightning node.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -126,8 +121,8 @@ pub struct NewInvoice {
     #[serde(default)]
     pub description: String,
     /// How long the invoice stays payable, in seconds; an hour if left out.
-    #[serde(default = "default_expiry")]
-    pub expiry_secs: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expiry_secs: Option<u32>,
 }
 
 /// Where an invoice is in its life: open, then paid or expired.
@@ -310,5 +305,18 @@ mod tests {
             ),
             Fee::Known(MsatString(Msat(1_000)))
         );
+    }
+
+    #[test]
+    fn a_new_invoice_omits_an_unset_expiry() {
+        let request = NewInvoice {
+            amount_msat: MsatString(Msat(1_000)),
+            description: String::new(),
+            expiry_secs: None,
+        };
+        let encoded = serde_json::to_value(&request).unwrap();
+        assert!(encoded.get("expiry_secs").is_none());
+        let decoded: NewInvoice = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, request);
     }
 }

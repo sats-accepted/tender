@@ -491,6 +491,11 @@ pub enum EventError {
 /// Parses and validates one SSE event into a domain [`StreamEvent`].
 pub fn parse_event(kind: &str, data: &str) -> Result<StreamEvent, EventError> {
     if kind == EVENT_LAGGED {
+        let _: wire::Lagged = serde_json::from_str(data).map_err(|source| EventError::Json {
+            kind: kind.to_string(),
+            data: data.to_string(),
+            source,
+        })?;
         return Ok(StreamEvent::Lagged);
     }
     let known = matches!(
@@ -825,5 +830,9 @@ mod tests {
             parse_event("lagged", r#"{"missed":3}"#).unwrap(),
             StreamEvent::Lagged
         );
+        assert!(matches!(
+            parse_event("lagged", "{}"),
+            Err(EventError::Json { .. })
+        ));
     }
 }

@@ -12,7 +12,7 @@ use wallet_api::{
     ProblemDetails,
 };
 use wallet_core::amount::Msat;
-use wallet_core::invoice::InvoiceState;
+use wallet_core::invoice::{DEFAULT_EXPIRY_SECS, InvoiceState};
 use wallet_node::{Invoice, PaymentHash};
 
 use super::Served;
@@ -75,7 +75,7 @@ pub async fn create(
         .receive(
             request.amount_msat.0,
             &request.description,
-            request.expiry_secs,
+            request.expiry_secs.unwrap_or(DEFAULT_EXPIRY_SECS),
         )
         .await?;
     let location = path_of(bolt11.payment_hash());

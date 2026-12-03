@@ -18,7 +18,6 @@ use serde_json::Value;
 use tokio::net::UnixStream;
 use wallet_api::sse::{Event, Parser, TooLong};
 use wallet_api::{self as wire, MsatString, PROBLEM_STOPPING, ProblemDetails};
-use wallet_core::invoice::DEFAULT_EXPIRY_SECS;
 
 use crate::domain::{
     Balance, Channel, EventError, InvalidResponse, Invoice, InvoiceRequest, Node, Payment,
@@ -27,7 +26,7 @@ use crate::domain::{
 
 /// RFC 9457 Problem Details as the CLI formats one.
 #[derive(Debug)]
-pub struct Problem(pub ProblemDetails);
+pub struct Problem(ProblemDetails);
 
 impl fmt::Display for Problem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -277,7 +276,7 @@ impl Client {
         let body = wire::NewInvoice {
             amount_msat: MsatString(request.amount),
             description: request.description.clone(),
-            expiry_secs: request.expiry_secs.unwrap_or(DEFAULT_EXPIRY_SECS),
+            expiry_secs: request.expiry_secs,
         };
         let answer: Answer<wire::Invoice> = self.post_wire(path, &body).await?;
         let resource = Invoice::try_from(answer.resource)

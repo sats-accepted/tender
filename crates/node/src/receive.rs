@@ -225,7 +225,8 @@ impl Wallet {
         })?;
         let limit = self.max_liquidity_fee;
         let store = self.store.clone();
-        let deadlines = self.events.deadlines();
+        // Reserved before the blocking call so sending after recording never blocks or fails.
+        let deadline_permit = self.events.reserve_deadline().await;
         self.blocking(move |node| {
             let invoice = match route {
                 Route::Channel => node
@@ -262,9 +263,11 @@ impl Wallet {
                 payment_hash: invoice.payment_hash(),
                 source,
             })?;
-            if let Some(ends) = invoice.expires_at().and_then(deadline) {
-                // A loop that has ended raises no event, which its end says.
-                let _ = deadlines.send((invoice.payment_hash(), ends));
+            // A loop that has ended leaves no permit and raises no event, which its end says.
+            if let (Some(permit), Some(ends)) =
+                (deadline_permit, invoice.expires_at().and_then(deadline))
+            {
+                permit.send(invoice.payment_hash(), ends);
             }
             Ok(invoice)
         })

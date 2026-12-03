@@ -26,6 +26,8 @@ use crate::store::Store;
 
 /// How many events a subscriber may fall behind before it is told it has.
 const BACKLOG: usize = 256;
+/// How many new invoice deadlines may queue before a receive waits for the loop to drain them.
+const DEADLINE_CAPACITY: usize = 256;
 
 /// Why LDK Node or LDK refused a payment to the wallet, short of an overcharge.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -300,12 +302,22 @@ impl Subscription {
     }
 }
 
+/// A reserved slot for one new invoice's deadline, so sending inside a blocking call never
+/// blocks or fails.
+pub(crate) struct DeadlinePermit(mpsc::OwnedPermit<(PaymentHash, Duration)>);
+
+impl DeadlinePermit {
+    pub(crate) fn send(self, payment_hash: PaymentHash, ends: Duration) {
+        self.0.send((payment_hash, ends));
+    }
+}
+
 /// The loop over the node's events, running from the node's start to its stop.
 pub(crate) struct Events {
     task: Option<JoinHandle<()>>,
     stop: watch::Sender<bool>,
     /// Tells the loop of each new invoice's deadline.
-    deadlines: mpsc::UnboundedSender<(PaymentHash, Duration)>,
+    deadlines: mpsc::Sender<(PaymentHash, Duration)>,
     /// Why the loop ended, if it did not end because it was told to.
     unhandled: Arc<OnceLock<Arc<Unhandled>>>,
     /// Never read: it makes subscribers, and holds no sender, so they see the loop end.
@@ -318,7 +330,7 @@ impl Events {
         // The loop holds the only sender, so however it ends, every subscriber sees it.
         let (sender, template) = broadcast::channel(BACKLOG);
         let (stop, stopping) = watch::channel(false);
-        let (deadlines, new_deadlines) = mpsc::unbounded_channel();
+        let (deadlines, new_deadlines) = mpsc::channel(DEADLINE_CAPACITY);
         let task = runtime.spawn(run(
             node,
             store,
@@ -350,10 +362,20 @@ impl Events {
         Subscription(self.template.resubscribe())
     }
 
-    /// What tells the loop of a new invoice's deadline, to raise its expiry.
-    pub(crate) fn deadlines(&self) -> mpsc::UnboundedSender<(PaymentHash, Duration)> {
-        self.deadlines.clone()
+    /// Reserves a slot for one new invoice's deadline; waits while the channel is full, or
+    /// returns `None` once the loop has ended.
+    pub(crate) async fn reserve_deadline(&self) -> Option<DeadlinePermit> {
+        reserve(&self.deadlines).await
     }
+}
+
+async fn reserve(sender: &mpsc::Sender<(PaymentHash, Duration)>) -> Option<DeadlinePermit> {
+    sender
+        .clone()
+        .reserve_owned()
+        .await
+        .ok()
+        .map(DeadlinePermit)
 }
 
 /// A change an event makes to the wallet's own records.
@@ -446,7 +468,7 @@ async fn handle(
     store: &Arc<Store>,
     sender: &broadcast::Sender<WalletEvent>,
     stop: &mut watch::Receiver<bool>,
-    new_deadlines: &mut mpsc::UnboundedReceiver<(PaymentHash, Duration)>,
+    new_deadlines: &mut mpsc::Receiver<(PaymentHash, Duration)>,
 ) -> Result<(), Unhandled> {
     let mut deadlines = Deadlines::default();
     let (loading, open, at) = (Arc::clone(node), Arc::clone(store), now()?);
@@ -493,7 +515,7 @@ async fn run(
     sender: broadcast::Sender<WalletEvent>,
     unhandled: Arc<OnceLock<Arc<Unhandled>>>,
     mut stop: watch::Receiver<bool>,
-    mut new_deadlines: mpsc::UnboundedReceiver<(PaymentHash, Duration)>,
+    mut new_deadlines: mpsc::Receiver<(PaymentHash, Duration)>,
 ) {
     if let Err(error) = handle(&node, &store, &sender, &mut stop, &mut new_deadlines).await {
         // Set before the sender drops, so every subscriber that sees the end finds why.
@@ -712,5 +734,29 @@ mod tests {
     #[test]
     fn ended_events_are_transient() {
         assert_eq!(EventsEnded { source: None }.kind(), ErrorKind::Transient);
+    }
+
+    #[test]
+    fn a_full_deadline_channel_waits_until_a_slot_frees_or_the_loop_ends() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (sender, mut receiver) = mpsc::channel(DEADLINE_CAPACITY);
+            for i in 0..DEADLINE_CAPACITY {
+                let permit = reserve(&sender).await.unwrap();
+                permit.send(HASH, Duration::from_secs(i as u64));
+            }
+            let sender_waiting = sender.clone();
+            let waiting = tokio::spawn(async move { reserve(&sender_waiting).await });
+            tokio::task::yield_now().await;
+            assert!(!waiting.is_finished());
+            assert_eq!(receiver.recv().await, Some((HASH, Duration::from_secs(0))));
+            let permit = waiting.await.unwrap().unwrap();
+            permit.send(HASH, Duration::from_secs(DEADLINE_CAPACITY as u64));
+            drop(receiver);
+            assert!(reserve(&sender).await.is_none());
+        });
     }
 }

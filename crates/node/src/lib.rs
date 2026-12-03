@@ -94,7 +94,7 @@ pub enum StopError {
 }
 
 /// LDK Node's configuration for the wallet.
-pub fn config(settings: &Settings) -> Config {
+fn config(settings: &Settings) -> Config {
     let lsp = vec![settings.lsp.node_id];
     Config {
         storage_dir_path: settings.data_dir.to_string(),

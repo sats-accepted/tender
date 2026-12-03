@@ -182,7 +182,7 @@ impl From<PaymentReceiveFailureReason> for FailedBack {
 pub struct EventsEnded {
     /// The error it ended on, if it did not end because it was told to.
     #[source]
-    pub source: Option<Arc<Unhandled>>,
+    source: Option<Arc<Unhandled>>,
 }
 
 impl EventsEnded {

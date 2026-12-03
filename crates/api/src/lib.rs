@@ -1,7 +1,7 @@
 //! Spec 01, The API: shared wire types, RFC 3339 timestamps, lowercase-hex hashes and the SSE
 //! stream parser for `walletd`'s HTTP API.
 
-pub mod amount;
+mod amount;
 pub mod hex;
 pub mod sse;
 pub mod time;

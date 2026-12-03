@@ -104,7 +104,13 @@ impl fmt::Display for PaymentRequest {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Node {
-    pub id: String,
+    id: String,
+}
+
+impl Node {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
 }
 
 impl TryFrom<wire::Node> for Node {
@@ -246,7 +252,7 @@ impl TryFrom<wire::Channel> for Channel {
 
 /// What the LSP withheld (and quoted, when overcharged) on a failed payment.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum LspFee {
+enum LspFee {
     Overcharged { withheld: Msat, quoted: Msat },
     Withheld(Msat),
 }
@@ -254,8 +260,8 @@ pub enum LspFee {
 /// Why a payment failed: non-empty reason code and any LSP fee mismatch.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Failure {
-    pub reason: String,
-    pub lsp_fee: Option<LspFee>,
+    reason: String,
+    lsp_fee: Option<LspFee>,
 }
 
 impl TryFrom<wire::Failure> for Failure {

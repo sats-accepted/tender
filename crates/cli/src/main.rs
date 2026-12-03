@@ -503,7 +503,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
         }
         Command::Info => {
             let node = client.node().await?;
-            print("the node ID", node.id)?;
+            print("the node ID", node.id())?;
         }
         Command::Pay {
             invoice,

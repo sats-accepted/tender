@@ -27,7 +27,7 @@ fn status_for(kind: ErrorKind) -> StatusCode {
 
 /// Failure modes decided at the HTTP boundary alone (syntax, routing, content type).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum HttpProblem {
+pub(super) enum HttpProblem {
     BodyNotJson,
     BodyTooLarge,
     InvoiceUnparseable,
@@ -87,7 +87,7 @@ impl HttpProblem {
 
 /// Failure modes reported by the library; their HTTP status comes from `ErrorKind`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum WalletProblem {
+pub(super) enum WalletProblem {
     AboveChannelLimit,
     AmountGiven,
     AmountMissing,
@@ -229,12 +229,12 @@ impl WalletProblem {
 
 /// A field of a request that a problem names.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RequestField {
+pub(super) enum RequestField {
     RoutingFeeMsat,
 }
 
 impl RequestField {
-    pub fn name(self) -> &'static str {
+    fn name(self) -> &'static str {
         match self {
             Self::RoutingFeeMsat => "max_routing_fee_msat",
         }
@@ -243,7 +243,7 @@ impl RequestField {
 
 /// A problem's own structured field, named apart from every standard member.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum Field {
+pub(super) enum Field {
     /// The request field a missing limit belongs in.
     Limit(RequestField),
     /// The limit that refused the request, in millisatoshis.
@@ -298,7 +298,7 @@ impl Kind {
 }
 
 /// An error the API answers with: its kind, own fields, and every cause it carries.
-pub struct Problem {
+pub(super) struct Problem {
     kind: Kind,
     fields: Vec<Field>,
     causes: Vec<String>,
@@ -316,16 +316,16 @@ impl Problem {
         }
     }
 
-    pub fn http(kind: HttpProblem) -> Self {
+    pub(super) fn http(kind: HttpProblem) -> Self {
         Self::new(Kind::Http(kind), None)
     }
 
-    pub fn http_because(kind: HttpProblem, error: &(dyn Error + 'static)) -> Self {
+    pub(super) fn http_because(kind: HttpProblem, error: &(dyn Error + 'static)) -> Self {
         Self::new(Kind::Http(kind), Some(error))
     }
 
     /// A problem from a library error, its status derived from `error_kind`.
-    pub fn wallet(
+    pub(super) fn wallet(
         problem: WalletProblem,
         error_kind: ErrorKind,
         error: &(dyn Error + 'static),
@@ -334,18 +334,18 @@ impl Problem {
     }
 
     /// A problem from a library error with no cause chain, its status derived from `error_kind`.
-    pub fn wallet_of(problem: WalletProblem, error_kind: ErrorKind) -> Self {
+    pub(super) fn wallet_of(problem: WalletProblem, error_kind: ErrorKind) -> Self {
         Self::new(Kind::Wallet(problem, error_kind), None)
     }
 
     /// The problem, pointing at the resource at `path`.
-    pub fn at(mut self, path: String) -> Self {
+    fn at(mut self, path: String) -> Self {
         self.location = Some(path);
         self
     }
 
     /// The problem with one more field of its own.
-    pub fn with(mut self, field: Field) -> Self {
+    pub(super) fn with(mut self, field: Field) -> Self {
         self.fields.push(field);
         self
     }

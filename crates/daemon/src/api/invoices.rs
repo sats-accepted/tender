@@ -66,7 +66,7 @@ pub(super) fn path_of(payment_hash: PaymentHash) -> String {
         (status = SERVICE_UNAVAILABLE, body = ProblemDetails, content_type = "application/problem+json"),
     )
 )]
-pub async fn create(
+pub(super) async fn create(
     State(served): State<Served>,
     Body(request): Body<NewInvoice>,
 ) -> Result<(StatusCode, [(HeaderName, String); 1], Json<InvoiceResource>), Problem> {
@@ -98,7 +98,7 @@ pub async fn create(
         (status = SERVICE_UNAVAILABLE, body = ProblemDetails, content_type = "application/problem+json"),
     )
 )]
-pub async fn read(
+pub(super) async fn read(
     State(served): State<Served>,
     Path(hex): Path<String>,
 ) -> Result<Json<InvoiceResource>, Problem> {

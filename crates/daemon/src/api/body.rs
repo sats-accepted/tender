@@ -8,7 +8,7 @@ use serde::de::DeserializeOwned;
 use super::problem::Problem;
 
 /// A JSON body every route takes the same way, so none can answer a bad body in plain text.
-pub struct Body<T>(pub T);
+pub(super) struct Body<T>(pub(super) T);
 
 impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for Body<T> {
     type Rejection = Problem;

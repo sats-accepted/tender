@@ -63,7 +63,7 @@ fn channel_wire(channel: NodeChannel) -> Channel {
         (status = SERVICE_UNAVAILABLE, body = ProblemDetails, content_type = "application/problem+json"),
     )
 )]
-pub async fn list(State(served): State<Served>) -> Result<Json<Channels>, Problem> {
+pub(super) async fn list(State(served): State<Served>) -> Result<Json<Channels>, Problem> {
     let channels = served.wallet.list_channels().await?;
     Ok(Json(Channels {
         channels: channels.into_iter().map(channel_wire).collect(),

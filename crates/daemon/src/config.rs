@@ -24,7 +24,7 @@ pub enum Walletd {
 impl Walletd {
     /// Parses `args`, the binary's name first. A command named first is parsed on its own, so
     /// the daemon's flags and their environment variables are neither needed nor read for it.
-    pub fn try_parse_from<T: Into<OsString>>(
+    fn try_parse_from<T: Into<OsString>>(
         args: impl IntoIterator<Item = T>,
     ) -> Result<Self, clap::Error> {
         let args: Vec<OsString> = args.into_iter().map(Into::into).collect();

@@ -87,7 +87,7 @@ pub enum DirFault {
 
 /// What is at the socket's path before the daemon binds it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Found {
+enum Found {
     /// A socket a daemon answers on.
     Answering,
     /// A socket nothing answers on.
@@ -99,7 +99,7 @@ pub enum Found {
 
 /// How the daemon may take the path.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Take {
+enum Take {
     Bind,
     ReplaceDead,
 }
@@ -149,7 +149,7 @@ pub enum SocketError {
 }
 
 /// The socket's directory must be a directory of the daemon's user, open to no one else.
-pub fn private_dir(is_dir: bool, owner: u32, mode: u32, own: u32) -> Result<(), DirFault> {
+fn private_dir(is_dir: bool, owner: u32, mode: u32, own: u32) -> Result<(), DirFault> {
     if !is_dir {
         Err(DirFault::NotADirectory)
     } else if owner != own {
@@ -164,7 +164,7 @@ pub fn private_dir(is_dir: bool, owner: u32, mode: u32, own: u32) -> Result<(), 
 }
 
 /// A dead socket is replaced; a live one, or anything else, refuses the start.
-pub fn take(found: Found, path: &SocketPath) -> Result<Take, SocketError> {
+fn take(found: Found, path: &SocketPath) -> Result<Take, SocketError> {
     match found {
         Found::Answering => Err(SocketError::Answering { path: path.clone() }),
         Found::Dead => Ok(Take::ReplaceDead),
@@ -174,7 +174,7 @@ pub fn take(found: Found, path: &SocketPath) -> Result<Take, SocketError> {
 }
 
 /// What a connect to the socket at the path says of it.
-pub fn probed(connected: io::Result<()>) -> io::Result<Found> {
+fn probed(connected: io::Result<()>) -> io::Result<Found> {
     match connected {
         Ok(()) => Ok(Found::Answering),
         // A listener whose backlog is full refuses a non-blocking connect with this, at once.
@@ -187,7 +187,7 @@ pub fn probed(connected: io::Result<()>) -> io::Result<Found> {
 }
 
 /// Only the daemon's own user is served.
-pub fn admitted(peer: u32, own: u32) -> bool {
+fn admitted(peer: u32, own: u32) -> bool {
     peer == own
 }
 

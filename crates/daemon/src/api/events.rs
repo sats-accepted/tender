@@ -74,7 +74,7 @@ fn named(event: WalletEvent) -> (&'static str, Changed) {
 }
 
 /// Where a stream's events come from.
-pub trait Source {
+trait Source {
     fn next(&mut self) -> impl Future<Output = Next> + Send;
 }
 
@@ -148,7 +148,7 @@ fn streamed<S: Source + Send + 'static>(
         (status = SERVICE_UNAVAILABLE, body = ProblemDetails, content_type = "application/problem+json"),
     )
 )]
-pub async fn subscribe(State(served): State<Served>) -> Response {
+pub(super) async fn subscribe(State(served): State<Served>) -> Response {
     // Subscribed first, so the loop cannot end unseen between the check and the stream.
     let events = served.wallet.subscribe();
     if let Some(ended) = served.wallet.events_ended() {

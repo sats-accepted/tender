@@ -71,7 +71,7 @@ fn max_fee(
         (status = SERVICE_UNAVAILABLE, body = ProblemDetails, content_type = "application/problem+json"),
     )
 )]
-pub async fn create(
+pub(super) async fn create(
     State(served): State<Served>,
     Body(request): Body<NewPayment>,
 ) -> Result<(StatusCode, [(HeaderName, String); 1], Json<PaymentResource>), Problem> {
@@ -112,7 +112,7 @@ pub async fn create(
         (status = SERVICE_UNAVAILABLE, body = ProblemDetails, content_type = "application/problem+json"),
     )
 )]
-pub async fn read(
+pub(super) async fn read(
     State(served): State<Served>,
     Path(hex): Path<String>,
 ) -> Result<Json<PaymentResource>, Problem> {

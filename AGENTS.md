@@ -123,10 +123,11 @@ checkout a network of its own to drive by hand with `just wallet`, once
   subscription, even before a surface uses them. A shape the spec describes
   but no path or library API needs stays in the spec, and the plan takes it
   up when a path calls it.
-- **The user sets the price.** Every fee the wallet can be charged (an LSP's
+- **Every fee has a limit.** Every fee the wallet can be charged (an LSP's
   channel-opening fee, a routing fee, an on-chain fee rate) is checked against
-  a limit the user sets before the wallet accepts it. A limit is a parameter,
-  never a constant in code; a quote over it is refused, never silently paid.
+  a limit before the wallet accepts it. Each limit has a default in the
+  library, with its reason in the owning spec, and the user can override it.
+  A quote over the limit is refused, never silently paid.
 - **The LSP is a counterparty.** It is trusted for liveness and liquidity,
   never for custody or for the amount it says it forwarded. What it quotes is
   checked, what it delivers is compared with what was asked, and a mismatch

@@ -1,4 +1,4 @@
-//! Spec 00, Fees the user sets: a send whose routing fee is held to the user's limit. Spec 01,
+//! Spec 00, Fee limits: a send whose routing fee is held to the user's limit. Spec 01,
 //! Invoices and sends: a send returns once the node has it, is read back by its invoice, and
 //! the wallet records why its latest attempt failed.
 

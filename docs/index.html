@@ -148,7 +148,7 @@ to the wallets that connect to it.</p>
 works without the user knowing what a channel is. The LSP opens that channel at zero
 confirmations when the first payment arrives, and grows it by splicing from then on, never
 by opening a second one. Every fee the LSP or the network can charge is
-checked against a limit the user sets before the wallet accepts it, and every amount is an
+checked against a limit before the wallet accepts it, and every amount is an
 integer with its unit in its type: <code>Msat</code>, <code>Sat</code>.</p>
 <figure>
 <svg viewBox="0 0 680 250" role="img" aria-label="The wallet holds its keys and one channel to the LSP. Payers reach it through the LSP. The LSP's operator runs the chain source the wallet syncs from.">
@@ -188,7 +188,7 @@ sides never argue over a commitment feerate. Both are argued under
 <a href="#decisions">Decisions</a>.</p>
 <p class="refs">Rules: <a href="../specs/00-overview.md#one-channel">spec 00, One channel</a>,
 <a href="../specs/00-overview.md#liquidity-lsps2-on-the-wire-a-splice-when-a-channel-exists">Liquidity</a>,
-<a href="../specs/00-overview.md#fees-the-user-sets">Fees the user sets</a>,
+<a href="../specs/00-overview.md#fee-limits">Fee limits</a>,
 <a href="../specs/00-overview.md#boundaries">Boundaries</a>.</p>
 </section>
 
@@ -436,7 +436,7 @@ receive pays the LSP (<code>--max-liquidity-fee-msat</code>,
 LSP's cheapest quote and refuses one over that total, or over the amount itself, before any
 invoice exists. A limit proportional to the amount, or set per receive, waits for LDK Node,
 which since ldk-node#999 takes one limit for the whole node
-(<a href="../specs/00-overview.md#fees-the-user-sets">spec 00, Fees the user sets</a>).</p>
+(<a href="../specs/00-overview.md#fee-limits">spec 00, Fee limits</a>).</p>
 <p><strong>Checking what arrives.</strong> LDK Node records the quote's fee in the invoice's
 payment metadata and fails back a payment whose skimmed fee exceeds it, upstream with no event
 and no record. The wallet's fork of LDK Node adds the event, <code>PaymentReceiveFailed</code>
@@ -489,7 +489,7 @@ chosen quote would settle it (<a href="../specs/00-overview.md#open-questions">s
 Questions</a>). Nor does the wallet make an amountless LSPS2 invoice: LDK Node can hold one to
 the total limit only once the payment arrives, not before the invoice exists
 (<code class="commit">84cec8b</code>;
-<a href="../specs/00-overview.md#fees-the-user-sets">spec 00, Fees the user sets</a>).</dd>
+<a href="../specs/00-overview.md#fee-limits">spec 00, Fee limits</a>).</dd>
 <dt id="s-503">An amount the LSP will not serve answers 503, as if the LSP were down.</dt>
 <dd>LDK Node gives one error for an LSPS2 request that timed out and for one the LSP made no
 offer for, so the API cannot tell an amount outside every quote's range, or an expiry longer
@@ -549,7 +549,7 @@ payment that size can cross (<code class="commit">7cf868f</code>;
 <figcaption>Both arrive as an LSPS2 buy, both cost the quoted opening fee and an on-chain transaction, and the wallet checks both alike; what differs is one channel to the LSP or two.</figcaption>
 </figure>
 <p class="refs">Rules: <a href="../specs/00-overview.md#liquidity-lsps2-on-the-wire-a-splice-when-a-channel-exists">spec 00, Liquidity</a>,
-<a href="../specs/00-overview.md#fees-the-user-sets">Fees the user sets</a>,
+<a href="../specs/00-overview.md#fee-limits">Fee limits</a>,
 <a href="../specs/01-surfaces.md#invoices-and-sends">spec 01, Invoices and sends</a>.</p>
 
 <h3 id="sending">Sending</h3>
@@ -1136,18 +1136,13 @@ the end of 2024 (<a href="https://blog.mutinywallet.com/mutiny-wallet-is-shuttin
 
 <section id="open">
 <h2>What's open</h2>
-<p>Design questions no topic above holds. Each but the fee limits is in its spec's Open
-Questions with what would settle it; no spec asks the fee-limit question yet.</p>
+<p>Design questions no topic above holds. Each is in its spec's Open Questions with what
+would settle it.</p>
 <ul>
 <li><strong>Recovery from the seed alone.</strong> Channel state cannot be rebuilt from the
 seed, so a lost device with only the seed kept does not bring the channel back. Which backup
 the wallet keeps (LDK peer storage with the LSP, a static channel backup, or a copy elsewhere)
 needs its own spec (<a href="../specs/00-overview.md#open-questions">spec 00</a>).</li>
-<li><strong>Fee limits on a fresh setup.</strong> Every limit is the user's and none is a
-constant in code, so walletd will not start without a liquidity-fee limit, and a send with no
-routing-fee limit configured or given is refused. No spec
-asks how a surface proposes limits for the user to accept, as Phoenix ships a default cap the
-user can change (<a href="#design-space">Where it sits</a>).</li>
 <li><strong>Micropayments.</strong> Every open or splice costs an on-chain transaction, and
 the LSP sets its minimum payment size at what one can pay for, so small payments cannot buy
 capacity, and a receive that does pays at least the LSP's minimum fee: 1,000 sat on 50,000 on

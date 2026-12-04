@@ -86,7 +86,7 @@ LSP's node by its 1.0.
 
 - When a receive needs more inbound capacity than the channel has, the wallet
   buys it through LSPS2 (bLIP-52): it fetches the LSP's
-  `opening_fee_params`, refuses any that exceed the user's limits, and buys
+  `opening_fee_params`, refuses any that exceed the wallet's limits, and buys
   with the one it accepts. The invoice routes through the
   `jit_channel_scid` the LSP returns.
 - When the payment arrives at the LSP:
@@ -168,20 +168,30 @@ LSP's node by its 1.0.
   the LSP's depth, an incoming payment not yet claimed) is shown as pending
   beside the balance, never added to it.
 
-### Fees the user sets
+### Fee limits
 
-- Every fee the wallet can be charged has a limit the user sets: the LSP's
-  liquidity fee on a receive, the routing fee on a send, and the on-chain fee
-  rate of a splice. A fee over its limit is refused, never paid silently.
-  The refusal names the limit, and the quote wherever the wallet sees one.
+- Every fee the wallet can be charged has a limit: the LSP's liquidity fee
+  on a receive, the routing fee on a send, and the on-chain fee rate of a
+  splice. A fee over its limit is refused, never paid silently. The refusal
+  names the limit, and the quote wherever the wallet sees one.
+- Each limit has a default in the library, and the user can override it;
+  none has to be set. A default lets ordinary payments through and refuses
+  a quote far above what the market charges. Each value below names its
+  source, and a limit another spec owns gives its default there. The
+  on-chain fee rate's has no owner yet (Open Questions).
+- The routing-fee limit defaults to 1% of the amount plus 50 sat, the limit
+  LDK applies to a send that names none (Evidence).
 - The liquidity-fee limit is one maximum total per receive, set in the
   wallet's configuration rather than with each receive, because LDK Node
   takes it once, when the node is built (Evidence). The wallet accepts a
   quote only if its `opening_fee` for the amount (bLIP-52, "Computing The
   `opening_fee`") is at most that total and at most the amount itself.
-  One total is the default; a limit proportional to the amount, and limits
-  set per receive, are later choices for a user who wants a tighter bound
-  (Open Questions).
+  The total defaults to 2,000 sat, the absolute limit lightning-kmp, the
+  library behind Phoenix, sets by default (Evidence). lightning-kmp pairs
+  it with a limit of 30% of the amount; until LDK Node takes a limit proportional to
+  the amount, the amount itself is the wallet's only relative bound, so a
+  2,500 sat receive may pay up to 2,000 sat. A proportional limit, and
+  limits set per receive, wait for LDK Node (Open Questions).
 - A receive that may need inbound capacity has an amount; the wallet issues
   no amountless LSPS2 invoice, since LDK Node can hold an amountless
   receive to the maximum total only once the payment arrives, failing it
@@ -270,9 +280,9 @@ service.
 |---|---|---|
 | LSP offline, no payments pending | Cannot send or receive; the balance is still shown | The wallet's. It can broadcast its commitment, but with no coins of its own it needs someone to pay for the child transaction before the commitment confirms. Nothing is at risk while it waits |
 | LSP goes silent after the wallet revealed the preimage of a payment it received | The payment shows as received but the channel stops updating | At risk: the LSP can wait for the payment's expiry and claim it on chain, and the wallet cannot confirm its own commitment and claim first without coins for the child transaction (Open Questions) |
-| LSP quotes over the user's limit | The receive is refused before an invoice exists, with the limit only; the quote is not known to the wallet (Open Questions) | Nothing moved |
+| LSP quotes over the liquidity-fee limit | The receive is refused before an invoice exists, with the limit only; the quote is not known to the wallet (Open Questions) | Nothing moved |
 | The amount is outside every quote's payment-size range | The receive is refused before an invoice exists, as a failed liquidity request; the range is not known to the wallet (Open Questions) | Nothing moved |
-| No route to the payee within the user's routing-fee limit | The send is refused with the limit; LDK Node does not say that no route fit (Evidence) | Nothing moved |
+| No route to the payee within the routing-fee limit | The send is refused with the limit; LDK Node does not say that no route fit (Evidence) | Nothing moved |
 | The channel to the LSP is not reestablished after the node starts (a daemon start, a mobile wake) | A send or receive waits briefly for it, then is refused; a receive never buys a second channel for it | Nothing moved |
 | LSP withholds more than it quoted | The payment is failed back, and the wallet raises an event naming the fee withheld and the fee quoted; the invoice stays open for a retry (spec 01) | The payer keeps it; the LSP's splice or channel, if made, holds only the LSP's funds |
 | The wallet disconnects or rejects the open before it is signed, or the splice fails before `tx_signatures` | The LSP fails the payment back at once. bLIP-52 §5 for an open and lightning/blips#65 for a splice ask for `temporary_channel_failure`, so the payer can retry; LDK fails an intercepted payment with `unknown_next_peer`, a permanent failure, so a payer may give up instead (Evidence, Open Questions) | The payer keeps it |
@@ -304,7 +314,8 @@ service.
   in a fork and offered upstream, which change what LDK Node tells the
   wallet and nothing it says to a peer. Every pre-release dependency is
   pinned to the commit its Evidence was read at.
-- Fee limits are parameters the user sets, never constants in code.
+- Each fee limit has one default, defined in the library, and every
+  surface lets the user override it.
 - Zero-confirmation trust is per peer and granted to the LSP alone.
 - Amounts are integers: millisatoshis or satoshis, the unit in the type.
 
@@ -410,6 +421,11 @@ read on 2026-11-22 or later say so.
   and on 2026-10-27 proposed a node-wide proportional cap beside the total,
   with an optional per-call override for BOLT11; tnull (2026-10-29) left
   finer control to "an eventual follow-up". Read 2026-11-23.
+- lightning-kmp, the Lightning library of ACINQ's Phoenix, defaults its
+  liquidity policy to `maxAbsoluteFee = 2_000.sat` and
+  `maxRelativeFeeBasisPoints = 3_000 /* 3000 = 30 % */`, and refuses a fee
+  over either (`modules/core/src/commonMain/kotlin/fr/acinq/lightning/NodeParams.kt:272-276`,
+  `payment/LiquidityPolicy.kt:29-44`, at `091a0fa`, read 2026-12-04).
 - bLIP-52, "Computing The `opening_fee`", prints the division as
   `/ 10000000`, ten million, and the rounding constant as `999999` in the
   formula and `9999999` in the bullet after it. Its two reference routines in
@@ -764,7 +780,16 @@ read on 2026-11-22 or later say so.
 - LDK's `RouteParametersConfig::max_total_routing_fee_msat` bounds the fees
   of a route and of the paths tried on its retries; "values below a few sats
   may result in some paths being spuriously ignored"
-  (`lightning/src/routing/router.rs:1340-1348` at `d7a9806`). LDK Node
+  (`lightning/src/routing/router.rs:1340-1348` at `d7a9806`). A send that
+  sets none gets "1% of the payment amount + 50 sats"
+  (`RouteParameters::from_payment_params_and_value`,
+  `lightning/src/routing/router.rs:935-938` at `1040fee89`, read
+  2026-12-04). LDK Node `ed9f725`'s `Bolt11Payment::send` passes the
+  call's or the node's `RouteParametersConfig`, else its default
+  (`src/payment/bolt11.rs:172-173`), which leaves the limit `None`
+  (`router.rs:1420-1430`), and rust-lightning overrides that default only
+  when the limit is set (`lightning/src/ln/outbound_payment.rs:1100-1105`).
+  LDK Node
   `179b4b2`'s `Bolt11Payment::send` reports every failure LDK's sender
   returns but a duplicate, no route included, as `PaymentSendingFailed`, and
   records the payment as failed (`src/payment/bolt11.rs:276-298`); it refuses
@@ -947,8 +972,9 @@ read on 2026-11-22 or later say so.
   Node main takes one node-wide maximum total (Evidence), which cannot fit
   a tip and a large receive at once. Settled by an LDK Node cap
   proportional to the amount beside the total, as jkczyz proposed in
-  ldk-node#999, and a per-call override that can only tighten it; the
-  wallet waits for upstream rather than patching it.
+  ldk-node#999, defaulting to lightning-kmp's 30% (Evidence), and a
+  per-call override that can only tighten it; the wallet waits for upstream
+  rather than patching it.
 - **The quote in a liquidity refusal.** LDK Node picks the LSPS2 quote and
   checks the wallet's limit itself, and refuses without saying what the LSP
   asked or which payment sizes it serves (Evidence), so the user cannot tell
@@ -985,6 +1011,9 @@ read on 2026-11-22 or later say so.
   with all of it and reads those settings. Either end's move needs its event
   queue drained first (variant 255) and no in-flight splices or pending
   reestablish forwards serialized under fork-only TLV types.
+- **The on-chain fee-rate limit's default.** Spec 00 gives the routing and
+  liquidity fees theirs; the on-chain fee rate of a splice has none until
+  a spec for on-chain receive and send owns it. Settled by that spec.
 - **On-chain receive at zero confirmations.** A splice-in of the wallet's own
   coins waits for the LSP's depth. Phoenix avoids this with swap-in-potentiam
   addresses that the user cannot spend alone before a timeout. Settled by a

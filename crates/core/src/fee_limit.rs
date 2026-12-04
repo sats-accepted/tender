@@ -1,4 +1,4 @@
-//! Spec 00, Fees the user sets: the limits a quote is checked against.
+//! Spec 00, Fee limits: the limits a quote is checked against.
 
 use std::fmt;
 

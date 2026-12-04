@@ -179,12 +179,12 @@ that can dial a Unix socket.
   millisatoshis can exceed it (Evidence). Times are RFC 3339 strings in UTC
   (Evidence); a duration a request gives is whole seconds, in a field
   ending `_secs`.
-- A send carries its routing-fee limit (spec 00, Fees the user sets). A
-  limit the request leaves out is the daemon's configured one; a limit
-  missing from both refuses the request. An invoice carries no
-  liquidity-fee limit: the daemon's configured one applies to every
-  receive, since LDK Node takes it when the node is built (spec 00,
-  Evidence), and the daemon refuses to start without it.
+- A send may carry its routing-fee limit (spec 00, Fee limits). One the
+  request leaves out is the daemon's configured one, and with none
+  configured, the library's default. An invoice carries no liquidity-fee
+  limit: the daemon's configured one, or the library's default, applies to
+  every receive, since LDK Node takes it when the node is built (spec 00,
+  Evidence). The daemon needs no fee limit to start.
 - An error is a Problem Details object (RFC 9457),
   `application/problem+json`: `type` is a path under `/problems/`, one per
   failure mode (Evidence); `title` summarizes it; `detail` says what
@@ -202,9 +202,8 @@ that can dial a Unix socket.
   pending or succeeded), `422` for one a rule refuses (an amount of zero, an
   amount named for an invoice that names its own or missing for one that
   names none, a send to an invoice the wallet made, a fee over its limit, a
-  receive over the channel's inbound HTLC maximum, a limit missing from
-  both the request and the daemon, an expired invoice, the node's own
-  refusal of a send), `503` while the wallet cannot answer
+  receive over the channel's inbound HTLC maximum, an expired invoice, the
+  node's own refusal of a send), `503` while the wallet cannot answer
   for now (no channel with the LSP usable after the wait for it, the LSP out
   of reach or its liquidity request failing, the wallet stopping), and `500`
   for a failure of the wallet's own, such as its node's payment store
@@ -299,8 +298,8 @@ beside the node's store. A restore needs none of them (spec 02, Recovery
 from the mnemonic alone).
 
 The daemon's configuration names the data dir, the chain source, the LSP,
-the liquidity-fee limit, the default routing-fee limit and the API socket's
-path. It comes from flags, each
+overrides of the liquidity-fee and routing-fee limits' defaults, and the
+API socket's path. It comes from flags, each
 of which an environment variable can set instead, and from no file: a
 service manager sets either, and each value parses into the library's own
 type. The socket's path defaults to `wallet/walletd.sock` under

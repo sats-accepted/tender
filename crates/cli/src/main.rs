@@ -181,8 +181,8 @@ enum Seen {
     Aside(Failure),
     /// The stream ended or broke unlagged, as it does when the daemon stops.
     Ended,
-    /// About it, and may have ended it, with any failure carried on the event.
-    Ending(Option<Failure>),
+    /// About it, and may have ended it.
+    Ending,
     /// The stream fell behind, so events about it may be gone.
     Lagged,
     Other,
@@ -194,7 +194,7 @@ fn seen_invoice(event: StreamEvent, path: &str) -> Seen {
         | StreamEvent::InvoicePaid { path: event_path }
             if event_path == path =>
         {
-            Seen::Ending(None)
+            Seen::Ending
         }
         StreamEvent::InvoicePaymentFailed {
             path: event_path,
@@ -214,11 +214,12 @@ fn seen_payment(event: StreamEvent, path: &str) -> Seen {
     match event {
         StreamEvent::Lagged => Seen::Lagged,
         StreamEvent::PaymentFailed {
-            path: event_path,
-            failure,
-        } if event_path == path => Seen::Ending(Some(failure)),
-        StreamEvent::PaymentSucceeded { path: event_path } if event_path == path => {
-            Seen::Ending(None)
+            path: event_path, ..
+        }
+        | StreamEvent::PaymentSucceeded { path: event_path }
+            if event_path == path =>
+        {
+            Seen::Ending
         }
         StreamEvent::InvoiceExpired { .. }
         | StreamEvent::InvoicePaid { .. }
@@ -230,7 +231,7 @@ fn seen_payment(event: StreamEvent, path: &str) -> Seen {
 }
 
 /// Follows a resource on `events` until a read via `read`, judged by `ended`, finishes it,
-/// returning that outcome and the last ending event's failure since the stream was last taken.
+/// returning that outcome.
 async fn follow<T, End, F>(
     client: &Client,
     mut events: Events,
@@ -238,11 +239,10 @@ async fn follow<T, End, F>(
     mut read: impl FnMut() -> F,
     ended: impl Fn(T) -> Option<End>,
     aside: impl Fn(&Failure),
-) -> Result<(End, Option<Failure>), Box<dyn Error>>
+) -> Result<End, Box<dyn Error>>
 where
     F: Future<Output = Result<T, ClientError>>,
 {
-    let mut last = None;
     loop {
         let seen = match events.next().await {
             Err(error) if error.unavailable() => Seen::Ended,
@@ -262,14 +262,10 @@ where
                 }
                 // Subscribed before the read, so a change between the two is not missed.
                 events = waiting_out(|| client.events()).await?;
-                last = None;
                 true
             }
             // A send failed and tried again reads as pending, and its next event wakes this.
-            Seen::Ending(failure) => {
-                last = failure;
-                true
-            }
+            Seen::Ending => true,
             Seen::Other => false,
         };
         if !should_read {
@@ -277,7 +273,7 @@ where
         }
         let resource = waiting_out(&mut read).await?;
         if let Some(done) = ended(resource) {
-            return Ok((done, last));
+            return Ok(done);
         }
     }
 }
@@ -310,7 +306,7 @@ async fn receive(client: &Client, request: &InvoiceRequest) -> Result<Paid, Box<
     .await?;
     eprintln!("waiting for the payment; Ctrl-C stops waiting");
     let stopped = CliError::Stopped { path: path.clone() };
-    let (end, _) = unless_interrupted(
+    let end = unless_interrupted(
         &mut interrupts,
         stopped,
         follow(
@@ -369,7 +365,7 @@ async fn pay(
     })
     .await?;
     let stopped = CliError::Stopped { path: path.clone() };
-    let (end, last) = unless_interrupted(
+    let end = unless_interrupted(
         &mut interrupts,
         stopped,
         follow(
@@ -390,12 +386,7 @@ async fn pay(
     )
     .await?;
     match end {
-        // The read can come before the wallet has recorded what the event already said.
-        PaymentEnd::Failed(failure) => Err(CliError::PaymentFailed {
-            path,
-            failure: failure.or(last),
-        }
-        .into()),
+        PaymentEnd::Failed(failure) => Err(CliError::PaymentFailed { path, failure }.into()),
         PaymentEnd::Succeeded(paid) => Ok(paid),
     }
 }
@@ -652,7 +643,17 @@ mod tests {
     #[test]
     fn an_end_of_the_followed_resource_is_ending() {
         let event = parse_event("payment_succeeded", r#"{"path":"/payments/07"}"#).unwrap();
-        assert_eq!(seen_payment(event, "/payments/07"), Seen::Ending(None));
+        assert_eq!(seen_payment(event, "/payments/07"), Seen::Ending);
+    }
+
+    #[test]
+    fn a_failure_of_the_followed_send_is_ending() {
+        let event = parse_event(
+            "payment_failed",
+            r#"{"path":"/payments/07","failure":{"reason":"route_not_found"}}"#,
+        )
+        .unwrap();
+        assert_eq!(seen_payment(event, "/payments/07"), Seen::Ending);
     }
 
     #[test]

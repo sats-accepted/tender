@@ -93,7 +93,7 @@ footer { margin-top: 3rem; font-size: .9rem; color: var(--muted); }
 <h1>Tender, explained</h1>
 <p class="lede">How self-custodial Lightning for merchants, with one channel and one balance, is
 put together, why it is built this way, and where it sits among Lightning wallets.</p>
-<p class="stamp">Checked against the code at <code class="commit" id="checked-against">d696eb7</code>. The
+<p class="stamp">Checked against the code at <code class="commit" id="checked-against">ee9c28c</code>. The
 <a href="../specs/00-overview.md">specs</a> hold the rules and their Evidence; this page is
 the map.</p>
 </header>
@@ -282,8 +282,9 @@ outside tests (<a href="../Cargo.toml"><code>Cargo.toml</code></a>).</p>
 
 <h3 id="processes">Processes</h3>
 <p>The wallet is a library, <code>tender-node</code>, and a surface wraps it without deciding
-anything. On a desktop, <code>tenderd</code> hosts the library and keeps its node running, and
-the <code>tender</code> CLI is a client of its API.</p>
+anything. On a desktop or beside an integrator's service, <code>tenderd</code> hosts the
+library and keeps its node running, and the <code>tender</code> CLI is a client of its
+API.</p>
 <figure>
 <svg viewBox="0 0 680 300" role="img" aria-label="On a desktop, tenderd runs the library and LDK Node and serves HTTP on a Unix socket; CLI processes connect to it. On a phone, the app embeds the library and is woken by an LSPS5 notification through a delivery service.">
 <defs><marker id="a3" viewBox="0 0 8 8" refX="7" refY="4" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" orient="auto"><path d="M0,0 L8,4 L0,8 z" class="head"/></marker></defs>
@@ -329,7 +330,11 @@ tokio runtime, which must be multi-threaded because LDK Node runs on it. Every m
 reaches the node is async: LDK Node's blocking calls run on the runtime's blocking pool, so an API server or a mobile
 binding can call the library from its own async code (<code class="commit">1261486</code>).
 The library installs no signal handler and owns no runtime; cancelling is dropping a future.
-<code>Wallet::subscribe</code> gives every surface the same event stream.</p>
+<code>Wallet::subscribe</code> gives every surface the same event stream, and
+<code>Wallet::follow_invoice</code> and <code>Wallet::follow_send</code> follow one invoice or
+send on it until a read says it ended, so an app that embeds the library need not write that
+loop again (<a href="../crates/node/src/follow.rs"><code>follow.rs</code></a>,
+<code class="commit">c5a3a13</code>).</p>
 <p><strong>tenderd</strong> reads flags, each settable by a <code>TENDER_*</code> variable, and
 no file. Before its first run, <code>tenderd init</code> creates the BIP39 mnemonic (mode 0400)
 or <code>tenderd restore</code> imports one, and <code>tenderd show-seed</code> prints it; a plain
@@ -586,9 +591,11 @@ refusal names the limit but cannot say "no route"
 <dt id="s-no-reason">A failed send can read back with no reason.</dt>
 <dd>LDK Node marks a send failed before it queues the event, and the wallet records the reason
 only as it handles that event, so a read in between finds no reason; the
-<code>payment_failed</code> event carries it. A retry made before that event is handled can
-find the earlier attempt's reason (<a href="../specs/01-surfaces.md#invoices-and-sends">spec
-01, Invoices and sends</a>).</dd>
+<code>payment_failed</code> event carries it, but <code>tender pay</code> and
+<code>follow_send</code> report none rather than take the event's, which can belong to an
+earlier attempt (<code class="commit">ee9c28c</code>). A retry made before that event is
+handled can find the earlier attempt's reason
+(<a href="../specs/01-surfaces.md#invoices-and-sends">spec 01, Invoices and sends</a>).</dd>
 </dl>
 </div>
 <h4>Today and the spec</h4>
@@ -630,13 +637,15 @@ set the LSP, a revoked commitment could go unpunished
 <h4>Today and the spec</h4>
 <div class="block today">
 <p>Spec 00 splices on-chain funds into the channel and on-chain sends out of it, so there is no
-second balance. Nothing splices the wallet's own on-chain coins yet, so funds of a closing or
+second balance, and <a href="../specs/03-balance.md">spec 03</a> specifies how. No code
+implements spec 03 yet: nothing splices the wallet's own on-chain coins, so funds of a closing or
 closed channel and funds on chain are left out; <code>uncounted</code> says some exist, and the
 CLI warns. Adding LDK's claimable balances instead would count funds twice around a close
 (<code class="commit">6b0522e</code>).</p>
 </div>
 <p class="refs">Rules: <a href="../specs/00-overview.md#one-balance">spec 00, One balance</a>,
-<a href="../specs/01-surfaces.md#start">spec 01, Start</a>.</p>
+<a href="../specs/01-surfaces.md#start">spec 01, Start</a>,
+<a href="../specs/03-balance.md#the-balance">spec 03, The balance</a>.</p>
 </section>
 
 <section id="plumbing">
@@ -841,9 +850,13 @@ CLI only says so (<code class="commit">c7d78f4</code>).</dd>
 </div>
 <h4>Today and the spec</h4>
 <div class="block today">
-<p>The API serves what spec 01 lists. Every client the design has runs as the user on the
-daemon's machine; a remote client, and how it would authenticate, are an open question, with a
-macaroon over TCP the candidate.</p>
+<p>The API serves what spec 01 lists, except what spec 03 adds to it, which no code serves
+yet: <code>/addresses</code>, <code>/onchain-payments</code>, the balance's
+<code>pending</code> parts, the on-chain events and fee-rate limit, and the refusals of a
+Lightning send over the next HTLC's limit and of a receive while the wallet's splice is
+unlocked. Every client the design has runs as the user on the
+daemon's machine. An integrator's service on another machine would be a remote client; how one
+would authenticate is an open question, with a macaroon over TCP the candidate.</p>
 </div>
 <p class="refs">Rules: <a href="../specs/01-surfaces.md#the-api">spec 01, The API</a>, and its
 <a href="../specs/01-surfaces.md#evidence">Evidence</a> for RFCs 9110, 9457 and 7493.</p>
@@ -957,6 +970,10 @@ coins waits for the LSP's depth, since the wallet could double-spend them: on LD
 LSP sets <code>outbound_splice_min_depth = 0</code> and
 <code>inbound_splice_min_depth = 6</code> on LSPS2 client channels while keeping non-client
 routing channels at their defaults (<code class="commit">c44705f</code>).
+<a href="../specs/03-balance.md#zero-confirmations-and-fee-bumping">Spec 03</a> raises the
+wallet's outbound depth to 1 and asks the LSP to lock the wallet's splices at 1 too, so one can
+be fee-bumped until it confirms, once rust-lightning takes RBF per splice; the code and the
+harness still set 0 and 6.
 <strong>Costs:</strong> until a splice confirms, the trust covers the whole channel balance, not
 only what the splice added.</p>
 <div class="scroll">
@@ -1167,7 +1184,8 @@ notification delivery service, wait for measurements on target phones and the mo
 <li><strong>The in-flight cap across splices.</strong> LDK fixes each end's
 <code>max_htlc_value_in_flight_msat</code> when the channel opens and BOLT 2 has no message to
 change it, so after the first open of value V no payment above about V crosses the channel,
-however much is spliced in. Settled by an LDK patch in which the cap follows each splice
+however much is spliced in. Settled by a rust-lightning patch in which the cap follows each
+splice, then a BOLTs proposal that carries each side's cap in the splice messages
 (<a href="../specs/00-overview.md#open-questions">spec 00</a>).</li>
 </ul>
 </section>

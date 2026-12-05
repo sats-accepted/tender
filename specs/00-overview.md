@@ -2,16 +2,21 @@
 
 ## Motivation
 
-A self-custodial Lightning wallet that is as easy to use as Phoenix, built on
-LDK, against an LSP its maintainer runs on LDK Server. The keys, the channel
-state and every payment decision stay on the user's device. The LSP sells
-inbound liquidity and relays payments, and nothing else.
+Self-custodial Lightning for merchants, in the tools they already use: a
+point of sale, a shop, a platform's plugin, each built by an integrator on
+the wallet's library. It is as easy to use as Phoenix, built on LDK, against
+an LSP its maintainer runs on LDK Server. The keys, the channel state and
+every payment decision stay with the user. The LSP sells inbound liquidity
+and relays payments, and nothing else. Being paid is what a merchant needs
+first, so a receive that just works comes before a send that does. A
+consumer wallet on the same library is where the stack is tested in daily
+use; where its needs and a merchant's conflict, the merchant's win.
 
-Phoenix sets the bar: one channel to the LSP, a single balance covering
-on-chain and Lightning funds, and a receive that works on first launch
-without the user knowing what a channel is. Every mechanism below exists to
-match that on LDK, using LDK's released protocols where they are enough and
-the smallest extension where they are not.
+Phoenix, with a merchant as its user, sets the bar: one channel to the LSP,
+a single balance covering on-chain and Lightning funds, and a receive that
+works on first launch without the user knowing what a channel is. Every
+mechanism below exists to match that on LDK, using LDK's released protocols
+where they are enough and the smallest extension where they are not.
 
 The wallet has four parts, each specified in its own spec as it is built:
 
@@ -21,8 +26,9 @@ The wallet has four parts, each specified in its own spec as it is built:
   sees one number (spec 03).
 - **Payments**: sending and receiving over the one channel, with routes from
   Rapid Gossip Sync.
-- **Surfaces**: a desktop daemon with a CLI as its client first (spec 01);
-  a mobile surface later, embedding the same library.
+- **Surfaces**: a daemon serving an HTTP API, with a CLI as its client
+  (spec 01), for an integrator's service or a desktop; and the library
+  embedded in an app, a mobile wallet or an integrator's own.
 
 **Rejected: orange-sdk.** It keeps balances below a threshold in a trusted
 backend, Spark operators or a Cashu mint, and only larger ones in a
@@ -147,6 +153,31 @@ LSP's node by its 1.0.
   survives a restart. A coin spent twice by accident does the same damage as
   one spent twice on purpose (Failure Modes).
 
+### What the defaults trust
+
+The LSP never holds the user's keys, and is trusted for liveness and
+liquidity. The defaults also trust it, and others, in the ways below, and
+three of them put funds at stake (Failure Modes): until the LSP's open or
+splice confirms, it could double-spend the funding and take what the
+channel holds, and with no fee reserve, a received payment it does not
+settle can expire into its hands. Each trust buys something the user would
+otherwise wait for, hold or run: a receive that does not wait for a block,
+a single balance, a fast cold start, or no node of the user's own. Each row
+names what the default trusts and the section that owns it. What the
+snapshot server is trusted with, and the cost of trusting less, are
+inferred from that section, not specified:
+
+| Trust | Default | Trusting less would cost | Owner |
+| --- | --- | --- | --- |
+| The LSP does not double-spend its open before it confirms, with the amount received at stake | Accepted at zero confirmations | The first receive waits for the open to confirm | Zero confirmations |
+| The LSP does not double-spend its splice before it confirms, with the whole channel balance at stake | Locked at zero confirmations | A receive that needs a splice waits for it to confirm | Zero confirmations |
+| Someone with coins confirms a force-close, with a received payment the LSP does not settle at stake | The wallet keeps no fee reserve | Coins held on chain, outside the balance | Channel type |
+| The snapshot server's view of the network | Routes from a Rapid Gossip Sync snapshot | A cold start waits for gossip from peers | Routing |
+| The chain source keeps the scripts the wallet watches private | The LSP operator's Electrum server | A Bitcoin Core and an Electrum server of the user's own | Boundaries |
+
+Which of these become settings, and on which surfaces, is open (Open
+Questions).
+
 ### Channel type: zero-fee commitments
 
 - The channel uses zero-fee commitments: the commitment transaction pays no
@@ -230,8 +261,8 @@ wallet and the wallet is offline:
   request for an invoice against one of the wallet's offers.
 
 A notification only wakes the wallet. It carries no amount, and the wallet
-acts only on what it then learns over its connection to the LSP. The desktop
-daemon does not register a webhook.
+acts only on what it then learns over its connection to the LSP. The daemon
+does not register a webhook.
 
 ## Boundaries
 
@@ -1046,5 +1077,10 @@ read on 2026-11-22 or later say so.
   enough for a phone to wake and connect, short enough not to hold up the
   payer. LDK Node's open LSPS5 PR holds it up to 10 seconds. Settled by
   measuring wake-to-connect on the target phones.
+- **Trust settings.** Which rows of "What the defaults trust" a user can move
+  toward less trust, and whether a surface's defaults differ. Inference: an
+  always-on daemon can afford gossip from peers and a chain source of its
+  own, where a phone cannot. Settled per row, by the spec that owns it,
+  when a surface asks.
 - **Trampoline.** Phoenix routes through its LSP and needs no gossip. Whether
   LDK's trampoline support would let the wallet skip RGS is unchecked.

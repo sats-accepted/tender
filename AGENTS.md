@@ -1,15 +1,22 @@
 ## Project
-Wallet (working name): a self-custodial Lightning wallet in Rust, a client of
-an LSP that runs LDK Server. Lightning from LDK Node, inbound liquidity from
-the LSP. The first surface is a desktop CLI. NixOS-native.
+Tender: self-custodial Lightning in the tools merchants already use (point of
+sale, shops, platform plugins), reached through the integrators who build
+them. A Rust library on LDK Node, the client of an LSP that runs LDK Server
+and sells it inbound liquidity. The first surface is a daemon serving an HTTP
+API, with a CLI as its client; the library embedded in an app comes later. A
+consumer wallet on the same library is the surface the stack is tested on in
+daily use, and where its needs and a merchant's conflict, the merchant's win.
+NixOS-native. The crates, binaries and recipes still carry the working name,
+wallet.
 
-**The bar is Phoenix.** One channel to the LSP, opened zero-conf on the first
-receive. On-chain funds splice into it and on-chain sends splice out of it, so
-the user sees a single balance and never manages a channel. Rapid Gossip Sync
-makes a cold start ready to pay in seconds. A design that makes the user wait,
-choose a channel or see two balances needs a reason in its spec.
+**The bar is Phoenix, with a merchant as its user.** One channel to the LSP,
+opened zero-conf on the first receive. On-chain funds splice into it and
+on-chain sends splice out of it, so the user sees a single balance and never
+manages a channel. Rapid Gossip Sync makes a cold start ready to pay in
+seconds. A design that makes the user wait, choose a channel or see two
+balances needs a reason in its spec.
 
-**Wallet is open source, under MIT OR Apache-2.0.** Everything committed is
+**Tender is open source, under MIT OR Apache-2.0.** Everything committed is
 public and permanent: code, specs, commit messages and their history.
 - Nothing that identifies a person or a machine goes in: no secrets, seeds,
   node IDs or addresses of real nodes, home paths or hostnames, and no names
@@ -34,6 +41,18 @@ it describes.
 mechanism; the code implements only what the current milestone's path calls
 (see "Build to a caller"). Never implement a spec section because the code
 lacks it.
+
+## Priorities
+They settle a trade-off the specs leave open; an earlier one wins a conflict.
+1. **Self-custody.** Neither Tender nor the LSP ever holds the user's funds
+   or keys.
+2. **Safety of funds.**
+3. **Getting paid just works**, receiving before sending.
+4. **Fit what the merchant already uses.** One integration done well beats
+   several done halfway.
+5. **Trust is a setting.** Defaults are as convenient as Phoenix; a setting
+   trades convenience for less trust (spec 00, What the defaults trust).
+6. **The fix goes upstream** (see "No shortcuts").
 
 ## Networks
 Agents work on regtest and signet only. Mainnet funds are the maintainer's:

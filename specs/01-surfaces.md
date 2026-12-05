@@ -590,9 +590,10 @@ its BOLT11 send, read on 2026-11-19, and the lines cited at LDK Node
 
 ## Open Questions
 
-- **A remote client.** Nothing in the design has one. Settled by a surface
-  that needs one, with how it authenticates; a macaroon over TCP is the
-  candidate.
+- **A remote client.** Nothing in the design has one. An integrator's
+  service on another machine than the daemon's (spec 00, Motivation) would
+  be one. Settled by a surface that needs one, with how it authenticates; a
+  macaroon over TCP is the candidate.
 - **LDK Node refusing a second node.** The wallet's lock refuses a second
   wallet, not another program running LDK Node on the data dir. For the
   filesystem store the lock belongs in lightning-persister's

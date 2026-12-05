@@ -91,8 +91,8 @@ footer { margin-top: 3rem; font-size: .9rem; color: var(--muted); }
 
 <header>
 <h1>Wallet, explained</h1>
-<p class="lede">How a self-custodial Lightning wallet with one channel and one balance is put
-together, why it is built this way, and where it sits among Lightning wallets.</p>
+<p class="lede">How self-custodial Lightning for merchants, with one channel and one balance, is
+put together, why it is built this way, and where it sits among Lightning wallets.</p>
 <p class="stamp">Checked against the code at <code class="commit" id="checked-against">d696eb7</code>. The
 <a href="../specs/00-overview.md">specs</a> hold the rules and their Evidence; this page is
 the map.</p>
@@ -138,18 +138,22 @@ the map.</p>
 
 <section id="idea">
 <h2>The idea</h2>
-<p>Wallet is a self-custodial Lightning wallet in Rust. Its keys, its channel state and every
-payment decision stay on the user's device. Lightning comes from
+<p>Wallet, to be renamed Tender, is self-custodial Lightning in Rust for merchants, in the
+tools they already use: a point of sale, a shop, a platform's plugin, each built by an
+integrator on its library. A consumer wallet on the same library is where it is tested in
+daily use. Its keys, its channel state and every payment decision stay with the user. Lightning comes from
 <a href="https://github.com/lightningdevkit/ldk-node">LDK Node</a>, and inbound liquidity
 from one LSP, a Lightning node that runs
 <a href="https://github.com/lightningdevkit/ldk-server">LDK Server</a> and sells capacity
 to the wallets that connect to it.</p>
-<p>The bar is Phoenix: one channel to the LSP, a single balance, and a first receive that
+<p>The bar is Phoenix, with a merchant as its user: one channel to the LSP, a single balance, and a first receive that
 works without the user knowing what a channel is. The LSP opens that channel at zero
 confirmations when the first payment arrives, and grows it by splicing from then on, never
 by opening a second one. Every fee the LSP or the network can charge is
 checked against a limit before the wallet accepts it, and every amount is an
-integer with its unit in its type: <code>Msat</code>, <code>Sat</code>.</p>
+integer with its unit in its type: <code>Msat</code>, <code>Sat</code>. What the defaults
+trust the LSP and others with, and what trusting less would cost, is a table in
+<a href="../specs/00-overview.md#what-the-defaults-trust">spec 00</a>.</p>
 <figure>
 <svg viewBox="0 0 680 250" role="img" aria-label="The wallet holds its keys and one channel to the LSP. Payers reach it through the LSP. The LSP's operator runs the chain source the wallet syncs from.">
 <defs><marker id="a1" viewBox="0 0 8 8" refX="7" refY="4" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L8,4 L0,8 z" class="head"/></marker></defs>

@@ -362,6 +362,13 @@ impl Events {
         Subscription(self.template.resubscribe())
     }
 
+    /// Why the loop ended, for a subscriber that saw it end: the error is set before then.
+    pub(crate) fn ended(&self) -> EventsEnded {
+        EventsEnded {
+            source: self.unhandled.get().cloned(),
+        }
+    }
+
     /// Reserves a slot for one new invoice's deadline; waits while the channel is full, or
     /// returns `None` once the loop has ended.
     pub(crate) async fn reserve_deadline(&self) -> Option<DeadlinePermit> {

@@ -3,6 +3,7 @@
 
 mod balance;
 mod channels;
+mod follow;
 mod invoices;
 mod lock;
 mod mnemonic;
@@ -21,6 +22,7 @@ use std::time::{Duration, Instant};
 
 pub use balance::{BalanceError, BalanceReport};
 pub use channels::{Channel, ChannelState, ChannelsError, Commitments, Funding};
+pub use follow::{FollowError, InvoiceEnd, SendEnd};
 pub use invoices::{Invoice, InvoiceError, RecordError};
 pub use ldk_node::NodeError;
 use ldk_node::bitcoin::Network;

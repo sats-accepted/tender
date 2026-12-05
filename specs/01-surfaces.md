@@ -292,6 +292,13 @@ that can dial a Unix socket.
   follows its send until it settles; to an address, until its transaction
   is broadcast or it fails (spec 03, The CLI). Ctrl-C stops the CLI
   following; the invoice stays open and the send goes on.
+- The library follows an invoice or a send to its end for a surface that
+  embeds it, as the CLI does over the event stream. It subscribes before
+  its first read, and reads again after each event that may have ended it
+  and after missing events, so only a read decides the end. A payment
+  failed back to the invoice while it follows is passed to the caller, and
+  the invoice stays open. A send first read between LDK Node marking it
+  failed and the wallet recording why ends with no reason.
 
 ### Start
 

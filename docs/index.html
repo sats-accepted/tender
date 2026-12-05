@@ -93,7 +93,7 @@ footer { margin-top: 3rem; font-size: .9rem; color: var(--muted); }
 <h1>Tender, explained</h1>
 <p class="lede">How self-custodial Lightning for merchants, with one channel and one balance, is
 put together, why it is built this way, and where it sits among Lightning wallets.</p>
-<p class="stamp">Checked against the code at <code class="commit" id="checked-against">ee9c28c</code>. The
+<p class="stamp">Checked against the code at <code class="commit" id="checked-against">322c8a9</code>. The
 <a href="../specs/00-overview.md">specs</a> hold the rules and their Evidence; this page is
 the map.</p>
 </header>
@@ -522,10 +522,11 @@ both alike.</p>
 once both ends have sent <code>splice_locked</code>, which they do at once at zero
 confirmations, where the proposal forwards after <code>tx_signatures</code>; if the wallet
 disconnects right after signing, the LSP holds the forward in persisted state until
-<code>channel_reestablish</code>. And LDK fixes a channel's in-flight cap at its opening
-value, so the wallet refuses a receive above that cap, naming it, before buying a splice no
-payment that size can cross (<code class="commit">7cf868f</code>;
-<a href="../specs/00-overview.md#failure-modes">spec 00, Failure Modes</a>).</p>
+<code>channel_reestablish</code>.</p>
+<p>Upstream LDK also fixes a channel's in-flight cap at its opening value, so no splice could carry a payment above it; our rust-lightning fork lets the cap follow
+each splice, and the LSP splices a buy when the wallet's advertised cap carries it, so a receive
+larger than the channel is bought like any other (<code class="commit">322c8a9</code>;
+<a href="../specs/00-overview.md#liquidity-lsps2-on-the-wire-a-splice-when-a-channel-exists">spec 00, Liquidity</a>).</p>
 </div>
 <figure>
 <svg viewBox="0 0 680 260" role="img" aria-label="A receive larger than the channel's room. Upstream LSPS2 opens a second channel, at a second opening fee and on-chain transaction, so the wallet has two. This wallet's LSP splices what it would have opened into the one channel at zero confirmations, and the wallet keeps one channel.">
@@ -873,10 +874,10 @@ of 51,000 sat received less 10,001 sent, and a check via <code>tender channels</
 LSP's listing that the one channel is zero-conf with zero-fee commitments
 (<code class="commit">5758c01</code>); a receive past the channel's inbound room after a restart
 that splices into the one channel and locks before any block is mined
-(<code class="commit">63ce1a0</code>, <code class="commit">96b6207</code>); a receive over the
-channel's HTLC maximum refused before buying a splice; and a buy made before the channel opened
-and over its eventual maximum that fails back without opening a second channel
-(<code class="commit">2a9f00e</code>).</p>
+(<code class="commit">63ce1a0</code>, <code class="commit">96b6207</code>); a receive larger
+than the channel opened with, spliced in and paid (<code class="commit">322c8a9</code>); and a buy made before the channel opened and
+larger than it, spliced in once the channel is usable rather than opening a second channel
+(<code class="commit">2a9f00e</code>, <code class="commit">322c8a9</code>).</p>
 <p>Any session may run <code>just e2e</code> at any time. <code>just net-up</code> gives a
 checkout its own long-running network to drive by hand with <code>just tender</code> and
 <code>just tenderd</code>, once <code>just tenderd init</code> has created its wallet.</p>
@@ -1009,11 +1010,13 @@ to know (<code class="commit">62d95b7</code>).</p>
 moved feature bits between LDK 0.2 and 0.3 and ends on different revisions can fail to splice.
 Our three forks (all on branch <code>wallet-0.3</code>, to be offered upstream) carry the
 pieces upstream lacks: rust-lightning adds the hardened LSPS2 splice-in state machine,
-per-attempt splice IDs, caller-chosen HTLC failure reasons and persisted
-<code>pending_reestablish_forwards</code>; LDK Node adds <code>ldk-node#1231</code>,
-<code>PaymentReceiveFailed</code> (variant 255), splice min-depth knobs and the LSPS2 splice-in
-service (<a href="../crates/node/Cargo.toml"><code>node/Cargo.toml</code></a>,
-<code class="commit">fec6e02</code>, <code class="commit">c44705f</code>); and LDK Server
+per-attempt splice IDs, caller-chosen HTLC failure reasons, persisted
+<code>pending_reestablish_forwards</code> and an in-flight cap that follows splices; LDK Node
+adds <code>ldk-node#1231</code>, <code>PaymentReceiveFailed</code> (variant 255), splice
+min-depth knobs and the LSPS2 splice-in service, which splices by the client's advertised cap
+(<a href="../crates/node/Cargo.toml"><code>node/Cargo.toml</code></a>,
+<code class="commit">fec6e02</code>, <code class="commit">c44705f</code>,
+<code class="commit">322c8a9</code>); and LDK Server
 builds against it without default <code>chain-electrum</code> and exposes
 <code>splice_fallback</code> and the splice min-depth settings
 (<a href="../flake.nix"><code>flake.nix</code></a>).
@@ -1181,11 +1184,10 @@ with swap-in-potentiam addresses, then a zero-conf splice
 notification wakes the app, which keeps the payer waiting; how long, and who runs the
 notification delivery service, wait for measurements on target phones and the mobile spec
 (<a href="../specs/00-overview.md#open-questions">spec 00</a>).</li>
-<li><strong>The in-flight cap across splices.</strong> LDK fixes each end's
-<code>max_htlc_value_in_flight_msat</code> when the channel opens and BOLT 2 has no message to
-change it, so after the first open of value V no payment above about V crosses the channel,
-however much is spliced in. Settled by a rust-lightning patch in which the cap follows each
-splice, then a BOLTs proposal that carries each side's cap in the splice messages
+<li><strong>The in-flight cap across splices.</strong> Our rust-lightning fork lets a cap of
+100% of the channel follow each splice, and is offered upstream, where whether that is LDK's
+default is the maintainers' call. A cap below 100% stays a share of the opening value until a
+BOLTs proposal carries each side's cap in the splice messages
 (<a href="../specs/00-overview.md#open-questions">spec 00</a>).</li>
 </ul>
 </section>

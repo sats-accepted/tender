@@ -13,7 +13,7 @@
     # Upstream d7e7a2e plus commits that build it against our LDK Node wallet-0.3 fork and
     # expose its LSPS2 splice_fallback and splice min-depth settings.
     ldk-server = {
-      url = "github:amackillop/ldk-server/86a22ab31f9334472ce03446ef3a76c1172f79d3";
+      url = "github:amackillop/ldk-server/ba5c446e3abdb38ea4bdc68e3c7512ee5becbf4e";
       flake = false;
     };
   };

@@ -110,17 +110,12 @@ LSP's node by its 1.0.
   splice arrives, and it checks both the same way. If the wallet disconnects
   or the splice fails before `tx_signatures` are exchanged, the LSP fails the
   payment back at once (Failure Modes).
-- When the wallet has a channel, a receive larger than the channel's
-  in-flight cap is refused before any invoice or buy exists, with the
-  limit. LDK fixes the cap when the channel opens and no splice raises it,
-  so no splice could carry the payment (Evidence, Open Questions). The
-  wallet reads the limit as LDK's inbound HTLC maximum: the cap, or the
-  channel's value less both reserves when that is smaller. Until the first
-  splice it is the smaller, by the reserve the wallet asks the LSP to
-  keep, so a receive within that reserve below the cap is refused though a
-  splice would carry it. The wallet compares the receive's amount, since
-  it does not learn the opening fee before it buys, so a receive less than
-  that fee over the limit is refused though its HTLC would fit.
+- A receive larger than the channel is bought like any other, whatever
+  the channel opened with: each end's in-flight cap is the value of each
+  funding, so the splice raises it with the channel (Constraints,
+  Evidence). The LSP splices only if the wallet's advertised cap carries
+  the payment, which it always does for a wallet whose cap follows
+  splices.
 - Either way the LSP forwards the payment minus the quoted fee. The wallet
   claims it only if the fee withheld is at most the `opening_fee` it bought
   (bLIP-52 §5). Otherwise it fails the payment back to the payer.
@@ -129,9 +124,7 @@ LSP's node by its 1.0.
 - The LSP adds more inbound capacity than the payment needs, by its own
   policy, so that most receives find the channel already large enough and
   need no splice. Every splice costs an on-chain transaction; without the
-  margin, each receive that outgrows the channel would pay for one. The
-  first open's margin also sets the in-flight cap, the largest receive the
-  channel will ever carry, until LDK's cap follows splices (Open Questions).
+  margin, each receive that outgrows the channel would pay for one.
 
 ### Zero confirmations, and whose trust it is
 
@@ -326,7 +319,7 @@ service.
 | The channel to the LSP is not reestablished after the node starts (a daemon start, a mobile wake) | A send or receive waits briefly for it, then is refused; a receive never buys a second channel for it | Nothing moved |
 | LSP withholds more than it quoted | The payment is failed back, and the wallet raises an event naming the fee withheld and the fee quoted; the invoice stays open for a retry (spec 01) | The payer keeps it; the LSP's splice or channel, if made, holds only the LSP's funds |
 | The wallet disconnects or rejects the open before it is signed, or the splice fails before `tx_signatures` | The LSP fails the payment back at once. bLIP-52 §5 for an open and lightning/blips#65 for a splice ask for `temporary_channel_failure`, so the payer can retry; LDK fails an intercepted payment with `unknown_next_peer`, a permanent failure, so a payer may give up instead (Evidence, Open Questions) | The payer keeps it |
-| A receive larger than the channel's in-flight cap | Refused before an invoice exists, with the limit LDK reports, which until the first splice is the cap less the LSP's reserve (Liquidity); it lasts until LDK's in-flight cap follows splices (Open Questions). The wallet never buys a second channel for it, nor a splice that could not carry it | Nothing moved |
+| A receive larger than the wallet's in-flight cap, on a channel opened before both ends ran the patch that lets the cap follow splices, whose cap stays at the opening value (Constraints) | The invoice is made and stays unpaid until it expires: the LSP fails the payment back before it splices, as `splice_fallback = "fail_payment"` says, so nothing reaches the wallet. The LSP never buys a second channel for it, nor a splice that could not carry it | The payer keeps it |
 | A force-close while the channel's open or latest splice is unconfirmed | No commitment confirms until that transaction does: the commitment is a TRUC (v3) transaction, the open or splice is not, and BIP 431 relays no TRUC transaction with an unconfirmed non-TRUC ancestor (inference from BIP 431 rule 2 and the v2 open and splice; not tried on the harness) | Unchanged, but locked in the channel until the open or splice confirms; if it never does, see the double-spend rows |
 | A splice or open fails before `tx_signatures` are signed (including client disconnect during negotiation) | The LSP cancels the unnegotiated splice and fails the incoming payment back with `temporary_channel_failure` (`unknown_next_peer` once `valid_until` passes) | The payer keeps it and can retry |
 | Client disconnects after `tx_signatures` are signed, before `splice_locked` completes (Stage 3b 1-RTT hold) | The splice is already signed and broadcast. On reconnect the splice locks; the LSP holds the intercepted forward in persisted `pending_reestablish_forwards` until `channel_reestablish` and forwards it once `ChannelReady` (`splice_locked`) fires | Unchanged; if the client stays offline past the HTLC's CLTV expiry, LDK sweeps and fails the payment back to the payer |
@@ -353,10 +346,15 @@ service.
   LDK Node to do more, it pins that revision plus its own patches, carried
   in a fork and offered upstream, which change what LDK Node tells the
   wallet and nothing it says to a peer. The exceptions are the
-  rust-lightning patches spec 03 names, RBF eligibility decided per splice
-  and contributions only in splices their owner initiates, which change
-  what each end says to the other; both ends run them. Every pre-release
-  dependency is pinned to the commit its Evidence was read at.
+  rust-lightning patches that change what each end says to the other, and
+  both ends run them: the two spec 03 names, RBF eligibility decided per
+  splice and contributions only in splices their owner initiates, and the
+  in-flight cap that follows splices. In that one, an end whose cap is
+  100% of the channel, LDK's default for an unannounced channel, which
+  LDK Node keeps, advertises `u64::MAX` and enforces each funding's value
+  instead, and each end caps its peer's advertised value at each funding's
+  value where it uses it (Evidence). Every pre-release dependency is
+  pinned to the commit its Evidence was read at.
 - Each fee limit has one default, defined in the library, and every
   surface lets the user override it.
 - Zero-confirmation trust is per peer and granted to the LSP alone.
@@ -580,9 +578,9 @@ read on 2026-11-22 or later say so.
   from its config (`ldk-server/src/main.rs:160-161`), and builds its LSPS2
   service only with the `experimental-lsps2-support` feature
   (`ldk-server/Cargo.toml:40`, `main.rs:261-264`).
-- The LSP's LDK Server is `86a22ab` (read 2026-12-02) on the maintainer's
+- The LSP's LDK Server is `ba5c446` (read 2026-12-05) on the maintainer's
   fork (`github.com/amackillop/ldk-server`, branch `wallet-0.3`):
-  `16d6d36` (on `d7e7a2e`, branch `wallet-main`) plus two commits.
+  `16d6d36` (on `d7e7a2e`, branch `wallet-main`) plus three commits.
   `1b82c8a` builds against LDK Node `ed9f725` (`ldk-server/Cargo.toml:16`),
   patches upstream rust-lightning (including `lightning-types`) to
   `1040fee89` (`Cargo.toml:14-20`), and drops `chain-electrum` from LDK
@@ -592,7 +590,10 @@ read on 2026-11-22 or later say so.
   `inbound_splice_min_depth` and `outbound_splice_min_depth` under
   `[liquidity.lsps2_service]`, both defaulting to `ChannelConfig::default()`
   (6 confirmations), while leaving non-client routing channels at LDK's
-  defaults (`ldk-server/src/util/config.rs:1104-1174`). Earlier commits on
+  defaults (`ldk-server/src/util/config.rs:1104-1174`). `ba5c446` moves
+  LDK Node to `681da29` and rust-lightning to `d94367cbb`, the in-flight
+  cap that follows splices, with no change to LDK Server's code. Earlier
+  commits on
   `wallet-main` (`da5496a` to `16d6d36`, read 2026-11-23 to 2026-11-29)
   adapted LDK Server to main's API, logged and acknowledged
   `PaymentReceiveFailed`, and exposed `splice_fallback` (`"open_channel"` or
@@ -649,10 +650,10 @@ read on 2026-11-22 or later say so.
   carry no field to change it (BOLT 2, bolts `1914628`). The channel's
   `ChannelDetails::inbound_htlc_maximum_msat` is the smaller of that cap and
   the value less both reserves (`lightning/src/ln/channel_state.rs:622`,
-  `get_htlc_maximum_msat`). Inference: after an open of value V, no payment
-  above about V crosses the channel in either direction, however much is
-  spliced in. The acceptor's cap is by default the whole opening value of
-  an unannounced channel
+  `get_htlc_maximum_msat`). Inference: upstream, after an open of value V,
+  no payment above about V crosses the channel in either direction,
+  however much is spliced in. The acceptor's cap is by default the whole
+  opening value of an unannounced channel
   (`unannounced_channel_max_inbound_htlc_value_in_flight_percentage: 100`,
   `lightning/src/util/config.rs:268`), and LDK asks its counterparty to
   keep a reserve of 1% of the value, at least 1,000 sat
@@ -664,6 +665,26 @@ read on 2026-11-22 or later say so.
   reserve, while the LSP, with `disable_client_reserve`, asks none of the
   wallet. On the harness a 53,900 sat JIT channel read 52,900,000 msat, its
   value less the LSP's 1,000 sat reserve (2026-11-26).
+- The rust-lightning fork's `wallet-0.3` at `d94367cbb` lets the cap
+  follow splices. The sender stores the peer's
+  `max_htlc_value_in_flight_msat` as received
+  (`lightning/src/ln/channel.rs:4622`, 5422) and caps it at each funding's
+  value where it uses it (`get_counterparty_max_htlc_value_in_flight_msat`,
+  5498, in `get_channel_constraints`, 5754). At 100% the holder's own is
+  `u64::MAX` (`get_holder_max_htlc_value_in_flight_msat`, 7228-7247),
+  enforced as each funding's value (5477, 5946) against every funding an
+  HTLC is validated for (8587). `ChannelCounterparty` reports the peer's
+  as advertised (`outbound_max_htlc_value_in_flight_msat`,
+  `lightning/src/ln/channel_state.rs:289`). LDK Node keeps 100% for an
+  unannounced channel and debug-asserts it where it opens or accepts one
+  (`src/event.rs:2275`, `src/lib.rs:1588`,
+  `src/liquidity/service/lsps2.rs:1316`), and its LSPS2 service splices a
+  buy only if the client's advertised cap carries it (`plan_jit_liquidity`,
+  `lsps2.rs:1810`), each at LDK Node `681da29`. Inference: between two
+  ends at 100%, a payment's limit is the channel's value less both
+  reserves, whatever splices did to it. On the harness a 60,000 sat
+  receive on a 53,900 sat JIT channel was spliced in and paid in full
+  (2026-12-05).
 - LDK fails an intercepted HTLC back with `unknown_next_peer` whatever the
   cause (`fail_intercepted_htlc`, `lightning/src/ln/channelmanager.rs:7545`
   at `d7a9806`; the same at `v0.3-rc4` and main). lightning-liquidity's
@@ -865,7 +886,7 @@ read on 2026-11-22 or later say so.
   covers all of them (`2103-2126`). Inference: a wallet that
   reads the store on each event, and takes failures from that event, sees
   every settlement and every failure without polling.
-- The wallet's LDK Node is `ed9f725` (read 2026-12-02) on the maintainer's
+- The wallet's LDK Node is `681da29` (read 2026-12-05) on the maintainer's
   fork (`github.com/amackillop/ldk-node`, branch `wallet-0.3`): upstream
   main `0fc5565` plus cherry-picked `ldk-node#1231` (`6d99f4d`, bumping LDK
   to v0.3.0-rc4), the `PaymentReceiveFailed` event (`Event` variant 255),
@@ -875,8 +896,10 @@ read on 2026-11-22 or later say so.
   reconciliation, `ReplayEvent` on persistence failure, replay-safe
   `ChannelClosed`, disconnect cancellation for unnegotiated splices, and
   `valid_until` deadline enforcement), and a `bdk_wallet = "=3.2.0"` pin
-  (avoiding a 3.2.1 regression in 8 upstream wallet unit tests). It resolves
-  the maintainer's rust-lightning fork `1040fee89`
+  (avoiding a 3.2.1 regression in 8 upstream wallet unit tests), and an
+  LSPS2 service that splices a buy when the client's advertised in-flight
+  cap carries it (`681da29`). It resolves the maintainer's rust-lightning
+  fork `d94367cbb`
   (`github.com/amackillop/rust-lightning`, branch `wallet-0.3`, based on
   upstream `0.3` head `97abf4cf1` / v0.3.0-rc4), which adds per-attempt
   `user_splice_id` (`u128`), `cancel_funding_contributed_for`,
@@ -887,8 +910,12 @@ read on 2026-11-22 or later say so.
   253), typed `LSPS2ServiceError`, `OutboundJITChannelState::PendingSplice`
   (tag 253), persist-first forward and failure handling (with
   `settled_fee_payment_htlcs`, odd TLV `1_000_001`), `reconcile_on_startup`,
-  `counterparties_awaiting_channel`, and `channel_open_failed_for_channel`.
-  The LSP runs `ed9f725` through LDK Server `86a22ab`. The receive-failed
+  `counterparties_awaiting_channel`, `channel_open_failed_for_channel`,
+  and the in-flight cap that follows splices, with
+  `ChannelCounterparty::outbound_max_htlc_value_in_flight_msat` at odd TLV
+  `1_000_001` (`b0f7f31e7`..`d94367cbb`). The LSP runs `681da29` through
+  LDK Server `ba5c446`. Text cited at `ed9f725` or `1040fee89` reads the
+  same at these pins. The receive-failed
   commit changes no message to a peer; `Event` variant 255 stays clear of
   the numbers upstream assigns next (`DecodeError::UnknownRequiredFeature`
   if read by an upstream build without draining the queue first), keeping
@@ -1002,16 +1029,15 @@ read on 2026-11-22 or later say so.
 - **The LSP's patches.** The splice branch of the LSPS2 service, which
   ldk-node#763 tracks, gated on lightning/blips#65. Settled when it lands in
   LDK Node; the LSP carries its own patch until then.
-- **The in-flight cap across splices.** LDK fixes each end's
+- **The in-flight cap across splices.** Upstream LDK fixes each end's
   `max_htlc_value_in_flight_msat` at the opening value, so a splice adds
-  capacity no payment above that value can use, and the wallet refuses such
-  a receive (Failure Modes), or a send over it (spec 03, The balance).
-  Settled in two steps. First a rust-lightning patch, carried on the forks and offered upstream, in which
-  the receiver's cap follows each funding scope and the sender clamps the
-  peer's advertised cap per funding scope when it uses it. That changes
-  what the wallet tells its peer, so the Constraints change with it. Then a
-  BOLTs proposal for a TLV on `splice_init` and `splice_ack` carrying each
-  side's cap for the new funding, so that any two nodes agree on it.
+  capacity no payment above that value can use. The rust-lightning patch
+  the wallet and the LSP carry (Constraints) lets a cap of 100% follow
+  each funding, and is offered upstream, where whether `u64::MAX` at 100%
+  is LDK's default or an option is the maintainers' question. A cap below
+  100% stays fixed at a share of the opening value. Settled by a BOLTs
+  proposal for a TLV on `splice_init` and `splice_ack` carrying each side's
+  cap for the new funding, so that any two nodes agree on it.
 - **`min_lifetime` across a splice.** blips#65 does not say whether a
   splice renews the channel's `min_lifetime` for the whole balance or only
   for what it adds; tnull's review asks the same (Evidence). The wallet
@@ -1042,17 +1068,19 @@ read on 2026-11-22 or later say so.
   feerate would bring back the disagreement this spec rejects. Settled by an
   LDK Node hook that refuses an inbound channel by type, or a check once the
   channel exists and what the wallet does on a mismatch.
-- **Leaving the forks.** Both ends run the fork's LDK Node `ed9f725` on
-  the fork's rust-lightning `1040fee89` (branch `wallet-0.3`), and the LSP
-  runs LDK Server `86a22ab` (Evidence). Settled when upstream rust-lightning
-  takes the splice-in and LSPS2 commits (including per-attempt
+- **Leaving the forks.** Both ends run the fork's LDK Node `681da29` on
+  the fork's rust-lightning `d94367cbb` (branch `wallet-0.3`), and the LSP
+  runs LDK Server `ba5c446` (Evidence). Settled when upstream rust-lightning
+  takes the in-flight cap that follows splices (with
+  `outbound_max_htlc_value_in_flight_msat` at odd TLV `1_000_001`) and the
+  splice-in and LSPS2 commits (including per-attempt
   `user_splice_id`, `cancel_funding_contributed_for`,
   `InterceptedHTLCFailureReason`, `pending_reestablish_forwards` at odd TLV
   `1_000_001`, `OutboundHTLCStateDetails::AwaitingCommitmentToRemoveSuccess`
   at variant 253, `OutboundJITChannelState::PendingSplice` at tag 253, and
   `settled_fee_payment_htlcs` at odd TLV `1_000_001`), upstream LDK Node
   takes `ldk-node#1231`, `PaymentReceiveFailed`, the splice min-depth knobs,
-  and the LSPS2 splice-in service, and upstream LDK Server pins a revision
+  and the LSPS2 splice-in service with its planner by the advertised cap, and upstream LDK Server pins a revision
   with all of it and reads those settings. Either end's move needs its event
   queue drained first (variant 255) and no in-flight splices or pending
   reestablish forwards serialized under fork-only TLV types.

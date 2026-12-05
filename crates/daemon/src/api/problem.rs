@@ -88,7 +88,6 @@ impl HttpProblem {
 /// Failure modes reported by the library; their HTTP status comes from `ErrorKind`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum WalletProblem {
-    AboveChannelLimit,
     AmountGiven,
     AmountMissing,
     ChannelUnusable,
@@ -115,7 +114,6 @@ pub(super) enum WalletProblem {
 impl WalletProblem {
     fn slug(self) -> &'static str {
         match self {
-            Self::AboveChannelLimit => "above-channel-limit",
             Self::AmountGiven => "amount-given",
             Self::AmountMissing => "amount-missing",
             Self::ChannelUnusable => "channel-unusable",
@@ -142,7 +140,6 @@ impl WalletProblem {
 
     fn title(self) -> &'static str {
         match self {
-            Self::AboveChannelLimit => "The amount is over the channel's limit",
             Self::AmountGiven => "The invoice names its own amount",
             Self::AmountMissing => "The invoice names no amount",
             Self::ChannelUnusable => "The channel with the LSP is not usable",
@@ -169,11 +166,6 @@ impl WalletProblem {
 
     fn detail(self) -> &'static str {
         match self {
-            Self::AboveChannelLimit => {
-                "The channel with the LSP takes no payment over `limit_msat`, and for now no \
-                 splice lifts that limit past what the channel opened with; receive at most \
-                 `limit_msat` per invoice."
-            }
             Self::AmountGiven => "Leave `amount_msat` out: this invoice names the amount it asks.",
             Self::AmountMissing => "Name the amount to send in `amount_msat`.",
             Self::ChannelUnusable => {
@@ -393,9 +385,6 @@ impl From<ReceiveError> for Problem {
     fn from(error: ReceiveError) -> Self {
         let problem = |kind| Self::wallet(kind, error.kind(), &error);
         match &error {
-            ReceiveError::AboveChannelLimit { limit, .. } => {
-                problem(WalletProblem::AboveChannelLimit).with(Field::LimitMsat(*limit))
-            }
             ReceiveError::AmountZero => problem(WalletProblem::ZeroAmount),
             ReceiveError::ChannelInvoice { .. } | ReceiveError::Invoice { .. } => {
                 problem(WalletProblem::InvoiceFailed)
@@ -509,18 +498,6 @@ mod tests {
         let details = Problem::from(ReceiveError::AmountZero).details();
         assert_eq!(details.status, 422);
         assert_eq!(details.kind, "/problems/zero-amount");
-    }
-
-    #[test]
-    fn a_receive_over_the_channels_limit_is_refused_with_the_limit() {
-        let details = Problem::from(ReceiveError::AboveChannelLimit {
-            amount: Msat(6_000_000),
-            limit: Msat(5_000_000),
-        })
-        .details();
-        assert_eq!(details.status, 422);
-        assert_eq!(details.kind, "/problems/above-channel-limit");
-        assert_eq!(details.fields["limit_msat"], "5000000");
     }
 
     #[test]

@@ -263,25 +263,6 @@ fn receive(
     Receiving::new(wallet, amount_msat)?.paid(project)
 }
 
-/// Has the payer pay `invoice`, and waits for the payment to fail.
-fn payment_fails(project: &Project, invoice: &str) -> Result<(), Box<dyn Error>> {
-    let sent = project.node("payer", &["bolt11-send", invoice])?;
-    let id = sent["payment_id"]
-        .as_str()
-        .ok_or("the payer gave no payment id")?;
-    let mut succeeded = false;
-    until("the payer's payment to fail back", WAIT, || {
-        let details = project.node("payer", &["get-payment-details", id])?;
-        let status = details["payment"]["status"].as_str();
-        succeeded = status == Some("SUCCEEDED");
-        Ok(succeeded || status == Some("FAILED"))
-    })?;
-    if succeeded {
-        return Err("the payer's payment succeeded".into());
-    }
-    Ok(())
-}
-
 /// The channels the LSP opened, which are the wallet's: the payer opened its own.
 fn opened_by_lsp(project: &Project) -> Result<Vec<serde_json::Value>, Box<dyn Error>> {
     let channels = project.node("lsp", &["list-channels"])?;
@@ -328,34 +309,6 @@ fn lsp_at_tip(project: &Project) -> Result<(), Box<dyn Error>> {
             == Some(tip))
     })?;
     Ok(())
-}
-
-/// Runs `tender receive amount_msat`, which must be refused before it prints an invoice, and
-/// returns what it wrote to stderr.
-fn refused(wallet: &Wallet, amount_msat: &str) -> Result<String, Box<dyn Error>> {
-    let mut receive = wallet.spawn_receive(amount_msat)?;
-    let status = exited(
-        &mut receive,
-        "tender receive",
-        &format!("the refusal of receive {amount_msat}"),
-    )?;
-    let (mut stdout, mut stderr) = (String::new(), String::new());
-    receive
-        .0
-        .stdout
-        .take()
-        .ok_or("no stdout")?
-        .read_to_string(&mut stdout)?;
-    receive
-        .0
-        .stderr
-        .take()
-        .ok_or("no stderr")?
-        .read_to_string(&mut stderr)?;
-    if status.success() || !stdout.is_empty() {
-        return Err(format!("receive {amount_msat} exited {status}, printing {stdout:?}").into());
-    }
-    Ok(stderr)
 }
 
 /// The value of the one channel the LSP opened to the wallet.
@@ -523,43 +476,57 @@ fn a_receive_past_the_channels_room_after_a_restart_is_spliced_into_it()
     Ok(())
 }
 
+/// What a receive of 60,000 sat prints: over the 53,900 sat channel, it buys a splice for the
+/// LSP's 1,000 sat minimum fee.
+const OVER_THE_CHANNEL_MSAT: &str = "60000000";
+const OVER_THE_CHANNEL_RECEIVED: &str = "received 59000000 msat, the LSP withheld 1000000 msat";
+
 #[test]
 #[ignore = "needs Docker and just images; run with just e2e"]
-fn a_receive_over_the_channels_limit_is_refused_without_a_splice() -> Result<(), Box<dyn Error>> {
+fn a_receive_over_the_channels_opening_value_is_spliced_into_it() -> Result<(), Box<dyn Error>> {
     let (project, wallet) = with_a_channel()?;
+    // The open spent the harness LSP's one coin; a splice spends only confirmed ones.
+    project.mine(1)?;
+    lsp_at_tip(&project)?;
 
-    let stderr = refused(&wallet, "60000000")?;
-    assert!(stderr.contains("/problems/above-channel-limit"), "{stderr}");
-    // The 53,900 sat channel less the 1,000 sat reserve the wallet asks of the LSP.
-    assert!(stderr.contains("\n  limit_msat: 52900000\n"), "{stderr}");
-    assert_eq!(the_channels_value(&project)?, 53_900);
+    // The splice raises the channel's in-flight cap with its value.
+    assert_eq!(
+        receive(&wallet, &project, OVER_THE_CHANNEL_MSAT)?,
+        OVER_THE_CHANNEL_RECEIVED
+    );
+    // 59,000 sat forwarded plus the LSP's 10% over-provisioning, at least.
+    let spliced_value = the_channels_value(&project)?;
+    assert!(spliced_value >= 53_900 + 64_900, "{spliced_value}");
+    assert_eq!(opened_by_lsp(&project)?.len(), 1);
+    assert_eq!(
+        wallet.run(&["balance"])?,
+        "108000000 msat spendable, 0 msat pending"
+    );
     Ok(())
 }
 
 #[test]
 #[ignore = "needs Docker and just images; run with just e2e"]
-fn a_buy_made_before_the_channel_and_over_its_limit_fails_back_without_a_second_channel()
+fn a_buy_made_before_the_channel_and_over_its_value_is_spliced_into_it()
 -> Result<(), Box<dyn Error>> {
     let (project, wallet) = fresh()?;
-    // Both are bought while the wallet has no channel, so it refuses neither.
+    // Both are bought while the wallet has no channel.
     let first = Receiving::new(&wallet, FIRST_MSAT)?;
-    let second = Receiving::new(&wallet, "60000000")?;
+    let second = Receiving::new(&wallet, OVER_THE_CHANNEL_MSAT)?;
     assert_eq!(first.paid(&project)?, FIRST_RECEIVED);
-    // Confirmed coins, so only the LSP's splice_fallback keeps it from a second channel.
+    // A splice spends only confirmed coins.
     project.mine(1)?;
     lsp_at_tip(&project)?;
 
-    // Over the channel's 52,900,000 msat HTLC maximum, which the LSP checks before splicing.
-    payment_fails(&project, &second.invoice)?;
-    assert_eq!(the_channels_value(&project)?, 53_900);
-    let channel = the_wallets_channel(&wallet)?;
-    assert!(
-        channel.contains(": usable, 53900000 msat capacity,"),
-        "{channel}"
-    );
+    // The wallet advertises no in-flight cap short of the channel's value, so the LSP splices the
+    // buy in rather than failing it back.
+    assert_eq!(second.paid(&project)?, OVER_THE_CHANNEL_RECEIVED);
+    let spliced_value = the_channels_value(&project)?;
+    assert!(spliced_value >= 53_900 + 64_900, "{spliced_value}");
+    assert_eq!(opened_by_lsp(&project)?.len(), 1);
     assert_eq!(
         wallet.run(&["balance"])?,
-        "49000000 msat spendable, 0 msat pending"
+        "108000000 msat spendable, 0 msat pending"
     );
     Ok(())
 }

@@ -242,18 +242,17 @@ rust-lightning: a contribution goes only into a splice its owner initiates.
 
 - `spendable_msat` is the channel's outbound capacity, as before. During a
   splice-out, LDK already holds it to the smaller of the old and new funding.
-- One Lightning payment carries no more than the channel's in-flight cap,
-  which LDK fixes at the opening value until the cap follows splices
-  (spec 00, Open Questions, "The in-flight cap across splices"). After a
-  splice-in, `spendable_msat` can be above it. The cap bounds the HTLC the
-  wallet offers the LSP, which carries the amount and every routing fee
+- One Lightning payment carries no more than the channel's in-flight cap:
+  the LSP's advertised cap, which at 100% is `u64::MAX`, capped at each
+  funding's value, so it rises with a splice-in and falls with a
+  splice-out (spec 00, Constraints). The cap bounds the HTLC the wallet
+  offers the LSP, which carries the amount and every routing fee
   after it, and LDK's router takes the limit LDK reports for the next HTLC
   as the first hop's liquidity, so it never routes over the cap (Evidence).
   That limit is the cap less the HTLCs already in flight, so other sends
   pending lower it.
   - A Lightning send whose amount alone is over that limit is refused
-    before it is tried, naming the limit (`422`, as a receive over the
-    channel's inbound HTLC maximum is): no route can carry it.
+    before it is tried, naming the limit (`422`): no route can carry it.
   - One whose amount is within it, but whose amount plus routing-fee limit
     is not, is sent. If the node refuses it as it begins (`422`, spec 01),
     the refusal names that limit beside the routing-fee limit, since
@@ -371,7 +370,7 @@ Each names the resource it changed by path: `/balance`, or the send.
 | The daemon restarts after a splice is signed, before it locks | Reconciled: the splice-in or send resumes in `confirming` | The wallet's, in the channel once it locks |
 | Coins held over the fee limit | `fee_over_limit` in `pending` with the estimate and the limit, `splice_in_held` once | The wallet's, on chain |
 | A send's resolved fee rate is over the limit, or its amount over the maximum | `422`, naming the estimate and limit, or the maximum; nothing is recorded | Nothing moved |
-| A Lightning send over the channel's in-flight cap after a splice-in | Its amount alone over the limit LDK reports for the next HTLC: `422` before it is tried, naming that limit. Its amount within it but the node refusing the send as it begins: `422` naming that limit and the routing-fee limit. Either lasts until LDK's in-flight cap follows splices (spec 00, Open Questions) | Nothing moved |
+| A Lightning send over the limit LDK reports for the next HTLC | Its amount alone over the limit: `422` before it is tried, naming that limit. Its amount within it but the node refusing the send as it begins: `422` naming that limit and the routing-fee limit | Nothing moved |
 | A third party pays small coins to the wallet's addresses | They wait as `fee_over_share`, or `below_fee`, until they make a splice worth its fee; each splice they start costs the payer more than three times its fee, about 1,500 sat at 2 sat/vB | The wallet's, on chain |
 | A send or a receive needing inbound while the wallet's splice is unlocked | `409` with the splice's `txid` and confirmations | Nothing moved |
 | A send's negotiation fails | `failed` with why; a `POST` with the same `id` tries again | Nothing moved |
@@ -399,15 +398,17 @@ Each names the resource it changed by path: `/balance`, or the send.
 ## Evidence
 
 Read on 2026-12-04 at rust-lightning `1040fee89`, LDK Node `ed9f725`, LDK
-Server `86a22ab` (the pins of spec 00), bolts master `191462825`, and
-`bdk_wallet` 3.2.0.
+Server `86a22ab`, and checked on 2026-12-05 at the pins of spec 00,
+rust-lightning `d94367cbb`, LDK Node `681da29` and LDK Server `ba5c446`,
+whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
+3.2.0.
 
 - rust-lightning refuses to RBF a splice on a channel whose own
   `minimum_depth` is 0 ("has option_zeroconf, cannot RBF"), or when either
   splice depth is 0 (`is_rbf_compatible`,
-  `lightning/src/ln/channel.rs:13577-13593`). Both the sender
-  (`can_initiate_rbf`, 13630) and the receiver (`validate_tx_init_rbf`,
-  14371) check it. The commit that added the second check (`ed992d1e0`, in
+  `lightning/src/ln/channel.rs:13599-13615`). Both the sender
+  (`can_initiate_rbf`, 13652) and the receiver (`validate_tx_init_rbf`,
+  14393) check it. The commit that added the second check (`ed992d1e0`, in
   `v0.3-rc4`) gives its reason: "Any zero-conf setting ... still does, since
   a funding scope may then be considered locked in before its transaction
   confirms". Inference: the LSP's zero-conf open, and its outbound depth of
@@ -429,7 +430,7 @@ Server `86a22ab` (the pins of spec 00), bolts master `191462825`, and
   departs from the text (Open Questions).
 - A node's depth for a splice is the larger of its own settings that
   apply: its outbound depth if it contributes inputs or outputs, its inbound
-  depth if the peer does (`splice_minimum_depth`, `channel.rs:5196-5205`).
+  depth if the peer does (`splice_minimum_depth`, `channel.rs:5194-5203`).
   Each end uses only its own settings. A side contributes if it adds inputs other than
   the shared one, or outputs, the shared output counting for the initiator
   (`has_local_contribution` and `has_remote_contribution`,
@@ -437,11 +438,11 @@ Server `86a22ab` (the pins of spec 00), bolts master `191462825`, and
   pure splice-out contributes an output, so the LSP's inbound depth applies
   to it.
 - `funding_contributed` queues a contribution while the channel is busy
-  (`channel.rs:13719-13840`). An acceptor with a queued contribution merges
-  it into the peer's `splice_init` (`resolve_queued_contribution`, 14233;
-  `splice_init`, 14274-14326), and answers with
+  (`channel.rs:13741-13862`). An acceptor with a queued contribution merges
+  it into the peer's `splice_init` (`resolve_queued_contribution`, 14255;
+  `splice_init`, 14296-14348), and answers with
   `Abort(FeeRateTooHigh)` when the peer's rate is over the queued
-  contribution's maximum (14249-14255).
+  contribution's maximum (14271-14277).
 - BOLT 2, Quiescence, Rationale: "If both sides send `stfu` simultaneously,
   they will both set `initiator` to `1`, in which case the 'initiator' is
   arbitrarily considered to be the channel funder (the sender of
@@ -505,15 +506,15 @@ Server `86a22ab` (the pins of spec 00), bolts master `191462825`, and
   splice keeps the channel's zero reserve (`channel.rs:2954-2962`).
 - `ChannelDetails::next_outbound_htlc_limit_msat` is "the available
   outbound capacity for sending a single HTLC"
-  (`lightning/src/ln/channel_state.rs:410-417`). LDK bounds it by the
+  (`lightning/src/ln/channel_state.rs:422-429`). LDK bounds it by the
   peer's `max_htlc_value_in_flight_msat` less the outbound HTLCs already in
-  flight (`lightning/src/sign/tx_builder.rs:769-774`), the cap spec 00's
-  Evidence shows fixed at the open. LDK's router takes that limit as the
+  flight (`lightning/src/sign/tx_builder.rs:769-774`), which the fork
+  caps at each funding's value (spec 00, Evidence). LDK's router takes that limit as the
   first hop's exact liquidity (`CandidateRouteHop::effective_capacity`,
   `lightning/src/routing/router.rs:1937-1939`). Inference: no route it
   finds offers an HTLC over it.
 - rust-lightning's cooperative close takes the fee from the funder's output
-  (`build_closing_transaction`, `channel.rs:8020-8038`).
+  (`build_closing_transaction`, `channel.rs:8042-8060`).
   `closing_complete`, the simple close in which "the node sending
   `closing_complete` ('the closer') pays the fees" (BOLT 3), appears in
   `msgs.rs` and `peer_handler.rs` but in no channel code.
@@ -527,7 +528,7 @@ Server `86a22ab` (the pins of spec 00), bolts master `191462825`, and
   `user_splice_id` reaches LDK Node's handlers, not its caller
   (`event.rs:3252`). LDK Node's `ChannelDetails` (`src/types.rs:458`) has no
   `splice_details`, which rust-lightning's has (`SpliceDetails`,
-  `lightning/src/ln/channel_state.rs:524, 733-760`).
+  `lightning/src/ln/channel_state.rs:536, 747-774`).
 - LDK Node applies each on-chain sync with `bdk_wallet`'s events helper, and
   turns its `WalletEvent`s (`TxConfirmed`, `TxUnconfirmed`, `TxReplaced`,
   `TxDropped`, `ChainTipChanged`; `bdk_wallet` `src/wallet/event.rs`) into

@@ -1,6 +1,5 @@
 //! Spec 00, Liquidity: a receive over the channel when it has room, and otherwise through
-//! LSPS2, refused before any invoice exists when it is over the channel's inbound HTLC maximum
-//! or the LSP's fee is over the user's limit.
+//! LSPS2, refused before any invoice exists when the LSP's fee is over the user's limit.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -17,7 +16,7 @@ use tender_core::fee_limit::MaxLiquidityFee;
 use tender_core::invoice::{Paid, deadline};
 use tokio::task::JoinError;
 
-use tender_core::receive::{self, Inbound, Route, RouteError, route};
+use tender_core::receive::{self, Inbound, Route, route};
 
 use crate::invoices;
 use crate::store::StoreError;
@@ -25,8 +24,6 @@ use crate::{Channels, Wallet};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ReceiveError {
-    #[error("{amount} is over {limit}, the most the channel to the LSP takes for now")]
-    AboveChannelLimit { amount: Msat, limit: Msat },
     #[error("the receive amount is zero")]
     AmountZero,
     #[error("making an invoice for {amount} over the channel")]
@@ -93,10 +90,9 @@ pub enum ReceiveError {
 impl ReceiveError {
     pub fn kind(&self) -> ErrorKind {
         match self {
-            Self::AboveChannelLimit { .. }
-            | Self::AmountZero
-            | Self::Description { .. }
-            | Self::FeeOverLimit { .. } => ErrorKind::Rule,
+            Self::AmountZero | Self::Description { .. } | Self::FeeOverLimit { .. } => {
+                ErrorKind::Rule
+            }
             Self::ChannelInvoice { .. } | Self::Invoice { .. } | Self::Record { .. } => {
                 ErrorKind::Internal
             }
@@ -184,8 +180,8 @@ impl Wallet {
     /// # Errors
     ///
     /// The amount is zero, the description is too long, the channel does not become usable, the
-    /// amount is over the channel's inbound HTLC maximum, the LSP's fee is over the limit,
-    /// buying the liquidity, making the invoice or recording it fails, or the runtime shuts down.
+    /// LSP's fee is over the limit, buying the liquidity, making the invoice or recording it
+    /// fails, or the runtime shuts down.
     pub async fn receive(
         &self,
         amount: Msat,
@@ -217,12 +213,7 @@ impl Wallet {
                 })
             })
             .collect();
-        let route = route(amount, &inbound).map_err(|error| match error {
-            RouteError::AboveChannelLimit { limit } => {
-                ReceiveError::AboveChannelLimit { amount, limit }
-            }
-            RouteError::AmountZero => ReceiveError::AmountZero,
-        })?;
+        let route = route(amount, &inbound).map_err(|_| ReceiveError::AmountZero)?;
         let limit = self.max_liquidity_fee;
         let store = self.store.clone();
         // Reserved before the blocking call so sending after recording never blocks or fails.
@@ -379,13 +370,6 @@ mod tests {
         let amount = Msat(1_000);
         let limit = MaxLiquidityFee(Msat(500));
         let cases = [
-            (
-                ReceiveError::AboveChannelLimit {
-                    amount,
-                    limit: Msat(500),
-                },
-                ErrorKind::Rule,
-            ),
             (ReceiveError::AmountZero, ErrorKind::Rule),
             (
                 ReceiveError::ChannelInvoice {

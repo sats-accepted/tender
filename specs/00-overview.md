@@ -18,7 +18,7 @@ The wallet has four parts, each specified in its own spec as it is built:
 - **Liquidity**: how the wallet gets inbound capacity from the LSP and what it
   pays for it.
 - **Balance**: splicing on-chain funds in and on-chain sends out, so the user
-  sees one number.
+  sees one number (spec 03).
 - **Payments**: sending and receiving over the one channel, with routes from
   Rapid Gossip Sync.
 - **Surfaces**: a desktop daemon with a CLI as its client first (spec 01);
@@ -134,11 +134,13 @@ LSP's node by its 1.0.
   On a splice the trust covers the whole channel balance, not only the
   amount the splice adds (Failure Modes).
 - The LSP locks a splice at zero confirmations only when the wallet
-  contributed no inputs or outputs to it. A splice that spends the wallet's
-  on-chain coins waits for the LSP's configured depth, because the wallet
-  could still double-spend those coins. In LDK 0.3 this is configuration:
-  the LSP sets `outbound_splice_min_depth` to 0 and `inbound_splice_min_depth`
-  to its depth, and the wallet sets both to 0.
+  contributed no inputs or outputs to it. A splice the wallet contributes to
+  waits for the LSP's configured depth, at least one block, because the
+  wallet could still double-spend coins it spent. In LDK 0.3 this is
+  configuration: the LSP sets `outbound_splice_min_depth` to 0 and
+  `inbound_splice_min_depth` to its depth. The wallet sets inbound to 0 and
+  outbound to 1, so that a splice of its own locks after a confirmation and
+  can be fee-bumped until then (spec 03).
 - Whoever funds a splice reserves the coins it selected from the moment it
   selects them until the splice confirms or is abandoned. No other open,
   splice or on-chain send may spend a reserved coin, and the reservation
@@ -151,9 +153,10 @@ LSP's node by its 1.0.
   fee and carries a keyless pay-to-anchor output, so whoever has coins can
   get it confirmed by spending that output in a child transaction. Neither
   side ever proposes a commitment feerate, so the two cannot disagree on one.
-- The wallet keeps no on-chain coins of its own and holds no fee reserve. It
-  relies on the LSP, or anyone else holding coins, to get a force-close
-  confirmed. This is the same trust Phoenix users place in their LSP.
+- The wallet holds on-chain coins only until they splice into the channel
+  (spec 03), and keeps none as a fee reserve. It relies on the LSP, or anyone
+  else holding coins, to get a force-close confirmed. This is the same trust
+  Phoenix users place in their LSP.
 
 ### One balance
 
@@ -162,23 +165,26 @@ LSP's node by its 1.0.
   against the wallet, so the user can send the whole balance; a reserve would
   show only as funds the user owns but cannot spend, for a reason no user
   needs to know. On-chain funds the wallet receives are spliced into the channel,
-  and on-chain sends are spliced out of it. The wallet does not show the user
-  a separate on-chain balance.
-- An amount that is on its way but not yet spendable (a splice-in waiting for
-  the LSP's depth, an incoming payment not yet claimed) is shown as pending
-  beside the balance, never added to it.
+  and on-chain sends are spliced out of it (spec 03). The wallet does not show
+  the user a separate on-chain balance.
+- An amount that is on its way but not yet spendable (a deposit not yet
+  spliced in, a splice-in waiting for the LSP's depth, an incoming payment not
+  yet claimed) is shown as pending beside the balance, never added to it,
+  each part with why it waits (spec 03, The balance).
 
 ### Fee limits
 
 - Every fee the wallet can be charged has a limit: the LSP's liquidity fee
   on a receive, the routing fee on a send, and the on-chain fee rate of a
-  splice. A fee over its limit is refused, never paid silently. The refusal
-  names the limit, and the quote wherever the wallet sees one.
+  splice or an on-chain send. A fee over its limit is refused, never paid
+  silently. The refusal names the limit, and the quote wherever the wallet
+  sees one. An on-chain send may name its own fee rate instead (spec 03,
+  Fee rate).
 - Each limit has a default in the library, and the user can override it;
   none has to be set. A default lets ordinary payments through and refuses
   a quote far above what the market charges. Each value below names its
-  source, and a limit another spec owns gives its default there. The
-  on-chain fee rate's has no owner yet (Open Questions).
+  source, and a limit another spec owns gives its default there: the
+  on-chain fee rate's and the splice-in fee share's in spec 03.
 - The routing-fee limit defaults to 1% of the amount plus 50 sat, the limit
   LDK applies to a send that names none (Evidence).
 - The liquidity-fee limit is one maximum total per receive, set in the
@@ -244,7 +250,10 @@ to:
   opening a second (the splice option of lightning/blips#65, an open
   revision of bLIP-52);
 - lock its own splices at zero confirmations when the wallet contributed no
-  inputs or outputs;
+  inputs or outputs, and those the wallet contributes to at a depth of at
+  least one, accepting their RBF until then (spec 03);
+- initiate its buys only in splices of its own, never joining the wallet's
+  (spec 03);
 - reserve the coins behind every open and splice it funds until that
   transaction confirms, across all its clients;
 - negotiate zero-fee commitments, and get a force-close of the wallet's
@@ -291,7 +300,7 @@ service.
 | A splice or open fails before `tx_signatures` are signed (including client disconnect during negotiation) | The LSP cancels the unnegotiated splice and fails the incoming payment back with `temporary_channel_failure` (`unknown_next_peer` once `valid_until` passes) | The payer keeps it and can retry |
 | Client disconnects after `tx_signatures` are signed, before `splice_locked` completes (Stage 3b 1-RTT hold) | The splice is already signed and broadcast. On reconnect the splice locks; the LSP holds the intercepted forward in persisted `pending_reestablish_forwards` until `channel_reestablish` and forwards it once `ChannelReady` (`splice_locked`) fires | Unchanged; if the client stays offline past the HTLC's CLTV expiry, LDK sweeps and fails the payment back to the payer |
 | Client stays offline while an unconfirmed splice or pending reestablish holds an intercepted payment | LDK's CLTV expiry sweep fails the held HTLC back to the payer once its expiry is reached; the broadcast splice remains on-chain | The payer keeps the payment; the LSP retains its spliced capacity on the channel |
-| Client initiates a splice at the same time an LSPS2 buy arrives (quiescence tie) | If the client's round takes the channel first, the LSP queues its buy behind the counterparty-only round (or defers while the channel is busy) and splices automatically once the client's splice locks or aborts | Unaffected |
+| The wallet and the LSP start a splice at once (quiescence tie) | BOLT 2 makes the funder, the LSP, the quiescence initiator, so the LSP's splice goes first. Neither side's queued contribution joins the other's splice or aborts it; the wallet initiates its own once the LSP's ends. A buy that arrives while the wallet's splice is unlocked is held by the LSP until that splice locks, and fails once its `valid_until` passes, which is why the wallet refuses such receives first (spec 03) | Unaffected |
 | Third party spams dust to a watched `script_pubkey` while on Electrum <= 1.6 (`buggy_electrum_sync`) | `ElectrumSyncClient` downloads every confirmed transaction in that script's history on each sync; if history exceeds the server's cap, chain sync fails until Electrum v1.7 outpoint queries land in LDK 0.4 | Channel stays open, but the wallet is blind to confirmations and force-closes until sync recovers |
 | LSP double-spends a zero-confirmation open | The new channel and the payment received through it disappear | The LSP. This is the trust the wallet places in it, and the reason it is placed in the LSP only |
 | LSP double-spends its input to a zero-confirmation splice, on purpose or because it reused a coin it had not reserved | The splice never confirms. The old funding output is still unspent, but the wallet's commitments on it were revoked by the updates made after the splice locked, so the channel can only be closed by the LSP or on a revoked state | The LSP can take the whole channel balance, not only what the splice added (inference from how splicing reuses commitment numbers; not traced in LDK's code) |
@@ -312,8 +321,11 @@ service.
   (Evidence). Where the wallet needs
   LDK Node to do more, it pins that revision plus its own patches, carried
   in a fork and offered upstream, which change what LDK Node tells the
-  wallet and nothing it says to a peer. Every pre-release dependency is
-  pinned to the commit its Evidence was read at.
+  wallet and nothing it says to a peer. The exceptions are the
+  rust-lightning patches spec 03 names, RBF eligibility decided per splice
+  and contributions only in splices their owner initiates, which change
+  what each end says to the other; both ends run them. Every pre-release
+  dependency is pinned to the commit its Evidence was read at.
 - Each fee limit has one default, defined in the library, and every
   surface lets the user override it.
 - Zero-confirmation trust is per peer and granted to the LSP alone.
@@ -877,7 +889,9 @@ read on 2026-11-22 or later say so.
   effective depth is the maximum over the sides that contribute, starting
   from 0 (`splice_minimum_depth`, `lightning/src/ln/channel.rs:5125-5140`).
   "Setting this to zero means ... RBFing splices will not be possible", and
-  RBF is refused when either is 0 (`channel.rs:13423-13429`).
+  RBF is refused when either is 0 (`channel.rs:13423-13429`; 13577-13593 at
+  `1040fee89`, where a channel opened at zero confirmations refuses it too;
+  spec 03, Evidence).
 - ldk-node#1231, "Bump LDK to v0.3.0-rc4", open, opened 2026-11-11: "LDK's
   new splice min-depth `ChannelConfig` fields are filled with their
   defaults" (6 and 6). LDK Node `ed9f725` (2026-12-02) exposes
@@ -885,9 +899,9 @@ read on 2026-11-22 or later say so.
   `ChannelConfig`, and `LSPS2ServiceConfig` (applying them to new channels
   and to existing channels at `Node::start`, scoped to LSPS2 client channels
   on the service); LDK Server `86a22ab` exposes both under
-  `[liquidity.lsps2_service]`. The wallet sets both to `Some(0)`; the
-  harness LSP sets `inbound_splice_min_depth = 6` and
-  `outbound_splice_min_depth = 0`, keeping non-client channels at `(6, 6)`.
+  `[liquidity.lsps2_service]`, keeping non-client channels at `(6, 6)`.
+  The depths each end sets are under "Zero confirmations, and whose trust
+  it is" above, and in spec 03.
 - bLIP-55 (LSPS5), Active: "If the LSP needs some action from the client,
   but the client is not currently connected to the LSP, the LSP contacts all
   registered webhooks" ("Webhook Registration API"). Its notification methods
@@ -960,10 +974,13 @@ read on 2026-11-22 or later say so.
 - **The in-flight cap across splices.** LDK fixes each end's
   `max_htlc_value_in_flight_msat` at the opening value, so a splice adds
   capacity no payment above that value can use, and the wallet refuses such
-  a receive (Failure Modes). Settled by an LDK patch, offered upstream, in
-  which the receiver's cap follows each funding scope and the sender clamps
-  the peer's advertised cap per funding scope when it uses it. That changes
-  what the wallet tells its peer, so the Constraints change with it.
+  a receive (Failure Modes), or a send over it (spec 03, The balance).
+  Settled in two steps. First a rust-lightning patch, carried on the forks and offered upstream, in which
+  the receiver's cap follows each funding scope and the sender clamps the
+  peer's advertised cap per funding scope when it uses it. That changes
+  what the wallet tells its peer, so the Constraints change with it. Then a
+  BOLTs proposal for a TLV on `splice_init` and `splice_ack` carrying each
+  side's cap for the new funding, so that any two nodes agree on it.
 - **`min_lifetime` across a splice.** blips#65 does not say whether a
   splice renews the channel's `min_lifetime` for the whole balance or only
   for what it adds; tnull's review asks the same (Evidence). The wallet
@@ -981,9 +998,6 @@ read on 2026-11-22 or later say so.
   how far to raise the limit or change the amount.
   Settled by an LDK Node client API that returns the `opening_fee_params`
   menu and buys a chosen quote, upstream or as the wallet's patch.
-- **Splices that cannot be RBFed.** With either splice depth at 0, LDK refuses
-  to RBF a splice. A splice broadcast at too low a feerate can then only be
-  bumped by CPFP on its change. Settled by the force-close and fee specs.
 - **Claiming a received payment without coins.** If the LSP goes silent
   holding a payment the wallet has claimed, the wallet must confirm its
   commitment and its HTLC-success transaction before the payment's expiry.
@@ -1011,13 +1025,6 @@ read on 2026-11-22 or later say so.
   with all of it and reads those settings. Either end's move needs its event
   queue drained first (variant 255) and no in-flight splices or pending
   reestablish forwards serialized under fork-only TLV types.
-- **The on-chain fee-rate limit's default.** Spec 00 gives the routing and
-  liquidity fees theirs; the on-chain fee rate of a splice has none until
-  a spec for on-chain receive and send owns it. Settled by that spec.
-- **On-chain receive at zero confirmations.** A splice-in of the wallet's own
-  coins waits for the LSP's depth. Phoenix avoids this with swap-in-potentiam
-  addresses that the user cannot spend alone before a timeout. Settled by a
-  spec for on-chain receive.
 - **Recovery from the seed alone.** Channel state cannot be rebuilt from the
   seed. Which backup the wallet keeps (LDK peer storage with the LSP, a
   static channel backup, or a copy of the state elsewhere), and what a user

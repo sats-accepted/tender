@@ -118,6 +118,9 @@ that can dial a Unix socket.
   each after a space, what the LSP withheld and what it quoted in
   millisatoshis where those are why, as `lsp_overcharged 2000000 1000000`.
   A change to that text is a change to the schema.
+- Schema 2 adds `splice_ins`, each splice-in by its `user_splice_id`, and
+  schema 3 `onchain_payments`, each send on chain by its `id`, with what
+  spec 03, Records and restarts, keeps of each, written before LDK sees it.
 
 ### The API
 
@@ -145,12 +148,16 @@ that can dial a Unix socket.
   | Path | Method | What |
   |---|---|---|
   | `/node` | `GET` | The node: `id`, its public key |
-  | `/balance` | `GET` | `spendable_msat`, `pending_msat` (spec 00, One balance), `uncounted`, whether funds of a closing or closed channel, or on chain, are left out because no splice has brought them into the channel yet, and `synced_at`, when its chain view last synced |
+  | `/addresses` | `POST` | A new address of the node's on-chain wallet: `address` (spec 03) |
+  | `/balance` | `GET` | `spendable_msat`, `pending_msat` (spec 00, One balance), `pending`, the parts of `pending_msat`, each an `amount_msat` and a `reason`, with that reason's fields (spec 03, The balance), `uncounted`, whether funds are left out of both numbers (spec 03), and `synced_at`, when its chain view last synced |
   | `/channels` | `GET` | The node's channels, the one with the LSP among them: `channel_id`, `counterparty`, the peer's node ID, `state`, one of `opening`, `usable`, `offline` (ready but not live: its peer not connected or the channel not yet reestablished) or `closing` (a cooperative close begun and not yet signed; a channel whose close is signed or forced is not listed), `capacity_msat`, `spendable_msat` and `receivable_msat`, `funding_txid`, `funding_vout` and `confirmations`, the splice's once a splice locks and null until the funding is negotiated (`confirmations` also where LDK Node does not report it), `zero_conf`, whether its current funding locks unconfirmed, and `commitments`, one of `zero_fee`, `anchors` or `other`, these two null until the node knows them |
   | `/invoices` | `POST` | Makes an invoice from `amount_msat`, `description` and `expiry_secs`, within the daemon's liquidity-fee limit |
   | `/invoices/{payment_hash}` | `GET` | An invoice: `payment_hash`, `bolt11`, `amount_msat`, `description`, `expires_at` and `state`, one of `open`, `paid` or `expired`; once paid, `received_msat` and `withheld_msat`; while open, `failure`, why its latest payment was failed back, as an event gives it |
   | `/payments` | `POST` | Sends to `bolt11` within the routing-fee limit, and `amount_msat` for an invoice that names no amount |
   | `/payments/{payment_hash}` | `GET` | The send to an invoice, every attempt at it one resource: `payment_hash`, `amount_msat` and `state`, one of `pending`, `succeeded` or `failed`; once succeeded, `fee_msat`, null where LDK does not know it; once failed, `failure`, why the latest attempt did, where the wallet recorded it |
+  | `/onchain-payments` | `POST` | Sends to `address` its `amount_msat`, a whole number of satoshis, or everything when `all` is true, exactly one of the two, at `fee_rate_sat_per_vb` if given and otherwise at the estimate within the on-chain fee-rate limit; `below_estimate`, true to allow a given rate under the estimate; `id`, 32 bytes as hex, is the client's (spec 03) |
+  | `/onchain-payments/{id}` | `GET` | A send on chain: `id`, `address`, `amount_msat`, `fee_rate_sat_per_vb`, `estimate_sat_per_vb`, the estimate it was made against, and `state`, one of `negotiating`, `confirming`, `confirmed` or `failed`; once signed, `txid`, `fee_msat` and `confirmations`; once failed, `failure` |
+  | `/onchain-payments/{id}/bump` | `POST` | Replaces a `confirming` send's transaction at `fee_rate_sat_per_vb` (spec 03) |
   | `/events` | `GET` | The event stream |
   | `/openapi.json` | `GET` | An OpenAPI document of the API, generated from the routes it serves |
 
@@ -170,13 +177,17 @@ that can dial a Unix socket.
   (Evidence). A `POST` to `/payments` for an invoice whose send has
   failed tries it again: `200 OK`, the same path, the send pending again.
   One for an invoice whose send is pending or succeeded is `409 Conflict`,
-  with the send's path in `Location`.
+  with the send's path in `Location`. A send on chain is keyed by the
+  client's `id` instead, the same way, except that one reusing an `id` with
+  a different request is `409` too (spec 03, Sends on chain).
 - Fields are `snake_case`, and the values of a field with a fixed set of
   them are lowercase strings. Hashes are lowercase hex, as Lightning and
   Bitcoin tools write them. Amounts
   are integer millisatoshis in fields ending `_msat`, written as decimal
   strings, since a JSON number is exact only to 2^53 and an amount in
-  millisatoshis can exceed it (Evidence). Times are RFC 3339 strings in UTC
+  millisatoshis can exceed it (Evidence). An on-chain fee rate is a whole
+  number of sat/vB, in a field ending `_sat_per_vb`. Times are RFC 3339
+  strings in UTC
   (Evidence); a duration a request gives is whole seconds, in a field
   ending `_secs`.
 - A send may carry its routing-fee limit (spec 00, Fee limits). One the
@@ -184,7 +195,10 @@ that can dial a Unix socket.
   configured, the library's default. An invoice carries no liquidity-fee
   limit: the daemon's configured one, or the library's default, applies to
   every receive, since LDK Node takes it when the node is built (spec 00,
-  Evidence). The daemon needs no fee limit to start.
+  Evidence). A send on chain may carry its own fee rate; without one, the
+  on-chain fee-rate limit applies, the daemon's or the library's default,
+  as it does to a splice-in, which has no request to carry one (spec 03,
+  Fee rate). The daemon needs no fee limit to start.
 - An error is a Problem Details object (RFC 9457),
   `application/problem+json`: `type` is a path under `/problems/`, one per
   failure mode (Evidence); `title` summarizes it; `detail` says what
@@ -198,13 +212,21 @@ that can dial a Unix socket.
   whose body has the wrong shape, `413` for a body too large, `415` for a
   body that is not JSON, `404` for a resource that does not exist, `405` for
   a method its resource does not take, `409` for a request the wallet's
-  state refuses (no channel with the LSP yet for a send, a send already
-  pending or succeeded), `422` for one a rule refuses (an amount of zero, an
+  state refuses (no channel with the LSP yet for a Lightning send, a send
+  already pending or succeeded, a send on chain's `id` reused for a
+  different request, a bump of a send on chain that is not
+  confirming, a send on chain or a receive needing inbound while a splice
+  of the wallet's is unlocked), `422` for one a rule refuses (an
+  amount of zero, an amount over the most a send on chain can carry, an
+  on-chain amount that is not whole satoshis, an address of another network,
+  a fee rate below 1 sat/vB, too low to replace, or under the estimate
+  without `below_estimate`, an
   amount named for an invoice that names its own or missing for one that
   names none, a send to an invoice the wallet made, a fee over its limit, a
-  receive over the channel's inbound HTLC maximum, an expired invoice, the
-  node's own refusal of a send), `503` while the wallet cannot answer
-  for now (no channel with the LSP usable after the wait for it, the LSP out
+  receive over the channel's inbound HTLC maximum, a Lightning send whose
+  amount is over the most its next HTLC can carry, an expired invoice, the
+  node's own refusal of a send), `503` while the wallet cannot answer for
+  now (no channel with the LSP usable after the wait for it, the LSP out
   of reach or its liquidity request failing, the wallet stopping), and `500`
   for a failure of the wallet's own, such as its node's payment store
   failing to read. LDK Node answers an LSPS2
@@ -218,9 +240,12 @@ that can dial a Unix socket.
 - `/events` is a stream of Server-Sent Events: every wallet event, to every
   client connected, in the order the wallet saw them. An event's type is
   its `event` field, one of `invoice_paid`, `invoice_expired`,
-  `invoice_payment_failed`, `payment_succeeded`, `payment_failed` and
-  `lagged`. The data of each but `lagged` names the resource it is about,
-  by path.
+  `invoice_payment_failed`, `payment_succeeded`, `payment_failed`,
+  `onchain_received`, `splice_in_started`, `splice_in_held`,
+  `splice_in_confirmed`, `splice_in_failed`, `onchain_payment_confirming`,
+  `onchain_payment_confirmed`, `onchain_payment_failed` (spec 03, Events)
+  and `lagged`. The data of each but `lagged` names the resource it is
+  about, by path.
 - An event says that something changed; what a payment or invoice now is
   comes from the API's reads. A client subscribes before it reads, so a
   change between the two still reaches it. Events are not replayed to a
@@ -264,8 +289,9 @@ that can dial a Unix socket.
   request's error and leaves no record of the wallet's.
 - CLI `receive` prints the invoice, then follows the stream until the
   invoice is paid or expires, printing each failed payment. CLI `pay`
-  follows its send until it settles. Ctrl-C stops the CLI following; the
-  invoice stays open and the send goes on.
+  follows its send until it settles; to an address, until its transaction
+  is broadcast or it fails (spec 03, The CLI). Ctrl-C stops the CLI
+  following; the invoice stays open and the send goes on.
 
 ### Start
 
@@ -293,13 +319,14 @@ daemon owns the process, its configuration, its signals and the API
 listener. The CLI owns parsing commands, calling the API and rendering what
 comes back.
 
-The wallet's records of invoices and failed sends live in the data dir
-beside the node's store. A restore needs none of them (spec 02, Recovery
-from the mnemonic alone).
+The wallet's records of invoices, failed sends, splice-ins and sends on
+chain live in the data dir beside the node's store. A restore needs none
+of them (spec 02, Recovery from the mnemonic alone).
 
 The daemon's configuration names the data dir, the chain source, the LSP,
-overrides of the liquidity-fee and routing-fee limits' defaults, and the
-API socket's path. It comes from flags, each
+overrides of the defaults of the liquidity-fee, routing-fee and on-chain
+fee-rate limits and of the splice-in fee share, and the API socket's path.
+It comes from flags, each
 of which an environment variable can set instead, and from no file: a
 service manager sets either, and each value parses into the library's own
 type. The socket's path defaults to `wallet/walletd.sock` under
@@ -584,6 +611,19 @@ its BOLT11 send, read on 2026-11-19, and the lines cited at LDK Node
   replayed after a restart, and for the later parts of a refused multi-part
   payment (spec 00, Evidence on the fork). Settled by the fork's upstream
   pull request.
+- **BOLT12 and keysend sends.** Both belong in `/payments`, which they share
+  with BOLT11 sends: one lifecycle, and one id type, LDK's `PaymentId`. For
+  BOLT11, LDK Node makes that id the payment hash, so `/payments/{id}` keeps
+  every path `/payments/{payment_hash}` has. A BOLT12 send's payment hash is
+  unknown until the payee's invoice arrives, and LDK Node picks its
+  `PaymentId` at random (`src/payment/bolt12/mod.rs:355, 661` at
+  `ed9f725`, read 2026-12-04). A keysend's id is the hash of a preimage
+  LDK Node draws (`src/payment/spontaneous.rs:62-65`). An offer can also be paid many
+  times, so a BOLT12 `POST` needs an `id` the client chooses, as a send on
+  chain has, and an LDK Node patch that takes it. rust-lightning's
+  `pay_for_offer` already takes the caller's `PaymentId`. Keysend has no
+  caller; BOLT12 covers payments without an invoice. Settled when an offers
+  path is built.
 - **The channel becoming usable again.** LDK Node raises no event when the
   channel with the LSP is usable after a start, so the wait before a send
   or receive polls for it. Settled by an LDK Node event for it.

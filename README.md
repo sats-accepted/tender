@@ -6,10 +6,10 @@ Tender's library. Neither Tender nor the LSP ever holds the user's funds or
 keys; what the defaults trust the LSP with, and when funds are at stake, is
 in [spec 00](specs/00-overview.md#what-the-defaults-trust).
 
-The bar is Phoenix, with a merchant as its user. One channel to an LSP,
-opened at zero confirmations on the first receive and grown by splicing
-from then on. On-chain funds splice into it and on-chain sends splice out
-of it, so the user sees one balance and never manages a channel. Lightning
+Getting paid should just work. One channel to an LSP, opened at zero
+confirmations on the first receive and grown by splicing from then on.
+On-chain funds splice into it and on-chain sends splice out of it, so the
+user sees one balance and never manages a channel. Lightning
 comes from [LDK Node](https://github.com/lightningdevkit/ldk-node), and
 inbound liquidity from an LSP running
 [LDK Server](https://github.com/lightningdevkit/ldk-server), bought over

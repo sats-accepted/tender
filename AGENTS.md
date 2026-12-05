@@ -6,8 +6,7 @@ and sells it inbound liquidity. The first surface is a daemon serving an HTTP
 API, with a CLI as its client; the library embedded in an app comes later. A
 consumer wallet on the same library is the surface the stack is tested on in
 daily use, and where its needs and a merchant's conflict, the merchant's win.
-NixOS-native. The crates, binaries and recipes still carry the working name,
-wallet.
+NixOS-native.
 
 **The bar is Phoenix, with a merchant as its user.** One channel to the LSP,
 opened zero-conf on the first receive. On-chain funds splice into it and
@@ -71,8 +70,8 @@ has no recipe, add one.
 regtest network of its own in Docker. `just e2e-clean` removes what a killed
 run left once it is 30 minutes old; `just e2e-clean all` removes every test
 network at once, other sessions' running ones included. `just net-up` gives a
-checkout a network of its own to drive by hand with `just wallet`, once
-`just walletd init` has created its wallet and `just walletd` runs it.
+checkout a network of its own to drive by hand with `just tender`, once
+`just tenderd init` has created its wallet and `just tenderd` runs it.
 
 ## Workflow
 ### Planning

@@ -275,9 +275,9 @@ impl axum::serve::Listener for OwnUser {
             let (stream, addr) = axum::serve::Listener::accept(&mut self.listener).await;
             match stream.peer_cred() {
                 Ok(peer) if admitted(peer.uid(), self.own) => return (stream, addr),
-                Ok(peer) => eprintln!("walletd: refused a connection of uid {}", peer.uid()),
+                Ok(peer) => eprintln!("tenderd: refused a connection of uid {}", peer.uid()),
                 Err(error) => {
-                    eprintln!("walletd: refused a connection: its peer is unknown: {error}");
+                    eprintln!("tenderd: refused a connection: its peer is unknown: {error}");
                 }
             }
         }
@@ -293,7 +293,7 @@ mod tests {
     use super::*;
 
     fn path() -> SocketPath {
-        "/run/user/1000/wallet/walletd.sock".parse().unwrap()
+        "/run/user/1000/tender/tenderd.sock".parse().unwrap()
     }
 
     #[test]
@@ -312,7 +312,7 @@ mod tests {
 
     #[test]
     fn a_socket_path_with_no_file_name_is_refused() {
-        for path in ["/", "/run/user/1000/wallet/.."] {
+        for path in ["/", "/run/user/1000/tender/.."] {
             assert!(matches!(
                 path.parse::<SocketPath>(),
                 Err(SocketPathError::NoFileName { .. })
@@ -339,7 +339,7 @@ mod tests {
     #[test]
     fn a_relative_socket_path_is_refused() {
         assert!(matches!(
-            "walletd.sock".parse::<SocketPath>(),
+            "tenderd.sock".parse::<SocketPath>(),
             Err(SocketPathError::NotAbsolute { .. })
         ));
     }

@@ -10,7 +10,7 @@ let
   image =
     name: exe: packages:
     pkgs.dockerTools.streamLayeredImage {
-      name = "wallet-regtest-${name}";
+      name = "tender-regtest-${name}";
       config = {
         Entrypoint = [ (pkgs.lib.getExe' (builtins.head packages) exe) ];
         Env = [ "PATH=${pkgs.lib.makeBinPath packages}" ];

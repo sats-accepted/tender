@@ -479,7 +479,7 @@ mod tests {
         fs::write(dir.0.file(FILE), VECTOR.replace("about", "zzyzx")).unwrap();
         fs::set_permissions(dir.0.file(FILE), Permissions::from_mode(0o400)).unwrap();
         let error = Mnemonic::read(&dir.0).unwrap_err();
-        let shown = format!("{} {error:?}", wallet_core::report::causes(&error));
+        let shown = format!("{} {error:?}", tender_core::report::causes(&error));
         assert!(matches!(
             error,
             ReadMnemonicError::Phrase {

@@ -7,7 +7,7 @@ pub(crate) struct TempDataDir(pub(crate) DataDir);
 
 impl TempDataDir {
     pub(crate) fn new(test: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("wallet-{test}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("tender-{test}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         Self(dir.display().to_string().parse().unwrap())
     }

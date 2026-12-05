@@ -9,12 +9,12 @@ use axum::response::{IntoResponse, Response};
 use futures_util::Stream;
 use futures_util::stream;
 use serde::Serialize;
-use tokio::sync::watch;
-use wallet_api::{
+use tender_api::{
     Changed, EVENT_INVOICE_EXPIRED, EVENT_INVOICE_PAID, EVENT_INVOICE_PAYMENT_FAILED, EVENT_LAGGED,
     EVENT_PAYMENT_FAILED, EVENT_PAYMENT_SUCCEEDED, Failure, Lagged, MsatString, ProblemDetails,
 };
-use wallet_node::{FailedBack, Next, Reason, Subscription, WalletEvent};
+use tender_node::{FailedBack, Next, Reason, Subscription, WalletEvent};
+use tokio::sync::watch;
 
 use super::Served;
 use super::invoices;
@@ -165,8 +165,8 @@ mod tests {
     use std::collections::VecDeque;
 
     use futures_util::StreamExt;
-    use wallet_core::amount::Msat;
-    use wallet_node::{PaymentHash, Refusal};
+    use tender_core::amount::Msat;
+    use tender_node::{PaymentHash, Refusal};
 
     use super::*;
 

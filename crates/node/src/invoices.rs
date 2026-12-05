@@ -9,9 +9,9 @@ use ldk_node::lightning_invoice::{
 };
 use ldk_node::lightning_types::payment::PaymentHash;
 use ldk_node::{Node, NodeError};
+use tender_core::error::ErrorKind;
+use tender_core::invoice::{InvoiceState, deadline, state};
 use tokio::task::JoinError;
-use wallet_core::error::ErrorKind;
-use wallet_core::invoice::{InvoiceState, deadline, state};
 
 use crate::Wallet;
 use crate::receive::{Arrival, arrival, claimed, payments};
@@ -433,8 +433,8 @@ mod tests {
     }
 
     const OVERCHARGED: FailedBack = FailedBack::Overcharged {
-        withheld: wallet_core::amount::Msat(2_000_000),
-        quoted: wallet_core::amount::Msat(1_000_000),
+        withheld: tender_core::amount::Msat(2_000_000),
+        quoted: tender_core::amount::Msat(1_000_000),
     };
 
     #[test]

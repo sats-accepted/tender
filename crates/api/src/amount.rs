@@ -4,7 +4,7 @@ use std::fmt;
 
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use wallet_core::amount::Msat;
+use tender_core::amount::Msat;
 
 /// Integer millisatoshis as a decimal string: a JSON number is exact only to 2^53.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

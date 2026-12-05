@@ -1,5 +1,5 @@
 [package]
-name = "wallet-node"
+name = "tender-node"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -17,5 +17,5 @@ ldk-node = { git = "https://github.com/amackillop/ldk-node", rev = "ed9f725aadde
 rusqlite = { version = "0.41", features = ["bundled"] }
 thiserror = "2"
 tokio = { version = "1", default-features = false, features = ["rt", "sync", "time"] }
-wallet-core = { path = "../core" }
-wallet-workspace-hack = { version = "0.0.1", path = "../workspace-hack" }
+tender-core = { path = "../core" }
+tender-workspace-hack = { version = "0.0.1", path = "../workspace-hack" }

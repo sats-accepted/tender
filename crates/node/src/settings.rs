@@ -6,7 +6,7 @@ use std::str::FromStr;
 
 use ldk_node::bitcoin::secp256k1::PublicKey;
 use ldk_node::lightning::ln::msgs::SocketAddress;
-use wallet_core::fee_limit::{MaxLiquidityFee, MaxRoutingFee};
+use tender_core::fee_limit::{MaxLiquidityFee, MaxRoutingFee};
 
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum SettingsError {

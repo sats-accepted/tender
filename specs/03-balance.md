@@ -317,15 +317,15 @@ Each names the resource it changed by path: `/balance`, or the send.
 
 ### The CLI
 
-- `wallet address` prints a new address.
-- `wallet pay <destination> [amount | all] [--fee-rate <sat/vB>
+- `tender address` prints a new address.
+- `tender pay <destination> [amount | all] [--fee-rate <sat/vB>
   [--below-estimate]]` takes a
   BOLT11 invoice or an address. The library parses which one it is. For an
   address the CLI makes the send's `id`, and follows the send until it is
   `confirming` or `failed`, printing the `txid`, the fee, and the rate
   against the estimate.
-- `wallet bump <id> <sat/vB>` bumps a `confirming` send.
-- `wallet balance` prints each pending part with its reason.
+- `tender bump <id> <sat/vB>` bumps a `confirming` send.
+- `tender balance` prints each pending part with its reason.
 
 ## Boundaries
 

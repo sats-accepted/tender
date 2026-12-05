@@ -1,5 +1,5 @@
 //! Spec 01, The API: shared wire types, RFC 3339 timestamps, lowercase-hex hashes and the SSE
-//! stream parser for `walletd`'s HTTP API.
+//! stream parser for `tenderd`'s HTTP API.
 
 mod amount;
 pub mod hex;
@@ -283,7 +283,7 @@ pub struct ProblemDetails {
 
 #[cfg(test)]
 mod tests {
-    use wallet_core::amount::Msat;
+    use tender_core::amount::Msat;
 
     use super::*;
 

@@ -9,11 +9,11 @@ use axum::http::StatusCode;
 use axum::http::header::{CONTENT_TYPE, LOCATION};
 use axum::response::{IntoResponse, Response};
 use serde_json::Value;
-use wallet_api::{PROBLEM_PREFIX, ProblemDetails};
-use wallet_core::amount::Msat;
-use wallet_core::error::ErrorKind;
-use wallet_core::report::chain;
-use wallet_node::{BalanceError, ChannelsError, InvoiceError, PayError, ReceiveError};
+use tender_api::{PROBLEM_PREFIX, ProblemDetails};
+use tender_core::amount::Msat;
+use tender_core::error::ErrorKind;
+use tender_core::report::chain;
+use tender_node::{BalanceError, ChannelsError, InvoiceError, PayError, ReceiveError};
 
 /// Maps the library's failure kind to its HTTP status.
 fn status_for(kind: ErrorKind) -> StatusCode {
@@ -459,8 +459,8 @@ impl From<JsonRejection> for Problem {
 
 #[cfg(test)]
 mod tests {
-    use wallet_core::fee_limit::MaxLiquidityFee;
-    use wallet_node::NodeError;
+    use tender_core::fee_limit::MaxLiquidityFee;
+    use tender_node::NodeError;
 
     use super::*;
 
@@ -567,17 +567,17 @@ mod tests {
 
     #[test]
     fn a_send_already_made_is_a_conflict_pointing_at_it() {
-        let hash = wallet_node::PaymentHash([7; 32]);
+        let hash = tender_node::PaymentHash([7; 32]);
         let path = format!("/payments/{}", "07".repeat(32));
         let found = Problem::from(PayError::Duplicate {
             payment_hash: hash,
-            state: wallet_node::SendState::Pending,
+            state: tender_node::SendState::Pending,
         });
         assert_eq!(found.location.as_deref(), Some(path.as_str()));
         assert_eq!(found.details().status, 409);
         let raced = Problem::from(PayError::DuplicateRaced {
             payment_hash: hash,
-            max_fee: wallet_core::fee_limit::MaxRoutingFee(Msat(1)),
+            max_fee: tender_core::fee_limit::MaxRoutingFee(Msat(1)),
             source: NodeError::DuplicatePayment,
         });
         assert_eq!(raced.location.as_deref(), Some(path.as_str()));
@@ -587,8 +587,8 @@ mod tests {
     #[test]
     fn a_send_the_node_refuses_is_the_requests_error_with_its_causes() {
         let error = PayError::Send {
-            payment_hash: wallet_node::PaymentHash([7; 32]),
-            max_fee: wallet_core::fee_limit::MaxRoutingFee(Msat(1)),
+            payment_hash: tender_node::PaymentHash([7; 32]),
+            max_fee: tender_core::fee_limit::MaxRoutingFee(Msat(1)),
             source: NodeError::PaymentSendingFailed,
         };
         assert_eq!(
@@ -613,8 +613,8 @@ mod tests {
     #[test]
     fn an_invoice_made_but_not_recorded_says_so() {
         let details = Problem::from(ReceiveError::Record {
-            payment_hash: wallet_node::PaymentHash([1; 32]),
-            source: wallet_node::StoreError::Newer {
+            payment_hash: tender_node::PaymentHash([1; 32]),
+            source: tender_node::StoreError::Newer {
                 path: "/wallet/wallet.sqlite".to_string(),
                 found: 2,
                 known: 1,

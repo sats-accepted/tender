@@ -92,7 +92,7 @@ let
         "package"
         "version"
       ]
-    # A member's requirement on another, as in `wallet-core = { version = "…", path = … }`.
+    # A member's requirement on another, as in `tender-core = { version = "…", path = … }`.
     && !(
       n >= 3
       && lib.last path == "version"
@@ -162,7 +162,7 @@ let
         args
         // {
           dummySrc = stubs;
-          pname = "wallet";
+          pname = "tender";
           # Not the workspace's version, which would rebuild every dependency on a bump.
           version = "0";
         }
@@ -205,7 +205,7 @@ let
     craneLib.mkCargoDerivation (
       args
       // {
-        pname = "wallet-merged";
+        pname = "tender-merged";
         src = stubs;
         cargoArtifacts = lib.head parents;
         buildPhaseCargoCommand = lib.concatMapStrings (p: "inheritCargoArtifacts ${p}\n") (
@@ -268,8 +268,8 @@ let
       }
     );
   packages = {
-    wallet = package "crates/cli" "wallet";
-    walletd = package "crates/daemon" "walletd";
+    tender = package "crates/cli" "tender";
+    tenderd = package "crates/daemon" "tenderd";
   };
 in
 {
@@ -289,7 +289,7 @@ in
       deny = craneLib.cargoDeny (
         common
         // {
-          pname = "wallet";
+          pname = "tender";
           src = srcFor [ (root + "/deny.toml") ] [ ];
         }
       );
@@ -298,7 +298,7 @@ in
       hakari = craneLib.mkCargoDerivation (
         common
         // {
-          pname = "wallet-hakari";
+          pname = "tender-hakari";
           src = srcFor [ (root + "/.config/hakari.toml") ] [ ];
           cargoArtifacts = null;
           doInstallCargoArtifacts = false;
@@ -315,7 +315,7 @@ in
         common
         // {
           inherit src;
-          pname = "wallet";
+          pname = "tender";
         }
       );
     };

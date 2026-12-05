@@ -169,13 +169,13 @@ impl Project {
             .create_new(true)
             .open(state)
             .map_err(fail("creating"))?;
-        writeln!(file, "WALLET_REGTEST_PROJECT={name}").map_err(fail("writing"))?;
+        writeln!(file, "TENDER_REGTEST_PROJECT={name}").map_err(fail("writing"))?;
         let slot = Slot::take(Kind::Person)?;
         let started = now();
         let env = env(Kind::Person, started, slot.name())?;
         writeln!(
             file,
-            "WALLET_REGTEST_NETWORK={}\nWALLET_REGTEST_STARTED={started}",
+            "TENDER_REGTEST_NETWORK={}\nTENDER_REGTEST_STARTED={started}",
             slot.name()
         )
         .map_err(fail("writing"))?;
@@ -205,7 +205,7 @@ impl Project {
             .append(true)
             .open(state)
             .map_err(fail)?;
-        writeln!(file, "WALLET_REGTEST_READY=1").map_err(fail)
+        writeln!(file, "TENDER_REGTEST_READY=1").map_err(fail)
     }
 
     /// The person's network `state` names, as it is.
@@ -483,10 +483,10 @@ impl Saved {
         let get = |key: &str| lines.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
         Ok(Self {
             path: path.to_path_buf(),
-            name: get("WALLET_REGTEST_PROJECT"),
-            network: get("WALLET_REGTEST_NETWORK"),
-            started: get("WALLET_REGTEST_STARTED").and_then(|v| v.parse().ok()),
-            ready: get("WALLET_REGTEST_READY").is_some(),
+            name: get("TENDER_REGTEST_PROJECT"),
+            network: get("TENDER_REGTEST_NETWORK"),
+            started: get("TENDER_REGTEST_STARTED").and_then(|v| v.parse().ok()),
+            ready: get("TENDER_REGTEST_READY").is_some(),
         })
     }
 
@@ -498,14 +498,14 @@ impl Saved {
         let name = self
             .name
             .clone()
-            .ok_or_else(|| missing("WALLET_REGTEST_PROJECT"))?;
+            .ok_or_else(|| missing("TENDER_REGTEST_PROJECT"))?;
         let network = self
             .network
             .as_ref()
-            .ok_or_else(|| missing("WALLET_REGTEST_NETWORK"))?;
+            .ok_or_else(|| missing("TENDER_REGTEST_NETWORK"))?;
         let started = self
             .started
-            .ok_or_else(|| missing("WALLET_REGTEST_STARTED"))?;
+            .ok_or_else(|| missing("TENDER_REGTEST_STARTED"))?;
         Ok(Project {
             name,
             env: env(Kind::Person, started, network)?,
@@ -522,16 +522,16 @@ fn env(kind: Kind, started: u64, network: &str) -> Result<Vec<(String, String)>,
     })?;
     Ok(env_lines(&images)
         .chain([
-            ("WALLET_REGTEST".to_string(), kind.label().to_string()),
-            ("WALLET_REGTEST_STARTED".to_string(), started.to_string()),
-            ("WALLET_REGTEST_NETWORK".to_string(), network.to_string()),
+            ("TENDER_REGTEST".to_string(), kind.label().to_string()),
+            ("TENDER_REGTEST_STARTED".to_string(), started.to_string()),
+            ("TENDER_REGTEST_NETWORK".to_string(), network.to_string()),
         ])
         .collect())
 }
 
 fn random_name() -> String {
     format!(
-        "wallet-regtest-{:016x}",
+        "tender-regtest-{:016x}",
         RandomState::new().build_hasher().finish()
     )
 }
@@ -614,13 +614,13 @@ mod tests {
 
     #[test]
     fn images_env_gives_each_image_its_tag() {
-        let images = "BITCOIND_IMAGE=wallet-regtest-bitcoind:abc\nELECTRUM_IMAGE=e:1\n";
+        let images = "BITCOIND_IMAGE=tender-regtest-bitcoind:abc\nELECTRUM_IMAGE=e:1\n";
         let env: Vec<_> = env_lines(images).collect();
         assert_eq!(
             env[0],
             (
                 "BITCOIND_IMAGE".to_string(),
-                "wallet-regtest-bitcoind:abc".to_string()
+                "tender-regtest-bitcoind:abc".to_string()
             )
         );
         assert_eq!(env.len(), 2);

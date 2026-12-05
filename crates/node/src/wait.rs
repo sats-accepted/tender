@@ -11,13 +11,13 @@ use std::time::{Duration, SystemTime, SystemTimeError, UNIX_EPOCH};
 
 use ldk_node::lightning_types::payment::PaymentHash;
 use ldk_node::{Event, Node, NodeError, PaymentReceiveFailureReason};
+use tender_core::amount::{Msat, NotMsat};
+use tender_core::error::ErrorKind;
+use tender_core::invoice::Deadlines;
 use tokio::runtime::Handle;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::{JoinError, JoinHandle};
-use wallet_core::amount::{Msat, NotMsat};
-use wallet_core::error::ErrorKind;
-use wallet_core::invoice::Deadlines;
 
 use crate::Wallet;
 use crate::invoices::{self, Change, Expiry, RecordError};

@@ -2,8 +2,8 @@
 
 use axum::Json;
 use axum::extract::State;
-use wallet_api::{Channel, ChannelState, Channels, Commitments, MsatString, ProblemDetails};
-use wallet_node::{
+use tender_api::{Channel, ChannelState, Channels, Commitments, MsatString, ProblemDetails};
+use tender_node::{
     Channel as NodeChannel, ChannelState as NodeChannelState, Commitments as NodeCommitments,
     Funding,
 };

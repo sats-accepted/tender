@@ -1,5 +1,5 @@
 //! Spec 01, The API: the CLI's client of the daemon, over its Unix socket. Wire types from
-//! `wallet_api` are constructed and converted at this boundary alone.
+//! `tender_api` are constructed and converted at this boundary alone.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -15,9 +15,9 @@ use hyper_util::rt::TokioIo;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use tender_api::sse::{Event, Parser, TooLong};
+use tender_api::{self as wire, MsatString, PROBLEM_STOPPING, ProblemDetails};
 use tokio::net::UnixStream;
-use wallet_api::sse::{Event, Parser, TooLong};
-use wallet_api::{self as wire, MsatString, PROBLEM_STOPPING, ProblemDetails};
 
 use crate::domain::{
     Balance, Channel, EventError, InvalidResponse, Invoice, InvoiceRequest, Node, Payment,
@@ -77,7 +77,7 @@ pub enum ClientError {
         #[source]
         source: hyper::http::Error,
     },
-    #[error("connecting to the daemon at {socket}; is walletd running?")]
+    #[error("connecting to the daemon at {socket}; is tenderd running?")]
     Connect {
         socket: String,
         #[source]
@@ -185,7 +185,7 @@ impl Client {
         let request = Request::builder()
             .method(method.clone())
             .uri(path)
-            .header(HOST, "walletd")
+            .header(HOST, "tenderd")
             .header(ACCEPT, accept);
         let request = match body {
             None => request.body(Full::new(Bytes::new())),
@@ -427,7 +427,7 @@ mod tests {
 
     fn connect(kind: io::ErrorKind) -> ClientError {
         ClientError::Connect {
-            socket: "/run/walletd.sock".to_string(),
+            socket: "/run/tenderd.sock".to_string(),
             source: kind.into(),
         }
     }

@@ -4,23 +4,23 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use clap::{Args, FromArgMatches, Subcommand};
-use wallet_core::amount::Msat;
-use wallet_core::fee_limit::{MaxLiquidityFee, MaxRoutingFee};
-use wallet_node::{DataDir, ElectrumUrl, Lsp, PublicKey, Settings, SocketAddress};
+use tender_core::amount::Msat;
+use tender_core::fee_limit::{MaxLiquidityFee, MaxRoutingFee};
+use tender_node::{DataDir, ElectrumUrl, Lsp, PublicKey, Settings, SocketAddress};
 
 use crate::socket::{SocketPath, SocketPathError};
 
 /// The socket's path under `XDG_RUNTIME_DIR` when no `--socket` names one.
-const DEFAULT_SOCKET: &str = "wallet/walletd.sock";
+const DEFAULT_SOCKET: &str = "tender/tenderd.sock";
 
 /// What the daemon's binary is asked to do: run the wallet, or one of its commands.
 #[derive(Debug)]
-pub enum Walletd {
+pub enum Tenderd {
     Command(Command),
     Run(Config),
 }
 
-impl Walletd {
+impl Tenderd {
     /// Parses `args`, the binary's name first. A command named first is parsed on its own, so
     /// the daemon's flags and their environment variables are neither needed nor read for it.
     fn try_parse_from<T: Into<OsString>>(
@@ -32,7 +32,7 @@ impl Walletd {
             .and_then(|first| first.to_str())
             .is_some_and(Command::has_subcommand);
         if named {
-            let mut commands = Command::augment_subcommands(clap::Command::new("walletd"));
+            let mut commands = Command::augment_subcommands(clap::Command::new("tenderd"));
             return commands
                 .try_get_matches_from_mut(args)
                 .and_then(|matches| Command::from_arg_matches(&matches))
@@ -41,7 +41,7 @@ impl Walletd {
         }
         // The about comes last: augmenting takes the enum's doc comment as one.
         let mut cli = Command::augment_subcommands(Config::augment_args(
-            clap::Command::new("walletd")
+            clap::Command::new("tenderd")
                 .args_conflicts_with_subcommands(true)
                 .subcommand_negates_reqs(true),
         ))
@@ -75,34 +75,34 @@ pub enum Command {
 #[derive(Args, Debug, Eq, PartialEq)]
 pub struct DataDirArgs {
     /// Directory holding the mnemonic and the node's state
-    #[arg(long, env = "WALLET_DATA_DIR")]
+    #[arg(long, env = "TENDER_DATA_DIR")]
     pub data_dir: DataDir,
 }
 
 #[derive(Args, Debug)]
 pub struct Config {
     /// Directory holding the mnemonic and the node's state
-    #[arg(long, env = "WALLET_DATA_DIR")]
+    #[arg(long, env = "TENDER_DATA_DIR")]
     data_dir: DataDir,
     /// Electrum server the node syncs from, as `tcp://host:port`
-    #[arg(long, env = "WALLET_ELECTRUM_URL")]
+    #[arg(long, env = "TENDER_ELECTRUM_URL")]
     electrum_url: ElectrumUrl,
     /// The LSP's Lightning address, host:port
-    #[arg(long, env = "WALLET_LSP_ADDRESS")]
+    #[arg(long, env = "TENDER_LSP_ADDRESS")]
     lsp_address: SocketAddress,
     /// The LSP's node ID
-    #[arg(long, env = "WALLET_LSP_NODE_ID")]
+    #[arg(long, env = "TENDER_LSP_NODE_ID")]
     lsp_node_id: PublicKey,
     /// The most the LSP may charge for inbound liquidity on one receive, in millisatoshis
     /// [default: 2000000]
-    #[arg(long, env = "WALLET_MAX_LIQUIDITY_FEE_MSAT")]
+    #[arg(long, env = "TENDER_MAX_LIQUIDITY_FEE_MSAT")]
     max_liquidity_fee_msat: Option<u64>,
     /// The most a send pays in routing fees, in millisatoshis, for a request that names no
     /// limit [default: 1% of the amount plus 50 sat]
-    #[arg(long, env = "WALLET_MAX_ROUTING_FEE_MSAT")]
+    #[arg(long, env = "TENDER_MAX_ROUTING_FEE_MSAT")]
     max_routing_fee_msat: Option<u64>,
-    /// Unix socket the API is served on [default: `$XDG_RUNTIME_DIR/wallet/walletd.sock`]
-    #[arg(long, env = "WALLET_SOCKET")]
+    /// Unix socket the API is served on [default: `$XDG_RUNTIME_DIR/tender/tenderd.sock`]
+    #[arg(long, env = "TENDER_SOCKET")]
     socket: Option<SocketPath>,
 }
 
@@ -162,21 +162,21 @@ mod tests {
 
     const NODE_ID: &str = "02eec7245d6b7d2ccb30380bfbe2a3648cd7a942653f5aa340edcea1f283686619";
 
-    fn walletd(args: &[&str]) -> Result<Walletd, clap::Error> {
-        Walletd::try_parse_from(std::iter::once("walletd").chain(args.iter().copied()))
+    fn tenderd(args: &[&str]) -> Result<Tenderd, clap::Error> {
+        Tenderd::try_parse_from(std::iter::once("tenderd").chain(args.iter().copied()))
     }
 
     fn parsed(args: &[&str]) -> Result<Config, clap::Error> {
-        walletd(args).map(|walletd| match walletd {
-            Walletd::Command(command) => panic!("parsed as {command:?}"),
-            Walletd::Run(config) => config,
+        tenderd(args).map(|tenderd| match tenderd {
+            Tenderd::Command(command) => panic!("parsed as {command:?}"),
+            Tenderd::Run(config) => config,
         })
     }
 
     fn command(args: &[&str]) -> Command {
-        match walletd(args).unwrap() {
-            Walletd::Command(command) => command,
-            Walletd::Run(config) => panic!("parsed as running {config:?}"),
+        match tenderd(args).unwrap() {
+            Tenderd::Command(command) => command,
+            Tenderd::Run(config) => panic!("parsed as running {config:?}"),
         }
     }
 
@@ -202,7 +202,7 @@ mod tests {
     #[test]
     fn flags_name_the_data_dir_the_chain_source_the_lsp_and_the_fee_limits() {
         let daemon = with(&[
-            "--socket=/run/walletd.sock",
+            "--socket=/run/tenderd.sock",
             "--max-liquidity-fee-msat=1000000",
             "--max-routing-fee-msat=5000",
         ])
@@ -225,7 +225,7 @@ mod tests {
 
     #[test]
     fn no_fee_limit_flag_leaves_the_librarys_defaults() {
-        let daemon = with(&["--socket=/run/walletd.sock"]).daemon(None).unwrap();
+        let daemon = with(&["--socket=/run/tenderd.sock"]).daemon(None).unwrap();
         assert_eq!(
             daemon.settings.max_liquidity_fee,
             MaxLiquidityFee::default()
@@ -238,7 +238,7 @@ mod tests {
         let daemon = with(&[]).daemon(Some("/run/user/1000".into())).unwrap();
         assert_eq!(
             daemon.socket,
-            "/run/user/1000/wallet/walletd.sock".parse().unwrap()
+            "/run/user/1000/tender/tenderd.sock".parse().unwrap()
         );
     }
 
@@ -296,20 +296,20 @@ mod tests {
 
     #[test]
     fn a_daemon_flag_before_a_command_is_refused_rather_than_ignored() {
-        let refused = walletd(&["--data-dir=/elsewhere", "init", "--data-dir=/wallet"]);
+        let refused = tenderd(&["--data-dir=/elsewhere", "init", "--data-dir=/wallet"]);
         assert_eq!(refused.err().unwrap().kind(), ErrorKind::ArgumentConflict);
     }
 
     #[test]
     fn the_help_describes_the_daemon() {
-        let help = walletd(&["--help"]).err().unwrap().to_string();
+        let help = tenderd(&["--help"]).err().unwrap().to_string();
         assert!(help.starts_with("The wallet's daemon"), "{help}");
     }
 
     #[test]
     fn init_without_a_data_dir_is_refused() {
         assert_eq!(
-            walletd(&["init"]).err().unwrap().kind(),
+            tenderd(&["init"]).err().unwrap().kind(),
             ErrorKind::MissingRequiredArgument
         );
     }

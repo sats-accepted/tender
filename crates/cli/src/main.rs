@@ -18,25 +18,25 @@ use domain::{
     Channel, ChannelState, Commitments, Failure, Funding, Invoice, InvoiceRequest, InvoiceState,
     Payment, PaymentRequest, PaymentState, StreamEvent,
 };
+use tender_api::time::rfc3339;
+use tender_core::amount::Msat;
+use tender_core::balance::{DEFAULT_MAX_AGE_SECS, Freshness, MaxAge, freshness};
+use tender_core::fee_limit::MaxRoutingFee;
+use tender_core::invoice::Paid;
+use tender_core::report::causes;
 use tokio::signal::unix::{Signal, SignalKind, signal};
-use wallet_api::time::rfc3339;
-use wallet_core::amount::Msat;
-use wallet_core::balance::{DEFAULT_MAX_AGE_SECS, Freshness, MaxAge, freshness};
-use wallet_core::fee_limit::MaxRoutingFee;
-use wallet_core::invoice::Paid;
-use wallet_core::report::causes;
 
 /// How often a follower tries a daemon that stopped.
 const RETRY: Duration = Duration::from_secs(1);
 
 /// The socket's path under `XDG_RUNTIME_DIR` when no `--socket` names one, as the daemon's.
-const DEFAULT_SOCKET: &str = "wallet/walletd.sock";
+const DEFAULT_SOCKET: &str = "tender/tenderd.sock";
 
 #[derive(Parser)]
-#[command(about = "A self-custodial Lightning wallet, a client of one LSP")]
+#[command(about = "Tender: self-custodial Lightning, a client of one LSP, through tenderd")]
 struct Cli {
-    /// The daemon's API socket [default: `$XDG_RUNTIME_DIR/wallet/walletd.sock`]
-    #[arg(long, env = "WALLET_SOCKET")]
+    /// The daemon's API socket [default: `$XDG_RUNTIME_DIR/tender/tenderd.sock`]
+    #[arg(long, env = "TENDER_SOCKET")]
     socket: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
@@ -49,7 +49,7 @@ enum Command {
         /// The most age, in seconds, of the chain view behind the balance before it is warned of
         #[arg(
             long,
-            env = "WALLET_MAX_BALANCE_AGE_SECS",
+            env = "TENDER_MAX_BALANCE_AGE_SECS",
             default_value_t = DEFAULT_MAX_AGE_SECS
         )]
         max_age_secs: u64,
@@ -66,7 +66,7 @@ enum Command {
         amount_msat: Option<u64>,
         /// The most to pay in routing fees, in millisatoshis [default: the daemon's, else 1% of
         /// the amount plus 50 sat]
-        #[arg(long, env = "WALLET_MAX_ROUTING_FEE_MSAT")]
+        #[arg(long, env = "TENDER_MAX_ROUTING_FEE_MSAT")]
         max_routing_fee_msat: Option<u64>,
     },
     /// Print an invoice for an amount, then follow it until it is paid or expires
@@ -157,7 +157,7 @@ where
             Err(error) if error.unavailable() => {
                 if !told {
                     eprintln!(
-                        "walletd is away ({}); waiting for it to serve again",
+                        "tenderd is away ({}); waiting for it to serve again",
                         causes(&error)
                     );
                     told = true;
@@ -166,7 +166,7 @@ where
             }
             answered => {
                 if told {
-                    eprintln!("walletd serves again");
+                    eprintln!("tenderd serves again");
                 }
                 return answered;
             }
@@ -442,7 +442,7 @@ fn described(channel: &Channel) -> String {
     )
 }
 
-/// What `wallet channels` prints: a line per channel, or one saying there are none.
+/// What `tender channels` prints: a line per channel, or one saying there are none.
 fn listed(channels: &[Channel]) -> Vec<String> {
     if channels.is_empty() {
         vec!["no channels".to_string()]

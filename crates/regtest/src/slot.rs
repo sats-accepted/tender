@@ -1,5 +1,5 @@
 //! At most [`CAP`] projects at once, across every session on the machine: each holds a
-//! network `wallet-regtest-slot-K`, which Docker creates for one caller only.
+//! network `tender-regtest-slot-K`, which Docker creates for one caller only.
 
 use std::io::{self, Write};
 use std::process::Command;
@@ -25,7 +25,7 @@ impl Slot {
         loop {
             let mut refused = String::new();
             for index in 0..CAP {
-                let name = format!("wallet-regtest-slot-{index}");
+                let name = format!("tender-regtest-slot-{index}");
                 match create(&name, kind) {
                     Ok(()) => return Ok(Self(name)),
                     Err(Error::Failed { stderr, .. }) if unavailable(&stderr) => refused = stderr,
@@ -85,9 +85,9 @@ fn create(name: &str, kind: Kind) -> Result<(), Error> {
         "network".to_string(),
         "create".to_string(),
         "--label".to_string(),
-        format!("wallet.regtest={}", kind.label()),
+        format!("tender.regtest={}", kind.label()),
         "--label".to_string(),
-        format!("wallet.regtest.started={}", now()),
+        format!("tender.regtest.started={}", now()),
         name.to_string(),
     ];
     crate::run(
@@ -109,7 +109,7 @@ mod tests {
     #[test]
     fn a_held_slot_or_spent_pools_mean_wait() {
         let held =
-            "Error response from daemon: network with name wallet-regtest-slot-0 already exists";
+            "Error response from daemon: network with name tender-regtest-slot-0 already exists";
         let spent =
             "Error response from daemon: all predefined address pools have been fully subnetted";
         assert!(unavailable(held));

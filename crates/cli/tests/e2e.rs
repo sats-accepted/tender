@@ -14,7 +14,7 @@ use std::time::Duration;
 use std::{fs, thread};
 
 use rustix::process::{Pid, Signal, kill_process};
-use wallet_regtest::{Project, until};
+use tender_regtest::{Project, until};
 
 const WAIT: Duration = Duration::from_secs(60);
 
@@ -43,7 +43,7 @@ impl Drop for Dirs {
 }
 
 impl Wallet {
-    /// Creates a wallet with `walletd init`, then starts `walletd` on `project`.
+    /// Creates a wallet with `tenderd init`, then starts `tenderd` on `project`.
     fn new(project: &Project, lsp_id: &str) -> Result<Self, Box<dyn Error>> {
         let dirs = Dirs {
             data_dir: [env!("CARGO_TARGET_TMPDIR"), project.name()]
@@ -53,21 +53,21 @@ impl Wallet {
             // not.
             socket: std::env::temp_dir()
                 .join(project.name())
-                .join("walletd.sock"),
+                .join("tenderd.sock"),
         };
         // Beside the data dir, which the test removes, so the log outlives the run.
         let log = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("{}.walletd.log", project.name()));
+            .join(format!("{}.tenderd.log", project.name()));
         // Its stdout is not a terminal, so it prints no word.
-        let init = Command::new(walletd())
+        let init = Command::new(tenderd())
             .arg("init")
-            .env("WALLET_DATA_DIR", &dirs.data_dir)
+            .env("TENDER_DATA_DIR", &dirs.data_dir)
             .stdout(Stdio::null())
             .stderr(fs::File::create(&log)?)
             .status()?;
         if !init.success() {
             let stderr = String::from_utf8_lossy(&fs::read(&log)?).into_owned();
-            return Err(format!("walletd init exited {init}: {stderr}").into());
+            return Err(format!("tenderd init exited {init}: {stderr}").into());
         }
         let daemon = start(project, lsp_id, &dirs, &log)?;
         Ok(Self {
@@ -82,22 +82,22 @@ impl Wallet {
     /// same wallet.
     fn restart(&mut self, project: &Project) -> Result<(), Box<dyn Error>> {
         kill_process(Pid::from_child(&self.daemon.0), Signal::TERM)?;
-        let stopped = exited(&mut self.daemon, "walletd", "walletd to stop")?;
+        let stopped = exited(&mut self.daemon, "tenderd", "tenderd to stop")?;
         if !stopped.success() {
             let stderr = String::from_utf8_lossy(&fs::read(&self.log)?).into_owned();
-            return Err(format!("walletd stopped with {stopped}: {stderr}").into());
+            return Err(format!("tenderd stopped with {stopped}: {stderr}").into());
         }
         self.daemon = start(project, &self.lsp_id, &self.dirs, &self.log)?;
         Ok(())
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_wallet"));
-        command.env("WALLET_SOCKET", &self.dirs.socket).args(args);
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tender"));
+        command.env("TENDER_SOCKET", &self.dirs.socket).args(args);
         command
     }
 
-    /// Starts `wallet receive amount_msat` with its output piped.
+    /// Starts `tender receive amount_msat` with its output piped.
     fn spawn_receive(&self, amount_msat: &str) -> Result<Running, std::io::Error> {
         self.command(&["receive", amount_msat])
             .stdout(Stdio::piped())
@@ -123,11 +123,11 @@ impl Wallet {
 }
 
 /// `just e2e` builds it beside the CLI.
-fn walletd() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_wallet")).with_file_name("walletd")
+fn tenderd() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_tender")).with_file_name("tenderd")
 }
 
-/// Starts `walletd` on `project` and the wallet in `dirs`, logging to `log`, and waits until
+/// Starts `tenderd` on `project` and the wallet in `dirs`, logging to `log`, and waits until
 /// it serves its socket.
 fn start(
     project: &Project,
@@ -136,26 +136,26 @@ fn start(
     log: &Path,
 ) -> Result<Running, Box<dyn Error>> {
     let mut daemon = Running(
-        Command::new(walletd())
-            .env("WALLET_DATA_DIR", &dirs.data_dir)
+        Command::new(tenderd())
+            .env("TENDER_DATA_DIR", &dirs.data_dir)
             .env(
-                "WALLET_ELECTRUM_URL",
+                "TENDER_ELECTRUM_URL",
                 format!("tcp://{}", project.port("electrum", 50001)?),
             )
-            .env("WALLET_LSP_ADDRESS", project.port("lsp", 9735)?.to_string())
-            .env("WALLET_LSP_NODE_ID", lsp_id)
-            .env("WALLET_SOCKET", &dirs.socket)
+            .env("TENDER_LSP_ADDRESS", project.port("lsp", 9735)?.to_string())
+            .env("TENDER_LSP_NODE_ID", lsp_id)
+            .env("TENDER_SOCKET", &dirs.socket)
             .stderr(fs::OpenOptions::new().append(true).open(log)?)
             .spawn()?,
     );
     let mut died = None;
-    until("walletd to serve its socket", WAIT, || {
-        died = status(&mut daemon, "walletd")?;
+    until("tenderd to serve its socket", WAIT, || {
+        died = status(&mut daemon, "tenderd")?;
         Ok(died.is_some() || dirs.socket.exists())
     })?;
     if let Some(status) = died {
         let stderr = String::from_utf8_lossy(&fs::read(log)?).into_owned();
-        return Err(format!("walletd exited {status}: {stderr}").into());
+        return Err(format!("tenderd exited {status}: {stderr}").into());
     }
     Ok(daemon)
 }
@@ -170,11 +170,11 @@ fn exited(running: &mut Running, command: &str, what: &str) -> Result<ExitStatus
 fn status(
     running: &mut Running,
     command: &str,
-) -> Result<Option<ExitStatus>, wallet_regtest::Error> {
+) -> Result<Option<ExitStatus>, tender_regtest::Error> {
     running
         .0
         .try_wait()
-        .map_err(|source| wallet_regtest::Error::Spawn {
+        .map_err(|source| tender_regtest::Error::Spawn {
             command: command.to_string(),
             source,
         })
@@ -209,7 +209,7 @@ fn lines(stdout: ChildStdout) -> Receiver<String> {
     receiver
 }
 
-/// A `wallet receive` that printed its invoice and waits for the payment.
+/// A `tender receive` that printed its invoice and waits for the payment.
 struct Receiving {
     invoice: String,
     printed: Receiver<String>,
@@ -217,7 +217,7 @@ struct Receiving {
 }
 
 impl Receiving {
-    /// Runs `wallet receive amount_msat` until it prints its invoice.
+    /// Runs `tender receive amount_msat` until it prints its invoice.
     fn new(wallet: &Wallet, amount_msat: &str) -> Result<Self, Box<dyn Error>> {
         let mut receive = wallet.spawn_receive(amount_msat)?;
         let printed = lines(receive.0.stdout.take().ok_or("no stdout")?);
@@ -253,7 +253,7 @@ impl Receiving {
     }
 }
 
-/// Runs `wallet receive amount_msat`, has the payer pay the invoice it prints, and returns
+/// Runs `tender receive amount_msat`, has the payer pay the invoice it prints, and returns
 /// what it printed once the payment arrived.
 fn receive(
     wallet: &Wallet,
@@ -330,13 +330,13 @@ fn lsp_at_tip(project: &Project) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Runs `wallet receive amount_msat`, which must be refused before it prints an invoice, and
+/// Runs `tender receive amount_msat`, which must be refused before it prints an invoice, and
 /// returns what it wrote to stderr.
 fn refused(wallet: &Wallet, amount_msat: &str) -> Result<String, Box<dyn Error>> {
     let mut receive = wallet.spawn_receive(amount_msat)?;
     let status = exited(
         &mut receive,
-        "wallet receive",
+        "tender receive",
         &format!("the refusal of receive {amount_msat}"),
     )?;
     let (mut stdout, mut stderr) = (String::new(), String::new());
@@ -398,7 +398,7 @@ fn unconfirmed(project: &Project, txid: &str) -> Result<bool, Box<dyn Error>> {
         match project.bitcoin_cli(&["getrawtransaction", txid, "true"]) {
             Ok(output) => known = Some(output),
             // RPC_INVALID_ADDRESS_OR_KEY: bitcoind has not seen it yet.
-            Err(wallet_regtest::Error::Failed { stderr, .. })
+            Err(tender_regtest::Error::Failed { stderr, .. })
                 if stderr.contains("error code: -5") => {}
             Err(error) => return Err(error),
         }
@@ -409,7 +409,7 @@ fn unconfirmed(project: &Project, txid: &str) -> Result<bool, Box<dyn Error>> {
     Ok(transaction.get("blockhash").is_none())
 }
 
-/// The one channel the wallet lists, as `wallet channels` prints it.
+/// The one channel the wallet lists, as `tender channels` prints it.
 fn the_wallets_channel(wallet: &Wallet) -> Result<String, Box<dyn Error>> {
     let listed = wallet.run(&["channels"])?;
     match listed.lines().collect::<Vec<_>>().as_slice() {

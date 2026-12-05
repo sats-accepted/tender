@@ -329,7 +329,7 @@ fee-rate limits and of the splice-in fee share, and the API socket's path.
 It comes from flags, each
 of which an environment variable can set instead, and from no file: a
 service manager sets either, and each value parses into the library's own
-type. The socket's path defaults to `wallet/walletd.sock` under
+type. The socket's path defaults to `tender/tenderd.sock` under
 `XDG_RUNTIME_DIR`, a directory that is the user's alone; with neither a path
 nor that variable the daemon refuses to start (Evidence). The CLI needs only
 the socket's path.

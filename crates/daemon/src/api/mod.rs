@@ -15,14 +15,14 @@ use axum::extract::State;
 use axum::http::header::CONTENT_TYPE;
 use axum::routing::get;
 use axum::{Json, Router};
+use tender_api::time::rfc3339;
+use tender_api::{Balance, MsatString, Node, ProblemDetails};
+use tender_node::{BalanceReport, Wallet};
 use tokio::sync::{mpsc, watch};
 use utoipa::OpenApi;
 use utoipa::openapi::OpenApi as Document;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
-use wallet_api::time::rfc3339;
-use wallet_api::{Balance, MsatString, Node, ProblemDetails};
-use wallet_node::{BalanceReport, Wallet};
 
 use self::problem::{HttpProblem, Problem};
 
@@ -54,7 +54,7 @@ impl Served {
 
 #[derive(OpenApi)]
 #[openapi(info(
-    title = "walletd",
+    title = "tenderd",
     description = "The wallet daemon's API, on its Unix socket"
 ))]
 struct Api;

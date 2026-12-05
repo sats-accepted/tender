@@ -5,15 +5,15 @@ use axum::extract::{Path, State};
 use axum::http::HeaderName;
 use axum::http::StatusCode;
 use axum::http::header::LOCATION;
-use wallet_api::hex::bytes32;
-use wallet_api::time::rfc3339;
-use wallet_api::{
+use tender_api::hex::bytes32;
+use tender_api::time::rfc3339;
+use tender_api::{
     Invoice as InvoiceResource, InvoiceState as WireInvoiceState, MsatString, NewInvoice,
     ProblemDetails,
 };
-use wallet_core::amount::Msat;
-use wallet_core::invoice::{DEFAULT_EXPIRY_SECS, InvoiceState};
-use wallet_node::{Invoice, PaymentHash};
+use tender_core::amount::Msat;
+use tender_core::invoice::{DEFAULT_EXPIRY_SECS, InvoiceState};
+use tender_node::{Invoice, PaymentHash};
 
 use super::Served;
 use super::body::Body;
@@ -137,7 +137,7 @@ mod tests {
         );
     }
 
-    fn bolt11() -> wallet_node::Bolt11Invoice {
+    fn bolt11() -> tender_node::Bolt11Invoice {
         use ldk_node::bitcoin::secp256k1::{Secp256k1, SecretKey};
         use ldk_node::lightning_invoice::{Currency, InvoiceBuilder};
         use ldk_node::lightning_types::payment::PaymentSecret;
@@ -164,7 +164,7 @@ mod tests {
         assert!(open.get("received_msat").is_none() && open.get("withheld_msat").is_none());
         let expired = read(InvoiceState::Expired);
         assert!(expired.get("received_msat").is_none());
-        let paid = read(InvoiceState::Paid(wallet_node::Paid {
+        let paid = read(InvoiceState::Paid(tender_node::Paid {
             received: Msat(49_000_000),
             withheld: Msat(1_000_000),
         }));
@@ -181,7 +181,7 @@ mod tests {
 
     #[test]
     fn an_open_invoice_says_why_its_latest_payment_was_failed_back() {
-        let overcharged = wallet_node::FailedBack::Overcharged {
+        let overcharged = tender_node::FailedBack::Overcharged {
             withheld: Msat(2_000_000),
             quoted: Msat(1_000_000),
         };

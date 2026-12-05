@@ -84,14 +84,14 @@ channel open, for what that API gives from the seed alone.
   checksum that does not match. It never names a word.
 - A start refuses, naming the file:
   - a data dir holding LDK Node's raw `seed` file, which has no mnemonic;
-  - a data dir with no `mnemonic`, naming `walletd init` and
-    `walletd restore`. A start never makes one.
+  - a data dir with no `mnemonic`, naming `tenderd init` and
+    `tenderd restore`. A start never makes one.
 - Nothing but init and restore writes `mnemonic`, and neither replaces one.
 
 ### Creating a wallet: init and restore
 
-- `walletd init` generates a 12-word mnemonic from the operating system's
-  randomness; `walletd restore` reads a phrase from standard input: one
+- `tenderd init` generates a 12-word mnemonic from the operating system's
+  randomness; `tenderd restore` reads a phrase from standard input: one
   line with echo off when standard input is a terminal, discarding what
   is pending there as echo goes off and comes back on, and up to 1 KiB
   otherwise. Each takes the data dir as the daemon does and does not start
@@ -113,7 +113,7 @@ channel open, for what that API gives from the seed alone.
 
 ### Show-seed
 
-- `walletd show-seed` takes the data dir as the daemon does and prints the
+- `tenderd show-seed` takes the data dir as the daemon does and prints the
   mnemonic's words, numbered, to standard output. It refuses before it reads
   the file unless standard output is a terminal, and refuses a file open to
   other users as a start does.
@@ -214,7 +214,7 @@ library; its spec says how.
 | The mnemonic is lost, the data dir kept | Nothing until the data dir goes too; show-seed prints the phrase again | The wallet's |
 | `mnemonic` is not a valid phrase | The start refuses, naming the file and what is wrong with it | Unaffected; the node does not start |
 | The data dir holds LDK Node's raw `seed` | The start refuses, naming the file; the data dir must be moved aside | Unaffected; nothing moved |
-| A start with no `mnemonic` | Refused, naming the file and `walletd init` and `walletd restore` | Unaffected; the node does not start |
+| A start with no `mnemonic` | Refused, naming the file and `tenderd init` and `tenderd restore` | Unaffected; the node does not start |
 | The data dir holds the node's store and no `mnemonic` | The start refuses as above; init and restore refuse the data dir as not empty | The wallet's, in the store, but out of reach: only a `mnemonic` file put back beside the store recovers all of it. A restore into a fresh data dir recovers only what a lost data dir does (Open Questions) |
 | A crash while init or restore writes the mnemonic | `mnemonic.tmp` is left and `mnemonic` is missing; the start refuses, and init or restore runs again over the temporary file | Nothing yet: the node had not been built |
 | Init or restore into a data dir that holds anything else | Refused, naming the data dir | Unaffected; nothing written |

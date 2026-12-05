@@ -1,17 +1,17 @@
-//! Spec 01, The API: the CLI's valid-only domain types, converted from `wallet_api` wire structs
+//! Spec 01, The API: the CLI's valid-only domain types, converted from `tender_api` wire structs
 //! at the HTTP/SSE boundary so invalid combinations never reach logic or rendering.
 
 use std::fmt;
 use std::time::Duration;
 
-use wallet_api::time::{NotRfc3339, parse_rfc3339};
-use wallet_api::{
+use tender_api::time::{NotRfc3339, parse_rfc3339};
+use tender_api::{
     self as wire, EVENT_INVOICE_EXPIRED, EVENT_INVOICE_PAID, EVENT_INVOICE_PAYMENT_FAILED,
     EVENT_LAGGED, EVENT_PAYMENT_FAILED, EVENT_PAYMENT_SUCCEEDED,
 };
-use wallet_core::amount::Msat;
-use wallet_core::fee_limit::MaxRoutingFee;
-use wallet_core::invoice::Paid;
+use tender_core::amount::Msat;
+use tender_core::fee_limit::MaxRoutingFee;
+use tender_core::invoice::Paid;
 
 /// A response or event that parsed as JSON but broke the API's invariants.
 #[derive(Debug, Eq, PartialEq, thiserror::Error)]

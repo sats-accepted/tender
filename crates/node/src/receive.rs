@@ -11,13 +11,13 @@ use ldk_node::lightning_invoice::{
 use ldk_node::lightning_types::payment::PaymentHash;
 use ldk_node::payment::{PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus};
 use ldk_node::{Node, NodeError};
+use tender_core::amount::Msat;
+use tender_core::error::ErrorKind;
+use tender_core::fee_limit::MaxLiquidityFee;
+use tender_core::invoice::{Paid, deadline};
 use tokio::task::JoinError;
-use wallet_core::amount::Msat;
-use wallet_core::error::ErrorKind;
-use wallet_core::fee_limit::MaxLiquidityFee;
-use wallet_core::invoice::{Paid, deadline};
 
-use wallet_core::receive::{self, Inbound, Route, RouteError, route};
+use tender_core::receive::{self, Inbound, Route, RouteError, route};
 
 use crate::invoices;
 use crate::store::StoreError;

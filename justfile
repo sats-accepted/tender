@@ -148,8 +148,8 @@ images:
 
 # The e2e scenarios, each on a regtest network of its own in Docker; a filter picks some
 e2e filter="": images
-    cargo build -q -p wallet-daemon
-    cargo test -p wallet-cli --test e2e -- --ignored {{quote(filter)}}
+    cargo build -q -p tender-daemon
+    cargo test -p tender-cli --test e2e -- --ignored {{quote(filter)}}
 
 # Remove test networks over 30 minutes old (all of them with `all`) and slots nothing holds
 e2e-clean which="":
@@ -161,58 +161,58 @@ e2e-clean which="":
     stale() { [ "{{which}}" = all ] || older "$1" 1800; }
     # Another session's run may be in progress; the age guard leaves it be. Another session
     # may also remove what was listed before it is reached, which is skipped.
-    docker ps -a --filter label=wallet.regtest=test \
-        --format '{{{{.Label "com.docker.compose.project"}} {{{{.Label "wallet.regtest.started"}}' |
+    docker ps -a --filter label=tender.regtest=test \
+        --format '{{{{.Label "com.docker.compose.project"}} {{{{.Label "tender.regtest.started"}}' |
         sort -u | while read -r project started; do
             if stale "$started"; then docker compose -p "$project" down -v --remove-orphans -t 0 || true; fi
         done
-    docker volume ls -q --filter label=wallet.regtest=test | while read -r volume; do
-        started=$(docker volume inspect -f '{{{{index .Labels "wallet.regtest.started"}}' "$volume") || continue
+    docker volume ls -q --filter label=tender.regtest=test | while read -r volume; do
+        started=$(docker volume inspect -f '{{{{index .Labels "tender.regtest.started"}}' "$volume") || continue
         if stale "$started"; then docker volume rm "$volume" > /dev/null || true; fi
     done
     # Held while any container, running or not, is on it; a minute's grace, as a test
     # takes its slot before it starts a container.
-    docker network ls -q --filter name=wallet-regtest-slot- --filter label=wallet.regtest=test | while read -r network; do
-        started=$(docker network inspect -f '{{{{index .Labels "wallet.regtest.started"}}' "$network") || continue
+    docker network ls -q --filter name=tender-regtest-slot- --filter label=tender.regtest=test | while read -r network; do
+        started=$(docker network inspect -f '{{{{index .Labels "tender.regtest.started"}}' "$network") || continue
         held=$(docker ps -aq --filter "network=$network" | wc -l)
         if [ "$held" = 0 ] && older "$started" 60; then docker network rm "$network" > /dev/null || true; fi
     done
 
-# Start this checkout's own regtest network in Docker, LSP and payer connected, until net-down; `just walletd init` once then creates its wallet
+# Start this checkout's own regtest network in Docker, LSP and payer connected, until net-down; `just tenderd init` once then creates its wallet
 net-up: images
-    cargo run -q -p wallet-regtest -- up
+    cargo run -q -p tender-regtest -- up
 
 # Take this checkout's network down for good, with the wallet's state on it
 net-down:
-    cargo run -q -p wallet-regtest -- down
+    cargo run -q -p tender-regtest -- down
 
 # Mine blocks on this checkout's network
 net-mine blocks="1":
-    cargo run -q -p wallet-regtest -- mine {{quote(blocks)}}
+    cargo run -q -p tender-regtest -- mine {{quote(blocks)}}
 
 # Send a node (lsp or payer) on-chain sats and confirm them
 net-fund node sats:
-    cargo run -q -p wallet-regtest -- fund {{quote(node)}} {{quote(sats)}}
+    cargo run -q -p tender-regtest -- fund {{quote(node)}} {{quote(sats)}}
 
 # Run ldk-server-cli against a node (lsp or payer) on this checkout's network
 [positional-arguments]
 net-cli node *args:
-    cargo run -q -p wallet-regtest -- cli "$@"
+    cargo run -q -p tender-regtest -- cli "$@"
 
 # Run bitcoin-cli against this checkout's network
 [positional-arguments]
 net-bitcoin-cli *args:
-    cargo run -q -p wallet-regtest -- bitcoin-cli "$@"
+    cargo run -q -p tender-regtest -- bitcoin-cli "$@"
 
-# Run the wallet CLI against this checkout's network
+# Run the CLI against this checkout's network
 [positional-arguments]
-wallet *args:
-    @just on-net wallet-cli wallet "$@"
+tender *args:
+    @just on-net tender-cli tender "$@"
 
 # Run the wallet's daemon against this checkout's network, until Ctrl-C
 [positional-arguments]
-walletd *args:
-    @just on-net wallet-daemon walletd "$@"
+tenderd *args:
+    @just on-net tender-daemon tenderd "$@"
 
 # Build a package's binary and run it with this checkout's network in its environment
 [private]
@@ -221,10 +221,10 @@ on-net package binary *args:
     #!/usr/bin/env bash
     set -euo pipefail
     package="$1" binary="$2"; shift 2
-    cargo build -q -p "$package" -p wallet-regtest
+    cargo build -q -p "$package" -p tender-regtest
     bin="${CARGO_TARGET_DIR:-target}/debug"
     # Apart from eval, so a network that is not up stops the recipe.
-    vars=$("$bin/wallet-regtest" env)
+    vars=$("$bin/tender-regtest" env)
     eval "$vars"
     exec "$bin/$binary" "$@"
 

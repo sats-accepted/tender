@@ -6,12 +6,12 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::header::LOCATION;
 use axum::http::{HeaderName, StatusCode};
-use wallet_api::{
+use tender_api::{
     Fee, MsatString, NewPayment, Payment as PaymentResource, PaymentState, ProblemDetails,
 };
-use wallet_core::amount::Msat;
-use wallet_core::fee_limit::MaxRoutingFee;
-use wallet_node::{Attempt, Bolt11Invoice, Payment, PaymentHash, SendState};
+use tender_core::amount::Msat;
+use tender_core::fee_limit::MaxRoutingFee;
+use tender_node::{Attempt, Bolt11Invoice, Payment, PaymentHash, SendState};
 
 use super::Served;
 use super::body::Body;
@@ -146,7 +146,7 @@ mod tests {
 
     #[test]
     fn a_failed_send_says_why_where_the_wallet_recorded_it() {
-        let reason = wallet_node::Reason::from_str("route_not_found").unwrap();
+        let reason = tender_node::Reason::from_str("route_not_found").unwrap();
         let failed = read(SendState::Failed {
             reason: Some(reason),
         });

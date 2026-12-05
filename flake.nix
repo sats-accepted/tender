@@ -1,5 +1,5 @@
 {
-  description = "Wallet: a self-custodial Lightning wallet, a client of an LSP";
+  description = "Tender: self-custodial Lightning for merchants, a client of an LSP";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
@@ -78,7 +78,7 @@
         checks = workspace.checks // {
           # The flake's Nix code: formatting and lints.
           nix =
-            pkgs.runCommand "wallet-nix-lint"
+            pkgs.runCommand "tender-nix-lint"
               {
                 nativeBuildInputs = with pkgs; [
                   deadnix
@@ -117,7 +117,7 @@
 
           shellHook = ''
             echo "================================================================================"
-            echo "Wallet Development Environment"
+            echo "Tender Development Environment"
 
             echo "Configuring Project..."
             git config core.hooksPath .githooks

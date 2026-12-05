@@ -6,10 +6,10 @@ use std::time::Duration;
 
 use ldk_node::lightning::ln::types::ChannelId;
 use ldk_node::{BalanceDetails, ChannelDetails, LightningBalance};
+use tender_core::amount::{Msat, Sat};
+use tender_core::balance::{Balance, synced_at};
+use tender_core::error::ErrorKind;
 use tokio::task::JoinError;
-use wallet_core::amount::{Msat, Sat};
-use wallet_core::balance::{Balance, synced_at};
-use wallet_core::error::ErrorKind;
 
 use crate::Wallet;
 use crate::channels::closing;

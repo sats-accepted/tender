@@ -12,18 +12,18 @@ use std::pin::pin;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use config::{Command, ConfigError, Daemon, Walletd};
+use config::{Command, ConfigError, Daemon, Tenderd};
 use rustix::fs::Mode;
 use socket::{SocketError, SocketPath};
+use tender_core::report::causes;
+use tender_node::{
+    DataDir, PhraseError, ReadMnemonicError, Settings, StartError, StopError, Wallet,
+    WriteMnemonicError,
+};
 use tokio::runtime::Handle;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::watch;
 use tokio::task::JoinError;
-use wallet_core::report::causes;
-use wallet_node::{
-    DataDir, PhraseError, ReadMnemonicError, Settings, StartError, StopError, Wallet,
-    WriteMnemonicError,
-};
 
 #[derive(Debug, thiserror::Error)]
 enum DaemonError {
@@ -147,7 +147,7 @@ async fn start(signals: &mut Signals, settings: &Settings) -> Result<(Wallet, Th
     if let Some(started) = signals.unless(&mut starting).await {
         return Ok((started.map_err(DaemonError::Start)?, Then::Serve));
     }
-    eprintln!("walletd: stopping once started");
+    eprintln!("tenderd: stopping once started");
     let wallet = signals
         .unless(starting)
         .await
@@ -177,7 +177,7 @@ async fn serve(
         Ok(listener) => listener,
         Err(error) => return Ok(Ended::Failed(DaemonError::Socket(error))),
     };
-    eprintln!("walletd: serving on {socket}");
+    eprintln!("tenderd: serving on {socket}");
     let server = axum::serve(listener, router).with_graceful_shutdown(async move {
         let mut stopping = stopping;
         let _ = stopping.wait_for(|stopping| *stopping).await;
@@ -201,7 +201,7 @@ async fn serve(
         None => None,
     };
     if let Err(error) = socket::remove(socket) {
-        eprintln!("walletd: warning: {}", causes(&error));
+        eprintln!("tenderd: warning: {}", causes(&error));
     }
     match outcome {
         None => Err(DaemonError::QuitStopping {
@@ -223,12 +223,12 @@ async fn run(daemon: Daemon) -> Result<(), DaemonError> {
     let wallet = Arc::new(wallet);
     let ended = match then {
         Then::Serve => {
-            eprintln!("walletd: node {} running ({settings})", wallet.node_id());
+            eprintln!("tenderd: node {} running ({settings})", wallet.node_id());
             serve(&mut signals, &settings, &socket, Arc::clone(&wallet)).await?
         }
         Then::Stop => Ended::Clean,
     };
-    eprintln!("walletd: stopping");
+    eprintln!("tenderd: stopping");
     let wallet = Arc::into_inner(wallet).ok_or_else(|| DaemonError::StillServed {
         data_dir: settings.data_dir.clone(),
     })?;
@@ -248,24 +248,24 @@ async fn run(daemon: Daemon) -> Result<(), DaemonError> {
 fn main() -> ExitCode {
     // The socket, and every file the node creates, are the daemon's user's alone.
     rustix::process::umask(Mode::RWXG | Mode::RWXO);
-    let config = match Walletd::parse() {
-        Walletd::Command(Command::Init(args)) => {
+    let config = match Tenderd::parse() {
+        Tenderd::Command(Command::Init(args)) => {
             return reported(mnemonic::init(&args.data_dir, mnemonic::stdout()));
         }
-        Walletd::Command(Command::Restore(args)) => {
+        Tenderd::Command(Command::Restore(args)) => {
             return reported(
                 mnemonic::phrase().and_then(|phrase| mnemonic::restore(&args.data_dir, &phrase)),
             );
         }
-        Walletd::Command(Command::ShowSeed(args)) => {
+        Tenderd::Command(Command::ShowSeed(args)) => {
             return reported(mnemonic::show_seed(&args.data_dir, mnemonic::stdout()));
         }
-        Walletd::Run(config) => config,
+        Tenderd::Run(config) => config,
     };
     let daemon = match config.daemon(std::env::var_os("XDG_RUNTIME_DIR").map(Into::into)) {
         Ok(daemon) => daemon,
         Err(error) => {
-            eprintln!("walletd: error: {}", causes(&DaemonError::Config(error)));
+            eprintln!("tenderd: error: {}", causes(&DaemonError::Config(error)));
             return ExitCode::FAILURE;
         }
     };
@@ -276,7 +276,7 @@ fn main() -> ExitCode {
     {
         Ok(runtime) => runtime,
         Err(error) => {
-            eprintln!("walletd: error: starting a runtime: {error}");
+            eprintln!("tenderd: error: starting a runtime: {error}");
             return ExitCode::FAILURE;
         }
     };
@@ -290,23 +290,23 @@ fn main() -> ExitCode {
 
 /// Prints `error` and its causes, and the command that answers it, if one does.
 fn report(error: &DaemonError) {
-    eprintln!("walletd: error: {}", causes(error));
+    eprintln!("tenderd: error: {}", causes(error));
     match error {
         DaemonError::Create(
             WriteMnemonicError::Exists { .. } | WriteMnemonicError::SyncDataDir { .. },
         )
         | DaemonError::ShowCreated { .. } => {
-            eprintln!("walletd: the wallet exists; `walletd show-seed` shows its words");
+            eprintln!("tenderd: the wallet exists; `tenderd show-seed` shows its words");
         }
         DaemonError::Read(ReadMnemonicError::Missing { .. })
         | DaemonError::Start(StartError::Mnemonic(ReadMnemonicError::Missing { .. })) => {
             eprintln!(
-                "walletd: create a wallet with `walletd init`, or restore one with `walletd restore`"
+                "tenderd: create a wallet with `tenderd init`, or restore one with `tenderd restore`"
             );
         }
         DaemonError::Restore(WriteMnemonicError::Exists { .. }) => {
             eprintln!(
-                "walletd: restore into an empty data dir; `walletd show-seed` shows the wallet already there"
+                "tenderd: restore into an empty data dir; `tenderd show-seed` shows the wallet already there"
             );
         }
         _ => {}

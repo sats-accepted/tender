@@ -6,9 +6,9 @@ use ldk_node::bitcoin::secp256k1::PublicKey;
 use ldk_node::lightning::ln::channel_state::ChannelShutdownState;
 use ldk_node::lightning::ln::types::ChannelId;
 use ldk_node::lightning_types::features::ChannelTypeFeatures;
+use tender_core::amount::{Msat, Sat};
+use tender_core::error::ErrorKind;
 use tokio::task::JoinError;
-use wallet_core::amount::{Msat, Sat};
-use wallet_core::error::ErrorKind;
 
 use crate::Wallet;
 

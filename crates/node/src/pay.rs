@@ -13,11 +13,11 @@ use ldk_node::lightning::routing::router::RouteParametersConfig;
 use ldk_node::lightning_invoice::Bolt11Invoice;
 use ldk_node::lightning_types::payment::PaymentHash;
 use ldk_node::payment::{PaymentDetails, PaymentDirection, PaymentStatus};
+use tender_core::amount::Msat;
+use tender_core::error::ErrorKind;
+use tender_core::fee_limit::MaxRoutingFee;
+use tender_core::send::{self, Amount, AmountError};
 use tokio::task::JoinError;
-use wallet_core::amount::Msat;
-use wallet_core::error::ErrorKind;
-use wallet_core::fee_limit::MaxRoutingFee;
-use wallet_core::send::{self, Amount, AmountError};
 
 use crate::store::{Store, StoreError};
 use crate::{Channels, Wallet};

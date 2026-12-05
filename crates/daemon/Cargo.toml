@@ -1,12 +1,12 @@
 [package]
-name = "wallet-daemon"
+name = "tender-daemon"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
 [[bin]]
-name = "walletd"
+name = "tenderd"
 path = "src/main.rs"
 
 [lints]
@@ -23,13 +23,13 @@ thiserror = "2"
 tokio = { version = "1", default-features = false, features = ["macros", "net", "rt-multi-thread", "signal", "sync"] }
 utoipa = { version = "6", default-features = false, features = ["macros"] }
 utoipa-axum = "0.3"
-wallet-api = { path = "../api", features = ["openapi"] }
-wallet-core = { path = "../core" }
-wallet-node = { path = "../node" }
-wallet-workspace-hack = { version = "0.0.1", path = "../workspace-hack" }
+tender-api = { path = "../api", features = ["openapi"] }
+tender-core = { path = "../core" }
+tender-node = { path = "../node" }
+tender-workspace-hack = { version = "0.0.1", path = "../workspace-hack" }
 
 [dev-dependencies]
-# The same LDK Node as wallet-node's, to build invoices in tests.
+# The same LDK Node as tender-node's, to build invoices in tests.
 ldk-node = { git = "https://github.com/amackillop/ldk-node", rev = "ed9f725aadde1734adf51fa82aeb4ea0e20d4b98", default-features = false, features = ["chain-electrum", "storage-filesystem"] }
 tokio = { version = "1", default-features = false, features = ["macros", "rt"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }

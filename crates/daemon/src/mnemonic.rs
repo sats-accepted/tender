@@ -6,8 +6,8 @@ use std::io::{self, IsTerminal, Read, StdoutLock, Write};
 
 use futures_util::future::select_all;
 use rustix::termios::{self, LocalModes, OptionalActions, Termios};
+use tender_node::{DataDir, Mnemonic};
 use tokio::signal::unix::{SignalKind, signal};
-use wallet_node::{DataDir, Mnemonic};
 
 use crate::DaemonError;
 
@@ -62,7 +62,7 @@ fn unechoed_line() -> Result<String, DaemonError> {
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    eprint!("walletd: the mnemonic's words, in order, then Enter: ");
+    eprint!("tenderd: the mnemonic's words, in order, then Enter: ");
     let unechoed = Unechoed::new().map_err(DaemonError::Echo)?;
     let reading = tokio::task::spawn_blocking(|| {
         let mut line = String::new();
@@ -98,7 +98,7 @@ pub fn restore(data_dir: &DataDir, phrase: &str) -> Result<(), DaemonError> {
     let mnemonic: Mnemonic = phrase.parse().map_err(DaemonError::Phrase)?;
     mnemonic.write(data_dir).map_err(DaemonError::Restore)?;
     eprintln!(
-        "walletd: restored the wallet in {data_dir}; its next start scans the chain for its funds"
+        "tenderd: restored the wallet in {data_dir}; its next start scans the chain for its funds"
     );
     Ok(())
 }
@@ -141,12 +141,12 @@ pub fn init(data_dir: &DataDir, out: Out<impl Write>) -> Result<(), DaemonError>
     match out {
         Out::NotTerminal => {
             eprintln!(
-                "walletd: created a wallet in {data_dir}; run `walletd show-seed` on a terminal to see its words"
+                "tenderd: created a wallet in {data_dir}; run `tenderd show-seed` on a terminal to see its words"
             );
             Ok(())
         }
         Out::Terminal(out) => {
-            eprintln!("walletd: created a wallet in {data_dir}. Write these words down, in order:");
+            eprintln!("tenderd: created a wallet in {data_dir}. Write these words down, in order:");
             show(&mnemonic, out).map_err(|source| DaemonError::ShowCreated {
                 data_dir: data_dir.clone(),
                 source,
@@ -170,7 +170,7 @@ pub fn show_seed(data_dir: &DataDir, out: Out<impl Write>) -> Result<(), DaemonE
 
 #[cfg(test)]
 mod tests {
-    use wallet_node::{PhraseError, ReadMnemonicError, WriteMnemonicError};
+    use tender_node::{PhraseError, ReadMnemonicError, WriteMnemonicError};
 
     use super::*;
 
@@ -179,7 +179,7 @@ mod tests {
 
     impl Dir {
         fn new(test: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("walletd-{test}-{}", std::process::id()));
+            let dir = std::env::temp_dir().join(format!("tenderd-{test}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             Self(dir.display().to_string().parse().unwrap())
         }

@@ -10,8 +10,8 @@
 
 x-labels: &labels
   # test or person: cleanup removes only tests.
-  wallet.regtest: ${WALLET_REGTEST:?test or person}
-  wallet.regtest.started: ${WALLET_REGTEST_STARTED:?unix seconds}
+  tender.regtest: ${TENDER_REGTEST:?test or person}
+  tender.regtest.started: ${TENDER_REGTEST_STARTED:?unix seconds}
 
 x-node: &node
   image: ${LDK_SERVER_IMAGE:?run just images}
@@ -65,7 +65,7 @@ services:
 # The slot network the harness created and holds for this project (src/slot.rs).
 networks:
   default:
-    name: ${WALLET_REGTEST_NETWORK:?a slot network}
+    name: ${TENDER_REGTEST_NETWORK:?a slot network}
     external: true
 
 volumes:

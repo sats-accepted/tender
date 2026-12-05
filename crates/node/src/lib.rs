@@ -37,15 +37,15 @@ pub use receive::ReceiveError;
 pub use settings::{DataDir, ElectrumUrl, Lsp, Settings, SettingsError};
 use store::Store;
 pub use store::StoreError;
+pub use tender_core::error::ErrorKind;
+use tender_core::fee_limit::{MaxLiquidityFee, MaxRoutingFee};
+pub use tender_core::invoice::{InvoiceState, Paid};
 use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::task::{JoinError, JoinHandle};
 use wait::Events;
 pub use wait::{
     EventsEnded, FailedBack, Next, NotFailedBack, Refusal, Subscription, Unhandled, WalletEvent,
 };
-pub use wallet_core::error::ErrorKind;
-use wallet_core::fee_limit::{MaxLiquidityFee, MaxRoutingFee};
-pub use wallet_core::invoice::{InvoiceState, Paid};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StartError {
@@ -318,7 +318,7 @@ pub(crate) fn cancelled() -> JoinError {
 
 #[cfg(test)]
 mod tests {
-    use wallet_core::amount::Msat;
+    use tender_core::amount::Msat;
 
     use super::*;
     use crate::temp_data_dir::TempDataDir;
@@ -471,7 +471,7 @@ mod tests {
             Err(StartError::Mnemonic(error)) => error,
             other => panic!("not refused for its mnemonic: {:?}", other.err()),
         };
-        let shown = wallet_core::report::causes(&error);
+        let shown = tender_core::report::causes(&error);
         let ReadMnemonicError::Unprotected { path, mode: found } = &error else {
             panic!("not refused as unprotected: {shown}");
         };

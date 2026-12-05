@@ -1,14 +1,14 @@
 //! A person's regtest network: one per checkout, kept up across commands until taken down,
-//! with the wallet's settings for it. The recipes `net-*` and `wallet` drive it.
+//! with the wallet's settings for it. The recipes `net-*`, `tender` and `tenderd` drive it.
 
 use std::error::Error;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use wallet_regtest::Project;
+use tender_regtest::Project;
 
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.regtest/net");
-const USAGE: &str = "usage: wallet-regtest up | down | env | mine [blocks] | fund <node> <sats> \
+const USAGE: &str = "usage: tender-regtest up | down | env | mine [blocks] | fund <node> <sats> \
                      | cli <node> <args...> | bitcoin-cli <args...>";
 
 fn state() -> PathBuf {
@@ -56,26 +56,26 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         }
         ["env"] => {
             let project = Project::open(&state())?;
-            println!("export WALLET_DATA_DIR='{}'", data_dir().display());
+            println!("export TENDER_DATA_DIR='{}'", data_dir().display());
             println!(
-                "export WALLET_ELECTRUM_URL='tcp://{}'",
+                "export TENDER_ELECTRUM_URL='tcp://{}'",
                 project.port("electrum", 50001)?
             );
-            println!("export WALLET_LSP_ADDRESS='{}'", project.port("lsp", 9735)?);
-            println!("export WALLET_LSP_NODE_ID='{}'", project.lsp_id()?);
+            println!("export TENDER_LSP_ADDRESS='{}'", project.port("lsp", 9735)?);
+            println!("export TENDER_LSP_NODE_ID='{}'", project.lsp_id()?);
             let root = std::fs::canonicalize(ROOT)
                 .map_err(|error| format!("resolving {ROOT}: {error}"))?;
-            let socket = root.join("api/walletd.sock");
+            let socket = root.join("api/tenderd.sock");
             // unix(7): a socket's path holds at most 107 bytes.
             let bytes = socket.as_os_str().len();
             if bytes > 107 {
                 return Err(format!(
-                    "the socket path {} is {bytes} bytes, over 107; set WALLET_SOCKET",
+                    "the socket path {} is {bytes} bytes, over 107; set TENDER_SOCKET",
                     socket.display()
                 )
                 .into());
             }
-            println!("export WALLET_SOCKET='{}'", socket.display());
+            println!("export TENDER_SOCKET='{}'", socket.display());
         }
         ["mine"] => Project::open(&state())?.mine(1)?,
         ["mine", blocks] => Project::open(&state())?.mine(number("blocks", blocks)?)?,

@@ -1466,6 +1466,106 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0bf256ce5efdfa370213c1dabab5935a12e49f2c58d15e9eac2870d3b4f27263"
 
 [[package]]
+name = "tender-api"
+version = "0.0.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tender-core",
+ "tender-workspace-hack",
+ "utoipa",
+]
+
+[[package]]
+name = "tender-cli"
+version = "0.0.1"
+dependencies = [
+ "clap",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tender-api",
+ "tender-core",
+ "tender-regtest",
+ "tender-workspace-hack",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "tender-core"
+version = "0.0.1"
+dependencies = [
+ "tender-workspace-hack",
+]
+
+[[package]]
+name = "tender-daemon"
+version = "0.0.1"
+dependencies = [
+ "axum",
+ "clap",
+ "futures-util",
+ "ldk-node",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tender-api",
+ "tender-core",
+ "tender-node",
+ "tender-workspace-hack",
+ "thiserror",
+ "tokio",
+ "tower",
+ "utoipa",
+ "utoipa-axum",
+]
+
+[[package]]
+name = "tender-node"
+version = "0.0.1"
+dependencies = [
+ "ldk-node",
+ "rusqlite",
+ "tender-core",
+ "tender-workspace-hack",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "tender-regtest"
+version = "0.0.1"
+dependencies = [
+ "serde_json",
+ "tender-workspace-hack",
+ "thiserror",
+]
+
+[[package]]
+name = "tender-workspace-hack"
+version = "0.0.1"
+dependencies = [
+ "bitflags",
+ "hashbrown 0.17.1",
+ "hyper",
+ "hyper-util",
+ "memchr",
+ "proc-macro2",
+ "quote",
+ "rustix",
+ "serde",
+ "serde_core",
+ "serde_json",
+ "smallvec",
+ "syn 3.0.10",
+ "tokio",
+]
+
+[[package]]
 name = "thiserror"
 version = "2.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1649,106 +1749,6 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
-
-[[package]]
-name = "wallet-api"
-version = "0.0.1"
-dependencies = [
- "serde",
- "serde_json",
- "utoipa",
- "wallet-core",
- "wallet-workspace-hack",
-]
-
-[[package]]
-name = "wallet-cli"
-version = "0.0.1"
-dependencies = [
- "clap",
- "http-body-util",
- "hyper",
- "hyper-util",
- "rustix",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "wallet-api",
- "wallet-core",
- "wallet-regtest",
- "wallet-workspace-hack",
-]
-
-[[package]]
-name = "wallet-core"
-version = "0.0.1"
-dependencies = [
- "wallet-workspace-hack",
-]
-
-[[package]]
-name = "wallet-daemon"
-version = "0.0.1"
-dependencies = [
- "axum",
- "clap",
- "futures-util",
- "ldk-node",
- "rustix",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "tower",
- "utoipa",
- "utoipa-axum",
- "wallet-api",
- "wallet-core",
- "wallet-node",
- "wallet-workspace-hack",
-]
-
-[[package]]
-name = "wallet-node"
-version = "0.0.1"
-dependencies = [
- "ldk-node",
- "rusqlite",
- "thiserror",
- "tokio",
- "wallet-core",
- "wallet-workspace-hack",
-]
-
-[[package]]
-name = "wallet-regtest"
-version = "0.0.1"
-dependencies = [
- "serde_json",
- "thiserror",
- "wallet-workspace-hack",
-]
-
-[[package]]
-name = "wallet-workspace-hack"
-version = "0.0.1"
-dependencies = [
- "bitflags",
- "hashbrown 0.17.1",
- "hyper",
- "hyper-util",
- "memchr",
- "proc-macro2",
- "quote",
- "rustix",
- "serde",
- "serde_core",
- "serde_json",
- "smallvec",
- "syn 3.0.10",
- "tokio",
-]
 
 [[package]]
 name = "want"

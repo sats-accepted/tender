@@ -766,13 +766,13 @@ read on 2026-11-22 or later say so.
   `blockchain.transaction.get` for a confirmed transaction with bitcoind's
   "No such mempool transaction. Use -txindex or provide a block hash to
   enable blockchain transaction queries." On the harness (2026-11-27),
-  `walletd` stopped after its channel's funding confirmed, its last sync
+  `tenderd` stopped after its channel's funding confirmed, its last sync
   a block earlier, and could not start again. lightning-transaction-sync
   logs the failed lookup as the transaction "unconfirmed during syncing"
   (`lightning-transaction-sync/src/electrum.rs:409-416` at `9080ec8ed`),
   restarts the sync on that inconsistency (`197-204`) and gives up after
   10 tries (`99-104`), and LDK Node fails its start when that first sync
-  fails (`src/lib.rs:421-431` at `5138502`). Whether a `walletd` left
+  fails (`src/lib.rs:421-431` at `5138502`). Whether a `tenderd` left
   running hits the same lookup on a later sync was not checked.
 - Esplora's REST API is losing LDK's support: TheBlueMatt, on BDK adding a
   mempool.space client, "it probably makes sense to simply drop support for

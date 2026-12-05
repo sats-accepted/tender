@@ -44,7 +44,7 @@ pub use wait::{
     EventsEnded, FailedBack, Next, NotFailedBack, Refusal, Subscription, Unhandled, WalletEvent,
 };
 pub use wallet_core::error::ErrorKind;
-use wallet_core::fee_limit::MaxLiquidityFee;
+use wallet_core::fee_limit::{MaxLiquidityFee, MaxRoutingFee};
 pub use wallet_core::invoice::{InvoiceState, Paid};
 
 #[derive(Debug, thiserror::Error)]
@@ -121,6 +121,7 @@ pub struct Wallet {
     store: Arc<Store>,
     lsp: PublicKey,
     max_liquidity_fee: MaxLiquidityFee,
+    max_routing_fee: Option<MaxRoutingFee>,
     runtime: Handle,
     node: Arc<Node>,
     events: Events,
@@ -215,6 +216,7 @@ impl Wallet {
             store,
             lsp: settings.lsp.node_id,
             max_liquidity_fee: settings.max_liquidity_fee,
+            max_routing_fee: settings.max_routing_fee,
             runtime,
             node,
             events,
@@ -332,6 +334,7 @@ mod tests {
                     .unwrap(),
             },
             max_liquidity_fee: MaxLiquidityFee(Msat(2_000_000)),
+            max_routing_fee: None,
         }
     }
 

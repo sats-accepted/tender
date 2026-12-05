@@ -383,8 +383,9 @@ this, and the desktop daemon registers no webhook.</p>
 <h2>The life of a payment</h2>
 
 <h3 id="receiving">Receiving</h3>
-<p><code>POST /invoices</code> carries an amount; the liquidity-fee limit is the daemon's
-own, set when it starts, as LDK Node takes it when the node is built. <a href="../crates/node/src/receive.rs"><code>Wallet::receive</code></a> then asks
+<p><code>POST /invoices</code> carries an amount; the liquidity-fee limit is the
+daemon's, set when it starts (the library's default unless overridden), as LDK Node takes it
+when the node is built. <a href="../crates/node/src/receive.rs"><code>Wallet::receive</code></a> then asks
 whether a usable channel's inbound capacity covers the whole amount
 (<a href="../crates/core/src/receive.rs"><code>receive::route</code></a>). If one does, the
 invoice is a plain one and the LSP takes only its routing fee. Each channel is judged alone:
@@ -430,9 +431,9 @@ payment less its opening fee.</p>
 </svg>
 <figcaption>A first receive. The wallet decides the route; LDK Node, inside the wallet, speaks LSPS2 and checks the withheld fee against the quote before it claims.</figcaption>
 </figure>
-<p><strong>The fee limit.</strong> The user sets one total in millisatoshis, the most a
-receive pays the LSP (<code>--max-liquidity-fee-msat</code>,
-<a href="../crates/core/src/fee_limit.rs"><code>MaxLiquidityFee</code></a>). LDK Node picks the
+<p><strong>The fee limit.</strong> One total in millisatoshis is the most a receive pays the
+LSP (<a href="../crates/core/src/fee_limit.rs"><code>MaxLiquidityFee</code></a>): 2,000 sat by
+default, lightning-kmp's, which <code>--max-liquidity-fee-msat</code> overrides. LDK Node picks the
 LSP's cheapest quote and refuses one over that total, or over the amount itself, before any
 invoice exists. A limit proportional to the amount, or set per receive, waits for LDK Node,
 which since ldk-node#999 takes one limit for the whole node
@@ -554,7 +555,8 @@ payment that size can cross (<code class="commit">7cf868f</code>;
 
 <h3 id="sending">Sending</h3>
 <p><code>POST /payments</code> carries a BOLT11 invoice, an amount only if the invoice names
-none, and the routing-fee limit. <a href="../crates/node/src/pay.rs"><code>Wallet::send</code></a>
+none, and optionally the routing-fee limit: without one, the daemon's applies, else 1% of the
+amount plus 50 sat, LDK's own default. <a href="../crates/node/src/pay.rs"><code>Wallet::send</code></a>
 reads LDK Node's store under the send's ID, the invoice's payment hash, and decides the
 attempt: a first send, a retry of a failed one, or a refusal for a send already pending or
 succeeded, or for an invoice of the wallet's own once a payment to it is recorded. It checks the amount

@@ -6,7 +6,7 @@ use std::str::FromStr;
 
 use ldk_node::bitcoin::secp256k1::PublicKey;
 use ldk_node::lightning::ln::msgs::SocketAddress;
-use wallet_core::fee_limit::MaxLiquidityFee;
+use wallet_core::fee_limit::{MaxLiquidityFee, MaxRoutingFee};
 
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum SettingsError {
@@ -99,13 +99,15 @@ impl fmt::Display for Lsp {
     }
 }
 
-/// Where the wallet keeps its state, what it connects to, and the most a receive pays the LSP.
+/// Where the wallet keeps its state, what it connects to, the most a receive pays the LSP, and
+/// any routing-fee limit overriding the default for a send that names none.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Settings {
     pub data_dir: DataDir,
     pub electrum_url: ElectrumUrl,
     pub lsp: Lsp,
     pub max_liquidity_fee: MaxLiquidityFee,
+    pub max_routing_fee: Option<MaxRoutingFee>,
 }
 
 impl fmt::Display for Settings {
@@ -114,7 +116,9 @@ impl fmt::Display for Settings {
             f,
             "data dir {}, Electrum {}, LSP {}, at most {}",
             self.data_dir, self.electrum_url, self.lsp, self.max_liquidity_fee
-        )
+        )?;
+        self.max_routing_fee
+            .map_or(Ok(()), |fee| write!(f, " and {fee} by default"))
     }
 }
 

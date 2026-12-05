@@ -144,7 +144,6 @@ fn start(
             )
             .env("WALLET_LSP_ADDRESS", project.port("lsp", 9735)?.to_string())
             .env("WALLET_LSP_NODE_ID", lsp_id)
-            .env("WALLET_MAX_LIQUIDITY_FEE_MSAT", "2000000")
             .env("WALLET_SOCKET", &dirs.socket)
             .stderr(fs::OpenOptions::new().append(true).open(log)?)
             .spawn()?,
@@ -455,12 +454,13 @@ fn the_first_receive_opens_a_jit_channel_and_the_wallet_pays_over_it() -> Result
         "{channel}"
     );
 
-    // The send crosses the LSP's hop to the payer, which costs 1,000 msat.
+    // The send crosses the LSP's hop to the payer, which costs 1,000 msat, within the default
+    // limit of 1% plus 50 sat.
     let invoice = project.node("payer", &["bolt11-receive", "10000sat", "-d", "e2e"])?;
     let invoice = invoice["invoice"]
         .as_str()
         .ok_or("the payer gave no invoice")?;
-    let paid = wallet.run(&["pay", invoice, "--max-routing-fee-msat", "5000"])?;
+    let paid = wallet.run(&["pay", invoice])?;
     assert_eq!(paid, "paid 10000000 msat, routing fee 1000 msat");
 
     // 51,000 sat received less 10,001 sat sent: the LSP holds no reserve against the wallet.

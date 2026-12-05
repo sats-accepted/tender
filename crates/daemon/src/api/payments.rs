@@ -10,14 +10,14 @@ use wallet_api::{
     Fee, MsatString, NewPayment, Payment as PaymentResource, PaymentState, ProblemDetails,
 };
 use wallet_core::amount::Msat;
-use wallet_core::fee_limit::{MaxRoutingFee, MissingRoutingFee};
+use wallet_core::fee_limit::MaxRoutingFee;
 use wallet_node::{Attempt, Bolt11Invoice, Payment, PaymentHash, SendState};
 
 use super::Served;
 use super::body::Body;
 use super::events::reason_wire;
 use super::invoices::payment_hash;
-use super::problem::{Field, HttpProblem, Problem, RequestField, WalletProblem};
+use super::problem::{HttpProblem, Problem};
 
 fn payment_wire(payment: Payment) -> PaymentResource {
     let (state, fee_msat, failure) = match payment.state {
@@ -43,18 +43,6 @@ pub(super) fn path_of(payment_hash: PaymentHash) -> String {
     format!("/payments/{payment_hash}")
 }
 
-/// The routing-fee limit for `request`, the daemon's when it names none.
-fn max_fee(
-    request: &NewPayment,
-    default: Option<MaxRoutingFee>,
-) -> Result<MaxRoutingFee, MissingRoutingFee> {
-    let given = request
-        .max_routing_fee_msat
-        .as_ref()
-        .map(|fee| MaxRoutingFee(fee.0));
-    MaxRoutingFee::resolve(given, default)
-}
-
 #[utoipa::path(
     post,
     path = "/payments",
@@ -77,10 +65,10 @@ pub(super) async fn create(
 ) -> Result<(StatusCode, [(HeaderName, String); 1], Json<PaymentResource>), Problem> {
     let invoice = Bolt11Invoice::from_str(request.bolt11.trim())
         .map_err(|error| Problem::http_because(HttpProblem::InvoiceUnparseable, &error))?;
-    let max_fee = max_fee(&request, served.defaults.routing).map_err(|error| {
-        Problem::wallet_of(WalletProblem::LimitMissing, error.kind())
-            .with(Field::Limit(RequestField::RoutingFeeMsat))
-    })?;
+    let max_fee = request
+        .max_routing_fee_msat
+        .as_ref()
+        .map(|fee| MaxRoutingFee(fee.0));
     let amount = request.amount_msat.as_ref().map(|amount| amount.0);
     let payment_hash = invoice.payment_hash();
     let status = match served.wallet.send(&invoice, amount, max_fee).await? {
@@ -178,13 +166,5 @@ mod tests {
     fn a_fee_ldk_does_not_know_is_null() {
         let paid = read(SendState::Succeeded { fee: None });
         assert_eq!(paid.get("fee_msat"), Some(&serde_json::Value::Null));
-    }
-
-    #[test]
-    fn a_routing_limit_the_request_leaves_out_is_the_daemons() {
-        let request: NewPayment = serde_json::from_str(r#"{"bolt11":"lnbcrt1"}"#).unwrap();
-        let default = MaxRoutingFee(Msat(5_000));
-        assert_eq!(max_fee(&request, Some(default)), Ok(default));
-        assert_eq!(max_fee(&request, None), Err(MissingRoutingFee));
     }
 }

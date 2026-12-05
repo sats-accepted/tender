@@ -3,7 +3,6 @@
 use std::fmt;
 
 use crate::amount::Msat;
-use crate::error::ErrorKind;
 
 /// The most the user pays the LSP for inbound liquidity on one receive.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -13,6 +12,13 @@ impl MaxLiquidityFee {
     /// The most a receive of `amount` pays: the limit, or the amount itself if smaller.
     pub fn cap(self, amount: Msat) -> Msat {
         self.0.min(amount)
+    }
+}
+
+impl Default for MaxLiquidityFee {
+    /// 2,000 sat, lightning-kmp's absolute limit.
+    fn default() -> Self {
+        Self(Msat(2_000_000))
     }
 }
 
@@ -26,32 +32,17 @@ impl fmt::Display for MaxLiquidityFee {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MaxRoutingFee(pub Msat);
 
-/// Neither the send nor the wallet's defaults named a routing-fee limit.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct MissingRoutingFee;
-
-impl MissingRoutingFee {
-    pub fn kind(&self) -> ErrorKind {
-        ErrorKind::Rule
-    }
-}
-
-impl fmt::Display for MissingRoutingFee {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("no routing-fee limit was given or configured")
-    }
-}
-
-impl std::error::Error for MissingRoutingFee {}
-
 impl MaxRoutingFee {
-    /// The routing-fee limit for a send: `given` if named, else `default`.
-    ///
-    /// # Errors
-    ///
-    /// Neither `given` nor `default` named a limit.
-    pub fn resolve(given: Option<Self>, default: Option<Self>) -> Result<Self, MissingRoutingFee> {
-        given.or(default).ok_or(MissingRoutingFee)
+    /// The limit on a send of `amount` that names none: 1% of it plus 50 sat, LDK's.
+    pub fn default_for(amount: Msat) -> Self {
+        Self(Msat(amount.0 / 100 + 50_000))
+    }
+
+    /// The limit on a send of `amount`: `given` if named, else `configured`, else the default.
+    pub fn resolve(given: Option<Self>, configured: Option<Self>, amount: Msat) -> Self {
+        given
+            .or(configured)
+            .unwrap_or_else(|| Self::default_for(amount))
     }
 }
 
@@ -76,30 +67,50 @@ mod tests {
     }
 
     #[test]
-    fn a_sends_own_routing_limit_overrides_the_default() {
+    fn the_liquidity_limit_defaults_to_2000_sat() {
+        assert_eq!(MaxLiquidityFee::default(), MaxLiquidityFee(Msat(2_000_000)));
+    }
+
+    #[test]
+    fn a_sends_own_routing_limit_overrides_the_configured_one() {
         let given = MaxRoutingFee(Msat(1_000));
-        let default = MaxRoutingFee(Msat(5_000));
+        let configured = MaxRoutingFee(Msat(5_000));
         assert_eq!(
-            MaxRoutingFee::resolve(Some(given), Some(default)),
-            Ok(given)
+            MaxRoutingFee::resolve(Some(given), Some(configured), Msat(10_000_000)),
+            given
         );
     }
 
     #[test]
-    fn a_sends_own_routing_limit_holds_without_a_default() {
-        let given = MaxRoutingFee(Msat(1_000));
-        assert_eq!(MaxRoutingFee::resolve(Some(given), None), Ok(given));
+    fn a_send_naming_no_routing_limit_takes_the_configured_one() {
+        let configured = MaxRoutingFee(Msat(5_000));
+        assert_eq!(
+            MaxRoutingFee::resolve(None, Some(configured), Msat(10_000_000)),
+            configured
+        );
     }
 
     #[test]
-    fn a_missing_routing_limit_falls_back_to_the_default() {
-        let default = MaxRoutingFee(Msat(5_000));
-        assert_eq!(MaxRoutingFee::resolve(None, Some(default)), Ok(default));
+    fn with_no_routing_limit_named_or_configured_the_default_applies() {
+        assert_eq!(
+            MaxRoutingFee::resolve(None, None, Msat(10_000_000)),
+            MaxRoutingFee::default_for(Msat(10_000_000))
+        );
     }
 
     #[test]
-    fn a_send_with_no_routing_limit_and_no_default_is_refused() {
-        assert_eq!(MaxRoutingFee::resolve(None, None), Err(MissingRoutingFee));
-        assert_eq!(MissingRoutingFee.kind(), ErrorKind::Rule);
+    fn the_routing_limit_defaults_to_1_percent_plus_50_sat() {
+        assert_eq!(
+            MaxRoutingFee::default_for(Msat(10_000_000)),
+            MaxRoutingFee(Msat(150_000))
+        );
+        assert_eq!(
+            MaxRoutingFee::default_for(Msat(1)),
+            MaxRoutingFee(Msat(50_000))
+        );
+        assert_eq!(
+            MaxRoutingFee::default_for(Msat(u64::MAX)),
+            MaxRoutingFee(Msat(u64::MAX / 100 + 50_000))
+        );
     }
 }

@@ -99,7 +99,6 @@ pub(super) enum WalletProblem {
     InvoiceFailed,
     InvoiceUnreadable,
     InvoiceUnrecorded,
-    LimitMissing,
     LiquidityFeeOverLimit,
     LiquidityRequestFailed,
     LspUnavailable,
@@ -127,7 +126,6 @@ impl WalletProblem {
             Self::InvoiceFailed => "invoice-failed",
             Self::InvoiceUnreadable => "invoice-unreadable",
             Self::InvoiceUnrecorded => "invoice-unrecorded",
-            Self::LimitMissing => "limit-missing",
             Self::LiquidityFeeOverLimit => "liquidity-fee-over-limit",
             Self::LiquidityRequestFailed => "liquidity-request-failed",
             Self::LspUnavailable => "lsp-unavailable",
@@ -155,7 +153,6 @@ impl WalletProblem {
             Self::InvoiceFailed => "Making the invoice failed",
             Self::InvoiceUnreadable => "The invoice's record cannot be read",
             Self::InvoiceUnrecorded => "The invoice was made but not recorded",
-            Self::LimitMissing => "A fee limit is missing",
             Self::LiquidityFeeOverLimit => "The LSP's fee is over the limit",
             Self::LiquidityRequestFailed => "Buying liquidity from the LSP failed",
             Self::LspUnavailable => "The LSP is not reachable",
@@ -196,9 +193,6 @@ impl WalletProblem {
                 "The node made the invoice but the wallet could not record it, so it is not \
                  returned; its causes say why."
             }
-            Self::LimitMissing => {
-                "Give the limit `limit` names in the request, or configure the daemon with it."
-            }
             Self::LiquidityFeeOverLimit => {
                 "The LSP asks more than `limit_msat`, the daemon's liquidity-fee limit or the \
                  amount itself, whichever is smaller; raise the limit, or receive an amount its \
@@ -227,25 +221,9 @@ impl WalletProblem {
     }
 }
 
-/// A field of a request that a problem names.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum RequestField {
-    RoutingFeeMsat,
-}
-
-impl RequestField {
-    fn name(self) -> &'static str {
-        match self {
-            Self::RoutingFeeMsat => "max_routing_fee_msat",
-        }
-    }
-}
-
 /// A problem's own structured field, named apart from every standard member.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum Field {
-    /// The request field a missing limit belongs in.
-    Limit(RequestField),
     /// The limit that refused the request, in millisatoshis.
     LimitMsat(Msat),
 }
@@ -253,7 +231,6 @@ pub(super) enum Field {
 impl Field {
     fn entry(&self) -> (String, Value) {
         let (name, value) = match self {
-            Self::Limit(field) => ("limit", field.name().into()),
             Self::LimitMsat(msat) => ("limit_msat", msat.0.to_string().into()),
         };
         (name.to_string(), value)
@@ -331,11 +308,6 @@ impl Problem {
         error: &(dyn Error + 'static),
     ) -> Self {
         Self::new(Kind::Wallet(problem, error_kind), Some(error))
-    }
-
-    /// A problem from a library error with no cause chain, its status derived from `error_kind`.
-    pub(super) fn wallet_of(problem: WalletProblem, error_kind: ErrorKind) -> Self {
-        Self::new(Kind::Wallet(problem, error_kind), None)
     }
 
     /// The problem, pointing at the resource at `path`.

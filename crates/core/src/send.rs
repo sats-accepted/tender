@@ -13,19 +13,35 @@ pub enum AmountError {
     Zero,
 }
 
-/// The amount to name when sending to an invoice asking `invoice`, given the request's
-/// `given`: none when the invoice names it, else the request's.
+/// What a send pays, and whether the send names it or the invoice already does.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Amount {
+    /// The invoice names none, so the send names this.
+    Given(Msat),
+    /// The invoice names this, so the send names none.
+    Invoice(Msat),
+}
+
+impl From<Amount> for Msat {
+    fn from(amount: Amount) -> Self {
+        match amount {
+            Amount::Given(msat) | Amount::Invoice(msat) => msat,
+        }
+    }
+}
+
+/// What a send to an invoice asking `invoice` pays, given the request's `given`.
 ///
 /// # Errors
 ///
 /// The request names an amount the invoice already names, or none or zero for one that names
 /// none.
-pub fn amount(invoice: Option<Msat>, given: Option<Msat>) -> Result<Option<Msat>, AmountError> {
+pub fn amount(invoice: Option<Msat>, given: Option<Msat>) -> Result<Amount, AmountError> {
     match (invoice, given) {
         (None, None) => Err(AmountError::Missing),
         (None, Some(Msat(0))) => Err(AmountError::Zero),
-        (None, Some(given)) => Ok(Some(given)),
-        (Some(_), None) => Ok(None),
+        (None, Some(given)) => Ok(Amount::Given(given)),
+        (Some(invoice), None) => Ok(Amount::Invoice(invoice)),
         (Some(invoice), Some(given)) => Err(AmountError::Given { invoice, given }),
     }
 }
@@ -36,7 +52,7 @@ mod tests {
 
     #[test]
     fn an_invoice_that_names_its_amount_is_paid_that_amount() {
-        assert_eq!(amount(Some(Msat(5)), None), Ok(None));
+        assert_eq!(amount(Some(Msat(5)), None), Ok(Amount::Invoice(Msat(5))));
         assert_eq!(
             amount(Some(Msat(5)), Some(Msat(5))),
             Err(AmountError::Given {
@@ -48,7 +64,7 @@ mod tests {
 
     #[test]
     fn an_invoice_that_names_none_is_paid_the_requests() {
-        assert_eq!(amount(None, Some(Msat(7))), Ok(Some(Msat(7))));
+        assert_eq!(amount(None, Some(Msat(7))), Ok(Amount::Given(Msat(7))));
         assert_eq!(amount(None, None), Err(AmountError::Missing));
         assert_eq!(amount(None, Some(Msat(0))), Err(AmountError::Zero));
     }

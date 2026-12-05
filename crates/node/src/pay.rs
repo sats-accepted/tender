@@ -1,4 +1,4 @@
-//! Spec 00, Fee limits: a send whose routing fee is held to the user's limit. Spec 01,
+//! Spec 00, Fee limits: a send whose routing fee is held to its limit. Spec 01,
 //! Invoices and sends: a send returns once the node has it, is read back by its invoice, and
 //! the wallet records why its latest attempt failed.
 
@@ -17,7 +17,7 @@ use tokio::task::JoinError;
 use wallet_core::amount::Msat;
 use wallet_core::error::ErrorKind;
 use wallet_core::fee_limit::MaxRoutingFee;
-use wallet_core::send::{self, AmountError};
+use wallet_core::send::{self, Amount, AmountError};
 
 use crate::store::{Store, StoreError};
 use crate::{Channels, Wallet};
@@ -352,9 +352,10 @@ impl Wallet {
     }
 
     /// Sends to `invoice`, naming `amount` only for an invoice that names none, with routing
-    /// fees held to `max_fee`; returns once the node has accepted the send, not once it
-    /// settles. A send whose earlier attempt failed is tried again. A send the node refuses at
-    /// once, for no route among others, it records as failed.
+    /// fees held to `max_fee`, else to the configured limit, else to the default for the amount;
+    /// returns once the node has accepted the send, not once it settles. A send whose earlier
+    /// attempt failed is tried again. A send the node refuses at once, for no route among others,
+    /// it records as failed.
     ///
     /// # Errors
     ///
@@ -367,7 +368,7 @@ impl Wallet {
         &self,
         invoice: &Bolt11Invoice,
         amount: Option<Msat>,
-        max_fee: MaxRoutingFee,
+        max_fee: Option<MaxRoutingFee>,
     ) -> Result<Attempt, PayError> {
         let payment_hash = invoice.payment_hash();
         // First, so a send repeated after its invoice expired still finds the one it repeats.
@@ -384,6 +385,7 @@ impl Wallet {
                     AmountError::Zero => PayError::AmountZero { payment_hash },
                 }
             })?;
+        let max_fee = MaxRoutingFee::resolve(max_fee, self.max_routing_fee, amount.into());
         if invoice.is_expired() {
             return Err(PayError::Expired { payment_hash });
         }
@@ -420,8 +422,8 @@ impl Wallet {
         };
         let sending = invoice.clone();
         self.blocking(move |node| match amount {
-            None => node.bolt11_payment().send(&sending, Some(route)),
-            Some(amount) => {
+            Amount::Invoice(_) => node.bolt11_payment().send(&sending, Some(route)),
+            Amount::Given(amount) => {
                 node.bolt11_payment()
                     .send_using_amount(&sending, amount.0, Some(route))
             }

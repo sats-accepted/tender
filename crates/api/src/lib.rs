@@ -168,7 +168,8 @@ pub struct NewPayment {
     /// The amount to send, for an invoice that names none; left out for one that does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub amount_msat: Option<MsatString>,
-    /// The most the send pays in routing fees.
+    /// The most the send pays in routing fees; left out, the daemon's limit applies, else 1%
+    /// of the amount plus 50 sat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_routing_fee_msat: Option<MsatString>,
 }

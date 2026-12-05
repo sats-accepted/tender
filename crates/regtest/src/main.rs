@@ -63,8 +63,6 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
             );
             println!("export WALLET_LSP_ADDRESS='{}'", project.port("lsp", 9735)?);
             println!("export WALLET_LSP_NODE_ID='{}'", project.lsp_id()?);
-            // The harness LSP's 1% fee, with its 1,000 sat minimum, fits under 2,000 sat.
-            println!("export WALLET_MAX_LIQUIDITY_FEE_MSAT=2000000");
             let root = std::fs::canonicalize(ROOT)
                 .map_err(|error| format!("resolving {ROOT}: {error}"))?;
             let socket = root.join("api/walletd.sock");

@@ -22,7 +22,6 @@ use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 use wallet_api::time::rfc3339;
 use wallet_api::{Balance, MsatString, Node, ProblemDetails};
-use wallet_core::fee_limit::MaxRoutingFee;
 use wallet_node::{BalanceReport, Wallet};
 
 use self::problem::{HttpProblem, Problem};
@@ -32,31 +31,19 @@ use self::problem::{HttpProblem, Problem};
 pub struct Served {
     // Declared first, so it drops before the sender that says it has.
     wallet: Arc<Wallet>,
-    defaults: Defaults,
     /// Turns true as the daemon begins to stop, which ends every event stream.
     stopping: watch::Receiver<bool>,
     _held: mpsc::Sender<()>,
 }
 
-/// The fee limits the daemon is configured with, for a request that leaves one out.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct Defaults {
-    pub routing: Option<MaxRoutingFee>,
-}
-
 impl Served {
-    /// The handlers' share of `wallet`, of the daemon's default limits and of whether it is
-    /// stopping; the receiver closes once every copy has been dropped.
-    pub fn new(
-        wallet: Arc<Wallet>,
-        defaults: Defaults,
-        stopping: watch::Receiver<bool>,
-    ) -> (Self, mpsc::Receiver<()>) {
+    /// The handlers' share of `wallet` and of whether it is stopping; the receiver closes once
+    /// every copy has been dropped.
+    pub fn new(wallet: Arc<Wallet>, stopping: watch::Receiver<bool>) -> (Self, mpsc::Receiver<()>) {
         let (held, released) = mpsc::channel(1);
         (
             Self {
                 wallet,
-                defaults,
                 stopping,
                 _held: held,
             },

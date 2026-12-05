@@ -8,7 +8,6 @@ use wallet_core::amount::Msat;
 use wallet_core::fee_limit::{MaxLiquidityFee, MaxRoutingFee};
 use wallet_node::{DataDir, ElectrumUrl, Lsp, PublicKey, Settings, SocketAddress};
 
-use crate::api::Defaults;
 use crate::socket::{SocketPath, SocketPathError};
 
 /// The socket's path under `XDG_RUNTIME_DIR` when no `--socket` names one.
@@ -95,10 +94,11 @@ pub struct Config {
     #[arg(long, env = "WALLET_LSP_NODE_ID")]
     lsp_node_id: PublicKey,
     /// The most the LSP may charge for inbound liquidity on one receive, in millisatoshis
+    /// [default: 2000000]
     #[arg(long, env = "WALLET_MAX_LIQUIDITY_FEE_MSAT")]
-    max_liquidity_fee_msat: u64,
+    max_liquidity_fee_msat: Option<u64>,
     /// The most a send pays in routing fees, in millisatoshis, for a request that names no
-    /// limit
+    /// limit [default: 1% of the amount plus 50 sat]
     #[arg(long, env = "WALLET_MAX_ROUTING_FEE_MSAT")]
     max_routing_fee_msat: Option<u64>,
     /// Unix socket the API is served on [default: `$XDG_RUNTIME_DIR/wallet/walletd.sock`]
@@ -111,7 +111,6 @@ pub struct Config {
 pub struct Daemon {
     pub settings: Settings,
     pub socket: SocketPath,
-    pub defaults: Defaults,
 }
 
 #[derive(Debug, Eq, PartialEq, thiserror::Error)]
@@ -142,14 +141,15 @@ impl Config {
                     address: self.lsp_address,
                     node_id: self.lsp_node_id,
                 },
-                max_liquidity_fee: MaxLiquidityFee(Msat(self.max_liquidity_fee_msat)),
-            },
-            socket,
-            defaults: Defaults {
-                routing: self
+                max_liquidity_fee: self
+                    .max_liquidity_fee_msat
+                    .map(|msat| MaxLiquidityFee(Msat(msat)))
+                    .unwrap_or_default(),
+                max_routing_fee: self
                     .max_routing_fee_msat
                     .map(|msat| MaxRoutingFee(Msat(msat))),
             },
+            socket,
         })
     }
 }
@@ -186,7 +186,6 @@ mod tests {
             "--electrum-url=tcp://127.0.0.1:50001".to_string(),
             "--lsp-address=127.0.0.1:9735".to_string(),
             format!("--lsp-node-id={NODE_ID}"),
-            "--max-liquidity-fee-msat=2000000".to_string(),
         ]
     }
 
@@ -201,8 +200,14 @@ mod tests {
     }
 
     #[test]
-    fn flags_name_the_data_dir_the_chain_source_the_lsp_and_its_fee_limit() {
-        let daemon = with(&["--socket=/run/walletd.sock"]).daemon(None).unwrap();
+    fn flags_name_the_data_dir_the_chain_source_the_lsp_and_the_fee_limits() {
+        let daemon = with(&[
+            "--socket=/run/walletd.sock",
+            "--max-liquidity-fee-msat=1000000",
+            "--max-routing-fee-msat=5000",
+        ])
+        .daemon(None)
+        .unwrap();
         assert_eq!(
             daemon.settings,
             Settings {
@@ -212,9 +217,20 @@ mod tests {
                     address: "127.0.0.1:9735".parse().unwrap(),
                     node_id: NODE_ID.parse().unwrap(),
                 },
-                max_liquidity_fee: MaxLiquidityFee(Msat(2_000_000)),
+                max_liquidity_fee: MaxLiquidityFee(Msat(1_000_000)),
+                max_routing_fee: Some(MaxRoutingFee(Msat(5_000))),
             }
         );
+    }
+
+    #[test]
+    fn no_fee_limit_flag_leaves_the_librarys_defaults() {
+        let daemon = with(&["--socket=/run/walletd.sock"]).daemon(None).unwrap();
+        assert_eq!(
+            daemon.settings.max_liquidity_fee,
+            MaxLiquidityFee::default()
+        );
+        assert_eq!(daemon.settings.max_routing_fee, None);
     }
 
     #[test]
@@ -305,22 +321,7 @@ mod tests {
             "--electrum-url=tcp://127.0.0.1:50001",
             "--lsp-address=127.0.0.1:9735",
             &format!("--lsp-node-id={NODE_ID}"),
-            "--max-liquidity-fee-msat=2000000",
         ]);
         assert_eq!(refused.err().unwrap().kind(), ErrorKind::ValueValidation);
-    }
-
-    #[test]
-    fn no_liquidity_fee_limit_is_refused() {
-        let args: Vec<String> = required()
-            .into_iter()
-            .filter(|arg| !arg.starts_with("--max-liquidity-fee-msat"))
-            .collect();
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let refused = parsed(&args);
-        assert_eq!(
-            refused.err().unwrap().kind(),
-            ErrorKind::MissingRequiredArgument
-        );
     }
 }

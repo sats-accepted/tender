@@ -64,7 +64,8 @@ enum Command {
         /// The amount, in millisatoshis, for an invoice that names none
         #[arg(long)]
         amount_msat: Option<u64>,
-        /// The most to pay in routing fees, in millisatoshis [default: the daemon's]
+        /// The most to pay in routing fees, in millisatoshis [default: the daemon's, else 1% of
+        /// the amount plus 50 sat]
         #[arg(long, env = "WALLET_MAX_ROUTING_FEE_MSAT")]
         max_routing_fee_msat: Option<u64>,
     },

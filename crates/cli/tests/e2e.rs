@@ -3,7 +3,9 @@
 //! goes over that channel and the wallet pays over it, or one past its room after the daemon
 //! restarts is spliced into it, or one over its limit is refused. One bought before the
 //! channel opened and over its limit is failed back by the LSP, which opens no second channel.
-//! An LSP withholding more than it quoted is not driven.
+//! A freshly started wallet's send routes on the RGS snapshot alone, as the payer's invoice
+//! carries no route hint; with the RGS server down the wallet still receives, and that send is
+//! refused naming the server. An LSP withholding more than it quoted is not driven.
 
 use std::error::Error;
 use std::io::{BufRead, BufReader, Read};
@@ -25,6 +27,7 @@ struct Wallet {
     dirs: Dirs,
     log: PathBuf,
     lsp_id: String,
+    rgs_url: String,
 }
 
 /// The daemon's data dir and its socket's dir, removed on drop.
@@ -43,8 +46,9 @@ impl Drop for Dirs {
 }
 
 impl Wallet {
-    /// Creates a wallet with `tenderd init`, then starts `tenderd` on `project`.
-    fn new(project: &Project, lsp_id: &str) -> Result<Self, Box<dyn Error>> {
+    /// Creates a wallet with `tenderd init`, then starts `tenderd` on `project`, taking snapshots
+    /// of the network from `rgs_url`.
+    fn new(project: &Project, lsp_id: &str, rgs_url: &str) -> Result<Self, Box<dyn Error>> {
         let dirs = Dirs {
             data_dir: [env!("CARGO_TARGET_TMPDIR"), project.name()]
                 .iter()
@@ -69,12 +73,13 @@ impl Wallet {
             let stderr = String::from_utf8_lossy(&fs::read(&log)?).into_owned();
             return Err(format!("tenderd init exited {init}: {stderr}").into());
         }
-        let daemon = start(project, lsp_id, &dirs, &log)?;
+        let daemon = start(project, lsp_id, rgs_url, &dirs, &log)?;
         Ok(Self {
             daemon,
             dirs,
             log,
             lsp_id: lsp_id.to_owned(),
+            rgs_url: rgs_url.to_owned(),
         })
     }
 
@@ -87,7 +92,7 @@ impl Wallet {
             let stderr = String::from_utf8_lossy(&fs::read(&self.log)?).into_owned();
             return Err(format!("tenderd stopped with {stopped}: {stderr}").into());
         }
-        self.daemon = start(project, &self.lsp_id, &self.dirs, &self.log)?;
+        self.daemon = start(project, &self.lsp_id, &self.rgs_url, &self.dirs, &self.log)?;
         Ok(())
     }
 
@@ -120,6 +125,15 @@ impl Wallet {
         }
         Ok(String::from_utf8_lossy(&stdout).trim().to_string())
     }
+
+    /// Runs a command that must fail and returns what it wrote to stderr.
+    fn refused(&self, args: &[&str]) -> Result<String, Box<dyn Error>> {
+        let Output { status, stderr, .. } = self.command(args).output()?;
+        if status.success() {
+            return Err(format!("wallet {} succeeded", args.join(" ")).into());
+        }
+        Ok(String::from_utf8_lossy(&stderr).trim().to_string())
+    }
 }
 
 /// `just e2e` builds it beside the CLI.
@@ -127,11 +141,12 @@ fn tenderd() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_tender")).with_file_name("tenderd")
 }
 
-/// Starts `tenderd` on `project` and the wallet in `dirs`, logging to `log`, and waits until
-/// it serves its socket.
+/// Starts `tenderd` on `project` and the wallet in `dirs`, with snapshots from `rgs_url`,
+/// logging to `log`, and waits until it serves its socket.
 fn start(
     project: &Project,
     lsp_id: &str,
+    rgs_url: &str,
     dirs: &Dirs,
     log: &Path,
 ) -> Result<Running, Box<dyn Error>> {
@@ -144,10 +159,7 @@ fn start(
             )
             .env("TENDER_LSP_ADDRESS", project.port("lsp", 9735)?.to_string())
             .env("TENDER_LSP_NODE_ID", lsp_id)
-            .env(
-                "TENDER_RGS_URL",
-                format!("http://{}", project.port("rgs", 8080)?),
-            )
+            .env("TENDER_RGS_URL", rgs_url)
             .env("TENDER_SOCKET", &dirs.socket)
             .stderr(fs::OpenOptions::new().append(true).open(log)?)
             .spawn()?,
@@ -280,14 +292,21 @@ fn opened_by_lsp(project: &Project) -> Result<Vec<serde_json::Value>, Box<dyn Er
         .collect())
 }
 
-/// A network with a wallet on it that has no channel yet.
-fn fresh() -> Result<(Project, Wallet), Box<dyn Error>> {
+/// A network with the payer connected to the LSP, and the LSP's node ID.
+fn connected() -> Result<(Project, String), Box<dyn Error>> {
     let project = Project::up()?;
     project.bootstrap()?;
     let lsp_id = project.lsp_id()?;
     project.connect_payer(&lsp_id)?;
+    Ok((project, lsp_id))
+}
+
+/// A network with a wallet on it that has no channel yet.
+fn fresh() -> Result<(Project, Wallet), Box<dyn Error>> {
+    let (project, lsp_id) = connected()?;
     project.serve_gossip(&lsp_id)?;
-    let wallet = Wallet::new(&project, &lsp_id)?;
+    let rgs_url = format!("http://{}", project.port("rgs", 8080)?);
+    let wallet = Wallet::new(&project, &lsp_id, &rgs_url)?;
     Ok((project, wallet))
 }
 
@@ -532,6 +551,31 @@ fn a_buy_made_before_the_channel_and_over_its_value_is_spliced_into_it()
     assert_eq!(
         wallet.run(&["balance"])?,
         "108000000 msat spendable, 0 msat pending"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs Docker and just images; run with just e2e"]
+fn with_the_rgs_server_down_a_cold_start_receives_and_a_send_no_hint_reaches_names_it()
+-> Result<(), Box<dyn Error>> {
+    let (project, lsp_id) = connected()?;
+    // No RGS server: nothing listens on port 1.
+    let rgs_url = "http://127.0.0.1:1";
+    let wallet = Wallet::new(&project, &lsp_id, rgs_url)?;
+
+    // A receive needs no graph.
+    assert_eq!(receive(&wallet, &project, FIRST_MSAT)?, FIRST_RECEIVED);
+
+    // The payer's invoice has no route hint, so only a snapshot would reach it.
+    let invoice = project.node("payer", &["bolt11-receive", "10000sat", "-d", "e2e"])?;
+    let invoice = invoice["invoice"]
+        .as_str()
+        .ok_or("the payer gave no invoice")?;
+    let refused = wallet.refused(&["pay", invoice])?;
+    assert!(
+        refused.contains("/problems/no-snapshot") && refused.contains(rgs_url),
+        "{refused}"
     );
     Ok(())
 }

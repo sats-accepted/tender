@@ -875,7 +875,7 @@ and the RGS server built by Nix at the commits the specs pin (<a href="../nix/re
 The RGS server snapshots once gossip settles and then every three hours, so the harness starts
 it once the payer's channel is in the LSP's graph (<code class="commit">c663853</code>).
 <code>tenderd</code> runs on the host, and the test drives it through the CLI
-(<a href="../crates/cli/tests/e2e.rs"><code>e2e.rs</code></a>). Four scenarios run:
+(<a href="../crates/cli/tests/e2e.rs"><code>e2e.rs</code></a>). Five scenarios run:
 two receives (the second fitting the first's channel), a send across the LSP routed on the
 snapshot, a final balance
 of 51,000 sat received less 10,001 sent, and a check via <code>tender channels</code> and the
@@ -883,9 +883,12 @@ LSP's listing that the one channel is zero-conf with zero-fee commitments
 (<code class="commit">5758c01</code>); a receive past the channel's inbound room after a restart
 that splices into the one channel and locks before any block is mined
 (<code class="commit">63ce1a0</code>, <code class="commit">96b6207</code>); a receive larger
-than the channel opened with, spliced in and paid (<code class="commit">322c8a9</code>); and a buy made before the channel opened and
+than the channel opened with, spliced in and paid (<code class="commit">322c8a9</code>); a buy made before the channel opened and
 larger than it, spliced in once the channel is usable rather than opening a second channel
-(<code class="commit">2a9f00e</code>, <code class="commit">322c8a9</code>).</p>
+(<code class="commit">2a9f00e</code>, <code class="commit">322c8a9</code>); and a cold start
+with the RGS server down, which still receives, then sends to the payer, whose invoice
+carries no route hint, and is refused naming the server
+(<code class="commit">617378f</code>).</p>
 <p>Any session may run <code>just e2e</code> at any time. <code>just net-up</code> gives a
 checkout its own long-running network to drive by hand with <code>just tender</code> and
 <code>just tenderd</code>, once <code>just tenderd init</code> has created its wallet.</p>

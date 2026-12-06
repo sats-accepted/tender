@@ -227,7 +227,7 @@ impl Project {
     pub fn take_down(state: &Path) -> Result<(), Error> {
         let saved = Saved::read(state)?;
         if let Ok(project) = saved.project() {
-            project.compose(&["down", "-v", "--remove-orphans", "-t", "0"])?;
+            project.down()?;
         }
         if let Some(network) = &saved.network {
             let line = format!("docker network rm {network}");
@@ -478,6 +478,15 @@ impl Project {
         self.mine(6)
     }
 
+    /// Removes the project's containers and volumes. With the compose file, `down` leaves out the
+    /// services of a profile that is not active, the RGS server's among them.
+    fn down(&self) -> Result<String, Error> {
+        self.compose_with(
+            &[("COMPOSE_PROFILES", "*")],
+            &["down", "-v", "--remove-orphans", "-t", "0"],
+        )
+    }
+
     fn compose(&self, args: &[&str]) -> Result<String, Error> {
         self.compose_with(&[], args)
     }
@@ -503,7 +512,7 @@ impl Drop for Project {
         if self.slot.is_none() {
             return;
         }
-        if let Err(error) = self.compose(&["down", "-v", "--remove-orphans", "-t", "0"]) {
+        if let Err(error) = self.down() {
             // Past libtest's capture, which keeps eprintln! from a test that passed.
             let _ = writeln!(
                 io::stderr(),

@@ -93,7 +93,7 @@ footer { margin-top: 3rem; font-size: .9rem; color: var(--muted); }
 <h1>Tender, explained</h1>
 <p class="lede">How self-custodial Lightning for merchants, with one channel and one balance, is
 put together, why it is built this way, and where it sits among Lightning wallets.</p>
-<p class="stamp">Checked against the code at <code class="commit" id="checked-against">823e400</code>. The
+<p class="stamp">Checked against the code at <code class="commit" id="checked-against">0a5964e</code>. The
 <a href="../specs/00-overview.md">specs</a> hold the rules and their Evidence; this page is
 the map.</p>
 </header>
@@ -797,7 +797,8 @@ strings. Errors are RFC 9457 Problem Details, one <code>type</code> per failure 
 library error reports its own failure kind (<a href="../crates/core/src/error.rs"><code>ErrorKind</code></a>),
 which the daemon maps to a status saying who can fix it: <code>422</code> for a rule (a fee
 over its limit), <code>409</code> for the wallet's state (no channel yet), <code>503</code> for
-something that may pass (the LSP out of reach), <code>500</code> for the wallet's own fault
+something that may pass (the LSP out of reach, or no route before the RGS server gives a first
+snapshot), <code>500</code> for the wallet's own fault
 (<a href="../crates/daemon/src/api/problem.rs"><code>problem.rs</code></a>). Wire types live
 in <a href="../crates/api/src/lib.rs"><code>tender-api</code></a> and stay at each end's
 boundary: the daemon converts from library types on send, and the CLI converts responses and
@@ -1020,16 +1021,19 @@ to know (<code class="commit">62d95b7</code>).</p>
 <p><strong>Chosen:</strong> both ends pin LDK Node at one base revision on LDK 0.3-rc4, because
 splicing moved feature bits between LDK 0.2 and 0.3 and ends on different revisions can fail to
 splice; the wallet's LDK Node may add patches that change nothing said to a peer, such as its
-RGS download timeout (<code class="commit">823e400</code>).
+RGS download timeout, a caller-run RGS sync and a send's <code>RouteNotFound</code>
+(<code class="commit">823e400</code>, <code class="commit">617378f</code>).
 Our three forks (all on branch <code>wallet-0.3</code>, to be offered upstream) carry the
 pieces upstream lacks: rust-lightning adds the hardened LSPS2 splice-in state machine,
 per-attempt splice IDs, caller-chosen HTLC failure reasons, persisted
 <code>pending_reestablish_forwards</code> and an in-flight cap that follows splices; LDK Node
 adds <code>ldk-node#1231</code>, <code>PaymentReceiveFailed</code> (variant 255), splice
-min-depth knobs and the LSPS2 splice-in service, which splices by the client's advertised cap
+min-depth knobs, the LSPS2 splice-in service, which splices by the client's advertised cap,
+and the wallet's RGS patches
 (<a href="../crates/node/Cargo.toml"><code>node/Cargo.toml</code></a>,
 <code class="commit">fec6e02</code>, <code class="commit">c44705f</code>,
-<code class="commit">322c8a9</code>); and LDK Server
+<code class="commit">322c8a9</code>, <code class="commit">823e400</code>,
+<code class="commit">617378f</code>); and LDK Server
 builds against it without default <code>chain-electrum</code> and exposes
 <code>splice_fallback</code> and the splice min-depth settings
 (<a href="../flake.nix"><code>flake.nix</code></a>).

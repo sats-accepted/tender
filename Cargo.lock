@@ -859,7 +859,7 @@ dependencies = [
 [[package]]
 name = "ldk-node"
 version = "0.8.0+git"
-source = "git+https://github.com/amackillop/ldk-node?rev=1f28536ea74cf567c5b7d1a66948977fa7fdf651#1f28536ea74cf567c5b7d1a66948977fa7fdf651"
+source = "git+https://github.com/amackillop/ldk-node?rev=477417ed72a9962333fba0e62c98f9f02c765abc#477417ed72a9962333fba0e62c98f9f02c765abc"
 dependencies = [
  "async-trait",
  "base64 0.22.1",

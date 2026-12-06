@@ -227,7 +227,9 @@ that can dial a Unix socket.
   expired invoice, the
   node's own refusal of a send), `503` while the wallet cannot answer for
   now (no channel with the LSP usable after the wait for it, the LSP out
-  of reach or its liquidity request failing, the wallet stopping), and `500`
+  of reach or its liquidity request failing, a send the node refused with
+  no snapshot of the network after the RGS server failed to give one
+  (spec 00, Routing), the wallet stopping), and `500`
   for a failure of the wallet's own, such as its node's payment store
   failing to read. LDK Node answers an LSPS2
   request that timed out and one the LSP made no offer for, such as an
@@ -450,7 +452,8 @@ its BOLT11 send, read on 2026-11-19, and the lines cited at LDK Node
   `DuplicatePayment`; when LDK refuses the send as it begins, other than
   as a duplicate, it records the payment `Failed` and returns
   `PaymentSendingFailed` (`send_internal`, `src/payment/bolt11.rs:156-254`
-  at `ef03aee`).
+  at `ef03aee`), or `RouteNotFound` for no route at the fork's `4bd5aaa`
+  (spec 00, Evidence).
 - LDK Node's LSPS2 client answers a request the LSP did not answer in time
   with `Error::LiquidityRequestFailed` (`src/liquidity/client/lsps2/mod.rs:904-916`
   for the fee request, `961-973` for the buy, at `ef03aee`), the error it

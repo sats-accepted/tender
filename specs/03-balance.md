@@ -256,7 +256,7 @@ rust-lightning: a contribution goes only into a splice its owner initiates.
   - One whose amount is within it, but whose amount plus routing-fee limit
     is not, is sent. If the node refuses it as it begins (`422`, spec 01),
     the refusal names that limit beside the routing-fee limit, since
-    either may be why: LDK Node does not say that no route fit (spec 00,
+    either may be why: LDK says that no route fit, not which limit (spec 00,
     Evidence). A later attempt's failure carries LDK's reason only.
 - `pending_msat` is the sum of `pending`, a list of parts, each with
   `amount_msat` and a `reason`:

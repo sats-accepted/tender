@@ -235,6 +235,18 @@ Questions).
 - Each snapshot download has LDK Node's 5 s unless the library's settings
   give it longer: a full snapshot over a slow link takes longer than that
   (Evidence).
+- A send made before any snapshot is applied, by a wallet with a channel,
+  first syncs one, or takes the outcome of a sync already in flight, while
+  it waits for the channel with the LSP. So it waits up to the download
+  timeout while the server cannot be reached: without a snapshot the send
+  has no graph to route on. A snapshot with no update leaves none applied
+  (Evidence), so on such a network every send syncs first.
+- If the sync fails and leaves no snapshot, the send still goes ahead on
+  what the invoice's route hints reach, since a payee one hop past the LSP
+  needs no graph: the wallet refuses up front only what cannot succeed, as
+  spec 03 does for a send within the in-flight cap. If the node then finds
+  no route, the refusal names the RGS server, with the sync's failure as
+  its cause.
 
 ### Waking a mobile surface
 
@@ -320,7 +332,7 @@ service.
 | LSP goes silent after the wallet revealed the preimage of a payment it received | The payment shows as received but the channel stops updating | At risk: the LSP can wait for the payment's expiry and claim it on chain, and the wallet cannot confirm its own commitment and claim first without coins for the child transaction (Open Questions) |
 | LSP quotes over the liquidity-fee limit | The receive is refused before an invoice exists, with the limit only; the quote is not known to the wallet (Open Questions) | Nothing moved |
 | The amount is outside every quote's payment-size range | The receive is refused before an invoice exists, as a failed liquidity request; the range is not known to the wallet (Open Questions) | Nothing moved |
-| No route to the payee within the routing-fee limit | The send is refused with the limit; LDK Node does not say that no route fit (Evidence) | Nothing moved |
+| No route to the payee within the routing-fee limit | The send is refused with the limit and the node's "no route"; LDK does not say which limit stopped the route (Evidence). On a cold start with no snapshot, see RGS snapshot unavailable | Nothing moved |
 | The channel to the LSP is not reestablished after the node starts (a daemon start, a mobile wake) | A send or receive waits briefly for it, then is refused; a receive never buys a second channel for it | Nothing moved |
 | LSP withholds more than it quoted | The payment is failed back, and the wallet raises an event naming the fee withheld and the fee quoted; the invoice stays open for a retry (spec 01) | The payer keeps it; the LSP's splice or channel, if made, holds only the LSP's funds |
 | The wallet disconnects or rejects the open before it is signed, or the splice fails before `tx_signatures` | The LSP fails the payment back at once. bLIP-52 §5 for an open and lightning/blips#65 for a splice ask for `temporary_channel_failure`, so the payer can retry; LDK fails an intercepted payment with `unknown_next_peer`, a permanent failure, so a payer may give up instead (Evidence, Open Questions) | The payer keeps it |
@@ -334,7 +346,7 @@ service.
 | LSP double-spends a zero-confirmation open | The new channel and the payment received through it disappear | The LSP. This is the trust the wallet places in it, and the reason it is placed in the LSP only |
 | LSP double-spends its input to a zero-confirmation splice, on purpose or because it reused a coin it had not reserved | The splice never confirms. The old funding output is still unspent, but the wallet's commitments on it were revoked by the updates made after the splice locked, so the channel can only be closed by the LSP or on a revoked state | The LSP can take the whole channel balance, not only what the splice added (inference from how splicing reuses commitment numbers; not traced in LDK's code) |
 | The wallet broadcasts a revoked state | Nothing; only a buggy or malicious wallet does this | The LSP claims the state's outputs with the revocation key. With no reserve the wallet's side of that state may be empty, so the wallet risks nothing by trying: this is the risk the LSP accepts for its clients |
-| RGS snapshot unavailable | Sends route on the last snapshot applied, or fail with a named error on a cold start | Unaffected |
+| RGS snapshot unavailable | Sends route on the last snapshot applied. On a cold start a send routes on the invoice's route hints alone, and one they do not reach is refused, naming the RGS server and why the sync failed (Routing) | Unaffected |
 | Wallet state lost, seed kept | See Open Questions | See Open Questions |
 
 ## Constraints
@@ -862,7 +874,9 @@ read on 2026-11-22 or later say so.
   LDK Node
   `179b4b2`'s `Bolt11Payment::send` reports every failure LDK's sender
   returns but a duplicate, no route included, as `PaymentSendingFailed`, and
-  records the payment as failed (`src/payment/bolt11.rs:276-298`); it refuses
+  records the payment as failed (`src/payment/bolt11.rs:276-298`); the
+  fork's `4bd5aaa` reports no route as `RouteNotFound` instead (below). It
+  refuses
   an invalid invoice or amount, and a stopped node, before that. On the harness, a node
   sending right after it starts, before its channel with the LSP is
   reestablished, fails with `RouteNotFound`.
@@ -892,7 +906,7 @@ read on 2026-11-22 or later say so.
   covers all of them (`2103-2126`). Inference: a wallet that
   reads the store on each event, and takes failures from that event, sees
   every settlement and every failure without polling.
-- The wallet's LDK Node is `1f28536` (read 2026-12-06) on the maintainer's
+- The wallet's LDK Node is `477417e` (read 2026-12-06) on the maintainer's
   fork (`github.com/amackillop/ldk-node`, branch `wallet-0.3`): upstream
   main `0fc5565` plus cherry-picked `ldk-node#1231` (`6d99f4d`, bumping LDK
   to v0.3.0-rc4), the `PaymentReceiveFailed` event (`Event` variant 255),
@@ -905,8 +919,11 @@ read on 2026-11-22 or later say so.
   (avoiding a 3.2.1 regression in 8 upstream wallet unit tests), and an
   LSPS2 service that splices a buy when the client's advertised in-flight
   cap carries it (`681da29`), and `set_gossip_source_rgs_with_timeout`, a
-  builder option for the RGS download timeout that changes nothing said
-  to a peer (`1f28536`). It resolves the maintainer's rust-lightning fork
+  builder option for the RGS download timeout (`1f28536`),
+  `Node::sync_rgs` (`97ff84a`, joining a sync in flight since `477417e`)
+  and `Error::RouteNotFound` (`4bd5aaa`), all
+  changing nothing said to a peer. It
+  resolves the maintainer's rust-lightning fork
   `d94367cbb`
   (`github.com/amackillop/rust-lightning`, branch `wallet-0.3`, based on
   upstream `0.3` head `97abf4cf1` / v0.3.0-rc4), which adds per-attempt
@@ -1054,7 +1071,7 @@ read on 2026-11-22 or later say so.
   `681da29`), so the harness serves `symlinks/v2/` through nginx with the
   suffix added. On the harness (2026-12-06), `/0` is a version 2 snapshot
   that holds the payer's announced channel.
-- LDK Node `1f28536` syncs RGS in a background task that `start` spawns:
+- LDK Node `477417e` syncs RGS in a background task that `start` spawns:
   at once, then every hour (`RGS_SYNC_INTERVAL`, `src/config.rs:181`;
   `src/lib.rs:483-519`). Each download has 5 s (`RGS_SYNC_TIMEOUT_SECS`,
   `src/config.rs:203`) unless the builder sets another
@@ -1066,6 +1083,31 @@ read on 2026-11-22 or later say so.
   `tenderd` applies the snapshot as it starts: "Processing RGS update from
   1796558400 with 2 nodes, 1 channel announcements and 2 channel
   updates."
+- The fork's `Node::sync_rgs` (`97ff84a`) syncs at once and returns the
+  result: `NotRunning` on a stopped node, `GossipUpdateTimeout` for any
+  failed request (a refused connection included), `GossipUpdateFailed`
+  for a non-200 answer or a snapshot that does not apply. A lock in the
+  RGS gossip source, held for a whole sync, makes it wait out a sync in
+  flight, and the fork's `477417e` then returns that sync's outcome
+  rather than syncing again. Its test (`sync_rgs_reports_its_outcome`)
+  checks both outcomes, and that a call made while the background sync
+  waits on the server sends no request of its own.
+- Upstream LDK Node turns every `RetryableSendFailure` other than
+  `DuplicatePayment` (`RouteNotFound`, `PaymentExpired`,
+  `OnionPacketSizeExceeded`) into one `Error::PaymentSendingFailed`, after
+  recording the payment failed (`src/payment/bolt11.rs:228-249` at
+  upstream main `6e2c21e`), so its caller cannot tell no route from the
+  others. The
+  fork's `4bd5aaa` returns `Error::RouteNotFound` for `RouteNotFound` on a
+  bolt11 or spontaneous send, still recording the payment failed first.
+  LDK's router reports no route without saying whether a fee limit or a
+  channel's liquidity ruled the routes out.
+- An RGS client records a snapshot's timestamp only once the snapshot
+  holds an update: one with none returns before
+  `set_last_rapid_gossip_sync_timestamp`
+  (`lightning-rapid-gossip-sync/src/processing.rs:357-359, 488` at
+  `d94367cbb`). Inference: on a network whose snapshot has no update, the
+  wallet syncs again before each send.
 - A full snapshot from `rapidsync.lightningdevkit.org` took 9 to 68 s to
   download on an ESP32-P4 over Wi-Fi, so LDK Node's 5 s timeout failed
   every first sync, and 120 s let one finish in 18 s (the commit message of
@@ -1127,7 +1169,8 @@ read on 2026-11-22 or later say so.
   LDK Node hook that refuses an inbound channel by type, or a check once the
   channel exists and what the wallet does on a mismatch.
 - **Leaving the forks.** The LSP runs the fork's LDK Node `681da29` and the
-  wallet `1f28536`, which adds the RGS download timeout, both on the fork's
+  wallet `477417e`, which adds the RGS download timeout, `sync_rgs` and
+  `RouteNotFound`, both on the fork's
   rust-lightning `d94367cbb` (branch `wallet-0.3`), and the LSP runs LDK
   Server `ba5c446` (Evidence). Settled when upstream rust-lightning
   takes the in-flight cap that follows splices (with
@@ -1140,7 +1183,8 @@ read on 2026-11-22 or later say so.
   `settled_fee_payment_htlcs` at odd TLV `1_000_001`), upstream LDK Node
   takes `ldk-node#1231`, `PaymentReceiveFailed`, the splice min-depth knobs,
   the LSPS2 splice-in service with its planner by the advertised cap, and
-  `set_gossip_source_rgs_with_timeout`, and upstream LDK Server pins a revision
+  `set_gossip_source_rgs_with_timeout`, `sync_rgs` and `RouteNotFound`,
+  and upstream LDK Server pins a revision
   with all of it and reads those settings. Either end's move needs its event
   queue drained first (variant 255) and no in-flight splices or pending
   reestablish forwards serialized under fork-only TLV types.
@@ -1170,10 +1214,5 @@ read on 2026-11-22 or later say so.
   always-on daemon can afford gossip from peers and a chain source of its
   own, where a phone cannot. Settled per row, by the spec that owns it,
   when a surface asks.
-- **A failed snapshot on a cold start.** LDK Node logs a failed RGS sync
-  and nothing else, and `start` does not wait for the first one
-  (Evidence), so the wallet cannot tell a cold start whose sync failed
-  from one whose sync is still running. Failure Modes asks for a named
-  error then; what LDK Node should give the wallet to raise it is open.
 - **Trampoline.** Phoenix routes through its LSP and needs no gossip. Whether
   LDK's trampoline support would let the wallet skip RGS is unchecked.

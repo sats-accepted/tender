@@ -4,23 +4,24 @@
 
 use std::fmt;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Duration;
 
-use ldk_node::NodeError;
 use ldk_node::lightning::events::PaymentFailureReason;
 use ldk_node::lightning::ln::channelmanager::PaymentId;
 use ldk_node::lightning::routing::router::RouteParametersConfig;
 use ldk_node::lightning_invoice::Bolt11Invoice;
 use ldk_node::lightning_types::payment::PaymentHash;
 use ldk_node::payment::{PaymentDetails, PaymentDirection, PaymentStatus};
+use ldk_node::{Node, NodeError};
 use tender_core::amount::Msat;
 use tender_core::error::ErrorKind;
 use tender_core::fee_limit::MaxRoutingFee;
 use tender_core::send::{self, Amount, AmountError};
-use tokio::task::JoinError;
+use tokio::task::{JoinError, JoinHandle};
 
 use crate::store::{Store, StoreError};
-use crate::{Channels, Wallet};
+use crate::{Channels, RgsUrl, Wallet, joined};
 
 /// Why LDK gave up on a payment, as it said, if it said.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -117,6 +118,17 @@ pub enum PayError {
     FailureNotText { payment_hash: PaymentHash },
     #[error("no channel to send payment {payment_hash} over; receive first")]
     NoChannel { payment_hash: PaymentHash },
+    #[error(
+        "sending payment {payment_hash} within {max_fee}: no route on the invoice's route hints \
+         alone, and no snapshot of the network from {rgs_url}"
+    )]
+    NoSnapshot {
+        payment_hash: PaymentHash,
+        max_fee: MaxRoutingFee,
+        rgs_url: RgsUrl,
+        #[source]
+        source: NodeError,
+    },
     #[error("payment {payment_hash}: the node is not running")]
     NotRunning {
         payment_hash: PaymentHash,
@@ -137,7 +149,7 @@ pub enum PayError {
         #[source]
         source: JoinError,
     },
-    /// LDK Node reports a send with no route within the fee, among others, as one failure.
+    /// The node refused the send as it began; for no route, LDK does not say which limit.
     #[error("sending payment {payment_hash} within {max_fee}")]
     Send {
         payment_hash: PaymentHash,
@@ -178,7 +190,8 @@ impl PayError {
             | Self::FailureNotText { .. }
             | Self::Payment { .. }
             | Self::Store(_) => ErrorKind::Internal,
-            Self::NotRunning { .. }
+            Self::NoSnapshot { .. }
+            | Self::NotRunning { .. }
             | Self::ReadShutdown { .. }
             | Self::Shutdown { .. }
             | Self::Unusable { .. } => ErrorKind::Transient,
@@ -283,6 +296,43 @@ fn read_error(payment_hash: PaymentHash, source: NodeError) -> PayError {
     }
 }
 
+fn snapshot_applied(node: &Node) -> bool {
+    node.status().latest_rgs_snapshot_timestamp.is_some()
+}
+
+/// Translates the node's refusal of a send into the library's error; `sync_failure` is why a
+/// first snapshot could not be synced from `rgs_url`, if none is applied.
+fn refused(
+    payment_hash: PaymentHash,
+    max_fee: MaxRoutingFee,
+    rgs_url: &RgsUrl,
+    sync_failure: Option<NodeError>,
+    source: NodeError,
+) -> PayError {
+    match (source, sync_failure) {
+        (source @ NodeError::DuplicatePayment, _) => PayError::DuplicateRaced {
+            payment_hash,
+            max_fee,
+            source,
+        },
+        (source @ NodeError::NotRunning, _) => PayError::NotRunning {
+            payment_hash,
+            source,
+        },
+        (NodeError::RouteNotFound, Some(sync_failure)) => PayError::NoSnapshot {
+            payment_hash,
+            max_fee,
+            rgs_url: rgs_url.clone(),
+            source: sync_failure,
+        },
+        (source, _) => PayError::Send {
+            payment_hash,
+            max_fee,
+            source,
+        },
+    }
+}
+
 /// Why the latest attempt at the send for `payment_hash` failed, as recorded; blocking.
 fn recorded_failure(store: &Store, payment_hash: PaymentHash) -> Result<Option<Reason>, PayError> {
     let Some(code) = store.send_failure(payment_hash).map_err(PayError::Store)? else {
@@ -312,6 +362,17 @@ impl Wallet {
             })?
             .map_err(|source| read_error(payment_hash, source))?;
         Ok(record(payment_hash, details.as_ref()))
+    }
+
+    /// Syncs a first snapshot of the network on the blocking pool; why it failed, if it left none.
+    fn sync_first_snapshot(&self) -> JoinHandle<Option<NodeError>> {
+        let node = Arc::clone(&self.node);
+        self.runtime.spawn_blocking(move || {
+            // A sync can apply one and then fail fetching what changed since.
+            node.sync_rgs()
+                .err()
+                .filter(|error| *error != NodeError::NotRunning && !snapshot_applied(&node))
+        })
     }
 
     /// The send to the invoice for `payment_hash`, as the node's store has it, with why its
@@ -355,15 +416,16 @@ impl Wallet {
     /// fees held to `max_fee`, else to the configured limit, else to the default for the amount;
     /// returns once the node has accepted the send, not once it settles. A send whose earlier
     /// attempt failed is tried again. A send the node refuses at once, for no route among others,
-    /// it records as failed.
+    /// it records as failed. With no snapshot of the network applied, it first syncs one, and
+    /// sends on the invoice's route hints if that fails.
     ///
     /// # Errors
     ///
     /// A send to the invoice is pending or succeeded, it is the wallet's own, the amount is
     /// named where the invoice names its own or missing or zero where it names none, the
     /// invoice has expired, there is no usable channel, the record of why an earlier attempt
-    /// failed cannot be removed, the node refuses the send, the store cannot be read, or the
-    /// runtime shuts down.
+    /// failed cannot be removed, the node refuses the send (naming the RGS server if no snapshot
+    /// could be synced), the store cannot be read, or the runtime shuts down.
     pub async fn send(
         &self,
         invoice: &Bolt11Invoice,
@@ -393,6 +455,9 @@ impl Wallet {
             payment_hash,
             source,
         };
+        // Runs while the channel is awaited, and alone if the send stops there.
+        let cold = !snapshot_applied(&self.node) && !self.node.list_channels().is_empty();
+        let syncing = cold.then(|| self.sync_first_snapshot());
         match self.channels().await.map_err(shutdown)? {
             Channels::None => return Err(PayError::NoChannel { payment_hash }),
             Channels::Unusable { waited } => {
@@ -403,7 +468,11 @@ impl Wallet {
             }
             Channels::Usable(_) => {}
         }
-        // Again, after the wait: the invoice can expire, and another send can begin.
+        let sync_failure = match syncing {
+            Some(task) => joined(task).await.map_err(shutdown)?,
+            None => None,
+        };
+        // Again, after the waits: the invoice can expire, and another send can begin.
         if invoice.is_expired() {
             return Err(PayError::Expired { payment_hash });
         }
@@ -430,21 +499,10 @@ impl Wallet {
         })
         .await
         .map_err(shutdown)?
-        .map_err(|source| match source {
-            NodeError::DuplicatePayment => PayError::DuplicateRaced {
-                payment_hash,
-                max_fee,
-                source,
-            },
-            NodeError::NotRunning => PayError::NotRunning {
-                payment_hash,
-                source,
-            },
-            source => PayError::Send {
-                payment_hash,
-                max_fee,
-                source,
-            },
+        .map_err(|source| {
+            // Another sync may have applied one since.
+            let sync_failure = sync_failure.filter(|_| !snapshot_applied(&self.node));
+            refused(payment_hash, max_fee, &self.rgs_url, sync_failure, source)
         })?;
         Ok(attempt)
     }
@@ -677,5 +735,68 @@ mod tests {
         for (error, expected) in cases {
             assert_eq!(error.kind(), expected, "{error}");
         }
+    }
+
+    fn rgs_url() -> RgsUrl {
+        "http://127.0.0.1:1".parse().unwrap()
+    }
+
+    #[test]
+    fn no_route_after_a_failed_first_snapshot_names_the_rgs_server() {
+        let error = refused(
+            HASH,
+            MaxRoutingFee(Msat(1)),
+            &rgs_url(),
+            Some(NodeError::GossipUpdateTimeout),
+            NodeError::RouteNotFound,
+        );
+        assert!(
+            matches!(
+                &error,
+                PayError::NoSnapshot {
+                    rgs_url,
+                    source: NodeError::GossipUpdateTimeout,
+                    ..
+                } if rgs_url.to_string() == "http://127.0.0.1:1"
+            ),
+            "{error:?}"
+        );
+        // The server may answer the next sync.
+        assert_eq!(error.kind(), ErrorKind::Transient);
+    }
+
+    #[test]
+    fn a_send_refused_with_a_snapshot_or_with_a_route_names_no_rgs_server() {
+        let send = |sync_failure, source| {
+            refused(
+                HASH,
+                MaxRoutingFee(Msat(1)),
+                &rgs_url(),
+                sync_failure,
+                source,
+            )
+        };
+        assert!(matches!(
+            send(None, NodeError::RouteNotFound),
+            PayError::Send { .. }
+        ));
+        assert!(matches!(
+            send(
+                Some(NodeError::GossipUpdateTimeout),
+                NodeError::PaymentSendingFailed
+            ),
+            PayError::Send { .. }
+        ));
+        assert!(matches!(
+            send(
+                Some(NodeError::GossipUpdateTimeout),
+                NodeError::DuplicatePayment
+            ),
+            PayError::DuplicateRaced { .. }
+        ));
+        assert!(matches!(
+            send(Some(NodeError::GossipUpdateTimeout), NodeError::NotRunning),
+            PayError::NotRunning { .. }
+        ));
     }
 }

@@ -102,6 +102,7 @@ pub(super) enum WalletProblem {
     LiquidityRequestFailed,
     LspUnavailable,
     NoChannel,
+    NoSnapshot,
     OwnInvoice,
     PaymentExists,
     PaymentsUnreadable,
@@ -128,6 +129,7 @@ impl WalletProblem {
             Self::LiquidityRequestFailed => "liquidity-request-failed",
             Self::LspUnavailable => "lsp-unavailable",
             Self::NoChannel => "no-channel",
+            Self::NoSnapshot => "no-snapshot",
             Self::OwnInvoice => "own-invoice",
             Self::PaymentExists => "payment-exists",
             Self::PaymentsUnreadable => "payments-unreadable",
@@ -154,6 +156,7 @@ impl WalletProblem {
             Self::LiquidityRequestFailed => "Buying liquidity from the LSP failed",
             Self::LspUnavailable => "The LSP is not reachable",
             Self::NoChannel => "The wallet has no channel yet",
+            Self::NoSnapshot => "No route without a snapshot of the network",
             Self::OwnInvoice => "The invoice is the wallet's own",
             Self::PaymentExists => "A send to this invoice is pending or succeeded",
             Self::PaymentsUnreadable => "The node's payments cannot be read",
@@ -196,6 +199,12 @@ impl WalletProblem {
             }
             Self::LspUnavailable => "The wallet cannot reach the LSP; ask again once it can.",
             Self::NoChannel => "Receive a payment first: the first receive opens the channel.",
+            Self::NoSnapshot => {
+                "The wallet could not fetch its first snapshot of the network from its RGS server, \
+                 and found no route on the invoice's route hints alone. Ask again once the server \
+                 answers; if the hints reach the payee, the fee limit or the channel's balance may \
+                 be why."
+            }
             Self::OwnInvoice => "Pay an invoice another wallet made.",
             Self::PaymentExists => "Read the send at the path in Location.",
             Self::PaymentsUnreadable => {
@@ -205,7 +214,7 @@ impl WalletProblem {
                 "The wallet could not read or write its record of a send; its causes say which."
             }
             Self::SendRefused => {
-                "Its causes say why; a route within the fee limit may be missing, so raising the limit may help."
+                "Its causes say why; if no route was found, raising the fee limit may help."
             }
             Self::Stopping => "The wallet is stopping; ask again once it has started.",
             Self::ZeroAmount => "Ask for an amount above zero.",
@@ -422,6 +431,7 @@ impl From<PayError> for Problem {
             | PayError::FailureNotText { .. }
             | PayError::Store(_) => problem(WalletProblem::RecordFailed),
             PayError::NoChannel { .. } => problem(WalletProblem::NoChannel),
+            PayError::NoSnapshot { .. } => problem(WalletProblem::NoSnapshot),
             PayError::NotRunning { .. }
             | PayError::ReadShutdown { .. }
             | PayError::Shutdown { .. } => problem(WalletProblem::Stopping),
@@ -584,6 +594,30 @@ mod tests {
                 ],
                 fields: serde_json::Map::new(),
             }
+        );
+    }
+
+    #[test]
+    fn a_send_with_no_snapshot_and_no_route_names_the_rgs_server_and_the_sync_failure() {
+        let error = PayError::NoSnapshot {
+            payment_hash: tender_node::PaymentHash([7; 32]),
+            max_fee: tender_core::fee_limit::MaxRoutingFee(Msat(1)),
+            rgs_url: "http://127.0.0.1:1".parse().unwrap(),
+            source: NodeError::GossipUpdateTimeout,
+        };
+        let details = Problem::from(error).details();
+        assert_eq!(details.status, 503);
+        assert_eq!(details.kind, "/problems/no-snapshot");
+        assert_eq!(
+            details.causes,
+            vec![
+                format!(
+                    "sending payment {} within 1 msat of routing fees: no route on the invoice's \
+                     route hints alone, and no snapshot of the network from http://127.0.0.1:1",
+                    "07".repeat(32)
+                ),
+                NodeError::GossipUpdateTimeout.to_string(),
+            ]
         );
     }
 

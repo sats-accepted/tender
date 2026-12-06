@@ -588,8 +588,8 @@ its invoice carries no route hint (<code class="commit">c663853</code>,
 <dd>When LDK refuses a send as it begins, LDK Node records it failed before returning the
 error. So the <code>POST</code> fails, a <code>GET</code> says <code>failed</code>, and the
 next <code>POST</code> is a retry answered <code>200</code> (<code class="commit">b740df4</code>).
-When the cause is no route within the limit, LDK Node reports only a bare send failure, so the
-refusal names the limit but cannot say "no route"
+When the cause is no route within the limit, the refusal names the limit beside the node's
+"no route", which our LDK Node fork reports apart from other refusals
 (<a href="../specs/00-overview.md#failure-modes">spec 00, Failure Modes</a>).</dd>
 <dt id="s-no-reason">A failed send can read back with no reason.</dt>
 <dd>LDK Node marks a send failed before it queues the event, and the wallet records the reason
@@ -605,8 +605,10 @@ handled can find the earlier attempt's reason
 <div class="block today">
 <p>The wallet routes from a Rapid Gossip Sync snapshot of the server its configuration names,
 and ignores gossip from its peers. LDK Node syncs it in the background at start and hourly,
-and only logs a failed sync, so a cold start whose sync failed cannot yet say so
-(<a href="../specs/00-overview.md#open-questions">spec 00, Open Questions</a>).</p>
+and only logs a failed sync, so a send made before any snapshot is applied syncs one first,
+through our fork's <code>sync_rgs</code>. If that fails, the send still tries the invoice's
+route hints, and only a send they cannot route names the RGS server
+(<a href="../specs/00-overview.md#routing">spec 00, Routing</a>).</p>
 </div>
 <p class="refs">Rules: <a href="../specs/00-overview.md#routing">spec 00, Routing</a>,
 <a href="../specs/01-surfaces.md#the-api">spec 01, The API</a>.</p>

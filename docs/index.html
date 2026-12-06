@@ -93,7 +93,7 @@ footer { margin-top: 3rem; font-size: .9rem; color: var(--muted); }
 <h1>Tender, explained</h1>
 <p class="lede">How self-custodial Lightning for merchants, with one channel and one balance, is
 put together, why it is built this way, and where it sits among Lightning wallets.</p>
-<p class="stamp">Checked against the code at <code class="commit" id="checked-against">322c8a9</code>. The
+<p class="stamp">Checked against the code at <code class="commit" id="checked-against">823e400</code>. The
 <a href="../specs/00-overview.md">specs</a> hold the rules and their Evidence; this page is
 the map.</p>
 </header>
@@ -577,7 +577,9 @@ Node has the send, <code>201</code> for a first attempt and <code>200</code> for
 How the send ends arrives on the event stream; the event loop records why an attempt failed,
 and a retry clears that before it begins (<code class="commit">2714eaa</code>,
 <code class="commit">66f2256</code>). On the harness, 10,000 sat to the payer costs the LSP's
-1,000 msat hop fee.</p>
+1,000 msat hop fee, on a route found in the RGS snapshot: the payer's channel is announced, so
+its invoice carries no route hint (<code class="commit">c663853</code>,
+<code class="commit">823e400</code>).</p>
 
 <h4>Surprises</h4>
 <div class="block">
@@ -865,11 +867,15 @@ would authenticate is an open question, with a macaroon over TCP the candidate.<
 <h3 id="harness">The regtest harness</h3>
 <p>The end-to-end test runs the real wallet against a real LSP. Each test gets a Docker Compose
 project of its own (<a href="../crates/regtest/compose.yaml"><code>compose.yaml</code></a>):
-bitcoind, Fulcrum as its Electrum server, and two LDK Server nodes, the LSP and a payer, LDK
-Server built by Nix at the commit the specs pin (<a href="../nix/regtest-images.nix"><code>regtest-images.nix</code></a>).
+bitcoind, Fulcrum as its Electrum server, two LDK Server nodes, the LSP and a payer with an
+announced channel to it, and a Rapid Gossip Sync server fed by the LSP's gossip, LDK Server
+and the RGS server built by Nix at the commits the specs pin (<a href="../nix/regtest-images.nix"><code>regtest-images.nix</code></a>).
+The RGS server snapshots once gossip settles and then every three hours, so the harness starts
+it once the payer's channel is in the LSP's graph (<code class="commit">c663853</code>).
 <code>tenderd</code> runs on the host, and the test drives it through the CLI
 (<a href="../crates/cli/tests/e2e.rs"><code>e2e.rs</code></a>). Four scenarios run:
-two receives (the second fitting the first's channel), a send across the LSP, a final balance
+two receives (the second fitting the first's channel), a send across the LSP routed on the
+snapshot, a final balance
 of 51,000 sat received less 10,001 sent, and a check via <code>tender channels</code> and the
 LSP's listing that the one channel is zero-conf with zero-fee commitments
 (<code class="commit">5758c01</code>); a receive past the channel's inbound room after a restart
@@ -1006,8 +1012,10 @@ to lose, which LDK Node's documentation says to accept only from clients you tru
 to know (<code class="commit">62d95b7</code>).</p>
 
 <h3 id="d-fork">Patched forks, pinned across both ends</h3>
-<p><strong>Chosen:</strong> both ends pin one LDK Node revision on LDK 0.3-rc4, because splicing
-moved feature bits between LDK 0.2 and 0.3 and ends on different revisions can fail to splice.
+<p><strong>Chosen:</strong> both ends pin LDK Node at one base revision on LDK 0.3-rc4, because
+splicing moved feature bits between LDK 0.2 and 0.3 and ends on different revisions can fail to
+splice; the wallet's LDK Node may add patches that change nothing said to a peer, such as its
+RGS download timeout (<code class="commit">823e400</code>).
 Our three forks (all on branch <code>wallet-0.3</code>, to be offered upstream) carry the
 pieces upstream lacks: rust-lightning adds the hardened LSPS2 splice-in state machine,
 per-attempt splice IDs, caller-chosen HTLC failure reasons, persisted

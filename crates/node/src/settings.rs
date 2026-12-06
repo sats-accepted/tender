@@ -1,6 +1,7 @@
 //! Spec 00, Boundaries: what the wallet connects to, parsed before the node is built.
 
 use std::fmt;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -14,6 +15,8 @@ pub enum SettingsError {
     BlankDataDir { dir: String },
     #[error("the Electrum URL {url} is not tcp://host:port or ssl://host:port")]
     ElectrumUrl { url: String },
+    #[error("the RGS URL {url} is not http:// or https://, a host, an optional port and path")]
+    RgsUrl { url: String },
 }
 
 /// The directory holding the mnemonic and the node's state; never blank.
@@ -86,6 +89,56 @@ impl fmt::Display for ElectrumUrl {
     }
 }
 
+/// A Rapid Gossip Sync server: `http://` or `https://`, a host, an optional port and an optional
+/// path, to which LDK Node appends `/<timestamp>`; no credentials, query or trailing `/`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RgsUrl(String);
+
+impl FromStr for RgsUrl {
+    type Err = SettingsError;
+
+    fn from_str(url: &str) -> Result<Self, Self::Err> {
+        let valid = url
+            .strip_prefix("http://")
+            .or_else(|| url.strip_prefix("https://"))
+            .is_some_and(|rest| {
+                let authority = rest.split('/').next().unwrap_or_default();
+                let (host, port) = authority
+                    .split_once(':')
+                    .map_or((authority, None), |(host, port)| (host, Some(port)));
+                !host.is_empty()
+                    && port.is_none_or(|port| port.parse::<u16>().is_ok_and(|port| port != 0))
+                    && !rest.ends_with('/')
+                    && !rest.contains(|c: char| "?#@".contains(c) || c.is_whitespace())
+            });
+        if valid {
+            Ok(Self(url.to_string()))
+        } else {
+            Err(SettingsError::RgsUrl {
+                url: url.to_string(),
+            })
+        }
+    }
+}
+
+impl fmt::Display for RgsUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// How long one snapshot download may take.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RgsTimeout {
+    pub secs: NonZeroU64,
+}
+
+impl fmt::Display for RgsTimeout {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} s", self.secs)
+    }
+}
+
 /// The LSP: the wallet's only peer, trusted at zero confirmations.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Lsp {
@@ -106,6 +159,9 @@ pub struct Settings {
     pub data_dir: DataDir,
     pub electrum_url: ElectrumUrl,
     pub lsp: Lsp,
+    pub rgs_url: RgsUrl,
+    /// LDK Node's 5 s when `None`.
+    pub rgs_timeout: Option<RgsTimeout>,
     pub max_liquidity_fee: MaxLiquidityFee,
     pub max_routing_fee: Option<MaxRoutingFee>,
 }
@@ -114,9 +170,12 @@ impl fmt::Display for Settings {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "data dir {}, Electrum {}, LSP {}, at most {}",
-            self.data_dir, self.electrum_url, self.lsp, self.max_liquidity_fee
+            "data dir {}, Electrum {}, LSP {}, RGS {}",
+            self.data_dir, self.electrum_url, self.lsp, self.rgs_url
         )?;
+        self.rgs_timeout
+            .map_or(Ok(()), |timeout| write!(f, " within {timeout}"))?;
+        write!(f, ", at most {}", self.max_liquidity_fee)?;
         self.max_routing_fee
             .map_or(Ok(()), |fee| write!(f, " and {fee} by default"))
     }
@@ -156,6 +215,38 @@ mod tests {
                 url: url.to_string(),
             });
             assert_eq!(url.parse::<ElectrumUrl>(), error);
+        }
+    }
+
+    #[test]
+    fn rgs_urls_are_http_or_https_with_a_host_and_no_credentials_query_or_trailing_slash() {
+        for url in [
+            "http://127.0.0.1:8080",
+            "https://rapidsync.lightningdevkit.org/snapshot/v2",
+            "https://rgs.example:8443/v2",
+        ] {
+            assert!(url.parse::<RgsUrl>().is_ok(), "{url}");
+        }
+        let refused = [
+            "127.0.0.1:8080",
+            "tcp://host:1",
+            "http://",
+            "http:///snapshot",
+            "https://host/",
+            "https://host/snapshot/",
+            "https://host?since=0",
+            "https://host#v2",
+            "https://ho st",
+            "http://:8080",
+            "http://host:port",
+            "http://host:0",
+            "https://user:key@host",
+        ];
+        for url in refused {
+            let error = Err(SettingsError::RgsUrl {
+                url: url.to_string(),
+            });
+            assert_eq!(url.parse::<RgsUrl>(), error);
         }
     }
 }

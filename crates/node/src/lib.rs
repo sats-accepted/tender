@@ -36,7 +36,7 @@ pub use lock::LockError;
 pub use mnemonic::{Mnemonic, PhraseError, ReadMnemonicError, WriteMnemonicError};
 pub use pay::{Attempt, NotReason, PayError, Payment, Reason, SendState};
 pub use receive::ReceiveError;
-pub use settings::{DataDir, ElectrumUrl, Lsp, Settings, SettingsError};
+pub use settings::{DataDir, ElectrumUrl, Lsp, RgsTimeout, RgsUrl, Settings, SettingsError};
 use store::Store;
 pub use store::StoreError;
 pub use tender_core::error::ErrorKind;
@@ -166,6 +166,11 @@ fn started(settings: &Settings, runtime: Handle) -> Result<(Node, Store), StartE
             None,
             false,
         );
+    let rgs_url = settings.rgs_url.to_string();
+    match settings.rgs_timeout {
+        None => builder.set_gossip_source_rgs(rgs_url),
+        Some(timeout) => builder.set_gossip_source_rgs_with_timeout(rgs_url, timeout.secs.get()),
+    };
     let node = builder.build_with_fs_store(entropy).map_err(build)?;
     node.start().map_err(|source| StartError::Start {
         settings: Box::new(settings.clone()),
@@ -335,6 +340,8 @@ mod tests {
                     .parse()
                     .unwrap(),
             },
+            rgs_url: "http://127.0.0.1:8080".parse().unwrap(),
+            rgs_timeout: None,
             max_liquidity_fee: MaxLiquidityFee(Msat(2_000_000)),
             max_routing_fee: None,
         }

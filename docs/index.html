@@ -601,10 +601,10 @@ handled can find the earlier attempt's reason
 </div>
 <h4>Today and the spec</h4>
 <div class="block today">
-<p>Spec 00 has the wallet route from a Rapid Gossip Sync snapshot, so a cold start can pay at
-once. The wallet sets no gossip source, so LDK Node falls back to gossip from its peers, and
-its only peer is the LSP (<code>src/builder.rs:2387</code> at LDK Node <code>ed9f725</code>).
-On regtest the only route is through the LSP anyway.</p>
+<p>The wallet routes from a Rapid Gossip Sync snapshot of the server its configuration names,
+and ignores gossip from its peers. LDK Node syncs it in the background at start and hourly,
+and only logs a failed sync, so a cold start whose sync failed cannot yet say so
+(<a href="../specs/00-overview.md#open-questions">spec 00, Open Questions</a>).</p>
 </div>
 <p class="refs">Rules: <a href="../specs/00-overview.md#routing">spec 00, Routing</a>,
 <a href="../specs/01-surfaces.md#the-api">spec 01, The API</a>.</p>

@@ -63,6 +63,10 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
             );
             println!("export TENDER_LSP_ADDRESS='{}'", project.port("lsp", 9735)?);
             println!("export TENDER_LSP_NODE_ID='{}'", project.lsp_id()?);
+            println!(
+                "export TENDER_RGS_URL='http://{}'",
+                project.port("rgs", 8080)?
+            );
             let root = std::fs::canonicalize(ROOT)
                 .map_err(|error| format!("resolving {ROOT}: {error}"))?;
             let socket = root.join("api/tenderd.sock");

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use clap::{Args, FromArgMatches, Subcommand};
 use tender_core::amount::Msat;
 use tender_core::fee_limit::{MaxLiquidityFee, MaxRoutingFee};
-use tender_node::{DataDir, ElectrumUrl, Lsp, PublicKey, Settings, SocketAddress};
+use tender_node::{DataDir, ElectrumUrl, Lsp, PublicKey, RgsUrl, Settings, SocketAddress};
 
 use crate::socket::{SocketPath, SocketPathError};
 
@@ -93,6 +93,9 @@ pub struct Config {
     /// The LSP's node ID
     #[arg(long, env = "TENDER_LSP_NODE_ID")]
     lsp_node_id: PublicKey,
+    /// Rapid Gossip Sync server the node takes its view of the network from, as `https://host/path`
+    #[arg(long, env = "TENDER_RGS_URL")]
+    rgs_url: RgsUrl,
     /// The most the LSP may charge for inbound liquidity on one receive, in millisatoshis
     /// [default: 2000000]
     #[arg(long, env = "TENDER_MAX_LIQUIDITY_FEE_MSAT")]
@@ -141,6 +144,8 @@ impl Config {
                     address: self.lsp_address,
                     node_id: self.lsp_node_id,
                 },
+                rgs_url: self.rgs_url,
+                rgs_timeout: None,
                 max_liquidity_fee: self
                     .max_liquidity_fee_msat
                     .map(|msat| MaxLiquidityFee(Msat(msat)))
@@ -186,6 +191,7 @@ mod tests {
             "--electrum-url=tcp://127.0.0.1:50001".to_string(),
             "--lsp-address=127.0.0.1:9735".to_string(),
             format!("--lsp-node-id={NODE_ID}"),
+            "--rgs-url=http://127.0.0.1:8080".to_string(),
         ]
     }
 
@@ -200,7 +206,7 @@ mod tests {
     }
 
     #[test]
-    fn flags_name_the_data_dir_the_chain_source_the_lsp_and_the_fee_limits() {
+    fn flags_name_the_data_dir_the_chain_source_the_lsp_the_gossip_source_and_the_fee_limits() {
         let daemon = with(&[
             "--socket=/run/tenderd.sock",
             "--max-liquidity-fee-msat=1000000",
@@ -217,6 +223,8 @@ mod tests {
                     address: "127.0.0.1:9735".parse().unwrap(),
                     node_id: NODE_ID.parse().unwrap(),
                 },
+                rgs_url: "http://127.0.0.1:8080".parse().unwrap(),
+                rgs_timeout: None,
                 max_liquidity_fee: MaxLiquidityFee(Msat(1_000_000)),
                 max_routing_fee: Some(MaxRoutingFee(Msat(5_000))),
             }
@@ -321,7 +329,22 @@ mod tests {
             "--electrum-url=tcp://127.0.0.1:50001",
             "--lsp-address=127.0.0.1:9735",
             &format!("--lsp-node-id={NODE_ID}"),
+            "--rgs-url=http://127.0.0.1:8080",
         ]);
         assert_eq!(refused.err().unwrap().kind(), ErrorKind::ValueValidation);
+    }
+
+    #[test]
+    fn the_rgs_url_is_required() {
+        let args = required();
+        let without: Vec<&str> = args
+            .iter()
+            .map(String::as_str)
+            .filter(|arg| !arg.starts_with("--rgs-url="))
+            .collect();
+        assert_eq!(
+            parsed(&without).err().unwrap().kind(),
+            ErrorKind::MissingRequiredArgument
+        );
     }
 }

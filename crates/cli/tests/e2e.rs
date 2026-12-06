@@ -144,6 +144,10 @@ fn start(
             )
             .env("TENDER_LSP_ADDRESS", project.port("lsp", 9735)?.to_string())
             .env("TENDER_LSP_NODE_ID", lsp_id)
+            .env(
+                "TENDER_RGS_URL",
+                format!("http://{}", project.port("rgs", 8080)?),
+            )
             .env("TENDER_SOCKET", &dirs.socket)
             .stderr(fs::OpenOptions::new().append(true).open(log)?)
             .spawn()?,
@@ -282,6 +286,7 @@ fn fresh() -> Result<(Project, Wallet), Box<dyn Error>> {
     project.bootstrap()?;
     let lsp_id = project.lsp_id()?;
     project.connect_payer(&lsp_id)?;
+    project.serve_gossip(&lsp_id)?;
     let wallet = Wallet::new(&project, &lsp_id)?;
     Ok((project, wallet))
 }
@@ -407,8 +412,8 @@ fn the_first_receive_opens_a_jit_channel_and_the_wallet_pays_over_it() -> Result
         "{channel}"
     );
 
-    // The send crosses the LSP's hop to the payer, which costs 1,000 msat, within the default
-    // limit of 1% plus 50 sat.
+    // The invoice has no route hint, so the send routes on the snapshot's channel from the LSP to
+    // the payer, which costs 1,000 msat, within the default limit of 1% plus 50 sat.
     let invoice = project.node("payer", &["bolt11-receive", "10000sat", "-d", "e2e"])?;
     let invoice = invoice["invoice"]
         .as_str()

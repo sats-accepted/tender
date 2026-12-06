@@ -232,6 +232,9 @@ Questions).
 - The wallet takes its view of the network from a Rapid Gossip Sync snapshot
   and computes routes itself, so a cold start can pay once the snapshot is
   applied.
+- Each snapshot download has LDK Node's 5 s unless the library's settings
+  give it longer: a full snapshot over a slow link takes longer than that
+  (Evidence).
 
 ### Waking a mobile surface
 
@@ -302,7 +305,9 @@ wallets over Electrum protocol 1.6. Not Esplora, which LDK expects to drop
 (Evidence). Package broadcast of a zero-fee commitment and its
 child goes through the LSP's node. The chain source sees every script the
 wallets watch; it is trusted for privacy as the LSP is for liquidity. The
-wallet also depends on an RGS server. A mobile surface adds a notification
+wallet also depends on an RGS server, which its configuration names as
+it names the Electrum server: the library has no default for either. A
+mobile surface adds a notification
 delivery service: the server its webhook points at, which checks the LSP's
 signature on each notification and passes it to the mobile OS's push
 service.
@@ -337,7 +342,8 @@ service.
 - Lightning from LDK Node, pinned to a revision of its main branch on both the
   wallet and the LSP, on LDK 0.3-rc4: zero-fee commitments, splice records and
   per-contribution splice depths are in no release of LDK Node. Both run
-  the same revision, and LDK Server is built against it: splicing moved
+  the same revision, apart from wallet-only patches that change nothing
+  said to a peer, and LDK Server is built against it: splicing moved
   feature bits between LDK 0.2 and 0.3 (Optech Newsletter #392), and two
   ends on different revisions can fail to splice. While one end has moved
   and the other has not, both must still resolve the same LDK revision,
@@ -886,7 +892,7 @@ read on 2026-11-22 or later say so.
   covers all of them (`2103-2126`). Inference: a wallet that
   reads the store on each event, and takes failures from that event, sees
   every settlement and every failure without polling.
-- The wallet's LDK Node is `681da29` (read 2026-12-05) on the maintainer's
+- The wallet's LDK Node is `1f28536` (read 2026-12-06) on the maintainer's
   fork (`github.com/amackillop/ldk-node`, branch `wallet-0.3`): upstream
   main `0fc5565` plus cherry-picked `ldk-node#1231` (`6d99f4d`, bumping LDK
   to v0.3.0-rc4), the `PaymentReceiveFailed` event (`Event` variant 255),
@@ -898,8 +904,10 @@ read on 2026-11-22 or later say so.
   `valid_until` deadline enforcement), and a `bdk_wallet = "=3.2.0"` pin
   (avoiding a 3.2.1 regression in 8 upstream wallet unit tests), and an
   LSPS2 service that splices a buy when the client's advertised in-flight
-  cap carries it (`681da29`). It resolves the maintainer's rust-lightning
-  fork `d94367cbb`
+  cap carries it (`681da29`), and `set_gossip_source_rgs_with_timeout`, a
+  builder option for the RGS download timeout that changes nothing said
+  to a peer (`1f28536`). It resolves the maintainer's rust-lightning fork
+  `d94367cbb`
   (`github.com/amackillop/rust-lightning`, branch `wallet-0.3`, based on
   upstream `0.3` head `97abf4cf1` / v0.3.0-rc4), which adds per-attempt
   `user_splice_id` (`u128`), `cancel_funding_contributed_for`,
@@ -1046,6 +1054,23 @@ read on 2026-11-22 or later say so.
   `681da29`), so the harness serves `symlinks/v2/` through nginx with the
   suffix added. On the harness (2026-12-06), `/0` is a version 2 snapshot
   that holds the payer's announced channel.
+- LDK Node `1f28536` syncs RGS in a background task that `start` spawns:
+  at once, then every hour (`RGS_SYNC_INTERVAL`, `src/config.rs:181`;
+  `src/lib.rs:483-519`). Each download has 5 s (`RGS_SYNC_TIMEOUT_SECS`,
+  `src/config.rs:203`) unless the builder sets another
+  (`set_gossip_source_rgs_with_timeout`, `src/builder.rs:521`), and a
+  failure is logged and nothing else (`src/lib.rs:508-514`): `start` neither
+  waits for the first sync nor reports it. With RGS as the gossip source,
+  the node ignores gossip from its peers (`IgnoringMessageHandler` as the
+  route handler, `src/builder.rs:2483-2485`). On the harness (2026-12-06),
+  `tenderd` applies the snapshot as it starts: "Processing RGS update from
+  1796558400 with 2 nodes, 1 channel announcements and 2 channel
+  updates."
+- A full snapshot from `rapidsync.lightningdevkit.org` took 9 to 68 s to
+  download on an ESP32-P4 over Wi-Fi, so LDK Node's 5 s timeout failed
+  every first sync, and 120 s let one finish in 18 s (the commit message of
+  `1f28536`, "Let the builder set the RGS download timeout", on the LDK
+  Node fork's `wallet-0.3`, measured 2026-11-17).
 - LDK signs a channel's announcement at 6 confirmations
   (`lightning/src/ln/channel.rs:13218`) and leaves route hints out of an
   invoice once any announced channel has 7: "If any public channel exists,
@@ -1101,9 +1126,10 @@ read on 2026-11-22 or later say so.
   feerate would bring back the disagreement this spec rejects. Settled by an
   LDK Node hook that refuses an inbound channel by type, or a check once the
   channel exists and what the wallet does on a mismatch.
-- **Leaving the forks.** Both ends run the fork's LDK Node `681da29` on
-  the fork's rust-lightning `d94367cbb` (branch `wallet-0.3`), and the LSP
-  runs LDK Server `ba5c446` (Evidence). Settled when upstream rust-lightning
+- **Leaving the forks.** The LSP runs the fork's LDK Node `681da29` and the
+  wallet `1f28536`, which adds the RGS download timeout, both on the fork's
+  rust-lightning `d94367cbb` (branch `wallet-0.3`), and the LSP runs LDK
+  Server `ba5c446` (Evidence). Settled when upstream rust-lightning
   takes the in-flight cap that follows splices (with
   `outbound_max_htlc_value_in_flight_msat` at odd TLV `1_000_001`) and the
   splice-in and LSPS2 commits (including per-attempt
@@ -1113,7 +1139,8 @@ read on 2026-11-22 or later say so.
   at variant 253, `OutboundJITChannelState::PendingSplice` at tag 253, and
   `settled_fee_payment_htlcs` at odd TLV `1_000_001`), upstream LDK Node
   takes `ldk-node#1231`, `PaymentReceiveFailed`, the splice min-depth knobs,
-  and the LSPS2 splice-in service with its planner by the advertised cap, and upstream LDK Server pins a revision
+  the LSPS2 splice-in service with its planner by the advertised cap, and
+  `set_gossip_source_rgs_with_timeout`, and upstream LDK Server pins a revision
   with all of it and reads those settings. Either end's move needs its event
   queue drained first (variant 255) and no in-flight splices or pending
   reestablish forwards serialized under fork-only TLV types.
@@ -1143,5 +1170,10 @@ read on 2026-11-22 or later say so.
   always-on daemon can afford gossip from peers and a chain source of its
   own, where a phone cannot. Settled per row, by the spec that owns it,
   when a surface asks.
+- **A failed snapshot on a cold start.** LDK Node logs a failed RGS sync
+  and nothing else, and `start` does not wait for the first one
+  (Evidence), so the wallet cannot tell a cold start whose sync failed
+  from one whose sync is still running. Failure Modes asks for a named
+  error then; what LDK Node should give the wallet to raise it is open.
 - **Trampoline.** Phoenix routes through its LSP and needs no gossip. Whether
   LDK's trampoline support would let the wallet skip RGS is unchecked.

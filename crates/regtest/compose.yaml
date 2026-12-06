@@ -1,11 +1,12 @@
-# One regtest network: bitcoind, an Electrum server, the LSP and a payer. A test or a
-# person runs a copy as a project of its own (`docker compose -p`); services keep their
-# usual ports inside it, and what the wallet on the host reaches is published on
+# One regtest network: bitcoind, an Electrum server, the LSP, a payer and an RGS server. A
+# test or a person runs a copy as a project of its own (`docker compose -p`); services keep
+# their usual ports inside it, and what the wallet on the host reaches is published on
 # 127.0.0.1 at ports Docker picks. Images and their tags come from images.env, which
 # `just images` writes; every compose call on a project needs it and the labels'
 # variables.
 #
 #   wallet (host) ── lsp ── payer
+#        │            └── rgs
 #        └── electrum ── bitcoind
 
 x-labels: &labels
@@ -31,7 +32,8 @@ services:
   bitcoind:
     image: ${BITCOIND_IMAGE:?run just images}
     labels: *labels
-    command: [-regtest, -server, -txindex, -fallbackfee=0.0001, -datadir=/data, -printtoconsole,
+    # -rest: the snapshot server checks announced channels' funding over REST.
+    command: [-regtest, -server, -rest, -txindex, -fallbackfee=0.0001, -datadir=/data, -printtoconsole,
       -listenonion=0, -rpcuser=harness, -rpcpassword=harness, -rpcbind=0.0.0.0,
       -rpcallowip=0.0.0.0/0]
     volumes: [bitcoind:/data]
@@ -61,6 +63,29 @@ services:
     <<: *node
     environment: { LDK_SERVER_NODE_ALIAS: payer }
     volumes: [payer:/data]
+
+  # The Rapid Gossip Sync server, fed by the LSP's gossip. The harness starts it, in a profile
+  # of its own, once the payer's channel is in the LSP's graph (Project::serve_gossip), as it
+  # snapshots when gossip settles and then only every three hours. Its state is in a tmpfs,
+  # rebuilt on each start.
+  rgs:
+    image: ${RGS_IMAGE:?run just images}
+    labels: *labels
+    profiles: [gossip]
+    environment:
+      RAPID_GOSSIP_SYNC_SERVER_NETWORK: regtest
+      BITCOIN_REST_DOMAIN: bitcoind
+      BITCOIN_REST_PORT: "18443"
+      # Empty fails the start; unset, the server would dial a mainnet node.
+      LN_PEERS: ${TENDER_RGS_PEER:-}
+    tmpfs: [/tmp]
+    # The wallet on the host fetches snapshots here.
+    ports: ["127.0.0.1::8080"]
+    healthcheck:
+      test: [CMD, curl, -fs, -o, /dev/null, "http://localhost:8080/0"]
+      interval: 1s
+      retries: 30
+      start_period: 60s
 
 # The slot network the harness created and holds for this project (src/slot.rs).
 networks:

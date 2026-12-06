@@ -128,7 +128,7 @@ impl Project {
             env,
             slot: Some(slot),
         };
-        project.start(3)?;
+        project.start(&[], &[], 3)?;
         Ok(project)
     }
 
@@ -151,7 +151,7 @@ impl Project {
                 });
             }
             let project = saved.project()?;
-            project.start(3)?;
+            project.start(&[], &[], 3)?;
             return Ok((project, false));
         }
         let name = random_name();
@@ -186,7 +186,7 @@ impl Project {
             env,
             slot: None,
         };
-        project.start(3)?;
+        project.start(&[], &[], 3)?;
         Ok((project, true))
     }
 
@@ -262,8 +262,9 @@ impl Project {
             })
     }
 
-    /// Funds both nodes and opens the payer's channel to the LSP, through which the payer
-    /// pays the wallet and the wallet pays it, then waits for the channel to be usable.
+    /// Funds both nodes and opens the payer's announced channel to the LSP, through which the
+    /// payer pays the wallet and the wallet pays it, then waits for the channel to be usable
+    /// and in the LSP's graph both ways.
     ///
     /// # Errors
     ///
@@ -279,18 +280,65 @@ impl Project {
             };
             Ok(funded("lsp")? && funded("payer")?)
         })?;
-        self.node("payer", &["open-channel", lsp_id, "lsp:9735", "1000000sat"])?;
+        self.node(
+            "payer",
+            &[
+                "open-channel",
+                lsp_id,
+                "lsp:9735",
+                "1000000sat",
+                "--announce-channel",
+            ],
+        )?;
         until("the payer's funding transaction", wait, || {
             Ok(self.mempool_size()? > 0)
         })?;
-        self.mine(6)?;
+        // LDK announces a channel at 6 confirmations and drops invoice route hints at 7.
+        self.mine(7)?;
+        let mut scid = None;
         until("the payer's channel to be usable", wait, || {
             let channels = self.node("payer", &["list-channels"])?;
-            Ok(channels["channels"].as_array().is_some_and(|all| {
+            scid = channels["channels"].as_array().and_then(|all| {
                 all.iter()
-                    .any(|channel| channel["is_usable"].as_bool() == Some(true))
-            }))
+                    .filter(|channel| channel["is_usable"].as_bool() == Some(true))
+                    .find_map(|channel| channel["short_channel_id"].as_u64())
+            });
+            Ok(scid.is_some())
+        })?;
+        let scid = scid.ok_or(Error::Field {
+            command: "payer list-channels".to_string(),
+            field: "short_channel_id",
+        })?;
+        until("the payer's channel in the LSP's graph", wait, || {
+            self.in_lsp_graph(scid)
         })
+    }
+
+    /// Whether the LSP's graph holds channel `scid` with an update in each direction.
+    fn in_lsp_graph(&self, scid: u64) -> Result<bool, Error> {
+        let listed = self.node("lsp", &["graph-list-channels"])?;
+        let known = listed["short_channel_ids"]
+            .as_array()
+            .is_some_and(|ids| ids.iter().any(|id| id.as_u64() == Some(scid)));
+        if !known {
+            return Ok(false);
+        }
+        let channel = &self.node("lsp", &["graph-get-channel", &scid.to_string()])?["channel"];
+        Ok(channel["one_to_two"].is_object() && channel["two_to_one"].is_object())
+    }
+
+    /// Starts the snapshot server afresh on the LSP's gossip and waits for its first snapshot.
+    /// It snapshots once its peer's gossip settles and then every three hours, so it starts
+    /// once the payer's channel is in the LSP's graph both ways: after `connect_payer`.
+    ///
+    /// # Errors
+    ///
+    /// The server does not come up healthy.
+    pub fn serve_gossip(&self, lsp_id: &str) -> Result<(), Error> {
+        let peer = format!("{lsp_id}@lsp:9735");
+        // The server resolves its peer's address once, so a recreated LSP needs a new one.
+        let args = ["--no-deps", "--force-recreate", "rgs"];
+        self.start(&[("TENDER_RGS_PEER", &peer)], &args, 3)
     }
 
     fn mempool_size(&self) -> Result<u64, Error> {
@@ -307,15 +355,16 @@ impl Project {
         })
     }
 
-    /// Docker can publish a port that another project's start takes first; the start is
-    /// then refused as "address already in use", and run again. The running services keep
-    /// the slot held meanwhile.
-    fn start(&self, tries: u32) -> Result<(), Error> {
-        match self.compose(&["up", "--wait", "--quiet-pull"]) {
+    /// Runs `up` with `args` and `env` added. Docker can publish a port that another
+    /// project's start takes first; the start is then refused as "address already in use",
+    /// and run again. The running services keep the slot held meanwhile.
+    fn start(&self, env: &[(&str, &str)], args: &[&str], tries: u32) -> Result<(), Error> {
+        let up = [&["up", "--wait", "--quiet-pull"][..], args].concat();
+        match self.compose_with(env, &up) {
             Err(Error::Failed { stderr, .. })
                 if tries > 1 && stderr.contains("address already in use") =>
             {
-                self.start(tries - 1)
+                self.start(env, args, tries - 1)
             }
             started => started.map(drop),
         }
@@ -430,15 +479,22 @@ impl Project {
     }
 
     fn compose(&self, args: &[&str]) -> Result<String, Error> {
+        self.compose_with(&[], args)
+    }
+
+    fn compose_with(&self, env: &[(&str, &str)], args: &[&str]) -> Result<String, Error> {
         let mut command = Command::new("docker");
         command
             .args(["compose", "-f", COMPOSE, "-p", &self.name])
             .args(args)
-            .envs(self.env.clone());
-        run(
-            &mut command,
-            &format!("docker compose -p {} {}", self.name, args.join(" ")),
-        )
+            .envs(self.env.clone())
+            .envs(env.iter().copied());
+        let env: String = env
+            .iter()
+            .flat_map(|&(key, value)| [key, "=", value, " "])
+            .collect();
+        let line = format!("{env}docker compose -p {} {}", self.name, args.join(" "));
+        run(&mut command, &line)
     }
 }
 

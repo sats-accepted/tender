@@ -36,7 +36,7 @@ LSPS2 (bLIP-52).
   on a Unix socket.
 - `tender-cli`: `tender`, a command-line client of that API.
 - `tender-api`: the API's wire types, shared by the daemon and the CLI.
-- `tender-regtest`: a regtest network in Docker, with an LSP and a payer.
+- `tender-regtest`: a regtest network in Docker, with an LSP, a payer and an RGS server.
 
 ## Development
 
@@ -50,7 +50,7 @@ just e2e       # end-to-end scenarios, each on a regtest network in Docker
 To drive a wallet by hand on a regtest network of its own:
 
 ```sh
-just net-up            # bitcoind, an Electrum server, the LSP and a payer
+just net-up            # bitcoind, an Electrum server, the LSP, a payer and an RGS server
 just tenderd init      # create a wallet, once
 just tenderd           # run the daemon, until Ctrl-C
 just tender balance    # in another shell

@@ -1020,6 +1020,39 @@ read on 2026-11-22 or later say so.
   with `-txindex` used 30 GB, 2.1 GiB at the tip, and 95 min with one
   restart. Fulcrum 2.1.4 used 13 GB and 3.5 GiB at the tip, likely mostly
   cache (inference), and finished 2 s after Core.
+- rapid-gossip-sync-server at `3980d6e` (its main on 2026-12-06, committed
+  2026-09-15), the revision the harness builds from `flake.nix`: MIT OR
+  Apache-2.0, not in nixpkgs, built on `lightning` 0.1 (`Cargo.toml`).
+  It stores gossip in PostgreSQL, checks each announced channel's funding
+  against blocks from bitcoind's REST interface (`src/verifier.rs:85-103`,
+  `src/config.rs:109`), and takes gossip from the peers in `LN_PEERS`,
+  dialling a mainnet node when that is unset (`src/config.rs:374-376`).
+  Read 2026-12-06.
+- The server takes its first snapshot once gossip settles: a 5 s window
+  with fewer than 20 new messages, after it has seen an announcement and
+  more than one update (`src/tracking.rs:123`). After that it snapshots
+  only at each multiple of `RAPID_GOSSIP_SYNC_SERVER_SNAPSHOT_INTERVAL`,
+  which defaults to three hours and must be a multiple of it
+  (`src/config.rs:25, 46-52`, `src/snapshot.rs:25-61`). A channel enters a
+  snapshot only once the server's graph holds its announcement and an
+  update in each direction (`src/lookup.rs:135`). Inference: a server
+  started before a channel's gossip reaches it can leave the channel out
+  for up to three hours, so the harness starts it once the channel is in
+  its peer's graph both ways. Read 2026-12-06.
+- The server serves no HTTP. It writes each snapshot as
+  `symlinks/<timestamp>.bin`, version 2 under `symlinks/v2/`, with `0.bin`
+  the whole graph (`src/snapshot.rs:164-200`). LDK Node fetches
+  `<url>/<timestamp>`, `0` on a cold start (`src/gossip.rs:80` at
+  `681da29`), so the harness serves `symlinks/v2/` through nginx with the
+  suffix added. On the harness (2026-12-06), `/0` is a version 2 snapshot
+  that holds the payer's announced channel.
+- LDK signs a channel's announcement at 6 confirmations
+  (`lightning/src/ln/channel.rs:13218`) and leaves route hints out of an
+  invoice once any announced channel has 7: "If any public channel exists,
+  return no hints and let the sender look at the public channels instead"
+  (`lightning/src/ln/invoice_utils.rs:395-408`), both at rust-lightning
+  `d94367cbb`. On the harness (2026-12-06), the payer's invoice over its
+  announced channel at 7 confirmations has no `r` field.
 - orange-sdk `main` at `4acb3bc` (2026-11-05): not on crates.io; last tag
   `v0.1.0-alpha.1` (2025-09-15); builds its Spark wallet with
   `spark_config: None`, i.e. the default hosted operators on every network.

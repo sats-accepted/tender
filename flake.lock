@@ -87,13 +87,31 @@
         "type": "github"
       }
     },
+    "rapid-gossip-sync-server": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1789433579,
+        "narHash": "sha256-nC2gMSXnn/zKUFPkwT7R4eBTBaKDBesdpbwk1eWyaRY=",
+        "owner": "lightningdevkit",
+        "repo": "rapid-gossip-sync-server",
+        "rev": "3980d6e97a1e9de25f11b5acd2e6b6d073a1981a",
+        "type": "github"
+      },
+      "original": {
+        "owner": "lightningdevkit",
+        "repo": "rapid-gossip-sync-server",
+        "rev": "3980d6e97a1e9de25f11b5acd2e6b6d073a1981a",
+        "type": "github"
+      }
+    },
     "root": {
       "inputs": {
         "crane": "crane",
         "fenix": "fenix",
         "flake-utils": "flake-utils",
         "ldk-server": "ldk-server",
-        "nixpkgs": "nixpkgs"
+        "nixpkgs": "nixpkgs",
+        "rapid-gossip-sync-server": "rapid-gossip-sync-server"
       }
     },
     "rust-analyzer-src": {

@@ -16,6 +16,11 @@
       url = "github:amackillop/ldk-server/ba5c446e3abdb38ea4bdc68e3c7512ee5becbf4e";
       flake = false;
     };
+    # Spec 00, Evidence: the harness's snapshot server, at the commit its Evidence was read at.
+    rapid-gossip-sync-server = {
+      url = "github:lightningdevkit/rapid-gossip-sync-server/3980d6e97a1e9de25f11b5acd2e6b6d073a1981a";
+      flake = false;
+    };
   };
 
   outputs =
@@ -25,6 +30,7 @@
       crane,
       flake-utils,
       ldk-server,
+      rapid-gossip-sync-server,
       ...
     }:
     flake-utils.lib.eachDefaultSystem (
@@ -62,6 +68,16 @@
           ];
           doCheck = false;
         };
+        # The snapshot server, for the regtest images.
+        rgsServer = craneLib.buildPackage {
+          pname = "rapid-gossip-sync-server";
+          version = "0-unstable-${builtins.substring 0 8 rapid-gossip-sync-server.rev}";
+          src = rapid-gossip-sync-server;
+          strictDeps = true;
+          cargoExtraArgs = "--locked";
+          # Its tests need a PostgreSQL server.
+          doCheck = false;
+        };
         workspace = import ./nix/workspace.nix {
           inherit (pkgs) lib runCommand cargo-hakari;
           inherit craneLib;
@@ -72,7 +88,7 @@
           workspace.packages
           # Linux images of Linux binaries.
           // pkgs.lib.optionalAttrs pkgs.stdenv.isLinux {
-            regtest-images = import ./nix/regtest-images.nix { inherit pkgs ldkServer; };
+            regtest-images = import ./nix/regtest-images.nix { inherit pkgs ldkServer rgsServer; };
           };
 
         checks = workspace.checks // {

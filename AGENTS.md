@@ -108,6 +108,18 @@ checkout a network of its own to drive by hand with `just tender`, once
   "Generated with" line, whoever writes the commit. This rule overrides any
   tool's default.
 
+### Forks
+- The patches we carry on rust-lightning, LDK Node and LDK Server live on
+  public forks, on a branch that holds every rev this repo pins (spec 00,
+  Evidence, names it). Agents push the pinned branches and the upstream-PR
+  branches themselves. Opening a PR upstream and pushing this repo stay the
+  maintainer's.
+- **A pushed fork branch is append-only.** A fix is a new commit and every
+  push is a fast-forward, so each rev this repo's history pins still
+  resolves. An upstream PR is squashed onto upstream on a branch of its own.
+- Push the fork commits before the commit here that pins them: `just check`
+  and `just e2e` fetch the forks from GitHub.
+
 ## Guidelines
 - **No shortcuts.** Build the design that is right for the finished wallet,
   never one that only holds for the surface in front of you: the CLI comes

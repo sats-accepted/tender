@@ -169,7 +169,7 @@ fn started(settings: &Settings, runtime: Handle) -> Result<(Node, Store), StartE
     let rgs_url = settings.rgs_url.to_string();
     match settings.rgs_timeout {
         None => builder.set_gossip_source_rgs(rgs_url),
-        Some(timeout) => builder.set_gossip_source_rgs_with_timeout(rgs_url, timeout.secs.get()),
+        Some(timeout) => builder.set_gossip_source_rgs_with_timeout(rgs_url, timeout.0.get()),
     };
     let node = builder.build_with_fs_store(entropy).map_err(build)?;
     node.start().map_err(|source| StartError::Start {

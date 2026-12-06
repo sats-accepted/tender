@@ -127,15 +127,13 @@ impl fmt::Display for RgsUrl {
     }
 }
 
-/// How long one snapshot download may take.
+/// How long one snapshot download may take, in seconds.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct RgsTimeout {
-    pub secs: NonZeroU64,
-}
+pub struct RgsTimeout(pub NonZeroU64);
 
 impl fmt::Display for RgsTimeout {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} s", self.secs)
+        write!(f, "{} s", self.0)
     }
 }
 

@@ -571,6 +571,18 @@ fn a_buy_made_before_the_channel_and_over_its_value_is_spliced_into_it()
 
 #[test]
 #[ignore = "needs Docker and just images; run with just e2e"]
+fn a_large_receive_buys_at_1_percent_on_the_default_limit() -> Result<(), Box<dyn Error>> {
+    let (project, wallet) = fresh()?;
+    // Below 250,000 sat, the 25% of the payer's announced channel that may be in flight.
+    assert_eq!(
+        receive(&wallet, &project, "240000000")?,
+        "received 237600000 msat, the LSP withheld 2400000 msat"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs Docker and just images; run with just e2e"]
 fn a_receive_no_quote_fits_names_the_quote() -> Result<(), Box<dyn Error>> {
     let (project, mut wallet) = fresh()?;
     // The LSP's terms serve payments of 1,000 to 1,000,000 sat.

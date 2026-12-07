@@ -65,6 +65,20 @@ impl From<Sat> for Msat {
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Ppm(pub u32);
 
+impl Ppm {
+    /// This share of `amount`, rounded up as bLIP-52 rounds a fee; saturates.
+    pub fn of(self, amount: Msat) -> Msat {
+        let share = (u128::from(amount.0) * u128::from(self.0)).div_ceil(1_000_000);
+        Msat(u64::try_from(share).unwrap_or(u64::MAX))
+    }
+}
+
+impl fmt::Display for Ppm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} ppm", self.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -78,6 +92,13 @@ mod tests {
                 Err(NotMsat::NotDigits(refused.to_string()))
             );
         }
+    }
+
+    #[test]
+    fn a_share_rounds_up_and_saturates() {
+        assert_eq!(Ppm(10_000).of(Msat(500_000)), Msat(5_000));
+        assert_eq!(Ppm(10_000).of(Msat(500_001)), Msat(5_001));
+        assert_eq!(Ppm(u32::MAX).of(Msat(u64::MAX)), Msat(u64::MAX));
     }
 
     #[test]

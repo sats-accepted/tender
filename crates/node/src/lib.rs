@@ -105,7 +105,7 @@ fn config(settings: &Settings) -> Config {
         trusted_peers_0conf: lsp.clone(),
         inbound_splice_min_depth: Some(0),
         outbound_splice_min_depth: Some(0),
-        lsps2_max_total_lsp_fee_limit_msat: Some(settings.max_liquidity_fee.0.0),
+        lsps2_max_total_lsp_fee_limit_msat: settings.max_liquidity_fee.total.map(|total| total.0),
         anchor_channels_config: AnchorChannelsConfig {
             trusted_peers_no_reserve: lsp,
             enable_zero_fee_commitments: true,
@@ -327,8 +327,6 @@ pub(crate) fn cancelled() -> JoinError {
 
 #[cfg(test)]
 mod tests {
-    use tender_core::amount::Msat;
-
     use super::*;
     use crate::temp_data_dir::TempDataDir;
 
@@ -344,7 +342,7 @@ mod tests {
             },
             rgs_url: "http://127.0.0.1:8080".parse().unwrap(),
             rgs_timeout: None,
-            max_liquidity_fee: MaxLiquidityFee(Msat(2_000_000)),
+            max_liquidity_fee: MaxLiquidityFee::default(),
             max_routing_fee: None,
         }
     }

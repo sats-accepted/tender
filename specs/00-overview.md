@@ -218,18 +218,20 @@ Questions).
   than the amount, which bLIP-52 has the LSP require (Evidence). While the
   LSP does not answer, or refuses the buy, the wallet starts over with
   fresh quotes, three times in all, and checks each choice again.
-- The liquidity-fee limit is one maximum total per receive, set in the
-  wallet's configuration rather than with each receive.
-  The total defaults to 2,000 sat, the absolute limit lightning-kmp, the
-  library behind Phoenix, sets by default (Evidence). lightning-kmp pairs
-  it with a limit of 30% of the amount; until the wallet has a limit
-  proportional to the amount (Open Questions), the amount itself is its
-  only relative bound, so a
-  2,500 sat receive may pay up to 2,000 sat.
+- The liquidity-fee limit is a share of the amount, 2% by default, and an
+  optional maximum total, unset by default. Both hold when both are set, so
+  a total only tightens the share. They are set in the wallet's
+  configuration rather than with each receive.
+- The 2% is the maintainer's choice of a general bound, not any LSP's
+  price. A share fits a tip and a large receive at once, which a total
+  cannot. It has no absolute ceiling: a 10,000,000 sat receive may pay
+  200,000 sat. It suits an LSP that charges a rate, and refuses small
+  receives from one with a minimum fee: the 10,000 sat minimum in LDK
+  Server's sample config (Evidence) is over 2% of any receive below 500,000
+  sat. A user of such an LSP raises the share.
 - A receive that may need inbound capacity has an amount; the wallet issues
-  no amountless LSPS2 invoice, since LDK Node can hold an amountless
-  receive to the maximum total only once the payment arrives, failing it
-  back, not before the invoice exists (Evidence).
+  no amountless LSPS2 invoice, since without an amount a quote has no fee
+  to check before the invoice exists.
 
 ### Routing
 
@@ -512,6 +514,10 @@ read on 2026-11-22 or later say so.
   arrives (`mod.rs:430-463`, `src/event.rs:1004-1029, 1445-1503`).
   `LSPS2Offer::max_invoice_expiry_secs` (`mod.rs:174`) gives the longest
   invoice a quote backs. Read 2026-12-08.
+- LDK Server's sample config sells liquidity at `channel_opening_fee_ppm =
+  1000` with `min_channel_opening_fee_msat = 10000000`, 10,000 sat
+  (`contrib/ldk-server-config.toml:122, 128` at `ba5c446`, read
+  2026-12-08).
 - bLIP-52's `lsps2.get_info` takes only a `token`, so a menu is not for an
   amount, and "The LSP MAY return an empty array" ("1. API Information").
   On a buy that names its `payment_size_msat`, the LSP "MUST check that the
@@ -531,11 +537,6 @@ read on 2026-11-22 or later say so.
   and on 2026-10-27 proposed a node-wide proportional cap beside the total,
   with an optional per-call override for BOLT11; tnull (2026-10-29) left
   finer control to "an eventual follow-up". Read 2026-11-23.
-- lightning-kmp, the Lightning library of ACINQ's Phoenix, defaults its
-  liquidity policy to `maxAbsoluteFee = 2_000.sat` and
-  `maxRelativeFeeBasisPoints = 3_000 /* 3000 = 30 % */`, and refuses a fee
-  over either (`modules/core/src/commonMain/kotlin/fr/acinq/lightning/NodeParams.kt:272-276`,
-  `payment/LiquidityPolicy.kt:29-44`, at `091a0fa`, read 2026-12-04).
 - bLIP-52, "Computing The `opening_fee`", prints the division as
   `/ 10000000`, ten million, and the rounding constant as `999999` in the
   formula and `9999999` in the bullet after it. Its two reference routines in
@@ -1219,10 +1220,13 @@ read on 2026-11-22 or later say so.
   splice renews the channel's `min_lifetime` for the whole balance or only
   for what it adds; tnull's review asks the same (Evidence). The wallet
   depends on neither. Settled by blips#65's text.
-- **A liquidity-fee limit proportional to the amount.** One maximum total
-  cannot fit a tip and a large receive at once. The wallet checks each
-  quote itself, so it needs nothing more of LDK Node for one. Settled by
-  its default.
+- **The liquidity-fee limit on a BOLT12 receive.** LDK Node builds a BOLT12
+  invoice in the background and chooses its quote itself, holding it to the
+  amount and the node's configured total (Evidence). The wallet sets no
+  total by default, so a BOLT12 receive could pay the LSP up to its whole
+  amount. The wallet makes no offers yet. Settled before it does, by a
+  proportional cap in LDK Node beside the total, as jkczyz proposed in
+  ldk-node#999.
 - **Claiming a received payment without coins.** If the LSP goes silent
   holding a payment the wallet has claimed, the wallet must confirm its
   commitment and its HTLC-success transaction before the payment's expiry.

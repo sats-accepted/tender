@@ -4,7 +4,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use clap::{Args, FromArgMatches, Subcommand};
-use tender_core::amount::Msat;
+use tender_core::amount::{Msat, Ppm};
 use tender_core::fee_limit::{MaxLiquidityFee, MaxRoutingFee};
 use tender_node::{DataDir, ElectrumUrl, Lsp, PublicKey, RgsUrl, Settings, SocketAddress};
 
@@ -17,7 +17,7 @@ const DEFAULT_SOCKET: &str = "tender/tenderd.sock";
 #[derive(Debug)]
 pub enum Tenderd {
     Command(Command),
-    Run(Config),
+    Run(Box<Config>),
 }
 
 impl Tenderd {
@@ -49,7 +49,7 @@ impl Tenderd {
         let matches = cli.try_get_matches_from_mut(args)?;
         match matches.subcommand() {
             Some(_) => Command::from_arg_matches(&matches).map(Self::Command),
-            None => Config::from_arg_matches(&matches).map(Self::Run),
+            None => Config::from_arg_matches(&matches).map(|config| Self::Run(Box::new(config))),
         }
         .map_err(|error| error.format(&mut cli))
     }
@@ -96,10 +96,14 @@ pub struct Config {
     /// Rapid Gossip Sync server the node takes its view of the network from, as `https://host/path`
     #[arg(long, env = "TENDER_RGS_URL")]
     rgs_url: RgsUrl,
-    /// The most the LSP may charge for inbound liquidity on one receive, in millisatoshis
-    /// [default: 2000000]
+    /// The most the LSP may charge for inbound liquidity on one receive, in millisatoshis; it only
+    /// tightens --max-liquidity-fee-ppm [default: none]
     #[arg(long, env = "TENDER_MAX_LIQUIDITY_FEE_MSAT")]
     max_liquidity_fee_msat: Option<u64>,
+    /// The most the LSP may charge for inbound liquidity on one receive, in parts per million of
+    /// its amount [default: 20000, which is 2%]
+    #[arg(long, env = "TENDER_MAX_LIQUIDITY_FEE_PPM")]
+    max_liquidity_fee_ppm: Option<u32>,
     /// The most a send pays in routing fees, in millisatoshis, for a request that names no
     /// limit [default: 1% of the amount plus 50 sat]
     #[arg(long, env = "TENDER_MAX_ROUTING_FEE_MSAT")]
@@ -146,10 +150,12 @@ impl Config {
                 },
                 rgs_url: self.rgs_url,
                 rgs_timeout: None,
-                max_liquidity_fee: self
-                    .max_liquidity_fee_msat
-                    .map(|msat| MaxLiquidityFee(Msat(msat)))
-                    .unwrap_or_default(),
+                max_liquidity_fee: MaxLiquidityFee {
+                    proportional: self
+                        .max_liquidity_fee_ppm
+                        .map_or(MaxLiquidityFee::default().proportional, Ppm),
+                    total: self.max_liquidity_fee_msat.map(Msat),
+                },
                 max_routing_fee: self
                     .max_routing_fee_msat
                     .map(|msat| MaxRoutingFee(Msat(msat))),
@@ -174,7 +180,7 @@ mod tests {
     fn parsed(args: &[&str]) -> Result<Config, clap::Error> {
         tenderd(args).map(|tenderd| match tenderd {
             Tenderd::Command(command) => panic!("parsed as {command:?}"),
-            Tenderd::Run(config) => config,
+            Tenderd::Run(config) => *config,
         })
     }
 
@@ -210,6 +216,7 @@ mod tests {
         let daemon = with(&[
             "--socket=/run/tenderd.sock",
             "--max-liquidity-fee-msat=1000000",
+            "--max-liquidity-fee-ppm=50000",
             "--max-routing-fee-msat=5000",
         ])
         .daemon(None)
@@ -225,7 +232,10 @@ mod tests {
                 },
                 rgs_url: "http://127.0.0.1:8080".parse().unwrap(),
                 rgs_timeout: None,
-                max_liquidity_fee: MaxLiquidityFee(Msat(1_000_000)),
+                max_liquidity_fee: MaxLiquidityFee {
+                    proportional: Ppm(50_000),
+                    total: Some(Msat(1_000_000)),
+                },
                 max_routing_fee: Some(MaxRoutingFee(Msat(5_000))),
             }
         );
@@ -239,6 +249,23 @@ mod tests {
             MaxLiquidityFee::default()
         );
         assert_eq!(daemon.settings.max_routing_fee, None);
+    }
+
+    #[test]
+    fn a_total_alone_keeps_the_default_proportional_limit() {
+        let daemon = with(&[
+            "--socket=/run/tenderd.sock",
+            "--max-liquidity-fee-msat=1000000",
+        ])
+        .daemon(None)
+        .unwrap();
+        assert_eq!(
+            daemon.settings.max_liquidity_fee,
+            MaxLiquidityFee {
+                total: Some(Msat(1_000_000)),
+                ..MaxLiquidityFee::default()
+            }
+        );
     }
 
     #[test]

@@ -209,9 +209,10 @@ impl WalletProblem {
                  returned; its causes say why."
             }
             Self::LiquidityFeeOverLimit => {
-                "The LSP asks `fee_msat`, more than `limit_msat`: the daemon's liquidity-fee \
-                 limit, or what keeps the fee below the amount. Raise the limit, or receive an \
-                 amount in `payment_sizes` its fee fits."
+                "The LSP asks `fee_msat`, more than `limit_msat`, the most this receive may pay. \
+                 Raise the daemon's --max-liquidity-fee-ppm, and --max-liquidity-fee-msat if it \
+                 is set, or receive an amount in `payment_sizes` whose fee fits; a fee is always \
+                 below the amount."
             }
             Self::LiquidityRequestFailed => {
                 "The LSP did not answer, or refused the buy; ask again, or try another amount."

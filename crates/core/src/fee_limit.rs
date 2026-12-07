@@ -2,30 +2,42 @@
 
 use std::fmt;
 
-use crate::amount::Msat;
+use crate::amount::{Msat, Ppm};
 
-/// The most the user pays the LSP for inbound liquidity on one receive.
+/// The most the user pays the LSP for inbound liquidity on one receive: both limits hold.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct MaxLiquidityFee(pub Msat);
+pub struct MaxLiquidityFee {
+    /// The share of the amount received.
+    pub proportional: Ppm,
+    pub total: Option<Msat>,
+}
 
 impl MaxLiquidityFee {
-    /// The most a receive of `amount` pays: the limit, and less than the amount, as bLIP-52 has
-    /// the LSP require.
+    /// The most a receive of `amount` pays: within both limits, and less than the amount, as
+    /// bLIP-52 has the LSP require.
     pub fn cap(self, amount: Msat) -> Msat {
-        self.0.min(Msat(amount.0.saturating_sub(1)))
+        let below_amount = Msat(amount.0.saturating_sub(1));
+        let share = self.proportional.of(amount).min(below_amount);
+        self.total.map_or(share, |total| total.min(share))
     }
 }
 
 impl Default for MaxLiquidityFee {
-    /// 2,000 sat, lightning-kmp's absolute limit.
+    /// 2% of the amount, with no total.
     fn default() -> Self {
-        Self(Msat(2_000_000))
+        Self {
+            proportional: Ppm(20_000),
+            total: None,
+        }
     }
 }
 
 impl fmt::Display for MaxLiquidityFee {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} of liquidity fees", self.0)
+        write!(f, "{} of a receive", self.proportional)?;
+        self.total
+            .map_or(Ok(()), |total| write!(f, " or {total}, the smaller,"))?;
+        write!(f, " in liquidity fees")
     }
 }
 
@@ -57,19 +69,33 @@ impl fmt::Display for MaxRoutingFee {
 mod tests {
     use super::*;
 
+    fn limit(proportional: u32, total: Option<u64>) -> MaxLiquidityFee {
+        MaxLiquidityFee {
+            proportional: Ppm(proportional),
+            total: total.map(Msat),
+        }
+    }
+
     #[test]
-    fn the_limit_caps_a_receive_it_is_below() {
-        assert_eq!(MaxLiquidityFee(Msat(1_000)).cap(Msat(50_000)), Msat(1_000));
+    fn both_liquidity_limits_hold_when_both_are_set() {
+        let both = limit(20_000, Some(1_000));
+        assert_eq!(both.cap(Msat(40_000)), Msat(800));
+        assert_eq!(both.cap(Msat(60_000)), Msat(1_000));
     }
 
     #[test]
     fn a_receive_pays_less_than_its_amount() {
-        assert_eq!(MaxLiquidityFee(Msat(2_000)).cap(Msat(1_000)), Msat(999));
+        assert_eq!(limit(1_000_000, None).cap(Msat(1_000)), Msat(999));
+        assert_eq!(limit(1_000_000, Some(2_000)).cap(Msat(1_000)), Msat(999));
     }
 
     #[test]
-    fn the_liquidity_limit_defaults_to_2000_sat() {
-        assert_eq!(MaxLiquidityFee::default(), MaxLiquidityFee(Msat(2_000_000)));
+    fn the_liquidity_limit_defaults_to_2_percent_with_no_total() {
+        assert_eq!(MaxLiquidityFee::default(), limit(20_000, None));
+        assert_eq!(
+            MaxLiquidityFee::default().cap(Msat(10_000_000_000)),
+            Msat(200_000_000)
+        );
     }
 
     #[test]

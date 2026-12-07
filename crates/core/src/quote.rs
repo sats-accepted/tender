@@ -39,8 +39,7 @@ pub struct Quote {
 impl Quote {
     /// bLIP-52's `opening_fee` for a payment of `amount`, which no `u64` overflow makes cheap.
     fn opening_fee(&self, amount: Msat) -> Msat {
-        let fee = (u128::from(amount.0) * u128::from(self.proportional.0)).div_ceil(1_000_000);
-        Msat(u64::try_from(fee).unwrap_or(u64::MAX)).max(self.min_fee)
+        self.proportional.of(amount).max(self.min_fee)
     }
 }
 
@@ -153,7 +152,11 @@ mod tests {
 
     fn chosen(amount: u64, limit: u64, quotes: &[Quote]) -> Result<usize, Refusal> {
         let offers = quotes.iter().copied().zip(0..).collect();
-        choose(Msat(amount), HOUR, MaxLiquidityFee(Msat(limit)), offers)
+        let limit = MaxLiquidityFee {
+            proportional: Ppm(1_000_000),
+            total: Some(Msat(limit)),
+        };
+        choose(Msat(amount), HOUR, limit, offers)
     }
 
     #[test]
@@ -193,6 +196,26 @@ mod tests {
                 sizes: [dearer.sizes, QUOTE.sizes].into(),
             })
         );
+    }
+
+    #[test]
+    fn a_quote_at_the_default_2_percent_is_bought_at_any_rounding() {
+        let quote = |proportional| Quote {
+            min_fee: Msat(0),
+            proportional: Ppm(proportional),
+            ..QUOTE
+        };
+        let chosen = |amount, proportional| {
+            let offers = vec![(quote(proportional), ())];
+            choose(Msat(amount), HOUR, MaxLiquidityFee::default(), offers)
+        };
+        for amount in 500_000..500_050 {
+            assert_eq!(chosen(amount, 20_000), Ok(()), "{amount}");
+        }
+        assert!(matches!(
+            chosen(500_000, 20_001),
+            Err(Refusal::FeeOverLimit { .. })
+        ));
     }
 
     #[test]

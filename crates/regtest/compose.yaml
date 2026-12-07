@@ -125,7 +125,7 @@ configs:
       advertise_service = false
       channel_opening_fee_ppm = 10000
       channel_over_provisioning_ppm = 100000
-      min_channel_opening_fee_msat = 1000000
+      min_channel_opening_fee_msat = 0
       min_channel_lifetime = 100
       max_client_to_self_delay = 1024
       min_payment_size_msat = 1000000

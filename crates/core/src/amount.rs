@@ -61,6 +61,10 @@ impl From<Sat> for Msat {
     }
 }
 
+/// A rate in parts per million.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct Ppm(pub u32);
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,0 +1,300 @@
+//! Spec 00, Liquidity and Fee limits: which of the LSP's quotes a receive buys, or why none.
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::time::Duration;
+
+use crate::amount::{Msat, Ppm};
+use crate::fee_limit::MaxLiquidityFee;
+
+/// The payment sizes a quote serves, both ends included.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct PaymentSizes {
+    pub min: Msat,
+    pub max: Msat,
+}
+
+impl PaymentSizes {
+    fn contain(self, amount: Msat) -> bool {
+        (self.min..=self.max).contains(&amount)
+    }
+}
+
+impl fmt::Display for PaymentSizes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} to {}", self.min, self.max)
+    }
+}
+
+/// What the LSP asks for inbound capacity: one entry of its `opening_fee_params_menu`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Quote {
+    pub min_fee: Msat,
+    pub proportional: Ppm,
+    pub sizes: PaymentSizes,
+    /// The longest an invoice it backs may last; `None` when it expires too soon to back any.
+    pub longest_expiry: Option<Duration>,
+}
+
+impl Quote {
+    /// bLIP-52's `opening_fee` for a payment of `amount`, which no `u64` overflow makes cheap.
+    fn opening_fee(&self, amount: Msat) -> Msat {
+        let fee = (u128::from(amount.0) * u128::from(self.proportional.0)).div_ceil(1_000_000);
+        Msat(u64::try_from(fee).unwrap_or(u64::MAX)).max(self.min_fee)
+    }
+}
+
+/// Why no quote is bought.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Refusal {
+    /// No quote serves the amount.
+    AmountOutsideSizes { sizes: BTreeSet<PaymentSizes> },
+    /// No quote that serves the amount lasts as long as the invoice would.
+    ExpiryTooLong {
+        expiry: Duration,
+        longest: Option<Duration>,
+    },
+    /// The cheapest quote that serves the amount and lasts asks `fee`, over the receive's `limit`.
+    FeeOverLimit {
+        fee: Msat,
+        limit: Msat,
+        sizes: BTreeSet<PaymentSizes>,
+    },
+    /// The LSP quotes nothing.
+    NoQuotes,
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AmountOutsideSizes { sizes } => {
+                write!(f, "the LSP serves payments of {}", listed(sizes))
+            }
+            Self::ExpiryTooLong {
+                expiry,
+                longest: Some(longest),
+            } => write!(
+                f,
+                "the invoice would last {expiry:?}, and the LSP's quotes allow {longest:?}"
+            ),
+            Self::ExpiryTooLong {
+                expiry,
+                longest: None,
+            } => write!(
+                f,
+                "the invoice would last {expiry:?}, and the LSP's quotes expire too soon for any"
+            ),
+            Self::FeeOverLimit { fee, limit, sizes } => write!(
+                f,
+                "the LSP asks {fee}, over the limit of {limit}; it serves payments of {}",
+                listed(sizes)
+            ),
+            Self::NoQuotes => write!(f, "the LSP quotes nothing"),
+        }
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+fn listed(sizes: &BTreeSet<PaymentSizes>) -> String {
+    sizes
+        .iter()
+        .map(PaymentSizes::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The offer whose quote is the cheapest for a receive of `amount` on an invoice lasting
+/// `expiry`.
+///
+/// # Errors
+///
+/// There is no offer, none serves the amount or lasts as long as the invoice, or the cheapest
+/// asks more than `limit` allows.
+pub fn choose<T>(
+    amount: Msat,
+    expiry: Duration,
+    limit: MaxLiquidityFee,
+    offers: Vec<(Quote, T)>,
+) -> Result<T, Refusal> {
+    if offers.is_empty() {
+        return Err(Refusal::NoQuotes);
+    }
+    let sizes: BTreeSet<_> = offers.iter().map(|(quote, _)| quote.sizes).collect();
+    let serving: Vec<_> = offers
+        .into_iter()
+        .filter(|(quote, _)| quote.sizes.contain(amount))
+        .collect();
+    let Some(longest) = serving.iter().map(|(quote, _)| quote.longest_expiry).max() else {
+        return Err(Refusal::AmountOutsideSizes { sizes });
+    };
+    let (fee, offer) = serving
+        .into_iter()
+        .filter(|(quote, _)| quote.longest_expiry >= Some(expiry))
+        .map(|(quote, offer)| (quote.opening_fee(amount), offer))
+        .min_by_key(|(fee, _)| *fee)
+        .ok_or(Refusal::ExpiryTooLong { expiry, longest })?;
+    let limit = limit.cap(amount);
+    if fee > limit {
+        Err(Refusal::FeeOverLimit { fee, limit, sizes })
+    } else {
+        Ok(offer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HOUR: Duration = Duration::from_secs(3_600);
+
+    /// 1%, at least 1,000 msat, for payments of 10,000 to 1,000,000 msat, for an hour.
+    const QUOTE: Quote = Quote {
+        min_fee: Msat(1_000),
+        proportional: Ppm(10_000),
+        sizes: PaymentSizes {
+            min: Msat(10_000),
+            max: Msat(1_000_000),
+        },
+        longest_expiry: Some(HOUR),
+    };
+
+    const LARGE: PaymentSizes = PaymentSizes {
+        min: Msat(1_000_001),
+        max: Msat(u64::MAX),
+    };
+
+    fn chosen(amount: u64, limit: u64, quotes: &[Quote]) -> Result<usize, Refusal> {
+        let offers = quotes.iter().copied().zip(0..).collect();
+        choose(Msat(amount), HOUR, MaxLiquidityFee(Msat(limit)), offers)
+    }
+
+    #[test]
+    fn the_opening_fee_rounds_up_and_is_at_least_the_minimum() {
+        assert_eq!(QUOTE.opening_fee(Msat(500_000)), Msat(5_000));
+        assert_eq!(QUOTE.opening_fee(Msat(500_001)), Msat(5_001));
+        assert_eq!(QUOTE.opening_fee(Msat(10_000)), Msat(1_000));
+    }
+
+    #[test]
+    fn the_cheapest_quote_for_the_amount_is_chosen() {
+        let flat = Quote {
+            min_fee: Msat(3_000),
+            proportional: Ppm(0),
+            ..QUOTE
+        };
+        assert_eq!(chosen(200_000, 5_000, &[flat, QUOTE]), Ok(1));
+        assert_eq!(chosen(500_000, 5_000, &[flat, QUOTE]), Ok(0));
+    }
+
+    #[test]
+    fn a_fee_at_the_limit_is_paid_and_one_over_it_names_the_cheapest() {
+        let dearer = Quote {
+            proportional: Ppm(30_000),
+            sizes: PaymentSizes {
+                min: Msat(1),
+                ..QUOTE.sizes
+            },
+            ..QUOTE
+        };
+        assert_eq!(chosen(500_000, 5_000, &[dearer, QUOTE]), Ok(1));
+        assert_eq!(
+            chosen(500_000, 4_999, &[dearer, QUOTE]),
+            Err(Refusal::FeeOverLimit {
+                fee: Msat(5_000),
+                limit: Msat(4_999),
+                sizes: [dearer.sizes, QUOTE.sizes].into(),
+            })
+        );
+    }
+
+    #[test]
+    fn a_fee_over_the_amount_is_refused_within_the_limit() {
+        let dear = Quote {
+            min_fee: Msat(10_001),
+            ..QUOTE
+        };
+        assert_eq!(
+            chosen(10_000, 50_000, &[dear]),
+            Err(Refusal::FeeOverLimit {
+                fee: Msat(10_001),
+                limit: Msat(10_000),
+                sizes: [QUOTE.sizes].into(),
+            })
+        );
+    }
+
+    #[test]
+    fn the_sizes_include_both_ends() {
+        assert_eq!(chosen(10_000, 10_000, &[QUOTE]), Ok(0));
+        assert_eq!(chosen(1_000_000, 10_000, &[QUOTE]), Ok(0));
+    }
+
+    #[test]
+    fn an_amount_outside_every_quotes_sizes_names_them_each_once() {
+        assert_eq!(
+            chosen(9_999, 10_000, &[QUOTE, QUOTE]),
+            Err(Refusal::AmountOutsideSizes {
+                sizes: [QUOTE.sizes].into()
+            })
+        );
+    }
+
+    #[test]
+    fn a_fee_past_a_u64_is_over_any_limit() {
+        let large = Quote {
+            proportional: Ppm(u32::MAX),
+            sizes: LARGE,
+            ..QUOTE
+        };
+        let amount = u64::MAX - 1;
+        assert_eq!(
+            chosen(amount, u64::MAX, &[large]),
+            Err(Refusal::FeeOverLimit {
+                fee: Msat(u64::MAX),
+                limit: Msat(amount),
+                sizes: [LARGE].into(),
+            })
+        );
+    }
+
+    #[test]
+    fn a_quote_the_invoice_outlasts_is_passed_over_for_a_dearer_one() {
+        let short = Quote {
+            min_fee: Msat(0),
+            proportional: Ppm(0),
+            longest_expiry: Some(HOUR / 2),
+            ..QUOTE
+        };
+        assert_eq!(chosen(500_000, 5_000, &[short, QUOTE]), Ok(1));
+    }
+
+    #[test]
+    fn an_invoice_that_outlasts_every_quote_for_the_amount_names_the_longest() {
+        let lasting = |longest_expiry| Quote {
+            longest_expiry,
+            ..QUOTE
+        };
+        let other_sizes = Quote {
+            sizes: LARGE,
+            ..QUOTE
+        };
+        let refused = |longest| {
+            Err(Refusal::ExpiryTooLong {
+                expiry: HOUR,
+                longest,
+            })
+        };
+        let half = Some(HOUR / 2);
+        assert_eq!(
+            chosen(500_000, 5_000, &[lasting(None), lasting(half), other_sizes]),
+            refused(half)
+        );
+        assert_eq!(chosen(500_000, 5_000, &[lasting(None)]), refused(None));
+    }
+
+    #[test]
+    fn an_empty_menu_quotes_nothing() {
+        assert_eq!(chosen(500_000, 5_000, &[]), Err(Refusal::NoQuotes));
+    }
+}

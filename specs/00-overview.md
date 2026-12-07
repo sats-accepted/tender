@@ -313,8 +313,8 @@ Until those patches are upstream, only an LSP on the forks' revisions
 does all of the above: the splice option is an open bLIP-52 revision, and
 several of the behaviours rely on patches the forks carry (Open Questions,
 Leaving the forks). An LSP on another implementation needs the same
-behaviours, and for the in-flight cap that follows splices that waits on a
-BOLTs proposal (Open Questions, The in-flight cap across splices).
+behaviours, and those on the wire need a BOLT or bLIP rule before it can
+be relied on for them (Beyond the BOLTs and bLIPs, below).
 
 The LSP's operator runs the chain source: Bitcoin Core v29 or later,
 unpruned and run with `-txindex` as Fulcrum requires (Evidence), which the
@@ -329,6 +329,29 @@ mobile surface adds a notification
 delivery service: the server its webhook points at, which checks the LSP's
 signature on each notification and passes it to the mobile OS's push
 service.
+
+### Beyond the BOLTs and bLIPs
+
+What the wallet and the LSP do on the wire that no merged BOLT or bLIP
+specifies, or that one forbids. Merged bLIP-52 has no splice, so the splice
+rows are measured against lightning/blips#65, the open revision that adds
+it. Each row needs a BOLT or bLIP rule before an LSP on another
+implementation can be relied on to do the same; behaviour that stays inside
+one end (coin reservation, the depth each end waits for) needs none. Where
+each rule belongs is inferred from the standard's text, not proposed by
+it. The last column was checked on the date in Evidence.
+
+| What the ends do | What the standard says | Where it belongs | Proposal |
+|---|---|---|---|
+| The LSP splices a buy into the client's existing channel (Liquidity) | bLIP-52 opens a new channel for every buy | bLIP-52 | lightning/blips#65, open |
+| The LSP forwards a splice buy only after `splice_locked` both ways (Liquidity) | blips#65: the LSP "MUST NOT require the `splice_locked` message before forwarding"; BOLT 2 bounds an HTLC by every pending funding | blips#65 | None found |
+| Each end's in-flight cap follows each funding: at 100% an end advertises `u64::MAX` and enforces each funding's value, and the LSP splices only if the client's cap carries the payment (Liquidity, Constraints) | BOLT 2 sets `max_htlc_value_in_flight_msat` only when the channel opens, and sets no upper bound on it | blips#65, for the LSP's check and for the LSP advertising a cap that does not limit the client below each funding (`u64::MAX` at 100%); a BOLT 2 TLV on `splice_init` and `splice_ack` only for a cap below 100% (Open Questions) | None found |
+| A buy the LSP cannot splice is failed back, never opened as a second channel (Failure Modes) | blips#65 lets the LSP fall back to an open | blips#65 | None found |
+| The LSP initiates the buy splice and the client adds nothing to it. A buy arriving while a splice of the client's own is unlocked is held until that splice locks, and failed once `valid_until` passes (Failure Modes) | BOLT 2 lets the acceptor contribute in `splice_ack`, and forbids `splice_init` while another splice is unlocked; blips#65 says what the LSP does in neither case | blips#65 | None found |
+| The LSP holds a buy's payment across a disconnect after `tx_signatures`, and across its own restart, until the splice locks (Failure Modes) | blips#65 covers a disconnect only before `tx_signatures` | blips#65 | None found |
+| A buy splice locks at zero confirmations, which the client trusts the LSP for (What the defaults trust) | blips#65 leaves bLIP-52's Trust Models, written for a funding transaction, unchanged | blips#65 | None found |
+| A channel opened at zero confirmations without the `option_zeroconf` channel type, whose splices lock at a depth chosen per splice and can be fee-bumped until they lock (spec 03) | BOLT 2 ties both `tx_init_rbf` and sending `splice_locked` at once to "`option_zeroconf` has been negotiated", and does not say whether the init bit or the channel type counts | BOLT 2: what "negotiated" means, or a per-splice rule for `tx_init_rbf` and `splice_locked` | None found |
+| The LSP holds no reserve against the client (One balance) | BOLT 2: the receiver of `open_channel` "MUST fail the channel" if `dust_limit_satoshis` is greater than `channel_reserve_satoshis` | BOLT 2 and BOLT 9, `option_zero_reserve` | lightning/bolts#1140, open |
 
 ## Failure Modes
 
@@ -1137,6 +1160,21 @@ read on 2026-11-22 or later say so.
 - orange-sdk `main` at `4acb3bc` (2026-11-05): not on crates.io; last tag
   `v0.1.0-alpha.1` (2025-09-15); builds its Spark wallet with
   `spark_config: None`, i.e. the default hosted operators on every network.
+- Checked on GitHub on 2026-12-07: Channel Splicing (lightning/bolts#1160)
+  merged 2026-03-23 and zero-fee commitments (lightning/bolts#1228) merged
+  2026-05-04, so neither has a row in Beyond the BOLTs and bLIPs;
+  `option_zero_reserve` (lightning/bolts#1140) and the LSPS2 splice option
+  (lightning/blips#65, head `d96ea05`, last updated 2026-07-20) are open.
+  BOLT 2 at `1914628`: the receiver of `open_channel` "MUST fail the
+  channel if: ... `dust_limit_satoshis` is greater than
+  `channel_reserve_satoshis`"; "MUST NOT send `tx_init_rbf` if
+  `option_zeroconf` has been negotiated"; and "If `option_zeroconf` has
+  been negotiated: SHOULD send `splice_locked` immediately after
+  exchanging `tx_signatures`". For `max_htlc_value_in_flight_msat` it has
+  a receiver's "MAY fail the channel if ... it considers
+  `max_htlc_value_in_flight_msat` too small" and no upper bound. A search
+  of the BOLTs and bLIPs pull
+  requests and issues found nothing for a row marked "None found".
 
 ## Open Questions
 
@@ -1149,9 +1187,12 @@ read on 2026-11-22 or later say so.
   the wallet and the LSP carry (Constraints) lets a cap of 100% follow
   each funding, and is offered upstream, where whether `u64::MAX` at 100%
   is LDK's default or an option is the maintainers' question. A cap below
-  100% stays fixed at a share of the opening value. Settled by a BOLTs
-  proposal for a TLV on `splice_init` and `splice_ack` carrying each side's
-  cap for the new funding, so that any two nodes agree on it.
+  100% stays fixed at a share of the opening value. A cap of 100% needs no
+  message change, since BOLT 2 sets no upper bound on the cap (Evidence).
+  Settled, for a cap
+  below 100%, by a BOLTs proposal for a TLV on `splice_init` and
+  `splice_ack` carrying each side's cap for the new funding, so that any
+  two nodes agree on it.
 - **`min_lifetime` across a splice.** blips#65 does not say whether a
   splice renews the channel's `min_lifetime` for the whole balance or only
   for what it adds; tnull's review asks the same (Evidence). The wallet

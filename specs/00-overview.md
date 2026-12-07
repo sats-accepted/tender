@@ -332,6 +332,7 @@ service.
 | LSP goes silent after the wallet revealed the preimage of a payment it received | The payment shows as received but the channel stops updating | At risk: the LSP can wait for the payment's expiry and claim it on chain, and the wallet cannot confirm its own commitment and claim first without coins for the child transaction (Open Questions) |
 | LSP quotes over the liquidity-fee limit | The receive is refused before an invoice exists, with the limit only; the quote is not known to the wallet (Open Questions) | Nothing moved |
 | The amount is outside every quote's payment-size range | The receive is refused before an invoice exists, as a failed liquidity request; the range is not known to the wallet (Open Questions) | Nothing moved |
+| The LSP lacks the coins for a buy its quote allowed | The invoice exists, and the LSP fails the payment back when it arrives, before forwarding anything; the wallet sees only an invoice that stays unpaid. The LSP quotes a fixed payment-size range and checks its coins only then. The payer sees `unknown_next_peer`, so it may give up, as for a rejected open (Evidence, Open Questions) | The payer keeps it |
 | No route to the payee within the routing-fee limit | The send is refused with the limit and the node's "no route"; LDK does not say which limit stopped the route (Evidence). On a cold start with no snapshot, see RGS snapshot unavailable | Nothing moved |
 | The channel to the LSP is not reestablished after the node starts (a daemon start, a mobile wake) | A send or receive waits briefly for it, then is refused; a receive never buys a second channel for it | Nothing moved |
 | LSP withholds more than it quoted | The payment is failed back, and the wallet raises an event naming the fee withheld and the fee quoted; the invoice stays open for a retry (spec 01) | The payer keeps it; the LSP's splice or channel, if made, holds only the LSP's funds |
@@ -703,6 +704,13 @@ read on 2026-11-22 or later say so.
   reserves, whatever splices did to it. On the harness a 60,000 sat
   receive on a 53,900 sat JIT channel was spliced in and paid in full
   (2026-12-05).
+- LDK Node's LSPS2 service answers `get_info` with the payment-size range
+  from its configuration (`max_payment_size_msat`,
+  `src/liquidity/service/lsps2.rs:701-718`) and checks its spendable coins,
+  less the anchor reserve, only when the payment arrives, failing it back
+  if they fall short: for an open (1253-1278) and for a splice (1529-1538,
+  failed back at 1466-1479), at LDK Node `681da29`, read 2026-12-06.
+  Inference: a quote says nothing about whether the LSP can fund the buy.
 - LDK fails an intercepted HTLC back with `unknown_next_peer` whatever the
   cause (`fail_intercepted_htlc`, `lightning/src/ln/channelmanager.rs:7545`
   at `d7a9806`; the same at `v0.3-rc4` and main). lightning-liquidity's
@@ -1192,6 +1200,13 @@ read on 2026-11-22 or later say so.
   seed. Which backup the wallet keeps (LDK peer storage with the LSP, a
   static channel backup, or a copy of the state elsewhere), and what a user
   with only the seed recovers, needs its own spec.
+- **A quote the LSP cannot fund.** The LSP's quote allows any amount up
+  to its configured maximum whatever coins it holds (Evidence), so a
+  receive can get an invoice whose payment is failed back. Settled by an
+  LDK Node service that quotes at most what its spendable coins fund
+  after over-provisioning, the anchor reserve and the funding fee. Its
+  costs: two buys within one quote's `valid_until` can still overcommit,
+  and any peer allowed to ask learns roughly the LSP's spendable balance.
 - **Micropayments.** The LSP sets `min_payment_size_msat` at what an open or
   a splice can pay for, and a receive that needs inbound cannot buy it below
   that (bLIP-52 §2). A trust-minimized backend for small amounts, Spark or Ark, could

@@ -309,6 +309,12 @@ the patch is the LSP's, and it is offered upstream. Both ends pin LDK Node
 main past ldk-node#1037 (`a99d50c`), which reserves the coins behind an
 open or a splice, and the LSP's LDK Server carries a commit that builds it
 against that revision until upstream LDK Server moves to it (Evidence).
+Until those patches are upstream, only an LSP on the forks' revisions
+does all of the above: the splice option is an open bLIP-52 revision, and
+several of the behaviours rely on patches the forks carry (Open Questions,
+Leaving the forks). An LSP on another implementation needs the same
+behaviours, and for the in-flight cap that follows splices that waits on a
+BOLTs proposal (Open Questions, The in-flight cap across splices).
 
 The LSP's operator runs the chain source: Bitcoin Core v29 or later,
 unpruned and run with `-txindex` as Fulcrum requires (Evidence), which the
@@ -1178,7 +1184,7 @@ read on 2026-11-22 or later say so.
   channel exists and what the wallet does on a mismatch.
 - **Leaving the forks.** The LSP runs the fork's LDK Node `681da29` and the
   wallet `477417e`, which adds the RGS download timeout, `sync_rgs` and
-  `RouteNotFound`, both on the fork's
+  `RouteNotFound`; both LDK Node revisions are on the fork's
   rust-lightning `d94367cbb` (branch `wallet-0.3`), and the LSP runs LDK
   Server `ba5c446` (Evidence). Settled when upstream rust-lightning
   takes the in-flight cap that follows splices (with

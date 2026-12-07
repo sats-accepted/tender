@@ -1,5 +1,6 @@
 //! Spec 00, Liquidity: a receive over the channel when it has room, and otherwise through
-//! LSPS2, refused before any invoice exists when the LSP's fee is over the user's limit.
+//! LSPS2, refused before any invoice exists when no quote of the LSP's fits it and the user's
+//! limit.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -8,12 +9,14 @@ use ldk_node::lightning_invoice::{
     Bolt11Invoice, Bolt11InvoiceDescription, CreationError, Description,
 };
 use ldk_node::lightning_types::payment::PaymentHash;
+use ldk_node::liquidity::LSPS2Offer;
 use ldk_node::payment::{PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus};
 use ldk_node::{Node, NodeError};
-use tender_core::amount::Msat;
+use tender_core::amount::{Msat, Ppm};
 use tender_core::error::ErrorKind;
 use tender_core::fee_limit::MaxLiquidityFee;
 use tender_core::invoice::{Paid, deadline};
+use tender_core::quote::{PaymentSizes, Quote, Refusal, choose};
 use tokio::task::JoinError;
 
 use tender_core::receive::{self, Inbound, Route, route};
@@ -21,6 +24,10 @@ use tender_core::receive::{self, Inbound, Route, route};
 use crate::invoices;
 use crate::store::StoreError;
 use crate::{Channels, Wallet};
+
+/// How often a buy is tried, each time with fresh quotes, while the LSP does not answer or
+/// refuses: LDK Node's count for the quotes it chooses itself.
+const BUY_ATTEMPTS: usize = 3;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ReceiveError {
@@ -38,30 +45,21 @@ pub enum ReceiveError {
         #[source]
         source: CreationError,
     },
-    #[error("the LSP's opening fee for {amount} is over {limit} or the amount")]
-    FeeOverLimit {
-        amount: Msat,
-        limit: MaxLiquidityFee,
-    },
     #[error("making an invoice for {amount}")]
     Invoice {
         amount: Msat,
         #[source]
         source: NodeError,
     },
-    #[error("buying inbound liquidity for {amount} from the LSP, within {limit}")]
+    #[error("buying inbound liquidity for {amount} from the LSP")]
     Liquidity {
         amount: Msat,
-        limit: MaxLiquidityFee,
         #[source]
         source: NodeError,
     },
-    #[error(
-        "buying inbound liquidity for {amount} from the LSP, within {limit}: the LSP is unreachable"
-    )]
+    #[error("buying inbound liquidity for {amount} from the LSP: the LSP is unreachable")]
     LspUnavailable {
         amount: Msat,
-        limit: MaxLiquidityFee,
         #[source]
         source: NodeError,
     },
@@ -70,6 +68,12 @@ pub enum ReceiveError {
         amount: Msat,
         #[source]
         source: NodeError,
+    },
+    #[error("no quote of the LSP's fits a receive of {amount}")]
+    Quote {
+        amount: Msat,
+        #[source]
+        source: Refusal,
     },
     #[error("invoice {payment_hash} was made but not recorded")]
     Record {
@@ -90,15 +94,25 @@ pub enum ReceiveError {
 impl ReceiveError {
     pub fn kind(&self) -> ErrorKind {
         match self {
-            Self::AmountZero | Self::Description { .. } | Self::FeeOverLimit { .. } => {
-                ErrorKind::Rule
-            }
+            Self::AmountZero
+            | Self::Description { .. }
+            | Self::Quote {
+                source:
+                    Refusal::AmountOutsideSizes { .. }
+                    | Refusal::ExpiryTooLong { .. }
+                    | Refusal::FeeOverLimit { .. },
+                ..
+            } => ErrorKind::Rule,
             Self::ChannelInvoice { .. } | Self::Invoice { .. } | Self::Record { .. } => {
                 ErrorKind::Internal
             }
             Self::Liquidity { .. }
             | Self::LspUnavailable { .. }
             | Self::NotRunning { .. }
+            | Self::Quote {
+                source: Refusal::NoQuotes,
+                ..
+            }
             | Self::Shutdown { .. }
             | Self::Unusable { .. } => ErrorKind::Transient,
         }
@@ -172,6 +186,61 @@ pub(crate) fn payments(node: &Node) -> Result<Vec<PaymentDetails>, NodeError> {
     }
 }
 
+/// What `offer` asks, in the core's terms, or `None` when it expires too soon to back an invoice.
+/// Its longest expiry is in whole minutes, so one a refusal names outlives the seconds a retry
+/// takes when the LSP dates each quote from its request.
+fn quote(offer: &LSPS2Offer) -> Option<Quote> {
+    let params = &offer.opening_fee_params;
+    let minutes = offer.max_invoice_expiry_secs()? / 60;
+    (minutes > 0).then(|| Quote {
+        min_fee: Msat(params.min_fee_msat),
+        proportional: Ppm(params.proportional),
+        sizes: PaymentSizes {
+            min: Msat(params.min_payment_size_msat),
+            max: Msat(params.max_payment_size_msat),
+        },
+        longest_expiry: Duration::from_mins(minutes),
+    })
+}
+
+/// Runs `buy` until it ends other than in a failed liquidity request, `BUY_ATTEMPTS` times at
+/// most.
+fn retried<T>(mut buy: impl FnMut() -> Result<T, ReceiveError>) -> Result<T, ReceiveError> {
+    (1..BUY_ATTEMPTS).fold(buy(), |last, _| match last {
+        Err(ReceiveError::Liquidity { .. }) => buy(),
+        ended => ended,
+    })
+}
+
+/// An invoice for `amount` on inbound capacity bought with the quote the core chooses.
+fn bought(
+    node: &Node,
+    amount: Msat,
+    description: &Bolt11InvoiceDescription,
+    expiry_secs: u32,
+    limit: MaxLiquidityFee,
+) -> Result<Bolt11Invoice, ReceiveError> {
+    let failed = |source| match source {
+        NodeError::LiquidityRequestFailed => ReceiveError::Liquidity { amount, source },
+        NodeError::LiquiditySourceUnavailable => ReceiveError::LspUnavailable { amount, source },
+        NodeError::NotRunning => ReceiveError::NotRunning { amount, source },
+        source => ReceiveError::Invoice { amount, source },
+    };
+    let expiry = Duration::from_secs(expiry_secs.into());
+    let bolt11 = node.bolt11_payment();
+    retried(|| {
+        let offers = bolt11.lsps2_offers().map_err(failed)?;
+        let offers = offers
+            .into_iter()
+            .filter_map(|offer| Some((quote(&offer)?, offer)));
+        let offer = choose(amount, expiry, limit, offers.collect())
+            .map_err(|source| ReceiveError::Quote { amount, source })?;
+        bolt11
+            .receive_via_jit_channel_with_offer(amount.0, description, expiry_secs, offer)
+            .map_err(failed)
+    })
+}
+
 impl Wallet {
     /// An invoice for `amount`: over a channel with room for it, or else through a JIT
     /// channel bought only within the wallet's liquidity-fee limit. It is recorded in the data
@@ -179,9 +248,9 @@ impl Wallet {
     ///
     /// # Errors
     ///
-    /// The amount is zero, the description is too long, the channel does not become usable, the
-    /// LSP's fee is over the limit, buying the liquidity, making the invoice or recording it
-    /// fails, or the runtime shuts down.
+    /// The amount is zero, the description is too long, the channel does not become usable, no
+    /// quote of the LSP's fits the receive and the limit, buying the liquidity, making the
+    /// invoice or recording it fails, or the runtime shuts down.
     pub async fn receive(
         &self,
         amount: Msat,
@@ -227,26 +296,7 @@ impl Wallet {
                         NodeError::NotRunning => ReceiveError::NotRunning { amount, source },
                         source => ReceiveError::ChannelInvoice { amount, source },
                     }),
-                Route::Lsps2 => node
-                    .bolt11_payment()
-                    .receive_via_jit_channel(amount.0, &description, expiry_secs)
-                    .map_err(|source| match source {
-                        NodeError::LiquidityFeeTooHigh => {
-                            ReceiveError::FeeOverLimit { amount, limit }
-                        }
-                        NodeError::LiquidityRequestFailed => ReceiveError::Liquidity {
-                            amount,
-                            limit,
-                            source,
-                        },
-                        NodeError::LiquiditySourceUnavailable => ReceiveError::LspUnavailable {
-                            amount,
-                            limit,
-                            source,
-                        },
-                        NodeError::NotRunning => ReceiveError::NotRunning { amount, source },
-                        source => ReceiveError::Invoice { amount, source },
-                    }),
+                Route::Lsps2 => bought(node, amount, &description, expiry_secs, limit),
             }?;
             // In the same blocking call, so no dropped future leaves an invoice unrecorded or
             // unwatched.
@@ -269,7 +319,10 @@ impl Wallet {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use ldk_node::lightning::ln::channelmanager::PaymentId;
+    use ldk_node::lightning_liquidity::lsps2::msgs::LSPS2OpeningFeeParams;
 
     use super::*;
 
@@ -365,10 +418,85 @@ mod tests {
         assert!(arrival(&[payment], PaymentHash([1; 32])).is_none());
     }
 
+    fn offer(valid_until: &str) -> LSPS2Offer {
+        LSPS2Offer {
+            lsp_node_id: "02eec7245d6b7d2ccb30380bfbe2a3648cd7a942653f5aa340edcea1f283686619"
+                .parse()
+                .unwrap(),
+            opening_fee_params: LSPS2OpeningFeeParams {
+                min_fee_msat: 1,
+                proportional: 2,
+                valid_until: valid_until.parse().unwrap(),
+                min_lifetime: 3,
+                max_client_to_self_delay: 4,
+                min_payment_size_msat: 5,
+                max_payment_size_msat: 6,
+                promise: String::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn an_offer_is_a_quote_whose_longest_expiry_is_whole_minutes() {
+        let quote = quote(&offer("2999-01-01T00:00:30Z")).unwrap();
+        assert_eq!(quote.longest_expiry.as_secs() % 60, 0);
+        let expected = Quote {
+            min_fee: Msat(1),
+            proportional: Ppm(2),
+            sizes: PaymentSizes {
+                min: Msat(5),
+                max: Msat(6),
+            },
+            longest_expiry: quote.longest_expiry,
+        };
+        assert_eq!(quote, expected);
+    }
+
+    #[test]
+    fn an_offer_that_has_expired_is_no_quote() {
+        assert_eq!(quote(&offer("2020-01-01T00:00:00Z")), None);
+    }
+
+    /// How a buy whose attempts end as `attempts` say ends, and how many it took.
+    fn buy(attempts: Vec<Result<(), ReceiveError>>) -> (Result<(), ReceiveError>, usize) {
+        let total = attempts.len();
+        let mut attempts = attempts.into_iter();
+        let ended = retried(|| attempts.next().unwrap());
+        (ended, total - attempts.len())
+    }
+
+    fn unanswered() -> Result<(), ReceiveError> {
+        Err(ReceiveError::Liquidity {
+            amount: Msat(1_000),
+            source: NodeError::LiquidityRequestFailed,
+        })
+    }
+
+    #[test]
+    fn a_buy_the_lsp_does_not_answer_is_tried_three_times() {
+        let (ended, tries) = buy(vec![unanswered(), unanswered(), Ok(())]);
+        assert!(ended.is_ok());
+        assert_eq!(tries, 3);
+        let (ended, tries) = buy(vec![unanswered(), unanswered(), unanswered(), Ok(())]);
+        assert!(matches!(ended, Err(ReceiveError::Liquidity { .. })));
+        assert_eq!(tries, 3);
+    }
+
+    #[test]
+    fn a_refused_quote_is_not_retried() {
+        let refused = Err(ReceiveError::Quote {
+            amount: Msat(1_000),
+            source: Refusal::NoQuotes,
+        });
+        let (ended, tries) = buy(vec![refused, Ok(())]);
+        assert!(matches!(ended, Err(ReceiveError::Quote { .. })));
+        assert_eq!(tries, 1);
+    }
+
     #[test]
     fn each_receive_error_reports_its_kind() {
         let amount = Msat(1_000);
-        let limit = MaxLiquidityFee(Msat(500));
+        let refused = |source| ReceiveError::Quote { amount, source };
         let cases = [
             (ReceiveError::AmountZero, ErrorKind::Rule),
             (
@@ -386,10 +514,6 @@ mod tests {
                 ErrorKind::Rule,
             ),
             (
-                ReceiveError::FeeOverLimit { amount, limit },
-                ErrorKind::Rule,
-            ),
-            (
                 ReceiveError::Invoice {
                     amount,
                     source: NodeError::InvoiceCreationFailed,
@@ -399,7 +523,6 @@ mod tests {
             (
                 ReceiveError::Liquidity {
                     amount,
-                    limit,
                     source: NodeError::LiquidityRequestFailed,
                 },
                 ErrorKind::Transient,
@@ -407,7 +530,6 @@ mod tests {
             (
                 ReceiveError::LspUnavailable {
                     amount,
-                    limit,
                     source: NodeError::LiquiditySourceUnavailable,
                 },
                 ErrorKind::Transient,
@@ -419,6 +541,28 @@ mod tests {
                 },
                 ErrorKind::Transient,
             ),
+            (
+                refused(Refusal::AmountOutsideSizes {
+                    sizes: BTreeSet::new(),
+                }),
+                ErrorKind::Rule,
+            ),
+            (
+                refused(Refusal::ExpiryTooLong {
+                    expiry: Duration::from_secs(1),
+                    longest: Duration::ZERO,
+                }),
+                ErrorKind::Rule,
+            ),
+            (
+                refused(Refusal::FeeOverLimit {
+                    fee: Msat(501),
+                    limit: Msat(500),
+                    sizes: BTreeSet::new(),
+                }),
+                ErrorKind::Rule,
+            ),
+            (refused(Refusal::NoQuotes), ErrorKind::Transient),
             (
                 ReceiveError::Record {
                     payment_hash: PaymentHash([1; 32]),

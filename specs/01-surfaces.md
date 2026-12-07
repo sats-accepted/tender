@@ -188,14 +188,12 @@ that can dial a Unix socket.
   millisatoshis can exceed it (Evidence). An on-chain fee rate is a whole
   number of sat/vB, in a field ending `_sat_per_vb`. Times are RFC 3339
   strings in UTC
-  (Evidence); a duration a request gives is whole seconds, in a field
-  ending `_secs`.
+  (Evidence); a duration is whole seconds, in a field ending `_secs`.
 - A send may carry its routing-fee limit (spec 00, Fee limits). One the
   request leaves out is the daemon's configured one, and with none
   configured, the library's default. An invoice carries no liquidity-fee
   limit: the daemon's configured one, or the library's default, applies to
-  every receive, since LDK Node takes it when the node is built (spec 00,
-  Evidence). A send on chain may carry its own fee rate; without one, the
+  every receive. A send on chain may carry its own fee rate; without one, the
   on-chain fee-rate limit applies, the daemon's or the library's default,
   as it does to a splice-in, which has no request to carry one (spec 03,
   Fee rate). The daemon needs no fee limit to start.
@@ -222,19 +220,19 @@ that can dial a Unix socket.
   a fee rate below 1 sat/vB, too low to replace, or under the estimate
   without `below_estimate`, an
   amount named for an invoice that names its own or missing for one that
-  names none, a send to an invoice the wallet made, a fee over its limit, a
+  names none, a send to an invoice the wallet made, a fee over its limit,
+  a receive needing inbound whose amount or expiry no quote of the LSP's
+  serves (spec 00, Failure Modes), a
   Lightning send whose amount is over the most its next HTLC can carry, an
   expired invoice, the
   node's own refusal of a send), `503` while the wallet cannot answer for
   now (no channel with the LSP usable after the wait for it, the LSP out
-  of reach or its liquidity request failing, a send the node refused with
+  of reach, quoting nothing or failing a liquidity request, a send the node refused with
   no snapshot of the network after the RGS server failed to give one
   (spec 00, Routing), the wallet stopping), and `500`
   for a failure of the wallet's own, such as its node's payment store
-  failing to read. LDK Node answers an LSPS2
-  request that timed out and one the LSP made no offer for, such as an
-  amount outside its range or an expiry longer than every quote's
-  validity allows, with one error, so all are `503` (Evidence).
+  failing to read. LDK Node answers an LSPS2 request that timed out and
+  one the LSP refused with one error, so both are `503` (Evidence).
 - Why a payment failed, on an invoice, a send or an event, is an object
   whose `reason` names it, with its own fields. An LSP that withheld more
   than it quoted is its own `reason`, with the fee withheld and the fee
@@ -457,7 +455,8 @@ its BOLT11 send, read on 2026-11-19, and the lines cited at LDK Node
 - LDK Node's LSPS2 client answers a request the LSP did not answer in time
   with `Error::LiquidityRequestFailed` (`src/liquidity/client/lsps2/mod.rs:904-916`
   for the fee request, `961-973` for the buy, at `ef03aee`), the error it
-  gives a request the LSP refused (`mod.rs:100-107`). It tries a timed-out
+  gives a request the LSP refused (`mod.rs:100-107`). Choosing the quote
+  itself, it tries a timed-out
   negotiation, or one the LSP refused with bLIP-52's error 201, up to 3
   times (`LEASE_NEGOTIATION_MAX_ATTEMPTS`, `mod.rs:76`, `85-91`,
   `483-505`), each with a 5 s timeout (`src/liquidity/mod.rs:52`). It
@@ -593,8 +592,8 @@ its BOLT11 send, read on 2026-11-19, and the lines cited at LDK Node
   encode them in JSON string values". 21 million bitcoin is 2.1 × 10^18
   msat, over that bound. §4.3: timestamps are "RECOMMENDED" as RFC 3339
   strings, and so are durations; the API gives a duration as whole
-  seconds instead, in a field that says so, as a duration in a request is
-  only an invoice's expiry.
+  seconds instead, in a field that says so, as its only durations are an
+  invoice's expiry and the longest one allowed.
 - Server-Sent Events: the HTML Living Standard, "Server-sent events"
   (`text/event-stream`), served over plain HTTP.
 

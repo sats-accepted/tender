@@ -5,7 +5,8 @@
 //! channel opened and over its limit is failed back by the LSP, which opens no second channel.
 //! A freshly started wallet's send routes on the RGS snapshot alone, as the payer's invoice
 //! carries no route hint; with the RGS server down the wallet still receives, and that send is
-//! refused naming the server. An LSP withholding more than it quoted is not driven.
+//! refused naming the server. A receive no quote of the LSP's fits is refused naming what the
+//! quotes allow. An LSP withholding more than it quoted is not driven.
 
 use std::error::Error;
 use std::io::{BufRead, BufReader, Read};
@@ -73,7 +74,7 @@ impl Wallet {
             let stderr = String::from_utf8_lossy(&fs::read(&log)?).into_owned();
             return Err(format!("tenderd init exited {init}: {stderr}").into());
         }
-        let daemon = start(project, lsp_id, rgs_url, &dirs, &log)?;
+        let daemon = start(project, lsp_id, rgs_url, &dirs, &log, &[])?;
         Ok(Self {
             daemon,
             dirs,
@@ -84,15 +85,26 @@ impl Wallet {
     }
 
     /// Stops the daemon with SIGTERM, as a service manager does, and starts it again on the
-    /// same wallet.
-    fn restart(&mut self, project: &Project) -> Result<(), Box<dyn Error>> {
+    /// same wallet, with `limits` set in its environment.
+    fn restart(
+        &mut self,
+        project: &Project,
+        limits: &[(&str, &str)],
+    ) -> Result<(), Box<dyn Error>> {
         kill_process(Pid::from_child(&self.daemon.0), Signal::TERM)?;
         let stopped = exited(&mut self.daemon, "tenderd", "tenderd to stop")?;
         if !stopped.success() {
             let stderr = String::from_utf8_lossy(&fs::read(&self.log)?).into_owned();
             return Err(format!("tenderd stopped with {stopped}: {stderr}").into());
         }
-        self.daemon = start(project, &self.lsp_id, &self.rgs_url, &self.dirs, &self.log)?;
+        self.daemon = start(
+            project,
+            &self.lsp_id,
+            &self.rgs_url,
+            &self.dirs,
+            &self.log,
+            limits,
+        )?;
         Ok(())
     }
 
@@ -142,13 +154,14 @@ fn tenderd() -> PathBuf {
 }
 
 /// Starts `tenderd` on `project` and the wallet in `dirs`, with snapshots from `rgs_url`,
-/// logging to `log`, and waits until it serves its socket.
+/// logging to `log`, with `limits` in its environment, and waits until it serves its socket.
 fn start(
     project: &Project,
     lsp_id: &str,
     rgs_url: &str,
     dirs: &Dirs,
     log: &Path,
+    limits: &[(&str, &str)],
 ) -> Result<Running, Box<dyn Error>> {
     let mut daemon = Running(
         Command::new(tenderd())
@@ -161,6 +174,7 @@ fn start(
             .env("TENDER_LSP_NODE_ID", lsp_id)
             .env("TENDER_RGS_URL", rgs_url)
             .env("TENDER_SOCKET", &dirs.socket)
+            .envs(limits.iter().copied())
             .stderr(fs::OpenOptions::new().append(true).open(log)?)
             .spawn()?,
     );
@@ -461,7 +475,7 @@ fn a_receive_past_the_channels_room_after_a_restart_is_spliced_into_it()
     lsp_at_tip(&project)?;
     // The splice's HTLC is skimmed, which the channel takes only if its config outlasts the
     // restart.
-    wallet.restart(&project)?;
+    wallet.restart(&project, &[])?;
 
     // Past the 4,950 sat of room and within the limit: the LSP splices in 19,800 sat forwarded
     // plus 10%, for the same 1%.
@@ -551,6 +565,41 @@ fn a_buy_made_before_the_channel_and_over_its_value_is_spliced_into_it()
     assert_eq!(
         wallet.run(&["balance"])?,
         "108900000 msat spendable, 0 msat pending"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs Docker and just images; run with just e2e"]
+fn a_receive_no_quote_fits_names_the_quote() -> Result<(), Box<dyn Error>> {
+    let (project, mut wallet) = fresh()?;
+    // The LSP's terms serve payments of 1,000 to 1,000,000 sat.
+    let sizes = r#"payment_sizes: [{"max_msat":"1000000000","min_msat":"1000000"}]"#;
+    for outside in ["999999", "1000000001"] {
+        let refused = wallet.refused(&["receive", outside])?;
+        assert!(
+            refused.contains("/problems/amount-outside-sizes") && refused.contains(sizes),
+            "{refused}"
+        );
+    }
+
+    // The LSP quotes 48 hours ahead, less the 605 s LDK Node keeps, in whole minutes.
+    let refused = wallet.refused(&["receive", FIRST_MSAT, "--expiry-secs", "604800"])?;
+    assert!(
+        refused.contains("/problems/expiry-too-long")
+            && refused.contains("\n  longest_expiry_secs: 172140\n"),
+        "{refused}"
+    );
+
+    // 1 msat under the LSP's 1% of 50,000 sat.
+    wallet.restart(&project, &[("TENDER_MAX_LIQUIDITY_FEE_MSAT", "499999")])?;
+    let refused = wallet.refused(&["receive", FIRST_MSAT])?;
+    assert!(
+        refused.contains("/problems/liquidity-fee-over-limit")
+            && refused.contains("\n  fee_msat: 500000\n")
+            && refused.contains("\n  limit_msat: 499999\n")
+            && refused.contains(sizes),
+        "{refused}"
     );
     Ok(())
 }

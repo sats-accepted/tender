@@ -9,9 +9,10 @@ use crate::amount::Msat;
 pub struct MaxLiquidityFee(pub Msat);
 
 impl MaxLiquidityFee {
-    /// The most a receive of `amount` pays: the limit, or the amount itself if smaller.
+    /// The most a receive of `amount` pays: the limit, and less than the amount, as bLIP-52 has
+    /// the LSP require.
     pub fn cap(self, amount: Msat) -> Msat {
-        self.0.min(amount)
+        self.0.min(Msat(amount.0.saturating_sub(1)))
     }
 }
 
@@ -62,8 +63,8 @@ mod tests {
     }
 
     #[test]
-    fn a_receive_never_pays_more_than_its_amount() {
-        assert_eq!(MaxLiquidityFee(Msat(2_000)).cap(Msat(1_000)), Msat(1_000));
+    fn a_receive_pays_less_than_its_amount() {
+        assert_eq!(MaxLiquidityFee(Msat(2_000)).cap(Msat(1_000)), Msat(999));
     }
 
     #[test]

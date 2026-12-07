@@ -32,8 +32,8 @@ pub struct Quote {
     pub min_fee: Msat,
     pub proportional: Ppm,
     pub sizes: PaymentSizes,
-    /// The longest an invoice it backs may last; `None` when it expires too soon to back any.
-    pub longest_expiry: Option<Duration>,
+    /// The longest an invoice it backs may last.
+    pub longest_expiry: Duration,
 }
 
 impl Quote {
@@ -50,17 +50,14 @@ pub enum Refusal {
     /// No quote serves the amount.
     AmountOutsideSizes { sizes: BTreeSet<PaymentSizes> },
     /// No quote that serves the amount lasts as long as the invoice would.
-    ExpiryTooLong {
-        expiry: Duration,
-        longest: Option<Duration>,
-    },
+    ExpiryTooLong { expiry: Duration, longest: Duration },
     /// The cheapest quote that serves the amount and lasts asks `fee`, over the receive's `limit`.
     FeeOverLimit {
         fee: Msat,
         limit: Msat,
         sizes: BTreeSet<PaymentSizes>,
     },
-    /// The LSP quotes nothing.
+    /// The LSP quotes nothing that can back an invoice.
     NoQuotes,
 }
 
@@ -70,26 +67,16 @@ impl fmt::Display for Refusal {
             Self::AmountOutsideSizes { sizes } => {
                 write!(f, "the LSP serves payments of {}", listed(sizes))
             }
-            Self::ExpiryTooLong {
-                expiry,
-                longest: Some(longest),
-            } => write!(
+            Self::ExpiryTooLong { expiry, longest } => write!(
                 f,
                 "the invoice would last {expiry:?}, and the LSP's quotes allow {longest:?}"
-            ),
-            Self::ExpiryTooLong {
-                expiry,
-                longest: None,
-            } => write!(
-                f,
-                "the invoice would last {expiry:?}, and the LSP's quotes expire too soon for any"
             ),
             Self::FeeOverLimit { fee, limit, sizes } => write!(
                 f,
                 "the LSP asks {fee}, over the limit of {limit}; it serves payments of {}",
                 listed(sizes)
             ),
-            Self::NoQuotes => write!(f, "the LSP quotes nothing"),
+            Self::NoQuotes => write!(f, "the LSP quotes nothing that can back an invoice"),
         }
     }
 }
@@ -130,7 +117,7 @@ pub fn choose<T>(
     };
     let (fee, offer) = serving
         .into_iter()
-        .filter(|(quote, _)| quote.longest_expiry >= Some(expiry))
+        .filter(|(quote, _)| quote.longest_expiry >= expiry)
         .map(|(quote, offer)| (quote.opening_fee(amount), offer))
         .min_by_key(|(fee, _)| *fee)
         .ok_or(Refusal::ExpiryTooLong { expiry, longest })?;
@@ -156,7 +143,7 @@ mod tests {
             min: Msat(10_000),
             max: Msat(1_000_000),
         },
-        longest_expiry: Some(HOUR),
+        longest_expiry: HOUR,
     };
 
     const LARGE: PaymentSizes = PaymentSizes {
@@ -209,16 +196,16 @@ mod tests {
     }
 
     #[test]
-    fn a_fee_over_the_amount_is_refused_within_the_limit() {
+    fn a_fee_of_the_whole_amount_is_refused_within_the_limit() {
         let dear = Quote {
-            min_fee: Msat(10_001),
+            min_fee: Msat(10_000),
             ..QUOTE
         };
         assert_eq!(
             chosen(10_000, 50_000, &[dear]),
             Err(Refusal::FeeOverLimit {
-                fee: Msat(10_001),
-                limit: Msat(10_000),
+                fee: Msat(10_000),
+                limit: Msat(9_999),
                 sizes: [QUOTE.sizes].into(),
             })
         );
@@ -252,7 +239,7 @@ mod tests {
             chosen(amount, u64::MAX, &[large]),
             Err(Refusal::FeeOverLimit {
                 fee: Msat(u64::MAX),
-                limit: Msat(amount),
+                limit: Msat(amount - 1),
                 sizes: [LARGE].into(),
             })
         );
@@ -263,7 +250,7 @@ mod tests {
         let short = Quote {
             min_fee: Msat(0),
             proportional: Ppm(0),
-            longest_expiry: Some(HOUR / 2),
+            longest_expiry: HOUR / 2,
             ..QUOTE
         };
         assert_eq!(chosen(500_000, 5_000, &[short, QUOTE]), Ok(1));
@@ -279,18 +266,14 @@ mod tests {
             sizes: LARGE,
             ..QUOTE
         };
-        let refused = |longest| {
+        let quotes = [lasting(HOUR / 3), lasting(HOUR / 2), other_sizes];
+        assert_eq!(
+            chosen(500_000, 5_000, &quotes),
             Err(Refusal::ExpiryTooLong {
                 expiry: HOUR,
-                longest,
+                longest: HOUR / 2,
             })
-        };
-        let half = Some(HOUR / 2);
-        assert_eq!(
-            chosen(500_000, 5_000, &[lasting(None), lasting(half), other_sizes]),
-            refused(half)
         );
-        assert_eq!(chosen(500_000, 5_000, &[lasting(None)]), refused(None));
     }
 
     #[test]

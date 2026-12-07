@@ -1,6 +1,8 @@
 //! Spec 01, The API: an error as RFC 9457 Problem Details.
 
+use std::collections::BTreeSet;
 use std::error::Error;
+use std::time::Duration;
 
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
@@ -8,10 +10,11 @@ use axum::http::HeaderValue;
 use axum::http::StatusCode;
 use axum::http::header::{CONTENT_TYPE, LOCATION};
 use axum::response::{IntoResponse, Response};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tender_api::{PROBLEM_PREFIX, ProblemDetails};
 use tender_core::amount::Msat;
 use tender_core::error::ErrorKind;
+use tender_core::quote::{PaymentSizes, Refusal};
 use tender_core::report::chain;
 use tender_node::{BalanceError, ChannelsError, InvoiceError, PayError, ReceiveError};
 
@@ -90,10 +93,12 @@ impl HttpProblem {
 pub(super) enum WalletProblem {
     AmountGiven,
     AmountMissing,
+    AmountOutsideSizes,
     ChannelUnusable,
     ClockBeforeEpoch,
     DescriptionTooLong,
     EventsEnded,
+    ExpiryTooLong,
     InvoiceExpired,
     InvoiceFailed,
     InvoiceUnreadable,
@@ -102,6 +107,7 @@ pub(super) enum WalletProblem {
     LiquidityRequestFailed,
     LspUnavailable,
     NoChannel,
+    NoQuotes,
     NoSnapshot,
     OwnInvoice,
     PaymentExists,
@@ -117,10 +123,12 @@ impl WalletProblem {
         match self {
             Self::AmountGiven => "amount-given",
             Self::AmountMissing => "amount-missing",
+            Self::AmountOutsideSizes => "amount-outside-sizes",
             Self::ChannelUnusable => "channel-unusable",
             Self::ClockBeforeEpoch => "clock-before-epoch",
             Self::DescriptionTooLong => "description-too-long",
             Self::EventsEnded => "events-ended",
+            Self::ExpiryTooLong => "expiry-too-long",
             Self::InvoiceExpired => "invoice-expired",
             Self::InvoiceFailed => "invoice-failed",
             Self::InvoiceUnreadable => "invoice-unreadable",
@@ -129,6 +137,7 @@ impl WalletProblem {
             Self::LiquidityRequestFailed => "liquidity-request-failed",
             Self::LspUnavailable => "lsp-unavailable",
             Self::NoChannel => "no-channel",
+            Self::NoQuotes => "no-quotes",
             Self::NoSnapshot => "no-snapshot",
             Self::OwnInvoice => "own-invoice",
             Self::PaymentExists => "payment-exists",
@@ -144,10 +153,12 @@ impl WalletProblem {
         match self {
             Self::AmountGiven => "The invoice names its own amount",
             Self::AmountMissing => "The invoice names no amount",
+            Self::AmountOutsideSizes => "The LSP does not serve this amount",
             Self::ChannelUnusable => "The channel with the LSP is not usable",
             Self::ClockBeforeEpoch => "The clock is before the Unix epoch",
             Self::DescriptionTooLong => "The description does not fit in an invoice",
             Self::EventsEnded => "The wallet's events have ended",
+            Self::ExpiryTooLong => "The invoice would outlast the LSP's quotes",
             Self::InvoiceExpired => "The invoice has expired",
             Self::InvoiceFailed => "Making the invoice failed",
             Self::InvoiceUnreadable => "The invoice's record cannot be read",
@@ -156,6 +167,7 @@ impl WalletProblem {
             Self::LiquidityRequestFailed => "Buying liquidity from the LSP failed",
             Self::LspUnavailable => "The LSP is not reachable",
             Self::NoChannel => "The wallet has no channel yet",
+            Self::NoQuotes => "The LSP sells no liquidity for now",
             Self::NoSnapshot => "No route without a snapshot of the network",
             Self::OwnInvoice => "The invoice is the wallet's own",
             Self::PaymentExists => "A send to this invoice is pending or succeeded",
@@ -171,6 +183,10 @@ impl WalletProblem {
         match self {
             Self::AmountGiven => "Leave `amount_msat` out: this invoice names the amount it asks.",
             Self::AmountMissing => "Name the amount to send in `amount_msat`.",
+            Self::AmountOutsideSizes => {
+                "The receive needs inbound liquidity, which the LSP sells for the payments in \
+                 `payment_sizes`; receive an amount within them."
+            }
             Self::ChannelUnusable => {
                 "The channel with the LSP did not come back in time; ask again once it has."
             }
@@ -178,6 +194,10 @@ impl WalletProblem {
             Self::DescriptionTooLong => "Shorten the description.",
             Self::EventsEnded => {
                 "The wallet's event loop has ended, so no event follows; restart the daemon."
+            }
+            Self::ExpiryTooLong => {
+                "The receive needs inbound liquidity, and the LSP's quotes back an invoice of at \
+                 most `longest_expiry_secs`; ask for a shorter `expiry_secs`."
             }
             Self::InvoiceExpired => "Ask the payee for a new invoice.",
             Self::InvoiceFailed => "The node could not make the invoice; its causes say why.",
@@ -189,16 +209,18 @@ impl WalletProblem {
                  returned; its causes say why."
             }
             Self::LiquidityFeeOverLimit => {
-                "The LSP asks more than `limit_msat`, the daemon's liquidity-fee limit or the \
-                 amount itself, whichever is smaller; raise the limit, or receive an amount its \
-                 fee fits."
+                "The LSP asks `fee_msat`, more than `limit_msat`: the daemon's liquidity-fee \
+                 limit, or what keeps the fee below the amount. Raise the limit, or receive an \
+                 amount in `payment_sizes` its fee fits."
             }
             Self::LiquidityRequestFailed => {
-                "The LSP did not answer, or offered nothing for this amount; ask again, or try \
-                 another amount."
+                "The LSP did not answer, or refused the buy; ask again, or try another amount."
             }
             Self::LspUnavailable => "The wallet cannot reach the LSP; ask again once it can.",
             Self::NoChannel => "Receive a payment first: the first receive opens the channel.",
+            Self::NoQuotes => {
+                "The LSP answered with no quote that can back an invoice; ask again later."
+            }
             Self::NoSnapshot => {
                 "The wallet could not fetch its first snapshot of the network from its RGS server, \
                  and found no route on the invoice's route hints alone. Ask again once the server \
@@ -225,14 +247,31 @@ impl WalletProblem {
 /// A problem's own structured field, named apart from every standard member.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum Field {
+    /// What the LSP asks, in millisatoshis.
+    FeeMsat(Msat),
     /// The limit that refused the request, in millisatoshis.
     LimitMsat(Msat),
+    /// The longest an invoice may last, in seconds.
+    LongestExpirySecs(Duration),
+    /// The payment sizes the LSP serves, in millisatoshis.
+    PaymentSizes(BTreeSet<PaymentSizes>),
 }
 
 impl Field {
     fn entry(&self) -> (String, Value) {
         let (name, value) = match self {
+            Self::FeeMsat(msat) => ("fee_msat", msat.0.to_string().into()),
             Self::LimitMsat(msat) => ("limit_msat", msat.0.to_string().into()),
+            Self::LongestExpirySecs(longest) => ("longest_expiry_secs", longest.as_secs().into()),
+            Self::PaymentSizes(sizes) => (
+                "payment_sizes",
+                sizes
+                    .iter()
+                    .map(|PaymentSizes { min, max }| {
+                        json!({"min_msat": min.0.to_string(), "max_msat": max.0.to_string()})
+                    })
+                    .collect(),
+            ),
         };
         (name.to_string(), value)
     }
@@ -399,16 +438,25 @@ impl From<ReceiveError> for Problem {
                 problem(WalletProblem::InvoiceFailed)
             }
             ReceiveError::Description { .. } => problem(WalletProblem::DescriptionTooLong),
-            ReceiveError::FeeOverLimit { amount, limit } => {
-                problem(WalletProblem::LiquidityFeeOverLimit)
-                    .with(Field::LimitMsat(limit.cap(*amount)))
-            }
-            // LDK Node also answers a request that timed out with `LiquidityRequestFailed`.
             ReceiveError::Liquidity { .. } => problem(WalletProblem::LiquidityRequestFailed),
             ReceiveError::LspUnavailable { .. } => problem(WalletProblem::LspUnavailable),
             ReceiveError::NotRunning { .. } | ReceiveError::Shutdown { .. } => {
                 problem(WalletProblem::Stopping)
             }
+            ReceiveError::Quote { source, .. } => match source {
+                Refusal::AmountOutsideSizes { sizes } => problem(WalletProblem::AmountOutsideSizes)
+                    .with(Field::PaymentSizes(sizes.clone())),
+                Refusal::ExpiryTooLong { longest, .. } => {
+                    problem(WalletProblem::ExpiryTooLong).with(Field::LongestExpirySecs(*longest))
+                }
+                Refusal::FeeOverLimit { fee, limit, sizes } => {
+                    problem(WalletProblem::LiquidityFeeOverLimit)
+                        .with(Field::FeeMsat(*fee))
+                        .with(Field::LimitMsat(*limit))
+                        .with(Field::PaymentSizes(sizes.clone()))
+                }
+                Refusal::NoQuotes => problem(WalletProblem::NoQuotes),
+            },
             ReceiveError::Record { .. } => problem(WalletProblem::InvoiceUnrecorded),
             ReceiveError::Unusable { .. } => problem(WalletProblem::ChannelUnusable),
         }
@@ -458,7 +506,6 @@ impl From<JsonRejection> for Problem {
 
 #[cfg(test)]
 mod tests {
-    use tender_core::fee_limit::MaxLiquidityFee;
     use tender_node::NodeError;
 
     use super::*;
@@ -510,33 +557,74 @@ mod tests {
         assert_eq!(details.kind, "/problems/zero-amount");
     }
 
-    #[test]
-    fn a_fee_over_its_limit_names_the_limit() {
-        let details = Problem::from(ReceiveError::FeeOverLimit {
-            amount: Msat(1_000_000_000),
-            limit: MaxLiquidityFee(Msat(5_000_000)),
+    fn refused(source: Refusal) -> ProblemDetails {
+        Problem::from(ReceiveError::Quote {
+            amount: Msat(300_000_000),
+            source,
         })
-        .details();
-        assert_eq!(details.status, 422);
-        assert_eq!(details.kind, "/problems/liquidity-fee-over-limit");
-        assert_eq!(details.fields["limit_msat"], "5000000");
+        .details()
+    }
+
+    fn sizes() -> BTreeSet<PaymentSizes> {
+        [PaymentSizes {
+            min: Msat(1_000_000),
+            max: Msat(1_000_000_000),
+        }]
+        .into()
     }
 
     #[test]
-    fn a_fee_over_an_amount_below_the_limit_names_the_amount() {
-        let details = Problem::from(ReceiveError::FeeOverLimit {
-            amount: Msat(1_000),
-            limit: MaxLiquidityFee(Msat(5_000_000)),
-        })
-        .details();
-        assert_eq!(details.fields["limit_msat"], "1000");
+    fn a_fee_over_its_limit_names_the_fee_the_limit_and_the_sizes() {
+        let details = refused(Refusal::FeeOverLimit {
+            fee: Msat(3_000_000),
+            limit: Msat(2_000_000),
+            sizes: sizes(),
+        });
+        assert_eq!(details.status, 422);
+        assert_eq!(details.kind, "/problems/liquidity-fee-over-limit");
+        assert_eq!(
+            Value::from(details.fields),
+            json!({
+                "fee_msat": "3000000",
+                "limit_msat": "2000000",
+                "payment_sizes": [{"min_msat": "1000000", "max_msat": "1000000000"}],
+            })
+        );
+    }
+
+    #[test]
+    fn an_amount_the_lsp_does_not_serve_names_the_sizes_it_does() {
+        let details = refused(Refusal::AmountOutsideSizes { sizes: sizes() });
+        assert_eq!(details.status, 422);
+        assert_eq!(details.kind, "/problems/amount-outside-sizes");
+        assert_eq!(
+            Value::from(details.fields),
+            json!({"payment_sizes": [{"min_msat": "1000000", "max_msat": "1000000000"}]})
+        );
+    }
+
+    #[test]
+    fn an_expiry_past_every_quote_names_the_longest() {
+        let details = refused(Refusal::ExpiryTooLong {
+            expiry: Duration::from_hours(168),
+            longest: Duration::from_mins(2_869),
+        });
+        assert_eq!(details.status, 422);
+        assert_eq!(details.kind, "/problems/expiry-too-long");
+        assert_eq!(details.fields["longest_expiry_secs"], 172_140);
+    }
+
+    #[test]
+    fn an_lsp_that_quotes_nothing_is_temporary() {
+        let details = refused(Refusal::NoQuotes);
+        assert_eq!(details.status, 503);
+        assert_eq!(details.kind, "/problems/no-quotes");
     }
 
     #[test]
     fn a_liquidity_request_that_failed_is_temporary_as_a_timeout_is_one() {
         let unavailable = Problem::from(ReceiveError::LspUnavailable {
             amount: Msat(1),
-            limit: MaxLiquidityFee(Msat(1)),
             source: NodeError::LiquiditySourceUnavailable,
         })
         .details();
@@ -544,7 +632,6 @@ mod tests {
         assert_eq!(unavailable.kind, "/problems/lsp-unavailable");
         let failed = Problem::from(ReceiveError::Liquidity {
             amount: Msat(1),
-            limit: MaxLiquidityFee(Msat(1)),
             source: NodeError::LiquidityRequestFailed,
         })
         .details();

@@ -93,7 +93,7 @@ footer { margin-top: 3rem; font-size: .9rem; color: var(--muted); }
 <h1>Tender, explained</h1>
 <p class="lede">How self-custodial Lightning for merchants, with one channel and one balance, is
 put together, why it is built this way, and where it sits among Lightning wallets.</p>
-<p class="stamp">Checked against the code at <code class="commit" id="checked-against">0a5964e</code>. The
+<p class="stamp">Checked against the code at <code class="commit" id="checked-against">b6b3e78</code>. The
 <a href="../specs/00-overview.md">specs</a> hold the rules and their Evidence; this page is
 the map.</p>
 </header>
@@ -122,8 +122,7 @@ the map.</p>
 <li><a href="#s-open-past-expiry">An invoice past its expiry still reads <code>open</code>.</a></li>
 <li><a href="#s-failed-back">A payment that fails does not fail its invoice.</a></li>
 <li><a href="#s-wait">Right after a start, a send or receive hangs for up to 30 seconds.</a></li>
-<li><a href="#s-quote">A refusal for the fee names the user's limit, not what the LSP asked.</a></li>
-<li><a href="#s-503">An amount the LSP will not serve answers 503, as if the LSP were down.</a></li>
+<li><a href="#s-quote">The LSP can fail back a payment its own quote allowed.</a></li>
 <li><a href="#s-send-fails-at-once">A send that fails at once is an error, and then reads back as failed.</a></li>
 <li><a href="#s-no-reason">A failed send can read back with no reason.</a></li>
 <li><a href="#s-chain-source">tenderd will not start while its chain source is down, yet runs on through an outage.</a></li>
@@ -207,7 +206,7 @@ too simple to fail.</p>
 <h3 id="crates">The crates</h3>
 <ul>
 <li><a href="../crates/core/src/lib.rs"><code>tender-core</code></a>, the pure core: amounts,
-fee limits, a receive's route, an invoice's state, the balance, failure kinds.</li>
+fee limits, a receive's route and the LSP quote it buys, an invoice's state, the balance, failure kinds.</li>
 <li><a href="../crates/api/src/lib.rs"><code>tender-api</code></a>, the HTTP API's shared wire
 structs, RFC 3339 timestamps, lowercase-hex hashes and the SSE parser, with OpenAPI schema
 derives behind an optional <code>openapi</code> feature only <code>tender-daemon</code>
@@ -393,8 +392,7 @@ this, and the desktop daemon registers no webhook.</p>
 
 <h3 id="receiving">Receiving</h3>
 <p><code>POST /invoices</code> carries an amount; the liquidity-fee limit is the
-daemon's, set when it starts (the library's default unless overridden), as LDK Node takes it
-when the node is built. <a href="../crates/node/src/receive.rs"><code>Wallet::receive</code></a> then asks
+daemon's, set when it starts (the library's default unless overridden). <a href="../crates/node/src/receive.rs"><code>Wallet::receive</code></a> then asks
 whether a usable channel's inbound capacity covers the whole amount
 (<a href="../crates/core/src/receive.rs"><code>receive::route</code></a>). If one does, the
 invoice is a plain one and the LSP takes only its routing fee. Each channel is judged alone:
@@ -421,7 +419,7 @@ payment less its opening fee.</p>
 <line x1="360" y1="116" x2="112" y2="116" class="edge" marker-end="url(#a4)"/>
 <text x="234" y="110" text-anchor="middle" class="small">opening_fee_params menu</text>
 <line x1="110" y1="150" x2="358" y2="150" class="edge" marker-end="url(#a4)"/>
-<text x="234" y="144" text-anchor="middle" class="small">lsps2.buy, cheapest quote within limit</text>
+<text x="234" y="144" text-anchor="middle" class="small">lsps2.buy, the quote the core chose</text>
 <line x1="360" y1="170" x2="112" y2="170" class="edge" marker-end="url(#a4)"/>
 <text x="234" y="164" text-anchor="middle" class="small">jit_channel_scid</text>
 <line x1="110" y1="210" x2="588" y2="210" class="edge dashed" marker-end="url(#a4)"/>
@@ -438,15 +436,20 @@ payment less its opening fee.</p>
 <line x1="112" y1="374" x2="588" y2="374" class="edge dashed" marker-end="url(#a4)"/>
 <text x="470" y="368" text-anchor="middle" class="small">preimage, back across the LSP</text>
 </svg>
-<figcaption>A first receive. The wallet decides the route; LDK Node, inside the wallet, speaks LSPS2 and checks the withheld fee against the quote before it claims.</figcaption>
+<figcaption>A first receive. The wallet decides the route and which quote to buy; LDK Node, inside the wallet, speaks LSPS2 and checks the withheld fee against the quote before it claims.</figcaption>
 </figure>
-<p><strong>The fee limit.</strong> One total in millisatoshis is the most a receive pays the
-LSP (<a href="../crates/core/src/fee_limit.rs"><code>MaxLiquidityFee</code></a>): 2,000 sat by
-default, lightning-kmp's, which <code>--max-liquidity-fee-msat</code> overrides. LDK Node picks the
-LSP's cheapest quote and refuses one over that total, or over the amount itself, before any
-invoice exists. A limit proportional to the amount, or set per receive, waits for LDK Node,
-which since ldk-node#999 takes one limit for the whole node
-(<a href="../specs/00-overview.md#fee-limits">spec 00, Fee limits</a>).</p>
+<p><strong>The quote and the fee limit.</strong> The core takes the cheapest of the LSP's quotes
+that serves the amount and outlasts the invoice
+(<a href="../crates/core/src/quote.rs"><code>quote::choose</code></a>,
+<code class="commit">4f2707e</code>), and the wallet buys that one, within the user's limit
+(<a href="../crates/core/src/fee_limit.rs"><code>MaxLiquidityFee</code></a>): 2% of the amount by
+default, which <code>--max-liquidity-fee-ppm</code> overrides, and a total that
+<code>--max-liquidity-fee-msat</code> adds (<code class="commit">b6b3e78</code>). A refusal comes
+before any invoice exists and names what stopped it: the fee asked and the limit, the payment
+sizes the LSP serves, or the longest expiry (<code class="commit">1ffd08f</code>). An LSP's
+minimum fee can be over 2% of a small receive
+(<a href="../specs/00-overview.md#fee-limits">spec 00, Fee limits</a>). The wallet makes no
+amountless LSPS2 invoice, since without an amount a quote has no fee to check.</p>
 <p><strong>Checking what arrives.</strong> LDK Node records the quote's fee in the invoice's
 payment metadata and fails back a payment whose skimmed fee exceeds it, upstream with no event
 and no record. The wallet's fork of LDK Node adds the event, <code>PaymentReceiveFailed</code>
@@ -464,9 +467,9 @@ it was paid. Files per record, LDK Node's own store and the system's SQLite were
 for the wallet's store (<a href="../specs/01-surfaces.md#motivation">spec 01, Motivation</a>;
 <a href="../specs/01-surfaces.md#the-wallets-store">The wallet's store</a>;
 <code class="commit">7740303</code>).</p>
-<p><strong>On the harness</strong> the LSP charges 1% with a 1,000 sat minimum and adds 10% more
+<p><strong>On the harness</strong> the LSP charges 1% and adds 10% more
 capacity than the payment needs. A first receive of 50,000
-sat arrives as 49,000 with 1,000 withheld, over one zero-conf channel with zero-fee
+sat arrives as 49,500 with 500 withheld, over one zero-conf channel with zero-fee
 commitments; a second of 2,000 sat fits that channel and arrives whole
 (<a href="../crates/cli/tests/e2e.rs"><code>e2e.rs</code></a>,
 <a href="../crates/regtest/compose.yaml"><code>compose.yaml</code></a>).</p>
@@ -492,19 +495,11 @@ and refuses if it is not usable by then
 <a href="../specs/01-surfaces.md#open-questions">spec 01, Open Questions</a>). A receive never
 buys a second channel instead, for a channel merely slow to come back
 (<code class="commit">d9a6600</code>).</dd>
-<dt id="s-quote">A refusal for the fee names the user's limit, not what the LSP asked.</dt>
-<dd>LDK Node picks the quote and checks the limit itself, and shows the wallet neither, so the
-user cannot tell how far to raise the limit; an LDK Node API that returns the menu and buys a
-chosen quote would settle it (<a href="../specs/00-overview.md#open-questions">spec 00, Open
-Questions</a>). Nor does the wallet make an amountless LSPS2 invoice: LDK Node can hold one to
-the total limit only once the payment arrives, not before the invoice exists
-(<code class="commit">84cec8b</code>;
-<a href="../specs/00-overview.md#fee-limits">spec 00, Fee limits</a>).</dd>
-<dt id="s-503">An amount the LSP will not serve answers 503, as if the LSP were down.</dt>
-<dd>LDK Node gives one error for an LSPS2 request that timed out and for one the LSP made no
-offer for, so the API cannot tell an amount outside every quote's range, or an expiry longer
-than any quote stays valid, from an outage
-(<a href="../specs/01-surfaces.md#evidence">spec 01, Evidence</a>).</dd>
+<dt id="s-quote">The LSP can fail back a payment its own quote allowed.</dt>
+<dd>LDK Node's LSPS2 service quotes a fixed range of payment sizes and checks its coins only when
+the payment arrives. The wallet sees an invoice that stays unpaid, and the payer a failure that
+reads as permanent (<code class="commit">4e28fc2</code>;
+<a href="../specs/00-overview.md#open-questions">spec 00, Open Questions</a>).</dd>
 </dl>
 </div>
 <h4>Today and the spec</h4>
@@ -841,7 +836,7 @@ only a read decides that it ended. <code>pay</code> follows its send the same wa
 <div class="block">
 <dl class="surprises">
 <dt id="s-strings">Amounts in the JSON are strings.</dt>
-<dd><code>"spendable_msat": "40999000"</code>. A JSON number is exact only to 2<sup>53</sup>,
+<dd><code>"spendable_msat": "41499000"</code>. A JSON number is exact only to 2<sup>53</sup>,
 and 21 million bitcoin in millisatoshis is past it. The core's parser takes decimal digits and
 nothing else, not even a leading <code>+</code>
 (<a href="../crates/core/src/amount.rs"><code>amount.rs</code></a>).</dd>
@@ -876,17 +871,19 @@ and the RGS server built by Nix at the commits the specs pin (<a href="../nix/re
 The RGS server snapshots once gossip settles and then every three hours, so the harness starts
 it once the payer's channel is in the LSP's graph (<code class="commit">c663853</code>).
 <code>tenderd</code> runs on the host, and the test drives it through the CLI
-(<a href="../crates/cli/tests/e2e.rs"><code>e2e.rs</code></a>). Five scenarios run:
+(<a href="../crates/cli/tests/e2e.rs"><code>e2e.rs</code></a>). Seven scenarios run:
 two receives (the second fitting the first's channel), a send across the LSP routed on the
 snapshot, a final balance
-of 51,000 sat received less 10,001 sent, and a check via <code>tender channels</code> and the
+of 51,500 sat received less 10,001 sent, and a check via <code>tender channels</code> and the
 LSP's listing that the one channel is zero-conf with zero-fee commitments
 (<code class="commit">5758c01</code>); a receive past the channel's inbound room after a restart
 that splices into the one channel and locks before any block is mined
 (<code class="commit">63ce1a0</code>, <code class="commit">96b6207</code>); a receive larger
 than the channel opened with, spliced in and paid (<code class="commit">322c8a9</code>); a buy made before the channel opened and
 larger than it, spliced in once the channel is usable rather than opening a second channel
-(<code class="commit">2a9f00e</code>, <code class="commit">322c8a9</code>); and a cold start
+(<code class="commit">2a9f00e</code>, <code class="commit">322c8a9</code>); a receive of 240,000
+sat, bought at 1% on the default limit (<code class="commit">b6b3e78</code>); receives no quote fits,
+each refused naming what the quotes allow (<code class="commit">1ffd08f</code>); and a cold start
 with the RGS server down, which still receives, then sends to the payer, whose invoice
 carries no route hint, and is refused naming the server
 (<code class="commit">617378f</code>).</p>
@@ -1021,19 +1018,20 @@ to know (<code class="commit">62d95b7</code>).</p>
 <p><strong>Chosen:</strong> both ends pin LDK Node at one base revision on LDK 0.3-rc4, because
 splicing moved feature bits between LDK 0.2 and 0.3 and ends on different revisions can fail to
 splice; the wallet's LDK Node may add patches that change nothing said to a peer, such as its
-RGS download timeout, a caller-run RGS sync and a send's <code>RouteNotFound</code>
-(<code class="commit">823e400</code>, <code class="commit">617378f</code>).
+RGS download timeout, a caller-run RGS sync, a send's <code>RouteNotFound</code> and the LSPS2
+offers the wallet chooses from (<code class="commit">823e400</code>,
+<code class="commit">617378f</code>, <code class="commit">1ffd08f</code>).
 Our three forks (all on branch <code>wallet-0.3</code>, to be offered upstream) carry the
 pieces upstream lacks: rust-lightning adds the hardened LSPS2 splice-in state machine,
 per-attempt splice IDs, caller-chosen HTLC failure reasons, persisted
 <code>pending_reestablish_forwards</code> and an in-flight cap that follows splices; LDK Node
 adds <code>ldk-node#1231</code>, <code>PaymentReceiveFailed</code> (variant 255), splice
 min-depth knobs, the LSPS2 splice-in service, which splices by the client's advertised cap,
-and the wallet's RGS patches
+the LSPS2 offers a caller chooses from and the wallet's RGS patches
 (<a href="../crates/node/Cargo.toml"><code>node/Cargo.toml</code></a>,
 <code class="commit">fec6e02</code>, <code class="commit">c44705f</code>,
 <code class="commit">322c8a9</code>, <code class="commit">823e400</code>,
-<code class="commit">617378f</code>); and LDK Server
+<code class="commit">617378f</code>, <code class="commit">1ffd08f</code>); and LDK Server
 builds against it without default <code>chain-electrum</code> and exposes
 <code>splice_fallback</code> and the splice min-depth settings
 (<a href="../flake.nix"><code>flake.nix</code></a>).
@@ -1122,9 +1120,10 @@ confirmed", "there is no on-chain balance", and by default Phoenix refuses an in
 whose fee is over 5,000 sat or 50% of the amount (<a href="https://phoenix.acinq.co/faq">Phoenix
 FAQ</a>, undated). Its
 funding protocol, on-the-fly funding, is <a href="https://github.com/lightning/blips/pull/36">lightning/blips#36</a>,
-an open pull request LDK does not implement; this wallet speaks LSPS2, so any LSP serving LSPS2
-with the splice option proposed in <a href="https://github.com/lightning/blips/pull/65">lightning/blips#65</a>
-could serve it.</li>
+an open pull request LDK does not implement; this wallet speaks LSPS2
+with the splice option proposed in <a href="https://github.com/lightning/blips/pull/65">lightning/blips#65</a>,
+but until the forks' patches are upstream only an LSP running them does all it needs
+(<a href="../specs/00-overview.md#beyond-the-bolts-and-blips">spec 00, Beyond the BOLTs and bLIPs</a>).</li>
 <li><strong>Cashu</strong>: "Ecash wallets are always custodial ... the keys that control the
 actual satoshis on-chain are at the mint"
 (<a href="https://github.com/cashubtc/docs.cashu.space/blob/main/src/pages/faq.mdx">Cashu FAQ</a>,
@@ -1188,8 +1187,7 @@ the wallet keeps (LDK peer storage with the LSP, a static channel backup, or a c
 needs its own spec (<a href="../specs/00-overview.md#open-questions">spec 00</a>).</li>
 <li><strong>Micropayments.</strong> Every open or splice costs an on-chain transaction, and
 the LSP sets its minimum payment size at what one can pay for, so small payments cannot buy
-capacity, and a receive that does pays at least the LSP's minimum fee: 1,000 sat on 50,000 on
-the harness. Settled by a spec of its own, under the rule that the LSP is the only
+capacity. Settled by a spec of its own, under the rule that the LSP is the only
 counterparty, or by changing that rule for a trust-minimized backend such as Spark or Ark
 (<a href="../specs/00-overview.md#open-questions">spec 00</a>).</li>
 <li><strong>On-chain receive at zero confirmations.</strong> A splice of the wallet's own coins

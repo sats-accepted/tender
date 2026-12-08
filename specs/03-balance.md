@@ -401,17 +401,20 @@ Read on 2026-12-04 at rust-lightning `1040fee89`, LDK Node `ed9f725`, LDK
 Server `86a22ab`, and checked on 2026-12-05 at the pins of spec 00,
 rust-lightning `d94367cbb`, LDK Node `681da29` and LDK Server `ba5c446`,
 whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
-3.2.0.
+3.2.0. The receivers' answers to a refused `tx_init_rbf` were read on
+2026-12-08 at the same revisions.
 
 - rust-lightning refuses to RBF a splice on a channel whose own
   `minimum_depth` is 0 ("has option_zeroconf, cannot RBF"), or when either
   splice depth is 0 (`is_rbf_compatible`,
   `lightning/src/ln/channel.rs:13599-13615`). Both the sender
   (`can_initiate_rbf`, 13652) and the receiver (`validate_tx_init_rbf`,
-  14393) check it. The commit that added the second check (`ed992d1e0`, in
-  `v0.3-rc4`) gives its reason: "Any zero-conf setting ... still does, since
-  a funding scope may then be considered locked in before its transaction
-  confirms". Inference: the LSP's zero-conf open, and its outbound depth of
+  14393) check it, and the receiver answers a `tx_init_rbf` this check
+  refuses with `tx_abort`, keeping the channel (`RbfUnavailable`,
+  14425-14426). The commit that added the splice-depth check (`ed992d1e0`,
+  in `v0.3-rc4`) gives its reason: "Any zero-conf setting ... still does,
+  since a funding scope may then be considered locked in before its
+  transaction confirms". Inference: the LSP's zero-conf open, and its outbound depth of
   0, keep every splice on the channel from being bumped, whatever the
   wallet sets.
 - BOLT 2, "The `tx_init_rbf` Message": "MUST NOT send `tx_init_rbf` if it
@@ -420,11 +423,14 @@ whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
   transactions always spend the current channel funding output, the RBF
   attempts automatically double-spend each other. We thus disallow RBF when
   `option_zeroconf` has been negotiated, because that creates a risk of
-  losing funds." BOLT 9 lists `option_zeroconf` (bits 50/51) as "Understands
-  zeroconf channel types", in contexts `INT`. rust-lightning sets it only as
-  optional in its init features (`lightning/src/ln/channelmanager.rs:18709`),
-  and LDK proposes no channel type with it. Inference: the channel type does not
-  include `option_zeroconf`, and the per-splice rule keeps the rationale, as
+  losing funds." For the receiving node: "If `option_zeroconf` has been
+  negotiated: MUST send a `warning` and close the connection or send an
+  `error` and fail the channel". BOLT 9 lists `option_zeroconf` (bits
+  50/51) as "Understands zeroconf channel types", in contexts `INT`.
+  rust-lightning sets it only as optional in its init features
+  (`lightning/src/ln/channelmanager.rs:18709`), and LDK proposes no channel
+  type with it. Inference: the channel type does not include
+  `option_zeroconf`, and the per-splice rule keeps the rationale, as
   a splice is bumped only while no `splice_locked` has been sent for it. On
   a reading of "negotiated" as both init messages offering the bit, the rule
   departs from the text (Open Questions).
@@ -579,9 +585,14 @@ whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
   `src/chain/bitcoind.rs:1024`). Settled by reading it over Electrum too.
 - **RBF on a zero-conf channel, upstream.** The per-splice rule reads
   BOLT 2's "`option_zeroconf` has been negotiated" as the channel type
-  (Evidence). Settled by asking on the BOLTs whether a splice with a
-  nonzero depth may be RBFed on such a channel, before the patch is built.
-  If not, the fallback in "Zero confirmations and fee bumping" applies.
+  (Evidence), and bumping relies on that reading until the BOLTs answer:
+  waiting would leave a stuck splice-in unbumpable. On the other reading,
+  a peer may answer the wallet's `tx_init_rbf` by failing the channel,
+  where upstream LDK answers with `tx_abort` (Evidence). Both ends run the
+  patch (Boundaries), so the wallet has no such peer. Settled by asking on the BOLTs whether a splice with a
+  nonzero depth may be RBFed on such a channel. If not, the patch is
+  withdrawn and the fallback in "Zero confirmations and fee bumping"
+  applies.
 - **A wallet-opened channel.** Opening from the wallet would splice nothing
   and spend the deposit at once. It needs the LSP to treat such a channel as
   an LSPS2 client channel, with zero reserve and no anchor reserve. Settled

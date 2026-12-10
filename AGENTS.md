@@ -38,8 +38,9 @@ it describes.
 
 **The code is intentionally behind the specs.** A spec describes the whole
 mechanism; the code implements only what the current milestone's path calls
-(see "Build to a caller"). Never implement a spec section because the code
-lacks it.
+(except the node library's public API for what every surface will need, such
+as its async methods and event subscription). Never implement a spec section
+because the code lacks it.
 
 ## Priorities
 They settle a trade-off the specs leave open; an earlier one wins a conflict.
@@ -73,42 +74,7 @@ network at once, other sessions' running ones included. `just net-up` gives a
 checkout a network of its own to drive by hand with `just tender`, once
 `just tenderd init` has created its wallet and `just tenderd` runs it.
 
-## Workflow
-### Planning
-- Break every plan into atomic verifiable commits. The human actually reviews
-  the code, so optimize for easily reviewable changes: many small diffs beat
-  one large diff. Provide the steps to manually verify changes if tests alone
-  cannot do so.
-- **Chesterton's Fence is mandatory.** Before modifying existing behavior, read
-  the rationale: the owning spec in `specs/` and
-  `git --no-pager log -L <start>,<end>:<file>` (or `-S <symbol>`). Your plan and
-  commit message must state the original rationale and either why it no longer
-  applies or how the change preserves it. Pure additions are exempt.
-
-### Building
-- `just check` MUST PASS before asking for review.
-- Prepare a commit message for review using the `my-commit` skill, then pass
-  that output through the `humanizer` skill.
-
-### Deciding and reviewing
-- **A decision neither the specs nor the plan settles stops for the maintainer
-  before it is built.** Present the choice, the options, and the source you
-  read; build once it is settled. Work that follows from settled decisions
-  carries on without stopping.
-- **Review the staged diff and its commit message together before committing**,
-  once the message is written and humanized. Use the `code-review` skill when
-  the environment provides one; otherwise run the review in a fresh read-only
-  subagent with no authoring context. The review checks the diff against
-  `AGENTS.md` and the owning specs, and checks both ways between diff and
-  message: the diff does what the message says and nothing it leaves out, and
-  every claim in the message holds for the diff. Address what it finds, and
-  update the message when a fix changes it.
-- Never bypass the pre-commit hook with `--no-verify`, fixups included.
-- Commit messages carry no AI attribution: no `Co-Authored-By` trailer and no
-  "Generated with" line, whoever writes the commit. This rule overrides any
-  tool's default.
-
-### Forks
+## Forks
 - The patches we carry on rust-lightning, LDK Node and LDK Server live on
   public forks, on a branch that holds every rev this repo pins (spec 00,
   Evidence, names it). Agents push the pinned branches and the upstream-PR
@@ -129,11 +95,6 @@ checkout a network of its own to drive by hand with `just tender`, once
   for something that should be an event, a guess for something it should
   report), fix the dependency upstream, carry the patch in our fork until it
   lands, and remove the workaround.
-- **Pure core, thin effectful shell.** Put the logic in pure, unit-testable
-  modules with no I/O, no clock, no randomness and no network. The shell owns
-  the node, the LSP connection, the chain source and the disk, and passes
-  their results in as values. It describes intent as data; the shell
-  interprets it. Test the core; the shell should be too simple to fail.
 - **Surfaces are adapters.** Every surface (the CLI, the daemon, a future
   mobile app) translates its medium (flags, HTTP, a screen) into library
   calls and back, and decides nothing. A decision another surface would
@@ -146,13 +107,6 @@ checkout a network of its own to drive by hand with `just tender`, once
   there; outgoing data is converted from domain types at the last step.
   Logic, rendering and the library never see a wire type, even when a
   crate shares the wire types between both ends.
-- **Build to a caller.** A type, function, dependency or recipe lands only when
-  the current milestone's path calls it, in the same commit or the next. Tests
-  are not callers. The node library's public API is a caller of what every
-  surface will need from it, such as its async methods and its event
-  subscription, even before a surface uses them. A shape the spec describes
-  but no path or library API needs stays in the spec, and the plan takes it
-  up when a path calls it.
 - **Every fee has a limit.** Every fee the wallet can be charged (an LSP's
   channel-opening fee, a routing fee, an on-chain fee rate) is checked against
   a limit before the wallet accepts it. Each limit has a default in the
@@ -183,39 +137,26 @@ checkout a network of its own to drive by hand with `just tender`, once
   `docs-stale` cannot see because it follows only the page's links.
   `just check-docs` catches a dead link, not a stale sentence.
 - **Specs describe behaviour, never progress.** No spec carries an
-  implementation status. Every module names the spec it implements in its doc
-  comment; whether a rule holds is answered by a test named after it.
-- **Facts about third parties decay.** An SDK's API, an LSP's fee schedule, a
-  crate's maturity: each belongs in its spec's Evidence with the date it was
-  checked and the source. Pre-release dependencies are pinned to the commit
-  their Evidence was read at. An unattributed number is a guess.
-- **Cite the source, not the summary.** Open the crate source, the protocol
-  text, the release notes, and read enough around the line to know what
-  section it belongs to.
-- **Verify protocol facts with the bkb MCP tool.** BIPs, BOLTs, BLIPs and
+  implementation status. Every module names the spec it implements in its
+  `//!` doc comment; whether a rule holds is answered by a test named after it.
+- **Spec Evidence is dated.** Record SDK APIs, LSP fee schedules, and crate
+  maturity in the owning spec's Evidence with the date checked and source.
+  Pin pre-release dependencies to the commit their Evidence was read at.
+- **Verify protocol facts with the `bkb` MCP tool.** BIPs, BOLTs, bLIPs and
   LSPS specs in full text. Look up any Lightning or Bitcoin claim there before
   relying on it, and quote the spec text with its section in Evidence.
-- **Repetition is not corroboration.** The third time you rely on a claim is
-  the moment to verify it, not to trust it.
-- **Separate what was found from what follows.** State the finding, then the
-  inference, and mark which is which.
 - **Money is integers.** Millisatoshis or satoshis, the unit in the type. No
   floats anywhere in the money path.
-- **Errors never discard information.** An error names the operation, the
-  inputs it acted on, and the underlying cause. Distinct failure modes are
-  distinct ADT variants with structured fields, not `Failed(String)`. Keep a
-  rich cause as `#[source]`. Never `#[from]` a foreign type whose meaning
-  depends on where it occurs.
+- **Rust error conventions.** Keep rich causes as `#[source]`, use
+  `#[error(transparent)]` + `#[from]` only for complete internal errors, and
+  never `#[from]` a foreign type whose meaning depends on where it occurs.
 
 ## Style
 - Rust 2024 edition, on the stable toolchain from `flake.nix`
 - `unsafe` is forbidden
 - Functional: iterators, combinators, folds over mutable loops
-- Algebraic data types; invalid states unrepresentable
 - Use the newtype pattern generously
 - Static dispatch over trait objects
 - Implement `std` traits (`FromStr`, `From`, `Display`) over ad-hoc methods
 - Enum variants and match arms in alphabetical order
-- Comments are terse: one line stating the non-obvious fact, nothing more.
-  Design rationale and backstory belong in the commit message (retrievable via
-  `git log -L`), not in the code.
+- Lint exceptions use `#[expect(lint, reason = "...")]` or workspace `[lints]`

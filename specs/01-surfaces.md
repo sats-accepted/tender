@@ -156,7 +156,7 @@ that can dial a Unix socket.
   | `/payments` | `POST` | Sends to `bolt11` within the routing-fee limit, and `amount_msat` for an invoice that names no amount |
   | `/payments/{payment_hash}` | `GET` | The send to an invoice, every attempt at it one resource: `payment_hash`, `amount_msat` and `state`, one of `pending`, `succeeded` or `failed`; once succeeded, `fee_msat`, null where LDK does not know it; once failed, `failure`, why the latest attempt did, where the wallet recorded it |
   | `/onchain-payments` | `POST` | Sends to `address` its `amount_msat`, a whole number of satoshis, or everything when `all` is true, exactly one of the two, at `fee_rate_sat_per_vb` if given and otherwise at the estimate within the on-chain fee-rate limit; `below_estimate`, true to allow a given rate under the estimate; `id`, 32 bytes as hex, is the client's (spec 03) |
-  | `/onchain-payments/{id}` | `GET` | A send on chain: `id`, `address`, `amount_msat`, `fee_rate_sat_per_vb`, `estimate_sat_per_vb`, the estimate it was made against, and `state`, one of `negotiating`, `confirming`, `confirmed` or `failed`; once signed, `txid`, `fee_msat` and `confirmations`; once failed, `failure` |
+  | `/onchain-payments/{id}` | `GET` | A send on chain: `id`, `address`, `amount_msat`, `fee_rate_sat_per_vb`, `estimate_sat_per_vb`, the estimate it was made against, and `state`, one of `negotiating`, `confirming`, `confirmed`, `conflicted` or `failed`; once signed, `txid`, `fee_msat` and `confirmations`; once failed, `failure` |
   | `/onchain-payments/{id}/bump` | `POST` | Replaces a `confirming` send's transaction at `fee_rate_sat_per_vb` (spec 03) |
   | `/events` | `GET` | The event stream |
   | `/openapi.json` | `GET` | An OpenAPI document of the API, generated from the routes it serves |
@@ -243,9 +243,9 @@ that can dial a Unix socket.
   `invoice_payment_failed`, `payment_succeeded`, `payment_failed`,
   `onchain_received`, `splice_in_started`, `splice_in_held`,
   `splice_in_confirmed`, `splice_in_failed`, `onchain_payment_confirming`,
-  `onchain_payment_confirmed`, `onchain_payment_failed` (spec 03, Events)
-  and `lagged`. The data of each but `lagged` names the resource it is
-  about, by path.
+  `onchain_payment_confirmed`, `onchain_payment_conflicted`,
+  `onchain_payment_failed` (spec 03, Events) and `lagged`. The data of each
+  but `lagged` names the resource it is about, by path.
 - An event says that something changed; what a payment or invoice now is
   comes from the API's reads. A client subscribes before it reads, so a
   change between the two still reaches it. Events are not replayed to a

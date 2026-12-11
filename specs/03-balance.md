@@ -135,7 +135,7 @@ rust-lightning: a contribution goes only into a splice its owner initiates.
   in stay pending and splice in as above.
 - A send is refused when:
   - a splice the wallet contributes to is unlocked (`409`, with that splice's
-    `txid` and confirmations);
+    `txid` once signed and its confirmations);
   - the amount is over the most the wallet can send at that fee rate (`422`,
     with that maximum);
   - the resolved fee rate is over the limit (`422`, with the estimate and the
@@ -144,18 +144,22 @@ rust-lightning: a contribution goes only into a splice its owner initiates.
     `below_estimate` (`422`, with the estimate);
   - the address is not of the wallet's network, or the amount is not a whole
     number of satoshis (`422`).
-- A send is in one of four states:
+- A send is in one of five states:
   - `negotiating`: being negotiated with the LSP, no transaction yet;
   - `confirming`: its transaction is signed and broadcast, unconfirmed;
   - `confirmed`: its transaction has at least one confirmation;
+  - `conflicted`: every signed version was invalidated by a confirmed
+    conflicting transaction (such as the channel closing on the old funding,
+    or another spend of a direct send's inputs);
   - `failed`: it failed before a transaction was signed, with why.
 
   A send that was bumped is confirmed by whichever of its transactions
   confirms, and its `txid` becomes that one's. A reorg can take a
-  `confirmed` send back to `confirming`.
+  `confirmed` or `conflicted` send back to `confirming`.
 - A `POST` whose `id` is a failed send with the same request tries it again.
-  One whose `id` is a send in any other state, or a send with a different
-  request, is `409`, with the send's path in `Location`.
+  One whose `id` is a send in any other state (`conflicted` included, so a
+  reorg cannot turn a retry into a second payment), or a send with a
+  different request, is `409`, with the send's path in `Location`.
 - `POST /onchain-payments/{id}/bump` replaces a `confirming` send's
   transaction at the fee rate it gives:
   - a splice-out by RBF of the splice;
@@ -233,7 +237,8 @@ rust-lightning: a contribution goes only into a splice its owner initiates.
 
 - While a splice the wallet contributes to is unlocked, a receive that needs
   new inbound capacity is refused before any invoice or buy exists. The
-  refusal is `409`, naming the splice's `txid` and its confirmations so far.
+  refusal is `409`, naming the splice's `txid` once signed and its
+  confirmations so far.
 - A receive within the channel's existing inbound capacity is unaffected.
   So are Lightning sends: LDK bounds them by the smaller of the old and new
   funding (spec 00, Evidence).
@@ -277,7 +282,7 @@ rust-lightning: a contribution goes only into a splice its owner initiates.
   number:
   - funds of a closing or closed channel not yet swept to the on-chain
     wallet;
-  - a splice-in the wallet has no record of (Failure Modes).
+  - a splice-in whose record is missing or cannot be decoded (Failure Modes).
 
 ### Events
 
@@ -290,8 +295,21 @@ The stream gains these events:
   spendable.
 - `splice_in_failed`: a splice-in failed, with why. Its coins are free again
   and are decided on at the next trigger.
-- `onchain_payment_confirming`, `onchain_payment_confirmed` and
-  `onchain_payment_failed`: a send changed state.
+- `onchain_payment_confirming`, `onchain_payment_confirmed`,
+  `onchain_payment_conflicted` and `onchain_payment_failed`: a send changed
+  state. `onchain_payment_failed` is raised when pre-signing negotiation
+  fails (`SpliceNegotiationFailed` on an unsigned send; a failed bump leaves
+  an already-signed send in `confirming`). For signed sends, the first
+  evaluation at start records each send's state in memory without raising
+  events, and later evaluations when a direct send is signed and on
+  `SpliceNegotiated`, `ChannelReady` and the on-chain sync event compare
+  each send's derived state (`confirming`, `confirmed` or `conflicted`)
+  against the last state seen in memory and raise the event for any change,
+  including a reorg back to `confirming`.
+  Chain transitions among those three states missed while the daemon was
+  down raise no event on restart, as `invoice_expired` does (spec 01);
+  LDK-queued `SpliceNegotiated` and `SpliceNegotiationFailed` events still
+  replay until handled.
 
 Each names the resource it changed by path: `/balance`, or the send.
 
@@ -300,17 +318,38 @@ Each names the resource it changed by path: `/balance`, or the send.
 - The wallet records each send and each splice-in before LDK sees it:
   - its id;
   - LDK's `user_splice_id` for a splice;
-  - for a send, the address, the amount or `all`, and the rate;
+  - for a send, the address, the amount or `all`, the rate, and the estimate
+    it was made against (returned by `GET /onchain-payments/{id}`, spec 01);
   - the amount the splice adds or removes, and its fee, once LDK has built
     the contribution.
 
   A record written before LDK's call means a crash between the two leaves a
   record LDK never saw, never the reverse.
+- Once a splice-in is signed, the wallet records its `txid`. Once a send is
+  signed, and on each bump, the wallet appends that version's `txid`, fee
+  and rate to the record without overwriting earlier versions, so whichever
+  version confirms still matches the send. The store records immutable
+  intent, signed versions and pre-signing failure (`failed`), never a final
+  `confirmed` or `conflicted` state. Whether a signed send is `confirming`,
+  `confirmed` or `conflicted` is derived on read from the node's current
+  chain view and pending splices (including external splice-outs tracked by
+  the LDK Node fork across later splices and channel closes, Boundaries),
+  reporting the confirmed version's `txid`, fee, rate and confirmations or
+  the latest signed version's while `confirming` or `conflicted`, so a reorg
+  takes a `confirmed` or `conflicted` send back to `confirming`. Whether a
+  splice of the wallet's is unlocked (for `409` refusals and `waiting`
+  coins) comes from LDK's pending splices together with any in-flight
+  `negotiating` record, never from the wallet's records alone.
 - At start, once it has handled the events LDK Node queued before the stop,
   the wallet reconciles its records with the channel's pending splices:
   - a record LDK has a splice for resumes in that splice's state;
-  - one LDK has none for, and no queued event reported, is failed as
-    `interrupted`.
+  - an unsigned record (`negotiating`, not already `failed`) that LDK has no
+    splice for and no queued event reported is failed as `interrupted`;
+  - a record that cannot be decoded is left as it is and passed over: it
+    never refuses the start, stops the event loop or fails `/balance`. Any
+    live splice-in whose record is missing or cannot be decoded shows in
+    `uncounted`, and any request naming an unreadable send by `id` (read,
+    retry or bump) answers `500` naming it (Failure Modes).
 - Coins reserved for a splice LDK dropped are freed by LDK Node at start
   (spec 00, Evidence).
 
@@ -345,6 +384,8 @@ Each names the resource it changed by path: `/balance`, or the send.
     - a maximum fee rate the caller sets on every splice and bump;
     - the most a splice-out can send at a rate;
     - pending splices on `ChannelDetails`;
+    - tracking external splice-outs' confirmation status, conflicts and
+      reorgs across later splices and channel closes;
     - a caller-chosen `user_splice_id` on every splice call and its events,
       with the contribution's amount and fee returned;
     - an event for each on-chain sync that changed the wallet's transactions
@@ -372,15 +413,16 @@ Each names the resource it changed by path: `/balance`, or the send.
 | A send's resolved fee rate is over the limit, or its amount over the maximum | `422`, naming the estimate and limit, or the maximum; nothing is recorded | Nothing moved |
 | A Lightning send over the limit LDK reports for the next HTLC | Its amount alone over the limit: `422` before it is tried, naming that limit. Its amount within it but the node refusing the send as it begins: `422` naming that limit and the routing-fee limit | Nothing moved |
 | A third party pays small coins to the wallet's addresses | They wait as `fee_over_share`, or `below_fee`, until they make a splice worth its fee; each splice they start costs the payer more than three times its fee, about 1,500 sat at 2 sat/vB | The wallet's, on chain |
-| A send or a receive needing inbound while the wallet's splice is unlocked | `409` with the splice's `txid` and confirmations | Nothing moved |
+| A send or a receive needing inbound while the wallet's splice is unlocked | `409` with the splice's `txid` once signed and confirmations | Nothing moved |
 | A send's negotiation fails | `failed` with why; a `POST` with the same `id` tries again | Nothing moved |
 | A send bid low sits unconfirmed | `confirming`. Further splices and receives needing inbound are refused until it confirms and locks; `bump` replaces it. The wallet cannot CPFP it: it owns no output of a splice-out, and the new funding is spent only by a TRUC commitment, which BIP 431 forbids an unconfirmed v2 parent (Evidence) | The amount is the recipient's once a version confirms; the rest stays in the channel, the wallet's |
-| A splice the wallet signed never confirms | Its coins and the channel's new funding stay pending. The old funding is still unspent and both commitments are valid, so either side can close on the old funding (inference from BOLT 2, "payments must be valid for all splice transactions") | The wallet's, as of the old funding |
+| A splice the wallet signed never confirms | Its coins and the channel's new funding stay pending. The old funding is still unspent and both commitments are valid, so either side can close on the old funding (inference from BOLT 2, "payments must be valid for all splice transactions"); once a close on the old funding confirms, a splice-out send moves to `conflicted` (`onchain_payment_conflicted`) and can no longer be bumped, and a splice-in raises `splice_in_failed` (`conflicted`) while its freed coins wait as `no_channel` for the next channel | The wallet's, as of the old funding |
 | The LSP is unreachable when a send needs a splice | `503`; nothing is recorded | Nothing moved |
 | A deposit is reorged out and its sender double-spends it, before the splice reaches the LSP's depth | The splice never confirms and its part leaves `pending` | Nothing of the wallet's: the deposit was never confirmed for it |
 | The same, after the LSP has locked at its depth | The channel rests on a funding that will not confirm (inference, as spec 00's double-spend row) | At risk: the LSP's, for what the wallet spent of the deposit over Lightning. The LSP's depth bounds how deep a reorg this needs |
 | The LSP and the wallet start a splice at once (quiescence tie) | Nothing: the LSP's goes first, and the wallet's waits for it | Unaffected |
 | The wallet's records are lost, the node's store kept | Sends cannot be read; a splice-in in flight shows in `uncounted`, not `pending`, until it locks | The wallet's; the records hold no funds |
+| A splice-in or on-chain send record cannot be decoded | The node still starts and `/balance` still answers; any request naming an unreadable send by `id` answers `500` naming the record, and a live splice-in whose record cannot be decoded shows in `uncounted`, not `pending`, until it locks. Unlocked-splice checks still read LDK's pending splices | The wallet's; the records hold no funds |
 | The LSP closes the channel while coins wait to splice in | The coins wait as `no_channel` for the next channel | The wallet's, on chain |
 
 ## Constraints
@@ -402,7 +444,8 @@ Server `86a22ab`, and checked on 2026-12-05 at the pins of spec 00,
 rust-lightning `d94367cbb`, LDK Node `681da29` and LDK Server `ba5c446`,
 whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
 3.2.0. The receivers' answers to a refused `tx_init_rbf` were read on
-2026-12-08 at the same revisions.
+2026-12-08 at the same revisions, and external splice-out tracking on
+2026-12-11 at LDK Node `21aee69`.
 
 - rust-lightning refuses to RBF a splice on a channel whose own
   `minimum_depth` is 0 ("has option_zeroconf, cannot RBF"), or when either
@@ -543,6 +586,21 @@ whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
   `OnchainPaymentReceived` and `OnchainPaymentSuccessful`, raised only after
   `ANTI_REORG_DELAY`. Inference: too late to start a splice-in on the first
   confirmation.
+- LDK Node's `interactive_funding_figures` skips any splice round whose
+  `onchain_payment_fields` move zero wallet funds, such as a splice-out to
+  an external address (`src/wallet/mod.rs:3046-3058` at `21aee69`;
+  ldk-node#930 notes external splice-outs leave no payment record), and
+  `get_incremental_sync_request` syncs only the on-chain wallet's revealed
+  scripts (`start_sync_with_revealed_spks`, `src/wallet/mod.rs:500-502`).
+  `ChannelDetails::confirmations` reports confirmations for the channel's
+  current funding only (`lightning/src/ln/channel_state.rs:648` at
+  `d94367cbb`), and `ChannelManager::list_channels` returns open channels
+  only (`lightning/src/ln/channelmanager.rs:4336-4338` at `d94367cbb`,
+  wrapped by `Node::list_channels` at `src/lib.rs:1451-1457` at `21aee69`).
+  Inference: BDK never observes an external splice-out, and once a later
+  splice locks or the channel closes, `ChannelDetails` no longer reports it
+  either, leaving no source for confirmations, conflicts or reorgs unless
+  LDK Node tracks the splice-out across later splices and channel closes.
 - LDK floors every fee estimate at `FEERATE_FLOOR_SATS_PER_KW`, 253
   (`lightning/src/chain/chaininterface.rs:373-389`).
 - A channel the client opens is accepted by the LSP's LDK Node

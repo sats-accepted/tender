@@ -1,0 +1,19 @@
+# Clippy reads only the nearest clippy.toml (checked on 1.99): a key added at the root goes here too.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
+
+disallowed-methods = [
+    { path = "std::io::stderr", reason = "a library leaves the terminal to the surface" },
+    { path = "std::io::stdin", reason = "a library leaves the terminal to the surface" },
+    { path = "std::io::stdout", reason = "a library leaves the terminal to the surface" },
+]
+
+disallowed-macros = [
+    { path = "std::dbg", reason = "debug output is not committed" },
+    { path = "std::eprint", reason = "a library leaves the terminal to the surface" },
+    { path = "std::eprintln", reason = "a library leaves the terminal to the surface" },
+    { path = "std::print", reason = "a library leaves the terminal to the surface" },
+    { path = "std::println", reason = "a library leaves the terminal to the surface" },
+]

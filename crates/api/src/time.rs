@@ -56,7 +56,11 @@ pub fn parse_rfc3339(text: &str) -> Result<Duration, NotRfc3339> {
         (16, b':'),
         (19, b'Z'),
     ];
-    if bytes.len() != 20 || separators.iter().any(|&(at, byte)| bytes[at] != byte) {
+    if bytes.len() != 20
+        || separators
+            .iter()
+            .any(|&(at, byte)| bytes.get(at) != Some(&byte))
+    {
         return Err(NotRfc3339::NotTheForm(text.to_string()));
     }
     let number = |from: usize, to: usize| {

@@ -1,0 +1,72 @@
+# Clippy reads only the nearest clippy.toml (checked on 1.99): a key added at the root goes here too.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
+
+# Clippy 1.99 rejects a glob or module path here, so each function is named.
+disallowed-methods = [
+    { path = "std::env::args", reason = "the core is pure: take the value as an argument" },
+    { path = "std::env::args_os", reason = "the core is pure: take the value as an argument" },
+    { path = "std::env::current_dir", reason = "the core is pure: take the path as an argument" },
+    { path = "std::env::current_exe", reason = "the core is pure: take the path as an argument" },
+    { path = "std::env::home_dir", reason = "the core is pure: take the path as an argument" },
+    { path = "std::env::remove_var", reason = "the core is pure: return what the shell should change" },
+    { path = "std::env::set_current_dir", reason = "the core is pure: return what the shell should change" },
+    { path = "std::env::set_var", reason = "the core is pure: return what the shell should change" },
+    { path = "std::env::temp_dir", reason = "the core is pure: take the path as an argument" },
+    { path = "std::env::var", reason = "the core is pure: take the value as an argument" },
+    { path = "std::env::var_os", reason = "the core is pure: take the value as an argument" },
+    { path = "std::env::vars", reason = "the core is pure: take the values as an argument" },
+    { path = "std::env::vars_os", reason = "the core is pure: take the values as an argument" },
+    { path = "std::fs::canonicalize", reason = "the core is pure: the shell does file I/O" },
+    { path = "std::fs::copy", reason = "the core is pure: the shell does file I/O" },
+    { path = "std::fs::create_dir", reason = "the core is pure: the shell does file I/O" },
+    { path = "std::fs::create_dir_all", reason = "the core is pure: the shell does file I/O" },
+    { path = "std::fs::exists", reason = "the core is pure: the shell does file I/O" },
+    { path = "std::fs::hard_link", reason = "the core is pure: the shell does file I/O" },
+    { path = "std::fs::metadata", reason = "the core is pure: the shell does file I/O" },
+    { path = "std::fs::read", reason = "the core is pure: take the bytes as an argument" },
+    { path = "std::fs::read_dir", reason = "the core is pure: the shell does file I/O" },
+    { path = "std::fs::read_link", reason = "the core is pure: the shell does file I/O" },
+    { path = "std::fs::read_to_string", reason = "the core is pure: take the text as an argument" },
+    { path = "std::fs::remove_dir", reason = "the core is pure: the shell does file I/O" },
+    { path = "std::fs::remove_dir_all", reason = "the core is pure: the shell does file I/O" },
+    { path = "std::fs::remove_file", reason = "the core is pure: the shell does file I/O" },
+    { path = "std::fs::rename", reason = "the core is pure: the shell does file I/O" },
+    { path = "std::fs::set_permissions", reason = "the core is pure: the shell does file I/O" },
+    { path = "std::fs::soft_link", reason = "the core is pure: the shell does file I/O" },
+    { path = "std::fs::symlink_metadata", reason = "the core is pure: the shell does file I/O" },
+    { path = "std::fs::write", reason = "the core is pure: return the bytes for the shell to write" },
+    { path = "std::io::stderr", reason = "the core is pure: return the text for the shell to write" },
+    { path = "std::io::stdin", reason = "the core is pure: take the input as an argument" },
+    { path = "std::io::stdout", reason = "the core is pure: return the text for the shell to write" },
+    { path = "std::net::ToSocketAddrs::to_socket_addrs", reason = "the core is pure: the shell resolves names" },
+    { path = "std::process::exit", reason = "the core is pure: return the outcome for the shell to act on" },
+    { path = "std::thread::sleep", reason = "the core is pure: return the wait for the shell to make" },
+    { path = "std::time::Instant::elapsed", reason = "the core is pure: take the instant as an argument" },
+    { path = "std::time::Instant::now", reason = "the core is pure: take the instant as an argument" },
+    { path = "std::time::SystemTime::elapsed", reason = "the core is pure: take the time as an argument" },
+    { path = "std::time::SystemTime::now", reason = "the core is pure: take the time as an argument" },
+]
+disallowed-types = [
+    { path = "std::fs::DirBuilder", reason = "the core is pure: the shell does file I/O" },
+    { path = "std::fs::DirEntry", reason = "the core is pure: the shell does file I/O" },
+    { path = "std::fs::File", reason = "the core is pure: the shell does file I/O" },
+    { path = "std::fs::OpenOptions", reason = "the core is pure: the shell does file I/O" },
+    { path = "std::fs::ReadDir", reason = "the core is pure: the shell does file I/O" },
+    { path = "std::net::TcpListener", reason = "the core is pure: the shell does network I/O" },
+    { path = "std::net::TcpStream", reason = "the core is pure: the shell does network I/O" },
+    { path = "std::net::UdpSocket", reason = "the core is pure: the shell does network I/O" },
+    { path = "std::os::unix::net::UnixDatagram", reason = "the core is pure: the shell does socket I/O" },
+    { path = "std::os::unix::net::UnixListener", reason = "the core is pure: the shell does socket I/O" },
+    { path = "std::os::unix::net::UnixStream", reason = "the core is pure: the shell does socket I/O" },
+    { path = "std::process::Command", reason = "the core is pure: the shell runs processes" },
+]
+disallowed-macros = [
+    { path = "std::dbg", reason = "debug output is not committed" },
+    { path = "std::eprint", reason = "the core is pure: return the text for the shell to write" },
+    { path = "std::eprintln", reason = "the core is pure: return the text for the shell to write" },
+    { path = "std::print", reason = "the core is pure: return the text for the shell to write" },
+    { path = "std::println", reason = "the core is pure: return the text for the shell to write" },
+]

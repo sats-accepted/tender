@@ -253,8 +253,8 @@ impl Project {
     /// The LSP does not answer with one.
     pub fn lsp_id(&self) -> Result<String, Error> {
         let info = self.node("lsp", &["get-node-info"])?;
-        info["node_id"]
-            .as_str()
+        info.get("node_id")
+            .and_then(Value::as_str)
             .map(ToString::to_string)
             .ok_or(Error::Field {
                 command: "lsp get-node-info".to_string(),
@@ -275,8 +275,12 @@ impl Project {
         self.fund("payer", 3_000_000)?;
         until("both nodes to see their funds", wait, || {
             let funded = |node| {
-                self.node(node, &["get-balances"])
-                    .map(|balances| balances["spendable_onchain_balance_sats"].as_u64() > Some(0))
+                self.node(node, &["get-balances"]).map(|balances| {
+                    balances
+                        .get("spendable_onchain_balance_sats")
+                        .and_then(Value::as_u64)
+                        > Some(0)
+                })
             };
             Ok(funded("lsp")? && funded("payer")?)
         })?;
@@ -298,11 +302,16 @@ impl Project {
         let mut scid = None;
         until("the payer's channel to be usable", wait, || {
             let channels = self.node("payer", &["list-channels"])?;
-            scid = channels["channels"].as_array().and_then(|all| {
-                all.iter()
-                    .filter(|channel| channel["is_usable"].as_bool() == Some(true))
-                    .find_map(|channel| channel["short_channel_id"].as_u64())
-            });
+            scid = channels
+                .get("channels")
+                .and_then(Value::as_array)
+                .and_then(|all| {
+                    all.iter()
+                        .filter(|channel| {
+                            channel.get("is_usable").and_then(Value::as_bool) == Some(true)
+                        })
+                        .find_map(|channel| channel.get("short_channel_id").and_then(Value::as_u64))
+                });
             Ok(scid.is_some())
         })?;
         let scid = scid.ok_or(Error::Field {
@@ -317,14 +326,16 @@ impl Project {
     /// Whether the LSP's graph holds channel `scid` with an update in each direction.
     fn in_lsp_graph(&self, scid: u64) -> Result<bool, Error> {
         let listed = self.node("lsp", &["graph-list-channels"])?;
-        let known = listed["short_channel_ids"]
-            .as_array()
+        let known = listed
+            .get("short_channel_ids")
+            .and_then(Value::as_array)
             .is_some_and(|ids| ids.iter().any(|id| id.as_u64() == Some(scid)));
         if !known {
             return Ok(false);
         }
-        let channel = &self.node("lsp", &["graph-get-channel", &scid.to_string()])?["channel"];
-        Ok(channel["one_to_two"].is_object() && channel["two_to_one"].is_object())
+        let graph = self.node("lsp", &["graph-get-channel", &scid.to_string()])?;
+        let updated = |direction| graph.pointer(direction).is_some_and(Value::is_object);
+        Ok(updated("/channel/one_to_two") && updated("/channel/two_to_one"))
     }
 
     /// Starts the snapshot server afresh on the LSP's gossip and waits for its first snapshot.
@@ -349,10 +360,12 @@ impl Project {
             output,
             source,
         })?;
-        info["size"].as_u64().ok_or(Error::Field {
-            command,
-            field: "size",
-        })
+        info.get("size")
+            .and_then(Value::as_u64)
+            .ok_or(Error::Field {
+                command,
+                field: "size",
+            })
     }
 
     /// Runs `up` with `args` and `env` added. Docker can publish a port that another
@@ -469,10 +482,13 @@ impl Project {
     /// A command fails, or the node gives no address.
     pub fn fund(&self, node: &str, sats: u64) -> Result<(), Error> {
         let receive = self.node(node, &["onchain-receive"])?;
-        let address = receive["address"].as_str().ok_or(Error::Field {
-            command: format!("{node} onchain-receive"),
-            field: "address",
-        })?;
+        let address = receive
+            .get("address")
+            .and_then(Value::as_str)
+            .ok_or(Error::Field {
+                command: format!("{node} onchain-receive"),
+                field: "address",
+            })?;
         let btc = format!("{}.{:08}", sats / 100_000_000, sats % 100_000_000);
         self.bitcoin_cli(&["-rpcwallet=harness", "sendtoaddress", address, &btc])?;
         self.mine(6)
@@ -657,7 +673,10 @@ fn electrum_height(address: SocketAddr) -> Option<u64> {
     writeln!(stream, "{request}").ok()?;
     let mut line = String::new();
     BufReader::new(stream).read_line(&mut line).ok()?;
-    serde_json::from_str::<Value>(&line).ok()?["result"]["height"].as_u64()
+    serde_json::from_str::<Value>(&line)
+        .ok()?
+        .pointer("/result/height")
+        .and_then(Value::as_u64)
 }
 
 /// images.env's `KEY=value` lines.

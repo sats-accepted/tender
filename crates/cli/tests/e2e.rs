@@ -296,8 +296,9 @@ fn receive(
 /// The channels the LSP opened, which are the wallet's: the payer opened its own.
 fn opened_by_lsp(project: &Project) -> Result<Vec<serde_json::Value>, Box<dyn Error>> {
     let channels = project.node("lsp", &["list-channels"])?;
-    let channels = channels["channels"]
-        .as_array()
+    let channels = channels
+        .get("channels")
+        .and_then(serde_json::Value::as_array)
         .ok_or("the LSP listed no channels")?;
     Ok(channels
         .iter()
@@ -341,8 +342,9 @@ fn lsp_at_tip(project: &Project) -> Result<(), Box<dyn Error>> {
     until("the LSP to see the tip", WAIT, || {
         let tip = project.bitcoin_cli(&["getblockcount"])?;
         let info = project.node("lsp", &["get-node-info"])?;
-        Ok(info["current_best_block"]["height"]
-            .as_u64()
+        Ok(info
+            .pointer("/current_best_block/height")
+            .and_then(serde_json::Value::as_u64)
             .map(|height| height.to_string())
             == Some(tip))
     })?;
@@ -370,15 +372,17 @@ fn value(channel: &serde_json::Value) -> Result<u64, Box<dyn Error>> {
 
 /// The output of its funding transaction that funds `channel`, as the LSP lists it.
 fn funding_vout(channel: &serde_json::Value) -> Result<u64, Box<dyn Error>> {
-    Ok(channel["funding_txo"]["vout"]
-        .as_u64()
+    Ok(channel
+        .pointer("/funding_txo/vout")
+        .and_then(serde_json::Value::as_u64)
         .ok_or("the channel has no funding output")?)
 }
 
 /// The txid of the transaction that funds `channel`, as the LSP lists it.
 fn funding_txid(channel: &serde_json::Value) -> Result<&str, Box<dyn Error>> {
-    Ok(channel["funding_txo"]["txid"]
-        .as_str()
+    Ok(channel
+        .pointer("/funding_txo/txid")
+        .and_then(serde_json::Value::as_str)
         .ok_or("the channel has no funding transaction")?)
 }
 

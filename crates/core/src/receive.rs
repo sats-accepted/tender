@@ -105,8 +105,8 @@ mod tests {
     #[test]
     fn a_receive_of_exactly_the_limit_is_within_it() {
         assert_eq!(
-            route(Msat(5_000_000), &[channel(1_000_000, 5_000_000)]),
-            Ok(Route::Lsps2)
+            route(Msat(5_000_000), &[channel(9_000_000, 5_000_000)]),
+            Ok(Route::Channel)
         );
     }
 
@@ -152,16 +152,42 @@ mod tests {
         proptest::collection::vec(any_channel(), 0..5)
     }
 
+    /// A nonzero amount and channels, often one with room or maximum at or one off the amount.
+    fn amount_and_channels() -> impl Strategy<Value = (u64, Vec<Inbound>)> {
+        let near = (
+            1..=u64::MAX,
+            any::<bool>(),
+            -1_i8..=1,
+            any::<u64>(),
+            channels(),
+        )
+            .prop_map(|(amount, limit, by, spare, mut channels)| {
+                let edge = amount.saturating_add_signed(by.into());
+                let other = amount.saturating_add(spare);
+                let (room, htlc_maximum) = if limit { (other, edge) } else { (edge, other) };
+                channels.push(channel(room, htlc_maximum));
+                (amount, channels)
+            });
+        let wide = (
+            1..=u64::MAX,
+            proptest::collection::vec(any::<(u64, u64)>(), 0..5),
+        )
+            .prop_map(|(amount, channels)| {
+                let channels = channels.into_iter().map(|(room, max)| channel(room, max));
+                (amount, channels.collect())
+            });
+        prop_oneof![3 => (1..10_000_000_u64, channels()), 4 => near, 1 => wide]
+    }
+
     proptest! {
         #[test]
         fn a_receive_takes_a_channel_only_when_one_carries_it_alone(
-            amount in 1..10_000_000_u64,
-            channels in channels(),
+            (amount, channels) in amount_and_channels(),
         ) {
-            let amount = Msat(amount);
             let carries = channels
                 .iter()
-                .any(|channel| channel.room >= amount && channel.htlc_maximum >= amount);
+                .any(|channel| channel.room.0 >= amount && channel.htlc_maximum.0 >= amount);
+            let amount = Msat(amount);
             let expected = if carries { Route::Channel } else { Route::Lsps2 };
             prop_assert_eq!(route(amount, &channels), Ok(expected));
         }

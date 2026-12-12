@@ -1,5 +1,6 @@
-//! A person's regtest network: one per checkout, kept up across commands until taken down,
-//! with the wallet's settings for it. The recipes `net-*`, `tender` and `tenderd` drive it.
+//! A person's regtest network for spec 00's flows: one per checkout, kept up across commands
+//! until taken down, with the wallet's settings for it. The recipes `net-*`, `tender` and
+//! `tenderd` drive it.
 
 use std::error::Error;
 use std::path::PathBuf;

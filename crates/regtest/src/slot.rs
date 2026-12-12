@@ -1,5 +1,6 @@
-//! At most [`CAP`] projects at once, across every session on the machine: each holds a
-//! network `tender-regtest-slot-K`, which Docker creates for one caller only.
+//! The harness for spec 00's flows runs at most [`CAP`] projects at once, across every session
+//! on the machine: each holds a network `tender-regtest-slot-K`, which Docker creates for one
+//! caller only.
 
 use std::io::{self, Write};
 use std::process::Command;

@@ -1,4 +1,4 @@
-//! A data dir of a test's own, for the tests that read and write one.
+//! Spec 01, The data dir: one of a test's own, for the tests that read and write one.
 
 use crate::DataDir;
 

@@ -3,6 +3,8 @@ default:
 
 # Run all checks: the commit gate, also run by the pre-commit hook
 check:
+    @just check-headers
+    @just check-hygiene
     nix flake check
     @just audit
     @just check-docs
@@ -62,6 +64,64 @@ check-docs:
     if grep -niE "<(script|link|img|image|feimage|iframe|object|embed|video|audio|source)\\b|<use\\b[^>]*href=\"[^#]|\\b(src|poster)=|url\\([[:space:]]*[\"']?[^\"'#[:space:]]|image-set\\(|@import" "$page" >&2; then
         fail "fetches something; it must be self-contained"
     fi
+    exit "$failed"
+
+# Fail when a module does not open with a //! comment naming a spec that specs/ holds
+check-headers:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    failed=0
+    fail() { echo "$1: $2" >&2; failed=1; }
+    # Captured first, so a failing listing stops the recipe instead of checking nothing.
+    listed=$(git ls-files 'crates/*.rs')
+    # cargo hakari generates the workspace-hack, and regenerates over any edit.
+    files=$(grep -vE '^crates/workspace-hack/' <<< "$listed" || true)
+    [ -n "$files" ] || { echo "check-headers: no module to check" >&2; exit 1; }
+    while IFS= read -r file; do
+        # Deleted but not yet staged, so the commit drops it.
+        [ -e "$file" ] || continue
+        header=$(sed -n '/^\/\/!/!q; s/^\/\/!//; p' "$file" | tr '\n' ' ')
+        if [ -z "$header" ]; then fail "$file" "opens with no //! comment"; continue; fi
+        specs=$(grep -oiE '\bspecs? +[0-9]{2}( *(,|and|or) *[0-9]{2})*\b' <<< "$header" | grep -oE '[0-9]{2}' | sort -u || true)
+        if [ -z "$specs" ]; then fail "$file" "its //! comment names no spec"; continue; fi
+        for spec in $specs; do
+            [ -n "$(git ls-files "specs/$spec-*.md")" ] || fail "$file" "names spec $spec, which specs/ lacks"
+        done
+    done <<< "$files"
+    exit "$failed"
+
+# Fail when a tracked file holds a home path or a private key, or a recipe or the regtest harness selects mainnet
+check-hygiene:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    failed=0
+    # git grep exits 1 for no match and 128 when it fails (seen on a bad regex): only 1 is clean.
+    grepped() {
+        local label=$1 status=0
+        shift
+        git grep -nI "$@" >&2 || status=$?
+        case $status in
+            0) echo "check-hygiene: $label, above" >&2; failed=1 ;;
+            1) ;;
+            *) echo "check-hygiene: git grep for $label failed" >&2; exit "$status" ;;
+        esac
+    }
+    # A pathspec that matches nothing also exits 1, so each path must hold a tracked file.
+    found() {
+        local label=$1 flags=$2 pattern=$3
+        shift 3
+        for path in "$@"; do
+            [ -n "$(git ls-files -- "$path")" ] || { echo "check-hygiene: $path holds no tracked file" >&2; exit 1; }
+        done
+        grepped "$label" "$flags" -e "$pattern" -- "$@"
+    }
+    # Each pattern is written so it does not match its own text here.
+    found "a home path" -E '(^|[^A-Za-z0-9_.-])/(home|Users)/[A-Za-z_]' .
+    found "a private key" -E 'BEGIN ([A-Z]+ )*PRIVATE KEY( BLOCK)?-----|[xyz]prv[1-9A-HJ-NP-Za-km-z]{100,}' .
+    # AGENTS.md, Networks: no recipe creates, reads or restores a mainnet seed.
+    found "mainnet in a recipe or the harness" -iE \
+        'Network::Bitcoi[n]\b|(^|[^a-z])(-{1,2}chain|network)"?[[:space:]]*[=:, ][[:space:]]*"?(bitcoi[n]|mainne[t]|mai[n])"?([^:[:alnum:]_-]|$)' \
+        justfile nix .githooks crates/regtest
     exit "$failed"
 
 # Each link on docs/index.html, after the id of the last section or heading before it ("top" if none)

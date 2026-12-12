@@ -176,6 +176,22 @@ mod tests {
         proptest::collection::vec(amount, 0..10)
     }
 
+    /// Clock seconds and nanos, sync and allowed age; often the clock at or a second off the limit.
+    fn clock() -> impl Strategy<Value = (u64, u32, u64, u64)> {
+        let nanos = || 0..1_000_000_000_u32;
+        let half = || 0..=u64::MAX / 2;
+        let near = (half(), half(), -1_i8..=1, nanos()).prop_map(|(synced, max_age, by, nanos)| {
+            let now = (synced + max_age).saturating_add_signed(by.into());
+            (now, nanos, synced, max_age)
+        });
+        let small = || 0..1_000_000_u64;
+        prop_oneof![
+            3 => (small(), nanos(), small(), small()),
+            3 => near,
+            1 => (any::<u64>(), nanos(), any::<u64>(), any::<u64>()),
+        ]
+    }
+
     fn summed(amounts: &[u64]) -> Msat {
         let sum: u128 = amounts.iter().copied().map(u128::from).sum();
         Msat(u64::try_from(sum).unwrap_or(u64::MAX))
@@ -210,10 +226,7 @@ mod tests {
 
         #[test]
         fn a_balance_is_stale_once_its_whole_second_age_passes_the_limit(
-            now in 0..1_000_000_u64,
-            nanos in 0..1_000_000_000_u32,
-            synced in 0..1_000_000_u64,
-            max_age in 0..1_000_000_u64,
+            (now, nanos, synced, max_age) in clock(),
         ) {
             let fresh = freshness(
                 Duration::new(now, nanos),
@@ -231,21 +244,26 @@ mod tests {
 
         #[test]
         fn a_stale_balance_stays_stale_as_the_clock_runs(
-            now: u64,
+            synced in 0..=u64::MAX / 4,
+            max_age in 0..=u64::MAX / 4,
+            past in prop_oneof![1..=3_u64, 1..=u64::MAX / 4],
             later: u64,
-            synced: Option<u64>,
-            max_age: u64,
         ) {
-            let at = |now| freshness(secs(now), synced.map(secs), MaxAge(secs(max_age)));
+            let at = |now| freshness(secs(now), Some(secs(synced)), MaxAge(secs(max_age)));
+            let stale = |now: u64| Freshness::Stale {
+                synced_at: secs(synced),
+                age: secs(now - synced),
+            };
+            let now = synced + max_age + past;
+            prop_assert_eq!(at(now), stale(now));
             let later = now.saturating_add(later);
-            match at(now) {
-                Freshness::Current => {}
-                Freshness::Stale { .. } => {
-                    let still = matches!(at(later), Freshness::Stale { .. });
-                    prop_assert!(still);
-                }
-                Freshness::Unsynced => prop_assert_eq!(at(later), Freshness::Unsynced),
-            }
+            prop_assert_eq!(at(later), stale(later));
+        }
+
+        #[test]
+        fn a_balance_never_synced_is_unsynced_at_any_time(now: u64, max_age: u64) {
+            let fresh = freshness(secs(now), None, MaxAge(secs(max_age)));
+            prop_assert_eq!(fresh, Freshness::Unsynced);
         }
     }
 }

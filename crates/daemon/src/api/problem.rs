@@ -10,13 +10,13 @@ use axum::http::HeaderValue;
 use axum::http::StatusCode;
 use axum::http::header::{CONTENT_TYPE, LOCATION};
 use axum::response::{IntoResponse, Response};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tender_api::{PROBLEM_PREFIX, ProblemDetails};
 use tender_core::amount::Msat;
 use tender_core::error::ErrorKind;
 use tender_core::quote::{PaymentSizes, Refusal};
 use tender_core::report::chain;
-use tender_node::{BalanceError, ChannelsError, InvoiceError, PayError, ReceiveError};
+use tender_node::{BalanceError, ChannelsError, InvoiceError, PayError, PaymentHash, ReceiveError};
 
 /// Maps the library's failure kind to its HTTP status.
 fn status_for(kind: ErrorKind) -> StatusCode {
@@ -89,28 +89,40 @@ impl HttpProblem {
 }
 
 /// Failure modes reported by the library; their HTTP status comes from `ErrorKind`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum WalletProblem {
     AmountGiven,
     AmountMissing,
-    AmountOutsideSizes,
+    AmountOutsideSizes {
+        payment_sizes: BTreeSet<PaymentSizes>,
+    },
     ChannelUnusable,
     ClockBeforeEpoch,
     DescriptionTooLong,
     EventsEnded,
-    ExpiryTooLong,
+    ExpiryTooLong {
+        longest_expiry: Duration,
+    },
     InvoiceExpired,
     InvoiceFailed,
     InvoiceUnreadable,
     InvoiceUnrecorded,
-    LiquidityFeeOverLimit,
+    LiquidityFeeOverLimit {
+        /// What the LSP asks.
+        fee: Msat,
+        /// The most this receive may pay.
+        limit: Msat,
+        payment_sizes: BTreeSet<PaymentSizes>,
+    },
     LiquidityRequestFailed,
     LspUnavailable,
     NoChannel,
     NoQuotes,
     NoSnapshot,
     OwnInvoice,
-    PaymentExists,
+    PaymentExists {
+        payment_hash: PaymentHash,
+    },
     PaymentsUnreadable,
     RecordFailed,
     SendRefused,
@@ -119,28 +131,28 @@ pub(super) enum WalletProblem {
 }
 
 impl WalletProblem {
-    fn slug(self) -> &'static str {
+    fn slug(&self) -> &'static str {
         match self {
             Self::AmountGiven => "amount-given",
             Self::AmountMissing => "amount-missing",
-            Self::AmountOutsideSizes => "amount-outside-sizes",
+            Self::AmountOutsideSizes { .. } => "amount-outside-sizes",
             Self::ChannelUnusable => "channel-unusable",
             Self::ClockBeforeEpoch => "clock-before-epoch",
             Self::DescriptionTooLong => "description-too-long",
             Self::EventsEnded => "events-ended",
-            Self::ExpiryTooLong => "expiry-too-long",
+            Self::ExpiryTooLong { .. } => "expiry-too-long",
             Self::InvoiceExpired => "invoice-expired",
             Self::InvoiceFailed => "invoice-failed",
             Self::InvoiceUnreadable => "invoice-unreadable",
             Self::InvoiceUnrecorded => "invoice-unrecorded",
-            Self::LiquidityFeeOverLimit => "liquidity-fee-over-limit",
+            Self::LiquidityFeeOverLimit { .. } => "liquidity-fee-over-limit",
             Self::LiquidityRequestFailed => "liquidity-request-failed",
             Self::LspUnavailable => "lsp-unavailable",
             Self::NoChannel => "no-channel",
             Self::NoQuotes => "no-quotes",
             Self::NoSnapshot => "no-snapshot",
             Self::OwnInvoice => "own-invoice",
-            Self::PaymentExists => "payment-exists",
+            Self::PaymentExists { .. } => "payment-exists",
             Self::PaymentsUnreadable => "payments-unreadable",
             Self::RecordFailed => "record-failed",
             Self::SendRefused => "send-refused",
@@ -149,28 +161,28 @@ impl WalletProblem {
         }
     }
 
-    fn title(self) -> &'static str {
+    fn title(&self) -> &'static str {
         match self {
             Self::AmountGiven => "The invoice names its own amount",
             Self::AmountMissing => "The invoice names no amount",
-            Self::AmountOutsideSizes => "The LSP does not serve this amount",
+            Self::AmountOutsideSizes { .. } => "The LSP does not serve this amount",
             Self::ChannelUnusable => "The channel with the LSP is not usable",
             Self::ClockBeforeEpoch => "The clock is before the Unix epoch",
             Self::DescriptionTooLong => "The description does not fit in an invoice",
             Self::EventsEnded => "The wallet's events have ended",
-            Self::ExpiryTooLong => "The invoice would outlast the LSP's quotes",
+            Self::ExpiryTooLong { .. } => "The invoice would outlast the LSP's quotes",
             Self::InvoiceExpired => "The invoice has expired",
             Self::InvoiceFailed => "Making the invoice failed",
             Self::InvoiceUnreadable => "The invoice's record cannot be read",
             Self::InvoiceUnrecorded => "The invoice was made but not recorded",
-            Self::LiquidityFeeOverLimit => "The LSP's fee is over the limit",
+            Self::LiquidityFeeOverLimit { .. } => "The LSP's fee is over the limit",
             Self::LiquidityRequestFailed => "Buying liquidity from the LSP failed",
             Self::LspUnavailable => "The LSP is not reachable",
             Self::NoChannel => "The wallet has no channel yet",
             Self::NoQuotes => "The LSP sells no liquidity for now",
             Self::NoSnapshot => "No route without a snapshot of the network",
             Self::OwnInvoice => "The invoice is the wallet's own",
-            Self::PaymentExists => "A send to this invoice is pending or succeeded",
+            Self::PaymentExists { .. } => "A send to this invoice is pending or succeeded",
             Self::PaymentsUnreadable => "The node's payments cannot be read",
             Self::RecordFailed => "A record of the wallet's cannot be read or written",
             Self::SendRefused => "The node refused the send",
@@ -179,11 +191,11 @@ impl WalletProblem {
         }
     }
 
-    fn detail(self) -> &'static str {
+    fn detail(&self) -> &'static str {
         match self {
             Self::AmountGiven => "Leave `amount_msat` out: this invoice names the amount it asks.",
             Self::AmountMissing => "Name the amount to send in `amount_msat`.",
-            Self::AmountOutsideSizes => {
+            Self::AmountOutsideSizes { .. } => {
                 "The receive needs inbound liquidity, which the LSP sells for the payments in \
                  `payment_sizes`; receive an amount within them."
             }
@@ -195,7 +207,7 @@ impl WalletProblem {
             Self::EventsEnded => {
                 "The wallet's event loop has ended, so no event follows; restart the daemon."
             }
-            Self::ExpiryTooLong => {
+            Self::ExpiryTooLong { .. } => {
                 "The receive needs inbound liquidity, and the LSP's quotes back an invoice of at \
                  most `longest_expiry_secs`; ask for a shorter `expiry_secs`."
             }
@@ -208,7 +220,7 @@ impl WalletProblem {
                 "The node made the invoice but the wallet could not record it, so it is not \
                  returned; its causes say why."
             }
-            Self::LiquidityFeeOverLimit => {
+            Self::LiquidityFeeOverLimit { .. } => {
                 "The LSP asks `fee_msat`, more than `limit_msat`, the most this receive may pay. \
                  Raise the daemon's --max-liquidity-fee-ppm, and --max-liquidity-fee-msat if it \
                  is set, or receive an amount in `payment_sizes` whose fee fits; a fee is always \
@@ -229,7 +241,7 @@ impl WalletProblem {
                  be why."
             }
             Self::OwnInvoice => "Pay an invoice another wallet made.",
-            Self::PaymentExists => "Read the send at the path in Location.",
+            Self::PaymentExists { .. } => "Read the send at the path in Location.",
             Self::PaymentsUnreadable => {
                 "The node's payment store could not be read; its causes say why."
             }
@@ -243,94 +255,159 @@ impl WalletProblem {
             Self::ZeroAmount => "Ask for an amount above zero.",
         }
     }
-}
 
-/// A problem's own structured field, named apart from every standard member.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) enum Field {
-    /// What the LSP asks, in millisatoshis.
-    FeeMsat(Msat),
-    /// The limit that refused the request, in millisatoshis.
-    LimitMsat(Msat),
-    /// The longest an invoice may last, in seconds.
-    LongestExpirySecs(Duration),
-    /// The payment sizes the LSP serves, in millisatoshis.
-    PaymentSizes(BTreeSet<PaymentSizes>),
-}
-
-impl Field {
-    fn entry(&self) -> (String, Value) {
-        let (name, value) = match self {
-            Self::FeeMsat(msat) => ("fee_msat", msat.0.to_string().into()),
-            Self::LimitMsat(msat) => ("limit_msat", msat.0.to_string().into()),
-            Self::LongestExpirySecs(longest) => ("longest_expiry_secs", longest.as_secs().into()),
-            Self::PaymentSizes(sizes) => (
-                "payment_sizes",
-                sizes
-                    .iter()
-                    .map(|PaymentSizes { min, max }| {
-                        json!({"min_msat": min.0.to_string(), "max_msat": max.0.to_string()})
-                    })
-                    .collect(),
-            ),
+    /// Its own members; a name here must not be a standard member's, which flatten would repeat.
+    fn fields(&self) -> Map<String, Value> {
+        let fields = match self {
+            Self::AmountGiven
+            | Self::AmountMissing
+            | Self::ChannelUnusable
+            | Self::ClockBeforeEpoch
+            | Self::DescriptionTooLong
+            | Self::EventsEnded
+            | Self::InvoiceExpired
+            | Self::InvoiceFailed
+            | Self::InvoiceUnreadable
+            | Self::InvoiceUnrecorded
+            | Self::LiquidityRequestFailed
+            | Self::LspUnavailable
+            | Self::NoChannel
+            | Self::NoQuotes
+            | Self::NoSnapshot
+            | Self::OwnInvoice
+            | Self::PaymentExists { .. }
+            | Self::PaymentsUnreadable
+            | Self::RecordFailed
+            | Self::SendRefused
+            | Self::Stopping
+            | Self::ZeroAmount => Vec::new(),
+            Self::AmountOutsideSizes { payment_sizes } => {
+                vec![("payment_sizes", sizes_value(payment_sizes))]
+            }
+            Self::ExpiryTooLong { longest_expiry } => {
+                vec![("longest_expiry_secs", longest_expiry.as_secs().into())]
+            }
+            Self::LiquidityFeeOverLimit {
+                fee,
+                limit,
+                payment_sizes,
+            } => vec![
+                ("fee_msat", msat(*fee)),
+                ("limit_msat", msat(*limit)),
+                ("payment_sizes", sizes_value(payment_sizes)),
+            ],
         };
-        (name.to_string(), value)
+        fields
+            .into_iter()
+            .map(|(name, value)| (name.to_string(), value))
+            .collect()
+    }
+
+    /// The path of the resource it is about, for its `Location` header.
+    fn location(&self) -> Option<String> {
+        match self {
+            Self::AmountGiven
+            | Self::AmountMissing
+            | Self::AmountOutsideSizes { .. }
+            | Self::ChannelUnusable
+            | Self::ClockBeforeEpoch
+            | Self::DescriptionTooLong
+            | Self::EventsEnded
+            | Self::ExpiryTooLong { .. }
+            | Self::InvoiceExpired
+            | Self::InvoiceFailed
+            | Self::InvoiceUnreadable
+            | Self::InvoiceUnrecorded
+            | Self::LiquidityFeeOverLimit { .. }
+            | Self::LiquidityRequestFailed
+            | Self::LspUnavailable
+            | Self::NoChannel
+            | Self::NoQuotes
+            | Self::NoSnapshot
+            | Self::OwnInvoice
+            | Self::PaymentsUnreadable
+            | Self::RecordFailed
+            | Self::SendRefused
+            | Self::Stopping
+            | Self::ZeroAmount => None,
+            Self::PaymentExists { payment_hash } => Some(super::payments::path_of(*payment_hash)),
+        }
     }
 }
 
+fn msat(amount: Msat) -> Value {
+    amount.0.to_string().into()
+}
+
+fn sizes_value(payment_sizes: &BTreeSet<PaymentSizes>) -> Value {
+    payment_sizes
+        .iter()
+        .map(|PaymentSizes { min, max }| json!({"min_msat": msat(*min), "max_msat": msat(*max)}))
+        .collect()
+}
+
 /// What kind of problem an error answer carries.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Kind {
     Http(HttpProblem),
     Wallet(WalletProblem, ErrorKind),
 }
 
 impl Kind {
-    fn status(self) -> StatusCode {
+    fn status(&self) -> StatusCode {
         match self {
             Self::Http(problem) => problem.status(),
-            Self::Wallet(_, kind) => status_for(kind),
+            Self::Wallet(_, kind) => status_for(*kind),
         }
     }
 
-    fn slug(self) -> &'static str {
+    fn slug(&self) -> &'static str {
         match self {
             Self::Http(problem) => problem.slug(),
             Self::Wallet(problem, _) => problem.slug(),
         }
     }
 
-    fn title(self) -> &'static str {
+    fn title(&self) -> &'static str {
         match self {
             Self::Http(problem) => problem.title(),
             Self::Wallet(problem, _) => problem.title(),
         }
     }
 
-    fn detail(self) -> &'static str {
+    fn detail(&self) -> &'static str {
         match self {
             Self::Http(problem) => problem.detail(),
             Self::Wallet(problem, _) => problem.detail(),
         }
     }
+
+    fn fields(&self) -> Map<String, Value> {
+        match self {
+            Self::Http(_) => Map::new(),
+            Self::Wallet(problem, _) => problem.fields(),
+        }
+    }
+
+    fn location(&self) -> Option<String> {
+        match self {
+            Self::Http(_) => None,
+            Self::Wallet(problem, _) => problem.location(),
+        }
+    }
 }
 
-/// An error the API answers with: its kind, own fields, and every cause it carries.
+/// An error the API answers with: its kind and every cause it carries.
 pub(super) struct Problem {
     kind: Kind,
-    fields: Vec<Field>,
     causes: Vec<String>,
-    /// The resource the problem is about, for its `Location` header.
-    location: Option<String>,
 }
 
 impl Problem {
     fn new(kind: Kind, error: Option<&(dyn Error + 'static)>) -> Self {
         Self {
             kind,
-            fields: Vec::new(),
             causes: error.map(chain).unwrap_or_default(),
-            location: None,
         }
     }
 
@@ -351,18 +428,6 @@ impl Problem {
         Self::new(Kind::Wallet(problem, error_kind), Some(error))
     }
 
-    /// The problem, pointing at the resource at `path`.
-    fn at(mut self, path: String) -> Self {
-        self.location = Some(path);
-        self
-    }
-
-    /// The problem with one more field of its own.
-    pub(super) fn with(mut self, field: Field) -> Self {
-        self.fields.push(field);
-        self
-    }
-
     fn details(self) -> ProblemDetails {
         ProblemDetails {
             kind: format!("{PROBLEM_PREFIX}{}", self.kind.slug()),
@@ -370,7 +435,7 @@ impl Problem {
             status: self.kind.status().as_u16(),
             detail: self.kind.detail().to_string(),
             causes: self.causes,
-            fields: self.fields.iter().map(Field::entry).collect(),
+            fields: self.kind.fields(),
         }
     }
 }
@@ -378,7 +443,7 @@ impl Problem {
 impl IntoResponse for Problem {
     fn into_response(self) -> Response {
         let status = self.kind.status();
-        let location = self.location.clone();
+        let location = self.kind.location();
         let mut response = (
             status,
             [(CONTENT_TYPE, "application/problem+json")],
@@ -445,16 +510,20 @@ impl From<ReceiveError> for Problem {
                 problem(WalletProblem::Stopping)
             }
             ReceiveError::Quote { source, .. } => match source {
-                Refusal::AmountOutsideSizes { sizes } => problem(WalletProblem::AmountOutsideSizes)
-                    .with(Field::PaymentSizes(sizes.clone())),
-                Refusal::ExpiryTooLong { longest, .. } => {
-                    problem(WalletProblem::ExpiryTooLong).with(Field::LongestExpirySecs(*longest))
+                Refusal::AmountOutsideSizes { sizes } => {
+                    problem(WalletProblem::AmountOutsideSizes {
+                        payment_sizes: sizes.clone(),
+                    })
                 }
+                Refusal::ExpiryTooLong { longest, .. } => problem(WalletProblem::ExpiryTooLong {
+                    longest_expiry: *longest,
+                }),
                 Refusal::FeeOverLimit { fee, limit, sizes } => {
-                    problem(WalletProblem::LiquidityFeeOverLimit)
-                        .with(Field::FeeMsat(*fee))
-                        .with(Field::LimitMsat(*limit))
-                        .with(Field::PaymentSizes(sizes.clone()))
+                    problem(WalletProblem::LiquidityFeeOverLimit {
+                        fee: *fee,
+                        limit: *limit,
+                        payment_sizes: sizes.clone(),
+                    })
                 }
                 Refusal::NoQuotes => problem(WalletProblem::NoQuotes),
             },
@@ -473,7 +542,9 @@ impl From<PayError> for Problem {
             PayError::AmountZero { .. } => problem(WalletProblem::ZeroAmount),
             PayError::Duplicate { payment_hash, .. }
             | PayError::DuplicateRaced { payment_hash, .. } => {
-                problem(WalletProblem::PaymentExists).at(super::payments::path_of(*payment_hash))
+                problem(WalletProblem::PaymentExists {
+                    payment_hash: *payment_hash,
+                })
             }
             PayError::Expired { .. } => problem(WalletProblem::InvoiceExpired),
             PayError::FailureCorrupt { .. }
@@ -640,6 +711,22 @@ mod tests {
         assert_eq!(failed.kind, "/problems/liquidity-request-failed");
     }
 
+    /// The `Location` header of `problem`'s answer, once it is a 409.
+    fn location(problem: Problem) -> Option<String> {
+        let response = problem.into_response();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        response
+            .headers()
+            .get(LOCATION)
+            .map(|value| value.to_str().unwrap().to_string())
+    }
+
+    #[test]
+    fn a_problem_with_no_resource_of_its_own_has_no_location() {
+        let response = Problem::from(ReceiveError::AmountZero).into_response();
+        assert!(response.headers().get(LOCATION).is_none());
+    }
+
     #[test]
     fn a_send_already_made_is_a_conflict_pointing_at_it() {
         let hash = tender_node::PaymentHash([7; 32]);
@@ -648,15 +735,13 @@ mod tests {
             payment_hash: hash,
             state: tender_node::SendState::Pending,
         });
-        assert_eq!(found.location.as_deref(), Some(path.as_str()));
-        assert_eq!(found.details().status, 409);
+        assert_eq!(location(found), Some(path.clone()));
         let raced = Problem::from(PayError::DuplicateRaced {
             payment_hash: hash,
             max_fee: tender_core::fee_limit::MaxRoutingFee(Msat(1)),
             source: NodeError::DuplicatePayment,
         });
-        assert_eq!(raced.location.as_deref(), Some(path.as_str()));
-        assert_eq!(raced.details().status, 409);
+        assert_eq!(location(raced), Some(path));
     }
 
     #[test]

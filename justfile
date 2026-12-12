@@ -82,7 +82,7 @@ check-headers:
         blob=$(git cat-file blob ":$file")
         header=$(sed -n '/^\/\/!/!q; s/^\/\/!//; p' <<< "$blob" | tr '\n' ' ')
         if [ -z "$header" ]; then fail "$file" "opens with no //! comment"; continue; fi
-        specs=$(grep -oiE '\bspecs? +[0-9]{2}( *(,|and|or) *[0-9]{2})*\b' <<< "$header" | grep -oE '[0-9]{2}' | sort -u || true)
+        specs=$(grep -oiE '\bspecs? +[0-9]{2}( *,( *(and|or))? *[0-9]{2}| +(and|or) +[0-9]{2})*\b' <<< "$header" | grep -oE '[0-9]{2}' | sort -u || true)
         if [ -z "$specs" ]; then fail "$file" "its //! comment names no spec"; continue; fi
         for spec in $specs; do
             [ -n "$(git ls-files "specs/$spec-*.md")" ] || fail "$file" "names spec $spec, which specs/ lacks"

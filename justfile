@@ -66,7 +66,7 @@ check-docs:
     fi
     exit "$failed"
 
-# Fail when a module does not open with a //! comment naming a spec that specs/ holds
+# Fail when a module, as staged, does not open with a //! comment naming a spec that specs/ holds
 check-headers:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -78,9 +78,9 @@ check-headers:
     files=$(grep -vE '^crates/workspace-hack/' <<< "$listed" || true)
     [ -n "$files" ] || { echo "check-headers: no module to check" >&2; exit 1; }
     while IFS= read -r file; do
-        # Deleted but not yet staged, so the commit drops it.
-        [ -e "$file" ] || continue
-        header=$(sed -n '/^\/\/!/!q; s/^\/\/!//; p' "$file" | tr '\n' ' ')
+        # Captured first: sed quits early, and pipefail would fail on git's SIGPIPE.
+        blob=$(git cat-file blob ":$file")
+        header=$(sed -n '/^\/\/!/!q; s/^\/\/!//; p' <<< "$blob" | tr '\n' ' ')
         if [ -z "$header" ]; then fail "$file" "opens with no //! comment"; continue; fi
         specs=$(grep -oiE '\bspecs? +[0-9]{2}( *(,|and|or) *[0-9]{2})*\b' <<< "$header" | grep -oE '[0-9]{2}' | sort -u || true)
         if [ -z "$specs" ]; then fail "$file" "its //! comment names no spec"; continue; fi
@@ -90,7 +90,7 @@ check-headers:
     done <<< "$files"
     exit "$failed"
 
-# Fail when a tracked file holds a home path or a private key, or a recipe or the regtest harness selects mainnet
+# Fail when a tracked file, as staged, holds a home path or a private key, or a recipe or the regtest harness selects mainnet
 check-hygiene:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -99,7 +99,7 @@ check-hygiene:
     grepped() {
         local label=$1 status=0
         shift
-        git grep -nI "$@" >&2 || status=$?
+        git grep -nI --cached "$@" >&2 || status=$?
         case $status in
             0) echo "check-hygiene: $label, above" >&2; failed=1 ;;
             1) ;;

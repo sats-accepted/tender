@@ -247,7 +247,10 @@ let
           member = pnameOf dir;
           devDependencies = true;
         };
-        src = srcFor [ ] (closure [ dir ] ++ closure (devDeps dir));
+        # The cases proptest saved from failures, which commonCargoSources leaves out.
+        src = srcFor [ (lib.fileset.maybeMissing (root + "/${dir}/proptest-regressions")) ] (
+          closure [ dir ] ++ closure (devDeps dir)
+        );
         cargoArtifacts = chain dev.args dev.deps dev.artifacts (allDeps dir);
         cargoExtraArgs = "--locked -p ${pnameOf dir}";
       }

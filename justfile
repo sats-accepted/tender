@@ -175,6 +175,19 @@ test:
 test-one name:
     cargo test --workspace {{quote(name)}}
 
+# Run tests on a random proptest seed, or the one given, with more cases (e.g. just test-explore 100000)
+test-explore cases="10000" seed="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cases={{quote(cases)}} seed={{quote(seed)}}
+    seed=${seed:-$(od -An -N8 -tu8 /dev/urandom | tr -d ' ')}
+    # proptest keeps its default for a value past u32 or u64, and libtest hides the warning (config.rs parse_or_warn).
+    within() { [[ $1 =~ ^(0|[1-9][0-9]*)$ ]] && { ((${#1} < ${#2})) || [[ ${#1} -eq ${#2} && ! $1 > $2 ]]; }; }
+    within "$cases" 4294967295 && ((cases > 0)) || { echo "test-explore: cases is 1 to 4294967295" >&2; exit 1; }
+    within "$seed" 18446744073709551615 || { echo "test-explore: seed is 0 to 18446744073709551615" >&2; exit 1; }
+    echo "test-explore: replay with just test-explore $cases $seed"
+    PROPTEST_RNG_SEED=$seed PROPTEST_CASES=$cases cargo test --workspace
+
 # Auto-fix lint issues
 fix:
     cargo clippy --workspace --all-targets --fix --allow-dirty --allow-staged

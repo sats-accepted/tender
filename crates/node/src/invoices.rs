@@ -10,7 +10,7 @@ use ldk_node::lightning_invoice::{
 use ldk_node::lightning_types::payment::PaymentHash;
 use ldk_node::{Node, NodeError};
 use tender_core::error::ErrorKind;
-use tender_core::invoice::{InvoiceState, deadline, state};
+use tender_core::invoice::{InvoiceState as CoreState, Paid, deadline, state};
 use tokio::task::JoinError;
 
 use crate::Wallet;
@@ -85,24 +85,38 @@ impl InvoiceError {
     }
 }
 
+/// What an invoice is when read.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InvoiceState {
+    Expired,
+    Open {
+        /// Why its latest payment was failed back.
+        failure: Option<FailedBack>,
+    },
+    Paid(Paid),
+}
+
+impl InvoiceState {
+    /// The invoice in `state`, with the `recorded` failure only if it is open.
+    fn new(state: CoreState, recorded: Option<FailedBack>) -> Self {
+        match state {
+            CoreState::Expired => Self::Expired,
+            CoreState::Open => Self::Open { failure: recorded },
+            CoreState::Paid(paid) => Self::Paid(paid),
+        }
+    }
+}
+
 /// An invoice the wallet made, and its state when it was read.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Invoice {
     bolt11: Bolt11Invoice,
     state: InvoiceState,
-    /// Why its latest payment was failed back, kept only while it is open.
-    failure: Option<FailedBack>,
 }
 
 impl Invoice {
-    /// The invoice `bolt11` in `state`, with the `recorded` failure only if it is still open.
-    pub fn new(bolt11: Bolt11Invoice, state: InvoiceState, recorded: Option<FailedBack>) -> Self {
-        let failure = recorded.filter(|_| state == InvoiceState::Open);
-        Self {
-            bolt11,
-            state,
-            failure,
-        }
+    pub fn new(bolt11: Bolt11Invoice, state: InvoiceState) -> Self {
+        Self { bolt11, state }
     }
 
     pub fn bolt11(&self) -> &Bolt11Invoice {
@@ -111,11 +125,6 @@ impl Invoice {
 
     pub fn state(&self) -> InvoiceState {
         self.state
-    }
-
-    /// Why its latest payment was failed back, while it is open.
-    pub fn failure(&self) -> Option<FailedBack> {
-        self.failure
     }
 
     /// The description as its maker gave it, which the description's `Display` would alter.
@@ -170,7 +179,7 @@ fn recorded(
 }
 
 /// The state now of the recorded invoice `bolt11`; blocking.
-fn state_of(node: &Node, bolt11: &Bolt11Invoice) -> Result<InvoiceState, InvoiceError> {
+fn state_of(node: &Node, bolt11: &Bolt11Invoice) -> Result<CoreState, InvoiceError> {
     let payment_hash = bolt11.payment_hash();
     let payments = payments(node).map_err(|source| match source {
         NodeError::NotRunning => InvoiceError::NotRunning {
@@ -205,8 +214,8 @@ fn read(
     let Some((bolt11, failure)) = recorded(store, payment_hash)? else {
         return Ok(None);
     };
-    let state = state_of(node, &bolt11)?;
-    Ok(Some(Invoice::new(bolt11, state, failure)))
+    let state = InvoiceState::new(state_of(node, &bolt11)?, failure);
+    Ok(Some(Invoice::new(bolt11, state)))
 }
 
 /// What happened to a payment for an invoice, as the wallet's records take it.
@@ -322,7 +331,7 @@ pub(crate) fn expired(
     match read(node, store, payment_hash) {
         Ok(Some(invoice)) => Ok(match invoice.state() {
             InvoiceState::Expired => Expiry::Expired,
-            InvoiceState::Open => invoice
+            InvoiceState::Open { .. } => invoice
                 .bolt11()
                 .expires_at()
                 .and_then(deadline)
@@ -398,7 +407,7 @@ mod tests {
 
     #[test]
     fn an_invoice_keeps_its_description_as_it_was_given() {
-        let invoice = Invoice::new(invoice(), InvoiceState::Open, None);
+        let invoice = Invoice::new(invoice(), InvoiceState::Open { failure: None });
         assert_eq!(invoice.description(), "rent\nMay");
     }
 
@@ -509,10 +518,24 @@ mod tests {
 
     #[test]
     fn a_failure_shows_only_while_its_invoice_is_open() {
-        let open = Invoice::new(invoice(), InvoiceState::Open, Some(OVERCHARGED));
-        assert_eq!(open.failure(), Some(OVERCHARGED));
-        let expired = Invoice::new(invoice(), InvoiceState::Expired, Some(OVERCHARGED));
-        assert_eq!(expired.failure(), None);
+        let paid = Paid {
+            received: tender_core::amount::Msat(1_000),
+            withheld: tender_core::amount::Msat(0),
+        };
+        assert_eq!(
+            InvoiceState::new(CoreState::Open, Some(OVERCHARGED)),
+            InvoiceState::Open {
+                failure: Some(OVERCHARGED)
+            }
+        );
+        assert_eq!(
+            InvoiceState::new(CoreState::Expired, Some(OVERCHARGED)),
+            InvoiceState::Expired
+        );
+        assert_eq!(
+            InvoiceState::new(CoreState::Paid(paid), Some(OVERCHARGED)),
+            InvoiceState::Paid(paid)
+        );
     }
 
     #[test]

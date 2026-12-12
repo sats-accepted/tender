@@ -5,8 +5,9 @@ use std::convert::Infallible;
 
 use tender_core::amount::Msat;
 use tender_core::error::ErrorKind;
-use tender_core::invoice::{InvoiceState, Paid};
+use tender_core::invoice::Paid;
 
+use crate::invoices::InvoiceState;
 use crate::pay::{PayError, Reason, SendState};
 use crate::wait::{EventsEnded, FailedBack, Next, Subscription, WalletEvent};
 use crate::{InvoiceError, PaymentHash, Wallet};
@@ -69,7 +70,7 @@ pub enum InvoiceEnd {
 fn invoice_end(state: InvoiceState) -> Option<InvoiceEnd> {
     match state {
         InvoiceState::Expired => Some(InvoiceEnd::Expired),
-        InvoiceState::Open => None,
+        InvoiceState::Open { .. } => None,
         InvoiceState::Paid(paid) => Some(InvoiceEnd::Paid(paid)),
     }
 }
@@ -266,7 +267,7 @@ mod tests {
             received: Msat(1_000),
             withheld: Msat(0),
         };
-        assert_eq!(invoice_end(InvoiceState::Open), None);
+        assert_eq!(invoice_end(InvoiceState::Open { failure: None }), None);
         assert_eq!(
             invoice_end(InvoiceState::Expired),
             Some(InvoiceEnd::Expired)

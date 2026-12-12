@@ -12,8 +12,8 @@ use tender_api::{
     ProblemDetails,
 };
 use tender_core::amount::Msat;
-use tender_core::invoice::{DEFAULT_EXPIRY_SECS, InvoiceState};
-use tender_node::{Invoice, PaymentHash};
+use tender_core::invoice::DEFAULT_EXPIRY_SECS;
+use tender_node::{Invoice, InvoiceState, PaymentHash};
 
 use super::Served;
 use super::body::Body;
@@ -22,11 +22,11 @@ use super::problem::{HttpProblem, Problem};
 
 fn invoice_wire(invoice: &Invoice) -> InvoiceResource {
     let description = invoice.description();
-    let (bolt11, state, failure) = (invoice.bolt11(), invoice.state(), invoice.failure());
-    let (state, paid) = match state {
-        InvoiceState::Expired => (WireInvoiceState::Expired, None),
-        InvoiceState::Open => (WireInvoiceState::Open, None),
-        InvoiceState::Paid(paid) => (WireInvoiceState::Paid, Some(paid)),
+    let bolt11 = invoice.bolt11();
+    let (state, paid, failure) = match invoice.state() {
+        InvoiceState::Expired => (WireInvoiceState::Expired, None, None),
+        InvoiceState::Open { failure } => (WireInvoiceState::Open, None, failure),
+        InvoiceState::Paid(paid) => (WireInvoiceState::Paid, Some(paid), None),
     };
     InvoiceResource {
         payment_hash: bolt11.payment_hash().to_string(),
@@ -79,7 +79,7 @@ pub(super) async fn create(
         )
         .await?;
     let location = path_of(bolt11.payment_hash());
-    let invoice = Invoice::new(bolt11, InvoiceState::Open, None);
+    let invoice = Invoice::new(bolt11, InvoiceState::Open { failure: None });
     Ok((
         StatusCode::CREATED,
         [(LOCATION, location)],
@@ -156,10 +156,9 @@ mod tests {
 
     #[test]
     fn an_invoice_names_what_arrived_only_once_it_is_paid() {
-        let read = |state| {
-            serde_json::to_value(invoice_wire(&Invoice::new(bolt11(), state, None))).unwrap()
-        };
-        let open = read(InvoiceState::Open);
+        let read =
+            |state| serde_json::to_value(invoice_wire(&Invoice::new(bolt11(), state))).unwrap();
+        let open = read(InvoiceState::Open { failure: None });
         assert_eq!(open["state"], "open");
         assert!(open.get("received_msat").is_none() && open.get("withheld_msat").is_none());
         let expired = read(InvoiceState::Expired);
@@ -187,8 +186,9 @@ mod tests {
         };
         let open = serde_json::to_value(invoice_wire(&Invoice::new(
             bolt11(),
-            InvoiceState::Open,
-            Some(overcharged),
+            InvoiceState::Open {
+                failure: Some(overcharged),
+            },
         )))
         .unwrap();
         assert_eq!(
@@ -199,14 +199,9 @@ mod tests {
                 "quoted_msat": "1000000"
             })
         );
-        let read = |state| {
-            serde_json::to_value(invoice_wire(&Invoice::new(
-                bolt11(),
-                state,
-                Some(overcharged),
-            )))
-            .unwrap()
-        };
-        assert!(read(InvoiceState::Expired).get("failure").is_none());
+        let expired =
+            serde_json::to_value(invoice_wire(&Invoice::new(bolt11(), InvoiceState::Expired)))
+                .unwrap();
+        assert!(expired.get("failure").is_none());
     }
 }

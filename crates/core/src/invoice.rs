@@ -102,13 +102,18 @@ impl<K: Copy + Ord> Deadlines<K> {
     pub fn wait(&self, now: Duration) -> Option<Duration> {
         self.by_time.first().map(|&(deadline, _)| {
             // Due once past it, so wake just after.
-            (deadline.saturating_sub(now) + Duration::from_millis(1)).min(WAKE_CAP)
+            deadline
+                .saturating_sub(now)
+                .saturating_add(Duration::from_millis(1))
+                .min(WAKE_CAP)
         })
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
 
     #[test]
@@ -154,6 +159,13 @@ mod tests {
         assert_eq!(deadlines.wait(secs(40)), Some(WAKE_CAP));
     }
 
+    #[test]
+    fn the_wallet_sleeps_the_cap_toward_the_latest_deadline_there_is() {
+        let mut deadlines = Deadlines::default();
+        deadlines.add('a', Duration::MAX);
+        assert_eq!(deadlines.wait(Duration::ZERO), Some(WAKE_CAP));
+    }
+
     const PAID: Paid = Paid {
         received: Msat(49_000_000),
         withheld: Msat(1_000_000),
@@ -192,5 +204,124 @@ mod tests {
     #[test]
     fn an_invoice_whose_expiry_overflows_never_expires() {
         assert_eq!(state(None, secs(u64::MAX), None), InvoiceState::Open);
+    }
+
+    const NANO: Duration = Duration::from_nanos(1);
+
+    /// Half the time a few nanoseconds or seconds apart; else either end of a `Duration`, or any.
+    fn time() -> impl Strategy<Value = Duration> {
+        prop_oneof![
+            4 => (0..400_u64, 0..2_u32).prop_map(|(secs, nanos)| Duration::new(secs, nanos)),
+            1 => Just(Duration::ZERO),
+            1 => Just(Duration::MAX),
+            2 => any::<Duration>(),
+        ]
+    }
+
+    fn any_paid() -> impl Strategy<Value = Paid> {
+        any::<(u64, u64)>().prop_map(|(received, withheld)| Paid {
+            received: Msat(received),
+            withheld: Msat(withheld),
+        })
+    }
+
+    /// An expiry and a clock reading, often at, just before or just after its deadline.
+    fn expiry_and_now() -> impl Strategy<Value = (Option<Duration>, Duration)> {
+        let near = proptest::option::of(-1_i8..=1);
+        (proptest::option::of(time()), time(), near).prop_map(|(expires_at, now, near)| {
+            let at = expires_at.and_then(|expires_at| expires_at.checked_add(LATE_CLAIM));
+            let nudged = at.zip(near).and_then(|(at, by)| match by {
+                ..0 => at.checked_sub(NANO),
+                0 => Some(at),
+                1.. => at.checked_add(NANO),
+            });
+            (expires_at, nudged.unwrap_or(now))
+        })
+    }
+
+    /// An expiry's deadline in nanoseconds, if a `Duration` holds it.
+    fn deadline_nanos(expires_at: Duration) -> Option<u128> {
+        let at = expires_at.as_nanos() + LATE_CLAIM.as_nanos();
+        (at <= Duration::MAX.as_nanos()).then_some(at)
+    }
+
+    /// How long the wallet sleeps at `now` toward `deadline`, in nanoseconds.
+    fn sleep_nanos(deadline: Duration, now: Duration) -> u128 {
+        let wake = deadline.as_nanos().saturating_sub(now.as_nanos()) + 1_000_000;
+        wake.min(WAKE_CAP.as_nanos())
+    }
+
+    proptest! {
+        #[test]
+        fn an_invoice_ends_paid_once_claimed_else_expired_once_past_its_deadline(
+            (expires_at, now) in expiry_and_now(),
+            paid in proptest::option::of(any_paid()),
+        ) {
+            let past = expires_at
+                .and_then(deadline_nanos)
+                .is_some_and(|at| now.as_nanos() > at);
+            let expected = match (paid, past) {
+                (None, false) => InvoiceState::Open,
+                (None, true) => InvoiceState::Expired,
+                (Some(paid), _) => InvoiceState::Paid(paid),
+            };
+            prop_assert_eq!(state(expires_at, now, paid), expected);
+        }
+
+        #[test]
+        fn an_invoice_that_ended_stays_ended_as_the_clock_runs(
+            (expires_at, now) in expiry_and_now(),
+            later in time(),
+            paid in proptest::option::of(any_paid()),
+        ) {
+            let later = now.saturating_add(later);
+            let then = state(expires_at, now, paid);
+            prop_assume!(then != InvoiceState::Open);
+            prop_assert_eq!(state(expires_at, later, paid), then);
+        }
+
+        #[test]
+        fn a_deadline_is_four_hours_past_the_expiry_or_none_past_a_duration(
+            expires_at in time(),
+        ) {
+            let expected = deadline_nanos(expires_at);
+            prop_assert_eq!(deadline(expires_at).map(|at| at.as_nanos()), expected);
+        }
+
+        #[test]
+        fn deadlines_hand_back_each_key_once_past_its_latest_and_sleep_to_the_next(
+            changes in proptest::collection::vec(
+                (0..6_u8, proptest::option::of(time())),
+                0..12,
+            ),
+            now in time(),
+        ) {
+            let mut deadlines = Deadlines::default();
+            let mut latest = BTreeMap::new();
+            for (key, change) in changes {
+                if let Some(at) = change {
+                    deadlines.add(key, at);
+                    latest.insert(key, at);
+                } else {
+                    deadlines.remove(key);
+                    latest.remove(&key);
+                }
+            }
+            let sleep = |latest: &BTreeMap<u8, Duration>| {
+                latest.values().map(|&at| sleep_nanos(at, now)).min()
+            };
+            prop_assert_eq!(deadlines.wait(now).map(|wait| wait.as_nanos()), sleep(&latest));
+            let mut due: Vec<_> = latest
+                .iter()
+                .filter(|&(_, &at)| now > at)
+                .map(|(&key, &at)| (at, key))
+                .collect();
+            due.sort_unstable();
+            let due: Vec<_> = due.into_iter().map(|(_, key)| key).collect();
+            latest.retain(|key, _| !due.contains(key));
+            prop_assert_eq!(deadlines.due(now), due);
+            prop_assert_eq!(deadlines.due(now), Vec::<u8>::new());
+            prop_assert_eq!(deadlines.wait(now).map(|wait| wait.as_nanos()), sleep(&latest));
+        }
     }
 }

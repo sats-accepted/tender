@@ -5,6 +5,7 @@ mod client;
 mod domain;
 
 use std::borrow::Cow;
+use std::convert::Infallible;
 use std::error::Error;
 use std::fmt::Display;
 use std::io::{self, Write};
@@ -176,11 +177,9 @@ where
 
 /// What a validated stream event means to a follower of a resource.
 #[derive(Debug, Eq, PartialEq)]
-enum Seen {
+enum Seen<A> {
     /// About it, and ends nothing.
-    Aside(Failure),
-    /// The stream ended or broke unlagged, as it does when the daemon stops.
-    Ended,
+    Aside(A),
     /// About it, and may have ended it.
     Ending,
     /// The stream fell behind, so events about it may be gone.
@@ -188,7 +187,7 @@ enum Seen {
     Other,
 }
 
-fn seen_invoice(event: StreamEvent, path: &str) -> Seen {
+fn seen_invoice(event: StreamEvent, path: &str) -> Seen<Failure> {
     match event {
         StreamEvent::InvoiceExpired { path: event_path }
         | StreamEvent::InvoicePaid { path: event_path }
@@ -210,7 +209,7 @@ fn seen_invoice(event: StreamEvent, path: &str) -> Seen {
     }
 }
 
-fn seen_payment(event: StreamEvent, path: &str) -> Seen {
+fn seen_payment(event: StreamEvent, path: &str) -> Seen<Infallible> {
     match event {
         StreamEvent::Lagged => Seen::Lagged,
         StreamEvent::PaymentFailed {
@@ -230,46 +229,80 @@ fn seen_payment(event: StreamEvent, path: &str) -> Seen {
     }
 }
 
+/// What a follower got from the event stream.
+#[derive(Debug, Eq, PartialEq)]
+enum Received<A> {
+    /// The stream ended or broke unlagged, as it does when the daemon stops.
+    Ended,
+    Seen(Seen<A>),
+}
+
+/// What `next` from the stream is to a follower reading with `classify`; a daemon away is `Ended`.
+fn received<A>(
+    next: Result<Option<StreamEvent>, ClientError>,
+    classify: impl Fn(StreamEvent) -> Seen<A>,
+) -> Result<Received<A>, ClientError> {
+    match next {
+        Err(error) if error.unavailable() => Ok(Received::Ended),
+        Err(error) => Err(error),
+        Ok(None) => Ok(Received::Ended),
+        Ok(Some(event)) => Ok(Received::Seen(classify(event))),
+    }
+}
+
+/// What a follower does next.
+#[derive(Debug, Eq, PartialEq)]
+enum Step<A> {
+    /// Pass it to the caller, then read the stream on.
+    Aside(A),
+    /// Read the resource again.
+    Read,
+    /// Subscribe again, once `after` has passed if it is given, then read the resource.
+    Resubscribe { after: Option<Duration> },
+    /// Read the stream on.
+    Wait,
+}
+
+fn step<A>(received: Received<A>) -> Step<A> {
+    match received {
+        // A stopping daemon ends each new stream at once; pausing keeps that from spinning.
+        Received::Ended => Step::Resubscribe { after: Some(RETRY) },
+        Received::Seen(Seen::Aside(found)) => Step::Aside(found),
+        // A send failed and tried again reads as pending, and its next event wakes the follower.
+        Received::Seen(Seen::Ending) => Step::Read,
+        Received::Seen(Seen::Lagged) => Step::Resubscribe { after: None },
+        Received::Seen(Seen::Other) => Step::Wait,
+    }
+}
+
 /// Follows a resource on `events` until a read via `read`, judged by `ended`, finishes it,
 /// returning that outcome.
-async fn follow<T, End, F>(
+async fn follow<A, T, End, F>(
     client: &Client,
     mut events: Events,
-    classify: impl Fn(StreamEvent) -> Seen,
+    classify: impl Fn(StreamEvent) -> Seen<A>,
     mut read: impl FnMut() -> F,
     ended: impl Fn(T) -> Option<End>,
-    aside: impl Fn(&Failure),
+    mut aside: impl FnMut(A),
 ) -> Result<End, Box<dyn Error>>
 where
     F: Future<Output = Result<T, ClientError>>,
 {
     loop {
-        let seen = match events.next().await {
-            Err(error) if error.unavailable() => Seen::Ended,
-            Err(error) => return Err(error.into()),
-            Ok(None) => Seen::Ended,
-            Ok(Some(event)) => classify(event),
-        };
-        let should_read = match seen {
-            Seen::Aside(failure) => {
-                aside(&failure);
-                false
+        match step(received(events.next().await, &classify)?) {
+            Step::Aside(found) => {
+                aside(found);
+                continue;
             }
-            Seen::Ended | Seen::Lagged => {
-                // A stopping daemon ends each new stream at once; pausing keeps that from spinning.
-                if matches!(seen, Seen::Ended) {
-                    tokio::time::sleep(RETRY).await;
+            Step::Read => {}
+            Step::Resubscribe { after } => {
+                if let Some(pause) = after {
+                    tokio::time::sleep(pause).await;
                 }
                 // Subscribed before the read, so a change between the two is not missed.
                 events = waiting_out(|| client.events()).await?;
-                true
             }
-            // A send failed and tried again reads as pending, and its next event wakes this.
-            Seen::Ending => true,
-            Seen::Other => false,
-        };
-        if !should_read {
-            continue;
+            Step::Wait => continue,
         }
         let resource = waiting_out(&mut read).await?;
         if let Some(done) = ended(resource) {
@@ -381,7 +414,7 @@ async fn pay(
                     fee,
                 })),
             },
-            |_| {},
+            |never| match never {},
         ),
     )
     .await?;
@@ -693,5 +726,65 @@ mod tests {
     fn a_lag_is_lagged() {
         let event = parse_event("lagged", r#"{"missed":3}"#).unwrap();
         assert_eq!(seen_payment(event, "/payments/07"), Seen::Lagged);
+    }
+
+    fn connect(kind: io::ErrorKind) -> ClientError {
+        ClientError::Connect {
+            socket: "/run/tenderd.sock".to_string(),
+            source: kind.into(),
+        }
+    }
+
+    fn payment(next: Result<Option<StreamEvent>, ClientError>) -> Received<Infallible> {
+        received(next, |event| seen_payment(event, "/payments/07")).unwrap()
+    }
+
+    #[test]
+    fn a_stream_that_ends_or_a_daemon_away_is_ended() {
+        assert_eq!(payment(Ok(None)), Received::Ended);
+        assert_eq!(
+            payment(Err(connect(io::ErrorKind::ConnectionRefused))),
+            Received::Ended
+        );
+    }
+
+    #[test]
+    fn a_stream_error_with_the_daemon_there_is_returned_as_it_is() {
+        let refused = received(Err(connect(io::ErrorKind::PermissionDenied)), |event| {
+            seen_payment(event, "/payments/07")
+        });
+        let Err(ClientError::Connect { source, .. }) = refused else {
+            panic!("not the connect error: {refused:?}");
+        };
+        assert_eq!(source.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn an_event_is_seen_as_the_follower_reads_it() {
+        let event = parse_event("payment_succeeded", r#"{"path":"/payments/07"}"#).unwrap();
+        assert_eq!(payment(Ok(Some(event))), Received::Seen(Seen::Ending));
+    }
+
+    #[test]
+    fn an_ended_stream_resubscribes_after_a_pause_and_a_lag_at_once() {
+        assert_eq!(
+            step::<Infallible>(Received::Ended),
+            Step::Resubscribe { after: Some(RETRY) }
+        );
+        assert_eq!(
+            step::<Infallible>(Received::Seen(Seen::Lagged)),
+            Step::Resubscribe { after: None }
+        );
+    }
+
+    #[test]
+    fn an_event_that_may_end_it_reads_it_at_once_and_another_waits() {
+        assert_eq!(step::<Infallible>(Received::Seen(Seen::Ending)), Step::Read);
+        assert_eq!(step::<Infallible>(Received::Seen(Seen::Other)), Step::Wait);
+    }
+
+    #[test]
+    fn an_aside_is_passed_on() {
+        assert_eq!(step(Received::Seen(Seen::Aside(7))), Step::Aside(7));
     }
 }

@@ -43,6 +43,8 @@ impl Visitor<'_> for Digits {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
 
     #[test]
@@ -61,5 +63,27 @@ mod tests {
         assert!(read("1000").is_err());
         let refused = read("\"18446744073709551616\"").unwrap_err().to_string();
         assert!(refused.contains("more than a u64 holds"), "{refused}");
+    }
+
+    proptest! {
+        #[test]
+        fn every_amount_round_trips_through_its_decimal_string(msat: u64) {
+            let json = serde_json::to_string(&MsatString(Msat(msat))).unwrap();
+            prop_assert_eq!(&json, &format!("\"{msat}\""));
+            let read = serde_json::from_str::<MsatString>(&json).unwrap();
+            prop_assert_eq!(read.0, Msat(msat));
+        }
+
+        #[test]
+        fn a_string_reads_as_an_amount_exactly_when_it_parses_as_one(text in "[0-9]{0,22}|.{0,8}") {
+            let json = serde_json::to_string(&text).unwrap();
+            let read = serde_json::from_str::<MsatString>(&json).map(|amount| amount.0);
+            prop_assert_eq!(read.ok(), text.parse::<Msat>().ok());
+        }
+
+        #[test]
+        fn a_json_number_is_never_an_amount(msat: u64) {
+            prop_assert!(serde_json::from_str::<MsatString>(&msat.to_string()).is_err());
+        }
     }
 }

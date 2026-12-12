@@ -81,6 +81,8 @@ impl fmt::Display for Ppm {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
 
     #[test]
@@ -108,5 +110,77 @@ mod tests {
             text.parse::<Msat>(),
             Err(NotMsat::TooLarge(text.to_string()))
         );
+    }
+
+    /// Weighted toward rates up to 110%, whose share of any real amount fits a `u64`.
+    fn any_rate() -> impl Strategy<Value = u32> {
+        prop_oneof![3 => 0..=1_100_000_u32, 1 => any::<u32>()]
+    }
+
+    /// Weighted toward amounts up to every bitcoin there will be.
+    fn any_msat() -> impl Strategy<Value = u64> {
+        prop_oneof![3 => 0..=2_100_000_000_000_000_000_u64, 1 => any::<u64>()]
+    }
+
+    proptest! {
+        #[test]
+        fn every_count_of_millisatoshis_parses_back_from_its_digits(msat: u64) {
+            prop_assert_eq!(msat.to_string().parse(), Ok(Msat(msat)));
+        }
+
+        #[test]
+        fn digits_parse_to_their_value_or_are_too_large(digits in "[0-9]{1,38}") {
+            let expected = u64::try_from(digits.parse::<u128>().unwrap())
+                .map(Msat)
+                .map_err(|_| NotMsat::TooLarge(digits.clone()));
+            prop_assert_eq!(digits.parse::<Msat>(), expected);
+        }
+
+        #[test]
+        fn text_with_anything_but_a_digit_is_refused(text in "[0-9]{0,4}[^0-9].{0,4}") {
+            prop_assert_eq!(text.parse::<Msat>(), Err(NotMsat::NotDigits(text.clone())));
+        }
+
+        #[test]
+        fn a_satoshi_is_a_thousand_millisatoshis_up_to_saturation(
+            sat in prop_oneof![0..=u64::MAX / 1_000, any::<u64>()],
+        ) {
+            let exact = u128::from(sat) * 1_000;
+            let msat = Msat::from(Sat(sat));
+            prop_assert_eq!(u128::from(msat.0), exact.min(u128::from(u64::MAX)));
+        }
+
+        #[test]
+        fn a_share_is_the_least_amount_covering_its_part_per_million(
+            rate in any_rate(),
+            amount in any_msat(),
+        ) {
+            let share = Ppm(rate).of(Msat(amount)).0;
+            let part = u128::from(amount) * u128::from(rate);
+            if share < u64::MAX {
+                prop_assert!(u128::from(share) * 1_000_000 >= part);
+            }
+            prop_assert!(share == 0 || u128::from(share - 1) * 1_000_000 < part);
+        }
+
+        #[test]
+        fn a_share_grows_with_its_rate_and_its_amount(
+            rates in (any_rate(), any_rate()),
+            amounts in (any_msat(), any_msat()),
+        ) {
+            let (rate, higher) = (Ppm(rates.0.min(rates.1)), Ppm(rates.0.max(rates.1)));
+            let (amount, larger) = (Msat(amounts.0.min(amounts.1)), Msat(amounts.0.max(amounts.1)));
+            prop_assert!(rate.of(amount) <= higher.of(amount));
+            prop_assert!(rate.of(amount) <= rate.of(larger));
+        }
+
+        #[test]
+        fn a_share_of_at_most_a_million_ppm_is_at_most_the_amount(
+            rate in 0..=1_000_000_u32,
+            amount in any_msat(),
+        ) {
+            prop_assert!(Ppm(rate).of(Msat(amount)) <= Msat(amount));
+            prop_assert_eq!(Ppm(1_000_000).of(Msat(amount)), Msat(amount));
+        }
     }
 }

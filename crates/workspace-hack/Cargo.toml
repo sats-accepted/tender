@@ -15,6 +15,7 @@ hashbrown = { version = "0.17", default-features = false, features = ["default-h
 hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["http1", "server", "service", "tokio"] }
 memchr = { version = "2" }
+num-traits = { version = "0.2", default-features = false, features = ["std"] }
 rustix = { version = "1", default-features = false, features = ["fs", "process", "std", "termios"] }
 serde = { version = "1", features = ["alloc", "derive", "rc"] }
 serde_core = { version = "1", features = ["alloc", "rc"] }
@@ -26,5 +27,29 @@ tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-threa
 proc-macro2 = { version = "1" }
 quote = { version = "1" }
 syn = { version = "3", features = ["extra-traits", "full", "visit-mut"] }
+
+[target.aarch64-apple-darwin.dependencies]
+libc = { version = "0.2" }
+
+[target.aarch64-apple-darwin.build-dependencies]
+libc = { version = "0.2" }
+
+[target.aarch64-unknown-linux-gnu.dependencies]
+libc = { version = "0.2" }
+
+[target.aarch64-unknown-linux-gnu.build-dependencies]
+libc = { version = "0.2" }
+
+[target.x86_64-apple-darwin.dependencies]
+libc = { version = "0.2" }
+
+[target.x86_64-apple-darwin.build-dependencies]
+libc = { version = "0.2" }
+
+[target.x86_64-unknown-linux-gnu.dependencies]
+libc = { version = "0.2" }
+
+[target.x86_64-unknown-linux-gnu.build-dependencies]
+libc = { version = "0.2" }
 
 ### END HAKARI SECTION

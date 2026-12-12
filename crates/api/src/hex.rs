@@ -20,6 +20,10 @@ pub fn bytes32(hex: &str) -> Option<[u8; 32]> {
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
+
+    use proptest::prelude::*;
+
     use super::*;
 
     #[test]
@@ -33,6 +37,29 @@ mod tests {
             "0",
         ] {
             assert_eq!(bytes32(refused), None, "{refused}");
+        }
+    }
+
+    fn lowercase(bytes: [u8; 32]) -> String {
+        bytes.iter().fold(String::new(), |mut hex, byte| {
+            write!(hex, "{byte:02x}").unwrap();
+            hex
+        })
+    }
+
+    proptest! {
+        #[test]
+        fn thirty_two_bytes_round_trip_through_lowercase_hex(bytes: [u8; 32]) {
+            prop_assert_eq!(bytes32(&lowercase(bytes)), Some(bytes));
+        }
+
+        #[test]
+        fn only_the_lowercase_hex_of_32_bytes_reads(
+            text in "[0-9a-f]{62,66}|[0-9a-fA-F]{62,66}|.{0,70}",
+        ) {
+            if let Some(bytes) = bytes32(&text) {
+                prop_assert_eq!(text, lowercase(bytes));
+            }
         }
     }
 }

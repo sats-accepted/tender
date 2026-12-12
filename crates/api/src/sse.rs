@@ -119,6 +119,10 @@ impl Parser {
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
+
+    use proptest::prelude::*;
+
     use super::*;
 
     fn event(kind: &str, data: &str) -> Event {
@@ -194,5 +198,65 @@ mod tests {
     fn a_line_that_never_ends_is_refused() {
         let mut parser = Parser::default();
         assert_eq!(parser.push(&vec![b'x'; MAX_LEN + 1]), Err(TooLong));
+    }
+
+    /// Lines of the fields and values a stream holds, each ended any of the three ways.
+    fn any_stream() -> impl Strategy<Value = Vec<u8>> {
+        let field = prop_oneof![
+            Just(""),
+            Just(":"),
+            Just("data"),
+            Just("data:"),
+            Just("data: "),
+            Just("event:"),
+            Just("event: "),
+            Just("id: "),
+        ];
+        let end = prop_oneof![Just("\n"), Just("\r"), Just("\r\n")];
+        let line = (field, "[a-zé: \u{feff}]{0,4}", end)
+            .prop_map(|(field, value, end)| format!("{field}{value}{end}"));
+        proptest::collection::vec(line, 0..12).prop_map(|lines| lines.concat().into_bytes())
+    }
+
+    proptest! {
+        #[test]
+        fn a_stream_parses_the_same_however_its_bytes_arrive(
+            stream in prop_oneof![any_stream(), proptest::collection::vec(any::<u8>(), 0..256)],
+            cuts in proptest::collection::vec(any::<proptest::sample::Index>(), 0..8),
+        ) {
+            let whole = Parser::default().push(&stream);
+            let mut bounds: Vec<usize> =
+                cuts.iter().map(|cut| cut.index(stream.len() + 1)).collect();
+            bounds.extend([0, stream.len()]);
+            bounds.sort_unstable();
+            let mut parser = Parser::default();
+            let pieces: Result<Vec<Vec<Event>>, TooLong> = bounds
+                .windows(2)
+                .map(|piece| parser.push(&stream[piece[0]..piece[1]]))
+                .collect();
+            prop_assert_eq!(pieces.map(|events| events.concat()), whole);
+        }
+
+        #[test]
+        fn written_events_parse_back_whichever_line_ending_the_stream_uses(
+            events in proptest::collection::vec(
+                ("[a-z_]{1,12}", proptest::collection::vec("[^\r\n]{0,8}", 1..4)),
+                0..4,
+            ),
+            end in prop_oneof![Just("\n"), Just("\r"), Just("\r\n")],
+        ) {
+            let stream = events.iter().fold(String::new(), |stream, (kind, lines)| {
+                let event = lines.iter().fold(format!("event: {kind}{end}"), |mut event, line| {
+                    write!(event, "data: {line}{end}").unwrap();
+                    event
+                });
+                stream + &event + end
+            });
+            let expected: Vec<_> = events
+                .iter()
+                .map(|(kind, lines)| event(kind, &lines.join("\n")))
+                .collect();
+            prop_assert_eq!(parsed(stream.as_bytes()), expected);
+        }
     }
 }

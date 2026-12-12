@@ -48,6 +48,8 @@ pub fn amount(invoice: Option<Msat>, given: Option<Msat>) -> Result<Amount, Amou
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
 
     #[test]
@@ -67,5 +69,30 @@ mod tests {
         assert_eq!(amount(None, Some(Msat(7))), Ok(Amount::Given(Msat(7))));
         assert_eq!(amount(None, None), Err(AmountError::Missing));
         assert_eq!(amount(None, Some(Msat(0))), Err(AmountError::Zero));
+    }
+
+    proptest! {
+        #[test]
+        fn a_send_pays_the_invoices_amount_or_a_nonzero_one_it_names_never_both(
+            invoice in proptest::option::of(any::<u64>()),
+            given in proptest::option::of(prop_oneof![Just(0), any::<u64>()]),
+        ) {
+            let (invoice, given) = (invoice.map(Msat), given.map(Msat));
+            match amount(invoice, given) {
+                Err(AmountError::Given { invoice: named, given: also }) => {
+                    prop_assert!(invoice == Some(named) && given == Some(also));
+                }
+                Err(AmountError::Missing) => prop_assert!(invoice.is_none() && given.is_none()),
+                Err(AmountError::Zero) => {
+                    prop_assert!(invoice.is_none() && given == Some(Msat(0)));
+                }
+                Ok(Amount::Given(paid)) => {
+                    prop_assert!(invoice.is_none() && given == Some(paid) && paid > Msat(0));
+                }
+                Ok(Amount::Invoice(paid)) => {
+                    prop_assert!(given.is_none() && invoice == Some(paid));
+                }
+            }
+        }
     }
 }

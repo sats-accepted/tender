@@ -67,6 +67,8 @@ impl fmt::Display for MaxRoutingFee {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
 
     fn limit(proportional: u32, total: Option<u64>) -> MaxLiquidityFee {
@@ -139,5 +141,75 @@ mod tests {
             MaxRoutingFee::default_for(Msat(u64::MAX)),
             MaxRoutingFee(Msat(u64::MAX / 100 + 50_000))
         );
+    }
+
+    fn any_limit() -> impl Strategy<Value = MaxLiquidityFee> {
+        let proportional = prop_oneof![3 => 0..=1_100_000_u32, 1 => any::<u32>()];
+        (proportional, any::<Option<u64>>())
+            .prop_map(|(proportional, total)| limit(proportional, total))
+    }
+
+    proptest! {
+        #[test]
+        fn the_liquidity_cap_is_the_largest_fee_within_both_limits_and_below_the_amount(
+            limit in any_limit(),
+            amount: u64,
+        ) {
+            let amount = Msat(amount);
+            let within = |fee: Msat| {
+                (fee < amount || fee == Msat(0))
+                    && fee <= limit.proportional.of(amount)
+                    && limit.total.is_none_or(|total| fee <= total)
+            };
+            let cap = limit.cap(amount);
+            prop_assert!(within(cap));
+            prop_assert!(!within(Msat(cap.0 + 1)));
+        }
+
+        #[test]
+        fn a_looser_liquidity_limit_never_caps_a_receive_lower(
+            limit in any_limit(),
+            more: (u32, u64),
+            amount: u64,
+        ) {
+            let looser = MaxLiquidityFee {
+                proportional: Ppm(limit.proportional.0.saturating_add(more.0)),
+                total: limit.total.map(|total| Msat(total.0.saturating_add(more.1))),
+            };
+            let unbounded = MaxLiquidityFee { total: None, ..limit };
+            prop_assert!(limit.cap(Msat(amount)) <= looser.cap(Msat(amount)));
+            prop_assert!(limit.cap(Msat(amount)) <= unbounded.cap(Msat(amount)));
+        }
+
+        #[test]
+        fn a_larger_receive_is_never_capped_lower(limit in any_limit(), amounts: (u64, u64)) {
+            let (amount, larger) = (amounts.0.min(amounts.1), amounts.0.max(amounts.1));
+            prop_assert!(limit.cap(Msat(amount)) <= limit.cap(Msat(larger)));
+        }
+
+        #[test]
+        fn a_named_routing_limit_wins_over_the_configured_one_and_the_default(
+            given: u64,
+            configured: Option<u64>,
+            amount: u64,
+        ) {
+            let given = MaxRoutingFee(Msat(given));
+            let configured = configured.map(|fee| MaxRoutingFee(Msat(fee)));
+            prop_assert_eq!(MaxRoutingFee::resolve(Some(given), configured, Msat(amount)), given);
+            if let Some(configured) = configured {
+                let resolved = MaxRoutingFee::resolve(None, Some(configured), Msat(amount));
+                prop_assert_eq!(resolved, configured);
+            }
+        }
+
+        #[test]
+        fn the_default_routing_limit_is_at_least_50_sat_and_grows_with_the_amount(
+            amounts: (u64, u64),
+        ) {
+            let (amount, larger) = (amounts.0.min(amounts.1), amounts.0.max(amounts.1));
+            let default = MaxRoutingFee::default_for(Msat(amount));
+            prop_assert!(default.0 >= Msat(50_000));
+            prop_assert!(default.0 <= MaxRoutingFee::default_for(Msat(larger)).0);
+        }
     }
 }

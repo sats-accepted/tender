@@ -84,6 +84,8 @@ fn total(amounts: impl IntoIterator<Item = Msat>) -> Msat {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
 
     fn secs(secs: u64) -> Duration {
@@ -166,5 +168,84 @@ mod tests {
     fn a_balance_is_unsynced_until_both_wallets_have_synced() {
         assert_eq!(synced_at(None, Some(secs(30))), None);
         assert_eq!(synced_at(Some(secs(30)), None), None);
+    }
+
+    /// Up to every bitcoin there will be, or any `u64`, so sums both fit and saturate.
+    fn amounts() -> impl Strategy<Value = Vec<u64>> {
+        let amount = prop_oneof![3 => 0..=2_100_000_000_000_000_000_u64, 1 => any::<u64>()];
+        proptest::collection::vec(amount, 0..10)
+    }
+
+    fn summed(amounts: &[u64]) -> Msat {
+        let sum: u128 = amounts.iter().copied().map(u128::from).sum();
+        Msat(u64::try_from(sum).unwrap_or(u64::MAX))
+    }
+
+    proptest! {
+        #[test]
+        fn each_side_of_a_balance_is_its_own_saturating_sum(
+            spendable in amounts(),
+            pending in amounts(),
+        ) {
+            let balance = Balance::new(
+                spendable.iter().copied().map(Msat),
+                pending.iter().copied().map(Msat),
+            );
+            prop_assert_eq!(balance.spendable, summed(&spendable));
+            prop_assert_eq!(balance.pending, summed(&pending));
+        }
+
+        #[test]
+        fn a_balance_is_synced_at_the_older_sync_once_both_wallets_have_one(
+            lightning: Option<u64>,
+            onchain: Option<u64>,
+        ) {
+            let synced = synced_at(lightning.map(secs), onchain.map(secs));
+            if let (Some(lightning), Some(onchain)) = (lightning, onchain) {
+                prop_assert_eq!(synced, Some(secs(lightning.min(onchain))));
+            } else {
+                prop_assert_eq!(synced, None);
+            }
+        }
+
+        #[test]
+        fn a_balance_is_stale_once_its_whole_second_age_passes_the_limit(
+            now in 0..1_000_000_u64,
+            nanos in 0..1_000_000_000_u32,
+            synced in 0..1_000_000_u64,
+            max_age in 0..1_000_000_u64,
+        ) {
+            let fresh = freshness(
+                Duration::new(now, nanos),
+                Some(secs(synced)),
+                MaxAge(secs(max_age)),
+            );
+            let age = now.saturating_sub(synced);
+            if age > max_age {
+                let stale = Freshness::Stale { synced_at: secs(synced), age: secs(age) };
+                prop_assert_eq!(fresh, stale);
+            } else {
+                prop_assert_eq!(fresh, Freshness::Current);
+            }
+        }
+
+        #[test]
+        fn a_stale_balance_stays_stale_as_the_clock_runs(
+            now: u64,
+            later: u64,
+            synced: Option<u64>,
+            max_age: u64,
+        ) {
+            let at = |now| freshness(secs(now), synced.map(secs), MaxAge(secs(max_age)));
+            let later = now.saturating_add(later);
+            match at(now) {
+                Freshness::Current => {}
+                Freshness::Stale { .. } => {
+                    let still = matches!(at(later), Freshness::Stale { .. });
+                    prop_assert!(still);
+                }
+                Freshness::Unsynced => prop_assert_eq!(at(later), Freshness::Unsynced),
+            }
+        }
     }
 }

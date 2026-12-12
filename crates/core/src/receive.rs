@@ -56,6 +56,8 @@ pub fn route(amount: Msat, channels: &[Inbound]) -> Result<Route, AmountZero> {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
 
     fn channel(room: u64, htlc_maximum: u64) -> Inbound {
@@ -139,5 +141,57 @@ mod tests {
     fn room_counts_only_on_a_channel_whose_limit_carries_the_payment() {
         let channels = [channel(9_000_000, 5_000_000), channel(1_000_000, 7_000_000)];
         assert_eq!(route(Msat(6_000_000), &channels), Ok(Route::Lsps2));
+    }
+
+    fn any_channel() -> impl Strategy<Value = Inbound> {
+        (0..10_000_000_u64, 0..10_000_000_u64)
+            .prop_map(|(room, htlc_maximum)| channel(room, htlc_maximum))
+    }
+
+    fn channels() -> impl Strategy<Value = Vec<Inbound>> {
+        proptest::collection::vec(any_channel(), 0..5)
+    }
+
+    proptest! {
+        #[test]
+        fn a_receive_takes_a_channel_only_when_one_carries_it_alone(
+            amount in 1..10_000_000_u64,
+            channels in channels(),
+        ) {
+            let amount = Msat(amount);
+            let carries = channels
+                .iter()
+                .any(|channel| channel.room >= amount && channel.htlc_maximum >= amount);
+            let expected = if carries { Route::Channel } else { Route::Lsps2 };
+            prop_assert_eq!(route(amount, &channels), Ok(expected));
+        }
+
+        #[test]
+        fn a_receive_of_zero_is_refused_whatever_the_channels(channels in channels()) {
+            prop_assert_eq!(route(Msat(0), &channels), Err(AmountZero));
+        }
+
+        #[test]
+        fn another_channel_never_sends_a_receive_to_lsps2(
+            amount in 1..10_000_000_u64,
+            channels in channels(),
+            another in any_channel(),
+        ) {
+            let more: Vec<_> = channels.iter().copied().chain([another]).collect();
+            if route(Msat(amount), &channels) == Ok(Route::Channel) {
+                prop_assert_eq!(route(Msat(amount), &more), Ok(Route::Channel));
+            }
+        }
+
+        #[test]
+        fn a_smaller_receive_takes_a_channel_a_larger_one_takes(
+            amounts in (1..10_000_000_u64, 1..10_000_000_u64),
+            channels in channels(),
+        ) {
+            let (amount, larger) = (amounts.0.min(amounts.1), amounts.0.max(amounts.1));
+            if route(Msat(larger), &channels) == Ok(Route::Channel) {
+                prop_assert_eq!(route(Msat(amount), &channels), Ok(Route::Channel));
+            }
+        }
     }
 }

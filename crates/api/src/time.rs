@@ -119,6 +119,8 @@ fn civil(days: u64) -> (u64, u64, u64) {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
 
     fn at(secs: u64) -> String {
@@ -193,5 +195,72 @@ mod tests {
             parse_rfc3339(refused),
             Err(NotRfc3339::BeforeEpoch(refused.to_string()))
         );
+    }
+
+    /// 9999-12-31T23:59:59Z, the last second with a four-digit year.
+    const LAST_SECOND: u64 = 253_402_300_799;
+
+    fn days_in(year: u64, month: u64) -> u64 {
+        let leap =
+            year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+        match month {
+            2 if leap => 29,
+            2 => 28,
+            4 | 6 | 9 | 11 => 30,
+            _ => 31,
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn every_second_with_a_four_digit_year_parses_back_from_its_text(secs in 0..=LAST_SECOND) {
+            prop_assert_eq!(parse_rfc3339(&at(secs)), Ok(Duration::from_secs(secs)));
+        }
+
+        #[test]
+        fn any_second_writes_without_panicking(secs: u64) {
+            prop_assert!(at(secs).ends_with('Z'));
+        }
+
+        #[test]
+        fn a_time_in_the_form_parses_only_when_real_and_after_the_epoch(
+            date in (prop_oneof![1_960..=1_980_u64, 0..=9_999_u64], 0..=13_u64, 0..=32_u64),
+            clock in (0..=24_u64, 0..=60_u64, 0..=60_u64),
+        ) {
+            let ((year, month, day), (hour, minute, second)) = (date, clock);
+            let text = format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z");
+            let real = (1..=12).contains(&month)
+                && (1..=days_in(year, month)).contains(&day)
+                && hour <= 23
+                && minute <= 59
+                && second <= 59;
+            match parse_rfc3339(&text) {
+                Err(NotRfc3339::BeforeEpoch(_)) => prop_assert!(year < 1970),
+                Err(NotRfc3339::NoSuchTime(_)) => prop_assert!(!real),
+                Err(NotRfc3339::NotTheForm(_)) => prop_assert!(false, "{text} is in the form"),
+                Ok(time) => {
+                    prop_assert!(real && year >= 1970);
+                    prop_assert_eq!(rfc3339(time), text);
+                }
+            }
+        }
+
+        #[test]
+        fn a_character_past_ascii_in_a_digits_place_is_not_the_form(
+            secs in 0..=LAST_SECOND,
+            at_digit in proptest::sample::select(vec![0_usize, 1, 2, 5, 8, 11, 14, 17]),
+        ) {
+            let written = at(secs);
+            let text = [written.get(..at_digit).unwrap(), "é", written.get(at_digit + 2..).unwrap()]
+                .concat();
+            prop_assert_eq!(parse_rfc3339(&text), Err(NotRfc3339::NotTheForm(text.clone())));
+        }
+
+        #[test]
+        fn any_text_parses_or_is_refused_without_panicking(text in ".{0,24}") {
+            if let Ok(time) = parse_rfc3339(&text) {
+                prop_assert_eq!(rfc3339(time), text);
+            }
+        }
     }
 }

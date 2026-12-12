@@ -130,6 +130,8 @@ pub fn choose<T>(
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
 
     const HOUR: Duration = Duration::from_secs(3_600);
@@ -302,5 +304,101 @@ mod tests {
     #[test]
     fn an_empty_menu_quotes_nothing() {
         assert_eq!(chosen(500_000, 5_000, &[]), Err(Refusal::NoQuotes));
+    }
+
+    /// Amounts, sizes, fees and expiries in ranges that overlap, so every outcome is reached.
+    fn any_quote() -> impl Strategy<Value = Quote> {
+        (
+            0..20_000_u64,
+            0..50_000_u32,
+            (0..2_000_000_u64, 0..2_000_000_u64),
+            0..7_200_u64,
+        )
+            .prop_map(|(min_fee, proportional, (one, other), expiry)| Quote {
+                min_fee: Msat(min_fee),
+                proportional: Ppm(proportional),
+                sizes: PaymentSizes {
+                    min: Msat(one.min(other)),
+                    max: Msat(one.max(other)),
+                },
+                longest_expiry: Duration::from_secs(expiry),
+            })
+    }
+
+    fn any_limit() -> impl Strategy<Value = MaxLiquidityFee> {
+        (0..50_000_u32, proptest::option::of(0..20_000_u64)).prop_map(|(proportional, total)| {
+            MaxLiquidityFee {
+                proportional: Ppm(proportional),
+                total: total.map(Msat),
+            }
+        })
+    }
+
+    proptest! {
+        #[test]
+        fn a_receive_buys_the_cheapest_quote_that_serves_and_lasts_or_says_why_none(
+            amount in 0..2_000_000_u64,
+            expiry in 0..7_200_u64,
+            limit in any_limit(),
+            quotes in proptest::collection::vec(any_quote(), 0..6),
+        ) {
+            let (amount, expiry) = (Msat(amount), Duration::from_secs(expiry));
+            let offers = quotes.iter().copied().zip(0..).collect();
+            let all_sizes: BTreeSet<_> = quotes.iter().map(|quote| quote.sizes).collect();
+            let serving: Vec<_> =
+                quotes.iter().filter(|quote| quote.sizes.contain(amount)).collect();
+            let fees: Vec<_> = serving
+                .iter()
+                .filter(|quote| quote.longest_expiry >= expiry)
+                .map(|quote| quote.opening_fee(amount))
+                .collect();
+            let cheapest = fees.iter().min().copied();
+            match choose(amount, expiry, limit, offers) {
+                Err(Refusal::AmountOutsideSizes { sizes }) => {
+                    prop_assert!(!quotes.is_empty() && serving.is_empty());
+                    prop_assert_eq!(sizes, all_sizes);
+                }
+                Err(Refusal::ExpiryTooLong { expiry: refused, longest }) => {
+                    prop_assert_eq!(refused, expiry);
+                    prop_assert!(fees.is_empty());
+                    let lasting = serving.iter().map(|quote| quote.longest_expiry).max();
+                    prop_assert_eq!(Some(longest), lasting);
+                    prop_assert!(longest < expiry);
+                }
+                Err(Refusal::FeeOverLimit { fee, limit: cap, sizes }) => {
+                    prop_assert_eq!(Some(fee), cheapest);
+                    prop_assert_eq!(cap, limit.cap(amount));
+                    prop_assert!(fee > cap);
+                    prop_assert_eq!(sizes, all_sizes);
+                }
+                Err(Refusal::NoQuotes) => prop_assert!(quotes.is_empty()),
+                Ok(index) => {
+                    let bought = quotes[index];
+                    prop_assert!(bought.sizes.contain(amount));
+                    prop_assert!(bought.longest_expiry >= expiry);
+                    prop_assert_eq!(Some(bought.opening_fee(amount)), cheapest);
+                    prop_assert!(bought.opening_fee(amount) <= limit.cap(amount));
+                }
+            }
+        }
+
+        #[test]
+        fn a_looser_limit_buys_the_same_quote_a_tighter_one_buys(
+            amount in 0..2_000_000_u64,
+            expiry in 0..7_200_u64,
+            limit in any_limit(),
+            more in (0..50_000_u32, proptest::option::of(0..20_000_u64)),
+            quotes in proptest::collection::vec(any_quote(), 0..6),
+        ) {
+            let (amount, expiry) = (Msat(amount), Duration::from_secs(expiry));
+            let looser = MaxLiquidityFee {
+                proportional: Ppm(limit.proportional.0 + more.0),
+                total: limit.total.zip(more.1).map(|(total, more)| Msat(total.0 + more)),
+            };
+            let offers = || quotes.iter().copied().zip(0..).collect::<Vec<(Quote, usize)>>();
+            if let Ok(bought) = choose(amount, expiry, limit, offers()) {
+                prop_assert_eq!(choose(amount, expiry, looser, offers()), Ok(bought));
+            }
+        }
     }
 }

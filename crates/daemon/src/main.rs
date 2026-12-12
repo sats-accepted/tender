@@ -89,13 +89,6 @@ enum DaemonError {
     Stop(#[source] StopError),
 }
 
-/// What the daemon does once the wallet has started.
-enum Then {
-    Serve,
-    /// A signal asked for a stop while it started.
-    Stop,
-}
-
 enum ServeOutcome {
     Clean,
     /// Serving failed; the wallet still stops before the error is reported.
@@ -104,7 +97,7 @@ enum ServeOutcome {
     Quit,
 }
 
-/// How many SIGINTs and SIGTERMs have arrived since serving began.
+/// How many SIGINTs and SIGTERMs have arrived since the wallet's start began.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Signalled {
     Never,
@@ -180,47 +173,51 @@ impl Signals {
             _ = self.terminate.recv() => {}
         }
     }
-
-    /// `work`'s output, or `None` if a signal arrives first.
-    async fn unless<T>(&mut self, work: impl Future<Output = T>) -> Option<T> {
-        tokio::select! {
-            biased;
-            () = self.next() => None,
-            done = work => Some(done),
-        }
-    }
 }
 
-/// Starts the wallet, and says what follows.
-async fn start(signals: &mut Signals, settings: &Settings) -> Result<(Wallet, Then), DaemonError> {
-    let mut starting = pin!(Wallet::start(settings, Handle::current()));
-    if let Some(started) = signals.unless(&mut starting).await {
-        return Ok((started.map_err(DaemonError::Start)?, Then::Serve));
-    }
-    eprintln!("tenderd: stopping once started");
-    let wallet = signals
-        .unless(starting)
+/// Starts the wallet; a first signal meanwhile leaves `signalled` at `Once`.
+async fn start(
+    signals: &mut Signals,
+    signalled: &mut Signalled,
+    settings: &Settings,
+) -> Result<Wallet, DaemonError> {
+    let starting = Wallet::start(settings, Handle::current());
+    let stopping = || eprintln!("tenderd: stopping once started");
+    until_quit(signals, signalled, starting, stopping)
         .await
         .ok_or_else(|| DaemonError::QuitStarting {
             data_dir: settings.data_dir.clone(),
         })?
-        .map_err(DaemonError::Start)?;
-    Ok((wallet, Then::Stop))
+        .map_err(DaemonError::Start)
 }
 
-/// Serves the API on `socket` until a signal, then until its connections have closed; a socket
-/// it bound is removed before it returns.
-async fn serve(signals: &mut Signals, socket: &SocketPath, wallet: Arc<Wallet>) -> ServeOutcome {
+/// Serves the API on `socket` until a signal, then until its connections have closed, and says
+/// how many signals came; a socket it bound is removed before it returns.
+async fn serve(
+    signals: &mut Signals,
+    socket: &SocketPath,
+    wallet: Arc<Wallet>,
+) -> (ServeOutcome, Signalled) {
     let (stop, stopping) = watch::channel(false);
     let (shared, mut released) = api::Served::new(wallet, stopping.clone());
     let router = match api::router(shared) {
         Ok(router) => router,
-        Err(error) => return ServeOutcome::Failed(DaemonError::Document(error)),
+        Err(error) => {
+            return (
+                ServeOutcome::Failed(DaemonError::Document(error)),
+                Signalled::Never,
+            );
+        }
     };
     let own = rustix::process::geteuid().as_raw();
     let listener = match socket::bind(socket, own).await {
         Ok(listener) => listener,
-        Err(error) => return ServeOutcome::Failed(DaemonError::Socket(error)),
+        Err(error) => {
+            return (
+                ServeOutcome::Failed(DaemonError::Socket(error)),
+                Signalled::Never,
+            );
+        }
     };
     eprintln!("tenderd: serving on {socket}");
     let server = axum::serve(listener, router).with_graceful_shutdown(async move {
@@ -245,28 +242,29 @@ async fn serve(signals: &mut Signals, socket: &SocketPath, wallet: Arc<Wallet>) 
     if let Err(error) = socket::remove(socket) {
         eprintln!("tenderd: warning: {}", causes(&error));
     }
-    match freed {
+    let outcome = match freed {
         None => ServeOutcome::Quit,
         Some(Ok(())) => ServeOutcome::Clean,
         Some(Err(source)) => ServeOutcome::Failed(DaemonError::Serve {
             socket: socket.clone(),
             source,
         }),
-    }
+    };
+    (outcome, signalled)
 }
 
 /// Runs the wallet from its start until a signal stops it (spec 01, Processes).
 async fn run(daemon: Daemon) -> Result<(), DaemonError> {
     let Daemon { settings, socket } = daemon;
     let mut signals = Signals::listen()?;
-    let (wallet, then) = start(&mut signals, &settings).await?;
-    let wallet = Arc::new(wallet);
-    let outcome = match then {
-        Then::Serve => {
+    let mut at_start = Signalled::Never;
+    let wallet = Arc::new(start(&mut signals, &mut at_start, &settings).await?);
+    let (outcome, mut signalled) = match at_start {
+        Signalled::Never => {
             eprintln!("tenderd: node {} running ({settings})", wallet.node_id());
             serve(&mut signals, &socket, Arc::clone(&wallet)).await
         }
-        Then::Stop => ServeOutcome::Clean,
+        Signalled::Once => (ServeOutcome::Clean, Signalled::Once),
     };
     let failed = match outcome {
         ServeOutcome::Clean => None,
@@ -281,8 +279,7 @@ async fn run(daemon: Daemon) -> Result<(), DaemonError> {
     let wallet = Arc::into_inner(wallet).ok_or_else(|| DaemonError::StillServed {
         data_dir: settings.data_dir.clone(),
     })?;
-    signals
-        .unless(wallet.stop())
+    until_quit(&mut signals, &mut signalled, wallet.stop(), || {})
         .await
         .ok_or_else(|| DaemonError::QuitStopping {
             data_dir: settings.data_dir.clone(),

@@ -143,8 +143,8 @@ impl Wallet {
             if let Some(end) = invoice_end(invoice.state()) {
                 return Ok(end);
             }
-            self.until_read(&mut events, payment_hash, seen_invoice, &mut aside)
-                .await?;
+            self.unless_ended(payment_hash)?;
+            until_read(&mut events, payment_hash, seen_invoice, &mut aside).await;
         }
     }
 
@@ -166,34 +166,37 @@ impl Wallet {
             if let Some(end) = send_end(payment.state) {
                 return Ok(end);
             }
-            self.until_read(&mut events, payment_hash, seen_send, |never| match never {})
-                .await?;
+            self.unless_ended(payment_hash)?;
+            until_read(&mut events, payment_hash, seen_send, |never| match never {}).await;
         }
     }
 
-    /// Waits on `events` until one about `payment_hash` may have ended it, or some were missed.
-    async fn until_read<A>(
-        &self,
-        events: &mut Subscription,
-        payment_hash: PaymentHash,
-        seen: impl Fn(WalletEvent, PaymentHash) -> Seen<A>,
-        mut aside: impl FnMut(A),
-    ) -> Result<(), FollowError> {
-        loop {
-            match events.next().await {
-                Next::Ended => {
-                    return Err(FollowError::Ended {
-                        payment_hash,
-                        source: self.events.ended(),
-                    });
-                }
-                Next::Event(event) => match seen(event, payment_hash) {
-                    Seen::Aside(found) => aside(found),
-                    Seen::Ending => return Ok(()),
-                    Seen::Other => {}
-                },
-                Next::Lagged(_) => return Ok(()),
-            }
+    /// Fails following `payment_hash` once the event loop has ended.
+    fn unless_ended(&self, payment_hash: PaymentHash) -> Result<(), FollowError> {
+        self.events.ended().map_or(Ok(()), |source| {
+            Err(FollowError::Ended {
+                payment_hash,
+                source,
+            })
+        })
+    }
+}
+
+/// Waits on `events` until one may have ended `payment_hash`, some were missed, or none follow.
+async fn until_read<A>(
+    events: &mut Subscription,
+    payment_hash: PaymentHash,
+    seen: impl Fn(WalletEvent, PaymentHash) -> Seen<A>,
+    mut aside: impl FnMut(A),
+) {
+    loop {
+        match events.next().await {
+            Next::Ended | Next::Lagged(_) => return,
+            Next::Event(event) => match seen(event, payment_hash) {
+                Seen::Aside(found) => aside(found),
+                Seen::Ending => return,
+                Seen::Other => {}
+            },
         }
     }
 }

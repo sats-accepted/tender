@@ -185,6 +185,16 @@ pub struct EventsEnded {
     source: Option<Arc<Unhandled>>,
 }
 
+impl From<&End> for EventsEnded {
+    fn from(end: &End) -> Self {
+        let source = match end {
+            End::Failed(unhandled) => Some(Arc::clone(unhandled)),
+            End::Stopped => None,
+        };
+        Self { source }
+    }
+}
+
 impl EventsEnded {
     pub fn kind(&self) -> ErrorKind {
         ErrorKind::Transient
@@ -211,6 +221,10 @@ pub enum Unhandled {
         #[source]
         source: JoinError,
     },
+    #[error("handling the node's events: the loop's task was dropped before it ended")]
+    LoopDropped,
+    #[error("handling the node's events: the loop's task did not finish")]
+    LoopUnfinished(#[source] JoinError),
     #[error("finding the open invoices to watch for their expiry")]
     Open(#[source] RecordError),
     #[error("finding the open invoices to watch for their expiry: its task did not finish")]
@@ -312,38 +326,46 @@ impl DeadlinePermit {
     }
 }
 
+#[derive(Debug)]
+enum End {
+    Failed(Arc<Unhandled>),
+    /// It was told to.
+    Stopped,
+}
+
+struct Running {
+    task: JoinHandle<()>,
+    stop: watch::Sender<bool>,
+}
+
 /// The loop over the node's events, running from the node's start to its stop.
 pub(crate) struct Events {
-    task: Option<JoinHandle<()>>,
-    stop: watch::Sender<bool>,
+    /// `None` once told to stop.
+    running: Option<Running>,
     /// Tells the loop of each new invoice's deadline.
     deadlines: mpsc::Sender<(PaymentHash, Duration)>,
-    /// Why the loop ended, if it did not end because it was told to.
-    unhandled: Arc<OnceLock<Arc<Unhandled>>>,
-    /// Never read: it makes subscribers, and holds no sender, so they see the loop end.
+    /// Set before the loop's last sender drops; unset after then only if its task was dropped.
+    end: Arc<OnceLock<End>>,
+    /// Never received on: it makes subscribers and holds no sender, so it closes with the loop.
     template: broadcast::Receiver<WalletEvent>,
 }
 
 impl Events {
     pub(crate) fn start(runtime: &Handle, node: Arc<Node>, store: Arc<Store>) -> Self {
-        let unhandled = Arc::new(OnceLock::new());
-        // The loop holds the only sender, so however it ends, every subscriber sees it.
+        let end = Arc::new(OnceLock::new());
+        // The loop holds the only senders, so however it ends, every subscriber sees it.
         let (sender, template) = broadcast::channel(BACKLOG);
-        let (stop, stopping) = watch::channel(false);
-        let (deadlines, new_deadlines) = mpsc::channel(DEADLINE_CAPACITY);
-        let task = runtime.spawn(run(
-            node,
-            store,
-            sender,
-            Arc::clone(&unhandled),
-            stopping,
-            new_deadlines,
-        ));
+        let (stop, mut stopping) = watch::channel(false);
+        let (deadlines, mut new_deadlines) = mpsc::channel(DEADLINE_CAPACITY);
+        let handling = sender.clone();
+        let work = runtime.spawn(async move {
+            handle(&node, &store, &handling, &mut stopping, &mut new_deadlines).await
+        });
+        let task = runtime.spawn(run(work, sender, Arc::clone(&end)));
         Self {
-            task: Some(task),
-            stop,
+            running: Some(Running { task, stop }),
             deadlines,
-            unhandled,
+            end,
             template,
         }
     }
@@ -351,8 +373,8 @@ impl Events {
     /// Ends the loop; what it returns resolves once the loop has, so nothing of it runs while
     /// the node stops. `None` once ended before.
     pub(crate) fn end(&mut self) -> Option<impl Future<Output = ()> + Send + 'static> {
-        let task = self.task.take()?;
-        let _ = self.stop.send(true);
+        let Running { task, stop } = self.running.take()?;
+        let _ = stop.send(true);
         Some(async move {
             let _ = task.await;
         })
@@ -362,11 +384,16 @@ impl Events {
         Subscription(self.template.resubscribe())
     }
 
-    /// Why the loop ended, for a subscriber that saw it end: the error is set before then.
-    pub(crate) fn ended(&self) -> EventsEnded {
-        EventsEnded {
-            source: self.unhandled.get().cloned(),
-        }
+    /// Why the loop ended, once every subscriber can see it has.
+    pub(crate) fn ended(&self) -> Option<EventsEnded> {
+        self.template.is_closed().then(|| {
+            self.end.get().map_or(
+                EventsEnded {
+                    source: Some(Arc::new(Unhandled::LoopDropped)),
+                },
+                EventsEnded::from,
+            )
+        })
     }
 
     /// Reserves a slot for one new invoice's deadline; waits while the channel is full, or
@@ -516,18 +543,20 @@ async fn handle(
     }
 }
 
+/// Waits for the loop's `work` to end, then records how before `sender` drops, so every
+/// subscriber that sees the end finds why; a panic in `work` is kept as its end, not resumed.
 async fn run(
-    node: Arc<Node>,
-    store: Arc<Store>,
+    work: JoinHandle<Result<(), Unhandled>>,
     sender: broadcast::Sender<WalletEvent>,
-    unhandled: Arc<OnceLock<Arc<Unhandled>>>,
-    mut stop: watch::Receiver<bool>,
-    mut new_deadlines: mpsc::Receiver<(PaymentHash, Duration)>,
+    end: Arc<OnceLock<End>>,
 ) {
-    if let Err(error) = handle(&node, &store, &sender, &mut stop, &mut new_deadlines).await {
-        // Set before the sender drops, so every subscriber that sees the end finds why.
-        let _ = unhandled.set(Arc::new(error));
-    }
+    let ended = match work.await {
+        Err(source) => End::Failed(Arc::new(Unhandled::LoopUnfinished(source))),
+        Ok(Err(unhandled)) => End::Failed(Arc::new(unhandled)),
+        Ok(Ok(())) => End::Stopped,
+    };
+    let _ = end.set(ended);
+    drop(sender);
 }
 
 impl Wallet {
@@ -538,9 +567,7 @@ impl Wallet {
 
     /// Why the wallet's event loop ended, once it has; a subscription made then ends at once.
     pub fn events_ended(&self) -> Option<EventsEnded> {
-        self.events.template.is_closed().then(|| EventsEnded {
-            source: self.events.unhandled.get().cloned(),
-        })
+        self.events.ended()
     }
 }
 
@@ -736,6 +763,94 @@ mod tests {
             .build()
             .unwrap();
         assert_eq!(runtime.block_on(subscription.next()), Next::Lagged(2));
+    }
+
+    async fn stopped(mut stop: watch::Receiver<bool>) -> Result<(), Unhandled> {
+        let _ = stop.changed().await;
+        Ok(())
+    }
+
+    async fn failed(_: watch::Receiver<bool>) -> Result<(), Unhandled> {
+        Err(Unhandled::Clock(
+            UNIX_EPOCH
+                .duration_since(UNIX_EPOCH + Duration::from_secs(1))
+                .unwrap_err(),
+        ))
+    }
+
+    async fn panicked(_: watch::Receiver<bool>) -> Result<(), Unhandled> {
+        panic!("the loop's work panicked")
+    }
+
+    /// Events whose loop does `work` in place of handling a node's.
+    fn events_doing<F>(work: impl FnOnce(watch::Receiver<bool>) -> F) -> Events
+    where
+        F: Future<Output = Result<(), Unhandled>> + Send + 'static,
+    {
+        let end = Arc::new(OnceLock::new());
+        let (sender, template) = broadcast::channel(BACKLOG);
+        let (stop, stopping) = watch::channel(false);
+        let (deadlines, _) = mpsc::channel(DEADLINE_CAPACITY);
+        let task = tokio::spawn(run(tokio::spawn(work(stopping)), sender, Arc::clone(&end)));
+        Events {
+            running: Some(Running { task, stop }),
+            deadlines,
+            end,
+            template,
+        }
+    }
+
+    /// How a loop doing `work` ended, told to stop first if `stop`.
+    fn ended_doing<F>(work: impl FnOnce(watch::Receiver<bool>) -> F, stop: bool) -> EventsEnded
+    where
+        F: Future<Output = Result<(), Unhandled>> + Send + 'static,
+    {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut events = events_doing(work);
+            let mut subscription = events.subscribe();
+            assert!(events.ended().is_none(), "ended while running");
+            if stop {
+                events.end().unwrap().await;
+            }
+            assert_eq!(subscription.next().await, Next::Ended);
+            events.ended().unwrap()
+        })
+    }
+
+    #[test]
+    fn a_loop_told_to_stop_ends_with_no_error() {
+        assert!(ended_doing(stopped, true).source.is_none());
+    }
+
+    #[test]
+    fn a_loop_that_failed_ends_with_its_error() {
+        let ended = ended_doing(failed, false);
+        assert!(matches!(ended.source.as_deref(), Some(Unhandled::Clock(_))));
+    }
+
+    #[test]
+    fn a_loop_that_panicked_ends_with_the_panic() {
+        let ended = ended_doing(panicked, false);
+        assert!(matches!(
+            ended.source.as_deref(),
+            Some(Unhandled::LoopUnfinished(error)) if error.is_panic()
+        ));
+    }
+
+    #[test]
+    fn a_loop_dropped_with_its_runtime_ends_as_dropped() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let events = runtime.block_on(async { events_doing(stopped) });
+        drop(runtime);
+        assert!(matches!(
+            events.ended().unwrap().source.as_deref(),
+            Some(Unhandled::LoopDropped)
+        ));
     }
 
     #[test]

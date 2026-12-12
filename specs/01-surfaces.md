@@ -294,8 +294,10 @@ that can dial a Unix socket.
   following; the invoice stays open and the send goes on.
 - The library follows an invoice or a send to its end for a surface that
   embeds it, as the CLI does over the event stream. It subscribes before
-  its first read, and reads again after each event that may have ended it
-  and after missing events, so only a read decides the end. A payment
+  its first read, and reads again after each event that may have ended it,
+  after missing events and once the event loop ends, so only a read
+  decides the end; a payment still not ended then fails, naming why the
+  loop ended. A payment
   failed back to the invoice while it follows is passed to the caller, and
   the invoice stays open. A send first read between LDK Node marking it
   failed and the wallet recording why ends with no reason.

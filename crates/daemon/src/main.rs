@@ -96,11 +96,12 @@ enum Then {
     Stop,
 }
 
-/// How the daemon's time running the wallet ended, short of a quit.
-enum Ended {
+enum ServeOutcome {
     Clean,
     /// Serving failed; the wallet still stops before the error is reported.
     Failed(DaemonError),
+    /// A signal arrived before serving released the wallet, which is then not stopped.
+    Quit,
 }
 
 /// SIGINT and SIGTERM, listened for before the wallet starts, so none is missed.
@@ -158,31 +159,26 @@ async fn start(signals: &mut Signals, settings: &Settings) -> Result<(Wallet, Th
     Ok((wallet, Then::Stop))
 }
 
-/// Serves the API on `socket` until a signal, then until its connections have closed; an
-/// error is a quit, with the socket file already removed.
-async fn serve(
-    signals: &mut Signals,
-    settings: &Settings,
-    socket: &SocketPath,
-    wallet: Arc<Wallet>,
-) -> Result<Ended, DaemonError> {
+/// Serves the API on `socket` until a signal, then until its connections have closed; a socket
+/// it bound is removed before it returns.
+async fn serve(signals: &mut Signals, socket: &SocketPath, wallet: Arc<Wallet>) -> ServeOutcome {
     let (stop, stopping) = watch::channel(false);
     let (shared, mut released) = api::Served::new(wallet, stopping.clone());
     let router = match api::router(shared) {
         Ok(router) => router,
-        Err(error) => return Ok(Ended::Failed(DaemonError::Document(error))),
+        Err(error) => return ServeOutcome::Failed(DaemonError::Document(error)),
     };
     let own = rustix::process::geteuid().as_raw();
     let listener = match socket::bind(socket, own).await {
         Ok(listener) => listener,
-        Err(error) => return Ok(Ended::Failed(DaemonError::Socket(error))),
+        Err(error) => return ServeOutcome::Failed(DaemonError::Socket(error)),
     };
     eprintln!("tenderd: serving on {socket}");
     let server = axum::serve(listener, router).with_graceful_shutdown(async move {
         let mut stopping = stopping;
         let _ = stopping.wait_for(|stopping| *stopping).await;
     });
-    let outcome = {
+    let finished = {
         let mut serving = pin!(server.into_future());
         tokio::select! {
             result = &mut serving => Some(result),
@@ -196,22 +192,20 @@ async fn serve(
     // Ends every event stream even when serving returned on its own, so its connection ends.
     stop.send_replace(true);
     // Connection tasks can still hold a copy of the router once serving has returned.
-    let outcome = match outcome {
+    let freed = match finished {
         Some(result) => signals.unless(released.recv()).await.map(|_| result),
         None => None,
     };
     if let Err(error) = socket::remove(socket) {
         eprintln!("tenderd: warning: {}", causes(&error));
     }
-    match outcome {
-        None => Err(DaemonError::QuitStopping {
-            data_dir: settings.data_dir.clone(),
-        }),
-        Some(Ok(())) => Ok(Ended::Clean),
-        Some(Err(source)) => Ok(Ended::Failed(DaemonError::Serve {
+    match freed {
+        None => ServeOutcome::Quit,
+        Some(Ok(())) => ServeOutcome::Clean,
+        Some(Err(source)) => ServeOutcome::Failed(DaemonError::Serve {
             socket: socket.clone(),
             source,
-        })),
+        }),
     }
 }
 
@@ -221,12 +215,21 @@ async fn run(daemon: Daemon) -> Result<(), DaemonError> {
     let mut signals = Signals::listen()?;
     let (wallet, then) = start(&mut signals, &settings).await?;
     let wallet = Arc::new(wallet);
-    let ended = match then {
+    let outcome = match then {
         Then::Serve => {
             eprintln!("tenderd: node {} running ({settings})", wallet.node_id());
-            serve(&mut signals, &settings, &socket, Arc::clone(&wallet)).await?
+            serve(&mut signals, &socket, Arc::clone(&wallet)).await
         }
-        Then::Stop => Ended::Clean,
+        Then::Stop => ServeOutcome::Clean,
+    };
+    let failed = match outcome {
+        ServeOutcome::Clean => None,
+        ServeOutcome::Failed(error) => Some(error),
+        ServeOutcome::Quit => {
+            return Err(DaemonError::QuitStopping {
+                data_dir: settings.data_dir.clone(),
+            });
+        }
     };
     eprintln!("tenderd: stopping");
     let wallet = Arc::into_inner(wallet).ok_or_else(|| DaemonError::StillServed {
@@ -239,10 +242,7 @@ async fn run(daemon: Daemon) -> Result<(), DaemonError> {
             data_dir: settings.data_dir.clone(),
         })?
         .map_err(DaemonError::Stop)?;
-    match ended {
-        Ended::Clean => Ok(()),
-        Ended::Failed(error) => Err(error),
-    }
+    failed.map_or(Ok(()), Err)
 }
 
 fn main() -> ExitCode {

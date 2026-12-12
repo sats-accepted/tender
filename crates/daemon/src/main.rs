@@ -100,8 +100,57 @@ enum ServeOutcome {
     Clean,
     /// Serving failed; the wallet still stops before the error is reported.
     Failed(DaemonError),
-    /// A signal arrived before serving released the wallet, which is then not stopped.
+    /// A second signal arrived before serving released the wallet, which is then not stopped.
     Quit,
+}
+
+/// How many SIGINTs and SIGTERMs have arrived since serving began.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Signalled {
+    Never,
+    /// The next one quits.
+    Once,
+}
+
+impl Signalled {
+    /// The state after one more signal, or `None` if it quits.
+    fn after_signal(self) -> Option<Self> {
+        match self {
+            Self::Never => Some(Self::Once),
+            Self::Once => None,
+        }
+    }
+}
+
+trait Stops {
+    /// Resolves at the next stop signal.
+    fn arrival(&mut self) -> impl Future<Output = ()>;
+}
+
+impl Stops for Signals {
+    fn arrival(&mut self) -> impl Future<Output = ()> {
+        self.next()
+    }
+}
+
+/// `work`'s output, or `None` if a signal quits first; `first` runs on a first signal.
+async fn until_quit<T>(
+    stops: &mut impl Stops,
+    signalled: &mut Signalled,
+    work: impl Future<Output = T>,
+    mut first: impl FnMut(),
+) -> Option<T> {
+    let mut work = pin!(work);
+    loop {
+        tokio::select! {
+            biased;
+            () = stops.arrival() => {
+                *signalled = signalled.after_signal()?;
+                first();
+            }
+            done = &mut work => return Some(done),
+        }
+    }
 }
 
 /// SIGINT and SIGTERM, listened for before the wallet starts, so none is missed.
@@ -178,22 +227,19 @@ async fn serve(signals: &mut Signals, socket: &SocketPath, wallet: Arc<Wallet>) 
         let mut stopping = stopping;
         let _ = stopping.wait_for(|stopping| *stopping).await;
     });
-    let finished = {
-        let mut serving = pin!(server.into_future());
-        tokio::select! {
-            result = &mut serving => Some(result),
-            () = signals.next() => {
-                // Stops taking connections and ends every event stream, so serving drains.
-                stop.send_replace(true);
-                signals.unless(serving).await
-            }
-        }
+    let mut signalled = Signalled::Never;
+    // Stops taking connections and ends every event stream, so serving drains.
+    let draining = || {
+        stop.send_replace(true);
     };
+    let finished = until_quit(signals, &mut signalled, server.into_future(), draining).await;
     // Ends every event stream even when serving returned on its own, so its connection ends.
     stop.send_replace(true);
     // Connection tasks can still hold a copy of the router once serving has returned.
     let freed = match finished {
-        Some(result) => signals.unless(released.recv()).await.map(|_| result),
+        Some(result) => until_quit(signals, &mut signalled, released.recv(), || {})
+            .await
+            .map(|_| result),
         None => None,
     };
     if let Err(error) = socket::remove(socket) {
@@ -322,4 +368,79 @@ fn reported(result: Result<(), DaemonError>) -> ExitCode {
         },
         |()| ExitCode::SUCCESS,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    /// As many signals as it holds, already arrived, then none.
+    struct Arrived(usize);
+
+    impl Stops for Arrived {
+        fn arrival(&mut self) -> impl Future<Output = ()> {
+            let arrived = self.0.checked_sub(1);
+            self.0 = arrived.unwrap_or(0);
+            async move {
+                if arrived.is_none() {
+                    std::future::pending::<()>().await;
+                }
+            }
+        }
+    }
+
+    /// `until_quit`'s output, end state and `first` runs, on done work with `arrived` signals in.
+    fn run_until_quit(arrived: usize, mut signalled: Signalled) -> (Option<u8>, Signalled, u32) {
+        let firsts = Cell::new(0);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let done = runtime.block_on(until_quit(
+            &mut Arrived(arrived),
+            &mut signalled,
+            std::future::ready(7),
+            || firsts.set(firsts.get() + 1),
+        ));
+        (done, signalled, firsts.get())
+    }
+
+    #[test]
+    fn a_second_signal_quits_and_a_first_does_not() {
+        assert_eq!(Signalled::Never.after_signal(), Some(Signalled::Once));
+        assert_eq!(Signalled::Once.after_signal(), None);
+    }
+
+    #[test]
+    fn work_done_with_no_signal_is_its_output() {
+        assert_eq!(
+            run_until_quit(0, Signalled::Never),
+            (Some(7), Signalled::Never, 0)
+        );
+    }
+
+    #[test]
+    fn a_first_signal_runs_its_step_and_the_work_goes_on() {
+        assert_eq!(
+            run_until_quit(1, Signalled::Never),
+            (Some(7), Signalled::Once, 1)
+        );
+    }
+
+    #[test]
+    fn a_signal_after_one_earlier_quits() {
+        assert_eq!(
+            run_until_quit(1, Signalled::Once),
+            (None, Signalled::Once, 0)
+        );
+    }
+
+    #[test]
+    fn two_signals_quit_after_one_first_step() {
+        assert_eq!(
+            run_until_quit(2, Signalled::Never),
+            (None, Signalled::Once, 1)
+        );
+    }
 }

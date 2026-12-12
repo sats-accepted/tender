@@ -120,7 +120,7 @@ check-hygiene:
     found "a private key" -E 'BEGIN ([A-Z]+ )*PRIVATE KEY( BLOCK)?-----|[xyz]prv[1-9A-HJ-NP-Za-km-z]{100,}' .
     # AGENTS.md, Networks: no recipe creates, reads or restores a mainnet seed.
     found "mainnet in a recipe or the harness" -iE \
-        'Network::Bitcoi[n]\b|(^|[^a-z])(-{1,2}chain|network)"?[[:space:]]*[=:, ][[:space:]]*"?(bitcoi[n]|mainne[t]|mai[n])"?([^:[:alnum:]_-]|$)' \
+        'Network::Bitcoi[n]\b|Network::from_[a-z_]+\([[:space:]]*"(bitcoi[n]|mainne[t]|mai[n])"|"(bitcoi[n]|mainne[t]|mai[n])"\.parse::<Network>|(^|[^[:alnum:]_-])-{1,2}mainne[t]([^[:alnum:]_-]|$)|(^|[^a-z])(-{1,2}chain|network)"?[[:space:]]*[=:, ][[:space:]]*"?(bitcoi[n]|mainne[t]|mai[n])"?([^:[:alnum:]_-]|$)|(^|[^a-z-])chain"?[[:space:]]*[=:][[:space:]]*"?(bitcoi[n]|mainne[t]|mai[n])"?([^:[:alnum:]_-]|$)' \
         justfile nix .githooks crates/regtest
     exit "$failed"
 

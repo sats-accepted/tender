@@ -88,8 +88,6 @@ impl Source for Subscription {
 struct Streaming<S> {
     events: S,
     stopping: watch::Receiver<bool>,
-    /// It told the client it fell behind, and ends.
-    lagged: bool,
 }
 
 fn sse(name: &'static str, data: &impl Serialize) -> Event {
@@ -105,15 +103,10 @@ fn streamed<S: Source + Send + 'static>(
     events: S,
     stopping: watch::Receiver<bool>,
 ) -> impl Stream<Item = Result<Event, Infallible>> + Send {
-    let streaming = Streaming {
-        events,
-        stopping,
-        lagged: false,
-    };
-    stream::unfold(streaming, |mut streaming| async move {
-        if streaming.lagged {
-            return None;
-        }
+    let streaming = Streaming { events, stopping };
+    // `None` after `lagged`: the subscription must not outlive it.
+    stream::unfold(Some(streaming), |streaming| async move {
+        let mut streaming = streaming?;
         let next = tokio::select! {
             biased;
             _ = streaming.stopping.wait_for(|stopping| *stopping) => return None,
@@ -123,12 +116,9 @@ fn streamed<S: Source + Send + 'static>(
             Next::Ended => None,
             Next::Event(event) => {
                 let (name, changed) = named(event);
-                Some((Ok(sse(name, &changed)), streaming))
+                Some((Ok(sse(name, &changed)), Some(streaming)))
             }
-            Next::Lagged(missed) => {
-                streaming.lagged = true;
-                Some((Ok(sse(EVENT_LAGGED, &Lagged { missed })), streaming))
-            }
+            Next::Lagged(missed) => Some((Ok(sse(EVENT_LAGGED, &Lagged { missed })), None)),
         }
     })
 }
@@ -163,6 +153,7 @@ pub(super) async fn subscribe(State(served): State<Served>) -> Response {
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
+    use std::sync::Arc;
 
     use futures_util::StreamExt;
     use tender_core::amount::Msat;
@@ -267,6 +258,38 @@ mod tests {
         let streamed = names(vec![PAID, Next::Lagged(3), PAID], false);
         assert_eq!(streamed.len(), 2);
         assert!(streamed[1].contains("lagged"), "{streamed:?}");
+    }
+
+    /// Listed events, with an `Arc` clone that lives as long as this source.
+    struct Holding {
+        listed: Listed,
+        _held: Arc<()>,
+    }
+
+    impl Source for Holding {
+        fn next(&mut self) -> impl Future<Output = Next> + Send {
+            self.listed.next()
+        }
+    }
+
+    #[test]
+    fn a_client_that_falls_behind_loses_its_subscription_as_it_is_told() {
+        let held = Arc::new(());
+        let source = Holding {
+            listed: Listed(vec![Next::Lagged(3), PAID].into()),
+            _held: Arc::clone(&held),
+        };
+        let (_stop, stopping) = watch::channel(false);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut stream = std::pin::pin!(streamed(source, stopping));
+            let lagged = format!("{:?}", stream.next().await.unwrap().unwrap());
+            assert!(lagged.contains("lagged"), "{lagged}");
+            assert_eq!(Arc::strong_count(&held), 1);
+            assert!(stream.next().await.is_none());
+        });
     }
 
     #[test]

@@ -131,22 +131,19 @@ impl Wallet {
     pub async fn follow_invoice(
         &self,
         payment_hash: PaymentHash,
-        mut aside: impl FnMut(FailedBack),
+        aside: impl FnMut(FailedBack),
     ) -> Result<InvoiceEnd, FollowError> {
         // Subscribed before the read, so a change between the two is not missed.
-        let mut events = self.subscribe();
-        loop {
-            let invoice = self
-                .invoice(payment_hash)
+        let events = self.subscribe();
+        let read = move || async move {
+            self.invoice(payment_hash)
                 .await
                 .map_err(FollowError::Invoice)?
-                .ok_or(FollowError::NoInvoice { payment_hash })?;
-            if let Some(end) = invoice_end(invoice.state()) {
-                return Ok(end);
-            }
-            self.unless_ended(payment_hash)?;
-            until_read(&mut events, payment_hash, seen_invoice, &mut aside).await;
-        }
+                .ok_or(FollowError::NoInvoice { payment_hash })
+                .map(|invoice| invoice_end(invoice.state()))
+        };
+        let ended = || self.events.ended();
+        follow(events, payment_hash, read, seen_invoice, aside, ended).await
     }
 
     /// Follows the send for `payment_hash` until it succeeds or fails. A send the node refused
@@ -157,29 +154,45 @@ impl Wallet {
     ///
     /// The wallet made no such send, it cannot be read, or the event loop ends first.
     pub async fn follow_send(&self, payment_hash: PaymentHash) -> Result<SendEnd, FollowError> {
-        let mut events = self.subscribe();
-        loop {
-            let payment = self
-                .payment(payment_hash)
+        let events = self.subscribe();
+        let read = move || async move {
+            self.payment(payment_hash)
                 .await
                 .map_err(FollowError::Payment)?
-                .ok_or(FollowError::NoSend { payment_hash })?;
-            if let Some(end) = send_end(payment.state) {
-                return Ok(end);
-            }
-            self.unless_ended(payment_hash)?;
-            until_read(&mut events, payment_hash, seen_send, |never| match never {}).await;
-        }
+                .ok_or(FollowError::NoSend { payment_hash })
+                .map(|payment| send_end(payment.state))
+        };
+        let ended = || self.events.ended();
+        let aside = |never: Infallible| match never {};
+        follow(events, payment_hash, read, seen_send, aside, ended).await
     }
+}
 
-    /// Fails following `payment_hash` once the event loop has ended.
-    fn unless_ended(&self, payment_hash: PaymentHash) -> Result<(), FollowError> {
-        self.events.ended().map_or(Ok(()), |source| {
-            Err(FollowError::Ended {
+/// Once `ended` names why the loop ended, passes on what `events` still holds and reads again,
+/// failing if the payment is still open.
+async fn follow<A, T, R>(
+    mut events: Subscription,
+    payment_hash: PaymentHash,
+    mut read: impl FnMut() -> R,
+    seen: impl Fn(WalletEvent, PaymentHash) -> Seen<A>,
+    mut aside: impl FnMut(A),
+    ended: impl Fn() -> Option<EventsEnded>,
+) -> Result<T, FollowError>
+where
+    R: Future<Output = Result<Option<T>, FollowError>>,
+{
+    loop {
+        if let Some(end) = read().await? {
+            return Ok(end);
+        }
+        if let Some(source) = ended() {
+            until_closed(&mut events, payment_hash, &seen, &mut aside).await;
+            return read().await?.ok_or(FollowError::Ended {
                 payment_hash,
                 source,
-            })
-        })
+            });
+        }
+        until_read(&mut events, payment_hash, &seen, &mut aside).await;
     }
 }
 
@@ -202,9 +215,30 @@ async fn until_read<A>(
     }
 }
 
+/// Passes on what `events` holds for `payment_hash` until none follow.
+async fn until_closed<A>(
+    events: &mut Subscription,
+    payment_hash: PaymentHash,
+    seen: impl Fn(WalletEvent, PaymentHash) -> Seen<A>,
+    mut aside: impl FnMut(A),
+) {
+    loop {
+        match events.next().await {
+            Next::Ended => return,
+            Next::Event(event) => {
+                if let Seen::Aside(found) = seen(event, payment_hash) {
+                    aside(found);
+                }
+            }
+            Next::Lagged(_) => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use ldk_node::lightning::events::PaymentFailureReason;
+    use tokio::sync::broadcast;
 
     use super::*;
     use crate::wait::Refusal;
@@ -286,5 +320,86 @@ mod tests {
             send_end(SendState::Succeeded { fee: Some(Msat(1)) }),
             Some(SendEnd::Succeeded { fee: Some(Msat(1)) })
         );
+    }
+
+    /// Never run: it compiles only while a follow's future is Send.
+    #[expect(dead_code, reason = "a check at compile time")]
+    fn a_follow_is_send(wallet: &Wallet) {
+        fn send<F: Send>(_: F) {}
+        send(wallet.follow_invoice(HASH, |_| {}));
+        send(wallet.follow_send(HASH));
+    }
+
+    const PAID: Paid = Paid {
+        received: Msat(1_000),
+        withheld: Msat(0),
+    };
+
+    /// Follows `HASH` over `sent` and the loop's end, reads giving `reads` then open; with the
+    /// number of reads and what it passed aside.
+    fn follow_to_loop_end(
+        sent: &[WalletEvent],
+        reads: &[Option<InvoiceEnd>],
+    ) -> (Result<InvoiceEnd, FollowError>, usize, Vec<FailedBack>) {
+        let (sender, template) = broadcast::channel(16);
+        for &event in sent {
+            sender.send(event).unwrap();
+        }
+        drop(sender);
+        let mut count = 0;
+        let read = || {
+            let read = reads.get(count).copied().flatten();
+            count += 1;
+            std::future::ready(Ok(read))
+        };
+        let mut asides = Vec::new();
+        let ended = || Some(EventsEnded::STOPPED);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let followed = runtime.block_on(follow(
+            Subscription::to(template),
+            HASH,
+            read,
+            seen_invoice,
+            |aside| asides.push(aside),
+            ended,
+        ));
+        (followed, count, asides)
+    }
+
+    #[test]
+    fn a_payment_that_ends_as_the_loop_does_is_read_as_ended() {
+        let received = WalletEvent::PaymentReceived { payment_hash: HASH };
+        let (followed, reads, _) =
+            follow_to_loop_end(&[received], &[None, Some(InvoiceEnd::Paid(PAID))]);
+        assert_eq!(followed.unwrap(), InvoiceEnd::Paid(PAID));
+        assert_eq!(reads, 2);
+        let other = WalletEvent::PaymentReceived {
+            payment_hash: OTHER,
+        };
+        let (followed, reads, _) = follow_to_loop_end(&[other], &[None, Some(InvoiceEnd::Expired)]);
+        assert_eq!(followed.unwrap(), InvoiceEnd::Expired);
+        assert_eq!(reads, 2);
+    }
+
+    #[test]
+    fn a_payment_still_open_once_the_loop_ends_fails_after_one_more_read() {
+        let refused = FailedBack::Refused(Refusal::Duplicate);
+        let failed_back = WalletEvent::FailedBack {
+            payment_hash: HASH,
+            reason: refused,
+        };
+        let (followed, reads, asides) = follow_to_loop_end(&[failed_back], &[]);
+        let Err(FollowError::Ended {
+            payment_hash: HASH,
+            source,
+        }) = followed
+        else {
+            panic!("{followed:?}");
+        };
+        assert!(std::error::Error::source(&source).is_none(), "{source:?}");
+        assert_eq!(reads, 2);
+        assert_eq!(asides, [refused]);
     }
 }

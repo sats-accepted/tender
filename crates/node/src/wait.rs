@@ -195,6 +195,12 @@ impl From<&End> for EventsEnded {
     }
 }
 
+#[cfg(test)]
+impl EventsEnded {
+    /// A loop told to stop.
+    pub(crate) const STOPPED: Self = Self { source: None };
+}
+
 impl EventsEnded {
     pub fn kind(&self) -> ErrorKind {
         ErrorKind::Transient
@@ -313,6 +319,14 @@ impl Subscription {
             Err(RecvError::Lagged(missed)) => Next::Lagged(missed),
             Err(RecvError::Closed) => Next::Ended,
         }
+    }
+}
+
+#[cfg(test)]
+impl Subscription {
+    /// A subscription to `events`, for a test to send on.
+    pub(crate) fn to(events: broadcast::Receiver<WalletEvent>) -> Self {
+        Self(events)
     }
 }
 

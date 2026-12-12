@@ -188,28 +188,27 @@ mod tests {
         }
 
         #[test]
-        fn a_named_routing_limit_wins_over_the_configured_one_and_the_default(
+        fn a_routing_limit_is_the_named_one_else_the_configured_one_else_the_default(
             given: u64,
             configured: Option<u64>,
             amount: u64,
         ) {
             let given = MaxRoutingFee(Msat(given));
             let configured = configured.map(|fee| MaxRoutingFee(Msat(fee)));
-            prop_assert_eq!(MaxRoutingFee::resolve(Some(given), configured, Msat(amount)), given);
-            if let Some(configured) = configured {
-                let resolved = MaxRoutingFee::resolve(None, Some(configured), Msat(amount));
-                prop_assert_eq!(resolved, configured);
-            }
+            let amount = Msat(amount);
+            prop_assert_eq!(MaxRoutingFee::resolve(Some(given), configured, amount), given);
+            let fallback = configured.unwrap_or_else(|| MaxRoutingFee::default_for(amount));
+            prop_assert_eq!(MaxRoutingFee::resolve(None, configured, amount), fallback);
         }
 
         #[test]
-        fn the_default_routing_limit_is_at_least_50_sat_and_grows_with_the_amount(
-            amounts: (u64, u64),
+        fn the_default_routing_limit_is_50_sat_over_1_percent_of_the_amount_rounded_down(
+            amount in prop_oneof![0..1_000_u64, any::<u64>()],
         ) {
-            let (amount, larger) = (amounts.0.min(amounts.1), amounts.0.max(amounts.1));
-            let default = MaxRoutingFee::default_for(Msat(amount));
-            prop_assert!(default.0 >= Msat(50_000));
-            prop_assert!(default.0 <= MaxRoutingFee::default_for(Msat(larger)).0);
+            let MaxRoutingFee(Msat(limit)) = MaxRoutingFee::default_for(Msat(amount));
+            let share = u128::from(limit.checked_sub(50_000).expect("at least 50 sat"));
+            prop_assert!(share * 100 <= u128::from(amount));
+            prop_assert!(u128::from(amount) < (share + 1) * 100);
         }
     }
 }

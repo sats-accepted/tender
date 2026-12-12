@@ -270,14 +270,21 @@ mod tests {
 
         #[test]
         fn an_invoice_that_ended_stays_ended_as_the_clock_runs(
-            (expires_at, now) in expiry_and_now(),
+            expires_at in proptest::option::of(time()),
+            since in time(),
             later in time(),
             paid in proptest::option::of(any_paid()),
         ) {
-            let later = now.saturating_add(later);
-            let then = state(expires_at, now, paid);
-            prop_assume!(then != InvoiceState::Open);
-            prop_assert_eq!(state(expires_at, later, paid), then);
+            let past = expires_at
+                .and_then(|expires_at| expires_at.checked_add(LATE_CLAIM))
+                .and_then(|deadline| deadline.checked_add(NANO));
+            let (now, ended) = match (paid, past) {
+                (None, None) => return Ok(()),
+                (None, Some(past)) => (past.saturating_add(since), InvoiceState::Expired),
+                (Some(paid), _) => (since, InvoiceState::Paid(paid)),
+            };
+            prop_assert_eq!(state(expires_at, now, paid), ended);
+            prop_assert_eq!(state(expires_at, now.saturating_add(later), paid), ended);
         }
 
         #[test]

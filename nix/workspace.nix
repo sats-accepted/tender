@@ -216,6 +216,13 @@ let
       }
     );
 
+  # Clippy reads only the nearest clippy.toml (checked on 1.99): a member listed here must keep its own.
+  ownLints = [
+    "crates/api"
+    "crates/core"
+    "crates/node"
+  ];
+
   # Each holds its member's check artifacts, which the lints of the members above it reuse.
   clippy = lib.genAttrs members (
     dir:
@@ -229,7 +236,9 @@ let
           member = pnameOf dir;
           devDependencies = true;
         };
-        src = srcFor [ (root + "/clippy.toml") ] (closure [ dir ] ++ closure (devDeps dir));
+        src = srcFor (
+          [ (root + "/clippy.toml") ] ++ lib.optional (lib.elem dir ownLints) (root + "/${dir}/clippy.toml")
+        ) (closure [ dir ] ++ closure (devDeps dir));
         cargoArtifacts = chain dev.args dev.deps clippy (allDeps dir);
         cargoExtraArgs = "--locked -p ${pnameOf dir}";
         cargoClippyExtraArgs = "--all-targets -- --deny warnings";

@@ -57,6 +57,13 @@ just tender balance    # in another shell
 just net-down
 ```
 
+The recipes set `TENDER_NETWORK=regtest`. Outside them, `tenderd` and its
+`init`, `restore` and `show-seed` take the network as `--network` (or
+`TENDER_NETWORK`), `regtest` or `signet`, with no default; each network's
+wallet lives in its own directory under `--data-dir`. On a signet, give
+the daemon that signet's Electrum server, RGS server and LSP (`tenderd
+--help`); `tender --network signet` then finds its socket.
+
 `just` lists every recipe.
 
 ## License

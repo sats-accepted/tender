@@ -57,6 +57,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         }
         ["env"] => {
             let project = Project::open(&state())?;
+            println!("export TENDER_NETWORK='regtest'");
             println!("export TENDER_DATA_DIR='{}'", data_dir().display());
             println!(
                 "export TENDER_ELECTRUM_URL='tcp://{}'",

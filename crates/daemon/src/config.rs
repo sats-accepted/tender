@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use clap::{Args, FromArgMatches, Subcommand};
+use tender_api::default_socket;
 use tender_core::amount::{Msat, Ppm};
 use tender_core::fee_limit::{MaxLiquidityFee, MaxRoutingFee};
 use tender_core::network::Network;
@@ -12,9 +13,6 @@ use tender_node::{
 };
 
 use crate::socket::{SocketPath, SocketPathError};
-
-/// The socket's path under `XDG_RUNTIME_DIR` when no `--socket` names one.
-const DEFAULT_SOCKET: &str = "tender/tenderd.sock";
 
 /// What the daemon's binary is asked to do: run the wallet, or one of its commands.
 #[derive(Debug)]
@@ -74,9 +72,12 @@ pub enum Command {
     ShowSeed(DataDirArgs),
 }
 
-/// The data dir a command acts on.
+/// The network and data dir a command acts on.
 #[derive(Args, Debug, Eq, PartialEq)]
 pub struct DataDirArgs {
+    /// The network the wallet runs on: regtest or signet
+    #[arg(long, env = "TENDER_NETWORK")]
+    pub network: Network,
     /// Directory holding a directory for each network's wallet
     #[arg(long, env = "TENDER_DATA_DIR")]
     pub data_dir: DataDir,
@@ -85,12 +86,15 @@ pub struct DataDirArgs {
 impl DataDirArgs {
     /// The directory of the wallet the command acts on.
     pub fn dir(&self) -> NetworkDir {
-        self.data_dir.network_dir(Network::Regtest)
+        self.data_dir.network_dir(self.network)
     }
 }
 
 #[derive(Args, Debug)]
 pub struct Config {
+    /// The network the wallet runs on: regtest or signet
+    #[arg(long, env = "TENDER_NETWORK")]
+    network: Network,
     /// Directory holding a directory for each network's wallet
     #[arg(long, env = "TENDER_DATA_DIR")]
     data_dir: DataDir,
@@ -118,7 +122,7 @@ pub struct Config {
     /// limit [default: 1% of the amount plus 50 sat]
     #[arg(long, env = "TENDER_MAX_ROUTING_FEE_MSAT")]
     max_routing_fee_msat: Option<u64>,
-    /// Unix socket the API is served on [default: `$XDG_RUNTIME_DIR/tender/tenderd.sock`]
+    /// Unix socket the API is served on [default: `$XDG_RUNTIME_DIR/tender/<network>/tenderd.sock`]
     #[arg(long, env = "TENDER_SOCKET")]
     socket: Option<SocketPath>,
 }
@@ -145,14 +149,14 @@ impl Config {
         let socket = match (self.socket, runtime_dir) {
             (Some(socket), _) => socket,
             (None, Some(dir)) => dir
-                .join(DEFAULT_SOCKET)
+                .join(default_socket(self.network))
                 .try_into()
                 .map_err(ConfigError::DefaultSocket)?,
             (None, None) => return Err(ConfigError::NoSocket),
         };
         Ok(Daemon {
             settings: Settings {
-                network: Network::Regtest,
+                network: self.network,
                 data_dir: self.data_dir,
                 electrum_url: self.electrum_url,
                 lsp: Lsp {
@@ -204,6 +208,7 @@ mod tests {
 
     fn required() -> Vec<String> {
         vec![
+            "--network=regtest".to_string(),
             "--data-dir=/wallet".to_string(),
             "--electrum-url=tcp://127.0.0.1:50001".to_string(),
             "--lsp-address=127.0.0.1:9735".to_string(),
@@ -223,7 +228,7 @@ mod tests {
     }
 
     #[test]
-    fn flags_name_the_data_dir_the_chain_source_the_lsp_the_gossip_source_and_the_fee_limits() {
+    fn flags_name_the_network_the_data_dir_the_peers_and_the_fee_limits() {
         let daemon = with(&[
             "--socket=/run/tenderd.sock",
             "--max-liquidity-fee-msat=1000000",
@@ -250,6 +255,58 @@ mod tests {
                 },
                 max_routing_fee: Some(MaxRoutingFee(Msat(5_000))),
             }
+        );
+    }
+
+    /// The settings `required()` names, but with `--network` replaced by `network`.
+    fn on_network(network: &str) -> Result<Config, clap::Error> {
+        let args: Vec<String> = required()
+            .into_iter()
+            .map(|arg| {
+                if arg.starts_with("--network=") {
+                    format!("--network={network}")
+                } else {
+                    arg
+                }
+            })
+            .collect();
+        parsed(&args.iter().map(String::as_str).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn signet_is_a_network_the_daemon_runs_on() {
+        let daemon = on_network("signet")
+            .unwrap()
+            .daemon(Some("/run/user/1000".into()))
+            .unwrap();
+        assert_eq!(daemon.settings.network, Network::Signet);
+        assert_eq!(
+            daemon.socket,
+            "/run/user/1000/tender/signet/tenderd.sock".parse().unwrap()
+        );
+    }
+
+    #[test]
+    fn a_network_the_wallet_does_not_run_on_is_refused_naming_it() {
+        let refused = on_network("testnet").err().unwrap();
+        assert_eq!(refused.kind(), ErrorKind::ValueValidation);
+        assert!(
+            refused.to_string().contains("\"testnet\" is not a network"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn the_network_is_required() {
+        let args = required();
+        let without: Vec<&str> = args
+            .iter()
+            .map(String::as_str)
+            .filter(|arg| !arg.starts_with("--network="))
+            .collect();
+        assert_eq!(
+            parsed(&without).err().unwrap().kind(),
+            ErrorKind::MissingRequiredArgument
         );
     }
 
@@ -281,11 +338,13 @@ mod tests {
     }
 
     #[test]
-    fn the_socket_defaults_under_the_runtime_dir() {
+    fn the_socket_defaults_under_the_runtime_dir_in_the_networks_directory() {
         let daemon = with(&[]).daemon(Some("/run/user/1000".into())).unwrap();
         assert_eq!(
             daemon.socket,
-            "/run/user/1000/tender/tenderd.sock".parse().unwrap()
+            "/run/user/1000/tender/regtest/tenderd.sock"
+                .parse()
+                .unwrap()
         );
     }
 
@@ -311,34 +370,57 @@ mod tests {
         ));
     }
 
-    fn data_dir(data_dir: &str) -> DataDirArgs {
+    fn data_dir(network: Network, data_dir: &str) -> DataDirArgs {
         DataDirArgs {
+            network,
             data_dir: data_dir.parse().unwrap(),
         }
     }
 
     #[test]
-    fn init_takes_the_data_dir_alone() {
+    fn init_takes_the_network_and_the_data_dir_alone() {
         assert_eq!(
-            command(&["init", "--data-dir=/wallet"]),
-            Command::Init(data_dir("/wallet"))
+            command(&["init", "--network=signet", "--data-dir=/wallet"]),
+            Command::Init(data_dir(Network::Signet, "/wallet"))
         );
     }
 
     #[test]
-    fn restore_takes_the_data_dir_alone() {
+    fn restore_takes_the_network_and_the_data_dir_alone() {
         assert_eq!(
-            command(&["restore", "--data-dir=/wallet"]),
-            Command::Restore(data_dir("/wallet"))
+            command(&["restore", "--network=signet", "--data-dir=/wallet"]),
+            Command::Restore(data_dir(Network::Signet, "/wallet"))
         );
     }
 
     #[test]
-    fn show_seed_takes_the_data_dir_alone() {
+    fn show_seed_takes_the_network_and_the_data_dir_alone() {
         assert_eq!(
-            command(&["show-seed", "--data-dir=/wallet"]),
-            Command::ShowSeed(data_dir("/wallet"))
+            command(&["show-seed", "--network=signet", "--data-dir=/wallet"]),
+            Command::ShowSeed(data_dir(Network::Signet, "/wallet"))
         );
+    }
+
+    #[test]
+    fn a_command_acts_on_its_networks_directory() {
+        assert_eq!(
+            data_dir(Network::Signet, "/wallet").dir(),
+            "/wallet"
+                .parse::<DataDir>()
+                .unwrap()
+                .network_dir(Network::Signet)
+        );
+    }
+
+    #[test]
+    fn a_command_without_a_network_is_refused() {
+        for name in ["init", "restore", "show-seed"] {
+            assert_eq!(
+                tenderd(&[name, "--data-dir=/wallet"]).err().unwrap().kind(),
+                ErrorKind::MissingRequiredArgument,
+                "{name}"
+            );
+        }
     }
 
     #[test]
@@ -364,6 +446,7 @@ mod tests {
     #[test]
     fn a_blank_data_dir_is_refused() {
         let refused = parsed(&[
+            "--network=regtest",
             "--data-dir= ",
             "--electrum-url=tcp://127.0.0.1:50001",
             "--lsp-address=127.0.0.1:9735",

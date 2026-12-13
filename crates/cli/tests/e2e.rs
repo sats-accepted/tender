@@ -66,6 +66,7 @@ impl Wallet {
         // Its stdout is not a terminal, so it prints no word.
         let init = Command::new(tenderd())
             .arg("init")
+            .env("TENDER_NETWORK", "regtest")
             .env("TENDER_DATA_DIR", &dirs.data_dir)
             .stdout(Stdio::null())
             .stderr(fs::File::create(&log)?)
@@ -165,6 +166,7 @@ fn start(
 ) -> Result<Running, Box<dyn Error>> {
     let mut daemon = Running(
         Command::new(tenderd())
+            .env("TENDER_NETWORK", "regtest")
             .env("TENDER_DATA_DIR", &dirs.data_dir)
             .env(
                 "TENDER_ELECTRUM_URL",

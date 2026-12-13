@@ -1,15 +1,23 @@
 //! Spec 01, The API: shared wire types, RFC 3339 timestamps, lowercase-hex hashes and the SSE
-//! stream parser for `tenderd`'s HTTP API.
+//! stream parser for `tenderd`'s HTTP API. Spec 01, Boundaries: the socket's default path.
 
 mod amount;
 pub mod hex;
 pub mod sse;
 pub mod time;
 
+use std::path::{Path, PathBuf};
+
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
+use tender_core::network::Network;
 
 pub use self::amount::MsatString;
+
+/// The socket's path under `XDG_RUNTIME_DIR` when none is named, for a daemon of `network`.
+pub fn default_socket(network: Network) -> PathBuf {
+    Path::new("tender").join(network.dir()).join("tenderd.sock")
+}
 
 /// Prefix of every RFC 9457 `type` URI the daemon answers.
 pub const PROBLEM_PREFIX: &str = "/problems/";
@@ -286,6 +294,18 @@ mod tests {
     use tender_core::amount::Msat;
 
     use super::*;
+
+    #[test]
+    fn each_networks_daemon_defaults_to_a_socket_in_a_directory_of_its_own() {
+        assert_eq!(
+            default_socket(Network::Regtest),
+            Path::new("tender/regtest/tenderd.sock")
+        );
+        assert_eq!(
+            default_socket(Network::Signet),
+            Path::new("tender/signet/tenderd.sock")
+        );
+    }
 
     #[test]
     fn a_payment_fee_distinguishes_absent_null_and_known() {

@@ -19,26 +19,43 @@ use domain::{
     Channel, ChannelState, Commitments, Failure, Funding, Invoice, InvoiceRequest, InvoiceState,
     Payment, PaymentRequest, PaymentState, StreamEvent,
 };
+use tender_api::default_socket;
 use tender_api::time::rfc3339;
 use tender_core::amount::Msat;
 use tender_core::balance::{DEFAULT_MAX_AGE_SECS, Freshness, MaxAge, freshness};
 use tender_core::fee_limit::MaxRoutingFee;
 use tender_core::invoice::Paid;
+use tender_core::network::Network;
 use tender_core::report::causes;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
 /// How often a follower tries a daemon that stopped.
 const RETRY: Duration = Duration::from_secs(1);
 
-/// The socket's path under `XDG_RUNTIME_DIR` when no `--socket` names one, as the daemon's.
-const DEFAULT_SOCKET: &str = "tender/tenderd.sock";
+/// The daemon's socket: `socket` if given, else `network`'s default under `runtime_dir`, the
+/// value of `XDG_RUNTIME_DIR`.
+fn socket_path(
+    socket: Option<PathBuf>,
+    network: Option<Network>,
+    runtime_dir: Option<PathBuf>,
+) -> Result<PathBuf, CliError> {
+    match (socket, network, runtime_dir) {
+        (Some(socket), _, _) => Ok(socket),
+        (None, None, _) => Err(CliError::NoNetwork),
+        (None, Some(_), None) => Err(CliError::NoSocket),
+        (None, Some(network), Some(dir)) => Ok(dir.join(default_socket(network))),
+    }
+}
 
 #[derive(Parser)]
 #[command(about = "Tender: self-custodial Lightning, a client of one LSP, through tenderd")]
 struct Cli {
-    /// The daemon's API socket [default: `$XDG_RUNTIME_DIR/tender/tenderd.sock`]
+    /// The daemon's API socket [default: `$XDG_RUNTIME_DIR/tender/<network>/tenderd.sock`]
     #[arg(long, env = "TENDER_SOCKET")]
     socket: Option<PathBuf>,
+    /// The network of the daemon's wallet, regtest or signet, for the socket's default
+    #[arg(long, env = "TENDER_NETWORK")]
+    network: Option<Network>,
     #[command(subcommand)]
     command: Command,
 }
@@ -94,6 +111,8 @@ enum CliError {
     Interrupted { path: &'static str, request: String },
     #[error("the daemon gave no Location for the {what} it made")]
     NoLocation { what: &'static str },
+    #[error("no --socket is given, nor the --network whose socket it defaults to")]
+    NoNetwork,
     #[error("no --socket is given and XDG_RUNTIME_DIR, under which it defaults, is unset")]
     NoSocket,
     #[error("printing {what}")]
@@ -509,12 +528,11 @@ async fn balance(client: &Client, max_age: MaxAge) -> Result<(), Box<dyn Error>>
 }
 
 async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
-    let socket = match cli.socket {
-        None => std::env::var_os("XDG_RUNTIME_DIR")
-            .map(|dir| PathBuf::from(dir).join(DEFAULT_SOCKET))
-            .ok_or(CliError::NoSocket)?,
-        Some(socket) => socket,
-    };
+    let socket = socket_path(
+        cli.socket,
+        cli.network,
+        std::env::var_os("XDG_RUNTIME_DIR").map(Into::into),
+    )?;
     let client = Client::new(socket);
     match cli.command {
         Command::Balance { max_age_secs } => {
@@ -720,6 +738,46 @@ mod tests {
     fn an_unknown_event_is_other_whatever_its_data() {
         let event = parse_event("channel_ready", "not json").unwrap();
         assert_eq!(seen_payment(event, "/payments/07"), Seen::Other);
+    }
+
+    #[test]
+    fn a_named_socket_wins_over_the_networks_default() {
+        let socket = socket_path(
+            Some("/tmp/w.sock".into()),
+            Some(Network::Signet),
+            Some("/run/user/1000".into()),
+        );
+        assert_eq!(socket.unwrap(), PathBuf::from("/tmp/w.sock"));
+    }
+
+    #[test]
+    fn the_socket_defaults_under_the_runtime_dir_in_the_networks_directory() {
+        for (network, path) in [
+            (
+                Network::Regtest,
+                "/run/user/1000/tender/regtest/tenderd.sock",
+            ),
+            (Network::Signet, "/run/user/1000/tender/signet/tenderd.sock"),
+        ] {
+            let socket = socket_path(None, Some(network), Some("/run/user/1000".into()));
+            assert_eq!(socket.unwrap(), PathBuf::from(path));
+        }
+    }
+
+    #[test]
+    fn no_socket_and_no_network_is_refused() {
+        assert!(matches!(
+            socket_path(None, None, Some("/run/user/1000".into())),
+            Err(CliError::NoNetwork)
+        ));
+    }
+
+    #[test]
+    fn no_socket_and_no_runtime_dir_is_refused() {
+        assert!(matches!(
+            socket_path(None, Some(Network::Regtest), None),
+            Err(CliError::NoSocket)
+        ));
     }
 
     #[test]

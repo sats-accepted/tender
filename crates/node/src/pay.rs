@@ -10,13 +10,14 @@ use std::time::Duration;
 use ldk_node::lightning::events::PaymentFailureReason;
 use ldk_node::lightning::ln::channelmanager::PaymentId;
 use ldk_node::lightning::routing::router::RouteParametersConfig;
-use ldk_node::lightning_invoice::Bolt11Invoice;
+use ldk_node::lightning_invoice::{Bolt11Invoice, Currency};
 use ldk_node::lightning_types::payment::PaymentHash;
 use ldk_node::payment::{PaymentDetails, PaymentDirection, PaymentStatus};
 use ldk_node::{Node, NodeError};
 use tender_core::amount::Msat;
 use tender_core::error::ErrorKind;
 use tender_core::fee_limit::MaxRoutingFee;
+use tender_core::network::Network;
 use tender_core::send::{self, Amount, AmountError};
 use tokio::task::{JoinError, JoinHandle};
 
@@ -135,6 +136,15 @@ pub enum PayError {
         #[source]
         source: NodeError,
     },
+    #[error(
+        "the invoice for payment {payment_hash} is of BOLT 11 currency {currency}, not of \
+         {network}, the wallet's network"
+    )]
+    OtherNetwork {
+        payment_hash: PaymentHash,
+        currency: Currency,
+        network: Network,
+    },
     #[error("payment {payment_hash} is to an invoice this wallet made")]
     OwnInvoice { payment_hash: PaymentHash },
     #[error("reading payment {payment_hash}")]
@@ -181,6 +191,7 @@ impl PayError {
             | Self::AmountMissing { .. }
             | Self::AmountZero { .. }
             | Self::Expired { .. }
+            | Self::OtherNetwork { .. }
             | Self::OwnInvoice { .. }
             | Self::Send { .. } => ErrorKind::Rule,
             Self::Duplicate { .. } | Self::DuplicateRaced { .. } | Self::NoChannel { .. } => {
@@ -263,6 +274,32 @@ fn record(payment_hash: PaymentHash, details: Option<&PaymentDetails>) -> Record
                 },
             },
         }),
+    }
+}
+
+/// The BOLT 11 currency of an invoice of `network`.
+fn currency(network: Network) -> Currency {
+    match network {
+        Network::Regtest => Currency::Regtest,
+        Network::Signet => Currency::Signet,
+    }
+}
+
+/// Refuses an invoice of `invoice_currency` unless it is `network`'s; LDK checks no invoice's
+/// currency (spec 01, Evidence).
+fn on_network(
+    payment_hash: PaymentHash,
+    network: Network,
+    invoice_currency: Currency,
+) -> Result<(), PayError> {
+    if invoice_currency == currency(network) {
+        Ok(())
+    } else {
+        Err(PayError::OtherNetwork {
+            payment_hash,
+            currency: invoice_currency,
+            network,
+        })
     }
 }
 
@@ -421,9 +458,9 @@ impl Wallet {
     ///
     /// # Errors
     ///
-    /// A send to the invoice is pending or succeeded, it is the wallet's own, the amount is
-    /// named where the invoice names its own or missing or zero where it names none, the
-    /// invoice has expired, there is no usable channel, the record of why an earlier attempt
+    /// The invoice is of another network, a send to it is pending or succeeded, it is the
+    /// wallet's own, the amount is named where the invoice names its own or missing or zero
+    /// where it names none, the invoice has expired, there is no usable channel, the record of why an earlier attempt
     /// failed cannot be removed, the node refuses the send (naming the RGS server if no snapshot
     /// could be synced), the store cannot be read, or the runtime shuts down.
     pub async fn send(
@@ -433,7 +470,9 @@ impl Wallet {
         max_fee: Option<MaxRoutingFee>,
     ) -> Result<Attempt, PayError> {
         let payment_hash = invoice.payment_hash();
-        // First, so a send repeated after its invoice expired still finds the one it repeats.
+        on_network(payment_hash, self.network, invoice.currency())?;
+        // Before the amount and expiry checks, so a send repeated after its invoice expired
+        // still finds the one it repeats.
         attempt(payment_hash, self.record(payment_hash).await?)?;
         let amount =
             send::amount(invoice.amount_milli_satoshis().map(Msat), amount).map_err(|error| {
@@ -582,6 +621,39 @@ mod tests {
             attempt(HASH, Record::Inbound),
             Err(PayError::OwnInvoice { .. })
         ));
+    }
+
+    #[test]
+    fn only_an_invoice_of_the_wallets_network_passes_and_any_other_is_refused_naming_both() {
+        let currencies = [
+            Currency::Bitcoin,
+            Currency::BitcoinTestnet,
+            Currency::Regtest,
+            Currency::Signet,
+            Currency::Simnet,
+        ];
+        for (network, own) in [
+            (Network::Regtest, Currency::Regtest),
+            (Network::Signet, Currency::Signet),
+        ] {
+            for invoice_currency in currencies.clone() {
+                let checked = on_network(HASH, network, invoice_currency.clone());
+                if invoice_currency == own {
+                    assert!(checked.is_ok(), "{network} {invoice_currency}");
+                } else {
+                    assert!(
+                        matches!(
+                            checked,
+                            Err(PayError::OtherNetwork { payment_hash, currency, network: refused })
+                                if payment_hash == HASH
+                                    && currency == invoice_currency
+                                    && refused == network
+                        ),
+                        "{network} {invoice_currency}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

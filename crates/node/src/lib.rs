@@ -28,7 +28,7 @@ pub use ldk_node::NodeError;
 pub use ldk_node::bitcoin::secp256k1::PublicKey;
 use ldk_node::config::{AnchorChannelsConfig, Config};
 pub use ldk_node::lightning::ln::msgs::SocketAddress;
-pub use ldk_node::lightning_invoice::Bolt11Invoice;
+pub use ldk_node::lightning_invoice::{Bolt11Invoice, Currency};
 pub use ldk_node::lightning_types::payment::PaymentHash;
 use ldk_node::{BuildError, Builder, ChannelDetails, Node};
 pub use lock::LockError;
@@ -128,6 +128,7 @@ fn config(settings: &Settings) -> Config {
 /// they may be awaited from any runtime. `stop` it before that runtime shuts down: a drop only
 /// begins the shutdown.
 pub struct Wallet {
+    network: Network,
     data_dir: NetworkDir,
     store: Arc<Store>,
     lsp: PublicKey,
@@ -230,6 +231,7 @@ impl Wallet {
         let store = Arc::new(store);
         let events = Events::start(&runtime, Arc::clone(&node), Arc::clone(&store));
         Ok(Self {
+            network: settings.network,
             data_dir: settings.dir(),
             store,
             lsp: settings.lsp.node_id,

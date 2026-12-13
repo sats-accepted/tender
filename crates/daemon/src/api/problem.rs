@@ -14,9 +14,12 @@ use serde_json::{Map, Value, json};
 use tender_api::{PROBLEM_PREFIX, ProblemDetails};
 use tender_core::amount::Msat;
 use tender_core::error::ErrorKind;
+use tender_core::network::Network;
 use tender_core::quote::{PaymentSizes, Refusal};
 use tender_core::report::chain;
-use tender_node::{BalanceError, ChannelsError, InvoiceError, PayError, PaymentHash, ReceiveError};
+use tender_node::{
+    BalanceError, ChannelsError, Currency, InvoiceError, PayError, PaymentHash, ReceiveError,
+};
 
 /// Maps the library's failure kind to its HTTP status.
 fn status_for(kind: ErrorKind) -> StatusCode {
@@ -119,6 +122,10 @@ pub(super) enum WalletProblem {
     NoChannel,
     NoQuotes,
     NoSnapshot,
+    OtherNetwork {
+        currency: Currency,
+        network: Network,
+    },
     OwnInvoice,
     PaymentExists {
         payment_hash: PaymentHash,
@@ -151,6 +158,7 @@ impl WalletProblem {
             Self::NoChannel => "no-channel",
             Self::NoQuotes => "no-quotes",
             Self::NoSnapshot => "no-snapshot",
+            Self::OtherNetwork { .. } => "other-network",
             Self::OwnInvoice => "own-invoice",
             Self::PaymentExists { .. } => "payment-exists",
             Self::PaymentsUnreadable => "payments-unreadable",
@@ -181,6 +189,7 @@ impl WalletProblem {
             Self::NoChannel => "The wallet has no channel yet",
             Self::NoQuotes => "The LSP sells no liquidity for now",
             Self::NoSnapshot => "No route without a snapshot of the network",
+            Self::OtherNetwork { .. } => "The invoice is of another network",
             Self::OwnInvoice => "The invoice is the wallet's own",
             Self::PaymentExists { .. } => "A send to this invoice is pending or succeeded",
             Self::PaymentsUnreadable => "The node's payments cannot be read",
@@ -240,6 +249,10 @@ impl WalletProblem {
                  answers; if the hints reach the payee, the fee limit or the channel's balance may \
                  be why."
             }
+            Self::OtherNetwork { .. } => {
+                "The invoice's BOLT 11 currency, `invoice_currency`, is not that of \
+                 `wallet_network`, the wallet's network; pay an invoice of the wallet's network."
+            }
             Self::OwnInvoice => "Pay an invoice another wallet made.",
             Self::PaymentExists { .. } => "Read the send at the path in Location.",
             Self::PaymentsUnreadable => {
@@ -296,6 +309,10 @@ impl WalletProblem {
                 ("limit_msat", msat(*limit)),
                 ("payment_sizes", sizes_value(payment_sizes)),
             ],
+            Self::OtherNetwork { currency, network } => vec![
+                ("invoice_currency", currency.to_string().into()),
+                ("wallet_network", network.to_string().into()),
+            ],
         };
         fields
             .into_iter()
@@ -324,6 +341,7 @@ impl WalletProblem {
             | Self::NoChannel
             | Self::NoQuotes
             | Self::NoSnapshot
+            | Self::OtherNetwork { .. }
             | Self::OwnInvoice
             | Self::PaymentsUnreadable
             | Self::RecordFailed
@@ -555,6 +573,12 @@ impl From<PayError> for Problem {
             PayError::NotRunning { .. }
             | PayError::ReadShutdown { .. }
             | PayError::Shutdown { .. } => problem(WalletProblem::Stopping),
+            PayError::OtherNetwork {
+                currency, network, ..
+            } => problem(WalletProblem::OtherNetwork {
+                currency: currency.clone(),
+                network: *network,
+            }),
             PayError::OwnInvoice { .. } => problem(WalletProblem::OwnInvoice),
             PayError::Payment { .. } => problem(WalletProblem::PaymentsUnreadable),
             PayError::Send { .. } => problem(WalletProblem::SendRefused),
@@ -766,6 +790,37 @@ mod tests {
                     NodeError::PaymentSendingFailed.to_string(),
                 ],
                 fields: serde_json::Map::new(),
+            }
+        );
+    }
+
+    #[test]
+    fn a_send_to_an_invoice_of_another_network_is_refused_naming_its_currency_and_the_wallets() {
+        let error = PayError::OtherNetwork {
+            payment_hash: tender_node::PaymentHash([7; 32]),
+            currency: Currency::Signet,
+            network: Network::Regtest,
+        };
+        let problem = WalletProblem::OtherNetwork {
+            currency: Currency::Signet,
+            network: Network::Regtest,
+        };
+        assert_eq!(
+            Problem::from(error).details(),
+            ProblemDetails {
+                kind: "/problems/other-network".to_string(),
+                title: problem.title().to_string(),
+                status: 422,
+                detail: problem.detail().to_string(),
+                causes: vec![format!(
+                    "the invoice for payment {} is of BOLT 11 currency tbs, not of regtest, the \
+                     wallet's network",
+                    "07".repeat(32)
+                )],
+                fields: serde_json::Map::from_iter([
+                    ("invoice_currency".to_string(), "tbs".into()),
+                    ("wallet_network".to_string(), "regtest".into()),
+                ]),
             }
         );
     }

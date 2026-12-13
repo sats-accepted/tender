@@ -387,7 +387,7 @@ the seed or other key material.
 | Two daemons of different data dirs or networks, given one socket path, start together | One of them can replace the other's socket file; the CLI reaches only the daemon that bound last. When the other stops, it removes that socket file, and neither is reachable | Unaffected; each daemon has its own network's directory |
 | A host starts a second wallet in its own process on a data dir on NFS | Nothing refuses it (Evidence) | At risk: two nodes write one store (inference) |
 | A program other than the wallet runs LDK Node on the data dir while the wallet does | Nothing refuses it (Evidence) | At risk: two nodes write one store, each over the other's channel state (inference; Open Questions) |
-| A send to an invoice of another network | Refused with `422` before the node sees it, naming the invoice's currency (BOLT 11's prefix) and the wallet's network | Unaffected; nothing moved |
+| A send to an invoice of another network | Refused with `422` before the node sees it, naming the invoice's currency, as BOLT 11's prefix gives it (`tbs` of `lntbs`), and the wallet's network | Unaffected; nothing moved |
 | A client falls behind the event stream | It is told so and disconnected; it reconnects and reads again | Unaffected |
 
 ## Constraints

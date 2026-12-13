@@ -68,8 +68,8 @@ that can dial a Unix socket.
 
 ### Processes
 
-- One daemon runs the node for a data dir, from its start until it is
-  stopped. No CLI command runs a node.
+- One daemon runs the node for a network's directory of a data dir, from
+  its start until it is stopped. No CLI command runs a node.
 - On SIGINT or SIGTERM the daemon ends its event loop, stops the node and
   exits. A signal while it starts stops the node once it has started. A
   second signal while it starts or stops exits at once, as a kill (Failure
@@ -79,6 +79,16 @@ that can dial a Unix socket.
 
 ### The data dir
 
+- The wallet runs on one network, which its configuration names: `regtest`
+  or `signet` (spec 00, Boundaries); any other name is refused as the
+  configuration is parsed, naming it. The data dir holds a directory for
+  each network a wallet has run on, named for it, `<data_dir>/<network>/`,
+  and everything the specs place in the data dir is in the configured
+  network's: the lock file, `mnemonic` (spec 02), `wallet.sqlite`, LDK
+  Node's store and its log. A wallet never opens another network's
+  directory, so a node's state is never read on a network it was not made
+  for. LDK Server lays its storage dir out the same way; LDK Node takes
+  the directory it is given (Evidence).
 - The wallet takes an exclusive lock on a lock file in the data dir, beside
   its own records, before it reads the seed. Once the seed is read and its
   records are open it holds the lock until its process ends; a start that
@@ -139,8 +149,8 @@ that can dial a Unix socket.
   removed; anything else at the path refuses the start, so a mistyped path
   never deletes a file. The daemon does this only while it holds the data
   dir's lock, so a second daemon of the same data dir is refused before it
-  reaches the socket. Daemons of different data dirs given one path can
-  both pass it when they start together (Failure Modes).
+  reaches the socket. Daemons of different data dirs or networks given one
+  path can both pass it when they start together (Failure Modes).
 - On stopping, the daemon removes its socket file.
 - The API is resources, each at its own path, read with `GET` and created
   with `POST` to its collection:
@@ -217,8 +227,8 @@ that can dial a Unix socket.
   of the wallet's is unlocked), `422` for one a rule refuses (an
   amount of zero, an amount over the most a send on chain can carry, an
   on-chain amount that is not whole satoshis, an address of another network,
-  a fee rate below 1 sat/vB, too low to replace, or under the estimate
-  without `below_estimate`, an
+  an invoice of another network (Evidence), a fee rate below 1 sat/vB, too
+  low to replace, or under the estimate without `below_estimate`, an
   amount named for an invoice that names its own or missing for one that
   names none, a send to an invoice the wallet made, a fee over its limit,
   a receive needing inbound whose amount or expiry no quote of the LSP's
@@ -332,16 +342,21 @@ The wallet's records of invoices, failed sends, splice-ins and sends on
 chain live in the data dir beside the node's store. A restore needs none
 of them (spec 02, Recovery from the mnemonic alone).
 
-The daemon's configuration names the data dir, the chain source, the LSP,
-overrides of the defaults of the liquidity-fee, routing-fee and on-chain
-fee-rate limits and of the splice-in fee share, and the API socket's path.
-It comes from flags, each
+The daemon's configuration names the network, the data dir, the chain
+source, the LSP, overrides of the defaults of the liquidity-fee, routing-fee
+and on-chain fee-rate limits and of the splice-in fee share, and the API
+socket's path. It comes from flags, each
 of which an environment variable can set instead, and from no file: a
 service manager sets either, and each value parses into the library's own
-type. The socket's path defaults to `tender/tenderd.sock` under
-`XDG_RUNTIME_DIR`, a directory that is the user's alone; with neither a path
-nor that variable the daemon refuses to start (Evidence). The CLI needs only
-the socket's path.
+type. The network has no default: a wallet runs on the network it is told
+to, and `init`, `restore` and `show-seed` take it too (spec 02). The
+socket's path defaults to `tender/<network>/tenderd.sock` under
+`XDG_RUNTIME_DIR`, a directory that is the user's alone, so daemons of two
+networks have two sockets; with neither a path nor that variable the daemon
+refuses to start (Evidence). The CLI needs only the socket's path: the one
+it is given, or else the network's default under `XDG_RUNTIME_DIR`, so a
+CLI given no path refuses the command unless it has both a network and
+that variable.
 
 The API can spend the wallet's funds. A client that can open the socket is
 trusted with everything the API does, as the user. The API never returns
@@ -368,10 +383,11 @@ the seed or other key material.
 | The wallet's store cannot be opened, is not a database, or its upgrade fails | The daemon refuses to start, naming the store and the cause; nothing is recreated | Unaffected; nothing moved |
 | The data dir is on a network filesystem | The store may fail to open, refusing the start, or lose records: SQLite's write-ahead log does not work over one (Evidence) | At risk: the wallet's records, not the node's funds |
 | The wallet's store has a newer schema than the wallet knows | The daemon refuses to start, naming both versions | Unaffected; nothing moved |
-| A second daemon starts on the same data dir | It refuses to start, naming the data dir's lock file | Unaffected; nothing moved |
-| Two daemons of different data dirs, given one socket path, start together | One of them can replace the other's socket file; the CLI reaches only the daemon that bound last. When the other stops, it removes that socket file, and neither is reachable | Unaffected; each daemon has its own data dir |
+| A second daemon starts on the same data dir and network | It refuses to start, naming the data dir's lock file | Unaffected; nothing moved |
+| Two daemons of different data dirs or networks, given one socket path, start together | One of them can replace the other's socket file; the CLI reaches only the daemon that bound last. When the other stops, it removes that socket file, and neither is reachable | Unaffected; each daemon has its own network's directory |
 | A host starts a second wallet in its own process on a data dir on NFS | Nothing refuses it (Evidence) | At risk: two nodes write one store (inference) |
 | A program other than the wallet runs LDK Node on the data dir while the wallet does | Nothing refuses it (Evidence) | At risk: two nodes write one store, each over the other's channel state (inference; Open Questions) |
+| A send to an invoice of another network | Refused with `422` before the node sees it, naming the invoice's currency (BOLT 11's prefix) and the wallet's network | Unaffected; nothing moved |
 | A client falls behind the event stream | It is told so and disconnected; it reconnects and reads again | Unaffected |
 
 ## Constraints
@@ -598,6 +614,32 @@ its BOLT11 send, read on 2026-11-19, and the lines cited at LDK Node
   invoice's expiry and the longest one allowed.
 - Server-Sent Events: the HTML Living Standard, "Server-sent events"
   (`text/event-stream`), served over plain HTTP.
+- Read 2026-12-13. LDK Server `ba5c446`, on the fork's `wallet-0.3`
+  (spec 00, Evidence), puts each network's state in a directory under its
+  storage dir named for the network, `storage_dir.join("signet")` and so
+  on, and gives LDK Node that directory as `storage_dir_path`, its log and
+  macaroons beside it (`ldk-server/src/main.rs:110-156`). Its seed stays
+  in the storage dir itself (`main.rs:299`), where the wallet keeps one
+  mnemonic per network instead (spec 02).
+- Read 2026-12-13, at LDK Node `21aee69`. LDK Node takes
+  `Config::storage_dir_path` as given and opens its store at `fs_store`
+  under it (`build_with_fs_store`, `src/builder.rs:826-827`), and writes its
+  log to `ldk_node.log` there by default (`src/builder.rs:2748`,
+  `src/config.rs:134`). It checks a network only when it loads the on-chain
+  wallet, against BDK's record (`.check_network(config.network)`,
+  `src/builder.rs:1847`).
+- Read 2026-12-13, at LDK Node `21aee69` on rust-lightning `d94367cbb`.
+  Neither checks a BOLT11 invoice's currency before sending: LDK Node's
+  `Bolt11Payment::send` and `send_using_amount` go to `send_internal`, which
+  checks for a duplicate and the amount (`src/payment/bolt11.rs:157-258`,
+  267-318), and LDK's `pay_for_bolt11_invoice` checks the amount and routes
+  (`lightning/src/ln/outbound_payment.rs:1058-1111`). BOLT 11,
+  "Human-Readable Part": the prefix is "`ln` + BIP-0173 currency prefix
+  (e.g. `lnbc` for Bitcoin mainnet, `lntb` for Bitcoin testnet, `lntbs` for
+  Bitcoin signet, and `lnbcrt` for Bitcoin regtest)", and a writer "MUST
+  encode `prefix` using the currency required for successful payment". bkb
+  `bkb_lookup_bolt 11`. Inference: an invoice of another network cannot be
+  paid on the wallet's, and only the wallet refuses it.
 
 ## Open Questions
 

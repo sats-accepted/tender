@@ -41,6 +41,14 @@ encryption does, and BIP39 makes every passphrase yield a valid wallet
 (Evidence), so a mistyped one at restore shows an empty wallet and no
 error.
 
+**Rejected: one mnemonic for every network.** LDK Server keeps one seed
+beside its networks' directories (spec 01, Evidence). The node key does not
+depend on the network (What the mnemonic determines), so one mnemonic would
+give a wallet the same node ID on every network, and a test wallet's file
+would be the one a mainnet wallet spends from. A mnemonic per network keeps
+each network's keys apart, and a test network's file is never a mainnet
+seed (AGENTS.md, Networks).
+
 **Rejected: show-seed through the API.** The API never returns key material
 (spec 01, Boundaries), and every client that can open the socket would be
 one that can read the seed.
@@ -71,8 +79,11 @@ channel open, for what that API gives from the seed alone.
   valid phrase of 12 to 24 words, so a phrase from another wallet keeps its
   length. The node's entropy is its BIP39 seed
   (`NodeEntropy::from_bip39_mnemonic`), and every key below derives from it.
-- The mnemonic lives in the data dir as the file `mnemonic`: the phrase and
-  a newline, mode 0400, in a data dir that init and restore leave 0700.
+- The mnemonic lives in the network's directory of the data dir (spec 01,
+  The data dir) as the file `mnemonic`: the phrase and a newline, mode
+  0400, in a directory that init and restore leave 0700. Each network has
+  its own. Below, "the data dir" is the network's directory,
+  `<data_dir>/<network>/`.
 - A start reads `mnemonic` after it takes the data dir's lock (spec 01). A
   file whose mode lets other users read or write it, any group or other bit
   set, refuses the start before its phrase is read, naming the file and its
@@ -94,16 +105,17 @@ channel open, for what that API gives from the seed alone.
   randomness; `tenderd restore` reads a phrase from standard input: one
   line with echo off when standard input is a terminal, discarding what
   is pending there as echo goes off and comes back on, and up to 1 KiB
-  otherwise. Each takes the data dir as the daemon does and does not start
-  the node.
+  otherwise. Each takes `--network` and `--data-dir` as the daemon does,
+  acts on that network's directory alone, names the network in what it
+  prints, and does not start the node.
 - Each refuses, naming the data dir, unless the data dir is missing or
   holds nothing but the wallet's lock file and `mnemonic.tmp`, and holds
   the lock while it writes. A data dir with a node store and no `mnemonic`
   is refused with the rest: a new mnemonic would not match its channels.
-- Each creates the data dir, or sets it, 0700, removes a `mnemonic.tmp` an
-  earlier run left, writes the mnemonic to a new `mnemonic.tmp`, syncs it,
-  renames it to `mnemonic` and syncs the directory. A start never reads a
-  partial file.
+- Each creates the data dir 0700, and `<data_dir>` 0700 with it if
+  missing, or sets an existing data dir 0700, removes a `mnemonic.tmp` an earlier run left,
+  writes the mnemonic to a new `mnemonic.tmp`, syncs it, renames it to
+  `mnemonic` and syncs the directory. A start never reads a partial file.
 - Init then prints the words, numbered, if standard output is a terminal,
   as show-seed does. Otherwise it prints no word and names show-seed. The
   words are printed only once they are on disk.
@@ -113,8 +125,9 @@ channel open, for what that API gives from the seed alone.
 
 ### Show-seed
 
-- `tenderd show-seed` takes the data dir as the daemon does and prints the
-  mnemonic's words, numbered, to standard output. It refuses before it reads
+- `tenderd show-seed` takes `--network` and `--data-dir` as the daemon
+  does, names the network, and prints the words of that network's mnemonic,
+  numbered, to standard output. It refuses before it reads
   the file unless standard output is a terminal, and refuses a file open to
   other users as a start does.
 - It reads the file without the data dir's lock, whether or not a daemon
@@ -401,8 +414,10 @@ cited reads the same at the wallet's pin, LDK Node `681da29` on LDK
   until it does.
 - **The mnemonic file's owner and the data dir's mode.** A start refuses a
   mnemonic whose mode lets other users in, but not one another user owns,
-  nor one in a data dir whose mode lets other users replace it. Init and
-  restore leave the data dir 0700; nothing holds it there afterwards.
+  nor one in a data dir, or a `<data_dir>` above it, whose mode lets other
+  users replace it. Init and restore leave the data dir 0700, and
+  `<data_dir>` only if they create it; nothing holds either there
+  afterwards.
   Settled by checking the owner against the process's user and the data
   dir's mode, as for the file, if a case calls for it.
 - **The mobile keystore.** Which platform store holds the mnemonic and how

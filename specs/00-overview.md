@@ -336,6 +336,17 @@ delivery service: the server its webhook points at, which checks the LSP's
 signature on each notification and passes it to the mobile OS's push
 service.
 
+The wallet runs on the network its configuration names, regtest or a
+signet (spec 01, The data dir). Any signet: every signet has one genesis
+block (BIP 325), so LDK's chain hash, which is the genesis block's, is the
+same on all of them, and LDK's checks of a peer's `init` and of an RGS
+snapshot cannot tell one signet's from another's (Evidence). Every signet's
+invoices share one BOLT11 prefix too. Which signet the wallet is on,
+Mutinynet among them, is the one its chain source, RGS server and LSP
+serve; nothing in the wallet or LDK tells one signet from another, so
+keeping the three on one signet is left to whoever configures them
+(inference from the checks above).
+
 ### Beyond the BOLTs and bLIPs
 
 What the wallet and the LSP do on the wire that no merged BOLT or bLIP
@@ -1198,6 +1209,25 @@ read on 2026-11-22 or later say so.
   `max_htlc_value_in_flight_msat` too small" and no upper bound. A search
   of the BOLTs and bLIPs pull
   requests and issues found nothing for a row marked "None found".
+- Read 2026-12-13. BIP 325, "Genesis Block and Message Start": "The genesis
+  block is the same for all signet networks, whereas the message start is
+  defined as the first four bytes of the sha256d of the challenge script
+  as a single data push (see below)";
+  its hash is
+  `00000008819873e925422c1ff0f99f7cc9bbb232af63a077a480a3633bee1ef6`. bkb
+  `bkb_lookup_bip 325`. BOLT 2, "The `open_channel` Message": "The
+  `chain_hash` value denotes the exact blockchain that the opened channel
+  will reside within. This is usually the genesis hash of the respective
+  blockchain." bkb `bkb_search`, BOLT 2. rust-bitcoin 0.32.102, which the
+  wallet's `Cargo.lock` resolves, makes `ChainHash::SIGNET` that genesis
+  hash (`src/blockdata/constants.rs:212-215`, 226-233). At rust-lightning
+  `d94367cbb`, the channel manager's chains are its one chain hash
+  (`get_chain_hashes`, `lightning/src/ln/channelmanager.rs:18025-18027`),
+  a peer whose `init` names networks, none of them its own, is disconnected
+  (`lightning/src/ln/peer_handler.rs:2283-2299`), and an RGS snapshot whose
+  chain hash is not the network graph's is refused
+  (`lightning-rapid-gossip-sync/src/processing.rs:81-90`). BOLT 11's signet
+  prefix is `lntbs` (spec 01, Evidence).
 
 ## Open Questions
 
@@ -1296,3 +1326,6 @@ read on 2026-11-22 or later say so.
   when a surface asks.
 - **Trampoline.** Phoenix routes through its LSP and needs no gossip. Whether
   LDK's trampoline support would let the wallet skip RGS is unchecked.
+- **Mainnet.** It is not one of the wallet's networks (Boundaries). What
+  must hold first includes a copy of the channel state (spec 02, Open
+  Questions). Settled by adding it to the networks once that holds.

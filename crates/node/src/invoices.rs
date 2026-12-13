@@ -206,7 +206,7 @@ fn state_of(node: &Node, bolt11: &Bolt11Invoice) -> Result<CoreState, InvoiceErr
 }
 
 /// The invoice for `payment_hash` the wallet made, as it is now; blocking.
-fn read(
+pub(crate) fn read(
     node: &Node,
     store: &Store,
     payment_hash: PaymentHash,

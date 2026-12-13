@@ -2,6 +2,8 @@
 //! configuration is pure and tested, the rest only calls LDK Node.
 
 mod balance;
+#[cfg(test)]
+mod bench;
 mod channels;
 mod follow;
 mod invoices;

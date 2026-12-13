@@ -175,6 +175,10 @@ test:
 test-one name:
     cargo test --workspace {{quote(name)}}
 
+# Benchmark FilesystemStoreV2 + wallet.sqlite scaling at P = 100, 1_000, 5_000
+bench-store:
+    cargo test --release -p tender-node bench::store_scaling -- --ignored --nocapture --test-threads=1
+
 # Run tests on a random proptest seed, or the one given, with more cases (e.g. just test-explore 100000)
 test-explore cases="10000" seed="":
     #!/usr/bin/env bash

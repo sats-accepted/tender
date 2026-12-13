@@ -368,6 +368,23 @@ impl Store {
         .unwrap();
     }
 
+    /// Inserts `rows` into `invoices` in one transaction; panics on error.
+    #[cfg(test)]
+    pub(crate) fn seed_invoices(&self, rows: &[(PaymentHash, String)]) {
+        self.run(Operation::ListInvoices, |connection| {
+            let tx = connection.unchecked_transaction()?;
+            {
+                let mut stmt =
+                    tx.prepare("INSERT INTO invoices (payment_hash, bolt11) VALUES (?1, ?2)")?;
+                rows.iter().try_for_each(|(hash, bolt11)| {
+                    stmt.execute(params![hash.0, bolt11]).map(drop)
+                })?;
+            }
+            tx.commit()
+        })
+        .unwrap();
+    }
+
     /// The payment hash of every invoice the wallet made.
     pub(crate) fn invoices(&self) -> Result<Vec<PaymentHash>, StoreError> {
         self.run(Operation::ListInvoices, |connection| {

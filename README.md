@@ -15,7 +15,8 @@ inbound liquidity from an LSP running
 [LDK Server](https://github.com/lightningdevkit/ldk-server), bought over
 LSPS2 (bLIP-52).
 
-**Status: in development, on regtest.** Do not use it with mainnet funds.
+**Status: in development, on regtest; it has run on a signet.** Do not use
+it with mainnet funds.
 
 ## Reading
 
@@ -60,9 +61,20 @@ just net-down
 The recipes set `TENDER_NETWORK=regtest`. Outside them, `tenderd` and its
 `init`, `restore` and `show-seed` take the network as `--network` (or
 `TENDER_NETWORK`), `regtest` or `signet`, with no default; each network's
-wallet lives in its own directory under `--data-dir`. On a signet, give
-the daemon that signet's Electrum server, RGS server and LSP (`tenderd
---help`); `tender --network signet` then finds its socket.
+wallet lives in its own directory under `--data-dir`.
+
+To run a wallet on a signet, `just binaries` builds both binaries into
+`.bin/`. Give the daemon that signet's Electrum server, RGS server and
+LSP, as flags or their `TENDER_` variables (`tenderd --help`):
+
+```sh
+just binaries
+export TENDER_NETWORK=signet TENDER_DATA_DIR=<dir>
+.bin/tenderd/bin/tenderd init        # create the signet wallet, once
+.bin/tenderd/bin/tenderd --electrum-url tcp://<host>:<port> --rgs-url <url> \
+    --lsp-node-id <node id> --lsp-address <host>:<port>
+.bin/tender/bin/tender balance       # in another shell, with TENDER_NETWORK=signet
+```
 
 `just` lists every recipe.
 

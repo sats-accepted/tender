@@ -209,6 +209,12 @@ update-flake *inputs:
 rebuilds file:
     @{{quote(justfile_directory())}}/nix/rebuilds.sh {{quote(file)}}
 
+# Build tenderd and tender for a network the harness does not run, as .bin/tenderd/bin/tenderd and .bin/tender/bin/tender
+binaries:
+    mkdir -p .bin
+    nix build .#tenderd --out-link .bin/tenderd
+    nix build .#tender --out-link .bin/tender
+
 # Build the regtest network's images and load those Docker lacks; a tag is its configuration's hash
 images:
     #!/usr/bin/env bash

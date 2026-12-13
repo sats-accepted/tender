@@ -315,8 +315,8 @@ fmt-nix:
 nix-files:
     @git ls-files -co --exclude-standard '*.nix' | while read -r f; do [ ! -e "$f" ] || echo "$f"; done
 
-# Untracked files a worktree links from the main checkout: one plan tracks them all
-wt_links := ".claude/settings.local.json .isolate PLAN.md"
+# Untracked files a worktree links from the main checkout; a file tools rewrite by rename must not be one
+wt_links := ".claude/settings.local.json .isolate"
 
 # Worktree at .worktrees/<branch> (branch reused, else made from base), local files linked, direnv allowed
 wt branch base="HEAD":

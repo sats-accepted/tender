@@ -30,9 +30,10 @@ public and permanent: code, specs, commit messages and their history.
 `specs/template.md`, mechanisms only. `PLAN.md` (what ships next, and what
 waits for later) sits at the root because it is not a spec and decays on
 purpose. It is not in git: ticking a step or rewriting the plan is an edit,
-never a commit, and `just wt` links the one file into every worktree. A
-reason that must outlast the plan goes in the spec it changes, and what is
-undecided goes in the owning spec's Open Questions.
+never a commit, and it lives only in the main checkout: sessions start there
+and work in a worktree by path. A reason that must outlast the plan goes in
+the spec it changes, and what is undecided goes in the owning spec's Open
+Questions.
 Start at `specs/00-overview.md`, and read the owning spec before changing code
 it describes.
 

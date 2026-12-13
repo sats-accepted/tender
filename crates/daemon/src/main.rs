@@ -2,6 +2,8 @@
 //! on a Unix socket until a signal stops it, and decides nothing.
 
 mod api;
+#[cfg(test)]
+mod bench;
 mod config;
 mod mnemonic;
 mod socket;

@@ -179,6 +179,13 @@ test-one name:
 bench-store:
     cargo test --release -p tender-node bench::store_scaling -- --ignored --nocapture --test-threads=1
 
+# Benchmark hot-path HTTP handlers, hex decoding, and BOLT11 parse/re-encode overhead
+bench-api:
+    cargo test --release -p tender-daemon bench::hot_path -- --ignored --nocapture --test-threads=1
+
+# Run both Rust performance benchmark suites
+bench: bench-store bench-api
+
 # Run tests on a random proptest seed, or the one given, with more cases (e.g. just test-explore 100000)
 test-explore cases="10000" seed="":
     #!/usr/bin/env bash

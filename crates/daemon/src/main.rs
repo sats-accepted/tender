@@ -17,7 +17,7 @@ use rustix::fs::Mode;
 use socket::{SocketError, SocketPath};
 use tender_core::report::causes;
 use tender_node::{
-    DataDir, PhraseError, ReadMnemonicError, Settings, StartError, StopError, Wallet,
+    NetworkDir, PhraseError, ReadMnemonicError, Settings, StartError, StopError, Wallet,
     WriteMnemonicError,
 };
 use tokio::runtime::Handle;
@@ -48,9 +48,9 @@ enum DaemonError {
     #[error("the phrase given is not a mnemonic")]
     Phrase(#[source] PhraseError),
     #[error("quit before the wallet in {data_dir} had started")]
-    QuitStarting { data_dir: DataDir },
+    QuitStarting { data_dir: NetworkDir },
     #[error("quit before the wallet in {data_dir} had stopped")]
-    QuitStopping { data_dir: DataDir },
+    QuitStopping { data_dir: NetworkDir },
     #[error("reading the wallet's words")]
     Read(#[source] ReadMnemonicError),
     #[error("reading the phrase from standard input: the reader did not finish")]
@@ -69,13 +69,13 @@ enum DaemonError {
     },
     #[error("showing the words of the wallet in {data_dir}")]
     Show {
-        data_dir: DataDir,
+        data_dir: NetworkDir,
         #[source]
         source: io::Error,
     },
     #[error("showing the words of the wallet just created in {data_dir}")]
     ShowCreated {
-        data_dir: DataDir,
+        data_dir: NetworkDir,
         #[source]
         source: io::Error,
     },
@@ -84,7 +84,7 @@ enum DaemonError {
     #[error("starting the wallet")]
     Start(#[source] StartError),
     #[error("stopping the wallet in {data_dir}: the API still holds it")]
-    StillServed { data_dir: DataDir },
+    StillServed { data_dir: NetworkDir },
     #[error("stopping the wallet")]
     Stop(#[source] StopError),
 }
@@ -186,7 +186,7 @@ async fn start(
     until_quit(signals, signalled, starting, stopping)
         .await
         .ok_or_else(|| DaemonError::QuitStarting {
-            data_dir: settings.data_dir.clone(),
+            data_dir: settings.dir(),
         })?
         .map_err(DaemonError::Start)
 }
@@ -271,18 +271,18 @@ async fn run(daemon: Daemon) -> Result<(), DaemonError> {
         ServeOutcome::Failed(error) => Some(error),
         ServeOutcome::Quit => {
             return Err(DaemonError::QuitStopping {
-                data_dir: settings.data_dir.clone(),
+                data_dir: settings.dir(),
             });
         }
     };
     eprintln!("tenderd: stopping");
     let wallet = Arc::into_inner(wallet).ok_or_else(|| DaemonError::StillServed {
-        data_dir: settings.data_dir.clone(),
+        data_dir: settings.dir(),
     })?;
     until_quit(&mut signals, &mut signalled, wallet.stop(), || {})
         .await
         .ok_or_else(|| DaemonError::QuitStopping {
-            data_dir: settings.data_dir.clone(),
+            data_dir: settings.dir(),
         })?
         .map_err(DaemonError::Stop)?;
     failed.map_or(Ok(()), Err)
@@ -293,15 +293,15 @@ fn main() -> ExitCode {
     rustix::process::umask(Mode::RWXG | Mode::RWXO);
     let config = match Tenderd::parse() {
         Tenderd::Command(Command::Init(args)) => {
-            return reported(mnemonic::init(&args.data_dir, mnemonic::stdout()));
+            return reported(mnemonic::init(&args.dir(), mnemonic::stdout()));
         }
         Tenderd::Command(Command::Restore(args)) => {
             return reported(
-                mnemonic::phrase().and_then(|phrase| mnemonic::restore(&args.data_dir, &phrase)),
+                mnemonic::phrase().and_then(|phrase| mnemonic::restore(&args.dir(), &phrase)),
             );
         }
         Tenderd::Command(Command::ShowSeed(args)) => {
-            return reported(mnemonic::show_seed(&args.data_dir, mnemonic::stdout()));
+            return reported(mnemonic::show_seed(&args.dir(), mnemonic::stdout()));
         }
         Tenderd::Run(config) => config,
     };

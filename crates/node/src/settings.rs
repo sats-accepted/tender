@@ -8,6 +8,7 @@ use std::str::FromStr;
 use ldk_node::bitcoin::secp256k1::PublicKey;
 use ldk_node::lightning::ln::msgs::SocketAddress;
 use tender_core::fee_limit::{MaxLiquidityFee, MaxRoutingFee};
+use tender_core::network::Network;
 
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum SettingsError {
@@ -19,7 +20,7 @@ pub enum SettingsError {
     RgsUrl { url: String },
 }
 
-/// The directory holding the mnemonic and the node's state; never blank.
+/// The directory holding a directory per network; never blank.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DataDir(String);
 
@@ -50,9 +51,44 @@ impl AsRef<str> for DataDir {
 }
 
 impl DataDir {
-    /// The path of the file `name` in the data dir.
+    /// The directory of `network`'s wallet in the data dir (spec 01, The data dir).
+    pub fn network_dir(&self, network: Network) -> NetworkDir {
+        let path = Path::new(&self.0).join(network.dir());
+        NetworkDir {
+            network,
+            // Both parts are UTF-8, so the display loses nothing.
+            path: path.display().to_string(),
+        }
+    }
+}
+
+/// One network's directory in the data dir, holding its wallet's mnemonic, records and node.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NetworkDir {
+    network: Network,
+    path: String,
+}
+
+impl fmt::Display for NetworkDir {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.path)
+    }
+}
+
+impl AsRef<Path> for NetworkDir {
+    fn as_ref(&self) -> &Path {
+        Path::new(&self.path)
+    }
+}
+
+impl NetworkDir {
+    pub fn network(&self) -> Network {
+        self.network
+    }
+
+    /// The path of the file `name` in the network's directory.
     pub(crate) fn file(&self, name: &str) -> PathBuf {
-        Path::new(&self.0).join(name)
+        Path::new(&self.path).join(name)
     }
 }
 
@@ -150,10 +186,12 @@ impl fmt::Display for Lsp {
     }
 }
 
-/// Where the wallet keeps its state, what it connects to, the most a receive pays the LSP, and
-/// any routing-fee limit overriding the default for a send that names none.
+/// The network the wallet runs on, where it keeps its state, what it connects to, the most a
+/// receive pays the LSP, and any routing-fee limit overriding the default for a send that names
+/// none.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Settings {
+    pub network: Network,
     pub data_dir: DataDir,
     pub electrum_url: ElectrumUrl,
     pub lsp: Lsp,
@@ -164,12 +202,23 @@ pub struct Settings {
     pub max_routing_fee: Option<MaxRoutingFee>,
 }
 
+impl Settings {
+    /// The directory of the configured network's wallet.
+    pub fn dir(&self) -> NetworkDir {
+        self.data_dir.network_dir(self.network)
+    }
+}
+
 impl fmt::Display for Settings {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "data dir {}, Electrum {}, LSP {}, RGS {}",
-            self.data_dir, self.electrum_url, self.lsp, self.rgs_url
+            "{} in {}, Electrum {}, LSP {}, RGS {}",
+            self.network,
+            self.dir(),
+            self.electrum_url,
+            self.lsp,
+            self.rgs_url
         )?;
         self.rgs_timeout
             .map_or(Ok(()), |timeout| write!(f, " within {timeout}"))?;
@@ -190,6 +239,20 @@ mod tests {
                 dir: dir.to_string(),
             });
             assert_eq!(dir.parse::<DataDir>(), refused);
+        }
+    }
+
+    #[test]
+    fn each_networks_directory_is_named_for_it_in_the_data_dir() {
+        let data_dir: DataDir = "/wallet".parse().unwrap();
+        for (network, dir) in [
+            (Network::Regtest, "/wallet/regtest"),
+            (Network::Signet, "/wallet/signet"),
+        ] {
+            let network_dir = data_dir.network_dir(network);
+            assert_eq!(network_dir.as_ref(), Path::new(dir));
+            assert_eq!(network_dir.to_string(), dir);
+            assert_eq!(network_dir.network(), network);
         }
     }
 

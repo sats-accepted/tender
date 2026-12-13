@@ -6,7 +6,10 @@ use std::path::PathBuf;
 use clap::{Args, FromArgMatches, Subcommand};
 use tender_core::amount::{Msat, Ppm};
 use tender_core::fee_limit::{MaxLiquidityFee, MaxRoutingFee};
-use tender_node::{DataDir, ElectrumUrl, Lsp, PublicKey, RgsUrl, Settings, SocketAddress};
+use tender_core::network::Network;
+use tender_node::{
+    DataDir, ElectrumUrl, Lsp, NetworkDir, PublicKey, RgsUrl, Settings, SocketAddress,
+};
 
 use crate::socket::{SocketPath, SocketPathError};
 
@@ -74,14 +77,21 @@ pub enum Command {
 /// The data dir a command acts on.
 #[derive(Args, Debug, Eq, PartialEq)]
 pub struct DataDirArgs {
-    /// Directory holding the mnemonic and the node's state
+    /// Directory holding a directory for each network's wallet
     #[arg(long, env = "TENDER_DATA_DIR")]
     pub data_dir: DataDir,
 }
 
+impl DataDirArgs {
+    /// The directory of the wallet the command acts on.
+    pub fn dir(&self) -> NetworkDir {
+        self.data_dir.network_dir(Network::Regtest)
+    }
+}
+
 #[derive(Args, Debug)]
 pub struct Config {
-    /// Directory holding the mnemonic and the node's state
+    /// Directory holding a directory for each network's wallet
     #[arg(long, env = "TENDER_DATA_DIR")]
     data_dir: DataDir,
     /// Electrum server the node syncs from, as `tcp://host:port`
@@ -142,6 +152,7 @@ impl Config {
         };
         Ok(Daemon {
             settings: Settings {
+                network: Network::Regtest,
                 data_dir: self.data_dir,
                 electrum_url: self.electrum_url,
                 lsp: Lsp {
@@ -224,6 +235,7 @@ mod tests {
         assert_eq!(
             daemon.settings,
             Settings {
+                network: Network::Regtest,
                 data_dir: "/wallet".parse().unwrap(),
                 electrum_url: "tcp://127.0.0.1:50001".parse().unwrap(),
                 lsp: Lsp {

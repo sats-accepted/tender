@@ -4,7 +4,7 @@ use std::fs::{DirBuilder, File, TryLockError};
 use std::io;
 use std::os::unix::fs::DirBuilderExt;
 
-use crate::DataDir;
+use crate::NetworkDir;
 
 /// The file whose lock makes a wallet the data dir's only one; beside the wallet's records.
 pub(crate) const LOCK_FILE: &str = "wallet.lock";
@@ -13,7 +13,7 @@ pub(crate) const LOCK_FILE: &str = "wallet.lock";
 pub enum LockError {
     #[error("creating the data dir {data_dir}")]
     CreateDataDir {
-        data_dir: DataDir,
+        data_dir: NetworkDir,
         #[source]
         source: io::Error,
     },
@@ -35,7 +35,7 @@ pub enum LockError {
 
 /// Locks the data dir, creating it 0700 if it is missing; blocking. The lock lasts as long as
 /// the file is open.
-pub(crate) fn locked(data_dir: &DataDir) -> Result<File, LockError> {
+pub(crate) fn locked(data_dir: &NetworkDir) -> Result<File, LockError> {
     DirBuilder::new()
         .recursive(true)
         .mode(0o700)

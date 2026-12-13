@@ -9,7 +9,7 @@ use std::str::FromStr;
 use ldk_node::bip39::{self, Language, WordCount};
 use ldk_node::entropy::NodeEntropy;
 
-use crate::DataDir;
+use crate::NetworkDir;
 use crate::lock::{self, LOCK_FILE, LockError};
 
 /// The mnemonic's file in the data dir.
@@ -104,14 +104,14 @@ pub enum WriteMnemonicError {
     Generate(#[source] bip39::Error),
     #[error("listing the data dir {data_dir}")]
     List {
-        data_dir: DataDir,
+        data_dir: NetworkDir,
         #[source]
         source: io::Error,
     },
     #[error(transparent)]
     Lock(LockError),
     #[error("the data dir {data_dir} holds {entry}; a wallet is made only in an empty one")]
-    NotEmpty { data_dir: DataDir, entry: String },
+    NotEmpty { data_dir: NetworkDir, entry: String },
     #[error("removing {path}, left by an earlier write")]
     RemoveTemp {
         path: String,
@@ -126,13 +126,13 @@ pub enum WriteMnemonicError {
     },
     #[error("making the data dir {data_dir} the user's alone")]
     SetMode {
-        data_dir: DataDir,
+        data_dir: NetworkDir,
         #[source]
         source: io::Error,
     },
     #[error("syncing the data dir {data_dir}; its mnemonic is written but may not survive a crash")]
     SyncDataDir {
-        data_dir: DataDir,
+        data_dir: NetworkDir,
         #[source]
         source: io::Error,
     },
@@ -156,7 +156,7 @@ impl Mnemonic {
     /// # Errors
     ///
     /// As [`Mnemonic::write`].
-    pub fn create(data_dir: &DataDir) -> Result<Self, WriteMnemonicError> {
+    pub fn create(data_dir: &NetworkDir) -> Result<Self, WriteMnemonicError> {
         let mnemonic = bip39::Mnemonic::generate_in(Language::English, WordCount::Words12)
             .map(Self)
             .map_err(WriteMnemonicError::Generate)?;
@@ -171,7 +171,7 @@ impl Mnemonic {
     ///
     /// The data dir holds LDK Node's raw seed or no mnemonic, or the file is open to other
     /// users, cannot be read or is not a valid phrase.
-    pub fn read(data_dir: &DataDir) -> Result<Self, ReadMnemonicError> {
+    pub fn read(data_dir: &NetworkDir) -> Result<Self, ReadMnemonicError> {
         let seed = data_dir.file(RAW_SEED);
         match fs::symlink_metadata(&seed) {
             Ok(_) => {
@@ -226,7 +226,7 @@ impl Mnemonic {
     ///
     /// The data dir cannot be locked or listed, already holds a mnemonic or anything else, or
     /// the file cannot be written, renamed or synced.
-    pub fn write(&self, data_dir: &DataDir) -> Result<(), WriteMnemonicError> {
+    pub fn write(&self, data_dir: &NetworkDir) -> Result<(), WriteMnemonicError> {
         let _lock = lock::locked(data_dir).map_err(WriteMnemonicError::Lock)?;
         let list = |source| WriteMnemonicError::List {
             data_dir: data_dir.clone(),
@@ -375,9 +375,36 @@ mod tests {
     }
 
     #[test]
+    fn a_create_makes_a_missing_data_dir_and_its_network_dir_the_users_alone() {
+        let dir = TempDataDir::new("mnemonic-dirs-made");
+        Mnemonic::create(&dir.0).unwrap();
+        let data_dir = dir.data_dir();
+        for path in [dir.0.as_ref(), std::path::Path::new(data_dir.as_ref())] {
+            assert_eq!(
+                fs::metadata(path).unwrap().mode() & 0o777,
+                0o700,
+                "{path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_create_leaves_the_mode_of_a_data_dir_that_exists() {
+        let dir = TempDataDir::new("mnemonic-data-dir-kept");
+        let data_dir = dir.data_dir();
+        fs::create_dir(data_dir.as_ref()).unwrap();
+        fs::set_permissions(data_dir.as_ref(), Permissions::from_mode(0o755)).unwrap();
+        Mnemonic::create(&dir.0).unwrap();
+        assert_eq!(
+            fs::metadata(data_dir.as_ref()).unwrap().mode() & 0o777,
+            0o755
+        );
+    }
+
+    #[test]
     fn a_create_makes_an_existing_data_dir_the_users_alone() {
         let dir = TempDataDir::new("mnemonic-dir-mode");
-        fs::create_dir(dir.0.as_ref()).unwrap();
+        fs::create_dir_all(&dir.0).unwrap();
         fs::set_permissions(dir.0.as_ref(), Permissions::from_mode(0o755)).unwrap();
         Mnemonic::create(&dir.0).unwrap();
         assert_eq!(fs::metadata(dir.0.as_ref()).unwrap().mode() & 0o777, 0o700);
@@ -386,7 +413,7 @@ mod tests {
     #[test]
     fn a_create_writes_over_a_temporary_file_an_earlier_one_left() {
         let dir = TempDataDir::new("mnemonic-stale-temp");
-        fs::create_dir(dir.0.as_ref()).unwrap();
+        fs::create_dir_all(&dir.0).unwrap();
         let temp = dir.0.file(TEMP);
         fs::write(&temp, "left\n").unwrap();
         fs::set_permissions(&temp, Permissions::from_mode(0o400)).unwrap();
@@ -398,7 +425,7 @@ mod tests {
     #[test]
     fn a_create_refuses_a_data_dir_holding_anything_else() {
         let dir = TempDataDir::new("mnemonic-not-empty");
-        fs::create_dir(dir.0.as_ref()).unwrap();
+        fs::create_dir_all(&dir.0).unwrap();
         fs::write(dir.0.file("wallet.sqlite"), []).unwrap();
         assert!(matches!(
             Mnemonic::create(&dir.0),
@@ -454,7 +481,7 @@ mod tests {
     #[test]
     fn a_read_refuses_a_raw_seed() {
         let dir = TempDataDir::new("mnemonic-raw-seed");
-        fs::create_dir(dir.0.as_ref()).unwrap();
+        fs::create_dir_all(&dir.0).unwrap();
         fs::write(dir.0.file(RAW_SEED), [7; 64]).unwrap();
         assert!(matches!(
             Mnemonic::read(&dir.0),
@@ -465,7 +492,7 @@ mod tests {
     #[test]
     fn a_read_of_a_data_dir_with_no_mnemonic_says_it_is_missing() {
         let dir = TempDataDir::new("mnemonic-missing");
-        fs::create_dir(dir.0.as_ref()).unwrap();
+        fs::create_dir_all(&dir.0).unwrap();
         assert!(matches!(
             Mnemonic::read(&dir.0),
             Err(ReadMnemonicError::Missing { .. })
@@ -475,7 +502,7 @@ mod tests {
     #[test]
     fn a_read_of_an_invalid_file_names_what_is_wrong_never_a_word() {
         let dir = TempDataDir::new("mnemonic-invalid");
-        fs::create_dir(dir.0.as_ref()).unwrap();
+        fs::create_dir_all(&dir.0).unwrap();
         fs::write(dir.0.file(FILE), VECTOR.replace("about", "zzyzx")).unwrap();
         fs::set_permissions(dir.0.file(FILE), Permissions::from_mode(0o400)).unwrap();
         let error = Mnemonic::read(&dir.0).unwrap_err();

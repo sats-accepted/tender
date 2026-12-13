@@ -25,7 +25,6 @@ pub use channels::{Channel, ChannelState, ChannelsError, Commitments, Funding};
 pub use follow::{FollowError, InvoiceEnd, SendEnd};
 pub use invoices::{Invoice, InvoiceError, InvoiceState, RecordError};
 pub use ldk_node::NodeError;
-use ldk_node::bitcoin::Network;
 pub use ldk_node::bitcoin::secp256k1::PublicKey;
 use ldk_node::config::{AnchorChannelsConfig, Config};
 pub use ldk_node::lightning::ln::msgs::SocketAddress;
@@ -36,12 +35,15 @@ pub use lock::LockError;
 pub use mnemonic::{Mnemonic, PhraseError, ReadMnemonicError, WriteMnemonicError};
 pub use pay::{Attempt, NotReason, PayError, Payment, Reason, SendState};
 pub use receive::ReceiveError;
-pub use settings::{DataDir, ElectrumUrl, Lsp, RgsTimeout, RgsUrl, Settings, SettingsError};
+pub use settings::{
+    DataDir, ElectrumUrl, Lsp, NetworkDir, RgsTimeout, RgsUrl, Settings, SettingsError,
+};
 use store::Store;
 pub use store::StoreError;
 pub use tender_core::error::ErrorKind;
 use tender_core::fee_limit::{MaxLiquidityFee, MaxRoutingFee};
 pub use tender_core::invoice::Paid;
+use tender_core::network::Network;
 use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::task::{JoinError, JoinHandle};
 use wait::Events;
@@ -83,24 +85,31 @@ pub enum StartError {
 pub enum StopError {
     #[error("stopping the node in {data_dir}")]
     Node {
-        data_dir: DataDir,
+        data_dir: NetworkDir,
         #[source]
         source: NodeError,
     },
     #[error("stopping the node in {data_dir}: the runtime shut down")]
     Shutdown {
-        data_dir: DataDir,
+        data_dir: NetworkDir,
         #[source]
         source: JoinError,
     },
+}
+
+fn ldk_network(network: Network) -> ldk_node::bitcoin::Network {
+    match network {
+        Network::Regtest => ldk_node::bitcoin::Network::Regtest,
+        Network::Signet => ldk_node::bitcoin::Network::Signet,
+    }
 }
 
 /// LDK Node's configuration for the wallet.
 fn config(settings: &Settings) -> Config {
     let lsp = vec![settings.lsp.node_id];
     Config {
-        storage_dir_path: settings.data_dir.to_string(),
-        network: Network::Regtest,
+        storage_dir_path: settings.dir().to_string(),
+        network: ldk_network(settings.network),
         listening_addresses: None,
         trusted_peers_0conf: lsp.clone(),
         inbound_splice_min_depth: Some(0),
@@ -119,7 +128,7 @@ fn config(settings: &Settings) -> Config {
 /// they may be awaited from any runtime. `stop` it before that runtime shuts down: a drop only
 /// begins the shutdown.
 pub struct Wallet {
-    data_dir: DataDir,
+    data_dir: NetworkDir,
     store: Arc<Store>,
     lsp: PublicKey,
     max_liquidity_fee: MaxLiquidityFee,
@@ -145,11 +154,12 @@ pub(crate) enum Channels {
 /// blocking, it reads the mnemonic and the store from disk. Once the store is open, the lock is
 /// held until the process ends.
 fn started(settings: &Settings, runtime: Handle) -> Result<(Node, Store), StartError> {
-    let lock = lock::locked(&settings.data_dir).map_err(StartError::Lock)?;
-    let entropy = Mnemonic::read(&settings.data_dir)
+    let dir = settings.dir();
+    let lock = lock::locked(&dir).map_err(StartError::Lock)?;
+    let entropy = Mnemonic::read(&dir)
         .map_err(StartError::Mnemonic)?
         .entropy();
-    let store = Store::open(&settings.data_dir).map_err(StartError::Store)?;
+    let store = Store::open(&dir).map_err(StartError::Store)?;
     let build = |source| StartError::Build {
         settings: Box::new(settings.clone()),
         source,
@@ -220,7 +230,7 @@ impl Wallet {
         let store = Arc::new(store);
         let events = Events::start(&runtime, Arc::clone(&node), Arc::clone(&store));
         Ok(Self {
-            data_dir: settings.data_dir.clone(),
+            data_dir: settings.dir(),
             store,
             lsp: settings.lsp.node_id,
             max_liquidity_fee: settings.max_liquidity_fee,
@@ -332,6 +342,7 @@ mod tests {
 
     fn settings() -> Settings {
         Settings {
+            network: Network::Regtest,
             data_dir: "/wallet".parse().unwrap(),
             electrum_url: "tcp://127.0.0.1:50001".parse().unwrap(),
             lsp: Lsp {
@@ -391,33 +402,29 @@ mod tests {
     fn a_start_on_a_locked_data_dir_is_refused_before_the_seed_is_read() {
         let dir = TempDataDir::new("locked-start");
         let settings = Settings {
-            data_dir: dir.0.clone(),
+            data_dir: dir.data_dir(),
             ..settings()
         };
-        let _held = lock::locked(&settings.data_dir).unwrap();
+        let _held = lock::locked(&settings.dir()).unwrap();
         let runtime = tokio::runtime::Builder::new_multi_thread().build().unwrap();
         let started = runtime.block_on(Wallet::start(&settings, runtime.handle().clone()));
-        let lock_file = settings
-            .data_dir
-            .file(lock::LOCK_FILE)
-            .display()
-            .to_string();
+        let lock_file = settings.dir().file(lock::LOCK_FILE).display().to_string();
         assert!(
             matches!(started, Err(StartError::Lock(LockError::InUse { path })) if path == lock_file)
         );
-        assert!(!settings.data_dir.file(store::FILE).exists());
+        assert!(!settings.dir().file(store::FILE).exists());
     }
 
     #[test]
     fn a_data_dir_is_free_once_a_start_fails_before_the_seed_is_read() {
         let dir = TempDataDir::new("unreadable-seed");
         let settings = Settings {
-            data_dir: dir.0.clone(),
+            data_dir: dir.data_dir(),
             ..settings()
         };
         // The owner's alone, so the read, not the mode check, is what fails.
         std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700)
-            .create(settings.data_dir.file(mnemonic::FILE))
+            .create(settings.dir().file(mnemonic::FILE))
             .unwrap();
         let runtime = tokio::runtime::Builder::new_multi_thread().build().unwrap();
         let started = runtime.block_on(Wallet::start(&settings, runtime.handle().clone()));
@@ -425,24 +432,24 @@ mod tests {
             started,
             Err(StartError::Mnemonic(ReadMnemonicError::Read { .. }))
         ));
-        assert!(lock::locked(&settings.data_dir).is_ok());
+        assert!(lock::locked(&settings.dir()).is_ok());
     }
 
     #[test]
     fn a_data_dir_stays_locked_once_the_seed_is_read() {
         let dir = TempDataDir::new("seed-read");
         let settings = Settings {
-            data_dir: dir.0.clone(),
+            data_dir: dir.data_dir(),
             ..settings()
         };
-        Mnemonic::create(&settings.data_dir).unwrap();
+        Mnemonic::create(&settings.dir()).unwrap();
         // A file where the store's directory belongs fails the build after the seed is read.
-        std::fs::write(settings.data_dir.file("fs_store"), []).unwrap();
+        std::fs::write(settings.dir().file("fs_store"), []).unwrap();
         let runtime = tokio::runtime::Builder::new_multi_thread().build().unwrap();
         let started = runtime.block_on(Wallet::start(&settings, runtime.handle().clone()));
         assert!(matches!(started, Err(StartError::Build { .. })));
         assert!(matches!(
-            lock::locked(&settings.data_dir),
+            lock::locked(&settings.dir()),
             Err(LockError::InUse { .. })
         ));
     }
@@ -453,18 +460,18 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = TempDataDir::new(test);
         let settings = Settings {
-            data_dir: dir.0.clone(),
+            data_dir: dir.data_dir(),
             ..settings()
         };
-        let created = Mnemonic::create(&settings.data_dir).unwrap();
+        let created = Mnemonic::create(&settings.dir()).unwrap();
         let words: Vec<&str> = created.words().collect();
         let pairs = words.windows(2).map(|pair| pair.join(" ")).collect();
         std::fs::set_permissions(
-            settings.data_dir.file(mnemonic::FILE),
+            settings.dir().file(mnemonic::FILE),
             std::fs::Permissions::from_mode(mode),
         )
         .unwrap();
-        std::fs::write(settings.data_dir.file("fs_store"), []).unwrap();
+        std::fs::write(settings.dir().file("fs_store"), []).unwrap();
         let runtime = tokio::runtime::Builder::new_multi_thread().build().unwrap();
         let started = runtime.block_on(Wallet::start(&settings, runtime.handle().clone()));
         (started, pairs)
@@ -517,7 +524,7 @@ mod tests {
     fn a_start_with_no_mnemonic_makes_none_and_leaves_the_data_dir_to_create_one_in() {
         let dir = TempDataDir::new("no-mnemonic");
         let settings = Settings {
-            data_dir: dir.0.clone(),
+            data_dir: dir.data_dir(),
             ..settings()
         };
         let runtime = tokio::runtime::Builder::new_multi_thread().build().unwrap();
@@ -526,19 +533,19 @@ mod tests {
             started,
             Err(StartError::Mnemonic(ReadMnemonicError::Missing { .. }))
         ));
-        assert!(!settings.data_dir.file(mnemonic::FILE).exists());
-        assert!(Mnemonic::create(&settings.data_dir).is_ok());
+        assert!(!settings.dir().file(mnemonic::FILE).exists());
+        assert!(Mnemonic::create(&settings.dir()).is_ok());
     }
 
     #[test]
     fn a_start_on_a_data_dir_holding_a_raw_seed_is_refused() {
         let dir = TempDataDir::new("raw-seed");
         let settings = Settings {
-            data_dir: dir.0.clone(),
+            data_dir: dir.data_dir(),
             ..settings()
         };
-        std::fs::create_dir_all(settings.data_dir.as_ref()).unwrap();
-        std::fs::write(settings.data_dir.file("seed"), [7; 64]).unwrap();
+        std::fs::create_dir_all(settings.dir()).unwrap();
+        std::fs::write(settings.dir().file("seed"), [7; 64]).unwrap();
         let runtime = tokio::runtime::Builder::new_multi_thread().build().unwrap();
         let started = runtime.block_on(Wallet::start(&settings, runtime.handle().clone()));
         assert!(matches!(
@@ -566,12 +573,12 @@ mod tests {
     fn no_file_but_the_mnemonic_holds_the_phrase_or_a_key_once_the_node_is_built() {
         let dir = TempDataDir::new("secret-on-disk");
         let settings = Settings {
-            data_dir: dir.0.clone(),
+            data_dir: dir.data_dir(),
             // Nothing listens there.
             electrum_url: "tcp://127.0.0.1:1".parse().unwrap(),
             ..settings()
         };
-        let created = Mnemonic::create(&settings.data_dir).unwrap();
+        let created = Mnemonic::create(&settings.dir()).unwrap();
         let words: Vec<&str> = created.words().collect();
         let seed = ldk_node::bip39::Mnemonic::parse(words.join(" "))
             .unwrap()
@@ -582,7 +589,9 @@ mod tests {
                 .flat_map(|byte| format!("{byte:02x}").into_bytes())
                 .collect()
         };
-        let master = ldk_node::bitcoin::bip32::Xpriv::new_master(Network::Regtest, &seed).unwrap();
+        let master =
+            ldk_node::bitcoin::bip32::Xpriv::new_master(ldk_node::bitcoin::Network::Regtest, &seed)
+                .unwrap();
         let keys_seed = master.private_key.secret_bytes();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -610,9 +619,9 @@ mod tests {
                 master.to_string().into_bytes(),
             ])
             .collect();
-        let leaks: Vec<_> = files(std::path::Path::new(settings.data_dir.as_ref()))
+        let leaks: Vec<_> = files(settings.dir().as_ref())
             .into_iter()
-            .filter(|path| path != &settings.data_dir.file(mnemonic::FILE))
+            .filter(|path| path != &settings.dir().file(mnemonic::FILE))
             .filter(|path| {
                 let bytes = std::fs::read(path).unwrap();
                 secrets.iter().any(|secret| {
@@ -622,11 +631,62 @@ mod tests {
                 })
             })
             .collect();
-        assert!(
-            settings.data_dir.file("ldk_node.log").exists(),
-            "the node ran"
-        );
+        assert!(settings.dir().file("ldk_node.log").exists(), "the node ran");
         assert_eq!(leaks, Vec::<std::path::PathBuf>::new());
+    }
+
+    #[test]
+    fn a_wallets_files_all_live_in_its_networks_directory() {
+        let dir = TempDataDir::new("network-files");
+        let settings = Settings {
+            network: Network::Signet,
+            data_dir: dir.data_dir(),
+            // Nothing listens there.
+            electrum_url: "tcp://127.0.0.1:1".parse().unwrap(),
+            ..settings()
+        };
+        Mnemonic::create(&settings.dir()).unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            // No chain source answers, so the start fails once the build has written its files.
+            let started = Wallet::start(&settings, runtime.handle().clone()).await;
+            assert!(matches!(
+                started,
+                Err(StartError::Start {
+                    source: NodeError::ConnectionFailed,
+                    ..
+                })
+            ));
+        });
+        let signet = settings.dir();
+        let written = files(std::path::Path::new(dir.data_dir().as_ref()));
+        for name in [lock::LOCK_FILE, mnemonic::FILE, store::FILE, "ldk_node.log"] {
+            assert!(written.contains(&signet.file(name)), "{name}: {written:?}");
+        }
+        assert!(
+            written
+                .iter()
+                .any(|path| path.starts_with(signet.file("fs_store")))
+        );
+        assert!(
+            written.iter().all(|path| path.starts_with(&signet)),
+            "{written:?}"
+        );
+        let top: Vec<_> = std::fs::read_dir(dir.data_dir().as_ref())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(top, ["signet"]);
+    }
+
+    #[test]
+    fn a_lock_on_one_networks_directory_leaves_anothers_free() {
+        let dir = TempDataDir::new("network-locks");
+        let _regtest = lock::locked(&dir.data_dir().network_dir(Network::Regtest)).unwrap();
+        assert!(lock::locked(&dir.data_dir().network_dir(Network::Signet)).is_ok());
     }
 
     #[test]
@@ -634,14 +694,25 @@ mod tests {
         assert_eq!(config(&settings()).listening_addresses, None);
     }
 
-    #[test]
-    fn the_network_is_regtest() {
-        assert_eq!(config(&settings()).network, Network::Regtest);
+    fn on(network: Network) -> Config {
+        config(&Settings {
+            network,
+            ..settings()
+        })
     }
 
     #[test]
-    fn state_lives_in_the_data_dir() {
-        assert_eq!(config(&settings()).storage_dir_path, "/wallet");
+    fn regtest_runs_ldk_node_on_regtest_in_its_own_directory() {
+        let config = on(Network::Regtest);
+        assert_eq!(config.network, ldk_node::bitcoin::Network::Regtest);
+        assert_eq!(config.storage_dir_path, "/wallet/regtest");
+    }
+
+    #[test]
+    fn signet_runs_ldk_node_on_signet_in_its_own_directory() {
+        let config = on(Network::Signet);
+        assert_eq!(config.network, ldk_node::bitcoin::Network::Signet);
+        assert_eq!(config.storage_dir_path, "/wallet/signet");
     }
 
     #[test]

@@ -11,7 +11,7 @@ use std::sync::{Mutex, PoisonError};
 use ldk_node::lightning_types::payment::PaymentHash;
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::DataDir;
+use crate::NetworkDir;
 use crate::pay::Reason;
 use crate::wait::FailedBack;
 
@@ -173,7 +173,7 @@ pub(crate) struct Store {
 impl Store {
     /// Opens the store in `data_dir`, creating it if it is new, and brings its schema up to
     /// this wallet's; blocking.
-    pub(crate) fn open(data_dir: &DataDir) -> Result<Self, StoreError> {
+    pub(crate) fn open(data_dir: &NetworkDir) -> Result<Self, StoreError> {
         let path = data_dir.file(FILE);
         let shown = path.display().to_string();
         // Before SQLite opens them: it gives a -wal or -shm it creates the database's mode,

@@ -6,7 +6,7 @@ use std::io::{self, IsTerminal, Read, StdoutLock, Write};
 
 use futures_util::future::select_all;
 use rustix::termios::{self, LocalModes, OptionalActions, Termios};
-use tender_node::{DataDir, Mnemonic};
+use tender_node::{Mnemonic, NetworkDir};
 use tokio::signal::unix::{SignalKind, signal};
 
 use crate::DaemonError;
@@ -94,11 +94,12 @@ pub fn phrase() -> Result<String, DaemonError> {
 }
 
 /// Restores the wallet `phrase` names into `data_dir`.
-pub fn restore(data_dir: &DataDir, phrase: &str) -> Result<(), DaemonError> {
+pub fn restore(data_dir: &NetworkDir, phrase: &str) -> Result<(), DaemonError> {
     let mnemonic: Mnemonic = phrase.parse().map_err(DaemonError::Phrase)?;
     mnemonic.write(data_dir).map_err(DaemonError::Restore)?;
     eprintln!(
-        "tenderd: restored the wallet in {data_dir}; its next start scans the chain for its funds"
+        "tenderd: restored the {} wallet in {data_dir}; its next start scans the chain for its funds",
+        data_dir.network()
     );
     Ok(())
 }
@@ -136,17 +137,21 @@ fn show(mnemonic: &Mnemonic, mut out: impl Write) -> io::Result<()> {
 }
 
 /// Creates a wallet in `data_dir`, and shows its words if `out` is a terminal.
-pub fn init(data_dir: &DataDir, out: Out<impl Write>) -> Result<(), DaemonError> {
+pub fn init(data_dir: &NetworkDir, out: Out<impl Write>) -> Result<(), DaemonError> {
     let mnemonic = Mnemonic::create(data_dir).map_err(DaemonError::Create)?;
     match out {
         Out::NotTerminal => {
             eprintln!(
-                "tenderd: created a wallet in {data_dir}; run `tenderd show-seed` on a terminal to see its words"
+                "tenderd: created a {} wallet in {data_dir}; run `tenderd show-seed` on a terminal to see its words",
+                data_dir.network()
             );
             Ok(())
         }
         Out::Terminal(out) => {
-            eprintln!("tenderd: created a wallet in {data_dir}. Write these words down, in order:");
+            eprintln!(
+                "tenderd: created a {} wallet in {data_dir}. Write these words down, in order:",
+                data_dir.network()
+            );
             show(&mnemonic, out).map_err(|source| DaemonError::ShowCreated {
                 data_dir: data_dir.clone(),
                 source,
@@ -157,11 +162,15 @@ pub fn init(data_dir: &DataDir, out: Out<impl Write>) -> Result<(), DaemonError>
 
 /// Shows the words of the wallet in `data_dir`, refusing before it reads them unless `out` is a
 /// terminal.
-pub fn show_seed(data_dir: &DataDir, out: Out<impl Write>) -> Result<(), DaemonError> {
+pub fn show_seed(data_dir: &NetworkDir, out: Out<impl Write>) -> Result<(), DaemonError> {
     let Out::Terminal(out) = out else {
         return Err(DaemonError::NotTerminal);
     };
     let mnemonic = Mnemonic::read(data_dir).map_err(DaemonError::Read)?;
+    eprintln!(
+        "tenderd: the words of the {} wallet in {data_dir}:",
+        data_dir.network()
+    );
     show(&mnemonic, out).map_err(|source| DaemonError::Show {
         data_dir: data_dir.clone(),
         source,
@@ -170,24 +179,27 @@ pub fn show_seed(data_dir: &DataDir, out: Out<impl Write>) -> Result<(), DaemonE
 
 #[cfg(test)]
 mod tests {
+    use tender_core::network::Network;
     use tender_node::{PhraseError, ReadMnemonicError, WriteMnemonicError};
 
     use super::*;
 
-    /// A data dir of the test's own, removed when dropped.
-    struct Dir(DataDir);
+    /// Regtest's directory in a data dir of the test's own; the data dir is removed when
+    /// dropped.
+    struct Dir(NetworkDir, tender_node::DataDir);
 
     impl Dir {
         fn new(test: &str) -> Self {
             let dir = std::env::temp_dir().join(format!("tenderd-{test}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
-            Self(dir.display().to_string().parse().unwrap())
+            let data_dir: tender_node::DataDir = dir.display().to_string().parse().unwrap();
+            Self(data_dir.network_dir(Network::Regtest), data_dir)
         }
     }
 
     impl Drop for Dir {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(self.0.as_ref());
+            let _ = std::fs::remove_dir_all(self.1.as_ref());
         }
     }
 

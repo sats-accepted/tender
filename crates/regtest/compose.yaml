@@ -1,13 +1,13 @@
-# One regtest network: bitcoind, an Electrum server, the LSP, a payer and an RGS server. A
-# test or a person runs a copy as a project of its own (`docker compose -p`); services keep
-# their usual ports inside it, and what the wallet on the host reaches is published on
-# 127.0.0.1 at ports Docker picks. Images and their tags come from images.env, which
-# `just images` writes; every compose call on a project needs it and the labels'
-# variables.
+# One regtest network: bitcoind, an Electrum and an Esplora server, the LSP, a payer and an RGS
+# server. A test or a person runs a copy as a project of its own (`docker compose -p`); services
+# keep their usual ports inside it, and what the wallet on the host reaches is published on
+# 127.0.0.1 at ports Docker picks. Images and their tags come from images.env, which `just
+# images` writes; every compose call on a project needs it and the labels' variables.
 #
 #   wallet (host) ── lsp ── payer
 #        │            └── rgs
-#        └── electrum ── bitcoind
+#        ├── electrum ── bitcoind
+#        └── esplora ─── bitcoind
 
 x-labels: &labels
   # test or person: cleanup removes only tests.
@@ -33,9 +33,10 @@ services:
     image: ${BITCOIND_IMAGE:?run just images}
     labels: *labels
     # -rest: the snapshot server checks announced channels' funding over REST.
+    # -zmqpubhashblock: the Esplora server indexes a block when told of it, not at its next poll.
     command: [-regtest, -server, -rest, -txindex, -fallbackfee=0.0001, -datadir=/data, -printtoconsole,
       -listenonion=0, -rpcuser=harness, -rpcpassword=harness, -rpcbind=0.0.0.0,
-      -rpcallowip=0.0.0.0/0]
+      -rpcallowip=0.0.0.0/0, -zmqpubhashblock=tcp://0.0.0.0:28332]
     volumes: [bitcoind:/data]
     healthcheck:
       test: [CMD, bitcoin-cli, -regtest, -rpcuser=harness, -rpcpassword=harness, getblockchaininfo]
@@ -52,6 +53,18 @@ services:
     volumes: [electrum:/data]
     depends_on: { bitcoind: { condition: service_healthy } }
     ports: ["127.0.0.1::50001"]
+
+  # --jsonrpc-import: bitcoind's block files are in another container. No healthcheck, as it too
+  # serves only once bitcoind leaves initial block download.
+  esplora:
+    image: ${ESPLORA_IMAGE:?run just images}
+    labels: *labels
+    command: [--network, regtest, --db-dir, /data, --daemon-rpc-addr, "bitcoind:18443", --cookie,
+      "harness:harness", --jsonrpc-import, --zmq-addr, "bitcoind:28332", --http-addr,
+      "0.0.0.0:3002"]
+    volumes: [esplora:/data]
+    depends_on: { bitcoind: { condition: service_healthy } }
+    ports: ["127.0.0.1::3002"]
 
   lsp:
     <<: *node
@@ -96,6 +109,7 @@ networks:
 volumes:
   bitcoind: { labels: *labels }
   electrum: { labels: *labels }
+  esplora: { labels: *labels }
   lsp: { labels: *labels }
   payer: { labels: *labels }
 

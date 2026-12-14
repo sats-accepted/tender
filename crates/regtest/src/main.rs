@@ -44,6 +44,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
             project.serve_gossip(&lsp_id)?;
             println!("LSP {lsp_id} at {}", project.port("lsp", 9735)?);
             println!("Electrum tcp://{}", project.port("electrum", 50001)?);
+            println!("Esplora http://{}", project.port("esplora", 3002)?);
             println!("RGS http://{}", project.port("rgs", 8080)?);
         }
         ["down"] => {

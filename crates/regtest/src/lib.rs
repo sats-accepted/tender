@@ -454,23 +454,25 @@ impl Project {
             .map(drop)
     }
 
-    /// Makes the harness's wallet and matures coinbase for it, then waits for the Electrum
-    /// server to serve bitcoind's tip: the mined blocks take bitcoind out of initial block
-    /// download, which the server waits out before it serves at all.
+    /// Makes the harness's wallet and matures coinbase for it, then waits for the Electrum and
+    /// Esplora servers to serve bitcoind's tip: the mined blocks take bitcoind out of initial
+    /// block download, which the servers wait out before they serve at all.
     ///
     /// # Errors
     ///
-    /// bitcoin-cli fails, or the Electrum server does not catch up within a minute.
+    /// bitcoin-cli fails, or a server does not catch up within a minute.
     pub fn bootstrap(&self) -> Result<(), Error> {
         self.bitcoin_cli(&["createwallet", "harness"])?;
         self.mine(101)?;
         let electrum = self.port("electrum", 50001)?;
+        let esplora = self.port("esplora", 3002)?;
         until(
-            "the Electrum server to serve bitcoind's tip",
+            "the Electrum and Esplora servers to serve bitcoind's tip",
             Duration::from_secs(60),
             || {
                 let tip = self.bitcoin_cli(&["getblockcount"])?;
-                Ok(electrum_height(electrum).is_some_and(|height| height.to_string() == tip))
+                let serves_tip = |height: Option<u64>| height.is_some_and(|h| h.to_string() == tip);
+                Ok(serves_tip(electrum_height(electrum)) && serves_tip(esplora_height(esplora)))
             },
         )
     }
@@ -679,6 +681,26 @@ fn electrum_height(address: SocketAddr) -> Option<u64> {
         .and_then(Value::as_u64)
 }
 
+/// The tip the Esplora server at `address` serves, if it answers.
+fn esplora_height(address: SocketAddr) -> Option<u64> {
+    let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(2)).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+    write!(
+        stream,
+        "GET /blocks/tip/height HTTP/1.0\r\nHost: {address}\r\n\r\n"
+    )
+    .ok()?;
+    let mut response = String::new();
+    io::Read::read_to_string(&mut stream, &mut response).ok()?;
+    ok_body(&response)?.trim().parse().ok()
+}
+
+/// The body of an HTTP response whose status is 200.
+fn ok_body(response: &str) -> Option<&str> {
+    let (head, body) = response.split_once("\r\n\r\n")?;
+    (head.split_whitespace().nth(1) == Some("200")).then_some(body)
+}
+
 /// images.env's `KEY=value` lines.
 fn env_lines(images: &str) -> impl Iterator<Item = (String, String)> + '_ {
     images
@@ -695,6 +717,16 @@ fn parse_port(output: &str) -> Option<SocketAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ok_body_is_the_body_of_a_200_only() {
+        assert_eq!(ok_body("HTTP/1.0 200 OK\r\nA: b\r\n\r\n101"), Some("101"));
+        assert_eq!(
+            ok_body("HTTP/1.1 503 Service Unavailable\r\n\r\nsyncing"),
+            None
+        );
+        assert_eq!(ok_body("HTTP/1.1 200 OK"), None);
+    }
 
     #[test]
     fn images_env_gives_each_image_its_tag() {

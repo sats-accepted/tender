@@ -65,6 +65,7 @@ let
   images = {
     BITCOIND = image "bitcoind" "bitcoind" [ pkgs.bitcoind ] { };
     ELECTRUM = image "fulcrum" "Fulcrum" [ (import ./fulcrum.nix { inherit pkgs; }) ] { };
+    ESPLORA = image "esplora" "electrs" [ pkgs.blockstream-electrs ] { };
     # cat hands the harness a node's macaroon and certificate.
     LDK_SERVER = image "ldk-server" "ldk-server" [
       ldkServer

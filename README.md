@@ -51,7 +51,7 @@ just e2e       # end-to-end scenarios, each on a regtest network in Docker
 To drive a wallet by hand on a regtest network of its own:
 
 ```sh
-just net-up            # bitcoind, an Electrum server, the LSP, a payer and an RGS server
+just net-up            # bitcoind, Electrum and Esplora servers, the LSP, a payer, an RGS server
 just tenderd init      # create a wallet, once
 just tenderd           # run the daemon, until Ctrl-C
 just tender balance    # in another shell

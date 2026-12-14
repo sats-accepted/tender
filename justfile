@@ -186,6 +186,12 @@ bench-api:
 # Run both Rust performance benchmark suites
 bench: bench-store bench-api
 
+# Time incremental `nix flake check` and `just rust-check` on comment probes (default: crates/api and crates/node)
+[no-cd]
+[positional-arguments]
+bench-check runs="3" *files:
+    @{{quote(justfile_directory())}}/nix/bench-check.sh "$@"
+
 # Run tests on a random proptest seed, or the one given, with more cases (e.g. just test-explore 100000)
 test-explore cases="10000" seed="":
     #!/usr/bin/env bash

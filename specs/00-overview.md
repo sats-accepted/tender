@@ -67,7 +67,8 @@ payments larger than any one channel to multi-part routing. The user would
 see channels.
 
 **Rejected, for now: rbitcoin as the chain source.** A full node that serves
-Electrum itself, it would replace both Bitcoin Core and Fulcrum. Its release
+Electrum itself, it would replace both Bitcoin Core and the server in front
+of it, were LDK Node still to sync over Electrum (Evidence). Its release
 refuses a zero-fee commitment on every path. Its fixes are unreleased, and
 the LSP's node gets past LDK Node's version check only by rbitcoin reporting
 itself as a Core version it is not. Its consensus code is its own and
@@ -75,8 +76,10 @@ pre-1.0, and serving only the wallets through it would add a second full
 node beside the LSP's Core (Evidence). Inference: a wallet syncing through
 the release would not see the LSP's force-close until it confirmed, and a
 second consensus implementation would sit between the wallets and the LSP.
-Reopened by a release that carries its #1407, #1160 and #1159, and for the
-LSP's node by its 1.0.
+Reopened, for the wallets, once LDK Node syncs from something rbitcoin
+serves (Electrum again, or the rbitcoin chain source tnull has started)
+and a release carries its #1407, #1160 and #1159; for the LSP's node, by
+its 1.0.
 
 ## Behavior
 
@@ -166,7 +169,7 @@ inferred from that section, not specified:
 | The LSP does not double-spend its splice before it confirms, with the whole channel balance at stake | Locked at zero confirmations | A receive that needs a splice waits for it to confirm | Zero confirmations |
 | Someone with coins confirms a force-close, with a received payment the LSP does not settle at stake | The wallet keeps no fee reserve | Coins held on chain, outside the balance | Channel type |
 | The snapshot server's view of the network | Routes from a Rapid Gossip Sync snapshot | A cold start waits for gossip from peers | Routing |
-| The chain source keeps the scripts the wallet watches private | The LSP operator's Electrum server | A Bitcoin Core and an Electrum server of the user's own | Boundaries |
+| The chain source keeps the scripts, transactions and outputs the wallet watches private | The LSP operator's Esplora server | A Bitcoin Core and an Esplora server of the user's own | Boundaries |
 
 Which of these become settings, and on which surfaces, is open (Open
 Questions).
@@ -323,18 +326,23 @@ behaviours, and those on the wire need a BOLT or bLIP rule before it can
 be relied on for them (Beyond the BOLTs and bLIPs, below).
 
 The LSP's operator runs the chain source: Bitcoin Core v29 or later,
-unpruned and run with `-txindex` as Fulcrum requires (Evidence), which the
-LSP's node uses over RPC, with Fulcrum 2.x in front of it serving the
-wallets over Electrum protocol 1.6. Not Esplora, which LDK expects to drop
-(Evidence). Package broadcast of a zero-fee commitment and its
-child goes through the LSP's node. The chain source sees every script the
-wallets watch; it is trusted for privacy as the LSP is for liquidity. The
-wallet also depends on an RGS server, which its configuration names as
-it names the Electrum server: the library has no default for either. A
-mobile surface adds a notification
-delivery service: the server its webhook points at, which checks the LSP's
-signature on each notification and passes it to the mobile OS's push
-service.
+unpruned, which the LSP's node uses over RPC, with Blockstream's electrs
+in front of it serving the wallets Esplora's REST API (Evidence). The
+wallets use Esplora because LDK Node dropped Electrum, and over Esplora
+LDK's Lightning sync asks by transaction and outpoint, so no third party
+can grow what that sync downloads. The risk is that LDK drops this REST
+API too (Evidence). The wallet broadcasts a zero-fee commitment and its
+child as a package, which the server passes to the node's `submitpackage`;
+LDK Node refuses to start with zero-fee commitments against a server that
+does not take a package. The chain source sees every script, transaction
+and output the wallets watch; it is trusted for privacy as the LSP is for
+liquidity. The wallet also depends on an RGS server, which its
+configuration names as it names the Esplora server: the library has no
+default for either, though LDK Node, named no server, would sync from
+`https://blockstream.info/api` (Evidence). A mobile surface adds a
+notification delivery service: the server its webhook points at, which
+checks the LSP's signature on each notification and passes it to the
+mobile OS's push service.
 
 The wallet runs on the network its configuration names, regtest or a
 signet (spec 01, The data dir). Any signet: every signet has one genesis
@@ -391,7 +399,7 @@ it. The last column was checked on the date in Evidence.
 | Client disconnects after `tx_signatures` are signed, before `splice_locked` completes (Stage 3b 1-RTT hold) | The splice is already signed and broadcast. On reconnect the splice locks; the LSP holds the intercepted forward in persisted `pending_reestablish_forwards` until `channel_reestablish` and forwards it once `ChannelReady` (`splice_locked`) fires | Unchanged; if the client stays offline past the HTLC's CLTV expiry, LDK sweeps and fails the payment back to the payer |
 | Client stays offline while an unconfirmed splice or pending reestablish holds an intercepted payment | LDK's CLTV expiry sweep fails the held HTLC back to the payer once its expiry is reached; the broadcast splice remains on-chain | The payer keeps the payment; the LSP retains its spliced capacity on the channel |
 | The wallet and the LSP start a splice at once (quiescence tie) | BOLT 2 makes the funder, the LSP, the quiescence initiator, so the LSP's splice goes first. Neither side's queued contribution joins the other's splice or aborts it; the wallet initiates its own once the LSP's ends. A buy that arrives while the wallet's splice is unlocked is held by the LSP until that splice locks, and fails once its `valid_until` passes, which is why the wallet refuses such receives first (spec 03) | Unaffected |
-| Third party spams dust to a watched `script_pubkey` while on Electrum <= 1.6 (`buggy_electrum_sync`) | `ElectrumSyncClient` downloads every confirmed transaction in that script's history on each sync; if history exceeds the server's cap, chain sync fails until Electrum v1.7 outpoint queries land in LDK 0.4 | Channel stays open, but the wallet is blind to confirmations and force-closes until sync recovers |
+| Third party spams dust to one of the wallet's on-chain addresses | The on-chain wallet's sync asks by script and pages through that address's whole history, 25 transactions a request, from the first page on every sync; once that takes longer than LDK Node's 60 s on-chain sync timeout, every on-chain sync fails (inference). The Lightning sync asks by transaction and outpoint and is unaffected (Evidence) | Unaffected; the on-chain view and `synced_at` stop advancing while on-chain syncs fail |
 | LSP double-spends a zero-confirmation open | The new channel and the payment received through it disappear | The LSP. This is the trust the wallet places in it, and the reason it is placed in the LSP only |
 | LSP double-spends its input to a zero-confirmation splice, on purpose or because it reused a coin it had not reserved | The splice never confirms. The old funding output is still unspent, but the wallet's commitments on it were revoked by the updates made after the splice locked, so the channel can only be closed by the LSP or on a revoked state | The LSP can take the whole channel balance, not only what the splice added (inference from how splicing reuses commitment numbers; not traced in LDK's code) |
 | The wallet broadcasts a revoked state | Nothing; only a buggy or malicious wallet does this | The LSP claims the state's outputs with the revocation key. With no reserve the wallet's side of that state may be empty, so the wallet risks nothing by trying: this is the risk the LSP accepts for its clients |
@@ -435,7 +443,7 @@ anchor types, its feerate checks, LDK Node's zero-fee commitment option,
 lightning/blips#65, LDK 0.3's splice depths, ldk-node#1231, bLIP-55,
 ldk-node#993, bdk_wallet#259, ldk-node#1037, Optech #392, LDK
 Node's LSPS2 client, bLIP-52's fee formula, LDK Server's pin, LDK 0.3-rc3's
-splice depth, LDK Node's chain source checks and electrs, read on
+splice depth, LDK Node's chain source checks, read on
 2026-11-16, and the entries on LDK Node's inbound channel type, its
 SQLite store, its fail-back of an overcharged payment, its send, its
 zero-reserve LSPS2 channels, its store-before-event ordering, the
@@ -666,8 +674,10 @@ read on 2026-11-22 or later say so.
   patches upstream rust-lightning (including `lightning-types`) to
   `1040fee89` (`Cargo.toml:14-20`), and drops `chain-electrum` from LDK
   Node's default features behind an opt-in `chain-electrum` feature so
-  Bitcoind and Esplora builds compile without `buggy_electrum_sync`
-  (`ldk-server/src/main.rs:213-228`). `86a22ab` exposes optional
+  Bitcoind and Esplora builds compile without `buggy_electrum_sync`, the
+  cfg rust-lightning 0.3 gates its Electrum sync client behind (rust-lightning
+  `e5af5480c`, read 2026-12-02; `ldk-server/src/main.rs:213-228`).
+  `86a22ab` exposes optional
   `inbound_splice_min_depth` and `outbound_splice_min_depth` under
   `[liquidity.lsps2_service]`, both defaulting to `ChannelConfig::default()`
   (6 confirmations), while leaving non-client routing channels at LDK's
@@ -844,67 +854,65 @@ read on 2026-11-22 or later say so.
   own release notes are not yet checked. nixos-26.05's `bitcoind` is 31.1
   (`nix eval nixpkgs#bitcoind.version` at this repo's `flake.lock`), which
   the harness runs.
-- With zero-fee commitments on, LDK Node `179b4b2` refuses an Electrum chain
-  source whose server rejects `transaction_broadcast_package`; the check
-  "could still accept an Electrum server running against Bitcoin Core v26
-  through v28" (`src/chain/electrum.rs:323-350`). electrs 0.11.0, the
-  nixos-26.05 package, serves `blockchain.transaction.broadcast_package`
-  (`src/electrum.rs:389, 669`) by passing it to bitcoind's `submitpackage`.
-  On the harness, the wallet's LDK Node `179b4b2` started with zero-fee
-  commitments on against electrs 0.11.0 and bitcoind 31.1 (2026-11-16), and
-  starts so against Fulcrum 2.1.4 (2026-11-23, below).
-- LDK Node main asks instead for protocol 1.6, the version that added
-  `broadcast_package`: "we now require the protocol version agreed with
-  the server to be at least 1.6" (ldk-node#1199, merged 2026-10-22;
-  `BROADCAST_PACKAGE_MIN_PROTOCOL_VERSION`, `src/chain/electrum.rs:49`,
-  checked at 378-388 at `0fc5565`), and fails `start` with
-  `ChainSourceNotSupported` below it. electrs announces protocol 1.4 even
-  where it serves `broadcast_package` (`PROTOCOL_VERSION`,
-  `src/electrum.rs:29` on master, 2026-11-23; 0.11.0 and 0.12.1 the same);
-  its 1.6 support is romanz/electrs#1241 (tnull, open since 2025-11-10).
-  Fulcrum 2.x announces 1.4 to 1.6 (`MaxProtocolVersion{1, 6, 0}`,
-  `src/ServerMisc.h:30` at `v2.1.4`) and serves `broadcast_package`; Fulcrum 2.1.4
-  (2026-10-18) built with nixpkgs' recipe prints "Protocol: version min:
-  1.4, version max: 1.6", and the harness runs it. rbitcoin `v0.9.2`
-  (`85b591a`) announces 1.4 to 1.6 (`PROTOCOL_MIN`, `PROTOCOL_MAX`,
-  `crates/rbitcoin-electrum/src/server.rs:27-29`) and serves
-  `broadcast_package` (`server.rs:1147`). Read 2026-11-23.
-- Fulcrum's README, Requirements, at `v2.1.4` (read 2026-11-27): "The
-  node must have txindex enabled e.g. `txindex=1`." and "The node must not
-  be a pruning node." Without the index, Fulcrum answers
-  `blockchain.transaction.get` for a confirmed transaction with bitcoind's
-  "No such mempool transaction. Use -txindex or provide a block hash to
-  enable blockchain transaction queries." On the harness (2026-11-27),
-  `tenderd` stopped after its channel's funding confirmed, its last sync
-  a block earlier, and could not start again. lightning-transaction-sync
-  logs the failed lookup as the transaction "unconfirmed during syncing"
-  (`lightning-transaction-sync/src/electrum.rs:409-416` at `9080ec8ed`),
-  restarts the sync on that inconsistency (`197-204`) and gives up after
-  10 tries (`99-104`), and LDK Node fails its start when that first sync
-  fails (`src/lib.rs:421-431` at `5138502`). Whether a `tenderd` left
-  running hits the same lookup on a later sync was not checked.
-- Esplora's REST API is losing LDK's support: TheBlueMatt, on BDK adding a
+- Upstream LDK Node dropped Electrum (`a030ec3`, ldk-node#1278, merged
+  2026-12-09, read 2026-12-14): "Up to version 1.6, the Electrum protocol
+  only allows querying chain data by script", so "a third party can
+  cheaply make us download arbitrarily many transactions on every sync, or
+  grow a script's history beyond what servers are willing to serve, at
+  which point syncing fails entirely." Re-adding Electrum waits for
+  protocol v1.7's `blockchain.outpoint.*` methods. The wallet's LDK Node
+  fork merges it at `7baa665`.
+- LDK's Lightning sync over Esplora asks by transaction and outpoint: each
+  watched transaction by txid (`get_merkle_block`), each watched output by
+  outpoint (`get_output_status`), and a spending transaction by its txid
+  (`lightning-transaction-sync/src/esplora.rs:293-356` at the fork's
+  `c8c665d0a`, read 2026-12-14); its other uses of scripts are local
+  bookkeeping. BDK's on-chain sync still asks by script:
+  `fetch_txs_with_keychain_spks` asks `/scripthash/<hash>/txs`, then
+  `/scripthash/<hash>/txs/chain/<last_seen>` until a page holds fewer than
+  25 transactions, from the first page on each call (bdk_esplora 0.22.2,
+  `src/async_ext.rs:302-340`; esplora-client 0.12.3, `src/async.rs:490-493`).
+  LDK Node syncs its on-chain wallet so (`src/chain/esplora.rs:233-245` at
+  `7baa665`) and aborts a sync after 60 s
+  (`DEFAULT_BDK_WALLET_SYNC_TIMEOUT_SECS`, `src/config.rs:44`). Blockstream
+  electrs at `a5e1bd6ed` serves that history 25 transactions a page, and a
+  page that scans more than `history_scan_limit` rows (100,000 by default)
+  before filling fails with `TooBigHistory` (`src/rest.rs:1435`,
+  1467-1471; `src/new_index/schema.rs:996-1041`; `src/config.rs:344`).
+  With no chain source named, LDK Node with
+  `chain-esplora` syncs from `https://blockstream.info/api`
+  (`DEFAULT_ESPLORA_SERVER_URL`, `src/config.rs:141`;
+  `src/builder.rs:1770-1775`).
+- With zero-fee commitments on, LDK Node's Esplora chain source submits a
+  dummy TRUC package at start and fails the start on any error: a 404 is
+  `ChainSourceNotSupported`, anything else `ConnectionFailed`
+  (`validate_zero_fee_commitments_support`, `src/chain/esplora.rs:97-121`
+  at `7baa665`, read 2026-12-14). Blockstream's electrs serves
+  `POST /txs/package` since `5e36b935a` (2025-08-12), passing the package
+  to bitcoind's `submitpackage` (`src/rest.rs:1686-1743` on `new-index` at
+  `a5e1bd6ed`, 2026-12-03). nixpkgs' `blockstream-electrs`
+  (0.4.1-unstable-2026-04-20) builds `503b740`, 94 commits past it,
+  linked against nixpkgs' RocksDB 10.10.1; against a regtest bitcoind 31.1
+  (2026-12-14) it segfaulted in its startup compaction on four runs of
+  four. Built with the RocksDB 10.4.2 its `rocksdb` crate bundles
+  (`nix/esplora.nix`) it started on three of three, and `POST
+  /txs/package` took a v3 parent paying no fee with its child
+  (`"package_msg": "success"`). LDK Node `514904c`'s integration tests,
+  on bitcoind 31.1 with zero-fee commitments on in every node (`--cfg
+  zero_fee_commitment_tests`) ran against that build: each of the 144
+  nodes on Esplora passed the start check, packages reached bitcoind
+  (its rejections came back, `TRUC-violation` among them), and 134 of 148
+  tests passed; the 14 failures, balance assertions and waits on splice
+  RBFs, are not sorted between zero-fee commitments and the server. Its
+  README at `503b740`: "Bitcoin Core (no `txindex`
+  needed)"; its `doc/usage.md` runs bitcoind with `-txindex=0 -prune=0`.
+- Esplora's REST API may lose LDK's support: TheBlueMatt, on BDK adding a
   mempool.space client, "it probably makes sense to simply drop support for
   oldschool esplora after we get a spec that makes sense, especially if we
   can get rbitcoin to do whatever the New Thing is (I assume so) so we have
   multiple clients" (bitcoindevkit/rust-esplora-client#238, 2026-10-26).
   tnull "already started a branch to add rbitcoin as a chain source to LDK
-  Node" (ldk-server#310, 2026-10-29). Inference: an Electrum chain source,
-  an open protocol with several servers, outlasts an Esplora one.
-- Upstream rust-lightning `e5af5480c` (issue #5693 / PR #5700, 2026-11-21,
-  read 2026-12-02) gates `ElectrumSyncClient` behind
-  `#[cfg(all(feature = "_electrum", buggy_electrum_sync))]` on 0.3. The
-  Project Loupe soundness fixes are already in `1040fee89` (`d4c3a37e3`
-  verifying `transaction_get` txids, `61451ff0a` coinbase-anchored Merkle
-  depth for 64-byte transactions, `124477629` preserving conflicting output
-  watches, `53278b891` skipping `OP_RETURN`, `cc1eb1686` skipping unconfirmed
-  history entries, and `1c7fcb76a` bounding sync retries), but Electrum
-  protocol <= 1.6 watches outputs via `blockchain.scripthash.get_history`,
-  allowing third-party dust spam to force repeated transaction downloads or
-  fail sync at the server's history cap (rust-lightning#5679, WIP for 0.4,
-  replaces this with Electrum v1.7 outpoint queries). The wallet sets
-  `--cfg buggy_electrum_sync` in `.cargo/config.toml` as a bridge until 0.4;
-  LDK Server drops `chain-electrum` by default.
+  Node" (ldk-server#310, 2026-10-29).
 - LDK Node `179b4b2` maps `enable_zero_fee_commitments` to LDK's
   `negotiate_anchor_zero_fee_commitments` (`src/config.rs:517-518`). On an
   inbound channel the opener's `open_channel` picks the type, and the flag

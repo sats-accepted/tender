@@ -906,7 +906,8 @@ would authenticate is an open question, with a macaroon over TCP the candidate.<
 <h3 id="harness">The regtest harness</h3>
 <p>The end-to-end test runs the real wallet against a real LSP. Each test gets a Docker Compose
 project of its own (<a href="../crates/regtest/compose.yaml"><code>compose.yaml</code></a>):
-bitcoind, Fulcrum as its Electrum server, two LDK Server nodes, the LSP and a payer with an
+bitcoind, Fulcrum as its Electrum server and electrs as its Esplora server, two LDK Server
+nodes, the LSP and a payer with an
 announced channel to it, and a Rapid Gossip Sync server fed by the LSP's gossip, LDK Server
 and the RGS server built by Nix at the commits the specs pin (<a href="../nix/regtest-images.nix"><code>regtest-images.nix</code></a>).
 The RGS server snapshots once gossip settles and then every three hours, so the harness starts
@@ -1098,19 +1099,17 @@ LSP, trusted only until a splice confirms, and orange-sdk is pre-release and wir
 Spark operators on every network. <strong>Costs:</strong> payments smaller than an open or a
 splice can pay for cannot buy capacity (<a href="#open">What's open</a>).</p>
 
-<h3 id="d-chain-source">Bitcoin Core with Fulcrum as the chain source</h3>
-<p><strong>Chosen:</strong> Bitcoin Core with <code>-txindex</code>, which the LSP's node uses
-over RPC and which relays a zero-fee commitment's package, with Fulcrum in front of it serving
-the wallets Electrum protocol 1.6, which LDK Node requires (<code class="commit">681749e</code>,
-<code class="commit">5abb0d0</code>). <strong>Costs:</strong> two programs for the operator to
-run, 43 GB together on signet against rbitcoin's 25 GB; and upstream rust-lightning 0.3 gates
-<code>ElectrumSyncClient</code> behind <code>--cfg buggy_electrum_sync</code> because Electrum
-&lt;= 1.6 watches outputs by script-hash history (vulnerable to script-spam DoS), so the wallet
-bridges via <a href="../.cargo/config.toml"><code>.cargo/config.toml</code></a> until Electrum
-v1.7 outpoint queries land in LDK 0.4 (<code class="commit">c44705f</code>).
-<strong>Rejected, for now:</strong> rbitcoin, one Rust node serving Electrum itself, whose
-release refuses zero-fee commitments and whose consensus code is its own and pre-1.0; Esplora,
-which LDK expects to drop.</p>
+<h3 id="d-chain-source">Bitcoin Core with an Esplora server as the chain source</h3>
+<p><strong>Chosen:</strong> Bitcoin Core, which the LSP's node uses over RPC and which relays a
+zero-fee commitment's package, with Blockstream's electrs in front of it serving the wallets
+Esplora's REST API. LDK Node dropped Electrum, whose protocol up to 1.6 asks by script and lets
+a third party grow what a sync downloads; over Esplora LDK's Lightning sync asks by transaction
+and outpoint. <strong>Costs:</strong> two programs for the operator to run; the on-chain
+wallet's sync still asks by script, so dust sent to one of its addresses slows it, past a point
+until every sync times out; and LDK may
+drop this REST API too. <strong>Rejected, for now:</strong> rbitcoin, one Rust node serving
+Electrum itself, whose release refuses zero-fee commitments and whose consensus code is its own
+and pre-1.0.</p>
 <p class="refs"><a href="../specs/00-overview.md#motivation">spec 00, Motivation</a>,
 <a href="../specs/00-overview.md#boundaries">Boundaries</a>,
 <a href="../specs/00-overview.md#evidence">Evidence</a></p>

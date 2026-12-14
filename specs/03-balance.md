@@ -640,7 +640,9 @@ whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
 - **The mempool's own floor.** A rate of 1 sat/vB may sit under the chain
   source's current mempool minimum and never relay. LDK Node reads that
   minimum only from bitcoind (`get_mempool_minimum_fee_rate`,
-  `src/chain/bitcoind.rs:1024`). Settled by reading it over Electrum too.
+  `src/chain/bitcoind.rs:1024`), and Blockstream's electrs serves no route
+  for it, only `/fee-estimates` (`src/rest.rs:1764` at `a5e1bd6ed`, read
+  2026-12-14). Settled by an endpoint for it upstream.
 - **RBF on a zero-conf channel, upstream.** The per-splice rule reads
   BOLT 2's "`option_zeroconf` has been negotiated" as the channel type
   (Evidence), and bumping relies on that reading until the BOLTs answer:

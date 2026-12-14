@@ -328,16 +328,18 @@ cited reads the same at the wallet's pin, LDK Node `681da29` on LDK
   carries a `funding_pubkey` and no other basepoint.
 - LDK Node pays a channel's destination and shutdown scripts to addresses
   from its on-chain wallet's pool (`get_destination_script`,
-  `get_shutdown_scriptpubkey`, `src/wallet/mod.rs:4835`, 4844). It keeps 16 addresses revealed ahead of use, "where it cannot
+  `get_shutdown_scriptpubkey`, `src/wallet/mod.rs:4856`, 4865 at
+  `7baa665`, read 2026-12-14). It keeps 16 addresses revealed ahead of use, "where it cannot
   hide funds from a full scan's stop gap", and "After a restore from seed,
   the pool refills from the keychain's first indices before the initial
-  full scan runs" (`ADDRESS_POOL_SIZE`, `src/config.rs:157-171`). The stop gap defaults to 20
-  (`DEFAULT_FULL_SCAN_STOP_GAP`, 145), and may be set as low as 1
-  (`ElectrumSyncConfig::full_scan_stop_gap`, 767-776). "If no `sync_config`
-  is given, default values are used" (`set_chain_source_electrum`,
-  `src/builder.rs:432-439`), and the wallet gives none
+  full scan runs" (`ADDRESS_POOL_SIZE`, `src/config.rs:158-172`). The stop
+  gap defaults to 20 (`DEFAULT_FULL_SCAN_STOP_GAP`, 146), and may be set as
+  low as 1 (`MIN_FULL_SCAN_STOP_GAP`, 151;
+  `EsploraSyncConfig::full_scan_stop_gap`, 760). "If no `sync_config` is
+  given, default values are used" (`set_chain_source_esplora`,
+  `src/builder.rs:403-408`), and the wallet gives none to its chain source
   (`crates/node/src/lib.rs`, `started`). "If this is our first sync, do a
-  full scan with the configured gap limit" (`src/chain/electrum.rs:158-163`).
+  full scan with the configured gap limit" (`src/chain/esplora.rs:148-153`).
 - LDK Node connects to each configured LSP at start
   (`connect_and_discover_lsp`, `src/lib.rs:879-890`).
 - LDK answers a `channel_reestablish` for a channel it does not know with

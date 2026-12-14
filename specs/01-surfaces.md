@@ -371,7 +371,7 @@ the seed or other key material.
 | The socket's directory is open to other users | The daemon refuses to start, naming the directory | Unaffected; nothing moved |
 | The CLI stops following (Ctrl-C, a closed terminal) | Nothing in the daemon changes: the invoice stays open, the send goes on | Unaffected |
 | The daemon restarts | Events in between are not replayed; the CLI reads state again | Unaffected |
-| The chain source is unreachable when the daemon starts | The daemon refuses to start, naming LDK Node's error: `Node::start` connects to it, asks it for fee rates and syncs the Lightning wallet from it first (Evidence) | Unaffected; nothing moved |
+| The chain source is unreachable when the daemon starts | The daemon refuses to start, naming LDK Node's error: `Node::start` asks it for fee rates and syncs the Lightning wallet from it first (Evidence) | Unaffected; nothing moved |
 | The chain source stops answering a running daemon | The balance answers from the node's last chain view, `synced_at` saying when; the CLI warns once that is older than the age the user sets. A close the LSP tells the node of over their connection is seen; one it does not, and every confirmation, is not seen until the chain source answers | The wallet's while the outage is shorter than the `to_self_delay` the wallet set the LSP. Past it, a revoked commitment the LSP broadcast can go unpunished, and what it took becomes the LSP's (Evidence) |
 | A balance is read just after the daemon starts | The Lightning wallet syncs as the node starts; until the on-chain wallet's first background sync ends, the balance is the on-chain view the node last persisted and `synced_at` is from the run before, or null on a node's first start; the CLI warns if it is older than the age the user sets, or null | Unaffected |
 | The wallet's records are lost, the node's store kept | No invoice the wallet made can be read, open or ended, and why payments failed is gone. A payment to an open invoice is still claimed, since claiming needs no record of the wallet's (Evidence) | The wallet's, once claimed; the payer's until then |
@@ -510,29 +510,27 @@ its BOLT11 send, read on 2026-11-19, and the lines cited at LDK Node
   synchronous=NORMAL might roll back following a power loss or system
   crash" (https://sqlite.org/pragma.html#pragma_synchronous, read
   2026-11-20).
-- LDK Node syncs in the background by default: `ElectrumSyncConfig::default`
+- LDK Node syncs in the background by default: `EsploraSyncConfig::default`
   sets `background_sync_config: Some(BackgroundSyncConfig::default())`
-  (`src/config.rs:784-792` at `ef03aee`), every 30 s for the Lightning wallet
-  and 80 s for the on-chain one (`src/config.rs:29-30`).
+  (`src/config.rs:768-777` at `7baa665`, read 2026-12-14), every 30 s for
+  the Lightning wallet and 80 s for the on-chain one
+  (`src/config.rs:30-31`).
 - LDK Node's background loop awaits each sync in turn, the fee-rate update
   every 10 min among them, and drops its result, `let _ =
   self.sync_onchain_wallet(..)` and `let _ = self.sync_lightning_wallet(..)`
-  (`src/chain/mod.rs:566-590` at `ef03aee`); the sync logs its failure
-  (`src/chain/electrum.rs:586-594`). A sync that succeeds sets the wallet's
-  time in `NodeStatus` (`latest_onchain_wallet_sync_timestamp`,
-  `src/chain/electrum.rs:215-224`;
-  `latest_lightning_wallet_sync_timestamp`, `297-306`), documented as `None`
-  until the wallet has synced (`src/lib.rs:2998-3007` at `5138502`). The
-  times are persisted with the node's metrics
-  (`update_and_persist_node_metrics`, `src/io/utils.rs:480-501`) and read
-  back when the node is built
-  (`src/builder.rs:1626`). `Node::start` connects to the Electrum server
-  (`chain_source.start`, `src/lib.rs:340`; `ElectrumClient::from_config`,
-  `src/chain/electrum.rs:531-535`), then blocks on the fee-rate update, the
-  zero-fee-commitment support check and a Lightning wallet sync
-  (`initialize_wallets`, `src/chain/mod.rs:408-455`, called at
-  `src/lib.rs:421-431`), failing the start if any fails
-  (`src/lib.rs:317-326`), but on no on-chain sync. The loop's wallet
+  (`src/chain/mod.rs:466-489` at `7baa665`); the sync logs its failure
+  (`src/chain/esplora.rs:186-220`, 351-356). A sync that succeeds sets the
+  wallet's time in `NodeStatus` (`latest_onchain_wallet_sync_timestamp`,
+  `src/chain/esplora.rs:168-177`; `latest_lightning_wallet_sync_timestamp`,
+  `339-346`), documented as `None` until the wallet has synced
+  (`src/lib.rs:3211-3220`). The times are persisted with the node's metrics
+  (`update_and_persist_node_metrics`, `src/io/utils.rs:481`) and read
+  back when the node is built (`src/builder.rs:1649`). Esplora holds no
+  connection: `Node::start` blocks on the fee-rate update, the
+  zero-fee-commitment support check and a Lightning wallet sync, each a
+  request to the server (`initialize_wallets`, `src/chain/mod.rs:338-383`,
+  called at `src/lib.rs:468-476`), failing the start if any fails, but on
+  no on-chain sync. The loop's wallet
   intervals come from `tokio::time::interval`, whose "first tick completes
   immediately" (tokio 1.54.1, `src/time/interval.rs:8-9`), so a node serves
   its last persisted on-chain view until the on-chain wallet's first sync

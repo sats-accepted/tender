@@ -147,8 +147,9 @@ configs:
       client_trusts_lsp = false
       # Spec 00, One balance: the wallet can send all of its side.
       disable_client_reserve = true
-      # Spec 00, Zero confirmations: lock LSP-funded splices at 0 conf; require confirmations for client coins.
-      inbound_splice_min_depth = 6
+      # Spec 00, Zero confirmations: lock LSP-funded splices at 0 conf, and a splice the wallet
+      # contributes to at one confirmation, the depth spec 03 relies on.
+      inbound_splice_min_depth = 1
       outbound_splice_min_depth = 0
       # Spec 00, One channel: a buy the LSP cannot splice fails back, never opening a second.
       splice_fallback = "fail_payment"

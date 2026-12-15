@@ -1022,12 +1022,11 @@ funds alone, at zero confirmations, and from the LSP alone (<code>trusted_peers_
 <a href="../crates/node/src/lib.rs"><code>config()</code></a>). A splice of the wallet's own
 coins waits for the LSP's depth, since the wallet could double-spend them: on LDK 0.3-rc4 the
 LSP sets <code>outbound_splice_min_depth = 0</code> and
-<code>inbound_splice_min_depth = 6</code> on LSPS2 client channels while keeping non-client
-routing channels at their defaults (<code class="commit">c44705f</code>).
-<a href="../specs/03-balance.md#zero-confirmations-and-fee-bumping">Spec 03</a> raises the
-wallet's outbound depth to 1 and asks the LSP to lock the wallet's splices at 1 too, so one can
-be fee-bumped until it confirms, once rust-lightning takes RBF per splice; the code and the
-harness still set 0 and 6.
+<code>inbound_splice_min_depth = 1</code> on LSPS2 client channels while keeping non-client
+routing channels at their defaults (<code class="commit">c44705f</code> set 6 at first).
+<a href="../specs/03-balance.md#zero-confirmations-and-fee-bumping">Spec 03</a> asks the LSP for
+that 1 and raises the wallet's outbound depth to 1, so one can be fee-bumped until it confirms,
+once rust-lightning takes RBF per splice; the wallet's own outbound depth is still 0.
 <strong>Costs:</strong> until a splice confirms, the trust covers the whole channel balance, not
 only what the splice added.</p>
 <div class="scroll">

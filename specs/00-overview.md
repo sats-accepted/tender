@@ -899,18 +899,31 @@ read on 2026-11-22 or later say so.
   (0.4.1-unstable-2026-04-20) builds `503b740`, 94 commits past it,
   linked against nixpkgs' RocksDB 10.10.1; against a regtest bitcoind 31.1
   (2026-12-14) it segfaulted in its startup compaction on four runs of
-  four. Built with the RocksDB 10.4.2 its `rocksdb` crate bundles
-  (`nix/esplora.nix`) it started on three of three, and `POST
-  /txs/package` took a v3 parent paying no fee with its child
-  (`"package_msg": "success"`). LDK Node `514904c`'s integration tests,
-  on bitcoind 31.1 with zero-fee commitments on in every node (`--cfg
-  zero_fee_commitment_tests`) ran against that build: each of the 144
-  nodes on Esplora passed the start check, packages reached bitcoind
-  (its rejections came back, `TRUC-violation` among them), and 134 of 148
-  tests passed; the 14 failures, balance assertions and waits on splice
-  RBFs, are not sorted between zero-fee commitments and the server. Its
-  README at `503b740`: "Bitcoin Core (no `txindex`
-  needed)"; its `doc/usage.md` runs bitcoind with `-txindex=0 -prune=0`.
+  four; built with the RocksDB 10.4.2 its `rocksdb` crate bundles it
+  started on three of three, and `POST /txs/package` took a v3 parent
+  paying no fee with its child (`"package_msg": "success"`). `503b740`
+  also asserts in `Mempool::remove` that every input of a transaction it
+  evicts still has its edge (`src/new_index/mempool.rs:497`, read
+  2026-12-15), and its release profile aborts on a panic
+  (`panic = 'abort'`, `Cargo.toml`); upstream replaced the assertion
+  with a warning in `919fed6bf` (2026-07-15, "fix(mempool): tolerate
+  missing/foreign edges on eviction"). The harness builds `a5e1bd6ed`
+  with the bundled RocksDB (`nix/esplora.nix`), which on 2026-12-15
+  started on three of three and took the same package. LDK Node
+  `514904c`'s integration tests on bitcoind 31.1 with zero-fee
+  commitments on in every node (`--cfg zero_fee_commitment_tests`) ran
+  against `503b740` with bundled RocksDB: each of the 144 nodes on
+  Esplora passed the start check, packages reached bitcoind (its
+  rejections came back, `TRUC-violation` among them), and 134 of 148
+  tests passed. The 14 failures follow the server, not zero-fee
+  commitments (2026-12-15): run alone on Esplora with zero-fee
+  commitments off, 11 of them failed against `503b740` and all 14 passed
+  against Blockstream electrs `a33e97e1a` (2021-02-20), the build LDK
+  Node's tests run; a logged rerun of one failure showed electrs abort
+  on that assertion; and with zero-fee commitments on, all 14 passed
+  against `a5e1bd6ed`, on Esplora and on bitcoind REST. Blockstream
+  electrs's README at `503b740`: "Bitcoin Core (no `txindex` needed)";
+  its `doc/usage.md` runs bitcoind with `-txindex=0 -prune=0`.
 - LDK Node's bitcoind chain source takes RPC credentials in both its
   modes, the REST one included (`set_chain_source_bitcoind_rpc` and
   `set_chain_source_bitcoind_rest`, `src/builder.rs:468-516` at

@@ -328,6 +328,11 @@ be relied on for them (Beyond the BOLTs and bLIPs, below).
 The LSP's operator runs the chain source: Bitcoin Core v29 or later,
 unpruned, which the LSP's node uses over RPC, with Blockstream's electrs
 in front of it serving the wallets Esplora's REST API (Evidence). The
+wallets do not sync from that Bitcoin Core: LDK Node's bitcoind chain
+source takes RPC credentials, which Bitcoin Core treats as significant
+control over the node and the files it can reach, and whose command
+whitelists it calls no robust boundary between users; and Bitcoin Core's
+RPC is not built for the public Internet (Evidence). The
 wallets use Esplora because LDK Node dropped Electrum, and over Esplora
 LDK's Lightning sync asks by transaction and outpoint, so no third party
 can grow what that sync downloads. The risk is that LDK drops this REST
@@ -906,6 +911,18 @@ read on 2026-11-22 or later say so.
   RBFs, are not sorted between zero-fee commitments and the server. Its
   README at `503b740`: "Bitcoin Core (no `txindex`
   needed)"; its `doc/usage.md` runs bitcoind with `-txindex=0 -prune=0`.
+- LDK Node's bitcoind chain source takes RPC credentials in both its
+  modes, the REST one included (`set_chain_source_bitcoind_rpc` and
+  `set_chain_source_bitcoind_rest`, `src/builder.rs:468-516` at
+  `514904c`, read 2026-12-15). Bitcoin Core's
+  `doc/JSON-RPC-interface.md`, Security (at `9344403`, read 2026-12-15):
+  "Any client with valid RPC credentials should be treated as having
+  significant control over both the Bitcoin Core node and the filesystem
+  resources accessible by the `bitcoind` process"; of `-rpcwhitelist` and `-rpcwhitelistdefault`, "when using
+  multiple wallets or sharing access with different users, these should
+  not be considered robust security boundaries"; and "**Do not enable RPC
+  connections over the public Internet.** [...] the RPC interface has not
+  been hardened to withstand arbitrary Internet traffic".
 - Esplora's REST API may lose LDK's support: TheBlueMatt, on BDK adding a
   mempool.space client, "it probably makes sense to simply drop support for
   oldschool esplora after we get a spec that makes sense, especially if we

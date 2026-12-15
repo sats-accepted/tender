@@ -1107,9 +1107,11 @@ a third party grow what a sync downloads; over Esplora LDK's Lightning sync asks
 and outpoint. <strong>Costs:</strong> two programs for the operator to run; the on-chain
 wallet's sync still asks by script, so dust sent to one of its addresses slows it, past a point
 until every sync times out; and LDK may
-drop this REST API too. <strong>Rejected, for now:</strong> rbitcoin, one Rust node serving
-Electrum itself, whose release refuses zero-fee commitments and whose consensus code is its own
-and pre-1.0.</p>
+drop this REST API too. <strong>Rejected:</strong> wallets syncing from the operator's Bitcoin
+Core, since LDK Node would need its RPC credentials, which Bitcoin Core treats as significant
+control of the node, and Bitcoin Core's RPC is not built for the public Internet.
+<strong>Rejected, for now:</strong> rbitcoin, one Rust node serving Electrum itself, whose release refuses zero-fee commitments and
+whose consensus code is its own and pre-1.0.</p>
 <p class="refs"><a href="../specs/00-overview.md#motivation">spec 00, Motivation</a>,
 <a href="../specs/00-overview.md#boundaries">Boundaries</a>,
 <a href="../specs/00-overview.md#evidence">Evidence</a></p>

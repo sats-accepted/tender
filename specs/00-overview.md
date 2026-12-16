@@ -543,6 +543,24 @@ read on 2026-11-22 or later say so.
   1000` with `min_channel_opening_fee_msat = 10000000`, 10,000 sat
   (`contrib/ldk-server-config.toml:122, 128` at `ba5c446`, read
   2026-12-08).
+- The LSP's staging node (mutinynet) still runs LDK Server `ba5c446`,
+  the rev this repo pinned before `3c4a656`, and has sold liquidity on
+  one schedule since 2026-12-12. Its `lsps2.get_info` on 2026-12-16
+  returned one menu entry: `min_fee_msat` "0",
+  `proportional` 10000, `min_lifetime` 4320, `max_client_to_self_delay`
+  1440, `min_payment_size_msat` "1010102" and `max_payment_size_msat`
+  "250000000", with `valid_until` 48 hours after the response. A client
+  checked the payment-size bounds on 2026-12-13: the minimum and maximum
+  bought; one msat outside either was refused. `get_info` carries no
+  over-provisioning; JIT opens observed on 2026-12-13 show 1,000,000 ppm.
+  A 1,010,102 msat payment paid a 10,102 msat fee and opened a 2,000 sat
+  channel at zero confirmations, forwarding 1,000,000 msat. Three
+  5,000,000 msat payments from an LND payer each paid 50,000 msat and
+  opened 9,900 sat, forwarding 4,950,000 msat. Both are the forwarded
+  amount plus 1,000,000 ppm of it, LDK Node's over-provisioning step
+  (`src/liquidity/service/lsps2.rs:1693-1697` at `8902f23`, the same at
+  `681da29:1665-1669`, which `ba5c446` pins). The harness LSP takes this
+  schedule.
 - bLIP-52's `lsps2.get_info` takes only a `token`, so a menu is not for an
   amount, and "The LSP MAY return an empty array" ("1. API Information").
   On a buy that names its `payment_size_msat`, the LSP "MUST check that the

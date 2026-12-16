@@ -496,8 +496,8 @@ it was paid. Files per record, LDK Node's own store and the system's SQLite were
 for the wallet's store (<a href="../specs/01-surfaces.md#motivation">spec 01, Motivation</a>;
 <a href="../specs/01-surfaces.md#the-wallets-store">The wallet's store</a>;
 <code class="commit">7740303</code>).</p>
-<p><strong>On the harness</strong> the LSP charges 1% and adds 10% more
-capacity than the payment needs. A first receive of 50,000
+<p><strong>On the harness</strong> the LSP charges 1% and opens twice the
+capacity the payment needs. A first receive of 50,000
 sat arrives as 49,500 with 500 withheld, over one zero-conf channel with zero-fee
 commitments; a second of 2,000 sat fits that channel and arrives whole
 (<a href="../crates/cli/tests/e2e.rs"><code>e2e.rs</code></a>,

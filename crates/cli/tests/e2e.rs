@@ -433,7 +433,7 @@ fn the_first_receive_opens_a_jit_channel_and_the_wallet_pays_over_it() -> Result
 {
     let (project, wallet) = with_a_channel()?;
 
-    // The LSP over-provisions by 10%, so 2,000 sat fits the channel: no fee, no second one.
+    // The LSP over-provisions by 100%, so 2,000 sat fits the channel: no fee, no second one.
     let second = receive(&wallet, &project, "2000000")?;
     assert_eq!(second, "received 2000000 msat, the LSP withheld 0 msat");
     let opened = opened_by_lsp(&project)?;
@@ -442,7 +442,7 @@ fn the_first_receive_opens_a_jit_channel_and_the_wallet_pays_over_it() -> Result
     // The same from the wallet's side, its funding still unmined.
     let channel = the_wallets_channel(&wallet)?;
     assert!(
-        channel.contains(": usable, 54450000 msat capacity,")
+        channel.contains(": usable, 99000000 msat capacity,")
             && channel.ends_with(&format!(
                 "funding {}:{} unconfirmed, zero-conf, zero-fee commitments",
                 funding_txid(&opened[0])?,
@@ -473,9 +473,9 @@ fn the_first_receive_opens_a_jit_channel_and_the_wallet_pays_over_it() -> Result
 fn a_receive_past_the_channels_room_after_a_restart_is_spliced_into_it()
 -> Result<(), Box<dyn Error>> {
     let (project, mut wallet) = with_a_channel()?;
-    // 49,500 sat forwarded plus the LSP's 10% over-provisioning.
+    // 49,500 sat forwarded plus the LSP's 100% over-provisioning.
     let opened = the_channel(&project)?;
-    assert_eq!(value(&opened)?, 54_450);
+    assert_eq!(value(&opened)?, 99_000);
     // The open spent the harness LSP's one coin; a splice spends only confirmed ones.
     project.mine(1)?;
     lsp_at_tip(&project)?;
@@ -483,17 +483,17 @@ fn a_receive_past_the_channels_room_after_a_restart_is_spliced_into_it()
     // restart.
     wallet.restart(&project, &[])?;
 
-    // Past the 4,950 sat of room and within the limit: the LSP splices in 19,800 sat forwarded
-    // plus 10%, for the same 1%.
-    let second = receive(&wallet, &project, "20000000")?;
+    // Past the 48,500 sat of room and within the limit: the LSP splices in 59,400 sat forwarded
+    // plus 100%, for the same 1%.
+    let second = receive(&wallet, &project, "60000000")?;
     assert_eq!(
         second,
-        "received 19800000 msat, the LSP withheld 200000 msat"
+        "received 59400000 msat, the LSP withheld 600000 msat"
     );
     // At least: LDK's splice-in adds no less than asked, and its coin selection can add more.
     let spliced = the_channel(&project)?;
     let spliced_value = value(&spliced)?;
-    assert!(spliced_value >= 54_450 + 21_780, "{spliced_value}");
+    assert!(spliced_value >= 99_000 + 118_800, "{spliced_value}");
     // LDK lists a splice as the funding only once both ends have sent splice_locked.
     let txid = funding_txid(&spliced)?;
     assert_ne!(txid, funding_txid(&opened)?);
@@ -515,15 +515,15 @@ fn a_receive_past_the_channels_room_after_a_restart_is_spliced_into_it()
     );
     assert_eq!(
         wallet.run(&["balance"])?,
-        "69300000 msat spendable, 0 msat pending"
+        "108900000 msat spendable, 0 msat pending"
     );
     Ok(())
 }
 
-/// What a receive of 60,000 sat prints: over the 54,450 sat channel, it buys a splice for the
+/// What a receive of 120,000 sat prints: over the 99,000 sat channel, it buys a splice for the
 /// LSP's 1%.
-const OVER_THE_CHANNEL_MSAT: &str = "60000000";
-const OVER_THE_CHANNEL_RECEIVED: &str = "received 59400000 msat, the LSP withheld 600000 msat";
+const OVER_THE_CHANNEL_MSAT: &str = "120000000";
+const OVER_THE_CHANNEL_RECEIVED: &str = "received 118800000 msat, the LSP withheld 1200000 msat";
 
 #[test]
 #[ignore = "needs Docker and just images; run with just e2e"]
@@ -538,13 +538,13 @@ fn a_receive_over_the_channels_opening_value_is_spliced_into_it() -> Result<(), 
         receive(&wallet, &project, OVER_THE_CHANNEL_MSAT)?,
         OVER_THE_CHANNEL_RECEIVED
     );
-    // 59,400 sat forwarded plus the LSP's 10% over-provisioning, at least.
+    // 118,800 sat forwarded plus the LSP's 100% over-provisioning, at least.
     let spliced_value = the_channels_value(&project)?;
-    assert!(spliced_value >= 54_450 + 65_340, "{spliced_value}");
+    assert!(spliced_value >= 99_000 + 237_600, "{spliced_value}");
     assert_eq!(opened_by_lsp(&project)?.len(), 1);
     assert_eq!(
         wallet.run(&["balance"])?,
-        "108900000 msat spendable, 0 msat pending"
+        "168300000 msat spendable, 0 msat pending"
     );
     Ok(())
 }
@@ -566,11 +566,11 @@ fn a_buy_made_before_the_channel_and_over_its_value_is_spliced_into_it()
     // buy in rather than failing it back.
     assert_eq!(second.paid(&project)?, OVER_THE_CHANNEL_RECEIVED);
     let spliced_value = the_channels_value(&project)?;
-    assert!(spliced_value >= 54_450 + 65_340, "{spliced_value}");
+    assert!(spliced_value >= 99_000 + 237_600, "{spliced_value}");
     assert_eq!(opened_by_lsp(&project)?.len(), 1);
     assert_eq!(
         wallet.run(&["balance"])?,
-        "108900000 msat spendable, 0 msat pending"
+        "168300000 msat spendable, 0 msat pending"
     );
     Ok(())
 }
@@ -591,9 +591,9 @@ fn a_large_receive_buys_at_1_percent_on_the_default_limit() -> Result<(), Box<dy
 #[ignore = "needs Docker and just images; run with just e2e"]
 fn a_receive_no_quote_fits_names_the_quote() -> Result<(), Box<dyn Error>> {
     let (project, mut wallet) = fresh()?;
-    // The LSP's terms serve payments of 1,000 to 1,000,000 sat.
-    let sizes = r#"payment_sizes: [{"max_msat":"1000000000","min_msat":"1000000"}]"#;
-    for outside in ["999999", "1000000001"] {
+    // The LSP's terms serve payments of 1,010,102 to 250,000,000 msat.
+    let sizes = r#"payment_sizes: [{"max_msat":"250000000","min_msat":"1010102"}]"#;
+    for outside in ["1010101", "250000001"] {
         let refused = wallet.refused(&["receive", outside])?;
         assert!(
             refused.contains("/problems/amount-outside-sizes") && refused.contains(sizes),

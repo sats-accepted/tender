@@ -599,6 +599,19 @@ mod tests {
         assert!(built(&dir.0, &first).is_ok());
     }
 
+    /// Whether `started` is LDK Node's refusal to start with no chain source answering. Its start
+    /// asks for fee rates and, as zero-fee commitments are on, for `submitpackage` together, and
+    /// fails with whichever fails first (LDK Node `src/chain/mod.rs:355-362` at `c3eb0b6`).
+    fn refused_with_no_chain_source(started: &Result<Wallet, StartError>) -> bool {
+        matches!(
+            started,
+            Err(StartError::Start {
+                source: NodeError::ConnectionFailed | NodeError::FeerateEstimationUpdateFailed,
+                ..
+            })
+        )
+    }
+
     /// Every file under `dir`, its subdirectories' included.
     fn files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
         std::fs::read_dir(dir)
@@ -645,13 +658,7 @@ mod tests {
         runtime.block_on(async {
             // No chain source answers, so the start fails once the build has written its files.
             let started = Wallet::start(&settings, created, runtime.handle().clone()).await;
-            assert!(matches!(
-                started,
-                Err(StartError::Start {
-                    source: NodeError::ConnectionFailed,
-                    ..
-                })
-            ));
+            assert!(refused_with_no_chain_source(&started));
         });
         let secrets: Vec<Vec<u8>> = words
             .windows(2)
@@ -789,13 +796,7 @@ mod tests {
                 runtime.handle().clone(),
             )
             .await;
-            assert!(matches!(
-                started,
-                Err(StartError::Start {
-                    source: NodeError::ConnectionFailed,
-                    ..
-                })
-            ));
+            assert!(refused_with_no_chain_source(&started));
         });
         // LDK Node's key for the BDK wallet's descriptor (`src/io/mod.rs:77-79` at `c3eb0b6`).
         assert!(memory.read("bdk_wallet", "", "descriptor").is_ok());
@@ -825,13 +826,7 @@ mod tests {
         runtime.block_on(async {
             // No chain source answers, so the start fails once the build has written its files.
             let started = Wallet::start(&settings, created, runtime.handle().clone()).await;
-            assert!(matches!(
-                started,
-                Err(StartError::Start {
-                    source: NodeError::ConnectionFailed,
-                    ..
-                })
-            ));
+            assert!(refused_with_no_chain_source(&started));
         });
         let signet = settings.dir();
         let written = files(std::path::Path::new(dir.data_dir().as_ref()));

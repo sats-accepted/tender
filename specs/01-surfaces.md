@@ -85,9 +85,10 @@ that can dial a Unix socket.
   each network a wallet has run on, named for it, `<data_dir>/<network>/`,
   and everything the specs place in the data dir is in the configured
   network's: the lock file, `mnemonic` (spec 02), `wallet.sqlite`, LDK
-  Node's store and its log. A wallet never opens another network's
-  directory, so a node's state is never read on a network it was not made
-  for. LDK Server lays its storage dir out the same way; LDK Node takes
+  Node's log, and its store unless the host passes one of its own
+  (Start).
+  A wallet never opens another network's directory, so a node's state is
+  never read on a network it was not made for. LDK Server lays its storage dir out the same way; LDK Node takes
   the directory it is given (Evidence).
 - The wallet takes an exclusive lock on a lock file in the data dir, beside
   its own records, before it opens them. Once its records are open it holds
@@ -314,6 +315,16 @@ that can dial a Unix socket.
 
 ### Start
 
+- The library's start builds LDK Node's filesystem store in the data dir,
+  as the daemon's does, or takes a store the host built, such as LDK
+  Node's VSS store keyed from the mnemonic's entropy. Which of LDK Node's
+  stores the library compiles is the host's choice of the library's
+  features: `storage-filesystem`, on by default, `storage-sqlite` and
+  `storage-vss` (Evidence). The wallet's lock covers the data dir, not a
+  store passed in.
+- The library's `aws-lc-rs` feature, on by default, gives LDK Node its
+  rustls provider. A host that turns it off installs a provider before
+  the start, or LDK Node refuses the build (Evidence).
 - The daemon serves the API once its node has started. A send or receive
   made before the channel with the LSP is reestablished waits for it up to a
   bound, then is refused (spec 00, Failure Modes).
@@ -339,7 +350,8 @@ listener. The CLI owns parsing commands, calling the API and rendering what
 comes back.
 
 The wallet's records of invoices, failed sends, splice-ins and sends on
-chain live in the data dir beside the node's store. A restore needs none
+chain live in the data dir, beside the node's store unless the host passed
+its own (Start). A restore needs none
 of them (spec 02, Recovery from the mnemonic alone).
 
 The daemon's configuration names the network, the data dir, the chain
@@ -387,6 +399,8 @@ the seed or other key material.
 | Two daemons of different data dirs or networks, given one socket path, start together | One of them can replace the other's socket file; the CLI reaches only the daemon that bound last. When the other stops, it removes that socket file, and neither is reachable | Unaffected; each daemon has its own network's directory |
 | A host starts a second wallet in its own process on a data dir on NFS | Nothing refuses it (Evidence) | At risk: two nodes write one store (inference) |
 | A program other than the wallet runs LDK Node on the data dir while the wallet does | Nothing refuses it (Evidence) | At risk: two nodes write one store, each over the other's channel state (inference; Open Questions) |
+| A data dir's wallet starts on another node store than the one it last ran on: a host's store after the filesystem one, or the reverse | Nothing refuses it: LDK Node builds a node with the same keys and none of the channels, and the wallet's records name payments that node does not know (inference) | As when the data dir is lost (spec 02, Failure Modes), the old store kept |
+| A host passes one store of its own, such as one VSS store id, to two wallets running at once | Nothing refuses it: the lock covers the data dir, not a store passed in (Start) | At risk: two nodes write one store, each over the other's channel state (inference; Open Questions) |
 | A send to an invoice of another network | Refused with `422` before the node sees it, naming the invoice's currency, as BOLT 11's prefix gives it (`tbs` of `lntbs`), and the wallet's network | Unaffected; nothing moved |
 | A client falls behind the event stream | It is told so and disconnected; it reconnects and reads again | Unaffected |
 
@@ -499,6 +513,21 @@ its BOLT11 send, read on 2026-11-19, and the lines cited at LDK Node
   `links = "sqlite3"`. LDK Node `ef03aee`'s `storage-sqlite` takes rusqlite
   `>=0.31.0, <0.40.0` (`Cargo.toml:110`), so it cannot build beside rusqlite
   0.41 until the fork moves to it (spec 00, Evidence).
+- LDK Node `c3eb0b6` (read 2026-12-16) builds its filesystem store behind
+  `storage-filesystem` (`build_with_fs_store`, `src/builder.rs:857-866`),
+  its SQLite one behind `storage-sqlite` (`build`, `774-775`) and its VSS
+  one behind `storage-vss` (`build_with_vss_store*`, `885-986`), and any
+  `PaginatedKVStore` the caller built with no feature
+  (`build_with_store`, `988-994`). Its `storage-sqlite` takes sqlite-thin
+  0.1.0 (`Cargo.toml:104`, from `666399f`), which takes `libsqlite3-sys`
+  `>=0.28.0`, so it builds beside rusqlite 0.41 on one `libsqlite3-sys`,
+  0.39.1. `VssStoreBuilder::new` takes the node's entropy, the URL, a store
+  id and the network (`src/io/vss_store.rs:991-995`). `NodeEntropy` prints
+  as `NODE ENTROPY` in both `Display` and `Debug`
+  (`src/entropy.rs:115-125`). With no rustls `CryptoProvider` installed
+  and its `aws-lc-rs` feature off, a build fails with
+  `BuildError::TlsCryptoProviderMissing` (`src/builder.rs:247-251,
+  1615-1618`).
 - SQLite's write-ahead log: "The WAL file is part of the persistent state of
   the database and should be kept with the database if the database is
   copied or moved", and "WAL does not work over a network filesystem"
@@ -649,11 +678,9 @@ its BOLT11 send, read on 2026-11-19, and the lines cited at LDK Node
   wallet, not another program running LDK Node on the data dir. For the
   filesystem store the lock belongs in lightning-persister's
   `FilesystemStoreV2`, whose blocking writes hold its inner state, not the
-  store LDK Node holds (Evidence). The wallet runs that store only because
-  LDK Node's SQLite store bundles a SQLite under advisory (spec 00,
-  Evidence), and, beside the wallet's own store, cannot build until it
-  takes rusqlite 0.41. Settled once LDK Node's store is chosen for good, by
-  a lock in that store, upstream.
+  store LDK Node holds (Evidence). The daemon runs that store, and a host
+  may pass another (Start). Settled once LDK Node's store is chosen for
+  good, by a lock in that store, upstream.
 - **Starting again in one process.** The lock is released only when the
   process ends, so a host cannot start a wallet on the same data dir twice
   in one process, as a mobile surface that stops its node in the background

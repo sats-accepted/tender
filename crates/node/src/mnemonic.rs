@@ -213,8 +213,9 @@ impl Mnemonic {
         self.0.words()
     }
 
-    /// The node's entropy: the mnemonic's BIP39 seed, with no passphrase.
-    pub(crate) fn entropy(&self) -> NodeEntropy {
+    /// The node's entropy: the mnemonic's BIP39 seed, with no passphrase. Its `Debug` and
+    /// `Display` show none of it (spec 01, Evidence).
+    pub fn entropy(&self) -> NodeEntropy {
         NodeEntropy::from_bip39_mnemonic(self.0.clone(), None)
     }
 

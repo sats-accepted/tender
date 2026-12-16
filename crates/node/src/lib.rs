@@ -26,15 +26,17 @@ pub use balance::{BalanceError, BalanceReport};
 pub use channels::{Channel, ChannelState, ChannelsError, Commitments, Funding};
 pub use follow::{FollowError, InvoiceEnd, SendEnd};
 pub use invoices::{Invoice, InvoiceError, InvoiceState, RecordError};
-pub use ldk_node::NodeError;
 pub use ldk_node::bitcoin::secp256k1::PublicKey;
 use ldk_node::config::{
     AnchorChannelsConfig, Config, EsploraResponseLimits, EsploraSyncConfig, EsploraTxSource,
 };
+pub use ldk_node::entropy::NodeEntropy;
 pub use ldk_node::lightning::ln::msgs::SocketAddress;
+pub use ldk_node::lightning::util::persist::PaginatedKVStore;
 pub use ldk_node::lightning_invoice::{Bolt11Invoice, Currency};
 pub use ldk_node::lightning_types::payment::PaymentHash;
 use ldk_node::{BuildError, Builder, ChannelDetails, Node};
+pub use ldk_node::{NodeError, bitcoin, io};
 pub use lock::LockError;
 pub use mnemonic::{Mnemonic, PhraseError, ReadMnemonicError, WriteMnemonicError};
 pub use pay::{Attempt, NotReason, PayError, Payment, Reason, SendState};
@@ -99,10 +101,11 @@ pub enum StopError {
     },
 }
 
-fn ldk_network(network: Network) -> ldk_node::bitcoin::Network {
+/// The network as LDK Node and `bitcoin` name it, such as for a `VssStoreBuilder`.
+pub fn ldk_network(network: Network) -> bitcoin::Network {
     match network {
-        Network::Regtest => ldk_node::bitcoin::Network::Regtest,
-        Network::Signet => ldk_node::bitcoin::Network::Signet,
+        Network::Regtest => bitcoin::Network::Regtest,
+        Network::Signet => bitcoin::Network::Signet,
     }
 }
 
@@ -180,25 +183,26 @@ pub(crate) enum Channels {
     Usable(Vec<ChannelDetails>),
 }
 
-/// Locks the data dir, then builds the node from `settings` and `mnemonic` and starts it on
-/// `runtime`; blocking, it reads the store from disk. Once the store is open, the lock is held
-/// until the process ends.
+/// Locks the data dir, then builds the node from `settings` and `mnemonic` with `build`, which
+/// picks LDK Node's store, and starts it on `runtime`; blocking, it reads the wallet's records
+/// and LDK Node's store. Once the records are open, the lock is held until the process ends.
 fn started(
     settings: &Settings,
     mnemonic: &Mnemonic,
     runtime: Handle,
+    build: impl FnOnce(&Builder, NodeEntropy) -> Result<Node, BuildError>,
 ) -> Result<(Node, Store), StartError> {
     let dir = settings.dir();
     let lock = lock::locked(&dir).map_err(StartError::Lock)?;
     let store = Store::open(&dir).map_err(StartError::Store)?;
-    let build = |source| StartError::Build {
+    let refused = |source| StartError::Build {
         settings: Box::new(settings.clone()),
         source,
     };
     // Held until the process ends: from the build on, a store write can outlive the node.
     mem::forget(lock);
     let mut builder = Builder::from_config(config(settings));
-    builder.set_runtime(runtime).map_err(build)?;
+    builder.set_runtime(runtime).map_err(refused)?;
     builder
         .set_chain_source_esplora(
             settings.esplora_url.to_string(),
@@ -216,9 +220,7 @@ fn started(
         None => builder.set_gossip_source_rgs(rgs_url),
         Some(timeout) => builder.set_gossip_source_rgs_with_timeout(rgs_url, timeout.0.get()),
     };
-    let node = builder
-        .build_with_fs_store(mnemonic.entropy())
-        .map_err(build)?;
+    let node = build(&builder, mnemonic.entropy()).map_err(refused)?;
     node.start().map_err(|source| StartError::Start {
         settings: Box::new(settings.clone()),
         source,
@@ -235,22 +237,59 @@ async fn joined<T>(task: JoinHandle<T>) -> Result<T, JoinError> {
 }
 
 impl Wallet {
-    /// Builds the node from `settings` and `mnemonic`, and starts it on `runtime`, which must be
-    /// multi-threaded with its drivers enabled: LDK Node and the wallet's event loop run on it.
-    /// `mnemonic` is the one the data dir's node was first built with; LDK Node refuses another
-    /// at the build (spec 02, The mnemonic).
+    /// Builds the node from `settings` and `mnemonic`, with LDK Node's filesystem store in the
+    /// data dir, and starts it on `runtime`, which must be multi-threaded with its drivers
+    /// enabled: LDK Node and the wallet's event loop run on it. `mnemonic` is the one the node's
+    /// store was first written with; LDK Node refuses another at the build (spec 02, The
+    /// mnemonic).
     ///
-    /// It first locks the data dir; once it has opened the store, it holds the lock until the
-    /// process ends.
+    /// It first locks the data dir; once it has opened the wallet's records, it holds the lock
+    /// until the process ends.
     ///
     /// # Errors
     ///
     /// The runtime is not multi-threaded or shuts down, the data dir cannot be created or
     /// locked or another wallet holds it, or LDK Node fails to build or start.
+    #[cfg(feature = "storage-filesystem")]
     pub async fn start(
         settings: &Settings,
         mnemonic: Mnemonic,
         runtime: Handle,
+    ) -> Result<Self, StartError> {
+        Self::launched(settings, mnemonic, runtime, |builder, entropy| {
+            builder.build_with_fs_store(entropy)
+        })
+        .await
+    }
+
+    /// Builds the node from `settings` and `mnemonic`, with `store` as LDK Node's store, and
+    /// starts it on `runtime`, which must be multi-threaded with its drivers enabled: LDK Node
+    /// and the wallet's event loop run on it. The host builds `store`, such as an
+    /// `io::vss_store::VssStore` from [`Mnemonic::entropy`]; `mnemonic` is the one it was first
+    /// written with. The lock covers the data dir, which still holds the wallet's records, not
+    /// `store`.
+    ///
+    /// # Errors
+    ///
+    /// The runtime is not multi-threaded or shuts down, the data dir cannot be created or
+    /// locked or another wallet holds it, or LDK Node fails to build or start.
+    pub async fn start_with_store<S: PaginatedKVStore + Send + Sync + 'static>(
+        settings: &Settings,
+        mnemonic: Mnemonic,
+        store: S,
+        runtime: Handle,
+    ) -> Result<Self, StartError> {
+        Self::launched(settings, mnemonic, runtime, |builder, entropy| {
+            builder.build_with_store(entropy, store)
+        })
+        .await
+    }
+
+    async fn launched(
+        settings: &Settings,
+        mnemonic: Mnemonic,
+        runtime: Handle,
+        build: impl FnOnce(&Builder, NodeEntropy) -> Result<Node, BuildError> + Send + 'static,
     ) -> Result<Self, StartError> {
         let flavor = runtime.runtime_flavor();
         if flavor != RuntimeFlavor::MultiThread {
@@ -259,7 +298,7 @@ impl Wallet {
         let (node, store) = {
             let settings = settings.clone();
             let handle = runtime.clone();
-            joined(runtime.spawn_blocking(move || started(&settings, &mnemonic, handle)))
+            joined(runtime.spawn_blocking(move || started(&settings, &mnemonic, handle, build)))
         }
         .await
         .map_err(|source| StartError::Shutdown {
@@ -378,6 +417,14 @@ pub(crate) fn cancelled() -> JoinError {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::btree_map::Entry;
+
+    use ldk_node::lightning::io;
+    use ldk_node::lightning::util::persist::{
+        KVStoreSync, PageToken, PaginatedKVStoreSync, PaginatedKVStoreSyncWrapper,
+        PaginatedListResponse,
+    };
+
     use super::*;
     use crate::temp_data_dir::TempDataDir;
 
@@ -626,6 +673,133 @@ mod tests {
             .collect();
         assert!(settings.dir().file("ldk_node.log").exists(), "the node ran");
         assert_eq!(leaks, Vec::<std::path::PathBuf>::new());
+    }
+
+    /// Each key, by its namespaces, with the order it was created in and its value.
+    type Entries = std::collections::BTreeMap<[String; 3], (usize, Vec<u8>)>;
+
+    /// LDK Node's store in memory, and how many keys it has created.
+    #[derive(Default)]
+    struct Memory(std::sync::Mutex<(usize, Entries)>);
+
+    impl Memory {
+        fn keys(&self, primary: &str, secondary: &str) -> Vec<(usize, String)> {
+            self.0
+                .lock()
+                .unwrap()
+                .1
+                .iter()
+                .filter(|([p, s, _], _)| p == primary && s == secondary)
+                .map(|([_, _, key], (created, _))| (*created, key.clone()))
+                .collect()
+        }
+    }
+
+    impl KVStoreSync for Memory {
+        fn read(&self, primary: &str, secondary: &str, key: &str) -> io::Result<Vec<u8>> {
+            self.0
+                .lock()
+                .unwrap()
+                .1
+                .get(&[primary.into(), secondary.into(), key.into()])
+                .map(|(_, value)| value.clone())
+                .ok_or_else(|| io::ErrorKind::NotFound.into())
+        }
+
+        fn write(
+            &self,
+            primary: &str,
+            secondary: &str,
+            key: &str,
+            value: Vec<u8>,
+        ) -> io::Result<()> {
+            let mut store = self.0.lock().unwrap();
+            let (created, entries) = &mut *store;
+            match entries.entry([primary.into(), secondary.into(), key.into()]) {
+                Entry::Occupied(mut entry) => entry.get_mut().1 = value,
+                Entry::Vacant(entry) => {
+                    *created += 1;
+                    entry.insert((*created, value));
+                }
+            }
+            Ok(())
+        }
+
+        fn remove(&self, primary: &str, secondary: &str, key: &str, _lazy: bool) -> io::Result<()> {
+            self.0
+                .lock()
+                .unwrap()
+                .1
+                .remove(&[primary.into(), secondary.into(), key.into()]);
+            Ok(())
+        }
+
+        fn list(&self, primary: &str, secondary: &str) -> io::Result<Vec<String>> {
+            Ok(self
+                .keys(primary, secondary)
+                .into_iter()
+                .map(|(_, key)| key)
+                .collect())
+        }
+    }
+
+    impl PaginatedKVStoreSync for Memory {
+        /// Every key in one page, newest first.
+        fn list_paginated(
+            &self,
+            primary: &str,
+            secondary: &str,
+            _page_token: Option<PageToken>,
+        ) -> io::Result<PaginatedListResponse> {
+            let mut keys = self.keys(primary, secondary);
+            keys.sort_unstable_by_key(|(created, _)| std::cmp::Reverse(*created));
+            Ok(PaginatedListResponse {
+                keys: keys.into_iter().map(|(_, key)| key).collect(),
+                next_page_token: None,
+            })
+        }
+    }
+
+    #[test]
+    fn a_start_with_a_hosts_store_keeps_the_nodes_state_in_it() {
+        let dir = TempDataDir::new("host-store");
+        let settings = Settings {
+            data_dir: dir.data_dir(),
+            // Nothing listens there.
+            esplora_url: "http://127.0.0.1:1".parse().unwrap(),
+            ..settings()
+        };
+        let created = Mnemonic::create(&settings.dir()).unwrap();
+        let memory = Arc::new(Memory::default());
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            // No chain source answers, so the start fails once the build has written its state.
+            let started = Wallet::start_with_store(
+                &settings,
+                created,
+                PaginatedKVStoreSyncWrapper(Arc::clone(&memory)),
+                runtime.handle().clone(),
+            )
+            .await;
+            assert!(matches!(
+                started,
+                Err(StartError::Start {
+                    source: NodeError::ConnectionFailed,
+                    ..
+                })
+            ));
+        });
+        // LDK Node's key for the BDK wallet's descriptor (`src/io/mod.rs:77-79` at `c3eb0b6`).
+        assert!(memory.read("bdk_wallet", "", "descriptor").is_ok());
+        assert!(!settings.dir().file("fs_store").exists());
+        assert!(settings.dir().file(store::FILE).exists());
+        assert!(matches!(
+            lock::locked(&settings.dir()),
+            Err(LockError::InUse { .. })
+        ));
     }
 
     #[test]

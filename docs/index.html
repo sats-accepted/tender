@@ -338,7 +338,8 @@ API.</p>
 which no code implements.</figcaption>
 </figure>
 <p><strong>The library.</strong> <code>Wallet::start</code> takes the settings, the mnemonic
-and the host's tokio runtime, which must be multi-threaded because LDK Node runs on it. Every method that
+and the host's tokio runtime, which must be multi-threaded because LDK Node runs on it;
+<code>Wallet::start_with_store</code> also takes a store for LDK Node that the host built. Every method that
 reaches the node is async: LDK Node's blocking calls run on the runtime's blocking pool, so an API server or a mobile
 binding can call the library from its own async code (<code class="commit">1261486</code>).
 The library installs no signal handler and owns no runtime; cancelling is dropping a future.
@@ -1092,12 +1093,12 @@ odd TLV / state tags that must drain before switching back to upstream
 <strong>Rejected:</strong> polling LDK Node's store, which never learns of a payment failed back
 before it had a record, an overcharge among them (<code class="commit">fec6e02</code>); and failure reasons in LDK Node's payment
 store, which has no record for an invoice before a payment arrives
-(<a href="../specs/01-surfaces.md#motivation">spec 01, Motivation</a>). LDK Node keeps its state
-in its filesystem store: its SQLite store bundles a SQLite under a security advisory whose fix
-only LDK Node can take (<code class="commit">796c7dd</code>), and its rusqlite cannot build
-beside the wallet's until the fork moves to the same one
-(<a href="../specs/01-surfaces.md#evidence">spec 01, Evidence</a>,
-<code class="commit">06dd937</code>).</p>
+(<a href="../specs/01-surfaces.md#motivation">spec 01, Motivation</a>). The daemon keeps LDK
+Node's state in its filesystem store; a host that embeds the library picks LDK Node's stores by
+feature and may pass one it built (<a href="../specs/01-surfaces.md#start">spec 01, Start</a>).
+The filesystem store was first forced by a security advisory on the SQLite that LDK Node's
+SQLite store bundled (<code class="commit">796c7dd</code>), which its move to sqlite-thin ended
+(<a href="../specs/01-surfaces.md#evidence">spec 01, Evidence</a>).</p>
 
 <h3 id="d-counterparty">The LSP is the only counterparty</h3>
 <p><strong>Rejected:</strong> orange-sdk, which keeps small balances in a trusted backend, Spark

@@ -213,8 +213,9 @@ relies on the LSP to answer a `channel_reestablish` with zero commitment
 numbers as BOLT 2 asks, by force-closing and broadcasting its latest
 commitment.
 
-The node's store is the wallet's channel state. It has no copy outside the
-data dir: the backup that makes recovery whole is an Open Question.
+The node's store is the wallet's channel state, kept in the data dir or in
+the store the host passed in (spec 01, Start). It has no other copy: the
+backup that makes recovery whole is an Open Question.
 
 Init, restore and show-seed are commands of the daemon's binary, not of
 the CLI: they read and write the data dir, which only the daemon's binary

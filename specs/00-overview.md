@@ -1207,7 +1207,9 @@ read on 2026-11-22 or later say so.
   filesystem store (`build_with_fs_store`, `src/builder.rs:791`) needs no
   SQLite; the wallet uses it. At `ef03aee` the range is `>=0.31.0, <0.40.0`
   (`Cargo.toml:110`), still short of 0.41, and the filesystem store is at
-  `src/builder.rs:811`.
+  `src/builder.rs:811`. From `666399f`, in `c3eb0b6`, the SQLite store is
+  on sqlite-thin instead, which builds on the patched SQLite (spec 01,
+  Evidence).
 - LDK 0.3 (branch `0.3`, `19d8185`, 2026-11-16) splits the splice depth by
   contribution. `ChannelConfig::inbound_splice_min_depth` is for "a splice
   which we do not contribute any inputs or outputs to" and

@@ -93,7 +93,7 @@ footer { margin-top: 3rem; font-size: .9rem; color: var(--muted); }
 <h1>Tender, explained</h1>
 <p class="lede">How self-custodial Lightning for merchants, with one channel and one balance, is
 put together, why it is built this way, and where it sits among Lightning wallets.</p>
-<p class="stamp">Checked against the code at <code class="commit" id="checked-against">5afa91d</code>. The
+<p class="stamp">Checked against the code at <code class="commit" id="checked-against">09a43a9</code>. The
 <a href="../specs/00-overview.md">specs</a> hold the rules and their Evidence; this page is
 the map.</p>
 </header>
@@ -908,8 +908,8 @@ would authenticate is an open question, with a macaroon over TCP the candidate.<
 project of its own (<a href="../crates/regtest/compose.yaml"><code>compose.yaml</code></a>):
 bitcoind, electrs as its Esplora server, two LDK Server
 nodes, the LSP and a payer with an
-announced channel to it, and a Rapid Gossip Sync server fed by the LSP's gossip, LDK Server
-and the RGS server built by Nix at the commits the specs pin (<a href="../nix/regtest-images.nix"><code>regtest-images.nix</code></a>).
+announced channel to it, and a Rapid Gossip Sync server fed by the LSP's gossip. Nix builds
+LDK Server, electrs and the RGS server at the commits the specs pin (<a href="../nix/regtest-images.nix"><code>regtest-images.nix</code></a>).
 The RGS server snapshots once gossip settles and then every three hours, so the harness starts
 it once the payer's channel is in the LSP's graph (<code class="commit">c663853</code>).
 <code>tenderd</code> runs on the host, on regtest, and the test drives it through the CLI
@@ -1036,7 +1036,7 @@ only what the splice added.</p>
 <tr><td>Liveness</td><td>No sends or receives while it is down; with no payment pending, nothing is at risk while it waits</td></tr>
 <tr><td>Confirming a force-close</td><td>The wallet has no coins for the child transaction, so it waits for someone who does</td></tr>
 <tr><td>Staying responsive after the wallet reveals a preimage</td><td>At risk: it can wait for the HTLC to expire and claim it on chain (an open question in spec 00)</td></tr>
-<tr><td>Privacy, as the chain source's operator</td><td>It sees every script the wallet watches</td></tr>
+<tr><td>Privacy, as the chain source's operator</td><td>It sees every script, transaction and output the wallet watches</td></tr>
 </tbody>
 </table>
 </div>
@@ -1061,18 +1061,25 @@ splicing moved feature bits between LDK 0.2 and 0.3 and ends on different revisi
 splice; the wallet's LDK Node may add patches that change nothing said to a peer, such as its
 RGS download timeout, a caller-run RGS sync, a send's <code>RouteNotFound</code> and the LSPS2
 offers the wallet chooses from (<code class="commit">823e400</code>,
-<code class="commit">617378f</code>, <code class="commit">1ffd08f</code>).
+<code class="commit">617378f</code>, <code class="commit">1ffd08f</code>), though today both
+ends run the same revision, which carries them (<code class="commit">09a43a9</code>).
 Our three forks (all on branch <code>wallet-0.3</code>, to be offered upstream) carry the
 pieces upstream lacks: rust-lightning adds the hardened LSPS2 splice-in state machine,
 per-attempt splice IDs, caller-chosen HTLC failure reasons, persisted
-<code>pending_reestablish_forwards</code> and an in-flight cap that follows splices; LDK Node
+<code>pending_reestablish_forwards</code>, an in-flight cap that follows splices, splice RBF
+eligibility decided per splice, a knob that keeps a node's contributions out of splices its
+peer starts, a network graph the caller sizes, and broadcasting a splice that a monitor
+update releases; LDK Node
 adds <code>ldk-node#1231</code>, <code>PaymentReceiveFailed</code> (variant 255), splice
-min-depth knobs, the LSPS2 splice-in service, which splices by the client's advertised cap,
-the LSPS2 offers a caller chooses from and the wallet's RGS patches
-(<a href="../crates/node/Cargo.toml"><code>node/Cargo.toml</code></a>,
+min-depth knobs and that contribution knob, splice fee bounds and details, the caller's splice
+IDs, opt-in events for on-chain syncs and splice-out status, the LSPS2 splice-in service,
+which splices by the client's advertised cap, the LSPS2 offers a caller chooses from and the
+wallet's RGS patches
+(<a href="../specs/00-overview.md#evidence">spec 00, Evidence</a>,
 <code class="commit">fec6e02</code>, <code class="commit">c44705f</code>,
 <code class="commit">322c8a9</code>, <code class="commit">823e400</code>,
-<code class="commit">617378f</code>, <code class="commit">1ffd08f</code>); and LDK Server
+<code class="commit">617378f</code>, <code class="commit">1ffd08f</code>,
+<code class="commit">09a43a9</code>); and LDK Server
 builds against it and exposes <code>existing_client_buys</code>,
 <code>contribute_only_to_own_splices</code> and the inbound splice depth
 (<a href="../flake.nix"><code>flake.nix</code></a>).
@@ -1107,8 +1114,9 @@ until every sync times out; and LDK may
 drop this REST API too. <strong>Rejected:</strong> wallets syncing from the operator's Bitcoin
 Core, since LDK Node would need its RPC credentials, which Bitcoin Core treats as significant
 control of the node, and Bitcoin Core's RPC is not built for the public Internet.
-<strong>Rejected, for now:</strong> rbitcoin, one Rust node serving Electrum itself, whose release refuses zero-fee commitments and
-whose consensus code is its own and pre-1.0.</p>
+<strong>Rejected, for now:</strong> rbitcoin, one Rust node that serves Electrum itself, though LDK Node no longer syncs over
+Electrum; its release also refuses zero-fee commitments, and its consensus code is its own and
+pre-1.0.</p>
 <p class="refs"><a href="../specs/00-overview.md#motivation">spec 00, Motivation</a>,
 <a href="../specs/00-overview.md#boundaries">Boundaries</a>,
 <a href="../specs/00-overview.md#evidence">Evidence</a></p>

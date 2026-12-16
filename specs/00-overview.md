@@ -350,6 +350,26 @@ notification delivery service: the server its webhook points at, which
 checks the LSP's signature on each notification and passes it to the
 mobile OS's push service.
 
+What the wallet reads from the Esplora server is bounded wherever the
+bound gives a payer no way to stop the sync. BDK's on-chain sync asks by
+script, so whoever pays one of the wallet's scripts adds to what it
+downloads, and a history page holds each transaction as JSON, which has
+no consensus bound: one standard transaction can take about 6.9 MB of
+it. BDK fails the whole sync when one script's history fails, so a cap
+on JSON would let any payer stop the on-chain wallet from syncing, and
+the wallet sets none (Evidence). It takes each transaction raw instead,
+at most 4,000,000 bytes by consensus, and reads the history pages only
+for txids, status and prevouts, streamed. It caps a raw body at 4 MiB;
+follows no redirect, which could lead to another host; keeps 512 bytes
+of an error body, which reaches its logs; and keeps at most 4 MiB of one
+transaction's prevouts and 16 MiB of a page's. No standard transaction's
+prevouts take more than about 0.55 MB, so only a miner can trip the
+first, which fails the sync. Past the second, a transaction keeps its
+txid and status but not its prevouts, so its fee is unknown, and the
+sync goes on: 16 MiB keeps the prevouts of about 40 of the largest
+standard transactions, of the up to 75 a page lists, and the four pages
+read at once hold at most 64 MiB (Evidence).
+
 The wallet runs on the network its configuration names, regtest or a
 signet (spec 01, The data dir). Any signet: every signet has one genesis
 block (BIP 325), so LDK's chain hash, which is the genesis block's, is the
@@ -926,6 +946,60 @@ read on 2026-11-22 or later say so.
   `chain-esplora` syncs from `https://blockstream.info/api`
   (`DEFAULT_ESPLORA_SERVER_URL`, `src/config.rs:141`;
   `src/builder.rs:1770-1775`).
+- Esplora's JSON for a transaction carries each input's witness as hex
+  and, for a P2WSH spend, the witness script as assembly too (Blockstream
+  electrs `a5e1bd6ed`, `src/rest.rs:231-238`, `TxInValue`'s `witness` and
+  `inner_witnessscript_asm`). A one-byte push such as `OP_1NEGATE` prints
+  as `OP_PUSHNUM_NEG1` and a space, so a witness script of them, in a
+  branch that never runs, takes about 18 bytes of JSON for each of its
+  bytes. A standard transaction
+  weighs at most 400,000 WU and a standard P2WSH script is at most 3,600
+  bytes (`MAX_STANDARD_TX_WEIGHT`, `MAX_STANDARD_P2WSH_SCRIPT_SIZE`,
+  Bitcoin Core v32.1 `src/policy/policy.h:38, 60`), which fits 106 such
+  inputs, about 6.9 MB of JSON for about 0.39 MB raw (derived 2026-12-16,
+  not measured). A raw transaction is at most 4,000,000 bytes, as each
+  byte weighs at least one of a block's 4,000,000 WU. bdk_esplora collects
+  every script's history with `try_collect`, so one failed script fails
+  the scan, and LDK Node then applies no update (bdk_esplora 0.22.3
+  `src/async_ext.rs:360`; LDK Node `8902f23` `src/chain/esplora.rs:156-211`).
+- The prevouts of a standard transaction stay small. An output is
+  standard only as a known type, a bare multisig of at most 3 keys among
+  them (`IsStandard`, `src/policy/policy.cpp:80-98` at v32.1), so the
+  longest scriptPubKey a standard transaction can spend from a standard
+  one is a 1-of-3 bare multisig of uncompressed keys, 201 bytes. Each
+  such input counts 3 of the 2,500 legacy signature operations a
+  transaction may have (`MAX_TX_LEGACY_SIGOPS`, `policy.h:46`; BIP 54,
+  Specification: "If the total summed over all transaction inputs is
+  strictly higher than 2500, the transaction is invalid", and
+  "`CHECKMULTISIG` and `CHECKMULTISIGVERIFY` immediately preceded by
+  `OP_1` through `OP_16` are counted as 1 to 16 signature operations"),
+  so it spends at most 833. esplora-client's per-transaction limit counts
+  44 bytes and the scriptPubKey for each prevout: about 0.23 MB for such
+  a transaction, with about 60-byte signatures and the rest of its weight
+  in P2WSH spends, and about 0.21 MB with 72-byte ones. The page
+  limit counts the memory the prevouts hold, a 72-byte slot (64-bit) for
+  each a list has room for, the old slots too while a list doubles, and
+  each script's bytes (`src/history.rs:46`, `:641-660` at the fork's
+  `1dcd91d`). A P2WSH spend with a one-byte witness script weighs 167 WU,
+  a bare multisig one about 412 WU. The transaction holding the most
+  spends just over 2,048 outputs, about 230 of them bare multisig and
+  the rest P2WSH: about 0.40 MB held, 0.55 MB while its list doubles to
+  4,096 slots, so 16 MiB holds about 41 of them. bkb `bkb_lookup_bip 54`, read 2026-12-16; the
+  sizes are derived, not measured.
+- The wallet's Esplora bounds and raw walk come from forks, on branches
+  that hold every rev this repo pins: esplora-client `bounds-0.12`
+  `1dcd91d` (on v0.12.3: `Builder::max_redirects`,
+  `max_raw_response_size`, `max_response_size`, `max_error_message_len`,
+  `max_history_prevout_bytes`, `max_history_page_prevout_bytes`, and a
+  streamed history reader) and `bounds-0.13` `6ad2278` (on v0.13.0, the
+  first four) of `github.com/amackillop/rust-esplora-client`;
+  bdk_esplora `esplora-raw-walk` `1028b3f` of `github.com/amackillop/bdk`
+  (on 0.22.3: `TxSource::Raw`, `full_scan_with_source`,
+  `sync_with_source`, and `ScanResponse::prevouts_dropped`), with
+  `bdk_chain` and `bdk_core` from the same rev. LDK Node `c3eb0b6` takes
+  them through `EsploraSyncConfig::onchain_wallet_tx_source`,
+  `onchain_wallet_sync_concurrency` and `response_limits`, defaulting to
+  JSON, 4 requests and no limits, as before. Read 2026-12-16.
 - With zero-fee commitments on, LDK Node's Esplora chain source submits a
   dummy TRUC package at start and fails the start on any error: a 404 is
   `ChainSourceNotSupported`, anything else `ConnectionFailed`
@@ -1114,6 +1188,10 @@ read on 2026-11-22 or later say so.
   broadcasts a splice whose `tx_signatures` a completed monitor update
   releases while the funding is unconfirmed. Text this spec cites at an
   earlier revision is read at that revision.
+- Since 2026-12-16 the wallet runs LDK Node `c3eb0b6`, on the same branch:
+  `8902f23` plus the Esplora response bounds and raw walk (Boundaries),
+  with the esplora-client and bdk_esplora patches above. The LSP's LDK
+  Server stays on `8902f23`, which syncs from bitcoind and needs neither.
 - RUSTSEC-2026-0543 (2026-09-14, informational "unmaintained", no patched
   version; chronotope/chrono#1768) marks every chrono release unmaintained,
   with jiff and time as alternatives. The wallet does not depend on chrono:
@@ -1365,9 +1443,10 @@ read on 2026-11-22 or later say so.
   feerate would bring back the disagreement this spec rejects. Settled by an
   LDK Node hook that refuses an inbound channel by type, or a check once the
   channel exists and what the wallet does on a mismatch.
-- **Leaving the forks.** The LSP and the wallet run the fork's LDK Node
-  `8902f23` on the fork's rust-lightning `8653ce2e1` (branch `wallet-0.3`),
-  the LSP through LDK Server `3c4a656` (Evidence). Settled when upstream
+- **Leaving the forks.** The wallet runs the fork's LDK Node `c3eb0b6`
+  and the LSP its `8902f23`, through LDK Server `3c4a656`, both on the
+  fork's rust-lightning `8653ce2e1` (branch `wallet-0.3`); the wallet also
+  takes esplora-client and bdk_esplora from forks (Evidence). Settled when upstream
   rust-lightning takes the in-flight cap that follows splices (with
   `outbound_max_htlc_value_in_flight_msat` at odd TLV `1_000_001`) and the
   splice-in and LSPS2 commits (including per-attempt
@@ -1379,8 +1458,9 @@ read on 2026-11-22 or later say so.
   takes `ldk-node#1231`, `PaymentReceiveFailed`, the splice min-depth knobs,
   the LSPS2 splice-in service with its planner by the advertised cap, and
   `set_gossip_source_rgs_with_timeout`, `sync_rgs`, `RouteNotFound`,
-  `lsps2_offers` and `receive_via_jit_channel_with_offer`,
-  and upstream LDK Server pins a revision
+  `lsps2_offers` and `receive_via_jit_channel_with_offer`, and
+  `EsploraSyncConfig`'s response limits and raw walk, once esplora-client
+  and bdk_esplora take theirs, and upstream LDK Server pins a revision
   with all of it and reads those settings. Either end's move needs its event
   queue drained first (variant 255) and no in-flight splices or pending
   reestablish forwards serialized under fork-only TLV types.

@@ -54,8 +54,11 @@ exceptions = [
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-# Spec 00, Constraints: LDK Node and LDK from our forks, carrying our patches.
+# Spec 00, Constraints: LDK Node and LDK from our forks, carrying our patches; Boundaries:
+# esplora-client and bdk_esplora from forks for the Esplora bounds.
 allow-git = [
+  "https://github.com/amackillop/bdk",
   "https://github.com/amackillop/ldk-node",
+  "https://github.com/amackillop/rust-esplora-client",
   "https://github.com/amackillop/rust-lightning",
 ]

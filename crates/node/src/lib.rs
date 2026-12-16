@@ -28,7 +28,9 @@ pub use follow::{FollowError, InvoiceEnd, SendEnd};
 pub use invoices::{Invoice, InvoiceError, InvoiceState, RecordError};
 pub use ldk_node::NodeError;
 pub use ldk_node::bitcoin::secp256k1::PublicKey;
-use ldk_node::config::{AnchorChannelsConfig, Config};
+use ldk_node::config::{
+    AnchorChannelsConfig, Config, EsploraResponseLimits, EsploraSyncConfig, EsploraTxSource,
+};
 pub use ldk_node::lightning::ln::msgs::SocketAddress;
 pub use ldk_node::lightning_invoice::{Bolt11Invoice, Currency};
 pub use ldk_node::lightning_types::payment::PaymentHash;
@@ -135,6 +137,24 @@ fn config(settings: &Settings) -> Config {
     }
 }
 
+/// Spec 00, Boundaries: what the wallet reads from the Esplora server is bounded wherever the
+/// bound gives a payer no way to stop the sync.
+fn esplora_sync_config() -> EsploraSyncConfig {
+    const MIB: u32 = 1024 * 1024;
+    EsploraSyncConfig {
+        onchain_wallet_tx_source: EsploraTxSource::Raw,
+        response_limits: EsploraResponseLimits {
+            max_redirects: Some(0),
+            max_raw_response_size: Some(4 * MIB),
+            max_response_size: None,
+            max_error_message_len: Some(512),
+            max_history_prevout_bytes: Some(4 * MIB),
+            max_history_page_prevout_bytes: Some(16 * MIB),
+        },
+        ..EsploraSyncConfig::default()
+    }
+}
+
 /// A running node. Its methods run LDK Node's blocking calls on the runtime it started on, so
 /// they may be awaited from any runtime. `stop` it before that runtime shuts down: a drop only
 /// begins the shutdown.
@@ -181,7 +201,10 @@ fn started(settings: &Settings, runtime: Handle) -> Result<(Node, Store), StartE
     let mut builder = Builder::from_config(config(settings));
     builder.set_runtime(runtime).map_err(build)?;
     builder
-        .set_chain_source_esplora(settings.esplora_url.to_string(), None)
+        .set_chain_source_esplora(
+            settings.esplora_url.to_string(),
+            Some(esplora_sync_config()),
+        )
         // Zero-conf trust comes from `Config::trusted_peers_0conf`.
         .add_liquidity_source(
             settings.lsp.node_id,
@@ -394,6 +417,24 @@ mod tests {
             config(&settings())
                 .anchor_channels_config
                 .enable_zero_fee_commitments
+        );
+    }
+
+    #[test]
+    fn the_on_chain_sync_takes_transactions_raw_under_bounds_no_payer_can_stop_it_with() {
+        let config = esplora_sync_config();
+        assert_eq!(config.onchain_wallet_tx_source, EsploraTxSource::Raw);
+        assert_eq!(config.onchain_wallet_sync_concurrency, 4);
+        assert_eq!(
+            config.response_limits,
+            EsploraResponseLimits {
+                max_redirects: Some(0),
+                max_raw_response_size: Some(4_194_304),
+                max_response_size: None,
+                max_error_message_len: Some(512),
+                max_history_prevout_bytes: Some(4_194_304),
+                max_history_page_prevout_bytes: Some(16_777_216),
+            }
         );
     }
 

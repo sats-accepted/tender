@@ -11,7 +11,7 @@ workspace = true
 [dependencies]
 # Spec 00, Constraints and Evidence: our fork of upstream main and ldk-node#1231 (LDK 0.3-rc5),
 # with the patches Evidence lists, on our rust-lightning 0.3 fork; all to be offered upstream.
-ldk-node = { git = "https://github.com/amackillop/ldk-node", rev = "8902f239a85e0d76fd16dc2541c4e7e07d638da2", default-features = false, features = ["aws-lc-rs", "chain-esplora", "storage-filesystem"] }
+ldk-node = { git = "https://github.com/amackillop/ldk-node", rev = "c3eb0b614c6fc9e7844977f825ac6bd083b4b84d", default-features = false, features = ["aws-lc-rs", "chain-esplora", "storage-filesystem"] }
 # Spec 01, The wallet's store: bundled SQLite 3.54.1, past RUSTSEC-2026-0459.
 rusqlite = { version = "0.41", features = ["bundled"] }
 thiserror = "2"

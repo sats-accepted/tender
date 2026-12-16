@@ -203,8 +203,7 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 [[package]]
 name = "bdk_chain"
 version = "0.23.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "17dc15a280b922a2d52fb183ad25974859d241ec37ec46580ca602ad00ada52d"
+source = "git+https://github.com/amackillop/bdk?rev=1028b3fa89c6c5386065a56ca3c2ad7700a3d767#1028b3fa89c6c5386065a56ca3c2ad7700a3d767"
 dependencies = [
  "bdk_core",
  "bitcoin",
@@ -221,8 +220,7 @@ checksum = "43064fa3dd1d3a8b24079cfcb5ede6b785857edc782277f17a1736511ccc1916"
 [[package]]
 name = "bdk_core"
 version = "0.6.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6cbb1373ac1fafacd7adab91f58ab18d455dfb6434d47a647e75315613599cad"
+source = "git+https://github.com/amackillop/bdk?rev=1028b3fa89c6c5386065a56ca3c2ad7700a3d767#1028b3fa89c6c5386065a56ca3c2ad7700a3d767"
 dependencies = [
  "bitcoin",
  "hashbrown 0.14.5",
@@ -232,8 +230,7 @@ dependencies = [
 [[package]]
 name = "bdk_esplora"
 version = "0.22.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5ac04fdd76362dccf600ccf338ff6be7ad6a0d064def5969e4b33c171718e913"
+source = "git+https://github.com/amackillop/bdk?rev=1028b3fa89c6c5386065a56ca3c2ad7700a3d767#1028b3fa89c6c5386065a56ca3c2ad7700a3d767"
 dependencies = [
  "async-trait",
  "bdk_core",
@@ -557,8 +554,7 @@ dependencies = [
 [[package]]
 name = "esplora-client"
 version = "0.12.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f19e3ea99dbfbef0c1ec26d83e69de0c579f6aa6aaac4f44597805fcc27e97af"
+source = "git+https://github.com/amackillop/rust-esplora-client?rev=1dcd91d090ebe2ac8c4194bdb3cbbab66b6ddcf6#1dcd91d090ebe2ac8c4194bdb3cbbab66b6ddcf6"
 dependencies = [
  "bitcoin",
  "hex-conservative 0.2.3",
@@ -572,8 +568,7 @@ dependencies = [
 [[package]]
 name = "esplora-client"
 version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "647f9c89c653d69cce478202b7377c03737e33fc6bc5ec044187bf83e5597ea2"
+source = "git+https://github.com/amackillop/rust-esplora-client?rev=6ad227829479b675c4cbdb3e21909e2858da2a65#6ad227829479b675c4cbdb3e21909e2858da2a65"
 dependencies = [
  "bitcoin",
  "bitreq",
@@ -1100,7 +1095,7 @@ dependencies = [
 [[package]]
 name = "ldk-node"
 version = "0.8.0+git"
-source = "git+https://github.com/amackillop/ldk-node?rev=8902f239a85e0d76fd16dc2541c4e7e07d638da2#8902f239a85e0d76fd16dc2541c4e7e07d638da2"
+source = "git+https://github.com/amackillop/ldk-node?rev=c3eb0b614c6fc9e7844977f825ac6bd083b4b84d#c3eb0b614c6fc9e7844977f825ac6bd083b4b84d"
 dependencies = [
  "async-trait",
  "base64 0.22.1",

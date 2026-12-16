@@ -1061,9 +1061,9 @@ splicing moved feature bits between LDK 0.2 and 0.3 and ends on different revisi
 splice; the wallet's LDK Node may add patches that change nothing said to a peer, such as its
 RGS download timeout, a caller-run RGS sync, a send's <code>RouteNotFound</code> and the LSPS2
 offers the wallet chooses from (<code class="commit">823e400</code>,
-<code class="commit">617378f</code>, <code class="commit">1ffd08f</code>), though today both
-ends run the same revision, which carries them (<code class="commit">09a43a9</code>).
-Our three forks (all on branch <code>wallet-0.3</code>, to be offered upstream) carry the
+<code class="commit">617378f</code>, <code class="commit">1ffd08f</code>), and the wallet runs
+one patch ahead of the LSP, for the bounds on what it reads from Esplora.
+Our three forks of LDK (all on branch <code>wallet-0.3</code>, to be offered upstream) carry the
 pieces upstream lacks: rust-lightning adds the hardened LSPS2 splice-in state machine,
 per-attempt splice IDs, caller-chosen HTLC failure reasons, persisted
 <code>pending_reestablish_forwards</code>, an in-flight cap that follows splices, splice RBF
@@ -1072,7 +1072,8 @@ peer starts, a network graph the caller sizes, and broadcasting a splice that a 
 update releases; LDK Node
 adds <code>ldk-node#1231</code>, <code>PaymentReceiveFailed</code> (variant 255), splice
 min-depth knobs and that contribution knob, splice fee bounds and details, the caller's splice
-IDs, opt-in events for on-chain syncs and splice-out status, the LSPS2 splice-in service,
+IDs, opt-in events for on-chain syncs and splice-out status, bounds on what it reads from
+Esplora (on forks of esplora-client and bdk_esplora), the LSPS2 splice-in service,
 which splices by the client's advertised cap, the LSPS2 offers a caller chooses from and the
 wallet's RGS patches
 (<a href="../specs/00-overview.md#evidence">spec 00, Evidence</a>,

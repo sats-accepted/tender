@@ -179,7 +179,7 @@ trust the LSP and others with, and what trusting less would cost, is a table in
 <rect x="290" y="195" width="150" height="40" rx="6" class="box"/>
 <text x="365" y="219" text-anchor="middle">chain source</text>
 <line x1="115" y1="160" x2="290" y2="210" class="edge dashed" marker-end="url(#a1)"/>
-<text x="180" y="205" text-anchor="middle" class="small">syncs (Electrum)</text>
+<text x="180" y="205" text-anchor="middle" class="small">syncs (Esplora)</text>
 <line x1="365" y1="160" x2="365" y2="195" class="edge dashed" marker-end="url(#a1)"/>
 <text x="460" y="219" class="small">run by the LSP's operator</text>
 </svg>
@@ -257,7 +257,7 @@ dependency graph, though the core uses none of them.</li>
 <text x="115" y="272" text-anchor="middle" class="small">pure: no I/O, no clock</text>
 <rect x="480" y="230" width="170" height="56" rx="6" class="box"/>
 <text x="565" y="254" text-anchor="middle">LDK Node (fork)</text>
-<text x="565" y="272" text-anchor="middle" class="small">on LDK 0.3-rc4</text>
+<text x="565" y="272" text-anchor="middle" class="small">on LDK 0.3-rc5</text>
 <line x1="115" y1="86" x2="115" y2="128" class="edge" marker-end="url(#a2)"/>
 <line x1="115" y1="186" x2="115" y2="228" class="edge" marker-end="url(#a2)"/>
 <path d="M30,58 H12 V258 H28" class="edge" marker-end="url(#a2)"/>
@@ -538,7 +538,7 @@ splice option proposed for bLIP-52 in
 <a href="https://github.com/lightning/blips/pull/65">lightning/blips#65</a>
 (<code class="commit">e131eeb</code>, <code class="commit">f9cace1</code>,
 <code class="commit">c44705f</code>): a buy on a wallet that already has a channel splices
-into it at zero confirmations, and <code>splice_fallback = "fail_payment"</code> fails back
+into it at zero confirmations, and <code>existing_client_buys = "splice_or_fail"</code> fails back
 any buy that cannot be spliced rather than opening a second channel
 (<code class="commit">2a9f00e</code>). The wire is the same as an open, so the wallet checks
 both alike.</p>
@@ -662,8 +662,8 @@ an age the user sets, 300 seconds unless set (<code class="commit">5291472</code
 <div class="block">
 <dl class="surprises">
 <dt id="s-chain-source">tenderd will not start while its chain source is down, yet runs on through an outage.</dt>
-<dd>LDK Node's start connects to the Electrum server and waits on a fee-rate update, so a start
-refuses with LDK Node's error. Once running, an outage only stops the sync: the balance answers
+<dd>LDK Node's start asks the Esplora server for fee rates, checks that it accepts a zero-fee
+commitment package, and syncs the Lightning wallet, so a start refuses with LDK Node's error. Once running, an outage only stops the sync: the balance answers
 from the last chain view and <code>synced_at</code> grows old, while confirmations, and closes
 the LSP does not tell the node of, go unseen. Past the <code>to_self_delay</code> the wallet
 set the LSP, a revoked commitment could go unpunished
@@ -906,7 +906,7 @@ would authenticate is an open question, with a macaroon over TCP the candidate.<
 <h3 id="harness">The regtest harness</h3>
 <p>The end-to-end test runs the real wallet against a real LSP. Each test gets a Docker Compose
 project of its own (<a href="../crates/regtest/compose.yaml"><code>compose.yaml</code></a>):
-bitcoind, Fulcrum as its Electrum server and electrs as its Esplora server, two LDK Server
+bitcoind, electrs as its Esplora server, two LDK Server
 nodes, the LSP and a payer with an
 announced channel to it, and a Rapid Gossip Sync server fed by the LSP's gossip, LDK Server
 and the RGS server built by Nix at the commits the specs pin (<a href="../nix/regtest-images.nix"><code>regtest-images.nix</code></a>).
@@ -1017,16 +1017,14 @@ does not support.</p>
 <h3 id="d-trust">Zero confirmations, and how far the trust reaches</h3>
 <p><strong>Chosen:</strong> the wallet accepts the LSP's channel, and every splice the LSP
 funds alone, at zero confirmations, and from the LSP alone (<code>trusted_peers_0conf</code>,
-<code>inbound_splice_min_depth = Some(0)</code> and
-<code>outbound_splice_min_depth = Some(0)</code> in
+<code>inbound_splice_min_depth = Some(0)</code> in
 <a href="../crates/node/src/lib.rs"><code>config()</code></a>). A splice of the wallet's own
-coins waits for the LSP's depth, since the wallet could double-spend them: on LDK 0.3-rc4 the
-LSP sets <code>outbound_splice_min_depth = 0</code> and
-<code>inbound_splice_min_depth = 1</code> on LSPS2 client channels while keeping non-client
-routing channels at their defaults (<code class="commit">c44705f</code> set 6 at first).
-<a href="../specs/03-balance.md#zero-confirmations-and-fee-bumping">Spec 03</a> asks the LSP for
-that 1 and raises the wallet's outbound depth to 1, so one can be fee-bumped until it confirms,
-once rust-lightning takes RBF per splice; the wallet's own outbound depth is still 0.
+coins waits a confirmation on both sides, since the wallet could double-spend them: the wallet
+sets <code>outbound_splice_min_depth = Some(1)</code>, and the LSP locks its own splices on an
+LSPS2 client channel at 0 and sets <code>inbound_splice_min_depth = 1</code>, while keeping
+non-client routing channels at their defaults (<code class="commit">c44705f</code> set 6 at
+first). <a href="../specs/03-balance.md#zero-confirmations-and-fee-bumping">Spec 03</a> asks for
+that 1 so the wallet's splice can be fee-bumped until it confirms.
 <strong>Costs:</strong> until a splice confirms, the trust covers the whole channel balance, not
 only what the splice added.</p>
 <div class="scroll">
@@ -1058,7 +1056,7 @@ to lose, which LDK Node's documentation says to accept only from clients you tru
 to know (<code class="commit">62d95b7</code>).</p>
 
 <h3 id="d-fork">Patched forks, pinned across both ends</h3>
-<p><strong>Chosen:</strong> both ends pin LDK Node at one base revision on LDK 0.3-rc4, because
+<p><strong>Chosen:</strong> both ends pin LDK Node at one base revision on LDK 0.3-rc5, because
 splicing moved feature bits between LDK 0.2 and 0.3 and ends on different revisions can fail to
 splice; the wallet's LDK Node may add patches that change nothing said to a peer, such as its
 RGS download timeout, a caller-run RGS sync, a send's <code>RouteNotFound</code> and the LSPS2
@@ -1075,8 +1073,8 @@ the LSPS2 offers a caller chooses from and the wallet's RGS patches
 <code class="commit">fec6e02</code>, <code class="commit">c44705f</code>,
 <code class="commit">322c8a9</code>, <code class="commit">823e400</code>,
 <code class="commit">617378f</code>, <code class="commit">1ffd08f</code>); and LDK Server
-builds against it without default <code>chain-electrum</code> and exposes
-<code>splice_fallback</code> and the splice min-depth settings
+builds against it and exposes <code>existing_client_buys</code>,
+<code>contribute_only_to_own_splices</code> and the inbound splice depth
 (<a href="../flake.nix"><code>flake.nix</code></a>).
 <strong>Costs:</strong> three forks to carry and rebase, plus fork-only event variant 255 and
 odd TLV / state tags that must drain before switching back to upstream

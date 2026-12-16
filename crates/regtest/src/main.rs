@@ -43,7 +43,6 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
             // Holds no state of its own, so every up starts it or leaves it running.
             project.serve_gossip(&lsp_id)?;
             println!("LSP {lsp_id} at {}", project.port("lsp", 9735)?);
-            println!("Electrum tcp://{}", project.port("electrum", 50001)?);
             println!("Esplora http://{}", project.port("esplora", 3002)?);
             println!("RGS http://{}", project.port("rgs", 8080)?);
         }
@@ -61,8 +60,8 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
             println!("export TENDER_NETWORK='regtest'");
             println!("export TENDER_DATA_DIR='{}'", data_dir().display());
             println!(
-                "export TENDER_ELECTRUM_URL='tcp://{}'",
-                project.port("electrum", 50001)?
+                "export TENDER_ESPLORA_URL='http://{}'",
+                project.port("esplora", 3002)?
             );
             println!("export TENDER_LSP_ADDRESS='{}'", project.port("lsp", 9735)?);
             println!("export TENDER_LSP_NODE_ID='{}'", project.lsp_id()?);

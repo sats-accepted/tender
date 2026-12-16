@@ -51,7 +51,7 @@ just e2e       # end-to-end scenarios, each on a regtest network in Docker
 To drive a wallet by hand on a regtest network of its own:
 
 ```sh
-just net-up            # bitcoind, Electrum and Esplora servers, the LSP, a payer, an RGS server
+just net-up            # bitcoind, an Esplora server, the LSP, a payer, an RGS server
 just tenderd init      # create a wallet, once
 just tenderd           # run the daemon, until Ctrl-C
 just tender balance    # in another shell
@@ -64,14 +64,14 @@ The recipes set `TENDER_NETWORK=regtest`. Outside them, `tenderd` and its
 wallet lives in its own directory under `--data-dir`.
 
 To run a wallet on a signet, `just binaries` builds both binaries into
-`.bin/`. Give the daemon that signet's Electrum server, RGS server and
+`.bin/`. Give the daemon that signet's Esplora server, RGS server and
 LSP, as flags or their `TENDER_` variables (`tenderd --help`):
 
 ```sh
 just binaries
 export TENDER_NETWORK=signet TENDER_DATA_DIR=<dir>
 .bin/tenderd/bin/tenderd init        # create the signet wallet, once
-.bin/tenderd/bin/tenderd --electrum-url tcp://<host>:<port> --rgs-url <url> \
+.bin/tenderd/bin/tenderd --esplora-url <url> --rgs-url <url> \
     --lsp-node-id <node id> --lsp-address <host>:<port>
 .bin/tender/bin/tender balance       # in another shell, with TENDER_NETWORK=signet
 ```

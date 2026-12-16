@@ -11,9 +11,10 @@
     flake-utils.url = "github:numtide/flake-utils";
     # Spec 00, Constraints: pre-release, pinned to the commit its Evidence was read at.
     # Upstream d7e7a2e plus commits that build it against our LDK Node wallet-0.3 fork and
-    # expose its LSPS2 splice_fallback and splice min-depth settings.
+    # expose its LSPS2 existing_client_buys, contribute_only_to_own_splices and inbound splice
+    # depth settings.
     ldk-server = {
-      url = "github:amackillop/ldk-server/ba5c446e3abdb38ea4bdc68e3c7512ee5becbf4e";
+      url = "github:amackillop/ldk-server/3c4a6569dd5fb0504f607525ecb0805e08a4e168";
       flake = false;
     };
     # Spec 00, Evidence: the harness's snapshot server, at the commit its Evidence was read at.

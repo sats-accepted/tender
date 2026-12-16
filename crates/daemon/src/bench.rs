@@ -27,7 +27,7 @@ use ldk_node::lightning_invoice::{Bolt11Invoice, Currency, InvoiceBuilder};
 use ldk_node::lightning_types::payment::{PaymentHash, PaymentPreimage, PaymentSecret};
 use ldk_node::payment::{PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus};
 use rusqlite::{Connection, params};
-use serde_json::{Value, json};
+use serde_json::json;
 use tender_api::hex::bytes32;
 use tender_api::{Balance as WireBalance, Invoice as WireInvoice};
 use tender_core::fee_limit::MaxLiquidityFee;
@@ -120,29 +120,51 @@ fn sample_invoice(
         .unwrap()
 }
 
-/// In-process Electrum 1.6 JSON-RPC stub bound to `127.0.0.1:0`.
-struct StubElectrum {
+/// In-process Esplora HTTP API stub bound to `127.0.0.1:0`, a regtest chain of the genesis block
+/// alone: enough for LDK Node to start and sync.
+struct StubEsplora {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
-impl StubElectrum {
+impl StubEsplora {
     fn start() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stop);
-        let genesis_hex = hex_bytes(&serialize(&genesis_block(BitcoinNetwork::Regtest).header));
+        let genesis = genesis_block(BitcoinNetwork::Regtest);
+        let header = genesis.header;
+        let blocks = json!([{
+            "id": genesis.block_hash().to_string(),
+            "height": 0,
+            "version": header.version.to_consensus(),
+            "timestamp": header.time,
+            "tx_count": genesis.txdata.len(),
+            "size": serialize(&genesis).len(),
+            "weight": genesis.weight().to_wu(),
+            "merkle_root": header.merkle_root.to_string(),
+            "previousblockhash": null,
+            "mediantime": header.time,
+            "nonce": header.nonce,
+            "bits": header.bits.to_consensus(),
+            "difficulty": 0.0,
+        }]);
+        let chain = Arc::new(GenesisChain {
+            hash: genesis.block_hash().to_string(),
+            header_hex: hex_bytes(&serialize(&header)),
+            blocks: blocks.to_string(),
+        });
         let thread = thread::spawn(move || {
             for stream in listener.incoming() {
                 if flag.load(Ordering::Relaxed) {
                     break;
                 }
                 if let Ok(stream) = stream {
-                    let header = genesis_hex.clone();
+                    let chain = Arc::clone(&chain);
                     let stop_conn = Arc::clone(&flag);
-                    thread::spawn(move || serve_electrum(stream, &header, &stop_conn));
+                    thread::spawn(move || serve_esplora(stream, &chain, &stop_conn));
                 }
             }
         });
@@ -154,11 +176,11 @@ impl StubElectrum {
     }
 
     fn url(&self) -> String {
-        format!("tcp://{}", self.addr)
+        format!("http://{}", self.addr)
     }
 }
 
-impl Drop for StubElectrum {
+impl Drop for StubEsplora {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         let _ = TcpStream::connect(self.addr);
@@ -168,24 +190,40 @@ impl Drop for StubElectrum {
     }
 }
 
-fn electrum_reply(request: &Value, genesis_hex: &str) -> Value {
-    let id = request.get("id").cloned().unwrap_or(Value::Null);
-    let method = request
-        .get("method")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let result = match method {
-        "blockchain.block.header" => json!(genesis_hex),
-        "blockchain.estimatefee" | "blockchain.relayfee" => json!(0.00001),
-        "blockchain.headers.subscribe" => json!({"height": 0, "hex": genesis_hex}),
-        "blockchain.scripthash.get_history" | "blockchain.scripthash.listunspent" => json!([]),
-        "server.version" => json!(["stub-electrum", "1.6"]),
-        _ => Value::Null,
-    };
-    json!({"jsonrpc": "2.0", "id": id, "result": result})
+struct GenesisChain {
+    hash: String,
+    header_hex: String,
+    /// `/blocks`: the genesis block's summary, as esplora-client's `BlockInfo` reads it.
+    blocks: String,
 }
 
-fn serve_electrum(stream: TcpStream, genesis_hex: &str, stop: &AtomicBool) {
+/// The stub's status and body for `method` on `path`.
+fn esplora_reply(method: &str, path: &str, chain: &GenesisChain) -> (u16, String) {
+    let block = path
+        .strip_prefix("/block/")
+        .and_then(|rest| rest.split_once('/'));
+    match (method, path, block) {
+        ("GET", "/blocks", _) => (200, chain.blocks.clone()),
+        ("GET", "/blocks/tip/hash" | "/block-height/0", _) => (200, chain.hash.clone()),
+        ("GET", "/blocks/tip/height", _) => (200, "0".to_string()),
+        ("GET", "/fee-estimates", _) => (200, json!({"1": 1.0, "144": 1.0}).to_string()),
+        ("GET", _, Some((hash, "header"))) if hash == chain.hash => (200, chain.header_hex.clone()),
+        ("GET", _, Some((hash, "status"))) if hash == chain.hash => (
+            200,
+            json!({"in_best_chain": true, "height": 0, "next_best": null}).to_string(),
+        ),
+        ("GET", _, _) if path.starts_with("/scripthash/") => (200, "[]".to_string()),
+        // LDK Node's check that the server relays zero-fee commitment packages.
+        ("POST", "/txs/package", _) => (
+            200,
+            json!({"package_msg": "success", "tx-results": {}}).to_string(),
+        ),
+        _ => (404, "not found".to_string()),
+    }
+}
+
+/// Serves HTTP/1.1 requests on `stream` until the client closes it or the stub stops.
+fn serve_esplora(stream: TcpStream, chain: &GenesisChain, stop: &AtomicBool) {
     let Ok(mut writer) = stream.try_clone() else {
         return;
     };
@@ -193,25 +231,41 @@ fn serve_electrum(stream: TcpStream, genesis_hex: &str, stop: &AtomicBool) {
     let mut line = String::new();
     while !stop.load(Ordering::Relaxed) {
         line.clear();
-        let Ok(read) = reader.read_line(&mut line) else {
-            break;
-        };
-        if read == 0 {
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
             break;
         }
-        let Ok(parsed) = serde_json::from_str::<Value>(&line) else {
+        let mut parts = line.split_whitespace();
+        let (method, path) = (
+            parts.next().unwrap_or_default().to_string(),
+            parts.next().unwrap_or_default().to_string(),
+        );
+        let mut content_length = 0;
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                return;
+            }
+            let header = line.trim_end();
+            if header.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = header.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                content_length = value.trim().parse().unwrap_or(0);
+            }
+        }
+        let mut body = vec![0; content_length];
+        if std::io::Read::read_exact(&mut reader, &mut body).is_err() {
             break;
-        };
-        let response = match parsed {
-            Value::Array(items) => Value::Array(
-                items
-                    .iter()
-                    .map(|item| electrum_reply(item, genesis_hex))
-                    .collect(),
-            ),
-            single => electrum_reply(&single, genesis_hex),
-        };
-        if writeln!(writer, "{response}").is_err() || writer.flush().is_err() {
+        }
+        let (status, reply) = esplora_reply(&method, &path, chain);
+        let response = format!(
+            "HTTP/1.1 {status} {}\r\nContent-Length: {}\r\n\r\n{reply}",
+            if status == 200 { "OK" } else { "Not Found" },
+            reply.len()
+        );
+        if writer.write_all(response.as_bytes()).is_err() || writer.flush().is_err() {
             break;
         }
     }
@@ -332,7 +386,7 @@ async fn get_ok_body(app: &Router, path: &str) -> Vec<u8> {
 async fn bench_http_endpoint(
     label: &str,
     payment_files: usize,
-    electrum_url: &str,
+    esplora_url: &str,
     runtime: tokio::runtime::Handle,
     samples: usize,
     measure_balance: bool,
@@ -343,7 +397,7 @@ async fn bench_http_endpoint(
     let settings = Settings {
         network: Network::Regtest,
         data_dir,
-        electrum_url: electrum_url.parse().unwrap(),
+        esplora_url: esplora_url.parse().unwrap(),
         lsp: Lsp {
             address: "127.0.0.1:9735".parse().unwrap(),
             node_id: LSP_NODE_ID.parse().unwrap(),
@@ -478,7 +532,7 @@ fn hot_path() {
 
     // Dropped after runtime shuts down and drains any in-flight LDK Node writes (spec 01).
     let mut dirs = Vec::new();
-    let electrum = StubElectrum::start();
+    let esplora = StubEsplora::start();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -488,7 +542,7 @@ fn hot_path() {
         bench_http_endpoint(
             "bench-api-p0",
             0,
-            &electrum.url(),
+            &esplora.url(),
             handle.clone(),
             51,
             true,
@@ -498,7 +552,7 @@ fn hot_path() {
         bench_http_endpoint(
             "bench-api-p1000",
             1_000,
-            &electrum.url(),
+            &esplora.url(),
             handle,
             15,
             false,
@@ -507,7 +561,7 @@ fn hot_path() {
         .await;
     });
     drop(runtime);
-    drop(electrum);
+    drop(esplora);
     drop(dirs);
 }
 

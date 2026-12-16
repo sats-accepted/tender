@@ -302,10 +302,11 @@ The stream gains these events:
   an already-signed send in `confirming`). For signed sends, the first
   evaluation at start records each send's state in memory without raising
   events, and later evaluations when a direct send is signed and on
-  `SpliceNegotiated`, `ChannelReady` and the on-chain sync event compare
-  each send's derived state (`confirming`, `confirmed` or `conflicted`)
-  against the last state seen in memory and raise the event for any change,
-  including a reorg back to `confirming`.
+  `SpliceNegotiated`, `ChannelReady`, the on-chain sync event and a
+  splice-out's status change event compare each send's derived state
+  (`confirming`, `confirmed` or `conflicted`) against the last state seen in
+  memory and raise the event for any change, including a reorg back to
+  `confirming`.
   Chain transitions among those three states missed while the daemon was
   down raise no event on restart, as `invoice_expired` does (spec 01);
   LDK-queued `SpliceNegotiated` and `SpliceNegotiationFailed` events still

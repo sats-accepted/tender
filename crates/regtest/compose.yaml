@@ -1,13 +1,12 @@
-# One regtest network: bitcoind, an Electrum and an Esplora server, the LSP, a payer and an RGS
-# server. A test or a person runs a copy as a project of its own (`docker compose -p`); services
-# keep their usual ports inside it, and what the wallet on the host reaches is published on
-# 127.0.0.1 at ports Docker picks. Images and their tags come from images.env, which `just
+# One regtest network: bitcoind, an Esplora server, the LSP, a payer and an RGS server. A test or
+# a person runs a copy as a project of its own (`docker compose -p`); services keep their usual
+# ports inside it, and what the wallet on the host reaches is published on 127.0.0.1 at ports
+# Docker picks. Images and their tags come from images.env, which `just
 # images` writes; every compose call on a project needs it and the labels' variables.
 #
 #   wallet (host) ── lsp ── payer
 #        │            └── rgs
-#        ├── electrum ── bitcoind
-#        └── esplora ─── bitcoind
+#        └── esplora ── bitcoind
 
 x-labels: &labels
   # test or person: cleanup removes only tests.
@@ -43,19 +42,9 @@ services:
       interval: 1s
       retries: 30
 
-  # The wallet's chain source. It has no healthcheck: it serves only once bitcoind leaves
-  # initial block download, which on a fresh chain takes a mined block.
-  electrum:
-    image: ${ELECTRUM_IMAGE:?run just images}
-    labels: *labels
-    command: [--datadir, /data, --bitcoind, "bitcoind:18443", --rpcuser, harness,
-      --rpcpassword, harness, --tcp, "0.0.0.0:50001", --polltime, "0.5"]
-    volumes: [electrum:/data]
-    depends_on: { bitcoind: { condition: service_healthy } }
-    ports: ["127.0.0.1::50001"]
-
-  # --jsonrpc-import: bitcoind's block files are in another container. No healthcheck, as it too
-  # serves only once bitcoind leaves initial block download.
+  # The wallet's chain source. --jsonrpc-import: bitcoind's block files are in another
+  # container. It has no healthcheck: it serves only once bitcoind leaves initial block download,
+  # which on a fresh chain takes a mined block.
   esplora:
     image: ${ESPLORA_IMAGE:?run just images}
     labels: *labels
@@ -108,7 +97,6 @@ networks:
 
 volumes:
   bitcoind: { labels: *labels }
-  electrum: { labels: *labels }
   esplora: { labels: *labels }
   lsp: { labels: *labels }
   payer: { labels: *labels }
@@ -147,9 +135,8 @@ configs:
       client_trusts_lsp = false
       # Spec 00, One balance: the wallet can send all of its side.
       disable_client_reserve = true
-      # Spec 00, Zero confirmations: lock LSP-funded splices at 0 conf, and a splice the wallet
-      # contributes to at one confirmation, the depth spec 03 relies on.
+      # Spec 00, Zero confirmations: a splice the wallet contributes to locks at one
+      # confirmation, the depth spec 03 relies on; the service locks its own at 0.
       inbound_splice_min_depth = 1
-      outbound_splice_min_depth = 0
       # Spec 00, One channel: a buy the LSP cannot splice fails back, never opening a second.
-      splice_fallback = "fail_payment"
+      existing_client_buys = "splice_or_fail"

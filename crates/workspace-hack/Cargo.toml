@@ -16,6 +16,7 @@ hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["http1", "server", "service", "tokio"] }
 memchr = { version = "2" }
 num-traits = { version = "0.2", default-features = false, features = ["std"] }
+percent-encoding = { version = "2" }
 rustix = { version = "1", default-features = false, features = ["fs", "process", "std", "termios"] }
 serde = { version = "1", features = ["alloc", "derive", "rc"] }
 serde_core = { version = "1", features = ["alloc", "rc"] }
@@ -26,28 +27,60 @@ tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-threa
 [build-dependencies]
 proc-macro2 = { version = "1" }
 quote = { version = "1" }
-syn = { version = "3", features = ["extra-traits", "full", "visit-mut"] }
+syn = { version = "3", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
 
 [target.aarch64-apple-darwin.dependencies]
+futures-channel = { version = "0.3", features = ["sink"] }
+futures-sink = { version = "0.3" }
+futures-task = { version = "0.3", default-features = false, features = ["std"] }
+futures-util = { version = "0.3", features = ["channel", "io", "sink"] }
+hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "client-proxy"] }
 libc = { version = "0.2" }
+slab = { version = "0.4", default-features = false, features = ["std"] }
+sync_wrapper = { version = "1", default-features = false, features = ["futures"] }
+tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
 
 [target.aarch64-apple-darwin.build-dependencies]
 libc = { version = "0.2" }
 
 [target.aarch64-unknown-linux-gnu.dependencies]
+futures-channel = { version = "0.3", features = ["sink"] }
+futures-sink = { version = "0.3" }
+futures-task = { version = "0.3", default-features = false, features = ["std"] }
+futures-util = { version = "0.3", features = ["channel", "io", "sink"] }
+hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "client-proxy"] }
 libc = { version = "0.2" }
+slab = { version = "0.4", default-features = false, features = ["std"] }
+sync_wrapper = { version = "1", default-features = false, features = ["futures"] }
+tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
 
 [target.aarch64-unknown-linux-gnu.build-dependencies]
 libc = { version = "0.2" }
 
 [target.x86_64-apple-darwin.dependencies]
+futures-channel = { version = "0.3", features = ["sink"] }
+futures-sink = { version = "0.3" }
+futures-task = { version = "0.3", default-features = false, features = ["std"] }
+futures-util = { version = "0.3", features = ["channel", "io", "sink"] }
+hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "client-proxy"] }
 libc = { version = "0.2" }
+slab = { version = "0.4", default-features = false, features = ["std"] }
+sync_wrapper = { version = "1", default-features = false, features = ["futures"] }
+tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
 
 [target.x86_64-apple-darwin.build-dependencies]
 libc = { version = "0.2" }
 
 [target.x86_64-unknown-linux-gnu.dependencies]
+futures-channel = { version = "0.3", features = ["sink"] }
+futures-sink = { version = "0.3" }
+futures-task = { version = "0.3", default-features = false, features = ["std"] }
+futures-util = { version = "0.3", features = ["channel", "io", "sink"] }
+hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "client-proxy"] }
 libc = { version = "0.2" }
+slab = { version = "0.4", default-features = false, features = ["std"] }
+sync_wrapper = { version = "1", default-features = false, features = ["futures"] }
+tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
 
 [target.x86_64-unknown-linux-gnu.build-dependencies]
 libc = { version = "0.2" }

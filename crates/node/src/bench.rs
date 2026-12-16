@@ -250,7 +250,7 @@ fn seed(scale: usize, runtime: &tokio::runtime::Handle) -> Seeded {
     };
     let mut builder = Builder::from_config(config);
     builder.set_runtime(runtime.clone()).unwrap();
-    builder.set_chain_source_electrum("tcp://127.0.0.1:1".to_string(), None);
+    builder.set_chain_source_esplora("http://127.0.0.1:1".to_string(), None);
     let node = builder.build_with_fs_store(entropy).unwrap();
 
     let payment_files = file_count(&payments_dir);

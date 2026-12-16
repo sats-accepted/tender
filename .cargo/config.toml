@@ -1,7 +1,3 @@
-# Bridge for rust-lightning 0.3's buggy_electrum_sync cfg gate until 0.4 outpoint queries (spec 00).
-[build]
-rustflags = ["--cfg", "buggy_electrum_sync"]
-
 # Unset, proptest draws a new seed each run and the commit gate stops being deterministic.
 [env]
 PROPTEST_RNG_SEED = "1"

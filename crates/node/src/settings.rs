@@ -14,8 +14,8 @@ use tender_core::network::Network;
 pub enum SettingsError {
     #[error("the data directory {dir:?} is blank")]
     BlankDataDir { dir: String },
-    #[error("the Electrum URL {url} is not tcp://host:port or ssl://host:port")]
-    ElectrumUrl { url: String },
+    #[error("the Esplora URL {url} is not http:// or https://, a host, an optional port and path")]
+    EsploraUrl { url: String },
     #[error("the RGS URL {url} is not http:// or https://, a host, an optional port and path")]
     RgsUrl { url: String },
 }
@@ -92,41 +92,50 @@ impl NetworkDir {
     }
 }
 
-/// An Electrum server: `tcp://host:port` or `ssl://host:port`, the host a name or IPv4 address.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ElectrumUrl(String);
+/// Whether `url` is `http://` or `https://`, a host, an optional port and an optional path, with
+/// no credentials, query, fragment or trailing `/`: a base URL a client appends paths to.
+fn is_base_url(url: &str) -> bool {
+    url.strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+        .is_some_and(|rest| {
+            let authority = rest.split('/').next().unwrap_or_default();
+            let (host, port) = authority
+                .split_once(':')
+                .map_or((authority, None), |(host, port)| (host, Some(port)));
+            !host.is_empty()
+                && port.is_none_or(|port| port.parse::<u16>().is_ok_and(|port| port != 0))
+                && !rest.ends_with('/')
+                && !rest.contains(|c: char| "?#@".contains(c) || c.is_whitespace())
+        })
+}
 
-impl FromStr for ElectrumUrl {
+/// An Esplora server's API: a base URL (see [`is_base_url`]) to which LDK Node's Esplora client
+/// appends each endpoint's path.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EsploraUrl(String);
+
+impl FromStr for EsploraUrl {
     type Err = SettingsError;
 
     fn from_str(url: &str) -> Result<Self, Self::Err> {
-        let valid = url
-            .strip_prefix("tcp://")
-            .or_else(|| url.strip_prefix("ssl://"))
-            .and_then(|authority| authority.rsplit_once(':'))
-            .is_some_and(|(host, port)| {
-                !host.is_empty()
-                    && !host.contains(|c: char| c == ':' || c.is_whitespace())
-                    && port.parse::<u16>().is_ok_and(|port| port != 0)
-            });
-        if valid {
+        if is_base_url(url) {
             Ok(Self(url.to_string()))
         } else {
-            Err(SettingsError::ElectrumUrl {
+            Err(SettingsError::EsploraUrl {
                 url: url.to_string(),
             })
         }
     }
 }
 
-impl fmt::Display for ElectrumUrl {
+impl fmt::Display for EsploraUrl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
 }
 
-/// A Rapid Gossip Sync server: `http://` or `https://`, a host, an optional port and an optional
-/// path, to which LDK Node appends `/<timestamp>`; no credentials, query or trailing `/`.
+/// A Rapid Gossip Sync server: a base URL (see [`is_base_url`]) to which LDK Node appends
+/// `/<timestamp>`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RgsUrl(String);
 
@@ -134,20 +143,7 @@ impl FromStr for RgsUrl {
     type Err = SettingsError;
 
     fn from_str(url: &str) -> Result<Self, Self::Err> {
-        let valid = url
-            .strip_prefix("http://")
-            .or_else(|| url.strip_prefix("https://"))
-            .is_some_and(|rest| {
-                let authority = rest.split('/').next().unwrap_or_default();
-                let (host, port) = authority
-                    .split_once(':')
-                    .map_or((authority, None), |(host, port)| (host, Some(port)));
-                !host.is_empty()
-                    && port.is_none_or(|port| port.parse::<u16>().is_ok_and(|port| port != 0))
-                    && !rest.ends_with('/')
-                    && !rest.contains(|c: char| "?#@".contains(c) || c.is_whitespace())
-            });
-        if valid {
+        if is_base_url(url) {
             Ok(Self(url.to_string()))
         } else {
             Err(SettingsError::RgsUrl {
@@ -193,7 +189,7 @@ impl fmt::Display for Lsp {
 pub struct Settings {
     pub network: Network,
     pub data_dir: DataDir,
-    pub electrum_url: ElectrumUrl,
+    pub esplora_url: EsploraUrl,
     pub lsp: Lsp,
     pub rgs_url: RgsUrl,
     /// LDK Node's 5 s when `None`.
@@ -213,10 +209,10 @@ impl fmt::Display for Settings {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{} in {}, Electrum {}, LSP {}, RGS {}",
+            "{} in {}, Esplora {}, LSP {}, RGS {}",
             self.network,
             self.dir(),
-            self.electrum_url,
+            self.esplora_url,
             self.lsp,
             self.rgs_url
         )?;
@@ -257,25 +253,27 @@ mod tests {
     }
 
     #[test]
-    fn electrum_urls_are_tcp_or_ssl_with_a_host_and_port() {
-        for url in ["tcp://127.0.0.1:50001", "ssl://electrum.example:50002"] {
-            assert!(url.parse::<ElectrumUrl>().is_ok(), "{url}");
+    fn esplora_urls_are_http_or_https_with_a_host_and_no_credentials_query_or_trailing_slash() {
+        for url in [
+            "http://127.0.0.1:3002",
+            "https://mempool.space/signet/api",
+            "https://esplora.example:8443",
+        ] {
+            assert!(url.parse::<EsploraUrl>().is_ok(), "{url}");
         }
         let refused = [
-            "127.0.0.1:50001",
-            "http://host:1",
-            "tcp://:1",
-            "tcp://host",
-            "tcp://host:x",
-            "tcp://host:0",
-            "tcp://::1:50001",
-            "tcp://ho st:1",
+            "127.0.0.1:3002",
+            "tcp://host:1",
+            "https://host/api/",
+            "https://user@host",
+            "https://host?x=1",
+            "https://host:0",
         ];
         for url in refused {
-            let error = Err(SettingsError::ElectrumUrl {
+            let error = Err(SettingsError::EsploraUrl {
                 url: url.to_string(),
             });
-            assert_eq!(url.parse::<ElectrumUrl>(), error);
+            assert_eq!(url.parse::<EsploraUrl>(), error);
         }
     }
 

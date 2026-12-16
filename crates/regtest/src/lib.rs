@@ -5,7 +5,7 @@
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
@@ -454,25 +454,23 @@ impl Project {
             .map(drop)
     }
 
-    /// Makes the harness's wallet and matures coinbase for it, then waits for the Electrum and
-    /// Esplora servers to serve bitcoind's tip: the mined blocks take bitcoind out of initial
-    /// block download, which the servers wait out before they serve at all.
+    /// Makes the harness's wallet and matures coinbase for it, then waits for the Esplora server
+    /// to serve bitcoind's tip: the mined blocks take bitcoind out of initial block download,
+    /// which the server waits out before it serves at all.
     ///
     /// # Errors
     ///
-    /// bitcoin-cli fails, or a server does not catch up within a minute.
+    /// bitcoin-cli fails, or the server does not catch up within a minute.
     pub fn bootstrap(&self) -> Result<(), Error> {
         self.bitcoin_cli(&["createwallet", "harness"])?;
         self.mine(101)?;
-        let electrum = self.port("electrum", 50001)?;
         let esplora = self.port("esplora", 3002)?;
         until(
-            "the Electrum and Esplora servers to serve bitcoind's tip",
+            "the Esplora server to serve bitcoind's tip",
             Duration::from_secs(60),
             || {
                 let tip = self.bitcoin_cli(&["getblockcount"])?;
-                let serves_tip = |height: Option<u64>| height.is_some_and(|h| h.to_string() == tip);
-                Ok(serves_tip(electrum_height(electrum)) && serves_tip(esplora_height(esplora)))
+                Ok(esplora_height(esplora).is_some_and(|height| height.to_string() == tip))
             },
         )
     }
@@ -667,20 +665,6 @@ pub fn until(
     }
 }
 
-/// The tip the Electrum server at `address` serves, if it answers.
-fn electrum_height(address: SocketAddr) -> Option<u64> {
-    let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(2)).ok()?;
-    stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
-    let request = r#"{"jsonrpc":"2.0","id":0,"method":"blockchain.headers.subscribe","params":[]}"#;
-    writeln!(stream, "{request}").ok()?;
-    let mut line = String::new();
-    BufReader::new(stream).read_line(&mut line).ok()?;
-    serde_json::from_str::<Value>(&line)
-        .ok()?
-        .pointer("/result/height")
-        .and_then(Value::as_u64)
-}
-
 /// The tip the Esplora server at `address` serves, if it answers.
 fn esplora_height(address: SocketAddr) -> Option<u64> {
     let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(2)).ok()?;
@@ -730,7 +714,7 @@ mod tests {
 
     #[test]
     fn images_env_gives_each_image_its_tag() {
-        let images = "BITCOIND_IMAGE=tender-regtest-bitcoind:abc\nELECTRUM_IMAGE=e:1\n";
+        let images = "BITCOIND_IMAGE=tender-regtest-bitcoind:abc\nESPLORA_IMAGE=e:1\n";
         let env: Vec<_> = env_lines(images).collect();
         assert_eq!(
             env[0],

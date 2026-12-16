@@ -169,8 +169,8 @@ fn start(
             .env("TENDER_NETWORK", "regtest")
             .env("TENDER_DATA_DIR", &dirs.data_dir)
             .env(
-                "TENDER_ELECTRUM_URL",
-                format!("tcp://{}", project.port("electrum", 50001)?),
+                "TENDER_ESPLORA_URL",
+                format!("http://{}", project.port("esplora", 3002)?),
             )
             .env("TENDER_LSP_ADDRESS", project.port("lsp", 9735)?.to_string())
             .env("TENDER_LSP_NODE_ID", lsp_id)

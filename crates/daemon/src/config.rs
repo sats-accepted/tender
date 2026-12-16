@@ -9,7 +9,7 @@ use tender_core::amount::{Msat, Ppm};
 use tender_core::fee_limit::{MaxLiquidityFee, MaxRoutingFee};
 use tender_core::network::Network;
 use tender_node::{
-    DataDir, ElectrumUrl, Lsp, NetworkDir, PublicKey, RgsUrl, Settings, SocketAddress,
+    DataDir, EsploraUrl, Lsp, NetworkDir, PublicKey, RgsUrl, Settings, SocketAddress,
 };
 
 use crate::socket::{SocketPath, SocketPathError};
@@ -98,9 +98,9 @@ pub struct Config {
     /// Directory holding a directory for each network's wallet
     #[arg(long, env = "TENDER_DATA_DIR")]
     data_dir: DataDir,
-    /// Electrum server the node syncs from, as `tcp://host:port`
-    #[arg(long, env = "TENDER_ELECTRUM_URL")]
-    electrum_url: ElectrumUrl,
+    /// Esplora server the node syncs from, as its API's base URL: http(s)://host[:port][/path]
+    #[arg(long, env = "TENDER_ESPLORA_URL")]
+    esplora_url: EsploraUrl,
     /// The LSP's Lightning address, host:port
     #[arg(long, env = "TENDER_LSP_ADDRESS")]
     lsp_address: SocketAddress,
@@ -158,7 +158,7 @@ impl Config {
             settings: Settings {
                 network: self.network,
                 data_dir: self.data_dir,
-                electrum_url: self.electrum_url,
+                esplora_url: self.esplora_url,
                 lsp: Lsp {
                     address: self.lsp_address,
                     node_id: self.lsp_node_id,
@@ -210,7 +210,7 @@ mod tests {
         vec![
             "--network=regtest".to_string(),
             "--data-dir=/wallet".to_string(),
-            "--electrum-url=tcp://127.0.0.1:50001".to_string(),
+            "--esplora-url=http://127.0.0.1:3002".to_string(),
             "--lsp-address=127.0.0.1:9735".to_string(),
             format!("--lsp-node-id={NODE_ID}"),
             "--rgs-url=http://127.0.0.1:8080".to_string(),
@@ -242,7 +242,7 @@ mod tests {
             Settings {
                 network: Network::Regtest,
                 data_dir: "/wallet".parse().unwrap(),
-                electrum_url: "tcp://127.0.0.1:50001".parse().unwrap(),
+                esplora_url: "http://127.0.0.1:3002".parse().unwrap(),
                 lsp: Lsp {
                     address: "127.0.0.1:9735".parse().unwrap(),
                     node_id: NODE_ID.parse().unwrap(),
@@ -448,7 +448,7 @@ mod tests {
         let refused = parsed(&[
             "--network=regtest",
             "--data-dir= ",
-            "--electrum-url=tcp://127.0.0.1:50001",
+            "--esplora-url=http://127.0.0.1:3002",
             "--lsp-address=127.0.0.1:9735",
             &format!("--lsp-node-id={NODE_ID}"),
             "--rgs-url=http://127.0.0.1:8080",

@@ -38,7 +38,7 @@ pub use mnemonic::{Mnemonic, PhraseError, ReadMnemonicError, WriteMnemonicError}
 pub use pay::{Attempt, NotReason, PayError, Payment, Reason, SendState};
 pub use receive::ReceiveError;
 pub use settings::{
-    DataDir, ElectrumUrl, Lsp, NetworkDir, RgsTimeout, RgsUrl, Settings, SettingsError,
+    DataDir, EsploraUrl, Lsp, NetworkDir, RgsTimeout, RgsUrl, Settings, SettingsError,
 };
 use store::Store;
 pub use store::StoreError;
@@ -114,8 +114,17 @@ fn config(settings: &Settings) -> Config {
         network: ldk_network(settings.network),
         listening_addresses: None,
         trusted_peers_0conf: lsp.clone(),
+        // Spec 00, Zero confirmations: the LSP's splices lock at once, the wallet's own after a
+        // confirmation, bumpable until then (spec 03).
         inbound_splice_min_depth: Some(0),
-        outbound_splice_min_depth: Some(0),
+        outbound_splice_min_depth: Some(1),
+        // Spec 03, Zero confirmations and fee bumping: neither side's contribution joins the
+        // other's splice.
+        contribute_only_to_own_splices: Some(true),
+        // Spec 03, Events: the on-chain sync and splice-out status events trigger the evaluation
+        // of the wallet's sends.
+        emit_onchain_wallet_synced_events: true,
+        emit_splice_tx_status_changed_events: true,
         lsps2_max_total_lsp_fee_limit_msat: settings.max_liquidity_fee.total.map(|total| total.0),
         anchor_channels_config: AnchorChannelsConfig {
             trusted_peers_no_reserve: lsp,
@@ -172,7 +181,7 @@ fn started(settings: &Settings, runtime: Handle) -> Result<(Node, Store), StartE
     let mut builder = Builder::from_config(config(settings));
     builder.set_runtime(runtime).map_err(build)?;
     builder
-        .set_chain_source_electrum(settings.electrum_url.to_string(), None)
+        .set_chain_source_esplora(settings.esplora_url.to_string(), None)
         // Zero-conf trust comes from `Config::trusted_peers_0conf`.
         .add_liquidity_source(
             settings.lsp.node_id,
@@ -348,7 +357,7 @@ mod tests {
         Settings {
             network: Network::Regtest,
             data_dir: "/wallet".parse().unwrap(),
-            electrum_url: "tcp://127.0.0.1:50001".parse().unwrap(),
+            esplora_url: "http://127.0.0.1:3002".parse().unwrap(),
             lsp: Lsp {
                 address: "127.0.0.1:9735".parse().unwrap(),
                 node_id: "02eec7245d6b7d2ccb30380bfbe2a3648cd7a942653f5aa340edcea1f283686619"
@@ -579,7 +588,7 @@ mod tests {
         let settings = Settings {
             data_dir: dir.data_dir(),
             // Nothing listens there.
-            electrum_url: "tcp://127.0.0.1:1".parse().unwrap(),
+            esplora_url: "http://127.0.0.1:1".parse().unwrap(),
             ..settings()
         };
         let created = Mnemonic::create(&settings.dir()).unwrap();
@@ -646,7 +655,7 @@ mod tests {
             network: Network::Signet,
             data_dir: dir.data_dir(),
             // Nothing listens there.
-            electrum_url: "tcp://127.0.0.1:1".parse().unwrap(),
+            esplora_url: "http://127.0.0.1:1".parse().unwrap(),
             ..settings()
         };
         Mnemonic::create(&settings.dir()).unwrap();
@@ -720,9 +729,24 @@ mod tests {
     }
 
     #[test]
-    fn splices_lock_at_zero_confirmations() {
+    fn the_lsps_splices_lock_at_once_and_the_wallets_own_after_a_confirmation() {
         let cfg = config(&settings());
         assert_eq!(cfg.inbound_splice_min_depth, Some(0));
-        assert_eq!(cfg.outbound_splice_min_depth, Some(0));
+        assert_eq!(cfg.outbound_splice_min_depth, Some(1));
+    }
+
+    #[test]
+    fn the_wallets_contributions_join_only_its_own_splices() {
+        assert_eq!(
+            config(&settings()).contribute_only_to_own_splices,
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn the_sync_and_splice_status_events_are_on() {
+        let cfg = config(&settings());
+        assert!(cfg.emit_onchain_wallet_synced_events);
+        assert!(cfg.emit_splice_tx_status_changed_events);
     }
 }

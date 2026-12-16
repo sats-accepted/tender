@@ -9,11 +9,9 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-# Spec 00, Constraints: upstream main 0fc5565 plus ldk-node#1231 (LDK 0.3-rc4) and our patches
-# (PaymentReceiveFailed, splice min-depth knobs, LSPS2 splice-in, the in-flight limit following
-# splices, the RGS download timeout, a caller-run RGS sync, RouteNotFound, LSPS2 offers the caller
-# chooses from), on our rust-lightning 0.3 fork, all to be offered upstream.
-ldk-node = { git = "https://github.com/amackillop/ldk-node", rev = "21aee6904167cc575b48e6a073b62714bc09e3b8", default-features = false, features = ["chain-electrum", "storage-filesystem"] }
+# Spec 00, Constraints and Evidence: our fork of upstream main and ldk-node#1231 (LDK 0.3-rc5),
+# with the patches Evidence lists, on our rust-lightning 0.3 fork; all to be offered upstream.
+ldk-node = { git = "https://github.com/amackillop/ldk-node", rev = "8902f239a85e0d76fd16dc2541c4e7e07d638da2", default-features = false, features = ["aws-lc-rs", "chain-esplora", "storage-filesystem"] }
 # Spec 01, The wallet's store: bundled SQLite 3.54.1, past RUSTSEC-2026-0459.
 rusqlite = { version = "0.41", features = ["bundled"] }
 thiserror = "2"

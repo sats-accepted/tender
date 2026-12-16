@@ -23,7 +23,7 @@ allow = [
   "Apache-2.0",
   # subtle, under rustls
   "BSD-3-Clause",
-  # ring, rustls-webpki, untrusted and bitreq, under LDK Node's Electrum and HTTP clients
+  # ring, rustls-webpki, untrusted and bitreq, under LDK Node's Esplora and HTTP clients
   "ISC",
   # unicode-ident and unicode-normalization
   "Unicode-3.0",

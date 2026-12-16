@@ -200,6 +200,7 @@ mod tests {
             pending_inbound_htlcs: Vec::new(),
             pending_outbound_htlcs: Vec::new(),
             current_dust_exposure_msat: None,
+            splice_details: None,
         }
     }
 

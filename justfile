@@ -338,8 +338,12 @@ fmt-nix:
 nix-files:
     @git ls-files -co --exclude-standard '*.nix' | while read -r f; do [ ! -e "$f" ] || echo "$f"; done
 
-# Untracked files a worktree links from the main checkout; a file tools rewrite by rename must not be one
-wt_links := ".claude/settings.local.json .isolate"
+# Untracked files linked from main, plus the lines of main's untracked .wt-links; none may be rewritten by rename
+wt_links := ".claude/settings.local.json"
+
+[private]
+wt-links main:
+    @printf '%s\n' {{wt_links}}; [ ! -f "{{main}}/.wt-links" ] || grep -v '^[[:space:]]*$' "{{main}}/.wt-links" || [ $? -eq 1 ]
 
 # Worktree at .worktrees/<branch> (branch reused, else made from base), local files linked, direnv allowed
 wt branch base="HEAD":
@@ -355,7 +359,7 @@ wt branch base="HEAD":
     else
         git worktree add -b "$branch" "$dir" "$base"
     fi
-    for f in {{wt_links}}; do
+    just --justfile "{{justfile()}}" wt-links "$main" | while read -r f; do
         [ -e "$main/$f" ] || continue
         mkdir -p "$dir/$(dirname "$f")"
         ln -s "$main/$f" "$dir/$f"
@@ -375,7 +379,7 @@ wt-rm branch:
     case "$branch" in *..*|-*) echo "invalid branch name: $branch" >&2; exit 1;; esac
     main="$(git rev-parse --path-format=absolute --git-common-dir)"; main="${main%/.git}"
     dir="$main/.worktrees/$branch"
-    for f in {{wt_links}}; do
+    just --justfile "{{justfile()}}" wt-links "$main" | while read -r f; do
         if [ -L "$dir/$f" ]; then rm "$dir/$f"; fi
     done
     git worktree remove "$dir"

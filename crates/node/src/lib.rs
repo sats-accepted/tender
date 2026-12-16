@@ -42,7 +42,8 @@ pub use mnemonic::{Mnemonic, PhraseError, ReadMnemonicError, WriteMnemonicError}
 pub use pay::{Attempt, NotReason, PayError, Payment, Reason, SendState};
 pub use receive::ReceiveError;
 pub use settings::{
-    DataDir, EsploraUrl, Lsp, NetworkDir, RgsTimeout, RgsUrl, Settings, SettingsError,
+    DataDir, EsploraUrl, Lsp, NetworkDir, NetworkGraphCapacity, RgsTimeout, RgsUrl, Settings,
+    SettingsError,
 };
 use store::Store;
 pub use store::StoreError;
@@ -220,6 +221,9 @@ fn started(
         None => builder.set_gossip_source_rgs(rgs_url),
         Some(timeout) => builder.set_gossip_source_rgs_with_timeout(rgs_url, timeout.0.get()),
     };
+    if let Some(room) = settings.network_graph_capacity {
+        builder.set_network_graph_capacity(room.nodes, room.channels);
+    }
     let node = build(&builder, mnemonic.entropy()).map_err(refused)?;
     node.start().map_err(|source| StartError::Start {
         settings: Box::new(settings.clone()),
@@ -441,6 +445,7 @@ mod tests {
             },
             rgs_url: "http://127.0.0.1:8080".parse().unwrap(),
             rgs_timeout: None,
+            network_graph_capacity: None,
             max_liquidity_fee: MaxLiquidityFee::default(),
             max_routing_fee: None,
         }

@@ -355,9 +355,9 @@ its own (Start). A restore needs none
 of them (spec 02, Recovery from the mnemonic alone).
 
 The daemon's configuration names the network, the data dir, the chain
-source, the LSP, overrides of the defaults of the liquidity-fee, routing-fee
-and on-chain fee-rate limits and of the splice-in fee share, and the API
-socket's path. It comes from flags, each
+source, the LSP, overrides of LDK's room for a new network graph and of
+the defaults of the liquidity-fee, routing-fee and on-chain fee-rate
+limits and of the splice-in fee share, and the API socket's path. It comes from flags, each
 of which an environment variable can set instead, and from no file: a
 service manager sets either, and each value parses into the library's own
 type. The network has no default: a wallet runs on the network it is told

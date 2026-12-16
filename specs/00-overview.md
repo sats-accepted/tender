@@ -245,6 +245,11 @@ Questions).
 - Each snapshot download has LDK Node's 5 s unless the library's settings
   give it longer: a full snapshot over a slow link takes longer than that
   (Evidence).
+- A new network graph reserves LDK's default room unless the library's
+  settings name the nodes and channels to reserve: on mainnet the default
+  is room for the whole public network, which a device with little memory
+  cannot spare, and on other networks it is none (Evidence). A graph read
+  back from the node's store is sized from its contents.
 - A send made before any snapshot is applied, by a wallet with a channel,
   first syncs one, or takes the outcome of a sync already in flight, while
   it waits for the channel with the LSP. So it waits up to the download
@@ -1359,6 +1364,16 @@ read on 2026-11-22 or later say so.
   every first sync, and 120 s let one finish in 18 s (the commit message of
   `1f28536`, "Let the builder set the RGS download timeout", on the LDK
   Node fork's `wallet-0.3`, measured 2026-11-17).
+- LDK's `NetworkGraph::new` reserves room for 20,000 nodes and 63,000
+  channels on mainnet and none on other networks; `with_capacity` takes
+  the counts (`lightning/src/routing/gossip.rs:1778-1818` at rust-lightning
+  `8653ce2e1`). LDK Node `c3eb0b6` uses `with_capacity` with the counts
+  `Builder::set_network_graph_capacity` sets, and `new` otherwise, only for
+  a graph its store does not hold; one read back is sized from its
+  contents (`src/builder.rs:762-770, 2175-2187`). Read 2026-12-16. On an
+  ESP32-P4 with 32 MB of PSRAM, the mainnet reservation alone failed to
+  allocate (the commit message of `514904c`, "Let the builder size a new
+  network graph", on the LDK Node fork's `wallet-0.3`).
 - LDK signs a channel's announcement at 6 confirmations
   (`lightning/src/ln/channel.rs:13218`) and leaves route hints out of an
   invoice once any announced channel has 7: "If any public channel exists,

@@ -169,6 +169,20 @@ impl fmt::Display for RgsTimeout {
     }
 }
 
+/// The room a new network graph reserves, in nodes and channels; a graph read back from LDK
+/// Node's store is sized from its contents (spec 00, Evidence).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NetworkGraphCapacity {
+    pub nodes: usize,
+    pub channels: usize,
+}
+
+impl fmt::Display for NetworkGraphCapacity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} nodes and {} channels", self.nodes, self.channels)
+    }
+}
+
 /// The LSP: the wallet's only peer, trusted at zero confirmations.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Lsp {
@@ -194,6 +208,9 @@ pub struct Settings {
     pub rgs_url: RgsUrl,
     /// LDK Node's 5 s when `None`.
     pub rgs_timeout: Option<RgsTimeout>,
+    /// LDK's default when `None`: room for mainnet's public network there, none elsewhere (spec
+    /// 00, Evidence).
+    pub network_graph_capacity: Option<NetworkGraphCapacity>,
     pub max_liquidity_fee: MaxLiquidityFee,
     pub max_routing_fee: Option<MaxRoutingFee>,
 }
@@ -218,6 +235,8 @@ impl fmt::Display for Settings {
         )?;
         self.rgs_timeout
             .map_or(Ok(()), |timeout| write!(f, " within {timeout}"))?;
+        self.network_graph_capacity
+            .map_or(Ok(()), |room| write!(f, ", graph room for {room}"))?;
         write!(f, ", at most {}", self.max_liquidity_fee)?;
         self.max_routing_fee
             .map_or(Ok(()), |fee| write!(f, " and {fee} by default"))

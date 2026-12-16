@@ -9,7 +9,8 @@ use tender_core::amount::{Msat, Ppm};
 use tender_core::fee_limit::{MaxLiquidityFee, MaxRoutingFee};
 use tender_core::network::Network;
 use tender_node::{
-    DataDir, EsploraUrl, Lsp, NetworkDir, PublicKey, RgsUrl, Settings, SocketAddress,
+    DataDir, EsploraUrl, Lsp, NetworkDir, NetworkGraphCapacity, PublicKey, RgsUrl, Settings,
+    SocketAddress,
 };
 
 use crate::socket::{SocketPath, SocketPathError};
@@ -110,6 +111,22 @@ pub struct Config {
     /// Rapid Gossip Sync server the node takes its view of the network from, as `https://host/path`
     #[arg(long, env = "TENDER_RGS_URL")]
     rgs_url: RgsUrl,
+    /// The nodes a new network graph reserves room for, with --graph-capacity-channels
+    /// [default: LDK's, none on regtest and signet]
+    #[arg(
+        long,
+        env = "TENDER_GRAPH_CAPACITY_NODES",
+        requires = "graph_capacity_channels"
+    )]
+    graph_capacity_nodes: Option<usize>,
+    /// The channels a new network graph reserves room for, with --graph-capacity-nodes
+    /// [default: LDK's, none on regtest and signet]
+    #[arg(
+        long,
+        env = "TENDER_GRAPH_CAPACITY_CHANNELS",
+        requires = "graph_capacity_nodes"
+    )]
+    graph_capacity_channels: Option<usize>,
     /// The most the LSP may charge for inbound liquidity on one receive, in millisatoshis; it only
     /// tightens --max-liquidity-fee-ppm [default: none]
     #[arg(long, env = "TENDER_MAX_LIQUIDITY_FEE_MSAT")]
@@ -165,6 +182,10 @@ impl Config {
                 },
                 rgs_url: self.rgs_url,
                 rgs_timeout: None,
+                network_graph_capacity: self
+                    .graph_capacity_nodes
+                    .zip(self.graph_capacity_channels)
+                    .map(|(nodes, channels)| NetworkGraphCapacity { nodes, channels }),
                 max_liquidity_fee: MaxLiquidityFee {
                     proportional: self
                         .max_liquidity_fee_ppm
@@ -228,12 +249,14 @@ mod tests {
     }
 
     #[test]
-    fn flags_name_the_network_the_data_dir_the_peers_and_the_fee_limits() {
+    fn flags_name_the_network_the_data_dir_the_peers_the_fee_limits_and_the_graph_room() {
         let daemon = with(&[
             "--socket=/run/tenderd.sock",
             "--max-liquidity-fee-msat=1000000",
             "--max-liquidity-fee-ppm=50000",
             "--max-routing-fee-msat=5000",
+            "--graph-capacity-nodes=1000",
+            "--graph-capacity-channels=4000",
         ])
         .daemon(None)
         .unwrap();
@@ -249,6 +272,10 @@ mod tests {
                 },
                 rgs_url: "http://127.0.0.1:8080".parse().unwrap(),
                 rgs_timeout: None,
+                network_graph_capacity: Some(NetworkGraphCapacity {
+                    nodes: 1000,
+                    channels: 4000,
+                }),
                 max_liquidity_fee: MaxLiquidityFee {
                     proportional: Ppm(50_000),
                     total: Some(Msat(1_000_000)),
@@ -308,6 +335,27 @@ mod tests {
             parsed(&without).err().unwrap().kind(),
             ErrorKind::MissingRequiredArgument
         );
+    }
+
+    #[test]
+    fn a_graph_capacity_names_both_nodes_and_channels() {
+        let args = required();
+        for flag in [
+            "--graph-capacity-nodes=1000",
+            "--graph-capacity-channels=4000",
+        ] {
+            let with_one: Vec<&str> = args.iter().map(String::as_str).chain([flag]).collect();
+            assert_eq!(
+                parsed(&with_one).err().unwrap().kind(),
+                ErrorKind::MissingRequiredArgument
+            );
+        }
+    }
+
+    #[test]
+    fn no_graph_capacity_flag_leaves_ldks_default() {
+        let daemon = with(&["--socket=/run/tenderd.sock"]).daemon(None).unwrap();
+        assert_eq!(daemon.settings.network_graph_capacity, None);
     }
 
     #[test]

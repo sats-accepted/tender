@@ -404,6 +404,7 @@ async fn bench_http_endpoint(
         },
         rgs_url: "http://127.0.0.1:1".parse().unwrap(),
         rgs_timeout: None,
+        network_graph_capacity: None,
         max_liquidity_fee: MaxLiquidityFee::default(),
         max_routing_fee: None,
     };

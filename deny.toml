@@ -3,6 +3,9 @@
 # The host the wallet ships on; the lock's cross-platform union is noise.
 [graph]
 targets = ["x86_64-unknown-linux-gnu"]
+# Every member's features: without it, tender-node's stores leave the graph once the
+# workspace-hack stops turning them on.
+all-features = true
 
 [advisories]
 yanked = "deny"

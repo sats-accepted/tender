@@ -519,6 +519,68 @@ mod tests {
     }
 
     #[test]
+    fn a_read_that_fails_keeps_its_cause() {
+        let dir = TempDataDir::new("mnemonic-unreadable");
+        // The owner's alone, so the read, not the mode check, is what fails.
+        std::os::unix::fs::DirBuilderExt::mode(fs::DirBuilder::new().recursive(true), 0o700)
+            .create(dir.0.file(FILE))
+            .unwrap();
+        assert!(matches!(
+            Mnemonic::read(&dir.0),
+            Err(ReadMnemonicError::Read { source, .. }) if source.kind() == io::ErrorKind::IsADirectory
+        ));
+    }
+
+    /// A read of a wallet whose mnemonic file has `mode`, and the phrase's word pairs.
+    fn read_with_mode(test: &str, mode: u32) -> (Result<Mnemonic, ReadMnemonicError>, Vec<String>) {
+        let dir = TempDataDir::new(test);
+        let created = Mnemonic::create(&dir.0).unwrap();
+        let words: Vec<&str> = created.words().collect();
+        let pairs = words.windows(2).map(|pair| pair.join(" ")).collect();
+        fs::set_permissions(dir.0.file(FILE), Permissions::from_mode(mode)).unwrap();
+        (Mnemonic::read(&dir.0), pairs)
+    }
+
+    /// Asserts `read` refused a mnemonic of `mode`, naming the file and the mode and no part of
+    /// the phrase.
+    fn assert_refused_as_unprotected(
+        (read, pairs): (Result<Mnemonic, ReadMnemonicError>, Vec<String>),
+        mode: u32,
+    ) {
+        let error = read.unwrap_err();
+        let shown = tender_core::report::causes(&error);
+        let ReadMnemonicError::Unprotected { path, mode: found } = &error else {
+            panic!("not refused as unprotected: {shown}");
+        };
+        assert_eq!(*found, mode);
+        assert!(shown.contains(path.as_str()), "{shown}");
+        assert!(path.ends_with(FILE), "{path}");
+        let rest = shown.replace(path.as_str(), "");
+        assert!(rest.contains(&format!("{mode:04o}")), "{rest}");
+        assert!(pairs.iter().all(|pair| !shown.contains(pair.as_str())));
+    }
+
+    #[test]
+    fn a_read_takes_a_mnemonic_with_mode_0400() {
+        assert!(read_with_mode("mode-owner-read", 0o400).0.is_ok());
+    }
+
+    #[test]
+    fn a_read_refuses_a_mnemonic_with_mode_0440() {
+        assert_refused_as_unprotected(read_with_mode("mode-group-read", 0o440), 0o440);
+    }
+
+    #[test]
+    fn a_read_refuses_a_mnemonic_with_mode_0404() {
+        assert_refused_as_unprotected(read_with_mode("mode-other-read", 0o404), 0o404);
+    }
+
+    #[test]
+    fn a_read_refuses_a_mnemonic_with_mode_0620() {
+        assert_refused_as_unprotected(read_with_mode("mode-group-write", 0o620), 0o620);
+    }
+
+    #[test]
     fn a_mode_with_no_group_or_other_bit_is_protected() {
         assert!([0o400, 0o600, 0o700].into_iter().all(protected));
     }

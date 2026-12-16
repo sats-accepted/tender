@@ -65,8 +65,6 @@ pub enum StartError {
     },
     #[error(transparent)]
     Lock(LockError),
-    #[error(transparent)]
-    Mnemonic(ReadMnemonicError),
     #[error("the runtime is {flavor:?}; LDK Node needs a multi-threaded one")]
     Runtime { flavor: RuntimeFlavor },
     #[error("starting the node ({settings}): the runtime shut down")]
@@ -182,15 +180,16 @@ pub(crate) enum Channels {
     Usable(Vec<ChannelDetails>),
 }
 
-/// Locks the data dir, then builds the node from `settings` and starts it on `runtime`;
-/// blocking, it reads the mnemonic and the store from disk. Once the store is open, the lock is
-/// held until the process ends.
-fn started(settings: &Settings, runtime: Handle) -> Result<(Node, Store), StartError> {
+/// Locks the data dir, then builds the node from `settings` and `mnemonic` and starts it on
+/// `runtime`; blocking, it reads the store from disk. Once the store is open, the lock is held
+/// until the process ends.
+fn started(
+    settings: &Settings,
+    mnemonic: &Mnemonic,
+    runtime: Handle,
+) -> Result<(Node, Store), StartError> {
     let dir = settings.dir();
     let lock = lock::locked(&dir).map_err(StartError::Lock)?;
-    let entropy = Mnemonic::read(&dir)
-        .map_err(StartError::Mnemonic)?
-        .entropy();
     let store = Store::open(&dir).map_err(StartError::Store)?;
     let build = |source| StartError::Build {
         settings: Box::new(settings.clone()),
@@ -217,7 +216,9 @@ fn started(settings: &Settings, runtime: Handle) -> Result<(Node, Store), StartE
         None => builder.set_gossip_source_rgs(rgs_url),
         Some(timeout) => builder.set_gossip_source_rgs_with_timeout(rgs_url, timeout.0.get()),
     };
-    let node = builder.build_with_fs_store(entropy).map_err(build)?;
+    let node = builder
+        .build_with_fs_store(mnemonic.entropy())
+        .map_err(build)?;
     node.start().map_err(|source| StartError::Start {
         settings: Box::new(settings.clone()),
         source,
@@ -234,9 +235,10 @@ async fn joined<T>(task: JoinHandle<T>) -> Result<T, JoinError> {
 }
 
 impl Wallet {
-    /// Builds the node from `settings` and the mnemonic [`Mnemonic::create`] wrote, and starts
-    /// it on `runtime`, which must be multi-threaded with its drivers enabled: LDK Node and the
-    /// wallet's event loop run on it.
+    /// Builds the node from `settings` and `mnemonic`, and starts it on `runtime`, which must be
+    /// multi-threaded with its drivers enabled: LDK Node and the wallet's event loop run on it.
+    /// `mnemonic` is the one the data dir's node was first built with; LDK Node refuses another
+    /// at the build (spec 02, The mnemonic).
     ///
     /// It first locks the data dir; once it has opened the store, it holds the lock until the
     /// process ends.
@@ -244,9 +246,12 @@ impl Wallet {
     /// # Errors
     ///
     /// The runtime is not multi-threaded or shuts down, the data dir cannot be created or
-    /// locked or another wallet holds it, the mnemonic is missing or not valid or the data dir
-    /// holds LDK Node's raw seed, or LDK Node fails to build or start.
-    pub async fn start(settings: &Settings, runtime: Handle) -> Result<Self, StartError> {
+    /// locked or another wallet holds it, or LDK Node fails to build or start.
+    pub async fn start(
+        settings: &Settings,
+        mnemonic: Mnemonic,
+        runtime: Handle,
+    ) -> Result<Self, StartError> {
         let flavor = runtime.runtime_flavor();
         if flavor != RuntimeFlavor::MultiThread {
             return Err(StartError::Runtime { flavor });
@@ -254,7 +259,7 @@ impl Wallet {
         let (node, store) = {
             let settings = settings.clone();
             let handle = runtime.clone();
-            joined(runtime.spawn_blocking(move || started(&settings, handle)))
+            joined(runtime.spawn_blocking(move || started(&settings, &mnemonic, handle)))
         }
         .await
         .map_err(|source| StartError::Shutdown {
@@ -438,12 +443,23 @@ mod tests {
         );
     }
 
+    /// BIP39's first English test vector, entropy 0x00 x 16.
+    fn vector() -> Mnemonic {
+        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+            .parse()
+            .unwrap()
+    }
+
     #[test]
     fn a_runtime_that_is_not_multi_threaded_is_refused() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
-        let started = runtime.block_on(Wallet::start(&settings(), runtime.handle().clone()));
+        let started = runtime.block_on(Wallet::start(
+            &settings(),
+            vector(),
+            runtime.handle().clone(),
+        ));
         assert!(matches!(
             started,
             Err(StartError::Runtime {
@@ -453,7 +469,7 @@ mod tests {
     }
 
     #[test]
-    fn a_start_on_a_locked_data_dir_is_refused_before_the_seed_is_read() {
+    fn a_start_on_a_locked_data_dir_is_refused_before_the_store_is_opened() {
         let dir = TempDataDir::new("locked-start");
         let settings = Settings {
             data_dir: dir.data_dir(),
@@ -461,7 +477,8 @@ mod tests {
         };
         let _held = lock::locked(&settings.dir()).unwrap();
         let runtime = tokio::runtime::Builder::new_multi_thread().build().unwrap();
-        let started = runtime.block_on(Wallet::start(&settings, runtime.handle().clone()));
+        let started =
+            runtime.block_on(Wallet::start(&settings, vector(), runtime.handle().clone()));
         let lock_file = settings.dir().file(lock::LOCK_FILE).display().to_string();
         assert!(
             matches!(started, Err(StartError::Lock(LockError::InUse { path })) if path == lock_file)
@@ -470,37 +487,37 @@ mod tests {
     }
 
     #[test]
-    fn a_data_dir_is_free_once_a_start_fails_before_the_seed_is_read() {
-        let dir = TempDataDir::new("unreadable-seed");
+    fn a_data_dir_is_free_once_a_start_fails_before_the_store_is_open() {
+        let dir = TempDataDir::new("unopenable-store");
         let settings = Settings {
             data_dir: dir.data_dir(),
             ..settings()
         };
-        // The owner's alone, so the read, not the mode check, is what fails.
-        std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700)
-            .create(settings.dir().file(mnemonic::FILE))
-            .unwrap();
+        // A directory where the store's file belongs fails its open.
+        std::fs::create_dir_all(settings.dir().file(store::FILE)).unwrap();
         let runtime = tokio::runtime::Builder::new_multi_thread().build().unwrap();
-        let started = runtime.block_on(Wallet::start(&settings, runtime.handle().clone()));
+        let started =
+            runtime.block_on(Wallet::start(&settings, vector(), runtime.handle().clone()));
         assert!(matches!(
             started,
-            Err(StartError::Mnemonic(ReadMnemonicError::Read { .. }))
+            Err(StartError::Store(StoreError::Mode { .. }))
         ));
         assert!(lock::locked(&settings.dir()).is_ok());
     }
 
     #[test]
-    fn a_data_dir_stays_locked_once_the_seed_is_read() {
-        let dir = TempDataDir::new("seed-read");
+    fn a_data_dir_stays_locked_once_the_store_is_open() {
+        let dir = TempDataDir::new("store-open");
         let settings = Settings {
             data_dir: dir.data_dir(),
             ..settings()
         };
-        Mnemonic::create(&settings.dir()).unwrap();
-        // A file where the store's directory belongs fails the build after the seed is read.
+        // A file where the node's store directory belongs fails the build after the store opens.
+        std::fs::create_dir_all(settings.dir()).unwrap();
         std::fs::write(settings.dir().file("fs_store"), []).unwrap();
         let runtime = tokio::runtime::Builder::new_multi_thread().build().unwrap();
-        let started = runtime.block_on(Wallet::start(&settings, runtime.handle().clone()));
+        let started =
+            runtime.block_on(Wallet::start(&settings, vector(), runtime.handle().clone()));
         assert!(matches!(started, Err(StartError::Build { .. })));
         assert!(matches!(
             lock::locked(&settings.dir()),
@@ -508,104 +525,26 @@ mod tests {
         ));
     }
 
-    /// A start on a wallet whose mnemonic file has `mode`, and the phrase's word pairs; its
-    /// store's directory is a file, so a start that gets past the mnemonic fails at the build.
-    fn started_with_mode(test: &str, mode: u32) -> (Result<Wallet, StartError>, Vec<String>) {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = TempDataDir::new(test);
-        let settings = Settings {
-            data_dir: dir.data_dir(),
-            ..settings()
-        };
-        let created = Mnemonic::create(&settings.dir()).unwrap();
-        let words: Vec<&str> = created.words().collect();
-        let pairs = words.windows(2).map(|pair| pair.join(" ")).collect();
-        std::fs::set_permissions(
-            settings.dir().file(mnemonic::FILE),
-            std::fs::Permissions::from_mode(mode),
-        )
-        .unwrap();
-        std::fs::write(settings.dir().file("fs_store"), []).unwrap();
-        let runtime = tokio::runtime::Builder::new_multi_thread().build().unwrap();
-        let started = runtime.block_on(Wallet::start(&settings, runtime.handle().clone()));
-        (started, pairs)
-    }
-
-    /// Asserts `started` refused a mnemonic of `mode`, naming the file and the mode and no part
-    /// of the phrase.
-    fn assert_refused_as_unprotected(
-        (started, pairs): (Result<Wallet, StartError>, Vec<String>),
-        mode: u32,
-    ) {
-        let error = match started {
-            Err(StartError::Mnemonic(error)) => error,
-            other => panic!("not refused for its mnemonic: {:?}", other.err()),
-        };
-        let shown = tender_core::report::causes(&error);
-        let ReadMnemonicError::Unprotected { path, mode: found } = &error else {
-            panic!("not refused as unprotected: {shown}");
-        };
-        assert_eq!(*found, mode);
-        assert!(shown.contains(path.as_str()), "{shown}");
-        assert!(path.ends_with(mnemonic::FILE), "{path}");
-        let rest = shown.replace(path.as_str(), "");
-        assert!(rest.contains(&format!("{mode:04o}")), "{rest}");
-        assert!(pairs.iter().all(|pair| !shown.contains(pair.as_str())));
+    /// LDK Node built in `dir` from `mnemonic`, with nothing to connect to.
+    fn built(dir: &NetworkDir, mnemonic: &Mnemonic) -> Result<Node, BuildError> {
+        let settings = settings();
+        let mut config = config(&settings);
+        config.storage_dir_path = dir.to_string();
+        let mut builder = Builder::from_config(config);
+        builder.set_chain_source_esplora("http://127.0.0.1:1".to_string(), None);
+        builder.build_with_fs_store(mnemonic.entropy())
     }
 
     #[test]
-    fn a_start_takes_a_mnemonic_with_mode_0400() {
-        let (started, _) = started_with_mode("mode-owner-read", 0o400);
-        assert!(matches!(started, Err(StartError::Build { .. })));
-    }
-
-    #[test]
-    fn a_start_refuses_a_mnemonic_with_mode_0440() {
-        assert_refused_as_unprotected(started_with_mode("mode-group-read", 0o440), 0o440);
-    }
-
-    #[test]
-    fn a_start_refuses_a_mnemonic_with_mode_0404() {
-        assert_refused_as_unprotected(started_with_mode("mode-other-read", 0o404), 0o404);
-    }
-
-    #[test]
-    fn a_start_refuses_a_mnemonic_with_mode_0620() {
-        assert_refused_as_unprotected(started_with_mode("mode-group-write", 0o620), 0o620);
-    }
-
-    #[test]
-    fn a_start_with_no_mnemonic_makes_none_and_leaves_the_data_dir_to_create_one_in() {
-        let dir = TempDataDir::new("no-mnemonic");
-        let settings = Settings {
-            data_dir: dir.data_dir(),
-            ..settings()
-        };
-        let runtime = tokio::runtime::Builder::new_multi_thread().build().unwrap();
-        let started = runtime.block_on(Wallet::start(&settings, runtime.handle().clone()));
+    fn a_node_built_from_one_mnemonic_refuses_another() {
+        let dir = TempDataDir::new("other-mnemonic");
+        let first = Mnemonic::create(&dir.0).unwrap();
+        drop(built(&dir.0, &first).unwrap());
         assert!(matches!(
-            started,
-            Err(StartError::Mnemonic(ReadMnemonicError::Missing { .. }))
+            built(&dir.0, &vector()),
+            Err(BuildError::WalletSetupFailed)
         ));
-        assert!(!settings.dir().file(mnemonic::FILE).exists());
-        assert!(Mnemonic::create(&settings.dir()).is_ok());
-    }
-
-    #[test]
-    fn a_start_on_a_data_dir_holding_a_raw_seed_is_refused() {
-        let dir = TempDataDir::new("raw-seed");
-        let settings = Settings {
-            data_dir: dir.data_dir(),
-            ..settings()
-        };
-        std::fs::create_dir_all(settings.dir()).unwrap();
-        std::fs::write(settings.dir().file("seed"), [7; 64]).unwrap();
-        let runtime = tokio::runtime::Builder::new_multi_thread().build().unwrap();
-        let started = runtime.block_on(Wallet::start(&settings, runtime.handle().clone()));
-        assert!(matches!(
-            started,
-            Err(StartError::Mnemonic(ReadMnemonicError::RawSeed { .. }))
-        ));
+        assert!(built(&dir.0, &first).is_ok());
     }
 
     /// Every file under `dir`, its subdirectories' included.
@@ -633,7 +572,7 @@ mod tests {
             ..settings()
         };
         let created = Mnemonic::create(&settings.dir()).unwrap();
-        let words: Vec<&str> = created.words().collect();
+        let words: Vec<String> = created.words().map(String::from).collect();
         let seed = ldk_node::bip39::Mnemonic::parse(words.join(" "))
             .unwrap()
             .to_seed("");
@@ -653,7 +592,7 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             // No chain source answers, so the start fails once the build has written its files.
-            let started = Wallet::start(&settings, runtime.handle().clone()).await;
+            let started = Wallet::start(&settings, created, runtime.handle().clone()).await;
             assert!(matches!(
                 started,
                 Err(StartError::Start {
@@ -699,14 +638,14 @@ mod tests {
             esplora_url: "http://127.0.0.1:1".parse().unwrap(),
             ..settings()
         };
-        Mnemonic::create(&settings.dir()).unwrap();
+        let created = Mnemonic::create(&settings.dir()).unwrap();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
             .unwrap();
         runtime.block_on(async {
             // No chain source answers, so the start fails once the build has written its files.
-            let started = Wallet::start(&settings, runtime.handle().clone()).await;
+            let started = Wallet::start(&settings, created, runtime.handle().clone()).await;
             assert!(matches!(
                 started,
                 Err(StartError::Start {

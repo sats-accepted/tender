@@ -84,7 +84,10 @@ channel open, for what that API gives from the seed alone.
   0400, in a directory that init and restore leave 0700. Each network has
   its own. Below, "the data dir" is the network's directory,
   `<data_dir>/<network>/`.
-- A start reads `mnemonic` after it takes the data dir's lock (spec 01). A
+- The library's start takes the mnemonic as a value and reads no file for
+  it. The daemon reads `mnemonic` as it starts, before the wallet takes the
+  data dir's lock (spec 01) or opens its records, so a start it refuses
+  leaves the data dir as it was. A
   file whose mode lets other users read or write it, any group or other bit
   set, refuses the start before its phrase is read, naming the file and its
   mode. The mode is that of the file opened, so the check and the read are
@@ -98,6 +101,11 @@ channel open, for what that API gives from the seed alone.
   - a data dir with no `mnemonic`, naming `tenderd init` and
     `tenderd restore`. A start never makes one.
 - Nothing but init and restore writes `mnemonic`, and neither replaces one.
+- Once a node has been built in the data dir, a start given another
+  mnemonic is refused at the build, before the node starts: LDK Node loads
+  its on-chain wallet only with the descriptors it was made with, and LDK
+  its channel state only with the node key it was written under
+  (Evidence).
 
 ### Creating a wallet: init and restore
 
@@ -212,10 +220,10 @@ Init, restore and show-seed are commands of the daemon's binary, not of
 the CLI: they read and write the data dir, which only the daemon's binary
 is given, and the CLI is a client of the API alone (spec 01). None talks to
 a running daemon. The library generates, writes, parses and reads the
-mnemonic and checks the data dir; the daemon's binary adds only the
-terminal: the echo, the terminal check and the numbered words. A mobile
-surface keeps the mnemonic in its platform's keystore and passes it to the
-library; its spec says how.
+mnemonic and checks the data dir; the daemon's binary passes what it reads
+to the library's start and adds only the terminal: the echo, the terminal
+check and the numbered words. A mobile surface keeps the mnemonic in its
+platform's keystore and passes it to the library; its spec says how.
 
 ## Failure Modes
 
@@ -228,6 +236,7 @@ library; its spec says how.
 | `mnemonic` is not a valid phrase | The start refuses, naming the file and what is wrong with it | Unaffected; the node does not start |
 | The data dir holds LDK Node's raw `seed` | The start refuses, naming the file; the data dir must be moved aside | Unaffected; nothing moved |
 | A start with no `mnemonic` | Refused, naming the file and `tenderd init` and `tenderd restore` | Unaffected; the node does not start |
+| A start given a mnemonic other than the one the data dir's node was built with | The build refuses: LDK Node's `WalletSetupFailed`. LDK Node's log names both wallets' public descriptors | Unaffected; the node does not start |
 | The data dir holds the node's store and no `mnemonic` | The start refuses as above; init and restore refuse the data dir as not empty | The wallet's, in the store, but out of reach: only a `mnemonic` file put back beside the store recovers all of it. A restore into a fresh data dir recovers only what a lost data dir does (Open Questions) |
 | A crash while init or restore writes the mnemonic | `mnemonic.tmp` is left and `mnemonic` is missing; the start refuses, and init or restore runs again over the temporary file | Nothing yet: the node had not been built |
 | Init or restore into a data dir that holds anything else | Refused, naming the data dir | Unaffected; nothing written |
@@ -271,6 +280,19 @@ cited reads the same at the wallet's pin, LDK Node `681da29` on LDK
   the mode at 91). `NodeEntropy::from_seed_path` maps
   every failure to `EntropyError::InvalidSeedFile`, dropping the cause
   (`src/entropy.rs:107-112`).
+- LDK Node loads a persisted on-chain wallet with `BdkWallet::load()`
+  given the descriptors from the node's entropy, and fails the build with
+  `BuildError::WalletSetupFailed` when they do not match the stored ones
+  (LDK Node `c3eb0b6`, `src/builder.rs:1876-1903`). LDK's
+  `ChannelManager::read` returns `DecodeError::InvalidValue` when the
+  stored node key differs from the signer's: "Key that was generated does
+  not match the existing key." (rust-lightning `8653ce2e1`,
+  `lightning/src/ln/channelmanager.rs:21270-21279`). The test
+  `a_node_built_from_one_mnemonic_refuses_another` builds a node from one
+  mnemonic, then from another, and sees `WalletSetupFailed`. LDK Node logs
+  the load error (`src/builder.rs:1902`), whose `Display` for a descriptor
+  mismatch writes the loaded and the expected descriptor (bdk_wallet 3.2.0,
+  `src/wallet/error.rs:103-112`). Read 2026-12-16.
 - `NodeEntropy::from_bip39_mnemonic(mnemonic, passphrase)` takes the BIP39
   seed, `passphrase` an `Option<String>` and `None` for no passphrase (`src/entropy.rs:74-80`). LDK Node re-exports `bip39` (`src/lib.rs:127`).
   `NodeEntropy` is `Copy`, and its `Debug` and `Display` write `NODE

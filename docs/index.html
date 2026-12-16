@@ -337,8 +337,8 @@ API.</p>
 <figcaption>Solid: what runs today. Dashed: the mobile surface spec 00 and spec 01 describe,
 which no code implements.</figcaption>
 </figure>
-<p><strong>The library.</strong> <code>Wallet::start</code> takes the settings and the host's
-tokio runtime, which must be multi-threaded because LDK Node runs on it. Every method that
+<p><strong>The library.</strong> <code>Wallet::start</code> takes the settings, the mnemonic
+and the host's tokio runtime, which must be multi-threaded because LDK Node runs on it. Every method that
 reaches the node is async: LDK Node's blocking calls run on the runtime's blocking pool, so an API server or a mobile
 binding can call the library from its own async code (<code class="commit">1261486</code>).
 The library installs no signal handler and owns no runtime; cancelling is dropping a future.
@@ -375,7 +375,7 @@ how it follows a payment is under <a href="#api">the API</a>.</p>
 <dl class="surprises">
 <dt id="s-lock">A stopped wallet keeps its network's directory locked.</dt>
 <dd>Until the process ends. LDK Node's store writes can outlive its stop on the blocking pool,
-so the lock file is never closed once the mnemonic is read and the records are open
+so the lock file is never closed once the records are open
 (<a href="../crates/node/src/lock.rs"><code>lock.rs</code></a>, <code>mem::forget</code> in
 <a href="../crates/node/src/lib.rs"><code>lib.rs</code></a>).</dd>
 <dt id="s-exit">tenderd exits without shutting its runtime down.</dt>

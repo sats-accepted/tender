@@ -407,7 +407,8 @@ async fn bench_http_endpoint(
         max_liquidity_fee: MaxLiquidityFee::default(),
         max_routing_fee: None,
     };
-    let wallet = Arc::new(Wallet::start(&settings, runtime).await.unwrap());
+    let mnemonic = Mnemonic::read(&settings.dir()).unwrap();
+    let wallet = Arc::new(Wallet::start(&settings, mnemonic, runtime).await.unwrap());
     let (stop_tx, stop_rx) = watch::channel(false);
     let (served, _released) = Served::new(Arc::clone(&wallet), stop_rx);
     let app = router(served).unwrap();

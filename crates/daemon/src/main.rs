@@ -19,7 +19,7 @@ use rustix::fs::Mode;
 use socket::{SocketError, SocketPath};
 use tender_core::report::causes;
 use tender_node::{
-    NetworkDir, PhraseError, ReadMnemonicError, Settings, StartError, StopError, Wallet,
+    Mnemonic, NetworkDir, PhraseError, ReadMnemonicError, Settings, StartError, StopError, Wallet,
     WriteMnemonicError,
 };
 use tokio::runtime::Handle;
@@ -182,8 +182,9 @@ async fn start(
     signals: &mut Signals,
     signalled: &mut Signalled,
     settings: &Settings,
+    mnemonic: Mnemonic,
 ) -> Result<Wallet, DaemonError> {
-    let starting = Wallet::start(settings, Handle::current());
+    let starting = Wallet::start(settings, mnemonic, Handle::current());
     let stopping = || eprintln!("tenderd: stopping once started");
     until_quit(signals, signalled, starting, stopping)
         .await
@@ -258,9 +259,12 @@ async fn serve(
 /// Runs the wallet from its start until a signal stops it (spec 01, Processes).
 async fn run(daemon: Daemon) -> Result<(), DaemonError> {
     let Daemon { settings, socket } = daemon;
+    // Spec 02, The mnemonic: read before anything touches the data dir, so a refused start
+    // leaves it as it was. Blocking, but nothing else runs on the runtime yet.
+    let mnemonic = Mnemonic::read(&settings.dir()).map_err(DaemonError::Read)?;
     let mut signals = Signals::listen()?;
     let mut at_start = Signalled::Never;
-    let wallet = Arc::new(start(&mut signals, &mut at_start, &settings).await?);
+    let wallet = Arc::new(start(&mut signals, &mut at_start, &settings, mnemonic).await?);
     let (outcome, mut signalled) = match at_start {
         Signalled::Never => {
             eprintln!("tenderd: node {} running ({settings})", wallet.node_id());
@@ -343,8 +347,7 @@ fn report(error: &DaemonError) {
         | DaemonError::ShowCreated { .. } => {
             eprintln!("tenderd: the wallet exists; `tenderd show-seed` shows its words");
         }
-        DaemonError::Read(ReadMnemonicError::Missing { .. })
-        | DaemonError::Start(StartError::Mnemonic(ReadMnemonicError::Missing { .. })) => {
+        DaemonError::Read(ReadMnemonicError::Missing { .. }) => {
             eprintln!(
                 "tenderd: create a wallet with `tenderd init`, or restore one with `tenderd restore`"
             );
@@ -374,6 +377,42 @@ mod tests {
     use std::cell::Cell;
 
     use super::*;
+
+    #[test]
+    fn a_start_with_no_mnemonic_makes_none_and_leaves_the_data_dir_to_create_one_in() {
+        let dir = std::env::temp_dir().join(format!("tenderd-no-mnemonic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let daemon = Daemon {
+            settings: Settings {
+                network: tender_core::network::Network::Regtest,
+                data_dir: dir.display().to_string().parse().unwrap(),
+                esplora_url: "http://127.0.0.1:1".parse().unwrap(),
+                lsp: tender_node::Lsp {
+                    address: "127.0.0.1:9735".parse().unwrap(),
+                    node_id: "02eec7245d6b7d2ccb30380bfbe2a3648cd7a942653f5aa340edcea1f283686619"
+                        .parse()
+                        .unwrap(),
+                },
+                rgs_url: "http://127.0.0.1:1".parse().unwrap(),
+                rgs_timeout: None,
+                max_liquidity_fee: tender_core::fee_limit::MaxLiquidityFee::default(),
+                max_routing_fee: None,
+            },
+            socket: dir.join("tenderd.sock").try_into().unwrap(),
+        };
+        let network_dir = daemon.settings.dir();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        assert!(matches!(
+            runtime.block_on(run(daemon)),
+            Err(DaemonError::Read(ReadMnemonicError::Missing { .. }))
+        ));
+        assert!(!dir.exists());
+        assert!(Mnemonic::create(&network_dir).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// As many signals as it holds, already arrived, then none.
     struct Arrived(usize);

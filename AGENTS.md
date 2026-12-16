@@ -143,9 +143,13 @@ checkout a network of its own to drive by hand with `just tender`, once
 - **Spec Evidence is dated.** Record SDK APIs, LSP fee schedules, and crate
   maturity in the owning spec's Evidence with the date checked and source.
   Pin pre-release dependencies to the commit their Evidence was read at.
-- **Verify protocol facts with the `bkb` MCP tool.** BIPs, BOLTs, bLIPs and
-  LSPS specs in full text. Look up any Lightning or Bitcoin claim there before
-  relying on it, and quote the spec text with its section in Evidence.
+- **Verify protocol facts with bkb**, the Bitcoin Knowledge Base
+  (https://github.com/tnull/bitcoin-knowledge-base): BIPs, BOLTs, bLIPs and
+  LSPS specs in full text. Its MCP server, `bkb-mcp`, is in the dev shell and
+  queries the API `BKB_API_URL` names, such as https://bitcoinknowledge.dev
+  (unset, a local server at 127.0.0.1:3000).
+  Look up any Lightning or Bitcoin claim there before relying on it, and
+  quote the spec text with its section in Evidence.
 - **Money is integers.** Millisatoshis or satoshis, the unit in the type. No
   floats anywhere in the money path.
 - **Rust error conventions.** Keep rich causes as `#[source]`, use

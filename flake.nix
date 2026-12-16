@@ -69,6 +69,26 @@
           ];
           doCheck = false;
         };
+        # bkb's MCP server, for AGENTS.md's protocol-fact rule.
+        bkbMcp = craneLib.buildPackage {
+          src = pkgs.fetchCrate {
+            pname = "bkb-mcp";
+            version = "0.3.0";
+            hash = "sha256-MVRCVIDOsx0uW1d8h0RGQpsCaKMsohIYxjWroX/uZY8=";
+          };
+          strictDeps = true;
+          cargoExtraArgs = "--locked";
+          # As for LDK Server: the hook fills the RUNPATH the linker leaves empty.
+          nativeBuildInputs = [
+            pkgs.pkg-config
+            pkgs.autoPatchelfHook
+          ];
+          buildInputs = [
+            pkgs.openssl
+            pkgs.stdenv.cc.cc.lib
+          ];
+          doCheck = false;
+        };
         # The snapshot server, for the regtest images.
         rgsServer = craneLib.buildPackage {
           pname = "rapid-gossip-sync-server";
@@ -120,6 +140,7 @@
         devShells.default = pkgs.mkShell {
           packages = [
             toolchain
+            bkbMcp
           ]
           ++ (with pkgs; [
             just

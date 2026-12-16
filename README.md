@@ -39,6 +39,43 @@ it with mainnet funds.
 - `tender-api`: the API's wire types, shared by the daemon and the CLI.
 - `tender-regtest`: a regtest network in Docker, with an LSP, a payer and an RGS server.
 
+## Embedding the library
+
+An app depends on `tender-node` from git and picks LDK Node's stores and
+TLS provider by its features: `storage-filesystem` and `aws-lc-rs` by
+default, `storage-sqlite` and `storage-vss` on request. Without
+`aws-lc-rs`, the app installs a rustls provider before the start
+([spec 01, Start](specs/01-surfaces.md#start)).
+
+Cargo reads `[patch]` only from the root of the workspace it builds, so
+the app's root `Cargo.toml` needs two patches of its own:
+
+- Every `[patch.crates-io]` entry in this repository's root
+  `Cargo.toml`: LDK Node's fork needs those forks to build.
+- A replacement for `tender-workspace-hack`. Every crate here depends on
+  it, and it turns on the features the whole workspace uses: all three
+  stores, `aws-lc-rs`, and the binaries' tokio, rustix and hyper
+  features. An empty crate in its place leaves the app's features in
+  charge:
+
+```toml
+# tender-workspace-hack/Cargo.toml, beside an empty src/lib.rs; the
+# version is the one tender-node requires
+[package]
+name = "tender-workspace-hack"
+version = "0.0.1"
+edition = "2024"
+```
+
+```toml
+# The URL your tender-node dependency names
+[patch."<tender's git URL>"]
+tender-workspace-hack = { path = "tender-workspace-hack" }
+```
+
+Cargo only warns about a `[patch]` it did not use, so check that
+`cargo tree -i tender-workspace-hack` shows your path.
+
 ## Development
 
 Everything runs in the Nix dev shell (`nix develop`), through `just`:

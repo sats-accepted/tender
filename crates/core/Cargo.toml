@@ -9,7 +9,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-tender-workspace-hack = { version = "0.0.1", path = "../workspace-hack" }
+tender-workspace-hack.workspace = true
 
 [dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] }

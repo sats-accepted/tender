@@ -67,9 +67,9 @@ let
     );
   };
 
-  # The stubs hold no member version, so a version bump leaves them, and the deps derivations
-  # built from them, as they were: crane keeps versions in the manifests it trims, and copies
-  # whichever Cargo.lock its source holds.
+  # The stubs hold no member version but the workspace-hack's (below), so a version bump leaves
+  # them, and the deps derivations built from them, as they were: crane keeps versions in the
+  # manifests it trims, and copies whichever Cargo.lock its source holds.
   pathDepKeys = lib.unique (
     lib.concatMap (
       dir: lib.concatMap (t: lib.attrNames (pathEntries t)) (tablesOf depKinds dir)
@@ -100,11 +100,16 @@ let
       && lib.elem (lib.elemAt path (n - 3)) depKinds
     );
   lock = lib.importTOML (root + "/Cargo.lock");
+  # The workspace-hack keeps its version: members require it by version, from crates.io, and the
+  # root's [patch] points that requirement at it.
+  hack = "crates/workspace-hack";
   unversionedLock = craneLib.writeTOML "Cargo.lock" (
     lock
     // {
       # A member's version, omitted from its manifest, defaults to 0.0.0.
-      package = map (p: if p ? source then p else p // { version = "0.0.0"; }) lock.package;
+      package = map (
+        p: if p ? source || p.name == pnameOf hack then p else p // { version = "0.0.0"; }
+      ) lock.package;
     }
   );
 
@@ -123,6 +128,7 @@ let
     };
     cargoLock = unversionedLock;
     cleanCargoTomlFilter = unversioned;
+    extraDummyScript = "install -m 644 ${root + "/${hack}/Cargo.toml"} $out/${hack}/Cargo.toml";
   };
   srcFor =
     extra: dirs:

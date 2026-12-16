@@ -2229,7 +2229,7 @@ dependencies = [
 
 [[package]]
 name = "tender-workspace-hack"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "bitcoin_hashes",
  "bitflags",

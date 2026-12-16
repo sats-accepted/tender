@@ -48,33 +48,35 @@ default, `storage-sqlite` and `storage-vss` on request. Without
 ([spec 01, Start](specs/01-surfaces.md#start)).
 
 Cargo reads `[patch]` only from the root of the workspace it builds, so
-the app's root `Cargo.toml` needs two patches of its own:
+the app's root `Cargo.toml` needs patches of its own:
 
-- Every `[patch.crates-io]` entry in this repository's root
-  `Cargo.toml`: LDK Node's fork needs those forks to build.
-- A replacement for `tender-workspace-hack`. Every crate here depends on
-  it, and it turns on the features the whole workspace uses: all three
-  stores, `aws-lc-rs`, and the binaries' tokio, rustix and hyper
-  features. An empty crate in its place leaves the app's features in
-  charge:
+- Every `[patch.crates-io]` entry in this repository's root `Cargo.toml`
+  but `tender-workspace-hack`'s: LDK Node's fork needs those forks to
+  build.
+- `tender-workspace-hack`, until its empty stub is on crates.io. Every
+  other crate here requires it from crates.io, and this repository's root
+  points that requirement at the crate that turns on the features the
+  whole workspace uses: all three stores, `aws-lc-rs`, and the binaries'
+  tokio, rustix and hyper features. Outside this workspace Cargo looks
+  for it on crates.io, so until the stub is published there the app
+  supplies an empty crate of its own:
 
 ```toml
 # tender-workspace-hack/Cargo.toml, beside an empty src/lib.rs; the
 # version is the one tender-node requires
 [package]
 name = "tender-workspace-hack"
-version = "0.0.1"
+version = "0.1.0"
 edition = "2024"
 ```
 
 ```toml
-# The URL your tender-node dependency names
-[patch."<tender's git URL>"]
+[patch.crates-io]
 tender-workspace-hack = { path = "tender-workspace-hack" }
 ```
 
-Cargo only warns about a `[patch]` it did not use, so check that
-`cargo tree -i tender-workspace-hack` shows your path.
+Once the stub is published, drop that patch: Cargo takes the stub from
+crates.io, and the workspace's features stay out either way.
 
 ## Development
 

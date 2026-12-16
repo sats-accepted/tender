@@ -26,7 +26,7 @@ utoipa-axum = "0.3"
 tender-api = { path = "../api", features = ["openapi"] }
 tender-core = { path = "../core" }
 tender-node = { path = "../node", default-features = false, features = ["aws-lc-rs", "storage-filesystem"] }
-tender-workspace-hack = { version = "0.0.1", path = "../workspace-hack" }
+tender-workspace-hack.workspace = true
 
 [dev-dependencies]
 # The same LDK Node as tender-node's, to build invoices in tests.

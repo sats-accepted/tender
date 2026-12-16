@@ -1,6 +1,8 @@
 # `cargo hakari` settings: https://docs.rs/cargo-hakari/latest/cargo_hakari/config
 hakari-package = "tender-workspace-hack"
 dep-format-version = "4"
+# A change of line style needs `cargo hakari remove-deps` before `manage-deps` (hakari's docs).
+workspace-hack-line-style = "workspace-dotted"
 # Identical to the workspace's resolver 3, as hakari sees it.
 resolver = "2"
 # The systems the flake builds for (flake-utils' default systems).

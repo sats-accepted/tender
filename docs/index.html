@@ -93,7 +93,7 @@ footer { margin-top: 3rem; font-size: .9rem; color: var(--muted); }
 <h1>Tender, explained</h1>
 <p class="lede">How self-custodial Lightning for merchants, with one channel and one balance, is
 put together, why it is built this way, and where it sits among Lightning wallets.</p>
-<p class="stamp">Checked against the code at <code class="commit" id="checked-against">09a43a9</code>. The
+<p class="stamp">Checked against the code at <code class="commit" id="checked-against">73de2f3</code>. The
 <a href="../specs/00-overview.md">specs</a> hold the rules and their Evidence; this page is
 the map.</p>
 </header>
@@ -1062,7 +1062,8 @@ splice; the wallet's LDK Node may add patches that change nothing said to a peer
 RGS download timeout, a caller-run RGS sync, a send's <code>RouteNotFound</code> and the LSPS2
 offers the wallet chooses from (<code class="commit">823e400</code>,
 <code class="commit">617378f</code>, <code class="commit">1ffd08f</code>), and the wallet runs
-one patch ahead of the LSP, for the bounds on what it reads from Esplora.
+one patch ahead of the LSP, for the bounds on what it reads from Esplora
+(<code class="commit">8913301</code>).
 Our three forks of LDK (all on branch <code>wallet-0.3</code>, to be offered upstream) carry the
 pieces upstream lacks: rust-lightning adds the hardened LSPS2 splice-in state machine,
 per-attempt splice IDs, caller-chosen HTLC failure reasons, persisted
@@ -1084,7 +1085,8 @@ wallet's RGS patches
 builds against it and exposes <code>existing_client_buys</code>,
 <code>contribute_only_to_own_splices</code> and the inbound splice depth
 (<a href="../flake.nix"><code>flake.nix</code></a>).
-<strong>Costs:</strong> three forks to carry and rebase, plus fork-only event variant 255 and
+<strong>Costs:</strong> five forks to carry and rebase (LDK's three, esplora-client and bdk),
+plus fork-only event variant 255 and
 odd TLV / state tags that must drain before switching back to upstream
 (<a href="../specs/00-overview.md#open-questions">spec 00, Open Questions</a>).
 <strong>Rejected:</strong> polling LDK Node's store, which never learns of a payment failed back

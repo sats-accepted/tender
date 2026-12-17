@@ -34,7 +34,7 @@ tender-workspace-hack.workspace = true
 
 [dev-dependencies]
 # The same LDK Node as tender-node's, to build invoices in tests.
-ldk-node = { git = "https://github.com/amackillop/ldk-node", rev = "c3eb0b614c6fc9e7844977f825ac6bd083b4b84d", default-features = false, features = ["aws-lc-rs", "chain-esplora", "storage-filesystem"] }
+ldk-node = { git = "https://github.com/amackillop/ldk-node", rev = "cc477bc49533dead083158c0257b53062ed1b53c", default-features = false, features = ["aws-lc-rs", "chain-esplora", "storage-filesystem"] }
 # The same rusqlite as tender-node's, to seed wallet.sqlite in API benchmarks.
 rusqlite = { version = "0.41", features = ["bundled"] }
 tokio = { version = "1", default-features = false, features = ["macros", "rt"] }

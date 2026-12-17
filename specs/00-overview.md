@@ -1197,6 +1197,12 @@ read on 2026-11-22 or later say so.
   `8902f23` plus the Esplora response bounds and raw walk (Boundaries),
   with the esplora-client and bdk_esplora patches above. The LSP's LDK
   Server stays on `8902f23`, which syncs from bitcoind and needs neither.
+- Since 2026-12-17 the wallet runs LDK Node `cc477bc`, on the same branch:
+  `c3eb0b6` plus `OnchainPayment::list_unspent` (`0df5817`),
+  `OnchainPayment::tx_status` (`24d07ec`),
+  `OnchainPayment::max_send_amount` (`2f5f198`), and `min_confirmations`
+  on `OnchainPayment::{send_to_address, send_all_to_address, max_send_amount}`
+  (`cc477bc`; spec 03, Evidence). The LSP's LDK Server stays on `8902f23`.
 - RUSTSEC-2026-0543 (2026-09-14, informational "unmaintained", no patched
   version; chronotope/chrono#1768) marks every chrono release unmaintained,
   with jiff and time as alternatives. The wallet does not depend on chrono:
@@ -1460,7 +1466,7 @@ read on 2026-11-22 or later say so.
   feerate would bring back the disagreement this spec rejects. Settled by an
   LDK Node hook that refuses an inbound channel by type, or a check once the
   channel exists and what the wallet does on a mismatch.
-- **Leaving the forks.** The wallet runs the fork's LDK Node `c3eb0b6`
+- **Leaving the forks.** The wallet runs the fork's LDK Node `cc477bc`
   and the LSP its `8902f23`, through LDK Server `3c4a656`, both on the
   fork's rust-lightning `8653ce2e1` (branch `wallet-0.3`); the wallet also
   takes esplora-client and bdk_esplora from forks (Evidence). Settled when upstream
@@ -1475,7 +1481,9 @@ read on 2026-11-22 or later say so.
   takes `ldk-node#1231`, `PaymentReceiveFailed`, the splice min-depth knobs,
   the LSPS2 splice-in service with its planner by the advertised cap, and
   `set_gossip_source_rgs_with_timeout`, `sync_rgs`, `RouteNotFound`,
-  `lsps2_offers` and `receive_via_jit_channel_with_offer`, and
+  `lsps2_offers` and `receive_via_jit_channel_with_offer`,
+  `OnchainPayment::{list_unspent, tx_status, max_send_amount}` and
+  `min_confirmations` on direct sends, and
   `EsploraSyncConfig`'s response limits and raw walk, once esplora-client
   and bdk_esplora take theirs, and upstream LDK Server pins a revision
   with all of it and reads those settings. Either end's move needs its event

@@ -390,7 +390,13 @@ Each names the resource it changed by path: `/balance`, or the send.
     - a caller-chosen `user_splice_id` on every splice call and its events,
       with the contribution's amount and fee returned;
     - an event for each on-chain sync that changed the wallet's transactions
-      or its chain tip.
+      or its chain tip;
+    - the on-chain wallet's unspent outputs, with their confirmation status
+      and lock state;
+    - an on-chain wallet transaction's status by txid, confirmed conflicts
+      and reorgs included;
+    - the most a direct on-chain send can pay at a rate, and confirmed-only
+      coin selection on direct sends.
   - rust-lightning:
     - RBF eligibility decided per splice;
     - contributions only in splices their owner initiates.
@@ -611,6 +617,31 @@ whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
   `src/liquidity/service/lsps2.rs:197-215`). LDK Server keeps an
   `anchor_per_channel_reserve_sats` for each anchor channel
   (`ldk-server/src/util/config.rs:83`).
+- Read on 2026-12-17 at LDK Node `2f5f198` (branch `wallet-0.3`): upstream
+  exposes no UTXO listing, no per-txid status with confirmed conflicts for
+  non-funding sends (`fail_funding_payment_lost_to_conflict` handles only
+  funding records, `ldk-node#1078`; `bump_fee_rbf` keeps the original
+  `PaymentId`), and no maximum direct-send query. The fork adds three methods
+  on `OnchainPayment` (and UniFFI):
+  - `list_unspent` (`src/payment/onchain.rs:109`, `UnspentOutput` at `:27`,
+    `Wallet::list_unspent` at `src/wallet/mod.rs:2511`), returning each
+    unspent output's `OutPoint`, value in satoshis, `ConfirmationStatus` and
+    `is_locked`;
+  - `tx_status` (`src/payment/onchain.rs:120`, `OnchainTxStatus` at `:42`,
+    `Wallet::tx_status` at `src/wallet/mod.rs:2535`), returning
+    `Unconfirmed`, `Confirmed { height, block_hash, confirmations }` or
+    `Conflicted { by, height }` (including conflicts on unconfirmed
+    ancestors) from the BDK transaction graph;
+  - `max_send_amount` (`src/payment/onchain.rs:189`, `Wallet::max_send_amount`
+    at `src/wallet/mod.rs:2454`), returning the satoshis `send_all_to_address`
+    would send to an address for the given `retain_reserves` and `fee_rate`
+    without modifying wallet state.
+- At LDK Node `cc477bc` (2026-12-17), `OnchainPayment::send_to_address`,
+  `send_all_to_address` and `max_send_amount` take a trailing
+  `min_confirmations: Option<u32>` (`src/payment/onchain.rs:138, 174, 210`;
+  `src/wallet/mod.rs:2461, 2668`), forwarded to `bdk_wallet`'s
+  `TxBuilder::exclude_below_confirmations` (`Some(1)` excludes unconfirmed
+  outputs; `None`/`Some(0)` preserves upstream behavior).
 
 ## Open Questions
 

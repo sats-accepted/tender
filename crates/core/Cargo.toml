@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+description = "Pure core of Tender, self-custodial Bitcoin Lightning payments for merchants on LDK: amounts, fee limits and payment rules, with no I/O"
+keywords.workspace = true
+repository.workspace = true
+categories = ["cryptography::cryptocurrencies", "finance"]
 
 [lints]
 workspace = true

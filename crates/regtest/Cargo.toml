@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+description = "Regtest Bitcoin and Lightning network in Docker, with an LSP, a payer and an RGS server, for testing Tender on LDK"
+keywords.workspace = true
+repository.workspace = true
+categories = ["cryptography::cryptocurrencies", "development-tools::testing"]
 
 [lints]
 workspace = true

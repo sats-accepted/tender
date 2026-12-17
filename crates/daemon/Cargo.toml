@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+description = "tenderd: runs Tender, a self-custodial Bitcoin Lightning wallet for merchants on LDK, and serves its HTTP API on a Unix socket"
+keywords.workspace = true
+repository.workspace = true
+categories = ["cryptography::cryptocurrencies", "finance", "web-programming::http-server"]
 
 [[bin]]
 name = "tenderd"

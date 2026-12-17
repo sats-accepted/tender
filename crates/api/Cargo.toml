@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+description = "Wire types of the HTTP API of tenderd, the daemon of Tender, self-custodial Bitcoin Lightning payments for merchants on LDK"
+keywords.workspace = true
+repository.workspace = true
+categories = ["cryptography::cryptocurrencies", "web-programming"]
 
 [lints]
 workspace = true

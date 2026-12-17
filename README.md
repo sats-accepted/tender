@@ -47,6 +47,14 @@ default, `storage-sqlite` and `storage-vss` on request. Without
 `aws-lc-rs`, the app installs a rustls provider before the start
 ([spec 01, Start](specs/01-surfaces.md#start)).
 
+An app with its own TLS provider that keeps LDK Node's state in VSS, and
+so starts with `Wallet::start_with_store`:
+
+```toml
+[dependencies]
+tender-node = { git = "https://github.com/sats-accepted/tender", rev = "<commit>", default-features = false, features = ["storage-vss"] }
+```
+
 Cargo reads `[patch]` only from the root of the workspace it builds, so
 the app's root `Cargo.toml` needs patches of its own:
 

@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+description = "Tender's library: a self-custodial Bitcoin Lightning wallet for merchants, on LDK Node as the client of an LSP"
+keywords.workspace = true
+repository.workspace = true
+categories = ["cryptography::cryptocurrencies", "finance"]
 
 [lints]
 workspace = true

@@ -7,6 +7,8 @@ version = "0.0.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
+keywords = ["bitcoin", "lightning", "payments", "ldk", "point-of-sale"]
+repository = "https://github.com/sats-accepted/tender"
 
 [workspace.dependencies]
 tender-workspace-hack = { version = "0.1.0" }

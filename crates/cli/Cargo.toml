@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+description = "tender: command-line client of tenderd, for Tender's self-custodial Bitcoin Lightning payments for merchants on LDK"
+keywords.workspace = true
+repository.workspace = true
+categories = ["cryptography::cryptocurrencies", "finance", "command-line-utilities"]
 
 [[bin]]
 name = "tender"

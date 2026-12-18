@@ -271,8 +271,9 @@ impl Project {
     /// A command fails, or a step does not happen within a minute.
     pub fn connect_payer(&self, lsp_id: &str) -> Result<(), Error> {
         let wait = Duration::from_secs(60);
-        self.fund("lsp", 10_000_000)?;
-        self.fund("payer", 3_000_000)?;
+        self.send_onchain("lsp", 10_000_000)?;
+        self.send_onchain("payer", 3_000_000)?;
+        self.mine(6)?;
         until("both nodes to see their funds", wait, || {
             let funded = |node| {
                 self.node(node, &["get-balances"]).map(|balances| {
@@ -464,14 +465,12 @@ impl Project {
     pub fn bootstrap(&self) -> Result<(), Error> {
         self.bitcoin_cli(&["createwallet", "harness"])?;
         self.mine(101)?;
+        let tip = self.bitcoin_cli(&["getblockcount"])?;
         let esplora = self.port("esplora", 3002)?;
         until(
             "the Esplora server to serve bitcoind's tip",
             Duration::from_secs(60),
-            || {
-                let tip = self.bitcoin_cli(&["getblockcount"])?;
-                Ok(esplora_height(esplora).is_some_and(|height| height.to_string() == tip))
-            },
+            || Ok(esplora_height(esplora).is_some_and(|height| height.to_string() == tip)),
         )
     }
 
@@ -485,12 +484,7 @@ impl Project {
         self.bitcoin_cli(&["-rpcwallet=harness", "sendtoaddress", address, &btc])
     }
 
-    /// Sends `node` `sats` on chain and confirms them.
-    ///
-    /// # Errors
-    ///
-    /// A command fails, or the node gives no address.
-    pub fn fund(&self, node: &str, sats: u64) -> Result<(), Error> {
+    fn send_onchain(&self, node: &str, sats: u64) -> Result<(), Error> {
         let receive = self.node(node, &["onchain-receive"])?;
         let address = receive
             .get("address")
@@ -499,7 +493,16 @@ impl Project {
                 command: format!("{node} onchain-receive"),
                 field: "address",
             })?;
-        self.send_to_address(address, sats)?;
+        self.send_to_address(address, sats).map(drop)
+    }
+
+    /// Sends `node` `sats` on chain and confirms them.
+    ///
+    /// # Errors
+    ///
+    /// A command fails, or the node gives no address.
+    pub fn fund(&self, node: &str, sats: u64) -> Result<(), Error> {
+        self.send_onchain(node, sats)?;
         self.mine(6)
     }
 

@@ -345,7 +345,7 @@ impl Wallet {
         let channels = match self.channels().await.map_err(shutdown)? {
             Channels::None => Vec::new(),
             Channels::Unusable { waited } => return Err(ReceiveError::Unusable { amount, waited }),
-            Channels::Usable(channels) => channels,
+            Channels::Usable { channels, .. } => channels,
         };
         let inbound: Vec<_> = channels
             .iter()

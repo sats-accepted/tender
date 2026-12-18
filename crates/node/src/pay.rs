@@ -414,6 +414,31 @@ fn recorded_failure(store: &Store, payment_hash: PaymentHash) -> Result<Option<R
         })
 }
 
+enum SendFailure {
+    Node(NodeError),
+    Store(StoreError),
+}
+
+async fn recheck_after_wait<F, Fut>(
+    payment_hash: PaymentHash,
+    waited: bool,
+    initial: Attempt,
+    is_expired: impl FnOnce() -> bool,
+    record: F,
+) -> Result<Attempt, PayError>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<Record, PayError>>,
+{
+    if !waited {
+        return Ok(initial);
+    }
+    if is_expired() {
+        return Err(PayError::Expired { payment_hash });
+    }
+    attempt(payment_hash, record().await?)
+}
+
 impl Wallet {
     /// What the store holds under the payment ID LDK Node gives a send to the invoice for
     /// `payment_hash`.
@@ -503,7 +528,7 @@ impl Wallet {
     /// could be synced), the store cannot be read, or the runtime shuts down.
     pub async fn send(
         &self,
-        invoice: &Bolt11Invoice,
+        invoice: Bolt11Invoice,
         amount: Option<Msat>,
         max_fee: Option<MaxRoutingFee>,
     ) -> Result<Attempt, PayError> {
@@ -511,7 +536,7 @@ impl Wallet {
         on_network(payment_hash, self.network, invoice.currency())?;
         // Before the amount and expiry checks, so a send repeated after its invoice expired
         // still finds the one it repeats.
-        attempt(payment_hash, self.record(payment_hash).await?)?;
+        let initial_attempt = attempt(payment_hash, self.record(payment_hash).await?)?;
         let amount =
             send::amount(invoice.amount_milli_satoshis().map(Msat), amount).map_err(|error| {
                 match error {
@@ -532,10 +557,17 @@ impl Wallet {
             payment_hash,
             source,
         };
+        let initial_channels = self.lsp_channels();
+        if initial_channels.is_empty() {
+            return Err(PayError::NoChannel { payment_hash });
+        }
         // Runs while the channel is awaited, and alone if the send stops there.
-        let cold = !snapshot_applied(&self.node) && !self.node.list_channels().is_empty();
-        let syncing = cold.then(|| self.sync_first_snapshot());
-        match self.channels().await.map_err(shutdown)? {
+        let syncing = (!snapshot_applied(&self.node)).then(|| self.sync_first_snapshot());
+        let waited_channel = match self
+            .wait_channels(initial_channels)
+            .await
+            .map_err(shutdown)?
+        {
             Channels::None => return Err(PayError::NoChannel { payment_hash }),
             Channels::Unusable { waited } => {
                 return Err(PayError::Unusable {
@@ -543,45 +575,60 @@ impl Wallet {
                     waited,
                 });
             }
-            Channels::Usable(_) => {}
-        }
-        let sync_failure = match syncing {
-            Some(task) => joined(task).await.map_err(shutdown)?,
-            None => None,
+            Channels::Usable { waited, .. } => waited,
         };
-        // Again, after the waits: the invoice can expire, and another send can begin.
-        if invoice.is_expired() {
-            return Err(PayError::Expired { payment_hash });
-        }
-        let attempt = attempt(payment_hash, self.record(payment_hash).await?)?;
-        if attempt == Attempt::Again {
-            // Gone before LDK can fail this attempt, so no reason outlives the attempt it was for.
-            let store = self.store.clone();
-            self.blocking(move |_| store.forget_send_failure(payment_hash))
-                .await
-                .map_err(shutdown)?
-                .map_err(PayError::Store)?;
-        }
+        let (sync_failure, waited_sync) = match syncing {
+            None => (None, false),
+            Some(task) => (joined(task).await.map_err(shutdown)?, true),
+        };
+        // Again, after any wait: the invoice can expire, and another send can begin.
+        let attempt = recheck_after_wait(
+            payment_hash,
+            waited_channel || waited_sync,
+            initial_attempt,
+            || invoice.is_expired(),
+            || self.record(payment_hash),
+        )
+        .await?;
         let route = RouteParametersConfig {
             max_total_routing_fee_msat: Some(max_fee.0.0),
             ..RouteParametersConfig::default()
         };
-        let sending = invoice.clone();
-        self.blocking(move |node| match amount {
-            Amount::Invoice(_) => node.bolt11_payment().send(&sending, Some(route)),
-            Amount::Given(amount) => {
-                node.bolt11_payment()
-                    .send_using_amount(&sending, amount.0, Some(route))
+        let store = (attempt == Attempt::Again).then(|| self.store.clone());
+        let outcome = self
+            .blocking(move |node| {
+                if let Some(store) = store {
+                    // Gone before LDK can fail this attempt, so no reason outlives the attempt it was for.
+                    store
+                        .forget_send_failure(payment_hash)
+                        .map_err(SendFailure::Store)?;
+                }
+                match amount {
+                    Amount::Given(amount) => {
+                        node.bolt11_payment()
+                            .send_using_amount(&invoice, amount.0, Some(route))
+                    }
+                    Amount::Invoice(_) => node.bolt11_payment().send(&invoice, Some(route)),
+                }
+                .map_err(SendFailure::Node)
+            })
+            .await
+            .map_err(shutdown)?;
+        match outcome {
+            Err(SendFailure::Node(source)) => {
+                // Another sync may have applied one since.
+                let sync_failure = sync_failure.filter(|_| !snapshot_applied(&self.node));
+                Err(refused(
+                    payment_hash,
+                    max_fee,
+                    &self.rgs_url,
+                    sync_failure,
+                    source,
+                ))
             }
-        })
-        .await
-        .map_err(shutdown)?
-        .map_err(|source| {
-            // Another sync may have applied one since.
-            let sync_failure = sync_failure.filter(|_| !snapshot_applied(&self.node));
-            refused(payment_hash, max_fee, &self.rgs_url, sync_failure, source)
-        })?;
-        Ok(attempt)
+            Err(SendFailure::Store(source)) => Err(PayError::Store(source)),
+            Ok(_) => Ok(attempt),
+        }
     }
 }
 
@@ -945,5 +992,76 @@ mod tests {
             ParseInvoiceError::Shutdown(crate::cancelled()).kind(),
             ErrorKind::Transient
         );
+    }
+
+    #[test]
+    fn send_rechecks_expiry_and_record_only_after_a_wait() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut expiry_checks = 0_usize;
+            let mut record_checks = 0_usize;
+            let warm = recheck_after_wait(
+                HASH,
+                false,
+                Attempt::Again,
+                || {
+                    expiry_checks += 1;
+                    true
+                },
+                || {
+                    record_checks += 1;
+                    async { Ok(Record::Nothing) }
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(warm, Attempt::Again);
+            assert_eq!(expiry_checks, 0);
+            assert_eq!(record_checks, 0);
+
+            let expired = recheck_after_wait(
+                HASH,
+                true,
+                Attempt::First,
+                || true,
+                || async { unreachable!("expired before record check") },
+            )
+            .await;
+            assert!(matches!(
+                expired,
+                Err(PayError::Expired { payment_hash: HASH })
+            ));
+
+            let pending = record(HASH, Some(&outbound(PaymentStatus::Pending, Some(1))));
+            let raced = recheck_after_wait(
+                HASH,
+                true,
+                Attempt::First,
+                || false,
+                || async { Ok(pending) },
+            )
+            .await;
+            assert!(matches!(
+                raced,
+                Err(PayError::Duplicate {
+                    payment_hash: HASH,
+                    state: SendState::Pending,
+                })
+            ));
+
+            let failed = record(HASH, Some(&outbound(PaymentStatus::Failed, Some(1))));
+            let retried = recheck_after_wait(
+                HASH,
+                true,
+                Attempt::First,
+                || false,
+                || async { Ok(failed) },
+            )
+            .await
+            .unwrap();
+            assert_eq!(retried, Attempt::Again);
+        });
     }
 }

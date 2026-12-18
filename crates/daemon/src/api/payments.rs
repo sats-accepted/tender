@@ -68,7 +68,8 @@ pub(super) async fn create(
         .map(|fee| MaxRoutingFee(fee.0));
     let amount = request.amount_msat.as_ref().map(|amount| amount.0);
     let payment_hash = invoice.payment_hash();
-    let status = match served.wallet.send(&invoice, amount, max_fee).await? {
+    let payment_amount = invoice.amount_milli_satoshis().map(Msat).or(amount);
+    let status = match served.wallet.send(invoice, amount, max_fee).await? {
         Attempt::Again => StatusCode::OK,
         Attempt::First => StatusCode::CREATED,
     };
@@ -76,7 +77,7 @@ pub(super) async fn create(
     // read would answer an error for a send the node already has.
     let payment = Payment {
         payment_hash,
-        amount: invoice.amount_milli_satoshis().map(Msat).or(amount),
+        amount: payment_amount,
         state: SendState::Pending,
     };
     Ok((

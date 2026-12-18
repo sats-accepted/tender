@@ -221,8 +221,13 @@ const POLL: Duration = Duration::from_millis(100);
 /// The wallet's channels with the LSP, once one is usable.
 pub(crate) enum Channels {
     None,
-    Unusable { waited: Duration },
-    Usable(Vec<ChannelDetails>),
+    Unusable {
+        waited: Duration,
+    },
+    Usable {
+        channels: Vec<ChannelDetails>,
+        waited: bool,
+    },
 }
 
 #[cfg(feature = "storage-sqlite")]
@@ -477,28 +482,45 @@ impl Wallet {
         joined(self.runtime.spawn_blocking(move || call(&node))).await
     }
 
-    /// The wallet's channels with the LSP, once one is usable or after `RECONNECT`.
-    pub(crate) async fn channels(&self) -> Result<Channels, JoinError> {
-        let deadline = Instant::now() + RECONNECT;
+    pub(crate) fn lsp_channels(&self) -> Vec<ChannelDetails> {
+        self.node
+            .list_channels()
+            .into_iter()
+            .filter(|channel| channel.counterparty.node_id == self.lsp)
+            .collect()
+    }
+
+    /// Waits on LSP `channels` until one is usable or `RECONNECT` elapses; `waited` is true iff
+    /// it slept.
+    pub(crate) async fn wait_channels(
+        &self,
+        mut channels: Vec<ChannelDetails>,
+    ) -> Result<Channels, JoinError> {
+        let mut deadline = None;
         loop {
-            let channels: Vec<ChannelDetails> = self
-                .node
-                .list_channels()
-                .into_iter()
-                .filter(|channel| channel.counterparty.node_id == self.lsp)
-                .collect();
             if channels.is_empty() {
                 return Ok(Channels::None);
             }
             if channels.iter().any(|channel| channel.is_usable) {
-                return Ok(Channels::Usable(channels));
+                return Ok(Channels::Usable {
+                    channels,
+                    waited: deadline.is_some(),
+                });
             }
-            if Instant::now() >= deadline {
+            let now = Instant::now();
+            let limit = *deadline.get_or_insert(now + RECONNECT);
+            if now >= limit {
                 return Ok(Channels::Unusable { waited: RECONNECT });
             }
             // LDK Node raises no event when a channel becomes usable again after a restart.
             joined(self.runtime.spawn(tokio::time::sleep(POLL))).await?;
+            channels = self.lsp_channels();
         }
+    }
+
+    /// The wallet's channels with the LSP, once one is usable or after `RECONNECT`.
+    pub(crate) async fn channels(&self) -> Result<Channels, JoinError> {
+        self.wait_channels(self.lsp_channels()).await
     }
 
     pub fn node_id(&self) -> PublicKey {

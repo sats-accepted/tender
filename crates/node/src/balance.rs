@@ -1,7 +1,6 @@
 //! Spec 00, One balance: the open channels' funds, read into the core's balance. Spec 01, The
 //! API: when the chain view behind it last synced.
 
-use std::collections::HashSet;
 use std::time::Duration;
 
 use ldk_node::lightning::ln::types::ChannelId;
@@ -86,20 +85,30 @@ fn incoming(balance: &LightningBalance) -> Msat {
 
 /// The balance of the open channels in `listed`, and whether `balances` holds funds outside them.
 fn report(listed: &[Listed], balances: &BalanceDetails) -> BalanceReport {
-    let (open, closing): (Vec<&Listed>, Vec<&Listed>) =
-        listed.iter().partition(|channel| !channel.closing);
-    let open_ids: HashSet<ChannelId> = open.iter().map(|channel| channel.id).collect();
-    let (on_open, elsewhere): (Vec<_>, Vec<_>) = balances
+    let is_open = |id: ChannelId| {
+        listed
+            .iter()
+            .any(|channel| !channel.closing && channel.id == id)
+    };
+    let has_closing = listed.iter().any(|channel| channel.closing);
+    let has_elsewhere = balances
         .lightning_balances
         .iter()
-        .partition(|balance| open_ids.contains(&channel_id(balance)));
+        .any(|balance| !is_open(channel_id(balance)));
     BalanceReport {
         balance: Balance::new(
-            open.iter().map(|channel| channel.outbound),
-            on_open.into_iter().map(incoming),
+            listed
+                .iter()
+                .filter(|channel| !channel.closing)
+                .map(|channel| channel.outbound),
+            balances
+                .lightning_balances
+                .iter()
+                .filter(|balance| is_open(channel_id(balance)))
+                .map(incoming),
         ),
-        uncounted: !closing.is_empty()
-            || !elsewhere.is_empty()
+        uncounted: has_closing
+            || has_elsewhere
             || !balances.pending_balances_from_channel_closures.is_empty()
             || balances.total_onchain_balance_sats > 0,
         synced_at: None,

@@ -7,15 +7,16 @@ pub fn bytes32(hex: &str) -> Option<[u8; 32]> {
         b'a'..=b'f' => Some(byte - b'a' + 10),
         _ => None,
     };
-    let bytes: Vec<u8> = hex
-        .as_bytes()
-        .chunks(2)
-        .map(|pair| match pair {
-            [high, low] => Some(digit(*high)? << 4 | digit(*low)?),
-            _ => None,
-        })
-        .collect::<Option<_>>()?;
-    bytes.try_into().ok()
+    let bytes: &[u8; 64] = hex.as_bytes().try_into().ok()?;
+    let (pairs, _) = bytes.as_chunks::<2>();
+    let mut out = [0_u8; 32];
+    out.iter_mut()
+        .zip(pairs)
+        .try_for_each(|(slot, &[high, low])| {
+            *slot = digit(high)? << 4 | digit(low)?;
+            Some(())
+        })?;
+    Some(out)
 }
 
 #[cfg(test)]

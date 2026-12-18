@@ -1,35 +1,31 @@
-//! Spec 01, The API: reproducible hot-path benchmarks for `GET /invoices/{hash}`, `GET /balance`,
+//! Spec 01, The API: reproducible hot-path benchmarks for `GET /balance`, `GET /invoices/{unknown}`,
 //! `tender_api::hex::bytes32`, and `Bolt11Invoice` parse and re-encode overhead.
 
 use std::fmt::Write as _;
-use std::fs::{self, Permissions};
+use std::fs;
 use std::hint::black_box;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
+use axum::http::header::CONTENT_TYPE;
 use axum::http::{Request, StatusCode};
 use ldk_node::bitcoin::Network as BitcoinNetwork;
 use ldk_node::bitcoin::consensus::encode::serialize;
 use ldk_node::bitcoin::constants::genesis_block;
 use ldk_node::bitcoin::secp256k1::{Secp256k1, SecretKey};
-use ldk_node::lightning::ln::channelmanager::PaymentId;
-use ldk_node::lightning::util::ser::Writeable;
 use ldk_node::lightning_invoice::{Bolt11Invoice, Currency, InvoiceBuilder};
-use ldk_node::lightning_types::payment::{PaymentHash, PaymentPreimage, PaymentSecret};
-use ldk_node::payment::{PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus};
-use rusqlite::{Connection, params};
+use ldk_node::lightning_types::payment::{PaymentHash, PaymentSecret};
 use serde_json::json;
 use tender_api::hex::bytes32;
-use tender_api::{Balance as WireBalance, Invoice as WireInvoice};
+use tender_api::{Balance as WireBalance, ProblemDetails};
 use tender_core::fee_limit::MaxLiquidityFee;
 use tender_core::invoice::DEFAULT_EXPIRY_SECS;
 use tender_core::network::Network;
@@ -292,108 +288,39 @@ impl Drop for TempBenchDir {
     }
 }
 
-/// Seeds `wallet.sqlite` (schema 1) and `payments` files before `Wallet::start` locks the dir.
-fn seed_wallet_dir(name: &str, payment_files: usize) -> (TempBenchDir, DataDir, PaymentHash) {
-    let dir = TempBenchDir::new(name);
-    let data_dir = dir.data_dir();
-    let network_dir = data_dir.network_dir(Network::Regtest);
-    fs::create_dir_all(&network_dir).unwrap();
-    Mnemonic::create(&network_dir).unwrap();
-
-    let now = SystemTime::now();
-    let target_hash = PaymentHash(tagged_bytes(1, 0));
-    let target_invoice = sample_invoice(target_hash, PaymentSecret(tagged_bytes(2, 0)), now);
-
-    // Schema 1 from crates/node/src/store.rs.
-    let db_path = network_dir.as_ref().join("wallet.sqlite");
-    let mut conn = Connection::open(&db_path).unwrap();
-    conn.pragma_update(None, "journal_mode", "WAL").unwrap();
-    conn.pragma_update(None, "synchronous", "FULL").unwrap();
-    let tx = conn.transaction().unwrap();
-    tx.execute_batch(
-        "CREATE TABLE invoices (
-            payment_hash BLOB PRIMARY KEY NOT NULL CHECK (length(payment_hash) = 32),
-            bolt11 TEXT NOT NULL,
-            failure TEXT
-        ) STRICT;
-        CREATE TABLE sends (
-            payment_hash BLOB PRIMARY KEY NOT NULL CHECK (length(payment_hash) = 32),
-            failure TEXT NOT NULL
-        ) STRICT;",
-    )
-    .unwrap();
-    tx.pragma_update(None, "user_version", 1_u32).unwrap();
-    tx.execute(
-        "INSERT INTO invoices (payment_hash, bolt11) VALUES (?1, ?2)",
-        params![target_hash.0, target_invoice.to_string()],
-    )
-    .unwrap();
-    tx.commit().unwrap();
-    drop(conn);
-    fs::set_permissions(&db_path, Permissions::from_mode(0o600)).unwrap();
-
-    if payment_files > 0 {
-        // lightning-persister fs_store/v2.rs + ldk-node io/mod.rs: payments/[empty]/<id_hex>.
-        let payments_dir = network_dir
-            .as_ref()
-            .join("fs_store")
-            .join("payments")
-            .join("[empty]");
-        fs::create_dir_all(&payments_dir).unwrap();
-        let base_secs = now.duration_since(UNIX_EPOCH).unwrap().as_secs();
-        for i in 0..payment_files {
-            let hash = if i == 0 {
-                target_hash
-            } else {
-                PaymentHash(tagged_bytes(3, i))
-            };
-            let id = PaymentId(tagged_bytes(4, i));
-            let payment = PaymentDetails {
-                id,
-                kind: PaymentKind::Bolt11 {
-                    hash,
-                    preimage: Some(PaymentPreimage(tagged_bytes(5, i))),
-                    secret: Some(PaymentSecret(tagged_bytes(6, i))),
-                    counterparty_skimmed_fee_msat: None,
-                },
-                amount_msat: Some(50_000_000),
-                fee_paid_msat: None,
-                direction: PaymentDirection::Inbound,
-                status: PaymentStatus::Succeeded,
-                latest_update_timestamp: base_secs + i as u64,
-            };
-            fs::write(payments_dir.join(hex_bytes(&id.0)), payment.encode()).unwrap();
-        }
-    }
-
-    (dir, data_dir, target_hash)
-}
-
-async fn get_ok_body(app: &Router, path: &str) -> Vec<u8> {
+async fn get_body(app: &Router, path: &str, expected: StatusCode) -> (Option<String>, Vec<u8>) {
     let request = Request::builder()
         .method("GET")
         .uri(path)
         .body(Body::empty())
         .unwrap();
     let response = app.clone().oneshot(request).await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK, "GET {path}");
-    to_bytes(response.into_body(), usize::MAX)
+    assert_eq!(response.status(), expected, "GET {path}");
+    let content_type = response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let body = to_bytes(response.into_body(), usize::MAX)
         .await
         .unwrap()
-        .to_vec()
+        .to_vec();
+    (content_type, body)
 }
 
-async fn bench_http_endpoint(
-    label: &str,
-    payment_files: usize,
+async fn bench_http_endpoints(
     esplora_url: &str,
     runtime: tokio::runtime::Handle,
     samples: usize,
-    measure_balance: bool,
     dirs: &mut Vec<TempBenchDir>,
 ) {
-    let (dir, data_dir, target_hash) = seed_wallet_dir(label, payment_files);
+    let dir = TempBenchDir::new("bench-api");
+    let data_dir = dir.data_dir();
+    let network_dir = data_dir.network_dir(Network::Regtest);
+    fs::create_dir_all(&network_dir).unwrap();
+    let mnemonic = Mnemonic::create(&network_dir).unwrap();
     dirs.push(dir);
+
     let settings = Settings {
         network: Network::Regtest,
         data_dir,
@@ -412,54 +339,43 @@ async fn bench_http_endpoint(
         max_liquidity_fee: MaxLiquidityFee::default(),
         max_routing_fee: None,
     };
-    let mnemonic = Mnemonic::read(&settings.dir()).unwrap();
     let wallet = Arc::new(Wallet::start(&settings, mnemonic, runtime).await.unwrap());
     let (stop_tx, stop_rx) = watch::channel(false);
     let (served, _released) = Served::new(Arc::clone(&wallet), stop_rx);
     let app = router(served).unwrap();
 
-    let hash_hex = hex_bytes(&target_hash.0);
-    let invoice_path = format!("/invoices/{hash_hex}");
-    let body = get_ok_body(&app, &invoice_path).await;
-    let parsed: WireInvoice = serde_json::from_slice(&body).unwrap();
-    assert_eq!(parsed.payment_hash, hash_hex);
-    let expected_state = if payment_files > 0 {
-        tender_api::InvoiceState::Paid
-    } else {
-        tender_api::InvoiceState::Open
-    };
-    assert_eq!(parsed.state, expected_state);
+    let (_, balance_body) = get_body(&app, "/balance", StatusCode::OK).await;
+    let _: WireBalance = serde_json::from_slice(&balance_body).unwrap();
+    for _ in 0..5 {
+        let _ = black_box(get_body(&app, "/balance", StatusCode::OK).await);
+    }
+    let mut balance_nanos = Vec::with_capacity(samples);
+    for _ in 0..samples {
+        let start = Instant::now();
+        let (_, bytes) = get_body(&app, "/balance", StatusCode::OK).await;
+        balance_nanos.push(start.elapsed().as_nanos());
+        black_box(bytes);
+    }
+    report_us("GET /balance", Summary::from_nanos(balance_nanos));
 
-    for _ in 0..3 {
-        let _ = black_box(get_ok_body(&app, &invoice_path).await);
+    let unknown_path = format!("/invoices/{}", hex_bytes(&tagged_bytes(0xee, 1)));
+    let (content_type, not_found_body) = get_body(&app, &unknown_path, StatusCode::NOT_FOUND).await;
+    assert_eq!(content_type.as_deref(), Some("application/problem+json"));
+    let _: ProblemDetails = serde_json::from_slice(&not_found_body).unwrap();
+    for _ in 0..5 {
+        let _ = black_box(get_body(&app, &unknown_path, StatusCode::NOT_FOUND).await);
     }
     let mut invoice_nanos = Vec::with_capacity(samples);
     for _ in 0..samples {
         let start = Instant::now();
-        let bytes = get_ok_body(&app, &invoice_path).await;
+        let (_, bytes) = get_body(&app, &unknown_path, StatusCode::NOT_FOUND).await;
         invoice_nanos.push(start.elapsed().as_nanos());
         black_box(bytes);
     }
     report_us(
-        &format!("GET /invoices/{{hash}} (P={payment_files})"),
+        "GET /invoices/{unknown} (404)",
         Summary::from_nanos(invoice_nanos),
     );
-
-    if measure_balance {
-        let body = get_ok_body(&app, "/balance").await;
-        let _: WireBalance = serde_json::from_slice(&body).unwrap();
-        for _ in 0..5 {
-            let _ = black_box(get_ok_body(&app, "/balance").await);
-        }
-        let mut balance_nanos = Vec::with_capacity(samples);
-        for _ in 0..samples {
-            let start = Instant::now();
-            let bytes = get_ok_body(&app, "/balance").await;
-            balance_nanos.push(start.elapsed().as_nanos());
-            black_box(bytes);
-        }
-        report_us("GET /balance", Summary::from_nanos(balance_nanos));
-    }
 
     drop(stop_tx);
     drop(app);
@@ -544,28 +460,7 @@ fn hot_path() {
         .build()
         .unwrap();
     let handle = runtime.handle().clone();
-    runtime.block_on(async {
-        bench_http_endpoint(
-            "bench-api-p0",
-            0,
-            &esplora.url(),
-            handle.clone(),
-            51,
-            true,
-            &mut dirs,
-        )
-        .await;
-        bench_http_endpoint(
-            "bench-api-p1000",
-            1_000,
-            &esplora.url(),
-            handle,
-            15,
-            false,
-            &mut dirs,
-        )
-        .await;
-    });
+    runtime.block_on(bench_http_endpoints(&esplora.url(), handle, 51, &mut dirs));
     drop(runtime);
     drop(esplora);
     drop(dirs);

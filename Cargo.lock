@@ -2192,7 +2192,6 @@ dependencies = [
  "clap",
  "futures-util",
  "ldk-node",
- "rusqlite",
  "rustix 1.1.6",
  "serde",
  "serde_json",

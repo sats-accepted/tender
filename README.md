@@ -42,8 +42,8 @@ it with mainnet funds.
 ## Embedding the library
 
 An app depends on `tender-node` from git and picks LDK Node's stores and
-TLS provider by its features: `storage-filesystem` and `aws-lc-rs` by
-default, `storage-sqlite` and `storage-vss` on request. Without
+TLS provider by its features: `storage-sqlite` and `aws-lc-rs` by
+default, `storage-filesystem` and `storage-vss` on request. Without
 `aws-lc-rs`, the app installs a rustls provider before the start
 ([spec 01, Start](specs/01-surfaces.md#start)).
 

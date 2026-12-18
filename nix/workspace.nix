@@ -329,8 +329,8 @@ in
         }
       );
 
-      # The library built without its storage-filesystem and aws-lc-rs features; its library alone,
-      # since the tests start wallets on the filesystem store. The workspace-hack still turns
+      # The library built without its storage-sqlite and aws-lc-rs features; its library alone,
+      # since the tests start wallets on the SQLite store. The workspace-hack still turns
       # LDK Node's on, so this checks the library's own gating, not LDK Node's.
       tender-node-stores = craneLib.cargoClippy (
         dev.args
@@ -345,7 +345,7 @@ in
             (root + "/crates/node/clippy.toml")
           ] (closure [ "crates/node" ]);
           cargoArtifacts = chain dev.args dev.deps clippy (pathDeps "crates/node");
-          cargoExtraArgs = "--locked -p tender-node --no-default-features --features storage-sqlite,storage-vss";
+          cargoExtraArgs = "--locked -p tender-node --no-default-features --features storage-filesystem,storage-vss";
           cargoClippyExtraArgs = "--lib -- --deny warnings";
         }
       );

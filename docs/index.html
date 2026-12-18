@@ -402,10 +402,13 @@ refusal of <a href="#s-other-network">another network's invoice</a> cannot tell 
 either (<a href="../specs/00-overview.md#boundaries">spec 00, Boundaries</a>,
 <code class="commit">5730ca3</code>).</dd>
 <dt id="s-nfs">A data dir on a network filesystem is refused, or worse.</dt>
-<dd>The wallet's store runs SQLite in write-ahead-log mode, which does not work over a network
-filesystem: it may fail to open, refusing the start, or lose the wallet's records, though not
-the node's funds (<a href="../specs/01-surfaces.md#failure-modes">spec 01, Failure Modes</a>,
-<code class="commit">06dd937</code>).</dd>
+<dd>Both the wallet's store (<code>wallet.sqlite</code>) and LDK Node's store
+(<code>ldk_node_data.sqlite</code>) open in SQLite WAL mode with <code>synchronous = FULL</code>
+and refuse to open if either cannot be confirmed. WAL requires shared memory and reliable file
+locking, which a network filesystem does not provide; because channel monitors live in
+<code>ldk_node_data.sqlite</code>, a broken network filesystem puts funds as well as records at
+risk (<a href="../specs/01-surfaces.md#failure-modes">spec 01, Failure Modes</a>,
+<code class="commit">06dd937</code>, <code class="commit">b5fe1f1</code>).</dd>
 </dl>
 </div>
 <h4>Today and the spec</h4>
@@ -1104,7 +1107,7 @@ odd TLV / state tags that must drain before switching back to upstream
 before it had a record, an overcharge among them (<code class="commit">fec6e02</code>); and failure reasons in LDK Node's payment
 store, which has no record for an invoice before a payment arrives
 (<a href="../specs/01-surfaces.md#motivation">spec 01, Motivation</a>). The daemon keeps LDK
-Node's state in its filesystem store; a host that embeds the library picks LDK Node's stores by
+Node's state in its SQLite store (<code>ldk_node_data.sqlite</code>); a host that embeds the library picks LDK Node's stores by
 feature and may pass one it built (<a href="../specs/01-surfaces.md#start">spec 01, Start</a>).
 The filesystem store was first forced by a security advisory on the SQLite that LDK Node's
 SQLite store bundled (<code class="commit">796c7dd</code>), which its move to sqlite-thin ended

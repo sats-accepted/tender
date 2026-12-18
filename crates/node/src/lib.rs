@@ -74,8 +74,24 @@ pub enum StartError {
         #[source]
         source: BuildError,
     },
+    #[error(
+        "legacy filesystem store at {path} exists without {sqlite_path}; use start_with_fs_store or move {path} aside"
+    )]
+    LegacyStore { path: String, sqlite_path: String },
     #[error(transparent)]
     Lock(LockError),
+    #[error("checking LDK Node's store at {path}")]
+    NodeStoreCheck {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("making LDK Node's store {path} readable by its owner only")]
+    NodeStoreMode {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("the runtime is {flavor:?}; LDK Node needs a multi-threaded one")]
     Runtime { flavor: RuntimeFlavor },
     #[error("starting the node ({settings}): the runtime shut down")]
@@ -207,18 +223,50 @@ pub(crate) enum Channels {
     Usable(Vec<ChannelDetails>),
 }
 
-/// Locks the data dir, then builds the node from `settings` and `mnemonic` with `build`, which
-/// picks LDK Node's store, and starts it on `runtime`; blocking, it reads the wallet's records
-/// and LDK Node's store. Once the records are open, the lock is held until the process ends.
+#[cfg(feature = "storage-sqlite")]
+fn check_no_legacy_fs_store(dir: &NetworkDir) -> Result<(), StartError> {
+    let fs_store = dir.file("fs_store");
+    let sqlite_path = dir.file(ldk_node::io::sqlite_store::SQLITE_DB_FILE_NAME);
+    let check = |path: &std::path::Path| {
+        path.try_exists()
+            .map_err(|source| StartError::NodeStoreCheck {
+                path: path.display().to_string(),
+                source,
+            })
+    };
+    if check(&fs_store)? && !check(&sqlite_path)? {
+        return Err(StartError::LegacyStore {
+            path: fs_store.display().to_string(),
+            sqlite_path: sqlite_path.display().to_string(),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(feature = "storage-sqlite")]
+fn restrict_node_sqlite(dir: &NetworkDir) -> Result<(), StartError> {
+    let file = ldk_node::io::sqlite_store::SQLITE_DB_FILE_NAME;
+    store::restrict_sqlite_files(dir, file).map_err(|(path, source)| StartError::NodeStoreMode {
+        path: path.display().to_string(),
+        source,
+    })
+}
+
+/// Locks the data dir, runs `check_dir`, opens the wallet's store, runs `prepare_node_store`,
+/// then holds the lock until the process ends while building and starting the node on `runtime`.
 fn started(
     settings: &Settings,
     mnemonic: &Mnemonic,
     runtime: Handle,
+    check_dir: impl FnOnce(&NetworkDir) -> Result<(), StartError>,
+    prepare_node_store: impl FnOnce(&NetworkDir) -> Result<(), StartError>,
     build: impl FnOnce(&Builder, NodeEntropy) -> Result<Node, BuildError>,
 ) -> Result<(Node, Store), StartError> {
     let dir = settings.dir();
     let lock = lock::locked(&dir).map_err(StartError::Lock)?;
+    check_dir(&dir)?;
     let store = Store::open(&dir).map_err(StartError::Store)?;
+    prepare_node_store(&dir)?;
     let refused = |source| StartError::Build {
         settings: Box::new(settings.clone()),
         source,
@@ -275,28 +323,61 @@ async fn joined<T>(task: JoinHandle<T>) -> Result<T, JoinError> {
 }
 
 impl Wallet {
+    /// Builds the node from `settings` and `mnemonic`, with LDK Node's SQLite store in the data
+    /// dir, and starts it on `runtime`, which must be multi-threaded with its drivers enabled:
+    /// LDK Node and the wallet's event loop run on it. `mnemonic` is the one the node's store
+    /// was first written with; LDK Node refuses another at the build (spec 02, The mnemonic).
+    ///
+    /// It first locks the data dir and refuses a legacy `fs_store/` without
+    /// `ldk_node_data.sqlite`; once it has opened the wallet's records and secured LDK Node's
+    /// SQLite file, it holds the lock until the process ends.
+    ///
+    /// # Errors
+    ///
+    /// The runtime is not multi-threaded or shuts down, the data dir cannot be created or
+    /// locked or another wallet holds it, a legacy `fs_store/` exists without
+    /// `ldk_node_data.sqlite`, LDK Node's store cannot be made 0600, or LDK Node fails to build
+    /// or start.
+    #[cfg(feature = "storage-sqlite")]
+    pub async fn start(
+        settings: &Settings,
+        mnemonic: Mnemonic,
+        runtime: Handle,
+    ) -> Result<Self, StartError> {
+        Self::launched(
+            settings,
+            mnemonic,
+            runtime,
+            check_no_legacy_fs_store,
+            restrict_node_sqlite,
+            Builder::build,
+        )
+        .await
+    }
+
     /// Builds the node from `settings` and `mnemonic`, with LDK Node's filesystem store in the
     /// data dir, and starts it on `runtime`, which must be multi-threaded with its drivers
-    /// enabled: LDK Node and the wallet's event loop run on it. `mnemonic` is the one the node's
-    /// store was first written with; LDK Node refuses another at the build (spec 02, The
-    /// mnemonic).
-    ///
-    /// It first locks the data dir; once it has opened the wallet's records, it holds the lock
-    /// until the process ends.
+    /// enabled. Use for an existing data dir holding `fs_store/` rather than
+    /// `ldk_node_data.sqlite`.
     ///
     /// # Errors
     ///
     /// The runtime is not multi-threaded or shuts down, the data dir cannot be created or
     /// locked or another wallet holds it, or LDK Node fails to build or start.
     #[cfg(feature = "storage-filesystem")]
-    pub async fn start(
+    pub async fn start_with_fs_store(
         settings: &Settings,
         mnemonic: Mnemonic,
         runtime: Handle,
     ) -> Result<Self, StartError> {
-        Self::launched(settings, mnemonic, runtime, |builder, entropy| {
-            builder.build_with_fs_store(entropy)
-        })
+        Self::launched(
+            settings,
+            mnemonic,
+            runtime,
+            |_| Ok(()),
+            |_| Ok(()),
+            Builder::build_with_fs_store,
+        )
         .await
     }
 
@@ -317,9 +398,14 @@ impl Wallet {
         store: S,
         runtime: Handle,
     ) -> Result<Self, StartError> {
-        Self::launched(settings, mnemonic, runtime, |builder, entropy| {
-            builder.build_with_store(entropy, store)
-        })
+        Self::launched(
+            settings,
+            mnemonic,
+            runtime,
+            |_| Ok(()),
+            |_| Ok(()),
+            |builder, entropy| builder.build_with_store(entropy, store),
+        )
         .await
     }
 
@@ -327,6 +413,8 @@ impl Wallet {
         settings: &Settings,
         mnemonic: Mnemonic,
         runtime: Handle,
+        check_dir: impl FnOnce(&NetworkDir) -> Result<(), StartError> + Send + 'static,
+        prepare_node_store: impl FnOnce(&NetworkDir) -> Result<(), StartError> + Send + 'static,
         build: impl FnOnce(&Builder, NodeEntropy) -> Result<Node, BuildError> + Send + 'static,
     ) -> Result<Self, StartError> {
         let flavor = runtime.runtime_flavor();
@@ -336,7 +424,16 @@ impl Wallet {
         let (node, store) = {
             let settings = settings.clone();
             let handle = runtime.clone();
-            joined(runtime.spawn_blocking(move || started(&settings, &mnemonic, handle, build)))
+            joined(runtime.spawn_blocking(move || {
+                started(
+                    &settings,
+                    &mnemonic,
+                    handle,
+                    check_dir,
+                    prepare_node_store,
+                    build,
+                )
+            }))
         }
         .await
         .map_err(|source| StartError::Shutdown {
@@ -655,9 +752,15 @@ mod tests {
             data_dir: dir.data_dir(),
             ..settings()
         };
-        // A file where the node's store directory belongs fails the build after the store opens.
+        // Non-SQLite bytes at LDK Node's database fail the build after the wallet's store opens.
         std::fs::create_dir_all(settings.dir()).unwrap();
-        std::fs::write(settings.dir().file("fs_store"), []).unwrap();
+        std::fs::write(
+            settings
+                .dir()
+                .file(ldk_node::io::sqlite_store::SQLITE_DB_FILE_NAME),
+            b"not a sqlite database",
+        )
+        .unwrap();
         let runtime = tokio::runtime::Builder::new_multi_thread().build().unwrap();
         let started =
             runtime.block_on(Wallet::start(&settings, vector(), runtime.handle().clone()));
@@ -668,6 +771,113 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn a_start_refuses_a_legacy_fs_store_without_sqlite_and_leaves_the_dir_free() {
+        let dir = TempDataDir::new("legacy-fs-store");
+        let settings = Settings {
+            data_dir: dir.data_dir(),
+            ..settings()
+        };
+        let fs_store = settings.dir().file("fs_store");
+        std::fs::create_dir_all(&fs_store).unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread().build().unwrap();
+        let started =
+            runtime.block_on(Wallet::start(&settings, vector(), runtime.handle().clone()));
+        assert!(matches!(
+            started,
+            Err(StartError::LegacyStore { path, sqlite_path })
+                if path == fs_store.display().to_string()
+                    && sqlite_path
+                        == settings
+                            .dir()
+                            .file(ldk_node::io::sqlite_store::SQLITE_DB_FILE_NAME)
+                            .display()
+                            .to_string()
+        ));
+        assert!(!settings.dir().file(store::FILE).exists());
+        assert!(
+            !settings
+                .dir()
+                .file(ldk_node::io::sqlite_store::SQLITE_DB_FILE_NAME)
+                .exists()
+        );
+        assert!(lock::locked(&settings.dir()).is_ok());
+    }
+
+    #[test]
+    fn ldk_nodes_sqlite_store_is_its_owners_alone_even_if_it_was_not() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDataDir::new("node-sqlite-mode");
+        let settings = Settings {
+            data_dir: dir.data_dir(),
+            esplora_url: "http://127.0.0.1:1".parse().unwrap(),
+            ..settings()
+        };
+        let sqlite_path = settings
+            .dir()
+            .file(ldk_node::io::sqlite_store::SQLITE_DB_FILE_NAME);
+        std::fs::create_dir_all(settings.dir()).unwrap();
+        std::fs::write(&sqlite_path, []).unwrap();
+        std::fs::set_permissions(&sqlite_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let started = Wallet::start(&settings, vector(), runtime.handle().clone()).await;
+            assert!(refused_with_no_chain_source(&started));
+        });
+        let mode = std::fs::metadata(&sqlite_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn a_legacy_store_check_error_is_reported_rather_than_ignored() {
+        use std::os::unix::fs::symlink;
+        let dir = TempDataDir::new("legacy-fs-store-eloop");
+        std::fs::create_dir_all(dir.0.as_ref()).unwrap();
+        let fs_store = dir.0.file("fs_store");
+        symlink(&fs_store, &fs_store).unwrap();
+        let err = check_no_legacy_fs_store(&dir.0).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                StartError::NodeStoreCheck { path, source }
+                    if path == &fs_store.display().to_string()
+                        && source.kind() != std::io::ErrorKind::NotFound
+                        && source.raw_os_error().is_some()
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn node_store_mode_error_names_the_failing_companion_file() {
+        use std::os::unix::fs::symlink;
+        let dir = TempDataDir::new("node-sqlite-wal-eloop");
+        std::fs::create_dir_all(dir.0.as_ref()).unwrap();
+        let wal = dir.0.file(&format!(
+            "{}-wal",
+            ldk_node::io::sqlite_store::SQLITE_DB_FILE_NAME
+        ));
+        symlink(&wal, &wal).unwrap();
+        let err = restrict_node_sqlite(&dir.0).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                StartError::NodeStoreMode { path, source }
+                    if path == &wal.display().to_string()
+                        && source.kind() != std::io::ErrorKind::NotFound
+                        && source.raw_os_error().is_some()
+            ),
+            "{err:?}"
+        );
+    }
+
     /// LDK Node built in `dir` from `mnemonic`, with nothing to connect to.
     fn built(dir: &NetworkDir, mnemonic: &Mnemonic) -> Result<Node, BuildError> {
         let settings = settings();
@@ -675,7 +885,7 @@ mod tests {
         config.storage_dir_path = dir.to_string();
         let mut builder = Builder::from_config(config);
         builder.set_chain_source_esplora("http://127.0.0.1:1".to_string(), None);
-        builder.build_with_fs_store(mnemonic.entropy())
+        builder.build(mnemonic.entropy())
     }
 
     #[test]
@@ -892,6 +1102,12 @@ mod tests {
         // LDK Node's key for the BDK wallet's descriptor (`src/io/mod.rs:77-79` at `c3eb0b6`).
         assert!(memory.read("bdk_wallet", "", "descriptor").is_ok());
         assert!(!settings.dir().file("fs_store").exists());
+        assert!(
+            !settings
+                .dir()
+                .file(ldk_node::io::sqlite_store::SQLITE_DB_FILE_NAME)
+                .exists()
+        );
         assert!(settings.dir().file(store::FILE).exists());
         assert!(matches!(
             lock::locked(&settings.dir()),
@@ -901,6 +1117,7 @@ mod tests {
 
     #[test]
     fn a_wallets_files_all_live_in_its_networks_directory() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = TempDataDir::new("network-files");
         let settings = Settings {
             network: Network::Signet,
@@ -920,15 +1137,23 @@ mod tests {
             assert!(refused_with_no_chain_source(&started));
         });
         let signet = settings.dir();
+        let sqlite_file = ldk_node::io::sqlite_store::SQLITE_DB_FILE_NAME;
         let written = files(std::path::Path::new(dir.data_dir().as_ref()));
-        for name in [lock::LOCK_FILE, mnemonic::FILE, store::FILE, "ldk_node.log"] {
+        for name in [
+            lock::LOCK_FILE,
+            mnemonic::FILE,
+            store::FILE,
+            sqlite_file,
+            "ldk_node.log",
+        ] {
             assert!(written.contains(&signet.file(name)), "{name}: {written:?}");
         }
-        assert!(
-            written
-                .iter()
-                .any(|path| path.starts_with(signet.file("fs_store")))
-        );
+        let sqlite_mode = std::fs::metadata(signet.file(sqlite_file))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(sqlite_mode, 0o600);
         assert!(
             written.iter().all(|path| path.starts_with(&signet)),
             "{written:?}"

@@ -30,11 +30,11 @@ utoipa-axum = "0.3"
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
 tender-api = { path = "../api", features = ["openapi"] }
 tender-core = { path = "../core" }
-tender-node = { path = "../node", default-features = false, features = ["aws-lc-rs", "storage-filesystem"] }
+tender-node = { path = "../node", default-features = false, features = ["aws-lc-rs", "storage-sqlite"] }
 tender-workspace-hack.workspace = true
 
 [dev-dependencies]
 # The same LDK Node as tender-node's, to build invoices in tests.
-ldk-node = { git = "https://github.com/amackillop/ldk-node", rev = "a85058b5e2a640a8c70e7fc93c7cc137acc25060", default-features = false, features = ["aws-lc-rs", "chain-esplora", "storage-filesystem"] }
+ldk-node = { git = "https://github.com/amackillop/ldk-node", rev = "a85058b5e2a640a8c70e7fc93c7cc137acc25060", default-features = false, features = ["aws-lc-rs", "chain-esplora", "storage-sqlite"] }
 tokio = { version = "1", default-features = false, features = ["macros", "rt"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }

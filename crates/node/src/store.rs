@@ -157,6 +157,20 @@ fn owners(path: &Path, create: bool) -> io::Result<()> {
     }
 }
 
+/// Creates `file` in `data_dir` if absent, and sets mode 0600 on it and any SQLite companion
+/// files (`-wal`, `-shm`, `-journal`) before SQLite opens them; returns the failing path on error.
+pub(crate) fn restrict_sqlite_files(
+    data_dir: &NetworkDir,
+    file: &str,
+) -> Result<(), (PathBuf, io::Error)> {
+    [(data_dir.file(file), true)]
+        .into_iter()
+        .chain(
+            ["-wal", "-shm", "-journal"].map(|end| (data_dir.file(&format!("{file}{end}")), false)),
+        )
+        .try_for_each(|(path, create)| owners(&path, create).map_err(|source| (path, source)))
+}
+
 /// An invoice's row as stored: bytes, for the reader to decode.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct InvoiceRow {
@@ -178,14 +192,10 @@ impl Store {
         let shown = path.display().to_string();
         // Before SQLite opens them: it gives a -wal or -shm it creates the database's mode,
         // and leaves one it finds as it is.
-        [(path.clone(), true)]
-            .into_iter()
-            .chain(["-wal", "-shm"].map(|end| (data_dir.file(&format!("{FILE}{end}")), false)))
-            .try_for_each(|(path, create)| owners(&path, create))
-            .map_err(|source| StoreError::Mode {
-                path: shown.clone(),
-                source,
-            })?;
+        restrict_sqlite_files(data_dir, FILE).map_err(|(failed, source)| StoreError::Mode {
+            path: failed.display().to_string(),
+            source,
+        })?;
         let opened = |step| {
             let path = shown.clone();
             move |source| StoreError::Open {

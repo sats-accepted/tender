@@ -1,28 +1,29 @@
-//! Spec 01, Invoices and sends: reproducible scaling benchmark for `FilesystemStoreV2` and
+//! Spec 01, Invoices and sends: reproducible scaling benchmark for `SqliteStore` and
 //! `wallet.sqlite` across payment and invoice counts.
 
 use std::fmt::Write as _;
 use std::fs;
 use std::hint::black_box;
-use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ldk_node::Builder;
 use ldk_node::bitcoin::Network as BitcoinNetwork;
 use ldk_node::bitcoin::secp256k1::{Secp256k1, SecretKey};
 use ldk_node::config::Config;
+use ldk_node::io::sqlite_store::{KV_TABLE_NAME, SQLITE_DB_FILE_NAME};
 use ldk_node::lightning::ln::channelmanager::PaymentId;
 use ldk_node::lightning::util::ser::Writeable;
 use ldk_node::lightning_invoice::{Bolt11Invoice, Currency, InvoiceBuilder};
 use ldk_node::lightning_types::payment::{PaymentHash, PaymentPreimage, PaymentSecret};
 use ldk_node::payment::{PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus};
+use rusqlite::{Connection, params};
 use tender_core::amount::Msat;
 use tender_core::invoice::DEFAULT_EXPIRY_SECS;
 
 use crate::invoices::{self, Change, Expiry, InvoiceState};
 use crate::mnemonic::Mnemonic;
 use crate::receive::payments;
-use crate::store::Store;
+use crate::store::{self, Store};
 use crate::temp_data_dir::TempDataDir;
 use crate::wait::FailedBack;
 
@@ -136,13 +137,6 @@ fn signed_invoice(
         .unwrap()
 }
 
-fn file_count(dir: &Path) -> usize {
-    fs::read_dir(dir)
-        .unwrap()
-        .filter(|entry| entry.as_ref().unwrap().file_type().unwrap().is_file())
-        .count()
-}
-
 /// Returns `(pages, total_payments)` across a full `list_payments` scan.
 fn page_count(node: &ldk_node::Node) -> (usize, usize) {
     let mut pages = 0;
@@ -159,13 +153,46 @@ fn page_count(node: &ldk_node::Node) -> (usize, usize) {
     }
 }
 
+/// Seeds LDK Node's `SqliteStore` schema v3 (`ldk-node` `src/io/sqlite_store/mod.rs:324-350`).
+fn seed_node_sqlite(path: &std::path::Path, rows: &[(String, Vec<u8>)]) {
+    let mut conn = Connection::open(path).unwrap();
+    conn.pragma_update(None, "user_version", 3_u16).unwrap();
+    let tx = conn.transaction().unwrap();
+    tx.execute_batch(&format!(
+        "CREATE TABLE IF NOT EXISTS {KV_TABLE_NAME} (
+            primary_namespace TEXT NOT NULL,
+            secondary_namespace TEXT DEFAULT \"\" NOT NULL,
+            key TEXT NOT NULL CHECK (key <> ''),
+            value BLOB,
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY ( primary_namespace, secondary_namespace, key )
+        );
+        CREATE INDEX IF NOT EXISTS idx_{KV_TABLE_NAME}_paginated
+            ON {KV_TABLE_NAME} (primary_namespace, secondary_namespace, sort_order DESC, key ASC);"
+    ))
+    .unwrap();
+    {
+        let mut stmt = tx
+            .prepare(&format!(
+                "INSERT INTO {KV_TABLE_NAME} (primary_namespace, secondary_namespace, key, value, sort_order)
+                 VALUES ('payments', '', ?1, ?2, ?3)"
+            ))
+            .unwrap();
+        for (idx, (key, value)) in rows.iter().enumerate() {
+            let order = i64::try_from(idx + 1).unwrap();
+            stmt.execute(params![key, value, order]).unwrap();
+        }
+    }
+    tx.commit().unwrap();
+}
+
 struct Seeded {
     node: ldk_node::Node,
     store: Store,
     paid_hash: PaymentHash,
     open_hash: PaymentHash,
     due_hashes: Vec<PaymentHash>,
-    payment_files: usize,
+    payment_rows: usize,
     invoice_rows: usize,
     list_pages: usize,
     // Dropped last, after node and store close their handles.
@@ -179,10 +206,6 @@ fn seed(scale: usize, runtime: &tokio::runtime::Handle) -> Seeded {
     let entropy = Mnemonic::create(&dir.0).unwrap().entropy();
     let store = Store::open(&dir.0).unwrap();
 
-    // lightning-persister fs_store/v2.rs + ldk-node io/mod.rs: payments/[empty]/<id_hex>.
-    let payments_dir = dir.0.file("fs_store").join("payments").join("[empty]");
-    fs::create_dir_all(&payments_dir).unwrap();
-
     let secp = Secp256k1::new();
     let key = SecretKey::from_slice(&[0x42; 32]).unwrap();
     let now = SystemTime::now();
@@ -191,6 +214,7 @@ fn seed(scale: usize, runtime: &tokio::runtime::Handle) -> Seeded {
     let open_ts = now;
     let base_secs = historical_ts.duration_since(UNIX_EPOCH).unwrap().as_secs();
 
+    let mut payment_entries = Vec::with_capacity(scale);
     let mut invoice_rows = Vec::with_capacity(scale + OPEN_INVOICES + DUE_INVOICES);
     let mut paid_hash = PaymentHash([0; 32]);
     for i in 0..scale {
@@ -215,7 +239,7 @@ fn seed(scale: usize, runtime: &tokio::runtime::Handle) -> Seeded {
             status: PaymentStatus::Succeeded,
             latest_update_timestamp: base_secs + i as u64,
         };
-        fs::write(payments_dir.join(hex32(id.0)), payment.encode()).unwrap();
+        payment_entries.push((hex32(id.0), payment.encode()));
         let bolt11 = signed_invoice(&secp, &key, hash, secret, historical_ts);
         invoice_rows.push((hash, bolt11.to_string()));
     }
@@ -241,6 +265,8 @@ fn seed(scale: usize, runtime: &tokio::runtime::Handle) -> Seeded {
     }
 
     store.seed_invoices(&invoice_rows);
+    seed_node_sqlite(&dir.0.file(SQLITE_DB_FILE_NAME), &payment_entries);
+    store::restrict_sqlite_files(&dir.0, SQLITE_DB_FILE_NAME).unwrap();
 
     let config = Config {
         storage_dir_path: dir.0.to_string(),
@@ -251,12 +277,10 @@ fn seed(scale: usize, runtime: &tokio::runtime::Handle) -> Seeded {
     let mut builder = Builder::from_config(config);
     builder.set_runtime(runtime.clone()).unwrap();
     builder.set_chain_source_esplora("http://127.0.0.1:1".to_string(), None);
-    let node = builder.build_with_fs_store(entropy).unwrap();
+    let node = builder.build(entropy).unwrap();
 
-    let payment_files = file_count(&payments_dir);
     let stored_invoices = store.invoices().unwrap().len();
     let (list_pages, listed_payments) = page_count(&node);
-    assert_eq!(payment_files, scale);
     assert_eq!(listed_payments, scale);
     assert_eq!(stored_invoices, scale + OPEN_INVOICES + DUE_INVOICES);
 
@@ -266,7 +290,7 @@ fn seed(scale: usize, runtime: &tokio::runtime::Handle) -> Seeded {
         paid_hash,
         open_hash,
         due_hashes,
-        payment_files,
+        payment_rows: listed_payments,
         invoice_rows: stored_invoices,
         list_pages,
         _dir: dir,
@@ -303,13 +327,13 @@ fn report_row(scale: usize, op: &str, summary: Summary, io: Option<IoCounters>, 
     let write_calls = io.map_or_else(|| "-".to_string(), |c| c.syscw.to_string());
     let read_kib = io.map_or_else(|| "-".to_string(), |c| (c.rchar / 1024).to_string());
     emit(&format!(
-        "P={scale:<5} op={op:<18} samples={:<3} min_us={:<9} p50_us={:<9} p95_us={:<9} max_us={:<9} files={} rows={} pages={} syscr/op={read_calls} syscw/op={write_calls} rchar_kib/op={read_kib}",
+        "P={scale:<5} op={op:<18} samples={:<3} min_us={:<9} p50_us={:<9} p95_us={:<9} max_us={:<9} payments={} rows={} pages={} syscr/op={read_calls} syscw/op={write_calls} rchar_kib/op={read_kib}",
         summary.samples,
         summary.min_ns / 1_000,
         summary.p50_ns / 1_000,
         summary.p95_ns / 1_000,
         summary.max_ns / 1_000,
-        seeded.payment_files,
+        seeded.payment_rows,
         seeded.invoice_rows,
         seeded.list_pages,
     ));
@@ -347,15 +371,15 @@ fn store_scaling() {
         .build()
         .unwrap();
 
-    emit("# tender-node store scaling benchmark (FilesystemStoreV2 + wallet.sqlite)");
+    emit("# tender-node store scaling benchmark (SqliteStore + wallet.sqlite)");
     for scale in env_scales() {
         let seed_start = Instant::now();
         let seeded = seed(scale, runtime.handle());
         let seed_ms = seed_start.elapsed().as_millis();
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
         emit(&format!(
-            "# seeded P={scale} payment_files={} invoice_rows={} list_pages={} in {seed_ms}ms",
-            seeded.payment_files, seeded.invoice_rows, seeded.list_pages
+            "# seeded P={scale} payment_rows={} invoice_rows={} list_pages={} in {seed_ms}ms",
+            seeded.payment_rows, seeded.invoice_rows, seeded.list_pages
         ));
 
         let (single_samples, burst_samples) = match scale {

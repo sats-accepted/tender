@@ -13,11 +13,12 @@ categories = ["cryptography::cryptocurrencies", "finance"]
 workspace = true
 
 [features]
-default = ["aws-lc-rs", "storage-filesystem"]
+default = ["aws-lc-rs", "storage-sqlite"]
 # Spec 00, Evidence: rustls' provider; a host without it installs its own.
 aws-lc-rs = ["ldk-node/aws-lc-rs"]
-# Spec 01, Start: the stores LDK Node compiles. `Wallet::start` runs the filesystem one; a host
-# builds the SQLite or VSS one for `Wallet::start_with_store`.
+# Spec 01, Start: the stores LDK Node compiles. `Wallet::start` runs the SQLite one,
+# `Wallet::start_with_fs_store` runs the filesystem one, and a host builds VSS for
+# `Wallet::start_with_store`.
 storage-filesystem = ["ldk-node/storage-filesystem"]
 storage-sqlite = ["ldk-node/storage-sqlite"]
 storage-vss = ["ldk-node/storage-vss"]

@@ -319,12 +319,15 @@ that can dial a Unix socket.
 
 ### Start
 
-- The library's start builds LDK Node's filesystem store in the data dir,
-  as the daemon's does, or takes a store the host built, such as LDK
-  Node's VSS store keyed from the mnemonic's entropy. Which of LDK Node's
-  stores the library compiles is the host's choice of the library's
-  features: `storage-filesystem`, on by default, `storage-sqlite` and
-  `storage-vss` (Evidence). The wallet's lock covers the data dir, not a
+- The library's start builds LDK Node's SQLite store (`ldk_node_data.sqlite`,
+  mode 0600) in the data dir, as the daemon's does, or takes a store the host
+  built, such as LDK Node's VSS store keyed from the mnemonic's entropy. If a
+  legacy `fs_store/` exists in the data dir without `ldk_node_data.sqlite`,
+  the default start refuses rather than silently opening an empty store; a
+  host reading an older filesystem store calls `start_with_fs_store`. Which
+  of LDK Node's stores the library compiles is the host's choice of the
+  library's features: `storage-sqlite`, on by default, `storage-filesystem`
+  and `storage-vss` (Evidence). The wallet's lock covers the data dir, not a
   store passed in.
 - The library's `aws-lc-rs` feature, on by default, gives LDK Node its
   rustls provider. A host that turns it off installs a provider before
@@ -410,13 +413,13 @@ the seed or other key material.
 | A send's record cannot be removed before a retry | The retry answers a `500` naming the record, and is not sent | Unaffected; nothing moved |
 | The daemon is killed, or quit with a second signal while it starts or stops | The next start resumes from what LDK Node last persisted. LDK Node writes the channel manager before the channel monitors it changed, so a kill does not leave the manager behind them (Evidence) | Unaffected |
 | The wallet's store cannot be opened, is not a database, or its upgrade fails | The daemon refuses to start, naming the store and the cause; nothing is recreated | Unaffected; nothing moved |
-| The data dir is on a network filesystem | The store may fail to open, refusing the start, or lose records: SQLite's write-ahead log does not work over one (Evidence) | At risk: the wallet's records, not the node's funds |
+| The data dir is on a network filesystem | Both `wallet.sqlite` and LDK Node's `ldk_node_data.sqlite` use WAL mode with `synchronous = FULL` and refuse to open when either cannot be confirmed; a network filesystem may still fail to open or corrupt/lose records because WAL does not work over one (Evidence) | At risk: the wallet's records and funds (channel monitors live in `ldk_node_data.sqlite`) when running on SQLite |
 | The wallet's store has a newer schema than the wallet knows | The daemon refuses to start, naming both versions | Unaffected; nothing moved |
 | A second daemon starts on the same data dir and network | It refuses to start, naming the data dir's lock file | Unaffected; nothing moved |
 | Two daemons of different data dirs or networks, given one socket path, start together | One of them can replace the other's socket file; the CLI reaches only the daemon that bound last. When the other stops, it removes that socket file, and neither is reachable | Unaffected; each daemon has its own network's directory |
 | A host starts a second wallet in its own process on a data dir on NFS | Nothing refuses it (Evidence) | At risk: two nodes write one store (inference) |
 | A program other than the wallet runs LDK Node on the data dir while the wallet does | Nothing refuses it (Evidence) | At risk: two nodes write one store, each over the other's channel state (inference; Open Questions) |
-| A data dir's wallet starts on another node store than the one it last ran on: a host's store after the filesystem one, or the reverse | Nothing refuses it: LDK Node builds a node with the same keys and none of the channels, and the wallet's records name payments that node does not know (inference) | As when the data dir is lost (spec 02, Failure Modes), the old store kept |
+| A data dir's wallet starts on another node store than the one it last ran on: a host's store after SQLite, or the reverse | Starting the default SQLite store when a legacy `fs_store/` exists without `ldk_node_data.sqlite` is refused before opening the store; other switches (such as a host's store after SQLite, or the reverse) are not refused, so LDK Node builds a node with the same keys and none of the channels, and the wallet's records name payments that node does not know (inference) | As when the data dir is lost (spec 02, Failure Modes), the old store kept |
 | A host passes one store of its own, such as one VSS store id, to two wallets running at once | Nothing refuses it: the lock covers the data dir, not a store passed in (Start) | At risk: two nodes write one store, each over the other's channel state (inference; Open Questions) |
 | A send to an invoice of another network | Refused with `422` before the node sees it, naming the invoice's currency, as BOLT 11's prefix gives it (`tbs` of `lntbs`), and the wallet's network | Unaffected; nothing moved |
 | A client falls behind the event stream | It is told so and disconnected; it reconnects and reads again | Unaffected |
@@ -729,12 +732,11 @@ its BOLT11 send, read on 2026-11-19, and the lines cited at LDK Node
   be one. Settled by a surface that needs one, with how it authenticates; a
   macaroon over TCP is the candidate.
 - **LDK Node refusing a second node.** The wallet's lock refuses a second
-  wallet, not another program running LDK Node on the data dir. For the
-  filesystem store the lock belongs in lightning-persister's
-  `FilesystemStoreV2`, whose blocking writes hold its inner state, not the
-  store LDK Node holds (Evidence). The daemon runs that store, and a host
-  may pass another (Start). Settled once LDK Node's store is chosen for
-  good, by a lock in that store, upstream.
+  wallet, not another program running LDK Node on the data dir. The daemon
+  runs LDK Node's SQLite store, and a host may run the filesystem store or
+  pass another (Start). Settled by a store-level lock upstream (in LDK
+  Node's `SqliteStore` and, for filesystem users, lightning-persister's
+  `FilesystemStoreV2`).
 - **Starting again in one process.** The lock is released only when the
   process ends, so a host cannot start a wallet on the same data dir twice
   in one process, as a mobile surface that stops its node in the background

@@ -12,6 +12,7 @@ mod mnemonic;
 mod pay;
 mod receive;
 mod settings;
+mod status;
 mod store;
 #[cfg(test)]
 mod temp_data_dir;
@@ -46,6 +47,7 @@ pub use settings::{
     DataDir, EsploraLimits, EsploraSyncConcurrency, EsploraUrl, LogFilePath, LogSink, Lsp,
     NetworkDir, NetworkGraphCapacity, RgsTimeout, RgsUrl, Settings, SettingsError, TxPrevoutBudget,
 };
+pub use status::{GraphSize, StatusError, SyncTimes, WalletStatus};
 use store::Store;
 pub use store::StoreError;
 pub use tender_core::error::ErrorKind;

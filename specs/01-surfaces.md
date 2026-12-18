@@ -334,6 +334,12 @@ that can dial a Unix socket.
   bound, then is refused (spec 00, Failure Modes).
 - A balance is read from the running node. Its chain view is kept current by
   LDK Node's background sync, not by the read (Evidence).
+- The library also reports a snapshot of the node's runtime state for
+  surfaces that display diagnostics: whether the node is running, whether
+  its peer connection to the LSP is live, its network graph's node and
+  channel counts, the last successful sync times of its Lightning and
+  on-chain wallets, and the generation timestamp of the last applied RGS
+  snapshot (each null until synced or applied; Evidence).
 - A balance says how current it is: `synced_at` is the older of the node's
   Lightning and on-chain wallets' last successful syncs, as a close or a
   confirmation either has not seen is missing from it, and null until both
@@ -665,6 +671,15 @@ its BOLT11 send, read on 2026-11-19, and the lines cited at LDK Node
   (`setup_logger`, `src/builder.rs:2828-2856`), and
   `Builder::set_log_facade_logger` (`src/builder.rs:637-640`) routes logs
   to the `log` crate facade instead.
+- Read 2026-12-18, at LDK Node `cc477bc`. `Node::status`
+  (`src/lib.rs:1099-1130`, `NodeStatus` at `3364-3400`) reports
+  `is_running`, the last successful Lightning and on-chain wallet sync
+  timestamps, and the generation timestamp of the last applied RGS
+  snapshot (`latest_rgs_snapshot_timestamp`); `Node::list_peers`
+  (`src/lib.rs:3165-3204`) returns known peers with
+  `PeerDetails::is_connected`; `NetworkGraph::list_nodes` and
+  `list_channels` (`src/graph.rs:37-49`) return the graph's node and
+  channel lists.
 - Read 2026-12-13, at LDK Node `21aee69` on rust-lightning `d94367cbb`.
   Neither checks a BOLT11 invoice's currency before sending: LDK Node's
   `Bolt11Payment::send` and `send_using_amount` go to `send_internal`, which

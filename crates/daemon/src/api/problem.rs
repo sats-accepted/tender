@@ -19,7 +19,8 @@ use tender_core::quote::{PaymentSizes, Refusal};
 use tender_core::report::chain;
 use tender_core::to_self_delay::ToSelfDelay;
 use tender_node::{
-    BalanceError, ChannelsError, Currency, InvoiceError, PayError, PaymentHash, ReceiveError,
+    AddressError, BalanceError, ChannelsError, Currency, InvoiceError, PayError, PaymentHash,
+    ReceiveError,
 };
 
 /// Maps the library's failure kind to its HTTP status.
@@ -95,6 +96,7 @@ impl HttpProblem {
 /// Failure modes reported by the library; their HTTP status comes from `ErrorKind`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum WalletProblem {
+    AddressFailed,
     AmountGiven,
     AmountMissing,
     AmountOutsideSizes {
@@ -145,6 +147,7 @@ pub(super) enum WalletProblem {
 impl WalletProblem {
     fn slug(&self) -> &'static str {
         match self {
+            Self::AddressFailed => "address-failed",
             Self::AmountGiven => "amount-given",
             Self::AmountMissing => "amount-missing",
             Self::AmountOutsideSizes { .. } => "amount-outside-sizes",
@@ -177,6 +180,7 @@ impl WalletProblem {
 
     fn title(&self) -> &'static str {
         match self {
+            Self::AddressFailed => "Generating an address failed",
             Self::AmountGiven => "The invoice names its own amount",
             Self::AmountMissing => "The invoice names no amount",
             Self::AmountOutsideSizes { .. } => "The LSP does not serve this amount",
@@ -209,6 +213,9 @@ impl WalletProblem {
 
     fn detail(&self) -> &'static str {
         match self {
+            Self::AddressFailed => {
+                "The node could not generate a new on-chain address; its causes say why."
+            }
             Self::AmountGiven => "Leave `amount_msat` out: this invoice names the amount it asks.",
             Self::AmountMissing => "Name the amount to send in `amount_msat`.",
             Self::AmountOutsideSizes { .. } => {
@@ -284,7 +291,8 @@ impl WalletProblem {
     /// Its own members; a name here must not be a standard member's, which flatten would repeat.
     fn fields(&self) -> Map<String, Value> {
         let fields = match self {
-            Self::AmountGiven
+            Self::AddressFailed
+            | Self::AmountGiven
             | Self::AmountMissing
             | Self::ChannelUnusable
             | Self::ClockBeforeEpoch
@@ -339,7 +347,8 @@ impl WalletProblem {
     /// The path of the resource it is about, for its `Location` header.
     fn location(&self) -> Option<String> {
         match self {
-            Self::AmountGiven
+            Self::AddressFailed
+            | Self::AmountGiven
             | Self::AmountMissing
             | Self::AmountOutsideSizes { .. }
             | Self::ChannelUnusable
@@ -489,6 +498,16 @@ impl IntoResponse for Problem {
             response.headers_mut().insert(LOCATION, value);
         }
         response
+    }
+}
+
+impl From<AddressError> for Problem {
+    fn from(error: AddressError) -> Self {
+        let problem = match &error {
+            AddressError::Node(_) => WalletProblem::AddressFailed,
+            AddressError::NotRunning(_) | AddressError::Shutdown(_) => WalletProblem::Stopping,
+        };
+        Self::wallet(problem, error.kind(), &error)
     }
 }
 
@@ -655,6 +674,21 @@ mod tests {
             status_for(ErrorKind::Transient),
             StatusCode::SERVICE_UNAVAILABLE
         );
+    }
+
+    #[test]
+    fn an_address_failure_is_internal_and_a_stopping_node_is_stopping() {
+        let failed = Problem::from(AddressError::Node(NodeError::WalletOperationFailed)).details();
+        assert_eq!(failed.status, 500);
+        assert_eq!(failed.kind, "/problems/address-failed");
+        for error in [
+            AddressError::NotRunning(NodeError::NotRunning),
+            AddressError::Shutdown(cancelled()),
+        ] {
+            let stopping = Problem::from(error).details();
+            assert_eq!(stopping.status, 503);
+            assert_eq!(stopping.kind, "/problems/stopping");
+        }
     }
 
     #[test]

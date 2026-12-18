@@ -21,6 +21,8 @@ pub enum InvalidResponse {
         channel_id: String,
         confirmations: u32,
     },
+    #[error("the daemon returned an empty address")]
+    EmptyAddress,
     #[error("a failure object has an empty reason")]
     EmptyFailureReason,
     #[error("the daemon returned an empty node ID")]
@@ -121,6 +123,30 @@ impl TryFrom<wire::Node> for Node {
             return Err(InvalidResponse::EmptyNodeId);
         }
         Ok(Self { id: node.id })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Address {
+    address: String,
+}
+
+impl fmt::Display for Address {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.address)
+    }
+}
+
+impl TryFrom<wire::Address> for Address {
+    type Error = InvalidResponse;
+
+    fn try_from(address: wire::Address) -> Result<Self, Self::Error> {
+        if address.address.is_empty() {
+            return Err(InvalidResponse::EmptyAddress);
+        }
+        Ok(Self {
+            address: address.address,
+        })
     }
 }
 
@@ -840,5 +866,20 @@ mod tests {
             parse_event("lagged", "{}"),
             Err(EventError::Json { .. })
         ));
+    }
+
+    #[test]
+    fn an_empty_address_is_refused() {
+        assert_eq!(
+            Address::try_from(wire::Address {
+                address: String::new(),
+            }),
+            Err(InvalidResponse::EmptyAddress)
+        );
+        let addr = Address::try_from(wire::Address {
+            address: "bcrt1qexample".to_string(),
+        })
+        .unwrap();
+        assert_eq!(addr.to_string(), "bcrt1qexample");
     }
 }

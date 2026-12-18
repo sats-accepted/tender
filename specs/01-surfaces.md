@@ -177,8 +177,12 @@ that can dial a Unix socket.
   shows is `/balance` alone: a channel's `spendable_msat` and
   `receivable_msat` are details of it, never shown as a second balance
   (spec 00, One balance).
-- A `POST` returns without waiting for a payment to settle: `201 Created`,
-  the new resource's path in `Location`, and the resource. An invoice is
+- A `POST` returns without waiting for a payment to settle: `201 Created`
+  and the resource, with the new resource's path in `Location` when the API
+  gives it a path to read back (`/invoices/{payment_hash}`,
+  `/payments/{payment_hash}` and `/onchain-payments/{id}`). `POST
+  /addresses` returns `201 Created` and the address with no `Location`, as
+  an address has no path to read back. An invoice is
   returned once it exists, open; a send once the node has accepted it,
   pending. A send the wallet refuses, for an expired invoice, no usable
   channel or a rule of its own, creates nothing and is the request's

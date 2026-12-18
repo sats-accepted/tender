@@ -62,6 +62,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Print a new on-chain address
+    Address,
     /// Print what the wallet can spend, and what is on its way beside it
     Balance {
         /// The most age, in seconds, of the chain view behind the balance before it is warned of
@@ -535,6 +537,10 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
     )?;
     let client = Client::new(socket);
     match cli.command {
+        Command::Address => {
+            let address = client.create_address().await?;
+            print("the address", address)?;
+        }
         Command::Balance { max_age_secs } => {
             balance(&client, MaxAge(Duration::from_secs(max_age_secs))).await?;
         }

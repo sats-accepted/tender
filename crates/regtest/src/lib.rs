@@ -475,6 +475,16 @@ impl Project {
         )
     }
 
+    /// Sends `sats` from the harness wallet to `address` and returns the transaction ID.
+    ///
+    /// # Errors
+    ///
+    /// bitcoin-cli fails.
+    pub fn send_to_address(&self, address: &str, sats: u64) -> Result<String, Error> {
+        let btc = format!("{}.{:08}", sats / 100_000_000, sats % 100_000_000);
+        self.bitcoin_cli(&["-rpcwallet=harness", "sendtoaddress", address, &btc])
+    }
+
     /// Sends `node` `sats` on chain and confirms them.
     ///
     /// # Errors
@@ -489,8 +499,7 @@ impl Project {
                 command: format!("{node} onchain-receive"),
                 field: "address",
             })?;
-        let btc = format!("{}.{:08}", sats / 100_000_000, sats % 100_000_000);
-        self.bitcoin_cli(&["-rpcwallet=harness", "sendtoaddress", address, &btc])?;
+        self.send_to_address(address, sats)?;
         self.mine(6)
     }
 

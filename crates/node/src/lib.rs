@@ -1,6 +1,7 @@
 //! Spec 00: the node shell. Builds and runs LDK Node as the LSP's client; the
 //! configuration is pure and tested, the rest only calls LDK Node.
 
+mod address;
 mod balance;
 #[cfg(test)]
 mod bench;
@@ -23,6 +24,7 @@ use std::panic::resume_unwind;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+pub use address::AddressError;
 pub use balance::{BalanceError, BalanceReport};
 pub use channels::{Channel, ChannelState, ChannelsError, Commitments, Funding};
 pub use follow::{FollowError, InvoiceEnd, SendEnd};

@@ -20,7 +20,7 @@ use tender_api::{self as wire, MsatString, PROBLEM_STOPPING, ProblemDetails};
 use tokio::net::UnixStream;
 
 use crate::domain::{
-    Balance, Channel, EventError, InvalidResponse, Invoice, InvoiceRequest, Node, Payment,
+    Address, Balance, Channel, EventError, InvalidResponse, Invoice, InvoiceRequest, Node, Payment,
     PaymentRequest, StreamEvent, parse_event,
 };
 
@@ -244,6 +244,12 @@ impl Client {
             source,
         })?;
         self.call(Method::POST, path, Some(encoded)).await
+    }
+
+    pub async fn create_address(&self) -> Result<Address, ClientError> {
+        let path = "/addresses";
+        let answer: Answer<wire::Address> = self.call(Method::POST, path, None).await?;
+        Address::try_from(answer.resource).map_err(|source| invalid(Method::POST, path, source))
     }
 
     pub async fn node(&self) -> Result<Node, ClientError> {

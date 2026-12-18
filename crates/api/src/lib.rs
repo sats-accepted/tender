@@ -39,6 +39,13 @@ pub struct Node {
     pub id: String,
 }
 
+/// A new address of the node's on-chain wallet (spec 03, Addresses and deposits).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct Address {
+    pub address: String,
+}
+
 /// What the wallet can spend, and what is on its way beside it.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]

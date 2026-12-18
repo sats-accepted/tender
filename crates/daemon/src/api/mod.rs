@@ -1,6 +1,7 @@
 //! Spec 01, The API: the routes the daemon serves, and the `OpenAPI` document generated from
 //! them.
 
+mod addresses;
 mod body;
 mod channels;
 mod events;
@@ -89,6 +90,7 @@ async fn balance(State(served): State<Served>) -> Result<Json<Balance>, Problem>
 
 fn routes() -> OpenApiRouter<Served> {
     OpenApiRouter::with_openapi(Api::openapi())
+        .routes(routes!(addresses::create))
         .routes(routes!(balance))
         .routes(routes!(channels::list))
         .routes(routes!(events::subscribe))
@@ -159,6 +161,7 @@ mod tests {
         assert_eq!(
             paths,
             [
+                "/addresses",
                 "/balance",
                 "/channels",
                 "/events",

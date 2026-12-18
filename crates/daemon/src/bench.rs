@@ -122,14 +122,14 @@ fn sample_invoice(
 
 /// In-process Esplora HTTP API stub bound to `127.0.0.1:0`, a regtest chain of the genesis block
 /// alone: enough for LDK Node to start and sync.
-struct StubEsplora {
+pub(crate) struct StubEsplora {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl StubEsplora {
-    fn start() -> Self {
+    pub(crate) fn start() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
@@ -175,7 +175,7 @@ impl StubEsplora {
         }
     }
 
-    fn url(&self) -> String {
+    pub(crate) fn url(&self) -> String {
         format!("http://{}", self.addr)
     }
 }

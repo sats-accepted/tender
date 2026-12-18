@@ -1,12 +1,13 @@
-//! Spec 00 end to end on regtest, driving the wallet's CLI against its daemon on networks of
-//! its own. The first receive opens a JIT channel from the LSP; then a second one that fits
-//! goes over that channel and the wallet pays over it, or one past its room after the daemon
-//! restarts is spliced into it, or one over its limit is refused. One bought before the
+//! Spec 00 and spec 03 end to end on regtest, driving the wallet's CLI against its daemon on
+//! networks of its own. The first receive opens a JIT channel from the LSP; then a second one
+//! that fits goes over that channel and the wallet pays over it, or one past its room after the
+//! daemon restarts is spliced into it, or one over its limit is refused. One bought before the
 //! channel opened and over its limit is failed back by the LSP, which opens no second channel.
 //! A freshly started wallet's send routes on the RGS snapshot alone, as the payer's invoice
 //! carries no route hint; with the RGS server down the wallet still receives, and that send is
 //! refused naming the server. A receive no quote of the LSP's fits is refused naming what the
-//! quotes allow. An LSP withholding more than it quoted is not driven.
+//! quotes allow. On-chain addresses belong to the wallet's network, never repeat across restarts,
+//! and sync once funded. An LSP withholding more than it quoted is not driven.
 
 use std::error::Error;
 use std::io::{BufRead, BufReader, Read};
@@ -16,8 +17,16 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 use std::{fs, thread};
 
+use http_body_util::{BodyExt, Full};
+use hyper::body::Bytes;
+use hyper::client::conn::http1;
+use hyper::header::{ACCEPT, HOST};
+use hyper::{Method, Request};
+use hyper_util::rt::TokioIo;
 use rustix::process::{Pid, Signal, kill_process};
+use serde::de::DeserializeOwned;
 use tender_regtest::{Project, until};
+use tokio::net::UnixStream;
 
 const WAIT: Duration = Duration::from_secs(60);
 
@@ -29,6 +38,7 @@ struct Wallet {
     log: PathBuf,
     lsp_id: String,
     rgs_url: String,
+    runtime: tokio::runtime::Runtime,
 }
 
 /// The daemon's data dir and its socket's dir, removed on drop.
@@ -76,12 +86,16 @@ impl Wallet {
             return Err(format!("tenderd init exited {init}: {stderr}").into());
         }
         let daemon = start(project, lsp_id, rgs_url, &dirs, &log, &[])?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
         Ok(Self {
             daemon,
             dirs,
             log,
             lsp_id: lsp_id.to_owned(),
             rgs_url: rgs_url.to_owned(),
+            runtime,
         })
     }
 
@@ -146,6 +160,32 @@ impl Wallet {
             return Err(format!("wallet {} succeeded", args.join(" ")).into());
         }
         Ok(String::from_utf8_lossy(&stderr).trim().to_string())
+    }
+
+    /// Sends `GET path` over the daemon's Unix socket and parses the JSON response.
+    fn api_get<T: DeserializeOwned>(&self, path: &str) -> Result<T, Box<dyn Error>> {
+        self.runtime.block_on(async {
+            let stream = UnixStream::connect(&self.dirs.socket).await?;
+            let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await?;
+            tokio::spawn(connection);
+            let request = Request::builder()
+                .method(Method::GET)
+                .uri(path)
+                .header(HOST, "tenderd")
+                .header(ACCEPT, "application/json")
+                .body(Full::new(Bytes::new()))?;
+            let response = sender.send_request(request).await?;
+            let status = response.status();
+            let body = response.into_body().collect().await?.to_bytes();
+            if !status.is_success() {
+                return Err(format!(
+                    "GET {path} answered {status}: {}",
+                    String::from_utf8_lossy(&body)
+                )
+                .into());
+            }
+            Ok(serde_json::from_slice(&body)?)
+        })
     }
 }
 
@@ -645,5 +685,43 @@ fn with_the_rgs_server_down_a_cold_start_receives_and_a_send_no_hint_reaches_nam
         refused.contains("/problems/no-snapshot") && refused.contains(rgs_url),
         "{refused}"
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs Docker and just images; run with just e2e"]
+fn an_address_is_one_of_the_wallets_network_and_never_repeats() -> Result<(), Box<dyn Error>> {
+    let project = Project::up()?;
+    project.bootstrap()?;
+    let lsp_id = project.lsp_id()?;
+    // No RGS server: nothing listens on port 1.
+    let mut wallet = Wallet::new(&project, &lsp_id, "http://127.0.0.1:1")?;
+
+    let first = wallet.run(&["address"])?;
+    let second = wallet.run(&["address"])?;
+    wallet.restart(&project, &[])?;
+    let third = wallet.run(&["address"])?;
+    for address in [&first, &second, &third] {
+        assert!(address.starts_with("bcrt1"), "{address}");
+    }
+    assert_ne!(first, second);
+    assert_ne!(second, third);
+    assert_ne!(first, third);
+
+    project.send_to_address(&first, 50_000)?;
+    project.mine(1)?;
+    let mut error = None;
+    until("the on-chain deposit to sync", WAIT, || match wallet
+        .api_get::<tender_api::Balance>("/balance")
+    {
+        Err(err) => {
+            error = Some(err);
+            Ok(true)
+        }
+        Ok(balance) => Ok(balance.uncounted && balance.synced_at.is_some()),
+    })?;
+    if let Some(err) = error {
+        return Err(err);
+    }
     Ok(())
 }

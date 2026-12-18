@@ -10,7 +10,7 @@ use tender_core::fee_limit::{MaxLiquidityFee, MaxRoutingFee};
 use tender_core::network::Network;
 use tender_node::{
     DataDir, EsploraLimits, EsploraUrl, LogSink, Lsp, NetworkDir, NetworkGraphCapacity, PublicKey,
-    RgsUrl, Settings, SocketAddress,
+    RgsUrl, Settings, SocketAddress, ToSelfDelay,
 };
 
 use crate::socket::{SocketPath, SocketPathError};
@@ -188,6 +188,7 @@ impl Config {
                     .graph_capacity_nodes
                     .zip(self.graph_capacity_channels)
                     .map(|(nodes, channels)| NetworkGraphCapacity { nodes, channels }),
+                our_to_self_delay: ToSelfDelay::default(),
                 max_liquidity_fee: MaxLiquidityFee {
                     proportional: self
                         .max_liquidity_fee_ppm
@@ -280,6 +281,7 @@ mod tests {
                     nodes: 1000,
                     channels: 4000,
                 }),
+                our_to_self_delay: ToSelfDelay::default(),
                 max_liquidity_fee: MaxLiquidityFee {
                     proportional: Ppm(50_000),
                     total: Some(Msat(1_000_000)),

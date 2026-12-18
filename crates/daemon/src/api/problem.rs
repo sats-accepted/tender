@@ -17,6 +17,7 @@ use tender_core::error::ErrorKind;
 use tender_core::network::Network;
 use tender_core::quote::{PaymentSizes, Refusal};
 use tender_core::report::chain;
+use tender_core::to_self_delay::ToSelfDelay;
 use tender_node::{
     BalanceError, ChannelsError, Currency, InvoiceError, PayError, PaymentHash, ReceiveError,
 };
@@ -134,6 +135,10 @@ pub(super) enum WalletProblem {
     RecordFailed,
     SendRefused,
     Stopping,
+    ToSelfDelayTooHigh {
+        delay: ToSelfDelay,
+        max: u32,
+    },
     ZeroAmount,
 }
 
@@ -165,6 +170,7 @@ impl WalletProblem {
             Self::RecordFailed => "record-failed",
             Self::SendRefused => "send-refused",
             Self::Stopping => "stopping",
+            Self::ToSelfDelayTooHigh { .. } => "to-self-delay-too-high",
             Self::ZeroAmount => "zero-amount",
         }
     }
@@ -196,6 +202,7 @@ impl WalletProblem {
             Self::RecordFailed => "A record of the wallet's cannot be read or written",
             Self::SendRefused => "The node refused the send",
             Self::Stopping => "The wallet is stopping",
+            Self::ToSelfDelayTooHigh { .. } => "The LSP does not allow the wallet's to_self_delay",
             Self::ZeroAmount => "The amount is zero",
         }
     }
@@ -265,6 +272,11 @@ impl WalletProblem {
                 "Its causes say why; if no route was found, raising the fee limit may help."
             }
             Self::Stopping => "The wallet is stopping; ask again once it has started.",
+            Self::ToSelfDelayTooHigh { .. } => {
+                "The receive needs inbound liquidity, and the LSP's quotes allow a to_self_delay \
+                 of at most `max_client_to_self_delay_blocks`, below the wallet's \
+                 `to_self_delay_blocks`."
+            }
             Self::ZeroAmount => "Ask for an amount above zero.",
         }
     }
@@ -313,6 +325,10 @@ impl WalletProblem {
                 ("invoice_currency", currency.to_string().into()),
                 ("wallet_network", network.to_string().into()),
             ],
+            Self::ToSelfDelayTooHigh { delay, max } => vec![
+                ("to_self_delay_blocks", delay.blocks().into()),
+                ("max_client_to_self_delay_blocks", (*max).into()),
+            ],
         };
         fields
             .into_iter()
@@ -347,6 +363,7 @@ impl WalletProblem {
             | Self::RecordFailed
             | Self::SendRefused
             | Self::Stopping
+            | Self::ToSelfDelayTooHigh { .. }
             | Self::ZeroAmount => None,
             Self::PaymentExists { payment_hash } => Some(super::payments::path_of(*payment_hash)),
         }
@@ -544,6 +561,12 @@ impl From<ReceiveError> for Problem {
                     })
                 }
                 Refusal::NoQuotes => problem(WalletProblem::NoQuotes),
+                Refusal::ToSelfDelayTooHigh { delay, max } => {
+                    problem(WalletProblem::ToSelfDelayTooHigh {
+                        delay: *delay,
+                        max: *max,
+                    })
+                }
             },
             ReceiveError::Record { .. } => problem(WalletProblem::InvoiceUnrecorded),
             ReceiveError::Unusable { .. } => problem(WalletProblem::ChannelUnusable),
@@ -715,6 +738,23 @@ mod tests {
         let details = refused(Refusal::NoQuotes);
         assert_eq!(details.status, 503);
         assert_eq!(details.kind, "/problems/no-quotes");
+    }
+
+    #[test]
+    fn a_to_self_delay_over_every_quote_names_ours_and_the_lsps_max() {
+        let details = refused(Refusal::ToSelfDelayTooHigh {
+            delay: ToSelfDelay::default(),
+            max: 720,
+        });
+        assert_eq!(details.status, 422);
+        assert_eq!(details.kind, "/problems/to-self-delay-too-high");
+        assert_eq!(
+            Value::from(details.fields),
+            json!({
+                "to_self_delay_blocks": 1_440,
+                "max_client_to_self_delay_blocks": 720,
+            })
+        );
     }
 
     #[test]

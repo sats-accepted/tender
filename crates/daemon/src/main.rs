@@ -398,6 +398,7 @@ mod tests {
                 rgs_url: "http://127.0.0.1:1".parse().unwrap(),
                 rgs_timeout: None,
                 network_graph_capacity: None,
+                our_to_self_delay: tender_node::ToSelfDelay::default(),
                 max_liquidity_fee: tender_core::fee_limit::MaxLiquidityFee::default(),
                 max_routing_fee: None,
             },

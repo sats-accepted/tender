@@ -10,6 +10,7 @@ use ldk_node::lightning::ln::msgs::SocketAddress;
 use ldk_node::logger::LogLevel;
 use tender_core::fee_limit::{MaxLiquidityFee, MaxRoutingFee};
 use tender_core::network::Network;
+use tender_core::to_self_delay::ToSelfDelay;
 
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum SettingsError {
@@ -446,6 +447,7 @@ pub struct Settings {
     /// LDK's default when `None`: room for mainnet's public network there, none elsewhere (spec
     /// 00, Evidence).
     pub network_graph_capacity: Option<NetworkGraphCapacity>,
+    pub our_to_self_delay: ToSelfDelay,
     pub max_liquidity_fee: MaxLiquidityFee,
     pub max_routing_fee: Option<MaxRoutingFee>,
 }
@@ -478,6 +480,9 @@ impl fmt::Display for Settings {
         }
         self.network_graph_capacity
             .map_or(Ok(()), |room| write!(f, ", graph room for {room}"))?;
+        if self.our_to_self_delay != ToSelfDelay::default() {
+            write!(f, ", to_self_delay {}", self.our_to_self_delay)?;
+        }
         write!(f, ", at most {}", self.max_liquidity_fee)?;
         self.max_routing_fee
             .map_or(Ok(()), |fee| write!(f, " and {fee} by default"))
@@ -638,6 +643,7 @@ mod tests {
             rgs_url: "http://127.0.0.1:8080".parse().unwrap(),
             rgs_timeout: Some(RgsTimeout(NonZeroU64::new(120).unwrap())),
             network_graph_capacity: None,
+            our_to_self_delay: ToSelfDelay::default(),
             max_liquidity_fee: MaxLiquidityFee::default(),
             max_routing_fee: None,
         };
@@ -649,14 +655,16 @@ mod tests {
             "{shown}"
         );
         assert!(!shown.contains("logs to"), "{shown}");
+        assert!(!shown.contains("to_self_delay"), "{shown}");
         let with_facade = Settings {
             log: LogSink::Facade,
+            our_to_self_delay: ToSelfDelay::new(288).unwrap(),
             ..settings
         };
         assert!(
             with_facade
                 .to_string()
-                .contains(", logs to log facade, at most"),
+                .contains(", logs to log facade, to_self_delay 288 blocks, at most"),
             "{with_facade}"
         );
     }

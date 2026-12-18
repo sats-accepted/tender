@@ -232,8 +232,8 @@ that can dial a Unix socket.
   low to replace, or under the estimate without `below_estimate`, an
   amount named for an invoice that names its own or missing for one that
   names none, a send to an invoice the wallet made, a fee over its limit,
-  a receive needing inbound whose amount or expiry no quote of the LSP's
-  serves (spec 00, Failure Modes), a
+  a receive needing inbound whose `our_to_self_delay`, amount or expiry no quote of the LSP's
+  allows or serves (spec 00, Failure Modes), a
   Lightning send whose amount is over the most its next HTLC can carry, an
   expired invoice, the
   node's own refusal of a send), `503` while the wallet cannot answer for

@@ -54,6 +54,7 @@ pub use tender_core::error::ErrorKind;
 use tender_core::fee_limit::{MaxLiquidityFee, MaxRoutingFee};
 pub use tender_core::invoice::Paid;
 use tender_core::network::Network;
+pub use tender_core::to_self_delay::{ToSelfDelay, ToSelfDelayTooLow};
 use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::task::{JoinError, JoinHandle};
 use wait::Events;
@@ -133,6 +134,7 @@ fn config(settings: &Settings) -> Config {
         emit_onchain_wallet_synced_events: true,
         emit_splice_tx_status_changed_events: true,
         lsps2_max_total_lsp_fee_limit_msat: settings.max_liquidity_fee.total.map(|total| total.0),
+        our_to_self_delay: Some(settings.our_to_self_delay.blocks()),
         anchor_channels_config: AnchorChannelsConfig {
             trusted_peers_no_reserve: lsp,
             enable_zero_fee_commitments: true,
@@ -169,6 +171,7 @@ pub struct Wallet {
     data_dir: NetworkDir,
     store: Arc<Store>,
     lsp: PublicKey,
+    our_to_self_delay: ToSelfDelay,
     max_liquidity_fee: MaxLiquidityFee,
     max_routing_fee: Option<MaxRoutingFee>,
     rgs_url: RgsUrl,
@@ -329,6 +332,7 @@ impl Wallet {
             data_dir: settings.dir(),
             store,
             lsp: settings.lsp.node_id,
+            our_to_self_delay: settings.our_to_self_delay,
             max_liquidity_fee: settings.max_liquidity_fee,
             max_routing_fee: settings.max_routing_fee,
             rgs_url: settings.rgs_url.clone(),
@@ -460,9 +464,20 @@ mod tests {
             rgs_url: "http://127.0.0.1:8080".parse().unwrap(),
             rgs_timeout: None,
             network_graph_capacity: None,
+            our_to_self_delay: ToSelfDelay::default(),
             max_liquidity_fee: MaxLiquidityFee::default(),
             max_routing_fee: None,
         }
+    }
+
+    #[test]
+    fn our_to_self_delay_defaults_to_1440_and_passes_through_to_ldk_node() {
+        assert_eq!(config(&settings()).our_to_self_delay, Some(1_440));
+        let custom = Settings {
+            our_to_self_delay: ToSelfDelay::new(288).unwrap(),
+            ..settings()
+        };
+        assert_eq!(config(&custom).our_to_self_delay, Some(288));
     }
 
     #[test]

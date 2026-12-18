@@ -17,6 +17,7 @@ use tender_core::error::ErrorKind;
 use tender_core::fee_limit::MaxLiquidityFee;
 use tender_core::invoice::{Paid, deadline};
 use tender_core::quote::{PaymentSizes, Quote, Refusal, choose};
+use tender_core::to_self_delay::ToSelfDelay;
 use tokio::task::JoinError;
 
 use tender_core::receive::{self, Inbound, Route, route};
@@ -100,7 +101,8 @@ impl ReceiveError {
                 source:
                     Refusal::AmountOutsideSizes { .. }
                     | Refusal::ExpiryTooLong { .. }
-                    | Refusal::FeeOverLimit { .. },
+                    | Refusal::FeeOverLimit { .. }
+                    | Refusal::ToSelfDelayTooHigh { .. },
                 ..
             } => ErrorKind::Rule,
             Self::ChannelInvoice { .. } | Self::Invoice { .. } | Self::Record { .. } => {
@@ -200,6 +202,7 @@ fn quote(offer: &LSPS2Offer) -> Option<Quote> {
             max: Msat(params.max_payment_size_msat),
         },
         longest_expiry: Duration::from_mins(minutes),
+        max_client_to_self_delay: params.max_client_to_self_delay,
     })
 }
 
@@ -219,6 +222,7 @@ fn bought(
     description: &Bolt11InvoiceDescription,
     expiry_secs: u32,
     limit: MaxLiquidityFee,
+    delay: ToSelfDelay,
 ) -> Result<Bolt11Invoice, ReceiveError> {
     let failed = |source| match source {
         NodeError::LiquidityRequestFailed => ReceiveError::Liquidity { amount, source },
@@ -233,7 +237,7 @@ fn bought(
         let offers = offers
             .into_iter()
             .filter_map(|offer| Some((quote(&offer)?, offer)));
-        let offer = choose(amount, expiry, limit, offers.collect())
+        let offer = choose(amount, expiry, limit, delay, offers.collect())
             .map_err(|source| ReceiveError::Quote { amount, source })?;
         bolt11
             .receive_via_jit_channel_with_offer(amount.0, description, expiry_secs, offer)
@@ -284,6 +288,7 @@ impl Wallet {
             .collect();
         let route = route(amount, &inbound).map_err(|_| ReceiveError::AmountZero)?;
         let limit = self.max_liquidity_fee;
+        let delay = self.our_to_self_delay;
         let store = self.store.clone();
         // Reserved before the blocking call so sending after recording never blocks or fails.
         let deadline_permit = self.events.reserve_deadline().await;
@@ -296,7 +301,7 @@ impl Wallet {
                         NodeError::NotRunning => ReceiveError::NotRunning { amount, source },
                         source => ReceiveError::ChannelInvoice { amount, source },
                     }),
-                Route::Lsps2 => bought(node, amount, &description, expiry_secs, limit),
+                Route::Lsps2 => bought(node, amount, &description, expiry_secs, limit, delay),
             }?;
             // In the same blocking call, so no dropped future leaves an invoice unrecorded or
             // unwatched.
@@ -448,6 +453,7 @@ mod tests {
                 max: Msat(6),
             },
             longest_expiry: quote.longest_expiry,
+            max_client_to_self_delay: 4,
         };
         assert_eq!(quote, expected);
     }
@@ -496,7 +502,6 @@ mod tests {
     #[test]
     fn each_receive_error_reports_its_kind() {
         let amount = Msat(1_000);
-        let refused = |source| ReceiveError::Quote { amount, source };
         let cases = [
             (ReceiveError::AmountZero, ErrorKind::Rule),
             (
@@ -542,28 +547,6 @@ mod tests {
                 ErrorKind::Transient,
             ),
             (
-                refused(Refusal::AmountOutsideSizes {
-                    sizes: BTreeSet::new(),
-                }),
-                ErrorKind::Rule,
-            ),
-            (
-                refused(Refusal::ExpiryTooLong {
-                    expiry: Duration::from_secs(1),
-                    longest: Duration::ZERO,
-                }),
-                ErrorKind::Rule,
-            ),
-            (
-                refused(Refusal::FeeOverLimit {
-                    fee: Msat(501),
-                    limit: Msat(500),
-                    sizes: BTreeSet::new(),
-                }),
-                ErrorKind::Rule,
-            ),
-            (refused(Refusal::NoQuotes), ErrorKind::Transient),
-            (
                 ReceiveError::Record {
                     payment_hash: PaymentHash([1; 32]),
                     source: StoreError::Newer {
@@ -587,6 +570,48 @@ mod tests {
                     waited: Duration::from_secs(30),
                 },
                 ErrorKind::Transient,
+            ),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(error.kind(), expected, "{error}");
+        }
+    }
+
+    #[test]
+    fn each_quote_refusal_reports_its_kind() {
+        let refused = |source| ReceiveError::Quote {
+            amount: Msat(1_000),
+            source,
+        };
+        let cases = [
+            (
+                refused(Refusal::AmountOutsideSizes {
+                    sizes: BTreeSet::new(),
+                }),
+                ErrorKind::Rule,
+            ),
+            (
+                refused(Refusal::ExpiryTooLong {
+                    expiry: Duration::from_secs(1),
+                    longest: Duration::ZERO,
+                }),
+                ErrorKind::Rule,
+            ),
+            (
+                refused(Refusal::FeeOverLimit {
+                    fee: Msat(501),
+                    limit: Msat(500),
+                    sizes: BTreeSet::new(),
+                }),
+                ErrorKind::Rule,
+            ),
+            (refused(Refusal::NoQuotes), ErrorKind::Transient),
+            (
+                refused(Refusal::ToSelfDelayTooHigh {
+                    delay: ToSelfDelay::default(),
+                    max: 720,
+                }),
+                ErrorKind::Rule,
             ),
         ];
         for (error, expected) in cases {

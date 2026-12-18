@@ -128,6 +128,12 @@ its 1.0.
   policy, so that most receives find the channel already large enough and
   need no splice. Every splice costs an on-chain transaction; without the
   margin, each receive that outgrows the channel would pay for one.
+- The wallet asks the LSP for a `to_self_delay` of 1,440 blocks (~10 days) by
+  default, against LDK's 144 (~1 day), configurable in the library's settings
+  down to LDK's 144-block minimum (`BREAKDOWN_TIMEOUT`). 1,440 equals the
+  LSP's `max_client_to_self_delay`, so if the LSP lowers its maximum, the
+  wallet refuses the receive before any invoice exists, naming both our delay
+  and the highest the LSP allows (Failure Modes, Evidence).
 
 ### Zero confirmations, and whose trust it is
 
@@ -154,10 +160,12 @@ its 1.0.
 
 The LSP never holds the user's keys, and is trusted for liveness and
 liquidity. The defaults also trust it, and others, in the ways below, and
-three of them put funds at stake (Failure Modes): until the LSP's open or
+four of them put funds at stake (Failure Modes): until the LSP's open or
 splice confirms, it could double-spend the funding and take what the
-channel holds, and with no fee reserve, a received payment it does not
-settle can expire into its hands. Each trust buys something the user would
+channel holds; with no fee reserve, a received payment it does not
+settle can expire into its hands; and if the wallet stays offline past
+`our_to_self_delay`, the LSP could broadcast a revoked state and claim the
+channel before the wallet penalizes it. Each trust buys something the user would
 otherwise wait for, hold or run: a receive that does not wait for a block,
 a single balance, a fast cold start, or no node of the user's own. Each row
 names what the default trusts and the section that owns it. What the
@@ -169,6 +177,7 @@ inferred from that section, not specified:
 | The LSP does not double-spend its open before it confirms, with the amount received at stake | Accepted at zero confirmations | The first receive waits for the open to confirm | Zero confirmations |
 | The LSP does not double-spend its splice before it confirms, with the whole channel balance at stake | Locked at zero confirmations | A receive that needs a splice waits for it to confirm | Zero confirmations |
 | Someone with coins confirms a force-close, with a received payment the LSP does not settle at stake | The wallet keeps no fee reserve | Coins held on chain, outside the balance | Channel type |
+| The LSP does not broadcast a revoked state while the wallet is offline longer than ~10 days, with the channel balance at stake | `our_to_self_delay` of 1,440 blocks (equal to the LSP's `max_client_to_self_delay`) | Longer lockup for the LSP on a force-close; raising `our_to_self_delay` past the LSP's `max_client_to_self_delay` makes the wallet refuse receives needing inbound liquidity | Liquidity |
 | The snapshot server's view of the network | Routes from a Rapid Gossip Sync snapshot | A cold start waits for gossip from peers | Routing |
 | The chain source keeps the scripts, transactions and outputs the wallet watches private | The LSP operator's Esplora server | A Bitcoin Core and an Esplora server of the user's own | Boundaries |
 
@@ -217,7 +226,8 @@ Questions).
   LDK applies to a send that names none (Evidence).
 - The wallet chooses among the LSP's quotes itself: the cheapest
   `opening_fee` for the amount (bLIP-52, "Computing The `opening_fee`")
-  among the quotes that serve the amount and outlast the invoice. It buys
+  among the quotes that allow the wallet's `our_to_self_delay`, serve the
+  amount and outlast the invoice. It buys
   that quote only if the fee is within the liquidity-fee limit and less
   than the amount, which bLIP-52 has the LSP require (Evidence). While the
   LSP does not answer, or refuses the buy, the wallet starts over with
@@ -424,6 +434,7 @@ it. The last column was checked on the date in Evidence.
 | The amount is outside every quote's payment-size range | The receive is refused before an invoice exists, with the payment sizes the LSP serves; no quote has a fee for the amount | Nothing moved |
 | The invoice would outlast every quote that serves the amount | The receive is refused before an invoice exists, with the longest expiry those quotes allow | Nothing moved |
 | The LSP answers with no quote, which bLIP-52 allows it, or only ones that expire too soon to back an invoice | The receive is refused before an invoice exists, as one to ask again later | Nothing moved |
+| Every quote's `max_client_to_self_delay` is below the wallet's `our_to_self_delay` | The receive is refused before an invoice exists, naming the wallet's delay and the highest `max_client_to_self_delay` the LSP allows | Nothing moved |
 | The LSP lacks the coins for a buy its quote allowed | The invoice exists, and the LSP fails the payment back when it arrives, before forwarding anything; the wallet sees only an invoice that stays unpaid. The LSP quotes a fixed payment-size range and checks its coins only then. The payer sees `unknown_next_peer`, so it may give up, as for a rejected open (Evidence, Open Questions) | The payer keeps it |
 | No route to the payee within the routing-fee limit | The send is refused with the limit and the node's "no route"; LDK does not say which limit stopped the route (Evidence). On a cold start with no snapshot, see RGS snapshot unavailable | Nothing moved |
 | The channel to the LSP is not reestablished after the node starts (a daemon start, a mobile wake) | A send or receive waits briefly for it, then is refused; a receive never buys a second channel for it | Nothing moved |
@@ -1446,6 +1457,37 @@ read on 2026-11-22 or later say so.
   chain hash is not the network graph's is refused
   (`lightning-rapid-gossip-sync/src/processing.rs:81-90`). BOLT 11's signet
   prefix is `lntbs` (spec 01, Evidence).
+- Read 2026-12-18. bLIP-52, "1. API Information": "`max_client_to_self_delay`
+  is a maximum number of blocks that the client is allowed to set its
+  `to_self_delay` parameter. The client-side `to_self_delay` is the delay
+  imposed on the LSP to recover the funds in case the LSP has to perform a
+  unilateral close on the channel and defines the security of the client
+  against malign or hacked LSPs." And "5. Channel Opening And Forwarding":
+  "The client-provided `to_self_delay` is less than or equal to the
+  agreed-upon `max_client_to_self_delay`." bkb `bkb_lookup_blip 52`.
+- Read 2026-12-18. At rust-lightning `8653ce2e1`, `BREAKDOWN_TIMEOUT` is
+  `6 * 24` (144 blocks, `lightning/src/ln/channelmanager.rs:3295`) and
+  `MAX_LOCAL_BREAKDOWN_TIMEOUT` is `2 * 6 * 24 * 7` (2,016 blocks, `:3298`);
+  `ChannelHandshakeConfig::our_to_self_delay` defaults to `BREAKDOWN_TIMEOUT`
+  (`lightning/src/util/config.rs:56, 271`) and is enforced
+  `>= BREAKDOWN_TIMEOUT` (`lightning/src/ln/channel.rs:4312, 4816`), while an
+  opener caps its peer's delay at `min(their_to_self_delay,
+  MAX_LOCAL_BREAKDOWN_TIMEOUT)` (`channel.rs:5344`, default 2,016 at
+  `util/config.rs:401, 415`). At LDK Node `cc477bc`,
+  `Config::our_to_self_delay` (`src/config.rs:426`) overrides
+  `channel_handshake_config.our_to_self_delay` (`src/config.rs:679-681`),
+  `Builder` rejects values below `BREAKDOWN_TIMEOUT` with
+  `BuildError::InvalidToSelfDelay` (`src/builder.rs:246, 1621-1628`), the
+  LSPS2 service clamps `their_to_self_delay` per channel to
+  `max_client_to_self_delay` (`src/liquidity/service/lsps2.rs:1361-1368`),
+  `allows_to_self_delay` checks
+  `u32::from(our_to_self_delay) <= params.max_client_to_self_delay`
+  (`src/liquidity/client/lsps2/state.rs:531-535`),
+  `Bolt11Payment::lsps2_offers` (`src/payment/bolt11.rs:704-711`, delegating
+  to `LSPS2Client::lsps2_offers` at `src/liquidity/client/lsps2/mod.rs:466-479`)
+  returns the menu unfiltered, and `buy_offer` rejects an offer failing
+  `allows_our_to_self_delay` with `Error::LiquidityToSelfDelayTooHigh`
+  (`src/liquidity/client/lsps2/mod.rs:494-501`, `src/error.rs:141`).
 
 ## Open Questions
 

@@ -27,6 +27,36 @@ impl fmt::Display for PaymentSizes {
     }
 }
 
+/// Whether a quote allows the receive's `our_to_self_delay`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ToSelfDelaySupport(DelaySupport);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DelaySupport {
+    Allowed,
+    /// `max < u32::from(delay.blocks())`, enforced by [`ToSelfDelaySupport::too_high`].
+    TooHigh {
+        delay: ToSelfDelay,
+        max: u32,
+    },
+}
+
+impl ToSelfDelaySupport {
+    pub const fn allowed() -> Self {
+        Self(DelaySupport::Allowed)
+    }
+
+    /// Marks `delay` as above the quote's `max` (in blocks), returning `None` when
+    /// `max >= delay.blocks()`.
+    pub const fn too_high(delay: ToSelfDelay, max: u32) -> Option<Self> {
+        if max < delay.blocks() as u32 {
+            Some(Self(DelaySupport::TooHigh { delay, max }))
+        } else {
+            None
+        }
+    }
+}
+
 /// What the LSP asks for inbound capacity: one entry of its `opening_fee_params_menu`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Quote {
@@ -35,8 +65,7 @@ pub struct Quote {
     pub sizes: PaymentSizes,
     /// The longest an invoice it backs may last.
     pub longest_expiry: Duration,
-    /// The highest `to_self_delay` the LSP allows on the channel, in blocks.
-    pub max_client_to_self_delay: u32,
+    pub to_self_delay: ToSelfDelaySupport,
 }
 
 impl Quote {
@@ -100,36 +129,38 @@ fn listed(sizes: &BTreeSet<PaymentSizes>) -> String {
 }
 
 /// The offer whose quote is the cheapest for a receive of `amount` on an invoice lasting
-/// `expiry` and a channel delay of `delay`.
+/// `expiry`.
 ///
 /// # Errors
 ///
-/// There is no offer, none allows `delay`, none serves the amount or lasts as long as the
-/// invoice, or the cheapest asks more than `limit` allows.
+/// There is no offer, none allows the receive's `our_to_self_delay`, none serves the amount or
+/// lasts as long as the invoice, or the cheapest asks more than `limit` allows.
 pub fn choose<T>(
     amount: Msat,
     expiry: Duration,
     limit: MaxLiquidityFee,
-    delay: ToSelfDelay,
     offers: Vec<(Quote, T)>,
 ) -> Result<T, Refusal> {
-    let Some(max_delay) = offers
-        .iter()
-        .map(|(quote, _)| quote.max_client_to_self_delay)
-        .max()
-    else {
-        return Err(Refusal::NoQuotes);
-    };
-    // Same predicate as LDK Node's `allows_to_self_delay` (spec 00, Evidence).
-    let allowed: Vec<_> = offers
-        .into_iter()
-        .filter(|(quote, _)| u32::from(delay.blocks()) <= quote.max_client_to_self_delay)
-        .collect();
+    let (allowed, max_rejected) = offers.into_iter().fold(
+        (Vec::new(), None::<(ToSelfDelay, u32)>),
+        |(mut allowed, max_rejected), (quote, offer)| match quote.to_self_delay.0 {
+            DelaySupport::Allowed => {
+                allowed.push((quote, offer));
+                (allowed, max_rejected)
+            }
+            DelaySupport::TooHigh { delay, max } => {
+                let best = match max_rejected {
+                    Some((_, best_max)) if best_max >= max => max_rejected,
+                    _ => Some((delay, max)),
+                };
+                (allowed, best)
+            }
+        },
+    );
     if allowed.is_empty() {
-        return Err(Refusal::ToSelfDelayTooHigh {
-            delay,
-            max: max_delay,
-        });
+        return Err(max_rejected.map_or(Refusal::NoQuotes, |(delay, max)| {
+            Refusal::ToSelfDelayTooHigh { delay, max }
+        }));
     }
     let sizes: BTreeSet<_> = allowed.iter().map(|(quote, _)| quote.sizes).collect();
     let serving: Vec<_> = allowed
@@ -170,7 +201,7 @@ mod tests {
             max: Msat(1_000_000),
         },
         longest_expiry: HOUR,
-        max_client_to_self_delay: 1_440,
+        to_self_delay: ToSelfDelaySupport::allowed(),
     };
 
     const LARGE: PaymentSizes = PaymentSizes {
@@ -184,7 +215,7 @@ mod tests {
             proportional: Ppm(1_000_000),
             total: Some(Msat(limit)),
         };
-        choose(Msat(amount), HOUR, limit, ToSelfDelay::default(), offers)
+        choose(Msat(amount), HOUR, limit, offers)
     }
 
     #[test]
@@ -235,13 +266,7 @@ mod tests {
         };
         let chosen = |amount, proportional| {
             let offers = vec![(quote(proportional), ())];
-            choose(
-                Msat(amount),
-                HOUR,
-                MaxLiquidityFee::default(),
-                ToSelfDelay::default(),
-                offers,
-            )
+            choose(Msat(amount), HOUR, MaxLiquidityFee::default(), offers)
         };
         for amount in 500_000..500_050 {
             assert_eq!(chosen(amount, 20_000), Ok(()), "{amount}");
@@ -339,11 +364,21 @@ mod tests {
     }
 
     #[test]
+    fn too_high_only_represents_a_max_below_our_to_self_delay() {
+        let delay = ToSelfDelay::default();
+        let blocks = u32::from(delay.blocks());
+        assert!(ToSelfDelaySupport::too_high(delay, blocks - 1).is_some());
+        assert_eq!(ToSelfDelaySupport::too_high(delay, blocks), None);
+        assert_eq!(ToSelfDelaySupport::too_high(delay, blocks + 1), None);
+    }
+
+    #[test]
     fn a_quote_below_our_to_self_delay_is_skipped_for_one_that_allows_it() {
+        let delay = ToSelfDelay::default();
         let tight = Quote {
             min_fee: Msat(0),
             proportional: Ppm(0),
-            max_client_to_self_delay: 1_439,
+            to_self_delay: ToSelfDelaySupport::too_high(delay, 1_439).unwrap(),
             ..QUOTE
         };
         assert_eq!(chosen(500_000, 5_000, &[tight, QUOTE]), Ok(1));
@@ -353,11 +388,11 @@ mod tests {
     fn a_menu_below_our_to_self_delay_names_ours_and_the_highest_allowed() {
         let delay = ToSelfDelay::default();
         let lower = Quote {
-            max_client_to_self_delay: 144,
+            to_self_delay: ToSelfDelaySupport::too_high(delay, 144).unwrap(),
             ..QUOTE
         };
         let higher = Quote {
-            max_client_to_self_delay: 1_439,
+            to_self_delay: ToSelfDelaySupport::too_high(delay, 1_439).unwrap(),
             ..QUOTE
         };
         assert_eq!(
@@ -366,17 +401,25 @@ mod tests {
         );
     }
 
+    fn any_delay_support(delay: ToSelfDelay) -> impl Strategy<Value = ToSelfDelaySupport> {
+        prop_oneof![
+            Just(ToSelfDelaySupport::allowed()),
+            (0..u32::from(delay.blocks()))
+                .prop_map(move |max| ToSelfDelaySupport::too_high(delay, max).unwrap()),
+        ]
+    }
+
     /// Amounts, sizes, fees, expiries and delays in ranges that overlap, so every outcome is reached.
-    fn any_quote() -> impl Strategy<Value = Quote> {
+    fn any_quote(delay: ToSelfDelay) -> impl Strategy<Value = Quote> {
         (
             0..20_000_u64,
             0..50_000_u32,
             (0..2_000_000_u64, 0..2_000_000_u64),
             0..7_200_u64,
-            0..3_000_u32,
+            any_delay_support(delay),
         )
             .prop_map(
-                |(min_fee, proportional, (one, other), expiry, max_client_to_self_delay)| Quote {
+                |(min_fee, proportional, (one, other), expiry, to_self_delay)| Quote {
                     min_fee: Msat(min_fee),
                     proportional: Ppm(proportional),
                     sizes: PaymentSizes {
@@ -384,7 +427,7 @@ mod tests {
                         max: Msat(one.max(other)),
                     },
                     longest_expiry: Duration::from_secs(expiry),
-                    max_client_to_self_delay,
+                    to_self_delay,
                 },
             )
     }
@@ -434,72 +477,90 @@ mod tests {
         })
     }
 
+    fn wide_quote(delay: ToSelfDelay) -> impl Strategy<Value = Quote> {
+        (
+            any::<(u64, u32, Duration)>(),
+            any_delay_support(delay),
+            any_sizes(),
+        )
+            .prop_map(
+                |((min_fee, proportional, longest_expiry), to_self_delay, sizes)| Quote {
+                    min_fee: Msat(min_fee),
+                    proportional: Ppm(proportional),
+                    sizes,
+                    longest_expiry,
+                    to_self_delay,
+                },
+            )
+    }
+
     /// A receive, often at a quote's sizes' ends, longest expiry or fee; else small or wide.
     fn any_receive()
     -> impl Strategy<Value = (Msat, Duration, MaxLiquidityFee, ToSelfDelay, Vec<Quote>)> {
-        let quotes = |len| proptest::collection::vec(any_quote(), len);
-        let near = || {
-            (0..2_000_000_u64, 0..7_200_u64, any_limit(), any_delay()).prop_map(
-                |(amount, expiry, limit, delay)| {
-                    (Msat(amount), Duration::from_secs(expiry), limit, delay)
-                },
-            )
+        let near_params = || {
+            (0..2_000_000_u64, 0..7_200_u64, any_limit()).prop_map(|(amount, expiry, limit)| {
+                (Msat(amount), Duration::from_secs(expiry), limit)
+            })
         };
-        let edge = (
-            near(),
-            any::<proptest::sample::Index>(),
-            0..3_u8,
-            any::<bool>(),
-            any::<bool>(),
-            quotes(1..6),
-        )
-            .prop_map(
-                |((amount, expiry, limit, delay), index, end, lasting, at_fee, quotes)| {
-                    let quote = quotes[index.index(quotes.len())];
-                    let amount = match end {
-                        0 => quote.sizes.min,
-                        1 => quote.sizes.max,
-                        _ => amount,
-                    };
-                    let expiry = if lasting {
-                        quote.longest_expiry
-                    } else {
-                        expiry
-                    };
-                    let limit = if at_fee {
-                        MaxLiquidityFee {
-                            proportional: Ppm(1_000_000),
-                            total: Some(blip52_fee(&quote, amount)),
-                        }
-                    } else {
-                        limit
-                    };
-                    (amount, expiry, limit, delay, quotes)
-                },
-            );
-        let wide_quote = (any::<(u64, u32, Duration, u32)>(), any_sizes()).prop_map(
-            |((min_fee, proportional, longest_expiry, max_client_to_self_delay), sizes)| Quote {
-                min_fee: Msat(min_fee),
-                proportional: Ppm(proportional),
-                sizes,
-                longest_expiry,
-                max_client_to_self_delay,
-            },
-        );
-        let wide = (
-            any::<(u64, Duration, u32, Option<u64>)>(),
-            (ToSelfDelay::MIN..=u16::MAX).prop_map(|blocks| ToSelfDelay::new(blocks).unwrap()),
-            proptest::collection::vec(wide_quote, 0..6),
-        )
-            .prop_map(|((amount, expiry, proportional, total), delay, quotes)| {
-                let limit = MaxLiquidityFee {
-                    proportional: Ppm(proportional),
-                    total: total.map(Msat),
-                };
-                (Msat(amount), expiry, limit, delay, quotes)
+        let edge = any_delay().prop_flat_map(move |delay| {
+            (
+                near_params(),
+                any::<proptest::sample::Index>(),
+                0..3_u8,
+                any::<bool>(),
+                any::<bool>(),
+                proptest::collection::vec(any_quote(delay), 1..6),
+            )
+                .prop_map(
+                    move |((amount, expiry, limit), index, end, lasting, at_fee, quotes)| {
+                        let quote = quotes[index.index(quotes.len())];
+                        let amount = match end {
+                            0 => quote.sizes.min,
+                            1 => quote.sizes.max,
+                            _ => amount,
+                        };
+                        let expiry = if lasting {
+                            quote.longest_expiry
+                        } else {
+                            expiry
+                        };
+                        let limit = if at_fee {
+                            MaxLiquidityFee {
+                                proportional: Ppm(1_000_000),
+                                total: Some(blip52_fee(&quote, amount)),
+                            }
+                        } else {
+                            limit
+                        };
+                        (amount, expiry, limit, delay, quotes)
+                    },
+                )
+        });
+        let wide = (ToSelfDelay::MIN..=u16::MAX)
+            .prop_map(|blocks| ToSelfDelay::new(blocks).unwrap())
+            .prop_flat_map(|delay| {
+                (
+                    any::<(u64, Duration, u32, Option<u64>)>(),
+                    proptest::collection::vec(wide_quote(delay), 0..6),
+                )
+                    .prop_map(
+                        move |((amount, expiry, proportional, total), quotes)| {
+                            let limit = MaxLiquidityFee {
+                                proportional: Ppm(proportional),
+                                total: total.map(Msat),
+                            };
+                            (Msat(amount), expiry, limit, delay, quotes)
+                        },
+                    )
             });
-        let near = (near(), quotes(0..6)).prop_map(|((amount, expiry, limit, delay), quotes)| {
-            (amount, expiry, limit, delay, quotes)
+        let near = any_delay().prop_flat_map(move |delay| {
+            (
+                near_params(),
+                proptest::collection::vec(any_quote(delay), 0..6),
+            )
+                .prop_map(move |((amount, expiry, limit), quotes)| {
+                    (amount, expiry, limit, delay, quotes)
+                })
         });
         prop_oneof![2 => near, 3 => edge, 1 => wide]
     }
@@ -534,7 +595,7 @@ mod tests {
             let offers = quotes.iter().copied().zip(0..).collect();
             let allowed: Vec<_> = quotes
                 .iter()
-                .filter(|quote| u32::from(delay.blocks()) <= quote.max_client_to_self_delay)
+                .filter(|quote| quote.to_self_delay == ToSelfDelaySupport::allowed())
                 .collect();
             let allowed_sizes: BTreeSet<_> = allowed.iter().map(|quote| quote.sizes).collect();
             let serving: Vec<_> =
@@ -545,7 +606,7 @@ mod tests {
                 .map(|quote| blip52_fee(quote, amount))
                 .collect();
             let cheapest = fees.iter().min().copied();
-            match choose(amount, expiry, limit, delay, offers) {
+            match choose(amount, expiry, limit, offers) {
                 Err(Refusal::AmountOutsideSizes { sizes }) => {
                     prop_assert!(!allowed.is_empty() && serving.is_empty());
                     prop_assert_eq!(sizes, allowed_sizes);
@@ -567,13 +628,19 @@ mod tests {
                 Err(Refusal::ToSelfDelayTooHigh { delay: refused, max }) => {
                     prop_assert_eq!(refused, delay);
                     prop_assert!(!quotes.is_empty() && allowed.is_empty());
-                    let highest = quotes.iter().map(|quote| quote.max_client_to_self_delay).max();
+                    let highest = quotes
+                        .iter()
+                        .filter_map(|quote| match quote.to_self_delay.0 {
+                            DelaySupport::Allowed => None,
+                            DelaySupport::TooHigh { max, .. } => Some(max),
+                        })
+                        .max();
                     prop_assert_eq!(Some(max), highest);
                     prop_assert!(u32::from(delay.blocks()) > max);
                 }
                 Ok(index) => {
                     let bought = quotes[index];
-                    prop_assert!(u32::from(delay.blocks()) <= bought.max_client_to_self_delay);
+                    prop_assert_eq!(bought.to_self_delay, ToSelfDelaySupport::allowed());
                     prop_assert!(serves(bought.sizes, amount));
                     prop_assert!(bought.longest_expiry >= expiry);
                     prop_assert_eq!(Some(blip52_fee(&bought, amount)), cheapest);
@@ -587,9 +654,9 @@ mod tests {
             amount in 0..2_000_000_u64,
             expiry in 0..7_200_u64,
             limit in any_limit(),
-            delay in any_delay(),
             more in (0..50_000_u32, proptest::option::of(0..20_000_u64)),
-            quotes in proptest::collection::vec(any_quote(), 0..6),
+            quotes in any_delay()
+                .prop_flat_map(|delay| proptest::collection::vec(any_quote(delay), 0..6)),
         ) {
             let (amount, expiry) = (Msat(amount), Duration::from_secs(expiry));
             let looser = MaxLiquidityFee {
@@ -597,8 +664,8 @@ mod tests {
                 total: limit.total.zip(more.1).map(|(total, more)| Msat(total.0 + more)),
             };
             let offers = || quotes.iter().copied().zip(0..).collect::<Vec<(Quote, usize)>>();
-            if let Ok(bought) = choose(amount, expiry, limit, delay, offers()) {
-                prop_assert_eq!(choose(amount, expiry, looser, delay, offers()), Ok(bought));
+            if let Ok(bought) = choose(amount, expiry, limit, offers()) {
+                prop_assert_eq!(choose(amount, expiry, looser, offers()), Ok(bought));
             }
         }
     }

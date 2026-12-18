@@ -25,8 +25,8 @@ impl StatusError {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GraphSize {
-    pub nodes: usize,
-    pub channels: usize,
+    pub nodes: u64,
+    pub channels: u64,
 }
 
 /// Sync timestamps since the Unix epoch, each `None` until synced or applied.
@@ -88,8 +88,8 @@ impl Wallet {
             let peers = node.list_peers();
             let graph = node.network_graph();
             let size = GraphSize {
-                nodes: graph.list_nodes().len(),
-                channels: graph.list_channels().len(),
+                nodes: graph.node_count(),
+                channels: graph.channel_count(),
             };
             snapshot(&status, &peers, lsp, size)
         })

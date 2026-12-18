@@ -692,15 +692,15 @@ its BOLT11 send, read on 2026-11-19, and the lines cited at LDK Node
   (`setup_logger`, `src/builder.rs:2828-2856`), and
   `Builder::set_log_facade_logger` (`src/builder.rs:637-640`) routes logs
   to the `log` crate facade instead.
-- Read 2026-12-18, at LDK Node `cc477bc`. `Node::status`
+- Read 2026-12-18, at LDK Node `6372e94`. `Node::status`
   (`src/lib.rs:1099-1130`, `NodeStatus` at `3364-3400`) reports
   `is_running`, the last successful Lightning and on-chain wallet sync
   timestamps, and the generation timestamp of the last applied RGS
   snapshot (`latest_rgs_snapshot_timestamp`); `Node::list_peers`
   (`src/lib.rs:3165-3204`) returns known peers with
-  `PeerDetails::is_connected`; `NetworkGraph::list_nodes` and
-  `list_channels` (`src/graph.rs:37-49`) return the graph's node and
-  channel lists.
+  `PeerDetails::is_connected`; `NetworkGraph::node_count` (`src/graph.rs:57-59`)
+  and `channel_count` (`42-44`) return the graph's node and channel counts
+  directly.
 - Read 2026-12-18, at LDK Node `cc477bc`. `BackgroundSyncConfig::default`
   sets `onchain_wallet_sync_interval_secs` to
   `DEFAULT_BDK_WALLET_SYNC_INTERVAL_SECS` (80 s, `src/config.rs:30,

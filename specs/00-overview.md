@@ -1480,7 +1480,7 @@ read on 2026-11-22 or later say so.
   `>= BREAKDOWN_TIMEOUT` (`lightning/src/ln/channel.rs:4312, 4816`), while an
   opener caps its peer's delay at `min(their_to_self_delay,
   MAX_LOCAL_BREAKDOWN_TIMEOUT)` (`channel.rs:5344`, default 2,016 at
-  `util/config.rs:401, 415`). At LDK Node `cc477bc`,
+  `util/config.rs:401, 415`). At LDK Node `6372e94`,
   `Config::our_to_self_delay` (`src/config.rs:426`) overrides
   `channel_handshake_config.our_to_self_delay` (`src/config.rs:679-681`),
   `Builder` rejects values below `BREAKDOWN_TIMEOUT` with
@@ -1489,12 +1489,14 @@ read on 2026-11-22 or later say so.
   `max_client_to_self_delay` (`src/liquidity/service/lsps2.rs:1361-1368`),
   `allows_to_self_delay` checks
   `u32::from(our_to_self_delay) <= params.max_client_to_self_delay`
-  (`src/liquidity/client/lsps2/state.rs:531-535`),
+  (`src/liquidity/client/lsps2/state.rs:531-535`), exposed publicly as
+  `LSPS2Offer::allows_to_self_delay`
+  (`src/liquidity/client/lsps2/mod.rs:187-189`),
   `Bolt11Payment::lsps2_offers` (`src/payment/bolt11.rs:704-711`, delegating
-  to `LSPS2Client::lsps2_offers` at `src/liquidity/client/lsps2/mod.rs:466-479`)
+  to `LSPS2Client::lsps2_offers` at `src/liquidity/client/lsps2/mod.rs:477-490`)
   returns the menu unfiltered, and `buy_offer` rejects an offer failing
   `allows_our_to_self_delay` with `Error::LiquidityToSelfDelayTooHigh`
-  (`src/liquidity/client/lsps2/mod.rs:494-501`, `src/error.rs:141`).
+  (`src/liquidity/client/lsps2/mod.rs:505-512`, `src/error.rs:141`).
 
 ## Open Questions
 

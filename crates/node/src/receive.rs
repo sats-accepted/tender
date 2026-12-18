@@ -16,7 +16,7 @@ use tender_core::amount::{Msat, Ppm};
 use tender_core::error::ErrorKind;
 use tender_core::fee_limit::MaxLiquidityFee;
 use tender_core::invoice::{Paid, deadline};
-use tender_core::quote::{PaymentSizes, Quote, Refusal, choose};
+use tender_core::quote::{PaymentSizes, Quote, Refusal, ToSelfDelaySupport, choose};
 use tender_core::to_self_delay::ToSelfDelay;
 use tokio::task::JoinError;
 
@@ -191,9 +191,14 @@ pub(crate) fn payments(node: &Node) -> Result<Vec<PaymentDetails>, NodeError> {
 /// What `offer` asks, in the core's terms, or `None` when it expires too soon to back an invoice.
 /// Its longest expiry is in whole minutes, so one a refusal names outlives the seconds a retry
 /// takes when the LSP dates each quote from its request.
-fn quote(offer: &LSPS2Offer) -> Option<Quote> {
+fn quote(offer: &LSPS2Offer, delay: ToSelfDelay) -> Option<Quote> {
     let params = &offer.opening_fee_params;
     let minutes = offer.max_invoice_expiry_secs()? / 60;
+    let to_self_delay = if offer.allows_to_self_delay(delay.blocks()) {
+        ToSelfDelaySupport::allowed()
+    } else {
+        ToSelfDelaySupport::too_high(delay, params.max_client_to_self_delay)?
+    };
     (minutes > 0).then(|| Quote {
         min_fee: Msat(params.min_fee_msat),
         proportional: Ppm(params.proportional),
@@ -202,7 +207,7 @@ fn quote(offer: &LSPS2Offer) -> Option<Quote> {
             max: Msat(params.max_payment_size_msat),
         },
         longest_expiry: Duration::from_mins(minutes),
-        max_client_to_self_delay: params.max_client_to_self_delay,
+        to_self_delay,
     })
 }
 
@@ -236,8 +241,8 @@ fn bought(
         let offers = bolt11.lsps2_offers().map_err(failed)?;
         let offers = offers
             .into_iter()
-            .filter_map(|offer| Some((quote(&offer)?, offer)));
-        let offer = choose(amount, expiry, limit, delay, offers.collect())
+            .filter_map(|offer| Some((quote(&offer, delay)?, offer)));
+        let offer = choose(amount, expiry, limit, offers.collect())
             .map_err(|source| ReceiveError::Quote { amount, source })?;
         bolt11
             .receive_via_jit_channel_with_offer(amount.0, description, expiry_secs, offer)
@@ -443,7 +448,8 @@ mod tests {
 
     #[test]
     fn an_offer_is_a_quote_whose_longest_expiry_is_whole_minutes() {
-        let quote = quote(&offer("2999-01-01T00:00:30Z")).unwrap();
+        let delay = ToSelfDelay::default();
+        let quote = quote(&offer("2999-01-01T00:00:30Z"), delay).unwrap();
         assert_eq!(quote.longest_expiry.as_secs() % 60, 0);
         let expected = Quote {
             min_fee: Msat(1),
@@ -453,14 +459,34 @@ mod tests {
                 max: Msat(6),
             },
             longest_expiry: quote.longest_expiry,
-            max_client_to_self_delay: 4,
+            to_self_delay: ToSelfDelaySupport::too_high(delay, 4).unwrap(),
         };
         assert_eq!(quote, expected);
     }
 
     #[test]
+    fn an_offers_to_self_delay_support_follows_ldk_nodes_check() {
+        let delay = ToSelfDelay::default();
+        let with_max = |max| {
+            let mut offer = offer("2999-01-01T00:00:30Z");
+            offer.opening_fee_params.max_client_to_self_delay = max;
+            quote(&offer, delay).unwrap().to_self_delay
+        };
+        let blocks = u32::from(delay.blocks());
+        assert_eq!(
+            with_max(blocks - 1),
+            ToSelfDelaySupport::too_high(delay, blocks - 1).unwrap()
+        );
+        assert_eq!(with_max(blocks), ToSelfDelaySupport::allowed());
+        assert_eq!(with_max(blocks + 1), ToSelfDelaySupport::allowed());
+    }
+
+    #[test]
     fn an_offer_that_has_expired_is_no_quote() {
-        assert_eq!(quote(&offer("2020-01-01T00:00:00Z")), None);
+        assert_eq!(
+            quote(&offer("2020-01-01T00:00:00Z"), ToSelfDelay::default()),
+            None
+        );
     }
 
     /// How a buy whose attempts end as `attempts` say ends, and how many it took.

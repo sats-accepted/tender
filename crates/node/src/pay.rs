@@ -10,7 +10,7 @@ use std::time::Duration;
 use ldk_node::lightning::events::PaymentFailureReason;
 use ldk_node::lightning::ln::channelmanager::PaymentId;
 use ldk_node::lightning::routing::router::RouteParametersConfig;
-use ldk_node::lightning_invoice::{Bolt11Invoice, Currency};
+use ldk_node::lightning_invoice::{Bolt11Invoice, Currency, ParseOrSemanticError};
 use ldk_node::lightning_types::payment::PaymentHash;
 use ldk_node::payment::{PaymentDetails, PaymentDirection, PaymentStatus};
 use ldk_node::{Node, NodeError};
@@ -19,6 +19,7 @@ use tender_core::error::ErrorKind;
 use tender_core::fee_limit::MaxRoutingFee;
 use tender_core::network::Network;
 use tender_core::send::{self, Amount, AmountError};
+use tokio::runtime::Handle;
 use tokio::task::{JoinError, JoinHandle};
 
 use crate::store::{Store, StoreError};
@@ -78,6 +79,34 @@ impl FromStr for Reason {
             .find(|reason| reason.code() == code)
             .ok_or_else(|| NotReason(code.to_string()))
     }
+}
+
+/// Parsing a BOLT11 invoice off the async worker threads failed.
+#[derive(Debug, thiserror::Error)]
+pub enum ParseInvoiceError {
+    #[error("the invoice does not parse")]
+    Invalid(#[source] ParseOrSemanticError),
+    #[error("parsing the invoice: the runtime shut down")]
+    Shutdown(#[source] JoinError),
+}
+
+impl ParseInvoiceError {
+    pub fn kind(&self) -> ErrorKind {
+        match self {
+            Self::Invalid(_) => ErrorKind::Rule,
+            Self::Shutdown(_) => ErrorKind::Transient,
+        }
+    }
+}
+
+async fn parse_invoice_on(
+    runtime: &Handle,
+    raw: String,
+) -> Result<Bolt11Invoice, ParseInvoiceError> {
+    joined(runtime.spawn_blocking(move || Bolt11Invoice::from_str(raw.trim())))
+        .await
+        .map_err(ParseInvoiceError::Shutdown)?
+        .map_err(ParseInvoiceError::Invalid)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -410,6 +439,15 @@ impl Wallet {
                 .err()
                 .filter(|error| *error != NodeError::NotRunning && !snapshot_applied(&node))
         })
+    }
+
+    /// Parses a BOLT11 invoice on the blocking pool, trimming surrounding whitespace.
+    ///
+    /// # Errors
+    ///
+    /// The text is not a valid BOLT11 invoice, or the runtime shuts down.
+    pub async fn parse_invoice(&self, raw: String) -> Result<Bolt11Invoice, ParseInvoiceError> {
+        parse_invoice_on(&self.runtime, raw).await
     }
 
     /// The send to the invoice for `payment_hash`, as the node's store has it, with why its
@@ -870,5 +908,42 @@ mod tests {
             send(Some(NodeError::GossipUpdateTimeout), NodeError::NotRunning),
             PayError::NotRunning { .. }
         ));
+    }
+
+    #[test]
+    fn parse_invoice_trims_and_parses_on_the_blocking_pool() {
+        use ldk_node::bitcoin::secp256k1::{Secp256k1, SecretKey};
+        use ldk_node::lightning_invoice::InvoiceBuilder;
+        use ldk_node::lightning_types::payment::PaymentSecret;
+
+        let secp = Secp256k1::new();
+        let key = SecretKey::from_slice(&[0x42; 32]).unwrap();
+        let expected = InvoiceBuilder::new(Currency::Regtest)
+            .description("coffee".to_string())
+            .payment_hash(HASH)
+            .payment_secret(PaymentSecret([8; 32]))
+            .current_timestamp()
+            .min_final_cltv_expiry_delta(144)
+            .build_signed(|digest| secp.sign_ecdsa_recoverable(digest, &key))
+            .unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let parsed = parse_invoice_on(runtime.handle(), format!("  {expected}\n"))
+                .await
+                .unwrap();
+            assert_eq!(parsed, expected);
+
+            let invalid = parse_invoice_on(runtime.handle(), "lnbcrt1nonsense".to_string())
+                .await
+                .unwrap_err();
+            assert!(matches!(invalid, ParseInvoiceError::Invalid(_)));
+            assert_eq!(invalid.kind(), ErrorKind::Rule);
+        });
+        assert_eq!(
+            ParseInvoiceError::Shutdown(crate::cancelled()).kind(),
+            ErrorKind::Transient
+        );
     }
 }

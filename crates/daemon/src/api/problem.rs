@@ -19,8 +19,8 @@ use tender_core::quote::{PaymentSizes, Refusal};
 use tender_core::report::chain;
 use tender_core::to_self_delay::ToSelfDelay;
 use tender_node::{
-    AddressError, BalanceError, ChannelsError, Currency, InvoiceError, PayError, PaymentHash,
-    ReceiveError,
+    AddressError, BalanceError, ChannelsError, Currency, InvoiceError, ParseInvoiceError, PayError,
+    PaymentHash, ReceiveError,
 };
 
 /// Maps the library's failure kind to its HTTP status.
@@ -593,6 +593,19 @@ impl From<ReceiveError> for Problem {
     }
 }
 
+impl From<ParseInvoiceError> for Problem {
+    fn from(error: ParseInvoiceError) -> Self {
+        match &error {
+            ParseInvoiceError::Invalid(source) => {
+                Self::http_because(HttpProblem::InvoiceUnparseable, source)
+            }
+            ParseInvoiceError::Shutdown(_) => {
+                Self::wallet(WalletProblem::Stopping, error.kind(), &error)
+            }
+        }
+    }
+}
+
 impl From<PayError> for Problem {
     fn from(error: PayError) -> Self {
         let problem = |kind| Self::wallet(kind, error.kind(), &error);
@@ -936,5 +949,24 @@ mod tests {
         .details();
         assert_eq!(details.status, 500);
         assert_eq!(details.kind, "/problems/invoice-unrecorded");
+    }
+
+    #[test]
+    fn an_unparseable_invoice_is_bad_request_and_shutdown_is_stopping() {
+        let invalid = "lnbcrt1nonsense"
+            .parse::<tender_node::Bolt11Invoice>()
+            .unwrap_err();
+        let expected_cause = invalid.to_string();
+        let bad = Problem::from(ParseInvoiceError::Invalid(invalid)).details();
+        assert_eq!(bad.status, 400);
+        assert_eq!(bad.kind, "/problems/invoice-unparseable");
+        assert_eq!(
+            bad.causes.first().map(String::as_str),
+            Some(expected_cause.as_str())
+        );
+
+        let stopping = Problem::from(ParseInvoiceError::Shutdown(cancelled())).details();
+        assert_eq!(stopping.status, 503);
+        assert_eq!(stopping.kind, "/problems/stopping");
     }
 }

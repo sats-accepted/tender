@@ -1,7 +1,5 @@
 //! Spec 01, The API: `/payments`, the wallet's sends, each to one invoice.
 
-use std::str::FromStr;
-
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::header::LOCATION;
@@ -11,7 +9,7 @@ use tender_api::{
 };
 use tender_core::amount::Msat;
 use tender_core::fee_limit::MaxRoutingFee;
-use tender_node::{Attempt, Bolt11Invoice, Payment, PaymentHash, SendState};
+use tender_node::{Attempt, Payment, PaymentHash, SendState};
 
 use super::Served;
 use super::body::Body;
@@ -63,8 +61,7 @@ pub(super) async fn create(
     State(served): State<Served>,
     Body(request): Body<NewPayment>,
 ) -> Result<(StatusCode, [(HeaderName, String); 1], Json<PaymentResource>), Problem> {
-    let invoice = Bolt11Invoice::from_str(request.bolt11.trim())
-        .map_err(|error| Problem::http_because(HttpProblem::InvoiceUnparseable, &error))?;
+    let invoice = served.wallet.parse_invoice(request.bolt11).await?;
     let max_fee = request
         .max_routing_fee_msat
         .as_ref()
@@ -116,6 +113,8 @@ pub(super) async fn read(
 
 #[cfg(test)]
 mod tests {
+    use std::str::FromStr;
+
     use super::*;
 
     fn read(state: SendState) -> serde_json::Value {

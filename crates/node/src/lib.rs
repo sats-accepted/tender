@@ -45,7 +45,7 @@ use ldk_node::{BuildError, Builder, ChannelDetails, Node};
 pub use ldk_node::{NodeError, bitcoin, io};
 pub use lock::LockError;
 pub use mnemonic::{EntropyError, Mnemonic, PhraseError, ReadMnemonicError, WriteMnemonicError};
-pub use pay::{Attempt, NotReason, PayError, Payment, Reason, SendState};
+pub use pay::{Attempt, NotReason, ParseInvoiceError, PayError, Payment, Reason, SendState};
 pub use receive::ReceiveError;
 pub use settings::{
     DataDir, EsploraLimits, EsploraSyncConcurrency, EsploraUrl, LogFilePath, LogSink, Lsp,

@@ -280,7 +280,7 @@ fn seed(scale: usize, runtime: &tokio::runtime::Handle) -> Seeded {
     builder.set_chain_source_esplora("http://127.0.0.1:1".to_string(), None);
     let node = builder.build(entropy).unwrap();
 
-    let stored_invoices = store.invoices().unwrap().len();
+    let stored_invoices = store.all_invoices().unwrap().len();
     let (list_pages, listed_payments) = page_count(&node);
     assert_eq!(listed_payments, scale);
     assert_eq!(stored_invoices, scale + OPEN_INVOICES + DUE_INVOICES);

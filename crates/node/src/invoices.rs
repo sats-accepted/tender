@@ -8,7 +8,8 @@ use std::time::{Duration, SystemTime, SystemTimeError, UNIX_EPOCH};
 
 use ldk_node::lightning::ln::channelmanager::PaymentId;
 use ldk_node::lightning_invoice::{
-    Bolt11Invoice, Bolt11InvoiceDescriptionRef, ParseOrSemanticError,
+    Bolt11Invoice, Bolt11InvoiceDescriptionRef, DEFAULT_EXPIRY_TIME, ParseOrSemanticError,
+    SignedRawBolt11Invoice,
 };
 use ldk_node::lightning_types::payment::PaymentHash;
 use ldk_node::payment::PaymentDetails;
@@ -19,7 +20,7 @@ use tokio::task::JoinError;
 
 use crate::Wallet;
 use crate::receive::{Arrival, claimed_ids, find_arrival, payments, probe_arrival};
-use crate::store::{InvoiceRow, Store, StoreError};
+use crate::store::{FailureUpdate, InvoiceRow, Store, StoreError};
 use crate::wait::{FailedBack, NotFailedBack};
 
 /// Non-authoritative `PaymentHash -> PaymentId` cache; misses fall back to LDK Node's store.
@@ -143,16 +144,27 @@ impl InvoiceState {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Invoice {
     bolt11: Bolt11Invoice,
+    raw: String,
     state: InvoiceState,
 }
 
 impl Invoice {
     pub fn new(bolt11: Bolt11Invoice, state: InvoiceState) -> Self {
-        Self { bolt11, state }
+        let raw = bolt11.to_string();
+        Self { bolt11, raw, state }
+    }
+
+    pub(crate) fn from_raw(bolt11: Bolt11Invoice, raw: String, state: InvoiceState) -> Self {
+        Self { bolt11, raw, state }
     }
 
     pub fn bolt11(&self) -> &Bolt11Invoice {
         &self.bolt11
+    }
+
+    /// The BOLT11 text as stored or encoded.
+    pub fn as_str(&self) -> &str {
+        &self.raw
     }
 
     pub fn state(&self) -> InvoiceState {
@@ -175,11 +187,12 @@ pub(crate) fn record(store: &Store, invoice: &Bolt11Invoice) -> Result<(), Store
     store.add_invoice(invoice.payment_hash(), &invoice.to_string())
 }
 
-/// The invoice recorded for `payment_hash`, and the failure recorded with it; blocking.
+/// The invoice recorded for `payment_hash`, its stored BOLT11 text, and the failure recorded
+/// with it; blocking.
 fn recorded(
     store: &Store,
     payment_hash: PaymentHash,
-) -> Result<Option<(Bolt11Invoice, Option<FailedBack>)>, InvoiceError> {
+) -> Result<Option<(Bolt11Invoice, String, Option<FailedBack>)>, InvoiceError> {
     let Some(InvoiceRow { bolt11, failure }) =
         store.invoice(payment_hash).map_err(InvoiceError::Store)?
     else {
@@ -188,8 +201,8 @@ fn recorded(
     let text = |bytes: Vec<u8>| {
         String::from_utf8(bytes).map_err(|_| InvoiceError::NotText { payment_hash })
     };
-    let (bolt11, failure) = (text(bolt11)?, failure.map(text).transpose()?);
-    let invoice = Bolt11Invoice::from_str(&bolt11).map_err(|source| InvoiceError::Corrupt {
+    let (raw, failure) = (text(bolt11)?, failure.map(text).transpose()?);
+    let invoice = Bolt11Invoice::from_str(&raw).map_err(|source| InvoiceError::Corrupt {
         payment_hash,
         source,
     })?;
@@ -207,7 +220,67 @@ fn recorded(
             payment_hash,
             source,
         })?;
-    Ok(Some((invoice, failure)))
+    Ok(Some((invoice, raw, failure)))
+}
+
+/// Validates a stored invoice row with the same full checks as [`recorded`]: UTF-8, BOLT11
+/// syntax, semantic and signature checks, `payment_hash` equality, and `failure` parsing.
+fn parse_valid_row(
+    payment_hash: PaymentHash,
+    InvoiceRow { bolt11, failure }: InvoiceRow,
+) -> Option<(Bolt11Invoice, Option<FailedBack>)> {
+    let raw = String::from_utf8(bolt11).ok()?;
+    let invoice = Bolt11Invoice::from_str(&raw).ok()?;
+    if invoice.payment_hash() != payment_hash {
+        return None;
+    }
+    let failure = match failure {
+        None => None,
+        Some(bytes) => Some(String::from_utf8(bytes).ok()?.parse().ok()?),
+    };
+    Some((invoice, failure))
+}
+
+/// Duration since the Unix epoch when `signed` expires, matching `Bolt11Invoice::expires_at`.
+fn signed_expires_at(signed: &SignedRawBolt11Invoice) -> Option<Duration> {
+    let expiry = signed
+        .expiry_time()
+        .map_or(Duration::from_secs(DEFAULT_EXPIRY_TIME), |expiry| {
+            *expiry.as_duration()
+        });
+    signed
+        .raw_invoice()
+        .data
+        .timestamp
+        .as_duration_since_epoch()
+        .checked_add(expiry)
+}
+
+/// The watch deadline of a stored row at `now`, skipping already-expired rows before running
+/// ECDSA signature and semantic checks on rows that would be watched.
+fn open_deadline_of(
+    payment_hash: PaymentHash,
+    InvoiceRow { bolt11, failure }: InvoiceRow,
+    now: Duration,
+) -> Option<Duration> {
+    let raw = String::from_utf8(bolt11).ok()?;
+    let signed = SignedRawBolt11Invoice::from_str(&raw).ok()?;
+    if signed.payment_hash() != Some(&payment_hash) {
+        return None;
+    }
+    let ends = signed_expires_at(&signed).and_then(deadline)?;
+    if now > ends {
+        return None;
+    }
+    let invoice = Bolt11Invoice::from_signed(signed).ok()?;
+    if invoice.payment_hash() != payment_hash {
+        return None;
+    }
+    if let Some(bytes) = failure {
+        let text = String::from_utf8(bytes).ok()?;
+        text.parse::<FailedBack>().ok()?;
+    }
+    Some(ends)
 }
 
 /// The state now of the recorded invoice `bolt11`; blocking.
@@ -248,11 +321,11 @@ pub(crate) fn read(
     payment_ids: &PaymentIds,
     payment_hash: PaymentHash,
 ) -> Result<Option<Invoice>, InvoiceError> {
-    let Some((bolt11, failure)) = recorded(store, payment_hash)? else {
+    let Some((bolt11, raw, failure)) = recorded(store, payment_hash)? else {
         return Ok(None);
     };
     let state = InvoiceState::new(state_of(node, &bolt11, payment_ids)?, failure);
-    Ok(Some(Invoice::new(bolt11, state)))
+    Ok(Some(Invoice::from_raw(bolt11, raw, state)))
 }
 
 /// What happened to a payment for an invoice, as the wallet's records take it.
@@ -299,20 +372,43 @@ pub(crate) fn change(
     payment_hash: PaymentHash,
     change: Change,
 ) -> Result<(), RecordError> {
-    let recorded = match recorded(store, payment_hash) {
-        Ok(Some((_, recorded))) => recorded,
-        Err(InvoiceError::Store(source)) => return Err(RecordError::Store(source)),
-        // None made, or one that will fail the same way on every replay.
-        Ok(None) | Err(_) => return Ok(()),
-    };
-    let failure = match rewrite(recorded, change) {
-        Rewrite::Clear => None,
-        Rewrite::Keep => return Ok(()),
-        Rewrite::Record(reason) => Some(reason),
-    };
     store
-        .set_invoice_failure(payment_hash, failure)
+        .update_invoice_failure(payment_hash, |row| {
+            let Some((_, recorded)) = row.and_then(|row| parse_valid_row(payment_hash, row)) else {
+                return FailureUpdate::Keep;
+            };
+            match rewrite(recorded, change) {
+                Rewrite::Clear => FailureUpdate::Set(None),
+                Rewrite::Keep => FailureUpdate::Keep,
+                Rewrite::Record(reason) => FailureUpdate::Set(Some(reason)),
+            }
+        })
         .map_err(RecordError::Store)
+}
+
+fn open_deadlines_with(
+    store: &Store,
+    payment_ids: &PaymentIds,
+    now: Duration,
+    all_payments: impl FnOnce() -> Result<Vec<PaymentDetails>, NodeError>,
+) -> Result<Vec<(PaymentHash, Duration)>, RecordError> {
+    let rows = store.all_invoices().map_err(RecordError::Store)?;
+    // The cheap test first, as most invoices ended long ago.
+    let unended: Vec<(PaymentHash, Duration)> = rows
+        .into_iter()
+        .filter_map(|(payment_hash, row)| {
+            open_deadline_of(payment_hash, row, now).map(|ends| (payment_hash, ends))
+        })
+        .collect();
+    if unended.is_empty() {
+        return Ok(Vec::new());
+    }
+    let claimed = claimed_ids(&all_payments().map_err(RecordError::Payments)?);
+    payment_ids.extend(claimed.iter().map(|(&hash, &id)| (hash, id)));
+    Ok(unended
+        .into_iter()
+        .filter(|(payment_hash, _)| !claimed.contains_key(payment_hash))
+        .collect())
 }
 
 /// Deadlines of open invoices since the Unix epoch at `now`, seeding `payment_ids` from any
@@ -323,32 +419,7 @@ pub(crate) fn open_deadlines(
     payment_ids: &PaymentIds,
     now: Duration,
 ) -> Result<Vec<(PaymentHash, Duration)>, RecordError> {
-    let mut recorded_invoices = Vec::new();
-    for payment_hash in store.invoices().map_err(RecordError::Store)? {
-        match recorded(store, payment_hash) {
-            Ok(Some((bolt11, _))) => recorded_invoices.push(bolt11),
-            Err(InvoiceError::Store(source)) => return Err(RecordError::Store(source)),
-            // Gone since listed, or not a record, for a read of it to report.
-            Ok(None) | Err(_) => {}
-        }
-    }
-    // The cheap test first, as most invoices ended long ago.
-    let unended: Vec<(PaymentHash, Duration)> = recorded_invoices
-        .into_iter()
-        .filter_map(|bolt11| {
-            let ends = bolt11.expires_at().and_then(deadline)?;
-            (now <= ends).then_some((bolt11.payment_hash(), ends))
-        })
-        .collect();
-    if unended.is_empty() {
-        return Ok(Vec::new());
-    }
-    let claimed = claimed_ids(&payments(node).map_err(RecordError::Payments)?);
-    payment_ids.extend(claimed.iter().map(|(&hash, &id)| (hash, id)));
-    Ok(unended
-        .into_iter()
-        .filter(|(payment_hash, _)| !claimed.contains_key(payment_hash))
-        .collect())
+    open_deadlines_with(store, payment_ids, now, || payments(node))
 }
 
 /// What a check of an invoice past its deadline found.
@@ -433,8 +504,18 @@ fn expired_batch_with(
     let mut early_error = None;
     let mut remaining = due.iter().copied();
     while let Some(payment_hash) = remaining.next() {
-        let entry = match recorded(store, payment_hash) {
-            Ok(Some((bolt11, _))) => {
+        let row = match store.invoice(payment_hash) {
+            Ok(row) => row,
+            Err(source) => {
+                let hashes = std::iter::once(payment_hash).chain(remaining).collect();
+                early_error = Some((hashes, RecordError::Store(source)));
+                break;
+            }
+        };
+        let entry = match row.and_then(|row| parse_valid_row(payment_hash, row)) {
+            // Gone or not a record: no end of its own to raise.
+            None => PendingExpiry::Resolved(Expiry::Ended),
+            Some((invoice, _)) => {
                 let cached = payment_ids.get(payment_hash);
                 match probe_arrival(payment_hash, cached, &mut get_payment) {
                     Ok(Some((_, id))) => {
@@ -445,7 +526,7 @@ fn expired_batch_with(
                     }
                     Ok(None) => {
                         has_unresolved = true;
-                        PendingExpiry::Unresolved(bolt11.expires_at())
+                        PendingExpiry::Unresolved(invoice.expires_at())
                     }
                     Err(source) => {
                         let hashes = std::iter::once(payment_hash).chain(remaining).collect();
@@ -454,13 +535,6 @@ fn expired_batch_with(
                     }
                 }
             }
-            Err(InvoiceError::Store(source)) => {
-                let hashes = std::iter::once(payment_hash).chain(remaining).collect();
-                early_error = Some((hashes, RecordError::Store(source)));
-                break;
-            }
-            // Gone or not a record: no end of its own to raise.
-            Ok(None) | Err(_) => PendingExpiry::Resolved(Expiry::Ended),
         };
         pending.push((payment_hash, entry));
     }
@@ -568,10 +642,11 @@ mod tests {
     fn a_recorded_invoice_reads_back_as_it_was_made() {
         let (_dir, store) = store("recorded-invoice");
         let invoice = invoice();
+        let raw = invoice.to_string();
         record(&store, &invoice).unwrap();
         assert_eq!(
             recorded(&store, invoice.payment_hash()).unwrap(),
-            Some((invoice, None))
+            Some((invoice, raw, None))
         );
     }
 
@@ -602,13 +677,17 @@ mod tests {
     #[test]
     fn a_record_of_another_invoice_than_its_key_says_is_refused() {
         let (_dir, store) = store("mismatched-invoice");
-        store
-            .add_invoice(PaymentHash([9; 32]), &invoice().to_string())
-            .unwrap();
+        let key = PaymentHash([9; 32]);
+        store.add_invoice(key, &invoice().to_string()).unwrap();
         assert!(matches!(
-            recorded(&store, PaymentHash([9; 32])),
+            recorded(&store, key),
             Err(InvoiceError::Mismatched { .. })
         ));
+        change(&store, key, Change::FailedBack(OVERCHARGED)).unwrap();
+        assert_eq!(
+            store.invoice(key).unwrap().map(|row| row.failure),
+            Some(None)
+        );
     }
 
     const OVERCHARGED: FailedBack = FailedBack::Overcharged {
@@ -627,14 +706,15 @@ mod tests {
             Change::FailedBack(OVERCHARGED),
         )
         .unwrap();
+        let raw = invoice.to_string();
         assert_eq!(
             recorded(&store, invoice.payment_hash()).unwrap(),
-            Some((invoice.clone(), Some(OVERCHARGED)))
+            Some((invoice.clone(), raw.clone(), Some(OVERCHARGED)))
         );
         change(&store, invoice.payment_hash(), Change::Received).unwrap();
         assert_eq!(
             recorded(&store, invoice.payment_hash()).unwrap(),
-            Some((invoice, None))
+            Some((invoice, raw, None))
         );
     }
 
@@ -662,7 +742,7 @@ mod tests {
             Change::FailedBack(OVERCHARGED),
         )
         .unwrap();
-        assert_eq!(store.invoices().unwrap(), Vec::<PaymentHash>::new());
+        assert_eq!(store.all_invoices().unwrap(), Vec::new());
     }
 
     #[test]
@@ -741,6 +821,19 @@ mod tests {
             recorded(&store, invoice.payment_hash()),
             Err(InvoiceError::CorruptFailure { .. })
         ));
+        change(
+            &store,
+            invoice.payment_hash(),
+            Change::FailedBack(OVERCHARGED),
+        )
+        .unwrap();
+        assert_eq!(
+            store
+                .invoice(invoice.payment_hash())
+                .unwrap()
+                .map(|row| row.failure),
+            Some(Some(b"no_such_reason".to_vec()))
+        );
     }
 
     #[test]
@@ -953,6 +1046,7 @@ mod tests {
             vec![(paid_cached, Expiry::Ended), (paid_uncached, Expiry::Ended)]
         );
     }
+
     #[test]
     fn batched_expiry_names_every_unresolved_hash_when_shared_scan_fails() {
         let (_dir, store) = store("batched-expiry-scan-err");
@@ -1044,5 +1138,119 @@ mod tests {
             err.source,
             RecordError::Payments(NodeError::PersistenceFailed)
         ));
+    }
+
+    #[test]
+    fn signed_expires_at_matches_bolt11_expires_at() {
+        let secp = Secp256k1::new();
+        let key = SecretKey::from_slice(&[0x42; 32]).unwrap();
+        let sign = |digest: &_| secp.sign_ecdsa_recoverable(digest, &key);
+        let default_expiry = InvoiceBuilder::new(Currency::Regtest)
+            .description("default".to_string())
+            .payment_hash(PaymentHash([1; 32]))
+            .payment_secret(PaymentSecret([8; 32]))
+            .duration_since_epoch(Duration::from_secs(1_700_000_000))
+            .min_final_cltv_expiry_delta(144)
+            .build_signed(sign)
+            .unwrap();
+        let explicit_expiry = InvoiceBuilder::new(Currency::Regtest)
+            .description("explicit".to_string())
+            .payment_hash(PaymentHash([2; 32]))
+            .payment_secret(PaymentSecret([8; 32]))
+            .duration_since_epoch(Duration::from_secs(1_700_000_000))
+            .expiry_time(Duration::from_mins(15))
+            .min_final_cltv_expiry_delta(144)
+            .build_signed(sign)
+            .unwrap();
+        let overflow_expiry = InvoiceBuilder::new(Currency::Regtest)
+            .description("overflow".to_string())
+            .payment_hash(PaymentHash([3; 32]))
+            .payment_secret(PaymentSecret([8; 32]))
+            .duration_since_epoch(Duration::from_secs(1_700_000_000))
+            .expiry_time(Duration::from_secs(u64::MAX))
+            .min_final_cltv_expiry_delta(144)
+            .build_signed(sign)
+            .unwrap();
+
+        assert_eq!(overflow_expiry.expires_at(), None);
+        for bolt11 in [default_expiry, explicit_expiry, overflow_expiry] {
+            let signed = bolt11
+                .to_string()
+                .parse::<SignedRawBolt11Invoice>()
+                .unwrap();
+            assert_eq!(signed_expires_at(&signed), bolt11.expires_at());
+        }
+    }
+
+    #[test]
+    fn invoice_as_str_matches_stored_bolt11_text() {
+        let bolt11 = invoice();
+        let raw = bolt11.to_string();
+        let from_new = Invoice::new(bolt11.clone(), InvoiceState::Open { failure: None });
+        let from_raw = Invoice::from_raw(bolt11, raw.clone(), InvoiceState::Open { failure: None });
+        assert_eq!(from_new.as_str(), raw);
+        assert_eq!(from_raw.as_str(), raw);
+        assert_eq!(from_new, from_raw);
+    }
+
+    #[test]
+    fn a_forged_signature_with_a_valid_checksum_is_refused_and_skipped() {
+        let (_dir, store) = store("forged-signature");
+        let secp = Secp256k1::new();
+        let signer_key = SecretKey::from_slice(&[0x42; 32]).unwrap();
+        let other_key = SecretKey::from_slice(&[0x43; 32]).unwrap();
+        let other_pubkey = other_key.public_key(&secp);
+
+        let now = Duration::from_hours(500_000);
+        let future_ts = UNIX_EPOCH + now;
+        let forged_hash = PaymentHash([0xaa; 32]);
+        let forged_raw = InvoiceBuilder::new(Currency::Regtest)
+            .description("forged".to_string())
+            .payment_hash(forged_hash)
+            .payment_secret(PaymentSecret([8; 32]))
+            .payee_pub_key(other_pubkey)
+            .timestamp(future_ts)
+            .expiry_time(Duration::from_hours(1))
+            .min_final_cltv_expiry_delta(144)
+            .build_raw()
+            .unwrap()
+            .sign::<_, ()>(|digest| Ok(secp.sign_ecdsa_recoverable(digest, &signer_key)))
+            .unwrap()
+            .to_string();
+
+        assert!(forged_raw.parse::<SignedRawBolt11Invoice>().is_ok());
+        assert!(forged_raw.parse::<Bolt11Invoice>().is_err());
+
+        let valid_hash = PaymentHash([0xbb; 32]);
+        let valid_invoice = invoice_at(valid_hash, future_ts);
+        let valid_deadline = valid_invoice.expires_at().and_then(deadline).unwrap();
+        store.add_invoice(forged_hash, &forged_raw).unwrap();
+        record(&store, &valid_invoice).unwrap();
+
+        assert!(matches!(
+            recorded(&store, forged_hash),
+            Err(InvoiceError::Corrupt { .. })
+        ));
+
+        change(&store, forged_hash, Change::FailedBack(OVERCHARGED)).unwrap();
+        assert_eq!(
+            store.invoice(forged_hash).unwrap().map(|row| row.failure),
+            Some(None)
+        );
+
+        let payment_ids = PaymentIds::default();
+        let open = open_deadlines_with(&store, &payment_ids, now, || Ok(Vec::new())).unwrap();
+        assert_eq!(open, vec![(valid_hash, valid_deadline)]);
+
+        let batch = expired_batch_with(
+            &store,
+            &payment_ids,
+            &[forged_hash],
+            || Some(now + Duration::from_hours(2)),
+            |_| Ok(None),
+            || Ok(Vec::new()),
+        );
+        assert!(batch.error.is_none());
+        assert_eq!(batch.outcomes, vec![(forged_hash, Expiry::Ended)]);
     }
 }

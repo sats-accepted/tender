@@ -35,7 +35,7 @@ fn invoice_wire(invoice: &Invoice) -> InvoiceResource {
             .map(|msat| MsatString(Msat(msat))),
         description,
         expires_at: bolt11.expires_at().map(rfc3339),
-        bolt11: bolt11.to_string(),
+        bolt11: invoice.as_str().to_owned(),
         state,
         received_msat: paid.map(|paid| MsatString(paid.received)),
         withheld_msat: paid.map(|paid| MsatString(paid.withheld)),

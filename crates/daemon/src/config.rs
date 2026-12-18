@@ -9,8 +9,8 @@ use tender_core::amount::{Msat, Ppm};
 use tender_core::fee_limit::{MaxLiquidityFee, MaxRoutingFee};
 use tender_core::network::Network;
 use tender_node::{
-    DataDir, EsploraLimits, EsploraUrl, LogSink, Lsp, NetworkDir, NetworkGraphCapacity, PublicKey,
-    RgsUrl, Settings, SocketAddress, ToSelfDelay,
+    DataDir, EsploraLimits, EsploraUrl, LogSink, Lsp, NetworkDir, NetworkGraphCapacity,
+    OnchainSyncInterval, PublicKey, RgsUrl, Settings, SocketAddress, ToSelfDelay,
 };
 
 use crate::socket::{SocketPath, SocketPathError};
@@ -139,6 +139,9 @@ pub struct Config {
     /// limit [default: 1% of the amount plus 50 sat]
     #[arg(long, env = "TENDER_MAX_ROUTING_FEE_MSAT")]
     max_routing_fee_msat: Option<u64>,
+    /// Seconds between background syncs of the on-chain wallet, at least 10 [default: LDK Node's 80]
+    #[arg(long, env = "TENDER_ONCHAIN_SYNC_INTERVAL_SECS")]
+    onchain_sync_interval_secs: Option<OnchainSyncInterval>,
     /// Unix socket the API is served on [default: `$XDG_RUNTIME_DIR/tender/<network>/tenderd.sock`]
     #[arg(long, env = "TENDER_SOCKET")]
     socket: Option<SocketPath>,
@@ -177,6 +180,7 @@ impl Config {
                 data_dir: self.data_dir,
                 esplora_url: self.esplora_url,
                 esplora_limits: EsploraLimits::default(),
+                onchain_sync_interval: self.onchain_sync_interval_secs,
                 log: LogSink::default(),
                 lsp: Lsp {
                     address: self.lsp_address,
@@ -260,6 +264,7 @@ mod tests {
             "--max-routing-fee-msat=5000",
             "--graph-capacity-nodes=1000",
             "--graph-capacity-channels=4000",
+            "--onchain-sync-interval-secs=10",
         ])
         .daemon(None)
         .unwrap();
@@ -270,6 +275,7 @@ mod tests {
                 data_dir: "/wallet".parse().unwrap(),
                 esplora_url: "http://127.0.0.1:3002".parse().unwrap(),
                 esplora_limits: EsploraLimits::default(),
+                onchain_sync_interval: Some(OnchainSyncInterval::new(10).unwrap()),
                 log: LogSink::default(),
                 lsp: Lsp {
                     address: "127.0.0.1:9735".parse().unwrap(),
@@ -326,6 +332,23 @@ mod tests {
         assert!(
             refused.to_string().contains("\"testnet\" is not a network"),
             "{refused}"
+        );
+    }
+
+    #[test]
+    fn onchain_sync_interval_defaults_to_none_and_refuses_values_below_ldk_nodes_minimum() {
+        let daemon = with(&["--socket=/run/tenderd.sock"]).daemon(None).unwrap();
+        assert_eq!(daemon.settings.onchain_sync_interval, None);
+        let mut args = required();
+        args.push("--onchain-sync-interval-secs=9".to_string());
+        let refused = parsed(&args.iter().map(String::as_str).collect::<Vec<_>>())
+            .err()
+            .unwrap();
+        assert_eq!(refused.kind(), ErrorKind::ValueValidation);
+        assert!(
+            refused
+                .to_string()
+                .contains("below LDK Node's 10 s minimum")
         );
     }
 

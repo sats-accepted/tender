@@ -399,6 +399,7 @@ async fn bench_http_endpoint(
         data_dir,
         esplora_url: esplora_url.parse().unwrap(),
         esplora_limits: tender_node::EsploraLimits::default(),
+        onchain_sync_interval: None,
         log: tender_node::LogSink::default(),
         lsp: Lsp {
             address: "127.0.0.1:9735".parse().unwrap(),

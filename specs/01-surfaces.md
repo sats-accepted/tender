@@ -333,7 +333,9 @@ that can dial a Unix socket.
   made before the channel with the LSP is reestablished waits for it up to a
   bound, then is refused (spec 00, Failure Modes).
 - A balance is read from the running node. Its chain view is kept current by
-  LDK Node's background sync, not by the read (Evidence).
+  LDK Node's background sync, not by the read (Evidence). The library's
+  settings let a host override the on-chain wallet's background sync interval
+  (default LDK Node's 80 s, at least LDK Node's 10 s minimum; Evidence).
 - The library also reports a snapshot of the node's runtime state for
   surfaces that display diagnostics: whether the node is running, whether
   its peer connection to the LSP is live, its network graph's node and
@@ -365,9 +367,10 @@ its own (Start). A restore needs none
 of them (spec 02, Recovery from the mnemonic alone).
 
 The daemon's configuration names the network, the data dir, the chain
-source, the LSP, overrides of LDK's room for a new network graph and of
-the defaults of the liquidity-fee, routing-fee and on-chain fee-rate
-limits and of the splice-in fee share, and the API socket's path. It comes from flags, each
+source, the LSP, overrides of LDK's room for a new network graph, of the
+on-chain wallet's sync interval and of the defaults of the liquidity-fee,
+routing-fee and on-chain fee-rate limits and of the splice-in fee share, and
+the API socket's path. It comes from flags, each
 of which an environment variable can set instead, and from no file: a
 service manager sets either, and each value parses into the library's own
 type. The network has no default: a wallet runs on the network it is told
@@ -680,6 +683,14 @@ its BOLT11 send, read on 2026-11-19, and the lines cited at LDK Node
   `PeerDetails::is_connected`; `NetworkGraph::list_nodes` and
   `list_channels` (`src/graph.rs:37-49`) return the graph's node and
   channel lists.
+- Read 2026-12-18, at LDK Node `cc477bc`. `BackgroundSyncConfig::default`
+  sets `onchain_wallet_sync_interval_secs` to
+  `DEFAULT_BDK_WALLET_SYNC_INTERVAL_SECS` (80 s, `src/config.rs:30,
+  721-729`), `EsploraSyncConfig::default` uses
+  `Some(BackgroundSyncConfig::default())` (`src/config.rs:893-905`), and
+  `start_tx_based_sync_loop` clamps it with
+  `.max(WALLET_SYNC_INTERVAL_MINIMUM_SECS)` (10 s, `src/config.rs:203`,
+  `src/chain/mod.rs:455-457`).
 - Read 2026-12-13, at LDK Node `21aee69` on rust-lightning `d94367cbb`.
   Neither checks a BOLT11 invoice's currency before sending: LDK Node's
   `Bolt11Payment::send` and `send_using_amount` go to `send_internal`, which

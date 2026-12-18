@@ -1,7 +1,7 @@
 //! Spec 00, Boundaries: what the wallet connects to, parsed before the node is built.
 
 use std::fmt;
-use std::num::NonZeroU64;
+use std::num::{NonZeroU64, ParseIntError};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -22,6 +22,14 @@ pub enum SettingsError {
     EsploraUrl { url: String },
     #[error("the log file path {path:?} names no file")]
     LogFilePath { path: String },
+    #[error("parsing on-chain sync interval {value:?}")]
+    OnchainSyncInterval {
+        value: String,
+        #[source]
+        source: ParseIntError,
+    },
+    #[error("the on-chain sync interval of {secs} s is below LDK Node's 10 s minimum")]
+    OnchainSyncIntervalTooShort { secs: u64 },
     #[error(
         "the Esplora page prevout budget of {page_bytes} B is below the per-transaction budget of {tx_bytes} B"
     )]
@@ -430,6 +438,51 @@ impl fmt::Display for LogSink {
     }
 }
 
+/// How often LDK Node's background loop syncs the on-chain wallet, in seconds: at least 10 s
+/// (LDK Node's `WALLET_SYNC_INTERVAL_MINIMUM_SECS`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OnchainSyncInterval(u64);
+
+impl OnchainSyncInterval {
+    /// LDK Node's `WALLET_SYNC_INTERVAL_MINIMUM_SECS`, below which it clamps.
+    pub const MIN_SECS: u64 = 10;
+
+    /// # Errors
+    ///
+    /// Returns [`SettingsError::OnchainSyncIntervalTooShort`] when `secs` is below [`Self::MIN_SECS`].
+    pub const fn new(secs: u64) -> Result<Self, SettingsError> {
+        if secs < Self::MIN_SECS {
+            Err(SettingsError::OnchainSyncIntervalTooShort { secs })
+        } else {
+            Ok(Self(secs))
+        }
+    }
+
+    pub const fn secs(self) -> u64 {
+        self.0
+    }
+}
+
+impl FromStr for OnchainSyncInterval {
+    type Err = SettingsError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let secs = value
+            .parse::<u64>()
+            .map_err(|source| SettingsError::OnchainSyncInterval {
+                value: value.to_string(),
+                source,
+            })?;
+        Self::new(secs)
+    }
+}
+
+impl fmt::Display for OnchainSyncInterval {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} s", self.0)
+    }
+}
+
 /// The network the wallet runs on, where it keeps its state, what it connects to, the most a
 /// receive pays the LSP, and any routing-fee limit overriding the default for a send that names
 /// none.
@@ -439,6 +492,8 @@ pub struct Settings {
     pub data_dir: DataDir,
     pub esplora_url: EsploraUrl,
     pub esplora_limits: EsploraLimits,
+    /// LDK Node's 80 s when `None` (spec 01, Start).
+    pub onchain_sync_interval: Option<OnchainSyncInterval>,
     pub log: LogSink,
     pub lsp: Lsp,
     pub rgs_url: RgsUrl,
@@ -475,6 +530,9 @@ impl fmt::Display for Settings {
         if self.esplora_limits != EsploraLimits::default() {
             write!(f, ", Esplora limits ({})", self.esplora_limits)?;
         }
+        self.onchain_sync_interval.map_or(Ok(()), |interval| {
+            write!(f, ", on-chain sync every {interval}")
+        })?;
         if self.log != LogSink::default() {
             write!(f, ", logs to {}", self.log)?;
         }
@@ -633,6 +691,7 @@ mod tests {
                 4_194_304,
             )
             .unwrap(),
+            onchain_sync_interval: None,
             log: LogSink::default(),
             lsp: Lsp {
                 address: "127.0.0.1:9735".parse().unwrap(),
@@ -655,18 +714,47 @@ mod tests {
             "{shown}"
         );
         assert!(!shown.contains("logs to"), "{shown}");
+        assert!(!shown.contains("on-chain sync"), "{shown}");
         assert!(!shown.contains("to_self_delay"), "{shown}");
         let with_facade = Settings {
+            onchain_sync_interval: Some(OnchainSyncInterval::new(10).unwrap()),
             log: LogSink::Facade,
             our_to_self_delay: ToSelfDelay::new(288).unwrap(),
             ..settings
         };
         assert!(
-            with_facade
-                .to_string()
-                .contains(", logs to log facade, to_self_delay 288 blocks, at most"),
+            with_facade.to_string().contains(
+                ", on-chain sync every 10 s, logs to log facade, to_self_delay 288 blocks, at most"
+            ),
             "{with_facade}"
         );
+    }
+
+    #[test]
+    fn onchain_sync_interval_requires_at_least_ldk_nodes_minimum() {
+        for secs in [10, 80, 600] {
+            let interval = OnchainSyncInterval::new(secs).unwrap();
+            assert_eq!(interval.secs(), secs);
+            assert_eq!(
+                secs.to_string().parse::<OnchainSyncInterval>(),
+                Ok(interval)
+            );
+            assert_eq!(interval.to_string(), format!("{secs} s"));
+        }
+        for secs in [0, 1, 9] {
+            let expected = Err(SettingsError::OnchainSyncIntervalTooShort { secs });
+            assert_eq!(OnchainSyncInterval::new(secs), expected);
+            assert_eq!(secs.to_string().parse::<OnchainSyncInterval>(), expected);
+        }
+        for bad in ["", "abc", "-10", "10s", "18446744073709551616"] {
+            assert_eq!(
+                bad.parse::<OnchainSyncInterval>(),
+                Err(SettingsError::OnchainSyncInterval {
+                    value: bad.to_string(),
+                    source: bad.parse::<u64>().unwrap_err(),
+                })
+            );
+        }
     }
 
     #[test]

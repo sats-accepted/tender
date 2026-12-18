@@ -29,7 +29,8 @@ pub use follow::{FollowError, InvoiceEnd, SendEnd};
 pub use invoices::{Invoice, InvoiceError, InvoiceState, RecordError};
 pub use ldk_node::bitcoin::secp256k1::PublicKey;
 use ldk_node::config::{
-    AnchorChannelsConfig, Config, EsploraResponseLimits, EsploraSyncConfig, EsploraTxSource,
+    AnchorChannelsConfig, BackgroundSyncConfig, Config, EsploraResponseLimits, EsploraSyncConfig,
+    EsploraTxSource,
 };
 pub use ldk_node::entropy::NodeEntropy;
 pub use ldk_node::lightning::ln::msgs::SocketAddress;
@@ -45,7 +46,8 @@ pub use pay::{Attempt, NotReason, PayError, Payment, Reason, SendState};
 pub use receive::ReceiveError;
 pub use settings::{
     DataDir, EsploraLimits, EsploraSyncConcurrency, EsploraUrl, LogFilePath, LogSink, Lsp,
-    NetworkDir, NetworkGraphCapacity, RgsTimeout, RgsUrl, Settings, SettingsError, TxPrevoutBudget,
+    NetworkDir, NetworkGraphCapacity, OnchainSyncInterval, RgsTimeout, RgsUrl, Settings,
+    SettingsError, TxPrevoutBudget,
 };
 pub use status::{GraphSize, StatusError, SyncTimes, WalletStatus};
 use store::Store;
@@ -146,9 +148,21 @@ fn config(settings: &Settings) -> Config {
 
 /// Spec 00, Boundaries: what the wallet reads from the Esplora server is bounded wherever the
 /// bound gives a payer no way to stop the sync.
-fn esplora_sync_config(limits: EsploraLimits) -> EsploraSyncConfig {
+fn esplora_sync_config(
+    limits: EsploraLimits,
+    onchain_sync_interval: Option<OnchainSyncInterval>,
+) -> EsploraSyncConfig {
     const MIB: u32 = 1024 * 1024;
+    let default = EsploraSyncConfig::default();
+    let background_sync_config =
+        onchain_sync_interval.map_or(default.background_sync_config, |interval| {
+            Some(BackgroundSyncConfig {
+                onchain_wallet_sync_interval_secs: interval.secs(),
+                ..BackgroundSyncConfig::default()
+            })
+        });
     EsploraSyncConfig {
+        background_sync_config,
         onchain_wallet_tx_source: EsploraTxSource::Raw,
         onchain_wallet_sync_concurrency: limits.sync_concurrency().get(),
         response_limits: EsploraResponseLimits {
@@ -159,7 +173,7 @@ fn esplora_sync_config(limits: EsploraLimits) -> EsploraSyncConfig {
             max_history_prevout_bytes: Some(limits.max_history_prevout_bytes().bytes()),
             max_history_page_prevout_bytes: Some(limits.max_history_page_prevout_bytes()),
         },
-        ..EsploraSyncConfig::default()
+        ..default
     }
 }
 
@@ -222,7 +236,10 @@ fn started(
     builder
         .set_chain_source_esplora(
             settings.esplora_url.to_string(),
-            Some(esplora_sync_config(settings.esplora_limits)),
+            Some(esplora_sync_config(
+                settings.esplora_limits,
+                settings.onchain_sync_interval,
+            )),
         )
         // Zero-conf trust comes from `Config::trusted_peers_0conf`.
         .add_liquidity_source(
@@ -454,6 +471,7 @@ mod tests {
             data_dir: "/wallet".parse().unwrap(),
             esplora_url: "http://127.0.0.1:3002".parse().unwrap(),
             esplora_limits: EsploraLimits::default(),
+            onchain_sync_interval: None,
             log: LogSink::default(),
             lsp: Lsp {
                 address: "127.0.0.1:9735".parse().unwrap(),
@@ -508,9 +526,20 @@ mod tests {
 
     #[test]
     fn the_on_chain_sync_takes_transactions_raw_under_bounds_no_payer_can_stop_it_with() {
-        let config = esplora_sync_config(EsploraLimits::default());
+        let config = esplora_sync_config(EsploraLimits::default(), None);
         assert_eq!(config.onchain_wallet_tx_source, EsploraTxSource::Raw);
         assert_eq!(config.onchain_wallet_sync_concurrency, 4);
+        assert_eq!(
+            config.background_sync_config,
+            Some(BackgroundSyncConfig::default())
+        );
+        assert_eq!(
+            config
+                .background_sync_config
+                .unwrap()
+                .onchain_wallet_sync_interval_secs,
+            80
+        );
         assert_eq!(
             config.response_limits,
             EsploraResponseLimits {
@@ -525,16 +554,23 @@ mod tests {
     }
 
     #[test]
-    fn esplora_limits_override_the_default_concurrency_and_prevout_budgets() {
+    fn esplora_limits_and_sync_interval_override_the_defaults() {
         let limits = EsploraLimits::new(
             EsploraSyncConcurrency::new(1).unwrap(),
             TxPrevoutBudget::new(1_048_576).unwrap(),
             4_194_304,
         )
         .unwrap();
-        let config = esplora_sync_config(limits);
+        let config = esplora_sync_config(limits, Some(OnchainSyncInterval::new(10).unwrap()));
         assert_eq!(config.onchain_wallet_tx_source, EsploraTxSource::Raw);
         assert_eq!(config.onchain_wallet_sync_concurrency, 1);
+        assert_eq!(
+            config.background_sync_config,
+            Some(BackgroundSyncConfig {
+                onchain_wallet_sync_interval_secs: 10,
+                ..BackgroundSyncConfig::default()
+            })
+        );
         assert_eq!(
             config.response_limits,
             EsploraResponseLimits {

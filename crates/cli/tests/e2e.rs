@@ -175,6 +175,7 @@ fn start(
             .env("TENDER_LSP_ADDRESS", project.port("lsp", 9735)?.to_string())
             .env("TENDER_LSP_NODE_ID", lsp_id)
             .env("TENDER_RGS_URL", rgs_url)
+            .env("TENDER_ONCHAIN_SYNC_INTERVAL_SECS", "10")
             .env("TENDER_SOCKET", &dirs.socket)
             .envs(limits.iter().copied())
             .stderr(fs::OpenOptions::new().append(true).open(log)?)

@@ -51,9 +51,9 @@ let
   # What a member's tests and lints build on: its dependencies and its dev-dependencies.
   allDeps = dir: lib.unique (pathDeps dir ++ devDeps dir);
 
-  closure = dirs: lib.unique (dirs ++ lib.concatMap (d: closure (pathDeps d)) dirs);
-  # Drops the members another one in the list already brings in.
-  reduce = dirs: lib.filter (d: !lib.any (o: o != d && lib.elem d (closure (pathDeps o))) dirs) dirs;
+  # Transitive path dependencies of `dirs`, dependencies before dependents.
+  closure = dirs: lib.unique (lib.concatMap (d: closure (pathDeps d) ++ [ d ]) dirs);
+  dependedOn = lib.unique (lib.concatMap allDeps members);
 
   cargoFiles = [
     (root + "/.cargo/config.toml")
@@ -177,10 +177,10 @@ let
         dir:
         craneLib.cargoBuild (
           args
+          // chain deps artifacts (pathDeps dir)
           // {
             pname = pnameOf dir;
             src = srcFor [ ] (closure [ dir ]);
-            cargoArtifacts = chain args deps artifacts (pathDeps dir);
             cargoExtraArgs = "--locked -p ${pnameOf dir}";
           }
         )
@@ -192,35 +192,14 @@ let
   release = profiled "release";
   dev = profiled "dev";
 
-  # The artifacts of the given members, out of a set of per-member derivations.
-  chain =
-    args: deps: drvs: dirs:
-    let
-      parents = map (d: drvs.${d}) (reduce dirs);
-    in
-    if parents == [ ] then
-      deps
-    else if lib.length parents == 1 then
-      lib.head parents
-    else
-      merge args parents;
-
-  # One target directory out of several, for a member whose dependencies no one member brings in.
-  merge =
-    args: parents:
-    craneLib.mkCargoDerivation (
-      args
-      // {
-        pname = "tender-merged";
-        src = stubs;
-        cargoArtifacts = lib.head parents;
-        buildPhaseCargoCommand = lib.concatMapStrings (p: "inheritCargoArtifacts ${p}\n") (
-          lib.tail parents
-        );
-        # The incremental archive keeps only files newer than the epoch; inherited ones are dated 1.
-        doCompressAndInstallFullArchive = true;
-      }
-    );
+  # Crane's inheritCargoArtifacts follows target.tar.zst.prev (re-decompressing deps per parent);
+  # preConfigure runs after postPatch unpacks deps, so direct overlays keep epoch-1 mtimes.
+  chain = deps: drvs: dirs: {
+    cargoArtifacts = deps;
+    preConfigure = lib.concatMapStrings (d: ''
+      zstd -d "${drvs.${d}}/target.tar.zst" --stdout | tar -x -C "''${CARGO_TARGET_DIR:-target}"
+    '') (closure dirs);
+  };
 
   # Clippy reads only the nearest clippy.toml (checked on 1.99): a member listed here must keep its own.
   ownLints = [
@@ -234,6 +213,7 @@ let
     dir:
     craneLib.cargoClippy (
       dev.args
+      // chain dev.deps clippy (allDeps dir)
       // {
         pname = pnameOf dir;
         # The member it checks, and whether its dev-dependencies are in it: `just rebuilds` holds an
@@ -245,7 +225,7 @@ let
         src = srcFor (
           [ (root + "/clippy.toml") ] ++ lib.optional (lib.elem dir ownLints) (root + "/${dir}/clippy.toml")
         ) (closure [ dir ] ++ closure (devDeps dir));
-        cargoArtifacts = chain dev.args dev.deps clippy (allDeps dir);
+        doInstallCargoArtifacts = lib.elem dir dependedOn;
         cargoExtraArgs = "--locked -p ${pnameOf dir}";
         cargoClippyExtraArgs = "--all-targets -- --deny warnings";
       }
@@ -256,6 +236,7 @@ let
     dir:
     craneLib.cargoTest (
       dev.args
+      // chain dev.deps dev.artifacts (allDeps dir)
       // {
         pname = pnameOf dir;
         passthru = {
@@ -266,7 +247,7 @@ let
         src = srcFor [ (lib.fileset.maybeMissing (root + "/${dir}/proptest-regressions")) ] (
           closure [ dir ] ++ closure (devDeps dir)
         );
-        cargoArtifacts = chain dev.args dev.deps dev.artifacts (allDeps dir);
+        doInstallCargoArtifacts = false;
         cargoExtraArgs = "--locked -p ${pnameOf dir}";
       }
     );
@@ -275,11 +256,11 @@ let
     dir: bin:
     craneLib.buildPackage (
       release.args
+      // chain release.deps release.artifacts (pathDeps dir)
       // {
         pname = bin;
         passthru.member = pnameOf dir;
         src = srcFor [ ] (closure [ dir ]);
-        cargoArtifacts = chain release.args release.deps release.artifacts (pathDeps dir);
         cargoExtraArgs = "--locked -p ${pnameOf dir} --bin ${bin}";
         doCheck = false;
         meta.mainProgram = bin;
@@ -289,6 +270,7 @@ let
     tender = package "crates/cli" "tender";
     tenderd = package "crates/daemon" "tenderd";
   };
+  checkedMembers = lib.filter (dir: dir != hack) members;
 in
 {
   inherit packages;
@@ -298,7 +280,7 @@ in
       lib.concatMap (dir: [
         (lib.nameValuePair "${pnameOf dir}-clippy" clippy.${dir})
         (lib.nameValuePair "${pnameOf dir}-test" (test dir))
-      ]) members
+      ]) checkedMembers
     )
     # The binaries as they ship, in release.
     // packages
@@ -334,6 +316,7 @@ in
       # LDK Node's on, so this checks the library's own gating, not LDK Node's.
       tender-node-stores = craneLib.cargoClippy (
         dev.args
+        // chain dev.deps clippy (pathDeps "crates/node")
         // {
           pname = "tender-node-stores";
           passthru = {
@@ -344,7 +327,7 @@ in
             (root + "/clippy.toml")
             (root + "/crates/node/clippy.toml")
           ] (closure [ "crates/node" ]);
-          cargoArtifacts = chain dev.args dev.deps clippy (pathDeps "crates/node");
+          doInstallCargoArtifacts = false;
           cargoExtraArgs = "--locked -p tender-node --no-default-features --features storage-filesystem,storage-vss";
           cargoClippyExtraArgs = "--lib -- --deny warnings";
         }

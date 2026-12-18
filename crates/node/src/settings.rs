@@ -7,6 +7,7 @@ use std::str::FromStr;
 
 use ldk_node::bitcoin::secp256k1::PublicKey;
 use ldk_node::lightning::ln::msgs::SocketAddress;
+use ldk_node::logger::LogLevel;
 use tender_core::fee_limit::{MaxLiquidityFee, MaxRoutingFee};
 use tender_core::network::Network;
 
@@ -18,6 +19,8 @@ pub enum SettingsError {
     EsploraSyncConcurrency { requests: u32, min: u32, max: u32 },
     #[error("the Esplora URL {url} is not http:// or https://, a host, an optional port and path")]
     EsploraUrl { url: String },
+    #[error("the log file path {path:?} names no file")]
+    LogFilePath { path: String },
     #[error(
         "the Esplora page prevout budget of {page_bytes} B is below the per-transaction budget of {tx_bytes} B"
     )]
@@ -358,6 +361,74 @@ impl fmt::Display for EsploraLimits {
     }
 }
 
+/// A file path for LDK Node's filesystem logger: non-blank and naming a file, not a root or dot.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LogFilePath(String);
+
+impl FromStr for LogFilePath {
+    type Err = SettingsError;
+
+    fn from_str(path: &str) -> Result<Self, Self::Err> {
+        // LDK Node's `Logger::new_fs_writer` skips opening a path with no parent and panics on log.
+        if path.trim().is_empty() || Path::new(path).file_name().is_none() {
+            Err(SettingsError::LogFilePath {
+                path: path.to_string(),
+            })
+        } else {
+            Ok(Self(path.to_string()))
+        }
+    }
+}
+
+impl fmt::Display for LogFilePath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for LogFilePath {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Where LDK Node writes its logs (spec 01, Start).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LogSink {
+    /// Forward logs to the `log` crate facade.
+    Facade,
+    /// Write to a file: `<data_dir>/<network>/ldk_node.log` at `Debug` when fields are `None`.
+    File {
+        path: Option<LogFilePath>,
+        max_level: Option<LogLevel>,
+    },
+}
+
+impl Default for LogSink {
+    /// LDK Node's default file writer in the data dir at `Debug` level.
+    fn default() -> Self {
+        Self::File {
+            path: None,
+            max_level: None,
+        }
+    }
+}
+
+impl fmt::Display for LogSink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Facade => f.write_str("log facade"),
+            Self::File { path, max_level } => {
+                match path {
+                    None => f.write_str("default file")?,
+                    Some(path) => write!(f, "file {path}")?,
+                }
+                max_level.map_or(Ok(()), |level| write!(f, " at {level:?}"))
+            }
+        }
+    }
+}
+
 /// The network the wallet runs on, where it keeps its state, what it connects to, the most a
 /// receive pays the LSP, and any routing-fee limit overriding the default for a send that names
 /// none.
@@ -367,6 +438,7 @@ pub struct Settings {
     pub data_dir: DataDir,
     pub esplora_url: EsploraUrl,
     pub esplora_limits: EsploraLimits,
+    pub log: LogSink,
     pub lsp: Lsp,
     pub rgs_url: RgsUrl,
     /// LDK Node's 5 s when `None`.
@@ -400,6 +472,9 @@ impl fmt::Display for Settings {
             .map_or(Ok(()), |timeout| write!(f, " within {timeout}"))?;
         if self.esplora_limits != EsploraLimits::default() {
             write!(f, ", Esplora limits ({})", self.esplora_limits)?;
+        }
+        if self.log != LogSink::default() {
+            write!(f, ", logs to {}", self.log)?;
         }
         self.network_graph_capacity
             .map_or(Ok(()), |room| write!(f, ", graph room for {room}"))?;
@@ -553,6 +628,7 @@ mod tests {
                 4_194_304,
             )
             .unwrap(),
+            log: LogSink::default(),
             lsp: Lsp {
                 address: "127.0.0.1:9735".parse().unwrap(),
                 node_id: "02eec7245d6b7d2ccb30380bfbe2a3648cd7a942653f5aa340edcea1f283686619"
@@ -571,6 +647,64 @@ mod tests {
                 "RGS http://127.0.0.1:8080 within 120 s, Esplora limits (concurrency 1, 1048576 B per tx, 4194304 B per page)"
             ),
             "{shown}"
+        );
+        assert!(!shown.contains("logs to"), "{shown}");
+        let with_facade = Settings {
+            log: LogSink::Facade,
+            ..settings
+        };
+        assert!(
+            with_facade
+                .to_string()
+                .contains(", logs to log facade, at most"),
+            "{with_facade}"
+        );
+    }
+
+    #[test]
+    fn log_sink_defaults_to_ldk_nodes_file_writer() {
+        assert_eq!(
+            LogSink::default(),
+            LogSink::File {
+                path: None,
+                max_level: None,
+            }
+        );
+    }
+
+    #[test]
+    fn a_log_file_path_must_name_a_file() {
+        for valid in ["node.log", "/var/log/tender/ldk.log"] {
+            assert_eq!(valid.parse::<LogFilePath>().unwrap().as_ref(), valid);
+        }
+        for refused in ["", " ", "/", ".", ".."] {
+            assert_eq!(
+                refused.parse::<LogFilePath>(),
+                Err(SettingsError::LogFilePath {
+                    path: refused.to_string(),
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn log_sink_display_names_the_facade_or_file_and_level() {
+        assert_eq!(LogSink::Facade.to_string(), "log facade");
+        assert_eq!(
+            LogSink::File {
+                path: Some("/var/log/node.log".parse().unwrap()),
+                max_level: Some(LogLevel::Info),
+            }
+            .to_string(),
+            "file /var/log/node.log at Info"
+        );
+        assert_eq!(
+            LogSink::File {
+                path: None,
+                max_level: Some(LogLevel::Warn),
+            }
+            .to_string(),
+            "default file at Warn"
         );
     }
 }

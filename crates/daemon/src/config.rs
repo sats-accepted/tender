@@ -9,8 +9,8 @@ use tender_core::amount::{Msat, Ppm};
 use tender_core::fee_limit::{MaxLiquidityFee, MaxRoutingFee};
 use tender_core::network::Network;
 use tender_node::{
-    DataDir, EsploraLimits, EsploraUrl, Lsp, NetworkDir, NetworkGraphCapacity, PublicKey, RgsUrl,
-    Settings, SocketAddress,
+    DataDir, EsploraLimits, EsploraUrl, LogSink, Lsp, NetworkDir, NetworkGraphCapacity, PublicKey,
+    RgsUrl, Settings, SocketAddress,
 };
 
 use crate::socket::{SocketPath, SocketPathError};
@@ -177,6 +177,7 @@ impl Config {
                 data_dir: self.data_dir,
                 esplora_url: self.esplora_url,
                 esplora_limits: EsploraLimits::default(),
+                log: LogSink::default(),
                 lsp: Lsp {
                     address: self.lsp_address,
                     node_id: self.lsp_node_id,
@@ -268,6 +269,7 @@ mod tests {
                 data_dir: "/wallet".parse().unwrap(),
                 esplora_url: "http://127.0.0.1:3002".parse().unwrap(),
                 esplora_limits: EsploraLimits::default(),
+                log: LogSink::default(),
                 lsp: Lsp {
                     address: "127.0.0.1:9735".parse().unwrap(),
                     node_id: NODE_ID.parse().unwrap(),

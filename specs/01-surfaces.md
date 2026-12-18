@@ -325,6 +325,10 @@ that can dial a Unix socket.
 - The library's `aws-lc-rs` feature, on by default, gives LDK Node its
   rustls provider. A host that turns it off installs a provider before
   the start, or LDK Node refuses the build (Evidence).
+- By default LDK Node writes its log to `ldk_node.log` in the data dir at
+  `Debug` level (Evidence). The library's settings let a host route LDK
+  Node's logs to the `log` facade, or to another file path and log level,
+  instead.
 - The daemon serves the API once its node has started. A send or receive
   made before the channel with the LSP is reestablished waits for it up to a
   bound, then is refused (spec 00, Failure Modes).
@@ -655,6 +659,12 @@ its BOLT11 send, read on 2026-11-19, and the lines cited at LDK Node
   `src/config.rs:134`). It checks a network only when it loads the on-chain
   wallet, against BDK's record (`.check_network(config.network)`,
   `src/builder.rs:1847`).
+- Read 2026-12-18, at LDK Node `cc477bc`. `Builder::set_filesystem_logger`
+  (`src/builder.rs:629-634`) takes optional path and level overrides,
+  defaulting to `<storage_dir_path>/ldk_node.log` at `LogLevel::Debug`
+  (`setup_logger`, `src/builder.rs:2828-2856`), and
+  `Builder::set_log_facade_logger` (`src/builder.rs:637-640`) routes logs
+  to the `log` crate facade instead.
 - Read 2026-12-13, at LDK Node `21aee69` on rust-lightning `d94367cbb`.
   Neither checks a BOLT11 invoice's currency before sending: LDK Node's
   `Bolt11Payment::send` and `send_using_amount` go to `send_internal`, which

@@ -35,6 +35,7 @@ pub use ldk_node::lightning::ln::msgs::SocketAddress;
 pub use ldk_node::lightning::util::persist::PaginatedKVStore;
 pub use ldk_node::lightning_invoice::{Bolt11Invoice, Currency};
 pub use ldk_node::lightning_types::payment::PaymentHash;
+pub use ldk_node::logger::LogLevel;
 use ldk_node::{BuildError, Builder, ChannelDetails, Node};
 pub use ldk_node::{NodeError, bitcoin, io};
 pub use lock::LockError;
@@ -42,8 +43,8 @@ pub use mnemonic::{Mnemonic, PhraseError, ReadMnemonicError, WriteMnemonicError}
 pub use pay::{Attempt, NotReason, PayError, Payment, Reason, SendState};
 pub use receive::ReceiveError;
 pub use settings::{
-    DataDir, EsploraLimits, EsploraSyncConcurrency, EsploraUrl, Lsp, NetworkDir,
-    NetworkGraphCapacity, RgsTimeout, RgsUrl, Settings, SettingsError, TxPrevoutBudget,
+    DataDir, EsploraLimits, EsploraSyncConcurrency, EsploraUrl, LogFilePath, LogSink, Lsp,
+    NetworkDir, NetworkGraphCapacity, RgsTimeout, RgsUrl, Settings, SettingsError, TxPrevoutBudget,
 };
 use store::Store;
 pub use store::StoreError;
@@ -205,6 +206,14 @@ fn started(
     mem::forget(lock);
     let mut builder = Builder::from_config(config(settings));
     builder.set_runtime(runtime).map_err(refused)?;
+    match &settings.log {
+        LogSink::Facade => {
+            builder.set_log_facade_logger();
+        }
+        LogSink::File { path, max_level } => {
+            builder.set_filesystem_logger(path.as_ref().map(ToString::to_string), *max_level);
+        }
+    }
     builder
         .set_chain_source_esplora(
             settings.esplora_url.to_string(),
@@ -439,6 +448,7 @@ mod tests {
             data_dir: "/wallet".parse().unwrap(),
             esplora_url: "http://127.0.0.1:3002".parse().unwrap(),
             esplora_limits: EsploraLimits::default(),
+            log: LogSink::default(),
             lsp: Lsp {
                 address: "127.0.0.1:9735".parse().unwrap(),
                 node_id: "02eec7245d6b7d2ccb30380bfbe2a3648cd7a942653f5aa340edcea1f283686619"
@@ -928,5 +938,55 @@ mod tests {
         let cfg = config(&settings());
         assert!(cfg.emit_onchain_wallet_synced_events);
         assert!(cfg.emit_splice_tx_status_changed_events);
+    }
+
+    #[test]
+    fn the_log_facade_writes_no_log_file_in_the_data_dir() {
+        let dir = TempDataDir::new("log-facade");
+        let settings = Settings {
+            data_dir: dir.data_dir(),
+            esplora_url: "http://127.0.0.1:1".parse().unwrap(),
+            log: LogSink::Facade,
+            ..settings()
+        };
+        let created = Mnemonic::create(&settings.dir()).unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let started = Wallet::start(&settings, created, runtime.handle().clone()).await;
+            assert!(refused_with_no_chain_source(&started));
+        });
+        assert!(!settings.dir().file("ldk_node.log").exists());
+    }
+
+    #[test]
+    fn a_configured_log_file_writes_there_instead_of_the_default() {
+        let dir = TempDataDir::new("log-custom-file");
+        let custom = dir.0.file("custom.log");
+        let settings = Settings {
+            data_dir: dir.data_dir(),
+            esplora_url: "http://127.0.0.1:1".parse().unwrap(),
+            log: LogSink::File {
+                path: Some(custom.display().to_string().parse().unwrap()),
+                max_level: Some(LogLevel::Info),
+            },
+            ..settings()
+        };
+        let created = Mnemonic::create(&settings.dir()).unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let started = Wallet::start(&settings, created, runtime.handle().clone()).await;
+            assert!(refused_with_no_chain_source(&started));
+        });
+        assert!(custom.exists());
+        let written = std::fs::read_to_string(&custom).unwrap();
+        assert_ne!(written, "");
+        assert!(!written.contains(" DEBUG "), "{written}");
+        assert!(!settings.dir().file("ldk_node.log").exists());
     }
 }

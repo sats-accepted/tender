@@ -27,6 +27,7 @@ thiserror = "2"
 tokio = { version = "1", default-features = false, features = ["macros", "net", "rt-multi-thread", "signal", "sync"] }
 utoipa = { version = "6", default-features = false, features = ["macros"] }
 utoipa-axum = "0.3"
+zeroize = { version = "1", default-features = false, features = ["alloc"] }
 tender-api = { path = "../api", features = ["openapi"] }
 tender-core = { path = "../core" }
 tender-node = { path = "../node", default-features = false, features = ["aws-lc-rs", "storage-filesystem"] }

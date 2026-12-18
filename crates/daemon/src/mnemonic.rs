@@ -3,16 +3,58 @@
 
 use std::fmt::Write as _;
 use std::io::{self, IsTerminal, Read, StdoutLock, Write};
+use std::mem;
 
 use futures_util::future::select_all;
 use rustix::termios::{self, LocalModes, OptionalActions, Termios};
 use tender_node::{Mnemonic, NetworkDir};
 use tokio::signal::unix::{SignalKind, signal};
+use zeroize::Zeroizing;
 
 use crate::DaemonError;
 
-/// The most of a piped standard input read as a phrase; 24 words take under 300 bytes.
-const MAX_PHRASE: u64 = 1024;
+/// The most bytes read from standard input as a phrase; 24 words take under 300 bytes.
+const MAX_PHRASE: usize = 1024;
+/// Buffer capacity for `numbered`; 24 longest English BIP39 words take 312 bytes.
+const MAX_SHOWN: usize = 512;
+
+/// Unbuffered read from fd 0, bypassing `std::io::Stdin`'s unzeroed internal buffer.
+struct RawStdin;
+
+impl Read for RawStdin {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        rustix::io::read(io::stdin(), buf).map_err(io::Error::from)
+    }
+}
+
+/// Reads up to [`MAX_PHRASE`] bytes from `reader`, stopping after `\n` when `one_line` is true,
+/// into a preallocated zeroized buffer that never reallocates.
+fn read_phrase(mut reader: impl Read, one_line: bool) -> io::Result<Zeroizing<String>> {
+    let mut raw = Zeroizing::new(Vec::with_capacity(MAX_PHRASE));
+    let mut byte = Zeroizing::new([0_u8; 1]);
+    while raw.len() < MAX_PHRASE {
+        match reader.read(&mut *byte) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+            Ok(0) => break,
+            Ok(_) => {
+                let [b] = *byte;
+                raw.push(b);
+                if one_line && b == b'\n' {
+                    break;
+                }
+            }
+        }
+    }
+    match String::from_utf8(mem::take(&mut *raw)) {
+        Err(error) => {
+            let utf8 = error.utf8_error();
+            drop(Zeroizing::new(error.into_bytes()));
+            Err(io::Error::new(io::ErrorKind::InvalidData, utf8))
+        }
+        Ok(phrase) => Ok(Zeroizing::new(phrase)),
+    }
+}
 
 /// The signals whose default action would end the process during the read, echo off.
 const ENDING: [(&str, SignalKind); 4] = [
@@ -46,7 +88,7 @@ impl Drop for Unechoed {
 
 /// A line from the terminal on standard input, unechoed; a signal that would end the process
 /// ends the read instead, with the echo back on.
-fn unechoed_line() -> Result<String, DaemonError> {
+fn unechoed_line() -> Result<Zeroizing<String>, DaemonError> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -64,10 +106,7 @@ fn unechoed_line() -> Result<String, DaemonError> {
         .collect::<Result<Vec<_>, _>>()?;
     eprint!("tenderd: the mnemonic's words, in order, then Enter: ");
     let unechoed = Unechoed::new().map_err(DaemonError::Echo)?;
-    let reading = tokio::task::spawn_blocking(|| {
-        let mut line = String::new();
-        io::stdin().read_line(&mut line).map(|_| line)
-    });
+    let reading = tokio::task::spawn_blocking(|| read_phrase(RawStdin, true));
     let read = runtime.block_on(async {
         let signalled = select_all(ending.iter_mut().map(|signal| Box::pin(signal.recv())));
         tokio::select! {
@@ -85,11 +124,11 @@ fn unechoed_line() -> Result<String, DaemonError> {
 
 /// The phrase on standard input: a line, unechoed, from a terminal, or up to [`MAX_PHRASE`]
 /// bytes of it otherwise.
-pub fn phrase() -> Result<String, DaemonError> {
+pub fn phrase() -> Result<Zeroizing<String>, DaemonError> {
     if io::stdin().is_terminal() {
         unechoed_line()
     } else {
-        io::read_to_string(io::stdin().take(MAX_PHRASE)).map_err(DaemonError::ReadPhrase)
+        read_phrase(RawStdin, false).map_err(DaemonError::ReadPhrase)
     }
 }
 
@@ -120,20 +159,21 @@ pub fn stdout() -> Out<StdoutLock<'static>> {
     }
 }
 
-/// The words, numbered from 1, one to a line.
-fn numbered<'a>(words: impl Iterator<Item = &'a str>) -> String {
-    words
-        .enumerate()
-        .fold(String::new(), |mut shown, (index, word)| {
+/// The words, numbered from 1, one to a line, in a preallocated zeroized buffer.
+fn numbered<'a>(words: impl Iterator<Item = &'a str>) -> Zeroizing<String> {
+    words.enumerate().fold(
+        Zeroizing::new(String::with_capacity(MAX_SHOWN)),
+        |mut shown, (index, word)| {
             // Writing to a String cannot fail.
             let _ = writeln!(shown, "{:>2}. {word}", index + 1);
             shown
-        })
+        },
+    )
 }
 
 fn show(mnemonic: &Mnemonic, mut out: impl Write) -> io::Result<()> {
-    out.write_all(numbered(mnemonic.words()).as_bytes())
-        .and_then(|()| out.flush())
+    let shown = numbered(mnemonic.words());
+    out.write_all(shown.as_bytes()).and_then(|()| out.flush())
 }
 
 /// Creates a wallet in `data_dir`, and shows its words if `out` is a terminal.
@@ -209,6 +249,25 @@ mod tests {
         let shown = numbered(words);
         assert!(shown.starts_with(" 1. abandon\n 2. abandon\n"));
         assert!(shown.ends_with("11. abandon\n12. about\n"));
+        assert_eq!(shown.capacity(), MAX_SHOWN);
+        // 24 max-length (8-byte) BIP39 words fit without reallocating.
+        let longest = numbered(["abstract"; 24].into_iter());
+        assert_eq!(longest.capacity(), MAX_SHOWN);
+    }
+
+    #[test]
+    fn read_phrase_bounds_reads_without_reallocating_and_rejects_bad_utf8() {
+        let line = read_phrase(io::Cursor::new(b"first line\nsecond line\n"), true).unwrap();
+        assert_eq!(line.as_str(), "first line\n");
+        assert_eq!(line.capacity(), MAX_PHRASE);
+
+        let oversized = vec![b'a'; MAX_PHRASE + 128];
+        let piped = read_phrase(io::Cursor::new(&oversized), false).unwrap();
+        assert_eq!(piped.len(), MAX_PHRASE);
+        assert_eq!(piped.capacity(), MAX_PHRASE);
+
+        let bad = read_phrase(io::Cursor::new([0xff, 0xfe]), false).unwrap_err();
+        assert_eq!(bad.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]
@@ -218,7 +277,7 @@ mod tests {
         let mut shown = Vec::new();
         init(&dir.0, Out::Terminal(&mut shown)).unwrap();
         let read = Mnemonic::read(&dir.0).unwrap();
-        assert!(shown == numbered(read.words()).into_bytes());
+        assert!(shown == numbered(read.words()).as_bytes());
     }
 
     #[test]
@@ -235,7 +294,7 @@ mod tests {
         let created = Mnemonic::create(&dir.0).unwrap();
         let mut shown = Vec::new();
         show_seed(&dir.0, Out::Terminal(&mut shown)).unwrap();
-        assert!(shown == numbered(created.words()).into_bytes());
+        assert!(shown == numbered(created.words()).as_bytes());
     }
 
     #[test]

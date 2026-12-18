@@ -39,7 +39,7 @@ pub use ldk_node::logger::LogLevel;
 use ldk_node::{BuildError, Builder, ChannelDetails, Node};
 pub use ldk_node::{NodeError, bitcoin, io};
 pub use lock::LockError;
-pub use mnemonic::{Mnemonic, PhraseError, ReadMnemonicError, WriteMnemonicError};
+pub use mnemonic::{EntropyError, Mnemonic, PhraseError, ReadMnemonicError, WriteMnemonicError};
 pub use pay::{Attempt, NotReason, PayError, Payment, Reason, SendState};
 pub use receive::ReceiveError;
 pub use settings::{

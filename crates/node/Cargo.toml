@@ -23,6 +23,8 @@ storage-sqlite = ["ldk-node/storage-sqlite"]
 storage-vss = ["ldk-node/storage-vss"]
 
 [dependencies]
+# Spec 02, The mnemonic: enables Zeroize/ZeroizeOnDrop on ldk-node's bip39::Mnemonic.
+bip39 = { version = "3.0.0", default-features = false, features = ["zeroize"] }
 # Spec 00, Constraints and Evidence: our fork of upstream main and ldk-node#1231 (LDK 0.3-rc5),
 # with the patches Evidence lists, on our rust-lightning 0.3 fork; all to be offered upstream.
 ldk-node = { git = "https://github.com/amackillop/ldk-node", rev = "cc477bc49533dead083158c0257b53062ed1b53c", default-features = false, features = ["chain-esplora"] }
@@ -32,3 +34,4 @@ thiserror = "2"
 tokio = { version = "1", default-features = false, features = ["rt", "sync", "time"] }
 tender-core = { path = "../core" }
 tender-workspace-hack.workspace = true
+zeroize = { version = "1", default-features = false, features = ["alloc"] }

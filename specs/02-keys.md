@@ -85,7 +85,10 @@ channel open, for what that API gives from the seed alone.
   its own. Below, "the data dir" is the network's directory,
   `<data_dir>/<network>/`.
 - The library's start takes the mnemonic as a value and reads no file for
-  it. The daemon reads `mnemonic` as it starts, before the wallet takes the
+  it. A host builds one from a phrase or directly from raw BIP39 entropy
+  (16, 20, 24, 28 or 32 bytes) without passing through a phrase string, and
+  the mnemonic and temporary phrase buffers are zeroized on drop. The daemon
+  reads `mnemonic` as it starts, before the wallet takes the
   data dir's lock (spec 01) or opens its records, so a start it refuses
   leaves the data dir as it was. A
   file whose mode lets other users read or write it, any group or other bit
@@ -306,7 +309,9 @@ cited reads the same at the wallet's pin, LDK Node `681da29` on LDK
 - bip39 3.0.0, which LDK Node resolves: `Error` carries the position of an
   unknown word and counts, never a word (`src/lib.rs:115-130`); `Mnemonic`'s
   `Debug` prints only its language (803-809), and its `Display` prints the
-  phrase.
+  phrase. With its `zeroize` feature enabled, `Mnemonic` derives `Zeroize`
+  and `ZeroizeOnDrop` (`src/lib.rs:208`), and `from_entropy_in` accepts 128
+  to 256 bits in multiples of 32 (`src/lib.rs:362-404`; read 2026-12-18).
 - LDK Node builds the master key with `Xpriv::new_master(config.network,
   &seed_bytes)` and the on-chain wallet from `Bip84(xprv, External)` and
   `Bip84(xprv, Internal)` (`src/builder.rs:1795-1807`). `bdk_wallet` 3.2.0's `Bip84` "Expands to

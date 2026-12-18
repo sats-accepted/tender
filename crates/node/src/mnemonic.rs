@@ -3,11 +3,13 @@
 use std::fmt;
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
+use std::mem;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::str::FromStr;
 
 use ldk_node::bip39::{self, Language, WordCount};
 use ldk_node::entropy::NodeEntropy;
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use crate::NetworkDir;
 use crate::lock::{self, LOCK_FILE, LockError};
@@ -18,14 +20,34 @@ pub(crate) const FILE: &str = "mnemonic";
 const TEMP: &str = "mnemonic.tmp";
 /// LDK Node's raw seed file, which has no mnemonic.
 const RAW_SEED: &str = "seed";
+/// Maximum mnemonic file bytes read; a 24-word English phrase with newline is under 256 bytes.
+const MAX_FILE: usize = 4096;
 
-/// A BIP39 mnemonic in English. Its `Debug` shows no word, and it has no `Display`.
+/// A BIP39 mnemonic in English. Its `Debug` shows no word, it has no `Display`, and its words
+/// are zeroized on drop via `bip39`'s `zeroize` feature.
 pub struct Mnemonic(bip39::Mnemonic);
+
+// Enforces at compile time that feature unification still enables `ZeroizeOnDrop` on `ldk-node`'s `bip39`.
+const _: fn() = || {
+    fn assert<T: ZeroizeOnDrop>() {}
+    assert::<bip39::Mnemonic>();
+};
+impl ZeroizeOnDrop for Mnemonic {}
 
 impl fmt::Debug for Mnemonic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Mnemonic(..)")
     }
+}
+
+/// Why raw entropy is not a BIP39 mnemonic; it never holds any entropy byte.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum EntropyError {
+    /// Any `bip39::Error` other than an invalid bit count, which `from_entropy_in` never returns.
+    #[error(transparent)]
+    Bip39(bip39::Error),
+    #[error("entropy is {bits} bits; BIP39 requires 128, 160, 192, 224 or 256")]
+    BitCount { bits: usize },
 }
 
 /// Why a phrase is not a mnemonic; it never holds a word.
@@ -47,11 +69,17 @@ impl FromStr for Mnemonic {
 
     /// Words separated by any whitespace, in any case.
     fn from_str(phrase: &str) -> Result<Self, PhraseError> {
-        let words = phrase
-            .split_whitespace()
-            .map(str::to_lowercase)
-            .collect::<Vec<_>>()
-            .join(" ");
+        // ASCII lowercase keeps the length <= phrase.len() so `words` never reallocates unzeroed.
+        let words = phrase.split_whitespace().enumerate().fold(
+            Zeroizing::new(String::with_capacity(phrase.len())),
+            |mut words, (index, word)| {
+                if index > 0 {
+                    words.push(' ');
+                }
+                words.extend(word.chars().map(|ch| ch.to_ascii_lowercase()));
+                words
+            },
+        );
         bip39::Mnemonic::parse_in_normalized(Language::English, &words)
             .map(Self)
             .map_err(|error| match error {
@@ -150,6 +178,24 @@ fn spare(entry: &str) -> bool {
 }
 
 impl Mnemonic {
+    /// Builds a mnemonic from raw BIP39 entropy (16, 20, 24, 28 or 32 bytes), without going
+    /// through a phrase string.
+    ///
+    /// # Errors
+    ///
+    /// `entropy` is not 128, 160, 192, 224 or 256 bits.
+    pub fn from_entropy(entropy: &[u8]) -> Result<Self, EntropyError> {
+        bip39::Mnemonic::from_entropy_in(Language::English, entropy)
+            .map(Self)
+            .map_err(|error| match error {
+                bip39::Error::AmbiguousLanguages(_)
+                | bip39::Error::BadWordCount(_)
+                | bip39::Error::InvalidChecksum
+                | bip39::Error::UnknownWord(_) => EntropyError::Bip39(error),
+                bip39::Error::BadEntropyBitCount(bits) => EntropyError::BitCount { bits },
+            })
+    }
+
     /// Generates a 12-word mnemonic from the operating system's randomness and writes it into
     /// `data_dir` with [`Mnemonic::write`]; blocking.
     ///
@@ -201,8 +247,25 @@ impl Mnemonic {
         if !protected(mode) {
             return Err(ReadMnemonicError::Unprotected { path, mode });
         }
-        let mut phrase = String::new();
-        file.read_to_string(&mut phrase).map_err(read)?;
+        let mut raw = Zeroizing::new(vec![0_u8; MAX_FILE]);
+        let mut len = 0;
+        while let Some(rest) = raw.get_mut(len..).filter(|rest| !rest.is_empty()) {
+            match file.read(rest) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(read(error)),
+                Ok(0) => break,
+                Ok(n) => len += n,
+            }
+        }
+        raw.truncate(len);
+        let phrase = match String::from_utf8(mem::take(&mut *raw)) {
+            Err(error) => {
+                let utf8 = error.utf8_error();
+                drop(Zeroizing::new(error.into_bytes()));
+                return Err(read(io::Error::new(io::ErrorKind::InvalidData, utf8)));
+            }
+            Ok(phrase) => Zeroizing::new(phrase),
+        };
         phrase
             .parse()
             .map_err(|source| ReadMnemonicError::Phrase { path, source })
@@ -353,6 +416,33 @@ mod tests {
         let shown = format!("{:?} {:#?}", vector(), vector());
         assert!(!shown.contains("abandon"), "{shown}");
         assert!(!shown.contains("about"), "{shown}");
+    }
+
+    #[test]
+    fn raw_entropy_round_trips_through_its_bip39_phrase() {
+        let twelve = Mnemonic::from_entropy(&[0; 16]).unwrap();
+        assert_eq!(twelve.words().collect::<Vec<_>>().join(" "), VECTOR);
+        let twenty_four = Mnemonic::from_entropy(&[0; 32]).unwrap();
+        let expected_24 = [["abandon"; 23].as_slice(), &["art"]].concat().join(" ");
+        assert_eq!(
+            twenty_four.words().collect::<Vec<_>>().join(" "),
+            expected_24
+        );
+        let shown = format!("{twelve:?} {twelve:#?}");
+        assert!(!shown.contains("abandon"), "{shown}");
+        assert!(!shown.contains("about"), "{shown}");
+    }
+
+    #[test]
+    fn invalid_entropy_lengths_are_refused_without_leaking_bytes() {
+        for bytes in [0_usize, 15, 17, 36] {
+            let secret = vec![0xab; bytes];
+            let error = Mnemonic::from_entropy(&secret).unwrap_err();
+            assert_eq!(error, EntropyError::BitCount { bits: bytes * 8 });
+            let shown = format!("{error} {error:?}");
+            assert!(!shown.contains("ab"), "{shown}");
+            assert!(!shown.contains("171"), "{shown}");
+        }
     }
 
     #[test]

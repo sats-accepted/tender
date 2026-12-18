@@ -545,6 +545,20 @@ its BOLT11 send, read on 2026-11-19, and the lines cited at LDK Node
   and its `aws-lc-rs` feature off, a build fails with
   `BuildError::TlsCryptoProviderMissing` (`src/builder.rs:247-251,
   1615-1618`).
+- Read 2026-12-18, at LDK Node `a85058b` (`f7598ba`, `131a147`).
+  `Builder::build` opens `SqliteStore` at `ldk_node_data.sqlite`
+  (`src/builder.rs:792-807`, `SQLITE_DB_FILE_NAME` at
+  `src/io/sqlite_store/mod.rs:35`). `SqliteStore` creates a new file mode
+  `0600` on Unix without tightening an existing one (`mod.rs:402-411`), sets
+  `PRAGMA main.journal_mode = 'wal'` and `PRAGMA main.synchronous = 'FULL'`
+  before reading `user_version` or running migrations, reads both effective
+  values back, and refuses to open with an `io::Error` wrapping
+  `DurabilityModeError` when either differs (`configure_durability`,
+  `src/io/sqlite_store/mod.rs:59-99, 134-166, 419`). On the default path,
+  `Builder::build` maps `DurabilityModeError` to
+  `BuildError::KVStoreDurabilityModeUnsupported { pragma, requested,
+  effective }` and other setup failures to `BuildError::KVStoreSetupFailed`
+  (`src/builder.rs:256-263, 797-805, 2905-2934`).
 - SQLite's write-ahead log: "The WAL file is part of the persistent state of
   the database and should be kept with the database if the database is
   copied or moved", and "WAL does not work over a network filesystem"

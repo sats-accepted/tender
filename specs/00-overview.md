@@ -1236,6 +1236,13 @@ read on 2026-11-22 or later say so.
   `OnchainPayment::max_send_amount` (`2f5f198`), and `min_confirmations`
   on `OnchainPayment::{send_to_address, send_all_to_address, max_send_amount}`
   (`cc477bc`; spec 03, Evidence). The LSP's LDK Server stays on `8902f23`.
+- Since 2026-12-18 the wallet runs LDK Node `a85058b`, on the same branch:
+  `cc477bc` plus `SqliteStore` durability (`journal_mode=WAL` and
+  `synchronous=FULL`, verified on open and surfaced via
+  `BuildError::KVStoreDurabilityModeUnsupported`, `f7598ba`, `131a147`,
+  `a85058b`; spec 01, Evidence), `NetworkGraph::{node_count, channel_count}`
+  (`57cb24e`), and `LSPS2Offer::allows_to_self_delay` (`6372e94`). The LSP's
+  LDK Server stays on `8902f23`.
 - RUSTSEC-2026-0543 (2026-09-14, informational "unmaintained", no patched
   version; chronotope/chrono#1768) marks every chrono release unmaintained,
   with jiff and time as alternatives. The wallet does not depend on chrono:
@@ -1530,7 +1537,7 @@ read on 2026-11-22 or later say so.
   feerate would bring back the disagreement this spec rejects. Settled by an
   LDK Node hook that refuses an inbound channel by type, or a check once the
   channel exists and what the wallet does on a mismatch.
-- **Leaving the forks.** The wallet runs the fork's LDK Node `cc477bc`
+- **Leaving the forks.** The wallet runs the fork's LDK Node `a85058b`
   and the LSP its `8902f23`, through LDK Server `3c4a656`, both on the
   fork's rust-lightning `8653ce2e1` (branch `wallet-0.3`); the wallet also
   takes esplora-client and bdk_esplora from forks (Evidence). Settled when upstream
@@ -1545,7 +1552,10 @@ read on 2026-11-22 or later say so.
   takes `ldk-node#1231`, `PaymentReceiveFailed`, the splice min-depth knobs,
   the LSPS2 splice-in service with its planner by the advertised cap, and
   `set_gossip_source_rgs_with_timeout`, `sync_rgs`, `RouteNotFound`,
-  `lsps2_offers` and `receive_via_jit_channel_with_offer`,
+  `lsps2_offers`, `receive_via_jit_channel_with_offer` and
+  `LSPS2Offer::allows_to_self_delay`,
+  `NetworkGraph::{node_count, channel_count}`,
+  `SqliteStore`'s verified WAL + `FULL` durability,
   `OnchainPayment::{list_unspent, tx_status, max_send_amount}` and
   `min_confirmations` on direct sends, and
   `EsploraSyncConfig`'s response limits and raw walk, once esplora-client

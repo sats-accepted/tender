@@ -295,10 +295,8 @@ impl Store {
     ) -> Result<(), StoreError> {
         self.run(Operation::AddInvoice(payment_hash), |connection| {
             connection
-                .execute(
-                    "INSERT INTO invoices (payment_hash, bolt11) VALUES (?1, ?2)",
-                    params![payment_hash.0, bolt11],
-                )
+                .prepare_cached("INSERT INTO invoices (payment_hash, bolt11) VALUES (?1, ?2)")?
+                .execute(params![payment_hash.0, bolt11])
                 .map(drop)
         })
     }
@@ -310,11 +308,8 @@ impl Store {
     ) -> Result<Option<InvoiceRow>, StoreError> {
         self.run(Operation::ReadInvoice(payment_hash), |connection| {
             connection
-                .query_row(
-                    "SELECT bolt11, failure FROM invoices WHERE payment_hash = ?1",
-                    params![payment_hash.0],
-                    read_invoice_row,
-                )
+                .prepare_cached("SELECT bolt11, failure FROM invoices WHERE payment_hash = ?1")?
+                .query_row(params![payment_hash.0], read_invoice_row)
                 .optional()
         })
     }
@@ -328,22 +323,19 @@ impl Store {
     ) -> Result<(), StoreError> {
         let connection = self.connection();
         let row = connection
-            .query_row(
-                "SELECT bolt11, failure FROM invoices WHERE payment_hash = ?1",
-                params![payment_hash.0],
-                read_invoice_row,
-            )
-            .optional()
+            .prepare_cached("SELECT bolt11, failure FROM invoices WHERE payment_hash = ?1")
+            .and_then(|mut stmt| {
+                stmt.query_row(params![payment_hash.0], read_invoice_row)
+                    .optional()
+            })
             .map_err(|source| self.query_error(Operation::ReadInvoice(payment_hash), source))?;
         let FailureUpdate::Set(failure) = decide(row) else {
             return Ok(());
         };
         let failure = failure.map(|failure| failure.to_string());
         connection
-            .execute(
-                "UPDATE invoices SET failure = ?2 WHERE payment_hash = ?1",
-                params![payment_hash.0, failure],
-            )
+            .prepare_cached("UPDATE invoices SET failure = ?2 WHERE payment_hash = ?1")
+            .and_then(|mut stmt| stmt.execute(params![payment_hash.0, failure]))
             .map(drop)
             .map_err(|source| self.query_error(Operation::SetInvoiceFailure(payment_hash), source))
     }
@@ -358,11 +350,11 @@ impl Store {
         let failure = reason.code();
         self.run(Operation::SetSendFailure(payment_hash), |connection| {
             connection
-                .execute(
+                .prepare_cached(
                     "INSERT INTO sends (payment_hash, failure) VALUES (?1, ?2)
                      ON CONFLICT (payment_hash) DO UPDATE SET failure = excluded.failure",
-                    params![payment_hash.0, failure],
-                )
+                )?
+                .execute(params![payment_hash.0, failure])
                 .map(drop)
         })
     }
@@ -375,11 +367,10 @@ impl Store {
     ) -> Result<Option<Vec<u8>>, StoreError> {
         self.run(Operation::ReadSendFailure(payment_hash), |connection| {
             connection
-                .query_row(
-                    "SELECT failure FROM sends WHERE payment_hash = ?1",
-                    params![payment_hash.0],
-                    |row| Ok(row.get_ref(0)?.as_bytes()?.to_vec()),
-                )
+                .prepare_cached("SELECT failure FROM sends WHERE payment_hash = ?1")?
+                .query_row(params![payment_hash.0], |row| {
+                    Ok(row.get_ref(0)?.as_bytes()?.to_vec())
+                })
                 .optional()
         })
     }
@@ -388,10 +379,8 @@ impl Store {
     pub(crate) fn forget_send_failure(&self, payment_hash: PaymentHash) -> Result<(), StoreError> {
         self.run(Operation::ForgetSendFailure(payment_hash), |connection| {
             connection
-                .execute(
-                    "DELETE FROM sends WHERE payment_hash = ?1",
-                    params![payment_hash.0],
-                )
+                .prepare_cached("DELETE FROM sends WHERE payment_hash = ?1")?
+                .execute(params![payment_hash.0])
                 .map(drop)
         })
     }
@@ -426,7 +415,7 @@ impl Store {
     pub(crate) fn all_invoices(&self) -> Result<Vec<(PaymentHash, InvoiceRow)>, StoreError> {
         self.run(Operation::ListInvoices, |connection| {
             connection
-                .prepare("SELECT payment_hash, bolt11, failure FROM invoices")?
+                .prepare_cached("SELECT payment_hash, bolt11, failure FROM invoices")?
                 .query_map([], |row| {
                     let hash = PaymentHash(row.get::<_, [u8; 32]>(0)?);
                     let bolt11 = row.get_ref(1)?.as_bytes()?.to_vec();

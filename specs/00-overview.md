@@ -373,7 +373,12 @@ first, which fails the sync. Past the second, a transaction keeps its
 txid and status but not its prevouts, so its fee is unknown, and the
 sync goes on: 16 MiB keeps the prevouts of about 40 of the largest
 standard transactions, of the up to 75 a page lists, and the four pages
-read at once hold at most 64 MiB (Evidence).
+read at once hold at most 64 MiB (Evidence). Those three limits (the parallel request count and the per-transaction and
+per-page prevout budgets) are the library's defaults, and its settings let
+an embedder with less memory tighten them within safety floors: 1 to 64
+parallel requests (LDK Node's clamp bounds), at least 640 KiB (655,360 B)
+per transaction so no standard transaction can trip the sync failure, and a
+page budget at least as large as the per-transaction one (Evidence).
 
 The wallet runs on the network its configuration names, regtest or a
 signet (spec 01, The data dir). Any signet: every signet has one genesis
@@ -991,6 +996,23 @@ read on 2026-11-22 or later say so.
   the rest P2WSH: about 0.40 MB held, 0.55 MB while its list doubles to
   4,096 slots, so 16 MiB holds about 41 of them. bkb `bkb_lookup_bip 54`, read 2026-12-16; the
   sizes are derived, not measured.
+- Read 2026-12-18. Weight-only ceiling for the prevout-budget floor,
+  independent of signature encoding: at Bitcoin Core's 400,000 WU
+  `MAX_STANDARD_TX_WEIGHT` and 2,500 `MAX_TX_LEGACY_SIGOPS`, every input
+  takes at least 41 non-witness bytes (164 WU), fitting at most 2,439
+  inputs. Spending the maximum 833 1-of-3 uncompressed bare-multisig
+  outputs (201 B, 3 sigops each), 1 1-of-1 uncompressed bare-multisig
+  output (69 B, 1 sigop), and 1,605 34-byte P2WSH/P2TR outputs reaches at
+  most 329,388 B under `esplora-client`'s per-transaction counter
+  (`44 + script.len()`, `src/history.rs:630` at `1dcd91d`) and 651,180 B
+  under its 64-bit page counter (6,144 slots of 72 B while doubling from
+  2,048 to 4,096 plus the first 2,049 inputs' script bytes,
+  `src/history.rs:46, 641-660`). The
+  library sets the per-transaction floor at 640 KiB (655,360 B), above both
+  ceilings, and requires the page budget to be at least the per-transaction
+  budget. At LDK Node `cc477bc`, `onchain_wallet_sync_concurrency` is
+  clamped to `MIN_ONCHAIN_WALLET_SYNC_CONCURRENCY..=MAX_ONCHAIN_WALLET_SYNC_CONCURRENCY`
+  (1..=64, `src/config.rs:179-188, 911-913`).
 - The wallet's Esplora bounds and raw walk come from forks, on branches
   that hold every rev this repo pins: esplora-client `bounds-0.12`
   `1dcd91d` (on v0.12.3: `Builder::max_redirects`,

@@ -398,6 +398,7 @@ async fn bench_http_endpoint(
         network: Network::Regtest,
         data_dir,
         esplora_url: esplora_url.parse().unwrap(),
+        esplora_limits: tender_node::EsploraLimits::default(),
         lsp: Lsp {
             address: "127.0.0.1:9735".parse().unwrap(),
             node_id: LSP_NODE_ID.parse().unwrap(),

@@ -14,8 +14,18 @@ use tender_core::network::Network;
 pub enum SettingsError {
     #[error("the data directory {dir:?} is blank")]
     BlankDataDir { dir: String },
+    #[error("Esplora sync concurrency {requests} is outside LDK Node's {min}..={max} range")]
+    EsploraSyncConcurrency { requests: u32, min: u32, max: u32 },
     #[error("the Esplora URL {url} is not http:// or https://, a host, an optional port and path")]
     EsploraUrl { url: String },
+    #[error(
+        "the Esplora page prevout budget of {page_bytes} B is below the per-transaction budget of {tx_bytes} B"
+    )]
+    PagePrevoutBudgetBelowTx { page_bytes: u32, tx_bytes: u32 },
+    #[error(
+        "the Esplora per-transaction prevout budget of {bytes} B is below the {min} B standard-transaction floor"
+    )]
+    PrevoutBudgetTooSmall { bytes: u32, min: u32 },
     #[error("the RGS URL {url} is not http:// or https://, a host, an optional port and path")]
     RgsUrl { url: String },
 }
@@ -196,6 +206,158 @@ impl fmt::Display for Lsp {
     }
 }
 
+/// Parallel requests the on-chain Esplora sync keeps in flight: 1..=64 (LDK Node's clamp bounds).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EsploraSyncConcurrency(u32);
+
+impl EsploraSyncConcurrency {
+    pub const MIN: u32 = 1;
+    pub const MAX: u32 = 64;
+    pub const DEFAULT: u32 = 4;
+
+    /// # Errors
+    ///
+    /// Returns [`SettingsError::EsploraSyncConcurrency`] when `requests` is outside `1..=64`.
+    pub const fn new(requests: u32) -> Result<Self, SettingsError> {
+        if requests < Self::MIN || requests > Self::MAX {
+            Err(SettingsError::EsploraSyncConcurrency {
+                requests,
+                min: Self::MIN,
+                max: Self::MAX,
+            })
+        } else {
+            Ok(Self(requests))
+        }
+    }
+
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
+impl Default for EsploraSyncConcurrency {
+    fn default() -> Self {
+        Self(Self::DEFAULT)
+    }
+}
+
+impl fmt::Display for EsploraSyncConcurrency {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// Prevout byte budget for one transaction on a history page: at least 640 KiB so no standard
+/// transaction can stop the sync (spec 00, Boundaries and Evidence).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TxPrevoutBudget(u32);
+
+impl TxPrevoutBudget {
+    /// 640 KiB: above the weight-only standard-transaction prevout ceiling (spec 00, Evidence).
+    pub const MIN_BYTES: u32 = 640 * 1024;
+    pub const DEFAULT_BYTES: u32 = 4 * 1024 * 1024;
+
+    /// # Errors
+    ///
+    /// Returns [`SettingsError::PrevoutBudgetTooSmall`] when `bytes` is below [`Self::MIN_BYTES`].
+    pub const fn new(bytes: u32) -> Result<Self, SettingsError> {
+        if bytes < Self::MIN_BYTES {
+            Err(SettingsError::PrevoutBudgetTooSmall {
+                bytes,
+                min: Self::MIN_BYTES,
+            })
+        } else {
+            Ok(Self(bytes))
+        }
+    }
+
+    pub const fn bytes(self) -> u32 {
+        self.0
+    }
+}
+
+impl Default for TxPrevoutBudget {
+    fn default() -> Self {
+        Self(Self::DEFAULT_BYTES)
+    }
+}
+
+impl fmt::Display for TxPrevoutBudget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} B", self.0)
+    }
+}
+
+/// Bounds on the on-chain wallet's Esplora sync (spec 00, Boundaries).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EsploraLimits {
+    sync_concurrency: EsploraSyncConcurrency,
+    max_history_prevout_bytes: TxPrevoutBudget,
+    max_history_page_prevout_bytes: u32,
+}
+
+impl EsploraLimits {
+    pub const DEFAULT_PAGE_PREVOUT_BYTES: u32 = 16 * 1024 * 1024;
+
+    /// # Errors
+    ///
+    /// Returns [`SettingsError::PagePrevoutBudgetBelowTx`] when `max_history_page_prevout_bytes`
+    /// is smaller than `max_history_prevout_bytes`.
+    pub const fn new(
+        sync_concurrency: EsploraSyncConcurrency,
+        max_history_prevout_bytes: TxPrevoutBudget,
+        max_history_page_prevout_bytes: u32,
+    ) -> Result<Self, SettingsError> {
+        if max_history_page_prevout_bytes < max_history_prevout_bytes.bytes() {
+            Err(SettingsError::PagePrevoutBudgetBelowTx {
+                page_bytes: max_history_page_prevout_bytes,
+                tx_bytes: max_history_prevout_bytes.bytes(),
+            })
+        } else {
+            Ok(Self {
+                sync_concurrency,
+                max_history_prevout_bytes,
+                max_history_page_prevout_bytes,
+            })
+        }
+    }
+
+    pub const fn sync_concurrency(&self) -> EsploraSyncConcurrency {
+        self.sync_concurrency
+    }
+
+    pub const fn max_history_prevout_bytes(&self) -> TxPrevoutBudget {
+        self.max_history_prevout_bytes
+    }
+
+    pub const fn max_history_page_prevout_bytes(&self) -> u32 {
+        self.max_history_page_prevout_bytes
+    }
+}
+
+impl Default for EsploraLimits {
+    /// 4 parallel requests, 4 MiB per transaction and 16 MiB per page (spec 00, Boundaries).
+    fn default() -> Self {
+        Self {
+            sync_concurrency: EsploraSyncConcurrency::default(),
+            max_history_prevout_bytes: TxPrevoutBudget::default(),
+            max_history_page_prevout_bytes: Self::DEFAULT_PAGE_PREVOUT_BYTES,
+        }
+    }
+}
+
+impl fmt::Display for EsploraLimits {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "concurrency {}, {} per tx, {} B per page",
+            self.sync_concurrency,
+            self.max_history_prevout_bytes,
+            self.max_history_page_prevout_bytes
+        )
+    }
+}
+
 /// The network the wallet runs on, where it keeps its state, what it connects to, the most a
 /// receive pays the LSP, and any routing-fee limit overriding the default for a send that names
 /// none.
@@ -204,6 +366,7 @@ pub struct Settings {
     pub network: Network,
     pub data_dir: DataDir,
     pub esplora_url: EsploraUrl,
+    pub esplora_limits: EsploraLimits,
     pub lsp: Lsp,
     pub rgs_url: RgsUrl,
     /// LDK Node's 5 s when `None`.
@@ -235,6 +398,9 @@ impl fmt::Display for Settings {
         )?;
         self.rgs_timeout
             .map_or(Ok(()), |timeout| write!(f, " within {timeout}"))?;
+        if self.esplora_limits != EsploraLimits::default() {
+            write!(f, ", Esplora limits ({})", self.esplora_limits)?;
+        }
         self.network_graph_capacity
             .map_or(Ok(()), |room| write!(f, ", graph room for {room}"))?;
         write!(f, ", at most {}", self.max_liquidity_fee)?;
@@ -326,5 +492,85 @@ mod tests {
             });
             assert_eq!(url.parse::<RgsUrl>(), error);
         }
+    }
+
+    #[test]
+    fn esplora_limits_default_to_the_wallets_bounds() {
+        let limits = EsploraLimits::default();
+        assert_eq!(limits.sync_concurrency().get(), 4);
+        assert_eq!(limits.max_history_prevout_bytes().bytes(), 4 * 1024 * 1024);
+        assert_eq!(limits.max_history_page_prevout_bytes(), 16 * 1024 * 1024);
+    }
+
+    #[test]
+    fn esplora_limits_enforce_concurrency_and_prevout_floors() {
+        for bad in [0, 65, u32::MAX] {
+            assert_eq!(
+                EsploraSyncConcurrency::new(bad),
+                Err(SettingsError::EsploraSyncConcurrency {
+                    requests: bad,
+                    min: 1,
+                    max: 64,
+                })
+            );
+        }
+        assert_eq!(EsploraSyncConcurrency::new(1).unwrap().get(), 1);
+        assert_eq!(EsploraSyncConcurrency::new(64).unwrap().get(), 64);
+
+        for bad in [0, 551_279, TxPrevoutBudget::MIN_BYTES - 1] {
+            assert_eq!(
+                TxPrevoutBudget::new(bad),
+                Err(SettingsError::PrevoutBudgetTooSmall {
+                    bytes: bad,
+                    min: TxPrevoutBudget::MIN_BYTES,
+                })
+            );
+        }
+        let floor = TxPrevoutBudget::new(TxPrevoutBudget::MIN_BYTES).unwrap();
+        assert_eq!(floor.bytes(), 655_360);
+
+        let one = EsploraSyncConcurrency::new(1).unwrap();
+        assert_eq!(
+            EsploraLimits::new(one, floor, floor.bytes() - 1),
+            Err(SettingsError::PagePrevoutBudgetBelowTx {
+                page_bytes: floor.bytes() - 1,
+                tx_bytes: floor.bytes(),
+            })
+        );
+        let tight = EsploraLimits::new(one, floor, floor.bytes()).unwrap();
+        assert_eq!(tight.max_history_page_prevout_bytes(), floor.bytes());
+    }
+
+    #[test]
+    fn settings_display_keeps_rgs_timeout_with_rgs_when_esplora_limits_are_set() {
+        let settings = Settings {
+            network: Network::Regtest,
+            data_dir: "/wallet".parse().unwrap(),
+            esplora_url: "http://127.0.0.1:3002".parse().unwrap(),
+            esplora_limits: EsploraLimits::new(
+                EsploraSyncConcurrency::new(1).unwrap(),
+                TxPrevoutBudget::new(1_048_576).unwrap(),
+                4_194_304,
+            )
+            .unwrap(),
+            lsp: Lsp {
+                address: "127.0.0.1:9735".parse().unwrap(),
+                node_id: "02eec7245d6b7d2ccb30380bfbe2a3648cd7a942653f5aa340edcea1f283686619"
+                    .parse()
+                    .unwrap(),
+            },
+            rgs_url: "http://127.0.0.1:8080".parse().unwrap(),
+            rgs_timeout: Some(RgsTimeout(NonZeroU64::new(120).unwrap())),
+            network_graph_capacity: None,
+            max_liquidity_fee: MaxLiquidityFee::default(),
+            max_routing_fee: None,
+        };
+        let shown = settings.to_string();
+        assert!(
+            shown.contains(
+                "RGS http://127.0.0.1:8080 within 120 s, Esplora limits (concurrency 1, 1048576 B per tx, 4194304 B per page)"
+            ),
+            "{shown}"
+        );
     }
 }

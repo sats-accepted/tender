@@ -387,6 +387,7 @@ mod tests {
                 network: tender_core::network::Network::Regtest,
                 data_dir: dir.display().to_string().parse().unwrap(),
                 esplora_url: "http://127.0.0.1:1".parse().unwrap(),
+                esplora_limits: tender_node::EsploraLimits::default(),
                 lsp: tender_node::Lsp {
                     address: "127.0.0.1:9735".parse().unwrap(),
                     node_id: "02eec7245d6b7d2ccb30380bfbe2a3648cd7a942653f5aa340edcea1f283686619"

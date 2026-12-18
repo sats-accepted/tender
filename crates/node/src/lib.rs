@@ -42,8 +42,8 @@ pub use mnemonic::{Mnemonic, PhraseError, ReadMnemonicError, WriteMnemonicError}
 pub use pay::{Attempt, NotReason, PayError, Payment, Reason, SendState};
 pub use receive::ReceiveError;
 pub use settings::{
-    DataDir, EsploraUrl, Lsp, NetworkDir, NetworkGraphCapacity, RgsTimeout, RgsUrl, Settings,
-    SettingsError,
+    DataDir, EsploraLimits, EsploraSyncConcurrency, EsploraUrl, Lsp, NetworkDir,
+    NetworkGraphCapacity, RgsTimeout, RgsUrl, Settings, SettingsError, TxPrevoutBudget,
 };
 use store::Store;
 pub use store::StoreError;
@@ -141,17 +141,18 @@ fn config(settings: &Settings) -> Config {
 
 /// Spec 00, Boundaries: what the wallet reads from the Esplora server is bounded wherever the
 /// bound gives a payer no way to stop the sync.
-fn esplora_sync_config() -> EsploraSyncConfig {
+fn esplora_sync_config(limits: EsploraLimits) -> EsploraSyncConfig {
     const MIB: u32 = 1024 * 1024;
     EsploraSyncConfig {
         onchain_wallet_tx_source: EsploraTxSource::Raw,
+        onchain_wallet_sync_concurrency: limits.sync_concurrency().get(),
         response_limits: EsploraResponseLimits {
             max_redirects: Some(0),
             max_raw_response_size: Some(4 * MIB),
             max_response_size: None,
             max_error_message_len: Some(512),
-            max_history_prevout_bytes: Some(4 * MIB),
-            max_history_page_prevout_bytes: Some(16 * MIB),
+            max_history_prevout_bytes: Some(limits.max_history_prevout_bytes().bytes()),
+            max_history_page_prevout_bytes: Some(limits.max_history_page_prevout_bytes()),
         },
         ..EsploraSyncConfig::default()
     }
@@ -207,7 +208,7 @@ fn started(
     builder
         .set_chain_source_esplora(
             settings.esplora_url.to_string(),
-            Some(esplora_sync_config()),
+            Some(esplora_sync_config(settings.esplora_limits)),
         )
         // Zero-conf trust comes from `Config::trusted_peers_0conf`.
         .add_liquidity_source(
@@ -437,6 +438,7 @@ mod tests {
             network: Network::Regtest,
             data_dir: "/wallet".parse().unwrap(),
             esplora_url: "http://127.0.0.1:3002".parse().unwrap(),
+            esplora_limits: EsploraLimits::default(),
             lsp: Lsp {
                 address: "127.0.0.1:9735".parse().unwrap(),
                 node_id: "02eec7245d6b7d2ccb30380bfbe2a3648cd7a942653f5aa340edcea1f283686619"
@@ -479,7 +481,7 @@ mod tests {
 
     #[test]
     fn the_on_chain_sync_takes_transactions_raw_under_bounds_no_payer_can_stop_it_with() {
-        let config = esplora_sync_config();
+        let config = esplora_sync_config(EsploraLimits::default());
         assert_eq!(config.onchain_wallet_tx_source, EsploraTxSource::Raw);
         assert_eq!(config.onchain_wallet_sync_concurrency, 4);
         assert_eq!(
@@ -491,6 +493,30 @@ mod tests {
                 max_error_message_len: Some(512),
                 max_history_prevout_bytes: Some(4_194_304),
                 max_history_page_prevout_bytes: Some(16_777_216),
+            }
+        );
+    }
+
+    #[test]
+    fn esplora_limits_override_the_default_concurrency_and_prevout_budgets() {
+        let limits = EsploraLimits::new(
+            EsploraSyncConcurrency::new(1).unwrap(),
+            TxPrevoutBudget::new(1_048_576).unwrap(),
+            4_194_304,
+        )
+        .unwrap();
+        let config = esplora_sync_config(limits);
+        assert_eq!(config.onchain_wallet_tx_source, EsploraTxSource::Raw);
+        assert_eq!(config.onchain_wallet_sync_concurrency, 1);
+        assert_eq!(
+            config.response_limits,
+            EsploraResponseLimits {
+                max_redirects: Some(0),
+                max_raw_response_size: Some(4_194_304),
+                max_response_size: None,
+                max_error_message_len: Some(512),
+                max_history_prevout_bytes: Some(1_048_576),
+                max_history_page_prevout_bytes: Some(4_194_304),
             }
         );
     }

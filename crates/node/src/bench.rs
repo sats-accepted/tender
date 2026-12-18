@@ -20,7 +20,7 @@ use rusqlite::{Connection, params};
 use tender_core::amount::Msat;
 use tender_core::invoice::DEFAULT_EXPIRY_SECS;
 
-use crate::invoices::{self, Change, Expiry, InvoiceState};
+use crate::invoices::{self, Change, Expiry, InvoiceState, PaymentIds};
 use crate::mnemonic::Mnemonic;
 use crate::receive::payments;
 use crate::store::{self, Store};
@@ -189,6 +189,7 @@ fn seed_node_sqlite(path: &std::path::Path, rows: &[(String, Vec<u8>)]) {
 struct Seeded {
     node: ldk_node::Node,
     store: Store,
+    payment_ids: PaymentIds,
     paid_hash: PaymentHash,
     open_hash: PaymentHash,
     due_hashes: Vec<PaymentHash>,
@@ -287,6 +288,7 @@ fn seed(scale: usize, runtime: &tokio::runtime::Handle) -> Seeded {
     Seeded {
         node,
         store,
+        payment_ids: PaymentIds::default(),
         paid_hash,
         open_hash,
         due_hashes,
@@ -390,7 +392,9 @@ fn store_scaling() {
 
         if matches_op("open_deadlines") {
             let (summary, io) = measure(1, single_samples, || {
-                let open = invoices::open_deadlines(&seeded.node, &seeded.store, now).unwrap();
+                let open =
+                    invoices::open_deadlines(&seeded.node, &seeded.store, &seeded.payment_ids, now)
+                        .unwrap();
                 assert_eq!(open.len(), OPEN_INVOICES);
                 black_box(open);
             });
@@ -398,9 +402,20 @@ fn store_scaling() {
         }
 
         if matches_op("read") {
+            // Without this, TENDER_BENCH_OP=read skips open_deadlines and measures a cold cache.
+            if seeded.payment_ids.get(seeded.paid_hash).is_none() {
+                let _ =
+                    invoices::open_deadlines(&seeded.node, &seeded.store, &seeded.payment_ids, now)
+                        .unwrap();
+            }
             let (summary, io) = measure(1, single_samples, || {
-                let invoice =
-                    invoices::read(&seeded.node, &seeded.store, seeded.paid_hash).unwrap();
+                let invoice = invoices::read(
+                    &seeded.node,
+                    &seeded.store,
+                    &seeded.payment_ids,
+                    seeded.paid_hash,
+                )
+                .unwrap();
                 assert!(matches!(
                     invoice.as_ref().map(invoices::Invoice::state),
                     Some(InvoiceState::Paid(_))
@@ -427,21 +442,31 @@ fn store_scaling() {
 
         if matches_op("expired_1") {
             let (summary, io) = measure(1, single_samples, || {
-                let result =
-                    invoices::expired(&seeded.node, &seeded.store, seeded.due_hashes[0]).unwrap();
-                assert_eq!(result, Expiry::Expired);
-                black_box(result);
+                let batch = invoices::expired_batch(
+                    &seeded.node,
+                    &seeded.store,
+                    &seeded.payment_ids,
+                    &seeded.due_hashes[..1],
+                );
+                assert!(batch.error.is_none());
+                assert_eq!(batch.outcomes, [(seeded.due_hashes[0], Expiry::Expired)]);
+                black_box(batch.outcomes);
             });
             report_row(scale, "expired_1", summary, io, &seeded);
         }
 
         if matches_op("expired_20") {
             let (summary, io) = measure(1, burst_samples, || {
-                for &hash in &seeded.due_hashes {
-                    let result = invoices::expired(&seeded.node, &seeded.store, hash).unwrap();
-                    assert_eq!(result, Expiry::Expired);
-                    black_box(result);
-                }
+                let batch = invoices::expired_batch(
+                    &seeded.node,
+                    &seeded.store,
+                    &seeded.payment_ids,
+                    &seeded.due_hashes,
+                );
+                assert!(batch.error.is_none());
+                assert_eq!(batch.outcomes.len(), seeded.due_hashes.len());
+                assert!(batch.outcomes.iter().all(|(_, o)| *o == Expiry::Expired));
+                black_box(batch.outcomes);
             });
             report_row(scale, "expired_20", summary, io, &seeded);
         }

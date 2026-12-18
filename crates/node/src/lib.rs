@@ -28,6 +28,7 @@ pub use address::AddressError;
 pub use balance::{BalanceError, BalanceReport};
 pub use channels::{Channel, ChannelState, ChannelsError, Commitments, Funding};
 pub use follow::{FollowError, InvoiceEnd, SendEnd};
+use invoices::PaymentIds;
 pub use invoices::{Invoice, InvoiceError, InvoiceState, RecordError};
 pub use ldk_node::bitcoin::secp256k1::PublicKey;
 use ldk_node::config::{
@@ -202,6 +203,7 @@ pub struct Wallet {
     network: Network,
     data_dir: NetworkDir,
     store: Arc<Store>,
+    payment_ids: Arc<PaymentIds>,
     lsp: PublicKey,
     our_to_self_delay: ToSelfDelay,
     max_liquidity_fee: MaxLiquidityFee,
@@ -442,11 +444,18 @@ impl Wallet {
         })??;
         let node = Arc::new(node);
         let store = Arc::new(store);
-        let events = Events::start(&runtime, Arc::clone(&node), Arc::clone(&store));
+        let payment_ids = Arc::new(PaymentIds::default());
+        let events = Events::start(
+            &runtime,
+            Arc::clone(&node),
+            Arc::clone(&store),
+            Arc::clone(&payment_ids),
+        );
         Ok(Self {
             network: settings.network,
             data_dir: settings.dir(),
             store,
+            payment_ids,
             lsp: settings.lsp.node_id,
             our_to_self_delay: settings.our_to_self_delay,
             max_liquidity_fee: settings.max_liquidity_fee,

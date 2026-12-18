@@ -20,7 +20,9 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::{JoinError, JoinHandle};
 
 use crate::Wallet;
-use crate::invoices::{self, Change, Expiry, RecordError};
+use crate::invoices::{
+    self, BatchExpiry, Change, Expiry, ExpiryBatchError, PaymentIds, RecordError,
+};
 use crate::pay::Reason;
 use crate::store::Store;
 
@@ -207,6 +209,19 @@ impl EventsEnded {
     }
 }
 
+fn format_invoices(hashes: &[PaymentHash]) -> String {
+    match hashes {
+        [only] => format!("invoice {only}"),
+        many => format!(
+            "invoices {}",
+            many.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
 /// What failed the wallet's event loop, leaving the event it was on unhandled so that it
 /// replays on the next start.
 #[derive(Debug, thiserror::Error)]
@@ -215,15 +230,18 @@ pub enum Unhandled {
     Clock(#[source] SystemTimeError),
     #[error("marking an event of the node's handled")]
     EventHandled(#[source] NodeError),
-    #[error("telling whether invoice {payment_hash} expired")]
+    #[error("telling whether {} expired", format_invoices(payment_hashes))]
     Expiry {
-        payment_hash: PaymentHash,
+        payment_hashes: Vec<PaymentHash>,
         #[source]
         source: RecordError,
     },
-    #[error("telling whether invoice {payment_hash} expired: its task did not finish")]
+    #[error(
+        "telling whether {} expired: its task did not finish",
+        format_invoices(payment_hashes)
+    )]
     ExpiryUnfinished {
-        payment_hash: PaymentHash,
+        payment_hashes: Vec<PaymentHash>,
         #[source]
         source: JoinError,
     },
@@ -365,7 +383,12 @@ pub(crate) struct Events {
 }
 
 impl Events {
-    pub(crate) fn start(runtime: &Handle, node: Arc<Node>, store: Arc<Store>) -> Self {
+    pub(crate) fn start(
+        runtime: &Handle,
+        node: Arc<Node>,
+        store: Arc<Store>,
+        payment_ids: Arc<PaymentIds>,
+    ) -> Self {
         let end = Arc::new(OnceLock::new());
         // The loop holds the only senders, so however it ends, every subscriber sees it.
         let (sender, template) = broadcast::channel(BACKLOG);
@@ -373,7 +396,15 @@ impl Events {
         let (deadlines, mut new_deadlines) = mpsc::channel(DEADLINE_CAPACITY);
         let handling = sender.clone();
         let work = runtime.spawn(async move {
-            handle(&node, &store, &handling, &mut stopping, &mut new_deadlines).await
+            handle(
+                &node,
+                &store,
+                &payment_ids,
+                &handling,
+                &mut stopping,
+                &mut new_deadlines,
+            )
+            .await
         });
         let task = runtime.spawn(run(work, sender, Arc::clone(&end)));
         Self {
@@ -478,28 +509,15 @@ fn now() -> Result<Duration, Unhandled> {
         .map_err(Unhandled::Clock)
 }
 
-/// Raises the end of each invoice in `deadlines` whose deadline has passed and that ended
-/// unpaid.
-async fn expire(
-    node: &Arc<Node>,
-    store: &Arc<Store>,
+/// Applies resolved expiry outcomes (emitting events and re-arming open deadlines) before
+/// surfacing any error from the batch.
+fn apply_expiry_batch(
+    batch: BatchExpiry,
     deadlines: &mut Deadlines<PaymentHash>,
     sender: &broadcast::Sender<WalletEvent>,
 ) -> Result<(), Unhandled> {
-    for payment_hash in deadlines.due(now()?) {
-        let (node, store) = (Arc::clone(node), Arc::clone(store));
-        let expired = Handle::current()
-            .spawn_blocking(move || invoices::expired(&node, &store, payment_hash))
-            .await
-            .map_err(|source| Unhandled::ExpiryUnfinished {
-                payment_hash,
-                source,
-            })?
-            .map_err(|source| Unhandled::Expiry {
-                payment_hash,
-                source,
-            })?;
-        match expired {
+    for (payment_hash, outcome) in batch.outcomes {
+        match outcome {
             Expiry::Ended => {}
             Expiry::Expired => {
                 let _ = sender.send(WalletEvent::InvoiceExpired { payment_hash });
@@ -507,21 +525,61 @@ async fn expire(
             Expiry::Open(deadline) => deadlines.add(payment_hash, deadline),
         }
     }
-    Ok(())
+    match batch.error {
+        None => Ok(()),
+        Some(ExpiryBatchError {
+            payment_hashes,
+            source,
+        }) => Err(Unhandled::Expiry {
+            payment_hashes,
+            source,
+        }),
+    }
+}
+
+/// Raises the end of each invoice in `deadlines` whose deadline has passed and that ended
+/// unpaid.
+async fn expire(
+    node: &Arc<Node>,
+    store: &Arc<Store>,
+    payment_ids: &Arc<PaymentIds>,
+    deadlines: &mut Deadlines<PaymentHash>,
+    sender: &broadcast::Sender<WalletEvent>,
+) -> Result<(), Unhandled> {
+    let due = deadlines.due(now()?);
+    if due.is_empty() {
+        return Ok(());
+    }
+    let (node, store, payment_ids) = (Arc::clone(node), Arc::clone(store), Arc::clone(payment_ids));
+    let due_for_task = due.clone();
+    let batch = Handle::current()
+        .spawn_blocking(move || invoices::expired_batch(&node, &store, &payment_ids, &due_for_task))
+        .await
+        .map_err(|source| Unhandled::ExpiryUnfinished {
+            payment_hashes: due,
+            source,
+        })?;
+    apply_expiry_batch(batch, deadlines, sender)
 }
 
 /// The loop's work from start to stop; it ends, with why, only on a failure.
 async fn handle(
     node: &Arc<Node>,
     store: &Arc<Store>,
+    payment_ids: &Arc<PaymentIds>,
     sender: &broadcast::Sender<WalletEvent>,
     stop: &mut watch::Receiver<bool>,
     new_deadlines: &mut mpsc::Receiver<(PaymentHash, Duration)>,
 ) -> Result<(), Unhandled> {
     let mut deadlines = Deadlines::default();
-    let (loading, open, at) = (Arc::clone(node), Arc::clone(store), now()?);
+    let (loading, open, ids, at) = (
+        Arc::clone(node),
+        Arc::clone(store),
+        Arc::clone(payment_ids),
+        now()?,
+    );
     Handle::current()
-        .spawn_blocking(move || invoices::open_deadlines(&loading, &open, at))
+        .spawn_blocking(move || invoices::open_deadlines(&loading, &open, &ids, at))
         .await
         .map_err(Unhandled::OpenUnfinished)?
         .map_err(Unhandled::Open)?
@@ -529,7 +587,7 @@ async fn handle(
         .for_each(|(payment_hash, deadline)| deadlines.add(payment_hash, deadline));
     loop {
         // First on every pass, so a run of ready events cannot hold an expiry back.
-        expire(node, store, &mut deadlines, sender).await?;
+        expire(node, store, payment_ids, &mut deadlines, sender).await?;
         let wait = deadlines.wait(now()?);
         // Told to stop only between events, so no record is half done when the node stops.
         let event = tokio::select! {
@@ -542,6 +600,14 @@ async fn handle(
             () = tokio::time::sleep(wait.unwrap_or_default()), if wait.is_some() => continue,
             event = node.next_event_async() => event,
         };
+        if let Event::PaymentReceived {
+            payment_id,
+            payment_hash,
+            ..
+        } = &event
+        {
+            payment_ids.insert(*payment_hash, *payment_id);
+        }
         if let Some(event) = translate(&event) {
             if let WalletEvent::PaymentReceived { payment_hash } = event {
                 deadlines.remove(payment_hash);
@@ -894,5 +960,62 @@ mod tests {
             drop(receiver);
             assert!(reserve(&sender).await.is_none());
         });
+    }
+
+    #[test]
+    fn resolved_expiry_events_are_emitted_before_a_batch_error_ends_the_loop() {
+        let hash_a = PaymentHash([1; 32]);
+        let hash_b = PaymentHash([2; 32]);
+        let hash_c = PaymentHash([3; 32]);
+        let hash_open = PaymentHash([4; 32]);
+        let later = Duration::from_mins(150);
+        let (sender, template) = broadcast::channel::<WalletEvent>(BACKLOG);
+        let mut subscription = Subscription(template.resubscribe());
+        let mut deadlines = Deadlines::default();
+
+        let err = apply_expiry_batch(
+            BatchExpiry {
+                outcomes: vec![(hash_a, Expiry::Expired), (hash_open, Expiry::Open(later))],
+                error: Some(ExpiryBatchError {
+                    payment_hashes: vec![hash_b, hash_c],
+                    source: RecordError::Payments(NodeError::NotRunning),
+                }),
+            },
+            &mut deadlines,
+            &sender,
+        )
+        .unwrap_err();
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        assert_eq!(
+            runtime.block_on(subscription.next()),
+            Next::Event(WalletEvent::InvoiceExpired {
+                payment_hash: hash_a
+            })
+        );
+        assert_eq!(
+            deadlines.due(later + Duration::from_secs(1)),
+            vec![hash_open]
+        );
+        assert!(matches!(
+            &err,
+            Unhandled::Expiry {
+                payment_hashes,
+                source: RecordError::Payments(NodeError::NotRunning),
+            } if payment_hashes == &[hash_b, hash_c]
+        ));
+        let rendered = err.to_string();
+        assert!(rendered.contains(&hash_b.to_string()), "{rendered}");
+        assert!(rendered.contains(&hash_c.to_string()), "{rendered}");
+
+        let unfinished = Unhandled::ExpiryUnfinished {
+            payment_hashes: vec![hash_a, hash_b],
+            source: crate::cancelled(),
+        };
+        let rendered = unfinished.to_string();
+        assert!(rendered.contains(&hash_a.to_string()), "{rendered}");
+        assert!(rendered.contains(&hash_b.to_string()), "{rendered}");
     }
 }

@@ -2,9 +2,10 @@
 //! LSPS2, refused before any invoice exists when no quote of the LSP's fits it and the user's
 //! limit.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::time::Duration;
 
+use ldk_node::lightning::ln::channelmanager::PaymentId;
 use ldk_node::lightning_invoice::{
     Bolt11Invoice, Bolt11InvoiceDescription, CreationError, Description,
 };
@@ -22,7 +23,7 @@ use tokio::task::JoinError;
 
 use tender_core::receive::{self, Inbound, Route, route};
 
-use crate::invoices;
+use crate::invoices::{self, PaymentIds};
 use crate::store::StoreError;
 use crate::{Channels, Wallet};
 
@@ -129,36 +130,33 @@ pub(crate) enum Arrival {
     Unrecorded,
 }
 
-/// The payment for `payment_hash`, once the node's store records one as claimed. A payer can
-/// retry after a failure, so a failure is the event's to say, never the store's.
-pub(crate) fn arrival(payments: &[PaymentDetails], payment_hash: PaymentHash) -> Option<Arrival> {
-    payments.iter().find_map(
-        |payment| match (&payment.kind, payment.direction, payment.status) {
-            (
-                PaymentKind::Bolt11 {
-                    hash,
-                    counterparty_skimmed_fee_msat,
-                    ..
-                },
-                PaymentDirection::Inbound,
-                PaymentStatus::Succeeded,
-            ) if *hash == payment_hash => Some(payment.amount_msat.map_or(
-                Arrival::Unrecorded,
-                // LDK Node records a fee of zero as none.
-                |amount| {
-                    Arrival::Claimed(Paid {
-                        received: Msat(amount),
-                        withheld: Msat(counterparty_skimmed_fee_msat.unwrap_or(0)),
-                    })
-                },
-            )),
-            _ => None,
-        },
-    )
+/// The arrival for `payment_hash` if `payment` is a claimed inbound BOLT11 payment for it.
+pub(crate) fn arrival_of(payment: &PaymentDetails, payment_hash: PaymentHash) -> Option<Arrival> {
+    match (&payment.kind, payment.direction, payment.status) {
+        (
+            PaymentKind::Bolt11 {
+                hash,
+                counterparty_skimmed_fee_msat,
+                ..
+            },
+            PaymentDirection::Inbound,
+            PaymentStatus::Succeeded,
+        ) if *hash == payment_hash => Some(payment.amount_msat.map_or(
+            Arrival::Unrecorded,
+            // LDK Node records a fee of zero as none.
+            |amount| {
+                Arrival::Claimed(Paid {
+                    received: Msat(amount),
+                    withheld: Msat(counterparty_skimmed_fee_msat.unwrap_or(0)),
+                })
+            },
+        )),
+        _ => None,
+    }
 }
 
-/// The payment hashes the node's store records a claim for, as [`arrival`] finds them.
-pub(crate) fn claimed(payments: &[PaymentDetails]) -> HashSet<PaymentHash> {
+/// The payment hashes the node's store records a claim for, mapped to their `PaymentId`.
+pub(crate) fn claimed_ids(payments: &[PaymentDetails]) -> HashMap<PaymentHash, PaymentId> {
     payments
         .iter()
         .filter_map(
@@ -167,11 +165,80 @@ pub(crate) fn claimed(payments: &[PaymentDetails]) -> HashSet<PaymentHash> {
                     PaymentKind::Bolt11 { hash, .. },
                     PaymentDirection::Inbound,
                     PaymentStatus::Succeeded,
-                ) => Some(*hash),
+                ) => Some((*hash, payment.id)),
                 _ => None,
             },
         )
         .collect()
+}
+
+/// Probes `cached` and the legacy fallback ID via `get_payment`, returning a claimed arrival.
+pub(crate) fn probe_arrival(
+    payment_hash: PaymentHash,
+    cached: Option<PaymentId>,
+    mut get_payment: impl FnMut(&PaymentId) -> Result<Option<PaymentDetails>, NodeError>,
+) -> Result<Option<(Arrival, PaymentId)>, NodeError> {
+    // Legacy inbound BOLT11 fallback ID in LDK Node (src/event.rs:1159-1184 at c3eb0b6).
+    let legacy_id = PaymentId(payment_hash.0);
+    let probes = [cached, (cached != Some(legacy_id)).then_some(legacy_id)];
+    for id in probes.into_iter().flatten() {
+        if let Some(payment) = get_payment(&id)?
+            && let Some(arrived) = arrival_of(&payment, payment_hash)
+        {
+            return Ok(Some((arrived, payment.id)));
+        }
+    }
+    Ok(None)
+}
+
+/// Finds a claimed arrival by probing `cached` and the legacy ID, then scanning pages.
+fn find_arrival_with<T>(
+    payment_hash: PaymentHash,
+    cached: Option<PaymentId>,
+    get_payment: impl FnMut(&PaymentId) -> Result<Option<PaymentDetails>, NodeError>,
+    mut list_page: impl FnMut(Option<T>) -> Result<(Vec<PaymentDetails>, Option<T>), NodeError>,
+) -> Result<Option<(Arrival, PaymentId)>, NodeError> {
+    if let Some(found) = probe_arrival(payment_hash, cached, get_payment)? {
+        return Ok(Some(found));
+    }
+    let mut token = None;
+    loop {
+        let (page, next) = list_page(token)?;
+        if let Some((arrived, id)) = page
+            .iter()
+            .find_map(|payment| arrival_of(payment, payment_hash).map(|found| (found, payment.id)))
+        {
+            return Ok(Some((arrived, id)));
+        }
+        match next {
+            Some(next_token) => token = Some(next_token),
+            None => return Ok(None),
+        }
+    }
+}
+
+/// Finds a claimed arrival for `payment_hash`, caching any newly discovered ID; blocking.
+pub(crate) fn find_arrival(
+    node: &Node,
+    payment_hash: PaymentHash,
+    payment_ids: &PaymentIds,
+) -> Result<Option<Arrival>, NodeError> {
+    let cached = payment_ids.get(payment_hash);
+    let found = find_arrival_with(
+        payment_hash,
+        cached,
+        |id| node.payment(id),
+        |token| {
+            node.list_payments(token)
+                .map(|page| (page.payments, page.next_page_token))
+        },
+    )?;
+    Ok(found.map(|(arrived, id)| {
+        if cached != Some(id) {
+            payment_ids.insert(payment_hash, id);
+        }
+        arrived
+    }))
 }
 
 /// Every payment in the store, across its pages.
@@ -353,10 +420,21 @@ mod tests {
         }
     }
 
+    fn found_arrival(payments: &[PaymentDetails], payment_hash: PaymentHash) -> Option<Arrival> {
+        find_arrival_with(
+            payment_hash,
+            None,
+            |id| Ok(payments.iter().find(|p| p.id == *id).cloned()),
+            |_: Option<()>| Ok((payments.to_vec(), None)),
+        )
+        .unwrap()
+        .map(|(arrived, _)| arrived)
+    }
+
     #[test]
     fn a_claimed_payment_is_received_with_the_fee_withheld() {
         let payments = [inbound([1; 32], PaymentStatus::Succeeded, Some(1_000_000))];
-        let received = arrival(&payments, PaymentHash([1; 32]));
+        let received = found_arrival(&payments, PaymentHash([1; 32]));
         let expected = Paid {
             received: Msat(49_000_000),
             withheld: Msat(1_000_000),
@@ -367,7 +445,7 @@ mod tests {
     #[test]
     fn no_skimmed_fee_is_none_withheld() {
         let payments = [inbound([1; 32], PaymentStatus::Succeeded, None)];
-        let withheld = match arrival(&payments, PaymentHash([1; 32])) {
+        let withheld = match found_arrival(&payments, PaymentHash([1; 32])) {
             Some(Arrival::Claimed(paid)) => Some(paid.withheld),
             _ => None,
         };
@@ -377,7 +455,9 @@ mod tests {
     #[test]
     fn a_payment_pending_or_failed_is_not_yet_received() {
         for status in [PaymentStatus::Pending, PaymentStatus::Failed] {
-            assert!(arrival(&[inbound([1; 32], status, None)], PaymentHash([1; 32])).is_none());
+            assert!(
+                found_arrival(&[inbound([1; 32], status, None)], PaymentHash([1; 32])).is_none()
+            );
         }
     }
 
@@ -389,7 +469,7 @@ mod tests {
             ..inbound([1; 32], PaymentStatus::Succeeded, None)
         };
         assert!(matches!(
-            arrival(&[failed, paid], PaymentHash([1; 32])),
+            found_arrival(&[failed, paid], PaymentHash([1; 32])),
             Some(Arrival::Claimed(_))
         ));
     }
@@ -404,28 +484,123 @@ mod tests {
             inbound([3; 32], PaymentStatus::Failed, None),
             outbound,
         ];
-        let claimed = claimed(&payments);
+        let claimed = claimed_ids(&payments);
         for hash in [[1; 32], [2; 32], [3; 32], [4; 32], [5; 32]] {
             let hash = PaymentHash(hash);
             assert_eq!(
-                claimed.contains(&hash),
-                arrival(&payments, hash).is_some(),
+                claimed.contains_key(&hash),
+                found_arrival(&payments, hash).is_some(),
                 "{hash}"
             );
         }
     }
 
     #[test]
+    fn find_arrival_cache_hit_skips_page_scan() {
+        let hash = PaymentHash([1; 32]);
+        let cached_id = PaymentId([9; 32]);
+        let paid = PaymentDetails {
+            id: cached_id,
+            ..inbound(hash.0, PaymentStatus::Succeeded, Some(1_000_000))
+        };
+        let mut get_calls = Vec::new();
+        let mut page_calls = 0_usize;
+        let found = find_arrival_with(
+            hash,
+            Some(cached_id),
+            |id| {
+                get_calls.push(*id);
+                Ok((*id == cached_id).then(|| paid.clone()))
+            },
+            |_: Option<usize>| {
+                page_calls += 1;
+                Ok((Vec::new(), None))
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            found,
+            Some((
+                Arrival::Claimed(Paid {
+                    received: Msat(49_000_000),
+                    withheld: Msat(1_000_000),
+                }),
+                cached_id,
+            ))
+        );
+        assert_eq!(get_calls, [cached_id]);
+        assert_eq!(page_calls, 0);
+    }
+
+    #[test]
+    fn find_arrival_pre_event_race_probes_default_id_then_short_circuits_pages() {
+        let hash = PaymentHash([1; 32]);
+        let default_id = PaymentId(hash.0);
+        let paid_default = PaymentDetails {
+            id: default_id,
+            ..inbound(hash.0, PaymentStatus::Succeeded, None)
+        };
+        let mut get_calls = Vec::new();
+        let mut page_calls = 0_usize;
+        let found = find_arrival_with(
+            hash,
+            None,
+            |id| {
+                get_calls.push(*id);
+                Ok((*id == default_id).then(|| paid_default.clone()))
+            },
+            |_: Option<usize>| {
+                page_calls += 1;
+                Ok((Vec::new(), None))
+            },
+        )
+        .unwrap();
+        assert_eq!(found.map(|(_, id)| id), Some(default_id));
+        assert_eq!(get_calls, [default_id]);
+        assert_eq!(page_calls, 0);
+
+        let other_id = PaymentId([9; 32]);
+        let pages = [
+            vec![inbound([2; 32], PaymentStatus::Succeeded, None)],
+            vec![PaymentDetails {
+                id: other_id,
+                ..inbound(hash.0, PaymentStatus::Succeeded, None)
+            }],
+            vec![inbound([3; 32], PaymentStatus::Succeeded, None)],
+        ];
+        let mut get_calls = Vec::new();
+        let mut page_calls = 0_usize;
+        let found = find_arrival_with(
+            hash,
+            None,
+            |id| {
+                get_calls.push(*id);
+                Ok(None)
+            },
+            |token: Option<usize>| {
+                let idx = token.unwrap_or(0);
+                page_calls += 1;
+                let next = (idx + 1 < pages.len()).then_some(idx + 1);
+                Ok((pages[idx].clone(), next))
+            },
+        )
+        .unwrap();
+        assert_eq!(found.map(|(_, id)| id), Some(other_id));
+        assert_eq!(get_calls, [default_id]);
+        assert_eq!(page_calls, 2);
+    }
+
+    #[test]
     fn a_payment_for_another_invoice_is_not_the_one() {
         let payments = [inbound([2; 32], PaymentStatus::Succeeded, None)];
-        assert!(arrival(&payments, PaymentHash([1; 32])).is_none());
+        assert!(found_arrival(&payments, PaymentHash([1; 32])).is_none());
     }
 
     #[test]
     fn an_outbound_payment_is_not_the_one() {
         let mut payment = inbound([1; 32], PaymentStatus::Succeeded, None);
         payment.direction = PaymentDirection::Outbound;
-        assert!(arrival(&[payment], PaymentHash([1; 32])).is_none());
+        assert!(found_arrival(&[payment], PaymentHash([1; 32])).is_none());
     }
 
     fn offer(valid_until: &str) -> LSPS2Offer {

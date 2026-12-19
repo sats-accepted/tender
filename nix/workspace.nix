@@ -259,7 +259,6 @@ let
       // chain release.deps release.artifacts (pathDeps dir)
       // {
         pname = bin;
-        passthru.member = pnameOf dir;
         src = srcFor [ ] (closure [ dir ]);
         cargoExtraArgs = "--locked -p ${pnameOf dir} --bin ${bin}";
         doCheck = false;
@@ -282,8 +281,6 @@ in
         (lib.nameValuePair "${pnameOf dir}-test" (test dir))
       ]) checkedMembers
     )
-    # The binaries as they ship, in release.
-    // packages
     // {
       # Advisories need the network; `just audit` checks them.
       deny = craneLib.cargoDeny (

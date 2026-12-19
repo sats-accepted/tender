@@ -21,7 +21,7 @@ esac
 # crane's dummy source, which the deps derivations build from, drops what this probe adds.
 if [ "$(basename "$file")" = Cargo.toml ]; then
     echo "a comment stands in only for an edit crane drops: a comment, a lint or package metadata;"
-    echo "one it keeps (dependencies, features, profiles, edition, targets, patches) also rebuilds both deps derivations"
+    echo "one it keeps (dependencies, features, profiles, edition, targets, patches) also rebuilds the dev deps derivation"
 fi
 checks=".#checks.$(nix eval --impure --raw --expr builtins.currentSystem)"
 drvs() { nix eval --json "$checks" --apply 'cs: builtins.mapAttrs (_: c: c.drvPath) cs'; }
@@ -61,7 +61,7 @@ case "$file" in
                 up([$own]) as $r
                 | $r[], ($ws[].name | select(. as $n | ($r | index($n)) or ($dev[$n] | any(. as $d | $r | index($d)))) | "\(.)+dev"), "fmt"
               end')
-        # A package builds its member's closure; clippy and the tests add its dev-dependencies'.
+        # A check without dev-dependencies builds its member's closure; clippy and the tests add its dev-dependencies'.
         owners=$(nix eval --json "$checks" --apply 'cs: builtins.mapAttrs (n: c: if c ? member then c.member + (if c.devDependencies or false then "+dev" else "") else n) cs')
         for c in "${changed[@]}"; do
             if ! grep -qxF "$(jq -r --arg c "$c" '.[$c]' <<< "$owners")" <<< "$reach"; then

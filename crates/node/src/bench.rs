@@ -401,7 +401,11 @@ fn store_scaling() {
         if matches_op("open_deadlines") {
             let (summary, io) = measure(1, single_samples, || {
                 let open = runtime
-                    .block_on(invoices::open_deadlines(&seeded.node, &seeded.kv, now))
+                    .block_on(invoices::repair_open_invoices(
+                        &seeded.node,
+                        &seeded.kv,
+                        now,
+                    ))
                     .unwrap();
                 assert_eq!(open.len(), OPEN_INVOICES);
                 black_box(open);

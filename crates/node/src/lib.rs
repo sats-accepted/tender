@@ -24,13 +24,13 @@ mod wait;
 use std::mem;
 use std::panic::resume_unwind;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub use address::AddressError;
 pub use balance::{BalanceError, BalanceReport};
 pub use channels::{Channel, ChannelState, ChannelsError, Commitments, Funding};
 pub use follow::{FollowError, InvoiceEnd, SendEnd};
-pub use invoices::{Invoice, InvoiceError, InvoiceState, RecordError};
+pub use invoices::{Invoice, InvoiceError, InvoiceState, RecordError, RepairError};
 pub use kv::{KvError, KvOperation, RecordDecodeError, WipeEvidence};
 use kv::{KvStore, SharedStore};
 pub use ldk_node::bitcoin::secp256k1::PublicKey;
@@ -109,6 +109,8 @@ pub enum StartError {
         #[source]
         source: std::io::Error,
     },
+    #[error(transparent)]
+    Repair(RepairError),
     #[error("the runtime is {flavor:?}; LDK Node needs a multi-threaded one")]
     Runtime { flavor: RuntimeFlavor },
     #[error("starting the node ({settings}): the runtime shut down")]
@@ -419,16 +421,21 @@ fn open_sqlite_store(
     .map_err(|source| map_sqlite_open_error(path, source))
 }
 
-/// Checks/initializes `tender` schema on `kv_store`, runs `after_schema`, then builds and starts
-/// LDK Node on `runtime` sharing the same `PaginatedKVStore`.
+struct Started {
+    node: Node,
+    kv: KvStore,
+    initial_deadlines: Vec<(PaymentHash, Duration)>,
+}
+
+/// Initializes `tender`, builds LDK Node, runs exclusive startup repair, and starts the node.
 fn build_and_start<S: PaginatedKVStore + Send + Sync + 'static>(
     settings: &Settings,
     mnemonic: &Mnemonic,
-    runtime: Handle,
+    runtime: &Handle,
     kv_store: S,
     store_mode_ready: bool,
     after_schema: impl FnOnce() -> Result<(), StartError>,
-) -> Result<(Node, KvStore), StartError> {
+) -> Result<Started, StartError> {
     let (shared, kv) = SharedStore::pair(kv_store);
     runtime
         .block_on(kv::init_schema(&kv, settings.network, store_mode_ready))
@@ -439,7 +446,7 @@ fn build_and_start<S: PaginatedKVStore + Send + Sync + 'static>(
         source,
     };
     let mut builder = Builder::from_config(config(settings));
-    builder.set_runtime(runtime).map_err(refused)?;
+    builder.set_runtime(runtime.clone()).map_err(refused)?;
     match &settings.log {
         LogSink::Facade => {
             builder.set_log_facade_logger();
@@ -474,11 +481,23 @@ fn build_and_start<S: PaginatedKVStore + Send + Sync + 'static>(
     let node = builder
         .build_with_store(mnemonic.entropy(), shared)
         .map_err(refused)?;
+    // Exclusive startup repair runs before Node::start and before Wallet is returned (spec 04).
+    wait::replay_queued_events(&node, &kv, runtime).map_err(StartError::Repair)?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|source| StartError::Repair(RepairError::Clock(source)))?;
+    let initial_deadlines = runtime
+        .block_on(invoices::repair_open_invoices(&node, &kv, now))
+        .map_err(StartError::Repair)?;
     node.start().map_err(|source| StartError::Start {
         settings: Box::new(settings.clone()),
         source,
     })?;
-    Ok((node, kv))
+    Ok(Started {
+        node,
+        kv,
+        initial_deadlines,
+    })
 }
 
 /// A spawned task's output, its panic resumed here; it fails only if its runtime shut down.
@@ -505,8 +524,8 @@ impl Wallet {
     /// 0700 or locked or another wallet holds it, `store.mode` is unreadable, corrupt, bound to
     /// another backend or marks a missing SQLite database ready, a legacy `fs_store/` exists
     /// without `ldk_node_data.sqlite`, LDK Node's store cannot be made 0600 or opened with
-    /// verified `WAL` + `FULL` durability, the `tender` namespace schema check fails, or LDK
-    /// Node fails to build or start.
+    /// verified `WAL` + `FULL` durability, the `tender` namespace schema check or startup repair
+    /// fails, or LDK Node fails to build or start.
     #[cfg(feature = "storage-sqlite")]
     pub async fn start(
         settings: &Settings,
@@ -522,15 +541,15 @@ impl Wallet {
             let sqlite = open_sqlite_store(&dir)?;
             // Held until the process ends: SqliteStore's StoreRuntime::Drop does not drain writes.
             mem::forget(lock);
-            let (node, kv) = build_and_start(
+            let started = build_and_start(
                 settings,
                 &mnemonic,
-                handle,
+                &handle,
                 sqlite,
                 mode_state == StoreModeState::Ready,
                 || promote_sqlite_ready(&dir, mode_state),
             )?;
-            Ok((node, kv, store))
+            Ok((started, store))
         })
         .await
     }
@@ -545,8 +564,8 @@ impl Wallet {
     /// # Errors
     ///
     /// The runtime is not multi-threaded or shuts down, the data dir cannot be created or
-    /// locked or another wallet holds it, the `tender` namespace schema check fails, or LDK
-    /// Node fails to build or start.
+    /// locked or another wallet holds it, the `tender` namespace schema check or startup repair
+    /// fails, or LDK Node fails to build or start.
     pub async fn start_with_store<S: PaginatedKVStore + Send + Sync + 'static>(
         settings: &Settings,
         mnemonic: Mnemonic,
@@ -559,8 +578,8 @@ impl Wallet {
             let wallet_store = Store::open(&dir).map_err(StartError::Store)?;
             // Held until the process ends: from the build on, a store write can outlive the node.
             mem::forget(lock);
-            let (node, kv) = build_and_start(settings, &mnemonic, handle, store, false, || Ok(()))?;
-            Ok((node, kv, wallet_store))
+            let started = build_and_start(settings, &mnemonic, &handle, store, false, || Ok(()))?;
+            Ok((started, wallet_store))
         })
         .await
     }
@@ -568,15 +587,20 @@ impl Wallet {
     async fn launched(
         settings: &Settings,
         runtime: Handle,
-        start: impl FnOnce(&Settings, Handle) -> Result<(Node, KvStore, Store), StartError>
-        + Send
-        + 'static,
+        start: impl FnOnce(&Settings, Handle) -> Result<(Started, Store), StartError> + Send + 'static,
     ) -> Result<Self, StartError> {
         let flavor = runtime.runtime_flavor();
         if flavor != RuntimeFlavor::MultiThread {
             return Err(StartError::Runtime { flavor });
         }
-        let (node, kv, store) = {
+        let (
+            Started {
+                node,
+                kv,
+                initial_deadlines,
+            },
+            store,
+        ) = {
             let settings = settings.clone();
             let handle = runtime.clone();
             joined(runtime.spawn_blocking(move || start(&settings, handle)))
@@ -587,7 +611,7 @@ impl Wallet {
             source,
         })??;
         let node = Arc::new(node);
-        let events = Events::start(&runtime, Arc::clone(&node), kv.clone());
+        let events = Events::start(&runtime, Arc::clone(&node), kv.clone(), initial_deadlines);
         Ok(Self {
             network: settings.network,
             data_dir: settings.dir(),
@@ -1541,6 +1565,192 @@ mod tests {
         assert!(matches!(
             lock::locked(&settings.dir()),
             Err(LockError::InUse { .. })
+        ));
+    }
+
+    #[test]
+    fn a_start_with_a_hosts_store_runs_exclusive_startup_repair_before_start() {
+        use ldk_node::bitcoin::secp256k1::{Secp256k1, SecretKey};
+        use ldk_node::lightning_invoice::InvoiceBuilder;
+        use ldk_node::lightning_types::payment::PaymentSecret;
+
+        let dir = TempDataDir::new("host-store-repair");
+        let settings = Settings {
+            data_dir: dir.data_dir(),
+            esplora_url: "http://127.0.0.1:1".parse().unwrap(),
+            log: LogSink::Facade,
+            ..settings()
+        };
+        let memory = Arc::new(Memory::default());
+        memory
+            .write(
+                kv::PRIMARY,
+                kv::META_SECONDARY,
+                kv::SCHEMA_VERSION_KEY,
+                kv::SchemaVersion {
+                    version: kv::SCHEMA_VERSION,
+                    network: Network::Regtest,
+                }
+                .encode(),
+            )
+            .unwrap();
+        let orphan_key = kv::payment_hash_key(PaymentHash([0xee; 32]));
+        memory
+            .write(
+                kv::PRIMARY,
+                kv::OPEN_INVOICES_SECONDARY,
+                &orphan_key,
+                kv::encode_open_invoice(Duration::from_secs(1_700_000_000)),
+            )
+            .unwrap();
+
+        let secp = Secp256k1::new();
+        let secret_key = SecretKey::from_slice(&[0x42; 32]).unwrap();
+        let expired_hash = PaymentHash([0xdd; 32]);
+        let expired_invoice = InvoiceBuilder::new(Currency::Regtest)
+            .description("expired".to_string())
+            .payment_hash(expired_hash)
+            .payment_secret(PaymentSecret([8; 32]))
+            .duration_since_epoch(Duration::from_secs(1_700_000_000))
+            .expiry_time(Duration::from_secs(60))
+            .min_final_cltv_expiry_delta(144)
+            .build_signed(|digest| secp.sign_ecdsa_recoverable(digest, &secret_key))
+            .unwrap();
+        let expired_key = kv::payment_hash_key(expired_hash);
+        memory
+            .write(
+                kv::PRIMARY,
+                kv::INVOICES_SECONDARY,
+                &expired_key,
+                kv::encode_invoice_record(&expired_invoice.to_string(), None),
+            )
+            .unwrap();
+        memory
+            .write(
+                kv::PRIMARY,
+                kv::OPEN_INVOICES_SECONDARY,
+                &expired_key,
+                kv::encode_open_invoice(Duration::from_secs(1_700_000_060)),
+            )
+            .unwrap();
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let started = runtime.block_on(Wallet::start_with_store(
+            &settings,
+            vector(),
+            PaginatedKVStoreSyncWrapper(Arc::clone(&memory)),
+            runtime.handle().clone(),
+        ));
+        assert!(refused_with_no_chain_source(&started));
+        for key in [&orphan_key, &expired_key] {
+            assert_eq!(
+                memory
+                    .read(kv::PRIMARY, kv::OPEN_INVOICES_SECONDARY, key)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::NotFound
+            );
+        }
+        assert!(
+            memory
+                .read(kv::PRIMARY, kv::INVOICES_SECONDARY, &expired_key)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_start_with_a_hosts_store_surfaces_repair_error_before_start() {
+        struct FailOpenInvoicesList(Arc<Memory>);
+
+        impl KVStoreSync for FailOpenInvoicesList {
+            fn read(&self, primary: &str, secondary: &str, key: &str) -> io::Result<Vec<u8>> {
+                self.0.read(primary, secondary, key)
+            }
+
+            fn write(
+                &self,
+                primary: &str,
+                secondary: &str,
+                key: &str,
+                value: Vec<u8>,
+            ) -> io::Result<()> {
+                self.0.write(primary, secondary, key, value)
+            }
+
+            fn remove(
+                &self,
+                primary: &str,
+                secondary: &str,
+                key: &str,
+                lazy: bool,
+            ) -> io::Result<()> {
+                self.0.remove(primary, secondary, key, lazy)
+            }
+
+            fn list(&self, primary: &str, secondary: &str) -> io::Result<Vec<String>> {
+                if primary == kv::PRIMARY && secondary == kv::OPEN_INVOICES_SECONDARY {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Other,
+                        "injected list failure",
+                    ));
+                }
+                self.0.list(primary, secondary)
+            }
+        }
+
+        impl PaginatedKVStoreSync for FailOpenInvoicesList {
+            fn list_paginated(
+                &self,
+                primary: &str,
+                secondary: &str,
+                page_token: Option<PageToken>,
+            ) -> io::Result<PaginatedListResponse> {
+                if primary == kv::PRIMARY && secondary == kv::OPEN_INVOICES_SECONDARY {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Other,
+                        "injected list failure",
+                    ));
+                }
+                self.0.list_paginated(primary, secondary, page_token)
+            }
+        }
+
+        let dir = TempDataDir::new("host-store-repair-err");
+        let settings = Settings {
+            data_dir: dir.data_dir(),
+            esplora_url: "http://127.0.0.1:1".parse().unwrap(),
+            log: LogSink::Facade,
+            ..settings()
+        };
+        let memory = Arc::new(Memory::default());
+        memory
+            .write(
+                kv::PRIMARY,
+                kv::META_SECONDARY,
+                kv::SCHEMA_VERSION_KEY,
+                kv::SchemaVersion {
+                    version: kv::SCHEMA_VERSION,
+                    network: Network::Regtest,
+                }
+                .encode(),
+            )
+            .unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let started = runtime.block_on(Wallet::start_with_store(
+            &settings,
+            vector(),
+            PaginatedKVStoreSyncWrapper(Arc::new(FailOpenInvoicesList(memory))),
+            runtime.handle().clone(),
+        ));
+        assert!(matches!(
+            started,
+            Err(StartError::Repair(RepairError::Kv(KvError::Io { .. })))
         ));
     }
 

@@ -2201,6 +2201,7 @@ version = "0.0.1"
 dependencies = [
  "bip39",
  "ldk-node",
+ "log",
  "rusqlite",
  "tender-core",
  "tender-workspace-hack",

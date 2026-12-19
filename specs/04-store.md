@@ -285,8 +285,9 @@ existing state (which would trigger an LSP force-close, spec 02).
     authoritative `None` with `now > deadline`;
   - retain `open_invoices/<h>` untouched when `invoices/<h>` fails to decode
     (passing over it so reads report `500`), when `inbound_payment_by_hash`
-    reports `ClaimInProgress` (deferring expiry across restarts until resolved),
-    or when unclaimed with `now <= deadline` (requeuing its `deadline` into the
+    reports `ClaimInProgress` (requeuing its `deadline` into the in-memory
+    deadline set so expiry stays tracked if the claim fails back), or when
+    unclaimed with `now <= deadline` (requeuing its `deadline` into the
     in-memory deadline set);
   - on any backend or transport error, fail startup rather than dropping index
     entries.

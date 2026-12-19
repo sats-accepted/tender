@@ -27,6 +27,7 @@ bip39 = { version = "3.0.0", default-features = false, features = ["zeroize"] }
 # Spec 00, Constraints and Evidence: our fork of upstream main and ldk-node#1231 (LDK 0.3-rc5),
 # with the patches Evidence lists, on our rust-lightning 0.3 fork; all to be offered upstream.
 ldk-node = { git = "https://github.com/amackillop/ldk-node", rev = "f6de70486217a1bf7e150897f59a170ddb070aff", default-features = false, features = ["chain-esplora"] }
+log = { version = "0.4", default-features = false }
 # Spec 01, The wallet's store: bundled SQLite 3.54.1, past RUSTSEC-2026-0459.
 rusqlite = { version = "0.41", features = ["bundled"] }
 thiserror = "2"

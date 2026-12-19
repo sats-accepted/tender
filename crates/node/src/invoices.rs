@@ -12,7 +12,7 @@ use tender_core::invoice::{InvoiceState as CoreState, Paid, deadline, state};
 use tokio::task::JoinError;
 
 use crate::Wallet;
-use crate::kv::{InvoiceRecord, KvError, KvStore, parse_payment_hash_key};
+use crate::kv::{self, InvoiceRecord, KvError, KvStore, parse_payment_hash_key};
 use crate::receive::{LookupArrival, arrival_from_lookup};
 use crate::wait::FailedBack;
 
@@ -241,82 +241,149 @@ pub enum RecordError {
     Payments(#[source] NodeError),
 }
 
+/// Exclusive startup repair failed before the wallet could begin serving (spec 04).
+#[derive(Debug, thiserror::Error)]
+pub enum RepairError {
+    #[error("repairing open invoices: the clock is before the Unix epoch")]
+    Clock(#[source] SystemTimeError),
+    #[error("acknowledging a replayed node event during startup repair")]
+    EventHandled(#[source] NodeError),
+    #[error(transparent)]
+    Kv(KvError),
+    #[error("reading the node's payments for invoice {payment_hash} during startup repair")]
+    Payments {
+        payment_hash: PaymentHash,
+        #[source]
+        source: NodeError,
+    },
+}
+
 /// Records `change` in `tender/invoices/<h>`; `Received` clears failure before removing
 /// `tender/open_invoices/<h>`, and undecodable records are left untouched (spec 04).
 pub(crate) async fn change(
     kv: &KvStore,
     payment_hash: PaymentHash,
     change: Change,
-) -> Result<(), RecordError> {
+) -> Result<(), KvError> {
     let record = match kv.invoice(payment_hash).await {
-        Err(KvError::CorruptRecord { .. }) | Ok(None) => return Ok(()),
-        Err(error) => return Err(RecordError::Kv(error)),
+        Err(KvError::CorruptRecord {
+            secondary,
+            key,
+            source,
+        }) => {
+            log::warn!(
+                "passing over undecodable record {}/{secondary}/{key}: {source}",
+                kv::PRIMARY
+            );
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+        Ok(None) => return Ok(()),
         Ok(Some(record)) => record,
     };
     match rewrite(record.failure, change) {
-        Rewrite::Clear => kv
-            .write_invoice(payment_hash, &record.raw, None)
-            .await
-            .map_err(RecordError::Kv)?,
+        Rewrite::Clear => kv.write_invoice(payment_hash, &record.raw, None).await?,
         Rewrite::Keep => {}
-        Rewrite::Record(reason) => kv
-            .write_invoice(payment_hash, &record.raw, Some(reason))
-            .await
-            .map_err(RecordError::Kv)?,
+        Rewrite::Record(reason) => {
+            kv.write_invoice(payment_hash, &record.raw, Some(reason))
+                .await?;
+        }
     }
     if matches!(change, Change::Received) {
-        kv.remove_open_invoice(payment_hash)
-            .await
-            .map_err(RecordError::Kv)?;
+        kv.remove_open_invoice(payment_hash).await?;
     }
     Ok(())
 }
 
-async fn open_deadlines_with(
+/// Repairs `tender/open_invoices` on startup and returns active deadlines to watch (spec 04).
+pub(crate) async fn repair_open_invoices_with(
     kv: &KvStore,
     now: Duration,
     mut lookup: impl FnMut(&PaymentHash) -> Result<InboundPaymentLookup, NodeError>,
-) -> Result<Vec<(PaymentHash, Duration)>, RecordError> {
-    let keys = kv.list_open_invoices().await.map_err(RecordError::Kv)?;
-    let mut open = Vec::new();
+) -> Result<Vec<(PaymentHash, Duration)>, RepairError> {
+    let keys = kv.list_open_invoices().await.map_err(RepairError::Kv)?;
+    let mut removals = Vec::new();
+    let mut deadlines = Vec::new();
     for key in keys {
         let Some(payment_hash) = parse_payment_hash_key(&key) else {
             continue;
         };
+        // Undecodable open_invoices entries are left untouched (spec 04).
         match kv.read_open_invoice(payment_hash).await {
-            Err(KvError::CorruptRecord { .. }) | Ok(None) => continue,
-            Err(error) => return Err(RecordError::Kv(error)),
+            Err(KvError::CorruptRecord {
+                secondary,
+                key,
+                source,
+            }) => {
+                log::warn!(
+                    "passing over undecodable record {}/{secondary}/{key}: {source}",
+                    kv::PRIMARY
+                );
+                continue;
+            }
+            Err(error) => return Err(RepairError::Kv(error)),
+            Ok(None) => continue,
             Ok(Some(_)) => {}
         }
         let invoice = match kv.invoice(payment_hash).await {
-            Err(KvError::CorruptRecord { .. }) | Ok(None) => continue,
-            Err(error) => return Err(RecordError::Kv(error)),
+            Err(KvError::CorruptRecord {
+                secondary,
+                key,
+                source,
+            }) => {
+                log::warn!(
+                    "passing over undecodable record {}/{secondary}/{key}: {source}",
+                    kv::PRIMARY
+                );
+                continue;
+            }
+            Err(error) => return Err(RepairError::Kv(error)),
+            Ok(None) => {
+                removals.push(payment_hash);
+                continue;
+            }
             Ok(Some(record)) => record.bolt11,
         };
-        let Some(ends) = invoice.expires_at().and_then(deadline) else {
-            continue;
-        };
-        if now > ends {
-            continue;
-        }
-        let found = lookup(&payment_hash).map_err(RecordError::Payments)?;
+        let found = lookup(&payment_hash).map_err(|source| RepairError::Payments {
+            payment_hash,
+            source,
+        })?;
         match arrival_from_lookup(found, payment_hash) {
-            LookupArrival::ClaimInProgress | LookupArrival::None => {
-                open.push((payment_hash, ends));
+            LookupArrival::ClaimInProgress => {
+                if let Some(ends) = invoice.expires_at().and_then(deadline) {
+                    deadlines.push((payment_hash, ends));
+                }
             }
-            LookupArrival::Claimed(_) | LookupArrival::Unrecorded => {}
+            LookupArrival::Claimed(_) | LookupArrival::Unrecorded => {
+                removals.push(payment_hash);
+            }
+            LookupArrival::None => match state(invoice.expires_at(), now, None) {
+                CoreState::Expired | CoreState::Paid(_) => {
+                    removals.push(payment_hash);
+                }
+                CoreState::Open => {
+                    if let Some(ends) = invoice.expires_at().and_then(deadline) {
+                        deadlines.push((payment_hash, ends));
+                    }
+                }
+            },
         }
     }
-    Ok(open)
+    for payment_hash in removals {
+        kv.remove_open_invoice(payment_hash)
+            .await
+            .map_err(RepairError::Kv)?;
+    }
+    Ok(deadlines)
 }
 
-/// Deadlines of open invoices in `tender/open_invoices` since the Unix epoch at `now`.
-pub(crate) async fn open_deadlines(
+/// Repairs `tender/open_invoices` against `node` before the wallet begins serving (spec 04).
+pub(crate) async fn repair_open_invoices(
     node: &Node,
     kv: &KvStore,
     now: Duration,
-) -> Result<Vec<(PaymentHash, Duration)>, RecordError> {
-    open_deadlines_with(kv, now, |hash| node.inbound_payment_by_hash(hash)).await
+) -> Result<Vec<(PaymentHash, Duration)>, RepairError> {
+    repair_open_invoices_with(kv, now, |hash| node.inbound_payment_by_hash(hash)).await
 }
 
 /// What a check of an invoice past its deadline found.
@@ -500,6 +567,8 @@ mod tests {
     struct TracingStore {
         entries: Mutex<BTreeMap<[String; 3], Vec<u8>>>,
         ops: Mutex<Vec<Op>>,
+        fail_read: Mutex<Option<(String, String)>>,
+        fail_list: Mutex<bool>,
     }
 
     impl TracingStore {
@@ -514,6 +583,15 @@ mod tests {
 
     impl KVStoreSync for TracingStore {
         fn read(&self, primary: &str, secondary: &str, key: &str) -> io::Result<Vec<u8>> {
+            if self
+                .fail_read
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|(s, k)| s == secondary && k == key)
+            {
+                return Err(io::Error::new(io::ErrorKind::Other, "injected read error"));
+            }
             self.entries
                 .lock()
                 .unwrap()
@@ -547,6 +625,9 @@ mod tests {
         }
 
         fn list(&self, primary: &str, secondary: &str) -> io::Result<Vec<String>> {
+            if *self.fail_list.lock().unwrap() {
+                return Err(io::Error::new(io::ErrorKind::Other, "injected list error"));
+            }
             Ok(self
                 .entries
                 .lock()
@@ -914,11 +995,16 @@ mod tests {
         );
 
         store.clear_ops();
-        let open = block_on(open_deadlines_with(&kv, now, |_| {
+        let open = block_on(repair_open_invoices_with(&kv, now, |_| {
             Ok(InboundPaymentLookup::None)
         }))
         .unwrap();
         assert_eq!(open, vec![(valid_hash, valid_deadline)]);
+        assert!(
+            block_on(kv.read_open_invoice(forged_hash))
+                .unwrap()
+                .is_some()
+        );
 
         let batch = block_on(expired_batch_with(
             &kv,
@@ -1036,58 +1122,177 @@ mod tests {
     }
 
     #[test]
-    fn open_deadlines_excludes_claimed_keeps_in_progress_and_surfaces_lookup_errors() {
+    fn startup_repair_heals_orphans_claimed_and_expired_while_retaining_corrupt_in_progress_and_open()
+     {
         let store = Arc::new(TracingStore::default());
         let kv = kv_with(Arc::clone(&store));
         let now = Duration::from_hours(500_000);
+        let past_ts = UNIX_EPOCH + now - Duration::from_hours(6);
         let future_ts = UNIX_EPOCH + now;
 
-        let claimed_hash = PaymentHash([1; 32]);
-        let in_progress_hash = PaymentHash([2; 32]);
-        let open_hash = PaymentHash([3; 32]);
-        let corrupt_open = PaymentHash([4; 32]);
-        for hash in [claimed_hash, in_progress_hash, open_hash] {
-            block_on(record(&kv, &invoice_at(hash, future_ts))).unwrap();
+        let orphan = PaymentHash([1; 32]);
+        let claimed = PaymentHash([2; 32]);
+        let expired = PaymentHash([3; 32]);
+        let in_progress = PaymentHash([4; 32]);
+        let open = PaymentHash([5; 32]);
+        let corrupt_invoice = PaymentHash([6; 32]);
+        let corrupt_open = PaymentHash([7; 32]);
+
+        block_on(kv.write_open_invoice(orphan, now + Duration::from_hours(1))).unwrap();
+
+        for (hash, ts) in [
+            (claimed, future_ts),
+            (expired, past_ts),
+            (in_progress, past_ts),
+            (open, future_ts),
+        ] {
+            block_on(record(&kv, &invoice_at(hash, ts))).unwrap();
         }
+        let in_progress_deadline = invoice_at(in_progress, past_ts)
+            .expires_at()
+            .and_then(deadline)
+            .unwrap();
+        let open_deadline = invoice_at(open, future_ts)
+            .expires_at()
+            .and_then(deadline)
+            .unwrap();
+
+        let corrupt_inv_key = payment_hash_key(corrupt_invoice);
+        block_on(
+            kv.write_open_invoice(corrupt_invoice, now.saturating_sub(Duration::from_hours(1))),
+        )
+        .unwrap();
+        store
+            .write(PRIMARY, INVOICES_SECONDARY, &corrupt_inv_key, vec![2, 9, 9])
+            .unwrap();
+
+        let corrupt_open_key = payment_hash_key(corrupt_open);
         store
             .write(
                 PRIMARY,
                 OPEN_INVOICES_SECONDARY,
-                &payment_hash_key(corrupt_open),
+                &corrupt_open_key,
                 vec![0, 1],
             )
             .unwrap();
-        let expected_deadline = invoice_at(open_hash, future_ts)
-            .expires_at()
-            .and_then(deadline)
-            .unwrap();
-        let detail = claimed_detail(PaymentId([10; 32]), claimed_hash);
 
-        let mut open = block_on(open_deadlines_with(&kv, now, |hash| {
-            if *hash == claimed_hash {
+        let detail = claimed_detail(PaymentId([20; 32]), claimed);
+        let deadlines = block_on(repair_open_invoices_with(&kv, now, |hash| {
+            if *hash == claimed {
                 Ok(InboundPaymentLookup::Claimed {
                     details: detail.clone(),
                 })
-            } else if *hash == in_progress_hash {
-                Ok(InboundPaymentLookup::ClaimInProgress { payment_id: None })
+            } else if *hash == in_progress {
+                Ok(InboundPaymentLookup::ClaimInProgress {
+                    payment_id: Some(PaymentId([40; 32])),
+                })
             } else {
                 Ok(InboundPaymentLookup::None)
             }
         }))
         .unwrap();
-        open.sort_by_key(|(hash, _)| hash.0);
-        assert_eq!(
-            open,
-            vec![
-                (in_progress_hash, expected_deadline),
-                (open_hash, expected_deadline),
-            ]
-        );
 
-        let err = block_on(open_deadlines_with(&kv, now, |_| {
-            Err(NodeError::NotRunning)
+        assert_eq!(
+            deadlines,
+            vec![(in_progress, in_progress_deadline), (open, open_deadline)]
+        );
+        for removed in [orphan, claimed, expired] {
+            assert_eq!(block_on(kv.read_open_invoice(removed)).unwrap(), None);
+        }
+        assert!(
+            block_on(kv.read_open_invoice(in_progress))
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            block_on(kv.read_open_invoice(open)).unwrap(),
+            Some(open_deadline)
+        );
+        assert!(
+            block_on(kv.read_open_invoice(corrupt_invoice))
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            store
+                .read(PRIMARY, OPEN_INVOICES_SECONDARY, &corrupt_open_key)
+                .unwrap(),
+            vec![0, 1]
+        );
+    }
+
+    #[test]
+    fn startup_repair_requeues_claim_in_progress_deadline_so_fail_back_still_expires() {
+        let store = Arc::new(TracingStore::default());
+        let kv = kv_with(Arc::clone(&store));
+        let now = Duration::from_hours(500_000);
+        let past_ts = UNIX_EPOCH + now - Duration::from_hours(6);
+        let hash = PaymentHash([0x44; 32]);
+        let bolt11 = invoice_at(hash, past_ts);
+        let expected_deadline = bolt11.expires_at().and_then(deadline).unwrap();
+        block_on(record(&kv, &bolt11)).unwrap();
+
+        let deadlines = block_on(repair_open_invoices_with(&kv, now, |_| {
+            Ok(InboundPaymentLookup::ClaimInProgress {
+                payment_id: Some(PaymentId([0x45; 32])),
+            })
         }))
-        .unwrap_err();
-        assert!(matches!(err, RecordError::Payments(NodeError::NotRunning)));
+        .unwrap();
+        assert_eq!(deadlines, vec![(hash, expected_deadline)]);
+        assert_eq!(
+            block_on(kv.read_open_invoice(hash)).unwrap(),
+            Some(expected_deadline)
+        );
+    }
+
+    #[test]
+    fn startup_repair_fails_on_backend_or_lookup_error_without_dropping_index_entries() {
+        let store = Arc::new(TracingStore::default());
+        let kv = kv_with(Arc::clone(&store));
+        let now = Duration::from_hours(500_000);
+        let past_ts = UNIX_EPOCH + now - Duration::from_hours(6);
+        let orphan = PaymentHash([1; 32]);
+        let expired = PaymentHash([2; 32]);
+        let failing = PaymentHash([3; 32]);
+        let failing_key = payment_hash_key(failing);
+        block_on(kv.write_open_invoice(orphan, now + Duration::from_hours(1))).unwrap();
+        block_on(record(&kv, &invoice_at(expired, past_ts))).unwrap();
+        block_on(record(&kv, &invoice_at(failing, past_ts))).unwrap();
+
+        *store.fail_list.lock().unwrap() = true;
+        assert!(matches!(
+            block_on(repair_open_invoices_with(&kv, now, |_| Ok(
+                InboundPaymentLookup::None
+            ))),
+            Err(RepairError::Kv(KvError::Io { .. }))
+        ));
+        *store.fail_list.lock().unwrap() = false;
+
+        *store.fail_read.lock().unwrap() =
+            Some((INVOICES_SECONDARY.to_string(), failing_key.clone()));
+        assert!(matches!(
+            block_on(repair_open_invoices_with(&kv, now, |_| Ok(
+                InboundPaymentLookup::None
+            ))),
+            Err(RepairError::Kv(KvError::Io { .. }))
+        ));
+        *store.fail_read.lock().unwrap() = None;
+
+        assert!(matches!(
+            block_on(repair_open_invoices_with(&kv, now, |hash| {
+                if *hash == failing {
+                    Err(NodeError::NotRunning)
+                } else {
+                    Ok(InboundPaymentLookup::None)
+                }
+            })),
+            Err(RepairError::Payments {
+                payment_hash,
+                source: NodeError::NotRunning,
+            }) if payment_hash == failing
+        ));
+        for hash in [orphan, expired, failing] {
+            assert!(block_on(kv.read_open_invoice(hash)).unwrap().is_some());
+        }
     }
 }

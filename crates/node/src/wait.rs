@@ -20,8 +20,10 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::{JoinError, JoinHandle};
 
 use crate::Wallet;
-use crate::invoices::{self, BatchExpiry, Change, Expiry, ExpiryBatchError, RecordError};
-use crate::kv::KvStore;
+use crate::invoices::{
+    self, BatchExpiry, Change, Expiry, ExpiryBatchError, RecordError, RepairError,
+};
+use crate::kv::{self, KvError, KvStore};
 use crate::pay::Reason;
 
 /// How many events a subscriber may fall behind before it is told it has.
@@ -247,10 +249,6 @@ pub enum Unhandled {
     LoopDropped,
     #[error("handling the node's events: the loop's task did not finish")]
     LoopUnfinished(#[source] JoinError),
-    #[error("finding the open invoices to watch for their expiry")]
-    Open(#[source] RecordError),
-    #[error("finding the open invoices to watch for their expiry: its task did not finish")]
-    OpenUnfinished(#[source] JoinError),
     #[error("recording what changed for payment {payment_hash}")]
     Record {
         payment_hash: PaymentHash,
@@ -375,7 +373,12 @@ pub(crate) struct Events {
 }
 
 impl Events {
-    pub(crate) fn start(runtime: &Handle, node: Arc<Node>, kv: KvStore) -> Self {
+    pub(crate) fn start(
+        runtime: &Handle,
+        node: Arc<Node>,
+        kv: KvStore,
+        initial_deadlines: Vec<(PaymentHash, Duration)>,
+    ) -> Self {
         let end = Arc::new(OnceLock::new());
         // The loop holds the only senders, so however it ends, every subscriber sees it.
         let (sender, template) = broadcast::channel(BACKLOG);
@@ -383,7 +386,15 @@ impl Events {
         let (deadlines, mut new_deadlines) = mpsc::channel(DEADLINE_CAPACITY);
         let handling = sender.clone();
         let work = runtime.spawn(async move {
-            handle(&node, &kv, &handling, &mut stopping, &mut new_deadlines).await
+            handle(
+                &node,
+                &kv,
+                initial_deadlines,
+                &handling,
+                &mut stopping,
+                &mut new_deadlines,
+            )
+            .await
         });
         let task = runtime.spawn(run(work, sender, Arc::clone(&end)));
         Self {
@@ -436,8 +447,7 @@ async fn reserve(sender: &mpsc::Sender<(PaymentHash, Duration)>) -> Option<Deadl
         .map(DeadlinePermit)
 }
 
-/// Writes what `event` changes in the wallet's own records.
-async fn record(kv: &KvStore, event: WalletEvent) -> Result<(), Unhandled> {
+async fn apply_record(kv: &KvStore, event: WalletEvent) -> Result<(), KvError> {
     let (payment_hash, change) = match event {
         WalletEvent::FailedBack {
             payment_hash,
@@ -450,23 +460,65 @@ async fn record(kv: &KvStore, event: WalletEvent) -> Result<(), Unhandled> {
         WalletEvent::PaymentFailed {
             payment_hash,
             reason,
-        } => {
-            return kv
-                .set_send_failure(payment_hash, reason)
-                .await
-                .map_err(|source| Unhandled::Record {
-                    payment_hash,
-                    source: RecordError::Kv(source),
-                });
-        }
+        } => return kv.set_send_failure(payment_hash, reason).await,
         WalletEvent::PaymentReceived { payment_hash } => (payment_hash, Change::Received),
     };
-    invoices::change(kv, payment_hash, change)
+    invoices::change(kv, payment_hash, change).await
+}
+
+/// Writes what `event` changes in the wallet's own records.
+async fn record(kv: &KvStore, event: WalletEvent) -> Result<(), Unhandled> {
+    let payment_hash = match event {
+        WalletEvent::FailedBack { payment_hash, .. }
+        | WalletEvent::PaymentFailed { payment_hash, .. }
+        | WalletEvent::PaymentReceived { payment_hash } => payment_hash,
+        WalletEvent::InvoiceExpired { .. } | WalletEvent::PaymentSucceeded { .. } => {
+            return Ok(());
+        }
+    };
+    apply_record(kv, event)
         .await
         .map_err(|source| Unhandled::Record {
             payment_hash,
-            source,
+            source: RecordError::Kv(source),
         })
+}
+
+fn replay_queued_events_with(
+    kv: &KvStore,
+    runtime: &Handle,
+    mut next_event: impl FnMut() -> Option<Event>,
+    mut event_handled: impl FnMut() -> Result<(), NodeError>,
+) -> Result<(), RepairError> {
+    while let Some(event) = next_event() {
+        if let Some(wallet_event) = translate(&event) {
+            match runtime.block_on(apply_record(kv, wallet_event)) {
+                Ok(()) => {}
+                Err(KvError::CorruptRecord {
+                    secondary,
+                    key,
+                    source,
+                }) => {
+                    log::warn!(
+                        "passing over undecodable record {}/{secondary}/{key}: {source}",
+                        kv::PRIMARY
+                    );
+                }
+                Err(error) => return Err(RepairError::Kv(error)),
+            }
+        }
+        event_handled().map_err(RepairError::EventHandled)?;
+    }
+    Ok(())
+}
+
+/// Replays and acknowledges queued LDK events before `Node::start` (spec 04).
+pub(crate) fn replay_queued_events(
+    node: &Node,
+    kv: &KvStore,
+    runtime: &Handle,
+) -> Result<(), RepairError> {
+    replay_queued_events_with(kv, runtime, || node.next_event(), || node.event_handled())
 }
 
 /// The time now, since the Unix epoch.
@@ -535,21 +587,15 @@ async fn expire(
 async fn handle(
     node: &Arc<Node>,
     kv: &KvStore,
+    initial_deadlines: Vec<(PaymentHash, Duration)>,
     sender: &broadcast::Sender<WalletEvent>,
     stop: &mut watch::Receiver<bool>,
     new_deadlines: &mut mpsc::Receiver<(PaymentHash, Duration)>,
 ) -> Result<(), Unhandled> {
     let mut deadlines = Deadlines::default();
-    let (loading, loading_kv, at) = (Arc::clone(node), kv.clone(), now()?);
-    Handle::current()
-        .spawn_blocking(move || {
-            Handle::current().block_on(invoices::open_deadlines(&loading, &loading_kv, at))
-        })
-        .await
-        .map_err(Unhandled::OpenUnfinished)?
-        .map_err(Unhandled::Open)?
-        .into_iter()
-        .for_each(|(payment_hash, deadline)| deadlines.add(payment_hash, deadline));
+    for (payment_hash, deadline) in initial_deadlines {
+        deadlines.add(payment_hash, deadline);
+    }
     loop {
         // First on every pass, so a run of ready events cannot hold an expiry back.
         expire(node, kv, &mut deadlines, sender).await?;
@@ -1018,5 +1064,246 @@ mod tests {
                 Some(raw)
             );
         });
+    }
+
+    #[test]
+    fn startup_replay_persists_before_acknowledging_each_event() {
+        use std::cell::RefCell;
+        use std::collections::VecDeque;
+
+        use ldk_node::bitcoin::secp256k1::{Secp256k1, SecretKey};
+        use ldk_node::lightning_invoice::{Currency, InvoiceBuilder};
+        use ldk_node::lightning_types::payment::PaymentSecret;
+
+        let secp = Secp256k1::new();
+        let secret_key = SecretKey::from_slice(&[0x42; 32]).unwrap();
+        let inv_hash = PaymentHash([2; 32]);
+        let bolt11 = InvoiceBuilder::new(Currency::Regtest)
+            .description("replay".to_string())
+            .payment_hash(inv_hash)
+            .payment_secret(PaymentSecret([8; 32]))
+            .current_timestamp()
+            .min_final_cltv_expiry_delta(144)
+            .build_signed(|digest| secp.sign_ecdsa_recoverable(digest, &secret_key))
+            .unwrap();
+
+        let kv = KvStore::in_memory();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let handle = runtime.handle();
+        handle.block_on(invoices::record(&kv, &bolt11)).unwrap();
+
+        let queued = RefCell::new(VecDeque::from([
+            Event::PaymentReceiveFailed {
+                payment_hash: inv_hash,
+                reason: PaymentReceiveFailureReason::ExcessiveSkimmedFee {
+                    counterparty_skimmed_fee_msat: 2_000_000,
+                    max_total_opening_fee_msat: 1_000_000,
+                },
+            },
+            Event::PaymentReceived {
+                payment_id: PaymentId([2; 32]),
+                payment_hash: inv_hash,
+                amount_msat: 50_000_000,
+                custom_records: Vec::new(),
+            },
+            Event::PaymentFailed {
+                payment_id: PaymentId([3; 32]),
+                payment_hash: Some(HASH),
+                reason: Some(PaymentFailureReason::RouteNotFound),
+            },
+            Event::PaymentFailed {
+                payment_id: PaymentId([4; 32]),
+                payment_hash: None,
+                reason: None,
+            },
+        ]));
+        let mut acks = 0usize;
+        replay_queued_events_with(
+            &kv,
+            handle,
+            || queued.borrow().front().cloned(),
+            || {
+                acks += 1;
+                match acks {
+                    1 => assert!(
+                        handle
+                            .block_on(kv.invoice(inv_hash))
+                            .unwrap()
+                            .unwrap()
+                            .failure
+                            .is_some()
+                    ),
+                    2 => {
+                        assert_eq!(
+                            handle
+                                .block_on(kv.invoice(inv_hash))
+                                .unwrap()
+                                .unwrap()
+                                .failure,
+                            None
+                        );
+                        assert_eq!(
+                            handle.block_on(kv.read_open_invoice(inv_hash)).unwrap(),
+                            None
+                        );
+                    }
+                    3 => assert_eq!(
+                        handle.block_on(kv.send_failure(HASH)).unwrap(),
+                        Some(Reason(Some(PaymentFailureReason::RouteNotFound)))
+                    ),
+                    _ => {}
+                }
+                queued.borrow_mut().pop_front();
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(acks, 4);
+    }
+
+    #[test]
+    fn startup_replay_passes_over_corrupt_send_record_and_acknowledges_event() {
+        use std::cell::RefCell;
+        use std::collections::VecDeque;
+
+        let kv = KvStore::in_memory();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let handle = runtime.handle();
+
+        let corrupt_hash = PaymentHash([9; 32]);
+        let corrupt_key = kv::payment_hash_key(corrupt_hash);
+        let raw = vec![2, 0];
+        handle
+            .block_on(kv.write(kv::PRIMARY, kv::SENDS_SECONDARY, &corrupt_key, raw.clone()))
+            .unwrap();
+        let queued = RefCell::new(VecDeque::from([Event::PaymentFailed {
+            payment_id: PaymentId([5; 32]),
+            payment_hash: Some(corrupt_hash),
+            reason: Some(PaymentFailureReason::RouteNotFound),
+        }]));
+        let mut acks = 0usize;
+        replay_queued_events_with(
+            &kv,
+            handle,
+            || queued.borrow().front().cloned(),
+            || {
+                acks += 1;
+                queued.borrow_mut().pop_front();
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(acks, 1);
+        assert_eq!(
+            handle
+                .block_on(kv.read_optional(kv::PRIMARY, kv::SENDS_SECONDARY, &corrupt_key))
+                .unwrap(),
+            Some(raw)
+        );
+    }
+
+    #[test]
+    fn startup_replay_stops_on_io_or_event_handled_error() {
+        use std::cell::RefCell;
+        use std::collections::VecDeque;
+
+        use ldk_node::lightning::io;
+        use ldk_node::lightning::util::persist::{
+            KVStoreSync, PageToken, PaginatedKVStoreSync, PaginatedKVStoreSyncWrapper,
+            PaginatedListResponse,
+        };
+
+        struct FailRead;
+
+        impl KVStoreSync for FailRead {
+            fn read(&self, _primary: &str, _secondary: &str, _key: &str) -> io::Result<Vec<u8>> {
+                Err(io::Error::new(io::ErrorKind::Other, "injected read error"))
+            }
+
+            fn write(
+                &self,
+                _primary: &str,
+                _secondary: &str,
+                _key: &str,
+                _buf: Vec<u8>,
+            ) -> io::Result<()> {
+                Ok(())
+            }
+
+            fn remove(
+                &self,
+                _primary: &str,
+                _secondary: &str,
+                _key: &str,
+                _lazy: bool,
+            ) -> io::Result<()> {
+                Ok(())
+            }
+
+            fn list(&self, _primary: &str, _secondary: &str) -> io::Result<Vec<String>> {
+                Ok(Vec::new())
+            }
+        }
+
+        impl PaginatedKVStoreSync for FailRead {
+            fn list_paginated(
+                &self,
+                _primary: &str,
+                _secondary: &str,
+                _page_token: Option<PageToken>,
+            ) -> io::Result<PaginatedListResponse> {
+                Ok(PaginatedListResponse {
+                    keys: Vec::new(),
+                    next_page_token: None,
+                })
+            }
+        }
+
+        let kv = KvStore::from_store(PaginatedKVStoreSyncWrapper(Arc::new(FailRead)));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let handle = runtime.handle();
+
+        let failing_kv = RefCell::new(VecDeque::from([Event::PaymentFailed {
+            payment_id: PaymentId([5; 32]),
+            payment_hash: Some(HASH),
+            reason: Some(PaymentFailureReason::RouteNotFound),
+        }]));
+        let mut acked = false;
+        let err = replay_queued_events_with(
+            &kv,
+            handle,
+            || failing_kv.borrow().front().cloned(),
+            || {
+                acked = true;
+                failing_kv.borrow_mut().pop_front();
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(!acked);
+        assert!(matches!(err, RepairError::Kv(KvError::Io { .. })));
+
+        let failing_ack = VecDeque::from([Event::PaymentFailed {
+            payment_id: PaymentId([6; 32]),
+            payment_hash: None,
+            reason: None,
+        }]);
+        let err = replay_queued_events_with(
+            &kv,
+            handle,
+            || failing_ack.front().cloned(),
+            || Err(NodeError::PersistenceFailed),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            RepairError::EventHandled(NodeError::PersistenceFailed)
+        ));
     }
 }

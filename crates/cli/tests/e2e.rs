@@ -7,8 +7,10 @@
 //! carries no route hint; with the RGS server down the wallet still receives, and that send is
 //! refused naming the server. A receive no quote of the LSP's fits is refused naming what the
 //! quotes allow. On-chain addresses belong to the wallet's network, never repeat across restarts,
-//! and sync once funded. An LSP withholding more than it quoted is not driven.
+//! sync once funded, and splice automatically into the channel once confirmed. An LSP withholding
+//! more than it quoted is not driven.
 
+use std::collections::VecDeque;
 use std::error::Error;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -186,6 +188,90 @@ impl Wallet {
             }
             Ok(serde_json::from_slice(&body)?)
         })
+    }
+
+    /// Sends `GET /events` over the daemon's Unix socket and returns the live SSE stream once
+    /// the daemon has accepted the subscription.
+    fn subscribe(&self) -> Result<EventStream, Box<dyn Error>> {
+        self.runtime.block_on(async {
+            let stream = UnixStream::connect(&self.dirs.socket).await?;
+            let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await?;
+            tokio::spawn(connection);
+            let request = Request::builder()
+                .method(Method::GET)
+                .uri("/events")
+                .header(HOST, "tenderd")
+                .header(ACCEPT, "text/event-stream")
+                .body(Full::new(Bytes::new()))?;
+            let response = sender.send_request(request).await?;
+            let status = response.status();
+            if !status.is_success() {
+                let body = response.into_body().collect().await?.to_bytes();
+                return Err(format!(
+                    "GET /events answered {status}: {}",
+                    String::from_utf8_lossy(&body)
+                )
+                .into());
+            }
+            Ok(EventStream {
+                body: response.into_body(),
+                buffered: VecDeque::new(),
+                parser: tender_api::sse::Parser::default(),
+            })
+        })
+    }
+}
+
+struct EventStream {
+    body: hyper::body::Incoming,
+    buffered: VecDeque<tender_api::sse::Event>,
+    parser: tender_api::sse::Parser,
+}
+
+impl EventStream {
+    /// Waits up to `WAIT` for an event of `kind` and returns its parsed `Changed` payload.
+    fn wait_for(
+        &mut self,
+        wallet: &Wallet,
+        kind: &str,
+    ) -> Result<tender_api::Changed, Box<dyn Error>> {
+        let mut seen = Vec::new();
+        let outcome = wallet.runtime.block_on(async {
+            tokio::time::timeout(WAIT, async {
+                loop {
+                    while let Some(event) = self.buffered.pop_front() {
+                        if event.kind == kind {
+                            return Ok::<_, Box<dyn Error>>(serde_json::from_str(&event.data)?);
+                        }
+                        if event.kind == tender_api::EVENT_LAGGED {
+                            return Err(format!(
+                                "event stream lagged before {kind}: {} (seen {seen:?})",
+                                event.data
+                            )
+                            .into());
+                        }
+                        seen.push(event.kind);
+                    }
+                    let Some(frame) = self.body.frame().await else {
+                        return Err(
+                            format!("event stream ended before {kind} (seen {seen:?})").into()
+                        );
+                    };
+                    if let Some(bytes) = frame?.data_ref() {
+                        self.buffered.extend(self.parser.push(bytes)?);
+                    }
+                }
+            })
+            .await
+        });
+        match outcome {
+            Ok(result) => result,
+            Err(_) => Err(format!(
+                "timed out after {}s waiting for {kind} (seen {seen:?})",
+                WAIT.as_secs()
+            )
+            .into()),
+        }
     }
 }
 
@@ -723,5 +809,110 @@ fn an_address_is_one_of_the_wallets_network_and_never_repeats() -> Result<(), Bo
     if let Some(err) = error {
         return Err(err);
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs Docker and just images; run with just e2e"]
+fn a_deposit_with_a_channel_is_spliced_in_and_spendable_once_the_lsp_locks_it()
+-> Result<(), Box<dyn Error>> {
+    let (project, wallet) = with_a_channel()?;
+    let opened = the_channel(&project)?;
+    let opened_txid = funding_txid(&opened)?;
+    assert_eq!(value(&opened)?, 99_000);
+    let mut events = wallet.subscribe()?;
+
+    let address = wallet.run(&["address"])?;
+    project.send_to_address(&address, 50_000)?;
+    project.mine(1)?;
+    lsp_at_tip(&project)?;
+
+    let started = events.wait_for(&wallet, tender_api::EVENT_SPLICE_IN_STARTED)?;
+    assert_eq!(started.path, "/balance");
+    assert_eq!(started.failure, None);
+
+    // `splice_in_started` fires before the broadcast splice tx is guaranteed in bitcoind's
+    // mempool, so mining immediately can miss it.
+    let mut mempool_error = None;
+    until(
+        "the splice-in transaction to enter the mempool",
+        WAIT,
+        || {
+            let raw = project.bitcoin_cli(&["getrawmempool"])?;
+            match serde_json::from_str::<Vec<String>>(&raw) {
+                Ok(txids) => Ok(txids.iter().any(|txid| txid != opened_txid)),
+                Err(err) => {
+                    mempool_error = Some(err);
+                    Ok(true)
+                }
+            }
+        },
+    )?;
+    if let Some(err) = mempool_error {
+        return Err(err.into());
+    }
+    let before_lock: tender_api::Balance = wallet.api_get("/balance")?;
+    assert_eq!(before_lock.spendable_msat.0.0, 49_500_000);
+
+    project.mine(1)?;
+    lsp_at_tip(&project)?;
+
+    let confirmed = events.wait_for(&wallet, tender_api::EVENT_SPLICE_IN_CONFIRMED)?;
+    assert_eq!(confirmed.path, "/balance");
+    assert_eq!(confirmed.failure, None);
+
+    let after: tender_api::Balance = wallet.api_get("/balance")?;
+    assert!(
+        after.spendable_msat.0.0 > 49_500_000 + 49_000_000
+            && after.spendable_msat.0.0 < 49_500_000 + 50_000_000,
+        "unexpected spendable_msat after splice-in: {after:?}"
+    );
+    assert_eq!(after.pending_msat.0.0, 0);
+
+    // On-chain sync runs on a separate timer from lightning sync, so `uncounted` can clear later.
+    let mut balance_error = None;
+    until("on-chain sync to clear uncounted", WAIT, || match wallet
+        .api_get::<tender_api::Balance>("/balance")
+    {
+        Err(err) => {
+            balance_error = Some(err);
+            Ok(true)
+        }
+        Ok(balance) => Ok(!balance.uncounted),
+    })?;
+    if let Some(err) = balance_error {
+        return Err(err);
+    }
+
+    // `ChannelReady` fires when the wallet queues `splice_locked`, before the LSP processes it.
+    let mut spliced = None;
+    let mut channel_error = None;
+    until(
+        "the LSP to lock the spliced funding",
+        WAIT,
+        || match the_channel(&project) {
+            Err(err) => {
+                channel_error = Some(err);
+                Ok(true)
+            }
+            Ok(channel) => match funding_txid(&channel) {
+                Err(err) => {
+                    channel_error = Some(err);
+                    Ok(true)
+                }
+                Ok(txid) if txid != opened_txid => {
+                    spliced = Some(channel);
+                    Ok(true)
+                }
+                Ok(_) => Ok(false),
+            },
+        },
+    )?;
+    if let Some(err) = channel_error {
+        return Err(err);
+    }
+    let spliced = spliced.ok_or("the LSP did not report the spliced channel")?;
+    let added_sats = value(&spliced)? - 99_000;
+    assert_eq!(after.spendable_msat.0.0, 49_500_000 + added_sats * 1_000);
     Ok(())
 }

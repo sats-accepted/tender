@@ -572,8 +572,9 @@ Rust `std` from `rustc 1.99.1` (`58cf8f9c3`, 2026-10-13).
     non-empty `tx_graph` change.
   - `process_events_async` (`src/lib.rs:894-922`) panics on unrecoverable
     persistence failure (`:918-921`). `EventQueue::add_event` and
-    `event_handled` (`src/event.rs:753-813`) mutate `self.queue` under a sync
-    mutex and release it before awaiting `persist_queue`.
+    `event_handled` (`src/event.rs:753-813`) mutated `self.queue` under a sync
+    mutex and released it before awaiting `persist_queue` (upstream
+    `lightningdevkit/ldk-node#1027`).
     `Event::PaymentReceived` (`src/event.rs:347-355, 1946-1947, 2037-2087`)
     carries the resolved `payment_id` after updating `payment_store`, returning
     `Err(ReplayEvent())` on store or queue failure. `resolve_inbound_payment_id`
@@ -583,6 +584,18 @@ Rust `std` from `rustc 1.99.1` (`58cf8f9c3`, 2026-10-13).
     `:1908-1909` before `PaymentClaimed` (`:1936-2085`), after rejecting
     invalid TLVs (`:1503-1520`), outbound collisions (`:1522`), overcharges, or
     unknown preimages (`:1910-1934`).
+  - At LDK Node `a7bb688` (read 2026-12-20): `f341db2` cherry-picks upstream
+    `lightningdevkit/ldk-node#1050` (fixing `#1027`), serializing `add_event`
+    and `event_handled` under one `operation_lock: tokio::sync::Mutex<()>`
+    across computing the next snapshot, persisting it via `persist_queue`, and
+    committing to `self.queue` (`src/event.rs:738-820`), with `FaultingStore`
+    and tests for failed enqueue replay and failed ack retry
+    (`src/event.rs:4300-4698`, failed enqueue/ack at `:4524-4599`); `a7bb688`
+    adds a write gate to `FaultingStore` (`src/event.rs:4313-4314, 4323,
+    4327-4333, 4433, 4450-4453`) and
+    `event_queue_stale_write_does_not_overwrite_newer` (`src/event.rs:4700-4739`)
+    verifying that an older held enqueue write cannot land after a newer
+    acknowledgement.
   - Tender `7e5773b` (`crates/node/src/invoices.rs:181-220, 283-313`;
     `receive.rs:130-187`; `lib.rs:302-318`; `wait.rs:514-558`) scanned
     `Node::list_payments` (`src/lib.rs:3153-3162`, `src/data_store.rs:509-545`)
@@ -605,7 +618,8 @@ Rust `std` from `rustc 1.99.1` (`58cf8f9c3`, 2026-10-13).
     kept raw BOLT11 text on `Invoice`. Outbound `GET /payments/{payment_hash}`
     uses O(1) `Node::payment` (`crates/node/src/pay.rs:445-456` at `e9961b6`).
 - **LDK Node and LDK KV namespaces**:
-  - LDK Node `cc477bc` (`src/io/mod.rs:23-131`): `""` (`events`, `peers`,
+  - LDK Node `cc477bc` (re-verified at `a7bb688`, 2026-12-20;
+    `src/io/mod.rs:23-131`): `""` (`events`, `peers`,
     `node_metrics`, `vss_schema_version` at `src/io/vss_store.rs:81`,
     `external_pathfinding_scores_cache` at `src/io/utils.rs:54`), `payments`,
     `pending_payments`, `channel_tx_facts`, `splice_watch` (`""`, `settled`),

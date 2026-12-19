@@ -1255,6 +1255,11 @@ read on 2026-11-22 or later say so.
   `a85058b`; spec 04, Evidence), `NetworkGraph::{node_count, channel_count}`
   (`57cb24e`), and `LSPS2Offer::allows_to_self_delay` (`6372e94`). The LSP's
   LDK Server stays on `8902f23`.
+- Since 2026-12-20 the wallet runs LDK Node `a7bb688`, on the same branch:
+  `a85058b` plus serialized `EventQueue` persistence (`f341db2`, cherry-picked
+  from `lightningdevkit/ldk-node#1050` fixing `#1027`, and `a7bb688` testing
+  that a stale write cannot overwrite a newer one; spec 04, Evidence). The
+  LSP's LDK Server stays on `8902f23`.
 - RUSTSEC-2026-0543 (2026-09-14, informational "unmaintained", no patched
   version; chronotope/chrono#1768) marks every chrono release unmaintained,
   with jiff and time as alternatives. The wallet does not depend on chrono:
@@ -1551,7 +1556,7 @@ read on 2026-11-22 or later say so.
   feerate would bring back the disagreement this spec rejects. Settled by an
   LDK Node hook that refuses an inbound channel by type, or a check once the
   channel exists and what the wallet does on a mismatch.
-- **Leaving the forks.** The wallet runs the fork's LDK Node `a85058b`
+- **Leaving the forks.** The wallet runs the fork's LDK Node `a7bb688`
   and the LSP its `8902f23`, through LDK Server `3c4a656`, both on the
   fork's rust-lightning `8653ce2e1` (branch `wallet-0.3`); the wallet also
   takes esplora-client and bdk_esplora from forks (Evidence). Settled when upstream
@@ -1570,6 +1575,7 @@ read on 2026-11-22 or later say so.
   `LSPS2Offer::allows_to_self_delay`,
   `NetworkGraph::{node_count, channel_count}`,
   `SqliteStore`'s verified WAL + `FULL` durability,
+  `ldk-node#1050`'s serialized `EventQueue`,
   `OnchainPayment::{list_unspent, tx_status, max_send_amount}` and
   `min_confirmations` on direct sends, and
   `EsploraSyncConfig`'s response limits and raw walk, once esplora-client

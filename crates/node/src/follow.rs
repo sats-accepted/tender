@@ -38,7 +38,10 @@ fn seen_invoice(event: WalletEvent, payment_hash: PaymentHash) -> Seen<FailedBac
         | WalletEvent::InvoiceExpired { .. }
         | WalletEvent::PaymentFailed { .. }
         | WalletEvent::PaymentReceived { .. }
-        | WalletEvent::PaymentSucceeded { .. } => Seen::Other,
+        | WalletEvent::PaymentSucceeded { .. }
+        | WalletEvent::SpliceInConfirmed { .. }
+        | WalletEvent::SpliceInFailed { .. }
+        | WalletEvent::SpliceInStarted { .. } => Seen::Other,
     }
 }
 
@@ -56,7 +59,10 @@ fn seen_send(event: WalletEvent, payment_hash: PaymentHash) -> Seen<Infallible> 
         | WalletEvent::InvoiceExpired { .. }
         | WalletEvent::PaymentFailed { .. }
         | WalletEvent::PaymentReceived { .. }
-        | WalletEvent::PaymentSucceeded { .. } => Seen::Other,
+        | WalletEvent::PaymentSucceeded { .. }
+        | WalletEvent::SpliceInConfirmed { .. }
+        | WalletEvent::SpliceInFailed { .. }
+        | WalletEvent::SpliceInStarted { .. } => Seen::Other,
     }
 }
 
@@ -241,7 +247,11 @@ mod tests {
     const HASH: PaymentHash = PaymentHash([1; 32]);
     const OTHER: PaymentHash = PaymentHash([2; 32]);
 
-    fn every_event(payment_hash: PaymentHash) -> [WalletEvent; 5] {
+    fn every_event(payment_hash: PaymentHash) -> [WalletEvent; 8] {
+        use ldk_node::bitcoin::Txid;
+        use ldk_node::bitcoin::hashes::Hash as _;
+
+        let txid = Txid::from_byte_array([0x11; 32]);
         [
             WalletEvent::FailedBack {
                 payment_hash,
@@ -254,16 +264,33 @@ mod tests {
             },
             WalletEvent::PaymentReceived { payment_hash },
             WalletEvent::PaymentSucceeded { payment_hash },
+            WalletEvent::SpliceInConfirmed { txid },
+            WalletEvent::SpliceInFailed {
+                reason: crate::SpliceInFailure::Conflicted,
+            },
+            WalletEvent::SpliceInStarted { txid },
         ]
     }
 
     #[test]
     fn an_invoice_is_read_again_only_on_its_own_end_events() {
-        let [failed_back, expired, failed, received, succeeded] = every_event(HASH);
+        let [
+            failed_back,
+            expired,
+            failed,
+            received,
+            succeeded,
+            splice_confirmed,
+            splice_failed,
+            splice_started,
+        ] = every_event(HASH);
         assert_eq!(seen_invoice(expired, HASH), Seen::Ending);
         assert_eq!(seen_invoice(received, HASH), Seen::Ending);
         assert_eq!(seen_invoice(failed, HASH), Seen::Other);
         assert_eq!(seen_invoice(succeeded, HASH), Seen::Other);
+        assert_eq!(seen_invoice(splice_confirmed, HASH), Seen::Other);
+        assert_eq!(seen_invoice(splice_failed, HASH), Seen::Other);
+        assert_eq!(seen_invoice(splice_started, HASH), Seen::Other);
         assert_eq!(
             seen_invoice(failed_back, HASH),
             Seen::Aside(FailedBack::Refused(Refusal::Duplicate))
@@ -277,12 +304,24 @@ mod tests {
 
     #[test]
     fn a_send_is_read_again_only_on_its_own_end_events() {
-        let [failed_back, expired, failed, received, succeeded] = every_event(HASH);
+        let [
+            failed_back,
+            expired,
+            failed,
+            received,
+            succeeded,
+            splice_confirmed,
+            splice_failed,
+            splice_started,
+        ] = every_event(HASH);
         assert_eq!(seen_send(failed, HASH), Seen::Ending);
         assert_eq!(seen_send(succeeded, HASH), Seen::Ending);
         assert_eq!(seen_send(failed_back, HASH), Seen::Other);
         assert_eq!(seen_send(expired, HASH), Seen::Other);
         assert_eq!(seen_send(received, HASH), Seen::Other);
+        assert_eq!(seen_send(splice_confirmed, HASH), Seen::Other);
+        assert_eq!(seen_send(splice_failed, HASH), Seen::Other);
+        assert_eq!(seen_send(splice_started, HASH), Seen::Other);
         assert!(
             every_event(OTHER)
                 .into_iter()

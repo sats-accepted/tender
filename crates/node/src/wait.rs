@@ -9,6 +9,7 @@ use std::str::FromStr;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, SystemTimeError, UNIX_EPOCH};
 
+use ldk_node::bitcoin::Txid;
 use ldk_node::lightning_types::payment::PaymentHash;
 use ldk_node::{ChannelDetails, Event, Node, NodeError, PaymentReceiveFailureReason};
 use tender_core::amount::{Msat, NotMsat};
@@ -25,7 +26,7 @@ use crate::invoices::{
 };
 use crate::kv::{self, KvError, KvStore};
 use crate::pay::Reason;
-use crate::splice_in::{self, SpliceInConfig, SpliceInError, SpliceInEvent};
+use crate::splice_in::{self, SpliceInConfig, SpliceInError, SpliceInEvent, SpliceInFailure};
 
 /// How many events a subscriber may fall behind before it is told it has.
 const BACKLOG: usize = 256;
@@ -279,6 +280,22 @@ pub enum WalletEvent {
     PaymentReceived { payment_hash: PaymentHash },
     /// A send the wallet made succeeded.
     PaymentSucceeded { payment_hash: PaymentHash },
+    /// A splice-in locked on the channel and its coins are spendable.
+    SpliceInConfirmed { txid: Txid },
+    /// A splice-in failed and its coins are free for a later trigger.
+    SpliceInFailed { reason: SpliceInFailure },
+    /// A splice-in was negotiated and signed.
+    SpliceInStarted { txid: Txid },
+}
+
+impl From<SpliceInEvent> for WalletEvent {
+    fn from(event: SpliceInEvent) -> Self {
+        match event {
+            SpliceInEvent::Confirmed { txid } => Self::SpliceInConfirmed { txid },
+            SpliceInEvent::Failed { reason } => Self::SpliceInFailed { reason },
+            SpliceInEvent::Started { txid } => Self::SpliceInStarted { txid },
+        }
+    }
 }
 
 /// The wallet's event for LDK Node's `event`, if it has one.
@@ -489,6 +506,9 @@ async fn apply_record(kv: &KvStore, event: WalletEvent) -> Result<(), KvError> {
             };
         }
         WalletEvent::PaymentReceived { payment_hash } => (payment_hash, Change::Received),
+        WalletEvent::SpliceInConfirmed { .. }
+        | WalletEvent::SpliceInFailed { .. }
+        | WalletEvent::SpliceInStarted { .. } => return Ok(()),
     };
     invoices::change(kv, payment_hash, change).await
 }
@@ -499,7 +519,11 @@ async fn record(kv: &KvStore, event: WalletEvent) -> Result<(), Unhandled> {
         WalletEvent::FailedBack { payment_hash, .. }
         | WalletEvent::PaymentFailed { payment_hash, .. }
         | WalletEvent::PaymentReceived { payment_hash } => payment_hash,
-        WalletEvent::InvoiceExpired { .. } | WalletEvent::PaymentSucceeded { .. } => {
+        WalletEvent::InvoiceExpired { .. }
+        | WalletEvent::PaymentSucceeded { .. }
+        | WalletEvent::SpliceInConfirmed { .. }
+        | WalletEvent::SpliceInFailed { .. }
+        | WalletEvent::SpliceInStarted { .. } => {
             return Ok(());
         }
     };
@@ -639,10 +663,15 @@ async fn handle(
     for (payment_hash, deadline) in startup.deadlines {
         deadlines.add(payment_hash, deadline);
     }
-    drop(startup.splice_events);
-    let _event = splice_in::drive(node, kv, splice_in_config)
+    for splice_event in startup.splice_events {
+        let _ = sender.send(WalletEvent::from(splice_event));
+    }
+    if let Some(splice_event) = splice_in::drive(node, kv, splice_in_config)
         .await
-        .map_err(Unhandled::SpliceIn)?;
+        .map_err(Unhandled::SpliceIn)?
+    {
+        let _ = sender.send(WalletEvent::from(splice_event));
+    }
     loop {
         // First on every pass, so a run of ready events cannot hold an expiry back.
         expire(node, kv, &mut deadlines, sender).await?;
@@ -667,9 +696,12 @@ async fn handle(
             // None subscribed is no failure: what changed is in the store.
             let _ = sender.send(event);
         }
-        let _events = splice_in::handle_event(node, kv, splice_in_config, &event)
+        for splice_event in splice_in::handle_event(node, kv, splice_in_config, &event)
             .await
-            .map_err(Unhandled::SpliceIn)?;
+            .map_err(Unhandled::SpliceIn)?
+        {
+            let _ = sender.send(WalletEvent::from(splice_event));
+        }
         // An event not yet marked handled replays on the next start, which subscribers
         // reading the store take in their stride.
         node.event_handled().map_err(Unhandled::EventHandled)?;

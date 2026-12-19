@@ -11,9 +11,10 @@ use futures_util::stream;
 use serde::Serialize;
 use tender_api::{
     Changed, EVENT_INVOICE_EXPIRED, EVENT_INVOICE_PAID, EVENT_INVOICE_PAYMENT_FAILED, EVENT_LAGGED,
-    EVENT_PAYMENT_FAILED, EVENT_PAYMENT_SUCCEEDED, Failure, Lagged, MsatString, ProblemDetails,
+    EVENT_PAYMENT_FAILED, EVENT_PAYMENT_SUCCEEDED, EVENT_SPLICE_IN_CONFIRMED,
+    EVENT_SPLICE_IN_FAILED, EVENT_SPLICE_IN_STARTED, Failure, Lagged, MsatString, ProblemDetails,
 };
-use tender_node::{FailedBack, Next, Reason, Subscription, WalletEvent};
+use tender_node::{FailedBack, Next, Reason, SpliceInFailure, Subscription, WalletEvent};
 use tokio::sync::watch;
 
 use super::Served;
@@ -30,6 +31,14 @@ pub(super) fn failed_back_wire(reason: FailedBack) -> Failure {
 }
 
 pub(super) fn reason_wire(reason: Reason) -> Failure {
+    Failure {
+        reason: reason.code().to_string(),
+        withheld_msat: None,
+        quoted_msat: None,
+    }
+}
+
+fn splice_in_failure_wire(reason: SpliceInFailure) -> Failure {
     Failure {
         reason: reason.code().to_string(),
         withheld_msat: None,
@@ -69,6 +78,18 @@ fn named(event: WalletEvent) -> (&'static str, Changed) {
         WalletEvent::PaymentSucceeded { payment_hash } => (
             EVENT_PAYMENT_SUCCEEDED,
             changed(payments::path_of(payment_hash), None),
+        ),
+        WalletEvent::SpliceInConfirmed { .. } => (
+            EVENT_SPLICE_IN_CONFIRMED,
+            changed("/balance".to_string(), None),
+        ),
+        WalletEvent::SpliceInFailed { reason } => (
+            EVENT_SPLICE_IN_FAILED,
+            changed("/balance".to_string(), Some(splice_in_failure_wire(reason))),
+        ),
+        WalletEvent::SpliceInStarted { .. } => (
+            EVENT_SPLICE_IN_STARTED,
+            changed("/balance".to_string(), None),
         ),
     }
 }
@@ -130,8 +151,9 @@ fn streamed<S: Source + Send + 'static>(
         (
             status = OK,
             description = "Server-Sent Events: invoice_paid, invoice_expired, invoice_payment_failed, \
-                           payment_succeeded and payment_failed, each with a Changed as its data, \
-                           and lagged, with a Lagged, before the stream ends",
+                           payment_succeeded, payment_failed, splice_in_started, splice_in_confirmed \
+                           and splice_in_failed, each with a Changed as its data, and lagged, with \
+                           a Lagged, before the stream ends",
             content_type = "text/event-stream",
             body = String,
         ),
@@ -228,6 +250,30 @@ mod tests {
         let (name, data) = json(WalletEvent::PaymentSucceeded { payment_hash: HASH });
         assert_eq!(name, "payment_succeeded");
         assert_eq!(data["path"], format!("/payments/{}", "07".repeat(32)));
+    }
+
+    #[test]
+    fn splice_in_events_name_the_balance_and_any_failure_reason() {
+        use tender_node::bitcoin::Txid;
+        use tender_node::bitcoin::hashes::Hash as _;
+
+        let txid = Txid::from_byte_array([0xab; 32]);
+        let (name, data) = json(WalletEvent::SpliceInStarted { txid });
+        assert_eq!(name, "splice_in_started");
+        assert_eq!(data, serde_json::json!({"path": "/balance"}));
+
+        let (name, data) = json(WalletEvent::SpliceInConfirmed { txid });
+        assert_eq!(name, "splice_in_confirmed");
+        assert_eq!(data, serde_json::json!({"path": "/balance"}));
+
+        let (name, data) = json(WalletEvent::SpliceInFailed {
+            reason: SpliceInFailure::Conflicted,
+        });
+        assert_eq!(name, "splice_in_failed");
+        assert_eq!(
+            data,
+            serde_json::json!({"path": "/balance", "failure": {"reason": "conflicted"}})
+        );
     }
 
     /// Events from a list, then the loop's end.

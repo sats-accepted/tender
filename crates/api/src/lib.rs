@@ -30,6 +30,9 @@ pub const EVENT_INVOICE_PAYMENT_FAILED: &str = "invoice_payment_failed";
 pub const EVENT_LAGGED: &str = "lagged";
 pub const EVENT_PAYMENT_FAILED: &str = "payment_failed";
 pub const EVENT_PAYMENT_SUCCEEDED: &str = "payment_succeeded";
+pub const EVENT_SPLICE_IN_CONFIRMED: &str = "splice_in_confirmed";
+pub const EVENT_SPLICE_IN_FAILED: &str = "splice_in_failed";
+pub const EVENT_SPLICE_IN_STARTED: &str = "splice_in_started";
 
 /// The wallet's Lightning node.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

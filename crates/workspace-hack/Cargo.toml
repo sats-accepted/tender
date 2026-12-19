@@ -19,7 +19,7 @@ bitcoin_hashes = { version = "0.14", features = ["io", "serde"] }
 bitflags = { version = "2", default-features = false, features = ["std"] }
 hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["http1", "server", "service", "tokio"] }
-ldk-node = { git = "https://github.com/amackillop/ldk-node", rev = "f6de70486217a1bf7e150897f59a170ddb070aff", default-features = false, features = ["aws-lc-rs", "chain-esplora", "storage-sqlite-bundled", "storage-vss"] }
+ldk-node = { git = "https://github.com/amackillop/ldk-node", rev = "c99d02a5ebcf426d55f977dd11bfc7f8c8890777", default-features = false, features = ["aws-lc-rs", "chain-esplora", "storage-sqlite-bundled", "storage-vss"] }
 memchr = { version = "2" }
 num-traits = { version = "0.2", default-features = false, features = ["std"] }
 percent-encoding = { version = "2" }

@@ -1135,7 +1135,7 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 [[package]]
 name = "ldk-node"
 version = "0.8.0+git"
-source = "git+https://github.com/amackillop/ldk-node?rev=f6de70486217a1bf7e150897f59a170ddb070aff#f6de70486217a1bf7e150897f59a170ddb070aff"
+source = "git+https://github.com/amackillop/ldk-node?rev=c99d02a5ebcf426d55f977dd11bfc7f8c8890777#c99d02a5ebcf426d55f977dd11bfc7f8c8890777"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2063,10 +2063,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

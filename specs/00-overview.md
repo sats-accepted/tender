@@ -1313,6 +1313,20 @@ read on 2026-11-22 or later say so.
   startup backfill, and `Node::inbound_payment_by_hash` lookup API
   (`1487b44`, `f8012c7`, `079f322`, `f6de704`; spec 04, Evidence). The LSP's
   LDK Server stays on `8902f23` on rust-lightning `8653ce2e1`.
+- Later on 2026-12-20 the wallet moved to LDK Node `c99d02a`, on the same
+  branch: `f6de704` plus `Node::splice_in_with_inputs` (`90c1542`, exact
+  confirmed-input coin selection refusing unavailable outpoints with
+  `NodeError::InvalidOutpoint`, extended in `c354d16` with
+  `ExpectedSpliceInContribution` and `NodeError::SpliceContributionMismatch`
+  checked before locking inputs or committing to LDK),
+  `Event::SpliceDiscarded` (`a45dcbd`, variant 249 with
+  `SpliceDiscardReason` and optional `user_splice_id` at fork TLV
+  `1_000_001`, refined in `149cec8` to suppress `Abandoned` on
+  `FundingInfo::Contribution` so `SpliceNegotiationFailed` keeps its
+  reason), and `Node::splice_request_pending` (`c99d02a`, exposing
+  `ChannelManager::splice_request_pending` for startup reconciliation;
+  spec 03, Evidence). The LSP's LDK Server stays on `8902f23` on
+  rust-lightning `8653ce2e1`.
 - RUSTSEC-2026-0543 (2026-09-14, informational "unmaintained", no patched
   version; chronotope/chrono#1768) marks every chrono release unmaintained,
   with jiff and time as alternatives. The wallet does not depend on chrono:
@@ -1609,7 +1623,7 @@ read on 2026-11-22 or later say so.
   feerate would bring back the disagreement this spec rejects. Settled by an
   LDK Node hook that refuses an inbound channel by type, or a check once the
   channel exists and what the wallet does on a mismatch.
-- **Leaving the forks.** The wallet runs the fork's LDK Node `f6de704` on
+- **Leaving the forks.** The wallet runs the fork's LDK Node `c99d02a` on
   rust-lightning `5db304c7b` and the LSP its `8902f23` on rust-lightning
   `8653ce2e1` (both on branch `wallet-0.3`), through LDK Server `3c4a656`; the
   wallet also takes esplora-client and bdk_esplora from forks (Evidence).
@@ -1622,7 +1636,10 @@ read on 2026-11-22 or later say so.
   `1_000_001`, `OutboundHTLCStateDetails::AwaitingCommitmentToRemoveSuccess`
   at variant 253, `OutboundJITChannelState::PendingSplice` at tag 253, and
   `settled_fee_payment_htlcs` at odd TLV `1_000_001`), upstream LDK Node
-  takes `ldk-node#1231`, `PaymentReceiveFailed`, the splice min-depth knobs,
+  takes `ldk-node#1231`, `PaymentReceiveFailed`, `Event::SpliceDiscarded`
+  (variant 249, `FundingTxCandidate.user_splice_id` at fork TLV `1_000_001`),
+  `Node::splice_in_with_inputs`, `Node::splice_request_pending`,
+  the splice min-depth knobs,
   the LSPS2 splice-in service with its planner by the advertised cap, and
   `set_gossip_source_rgs_with_timeout`, `sync_rgs`, `RouteNotFound`,
   `lsps2_offers`, `receive_via_jit_channel_with_offer` and
@@ -1636,8 +1653,9 @@ read on 2026-11-22 or later say so.
   `EsploraSyncConfig`'s response limits and raw walk, once esplora-client
   and bdk_esplora take theirs, and upstream LDK Server pins a revision
   with all of it and reads those settings. Either end's move needs its event
-  queue drained first (variant 255) and no in-flight splices or pending
-  reestablish forwards serialized under fork-only TLV types.
+  queue drained first (variants 249, 251, 253 and 255) and no in-flight
+  splices or pending reestablish forwards serialized under fork-only TLV
+  types.
 - **Recovery from the seed alone.** Channel state cannot be rebuilt from the
   seed. Which backup the wallet keeps (LDK peer storage with the LSP, a
   static channel backup, or a copy of the state elsewhere), and what a user

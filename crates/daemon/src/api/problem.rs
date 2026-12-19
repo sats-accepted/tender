@@ -103,6 +103,7 @@ pub(super) enum WalletProblem {
         payment_sizes: BTreeSet<PaymentSizes>,
     },
     ChannelUnusable,
+    ClaimInProgress,
     ClockBeforeEpoch,
     DescriptionTooLong,
     EventsEnded,
@@ -152,6 +153,7 @@ impl WalletProblem {
             Self::AmountMissing => "amount-missing",
             Self::AmountOutsideSizes { .. } => "amount-outside-sizes",
             Self::ChannelUnusable => "channel-unusable",
+            Self::ClaimInProgress => "claim-in-progress",
             Self::ClockBeforeEpoch => "clock-before-epoch",
             Self::DescriptionTooLong => "description-too-long",
             Self::EventsEnded => "events-ended",
@@ -185,6 +187,7 @@ impl WalletProblem {
             Self::AmountMissing => "The invoice names no amount",
             Self::AmountOutsideSizes { .. } => "The LSP does not serve this amount",
             Self::ChannelUnusable => "The channel with the LSP is not usable",
+            Self::ClaimInProgress => "A payment to this invoice is being claimed",
             Self::ClockBeforeEpoch => "The clock is before the Unix epoch",
             Self::DescriptionTooLong => "The description does not fit in an invoice",
             Self::EventsEnded => "The wallet's events have ended",
@@ -224,6 +227,10 @@ impl WalletProblem {
             }
             Self::ChannelUnusable => {
                 "The channel with the LSP did not come back in time; ask again once it has."
+            }
+            Self::ClaimInProgress => {
+                "The node is claiming a payment to this invoice; read it again once the claim \
+                 finishes."
             }
             Self::ClockBeforeEpoch => "Set the system clock right.",
             Self::DescriptionTooLong => "Shorten the description.",
@@ -295,6 +302,7 @@ impl WalletProblem {
             | Self::AmountGiven
             | Self::AmountMissing
             | Self::ChannelUnusable
+            | Self::ClaimInProgress
             | Self::ClockBeforeEpoch
             | Self::DescriptionTooLong
             | Self::EventsEnded
@@ -352,6 +360,7 @@ impl WalletProblem {
             | Self::AmountMissing
             | Self::AmountOutsideSizes { .. }
             | Self::ChannelUnusable
+            | Self::ClaimInProgress
             | Self::ClockBeforeEpoch
             | Self::DescriptionTooLong
             | Self::EventsEnded
@@ -532,6 +541,7 @@ impl From<ChannelsError> for Problem {
 impl From<InvoiceError> for Problem {
     fn from(error: InvoiceError) -> Self {
         let problem = match &error {
+            InvoiceError::ClaimInProgress { .. } => WalletProblem::ClaimInProgress,
             InvoiceError::Clock { .. } => WalletProblem::ClockBeforeEpoch,
             InvoiceError::Corrupt { .. }
             | InvoiceError::CorruptFailure { .. }
@@ -995,5 +1005,15 @@ mod tests {
             "{:?}",
             details.causes
         );
+    }
+
+    #[test]
+    fn an_in_flight_inbound_claim_answers_503() {
+        let details = Problem::from(InvoiceError::ClaimInProgress {
+            payment_hash: tender_node::PaymentHash([7; 32]),
+        })
+        .details();
+        assert_eq!(details.status, 503);
+        assert_eq!(details.kind, "/problems/claim-in-progress");
     }
 }

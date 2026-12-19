@@ -20,9 +20,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::{JoinError, JoinHandle};
 
 use crate::Wallet;
-use crate::invoices::{
-    self, BatchExpiry, Change, Expiry, ExpiryBatchError, PaymentIds, RecordError,
-};
+use crate::invoices::{self, BatchExpiry, Change, Expiry, ExpiryBatchError, RecordError};
 use crate::kv::KvStore;
 use crate::pay::Reason;
 use crate::store::Store;
@@ -384,13 +382,7 @@ pub(crate) struct Events {
 }
 
 impl Events {
-    pub(crate) fn start(
-        runtime: &Handle,
-        node: Arc<Node>,
-        kv: KvStore,
-        store: Arc<Store>,
-        payment_ids: Arc<PaymentIds>,
-    ) -> Self {
+    pub(crate) fn start(runtime: &Handle, node: Arc<Node>, kv: KvStore, store: Arc<Store>) -> Self {
         let end = Arc::new(OnceLock::new());
         // The loop holds the only senders, so however it ends, every subscriber sees it.
         let (sender, template) = broadcast::channel(BACKLOG);
@@ -402,7 +394,6 @@ impl Events {
                 &node,
                 &kv,
                 &store,
-                &payment_ids,
                 &handling,
                 &mut stopping,
                 &mut new_deadlines,
@@ -540,7 +531,6 @@ fn apply_expiry_batch(
 async fn expire(
     node: &Arc<Node>,
     store: &Arc<Store>,
-    payment_ids: &Arc<PaymentIds>,
     deadlines: &mut Deadlines<PaymentHash>,
     sender: &broadcast::Sender<WalletEvent>,
 ) -> Result<(), Unhandled> {
@@ -548,10 +538,10 @@ async fn expire(
     if due.is_empty() {
         return Ok(());
     }
-    let (node, store, payment_ids) = (Arc::clone(node), Arc::clone(store), Arc::clone(payment_ids));
+    let (node, store) = (Arc::clone(node), Arc::clone(store));
     let due_for_task = due.clone();
     let batch = Handle::current()
-        .spawn_blocking(move || invoices::expired_batch(&node, &store, &payment_ids, &due_for_task))
+        .spawn_blocking(move || invoices::expired_batch(&node, &store, &due_for_task))
         .await
         .map_err(|source| Unhandled::ExpiryUnfinished {
             payment_hashes: due,
@@ -565,20 +555,14 @@ async fn handle(
     node: &Arc<Node>,
     kv: &KvStore,
     store: &Arc<Store>,
-    payment_ids: &Arc<PaymentIds>,
     sender: &broadcast::Sender<WalletEvent>,
     stop: &mut watch::Receiver<bool>,
     new_deadlines: &mut mpsc::Receiver<(PaymentHash, Duration)>,
 ) -> Result<(), Unhandled> {
     let mut deadlines = Deadlines::default();
-    let (loading, open, ids, at) = (
-        Arc::clone(node),
-        Arc::clone(store),
-        Arc::clone(payment_ids),
-        now()?,
-    );
+    let (loading, open, at) = (Arc::clone(node), Arc::clone(store), now()?);
     Handle::current()
-        .spawn_blocking(move || invoices::open_deadlines(&loading, &open, &ids, at))
+        .spawn_blocking(move || invoices::open_deadlines(&loading, &open, at))
         .await
         .map_err(Unhandled::OpenUnfinished)?
         .map_err(Unhandled::Open)?
@@ -586,7 +570,7 @@ async fn handle(
         .for_each(|(payment_hash, deadline)| deadlines.add(payment_hash, deadline));
     loop {
         // First on every pass, so a run of ready events cannot hold an expiry back.
-        expire(node, store, payment_ids, &mut deadlines, sender).await?;
+        expire(node, store, &mut deadlines, sender).await?;
         let wait = deadlines.wait(now()?);
         // Told to stop only between events, so no record is half done when the node stops.
         let event = tokio::select! {
@@ -599,14 +583,6 @@ async fn handle(
             () = tokio::time::sleep(wait.unwrap_or_default()), if wait.is_some() => continue,
             event = node.next_event_async() => event,
         };
-        if let Event::PaymentReceived {
-            payment_id,
-            payment_hash,
-            ..
-        } = &event
-        {
-            payment_ids.insert(*payment_hash, *payment_id);
-        }
         if let Some(event) = translate(&event) {
             if let WalletEvent::PaymentReceived { payment_hash } = event {
                 deadlines.remove(payment_hash);

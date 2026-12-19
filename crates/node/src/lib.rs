@@ -30,7 +30,6 @@ pub use address::AddressError;
 pub use balance::{BalanceError, BalanceReport};
 pub use channels::{Channel, ChannelState, ChannelsError, Commitments, Funding};
 pub use follow::{FollowError, InvoiceEnd, SendEnd};
-use invoices::PaymentIds;
 pub use invoices::{Invoice, InvoiceError, InvoiceState, RecordError};
 pub use kv::{KvError, KvOperation, RecordDecodeError, WipeEvidence};
 use kv::{KvStore, SharedStore};
@@ -230,7 +229,6 @@ pub struct Wallet {
     data_dir: NetworkDir,
     kv: KvStore,
     store: Arc<Store>,
-    payment_ids: Arc<PaymentIds>,
     lsp: PublicKey,
     our_to_self_delay: ToSelfDelay,
     max_liquidity_fee: MaxLiquidityFee,
@@ -590,20 +588,12 @@ impl Wallet {
         })??;
         let node = Arc::new(node);
         let store = Arc::new(store);
-        let payment_ids = Arc::new(PaymentIds::default());
-        let events = Events::start(
-            &runtime,
-            Arc::clone(&node),
-            kv.clone(),
-            Arc::clone(&store),
-            Arc::clone(&payment_ids),
-        );
+        let events = Events::start(&runtime, Arc::clone(&node), kv.clone(), Arc::clone(&store));
         Ok(Self {
             network: settings.network,
             data_dir: settings.dir(),
             kv,
             store,
-            payment_ids,
             lsp: settings.lsp.node_id,
             our_to_self_delay: settings.our_to_self_delay,
             max_liquidity_fee: settings.max_liquidity_fee,

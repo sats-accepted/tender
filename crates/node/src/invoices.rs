@@ -1,18 +1,15 @@
 //! Spec 01, Invoices and sends: the wallet's record of each invoice it makes, in the wallet's
 //! store, with why its latest payment was failed back, and what an invoice is now.
 
-use std::collections::HashMap;
 use std::str::FromStr;
-use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, SystemTimeError, UNIX_EPOCH};
 
-use ldk_node::lightning::ln::channelmanager::PaymentId;
 use ldk_node::lightning_invoice::{
     Bolt11Invoice, Bolt11InvoiceDescriptionRef, DEFAULT_EXPIRY_TIME, ParseOrSemanticError,
     SignedRawBolt11Invoice,
 };
 use ldk_node::lightning_types::payment::PaymentHash;
-use ldk_node::payment::PaymentDetails;
+use ldk_node::payment::InboundPaymentLookup;
 use ldk_node::{Node, NodeError};
 use tender_core::error::ErrorKind;
 use tender_core::invoice::{InvoiceState as CoreState, Paid, deadline, state};
@@ -20,40 +17,14 @@ use tokio::task::JoinError;
 
 use crate::Wallet;
 use crate::kv::KvError;
-use crate::receive::{Arrival, claimed_ids, find_arrival, payments, probe_arrival};
+use crate::receive::{LookupArrival, arrival_from_lookup};
 use crate::store::{FailureUpdate, InvoiceRow, Store, StoreError};
 use crate::wait::{FailedBack, NotFailedBack};
 
-/// Non-authoritative `PaymentHash -> PaymentId` cache; misses fall back to LDK Node's store.
-#[derive(Default)]
-pub(crate) struct PaymentIds(Mutex<HashMap<PaymentHash, PaymentId>>);
-
-impl PaymentIds {
-    pub(crate) fn get(&self, hash: PaymentHash) -> Option<PaymentId> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&hash)
-            .copied()
-    }
-
-    pub(crate) fn insert(&self, hash: PaymentHash, id: PaymentId) {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(hash, id);
-    }
-
-    pub(crate) fn extend(&self, entries: impl IntoIterator<Item = (PaymentHash, PaymentId)>) {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .extend(entries);
-    }
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum InvoiceError {
+    #[error("a payment to invoice {payment_hash} is being claimed")]
+    ClaimInProgress { payment_hash: PaymentHash },
     #[error("reading invoice {payment_hash}: the clock is before the Unix epoch")]
     Clock {
         payment_hash: PaymentHash,
@@ -106,6 +77,9 @@ pub enum InvoiceError {
 impl InvoiceError {
     pub fn kind(&self) -> ErrorKind {
         match self {
+            Self::ClaimInProgress { .. } | Self::NotRunning { .. } | Self::Shutdown { .. } => {
+                ErrorKind::Transient
+            }
             Self::Clock { .. }
             | Self::Corrupt { .. }
             | Self::CorruptFailure { .. }
@@ -114,7 +88,6 @@ impl InvoiceError {
             | Self::Payments { .. }
             | Self::Store(_)
             | Self::Unrecorded { .. } => ErrorKind::Internal,
-            Self::NotRunning { .. } | Self::Shutdown { .. } => ErrorKind::Transient,
         }
     }
 }
@@ -284,14 +257,14 @@ fn open_deadline_of(
     Some(ends)
 }
 
-/// The state now of the recorded invoice `bolt11`; blocking.
-fn state_of(
-    node: &Node,
+/// The state now of the recorded invoice `bolt11`.
+fn state_of_with(
     bolt11: &Bolt11Invoice,
-    payment_ids: &PaymentIds,
+    now: impl FnOnce() -> Result<Duration, SystemTimeError>,
+    lookup: impl FnOnce(&PaymentHash) -> Result<InboundPaymentLookup, NodeError>,
 ) -> Result<CoreState, InvoiceError> {
     let payment_hash = bolt11.payment_hash();
-    let arrived = find_arrival(node, payment_hash, payment_ids).map_err(|source| match source {
+    let arrived = lookup(&payment_hash).map_err(|source| match source {
         NodeError::NotRunning => InvoiceError::NotRunning {
             payment_hash,
             source,
@@ -301,31 +274,40 @@ fn state_of(
             source,
         },
     })?;
-    let paid = match arrived {
-        None => None,
-        Some(Arrival::Claimed(paid)) => Some(paid),
-        Some(Arrival::Unrecorded) => return Err(InvoiceError::Unrecorded { payment_hash }),
+    let paid = match arrival_from_lookup(arrived, payment_hash) {
+        LookupArrival::ClaimInProgress => {
+            return Err(InvoiceError::ClaimInProgress { payment_hash });
+        }
+        LookupArrival::Claimed(paid) => Some(paid),
+        LookupArrival::None => None,
+        LookupArrival::Unrecorded => return Err(InvoiceError::Unrecorded { payment_hash }),
     };
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|source| InvoiceError::Clock {
-            payment_hash,
-            source,
-        })?;
+    let now = now().map_err(|source| InvoiceError::Clock {
+        payment_hash,
+        source,
+    })?;
     Ok(state(bolt11.expires_at(), now, paid))
+}
+
+/// The state now of the recorded invoice `bolt11`; blocking.
+fn state_of(node: &Node, bolt11: &Bolt11Invoice) -> Result<CoreState, InvoiceError> {
+    state_of_with(
+        bolt11,
+        || SystemTime::now().duration_since(UNIX_EPOCH),
+        |hash| node.inbound_payment_by_hash(hash),
+    )
 }
 
 /// The invoice for `payment_hash` the wallet made, as it is now; blocking.
 pub(crate) fn read(
     node: &Node,
     store: &Store,
-    payment_ids: &PaymentIds,
     payment_hash: PaymentHash,
 ) -> Result<Option<Invoice>, InvoiceError> {
     let Some((bolt11, raw, failure)) = recorded(store, payment_hash)? else {
         return Ok(None);
     };
-    let state = InvoiceState::new(state_of(node, &bolt11, payment_ids)?, failure);
+    let state = InvoiceState::new(state_of(node, &bolt11)?, failure);
     Ok(Some(Invoice::from_raw(bolt11, raw, state)))
 }
 
@@ -391,44 +373,44 @@ pub(crate) fn change(
 
 fn open_deadlines_with(
     store: &Store,
-    payment_ids: &PaymentIds,
     now: Duration,
-    all_payments: impl FnOnce() -> Result<Vec<PaymentDetails>, NodeError>,
+    mut lookup: impl FnMut(&PaymentHash) -> Result<InboundPaymentLookup, NodeError>,
 ) -> Result<Vec<(PaymentHash, Duration)>, RecordError> {
     let rows = store.all_invoices().map_err(RecordError::Store)?;
     // The cheap test first, as most invoices ended long ago.
-    let unended: Vec<(PaymentHash, Duration)> = rows
-        .into_iter()
+    rows.into_iter()
         .filter_map(|(payment_hash, row)| {
             open_deadline_of(payment_hash, row, now).map(|ends| (payment_hash, ends))
         })
-        .collect();
-    if unended.is_empty() {
-        return Ok(Vec::new());
-    }
-    let claimed = claimed_ids(&all_payments().map_err(RecordError::Payments)?);
-    payment_ids.extend(claimed.iter().map(|(&hash, &id)| (hash, id)));
-    Ok(unended
-        .into_iter()
-        .filter(|(payment_hash, _)| !claimed.contains_key(payment_hash))
-        .collect())
+        .filter_map(|(payment_hash, ends)| {
+            match lookup(&payment_hash).map_err(RecordError::Payments) {
+                Err(error) => Some(Err(error)),
+                Ok(found) => match arrival_from_lookup(found, payment_hash) {
+                    LookupArrival::ClaimInProgress | LookupArrival::None => {
+                        Some(Ok((payment_hash, ends)))
+                    }
+                    LookupArrival::Claimed(_) | LookupArrival::Unrecorded => None,
+                },
+            }
+        })
+        .collect()
 }
 
-/// Deadlines of open invoices since the Unix epoch at `now`, seeding `payment_ids` from any
-/// payment scan; blocking. Corrupt or missing records are passed over for a read to report.
+/// Deadlines of open invoices since the Unix epoch at `now`; blocking. Corrupt or missing
+/// records are passed over for a read to report.
 pub(crate) fn open_deadlines(
     node: &Node,
     store: &Store,
-    payment_ids: &PaymentIds,
     now: Duration,
 ) -> Result<Vec<(PaymentHash, Duration)>, RecordError> {
-    open_deadlines_with(store, payment_ids, now, || payments(node))
+    open_deadlines_with(store, now, |hash| node.inbound_payment_by_hash(hash))
 }
 
 /// What a check of an invoice past its deadline found.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Expiry {
-    /// Paid, or not an invoice the wallet can read: no end to raise, and nothing to watch.
+    /// Paid, claim in progress, or not an invoice the wallet can read: no end to raise, and
+    /// nothing to watch.
     Ended,
     Expired,
     /// Still open by the clock, which may have stepped back: watch it until this deadline.
@@ -449,52 +431,11 @@ pub(crate) struct BatchExpiry {
     pub(crate) error: Option<ExpiryBatchError>,
 }
 
-enum PendingExpiry {
-    Resolved(Expiry),
-    Unresolved(Option<Duration>),
-}
-
-fn resolve_pending(
-    pending: Vec<(PaymentHash, PendingExpiry)>,
-    scan: &Result<HashMap<PaymentHash, PaymentId>, RecordError>,
-    now: Option<Duration>,
-) -> (Vec<(PaymentHash, Expiry)>, Vec<PaymentHash>) {
-    let mut outcomes = Vec::with_capacity(pending.len());
-    let mut unresolved = Vec::new();
-    for (payment_hash, entry) in pending {
-        match entry {
-            PendingExpiry::Resolved(outcome) => outcomes.push((payment_hash, outcome)),
-            PendingExpiry::Unresolved(expires_at) => match scan {
-                Ok(claimed) => {
-                    let outcome = if claimed.contains_key(&payment_hash) {
-                        Expiry::Ended
-                    } else if let Some(now) = now {
-                        match state(expires_at, now, None) {
-                            CoreState::Expired => Expiry::Expired,
-                            CoreState::Open => expires_at
-                                .and_then(deadline)
-                                .map_or(Expiry::Ended, Expiry::Open),
-                            CoreState::Paid(_) => Expiry::Ended,
-                        }
-                    } else {
-                        Expiry::Ended
-                    };
-                    outcomes.push((payment_hash, outcome));
-                }
-                Err(_) => unresolved.push(payment_hash),
-            },
-        }
-    }
-    (outcomes, unresolved)
-}
-
 fn expired_batch_with(
     store: &Store,
-    payment_ids: &PaymentIds,
     due: &[PaymentHash],
     now: impl FnOnce() -> Option<Duration>,
-    mut get_payment: impl FnMut(&PaymentId) -> Result<Option<PaymentDetails>, NodeError>,
-    all_payments: impl FnOnce() -> Result<Vec<PaymentDetails>, NodeError>,
+    mut lookup: impl FnMut(&PaymentHash) -> Result<InboundPaymentLookup, NodeError>,
 ) -> BatchExpiry {
     if due.is_empty() {
         return BatchExpiry {
@@ -502,94 +443,69 @@ fn expired_batch_with(
             error: None,
         };
     }
-    let mut pending = Vec::with_capacity(due.len());
-    let mut has_unresolved = false;
-    let mut early_error = None;
+    let now = now();
+    let mut outcomes = Vec::with_capacity(due.len());
     let mut remaining = due.iter().copied();
     while let Some(payment_hash) = remaining.next() {
         let row = match store.invoice(payment_hash) {
-            Ok(row) => row,
             Err(source) => {
-                let hashes = std::iter::once(payment_hash).chain(remaining).collect();
-                early_error = Some((hashes, RecordError::Store(source)));
-                break;
+                let payment_hashes = std::iter::once(payment_hash).chain(remaining).collect();
+                return BatchExpiry {
+                    outcomes,
+                    error: Some(ExpiryBatchError {
+                        payment_hashes,
+                        source: RecordError::Store(source),
+                    }),
+                };
             }
+            Ok(row) => row,
         };
-        let entry = match row.and_then(|row| parse_valid_row(payment_hash, row)) {
+        let outcome = match row.and_then(|row| parse_valid_row(payment_hash, row)) {
             // Gone or not a record: no end of its own to raise.
-            None => PendingExpiry::Resolved(Expiry::Ended),
-            Some((invoice, _)) => {
-                let cached = payment_ids.get(payment_hash);
-                match probe_arrival(payment_hash, cached, &mut get_payment) {
-                    Ok(Some((_, id))) => {
-                        if cached != Some(id) {
-                            payment_ids.insert(payment_hash, id);
-                        }
-                        PendingExpiry::Resolved(Expiry::Ended)
-                    }
-                    Ok(None) => {
-                        has_unresolved = true;
-                        PendingExpiry::Unresolved(invoice.expires_at())
-                    }
-                    Err(source) => {
-                        let hashes = std::iter::once(payment_hash).chain(remaining).collect();
-                        early_error = Some((hashes, RecordError::Payments(source)));
-                        break;
-                    }
+            None => Expiry::Ended,
+            Some((invoice, _)) => match lookup(&payment_hash) {
+                Err(source) => {
+                    let payment_hashes = std::iter::once(payment_hash).chain(remaining).collect();
+                    return BatchExpiry {
+                        outcomes,
+                        error: Some(ExpiryBatchError {
+                            payment_hashes,
+                            source: RecordError::Payments(source),
+                        }),
+                    };
                 }
-            }
+                Ok(found) => match arrival_from_lookup(found, payment_hash) {
+                    LookupArrival::ClaimInProgress
+                    | LookupArrival::Claimed(_)
+                    | LookupArrival::Unrecorded => Expiry::Ended,
+                    LookupArrival::None => {
+                        let expires_at = invoice.expires_at();
+                        now.map_or(Expiry::Ended, |now| match state(expires_at, now, None) {
+                            CoreState::Expired => Expiry::Expired,
+                            CoreState::Open => expires_at
+                                .and_then(deadline)
+                                .map_or(Expiry::Ended, Expiry::Open),
+                            CoreState::Paid(_) => Expiry::Ended,
+                        })
+                    }
+                },
+            },
         };
-        pending.push((payment_hash, entry));
+        outcomes.push((payment_hash, outcome));
     }
-    let scan = if has_unresolved {
-        match all_payments() {
-            Ok(loaded) => {
-                let claimed = claimed_ids(&loaded);
-                payment_ids.extend(claimed.iter().map(|(&hash, &id)| (hash, id)));
-                Ok(claimed)
-            }
-            Err(source) => Err(RecordError::Payments(source)),
-        }
-    } else {
-        Ok(HashMap::new())
-    };
-    let now = (has_unresolved && scan.is_ok()).then(now).flatten();
-    let (outcomes, mut unresolved_hashes) = resolve_pending(pending, &scan, now);
-    let error = match (early_error, scan) {
-        (Some((payment_hashes, source)), Ok(_)) => Some(ExpiryBatchError {
-            payment_hashes,
-            source,
-        }),
-        (Some((mut rest, source)), Err(_)) => {
-            unresolved_hashes.append(&mut rest);
-            Some(ExpiryBatchError {
-                payment_hashes: unresolved_hashes,
-                source,
-            })
-        }
-        (None, Err(source)) => Some(ExpiryBatchError {
-            payment_hashes: unresolved_hashes,
-            source,
-        }),
-        (None, Ok(_)) => None,
-    };
-    BatchExpiry { outcomes, error }
+    BatchExpiry {
+        outcomes,
+        error: None,
+    }
 }
 
-/// Checks each invoice in `due` against one shared claimed-payment pass; blocking.
-pub(crate) fn expired_batch(
-    node: &Node,
-    store: &Store,
-    payment_ids: &PaymentIds,
-    due: &[PaymentHash],
-) -> BatchExpiry {
+/// Checks each invoice in `due` against `Node::inbound_payment_by_hash`; blocking.
+pub(crate) fn expired_batch(node: &Node, store: &Store, due: &[PaymentHash]) -> BatchExpiry {
     expired_batch_with(
         store,
-        payment_ids,
         due,
         || SystemTime::now().duration_since(UNIX_EPOCH).ok(),
-        |id| node.payment(id),
-        || payments(node),
+        |hash| node.inbound_payment_by_hash(hash),
     )
 }
 
@@ -598,15 +514,15 @@ impl Wallet {
     ///
     /// # Errors
     ///
-    /// Its record cannot be read or is not an invoice and a failure, the node's payments cannot
-    /// be read or record a claim with no amount, or the runtime shuts down.
+    /// Its record cannot be read or is not an invoice and a failure, a payment to it is being
+    /// claimed, the node's payments cannot be read or record a claim with no amount, or the
+    /// runtime shuts down.
     pub async fn invoice(
         &self,
         payment_hash: PaymentHash,
     ) -> Result<Option<Invoice>, InvoiceError> {
         let store = self.store.clone();
-        let payment_ids = self.payment_ids.clone();
-        self.blocking(move |node| read(node, &store, &payment_ids, payment_hash))
+        self.blocking(move |node| read(node, &store, payment_hash))
             .await
             .map_err(|source| InvoiceError::Shutdown {
                 payment_hash,
@@ -848,6 +764,10 @@ mod tests {
         let corrupt = "lnbcrt1nonsense".parse::<Bolt11Invoice>().unwrap_err();
         let cases = [
             (
+                InvoiceError::ClaimInProgress { payment_hash: hash },
+                ErrorKind::Transient,
+            ),
+            (
                 InvoiceError::Clock {
                     payment_hash: hash,
                     source: before_epoch,
@@ -932,8 +852,11 @@ mod tests {
             .unwrap()
     }
 
-    fn claimed_detail(id: PaymentId, hash: PaymentHash) -> PaymentDetails {
-        use ldk_node::payment::{PaymentDirection, PaymentKind, PaymentStatus};
+    fn claimed_detail(
+        id: ldk_node::lightning::ln::channelmanager::PaymentId,
+        hash: PaymentHash,
+    ) -> ldk_node::payment::PaymentDetails {
+        use ldk_node::payment::{PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus};
         PaymentDetails {
             id,
             kind: PaymentKind::Bolt11 {
@@ -951,7 +874,27 @@ mod tests {
     }
 
     #[test]
-    fn batched_expiry_scans_payments_once_for_multiple_due_invoices() {
+    fn claim_in_progress_is_transient_and_never_expired() {
+        let now = Duration::from_hours(500_000);
+        let past_ts = UNIX_EPOCH + now - Duration::from_hours(10);
+        let bolt11 = invoice_at(PaymentHash([1; 32]), past_ts);
+        let err = state_of_with(
+            &bolt11,
+            || Ok(now),
+            |_| Ok(InboundPaymentLookup::ClaimInProgress { payment_id: None }),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            InvoiceError::ClaimInProgress { payment_hash } if payment_hash == bolt11.payment_hash()
+        ));
+        assert_eq!(err.kind(), ErrorKind::Transient);
+    }
+
+    #[test]
+    fn batched_expiry_uses_inbound_payment_by_hash_for_each_due_invoice() {
+        use ldk_node::lightning::ln::channelmanager::PaymentId;
+
         let (_dir, store) = store("batched-expiry");
         let now = Duration::from_hours(500_000);
         let past_ts = UNIX_EPOCH + now - Duration::from_hours(6);
@@ -959,16 +902,16 @@ mod tests {
 
         let expired_a = PaymentHash([1; 32]);
         let expired_b = PaymentHash([2; 32]);
-        let paid_cached = PaymentHash([3; 32]);
-        let paid_uncached = PaymentHash([4; 32]);
+        let paid = PaymentHash([3; 32]);
+        let in_progress = PaymentHash([4; 32]);
         let open_clock_back = PaymentHash([5; 32]);
         let missing = PaymentHash([6; 32]);
 
         for (hash, ts) in [
             (expired_a, past_ts),
             (expired_b, past_ts),
-            (paid_cached, past_ts),
-            (paid_uncached, past_ts),
+            (paid, past_ts),
+            (in_progress, past_ts),
             (open_clock_back, future_ts),
         ] {
             record(&store, &invoice_at(hash, ts)).unwrap();
@@ -978,110 +921,45 @@ mod tests {
             .and_then(deadline)
             .unwrap();
 
-        let cached_id = PaymentId([30; 32]);
-        let uncached_id = PaymentId([40; 32]);
-        let payment_ids = PaymentIds::default();
-        payment_ids.insert(paid_cached, cached_id);
-
-        let cached_detail = claimed_detail(cached_id, paid_cached);
-        let uncached_detail = claimed_detail(uncached_id, paid_uncached);
-
-        let mut scan_calls = 0_usize;
+        let paid_detail = claimed_detail(PaymentId([30; 32]), paid);
         let due = [
             expired_a,
             expired_b,
-            paid_cached,
-            paid_uncached,
+            paid,
+            in_progress,
             open_clock_back,
             missing,
         ];
         let batch = expired_batch_with(
             &store,
-            &payment_ids,
             &due,
             || Some(now),
-            |id| Ok((*id == cached_id).then(|| cached_detail.clone())),
-            || {
-                scan_calls += 1;
-                Ok(vec![uncached_detail.clone()])
+            |hash| {
+                if *hash == paid {
+                    Ok(InboundPaymentLookup::Claimed {
+                        details: paid_detail.clone(),
+                    })
+                } else if *hash == in_progress {
+                    Ok(InboundPaymentLookup::ClaimInProgress {
+                        payment_id: Some(PaymentId([40; 32])),
+                    })
+                } else {
+                    Ok(InboundPaymentLookup::None)
+                }
             },
         );
         assert!(batch.error.is_none());
-
-        assert_eq!(scan_calls, 1);
-        assert_eq!(payment_ids.get(paid_uncached), Some(uncached_id));
         assert_eq!(
             batch.outcomes,
             vec![
                 (expired_a, Expiry::Expired),
                 (expired_b, Expiry::Expired),
-                (paid_cached, Expiry::Ended),
-                (paid_uncached, Expiry::Ended),
+                (paid, Expiry::Ended),
+                (in_progress, Expiry::Ended),
                 (open_clock_back, Expiry::Open(open_deadline)),
                 (missing, Expiry::Ended),
             ]
         );
-
-        let mut scan_calls = 0_usize;
-        let cached_only = expired_batch_with(
-            &store,
-            &payment_ids,
-            &[paid_cached, paid_uncached],
-            || Some(now),
-            |id| {
-                Ok(if *id == cached_id {
-                    Some(cached_detail.clone())
-                } else if *id == uncached_id {
-                    Some(uncached_detail.clone())
-                } else {
-                    None
-                })
-            },
-            || {
-                scan_calls += 1;
-                Ok(Vec::new())
-            },
-        );
-        assert!(cached_only.error.is_none());
-        assert_eq!(scan_calls, 0);
-        assert_eq!(
-            cached_only.outcomes,
-            vec![(paid_cached, Expiry::Ended), (paid_uncached, Expiry::Ended)]
-        );
-    }
-
-    #[test]
-    fn batched_expiry_names_every_unresolved_hash_when_shared_scan_fails() {
-        let (_dir, store) = store("batched-expiry-scan-err");
-        let now = Duration::from_hours(500_000);
-        let past_ts = UNIX_EPOCH + now - Duration::from_hours(6);
-
-        let paid_cached = PaymentHash([1; 32]);
-        let unresolved_a = PaymentHash([2; 32]);
-        let unresolved_b = PaymentHash([3; 32]);
-        for hash in [paid_cached, unresolved_a, unresolved_b] {
-            record(&store, &invoice_at(hash, past_ts)).unwrap();
-        }
-        let cached_id = PaymentId([10; 32]);
-        let payment_ids = PaymentIds::default();
-        payment_ids.insert(paid_cached, cached_id);
-        let cached_detail = claimed_detail(cached_id, paid_cached);
-
-        let batch = expired_batch_with(
-            &store,
-            &payment_ids,
-            &[paid_cached, unresolved_a, unresolved_b],
-            || Some(now),
-            |id| Ok((*id == cached_id).then(|| cached_detail.clone())),
-            || Err(NodeError::NotRunning),
-        );
-        assert_eq!(batch.outcomes, vec![(paid_cached, Expiry::Ended)]);
-        let err = batch.error.unwrap();
-        assert_eq!(err.payment_hashes, vec![unresolved_a, unresolved_b]);
-        assert!(matches!(
-            err.source,
-            RecordError::Payments(NodeError::NotRunning)
-        ));
     }
 
     #[test]
@@ -1096,47 +974,22 @@ mod tests {
         for hash in [earlier, failing, trailing] {
             record(&store, &invoice_at(hash, past_ts)).unwrap();
         }
-        let payment_ids = PaymentIds::default();
 
         let batch = expired_batch_with(
             &store,
-            &payment_ids,
             &[earlier, failing, trailing],
             || Some(now),
-            |id| {
-                if *id == PaymentId(failing.0) {
+            |hash| {
+                if *hash == failing {
                     Err(NodeError::PersistenceFailed)
                 } else {
-                    Ok(None)
+                    Ok(InboundPaymentLookup::None)
                 }
             },
-            || Ok(Vec::new()),
         );
         assert_eq!(batch.outcomes, vec![(earlier, Expiry::Expired)]);
         let err = batch.error.unwrap();
         assert_eq!(err.payment_hashes, vec![failing, trailing]);
-        assert!(matches!(
-            err.source,
-            RecordError::Payments(NodeError::PersistenceFailed)
-        ));
-
-        let both_failed = expired_batch_with(
-            &store,
-            &payment_ids,
-            &[earlier, failing, trailing],
-            || Some(now),
-            |id| {
-                if *id == PaymentId(failing.0) {
-                    Err(NodeError::PersistenceFailed)
-                } else {
-                    Ok(None)
-                }
-            },
-            || Err(NodeError::NotRunning),
-        );
-        assert_eq!(both_failed.outcomes, Vec::new());
-        let err = both_failed.error.unwrap();
-        assert_eq!(err.payment_hashes, vec![earlier, failing, trailing]);
         assert!(matches!(
             err.source,
             RecordError::Payments(NodeError::PersistenceFailed)
@@ -1241,19 +1094,61 @@ mod tests {
             Some(None)
         );
 
-        let payment_ids = PaymentIds::default();
-        let open = open_deadlines_with(&store, &payment_ids, now, || Ok(Vec::new())).unwrap();
+        let open = open_deadlines_with(&store, now, |_| Ok(InboundPaymentLookup::None)).unwrap();
         assert_eq!(open, vec![(valid_hash, valid_deadline)]);
 
         let batch = expired_batch_with(
             &store,
-            &payment_ids,
             &[forged_hash],
             || Some(now + Duration::from_hours(2)),
-            |_| Ok(None),
-            || Ok(Vec::new()),
+            |_| Ok(InboundPaymentLookup::None),
         );
         assert!(batch.error.is_none());
         assert_eq!(batch.outcomes, vec![(forged_hash, Expiry::Ended)]);
+    }
+
+    #[test]
+    fn open_deadlines_excludes_claimed_keeps_in_progress_and_surfaces_lookup_errors() {
+        use ldk_node::lightning::ln::channelmanager::PaymentId;
+
+        let (_dir, store) = store("open-deadlines-lookup");
+        let now = Duration::from_hours(500_000);
+        let future_ts = UNIX_EPOCH + now;
+
+        let claimed_hash = PaymentHash([1; 32]);
+        let in_progress_hash = PaymentHash([2; 32]);
+        let open_hash = PaymentHash([3; 32]);
+        for hash in [claimed_hash, in_progress_hash, open_hash] {
+            record(&store, &invoice_at(hash, future_ts)).unwrap();
+        }
+        let expected_deadline = invoice_at(open_hash, future_ts)
+            .expires_at()
+            .and_then(deadline)
+            .unwrap();
+        let detail = claimed_detail(PaymentId([10; 32]), claimed_hash);
+
+        let mut open = open_deadlines_with(&store, now, |hash| {
+            if *hash == claimed_hash {
+                Ok(InboundPaymentLookup::Claimed {
+                    details: detail.clone(),
+                })
+            } else if *hash == in_progress_hash {
+                Ok(InboundPaymentLookup::ClaimInProgress { payment_id: None })
+            } else {
+                Ok(InboundPaymentLookup::None)
+            }
+        })
+        .unwrap();
+        open.sort_by_key(|(hash, _)| hash.0);
+        assert_eq!(
+            open,
+            vec![
+                (in_progress_hash, expected_deadline),
+                (open_hash, expected_deadline),
+            ]
+        );
+
+        let err = open_deadlines_with(&store, now, |_| Err(NodeError::NotRunning)).unwrap_err();
+        assert!(matches!(err, RecordError::Payments(NodeError::NotRunning)));
     }
 }

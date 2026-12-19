@@ -54,6 +54,12 @@ impl FromStr for Msat {
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Sat(pub u64);
 
+impl fmt::Display for Sat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} sat", self.0)
+    }
+}
+
 impl From<Sat> for Msat {
     /// Saturates, though every bitcoin there will be fits in a `u64` of millisatoshis.
     fn from(sat: Sat) -> Self {
@@ -84,6 +90,12 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+
+    #[test]
+    fn a_satoshi_displays_with_its_unit() {
+        assert_eq!(Sat(0).to_string(), "0 sat");
+        assert_eq!(Sat(435).to_string(), "435 sat");
+    }
 
     #[test]
     fn an_amount_parses_from_decimal_digits_only() {

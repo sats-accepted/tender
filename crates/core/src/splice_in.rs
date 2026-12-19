@@ -1,0 +1,705 @@
+//! Spec 03, Addresses and deposits: when to splice in confirmed on-chain coins, which coins to
+//! include, and why a splice-in is held.
+
+use std::fmt;
+use std::str::FromStr;
+
+use crate::amount::Sat;
+use crate::fee_rate::{Bid, FeeRate, MaxOnchainFeeRate};
+
+// rust-lightning 8653ce2e1: 42 common (interactivetxs.rs:58) + 172 P2WSH out + 384 old funding in (chan_utils.rs:134-150).
+const BASE_WEIGHT_WU: u64 = 598;
+// rust-lightning 8653ce2e1: P2WPKH input weight, 160 base + 4 empty scriptSig + 108 witness (interactivetxs.rs:64-65).
+const INPUT_WEIGHT_WU: u64 = 272;
+
+/// State of the wallet's channel with the LSP, as a splice-in sees it.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Channel {
+    /// A usable channel with the LSP, while a splice the wallet contributes to is unlocked.
+    Busy,
+    /// A usable channel with the LSP, with no unlocked splice the wallet contributes to.
+    Ready,
+    /// No usable channel with the LSP (none, opening, offline, or closing).
+    Unavailable,
+}
+
+/// A confirmed, unreserved on-chain coin available to splice in.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct Coin<T> {
+    pub id: T,
+    pub value: Sat,
+}
+
+/// The largest share of a splice-in's coins its fee may take, in whole percent (1..=99);
+/// defaults to 30% (lightning-kmp, spec 03).
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct MaxSpliceInFeeShare(u8);
+
+/// A splice-in fee share outside 1..=99 percent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FeeShareOutOfRange {
+    pub percent: u8,
+}
+
+impl fmt::Display for FeeShareOutOfRange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "splice-in fee share of {}% is outside {}..={}%",
+            self.percent,
+            MaxSpliceInFeeShare::MIN,
+            MaxSpliceInFeeShare::MAX
+        )
+    }
+}
+
+impl std::error::Error for FeeShareOutOfRange {}
+
+/// A string that is not a whole-percent splice-in fee share in 1..=99.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum NotFeeShare {
+    /// Holds something besides decimal digits, or nothing.
+    NotDigits(String),
+    /// Outside 1..=99 percent.
+    OutOfRange { percent: u8 },
+    /// Counts more than a `u8` holds.
+    TooLarge(String),
+}
+
+impl fmt::Display for NotFeeShare {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotDigits(text) => write!(f, "{text:?} is not a string of decimal digits"),
+            Self::OutOfRange { percent } => FeeShareOutOfRange { percent: *percent }.fmt(f),
+            Self::TooLarge(text) => write!(
+                f,
+                "{text:?}% is outside {}..={}%",
+                MaxSpliceInFeeShare::MIN,
+                MaxSpliceInFeeShare::MAX
+            ),
+        }
+    }
+}
+
+impl std::error::Error for NotFeeShare {}
+
+impl MaxSpliceInFeeShare {
+    pub const MIN: u8 = 1;
+    pub const MAX: u8 = 99;
+    /// 30%, lightning-kmp's relative limit (spec 03, Addresses and deposits).
+    pub const DEFAULT: u8 = 30;
+
+    /// # Errors
+    ///
+    /// Returns [`FeeShareOutOfRange`] when `percent` is outside `1..=99`.
+    pub const fn new(percent: u8) -> Result<Self, FeeShareOutOfRange> {
+        if percent < Self::MIN || percent > Self::MAX {
+            Err(FeeShareOutOfRange { percent })
+        } else {
+            Ok(Self(percent))
+        }
+    }
+
+    pub const fn percent(self) -> u8 {
+        self.0
+    }
+}
+
+impl Default for MaxSpliceInFeeShare {
+    fn default() -> Self {
+        Self(Self::DEFAULT)
+    }
+}
+
+impl fmt::Display for MaxSpliceInFeeShare {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}%", self.0)
+    }
+}
+
+impl FromStr for MaxSpliceInFeeShare {
+    type Err = NotFeeShare;
+
+    /// Takes only decimal digits; `u8`'s parser alone would take a leading `+`.
+    fn from_str(digits: &str) -> Result<Self, NotFeeShare> {
+        if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(NotFeeShare::NotDigits(digits.to_string()));
+        }
+        // All digits, so only overflow fails the parse.
+        let value: u8 = digits
+            .parse()
+            .map_err(|_| NotFeeShare::TooLarge(digits.to_string()))?;
+        Self::new(value)
+            .map_err(|FeeShareOutOfRange { percent }| NotFeeShare::OutOfRange { percent })
+    }
+}
+
+/// Why confirmed coins are not spliced in now.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Hold {
+    /// Every confirmed coin is worth at most its own input fee at `rate`.
+    BelowFee { rate: FeeRate },
+    /// The fee-rate estimate is over the wallet's limit.
+    FeeOverLimit {
+        estimate: FeeRate,
+        limit: MaxOnchainFeeRate,
+    },
+    /// The splice's estimated fee is over `share` of the kept coins' total value.
+    FeeOverShare {
+        fee: Sat,
+        share: MaxSpliceInFeeShare,
+    },
+    /// The wallet has no usable channel with the LSP yet.
+    NoChannel,
+    /// There are no confirmed, unreserved coins to splice in.
+    Nothing,
+    /// Another splice the wallet contributes to is negotiating or waiting to lock.
+    Waiting,
+}
+
+impl fmt::Display for Hold {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BelowFee { rate } => {
+                write!(f, "every confirmed coin is at most its input fee at {rate}")
+            }
+            Self::FeeOverLimit { estimate, limit } => {
+                write!(f, "fee estimate {estimate} is over the limit of {limit}")
+            }
+            Self::FeeOverShare { fee, share } => {
+                write!(f, "splice fee {fee} is over {share} of the coins")
+            }
+            Self::NoChannel => f.write_str("no usable channel with the LSP"),
+            Self::Nothing => f.write_str("no confirmed unreserved coins"),
+            Self::Waiting => f.write_str("another splice of the wallet's is unlocked"),
+        }
+    }
+}
+
+/// What the wallet should do with its confirmed, unreserved on-chain coins.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Decision<T> {
+    Hold(Hold),
+    /// Splice in `included` at `rate` (bid and max); `max_fee` is the conservative initiator fee
+    /// without `grind_signatures`'s 1 WU reduction.
+    Start {
+        included: Vec<Coin<T>>,
+        max_fee: Sat,
+        rate: FeeRate,
+    },
+}
+
+/// Fee in satoshis of spending one P2WPKH input at `rate`.
+pub fn input_fee(rate: FeeRate) -> Sat {
+    rate.fee(INPUT_WEIGHT_WU)
+}
+
+/// Exact initiator fee in satoshis for a no-change splice-in of `coin_count` P2WPKH inputs.
+fn splice_fee_sats(coin_count: usize, rate: FeeRate) -> u128 {
+    let inputs_wu = u128::try_from(coin_count)
+        .unwrap_or(u128::MAX)
+        .saturating_mul(u128::from(INPUT_WEIGHT_WU));
+    let weight_wu = u128::from(BASE_WEIGHT_WU).saturating_add(inputs_wu);
+    // bitcoin-units 0.1.101, src/fee_rate.rs:138-140: ceil((sat_per_kwu * wu) / 1000).
+    u128::from(rate.sat_per_kwu())
+        .saturating_mul(weight_wu)
+        .div_ceil(1_000)
+}
+
+/// Precondition: `coins` contains only confirmed, unreserved outputs of the on-chain wallet.
+pub fn decide<T>(
+    channel: Channel,
+    coins: impl IntoIterator<Item = Coin<T>>,
+    bid: Bid,
+    max_share: MaxSpliceInFeeShare,
+) -> Decision<T> {
+    let coins: Vec<Coin<T>> = coins.into_iter().collect();
+    if coins.is_empty() {
+        return Decision::Hold(Hold::Nothing);
+    }
+    match channel {
+        Channel::Busy => return Decision::Hold(Hold::Waiting),
+        Channel::Ready => {}
+        Channel::Unavailable => return Decision::Hold(Hold::NoChannel),
+    }
+    let rate = match bid {
+        Bid::Estimate(rate) | Bid::Named(rate) => rate,
+        Bid::OverLimit { estimate, limit } => {
+            return Decision::Hold(Hold::FeeOverLimit { estimate, limit });
+        }
+    };
+    let min_coin = input_fee(rate);
+    let kept: Vec<Coin<T>> = coins
+        .into_iter()
+        .filter(|coin| coin.value > min_coin)
+        .collect();
+    if kept.is_empty() {
+        return Decision::Hold(Hold::BelowFee { rate });
+    }
+    let fee_sats = splice_fee_sats(kept.len(), rate);
+    let total: u128 = kept.iter().map(|coin| u128::from(coin.value.0)).sum();
+    let max_fee_scaled = total.saturating_mul(u128::from(max_share.percent()));
+    if fee_sats
+        .checked_mul(100)
+        .is_none_or(|fee_scaled| fee_scaled > max_fee_scaled)
+    {
+        return Decision::Hold(Hold::FeeOverShare {
+            fee: Sat(u64::try_from(fee_sats).unwrap_or(u64::MAX)),
+            share: max_share,
+        });
+    }
+    Decision::Start {
+        included: kept,
+        max_fee: Sat(u64::try_from(fee_sats).unwrap_or(u64::MAX)),
+        rate,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::fee_rate::SatPerVb;
+
+    fn coin(id: u32, sats: u64) -> Coin<u32> {
+        Coin {
+            id,
+            value: Sat(sats),
+        }
+    }
+
+    fn estimate_bid(kwu: u64) -> Bid {
+        Bid::resolve(
+            None,
+            FeeRate::from_sat_per_kwu(kwu),
+            MaxOnchainFeeRate::default(),
+        )
+    }
+
+    #[test]
+    fn the_splice_in_fee_share_defaults_to_30_percent_and_accepts_1_to_99() {
+        let default = MaxSpliceInFeeShare::default();
+        assert_eq!(default.percent(), 30);
+        assert_eq!(default.to_string(), "30%");
+        assert_eq!("30".parse(), Ok(default));
+        assert_eq!("1".parse(), Ok(MaxSpliceInFeeShare::new(1).unwrap()));
+        assert_eq!("99".parse(), Ok(MaxSpliceInFeeShare::new(99).unwrap()));
+
+        for out in [0_u8, 100, 255] {
+            assert_eq!(
+                MaxSpliceInFeeShare::new(out),
+                Err(FeeShareOutOfRange { percent: out })
+            );
+            assert_eq!(
+                out.to_string().parse::<MaxSpliceInFeeShare>(),
+                Err(NotFeeShare::OutOfRange { percent: out })
+            );
+        }
+        assert_eq!(
+            "256".parse::<MaxSpliceInFeeShare>(),
+            Err(NotFeeShare::TooLarge("256".to_string()))
+        );
+        for refused in ["", "+30", "-1", "30%", "30.5", " 30"] {
+            assert_eq!(
+                refused.parse::<MaxSpliceInFeeShare>(),
+                Err(NotFeeShare::NotDigits(refused.to_string())),
+                "{refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn confirmed_coins_with_a_ready_channel_within_limits_start_a_splice() {
+        let rate = FeeRate::from_sat_per_kwu(500);
+        let decision = decide(
+            Channel::Ready,
+            [coin(1, 10_000)],
+            Bid::Estimate(rate),
+            MaxSpliceInFeeShare::default(),
+        );
+        assert_eq!(
+            decision,
+            Decision::Start {
+                included: vec![coin(1, 10_000)],
+                max_fee: Sat(435),
+                rate,
+            }
+        );
+    }
+
+    #[test]
+    fn no_confirmed_coins_holds_with_nothing() {
+        let over_limit = Bid::OverLimit {
+            estimate: FeeRate::from_sat_per_kwu(10_000),
+            limit: MaxOnchainFeeRate::default(),
+        };
+        for channel in [Channel::Busy, Channel::Ready, Channel::Unavailable] {
+            assert_eq!(
+                decide::<u32>(channel, [], over_limit, MaxSpliceInFeeShare::default()),
+                Decision::Hold(Hold::Nothing)
+            );
+        }
+    }
+
+    #[test]
+    fn confirmed_coins_with_no_usable_channel_hold_with_no_channel() {
+        assert_eq!(
+            decide(
+                Channel::Unavailable,
+                [coin(1, 10_000)],
+                estimate_bid(500),
+                MaxSpliceInFeeShare::default(),
+            ),
+            Decision::Hold(Hold::NoChannel)
+        );
+    }
+
+    #[test]
+    fn confirmed_coins_while_another_splice_is_unlocked_hold_with_waiting() {
+        assert_eq!(
+            decide(
+                Channel::Busy,
+                [coin(1, 10_000)],
+                estimate_bid(500),
+                MaxSpliceInFeeShare::default(),
+            ),
+            Decision::Hold(Hold::Waiting)
+        );
+    }
+
+    #[test]
+    fn confirmed_coins_when_the_estimate_is_over_the_limit_hold_with_fee_over_limit() {
+        let limit = MaxOnchainFeeRate::default();
+        let estimate = FeeRate::from_sat_per_kwu(6_251);
+        let bid = Bid::resolve(None, estimate, limit);
+        assert_eq!(
+            decide(
+                Channel::Ready,
+                [coin(1, 100_000)],
+                bid,
+                MaxSpliceInFeeShare::default(),
+            ),
+            Decision::Hold(Hold::FeeOverLimit { estimate, limit })
+        );
+    }
+
+    #[test]
+    fn an_estimate_exactly_at_the_limit_starts_a_splice() {
+        let limit = MaxOnchainFeeRate::default();
+        let estimate = FeeRate::from_sat_per_kwu(6_250);
+        let bid = Bid::resolve(None, estimate, limit);
+        assert_eq!(
+            decide(
+                Channel::Ready,
+                [coin(1, 100_000)],
+                bid,
+                MaxSpliceInFeeShare::default(),
+            ),
+            Decision::Start {
+                included: vec![coin(1, 100_000)],
+                max_fee: Sat(5_438),
+                rate: estimate,
+            }
+        );
+    }
+
+    #[test]
+    fn a_coin_worth_at_most_its_input_fee_is_left_out() {
+        let rate = FeeRate::from_sat_per_kwu(500);
+        assert_eq!(input_fee(rate), Sat(136));
+        let decision = decide(
+            Channel::Ready,
+            [coin(1, 135), coin(2, 136), coin(3, 137), coin(4, 10_000)],
+            Bid::Estimate(rate),
+            MaxSpliceInFeeShare::default(),
+        );
+        assert_eq!(
+            decision,
+            Decision::Start {
+                included: vec![coin(3, 137), coin(4, 10_000)],
+                max_fee: Sat(571),
+                rate,
+            }
+        );
+    }
+
+    #[test]
+    fn when_every_coin_is_at_most_its_input_fee_the_splice_holds_with_below_fee() {
+        let rate = FeeRate::from_sat_per_kwu(253);
+        assert_eq!(input_fee(rate), Sat(69));
+        assert_eq!(
+            decide(
+                Channel::Ready,
+                [coin(1, 1), coin(2, 68), coin(3, 69)],
+                Bid::Estimate(rate),
+                MaxSpliceInFeeShare::default(),
+            ),
+            Decision::Hold(Hold::BelowFee { rate })
+        );
+    }
+
+    #[test]
+    fn a_splice_at_exactly_30_percent_fee_share_starts_and_one_over_holds() {
+        let rate = FeeRate::from_sat_per_kwu(500);
+        let share = MaxSpliceInFeeShare::default();
+        assert_eq!(splice_fee_sats(1, rate), 435);
+        assert_eq!(
+            decide(Channel::Ready, [coin(1, 1_450)], Bid::Estimate(rate), share),
+            Decision::Start {
+                included: vec![coin(1, 1_450)],
+                max_fee: Sat(435),
+                rate,
+            }
+        );
+        let held = Hold::FeeOverShare {
+            fee: Sat(435),
+            share,
+        };
+        assert_eq!(
+            decide(Channel::Ready, [coin(1, 1_449)], Bid::Estimate(rate), share),
+            Decision::Hold(held)
+        );
+        assert_eq!(
+            held.to_string(),
+            "splice fee 435 sat is over 30% of the coins"
+        );
+    }
+
+    #[test]
+    fn a_splice_fee_past_a_u64_is_checked_without_truncating() {
+        let rate = FeeRate::from_sat_per_kwu(u64::MAX);
+        let share = MaxSpliceInFeeShare::new(55).unwrap();
+        assert_eq!(
+            decide(
+                Channel::Ready,
+                [coin(1, u64::MAX), coin(2, u64::MAX)],
+                Bid::Estimate(rate),
+                share,
+            ),
+            Decision::Hold(Hold::FeeOverShare {
+                fee: Sat(u64::MAX),
+                share,
+            })
+        );
+    }
+
+    #[test]
+    fn left_out_coins_do_not_count_toward_the_splice_fee_or_value() {
+        let rate = FeeRate::from_sat_per_kwu(500);
+        let share = MaxSpliceInFeeShare::default();
+        assert_eq!(
+            decide(
+                Channel::Ready,
+                [coin(1, 136), coin(2, 1_449)],
+                Bid::Estimate(rate),
+                share,
+            ),
+            Decision::Hold(Hold::FeeOverShare {
+                fee: Sat(435),
+                share,
+            })
+        );
+        assert_eq!(
+            decide(
+                Channel::Ready,
+                [coin(1, 136), coin(2, 1_450)],
+                Bid::Estimate(rate),
+                share,
+            ),
+            Decision::Start {
+                included: vec![coin(2, 1_450)],
+                max_fee: Sat(435),
+                rate,
+            }
+        );
+    }
+
+    #[test]
+    fn additional_coins_add_one_p2wpkh_input_weight_each() {
+        let rate = FeeRate::from_sat_per_kwu(500);
+        let share = MaxSpliceInFeeShare::default();
+        assert_eq!(splice_fee_sats(2, rate), 571);
+        assert_eq!(
+            decide(
+                Channel::Ready,
+                [coin(1, 952), coin(2, 952)],
+                Bid::Estimate(rate),
+                share,
+            ),
+            Decision::Start {
+                included: vec![coin(1, 952), coin(2, 952)],
+                max_fee: Sat(571),
+                rate,
+            }
+        );
+        assert_eq!(
+            decide(
+                Channel::Ready,
+                [coin(1, 952), coin(2, 951)],
+                Bid::Estimate(rate),
+                share,
+            ),
+            Decision::Hold(Hold::FeeOverShare {
+                fee: Sat(571),
+                share,
+            })
+        );
+    }
+
+    #[test]
+    fn hold_reasons_follow_spec_precedence() {
+        let limit = MaxOnchainFeeRate(SatPerVb::new(1).unwrap());
+        let estimate = FeeRate::from_sat_per_kwu(1_000);
+        let over_limit = Bid::resolve(None, estimate, limit);
+        let share = MaxSpliceInFeeShare::default();
+
+        assert_eq!(
+            decide(Channel::Unavailable, [coin(1, 1)], over_limit, share),
+            Decision::Hold(Hold::NoChannel)
+        );
+        assert_eq!(
+            decide(Channel::Busy, [coin(1, 1)], over_limit, share),
+            Decision::Hold(Hold::Waiting)
+        );
+        assert_eq!(
+            decide(Channel::Ready, [coin(1, 1)], over_limit, share),
+            Decision::Hold(Hold::FeeOverLimit { estimate, limit })
+        );
+    }
+
+    fn any_coins() -> impl Strategy<Value = Vec<Coin<usize>>> {
+        let value = prop_oneof![3 => 0..=20_000_u64, 1 => any::<u64>()];
+        proptest::collection::vec(value, 0..8).prop_map(|values| {
+            values
+                .into_iter()
+                .enumerate()
+                .map(|(id, sats)| Coin {
+                    id,
+                    value: Sat(sats),
+                })
+                .collect()
+        })
+    }
+
+    fn any_channel() -> impl Strategy<Value = Channel> {
+        prop_oneof![
+            Just(Channel::Busy),
+            Just(Channel::Ready),
+            Just(Channel::Unavailable),
+        ]
+    }
+
+    fn any_bid() -> impl Strategy<Value = Bid> {
+        let rate = prop_oneof![3 => 253..=25_000_u64, 1 => any::<u64>()]
+            .prop_map(FeeRate::from_sat_per_kwu);
+        let sat_vb = prop_oneof![3 => 1..=100_u64, 1 => 1..=u64::MAX]
+            .prop_map(|v| SatPerVb::new(v).unwrap());
+        let limit = sat_vb.clone().prop_map(MaxOnchainFeeRate);
+        (proptest::option::of(sat_vb), rate, limit)
+            .prop_map(|(named, estimate, limit)| Bid::resolve(named, estimate, limit))
+    }
+
+    fn any_share() -> impl Strategy<Value = MaxSpliceInFeeShare> {
+        (MaxSpliceInFeeShare::MIN..=MaxSpliceInFeeShare::MAX)
+            .prop_map(|percent| MaxSpliceInFeeShare::new(percent).unwrap())
+    }
+
+    proptest! {
+        #[test]
+        fn every_started_splice_leaves_out_only_coins_at_most_their_input_fee_and_respects_share(
+            channel in any_channel(),
+            coins in any_coins(),
+            bid in any_bid(),
+            share in any_share(),
+        ) {
+            let decision = decide(channel, coins.clone(), bid, share);
+            match decision {
+                Decision::Hold(Hold::BelowFee { rate }) => {
+                    prop_assert_eq!(channel, Channel::Ready);
+                    prop_assert_eq!(bid.rate(), Some(rate));
+                    prop_assert!(!coins.is_empty());
+                    prop_assert!(coins.iter().all(|c| c.value <= input_fee(rate)));
+                }
+                Decision::Hold(Hold::FeeOverLimit { estimate, limit }) => {
+                    prop_assert_eq!(channel, Channel::Ready);
+                    prop_assert!(!coins.is_empty());
+                    prop_assert_eq!(bid, Bid::OverLimit { estimate, limit });
+                }
+                Decision::Hold(Hold::FeeOverShare { fee, share: held_share }) => {
+                    let rate = bid.rate().unwrap();
+                    let kept: Vec<_> = coins.iter().filter(|c| c.value > input_fee(rate)).collect();
+                    let total: u128 = kept.iter().map(|c| u128::from(c.value.0)).sum();
+                    let exact_fee = splice_fee_sats(kept.len(), rate);
+                    prop_assert_eq!(channel, Channel::Ready);
+                    prop_assert_eq!(held_share, share);
+                    prop_assert!(!kept.is_empty());
+                    prop_assert_eq!(fee, Sat(u64::try_from(exact_fee).unwrap_or(u64::MAX)));
+                    prop_assert!(
+                        exact_fee
+                            .checked_mul(100)
+                            .is_none_or(|scaled| scaled > total.saturating_mul(u128::from(share.percent())))
+                    );
+                }
+                Decision::Hold(Hold::NoChannel) => {
+                    prop_assert_eq!(channel, Channel::Unavailable);
+                    prop_assert!(!coins.is_empty());
+                }
+                Decision::Hold(Hold::Nothing) => {
+                    prop_assert!(coins.is_empty());
+                }
+                Decision::Hold(Hold::Waiting) => {
+                    prop_assert_eq!(channel, Channel::Busy);
+                    prop_assert!(!coins.is_empty());
+                }
+                Decision::Start {
+                    included,
+                    max_fee,
+                    rate,
+                } => {
+                    prop_assert_eq!(channel, Channel::Ready);
+                    prop_assert_eq!(bid.rate(), Some(rate));
+                    let kept: Vec<_> = coins
+                        .iter()
+                        .copied()
+                        .filter(|c| c.value > input_fee(rate))
+                        .collect();
+                    let total: u128 = kept.iter().map(|c| u128::from(c.value.0)).sum();
+                    let exact_fee = splice_fee_sats(kept.len(), rate);
+                    prop_assert_eq!(&included, &kept);
+                    prop_assert_eq!(max_fee, Sat(u64::try_from(exact_fee).unwrap_or(u64::MAX)));
+                    prop_assert!(!included.is_empty());
+                    prop_assert!(
+                        exact_fee
+                            .checked_mul(100)
+                            .is_some_and(|scaled| scaled <= total.saturating_mul(u128::from(share.percent())))
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn a_looser_fee_share_never_holds_a_splice_a_tighter_one_starts(
+            coins in any_coins(),
+            bid in any_bid(),
+            shares in (any_share(), any_share()),
+        ) {
+            let (tighter, looser) = (shares.0.min(shares.1), shares.0.max(shares.1));
+            if let Decision::Start {
+                included,
+                max_fee,
+                rate,
+            } = decide(Channel::Ready, coins.clone(), bid, tighter)
+            {
+                prop_assert_eq!(
+                    decide(Channel::Ready, coins, bid, looser),
+                    Decision::Start {
+                        included,
+                        max_fee,
+                        rate,
+                    }
+                );
+            }
+        }
+    }
+}

@@ -86,7 +86,7 @@ rust-lightning: a contribution goes only into a splice its owner initiates.
   - the fee rate resolved for it (Fee rate, below) is within the limit;
   - the splice's fee is at most the splice-in fee share of the coins.
 
-  A coin worth less than its own input fee at that rate is left out, and
+  A coin worth at most its own input fee at that rate is left out, and
   decided on again as the rate changes. What the splice adds to the channel
   is the coins less the fee.
 - The splice-in fee share defaults to 30%, the relative limit lightning-kmp,
@@ -270,7 +270,7 @@ rust-lightning: a contribution goes only into a splice its owner initiates.
   - `no_channel`: confirmed coins waiting for a usable channel;
   - `fee_over_share`: confirmed coins whose splice fee is over the
     splice-in fee share, with the fee and the share;
-  - `below_fee`: confirmed coins each worth less than its own input fee at
+  - `below_fee`: confirmed coins each worth at most its own input fee at
     the resolved rate, with the rate;
   - `fee_over_limit`: confirmed coins held because the estimate is over the
     limit, with both;

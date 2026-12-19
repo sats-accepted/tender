@@ -460,7 +460,23 @@ async fn apply_record(kv: &KvStore, event: WalletEvent) -> Result<(), KvError> {
         WalletEvent::PaymentFailed {
             payment_hash,
             reason,
-        } => return kv.set_send_failure(payment_hash, reason).await,
+        } => {
+            return match kv.set_send_failure(payment_hash, reason).await {
+                Ok(()) => Ok(()),
+                Err(KvError::CorruptRecord {
+                    secondary,
+                    key,
+                    source,
+                }) => {
+                    log::warn!(
+                        "passing over undecodable record {}/{secondary}/{key}: {source}",
+                        kv::PRIMARY
+                    );
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            };
+        }
         WalletEvent::PaymentReceived { payment_hash } => (payment_hash, Change::Received),
     };
     invoices::change(kv, payment_hash, change).await
@@ -492,20 +508,9 @@ fn replay_queued_events_with(
 ) -> Result<(), RepairError> {
     while let Some(event) = next_event() {
         if let Some(wallet_event) = translate(&event) {
-            match runtime.block_on(apply_record(kv, wallet_event)) {
-                Ok(()) => {}
-                Err(KvError::CorruptRecord {
-                    secondary,
-                    key,
-                    source,
-                }) => {
-                    log::warn!(
-                        "passing over undecodable record {}/{secondary}/{key}: {source}",
-                        kv::PRIMARY
-                    );
-                }
-                Err(error) => return Err(RepairError::Kv(error)),
-            }
+            runtime
+                .block_on(apply_record(kv, wallet_event))
+                .map_err(RepairError::Kv)?;
         }
         event_handled().map_err(RepairError::EventHandled)?;
     }
@@ -1057,9 +1062,7 @@ mod tests {
     }
 
     #[test]
-    fn payment_failed_stops_without_overwriting_an_undecodable_send_failure() {
-        use crate::kv::{self, KvError, RecordDecodeError};
-
+    fn event_loop_passes_over_corrupt_send_record_without_overwriting() {
         let kv = KvStore::in_memory();
         let key = kv::payment_hash_key(HASH);
         let raw = [&[2_u8], b"route_not_found".as_slice()].concat();
@@ -1071,7 +1074,7 @@ mod tests {
             kv.write(kv::PRIMARY, kv::SENDS_SECONDARY, &key, raw.clone())
                 .await
                 .unwrap();
-            let err = record(
+            record(
                 &kv,
                 WalletEvent::PaymentFailed {
                     payment_hash: HASH,
@@ -1079,18 +1082,7 @@ mod tests {
                 },
             )
             .await
-            .unwrap_err();
-            assert!(matches!(
-                err,
-                Unhandled::Record {
-                    payment_hash,
-                    source: RecordError::Kv(KvError::CorruptRecord {
-                        secondary,
-                        key: found_key,
-                        source: RecordDecodeError::UnsupportedVersion { found: 2, known: 1 },
-                    }),
-                } if payment_hash == HASH && secondary == kv::SENDS_SECONDARY && found_key == key
-            ));
+            .unwrap();
             assert_eq!(
                 kv.read_optional(kv::PRIMARY, kv::SENDS_SECONDARY, &key)
                     .await

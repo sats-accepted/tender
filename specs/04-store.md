@@ -684,6 +684,54 @@ Rust `std` from `rustc 1.99.1` (`58cf8f9c3`, 2026-10-13).
     does not regenerate `PaymentClaimable` after consumption, and rejects
     duplicate HTLCs for a `pending_claiming_payments` hash with
     `HTLCHandlingFailed`.
+- **LDK Node `TierStore` PR stack (`github.com/lightningdevkit/ldk-node`, read
+  2026-12-19) and BOLT 2 `channel_reestablish` (`bkb_lookup_bolt 2`, read
+  2026-12-19)**:
+  - Open PR stack by `enigbe`: `#692` ("Support tiered data storage"), `#1074`
+    ("Add cross-store ordering and recovery to tiered storage"), `#1073`
+    (closes `#954`, "Backfill and resilver `TierStore` backup"), and `#871`
+    ("Expose tiered storage over FFI and add integration tests").
+  - **Backup tier types**: internally `TierStore::set_backup_store` takes any
+    `Arc<DynStore>` (`#692` `src/io/tier_store.rs:67`; `#1074`
+    `src/io/tier_store.rs:571`), whereas `Builder` exposes only
+    `set_backup_storage_dir_path` and constructs a local `SqliteStore`
+    (`SQLITE_BACKUP_DB_FILE_NAME`, `#1074` `src/builder.rs:731, 1042-1052`;
+    `#1073` `src/builder.rs:733, 1096-1108`); as proposed, `Builder` accepts
+    only local SQLite as the backup tier, not `VssStore`.
+  - **`#692` review**: `TheBlueMatt` (2026-02-26) recommended a remote primary
+    with a local backup requiring both writes in parallel (`spawn`s), noting
+    the reverse case: "a primary local store and a remote secondary store. In
+    that case, we indeed don't want to block primary persistence, but we also
+    probably can't really tolerate having no ability to recover from secondary
+    failures." On 2026-04-28, `TheBlueMatt` noted: "If we have a remote backup
+    and writing to it fails, it otherwise wouldn't be obvious that restoring
+    from the 'live backup' is suddenly unsafe ... absent a way to actually use
+    it safely in really not convinced it's a great idea to ship it." `tnull`
+    (same day) proposed hardcoding backups to local SQLite short term and
+    treating backup write failures like primary failures; `TheBlueMatt` added
+    that parallel writes remain sound while async writes complete only once
+    both succeed. On 2026-06-19 and 2026-07-14, `tnull` (citing review) found
+    that without call-time per-key versioning in `TierStore`, an older unpolled
+    write/remove future awaited after a newer one overtakes newer state, and
+    advancing the version only when both stores succeed lets a failed backup
+    write allow an older future to overwrite newer primary state.
+  - **`#1073` (`Backfill and resilver TierStore backup`, closes `#954`)**:
+    runs during node construction (startup only) when a backup is first
+    configured or returns after the node ran without it (detected via rotated
+    primary generation and local index identity); recovers pending journal
+    operations, enumerates primary via `MigratableKVStore` (excluding ephemeral
+    data), copies durable values, deletes backup-only keys, and writes the
+    backup completion record last so interrupted syncs retry on the next start.
+  - **BOLT 2, *Message Retransmission*** (`bkb_lookup_bolt 2`, read
+    2026-12-19): when `next_revocation_number` is greater than expected and
+    `your_last_per_commitment_secret` is correct for
+    `next_revocation_number - 1`, the fallen-behind node "MUST NOT broadcast
+    its commitment transaction" and "SHOULD send an `error` to request the peer
+    to fail the channel" (*Requirements*); "The `error` returned by the
+    fallen-behind node should make the other node drop its current commitment
+    transaction to the chain. The other node should wait for that `error` to
+    give the fallen-behind node an opportunity to fix its state first (e.g by
+    restarting with a different backup)" (*Rationale*).
 
 ## Open Questions
 
@@ -707,3 +755,42 @@ Rust `std` from `rustc 1.99.1` (`58cf8f9c3`, 2026-10-13).
   rewriting the whole `tx_graph` key on every non-empty sync (default 80 s
   interval, Evidence). Settled by measuring cold-start time and write volume
   with and without persisting each before changing LDK Node's persistence path.
+- **Local-primary storage with VSS replication.** The most likely VSS rollback
+  is an honest one (the VSS operator restores a backup after a disk failure,
+  possibly missing records); guarding against repeated rollbacks is not a goal
+  unless it costs nothing. Direction: keep the node's primary store locally and
+  use VSS as a replica so a host holding the latest local state can re-sync VSS
+  after a rollback or outage, with synchronous replication as the default
+  (issuing writes to the local primary and VSS in parallel and completing the
+  write only when both confirm) and a later degraded mode that runs without VSS
+  while warning the user that the replica is behind so the user can choose not
+  to update channel state until it catches up (accepting local disk loss during
+  replica lag as rare). Built upstream on LDK Node's `TierStore` stack
+  (Evidence), rather than a Tender-only store. Open design questions:
+  - *Synchronous replication and specs 05/06*: how local-primary plus VSS
+    composes with spec 06 (`vss_freshness_manifest` and `FreshnessCell`,
+    turning rollback detection on a host with authoritative local state into a
+    re-sync of VSS from the local primary instead of refusing start) and spec
+    05 (server lease; the node already rides out transient VSS outages on
+    `RenewLease` without halting).
+  - *Re-sync after rollback or outage*: enforcing call-time per-key write
+    versions so older futures cannot overtake newer state (including after a
+    failed replica write, `#692` Evidence), writing a completion record last so
+    interrupted re-syncs retry cleanly (as in `#1073`, Evidence), and catching
+    VSS up while the node is running rather than only at startup.
+  - *Running without VSS*: how to surface the replica-lag warning, measure lag
+    exactly via `vss_freshness_manifest`'s `freshness_seq` (spec 06), and
+    define "not updating channel state" until the replica catches up when the
+    LSP can initiate updates (such as inbound HTLCs).
+  - *Restoring from a lagging replica after local disk loss*: loads stale
+    channel state with BOLT 5 penalty risk (spec 06, Failure Modes row 3). Open
+    is whether a start marked "possibly stale" must withhold holder commitment
+    broadcasts until `channel_reestablish` completes (since `initialize_wallets`
+    chain sync runs before peers connect, spec 06), and what that asks of the
+    LSP under BOLT 2 (*Message Retransmission*, Evidence: answering
+    `channel_reestablish` with `your_last_per_commitment_secret` and dropping
+    its current commitment transaction to the chain on `error`).
+  - *Upstream `TierStore` gap*: extending `Builder` to accept `VssStore` (or
+    another remote `PaginatedKVStore`) as the backup tier alongside live
+    re-sync, since `#1074`/`#1073` hardcode local SQLite on `Builder` and run
+    resilver at startup only (Evidence).

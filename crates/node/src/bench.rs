@@ -18,9 +18,9 @@ use ldk_node::lightning_types::payment::{PaymentHash, PaymentPreimage, PaymentSe
 use ldk_node::payment::{PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus};
 use rusqlite::{Connection, params};
 use tender_core::amount::Msat;
-use tender_core::invoice::DEFAULT_EXPIRY_SECS;
+use tender_core::invoice::{DEFAULT_EXPIRY_SECS, deadline};
 
-use crate::invoices::{self, Change, Expiry, InvoiceState};
+use crate::invoices::{self, Change, ExpiryOutcome, InvoiceState};
 use crate::kv::{KvStore, SharedStore};
 use crate::mnemonic::Mnemonic;
 use crate::store;
@@ -191,7 +191,7 @@ struct Seeded {
     kv: KvStore,
     paid_hash: PaymentHash,
     open_hash: PaymentHash,
-    due_hashes: Vec<PaymentHash>,
+    due_hashes: Vec<(PaymentHash, Duration)>,
     payment_rows: usize,
     invoice_rows: usize,
     list_pages: usize,
@@ -272,7 +272,8 @@ fn seed(scale: usize, runtime: &tokio::runtime::Handle) -> Seeded {
             let hash = PaymentHash(tagged_bytes(7, i));
             let secret = PaymentSecret(tagged_bytes(8, i));
             let bolt11 = signed_invoice(&secp, &key, hash, secret, due_ts);
-            due_hashes.push(hash);
+            let ends = bolt11.expires_at().and_then(deadline).unwrap();
+            due_hashes.push((hash, ends));
             kv.write_invoice(hash, &bolt11.to_string(), None)
                 .await
                 .unwrap();
@@ -307,29 +308,49 @@ fn seed(scale: usize, runtime: &tokio::runtime::Handle) -> Seeded {
     }
 }
 
-fn measure(warmup: usize, samples: usize, mut op: impl FnMut()) -> (Summary, Option<IoCounters>) {
+fn measure_with_setup(
+    warmup: usize,
+    samples: usize,
+    mut setup: impl FnMut(),
+    mut op: impl FnMut(),
+) -> (Summary, Option<IoCounters>) {
     assert!(samples > 0, "at least one sample is required");
     for _ in 0..warmup {
+        setup();
         op();
     }
-    let io_before = IoCounters::read();
     let mut durations = Vec::with_capacity(samples);
+    let mut io_total = IoCounters::read().map(|_| IoCounters {
+        syscr: 0,
+        syscw: 0,
+        rchar: 0,
+    });
     for _ in 0..samples {
+        setup();
+        let io_before = IoCounters::read();
         let start = Instant::now();
         op();
         durations.push(start.elapsed());
-    }
-    let io_after = IoCounters::read();
-    let io_per_sample = io_before.zip(io_after).map(|(before, after)| {
-        let delta = after.delta(before);
-        let denom = samples as u64;
-        IoCounters {
-            syscr: delta.syscr / denom,
-            syscw: delta.syscw / denom,
-            rchar: delta.rchar / denom,
+        if let (Some(total), Some(before), Some(after)) =
+            (io_total.as_mut(), io_before, IoCounters::read())
+        {
+            let delta = after.delta(before);
+            total.syscr += delta.syscr;
+            total.syscw += delta.syscw;
+            total.rchar += delta.rchar;
         }
+    }
+    let denom = samples as u64;
+    let io_per_sample = io_total.map(|total| IoCounters {
+        syscr: total.syscr / denom,
+        syscw: total.syscw / denom,
+        rchar: total.rchar / denom,
     });
     (Summary::from_durations(durations), io_per_sample)
+}
+
+fn measure(warmup: usize, samples: usize, op: impl FnMut()) -> (Summary, Option<IoCounters>) {
+    measure_with_setup(warmup, samples, || {}, op)
 }
 
 fn report_row(scale: usize, op: &str, summary: Summary, io: Option<IoCounters>, seeded: &Seeded) {
@@ -371,6 +392,51 @@ fn matches_op(op: &str) -> bool {
     std::env::var("TENDER_BENCH_OP")
         .ok()
         .is_none_or(|wanted| wanted.split(',').any(|entry| entry.trim() == op))
+}
+
+fn bench_expiry(
+    runtime: &tokio::runtime::Runtime,
+    seeded: &Seeded,
+    due_slice: &[(PaymentHash, Duration)],
+    now: Duration,
+    samples: usize,
+) -> (Summary, Option<IoCounters>) {
+    let hashes: Vec<PaymentHash> = due_slice.iter().map(|(h, _)| *h).collect();
+    measure_with_setup(
+        1,
+        samples,
+        || {
+            runtime.block_on(async {
+                for &(hash, ends) in due_slice {
+                    seeded.kv.write_open_invoice(hash, ends).await.unwrap();
+                }
+            });
+        },
+        || {
+            let node = &seeded.node;
+            let outcomes = runtime
+                .block_on(invoices::expire_due_with(
+                    &seeded.kv,
+                    &hashes,
+                    || Ok(now),
+                    |valid| async move {
+                        Ok(valid
+                            .into_iter()
+                            .map(|bolt11| {
+                                let lookup = node
+                                    .inbound_payment_by_hash(&bolt11.payment_hash())
+                                    .unwrap();
+                                (bolt11, lookup)
+                            })
+                            .collect())
+                    },
+                ))
+                .unwrap();
+            assert_eq!(outcomes.len(), hashes.len());
+            assert!(outcomes.iter().all(|(_, o)| *o == ExpiryOutcome::Expired));
+            black_box(outcomes);
+        },
+    )
 }
 
 #[test]
@@ -445,31 +511,19 @@ fn store_scaling() {
         }
 
         if matches_op("expired_1") {
-            let (summary, io) = measure(1, single_samples, || {
-                let batch = runtime.block_on(invoices::expired_batch(
-                    &seeded.node,
-                    &seeded.kv,
-                    &seeded.due_hashes[..1],
-                ));
-                assert!(batch.error.is_none());
-                assert_eq!(batch.outcomes, [(seeded.due_hashes[0], Expiry::Expired)]);
-                black_box(batch.outcomes);
-            });
+            let (summary, io) = bench_expiry(
+                &runtime,
+                &seeded,
+                &seeded.due_hashes[..1],
+                now,
+                single_samples,
+            );
             report_row(scale, "expired_1", summary, io, &seeded);
         }
 
         if matches_op("expired_20") {
-            let (summary, io) = measure(1, burst_samples, || {
-                let batch = runtime.block_on(invoices::expired_batch(
-                    &seeded.node,
-                    &seeded.kv,
-                    &seeded.due_hashes,
-                ));
-                assert!(batch.error.is_none());
-                assert_eq!(batch.outcomes.len(), seeded.due_hashes.len());
-                assert!(batch.outcomes.iter().all(|(_, o)| *o == Expiry::Expired));
-                black_box(batch.outcomes);
-            });
+            let (summary, io) =
+                bench_expiry(&runtime, &seeded, &seeded.due_hashes, now, burst_samples);
             report_row(scale, "expired_20", summary, io, &seeded);
         }
 

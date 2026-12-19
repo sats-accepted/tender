@@ -21,7 +21,7 @@ use tokio::task::{JoinError, JoinHandle};
 
 use crate::Wallet;
 use crate::invoices::{
-    self, BatchExpiry, Change, Expiry, ExpiryBatchError, RecordError, RepairError,
+    self, BatchLookupError, Change, ExpireBatchError, ExpiryOutcome, RecordError, RepairError,
 };
 use crate::kv::{self, KvError, KvStore};
 use crate::pay::Reason;
@@ -528,36 +528,41 @@ fn now() -> Result<Duration, Unhandled> {
         .map_err(Unhandled::Clock)
 }
 
-/// Applies resolved expiry outcomes (emitting events and re-arming open deadlines) before
-/// surfacing any error from the batch.
-fn apply_expiry_batch(
-    batch: BatchExpiry,
+/// Phase 3 of three-phase expiry: emits `InvoiceExpired` and re-arms `Open` on success (spec 04).
+fn apply_expiry_outcomes(
+    result: Result<Vec<(PaymentHash, ExpiryOutcome)>, ExpireBatchError>,
     deadlines: &mut Deadlines<PaymentHash>,
     sender: &broadcast::Sender<WalletEvent>,
 ) -> Result<(), Unhandled> {
-    for (payment_hash, outcome) in batch.outcomes {
+    let outcomes = result.map_err(|err| match err {
+        ExpireBatchError::Clock(source) => Unhandled::Clock(source),
+        ExpireBatchError::Failed {
+            payment_hashes,
+            source,
+        } => Unhandled::Expiry {
+            payment_hashes,
+            source,
+        },
+        ExpireBatchError::Unfinished {
+            payment_hashes,
+            source,
+        } => Unhandled::ExpiryUnfinished {
+            payment_hashes,
+            source,
+        },
+    })?;
+    for (payment_hash, outcome) in outcomes {
         match outcome {
-            Expiry::Ended => {}
-            Expiry::Expired => {
+            ExpiryOutcome::Expired => {
                 let _ = sender.send(WalletEvent::InvoiceExpired { payment_hash });
             }
-            Expiry::Open(deadline) => deadlines.add(payment_hash, deadline),
+            ExpiryOutcome::Open(deadline) => deadlines.add(payment_hash, deadline),
         }
     }
-    match batch.error {
-        None => Ok(()),
-        Some(ExpiryBatchError {
-            payment_hashes,
-            source,
-        }) => Err(Unhandled::Expiry {
-            payment_hashes,
-            source,
-        }),
-    }
+    Ok(())
 }
 
-/// Raises the end of each invoice in `deadlines` whose deadline has passed and that ended
-/// unpaid.
+/// Expires due invoices via three-phase expiry (spec 04).
 async fn expire(
     node: &Arc<Node>,
     kv: &KvStore,
@@ -568,19 +573,29 @@ async fn expire(
     if due.is_empty() {
         return Ok(());
     }
-    let (node, kv) = (Arc::clone(node), kv.clone());
-    let due_for_task = due.clone();
-    let handle = Handle::current();
-    let batch = handle
-        .spawn_blocking(move || {
-            Handle::current().block_on(invoices::expired_batch(&node, &kv, &due_for_task))
-        })
-        .await
-        .map_err(|source| Unhandled::ExpiryUnfinished {
-            payment_hashes: due,
-            source,
-        })?;
-    apply_expiry_batch(batch, deadlines, sender)
+    let node = Arc::clone(node);
+    let result = invoices::expire_due_with(
+        kv,
+        &due,
+        || SystemTime::now().duration_since(UNIX_EPOCH),
+        |valid| async move {
+            Handle::current()
+                .spawn_blocking(move || {
+                    valid
+                        .into_iter()
+                        .map(|bolt11| {
+                            let lookup = node.inbound_payment_by_hash(&bolt11.payment_hash())?;
+                            Ok((bolt11, lookup))
+                        })
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .await
+                .map_err(BatchLookupError::Unfinished)?
+                .map_err(BatchLookupError::Payments)
+        },
+    )
+    .await;
+    apply_expiry_outcomes(result, deadlines, sender)
 }
 
 /// The loop's work from start to stop; it ends, with why, only on a failure.
@@ -966,7 +981,7 @@ mod tests {
     }
 
     #[test]
-    fn resolved_expiry_events_are_emitted_before_a_batch_error_ends_the_loop() {
+    fn phase3_emits_expired_and_rearms_open_on_success_and_emits_nothing_on_error() {
         let hash_a = PaymentHash([1; 32]);
         let hash_b = PaymentHash([2; 32]);
         let hash_c = PaymentHash([3; 32]);
@@ -976,18 +991,15 @@ mod tests {
         let mut subscription = Subscription(template.resubscribe());
         let mut deadlines = Deadlines::default();
 
-        let err = apply_expiry_batch(
-            BatchExpiry {
-                outcomes: vec![(hash_a, Expiry::Expired), (hash_open, Expiry::Open(later))],
-                error: Some(ExpiryBatchError {
-                    payment_hashes: vec![hash_b, hash_c],
-                    source: RecordError::Payments(NodeError::NotRunning),
-                }),
-            },
+        apply_expiry_outcomes(
+            Ok(vec![
+                (hash_a, ExpiryOutcome::Expired),
+                (hash_open, ExpiryOutcome::Open(later)),
+            ]),
             &mut deadlines,
             &sender,
         )
-        .unwrap_err();
+        .unwrap();
 
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
@@ -1002,6 +1014,16 @@ mod tests {
             deadlines.due(later + Duration::from_secs(1)),
             vec![hash_open]
         );
+
+        let err = apply_expiry_outcomes(
+            Err(ExpireBatchError::Failed {
+                payment_hashes: vec![hash_b, hash_c],
+                source: RecordError::Payments(NodeError::NotRunning),
+            }),
+            &mut deadlines,
+            &sender,
+        )
+        .unwrap_err();
         assert!(matches!(
             &err,
             Unhandled::Expiry {
@@ -1013,13 +1035,25 @@ mod tests {
         assert!(rendered.contains(&hash_b.to_string()), "{rendered}");
         assert!(rendered.contains(&hash_c.to_string()), "{rendered}");
 
-        let unfinished = Unhandled::ExpiryUnfinished {
-            payment_hashes: vec![hash_a, hash_b],
-            source: crate::cancelled(),
-        };
+        let unfinished = apply_expiry_outcomes(
+            Err(ExpireBatchError::Unfinished {
+                payment_hashes: vec![hash_a, hash_b],
+                source: crate::cancelled(),
+            }),
+            &mut deadlines,
+            &sender,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            &unfinished,
+            Unhandled::ExpiryUnfinished { payment_hashes, .. }
+                if payment_hashes == &[hash_a, hash_b]
+        ));
         let rendered = unfinished.to_string();
         assert!(rendered.contains(&hash_a.to_string()), "{rendered}");
         assert!(rendered.contains(&hash_b.to_string()), "{rendered}");
+        drop(sender);
+        assert_eq!(runtime.block_on(subscription.next()), Next::Ended);
     }
 
     #[test]

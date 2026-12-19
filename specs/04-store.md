@@ -251,11 +251,13 @@ existing state (which would trigger an LSP force-close, spec 02).
        `open_invoices/<h>` in Phase 2, emit nothing;
      - `Expired` (authoritative `None` and `now > deadline`) -> remove
        `open_invoices/<h>` in Phase 2, emit `InvoiceExpired` in Phase 3;
-     - `Open(deadline)` (`None` and clock stepped back `now <= deadline`) ->
-       keep `open_invoices/<h>`, re-add `deadline` to memory in Phase 3;
-     - `Skip` (undecodable `invoices/<h>` or `ClaimInProgress`) -> keep
-       `open_invoices/<h>` untouched (preserving spec 01's `paid`/`expired`
-       ends).
+     - `Open(deadline)` (`None` and clock stepped back `now <= deadline`, or
+       `ClaimInProgress`, re-armed at `max(deadline, now + WAKE_CAP)`) ->
+       keep `open_invoices/<h>`, re-add `deadline` to memory in Phase 3 (so
+       every decodable `open_invoices` entry stays in the in-memory deadline
+       set while the node runs and still expires if a claim later fails back);
+     - `Skip` (undecodable `invoices/<h>`) -> keep `open_invoices/<h>`
+       untouched.
      On any read or lookup error, remove zero keys, emit zero `InvoiceExpired`,
      and stop the event loop with `Unhandled::Expiry` naming the unresolved
      `payment_hashes` (or `Unhandled::ExpiryUnfinished` naming the full `due`

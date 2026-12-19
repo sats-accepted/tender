@@ -156,6 +156,11 @@ let
     cargoVendorDir = craneLib.vendorCargoDeps { inherit src; };
   };
 
+  # Each dependent's non-default --features set must appear here or downstream builds recompile the member.
+  extraFeatures = {
+    "crates/api" = [ "openapi" ];
+  };
+
   # A deps derivation and a chain of member artifacts per cargo profile: the binaries ship
   # in release, and the tests and lints run in dev, as in the dev shell.
   profiled =
@@ -182,6 +187,9 @@ let
             pname = pnameOf dir;
             src = srcFor [ ] (closure [ dir ]);
             cargoExtraArgs = "--locked -p ${pnameOf dir}";
+            postBuild = lib.concatMapStrings (f: ''
+              cargoWithProfile build --locked -p ${pnameOf dir} --features ${f}
+            '') (extraFeatures.${dir} or [ ]);
           }
         )
       );
@@ -228,6 +236,9 @@ let
         doInstallCargoArtifacts = lib.elem dir dependedOn;
         cargoExtraArgs = "--locked -p ${pnameOf dir}";
         cargoClippyExtraArgs = "--all-targets -- --deny warnings";
+        postBuild = lib.concatMapStrings (f: ''
+          cargoWithProfile clippy --locked -p ${pnameOf dir} --features ${f} --all-targets -- --deny warnings
+        '') (extraFeatures.${dir} or [ ]);
       }
     )
   );

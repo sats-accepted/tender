@@ -1,0 +1,381 @@
+//! Spec 03, Fee rate: whole sat/vB rates on surfaces, sat/kWu rates in the core with LDK's floor,
+//! the on-chain fee-rate limit, and bid resolution.
+
+use std::fmt;
+use std::str::FromStr;
+
+use crate::amount::Sat;
+
+/// An on-chain fee rate on a surface, in whole satoshis per virtual byte: at least 1 sat/vB.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct SatPerVb(u64);
+
+/// A fee rate of zero sat/vB, below the 1 sat/vB minimum.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SatPerVbZero;
+
+impl fmt::Display for SatPerVbZero {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "fee rate must be at least {} sat/vB", SatPerVb::MIN)
+    }
+}
+
+impl std::error::Error for SatPerVbZero {}
+
+/// A string that is not a whole-sat/vB fee rate of at least 1 sat/vB.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum NotSatPerVb {
+    /// Holds something besides decimal digits, or nothing.
+    NotDigits(String),
+    /// Counts more than a `u64` holds.
+    TooLarge(String),
+    /// Zero, below the 1 sat/vB minimum.
+    Zero,
+}
+
+impl fmt::Display for NotSatPerVb {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotDigits(text) => write!(f, "{text:?} is not a string of decimal digits"),
+            Self::TooLarge(text) => write!(f, "{text:?} sat/vB is more than a u64 holds"),
+            Self::Zero => SatPerVbZero.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for NotSatPerVb {}
+
+impl SatPerVb {
+    /// Lowest on-chain fee rate a surface accepts, in sat/vB.
+    pub const MIN: u64 = 1;
+
+    /// # Errors
+    ///
+    /// Returns [`SatPerVbZero`] when `sat_per_vb` is zero.
+    pub const fn new(sat_per_vb: u64) -> Result<Self, SatPerVbZero> {
+        if sat_per_vb < Self::MIN {
+            Err(SatPerVbZero)
+        } else {
+            Ok(Self(sat_per_vb))
+        }
+    }
+
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+impl fmt::Display for SatPerVb {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} sat/vB", self.0)
+    }
+}
+
+impl FromStr for SatPerVb {
+    type Err = NotSatPerVb;
+
+    /// Takes only decimal digits; `u64`'s parser alone would take a leading `+`.
+    fn from_str(digits: &str) -> Result<Self, NotSatPerVb> {
+        if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(NotSatPerVb::NotDigits(digits.to_string()));
+        }
+        // All digits, so only overflow fails the parse.
+        let value: u64 = digits
+            .parse()
+            .map_err(|_| NotSatPerVb::TooLarge(digits.to_string()))?;
+        Self::new(value).map_err(|SatPerVbZero| NotSatPerVb::Zero)
+    }
+}
+
+/// An on-chain fee rate in satoshis per 1,000 weight units, at least LDK's floor of 253 sat/kWu.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct FeeRate(u64);
+
+impl FeeRate {
+    // rust-lightning 8653ce2e1, lightning/src/chain/chaininterface.rs:373 (FEERATE_FLOOR_SATS_PER_KW).
+    pub const LDK_FLOOR_SAT_PER_KWU: u64 = 253;
+    pub const SAT_PER_KWU_PER_SAT_PER_VB: u64 = 250;
+
+    /// Raises `sat_per_kwu` to [`Self::LDK_FLOOR_SAT_PER_KWU`] when below it.
+    pub const fn from_sat_per_kwu(sat_per_kwu: u64) -> Self {
+        if sat_per_kwu < Self::LDK_FLOOR_SAT_PER_KWU {
+            Self(Self::LDK_FLOOR_SAT_PER_KWU)
+        } else {
+            Self(sat_per_kwu)
+        }
+    }
+
+    pub const fn sat_per_kwu(self) -> u64 {
+        self.0
+    }
+
+    /// Fee in satoshis for `weight_wu` weight units, rounded up; saturates.
+    pub fn fee(self, weight_wu: u64) -> Sat {
+        // bitcoin-units 0.1.101, src/fee_rate.rs:138-140: ceil((sat_per_kwu * wu) / 1000).
+        let sats = (u128::from(self.0) * u128::from(weight_wu)).div_ceil(1_000);
+        Sat(u64::try_from(sats).unwrap_or(u64::MAX))
+    }
+}
+
+impl From<SatPerVb> for FeeRate {
+    /// Converts sat/vB to sat/kWu at 250 sat/kWu per sat/vB, raised to LDK's 253 sat/kWu floor;
+    /// saturates on overflow.
+    fn from(rate: SatPerVb) -> Self {
+        Self::from_sat_per_kwu(rate.0.saturating_mul(Self::SAT_PER_KWU_PER_SAT_PER_VB))
+    }
+}
+
+impl From<MaxOnchainFeeRate> for FeeRate {
+    fn from(limit: MaxOnchainFeeRate) -> Self {
+        Self::from(limit.0)
+    }
+}
+
+impl fmt::Display for FeeRate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} sat/kWu", self.0)
+    }
+}
+
+/// The highest on-chain fee rate the wallet chooses on its own; defaults to 25 sat/vB.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct MaxOnchainFeeRate(pub SatPerVb);
+
+impl MaxOnchainFeeRate {
+    /// 25 sat/vB (spec 03, Fee rate).
+    pub const DEFAULT: Self = Self(SatPerVb(25));
+}
+
+impl Default for MaxOnchainFeeRate {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl FromStr for MaxOnchainFeeRate {
+    type Err = NotSatPerVb;
+
+    fn from_str(digits: &str) -> Result<Self, NotSatPerVb> {
+        digits.parse().map(Self)
+    }
+}
+
+impl fmt::Display for MaxOnchainFeeRate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// The resolved on-chain fee-rate bid for a splice or send.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Bid {
+    /// No rate was named, and LDK's estimate is within the limit.
+    Estimate(FeeRate),
+    /// A rate named by the caller, raised to LDK's floor, with no limit check.
+    Named(FeeRate),
+    /// No rate was named, and LDK's estimate is over the limit.
+    OverLimit {
+        estimate: FeeRate,
+        limit: MaxOnchainFeeRate,
+    },
+}
+
+impl Bid {
+    /// Resolves `named` without a limit check when given, else `estimate` if at most `limit`,
+    /// else [`Self::OverLimit`].
+    pub fn resolve(named: Option<SatPerVb>, estimate: FeeRate, limit: MaxOnchainFeeRate) -> Self {
+        if let Some(named) = named {
+            return Self::Named(FeeRate::from(named));
+        }
+        if estimate > FeeRate::from(limit) {
+            Self::OverLimit { estimate, limit }
+        } else {
+            Self::Estimate(estimate)
+        }
+    }
+
+    /// The resolved fee rate, or `None` when [`Self::OverLimit`].
+    pub const fn rate(self) -> Option<FeeRate> {
+        match self {
+            Self::Estimate(rate) | Self::Named(rate) => Some(rate),
+            Self::OverLimit { .. } => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    fn sat_vb(value: u64) -> SatPerVb {
+        SatPerVb::new(value).unwrap()
+    }
+
+    #[test]
+    fn a_surface_fee_rate_parses_from_positive_decimal_digits_only() {
+        assert_eq!("1".parse(), Ok(sat_vb(1)));
+        assert_eq!("25".parse(), Ok(sat_vb(25)));
+        assert_eq!(sat_vb(25).to_string(), "25 sat/vB");
+        assert_eq!("0".parse::<SatPerVb>(), Err(NotSatPerVb::Zero));
+        assert_eq!("00".parse::<SatPerVb>(), Err(NotSatPerVb::Zero));
+        assert_eq!(SatPerVb::new(0), Err(SatPerVbZero));
+        for refused in ["", "+1", "-1", "1.5", "1 sat/vB", " 1"] {
+            assert_eq!(
+                refused.parse::<SatPerVb>(),
+                Err(NotSatPerVb::NotDigits(refused.to_string())),
+                "{refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_surface_fee_rate_past_a_u64_is_too_large() {
+        let text = "18446744073709551616";
+        assert_eq!(
+            text.parse::<SatPerVb>(),
+            Err(NotSatPerVb::TooLarge(text.to_string()))
+        );
+    }
+
+    #[test]
+    fn converting_sat_per_vb_to_sat_per_kwu_raises_to_ldks_floor() {
+        assert_eq!(FeeRate::from(sat_vb(1)).sat_per_kwu(), 253);
+        assert_eq!(FeeRate::from(sat_vb(2)).sat_per_kwu(), 500);
+        assert_eq!(FeeRate::from(sat_vb(25)).sat_per_kwu(), 6_250);
+        assert_eq!(FeeRate::from(sat_vb(u64::MAX)).sat_per_kwu(), u64::MAX);
+        assert_eq!(FeeRate::from_sat_per_kwu(0).sat_per_kwu(), 253);
+        assert_eq!(FeeRate::from_sat_per_kwu(252).sat_per_kwu(), 253);
+        assert_eq!(FeeRate::from_sat_per_kwu(253).sat_per_kwu(), 253);
+        assert_eq!(FeeRate::from_sat_per_kwu(254).sat_per_kwu(), 254);
+        assert_eq!(FeeRate::from_sat_per_kwu(500).to_string(), "500 sat/kWu");
+    }
+
+    #[test]
+    fn the_onchain_fee_rate_limit_defaults_to_25_sat_per_vb() {
+        let default = MaxOnchainFeeRate::default();
+        assert_eq!(default.0.get(), 25);
+        assert_eq!(FeeRate::from(default).sat_per_kwu(), 6_250);
+        assert_eq!(default.to_string(), "25 sat/vB");
+        assert_eq!("25".parse(), Ok(default));
+    }
+
+    #[test]
+    fn a_named_rate_is_used_as_given_with_no_limit_check() {
+        let limit = MaxOnchainFeeRate::default();
+        let estimate = FeeRate::from_sat_per_kwu(1_000);
+        assert_eq!(
+            Bid::resolve(Some(sat_vb(100)), estimate, limit),
+            Bid::Named(FeeRate::from_sat_per_kwu(25_000))
+        );
+        assert_eq!(
+            Bid::resolve(Some(sat_vb(1)), estimate, limit),
+            Bid::Named(FeeRate::from_sat_per_kwu(253))
+        );
+    }
+
+    #[test]
+    fn an_estimate_at_the_limit_is_accepted_and_one_over_it_is_over_limit() {
+        let limit = MaxOnchainFeeRate::default();
+        let at_limit = FeeRate::from_sat_per_kwu(6_250);
+        let over_limit = FeeRate::from_sat_per_kwu(6_251);
+        assert_eq!(Bid::resolve(None, at_limit, limit), Bid::Estimate(at_limit));
+        assert_eq!(
+            Bid::resolve(None, over_limit, limit),
+            Bid::OverLimit {
+                estimate: over_limit,
+                limit,
+            }
+        );
+
+        let one = MaxOnchainFeeRate(sat_vb(1));
+        let floor = FeeRate::from_sat_per_kwu(253);
+        let above_floor = FeeRate::from_sat_per_kwu(254);
+        assert_eq!(Bid::resolve(None, floor, one), Bid::Estimate(floor));
+        assert_eq!(
+            Bid::resolve(None, above_floor, one),
+            Bid::OverLimit {
+                estimate: above_floor,
+                limit: one,
+            }
+        );
+    }
+
+    #[test]
+    fn a_fee_for_a_weight_rounds_up_and_saturates() {
+        assert_eq!(FeeRate::from_sat_per_kwu(253).fee(0), Sat(0));
+        assert_eq!(FeeRate::from_sat_per_kwu(253).fee(272), Sat(69));
+        assert_eq!(FeeRate::from_sat_per_kwu(253).fee(870), Sat(221));
+        assert_eq!(FeeRate::from_sat_per_kwu(500).fee(870), Sat(435));
+        assert_eq!(FeeRate::from_sat_per_kwu(2_000).fee(870), Sat(1_740));
+        assert_eq!(
+            FeeRate::from_sat_per_kwu(u64::MAX).fee(u64::MAX),
+            Sat(u64::MAX)
+        );
+    }
+
+    fn any_sat_per_vb() -> impl Strategy<Value = SatPerVb> {
+        prop_oneof![3 => 1..=10_000_u64, 1 => 1..=u64::MAX].prop_map(sat_vb)
+    }
+
+    fn any_fee_rate() -> impl Strategy<Value = FeeRate> {
+        prop_oneof![3 => 0..=2_500_000_u64, 1 => any::<u64>()].prop_map(FeeRate::from_sat_per_kwu)
+    }
+
+    proptest! {
+        #[test]
+        fn every_positive_sat_per_vb_parses_back_from_its_digits(value in 1..=u64::MAX) {
+            prop_assert_eq!(value.to_string().parse(), Ok(sat_vb(value)));
+        }
+
+        #[test]
+        fn every_fee_rate_is_at_least_ldks_floor(kwu: u64) {
+            let rate = FeeRate::from_sat_per_kwu(kwu);
+            prop_assert_eq!(rate.sat_per_kwu(), kwu.max(FeeRate::LDK_FLOOR_SAT_PER_KWU));
+        }
+
+        #[test]
+        fn converting_sat_per_vb_matches_250_sat_per_kwu_floored_at_253(rate in any_sat_per_vb()) {
+            let expected = rate.get().saturating_mul(250).max(253);
+            prop_assert_eq!(FeeRate::from(rate).sat_per_kwu(), expected);
+        }
+
+        #[test]
+        fn bid_resolution_uses_named_else_checks_estimate_against_limit(
+            named in proptest::option::of(any_sat_per_vb()),
+            estimate in any_fee_rate(),
+            limit in any_sat_per_vb().prop_map(MaxOnchainFeeRate),
+        ) {
+            let bid = Bid::resolve(named, estimate, limit);
+            match named {
+                None if estimate > FeeRate::from(limit) => {
+                    prop_assert_eq!(bid, Bid::OverLimit { estimate, limit });
+                    prop_assert_eq!(bid.rate(), None);
+                }
+                None => {
+                    prop_assert_eq!(bid, Bid::Estimate(estimate));
+                    prop_assert_eq!(bid.rate(), Some(estimate));
+                }
+                Some(named) => {
+                    let expected = FeeRate::from(named);
+                    prop_assert_eq!(bid, Bid::Named(expected));
+                    prop_assert_eq!(bid.rate(), Some(expected));
+                }
+            }
+        }
+
+        #[test]
+        fn a_fee_is_the_least_satoshi_covering_rate_times_weight(
+            rate in any_fee_rate(),
+            weight in prop_oneof![3 => 0..=100_000_u64, 1 => any::<u64>()],
+        ) {
+            let fee = rate.fee(weight).0;
+            let product = u128::from(rate.sat_per_kwu()) * u128::from(weight);
+            if fee < u64::MAX {
+                prop_assert!(u128::from(fee) * 1_000 >= product);
+            }
+            prop_assert!(fee == 0 || u128::from(fee - 1) * 1_000 < product);
+        }
+    }
+}

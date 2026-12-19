@@ -5,6 +5,7 @@ pub mod amount;
 pub mod balance;
 pub mod error;
 pub mod fee_limit;
+pub mod fee_rate;
 pub mod invoice;
 pub mod network;
 pub mod quote;

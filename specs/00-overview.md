@@ -18,7 +18,7 @@ works on first launch without the user knowing what a channel is. Every
 mechanism below exists to match that on LDK, using LDK's released protocols
 where they are enough and the smallest extension where they are not.
 
-The wallet has four parts, each specified in its own spec as it is built:
+The wallet has six parts, each specified in its own spec as it is built:
 
 - **Liquidity**: how the wallet gets inbound capacity from the LSP and what it
   pays for it.
@@ -26,6 +26,11 @@ The wallet has four parts, each specified in its own spec as it is built:
   sees one number (spec 03).
 - **Payments**: sending and receiving over the one channel, with routes from
   Rapid Gossip Sync.
+- **Keys**: the BIP39 mnemonic, key derivation and what a restore recovers
+  from the seed alone (spec 02).
+- **Storage**: where the node's state and the wallet's records live and local
+  stores (spec 04), one running instance on a remote store (spec 05), and
+  freshness against remote rollback (spec 06).
 - **Surfaces**: a daemon serving an HTTP API, with a CLI as its client
   (spec 01), for an integrator's service or a desktop; and the library
   embedded in an app, a mobile wallet or an integrator's own.
@@ -160,17 +165,22 @@ its 1.0.
 
 The LSP never holds the user's keys, and is trusted for liveness and
 liquidity. The defaults also trust it, and others, in the ways below, and
-four of them put funds at stake (Failure Modes): until the LSP's open or
+six of them put funds at stake (Failure Modes): until the LSP's open or
 splice confirms, it could double-spend the funding and take what the
 channel holds; with no fee reserve, a received payment it does not
-settle can expire into its hands; and if the wallet stays offline past
+settle can expire into its hands; if the wallet stays offline past
 `our_to_self_delay`, the LSP could broadcast a revoked state and claim the
-channel before the wallet penalizes it. Each trust buys something the user would
+channel before the wallet penalizes it; on VSS under default
+`TakeoverOnStart`, a second concurrent or thawed instance can broadcast a
+revoked commitment before hitting a refused write or renewal; and on
+stateless VSS without a local freshness cell, a rolled-back store can
+broadcast a revoked commitment before reconnecting or against a colluding
+LSP and lose the channel balance under BOLT 5. Each trust buys something the user would
 otherwise wait for, hold or run: a receive that does not wait for a block,
-a single balance, a fast cold start, or no node of the user's own. Each row
-names what the default trusts and the section that owns it. What the
-snapshot server is trusted with, and the cost of trusting less, are
-inferred from that section, not specified:
+a single balance, a fast cold start, a stateless or serverless host, or no
+node of the user's own. Each row names what the default trusts and the
+section that owns it. What the snapshot server is trusted with, and the
+cost of trusting less, are inferred from that section, not specified:
 
 | Trust | Default | Trusting less would cost | Owner |
 | --- | --- | --- | --- |
@@ -178,6 +188,8 @@ inferred from that section, not specified:
 | The LSP does not double-spend its splice before it confirms, with the whole channel balance at stake | Locked at zero confirmations | A receive that needs a splice waits for it to confirm | Zero confirmations |
 | Someone with coins confirms a force-close, with a received payment the LSP does not settle at stake | The wallet keeps no fee reserve | Coins held on chain, outside the balance | Channel type |
 | The LSP does not broadcast a revoked state while the wallet is offline longer than ~10 days, with the channel balance at stake | `our_to_self_delay` of 1,440 blocks (equal to the LSP's `max_client_to_self_delay`) | Longer lockup for the LSP on a force-close; raising `our_to_self_delay` past the LSP's `max_client_to_self_delay` makes the wallet refuse receives needing inbound liquidity | Liquidity |
+| No second active or thawed instance broadcasts a revoked commitment before hitting a refused VSS write or renewal, with the channel balance at stake | `TakeoverOnStart` on VSS (serverless-safe; enforces one valid writer, not one running process) | Every device sharing the store configured with a persistent local `device_id` (`DeviceId` policy) or `Strict` policy (requiring explicit `--force-takeover <epoch>` after every unclean stop) | spec 05, Acquisition, lease policy and handoff |
+| The VSS server does not roll back channel state, with the channel balance at stake (when an offline HTLC timeout broadcasts before reconnecting or when the LSP colludes with the VSS operator) | Stateless VSS with no local freshness cell | A local durable `FreshnessCell` (non-volatile storage, app storage, or a file on disk), or a local SQLite store | spec 06, Default stateless mode and its hard limit |
 | The snapshot server's view of the network | Routes from a Rapid Gossip Sync snapshot | A cold start waits for gossip from peers | Routing |
 | The chain source keeps the scripts, transactions and outputs the wallet watches private | The LSP operator's Esplora server | A Bitcoin Core and an Esplora server of the user's own | Boundaries |
 
@@ -1240,7 +1252,7 @@ read on 2026-11-22 or later say so.
   `cc477bc` plus `SqliteStore` durability (`journal_mode=WAL` and
   `synchronous=FULL`, verified on open and surfaced via
   `BuildError::KVStoreDurabilityModeUnsupported`, `f7598ba`, `131a147`,
-  `a85058b`; spec 01, Evidence), `NetworkGraph::{node_count, channel_count}`
+  `a85058b`; spec 04, Evidence), `NetworkGraph::{node_count, channel_count}`
   (`57cb24e`), and `LSPS2Offer::allows_to_self_delay` (`6372e94`). The LSP's
   LDK Server stays on `8902f23`.
 - RUSTSEC-2026-0543 (2026-09-14, informational "unmaintained", no patched
@@ -1260,7 +1272,7 @@ read on 2026-11-22 or later say so.
   range is `>=0.31.0, <0.40.0` (`Cargo.toml:110`), still short of 0.41, and
   the filesystem store is at `src/builder.rs:811`. From `666399f`, in
   `c3eb0b6`, the SQLite store is on sqlite-thin instead, which builds on the
-  patched SQLite and is the wallet's default (spec 01, Start, Evidence).
+  patched SQLite and is the wallet's default (spec 04, Evidence).
 - LDK 0.3 (branch `0.3`, `19d8185`, 2026-11-16) splits the splice depth by
   contribution. `ChannelConfig::inbound_splice_min_depth` is for "a splice
   which we do not contribute any inputs or outputs to" and

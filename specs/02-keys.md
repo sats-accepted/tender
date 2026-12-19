@@ -89,7 +89,7 @@ channel open, for what that API gives from the seed alone.
   (16, 20, 24, 28 or 32 bytes) without passing through a phrase string, and
   the mnemonic and temporary phrase buffers are zeroized on drop. The daemon
   reads `mnemonic` as it starts, before the wallet takes the
-  data dir's lock (spec 01) or opens its records, so a start it refuses
+  store's lock (spec 04) or remote lease (spec 05) or opens its records, so a start it refuses
   leaves the data dir as it was. A
   file whose mode lets other users read or write it, any group or other bit
   set, refuses the start before its phrase is read, naming the file and its
@@ -200,12 +200,18 @@ state was lost:
 - **The LSP gone for good.** Nothing comes back from the channel: a
   restored wallet has no commitment to broadcast.
 
-The wallet's own records hold nothing recovery needs today: the node's
-store is the channel state, and `wallet.sqlite` holds only invoice records
-and why payments failed (spec 01). A restored wallet starts with an empty
-one, and loses that history. A record the wallet comes to keep that it
-cannot rebuild from the seed and the chain names its backup in its spec
-(AGENTS.md, "Recoverable from the seed").
+The wallet's own records under primary namespace `tender` (invoices, send
+failures, splice-ins and sends on chain, spec 04) hold no keys or custody
+material: a restored wallet starts with an empty `tender` namespace and
+loses that history, while existing balances follow the seed-only rules
+above. Losing `tender / onchain_payments` does lose the client-`id` idempotency
+ledger for sends on chain (detected at start if `tender` was wiped beside
+LDK state, spec 04; undetectable after a full store wipe and seed-only
+restore): clients must not reuse prior `id`s after store loss without
+independent confirmation, since absence on chain cannot exclude a signed or
+in-flight payment (spec 03, Failure Modes). A record the wallet comes to keep that it cannot rebuild
+from the seed and the chain names its backup in its spec (AGENTS.md,
+"Recoverable from the seed").
 
 ## Boundaries
 
@@ -217,8 +223,9 @@ numbers as BOLT 2 asks, by force-closing and broadcasting its latest
 commitment.
 
 The node's store is the wallet's channel state, kept in the data dir or in
-the store the host passed in (spec 01, Start). It has no other copy: the
-backup that makes recovery whole is an Open Question.
+the store the host passed in (spec 04). It has no other copy unless the host
+chooses a remote store such as VSS: the backup that makes recovery whole for
+local stores is an Open Question.
 
 Init, restore and show-seed are commands of the daemon's binary, not of
 the CLI: they read and write the data dir, which only the daemon's binary
@@ -424,9 +431,10 @@ cited reads the same at the wallet's pin, LDK Node `681da29` on LDK
   that sees ciphertext and its timing; a host that serves a stale version
   gets the wallet to broadcast a revoked state if it force-closes, so the
   LSP should not host it. Or peer storage, once LDK sends it, stores more
-  than 1 KiB and restores from it (Evidence). Settled with the choice of
-  LDK Node's store for good (spec 01, Open Questions, LDK Node refusing a
-  second node), before mainnet.
+  than 1 KiB and restores from it (Evidence). Spec 05 settles VSS leasing
+  and spec 06 documents the stateless rollback limit and opt-in
+  `FreshnessCell`; choosing between VSS and peer storage for mainnet backups
+  waits on mainnet readiness.
 - **The restored wallet's force-close on the harness.** The chain from a
   restore to the LSP's force-close and a `to_remote` output at a static
   script is read from code, not run. Settled by an e2e scenario that
@@ -446,8 +454,9 @@ cited reads the same at the wallet's pin, LDK Node `681da29` on LDK
   mnemonic whose mode lets other users in, but not one another user owns,
   nor one in a data dir, or a `<data_dir>` above it, whose mode lets other
   users replace it. Init and restore leave the data dir 0700, and
-  `<data_dir>` only if they create it; nothing holds either there
-  afterwards.
+  `<data_dir>` only if they create it; local SQLite starts tighten
+  `<data_dir>/<network>/` to 0700 (spec 04), while `<data_dir>` above it
+  and file ownership remain unchecked.
   Settled by checking the owner against the process's user and the data
   dir's mode, as for the file, if a case calls for it.
 - **The mobile keystore.** Which platform store holds the mnemonic and how

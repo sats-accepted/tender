@@ -316,16 +316,43 @@ Each names the resource it changed by path: `/balance`, or the send.
 
 ### Records and restarts
 
+- All operations on an on-chain send (`POST /onchain-payments` and
+  `POST /onchain-payments/{id}/bump`) are serialized per `id` across the
+  read, request comparison, record write and LDK call, so concurrent
+  requests or bumps for the same `id` cannot race a read-modify-write on
+  `onchain_payments/<id>` (Evidence).
 - The wallet records each send and each splice-in before LDK sees it:
-  - its id;
-  - LDK's `user_splice_id` for a splice;
-  - for a send, the address, the amount or `all`, the rate, and the estimate
-    it was made against (returned by `GET /onchain-payments/{id}`, spec 01);
+  - its `id`;
+  - LDK's `user_splice_id` for a splice (updated on each retry of a failed
+    splice-out), or a caller-supplied durable operation ID `(id, version)`
+    for a direct send or direct bump;
+  - for a send, the complete immutable request (`address`, `amount` or `all`,
+    explicit `fee_rate_sat_per_vb` if the request named one, and
+    `below_estimate`) for retry-equivalence checks, plus the resolved rate
+    and `estimate_sat_per_vb` the attempt was made against (returned by
+    `GET /onchain-payments/{id}`, spec 01);
   - the amount the splice adds or removes, and its fee, once LDK has built
     the contribution.
 
   A record written before LDK's call means a crash between the two leaves a
   record LDK never saw, never the reverse.
+- **Direct on-chain sends and direct RBF bumps**: upstream LDK Node's
+  `send_to_address`, `send_all_to_address` and `bump_fee_rbf` broadcast the
+  signed transaction before returning its `txid` to the caller (Evidence),
+  which would let a crash in between look unsigned on restart and allow a
+  duplicate send on retry. Instead, direct sends and direct bumps use a
+  prepare-persist-broadcast flow in our LDK Node fork (Boundaries):
+  1. under the per-`id` lock, Tender persists the unsigned intent (or pending
+     bump) in `onchain_payments/<id>` before calling LDK Node;
+  2. LDK Node builds and signs the transaction, persists the
+     `(id, version) -> (txid, fee, rate, raw_tx)` prepared-transaction record
+     **before** persisting BDK's changeset (or atomically with it) without
+     broadcasting, and returns `(txid, fee, rate)`;
+  3. Tender appends `(txid, fee, rate)` to `onchain_payments/<id>` (clearing
+     any pending-bump marker);
+  4. Tender calls LDK Node's idempotent broadcast for that prepared
+     transaction (which ensures `raw_tx` is applied to BDK if absent before
+     broadcasting).
 - Once a splice-in is signed, the wallet records its `txid`. Once a send is
   signed, and on each bump, the wallet appends that version's `txid`, fee
   and rate to the record without overwriting earlier versions, so whichever
@@ -341,11 +368,26 @@ Each names the resource it changed by path: `/balance`, or the send.
   splice of the wallet's is unlocked (for `409` refusals and `waiting`
   coins) comes from LDK's pending splices together with any in-flight
   `negotiating` record, never from the wallet's records alone.
-- At start, once it has handled the events LDK Node queued before the stop,
-  the wallet reconciles its records with the channel's pending splices:
-  - a record LDK has a splice for resumes in that splice's state;
-  - an unsigned record (`negotiating`, not already `failed`) that LDK has no
-    splice for and no queued event reported is failed as `interrupted`;
+- At start, under exclusive startup ownership before the wallet serves
+  requests (spec 04) and once it has handled the events LDK Node queued
+  before the stop, the wallet reconciles its records with the channel's
+  pending splices and LDK Node's prepared direct-send records:
+  - a splice record LDK has a pending splice for (matched by
+    `user_splice_id`) resumes in that splice's state;
+  - a direct-send or direct-bump record for which LDK Node holds a prepared
+    transaction (matched by operation ID) appends that version's `txid`, fee
+    and rate if missing, clears any pending-bump marker, ensures broadcast,
+    and resumes in `confirming`;
+  - an already-signed (`confirming`) send carrying a pending-bump marker for
+    which LDK Node holds no prepared transaction clears the pending-bump
+    marker and stays `confirming` with its existing signed version(s) (never
+    marked `failed`);
+  - an unsigned record (`negotiating`, not already `failed`) is marked
+    `failed` with `interrupted` only when LDK confirms no pending splice,
+    no queued event, and no prepared direct transaction exists for it
+    (definitely unsigned). Any send whose signed status is ambiguous or
+    whose record cannot be decoded is never marked `interrupted` and never
+    auto-retried;
   - a record that cannot be decoded is left as it is and passed over: it
     never refuses the start, stops the event loop or fails `/balance`. Any
     live splice-in whose record is missing or cannot be decoded shows in
@@ -396,7 +438,12 @@ Each names the resource it changed by path: `/balance`, or the send.
     - an on-chain wallet transaction's status by txid, confirmed conflicts
       and reorgs included;
     - the most a direct on-chain send can pay at a rate, and confirmed-only
-      coin selection on direct sends.
+      coin selection on direct sends;
+    - a caller-supplied durable operation ID on direct on-chain sends and
+      RBF bumps, persisting the operation-ID-to-transaction mapping before
+      broadcasting (with lookup by operation ID and idempotent broadcast) so
+      recovery distinguishes definitely-unsigned from signed or
+      possibly-broadcast sends.
   - rust-lightning:
     - RBF eligibility decided per splice;
     - contributions only in splices their owner initiates.
@@ -416,6 +463,7 @@ Each names the resource it changed by path: `/balance`, or the send.
 | A splice-in's negotiation fails (the LSP disconnects or aborts) | `splice_in_failed` with why; the coins show as pending again and are spliced in at the next trigger | The wallet's, on chain; LDK Node frees the coins' reservation when LDK discards the contribution (spec 00, Evidence) |
 | The daemon restarts while a splice-in or send is negotiated | A send is `failed` with `interrupted`; a splice-in's record fails, and its coins are decided on again at start | The wallet's; nothing was signed |
 | The daemon restarts after a splice is signed, before it locks | Reconciled: the splice-in or send resumes in `confirming` | The wallet's, in the channel once it locks |
+| The daemon crashes during a direct send or direct bump after LDK Node signs and persists it, before Tender records `txid` | Reconciled at start via the durable operation ID: `txid` is appended, broadcast is ensured, and the send resumes in `confirming`; never marked `interrupted` or retried as a duplicate | The amount is the recipient's once the transaction confirms; the rest stays the wallet's |
 | Coins held over the fee limit | `fee_over_limit` in `pending` with the estimate and the limit, `splice_in_held` once | The wallet's, on chain |
 | A send's resolved fee rate is over the limit, or its amount over the maximum | `422`, naming the estimate and limit, or the maximum; nothing is recorded | Nothing moved |
 | A Lightning send over the limit LDK reports for the next HTLC | Its amount alone over the limit: `422` before it is tried, naming that limit. Its amount within it but the node refusing the send as it begins: `422` naming that limit and the routing-fee limit | Nothing moved |
@@ -428,8 +476,8 @@ Each names the resource it changed by path: `/balance`, or the send.
 | A deposit is reorged out and its sender double-spends it, before the splice reaches the LSP's depth | The splice never confirms and its part leaves `pending` | Nothing of the wallet's: the deposit was never confirmed for it |
 | The same, after the LSP has locked at its depth | The channel rests on a funding that will not confirm (inference, as spec 00's double-spend row) | At risk: the LSP's, for what the wallet spent of the deposit over Lightning. The LSP's depth bounds how deep a reorg this needs |
 | The LSP and the wallet start a splice at once (quiescence tie) | Nothing: the LSP's goes first, and the wallet's waits for it | Unaffected |
-| The wallet's records are lost, the node's store kept | Sends cannot be read; a splice-in in flight shows in `uncounted`, not `pending`, until it locks | The wallet's; the records hold no funds |
-| A splice-in or on-chain send record cannot be decoded | The node still starts and `/balance` still answers; any request naming an unreadable send by `id` answers `500` naming the record, and a live splice-in whose record cannot be decoded shows in `uncounted`, not `pending`, until it locks. Unlocked-splice checks still read LDK's pending splices | The wallet's; the records hold no funds |
+| The wallet's records (`tender` namespace) are wiped, LDK Node's store kept | Detected at start: missing `tender / "" / schema_version` beside existing LDK state refuses startup (`TenderNamespaceMissing`, spec 04), blocking on-chain send retries until an explicit recovery action acknowledges ledger loss. Residual undetectable loss: selective deletion of individual `onchain_payments/<id>` keys while `schema_version` remains, or a full store wipe followed by seed-only restore | Custody of existing balances is unaffected, **but** losing `onchain_payments` is a payment-safety failure: reusing a prior `id` after ledger loss can trigger a duplicate on-chain payment, and absence of a transaction on chain cannot exclude a previously signed or in-flight payment (clients must never reuse prior `id`s after ledger loss without independent confirmation) |
+| A splice-in or on-chain send record cannot be decoded | The node still starts and `/balance` still answers; any request naming an unreadable send by `id` (read, retry or bump) answers `500` naming the record, blocking duplicate sends on an ambiguous record, and a live splice-in whose record cannot be decoded shows in `uncounted`, not `pending`, until it locks. Unlocked-splice checks still read LDK's pending splices | Custody unaffected; ambiguous sends are blocked rather than retried |
 | The LSP closes the channel while coins wait to splice in | The coins wait as `no_channel` for the next channel | The wallet's, on chain |
 
 ## Constraints
@@ -642,6 +690,18 @@ whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
   `src/wallet/mod.rs:2461, 2668`), forwarded to `bdk_wallet`'s
   `TxBuilder::exclude_below_confirmations` (`Some(1)` excludes unconfirmed
   outputs; `None`/`Some(0)` preserves upstream behavior).
+- Read on 2026-12-18 at LDK Node `cc477bc` and rust-lightning `8653ce2e1`:
+  `Wallet::send_to_address` (`src/wallet/mod.rs:2790-2840`, wrapped by
+  `OnchainPayment::send_to_address` at `src/payment/onchain.rs:87-95,
+  138-152`) and `Wallet::bump_fee_rbf` (`src/wallet/mod.rs:4547-4580`) sign
+  the transaction, persist BDK's changeset and payment store, and immediately
+  call `self.broadcaster.broadcast(tx)` before returning `Txid` to the
+  caller, with no caller-supplied operation ID. `KVStore::write`
+  (`lightning/src/util/persist.rs:289-305`) orders writes per key without a
+  compare-and-swap primitive, so LDK Node serializes read-modify-write
+  transitions under a mutation lock (`DataStore::mutate_with`,
+  `src/data_store.rs:436-476`); Tender requires equivalent per-`id`
+  serialization on `onchain_payments/<id>`.
 
 ## Open Questions
 

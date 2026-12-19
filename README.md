@@ -41,11 +41,12 @@ it with mainnet funds.
 
 ## Embedding the library
 
-An app depends on `tender-node` from git and picks LDK Node's stores and
-TLS provider by its features: `storage-sqlite` and `aws-lc-rs` by
-default, `storage-filesystem` and `storage-vss` on request. Without
-`aws-lc-rs`, the app installs a rustls provider before the start
-([spec 01, Start](specs/01-surfaces.md#start)).
+An app depends on `tender-node` from git and picks LDK Node's stores
+([spec 04](specs/04-store.md), [spec 05](specs/05-vss-lease.md),
+[spec 06](specs/06-freshness.md)) and TLS provider by its features:
+`storage-sqlite` and `aws-lc-rs` by default, `storage-filesystem` and
+`storage-vss` on request. Without `aws-lc-rs`, the app installs a rustls
+provider before the start ([spec 01, Start](specs/01-surfaces.md#start)).
 
 An app with its own TLS provider that keeps LDK Node's state in VSS, and
 so starts with `Wallet::start_with_store`:

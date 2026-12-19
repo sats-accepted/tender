@@ -402,13 +402,13 @@ refusal of <a href="#s-other-network">another network's invoice</a> cannot tell 
 either (<a href="../specs/00-overview.md#boundaries">spec 00, Boundaries</a>,
 <code class="commit">5730ca3</code>).</dd>
 <dt id="s-nfs">A data dir on a network filesystem is refused, or worse.</dt>
-<dd>Both the wallet's store (<code>wallet.sqlite</code>) and LDK Node's store
-(<code>ldk_node_data.sqlite</code>) open in SQLite WAL mode with <code>synchronous = FULL</code>
-and refuse to open if either cannot be confirmed. WAL requires shared memory and reliable file
-locking, which a network filesystem does not provide; because channel monitors live in
-<code>ldk_node_data.sqlite</code>, a broken network filesystem puts funds as well as records at
-risk (<a href="../specs/01-surfaces.md#failure-modes">spec 01, Failure Modes</a>,
-<code class="commit">06dd937</code>, <code class="commit">b5fe1f1</code>).</dd>
+<dd>Both <code>wallet.sqlite</code> (today's code) and LDK Node's <code>ldk_node_data.sqlite</code>
+open in SQLite WAL mode with <code>synchronous = FULL</code> and refuse to open if either cannot be
+confirmed. WAL requires shared memory and reliable file locking, which a network filesystem does not
+provide; because channel monitors live in <code>ldk_node_data.sqlite</code>, a broken network
+filesystem puts funds as well as records at risk. Over NFS, <code>flock</code> is also emulated with
+process-scoped <code>fcntl</code> locks (<a href="../specs/04-store.md#failure-modes">spec 04, Failure
+Modes</a>, <code class="commit">06dd937</code>, <code class="commit">b5fe1f1</code>).</dd>
 </dl>
 </div>
 <h4>Today and the spec</h4>
@@ -495,15 +495,14 @@ and no record. The wallet's fork of LDK Node adds the event, <code>PaymentReceiv
 withheld and the fee quoted (<code class="commit">595ed1c</code>,
 <code class="commit">05ff2d1</code>, <code class="commit">d09ac43</code>).</p>
 <p><strong>The record.</strong> LDK Node keeps no record of an invoice until a payment to it
-is claimable, so the wallet records each invoice it makes in its own store,
-<code>wallet.sqlite</code> in the network's directory, in the same blocking call that makes it, and tells
-the event loop to watch its deadline (<a href="../crates/node/src/store.rs"><code>store.rs</code></a>,
-<code class="commit">06dd937</code>). <code>GET /invoices/{hash}</code> reads that record, with
-why its latest payment was failed back while it is open; LDK Node's payment store says whether
-it was paid. Files per record, LDK Node's own store and the system's SQLite were each rejected
-for the wallet's store (<a href="../specs/01-surfaces.md#motivation">spec 01, Motivation</a>;
-<a href="../specs/01-surfaces.md#the-wallets-store">The wallet's store</a>;
-<code class="commit">7740303</code>).</p>
+is claimable, so the wallet records each invoice it makes in the same blocking call that makes it,
+and tells the event loop to watch its deadline (<a href="../crates/node/src/store.rs"><code>store.rs</code></a>).
+<code>GET /invoices/{hash}</code> reads that record, with why its latest payment was failed back
+while it is open; LDK Node's payment store says whether it was paid. Today's code keeps those
+records in <code>wallet.sqlite</code> in the network's directory (<code class="commit">06dd937</code>);
+<a href="../specs/04-store.md">spec 04</a> moves them into the node's <code>PaginatedKVStore</code>
+under primary namespace <code>tender</code>, reversing <code class="commit">7740303</code>
+(<a href="#d-store">Decisions</a>).</p>
 <p><strong>On the harness</strong> the LSP charges 1% and opens twice the
 capacity the payment needs. A first receive of 50,000
 sat arrives as 49,500 with 500 withheld, over one zero-conf channel with zero-fee
@@ -1106,12 +1105,72 @@ odd TLV / state tags that must drain before switching back to upstream
 <strong>Rejected:</strong> polling LDK Node's store, which never learns of a payment failed back
 before it had a record, an overcharge among them (<code class="commit">fec6e02</code>); and failure reasons in LDK Node's payment
 store, which has no record for an invoice before a payment arrives
-(<a href="../specs/01-surfaces.md#motivation">spec 01, Motivation</a>). The daemon keeps LDK
-Node's state in its SQLite store (<code>ldk_node_data.sqlite</code>); a host that embeds the library picks LDK Node's stores by
-feature and may pass one it built (<a href="../specs/01-surfaces.md#start">spec 01, Start</a>).
-The filesystem store was first forced by a security advisory on the SQLite that LDK Node's
-SQLite store bundled (<code class="commit">796c7dd</code>), which its move to sqlite-thin ended
-(<a href="../specs/01-surfaces.md#evidence">spec 01, Evidence</a>).</p>
+(<a href="../specs/01-surfaces.md#motivation">spec 01, Motivation</a>).</p>
+
+<h3 id="d-store">Storage chosen by the host, one store per wallet</h3>
+<p><strong>Chosen:</strong> the library dictates no store; each host picks a local store
+(bundled SQLite in verified <code>WAL</code> + <code>FULL</code> mode, or another local
+<code>PaginatedKVStore</code>; no external server, disk loss loses channel state unless backed up)
+or a remote VSS store (state survives losing the device; every channel update waits on the VSS
+server, which stateless hosts trust for availability and freshness by default, with an opt-in
+local durable <code>FreshnessCell</code> in the library to detect server rollback against an
+authenticated manifest). The daemon offers SQLite (default) or
+VSS, deriving the VSS <code>store_id</code> deterministically from the seed (<code>m/877'</code>)
+and network with <code>SigsAuth</code> (<code>m/877'/139'</code>), and binding each data dir via
+<code>store.mode</code>. Embedders using <code>Wallet::start_with_store</code> pass an owned
+single-session store handle and an explicit <code>LogSink</code>. In
+<a href="../specs/04-store.md">spec 04</a>, the wallet's own records live in the same
+<code>PaginatedKVStore</code> LDK Node uses under primary namespace <code>tender</code> (one store,
+one backup boundary, one single-instance rule, no <code>rusqlite</code>), with a small
+<code>open_invoices</code> namespace to bound startup reads, a durable authoritative O(1)
+<code>inbound_payments_by_hash</code> index in LDK Node for invoice reads and expiry checks, and
+<code>PaginatedKVStore::list_paginated</code> for newest-first paging. Embedders wanting LDK Node's
+pure-Rust local filesystem store call <code>Wallet::start_with_fs_store</code> behind
+<code>storage-filesystem</code>. Single-instance protection is enforced by the
+store itself: an OS file lock locally (blocking a second process), and a
+server-side <code>lease_epoch</code> with per-key sequence fencing on VSS
+(enforcing at most one valid writer at the store) paired with client-side
+<code>LeasePolicy</code> (<code>TakeoverOnStart</code> default for serverless
+hosts; opt-in <code>DeviceId</code> or <code>Strict</code> with
+<code>--force-takeover &lt;epoch&gt;</code>, requiring every device sharing the
+store to opt in; halting only on positive
+<code>LEASE_EPOCH_MISMATCH_EXCEPTION</code> evidence, never on renewal timeout,
+<a href="../specs/05-vss-lease.md">spec 05</a>) plus conditional per-key versions and sealed blob
+versions (<a href="../specs/06-freshness.md">spec 06</a>) on VSS, refusing unfenced or delayed
+stale writes and deletes while keeping unrelated non-money writes concurrent and catching
+old-blob/new-version substitution.
+<strong>Costs:</strong> single-key atomicity requires fixed write order and exclusive startup
+repair between <code>open_invoices</code> and <code>invoices</code>; a stateless VSS host with no
+<code>FreshnessCell</code> cannot detect a VSS server rolling back its own database (an opt-in
+failure-atomic <code>FreshnessCell</code> catches rollback and divergent lineage within its own
+observed history and blocks return after a marked handoff, trusting the server on a fresh device,
+an erased cell, an unmarked superseded device, or unseen sessions on another device unless its
+checkpoint is transferred); under default <code>TakeoverOnStart</code> (or whenever any second
+client starts with <code>TakeoverOnStart</code> or <code>--force-takeover</code>) a displaced
+thawed or concurrent old instance can broadcast a revoked commitment before hitting a refused write
+or renewal (and even a takeover that later fails schema or freshness verification has already fenced
+the old node); SQLite durability (<code class="commit">b5fe1f1</code>),
+<code>inbound_payments_by_hash</code>, VSS server-epoch leasing, conditional per-key versions and
+rollback detection, and direct-send operation IDs (<a href="../specs/03-balance.md#boundaries">spec 03</a>)
+require fork patches in LDK Node, <code>vss-client-ng</code> and <code>vss-server</code>.
+<strong>Rejected:</strong> offering a local filesystem store in the daemon (originally forced by
+<code>RUSTSEC-2026-0459</code> in <code class="commit">796c7dd</code>, which LDK Node's move to
+<code>sqlite-thin</code> ended; <code>SqliteStore</code> is LDK Node's default, single-file and
+indexed); <code>DELETE</code> + <code>FULL</code> or <code>DELETE</code> + <code>EXTRA</code> for
+SQLite; keeping <code>wallet.sqlite</code> beside LDK Node's store (reversing
+<code class="commit">7740303</code>, which blocked stateless hosts without a filesystem or
+<code>libsqlite3-sys</code>); manual claim (<code>manually_handle_unknown_bolt11_payments</code> +
+<code>claim_for_id</code>, which acts by hash only and gates claims and JIT funding broadcast on the
+event loop); a second wallet-owned store trait; automatic takeover on VSS TTL
+expiry; halting on <code>RenewLease</code> timeout; sending <code>global_version</code> per write
+(serializing unrelated non-money writes); relying on <code>global_version</code> alone without
+<code>lease_epoch</code>; user-configured VSS <code>store_id</code>; enforcing one instance by
+convention; a second VSS <code>store_id</code>; and the host's system SQLite. Today's code already
+runs LDK Node's SQLite store (<code>ldk_node_data.sqlite</code>, <code class="commit">292823c</code>)
+and still keeps <code>wallet.sqlite</code> beside it
+(<a href="../specs/04-store.md#motivation">spec 04</a>,
+<a href="../specs/05-vss-lease.md#motivation">spec 05</a>,
+<a href="../specs/06-freshness.md#motivation">spec 06</a>).</p>
 
 <h3 id="d-counterparty">The LSP is the only counterparty</h3>
 <p><strong>Rejected:</strong> orange-sdk, which keeps small balances in a trusted backend, Spark
@@ -1248,10 +1307,14 @@ the end of 2024 (<a href="https://blog.mutinywallet.com/mutiny-wallet-is-shuttin
 <p>Design questions no topic above holds. Each is in its spec's Open Questions with what
 would settle it.</p>
 <ul>
-<li><strong>Recovery from the seed alone.</strong> Channel state cannot be rebuilt from the
-seed, so a lost device with only the seed kept does not bring the channel back. Which backup
-the wallet keeps (LDK peer storage with the LSP, a static channel backup, or a copy elsewhere)
-needs its own spec (<a href="../specs/00-overview.md#open-questions">spec 00</a>).</li>
+<li><strong>Recovery from the seed alone, and remote-store safety.</strong> Channel state cannot
+be rebuilt from the seed, so a lost local disk with only the seed kept does not bring the channel
+back; remote VSS storage survives device loss with server-side <code>lease_epoch</code> fencing
+and explicit handoff, with stateless VSS trusting the server for freshness by default and an
+opt-in local <code>FreshnessCell</code> to catch rollback (<a href="../specs/00-overview.md#open-questions">spec 00</a>,
+<a href="../specs/02-keys.md#open-questions">spec 02</a>,
+<a href="../specs/05-vss-lease.md">spec 05</a>,
+<a href="../specs/06-freshness.md">spec 06</a>).</li>
 <li><strong>Micropayments.</strong> Every open or splice costs an on-chain transaction, and
 the LSP sets its minimum payment size at what one can pay for, so small payments cannot buy
 capacity. Settled by a spec of its own, under the rule that the LSP is the only

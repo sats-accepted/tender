@@ -45,24 +45,14 @@ send each live past the request that made them and are read back later. As
 resources each has a path, the request that makes one is a `POST` to its
 collection, and its state is a `GET` of that path.
 
-**Rejected: the wallet's records as files, one per record.** They wrote
-atomically, but each change rewrote a whole file, nothing spanned two
-records, and every query was a directory walk. A database gives
-transactions and indexes for what the wallet keeps next.
-
-**Rejected: the wallet's records in LDK Node's store.** They would follow
-LDK Node's choice of persistence and its key-value interface. The wallet's
-data is its own, kept apart whatever store LDK Node uses.
-
-**Rejected: the system's SQLite.** Linked from the host, its version would
-follow the host, not `Cargo.lock`, and the supply-chain audit could not see
-it; a mobile build bundles SQLite anyway. Bundled, one version runs
-everywhere.
-
 **Rejected: gRPC.** It needs a schema compiler and generated clients for
 every surface. HTTP with JSON bodies needs neither, and Server-Sent Events
 carry the event stream over plain HTTP; a client needs only an HTTP client
 that can dial a Unix socket.
+
+Storage choices and local locking are specified in spec 04; remote VSS
+single-instance leasing is in spec 05; VSS freshness and rollback detection
+are in spec 06.
 
 ## Behavior
 
@@ -72,8 +62,8 @@ that can dial a Unix socket.
   its start until it is stopped. No CLI command runs a node.
 - On SIGINT or SIGTERM the daemon ends its event loop, stops the node and
   exits. A signal while it starts stops the node once it has started. A
-  second signal while it starts or stops exits at once, as a kill (Failure
-  Modes).
+  second signal while it starts or stops exits at once, as a kill (spec 04,
+  Failure Modes).
 - A mobile surface embeds the library and runs its node in the app's
   process; its own spec covers when it starts and stops.
 
@@ -81,57 +71,19 @@ that can dial a Unix socket.
 
 - The wallet runs on one network, which its configuration names: `regtest`
   or `signet` (spec 00, Boundaries); any other name is refused as the
-  configuration is parsed, naming it. The data dir holds a directory for
-  each network a wallet has run on, named for it, `<data_dir>/<network>/`,
-  and everything the specs place in the data dir is in the configured
-  network's: the lock file, `mnemonic` (spec 02), `wallet.sqlite`, LDK
-  Node's log, and its store unless the host passes one of its own
-  (Start).
+  configuration is parsed, naming it. When a surface uses a local data dir,
+  the data dir holds a directory for each network a wallet has run on, named
+  for it, `<data_dir>/<network>/`, holding `mnemonic` (spec 02), LDK Node's
+  log (unless configured otherwise), `wallet.lock` and `store.mode` (which
+  serialize daemon starts across backends), and, for local SQLite, the node's
+  database (spec 04). An embedder passing a mnemonic value, a `LogSink` and
+  a remote store needs no data dir or lock file (spec 04, Choosing a store).
   A wallet never opens another network's directory, so a node's state is
-  never read on a network it was not made for. LDK Server lays its storage dir out the same way; LDK Node takes
-  the directory it is given (Evidence).
-- The wallet takes an exclusive lock on a lock file in the data dir, beside
-  its own records, before it opens them. Once its records are open it holds
-  the lock until its process ends; a start that fails before then releases
-  it. A start on a data dir whose lock is held, by a wallet in this process
-  or another, is refused, naming the lock file, before the wallet's records
-  or the node's store are read. A killed daemon leaves no lock behind
-  (Evidence).
-- The lock outlives the node's stop because a store write the node started
-  can outlive it on the runtime's blocking pool (Evidence). A stopped
-  wallet's data dir is therefore not free for another start until its
-  process has ended (Open Questions).
-- The lock is the wallet's. LDK Node takes none, so another program running
-  LDK Node on the data dir is not refused (Open Questions).
-
-### The wallet's store
-
-- The wallet keeps its own records in `wallet.sqlite` in the data dir, a
-  SQLite database apart from LDK Node's persistence. SQLite is bundled
-  through rusqlite. One build links one SQLite, so LDK Node's own SQLite
-  store, if chosen, must take the same rusqlite (Evidence).
-- The store is created mode 0600, and an existing one is made 0600 as it
-  opens; SQLite gives its `-wal` and `-shm` files the database's mode
-  (Evidence).
-- Each change is one transaction, in write-ahead-log mode with `synchronous`
-  `FULL`, so a record survives a crash once its write returns (Evidence).
-  Committed records can sit in `wallet.sqlite-wal` until a checkpoint, so
-  the store is the database with its `-wal`: a copy of one without the
-  other can lose records. Only the wallet holding the data dir's lock opens
-  it.
-- The schema is versioned by SQLite's `user_version`. A start brings an
-  older schema up to the wallet's in one transaction; a newer one, written
-  by a later wallet, refuses the start, naming both versions.
-- Schema 1 holds `invoices`, each invoice the wallet made by its payment
-  hash, with its BOLT11 text and why its latest payment was failed back,
-  and `sends`, why the latest attempt at each send failed, by its payment
-  hash. A failure is text: the reason's code as the API names it, then,
-  each after a space, what the LSP withheld and what it quoted in
-  millisatoshis where those are why, as `lsp_overcharged 2000000 1000000`.
-  A change to that text is a change to the schema.
-- Schema 2 adds `splice_ins`, each splice-in by its `user_splice_id`, and
-  schema 3 `onchain_payments`, each send on chain by its `id`, with what
-  spec 03, Records and restarts, keeps of each, written before LDK sees it.
+  never read on a network it was not made for. LDK Server lays its storage
+  dir out the same way; LDK Node takes the directory it is given (Evidence).
+- Where the node's state and the wallet's own records live, schema
+  versioning, and the local lock file are specified in spec 04; the remote
+  store lease is in spec 05; VSS freshness is in spec 06.
 
 ### The API
 
@@ -148,10 +100,11 @@ that can dial a Unix socket.
 - At start the daemon tries its socket's path. If a daemon answers, it
   refuses to start, naming the path. A socket file nothing answers on is
   removed; anything else at the path refuses the start, so a mistyped path
-  never deletes a file. The daemon does this only while it holds the data
-  dir's lock, so a second daemon of the same data dir is refused before it
-  reaches the socket. Daemons of different data dirs or networks given one
-  path can both pass it when they start together (Failure Modes).
+  never deletes a file. The daemon does this only once it holds the store's
+  single-instance lock (spec 04) or remote lease (spec 05), so a second daemon on the same
+  store is refused before it reaches the socket. Daemons of different data
+  dirs, stores or networks given one path can both pass it when they start
+  together (Failure Modes).
 - On stopping, the daemon removes its socket file.
 - The API is resources, each at its own path, read with `GET` and created
   with `POST` to its collection:
@@ -319,16 +272,12 @@ that can dial a Unix socket.
 
 ### Start
 
-- The library's start builds LDK Node's SQLite store (`ldk_node_data.sqlite`,
-  mode 0600) in the data dir, as the daemon's does, or takes a store the host
-  built, such as LDK Node's VSS store keyed from the mnemonic's entropy. If a
-  legacy `fs_store/` exists in the data dir without `ldk_node_data.sqlite`,
-  the default start refuses rather than silently opening an empty store; a
-  host reading an older filesystem store calls `start_with_fs_store`. Which
-  of LDK Node's stores the library compiles is the host's choice of the
-  library's features: `storage-sqlite`, on by default, `storage-filesystem`
-  and `storage-vss` (Evidence). The wallet's lock covers the data dir, not a
-  store passed in.
+- Store selection, store features, `LogSink` and local locking are specified
+  in spec 04 (remote VSS leasing in spec 05, freshness in spec 06). The daemon
+  offers SQLite (default) or VSS; an embedder passes an owned single-session
+  `PaginatedKVStore` and an explicit `LogSink` through
+  `Wallet::start_with_store` (or uses `Wallet::start_with_fs_store` behind
+  `storage-filesystem`).
 - The library's `aws-lc-rs` feature, on by default, gives LDK Node its
   rustls provider. A host that turns it off installs a provider before
   the start, or LDK Node refuses the build (Evidence).
@@ -369,15 +318,14 @@ listener. The CLI owns parsing commands, calling the API and rendering what
 comes back.
 
 The wallet's records of invoices, failed sends, splice-ins and sends on
-chain live in the data dir, beside the node's store unless the host passed
-its own (Start). A restore needs none
-of them (spec 02, Recovery from the mnemonic alone).
+chain live in the node's store under primary namespace `tender` (spec 04).
+A restore needs none of them (spec 02, Recovery from the mnemonic alone).
 
-The daemon's configuration names the network, the data dir, the chain
-source, the LSP, overrides of LDK's room for a new network graph, of the
-on-chain wallet's sync interval and of the defaults of the liquidity-fee,
-routing-fee and on-chain fee-rate limits and of the splice-in fee share, and
-the API socket's path. It comes from flags, each
+The daemon's configuration names the network, the store backend (SQLite or
+VSS, spec 04), its data dir, and the VSS endpoint when using VSS, the chain source, the LSP,
+overrides of LDK's room for a new network graph, of the on-chain wallet's sync
+interval and of the defaults of the liquidity-fee, routing-fee and on-chain
+fee-rate limits and of the splice-in fee share, and the API socket's path. It comes from flags, each
 of which an environment variable can set instead, and from no file: a
 service manager sets either, and each value parses into the library's own
 type. The network has no default: a wallet runs on the network it is told
@@ -396,6 +344,10 @@ the seed or other key material.
 
 ## Failure Modes
 
+Store, lock and crash-recovery failures are tabled in spec 04, Failure Modes;
+remote VSS lease failures in spec 05, Failure Modes; and rollback/freshness
+failures in spec 06, Failure Modes.
+
 | Failure | What the user sees | Who holds the funds |
 |---|---|---|
 | The daemon is not running | The CLI refuses each command, naming the socket it tried | Unaffected; nothing moved |
@@ -406,21 +358,7 @@ the seed or other key material.
 | The chain source is unreachable when the daemon starts | The daemon refuses to start, naming LDK Node's error: `Node::start` asks it for fee rates and syncs the Lightning wallet from it first (Evidence) | Unaffected; nothing moved |
 | The chain source stops answering a running daemon | The balance answers from the node's last chain view, `synced_at` saying when; the CLI warns once that is older than the age the user sets. A close the LSP tells the node of over their connection is seen; one it does not, and every confirmation, is not seen until the chain source answers | The wallet's while the outage is shorter than the `to_self_delay` the wallet set the LSP. Past it, a revoked commitment the LSP broadcast can go unpunished, and what it took becomes the LSP's (Evidence) |
 | A balance is read just after the daemon starts | The Lightning wallet syncs as the node starts; until the on-chain wallet's first background sync ends, the balance is the on-chain view the node last persisted and `synced_at` is from the run before, or null on a node's first start; the CLI warns if it is older than the age the user sets, or null | Unaffected |
-| The wallet's records are lost, the node's store kept | No invoice the wallet made can be read, open or ended, and why payments failed is gone. A payment to an open invoice is still claimed, since claiming needs no record of the wallet's (Evidence) | The wallet's, once claimed; the payer's until then |
-| An invoice's record holds something that is not one | Reading that invoice answers a `500` naming the record. The wallet records nothing to it, so a failed payment's reason is not kept, and its events still go out | Unaffected; a payment to it is still claimed |
-| The wallet's store cannot be read or written as the event loop records an event | The wallet's events stop: the event being recorded is left unhandled and replays on the next start, and `/events` answers `503` naming the record | Unaffected; a payment is still claimed, and recorded when its event replays |
-| A send's record holds something that is not a reason, or cannot be read | Reading that send answers a `500` naming the record | Unaffected; the send is the node's |
-| A send's record cannot be removed before a retry | The retry answers a `500` naming the record, and is not sent | Unaffected; nothing moved |
-| The daemon is killed, or quit with a second signal while it starts or stops | The next start resumes from what LDK Node last persisted. LDK Node writes the channel manager before the channel monitors it changed, so a kill does not leave the manager behind them (Evidence) | Unaffected |
-| The wallet's store cannot be opened, is not a database, or its upgrade fails | The daemon refuses to start, naming the store and the cause; nothing is recreated | Unaffected; nothing moved |
-| The data dir is on a network filesystem | Both `wallet.sqlite` and LDK Node's `ldk_node_data.sqlite` use WAL mode with `synchronous = FULL` and refuse to open when either cannot be confirmed; a network filesystem may still fail to open or corrupt/lose records because WAL does not work over one (Evidence) | At risk: the wallet's records and funds (channel monitors live in `ldk_node_data.sqlite`) when running on SQLite |
-| The wallet's store has a newer schema than the wallet knows | The daemon refuses to start, naming both versions | Unaffected; nothing moved |
-| A second daemon starts on the same data dir and network | It refuses to start, naming the data dir's lock file | Unaffected; nothing moved |
-| Two daemons of different data dirs or networks, given one socket path, start together | One of them can replace the other's socket file; the CLI reaches only the daemon that bound last. When the other stops, it removes that socket file, and neither is reachable | Unaffected; each daemon has its own network's directory |
-| A host starts a second wallet in its own process on a data dir on NFS | Nothing refuses it (Evidence) | At risk: two nodes write one store (inference) |
-| A program other than the wallet runs LDK Node on the data dir while the wallet does | Nothing refuses it (Evidence) | At risk: two nodes write one store, each over the other's channel state (inference; Open Questions) |
-| A data dir's wallet starts on another node store than the one it last ran on: a host's store after SQLite, or the reverse | Starting the default SQLite store when a legacy `fs_store/` exists without `ldk_node_data.sqlite` is refused before opening the store; other switches (such as a host's store after SQLite, or the reverse) are not refused, so LDK Node builds a node with the same keys and none of the channels, and the wallet's records name payments that node does not know (inference) | As when the data dir is lost (spec 02, Failure Modes), the old store kept |
-| A host passes one store of its own, such as one VSS store id, to two wallets running at once | Nothing refuses it: the lock covers the data dir, not a store passed in (Start) | At risk: two nodes write one store, each over the other's channel state (inference; Open Questions) |
+| Two daemons of different stores or networks, given one socket path, start together | One of them can replace the other's socket file; the CLI reaches only the daemon that bound last. When the other stops, it removes that socket file, and neither is reachable | Unaffected; each daemon has its own store |
 | A send to an invoice of another network | Refused with `422` before the node sees it, naming the invoice's currency, as BOLT 11's prefix gives it (`tbs` of `lntbs`), and the wallet's network | Unaffected; nothing moved |
 | A client falls behind the event stream | It is told so and disconnected; it reconnects and reads again | Unaffected |
 
@@ -433,61 +371,14 @@ the seed or other key material.
 ## Evidence
 
 Read on 2026-11-17, except unix(7) on socket permissions, read on
-2026-11-18, and the entries on LDK Node's cancelled writes, tokio's
-shutdown, std's file lock, flock(2) and fcntl_locking(2), the XDG Base
-Directory Specification, unix(7) on a socket path's size, the HTTP crates,
-RFCs 9110, 9457 and 7493, LDK's claim window, LDK Node's LSPS2 errors and
-its BOLT11 send, read on 2026-11-19, and the lines cited at LDK Node
-`5138502`, read on 2026-11-26.
+2026-11-18, and the entries on the XDG Base Directory Specification, unix(7)
+on a socket path's size, the HTTP crates, RFCs 9110, 9457 and 7493, LDK's
+claim window, LDK Node's LSPS2 errors and its BOLT11 send, read on
+2026-11-19, and the lines cited at LDK Node `5138502`, read on 2026-11-26.
+Evidence on LDK Node's stores, SQLite and the lock lives in spec 04, Evidence;
+on VSS leasing in spec 05, Evidence; and on VSS versioning and freshness in
+spec 06, Evidence.
 
-- A channel manager read back behind its channel monitors force-closes
-  those channels: "If the deserialized version is out-of-date compared to
-  the [`ChannelMonitor`] ... those channels will be force-closed based on
-  the `ChannelMonitor` state" (`ChannelManager` docs, "# Persistence",
-  `lightning/src/ln/channelmanager.rs:2753-2769` at `d7a9806`).
-- LDK Node builds its `ChainMonitor` deferred
-  (`ChainMonitor::new_async_beta(..., true)`, `src/builder.rs:2090-2102` at
-  `ef03aee`). Deferred, monitor updates "are queued internally and must be
-  flushed by the caller", which "allows the caller to ensure that the
-  [`ChannelManager`] is persisted before its associated monitors, avoiding
-  the risk of force closures from a crash between monitor and channel
-  manager persistence" (`lightning/src/chain/chainmonitor.rs:405-421` at
-  `d7a9806`). LDK's background processor writes the manager, then flushes
-  the monitor operations queued before it
-  (`lightning-background-processor/src/lib.rs:1133-1150` at `d7a9806`).
-- Neither LDK Node `ef03aee` nor lightning-persister `d7a9806` locks its
-  storage dir: `build_with_fs_store` opens `fs_store` under it with no lock
-  (`src/builder.rs:811-819`), and neither `src/` calls `flock`, `try_lock`
-  or `lock_exclusive` on a file.
-- LDK Node can stop while a store write it started is still running. Its
-  channel monitor writes are spawned through `RuntimeSpawner`
-  (`MonitorUpdatingPersisterAsync`, `lightning/src/util/persist.rs:1267-1329`
-  at `d7a9806`), as cancellable tasks (`src/runtime.rs:117-142`, `397-411`
-  at `ef03aee`), and `stop` cancels those (`src/lib.rs:1020` at `5138502`).
-  A write task polled before the stop has already handed the write, with
-  a clone of the filesystem store's inner state, to `spawn_blocking`,
-  which a cancelled task does not stop
-  (`lightning-persister/src/fs_store/common.rs:663-689`
-  at `d7a9806`).
-- tokio 1.54.1, `Runtime`, "# Shutdown": "Blocking functions spawned through
-  [`Runtime::spawn_blocking`] keep running until they return. The thread
-  initiating the shutdown blocks until all spawned work has been stopped.
-  This can take an indefinite amount of time. The `Drop` implementation
-  waits forever for this"
-  (`src/runtime/runtime.rs:30-44`). Inference: once the daemon's runtime has
-  shut down, no write the node started is still running.
-- std `File::try_lock` (stable since 1.89.0) "currently corresponds to the
-  `flock` function on Unix with the `LOCK_EX` and `LOCK_NB` flags"
-  (`library/std/src/fs.rs`, the toolchain in `flake.nix`). flock(2) (Linux
-  man-pages 6.20, 2026-02-08): the lock "is released either by an explicit
-  `LOCK_UN` operation ... or when all such file descriptors have been
-  closed", and a second descriptor for the same file, in the same process,
-  "may be denied by a lock that the calling process has already placed via
-  another file descriptor". On Linux it is denied, which the wallet's tests
-  check, except over NFS: there flock is emulated with fcntl(2) record
-  locks (flock(2), "NFS details"), which "are associated with the process"
-  (fcntl_locking(2), Linux man-pages 6.20), so a second start in the same
-  process is not refused.
 - LDK claims a payment to an invoice it made until "highest_seen_timestamp
   + invoice_expiry_delta_secs as u64 + 7200", since it adds "two hours
   here as a buffer to ensure we absolutely never fail a payment too early"
@@ -518,61 +409,11 @@ its BOLT11 send, read on 2026-11-19, and the lines cited at LDK Node
   (`LSPS2_GETINFO_REQUEST_EXPIRY`, `src/liquidity/service/lsps2.rs:48` at
   `ed9f725`, as at `5138502` and `98e4856`;
   24 hours at `179b4b2`, extended in `cb8f52f`).
-- rusqlite 0.41.1 with its `bundled` feature builds `libsqlite3-sys` 0.39.1,
-  which bundles SQLite 3.54.1 (`sqlite3/sqlite3.h:149`), both crates under
-  MIT; read 2026-11-20. RUSTSEC-2026-0459 lists `libsqlite3-sys`
-  `>= 0.39.0` as patched (advisory-db, `crates/libsqlite3-sys/
-  RUSTSEC-2026-0459.md`, read 2026-11-20). Through `hashlink` and
-  `hashbrown`, rusqlite brings `foldhash` 0.2.0, under Zlib.
-- SQLite 3.54.1's Unix VFS creates a WAL or journal file "using the same
-  permissions as the associated database file" (`findCreateFileMode`,
-  `sqlite3/sqlite3.c:47092` in `libsqlite3-sys` 0.39.1), and opens the
-  `-shm` file with the database's `st_mode & 0777` (`unixOpenSharedMemory`,
-  `sqlite3.c:45688`).
-- Cargo links one package per `links` key, and `libsqlite3-sys` declares
-  `links = "sqlite3"`. LDK Node `ef03aee`'s `storage-sqlite` takes rusqlite
-  `>=0.31.0, <0.40.0` (`Cargo.toml:110`), so it cannot build beside rusqlite
-  0.41 until the fork moves to it (spec 00, Evidence).
-- LDK Node `c3eb0b6` (read 2026-12-16) builds its filesystem store behind
-  `storage-filesystem` (`build_with_fs_store`, `src/builder.rs:857-866`),
-  its SQLite one behind `storage-sqlite` (`build`, `774-775`) and its VSS
-  one behind `storage-vss` (`build_with_vss_store*`, `885-986`), and any
-  `PaginatedKVStore` the caller built with no feature
-  (`build_with_store`, `988-994`). Its `storage-sqlite` takes sqlite-thin
-  0.1.0 (`Cargo.toml:104`, from `666399f`), which takes `libsqlite3-sys`
-  `>=0.28.0`, so it builds beside rusqlite 0.41 on one `libsqlite3-sys`,
-  0.39.1. `VssStoreBuilder::new` takes the node's entropy, the URL, a store
-  id and the network (`src/io/vss_store.rs:991-995`). `NodeEntropy` prints
-  as `NODE ENTROPY` in both `Display` and `Debug`
-  (`src/entropy.rs:115-125`). With no rustls `CryptoProvider` installed
-  and its `aws-lc-rs` feature off, a build fails with
-  `BuildError::TlsCryptoProviderMissing` (`src/builder.rs:247-251,
-  1615-1618`).
-- Read 2026-12-18, at LDK Node `a85058b` (`f7598ba`, `131a147`).
-  `Builder::build` opens `SqliteStore` at `ldk_node_data.sqlite`
-  (`src/builder.rs:792-807`, `SQLITE_DB_FILE_NAME` at
-  `src/io/sqlite_store/mod.rs:35`). `SqliteStore` creates a new file mode
-  `0600` on Unix without tightening an existing one (`mod.rs:402-411`), sets
-  `PRAGMA main.journal_mode = 'wal'` and `PRAGMA main.synchronous = 'FULL'`
-  before reading `user_version` or running migrations, reads both effective
-  values back, and refuses to open with an `io::Error` wrapping
-  `DurabilityModeError` when either differs (`configure_durability`,
-  `src/io/sqlite_store/mod.rs:59-99, 134-166, 419`). On the default path,
-  `Builder::build` maps `DurabilityModeError` to
-  `BuildError::KVStoreDurabilityModeUnsupported { pragma, requested,
-  effective }` and other setup failures to `BuildError::KVStoreSetupFailed`
-  (`src/builder.rs:256-263, 797-805, 2905-2934`).
-- SQLite's write-ahead log: "The WAL file is part of the persistent state of
-  the database and should be kept with the database if the database is
-  copied or moved", and "WAL does not work over a network filesystem"
-  (https://sqlite.org/wal.html, read 2026-11-20).
-- SQLite's `PRAGMA synchronous`, in WAL mode: with `FULL`, "an additional
-  sync operation of the WAL file happens after each transaction commit",
-  which "helps ensure that transactions are durable across a power loss";
-  with `NORMAL`, "a transaction committed in WAL mode with
-  synchronous=NORMAL might roll back following a power loss or system
-  crash" (https://sqlite.org/pragma.html#pragma_synchronous, read
-  2026-11-20).
+- LDK Node `c3eb0b6` (read 2026-12-16): `NodeEntropy` prints as
+  `NODE ENTROPY` in both `Display` and `Debug` (`src/entropy.rs:115-125`).
+  With no rustls `CryptoProvider` installed and its `aws-lc-rs` feature off,
+  a build fails with `BuildError::TlsCryptoProviderMissing`
+  (`src/builder.rs:247-251, 1615-1618`).
 - LDK Node syncs in the background by default: `EsploraSyncConfig::default`
   sets `background_sync_config: Some(BackgroundSyncConfig::default())`
   (`src/config.rs:768-777` at `7baa665`, read 2026-12-14), every 30 s for
@@ -731,17 +572,6 @@ its BOLT11 send, read on 2026-11-19, and the lines cited at LDK Node
   service on another machine than the daemon's (spec 00, Motivation) would
   be one. Settled by a surface that needs one, with how it authenticates; a
   macaroon over TCP is the candidate.
-- **LDK Node refusing a second node.** The wallet's lock refuses a second
-  wallet, not another program running LDK Node on the data dir. The daemon
-  runs LDK Node's SQLite store, and a host may run the filesystem store or
-  pass another (Start). Settled by a store-level lock upstream (in LDK
-  Node's `SqliteStore` and, for filesystem users, lightning-persister's
-  `FilesystemStoreV2`).
-- **Starting again in one process.** The lock is released only when the
-  process ends, so a host cannot start a wallet on the same data dir twice
-  in one process, as a mobile surface that stops its node in the background
-  may need to. Settled by a release the host calls once the runtime the node
-  ran on has shut down (Evidence), when a surface needs one.
 - **Reasons LDK Node loses.** The fork reports `Other` for a payment
   replayed after a restart, and for the later parts of a refused multi-part
   payment (spec 00, Evidence on the fork). Settled by the fork's upstream

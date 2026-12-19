@@ -9,7 +9,9 @@ use ldk_node::bitcoin::secp256k1::PublicKey;
 use ldk_node::lightning::ln::msgs::SocketAddress;
 use ldk_node::logger::LogLevel;
 use tender_core::fee_limit::{MaxLiquidityFee, MaxRoutingFee};
+use tender_core::fee_rate::MaxOnchainFeeRate;
 use tender_core::network::Network;
+use tender_core::splice_in::MaxSpliceInFeeShare;
 use tender_core::to_self_delay::ToSelfDelay;
 
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
@@ -538,6 +540,8 @@ pub struct Settings {
     pub our_to_self_delay: ToSelfDelay,
     pub max_liquidity_fee: MaxLiquidityFee,
     pub max_routing_fee: Option<MaxRoutingFee>,
+    pub max_onchain_fee_rate: MaxOnchainFeeRate,
+    pub max_splice_in_fee_share: MaxSpliceInFeeShare,
 }
 
 impl fmt::Display for Settings {
@@ -565,7 +569,18 @@ impl fmt::Display for Settings {
         }
         write!(f, ", at most {}", self.max_liquidity_fee)?;
         self.max_routing_fee
-            .map_or(Ok(()), |fee| write!(f, " and {fee} by default"))
+            .map_or(Ok(()), |fee| write!(f, " and {fee} by default"))?;
+        if self.max_onchain_fee_rate != MaxOnchainFeeRate::default() {
+            write!(f, ", max on-chain fee rate {}", self.max_onchain_fee_rate)?;
+        }
+        if self.max_splice_in_fee_share != MaxSpliceInFeeShare::default() {
+            write!(
+                f,
+                ", max splice-in fee share {}",
+                self.max_splice_in_fee_share
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -753,6 +768,8 @@ mod tests {
             our_to_self_delay: ToSelfDelay::default(),
             max_liquidity_fee: MaxLiquidityFee::default(),
             max_routing_fee: None,
+            max_onchain_fee_rate: MaxOnchainFeeRate::default(),
+            max_splice_in_fee_share: MaxSpliceInFeeShare::default(),
         };
         let shown = settings.to_string();
         assert!(
@@ -764,16 +781,26 @@ mod tests {
         assert!(!shown.contains("logs to"), "{shown}");
         assert!(!shown.contains("on-chain sync"), "{shown}");
         assert!(!shown.contains("to_self_delay"), "{shown}");
+        assert!(!shown.contains("max on-chain fee rate"), "{shown}");
+        assert!(!shown.contains("max splice-in fee share"), "{shown}");
         let with_facade = Settings {
             onchain_sync_interval: Some(OnchainSyncInterval::new(10).unwrap()),
             log: LogSink::Facade,
             our_to_self_delay: ToSelfDelay::new(288).unwrap(),
+            max_onchain_fee_rate: "10".parse().unwrap(),
+            max_splice_in_fee_share: "20".parse().unwrap(),
             ..settings
         };
         assert!(
             with_facade.to_string().contains(
                 ", on-chain sync every 10 s, logs to log facade, to_self_delay 288 blocks, at most"
             ),
+            "{with_facade}"
+        );
+        assert!(
+            with_facade
+                .to_string()
+                .ends_with(", max on-chain fee rate 10 sat/vB, max splice-in fee share 20%"),
             "{with_facade}"
         );
     }

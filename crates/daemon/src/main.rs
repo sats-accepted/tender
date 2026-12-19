@@ -416,6 +416,8 @@ mod tests {
                 our_to_self_delay: tender_node::ToSelfDelay::default(),
                 max_liquidity_fee: tender_core::fee_limit::MaxLiquidityFee::default(),
                 max_routing_fee: None,
+                max_onchain_fee_rate: tender_node::MaxOnchainFeeRate::default(),
+                max_splice_in_fee_share: tender_node::MaxSpliceInFeeShare::default(),
             },
             socket: dir.join("tenderd.sock").try_into().unwrap(),
         };

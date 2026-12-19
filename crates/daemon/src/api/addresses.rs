@@ -97,6 +97,8 @@ mod tests {
             our_to_self_delay: ToSelfDelay::default(),
             max_liquidity_fee: MaxLiquidityFee::default(),
             max_routing_fee: None,
+            max_onchain_fee_rate: tender_node::MaxOnchainFeeRate::default(),
+            max_splice_in_fee_share: tender_node::MaxSpliceInFeeShare::default(),
         };
         let mnemonic = Mnemonic::create(&data_dir.network_dir(settings.network)).unwrap();
         let runtime = tokio::runtime::Builder::new_multi_thread()

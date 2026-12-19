@@ -7,12 +7,13 @@ use tender_node::{
     Balance, BalanceReport, Bolt11Invoice, BuildError, Channel, ChannelId, CreationError, Currency,
     DEFAULT_EXPIRY_SECS, EntropyError, ErrorKind, EsploraLimits, EsploraSyncConcurrency,
     EsploraUrl, FailedBack, Invoice, InvoiceEnd, InvoiceError, InvoiceState, LogFilePath, LogLevel,
-    LogSink, Lsp, MaxLiquidityFee, MaxRoutingFee, Mnemonic, Msat, Network, NetworkGraphCapacity,
-    NodeEntropy, NodeError, NotFailedBack, NotMsat, NotNetwork, OnchainSyncInterval, Paid,
-    ParseInvoiceError, ParseOrSemanticError, PayError, Payment, PaymentHash, PaymentSizes, Ppm,
-    PublicKey, QuoteRefusal, ReceiveError, RecordDecodeError, Refusal, RgsTimeout, RgsUrl, SendEnd,
-    SendState, Settings, SocketAddress, SocketAddressParseError, StartError, ToSelfDelay,
-    TxPrevoutBudget, Wallet, WalletEvent, bip39, bitcoin, ldk_network,
+    LogSink, Lsp, MaxLiquidityFee, MaxOnchainFeeRate, MaxRoutingFee, MaxSpliceInFeeShare, Mnemonic,
+    Msat, Network, NetworkGraphCapacity, NodeEntropy, NodeError, NotFailedBack, NotMsat,
+    NotNetwork, OnchainSyncInterval, Paid, ParseInvoiceError, ParseOrSemanticError, PayError,
+    Payment, PaymentHash, PaymentSizes, Ppm, PublicKey, QuoteRefusal, ReceiveError,
+    RecordDecodeError, Refusal, RgsTimeout, RgsUrl, SendEnd, SendState, Settings, SocketAddress,
+    SocketAddressParseError, StartError, ToSelfDelay, TxPrevoutBudget, Wallet, WalletEvent, bip39,
+    bitcoin, ldk_network,
 };
 
 fn match_public_errors(
@@ -123,6 +124,8 @@ fn settings_and_public_api_types_are_accessible_from_tender_node_alone() {
             total: Some(Msat(100_000)),
         },
         max_routing_fee: Some(MaxRoutingFee(Msat(5_000))),
+        max_onchain_fee_rate: MaxOnchainFeeRate::default(),
+        max_splice_in_fee_share: MaxSpliceInFeeShare::default(),
     };
     assert_eq!(ldk_network(settings.network), bitcoin::Network::Regtest);
 

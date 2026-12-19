@@ -9,8 +9,9 @@ use tender_core::amount::{Msat, Ppm};
 use tender_core::fee_limit::{MaxLiquidityFee, MaxRoutingFee};
 use tender_core::network::Network;
 use tender_node::{
-    DataDir, EsploraLimits, EsploraUrl, LogSink, Lsp, NetworkDir, NetworkGraphCapacity,
-    OnchainSyncInterval, PublicKey, RgsUrl, Settings, SocketAddress, ToSelfDelay,
+    DataDir, EsploraLimits, EsploraUrl, LogSink, Lsp, MaxOnchainFeeRate, MaxSpliceInFeeShare,
+    NetworkDir, NetworkGraphCapacity, OnchainSyncInterval, PublicKey, RgsUrl, Settings,
+    SocketAddress, ToSelfDelay,
 };
 
 use crate::socket::{SocketPath, SocketPathError};
@@ -139,6 +140,13 @@ pub struct Config {
     /// limit [default: 1% of the amount plus 50 sat]
     #[arg(long, env = "TENDER_MAX_ROUTING_FEE_MSAT")]
     max_routing_fee_msat: Option<u64>,
+    /// The highest on-chain fee rate the wallet bids on its own, in whole sat/vB [default: 25]
+    #[arg(long, env = "TENDER_MAX_ONCHAIN_FEE_RATE_SAT_PER_VB")]
+    max_onchain_fee_rate_sat_per_vb: Option<MaxOnchainFeeRate>,
+    /// The largest share of a splice-in's coins its fee may take, in whole percent (1..=99)
+    /// [default: 30]
+    #[arg(long, env = "TENDER_MAX_SPLICE_IN_FEE_PERCENT")]
+    max_splice_in_fee_percent: Option<MaxSpliceInFeeShare>,
     /// Seconds between background syncs of the on-chain wallet, at least 10 [default: LDK Node's 80]
     #[arg(long, env = "TENDER_ONCHAIN_SYNC_INTERVAL_SECS")]
     onchain_sync_interval_secs: Option<OnchainSyncInterval>,
@@ -210,6 +218,8 @@ impl Config {
                 max_routing_fee: self
                     .max_routing_fee_msat
                     .map(|msat| MaxRoutingFee(Msat(msat))),
+                max_onchain_fee_rate: self.max_onchain_fee_rate_sat_per_vb.unwrap_or_default(),
+                max_splice_in_fee_share: self.max_splice_in_fee_percent.unwrap_or_default(),
             },
             socket,
         })
@@ -270,6 +280,8 @@ mod tests {
             "--max-liquidity-fee-msat=1000000",
             "--max-liquidity-fee-ppm=50000",
             "--max-routing-fee-msat=5000",
+            "--max-onchain-fee-rate-sat-per-vb=12",
+            "--max-splice-in-fee-percent=15",
             "--graph-capacity-nodes=1000",
             "--graph-capacity-channels=4000",
             "--onchain-sync-interval-secs=10",
@@ -301,6 +313,8 @@ mod tests {
                     total: Some(Msat(1_000_000)),
                 },
                 max_routing_fee: Some(MaxRoutingFee(Msat(5_000))),
+                max_onchain_fee_rate: "12".parse().unwrap(),
+                max_splice_in_fee_share: "15".parse().unwrap(),
             }
         );
     }
@@ -553,5 +567,35 @@ mod tests {
             parsed(&without).err().unwrap().kind(),
             ErrorKind::MissingRequiredArgument
         );
+    }
+
+    #[test]
+    fn onchain_fee_rate_and_splice_in_share_default_and_refuse_invalid_overrides() {
+        let defaults = with(&[]).daemon(Some("/run/user/1000".into())).unwrap();
+        assert_eq!(
+            defaults.settings.max_onchain_fee_rate,
+            MaxOnchainFeeRate::default()
+        );
+        assert_eq!(
+            defaults.settings.max_splice_in_fee_share,
+            MaxSpliceInFeeShare::default()
+        );
+
+        for flag in [
+            "--max-onchain-fee-rate-sat-per-vb=0",
+            "--max-onchain-fee-rate-sat-per-vb=1.5",
+            "--max-splice-in-fee-percent=0",
+            "--max-splice-in-fee-percent=100",
+            "--max-splice-in-fee-percent=30%",
+        ] {
+            let mut args = required();
+            args.push(flag.to_string());
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            assert_eq!(
+                parsed(&args).err().unwrap().kind(),
+                ErrorKind::ValueValidation,
+                "{flag}"
+            );
+        }
     }
 }

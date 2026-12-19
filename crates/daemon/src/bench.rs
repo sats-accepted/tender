@@ -337,6 +337,8 @@ async fn bench_http_endpoints(
         our_to_self_delay: tender_node::ToSelfDelay::default(),
         max_liquidity_fee: MaxLiquidityFee::default(),
         max_routing_fee: None,
+        max_onchain_fee_rate: tender_node::MaxOnchainFeeRate::default(),
+        max_splice_in_fee_share: tender_node::MaxSpliceInFeeShare::default(),
     };
     let wallet = Arc::new(
         Wallet::start(&settings, &data_dir, mnemonic, runtime)

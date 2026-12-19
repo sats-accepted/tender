@@ -64,9 +64,11 @@ pub use tender_core::amount::{Msat, NotMsat, Ppm};
 pub use tender_core::balance::Balance;
 pub use tender_core::error::ErrorKind;
 pub use tender_core::fee_limit::{MaxLiquidityFee, MaxRoutingFee};
+pub use tender_core::fee_rate::{MaxOnchainFeeRate, NotSatPerVb, SatPerVb, SatPerVbZero};
 pub use tender_core::invoice::{DEFAULT_EXPIRY_SECS, Paid};
 pub use tender_core::network::{Network, NotNetwork};
 pub use tender_core::quote::{PaymentSizes, Refusal as QuoteRefusal};
+pub use tender_core::splice_in::{FeeShareOutOfRange, MaxSpliceInFeeShare, NotFeeShare};
 pub use tender_core::to_self_delay::{ToSelfDelay, ToSelfDelayTooLow};
 use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::task::{JoinError, JoinHandle};
@@ -791,6 +793,8 @@ mod tests {
             our_to_self_delay: ToSelfDelay::default(),
             max_liquidity_fee: MaxLiquidityFee::default(),
             max_routing_fee: None,
+            max_onchain_fee_rate: MaxOnchainFeeRate::default(),
+            max_splice_in_fee_share: MaxSpliceInFeeShare::default(),
         }
     }
 

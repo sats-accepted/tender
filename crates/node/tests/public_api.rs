@@ -102,6 +102,8 @@ fn settings_and_public_api_types_are_accessible_from_tender_node_alone() {
             TxPrevoutBudget::new(TxPrevoutBudget::MIN_BYTES).unwrap(),
             TxPrevoutBudget::MIN_BYTES,
         )
+        .unwrap()
+        .with_max_response_bytes(1_048_576)
         .unwrap(),
         onchain_sync_interval: Some(OnchainSyncInterval::new(10).unwrap()),
         log: LogSink::File {

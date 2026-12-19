@@ -383,10 +383,19 @@ script, so whoever pays one of the wallet's scripts adds to what it
 downloads, and a history page holds each transaction as JSON, which has
 no consensus bound: one standard transaction can take about 6.9 MB of
 it. BDK fails the whole sync when one script's history fails, so a cap
-on JSON would let any payer stop the on-chain wallet from syncing, and
-the wallet sets none (Evidence). It takes each transaction raw instead,
-at most 4,000,000 bytes by consensus, and reads the history pages only
-for txids, status and prevouts, streamed. It caps a raw body at 4 MiB;
+on JSON would let any payer stop the on-chain wallet from syncing if
+history pages were read under it. The wallet leaves LDK Node's
+`EsploraResponseLimits::max_response_size` unset by default (Evidence). It
+takes each transaction raw instead,
+at most 4,000,000 bytes by consensus, and reads the history pages and
+single-transaction summaries only for txids, status and prevouts,
+streamed. Because those payer-inflatable bodies bypass
+`max_response_size` under `EsploraTxSource::Raw` and are bounded by the
+history budgets instead, `EsploraLimits::with_max_response_bytes` (unset by
+default, mapping to `EsploraResponseLimits::max_response_size`) lets a host
+with limited memory bound the remaining fixed-shape GET JSON, text and hex
+responses in both Esplora clients (Evidence). The wallet caps a raw body at
+4 MiB;
 follows no redirect, which could lead to another host; keeps 512 bytes
 of an error body, which reaches its logs; and keeps at most 4 MiB of one
 transaction's prevouts and 16 MiB of a page's. No standard transaction's
@@ -400,7 +409,10 @@ per-page prevout budgets) are the library's defaults, and its settings let
 an embedder with less memory tighten them within safety floors: 1 to 64
 parallel requests (LDK Node's clamp bounds), at least 640 KiB (655,360 B)
 per transaction so no standard transaction can trip the sync failure, and a
-page budget at least as large as the per-transaction one (Evidence).
+page budget at least as large as the per-transaction one, plus an optional
+`EsploraLimits::with_max_response_bytes` cap of at least 64 KiB (65,536 B),
+well above `GET /blocks`' 4-6 KiB summary page so a misconfigured cap
+cannot pass start and fail every on-chain sync (Evidence).
 
 The wallet runs on the network its configuration names, regtest or a
 signet (spec 01, The data dir). Any signet: every signet has one genesis
@@ -1050,7 +1062,40 @@ read on 2026-11-22 or later say so.
   `bdk_chain` and `bdk_core` from the same rev. LDK Node `c3eb0b6` takes
   them through `EsploraSyncConfig::onchain_wallet_tx_source`,
   `onchain_wallet_sync_concurrency` and `response_limits`, defaulting to
-  JSON, 4 requests and no limits, as before. Read 2026-12-16.
+  JSON, 4 requests and no limits, as before. Read 2026-12-16. Verified
+  2026-12-20 at LDK Node `f6de704`, bdk `1028b3f`, esplora-client
+  `1dcd91d` / `6ad2278`, and `lightning-transaction-sync` from the
+  rust-lightning fork rev `5db304c7b`:
+  LDK Node forwards all six `response_limits` fields to the on-chain
+  client (`bdk_client_builder`, `src/chain/esplora.rs:584-607`) and the
+  first four (`max_redirects`, `max_raw_response_size`,
+  `max_response_size`, `max_error_message_len`) to the Lightning client
+  (`ldk_client_builder`, `src/chain/esplora.rs:610-631`). Under
+  `EsploraTxSource::Raw`, `bdk_esplora` reads script history via
+  `scripthash_history` (`async_ext.rs:409-415`) and transaction summaries
+  via `get_tx_summary` (`async_ext.rs:605-609`), both routed through
+  chunk-streamed `read_history` (`1dcd91d` `src/async.rs:549-587, 590-619`)
+  which does not check `max_response_size`, and fetches raw transactions
+  via `get_tx` under `max_raw_response_size` (`async_ext.rs:584`, `1dcd91d`
+  `src/async.rs:134-146, 316-318`). The only endpoints reading under
+  `max_response_size` are fixed-shape or logarithmic in block transaction
+  count: `/blocks` (`async_ext.rs:236-245`, `1dcd91d` `:709-719`, 10-15
+  `BlockInfo` header summaries, ~4-6 KiB),
+  `/block-height/:h` (`async_ext.rs:273`, `1dcd91d` `:466-470`),
+  `/tx/:txid/outspend/:vout` (`async_ext.rs:671`, `1dcd91d` `:395-402`;
+  `rust-lightning` `5db304c7b` `lightning-transaction-sync/src/esplora.rs:312`,
+  `6ad2278` `:467-474`), `/fee-estimates` (`ldk-node`
+  `src/chain/esplora.rs:394`, `1dcd91d` `:649-651`), `/blocks/tip/hash`
+  (`esplora.rs:101, 126, 197`, `6ad2278` `:545-549`), `/block/:hash/header`
+  (`esplora.rs:275`, `6ad2278` `:421-424`), `/block/:hash/status`
+  (`esplora.rs:276, 393, 429`, `6ad2278` `:431-434`), and
+  `/tx/:txid/merkleblock-proof` (`esplora.rs:351`, `6ad2278` `:457-460`,
+  one-tx BIP 37 `MerkleBlock`, <= ~1.3 KiB hex in a 4M WU block).
+  `EsploraLimits::with_max_response_bytes` enforces a 64 KiB (65,536 B)
+  floor above `/blocks` with headroom for extra server fields so a cap
+  cannot pass start and fail every on-chain sync. (`submit_package` in
+  `1dcd91d` `src/async.rs:421-449` calls `response.json()` directly and
+  does not apply `max_response_size` to its 2xx body.)
 - With zero-fee commitments on, LDK Node's Esplora chain source submits a
   dummy TRUC package at start and fails the start on any error: a 404 is
   `ChainSourceNotSupported`, anything else `ConnectionFailed`

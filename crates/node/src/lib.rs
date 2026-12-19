@@ -215,7 +215,7 @@ fn esplora_sync_config(
         response_limits: EsploraResponseLimits {
             max_redirects: Some(0),
             max_raw_response_size: Some(4 * MIB),
-            max_response_size: None,
+            max_response_size: limits.max_response_bytes(),
             max_error_message_len: Some(512),
             max_history_prevout_bytes: Some(limits.max_history_prevout_bytes().bytes()),
             max_history_page_prevout_bytes: Some(limits.max_history_page_prevout_bytes()),
@@ -866,6 +866,8 @@ mod tests {
             TxPrevoutBudget::new(1_048_576).unwrap(),
             4_194_304,
         )
+        .unwrap()
+        .with_max_response_bytes(1_048_576)
         .unwrap();
         let config = esplora_sync_config(limits, Some(OnchainSyncInterval::new(10).unwrap()));
         assert_eq!(config.onchain_wallet_tx_source, EsploraTxSource::Raw);
@@ -882,7 +884,7 @@ mod tests {
             EsploraResponseLimits {
                 max_redirects: Some(0),
                 max_raw_response_size: Some(4_194_304),
-                max_response_size: None,
+                max_response_size: Some(1_048_576),
                 max_error_message_len: Some(512),
                 max_history_prevout_bytes: Some(1_048_576),
                 max_history_page_prevout_bytes: Some(4_194_304),
@@ -1680,6 +1682,8 @@ mod tests {
         hash: String,
         header_hex: String,
         blocks: String,
+        fee_estimates: String,
+        block_status: String,
     }
 
     fn serve_esplora(
@@ -1730,12 +1734,12 @@ mod tests {
                 ("GET", "/blocks", _) => (200, chain.blocks.as_str()),
                 ("GET", "/blocks/tip/hash" | "/block-height/0", _) => (200, chain.hash.as_str()),
                 ("GET", "/blocks/tip/height", _) => (200, "0"),
-                ("GET", "/fee-estimates", _) => (200, r#"{"1":1.0,"144":1.0}"#),
+                ("GET", "/fee-estimates", _) => (200, chain.fee_estimates.as_str()),
                 ("GET", _, Some((h, "header"))) if h == chain.hash => {
                     (200, chain.header_hex.as_str())
                 }
                 ("GET", _, Some((h, "status"))) if h == chain.hash => {
-                    (200, r#"{"in_best_chain":true,"height":0,"next_best":null}"#)
+                    (200, chain.block_status.as_str())
                 }
                 ("GET", _, _) if path.starts_with("/scripthash/") => (200, "[]"),
                 ("POST", "/txs/package", _) => {
@@ -1756,6 +1760,13 @@ mod tests {
 
     impl StubEsplora {
         fn start() -> Self {
+            Self::start_with(
+                r#"{"1":1.0,"144":1.0}"#.to_string(),
+                r#"{"in_best_chain":true,"height":0,"next_best":null}"#.to_string(),
+            )
+        }
+
+        fn start_with(fee_estimates: String, block_status: String) -> Self {
             use std::fmt::Write as _;
             use std::net::TcpListener;
             use std::sync::atomic::{AtomicBool, Ordering};
@@ -1790,6 +1801,8 @@ mod tests {
                 hash,
                 header_hex,
                 blocks,
+                fee_estimates,
+                block_status,
             });
             let thread = std::thread::spawn(move || {
                 for stream in listener.incoming() {
@@ -1850,6 +1863,104 @@ mod tests {
             .await
             .unwrap();
             assert!(wallet.status().await.unwrap().running);
+            wallet.stop().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn max_response_bytes_caps_both_esplora_clients_and_defaults_to_none() {
+        let cap = EsploraLimits::MIN_RESPONSE_BYTES;
+        let pad = " ".repeat(cap as usize);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+
+        // `/fee-estimates` goes through `bdk_client_builder` (LDK Node `src/chain/esplora.rs:394`).
+        let fee_esplora = StubEsplora::start_with(
+            format!(r#"{{"1":1.0,"144":1.0}}{pad}"#),
+            r#"{"in_best_chain":true,"height":0,"next_best":null}"#.to_string(),
+        );
+        let base_fee = Settings {
+            esplora_url: fee_esplora.url().parse().unwrap(),
+            log: LogSink::Facade,
+            rgs_url: "http://127.0.0.1:1".parse().unwrap(),
+            ..settings()
+        };
+        let capped_fee = Settings {
+            esplora_limits: EsploraLimits::default()
+                .with_max_response_bytes(cap)
+                .unwrap(),
+            ..base_fee.clone()
+        };
+        runtime.block_on(async {
+            let refused = Wallet::start_with_store(
+                &capped_fee,
+                vector(),
+                PaginatedKVStoreSyncWrapper(Arc::new(Memory::default())),
+                handle.clone(),
+            )
+            .await;
+            assert!(matches!(
+                refused,
+                Err(StartError::Start {
+                    source: NodeError::FeerateEstimationUpdateFailed,
+                    ..
+                })
+            ));
+            let wallet = Wallet::start_with_store(
+                &base_fee,
+                vector(),
+                PaginatedKVStoreSyncWrapper(Arc::new(Memory::default())),
+                handle.clone(),
+            )
+            .await
+            .unwrap();
+            wallet.stop().await.unwrap();
+        });
+
+        // `/block/:hash/status` goes through `ldk_client_builder` (rust-lightning `5db304c7b`, `lightning-transaction-sync/src/esplora.rs:276`).
+        let ldk_esplora = StubEsplora::start_with(
+            r#"{"1":1.0,"144":1.0}"#.to_string(),
+            format!(r#"{{"in_best_chain":true,"height":0,"next_best":null}}{pad}"#),
+        );
+        let base_ldk = Settings {
+            esplora_url: ldk_esplora.url().parse().unwrap(),
+            log: LogSink::Facade,
+            rgs_url: "http://127.0.0.1:1".parse().unwrap(),
+            ..settings()
+        };
+        let capped_ldk = Settings {
+            esplora_limits: EsploraLimits::default()
+                .with_max_response_bytes(cap)
+                .unwrap(),
+            ..base_ldk.clone()
+        };
+        runtime.block_on(async {
+            let refused = Wallet::start_with_store(
+                &capped_ldk,
+                vector(),
+                PaginatedKVStoreSyncWrapper(Arc::new(Memory::default())),
+                handle.clone(),
+            )
+            .await;
+            assert!(matches!(
+                refused,
+                Err(StartError::Start {
+                    source: NodeError::TxSyncFailed,
+                    ..
+                })
+            ));
+            let wallet = Wallet::start_with_store(
+                &base_ldk,
+                vector(),
+                PaginatedKVStoreSyncWrapper(Arc::new(Memory::default())),
+                handle.clone(),
+            )
+            .await
+            .unwrap();
             wallet.stop().await.unwrap();
         });
     }

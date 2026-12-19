@@ -22,6 +22,8 @@ pub enum SettingsError {
     EsploraUrl { url: String },
     #[error("the log file path {path:?} names no file")]
     LogFilePath { path: String },
+    #[error("the Esplora non-history response cap of {bytes} B is below the {min} B floor")]
+    MaxResponseBytesTooSmall { bytes: u32, min: u32 },
     #[error("parsing on-chain sync interval {value:?}")]
     OnchainSyncInterval {
         value: String,
@@ -300,16 +302,19 @@ impl fmt::Display for TxPrevoutBudget {
     }
 }
 
-/// Bounds on the on-chain wallet's Esplora sync (spec 00, Boundaries).
+/// Bounds on the wallet's Esplora clients (spec 00, Boundaries).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct EsploraLimits {
     sync_concurrency: EsploraSyncConcurrency,
     max_history_prevout_bytes: TxPrevoutBudget,
     max_history_page_prevout_bytes: u32,
+    max_response_bytes: Option<u32>,
 }
 
 impl EsploraLimits {
     pub const DEFAULT_PAGE_PREVOUT_BYTES: u32 = 16 * 1024 * 1024;
+    /// 64 KiB: above `GET /blocks` (~4-6 KiB) with headroom for extra fields (spec 00, Boundaries).
+    pub const MIN_RESPONSE_BYTES: u32 = 64 * 1024;
 
     /// # Errors
     ///
@@ -330,6 +335,28 @@ impl EsploraLimits {
                 sync_concurrency,
                 max_history_prevout_bytes,
                 max_history_page_prevout_bytes,
+                max_response_bytes: None,
+            })
+        }
+    }
+
+    /// Bounds non-history GET JSON, text and hex bodies read by both Esplora clients (spec 00,
+    /// Boundaries); unset by default.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SettingsError::MaxResponseBytesTooSmall`] when `bytes` is below
+    /// [`Self::MIN_RESPONSE_BYTES`].
+    pub const fn with_max_response_bytes(self, bytes: u32) -> Result<Self, SettingsError> {
+        if bytes < Self::MIN_RESPONSE_BYTES {
+            Err(SettingsError::MaxResponseBytesTooSmall {
+                bytes,
+                min: Self::MIN_RESPONSE_BYTES,
+            })
+        } else {
+            Ok(Self {
+                max_response_bytes: Some(bytes),
+                ..self
             })
         }
     }
@@ -345,15 +372,21 @@ impl EsploraLimits {
     pub const fn max_history_page_prevout_bytes(&self) -> u32 {
         self.max_history_page_prevout_bytes
     }
+
+    pub const fn max_response_bytes(&self) -> Option<u32> {
+        self.max_response_bytes
+    }
 }
 
 impl Default for EsploraLimits {
-    /// 4 parallel requests, 4 MiB per transaction and 16 MiB per page (spec 00, Boundaries).
+    /// 4 parallel requests, 4 MiB per transaction, 16 MiB per page, and no non-history response
+    /// cap (spec 00, Boundaries).
     fn default() -> Self {
         Self {
             sync_concurrency: EsploraSyncConcurrency::default(),
             max_history_prevout_bytes: TxPrevoutBudget::default(),
             max_history_page_prevout_bytes: Self::DEFAULT_PAGE_PREVOUT_BYTES,
+            max_response_bytes: None,
         }
     }
 }
@@ -366,7 +399,9 @@ impl fmt::Display for EsploraLimits {
             self.sync_concurrency,
             self.max_history_prevout_bytes,
             self.max_history_page_prevout_bytes
-        )
+        )?;
+        self.max_response_bytes
+            .map_or(Ok(()), |bytes| write!(f, ", {bytes} B max response"))
     }
 }
 
@@ -625,6 +660,33 @@ mod tests {
         assert_eq!(limits.sync_concurrency().get(), 4);
         assert_eq!(limits.max_history_prevout_bytes().bytes(), 4 * 1024 * 1024);
         assert_eq!(limits.max_history_page_prevout_bytes(), 16 * 1024 * 1024);
+        assert_eq!(limits.max_response_bytes(), None);
+    }
+
+    #[test]
+    fn esplora_limits_can_cap_non_history_responses_above_the_floor() {
+        for bad in [0, 2048, EsploraLimits::MIN_RESPONSE_BYTES - 1] {
+            assert_eq!(
+                EsploraLimits::default().with_max_response_bytes(bad),
+                Err(SettingsError::MaxResponseBytesTooSmall {
+                    bytes: bad,
+                    min: EsploraLimits::MIN_RESPONSE_BYTES,
+                })
+            );
+        }
+        let at_floor = EsploraLimits::default()
+            .with_max_response_bytes(EsploraLimits::MIN_RESPONSE_BYTES)
+            .unwrap();
+        assert_eq!(at_floor.max_response_bytes(), Some(65_536));
+
+        let limits = EsploraLimits::default()
+            .with_max_response_bytes(1_048_576)
+            .unwrap();
+        assert_eq!(limits.max_response_bytes(), Some(1_048_576));
+        assert!(
+            limits.to_string().ends_with(", 1048576 B max response"),
+            "{limits}"
+        );
     }
 
     #[test]

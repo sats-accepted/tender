@@ -39,13 +39,16 @@ use ldk_node::config::{
     EsploraTxSource,
 };
 pub use ldk_node::entropy::NodeEntropy;
-pub use ldk_node::lightning::ln::msgs::SocketAddress;
+pub use ldk_node::lightning::ln::msgs::{SocketAddress, SocketAddressParseError};
+pub use ldk_node::lightning::ln::types::ChannelId;
 pub use ldk_node::lightning::util::persist::PaginatedKVStore;
-pub use ldk_node::lightning_invoice::{Bolt11Invoice, Currency};
+pub use ldk_node::lightning_invoice::{
+    Bolt11Invoice, CreationError, Currency, ParseOrSemanticError,
+};
 pub use ldk_node::lightning_types::payment::PaymentHash;
 pub use ldk_node::logger::LogLevel;
-use ldk_node::{BuildError, Builder, ChannelDetails, Node};
-pub use ldk_node::{NodeError, bitcoin, io};
+pub use ldk_node::{BuildError, NodeError, bip39, bitcoin, io};
+use ldk_node::{Builder, ChannelDetails, Node};
 pub use lock::LockError;
 pub use mnemonic::{EntropyError, Mnemonic, PhraseError, ReadMnemonicError, WriteMnemonicError};
 pub use pay::{Attempt, NotReason, ParseInvoiceError, PayError, Payment, Reason, SendState};
@@ -57,10 +60,13 @@ pub use settings::{
 };
 pub use status::{GraphSize, StatusError, SyncTimes, WalletStatus};
 pub use store_mode::{StoreBackend, StoreModeError, StoreModeParseError, StoreModeState};
+pub use tender_core::amount::{Msat, NotMsat, Ppm};
+pub use tender_core::balance::Balance;
 pub use tender_core::error::ErrorKind;
-use tender_core::fee_limit::{MaxLiquidityFee, MaxRoutingFee};
-pub use tender_core::invoice::Paid;
-use tender_core::network::Network;
+pub use tender_core::fee_limit::{MaxLiquidityFee, MaxRoutingFee};
+pub use tender_core::invoice::{DEFAULT_EXPIRY_SECS, Paid};
+pub use tender_core::network::{Network, NotNetwork};
+pub use tender_core::quote::{PaymentSizes, Refusal as QuoteRefusal};
 pub use tender_core::to_self_delay::{ToSelfDelay, ToSelfDelayTooLow};
 use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::task::{JoinError, JoinHandle};

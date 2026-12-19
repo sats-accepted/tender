@@ -1,0 +1,155 @@
+//! Spec 01, Start: external callers build `Settings` and use `tender_node`'s public API without
+//! depending on `tender_core` or `ldk_node` directly.
+
+use std::num::NonZeroU64;
+
+use tender_node::{
+    Balance, BalanceReport, Bolt11Invoice, BuildError, Channel, ChannelId, CreationError, Currency,
+    DEFAULT_EXPIRY_SECS, EntropyError, ErrorKind, EsploraLimits, EsploraSyncConcurrency,
+    EsploraUrl, FailedBack, Invoice, InvoiceEnd, InvoiceError, InvoiceState, LogFilePath, LogLevel,
+    LogSink, Lsp, MaxLiquidityFee, MaxRoutingFee, Mnemonic, Msat, Network, NetworkGraphCapacity,
+    NodeEntropy, NodeError, NotFailedBack, NotMsat, NotNetwork, OnchainSyncInterval, Paid,
+    ParseInvoiceError, ParseOrSemanticError, PayError, Payment, PaymentHash, PaymentSizes, Ppm,
+    PublicKey, QuoteRefusal, ReceiveError, RecordDecodeError, Refusal, RgsTimeout, RgsUrl, SendEnd,
+    SendState, Settings, SocketAddress, SocketAddressParseError, StartError, ToSelfDelay,
+    TxPrevoutBudget, Wallet, WalletEvent, bip39, bitcoin, ldk_network,
+};
+
+fn match_public_errors(
+    channel: &Channel,
+    start: &StartError,
+    receive: &ReceiveError,
+    parse: &ParseInvoiceError,
+    decode: &RecordDecodeError,
+    entropy: &EntropyError,
+) -> (ChannelId, ErrorKind) {
+    let id: ChannelId = channel.id;
+    let _build: Option<&BuildError> = match start {
+        StartError::Build { source, .. } => Some(source),
+        _ => None,
+    };
+    let _receive: Option<(Option<&QuoteRefusal>, Option<&CreationError>)> = match receive {
+        ReceiveError::Description { source, .. } => Some((None, Some(source))),
+        ReceiveError::Quote { source, .. } => {
+            let _sizes: Option<&PaymentSizes> = match source {
+                QuoteRefusal::AmountOutsideSizes { sizes }
+                | QuoteRefusal::FeeOverLimit { sizes, .. } => sizes.first(),
+                _ => None,
+            };
+            Some((Some(source), None))
+        }
+        _ => None,
+    };
+    let _parse: Option<&ParseOrSemanticError> = match parse {
+        ParseInvoiceError::Invalid(source) => Some(source),
+        ParseInvoiceError::Shutdown(_) => None,
+    };
+    let _network: Option<&NotNetwork> = match decode {
+        RecordDecodeError::UnknownNetwork(source) => Some(source),
+        _ => None,
+    };
+    let _bip39: Option<&bip39::Error> = match entropy {
+        EntropyError::Bip39(source) => Some(source),
+        EntropyError::BitCount { .. } => None,
+    };
+    (id, receive.kind())
+}
+
+#[expect(
+    clippy::type_complexity,
+    reason = "single signature pinning all remaining re-exported public types"
+)]
+const _: Option<
+    fn(
+        &Wallet,
+        (
+            Invoice,
+            InvoiceState,
+            InvoiceEnd,
+            Paid,
+            Bolt11Invoice,
+            PaymentHash,
+            Currency,
+        ),
+        (
+            Payment,
+            SendState,
+            SendEnd,
+            PayError,
+            InvoiceError,
+            WalletEvent,
+            FailedBack,
+            Refusal,
+        ),
+        (NodeError, NotFailedBack, NotMsat),
+    ),
+> = None;
+
+#[test]
+fn settings_and_public_api_types_are_accessible_from_tender_node_alone() {
+    let address: SocketAddress = "127.0.0.1:9735".parse().unwrap();
+    let node_id: PublicKey = "02eec7245d6b7d2ccb30380bfbe2a3648cd7a942653f5aa340edcea1f283686619"
+        .parse()
+        .unwrap();
+    let esplora_url: EsploraUrl = "http://127.0.0.1:3002".parse().unwrap();
+    let rgs_url: RgsUrl = "http://127.0.0.1:8080".parse().unwrap();
+    let log_path: LogFilePath = "/tmp/node.log".parse().unwrap();
+    let settings = Settings {
+        network: Network::Regtest,
+        esplora_url,
+        esplora_limits: EsploraLimits::new(
+            EsploraSyncConcurrency::new(1).unwrap(),
+            TxPrevoutBudget::new(TxPrevoutBudget::MIN_BYTES).unwrap(),
+            TxPrevoutBudget::MIN_BYTES,
+        )
+        .unwrap(),
+        onchain_sync_interval: Some(OnchainSyncInterval::new(10).unwrap()),
+        log: LogSink::File {
+            path: Some(log_path),
+            max_level: Some(LogLevel::Info),
+        },
+        lsp: Lsp { address, node_id },
+        rgs_url,
+        rgs_timeout: Some(RgsTimeout(NonZeroU64::new(30).unwrap())),
+        network_graph_capacity: Some(NetworkGraphCapacity {
+            nodes: 100,
+            channels: 200,
+        }),
+        our_to_self_delay: ToSelfDelay::new(ToSelfDelay::MIN).unwrap(),
+        max_liquidity_fee: MaxLiquidityFee {
+            proportional: Ppm(20_000),
+            total: Some(Msat(100_000)),
+        },
+        max_routing_fee: Some(MaxRoutingFee(Msat(5_000))),
+    };
+    assert_eq!(ldk_network(settings.network), bitcoin::Network::Regtest);
+
+    let mnemonic = Mnemonic::from_entropy(&[0_u8; 16]).unwrap();
+    let _entropy: NodeEntropy = mnemonic.entropy();
+
+    let balance = Balance {
+        spendable: Msat(1_000),
+        pending: Msat(0),
+    };
+    let report = BalanceReport {
+        balance,
+        uncounted: false,
+        synced_at: None,
+    };
+    assert_eq!(report.balance.spendable, Msat(1_000));
+    assert_eq!(DEFAULT_EXPIRY_SECS, 3_600);
+
+    let _bad_msat: NotMsat = "abc".parse::<Msat>().unwrap_err();
+    let _bad_network: NotNetwork = "testnet".parse::<Network>().unwrap_err();
+    let _bad_socket: SocketAddressParseError =
+        "not-an-address".parse::<SocketAddress>().unwrap_err();
+    let _ = match_public_errors
+        as fn(
+            &Channel,
+            &StartError,
+            &ReceiveError,
+            &ParseInvoiceError,
+            &RecordDecodeError,
+            &EntropyError,
+        ) -> (ChannelId, ErrorKind);
+}

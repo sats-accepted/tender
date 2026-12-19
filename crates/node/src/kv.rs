@@ -1062,6 +1062,9 @@ pub(crate) async fn init_schema(
 }
 
 #[cfg(test)]
+pub(crate) use tests::Memory;
+
+#[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
     use std::collections::btree_map::Entry;
@@ -1077,7 +1080,7 @@ mod tests {
     type Entries = BTreeMap<[String; 3], (usize, Vec<u8>)>;
 
     #[derive(Default)]
-    pub(super) struct Memory(Mutex<(usize, Entries, Vec<bool>)>);
+    pub(crate) struct Memory(Mutex<(usize, Entries, Vec<bool>)>);
 
     impl Memory {
         fn keys(&self, primary: &str, secondary: &str) -> Vec<(usize, String)> {

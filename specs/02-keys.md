@@ -77,8 +77,11 @@ channel open, for what that API gives from the seed alone.
 - The wallet's secret is a BIP39 mnemonic from the English word list, with
   no BIP39 passphrase. The wallet generates 12 words; a restore takes any
   valid phrase of 12 to 24 words, so a phrase from another wallet keeps its
-  length. The node's entropy is its BIP39 seed
-  (`NodeEntropy::from_bip39_mnemonic`), and every key below derives from it.
+  length. The node's entropy is its 64-byte BIP39 seed (derived lazily once
+  per `Mnemonic`, cached in boxed zeroized storage so moving a `Mnemonic`
+  never copies the seed bytes, and handed to LDK Node via
+  `NodeEntropy::from_seed_bytes`, matching `NodeEntropy::from_bip39_mnemonic`
+  with no passphrase; Evidence), and every key below derives from it.
 - The mnemonic lives in the network's directory of the data dir (spec 01,
   The data dir) as the file `mnemonic`: the phrase and a newline, mode
   0400, in a directory that init and restore leave 0700. Each network has
@@ -305,9 +308,12 @@ cited reads the same at the wallet's pin, LDK Node `681da29` on LDK
   mismatch writes the loaded and the expected descriptor (bdk_wallet 3.2.0,
   `src/wallet/error.rs:103-112`). Read 2026-12-16.
 - `NodeEntropy::from_bip39_mnemonic(mnemonic, passphrase)` takes the BIP39
-  seed, `passphrase` an `Option<String>` and `None` for no passphrase (`src/entropy.rs:74-80`). LDK Node re-exports `bip39` (`src/lib.rs:127`).
-  `NodeEntropy` is `Copy`, and its `Debug` and `Display` write `NODE
-  ENTROPY` (`src/entropy.rs:48-50`, 115-125).
+  seed (`mnemonic.to_seed("")` when `passphrase` is `None`; LDK Node `f6de704`,
+  `src/entropy.rs:74-80`), and `NodeEntropy::from_seed_bytes(seed_bytes)`
+  builds `NodeEntropy` directly from `[u8; 64]` (`src/entropy.rs:58-60`,
+  read 2026-12-20). LDK Node re-exports `bip39` (`src/lib.rs:124`).
+  `NodeEntropy` is `Copy` without `Zeroize`, and its `Debug` and `Display`
+  write `NODE ENTROPY` (`src/entropy.rs:48-50`, 115-125).
 - BIP 39, "From mnemonic to seed": the seed is PBKDF2-HMAC-SHA512 over the
   sentence with "mnemonic" + passphrase as salt, 64 bytes; "every passphrase
   generates a valid seed". Under its shortcomings: "it is not possible to
@@ -317,8 +323,11 @@ cited reads the same at the wallet's pin, LDK Node `681da29` on LDK
   unknown word and counts, never a word (`src/lib.rs:115-130`); `Mnemonic`'s
   `Debug` prints only its language (803-809), and its `Display` prints the
   phrase. With its `zeroize` feature enabled, `Mnemonic` derives `Zeroize`
-  and `ZeroizeOnDrop` (`src/lib.rs:208`), and `from_entropy_in` accepts 128
-  to 256 bits in multiples of 32 (`src/lib.rs:362-404`; read 2026-12-18).
+  and `ZeroizeOnDrop` (`src/lib.rs:208`), `from_entropy_in` accepts 128
+  to 256 bits in multiples of 32 (`src/lib.rs:362-404`), and `to_seed`
+  normalizes the passphrase before delegating to `to_seed_normalized`,
+  which runs 2,048 PBKDF2-HMAC-SHA512 rounds (`src/lib.rs:703-721`; read
+  2026-12-20).
 - LDK Node builds the master key with `Xpriv::new_master(config.network,
   &seed_bytes)` and the on-chain wallet from `Bip84(xprv, External)` and
   `Bip84(xprv, Internal)` (`src/builder.rs:1795-1807`). `bdk_wallet` 3.2.0's `Bip84` "Expands to

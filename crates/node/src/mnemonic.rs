@@ -6,6 +6,7 @@ use std::io::{self, Read, Write};
 use std::mem;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::str::FromStr;
+use std::sync::OnceLock;
 
 use ldk_node::bip39::{self, Language, WordCount};
 use ldk_node::entropy::NodeEntropy;
@@ -23,16 +24,30 @@ const RAW_SEED: &str = "seed";
 /// Maximum mnemonic file bytes read; a 24-word English phrase with newline is under 256 bytes.
 const MAX_FILE: usize = 4096;
 
-/// A BIP39 mnemonic in English. Its `Debug` shows no word, it has no `Display`, and its words
-/// are zeroized on drop via `bip39`'s `zeroize` feature.
-pub struct Mnemonic(bip39::Mnemonic);
+/// A BIP39 mnemonic in English. Its `Debug` shows no word or seed byte, it has no `Display`, and
+/// both its phrase and lazily derived BIP39 seed are zeroized on drop.
+pub struct Mnemonic {
+    phrase: bip39::Mnemonic,
+    // Boxed so moving a `Mnemonic` after `entropy()` moves only a pointer, not the seed bytes.
+    seed: OnceLock<Box<Zeroizing<[u8; 64]>>>,
+}
 
 // Enforces at compile time that feature unification still enables `ZeroizeOnDrop` on `ldk-node`'s `bip39`.
 const _: fn() = || {
     fn assert<T: ZeroizeOnDrop>() {}
     assert::<bip39::Mnemonic>();
+    assert::<Zeroizing<[u8; 64]>>();
 };
 impl ZeroizeOnDrop for Mnemonic {}
+
+impl Mnemonic {
+    fn new(phrase: bip39::Mnemonic) -> Self {
+        Self {
+            phrase,
+            seed: OnceLock::new(),
+        }
+    }
+}
 
 impl fmt::Debug for Mnemonic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -81,7 +96,7 @@ impl FromStr for Mnemonic {
             },
         );
         bip39::Mnemonic::parse_in_normalized(Language::English, &words)
-            .map(Self)
+            .map(Self::new)
             .map_err(|error| match error {
                 bip39::Error::AmbiguousLanguages(_) | bip39::Error::BadEntropyBitCount(_) => {
                     PhraseError::Bip39(error)
@@ -186,7 +201,7 @@ impl Mnemonic {
     /// `entropy` is not 128, 160, 192, 224 or 256 bits.
     pub fn from_entropy(entropy: &[u8]) -> Result<Self, EntropyError> {
         bip39::Mnemonic::from_entropy_in(Language::English, entropy)
-            .map(Self)
+            .map(Self::new)
             .map_err(|error| match error {
                 bip39::Error::AmbiguousLanguages(_)
                 | bip39::Error::BadWordCount(_)
@@ -204,7 +219,7 @@ impl Mnemonic {
     /// As [`Mnemonic::write`].
     pub fn create(data_dir: &NetworkDir) -> Result<Self, WriteMnemonicError> {
         let mnemonic = bip39::Mnemonic::generate_in(Language::English, WordCount::Words12)
-            .map(Self)
+            .map(Self::new)
             .map_err(WriteMnemonicError::Generate)?;
         mnemonic.write(data_dir)?;
         Ok(mnemonic)
@@ -273,13 +288,25 @@ impl Mnemonic {
 
     /// The words, in order.
     pub fn words(&self) -> impl Iterator<Item = &'static str> + '_ {
-        self.0.words()
+        self.phrase.words()
     }
 
-    /// The node's entropy: the mnemonic's BIP39 seed, with no passphrase. Its `Debug` and
-    /// `Display` show none of it (spec 01, Evidence).
+    fn seed_with(&self, derive: impl FnOnce(&bip39::Mnemonic) -> [u8; 64]) -> &[u8; 64] {
+        self.seed.get_or_init(|| {
+            let derived = Zeroizing::new(derive(&self.phrase));
+            let mut boxed = Box::new(Zeroizing::new([0; 64]));
+            boxed.copy_from_slice(&*derived);
+            boxed
+        })
+    }
+
+    /// The node's entropy: the mnemonic's BIP39 seed, with no passphrase, derived lazily once and
+    /// kept zeroized alongside the phrase. Its `Debug` and `Display` show none of it (spec 01,
+    /// Evidence; spec 02, Evidence).
     pub fn entropy(&self) -> NodeEntropy {
-        NodeEntropy::from_bip39_mnemonic(self.0.clone(), None)
+        // LDK Node `f6de704` (`src/entropy.rs:48-60`): `NodeEntropy` is `Copy` without `Zeroize`,
+        // so cache the zeroized seed bytes and construct `NodeEntropy` via `from_seed_bytes`.
+        NodeEntropy::from_seed_bytes(*self.seed_with(|phrase| phrase.to_seed_normalized("")))
     }
 
     /// Writes the mnemonic into `data_dir`, holding its lock, if the data dir is missing or
@@ -345,7 +372,7 @@ impl Mnemonic {
             .mode(0o400)
             .open(&temp)
             .map_err(write)?;
-        writeln!(file, "{}", self.0).map_err(write)?;
+        writeln!(file, "{}", self.phrase).map_err(write)?;
         file.sync_all().map_err(write)?;
         fs::rename(&temp, data_dir.file(FILE)).map_err(|source| WriteMnemonicError::Rename {
             path: path.clone(),
@@ -413,9 +440,70 @@ mod tests {
 
     #[test]
     fn the_mnemonics_debug_shows_no_word() {
-        let shown = format!("{:?} {:#?}", vector(), vector());
-        assert!(!shown.contains("abandon"), "{shown}");
-        assert!(!shown.contains("about"), "{shown}");
+        let mnemonic = vector();
+        let _ = mnemonic.entropy();
+        let shown = format!("{mnemonic:?} {mnemonic:#?}");
+        assert_eq!(shown, "Mnemonic(..) Mnemonic(..)");
+    }
+
+    #[test]
+    fn entropy_derives_the_bip39_seed_lazily_once_and_matches_ldk_node() {
+        use std::cell::Cell;
+
+        let mnemonic = vector();
+        assert!(mnemonic.seed.get().is_none());
+
+        let derivations = Cell::new(0_usize);
+        let derive = |phrase: &bip39::Mnemonic| {
+            derivations.set(derivations.get() + 1);
+            phrase.to_seed_normalized("")
+        };
+        let first = *mnemonic.seed_with(derive);
+        let second = *mnemonic.seed_with(derive);
+        assert_eq!(derivations.get(), 1);
+        assert_eq!(first, second);
+
+        let expected = bip39::Mnemonic::parse_in_normalized(Language::English, VECTOR)
+            .unwrap()
+            .to_seed("");
+        assert_eq!(first, expected);
+
+        let fresh = vector();
+        assert!(fresh.seed.get().is_none());
+        let via_entropy = fresh.entropy();
+        assert_eq!(fresh.seed.get().map(|seed| ***seed), Some(expected));
+        let cached_addr = std::ptr::from_ref::<[u8; 64]>(&**fresh.seed.get().unwrap());
+        let moved = fresh;
+        assert_eq!(
+            std::ptr::from_ref::<[u8; 64]>(&**moved.seed.get().unwrap()),
+            cached_addr
+        );
+        let via_ldk = NodeEntropy::from_bip39_mnemonic(
+            bip39::Mnemonic::parse_in_normalized(Language::English, VECTOR).unwrap(),
+            None,
+        );
+        let node_id = |entropy: NodeEntropy| {
+            use std::sync::Arc;
+
+            use ldk_node::lightning::util::persist::PaginatedKVStoreSyncWrapper;
+
+            let mut builder = ldk_node::Builder::from_config(ldk_node::config::Config {
+                storage_dir_path: String::new(),
+                network: ldk_node::bitcoin::Network::Regtest,
+                ..ldk_node::config::Config::default()
+            });
+            builder.set_log_facade_logger();
+            builder.set_chain_source_esplora("http://127.0.0.1:1".to_string(), None);
+            builder
+                .build_with_store(
+                    entropy,
+                    PaginatedKVStoreSyncWrapper(Arc::new(crate::kv::Memory::default())),
+                )
+                .unwrap()
+                .node_id()
+        };
+        assert_eq!(node_id(via_entropy), node_id(via_ldk));
+        assert_eq!(node_id(moved.entropy()), node_id(via_ldk));
     }
 
     #[test]

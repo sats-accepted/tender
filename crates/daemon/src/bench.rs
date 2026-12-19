@@ -323,7 +323,6 @@ async fn bench_http_endpoints(
 
     let settings = Settings {
         network: Network::Regtest,
-        data_dir,
         esplora_url: esplora_url.parse().unwrap(),
         esplora_limits: tender_node::EsploraLimits::default(),
         onchain_sync_interval: None,
@@ -339,7 +338,11 @@ async fn bench_http_endpoints(
         max_liquidity_fee: MaxLiquidityFee::default(),
         max_routing_fee: None,
     };
-    let wallet = Arc::new(Wallet::start(&settings, mnemonic, runtime).await.unwrap());
+    let wallet = Arc::new(
+        Wallet::start(&settings, &data_dir, mnemonic, runtime)
+            .await
+            .unwrap(),
+    );
     let (stop_tx, stop_rx) = watch::channel(false);
     let (served, _released) = Served::new(Arc::clone(&wallet), stop_rx);
     let app = router(served).unwrap();

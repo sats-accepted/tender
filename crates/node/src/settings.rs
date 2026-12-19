@@ -483,13 +483,11 @@ impl fmt::Display for OnchainSyncInterval {
     }
 }
 
-/// The network the wallet runs on, where it keeps its state, what it connects to, the most a
-/// receive pays the LSP, and any routing-fee limit overriding the default for a send that names
-/// none.
+/// The network the wallet runs on, what it connects to, the most a receive pays the LSP, and any
+/// routing-fee limit overriding the default for a send that names none.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Settings {
     pub network: Network,
-    pub data_dir: DataDir,
     pub esplora_url: EsploraUrl,
     pub esplora_limits: EsploraLimits,
     /// LDK Node's 80 s when `None` (spec 01, Start).
@@ -507,23 +505,12 @@ pub struct Settings {
     pub max_routing_fee: Option<MaxRoutingFee>,
 }
 
-impl Settings {
-    /// The directory of the configured network's wallet.
-    pub fn dir(&self) -> NetworkDir {
-        self.data_dir.network_dir(self.network)
-    }
-}
-
 impl fmt::Display for Settings {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{} in {}, Esplora {}, LSP {}, RGS {}",
-            self.network,
-            self.dir(),
-            self.esplora_url,
-            self.lsp,
-            self.rgs_url
+            "{}, Esplora {}, LSP {}, RGS {}",
+            self.network, self.esplora_url, self.lsp, self.rgs_url
         )?;
         self.rgs_timeout
             .map_or(Ok(()), |timeout| write!(f, " within {timeout}"))?;
@@ -683,7 +670,6 @@ mod tests {
     fn settings_display_keeps_rgs_timeout_with_rgs_when_esplora_limits_are_set() {
         let settings = Settings {
             network: Network::Regtest,
-            data_dir: "/wallet".parse().unwrap(),
             esplora_url: "http://127.0.0.1:3002".parse().unwrap(),
             esplora_limits: EsploraLimits::new(
                 EsploraSyncConcurrency::new(1).unwrap(),

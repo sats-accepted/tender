@@ -126,10 +126,11 @@ existing state (which would trigger an LSP force-close, spec 02).
   across starts) and an explicit `LogSink` (`Facade`, `Custom(Arc<dyn
   LogWriter>)`, or `File { path, max_level }`). It wraps `S` internally once
   for LDK Node and `tender`, never falls back to
-  `<storage_dir_path>/ldk_node.log` (Evidence), and opens no data dir, lock
-  file or SQLite database.
-- `Wallet::start` (behind `storage-sqlite`, default) opens `SqliteStore` in
-  `<data_dir>/<network>/` (spec 01, The data dir):
+  `<storage_dir_path>/ldk_node.log` (Evidence), and takes and opens no data dir,
+  lock file or SQLite database.
+- `Wallet::start` (behind `storage-sqlite`, default) takes the `DataDir`
+  alongside `Settings` and opens `SqliteStore` in `<data_dir>/<network>/`
+  (spec 01, The data dir):
   - enforces mode `0700` on `<data_dir>/<network>/`, acquires `wallet.lock`,
     and checks `store.mode` before opening any store file;
   - refuses with `StartError::LegacyStore` (naming both paths and telling the
@@ -598,6 +599,16 @@ Rust `std` from `rustc 1.99.1` (`58cf8f9c3`, 2026-10-13).
     `event_queue_stale_write_does_not_overwrite_newer` (`src/event.rs:4700-4739`)
     verifying that an older held enqueue write cannot land after a newer
     acknowledgement.
+  - At LDK Node `f6de704` (read 2026-12-20): `Config::storage_dir_path`
+    (`src/config.rs:305, 444`, defaulting to `"/tmp/ldk_node"` at `:137`) is
+    read only by `Builder::build` (`src/builder.rs:795-799`),
+    `Builder::build_with_fs_store` (`src/builder.rs:879-882`), and
+    `setup_logger` when the file logger has no path (`None` or
+    `LogWriterConfig::File { log_file_path: None, .. }`,
+    `src/builder.rs:2859-2879`). `Builder::build_with_store`
+    (`src/builder.rs:1006-1012`) through `build_with_store_internal`
+    (`src/builder.rs:1625-2818`) and `Node` never read `storage_dir_path`
+    when the logger is `Log`, `Custom`, or `File` with an explicit path.
   - At LDK Node `f6de704` on rust-lightning `5db304c7b` (read 2026-12-20):
     `1487b44`, `f8012c7`, `079f322`, and `f6de704` add
     `InboundPaymentHashIndex` (`src/payment/inbound_hash_index.rs`),

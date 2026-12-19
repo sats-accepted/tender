@@ -19,8 +19,8 @@ use rustix::fs::Mode;
 use socket::{SocketError, SocketPath};
 use tender_core::report::causes;
 use tender_node::{
-    Mnemonic, NetworkDir, PhraseError, ReadMnemonicError, Settings, StartError, StopError, Wallet,
-    WriteMnemonicError,
+    DataDir, Mnemonic, NetworkDir, PhraseError, ReadMnemonicError, Settings, StartError, StopError,
+    Wallet, WriteMnemonicError,
 };
 use tokio::runtime::Handle;
 use tokio::signal::unix::{Signal, SignalKind, signal};
@@ -83,8 +83,12 @@ enum DaemonError {
     },
     #[error("serving the API")]
     Socket(#[source] SocketError),
-    #[error("starting the wallet")]
-    Start(#[source] StartError),
+    #[error("starting the wallet in {data_dir}")]
+    Start {
+        data_dir: NetworkDir,
+        #[source]
+        source: Box<StartError>,
+    },
     #[error("stopping the wallet in {data_dir}: the API still holds it")]
     StillServed { data_dir: NetworkDir },
     #[error("stopping the wallet")]
@@ -182,16 +186,21 @@ async fn start(
     signals: &mut Signals,
     signalled: &mut Signalled,
     settings: &Settings,
+    data_dir: &DataDir,
     mnemonic: Mnemonic,
 ) -> Result<Wallet, DaemonError> {
-    let starting = Wallet::start(settings, mnemonic, Handle::current());
+    let starting = Wallet::start(settings, data_dir, mnemonic, Handle::current());
     let stopping = || eprintln!("tenderd: stopping once started");
+    let data_dir = data_dir.network_dir(settings.network);
     until_quit(signals, signalled, starting, stopping)
         .await
         .ok_or_else(|| DaemonError::QuitStarting {
-            data_dir: settings.dir(),
+            data_dir: data_dir.clone(),
         })?
-        .map_err(DaemonError::Start)
+        .map_err(|source| DaemonError::Start {
+            data_dir,
+            source: Box::new(source),
+        })
 }
 
 /// Serves the API on `socket` until a signal, then until its connections have closed, and says
@@ -258,16 +267,25 @@ async fn serve(
 
 /// Runs the wallet from its start until a signal stops it (spec 01, Processes).
 async fn run(daemon: Daemon) -> Result<(), DaemonError> {
-    let Daemon { settings, socket } = daemon;
+    let dir = daemon.dir();
+    let Daemon {
+        data_dir,
+        settings,
+        socket,
+    } = daemon;
     // Spec 02, The mnemonic: read before anything touches the data dir, so a refused start
     // leaves it as it was. Blocking, but nothing else runs on the runtime yet.
-    let mnemonic = Mnemonic::read(&settings.dir()).map_err(DaemonError::Read)?;
+    let mnemonic = Mnemonic::read(&dir).map_err(DaemonError::Read)?;
     let mut signals = Signals::listen()?;
     let mut at_start = Signalled::Never;
-    let wallet = Arc::new(start(&mut signals, &mut at_start, &settings, mnemonic).await?);
+    let wallet =
+        Arc::new(start(&mut signals, &mut at_start, &settings, &data_dir, mnemonic).await?);
     let (outcome, mut signalled) = match at_start {
         Signalled::Never => {
-            eprintln!("tenderd: node {} running ({settings})", wallet.node_id());
+            eprintln!(
+                "tenderd: node {} running in {dir} ({settings})",
+                wallet.node_id()
+            );
             serve(&mut signals, &socket, Arc::clone(&wallet)).await
         }
         Signalled::Once => (ServeOutcome::Clean, Signalled::Once),
@@ -276,20 +294,16 @@ async fn run(daemon: Daemon) -> Result<(), DaemonError> {
         ServeOutcome::Clean => None,
         ServeOutcome::Failed(error) => Some(error),
         ServeOutcome::Quit => {
-            return Err(DaemonError::QuitStopping {
-                data_dir: settings.dir(),
-            });
+            return Err(DaemonError::QuitStopping { data_dir: dir });
         }
     };
     eprintln!("tenderd: stopping");
     let wallet = Arc::into_inner(wallet).ok_or_else(|| DaemonError::StillServed {
-        data_dir: settings.dir(),
+        data_dir: dir.clone(),
     })?;
     until_quit(&mut signals, &mut signalled, wallet.stop(), || {})
         .await
-        .ok_or_else(|| DaemonError::QuitStopping {
-            data_dir: settings.dir(),
-        })?
+        .ok_or(DaemonError::QuitStopping { data_dir: dir })?
         .map_err(DaemonError::Stop)?;
     failed.map_or(Ok(()), Err)
 }
@@ -383,9 +397,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tenderd-no-mnemonic-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let daemon = Daemon {
+            data_dir: dir.display().to_string().parse().unwrap(),
             settings: Settings {
                 network: tender_core::network::Network::Regtest,
-                data_dir: dir.display().to_string().parse().unwrap(),
                 esplora_url: "http://127.0.0.1:1".parse().unwrap(),
                 esplora_limits: tender_node::EsploraLimits::default(),
                 onchain_sync_interval: None,
@@ -405,7 +419,7 @@ mod tests {
             },
             socket: dir.join("tenderd.sock").try_into().unwrap(),
         };
-        let network_dir = daemon.settings.dir();
+        let network_dir = daemon.dir();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -447,6 +461,22 @@ mod tests {
             || firsts.set(firsts.get() + 1),
         ));
         (done, signalled, firsts.get())
+    }
+
+    #[test]
+    fn a_start_error_names_the_data_dir() {
+        let data_dir = "/wallet"
+            .parse::<DataDir>()
+            .unwrap()
+            .network_dir(tender_core::network::Network::Regtest);
+        let error = DaemonError::Start {
+            data_dir: data_dir.clone(),
+            source: Box::new(StartError::DefaultLogSinkWithStore),
+        };
+        assert_eq!(
+            error.to_string(),
+            format!("starting the wallet in {data_dir}")
+        );
     }
 
     #[test]

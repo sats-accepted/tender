@@ -280,10 +280,12 @@ are in spec 06.
 - The library's `aws-lc-rs` feature, on by default, gives LDK Node its
   rustls provider. A host that turns it off installs a provider before
   the start, or LDK Node refuses the build (Evidence).
-- By default LDK Node writes its log to `ldk_node.log` in the data dir at
-  `Debug` level (Evidence). The library's settings let a host route LDK
-  Node's logs to the `log` facade, or to another file path and log level,
-  instead.
+- When started on a local data dir, LDK Node writes its log by default to
+  `ldk_node.log` in `<data_dir>/<network>/` at `Debug` level (Evidence). The
+  library's settings let a host route LDK Node's logs to the `log` facade, or
+  to another file path and log level, instead; `Wallet::start_with_store`
+  requires an explicit `LogSink` and takes no data dir (spec 04, Choosing a
+  store).
 - The daemon serves the API once its node has started. A send or receive
   made before the channel with the LSP is reestablished waits for it up to a
   bound, then is refused (spec 00, Failure Modes).

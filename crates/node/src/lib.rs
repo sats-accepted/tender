@@ -156,10 +156,12 @@ pub fn ldk_network(network: Network) -> bitcoin::Network {
 }
 
 /// LDK Node's configuration for the wallet.
-fn config(settings: &Settings) -> Config {
+fn config(settings: &Settings, storage_dir_path: Option<&NetworkDir>) -> Config {
     let lsp = vec![settings.lsp.node_id];
     Config {
-        storage_dir_path: settings.dir().to_string(),
+        // LDK Node f6de704 reads `storage_dir_path` in `build_with_store` only inside
+        // `setup_logger` when the file logger has no path (`src/builder.rs:2859-2879`).
+        storage_dir_path: storage_dir_path.map_or_else(String::new, ToString::to_string),
         network: ldk_network(settings.network),
         listening_addresses: None,
         trusted_peers_0conf: lsp.clone(),
@@ -454,6 +456,7 @@ struct Started {
 /// Initializes `tender`, builds LDK Node, runs exclusive startup repair, and starts the node.
 fn build_and_start<S: PaginatedKVStore + Send + Sync + 'static>(
     settings: &Settings,
+    storage_dir_path: Option<&NetworkDir>,
     mnemonic: &Mnemonic,
     runtime: &Handle,
     kv_store: S,
@@ -469,7 +472,7 @@ fn build_and_start<S: PaginatedKVStore + Send + Sync + 'static>(
         settings: Box::new(settings.clone()),
         source,
     };
-    let mut builder = Builder::from_config(config(settings));
+    let mut builder = Builder::from_config(config(settings, storage_dir_path));
     builder.set_runtime(runtime.clone()).map_err(refused)?;
     match &settings.log {
         LogSink::Facade => {
@@ -533,12 +536,12 @@ async fn joined<T>(task: JoinHandle<T>) -> Result<T, JoinError> {
 }
 
 impl Wallet {
-    /// Builds the node from `settings` and `mnemonic`, with LDK Node's SQLite store in the data
-    /// dir, and starts it on `runtime`, which must be multi-threaded with its drivers enabled:
+    /// Builds the node from `settings` and `mnemonic`, with LDK Node's SQLite store in `data_dir`,
+    /// and starts it on `runtime`, which must be multi-threaded with its drivers enabled:
     /// LDK Node and the wallet's event loop run on it. `mnemonic` is the one the node's store
     /// was first written with; LDK Node refuses another at the build (spec 02, The mnemonic).
     ///
-    /// It first locks the data dir and refuses a legacy `fs_store/` without
+    /// It first locks `<data_dir>/<network>/` and refuses a legacy `fs_store/` without
     /// `ldk_node_data.sqlite`; once LDK Node's SQLite store is open, it holds the lock until the
     /// process ends.
     ///
@@ -553,11 +556,12 @@ impl Wallet {
     #[cfg(feature = "storage-sqlite")]
     pub async fn start(
         settings: &Settings,
+        data_dir: &DataDir,
         mnemonic: Mnemonic,
         runtime: Handle,
     ) -> Result<Self, StartError> {
+        let dir = data_dir.network_dir(settings.network);
         Self::launched(settings, runtime, move |settings, handle| {
-            let dir = settings.dir();
             let lock = lock::locked(&dir).map_err(StartError::Lock)?;
             let mode_state = prepare_sqlite_dir(&dir)?;
             restrict_node_sqlite(&dir)?;
@@ -566,6 +570,7 @@ impl Wallet {
             mem::forget(lock);
             build_and_start(
                 settings,
+                Some(&dir),
                 &mnemonic,
                 &handle,
                 sqlite,
@@ -582,8 +587,8 @@ impl Wallet {
     /// `store`, such as an `io::vss_store::VssStore` from [`Mnemonic::entropy`]; `mnemonic` is
     /// the one it was first written with.
     ///
-    /// Opens no data dir, lock file, or SQLite database, and requires an explicit [`LogSink`]
-    /// (`LogSink::Facade` or `LogSink::File` with a path).
+    /// Takes and opens no data dir, lock file, or SQLite database, and requires an explicit
+    /// [`LogSink`] (`LogSink::Facade` or `LogSink::File` with a path).
     ///
     /// # Errors
     ///
@@ -600,7 +605,7 @@ impl Wallet {
             return Err(StartError::DefaultLogSinkWithStore);
         }
         Self::launched(settings, runtime, move |settings, handle| {
-            build_and_start(settings, &mnemonic, &handle, store, false, || Ok(()))
+            build_and_start(settings, None, &mnemonic, &handle, store, false, || Ok(()))
         })
         .await
     }
@@ -764,7 +769,6 @@ mod tests {
     fn settings() -> Settings {
         Settings {
             network: Network::Regtest,
-            data_dir: "/wallet".parse().unwrap(),
             esplora_url: "http://127.0.0.1:3002".parse().unwrap(),
             esplora_limits: EsploraLimits::default(),
             onchain_sync_interval: None,
@@ -786,25 +790,25 @@ mod tests {
 
     #[test]
     fn our_to_self_delay_defaults_to_1440_and_passes_through_to_ldk_node() {
-        assert_eq!(config(&settings()).our_to_self_delay, Some(1_440));
+        assert_eq!(config(&settings(), None).our_to_self_delay, Some(1_440));
         let custom = Settings {
             our_to_self_delay: ToSelfDelay::new(288).unwrap(),
             ..settings()
         };
-        assert_eq!(config(&custom).our_to_self_delay, Some(288));
+        assert_eq!(config(&custom, None).our_to_self_delay, Some(288));
     }
 
     #[test]
     fn zero_conf_is_trusted_to_the_lsp_alone() {
         assert_eq!(
-            config(&settings()).trusted_peers_0conf,
+            config(&settings(), None).trusted_peers_0conf,
             vec![settings().lsp.node_id]
         );
     }
 
     #[test]
     fn no_on_chain_reserve_is_held_for_the_lsp() {
-        let anchors = config(&settings()).anchor_channels_config;
+        let anchors = config(&settings(), None).anchor_channels_config;
         assert_eq!(
             anchors.trusted_peers_no_reserve,
             vec![settings().lsp.node_id]
@@ -814,7 +818,7 @@ mod tests {
     #[test]
     fn zero_fee_commitments_are_accepted() {
         assert!(
-            config(&settings())
+            config(&settings(), None)
                 .anchor_channels_config
                 .enable_zero_fee_commitments
         );
@@ -889,11 +893,13 @@ mod tests {
 
     #[test]
     fn a_runtime_that_is_not_multi_threaded_is_refused() {
+        let data_dir: DataDir = "/wallet".parse().unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
         let started = runtime.block_on(Wallet::start(
             &settings(),
+            &data_dir,
             vector(),
             runtime.handle().clone(),
         ));
@@ -908,45 +914,42 @@ mod tests {
     #[test]
     fn a_start_on_a_locked_data_dir_is_refused_before_the_store_is_opened() {
         let dir = TempDataDir::new("locked-start");
-        let settings = Settings {
-            data_dir: dir.data_dir(),
-            ..settings()
-        };
-        let _held = lock::locked(&settings.dir()).unwrap();
+        let settings = settings();
+        let _held = lock::locked(&dir.0).unwrap();
         let runtime = tokio::runtime::Builder::new_multi_thread().build().unwrap();
-        let started =
-            runtime.block_on(Wallet::start(&settings, vector(), runtime.handle().clone()));
-        let lock_file = settings.dir().file(lock::LOCK_FILE).display().to_string();
+        let started = runtime.block_on(Wallet::start(
+            &settings,
+            &dir.data_dir(),
+            vector(),
+            runtime.handle().clone(),
+        ));
+        let lock_file = dir.0.file(lock::LOCK_FILE).display().to_string();
         assert!(
             matches!(started, Err(StartError::Lock(LockError::InUse { path })) if path == lock_file)
         );
         assert!(
-            !settings
-                .dir()
+            !dir.0
                 .file(ldk_node::io::sqlite_store::SQLITE_DB_FILE_NAME)
                 .exists()
         );
-        assert!(!settings.dir().file(store_mode::FILE).exists());
+        assert!(!dir.0.file(store_mode::FILE).exists());
     }
 
     #[test]
     fn a_data_dir_is_free_once_a_start_fails_before_the_store_is_open() {
         let dir = TempDataDir::new("unopenable-store");
-        let settings = Settings {
-            data_dir: dir.data_dir(),
-            ..settings()
-        };
-        std::fs::create_dir_all(
-            settings
-                .dir()
-                .file(ldk_node::io::sqlite_store::SQLITE_DB_FILE_NAME),
-        )
-        .unwrap();
+        let settings = settings();
+        std::fs::create_dir_all(dir.0.file(ldk_node::io::sqlite_store::SQLITE_DB_FILE_NAME))
+            .unwrap();
         let runtime = tokio::runtime::Builder::new_multi_thread().build().unwrap();
-        let started =
-            runtime.block_on(Wallet::start(&settings, vector(), runtime.handle().clone()));
+        let started = runtime.block_on(Wallet::start(
+            &settings,
+            &dir.data_dir(),
+            vector(),
+            runtime.handle().clone(),
+        ));
         assert!(matches!(started, Err(StartError::NodeStoreMode { .. })));
-        assert!(lock::locked(&settings.dir()).is_ok());
+        assert!(lock::locked(&dir.0).is_ok());
     }
 
     #[test]
@@ -977,31 +980,29 @@ mod tests {
     #[test]
     fn a_data_dir_is_free_when_opening_sqlite_store_fails() {
         let dir = TempDataDir::new("sqlite-open-fail");
-        let settings = Settings {
-            data_dir: dir.data_dir(),
-            ..settings()
-        };
-        std::fs::create_dir_all(settings.dir()).unwrap();
-        let sqlite_path = settings
-            .dir()
-            .file(ldk_node::io::sqlite_store::SQLITE_DB_FILE_NAME);
+        let settings = settings();
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let sqlite_path = dir.0.file(ldk_node::io::sqlite_store::SQLITE_DB_FILE_NAME);
         std::fs::write(&sqlite_path, b"not a sqlite database").unwrap();
         let runtime = tokio::runtime::Builder::new_multi_thread().build().unwrap();
-        let started =
-            runtime.block_on(Wallet::start(&settings, vector(), runtime.handle().clone()));
+        let started = runtime.block_on(Wallet::start(
+            &settings,
+            &dir.data_dir(),
+            vector(),
+            runtime.handle().clone(),
+        ));
         assert!(matches!(
             started,
             Err(StartError::OpenNodeStore { path, .. })
                 if path == sqlite_path.display().to_string()
         ));
-        assert!(lock::locked(&settings.dir()).is_ok());
+        assert!(lock::locked(&dir.0).is_ok());
     }
 
     #[test]
     fn a_data_dir_stays_locked_once_the_store_is_open() {
         let dir = TempDataDir::new("store-open");
         let settings = Settings {
-            data_dir: dir.data_dir(),
             esplora_url: "http://127.0.0.1:1".parse().unwrap(),
             ..settings()
         };
@@ -1009,28 +1010,28 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let started =
-            runtime.block_on(Wallet::start(&settings, vector(), runtime.handle().clone()));
-        assert!(refused_with_no_chain_source(&started));
-        assert!(matches!(
-            lock::locked(&settings.dir()),
-            Err(LockError::InUse { .. })
+        let started = runtime.block_on(Wallet::start(
+            &settings,
+            &dir.data_dir(),
+            vector(),
+            runtime.handle().clone(),
         ));
+        assert!(refused_with_no_chain_source(&started));
+        assert!(matches!(lock::locked(&dir.0), Err(LockError::InUse { .. })));
     }
 
     #[test]
     fn a_start_refuses_when_tender_namespace_was_wiped_from_a_ready_store() {
         let dir = TempDataDir::new("tender-wiped-ready");
         let settings = Settings {
-            data_dir: dir.data_dir(),
             esplora_url: "http://127.0.0.1:1".parse().unwrap(),
             ..settings()
         };
-        std::fs::create_dir_all(settings.dir()).unwrap();
-        let sqlite = open_sqlite_store(&settings.dir()).unwrap();
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let sqlite = open_sqlite_store(&dir.0).unwrap();
         drop(sqlite);
         store_mode::write(
-            &settings.dir(),
+            &dir.0,
             &store_mode::StoreMode {
                 backend: StoreBackend::Sqlite,
                 state: StoreModeState::Ready,
@@ -1041,8 +1042,12 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let started =
-            runtime.block_on(Wallet::start(&settings, vector(), runtime.handle().clone()));
+        let started = runtime.block_on(Wallet::start(
+            &settings,
+            &dir.data_dir(),
+            vector(),
+            runtime.handle().clone(),
+        ));
         assert!(matches!(
             started,
             Err(StartError::Kv(KvError::TenderNamespaceMissing {
@@ -1100,35 +1105,35 @@ mod tests {
     #[test]
     fn a_start_refuses_a_legacy_fs_store_without_sqlite_and_leaves_the_dir_free() {
         let dir = TempDataDir::new("legacy-fs-store");
-        let settings = Settings {
-            data_dir: dir.data_dir(),
-            ..settings()
-        };
-        let fs_store = settings.dir().file("fs_store");
+        let settings = settings();
+        let fs_store = dir.0.file("fs_store");
         std::fs::create_dir_all(&fs_store).unwrap();
         let runtime = tokio::runtime::Builder::new_multi_thread().build().unwrap();
-        let started =
-            runtime.block_on(Wallet::start(&settings, vector(), runtime.handle().clone()));
+        let started = runtime.block_on(Wallet::start(
+            &settings,
+            &dir.data_dir(),
+            vector(),
+            runtime.handle().clone(),
+        ));
         assert!(matches!(
             started,
             Err(StartError::LegacyStore { path, sqlite_path })
                 if path == fs_store.display().to_string()
                     && sqlite_path
-                        == settings
-                            .dir()
+                        == dir
+                            .0
                             .file(ldk_node::io::sqlite_store::SQLITE_DB_FILE_NAME)
                             .display()
                             .to_string()
         ));
-        assert!(!settings.dir().file("wallet.sqlite").exists());
-        assert!(!settings.dir().file(store_mode::FILE).exists());
+        assert!(!dir.0.file("wallet.sqlite").exists());
+        assert!(!dir.0.file(store_mode::FILE).exists());
         assert!(
-            !settings
-                .dir()
+            !dir.0
                 .file(ldk_node::io::sqlite_store::SQLITE_DB_FILE_NAME)
                 .exists()
         );
-        assert!(lock::locked(&settings.dir()).is_ok());
+        assert!(lock::locked(&dir.0).is_ok());
     }
 
     #[test]
@@ -1136,42 +1141,40 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = TempDataDir::new("dir-mode-0700");
         let settings = Settings {
-            data_dir: dir.data_dir(),
             esplora_url: "http://127.0.0.1:1".parse().unwrap(),
             ..settings()
         };
-        std::fs::create_dir_all(settings.dir()).unwrap();
-        std::fs::set_permissions(settings.dir(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::create_dir_all(&dir.0).unwrap();
+        std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o755)).unwrap();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
             .unwrap();
         runtime.block_on(async {
-            let started = Wallet::start(&settings, vector(), runtime.handle().clone()).await;
+            let started = Wallet::start(
+                &settings,
+                &dir.data_dir(),
+                vector(),
+                runtime.handle().clone(),
+            )
+            .await;
             assert!(refused_with_no_chain_source(&started));
         });
-        let mode = std::fs::metadata(settings.dir())
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
+        let mode = std::fs::metadata(&dir.0).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);
     }
 
     #[test]
     fn a_start_refuses_store_mode_for_another_backend_naming_both() {
         let dir = TempDataDir::new("store-mode-mismatch");
-        let settings = Settings {
-            data_dir: dir.data_dir(),
-            ..settings()
-        };
-        std::fs::create_dir_all(settings.dir()).unwrap();
+        let settings = settings();
+        std::fs::create_dir_all(&dir.0).unwrap();
         let recorded = StoreBackend::Vss {
             url: "https://vss.example.com".to_string(),
             store_id: "store-1".to_string(),
         };
         store_mode::write(
-            &settings.dir(),
+            &dir.0,
             &store_mode::StoreMode {
                 backend: recorded.clone(),
                 state: StoreModeState::Ready,
@@ -1179,8 +1182,12 @@ mod tests {
         )
         .unwrap();
         let runtime = tokio::runtime::Builder::new_multi_thread().build().unwrap();
-        let started =
-            runtime.block_on(Wallet::start(&settings, vector(), runtime.handle().clone()));
+        let started = runtime.block_on(Wallet::start(
+            &settings,
+            &dir.data_dir(),
+            vector(),
+            runtime.handle().clone(),
+        ));
         assert!(matches!(
             started,
             Err(StartError::StoreMode(StoreModeError::BackendMismatch {
@@ -1190,24 +1197,20 @@ mod tests {
             })) if found == recorded
         ));
         assert!(
-            !settings
-                .dir()
+            !dir.0
                 .file(ldk_node::io::sqlite_store::SQLITE_DB_FILE_NAME)
                 .exists()
         );
-        assert!(lock::locked(&settings.dir()).is_ok());
+        assert!(lock::locked(&dir.0).is_ok());
     }
 
     #[test]
     fn a_start_refuses_ready_sqlite_store_mode_when_database_is_missing_without_recreating_it() {
         let dir = TempDataDir::new("store-mode-ready-missing-db");
-        let settings = Settings {
-            data_dir: dir.data_dir(),
-            ..settings()
-        };
-        std::fs::create_dir_all(settings.dir()).unwrap();
+        let settings = settings();
+        std::fs::create_dir_all(&dir.0).unwrap();
         store_mode::write(
-            &settings.dir(),
+            &dir.0,
             &store_mode::StoreMode {
                 backend: StoreBackend::Sqlite,
                 state: StoreModeState::Ready,
@@ -1215,31 +1218,32 @@ mod tests {
         )
         .unwrap();
         let runtime = tokio::runtime::Builder::new_multi_thread().build().unwrap();
-        let started =
-            runtime.block_on(Wallet::start(&settings, vector(), runtime.handle().clone()));
-        let sqlite_path = settings
-            .dir()
-            .file(ldk_node::io::sqlite_store::SQLITE_DB_FILE_NAME);
+        let started = runtime.block_on(Wallet::start(
+            &settings,
+            &dir.data_dir(),
+            vector(),
+            runtime.handle().clone(),
+        ));
+        let sqlite_path = dir.0.file(ldk_node::io::sqlite_store::SQLITE_DB_FILE_NAME);
         assert!(matches!(
             started,
             Err(StartError::StoreMode(StoreModeError::StoreMissing { store_path, .. }))
                 if store_path == sqlite_path.display().to_string()
         ));
         assert!(!sqlite_path.exists());
-        assert!(lock::locked(&settings.dir()).is_ok());
+        assert!(lock::locked(&dir.0).is_ok());
     }
 
     #[test]
     fn a_start_resumes_initializing_sqlite_store_mode_and_promotes_to_ready() {
         let dir = TempDataDir::new("store-mode-resume-init");
         let settings = Settings {
-            data_dir: dir.data_dir(),
             esplora_url: "http://127.0.0.1:1".parse().unwrap(),
             ..settings()
         };
-        std::fs::create_dir_all(settings.dir()).unwrap();
+        std::fs::create_dir_all(&dir.0).unwrap();
         store_mode::write(
-            &settings.dir(),
+            &dir.0,
             &store_mode::StoreMode {
                 backend: StoreBackend::Sqlite,
                 state: StoreModeState::Initializing,
@@ -1251,11 +1255,17 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let started = Wallet::start(&settings, vector(), runtime.handle().clone()).await;
+            let started = Wallet::start(
+                &settings,
+                &dir.data_dir(),
+                vector(),
+                runtime.handle().clone(),
+            )
+            .await;
             assert!(refused_with_no_chain_source(&started));
         });
         assert_eq!(
-            store_mode::read(&settings.dir()).unwrap(),
+            store_mode::read(&dir.0).unwrap(),
             Some(store_mode::StoreMode {
                 backend: StoreBackend::Sqlite,
                 state: StoreModeState::Ready,
@@ -1266,15 +1276,16 @@ mod tests {
     #[test]
     fn a_start_with_corrupt_store_mode_is_refused_and_leaves_the_dir_free() {
         let dir = TempDataDir::new("store-mode-corrupt");
-        let settings = Settings {
-            data_dir: dir.data_dir(),
-            ..settings()
-        };
-        std::fs::create_dir_all(settings.dir()).unwrap();
-        std::fs::write(settings.dir().file(store_mode::FILE), "version=99\n").unwrap();
+        let settings = settings();
+        std::fs::create_dir_all(&dir.0).unwrap();
+        std::fs::write(dir.0.file(store_mode::FILE), "version=99\n").unwrap();
         let runtime = tokio::runtime::Builder::new_multi_thread().build().unwrap();
-        let started =
-            runtime.block_on(Wallet::start(&settings, vector(), runtime.handle().clone()));
+        let started = runtime.block_on(Wallet::start(
+            &settings,
+            &dir.data_dir(),
+            vector(),
+            runtime.handle().clone(),
+        ));
         assert!(matches!(
             started,
             Err(StartError::StoreMode(StoreModeError::Corrupt {
@@ -1285,7 +1296,7 @@ mod tests {
                 ..
             }))
         ));
-        assert!(lock::locked(&settings.dir()).is_ok());
+        assert!(lock::locked(&dir.0).is_ok());
     }
 
     #[test]
@@ -1293,14 +1304,11 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = TempDataDir::new("node-sqlite-mode");
         let settings = Settings {
-            data_dir: dir.data_dir(),
             esplora_url: "http://127.0.0.1:1".parse().unwrap(),
             ..settings()
         };
-        let sqlite_path = settings
-            .dir()
-            .file(ldk_node::io::sqlite_store::SQLITE_DB_FILE_NAME);
-        std::fs::create_dir_all(settings.dir()).unwrap();
+        let sqlite_path = dir.0.file(ldk_node::io::sqlite_store::SQLITE_DB_FILE_NAME);
+        std::fs::create_dir_all(&dir.0).unwrap();
         std::fs::write(&sqlite_path, []).unwrap();
         std::fs::set_permissions(&sqlite_path, std::fs::Permissions::from_mode(0o644)).unwrap();
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -1308,7 +1316,13 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let started = Wallet::start(&settings, vector(), runtime.handle().clone()).await;
+            let started = Wallet::start(
+                &settings,
+                &dir.data_dir(),
+                vector(),
+                runtime.handle().clone(),
+            )
+            .await;
             assert!(refused_with_no_chain_source(&started));
         });
         let mode = std::fs::metadata(&sqlite_path)
@@ -1365,8 +1379,7 @@ mod tests {
     /// LDK Node built in `dir` from `mnemonic`, with nothing to connect to.
     fn built(dir: &NetworkDir, mnemonic: &Mnemonic) -> Result<Node, BuildError> {
         let settings = settings();
-        let mut config = config(&settings);
-        config.storage_dir_path = dir.to_string();
+        let config = config(&settings, Some(dir));
         let mut builder = Builder::from_config(config);
         builder.set_chain_source_esplora("http://127.0.0.1:1".to_string(), None);
         builder.build(mnemonic.entropy())
@@ -1416,12 +1429,11 @@ mod tests {
     fn no_file_but_the_mnemonic_holds_the_phrase_or_a_key_once_the_node_is_built() {
         let dir = TempDataDir::new("secret-on-disk");
         let settings = Settings {
-            data_dir: dir.data_dir(),
             // Nothing listens there.
             esplora_url: "http://127.0.0.1:1".parse().unwrap(),
             ..settings()
         };
-        let created = Mnemonic::create(&settings.dir()).unwrap();
+        let created = Mnemonic::create(&dir.0).unwrap();
         let words: Vec<String> = created.words().map(String::from).collect();
         let seed = ldk_node::bip39::Mnemonic::parse(words.join(" "))
             .unwrap()
@@ -1442,7 +1454,13 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             // No chain source answers, so the start fails once the build has written its files.
-            let started = Wallet::start(&settings, created, runtime.handle().clone()).await;
+            let started = Wallet::start(
+                &settings,
+                &dir.data_dir(),
+                created,
+                runtime.handle().clone(),
+            )
+            .await;
             assert!(refused_with_no_chain_source(&started));
         });
         let secrets: Vec<Vec<u8>> = words
@@ -1456,9 +1474,9 @@ mod tests {
                 master.to_string().into_bytes(),
             ])
             .collect();
-        let leaks: Vec<_> = files(settings.dir().as_ref())
+        let leaks: Vec<_> = files(dir.0.as_ref())
             .into_iter()
-            .filter(|path| path != &settings.dir().file(mnemonic::FILE))
+            .filter(|path| path != &dir.0.file(mnemonic::FILE))
             .filter(|path| {
                 let bytes = std::fs::read(path).unwrap();
                 secrets.iter().any(|secret| {
@@ -1468,7 +1486,7 @@ mod tests {
                 })
             })
             .collect();
-        assert!(settings.dir().file("ldk_node.log").exists(), "the node ran");
+        assert!(dir.0.file("ldk_node.log").exists(), "the node ran");
         assert_eq!(leaks, Vec::<std::path::PathBuf>::new());
     }
 
@@ -1558,10 +1576,8 @@ mod tests {
     }
 
     #[test]
-    fn a_start_with_a_hosts_store_refuses_default_file_log_sink_without_touching_disk_or_store() {
-        let dir = TempDataDir::new("host-store-default-log");
+    fn a_start_with_a_hosts_store_refuses_default_file_log_sink_without_touching_store() {
         let settings = Settings {
-            data_dir: dir.data_dir(),
             log: LogSink::default(),
             ..settings()
         };
@@ -1574,7 +1590,6 @@ mod tests {
             runtime.handle().clone(),
         ));
         assert!(matches!(started, Err(StartError::DefaultLogSinkWithStore)));
-        assert!(!settings.dir().as_ref().exists());
         assert_eq!(
             memory.list(kv::PRIMARY, kv::META_SECONDARY).unwrap(),
             Vec::<String>::new()
@@ -1582,13 +1597,11 @@ mod tests {
     }
 
     #[test]
-    fn a_start_with_a_hosts_store_accepts_an_explicit_log_file_path_without_touching_data_dir() {
-        let dir = TempDataDir::new("host-store-custom-log");
+    fn a_start_with_a_hosts_store_accepts_an_explicit_log_file_path_with_no_data_dir() {
         let log_dir = TempDataDir::new("host-store-log-file");
         std::fs::create_dir_all(log_dir.0.as_ref()).unwrap();
         let custom_log = log_dir.0.file("custom.log");
         let settings = Settings {
-            data_dir: dir.data_dir(),
             esplora_url: "http://127.0.0.1:1".parse().unwrap(),
             log: LogSink::File {
                 path: Some(custom_log.display().to_string().parse().unwrap()),
@@ -1609,14 +1622,11 @@ mod tests {
         ));
         assert!(refused_with_no_chain_source(&started));
         assert!(custom_log.exists());
-        assert!(!settings.dir().as_ref().exists());
     }
 
     #[test]
-    fn a_start_with_a_hosts_store_keeps_the_nodes_state_in_it_and_touches_no_data_dir() {
-        let dir = TempDataDir::new("host-store");
+    fn a_start_with_a_hosts_store_keeps_the_nodes_state_in_it_with_no_data_dir() {
         let settings = Settings {
-            data_dir: dir.data_dir(),
             // Nothing listens there.
             esplora_url: "http://127.0.0.1:1".parse().unwrap(),
             log: LogSink::Facade,
@@ -1651,7 +1661,191 @@ mod tests {
                 network: Network::Regtest,
             })
         );
-        assert!(!settings.dir().as_ref().exists());
+    }
+
+    /// Minimal in-process regtest Esplora stub serving genesis only so `Node::start` completes.
+    struct StubEsplora {
+        addr: std::net::SocketAddr,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    struct GenesisChain {
+        hash: String,
+        header_hex: String,
+        blocks: String,
+    }
+
+    fn serve_esplora(
+        stream: std::net::TcpStream,
+        chain: &GenesisChain,
+        stop: &std::sync::atomic::AtomicBool,
+    ) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::sync::atomic::Ordering;
+
+        let Ok(mut writer) = stream.try_clone() else {
+            return;
+        };
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        while !stop.load(Ordering::Relaxed) {
+            line.clear();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                break;
+            }
+            let mut parts = line.split_whitespace();
+            let method = parts.next().unwrap_or_default().to_string();
+            let path = parts.next().unwrap_or_default().to_string();
+            let mut content_length = 0;
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    return;
+                }
+                let hdr = line.trim_end();
+                if hdr.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = hdr.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    content_length = value.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0; content_length];
+            if reader.read_exact(&mut body).is_err() {
+                break;
+            }
+            let block = path
+                .strip_prefix("/block/")
+                .and_then(|rest| rest.split_once('/'));
+            let (status, reply) = match (method.as_str(), path.as_str(), block) {
+                ("GET", "/blocks", _) => (200, chain.blocks.as_str()),
+                ("GET", "/blocks/tip/hash" | "/block-height/0", _) => (200, chain.hash.as_str()),
+                ("GET", "/blocks/tip/height", _) => (200, "0"),
+                ("GET", "/fee-estimates", _) => (200, r#"{"1":1.0,"144":1.0}"#),
+                ("GET", _, Some((h, "header"))) if h == chain.hash => {
+                    (200, chain.header_hex.as_str())
+                }
+                ("GET", _, Some((h, "status"))) if h == chain.hash => {
+                    (200, r#"{"in_best_chain":true,"height":0,"next_best":null}"#)
+                }
+                ("GET", _, _) if path.starts_with("/scripthash/") => (200, "[]"),
+                ("POST", "/txs/package", _) => {
+                    (200, r#"{"package_msg":"success","tx-results":{}}"#)
+                }
+                _ => (404, "not found"),
+            };
+            let response = format!(
+                "HTTP/1.1 {status} {}\r\nContent-Length: {}\r\n\r\n{reply}",
+                if status == 200 { "OK" } else { "Not Found" },
+                reply.len()
+            );
+            if writer.write_all(response.as_bytes()).is_err() || writer.flush().is_err() {
+                break;
+            }
+        }
+    }
+
+    impl StubEsplora {
+        fn start() -> Self {
+            use std::fmt::Write as _;
+            use std::net::TcpListener;
+            use std::sync::atomic::{AtomicBool, Ordering};
+
+            use ldk_node::bitcoin::consensus::encode::serialize;
+            use ldk_node::bitcoin::constants::genesis_block;
+
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&stop);
+            let genesis = genesis_block(bitcoin::Network::Regtest);
+            let header = genesis.header;
+            let hash = genesis.block_hash().to_string();
+            let header_hex = serialize(&header).iter().fold(String::new(), |mut out, b| {
+                let _ = write!(out, "{b:02x}");
+                out
+            });
+            let blocks = format!(
+                r#"[{{"id":"{hash}","height":0,"version":{},"timestamp":{},"tx_count":{},"size":{},"weight":{},"merkle_root":"{}","previousblockhash":null,"mediantime":{},"nonce":{},"bits":{},"difficulty":0.0}}]"#,
+                header.version.to_consensus(),
+                header.time,
+                genesis.txdata.len(),
+                serialize(&genesis).len(),
+                genesis.weight().to_wu(),
+                header.merkle_root,
+                header.time,
+                header.nonce,
+                header.bits.to_consensus(),
+            );
+            let chain = Arc::new(GenesisChain {
+                hash,
+                header_hex,
+                blocks,
+            });
+            let thread = std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    if flag.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let Ok(stream) = stream else { continue };
+                    let chain = Arc::clone(&chain);
+                    let stop = Arc::clone(&flag);
+                    std::thread::spawn(move || serve_esplora(stream, &chain, &stop));
+                }
+            });
+            Self {
+                addr,
+                stop,
+                thread: Some(thread),
+            }
+        }
+
+        fn url(&self) -> String {
+            format!("http://{}", self.addr)
+        }
+    }
+
+    impl Drop for StubEsplora {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = std::net::TcpStream::connect(self.addr);
+            if let Some(handle) = self.thread.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    #[test]
+    fn a_start_with_a_hosts_store_starts_and_stops_with_no_data_dir() {
+        let esplora = StubEsplora::start();
+        let settings = Settings {
+            esplora_url: esplora.url().parse().unwrap(),
+            log: LogSink::Facade,
+            rgs_url: "http://127.0.0.1:1".parse().unwrap(),
+            ..settings()
+        };
+        let memory = Arc::new(Memory::default());
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+        runtime.block_on(async move {
+            let wallet = Wallet::start_with_store(
+                &settings,
+                vector(),
+                PaginatedKVStoreSyncWrapper(Arc::clone(&memory)),
+                handle,
+            )
+            .await
+            .unwrap();
+            assert!(wallet.status().await.unwrap().running);
+            wallet.stop().await.unwrap();
+        });
     }
 
     #[test]
@@ -1660,9 +1854,7 @@ mod tests {
         use ldk_node::lightning_invoice::InvoiceBuilder;
         use ldk_node::lightning_types::payment::PaymentSecret;
 
-        let dir = TempDataDir::new("host-store-repair");
         let settings = Settings {
-            data_dir: dir.data_dir(),
             esplora_url: "http://127.0.0.1:1".parse().unwrap(),
             log: LogSink::Facade,
             ..settings()
@@ -1804,9 +1996,7 @@ mod tests {
             }
         }
 
-        let dir = TempDataDir::new("host-store-repair-err");
         let settings = Settings {
-            data_dir: dir.data_dir(),
             esplora_url: "http://127.0.0.1:1".parse().unwrap(),
             log: LogSink::Facade,
             ..settings()
@@ -1842,9 +2032,7 @@ mod tests {
 
     #[test]
     fn a_start_with_a_hosts_store_holding_ldk_state_without_tender_namespace_is_refused() {
-        let dir = TempDataDir::new("host-store-wiped");
         let settings = Settings {
-            data_dir: dir.data_dir(),
             esplora_url: "http://127.0.0.1:1".parse().unwrap(),
             log: LogSink::Facade,
             ..settings()
@@ -1879,24 +2067,29 @@ mod tests {
     fn a_wallets_files_all_live_in_its_networks_directory() {
         use std::os::unix::fs::PermissionsExt;
         let dir = TempDataDir::new("network-files");
+        let signet = dir.data_dir().network_dir(Network::Signet);
         let settings = Settings {
             network: Network::Signet,
-            data_dir: dir.data_dir(),
             // Nothing listens there.
             esplora_url: "http://127.0.0.1:1".parse().unwrap(),
             ..settings()
         };
-        let created = Mnemonic::create(&settings.dir()).unwrap();
+        let created = Mnemonic::create(&signet).unwrap();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
             .unwrap();
         runtime.block_on(async {
             // No chain source answers, so the start fails once the build has written its files.
-            let started = Wallet::start(&settings, created, runtime.handle().clone()).await;
+            let started = Wallet::start(
+                &settings,
+                &dir.data_dir(),
+                created,
+                runtime.handle().clone(),
+            )
+            .await;
             assert!(refused_with_no_chain_source(&started));
         });
-        let signet = settings.dir();
         let sqlite_file = ldk_node::io::sqlite_store::SQLITE_DB_FILE_NAME;
         let written = files(std::path::Path::new(dir.data_dir().as_ref()));
         for name in [
@@ -1944,33 +2137,44 @@ mod tests {
 
     #[test]
     fn the_wallet_does_not_listen() {
-        assert_eq!(config(&settings()).listening_addresses, None);
+        assert_eq!(config(&settings(), None).listening_addresses, None);
     }
 
-    fn on(network: Network) -> Config {
-        config(&Settings {
-            network,
-            ..settings()
-        })
+    fn on(network: Network, data_dir: Option<&DataDir>) -> Config {
+        let dir = data_dir.map(|dir| dir.network_dir(network));
+        config(
+            &Settings {
+                network,
+                ..settings()
+            },
+            dir.as_ref(),
+        )
     }
 
     #[test]
     fn regtest_runs_ldk_node_on_regtest_in_its_own_directory() {
-        let config = on(Network::Regtest);
+        let data_dir: DataDir = "/wallet".parse().unwrap();
+        let config = on(Network::Regtest, Some(&data_dir));
         assert_eq!(config.network, ldk_node::bitcoin::Network::Regtest);
         assert_eq!(config.storage_dir_path, "/wallet/regtest");
     }
 
     #[test]
     fn signet_runs_ldk_node_on_signet_in_its_own_directory() {
-        let config = on(Network::Signet);
+        let data_dir: DataDir = "/wallet".parse().unwrap();
+        let config = on(Network::Signet, Some(&data_dir));
         assert_eq!(config.network, ldk_node::bitcoin::Network::Signet);
         assert_eq!(config.storage_dir_path, "/wallet/signet");
     }
 
     #[test]
+    fn a_host_store_leaves_ldk_nodes_storage_dir_path_empty() {
+        assert_eq!(on(Network::Regtest, None).storage_dir_path, "");
+    }
+
+    #[test]
     fn the_lsps_splices_lock_at_once_and_the_wallets_own_after_a_confirmation() {
-        let cfg = config(&settings());
+        let cfg = config(&settings(), None);
         assert_eq!(cfg.inbound_splice_min_depth, Some(0));
         assert_eq!(cfg.outbound_splice_min_depth, Some(1));
     }
@@ -1978,14 +2182,14 @@ mod tests {
     #[test]
     fn the_wallets_contributions_join_only_its_own_splices() {
         assert_eq!(
-            config(&settings()).contribute_only_to_own_splices,
+            config(&settings(), None).contribute_only_to_own_splices,
             Some(true)
         );
     }
 
     #[test]
     fn the_sync_and_splice_status_events_are_on() {
-        let cfg = config(&settings());
+        let cfg = config(&settings(), None);
         assert!(cfg.emit_onchain_wallet_synced_events);
         assert!(cfg.emit_splice_tx_status_changed_events);
     }
@@ -1994,21 +2198,26 @@ mod tests {
     fn the_log_facade_writes_no_log_file_in_the_data_dir() {
         let dir = TempDataDir::new("log-facade");
         let settings = Settings {
-            data_dir: dir.data_dir(),
             esplora_url: "http://127.0.0.1:1".parse().unwrap(),
             log: LogSink::Facade,
             ..settings()
         };
-        let created = Mnemonic::create(&settings.dir()).unwrap();
+        let created = Mnemonic::create(&dir.0).unwrap();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
             .unwrap();
         runtime.block_on(async {
-            let started = Wallet::start(&settings, created, runtime.handle().clone()).await;
+            let started = Wallet::start(
+                &settings,
+                &dir.data_dir(),
+                created,
+                runtime.handle().clone(),
+            )
+            .await;
             assert!(refused_with_no_chain_source(&started));
         });
-        assert!(!settings.dir().file("ldk_node.log").exists());
+        assert!(!dir.0.file("ldk_node.log").exists());
     }
 
     #[test]
@@ -2016,7 +2225,6 @@ mod tests {
         let dir = TempDataDir::new("log-custom-file");
         let custom = dir.0.file("custom.log");
         let settings = Settings {
-            data_dir: dir.data_dir(),
             esplora_url: "http://127.0.0.1:1".parse().unwrap(),
             log: LogSink::File {
                 path: Some(custom.display().to_string().parse().unwrap()),
@@ -2024,19 +2232,25 @@ mod tests {
             },
             ..settings()
         };
-        let created = Mnemonic::create(&settings.dir()).unwrap();
+        let created = Mnemonic::create(&dir.0).unwrap();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
             .unwrap();
         runtime.block_on(async {
-            let started = Wallet::start(&settings, created, runtime.handle().clone()).await;
+            let started = Wallet::start(
+                &settings,
+                &dir.data_dir(),
+                created,
+                runtime.handle().clone(),
+            )
+            .await;
             assert!(refused_with_no_chain_source(&started));
         });
         assert!(custom.exists());
         let written = std::fs::read_to_string(&custom).unwrap();
         assert_ne!(written, "");
         assert!(!written.contains(" DEBUG "), "{written}");
-        assert!(!settings.dir().file("ldk_node.log").exists());
+        assert!(!dir.0.file("ldk_node.log").exists());
     }
 }

@@ -41,7 +41,7 @@ mod tests {
     use tender_core::network::Network;
     use tender_node::bitcoin::address::NetworkUnchecked;
     use tender_node::{
-        EsploraLimits, LogSink, Lsp, Mnemonic, Settings, ToSelfDelay, Wallet, bitcoin,
+        DataDir, EsploraLimits, LogSink, Lsp, Mnemonic, Settings, ToSelfDelay, Wallet, bitcoin,
     };
     use tokio::sync::watch;
     use tower::ServiceExt;
@@ -78,9 +78,9 @@ mod tests {
         let dir =
             TempDir(std::env::temp_dir().join(format!("tenderd-addresses-{}", std::process::id())));
         let _ = std::fs::remove_dir_all(&dir.0);
+        let data_dir: DataDir = dir.0.display().to_string().parse().unwrap();
         let settings = Settings {
             network: Network::Regtest,
-            data_dir: dir.0.display().to_string().parse().unwrap(),
             esplora_url: esplora.url().parse().unwrap(),
             esplora_limits: EsploraLimits::default(),
             onchain_sync_interval: None,
@@ -98,7 +98,7 @@ mod tests {
             max_liquidity_fee: MaxLiquidityFee::default(),
             max_routing_fee: None,
         };
-        let mnemonic = Mnemonic::create(&settings.dir()).unwrap();
+        let mnemonic = Mnemonic::create(&data_dir.network_dir(settings.network)).unwrap();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -106,7 +106,11 @@ mod tests {
             .unwrap();
         let handle = runtime.handle().clone();
         runtime.block_on(async move {
-            let wallet = Arc::new(Wallet::start(&settings, mnemonic, handle).await.unwrap());
+            let wallet = Arc::new(
+                Wallet::start(&settings, &data_dir, mnemonic, handle)
+                    .await
+                    .unwrap(),
+            );
             let (_stop_tx, stop_rx) = watch::channel(false);
             let (served, mut released) = Served::new(Arc::clone(&wallet), stop_rx);
             let app = router(served).unwrap();

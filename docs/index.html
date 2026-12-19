@@ -343,7 +343,7 @@ API.</p>
 which no code implements.</figcaption>
 </figure>
 <p><strong>The library.</strong> <code>Wallet::start</code> (behind default feature
-<code>storage-sqlite</code>) takes the settings, the mnemonic
+<code>storage-sqlite</code>) takes the settings, the data dir, the mnemonic
 and the host's tokio runtime, which must be multi-threaded because LDK Node runs on it; it locks
 the network's directory, binds it to SQLite via <code>store.mode</code>, opens LDK Node's bundled
 SQLite store in verified <code>WAL</code> + <code>FULL</code> mode, checks or initializes the
@@ -351,7 +351,7 @@ SQLite store in verified <code>WAL</code> + <code>FULL</code> mode, checks or in
 exclusive startup repair before starting the node (<code class="commit">292823c</code>).
 <code>Wallet::start_with_store</code> takes an owned <code>PaginatedKVStore</code> the host built
 (such as VSS or a filesystem store) and requires an explicit <code>LogSink</code> (refusing
-<code>LogSink::File</code> without a path), opening no data dir, lock file or SQLite database. The
+<code>LogSink::File</code> without a path), taking no data dir and opening no lock file or SQLite database. The
 settings also choose where LDK Node logs, a file or the <code>log</code> facade,
 and how much the Esplora sync may hold in memory (<code class="commit">189bde3</code>,
 <code class="commit">28da686</code>), and <code>Wallet::status</code> reports whether the node

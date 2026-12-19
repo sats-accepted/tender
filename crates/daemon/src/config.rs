@@ -147,11 +147,19 @@ pub struct Config {
     socket: Option<SocketPath>,
 }
 
-/// What the daemon runs: the wallet, and the socket it serves the API on.
+/// What the daemon runs: the wallet, its data dir, and the socket it serves the API on.
 #[derive(Debug, Eq, PartialEq)]
 pub struct Daemon {
+    pub data_dir: DataDir,
     pub settings: Settings,
     pub socket: SocketPath,
+}
+
+impl Daemon {
+    /// The directory of the configured network's wallet.
+    pub fn dir(&self) -> NetworkDir {
+        self.data_dir.network_dir(self.settings.network)
+    }
 }
 
 #[derive(Debug, Eq, PartialEq, thiserror::Error)]
@@ -175,9 +183,9 @@ impl Config {
             (None, None) => return Err(ConfigError::NoSocket),
         };
         Ok(Daemon {
+            data_dir: self.data_dir,
             settings: Settings {
                 network: self.network,
-                data_dir: self.data_dir,
                 esplora_url: self.esplora_url,
                 esplora_limits: EsploraLimits::default(),
                 onchain_sync_interval: self.onchain_sync_interval_secs,
@@ -268,11 +276,11 @@ mod tests {
         ])
         .daemon(None)
         .unwrap();
+        assert_eq!(daemon.data_dir, "/wallet".parse().unwrap());
         assert_eq!(
             daemon.settings,
             Settings {
                 network: Network::Regtest,
-                data_dir: "/wallet".parse().unwrap(),
                 esplora_url: "http://127.0.0.1:3002".parse().unwrap(),
                 esplora_limits: EsploraLimits::default(),
                 onchain_sync_interval: Some(OnchainSyncInterval::new(10).unwrap()),

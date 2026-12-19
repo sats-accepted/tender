@@ -93,7 +93,7 @@ footer { margin-top: 3rem; font-size: .9rem; color: var(--muted); }
 <h1>Tender, explained</h1>
 <p class="lede">How self-custodial Lightning for merchants, with one channel and one balance, is
 put together, why it is built this way, and where it sits among Lightning wallets.</p>
-<p class="stamp">Checked against the code at <code class="commit" id="checked-against">14cfeda</code>. The
+<p class="stamp">Checked against the code at <code class="commit" id="checked-against">a54f853</code>. The
 <a href="../specs/00-overview.md">specs</a> hold the rules and their Evidence; this page is
 the map.</p>
 </header>
@@ -220,8 +220,8 @@ for each network, with OpenAPI schema
 derives behind an optional <code>openapi</code> feature only <code>tender-daemon</code>
 enables.</li>
 <li><a href="../crates/node/src/lib.rs"><code>tender-node</code></a>, the node shell: LDK Node,
-the data dir with a directory for each network and the lock on it, the wallet's own store, the
-one event loop.</li>
+the local data dir and lock (behind <code>storage-sqlite</code>), the <code>tender</code> namespace
+in LDK Node's store, exclusive startup repair, and the event loop.</li>
 <li><a href="../crates/daemon/src/main.rs"><code>tender-daemon</code></a>, the
 <code>tenderd</code> binary: the process, its Unix socket, the HTTP API.</li>
 <li><a href="../crates/cli/src/main.rs"><code>tender-cli</code></a>, the <code>tender</code>
@@ -342,11 +342,17 @@ API.</p>
 <figcaption>Solid: what runs today. Dashed: the mobile surface spec 00 and spec 01 describe,
 which no code implements.</figcaption>
 </figure>
-<p><strong>The library.</strong> <code>Wallet::start</code> takes the settings, the mnemonic
-and the host's tokio runtime, which must be multi-threaded because LDK Node runs on it, and opens
-LDK Node's SQLite store in the network's directory (<code class="commit">292823c</code>),
-and <code>Wallet::start_with_store</code> takes a <code>PaginatedKVStore</code> the
-host built (including a filesystem store if an embedder wants one). The settings also choose where LDK Node logs, a file or the <code>log</code> facade,
+<p><strong>The library.</strong> <code>Wallet::start</code> (behind default feature
+<code>storage-sqlite</code>) takes the settings, the mnemonic
+and the host's tokio runtime, which must be multi-threaded because LDK Node runs on it; it locks
+the network's directory, binds it to SQLite via <code>store.mode</code>, opens LDK Node's bundled
+SQLite store in verified <code>WAL</code> + <code>FULL</code> mode, checks or initializes the
+<code>tender</code> namespace (refusing a wiped namespace on an initialized store), and runs
+exclusive startup repair before starting the node (<code class="commit">292823c</code>).
+<code>Wallet::start_with_store</code> takes an owned <code>PaginatedKVStore</code> the host built
+(such as VSS or a filesystem store) and requires an explicit <code>LogSink</code> (refusing
+<code>LogSink::File</code> without a path), opening no data dir, lock file or SQLite database. The
+settings also choose where LDK Node logs, a file or the <code>log</code> facade,
 and how much the Esplora sync may hold in memory (<code class="commit">189bde3</code>,
 <code class="commit">28da686</code>), and <code>Wallet::status</code> reports whether the node
 runs, whether the LSP is connected, the graph's size and the last syncs
@@ -387,10 +393,12 @@ how it follows a payment is under <a href="#api">the API</a>.</p>
 <div class="block">
 <dl class="surprises">
 <dt id="s-lock">A stopped wallet keeps its network's directory locked.</dt>
-<dd>Until the process ends. LDK Node's store writes can outlive its stop on the blocking pool,
-so the lock file is never closed once the records are open
+<dd>When started on a local data dir (<code>Wallet::start</code>), until the process ends. LDK
+Node's <code>SqliteStore</code> writes can outlive its stop on the blocking pool, so the lock file
+is never closed once the store is open
 (<a href="../crates/node/src/lock.rs"><code>lock.rs</code></a>, <code>mem::forget</code> in
-<a href="../crates/node/src/lib.rs"><code>lib.rs</code></a>).</dd>
+<a href="../crates/node/src/lib.rs"><code>lib.rs</code></a>). <code>Wallet::start_with_store</code>
+touches no data dir and takes no file lock.</dd>
 <dt id="s-exit">tenderd exits without shutting its runtime down.</dt>
 <dd>Tearing the runtime down while LDK Node stops makes LDK Node panic, so the daemon calls
 <code>process::exit</code> and a quit ends like a kill. That is safe because LDK Node writes its
@@ -508,14 +516,16 @@ and no record. The wallet's fork of LDK Node adds the event, <code>PaymentReceiv
 withheld and the fee quoted (<code class="commit">595ed1c</code>,
 <code class="commit">05ff2d1</code>, <code class="commit">d09ac43</code>).</p>
 <p><strong>The record.</strong> LDK Node keeps no record of an invoice until a payment to it
-is claimable, so the wallet records each invoice it makes in <code>tender/open_invoices</code>
-and <code>tender/invoices</code> inside LDK Node's shared <code>PaginatedKVStore</code>
+is claimable, so the wallet writes <code>tender/open_invoices/&lt;h&gt;</code> before
+<code>tender/invoices/&lt;h&gt;</code> inside LDK Node's shared <code>PaginatedKVStore</code> on a
+detached runtime task
 (<a href="../crates/node/src/kv.rs"><code>kv.rs</code></a>,
 <a href="../crates/node/src/invoices.rs"><code>invoices.rs</code></a>),
 and tells the event loop to watch its deadline.
 <code>GET /invoices/{hash}</code> reads that record, with why its latest payment was failed back
 while it is open; <code>Node::inbound_payment_by_hash</code> says whether it was paid or has a
-claim in progress (<a href="../specs/04-store.md">spec 04</a>, reversing
+claim in progress (answering <code>503</code>, never <code>expired</code>, while a claim is in
+flight; <a href="../specs/04-store.md">spec 04</a>, reversing
 <code class="commit">7740303</code>, <a href="#d-store">Decisions</a>).</p>
 <p><strong>On the harness</strong> the LSP charges 1% and opens twice the
 capacity the payment needs. A first receive of 50,000
@@ -714,13 +724,24 @@ CLI warns. Adding LDK's claimable balances instead would count funds twice aroun
 <h2>The plumbing</h2>
 
 <h3 id="events">The event loop, and why it reads the store</h3>
-<p>LDK Node hands out events one at a time and replays any not marked handled after a restart.
-The wallet runs one loop over them for the life of the node
-(<a href="../crates/node/src/wait.rs"><code>wait.rs</code></a>). For each event it cares about
-it records why a payment failed in the wallet's store, or clears an invoice's reason once a
-payment arrives, broadcasts a <code>WalletEvent</code> to every subscriber, and only then marks
-the event handled. It also watches open invoices' deadlines and raises
-<code>invoice_expired</code> when one passes (<code class="commit">5562952</code>). A subscriber
+<p>LDK Node hands out events one at a time and replays any not marked handled after a restart,
+with our fork's serialized <code>EventQueue</code> persisting acknowledgement under one lock.
+Before <code>Node::start</code> and before <code>Wallet::start</code> or
+<code>Wallet::start_with_store</code> returns, exclusive startup repair drains and acknowledges any
+already-queued LDK events into the <code>tender</code> namespace and reconciles
+<code>tender/open_invoices</code> against <code>tender/invoices</code> and
+<code>Node::inbound_payment_by_hash</code>: removing orphans, claimed and expired entries without
+emitting events, passing over undecodable records untouched, and seeding the loop with every
+surviving open and <code>ClaimInProgress</code> deadline. Once running, one event loop handles new
+events (<a href="../crates/node/src/wait.rs"><code>wait.rs</code></a>): for each event it cares
+about it records why a payment failed, or clears an invoice's reason and removes
+<code>open_invoices/&lt;h&gt;</code> when a payment arrives (passing over undecodable records
+without overwriting them), broadcasts a <code>WalletEvent</code> to every subscriber, and only then
+marks the event handled. For due deadlines, it runs three-phase expiry: read-only classification,
+<code>open_invoices</code> removal, and <code>invoice_expired</code> broadcast (re-arming clock
+step-backs and <code>ClaimInProgress</code> at <code>WAKE_CAP</code>), emitting zero events if
+evaluation or removal fails (<code class="commit">5562952</code>,
+<a href="../specs/04-store.md">spec 04</a>). A subscriber
 more than 256 events behind is told it lagged.</p>
 <p>An event says that something changed, not what is now true. That is LDK Node's payment
 store, which LDK Node updates <em>before</em> it queues the event for a claimed, sent or failed
@@ -761,8 +782,9 @@ before it broadcasts (<code class="commit">61eb2a7</code>, <code class="commit">
 </svg>
 <figcaption>The store is written before the event is queued, so an event only wakes a reader and the read says what is true.</figcaption>
 </figure>
-<p>An event broadcast but not marked handled when the process dies is replayed on the next
-start, which readers of the store take in their stride.</p>
+<p>An event broadcast but not marked handled when the process dies is replayed during startup
+repair on the next start before serving resumes, which idempotent handlers and store readers take in
+their stride.</p>
 
 <h4>Surprises</h4>
 <div class="block">
@@ -785,9 +807,11 @@ Node loses").</dd>
 </div>
 <h4>Today and the spec</h4>
 <div class="block today">
-<p>The loop does what spec 01 describes. What it rests on, LDK Node's store-before-event
-ordering and the fork's <code>PaymentReceiveFailed</code>, is in
-<a href="../specs/00-overview.md#evidence">spec 00, Evidence</a>.</p>
+<p>The loop and startup repair implement spec 01 and spec 04. What they rest on, LDK Node's
+store-before-event ordering, serialized <code>EventQueue</code>,
+<code>inbound_payments_by_hash</code> index and the fork's <code>PaymentReceiveFailed</code>, is in
+<a href="../specs/00-overview.md#evidence">spec 00, Evidence</a> and
+<a href="../specs/04-store.md#evidence">spec 04, Evidence</a>.</p>
 </div>
 
 <h3 id="api">The API and its event stream</h3>
@@ -860,7 +884,7 @@ strings. Errors are RFC 9457 Problem Details, one <code>type</code> per failure 
 library error reports its own failure kind (<a href="../crates/core/src/error.rs"><code>ErrorKind</code></a>),
 which the daemon maps to a status saying who can fix it: <code>422</code> for a rule (a fee
 over its limit, an invoice of another network), <code>409</code> for the wallet's state (no channel yet), <code>503</code> for
-something that may pass (the LSP out of reach, or no route before the RGS server gives a first
+something that may pass (the LSP out of reach, a payment claim in progress, or no route before the RGS server gives a first
 snapshot), <code>500</code> for the wallet's own fault
 (<a href="../crates/daemon/src/api/problem.rs"><code>problem.rs</code></a>). Wire types live
 in <a href="../crates/api/src/lib.rs"><code>tender-api</code></a> and stay at each end's
@@ -1096,14 +1120,16 @@ ahead of the LSP, which stays on an earlier revision, with bounds on what it rea
 (<code class="commit">8913301</code>), queries for the on-chain wallet's coins, a transaction's status and
 the most a direct send can pay (<code class="commit">7e5773b</code>), and
 <code>SqliteStore</code> durability, public graph counts and an LSPS2 delay check
-(<code class="commit">b5fe1f1</code>).
+(<code class="commit">b5fe1f1</code>), serialized <code>EventQueue</code>
+(<code class="commit">fd6513c</code>), and the <code>inbound_payments_by_hash</code> index with
+read-only in-flight claim detection in rust-lightning (<code class="commit">c793686</code>).
 Our three forks of LDK (all on branch <code>wallet-0.3</code>, to be offered upstream) carry the
 pieces upstream lacks: rust-lightning adds the hardened LSPS2 splice-in state machine,
 per-attempt splice IDs, caller-chosen HTLC failure reasons, persisted
 <code>pending_reestablish_forwards</code>, an in-flight cap that follows splices, splice RBF
 eligibility decided per splice, a knob that keeps a node's contributions out of splices its
-peer starts, a network graph the caller sizes, and broadcasting a splice that a monitor
-update releases; LDK Node
+peer starts, a network graph the caller sizes, broadcasting a splice that a monitor
+update releases, and a read-only in-flight inbound claim query; LDK Node
 adds <code>ldk-node#1231</code>, <code>PaymentReceiveFailed</code> (variant 255), splice
 min-depth knobs and that contribution knob, a builder-sized network graph, the caller's
 <code>to_self_delay</code>, rustls' provider behind a default <code>aws-lc-rs</code> feature
@@ -1111,7 +1137,9 @@ min-depth knobs and that contribution knob, a builder-sized network graph, the c
 and details, the caller's splice
 IDs, opt-in events for on-chain syncs and splice-out status, bounds on what it reads from
 Esplora (on forks of esplora-client and bdk_esplora), on-chain coin, status and send-amount
-queries, <code>SqliteStore</code> in verified <code>WAL</code> + <code>FULL</code> mode, public
+queries, <code>SqliteStore</code> in verified <code>WAL</code> + <code>FULL</code> mode with a
+<code>storage-sqlite-bundled</code> feature, serialized <code>EventQueue</code> persistence, the
+<code>inbound_payments_by_hash</code> index and pre-<code>claim_funds</code> barrier, public
 graph counts and an LSPS2 delay check, the LSPS2 splice-in service,
 which splices by the client's advertised cap, the LSPS2 offers a caller chooses from and the
 wallet's RGS patches

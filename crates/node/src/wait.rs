@@ -23,6 +23,7 @@ use crate::Wallet;
 use crate::invoices::{
     self, BatchExpiry, Change, Expiry, ExpiryBatchError, PaymentIds, RecordError,
 };
+use crate::kv::KvStore;
 use crate::pay::Reason;
 use crate::store::Store;
 
@@ -386,6 +387,7 @@ impl Events {
     pub(crate) fn start(
         runtime: &Handle,
         node: Arc<Node>,
+        kv: KvStore,
         store: Arc<Store>,
         payment_ids: Arc<PaymentIds>,
     ) -> Self {
@@ -398,6 +400,7 @@ impl Events {
         let work = runtime.spawn(async move {
             handle(
                 &node,
+                &kv,
                 &store,
                 &payment_ids,
                 &handling,
@@ -457,40 +460,35 @@ async fn reserve(sender: &mpsc::Sender<(PaymentHash, Duration)>) -> Option<Deadl
         .map(DeadlinePermit)
 }
 
-/// A change an event makes to the wallet's own records.
-enum Write {
-    Invoice(Change),
-    SendFailed(Reason),
-}
-
-/// Writes what `event` changes in the wallet's own records, on the blocking pool.
-async fn record(store: &Arc<Store>, event: WalletEvent) -> Result<(), Unhandled> {
-    let (payment_hash, write) = match event {
+/// Writes what `event` changes in the wallet's own records.
+async fn record(kv: &KvStore, store: &Arc<Store>, event: WalletEvent) -> Result<(), Unhandled> {
+    let (payment_hash, change) = match event {
         WalletEvent::FailedBack {
             payment_hash,
             reason,
-        } => (payment_hash, Write::Invoice(Change::FailedBack(reason))),
-        WalletEvent::PaymentFailed {
-            payment_hash,
-            reason,
-        } => (payment_hash, Write::SendFailed(reason)),
-        WalletEvent::PaymentReceived { payment_hash } => {
-            (payment_hash, Write::Invoice(Change::Received))
-        }
+        } => (payment_hash, Change::FailedBack(reason)),
         // Its end is recorded as it is found.
         WalletEvent::InvoiceExpired { .. } | WalletEvent::PaymentSucceeded { .. } => {
             return Ok(());
         }
+        WalletEvent::PaymentFailed {
+            payment_hash,
+            reason,
+        } => {
+            return kv
+                .set_send_failure(payment_hash, reason)
+                .await
+                .map_err(|source| Unhandled::Record {
+                    payment_hash,
+                    source: RecordError::Kv(source),
+                });
+        }
+        WalletEvent::PaymentReceived { payment_hash } => (payment_hash, Change::Received),
     };
     let store = Arc::clone(store);
     // A panic is kept as the loop's end, not resumed, so the end says why.
     Handle::current()
-        .spawn_blocking(move || match write {
-            Write::Invoice(change) => invoices::change(&store, payment_hash, change),
-            Write::SendFailed(reason) => store
-                .set_send_failure(payment_hash, reason)
-                .map_err(RecordError::Store),
-        })
+        .spawn_blocking(move || invoices::change(&store, payment_hash, change))
         .await
         .map_err(|source| Unhandled::RecordUnfinished {
             payment_hash,
@@ -565,6 +563,7 @@ async fn expire(
 /// The loop's work from start to stop; it ends, with why, only on a failure.
 async fn handle(
     node: &Arc<Node>,
+    kv: &KvStore,
     store: &Arc<Store>,
     payment_ids: &Arc<PaymentIds>,
     sender: &broadcast::Sender<WalletEvent>,
@@ -613,7 +612,7 @@ async fn handle(
                 deadlines.remove(payment_hash);
             }
             // Recorded first, so a subscriber reading on the event finds it.
-            record(store, event).await?;
+            record(kv, store, event).await?;
             // None subscribed is no failure: what changed is in the store.
             let _ = sender.send(event);
         }
@@ -1017,5 +1016,54 @@ mod tests {
         let rendered = unfinished.to_string();
         assert!(rendered.contains(&hash_a.to_string()), "{rendered}");
         assert!(rendered.contains(&hash_b.to_string()), "{rendered}");
+    }
+
+    #[test]
+    fn payment_failed_stops_without_overwriting_an_undecodable_send_failure() {
+        use crate::kv::{self, KvError, RecordDecodeError};
+        use crate::temp_data_dir::TempDataDir;
+
+        let dir = TempDataDir::new("wait-corrupt-send");
+        std::fs::create_dir_all(dir.0.as_ref()).unwrap();
+        let store = Arc::new(Store::open(&dir.0).unwrap());
+        let kv = KvStore::in_memory();
+        let key = kv::payment_hash_key(HASH);
+        let raw = [&[2_u8], b"route_not_found".as_slice()].concat();
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            kv.write(kv::PRIMARY, kv::SENDS_SECONDARY, &key, raw.clone())
+                .await
+                .unwrap();
+            let err = record(
+                &kv,
+                &store,
+                WalletEvent::PaymentFailed {
+                    payment_hash: HASH,
+                    reason: Reason(Some(PaymentFailureReason::RouteNotFound)),
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(
+                err,
+                Unhandled::Record {
+                    payment_hash,
+                    source: RecordError::Kv(KvError::CorruptRecord {
+                        secondary,
+                        key: found_key,
+                        source: RecordDecodeError::UnsupportedVersion { found: 2, known: 1 },
+                    }),
+                } if payment_hash == HASH && secondary == kv::SENDS_SECONDARY && found_key == key
+            ));
+            assert_eq!(
+                kv.read_optional(kv::PRIMARY, kv::SENDS_SECONDARY, &key)
+                    .await
+                    .unwrap(),
+                Some(raw)
+            );
+        });
     }
 }

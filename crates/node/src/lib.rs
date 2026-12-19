@@ -32,8 +32,8 @@ pub use channels::{Channel, ChannelState, ChannelsError, Commitments, Funding};
 pub use follow::{FollowError, InvoiceEnd, SendEnd};
 use invoices::PaymentIds;
 pub use invoices::{Invoice, InvoiceError, InvoiceState, RecordError};
-use kv::SharedStore;
 pub use kv::{KvError, KvOperation, RecordDecodeError, WipeEvidence};
+use kv::{KvStore, SharedStore};
 pub use ldk_node::bitcoin::secp256k1::PublicKey;
 use ldk_node::config::{
     AnchorChannelsConfig, BackgroundSyncConfig, Config, EsploraResponseLimits, EsploraSyncConfig,
@@ -228,6 +228,7 @@ fn esplora_sync_config(
 pub struct Wallet {
     network: Network,
     data_dir: NetworkDir,
+    kv: KvStore,
     store: Arc<Store>,
     payment_ids: Arc<PaymentIds>,
     lsp: PublicKey,
@@ -429,7 +430,7 @@ fn build_and_start<S: PaginatedKVStore + Send + Sync + 'static>(
     kv_store: S,
     store_mode_ready: bool,
     after_schema: impl FnOnce() -> Result<(), StartError>,
-) -> Result<Node, StartError> {
+) -> Result<(Node, KvStore), StartError> {
     let (shared, kv) = SharedStore::pair(kv_store);
     runtime
         .block_on(kv::init_schema(&kv, settings.network, store_mode_ready))
@@ -479,7 +480,7 @@ fn build_and_start<S: PaginatedKVStore + Send + Sync + 'static>(
         settings: Box::new(settings.clone()),
         source,
     })?;
-    Ok(node)
+    Ok((node, kv))
 }
 
 /// A spawned task's output, its panic resumed here; it fails only if its runtime shut down.
@@ -523,7 +524,7 @@ impl Wallet {
             let sqlite = open_sqlite_store(&dir)?;
             // Held until the process ends: SqliteStore's StoreRuntime::Drop does not drain writes.
             mem::forget(lock);
-            let node = build_and_start(
+            let (node, kv) = build_and_start(
                 settings,
                 &mnemonic,
                 handle,
@@ -531,7 +532,7 @@ impl Wallet {
                 mode_state == StoreModeState::Ready,
                 || promote_sqlite_ready(&dir, mode_state),
             )?;
-            Ok((node, store))
+            Ok((node, kv, store))
         })
         .await
     }
@@ -560,8 +561,8 @@ impl Wallet {
             let wallet_store = Store::open(&dir).map_err(StartError::Store)?;
             // Held until the process ends: from the build on, a store write can outlive the node.
             mem::forget(lock);
-            let node = build_and_start(settings, &mnemonic, handle, store, false, || Ok(()))?;
-            Ok((node, wallet_store))
+            let (node, kv) = build_and_start(settings, &mnemonic, handle, store, false, || Ok(()))?;
+            Ok((node, kv, wallet_store))
         })
         .await
     }
@@ -569,13 +570,15 @@ impl Wallet {
     async fn launched(
         settings: &Settings,
         runtime: Handle,
-        start: impl FnOnce(&Settings, Handle) -> Result<(Node, Store), StartError> + Send + 'static,
+        start: impl FnOnce(&Settings, Handle) -> Result<(Node, KvStore, Store), StartError>
+        + Send
+        + 'static,
     ) -> Result<Self, StartError> {
         let flavor = runtime.runtime_flavor();
         if flavor != RuntimeFlavor::MultiThread {
             return Err(StartError::Runtime { flavor });
         }
-        let (node, store) = {
+        let (node, kv, store) = {
             let settings = settings.clone();
             let handle = runtime.clone();
             joined(runtime.spawn_blocking(move || start(&settings, handle)))
@@ -591,12 +594,14 @@ impl Wallet {
         let events = Events::start(
             &runtime,
             Arc::clone(&node),
+            kv.clone(),
             Arc::clone(&store),
             Arc::clone(&payment_ids),
         );
         Ok(Self {
             network: settings.network,
             data_dir: settings.dir(),
+            kv,
             store,
             payment_ids,
             lsp: settings.lsp.node_id,

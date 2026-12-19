@@ -12,7 +12,6 @@ use ldk_node::lightning_types::payment::PaymentHash;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::NetworkDir;
-use crate::pay::Reason;
 use crate::wait::FailedBack;
 
 /// The store's file, in the data dir.
@@ -75,36 +74,24 @@ impl fmt::Display for Opening {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Operation {
     AddInvoice(PaymentHash),
-    ForgetSendFailure(PaymentHash),
     ListInvoices,
     Migrate { from: u32, to: u32 },
     ReadInvoice(PaymentHash),
-    ReadSendFailure(PaymentHash),
     SetInvoiceFailure(PaymentHash),
-    SetSendFailure(PaymentHash),
 }
 
 impl fmt::Display for Operation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::AddInvoice(payment_hash) => write!(f, "adding invoice {payment_hash}"),
-            Self::ForgetSendFailure(payment_hash) => {
-                write!(f, "forgetting why send {payment_hash} last failed")
-            }
             Self::ListInvoices => f.write_str("listing the invoices"),
             Self::Migrate { from, to } => write!(f, "bringing schema {from} up to {to}"),
             Self::ReadInvoice(payment_hash) => write!(f, "reading invoice {payment_hash}"),
-            Self::ReadSendFailure(payment_hash) => {
-                write!(f, "reading why send {payment_hash} failed")
-            }
             Self::SetInvoiceFailure(payment_hash) => {
                 write!(
                     f,
                     "recording why a payment to invoice {payment_hash} failed"
                 )
-            }
-            Self::SetSendFailure(payment_hash) => {
-                write!(f, "recording why send {payment_hash} failed")
             }
         }
     }
@@ -340,51 +327,6 @@ impl Store {
             .map_err(|source| self.query_error(Operation::SetInvoiceFailure(payment_hash), source))
     }
 
-    /// Records `reason`, by its code, as why the latest attempt at the send for
-    /// `payment_hash` failed.
-    pub(crate) fn set_send_failure(
-        &self,
-        payment_hash: PaymentHash,
-        reason: Reason,
-    ) -> Result<(), StoreError> {
-        let failure = reason.code();
-        self.run(Operation::SetSendFailure(payment_hash), |connection| {
-            connection
-                .prepare_cached(
-                    "INSERT INTO sends (payment_hash, failure) VALUES (?1, ?2)
-                     ON CONFLICT (payment_hash) DO UPDATE SET failure = excluded.failure",
-                )?
-                .execute(params![payment_hash.0, failure])
-                .map(drop)
-        })
-    }
-
-    /// Why the latest attempt at the send for `payment_hash` failed, as stored: bytes, for
-    /// the reader to decode.
-    pub(crate) fn send_failure(
-        &self,
-        payment_hash: PaymentHash,
-    ) -> Result<Option<Vec<u8>>, StoreError> {
-        self.run(Operation::ReadSendFailure(payment_hash), |connection| {
-            connection
-                .prepare_cached("SELECT failure FROM sends WHERE payment_hash = ?1")?
-                .query_row(params![payment_hash.0], |row| {
-                    Ok(row.get_ref(0)?.as_bytes()?.to_vec())
-                })
-                .optional()
-        })
-    }
-
-    /// Forgets why the send for `payment_hash` last failed, if anything was recorded.
-    pub(crate) fn forget_send_failure(&self, payment_hash: PaymentHash) -> Result<(), StoreError> {
-        self.run(Operation::ForgetSendFailure(payment_hash), |connection| {
-            connection
-                .prepare_cached("DELETE FROM sends WHERE payment_hash = ?1")?
-                .execute(params![payment_hash.0])
-                .map(drop)
-        })
-    }
-
     /// Runs `sql` as it is, for a test to write what the wallet never would.
     #[cfg(test)]
     pub(crate) fn execute(&self, sql: &str) {
@@ -434,10 +376,6 @@ mod tests {
 
     const HASH: PaymentHash = PaymentHash([7; 32]);
     const OTHER: FailedBack = FailedBack::Refused(crate::wait::Refusal::Other);
-
-    fn reason(code: &str) -> Reason {
-        code.parse().unwrap()
-    }
 
     /// A data dir as the lock leaves it, made.
     fn made(test: &str) -> TempDataDir {
@@ -541,26 +479,6 @@ mod tests {
             .update_invoice_failure(HASH, |_| FailureUpdate::Set(None))
             .unwrap();
         assert_eq!(store.invoice(HASH).unwrap(), Some(row(b"lnbcrt1", None)));
-    }
-
-    #[test]
-    fn a_send_failure_is_replaced_by_the_next_and_forgotten() {
-        let dir = made("store-send");
-        let store = Store::open(&dir.0).unwrap();
-        assert_eq!(store.send_failure(HASH).unwrap(), None);
-        store
-            .set_send_failure(HASH, reason("route_not_found"))
-            .unwrap();
-        store
-            .set_send_failure(HASH, reason("recipient_rejected"))
-            .unwrap();
-        assert_eq!(
-            store.send_failure(HASH).unwrap(),
-            Some(b"recipient_rejected".to_vec())
-        );
-        store.forget_send_failure(HASH).unwrap();
-        assert_eq!(store.send_failure(HASH).unwrap(), None);
-        store.forget_send_failure(HASH).unwrap();
     }
 
     #[test]

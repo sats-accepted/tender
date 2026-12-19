@@ -620,9 +620,7 @@ impl From<PayError> for Problem {
                 })
             }
             PayError::Expired { .. } => problem(WalletProblem::InvoiceExpired),
-            PayError::FailureCorrupt { .. }
-            | PayError::FailureNotText { .. }
-            | PayError::Store(_) => problem(WalletProblem::RecordFailed),
+            PayError::Kv(_) => problem(WalletProblem::RecordFailed),
             PayError::NoChannel { .. } => problem(WalletProblem::NoChannel),
             PayError::NoSnapshot { .. } => problem(WalletProblem::NoSnapshot),
             PayError::NotRunning { .. }
@@ -968,5 +966,34 @@ mod tests {
         let stopping = Problem::from(ParseInvoiceError::Shutdown(cancelled())).details();
         assert_eq!(stopping.status, 503);
         assert_eq!(stopping.kind, "/problems/stopping");
+    }
+
+    #[test]
+    fn a_send_record_with_an_unsupported_version_is_500_naming_record_and_version() {
+        let key = "01".repeat(32);
+        let details = Problem::from(PayError::Kv(tender_node::KvError::CorruptRecord {
+            secondary: "sends".to_string(),
+            key: key.clone(),
+            source: tender_node::RecordDecodeError::UnsupportedVersion { found: 2, known: 1 },
+        }))
+        .details();
+        assert_eq!(details.status, 500);
+        assert_eq!(details.kind, "/problems/record-failed");
+        assert!(
+            details
+                .causes
+                .iter()
+                .any(|cause| cause.contains(&format!("tender/sends/{key}"))),
+            "{:?}",
+            details.causes
+        );
+        assert!(
+            details
+                .causes
+                .iter()
+                .any(|cause| cause.contains("version 2")),
+            "{:?}",
+            details.causes
+        );
     }
 }

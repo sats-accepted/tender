@@ -19,6 +19,7 @@ use tender_core::invoice::{InvoiceState as CoreState, Paid, deadline, state};
 use tokio::task::JoinError;
 
 use crate::Wallet;
+use crate::kv::KvError;
 use crate::receive::{Arrival, claimed_ids, find_arrival, payments, probe_arrival};
 use crate::store::{FailureUpdate, InvoiceRow, Store, StoreError};
 use crate::wait::{FailedBack, NotFailedBack};
@@ -359,6 +360,8 @@ fn rewrite(recorded: Option<FailedBack>, change: Change) -> Rewrite {
 /// The wallet's records could not be read or written, so a change to them is not recorded.
 #[derive(Debug, thiserror::Error)]
 pub enum RecordError {
+    #[error(transparent)]
+    Kv(KvError),
     #[error("reading the node's payments to tell which invoices are open")]
     Payments(#[source] NodeError),
     #[error(transparent)]

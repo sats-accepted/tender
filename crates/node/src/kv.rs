@@ -1,7 +1,7 @@
 //! Spec 04, Key layout and schema versioning: the wallet's `tender` primary namespace in LDK
 //! Node's `PaginatedKVStore`, schema checks, and wipe guard.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -10,12 +10,16 @@ use ldk_node::lightning::io;
 use ldk_node::lightning::util::persist::{
     KVStore, PageToken, PaginatedKVStore, PaginatedListResponse,
 };
+use ldk_node::lightning_types::payment::PaymentHash;
 use tender_core::network::{Network, NotNetwork};
+
+use crate::pay::{NotReason, Reason};
 
 /// Primary namespace for every wallet record in LDK Node's `PaginatedKVStore`.
 pub(crate) const PRIMARY: &str = "tender";
 /// Secondary namespace for store metadata (`schema_version`, `migration`).
 pub(crate) const META_SECONDARY: &str = "";
+pub(crate) const SENDS_SECONDARY: &str = "sends";
 pub(crate) const SCHEMA_VERSION_KEY: &str = "schema_version";
 pub(crate) const MIGRATION_KEY: &str = "migration";
 
@@ -143,6 +147,14 @@ trait DynKv: Send + Sync {
         buf: Vec<u8>,
     ) -> BoxFuture<Result<(), io::Error>>;
 
+    fn remove_async(
+        &self,
+        primary: &str,
+        secondary: &str,
+        key: &str,
+        lazy: bool,
+    ) -> BoxFuture<Result<(), io::Error>>;
+
     fn list_async(
         &self,
         primary: &str,
@@ -168,6 +180,16 @@ impl<S: KVStore + Send + Sync + 'static> DynKv for S {
         buf: Vec<u8>,
     ) -> BoxFuture<Result<(), io::Error>> {
         Box::pin(self.write(primary, secondary, key, buf))
+    }
+
+    fn remove_async(
+        &self,
+        primary: &str,
+        secondary: &str,
+        key: &str,
+        lazy: bool,
+    ) -> BoxFuture<Result<(), io::Error>> {
+        Box::pin(self.remove(primary, secondary, key, lazy))
     }
 
     fn list_async(
@@ -206,6 +228,16 @@ impl KvStore {
         self.0.write_async(primary, secondary, key, buf).await
     }
 
+    pub(crate) async fn remove(
+        &self,
+        primary: &str,
+        secondary: &str,
+        key: &str,
+    ) -> Result<(), io::Error> {
+        // Non-lazy so the removal is durable before returning (spec 04, Contract #2).
+        self.0.remove_async(primary, secondary, key, false).await
+    }
+
     pub(crate) async fn list(
         &self,
         primary: &str,
@@ -213,6 +245,112 @@ impl KvStore {
     ) -> Result<Vec<String>, io::Error> {
         self.0.list_async(primary, secondary).await
     }
+
+    /// Records `reason` under `tender / sends / <payment_hash_hex>`.
+    /// Refuses to overwrite an existing record that cannot be decoded (spec 04).
+    pub(crate) async fn set_send_failure(
+        &self,
+        payment_hash: PaymentHash,
+        reason: Reason,
+    ) -> Result<(), KvError> {
+        if self.send_failure(payment_hash).await? == Some(reason) {
+            return Ok(());
+        }
+        let key = payment_hash_key(payment_hash);
+        self.write(PRIMARY, SENDS_SECONDARY, &key, encode_send_failure(reason))
+            .await
+            .map_err(|source| KvError::Io {
+                operation: KvOperation::Write {
+                    primary: PRIMARY.to_string(),
+                    secondary: SENDS_SECONDARY.to_string(),
+                    key,
+                },
+                source: source.into(),
+            })
+    }
+
+    /// Reads and decodes `tender / sends / <payment_hash_hex>`.
+    pub(crate) async fn send_failure(
+        &self,
+        payment_hash: PaymentHash,
+    ) -> Result<Option<Reason>, KvError> {
+        let key = payment_hash_key(payment_hash);
+        let bytes = self
+            .read_optional(PRIMARY, SENDS_SECONDARY, &key)
+            .await
+            .map_err(|source| KvError::Io {
+                operation: KvOperation::Read {
+                    primary: PRIMARY.to_string(),
+                    secondary: SENDS_SECONDARY.to_string(),
+                    key: key.clone(),
+                },
+                source: source.into(),
+            })?;
+        bytes
+            .as_deref()
+            .map(decode_send_failure)
+            .transpose()
+            .map_err(|source| KvError::CorruptRecord {
+                secondary: SENDS_SECONDARY.to_string(),
+                key,
+                source,
+            })
+    }
+
+    /// Durably removes `tender / sends / <payment_hash_hex>`.
+    pub(crate) async fn forget_send_failure(
+        &self,
+        payment_hash: PaymentHash,
+    ) -> Result<(), KvError> {
+        let key = payment_hash_key(payment_hash);
+        self.remove(PRIMARY, SENDS_SECONDARY, &key)
+            .await
+            .map_err(|source| KvError::Io {
+                operation: KvOperation::Remove {
+                    primary: PRIMARY.to_string(),
+                    secondary: SENDS_SECONDARY.to_string(),
+                    key,
+                },
+                source: source.into(),
+            })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn in_memory() -> Self {
+        tests::kv_with(Arc::new(tests::Memory::default()))
+    }
+}
+
+/// 64 lowercase hex characters for `payment_hash`, conforming to `KVSTORE_NAMESPACE_KEY_ALPHABET`.
+pub(crate) fn payment_hash_key(payment_hash: PaymentHash) -> String {
+    payment_hash
+        .0
+        .iter()
+        .fold(String::with_capacity(64), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
+}
+
+pub(crate) fn encode_send_failure(reason: Reason) -> Vec<u8> {
+    let code = reason.code().as_bytes();
+    let mut out = Vec::with_capacity(1 + code.len());
+    out.push(RECORD_VERSION);
+    out.extend_from_slice(code);
+    out
+}
+
+pub(crate) fn decode_send_failure(bytes: &[u8]) -> Result<Reason, RecordDecodeError> {
+    let (&format_version, rest) = bytes.split_first().ok_or(RecordDecodeError::Empty)?;
+    if format_version == 0 || format_version > RECORD_VERSION {
+        return Err(RecordDecodeError::UnsupportedVersion {
+            found: format_version,
+            known: RECORD_VERSION,
+        });
+    }
+    let code = std::str::from_utf8(rest).map_err(|_| RecordDecodeError::NotUtf8)?;
+    code.parse::<Reason>()
+        .map_err(RecordDecodeError::UnknownSendReason)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
@@ -227,6 +365,8 @@ pub enum RecordDecodeError {
     Truncated { len: usize, min_len: usize },
     #[error("record names unknown network")]
     UnknownNetwork(#[source] NotNetwork),
+    #[error("record names unknown send failure reason")]
+    UnknownSendReason(#[source] NotReason),
     #[error("record format version {found} is unsupported (expected 1..={known})")]
     UnsupportedVersion { found: u8, known: u8 },
     #[error("schema_version integer is zero")]
@@ -326,6 +466,11 @@ pub enum KvOperation {
         secondary: String,
         key: String,
     },
+    Remove {
+        primary: String,
+        secondary: String,
+        key: String,
+    },
     Write {
         primary: String,
         secondary: String,
@@ -342,6 +487,11 @@ impl fmt::Display for KvOperation {
                 secondary,
                 key,
             } => write!(f, "reading {primary}/{secondary}/{key}"),
+            Self::Remove {
+                primary,
+                secondary,
+                key,
+            } => write!(f, "removing {primary}/{secondary}/{key}"),
             Self::Write {
                 primary,
                 secondary,
@@ -594,7 +744,7 @@ mod tests {
     type Entries = BTreeMap<[String; 3], (usize, Vec<u8>)>;
 
     #[derive(Default)]
-    struct Memory(Mutex<(usize, Entries)>);
+    pub(super) struct Memory(Mutex<(usize, Entries, Vec<bool>)>);
 
     impl Memory {
         fn keys(&self, primary: &str, secondary: &str) -> Vec<(usize, String)> {
@@ -606,6 +756,10 @@ mod tests {
                 .filter(|([p, s, _], _)| p == primary && s == secondary)
                 .map(|([_, _, key], (created, _))| (*created, key.clone()))
                 .collect()
+        }
+
+        fn remove_lazy_flags(&self) -> Vec<bool> {
+            self.0.lock().unwrap().2.clone()
         }
     }
 
@@ -628,7 +782,7 @@ mod tests {
             value: Vec<u8>,
         ) -> io::Result<()> {
             let mut store = self.0.lock().unwrap();
-            let (created, entries) = &mut *store;
+            let (created, entries, _) = &mut *store;
             match entries.entry([primary.into(), secondary.into(), key.into()]) {
                 Entry::Occupied(mut entry) => entry.get_mut().1 = value,
                 Entry::Vacant(entry) => {
@@ -639,10 +793,10 @@ mod tests {
             Ok(())
         }
 
-        fn remove(&self, primary: &str, secondary: &str, key: &str, _lazy: bool) -> io::Result<()> {
-            self.0
-                .lock()
-                .unwrap()
+        fn remove(&self, primary: &str, secondary: &str, key: &str, lazy: bool) -> io::Result<()> {
+            let mut store = self.0.lock().unwrap();
+            store.2.push(lazy);
+            store
                 .1
                 .remove(&[primary.into(), secondary.into(), key.into()]);
             Ok(())
@@ -673,7 +827,7 @@ mod tests {
         }
     }
 
-    fn kv_with(memory: Arc<Memory>) -> KvStore {
+    pub(super) fn kv_with(memory: Arc<Memory>) -> KvStore {
         let (_, kv) = SharedStore::pair(PaginatedKVStoreSyncWrapper(memory));
         kv
     }
@@ -982,5 +1136,168 @@ mod tests {
                 to: 1
             })
         ));
+    }
+
+    #[test]
+    fn payment_hash_key_and_tender_namespaces_conform_to_kvstore_alphabet() {
+        use ldk_node::lightning::util::persist::{
+            KVSTORE_NAMESPACE_KEY_ALPHABET, KVSTORE_NAMESPACE_KEY_MAX_LEN,
+        };
+
+        let hash = PaymentHash([0xab; 32]);
+        let key = payment_hash_key(hash);
+        assert_eq!(key.len(), 64);
+        assert_eq!(key, "ab".repeat(32));
+        for item in [
+            PRIMARY,
+            META_SECONDARY,
+            SENDS_SECONDARY,
+            SCHEMA_VERSION_KEY,
+            MIGRATION_KEY,
+        ]
+        .into_iter()
+        .chain(KNOWN_SECONDARIES)
+        .chain(std::iter::once(key.as_str()))
+        {
+            assert!(item.len() <= KVSTORE_NAMESPACE_KEY_MAX_LEN, "{item}");
+            assert!(
+                item.chars()
+                    .all(|ch| KVSTORE_NAMESPACE_KEY_ALPHABET.contains(ch)),
+                "{item}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_send_failure_is_versioned_replaced_and_forgotten_in_tender_sends() {
+        use ldk_node::lightning::events::PaymentFailureReason;
+
+        let hash = PaymentHash([7; 32]);
+        let key = payment_hash_key(hash);
+        let memory = Arc::new(Memory::default());
+        let kv = kv_with(Arc::clone(&memory));
+        assert_eq!(block_on(kv.send_failure(hash)).unwrap(), None);
+
+        let first = Reason(Some(PaymentFailureReason::RouteNotFound));
+        block_on(kv.set_send_failure(hash, first)).unwrap();
+        assert_eq!(
+            memory.read(PRIMARY, SENDS_SECONDARY, &key).unwrap(),
+            [&[RECORD_VERSION], b"route_not_found".as_slice()].concat()
+        );
+        assert_eq!(block_on(kv.send_failure(hash)).unwrap(), Some(first));
+        block_on(kv.set_send_failure(hash, first)).unwrap();
+        assert_eq!(block_on(kv.send_failure(hash)).unwrap(), Some(first));
+
+        let second = Reason(Some(PaymentFailureReason::RecipientRejected));
+        block_on(kv.set_send_failure(hash, second)).unwrap();
+        assert_eq!(block_on(kv.send_failure(hash)).unwrap(), Some(second));
+
+        block_on(kv.forget_send_failure(hash)).unwrap();
+        assert_eq!(block_on(kv.send_failure(hash)).unwrap(), None);
+        block_on(kv.forget_send_failure(hash)).unwrap();
+        assert_eq!(memory.remove_lazy_flags(), [false, false]);
+    }
+
+    #[test]
+    fn corrupt_or_unsupported_send_failure_records_are_refused_naming_record_and_version() {
+        let hash = PaymentHash([1; 32]);
+        let key = payment_hash_key(hash);
+        let memory = Arc::new(Memory::default());
+        let kv = kv_with(Arc::clone(&memory));
+
+        memory
+            .write(PRIMARY, SENDS_SECONDARY, &key, vec![])
+            .unwrap();
+        assert!(matches!(
+            block_on(kv.send_failure(hash)),
+            Err(KvError::CorruptRecord {
+                secondary,
+                key: found_key,
+                source: RecordDecodeError::Empty,
+            }) if secondary == SENDS_SECONDARY && found_key == key
+        ));
+
+        for bad_version in [0_u8, 2_u8] {
+            let mut bytes = vec![bad_version];
+            bytes.extend_from_slice(b"route_not_found");
+            memory.write(PRIMARY, SENDS_SECONDARY, &key, bytes).unwrap();
+            assert!(matches!(
+                block_on(kv.send_failure(hash)),
+                Err(KvError::CorruptRecord {
+                    secondary,
+                    key: found_key,
+                    source: RecordDecodeError::UnsupportedVersion { found, known: 1 },
+                }) if secondary == SENDS_SECONDARY && found_key == key && found == bad_version
+            ));
+        }
+
+        memory
+            .write(PRIMARY, SENDS_SECONDARY, &key, vec![RECORD_VERSION, 0xff])
+            .unwrap();
+        assert!(matches!(
+            block_on(kv.send_failure(hash)),
+            Err(KvError::CorruptRecord {
+                secondary,
+                key: found_key,
+                source: RecordDecodeError::NotUtf8,
+            }) if secondary == SENDS_SECONDARY && found_key == key
+        ));
+
+        let mut unknown = vec![RECORD_VERSION];
+        unknown.extend_from_slice(b"no_such_reason");
+        memory
+            .write(PRIMARY, SENDS_SECONDARY, &key, unknown)
+            .unwrap();
+        assert!(matches!(
+            block_on(kv.send_failure(hash)),
+            Err(KvError::CorruptRecord {
+                secondary,
+                key: found_key,
+                source: RecordDecodeError::UnknownSendReason(NotReason(code)),
+            }) if secondary == SENDS_SECONDARY && found_key == key && code == "no_such_reason"
+        ));
+    }
+
+    #[test]
+    fn set_send_failure_refuses_to_overwrite_corrupt_or_unsupported_records() {
+        use ldk_node::lightning::events::PaymentFailureReason;
+
+        let hash = PaymentHash([2; 32]);
+        let key = payment_hash_key(hash);
+        let reason = Reason(Some(PaymentFailureReason::RouteNotFound));
+        let memory = Arc::new(Memory::default());
+        let kv = kv_with(Arc::clone(&memory));
+
+        let cases = [
+            (vec![], RecordDecodeError::Empty),
+            (
+                [&[0_u8], b"route_not_found".as_slice()].concat(),
+                RecordDecodeError::UnsupportedVersion { found: 0, known: 1 },
+            ),
+            (
+                [&[2_u8], b"route_not_found".as_slice()].concat(),
+                RecordDecodeError::UnsupportedVersion { found: 2, known: 1 },
+            ),
+            (vec![RECORD_VERSION, 0xff], RecordDecodeError::NotUtf8),
+            (
+                [&[RECORD_VERSION], b"no_such_reason".as_slice()].concat(),
+                RecordDecodeError::UnknownSendReason(NotReason("no_such_reason".into())),
+            ),
+        ];
+
+        for (raw, expected) in cases {
+            memory
+                .write(PRIMARY, SENDS_SECONDARY, &key, raw.clone())
+                .unwrap();
+            assert!(matches!(
+                block_on(kv.set_send_failure(hash, reason)),
+                Err(KvError::CorruptRecord {
+                    secondary,
+                    key: found_key,
+                    source,
+                }) if secondary == SENDS_SECONDARY && found_key == key && source == expected
+            ));
+            assert_eq!(memory.read(PRIMARY, SENDS_SECONDARY, &key).unwrap(), raw);
+        }
     }
 }

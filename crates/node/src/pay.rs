@@ -22,7 +22,7 @@ use tender_core::send::{self, Amount, AmountError};
 use tokio::runtime::Handle;
 use tokio::task::{JoinError, JoinHandle};
 
-use crate::store::{Store, StoreError};
+use crate::kv::KvError;
 use crate::{Channels, RgsUrl, Wallet, joined};
 
 /// Why LDK gave up on a payment, as it said, if it said.
@@ -138,14 +138,8 @@ pub enum PayError {
     },
     #[error("the invoice for payment {payment_hash} has expired")]
     Expired { payment_hash: PaymentHash },
-    #[error("the record of why payment {payment_hash} failed names no reason")]
-    FailureCorrupt {
-        payment_hash: PaymentHash,
-        #[source]
-        source: NotReason,
-    },
-    #[error("the record of why payment {payment_hash} failed is not text")]
-    FailureNotText { payment_hash: PaymentHash },
+    #[error(transparent)]
+    Kv(KvError),
     #[error("no channel to send payment {payment_hash} over; receive first")]
     NoChannel { payment_hash: PaymentHash },
     #[error(
@@ -202,8 +196,6 @@ pub enum PayError {
         #[source]
         source: JoinError,
     },
-    #[error(transparent)]
-    Store(StoreError),
     #[error(
         "the channel to the LSP was not usable within {waited:?} to send payment {payment_hash}"
     )]
@@ -226,10 +218,7 @@ impl PayError {
             Self::Duplicate { .. } | Self::DuplicateRaced { .. } | Self::NoChannel { .. } => {
                 ErrorKind::State
             }
-            Self::FailureCorrupt { .. }
-            | Self::FailureNotText { .. }
-            | Self::Payment { .. }
-            | Self::Store(_) => ErrorKind::Internal,
+            Self::Kv(_) | Self::Payment { .. } => ErrorKind::Internal,
             Self::NoSnapshot { .. }
             | Self::NotRunning { .. }
             | Self::ReadShutdown { .. }
@@ -399,26 +388,6 @@ fn refused(
     }
 }
 
-/// Why the latest attempt at the send for `payment_hash` failed, as recorded; blocking.
-fn recorded_failure(store: &Store, payment_hash: PaymentHash) -> Result<Option<Reason>, PayError> {
-    let Some(code) = store.send_failure(payment_hash).map_err(PayError::Store)? else {
-        return Ok(None);
-    };
-    String::from_utf8(code)
-        .map_err(|_| PayError::FailureNotText { payment_hash })?
-        .parse()
-        .map(Some)
-        .map_err(|source| PayError::FailureCorrupt {
-            payment_hash,
-            source,
-        })
-}
-
-enum SendFailure {
-    Node(NodeError),
-    Store(StoreError),
-}
-
 async fn recheck_after_wait<F, Fut>(
     payment_hash: PaymentHash,
     waited: bool,
@@ -481,35 +450,43 @@ impl Wallet {
     /// # Errors
     ///
     /// The node's payment store cannot be read, the wallet's record of why it failed cannot be
-    /// read, is not text or names no reason, or the runtime shuts down.
+    /// read or is corrupt, or the runtime shuts down.
     pub async fn payment(&self, payment_hash: PaymentHash) -> Result<Option<Payment>, PayError> {
         let payment_id = PaymentId(payment_hash.0);
-        let store = self.store.clone();
-        self.blocking(move |node| {
-            let details = node
-                .payment(&payment_id)
-                .map_err(|source| read_error(payment_hash, source))?;
-            Ok(match record(payment_hash, details.as_ref()) {
-                Record::Inbound | Record::Nothing => None,
-                Record::Sent(Payment {
-                    state: SendState::Failed { .. },
-                    amount,
-                    ..
-                }) => Some(Payment {
+        let details = self
+            .blocking(move |node| node.payment(&payment_id))
+            .await
+            .map_err(|source| PayError::ReadShutdown {
+                payment_hash,
+                source,
+            })?
+            .map_err(|source| read_error(payment_hash, source))?;
+        match record(payment_hash, details.as_ref()) {
+            Record::Inbound | Record::Nothing => Ok(None),
+            Record::Sent(Payment {
+                state: SendState::Failed { .. },
+                amount,
+                ..
+            }) => {
+                let kv = self.kv.clone();
+                let reason = joined(
+                    self.runtime
+                        .spawn(async move { kv.send_failure(payment_hash).await }),
+                )
+                .await
+                .map_err(|source| PayError::ReadShutdown {
+                    payment_hash,
+                    source,
+                })?
+                .map_err(PayError::Kv)?;
+                Ok(Some(Payment {
                     payment_hash,
                     amount,
-                    state: SendState::Failed {
-                        reason: recorded_failure(&store, payment_hash)?,
-                    },
-                }),
-                Record::Sent(payment) => Some(payment),
-            })
-        })
-        .await
-        .map_err(|source| PayError::ReadShutdown {
-            payment_hash,
-            source,
-        })?
+                    state: SendState::Failed { reason },
+                }))
+            }
+            Record::Sent(payment) => Ok(Some(payment)),
+        }
     }
 
     /// Sends to `invoice`, naming `amount` only for an invoice that names none, with routing
@@ -594,28 +571,29 @@ impl Wallet {
             max_total_routing_fee_msat: Some(max_fee.0.0),
             ..RouteParametersConfig::default()
         };
-        let store = (attempt == Attempt::Again).then(|| self.store.clone());
+        if attempt == Attempt::Again {
+            // Gone before LDK can fail this attempt, so no reason outlives the attempt it was for.
+            let kv = self.kv.clone();
+            joined(
+                self.runtime
+                    .spawn(async move { kv.forget_send_failure(payment_hash).await }),
+            )
+            .await
+            .map_err(shutdown)?
+            .map_err(PayError::Kv)?;
+        }
         let outcome = self
-            .blocking(move |node| {
-                if let Some(store) = store {
-                    // Gone before LDK can fail this attempt, so no reason outlives the attempt it was for.
-                    store
-                        .forget_send_failure(payment_hash)
-                        .map_err(SendFailure::Store)?;
+            .blocking(move |node| match amount {
+                Amount::Given(amount) => {
+                    node.bolt11_payment()
+                        .send_using_amount(&invoice, amount.0, Some(route))
                 }
-                match amount {
-                    Amount::Given(amount) => {
-                        node.bolt11_payment()
-                            .send_using_amount(&invoice, amount.0, Some(route))
-                    }
-                    Amount::Invoice(_) => node.bolt11_payment().send(&invoice, Some(route)),
-                }
-                .map_err(SendFailure::Node)
+                Amount::Invoice(_) => node.bolt11_payment().send(&invoice, Some(route)),
             })
             .await
             .map_err(shutdown)?;
         match outcome {
-            Err(SendFailure::Node(source)) => {
+            Err(source) => {
                 // Another sync may have applied one since.
                 let sync_failure = sync_failure.filter(|_| !snapshot_applied(&self.node));
                 Err(refused(
@@ -626,7 +604,6 @@ impl Wallet {
                     source,
                 ))
             }
-            Err(SendFailure::Store(source)) => Err(PayError::Store(source)),
             Ok(_) => Ok(attempt),
         }
     }
@@ -752,45 +729,6 @@ mod tests {
         );
     }
 
-    fn store(name: &str) -> (crate::temp_data_dir::TempDataDir, Store) {
-        crate::temp_data_dir::TempDataDir::with_store(name)
-    }
-
-    #[test]
-    fn a_send_record_naming_no_reason_is_refused() {
-        let (_dir, store) = store("send-failure-corrupt");
-        store.execute(&format!(
-            "INSERT INTO sends (payment_hash, failure) VALUES (x'{}', 'no_such_reason')",
-            "01".repeat(32)
-        ));
-        assert!(matches!(
-            recorded_failure(&store, HASH),
-            Err(PayError::FailureCorrupt { .. })
-        ));
-    }
-
-    #[test]
-    fn a_send_record_that_is_not_text_is_refused_as_such() {
-        let (_dir, store) = store("send-failure-binary");
-        store.execute(&format!(
-            "INSERT INTO sends (payment_hash, failure) VALUES (x'{}', CAST(x'ff' AS TEXT))",
-            "01".repeat(32)
-        ));
-        assert!(matches!(
-            recorded_failure(&store, HASH),
-            Err(PayError::FailureNotText { .. })
-        ));
-    }
-
-    #[test]
-    fn a_failure_recorded_for_a_send_reads_back() {
-        let (_dir, store) = store("send-failure");
-        assert_eq!(recorded_failure(&store, HASH).unwrap(), None);
-        let reason = Reason(Some(PaymentFailureReason::RouteNotFound));
-        store.set_send_failure(HASH, reason).unwrap();
-        assert_eq!(recorded_failure(&store, HASH).unwrap(), Some(reason));
-    }
-
     #[test]
     fn each_pay_error_reports_its_kind() {
         let max_fee = MaxRoutingFee(Msat(1_000));
@@ -825,14 +763,7 @@ mod tests {
             ),
             (PayError::Expired { payment_hash: HASH }, ErrorKind::Rule),
             (
-                PayError::FailureCorrupt {
-                    payment_hash: HASH,
-                    source: NotReason("bad".to_string()),
-                },
-                ErrorKind::Internal,
-            ),
-            (
-                PayError::FailureNotText { payment_hash: HASH },
+                PayError::Kv(KvError::NewerSchema { found: 2, known: 1 }),
                 ErrorKind::Internal,
             ),
             (PayError::NoChannel { payment_hash: HASH }, ErrorKind::State),
@@ -872,14 +803,6 @@ mod tests {
                     source: crate::cancelled(),
                 },
                 ErrorKind::Transient,
-            ),
-            (
-                PayError::Store(StoreError::Newer {
-                    path: "/wallet/wallet.sqlite".to_string(),
-                    found: 2,
-                    known: 1,
-                }),
-                ErrorKind::Internal,
             ),
             (
                 PayError::Unusable {

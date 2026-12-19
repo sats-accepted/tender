@@ -8,6 +8,7 @@ mod bench;
 mod channels;
 mod follow;
 mod invoices;
+mod kv;
 mod lock;
 mod mnemonic;
 mod pay;
@@ -31,6 +32,8 @@ pub use channels::{Channel, ChannelState, ChannelsError, Commitments, Funding};
 pub use follow::{FollowError, InvoiceEnd, SendEnd};
 use invoices::PaymentIds;
 pub use invoices::{Invoice, InvoiceError, InvoiceState, RecordError};
+use kv::SharedStore;
+pub use kv::{KvError, KvOperation, RecordDecodeError, WipeEvidence};
 pub use ldk_node::bitcoin::secp256k1::PublicKey;
 use ldk_node::config::{
     AnchorChannelsConfig, BackgroundSyncConfig, Config, EsploraResponseLimits, EsploraSyncConfig,
@@ -83,6 +86,8 @@ pub enum StartError {
         #[source]
         source: std::io::Error,
     },
+    #[error(transparent)]
+    Kv(KvError),
     #[error("legacy filesystem store at {path} exists without {sqlite_path}; move {path} aside")]
     LegacyStore { path: String, sqlite_path: String },
     #[error(transparent)]
@@ -99,6 +104,12 @@ pub enum StartError {
         #[source]
         source: std::io::Error,
     },
+    #[error("opening LDK Node's store at {path}")]
+    OpenNodeStore {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("the runtime is {flavor:?}; LDK Node needs a multi-threaded one")]
     Runtime { flavor: RuntimeFlavor },
     #[error("starting the node ({settings}): the runtime shut down")]
@@ -106,6 +117,13 @@ pub enum StartError {
         settings: Box<Settings>,
         #[source]
         source: JoinError,
+    },
+    #[error("SQLite store at {path} has {pragma} = {effective}, expected {requested}")]
+    SqliteDurability {
+        effective: String,
+        path: String,
+        pragma: &'static str,
+        requested: String,
     },
     #[error("starting the node ({settings})")]
     Start {
@@ -336,29 +354,91 @@ fn restrict_node_sqlite(dir: &NetworkDir) -> Result<(), StartError> {
     })
 }
 
-/// Locks the data dir, runs `check_dir`, opens the wallet's store, runs `prepare_node_store`,
-/// holds the lock until the process ends while building the node, runs `after_build`, and starts
-/// the node on `runtime`.
-fn started<C>(
+#[cfg(feature = "storage-sqlite")]
+fn synchronous_level_name(code: i64) -> &'static str {
+    match code {
+        0 => "OFF",
+        1 => "NORMAL",
+        2 => "FULL",
+        3 => "EXTRA",
+        _ => "UNKNOWN",
+    }
+}
+
+#[cfg(feature = "storage-sqlite")]
+fn map_sqlite_open_error(path: String, source: ldk_node::lightning::io::Error) -> StartError {
+    use ldk_node::io::sqlite_store::DurabilityModeError;
+
+    if let Some(mismatch) = source
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<DurabilityModeError>())
+    {
+        match mismatch {
+            DurabilityModeError::JournalModeMismatch {
+                requested,
+                effective,
+            } => StartError::SqliteDurability {
+                path,
+                pragma: "journal_mode",
+                requested: (*requested).to_string(),
+                effective: effective.clone(),
+            },
+            DurabilityModeError::SynchronousMismatch {
+                requested,
+                requested_code,
+                effective_code,
+            } => StartError::SqliteDurability {
+                path,
+                pragma: "synchronous",
+                requested: format!("{requested} ({requested_code})"),
+                effective: format!(
+                    "{} ({effective_code})",
+                    synchronous_level_name(*effective_code)
+                ),
+            },
+        }
+    } else {
+        StartError::OpenNodeStore {
+            path,
+            source: source.into(),
+        }
+    }
+}
+
+#[cfg(feature = "storage-sqlite")]
+fn open_sqlite_store(
+    dir: &NetworkDir,
+) -> Result<ldk_node::io::sqlite_store::SqliteStore, StartError> {
+    use ldk_node::io::sqlite_store::{KV_TABLE_NAME, SQLITE_DB_FILE_NAME, SqliteStore};
+
+    let path = dir.file(SQLITE_DB_FILE_NAME).display().to_string();
+    SqliteStore::new(
+        dir.as_ref().to_path_buf(),
+        Some(SQLITE_DB_FILE_NAME.to_string()),
+        Some(KV_TABLE_NAME.to_string()),
+    )
+    .map_err(|source| map_sqlite_open_error(path, source))
+}
+
+/// Checks/initializes `tender` schema on `kv_store`, runs `after_schema`, then builds and starts
+/// LDK Node on `runtime` sharing the same `PaginatedKVStore`.
+fn build_and_start<S: PaginatedKVStore + Send + Sync + 'static>(
     settings: &Settings,
     mnemonic: &Mnemonic,
     runtime: Handle,
-    check_dir: impl FnOnce(&NetworkDir) -> Result<C, StartError>,
-    prepare_node_store: impl FnOnce(&NetworkDir) -> Result<(), StartError>,
-    build: impl FnOnce(&Builder, NodeEntropy) -> Result<Node, BuildError>,
-    after_build: impl FnOnce(&NetworkDir, C) -> Result<(), StartError>,
-) -> Result<(Node, Store), StartError> {
-    let dir = settings.dir();
-    let lock = lock::locked(&dir).map_err(StartError::Lock)?;
-    let checked = check_dir(&dir)?;
-    let store = Store::open(&dir).map_err(StartError::Store)?;
-    prepare_node_store(&dir)?;
+    kv_store: S,
+    store_mode_ready: bool,
+    after_schema: impl FnOnce() -> Result<(), StartError>,
+) -> Result<Node, StartError> {
+    let (shared, kv) = SharedStore::pair(kv_store);
+    runtime
+        .block_on(kv::init_schema(&kv, settings.network, store_mode_ready))
+        .map_err(StartError::Kv)?;
+    after_schema()?;
     let refused = |source| StartError::Build {
         settings: Box::new(settings.clone()),
         source,
     };
-    // Held until the process ends: from the build on, a store write can outlive the node.
-    mem::forget(lock);
     let mut builder = Builder::from_config(config(settings));
     builder.set_runtime(runtime).map_err(refused)?;
     match &settings.log {
@@ -392,13 +472,14 @@ fn started<C>(
     if let Some(room) = settings.network_graph_capacity {
         builder.set_network_graph_capacity(room.nodes, room.channels);
     }
-    let node = build(&builder, mnemonic.entropy()).map_err(refused)?;
-    after_build(&dir, checked)?;
+    let node = builder
+        .build_with_store(mnemonic.entropy(), shared)
+        .map_err(refused)?;
     node.start().map_err(|source| StartError::Start {
         settings: Box::new(settings.clone()),
         source,
     })?;
-    Ok((node, store))
+    Ok(node)
 }
 
 /// A spawned task's output, its panic resumed here; it fails only if its runtime shut down.
@@ -416,31 +497,42 @@ impl Wallet {
     /// was first written with; LDK Node refuses another at the build (spec 02, The mnemonic).
     ///
     /// It first locks the data dir and refuses a legacy `fs_store/` without
-    /// `ldk_node_data.sqlite`; once it has opened the wallet's records and secured LDK Node's
-    /// SQLite file, it holds the lock until the process ends.
+    /// `ldk_node_data.sqlite`; once LDK Node's SQLite store is open, it holds the lock until the
+    /// process ends.
     ///
     /// # Errors
     ///
     /// The runtime is not multi-threaded or shuts down, the data dir cannot be created, made
     /// 0700 or locked or another wallet holds it, `store.mode` is unreadable, corrupt, bound to
     /// another backend or marks a missing SQLite database ready, a legacy `fs_store/` exists
-    /// without `ldk_node_data.sqlite`, LDK Node's store cannot be made 0600, or LDK Node fails
-    /// to build or start.
+    /// without `ldk_node_data.sqlite`, LDK Node's store cannot be made 0600 or opened with
+    /// verified `WAL` + `FULL` durability, the `tender` namespace schema check fails, or LDK
+    /// Node fails to build or start.
     #[cfg(feature = "storage-sqlite")]
     pub async fn start(
         settings: &Settings,
         mnemonic: Mnemonic,
         runtime: Handle,
     ) -> Result<Self, StartError> {
-        Self::launched(
-            settings,
-            mnemonic,
-            runtime,
-            prepare_sqlite_dir,
-            restrict_node_sqlite,
-            Builder::build,
-            promote_sqlite_ready,
-        )
+        Self::launched(settings, runtime, move |settings, handle| {
+            let dir = settings.dir();
+            let lock = lock::locked(&dir).map_err(StartError::Lock)?;
+            let mode_state = prepare_sqlite_dir(&dir)?;
+            let store = Store::open(&dir).map_err(StartError::Store)?;
+            restrict_node_sqlite(&dir)?;
+            let sqlite = open_sqlite_store(&dir)?;
+            // Held until the process ends: SqliteStore's StoreRuntime::Drop does not drain writes.
+            mem::forget(lock);
+            let node = build_and_start(
+                settings,
+                &mnemonic,
+                handle,
+                sqlite,
+                mode_state == StoreModeState::Ready,
+                || promote_sqlite_ready(&dir, mode_state),
+            )?;
+            Ok((node, store))
+        })
         .await
     }
 
@@ -454,33 +546,30 @@ impl Wallet {
     /// # Errors
     ///
     /// The runtime is not multi-threaded or shuts down, the data dir cannot be created or
-    /// locked or another wallet holds it, or LDK Node fails to build or start.
+    /// locked or another wallet holds it, the `tender` namespace schema check fails, or LDK
+    /// Node fails to build or start.
     pub async fn start_with_store<S: PaginatedKVStore + Send + Sync + 'static>(
         settings: &Settings,
         mnemonic: Mnemonic,
         store: S,
         runtime: Handle,
     ) -> Result<Self, StartError> {
-        Self::launched(
-            settings,
-            mnemonic,
-            runtime,
-            |_| Ok(()),
-            |_| Ok(()),
-            |builder, entropy| builder.build_with_store(entropy, store),
-            |_, ()| Ok(()),
-        )
+        Self::launched(settings, runtime, move |settings, handle| {
+            let dir = settings.dir();
+            let lock = lock::locked(&dir).map_err(StartError::Lock)?;
+            let wallet_store = Store::open(&dir).map_err(StartError::Store)?;
+            // Held until the process ends: from the build on, a store write can outlive the node.
+            mem::forget(lock);
+            let node = build_and_start(settings, &mnemonic, handle, store, false, || Ok(()))?;
+            Ok((node, wallet_store))
+        })
         .await
     }
 
-    async fn launched<C: Send + 'static>(
+    async fn launched(
         settings: &Settings,
-        mnemonic: Mnemonic,
         runtime: Handle,
-        check_dir: impl FnOnce(&NetworkDir) -> Result<C, StartError> + Send + 'static,
-        prepare_node_store: impl FnOnce(&NetworkDir) -> Result<(), StartError> + Send + 'static,
-        build: impl FnOnce(&Builder, NodeEntropy) -> Result<Node, BuildError> + Send + 'static,
-        after_build: impl FnOnce(&NetworkDir, C) -> Result<(), StartError> + Send + 'static,
+        start: impl FnOnce(&Settings, Handle) -> Result<(Node, Store), StartError> + Send + 'static,
     ) -> Result<Self, StartError> {
         let flavor = runtime.runtime_flavor();
         if flavor != RuntimeFlavor::MultiThread {
@@ -489,17 +578,7 @@ impl Wallet {
         let (node, store) = {
             let settings = settings.clone();
             let handle = runtime.clone();
-            joined(runtime.spawn_blocking(move || {
-                started(
-                    &settings,
-                    &mnemonic,
-                    handle,
-                    check_dir,
-                    prepare_node_store,
-                    build,
-                    after_build,
-                )
-            }))
+            joined(runtime.spawn_blocking(move || start(&settings, handle)))
         }
         .await
         .map_err(|source| StartError::Shutdown {
@@ -836,28 +915,125 @@ mod tests {
     }
 
     #[test]
-    fn a_data_dir_stays_locked_once_the_store_is_open() {
-        let dir = TempDataDir::new("store-open");
+    fn a_data_dir_is_free_when_opening_sqlite_store_fails() {
+        let dir = TempDataDir::new("sqlite-open-fail");
         let settings = Settings {
             data_dir: dir.data_dir(),
             ..settings()
         };
-        // Non-SQLite bytes at LDK Node's database fail the build after the wallet's store opens.
         std::fs::create_dir_all(settings.dir()).unwrap();
-        std::fs::write(
-            settings
-                .dir()
-                .file(ldk_node::io::sqlite_store::SQLITE_DB_FILE_NAME),
-            b"not a sqlite database",
-        )
-        .unwrap();
+        let sqlite_path = settings
+            .dir()
+            .file(ldk_node::io::sqlite_store::SQLITE_DB_FILE_NAME);
+        std::fs::write(&sqlite_path, b"not a sqlite database").unwrap();
         let runtime = tokio::runtime::Builder::new_multi_thread().build().unwrap();
         let started =
             runtime.block_on(Wallet::start(&settings, vector(), runtime.handle().clone()));
-        assert!(matches!(started, Err(StartError::Build { .. })));
+        assert!(matches!(
+            started,
+            Err(StartError::OpenNodeStore { path, .. })
+                if path == sqlite_path.display().to_string()
+        ));
+        assert!(lock::locked(&settings.dir()).is_ok());
+    }
+
+    #[test]
+    fn a_data_dir_stays_locked_once_the_store_is_open() {
+        let dir = TempDataDir::new("store-open");
+        let settings = Settings {
+            data_dir: dir.data_dir(),
+            esplora_url: "http://127.0.0.1:1".parse().unwrap(),
+            ..settings()
+        };
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let started =
+            runtime.block_on(Wallet::start(&settings, vector(), runtime.handle().clone()));
+        assert!(refused_with_no_chain_source(&started));
         assert!(matches!(
             lock::locked(&settings.dir()),
             Err(LockError::InUse { .. })
+        ));
+    }
+
+    #[test]
+    fn a_start_refuses_when_tender_namespace_was_wiped_from_a_ready_store() {
+        let dir = TempDataDir::new("tender-wiped-ready");
+        let settings = Settings {
+            data_dir: dir.data_dir(),
+            esplora_url: "http://127.0.0.1:1".parse().unwrap(),
+            ..settings()
+        };
+        std::fs::create_dir_all(settings.dir()).unwrap();
+        let sqlite = open_sqlite_store(&settings.dir()).unwrap();
+        drop(sqlite);
+        store_mode::write(
+            &settings.dir(),
+            &store_mode::StoreMode {
+                backend: StoreBackend::Sqlite,
+                state: StoreModeState::Ready,
+            },
+        )
+        .unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let started =
+            runtime.block_on(Wallet::start(&settings, vector(), runtime.handle().clone()));
+        assert!(matches!(
+            started,
+            Err(StartError::Kv(KvError::TenderNamespaceMissing {
+                evidence: WipeEvidence::StoreModeReady
+            }))
+        ));
+    }
+
+    #[test]
+    fn sqlite_durability_mismatches_map_to_named_pragma_errors() {
+        use ldk_node::io::sqlite_store::DurabilityModeError;
+
+        let journal_err = map_sqlite_open_error(
+            "/wallet/ldk_node_data.sqlite".to_string(),
+            io::Error::new(
+                io::ErrorKind::Other,
+                DurabilityModeError::JournalModeMismatch {
+                    requested: "wal",
+                    effective: "delete".to_string(),
+                },
+            ),
+        );
+        assert!(matches!(
+            journal_err,
+            StartError::SqliteDurability {
+                pragma: "journal_mode",
+                requested,
+                effective,
+                ..
+            } if requested == "wal" && effective == "delete"
+        ));
+
+        let sync_err = map_sqlite_open_error(
+            "/wallet/ldk_node_data.sqlite".to_string(),
+            io::Error::new(
+                io::ErrorKind::Other,
+                DurabilityModeError::SynchronousMismatch {
+                    requested: "FULL",
+                    requested_code: 2,
+                    effective_code: 1,
+                },
+            ),
+        );
+        assert!(matches!(
+            sync_err,
+            StartError::SqliteDurability {
+                pragma: "synchronous",
+                requested,
+                effective,
+                ..
+            } if requested == "FULL (2)" && effective == "NORMAL (1)"
         ));
     }
 
@@ -1349,6 +1525,17 @@ mod tests {
         });
         // LDK Node's key for the BDK wallet's descriptor (`src/io/mod.rs:77-79` at `c3eb0b6`).
         assert!(memory.read("bdk_wallet", "", "descriptor").is_ok());
+        assert_eq!(
+            kv::SchemaVersion::decode(
+                &memory
+                    .read(kv::PRIMARY, kv::META_SECONDARY, kv::SCHEMA_VERSION_KEY)
+                    .unwrap()
+            ),
+            Ok(kv::SchemaVersion {
+                version: kv::SCHEMA_VERSION,
+                network: Network::Regtest,
+            })
+        );
         assert!(!settings.dir().file("fs_store").exists());
         assert!(
             !settings
@@ -1360,6 +1547,40 @@ mod tests {
         assert!(matches!(
             lock::locked(&settings.dir()),
             Err(LockError::InUse { .. })
+        ));
+    }
+
+    #[test]
+    fn a_start_with_a_hosts_store_holding_ldk_state_without_tender_namespace_is_refused() {
+        let dir = TempDataDir::new("host-store-wiped");
+        let settings = Settings {
+            data_dir: dir.data_dir(),
+            esplora_url: "http://127.0.0.1:1".parse().unwrap(),
+            ..settings()
+        };
+        let memory = Arc::new(Memory::default());
+        memory
+            .write("bdk_wallet", "", "descriptor", vec![1])
+            .unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let started = runtime.block_on(Wallet::start_with_store(
+            &settings,
+            vector(),
+            PaginatedKVStoreSyncWrapper(Arc::clone(&memory)),
+            runtime.handle().clone(),
+        ));
+        assert!(matches!(
+            started,
+            Err(StartError::Kv(KvError::TenderNamespaceMissing {
+                evidence: WipeEvidence::LdkKey {
+                    primary,
+                    secondary,
+                    key,
+                }
+            })) if primary == "bdk_wallet" && secondary.is_empty() && key == "descriptor"
         ));
     }
 

@@ -449,6 +449,7 @@ LDK Node fork patches required by this spec (each offered upstream):
 | Failure | What the user sees | Who holds the funds |
 |---|---|---|
 | Local data dir holds `fs_store/` without `ldk_node_data.sqlite` on `Wallet::start` | Start refused (`StartError::LegacyStore` naming both paths and telling the user to move `fs_store/` aside) | Unaffected; nothing moved |
+| Local data dir created before `store.mode` existed (holds `ldk_node_data.sqlite` with LDK state and no `tender` namespace) | Start refused (`TenderNamespaceMissing`) with no in-place adoption or recovery action; close its channel, then recreate the data dir | The wallet's, on chain once the channel closes; a channel left open when the dir is deleted returns to the wallet only after the LSP force-closes it |
 | Configured backend or VSS endpoint disagrees with `store.mode`, `store.mode` is `ready` for SQLite with `ldk_node_data.sqlite` missing, or VSS starts on a dir holding local SQLite or `fs_store/` | Start refused naming mismatch or missing/existing store; nothing recreated or overwritten | Unaffected; nothing moved |
 | SQLite effective `journal_mode` is not `wal` or effective `synchronous` is below `FULL` | Start refused naming effective pragma values | Unaffected; nothing moved |
 | Local store cannot be opened, or wallet schema migration fails | Start refused naming store and cause; nothing recreated | Unaffected; nothing moved |

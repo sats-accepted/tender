@@ -1,0 +1,1752 @@
+//! Spec 03, Addresses and deposits and Records and restarts: driving automatic splice-ins from
+//! the wallet's event loop, tracking active `tender / splice_ins` records, and reacting to
+//! discarded rounds and confirmed conflicts.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use ldk_node::bitcoin::secp256k1::PublicKey;
+use ldk_node::bitcoin::{self, OutPoint, Txid};
+use ldk_node::lightning::ln::types::ChannelId;
+use ldk_node::payment::{ConfirmationStatus, OnchainTxStatus, UnspentOutput};
+use ldk_node::{
+    ChannelDetails, Event, ExpectedSpliceInContribution, Node, NodeError, SpliceContribution,
+    SpliceDiscardReason, SpliceFailureReason, SpliceParameters, UserChannelId, UserSpliceId,
+};
+use tender_core::amount::Sat;
+use tender_core::fee_rate::{Bid, FeeRate, MaxOnchainFeeRate};
+use tender_core::splice_in::{Channel as CoreChannel, Coin, Decision, MaxSpliceInFeeShare, decide};
+use tokio::runtime::Handle;
+use tokio::task::JoinError;
+
+use crate::channels::ChannelState;
+use crate::kv::{
+    self, KvError, KvStore, RecordedContribution, SpliceInRecord, SpliceInRecordState,
+};
+
+/// Why a splice-in failed.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum SpliceInFailure {
+    /// LDK dropped a signed splice-in round before broadcast.
+    Abandoned,
+    CannotInitiateRbf,
+    ChannelClosing,
+    /// A channel close or confirmed conflict invalidated the signed splice-in.
+    Conflicted,
+    ContributionInvalid,
+    /// The built splice-in contribution did not match what the wallet decided.
+    ContributionMismatch,
+    CounterpartyAborted,
+    FeeRateTooLow,
+    /// An unsigned splice-in record was orphaned across a daemon restart.
+    Interrupted,
+    LocallyCanceled,
+    NegotiationError,
+    PeerDisconnected,
+    /// A sibling splice round locked and superseded the unconfirmed splice-in.
+    Superseded,
+    Unknown,
+}
+
+impl SpliceInFailure {
+    /// The reason's name, in `snake_case`.
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Abandoned => "abandoned",
+            Self::CannotInitiateRbf => "cannot_initiate_rbf",
+            Self::ChannelClosing => "channel_closing",
+            Self::Conflicted => "conflicted",
+            Self::ContributionInvalid => "contribution_invalid",
+            Self::ContributionMismatch => "contribution_mismatch",
+            Self::CounterpartyAborted => "counterparty_aborted",
+            Self::FeeRateTooLow => "fee_rate_too_low",
+            Self::Interrupted => "interrupted",
+            Self::LocallyCanceled => "locally_canceled",
+            Self::NegotiationError => "negotiation_error",
+            Self::PeerDisconnected => "peer_disconnected",
+            Self::Superseded => "superseded",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+impl From<Option<&SpliceFailureReason>> for SpliceInFailure {
+    fn from(reason: Option<&SpliceFailureReason>) -> Self {
+        match reason {
+            None | Some(SpliceFailureReason::Unknown) => Self::Unknown,
+            Some(SpliceFailureReason::CannotInitiateRbf) => Self::CannotInitiateRbf,
+            Some(SpliceFailureReason::ChannelClosing) => Self::ChannelClosing,
+            Some(SpliceFailureReason::ContributionInvalid) => Self::ContributionInvalid,
+            Some(SpliceFailureReason::CounterpartyAborted { .. }) => Self::CounterpartyAborted,
+            Some(SpliceFailureReason::FeeRateTooLow) => Self::FeeRateTooLow,
+            Some(SpliceFailureReason::LocallyCanceled) => Self::LocallyCanceled,
+            Some(SpliceFailureReason::NegotiationError { .. }) => Self::NegotiationError,
+            Some(SpliceFailureReason::PeerDisconnected) => Self::PeerDisconnected,
+        }
+    }
+}
+
+impl From<SpliceDiscardReason> for SpliceInFailure {
+    fn from(reason: SpliceDiscardReason) -> Self {
+        match reason {
+            SpliceDiscardReason::Abandoned => Self::Abandoned,
+            SpliceDiscardReason::ChannelClosed | SpliceDiscardReason::Conflicted => {
+                Self::Conflicted
+            }
+            SpliceDiscardReason::Superseded => Self::Superseded,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SpliceInEvent {
+    Confirmed { txid: Txid },
+    Failed { reason: SpliceInFailure },
+    Started { txid: Txid },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct SpliceInConfig {
+    pub(crate) lsp: PublicKey,
+    pub(crate) max_onchain_fee_rate: MaxOnchainFeeRate,
+    pub(crate) max_splice_in_fee_share: MaxSpliceInFeeShare,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SpliceInError {
+    #[error(
+        "generated duplicate user_splice_id {user_splice_id} already present in tender/splice_ins"
+    )]
+    DuplicateSpliceId { user_splice_id: UserSpliceId },
+    #[error("reading OS entropy for a splice-in id")]
+    Entropy(#[source] getrandom::Error),
+    #[error(transparent)]
+    Kv(#[from] KvError),
+    #[error(
+        "listing LDK channels on SpliceNegotiated for tx {txid} (id {user_splice_id:?}): task did not finish"
+    )]
+    ListChannels {
+        txid: Txid,
+        user_splice_id: Option<UserSpliceId>,
+        #[source]
+        source: JoinError,
+    },
+    #[error("reconciling {} signed splice-in(s) for LSP {lsp}: task did not finish", txids.len())]
+    ReconcileSigned {
+        lsp: PublicKey,
+        txids: Vec<Txid>,
+        #[source]
+        source: JoinError,
+    },
+    #[error("snapshotting LDK node state for LSP {lsp}: task did not finish")]
+    Snapshot {
+        lsp: PublicKey,
+        #[source]
+        source: JoinError,
+    },
+    #[error(
+        "calling splice_in_with_inputs on channel {user_channel_id} (id {user_splice_id}): task did not finish"
+    )]
+    SpliceIn {
+        user_channel_id: UserChannelId,
+        user_splice_id: UserSpliceId,
+        #[source]
+        source: JoinError,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ChannelTarget {
+    user_channel_id: UserChannelId,
+    counterparty_node_id: PublicKey,
+}
+
+struct NodeSnapshot {
+    channels: Vec<ChannelDetails>,
+    unspent: Vec<UnspentOutput>,
+    funding_fee_rate: FeeRate,
+}
+
+fn snapshot_node(node: &Node) -> NodeSnapshot {
+    NodeSnapshot {
+        channels: node.list_channels(),
+        unspent: node.onchain_payment().list_unspent(),
+        funding_fee_rate: FeeRate::from_sat_per_kwu(node.funding_fee_rate().to_sat_per_kwu()),
+    }
+}
+
+fn next_user_splice_id() -> Result<UserSpliceId, SpliceInError> {
+    let mut bytes = [0_u8; 16];
+    loop {
+        getrandom::fill(&mut bytes).map_err(SpliceInError::Entropy)?;
+        let id = u128::from_be_bytes(bytes);
+        if id != 0 {
+            return Ok(UserSpliceId(id));
+        }
+    }
+}
+
+fn has_wallet_splice(channel: &ChannelDetails) -> bool {
+    channel.splice_details.as_ref().is_some_and(|details| {
+        details
+            .candidates
+            .iter()
+            .any(|candidate| candidate.contribution.is_some())
+    })
+}
+
+fn channel_state(
+    lsp: PublicKey,
+    channels: &[ChannelDetails],
+    records: &[SpliceInRecord],
+) -> (CoreChannel, Option<ChannelTarget>) {
+    let Some(channel) = channels.iter().find(|channel| {
+        channel.counterparty.node_id == lsp && ChannelState::from(*channel) == ChannelState::Usable
+    }) else {
+        return (CoreChannel::Unavailable, None);
+    };
+    let negotiating = records
+        .iter()
+        .any(|record| matches!(record.state, SpliceInRecordState::Negotiating));
+    if has_wallet_splice(channel) || negotiating {
+        return (CoreChannel::Busy, None);
+    }
+    (
+        CoreChannel::Ready,
+        Some(ChannelTarget {
+            user_channel_id: channel.user_channel_id,
+            counterparty_node_id: channel.counterparty.node_id,
+        }),
+    )
+}
+
+fn confirmed_unreserved_coins(unspent: &[UnspentOutput]) -> Vec<Coin<OutPoint>> {
+    unspent
+        .iter()
+        .filter(|output| {
+            !output.is_locked
+                && matches!(
+                    output.confirmation_status,
+                    ConfirmationStatus::Confirmed { .. }
+                )
+        })
+        .map(|output| Coin {
+            id: output.outpoint,
+            value: Sat(output.value_sats),
+        })
+        .collect()
+}
+
+fn contribution_from_splice(contribution: &SpliceContribution) -> Option<RecordedContribution> {
+    match contribution.parameters {
+        SpliceParameters::In { amount_sats } => Some(RecordedContribution {
+            added: Sat(amount_sats),
+            fee: Sat(contribution.estimated_fee_sats),
+        }),
+        SpliceParameters::Out { .. } => None,
+    }
+}
+
+fn find_contribution_in_channels(
+    channels: &[ChannelDetails],
+    id: UserSpliceId,
+) -> Option<RecordedContribution> {
+    channels
+        .iter()
+        .filter_map(|channel| channel.splice_details.as_ref())
+        .flat_map(|details| details.candidates.iter())
+        .filter_map(|candidate| candidate.contribution.as_ref())
+        .find(|contribution| contribution.user_splice_id == Some(id))
+        .and_then(contribution_from_splice)
+}
+
+enum RecordLookup {
+    Corrupt,
+    Found(SpliceInRecord),
+    Missing,
+}
+
+async fn read_splice_in_lookup(kv: &KvStore, id: UserSpliceId) -> Result<RecordLookup, KvError> {
+    match kv.read_splice_in(id).await {
+        Ok(Some(record)) => Ok(RecordLookup::Found(record)),
+        Ok(None) => Ok(RecordLookup::Missing),
+        Err(KvError::CorruptRecord {
+            secondary,
+            key,
+            source,
+        }) => {
+            log::warn!(
+                "passing over undecodable record {}/{secondary}/{key}: {source}",
+                kv::PRIMARY
+            );
+            Ok(RecordLookup::Corrupt)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+async fn write_or_pass_over(kv: &KvStore, record: &SpliceInRecord) -> Result<(), KvError> {
+    match kv.write_splice_in(record).await {
+        Ok(()) => Ok(()),
+        Err(KvError::CorruptRecord {
+            secondary,
+            key,
+            source,
+        }) => {
+            log::warn!(
+                "passing over undecodable record {}/{secondary}/{key}: {source}",
+                kv::PRIMARY
+            );
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+async fn remove_or_pass_over(kv: &KvStore, id: UserSpliceId) -> Result<(), KvError> {
+    match kv.remove_splice_in(id).await {
+        Ok(()) => Ok(()),
+        Err(KvError::CorruptRecord {
+            secondary,
+            key,
+            source,
+        }) => {
+            log::warn!(
+                "passing over undecodable record {}/{secondary}/{key}: {source}",
+                kv::PRIMARY
+            );
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+async fn drive_with<F, Fut>(
+    kv: &KvStore,
+    config: SpliceInConfig,
+    snapshot: NodeSnapshot,
+    next_id: impl FnOnce() -> Result<UserSpliceId, SpliceInError>,
+    start_splice: F,
+) -> Result<Option<SpliceInEvent>, SpliceInError>
+where
+    F: FnOnce(
+        ChannelTarget,
+        FeeRate,
+        Vec<OutPoint>,
+        ExpectedSpliceInContribution,
+        UserSpliceId,
+    ) -> Fut,
+    Fut: Future<Output = Result<Result<SpliceContribution, NodeError>, JoinError>>,
+{
+    let records = kv.list_splice_ins().await?;
+    let (channel, target) = channel_state(config.lsp, &snapshot.channels, &records);
+    let coins = confirmed_unreserved_coins(&snapshot.unspent);
+    let bid = Bid::resolve(None, snapshot.funding_fee_rate, config.max_onchain_fee_rate);
+    let Decision::Start {
+        included,
+        max_fee,
+        rate,
+    } = decide(channel, coins, bid, config.max_splice_in_fee_share)
+    else {
+        return Ok(None);
+    };
+    let Some(target) = target else {
+        return Ok(None);
+    };
+    let Some(total_input_sats) = included
+        .iter()
+        .try_fold(0_u64, |acc, coin| acc.checked_add(coin.value.0))
+    else {
+        log::warn!("splice-in included coin values overflow u64");
+        return Ok(Some(SpliceInEvent::Failed {
+            reason: SpliceInFailure::ContributionMismatch,
+        }));
+    };
+    let expected = ExpectedSpliceInContribution {
+        total_input_sats,
+        max_fee_sats: max_fee.0,
+    };
+    let outpoints: Vec<OutPoint> = included.into_iter().map(|coin| coin.id).collect();
+    let user_splice_id = next_id()?;
+    if kv.read_splice_in(user_splice_id).await?.is_some() {
+        return Err(SpliceInError::DuplicateSpliceId { user_splice_id });
+    }
+    let mut record = SpliceInRecord {
+        user_splice_id,
+        rate,
+        contribution: None,
+        state: SpliceInRecordState::Negotiating,
+    };
+    kv.write_splice_in(&record).await?;
+    match start_splice(target, rate, outpoints, expected, user_splice_id)
+        .await
+        .map_err(|source| SpliceInError::SpliceIn {
+            user_channel_id: target.user_channel_id,
+            user_splice_id,
+            source,
+        })? {
+        Ok(contribution) => {
+            record.contribution = contribution_from_splice(&contribution);
+            write_or_pass_over(kv, &record).await?;
+            Ok(None)
+        }
+        Err(NodeError::SpliceContributionMismatch) => {
+            log::warn!(
+                "splice_in_with_inputs refused {user_splice_id}: contribution did not match \
+                 expected total {} sat and max fee {} sat at {rate}",
+                expected.total_input_sats,
+                expected.max_fee_sats,
+            );
+            remove_or_pass_over(kv, user_splice_id).await?;
+            Ok(Some(SpliceInEvent::Failed {
+                reason: SpliceInFailure::ContributionMismatch,
+            }))
+        }
+        Err(error) => {
+            log::warn!("splice_in_with_inputs refused for {user_splice_id}: {error}");
+            remove_or_pass_over(kv, user_splice_id).await?;
+            Ok(None)
+        }
+    }
+}
+
+/// Spec 03, Addresses and deposits: decides and starts a splice-in if ready.
+pub(crate) async fn drive(
+    node: &Arc<Node>,
+    kv: &KvStore,
+    config: SpliceInConfig,
+) -> Result<Option<SpliceInEvent>, SpliceInError> {
+    let snapshot_node_ref = Arc::clone(node);
+    let snapshot = Handle::current()
+        .spawn_blocking(move || snapshot_node(&snapshot_node_ref))
+        .await
+        .map_err(|source| SpliceInError::Snapshot {
+            lsp: config.lsp,
+            source,
+        })?;
+    let node_for_splice = Arc::clone(node);
+    drive_with(
+        kv,
+        config,
+        snapshot,
+        next_user_splice_id,
+        move |target, rate, outpoints, expected, user_splice_id| {
+            let ldk_rate = bitcoin::FeeRate::from_sat_per_kwu(rate.sat_per_kwu());
+            Handle::current().spawn_blocking(move || {
+                node_for_splice.splice_in_with_inputs(
+                    &target.user_channel_id,
+                    target.counterparty_node_id,
+                    outpoints,
+                    Some(ldk_rate),
+                    Some(ldk_rate),
+                    Some(expected),
+                    user_splice_id,
+                )
+            })
+        },
+    )
+    .await
+}
+
+async fn on_splice_negotiated_with(
+    kv: &KvStore,
+    user_splice_id: Option<UserSpliceId>,
+    txid: Txid,
+    find_contribution: impl FnOnce(UserSpliceId) -> Option<RecordedContribution>,
+) -> Result<Option<SpliceInEvent>, KvError> {
+    let Some(id) = user_splice_id else {
+        return Ok(None);
+    };
+    let RecordLookup::Found(mut record) = read_splice_in_lookup(kv, id).await? else {
+        return Ok(None);
+    };
+    if record.contribution.is_none() {
+        record.contribution = find_contribution(id);
+    }
+    record.state = SpliceInRecordState::Signed { txid };
+    write_or_pass_over(kv, &record).await?;
+    Ok(Some(SpliceInEvent::Started { txid }))
+}
+
+async fn on_splice_negotiation_failed_with(
+    kv: &KvStore,
+    user_splice_id: Option<UserSpliceId>,
+    reason: Option<&SpliceFailureReason>,
+) -> Result<Option<SpliceInEvent>, KvError> {
+    let Some(id) = user_splice_id else {
+        return Ok(None);
+    };
+    let RecordLookup::Found(_) = read_splice_in_lookup(kv, id).await? else {
+        return Ok(None);
+    };
+    match reason {
+        Some(SpliceFailureReason::CounterpartyAborted { msg }) => {
+            log::warn!("splice-in {id} aborted by counterparty: {msg}");
+        }
+        Some(SpliceFailureReason::NegotiationError { msg }) => {
+            log::warn!("splice-in {id} failed negotiation: {msg}");
+        }
+        _ => {}
+    }
+    remove_or_pass_over(kv, id).await?;
+    Ok(Some(SpliceInEvent::Failed {
+        reason: SpliceInFailure::from(reason),
+    }))
+}
+
+async fn handle_splice_negotiation_failed_with<F, Fut>(
+    kv: &KvStore,
+    user_splice_id: Option<UserSpliceId>,
+    reason: Option<&SpliceFailureReason>,
+    re_drive: F,
+) -> Result<Vec<SpliceInEvent>, SpliceInError>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<Option<SpliceInEvent>, SpliceInError>>,
+{
+    let mut events: Vec<SpliceInEvent> =
+        on_splice_negotiation_failed_with(kv, user_splice_id, reason)
+            .await?
+            .into_iter()
+            .collect();
+    events.extend(re_drive().await?);
+    Ok(events)
+}
+
+async fn on_splice_discarded_with(
+    kv: &KvStore,
+    user_splice_id: Option<UserSpliceId>,
+    txid: Option<Txid>,
+    reason: SpliceDiscardReason,
+) -> Result<Vec<SpliceInEvent>, KvError> {
+    let failure = SpliceInFailure::from(reason);
+    if let Some(id) = user_splice_id {
+        let RecordLookup::Found(_) = read_splice_in_lookup(kv, id).await? else {
+            return Ok(Vec::new());
+        };
+        remove_or_pass_over(kv, id).await?;
+        return Ok(vec![SpliceInEvent::Failed { reason: failure }]);
+    }
+    let Some(discarded_txid) = txid else {
+        return Ok(Vec::new());
+    };
+    let records = kv.list_splice_ins().await?;
+    let mut events = Vec::new();
+    for record in records {
+        if matches!(record.state, SpliceInRecordState::Signed { txid } if txid == discarded_txid) {
+            remove_or_pass_over(kv, record.user_splice_id).await?;
+            events.push(SpliceInEvent::Failed { reason: failure });
+        }
+    }
+    Ok(events)
+}
+
+async fn on_channel_ready_with(
+    kv: &KvStore,
+    funding_txid: Option<Txid>,
+) -> Result<Vec<SpliceInEvent>, KvError> {
+    let Some(funding_txid) = funding_txid else {
+        return Ok(Vec::new());
+    };
+    let records = kv.list_splice_ins().await?;
+    let mut events = Vec::new();
+    for record in records {
+        if matches!(record.state, SpliceInRecordState::Signed { txid } if txid == funding_txid) {
+            remove_or_pass_over(kv, record.user_splice_id).await?;
+            events.push(SpliceInEvent::Confirmed { txid: funding_txid });
+        }
+    }
+    Ok(events)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SignedOutcome {
+    Conflicted,
+    Locked,
+    Pending,
+}
+
+async fn reconcile_signed_records(
+    kv: &KvStore,
+    records: &[SpliceInRecord],
+    mut classify: impl FnMut(Txid) -> SignedOutcome,
+) -> Result<Vec<SpliceInEvent>, KvError> {
+    let mut events = Vec::new();
+    for record in records {
+        let SpliceInRecordState::Signed { txid } = record.state else {
+            continue;
+        };
+        match classify(txid) {
+            SignedOutcome::Conflicted => {
+                remove_or_pass_over(kv, record.user_splice_id).await?;
+                events.push(SpliceInEvent::Failed {
+                    reason: SpliceInFailure::Conflicted,
+                });
+            }
+            SignedOutcome::Locked => {
+                remove_or_pass_over(kv, record.user_splice_id).await?;
+                events.push(SpliceInEvent::Confirmed { txid });
+            }
+            SignedOutcome::Pending => {}
+        }
+    }
+    Ok(events)
+}
+
+fn classify_signed_on_node(
+    node: &Node,
+    lsp: PublicKey,
+    txids: &[Txid],
+) -> Vec<(Txid, SignedOutcome)> {
+    let locked_txids: HashSet<Txid> = node
+        .list_channels()
+        .into_iter()
+        .filter(|channel| channel.counterparty.node_id == lsp)
+        .filter_map(|channel| channel.funding_txo.map(|txo| txo.txid))
+        .collect();
+    let onchain = node.onchain_payment();
+    txids
+        .iter()
+        .map(|&txid| {
+            let outcome = if locked_txids.contains(&txid) {
+                SignedOutcome::Locked
+            } else if matches!(
+                onchain.tx_status(&txid),
+                Some(OnchainTxStatus::Conflicted { .. })
+            ) {
+                SignedOutcome::Conflicted
+            } else {
+                SignedOutcome::Pending
+            };
+            (txid, outcome)
+        })
+        .collect()
+}
+
+async fn reconcile_signed(
+    node: &Arc<Node>,
+    kv: &KvStore,
+    lsp: PublicKey,
+) -> Result<Vec<SpliceInEvent>, SpliceInError> {
+    let records = kv.list_splice_ins().await?;
+    let signed_txids: Vec<Txid> = records
+        .iter()
+        .filter_map(|record| match record.state {
+            SpliceInRecordState::Negotiating => None,
+            SpliceInRecordState::Signed { txid } => Some(txid),
+        })
+        .collect();
+    if signed_txids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let node_ref = Arc::clone(node);
+    let txids_for_task = signed_txids.clone();
+    let outcomes = Handle::current()
+        .spawn_blocking(move || classify_signed_on_node(&node_ref, lsp, &txids_for_task))
+        .await
+        .map_err(|source| SpliceInError::ReconcileSigned {
+            lsp,
+            txids: signed_txids,
+            source,
+        })?;
+    reconcile_signed_records(kv, &records, |txid| {
+        outcomes
+            .iter()
+            .find_map(|(id, outcome)| (*id == txid).then_some(*outcome))
+            .unwrap_or(SignedOutcome::Pending)
+    })
+    .await
+    .map_err(SpliceInError::Kv)
+}
+
+async fn reconcile_orphaned_negotiating_with(
+    kv: &KvStore,
+    channels: &[ChannelDetails],
+    is_splice_request_pending: impl Fn(ChannelId, PublicKey, UserSpliceId) -> bool,
+) -> Result<Vec<SpliceInEvent>, KvError> {
+    let live_ids: HashSet<UserSpliceId> = channels
+        .iter()
+        .filter_map(|channel| channel.splice_details.as_ref())
+        .flat_map(|details| details.candidates.iter())
+        .filter_map(|candidate| candidate.contribution.as_ref())
+        .filter_map(|contribution| contribution.user_splice_id)
+        .collect();
+    let records = kv.list_splice_ins().await?;
+    let mut events = Vec::new();
+    for record in records {
+        if !matches!(record.state, SpliceInRecordState::Negotiating) {
+            continue;
+        }
+        let pending_in_ldk = live_ids.contains(&record.user_splice_id)
+            || channels.iter().any(|channel| {
+                is_splice_request_pending(
+                    channel.channel_id,
+                    channel.counterparty.node_id,
+                    record.user_splice_id,
+                )
+            });
+        if !pending_in_ldk {
+            remove_or_pass_over(kv, record.user_splice_id).await?;
+            events.push(SpliceInEvent::Failed {
+                reason: SpliceInFailure::Interrupted,
+            });
+        }
+    }
+    Ok(events)
+}
+
+/// Spec 03, Records and restarts: removes orphaned `Negotiating` records once queued events
+/// have replayed and neither `splice_details` nor `ChannelManager` tracks them.
+pub(crate) async fn reconcile_orphaned_negotiating(
+    kv: &KvStore,
+    node: &Node,
+    channels: &[ChannelDetails],
+) -> Result<Vec<SpliceInEvent>, KvError> {
+    reconcile_orphaned_negotiating_with(kv, channels, |channel_id, counterparty, id| {
+        node.splice_request_pending(&channel_id, counterparty, id)
+    })
+    .await
+}
+
+pub(crate) async fn handle_event(
+    node: &Arc<Node>,
+    kv: &KvStore,
+    config: SpliceInConfig,
+    event: &Event,
+) -> Result<Vec<SpliceInEvent>, SpliceInError> {
+    match event {
+        Event::ChannelClosed { .. } => reconcile_signed(node, kv, config.lsp).await,
+        Event::ChannelReady { funding_txo, .. } => {
+            let mut events = on_channel_ready_with(kv, funding_txo.map(|txo| txo.txid)).await?;
+            events.extend(drive(node, kv, config).await?);
+            Ok(events)
+        }
+        Event::OnchainWalletSynced { .. } => {
+            let mut events = reconcile_signed(node, kv, config.lsp).await?;
+            events.extend(drive(node, kv, config).await?);
+            Ok(events)
+        }
+        Event::SpliceDiscarded {
+            reason,
+            txid,
+            user_splice_id,
+            ..
+        } => {
+            let mut events = on_splice_discarded_with(kv, *user_splice_id, *txid, *reason).await?;
+            events.extend(drive(node, kv, config).await?);
+            Ok(events)
+        }
+        Event::SpliceNegotiated {
+            new_funding_txo,
+            user_splice_id,
+            ..
+        } => {
+            let node_ref = Arc::clone(node);
+            let txid = new_funding_txo.txid;
+            let channels = Handle::current()
+                .spawn_blocking(move || node_ref.list_channels())
+                .await
+                .map_err(|source| SpliceInError::ListChannels {
+                    txid,
+                    user_splice_id: *user_splice_id,
+                    source,
+                })?;
+            let started = on_splice_negotiated_with(kv, *user_splice_id, txid, |id| {
+                find_contribution_in_channels(&channels, id)
+            })
+            .await?;
+            Ok(started.into_iter().collect())
+        }
+        Event::SpliceNegotiationFailed {
+            reason,
+            user_splice_id,
+            ..
+        } => {
+            handle_splice_negotiation_failed_with(kv, *user_splice_id, reason.as_ref(), || {
+                drive(node, kv, config)
+            })
+            .await
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// Applies queued splice-in events during exclusive startup replay before `Node::start` (spec 04).
+pub(crate) async fn replay_event(
+    kv: &KvStore,
+    channels: &[ChannelDetails],
+    event: &Event,
+) -> Result<(), KvError> {
+    match event {
+        Event::ChannelReady { funding_txo, .. } => {
+            let _ = on_channel_ready_with(kv, funding_txo.map(|txo| txo.txid)).await?;
+        }
+        Event::SpliceDiscarded {
+            reason,
+            txid,
+            user_splice_id,
+            ..
+        } => {
+            let _ = on_splice_discarded_with(kv, *user_splice_id, *txid, *reason).await?;
+        }
+        Event::SpliceNegotiated {
+            new_funding_txo,
+            user_splice_id,
+            ..
+        } => {
+            let _ = on_splice_negotiated_with(kv, *user_splice_id, new_funding_txo.txid, |id| {
+                find_contribution_in_channels(channels, id)
+            })
+            .await?;
+        }
+        Event::SpliceNegotiationFailed {
+            reason,
+            user_splice_id,
+            ..
+        } => {
+            let _ = on_splice_negotiation_failed_with(kv, *user_splice_id, reason.as_ref()).await?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use ldk_node::bitcoin::BlockHash;
+    use ldk_node::bitcoin::hashes::Hash as _;
+    use ldk_node::config::ChannelConfig;
+    use ldk_node::lightning::ln::channel_state::{ChannelShutdownState, SpliceCandidateStatus};
+    use ldk_node::lightning_types::features::{ChannelTypeFeatures, InitFeatures};
+    use ldk_node::lightning_types::string::UntrustedString;
+    use ldk_node::{ChannelCounterparty, SpliceCandidate, SpliceDetails};
+    use tender_core::fee_rate::SatPerVb;
+
+    use super::*;
+
+    const LSP: &str = "02eec7245d6b7d2ccb30380bfbe2a3648cd7a942653f5aa340edcea1f283686619";
+
+    fn lsp() -> PublicKey {
+        LSP.parse().unwrap()
+    }
+
+    fn config() -> SpliceInConfig {
+        SpliceInConfig {
+            lsp: lsp(),
+            max_onchain_fee_rate: MaxOnchainFeeRate::default(),
+            max_splice_in_fee_share: MaxSpliceInFeeShare::default(),
+        }
+    }
+
+    fn usable_channel() -> ChannelDetails {
+        ChannelDetails {
+            channel_id: ChannelId([1; 32]),
+            counterparty: ChannelCounterparty {
+                node_id: lsp(),
+                features: InitFeatures::empty(),
+                unspendable_punishment_reserve: 0,
+                forwarding_info: None,
+                outbound_htlc_minimum_msat: None,
+                outbound_htlc_maximum_msat: None,
+            },
+            funding_txo: Some(OutPoint::new(Txid::from_byte_array([2; 32]), 0)),
+            funding_redeem_script: None,
+            short_channel_id: None,
+            outbound_scid_alias: None,
+            inbound_scid_alias: None,
+            channel_value_sats: 50_000,
+            unspendable_punishment_reserve: None,
+            user_channel_id: UserChannelId(42),
+            feerate_sat_per_1000_weight: 0,
+            outbound_capacity_msat: 49_500_000,
+            inbound_capacity_msat: 500_000,
+            confirmations_required: Some(0),
+            confirmations: Some(1),
+            is_outbound: false,
+            is_channel_ready: true,
+            is_usable: true,
+            is_announced: false,
+            cltv_expiry_delta: None,
+            next_outbound_htlc_limit_msat: 50_000_000,
+            next_outbound_htlc_minimum_msat: 1,
+            next_splice_out_maximum_sat: 48_000,
+            force_close_spend_delay: None,
+            inbound_htlc_minimum_msat: 1,
+            inbound_htlc_maximum_msat: None,
+            config: ChannelConfig::default(),
+            channel_shutdown_state: Some(ChannelShutdownState::NotShuttingDown),
+            reserve_type: None,
+            channel_type: Some(ChannelTypeFeatures::anchors_zero_fee_commitments()),
+            pending_inbound_htlcs: Vec::new(),
+            pending_outbound_htlcs: Vec::new(),
+            current_dust_exposure_msat: None,
+            splice_details: None,
+        }
+    }
+
+    fn confirmed_utxo(vout: u32, value_sats: u64, is_locked: bool) -> UnspentOutput {
+        UnspentOutput {
+            outpoint: OutPoint::new(Txid::from_byte_array([9; 32]), vout),
+            value_sats,
+            confirmation_status: ConfirmationStatus::Confirmed {
+                block_hash: BlockHash::from_byte_array([3; 32]),
+                height: 100,
+                timestamp: 1_700_000_000,
+            },
+            is_locked,
+        }
+    }
+
+    fn unconfirmed_utxo(vout: u32, value_sats: u64) -> UnspentOutput {
+        UnspentOutput {
+            outpoint: OutPoint::new(Txid::from_byte_array([8; 32]), vout),
+            value_sats,
+            confirmation_status: ConfirmationStatus::Unconfirmed,
+            is_locked: false,
+        }
+    }
+
+    fn block_on<F: Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
+    #[test]
+    fn splice_in_failure_codes_are_snake_case_and_cover_every_reason() {
+        assert_eq!(SpliceInFailure::Abandoned.code(), "abandoned");
+        assert_eq!(SpliceInFailure::Conflicted.code(), "conflicted");
+        assert_eq!(
+            SpliceInFailure::ContributionMismatch.code(),
+            "contribution_mismatch"
+        );
+        assert_eq!(SpliceInFailure::Interrupted.code(), "interrupted");
+        assert_eq!(SpliceInFailure::Superseded.code(), "superseded");
+        for (ldk, expected) in [
+            (None, SpliceInFailure::Unknown),
+            (Some(SpliceFailureReason::Unknown), SpliceInFailure::Unknown),
+            (
+                Some(SpliceFailureReason::PeerDisconnected),
+                SpliceInFailure::PeerDisconnected,
+            ),
+            (
+                Some(SpliceFailureReason::CounterpartyAborted {
+                    msg: UntrustedString("abort".to_string()),
+                }),
+                SpliceInFailure::CounterpartyAborted,
+            ),
+            (
+                Some(SpliceFailureReason::NegotiationError {
+                    msg: "err".to_string(),
+                }),
+                SpliceInFailure::NegotiationError,
+            ),
+            (
+                Some(SpliceFailureReason::ContributionInvalid),
+                SpliceInFailure::ContributionInvalid,
+            ),
+            (
+                Some(SpliceFailureReason::LocallyCanceled),
+                SpliceInFailure::LocallyCanceled,
+            ),
+            (
+                Some(SpliceFailureReason::ChannelClosing),
+                SpliceInFailure::ChannelClosing,
+            ),
+            (
+                Some(SpliceFailureReason::FeeRateTooLow),
+                SpliceInFailure::FeeRateTooLow,
+            ),
+            (
+                Some(SpliceFailureReason::CannotInitiateRbf),
+                SpliceInFailure::CannotInitiateRbf,
+            ),
+        ] {
+            let mapped = SpliceInFailure::from(ldk.as_ref());
+            assert_eq!(mapped, expected);
+            assert!(
+                mapped
+                    .code()
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
+            );
+        }
+        assert_eq!(
+            SpliceInFailure::from(SpliceDiscardReason::Abandoned),
+            SpliceInFailure::Abandoned
+        );
+        assert_eq!(
+            SpliceInFailure::from(SpliceDiscardReason::ChannelClosed),
+            SpliceInFailure::Conflicted
+        );
+        assert_eq!(
+            SpliceInFailure::from(SpliceDiscardReason::Conflicted),
+            SpliceInFailure::Conflicted
+        );
+        assert_eq!(
+            SpliceInFailure::from(SpliceDiscardReason::Superseded),
+            SpliceInFailure::Superseded
+        );
+    }
+
+    #[test]
+    fn next_user_splice_id_uses_os_rng_and_produces_non_zero_distinct_ids() {
+        let first = next_user_splice_id().unwrap();
+        let second = next_user_splice_id().unwrap();
+        assert_ne!(first.0, 0);
+        assert_ne!(second.0, 0);
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn driver_passes_exact_included_coins_to_splice_in_with_inputs_and_records_contribution() {
+        let kv = KvStore::in_memory();
+        let id = UserSpliceId(77);
+        let small = confirmed_utxo(0, 136, false);
+        let large = confirmed_utxo(1, 50_000, false);
+        let locked = confirmed_utxo(2, 20_000, true);
+        let unconfirmed = unconfirmed_utxo(3, 30_000);
+        let rate = FeeRate::from_sat_per_kwu(500);
+        let snapshot = NodeSnapshot {
+            channels: vec![usable_channel()],
+            unspent: vec![small, large.clone(), locked, unconfirmed],
+            funding_fee_rate: rate,
+        };
+        let seen_pre_record = Arc::new(std::sync::Mutex::new(None));
+        let seen_call = RefCell::new(None);
+
+        block_on(async {
+            let event = drive_with(
+                &kv,
+                config(),
+                snapshot,
+                || Ok(id),
+                |target, call_rate, outpoints, expected, call_id| {
+                    let kv = kv.clone();
+                    let seen_pre_record = Arc::clone(&seen_pre_record);
+                    *seen_call.borrow_mut() =
+                        Some((target, call_rate, outpoints, expected, call_id));
+                    async move {
+                        let pre = kv.read_splice_in(call_id).await.unwrap();
+                        *seen_pre_record.lock().unwrap() = pre;
+                        Ok(Ok(SpliceContribution {
+                            parameters: SpliceParameters::In {
+                                amount_sats: 49_566,
+                            },
+                            estimated_fee_sats: 434,
+                            feerate_sat_per_kwu: 500,
+                            user_splice_id: Some(call_id),
+                        }))
+                    }
+                },
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(event, None);
+            assert_eq!(
+                *seen_pre_record.lock().unwrap(),
+                Some(SpliceInRecord {
+                    user_splice_id: id,
+                    rate,
+                    contribution: None,
+                    state: SpliceInRecordState::Negotiating,
+                })
+            );
+            assert_eq!(
+                *seen_call.borrow(),
+                Some((
+                    ChannelTarget {
+                        user_channel_id: UserChannelId(42),
+                        counterparty_node_id: lsp(),
+                    },
+                    rate,
+                    vec![large.outpoint],
+                    ExpectedSpliceInContribution {
+                        total_input_sats: 50_000,
+                        max_fee_sats: 435,
+                    },
+                    id,
+                ))
+            );
+            assert_eq!(
+                kv.read_splice_in(id).await.unwrap(),
+                Some(SpliceInRecord {
+                    user_splice_id: id,
+                    rate,
+                    contribution: Some(RecordedContribution {
+                        added: Sat(49_566),
+                        fee: Sat(434),
+                    }),
+                    state: SpliceInRecordState::Negotiating,
+                })
+            );
+        });
+    }
+
+    #[test]
+    fn driver_refuses_contribution_mismatch_removes_record_and_emits_failed_without_stopping_loop()
+    {
+        let kv = KvStore::in_memory();
+        let rate = FeeRate::from_sat_per_kwu(500);
+        let id = UserSpliceId(79);
+        let snapshot = NodeSnapshot {
+            channels: vec![usable_channel()],
+            unspent: vec![confirmed_utxo(1, 50_000, false)],
+            funding_fee_rate: rate,
+        };
+        let calls = RefCell::new(0_usize);
+        let seen_expected = RefCell::new(None);
+
+        block_on(async {
+            let event = drive_with(
+                &kv,
+                config(),
+                snapshot,
+                || Ok(id),
+                |_, _, _, expected, _| {
+                    *calls.borrow_mut() += 1;
+                    *seen_expected.borrow_mut() = Some(expected);
+                    async { Ok(Err(NodeError::SpliceContributionMismatch)) }
+                },
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(*calls.borrow(), 1);
+            assert_eq!(
+                *seen_expected.borrow(),
+                Some(ExpectedSpliceInContribution {
+                    total_input_sats: 50_000,
+                    max_fee_sats: 435,
+                })
+            );
+            assert_eq!(
+                event,
+                Some(SpliceInEvent::Failed {
+                    reason: SpliceInFailure::ContributionMismatch,
+                })
+            );
+            assert_eq!(kv.read_splice_in(id).await.unwrap(), None);
+        });
+    }
+
+    #[test]
+    fn driver_refuses_duplicate_user_splice_id_without_overwriting_existing_record() {
+        let kv = KvStore::in_memory();
+        let existing_id = UserSpliceId(81);
+        let existing = SpliceInRecord {
+            user_splice_id: existing_id,
+            rate: FeeRate::from_sat_per_kwu(253),
+            contribution: Some(RecordedContribution {
+                added: Sat(9_779),
+                fee: Sat(221),
+            }),
+            state: SpliceInRecordState::Signed {
+                txid: Txid::from_byte_array([0x11; 32]),
+            },
+        };
+        let snapshot = NodeSnapshot {
+            channels: vec![usable_channel()],
+            unspent: vec![confirmed_utxo(1, 50_000, false)],
+            funding_fee_rate: FeeRate::from_sat_per_kwu(500),
+        };
+
+        block_on(async {
+            kv.write_splice_in(&existing).await.unwrap();
+            let err = drive_with(
+                &kv,
+                config(),
+                snapshot,
+                || Ok(existing_id),
+                |_, _, _, _, _| async { panic!("duplicate id must not call LDK") },
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(
+                err,
+                SpliceInError::DuplicateSpliceId { user_splice_id } if user_splice_id == existing_id
+            ));
+            assert_eq!(
+                kv.read_splice_in(existing_id).await.unwrap(),
+                Some(existing)
+            );
+        });
+    }
+
+    #[test]
+    fn driver_removes_pre_ldk_record_when_splice_in_with_inputs_fails() {
+        let kv = KvStore::in_memory();
+        let id = UserSpliceId(88);
+        let snapshot = NodeSnapshot {
+            channels: vec![usable_channel()],
+            unspent: vec![confirmed_utxo(0, 50_000, false)],
+            funding_fee_rate: FeeRate::from_sat_per_kwu(500),
+        };
+
+        block_on(async {
+            let event = drive_with(
+                &kv,
+                config(),
+                snapshot,
+                || Ok(id),
+                |_, _, _, _, _| async { Ok(Err(NodeError::ChannelSplicingFailed)) },
+            )
+            .await
+            .unwrap();
+            assert_eq!(event, None);
+            assert_eq!(kv.read_splice_in(id).await.unwrap(), None);
+        });
+    }
+
+    #[test]
+    fn startup_repair_fails_orphaned_negotiating_record_and_unblocks_later_splice_ins() {
+        let kv = KvStore::in_memory();
+        let orphan_id = UserSpliceId(201);
+        let live_id = UserSpliceId(202);
+        let signed_id = UserSpliceId(203);
+        let rate = FeeRate::from_sat_per_kwu(500);
+        let orphan = SpliceInRecord {
+            user_splice_id: orphan_id,
+            rate,
+            contribution: None,
+            state: SpliceInRecordState::Negotiating,
+        };
+        let live = SpliceInRecord {
+            user_splice_id: live_id,
+            rate,
+            contribution: None,
+            state: SpliceInRecordState::Negotiating,
+        };
+        let signed = SpliceInRecord {
+            user_splice_id: signed_id,
+            rate,
+            contribution: Some(RecordedContribution {
+                added: Sat(49_565),
+                fee: Sat(435),
+            }),
+            state: SpliceInRecordState::Signed {
+                txid: Txid::from_byte_array([0xab; 32]),
+            },
+        };
+        let channel_with_live = ChannelDetails {
+            splice_details: Some(SpliceDetails {
+                candidates: vec![SpliceCandidate {
+                    contribution: Some(SpliceContribution {
+                        parameters: SpliceParameters::In {
+                            amount_sats: 10_000,
+                        },
+                        estimated_fee_sats: 435,
+                        feerate_sat_per_kwu: 500,
+                        user_splice_id: Some(live_id),
+                    }),
+                    status: SpliceCandidateStatus::WaitingOnQuiescence,
+                }],
+                confirmed_candidate: None,
+                received_splice_locked_txid: None,
+            }),
+            ..usable_channel()
+        };
+
+        block_on(async {
+            kv.write_splice_in(&orphan).await.unwrap();
+            let before = kv.list_splice_ins().await.unwrap();
+            assert_eq!(
+                channel_state(lsp(), &[usable_channel()], &before),
+                (CoreChannel::Busy, None)
+            );
+
+            kv.write_splice_in(&live).await.unwrap();
+            kv.write_splice_in(&signed).await.unwrap();
+            let events =
+                reconcile_orphaned_negotiating_with(&kv, &[channel_with_live], |_, _, _| false)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                events,
+                vec![SpliceInEvent::Failed {
+                    reason: SpliceInFailure::Interrupted,
+                }]
+            );
+            assert_eq!(kv.read_splice_in(orphan_id).await.unwrap(), None);
+            assert_eq!(kv.read_splice_in(live_id).await.unwrap(), Some(live));
+            assert_eq!(kv.read_splice_in(signed_id).await.unwrap(), Some(signed));
+
+            kv.remove_splice_in(live_id).await.unwrap();
+            let after = kv.list_splice_ins().await.unwrap();
+            assert!(matches!(
+                channel_state(lsp(), &[usable_channel()], &after),
+                (CoreChannel::Ready, Some(_))
+            ));
+        });
+    }
+
+    #[test]
+    fn startup_repair_keeps_negotiating_record_when_ldk_reports_splice_request_pending() {
+        let kv = KvStore::in_memory();
+        let locked_before_crash_id = UserSpliceId(210);
+        let orphan_id = UserSpliceId(211);
+        let rate = FeeRate::from_sat_per_kwu(500);
+        let locked_before_crash = SpliceInRecord {
+            user_splice_id: locked_before_crash_id,
+            rate,
+            contribution: None,
+            state: SpliceInRecordState::Negotiating,
+        };
+        let orphan = SpliceInRecord {
+            user_splice_id: orphan_id,
+            rate,
+            contribution: None,
+            state: SpliceInRecordState::Negotiating,
+        };
+        let channel = usable_channel();
+        let expected_channel_id = channel.channel_id;
+        let expected_peer = channel.counterparty.node_id;
+
+        block_on(async {
+            kv.write_splice_in(&locked_before_crash).await.unwrap();
+            kv.write_splice_in(&orphan).await.unwrap();
+
+            let events = reconcile_orphaned_negotiating_with(
+                &kv,
+                std::slice::from_ref(&channel),
+                |channel_id, peer, id| {
+                    assert_eq!(channel_id, expected_channel_id);
+                    assert_eq!(peer, expected_peer);
+                    id == locked_before_crash_id
+                },
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(
+                events,
+                vec![SpliceInEvent::Failed {
+                    reason: SpliceInFailure::Interrupted,
+                }]
+            );
+            assert_eq!(
+                kv.read_splice_in(locked_before_crash_id).await.unwrap(),
+                Some(locked_before_crash)
+            );
+            assert_eq!(kv.read_splice_in(orphan_id).await.unwrap(), None);
+        });
+    }
+
+    #[test]
+    fn lsp_only_splice_does_not_mark_channel_busy_while_wallet_splice_does() {
+        let lsp_only = ChannelDetails {
+            splice_details: Some(SpliceDetails {
+                candidates: vec![SpliceCandidate {
+                    contribution: None,
+                    status: SpliceCandidateStatus::WaitingOnQuiescence,
+                }],
+                confirmed_candidate: None,
+                received_splice_locked_txid: None,
+            }),
+            ..usable_channel()
+        };
+        assert!(matches!(
+            channel_state(lsp(), &[lsp_only], &[]),
+            (CoreChannel::Ready, Some(_))
+        ));
+
+        let wallet_splice = ChannelDetails {
+            splice_details: Some(SpliceDetails {
+                candidates: vec![SpliceCandidate {
+                    contribution: Some(SpliceContribution {
+                        parameters: SpliceParameters::In {
+                            amount_sats: 10_000,
+                        },
+                        estimated_fee_sats: 435,
+                        feerate_sat_per_kwu: 500,
+                        user_splice_id: Some(UserSpliceId(1)),
+                    }),
+                    status: SpliceCandidateStatus::WaitingOnQuiescence,
+                }],
+                confirmed_candidate: None,
+                received_splice_locked_txid: None,
+            }),
+            ..usable_channel()
+        };
+        assert_eq!(
+            channel_state(lsp(), &[wallet_splice], &[]),
+            (CoreChannel::Busy, None)
+        );
+    }
+
+    #[test]
+    fn splice_negotiated_records_txid_and_channel_ready_removes_record_and_confirms() {
+        let kv = KvStore::in_memory();
+        let id = UserSpliceId(11);
+        let txid = Txid::from_byte_array([0xcd; 32]);
+        let initial = SpliceInRecord {
+            user_splice_id: id,
+            rate: FeeRate::from_sat_per_kwu(500),
+            contribution: None,
+            state: SpliceInRecordState::Negotiating,
+        };
+        let backfilled = RecordedContribution {
+            added: Sat(49_565),
+            fee: Sat(435),
+        };
+
+        block_on(async {
+            kv.write_splice_in(&initial).await.unwrap();
+            let started = on_splice_negotiated_with(&kv, Some(id), txid, |_| Some(backfilled))
+                .await
+                .unwrap();
+            assert_eq!(started, Some(SpliceInEvent::Started { txid }));
+            assert_eq!(
+                kv.read_splice_in(id).await.unwrap(),
+                Some(SpliceInRecord {
+                    contribution: Some(backfilled),
+                    state: SpliceInRecordState::Signed { txid },
+                    ..initial
+                })
+            );
+
+            let confirmed = on_channel_ready_with(&kv, Some(txid)).await.unwrap();
+            assert_eq!(confirmed, vec![SpliceInEvent::Confirmed { txid }]);
+            assert_eq!(kv.read_splice_in(id).await.unwrap(), None);
+        });
+    }
+
+    #[test]
+    fn splice_negotiation_failed_removes_our_record_and_always_re_drives() {
+        let kv = KvStore::in_memory();
+        let ours = UserSpliceId(12);
+        let other = UserSpliceId(13);
+        let record = SpliceInRecord {
+            user_splice_id: ours,
+            rate: FeeRate::from_sat_per_kwu(500),
+            contribution: None,
+            state: SpliceInRecordState::Negotiating,
+        };
+
+        block_on(async {
+            kv.write_splice_in(&record).await.unwrap();
+            let mut drove_for_other = false;
+            let other_events = handle_splice_negotiation_failed_with(
+                &kv,
+                Some(other),
+                Some(&SpliceFailureReason::PeerDisconnected),
+                || {
+                    drove_for_other = true;
+                    async { Ok(None) }
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(other_events, Vec::new());
+            assert!(drove_for_other);
+            assert_eq!(kv.read_splice_in(ours).await.unwrap(), Some(record));
+
+            let mut drove_for_ours = false;
+            let our_events = handle_splice_negotiation_failed_with(
+                &kv,
+                Some(ours),
+                Some(&SpliceFailureReason::CounterpartyAborted {
+                    msg: UntrustedString("busy".to_string()),
+                }),
+                || {
+                    drove_for_ours = true;
+                    async {
+                        Ok(Some(SpliceInEvent::Failed {
+                            reason: SpliceInFailure::ContributionMismatch,
+                        }))
+                    }
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                our_events,
+                vec![
+                    SpliceInEvent::Failed {
+                        reason: SpliceInFailure::CounterpartyAborted,
+                    },
+                    SpliceInEvent::Failed {
+                        reason: SpliceInFailure::ContributionMismatch,
+                    },
+                ]
+            );
+            assert!(drove_for_ours);
+            assert_eq!(kv.read_splice_in(ours).await.unwrap(), None);
+        });
+    }
+
+    #[test]
+    fn splice_discarded_removes_record_and_emits_failure_for_every_reason() {
+        let kv = KvStore::in_memory();
+        let rate = FeeRate::from_sat_per_kwu(500);
+        let cases = [
+            (
+                UserSpliceId(301),
+                Txid::from_byte_array([0x31; 32]),
+                SpliceDiscardReason::Abandoned,
+                SpliceInFailure::Abandoned,
+            ),
+            (
+                UserSpliceId(302),
+                Txid::from_byte_array([0x32; 32]),
+                SpliceDiscardReason::ChannelClosed,
+                SpliceInFailure::Conflicted,
+            ),
+            (
+                UserSpliceId(303),
+                Txid::from_byte_array([0x33; 32]),
+                SpliceDiscardReason::Conflicted,
+                SpliceInFailure::Conflicted,
+            ),
+            (
+                UserSpliceId(304),
+                Txid::from_byte_array([0x34; 32]),
+                SpliceDiscardReason::Superseded,
+                SpliceInFailure::Superseded,
+            ),
+        ];
+
+        block_on(async {
+            for (id, txid, reason, expected_failure) in cases {
+                kv.write_splice_in(&SpliceInRecord {
+                    user_splice_id: id,
+                    rate,
+                    contribution: None,
+                    state: SpliceInRecordState::Signed { txid },
+                })
+                .await
+                .unwrap();
+                let events = on_splice_discarded_with(&kv, Some(id), Some(txid), reason)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    events,
+                    vec![SpliceInEvent::Failed {
+                        reason: expected_failure,
+                    }]
+                );
+                assert_eq!(kv.read_splice_in(id).await.unwrap(), None);
+            }
+
+            let legacy_id = UserSpliceId(305);
+            let legacy_txid = Txid::from_byte_array([0x35; 32]);
+            kv.write_splice_in(&SpliceInRecord {
+                user_splice_id: legacy_id,
+                rate,
+                contribution: None,
+                state: SpliceInRecordState::Signed { txid: legacy_txid },
+            })
+            .await
+            .unwrap();
+            let events = on_splice_discarded_with(
+                &kv,
+                None,
+                Some(legacy_txid),
+                SpliceDiscardReason::ChannelClosed,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                events,
+                vec![SpliceInEvent::Failed {
+                    reason: SpliceInFailure::Conflicted,
+                }]
+            );
+            assert_eq!(kv.read_splice_in(legacy_id).await.unwrap(), None);
+
+            let unknown = on_splice_discarded_with(
+                &kv,
+                Some(UserSpliceId(999)),
+                None,
+                SpliceDiscardReason::Abandoned,
+            )
+            .await
+            .unwrap();
+            assert_eq!(unknown, Vec::new());
+        });
+    }
+
+    #[test]
+    fn conflicted_signed_splice_in_removes_record_and_reports_conflicted() {
+        let kv = KvStore::in_memory();
+        let id = UserSpliceId(14);
+        let txid = Txid::from_byte_array([0xef; 32]);
+        let record = SpliceInRecord {
+            user_splice_id: id,
+            rate: FeeRate::from_sat_per_kwu(500),
+            contribution: Some(RecordedContribution {
+                added: Sat(49_565),
+                fee: Sat(435),
+            }),
+            state: SpliceInRecordState::Signed { txid },
+        };
+
+        block_on(async {
+            kv.write_splice_in(&record).await.unwrap();
+            let records = kv.list_splice_ins().await.unwrap();
+            let events = reconcile_signed_records(&kv, &records, |seen| {
+                assert_eq!(seen, txid);
+                SignedOutcome::Conflicted
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                events,
+                vec![SpliceInEvent::Failed {
+                    reason: SpliceInFailure::Conflicted,
+                }]
+            );
+            assert_eq!(kv.read_splice_in(id).await.unwrap(), None);
+        });
+    }
+
+    #[test]
+    fn undecodable_splice_in_record_is_passed_over_by_events_and_driver() {
+        let kv = KvStore::in_memory();
+        let corrupt_id = UserSpliceId(99);
+        let key = kv::user_splice_id_key(corrupt_id);
+        let txid = Txid::from_byte_array([0x44; 32]);
+        let snapshot = NodeSnapshot {
+            channels: vec![usable_channel()],
+            unspent: Vec::new(),
+            funding_fee_rate: FeeRate::from(SatPerVb::new(2).unwrap()),
+        };
+
+        block_on(async {
+            kv.write(kv::PRIMARY, kv::SPLICE_INS_SECONDARY, &key, vec![0])
+                .await
+                .unwrap();
+
+            assert_eq!(
+                on_splice_negotiated_with(&kv, Some(corrupt_id), txid, |_| None)
+                    .await
+                    .unwrap(),
+                None
+            );
+            assert_eq!(
+                on_splice_negotiation_failed_with(
+                    &kv,
+                    Some(corrupt_id),
+                    Some(&SpliceFailureReason::LocallyCanceled),
+                )
+                .await
+                .unwrap(),
+                None
+            );
+            assert_eq!(
+                on_splice_discarded_with(
+                    &kv,
+                    Some(corrupt_id),
+                    Some(txid),
+                    SpliceDiscardReason::Abandoned,
+                )
+                .await
+                .unwrap(),
+                Vec::new()
+            );
+            drive_with(
+                &kv,
+                config(),
+                snapshot,
+                || Ok(UserSpliceId(100)),
+                |_, _, _, _, _| async { panic!("empty coins must not call splice_in_with_inputs") },
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(
+                kv.read_optional(kv::PRIMARY, kv::SPLICE_INS_SECONDARY, &key)
+                    .await
+                    .unwrap(),
+                Some(vec![0])
+            );
+        });
+    }
+
+    #[test]
+    fn replay_event_backfills_contribution_and_removes_discarded_splice_ins() {
+        let kv = KvStore::in_memory();
+        let id = UserSpliceId(105);
+        let discarded_id = UserSpliceId(106);
+        let txid = Txid::from_byte_array([0x55; 32]);
+        let discarded_txid = Txid::from_byte_array([0x66; 32]);
+        let rate = FeeRate::from_sat_per_kwu(500);
+        let channel = ChannelDetails {
+            splice_details: Some(SpliceDetails {
+                candidates: vec![SpliceCandidate {
+                    contribution: Some(SpliceContribution {
+                        parameters: SpliceParameters::In {
+                            amount_sats: 49_565,
+                        },
+                        estimated_fee_sats: 435,
+                        feerate_sat_per_kwu: 500,
+                        user_splice_id: Some(id),
+                    }),
+                    status: SpliceCandidateStatus::WaitingOnQuiescence,
+                }],
+                confirmed_candidate: None,
+                received_splice_locked_txid: None,
+            }),
+            ..usable_channel()
+        };
+        let negotiated = Event::SpliceNegotiated {
+            channel_id: channel.channel_id,
+            user_channel_id: channel.user_channel_id,
+            counterparty_node_id: lsp(),
+            new_funding_txo: OutPoint::new(txid, 0),
+            user_splice_id: Some(id),
+        };
+        let discarded = Event::SpliceDiscarded {
+            channel_id: channel.channel_id,
+            txid: Some(discarded_txid),
+            reason: SpliceDiscardReason::Abandoned,
+            user_splice_id: Some(discarded_id),
+        };
+
+        block_on(async {
+            kv.write_splice_in(&SpliceInRecord {
+                user_splice_id: id,
+                rate,
+                contribution: None,
+                state: SpliceInRecordState::Negotiating,
+            })
+            .await
+            .unwrap();
+            kv.write_splice_in(&SpliceInRecord {
+                user_splice_id: discarded_id,
+                rate,
+                contribution: None,
+                state: SpliceInRecordState::Signed {
+                    txid: discarded_txid,
+                },
+            })
+            .await
+            .unwrap();
+
+            replay_event(&kv, std::slice::from_ref(&channel), &negotiated)
+                .await
+                .unwrap();
+            replay_event(&kv, std::slice::from_ref(&channel), &discarded)
+                .await
+                .unwrap();
+
+            assert_eq!(
+                kv.read_splice_in(id).await.unwrap(),
+                Some(SpliceInRecord {
+                    user_splice_id: id,
+                    rate,
+                    contribution: Some(RecordedContribution {
+                        added: Sat(49_565),
+                        fee: Sat(435),
+                    }),
+                    state: SpliceInRecordState::Signed { txid },
+                })
+            );
+            assert_eq!(kv.read_splice_in(discarded_id).await.unwrap(), None);
+        });
+    }
+}

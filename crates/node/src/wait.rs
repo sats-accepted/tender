@@ -10,7 +10,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, SystemTimeError, UNIX_EPOCH};
 
 use ldk_node::lightning_types::payment::PaymentHash;
-use ldk_node::{Event, Node, NodeError, PaymentReceiveFailureReason};
+use ldk_node::{ChannelDetails, Event, Node, NodeError, PaymentReceiveFailureReason};
 use tender_core::amount::{Msat, NotMsat};
 use tender_core::error::ErrorKind;
 use tender_core::invoice::Deadlines;
@@ -25,6 +25,7 @@ use crate::invoices::{
 };
 use crate::kv::{self, KvError, KvStore};
 use crate::pay::Reason;
+use crate::splice_in::{self, SpliceInConfig, SpliceInError, SpliceInEvent};
 
 /// How many events a subscriber may fall behind before it is told it has.
 const BACKLOG: usize = 256;
@@ -255,6 +256,8 @@ pub enum Unhandled {
         #[source]
         source: RecordError,
     },
+    #[error("driving automatic splice-ins")]
+    SpliceIn(#[source] SpliceInError),
 }
 
 /// Something that changed in the wallet; what it now is, its reads say.
@@ -372,12 +375,19 @@ pub(crate) struct Events {
     template: broadcast::Receiver<WalletEvent>,
 }
 
+/// Startup repair outputs handed to the event loop when the node starts.
+pub(crate) struct StartupState {
+    pub(crate) deadlines: Vec<(PaymentHash, Duration)>,
+    pub(crate) splice_events: Vec<SpliceInEvent>,
+}
+
 impl Events {
     pub(crate) fn start(
         runtime: &Handle,
         node: Arc<Node>,
         kv: KvStore,
-        initial_deadlines: Vec<(PaymentHash, Duration)>,
+        startup: StartupState,
+        splice_in_config: SpliceInConfig,
     ) -> Self {
         let end = Arc::new(OnceLock::new());
         // The loop holds the only senders, so however it ends, every subscriber sees it.
@@ -389,7 +399,8 @@ impl Events {
             handle(
                 &node,
                 &kv,
-                initial_deadlines,
+                startup,
+                splice_in_config,
                 &handling,
                 &mut stopping,
                 &mut new_deadlines,
@@ -502,6 +513,7 @@ async fn record(kv: &KvStore, event: WalletEvent) -> Result<(), Unhandled> {
 
 fn replay_queued_events_with(
     kv: &KvStore,
+    channels: &[ChannelDetails],
     runtime: &Handle,
     mut next_event: impl FnMut() -> Option<Event>,
     mut event_handled: impl FnMut() -> Result<(), NodeError>,
@@ -512,6 +524,9 @@ fn replay_queued_events_with(
                 .block_on(apply_record(kv, wallet_event))
                 .map_err(RepairError::Kv)?;
         }
+        runtime
+            .block_on(splice_in::replay_event(kv, channels, &event))
+            .map_err(RepairError::Kv)?;
         event_handled().map_err(RepairError::EventHandled)?;
     }
     Ok(())
@@ -523,7 +538,14 @@ pub(crate) fn replay_queued_events(
     kv: &KvStore,
     runtime: &Handle,
 ) -> Result<(), RepairError> {
-    replay_queued_events_with(kv, runtime, || node.next_event(), || node.event_handled())
+    let channels = node.list_channels();
+    replay_queued_events_with(
+        kv,
+        &channels,
+        runtime,
+        || node.next_event(),
+        || node.event_handled(),
+    )
 }
 
 /// The time now, since the Unix epoch.
@@ -607,15 +629,20 @@ async fn expire(
 async fn handle(
     node: &Arc<Node>,
     kv: &KvStore,
-    initial_deadlines: Vec<(PaymentHash, Duration)>,
+    startup: StartupState,
+    splice_in_config: SpliceInConfig,
     sender: &broadcast::Sender<WalletEvent>,
     stop: &mut watch::Receiver<bool>,
     new_deadlines: &mut mpsc::Receiver<(PaymentHash, Duration)>,
 ) -> Result<(), Unhandled> {
     let mut deadlines = Deadlines::default();
-    for (payment_hash, deadline) in initial_deadlines {
+    for (payment_hash, deadline) in startup.deadlines {
         deadlines.add(payment_hash, deadline);
     }
+    drop(startup.splice_events);
+    let _event = splice_in::drive(node, kv, splice_in_config)
+        .await
+        .map_err(Unhandled::SpliceIn)?;
     loop {
         // First on every pass, so a run of ready events cannot hold an expiry back.
         expire(node, kv, &mut deadlines, sender).await?;
@@ -640,6 +667,9 @@ async fn handle(
             // None subscribed is no failure: what changed is in the store.
             let _ = sender.send(event);
         }
+        let _events = splice_in::handle_event(node, kv, splice_in_config, &event)
+            .await
+            .map_err(Unhandled::SpliceIn)?;
         // An event not yet marked handled replays on the next start, which subscribers
         // reading the store take in their stride.
         node.event_handled().map_err(Unhandled::EventHandled)?;
@@ -1148,6 +1178,7 @@ mod tests {
         let mut acks = 0usize;
         replay_queued_events_with(
             &kv,
+            &[],
             handle,
             || queued.borrow().front().cloned(),
             || {
@@ -1214,6 +1245,7 @@ mod tests {
         let mut acks = 0usize;
         replay_queued_events_with(
             &kv,
+            &[],
             handle,
             || queued.borrow().front().cloned(),
             || {
@@ -1303,6 +1335,7 @@ mod tests {
         let mut acked = false;
         let err = replay_queued_events_with(
             &kv,
+            &[],
             handle,
             || failing_kv.borrow().front().cloned(),
             || {
@@ -1322,6 +1355,7 @@ mod tests {
         }]);
         let err = replay_queued_events_with(
             &kv,
+            &[],
             handle,
             || failing_ack.front().cloned(),
             || Err(NodeError::PersistenceFailed),
@@ -1331,5 +1365,138 @@ mod tests {
             err,
             RepairError::EventHandled(NodeError::PersistenceFailed)
         ));
+    }
+
+    fn replay_queue(
+        kv: &KvStore,
+        channels: &[ChannelDetails],
+        handle: &Handle,
+        events: Vec<Event>,
+    ) -> usize {
+        use std::cell::RefCell;
+        use std::collections::VecDeque;
+
+        let queued = RefCell::new(VecDeque::from(events));
+        let mut acks = 0usize;
+        replay_queued_events_with(
+            kv,
+            channels,
+            handle,
+            || queued.borrow().front().cloned(),
+            || {
+                acks += 1;
+                queued.borrow_mut().pop_front();
+                Ok(())
+            },
+        )
+        .unwrap();
+        acks
+    }
+
+    #[test]
+    fn startup_replay_updates_and_removes_splice_in_records_and_skips_corrupt() {
+        use ldk_node::bitcoin::hashes::Hash as _;
+        use ldk_node::bitcoin::{OutPoint, Txid};
+        use ldk_node::lightning::ln::types::ChannelId;
+        use ldk_node::{SpliceDiscardReason, SpliceFailureReason, UserChannelId, UserSpliceId};
+        use tender_core::fee_rate::FeeRate;
+
+        use crate::kv::{SpliceInRecord, SpliceInRecordState};
+
+        let kv = KvStore::in_memory();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let handle = runtime.handle();
+        let lsp: ldk_node::bitcoin::secp256k1::PublicKey =
+            "02eec7245d6b7d2ccb30380bfbe2a3648cd7a942653f5aa340edcea1f283686619"
+                .parse()
+                .unwrap();
+
+        let (signed_id, failed_id, locked_id, corrupt_id) = (
+            UserSpliceId(1),
+            UserSpliceId(2),
+            UserSpliceId(3),
+            UserSpliceId(4),
+        );
+        let (signed_txid, locked_txid) = (
+            Txid::from_byte_array([0x11; 32]),
+            Txid::from_byte_array([0x33; 32]),
+        );
+        let record = |id, state| SpliceInRecord {
+            user_splice_id: id,
+            rate: FeeRate::from_sat_per_kwu(2500),
+            contribution: None,
+            state,
+        };
+        handle.block_on(async {
+            for r in [
+                record(signed_id, SpliceInRecordState::Negotiating),
+                record(failed_id, SpliceInRecordState::Negotiating),
+                record(locked_id, SpliceInRecordState::Signed { txid: locked_txid }),
+            ] {
+                kv.write_splice_in(&r).await.unwrap();
+            }
+            kv.write(
+                kv::PRIMARY,
+                kv::SPLICE_INS_SECONDARY,
+                &kv::user_splice_id_key(corrupt_id),
+                vec![2, 0],
+            )
+            .await
+            .unwrap();
+        });
+
+        let (cid, ucid) = (ChannelId([1; 32]), UserChannelId(1));
+        let failed = |id, reason| Event::SpliceNegotiationFailed {
+            channel_id: cid,
+            user_channel_id: ucid,
+            counterparty_node_id: lsp,
+            reason: Some(reason),
+            parameters: None,
+            user_splice_id: Some(id),
+        };
+        let acks = replay_queue(
+            &kv,
+            &[],
+            handle,
+            vec![
+                Event::SpliceNegotiated {
+                    channel_id: cid,
+                    user_channel_id: ucid,
+                    counterparty_node_id: lsp,
+                    new_funding_txo: OutPoint::new(signed_txid, 0),
+                    user_splice_id: Some(signed_id),
+                },
+                failed(failed_id, SpliceFailureReason::PeerDisconnected),
+                Event::ChannelReady {
+                    channel_id: cid,
+                    user_channel_id: ucid,
+                    counterparty_node_id: Some(lsp),
+                    funding_txo: Some(OutPoint::new(locked_txid, 0)),
+                },
+                Event::SpliceDiscarded {
+                    channel_id: cid,
+                    txid: Some(signed_txid),
+                    reason: SpliceDiscardReason::ChannelClosed,
+                    user_splice_id: Some(signed_id),
+                },
+                failed(corrupt_id, SpliceFailureReason::Unknown),
+            ],
+        );
+        assert_eq!(acks, 5);
+        assert_eq!(handle.block_on(kv.read_splice_in(signed_id)).unwrap(), None);
+        assert_eq!(handle.block_on(kv.read_splice_in(failed_id)).unwrap(), None);
+        assert_eq!(handle.block_on(kv.read_splice_in(locked_id)).unwrap(), None);
+        assert_eq!(
+            handle
+                .block_on(kv.read_optional(
+                    kv::PRIMARY,
+                    kv::SPLICE_INS_SECONDARY,
+                    &kv::user_splice_id_key(corrupt_id),
+                ))
+                .unwrap(),
+            Some(vec![2, 0])
+        );
     }
 }

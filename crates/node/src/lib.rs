@@ -14,6 +14,7 @@ mod mnemonic;
 mod pay;
 mod receive;
 mod settings;
+mod splice_in;
 mod status;
 mod store_mode;
 #[cfg(test)]
@@ -58,6 +59,8 @@ pub use settings::{
     NetworkDir, NetworkGraphCapacity, OnchainSyncInterval, RgsTimeout, RgsUrl, Settings,
     SettingsError, TxPrevoutBudget,
 };
+use splice_in::{SpliceInConfig, SpliceInEvent};
+pub use splice_in::{SpliceInError, SpliceInFailure};
 pub use status::{GraphSize, StatusError, SyncTimes, WalletStatus};
 pub use store_mode::{StoreBackend, StoreModeError, StoreModeParseError, StoreModeState};
 pub use tender_core::amount::{Msat, NotMsat, Ppm};
@@ -72,7 +75,7 @@ pub use tender_core::splice_in::{FeeShareOutOfRange, MaxSpliceInFeeShare, NotFee
 pub use tender_core::to_self_delay::{ToSelfDelay, ToSelfDelayTooLow};
 use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::task::{JoinError, JoinHandle};
-use wait::Events;
+use wait::{Events, StartupState};
 pub use wait::{
     EventsEnded, FailedBack, Next, NotFailedBack, Refusal, Subscription, Unhandled, WalletEvent,
 };
@@ -459,6 +462,7 @@ struct Started {
     node: Node,
     kv: KvStore,
     initial_deadlines: Vec<(PaymentHash, Duration)>,
+    initial_splice_events: Vec<SpliceInEvent>,
 }
 
 /// Initializes `tender`, builds LDK Node, runs exclusive startup repair, and starts the node.
@@ -518,6 +522,12 @@ fn build_and_start<S: PaginatedKVStore + Send + Sync + 'static>(
         .map_err(refused)?;
     // Exclusive startup repair runs before Node::start and before Wallet is returned (spec 04).
     wait::replay_queued_events(&node, &kv, runtime).map_err(StartError::Repair)?;
+    let channels = node.list_channels();
+    let initial_splice_events = runtime
+        .block_on(splice_in::reconcile_orphaned_negotiating(
+            &kv, &node, &channels,
+        ))
+        .map_err(|source| StartError::Repair(RepairError::Kv(source)))?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|source| StartError::Repair(RepairError::Clock(source)))?;
@@ -532,6 +542,7 @@ fn build_and_start<S: PaginatedKVStore + Send + Sync + 'static>(
         node,
         kv,
         initial_deadlines,
+        initial_splice_events,
     })
 }
 
@@ -631,6 +642,7 @@ impl Wallet {
             node,
             kv,
             initial_deadlines,
+            initial_splice_events,
         } = {
             let settings = settings.clone();
             let handle = runtime.clone();
@@ -642,7 +654,21 @@ impl Wallet {
             source,
         })??;
         let node = Arc::new(node);
-        let events = Events::start(&runtime, Arc::clone(&node), kv.clone(), initial_deadlines);
+        let splice_in_config = SpliceInConfig {
+            lsp: settings.lsp.node_id,
+            max_onchain_fee_rate: settings.max_onchain_fee_rate,
+            max_splice_in_fee_share: settings.max_splice_in_fee_share,
+        };
+        let events = Events::start(
+            &runtime,
+            Arc::clone(&node),
+            kv.clone(),
+            StartupState {
+                deadlines: initial_deadlines,
+                splice_events: initial_splice_events,
+            },
+            splice_in_config,
+        );
         Ok(Self {
             network: settings.network,
             kv,

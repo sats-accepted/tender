@@ -483,13 +483,6 @@ impl KvStore {
     }
 
     /// Reads and decodes `tender / splice_ins / <user_splice_id_hex>`.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "called by the splice-in driver in the next commit"
-        )
-    )]
     pub(crate) async fn read_splice_in(
         &self,
         id: UserSpliceId,
@@ -521,13 +514,6 @@ impl KvStore {
 
     /// Writes `tender / splice_ins / <user_splice_id_hex>`; refuses to overwrite an undecodable
     /// record (spec 04).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "called by the splice-in driver in the next commit"
-        )
-    )]
     pub(crate) async fn write_splice_in(&self, record: &SpliceInRecord) -> Result<(), KvError> {
         let _ = self.read_splice_in(record.user_splice_id).await?;
         let key = user_splice_id_key(record.user_splice_id);
@@ -552,13 +538,6 @@ impl KvStore {
 
     /// Durably removes `tender / splice_ins / <user_splice_id_hex>`; refuses to delete an
     /// undecodable record (spec 04).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "called by the splice-in driver in the next commit"
-        )
-    )]
     pub(crate) async fn remove_splice_in(&self, id: UserSpliceId) -> Result<(), KvError> {
         if self.read_splice_in(id).await?.is_none() {
             return Ok(());
@@ -580,13 +559,6 @@ impl KvStore {
 
     /// Lists and decodes every `tender / splice_ins` entry, passing over undecodable records
     /// without overwriting or deleting them (spec 04).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "called by the splice-in driver in the next commit"
-        )
-    )]
     pub(crate) async fn list_splice_ins(&self) -> Result<Vec<SpliceInRecord>, KvError> {
         let keys = self
             .list(PRIMARY, SPLICE_INS_SECONDARY)
@@ -657,13 +629,6 @@ pub(crate) struct InvoiceRecord {
 
 /// Contribution figures returned by `Node::splice_in_with_inputs`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "called by the splice-in driver in the next commit"
-    )
-)]
 pub(crate) struct RecordedContribution {
     pub(crate) added: Sat,
     pub(crate) fee: Sat,
@@ -671,13 +636,6 @@ pub(crate) struct RecordedContribution {
 
 /// Lifecycle stage of an active `tender / splice_ins` record.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "called by the splice-in driver in the next commit"
-    )
-)]
 pub(crate) enum SpliceInRecordState {
     /// Written before `Node::splice_in_with_inputs`; no signed transaction yet.
     Negotiating,
@@ -687,13 +645,6 @@ pub(crate) enum SpliceInRecordState {
 
 /// Decoded `tender / splice_ins / <user_splice_id_hex>` record (spec 03, spec 04).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "called by the splice-in driver in the next commit"
-    )
-)]
 pub(crate) struct SpliceInRecord {
     pub(crate) user_splice_id: UserSpliceId,
     pub(crate) rate: FeeRate,
@@ -702,25 +653,11 @@ pub(crate) struct SpliceInRecord {
 }
 
 /// 32 lowercase hex characters for `id`, conforming to `KVSTORE_NAMESPACE_KEY_ALPHABET`.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "called by the splice-in driver in the next commit"
-    )
-)]
 pub(crate) fn user_splice_id_key(id: UserSpliceId) -> String {
     format!("{:032x}", id.0)
 }
 
 /// Parses 32 lowercase hex characters back into a [`UserSpliceId`].
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "called by the splice-in driver in the next commit"
-    )
-)]
 pub(crate) fn parse_user_splice_id_key(key: &str) -> Option<UserSpliceId> {
     if key.len() != 32
         || !key
@@ -732,13 +669,6 @@ pub(crate) fn parse_user_splice_id_key(key: &str) -> Option<UserSpliceId> {
     u128::from_str_radix(key, 16).ok().map(UserSpliceId)
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "called by the splice-in driver in the next commit"
-    )
-)]
 pub(crate) fn encode_splice_in_record(record: &SpliceInRecord) -> Vec<u8> {
     let mut out = Vec::with_capacity(59);
     out.push(RECORD_VERSION);
@@ -761,13 +691,6 @@ pub(crate) fn encode_splice_in_record(record: &SpliceInRecord) -> Vec<u8> {
     out
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "called by the splice-in driver in the next commit"
-    )
-)]
 pub(crate) fn decode_splice_in_record(
     user_splice_id: UserSpliceId,
     bytes: &[u8],

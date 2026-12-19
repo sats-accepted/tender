@@ -2136,6 +2136,7 @@ name = "tender-node"
 version = "0.0.1"
 dependencies = [
  "bip39",
+ "getrandom 0.3.4",
  "ldk-node",
  "log",
  "tender-core",
@@ -2162,6 +2163,7 @@ dependencies = [
  "bitcoin_hashes",
  "bitflags",
  "cc",
+ "getrandom 0.3.4",
  "hyper",
  "hyper-util",
  "ldk-node",

@@ -12,8 +12,8 @@ use tender_node::{
     NotNetwork, OnchainSyncInterval, Paid, ParseInvoiceError, ParseOrSemanticError, PayError,
     Payment, PaymentHash, PaymentSizes, Ppm, PublicKey, QuoteRefusal, ReceiveError,
     RecordDecodeError, Refusal, RgsTimeout, RgsUrl, SendEnd, SendState, Settings, SocketAddress,
-    SocketAddressParseError, StartError, ToSelfDelay, TxPrevoutBudget, Wallet, WalletEvent, bip39,
-    bitcoin, ldk_network,
+    SocketAddressParseError, SpliceInError, SpliceInFailure, StartError, ToSelfDelay,
+    TxPrevoutBudget, Wallet, WalletEvent, bip39, bitcoin, ldk_network,
 };
 
 fn match_public_errors(
@@ -82,7 +82,13 @@ const _: Option<
             FailedBack,
             Refusal,
         ),
-        (NodeError, NotFailedBack, NotMsat),
+        (
+            NodeError,
+            NotFailedBack,
+            NotMsat,
+            SpliceInError,
+            SpliceInFailure,
+        ),
     ),
 > = None;
 

@@ -92,8 +92,9 @@ crates.io, and the workspace's features stay out either way.
 Everything runs in the Nix dev shell (`nix develop`), through `just`:
 
 ```sh
-just check     # the full validation
-just e2e       # end-to-end scenarios, each on a regtest network in Docker
+just pre-commit # fast local commit gate (run by the pre-commit hook)
+just check      # full hermetic validation and merge gate
+just e2e        # end-to-end scenarios, each on a regtest network in Docker
 ```
 
 To drive a wallet by hand on a regtest network of its own:

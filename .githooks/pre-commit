@@ -1,4 +1,4 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-just check
+just pre-commit

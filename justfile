@@ -1,13 +1,36 @@
 default:
     @just --list
 
-# Run all checks: the commit gate, also run by the pre-commit hook
+# Run all checks: the full hermetic validation and merge gate
 check:
     @just check-headers
     @just check-hygiene
     nix flake check
     @just audit
     @just check-docs
+
+# Fast local commit gate, run by the pre-commit hook (saves `nix flake check` for `just check`)
+pre-commit:
+    @just check-headers
+    @just check-hygiene
+    @just rust-check
+    cargo clippy --locked -p tender-node --no-default-features --features storage-filesystem,storage-vss --lib -- --deny warnings
+    cargo hakari generate --diff
+    cargo hakari manage-deps --dry-run
+    cargo hakari verify
+    @just check-nix
+    cargo deny --offline check --hide-inclusion-graph bans licenses sources
+    @just check-docs
+
+# Check Nix formatting and lints, matching flake checks.nix
+check-nix:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mapfile -t files < <(just nix-files)
+    [ "${#files[@]}" -gt 0 ] || exit 0
+    nixfmt --check "${files[@]}"
+    for f in "${files[@]}"; do statix check "$f"; done
+    deadnix --fail "${files[@]}"
 
 # Fast inner loop on the working tree, untracked files included: rustfmt, clippy and the tests
 rust-check:

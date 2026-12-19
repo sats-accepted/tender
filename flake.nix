@@ -149,8 +149,10 @@
             cargo-deny
             # One feature set per dependency, whichever crates a build selects
             cargo-hakari
-            # Nix formatting; `nix flake check` lints too
+            # Nix formatting and lints
+            deadnix
             nixfmt
+            statix
           ]);
 
           shellHook = ''

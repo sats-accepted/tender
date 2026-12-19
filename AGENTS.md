@@ -62,8 +62,10 @@ needs one goes in the plan as a manual step for the maintainer, with the
 recipe to run and the output to expect.
 
 ## Commands
-`just` lists all recipes. `just check` is the full validation and the commit
-gate. Use `nix develop -c "command"` if not already in the dev shell.
+`just` lists all recipes. `just pre-commit` is the fast local commit gate run
+by `.githooks/pre-commit`; `just check` is the full hermetic validation and
+merge gate (including `nix flake check` and `just audit`). Use
+`nix develop -c "command"` if not already in the dev shell.
 DO NOT use `cargo` directly: the recipes are the single source of truth for
 features and flags, and remembered invocations go stale. If a common workflow
 has no recipe, add one.
@@ -84,8 +86,8 @@ checkout a network of its own to drive by hand with `just tender`, once
 - **A pushed fork branch is append-only.** A fix is a new commit and every
   push is a fast-forward, so each rev this repo's history pins still
   resolves. An upstream PR is squashed onto upstream on a branch of its own.
-- Push the fork commits before the commit here that pins them: `just check`
-  and `just e2e` fetch the forks from GitHub.
+- Push the fork commits before the commit here that pins them: `just pre-commit`,
+  `just check` and `just e2e` fetch the forks from GitHub.
 
 ## Guidelines
 - **No shortcuts.** Build the design that is right for the finished wallet,

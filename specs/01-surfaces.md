@@ -276,8 +276,7 @@ are in spec 06.
   in spec 04 (remote VSS leasing in spec 05, freshness in spec 06). The daemon
   offers SQLite (default) or VSS; an embedder passes an owned single-session
   `PaginatedKVStore` and an explicit `LogSink` through
-  `Wallet::start_with_store` (or uses `Wallet::start_with_fs_store` behind
-  `storage-filesystem`).
+  `Wallet::start_with_store`.
 - The library's `aws-lc-rs` feature, on by default, gives LDK Node its
   rustls provider. A host that turns it off installs a provider before
   the start, or LDK Node refuses the build (Evidence).

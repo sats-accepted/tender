@@ -16,10 +16,8 @@ workspace = true
 default = ["aws-lc-rs", "storage-sqlite"]
 # Spec 00, Evidence: rustls' provider; a host without it installs its own.
 aws-lc-rs = ["ldk-node/aws-lc-rs"]
-# Spec 01, Start: the stores LDK Node compiles. `Wallet::start` runs the SQLite one,
-# `Wallet::start_with_fs_store` runs the filesystem one, and a host builds VSS for
-# `Wallet::start_with_store`.
-storage-filesystem = ["ldk-node/storage-filesystem"]
+# Spec 04, Choosing a store: the stores LDK Node compiles. `Wallet::start` runs the SQLite one,
+# and a host builds VSS (or passes its own `PaginatedKVStore`) for `Wallet::start_with_store`.
 storage-sqlite = ["ldk-node/storage-sqlite"]
 storage-vss = ["ldk-node/storage-vss"]
 

@@ -344,10 +344,9 @@ which no code implements.</figcaption>
 </figure>
 <p><strong>The library.</strong> <code>Wallet::start</code> takes the settings, the mnemonic
 and the host's tokio runtime, which must be multi-threaded because LDK Node runs on it, and opens
-LDK Node's SQLite store in the network's directory (<code class="commit">292823c</code>);
-<code>Wallet::start_with_fs_store</code>, behind the <code>storage-filesystem</code> feature, opens
-its filesystem store there instead, and <code>Wallet::start_with_store</code> takes a store the
-host built. The settings also choose where LDK Node logs, a file or the <code>log</code> facade,
+LDK Node's SQLite store in the network's directory (<code class="commit">292823c</code>),
+and <code>Wallet::start_with_store</code> takes a <code>PaginatedKVStore</code> the
+host built (including a filesystem store if an embedder wants one). The settings also choose where LDK Node logs, a file or the <code>log</code> facade,
 and how much the Esplora sync may hold in memory (<code class="commit">189bde3</code>,
 <code class="commit">28da686</code>), and <code>Wallet::status</code> reports whether the node
 runs, whether the LSP is connected, the graph's size and the last syncs
@@ -1149,9 +1148,9 @@ single-session store handle and an explicit <code>LogSink</code>. In
 one backup boundary, one single-instance rule, no <code>rusqlite</code>), with a small
 <code>open_invoices</code> namespace to bound startup reads, a durable authoritative O(1)
 <code>inbound_payments_by_hash</code> index in LDK Node for invoice reads and expiry checks, and
-<code>PaginatedKVStore::list_paginated</code> for newest-first paging. Embedders wanting LDK Node's
-pure-Rust local filesystem store call <code>Wallet::start_with_fs_store</code> behind
-<code>storage-filesystem</code>. Single-instance protection is enforced by the
+<code>PaginatedKVStore::list_paginated</code> for newest-first paging. Embedders wanting a
+filesystem store pass their own <code>PaginatedKVStore</code> to
+<code>Wallet::start_with_store</code>. Single-instance protection is enforced by the
 store itself: an OS file lock locally (blocking a second process), and a
 server-side <code>lease_epoch</code> with per-key sequence fencing on VSS
 (enforcing at most one valid writer at the store) paired with client-side

@@ -75,9 +75,7 @@ pub enum StartError {
         #[source]
         source: BuildError,
     },
-    #[error(
-        "legacy filesystem store at {path} exists without {sqlite_path}; use start_with_fs_store or move {path} aside"
-    )]
+    #[error("legacy filesystem store at {path} exists without {sqlite_path}; move {path} aside")]
     LegacyStore { path: String, sqlite_path: String },
     #[error(transparent)]
     Lock(LockError),
@@ -358,32 +356,6 @@ impl Wallet {
             check_no_legacy_fs_store,
             restrict_node_sqlite,
             Builder::build,
-        )
-        .await
-    }
-
-    /// Builds the node from `settings` and `mnemonic`, with LDK Node's filesystem store in the
-    /// data dir, and starts it on `runtime`, which must be multi-threaded with its drivers
-    /// enabled. Use for an existing data dir holding `fs_store/` rather than
-    /// `ldk_node_data.sqlite`.
-    ///
-    /// # Errors
-    ///
-    /// The runtime is not multi-threaded or shuts down, the data dir cannot be created or
-    /// locked or another wallet holds it, or LDK Node fails to build or start.
-    #[cfg(feature = "storage-filesystem")]
-    pub async fn start_with_fs_store(
-        settings: &Settings,
-        mnemonic: Mnemonic,
-        runtime: Handle,
-    ) -> Result<Self, StartError> {
-        Self::launched(
-            settings,
-            mnemonic,
-            runtime,
-            |_| Ok(()),
-            |_| Ok(()),
-            Builder::build_with_fs_store,
         )
         .await
     }

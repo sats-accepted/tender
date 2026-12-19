@@ -14,7 +14,7 @@ pre-commit:
     @just check-headers
     @just check-hygiene
     @just rust-check
-    cargo clippy --locked -p tender-node --no-default-features --features storage-filesystem,storage-vss --lib -- --deny warnings
+    cargo clippy --locked -p tender-node --no-default-features --features storage-vss --lib -- --deny warnings
     cargo hakari generate --diff
     cargo hakari manage-deps --dry-run
     cargo hakari verify

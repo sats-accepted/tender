@@ -44,9 +44,9 @@ it with mainnet funds.
 An app depends on `tender-node` from git and picks LDK Node's stores
 ([spec 04](specs/04-store.md), [spec 05](specs/05-vss-lease.md),
 [spec 06](specs/06-freshness.md)) and TLS provider by its features:
-`storage-sqlite` and `aws-lc-rs` by default, `storage-filesystem` and
-`storage-vss` on request. Without `aws-lc-rs`, the app installs a rustls
-provider before the start ([spec 01, Start](specs/01-surfaces.md#start)).
+`storage-sqlite` and `aws-lc-rs` by default, `storage-vss` on request. Without
+`aws-lc-rs`, the app installs a rustls provider before the start
+([spec 01, Start](specs/01-surfaces.md#start)).
 
 An app with its own TLS provider that keeps LDK Node's state in VSS, and
 so starts with `Wallet::start_with_store`:
@@ -65,7 +65,7 @@ the app's root `Cargo.toml` needs patches of its own:
 - `tender-workspace-hack`, until its empty stub is on crates.io. Every
   other crate here requires it from crates.io, and this repository's root
   points that requirement at the crate that turns on the features the
-  whole workspace uses: all three stores, `aws-lc-rs`, and the binaries'
+  whole workspace uses: both stores, `aws-lc-rs`, and the binaries'
   tokio, rustix and hyper features. Outside this workspace Cargo looks
   for it on crates.io, so until the stub is published there the app
   supplies an empty crate of its own:

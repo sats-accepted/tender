@@ -336,7 +336,7 @@ in
             (root + "/crates/node/clippy.toml")
           ] (closure [ "crates/node" ]);
           doInstallCargoArtifacts = false;
-          cargoExtraArgs = "--locked -p tender-node --no-default-features --features storage-filesystem,storage-vss";
+          cargoExtraArgs = "--locked -p tender-node --no-default-features --features storage-vss";
           cargoClippyExtraArgs = "--lib -- --deny warnings";
         }
       );

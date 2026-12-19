@@ -42,7 +42,8 @@ in `tender-node`. This reverses two rejections from spec 01 (`7740303`):
   index in LDK Node, and `PaginatedKVStore::list_paginated` replace SQLite
   transactions and indexes.
 
-**Rejected: a local filesystem store (`FilesystemStoreV2`) in the daemon.**
+**Rejected: a local filesystem store (`FilesystemStoreV2`) in the daemon or
+library.**
 The daemon initially ran `FilesystemStoreV2` (`796c7dd`) only because LDK
 Node's SQLite store pinned `rusqlite <0.40` (under `RUSTSEC-2026-0459`, spec
 00, Evidence). LDK Node's move to `sqlite-thin` (`666399f`, Evidence) removed
@@ -50,10 +51,11 @@ that constraint. `SqliteStore` is LDK Node's default (`Builder::build`), is
 exported publicly in `ldk_node::io`, keeps one database instead of one file per
 key, and serves `list_paginated` from a composite index in O(log N + page size)
 where `FilesystemStoreV2` walks the directory, `stat()`s every file and sorts
-in RAM per page (Evidence). Embedders wanting LDK Node's pure-Rust local
-filesystem store call `Wallet::start_with_fs_store` behind `storage-filesystem`
-(LDK Node keeps `fs_store` `pub(crate)` and does not re-export
-`lightning_persister`, Evidence), or pass a custom `PaginatedKVStore` to
+in RAM per page (Evidence). LDK Node keeps `fs_store` `pub(crate)`, does not
+re-export `lightning_persister`, and exposes no `KVStore` handle from
+`Builder::build_with_fs_store` (Evidence), so `tender-node` carries no
+`storage-filesystem` feature or filesystem wrapper; an embedder wanting a
+filesystem store passes its own `PaginatedKVStore` to
 `Wallet::start_with_store`.
 
 **Rejected: `DELETE` + `FULL` (default) or `DELETE` + `EXTRA` for SQLite.**
@@ -118,7 +120,7 @@ existing state (which would trigger an LSP force-close, spec 02).
 
 - `tender-node` compiles no store unconditionally; Cargo features forward LDK
   Node's store features: `storage-sqlite` (default, bundled via
-  `storage-sqlite-bundled`), `storage-vss`, and `storage-filesystem`.
+  `storage-sqlite-bundled`) and `storage-vss`.
 - `Wallet::start_with_store` takes an owned, move-only `S: PaginatedKVStore +
   Send + Sync + 'static` (one exclusive session, never a cloned `Arc` shared
   across starts) and an explicit `LogSink` (`Facade`, `Custom(Arc<dyn
@@ -130,21 +132,15 @@ existing state (which would trigger an LSP force-close, spec 02).
   `<data_dir>/<network>/` (spec 01, The data dir):
   - enforces mode `0700` on `<data_dir>/<network>/`, acquires `wallet.lock`,
     and checks `store.mode` before opening any store file;
-  - refuses with `StartError::LegacyStore` (naming both paths) if `fs_store/`
-    exists without `ldk_node_data.sqlite`;
+  - refuses with `StartError::LegacyStore` (naming both paths and telling the
+    user to move `fs_store/` aside) if `fs_store/` exists without
+    `ldk_node_data.sqlite`;
   - writes `store.mode` (`sqlite`, `initializing`) when absent, tightens
     `ldk_node_data.sqlite` and any `-journal`, `-wal` or `-shm` sidecars to
     mode `0600` (`StartError::NodeStoreMode`), opens `SqliteStore`, checks or
     initializes `tender / "" / schema_version`, and promotes `store.mode` to
     `ready`;
   - defaults the log sink to `<data_dir>/<network>/ldk_node.log`.
-- `Wallet::start_with_fs_store` (behind `storage-filesystem`, for embedders)
-  opens `FilesystemStoreV2` in `<data_dir>/<network>/`, enforcing mode `0700`,
-  acquiring `wallet.lock`, participating in `store.mode` (`filesystem`,
-  `initializing` -> `ready`), refusing if `store.mode` is absent while
-  `ldk_node_data.sqlite` exists without `fs_store/` (naming
-  `ldk_node_data.sqlite`), and defaulting the log sink to
-  `<data_dir>/<network>/ldk_node.log`.
 - **SQLite durability pragmas**: `SqliteStore` (LDK Node fork) sets `PRAGMA
   journal_mode = WAL` and `PRAGMA synchronous = FULL` on open, reads back both
   effective pragmas, and refuses to open if effective `journal_mode` is not
@@ -153,19 +149,17 @@ existing state (which would trigger an LSP force-close, spec 02).
   environment variables (`--vss-url`, `--init-vss`, `--vss-lease-policy`,
   `--force-takeover <epoch>` in spec 05; `--reset-freshness-cell` in spec 06).
 - **Local store binding (`store.mode`) and cross-backend serialization**:
-  every data-dir start (`Wallet::start`, `Wallet::start_with_fs_store`, and
-  `tenderd` with VSS) acquires `<data_dir>/<network>/wallet.lock` first,
-  serializing SQLite, filesystem and VSS starts on that directory. Under that
-  lock, `store.mode` (mode `0600`, written atomically via temp file,
-  `sync_all`, rename and dir sync) holds state (`initializing` or `ready`) and
-  backend identity (`sqlite`, `filesystem`, or `vss` with canonical URL and
-  derived `store_id`):
+  every data-dir start (`Wallet::start` and `tenderd` with VSS) acquires
+  `<data_dir>/<network>/wallet.lock` first, serializing SQLite and VSS starts
+  on that directory. Under that lock, `store.mode` (mode `0600`, written
+  atomically via temp file, `sync_all`, rename and dir sync) holds state
+  (`initializing` or `ready`) and backend identity (`sqlite`, or `vss` with
+  canonical URL and derived `store_id`):
   - if `store.mode` disagrees with the configured backend, VSS URL or
     `store_id`, start is refused naming both;
-  - if `store.mode` is `ready` for `sqlite` (or `filesystem`) and
-    `ldk_node_data.sqlite` (or `fs_store/`) or its `tender / "" /
-    schema_version` is missing, start is refused without recreating an empty
-    store;
+  - if `store.mode` is `ready` for `sqlite` and `ldk_node_data.sqlite` or its
+    `tender / "" / schema_version` is missing, start is refused without
+    recreating an empty store;
   - if `store.mode` is `initializing` for the matching backend, startup resumes
     initialization and promotes `store.mode` to `ready` once
     `vss_schema_version` (on VSS) and `tender / "" / schema_version` are
@@ -280,12 +274,12 @@ existing state (which would trigger an LSP force-close, spec 02).
   (spec 01, Invoices and sends).
 - **Exclusive startup repair**: schema check/migration, replaying queued LDK
   events, `open_invoices` repair and deadline load, and
-  `splice_ins`/`onchain_payments` reconciliation complete before `Wallet::start`,
-  `Wallet::start_with_fs_store`, or `Wallet::start_with_store` returns a live
-  `Wallet`. On every startup, `open_invoices` repair lists only
-  `tender / open_invoices`, reads only the referenced `tender / invoices/<h>`
-  keys (never scanning all historical `invoices` or rebuilding a cache via
-  `list_payments`), and queries `Node::inbound_payment_by_hash`:
+  `splice_ins`/`onchain_payments` reconciliation complete before `Wallet::start`
+  or `Wallet::start_with_store` returns a live `Wallet`. On every startup,
+  `open_invoices` repair lists only `tender / open_invoices`, reads only the
+  referenced `tender / invoices/<h>` keys (never scanning all historical
+  `invoices` or rebuilding a cache via `list_payments`), and queries
+  `Node::inbound_payment_by_hash`:
   - remove `open_invoices/<h>` (with no event raised, spec 01) only on
     authoritative `ErrorKind::NotFound` from `invoices/<h>`, `Claimed`, or
     authoritative `None` with `now > deadline`;
@@ -454,8 +448,8 @@ LDK Node fork patches required by this spec (each offered upstream):
 
 | Failure | What the user sees | Who holds the funds |
 |---|---|---|
-| Local data dir holds `fs_store/` without `ldk_node_data.sqlite` on `Wallet::start` (or `ldk_node_data.sqlite` without `fs_store/` on `Wallet::start_with_fs_store`) | Start refused (`StartError::LegacyStore` naming both paths on `Wallet::start`, or naming `ldk_node_data.sqlite` on `Wallet::start_with_fs_store`) | Unaffected; nothing moved |
-| Configured backend or VSS endpoint disagrees with `store.mode`, `store.mode` is `ready` for SQLite/filesystem with store missing, or VSS starts on a dir holding local SQLite or `fs_store/` | Start refused naming mismatch or missing/existing store; nothing recreated or overwritten | Unaffected; nothing moved |
+| Local data dir holds `fs_store/` without `ldk_node_data.sqlite` on `Wallet::start` | Start refused (`StartError::LegacyStore` naming both paths and telling the user to move `fs_store/` aside) | Unaffected; nothing moved |
+| Configured backend or VSS endpoint disagrees with `store.mode`, `store.mode` is `ready` for SQLite with `ldk_node_data.sqlite` missing, or VSS starts on a dir holding local SQLite or `fs_store/` | Start refused naming mismatch or missing/existing store; nothing recreated or overwritten | Unaffected; nothing moved |
 | SQLite effective `journal_mode` is not `wal` or effective `synchronous` is below `FULL` | Start refused naming effective pragma values | Unaffected; nothing moved |
 | Local store cannot be opened, or wallet schema migration fails | Start refused naming store and cause; nothing recreated | Unaffected; nothing moved |
 | Store holds newer `schema_version`, `migration` with `to_version > KNOWN`, cross-network `schema_version`, or orphan `tender` keys with no `schema_version` | Start refused naming versions, network or marker | Unaffected; nothing moved |
@@ -553,7 +547,9 @@ Rust `std` from `rustc 1.99.1` (`58cf8f9c3`, 2026-10-13).
   lookup** (`cc477bc`):
   - Builders (`src/builder.rs`): `build` (`storage-sqlite`, `:774-790`),
     `build_with_postgres_store` (`storage-postgres`, `:825-848`),
-    `build_with_fs_store` (`storage-filesystem`, `:857-866`),
+    `build_with_fs_store` (`storage-filesystem`, `:857-866`; constructs
+    `FilesystemStoreV2` internally and returns `Result<Node, BuildError>` with
+    no `KVStore` handle),
     `build_with_vss_store*` (`storage-vss`, `:885-985`), and
     `build_with_store<S: PaginatedKVStore + Send + Sync + 'static>` (`:988-994`).
     Features (`Cargo.toml:50-53`): `storage-sqlite = ["dep:sqlite-thin"]`,

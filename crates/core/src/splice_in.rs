@@ -11,6 +11,8 @@ use crate::fee_rate::{Bid, FeeRate, MaxOnchainFeeRate};
 const BASE_WEIGHT_WU: u64 = 598;
 // rust-lightning 8653ce2e1: P2WPKH input weight, 160 base + 4 empty scriptSig + 108 witness (interactivetxs.rs:64-65).
 const INPUT_WEIGHT_WU: u64 = 272;
+// ldk-node a85058b: src/lib.rs:2298 refuses value_added < DUST_LIMIT_SATS (src/wallet/mod.rs:119).
+pub const DUST_LIMIT: Sat = Sat(546);
 
 /// State of the wallet's channel with the LSP, as a splice-in sees it.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -137,6 +139,8 @@ impl FromStr for MaxSpliceInFeeShare {
 /// Why confirmed coins are not spliced in now.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Hold {
+    /// What the splice-in would add after fees is below LDK Node's dust limit.
+    BelowDust { added: Sat, limit: Sat },
     /// Every confirmed coin is worth at most its own input fee at `rate`.
     BelowFee { rate: FeeRate },
     /// The fee-rate estimate is over the wallet's limit.
@@ -160,6 +164,12 @@ pub enum Hold {
 impl fmt::Display for Hold {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::BelowDust { added, limit } => {
+                write!(
+                    f,
+                    "splice-in would add {added}, below the {limit} dust limit"
+                )
+            }
             Self::BelowFee { rate } => {
                 write!(f, "every confirmed coin is at most its input fee at {rate}")
             }
@@ -246,6 +256,13 @@ pub fn decide<T>(
         return Decision::Hold(Hold::FeeOverShare {
             fee: Sat(u64::try_from(fee_sats).unwrap_or(u64::MAX)),
             share: max_share,
+        });
+    }
+    let added = total.saturating_sub(fee_sats);
+    if added < u128::from(DUST_LIMIT.0) {
+        return Decision::Hold(Hold::BelowDust {
+            added: Sat(u64::try_from(added).unwrap_or(u64::MAX)),
+            limit: DUST_LIMIT,
         });
     }
     Decision::Start {
@@ -467,6 +484,53 @@ mod tests {
     }
 
     #[test]
+    fn a_splice_adding_545_sat_holds_as_below_dust_and_546_sat_starts() {
+        let rate = FeeRate::from_sat_per_kwu(253);
+        let share = MaxSpliceInFeeShare::default();
+        assert_eq!(splice_fee_sats(1, rate), 221);
+        let held = Hold::BelowDust {
+            added: Sat(545),
+            limit: DUST_LIMIT,
+        };
+        assert_eq!(
+            decide(Channel::Ready, [coin(1, 766)], Bid::Estimate(rate), share),
+            Decision::Hold(held)
+        );
+        assert_eq!(
+            held.to_string(),
+            "splice-in would add 545 sat, below the 546 sat dust limit"
+        );
+        assert_eq!(
+            decide(Channel::Ready, [coin(1, 767)], Bid::Estimate(rate), share),
+            Decision::Start {
+                included: vec![coin(1, 767)],
+                max_fee: Sat(221),
+                rate,
+            }
+        );
+    }
+
+    #[test]
+    fn fee_over_share_takes_precedence_over_below_dust() {
+        let rate = FeeRate::from_sat_per_kwu(253);
+        let share = MaxSpliceInFeeShare::default();
+        assert_eq!(
+            decide(Channel::Ready, [coin(1, 736)], Bid::Estimate(rate), share),
+            Decision::Hold(Hold::FeeOverShare {
+                fee: Sat(221),
+                share,
+            })
+        );
+        assert_eq!(
+            decide(Channel::Ready, [coin(1, 737)], Bid::Estimate(rate), share),
+            Decision::Hold(Hold::BelowDust {
+                added: Sat(516),
+                limit: DUST_LIMIT,
+            })
+        );
+    }
+
+    #[test]
     fn a_splice_fee_past_a_u64_is_checked_without_truncating() {
         let rate = FeeRate::from_sat_per_kwu(u64::MAX);
         let share = MaxSpliceInFeeShare::new(55).unwrap();
@@ -615,6 +679,22 @@ mod tests {
         ) {
             let decision = decide(channel, coins.clone(), bid, share);
             match decision {
+                Decision::Hold(Hold::BelowDust { added, limit }) => {
+                    let rate = bid.rate().unwrap();
+                    let kept: Vec<_> = coins.iter().filter(|c| c.value > input_fee(rate)).collect();
+                    let total: u128 = kept.iter().map(|c| u128::from(c.value.0)).sum();
+                    let exact_fee = splice_fee_sats(kept.len(), rate);
+                    prop_assert_eq!(channel, Channel::Ready);
+                    prop_assert!(!kept.is_empty());
+                    prop_assert!(
+                        exact_fee
+                            .checked_mul(100)
+                            .is_some_and(|scaled| scaled <= total.saturating_mul(u128::from(share.percent())))
+                    );
+                    prop_assert_eq!(limit, DUST_LIMIT);
+                    prop_assert_eq!(u128::from(added.0), total - exact_fee);
+                    prop_assert!(added < DUST_LIMIT);
+                }
                 Decision::Hold(Hold::BelowFee { rate }) => {
                     prop_assert_eq!(channel, Channel::Ready);
                     prop_assert_eq!(bid.rate(), Some(rate));
@@ -674,6 +754,7 @@ mod tests {
                             .checked_mul(100)
                             .is_some_and(|scaled| scaled <= total.saturating_mul(u128::from(share.percent())))
                     );
+                    prop_assert!(total - exact_fee >= u128::from(DUST_LIMIT.0));
                 }
             }
         }

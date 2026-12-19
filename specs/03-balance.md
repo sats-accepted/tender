@@ -84,7 +84,9 @@ rust-lightning: a contribution goes only into a splice its owner initiates.
   - no splice the wallet contributes to is being negotiated or waiting to
     lock;
   - the fee rate resolved for it (Fee rate, below) is within the limit;
-  - the splice's fee is at most the splice-in fee share of the coins.
+  - the splice's fee is at most the splice-in fee share of the coins;
+  - what the splice adds to the channel is at least LDK Node's 546 sat dust
+    limit (Evidence).
 
   A coin worth at most its own input fee at that rate is left out, and
   decided on again as the rate changes. What the splice adds to the channel
@@ -265,19 +267,21 @@ rust-lightning: a contribution goes only into a splice its owner initiates.
     Evidence). A later attempt's failure carries LDK's reason only.
 - `pending_msat` is the sum of `pending`, a list of parts, each with
   `amount_msat` and a `reason`:
-  - `incoming_payment`: an HTLC to the wallet not yet claimed;
-  - `unconfirmed`: a deposit with no confirmation, with its `txid`;
-  - `no_channel`: confirmed coins waiting for a usable channel;
-  - `fee_over_share`: confirmed coins whose splice fee is over the
-    splice-in fee share, with the fee and the share;
+  - `below_dust`: confirmed coins whose splice-in would add less than LDK
+    Node's dust limit after fees, with what it would add and the limit;
   - `below_fee`: confirmed coins each worth at most its own input fee at
     the resolved rate, with the rate;
   - `fee_over_limit`: confirmed coins held because the estimate is over the
     limit, with both;
-  - `waiting`: confirmed coins waiting while another splice of the wallet's
-    is unlocked;
+  - `fee_over_share`: confirmed coins whose splice fee is over the
+    splice-in fee share, with the fee and the share;
+  - `incoming_payment`: an HTLC to the wallet not yet claimed;
+  - `no_channel`: confirmed coins waiting for a usable channel;
   - `splicing`: what a splice-in adds, from its negotiation until it locks,
-    with its `txid` once signed and its confirmations.
+    with its `txid` once signed and its confirmations;
+  - `unconfirmed`: a deposit with no confirmation, with its `txid`;
+  - `waiting`: confirmed coins waiting while another splice of the wallet's
+    is unlocked.
 - `uncounted` is true when some of the wallet's funds are in neither
   number:
   - funds of a closing or closed channel not yet swept to the on-chain
@@ -483,7 +487,8 @@ Each names the resource it changed by path: `/balance`, or the send.
 ## Constraints
 
 - Every coin the wallet splices in is confirmed and worth more than its
-  input fee, in a splice whose fee is within the splice-in fee share.
+  input fee, in a splice whose fee is within the splice-in fee share and
+  that adds at least LDK Node's 546 sat dust limit.
 - The wallet never closes the channel to make a send.
 - Rates are integers: whole sat/vB on a surface, sat/kWu in the core. No
   floats.
@@ -702,6 +707,12 @@ whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
   transitions under a mutation lock (`DataStore::mutate_with`,
   `src/data_store.rs:436-476`); Tender requires equivalent per-`id`
   serialization on `onchain_payments/<id>`.
+- Read on 2026-12-20 at LDK Node `a85058b`:
+  `build_splice_in_with_all_contribution` refuses a splice-in with
+  `Error::InsufficientFunds` when
+  `contribution.value_added().to_sat() < DUST_LIMIT_SATS`
+  (`src/lib.rs:2297-2306`), where `DUST_LIMIT_SATS` is `546`
+  (`src/wallet/mod.rs:119`).
 
 ## Open Questions
 

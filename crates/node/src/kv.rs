@@ -38,7 +38,7 @@ const KNOWN_SECONDARIES: [&str; 5] = [
 
 /// LDK Node, `rust-lightning`, and `lightning-liquidity` `(primary, secondary)` namespaces
 /// checked by the `tender`-wipe guard (spec 04, Evidence).
-const LDK_NAMESPACES: [(&str, &str); 21] = [
+const LDK_NAMESPACES: [(&str, &str); 22] = [
     ("", ""),
     ("archived_monitors", ""),
     ("bdk_wallet", ""),
@@ -48,6 +48,7 @@ const LDK_NAMESPACES: [(&str, &str); 21] = [
     ("forwarded_payments", "details"),
     ("forwarded_payments", "replay_markers"),
     ("inbound_payments_by_hash", ""),
+    ("inbound_payments_by_hash", "meta"),
     ("lightning_liquidity_state", ""),
     ("lightning_liquidity_state", "lsps1_service"),
     ("lightning_liquidity_state", "lsps2_service"),

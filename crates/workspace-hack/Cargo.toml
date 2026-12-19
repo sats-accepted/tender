@@ -20,7 +20,7 @@ bitflags = { version = "2", default-features = false, features = ["std"] }
 hashbrown = { version = "0.17", default-features = false, features = ["default-hasher"] }
 hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["http1", "server", "service", "tokio"] }
-ldk-node = { git = "https://github.com/amackillop/ldk-node", rev = "a7bb688324649e96afa4de09d2fb781d6ae2023e", default-features = false, features = ["aws-lc-rs", "chain-esplora", "storage-sqlite", "storage-vss"] }
+ldk-node = { git = "https://github.com/amackillop/ldk-node", rev = "f6de70486217a1bf7e150897f59a170ddb070aff", default-features = false, features = ["aws-lc-rs", "chain-esplora", "storage-sqlite", "storage-vss"] }
 memchr = { version = "2" }
 num-traits = { version = "0.2", default-features = false, features = ["std"] }
 percent-encoding = { version = "2" }

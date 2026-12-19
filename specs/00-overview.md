@@ -474,8 +474,9 @@ it. The last column was checked on the date in Evidence.
   said to a peer, and LDK Server is built against it: splicing moved
   feature bits between LDK 0.2 and 0.3 (Optech Newsletter #392), and two
   ends on different revisions can fail to splice. While one end has moved
-  and the other has not, both must still resolve the same LDK revision,
-  which carries the feature bits, and LDK Node must set them the same way
+  and the other has not, both must still resolve the same LDK revision (apart
+  from wallet-only patches that change no feature bits, wire messages or
+  persisted formats), and LDK Node must set the feature bits the same way
   (Evidence). Where the wallet needs
   LDK Node to do more, it pins that revision plus its own patches, carried
   in a fork and offered upstream, which change what LDK Node tells the
@@ -1260,6 +1261,13 @@ read on 2026-11-22 or later say so.
   from `lightningdevkit/ldk-node#1050` fixing `#1027`, and `a7bb688` testing
   that a stale write cannot overwrite a newer one; spec 04, Evidence). The
   LSP's LDK Server stays on `8902f23`.
+- Later on 2026-12-20 the wallet moved to LDK Node `f6de704`, on the same
+  branch, resolving rust-lightning `5db304c7b` (`wallet-0.3`, adding
+  `ChannelManager::has_pending_inbound_payment`): `a7bb688` plus the durable
+  `inbound_payments_by_hash` index, pre-`claim_funds` barrier, one-time
+  startup backfill, and `Node::inbound_payment_by_hash` lookup API
+  (`1487b44`, `f8012c7`, `079f322`, `f6de704`; spec 04, Evidence). The LSP's
+  LDK Server stays on `8902f23` on rust-lightning `8653ce2e1`.
 - RUSTSEC-2026-0543 (2026-09-14, informational "unmaintained", no patched
   version; chronotope/chrono#1768) marks every chrono release unmaintained,
   with jiff and time as alternatives. The wallet does not depend on chrono:
@@ -1556,11 +1564,12 @@ read on 2026-11-22 or later say so.
   feerate would bring back the disagreement this spec rejects. Settled by an
   LDK Node hook that refuses an inbound channel by type, or a check once the
   channel exists and what the wallet does on a mismatch.
-- **Leaving the forks.** The wallet runs the fork's LDK Node `a7bb688`
-  and the LSP its `8902f23`, through LDK Server `3c4a656`, both on the
-  fork's rust-lightning `8653ce2e1` (branch `wallet-0.3`); the wallet also
-  takes esplora-client and bdk_esplora from forks (Evidence). Settled when upstream
-  rust-lightning takes the in-flight cap that follows splices (with
+- **Leaving the forks.** The wallet runs the fork's LDK Node `f6de704` on
+  rust-lightning `5db304c7b` and the LSP its `8902f23` on rust-lightning
+  `8653ce2e1` (both on branch `wallet-0.3`), through LDK Server `3c4a656`; the
+  wallet also takes esplora-client and bdk_esplora from forks (Evidence).
+  Settled when upstream rust-lightning takes `ChannelManager::has_pending_inbound_payment`,
+  the in-flight cap that follows splices (with
   `outbound_max_htlc_value_in_flight_msat` at odd TLV `1_000_001`) and the
   splice-in and LSPS2 commits (including per-attempt
   `user_splice_id`, `cancel_funding_contributed_for`,
@@ -1576,6 +1585,7 @@ read on 2026-11-22 or later say so.
   `NetworkGraph::{node_count, channel_count}`,
   `SqliteStore`'s verified WAL + `FULL` durability,
   `ldk-node#1050`'s serialized `EventQueue`,
+  `Node::inbound_payment_by_hash` and its pre-`claim_funds` barrier,
   `OnchainPayment::{list_unspent, tx_status, max_send_amount}` and
   `min_confirmations` on direct sends, and
   `EsploraSyncConfig`'s response limits and raw walk, once esplora-client

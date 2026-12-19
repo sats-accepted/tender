@@ -317,11 +317,13 @@ existing state (which would trigger an LSP force-close, spec 02).
     non-Bolt11).
   - **`Node::inbound_payment_by_hash(&payment_hash)` outcomes** (fail closed on
     uncertainty, zero `list_payments` fallback scan):
-    - `Claimed(PaymentDetails)`: index entry or legacy O(1)
+    - `Claimed { details: PaymentDetails }`: index entry or legacy O(1)
       `PaymentId(payment_hash.0)` probe matches the qualifying predicate ->
       invoice reads `paid`;
-    - `ClaimInProgress(PaymentId)`: durable barrier exists (or claim pending in
-      LDK) before `payments / <payment_id>` reaches qualifying `Succeeded` ->
+    - `ClaimInProgress { payment_id: Option<PaymentId> }`: durable barrier
+      exists (with `Some(payment_id)`) or a pending inbound HTLC/claim arrived
+      in `ChannelManager` before a barrier was written (`None`), before
+      `payments / <payment_id>` reaches qualifying `Succeeded` ->
       `GET /invoices/{payment_hash}` answers `503` (never `expired`) and
       expiry/repair defer until `PaymentClaimed` completes (or after a crash
       between the barrier write and `ChannelManager` progress, or an attempt-A
@@ -593,6 +595,20 @@ Rust `std` from `rustc 1.99.1` (`58cf8f9c3`, 2026-10-13).
     `event_queue_stale_write_does_not_overwrite_newer` (`src/event.rs:4700-4739`)
     verifying that an older held enqueue write cannot land after a newer
     acknowledgement.
+  - At LDK Node `f6de704` on rust-lightning `5db304c7b` (read 2026-12-20):
+    `1487b44`, `f8012c7`, `079f322`, and `f6de704` add
+    `InboundPaymentHashIndex` (`src/payment/inbound_hash_index.rs`),
+    `InboundPaymentLookup::{Claimed { details }, ClaimInProgress { payment_id },
+    None}`, `Node::inbound_payment_by_hash` (`src/lib.rs:3058-3066`),
+    pre-`claim_funds` barrier persistence in `PaymentClaimable` and index
+    confirmation in `PaymentClaimed` (`src/event.rs`), and one-time
+    version-guarded startup backfill (`backfill_if_needed`, called in
+    `build_with_store_internal` at `src/builder.rs:2772` under
+    `inbound_payments_by_hash / meta / version`). `rust-lightning` `5db304c7b` adds
+    `ChannelManager::has_pending_inbound_payment`
+    (`lightning/src/ln/channelmanager.rs`), used by `lookup` to clear stale
+    barriers only when no pending inbound HTLC, claim, or queued claim event
+    remains.
   - Tender `7e5773b` (`crates/node/src/invoices.rs:181-220, 283-313`;
     `receive.rs:130-187`; `lib.rs:302-318`; `wait.rs:514-558`) scanned
     `Node::list_payments` (`src/lib.rs:3153-3162`, `src/data_store.rs:509-545`)
@@ -615,15 +631,17 @@ Rust `std` from `rustc 1.99.1` (`58cf8f9c3`, 2026-10-13).
     kept raw BOLT11 text on `Invoice`. Outbound `GET /payments/{payment_hash}`
     uses O(1) `Node::payment` (`crates/node/src/pay.rs:445-456` at `e9961b6`).
 - **LDK Node and LDK KV namespaces**:
-  - LDK Node `cc477bc` (re-verified at `a7bb688`, 2026-12-20;
-    `src/io/mod.rs:23-131`): `""` (`events`, `peers`,
+  - LDK Node `cc477bc` (re-verified at `f6de704`, 2026-12-20;
+    `src/io/mod.rs:23-137`): `""` (`events`, `peers`,
     `node_metrics`, `vss_schema_version` at `src/io/vss_store.rs:81`,
     `external_pathfinding_scores_cache` at `src/io/utils.rs:54`), `payments`,
-    `pending_payments`, `channel_tx_facts`, `splice_watch` (`""`, `settled`),
+    `inbound_payments_by_hash` (`""`, `meta`), `pending_payments`,
+    `channel_tx_facts`, `splice_watch` (`""`, `settled`),
     `forwarded_payments` (`details`, `replay_markers`, `channel_stats`,
     `channel_pair_stats`), `lsps2_leases`, `lsps2_cache_targets`, `bdk_wallet`,
     `static_invoices`.
-  - rust-lightning `8653ce2e1` (`lightning/src/util/persist.rs:58-121`;
+  - rust-lightning `8653ce2e1` (re-verified at `5db304c7b`, 2026-12-20;
+    `lightning/src/util/persist.rs:58-121`;
     `lightning-liquidity/src/persist.rs:31`): `""` (`manager`, `network_graph`,
     `scorer`, `output_sweeper`), `monitors`, `monitor_updates`,
     `archived_monitor_updates`, `archived_monitors`,

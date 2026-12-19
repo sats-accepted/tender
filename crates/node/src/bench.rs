@@ -10,7 +10,7 @@ use ldk_node::Builder;
 use ldk_node::bitcoin::Network as BitcoinNetwork;
 use ldk_node::bitcoin::secp256k1::{Secp256k1, SecretKey};
 use ldk_node::config::Config;
-use ldk_node::io::sqlite_store::{KV_TABLE_NAME, SQLITE_DB_FILE_NAME};
+use ldk_node::io::sqlite_store::{KV_TABLE_NAME, SQLITE_DB_FILE_NAME, SqliteStore};
 use ldk_node::lightning::ln::channelmanager::PaymentId;
 use ldk_node::lightning::util::ser::Writeable;
 use ldk_node::lightning_invoice::{Bolt11Invoice, Currency, InvoiceBuilder};
@@ -21,8 +21,9 @@ use tender_core::amount::Msat;
 use tender_core::invoice::DEFAULT_EXPIRY_SECS;
 
 use crate::invoices::{self, Change, Expiry, InvoiceState};
+use crate::kv::{KvStore, SharedStore};
 use crate::mnemonic::Mnemonic;
-use crate::store::{self, Store};
+use crate::store;
 use crate::temp_data_dir::TempDataDir;
 use crate::wait::FailedBack;
 
@@ -187,7 +188,7 @@ fn seed_node_sqlite(path: &std::path::Path, rows: &[(String, Vec<u8>)]) {
 
 struct Seeded {
     node: ldk_node::Node,
-    store: Store,
+    kv: KvStore,
     paid_hash: PaymentHash,
     open_hash: PaymentHash,
     due_hashes: Vec<PaymentHash>,
@@ -203,7 +204,6 @@ fn seed(scale: usize, runtime: &tokio::runtime::Handle) -> Seeded {
     let dir = TempDataDir::new(&format!("bench-store-{scale}"));
     fs::create_dir_all(&dir.0).unwrap();
     let entropy = Mnemonic::create(&dir.0).unwrap().entropy();
-    let store = Store::open(&dir.0).unwrap();
 
     let secp = Secp256k1::new();
     let key = SecretKey::from_slice(&[0x42; 32]).unwrap();
@@ -214,7 +214,7 @@ fn seed(scale: usize, runtime: &tokio::runtime::Handle) -> Seeded {
     let base_secs = historical_ts.duration_since(UNIX_EPOCH).unwrap().as_secs();
 
     let mut payment_entries = Vec::with_capacity(scale);
-    let mut invoice_rows = Vec::with_capacity(scale + OPEN_INVOICES + DUE_INVOICES);
+    let mut historical_invoices = Vec::with_capacity(scale);
     let mut paid_hash = PaymentHash([0; 32]);
     for i in 0..scale {
         let hash = PaymentHash(tagged_bytes(1, i));
@@ -240,32 +240,44 @@ fn seed(scale: usize, runtime: &tokio::runtime::Handle) -> Seeded {
         };
         payment_entries.push((hex32(id.0), payment.encode()));
         let bolt11 = signed_invoice(&secp, &key, hash, secret, historical_ts);
-        invoice_rows.push((hash, bolt11.to_string()));
+        historical_invoices.push((hash, bolt11.to_string()));
     }
 
-    let mut open_hash = PaymentHash([0; 32]);
-    for i in 0..OPEN_INVOICES {
-        let hash = PaymentHash(tagged_bytes(5, i));
-        let secret = PaymentSecret(tagged_bytes(6, i));
-        if i == 0 {
-            open_hash = hash;
-        }
-        let bolt11 = signed_invoice(&secp, &key, hash, secret, open_ts);
-        invoice_rows.push((hash, bolt11.to_string()));
-    }
-
-    let mut due_hashes = Vec::with_capacity(DUE_INVOICES);
-    for i in 0..DUE_INVOICES {
-        let hash = PaymentHash(tagged_bytes(7, i));
-        let secret = PaymentSecret(tagged_bytes(8, i));
-        let bolt11 = signed_invoice(&secp, &key, hash, secret, due_ts);
-        due_hashes.push(hash);
-        invoice_rows.push((hash, bolt11.to_string()));
-    }
-
-    store.seed_invoices(&invoice_rows);
     seed_node_sqlite(&dir.0.file(SQLITE_DB_FILE_NAME), &payment_entries);
     store::restrict_sqlite_files(&dir.0, SQLITE_DB_FILE_NAME).unwrap();
+    let sqlite = SqliteStore::new(
+        dir.0.as_ref().to_path_buf(),
+        Some(SQLITE_DB_FILE_NAME.to_string()),
+        Some(KV_TABLE_NAME.to_string()),
+    )
+    .unwrap();
+    let (shared, kv) = SharedStore::pair(sqlite);
+
+    let mut open_hash = PaymentHash([0; 32]);
+    let mut due_hashes = Vec::with_capacity(DUE_INVOICES);
+    runtime.block_on(async {
+        for (hash, bolt11) in historical_invoices {
+            kv.write_invoice(hash, &bolt11, None).await.unwrap();
+        }
+        for i in 0..OPEN_INVOICES {
+            let hash = PaymentHash(tagged_bytes(5, i));
+            let secret = PaymentSecret(tagged_bytes(6, i));
+            if i == 0 {
+                open_hash = hash;
+            }
+            let bolt11 = signed_invoice(&secp, &key, hash, secret, open_ts);
+            invoices::record(&kv, &bolt11).await.unwrap();
+        }
+        for i in 0..DUE_INVOICES {
+            let hash = PaymentHash(tagged_bytes(7, i));
+            let secret = PaymentSecret(tagged_bytes(8, i));
+            let bolt11 = signed_invoice(&secp, &key, hash, secret, due_ts);
+            due_hashes.push(hash);
+            kv.write_invoice(hash, &bolt11.to_string(), None)
+                .await
+                .unwrap();
+        }
+    });
 
     let config = Config {
         storage_dir_path: dir.0.to_string(),
@@ -276,16 +288,15 @@ fn seed(scale: usize, runtime: &tokio::runtime::Handle) -> Seeded {
     let mut builder = Builder::from_config(config);
     builder.set_runtime(runtime.clone()).unwrap();
     builder.set_chain_source_esplora("http://127.0.0.1:1".to_string(), None);
-    let node = builder.build(entropy).unwrap();
+    let node = builder.build_with_store(entropy, shared).unwrap();
 
-    let stored_invoices = store.all_invoices().unwrap().len();
+    let stored_invoices = scale + OPEN_INVOICES + DUE_INVOICES;
     let (list_pages, listed_payments) = page_count(&node);
     assert_eq!(listed_payments, scale);
-    assert_eq!(stored_invoices, scale + OPEN_INVOICES + DUE_INVOICES);
 
     Seeded {
         node,
-        store,
+        kv,
         paid_hash,
         open_hash,
         due_hashes,
@@ -389,7 +400,9 @@ fn store_scaling() {
 
         if matches_op("open_deadlines") {
             let (summary, io) = measure(1, single_samples, || {
-                let open = invoices::open_deadlines(&seeded.node, &seeded.store, now).unwrap();
+                let open = runtime
+                    .block_on(invoices::open_deadlines(&seeded.node, &seeded.kv, now))
+                    .unwrap();
                 assert_eq!(open.len(), OPEN_INVOICES);
                 black_box(open);
             });
@@ -398,8 +411,9 @@ fn store_scaling() {
 
         if matches_op("read") {
             let (summary, io) = measure(1, single_samples, || {
-                let invoice =
-                    invoices::read(&seeded.node, &seeded.store, seeded.paid_hash).unwrap();
+                let invoice = runtime
+                    .block_on(invoices::read(&seeded.node, &seeded.kv, seeded.paid_hash))
+                    .unwrap();
                 assert!(matches!(
                     invoice.as_ref().map(invoices::Invoice::state),
                     Some(InvoiceState::Paid(_))
@@ -419,15 +433,20 @@ fn store_scaling() {
                     Change::FailedBack(OVERCHARGED)
                 };
                 toggle = !toggle;
-                invoices::change(&seeded.store, seeded.open_hash, update).unwrap();
+                runtime
+                    .block_on(invoices::change(&seeded.kv, seeded.open_hash, update))
+                    .unwrap();
             });
             report_row(scale, "change", summary, io, &seeded);
         }
 
         if matches_op("expired_1") {
             let (summary, io) = measure(1, single_samples, || {
-                let batch =
-                    invoices::expired_batch(&seeded.node, &seeded.store, &seeded.due_hashes[..1]);
+                let batch = runtime.block_on(invoices::expired_batch(
+                    &seeded.node,
+                    &seeded.kv,
+                    &seeded.due_hashes[..1],
+                ));
                 assert!(batch.error.is_none());
                 assert_eq!(batch.outcomes, [(seeded.due_hashes[0], Expiry::Expired)]);
                 black_box(batch.outcomes);
@@ -437,8 +456,11 @@ fn store_scaling() {
 
         if matches_op("expired_20") {
             let (summary, io) = measure(1, burst_samples, || {
-                let batch =
-                    invoices::expired_batch(&seeded.node, &seeded.store, &seeded.due_hashes);
+                let batch = runtime.block_on(invoices::expired_batch(
+                    &seeded.node,
+                    &seeded.kv,
+                    &seeded.due_hashes,
+                ));
                 assert!(batch.error.is_none());
                 assert_eq!(batch.outcomes.len(), seeded.due_hashes.len());
                 assert!(batch.outcomes.iter().all(|(_, o)| *o == Expiry::Expired));

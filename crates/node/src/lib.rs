@@ -228,7 +228,7 @@ pub struct Wallet {
     network: Network,
     data_dir: NetworkDir,
     kv: KvStore,
-    store: Arc<Store>,
+    _store: Store,
     lsp: PublicKey,
     our_to_self_delay: ToSelfDelay,
     max_liquidity_fee: MaxLiquidityFee,
@@ -587,13 +587,12 @@ impl Wallet {
             source,
         })??;
         let node = Arc::new(node);
-        let store = Arc::new(store);
-        let events = Events::start(&runtime, Arc::clone(&node), kv.clone(), Arc::clone(&store));
+        let events = Events::start(&runtime, Arc::clone(&node), kv.clone());
         Ok(Self {
             network: settings.network,
             data_dir: settings.dir(),
             kv,
-            store,
+            _store: store,
             lsp: settings.lsp.node_id,
             our_to_self_delay: settings.our_to_self_delay,
             max_liquidity_fee: settings.max_liquidity_fee,

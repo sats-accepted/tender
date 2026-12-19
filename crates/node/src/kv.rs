@@ -4,21 +4,27 @@
 use std::fmt::{self, Write as _};
 use std::future::Future;
 use std::pin::Pin;
+use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use ldk_node::lightning::io;
 use ldk_node::lightning::util::persist::{
     KVStore, PageToken, PaginatedKVStore, PaginatedListResponse,
 };
+use ldk_node::lightning_invoice::{Bolt11Invoice, ParseOrSemanticError};
 use ldk_node::lightning_types::payment::PaymentHash;
 use tender_core::network::{Network, NotNetwork};
 
 use crate::pay::{NotReason, Reason};
+use crate::wait::{FailedBack, NotFailedBack};
 
 /// Primary namespace for every wallet record in LDK Node's `PaginatedKVStore`.
 pub(crate) const PRIMARY: &str = "tender";
 /// Secondary namespace for store metadata (`schema_version`, `migration`).
 pub(crate) const META_SECONDARY: &str = "";
+pub(crate) const INVOICES_SECONDARY: &str = "invoices";
+pub(crate) const OPEN_INVOICES_SECONDARY: &str = "open_invoices";
 pub(crate) const SENDS_SECONDARY: &str = "sends";
 pub(crate) const SCHEMA_VERSION_KEY: &str = "schema_version";
 pub(crate) const MIGRATION_KEY: &str = "migration";
@@ -260,13 +266,15 @@ impl KvStore {
         let key = payment_hash_key(payment_hash);
         self.write(PRIMARY, SENDS_SECONDARY, &key, encode_send_failure(reason))
             .await
-            .map_err(|source| KvError::Io {
-                operation: KvOperation::Write {
-                    primary: PRIMARY.to_string(),
-                    secondary: SENDS_SECONDARY.to_string(),
-                    key,
-                },
-                source: source.into(),
+            .map_err(|source| {
+                kv_io(
+                    KvOperation::Write {
+                        primary: PRIMARY.to_string(),
+                        secondary: SENDS_SECONDARY.to_string(),
+                        key,
+                    },
+                    source,
+                )
             })
     }
 
@@ -279,13 +287,15 @@ impl KvStore {
         let bytes = self
             .read_optional(PRIMARY, SENDS_SECONDARY, &key)
             .await
-            .map_err(|source| KvError::Io {
-                operation: KvOperation::Read {
-                    primary: PRIMARY.to_string(),
-                    secondary: SENDS_SECONDARY.to_string(),
-                    key: key.clone(),
-                },
-                source: source.into(),
+            .map_err(|source| {
+                kv_io(
+                    KvOperation::Read {
+                        primary: PRIMARY.to_string(),
+                        secondary: SENDS_SECONDARY.to_string(),
+                        key: key.clone(),
+                    },
+                    source,
+                )
             })?;
         bytes
             .as_deref()
@@ -306,13 +316,163 @@ impl KvStore {
         let key = payment_hash_key(payment_hash);
         self.remove(PRIMARY, SENDS_SECONDARY, &key)
             .await
-            .map_err(|source| KvError::Io {
-                operation: KvOperation::Remove {
+            .map_err(|source| {
+                kv_io(
+                    KvOperation::Remove {
+                        primary: PRIMARY.to_string(),
+                        secondary: SENDS_SECONDARY.to_string(),
+                        key,
+                    },
+                    source,
+                )
+            })
+    }
+
+    /// Writes `tender / invoices / <payment_hash_hex>`.
+    pub(crate) async fn write_invoice(
+        &self,
+        payment_hash: PaymentHash,
+        raw_bolt11: &str,
+        failure: Option<FailedBack>,
+    ) -> Result<(), KvError> {
+        let key = payment_hash_key(payment_hash);
+        self.write(
+            PRIMARY,
+            INVOICES_SECONDARY,
+            &key,
+            encode_invoice_record(raw_bolt11, failure),
+        )
+        .await
+        .map_err(|source| {
+            kv_io(
+                KvOperation::Write {
                     primary: PRIMARY.to_string(),
-                    secondary: SENDS_SECONDARY.to_string(),
+                    secondary: INVOICES_SECONDARY.to_string(),
                     key,
                 },
-                source: source.into(),
+                source,
+            )
+        })
+    }
+
+    /// Reads and decodes `tender / invoices / <payment_hash_hex>`.
+    pub(crate) async fn invoice(
+        &self,
+        payment_hash: PaymentHash,
+    ) -> Result<Option<InvoiceRecord>, KvError> {
+        let key = payment_hash_key(payment_hash);
+        let bytes = self
+            .read_optional(PRIMARY, INVOICES_SECONDARY, &key)
+            .await
+            .map_err(|source| {
+                kv_io(
+                    KvOperation::Read {
+                        primary: PRIMARY.to_string(),
+                        secondary: INVOICES_SECONDARY.to_string(),
+                        key: key.clone(),
+                    },
+                    source,
+                )
+            })?;
+        bytes
+            .as_deref()
+            .map(|raw| decode_invoice_record(payment_hash, raw))
+            .transpose()
+            .map_err(|source| KvError::CorruptRecord {
+                secondary: INVOICES_SECONDARY.to_string(),
+                key,
+                source,
+            })
+    }
+
+    /// Writes `tender / open_invoices / <payment_hash_hex>` with expiry `deadline`.
+    pub(crate) async fn write_open_invoice(
+        &self,
+        payment_hash: PaymentHash,
+        deadline: Duration,
+    ) -> Result<(), KvError> {
+        let key = payment_hash_key(payment_hash);
+        self.write(
+            PRIMARY,
+            OPEN_INVOICES_SECONDARY,
+            &key,
+            encode_open_invoice(deadline),
+        )
+        .await
+        .map_err(|source| {
+            kv_io(
+                KvOperation::Write {
+                    primary: PRIMARY.to_string(),
+                    secondary: OPEN_INVOICES_SECONDARY.to_string(),
+                    key,
+                },
+                source,
+            )
+        })
+    }
+
+    /// Reads and decodes `tender / open_invoices / <payment_hash_hex>`.
+    pub(crate) async fn read_open_invoice(
+        &self,
+        payment_hash: PaymentHash,
+    ) -> Result<Option<Duration>, KvError> {
+        let key = payment_hash_key(payment_hash);
+        let bytes = self
+            .read_optional(PRIMARY, OPEN_INVOICES_SECONDARY, &key)
+            .await
+            .map_err(|source| {
+                kv_io(
+                    KvOperation::Read {
+                        primary: PRIMARY.to_string(),
+                        secondary: OPEN_INVOICES_SECONDARY.to_string(),
+                        key: key.clone(),
+                    },
+                    source,
+                )
+            })?;
+        bytes
+            .as_deref()
+            .map(decode_open_invoice)
+            .transpose()
+            .map_err(|source| KvError::CorruptRecord {
+                secondary: OPEN_INVOICES_SECONDARY.to_string(),
+                key,
+                source,
+            })
+    }
+
+    /// Durably removes `tender / open_invoices / <payment_hash_hex>`.
+    pub(crate) async fn remove_open_invoice(
+        &self,
+        payment_hash: PaymentHash,
+    ) -> Result<(), KvError> {
+        let key = payment_hash_key(payment_hash);
+        self.remove(PRIMARY, OPEN_INVOICES_SECONDARY, &key)
+            .await
+            .map_err(|source| {
+                kv_io(
+                    KvOperation::Remove {
+                        primary: PRIMARY.to_string(),
+                        secondary: OPEN_INVOICES_SECONDARY.to_string(),
+                        key,
+                    },
+                    source,
+                )
+            })
+    }
+
+    /// Lists every key under `tender / open_invoices`.
+    pub(crate) async fn list_open_invoices(&self) -> Result<Vec<String>, KvError> {
+        self.list(PRIMARY, OPEN_INVOICES_SECONDARY)
+            .await
+            .map_err(|source| {
+                kv_io(
+                    KvOperation::List {
+                        primary: PRIMARY.to_string(),
+                        secondary: OPEN_INVOICES_SECONDARY.to_string(),
+                    },
+                    source,
+                )
             })
     }
 
@@ -320,6 +480,20 @@ impl KvStore {
     pub(crate) fn in_memory() -> Self {
         tests::kv_with(Arc::new(tests::Memory::default()))
     }
+
+    #[cfg(test)]
+    pub(crate) fn from_store<S: PaginatedKVStore + Send + Sync + 'static>(store: S) -> Self {
+        let (_, kv) = SharedStore::pair(store);
+        kv
+    }
+}
+
+/// Decoded `tender / invoices / <payment_hash_hex>` record.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct InvoiceRecord {
+    pub(crate) bolt11: Bolt11Invoice,
+    pub(crate) raw: String,
+    pub(crate) failure: Option<FailedBack>,
 }
 
 /// 64 lowercase hex characters for `payment_hash`, conforming to `KVSTORE_NAMESPACE_KEY_ALPHABET`.
@@ -331,6 +505,140 @@ pub(crate) fn payment_hash_key(payment_hash: PaymentHash) -> String {
             let _ = write!(hex, "{byte:02x}");
             hex
         })
+}
+
+/// Parses 64 lowercase hex characters back into a [`PaymentHash`].
+pub(crate) fn parse_payment_hash_key(key: &str) -> Option<PaymentHash> {
+    fn nibble(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            _ => None,
+        }
+    }
+
+    let raw = key.as_bytes();
+    if raw.len() != 64 {
+        return None;
+    }
+    let (pairs, remainder) = raw.as_chunks::<2>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    let mut out = [0_u8; 32];
+    for (slot, &[hi, lo]) in out.iter_mut().zip(pairs) {
+        *slot = (nibble(hi)? << 4) | nibble(lo)?;
+    }
+    Some(PaymentHash(out))
+}
+
+pub(crate) fn encode_invoice_record(raw_bolt11: &str, failure: Option<FailedBack>) -> Vec<u8> {
+    let bolt11_bytes = raw_bolt11.as_bytes();
+    let failure_text = failure.map(|reason| reason.to_string());
+    let failure_bytes = failure_text.as_deref().map_or(&[][..], str::as_bytes);
+    let mut out = Vec::with_capacity(1 + 8 + bolt11_bytes.len() + 1 + failure_bytes.len());
+    out.push(RECORD_VERSION);
+    out.extend_from_slice(&(bolt11_bytes.len() as u64).to_be_bytes());
+    out.extend_from_slice(bolt11_bytes);
+    if failure_text.is_some() {
+        out.push(1);
+        out.extend_from_slice(failure_bytes);
+    } else {
+        out.push(0);
+    }
+    out
+}
+
+pub(crate) fn decode_invoice_record(
+    expected_hash: PaymentHash,
+    bytes: &[u8],
+) -> Result<InvoiceRecord, RecordDecodeError> {
+    let (&format_version, rest) = bytes.split_first().ok_or(RecordDecodeError::Empty)?;
+    if format_version == 0 || format_version > RECORD_VERSION {
+        return Err(RecordDecodeError::UnsupportedVersion {
+            found: format_version,
+            known: RECORD_VERSION,
+        });
+    }
+    let (&len_bytes, rest) = rest
+        .split_first_chunk::<8>()
+        .ok_or(RecordDecodeError::Truncated {
+            len: bytes.len(),
+            min_len: 10,
+        })?;
+    let bolt11_len = usize::try_from(u64::from_be_bytes(len_bytes)).map_err(|_| {
+        RecordDecodeError::Truncated {
+            len: bytes.len(),
+            min_len: usize::MAX,
+        }
+    })?;
+    let (bolt11_bytes, rest) =
+        rest.split_at_checked(bolt11_len)
+            .ok_or(RecordDecodeError::Truncated {
+                len: bytes.len(),
+                min_len: bolt11_len.saturating_add(10),
+            })?;
+    let (&has_failure, failure_bytes) = rest.split_first().ok_or(RecordDecodeError::Truncated {
+        len: bytes.len(),
+        min_len: bolt11_len.saturating_add(10),
+    })?;
+    let raw = std::str::from_utf8(bolt11_bytes).map_err(|_| RecordDecodeError::NotUtf8)?;
+    let bolt11 = Bolt11Invoice::from_str(raw)
+        .map_err(|source| RecordDecodeError::CorruptInvoice(Box::new(source)))?;
+    if bolt11.payment_hash() != expected_hash {
+        return Err(RecordDecodeError::MismatchedInvoiceHash {
+            expected: Box::new(expected_hash),
+            recorded: Box::new(bolt11.payment_hash()),
+        });
+    }
+    let failure = match has_failure {
+        0 => {
+            if !failure_bytes.is_empty() {
+                return Err(RecordDecodeError::TrailingBytes {
+                    count: failure_bytes.len(),
+                });
+            }
+            None
+        }
+        1 => {
+            let text =
+                std::str::from_utf8(failure_bytes).map_err(|_| RecordDecodeError::NotUtf8)?;
+            Some(
+                text.parse::<FailedBack>()
+                    .map_err(|source| RecordDecodeError::UnknownFailedBack(Box::new(source)))?,
+            )
+        }
+        tag => return Err(RecordDecodeError::InvalidFailureTag { tag }),
+    };
+    Ok(InvoiceRecord {
+        bolt11,
+        raw: raw.to_string(),
+        failure,
+    })
+}
+
+pub(crate) fn encode_open_invoice(deadline: Duration) -> Vec<u8> {
+    let mut out = Vec::with_capacity(9);
+    out.push(RECORD_VERSION);
+    out.extend_from_slice(&deadline.as_secs().to_be_bytes());
+    out
+}
+
+pub(crate) fn decode_open_invoice(bytes: &[u8]) -> Result<Duration, RecordDecodeError> {
+    let (&format_version, rest) = bytes.split_first().ok_or(RecordDecodeError::Empty)?;
+    if format_version == 0 || format_version > RECORD_VERSION {
+        return Err(RecordDecodeError::UnsupportedVersion {
+            found: format_version,
+            known: RECORD_VERSION,
+        });
+    }
+    let Ok(secs_bytes) = <[u8; 8]>::try_from(rest) else {
+        return Err(RecordDecodeError::InvalidLength {
+            expected: 9,
+            found: bytes.len(),
+        });
+    };
+    Ok(Duration::from_secs(u64::from_be_bytes(secs_bytes)))
 }
 
 pub(crate) fn encode_send_failure(reason: Reason) -> Vec<u8> {
@@ -356,14 +664,27 @@ pub(crate) fn decode_send_failure(bytes: &[u8]) -> Result<Reason, RecordDecodeEr
 
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum RecordDecodeError {
+    #[error("record holds no valid BOLT11 invoice")]
+    CorruptInvoice(#[source] Box<ParseOrSemanticError>),
     #[error("record is empty")]
     Empty,
+    #[error("record failure flag {tag} is invalid (expected 0 or 1)")]
+    InvalidFailureTag { tag: u8 },
     #[error("record is {found} bytes; expected {expected}")]
     InvalidLength { expected: usize, found: usize },
+    #[error("record of invoice {expected} holds invoice {recorded}")]
+    MismatchedInvoiceHash {
+        expected: Box<PaymentHash>,
+        recorded: Box<PaymentHash>,
+    },
     #[error("record text is not valid UTF-8")]
     NotUtf8,
+    #[error("record has {count} unexpected trailing bytes")]
+    TrailingBytes { count: usize },
     #[error("record is {len} bytes; expected at least {min_len}")]
     Truncated { len: usize, min_len: usize },
+    #[error("record holds no reason a payment was failed back")]
+    UnknownFailedBack(#[source] Box<NotFailedBack>),
     #[error("record names unknown network")]
     UnknownNetwork(#[source] NotNetwork),
     #[error("record names unknown send failure reason")]
@@ -536,7 +857,7 @@ pub enum KvError {
     },
     #[error("{operation} in the node's KV store")]
     Io {
-        operation: KvOperation,
+        operation: Box<KvOperation>,
         #[source]
         source: std::io::Error,
     },
@@ -566,17 +887,26 @@ pub enum KvError {
     WrongNetwork { expected: Network, found: Network },
 }
 
+fn kv_io(operation: KvOperation, source: io::Error) -> KvError {
+    KvError::Io {
+        operation: Box::new(operation),
+        source: source.into(),
+    }
+}
+
 async fn read_migration(store: &KvStore) -> Result<Option<MigrationMarker>, KvError> {
     let bytes = store
         .read_optional(PRIMARY, META_SECONDARY, MIGRATION_KEY)
         .await
-        .map_err(|source| KvError::Io {
-            operation: KvOperation::Read {
-                primary: PRIMARY.to_string(),
-                secondary: META_SECONDARY.to_string(),
-                key: MIGRATION_KEY.to_string(),
-            },
-            source: source.into(),
+        .map_err(|source| {
+            kv_io(
+                KvOperation::Read {
+                    primary: PRIMARY.to_string(),
+                    secondary: META_SECONDARY.to_string(),
+                    key: MIGRATION_KEY.to_string(),
+                },
+                source,
+            )
         })?;
     let Some(bytes) = bytes else {
         return Ok(None);
@@ -598,16 +928,15 @@ async fn read_migration(store: &KvStore) -> Result<Option<MigrationMarker>, KvEr
 
 async fn ensure_fresh_store(store: &KvStore, store_mode_ready: bool) -> Result<(), KvError> {
     for secondary in std::iter::once(META_SECONDARY).chain(KNOWN_SECONDARIES) {
-        let keys = store
-            .list(PRIMARY, secondary)
-            .await
-            .map_err(|source| KvError::Io {
-                operation: KvOperation::List {
+        let keys = store.list(PRIMARY, secondary).await.map_err(|source| {
+            kv_io(
+                KvOperation::List {
                     primary: PRIMARY.to_string(),
                     secondary: secondary.to_string(),
                 },
-                source: source.into(),
-            })?;
+                source,
+            )
+        })?;
         if let Some(key) = keys.into_iter().next() {
             return Err(KvError::OrphanData {
                 secondary: secondary.to_string(),
@@ -621,16 +950,15 @@ async fn ensure_fresh_store(store: &KvStore, store_mode_ready: bool) -> Result<(
         });
     }
     for (primary, secondary) in LDK_NAMESPACES {
-        let keys = store
-            .list(primary, secondary)
-            .await
-            .map_err(|source| KvError::Io {
-                operation: KvOperation::List {
+        let keys = store.list(primary, secondary).await.map_err(|source| {
+            kv_io(
+                KvOperation::List {
                     primary: primary.to_string(),
                     secondary: secondary.to_string(),
                 },
-                source: source.into(),
-            })?;
+                source,
+            )
+        })?;
         let existing = keys.into_iter().find(|key| {
             !(primary.is_empty() && secondary.is_empty() && key == VSS_SCHEMA_VERSION_KEY)
         });
@@ -691,13 +1019,15 @@ pub(crate) async fn init_schema(
     let schema_bytes = store
         .read_optional(PRIMARY, META_SECONDARY, SCHEMA_VERSION_KEY)
         .await
-        .map_err(|source| KvError::Io {
-            operation: KvOperation::Read {
-                primary: PRIMARY.to_string(),
-                secondary: META_SECONDARY.to_string(),
-                key: SCHEMA_VERSION_KEY.to_string(),
-            },
-            source: source.into(),
+        .map_err(|source| {
+            kv_io(
+                KvOperation::Read {
+                    primary: PRIMARY.to_string(),
+                    secondary: META_SECONDARY.to_string(),
+                    key: SCHEMA_VERSION_KEY.to_string(),
+                },
+                source,
+            )
         })?;
 
     match schema_bytes {
@@ -716,13 +1046,15 @@ pub(crate) async fn init_schema(
             store
                 .write(PRIMARY, META_SECONDARY, SCHEMA_VERSION_KEY, fresh.encode())
                 .await
-                .map_err(|source| KvError::Io {
-                    operation: KvOperation::Write {
-                        primary: PRIMARY.to_string(),
-                        secondary: META_SECONDARY.to_string(),
-                        key: SCHEMA_VERSION_KEY.to_string(),
-                    },
-                    source: source.into(),
+                .map_err(|source| {
+                    kv_io(
+                        KvOperation::Write {
+                            primary: PRIMARY.to_string(),
+                            secondary: META_SECONDARY.to_string(),
+                            key: SCHEMA_VERSION_KEY.to_string(),
+                        },
+                        source,
+                    )
                 })
         }
         Some(bytes) => verify_existing_schema(&bytes, expected_network, migration),
@@ -1152,6 +1484,8 @@ mod tests {
         for item in [
             PRIMARY,
             META_SECONDARY,
+            INVOICES_SECONDARY,
+            OPEN_INVOICES_SECONDARY,
             SENDS_SECONDARY,
             SCHEMA_VERSION_KEY,
             MIGRATION_KEY,
@@ -1300,5 +1634,214 @@ mod tests {
             ));
             assert_eq!(memory.read(PRIMARY, SENDS_SECONDARY, &key).unwrap(), raw);
         }
+    }
+
+    #[test]
+    fn payment_hash_key_parses_strictly_from_64_lowercase_hex() {
+        let hash = PaymentHash([0xab; 32]);
+        let key = payment_hash_key(hash);
+        assert_eq!(parse_payment_hash_key(&key), Some(hash));
+        assert_eq!(parse_payment_hash_key(&key.to_uppercase()), None);
+        assert_eq!(parse_payment_hash_key("ab"), None);
+        assert_eq!(parse_payment_hash_key(&"zz".repeat(32)), None);
+    }
+
+    #[test]
+    fn open_invoice_deadline_encodes_as_version_plus_8_byte_be_secs_and_removes_non_lazily() {
+        let hash = PaymentHash([0x33; 32]);
+        let key = payment_hash_key(hash);
+        let deadline = Duration::from_secs(1_700_014_400);
+        let memory = Arc::new(Memory::default());
+        let kv = kv_with(Arc::clone(&memory));
+
+        block_on(kv.write_open_invoice(hash, deadline)).unwrap();
+        let raw = memory.read(PRIMARY, OPEN_INVOICES_SECONDARY, &key).unwrap();
+        assert_eq!(raw.len(), 9);
+        assert_eq!(raw[0], RECORD_VERSION);
+        assert_eq!(&raw[1..9], &deadline.as_secs().to_be_bytes());
+        assert_eq!(
+            block_on(kv.read_open_invoice(hash)).unwrap(),
+            Some(deadline)
+        );
+        assert_eq!(
+            block_on(kv.list_open_invoices()).unwrap(),
+            vec![key.clone()]
+        );
+
+        block_on(kv.remove_open_invoice(hash)).unwrap();
+        assert_eq!(block_on(kv.read_open_invoice(hash)).unwrap(), None);
+        assert_eq!(memory.remove_lazy_flags(), [false]);
+
+        assert_eq!(decode_open_invoice(&[]), Err(RecordDecodeError::Empty));
+        assert_eq!(
+            decode_open_invoice(&[0, 0, 0, 0, 0, 0, 0, 0, 1]),
+            Err(RecordDecodeError::UnsupportedVersion { found: 0, known: 1 })
+        );
+        assert_eq!(
+            decode_open_invoice(&[2, 0, 0, 0, 0, 0, 0, 0, 1]),
+            Err(RecordDecodeError::UnsupportedVersion { found: 2, known: 1 })
+        );
+        assert_eq!(
+            decode_open_invoice(&[1, 0, 0, 0]),
+            Err(RecordDecodeError::InvalidLength {
+                expected: 9,
+                found: 4,
+            })
+        );
+    }
+
+    #[test]
+    fn invoice_record_round_trips_and_refuses_corrupt_or_unsupported_bytes() {
+        use ldk_node::bitcoin::secp256k1::{Secp256k1, SecretKey};
+        use ldk_node::lightning_invoice::{Currency, InvoiceBuilder};
+        use ldk_node::lightning_types::payment::PaymentSecret;
+        use tender_core::amount::Msat;
+
+        let secp = Secp256k1::new();
+        let key = SecretKey::from_slice(&[0x42; 32]).unwrap();
+        let hash = PaymentHash([0x55; 32]);
+        let bolt11 = InvoiceBuilder::new(Currency::Regtest)
+            .description("kv test".to_string())
+            .payment_hash(hash)
+            .payment_secret(PaymentSecret([8; 32]))
+            .current_timestamp()
+            .min_final_cltv_expiry_delta(144)
+            .build_signed(|digest| secp.sign_ecdsa_recoverable(digest, &key))
+            .unwrap();
+        let raw_bolt11 = bolt11.to_string();
+
+        let overcharged = FailedBack::Overcharged {
+            withheld: Msat(2_000_000),
+            quoted: Msat(1_000_000),
+        };
+        let encoded_none = encode_invoice_record(&raw_bolt11, None);
+        assert_eq!(
+            decode_invoice_record(hash, &encoded_none),
+            Ok(InvoiceRecord {
+                bolt11: bolt11.clone(),
+                raw: raw_bolt11.clone(),
+                failure: None,
+            })
+        );
+        let encoded_failed = encode_invoice_record(&raw_bolt11, Some(overcharged));
+        assert_eq!(
+            decode_invoice_record(hash, &encoded_failed),
+            Ok(InvoiceRecord {
+                bolt11,
+                raw: raw_bolt11.clone(),
+                failure: Some(overcharged),
+            })
+        );
+
+        assert_eq!(
+            decode_invoice_record(hash, &[]),
+            Err(RecordDecodeError::Empty)
+        );
+        assert_eq!(
+            decode_invoice_record(hash, &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            Err(RecordDecodeError::UnsupportedVersion { found: 0, known: 1 })
+        );
+        assert_eq!(
+            decode_invoice_record(hash, &[2, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            Err(RecordDecodeError::UnsupportedVersion { found: 2, known: 1 })
+        );
+        assert!(matches!(
+            decode_invoice_record(hash, &[1, 0, 0]),
+            Err(RecordDecodeError::Truncated {
+                len: 3,
+                min_len: 10
+            })
+        ));
+        assert!(matches!(
+            decode_invoice_record(PaymentHash([0x99; 32]), &encoded_none),
+            Err(RecordDecodeError::MismatchedInvoiceHash {
+                expected,
+                recorded,
+            }) if *expected == PaymentHash([0x99; 32]) && *recorded == hash
+        ));
+
+        let mut trailing = encoded_none.clone();
+        trailing.push(0xaa);
+        assert_eq!(
+            decode_invoice_record(hash, &trailing),
+            Err(RecordDecodeError::TrailingBytes { count: 1 })
+        );
+
+        let mut bad_tag = encoded_none;
+        *bad_tag.last_mut().unwrap() = 2;
+        assert_eq!(
+            decode_invoice_record(hash, &bad_tag),
+            Err(RecordDecodeError::InvalidFailureTag { tag: 2 })
+        );
+
+        let mut bad_failure = vec![RECORD_VERSION];
+        bad_failure.extend_from_slice(&(raw_bolt11.len() as u64).to_be_bytes());
+        bad_failure.extend_from_slice(raw_bolt11.as_bytes());
+        bad_failure.push(1);
+        bad_failure.extend_from_slice(b"no_such_reason");
+        assert!(matches!(
+            decode_invoice_record(hash, &bad_failure),
+            Err(RecordDecodeError::UnknownFailedBack(err))
+                if matches!(&*err, NotFailedBack::Form(text) if text == "no_such_reason")
+        ));
+    }
+
+    #[test]
+    fn invoice_record_refuses_non_utf8_and_truncated_payloads() {
+        use ldk_node::bitcoin::secp256k1::{Secp256k1, SecretKey};
+        use ldk_node::lightning_invoice::{Currency, InvoiceBuilder};
+        use ldk_node::lightning_types::payment::PaymentSecret;
+
+        let secp = Secp256k1::new();
+        let key = SecretKey::from_slice(&[0x42; 32]).unwrap();
+        let hash = PaymentHash([0x55; 32]);
+        let raw_bolt11 = InvoiceBuilder::new(Currency::Regtest)
+            .description("kv test".to_string())
+            .payment_hash(hash)
+            .payment_secret(PaymentSecret([8; 32]))
+            .current_timestamp()
+            .min_final_cltv_expiry_delta(144)
+            .build_signed(|digest| secp.sign_ecdsa_recoverable(digest, &key))
+            .unwrap()
+            .to_string();
+
+        let mut bad_utf8_bolt11 = vec![RECORD_VERSION];
+        bad_utf8_bolt11.extend_from_slice(&2_u64.to_be_bytes());
+        bad_utf8_bolt11.extend_from_slice(&[0xff, 0xfe, 0]);
+        assert_eq!(
+            decode_invoice_record(hash, &bad_utf8_bolt11),
+            Err(RecordDecodeError::NotUtf8)
+        );
+
+        let mut bad_utf8_failure = vec![RECORD_VERSION];
+        bad_utf8_failure.extend_from_slice(&(raw_bolt11.len() as u64).to_be_bytes());
+        bad_utf8_failure.extend_from_slice(raw_bolt11.as_bytes());
+        bad_utf8_failure.extend_from_slice(&[1, 0xff]);
+        assert_eq!(
+            decode_invoice_record(hash, &bad_utf8_failure),
+            Err(RecordDecodeError::NotUtf8)
+        );
+
+        let mut truncated_body = vec![RECORD_VERSION];
+        truncated_body.extend_from_slice(&100_u64.to_be_bytes());
+        truncated_body.extend_from_slice(b"short");
+        assert_eq!(
+            decode_invoice_record(hash, &truncated_body),
+            Err(RecordDecodeError::Truncated {
+                len: 14,
+                min_len: 110,
+            })
+        );
+
+        let mut missing_tag = vec![RECORD_VERSION];
+        missing_tag.extend_from_slice(&(raw_bolt11.len() as u64).to_be_bytes());
+        missing_tag.extend_from_slice(raw_bolt11.as_bytes());
+        assert_eq!(
+            decode_invoice_record(hash, &missing_tag),
+            Err(RecordDecodeError::Truncated {
+                len: 9 + raw_bolt11.len(),
+                min_len: 10 + raw_bolt11.len(),
+            })
+        );
     }
 }

@@ -543,11 +543,7 @@ impl From<InvoiceError> for Problem {
         let problem = match &error {
             InvoiceError::ClaimInProgress { .. } => WalletProblem::ClaimInProgress,
             InvoiceError::Clock { .. } => WalletProblem::ClockBeforeEpoch,
-            InvoiceError::Corrupt { .. }
-            | InvoiceError::CorruptFailure { .. }
-            | InvoiceError::Mismatched { .. }
-            | InvoiceError::NotText { .. }
-            | InvoiceError::Store(_) => WalletProblem::InvoiceUnreadable,
+            InvoiceError::Kv(_) => WalletProblem::InvoiceUnreadable,
             InvoiceError::NotRunning { .. } | InvoiceError::Shutdown { .. } => {
                 WalletProblem::Stopping
             }
@@ -948,10 +944,13 @@ mod tests {
     fn an_invoice_made_but_not_recorded_says_so() {
         let details = Problem::from(ReceiveError::Record {
             payment_hash: tender_node::PaymentHash([1; 32]),
-            source: tender_node::StoreError::Newer {
-                path: "/wallet/wallet.sqlite".to_string(),
-                found: 2,
-                known: 1,
+            source: tender_node::KvError::Io {
+                operation: Box::new(tender_node::KvOperation::Write {
+                    primary: "tender".to_string(),
+                    secondary: "invoices".to_string(),
+                    key: "01".repeat(32),
+                }),
+                source: std::io::Error::other("disk full"),
             },
         })
         .details();
@@ -1015,5 +1014,34 @@ mod tests {
         .details();
         assert_eq!(details.status, 503);
         assert_eq!(details.kind, "/problems/claim-in-progress");
+    }
+
+    #[test]
+    fn an_invoice_record_with_an_unsupported_version_is_500_naming_record_and_version() {
+        let key = "07".repeat(32);
+        let details = Problem::from(InvoiceError::Kv(tender_node::KvError::CorruptRecord {
+            secondary: "invoices".to_string(),
+            key: key.clone(),
+            source: tender_node::RecordDecodeError::UnsupportedVersion { found: 2, known: 1 },
+        }))
+        .details();
+        assert_eq!(details.status, 500);
+        assert_eq!(details.kind, "/problems/invoice-unreadable");
+        assert!(
+            details
+                .causes
+                .iter()
+                .any(|cause| cause.contains(&format!("tender/invoices/{key}"))),
+            "{:?}",
+            details.causes
+        );
+        assert!(
+            details
+                .causes
+                .iter()
+                .any(|cause| cause.contains("version 2")),
+            "{:?}",
+            details.causes
+        );
     }
 }

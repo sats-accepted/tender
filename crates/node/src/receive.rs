@@ -16,7 +16,7 @@ use ldk_node::{Node, NodeError};
 use tender_core::amount::{Msat, Ppm};
 use tender_core::error::ErrorKind;
 use tender_core::fee_limit::MaxLiquidityFee;
-use tender_core::invoice::{Paid, deadline};
+use tender_core::invoice::Paid;
 use tender_core::quote::{PaymentSizes, Quote, Refusal, ToSelfDelaySupport, choose};
 use tender_core::to_self_delay::ToSelfDelay;
 use tokio::task::JoinError;
@@ -24,8 +24,8 @@ use tokio::task::JoinError;
 use tender_core::receive::{self, Inbound, Route, route};
 
 use crate::invoices;
-use crate::store::StoreError;
-use crate::{Channels, Wallet};
+use crate::kv::KvError;
+use crate::{Channels, Wallet, joined};
 
 /// How often a buy is tried, each time with fresh quotes, while the LSP does not answer or
 /// refuses: LDK Node's count for the quotes it chooses itself.
@@ -81,7 +81,7 @@ pub enum ReceiveError {
     Record {
         payment_hash: PaymentHash,
         #[source]
-        source: StoreError,
+        source: KvError,
     },
     #[error("making an invoice for {amount}: the runtime shut down")]
     Shutdown {
@@ -267,7 +267,7 @@ impl Wallet {
                 source,
             })?;
         // A channel that does not come back is refused, not replaced by a second one.
-        let shutdown = |source| ReceiveError::Shutdown { amount, source };
+        let shutdown = move |source| ReceiveError::Shutdown { amount, source };
         let channels = match self.channels().await.map_err(shutdown)? {
             Channels::None => Vec::new(),
             Channels::Unusable { waited } => return Err(ReceiveError::Unusable { amount, waited }),
@@ -287,36 +287,42 @@ impl Wallet {
         let route = route(amount, &inbound).map_err(|_| ReceiveError::AmountZero)?;
         let limit = self.max_liquidity_fee;
         let delay = self.our_to_self_delay;
-        let store = self.store.clone();
-        // Reserved before the blocking call so sending after recording never blocks or fails.
+        let kv = self.kv.clone();
+        let node = std::sync::Arc::clone(&self.node);
+        let handle = self.runtime.clone();
+        // Reserved before spawning so sending after recording never blocks or fails.
         let deadline_permit = self.events.reserve_deadline().await;
-        self.blocking(move |node| {
-            let invoice = match route {
-                Route::Channel => node
-                    .bolt11_payment()
-                    .receive(amount.0, &description, expiry_secs)
-                    .map_err(|source| match source {
-                        NodeError::NotRunning => ReceiveError::NotRunning { amount, source },
-                        source => ReceiveError::ChannelInvoice { amount, source },
-                    }),
-                Route::Lsps2 => bought(node, amount, &description, expiry_secs, limit, delay),
-            }?;
-            // In the same blocking call, so no dropped future leaves an invoice unrecorded or
-            // unwatched.
-            invoices::record(&store, &invoice).map_err(|source| ReceiveError::Record {
-                payment_hash: invoice.payment_hash(),
-                source,
-            })?;
+        // Detached on the wallet's runtime so dropping the caller's future never leaves an
+        // invoice created by LDK Node unrecorded or unwatched.
+        let task = self.runtime.spawn(async move {
+            let invoice = joined(handle.spawn_blocking(move || {
+                match route {
+                    Route::Channel => node
+                        .bolt11_payment()
+                        .receive(amount.0, &description, expiry_secs)
+                        .map_err(|source| match source {
+                            NodeError::NotRunning => ReceiveError::NotRunning { amount, source },
+                            source => ReceiveError::ChannelInvoice { amount, source },
+                        }),
+                    Route::Lsps2 => bought(&node, amount, &description, expiry_secs, limit, delay),
+                }
+            }))
+            .await
+            .map_err(shutdown)??;
+            let ends =
+                invoices::record(&kv, &invoice)
+                    .await
+                    .map_err(|source| ReceiveError::Record {
+                        payment_hash: invoice.payment_hash(),
+                        source,
+                    })?;
             // A loop that has ended leaves no permit and raises no event, which its end says.
-            if let (Some(permit), Some(ends)) =
-                (deadline_permit, invoice.expires_at().and_then(deadline))
-            {
+            if let (Some(permit), Some(ends)) = (deadline_permit, ends) {
                 permit.send(invoice.payment_hash(), ends);
             }
             Ok(invoice)
-        })
-        .await
-        .map_err(shutdown)?
+        });
+        joined(task).await.map_err(shutdown)?
     }
 }
 
@@ -605,10 +611,13 @@ mod tests {
             (
                 ReceiveError::Record {
                     payment_hash: PaymentHash([1; 32]),
-                    source: StoreError::Newer {
-                        path: "/wallet/wallet.sqlite".to_string(),
-                        found: 2,
-                        known: 1,
+                    source: KvError::Io {
+                        operation: Box::new(crate::kv::KvOperation::Write {
+                            primary: "tender".to_string(),
+                            secondary: "invoices".to_string(),
+                            key: "01".repeat(32),
+                        }),
+                        source: std::io::Error::other("disk full"),
                     },
                 },
                 ErrorKind::Internal,

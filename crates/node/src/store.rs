@@ -6,13 +6,11 @@ use std::fs::{self, OpenOptions, Permissions};
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::Mutex;
 
-use ldk_node::lightning_types::payment::PaymentHash;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::Connection;
 
 use crate::NetworkDir;
-use crate::wait::FailedBack;
 
 /// The store's file, in the data dir.
 pub(crate) const FILE: &str = "wallet.sqlite";
@@ -73,26 +71,13 @@ impl fmt::Display for Opening {
 /// What the store was asked to do.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Operation {
-    AddInvoice(PaymentHash),
-    ListInvoices,
     Migrate { from: u32, to: u32 },
-    ReadInvoice(PaymentHash),
-    SetInvoiceFailure(PaymentHash),
 }
 
 impl fmt::Display for Operation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::AddInvoice(payment_hash) => write!(f, "adding invoice {payment_hash}"),
-            Self::ListInvoices => f.write_str("listing the invoices"),
             Self::Migrate { from, to } => write!(f, "bringing schema {from} up to {to}"),
-            Self::ReadInvoice(payment_hash) => write!(f, "reading invoice {payment_hash}"),
-            Self::SetInvoiceFailure(payment_hash) => {
-                write!(
-                    f,
-                    "recording why a payment to invoice {payment_hash} failed"
-                )
-            }
         }
     }
 }
@@ -158,30 +143,9 @@ pub(crate) fn restrict_sqlite_files(
         .try_for_each(|(path, create)| owners(&path, create).map_err(|source| (path, source)))
 }
 
-/// An invoice's row as stored: bytes, for the reader to decode.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct InvoiceRow {
-    pub(crate) bolt11: Vec<u8>,
-    pub(crate) failure: Option<Vec<u8>>,
-}
-
-fn read_invoice_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<InvoiceRow> {
-    let bolt11 = row.get_ref(0)?.as_bytes()?.to_vec();
-    let failure = row.get_ref(1)?.as_bytes_or_null()?.map(<[u8]>::to_vec);
-    Ok(InvoiceRow { bolt11, failure })
-}
-
-/// What to write to an invoice row's `failure` column after reading it.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum FailureUpdate {
-    Keep,
-    Set(Option<FailedBack>),
-}
-
 /// The wallet's store, open; its calls block.
 pub(crate) struct Store {
-    path: PathBuf,
-    connection: Mutex<Connection>,
+    _connection: Mutex<Connection>,
 }
 
 impl Store {
@@ -243,128 +207,7 @@ impl Store {
             transaction.commit().map_err(migrated)?;
         }
         Ok(Self {
-            path,
-            connection: Mutex::new(connection),
-        })
-    }
-
-    fn connection(&self) -> MutexGuard<'_, Connection> {
-        // A panic mid-call leaves no transaction open: an unfinished one rolls back on drop.
-        self.connection
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn query_error(&self, operation: Operation, source: rusqlite::Error) -> StoreError {
-        StoreError::Query {
-            path: self.path.display().to_string(),
-            operation,
-            source: Box::new(source),
-        }
-    }
-
-    /// Runs `query` on the connection for `operation`.
-    fn run<T>(
-        &self,
-        operation: Operation,
-        query: impl FnOnce(&Connection) -> rusqlite::Result<T>,
-    ) -> Result<T, StoreError> {
-        let connection = self.connection();
-        query(&connection).map_err(|source| self.query_error(operation, source))
-    }
-
-    /// Records the invoice `bolt11` the wallet made for `payment_hash`; one already recorded
-    /// for it is an error.
-    pub(crate) fn add_invoice(
-        &self,
-        payment_hash: PaymentHash,
-        bolt11: &str,
-    ) -> Result<(), StoreError> {
-        self.run(Operation::AddInvoice(payment_hash), |connection| {
-            connection
-                .prepare_cached("INSERT INTO invoices (payment_hash, bolt11) VALUES (?1, ?2)")?
-                .execute(params![payment_hash.0, bolt11])
-                .map(drop)
-        })
-    }
-
-    /// The BOLT11 text of the invoice for `payment_hash`, and the failure recorded with it.
-    pub(crate) fn invoice(
-        &self,
-        payment_hash: PaymentHash,
-    ) -> Result<Option<InvoiceRow>, StoreError> {
-        self.run(Operation::ReadInvoice(payment_hash), |connection| {
-            connection
-                .prepare_cached("SELECT bolt11, failure FROM invoices WHERE payment_hash = ?1")?
-                .query_row(params![payment_hash.0], read_invoice_row)
-                .optional()
-        })
-    }
-
-    /// Reads the invoice row for `payment_hash` and conditionally updates its `failure` under one
-    /// connection lock.
-    pub(crate) fn update_invoice_failure(
-        &self,
-        payment_hash: PaymentHash,
-        decide: impl FnOnce(Option<InvoiceRow>) -> FailureUpdate,
-    ) -> Result<(), StoreError> {
-        let connection = self.connection();
-        let row = connection
-            .prepare_cached("SELECT bolt11, failure FROM invoices WHERE payment_hash = ?1")
-            .and_then(|mut stmt| {
-                stmt.query_row(params![payment_hash.0], read_invoice_row)
-                    .optional()
-            })
-            .map_err(|source| self.query_error(Operation::ReadInvoice(payment_hash), source))?;
-        let FailureUpdate::Set(failure) = decide(row) else {
-            return Ok(());
-        };
-        let failure = failure.map(|failure| failure.to_string());
-        connection
-            .prepare_cached("UPDATE invoices SET failure = ?2 WHERE payment_hash = ?1")
-            .and_then(|mut stmt| stmt.execute(params![payment_hash.0, failure]))
-            .map(drop)
-            .map_err(|source| self.query_error(Operation::SetInvoiceFailure(payment_hash), source))
-    }
-
-    /// Runs `sql` as it is, for a test to write what the wallet never would.
-    #[cfg(test)]
-    pub(crate) fn execute(&self, sql: &str) {
-        self.run(Operation::ListInvoices, |connection| {
-            connection.execute_batch(sql)
-        })
-        .unwrap();
-    }
-
-    /// Inserts `rows` into `invoices` in one transaction; panics on error.
-    #[cfg(test)]
-    pub(crate) fn seed_invoices(&self, rows: &[(PaymentHash, String)]) {
-        self.run(Operation::ListInvoices, |connection| {
-            let tx = connection.unchecked_transaction()?;
-            {
-                let mut stmt =
-                    tx.prepare("INSERT INTO invoices (payment_hash, bolt11) VALUES (?1, ?2)")?;
-                rows.iter().try_for_each(|(hash, bolt11)| {
-                    stmt.execute(params![hash.0, bolt11]).map(drop)
-                })?;
-            }
-            tx.commit()
-        })
-        .unwrap();
-    }
-
-    /// Every invoice row the wallet made, keyed by its payment hash.
-    pub(crate) fn all_invoices(&self) -> Result<Vec<(PaymentHash, InvoiceRow)>, StoreError> {
-        self.run(Operation::ListInvoices, |connection| {
-            connection
-                .prepare_cached("SELECT payment_hash, bolt11, failure FROM invoices")?
-                .query_map([], |row| {
-                    let hash = PaymentHash(row.get::<_, [u8; 32]>(0)?);
-                    let bolt11 = row.get_ref(1)?.as_bytes()?.to_vec();
-                    let failure = row.get_ref(2)?.as_bytes_or_null()?.map(<[u8]>::to_vec);
-                    Ok((hash, InvoiceRow { bolt11, failure }))
-                })?
-                .collect()
+            _connection: Mutex::new(connection),
         })
     }
 }
@@ -374,21 +217,11 @@ mod tests {
     use super::*;
     use crate::temp_data_dir::TempDataDir;
 
-    const HASH: PaymentHash = PaymentHash([7; 32]);
-    const OTHER: FailedBack = FailedBack::Refused(crate::wait::Refusal::Other);
-
     /// A data dir as the lock leaves it, made.
     fn made(test: &str) -> TempDataDir {
         let dir = TempDataDir::new(test);
         fs::create_dir_all(dir.0.as_ref()).unwrap();
         dir
-    }
-
-    fn row(bolt11: &[u8], failure: Option<&[u8]>) -> InvoiceRow {
-        InvoiceRow {
-            bolt11: bolt11.to_vec(),
-            failure: failure.map(<[u8]>::to_vec),
-        }
     }
 
     #[test]
@@ -400,35 +233,6 @@ mod tests {
     #[test]
     fn a_schema_newer_than_the_wallets_is_refused() {
         assert_eq!(pending(KNOWN + 1), Err(Newer { found: KNOWN + 1 }));
-    }
-
-    #[test]
-    fn a_store_opened_again_keeps_what_it_holds() {
-        let dir = made("store-reopen");
-        Store::open(&dir.0)
-            .unwrap()
-            .add_invoice(HASH, "lnbcrt1")
-            .unwrap();
-        let store = Store::open(&dir.0).unwrap();
-        assert_eq!(store.invoice(HASH).unwrap(), Some(row(b"lnbcrt1", None)));
-        assert_eq!(
-            store.all_invoices().unwrap(),
-            [(HASH, row(b"lnbcrt1", None))]
-        );
-    }
-
-    #[test]
-    fn an_invoice_already_recorded_is_not_recorded_again() {
-        let dir = made("store-twice");
-        let store = Store::open(&dir.0).unwrap();
-        store.add_invoice(HASH, "lnbcrt1").unwrap();
-        assert!(matches!(
-            store.add_invoice(HASH, "lnbcrt2"),
-            Err(StoreError::Query {
-                operation: Operation::AddInvoice(HASH),
-                ..
-            })
-        ));
     }
 
     #[test]
@@ -444,41 +248,9 @@ mod tests {
             }
             fs::set_permissions(path, Permissions::from_mode(0o644)).unwrap();
         }
-        let store = Store::open(&dir.0).unwrap();
-        store.add_invoice(HASH, "lnbcrt1").unwrap();
+        let _store = Store::open(&dir.0).unwrap();
         assert_eq!(mode(&path), 0o600);
         assert_eq!(mode(&wal), 0o600);
-    }
-
-    #[test]
-    fn a_failure_is_set_and_cleared_on_its_invoice() {
-        let dir = made("store-failure");
-        let store = Store::open(&dir.0).unwrap();
-        store.add_invoice(HASH, "lnbcrt1").unwrap();
-        store
-            .update_invoice_failure(HASH, |found| {
-                assert_eq!(found, Some(row(b"lnbcrt1", None)));
-                FailureUpdate::Set(Some(OTHER))
-            })
-            .unwrap();
-        assert_eq!(
-            store.invoice(HASH).unwrap(),
-            Some(row(b"lnbcrt1", Some(b"other")))
-        );
-        store
-            .update_invoice_failure(HASH, |found| {
-                assert_eq!(found, Some(row(b"lnbcrt1", Some(b"other"))));
-                FailureUpdate::Keep
-            })
-            .unwrap();
-        assert_eq!(
-            store.invoice(HASH).unwrap(),
-            Some(row(b"lnbcrt1", Some(b"other")))
-        );
-        store
-            .update_invoice_failure(HASH, |_| FailureUpdate::Set(None))
-            .unwrap();
-        assert_eq!(store.invoice(HASH).unwrap(), Some(row(b"lnbcrt1", None)));
     }
 
     #[test]

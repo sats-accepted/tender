@@ -23,7 +23,6 @@ use crate::Wallet;
 use crate::invoices::{self, BatchExpiry, Change, Expiry, ExpiryBatchError, RecordError};
 use crate::kv::KvStore;
 use crate::pay::Reason;
-use crate::store::Store;
 
 /// How many events a subscriber may fall behind before it is told it has.
 const BACKLOG: usize = 256;
@@ -258,12 +257,6 @@ pub enum Unhandled {
         #[source]
         source: RecordError,
     },
-    #[error("recording what changed for payment {payment_hash}: its task did not finish")]
-    RecordUnfinished {
-        payment_hash: PaymentHash,
-        #[source]
-        source: JoinError,
-    },
 }
 
 /// Something that changed in the wallet; what it now is, its reads say.
@@ -382,7 +375,7 @@ pub(crate) struct Events {
 }
 
 impl Events {
-    pub(crate) fn start(runtime: &Handle, node: Arc<Node>, kv: KvStore, store: Arc<Store>) -> Self {
+    pub(crate) fn start(runtime: &Handle, node: Arc<Node>, kv: KvStore) -> Self {
         let end = Arc::new(OnceLock::new());
         // The loop holds the only senders, so however it ends, every subscriber sees it.
         let (sender, template) = broadcast::channel(BACKLOG);
@@ -390,15 +383,7 @@ impl Events {
         let (deadlines, mut new_deadlines) = mpsc::channel(DEADLINE_CAPACITY);
         let handling = sender.clone();
         let work = runtime.spawn(async move {
-            handle(
-                &node,
-                &kv,
-                &store,
-                &handling,
-                &mut stopping,
-                &mut new_deadlines,
-            )
-            .await
+            handle(&node, &kv, &handling, &mut stopping, &mut new_deadlines).await
         });
         let task = runtime.spawn(run(work, sender, Arc::clone(&end)));
         Self {
@@ -452,7 +437,7 @@ async fn reserve(sender: &mpsc::Sender<(PaymentHash, Duration)>) -> Option<Deadl
 }
 
 /// Writes what `event` changes in the wallet's own records.
-async fn record(kv: &KvStore, store: &Arc<Store>, event: WalletEvent) -> Result<(), Unhandled> {
+async fn record(kv: &KvStore, event: WalletEvent) -> Result<(), Unhandled> {
     let (payment_hash, change) = match event {
         WalletEvent::FailedBack {
             payment_hash,
@@ -476,15 +461,8 @@ async fn record(kv: &KvStore, store: &Arc<Store>, event: WalletEvent) -> Result<
         }
         WalletEvent::PaymentReceived { payment_hash } => (payment_hash, Change::Received),
     };
-    let store = Arc::clone(store);
-    // A panic is kept as the loop's end, not resumed, so the end says why.
-    Handle::current()
-        .spawn_blocking(move || invoices::change(&store, payment_hash, change))
+    invoices::change(kv, payment_hash, change)
         .await
-        .map_err(|source| Unhandled::RecordUnfinished {
-            payment_hash,
-            source,
-        })?
         .map_err(|source| Unhandled::Record {
             payment_hash,
             source,
@@ -530,7 +508,7 @@ fn apply_expiry_batch(
 /// unpaid.
 async fn expire(
     node: &Arc<Node>,
-    store: &Arc<Store>,
+    kv: &KvStore,
     deadlines: &mut Deadlines<PaymentHash>,
     sender: &broadcast::Sender<WalletEvent>,
 ) -> Result<(), Unhandled> {
@@ -538,10 +516,13 @@ async fn expire(
     if due.is_empty() {
         return Ok(());
     }
-    let (node, store) = (Arc::clone(node), Arc::clone(store));
+    let (node, kv) = (Arc::clone(node), kv.clone());
     let due_for_task = due.clone();
-    let batch = Handle::current()
-        .spawn_blocking(move || invoices::expired_batch(&node, &store, &due_for_task))
+    let handle = Handle::current();
+    let batch = handle
+        .spawn_blocking(move || {
+            Handle::current().block_on(invoices::expired_batch(&node, &kv, &due_for_task))
+        })
         .await
         .map_err(|source| Unhandled::ExpiryUnfinished {
             payment_hashes: due,
@@ -554,15 +535,16 @@ async fn expire(
 async fn handle(
     node: &Arc<Node>,
     kv: &KvStore,
-    store: &Arc<Store>,
     sender: &broadcast::Sender<WalletEvent>,
     stop: &mut watch::Receiver<bool>,
     new_deadlines: &mut mpsc::Receiver<(PaymentHash, Duration)>,
 ) -> Result<(), Unhandled> {
     let mut deadlines = Deadlines::default();
-    let (loading, open, at) = (Arc::clone(node), Arc::clone(store), now()?);
+    let (loading, loading_kv, at) = (Arc::clone(node), kv.clone(), now()?);
     Handle::current()
-        .spawn_blocking(move || invoices::open_deadlines(&loading, &open, at))
+        .spawn_blocking(move || {
+            Handle::current().block_on(invoices::open_deadlines(&loading, &loading_kv, at))
+        })
         .await
         .map_err(Unhandled::OpenUnfinished)?
         .map_err(Unhandled::Open)?
@@ -570,7 +552,7 @@ async fn handle(
         .for_each(|(payment_hash, deadline)| deadlines.add(payment_hash, deadline));
     loop {
         // First on every pass, so a run of ready events cannot hold an expiry back.
-        expire(node, store, &mut deadlines, sender).await?;
+        expire(node, kv, &mut deadlines, sender).await?;
         let wait = deadlines.wait(now()?);
         // Told to stop only between events, so no record is half done when the node stops.
         let event = tokio::select! {
@@ -588,7 +570,7 @@ async fn handle(
                 deadlines.remove(payment_hash);
             }
             // Recorded first, so a subscriber reading on the event finds it.
-            record(kv, store, event).await?;
+            record(kv, event).await?;
             // None subscribed is no failure: what changed is in the store.
             let _ = sender.send(event);
         }
@@ -997,11 +979,7 @@ mod tests {
     #[test]
     fn payment_failed_stops_without_overwriting_an_undecodable_send_failure() {
         use crate::kv::{self, KvError, RecordDecodeError};
-        use crate::temp_data_dir::TempDataDir;
 
-        let dir = TempDataDir::new("wait-corrupt-send");
-        std::fs::create_dir_all(dir.0.as_ref()).unwrap();
-        let store = Arc::new(Store::open(&dir.0).unwrap());
         let kv = KvStore::in_memory();
         let key = kv::payment_hash_key(HASH);
         let raw = [&[2_u8], b"route_not_found".as_slice()].concat();
@@ -1015,7 +993,6 @@ mod tests {
                 .unwrap();
             let err = record(
                 &kv,
-                &store,
                 WalletEvent::PaymentFailed {
                     payment_hash: HASH,
                     reason: Reason(Some(PaymentFailureReason::RouteNotFound)),

@@ -188,7 +188,7 @@ existing state (which would trigger an LSP force-close, spec 02).
   |---|---|---|---|
   | `""` | `schema_version` | Version byte (`1`), schema version integer (`1`), canonical network name | Permanent |
   | `""` | `migration` | Version byte (`1`), `from_version` and `to_version` integers | Present only while migrating |
-  | `invoices` | `<payment_hash_hex>` (64 lowercase hex) | Version byte (`1`), BOLT11 text, optional latest failed-back reason (reason code, plus withheld and quoted msat for `lsp_overcharged`; spec 01, The API) | Permanent |
+  | `invoices` | `<payment_hash_hex>` (64 lowercase hex) | Version byte (`1`), 8-byte big-endian BOLT11 byte length, BOLT11 UTF-8 text, 1-byte failure tag (`0` absent, `1` present), optional UTF-8 latest failed-back reason (reason code, plus withheld and quoted msat for `lsp_overcharged`; spec 01, The API) | Permanent |
   | `open_invoices` | `<payment_hash_hex>` (64 lowercase hex) | Version byte (`1`), 8-byte big-endian Unix timestamp (seconds) of expiry deadline (`expires_at + 4 h`, spec 01) | Removed when paid or expired |
   | `sends` | `<payment_hash_hex>` (64 lowercase hex) | Version byte (`1`), latest send failure reason code | Removed on retry |
   | `splice_ins` | `<user_splice_id_hex>` | Version byte (`1`), active splice-in record (spec 03, Records and restarts) | Removed once locked or failed |

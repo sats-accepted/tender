@@ -6,7 +6,7 @@ use std::os::unix::fs::DirBuilderExt;
 
 use crate::NetworkDir;
 
-/// The file whose lock makes a wallet the data dir's only one; beside the wallet's records.
+/// The file whose lock makes a wallet the data dir's only one; beside LDK Node's local store.
 pub(crate) const LOCK_FILE: &str = "wallet.lock";
 
 #[derive(Debug, thiserror::Error)]

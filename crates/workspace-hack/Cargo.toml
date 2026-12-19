@@ -17,10 +17,9 @@ categories = ["cryptography::cryptocurrencies"]
 bip39 = { version = "3", features = ["rand", "zeroize"] }
 bitcoin_hashes = { version = "0.14", features = ["io", "serde"] }
 bitflags = { version = "2", default-features = false, features = ["std"] }
-hashbrown = { version = "0.17", default-features = false, features = ["default-hasher"] }
 hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["http1", "server", "service", "tokio"] }
-ldk-node = { git = "https://github.com/amackillop/ldk-node", rev = "f6de70486217a1bf7e150897f59a170ddb070aff", default-features = false, features = ["aws-lc-rs", "chain-esplora", "storage-sqlite", "storage-vss"] }
+ldk-node = { git = "https://github.com/amackillop/ldk-node", rev = "f6de70486217a1bf7e150897f59a170ddb070aff", default-features = false, features = ["aws-lc-rs", "chain-esplora", "storage-sqlite-bundled", "storage-vss"] }
 memchr = { version = "2" }
 num-traits = { version = "0.2", default-features = false, features = ["std"] }
 percent-encoding = { version = "2" }
@@ -44,7 +43,6 @@ syn-f595c2ba2a3f28df = { package = "syn", version = "2", features = ["extra-trai
 [target.aarch64-apple-darwin.dependencies]
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "client-proxy"] }
 libc = { version = "0.2" }
-libsqlite3-sys = { version = "0.39", features = ["bundled"] }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
 
 [target.aarch64-apple-darwin.build-dependencies]
@@ -53,7 +51,6 @@ libc = { version = "0.2" }
 [target.aarch64-unknown-linux-gnu.dependencies]
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "client-proxy"] }
 libc = { version = "0.2" }
-libsqlite3-sys = { version = "0.39", features = ["bundled"] }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
 
 [target.aarch64-unknown-linux-gnu.build-dependencies]
@@ -62,7 +59,6 @@ libc = { version = "0.2" }
 [target.x86_64-apple-darwin.dependencies]
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "client-proxy"] }
 libc = { version = "0.2" }
-libsqlite3-sys = { version = "0.39", features = ["bundled"] }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
 
 [target.x86_64-apple-darwin.build-dependencies]
@@ -71,7 +67,6 @@ libc = { version = "0.2" }
 [target.x86_64-unknown-linux-gnu.dependencies]
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "client-proxy"] }
 libc = { version = "0.2" }
-libsqlite3-sys = { version = "0.39", features = ["bundled"] }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
 
 [target.x86_64-unknown-linux-gnu.build-dependencies]

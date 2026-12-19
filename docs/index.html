@@ -311,7 +311,7 @@ API.</p>
 <text x="35" y="56">tenderd</text>
 <rect x="40" y="70" width="260" height="50" rx="4" class="box core"/>
 <text x="170" y="91" text-anchor="middle">tender-node + tender-core</text>
-<text x="170" y="108" text-anchor="middle" class="small">event loop, wallet.sqlite</text>
+<text x="170" y="108" text-anchor="middle" class="small">event loop, tender namespace</text>
 <rect x="40" y="132" width="260" height="46" rx="4" class="box"/>
 <text x="170" y="153" text-anchor="middle">LDK Node</text>
 <text x="170" y="169" text-anchor="middle" class="small">channel, store, chain sync</text>
@@ -362,8 +362,8 @@ loop again (<a href="../crates/node/src/follow.rs"><code>follow.rs</code></a>,
 <p><strong>tenderd</strong> reads flags, each settable by a <code>TENDER_*</code> variable, and
 no file. The network, <code>regtest</code> or <code>signet</code>, has no default
 (<code class="commit">10fb28d</code>), and each network's wallet lives in a directory of its own,
-<code>&lt;data_dir&gt;/&lt;network&gt;/</code>, with its lock, mnemonic, <code>wallet.sqlite</code>,
-and LDK Node's store, <code>ldk_node_data.sqlite</code>, and log (<code class="commit">afa155d</code>,
+<code>&lt;data_dir&gt;/&lt;network&gt;/</code>, with its lock, mnemonic, <code>store.mode</code>,
+LDK Node's store, <code>ldk_node_data.sqlite</code>, and log (<code class="commit">afa155d</code>,
 <code class="commit">292823c</code>;
 <a href="../specs/01-surfaces.md#the-data-dir">spec 01, The data dir</a>). Before its first run,
 <code>tenderd init</code> creates that network's BIP39 mnemonic (mode 0400) or
@@ -410,8 +410,8 @@ refusal of <a href="#s-other-network">another network's invoice</a> cannot tell 
 either (<a href="../specs/00-overview.md#boundaries">spec 00, Boundaries</a>,
 <code class="commit">5730ca3</code>).</dd>
 <dt id="s-nfs">A data dir on a network filesystem is refused, or worse.</dt>
-<dd>Both <code>wallet.sqlite</code> (today's code) and LDK Node's <code>ldk_node_data.sqlite</code>
-open in SQLite WAL mode with <code>synchronous = FULL</code> and refuse to open if either cannot be
+<dd>LDK Node's <code>ldk_node_data.sqlite</code>
+opens in SQLite WAL mode with <code>synchronous = FULL</code> and refuses to open if either cannot be
 confirmed. WAL requires shared memory and reliable file locking, which a network filesystem does not
 provide; because channel monitors live in <code>ldk_node_data.sqlite</code>, a broken network
 filesystem puts funds as well as records at risk. Over NFS, <code>flock</code> is also emulated with
@@ -508,14 +508,15 @@ and no record. The wallet's fork of LDK Node adds the event, <code>PaymentReceiv
 withheld and the fee quoted (<code class="commit">595ed1c</code>,
 <code class="commit">05ff2d1</code>, <code class="commit">d09ac43</code>).</p>
 <p><strong>The record.</strong> LDK Node keeps no record of an invoice until a payment to it
-is claimable, so the wallet records each invoice it makes in the same blocking call that makes it,
-and tells the event loop to watch its deadline (<a href="../crates/node/src/store.rs"><code>store.rs</code></a>).
+is claimable, so the wallet records each invoice it makes in <code>tender/open_invoices</code>
+and <code>tender/invoices</code> inside LDK Node's shared <code>PaginatedKVStore</code>
+(<a href="../crates/node/src/kv.rs"><code>kv.rs</code></a>,
+<a href="../crates/node/src/invoices.rs"><code>invoices.rs</code></a>),
+and tells the event loop to watch its deadline.
 <code>GET /invoices/{hash}</code> reads that record, with why its latest payment was failed back
-while it is open; LDK Node's payment store says whether it was paid. Today's code keeps those
-records in <code>wallet.sqlite</code> in the network's directory (<code class="commit">06dd937</code>);
-<a href="../specs/04-store.md">spec 04</a> moves them into the node's <code>PaginatedKVStore</code>
-under primary namespace <code>tender</code>, reversing <code class="commit">7740303</code>
-(<a href="#d-store">Decisions</a>).</p>
+while it is open; <code>Node::inbound_payment_by_hash</code> says whether it was paid or has a
+claim in progress (<a href="../specs/04-store.md">spec 04</a>, reversing
+<code class="commit">7740303</code>, <a href="#d-store">Decisions</a>).</p>
 <p><strong>On the harness</strong> the LSP charges 1% and opens twice the
 capacity the payment needs. A first receive of 50,000
 sat arrives as 49,500 with 500 withheld, over one zero-conf channel with zero-fee
@@ -1189,9 +1190,9 @@ event loop); a second wallet-owned store trait; automatic takeover on VSS TTL
 expiry; halting on <code>RenewLease</code> timeout; sending <code>global_version</code> per write
 (serializing unrelated non-money writes); relying on <code>global_version</code> alone without
 <code>lease_epoch</code>; user-configured VSS <code>store_id</code>; enforcing one instance by
-convention; a second VSS <code>store_id</code>; and the host's system SQLite. Today's code already
-runs LDK Node's SQLite store (<code>ldk_node_data.sqlite</code>, <code class="commit">292823c</code>)
-and still keeps <code>wallet.sqlite</code> beside it, and <code>tenderd</code> offers no VSS
+convention; a second VSS <code>store_id</code>; and the host's system SQLite. Today's code runs LDK Node's bundled SQLite store
+(<code>ldk_node_data.sqlite</code>) with wallet records in the <code>tender</code> namespace,
+and <code>tenderd</code> offers no VSS yet
 (<a href="../specs/04-store.md#motivation">spec 04</a>,
 <a href="../specs/05-vss-lease.md#motivation">spec 05</a>,
 <a href="../specs/06-freshness.md#motivation">spec 06</a>).</p>

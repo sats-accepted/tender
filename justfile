@@ -198,7 +198,7 @@ test:
 test-one name:
     cargo test --workspace {{quote(name)}}
 
-# Benchmark SqliteStore + wallet.sqlite scaling at P = 100, 1_000, 5_000
+# Benchmark SqliteStore + tender namespace scaling at P = 100, 1_000, 5_000
 bench-store:
     cargo test --release -p tender-node bench::store_scaling -- --ignored --nocapture --test-threads=1
 

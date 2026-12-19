@@ -245,8 +245,8 @@ fn bought(
 
 impl Wallet {
     /// An invoice for `amount`: over a channel with room for it, or else through a JIT
-    /// channel bought only within the wallet's liquidity-fee limit. It is recorded in the data
-    /// dir before it is returned.
+    /// channel bought only within the wallet's liquidity-fee limit. It is recorded in the
+    /// wallet's store before it is returned.
     ///
     /// # Errors
     ///

@@ -15,12 +15,12 @@ mod pay;
 mod receive;
 mod settings;
 mod status;
-mod store;
 mod store_mode;
 #[cfg(test)]
 mod temp_data_dir;
 mod wait;
 
+#[cfg(feature = "storage-sqlite")]
 use std::mem;
 use std::panic::resume_unwind;
 use std::sync::Arc;
@@ -56,8 +56,6 @@ pub use settings::{
     SettingsError, TxPrevoutBudget,
 };
 pub use status::{GraphSize, StatusError, SyncTimes, WalletStatus};
-use store::Store;
-pub use store::StoreError;
 pub use store_mode::{StoreBackend, StoreModeError, StoreModeParseError, StoreModeState};
 pub use tender_core::error::ErrorKind;
 use tender_core::fee_limit::{MaxLiquidityFee, MaxRoutingFee};
@@ -85,6 +83,11 @@ pub enum StartError {
         #[source]
         source: std::io::Error,
     },
+    #[error(
+        "starting with a host store requires an explicit log sink (LogSink::Facade or \
+         LogSink::File with a path)"
+    )]
+    DefaultLogSinkWithStore,
     #[error(transparent)]
     Kv(KvError),
     #[error("legacy filesystem store at {path} exists without {sqlite_path}; move {path} aside")]
@@ -133,25 +136,15 @@ pub enum StartError {
         source: NodeError,
     },
     #[error(transparent)]
-    Store(StoreError),
-    #[error(transparent)]
     StoreMode(StoreModeError),
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum StopError {
-    #[error("stopping the node in {data_dir}")]
-    Node {
-        data_dir: NetworkDir,
-        #[source]
-        source: NodeError,
-    },
-    #[error("stopping the node in {data_dir}: the runtime shut down")]
-    Shutdown {
-        data_dir: NetworkDir,
-        #[source]
-        source: JoinError,
-    },
+    #[error("stopping the node")]
+    Node(#[source] NodeError),
+    #[error("stopping the node: the runtime shut down")]
+    Shutdown(#[source] JoinError),
 }
 
 /// The network as LDK Node and `bitcoin` name it, such as for a `VssStoreBuilder`.
@@ -228,9 +221,7 @@ fn esplora_sync_config(
 /// begins the shutdown.
 pub struct Wallet {
     network: Network,
-    data_dir: NetworkDir,
     kv: KvStore,
-    _store: Store,
     lsp: PublicKey,
     our_to_self_delay: ToSelfDelay,
     max_liquidity_fee: MaxLiquidityFee,
@@ -347,9 +338,42 @@ fn promote_sqlite_ready(dir: &NetworkDir, state: StoreModeState) -> Result<(), S
 }
 
 #[cfg(feature = "storage-sqlite")]
+fn owners(path: &std::path::Path, create: bool) -> std::io::Result<()> {
+    use std::fs::{self, OpenOptions, Permissions};
+    use std::io::ErrorKind as IoErrorKind;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    if create {
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(path)?;
+    }
+    match fs::set_permissions(path, Permissions::from_mode(0o600)) {
+        Err(error) if !create && error.kind() == IoErrorKind::NotFound => Ok(()),
+        set => set,
+    }
+}
+
+/// Creates `file` in `data_dir` if absent and sets mode 0600 on it and its SQLite sidecars.
+#[cfg(feature = "storage-sqlite")]
+pub(crate) fn restrict_sqlite_files(
+    data_dir: &NetworkDir,
+    file: &str,
+) -> Result<(), (std::path::PathBuf, std::io::Error)> {
+    [(data_dir.file(file), true)]
+        .into_iter()
+        .chain(
+            ["-wal", "-shm", "-journal"].map(|end| (data_dir.file(&format!("{file}{end}")), false)),
+        )
+        .try_for_each(|(path, create)| owners(&path, create).map_err(|source| (path, source)))
+}
+
+#[cfg(feature = "storage-sqlite")]
 fn restrict_node_sqlite(dir: &NetworkDir) -> Result<(), StartError> {
     let file = ldk_node::io::sqlite_store::SQLITE_DB_FILE_NAME;
-    store::restrict_sqlite_files(dir, file).map_err(|(path, source)| StartError::NodeStoreMode {
+    restrict_sqlite_files(dir, file).map_err(|(path, source)| StartError::NodeStoreMode {
         path: path.display().to_string(),
         source,
     })
@@ -536,50 +560,47 @@ impl Wallet {
             let dir = settings.dir();
             let lock = lock::locked(&dir).map_err(StartError::Lock)?;
             let mode_state = prepare_sqlite_dir(&dir)?;
-            let store = Store::open(&dir).map_err(StartError::Store)?;
             restrict_node_sqlite(&dir)?;
             let sqlite = open_sqlite_store(&dir)?;
             // Held until the process ends: SqliteStore's StoreRuntime::Drop does not drain writes.
             mem::forget(lock);
-            let started = build_and_start(
+            build_and_start(
                 settings,
                 &mnemonic,
                 &handle,
                 sqlite,
                 mode_state == StoreModeState::Ready,
                 || promote_sqlite_ready(&dir, mode_state),
-            )?;
-            Ok((started, store))
+            )
         })
         .await
     }
 
-    /// Builds the node from `settings` and `mnemonic`, with `store` as LDK Node's store, and
-    /// starts it on `runtime`, which must be multi-threaded with its drivers enabled: LDK Node
-    /// and the wallet's event loop run on it. The host builds `store`, such as an
-    /// `io::vss_store::VssStore` from [`Mnemonic::entropy`]; `mnemonic` is the one it was first
-    /// written with. The lock covers the data dir, which still holds the wallet's records, not
-    /// `store`.
+    /// Builds the node from `settings` and `mnemonic`, with `store` as LDK Node's and Tender's
+    /// shared `PaginatedKVStore`, and starts it on `runtime`, which must be multi-threaded with
+    /// its drivers enabled: LDK Node and the wallet's event loop run on it. The host builds
+    /// `store`, such as an `io::vss_store::VssStore` from [`Mnemonic::entropy`]; `mnemonic` is
+    /// the one it was first written with.
+    ///
+    /// Opens no data dir, lock file, or SQLite database, and requires an explicit [`LogSink`]
+    /// (`LogSink::Facade` or `LogSink::File` with a path).
     ///
     /// # Errors
     ///
-    /// The runtime is not multi-threaded or shuts down, the data dir cannot be created or
-    /// locked or another wallet holds it, the `tender` namespace schema check or startup repair
-    /// fails, or LDK Node fails to build or start.
+    /// `settings.log` is `LogSink::File` with no path, the runtime is not multi-threaded or
+    /// shuts down, the `tender` namespace schema check or startup repair fails, or LDK Node
+    /// fails to build or start.
     pub async fn start_with_store<S: PaginatedKVStore + Send + Sync + 'static>(
         settings: &Settings,
         mnemonic: Mnemonic,
         store: S,
         runtime: Handle,
     ) -> Result<Self, StartError> {
+        if matches!(settings.log, LogSink::File { path: None, .. }) {
+            return Err(StartError::DefaultLogSinkWithStore);
+        }
         Self::launched(settings, runtime, move |settings, handle| {
-            let dir = settings.dir();
-            let lock = lock::locked(&dir).map_err(StartError::Lock)?;
-            let wallet_store = Store::open(&dir).map_err(StartError::Store)?;
-            // Held until the process ends: from the build on, a store write can outlive the node.
-            mem::forget(lock);
-            let started = build_and_start(settings, &mnemonic, &handle, store, false, || Ok(()))?;
-            Ok((started, wallet_store))
+            build_and_start(settings, &mnemonic, &handle, store, false, || Ok(()))
         })
         .await
     }
@@ -587,20 +608,17 @@ impl Wallet {
     async fn launched(
         settings: &Settings,
         runtime: Handle,
-        start: impl FnOnce(&Settings, Handle) -> Result<(Started, Store), StartError> + Send + 'static,
+        start: impl FnOnce(&Settings, Handle) -> Result<Started, StartError> + Send + 'static,
     ) -> Result<Self, StartError> {
         let flavor = runtime.runtime_flavor();
         if flavor != RuntimeFlavor::MultiThread {
             return Err(StartError::Runtime { flavor });
         }
-        let (
-            Started {
-                node,
-                kv,
-                initial_deadlines,
-            },
-            store,
-        ) = {
+        let Started {
+            node,
+            kv,
+            initial_deadlines,
+        } = {
             let settings = settings.clone();
             let handle = runtime.clone();
             joined(runtime.spawn_blocking(move || start(&settings, handle)))
@@ -614,9 +632,7 @@ impl Wallet {
         let events = Events::start(&runtime, Arc::clone(&node), kv.clone(), initial_deadlines);
         Ok(Self {
             network: settings.network,
-            data_dir: settings.dir(),
             kv,
-            _store: store,
             lsp: settings.lsp.node_id,
             our_to_self_delay: settings.our_to_self_delay,
             max_liquidity_fee: settings.max_liquidity_fee,
@@ -695,8 +711,8 @@ impl Wallet {
         }))
     }
 
-    /// Ends the event loop, and waits until it has, then stops the node. The data dir stays
-    /// locked until the process ends.
+    /// Ends the event loop, and waits until it has, then stops the node. When started on a local
+    /// data dir, that directory stays locked until the process ends.
     ///
     /// # Errors
     ///
@@ -708,14 +724,8 @@ impl Wallet {
         let stopped = joined(shutting_down)
             .await
             .and_then(|stopped| stopped)
-            .map_err(|source| StopError::Shutdown {
-                data_dir: self.data_dir.clone(),
-                source,
-            })?;
-        stopped.map_err(|source| StopError::Node {
-            data_dir: self.data_dir.clone(),
-            source,
-        })
+            .map_err(StopError::Shutdown)?;
+        stopped.map_err(StopError::Node)
     }
 }
 
@@ -910,7 +920,13 @@ mod tests {
         assert!(
             matches!(started, Err(StartError::Lock(LockError::InUse { path })) if path == lock_file)
         );
-        assert!(!settings.dir().file(store::FILE).exists());
+        assert!(
+            !settings
+                .dir()
+                .file(ldk_node::io::sqlite_store::SQLITE_DB_FILE_NAME)
+                .exists()
+        );
+        assert!(!settings.dir().file(store_mode::FILE).exists());
     }
 
     #[test]
@@ -920,16 +936,42 @@ mod tests {
             data_dir: dir.data_dir(),
             ..settings()
         };
-        // A directory where the store's file belongs fails its open.
-        std::fs::create_dir_all(settings.dir().file(store::FILE)).unwrap();
+        std::fs::create_dir_all(
+            settings
+                .dir()
+                .file(ldk_node::io::sqlite_store::SQLITE_DB_FILE_NAME),
+        )
+        .unwrap();
         let runtime = tokio::runtime::Builder::new_multi_thread().build().unwrap();
         let started =
             runtime.block_on(Wallet::start(&settings, vector(), runtime.handle().clone()));
-        assert!(matches!(
-            started,
-            Err(StartError::Store(StoreError::Mode { .. }))
-        ));
+        assert!(matches!(started, Err(StartError::NodeStoreMode { .. })));
         assert!(lock::locked(&settings.dir()).is_ok());
+    }
+
+    #[test]
+    fn restrict_node_sqlite_tightens_existing_db_and_sidecars_to_0600() {
+        use std::fs::Permissions;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDataDir::new("sqlite-mode-tighten");
+        std::fs::create_dir_all(dir.0.as_ref()).unwrap();
+        let file = ldk_node::io::sqlite_store::SQLITE_DB_FILE_NAME;
+        let paths = [
+            dir.0.file(file),
+            dir.0.file(&format!("{file}-wal")),
+            dir.0.file(&format!("{file}-shm")),
+            dir.0.file(&format!("{file}-journal")),
+        ];
+        for path in &paths {
+            std::fs::write(path, b"").unwrap();
+            std::fs::set_permissions(path, Permissions::from_mode(0o644)).unwrap();
+        }
+        restrict_node_sqlite(&dir.0).unwrap();
+        for path in &paths {
+            let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
 
     #[test]
@@ -1078,7 +1120,7 @@ mod tests {
                             .display()
                             .to_string()
         ));
-        assert!(!settings.dir().file(store::FILE).exists());
+        assert!(!settings.dir().file("wallet.sqlite").exists());
         assert!(!settings.dir().file(store_mode::FILE).exists());
         assert!(
             !settings
@@ -1516,15 +1558,70 @@ mod tests {
     }
 
     #[test]
-    fn a_start_with_a_hosts_store_keeps_the_nodes_state_in_it() {
+    fn a_start_with_a_hosts_store_refuses_default_file_log_sink_without_touching_disk_or_store() {
+        let dir = TempDataDir::new("host-store-default-log");
+        let settings = Settings {
+            data_dir: dir.data_dir(),
+            log: LogSink::default(),
+            ..settings()
+        };
+        let memory = Arc::new(Memory::default());
+        let runtime = tokio::runtime::Builder::new_multi_thread().build().unwrap();
+        let started = runtime.block_on(Wallet::start_with_store(
+            &settings,
+            vector(),
+            PaginatedKVStoreSyncWrapper(Arc::clone(&memory)),
+            runtime.handle().clone(),
+        ));
+        assert!(matches!(started, Err(StartError::DefaultLogSinkWithStore)));
+        assert!(!settings.dir().as_ref().exists());
+        assert_eq!(
+            memory.list(kv::PRIMARY, kv::META_SECONDARY).unwrap(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_start_with_a_hosts_store_accepts_an_explicit_log_file_path_without_touching_data_dir() {
+        let dir = TempDataDir::new("host-store-custom-log");
+        let log_dir = TempDataDir::new("host-store-log-file");
+        std::fs::create_dir_all(log_dir.0.as_ref()).unwrap();
+        let custom_log = log_dir.0.file("custom.log");
+        let settings = Settings {
+            data_dir: dir.data_dir(),
+            esplora_url: "http://127.0.0.1:1".parse().unwrap(),
+            log: LogSink::File {
+                path: Some(custom_log.display().to_string().parse().unwrap()),
+                max_level: Some(LogLevel::Info),
+            },
+            ..settings()
+        };
+        let memory = Arc::new(Memory::default());
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let started = runtime.block_on(Wallet::start_with_store(
+            &settings,
+            vector(),
+            PaginatedKVStoreSyncWrapper(Arc::clone(&memory)),
+            runtime.handle().clone(),
+        ));
+        assert!(refused_with_no_chain_source(&started));
+        assert!(custom_log.exists());
+        assert!(!settings.dir().as_ref().exists());
+    }
+
+    #[test]
+    fn a_start_with_a_hosts_store_keeps_the_nodes_state_in_it_and_touches_no_data_dir() {
         let dir = TempDataDir::new("host-store");
         let settings = Settings {
             data_dir: dir.data_dir(),
             // Nothing listens there.
             esplora_url: "http://127.0.0.1:1".parse().unwrap(),
+            log: LogSink::Facade,
             ..settings()
         };
-        let created = Mnemonic::create(&settings.dir()).unwrap();
         let memory = Arc::new(Memory::default());
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -1534,7 +1631,7 @@ mod tests {
             // No chain source answers, so the start fails once the build has written its state.
             let started = Wallet::start_with_store(
                 &settings,
-                created,
+                vector(),
                 PaginatedKVStoreSyncWrapper(Arc::clone(&memory)),
                 runtime.handle().clone(),
             )
@@ -1554,18 +1651,7 @@ mod tests {
                 network: Network::Regtest,
             })
         );
-        assert!(!settings.dir().file("fs_store").exists());
-        assert!(
-            !settings
-                .dir()
-                .file(ldk_node::io::sqlite_store::SQLITE_DB_FILE_NAME)
-                .exists()
-        );
-        assert!(settings.dir().file(store::FILE).exists());
-        assert!(matches!(
-            lock::locked(&settings.dir()),
-            Err(LockError::InUse { .. })
-        ));
+        assert!(!settings.dir().as_ref().exists());
     }
 
     #[test]
@@ -1760,6 +1846,7 @@ mod tests {
         let settings = Settings {
             data_dir: dir.data_dir(),
             esplora_url: "http://127.0.0.1:1".parse().unwrap(),
+            log: LogSink::Facade,
             ..settings()
         };
         let memory = Arc::new(Memory::default());
@@ -1815,13 +1902,13 @@ mod tests {
         for name in [
             lock::LOCK_FILE,
             mnemonic::FILE,
-            store::FILE,
             store_mode::FILE,
             sqlite_file,
             "ldk_node.log",
         ] {
             assert!(written.contains(&signet.file(name)), "{name}: {written:?}");
         }
+        assert!(!signet.file("wallet.sqlite").exists());
         for name in [sqlite_file, store_mode::FILE] {
             let mode = std::fs::metadata(signet.file(name))
                 .unwrap()

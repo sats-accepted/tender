@@ -1,5 +1,5 @@
-//! Spec 01, Invoices and sends: reproducible scaling benchmark for `SqliteStore` and
-//! `wallet.sqlite` across payment and invoice counts.
+//! Spec 04, Queries and pagination: reproducible scaling benchmark for `SqliteStore` with
+//! LDK Node and `tender` records across payment and invoice counts.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -16,14 +16,13 @@ use ldk_node::lightning::util::ser::Writeable;
 use ldk_node::lightning_invoice::{Bolt11Invoice, Currency, InvoiceBuilder};
 use ldk_node::lightning_types::payment::{PaymentHash, PaymentPreimage, PaymentSecret};
 use ldk_node::payment::{PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus};
-use rusqlite::{Connection, params};
 use tender_core::amount::Msat;
 use tender_core::invoice::{DEFAULT_EXPIRY_SECS, deadline};
+use tender_core::network::Network;
 
 use crate::invoices::{self, Change, ExpiryOutcome, InvoiceState};
-use crate::kv::{KvStore, SharedStore};
+use crate::kv::{self, KvStore, SharedStore};
 use crate::mnemonic::Mnemonic;
-use crate::store;
 use crate::temp_data_dir::TempDataDir;
 use crate::wait::FailedBack;
 
@@ -153,39 +152,6 @@ fn page_count(node: &ldk_node::Node) -> (usize, usize) {
     }
 }
 
-/// Seeds LDK Node's `SqliteStore` schema v3 (`ldk-node` `src/io/sqlite_store/mod.rs:324-350`).
-fn seed_node_sqlite(path: &std::path::Path, rows: &[(String, Vec<u8>)]) {
-    let mut conn = Connection::open(path).unwrap();
-    conn.pragma_update(None, "user_version", 3_u16).unwrap();
-    let tx = conn.transaction().unwrap();
-    tx.execute_batch(&format!(
-        "CREATE TABLE IF NOT EXISTS {KV_TABLE_NAME} (
-            primary_namespace TEXT NOT NULL,
-            secondary_namespace TEXT DEFAULT \"\" NOT NULL,
-            key TEXT NOT NULL CHECK (key <> ''),
-            value BLOB,
-            sort_order INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY ( primary_namespace, secondary_namespace, key )
-        );
-        CREATE INDEX IF NOT EXISTS idx_{KV_TABLE_NAME}_paginated
-            ON {KV_TABLE_NAME} (primary_namespace, secondary_namespace, sort_order DESC, key ASC);"
-    ))
-    .unwrap();
-    {
-        let mut stmt = tx
-            .prepare(&format!(
-                "INSERT INTO {KV_TABLE_NAME} (primary_namespace, secondary_namespace, key, value, sort_order)
-                 VALUES ('payments', '', ?1, ?2, ?3)"
-            ))
-            .unwrap();
-        for (idx, (key, value)) in rows.iter().enumerate() {
-            let order = i64::try_from(idx + 1).unwrap();
-            stmt.execute(params![key, value, order]).unwrap();
-        }
-    }
-    tx.commit().unwrap();
-}
-
 struct Seeded {
     node: ldk_node::Node,
     kv: KvStore,
@@ -204,6 +170,14 @@ fn seed(scale: usize, runtime: &tokio::runtime::Handle) -> Seeded {
     let dir = TempDataDir::new(&format!("bench-store-{scale}"));
     fs::create_dir_all(&dir.0).unwrap();
     let entropy = Mnemonic::create(&dir.0).unwrap().entropy();
+    crate::restrict_sqlite_files(&dir.0, SQLITE_DB_FILE_NAME).unwrap();
+    let sqlite = SqliteStore::new(
+        dir.0.as_ref().to_path_buf(),
+        Some(SQLITE_DB_FILE_NAME.to_string()),
+        Some(KV_TABLE_NAME.to_string()),
+    )
+    .unwrap();
+    let (shared, kv) = SharedStore::pair(sqlite);
 
     let secp = Secp256k1::new();
     let key = SecretKey::from_slice(&[0x42; 32]).unwrap();
@@ -213,51 +187,40 @@ fn seed(scale: usize, runtime: &tokio::runtime::Handle) -> Seeded {
     let open_ts = now;
     let base_secs = historical_ts.duration_since(UNIX_EPOCH).unwrap().as_secs();
 
-    let mut payment_entries = Vec::with_capacity(scale);
-    let mut historical_invoices = Vec::with_capacity(scale);
     let mut paid_hash = PaymentHash([0; 32]);
-    for i in 0..scale {
-        let hash = PaymentHash(tagged_bytes(1, i));
-        let id = PaymentId(tagged_bytes(2, i));
-        let preimage = PaymentPreimage(tagged_bytes(3, i));
-        let secret = PaymentSecret(tagged_bytes(4, i));
-        if i == 0 {
-            paid_hash = hash;
-        }
-        let payment = PaymentDetails {
-            id,
-            kind: PaymentKind::Bolt11 {
-                hash,
-                preimage: Some(preimage),
-                secret: Some(secret),
-                counterparty_skimmed_fee_msat: None,
-            },
-            amount_msat: Some(50_000_000),
-            fee_paid_msat: None,
-            direction: PaymentDirection::Inbound,
-            status: PaymentStatus::Succeeded,
-            latest_update_timestamp: base_secs + i as u64,
-        };
-        payment_entries.push((hex32(id.0), payment.encode()));
-        let bolt11 = signed_invoice(&secp, &key, hash, secret, historical_ts);
-        historical_invoices.push((hash, bolt11.to_string()));
-    }
-
-    seed_node_sqlite(&dir.0.file(SQLITE_DB_FILE_NAME), &payment_entries);
-    store::restrict_sqlite_files(&dir.0, SQLITE_DB_FILE_NAME).unwrap();
-    let sqlite = SqliteStore::new(
-        dir.0.as_ref().to_path_buf(),
-        Some(SQLITE_DB_FILE_NAME.to_string()),
-        Some(KV_TABLE_NAME.to_string()),
-    )
-    .unwrap();
-    let (shared, kv) = SharedStore::pair(sqlite);
-
     let mut open_hash = PaymentHash([0; 32]);
     let mut due_hashes = Vec::with_capacity(DUE_INVOICES);
     runtime.block_on(async {
-        for (hash, bolt11) in historical_invoices {
-            kv.write_invoice(hash, &bolt11, None).await.unwrap();
+        kv::init_schema(&kv, Network::Regtest, false).await.unwrap();
+        for i in 0..scale {
+            let hash = PaymentHash(tagged_bytes(1, i));
+            let id = PaymentId(tagged_bytes(2, i));
+            let preimage = PaymentPreimage(tagged_bytes(3, i));
+            let secret = PaymentSecret(tagged_bytes(4, i));
+            if i == 0 {
+                paid_hash = hash;
+            }
+            let payment = PaymentDetails {
+                id,
+                kind: PaymentKind::Bolt11 {
+                    hash,
+                    preimage: Some(preimage),
+                    secret: Some(secret),
+                    counterparty_skimmed_fee_msat: None,
+                },
+                amount_msat: Some(50_000_000),
+                fee_paid_msat: None,
+                direction: PaymentDirection::Inbound,
+                status: PaymentStatus::Succeeded,
+                latest_update_timestamp: base_secs + i as u64,
+            };
+            kv.write("payments", "", &hex32(id.0), payment.encode())
+                .await
+                .unwrap();
+            let bolt11 = signed_invoice(&secp, &key, hash, secret, historical_ts);
+            kv.write_invoice(hash, &bolt11.to_string(), None)
+                .await
+                .unwrap();
         }
         for i in 0..OPEN_INVOICES {
             let hash = PaymentHash(tagged_bytes(5, i));
@@ -288,6 +251,7 @@ fn seed(scale: usize, runtime: &tokio::runtime::Handle) -> Seeded {
     };
     let mut builder = Builder::from_config(config);
     builder.set_runtime(runtime.clone()).unwrap();
+    builder.set_log_facade_logger();
     builder.set_chain_source_esplora("http://127.0.0.1:1".to_string(), None);
     let node = builder.build_with_store(entropy, shared).unwrap();
 
@@ -447,7 +411,7 @@ fn store_scaling() {
         .build()
         .unwrap();
 
-    emit("# tender-node store scaling benchmark (SqliteStore + wallet.sqlite)");
+    emit("# tender-node store scaling benchmark (SqliteStore + tender namespace)");
     for scale in env_scales() {
         let seed_start = Instant::now();
         let seeded = seed(scale, runtime.handle());

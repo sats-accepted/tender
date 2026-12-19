@@ -93,7 +93,7 @@ footer { margin-top: 3rem; font-size: .9rem; color: var(--muted); }
 <h1>Tender, explained</h1>
 <p class="lede">How self-custodial Lightning for merchants, with one channel and one balance, is
 put together, why it is built this way, and where it sits among Lightning wallets.</p>
-<p class="stamp">Checked against the code at <code class="commit" id="checked-against">41a2c16</code>. The
+<p class="stamp">Checked against the code at <code class="commit" id="checked-against">14cfeda</code>. The
 <a href="../specs/00-overview.md">specs</a> hold the rules and their Evidence; this page is
 the map.</p>
 </header>
@@ -211,8 +211,9 @@ too simple to fail. The property tests run on a fixed seed in the commit gate, a
 <h3 id="crates">The crates</h3>
 <ul>
 <li><a href="../crates/core/src/lib.rs"><code>tender-core</code></a>, the pure core: amounts,
-fee limits, a receive's route and the LSP quote it buys, an invoice's state, the balance, failure kinds,
-and the network the wallet runs on, regtest or signet.</li>
+fee limits, a receive's route and the LSP quote it buys, the <code>to_self_delay</code> the wallet
+asks of the LSP, an invoice's state, the balance, failure kinds, and the network the wallet runs on,
+regtest or signet.</li>
 <li><a href="../crates/api/src/lib.rs"><code>tender-api</code></a>, the HTTP API's shared wire
 structs, RFC 3339 timestamps, lowercase-hex hashes, the SSE parser and the socket's default path
 for each network, with OpenAPI schema
@@ -342,8 +343,15 @@ API.</p>
 which no code implements.</figcaption>
 </figure>
 <p><strong>The library.</strong> <code>Wallet::start</code> takes the settings, the mnemonic
-and the host's tokio runtime, which must be multi-threaded because LDK Node runs on it;
-<code>Wallet::start_with_store</code> also takes a store for LDK Node that the host built. Every method that
+and the host's tokio runtime, which must be multi-threaded because LDK Node runs on it, and opens
+LDK Node's SQLite store in the network's directory (<code class="commit">292823c</code>);
+<code>Wallet::start_with_fs_store</code>, behind the <code>storage-filesystem</code> feature, opens
+its filesystem store there instead, and <code>Wallet::start_with_store</code> takes a store the
+host built. The settings also choose where LDK Node logs, a file or the <code>log</code> facade,
+and how much the Esplora sync may hold in memory (<code class="commit">189bde3</code>,
+<code class="commit">28da686</code>), and <code>Wallet::status</code> reports whether the node
+runs, whether the LSP is connected, the graph's size and the last syncs
+(<code class="commit">c27102c</code>, <code class="commit">20098ab</code>). Every method that
 reaches the node is async: LDK Node's blocking calls run on the runtime's blocking pool, so an API server or a mobile
 binding can call the library from its own async code (<code class="commit">1261486</code>).
 The library installs no signal handler and owns no runtime; cancelling is dropping a future.
@@ -355,8 +363,9 @@ loop again (<a href="../crates/node/src/follow.rs"><code>follow.rs</code></a>,
 <p><strong>tenderd</strong> reads flags, each settable by a <code>TENDER_*</code> variable, and
 no file. The network, <code>regtest</code> or <code>signet</code>, has no default
 (<code class="commit">10fb28d</code>), and each network's wallet lives in a directory of its own,
-<code>&lt;data_dir&gt;/&lt;network&gt;/</code>, with its lock, mnemonic, <code>wallet.sqlite</code>
-and LDK Node's store and log (<code class="commit">afa155d</code>;
+<code>&lt;data_dir&gt;/&lt;network&gt;/</code>, with its lock, mnemonic, <code>wallet.sqlite</code>,
+and LDK Node's store, <code>ldk_node_data.sqlite</code>, and log (<code class="commit">afa155d</code>,
+<code class="commit">292823c</code>;
 <a href="../specs/01-surfaces.md#the-data-dir">spec 01, The data dir</a>). Before its first run,
 <code>tenderd init</code> creates that network's BIP39 mnemonic (mode 0400) or
 <code>tenderd restore</code> imports one, and <code>tenderd show-seed</code> prints it; a plain
@@ -483,7 +492,12 @@ that serves the amount and outlasts the invoice
 default, which <code>--max-liquidity-fee-ppm</code> overrides, and a total that
 <code>--max-liquidity-fee-msat</code> adds (<code class="commit">b6b3e78</code>). A refusal comes
 before any invoice exists and names what stopped it: the fee asked and the limit, the payment
-sizes the LSP serves, or the longest expiry (<code class="commit">1ffd08f</code>). An LSP's
+sizes the LSP serves, the longest expiry (<code class="commit">1ffd08f</code>), or the
+wallet's <code>to_self_delay</code> and the most the LSP allows. The wallet asks the LSP for
+1,440 blocks, about ten days in which to punish a revoked state while offline, unless the
+settings change it, and the core passes over a quote whose <code>max_client_to_self_delay</code>
+is below that, by LDK Node's own check (<code class="commit">8d01f0b</code>,
+<code class="commit">20098ab</code>; <a href="../specs/00-overview.md#liquidity-lsps2-on-the-wire-a-splice-when-a-channel-exists">spec 00, Liquidity</a>). An LSP's
 minimum fee can be over 2% of a small receive
 (<a href="../specs/00-overview.md#fee-limits">spec 00, Fee limits</a>). The wallet makes no
 amountless LSPS2 invoice, since without an amount a quote has no fee to check.</p>
@@ -663,8 +677,9 @@ Node, <a href="../crates/core/src/balance.rs"><code>core/balance.rs</code></a> s
 Channels are read before balances, so a payment settling between the reads is missed for that
 call rather than counted twice.</p>
 <p>A read does not sync with the chain. LDK Node's background sync does, every 30 seconds for
-the Lightning wallet and 80 for the on-chain one, and only logs its failures
-(<code class="commit">136e081</code>). So a balance carries <code>synced_at</code>, the older of
+the Lightning wallet and 80 for the on-chain one unless the settings change it (at least 10; tenderd's
+<code>--onchain-sync-interval-secs</code>, <code class="commit">3dc29c0</code>), and only logs its
+failures (<code class="commit">136e081</code>). So a balance carries <code>synced_at</code>, the older of
 the two wallets' last successful syncs, and the CLI warns when that is unknown or older than
 an age the user sets, 300 seconds unless set (<code class="commit">5291472</code>).</p>
 
@@ -683,8 +698,9 @@ set the LSP, a revoked commitment could go unpunished
 <h4>Today and the spec</h4>
 <div class="block today">
 <p>Spec 00 splices on-chain funds into the channel and on-chain sends out of it, so there is no
-second balance, and <a href="../specs/03-balance.md">spec 03</a> specifies how. No code
-implements spec 03 yet: nothing splices the wallet's own on-chain coins, so funds of a closing or
+second balance, and <a href="../specs/03-balance.md">spec 03</a> specifies how. Of spec 03 the
+code has only addresses so far (<code>tender address</code>, <code class="commit">83287d4</code>):
+nothing splices the wallet's own on-chain coins, so funds of a closing or
 closed channel and funds on chain are left out; <code>uncounted</code> says some exist, and the
 CLI warns. Adding LDK's claimable balances instead would count funds twice around a close
 (<code class="commit">6b0522e</code>).</p>
@@ -787,6 +803,7 @@ Invoices and sends are resources, made by a <code>POST</code> to their collectio
 <tbody>
 <tr><td><code>GET /node</code></td><td>The node's ID</td></tr>
 <tr><td><code>GET /balance</code></td><td>Spendable, pending, <code>uncounted</code>, <code>synced_at</code></td></tr>
+<tr><td><code>POST /addresses</code></td><td>A new on-chain address of the wallet's network, never one given before; <code>201</code> with no <code>Location</code>, as an address has no path to read back</td></tr>
 <tr><td><code>GET /channels</code></td><td>The node's channels: state, capacity, funding and its depth, zero-conf, commitments</td></tr>
 <tr><td><code>POST /invoices</code>, <code>GET /invoices/{payment_hash}</code></td><td>Make an invoice; read it, open (with why its latest payment failed), paid or expired</td></tr>
 <tr><td><code>POST /payments</code>, <code>GET /payments/{payment_hash}</code></td><td>Send to an invoice; read the send, pending, succeeded or failed (with why)</td></tr>
@@ -903,7 +920,7 @@ CLI only says so (<code class="commit">c7d78f4</code>).</dd>
 <h4>Today and the spec</h4>
 <div class="block today">
 <p>The API serves what spec 01 lists, except what spec 03 adds to it, which no code serves
-yet: <code>/addresses</code>, <code>/onchain-payments</code>, the balance's
+yet: <code>/onchain-payments</code>, the balance's
 <code>pending</code> parts, the on-chain events and fee-rate limit, and the refusals of a
 Lightning send over the next HTLC's limit and of a receive while the wallet's splice is
 unlocked. Every client the design has runs as the user on the
@@ -923,7 +940,7 @@ LDK Server, electrs and the RGS server at the commits the specs pin (<a href="..
 The RGS server snapshots once gossip settles and then every three hours, so the harness starts
 it once the payer's channel is in the LSP's graph (<code class="commit">c663853</code>).
 <code>tenderd</code> runs on the host, on regtest, and the test drives it through the CLI
-(<a href="../crates/cli/tests/e2e.rs"><code>e2e.rs</code></a>). Seven scenarios run:
+(<a href="../crates/cli/tests/e2e.rs"><code>e2e.rs</code></a>). Eight scenarios run:
 two receives (the second fitting the first's channel), a send across the LSP routed on the
 snapshot, a final balance
 of 51,500 sat received less 10,001 sent, and a check via <code>tender channels</code> and the
@@ -935,10 +952,12 @@ than the channel opened with, spliced in and paid (<code class="commit">322c8a9<
 larger than it, spliced in once the channel is usable rather than opening a second channel
 (<code class="commit">2a9f00e</code>, <code class="commit">322c8a9</code>); a receive of 240,000
 sat, bought at 1% on the default limit (<code class="commit">b6b3e78</code>); receives no quote fits,
-each refused naming what the quotes allow (<code class="commit">1ffd08f</code>); and a cold start
+each refused naming what the quotes allow (<code class="commit">1ffd08f</code>); a cold start
 with the RGS server down, which still receives, then sends to the payer, whose invoice
 carries no route hint, and is refused naming the server
-(<code class="commit">617378f</code>).</p>
+(<code class="commit">617378f</code>); and three addresses across a restart, all regtest's and
+none repeated, with a deposit to the first seen by the on-chain sync, which the harness runs every
+10 seconds (<code class="commit">83287d4</code>, <code class="commit">3dc29c0</code>).</p>
 <p>Any session may run <code>just e2e</code> at any time. <code>just net-up</code> gives a
 checkout its own long-running network to drive by hand with <code>just tender</code> and
 <code>just tenderd</code>, once <code>just tenderd init</code> has created its wallet. Off the
@@ -1043,6 +1062,7 @@ only what the splice added.</p>
 <tbody>
 <tr><td>A zero-conf open, until it confirms</td><td>The channel and the payment received through it disappear</td></tr>
 <tr><td>A zero-conf splice, until it confirms</td><td>It can take the whole channel balance (an inference in spec 00, not traced in LDK's code)</td></tr>
+<tr><td>Not broadcasting a revoked state while the wallet is offline longer than its <code>to_self_delay</code>, 1,440 blocks (about ten days) by default</td><td>The LSP can claim the channel balance</td></tr>
 <tr><td>Liveness</td><td>No sends or receives while it is down; with no payment pending, nothing is at risk while it waits</td></tr>
 <tr><td>Confirming a force-close</td><td>The wallet has no coins for the child transaction, so it waits for someone who does</td></tr>
 <tr><td>Staying responsive after the wallet reveals a preimage</td><td>At risk: it can wait for the HTLC to expire and claim it on chain (an open question in spec 00)</td></tr>
@@ -1072,8 +1092,11 @@ splice; the wallet's LDK Node may add patches that change nothing said to a peer
 RGS download timeout, a caller-run RGS sync, a send's <code>RouteNotFound</code> and the LSPS2
 offers the wallet chooses from (<code class="commit">823e400</code>,
 <code class="commit">617378f</code>, <code class="commit">1ffd08f</code>), and the wallet runs
-one patch ahead of the LSP, for the bounds on what it reads from Esplora
-(<code class="commit">8913301</code>).
+ahead of the LSP, which stays on an earlier revision, with bounds on what it reads from Esplora
+(<code class="commit">8913301</code>), queries for the on-chain wallet's coins, a transaction's status and
+the most a direct send can pay (<code class="commit">7e5773b</code>), and
+<code>SqliteStore</code> durability, public graph counts and an LSPS2 delay check
+(<code class="commit">b5fe1f1</code>).
 Our three forks of LDK (all on branch <code>wallet-0.3</code>, to be offered upstream) carry the
 pieces upstream lacks: rust-lightning adds the hardened LSPS2 splice-in state machine,
 per-attempt splice IDs, caller-chosen HTLC failure reasons, persisted
@@ -1087,7 +1110,9 @@ min-depth knobs and that contribution knob, a builder-sized network graph, the c
 (<code class="commit">28711fa</code>, <code class="commit">0bc9c41</code>), splice fee bounds
 and details, the caller's splice
 IDs, opt-in events for on-chain syncs and splice-out status, bounds on what it reads from
-Esplora (on forks of esplora-client and bdk_esplora), the LSPS2 splice-in service,
+Esplora (on forks of esplora-client and bdk_esplora), on-chain coin, status and send-amount
+queries, <code>SqliteStore</code> in verified <code>WAL</code> + <code>FULL</code> mode, public
+graph counts and an LSPS2 delay check, the LSPS2 splice-in service,
 which splices by the client's advertised cap, the LSPS2 offers a caller chooses from and the
 wallet's RGS patches
 (<a href="../specs/00-overview.md#evidence">spec 00, Evidence</a>,
@@ -1167,7 +1192,7 @@ expiry; halting on <code>RenewLease</code> timeout; sending <code>global_version
 <code>lease_epoch</code>; user-configured VSS <code>store_id</code>; enforcing one instance by
 convention; a second VSS <code>store_id</code>; and the host's system SQLite. Today's code already
 runs LDK Node's SQLite store (<code>ldk_node_data.sqlite</code>, <code class="commit">292823c</code>)
-and still keeps <code>wallet.sqlite</code> beside it
+and still keeps <code>wallet.sqlite</code> beside it, and <code>tenderd</code> offers no VSS
 (<a href="../specs/04-store.md#motivation">spec 04</a>,
 <a href="../specs/05-vss-lease.md#motivation">spec 05</a>,
 <a href="../specs/06-freshness.md#motivation">spec 06</a>).</p>
@@ -1311,8 +1336,11 @@ would settle it.</p>
 be rebuilt from the seed, so a lost local disk with only the seed kept does not bring the channel
 back; remote VSS storage survives device loss with server-side <code>lease_epoch</code> fencing
 and explicit handoff, with stateless VSS trusting the server for freshness by default and an
-opt-in local <code>FreshnessCell</code> to catch rollback (<a href="../specs/00-overview.md#open-questions">spec 00</a>,
+opt-in local <code>FreshnessCell</code> to catch rollback. A local primary store replicated to VSS,
+so a host holding the latest state can re-sync VSS after a rollback or an outage, is open
+(<a href="../specs/00-overview.md#open-questions">spec 00</a>,
 <a href="../specs/02-keys.md#open-questions">spec 02</a>,
+<a href="../specs/04-store.md#open-questions">spec 04</a>,
 <a href="../specs/05-vss-lease.md">spec 05</a>,
 <a href="../specs/06-freshness.md">spec 06</a>).</li>
 <li><strong>Micropayments.</strong> Every open or splice costs an on-chain transaction, and

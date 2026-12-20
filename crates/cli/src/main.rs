@@ -82,6 +82,8 @@ enum Command {
     Info,
     /// Pay a BOLT11 invoice, then follow the payment until it settles
     Pay {
+        /// The invoice as scanned or pasted: bare, behind `lightning:`, or in a BIP 321
+        /// `bitcoin:` URI, in lowercase or uppercase
         invoice: String,
         /// The amount, in millisatoshis, for an invoice that names none
         #[arg(long)]

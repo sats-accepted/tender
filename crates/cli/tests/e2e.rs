@@ -579,12 +579,14 @@ fn the_first_receive_opens_a_jit_channel_and_the_wallet_pays_over_it() -> Result
     );
 
     // The invoice has no route hint, so the send routes on the snapshot's channel from the LSP to
-    // the payer, which costs 1,000 msat, within the default limit of 1% plus 50 sat.
+    // the payer, which costs 1,000 msat, within the default limit of 1% plus 50 sat. It is sent
+    // as a QR code's alphanumeric mode writes a `lightning:` URI, all in uppercase.
     let invoice = project.node("payer", &["bolt11-receive", "10000sat", "-d", "e2e"])?;
     let invoice = invoice["invoice"]
         .as_str()
         .ok_or("the payer gave no invoice")?;
-    let paid = wallet.run(&["pay", invoice])?;
+    let scanned = format!("LIGHTNING:{}", invoice.to_uppercase());
+    let paid = wallet.run(&["pay", &scanned])?;
     assert_eq!(paid, "paid 10000000 msat, routing fee 1000 msat");
 
     // 51,500 sat received less 10,001 sat sent: the LSP holds no reserve against the wallet.

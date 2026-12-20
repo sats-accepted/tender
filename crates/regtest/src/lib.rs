@@ -7,6 +7,7 @@ use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::io::Write;
 use std::net::{SocketAddr, TcpStream};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::thread;
@@ -28,11 +29,25 @@ const POLL: Duration = Duration::from_millis(250);
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error(
+        "bitcoind paid no exact {sat_per_vb} sat/vB in {attempts} builds; it last accepted {last}"
+    )]
+    ExactFeeRate {
+        sat_per_vb: u64,
+        attempts: u32,
+        last: String,
+    },
     #[error("`{command}` failed with {status}: {stderr}")]
     Failed {
         command: String,
         status: ExitStatus,
         stderr: String,
+    },
+    #[error("bitcoind estimated no {sat_per_vb} sat/vB after {rounds} rounds; it last said {last}")]
+    FeeEstimate {
+        sat_per_vb: u64,
+        rounds: u32,
+        last: String,
     },
     #[error("`{command}` printed no {field}")]
     Field {
@@ -66,6 +81,8 @@ pub enum Error {
     NotUp { path: PathBuf },
     #[error("`{command}` printed {output:?}, not an address")]
     Port { command: String, output: String },
+    #[error("bitcoind refused a fee-history sample: {reply}")]
+    SampleRefused { reply: String },
     #[error("running `{command}`")]
     Spawn {
         command: String,
@@ -474,6 +491,123 @@ impl Project {
         )
     }
 
+    /// Builds bitcoind a fee history all at `sat_per_vb` until its 12-block estimate, which the
+    /// Esplora server serves, is exactly that rate.
+    ///
+    /// Call it before anything reads the Esplora server's `/fee-estimates`: electrs caches that
+    /// map, an empty one included, for 60 s (`src/new_index/query.rs:27` at `a5e1bd6ed`).
+    ///
+    /// # Errors
+    ///
+    /// bitcoin-cli fails, or the estimate is not `sat_per_vb` after 6 rounds.
+    pub fn settle_fee_estimate(&self, sat_per_vb: u64) -> Result<(), Error> {
+        const SENDS: usize = 10;
+        const ROUNDS: u32 = 6;
+        // Confirmed coins for the rounds' minconf-1 sends: bitcoind counts no transaction with a
+        // mempool parent toward its estimate (`src/validation.cpp:1306-1307` at v32.1).
+        self.send_at_exact_rate(SENDS, "0.5", sat_per_vb)?;
+        self.mine(1)?;
+        let round = || {
+            (0..SENDS).try_for_each(|_| self.send_at_exact_rate(1, "0.001", sat_per_vb))?;
+            self.mine(1)?;
+            self.bitcoin_cli(&[
+                "estimatesmartfee",
+                "12",
+                "economical",
+                r#"{"fee_rate_estimator":"block_policy"}"#,
+            ])
+        };
+        let settled = (0..ROUNDS).try_fold(String::new(), |_, _| match round() {
+            Err(err) => ControlFlow::Break(Err(err)),
+            Ok(reply)
+                if sat_per_vb
+                    .checked_mul(1_000)
+                    .is_some_and(|want| btc_in_sats(&reply, "feerate") == Some(want)) =>
+            {
+                ControlFlow::Break(Ok(()))
+            }
+            Ok(reply) => ControlFlow::Continue(reply),
+        });
+        match settled {
+            ControlFlow::Break(result) => result,
+            ControlFlow::Continue(last) => Err(Error::FeeEstimate {
+                sat_per_vb,
+                rounds: ROUNDS,
+                last,
+            }),
+        }
+    }
+
+    /// Sends `btc` from the harness wallet to each of `outputs` fresh addresses at exactly
+    /// `sat_per_vb`, rebuilding a send that signs shorter than bitcoind priced it
+    /// (`src/wallet/spend.cpp:1330-1353` at v32.1).
+    ///
+    /// # Errors
+    ///
+    /// bitcoin-cli fails, bitcoind refuses a build, or no build in 10 pays exactly `sat_per_vb`.
+    fn send_at_exact_rate(&self, outputs: usize, btc: &str, sat_per_vb: u64) -> Result<(), Error> {
+        const ATTEMPTS: u32 = 10;
+        let wallet = |args: &[&str]| {
+            self.bitcoin_cli(&[&["-rpcwallet=harness", "-named"][..], args].concat())
+        };
+        let json = |command: &str, output: String| {
+            serde_json::from_str::<Value>(&output).map_err(|source| Error::Json {
+                command: command.to_string(),
+                output,
+                source,
+            })
+        };
+        let fee_rate = format!("fee_rate={sat_per_vb}");
+        let attempt = || -> Result<Option<String>, Error> {
+            let to = (0..outputs)
+                .map(|_| {
+                    wallet(&["getnewaddress"]).map(|address| format!("{{\"{address}\":{btc}}}"))
+                })
+                .collect::<Result<Vec<_>, _>>()?
+                .join(",");
+            let built = json(
+                "send",
+                wallet(&[
+                    "send",
+                    &format!("outputs=[{to}]"),
+                    &fee_rate,
+                    r#"options={"add_to_wallet":false,"lock_unspents":true,"minconf":1}"#,
+                ])?,
+            )?;
+            let hex = built
+                .get("hex")
+                .and_then(Value::as_str)
+                .ok_or(Error::Field {
+                    command: "send".to_string(),
+                    field: "hex",
+                })?;
+            let accepted = self.bitcoin_cli(&["testmempoolaccept", &format!("[\"{hex}\"]")])?;
+            if pays_exactly(&accepted, sat_per_vb)? {
+                return self.bitcoin_cli(&["sendrawtransaction", hex]).map(|_| None);
+            }
+            let inputs = spent_outpoints(&self.bitcoin_cli(&["decoderawtransaction", hex])?)?;
+            wallet(&[
+                "lockunspent",
+                "unlock=true",
+                &format!("transactions={inputs}"),
+            ])?;
+            Ok(Some(accepted))
+        };
+        let sent = (0..ATTEMPTS).try_fold(String::new(), |_, _| match attempt() {
+            Err(err) => ControlFlow::Break(Err(err)),
+            Ok(None) => ControlFlow::Break(Ok(())),
+            Ok(Some(accepted)) => ControlFlow::Continue(accepted),
+        });
+        match sent {
+            ControlFlow::Break(result) => result,
+            ControlFlow::Continue(last) => Err(Error::ExactFeeRate {
+                sat_per_vb,
+                attempts: ATTEMPTS,
+                last,
+            }),
+        }
+    }
+
     /// Sends `sats` from the harness wallet to `address` and returns the transaction ID.
     ///
     /// # Errors
@@ -705,6 +839,86 @@ fn env_lines(images: &str) -> impl Iterator<Item = (String, String)> + '_ {
         .map(|(key, value)| (key.to_string(), value.to_string()))
 }
 
+/// Whether the transaction `testmempoolaccept`'s `reply` accepts pays a base fee of exactly its
+/// vsize at `sat_per_vb`.
+///
+/// # Errors
+///
+/// The reply is not JSON, refuses the transaction, or lacks its vsize or base fee.
+fn pays_exactly(reply: &str, sat_per_vb: u64) -> Result<bool, Error> {
+    const COMMAND: &str = "testmempoolaccept";
+    let parsed: Value = serde_json::from_str(reply).map_err(|source| Error::Json {
+        command: COMMAND.to_string(),
+        output: reply.to_string(),
+        source,
+    })?;
+    let accepted = parsed.get(0);
+    if accepted.and_then(|tx| tx.get("allowed")) != Some(&Value::Bool(true)) {
+        return Err(Error::SampleRefused {
+            reply: reply.to_string(),
+        });
+    }
+    let field = |field| Error::Field {
+        command: COMMAND.to_string(),
+        field,
+    };
+    let vsize = accepted
+        .and_then(|tx| tx.get("vsize"))
+        .and_then(Value::as_u64)
+        .ok_or_else(|| field("vsize"))?;
+    let fee = btc_in_sats(reply, "base").ok_or_else(|| field("fees.base"))?;
+    Ok(vsize.checked_mul(sat_per_vb) == Some(fee))
+}
+
+/// The outpoints the transaction `decoderawtransaction`'s `reply` spends, as `lockunspent` takes
+/// them.
+///
+/// # Errors
+///
+/// The reply is not JSON, or lacks the inputs or an input's txid or vout.
+fn spent_outpoints(reply: &str) -> Result<Value, Error> {
+    const COMMAND: &str = "decoderawtransaction";
+    let parsed: Value = serde_json::from_str(reply).map_err(|source| Error::Json {
+        command: COMMAND.to_string(),
+        output: reply.to_string(),
+        source,
+    })?;
+    let field = |field| Error::Field {
+        command: COMMAND.to_string(),
+        field,
+    };
+    parsed
+        .get("vin")
+        .and_then(Value::as_array)
+        .ok_or_else(|| field("vin"))?
+        .iter()
+        .map(|input| match (input.get("txid"), input.get("vout")) {
+            (Some(txid), Some(vout)) => Ok(serde_json::json!({"txid": txid, "vout": vout})),
+            (None, _) => Err(field("txid")),
+            (Some(_), None) => Err(field("vout")),
+        })
+        .collect()
+}
+
+/// The amount bitcoin-cli prints for `key` in `reply`, in BTC (or BTC/kvB) with 8 decimals, in
+/// sat (or sat/kvB).
+fn btc_in_sats(reply: &str, key: &str) -> Option<u64> {
+    let (_, rest) = reply.split_once(&format!("\"{key}\":"))?;
+    let number = rest
+        .trim_start()
+        .split(|c: char| c == ',' || c == '}' || c.is_whitespace())
+        .next()?;
+    let (whole, fraction) = number.split_once('.')?;
+    if fraction.len() != 8 {
+        return None;
+    }
+    whole
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(100_000_000)?
+        .checked_add(fraction.parse().ok()?)
+}
+
 /// `docker compose port`'s answer, such as `127.0.0.1:32768`.
 fn parse_port(output: &str) -> Option<SocketAddr> {
     output.trim().parse().ok()
@@ -736,6 +950,80 @@ mod tests {
             )
         );
         assert_eq!(env.len(), 2);
+    }
+
+    #[test]
+    fn a_fee_rate_estimate_is_read_in_sat_per_kvb() {
+        let sat_per_kvb = |reply| btc_in_sats(reply, "feerate");
+        assert_eq!(
+            sat_per_kvb("{\n  \"feerate\": 0.00005000,\n  \"blocks\": 7\n}"),
+            Some(5_000)
+        );
+        assert_eq!(sat_per_kvb(r#"{"feerate": 1.00000001}"#), Some(100_000_001));
+        assert_eq!(
+            sat_per_kvb(
+                "{\n  \"errors\": [\n    \"Insufficient data or no feerate found\"\n  ],\n  \"blocks\": 7\n}"
+            ),
+            None
+        );
+        assert_eq!(sat_per_kvb(r#"{"feerate": 0.0001}"#), None);
+    }
+
+    #[test]
+    fn a_sample_pays_exactly_its_rate_only_at_its_signed_vsize() {
+        let accepted = |vsize: u64, base: &str| {
+            format!(r#"[{{"allowed": true, "vsize": {vsize}, "fees": {{"base": {base}}}}}]"#)
+        };
+        assert!(matches!(
+            pays_exactly(&accepted(141, "0.00000705"), 5),
+            Ok(true)
+        ));
+        assert!(matches!(
+            pays_exactly(&accepted(140, "0.00000705"), 5),
+            Ok(false)
+        ));
+        assert!(matches!(
+            pays_exactly(
+                r#"[{"allowed": false, "reject-reason": "txn-mempool-conflict"}]"#,
+                5
+            ),
+            Err(Error::SampleRefused { .. })
+        ));
+        assert!(matches!(
+            pays_exactly("error: no such transaction", 5),
+            Err(Error::Json { .. })
+        ));
+        assert!(matches!(
+            pays_exactly(r#"[{"allowed": true, "vsize": 141}]"#, 5),
+            Err(Error::Field {
+                field: "fees.base",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_decoded_sample_gives_its_outpoints_or_fails_at_once() {
+        assert_eq!(
+            spent_outpoints(r#"{"vin": [{"txid": "ab", "vout": 1, "sequence": 0}]}"#).ok(),
+            Some(serde_json::json!([{"txid": "ab", "vout": 1}]))
+        );
+        assert!(matches!(
+            spent_outpoints(r#"{"txid": "cd"}"#),
+            Err(Error::Field { field: "vin", .. })
+        ));
+        assert!(matches!(
+            spent_outpoints(r#"{"vin": [{"txid": "ab"}]}"#),
+            Err(Error::Field { field: "vout", .. })
+        ));
+        assert!(matches!(
+            spent_outpoints(r#"{"vin": [{"vout": 1}]}"#),
+            Err(Error::Field { field: "txid", .. })
+        ));
+        assert!(matches!(
+            spent_outpoints("error: TX decode failed"),
+            Err(Error::Json { .. })
+        ));
     }
 
     #[test]

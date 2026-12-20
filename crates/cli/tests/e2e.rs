@@ -10,7 +10,8 @@
 //! what the quotes allow. On-chain addresses belong to the wallet's network, never repeat across
 //! restarts, sync once funded, and splice automatically into the channel once confirmed. A deposit
 //! too small for its fee waits, reported once by `splice_in_held`, until a second makes a splice of
-//! both worth it. An LSP withholding more than it quoted is not driven.
+//! both worth it, and one while the fee estimate is over the wallet's limit waits and is reported
+//! with the estimate and the limit. An LSP withholding more than it quoted is not driven.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::error::Error;
@@ -64,8 +65,13 @@ impl Drop for Dirs {
 
 impl Wallet {
     /// Creates a wallet with `tenderd init`, then starts `tenderd` on `project`, taking snapshots
-    /// of the network from `rgs_url`.
-    fn new(project: &Project, lsp_id: &str, rgs_url: &str) -> Result<Self, Box<dyn Error>> {
+    /// of the network from `rgs_url`, with `limits` set in its environment.
+    fn new(
+        project: &Project,
+        lsp_id: &str,
+        rgs_url: &str,
+        limits: &[(&str, &str)],
+    ) -> Result<Self, Box<dyn Error>> {
         let dirs = Dirs {
             data_dir: [env!("CARGO_TARGET_TMPDIR"), project.name()]
                 .iter()
@@ -91,7 +97,7 @@ impl Wallet {
             let stderr = String::from_utf8_lossy(&fs::read(&log)?).into_owned();
             return Err(format!("tenderd init exited {init}: {stderr}").into());
         }
-        let daemon = start(project, lsp_id, rgs_url, &dirs, &log, &[])?;
+        let daemon = start(project, lsp_id, rgs_url, &dirs, &log, limits)?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -625,7 +631,7 @@ fn fresh() -> Result<(Project, Wallet), Box<dyn Error>> {
     let (project, lsp_id) = connected()?;
     project.serve_gossip(&lsp_id)?;
     let rgs_url = format!("http://{}", project.port("rgs", 8080)?);
-    let wallet = Wallet::new(&project, &lsp_id, &rgs_url)?;
+    let wallet = Wallet::new(&project, &lsp_id, &rgs_url, &[])?;
     Ok((project, wallet))
 }
 
@@ -1153,7 +1159,7 @@ fn with_the_rgs_server_down_a_cold_start_receives_and_a_send_no_hint_reaches_nam
     let (project, lsp_id) = connected()?;
     // No RGS server: nothing listens on port 1.
     let rgs_url = "http://127.0.0.1:1";
-    let wallet = Wallet::new(&project, &lsp_id, rgs_url)?;
+    let wallet = Wallet::new(&project, &lsp_id, rgs_url, &[])?;
 
     // A receive needs no graph.
     assert_eq!(receive(&wallet, &project, FIRST_MSAT)?, FIRST_RECEIVED);
@@ -1178,7 +1184,7 @@ fn an_address_is_one_of_the_wallets_network_and_never_repeats() -> Result<(), Bo
     project.bootstrap()?;
     let lsp_id = project.lsp_id()?;
     // No RGS server: nothing listens on port 1.
-    let mut wallet = Wallet::new(&project, &lsp_id, "http://127.0.0.1:1")?;
+    let mut wallet = Wallet::new(&project, &lsp_id, "http://127.0.0.1:1", &[])?;
 
     let first = wallet.run(&["address"])?;
     let second = wallet.run(&["address"])?;
@@ -1461,5 +1467,75 @@ fn a_deposit_too_small_for_its_fee_waits_until_more_arrives() -> Result<(), Box<
     assert_eq!(pending_txid, &splice_txid);
     // 1,200 sat less the fee of a two-coin splice, 1,142 WU at 253 sat/kWu (spec 03, Evidence).
     assert_eq!(amount_msat, &msat(911_000), "{splicing:?}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs Docker and just images; run with just e2e"]
+fn a_deposit_over_the_fee_limit_waits_and_is_reported() -> Result<(), Box<dyn Error>> {
+    let msat = |v| tender_api::MsatString(tender_core::amount::Msat(v));
+    let (project, lsp_id) = connected()?;
+    // Before the wallet's first start reads the estimate, which the Esplora server then caches.
+    project.settle_fee_estimate(5)?;
+    project.serve_gossip(&lsp_id)?;
+    let rgs_url = format!("http://{}", project.port("rgs", 8080)?);
+    let wallet = Wallet::new(
+        &project,
+        &lsp_id,
+        &rgs_url,
+        &[("TENDER_MAX_ONCHAIN_FEE_RATE_SAT_PER_VB", "4")],
+    )?;
+    assert_eq!(receive(&wallet, &project, FIRST_MSAT)?, FIRST_RECEIVED);
+    let mut events = wallet.subscribe()?;
+
+    project.send_to_address(&wallet.run(&["address"])?, 50_000)?;
+    events.wait_for(&wallet, tender_api::EVENT_ONCHAIN_RECEIVED)?;
+    project.mine(1)?;
+    lsp_at_tip(&project)?;
+
+    let held = events.wait_past_decision(&wallet, tender_api::EVENT_SPLICE_IN_HELD)?;
+    assert_eq!(
+        held,
+        tender_api::Changed {
+            path: "/balance".to_string(),
+            failure: None,
+            held: Some(tender_api::HeldPart::FeeOverLimit {
+                amount_msat: msat(50_000_000),
+                estimate_sat_per_vb: 5,
+                limit_sat_per_vb: 4,
+            }),
+        }
+    );
+    let waiting: tender_api::Balance = wallet.api_get("/balance")?;
+    assert_eq!(waiting.spendable_msat, msat(49_500_000));
+    assert_eq!(
+        waiting.pending,
+        [tender_api::PendingPart::FeeOverLimit {
+            amount_msat: msat(50_000_000),
+            estimate_sat_per_vb: 5,
+            limit_sat_per_vb: 4,
+        }]
+    );
+    assert_eq!(
+        wallet.run(&["balance"])?,
+        "49500000 msat spendable, 50000000 msat pending\n  50000000 msat fee_over_limit (estimate \
+         5 sat/vB, limit 4 sat/vB)"
+    );
+
+    project.send_to_address(&wallet.run(&["address"])?, 50_000)?;
+    let (_, before_arrival) = events.wait_past(&wallet, tender_api::EVENT_ONCHAIN_RECEIVED)?;
+    assert_eq!(before_arrival, Vec::<String>::new());
+    project.mine(1)?;
+    lsp_at_tip(&project)?;
+
+    let held = events.wait_past_decision(&wallet, tender_api::EVENT_SPLICE_IN_HELD)?;
+    assert_eq!(
+        held.held,
+        Some(tender_api::HeldPart::FeeOverLimit {
+            amount_msat: msat(100_000_000),
+            estimate_sat_per_vb: 5,
+            limit_sat_per_vb: 4,
+        })
+    );
     Ok(())
 }

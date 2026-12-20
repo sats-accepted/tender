@@ -75,9 +75,10 @@ rust-lightning: a contribution goes only into a splice its owner initiates.
 
 - `POST /addresses` returns a new address of the node's on-chain wallet. An
   address is never reused for a later request.
-- A transaction that pays the wallet's on-chain wallet is a deposit. From the
-  moment the node sees it unconfirmed, it is pending in the balance, never
-  spendable.
+- A transaction that pays the wallet's on-chain wallet is a deposit. Any
+  unconfirmed output of the on-chain wallet (a deposit, send change, a close
+  payout, a claim or a sweep) is pending in the balance from the moment the
+  node sees it, never spendable, and splices in once confirmed.
 - The wallet splices in its confirmed coins that it has not reserved, all
   of them in one splice, with no change output, when all of these hold:
   - its channel with the LSP is usable;
@@ -259,6 +260,21 @@ rust-lightning: a contribution goes only into a splice its owner initiates.
 
 - `spendable_msat` is the channel's outbound capacity, as before. During a
   splice-out, LDK already holds it to the smaller of the old and new funding.
+  Open-channel `spendable_msat` and `incoming_payment` are both read from the
+  same `ChannelDetails` snapshot (`ChannelManager`), never split across
+  `ChannelManager` and `ChainMonitor`, so once an inbound HTLC is committed
+  by the peer it is in exactly one of `spendable_msat` or `pending_msat` at
+  every instant: in neither before the peer's `commitment_signed`
+  (`RemoteAnnounced`, omitted from `pending_inbound_htlcs`) because nothing is
+  owed yet; in `incoming_payment` from the peer's `commitment_signed`
+  (`AwaitingRemoteRevokeToAdd`), while `Committed`, and while queued in the
+  holding cell (`AwaitingCommitmentToRemoveFulfill`); moving atomically into
+  `spendable_msat` once `claim_funds` marks it `LocalRemoved(Fulfill)`
+  (`AwaitingRemoteRevokeToRemoveFulfill`) even while deferred monitor
+  persistence or remote revocation is still in flight; and in neither when
+  failing back (`AwaitingRemoteRevokeToRemoveFail`). `ChainMonitor` balances
+  (`list_balances`) are read only where no open `ChannelDetails` exists
+  (closing or closed channels), setting `uncounted`.
 - One Lightning payment carries no more than the channel's in-flight cap:
   the LSP's advertised cap, which at 100% is `u64::MAX`, capped at each
   funding's value, so it rises with a splice-in and falls with a
@@ -289,7 +305,8 @@ rust-lightning: a contribution goes only into a splice its owner initiates.
   - `no_channel`: confirmed coins waiting for a usable channel;
   - `splicing`: what a splice-in adds, from its negotiation until it locks,
     with its `txid` once signed and its confirmations;
-  - `unconfirmed`: a deposit with no confirmation, with its `txid`;
+  - `unconfirmed`: an unconfirmed output of the on-chain wallet, with its
+    `txid`;
   - `waiting`: confirmed coins waiting for the next splice-in to start, or
     while another splice of the wallet's is unlocked.
 
@@ -297,8 +314,11 @@ rust-lightning: a contribution goes only into a splice its owner initiates.
   most their input fee (`below_fee`) and the rest are held or waiting.
 - `uncounted` is true when some of the wallet's funds are in neither
   number:
-  - funds of a closing or closed channel not yet swept to the on-chain
-    wallet;
+  - a closing channel, or a closed channel while LDK still reports balances
+    for it (`lightning_balances` for a non-open channel or
+    `pending_balances_from_channel_closures`, which can overlap coins already
+    in `pending` once a monitor claim or sweep reaches the on-chain wallet
+    until the anti-reorg delay passes);
   - a splice-in whose record is missing or cannot be decoded, or any
     undecodable splice-in record (Failure Modes);
   - locked on-chain coins with no live splice-in candidate and no

@@ -17,8 +17,9 @@ use axum::http::header::CONTENT_TYPE;
 use axum::routing::get;
 use axum::{Json, Router};
 use tender_api::time::rfc3339;
-use tender_api::{Balance, MsatString, Node, ProblemDetails};
-use tender_node::{BalanceReport, Wallet};
+use tender_api::{Balance, MsatString, Node, PendingPart as WirePendingPart, ProblemDetails};
+use tender_node::bitcoin::Txid;
+use tender_node::{BalanceReport, PendingPart, SignedSplice, Wallet};
 use tokio::sync::{mpsc, watch};
 use utoipa::OpenApi;
 use utoipa::openapi::OpenApi as Document;
@@ -67,10 +68,74 @@ async fn node(State(served): State<Served>) -> Json<Node> {
     })
 }
 
-fn balance_wire(report: BalanceReport) -> Balance {
+fn pending_part_wire(part: &PendingPart<Txid>) -> WirePendingPart {
+    match *part {
+        PendingPart::BelowDust {
+            amount,
+            added,
+            limit,
+        } => WirePendingPart::BelowDust {
+            amount_msat: MsatString(amount),
+            added_msat: MsatString(added),
+            limit_msat: MsatString(limit),
+        },
+        PendingPart::BelowFee { amount, rate } => WirePendingPart::BelowFee {
+            amount_msat: MsatString(amount),
+            fee_rate_sat_per_vb: rate.get(),
+        },
+        PendingPart::FeeOverLimit {
+            amount,
+            estimate,
+            limit,
+        } => WirePendingPart::FeeOverLimit {
+            amount_msat: MsatString(amount),
+            estimate_sat_per_vb: estimate.get(),
+            limit_sat_per_vb: limit.0.get(),
+        },
+        PendingPart::FeeOverShare {
+            amount,
+            fee,
+            max_share,
+        } => WirePendingPart::FeeOverShare {
+            amount_msat: MsatString(amount),
+            fee_msat: MsatString(fee),
+            max_share_percent: max_share.percent(),
+        },
+        PendingPart::IncomingPayment { amount } => WirePendingPart::IncomingPayment {
+            amount_msat: MsatString(amount),
+        },
+        PendingPart::NoChannel { amount } => WirePendingPart::NoChannel {
+            amount_msat: MsatString(amount),
+        },
+        PendingPart::Splicing { amount, signed } => {
+            let (txid, confirmations) = match signed {
+                None => (None, None),
+                Some(SignedSplice {
+                    txid,
+                    confirmations,
+                }) => (Some(txid.to_string()), Some(confirmations)),
+            };
+            WirePendingPart::Splicing {
+                amount_msat: MsatString(amount),
+                txid,
+                confirmations,
+            }
+        }
+        PendingPart::Unconfirmed { amount, txid } => WirePendingPart::Unconfirmed {
+            amount_msat: MsatString(amount),
+            txid: txid.to_string(),
+        },
+        PendingPart::Waiting { amount } => WirePendingPart::Waiting {
+            amount_msat: MsatString(amount),
+        },
+    }
+}
+
+fn balance_wire(report: &BalanceReport) -> Balance {
     Balance {
         spendable_msat: MsatString(report.balance.spendable),
         pending_msat: MsatString(report.balance.pending),
+        pending: report.pending.iter().map(pending_part_wire).collect(),
         uncounted: report.uncounted,
         synced_at: report.synced_at.map(rfc3339),
     }
@@ -81,11 +146,12 @@ fn balance_wire(report: BalanceReport) -> Balance {
     path = "/balance",
     responses(
         (status = OK, body = Balance),
+        (status = INTERNAL_SERVER_ERROR, body = ProblemDetails, content_type = "application/problem+json"),
         (status = SERVICE_UNAVAILABLE, body = ProblemDetails, content_type = "application/problem+json"),
     )
 )]
 async fn balance(State(served): State<Served>) -> Result<Json<Balance>, Problem> {
-    Ok(Json(balance_wire(served.wallet.balance().await?)))
+    Ok(Json(balance_wire(&served.wallet.balance().await?)))
 }
 
 fn routes() -> OpenApiRouter<Served> {
@@ -171,6 +237,141 @@ mod tests {
                 "/payments",
                 "/payments/{payment_hash}"
             ]
+        );
+    }
+
+    fn check_pending_part_wire(part: PendingPart<Txid>, expected: WirePendingPart) {
+        let report = BalanceReport {
+            balance: tender_node::Balance {
+                spendable: tender_node::Msat(10_000),
+                pending: part.amount(),
+            },
+            pending: vec![part],
+            uncounted: false,
+            synced_at: None,
+        };
+        assert_eq!(balance_wire(&report).pending, [expected]);
+    }
+
+    #[test]
+    fn balance_wire_maps_held_pending_parts() {
+        use tender_node::{MaxOnchainFeeRate, MaxSpliceInFeeShare, Msat, SatPerVb};
+
+        let msat = |v| MsatString(Msat(v));
+        check_pending_part_wire(
+            PendingPart::BelowDust {
+                amount: Msat(10_000),
+                added: Msat(545_000),
+                limit: Msat(546_000),
+            },
+            WirePendingPart::BelowDust {
+                amount_msat: msat(10_000),
+                added_msat: msat(545_000),
+                limit_msat: msat(546_000),
+            },
+        );
+        check_pending_part_wire(
+            PendingPart::BelowFee {
+                amount: Msat(10_000),
+                rate: SatPerVb::new(2).unwrap(),
+            },
+            WirePendingPart::BelowFee {
+                amount_msat: msat(10_000),
+                fee_rate_sat_per_vb: 2,
+            },
+        );
+        check_pending_part_wire(
+            PendingPart::FeeOverLimit {
+                amount: Msat(10_000),
+                estimate: SatPerVb::new(26).unwrap(),
+                limit: MaxOnchainFeeRate::default(),
+            },
+            WirePendingPart::FeeOverLimit {
+                amount_msat: msat(10_000),
+                estimate_sat_per_vb: 26,
+                limit_sat_per_vb: 25,
+            },
+        );
+        check_pending_part_wire(
+            PendingPart::FeeOverShare {
+                amount: Msat(10_000),
+                fee: Msat(435_000),
+                max_share: MaxSpliceInFeeShare::default(),
+            },
+            WirePendingPart::FeeOverShare {
+                amount_msat: msat(10_000),
+                fee_msat: msat(435_000),
+                max_share_percent: 30,
+            },
+        );
+    }
+
+    #[test]
+    fn balance_wire_maps_active_pending_parts() {
+        use tender_node::Msat;
+        use tender_node::bitcoin::hashes::Hash as _;
+
+        let txid = Txid::from_byte_array([0x12; 32]);
+        let tx = txid.to_string();
+        let msat = |v| MsatString(Msat(v));
+        check_pending_part_wire(
+            PendingPart::IncomingPayment {
+                amount: Msat(10_000),
+            },
+            WirePendingPart::IncomingPayment {
+                amount_msat: msat(10_000),
+            },
+        );
+        check_pending_part_wire(
+            PendingPart::NoChannel {
+                amount: Msat(10_000),
+            },
+            WirePendingPart::NoChannel {
+                amount_msat: msat(10_000),
+            },
+        );
+        check_pending_part_wire(
+            PendingPart::Splicing {
+                amount: Msat(10_000),
+                signed: None,
+            },
+            WirePendingPart::Splicing {
+                amount_msat: msat(10_000),
+                txid: None,
+                confirmations: None,
+            },
+        );
+        check_pending_part_wire(
+            PendingPart::Splicing {
+                amount: Msat(10_000),
+                signed: Some(SignedSplice {
+                    txid,
+                    confirmations: 1,
+                }),
+            },
+            WirePendingPart::Splicing {
+                amount_msat: msat(10_000),
+                txid: Some(tx.clone()),
+                confirmations: Some(1),
+            },
+        );
+        check_pending_part_wire(
+            PendingPart::Unconfirmed {
+                amount: Msat(5_000),
+                txid,
+            },
+            WirePendingPart::Unconfirmed {
+                amount_msat: msat(5_000),
+                txid: tx,
+            },
+        );
+        check_pending_part_wire(
+            PendingPart::Waiting {
+                amount: Msat(5_000),
+            },
+            WirePendingPart::Waiting {
+                amount_msat: msat(5_000),
+            },
         );
     }
 }

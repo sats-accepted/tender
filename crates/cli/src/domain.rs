@@ -10,8 +10,11 @@ use tender_api::{
     EVENT_LAGGED, EVENT_PAYMENT_FAILED, EVENT_PAYMENT_SUCCEEDED,
 };
 use tender_core::amount::Msat;
+use tender_core::balance::{PendingPart, SignedSplice};
 use tender_core::fee_limit::MaxRoutingFee;
+use tender_core::fee_rate::{MaxOnchainFeeRate, SatPerVb};
 use tender_core::invoice::Paid;
+use tender_core::splice_in::MaxSpliceInFeeShare;
 
 /// A response or event that parsed as JSON but broke the API's invariants.
 #[derive(Debug, Eq, PartialEq, thiserror::Error)]
@@ -27,6 +30,8 @@ pub enum InvalidResponse {
     EmptyFailureReason,
     #[error("the daemon returned an empty node ID")]
     EmptyNodeId,
+    #[error("pending {reason} part has an empty txid")]
+    EmptyPendingTxid { reason: &'static str },
     #[error("invoice {payment_hash} is {state} yet carries a failure")]
     EndedInvoiceWithFailure {
         payment_hash: String,
@@ -38,6 +43,15 @@ pub enum InvalidResponse {
     EventWithUnexpectedFailure { kind: &'static str, path: String },
     #[error("channel {channel_id} names a funding txid or vout without the other")]
     HalfAFunding { channel_id: String },
+    #[error("pending splicing part names a txid or confirmations without the other")]
+    HalfSignedSplice,
+    #[error("pending {reason} part has zero {field}")]
+    InvalidFeeRate {
+        field: &'static str,
+        reason: &'static str,
+    },
+    #[error("pending fee_over_share part has max_share_percent {percent} outside 1..=99")]
+    InvalidFeeShare { percent: u8 },
     #[error("payment {payment_hash} is {state} yet carries a failure")]
     NonFailedPaymentWithFailure {
         payment_hash: String,
@@ -45,6 +59,11 @@ pub enum InvalidResponse {
     },
     #[error("invoice {payment_hash} is paid without received_msat and withheld_msat")]
     PaidMissingAmounts { payment_hash: String },
+    #[error(
+        "balance pending_msat ({pending}) does not equal the sum of its pending parts \
+         ({parts_sum_msat} msat)"
+    )]
+    PendingSumMismatch { parts_sum_msat: u128, pending: Msat },
     #[error("failure {reason:?} names quoted_msat ({quoted}) without withheld_msat")]
     QuotedWithoutWithheld { reason: String, quoted: Msat },
     #[error("payment {payment_hash} succeeded without a fee_msat field")]
@@ -150,12 +169,106 @@ impl TryFrom<wire::Address> for Address {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Balance {
     pub spendable: Msat,
     pub pending: Msat,
+    pub pending_parts: Vec<PendingPart<String>>,
     pub uncounted: bool,
     pub synced_at: Option<Duration>,
+}
+
+fn pending_part_from_wire(part: wire::PendingPart) -> Result<PendingPart<String>, InvalidResponse> {
+    let rate = |value, reason, field| {
+        SatPerVb::new(value).map_err(|_| InvalidResponse::InvalidFeeRate { field, reason })
+    };
+    match part {
+        wire::PendingPart::BelowDust {
+            amount_msat,
+            added_msat,
+            limit_msat,
+        } => Ok(PendingPart::BelowDust {
+            amount: amount_msat.0,
+            added: added_msat.0,
+            limit: limit_msat.0,
+        }),
+        wire::PendingPart::BelowFee {
+            amount_msat,
+            fee_rate_sat_per_vb,
+        } => Ok(PendingPart::BelowFee {
+            amount: amount_msat.0,
+            rate: rate(fee_rate_sat_per_vb, "below_fee", "fee_rate_sat_per_vb")?,
+        }),
+        wire::PendingPart::FeeOverLimit {
+            amount_msat,
+            estimate_sat_per_vb,
+            limit_sat_per_vb,
+        } => Ok(PendingPart::FeeOverLimit {
+            amount: amount_msat.0,
+            estimate: rate(estimate_sat_per_vb, "fee_over_limit", "estimate_sat_per_vb")?,
+            limit: MaxOnchainFeeRate(rate(
+                limit_sat_per_vb,
+                "fee_over_limit",
+                "limit_sat_per_vb",
+            )?),
+        }),
+        wire::PendingPart::FeeOverShare {
+            amount_msat,
+            fee_msat,
+            max_share_percent,
+        } => Ok(PendingPart::FeeOverShare {
+            amount: amount_msat.0,
+            fee: fee_msat.0,
+            max_share: MaxSpliceInFeeShare::new(max_share_percent).map_err(|_| {
+                InvalidResponse::InvalidFeeShare {
+                    percent: max_share_percent,
+                }
+            })?,
+        }),
+        wire::PendingPart::IncomingPayment { amount_msat } => Ok(PendingPart::IncomingPayment {
+            amount: amount_msat.0,
+        }),
+        wire::PendingPart::NoChannel { amount_msat } => Ok(PendingPart::NoChannel {
+            amount: amount_msat.0,
+        }),
+        wire::PendingPart::Splicing {
+            amount_msat,
+            txid,
+            confirmations,
+        } => {
+            let signed = match (txid, confirmations) {
+                (None, None) => None,
+                (Some(txid), Some(confirmations)) => {
+                    if txid.is_empty() {
+                        return Err(InvalidResponse::EmptyPendingTxid { reason: "splicing" });
+                    }
+                    Some(SignedSplice {
+                        txid,
+                        confirmations,
+                    })
+                }
+                _ => return Err(InvalidResponse::HalfSignedSplice),
+            };
+            Ok(PendingPart::Splicing {
+                amount: amount_msat.0,
+                signed,
+            })
+        }
+        wire::PendingPart::Unconfirmed { amount_msat, txid } => {
+            if txid.is_empty() {
+                return Err(InvalidResponse::EmptyPendingTxid {
+                    reason: "unconfirmed",
+                });
+            }
+            Ok(PendingPart::Unconfirmed {
+                amount: amount_msat.0,
+                txid,
+            })
+        }
+        wire::PendingPart::Waiting { amount_msat } => Ok(PendingPart::Waiting {
+            amount: amount_msat.0,
+        }),
+    }
 }
 
 impl TryFrom<wire::Balance> for Balance {
@@ -168,9 +281,25 @@ impl TryFrom<wire::Balance> for Balance {
             .map(parse_rfc3339)
             .transpose()
             .map_err(InvalidResponse::SyncedAt)?;
+        let pending_parts = balance
+            .pending
+            .into_iter()
+            .map(pending_part_from_wire)
+            .collect::<Result<Vec<_>, _>>()?;
+        let parts_sum_msat: u128 = pending_parts
+            .iter()
+            .map(|part| u128::from(part.amount().0))
+            .sum();
+        if parts_sum_msat != u128::from(balance.pending_msat.0.0) {
+            return Err(InvalidResponse::PendingSumMismatch {
+                parts_sum_msat,
+                pending: balance.pending_msat.0,
+            });
+        }
         Ok(Self {
             spendable: balance.spendable_msat.0,
             pending: balance.pending_msat.0,
+            pending_parts,
             uncounted: balance.uncounted,
             synced_at,
         })
@@ -647,7 +776,7 @@ mod tests {
     fn a_balance_reads_when_it_synced_or_that_it_never_has() {
         let parse = |synced_at: &str| {
             let raw: wire::Balance = serde_json::from_str(&format!(
-                r#"{{"spendable_msat":"0","pending_msat":"0","uncounted":false,"synced_at":{synced_at}}}"#
+                r#"{{"spendable_msat":"0","pending_msat":"0","pending":[],"uncounted":false,"synced_at":{synced_at}}}"#
             ))
             .unwrap();
             Balance::try_from(raw)
@@ -661,6 +790,94 @@ mod tests {
             parse(r#""yesterday""#),
             Err(InvalidResponse::SyncedAt(_))
         ));
+    }
+
+    #[test]
+    fn pending_parts_validate_invariants_at_the_wire_boundary() {
+        let parse = |part: &str| {
+            let raw: wire::Balance = serde_json::from_str(&format!(
+                r#"{{"spendable_msat":"0","pending_msat":"1000","pending":[{part}],"uncounted":false,"synced_at":null}}"#
+            ))
+            .unwrap();
+            Balance::try_from(raw)
+        };
+
+        assert_eq!(
+            parse(r#"{"reason":"splicing","amount_msat":"1000","txid":null,"confirmations":null}"#)
+                .unwrap()
+                .pending_parts,
+            vec![PendingPart::Splicing {
+                amount: Msat(1_000),
+                signed: None,
+            }]
+        );
+        assert_eq!(
+            parse(r#"{"reason":"splicing","amount_msat":"1000","txid":"aa","confirmations":null}"#),
+            Err(InvalidResponse::HalfSignedSplice)
+        );
+        assert_eq!(
+            parse(r#"{"reason":"splicing","amount_msat":"1000","txid":null,"confirmations":0}"#),
+            Err(InvalidResponse::HalfSignedSplice)
+        );
+        assert_eq!(
+            parse(r#"{"reason":"splicing","amount_msat":"1000","txid":"","confirmations":0}"#),
+            Err(InvalidResponse::EmptyPendingTxid { reason: "splicing" })
+        );
+        assert_eq!(
+            parse(r#"{"reason":"unconfirmed","amount_msat":"1000","txid":""}"#),
+            Err(InvalidResponse::EmptyPendingTxid {
+                reason: "unconfirmed"
+            })
+        );
+        assert_eq!(
+            parse(r#"{"reason":"below_fee","amount_msat":"1000","fee_rate_sat_per_vb":0}"#),
+            Err(InvalidResponse::InvalidFeeRate {
+                field: "fee_rate_sat_per_vb",
+                reason: "below_fee",
+            })
+        );
+        assert_eq!(
+            parse(
+                r#"{"reason":"fee_over_limit","amount_msat":"1000","estimate_sat_per_vb":0,"limit_sat_per_vb":25}"#
+            ),
+            Err(InvalidResponse::InvalidFeeRate {
+                field: "estimate_sat_per_vb",
+                reason: "fee_over_limit",
+            })
+        );
+        assert_eq!(
+            parse(
+                r#"{"reason":"fee_over_share","amount_msat":"1000","fee_msat":"400","max_share_percent":100}"#
+            ),
+            Err(InvalidResponse::InvalidFeeShare { percent: 100 })
+        );
+    }
+
+    #[test]
+    fn balance_refuses_pending_msat_that_does_not_equal_the_sum_of_its_parts() {
+        let raw: wire::Balance = serde_json::from_str(
+            r#"{"spendable_msat":"0","pending_msat":"1500","pending":[{"reason":"waiting","amount_msat":"1000"}],"uncounted":false,"synced_at":null}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            Balance::try_from(raw),
+            Err(InvalidResponse::PendingSumMismatch {
+                parts_sum_msat: 1_000,
+                pending: Msat(1_500),
+            })
+        );
+        let overflow: wire::Balance = serde_json::from_str(&format!(
+            r#"{{"spendable_msat":"0","pending_msat":"0","pending":[{{"reason":"waiting","amount_msat":"{max}"}},{{"reason":"no_channel","amount_msat":"1"}}],"uncounted":false,"synced_at":null}}"#,
+            max = u64::MAX,
+        ))
+        .unwrap();
+        assert_eq!(
+            Balance::try_from(overflow),
+            Err(InvalidResponse::PendingSumMismatch {
+                parts_sum_msat: u128::from(u64::MAX) + 1,
+                pending: Msat(0),
+            })
+        );
     }
 
     #[test]

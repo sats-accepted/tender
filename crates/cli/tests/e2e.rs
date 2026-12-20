@@ -804,7 +804,13 @@ fn an_address_is_one_of_the_wallets_network_and_never_repeats() -> Result<(), Bo
             error = Some(err);
             Ok(true)
         }
-        Ok(balance) => Ok(balance.uncounted && balance.synced_at.is_some()),
+        Ok(balance) => Ok(!balance.uncounted
+            && balance.synced_at.is_some()
+            && balance.pending_msat.0.0 == 50_000_000
+            && balance.pending
+                == [tender_api::PendingPart::NoChannel {
+                    amount_msat: tender_api::MsatString(tender_core::amount::Msat(50_000_000)),
+                }]),
     })?;
     if let Some(err) = error {
         return Err(err);

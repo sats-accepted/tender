@@ -22,7 +22,9 @@ use domain::{
 use tender_api::default_socket;
 use tender_api::time::rfc3339;
 use tender_core::amount::Msat;
-use tender_core::balance::{DEFAULT_MAX_AGE_SECS, Freshness, MaxAge, freshness};
+use tender_core::balance::{
+    DEFAULT_MAX_AGE_SECS, Freshness, MaxAge, PendingPart, SignedSplice, freshness,
+};
 use tender_core::fee_limit::MaxRoutingFee;
 use tender_core::invoice::Paid;
 use tender_core::network::Network;
@@ -496,6 +498,45 @@ fn listed(channels: &[Channel]) -> Vec<String> {
     }
 }
 
+fn described_pending(part: &PendingPart<String>) -> String {
+    match part {
+        PendingPart::BelowDust {
+            amount,
+            added,
+            limit,
+        } => format!("{amount} below_dust (would add {added}, limit {limit})"),
+        PendingPart::BelowFee { amount, rate } => format!("{amount} below_fee ({rate})"),
+        PendingPart::FeeOverLimit {
+            amount,
+            estimate,
+            limit,
+        } => format!("{amount} fee_over_limit (estimate {estimate}, limit {limit})"),
+        PendingPart::FeeOverShare {
+            amount,
+            fee,
+            max_share,
+        } => format!("{amount} fee_over_share (fee {fee}, max {max_share})"),
+        PendingPart::IncomingPayment { amount } => format!("{amount} incoming_payment"),
+        PendingPart::NoChannel { amount } => format!("{amount} no_channel"),
+        PendingPart::Splicing { amount, signed } => match signed {
+            None => format!("{amount} splicing (negotiating)"),
+            Some(SignedSplice {
+                txid,
+                confirmations,
+            }) => {
+                let depth: Cow<str> = match confirmations {
+                    0 => "unconfirmed".into(),
+                    1 => "1 confirmation".into(),
+                    n => format!("{n} confirmations").into(),
+                };
+                format!("{amount} splicing ({txid}, {depth})")
+            }
+        },
+        PendingPart::Unconfirmed { amount, txid } => format!("{amount} unconfirmed ({txid})"),
+        PendingPart::Waiting { amount } => format!("{amount} waiting"),
+    }
+}
+
 /// Prints the balance, warning of funds it leaves out and of a chain view older than `max_age`.
 async fn balance(client: &Client, max_age: MaxAge) -> Result<(), Box<dyn Error>> {
     // Read first, so a clock that fails prints no balance.
@@ -510,8 +551,17 @@ async fn balance(client: &Client, max_age: MaxAge) -> Result<(), Box<dyn Error>>
             balance.spendable, balance.pending
         ),
     )?;
+    for part in &balance.pending_parts {
+        print(
+            "a pending balance part",
+            format!("  {}", described_pending(part)),
+        )?;
+    }
     if balance.uncounted {
-        eprintln!("warning: funds from a closed channel or on chain are not in this balance");
+        eprintln!(
+            "warning: funds from a closing or closed channel, an unrecorded splice-in, or \
+             unaccounted locked coins are not in this balance"
+        );
     }
     match freshness(now, balance.synced_at, max_age) {
         Freshness::Current => {}
@@ -659,6 +709,96 @@ mod tests {
     #[test]
     fn a_wallet_with_no_channel_says_so() {
         assert_eq!(listed(&[]), ["no channels"]);
+    }
+
+    #[test]
+    fn every_pending_part_renders_its_amount_reason_and_fields() {
+        use tender_core::fee_rate::{MaxOnchainFeeRate, SatPerVb};
+        use tender_core::splice_in::MaxSpliceInFeeShare;
+
+        assert_eq!(
+            described_pending(&PendingPart::BelowDust {
+                amount: Msat(766_000),
+                added: Msat(545_000),
+                limit: Msat(546_000),
+            }),
+            "766000 msat below_dust (would add 545000 msat, limit 546000 msat)"
+        );
+        assert_eq!(
+            described_pending(&PendingPart::BelowFee {
+                amount: Msat(69_000),
+                rate: SatPerVb::new(2).unwrap(),
+            }),
+            "69000 msat below_fee (2 sat/vB)"
+        );
+        assert_eq!(
+            described_pending(&PendingPart::FeeOverLimit {
+                amount: Msat(100_000_000),
+                estimate: SatPerVb::new(26).unwrap(),
+                limit: MaxOnchainFeeRate::default(),
+            }),
+            "100000000 msat fee_over_limit (estimate 26 sat/vB, limit 25 sat/vB)"
+        );
+        assert_eq!(
+            described_pending(&PendingPart::FeeOverShare {
+                amount: Msat(1_449_000),
+                fee: Msat(435_000),
+                max_share: MaxSpliceInFeeShare::default(),
+            }),
+            "1449000 msat fee_over_share (fee 435000 msat, max 30%)"
+        );
+        assert_eq!(
+            described_pending(&PendingPart::IncomingPayment {
+                amount: Msat(5_000),
+            }),
+            "5000 msat incoming_payment"
+        );
+        assert_eq!(
+            described_pending(&PendingPart::NoChannel {
+                amount: Msat(50_000_000),
+            }),
+            "50000000 msat no_channel"
+        );
+        assert_eq!(
+            described_pending(&PendingPart::Splicing {
+                amount: Msat(49_565_000),
+                signed: None,
+            }),
+            "49565000 msat splicing (negotiating)"
+        );
+        assert_eq!(
+            described_pending(&PendingPart::Splicing {
+                amount: Msat(49_565_000),
+                signed: Some(SignedSplice {
+                    txid: "aa".to_string(),
+                    confirmations: 0,
+                }),
+            }),
+            "49565000 msat splicing (aa, unconfirmed)"
+        );
+        assert_eq!(
+            described_pending(&PendingPart::Splicing {
+                amount: Msat(49_565_000),
+                signed: Some(SignedSplice {
+                    txid: "aa".to_string(),
+                    confirmations: 1,
+                }),
+            }),
+            "49565000 msat splicing (aa, 1 confirmation)"
+        );
+        assert_eq!(
+            described_pending(&PendingPart::Unconfirmed {
+                amount: Msat(50_000_000),
+                txid: "bb".to_string(),
+            }),
+            "50000000 msat unconfirmed (bb)"
+        );
+        assert_eq!(
+            described_pending(&PendingPart::Waiting {
+                amount: Msat(20_000_000),
+            }),
+            "20000000 msat waiting"
+        );
     }
 
     #[test]

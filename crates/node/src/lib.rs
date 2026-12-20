@@ -64,7 +64,7 @@ pub use splice_in::{SpliceInError, SpliceInFailure};
 pub use status::{GraphSize, StatusError, SyncTimes, WalletStatus};
 pub use store_mode::{StoreBackend, StoreModeError, StoreModeParseError, StoreModeState};
 pub use tender_core::amount::{Msat, NotMsat, Ppm};
-pub use tender_core::balance::Balance;
+pub use tender_core::balance::{Balance, PendingPart, SignedSplice};
 pub use tender_core::error::ErrorKind;
 pub use tender_core::fee_limit::{MaxLiquidityFee, MaxRoutingFee};
 pub use tender_core::fee_rate::{MaxOnchainFeeRate, NotSatPerVb, SatPerVb, SatPerVbZero};
@@ -239,6 +239,8 @@ pub struct Wallet {
     our_to_self_delay: ToSelfDelay,
     max_liquidity_fee: MaxLiquidityFee,
     max_routing_fee: Option<MaxRoutingFee>,
+    max_onchain_fee_rate: MaxOnchainFeeRate,
+    max_splice_in_fee_share: MaxSpliceInFeeShare,
     rgs_url: RgsUrl,
     runtime: Handle,
     node: Arc<Node>,
@@ -676,6 +678,8 @@ impl Wallet {
             our_to_self_delay: settings.our_to_self_delay,
             max_liquidity_fee: settings.max_liquidity_fee,
             max_routing_fee: settings.max_routing_fee,
+            max_onchain_fee_rate: settings.max_onchain_fee_rate,
+            max_splice_in_fee_share: settings.max_splice_in_fee_share,
             rgs_url: settings.rgs_url.clone(),
             runtime,
             node,

@@ -557,9 +557,9 @@ impl KvStore {
             })
     }
 
-    /// Lists and decodes every `tender / splice_ins` entry, passing over undecodable records
+    /// Lists and decodes every `tender / splice_ins` entry, counting undecodable keys or values
     /// without overwriting or deleting them (spec 04).
-    pub(crate) async fn list_splice_ins(&self) -> Result<Vec<SpliceInRecord>, KvError> {
+    pub(crate) async fn list_splice_ins(&self) -> Result<SpliceInRecords, KvError> {
         let keys = self
             .list(PRIMARY, SPLICE_INS_SECONDARY)
             .await
@@ -573,9 +573,11 @@ impl KvStore {
                 )
             })?;
         let mut records = Vec::new();
+        let mut undecodable = 0_usize;
         for key in keys {
             let Some(id) = parse_user_splice_id_key(&key) else {
                 log::warn!("passing over undecodable key {PRIMARY}/{SPLICE_INS_SECONDARY}/{key}");
+                undecodable += 1;
                 continue;
             };
             let Some(bytes) = self
@@ -600,11 +602,15 @@ impl KvStore {
                         "passing over undecodable record {PRIMARY}/{SPLICE_INS_SECONDARY}/{key}: \
                          {source}"
                     );
+                    undecodable += 1;
                 }
                 Ok(record) => records.push(record),
             }
         }
-        Ok(records)
+        Ok(SpliceInRecords {
+            records,
+            undecodable,
+        })
     }
 
     #[cfg(test)]
@@ -641,6 +647,13 @@ pub(crate) enum SpliceInRecordState {
     Negotiating,
     /// Negotiated and signed; awaiting confirmation and lock.
     Signed { txid: Txid },
+}
+
+/// Decoded `tender / splice_ins` entries plus the count of undecodable keys or values (spec 04).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct SpliceInRecords {
+    pub(crate) records: Vec<SpliceInRecord>,
+    pub(crate) undecodable: usize,
 }
 
 /// Decoded `tender / splice_ins / <user_splice_id_hex>` record (spec 03, spec 04).
@@ -2327,7 +2340,8 @@ mod tests {
                 .unwrap();
 
             let listed = store.list_splice_ins().await.unwrap();
-            assert_eq!(listed, vec![good]);
+            assert_eq!(listed.records, vec![good]);
+            assert_eq!(listed.undecodable, 3);
 
             let overwrite = SpliceInRecord {
                 user_splice_id: corrupt_id,

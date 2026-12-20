@@ -10,10 +10,10 @@ use tender_node::{
     LogSink, Lsp, MaxLiquidityFee, MaxOnchainFeeRate, MaxRoutingFee, MaxSpliceInFeeShare, Mnemonic,
     Msat, Network, NetworkGraphCapacity, NodeEntropy, NodeError, NotFailedBack, NotMsat,
     NotNetwork, OnchainSyncInterval, Paid, ParseInvoiceError, ParseOrSemanticError, PayError,
-    Payment, PaymentHash, PaymentSizes, Ppm, PublicKey, QuoteRefusal, ReceiveError,
-    RecordDecodeError, Refusal, RgsTimeout, RgsUrl, SendEnd, SendState, Settings, SocketAddress,
-    SocketAddressParseError, SpliceInError, SpliceInFailure, StartError, ToSelfDelay,
-    TxPrevoutBudget, Wallet, WalletEvent, bip39, bitcoin, ldk_network,
+    Payment, PaymentHash, PaymentSizes, PendingPart, Ppm, PublicKey, QuoteRefusal, ReceiveError,
+    RecordDecodeError, Refusal, RgsTimeout, RgsUrl, SendEnd, SendState, Settings, SignedSplice,
+    SocketAddress, SocketAddressParseError, SpliceInError, SpliceInFailure, StartError,
+    ToSelfDelay, TxPrevoutBudget, Wallet, WalletEvent, bip39, bitcoin, ldk_network,
 };
 
 fn match_public_errors(
@@ -86,6 +86,8 @@ const _: Option<
             NodeError,
             NotFailedBack,
             NotMsat,
+            PendingPart<bitcoin::Txid>,
+            SignedSplice<bitcoin::Txid>,
             SpliceInError,
             SpliceInFailure,
         ),
@@ -144,6 +146,7 @@ fn settings_and_public_api_types_are_accessible_from_tender_node_alone() {
     };
     let report = BalanceReport {
         balance,
+        pending: Vec::new(),
         uncounted: false,
         synced_at: None,
     };

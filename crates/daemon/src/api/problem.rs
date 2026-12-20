@@ -523,6 +523,7 @@ impl From<AddressError> for Problem {
 impl From<BalanceError> for Problem {
     fn from(error: BalanceError) -> Self {
         let problem = match &error {
+            BalanceError::Kv(_) => WalletProblem::RecordFailed,
             BalanceError::Shutdown(_) => WalletProblem::Stopping,
         };
         Self::wallet(problem, error.kind(), &error)
@@ -712,6 +713,17 @@ mod tests {
     fn a_balance_cut_short_by_the_runtime_is_the_wallet_stopping() {
         let problem = Problem::from(BalanceError::Shutdown(cancelled()));
         assert_eq!(problem.details().kind, "/problems/stopping");
+
+        let kv_details = Problem::from(BalanceError::Kv(tender_node::KvError::Io {
+            operation: Box::new(tender_node::KvOperation::List {
+                primary: "tender".to_string(),
+                secondary: "splice_ins".to_string(),
+            }),
+            source: std::io::Error::other("disk"),
+        }))
+        .details();
+        assert_eq!(kv_details.status, 500);
+        assert_eq!(kv_details.kind, "/problems/record-failed");
     }
 
     #[test]

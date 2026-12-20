@@ -49,6 +49,50 @@ pub struct Address {
     pub address: String,
 }
 
+/// One part of `pending_msat`, tagged by its `reason` (spec 01, The API; spec 03, The balance).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum PendingPart {
+    BelowDust {
+        amount_msat: MsatString,
+        added_msat: MsatString,
+        limit_msat: MsatString,
+    },
+    BelowFee {
+        amount_msat: MsatString,
+        fee_rate_sat_per_vb: u64,
+    },
+    FeeOverLimit {
+        amount_msat: MsatString,
+        estimate_sat_per_vb: u64,
+        limit_sat_per_vb: u64,
+    },
+    FeeOverShare {
+        amount_msat: MsatString,
+        fee_msat: MsatString,
+        max_share_percent: u8,
+    },
+    IncomingPayment {
+        amount_msat: MsatString,
+    },
+    NoChannel {
+        amount_msat: MsatString,
+    },
+    Splicing {
+        amount_msat: MsatString,
+        txid: Option<String>,
+        confirmations: Option<u32>,
+    },
+    Unconfirmed {
+        amount_msat: MsatString,
+        txid: String,
+    },
+    Waiting {
+        amount_msat: MsatString,
+    },
+}
+
 /// What the wallet can spend, and what is on its way beside it.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -57,7 +101,10 @@ pub struct Balance {
     pub spendable_msat: MsatString,
     /// On its way but not yet spendable, and never added to `spendable_msat`.
     pub pending_msat: MsatString,
-    /// Whether funds of a closing or closed channel, or on chain, are left out.
+    /// The parts of `pending_msat`, each with why it waits.
+    pub pending: Vec<PendingPart>,
+    /// Whether funds of a closing or closed channel, an unrecorded splice-in, or unaccounted
+    /// locked coins are left out.
     pub uncounted: bool,
     /// When the node's chain view last synced, the older of its Lightning and on-chain
     /// wallets', as RFC 3339 in UTC; null until both have. A close or a confirmation since is
@@ -349,5 +396,88 @@ mod tests {
         assert!(encoded.get("expiry_secs").is_none());
         let decoded: NewInvoice = serde_json::from_value(encoded).unwrap();
         assert_eq!(decoded, request);
+    }
+
+    #[test]
+    fn every_pending_part_round_trips_tagged_by_reason() {
+        let msat = |v| MsatString(Msat(v));
+        let check = |part: PendingPart, expected: serde_json::Value| {
+            let encoded = serde_json::to_value(&part).unwrap();
+            assert_eq!(encoded, expected);
+            let decoded: PendingPart = serde_json::from_value(encoded).unwrap();
+            assert_eq!(decoded, part);
+        };
+        check(
+            PendingPart::BelowDust {
+                amount_msat: msat(766_000),
+                added_msat: msat(545_000),
+                limit_msat: msat(546_000),
+            },
+            serde_json::json!({"reason": "below_dust", "amount_msat": "766000", "added_msat": "545000", "limit_msat": "546000"}),
+        );
+        check(
+            PendingPart::BelowFee {
+                amount_msat: msat(69_000),
+                fee_rate_sat_per_vb: 2,
+            },
+            serde_json::json!({"reason": "below_fee", "amount_msat": "69000", "fee_rate_sat_per_vb": 2}),
+        );
+        check(
+            PendingPart::FeeOverLimit {
+                amount_msat: msat(100_000_000),
+                estimate_sat_per_vb: 26,
+                limit_sat_per_vb: 25,
+            },
+            serde_json::json!({"reason": "fee_over_limit", "amount_msat": "100000000", "estimate_sat_per_vb": 26, "limit_sat_per_vb": 25}),
+        );
+        check(
+            PendingPart::FeeOverShare {
+                amount_msat: msat(1_449_000),
+                fee_msat: msat(435_000),
+                max_share_percent: 30,
+            },
+            serde_json::json!({"reason": "fee_over_share", "amount_msat": "1449000", "fee_msat": "435000", "max_share_percent": 30}),
+        );
+        check(
+            PendingPart::IncomingPayment {
+                amount_msat: msat(5_000),
+            },
+            serde_json::json!({"reason": "incoming_payment", "amount_msat": "5000"}),
+        );
+        check(
+            PendingPart::NoChannel {
+                amount_msat: msat(50_000_000),
+            },
+            serde_json::json!({"reason": "no_channel", "amount_msat": "50000000"}),
+        );
+        check(
+            PendingPart::Splicing {
+                amount_msat: msat(49_565_000),
+                txid: None,
+                confirmations: None,
+            },
+            serde_json::json!({"reason": "splicing", "amount_msat": "49565000", "txid": null, "confirmations": null}),
+        );
+        check(
+            PendingPart::Splicing {
+                amount_msat: msat(49_565_000),
+                txid: Some("aa".repeat(32)),
+                confirmations: Some(1),
+            },
+            serde_json::json!({"reason": "splicing", "amount_msat": "49565000", "txid": "aa".repeat(32), "confirmations": 1}),
+        );
+        check(
+            PendingPart::Unconfirmed {
+                amount_msat: msat(50_000_000),
+                txid: "bb".repeat(32),
+            },
+            serde_json::json!({"reason": "unconfirmed", "amount_msat": "50000000", "txid": "bb".repeat(32)}),
+        );
+        check(
+            PendingPart::Waiting {
+                amount_msat: msat(20_000_000),
+            },
+            serde_json::json!({"reason": "waiting", "amount_msat": "20000000"}),
+        );
     }
 }

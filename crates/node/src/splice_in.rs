@@ -156,7 +156,7 @@ pub enum SpliceInError {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct ChannelTarget {
+pub(crate) struct ChannelTarget {
     user_channel_id: UserChannelId,
     counterparty_node_id: PublicKey,
 }
@@ -195,7 +195,7 @@ fn has_wallet_splice(channel: &ChannelDetails) -> bool {
     })
 }
 
-fn channel_state(
+pub(crate) fn channel_state(
     lsp: PublicKey,
     channels: &[ChannelDetails],
     records: &[SpliceInRecord],
@@ -220,7 +220,7 @@ fn channel_state(
     )
 }
 
-fn confirmed_unreserved_coins(unspent: &[UnspentOutput]) -> Vec<Coin<OutPoint>> {
+pub(crate) fn confirmed_unreserved_coins(unspent: &[UnspentOutput]) -> Vec<Coin<OutPoint>> {
     unspent
         .iter()
         .filter(|output| {
@@ -338,7 +338,7 @@ where
     ) -> Fut,
     Fut: Future<Output = Result<Result<SpliceContribution, NodeError>, JoinError>>,
 {
-    let records = kv.list_splice_ins().await?;
+    let records = kv.list_splice_ins().await?.records;
     let (channel, target) = channel_state(config.lsp, &snapshot.channels, &records);
     let coins = confirmed_unreserved_coins(&snapshot.unspent);
     let bid = Bid::resolve(None, snapshot.funding_fee_rate, config.max_onchain_fee_rate);
@@ -530,7 +530,7 @@ async fn on_splice_discarded_with(
     let Some(discarded_txid) = txid else {
         return Ok(Vec::new());
     };
-    let records = kv.list_splice_ins().await?;
+    let records = kv.list_splice_ins().await?.records;
     let mut events = Vec::new();
     for record in records {
         if matches!(record.state, SpliceInRecordState::Signed { txid } if txid == discarded_txid) {
@@ -548,7 +548,7 @@ async fn on_channel_ready_with(
     let Some(funding_txid) = funding_txid else {
         return Ok(Vec::new());
     };
-    let records = kv.list_splice_ins().await?;
+    let records = kv.list_splice_ins().await?.records;
     let mut events = Vec::new();
     for record in records {
         if matches!(record.state, SpliceInRecordState::Signed { txid } if txid == funding_txid) {
@@ -628,7 +628,7 @@ async fn reconcile_signed(
     kv: &KvStore,
     lsp: PublicKey,
 ) -> Result<Vec<SpliceInEvent>, SpliceInError> {
-    let records = kv.list_splice_ins().await?;
+    let records = kv.list_splice_ins().await?.records;
     let signed_txids: Vec<Txid> = records
         .iter()
         .filter_map(|record| match record.state {
@@ -671,7 +671,7 @@ async fn reconcile_orphaned_negotiating_with(
         .filter_map(|candidate| candidate.contribution.as_ref())
         .filter_map(|contribution| contribution.user_splice_id)
         .collect();
-    let records = kv.list_splice_ins().await?;
+    let records = kv.list_splice_ins().await?.records;
     let mut events = Vec::new();
     for record in records {
         if !matches!(record.state, SpliceInRecordState::Negotiating) {
@@ -1255,7 +1255,7 @@ mod tests {
 
         block_on(async {
             kv.write_splice_in(&orphan).await.unwrap();
-            let before = kv.list_splice_ins().await.unwrap();
+            let before = kv.list_splice_ins().await.unwrap().records;
             assert_eq!(
                 channel_state(lsp(), &[usable_channel()], &before),
                 (CoreChannel::Busy, None)
@@ -1278,7 +1278,7 @@ mod tests {
             assert_eq!(kv.read_splice_in(signed_id).await.unwrap(), Some(signed));
 
             kv.remove_splice_in(live_id).await.unwrap();
-            let after = kv.list_splice_ins().await.unwrap();
+            let after = kv.list_splice_ins().await.unwrap().records;
             assert!(matches!(
                 channel_state(lsp(), &[usable_channel()], &after),
                 (CoreChannel::Ready, Some(_))
@@ -1589,7 +1589,7 @@ mod tests {
 
         block_on(async {
             kv.write_splice_in(&record).await.unwrap();
-            let records = kv.list_splice_ins().await.unwrap();
+            let records = kv.list_splice_ins().await.unwrap().records;
             let events = reconcile_signed_records(&kv, &records, |seen| {
                 assert_eq!(seen, txid);
                 SignedOutcome::Conflicted

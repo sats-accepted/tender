@@ -650,7 +650,7 @@ spec 06, Evidence.
   `main` at `9761188`. BIP 321, "Reference Implementation", names it. bkb
   `bkb_lookup_bip 321`. The wallet uses the fork
   `github.com/amackillop/bitcoin-payment-instructions`, branch `wallet-0.3`
-  at `1aac542`, which adds two commits to `9761188` (spec 00, Evidence):
+  at `b8a0dc1`, which adds four commits to `9761188` (spec 00, Evidence):
   - `0913f94`: BIP 321's Appendix gives
     `bitcoin:175tWpb8K1S7NmH4Zx6rewF9WQrcZv245W?lightning=lnbc420bogusinvoice`
     as "Request funds to be paid over lightning to a BOLT 11 invoice with a
@@ -660,9 +660,16 @@ spec 06, Evidence.
     amountless method beside a fixed one (`src/lib.rs:959-963` at
     `9761188`). The fork gives the address the invoice's amount, rounded up
     to whole satoshis.
-  - `1aac542`: upstream's `ParseError::WrongNetwork` names nothing. The
-    fork's carries `OtherNetwork`: the invoice's network, the offer's
-    chains, the address, or whether a Bark address is of the test networks.
+  - `1aac542`, `b6a2af1` and `b8a0dc1`: upstream's
+    `ParseError::WrongNetwork` names nothing. The fork's carries
+    `OtherNetwork`: the invoice's BOLT 11 currency, the offer's chains, the
+    address, or whether a Bark address is of the test networks. Upstream
+    refuses an invoice whose `network()` is not the one parsed for, but
+    lightning-invoice's `From<Currency> for Network` maps `Simnet` to
+    `Regtest` (`lightning-invoice/src/lib.rs:466-476` at rust-lightning
+    `9eddac4ff`), so a simnet invoice parses on regtest. The fork compares
+    the invoice's currency with `Currency::from(network)` instead, and
+    names that currency.
 
   The parse is `async`. Its only awaits are the resolver's `resolve_hrn`
   and `resolve_lnurl` (`src/lib.rs:1162`, `:1211` at `9761188`), so with a

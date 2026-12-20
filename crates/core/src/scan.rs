@@ -104,8 +104,6 @@ pub enum Found {
     Bark {
         testnet: bool,
     },
-    /// From the network the parser reads off the prefix, so never `Simnet`, which it reads as
-    /// regtest (lightning-invoice's `From<Currency> for Network`).
     Bolt11(InvoiceCurrency),
     Bolt12(Vec<ChainHash>),
     /// One encoding can be valid on several networks.
@@ -116,7 +114,7 @@ impl From<OtherNetwork> for Found {
     fn from(other: OtherNetwork) -> Self {
         match other {
             OtherNetwork::Bark { testnet } => Self::Bark { testnet },
-            OtherNetwork::Bolt11(network) => Self::Bolt11(Currency::from(network).into()),
+            OtherNetwork::Bolt11(currency) => Self::Bolt11(currency.into()),
             OtherNetwork::Bolt12(chains) => Self::Bolt12(chains),
             OtherNetwork::OnChain(address) => Self::OnChain(address),
         }
@@ -851,6 +849,34 @@ mod tests {
                 found: Found::Bolt11(InvoiceCurrency::Regtest),
             })
         );
+    }
+
+    #[test]
+    fn a_simnet_invoice_is_refused_on_either_network_naming_its_own_currency() {
+        let simnet = Invoice {
+            currency: Currency::Simnet,
+            ..Invoice::regtest()
+        }
+        .signed();
+        let text = simnet.to_string();
+        for network in Network::ALL {
+            let refused = scan(&text, network, NOW);
+            assert_eq!(
+                refused,
+                Err(ScanError::WrongNetwork {
+                    input: text.clone(),
+                    network,
+                    found: Found::Bolt11(InvoiceCurrency::Simnet),
+                })
+            );
+            assert_eq!(
+                refused.unwrap_err().to_string(),
+                format!(
+                    "{text:?} holds a BOLT 11 invoice of currency sb, not of {network}, the \
+                     wallet's network"
+                )
+            );
+        }
     }
 
     #[test]

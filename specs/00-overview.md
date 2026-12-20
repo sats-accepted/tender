@@ -1098,11 +1098,11 @@ read on 2026-11-22 or later say so.
   does not apply `max_response_size` to its 2xx body.)
 - The wallet's parser of scanned payment text comes from a fork, on a branch
   that holds every rev this repo pins: bitcoin-payment-instructions
-  `wallet-0.3` `1aac542` of
+  `wallet-0.3` `b8a0dc1` of
   `github.com/amackillop/bitcoin-payment-instructions`, on Forgejo `main`
   `9761188` (0.9.0-rc1). It gives a BIP 321 on-chain fallback the BOLT 11
   invoice's amount (`0913f94`) and names what `WrongNetwork` found
-  (`1aac542`); each is offered upstream from a branch of its own,
+  (`1aac542`, `b6a2af1`, `b8a0dc1`); each is offered upstream from a branch of its own,
   `bip321-amountless-fallback` and `wrong-network-names-found` (spec 01,
   Evidence). Read 2026-12-21.
 - With zero-fee commitments on, LDK Node's Esplora chain source submits a

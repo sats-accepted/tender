@@ -235,7 +235,7 @@ one build of the dependencies and an edit rebuilds only what depends on it
 (<code class="commit">e50adc9</code>). It puts tokio, hyper and serde in the core's
 dependency graph, though the core uses none of them. The crates require it from crates.io and
 the root's <code>[patch]</code> points them here, so an app that embeds the library builds
-against an empty stub instead, its own until one is on crates.io, and keeps to the LDK Node
+against the empty stub published on crates.io instead, and keeps to the LDK Node
 features it picks (<a href="../README.md#embedding-the-library">README</a>,
 <code class="commit">41a2c16</code>).</li>
 </ul>

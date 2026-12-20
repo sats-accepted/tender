@@ -1096,6 +1096,15 @@ read on 2026-11-22 or later say so.
   cannot pass start and fail every on-chain sync. (`submit_package` in
   `1dcd91d` `src/async.rs:421-449` calls `response.json()` directly and
   does not apply `max_response_size` to its 2xx body.)
+- The wallet's parser of scanned payment text comes from a fork, on a branch
+  that holds every rev this repo pins: bitcoin-payment-instructions
+  `wallet-0.3` `1aac542` of
+  `github.com/amackillop/bitcoin-payment-instructions`, on Forgejo `main`
+  `9761188` (0.9.0-rc1). It gives a BIP 321 on-chain fallback the BOLT 11
+  invoice's amount (`0913f94`) and names what `WrongNetwork` found
+  (`1aac542`); each is offered upstream from a branch of its own,
+  `bip321-amountless-fallback` and `wrong-network-names-found` (spec 01,
+  Evidence). Read 2026-12-21.
 - With zero-fee commitments on, LDK Node's Esplora chain source submits a
   dummy TRUC package at start and fails the start on any error: a 404 is
   `ChainSourceNotSupported`, anything else `ConnectionFailed`

@@ -43,11 +43,15 @@ float_arithmetic = "deny"
 
 # Spec 00, Evidence: LDK Node's Esplora bounds call these forks, so they must match the patches in
 # LDK Node's Cargo.toml; bdk_chain and bdk_core share bdk_esplora's rev so BDK's types match.
+# Spec 01, Evidence: tender-core's bitcoin-payment-instructions asks crates.io for lightning and
+# lightning-invoice; their rev must be LDK Node's, or `Bolt11Invoice` is two types.
 [patch.crates-io]
 bdk_chain = { git = "https://github.com/amackillop/bdk", rev = "1028b3fa89c6c5386065a56ca3c2ad7700a3d767" }
 bdk_core = { git = "https://github.com/amackillop/bdk", rev = "1028b3fa89c6c5386065a56ca3c2ad7700a3d767" }
 bdk_esplora = { git = "https://github.com/amackillop/bdk", rev = "1028b3fa89c6c5386065a56ca3c2ad7700a3d767" }
 esplora-client = { git = "https://github.com/amackillop/rust-esplora-client", rev = "1dcd91d090ebe2ac8c4194bdb3cbbab66b6ddcf6" }
 esplora-client-0-13 = { package = "esplora-client", git = "https://github.com/amackillop/rust-esplora-client", rev = "6ad227829479b675c4cbdb3e21909e2858da2a65" }
+lightning = { git = "https://github.com/amackillop/rust-lightning", rev = "9eddac4ff361d0b4bf1a5316f7c106a3cb56d256" }
+lightning-invoice = { git = "https://github.com/amackillop/rust-lightning", rev = "9eddac4ff361d0b4bf1a5316f7c106a3cb56d256" }
 # The workspace-hack; outside this workspace cargo looks for it on crates.io (README).
 tender-workspace-hack = { path = "crates/workspace-hack" }

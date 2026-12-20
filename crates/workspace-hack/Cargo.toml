@@ -15,18 +15,25 @@ categories = ["cryptography::cryptocurrencies"]
 ### BEGIN HAKARI SECTION
 [dependencies]
 bip39 = { version = "3", features = ["rand", "zeroize"] }
+bitcoin = { version = "0.32", features = ["base64", "rand-std", "serde"] }
+bitcoin-units = { version = "0.1", default-features = false, features = ["serde", "std"] }
 bitcoin_hashes = { version = "0.14", features = ["io", "serde"] }
 bitflags = { version = "2", default-features = false, features = ["std"] }
-getrandom = { version = "0.3", default-features = false, features = ["std"] }
+chacha20-poly1305 = { version = "0.3", default-features = false, features = ["std"] }
+getrandom-468e82937335b1c9 = { package = "getrandom", version = "0.3", default-features = false, features = ["std"] }
+hex-conservative = { version = "0.2" }
 hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["http1", "server", "service", "tokio"] }
 ldk-node = { git = "https://github.com/amackillop/ldk-node", rev = "1567da0e12a70739d7e6be0207fe72d195bd58d9", default-features = false, features = ["aws-lc-rs", "chain-esplora", "storage-sqlite-bundled", "storage-vss"] }
+lightning = { git = "https://github.com/amackillop/rust-lightning", rev = "9eddac4ff361d0b4bf1a5316f7c106a3cb56d256", features = ["dnssec"] }
+lightning-invoice = { git = "https://github.com/amackillop/rust-lightning", rev = "9eddac4ff361d0b4bf1a5316f7c106a3cb56d256", default-features = false, features = ["serde", "std"] }
 memchr = { version = "2" }
 num-traits = { version = "0.2", default-features = false, features = ["std"] }
 percent-encoding = { version = "2" }
 rustix = { version = "1", default-features = false, features = ["fs", "process", "std", "termios"] }
 rustls = { version = "0.23", default-features = false, features = ["prefer-post-quantum", "ring", "std", "tls12"] }
 rustls-webpki = { version = "0.103", default-features = false, features = ["aws-lc-rs", "ring", "std"] }
+secp256k1 = { version = "0.29", default-features = false, features = ["hashes", "rand-std", "recovery", "serde"] }
 serde = { version = "1", features = ["alloc", "derive", "rc"] }
 serde_core = { version = "1", features = ["alloc", "rc"] }
 serde_json = { version = "1", features = ["alloc", "raw_value"] }
@@ -42,6 +49,7 @@ syn-7b89eefb6aaa9bf3 = { package = "syn", version = "3", features = ["extra-trai
 syn-f595c2ba2a3f28df = { package = "syn", version = "2", features = ["extra-traits", "full", "visit"] }
 
 [target.aarch64-apple-darwin.dependencies]
+getrandom-6f8ce4dd05d13bba = { package = "getrandom", version = "0.2", default-features = false, features = ["std"] }
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "client-proxy"] }
 libc = { version = "0.2" }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
@@ -50,6 +58,7 @@ tower = { version = "0.5", default-features = false, features = ["make", "retry"
 libc = { version = "0.2" }
 
 [target.aarch64-unknown-linux-gnu.dependencies]
+getrandom-6f8ce4dd05d13bba = { package = "getrandom", version = "0.2", default-features = false, features = ["std"] }
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "client-proxy"] }
 libc = { version = "0.2" }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
@@ -58,6 +67,7 @@ tower = { version = "0.5", default-features = false, features = ["make", "retry"
 libc = { version = "0.2" }
 
 [target.x86_64-apple-darwin.dependencies]
+getrandom-6f8ce4dd05d13bba = { package = "getrandom", version = "0.2", default-features = false, features = ["std"] }
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "client-proxy"] }
 libc = { version = "0.2" }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
@@ -66,6 +76,7 @@ tower = { version = "0.5", default-features = false, features = ["make", "retry"
 libc = { version = "0.2" }
 
 [target.x86_64-unknown-linux-gnu.dependencies]
+getrandom-6f8ce4dd05d13bba = { package = "getrandom", version = "0.2", default-features = false, features = ["std"] }
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "client-proxy"] }
 libc = { version = "0.2" }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }

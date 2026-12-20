@@ -11,6 +11,7 @@ pub mod network;
 pub mod quote;
 pub mod receive;
 pub mod report;
+pub mod scan;
 pub mod send;
 pub mod splice_in;
 pub mod to_self_delay;

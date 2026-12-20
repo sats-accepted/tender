@@ -56,9 +56,11 @@ exceptions = [
 unknown-registry = "deny"
 unknown-git = "deny"
 # Spec 00, Constraints: LDK Node and LDK from our forks, carrying our patches; Boundaries:
-# esplora-client and bdk_esplora from forks for the Esplora bounds.
+# esplora-client and bdk_esplora from forks for the Esplora bounds; spec 01, Evidence:
+# bitcoin-payment-instructions from our fork.
 allow-git = [
   "https://github.com/amackillop/bdk",
+  "https://github.com/amackillop/bitcoin-payment-instructions",
   "https://github.com/amackillop/ldk-node",
   "https://github.com/amackillop/rust-esplora-client",
   "https://github.com/amackillop/rust-lightning",

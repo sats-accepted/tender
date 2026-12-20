@@ -50,6 +50,14 @@ every surface. HTTP with JSON bodies needs neither, and Server-Sent Events
 carry the event stream over plain HTTP; a client needs only an HTTP client
 that can dial a Unix socket.
 
+**Rejected: LDK Node's `UnifiedPayment` for scanned text.** It sends
+rather than parses, so a send through it bypasses the wallet's own checks
+and records (Invoices and sends), and its feature needs a DNS resolver and
+another revision of the parser below. **Rejected: a parser of the wallet's
+own.** BIP 321 names bitcoin-payment-instructions as its reference
+implementation (Evidence); the wallet carries fixes to it in a fork and
+offers them upstream instead.
+
 Storage choices and local locking are specified in spec 04; remote VSS
 single-instance leasing is in spec 05; VSS freshness and rollback detection
 are in spec 06.
@@ -267,6 +275,21 @@ are in spec 06.
   open; a payment received drops it. A failure for a payment hash the
   wallet made no invoice for is not recorded, and a record holds one reason
   at most, so a payer cannot grow what the wallet keeps.
+- A send takes the text a payer scanned or pasted, and the library parses
+  it to the BOLT11 invoice it pays: the invoice bare, behind `lightning:`,
+  or as `lightning=` in a BIP 321 `bitcoin:` URI, with or without an on-chain
+  address beside it (Evidence). Surrounding whitespace is trimmed, and case
+  is ignored wherever BIP 321 and bech32 allow it, as a QR code's
+  alphanumeric mode writes it all in uppercase. Every method in the text is
+  validated: one that does not parse, is of another network, or disagrees
+  with the others on the amount refuses the whole text, as does a `req-`
+  parameter the wallet does not implement. So does any BOLT11 in it that has
+  expired, which the wallet checks itself. Only then is the first BOLT11
+  taken. Text with no BOLT11 is refused, naming why in this order: a BOLT 12
+  offer, then an on-chain address, then another method (Bark, Cashu, LNURL,
+  or a BIP 353 or Lightning Address name). The wallet resolves no names and
+  no LNURL, so no parse reaches the network. Each refusal names the text it
+  acted on, and one of another network also names what it found.
 - A send is pending until it succeeds or fails, and pending again when a
   failed send is tried again. The wallet records why its latest attempt
   failed, as LDK gave it, as it handles the failure's event, which LDK Node
@@ -616,6 +639,45 @@ spec 06, Evidence.
   `payment_store` returns an error
   (`src/event.rs:806-809, 831, 854-930, 1386-1412, 2214-2419`;
   `src/lib.rs:3182-3203`).
+- Read 2026-12-20 and 2026-12-21: bitcoin-payment-instructions 0.9.0-rc1
+  (crates.io, MIT OR Apache-2.0), whose `src/` equals Forgejo
+  (`git.rust-bitcoin.org/rust-bitcoin/bitcoin-payment-instructions`)
+  `main` at `9761188`. BIP 321, "Reference Implementation", names it. bkb
+  `bkb_lookup_bip 321`. The wallet uses the fork
+  `github.com/amackillop/bitcoin-payment-instructions`, branch `wallet-0.3`
+  at `1aac542`, which adds two commits to `9761188` (spec 00, Evidence):
+  - `0913f94`: BIP 321's Appendix gives
+    `bitcoin:175tWpb8K1S7NmH4Zx6rewF9WQrcZv245W?lightning=lnbc420bogusinvoice`
+    as "Request funds to be paid over lightning to a BOLT 11 invoice with a
+    fallback to on-chain payments". Upstream refuses it whenever the invoice
+    names an amount, because only `amount=` or the invoice's own fallbacks
+    give the address an amount, and the `cant_have_amt` check rejects an
+    amountless method beside a fixed one (`src/lib.rs:959-963` at
+    `9761188`). The fork gives the address the invoice's amount, rounded up
+    to whole satoshis.
+  - `1aac542`: upstream's `ParseError::WrongNetwork` names nothing. The
+    fork's carries `OtherNetwork`: the invoice's network, the offer's
+    chains, the address, or whether a Bark address is of the test networks.
+
+  The parse is `async`. Its only awaits are the resolver's `resolve_hrn`
+  and `resolve_lnurl` (`src/lib.rs:1162`, `:1211` at `9761188`), so with a
+  resolver whose futures are ready it finishes on its first poll. Without
+  the crate's `std` feature it checks no expiry (`check_expiry`,
+  `src/lib.rs:536`) and pulls in no tokio (`std` turns on `dnssec-prover`'s
+  `tokio`); lightning-invoice's `Bolt11Invoice::would_expire` is not
+  `std`-gated (`lightning-invoice/src/lib.rs:1570` at rust-lightning
+  `9eddac4ff`). It asks crates.io for `lightning` 0.3.0-rc5 and
+  `lightning-invoice` 0.35.0-rc5, which the root's `[patch.crates-io]`
+  points at rust-lightning `9eddac4ff`, LDK Node's. Measured in a scratch
+  copy of the workspace (2026-12-20), and again by `just
+  check-embedder-graph` for an app outside it: with both patches,
+  `cargo tree -d` lists no lightning crate twice. Without the `lightning`
+  patch, `lightning`, `lightning-macros` and `lightning-types` appear twice.
+  Without the `lightning-invoice` patch, `lightning-invoice` and
+  `lightning-types` do. A `lightning-types` patch changes nothing.
+  LDK Node's `unified-payments` feature takes another revision
+  (`b787f0b` of a fork) with `lightning-dns-resolver`; the wallet builds
+  LDK Node without it.
 
 ## Open Questions
 

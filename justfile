@@ -5,6 +5,7 @@ default:
 check:
     @just check-headers
     @just check-hygiene
+    @just check-core-graph
     nix flake check
     @just audit
     @just check-docs
@@ -13,6 +14,8 @@ check:
 pre-commit:
     @just check-headers
     @just check-hygiene
+    @just check-core-graph
+    @just check-embedder-graph
     @just rust-check
     cargo clippy --locked -p tender-node --no-default-features --features storage-vss --lib -- --deny warnings
     cargo hakari generate --diff
@@ -146,6 +149,41 @@ check-hygiene:
         'Network::Bitcoi[n]\b|Network::from_[a-z_]+\([[:space:]]*"(bitcoi[n]|mainne[t]|mai[n])"|"(bitcoi[n]|mainne[t]|mai[n])"\.parse::<(::)?([a-z0-9_]+::)*Network>|(^|[^[:alnum:]_-])-{1,2}mainne[t]([^[:alnum:]_-]|$)|(^|[^a-z])(-{1,2}chain|network)"?[[:space:]]*[=:, ][[:space:]]*"?(bitcoi[n]|mainne[t]|mai[n])"?([^:[:alnum:]_-]|$)|(^|[^a-z-])chain"?[[:space:]]*[=:][[:space:]]*"?(bitcoi[n]|mainne[t]|mai[n])"?([^:[:alnum:]_-]|$)' \
         justfile nix .githooks crates/regtest
     exit "$failed"
+
+# Fail when tender-core's normal dependency graph holds tokio or bitreq (spec 01, Evidence: bitcoin-payment-instructions' std and http features)
+check-core-graph:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    # The workspace-hack pulls LDK Node and tokio in here; outside this workspace it is an empty stub.
+    graph=$(cargo tree --locked -p tender-core -e normal --target all --prune tender-workspace-hack --prefix none --format '{p}')
+    grep -q '^tender-core ' <<< "$graph" || { echo "check-core-graph: cargo tree did not list tender-core" >&2; exit 1; }
+    found=$(grep -E '^(bitreq|tokio) ' <<< "$graph" | sort -u || true)
+    [ -z "$found" ] || { printf 'check-core-graph: tender-core pulls in\n%s\n' "$found" >&2; exit 1; }
+
+# Fail when an app that embeds tender-node as README says resolves a lightning crate twice (spec 01, Evidence); needs the network
+check-embedder-graph:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    root={{quote(justfile_directory())}}
+    dir=$(mktemp -d)
+    trap 'rm -rf "$dir"' EXIT
+    # README, Embedding: the app's root carries every [patch.crates-io] entry but the workspace-hack's.
+    patches=$(sed -n '/^\[patch\.crates-io\]$/,/^\[/p' "$root/Cargo.toml" | grep -vE '^(\[|#|tender-workspace-hack )')
+    mkdir "$dir/src"
+    : > "$dir/src/lib.rs"
+    printf '%s\n' '[package]' 'name = "embedder"' 'version = "0.0.0"' 'edition = "2024"' 'publish = false' \
+        '' '[workspace]' '' '[dependencies]' \
+        "tender-node = { path = \"$root/crates/node\", default-features = false, features = [\"storage-vss\"] }" \
+        '' '[patch.crates-io]' "$patches" > "$dir/Cargo.toml"
+    # Seeded so the app resolves the versions this workspace locks.
+    cp "$root/Cargo.lock" "$dir/Cargo.lock"
+    graph() { cargo tree --quiet --manifest-path "$dir/Cargo.toml" -e normal --target all --prefix none --format '{p}' "$@"; }
+    duplicated=$(graph -d --depth 0)
+    found=$(grep -E '^lightning(-[a-z-]+)? ' <<< "$duplicated" | sort -u || true)
+    [ -z "$found" ] || { printf 'check-embedder-graph: the app resolves twice\n%s\n' "$found" >&2; exit 1; }
+    invoice=$(graph -i lightning-invoice --depth 0)
+    grep -q 'github.com/amackillop/rust-lightning' <<< "$invoice" \
+        || { printf 'check-embedder-graph: lightning-invoice is not the fork LDK Node pins\n%s\n' "$invoice" >&2; exit 1; }
 
 # Each link on docs/index.html, after the id of the last section or heading before it ("top" if none)
 [private]

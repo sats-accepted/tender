@@ -1,0 +1,961 @@
+//! Spec 01, Invoices and sends: text a payer scanned or pasted, parsed to the BOLT11 invoice a
+//! send pays, or why the wallet cannot pay it.
+
+use std::cell::Cell;
+use std::fmt;
+use std::future::{Future, ready};
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
+use std::time::Duration;
+
+use bitcoin::Address;
+use bitcoin::address::NetworkUnchecked;
+use bitcoin::constants::ChainHash;
+use bitcoin_payment_instructions::amount::Amount;
+use bitcoin_payment_instructions::hrn_resolution::{
+    HrnResolutionFuture, HrnResolver, HumanReadableName, LNURLResolutionFuture,
+};
+use bitcoin_payment_instructions::{
+    OtherNetwork, ParseError, PaymentInstructions, PaymentMethod, PossiblyResolvedPaymentMethod,
+    ark, cashu,
+};
+use lightning::offers::parse::Bolt12ParseError;
+use lightning_invoice::{Bolt11Invoice, ParseOrSemanticError};
+
+use crate::error::ErrorKind;
+use crate::network::Network;
+
+impl From<Network> for bitcoin::Network {
+    fn from(network: Network) -> Self {
+        match network {
+            Network::Regtest => Self::Regtest,
+            Network::Signet => Self::Signet,
+        }
+    }
+}
+
+/// A way to pay that the wallet does not support.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Method {
+    Bark,
+    Cashu,
+    /// A BIP 353 or Lightning Address name, which the wallet does not resolve.
+    HumanReadableName,
+    Lnurl,
+}
+
+impl fmt::Display for Method {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Bark => "Bark",
+            Self::Cashu => "Cashu",
+            Self::HumanReadableName => "a human-readable name",
+            Self::Lnurl => "LNURL",
+        })
+    }
+}
+
+/// What the parser was given for another network than the wallet's.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Found {
+    Bark {
+        testnet: bool,
+    },
+    Bolt11(bitcoin::Network),
+    Bolt12(Vec<ChainHash>),
+    /// One encoding can be valid on several networks.
+    OnChain(Address<NetworkUnchecked>),
+}
+
+impl From<OtherNetwork> for Found {
+    fn from(other: OtherNetwork) -> Self {
+        match other {
+            OtherNetwork::Bark { testnet } => Self::Bark { testnet },
+            OtherNetwork::Bolt11(network) => Self::Bolt11(network),
+            OtherNetwork::Bolt12(chains) => Self::Bolt12(chains),
+            OtherNetwork::OnChain(address) => Self::OnChain(address),
+        }
+    }
+}
+
+impl fmt::Display for Found {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Bark { testnet: false } => f.write_str("a Bark address of mainnet"),
+            Self::Bark { testnet: true } => f.write_str("a Bark address of the test networks"),
+            Self::Bolt11(network) => write!(f, "a BOLT 11 invoice of {network}"),
+            Self::Bolt12(chains) => {
+                let chains: Vec<String> = chains.iter().map(ToString::to_string).collect();
+                write!(f, "a BOLT 12 offer for chains {}", chains.join(", "))
+            }
+            Self::OnChain(address) => write!(f, "the address {}", address.assume_checked_ref()),
+        }
+    }
+}
+
+/// Why text is not a valid Bark address.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum BarkAddress {
+    #[error("it is not valid Bech32m")]
+    Bech32,
+    #[error("it has no version")]
+    Empty,
+    #[error("its prefix is neither ark nor tark")]
+    Hrp,
+    #[error("{0}")]
+    Invalid(&'static str),
+    #[error("its version is unknown")]
+    UnknownVersion,
+}
+
+impl From<ark::ParseAddressError> for BarkAddress {
+    fn from(error: ark::ParseAddressError) -> Self {
+        match error {
+            ark::ParseAddressError::Bech32 => Self::Bech32,
+            ark::ParseAddressError::Empty => Self::Empty,
+            ark::ParseAddressError::Hrp => Self::Hrp,
+            ark::ParseAddressError::Invalid(why) => Self::Invalid(why),
+            ark::ParseAddressError::UnknownVersion => Self::UnknownVersion,
+        }
+    }
+}
+
+/// Why text is not a valid Cashu payment request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum CashuRequest {
+    #[error("it is not valid Bech32m")]
+    Bech32,
+    #[error("a field or the whole has an invalid length")]
+    Length,
+    #[error("its prefix is not creqb")]
+    Prefix,
+    #[error("its TLV structure is invalid")]
+    Structure,
+    #[error("its spending condition kind {0} is unknown")]
+    UnknownKind(u8),
+    #[error("a string field is not valid UTF-8")]
+    Utf8,
+}
+
+impl From<cashu::Error> for CashuRequest {
+    fn from(error: cashu::Error) -> Self {
+        match error {
+            cashu::Error::Bech32 => Self::Bech32,
+            cashu::Error::InvalidLength => Self::Length,
+            cashu::Error::InvalidPrefix => Self::Prefix,
+            cashu::Error::InvalidStructure => Self::Structure,
+            cashu::Error::InvalidUtf8 => Self::Utf8,
+            cashu::Error::UnknownKind(kind) => Self::UnknownKind(kind),
+        }
+    }
+}
+
+/// Why the text does not parse as payment instructions.
+#[derive(Debug, thiserror::Error)]
+#[cfg_attr(test, derive(PartialEq))]
+pub enum Malformed {
+    #[error("not a valid Bark address: {0}")]
+    Bark(BarkAddress),
+    #[error("not a valid BOLT 11 invoice")]
+    Bolt11(#[source] ParseOrSemanticError),
+    #[error("not a valid BOLT 12 offer: {0:?}")]
+    Bolt12(Bolt12ParseError),
+    #[error("not a valid Cashu payment request: {0}")]
+    Cashu(CashuRequest),
+    #[error("{0}")]
+    Instructions(&'static str),
+    #[error("not a valid LNURL: {0}")]
+    Lnurl(&'static str),
+    #[error("not a valid on-chain address")]
+    OnChain(#[source] bitcoin::address::ParseError),
+    #[error("of no form the parser knows")]
+    Unrecognized,
+}
+
+/// What bitcoin-payment-instructions broke of what [`scan`] relies on at the pinned rev.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ParserContract {
+    /// It returned instructions with no method in them.
+    NoMethod,
+    /// Its parse awaited something other than the wallet's resolver, which is always ready.
+    Pending,
+    /// It reported a failed resolution the wallet's resolver was never asked for.
+    UnrecordedResolution,
+}
+
+impl fmt::Display for ParserContract {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::NoMethod => "it returned instructions with no method",
+            Self::Pending => "its parse did not finish on its first poll",
+            Self::UnrecordedResolution => "it reported a resolution that was never asked for",
+        })
+    }
+}
+
+/// Why scanned text is not a BOLT11 invoice the wallet can pay. `input` is the text trimmed.
+#[derive(Debug, thiserror::Error)]
+#[cfg_attr(test, derive(PartialEq))]
+pub enum ScanError {
+    /// A BOLT 12 offer, bare or as `lno=`, and no BOLT11 beside it.
+    #[error("{input:?} is a BOLT 12 offer, which the wallet cannot pay yet")]
+    Bolt12 { input: String },
+    /// A BOLT11 in the text expired: `expires_at` (since the Unix epoch) is `None` where the
+    /// parser's own clock refused it, which only its `std` feature turns on.
+    #[error("{input:?} holds an invoice that {}", expired(*.expires_at, *.now))]
+    Expired {
+        input: String,
+        expires_at: Option<Duration>,
+        now: Duration,
+    },
+    /// BIP 321 parts disagree, as the parser judges them.
+    #[error("the payment methods in {input:?} disagree: {why}")]
+    Inconsistent { input: String, why: &'static str },
+    #[error("{input:?} does not parse as payment instructions")]
+    Malformed {
+        input: String,
+        #[source]
+        cause: Malformed,
+    },
+    /// An address, bare or in a URI, with no Lightning method beside it.
+    #[error("{input:?} is paid only on chain, which the wallet cannot send to yet")]
+    OnChainOnly { input: String },
+    #[error(
+        "parsing {input:?}: bitcoin-payment-instructions broke what the wallet relies on: {broke}"
+    )]
+    Parser {
+        input: String,
+        broke: ParserContract,
+    },
+    /// A BIP 321 `req-` parameter the wallet does not implement, which makes the URI invalid.
+    #[error("{input:?} requires a BIP 321 parameter the wallet does not implement")]
+    RequiredParameter { input: String },
+    #[error("{input:?} is paid by {method}, which the wallet does not support")]
+    UnsupportedMethod { input: String, method: Method },
+    #[error("{input:?} holds {found}, not of {network}, the wallet's network")]
+    WrongNetwork {
+        input: String,
+        network: Network,
+        found: Found,
+    },
+}
+
+fn expired(expires_at: Option<Duration>, now: Duration) -> String {
+    match expires_at {
+        None => "has expired, by the parser's clock".to_string(),
+        Some(at) => format!(
+            "expired {} s after the Unix epoch, before {} s",
+            at.as_secs(),
+            now.as_secs()
+        ),
+    }
+}
+
+impl ScanError {
+    pub fn kind(&self) -> ErrorKind {
+        match self {
+            Self::Bolt12 { .. }
+            | Self::Expired { .. }
+            | Self::Inconsistent { .. }
+            | Self::Malformed { .. }
+            | Self::OnChainOnly { .. }
+            | Self::RequiredParameter { .. }
+            | Self::UnsupportedMethod { .. }
+            | Self::WrongNetwork { .. } => ErrorKind::Rule,
+            Self::Parser { .. } => ErrorKind::Internal,
+        }
+    }
+}
+
+/// A resolver that resolves nothing, recording what it was asked to resolve.
+#[derive(Default)]
+struct Refuse {
+    asked: Cell<Option<Method>>,
+}
+
+const REFUSED: &str = "the wallet resolves no names and no LNURL";
+
+impl HrnResolver for Refuse {
+    fn resolve_hrn<'a>(&'a self, _: &'a HumanReadableName) -> HrnResolutionFuture<'a> {
+        self.asked.set(Some(Method::HumanReadableName));
+        Box::pin(ready(Err(REFUSED)))
+    }
+
+    fn resolve_lnurl<'a>(&'a self, _: &'a str) -> HrnResolutionFuture<'a> {
+        self.asked.set(Some(Method::Lnurl));
+        Box::pin(ready(Err(REFUSED)))
+    }
+
+    fn resolve_lnurl_to_invoice(
+        &self,
+        _: String,
+        _: Amount,
+        _: [u8; 32],
+    ) -> LNURLResolutionFuture<'_> {
+        self.asked.set(Some(Method::Lnurl));
+        Box::pin(ready(Err(REFUSED)))
+    }
+}
+
+/// The BOLT11 invoice that `text`, as a payer scanned or pasted it, pays: bare, behind
+/// `lightning:`, or in a BIP 321 `bitcoin:` URI's `lightning=`, surrounding whitespace trimmed.
+/// Every method in the text is validated, and every BOLT11 in it must be of `network` and
+/// unexpired at `now` (since the Unix epoch); then the first BOLT11 is the one returned.
+///
+/// # Errors
+///
+/// The text holds no BOLT11 (an offer, an address or another method), does not parse, is of
+/// another network, has an expired invoice, has parts that disagree or requires a parameter the
+/// wallet does not implement.
+pub fn scan(text: &str, network: Network, now: Duration) -> Result<Bolt11Invoice, ScanError> {
+    let input = text.trim();
+    let refuse = Refuse::default();
+    let parsing = pin!(PaymentInstructions::parse(
+        input,
+        network.into(),
+        &refuse,
+        false
+    ));
+    match parsing.poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Pending => Err(ScanError::Parser {
+            input: input.to_string(),
+            broke: ParserContract::Pending,
+        }),
+        Poll::Ready(Err(error)) => Err(refused(input, network, now, refuse.asked.get(), error)),
+        Poll::Ready(Ok(instructions)) => payable(input, now, &instructions),
+    }
+}
+
+/// A method of parsed instructions; `None` for an LNURL-pay one, which has none until resolved.
+fn methods(instructions: &PaymentInstructions) -> Vec<Option<&PaymentMethod>> {
+    match instructions {
+        PaymentInstructions::ConfigurableAmount(configurable) => configurable
+            .methods()
+            .map(|method| match method {
+                PossiblyResolvedPaymentMethod::LNURLPay { .. } => None,
+                PossiblyResolvedPaymentMethod::Resolved(method) => Some(method),
+            })
+            .collect(),
+        PaymentInstructions::FixedAmount(fixed) => fixed.methods().iter().map(Some).collect(),
+    }
+}
+
+fn payable(
+    input: &str,
+    now: Duration,
+    instructions: &PaymentInstructions,
+) -> Result<Bolt11Invoice, ScanError> {
+    let methods = methods(instructions);
+    let invoices: Vec<&Bolt11Invoice> = methods
+        .iter()
+        .flatten()
+        .filter_map(|method| match method {
+            PaymentMethod::LightningBolt11(invoice) => Some(invoice),
+            PaymentMethod::Bark(_)
+            | PaymentMethod::Cashu(_)
+            | PaymentMethod::LightningBolt12(_)
+            | PaymentMethod::OnChain(_) => None,
+        })
+        .collect();
+    if let Some(expired) = invoices.iter().find(|invoice| invoice.would_expire(now)) {
+        return Err(ScanError::Expired {
+            input: input.to_string(),
+            expires_at: expired.expires_at(),
+            now,
+        });
+    }
+    invoices
+        .first()
+        .map(|&invoice| invoice.clone())
+        .ok_or_else(|| unpayable(input, &methods))
+}
+
+/// Why instructions with no BOLT11 are refused: an offer first, then an address, then the first
+/// other method.
+fn unpayable(input: &str, methods: &[Option<&PaymentMethod>]) -> ScanError {
+    let input = input.to_string();
+    let any = |wanted: fn(&PaymentMethod) -> bool| methods.iter().flatten().any(|m| wanted(m));
+    if any(|method| matches!(method, PaymentMethod::LightningBolt12(_))) {
+        return ScanError::Bolt12 { input };
+    }
+    if any(|method| matches!(method, PaymentMethod::OnChain(_))) {
+        return ScanError::OnChainOnly { input };
+    }
+    let other = methods.iter().find_map(|method| match method {
+        None => Some(Method::Lnurl),
+        Some(PaymentMethod::Bark(_)) => Some(Method::Bark),
+        Some(PaymentMethod::Cashu(_)) => Some(Method::Cashu),
+        Some(
+            PaymentMethod::LightningBolt11(_)
+            | PaymentMethod::LightningBolt12(_)
+            | PaymentMethod::OnChain(_),
+        ) => None,
+    });
+    match other {
+        None => ScanError::Parser {
+            input,
+            broke: ParserContract::NoMethod,
+        },
+        Some(method) => ScanError::UnsupportedMethod { input, method },
+    }
+}
+
+fn refused(
+    input: &str,
+    network: Network,
+    now: Duration,
+    asked: Option<Method>,
+    error: ParseError,
+) -> ScanError {
+    let input = input.to_string();
+    let malformed = |cause| ScanError::Malformed {
+        input: input.clone(),
+        cause,
+    };
+    match error {
+        ParseError::HrnResolutionError(_) => match asked {
+            None => ScanError::Parser {
+                input,
+                broke: ParserContract::UnrecordedResolution,
+            },
+            Some(method) => ScanError::UnsupportedMethod { input, method },
+        },
+        ParseError::InconsistentInstructions(why) => ScanError::Inconsistent { input, why },
+        ParseError::InstructionsExpired => ScanError::Expired {
+            input,
+            expires_at: None,
+            now,
+        },
+        ParseError::InvalidArk(error) => malformed(Malformed::Bark(error.into())),
+        ParseError::InvalidBolt11(error) => malformed(Malformed::Bolt11(error)),
+        ParseError::InvalidBolt12(error) => malformed(Malformed::Bolt12(error)),
+        ParseError::InvalidCashu(error) => malformed(Malformed::Cashu(error.into())),
+        ParseError::InvalidInstructions(why) => malformed(Malformed::Instructions(why)),
+        ParseError::InvalidLnurl(why) => malformed(Malformed::Lnurl(why)),
+        ParseError::InvalidOnChain(error) => malformed(Malformed::OnChain(error)),
+        ParseError::UnknownPaymentInstructions => malformed(Malformed::Unrecognized),
+        ParseError::UnknownRequiredParameter => ScanError::RequiredParameter { input },
+        ParseError::WrongNetwork(other) => ScanError::WrongNetwork {
+            input,
+            network,
+            found: other.into(),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
+    use lightning::offers::offer::{Offer, OfferBuilder};
+    use lightning::types::payment::{PaymentHash, PaymentSecret};
+    use lightning_invoice::{Bolt11ParseError, Currency, InvoiceBuilder};
+    use proptest::prelude::*;
+
+    use super::*;
+
+    /// When [`Invoice::regtest`] is issued, since the Unix epoch.
+    const ISSUED: Duration = Duration::from_hours(500_000);
+    /// When every test scans, a minute after [`ISSUED`].
+    const NOW: Duration = ISSUED.saturating_add(Duration::from_mins(1));
+    const EXPIRY: Duration = Duration::from_secs(3_600);
+    /// bitcoin-payment-instructions' reasons, `src/lib.rs:986` and `:1015` at the pinned rev.
+    const WHY_AMOUNTS: &str =
+        "Had multiple different amounts in lightning payment methods in a BIP 321 bitcoin: URI";
+    const WHY_AMOUNTLESS: &str =
+        "Had some payment methods in a BIP 321 bitcoin: URI with required amounts, some without";
+    const ADDRESS: &str = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
+    const SIGNET_ADDRESS: &str = "tb1p0vztr8q25czuka5u4ta5pqu0h8dxkf72mam89cpg4tg40fm8wgmqp3gv99";
+    const TARK: &str = "tark1pwh9vsmezqqpharv69q4z8m6x364d5m5prnmcalcalq9pdmzw0y7mpveck4pcfhezqypczkrrj3lkx5ue4qrf4jc7ztpt9htdttmh2judhqnu7aue8p0y9mq47jn9z";
+    const CREQ: &str = "CREQB1QYQQWER9D4HNZV3NQGQQSQQQQQQQQQQRAQPSQQGQQSQQZQG9QQVXSAR5WPEN5TE0D45KUAPWV4UXZMTSD3JJUCM0D5RQQRJRDANXVET9YPCXZ7TDV4H8GXHR3TQ";
+    const LNURL: &str = "LNURL1DP68GURN8GHJ7UM9WFMXJCM99E3K7MF0V9CXJ0M385EKVCENXC6R2C35XVUKXEFCV5MKVV34X5EKZD3EV56NYD3HXQURZEPEXEJXXEPNXSCRVWFNV9NXZCN9XQ6XYEFHVGCXXCMYXYMNSERXFQ5FNS";
+
+    struct Invoice {
+        currency: Currency,
+        hash: u8,
+        amount_msat: Option<u64>,
+        issued: Duration,
+    }
+
+    impl Invoice {
+        /// A regtest invoice of 2 000 sat, issued a minute before [`NOW`].
+        fn regtest() -> Self {
+            Self {
+                currency: Currency::Regtest,
+                hash: 1,
+                amount_msat: Some(2_000_000),
+                issued: ISSUED,
+            }
+        }
+
+        fn signed(self) -> Bolt11Invoice {
+            let secp = Secp256k1::new();
+            let key = SecretKey::from_slice(&[0x42; 32]).unwrap();
+            let builder = InvoiceBuilder::new(self.currency)
+                .description(String::new())
+                .payment_hash(PaymentHash([self.hash; 32]))
+                .payment_secret(PaymentSecret([2; 32]))
+                .duration_since_epoch(self.issued)
+                .expiry_time(EXPIRY)
+                .min_final_cltv_expiry_delta(144);
+            let sign = |hash: &_| secp.sign_ecdsa_recoverable(hash, &key);
+            match self.amount_msat {
+                None => builder.build_signed(sign),
+                Some(amount) => builder.amount_milli_satoshis(amount).build_signed(sign),
+            }
+            .unwrap()
+        }
+    }
+
+    fn offer(amount_msat: Option<u64>) -> Offer {
+        let key = SecretKey::from_slice(&[0x43; 32]).unwrap();
+        let builder = OfferBuilder::new(PublicKey::from_secret_key(&Secp256k1::new(), &key))
+            .chain(bitcoin::Network::Regtest);
+        match amount_msat {
+            None => builder.build(),
+            Some(amount) => builder.amount_msats(amount).build(),
+        }
+        .unwrap()
+    }
+
+    fn regtest(text: &str) -> Result<Bolt11Invoice, ScanError> {
+        scan(text, Network::Regtest, NOW)
+    }
+
+    /// `text` with its last character changed, which breaks a bech32 checksum.
+    fn broken(text: &str) -> String {
+        let (kept, last) = text.split_at(text.len() - 1);
+        let other = if last.eq_ignore_ascii_case("q") {
+            "p"
+        } else {
+            "q"
+        };
+        let other = if last.chars().all(|c| c.is_ascii_uppercase()) {
+            other.to_uppercase()
+        } else {
+            other.to_string()
+        };
+        format!("{kept}{other}")
+    }
+
+    #[test]
+    fn every_accepted_form_yields_the_same_invoice() {
+        let invoice = Invoice::regtest().signed();
+        let lower = invoice.to_string();
+        let upper = lower.to_uppercase();
+        let forms = [lower.clone(), upper.clone()]
+            .into_iter()
+            .flat_map(|bolt11| {
+                let address = if bolt11 == upper {
+                    ADDRESS.to_uppercase()
+                } else {
+                    ADDRESS.to_string()
+                };
+                [
+                    bolt11.clone(),
+                    format!("lightning:{bolt11}"),
+                    format!("LIGHTNING:{bolt11}"),
+                    format!("bitcoin:?lightning={bolt11}"),
+                    format!("bitcoin:{address}?lightning={bolt11}"),
+                    format!("bitcoin:{address}?amount=0.00002&lightning={bolt11}"),
+                    format!("BITCOIN:{address}?LIGHTNING={bolt11}"),
+                    format!("  bitcoin:?lightning={bolt11}\n"),
+                    format!("\t{bolt11} "),
+                ]
+            });
+        for form in forms {
+            assert_eq!(regtest(&form).unwrap(), invoice, "{form}");
+        }
+    }
+
+    #[test]
+    fn a_mixed_case_invoice_is_malformed() {
+        let bolt11 = Invoice::regtest().signed().to_string();
+        let mixed = format!("LN{}", bolt11.get(2..).unwrap());
+        let text = format!("lightning:{mixed}");
+        let refused = regtest(&text);
+        assert!(
+            matches!(
+                refused,
+                Err(ScanError::Malformed {
+                    ref input,
+                    cause: Malformed::Bolt11(ParseOrSemanticError::ParseError(Bolt11ParseError::Bech32Error(_))),
+                }) if *input == text
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(
+            regtest(&mixed),
+            Err(ScanError::Malformed {
+                input: mixed.clone(),
+                cause: Malformed::Unrecognized,
+            })
+        );
+    }
+
+    #[test]
+    fn a_bolt11_beside_an_offer_or_address_is_the_one_paid() {
+        let invoice = Invoice::regtest().signed();
+        let offer = offer(Some(2_000_000));
+        let uri = format!("bitcoin:{ADDRESS}?lno={offer}&lightning={invoice}");
+        assert_eq!(regtest(&uri).unwrap(), invoice);
+    }
+
+    #[test]
+    fn a_later_invoice_of_another_amount_refuses_the_uri() {
+        let first = Invoice::regtest().signed();
+        let second = Invoice {
+            hash: 2,
+            amount_msat: Some(3_000_000),
+            ..Invoice::regtest()
+        }
+        .signed();
+        let uri = format!("bitcoin:?lightning={first}&lightning={second}");
+        assert_eq!(
+            regtest(&uri),
+            Err(ScanError::Inconsistent {
+                input: uri.clone(),
+                why: WHY_AMOUNTS,
+            })
+        );
+    }
+
+    #[test]
+    fn a_later_malformed_invoice_refuses_the_uri() {
+        let first = Invoice::regtest().signed();
+        let uri = format!("bitcoin:?lightning={first}&lightning=lnbcrt1nonsense");
+        let refused = regtest(&uri);
+        assert!(
+            matches!(
+                refused,
+                Err(ScanError::Malformed {
+                    ref input,
+                    cause: Malformed::Bolt11(ParseOrSemanticError::ParseError(Bolt11ParseError::Bech32Error(_))),
+                }) if *input == uri
+            ),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn a_later_invoice_of_another_network_refuses_the_uri() {
+        let first = Invoice::regtest().signed();
+        let second = Invoice {
+            currency: Currency::Signet,
+            hash: 2,
+            ..Invoice::regtest()
+        }
+        .signed();
+        let uri = format!("bitcoin:?lightning={first}&lightning={second}");
+        assert_eq!(
+            regtest(&uri),
+            Err(ScanError::WrongNetwork {
+                input: uri.clone(),
+                network: Network::Regtest,
+                found: Found::Bolt11(bitcoin::Network::Signet),
+            })
+        );
+    }
+
+    #[test]
+    fn a_later_expired_invoice_refuses_the_uri() {
+        let first = Invoice::regtest().signed();
+        let issued = NOW.checked_sub(EXPIRY + Duration::from_secs(1)).unwrap();
+        let second = Invoice {
+            hash: 2,
+            issued,
+            ..Invoice::regtest()
+        }
+        .signed();
+        let uri = format!("bitcoin:?lightning={first}&lightning={second}");
+        assert_eq!(
+            regtest(&uri),
+            Err(ScanError::Expired {
+                input: uri.clone(),
+                expires_at: Some(issued + EXPIRY),
+                now: NOW,
+            })
+        );
+    }
+
+    #[test]
+    fn of_two_valid_invoices_of_one_amount_the_first_is_paid() {
+        let first = Invoice::regtest().signed();
+        let second = Invoice {
+            hash: 2,
+            ..Invoice::regtest()
+        }
+        .signed();
+        let uri = format!("bitcoin:?lightning={first}&lightning={second}");
+        assert_eq!(regtest(&uri).unwrap(), first);
+    }
+
+    #[test]
+    fn an_offer_is_refused_as_bolt12() {
+        let amountless = offer(None);
+        for text in [
+            amountless.to_string(),
+            offer(Some(2_000_000)).to_string(),
+            format!("bitcoin:?lno={amountless}"),
+            format!("bitcoin:{ADDRESS}?lno={amountless}"),
+        ] {
+            assert_eq!(
+                regtest(&text),
+                Err(ScanError::Bolt12 {
+                    input: text.clone()
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn an_address_alone_is_on_chain_only() {
+        for text in [
+            ADDRESS.to_string(),
+            format!("bitcoin:{ADDRESS}"),
+            format!("bitcoin:{ADDRESS}?amount=0.1"),
+            format!("bitcoin:{ADDRESS}?tark={TARK}"),
+        ] {
+            assert_eq!(
+                regtest(&text),
+                Err(ScanError::OnChainOnly {
+                    input: text.clone()
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn cashu_and_bark_are_unsupported_methods() {
+        for (text, method) in [
+            (format!("bitcoin:?creq={CREQ}"), Method::Cashu),
+            (TARK.to_string(), Method::Bark),
+            (format!("bitcoin:?tark={TARK}"), Method::Bark),
+        ] {
+            assert_eq!(
+                regtest(&text),
+                Err(ScanError::UnsupportedMethod {
+                    input: text.clone(),
+                    method
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn names_and_lnurl_are_unsupported_methods_and_never_resolved() {
+        for (text, method) in [
+            ("alice@example.com".to_string(), Method::HumanReadableName),
+            ("₿alice@example.com".to_string(), Method::HumanReadableName),
+            (LNURL.to_string(), Method::Lnurl),
+            (format!("lightning:{LNURL}"), Method::Lnurl),
+        ] {
+            assert_eq!(
+                regtest(&text),
+                Err(ScanError::UnsupportedMethod {
+                    input: text.clone(),
+                    method
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn a_broken_bark_address_or_cashu_request_is_malformed_naming_why() {
+        for (text, cause) in [
+            (
+                format!("bitcoin:?tark={}", broken(TARK)),
+                Malformed::Bark(BarkAddress::Bech32),
+            ),
+            (
+                format!("bitcoin:?creq={}", broken(CREQ)),
+                Malformed::Cashu(CashuRequest::Bech32),
+            ),
+        ] {
+            assert_eq!(
+                regtest(&text),
+                Err(ScanError::Malformed {
+                    input: text.clone(),
+                    cause
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn an_invoice_of_another_network_is_refused_naming_both() {
+        let signet = Invoice {
+            currency: Currency::Signet,
+            ..Invoice::regtest()
+        }
+        .signed();
+        let text = format!("lightning:{signet}");
+        assert_eq!(
+            regtest(&text),
+            Err(ScanError::WrongNetwork {
+                input: text.clone(),
+                network: Network::Regtest,
+                found: Found::Bolt11(bitcoin::Network::Signet),
+            })
+        );
+        let text = Invoice::regtest().signed().to_string();
+        assert_eq!(
+            scan(&text, Network::Signet, NOW),
+            Err(ScanError::WrongNetwork {
+                input: text.clone(),
+                network: Network::Signet,
+                found: Found::Bolt11(bitcoin::Network::Regtest),
+            })
+        );
+    }
+
+    #[test]
+    fn an_address_of_another_network_is_refused_naming_it() {
+        let found: Address<NetworkUnchecked> = SIGNET_ADDRESS.parse().unwrap();
+        for text in [
+            SIGNET_ADDRESS.to_string(),
+            format!("bitcoin:{SIGNET_ADDRESS}"),
+        ] {
+            assert_eq!(
+                regtest(&text),
+                Err(ScanError::WrongNetwork {
+                    input: text.clone(),
+                    network: Network::Regtest,
+                    found: Found::OnChain(found.clone()),
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn an_invoice_is_expired_only_once_past_its_expiry() {
+        let invoice = Invoice::regtest().signed();
+        let text = invoice.to_string();
+        let expires_at = ISSUED + EXPIRY;
+        assert_eq!(scan(&text, Network::Regtest, expires_at), Ok(invoice));
+        let past = expires_at + Duration::from_secs(1);
+        assert_eq!(
+            scan(&text, Network::Regtest, past),
+            Err(ScanError::Expired {
+                input: text.clone(),
+                expires_at: Some(expires_at),
+                now: past,
+            })
+        );
+    }
+
+    #[test]
+    fn a_required_parameter_refuses_the_uri() {
+        let invoice = Invoice::regtest().signed();
+        let uri = format!("bitcoin:{ADDRESS}?req-somethingnew=1&lightning={invoice}");
+        assert_eq!(
+            regtest(&uri),
+            Err(ScanError::RequiredParameter { input: uri.clone() })
+        );
+    }
+
+    #[test]
+    fn an_amountless_invoice_beside_an_amount_is_inconsistent() {
+        let amountless = Invoice {
+            amount_msat: None,
+            ..Invoice::regtest()
+        }
+        .signed();
+        let uri = format!("bitcoin:{ADDRESS}?amount=0.001&lightning={amountless}");
+        assert_eq!(
+            regtest(&uri),
+            Err(ScanError::Inconsistent {
+                input: uri.clone(),
+                why: WHY_AMOUNTLESS,
+            })
+        );
+    }
+
+    #[test]
+    fn text_of_no_known_form_is_malformed() {
+        for text in ["", "hello", "lnbcrt"] {
+            assert_eq!(
+                regtest(text),
+                Err(ScanError::Malformed {
+                    input: text.to_string(),
+                    cause: Malformed::Unrecognized,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn a_bad_checksum_is_a_malformed_bolt11() {
+        let text = format!(
+            "lightning:{}",
+            broken(&Invoice::regtest().signed().to_string())
+        );
+        let refused = regtest(&text);
+        assert!(
+            matches!(
+                refused,
+                Err(ScanError::Malformed {
+                    ref input,
+                    cause: Malformed::Bolt11(ParseOrSemanticError::ParseError(Bolt11ParseError::Bech32Error(_))),
+                }) if *input == text
+            ),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn an_offer_behind_lightning_is_a_malformed_bolt11() {
+        let text = format!("lightning:{}", offer(None));
+        let refused = regtest(&text);
+        assert!(
+            matches!(
+                refused,
+                Err(ScanError::Malformed {
+                    ref input,
+                    cause: Malformed::Bolt11(ParseOrSemanticError::ParseError(Bolt11ParseError::Bech32Error(_))),
+                }) if *input == text
+            ),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn only_a_broken_parser_contract_is_internal() {
+        let internal = ScanError::Parser {
+            input: String::new(),
+            broke: ParserContract::Pending,
+        };
+        assert_eq!(internal.kind(), ErrorKind::Internal);
+        assert_eq!(
+            ScanError::Bolt12 {
+                input: String::new()
+            }
+            .kind(),
+            ErrorKind::Rule
+        );
+    }
+
+    proptest! {
+        #[test]
+        fn the_schemes_and_keys_case_never_matters(
+            scheme_case in prop::collection::vec(any::<bool>(), 9),
+            key_case in prop::collection::vec(any::<bool>(), 9),
+            upper in any::<bool>(),
+            uri in any::<bool>(),
+        ) {
+            let cased = |word: &str, case: &[bool]| -> String {
+                word.chars()
+                    .zip(case)
+                    .map(|(c, &up)| if up { c.to_ascii_uppercase() } else { c })
+                    .collect()
+            };
+            let invoice = Invoice::regtest().signed();
+            let bolt11 = if upper { invoice.to_string().to_uppercase() } else { invoice.to_string() };
+            let text = if uri {
+                format!("{}:?{}={bolt11}", cased("bitcoin", &scheme_case), cased("lightning", &key_case))
+            } else {
+                format!("{}:{bolt11}", cased("lightning", &scheme_case))
+            };
+            prop_assert_eq!(regtest(&text).unwrap(), invoice);
+        }
+    }
+}

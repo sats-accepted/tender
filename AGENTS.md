@@ -80,8 +80,9 @@ checkout a network of its own to drive by hand with `just tender`, once
 
 ## Forks
 - The patches we carry on rust-lightning, LDK Node, LDK Server,
-  rust-esplora-client and bdk live on public GitHub forks, on branches that
-  hold every rev this repo pins (spec 00, Evidence, names them). Agents push
+  rust-esplora-client, bdk and bitcoin-payment-instructions live on public
+  GitHub forks, on branches that hold every rev this repo pins (spec 00,
+  Evidence, names them). Agents push
   the pinned branches and the upstream-PR branches themselves. Opening a PR
   upstream and pushing this repo stay the maintainer's.
 - **A pushed fork branch is append-only.** A fix is a new commit and every

@@ -59,7 +59,11 @@ tender-node = { git = "https://github.com/sats-accepted/tender", rev = "<commit>
 Cargo reads `[patch]` only from the root of the workspace it builds, so
 the app's root `Cargo.toml` needs every `[patch.crates-io]` entry in this
 repository's root `Cargo.toml` but `tender-workspace-hack`'s: LDK Node's
-fork needs those forks to build.
+fork needs those forks to build, and `tender-core`'s
+bitcoin-payment-instructions needs `lightning` and `lightning-invoice` at
+LDK Node's revision so that `Bolt11Invoice` is one type. `just
+check-embedder-graph` builds such an app and fails if any lightning crate
+resolves twice.
 
 `tender-workspace-hack` needs no patch: outside this workspace Cargo takes
 its empty stub from crates.io, so the features this workspace turns on for

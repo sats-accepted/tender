@@ -20,7 +20,7 @@ use bitcoin_payment_instructions::{
     ark, cashu,
 };
 use lightning::offers::parse::Bolt12ParseError;
-use lightning_invoice::{Bolt11Invoice, ParseOrSemanticError};
+use lightning_invoice::{Bolt11Invoice, Currency, ParseOrSemanticError};
 
 use crate::error::ErrorKind;
 use crate::network::Network;
@@ -55,13 +55,58 @@ impl fmt::Display for Method {
     }
 }
 
+/// A BOLT 11 invoice's currency, as its prefix names it: `bc`, `tb`, `bcrt`, `tbs` or `sb`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InvoiceCurrency {
+    Bitcoin,
+    BitcoinTestnet,
+    Regtest,
+    Signet,
+    Simnet,
+}
+
+impl From<Currency> for InvoiceCurrency {
+    fn from(currency: Currency) -> Self {
+        match currency {
+            Currency::Bitcoin => Self::Bitcoin,
+            Currency::BitcoinTestnet => Self::BitcoinTestnet,
+            Currency::Regtest => Self::Regtest,
+            Currency::Signet => Self::Signet,
+            Currency::Simnet => Self::Simnet,
+        }
+    }
+}
+
+impl From<Network> for InvoiceCurrency {
+    fn from(network: Network) -> Self {
+        match network {
+            Network::Regtest => Self::Regtest,
+            Network::Signet => Self::Signet,
+        }
+    }
+}
+
+impl fmt::Display for InvoiceCurrency {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Bitcoin => "bc",
+            Self::BitcoinTestnet => "tb",
+            Self::Regtest => "bcrt",
+            Self::Signet => "tbs",
+            Self::Simnet => "sb",
+        })
+    }
+}
+
 /// What the parser was given for another network than the wallet's.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Found {
     Bark {
         testnet: bool,
     },
-    Bolt11(bitcoin::Network),
+    /// From the network the parser reads off the prefix, so never `Simnet`, which it reads as
+    /// regtest (lightning-invoice's `From<Currency> for Network`).
+    Bolt11(InvoiceCurrency),
     Bolt12(Vec<ChainHash>),
     /// One encoding can be valid on several networks.
     OnChain(Address<NetworkUnchecked>),
@@ -71,7 +116,7 @@ impl From<OtherNetwork> for Found {
     fn from(other: OtherNetwork) -> Self {
         match other {
             OtherNetwork::Bark { testnet } => Self::Bark { testnet },
-            OtherNetwork::Bolt11(network) => Self::Bolt11(network),
+            OtherNetwork::Bolt11(network) => Self::Bolt11(Currency::from(network).into()),
             OtherNetwork::Bolt12(chains) => Self::Bolt12(chains),
             OtherNetwork::OnChain(address) => Self::OnChain(address),
         }
@@ -83,7 +128,7 @@ impl fmt::Display for Found {
         match self {
             Self::Bark { testnet: false } => f.write_str("a Bark address of mainnet"),
             Self::Bark { testnet: true } => f.write_str("a Bark address of the test networks"),
-            Self::Bolt11(network) => write!(f, "a BOLT 11 invoice of {network}"),
+            Self::Bolt11(currency) => write!(f, "a BOLT 11 invoice of currency {currency}"),
             Self::Bolt12(chains) => {
                 let chains: Vec<String> = chains.iter().map(ToString::to_string).collect();
                 write!(f, "a BOLT 12 offer for chains {}", chains.join(", "))
@@ -651,7 +696,7 @@ mod tests {
             Err(ScanError::WrongNetwork {
                 input: uri.clone(),
                 network: Network::Regtest,
-                found: Found::Bolt11(bitcoin::Network::Signet),
+                found: Found::Bolt11(InvoiceCurrency::Signet),
             })
         );
     }
@@ -794,7 +839,7 @@ mod tests {
             Err(ScanError::WrongNetwork {
                 input: text.clone(),
                 network: Network::Regtest,
-                found: Found::Bolt11(bitcoin::Network::Signet),
+                found: Found::Bolt11(InvoiceCurrency::Signet),
             })
         );
         let text = Invoice::regtest().signed().to_string();
@@ -803,7 +848,7 @@ mod tests {
             Err(ScanError::WrongNetwork {
                 input: text.clone(),
                 network: Network::Signet,
-                found: Found::Bolt11(bitcoin::Network::Regtest),
+                found: Found::Bolt11(InvoiceCurrency::Regtest),
             })
         );
     }
@@ -915,6 +960,28 @@ mod tests {
                 }) if *input == text
             ),
             "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn an_invoice_currency_is_named_by_its_bolt11_prefix() {
+        for (currency, prefix) in [
+            (Currency::Bitcoin, "bc"),
+            (Currency::BitcoinTestnet, "tb"),
+            (Currency::Regtest, "bcrt"),
+            (Currency::Signet, "tbs"),
+            (Currency::Simnet, "sb"),
+        ] {
+            assert_eq!(InvoiceCurrency::from(currency.clone()).to_string(), prefix);
+            assert_eq!(currency.to_string(), prefix);
+        }
+        assert_eq!(
+            InvoiceCurrency::from(Network::Regtest),
+            InvoiceCurrency::Regtest
+        );
+        assert_eq!(
+            InvoiceCurrency::from(Network::Signet),
+            InvoiceCurrency::Signet
         );
     }
 

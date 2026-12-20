@@ -4,17 +4,17 @@
 use std::num::NonZeroU64;
 
 use tender_node::{
-    Balance, BalanceReport, Bolt11Invoice, BuildError, Channel, ChannelId, CreationError, Currency,
-    DEFAULT_EXPIRY_SECS, DepositConfirmation, EntropyError, ErrorKind, EsploraLimits,
-    EsploraSyncConcurrency, EsploraUrl, FailedBack, Invoice, InvoiceEnd, InvoiceError,
-    InvoiceState, LogFilePath, LogLevel, LogSink, Lsp, MaxLiquidityFee, MaxOnchainFeeRate,
-    MaxRoutingFee, MaxSpliceInFeeShare, Mnemonic, Msat, Network, NetworkGraphCapacity, NodeEntropy,
-    NodeError, NotFailedBack, NotMsat, NotNetwork, OnchainSyncInterval, Paid, ParseInvoiceError,
-    ParseOrSemanticError, PayError, Payment, PaymentHash, PaymentSizes, PendingPart, Ppm,
-    PublicKey, QuoteRefusal, ReceiveError, RecordDecodeError, Refusal, RgsTimeout, RgsUrl, SendEnd,
-    SendState, Settings, SignedSplice, SocketAddress, SocketAddressParseError, SpliceInError,
-    SpliceInFailure, StartError, ToSelfDelay, TxPrevoutBudget, Wallet, WalletEvent, bip39, bitcoin,
-    ldk_network,
+    Balance, BalanceReport, BarkAddress, Bolt11Invoice, BuildError, CashuRequest, Channel,
+    ChannelId, CreationError, Currency, DEFAULT_EXPIRY_SECS, DepositConfirmation, EntropyError,
+    ErrorKind, EsploraLimits, EsploraSyncConcurrency, EsploraUrl, FailedBack, Found, Invoice,
+    InvoiceCurrency, InvoiceEnd, InvoiceError, InvoiceState, LogFilePath, LogLevel, LogSink, Lsp,
+    Malformed, MaxLiquidityFee, MaxOnchainFeeRate, MaxRoutingFee, MaxSpliceInFeeShare, Method,
+    Mnemonic, Msat, Network, NetworkGraphCapacity, NodeEntropy, NodeError, NotFailedBack, NotMsat,
+    NotNetwork, OnchainSyncInterval, Paid, ParseInvoiceError, ParseOrSemanticError, ParserContract,
+    PayError, Payment, PaymentHash, PaymentSizes, PendingPart, Ppm, PublicKey, QuoteRefusal,
+    ReceiveError, RecordDecodeError, Refusal, RgsTimeout, RgsUrl, ScanError, SendEnd, SendState,
+    Settings, SignedSplice, SocketAddress, SocketAddressParseError, SpliceInError, SpliceInFailure,
+    StartError, ToSelfDelay, TxPrevoutBudget, Wallet, WalletEvent, bip39, bitcoin, ldk_network,
 };
 
 fn match_public_errors(
@@ -42,9 +42,37 @@ fn match_public_errors(
         }
         _ => None,
     };
-    let _parse: Option<&ParseOrSemanticError> = match parse {
-        ParseInvoiceError::Invalid(source) => Some(source),
-        ParseInvoiceError::Shutdown(_) => None,
+    let scan: Option<&ScanError> = match parse {
+        ParseInvoiceError::Scan(source) => Some(source),
+        ParseInvoiceError::Clock(_) | ParseInvoiceError::Shutdown(_) => None,
+    };
+    let _malformed: Option<(
+        Option<&ParseOrSemanticError>,
+        Option<BarkAddress>,
+        Option<CashuRequest>,
+    )> = match scan {
+        Some(ScanError::Malformed { cause, .. }) => Some(match cause {
+            Malformed::Bark(why) => (None, Some(*why), None),
+            Malformed::Bolt11(source) => (Some(source), None, None),
+            Malformed::Cashu(why) => (None, None, Some(*why)),
+            _ => (None, None, None),
+        }),
+        _ => None,
+    };
+    let _found: Option<(&Found, Option<InvoiceCurrency>)> = match scan {
+        Some(ScanError::WrongNetwork { found, .. }) => Some(match found {
+            Found::Bolt11(currency) => (found, Some(*currency)),
+            _ => (found, None),
+        }),
+        _ => None,
+    };
+    let _method: Option<Method> = match scan {
+        Some(ScanError::UnsupportedMethod { method, .. }) => Some(*method),
+        _ => None,
+    };
+    let _broke: Option<ParserContract> = match scan {
+        Some(ScanError::Parser { broke, .. }) => Some(*broke),
+        _ => None,
     };
     let _network: Option<&NotNetwork> = match decode {
         RecordDecodeError::UnknownNetwork(source) => Some(source),

@@ -229,7 +229,8 @@ pub struct Invoice {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct NewPayment {
-    /// The BOLT11 invoice to pay.
+    /// The BOLT11 invoice to pay, as a payer scanned or pasted it: bare, behind `lightning:`, or
+    /// in a BIP 321 `bitcoin:` URI.
     pub bolt11: String,
     /// The amount to send, for an invoice that names none; left out for one that does.
     #[serde(default, skip_serializing_if = "Option::is_none")]

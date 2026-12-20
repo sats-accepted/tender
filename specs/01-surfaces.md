@@ -125,7 +125,7 @@ are in spec 06.
   | `/channels` | `GET` | The node's channels, the one with the LSP among them: `channel_id`, `counterparty`, the peer's node ID, `state`, one of `opening`, `usable`, `offline` (ready but not live: its peer not connected or the channel not yet reestablished) or `closing` (a cooperative close begun and not yet signed; a channel whose close is signed or forced is not listed), `capacity_msat`, `spendable_msat` and `receivable_msat`, `funding_txid`, `funding_vout` and `confirmations`, the splice's once a splice locks and null until the funding is negotiated (`confirmations` also where LDK Node does not report it), `zero_conf`, whether its current funding locks unconfirmed, and `commitments`, one of `zero_fee`, `anchors` or `other`, these two null until the node knows them |
   | `/invoices` | `POST` | Makes an invoice from `amount_msat`, `description` and `expiry_secs`, within the daemon's liquidity-fee limit |
   | `/invoices/{payment_hash}` | `GET` | An invoice: `payment_hash`, `bolt11`, `amount_msat`, `description`, `expires_at` and `state`, one of `open`, `paid` or `expired`; once paid, `received_msat` and `withheld_msat`; while open, `failure`, why its latest payment was failed back, as an event gives it |
-  | `/payments` | `POST` | Sends to `bolt11` within the routing-fee limit, and `amount_msat` for an invoice that names no amount |
+  | `/payments` | `POST` | Sends to the BOLT11 invoice in `bolt11`, bare, behind `lightning:` or in a BIP 321 `bitcoin:` URI (Invoices and sends), within the routing-fee limit, and `amount_msat` for an invoice that names no amount |
   | `/payments/{payment_hash}` | `GET` | The send to an invoice, every attempt at it one resource: `payment_hash`, `amount_msat` and `state`, one of `pending`, `succeeded` or `failed`; once succeeded, `fee_msat`, null where LDK does not know it; once failed, `failure`, why the latest attempt did, where the wallet recorded it |
   | `/onchain-payments` | `POST` | Sends to `address` its `amount_msat`, a whole number of satoshis, or everything when `all` is true, exactly one of the two, at `fee_rate_sat_per_vb` if given and otherwise at the estimate within the on-chain fee-rate limit; `below_estimate`, true to allow a given rate under the estimate; `id`, 32 bytes as hex, is the client's (spec 03) |
   | `/onchain-payments/{id}` | `GET` | A send on chain: `id`, `address`, `amount_msat`, `fee_rate_sat_per_vb`, `estimate_sat_per_vb`, the estimate it was made against, and `state`, one of `negotiating`, `confirming`, `confirmed`, `conflicted` or `failed`; once signed, `txid`, `fee_msat` and `confirmations`; once failed, `failure` |
@@ -183,7 +183,8 @@ are in spec 06.
   method the resource does not take, or a body that is not JSON or does
   not fit the route, is a Problem Details object too.
 - The status says who can fix it: `400` for a request that does not parse or
-  whose body has the wrong shape, `413` for a body too large, `415` for a
+  whose body has the wrong shape (a `bolt11` that does not parse, or whose
+  payment methods disagree), `413` for a body too large, `415` for a
   body that is not JSON, `404` for a resource that does not exist, `405` for
   a method its resource does not take, `409` for a request the wallet's
   state refuses (no channel with the LSP yet for a Lightning send, a send
@@ -193,7 +194,10 @@ are in spec 06.
   of the wallet's is unlocked), `422` for one a rule refuses (an
   amount of zero, an amount over the most a send on chain can carry, an
   on-chain amount that is not whole satoshis, an address of another network,
-  an invoice of another network (Evidence), a fee rate below 1 sat/vB, too
+  an invoice of another network (Evidence), or an offer, address or Bark
+  address of one, text to pay holding no BOLT11 invoice (a BOLT 12 offer,
+  an address alone, or a method the wallet does not support) or a BIP 321
+  `req-` parameter it does not implement, a fee rate below 1 sat/vB, too
   low to replace, or under the estimate without `below_estimate`, an
   amount named for an invoice that names its own or missing for one that
   names none, a send to an invoice the wallet made, a fee over its limit,
@@ -207,7 +211,8 @@ are in spec 06.
   no snapshot of the network after the RGS server failed to give one
   (spec 00, Routing), the wallet stopping), and `500`
   for a failure of the wallet's own, such as its node's payment store
-  failing to read. LDK Node answers an LSPS2 request that timed out and
+  failing to read or its parser of text to pay breaking what the wallet
+  relies on. LDK Node answers an LSPS2 request that timed out and
   one the LSP refused with one error, so both are `503` (Evidence).
 - Why a payment failed, on an invoice, a send or an event, is an object
   whose `reason` names it, with its own fields. An LSP that withheld more
@@ -404,7 +409,7 @@ failures in spec 06, Failure Modes.
 | The chain source stops answering a running daemon | The balance answers from the node's last chain view, `synced_at` saying when; the CLI warns once that is older than the age the user sets. A close the LSP tells the node of over their connection is seen; one it does not, and every confirmation, is not seen until the chain source answers | The wallet's while the outage is shorter than the `to_self_delay` the wallet set the LSP. Past it, a revoked commitment the LSP broadcast can go unpunished, and what it took becomes the LSP's (Evidence) |
 | A balance is read just after the daemon starts | The Lightning wallet syncs as the node starts; until the on-chain wallet's first background sync ends, the balance is the on-chain view the node last persisted and `synced_at` is from the run before, or null on a node's first start; the CLI warns if it is older than the age the user sets, or null | Unaffected |
 | Two daemons of different stores or networks, given one socket path, start together | One of them can replace the other's socket file; the CLI reaches only the daemon that bound last. When the other stops, it removes that socket file, and neither is reachable | Unaffected; each daemon has its own store |
-| A send to an invoice of another network | Refused with `422` before the node sees it, naming the invoice's currency, as BOLT 11's prefix gives it (`tbs` of `lntbs`), and the wallet's network | Unaffected; nothing moved |
+| A send to an invoice, offer or address of another network | Refused with `422` before the node sees it, naming what it found (an invoice's currency as BOLT 11's prefix gives it, `tbs` of `lntbs`; an offer's chains; the address; whether a Bark address is of mainnet) and the wallet's network | Unaffected; nothing moved |
 | A client falls behind the event stream | It is told so and disconnected; it reconnects and reads again | Unaffected |
 
 ## Constraints

@@ -5,12 +5,12 @@
 use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, SystemTimeError, UNIX_EPOCH};
 
 use ldk_node::lightning::events::PaymentFailureReason;
 use ldk_node::lightning::ln::channelmanager::PaymentId;
 use ldk_node::lightning::routing::router::RouteParametersConfig;
-use ldk_node::lightning_invoice::{Bolt11Invoice, Currency, ParseOrSemanticError};
+use ldk_node::lightning_invoice::{Bolt11Invoice, Currency};
 use ldk_node::lightning_types::payment::PaymentHash;
 use ldk_node::payment::{PaymentDetails, PaymentDirection, PaymentStatus};
 use ldk_node::{Node, NodeError};
@@ -18,6 +18,7 @@ use tender_core::amount::Msat;
 use tender_core::error::ErrorKind;
 use tender_core::fee_limit::MaxRoutingFee;
 use tender_core::network::Network;
+use tender_core::scan::{InvoiceCurrency, ScanError, scan};
 use tender_core::send::{self, Amount, AmountError};
 use tokio::runtime::Handle;
 use tokio::task::{JoinError, JoinHandle};
@@ -81,19 +82,22 @@ impl FromStr for Reason {
     }
 }
 
-/// Parsing a BOLT11 invoice off the async worker threads failed.
+/// Parsing the text to pay off the async worker threads failed.
 #[derive(Debug, thiserror::Error)]
 pub enum ParseInvoiceError {
-    #[error("the invoice does not parse")]
-    Invalid(#[source] ParseOrSemanticError),
-    #[error("parsing the invoice: the runtime shut down")]
+    #[error("parsing the text to pay: the clock is before the Unix epoch")]
+    Clock(#[source] SystemTimeError),
+    #[error(transparent)]
+    Scan(ScanError),
+    #[error("parsing the text to pay: the runtime shut down")]
     Shutdown(#[source] JoinError),
 }
 
 impl ParseInvoiceError {
     pub fn kind(&self) -> ErrorKind {
         match self {
-            Self::Invalid(_) => ErrorKind::Rule,
+            Self::Clock(_) => ErrorKind::Internal,
+            Self::Scan(error) => error.kind(),
             Self::Shutdown(_) => ErrorKind::Transient,
         }
     }
@@ -101,12 +105,16 @@ impl ParseInvoiceError {
 
 async fn parse_invoice_on(
     runtime: &Handle,
+    network: Network,
     raw: String,
+    now: impl FnOnce() -> Result<Duration, SystemTimeError> + Send + 'static,
 ) -> Result<Bolt11Invoice, ParseInvoiceError> {
-    joined(runtime.spawn_blocking(move || Bolt11Invoice::from_str(raw.trim())))
-        .await
-        .map_err(ParseInvoiceError::Shutdown)?
-        .map_err(ParseInvoiceError::Invalid)
+    joined(runtime.spawn_blocking(move || {
+        let now = now().map_err(ParseInvoiceError::Clock)?;
+        scan(&raw, network, now).map_err(ParseInvoiceError::Scan)
+    }))
+    .await
+    .map_err(ParseInvoiceError::Shutdown)?
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -165,7 +173,7 @@ pub enum PayError {
     )]
     OtherNetwork {
         payment_hash: PaymentHash,
-        currency: Currency,
+        currency: InvoiceCurrency,
         network: Network,
     },
     #[error("payment {payment_hash} is to an invoice this wallet made")]
@@ -295,14 +303,6 @@ fn record(payment_hash: PaymentHash, details: Option<&PaymentDetails>) -> Record
     }
 }
 
-/// The BOLT 11 currency of an invoice of `network`.
-fn currency(network: Network) -> Currency {
-    match network {
-        Network::Regtest => Currency::Regtest,
-        Network::Signet => Currency::Signet,
-    }
-}
-
 /// Refuses an invoice of `invoice_currency` unless it is `network`'s; LDK checks no invoice's
 /// currency (spec 01, Evidence).
 fn on_network(
@@ -310,7 +310,8 @@ fn on_network(
     network: Network,
     invoice_currency: Currency,
 ) -> Result<(), PayError> {
-    if invoice_currency == currency(network) {
+    let invoice_currency = InvoiceCurrency::from(invoice_currency);
+    if invoice_currency == InvoiceCurrency::from(network) {
         Ok(())
     } else {
         Err(PayError::OtherNetwork {
@@ -435,13 +436,18 @@ impl Wallet {
         })
     }
 
-    /// Parses a BOLT11 invoice on the blocking pool, trimming surrounding whitespace.
+    /// The BOLT11 invoice that text a payer scanned or pasted pays, parsed on the blocking pool
+    /// by [`tender_core::scan::scan`] for the wallet's network at the wall clock's time.
     ///
     /// # Errors
     ///
-    /// The text is not a valid BOLT11 invoice, or the runtime shuts down.
+    /// The text holds no BOLT11 invoice the wallet can pay, the clock is before the Unix epoch,
+    /// or the runtime shuts down.
     pub async fn parse_invoice(&self, raw: String) -> Result<Bolt11Invoice, ParseInvoiceError> {
-        parse_invoice_on(&self.runtime, raw).await
+        parse_invoice_on(&self.runtime, self.network, raw, || {
+            SystemTime::now().duration_since(UNIX_EPOCH)
+        })
+        .await
     }
 
     /// The send to the invoice for `payment_hash`, as the node's store has it, with why its
@@ -703,12 +709,13 @@ mod tests {
                 if invoice_currency == own {
                     assert!(checked.is_ok(), "{network} {invoice_currency}");
                 } else {
+                    let expected = InvoiceCurrency::from(invoice_currency.clone());
                     assert!(
                         matches!(
                             checked,
                             Err(PayError::OtherNetwork { payment_hash, currency, network: refused })
                                 if payment_hash == HASH
-                                    && currency == invoice_currency
+                                    && currency == expected
                                     && refused == network
                         ),
                         "{network} {invoice_currency}"
@@ -716,6 +723,14 @@ mod tests {
                 }
             }
         }
+        assert!(matches!(
+            on_network(HASH, Network::Regtest, Currency::Simnet),
+            Err(PayError::OtherNetwork {
+                currency: InvoiceCurrency::Simnet,
+                network: Network::Regtest,
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -881,35 +896,60 @@ mod tests {
     }
 
     #[test]
-    fn parse_invoice_trims_and_parses_on_the_blocking_pool() {
+    fn parse_invoice_scans_on_the_blocking_pool_for_the_wallets_network_and_clock() {
         use ldk_node::bitcoin::secp256k1::{Secp256k1, SecretKey};
         use ldk_node::lightning_invoice::InvoiceBuilder;
         use ldk_node::lightning_types::payment::PaymentSecret;
+        use tender_core::scan::Found;
 
+        let issued = Duration::from_hours(500_000);
         let secp = Secp256k1::new();
         let key = SecretKey::from_slice(&[0x42; 32]).unwrap();
         let expected = InvoiceBuilder::new(Currency::Regtest)
             .description("coffee".to_string())
             .payment_hash(HASH)
             .payment_secret(PaymentSecret([8; 32]))
-            .current_timestamp()
+            .duration_since_epoch(issued)
             .min_final_cltv_expiry_delta(144)
             .build_signed(|digest| secp.sign_ecdsa_recoverable(digest, &key))
             .unwrap();
+        let text = format!("  LIGHTNING:{}\n", expected.to_string().to_uppercase());
+        let at = move || Ok(issued + Duration::from_secs(60));
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
         runtime.block_on(async {
-            let parsed = parse_invoice_on(runtime.handle(), format!("  {expected}\n"))
+            let parsed = parse_invoice_on(runtime.handle(), Network::Regtest, text.clone(), at)
                 .await
                 .unwrap();
             assert_eq!(parsed, expected);
 
-            let invalid = parse_invoice_on(runtime.handle(), "lnbcrt1nonsense".to_string())
+            let refused = parse_invoice_on(runtime.handle(), Network::Signet, text.clone(), at)
                 .await
                 .unwrap_err();
-            assert!(matches!(invalid, ParseInvoiceError::Invalid(_)));
-            assert_eq!(invalid.kind(), ErrorKind::Rule);
+            assert!(
+                matches!(
+                    refused,
+                    ParseInvoiceError::Scan(ScanError::WrongNetwork {
+                        ref input,
+                        network: Network::Signet,
+                        found: Found::Bolt11(InvoiceCurrency::Regtest),
+                    }) if *input == text.trim()
+                ),
+                "{refused:?}"
+            );
+            assert_eq!(refused.kind(), ErrorKind::Rule);
+
+            let before_epoch = UNIX_EPOCH
+                .duration_since(UNIX_EPOCH + Duration::from_secs(1))
+                .unwrap_err();
+            let clock = parse_invoice_on(runtime.handle(), Network::Regtest, text, move || {
+                Err(before_epoch)
+            })
+            .await
+            .unwrap_err();
+            assert!(matches!(clock, ParseInvoiceError::Clock(_)), "{clock:?}");
+            assert_eq!(clock.kind(), ErrorKind::Internal);
         });
         assert_eq!(
             ParseInvoiceError::Shutdown(crate::cancelled()).kind(),

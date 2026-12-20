@@ -19,8 +19,8 @@ use tender_core::quote::{PaymentSizes, Refusal};
 use tender_core::report::chain;
 use tender_core::to_self_delay::ToSelfDelay;
 use tender_node::{
-    AddressError, BalanceError, ChannelsError, Currency, InvoiceError, ParseInvoiceError, PayError,
-    PaymentHash, ReceiveError,
+    AddressError, BalanceError, ChannelsError, Found, InvoiceError, Method, ParseInvoiceError,
+    PayError, PaymentHash, ReceiveError, ScanError,
 };
 
 /// Maps the library's failure kind to its HTTP status.
@@ -38,6 +38,7 @@ fn status_for(kind: ErrorKind) -> StatusCode {
 pub(super) enum HttpProblem {
     BodyNotJson,
     BodyTooLarge,
+    InstructionsInconsistent,
     InvoiceUnparseable,
     MalformedBody,
     MethodNotAllowed,
@@ -49,7 +50,9 @@ impl HttpProblem {
         match self {
             Self::BodyNotJson => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             Self::BodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-            Self::InvoiceUnparseable | Self::MalformedBody => StatusCode::BAD_REQUEST,
+            Self::InstructionsInconsistent | Self::InvoiceUnparseable | Self::MalformedBody => {
+                StatusCode::BAD_REQUEST
+            }
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             Self::NotFound => StatusCode::NOT_FOUND,
         }
@@ -59,6 +62,7 @@ impl HttpProblem {
         match self {
             Self::BodyNotJson => "body-not-json",
             Self::BodyTooLarge => "body-too-large",
+            Self::InstructionsInconsistent => "instructions-inconsistent",
             Self::InvoiceUnparseable => "invoice-unparseable",
             Self::MalformedBody => "malformed-body",
             Self::MethodNotAllowed => "method-not-allowed",
@@ -70,6 +74,7 @@ impl HttpProblem {
         match self {
             Self::BodyNotJson => "The body is not JSON",
             Self::BodyTooLarge => "The body is too large",
+            Self::InstructionsInconsistent => "The payment methods disagree",
             Self::InvoiceUnparseable => "The invoice does not parse",
             Self::MalformedBody => "The body does not fit the request",
             Self::MethodNotAllowed => "Method not allowed",
@@ -81,8 +86,13 @@ impl HttpProblem {
         match self {
             Self::BodyNotJson => "Send the body as JSON, with Content-Type: application/json.",
             Self::BodyTooLarge => "Send a smaller body.",
+            Self::InstructionsInconsistent => {
+                "The payment methods in `bolt11` disagree, such as on the amount; its causes say \
+                 how. Ask the payee for a BOLT11 invoice."
+            }
             Self::InvoiceUnparseable => {
-                "Send a BOLT11 invoice in `bolt11`; its causes say what is wrong."
+                "Send a BOLT11 invoice in `bolt11`: bare, behind `lightning:`, or in a BIP 321 \
+                 `bitcoin:` URI. Its causes say what is wrong."
             }
             Self::MalformedBody => "Fix the body as its causes say; /openapi.json describes it.",
             Self::MethodNotAllowed => {
@@ -102,6 +112,7 @@ pub(super) enum WalletProblem {
     AmountOutsideSizes {
         payment_sizes: BTreeSet<PaymentSizes>,
     },
+    Bolt12Unsupported,
     ChannelUnusable,
     ClaimInProgress,
     ClockBeforeEpoch,
@@ -123,19 +134,25 @@ pub(super) enum WalletProblem {
     },
     LiquidityRequestFailed,
     LspUnavailable,
+    MethodUnsupported {
+        method: Method,
+    },
     NoChannel,
     NoQuotes,
     NoSnapshot,
+    OnchainOnly,
     OtherNetwork {
-        currency: Currency,
+        found: Found,
         network: Network,
     },
     OwnInvoice,
+    ParserContract,
     PaymentExists {
         payment_hash: PaymentHash,
     },
     PaymentsUnreadable,
     RecordFailed,
+    RequiredParameter,
     SendRefused,
     Stopping,
     ToSelfDelayTooHigh {
@@ -152,6 +169,7 @@ impl WalletProblem {
             Self::AmountGiven => "amount-given",
             Self::AmountMissing => "amount-missing",
             Self::AmountOutsideSizes { .. } => "amount-outside-sizes",
+            Self::Bolt12Unsupported => "bolt12-unsupported",
             Self::ChannelUnusable => "channel-unusable",
             Self::ClaimInProgress => "claim-in-progress",
             Self::ClockBeforeEpoch => "clock-before-epoch",
@@ -165,14 +183,18 @@ impl WalletProblem {
             Self::LiquidityFeeOverLimit { .. } => "liquidity-fee-over-limit",
             Self::LiquidityRequestFailed => "liquidity-request-failed",
             Self::LspUnavailable => "lsp-unavailable",
+            Self::MethodUnsupported { .. } => "method-unsupported",
             Self::NoChannel => "no-channel",
             Self::NoQuotes => "no-quotes",
             Self::NoSnapshot => "no-snapshot",
+            Self::OnchainOnly => "onchain-only",
             Self::OtherNetwork { .. } => "other-network",
             Self::OwnInvoice => "own-invoice",
+            Self::ParserContract => "parser-contract",
             Self::PaymentExists { .. } => "payment-exists",
             Self::PaymentsUnreadable => "payments-unreadable",
             Self::RecordFailed => "record-failed",
+            Self::RequiredParameter => "required-parameter",
             Self::SendRefused => "send-refused",
             Self::Stopping => "stopping",
             Self::ToSelfDelayTooHigh { .. } => "to-self-delay-too-high",
@@ -186,6 +208,7 @@ impl WalletProblem {
             Self::AmountGiven => "The invoice names its own amount",
             Self::AmountMissing => "The invoice names no amount",
             Self::AmountOutsideSizes { .. } => "The LSP does not serve this amount",
+            Self::Bolt12Unsupported => "The payment is a BOLT 12 offer",
             Self::ChannelUnusable => "The channel with the LSP is not usable",
             Self::ClaimInProgress => "A payment to this invoice is being claimed",
             Self::ClockBeforeEpoch => "The clock is before the Unix epoch",
@@ -199,14 +222,20 @@ impl WalletProblem {
             Self::LiquidityFeeOverLimit { .. } => "The LSP's fee is over the limit",
             Self::LiquidityRequestFailed => "Buying liquidity from the LSP failed",
             Self::LspUnavailable => "The LSP is not reachable",
+            Self::MethodUnsupported { .. } => {
+                "The payment is by a method the wallet does not support"
+            }
             Self::NoChannel => "The wallet has no channel yet",
             Self::NoQuotes => "The LSP sells no liquidity for now",
             Self::NoSnapshot => "No route without a snapshot of the network",
-            Self::OtherNetwork { .. } => "The invoice is of another network",
+            Self::OnchainOnly => "The payment is on chain only",
+            Self::OtherNetwork { .. } => "The payment is of another network",
             Self::OwnInvoice => "The invoice is the wallet's own",
+            Self::ParserContract => "The wallet's payment parser broke its contract",
             Self::PaymentExists { .. } => "A send to this invoice is pending or succeeded",
             Self::PaymentsUnreadable => "The node's payments cannot be read",
             Self::RecordFailed => "A record of the wallet's cannot be read or written",
+            Self::RequiredParameter => "The URI requires a parameter the wallet does not implement",
             Self::SendRefused => "The node refused the send",
             Self::Stopping => "The wallet is stopping",
             Self::ToSelfDelayTooHigh { .. } => "The LSP does not allow the wallet's to_self_delay",
@@ -224,6 +253,9 @@ impl WalletProblem {
             Self::AmountOutsideSizes { .. } => {
                 "The receive needs inbound liquidity, which the LSP sells for the payments in \
                  `payment_sizes`; receive an amount within them."
+            }
+            Self::Bolt12Unsupported => {
+                "`bolt11` holds a BOLT 12 offer and no BOLT11 invoice; ask the payee for one."
             }
             Self::ChannelUnusable => {
                 "The channel with the LSP did not come back in time; ask again once it has."
@@ -260,6 +292,10 @@ impl WalletProblem {
                 "The LSP did not answer, or refused the buy; ask again, or try another amount."
             }
             Self::LspUnavailable => "The wallet cannot reach the LSP; ask again once it can.",
+            Self::MethodUnsupported { .. } => {
+                "`bolt11` is paid only by `method`, which the wallet does not support; ask the \
+                 payee for a BOLT11 invoice."
+            }
             Self::NoChannel => "Receive a payment first: the first receive opens the channel.",
             Self::NoQuotes => {
                 "The LSP answered with no quote that can back an invoice; ask again later."
@@ -270,17 +306,30 @@ impl WalletProblem {
                  answers; if the hints reach the payee, the fee limit or the channel's balance may \
                  be why."
             }
+            Self::OnchainOnly => {
+                "`bolt11` holds an on-chain address and no BOLT11 invoice; send to the address at \
+                 /onchain-payments, or ask the payee for an invoice."
+            }
             Self::OtherNetwork { .. } => {
-                "The invoice's BOLT 11 currency, `invoice_currency`, is not that of \
-                 `wallet_network`, the wallet's network; pay an invoice of the wallet's network."
+                "What the payment names is not of `wallet_network`, the wallet's network: a BOLT11 \
+                 invoice of currency `invoice_currency`, an offer for `offer_chains`, the on-chain \
+                 `address`, or a Bark address of `bark_network`. Pay one of the wallet's network."
             }
             Self::OwnInvoice => "Pay an invoice another wallet made.",
+            Self::ParserContract => {
+                "The parser the wallet pins broke what the wallet relies on; its causes say what. \
+                 This is a bug in the wallet."
+            }
             Self::PaymentExists { .. } => "Read the send at the path in Location.",
             Self::PaymentsUnreadable => {
                 "The node's payment store could not be read; its causes say why."
             }
             Self::RecordFailed => {
                 "The wallet could not read or write its record of a send; its causes say which."
+            }
+            Self::RequiredParameter => {
+                "The BIP 321 URI in `bolt11` has a `req-` parameter the wallet does not implement, \
+                 which makes it one the wallet must not pay; ask the payee for a BOLT11 invoice."
             }
             Self::SendRefused => {
                 "Its causes say why; if no route was found, raising the fee limit may help."
@@ -301,6 +350,7 @@ impl WalletProblem {
             Self::AddressFailed
             | Self::AmountGiven
             | Self::AmountMissing
+            | Self::Bolt12Unsupported
             | Self::ChannelUnusable
             | Self::ClaimInProgress
             | Self::ClockBeforeEpoch
@@ -315,10 +365,13 @@ impl WalletProblem {
             | Self::NoChannel
             | Self::NoQuotes
             | Self::NoSnapshot
+            | Self::OnchainOnly
             | Self::OwnInvoice
+            | Self::ParserContract
             | Self::PaymentExists { .. }
             | Self::PaymentsUnreadable
             | Self::RecordFailed
+            | Self::RequiredParameter
             | Self::SendRefused
             | Self::Stopping
             | Self::ZeroAmount => Vec::new(),
@@ -337,8 +390,9 @@ impl WalletProblem {
                 ("limit_msat", msat(*limit)),
                 ("payment_sizes", sizes_value(payment_sizes)),
             ],
-            Self::OtherNetwork { currency, network } => vec![
-                ("invoice_currency", currency.to_string().into()),
+            Self::MethodUnsupported { method } => vec![("method", method_code(*method).into())],
+            Self::OtherNetwork { found, network } => vec![
+                found_field(found),
                 ("wallet_network", network.to_string().into()),
             ],
             Self::ToSelfDelayTooHigh { delay, max } => vec![
@@ -359,6 +413,7 @@ impl WalletProblem {
             | Self::AmountGiven
             | Self::AmountMissing
             | Self::AmountOutsideSizes { .. }
+            | Self::Bolt12Unsupported
             | Self::ChannelUnusable
             | Self::ClaimInProgress
             | Self::ClockBeforeEpoch
@@ -372,19 +427,49 @@ impl WalletProblem {
             | Self::LiquidityFeeOverLimit { .. }
             | Self::LiquidityRequestFailed
             | Self::LspUnavailable
+            | Self::MethodUnsupported { .. }
             | Self::NoChannel
             | Self::NoQuotes
             | Self::NoSnapshot
+            | Self::OnchainOnly
             | Self::OtherNetwork { .. }
             | Self::OwnInvoice
+            | Self::ParserContract
             | Self::PaymentsUnreadable
             | Self::RecordFailed
+            | Self::RequiredParameter
             | Self::SendRefused
             | Self::Stopping
             | Self::ToSelfDelayTooHigh { .. }
             | Self::ZeroAmount => None,
             Self::PaymentExists { payment_hash } => Some(super::payments::path_of(*payment_hash)),
         }
+    }
+}
+
+/// The member naming what a refused payment found of another network.
+fn found_field(found: &Found) -> (&'static str, Value) {
+    match found {
+        Found::Bark { testnet: false } => ("bark_network", "mainnet".into()),
+        Found::Bark { testnet: true } => ("bark_network", "test".into()),
+        Found::Bolt11(currency) => ("invoice_currency", currency.to_string().into()),
+        Found::Bolt12(chains) => (
+            "offer_chains",
+            chains
+                .iter()
+                .map(|chain| Value::from(chain.to_string()))
+                .collect(),
+        ),
+        Found::OnChain(address) => ("address", address.assume_checked_ref().to_string().into()),
+    }
+}
+
+fn method_code(method: Method) -> &'static str {
+    match method {
+        Method::Bark => "bark",
+        Method::Cashu => "cashu",
+        Method::HumanReadableName => "human-readable-name",
+        Method::Lnurl => "lnurl",
     }
 }
 
@@ -602,13 +687,32 @@ impl From<ReceiveError> for Problem {
 
 impl From<ParseInvoiceError> for Problem {
     fn from(error: ParseInvoiceError) -> Self {
+        let problem = |kind| Self::wallet(kind, error.kind(), &error);
         match &error {
-            ParseInvoiceError::Invalid(source) => {
-                Self::http_because(HttpProblem::InvoiceUnparseable, source)
-            }
-            ParseInvoiceError::Shutdown(_) => {
-                Self::wallet(WalletProblem::Stopping, error.kind(), &error)
-            }
+            ParseInvoiceError::Clock(_) => problem(WalletProblem::ClockBeforeEpoch),
+            ParseInvoiceError::Scan(scan) => match scan {
+                ScanError::Bolt12 { .. } => problem(WalletProblem::Bolt12Unsupported),
+                ScanError::Expired { .. } => problem(WalletProblem::InvoiceExpired),
+                ScanError::Inconsistent { .. } => {
+                    Self::http_because(HttpProblem::InstructionsInconsistent, &error)
+                }
+                ScanError::Malformed { .. } => {
+                    Self::http_because(HttpProblem::InvoiceUnparseable, &error)
+                }
+                ScanError::OnChainOnly { .. } => problem(WalletProblem::OnchainOnly),
+                ScanError::Parser { .. } => problem(WalletProblem::ParserContract),
+                ScanError::RequiredParameter { .. } => problem(WalletProblem::RequiredParameter),
+                ScanError::UnsupportedMethod { method, .. } => {
+                    problem(WalletProblem::MethodUnsupported { method: *method })
+                }
+                ScanError::WrongNetwork { found, network, .. } => {
+                    problem(WalletProblem::OtherNetwork {
+                        found: found.clone(),
+                        network: *network,
+                    })
+                }
+            },
+            ParseInvoiceError::Shutdown(_) => problem(WalletProblem::Stopping),
         }
     }
 }
@@ -636,7 +740,7 @@ impl From<PayError> for Problem {
             PayError::OtherNetwork {
                 currency, network, ..
             } => problem(WalletProblem::OtherNetwork {
-                currency: currency.clone(),
+                found: Found::Bolt11(*currency),
                 network: *network,
             }),
             PayError::OwnInvoice { .. } => problem(WalletProblem::OwnInvoice),
@@ -662,7 +766,8 @@ impl From<JsonRejection> for Problem {
 
 #[cfg(test)]
 mod tests {
-    use tender_node::NodeError;
+    use tender_node::bitcoin::constants::ChainHash;
+    use tender_node::{InvoiceCurrency, NodeError};
 
     use super::*;
 
@@ -901,11 +1006,11 @@ mod tests {
     fn a_send_to_an_invoice_of_another_network_is_refused_naming_its_currency_and_the_wallets() {
         let error = PayError::OtherNetwork {
             payment_hash: tender_node::PaymentHash([7; 32]),
-            currency: Currency::Signet,
+            currency: InvoiceCurrency::Signet,
             network: Network::Regtest,
         };
         let problem = WalletProblem::OtherNetwork {
-            currency: Currency::Signet,
+            found: Found::Bolt11(InvoiceCurrency::Signet),
             network: Network::Regtest,
         };
         assert_eq!(
@@ -925,6 +1030,27 @@ mod tests {
                     ("wallet_network".to_string(), "regtest".into()),
                 ]),
             }
+        );
+    }
+
+    #[test]
+    fn a_send_to_a_simnet_invoice_names_its_currency_as_its_prefix_does() {
+        let details = Problem::from(PayError::OtherNetwork {
+            payment_hash: tender_node::PaymentHash([7; 32]),
+            currency: InvoiceCurrency::Simnet,
+            network: Network::Regtest,
+        })
+        .details();
+        assert_eq!(
+            (details.status, details.kind, details.fields),
+            (
+                422,
+                "/problems/other-network".to_string(),
+                serde_json::Map::from_iter([
+                    ("invoice_currency".to_string(), "sb".into()),
+                    ("wallet_network".to_string(), "regtest".into()),
+                ])
+            )
         );
     }
 
@@ -972,21 +1098,184 @@ mod tests {
 
     #[test]
     fn an_unparseable_invoice_is_bad_request_and_shutdown_is_stopping() {
-        let invalid = "lnbcrt1nonsense"
-            .parse::<tender_node::Bolt11Invoice>()
-            .unwrap_err();
-        let expected_cause = invalid.to_string();
-        let bad = Problem::from(ParseInvoiceError::Invalid(invalid)).details();
+        let text = "lightning:lnbcrt1nonsense";
+        let invalid = tender_core::scan::scan(text, Network::Regtest, Duration::ZERO).unwrap_err();
+        let expected_causes = chain(&invalid);
+        assert_eq!(
+            expected_causes.get(..2),
+            Some(
+                [
+                    format!("{text:?} does not parse as payment instructions"),
+                    "not a valid BOLT 11 invoice".to_string(),
+                ]
+                .as_slice()
+            ),
+            "{expected_causes:?}"
+        );
+        let bad = Problem::from(ParseInvoiceError::Scan(invalid)).details();
         assert_eq!(bad.status, 400);
         assert_eq!(bad.kind, "/problems/invoice-unparseable");
-        assert_eq!(
-            bad.causes.first().map(String::as_str),
-            Some(expected_cause.as_str())
-        );
+        assert_eq!(bad.causes, expected_causes);
 
         let stopping = Problem::from(ParseInvoiceError::Shutdown(cancelled())).details();
         assert_eq!(stopping.status, 503);
         assert_eq!(stopping.kind, "/problems/stopping");
+    }
+
+    #[test]
+    fn a_clock_before_the_epoch_fails_a_parse_as_the_wallets_own() {
+        let before_epoch = std::time::UNIX_EPOCH
+            .duration_since(std::time::UNIX_EPOCH + Duration::from_secs(1))
+            .unwrap_err();
+        let details = Problem::from(ParseInvoiceError::Clock(before_epoch)).details();
+        assert_eq!(details.status, 500);
+        assert_eq!(details.kind, "/problems/clock-before-epoch");
+    }
+
+    const SCANNED: &str = "bitcoin:?lightning=x";
+
+    /// Pins the problem a refused scan answers: its status, type, members and every cause.
+    fn assert_scan_problem(error: ScanError, status: u16, slug: &str, fields: Vec<(&str, Value)>) {
+        let causes = chain(&error);
+        let details = Problem::from(ParseInvoiceError::Scan(error)).details();
+        assert_eq!(
+            (details.status, details.kind, details.causes, details.fields),
+            (
+                status,
+                format!("/problems/{slug}"),
+                causes,
+                fields
+                    .into_iter()
+                    .map(|(name, value)| (name.to_string(), value))
+                    .collect()
+            ),
+        );
+    }
+
+    #[test]
+    fn each_scan_refusal_without_members_has_its_status_and_type() {
+        use tender_node::{Malformed, ParserContract};
+
+        let input = || SCANNED.to_string();
+        let refusals = [
+            (
+                ScanError::Bolt12 { input: input() },
+                422,
+                "bolt12-unsupported",
+            ),
+            (
+                ScanError::Expired {
+                    input: input(),
+                    expires_at: Some(Duration::from_secs(1)),
+                    now: Duration::from_secs(2),
+                },
+                422,
+                "invoice-expired",
+            ),
+            (
+                ScanError::Inconsistent {
+                    input: input(),
+                    why: "the amounts differ",
+                },
+                400,
+                "instructions-inconsistent",
+            ),
+            (
+                ScanError::Malformed {
+                    input: input(),
+                    cause: Malformed::Unrecognized,
+                },
+                400,
+                "invoice-unparseable",
+            ),
+            (
+                ScanError::OnChainOnly { input: input() },
+                422,
+                "onchain-only",
+            ),
+            (
+                ScanError::Parser {
+                    input: input(),
+                    broke: ParserContract::Pending,
+                },
+                500,
+                "parser-contract",
+            ),
+            (
+                ScanError::RequiredParameter { input: input() },
+                422,
+                "required-parameter",
+            ),
+        ];
+        for (error, status, slug) in refusals {
+            assert_scan_problem(error, status, slug, Vec::new());
+        }
+    }
+
+    #[test]
+    fn an_unsupported_method_is_named_in_method() {
+        for (method, code) in [
+            (Method::Bark, "bark"),
+            (Method::Cashu, "cashu"),
+            (Method::HumanReadableName, "human-readable-name"),
+            (Method::Lnurl, "lnurl"),
+        ] {
+            let error = ScanError::UnsupportedMethod {
+                input: SCANNED.to_string(),
+                method,
+            };
+            assert_scan_problem(
+                error,
+                422,
+                "method-unsupported",
+                vec![("method", code.into())],
+            );
+        }
+    }
+
+    #[test]
+    fn text_of_another_network_names_what_it_found_and_the_wallets_network() {
+        use tender_node::Found;
+
+        const SIGNET_ADDRESS: &str =
+            "tb1p0vztr8q25czuka5u4ta5pqu0h8dxkf72mam89cpg4tg40fm8wgmqp3gv99";
+        /// Signet's genesis block hash, `00000008…1ef6`, in the byte order BOLT 12's `chains` has.
+        const SIGNET_CHAIN: &str =
+            "f61eee3b63a380a477a063af32b2bbc97c9ff9f01f2c4225e973988108000000";
+        for (found, member) in [
+            (
+                Found::Bark { testnet: false },
+                ("bark_network", "mainnet".into()),
+            ),
+            (
+                Found::Bark { testnet: true },
+                ("bark_network", "test".into()),
+            ),
+            (
+                Found::Bolt11(InvoiceCurrency::Signet),
+                ("invoice_currency", "tbs".into()),
+            ),
+            (
+                Found::Bolt12(vec![ChainHash::SIGNET]),
+                ("offer_chains", json!([SIGNET_CHAIN])),
+            ),
+            (
+                Found::OnChain(SIGNET_ADDRESS.parse().unwrap()),
+                ("address", SIGNET_ADDRESS.into()),
+            ),
+        ] {
+            let error = ScanError::WrongNetwork {
+                input: SCANNED.to_string(),
+                network: Network::Regtest,
+                found,
+            };
+            assert_scan_problem(
+                error,
+                422,
+                "other-network",
+                vec![member, ("wallet_network", "regtest".into())],
+            );
+        }
     }
 
     #[test]

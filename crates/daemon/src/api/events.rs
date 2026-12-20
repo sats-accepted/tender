@@ -12,10 +12,10 @@ use serde::Serialize;
 use tender_api::{
     Changed, EVENT_INVOICE_EXPIRED, EVENT_INVOICE_PAID, EVENT_INVOICE_PAYMENT_FAILED, EVENT_LAGGED,
     EVENT_ONCHAIN_RECEIVED, EVENT_PAYMENT_FAILED, EVENT_PAYMENT_SUCCEEDED,
-    EVENT_SPLICE_IN_CONFIRMED, EVENT_SPLICE_IN_FAILED, EVENT_SPLICE_IN_STARTED, Failure, Lagged,
-    MsatString, ProblemDetails,
+    EVENT_SPLICE_IN_CONFIRMED, EVENT_SPLICE_IN_FAILED, EVENT_SPLICE_IN_HELD,
+    EVENT_SPLICE_IN_STARTED, Failure, HeldPart as WireHeldPart, Lagged, MsatString, ProblemDetails,
 };
-use tender_node::{FailedBack, Next, Reason, SpliceInFailure, Subscription, WalletEvent};
+use tender_node::{FailedBack, HeldPart, Next, Reason, SpliceInFailure, Subscription, WalletEvent};
 use tokio::sync::watch;
 
 use super::Served;
@@ -47,9 +47,36 @@ fn splice_in_failure_wire(reason: SpliceInFailure) -> Failure {
     }
 }
 
+fn held_part_wire(held: HeldPart) -> WireHeldPart {
+    match held {
+        HeldPart::FeeOverLimit {
+            amount,
+            estimate,
+            limit,
+        } => WireHeldPart::FeeOverLimit {
+            amount_msat: MsatString(amount),
+            estimate_sat_per_vb: estimate.get(),
+            limit_sat_per_vb: limit.0.get(),
+        },
+        HeldPart::FeeOverShare {
+            amount,
+            fee,
+            max_share,
+        } => WireHeldPart::FeeOverShare {
+            amount_msat: MsatString(amount),
+            fee_msat: MsatString(fee),
+            max_share_percent: max_share.percent(),
+        },
+    }
+}
+
 /// An event's type and data.
 fn named(event: WalletEvent) -> (&'static str, Changed) {
-    let changed = |path, failure| Changed { path, failure };
+    let changed = |path, failure| Changed {
+        path,
+        failure,
+        held: None,
+    };
     match event {
         WalletEvent::FailedBack {
             payment_hash,
@@ -91,6 +118,14 @@ fn named(event: WalletEvent) -> (&'static str, Changed) {
         WalletEvent::SpliceInFailed { reason } => (
             EVENT_SPLICE_IN_FAILED,
             changed("/balance".to_string(), Some(splice_in_failure_wire(reason))),
+        ),
+        WalletEvent::SpliceInHeld { held } => (
+            EVENT_SPLICE_IN_HELD,
+            Changed {
+                path: "/balance".to_string(),
+                failure: None,
+                held: Some(held_part_wire(held)),
+            },
         ),
         WalletEvent::SpliceInStarted { .. } => (
             EVENT_SPLICE_IN_STARTED,
@@ -157,8 +192,8 @@ fn streamed<S: Source + Send + 'static>(
             status = OK,
             description = "Server-Sent Events: invoice_paid, invoice_expired, invoice_payment_failed, \
                            payment_succeeded, payment_failed, onchain_received, splice_in_started, \
-                           splice_in_confirmed and splice_in_failed, each with a Changed as its \
-                           data, and lagged, with a Lagged, before the stream ends",
+                           splice_in_held, splice_in_confirmed and splice_in_failed, each with a \
+                           Changed as its data, and lagged, with a Lagged, before the stream ends",
             content_type = "text/event-stream",
             body = String,
         ),
@@ -295,6 +330,35 @@ mod tests {
         assert_eq!(
             data,
             serde_json::json!({"path": "/balance", "failure": {"reason": "conflicted"}})
+        );
+    }
+
+    #[test]
+    fn splice_in_held_names_the_balance_and_carries_the_held_part() {
+        let (name, data) = json(WalletEvent::SpliceInHeld {
+            held: HeldPart::FeeOverShare {
+                amount: tender_node::Msat(600_000),
+                fee: tender_node::Msat(221_000),
+                max_share: tender_node::MaxSpliceInFeeShare::default(),
+            },
+        });
+        assert_eq!(name, "splice_in_held");
+        assert_eq!(
+            data,
+            serde_json::json!({"path": "/balance", "held": {"reason": "fee_over_share", "amount_msat": "600000", "fee_msat": "221000", "max_share_percent": 30}})
+        );
+
+        let (name, data) = json(WalletEvent::SpliceInHeld {
+            held: HeldPart::FeeOverLimit {
+                amount: tender_node::Msat(50_000_000),
+                estimate: "5".parse().unwrap(),
+                limit: "4".parse().unwrap(),
+            },
+        });
+        assert_eq!(name, "splice_in_held");
+        assert_eq!(
+            data,
+            serde_json::json!({"path": "/balance", "held": {"reason": "fee_over_limit", "amount_msat": "50000000", "estimate_sat_per_vb": 5, "limit_sat_per_vb": 4}})
         );
     }
 

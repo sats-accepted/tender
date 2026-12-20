@@ -55,10 +55,13 @@ impl Served {
 }
 
 #[derive(OpenApi)]
-#[openapi(info(
-    title = "tenderd",
-    description = "The wallet daemon's API, on its Unix socket"
-))]
+#[openapi(
+    info(
+        title = "tenderd",
+        description = "The wallet daemon's API, on its Unix socket"
+    ),
+    components(schemas(tender_api::Changed, tender_api::Lagged))
+)]
 struct Api;
 
 #[utoipa::path(get, path = "/node", responses((status = OK, body = Node)))]
@@ -238,6 +241,32 @@ mod tests {
                 "/payments/{payment_hash}"
             ]
         );
+    }
+
+    #[test]
+    fn the_openapi_document_describes_the_event_data() {
+        let (_, document) = routes().split_for_parts();
+        let document: serde_json::Value =
+            serde_json::from_str(&document.to_json().unwrap()).unwrap();
+        let schemas = &document["components"]["schemas"];
+        assert_eq!(
+            schemas["Changed"]["properties"]["held"]["oneOf"][0]["$ref"],
+            "#/components/schemas/HeldPart"
+        );
+        let reasons: Vec<_> = schemas["HeldPart"]["oneOf"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|part| &part["properties"]["reason"]["enum"])
+            .collect();
+        assert_eq!(
+            reasons,
+            [
+                &serde_json::json!(["fee_over_limit"]),
+                &serde_json::json!(["fee_over_share"])
+            ]
+        );
+        assert_eq!(schemas["Lagged"]["required"], serde_json::json!(["missed"]));
     }
 
     fn check_pending_part_wire(part: PendingPart<Txid>, expected: WirePendingPart) {

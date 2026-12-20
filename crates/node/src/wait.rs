@@ -19,6 +19,7 @@ use ldk_node::{
 use tender_core::amount::{Msat, NotMsat};
 use tender_core::error::ErrorKind;
 use tender_core::invoice::Deadlines;
+use tender_core::splice_in::{HeldPart, LastHold};
 use tokio::runtime::Handle;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, mpsc, watch};
@@ -302,6 +303,9 @@ pub enum WalletEvent {
     SpliceInConfirmed { txid: Txid },
     /// A splice-in failed and its coins are free for a later trigger.
     SpliceInFailed { reason: SpliceInFailure },
+    /// Coins began a hold over the fee-rate limit or the splice-in fee share. `held` is their
+    /// pending part when the hold began, not a live value: `/balance` holds the current one.
+    SpliceInHeld { held: HeldPart },
     /// A splice-in was negotiated and signed.
     SpliceInStarted { txid: Txid },
 }
@@ -311,6 +315,7 @@ impl From<SpliceInEvent> for WalletEvent {
         match event {
             SpliceInEvent::Confirmed { txid } => Self::SpliceInConfirmed { txid },
             SpliceInEvent::Failed { reason } => Self::SpliceInFailed { reason },
+            SpliceInEvent::Held { part } => Self::SpliceInHeld { held: part },
             SpliceInEvent::Started { txid } => Self::SpliceInStarted { txid },
         }
     }
@@ -505,6 +510,7 @@ async fn apply_record(kv: &KvStore, event: WalletEvent) -> Result<(), KvError> {
         | WalletEvent::PaymentSucceeded { .. }
         | WalletEvent::SpliceInConfirmed { .. }
         | WalletEvent::SpliceInFailed { .. }
+        | WalletEvent::SpliceInHeld { .. }
         | WalletEvent::SpliceInStarted { .. } => return Ok(()),
         WalletEvent::PaymentFailed {
             payment_hash,
@@ -542,6 +548,7 @@ async fn record(kv: &KvStore, event: WalletEvent) -> Result<(), Unhandled> {
         | WalletEvent::PaymentSucceeded { .. }
         | WalletEvent::SpliceInConfirmed { .. }
         | WalletEvent::SpliceInFailed { .. }
+        | WalletEvent::SpliceInHeld { .. }
         | WalletEvent::SpliceInStarted { .. } => {
             return Ok(());
         }
@@ -698,7 +705,7 @@ fn is_external_deposit(synced: &OnchainSyncedTx) -> bool {
 }
 
 /// Spec 03, Events (`onchain_received`): emits newly seen or confirmed external deposits.
-fn detect_onchain_received(
+pub(crate) fn detect_onchain_received(
     seen: &mut HashMap<Txid, DepositConfirmation>,
     synced_txs: &[OnchainSyncedTx],
     unspent: &[UnspentOutput],
@@ -740,10 +747,11 @@ async fn handle(
         deadlines.add(payment_hash, deadline);
     }
     let mut seen_deposits = startup.seen_deposits;
+    let mut last_hold = LastHold::default();
     for splice_event in startup.splice_events {
         let _ = sender.send(WalletEvent::from(splice_event));
     }
-    if let Some(splice_event) = splice_in::drive(node, kv, splice_in_config)
+    if let Some(splice_event) = splice_in::drive(node, kv, splice_in_config, &mut last_hold)
         .await
         .map_err(Unhandled::SpliceIn)?
     {
@@ -781,14 +789,15 @@ async fn handle(
                 .spawn_blocking(move || node_for_unspent.onchain_payment().list_unspent())
                 .await
                 .map_err(Unhandled::ListUnspent)?;
-            // Emitted before `splice_in::handle_event` so `onchain_received` precedes `splice_in_started`.
+            // Before `splice_in::handle_event`: spec 03 orders this sync's `onchain_received` first.
             for (txid, status) in detect_onchain_received(&mut seen_deposits, txs, &unspent) {
                 let _ = sender.send(WalletEvent::OnchainReceived { txid, status });
             }
         }
-        for splice_event in splice_in::handle_event(node, kv, splice_in_config, &event)
-            .await
-            .map_err(Unhandled::SpliceIn)?
+        for splice_event in
+            splice_in::handle_event(node, kv, splice_in_config, &mut last_hold, &event)
+                .await
+                .map_err(Unhandled::SpliceIn)?
         {
             let _ = sender.send(WalletEvent::from(splice_event));
         }

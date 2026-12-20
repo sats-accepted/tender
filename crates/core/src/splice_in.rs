@@ -1096,21 +1096,51 @@ mod tests {
     }
 
     #[test]
-    fn a_hold_still_in_place_at_a_restart_is_raised_again() {
-        let coins = [coin(1, 600)];
+    fn a_hold_still_in_place_at_a_restart_is_raised_again_with_a_fresh_snapshot() {
+        let coins = [coin(1, 50_000)];
+        let limit = MaxOnchainFeeRate(SatPerVb::new(4).unwrap());
+        let at = |kwu| {
+            held(
+                Channel::Ready,
+                &coins,
+                Bid::resolve(None, FeeRate::from_sat_per_kwu(kwu), limit),
+            )
+        };
+        let over_limit = |estimate| {
+            Some(HeldPart::FeeOverLimit {
+                amount: Msat(50_000_000),
+                estimate: SatPerVb::new(estimate).unwrap(),
+                limit,
+            })
+        };
         let mut before = LastHold::default();
+        assert_eq!(before.observe(at(1_250)), over_limit(5));
+        assert_eq!(before.observe(at(1_500)), None);
+        let mut after = LastHold::default();
+        assert_eq!(after.observe(at(1_500)), over_limit(6));
+        assert_eq!(after.observe(at(1_500)), None);
+    }
+
+    #[test]
+    fn a_fee_change_that_moves_a_coin_across_its_input_fee_begins_a_new_hold() {
+        let coins = [coin(1, 600), coin(2, 100)];
+        let mut last = LastHold::default();
         assert_eq!(
-            before.observe(held(Channel::Ready, &coins, estimate_bid(253))),
-            Some(over_share(600, 221))
+            last.observe(held(Channel::Ready, &coins, estimate_bid(253))),
+            Some(over_share(700, 289))
+        );
+        assert_eq!(input_fee(FeeRate::from_sat_per_kwu(400)), Sat(109));
+        assert_eq!(
+            last.observe(held(Channel::Ready, &coins, estimate_bid(400))),
+            Some(over_share(600, 348))
         );
         assert_eq!(
-            before.observe(held(Channel::Ready, &coins, estimate_bid(253))),
+            last.observe(held(Channel::Ready, &coins, estimate_bid(400))),
             None
         );
-        let mut after = LastHold::default();
         assert_eq!(
-            after.observe(held(Channel::Ready, &coins, estimate_bid(253))),
-            Some(over_share(600, 221))
+            last.observe(held(Channel::Ready, &coins, estimate_bid(253))),
+            Some(over_share(700, 289))
         );
     }
 

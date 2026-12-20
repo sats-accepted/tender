@@ -15,7 +15,10 @@ use ldk_node::{
 };
 use tender_core::amount::Sat;
 use tender_core::fee_rate::{Bid, FeeRate, MaxOnchainFeeRate};
-use tender_core::splice_in::{Channel as CoreChannel, Coin, Decision, MaxSpliceInFeeShare, decide};
+use tender_core::splice_in::{
+    Channel as CoreChannel, Coin, Decision, HeldPart, LastHold, MaxSpliceInFeeShare, decide,
+    fee_hold,
+};
 use tokio::runtime::Handle;
 use tokio::task::JoinError;
 
@@ -102,6 +105,7 @@ impl From<SpliceDiscardReason> for SpliceInFailure {
 pub(crate) enum SpliceInEvent {
     Confirmed { txid: Txid },
     Failed { reason: SpliceInFailure },
+    Held { part: HeldPart },
     Started { txid: Txid },
 }
 
@@ -325,6 +329,7 @@ async fn drive_with<F, Fut>(
     kv: &KvStore,
     config: SpliceInConfig,
     snapshot: NodeSnapshot,
+    last_hold: &mut LastHold<OutPoint>,
     next_id: impl FnOnce() -> Result<UserSpliceId, SpliceInError>,
     start_splice: F,
 ) -> Result<Option<SpliceInEvent>, SpliceInError>
@@ -342,11 +347,20 @@ where
     let (channel, target) = channel_state(config.lsp, &snapshot.channels, &records);
     let coins = confirmed_unreserved_coins(&snapshot.unspent);
     let bid = Bid::resolve(None, snapshot.funding_fee_rate, config.max_onchain_fee_rate);
+    let decision = decide(
+        channel,
+        coins.iter().copied(),
+        bid,
+        config.max_splice_in_fee_share,
+    );
+    if let Some(part) = last_hold.observe(fee_hold(&decision, &coins, bid)) {
+        return Ok(Some(SpliceInEvent::Held { part }));
+    }
     let Decision::Start {
         included,
         max_fee,
         rate,
-    } = decide(channel, coins, bid, config.max_splice_in_fee_share)
+    } = decision
     else {
         return Ok(None);
     };
@@ -410,11 +424,13 @@ where
     }
 }
 
-/// Spec 03, Addresses and deposits: decides and starts a splice-in if ready.
+/// Spec 03, Addresses and deposits: decides and starts a splice-in if ready. Spec 03, Events:
+/// raises a fee hold only when it differs from `last_hold`.
 pub(crate) async fn drive(
     node: &Arc<Node>,
     kv: &KvStore,
     config: SpliceInConfig,
+    last_hold: &mut LastHold<OutPoint>,
 ) -> Result<Option<SpliceInEvent>, SpliceInError> {
     let snapshot_node_ref = Arc::clone(node);
     let snapshot = Handle::current()
@@ -429,6 +445,7 @@ pub(crate) async fn drive(
         kv,
         config,
         snapshot,
+        last_hold,
         next_user_splice_id,
         move |target, rate, outpoints, expected, user_splice_id| {
             let ldk_rate = bitcoin::FeeRate::from_sat_per_kwu(rate.sat_per_kwu());
@@ -712,18 +729,19 @@ pub(crate) async fn handle_event(
     node: &Arc<Node>,
     kv: &KvStore,
     config: SpliceInConfig,
+    last_hold: &mut LastHold<OutPoint>,
     event: &Event,
 ) -> Result<Vec<SpliceInEvent>, SpliceInError> {
     match event {
         Event::ChannelClosed { .. } => reconcile_signed(node, kv, config.lsp).await,
         Event::ChannelReady { funding_txo, .. } => {
             let mut events = on_channel_ready_with(kv, funding_txo.map(|txo| txo.txid)).await?;
-            events.extend(drive(node, kv, config).await?);
+            events.extend(drive(node, kv, config, last_hold).await?);
             Ok(events)
         }
         Event::OnchainWalletSynced { .. } => {
             let mut events = reconcile_signed(node, kv, config.lsp).await?;
-            events.extend(drive(node, kv, config).await?);
+            events.extend(drive(node, kv, config, last_hold).await?);
             Ok(events)
         }
         Event::SpliceDiscarded {
@@ -733,7 +751,7 @@ pub(crate) async fn handle_event(
             ..
         } => {
             let mut events = on_splice_discarded_with(kv, *user_splice_id, *txid, *reason).await?;
-            events.extend(drive(node, kv, config).await?);
+            events.extend(drive(node, kv, config, last_hold).await?);
             Ok(events)
         }
         Event::SpliceNegotiated {
@@ -763,7 +781,7 @@ pub(crate) async fn handle_event(
             ..
         } => {
             handle_splice_negotiation_failed_with(kv, *user_splice_id, reason.as_ref(), || {
-                drive(node, kv, config)
+                drive(node, kv, config, last_hold)
             })
             .await
         }
@@ -822,6 +840,7 @@ mod tests {
     use ldk_node::lightning_types::features::{ChannelTypeFeatures, InitFeatures};
     use ldk_node::lightning_types::string::UntrustedString;
     use ldk_node::{ChannelCounterparty, SpliceCandidate, SpliceDetails};
+    use tender_core::amount::Msat;
     use tender_core::fee_rate::SatPerVb;
 
     use super::*;
@@ -1025,6 +1044,7 @@ mod tests {
                 &kv,
                 config(),
                 snapshot,
+                &mut LastHold::default(),
                 || Ok(id),
                 |target, call_rate, outpoints, expected, call_id| {
                     let kv = kv.clone();
@@ -1089,6 +1109,244 @@ mod tests {
         });
     }
 
+    fn held_snapshot(
+        channels: Vec<ChannelDetails>,
+        unspent: Vec<UnspentOutput>,
+        kwu: u64,
+    ) -> NodeSnapshot {
+        NodeSnapshot {
+            channels,
+            unspent,
+            funding_fee_rate: FeeRate::from_sat_per_kwu(kwu),
+        }
+    }
+
+    async fn drive_held(
+        kv: &KvStore,
+        config: SpliceInConfig,
+        snapshot: NodeSnapshot,
+        last_hold: &mut LastHold<OutPoint>,
+    ) -> Option<SpliceInEvent> {
+        drive_with(
+            kv,
+            config,
+            snapshot,
+            last_hold,
+            || Ok(UserSpliceId(300)),
+            |_, _, _, _, _| async { panic!("held coins must not call splice_in_with_inputs") },
+        )
+        .await
+        .unwrap()
+    }
+
+    fn over_share(amount: u64, fee: u64) -> SpliceInEvent {
+        SpliceInEvent::Held {
+            part: HeldPart::FeeOverShare {
+                amount: Msat(amount),
+                fee: Msat(fee),
+                max_share: MaxSpliceInFeeShare::default(),
+            },
+        }
+    }
+
+    #[test]
+    fn driver_raises_splice_in_held_once_while_the_same_coins_stay_over_the_fee_share() {
+        let kv = KvStore::in_memory();
+        let mut last_hold = LastHold::default();
+        let one = || vec![confirmed_utxo(0, 600, false)];
+
+        block_on(async {
+            let snapshot = held_snapshot(vec![usable_channel()], one(), 253);
+            assert_eq!(
+                drive_held(&kv, config(), snapshot, &mut last_hold).await,
+                Some(over_share(600_000, 221_000))
+            );
+            let snapshot = held_snapshot(vec![usable_channel()], one(), 253);
+            assert_eq!(
+                drive_held(&kv, config(), snapshot, &mut last_hold).await,
+                None
+            );
+            let two = vec![confirmed_utxo(0, 600, false), confirmed_utxo(1, 100, false)];
+            let snapshot = held_snapshot(vec![usable_channel()], two, 253);
+            assert_eq!(
+                drive_held(&kv, config(), snapshot, &mut last_hold).await,
+                Some(over_share(700_000, 289_000))
+            );
+            assert_eq!(kv.list_splice_ins().await.unwrap().records, Vec::new());
+        });
+    }
+
+    /// Spec 03, Events: LDK Node applies a sync to the wallet before it queues the sync's event,
+    /// so a decision on an event queued earlier reads the outputs that sync reports.
+    #[test]
+    fn a_hold_an_earlier_event_raises_comes_before_its_deposits_onchain_received() {
+        use std::collections::HashMap;
+
+        use ldk_node::OnchainSyncedTx;
+        use ldk_node::payment::PaymentDirection;
+
+        use crate::wait::{DepositConfirmation, detect_onchain_received};
+
+        let kv = KvStore::in_memory();
+        let mut last_hold = LastHold::default();
+        let deposit = || vec![confirmed_utxo(0, 600, false)];
+        let txid = Txid::from_byte_array([9; 32]);
+        let mut seen = HashMap::from([(txid, DepositConfirmation::Unconfirmed)]);
+
+        block_on(async {
+            let snapshot = held_snapshot(vec![usable_channel()], deposit(), 253);
+            assert_eq!(
+                drive_held(&kv, config(), snapshot, &mut last_hold).await,
+                Some(over_share(600_000, 221_000))
+            );
+            assert_eq!(detect_onchain_received(&mut seen, &[], &deposit()), vec![]);
+
+            let synced = OnchainSyncedTx {
+                txid,
+                direction: PaymentDirection::Inbound,
+                tx_type: None,
+            };
+            assert_eq!(
+                detect_onchain_received(&mut seen, &[synced], &deposit()),
+                vec![(txid, DepositConfirmation::Confirmed)]
+            );
+            let snapshot = held_snapshot(vec![usable_channel()], deposit(), 253);
+            assert_eq!(
+                drive_held(&kv, config(), snapshot, &mut last_hold).await,
+                None
+            );
+        });
+    }
+
+    #[test]
+    fn driver_raises_splice_in_held_over_the_limit_with_the_estimate_and_the_limit() {
+        let kv = KvStore::in_memory();
+        let mut last_hold = LastHold::default();
+        let limit = MaxOnchainFeeRate(SatPerVb::new(4).unwrap());
+        let config = SpliceInConfig {
+            max_onchain_fee_rate: limit,
+            ..config()
+        };
+        let unspent = || vec![confirmed_utxo(0, 50_000, false)];
+
+        block_on(async {
+            let snapshot = held_snapshot(vec![usable_channel()], unspent(), 1_250);
+            assert_eq!(
+                drive_held(&kv, config, snapshot, &mut last_hold).await,
+                Some(SpliceInEvent::Held {
+                    part: HeldPart::FeeOverLimit {
+                        amount: Msat(50_000_000),
+                        estimate: SatPerVb::new(5).unwrap(),
+                        limit,
+                    },
+                })
+            );
+            let snapshot = held_snapshot(vec![usable_channel()], unspent(), 1_500);
+            assert_eq!(
+                drive_held(&kv, config, snapshot, &mut last_hold).await,
+                None
+            );
+            assert_eq!(kv.list_splice_ins().await.unwrap().records, Vec::new());
+        });
+    }
+
+    #[test]
+    fn driver_raises_splice_in_held_again_when_the_same_coins_are_held_after_no_channel() {
+        let kv = KvStore::in_memory();
+        let mut last_hold = LastHold::default();
+        let one = || vec![confirmed_utxo(0, 600, false)];
+
+        block_on(async {
+            let snapshot = held_snapshot(vec![usable_channel()], one(), 253);
+            assert_eq!(
+                drive_held(&kv, config(), snapshot, &mut last_hold).await,
+                Some(over_share(600_000, 221_000))
+            );
+            let snapshot = held_snapshot(Vec::new(), one(), 253);
+            assert_eq!(
+                drive_held(&kv, config(), snapshot, &mut last_hold).await,
+                None
+            );
+            let snapshot = held_snapshot(vec![usable_channel()], one(), 253);
+            assert_eq!(
+                drive_held(&kv, config(), snapshot, &mut last_hold).await,
+                Some(over_share(600_000, 221_000))
+            );
+        });
+    }
+
+    #[test]
+    fn driver_raises_splice_in_held_again_once_a_failed_splice_frees_the_same_coins() {
+        let kv = KvStore::in_memory();
+        let mut last_hold = LastHold::default();
+        let limit = MaxOnchainFeeRate(SatPerVb::new(4).unwrap());
+        let config = SpliceInConfig {
+            max_onchain_fee_rate: limit,
+            ..config()
+        };
+        let id = UserSpliceId(400);
+        let unspent = || vec![confirmed_utxo(0, 50_000, false)];
+        let over_limit = SpliceInEvent::Held {
+            part: HeldPart::FeeOverLimit {
+                amount: Msat(50_000_000),
+                estimate: SatPerVb::new(5).unwrap(),
+                limit,
+            },
+        };
+
+        block_on(async {
+            let snapshot = held_snapshot(vec![usable_channel()], unspent(), 1_250);
+            assert_eq!(
+                drive_held(&kv, config, snapshot, &mut last_hold).await,
+                Some(over_limit)
+            );
+
+            let snapshot = held_snapshot(vec![usable_channel()], unspent(), 1_000);
+            let started = drive_with(
+                &kv,
+                config,
+                snapshot,
+                &mut last_hold,
+                || Ok(id),
+                |_, _, _, _, call_id| async move {
+                    Ok(Ok(SpliceContribution {
+                        parameters: SpliceParameters::In {
+                            amount_sats: 49_130,
+                        },
+                        estimated_fee_sats: 870,
+                        feerate_sat_per_kwu: 1_000,
+                        user_splice_id: Some(call_id),
+                    }))
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(started, None);
+            assert!(kv.read_splice_in(id).await.unwrap().is_some());
+
+            let snapshot = held_snapshot(vec![usable_channel()], unspent(), 1_250);
+            let (store, hold) = (&kv, &mut last_hold);
+            let events = handle_splice_negotiation_failed_with(
+                &kv,
+                Some(id),
+                Some(&SpliceFailureReason::PeerDisconnected),
+                move || async move { Ok(drive_held(store, config, snapshot, hold).await) },
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                events,
+                [
+                    SpliceInEvent::Failed {
+                        reason: SpliceInFailure::PeerDisconnected,
+                    },
+                    over_limit,
+                ]
+            );
+            assert_eq!(kv.read_splice_in(id).await.unwrap(), None);
+        });
+    }
+
     #[test]
     fn driver_refuses_contribution_mismatch_removes_record_and_emits_failed_without_stopping_loop()
     {
@@ -1108,6 +1366,7 @@ mod tests {
                 &kv,
                 config(),
                 snapshot,
+                &mut LastHold::default(),
                 || Ok(id),
                 |_, _, _, expected, _| {
                     *calls.borrow_mut() += 1;
@@ -1163,6 +1422,7 @@ mod tests {
                 &kv,
                 config(),
                 snapshot,
+                &mut LastHold::default(),
                 || Ok(existing_id),
                 |_, _, _, _, _| async { panic!("duplicate id must not call LDK") },
             )
@@ -1194,6 +1454,7 @@ mod tests {
                 &kv,
                 config(),
                 snapshot,
+                &mut LastHold::default(),
                 || Ok(id),
                 |_, _, _, _, _| async { Ok(Err(NodeError::ChannelSplicingFailed)) },
             )
@@ -1654,6 +1915,7 @@ mod tests {
                 &kv,
                 config(),
                 snapshot,
+                &mut LastHold::default(),
                 || Ok(UserSpliceId(100)),
                 |_, _, _, _, _| async { panic!("empty coins must not call splice_in_with_inputs") },
             )

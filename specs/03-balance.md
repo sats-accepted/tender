@@ -339,7 +339,23 @@ The stream gains these events:
   activity.
 - `splice_in_started`: a splice-in is negotiated and signed.
 - `splice_in_held`: coins are held over the fee-rate limit or the splice-in
-  fee share, with the reason. Raised once per hold, not once per block.
+  fee share, with the reason and the fields its `pending` part carries.
+  Raised once per hold, not once per block. A hold is its reason and the
+  coins it holds (for `fee_over_share`, those worth more than their input
+  fee). A new hold begins when either changes, or when the same coins are
+  held again after any other decision on them, such as a moment with no
+  usable channel or a splice-in that failed. A fee change that moves a coin
+  across its input fee changes the held set, so it begins a new hold. The
+  wallet's estimate changes only when LDK Node refreshes it, every 600 s
+  (Evidence), so a refresh adds at most one event. The event's fields are a
+  snapshot of the part when the hold began. They are not a live value: a
+  later estimate or fee shows in `/balance`, the one live number, which a
+  client re-reads (spec 01, Events). The wallet keeps the last hold in
+  memory only, so a hold still in place across a restart is raised again at
+  the first decision after the start that holds them, a repeat spec 01's
+  at-least-once delivery allows. That event carries a fresh snapshot of the
+  part at that decision, which may differ from the one raised before the
+  restart.
 - `splice_in_confirmed`: a splice-in has locked, and its coins are
   spendable.
 - `splice_in_failed`: a splice-in failed, with why. Its coins are free again
@@ -369,6 +385,13 @@ The stream gains these events:
   replay until handled.
 
 Each names the resource it changed by path: `/balance`, or the send.
+
+A deposit's `onchain_received` comes before the `splice_in_started` or
+`splice_in_held` that the decision on the same sync raises. The order holds
+within that one sync only. LDK Node applies a sync to the wallet before it
+queues the sync's event (Evidence), so a decision on an event queued earlier
+can already read the deposit and raise its `splice_in_held` or
+`splice_in_started` before the deposit's `onchain_received`.
 
 ### Records and restarts
 
@@ -539,10 +562,10 @@ Each names the resource it changed by path: `/balance`, or the send.
 | The daemon restarts while a splice-in or send is negotiated | Once LDK reports nothing pending for the `id` across its listed channels and queued events, a send is `failed` with `interrupted` and a splice-in removes its record and raises `splice_in_failed` with `interrupted`, deciding on its coins again at start | The wallet's; nothing was signed |
 | The daemon restarts after a splice is signed, before it locks | Reconciled: the splice-in or send resumes in `confirming` | The wallet's, in the channel once it locks |
 | The daemon crashes during a direct send or direct bump after LDK Node signs and persists it, before Tender records `txid` | Reconciled at start via the durable operation ID: `txid` is appended, broadcast is ensured, and the send resumes in `confirming`; never marked `interrupted` or retried as a duplicate | The amount is the recipient's once the transaction confirms; the rest stays the wallet's |
-| Coins held over the fee limit | `fee_over_limit` in `pending` with the estimate and the limit, `splice_in_held` once | The wallet's, on chain |
+| Coins held over the fee limit | `fee_over_limit` in `pending` with the estimate and the limit, `splice_in_held` once per hold, and again after a restart | The wallet's, on chain |
 | A send's resolved fee rate is over the limit, or its amount over the maximum | `422`, naming the estimate and limit, or the maximum; nothing is recorded | Nothing moved |
 | A Lightning send over the limit LDK reports for the next HTLC | Its amount alone over the limit: `422` before it is tried, naming that limit. Its amount within it but the node refusing the send as it begins: `422` naming that limit and the routing-fee limit | Nothing moved |
-| A third party pays small coins to the wallet's addresses | They wait as `fee_over_share`, or `below_fee`, until they make a splice worth its fee; each splice they start costs the payer more than three times its fee, about 1,500 sat at 2 sat/vB | The wallet's, on chain |
+| A third party pays small coins to the wallet's addresses | They wait as `fee_over_share`, or `below_fee`, until they make a splice worth its fee; each change in the held set that the driver observes raises one `splice_in_held`, so coins that arrive in the same sync raise one together, and a fee change that moves a coin across its input fee raises one, at most once per 600 s estimate refresh; each splice they start costs the payer more than three times its fee, about 1,500 sat at 2 sat/vB | The wallet's, on chain |
 | A send or a receive needing inbound while the wallet's splice is unlocked | `409` with the splice's `txid` once signed and confirmations | Nothing moved |
 | A send's negotiation fails | `failed` with why; a `POST` with the same `id` tries again | Nothing moved |
 | A send bid low sits unconfirmed | `confirming`. Further splices and receives needing inbound are refused until it confirms and locks; `bump` replaces it. The wallet cannot CPFP it: it owns no output of a splice-out, and the new funding is spent only by a TRUC commitment, which BIP 431 forbids an unconfirmed v2 parent (Evidence) | The amount is the recipient's once a version confirms; the rest stays in the channel, the wallet's |
@@ -734,6 +757,18 @@ whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
   LDK Node tracks the splice-out across later splices and channel closes.
 - LDK floors every fee estimate at `FEERATE_FLOOR_SATS_PER_KW`, 253
   (`lightning/src/chain/chaininterface.rs:373-389`).
+- LDK Node reads its fee estimates once as it starts (`initialize_wallets`,
+  `src/chain/mod.rs:355-362`), then again on each tick of its background
+  sync loop's fee interval (463-470, 493-495), every
+  `fee_rate_cache_update_interval_secs`: 600 by default
+  (`DEFAULT_FEE_RATE_CACHE_UPDATE_INTERVAL_SECS`, `src/config.rs:32`, 701,
+  718-726), which Tender leaves unset (`esplora_sync_config`,
+  `crates/node/src/lib.rs`). Read on 2026-12-21 at LDK Node `1567da0`.
+- LDK Node applies a sync's update to the wallet (`Wallet::apply_update`,
+  `src/wallet/mod.rs:589-599`) before it queues the sync's
+  `OnchainWalletSynced` event (`report_sync`, 613, 274-282), so the wallet's
+  unspent outputs show the sync before its event is handled. Read on
+  2026-12-21 at LDK Node `1567da0`.
 - A channel the client opens is accepted by the LSP's LDK Node
   (`src/event.rs:2180-2319`), at zero confirmations only through its
   `ZeroConf` trusted path (2280-2286). The LSPS2 splice depths apply only to

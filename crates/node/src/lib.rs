@@ -79,7 +79,7 @@ pub use tender_core::scan::{
     BarkAddress, CashuRequest, Found, InvoiceCurrency, Malformed, Method, ParserContract, Payable,
     RetrySet, ScanError,
 };
-pub use tender_core::splice_in::{FeeShareOutOfRange, MaxSpliceInFeeShare, NotFeeShare};
+pub use tender_core::splice_in::{FeeShareOutOfRange, HeldPart, MaxSpliceInFeeShare, NotFeeShare};
 pub use tender_core::to_self_delay::{ToSelfDelay, ToSelfDelayTooLow};
 use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::task::{JoinError, JoinHandle};

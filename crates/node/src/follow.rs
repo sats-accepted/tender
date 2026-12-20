@@ -42,6 +42,7 @@ fn seen_invoice(event: WalletEvent, payment_hash: PaymentHash) -> Seen<FailedBac
         | WalletEvent::PaymentSucceeded { .. }
         | WalletEvent::SpliceInConfirmed { .. }
         | WalletEvent::SpliceInFailed { .. }
+        | WalletEvent::SpliceInHeld { .. }
         | WalletEvent::SpliceInStarted { .. } => Seen::Other,
     }
 }
@@ -64,6 +65,7 @@ fn seen_send(event: WalletEvent, payment_hash: PaymentHash) -> Seen<Infallible> 
         | WalletEvent::PaymentSucceeded { .. }
         | WalletEvent::SpliceInConfirmed { .. }
         | WalletEvent::SpliceInFailed { .. }
+        | WalletEvent::SpliceInHeld { .. }
         | WalletEvent::SpliceInStarted { .. } => Seen::Other,
     }
 }
@@ -249,7 +251,7 @@ mod tests {
     const HASH: PaymentHash = PaymentHash([1; 32]);
     const OTHER: PaymentHash = PaymentHash([2; 32]);
 
-    fn every_event(payment_hash: PaymentHash) -> [WalletEvent; 9] {
+    fn every_event(payment_hash: PaymentHash) -> [WalletEvent; 10] {
         use ldk_node::bitcoin::Txid;
         use ldk_node::bitcoin::hashes::Hash as _;
 
@@ -274,6 +276,13 @@ mod tests {
             WalletEvent::SpliceInFailed {
                 reason: crate::SpliceInFailure::Conflicted,
             },
+            WalletEvent::SpliceInHeld {
+                held: crate::HeldPart::FeeOverShare {
+                    amount: Msat(600_000),
+                    fee: Msat(221_000),
+                    max_share: crate::MaxSpliceInFeeShare::default(),
+                },
+            },
             WalletEvent::SpliceInStarted { txid },
         ]
     }
@@ -289,6 +298,7 @@ mod tests {
             succeeded,
             splice_confirmed,
             splice_failed,
+            splice_held,
             splice_started,
         ] = every_event(HASH);
         assert_eq!(seen_invoice(expired, HASH), Seen::Ending);
@@ -298,6 +308,7 @@ mod tests {
         assert_eq!(seen_invoice(succeeded, HASH), Seen::Other);
         assert_eq!(seen_invoice(splice_confirmed, HASH), Seen::Other);
         assert_eq!(seen_invoice(splice_failed, HASH), Seen::Other);
+        assert_eq!(seen_invoice(splice_held, HASH), Seen::Other);
         assert_eq!(seen_invoice(splice_started, HASH), Seen::Other);
         assert_eq!(
             seen_invoice(failed_back, HASH),
@@ -321,6 +332,7 @@ mod tests {
             succeeded,
             splice_confirmed,
             splice_failed,
+            splice_held,
             splice_started,
         ] = every_event(HASH);
         assert_eq!(seen_send(failed, HASH), Seen::Ending);
@@ -331,6 +343,7 @@ mod tests {
         assert_eq!(seen_send(received, HASH), Seen::Other);
         assert_eq!(seen_send(splice_confirmed, HASH), Seen::Other);
         assert_eq!(seen_send(splice_failed, HASH), Seen::Other);
+        assert_eq!(seen_send(splice_held, HASH), Seen::Other);
         assert_eq!(seen_send(splice_started, HASH), Seen::Other);
         assert!(
             every_event(OTHER)

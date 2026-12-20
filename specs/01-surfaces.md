@@ -244,15 +244,19 @@ are in spec 06.
   `splice_in_confirmed`, `splice_in_failed`, `onchain_payment_confirming`,
   `onchain_payment_confirmed`, `onchain_payment_conflicted`,
   `onchain_payment_failed` (spec 03, Events) and `lagged`. The data of each
-  but `lagged` names the resource it is about, by path.
+  but `lagged` names the resource it is about, by path. `splice_in_held`'s
+  data also carries `held`: the `pending` part it reports, tagged by its
+  `reason` with that part's fields, as it was when the hold began or,
+  after a restart, at the first decision that holds it (spec 03, Events).
 - An event says that something changed; what a payment or invoice now is
   comes from the API's reads. A client subscribes before it reads, so a
   change between the two still reaches it. Events are not replayed to a
   client that connects later.
-- An event can reach a client more than once across three cases: crash
-  windows, a failing `payment_store` write, and a one-time upgrade or
-  post-downgrade migration. On a clean restart LDK Node does not
-  re-queue `PaymentReceived` once `claim_id` is persisted in
+- An event can reach a client more than once across four cases: crash
+  windows, a failing `payment_store` write, a one-time upgrade or
+  post-downgrade migration, and a `splice_in_held` raised again after a
+  restart for coins still held (spec 03, Events). On a clean restart LDK
+  Node does not re-queue `PaymentReceived` once `claim_id` is persisted in
   `emitted_claim_ids` on the payment record (Evidence), and the wallet
   drains LDK Node's unacknowledged event queue before `Node::start()`
   with no client subscribed (spec 04, Atomicity, startup repair and

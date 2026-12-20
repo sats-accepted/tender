@@ -37,6 +37,7 @@ pub const EVENT_PAYMENT_FAILED: &str = "payment_failed";
 pub const EVENT_PAYMENT_SUCCEEDED: &str = "payment_succeeded";
 pub const EVENT_SPLICE_IN_CONFIRMED: &str = "splice_in_confirmed";
 pub const EVENT_SPLICE_IN_FAILED: &str = "splice_in_failed";
+pub const EVENT_SPLICE_IN_HELD: &str = "splice_in_held";
 pub const EVENT_SPLICE_IN_STARTED: &str = "splice_in_started";
 
 /// The wallet's Lightning node.
@@ -321,13 +322,34 @@ pub struct Failure {
     pub quoted_msat: Option<MsatString>,
 }
 
-/// An event's data: the resource it is about, by path, and why where a payment failed.
+/// An event's data: the resource it is about, by path, why where a payment failed, and the held
+/// part a `splice_in_held` reports.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Changed {
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<Failure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<HeldPart>,
+}
+
+/// The `pending` part of coins held over the fee-rate limit or the splice-in fee share as it was
+/// when the hold began, tagged by its `reason`; `/balance` holds the live one (spec 03, Events).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum HeldPart {
+    FeeOverLimit {
+        amount_msat: MsatString,
+        estimate_sat_per_vb: u64,
+        limit_sat_per_vb: u64,
+    },
+    FeeOverShare {
+        amount_msat: MsatString,
+        fee_msat: MsatString,
+        max_share_percent: u8,
+    },
 }
 
 /// A `lagged` event's data.
@@ -488,6 +510,49 @@ mod tests {
                 amount_msat: msat(20_000_000),
             },
             serde_json::json!({"reason": "waiting", "amount_msat": "20000000"}),
+        );
+    }
+
+    #[test]
+    fn a_held_part_is_tagged_by_reason_with_its_pending_parts_fields() {
+        let check = |held: HeldPart, expected: serde_json::Value| {
+            let changed = Changed {
+                path: "/balance".to_string(),
+                failure: None,
+                held: Some(held),
+            };
+            let encoded = serde_json::to_value(&changed).unwrap();
+            assert_eq!(
+                encoded,
+                serde_json::json!({"path": "/balance", "held": expected})
+            );
+            let decoded: Changed = serde_json::from_value(encoded).unwrap();
+            assert_eq!(decoded, changed);
+        };
+        check(
+            HeldPart::FeeOverLimit {
+                amount_msat: MsatString(Msat(50_000_000)),
+                estimate_sat_per_vb: 5,
+                limit_sat_per_vb: 4,
+            },
+            serde_json::json!({"reason": "fee_over_limit", "amount_msat": "50000000", "estimate_sat_per_vb": 5, "limit_sat_per_vb": 4}),
+        );
+        check(
+            HeldPart::FeeOverShare {
+                amount_msat: MsatString(Msat(600_000)),
+                fee_msat: MsatString(Msat(221_000)),
+                max_share_percent: 30,
+            },
+            serde_json::json!({"reason": "fee_over_share", "amount_msat": "600000", "fee_msat": "221000", "max_share_percent": 30}),
+        );
+        let refused = serde_json::from_value::<Changed>(serde_json::json!({
+            "path": "/balance",
+            "held": {"reason": "waiting", "amount_msat": "1000"},
+        }))
+        .unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "unknown variant `waiting`, expected `fee_over_limit` or `fee_over_share`"
         );
     }
 }

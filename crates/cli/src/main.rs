@@ -359,6 +359,13 @@ async fn receive(client: &Client, request: &InvoiceRequest) -> Result<Paid, Box<
             .location
             .ok_or(CliError::NoLocation { what: "invoice" })?;
         print("the invoice", &made.resource.bolt11)?;
+        print(
+            "the LSP's fee",
+            format!(
+                "the LSP withholds at most {} from its payment",
+                made.resource.lsp_fee
+            ),
+        )?;
         Ok(path)
     })
     .await?;

@@ -15,8 +15,8 @@ use std::error::Error;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, ExitStatus, Output, Stdio};
-use std::sync::mpsc::{self, Receiver};
-use std::time::Duration;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{fs, thread};
 
 use http_body_util::{BodyExt, Full};
@@ -27,6 +27,8 @@ use hyper::{Method, Request};
 use hyper_util::rt::TokioIo;
 use rustix::process::{Pid, Signal, kill_process};
 use serde::de::DeserializeOwned;
+use tender_core::network::Network;
+use tender_core::scan::scan;
 use tender_regtest::{Project, until};
 use tokio::net::UnixStream;
 
@@ -356,48 +358,101 @@ impl Drop for Running {
     }
 }
 
-/// `stdout`'s lines as they come, so a read can give up after a deadline.
-fn lines(stdout: ChildStdout) -> Receiver<String> {
+/// `stdout`'s lines as they come, read errors included, so a read can give up after a deadline.
+fn lines(stdout: ChildStdout) -> Receiver<std::io::Result<String>> {
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
         BufReader::new(stdout)
             .lines()
-            .map_while(Result::ok)
             .try_for_each(|line| sender.send(line))
     });
     receiver
 }
 
-/// A `tender receive` that printed its invoice and waits for the payment.
+/// A line of a `tender receive`'s stdout the test could not read.
+#[derive(Debug, thiserror::Error)]
+enum NotPrinted {
+    #[error("tender receive {amount_msat} closed its stdout before its {line}")]
+    Closed {
+        amount_msat: String,
+        line: &'static str,
+    },
+    #[error("tender receive {amount_msat} printed no {line} within {WAIT:?}")]
+    TimedOut {
+        amount_msat: String,
+        line: &'static str,
+    },
+    #[error("tender receive {amount_msat}'s stdout could not be read for its {line}")]
+    Unreadable {
+        amount_msat: String,
+        line: &'static str,
+        #[source]
+        cause: std::io::Error,
+    },
+}
+
+/// The next line `printed` gives, `line` naming it for the error.
+fn next_line(
+    printed: &Receiver<std::io::Result<String>>,
+    amount_msat: &str,
+    line: &'static str,
+) -> Result<String, NotPrinted> {
+    let amount_msat = amount_msat.to_string();
+    match printed.recv_timeout(WAIT) {
+        Err(RecvTimeoutError::Disconnected) => Err(NotPrinted::Closed { amount_msat, line }),
+        Err(RecvTimeoutError::Timeout) => Err(NotPrinted::TimedOut { amount_msat, line }),
+        Ok(Err(cause)) => Err(NotPrinted::Unreadable {
+            amount_msat,
+            line,
+            cause,
+        }),
+        Ok(Ok(printed)) => Ok(printed),
+    }
+}
+
+/// A `tender receive` that printed its invoice and the LSP's fee, and waits for the payment.
 struct Receiving {
+    amount_msat: String,
     invoice: String,
-    printed: Receiver<String>,
+    /// The most `receive` said the LSP may withhold, as `<n> msat`.
+    lsp_fee: String,
+    printed: Receiver<std::io::Result<String>>,
     receive: Running,
 }
 
 impl Receiving {
-    /// Runs `tender receive amount_msat` until it prints its invoice.
+    /// Runs `tender receive amount_msat` until it prints its invoice and the LSP's fee.
     fn new(wallet: &Wallet, amount_msat: &str) -> Result<Self, Box<dyn Error>> {
         let mut receive = wallet.spawn_receive(amount_msat)?;
         let printed = lines(receive.0.stdout.take().ok_or("no stdout")?);
-        let invoice = printed
-            .recv_timeout(WAIT)
-            .map_err(|_| "receive printed no invoice")?;
+        let invoice = next_line(&printed, amount_msat, "invoice")?;
+        let fee_line = next_line(&printed, amount_msat, "LSP fee")?;
+        let lsp_fee = fee_line
+            .strip_prefix("the LSP withholds at most ")
+            .and_then(|rest| rest.strip_suffix(" from its payment"))
+            .ok_or_else(|| format!("receive printed {fee_line:?} for the LSP's fee"))?
+            .to_string();
+        // Spec 01: only the response that makes an invoice carries lsp_fee_msat.
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
+        let made = scan(&invoice, Network::Regtest, now)?;
+        let read: serde_json::Value =
+            wallet.api_get(&format!("/invoices/{}", made.payment_hash()))?;
+        if read.get("lsp_fee_msat").is_some() {
+            return Err(format!("a read of the invoice carries lsp_fee_msat: {read}").into());
+        }
         Ok(Self {
+            amount_msat: amount_msat.to_string(),
             invoice,
+            lsp_fee,
             printed,
             receive,
         })
     }
 
-    /// Has the payer pay the invoice, and returns what the receive printed once the payment
-    /// arrived.
+    /// The line the receive printed once paid, which must name the fee it reported as withheld.
     fn paid(mut self, project: &Project) -> Result<String, Box<dyn Error>> {
         project.node("payer", &["bolt11-send", &self.invoice])?;
-        let received = self
-            .printed
-            .recv_timeout(WAIT)
-            .map_err(|_| "receive printed nothing after the invoice")?;
+        let received = next_line(&self.printed, &self.amount_msat, "line once paid")?;
         if !self.receive.0.wait()?.success() {
             let mut stderr = String::new();
             self.receive
@@ -407,6 +462,14 @@ impl Receiving {
                 .ok_or("no stderr")?
                 .read_to_string(&mut stderr)?;
             return Err(format!("receive failed: {stderr}").into());
+        }
+        // lightning-liquidity's LSP skims the whole opening fee (`lsps2/service.rs:4011` at the
+        // LSP's `8653ce2e1`, `calculate_amount_to_forward_per_htlc`); bLIP-52 allows less.
+        let withheld = format!(", the LSP withheld {}", self.lsp_fee);
+        if !received.ends_with(&withheld) {
+            return Err(
+                format!("receive reported {} but printed {received:?}", self.lsp_fee).into(),
+            );
         }
         Ok(received)
     }

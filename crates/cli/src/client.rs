@@ -20,8 +20,8 @@ use tender_api::{self as wire, MsatString, PROBLEM_STOPPING, ProblemDetails};
 use tokio::net::UnixStream;
 
 use crate::domain::{
-    Address, Balance, Channel, EventError, InvalidResponse, Invoice, InvoiceRequest, Node, Payment,
-    PaymentRequest, StreamEvent, parse_event,
+    Address, Balance, Channel, EventError, InvalidResponse, Invoice, InvoiceRequest, Made, Node,
+    Payment, PaymentRequest, StreamEvent, parse_event,
 };
 
 /// RFC 9457 Problem Details as the CLI formats one.
@@ -277,7 +277,7 @@ impl Client {
     pub async fn create_invoice(
         &self,
         request: &InvoiceRequest,
-    ) -> Result<Answer<Invoice>, ClientError> {
+    ) -> Result<Answer<Made>, ClientError> {
         let path = "/invoices";
         let body = wire::NewInvoice {
             amount_msat: MsatString(request.amount),
@@ -285,7 +285,7 @@ impl Client {
             expiry_secs: request.expiry_secs,
         };
         let answer: Answer<wire::Invoice> = self.post_wire(path, &body).await?;
-        let resource = Invoice::try_from(answer.resource)
+        let resource = Made::try_from(answer.resource)
             .map_err(|source| invalid(Method::POST, path, source))?;
         Ok(Answer {
             location: answer.location,

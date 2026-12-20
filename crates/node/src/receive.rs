@@ -93,8 +93,8 @@ pub enum ReceiveError {
     Unusable { amount: Msat, waited: Duration },
 }
 
-/// An invoice `receive` made, and the most the LSP may withhold from its payment (bLIP-52 has
-/// it withhold exactly this): the bought quote's `opening_fee` through LSPS2, zero over a channel.
+/// An invoice `receive` made, and the most the LSP may withhold from its payment: the bought
+/// quote's `opening_fee` through LSPS2 (spec 00, Fee limits), zero over a channel.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Receivable {
     pub invoice: Bolt11Invoice,
@@ -254,9 +254,8 @@ fn bought(
 }
 
 impl Wallet {
-    /// An invoice for `amount`: over a channel with room for it, or else through a JIT
-    /// channel bought only within the wallet's liquidity-fee limit, with what the LSP withholds
-    /// from its payment. It is recorded in the wallet's store before it is returned.
+    /// An invoice for `amount`, recorded in the wallet's store before it is returned; a JIT
+    /// channel is bought only within the liquidity-fee limit, and [`Receivable`] has its fee.
     ///
     /// # Errors
     ///

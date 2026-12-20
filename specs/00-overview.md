@@ -124,9 +124,11 @@ its 1.0.
   Evidence). The LSP splices only if the wallet's advertised cap carries
   the payment, which it always does for a wallet whose cap follows
   splices.
-- Either way the LSP forwards the payment minus the quoted fee. The wallet
+- Either way the LSP forwards at least the payment less the quoted fee. The wallet
   claims it only if the fee withheld is at most the `opening_fee` it bought
-  (bLIP-52 §5). Otherwise it fails the payment back to the payer.
+  (bLIP-52 §5). Otherwise it fails the payment back to the payer. The
+  receive returns that fee with the invoice, so the user sees it before any
+  payer pays; over a channel with room it is zero (Evidence).
 - When the channel already has enough inbound capacity, the invoice routes
   over the channel itself and the LSP takes only its routing fee.
 - The LSP adds more inbound capacity than the payment needs, by its own
@@ -529,6 +531,9 @@ read on 2026-11-22 or later say so.
   the sum of all `extra_fee`s in a single multipart payment ... is less than
   or equal to the `opening_fee`". §5 describes a channel open only; a splice
   is not part of the bLIP. bkb `bkb_lookup_blip 52`.
+- bLIP-52 §5, "Channel Opening And Forwarding": "The LSP MUST ensure that all
+  parts forwarded sum up to at least `payment_size_msat - opening_fee`." Read
+  2026-12-21, bkb `bkb_lookup_blip 52`.
 - bLIP-52 §6, "Post-opening Normal Operation": "the client MUST use the
   `alias` for future invoices on the channel". bkb `bkb_lookup_blip 52`.
 - Phoenix keeps "a single dynamic channel that is rebalanced using splicing".
@@ -646,6 +651,23 @@ read on 2026-11-22 or later say so.
   and on 2026-10-27 proposed a node-wide proportional cap beside the total,
   with an optional per-call override for BOLT11; tnull (2026-10-29) left
   finer control to "an eventual follow-up". Read 2026-11-23.
+- Read 2026-12-21, at LDK Node `1567da0` on rust-lightning `9eddac4ff`.
+  `receive_via_jit_channel_with_offer` buys the offer it is given
+  (`buy_offer`, `src/liquidity/client/lsps2/mod.rs:500-530`), whose fee is
+  `state::opening_fees` (`src/liquidity/client/lsps2/state.rs:515-529`):
+  lightning-liquidity's `compute_opening_fee(amount_msat,
+  params.min_fee_msat, params.proportional as u64)`, which is
+  `payment_size_msat.checked_mul(opening_fee_proportional).map(|f|
+  f.div_ceil(1_000_000)).map(|f| core::cmp::max(f, opening_fee_min_fee_msat))`
+  (`lightning-liquidity/src/lsps2/utils.rs:58-65`). It stores that fee as the
+  invoice's `max_total_opening_fee_msat` (`mod.rs:457-461`) and returns only
+  the invoice. A payment from which the LSP withheld more is failed back as
+  `ExcessiveSkimmedFee`. On an invoice with no LSPS2 metadata, which
+  `receive_inner` makes for the channel route (`src/payment/bolt11.rs:94-112`),
+  any fee withheld is failed back as `UnexpectedSkimmedFee`
+  (`src/event.rs:1851-1905`). Inference: the fee the wallet's own choice of
+  quote computes, the one checked against the limit, is the most the LSP may
+  withhold, and zero over a channel.
 - bLIP-52, "Computing The `opening_fee`", prints the division as
   `/ 10000000`, ten million, and the rounding constant as `999999` in the
   formula and `9999999` in the bullet after it. Its two reference routines in

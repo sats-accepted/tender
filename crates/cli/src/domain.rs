@@ -52,6 +52,21 @@ pub enum InvalidResponse {
     },
     #[error("pending fee_over_share part has max_share_percent {percent} outside 1..=99")]
     InvalidFeeShare { percent: u8 },
+    #[error("invoice {payment_hash} names an LSP fee of {lsp_fee}, not below its amount {amount}")]
+    LspFeeNotBelowAmount {
+        payment_hash: String,
+        lsp_fee: Msat,
+        amount: Msat,
+    },
+    #[error("invoice {payment_hash} was made {state}, not open")]
+    MadeEnded {
+        payment_hash: String,
+        state: &'static str,
+    },
+    #[error("invoice {payment_hash} was made without amount_msat")]
+    MadeWithoutAmount { payment_hash: String },
+    #[error("invoice {payment_hash} was made without lsp_fee_msat")]
+    NoLspFee { payment_hash: String },
     #[error("payment {payment_hash} is {state} yet carries a failure")]
     NonFailedPaymentWithFailure {
         payment_hash: String,
@@ -536,6 +551,47 @@ impl TryFrom<wire::Invoice> for Invoice {
     }
 }
 
+/// An invoice the daemon made, open, and the most the LSP may withhold from its payment.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Made {
+    pub bolt11: String,
+    pub lsp_fee: Msat,
+}
+
+impl TryFrom<wire::Invoice> for Made {
+    type Error = InvalidResponse;
+
+    /// Requires the open state, `amount_msat` and `lsp_fee_msat` below it that `POST /invoices`
+    /// returns (spec 01, The API; spec 00, Fee limits).
+    fn try_from(invoice: wire::Invoice) -> Result<Self, Self::Error> {
+        let payment_hash = invoice.payment_hash.clone();
+        let amount = invoice.amount_msat.map(|amount| amount.0);
+        let lsp_fee = invoice.lsp_fee_msat.map(|fee| fee.0);
+        let Invoice { bolt11, state } = Invoice::try_from(invoice)?;
+        let ended = |state| InvalidResponse::MadeEnded {
+            payment_hash: payment_hash.clone(),
+            state,
+        };
+        match state {
+            InvoiceState::Expired => return Err(ended("expired")),
+            InvoiceState::Open { .. } => {}
+            InvoiceState::Paid(_) => return Err(ended("paid")),
+        }
+        match (lsp_fee, amount) {
+            (None, _) => Err(InvalidResponse::NoLspFee { payment_hash }),
+            (Some(_), None) => Err(InvalidResponse::MadeWithoutAmount { payment_hash }),
+            (Some(lsp_fee), Some(amount)) if lsp_fee >= amount => {
+                Err(InvalidResponse::LspFeeNotBelowAmount {
+                    payment_hash,
+                    lsp_fee,
+                    amount,
+                })
+            }
+            (Some(lsp_fee), Some(_)) => Ok(Self { bolt11, lsp_fee }),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PaymentState {
     Failed { failure: Option<Failure> },
@@ -945,6 +1001,79 @@ mod tests {
             Err(InvalidResponse::EndedInvoiceWithFailure {
                 payment_hash: "07".to_string(),
                 state: "expired"
+            })
+        );
+    }
+
+    fn parse_made(extra: &str) -> Result<Made, InvalidResponse> {
+        parse_made_of(r#""1000""#, r#""open""#, extra)
+    }
+
+    fn parse_made_of(amount: &str, state: &str, extra: &str) -> Result<Made, InvalidResponse> {
+        let raw: wire::Invoice = serde_json::from_str(&format!(
+            r#"{{"payment_hash":"07","bolt11":"lnbcrt1","amount_msat":{amount},"description":"","expires_at":null,"state":{state}{extra}}}"#
+        ))
+        .unwrap();
+        Made::try_from(raw)
+    }
+
+    #[test]
+    fn a_made_invoice_requires_an_lsp_fee_below_its_amount() {
+        assert_eq!(
+            parse_made(r#","lsp_fee_msat":"999""#),
+            Ok(Made {
+                bolt11: "lnbcrt1".to_string(),
+                lsp_fee: Msat(999),
+            })
+        );
+        assert_eq!(
+            parse_made(""),
+            Err(InvalidResponse::NoLspFee {
+                payment_hash: "07".to_string()
+            })
+        );
+        assert_eq!(
+            parse_made_of("null", r#""open""#, r#","lsp_fee_msat":"0""#),
+            Err(InvalidResponse::MadeWithoutAmount {
+                payment_hash: "07".to_string()
+            })
+        );
+        assert_eq!(
+            parse_made(r#","lsp_fee_msat":"1000""#),
+            Err(InvalidResponse::LspFeeNotBelowAmount {
+                payment_hash: "07".to_string(),
+                lsp_fee: Msat(1_000),
+                amount: Msat(1_000),
+            })
+        );
+        assert_eq!(
+            parse_made(r#","lsp_fee_msat":"1001""#),
+            Err(InvalidResponse::LspFeeNotBelowAmount {
+                payment_hash: "07".to_string(),
+                lsp_fee: Msat(1_001),
+                amount: Msat(1_000),
+            })
+        );
+    }
+
+    #[test]
+    fn a_made_invoice_must_be_open() {
+        assert_eq!(
+            parse_made_of(r#""1000""#, r#""expired""#, r#","lsp_fee_msat":"0""#),
+            Err(InvalidResponse::MadeEnded {
+                payment_hash: "07".to_string(),
+                state: "expired"
+            })
+        );
+        assert_eq!(
+            parse_made_of(
+                r#""1000""#,
+                r#""paid""#,
+                r#","received_msat":"1000","withheld_msat":"0","lsp_fee_msat":"0""#
+            ),
+            Err(InvalidResponse::MadeEnded {
+                payment_hash: "07".to_string(),
+                state: "paid"
             })
         );
     }

@@ -219,6 +219,10 @@ pub struct Invoice {
     /// What the LSP kept for the channel it opened, once it is paid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub withheld_msat: Option<MsatString>,
+    /// The most the LSP may withhold from its payment, the bought quote's opening fee or `0` over
+    /// a channel (spec 01, The API); only in the response that made the invoice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lsp_fee_msat: Option<MsatString>,
     /// While it is open, why its latest payment was failed back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<Failure>,

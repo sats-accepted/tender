@@ -13,14 +13,15 @@ use tender_api::{
 };
 use tender_core::amount::Msat;
 use tender_core::invoice::DEFAULT_EXPIRY_SECS;
-use tender_node::{Invoice, InvoiceState, PaymentHash};
+use tender_node::{Invoice, InvoiceState, PaymentHash, Receivable};
 
 use super::Served;
 use super::body::Body;
 use super::events::failed_back_wire;
 use super::problem::{HttpProblem, Problem};
 
-fn invoice_wire(invoice: &Invoice) -> InvoiceResource {
+/// `invoice` on the wire, with `lsp_fee` only in the response that made it.
+fn invoice_wire(invoice: &Invoice, lsp_fee: Option<Msat>) -> InvoiceResource {
     let description = invoice.description();
     let bolt11 = invoice.bolt11();
     let (state, paid, failure) = match invoice.state() {
@@ -39,6 +40,7 @@ fn invoice_wire(invoice: &Invoice) -> InvoiceResource {
         state,
         received_msat: paid.map(|paid| MsatString(paid.received)),
         withheld_msat: paid.map(|paid| MsatString(paid.withheld)),
+        lsp_fee_msat: lsp_fee.map(MsatString),
         failure: failure.map(failed_back_wire),
     }
 }
@@ -70,21 +72,23 @@ pub(super) async fn create(
     State(served): State<Served>,
     Body(request): Body<NewInvoice>,
 ) -> Result<(StatusCode, [(HeaderName, String); 1], Json<InvoiceResource>), Problem> {
-    let bolt11 = served
+    let Receivable {
+        invoice: bolt11,
+        lsp_fee,
+    } = served
         .wallet
         .receive(
             request.amount_msat.0,
             &request.description,
             request.expiry_secs.unwrap_or(DEFAULT_EXPIRY_SECS),
         )
-        .await?
-        .invoice;
+        .await?;
     let location = path_of(bolt11.payment_hash());
     let invoice = Invoice::new(bolt11, InvoiceState::Open { failure: None });
     Ok((
         StatusCode::CREATED,
         [(LOCATION, location)],
-        Json(invoice_wire(&invoice)),
+        Json(invoice_wire(&invoice, Some(lsp_fee))),
     ))
 }
 
@@ -110,7 +114,7 @@ pub(super) async fn read(
         .invoice(payment_hash)
         .await?
         .ok_or_else(not_found)?;
-    Ok(Json(invoice_wire(&invoice)))
+    Ok(Json(invoice_wire(&invoice, None)))
 }
 
 #[cfg(test)]
@@ -157,8 +161,9 @@ mod tests {
 
     #[test]
     fn an_invoice_names_what_arrived_only_once_it_is_paid() {
-        let read =
-            |state| serde_json::to_value(invoice_wire(&Invoice::new(bolt11(), state))).unwrap();
+        let read = |state| {
+            serde_json::to_value(invoice_wire(&Invoice::new(bolt11(), state), None)).unwrap()
+        };
         let open = read(InvoiceState::Open { failure: None });
         assert_eq!(open["state"], "open");
         assert!(open.get("received_msat").is_none() && open.get("withheld_msat").is_none());
@@ -174,6 +179,17 @@ mod tests {
     }
 
     #[test]
+    fn the_lsp_fee_is_in_the_response_that_made_the_invoice_and_no_read_of_it() {
+        let open = || Invoice::new(bolt11(), InvoiceState::Open { failure: None });
+        let made = serde_json::to_value(invoice_wire(&open(), Some(Msat(500_000)))).unwrap();
+        assert_eq!(made["lsp_fee_msat"], "500000");
+        let over_a_channel = serde_json::to_value(invoice_wire(&open(), Some(Msat(0)))).unwrap();
+        assert_eq!(over_a_channel["lsp_fee_msat"], "0");
+        let read = serde_json::to_value(invoice_wire(&open(), None)).unwrap();
+        assert!(read.get("lsp_fee_msat").is_none(), "{read}");
+    }
+
+    #[test]
     fn a_path_names_a_payment_hash_in_lowercase_hex() {
         assert_eq!(payment_hash(&"07".repeat(32)), Some(PaymentHash([7; 32])));
         assert_eq!(payment_hash(&"AB".repeat(32)), None);
@@ -185,12 +201,15 @@ mod tests {
             withheld: Msat(2_000_000),
             quoted: Msat(1_000_000),
         };
-        let open = serde_json::to_value(invoice_wire(&Invoice::new(
-            bolt11(),
-            InvoiceState::Open {
-                failure: Some(overcharged),
-            },
-        )))
+        let open = serde_json::to_value(invoice_wire(
+            &Invoice::new(
+                bolt11(),
+                InvoiceState::Open {
+                    failure: Some(overcharged),
+                },
+            ),
+            None,
+        ))
         .unwrap();
         assert_eq!(
             open["failure"],
@@ -200,9 +219,11 @@ mod tests {
                 "quoted_msat": "1000000"
             })
         );
-        let expired =
-            serde_json::to_value(invoice_wire(&Invoice::new(bolt11(), InvoiceState::Expired)))
-                .unwrap();
+        let expired = serde_json::to_value(invoice_wire(
+            &Invoice::new(bolt11(), InvoiceState::Expired),
+            None,
+        ))
+        .unwrap();
         assert!(expired.get("failure").is_none());
     }
 }

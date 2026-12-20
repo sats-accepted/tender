@@ -123,7 +123,7 @@ are in spec 06.
   | `/addresses` | `POST` | A new address of the node's on-chain wallet: `address` (spec 03) |
   | `/balance` | `GET` | `spendable_msat`, `pending_msat` (spec 00, One balance), `pending`, the parts of `pending_msat`, each with `amount_msat` and `reason` plus its reason's fields (`below_dust`: `added_msat`, `limit_msat`; `below_fee`: `fee_rate_sat_per_vb`; `fee_over_limit`: `estimate_sat_per_vb`, `limit_sat_per_vb`; `fee_over_share`: `fee_msat`, `max_share_percent`; `splicing`: `txid` and `confirmations`, both null until signed; `unconfirmed`: `txid`; `incoming_payment`, `no_channel` and `waiting`: none; spec 03, The balance), `uncounted`, whether funds are left out of both numbers (spec 03), and `synced_at`, when its chain view last synced |
   | `/channels` | `GET` | The node's channels, the one with the LSP among them: `channel_id`, `counterparty`, the peer's node ID, `state`, one of `opening`, `usable`, `offline` (ready but not live: its peer not connected or the channel not yet reestablished) or `closing` (a cooperative close begun and not yet signed; a channel whose close is signed or forced is not listed), `capacity_msat`, `spendable_msat` and `receivable_msat`, `funding_txid`, `funding_vout` and `confirmations`, the splice's once a splice locks and null until the funding is negotiated (`confirmations` also where LDK Node does not report it), `zero_conf`, whether its current funding locks unconfirmed, and `commitments`, one of `zero_fee`, `anchors` or `other`, these two null until the node knows them |
-  | `/invoices` | `POST` | Makes an invoice from `amount_msat`, `description` and `expiry_secs`, within the daemon's liquidity-fee limit |
+  | `/invoices` | `POST` | Makes an invoice from `amount_msat`, `description` and `expiry_secs`, within the daemon's liquidity-fee limit; the response also holds `lsp_fee_msat`, the most the LSP may withhold from its payment: the LSP's opening fee; bLIP-52 has the LSP forward at least the payment less it. It is the opening fee of the quote bought, 0 over a channel (spec 00, Liquidity) |
   | `/invoices/{payment_hash}` | `GET` | An invoice: `payment_hash`, `bolt11`, `amount_msat`, `description`, `expires_at` and `state`, one of `open`, `paid` or `expired`; once paid, `received_msat` and `withheld_msat`; while open, `failure`, why its latest payment was failed back, as an event gives it |
   | `/payments` | `POST` | Sends to the BOLT11 invoice in `bolt11`, bare, behind `lightning:` or in a BIP 321 `bitcoin:` URI (Invoices and sends), within the routing-fee limit, and `amount_msat` for an invoice that names no amount |
   | `/payments/{payment_hash}` | `GET` | The send to an invoice, every attempt at it one resource: `payment_hash`, `amount_msat` and `state`, one of `pending`, `succeeded` or `failed`; once succeeded, `fee_msat`, null where LDK does not know it; once failed, `failure`, why the latest attempt did, where the wallet recorded it |
@@ -275,6 +275,13 @@ are in spec 06.
   does not run while the machine is suspended, so an event is late by at
   most that after a suspend. An invoice that expired while the daemon was
   down raises no event; a read of it says it expired.
+- The wallet reports, with each invoice it makes, the most the LSP may
+  withhold from its payment: the LSP's opening fee; bLIP-52 has the LSP
+  forward at least the payment less it. It is the fee the
+  wallet checked against the liquidity-fee limit when it bought the quote,
+  or zero over a channel. A payment from which the LSP withheld more is
+  failed back, as above. Only the response that makes the invoice carries
+  it.
 - The wallet records each invoice it makes, with the reason its latest
   payment was failed back, which a read shows only while the invoice is
   open; a payment received drops it. A failure for a payment hash the
@@ -304,11 +311,12 @@ are in spec 06.
   handled can find the earlier attempt's reason, and one the node refuses
   as it stops loses it. A send refused before it starts is the
   request's error and leaves no record of the wallet's.
-- CLI `receive` prints the invoice, then follows the stream until the
-  invoice is paid or expires, printing each failed payment. CLI `pay`
-  follows its send until it settles; to an address, until its transaction
-  is broadcast or it fails (spec 03, The CLI). Ctrl-C stops the CLI
-  following; the invoice stays open and the send goes on.
+- CLI `receive` prints the invoice and the most the LSP may withhold from
+  its payment, then follows the stream until the invoice is paid or
+  expires, printing each failed payment. CLI `pay` follows its send until
+  it settles; to an address, until its transaction is broadcast or it fails
+  (spec 03, The CLI). Ctrl-C stops the CLI following; the invoice stays
+  open and the send goes on.
 - The library follows an invoice or a send to its end for a surface that
   embeds it, as the CLI does over the event stream. It subscribes before
   its first read, and reads again after each event that may have ended it,

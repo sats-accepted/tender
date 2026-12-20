@@ -109,6 +109,11 @@ impl FeeRate {
         self.0
     }
 
+    /// Whole sat/vB rounded up so a shown estimate is never below what would be paid (spec 03).
+    pub const fn sat_per_vb_ceil(self) -> SatPerVb {
+        SatPerVb(self.0.div_ceil(Self::SAT_PER_KWU_PER_SAT_PER_VB))
+    }
+
     /// Fee in satoshis for `weight_wu` weight units, rounded up; saturates.
     pub fn fee(self, weight_wu: u64) -> Sat {
         // bitcoin-units 0.1.101, src/fee_rate.rs:138-140: ceil((sat_per_kwu * wu) / 1000).
@@ -166,13 +171,42 @@ impl fmt::Display for MaxOnchainFeeRate {
     }
 }
 
+/// A resolved on-chain fee rate carrying its origin (spec 03, Fee rate).
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum ResolvedRate {
+    Estimate(FeeRate),
+    Named(SatPerVb),
+}
+
+impl ResolvedRate {
+    pub fn fee_rate(self) -> FeeRate {
+        match self {
+            Self::Estimate(rate) => rate,
+            Self::Named(rate) => FeeRate::from(rate),
+        }
+    }
+
+    pub const fn sat_per_vb(self) -> SatPerVb {
+        match self {
+            Self::Estimate(rate) => rate.sat_per_vb_ceil(),
+            Self::Named(rate) => rate,
+        }
+    }
+}
+
+impl fmt::Display for ResolvedRate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.sat_per_vb().fmt(f)
+    }
+}
+
 /// The resolved on-chain fee-rate bid for a splice or send.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Bid {
     /// No rate was named, and LDK's estimate is within the limit.
     Estimate(FeeRate),
-    /// A rate named by the caller, raised to LDK's floor, with no limit check.
-    Named(FeeRate),
+    /// A rate named by the caller, with no limit check; keeps the given whole sat/vB.
+    Named(SatPerVb),
     /// No rate was named, and LDK's estimate is over the limit.
     OverLimit {
         estimate: FeeRate,
@@ -185,7 +219,7 @@ impl Bid {
     /// else [`Self::OverLimit`].
     pub fn resolve(named: Option<SatPerVb>, estimate: FeeRate, limit: MaxOnchainFeeRate) -> Self {
         if let Some(named) = named {
-            return Self::Named(FeeRate::from(named));
+            return Self::Named(named);
         }
         if estimate > FeeRate::from(limit) {
             Self::OverLimit { estimate, limit }
@@ -194,12 +228,18 @@ impl Bid {
         }
     }
 
-    /// The resolved fee rate, or `None` when [`Self::OverLimit`].
-    pub const fn rate(self) -> Option<FeeRate> {
+    /// The resolved rate with its origin, or `None` when [`Self::OverLimit`].
+    pub const fn resolved(self) -> Option<ResolvedRate> {
         match self {
-            Self::Estimate(rate) | Self::Named(rate) => Some(rate),
+            Self::Estimate(rate) => Some(ResolvedRate::Estimate(rate)),
+            Self::Named(rate) => Some(ResolvedRate::Named(rate)),
             Self::OverLimit { .. } => None,
         }
+    }
+
+    /// The resolved fee rate in sat/kWu (with LDK's floor), or `None` when [`Self::OverLimit`].
+    pub fn rate(self) -> Option<FeeRate> {
+        self.resolved().map(ResolvedRate::fee_rate)
     }
 }
 
@@ -265,14 +305,40 @@ mod tests {
     fn a_named_rate_is_used_as_given_with_no_limit_check() {
         let limit = MaxOnchainFeeRate::default();
         let estimate = FeeRate::from_sat_per_kwu(1_000);
+        let high = Bid::resolve(Some(sat_vb(100)), estimate, limit);
+        assert_eq!(high, Bid::Named(sat_vb(100)));
+        assert_eq!(high.rate(), Some(FeeRate::from_sat_per_kwu(25_000)));
         assert_eq!(
-            Bid::resolve(Some(sat_vb(100)), estimate, limit),
-            Bid::Named(FeeRate::from_sat_per_kwu(25_000))
+            high.resolved().map(ResolvedRate::sat_per_vb),
+            Some(sat_vb(100))
         );
+
+        let floor = Bid::resolve(Some(sat_vb(1)), estimate, limit);
+        assert_eq!(floor, Bid::Named(sat_vb(1)));
+        assert_eq!(floor.rate(), Some(FeeRate::from_sat_per_kwu(253)));
         assert_eq!(
-            Bid::resolve(Some(sat_vb(1)), estimate, limit),
-            Bid::Named(FeeRate::from_sat_per_kwu(253))
+            floor.resolved().map(ResolvedRate::sat_per_vb),
+            Some(sat_vb(1))
         );
+    }
+
+    #[test]
+    fn an_estimate_rounds_up_to_whole_sat_per_vb_while_a_named_rate_stays_as_given() {
+        assert_eq!(FeeRate::from_sat_per_kwu(253).sat_per_vb_ceil(), sat_vb(2));
+        assert_eq!(FeeRate::from_sat_per_kwu(500).sat_per_vb_ceil(), sat_vb(2));
+        assert_eq!(FeeRate::from_sat_per_kwu(501).sat_per_vb_ceil(), sat_vb(3));
+
+        let limit = MaxOnchainFeeRate::default();
+        let floor_estimate = Bid::resolve(None, FeeRate::from_sat_per_kwu(253), limit);
+        let floor_resolved = floor_estimate.resolved().unwrap();
+        assert_eq!(floor_resolved.sat_per_vb(), sat_vb(2));
+        assert_eq!(floor_resolved.to_string(), "2 sat/vB");
+
+        let named_one = Bid::resolve(Some(sat_vb(1)), FeeRate::from_sat_per_kwu(253), limit);
+        assert_eq!(named_one.rate(), Some(FeeRate::from_sat_per_kwu(253)));
+        let named_resolved = named_one.resolved().unwrap();
+        assert_eq!(named_resolved.sat_per_vb(), sat_vb(1));
+        assert_eq!(named_resolved.to_string(), "1 sat/vB");
     }
 
     #[test]
@@ -352,15 +418,21 @@ mod tests {
                 None if estimate > FeeRate::from(limit) => {
                     prop_assert_eq!(bid, Bid::OverLimit { estimate, limit });
                     prop_assert_eq!(bid.rate(), None);
+                    prop_assert_eq!(bid.resolved(), None);
+                    prop_assert!(estimate.sat_per_vb_ceil() > limit.0);
                 }
                 None => {
                     prop_assert_eq!(bid, Bid::Estimate(estimate));
                     prop_assert_eq!(bid.rate(), Some(estimate));
+                    prop_assert_eq!(
+                        bid.resolved().map(ResolvedRate::sat_per_vb),
+                        Some(estimate.sat_per_vb_ceil())
+                    );
                 }
                 Some(named) => {
-                    let expected = FeeRate::from(named);
-                    prop_assert_eq!(bid, Bid::Named(expected));
-                    prop_assert_eq!(bid.rate(), Some(expected));
+                    prop_assert_eq!(bid, Bid::Named(named));
+                    prop_assert_eq!(bid.rate(), Some(FeeRate::from(named)));
+                    prop_assert_eq!(bid.resolved().map(ResolvedRate::sat_per_vb), Some(named));
                 }
             }
         }

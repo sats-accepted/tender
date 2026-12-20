@@ -204,7 +204,11 @@ rust-lightning: a contribution goes only into a splice its owner initiates.
   lightning-kmp's 2,000 sat cap.
 - A rate on a surface is whole sat/vB. The core holds it as sat/kWu
   (1 sat/vB = 250 sat/kWu), and raises it to LDK's floor of 253 sat/kWu
-  (Evidence).
+  (Evidence). When displayed on a surface, a rate the user named and the
+  limit show exactly as given (a named 1 sat/vB stays 1 even though the
+  core raised it to 253 sat/kWu), while an estimate converted from sat/kWu
+  rounds up (`ceil`), so a shown estimate is never below what would be paid
+  and `fee_over_limit` always shows the estimate above the limit.
 - The maximum rate LDK may accept in negotiation is the bid itself: the
   wallet's contribution joins no other splice, so nothing should raise it.
 - A send bid below the estimate keeps the channel's splice slot busy until
@@ -286,13 +290,21 @@ rust-lightning: a contribution goes only into a splice its owner initiates.
   - `splicing`: what a splice-in adds, from its negotiation until it locks,
     with its `txid` once signed and its confirmations;
   - `unconfirmed`: a deposit with no confirmation, with its `txid`;
-  - `waiting`: confirmed coins waiting while another splice of the wallet's
-    is unlocked.
+  - `waiting`: confirmed coins waiting for the next splice-in to start, or
+    while another splice of the wallet's is unlocked.
+
+  A deposit's confirmed coins can appear in two parts when some are worth at
+  most their input fee (`below_fee`) and the rest are held or waiting.
 - `uncounted` is true when some of the wallet's funds are in neither
   number:
   - funds of a closing or closed channel not yet swept to the on-chain
     wallet;
-  - a splice-in whose record is missing or cannot be decoded (Failure Modes).
+  - a splice-in whose record is missing or cannot be decoded, or any
+    undecodable splice-in record (Failure Modes);
+  - locked on-chain coins with no live splice-in candidate and no
+    `negotiating` record (for example, coins locked before
+    `funding_contributed` whose record is absent, or coins awaiting
+    `DiscardFunding` release), or locked unconfirmed coins.
 
 ### Events
 
@@ -410,9 +422,10 @@ Each names the resource it changed by path: `/balance`, or the send.
     decoded is never marked `interrupted` and never auto-retried;
   - a record that cannot be decoded is left as it is and passed over: it
     never refuses the start, stops the event loop or fails `/balance`. Any
-    live splice-in whose record is missing or cannot be decoded shows in
-    `uncounted`, and any request naming an unreadable send by `id` (read,
-    retry or bump) answers `500` naming it (Failure Modes).
+    live splice-in whose record is missing or cannot be decoded, or any
+    undecodable splice-in record, shows in `uncounted`, and any request
+    naming an unreadable send by `id` (read, retry or bump) answers `500`
+    naming it (Failure Modes).
 - Coins reserved for a splice LDK dropped are freed by LDK Node at start
   (spec 00, Evidence).
 
@@ -512,7 +525,7 @@ Each names the resource it changed by path: `/balance`, or the send.
 | The same, after the LSP has locked at its depth | The channel rests on a funding that will not confirm (inference, as spec 00's double-spend row) | At risk: the LSP's, for what the wallet spent of the deposit over Lightning. The LSP's depth bounds how deep a reorg this needs |
 | The LSP and the wallet start a splice at once (quiescence tie) | Nothing: the LSP's goes first, and the wallet's waits for it | Unaffected |
 | The wallet's records (`tender` namespace) are wiped, LDK Node's store kept | Detected at start: missing `tender / "" / schema_version` beside existing LDK state refuses startup (`TenderNamespaceMissing`, spec 04), blocking on-chain send retries until an explicit recovery action acknowledges ledger loss. Residual undetectable loss: selective deletion of individual `onchain_payments/<id>` keys while `schema_version` remains, or a full store wipe followed by seed-only restore | Custody of existing balances is unaffected, **but** losing `onchain_payments` is a payment-safety failure: reusing a prior `id` after ledger loss can trigger a duplicate on-chain payment, and absence of a transaction on chain cannot exclude a previously signed or in-flight payment (clients must never reuse prior `id`s after ledger loss without independent confirmation) |
-| A splice-in or on-chain send record cannot be decoded | The node still starts and `/balance` still answers; any request naming an unreadable send by `id` (read, retry or bump) answers `500` naming the record, blocking duplicate sends on an ambiguous record, and a live splice-in whose record cannot be decoded shows in `uncounted`, not `pending`, until it locks. Unlocked-splice checks still read LDK's pending splices | Custody unaffected; ambiguous sends are blocked rather than retried |
+| A splice-in or on-chain send record cannot be decoded | The node still starts and `/balance` still answers; any request naming an unreadable send by `id` (read, retry or bump) answers `500` naming the record, blocking duplicate sends on an ambiguous record, and a live splice-in whose record is missing or cannot be decoded, or any undecodable splice-in record (which may be a negotiation not yet in `splice_details`), shows in `uncounted`, not `pending`. Unlocked-splice checks still read LDK's pending splices | Custody unaffected; ambiguous sends are blocked rather than retried |
 | The LSP closes the channel while coins wait to splice in | The coins wait as `no_channel` for the next channel | The wallet's, on chain |
 
 ## Constraints

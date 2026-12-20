@@ -1,9 +1,13 @@
 //! Spec 00, One balance: what the wallet can spend, with what is on its way beside it. Spec 01,
-//! The API: how current the chain view behind a balance is.
+//! The API: how current the chain view behind a balance is. Spec 03, The balance: the pending
+//! parts and `uncounted`.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
-use crate::amount::Msat;
+use crate::amount::{Msat, Sat};
+use crate::fee_rate::{Bid, MaxOnchainFeeRate, SatPerVb};
+use crate::splice_in::{self, Coin, Decision, Hold, MaxSpliceInFeeShare, decide, input_fee};
 
 /// The one balance the user sees.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -75,6 +79,251 @@ pub fn freshness(now: Duration, synced_at: Option<Duration>, max_age: MaxAge) ->
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct SignedSplice<Tx> {
+    pub txid: Tx,
+    pub confirmations: u32,
+}
+
+/// One part of `pending_msat`, carrying why it waits and the fields spec 03 names for that reason.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub enum PendingPart<Tx> {
+    BelowDust {
+        amount: Msat,
+        added: Msat,
+        limit: Msat,
+    },
+    BelowFee {
+        amount: Msat,
+        rate: SatPerVb,
+    },
+    FeeOverLimit {
+        amount: Msat,
+        estimate: SatPerVb,
+        limit: MaxOnchainFeeRate,
+    },
+    FeeOverShare {
+        amount: Msat,
+        fee: Msat,
+        max_share: MaxSpliceInFeeShare,
+    },
+    IncomingPayment {
+        amount: Msat,
+    },
+    NoChannel {
+        amount: Msat,
+    },
+    Splicing {
+        amount: Msat,
+        signed: Option<SignedSplice<Tx>>,
+    },
+    Unconfirmed {
+        amount: Msat,
+        txid: Tx,
+    },
+    Waiting {
+        amount: Msat,
+    },
+}
+
+impl<Tx> PendingPart<Tx> {
+    pub const fn amount(&self) -> Msat {
+        match self {
+            Self::BelowDust { amount, .. }
+            | Self::BelowFee { amount, .. }
+            | Self::FeeOverLimit { amount, .. }
+            | Self::FeeOverShare { amount, .. }
+            | Self::IncomingPayment { amount }
+            | Self::NoChannel { amount }
+            | Self::Splicing { amount, .. }
+            | Self::Unconfirmed { amount, .. }
+            | Self::Waiting { amount } => *amount,
+        }
+    }
+}
+
+/// An unconfirmed deposit output of the on-chain wallet.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct UnconfirmedCoin<Tx> {
+    pub txid: Tx,
+    pub value: Sat,
+}
+
+/// A live splice-in on an open channel whose wallet record decoded.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct LiveSpliceIn<Tx> {
+    pub added: Sat,
+    pub signed: Option<SignedSplice<Tx>>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one flag per spec 03 uncounted cause"
+)]
+pub struct BalanceSnapshot<Tx> {
+    pub spendable: Vec<Msat>,
+    pub incoming_htlcs: Vec<Msat>,
+    pub unconfirmed: Vec<UnconfirmedCoin<Tx>>,
+    /// Precondition: confirmed, unreserved outputs of the on-chain wallet only.
+    pub confirmed: Vec<Sat>,
+    pub live_splice_ins: Vec<LiveSpliceIn<Tx>>,
+    pub channel: splice_in::Channel,
+    pub bid: Bid,
+    pub max_splice_in_fee_share: MaxSpliceInFeeShare,
+    pub has_closing_or_closed_funds: bool,
+    pub has_missing_splice_in_record: bool,
+    pub has_unaccounted_locked_coins: bool,
+    pub has_undecodable_splice_in_record: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ComputedBalance<Tx> {
+    pub balance: Balance,
+    pub pending: Vec<PendingPart<Tx>>,
+    pub uncounted: bool,
+}
+
+fn sum_sats(coins: &[Sat]) -> Msat {
+    total(coins.iter().copied().map(Msat::from))
+}
+
+fn push_below_fee_partition<Tx>(
+    confirmed: &[Sat],
+    bid: Bid,
+    pending: &mut Vec<PendingPart<Tx>>,
+) -> Vec<Sat> {
+    let Some(resolved) = bid.resolved() else {
+        return Vec::new();
+    };
+    let min_coin = input_fee(resolved.fee_rate());
+    let (kept, left_out): (Vec<Sat>, Vec<Sat>) = confirmed
+        .iter()
+        .copied()
+        .partition(|&value| value > min_coin);
+    if !left_out.is_empty() {
+        pending.push(PendingPart::BelowFee {
+            amount: sum_sats(&left_out),
+            rate: resolved.sat_per_vb(),
+        });
+    }
+    kept
+}
+
+fn push_confirmed_parts<Tx>(
+    confirmed: &[Sat],
+    channel: splice_in::Channel,
+    bid: Bid,
+    max_share: MaxSpliceInFeeShare,
+    pending: &mut Vec<PendingPart<Tx>>,
+) {
+    let decision = decide(
+        channel,
+        confirmed
+            .iter()
+            .copied()
+            .map(|value| Coin { id: (), value }),
+        bid,
+        max_share,
+    );
+    match decision {
+        Decision::Hold(Hold::BelowDust { added, limit }) => {
+            let kept = push_below_fee_partition(confirmed, bid, pending);
+            pending.push(PendingPart::BelowDust {
+                amount: sum_sats(&kept),
+                added: Msat::from(added),
+                limit: Msat::from(limit),
+            });
+        }
+        Decision::Hold(Hold::BelowFee { rate }) => {
+            pending.push(PendingPart::BelowFee {
+                amount: sum_sats(confirmed),
+                rate: rate.sat_per_vb(),
+            });
+        }
+        Decision::Hold(Hold::FeeOverLimit { estimate, limit }) => {
+            pending.push(PendingPart::FeeOverLimit {
+                amount: sum_sats(confirmed),
+                estimate: estimate.sat_per_vb_ceil(),
+                limit,
+            });
+        }
+        Decision::Hold(Hold::FeeOverShare { fee, share }) => {
+            let kept = push_below_fee_partition(confirmed, bid, pending);
+            pending.push(PendingPart::FeeOverShare {
+                amount: sum_sats(&kept),
+                fee: Msat::from(fee),
+                max_share: share,
+            });
+        }
+        Decision::Hold(Hold::NoChannel) => {
+            pending.push(PendingPart::NoChannel {
+                amount: sum_sats(confirmed),
+            });
+        }
+        Decision::Hold(Hold::Nothing) => {}
+        Decision::Hold(Hold::Waiting) => {
+            pending.push(PendingPart::Waiting {
+                amount: sum_sats(confirmed),
+            });
+        }
+        Decision::Start { included, .. } => {
+            let _ = push_below_fee_partition(confirmed, bid, pending);
+            let ready = total(included.into_iter().map(|coin| Msat::from(coin.value)));
+            pending.push(PendingPart::Waiting { amount: ready });
+        }
+    }
+}
+
+/// Spec 03, The balance: computes `spendable`, `pending`, and `uncounted` from a node snapshot.
+pub fn compute_balance<Tx: Ord>(snapshot: BalanceSnapshot<Tx>) -> ComputedBalance<Tx> {
+    let incoming = total(snapshot.incoming_htlcs);
+    let mut pending: Vec<PendingPart<Tx>> = (incoming > Msat(0))
+        .then_some(PendingPart::IncomingPayment { amount: incoming })
+        .into_iter()
+        .chain(
+            snapshot
+                .live_splice_ins
+                .into_iter()
+                .map(|splice| PendingPart::Splicing {
+                    amount: Msat::from(splice.added),
+                    signed: splice.signed,
+                }),
+        )
+        .chain(
+            snapshot
+                .unconfirmed
+                .into_iter()
+                .fold(BTreeMap::<Tx, Msat>::new(), |mut acc, coin| {
+                    let entry = acc.entry(coin.txid).or_insert(Msat(0));
+                    *entry = Msat(entry.0.saturating_add(Msat::from(coin.value).0));
+                    acc
+                })
+                .into_iter()
+                .filter(|(_, amount)| *amount > Msat(0))
+                .map(|(txid, amount)| PendingPart::Unconfirmed { amount, txid }),
+        )
+        .collect();
+
+    push_confirmed_parts(
+        &snapshot.confirmed,
+        snapshot.channel,
+        snapshot.bid,
+        snapshot.max_splice_in_fee_share,
+        &mut pending,
+    );
+
+    let balance = Balance::new(snapshot.spendable, pending.iter().map(PendingPart::amount));
+    ComputedBalance {
+        balance,
+        pending,
+        uncounted: snapshot.has_closing_or_closed_funds
+            || snapshot.has_missing_splice_in_record
+            || snapshot.has_unaccounted_locked_coins
+            || snapshot.has_undecodable_splice_in_record,
+    }
+}
+
 /// Saturates, though every bitcoin there will be fits in a `u64` of millisatoshis.
 fn total(amounts: impl IntoIterator<Item = Msat>) -> Msat {
     amounts
@@ -87,9 +336,333 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+    use crate::fee_rate::FeeRate;
+    use crate::splice_in::DUST_LIMIT;
 
     fn secs(secs: u64) -> Duration {
         Duration::from_secs(secs)
+    }
+
+    fn empty_snapshot() -> BalanceSnapshot<&'static str> {
+        BalanceSnapshot {
+            spendable: Vec::new(),
+            incoming_htlcs: Vec::new(),
+            unconfirmed: Vec::new(),
+            confirmed: Vec::new(),
+            live_splice_ins: Vec::new(),
+            channel: splice_in::Channel::Ready,
+            bid: Bid::Estimate(FeeRate::from_sat_per_kwu(500)),
+            max_splice_in_fee_share: MaxSpliceInFeeShare::default(),
+            has_closing_or_closed_funds: false,
+            has_missing_splice_in_record: false,
+            has_unaccounted_locked_coins: false,
+            has_undecodable_splice_in_record: false,
+        }
+    }
+
+    #[test]
+    fn incoming_htlcs_sum_into_one_incoming_payment_part() {
+        let computed = compute_balance(BalanceSnapshot {
+            spendable: vec![Msat(48_000_000)],
+            incoming_htlcs: vec![Msat(5_000), Msat(250)],
+            ..empty_snapshot()
+        });
+        assert_eq!(
+            computed,
+            ComputedBalance {
+                balance: Balance {
+                    spendable: Msat(48_000_000),
+                    pending: Msat(5_250),
+                },
+                pending: vec![PendingPart::IncomingPayment {
+                    amount: Msat(5_250),
+                }],
+                uncounted: false,
+            }
+        );
+    }
+
+    #[test]
+    fn unconfirmed_deposits_group_by_txid_and_are_not_uncounted() {
+        let computed = compute_balance(BalanceSnapshot {
+            unconfirmed: vec![
+                UnconfirmedCoin {
+                    txid: "tx_b",
+                    value: Sat(10_000),
+                },
+                UnconfirmedCoin {
+                    txid: "tx_a",
+                    value: Sat(20_000),
+                },
+                UnconfirmedCoin {
+                    txid: "tx_b",
+                    value: Sat(5_000),
+                },
+            ],
+            ..empty_snapshot()
+        });
+        assert_eq!(computed.balance.pending, Msat(35_000_000));
+        assert_eq!(
+            computed.pending,
+            vec![
+                PendingPart::Unconfirmed {
+                    amount: Msat(20_000_000),
+                    txid: "tx_a",
+                },
+                PendingPart::Unconfirmed {
+                    amount: Msat(15_000_000),
+                    txid: "tx_b",
+                },
+            ]
+        );
+        assert!(!computed.uncounted);
+    }
+
+    #[test]
+    fn live_splice_ins_report_added_amount_and_signed_progress() {
+        let computed = compute_balance(BalanceSnapshot {
+            live_splice_ins: vec![
+                LiveSpliceIn {
+                    added: Sat(49_565),
+                    signed: None,
+                },
+                LiveSpliceIn {
+                    added: Sat(20_000),
+                    signed: Some(SignedSplice {
+                        txid: "splice_tx",
+                        confirmations: 1,
+                    }),
+                },
+            ],
+            ..empty_snapshot()
+        });
+        assert_eq!(computed.balance.pending, Msat(69_565_000));
+        assert_eq!(
+            computed.pending,
+            vec![
+                PendingPart::Splicing {
+                    amount: Msat(49_565_000),
+                    signed: None,
+                },
+                PendingPart::Splicing {
+                    amount: Msat(20_000_000),
+                    signed: Some(SignedSplice {
+                        txid: "splice_tx",
+                        confirmations: 1,
+                    }),
+                },
+            ]
+        );
+        assert!(!computed.uncounted);
+    }
+
+    #[test]
+    fn confirmed_coins_with_no_usable_channel_report_no_channel() {
+        let computed = compute_balance(BalanceSnapshot {
+            channel: splice_in::Channel::Unavailable,
+            confirmed: vec![Sat(50_000)],
+            ..empty_snapshot()
+        });
+        assert_eq!(computed.balance.pending, Msat(50_000_000));
+        assert_eq!(
+            computed.pending,
+            vec![PendingPart::NoChannel {
+                amount: Msat(50_000_000),
+            }]
+        );
+        assert!(!computed.uncounted);
+    }
+
+    #[test]
+    fn confirmed_coins_while_a_splice_is_unlocked_or_before_start_report_waiting() {
+        let busy = compute_balance(BalanceSnapshot {
+            channel: splice_in::Channel::Busy,
+            confirmed: vec![Sat(50_000)],
+            ..empty_snapshot()
+        });
+        assert_eq!(
+            busy.pending,
+            vec![PendingPart::Waiting {
+                amount: Msat(50_000_000),
+            }]
+        );
+        assert!(!busy.uncounted);
+
+        let ready = compute_balance(BalanceSnapshot {
+            channel: splice_in::Channel::Ready,
+            confirmed: vec![Sat(50_000)],
+            ..empty_snapshot()
+        });
+        assert_eq!(
+            ready.pending,
+            vec![PendingPart::Waiting {
+                amount: Msat(50_000_000),
+            }]
+        );
+        assert!(!ready.uncounted);
+    }
+
+    #[test]
+    fn confirmed_coins_over_the_fee_limit_show_ceiled_estimate_above_limit() {
+        let limit = MaxOnchainFeeRate(SatPerVb::new(1).unwrap());
+        let estimate = FeeRate::from_sat_per_kwu(254);
+        let computed = compute_balance(BalanceSnapshot {
+            confirmed: vec![Sat(100_000)],
+            bid: Bid::resolve(None, estimate, limit),
+            ..empty_snapshot()
+        });
+        assert_eq!(
+            computed.pending,
+            vec![PendingPart::FeeOverLimit {
+                amount: Msat(100_000_000),
+                estimate: SatPerVb::new(2).unwrap(),
+                limit,
+            }]
+        );
+    }
+
+    #[test]
+    fn confirmed_coins_at_most_their_input_fee_report_below_fee_with_origin_rate() {
+        let estimate_floor = compute_balance(BalanceSnapshot {
+            confirmed: vec![Sat(69)],
+            bid: Bid::Estimate(FeeRate::from_sat_per_kwu(253)),
+            ..empty_snapshot()
+        });
+        assert_eq!(
+            estimate_floor.pending,
+            vec![PendingPart::BelowFee {
+                amount: Msat(69_000),
+                rate: SatPerVb::new(2).unwrap(),
+            }]
+        );
+
+        let named_one = compute_balance(BalanceSnapshot {
+            confirmed: vec![Sat(69)],
+            bid: Bid::Named(SatPerVb::new(1).unwrap()),
+            ..empty_snapshot()
+        });
+        assert_eq!(
+            named_one.pending,
+            vec![PendingPart::BelowFee {
+                amount: Msat(69_000),
+                rate: SatPerVb::new(1).unwrap(),
+            }]
+        );
+    }
+
+    #[test]
+    fn confirmed_coins_over_fee_share_or_below_dust_partition_below_fee_coins_apart() {
+        let share = MaxSpliceInFeeShare::default();
+        let over_share = compute_balance(BalanceSnapshot {
+            confirmed: vec![Sat(136), Sat(1_449)],
+            bid: Bid::Estimate(FeeRate::from_sat_per_kwu(500)),
+            max_splice_in_fee_share: share,
+            ..empty_snapshot()
+        });
+        assert_eq!(over_share.balance.pending, Msat(1_585_000));
+        assert_eq!(
+            over_share.pending,
+            vec![
+                PendingPart::BelowFee {
+                    amount: Msat(136_000),
+                    rate: SatPerVb::new(2).unwrap(),
+                },
+                PendingPart::FeeOverShare {
+                    amount: Msat(1_449_000),
+                    fee: Msat(435_000),
+                    max_share: share,
+                },
+            ]
+        );
+
+        let below_dust = compute_balance(BalanceSnapshot {
+            confirmed: vec![Sat(69), Sat(766)],
+            bid: Bid::Estimate(FeeRate::from_sat_per_kwu(253)),
+            max_splice_in_fee_share: share,
+            ..empty_snapshot()
+        });
+        assert_eq!(below_dust.balance.pending, Msat(835_000));
+        assert_eq!(
+            below_dust.pending,
+            vec![
+                PendingPart::BelowFee {
+                    amount: Msat(69_000),
+                    rate: SatPerVb::new(2).unwrap(),
+                },
+                PendingPart::BelowDust {
+                    amount: Msat(766_000),
+                    added: Msat(545_000),
+                    limit: Msat::from(DUST_LIMIT),
+                },
+            ]
+        );
+
+        let ready_mixed = compute_balance(BalanceSnapshot {
+            confirmed: vec![Sat(136), Sat(50_000)],
+            bid: Bid::Estimate(FeeRate::from_sat_per_kwu(500)),
+            max_splice_in_fee_share: share,
+            ..empty_snapshot()
+        });
+        assert_eq!(ready_mixed.balance.pending, Msat(50_136_000));
+        assert_eq!(
+            ready_mixed.pending,
+            vec![
+                PendingPart::BelowFee {
+                    amount: Msat(136_000),
+                    rate: SatPerVb::new(2).unwrap(),
+                },
+                PendingPart::Waiting {
+                    amount: Msat(50_000_000),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn uncounted_flags_each_spec_cause_and_nothing_else() {
+        assert!(
+            !compute_balance(BalanceSnapshot {
+                confirmed: vec![Sat(10_000)],
+                unconfirmed: vec![UnconfirmedCoin {
+                    txid: "tx",
+                    value: Sat(5_000),
+                }],
+                ..empty_snapshot()
+            })
+            .uncounted
+        );
+
+        assert!(
+            compute_balance(BalanceSnapshot {
+                has_closing_or_closed_funds: true,
+                ..empty_snapshot()
+            })
+            .uncounted
+        );
+
+        assert!(
+            compute_balance(BalanceSnapshot {
+                has_missing_splice_in_record: true,
+                ..empty_snapshot()
+            })
+            .uncounted
+        );
+
+        assert!(
+            compute_balance(BalanceSnapshot {
+                has_unaccounted_locked_coins: true,
+                ..empty_snapshot()
+            })
+            .uncounted
+        );
+
+        assert!(
+            compute_balance(BalanceSnapshot {
+                has_undecodable_splice_in_record: true,
+                ..empty_snapshot()
+            })
+            .uncounted
+        );
     }
 
     #[test]
@@ -264,6 +837,69 @@ mod tests {
         fn a_balance_never_synced_is_unsynced_at_any_time(now: u64, max_age: u64) {
             let fresh = freshness(secs(now), None, MaxAge(secs(max_age)));
             prop_assert_eq!(fresh, Freshness::Unsynced);
+        }
+
+        #[test]
+        fn pending_msat_always_equals_the_sum_of_its_parts_and_accounts_for_every_confirmed_coin(
+            confirmed in proptest::collection::vec(1..=100_000_u64, 0..6),
+            unconfirmed in proptest::collection::vec((0..3_u8, 1..=100_000_u64), 0..4),
+            incoming in proptest::collection::vec(0..=100_000_u64, 0..3),
+            channel in prop_oneof![
+                Just(splice_in::Channel::Busy),
+                Just(splice_in::Channel::Ready),
+                Just(splice_in::Channel::Unavailable),
+            ],
+            estimate_kwu in 253..=10_000_u64,
+            limit_vb in 1..=30_u64,
+            share_pct in MaxSpliceInFeeShare::MIN..=MaxSpliceInFeeShare::MAX,
+        ) {
+            let limit = MaxOnchainFeeRate(SatPerVb::new(limit_vb).unwrap());
+            let bid = Bid::resolve(None, FeeRate::from_sat_per_kwu(estimate_kwu), limit);
+            let confirmed_sats: Vec<Sat> = confirmed.iter().copied().map(Sat).collect();
+            let computed = compute_balance(BalanceSnapshot {
+                spendable: vec![Msat(1_000_000)],
+                incoming_htlcs: incoming.iter().copied().map(Msat).collect(),
+                unconfirmed: unconfirmed
+                    .iter()
+                    .map(|&(txid, value)| UnconfirmedCoin {
+                        txid,
+                        value: Sat(value),
+                    })
+                    .collect(),
+                confirmed: confirmed_sats.clone(),
+                live_splice_ins: Vec::new(),
+                channel,
+                bid,
+                max_splice_in_fee_share: MaxSpliceInFeeShare::new(share_pct).unwrap(),
+                has_closing_or_closed_funds: false,
+                has_missing_splice_in_record: false,
+                has_unaccounted_locked_coins: false,
+                has_undecodable_splice_in_record: false,
+            });
+            let parts_sum = total(computed.pending.iter().map(PendingPart::amount));
+            prop_assert_eq!(computed.balance.pending, parts_sum);
+            prop_assert!(!computed.uncounted);
+
+            let confirmed_parts_sum = total(computed.pending.iter().filter_map(|part| match part {
+                PendingPart::BelowDust { amount, .. }
+                | PendingPart::BelowFee { amount, .. }
+                | PendingPart::FeeOverLimit { amount, .. }
+                | PendingPart::FeeOverShare { amount, .. }
+                | PendingPart::NoChannel { amount }
+                | PendingPart::Waiting { amount } => Some(*amount),
+                PendingPart::IncomingPayment { .. }
+                | PendingPart::Splicing { .. }
+                | PendingPart::Unconfirmed { .. } => None,
+            }));
+            prop_assert_eq!(
+                confirmed_parts_sum,
+                total(confirmed_sats.into_iter().map(Msat::from))
+            );
+            for part in &computed.pending {
+                if let PendingPart::FeeOverLimit { estimate, limit, .. } = part {
+                    prop_assert!(*estimate > limit.0);
+                }
+            }
         }
     }
 }

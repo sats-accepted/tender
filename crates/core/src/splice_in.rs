@@ -5,7 +5,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use crate::amount::Sat;
-use crate::fee_rate::{Bid, FeeRate, MaxOnchainFeeRate};
+use crate::fee_rate::{Bid, FeeRate, MaxOnchainFeeRate, ResolvedRate};
 
 // rust-lightning 8653ce2e1: 42 common (interactivetxs.rs:58) + 172 P2WSH out + 384 old funding in (chan_utils.rs:134-150).
 const BASE_WEIGHT_WU: u64 = 598;
@@ -142,7 +142,7 @@ pub enum Hold {
     /// What the splice-in would add after fees is below LDK Node's dust limit.
     BelowDust { added: Sat, limit: Sat },
     /// Every confirmed coin is worth at most its own input fee at `rate`.
-    BelowFee { rate: FeeRate },
+    BelowFee { rate: ResolvedRate },
     /// The fee-rate estimate is over the wallet's limit.
     FeeOverLimit {
         estimate: FeeRate,
@@ -174,7 +174,11 @@ impl fmt::Display for Hold {
                 write!(f, "every confirmed coin is at most its input fee at {rate}")
             }
             Self::FeeOverLimit { estimate, limit } => {
-                write!(f, "fee estimate {estimate} is over the limit of {limit}")
+                write!(
+                    f,
+                    "fee estimate {} is over the limit of {limit}",
+                    estimate.sat_per_vb_ceil()
+                )
             }
             Self::FeeOverShare { fee, share } => {
                 write!(f, "splice fee {fee} is over {share} of the coins")
@@ -232,19 +236,21 @@ pub fn decide<T>(
         Channel::Ready => {}
         Channel::Unavailable => return Decision::Hold(Hold::NoChannel),
     }
-    let rate = match bid {
-        Bid::Estimate(rate) | Bid::Named(rate) => rate,
+    let resolved = match bid {
+        Bid::Estimate(rate) => ResolvedRate::Estimate(rate),
+        Bid::Named(rate) => ResolvedRate::Named(rate),
         Bid::OverLimit { estimate, limit } => {
             return Decision::Hold(Hold::FeeOverLimit { estimate, limit });
         }
     };
+    let rate = resolved.fee_rate();
     let min_coin = input_fee(rate);
     let kept: Vec<Coin<T>> = coins
         .into_iter()
         .filter(|coin| coin.value > min_coin)
         .collect();
     if kept.is_empty() {
-        return Decision::Hold(Hold::BelowFee { rate });
+        return Decision::Hold(Hold::BelowFee { rate: resolved });
     }
     let fee_sats = splice_fee_sats(kept.len(), rate);
     let total: u128 = kept.iter().map(|coin| u128::from(coin.value.0)).sum();
@@ -390,6 +396,7 @@ mod tests {
         let limit = MaxOnchainFeeRate::default();
         let estimate = FeeRate::from_sat_per_kwu(6_251);
         let bid = Bid::resolve(None, estimate, limit);
+        let held = Hold::FeeOverLimit { estimate, limit };
         assert_eq!(
             decide(
                 Channel::Ready,
@@ -397,7 +404,11 @@ mod tests {
                 bid,
                 MaxSpliceInFeeShare::default(),
             ),
-            Decision::Hold(Hold::FeeOverLimit { estimate, limit })
+            Decision::Hold(held)
+        );
+        assert_eq!(
+            held.to_string(),
+            "fee estimate 26 sat/vB is over the limit of 25 sat/vB"
         );
     }
 
@@ -445,6 +456,9 @@ mod tests {
     fn when_every_coin_is_at_most_its_input_fee_the_splice_holds_with_below_fee() {
         let rate = FeeRate::from_sat_per_kwu(253);
         assert_eq!(input_fee(rate), Sat(69));
+        let held = Hold::BelowFee {
+            rate: ResolvedRate::Estimate(rate),
+        };
         assert_eq!(
             decide(
                 Channel::Ready,
@@ -452,7 +466,11 @@ mod tests {
                 Bid::Estimate(rate),
                 MaxSpliceInFeeShare::default(),
             ),
-            Decision::Hold(Hold::BelowFee { rate })
+            Decision::Hold(held)
+        );
+        assert_eq!(
+            held.to_string(),
+            "every confirmed coin is at most its input fee at 2 sat/vB"
         );
     }
 
@@ -697,9 +715,9 @@ mod tests {
                 }
                 Decision::Hold(Hold::BelowFee { rate }) => {
                     prop_assert_eq!(channel, Channel::Ready);
-                    prop_assert_eq!(bid.rate(), Some(rate));
+                    prop_assert_eq!(bid.resolved(), Some(rate));
                     prop_assert!(!coins.is_empty());
-                    prop_assert!(coins.iter().all(|c| c.value <= input_fee(rate)));
+                    prop_assert!(coins.iter().all(|c| c.value <= input_fee(rate.fee_rate())));
                 }
                 Decision::Hold(Hold::FeeOverLimit { estimate, limit }) => {
                     prop_assert_eq!(channel, Channel::Ready);

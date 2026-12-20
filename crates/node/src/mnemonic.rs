@@ -1,4 +1,5 @@
-//! Spec 02, The mnemonic: the wallet's one secret, and its file in the data dir.
+//! Spec 02, The mnemonic: the wallet's one secret, and its file in the data dir. Spec 05, Store
+//! identity: the VSS `store_id` derived from it.
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions, Permissions};
@@ -9,7 +10,14 @@ use std::str::FromStr;
 use std::sync::OnceLock;
 
 use ldk_node::bip39::{self, Language, WordCount};
+use ldk_node::bitcoin::NetworkKind;
+use ldk_node::bitcoin::bip32::{self, ChildNumber, Xpriv};
+use ldk_node::bitcoin::hashes::hmac::{Hmac, HmacEngine};
+use ldk_node::bitcoin::hashes::{Hash, HashEngine, sha256};
+use ldk_node::bitcoin::hex::DisplayHex;
+use ldk_node::bitcoin::secp256k1::Secp256k1;
 use ldk_node::entropy::NodeEntropy;
+use tender_core::network::Network;
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use crate::NetworkDir;
@@ -23,6 +31,11 @@ const TEMP: &str = "mnemonic.tmp";
 const RAW_SEED: &str = "seed";
 /// Maximum mnemonic file bytes read; a 24-word English phrase with newline is under 256 bytes.
 const MAX_FILE: usize = 4096;
+/// LDK Node's `VSS_HARDENED_CHILD_INDEX` (`src/io/vss_store.rs:79` at `1567da0`): its VSS keys
+/// come from the private key at BIP32 `m/877'`.
+const VSS_CHILD: ChildNumber = ChildNumber::Hardened { index: 877 };
+/// What spec 05 hashes before the network's name.
+const STORE_ID_TAG: &[u8] = b"tender-vss-store-id-v1:";
 
 /// A BIP39 mnemonic in English. Its `Debug` shows no word or seed byte, it has no `Display`, and
 /// both its phrase and lazily derived BIP39 seed are zeroized on drop.
@@ -77,6 +90,36 @@ pub enum PhraseError {
     UnknownWord { position: usize },
     #[error("it has {count} words; a mnemonic has 12, 15, 18, 21 or 24")]
     WordCount { count: usize },
+}
+
+/// A VSS `store_id` as spec 05 derives it: 64 lowercase hex characters. Not secret: the client
+/// sends it with every request, and an HMAC's output shows nothing of its key.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VssStoreId(String);
+
+impl VssStoreId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for VssStoreId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Why the mnemonic's seed gives no VSS `store_id`; it names no seed or key byte.
+#[derive(Debug, thiserror::Error)]
+pub enum VssStoreIdError {
+    /// What `Xpriv::derive_priv` returned for `m/877'`. bitcoin 0.32.102 returns only
+    /// `MaximumDepthExceeded` (`src/bip32.rs:650`); `:643-646` panics on an invalid `IL` or child.
+    #[error("deriving the VSS store_id: deriving m/877' from the master key failed")]
+    Derivation(#[source] bip32::Error),
+    /// The seed's BIP32 master key is not a valid secret key, which LDK Node's
+    /// `VssStoreBuilder` refuses too (`KeyDerivationFailed`).
+    #[error("deriving the VSS store_id: the seed gives no BIP32 master key")]
+    MasterKey(#[source] bip32::Error),
 }
 
 impl FromStr for Mnemonic {
@@ -300,13 +343,51 @@ impl Mnemonic {
         })
     }
 
+    /// The mnemonic's BIP39 seed, with no passphrase.
+    fn seed(&self) -> &[u8; 64] {
+        self.seed_with(|phrase| phrase.to_seed_normalized(""))
+    }
+
     /// The node's entropy: the mnemonic's BIP39 seed, with no passphrase, derived lazily once and
     /// kept zeroized alongside the phrase. Its `Debug` and `Display` show none of it (spec 01,
     /// Evidence; spec 02, Evidence).
     pub fn entropy(&self) -> NodeEntropy {
         // LDK Node `f6de704` (`src/entropy.rs:48-60`): `NodeEntropy` is `Copy` without `Zeroize`,
         // so cache the zeroized seed bytes and construct `NodeEntropy` via `from_seed_bytes`.
-        NodeEntropy::from_seed_bytes(*self.seed_with(|phrase| phrase.to_seed_normalized("")))
+        NodeEntropy::from_seed_bytes(*self.seed())
+    }
+
+    /// The VSS `store_id` of this mnemonic's wallet on `network` (spec 05, Store identity):
+    /// HMAC-SHA256, keyed by the private key at BIP32 `m/877'` of the seed [`Mnemonic::entropy`]
+    /// gives LDK Node, over `"tender-vss-store-id-v1:"` and the network's name.
+    ///
+    /// # Errors
+    ///
+    /// The seed gives no BIP32 master key. [`VssStoreIdError::Derivation`] carries only bitcoin's
+    /// depth overflow, which `m/877'` of a master never hits.
+    ///
+    /// # Panics
+    ///
+    /// bitcoin 0.32.102 panics where `IL` (even zero, which BIP 32 accepts) or the child is no
+    /// secret key (`src/bip32.rs:643-646`), odds below 2^-127; LDK Node's builder panics too.
+    pub fn vss_store_id(&self, network: Network) -> Result<VssStoreId, VssStoreIdError> {
+        let secp = Secp256k1::signing_only();
+        // BIP 32, "Master key generation": no network enters the key; `NetworkKind` sets only
+        // the serialized version, so LDK Node's `Xpriv::new_master(network, ..)` gives these bytes.
+        let mut master = Xpriv::new_master(NetworkKind::Test, self.seed())
+            .map_err(VssStoreIdError::MasterKey)?;
+        let derived = master.derive_priv(&secp, &[VSS_CHILD]);
+        // Erases both `private_key`s and `key` only, not chain codes or HMAC pads. bitcoin copies
+        // the master (`bip32.rs:613`); secp256k1 0.29.100 warns of other copies (`macros.rs:67-75`).
+        master.private_key.non_secure_erase();
+        let mut vss = derived.map_err(VssStoreIdError::Derivation)?;
+        let key = Zeroizing::new(vss.private_key.secret_bytes());
+        vss.private_key.non_secure_erase();
+        let mut engine = HmacEngine::<sha256::Hash>::new(&*key);
+        engine.input(STORE_ID_TAG);
+        engine.input(network.dir().as_bytes());
+        let id = Hmac::<sha256::Hash>::from_engine(engine);
+        Ok(VssStoreId(id.to_byte_array().to_lower_hex_string()))
     }
 
     /// Writes the mnemonic into `data_dir`, holding its lock, if the data dir is missing or
@@ -389,6 +470,8 @@ impl Mnemonic {
 
 #[cfg(test)]
 mod tests {
+    use ldk_node::bitcoin::secp256k1::SecretKey;
+
     use super::*;
     use crate::temp_data_dir::TempDataDir;
 
@@ -397,6 +480,75 @@ mod tests {
 
     fn vector() -> Mnemonic {
         VECTOR.parse().unwrap()
+    }
+
+    /// [`VECTOR`]'s store ids, computed apart from this code with Python's standard library:
+    /// PBKDF2-HMAC-SHA512 for the BIP39 seed, HMAC-SHA512 and modular addition for BIP32's master
+    /// key and `m/877'` (checked against BIP 32 test vector 1's `m/0H`), then spec 05's HMAC.
+    fn expected_store_id(network: Network) -> &'static str {
+        match network {
+            Network::Regtest => "83b333550d9f63df8caef777aa8d6aa9de2fd9254e3607c28d73181bf23be360",
+            Network::Signet => "547a72af3659bd1d06738373425c6c063f65415efb183be8e8fa2c4502388206",
+        }
+    }
+
+    #[test]
+    fn the_vss_store_id_is_spec_05s_derivation_as_an_independent_vector_has_it() {
+        for network in Network::ALL {
+            let id = vector().vss_store_id(network).unwrap();
+            assert_eq!(id.as_str(), expected_store_id(network), "{network}");
+            assert_eq!(id.to_string(), expected_store_id(network), "{network}");
+        }
+    }
+
+    #[test]
+    fn a_vss_store_id_is_64_lowercase_hex_and_differs_by_network() {
+        let ids: Vec<VssStoreId> = Network::ALL
+            .into_iter()
+            .map(|network| vector().vss_store_id(network).unwrap())
+            .collect();
+        for id in &ids {
+            assert_eq!(id.as_str().len(), 64, "{id}");
+            assert!(
+                id.as_str()
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "{id}"
+            );
+        }
+        let distinct: std::collections::BTreeSet<&str> =
+            ids.iter().map(VssStoreId::as_str).collect();
+        assert_eq!(distinct.len(), ids.len());
+    }
+
+    #[test]
+    fn a_vss_store_id_error_names_no_key_material() {
+        // What `new_master`'s `?` makes of a seed whose master key is zero or over the order.
+        let master =
+            bip32::Error::from(SecretKey::from_slice(&[0; 32]).expect_err("zero is no secret key"));
+        let mut deep = Xpriv::new_master(NetworkKind::Test, &[7; 64]).unwrap();
+        deep.depth = u8::MAX;
+        let derivation = deep
+            .derive_priv(&Secp256k1::signing_only(), &[VSS_CHILD])
+            .expect_err("no child below depth 255");
+        for (error, step, debug) in [
+            (
+                VssStoreIdError::Derivation(derivation),
+                "deriving m/877' from the master key failed",
+                "Derivation(MaximumDepthExceeded)",
+            ),
+            (
+                VssStoreIdError::MasterKey(master),
+                "the seed gives no BIP32 master key",
+                "MasterKey(Secp256k1(InvalidSecretKey))",
+            ),
+        ] {
+            assert_eq!(
+                error.to_string(),
+                format!("deriving the VSS store_id: {step}")
+            );
+            assert_eq!(format!("{error:?}"), debug);
+        }
     }
 
     #[test]

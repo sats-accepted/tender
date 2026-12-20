@@ -105,7 +105,8 @@ two keyspaces and double `VssStore` internal runtimes and connections.
   network)` encoded as 64 lowercase ASCII hex characters (within `vss-server`'s
   120-character `store_id` column limit, Evidence). Including `network` keeps
   networks distinct even though BIP32 master bytes do not vary by network
-  (spec 02).
+  (spec 02). The library derives it from the mnemonic and the network, so no
+  embedder repeats the derivation.
 - **Authentication**: the daemon authenticates with `SigsAuth` (`m/877'/139'`,
   secp256k1 signature header; `vss-server`'s `SignatureValidatingAuthorizer`
   sets `user_token` to the 66-hex compressed pubkey and requires client clock
@@ -566,6 +567,24 @@ rust-lightning fork `8653ce2e1` (pinned by `cc477bc`), `vss-server`
     (`src/client.rs:117-155`) resend request bodies without per-key sequence
     guards (`postgres_store.rs:391-415, 479-489`). Its doc comment (`:1002-1004`)
     warns unrecoverable persistence failure panics LDK.
+- **The library's `store_id`** (read 2026-12-21, LDK Node `1567da0`):
+  `VssStoreBuilder::build_with_header_provider` (`src/io/vss_store.rs:1108-1123`,
+  as `:1012-1029` and `:1055-1072`) takes `vss_seed_bytes` from
+  `Xpriv::new_master(network, node_entropy.to_seed_bytes())` derived at
+  `m/877'`, and `NodeEntropy::to_seed_bytes` is `pub(crate)`
+  (`src/entropy.rs:62`), so an embedder cannot read the seed back from a
+  `NodeEntropy`. `tender_node::Mnemonic::vss_store_id` derives the id from the
+  same BIP39 seed (no passphrase) that `Mnemonic::entropy` gives LDK Node. Its
+  test pins the ids of BIP39's first English vector's mnemonic (`abandon` x11
+  `about`) with an empty passphrase, not the vector's `TREZOR` seed:
+  regtest `83b333550d9f63df8caef777aa8d6aa9de2fd9254e3607c28d73181bf23be360`,
+  signet `547a72af3659bd1d06738373425c6c063f65415efb183be8e8fa2c4502388206`.
+  They were computed apart from the code with Python's standard library
+  (PBKDF2-HMAC-SHA512 for the seed; HMAC-SHA512 keyed `"Bitcoin seed"` and
+  `(IL + k) mod n` for the master key and `m/877'`; then this section's
+  HMAC-SHA256), whose BIP32 steps reproduce BIP 32 test vector 1's `m/0H`
+  private key (`edb2e14f…a0afea`, from its `ext prv`; bkb
+  `bkb_lookup_bip 32`).
 - **LDK Node startup wind-down, quiescence, empty store and `PostgresStore`
   lease** (`cc477bc`):
   - `Node::start` (`src/lib.rs:319-329, 466-490, 595-601`) winds down partial

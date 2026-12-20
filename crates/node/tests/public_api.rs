@@ -14,7 +14,8 @@ use tender_node::{
     PayError, Payment, PaymentHash, PaymentSizes, PendingPart, Ppm, PublicKey, QuoteRefusal,
     ReceiveError, RecordDecodeError, Refusal, RgsTimeout, RgsUrl, ScanError, SendEnd, SendState,
     Settings, SignedSplice, SocketAddress, SocketAddressParseError, SpliceInError, SpliceInFailure,
-    StartError, ToSelfDelay, TxPrevoutBudget, Wallet, WalletEvent, bip39, bitcoin, ldk_network,
+    StartError, ToSelfDelay, TxPrevoutBudget, VssStoreId, VssStoreIdError, Wallet, WalletEvent,
+    bip39, bitcoin, ldk_network,
 };
 
 fn match_public_errors(
@@ -169,6 +170,11 @@ fn settings_and_public_api_types_are_accessible_from_tender_node_alone() {
 
     let mnemonic = Mnemonic::from_entropy(&[0_u8; 16]).unwrap();
     let _entropy: NodeEntropy = mnemonic.entropy();
+    let store_id: Result<VssStoreId, VssStoreIdError> = mnemonic.vss_store_id(Network::Regtest);
+    assert_eq!(
+        store_id.unwrap().as_str(),
+        "83b333550d9f63df8caef777aa8d6aa9de2fd9254e3607c28d73181bf23be360"
+    );
 
     let balance = Balance {
         spendable: Msat(1_000),

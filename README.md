@@ -56,6 +56,9 @@ so starts with `Wallet::start_with_store`:
 tender-node = { git = "https://github.com/sats-accepted/tender", rev = "<commit>", default-features = false, features = ["storage-vss"] }
 ```
 
+Such an app builds its `VssStoreBuilder` with the `store_id` that
+`Mnemonic::vss_store_id` gives.
+
 Cargo reads `[patch]` only from the root of the workspace it builds, so
 the app's root `Cargo.toml` needs every `[patch.crates-io]` entry in this
 repository's root `Cargo.toml` but `tender-workspace-hack`'s: LDK Node's

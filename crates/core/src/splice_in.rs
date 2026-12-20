@@ -1,11 +1,12 @@
 //! Spec 03, Addresses and deposits: when to splice in confirmed on-chain coins, which coins to
-//! include, and why a splice-in is held.
+//! include, and why a splice-in is held. Spec 03, Events: when a hold is new.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::str::FromStr;
 
-use crate::amount::Sat;
-use crate::fee_rate::{Bid, FeeRate, MaxOnchainFeeRate, ResolvedRate};
+use crate::amount::{Msat, Sat};
+use crate::fee_rate::{Bid, FeeRate, MaxOnchainFeeRate, ResolvedRate, SatPerVb};
 
 // rust-lightning 8653ce2e1: 42 common (interactivetxs.rs:58) + 172 P2WSH out + 384 old funding in (chan_utils.rs:134-150).
 const BASE_WEIGHT_WU: u64 = 598;
@@ -220,6 +221,15 @@ fn splice_fee_sats(coin_count: usize, rate: FeeRate) -> u128 {
         .div_ceil(1_000)
 }
 
+/// The coins worth more than their own input fee at `rate`.
+fn kept<T>(coins: impl IntoIterator<Item = Coin<T>>, rate: FeeRate) -> Vec<Coin<T>> {
+    let min_coin = input_fee(rate);
+    coins
+        .into_iter()
+        .filter(|coin| coin.value > min_coin)
+        .collect()
+}
+
 /// Precondition: `coins` contains only confirmed, unreserved outputs of the on-chain wallet.
 pub fn decide<T>(
     channel: Channel,
@@ -244,11 +254,7 @@ pub fn decide<T>(
         }
     };
     let rate = resolved.fee_rate();
-    let min_coin = input_fee(rate);
-    let kept: Vec<Coin<T>> = coins
-        .into_iter()
-        .filter(|coin| coin.value > min_coin)
-        .collect();
+    let kept = kept(coins, rate);
     if kept.is_empty() {
         return Decision::Hold(Hold::BelowFee { rate: resolved });
     }
@@ -278,12 +284,133 @@ pub fn decide<T>(
     }
 }
 
+/// What `splice_in_held` reports: the `pending` part of coins held over the fee-rate limit or the
+/// splice-in fee share as it was when the hold began; `/balance` holds the live one (spec 03).
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum HeldPart {
+    FeeOverLimit {
+        amount: Msat,
+        estimate: SatPerVb,
+        limit: MaxOnchainFeeRate,
+    },
+    FeeOverShare {
+        amount: Msat,
+        fee: Msat,
+        max_share: MaxSpliceInFeeShare,
+    },
+}
+
+/// Which hold a [`HeldPart`] reports; with the held coins, it names one hold.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HeldReason {
+    FeeOverLimit,
+    FeeOverShare,
+}
+
+impl HeldPart {
+    const fn reason(&self) -> HeldReason {
+        match self {
+            Self::FeeOverLimit { .. } => HeldReason::FeeOverLimit,
+            Self::FeeOverShare { .. } => HeldReason::FeeOverShare,
+        }
+    }
+}
+
+/// Coins held over the fee-rate limit or the splice-in fee share, and the part they show as.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FeeHold<T> {
+    coins: BTreeSet<T>,
+    part: HeldPart,
+}
+
+impl<T: Copy + Ord> FeeHold<T> {
+    fn new<'a>(
+        coins: impl IntoIterator<Item = &'a Coin<T>>,
+        part: impl FnOnce(Msat) -> HeldPart,
+    ) -> Self
+    where
+        T: 'a,
+    {
+        let (coins, amount) =
+            coins
+                .into_iter()
+                .fold((BTreeSet::new(), Msat(0)), |(mut ids, amount), coin| {
+                    ids.insert(coin.id);
+                    (ids, Msat(amount.0.saturating_add(Msat::from(coin.value).0)))
+                });
+        Self {
+            coins,
+            part: part(amount),
+        }
+    }
+}
+
+/// Spec 03, Events: the fee hold `decision` puts on `coins` at `bid`, if it is one.
+///
+/// Precondition: `decision` is what [`decide`] returned for `coins` and `bid`.
+pub fn fee_hold<T: Copy + Ord>(
+    decision: &Decision<T>,
+    coins: &[Coin<T>],
+    bid: Bid,
+) -> Option<FeeHold<T>> {
+    match *decision {
+        Decision::Hold(Hold::FeeOverLimit { estimate, limit }) => {
+            Some(FeeHold::new(coins, |amount| HeldPart::FeeOverLimit {
+                amount,
+                estimate: estimate.sat_per_vb_ceil(),
+                limit,
+            }))
+        }
+        Decision::Hold(Hold::FeeOverShare { fee, share }) => {
+            let held = kept(coins.iter().copied(), bid.rate()?);
+            Some(FeeHold::new(&held, |amount| HeldPart::FeeOverShare {
+                amount,
+                fee: Msat::from(fee),
+                max_share: share,
+            }))
+        }
+        Decision::Hold(
+            Hold::BelowDust { .. }
+            | Hold::BelowFee { .. }
+            | Hold::NoChannel
+            | Hold::Nothing
+            | Hold::Waiting,
+        )
+        | Decision::Start { .. } => None,
+    }
+}
+
+/// The last fee hold, by reason and held coins; empty at start and kept in memory only.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LastHold<T>(Option<(HeldReason, BTreeSet<T>)>);
+
+impl<T> Default for LastHold<T> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<T: Ord> LastHold<T> {
+    /// Spec 03, Events: the part to raise when `now` begins a new hold, else `None`. A hold is new
+    /// when its reason or held coins differ from the last decision's, or that one held nothing.
+    pub fn observe(&mut self, now: Option<FeeHold<T>>) -> Option<HeldPart> {
+        let Some(FeeHold { coins, part }) = now else {
+            self.0 = None;
+            return None;
+        };
+        let hold = (part.reason(), coins);
+        let new = self.0.as_ref() != Some(&hold);
+        self.0 = Some(hold);
+        new.then_some(part)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
 
     use super::*;
-    use crate::fee_rate::SatPerVb;
+    use crate::balance::{BalanceSnapshot, PendingPart, compute_balance};
 
     fn coin(id: u32, sats: u64) -> Coin<u32> {
         Coin {
@@ -799,6 +926,297 @@ mod tests {
                     }
                 );
             }
+        }
+    }
+
+    fn held(channel: Channel, coins: &[Coin<u32>], bid: Bid) -> Option<FeeHold<u32>> {
+        let decision = decide(
+            channel,
+            coins.iter().copied(),
+            bid,
+            MaxSpliceInFeeShare::default(),
+        );
+        fee_hold(&decision, coins, bid)
+    }
+
+    fn over_share(amount_sats: u64, fee_sats: u64) -> HeldPart {
+        HeldPart::FeeOverShare {
+            amount: Msat::from(Sat(amount_sats)),
+            fee: Msat::from(Sat(fee_sats)),
+            max_share: MaxSpliceInFeeShare::default(),
+        }
+    }
+
+    fn over_limit_bid(kwu: u64) -> Bid {
+        Bid::resolve(
+            None,
+            FeeRate::from_sat_per_kwu(kwu),
+            MaxOnchainFeeRate::default(),
+        )
+    }
+
+    #[test]
+    fn a_fee_hold_is_raised_once_per_hold_not_once_per_block() {
+        let mut last = LastHold::default();
+        let coins = [coin(1, 600)];
+        assert_eq!(
+            last.observe(held(Channel::Ready, &coins, estimate_bid(253))),
+            Some(over_share(600, 221))
+        );
+        assert_eq!(
+            last.observe(held(Channel::Ready, &coins, estimate_bid(253))),
+            None
+        );
+        assert_eq!(
+            held(Channel::Ready, &coins, estimate_bid(300)).map(|hold| hold.part),
+            Some(over_share(600, 261))
+        );
+        assert_eq!(
+            last.observe(held(Channel::Ready, &coins, estimate_bid(300))),
+            None
+        );
+
+        let mut last = LastHold::default();
+        assert_eq!(
+            last.observe(held(Channel::Ready, &coins, over_limit_bid(6_251))),
+            Some(HeldPart::FeeOverLimit {
+                amount: Msat(600_000),
+                estimate: SatPerVb::new(26).unwrap(),
+                limit: MaxOnchainFeeRate::default(),
+            })
+        );
+        assert_eq!(
+            last.observe(held(Channel::Ready, &coins, over_limit_bid(7_000))),
+            None
+        );
+    }
+
+    #[test]
+    fn a_new_hold_begins_when_the_held_coins_change() {
+        let mut last = LastHold::default();
+        let one = [coin(1, 600)];
+        let two = [coin(1, 600), coin(2, 100)];
+        assert_eq!(
+            last.observe(held(Channel::Ready, &one, estimate_bid(253))),
+            Some(over_share(600, 221))
+        );
+        assert_eq!(
+            last.observe(held(Channel::Ready, &two, estimate_bid(253))),
+            Some(over_share(700, 289))
+        );
+        assert_eq!(
+            last.observe(held(Channel::Ready, &one, estimate_bid(253))),
+            Some(over_share(600, 221))
+        );
+        let other = [coin(3, 600)];
+        assert_eq!(
+            last.observe(held(Channel::Ready, &other, estimate_bid(253))),
+            Some(over_share(600, 221))
+        );
+    }
+
+    #[test]
+    fn a_new_hold_begins_when_its_reason_changes() {
+        let mut last = LastHold::default();
+        let coins = [coin(1, 600)];
+        assert_eq!(
+            last.observe(held(Channel::Ready, &coins, estimate_bid(253))),
+            Some(over_share(600, 221))
+        );
+        assert_eq!(
+            last.observe(held(Channel::Ready, &coins, over_limit_bid(6_251))),
+            Some(HeldPart::FeeOverLimit {
+                amount: Msat(600_000),
+                estimate: SatPerVb::new(26).unwrap(),
+                limit: MaxOnchainFeeRate::default(),
+            })
+        );
+        assert_eq!(
+            last.observe(held(Channel::Ready, &coins, estimate_bid(253))),
+            Some(over_share(600, 221))
+        );
+    }
+
+    fn other_decisions() -> [Decision<u32>; 6] {
+        let rate = FeeRate::from_sat_per_kwu(253);
+        [
+            Decision::Hold(Hold::BelowDust {
+                added: Sat(379),
+                limit: DUST_LIMIT,
+            }),
+            Decision::Hold(Hold::BelowFee {
+                rate: ResolvedRate::Estimate(rate),
+            }),
+            Decision::Hold(Hold::NoChannel),
+            Decision::Hold(Hold::Nothing),
+            Decision::Hold(Hold::Waiting),
+            Decision::Start {
+                included: vec![coin(1, 600)],
+                max_fee: Sat(221),
+                rate,
+            },
+        ]
+    }
+
+    #[test]
+    fn only_holds_over_the_fee_limit_or_share_are_raised() {
+        let coins = [coin(1, 600)];
+        for decision in other_decisions() {
+            assert_eq!(
+                fee_hold(&decision, &coins, estimate_bid(253)),
+                None,
+                "{decision:?}"
+            );
+            assert_eq!(
+                LastHold::default().observe(fee_hold(&decision, &coins, estimate_bid(253))),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn a_hold_ends_when_its_coins_start_a_splice_or_wait_for_another_reason() {
+        let coins = [coin(1, 600)];
+        for decision in other_decisions() {
+            let mut last = LastHold::default();
+            assert_eq!(
+                last.observe(held(Channel::Ready, &coins, estimate_bid(253))),
+                Some(over_share(600, 221))
+            );
+            assert_eq!(
+                last.observe(fee_hold(&decision, &coins, estimate_bid(253))),
+                None
+            );
+            assert_eq!(
+                last.observe(held(Channel::Ready, &coins, estimate_bid(253))),
+                Some(over_share(600, 221)),
+                "after {decision:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_hold_still_in_place_at_a_restart_is_raised_again() {
+        let coins = [coin(1, 600)];
+        let mut before = LastHold::default();
+        assert_eq!(
+            before.observe(held(Channel::Ready, &coins, estimate_bid(253))),
+            Some(over_share(600, 221))
+        );
+        assert_eq!(
+            before.observe(held(Channel::Ready, &coins, estimate_bid(253))),
+            None
+        );
+        let mut after = LastHold::default();
+        assert_eq!(
+            after.observe(held(Channel::Ready, &coins, estimate_bid(253))),
+            Some(over_share(600, 221))
+        );
+    }
+
+    #[test]
+    fn a_coin_worth_at_most_its_input_fee_joins_no_hold_over_the_fee_share() {
+        let one = [coin(1, 600)];
+        let with_small = [coin(1, 600), coin(2, 69)];
+        assert_eq!(
+            held(Channel::Ready, &with_small, estimate_bid(253)),
+            Some(FeeHold {
+                coins: BTreeSet::from([1]),
+                part: over_share(600, 221),
+            })
+        );
+        let mut last = LastHold::default();
+        assert_eq!(
+            last.observe(held(Channel::Ready, &one, estimate_bid(253))),
+            Some(over_share(600, 221))
+        );
+        assert_eq!(
+            last.observe(held(Channel::Ready, &with_small, estimate_bid(253))),
+            None
+        );
+    }
+
+    fn pending_part(part: HeldPart) -> PendingPart<u8> {
+        match part {
+            HeldPart::FeeOverLimit {
+                amount,
+                estimate,
+                limit,
+            } => PendingPart::FeeOverLimit {
+                amount,
+                estimate,
+                limit,
+            },
+            HeldPart::FeeOverShare {
+                amount,
+                fee,
+                max_share,
+            } => PendingPart::FeeOverShare {
+                amount,
+                fee,
+                max_share,
+            },
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn a_raised_hold_reports_the_pending_part_the_balance_shows_when_the_hold_begins(
+            coins in any_coins(),
+            bid in any_bid(),
+            share in any_share(),
+        ) {
+            let decision = decide(Channel::Ready, coins.clone(), bid, share);
+            let raised = LastHold::default().observe(fee_hold(&decision, &coins, bid));
+            prop_assert_eq!(
+                raised.is_some(),
+                matches!(
+                    decision,
+                    Decision::Hold(Hold::FeeOverLimit { .. } | Hold::FeeOverShare { .. })
+                )
+            );
+            let computed = compute_balance(BalanceSnapshot::<u8> {
+                spendable: Vec::new(),
+                incoming_htlcs: Vec::new(),
+                unconfirmed: Vec::new(),
+                confirmed: coins.iter().map(|coin| coin.value).collect(),
+                live_splice_ins: Vec::new(),
+                channel: Channel::Ready,
+                bid,
+                max_splice_in_fee_share: share,
+                has_closing_or_closed_funds: false,
+                has_missing_splice_in_record: false,
+                has_unaccounted_locked_coins: false,
+                has_undecodable_splice_in_record: false,
+            });
+            let fee_parts: Vec<PendingPart<u8>> = computed
+                .pending
+                .into_iter()
+                .filter(|part| {
+                    matches!(
+                        part,
+                        PendingPart::FeeOverLimit { .. } | PendingPart::FeeOverShare { .. }
+                    )
+                })
+                .collect();
+            prop_assert_eq!(
+                fee_parts,
+                raised.map(pending_part).into_iter().collect::<Vec<_>>()
+            );
+        }
+
+        #[test]
+        fn observing_the_same_hold_again_never_raises(
+            channel in any_channel(),
+            coins in any_coins(),
+            bid in any_bid(),
+            share in any_share(),
+        ) {
+            let decision = decide(channel, coins.clone(), bid, share);
+            let hold = fee_hold(&decision, &coins, bid);
+            let mut last = LastHold::default();
+            prop_assert_eq!(last.observe(hold.clone()), hold.as_ref().map(|hold| hold.part));
+            prop_assert_eq!(last.observe(hold), None);
         }
     }
 }

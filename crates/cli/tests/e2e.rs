@@ -8,10 +8,11 @@
 //! payer's invoice carries no route hint; with the RGS server down the wallet still receives, and
 //! that send is refused naming the server. A receive no quote of the LSP's fits is refused naming
 //! what the quotes allow. On-chain addresses belong to the wallet's network, never repeat across
-//! restarts, sync once funded, and splice automatically into the channel once confirmed. An LSP
-//! withholding more than it quoted is not driven.
+//! restarts, sync once funded, and splice automatically into the channel once confirmed. A deposit
+//! too small for its fee waits, reported once by `splice_in_held`, until a second makes a splice of
+//! both worth it. An LSP withholding more than it quoted is not driven.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::error::Error;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -293,13 +294,43 @@ impl EventStream {
         wallet: &Wallet,
         kind: &str,
     ) -> Result<tender_api::Changed, Box<dyn Error>> {
+        self.wait_past(wallet, kind).map(|(changed, _)| changed)
+    }
+
+    /// Waits for the `splice_in_held` or `splice_in_started` of `kind` that a deposit's
+    /// confirmation decides, and past the confirmation's `onchain_received`, which spec 03
+    /// (Events) lets come on either side of it across syncs. Nothing else may come between.
+    fn wait_past_decision(
+        &mut self,
+        wallet: &Wallet,
+        kind: &str,
+    ) -> Result<tender_api::Changed, Box<dyn Error>> {
+        let (decided, before) = self.wait_past(wallet, kind)?;
+        if before.is_empty() {
+            let (_, before_confirmation) =
+                self.wait_past(wallet, tender_api::EVENT_ONCHAIN_RECEIVED)?;
+            assert_eq!(before_confirmation, Vec::<String>::new());
+        } else {
+            assert_eq!(before, [tender_api::EVENT_ONCHAIN_RECEIVED]);
+        }
+        Ok(decided)
+    }
+
+    /// Waits up to `WAIT` for an event of `kind` and returns its parsed `Changed` payload with
+    /// the kinds of the events before it, in order.
+    fn wait_past(
+        &mut self,
+        wallet: &Wallet,
+        kind: &str,
+    ) -> Result<(tender_api::Changed, Vec<String>), Box<dyn Error>> {
         let mut seen = Vec::new();
         let outcome = wallet.runtime.block_on(async {
             tokio::time::timeout(WAIT, async {
                 loop {
                     while let Some(event) = self.buffered.pop_front() {
                         if event.kind == kind {
-                            return Ok::<_, Box<dyn Error>>(serde_json::from_str(&event.data)?);
+                            let changed = serde_json::from_str(&event.data)?;
+                            return Ok::<_, Box<dyn Error>>((changed, std::mem::take(&mut seen)));
                         }
                         if event.kind == tender_api::EVENT_LAGGED {
                             return Err(format!(
@@ -1340,5 +1371,95 @@ fn a_deposit_with_a_channel_is_spliced_in_and_spendable_once_the_lsp_locks_it()
     assert_eq!(funding_txid(&spliced)?, splice_txid);
     let added_sats = value(&spliced)? - 99_000;
     assert_eq!(after.spendable_msat.0.0, 49_500_000 + added_sats * 1_000);
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs Docker and just images; run with just e2e"]
+fn a_deposit_too_small_for_its_fee_waits_until_more_arrives() -> Result<(), Box<dyn Error>> {
+    let msat = |v| tender_api::MsatString(tender_core::amount::Msat(v));
+    let (project, wallet) = with_a_channel()?;
+    let opened_txid = funding_txid(&the_channel(&project)?)?.to_string();
+    let mut events = wallet.subscribe()?;
+
+    let first_txid = project.send_to_address(&wallet.run(&["address"])?, 600)?;
+    events.wait_for(&wallet, tender_api::EVENT_ONCHAIN_RECEIVED)?;
+    project.mine(1)?;
+    lsp_at_tip(&project)?;
+
+    // Too little fee history for an estimate, so the bid is LDK's floor of 253 sat/kWu
+    // (spec 03, Evidence): a 221 sat fee on 600 sat.
+    let held = events.wait_past_decision(&wallet, tender_api::EVENT_SPLICE_IN_HELD)?;
+    let part = tender_api::HeldPart::FeeOverShare {
+        amount_msat: msat(600_000),
+        fee_msat: msat(221_000),
+        max_share_percent: 30,
+    };
+    assert_eq!(
+        held,
+        tender_api::Changed {
+            path: "/balance".to_string(),
+            failure: None,
+            held: Some(part),
+        }
+    );
+    let waiting: tender_api::Balance = wallet.api_get("/balance")?;
+    assert_eq!(
+        waiting.pending,
+        [tender_api::PendingPart::FeeOverShare {
+            amount_msat: msat(600_000),
+            fee_msat: msat(221_000),
+            max_share_percent: 30,
+        }]
+    );
+    assert_eq!(
+        wallet.run(&["balance"])?,
+        "49500000 msat spendable, 600000 msat pending\n  600000 msat fee_over_share (fee 221000 \
+         msat, max 30%)"
+    );
+
+    let second_txid = project.send_to_address(&wallet.run(&["address"])?, 600)?;
+    let (_, before_arrival) = events.wait_past(&wallet, tender_api::EVENT_ONCHAIN_RECEIVED)?;
+    assert_eq!(before_arrival, Vec::<String>::new());
+    project.mine(1)?;
+    lsp_at_tip(&project)?;
+
+    let started = events.wait_past_decision(&wallet, tender_api::EVENT_SPLICE_IN_STARTED)?;
+    assert_eq!(started.path, "/balance");
+
+    let splice_txid = wait_for_mempool_tx(&project, &opened_txid)?;
+    let splice: serde_json::Value = serde_json::from_str(&project.bitcoin_cli(&[
+        "getrawtransaction",
+        &splice_txid,
+        "true",
+    ])?)?;
+    let spent: BTreeSet<&str> = splice["vin"]
+        .as_array()
+        .ok_or("the splice has no inputs")?
+        .iter()
+        .map(|input| input["txid"].as_str().ok_or("an input has no txid"))
+        .collect::<Result<_, _>>()?;
+    assert_eq!(
+        (splice["vin"].as_array().map(Vec::len), spent),
+        (
+            Some(3),
+            BTreeSet::from([opened_txid.as_str(), &first_txid, &second_txid])
+        ),
+        "{splice}"
+    );
+    let splicing: tender_api::Balance = wallet.api_get("/balance")?;
+    let [
+        tender_api::PendingPart::Splicing {
+            amount_msat,
+            txid: Some(pending_txid),
+            confirmations: Some(0),
+        },
+    ] = splicing.pending.as_slice()
+    else {
+        panic!("expected one signed splicing part, got: {splicing:?}");
+    };
+    assert_eq!(pending_txid, &splice_txid);
+    // 1,200 sat less the fee of a two-coin splice, 1,142 WU at 253 sat/kWu (spec 03, Evidence).
+    assert_eq!(amount_msat, &msat(911_000), "{splicing:?}");
     Ok(())
 }

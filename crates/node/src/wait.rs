@@ -304,7 +304,7 @@ pub enum WalletEvent {
     /// A splice-in failed and its coins are free for a later trigger.
     SpliceInFailed { reason: SpliceInFailure },
     /// Coins began a hold over the fee-rate limit or the splice-in fee share. `held` is their
-    /// pending part when the hold began, not a live value: `/balance` holds the current one.
+    /// pending part when the hold began, not a live value: `Wallet::balance` holds the current one.
     SpliceInHeld { held: HeldPart },
     /// A splice-in was negotiated and signed.
     SpliceInStarted { txid: Txid },

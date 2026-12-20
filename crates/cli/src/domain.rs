@@ -42,6 +42,8 @@ pub enum InvalidResponse {
     EventMissingFailure { kind: &'static str, path: String },
     #[error("event {kind} for {path} carries an unexpected failure")]
     EventWithUnexpectedFailure { kind: &'static str, path: String },
+    #[error("event {kind} for {path} carries an unexpected held part")]
+    EventWithUnexpectedHeld { kind: &'static str, path: String },
     #[error("channel {channel_id} names a funding txid or vout without the other")]
     HalfAFunding { channel_id: String },
     #[error("pending splicing part names a txid or confirmations without the other")]
@@ -761,7 +763,18 @@ pub fn parse_event(kind: &str, data: &str) -> Result<StreamEvent, EventError> {
         data: data.to_string(),
         source,
     };
+    let no_held = |name: &'static str, changed: wire::Changed| {
+        if changed.held.is_some() {
+            Err(invalid(InvalidResponse::EventWithUnexpectedHeld {
+                kind: name,
+                path: changed.path,
+            }))
+        } else {
+            Ok(changed)
+        }
+    };
     let no_failure = |name: &'static str, changed: wire::Changed| {
+        let changed = no_held(name, changed)?;
         if changed.failure.is_some() {
             Err(invalid(InvalidResponse::EventWithUnexpectedFailure {
                 kind: name,
@@ -772,6 +785,7 @@ pub fn parse_event(kind: &str, data: &str) -> Result<StreamEvent, EventError> {
         }
     };
     let with_failure = |name: &'static str, changed: wire::Changed| {
+        let changed = no_held(name, changed)?;
         let failure = changed.failure.ok_or_else(|| {
             invalid(InvalidResponse::EventMissingFailure {
                 kind: name,
@@ -1236,6 +1250,37 @@ mod tests {
             ),
             Err(EventError::Invalid {
                 source: InvalidResponse::EventWithUnexpectedFailure { .. },
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn an_invoice_or_payment_event_with_a_held_part_is_refused() {
+        let held = r#""held":{"reason":"fee_over_limit","amount_msat":"1000","estimate_sat_per_vb":5,"limit_sat_per_vb":4}"#;
+        assert!(matches!(
+            parse_event(
+                "invoice_paid",
+                &format!(r#"{{"path":"/invoices/07",{held}}}"#)
+            ),
+            Err(EventError::Invalid {
+                source: InvalidResponse::EventWithUnexpectedHeld {
+                    kind: "invoice_paid",
+                    ..
+                },
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_event(
+                "payment_failed",
+                &format!(r#"{{"path":"/payments/07","failure":{{"reason":"other"}},{held}}}"#)
+            ),
+            Err(EventError::Invalid {
+                source: InvalidResponse::EventWithUnexpectedHeld {
+                    kind: "payment_failed",
+                    ..
+                },
                 ..
             })
         ));

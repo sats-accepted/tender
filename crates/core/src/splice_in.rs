@@ -284,8 +284,8 @@ pub fn decide<T>(
     }
 }
 
-/// What `splice_in_held` reports: the `pending` part of coins held over the fee-rate limit or the
-/// splice-in fee share as it was when the hold began; `/balance` holds the live one (spec 03).
+/// The `pending` part of coins held over the fee-rate limit or the splice-in fee share, as it was
+/// when their hold began (spec 03, Events).
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum HeldPart {
     FeeOverLimit {

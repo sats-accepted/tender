@@ -896,6 +896,7 @@ mod tests {
                 timestamp: 1_700_000_000,
             },
             is_locked,
+            is_internal: false,
         }
     }
 
@@ -905,6 +906,7 @@ mod tests {
             value_sats,
             confirmation_status: ConfirmationStatus::Unconfirmed,
             is_locked: false,
+            is_internal: false,
         }
     }
 

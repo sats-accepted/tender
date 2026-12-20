@@ -792,6 +792,54 @@ whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
     (`lightning/src/ln/channelmanager.rs:5514`), returning true while a
     `user_splice_id` is live in channel state or still has a `ChannelReady`
     or `SpliceNegotiationFailed` event pending inside `ChannelManager`.
+- Read on 2026-12-20 at rust-lightning `9eddac4ff` and LDK Node `e8d139d`
+  (branch `wallet-0.3`):
+  - `UnspentOutput::is_internal` (`src/payment/onchain.rs:38`, populated in
+    `Wallet::list_unspent` at `src/wallet/mod.rs:2738`) reports whether the
+    output belongs to BDK's `KeychainKind::Internal` (BDK send change via
+    the internal change descriptor at `src/builder.rs:1889, 1905`,
+    `WalletSource::get_change_script` at `src/wallet/mod.rs:5277`, and
+    `OutputSweeper` sweeps at `src/wallet/mod.rs:5470`) rather
+    than `KeychainKind::External` (`new_address`, cooperative close shutdown
+    scripts, and direct claims).
+  - `Event::OnchainWalletSynced` (`src/event.rs:556`, variant 253 at `:693`)
+    carries `txs: Vec<OnchainSyncedTx>` (optional odd TLV field `5` at `:696`,
+    `OnchainSyncedTx` at `src/event.rs:715`: `txid`, `direction`, and
+    `tx_type: Option<TransactionType>`), populated directly from
+    `Wallet::update_payment_store` before queueing the sync event so
+    callers distinguish external deposits (`Inbound` with `tx_type: None`)
+    from wallet-built sends (`Outbound`), close payouts, claims, and sweeps
+    without scanning `list_payments` or losing RBF-replaced transactions
+    that settle and leave the payment tracker in the same sync.
+  - `BroadcastPackage::channel_tx_facts` (`src/tx_broadcaster.rs:36`) and
+    `Wallet::record_broadcast_facts` (`src/wallet/mod.rs:344`), called by
+    `ChainSource::continuously_process_broadcast_queue` (`src/chain/mod.rs:658`)
+    before network broadcast, record LDK's broadcast `TransactionType` as
+    `self_role` facts so monitor claims paying the external destination
+    script are classified as `Some(TransactionType::Claim { .. })` on first
+    sync rather than waiting for `SpendableOutputs` after `ANTI_REORG_DELAY`.
+    In rust-lightning `9eddac4ff`, `BumpTransactionEventHandler::handle_htlc_resolution`
+    (`lightning/src/events/bump_transaction/mod.rs:793`) tags anchor HTLC
+    resolutions as `Claim` and `OnchainTxHandler::transaction_type`
+    (`lightning/src/chain/onchaintx.rs:493`, used at `:541, 934, 1152, 1259`)
+    tags `HolderFundingOutput` broadcasts as `UnilateralClose`, so LDK Node
+    maps every broadcast tag directly except `Funding` (which LDK reuses on
+    0-conf splice rebroadcasts per `chaininterface.rs:37-42`).
+  - `InboundHTLCStateDetails::AwaitingCommitmentToRemoveFulfill`
+    (`rust-lightning` `9eddac4ff` `lightning/src/ln/channel_state.rs:57`,
+    upgradable TLV tag `253` at `:75`; `get_pending_inbound_htlc_details` at
+    `lightning/src/ln/channel.rs:6668`) separates holding-cell `ClaimHTLC`
+    entries (whose `htlc.state` remains `Committed` and which
+    `get_next_commitment_projection` at `channel.rs:5767-5780` excludes from
+    `outbound_capacity_msat`) from `InboundHTLCState::LocalRemoved(Fulfill)`
+    (`AwaitingRemoteRevokeToRemoveFulfill`, already added to
+    `outbound_capacity_msat` at `channel.rs:5736, 5741-5743, 5782-5785`).
+    Because `ChainMonitor::new_async_beta` (`src/builder.rs:2187`,
+    `deferred = true`) flushes `PendingMonitorOp::Update` only after
+    `ChannelManager` persistence completes
+    (`lightning-background-processor/src/lib.rs:1149`), reading open-channel
+    `spendable_msat` and `incoming_payment` from the same `ChannelDetails`
+    snapshot avoids the monitor-vs-manager double-count window.
 
 ## Open Questions
 

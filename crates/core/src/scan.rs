@@ -488,10 +488,11 @@ fn refused(
 
 #[cfg(test)]
 mod tests {
+    use bitcoin::hashes::Hash as _;
     use bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
     use lightning::offers::offer::{Offer, OfferBuilder};
     use lightning::types::payment::{PaymentHash, PaymentSecret};
-    use lightning_invoice::{Bolt11ParseError, Currency, InvoiceBuilder};
+    use lightning_invoice::{Bolt11ParseError, Currency, Fallback, InvoiceBuilder};
     use proptest::prelude::*;
 
     use super::*;
@@ -501,11 +502,13 @@ mod tests {
     /// When every test scans, a minute after [`ISSUED`].
     const NOW: Duration = ISSUED.saturating_add(Duration::from_mins(1));
     const EXPIRY: Duration = Duration::from_secs(3_600);
-    /// bitcoin-payment-instructions' reasons, `src/lib.rs:986` and `:1015` at the pinned rev.
+    /// bitcoin-payment-instructions' reasons, `src/lib.rs:918`, `:989`, `:1018` and `:1022` at `b8a0dc1`.
     const WHY_AMOUNTS: &str =
         "Had multiple different amounts in lightning payment methods in a BIP 321 bitcoin: URI";
     const WHY_AMOUNTLESS: &str =
         "Had some payment methods in a BIP 321 bitcoin: URI with required amounts, some without";
+    const WHY_DIFFERED: &str = "Payment methods differed in ";
+    const WHY_FALLBACKS: &str = "On-chain fallbacks from a lightning BOLT 11 invoice and the amount parameter in a BIP 321 bitcoin: URI differed in their amounts";
     const ADDRESS: &str = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
     const SIGNET_ADDRESS: &str = "tb1p0vztr8q25czuka5u4ta5pqu0h8dxkf72mam89cpg4tg40fm8wgmqp3gv99";
     const TARK: &str = "tark1pwh9vsmezqqpharv69q4z8m6x364d5m5prnmcalcalq9pdmzw0y7mpveck4pcfhezqypczkrrj3lkx5ue4qrf4jc7ztpt9htdttmh2judhqnu7aue8p0y9mq47jn9z";
@@ -517,6 +520,8 @@ mod tests {
         hash: u8,
         amount_msat: Option<u64>,
         issued: Duration,
+        /// Whether it names an on-chain fallback address.
+        fallback: bool,
     }
 
     impl Invoice {
@@ -527,6 +532,7 @@ mod tests {
                 hash: 1,
                 amount_msat: Some(2_000_000),
                 issued: ISSUED,
+                fallback: false,
             }
         }
 
@@ -540,6 +546,13 @@ mod tests {
                 .duration_since_epoch(self.issued)
                 .expiry_time(EXPIRY)
                 .min_final_cltv_expiry_delta(144);
+            let builder = if self.fallback {
+                builder.fallback(Fallback::PubKeyHash(bitcoin::PubkeyHash::from_byte_array(
+                    [3; 20],
+                )))
+            } else {
+                builder
+            };
             let sign = |hash: &_| secp.sign_ecdsa_recoverable(hash, &key);
             match self.amount_msat {
                 None => builder.build_signed(sign),
@@ -937,6 +950,59 @@ mod tests {
             Err(ScanError::Inconsistent {
                 input: uri.clone(),
                 why: WHY_AMOUNTLESS,
+            })
+        );
+    }
+
+    #[test]
+    fn an_amount_within_100_sat_of_the_invoice_agrees() {
+        for amount_msat in [900_000, 1_100_000] {
+            let invoice = Invoice {
+                amount_msat: Some(amount_msat),
+                ..Invoice::regtest()
+            }
+            .signed();
+            let uri = format!("bitcoin:{ADDRESS}?amount=0.00001&lightning={invoice}");
+            assert_eq!(regtest(&uri), Ok(invoice), "{uri}");
+        }
+    }
+
+    #[test]
+    fn an_amount_past_100_sat_of_the_invoice_disagrees() {
+        for amount_msat in [899_999, 1_100_001] {
+            let invoice = Invoice {
+                amount_msat: Some(amount_msat),
+                ..Invoice::regtest()
+            }
+            .signed();
+            let uri = format!("bitcoin:{ADDRESS}?amount=0.00001&lightning={invoice}");
+            assert_eq!(
+                regtest(&uri),
+                Err(ScanError::Inconsistent {
+                    input: uri.clone(),
+                    why: WHY_DIFFERED,
+                }),
+                "{uri}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_amount_beside_an_invoice_with_a_fallback_must_equal_its_whole_sats() {
+        let invoice = Invoice {
+            amount_msat: Some(1_000_001),
+            fallback: true,
+            ..Invoice::regtest()
+        }
+        .signed();
+        let equal = format!("bitcoin:{ADDRESS}?amount=0.00001001&lightning={invoice}");
+        assert_eq!(regtest(&equal), Ok(invoice.clone()));
+        let within_100_sat = format!("bitcoin:{ADDRESS}?amount=0.00001&lightning={invoice}");
+        assert_eq!(
+            regtest(&within_100_sat),
+            Err(ScanError::Inconsistent {
+                input: within_100_sat.clone(),
+                why: WHY_FALLBACKS,
             })
         );
     }

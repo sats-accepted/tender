@@ -293,15 +293,22 @@ are in spec 06.
   address beside it (Evidence). Surrounding whitespace is trimmed, and case
   is ignored wherever BIP 321 and bech32 allow it, as a QR code's
   alphanumeric mode writes it all in uppercase. Every method in the text is
-  validated: one that does not parse, is of another network, or disagrees
-  with the others on the amount refuses the whole text, as does a `req-`
-  parameter the wallet does not implement. So does any BOLT11 in it that has
-  expired, which the wallet checks itself. Only then is the first BOLT11
-  taken. Text with no BOLT11 is refused, naming why in this order: a BOLT 12
-  offer, then an on-chain address, then another method (Bark, Cashu, LNURL,
-  or a BIP 353 or Lightning Address name). The wallet resolves no names and
-  no LNURL, so no parse reaches the network. Each refusal names the text it
-  acted on, and one of another network also names what it found.
+  validated: one that does not parse or is of another network refuses the
+  whole text, as does a `req-` parameter the wallet does not implement. So
+  do methods that disagree on the amount. Lightning amounts (BOLT11 and
+  BOLT 12) must be equal to the millisatoshi, as must two Cashu requests'.
+  Any two methods that carry an amount (an address's is `amount=`, or else
+  the invoice's) may differ by at most 100 sat, the parser's
+  `MAX_AMOUNT_DIFFERENCE` (Evidence), except that `amount=` must equal the
+  amount of an invoice's own on-chain fallbacks, the invoice's rounded up to
+  whole satoshis. A method with no amount beside one with an amount refuses
+  the text too. So does any BOLT11 in it that has expired, which the wallet
+  checks itself. Only then is the first BOLT11 taken. Text with no BOLT11 is
+  refused, naming why in this order: a BOLT 12 offer, then an on-chain
+  address, then another method (Bark, Cashu, LNURL, or a BIP 353 or
+  Lightning Address name). The wallet resolves no names and no LNURL, so no
+  parse reaches the network. Each refusal names the text it acted on, and
+  one of another network also names what it found.
 - A send is pending until it succeeds or fails, and pending again when a
   failed send is tried again. The wallet records why its latest attempt
   failed, as LDK gave it, as it handles the failure's event, which LDK Node
@@ -678,6 +685,18 @@ spec 06, Evidence.
     `9eddac4ff`), so a simnet invoice parses on regtest. The fork compares
     the invoice's currency with `Currency::from(network)` instead, and
     names that currency.
+
+  Amounts, at `b8a0dc1`: Lightning methods of different amounts are
+  inconsistent (`src/lib.rs:985-993`), as are Cashu requests of different
+  amounts (`:995-1003`), and so are methods whose amounts lie more than
+  `MAX_AMOUNT_DIFFERENCE` apart (`:1021`), which is 100 sat (`:498`)
+  compared in millisatoshis, so 100 sat apart is accepted and 100 sat and 1
+  msat is not. An invoice with fallback addresses gives them its amount
+  rounded up to whole satoshis (`:595-600`), which becomes the URI's
+  on-chain amount (`:810-815`), and an `amount=` that differs from it by any
+  amount is inconsistent (`:917-920`). A method with no amount, or one
+  denominated in another currency, beside a method with an amount is
+  inconsistent (`:1012-1020`).
 
   The parse is `async`. Its only awaits are the resolver's `resolve_hrn`
   and `resolve_lnurl` (`src/lib.rs:1162`, `:1211` at `9761188`), so with a

@@ -21,6 +21,7 @@ mod store_mode;
 mod temp_data_dir;
 mod wait;
 
+use std::collections::HashMap;
 #[cfg(feature = "storage-sqlite")]
 use std::mem;
 use std::panic::resume_unwind;
@@ -75,10 +76,11 @@ pub use tender_core::splice_in::{FeeShareOutOfRange, MaxSpliceInFeeShare, NotFee
 pub use tender_core::to_self_delay::{ToSelfDelay, ToSelfDelayTooLow};
 use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::task::{JoinError, JoinHandle};
-use wait::{Events, StartupState};
 pub use wait::{
-    EventsEnded, FailedBack, Next, NotFailedBack, Refusal, Subscription, Unhandled, WalletEvent,
+    DepositConfirmation, EventsEnded, FailedBack, Next, NotFailedBack, Refusal, Subscription,
+    Unhandled, WalletEvent,
 };
+use wait::{Events, StartupState};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StartError {
@@ -464,6 +466,7 @@ struct Started {
     node: Node,
     kv: KvStore,
     initial_deadlines: Vec<(PaymentHash, Duration)>,
+    initial_deposits: HashMap<bitcoin::Txid, DepositConfirmation>,
     initial_splice_events: Vec<SpliceInEvent>,
 }
 
@@ -536,6 +539,8 @@ fn build_and_start<S: PaginatedKVStore + Send + Sync + 'static>(
     let initial_deadlines = runtime
         .block_on(invoices::repair_open_invoices(&node, &kv, now))
         .map_err(StartError::Repair)?;
+    // Seeded before `Node::start` so first-sync deposits still raise `onchain_received`.
+    let initial_deposits = wait::seed_seen_deposits(&node.onchain_payment().list_unspent());
     node.start().map_err(|source| StartError::Start {
         settings: Box::new(settings.clone()),
         source,
@@ -544,6 +549,7 @@ fn build_and_start<S: PaginatedKVStore + Send + Sync + 'static>(
         node,
         kv,
         initial_deadlines,
+        initial_deposits,
         initial_splice_events,
     })
 }
@@ -644,6 +650,7 @@ impl Wallet {
             node,
             kv,
             initial_deadlines,
+            initial_deposits,
             initial_splice_events,
         } = {
             let settings = settings.clone();
@@ -667,6 +674,7 @@ impl Wallet {
             kv.clone(),
             StartupState {
                 deadlines: initial_deadlines,
+                seen_deposits: initial_deposits,
                 splice_events: initial_splice_events,
             },
             splice_in_config,

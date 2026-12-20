@@ -75,7 +75,10 @@ rust-lightning: a contribution goes only into a splice its owner initiates.
 
 - `POST /addresses` returns a new address of the node's on-chain wallet. An
   address is never reused for a later request.
-- A transaction that pays the wallet's on-chain wallet is a deposit. Any
+- A deposit is money paid to the wallet from outside: an output on the
+  wallet's external keychain of a transaction the wallet did not build (not
+  send change) that spends no channel funding output the wallet was party
+  to (not a close payout) and is neither an LDK claim nor an LDK sweep. Any
   unconfirmed output of the on-chain wallet (a deposit, send change, a close
   payout, a claim or a sweep) is pending in the balance from the moment the
   node sees it, never spendable, and splices in once confirmed.
@@ -329,7 +332,11 @@ rust-lightning: a contribution goes only into a splice its owner initiates.
 ### Events
 
 The stream gains these events:
-- `onchain_received`: a deposit is first seen, or confirms.
+- `onchain_received`: a deposit (Addresses and deposits) is first seen, or
+  confirms. Send change, close payouts, claims and sweeps still change
+  `/balance`, just not as `onchain_received`, so subscribers watching for
+  external deposits are not woken by the wallet's own channel or send
+  activity.
 - `splice_in_started`: a splice-in is negotiated and signed.
 - `splice_in_held`: coins are held over the fee-rate limit or the splice-in
   fee share, with the reason. Raised once per hold, not once per block.

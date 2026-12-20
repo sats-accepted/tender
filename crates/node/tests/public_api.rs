@@ -5,15 +5,16 @@ use std::num::NonZeroU64;
 
 use tender_node::{
     Balance, BalanceReport, Bolt11Invoice, BuildError, Channel, ChannelId, CreationError, Currency,
-    DEFAULT_EXPIRY_SECS, EntropyError, ErrorKind, EsploraLimits, EsploraSyncConcurrency,
-    EsploraUrl, FailedBack, Invoice, InvoiceEnd, InvoiceError, InvoiceState, LogFilePath, LogLevel,
-    LogSink, Lsp, MaxLiquidityFee, MaxOnchainFeeRate, MaxRoutingFee, MaxSpliceInFeeShare, Mnemonic,
-    Msat, Network, NetworkGraphCapacity, NodeEntropy, NodeError, NotFailedBack, NotMsat,
-    NotNetwork, OnchainSyncInterval, Paid, ParseInvoiceError, ParseOrSemanticError, PayError,
-    Payment, PaymentHash, PaymentSizes, PendingPart, Ppm, PublicKey, QuoteRefusal, ReceiveError,
-    RecordDecodeError, Refusal, RgsTimeout, RgsUrl, SendEnd, SendState, Settings, SignedSplice,
-    SocketAddress, SocketAddressParseError, SpliceInError, SpliceInFailure, StartError,
-    ToSelfDelay, TxPrevoutBudget, Wallet, WalletEvent, bip39, bitcoin, ldk_network,
+    DEFAULT_EXPIRY_SECS, DepositConfirmation, EntropyError, ErrorKind, EsploraLimits,
+    EsploraSyncConcurrency, EsploraUrl, FailedBack, Invoice, InvoiceEnd, InvoiceError,
+    InvoiceState, LogFilePath, LogLevel, LogSink, Lsp, MaxLiquidityFee, MaxOnchainFeeRate,
+    MaxRoutingFee, MaxSpliceInFeeShare, Mnemonic, Msat, Network, NetworkGraphCapacity, NodeEntropy,
+    NodeError, NotFailedBack, NotMsat, NotNetwork, OnchainSyncInterval, Paid, ParseInvoiceError,
+    ParseOrSemanticError, PayError, Payment, PaymentHash, PaymentSizes, PendingPart, Ppm,
+    PublicKey, QuoteRefusal, ReceiveError, RecordDecodeError, Refusal, RgsTimeout, RgsUrl, SendEnd,
+    SendState, Settings, SignedSplice, SocketAddress, SocketAddressParseError, SpliceInError,
+    SpliceInFailure, StartError, ToSelfDelay, TxPrevoutBudget, Wallet, WalletEvent, bip39, bitcoin,
+    ldk_network,
 };
 
 fn match_public_errors(
@@ -79,6 +80,7 @@ const _: Option<
             PayError,
             InvoiceError,
             WalletEvent,
+            DepositConfirmation,
             FailedBack,
             Refusal,
         ),

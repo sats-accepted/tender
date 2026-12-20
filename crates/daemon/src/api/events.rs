@@ -11,8 +11,9 @@ use futures_util::stream;
 use serde::Serialize;
 use tender_api::{
     Changed, EVENT_INVOICE_EXPIRED, EVENT_INVOICE_PAID, EVENT_INVOICE_PAYMENT_FAILED, EVENT_LAGGED,
-    EVENT_PAYMENT_FAILED, EVENT_PAYMENT_SUCCEEDED, EVENT_SPLICE_IN_CONFIRMED,
-    EVENT_SPLICE_IN_FAILED, EVENT_SPLICE_IN_STARTED, Failure, Lagged, MsatString, ProblemDetails,
+    EVENT_ONCHAIN_RECEIVED, EVENT_PAYMENT_FAILED, EVENT_PAYMENT_SUCCEEDED,
+    EVENT_SPLICE_IN_CONFIRMED, EVENT_SPLICE_IN_FAILED, EVENT_SPLICE_IN_STARTED, Failure, Lagged,
+    MsatString, ProblemDetails,
 };
 use tender_node::{FailedBack, Next, Reason, SpliceInFailure, Subscription, WalletEvent};
 use tokio::sync::watch;
@@ -63,6 +64,10 @@ fn named(event: WalletEvent) -> (&'static str, Changed) {
         WalletEvent::InvoiceExpired { payment_hash } => (
             EVENT_INVOICE_EXPIRED,
             changed(invoices::path_of(payment_hash), None),
+        ),
+        WalletEvent::OnchainReceived { .. } => (
+            EVENT_ONCHAIN_RECEIVED,
+            changed("/balance".to_string(), None),
         ),
         WalletEvent::PaymentFailed {
             payment_hash,
@@ -151,9 +156,9 @@ fn streamed<S: Source + Send + 'static>(
         (
             status = OK,
             description = "Server-Sent Events: invoice_paid, invoice_expired, invoice_payment_failed, \
-                           payment_succeeded, payment_failed, splice_in_started, splice_in_confirmed \
-                           and splice_in_failed, each with a Changed as its data, and lagged, with \
-                           a Lagged, before the stream ends",
+                           payment_succeeded, payment_failed, onchain_received, splice_in_started, \
+                           splice_in_confirmed and splice_in_failed, each with a Changed as its \
+                           data, and lagged, with a Lagged, before the stream ends",
             content_type = "text/event-stream",
             body = String,
         ),
@@ -250,6 +255,23 @@ mod tests {
         let (name, data) = json(WalletEvent::PaymentSucceeded { payment_hash: HASH });
         assert_eq!(name, "payment_succeeded");
         assert_eq!(data["path"], format!("/payments/{}", "07".repeat(32)));
+    }
+
+    #[test]
+    fn onchain_received_names_the_balance() {
+        use tender_node::DepositConfirmation;
+        use tender_node::bitcoin::Txid;
+        use tender_node::bitcoin::hashes::Hash as _;
+
+        let txid = Txid::from_byte_array([0xcd; 32]);
+        for status in [
+            DepositConfirmation::Unconfirmed,
+            DepositConfirmation::Confirmed,
+        ] {
+            let (name, data) = json(WalletEvent::OnchainReceived { txid, status });
+            assert_eq!(name, "onchain_received");
+            assert_eq!(data, serde_json::json!({"path": "/balance"}));
+        }
     }
 
     #[test]

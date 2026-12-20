@@ -28,6 +28,7 @@ pub const EVENT_INVOICE_EXPIRED: &str = "invoice_expired";
 pub const EVENT_INVOICE_PAID: &str = "invoice_paid";
 pub const EVENT_INVOICE_PAYMENT_FAILED: &str = "invoice_payment_failed";
 pub const EVENT_LAGGED: &str = "lagged";
+pub const EVENT_ONCHAIN_RECEIVED: &str = "onchain_received";
 pub const EVENT_PAYMENT_FAILED: &str = "payment_failed";
 pub const EVENT_PAYMENT_SUCCEEDED: &str = "payment_succeeded";
 pub const EVENT_SPLICE_IN_CONFIRMED: &str = "splice_in_confirmed";

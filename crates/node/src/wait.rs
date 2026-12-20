@@ -4,6 +4,7 @@
 //! settled; why a payment to an invoice of the wallet's was failed back, or why a send of its
 //! own failed, it records before it sends.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::str::FromStr;
 use std::sync::{Arc, OnceLock};
@@ -11,7 +12,10 @@ use std::time::{Duration, SystemTime, SystemTimeError, UNIX_EPOCH};
 
 use ldk_node::bitcoin::Txid;
 use ldk_node::lightning_types::payment::PaymentHash;
-use ldk_node::{ChannelDetails, Event, Node, NodeError, PaymentReceiveFailureReason};
+use ldk_node::payment::{ConfirmationStatus, PaymentDirection, UnspentOutput};
+use ldk_node::{
+    ChannelDetails, Event, Node, NodeError, OnchainSyncedTx, PaymentReceiveFailureReason,
+};
 use tender_core::amount::{Msat, NotMsat};
 use tender_core::error::ErrorKind;
 use tender_core::invoice::Deadlines;
@@ -247,6 +251,8 @@ pub enum Unhandled {
         #[source]
         source: JoinError,
     },
+    #[error("reading on-chain outputs to detect deposits: the task did not finish")]
+    ListUnspent(#[source] JoinError),
     #[error("handling the node's events: the loop's task was dropped before it ended")]
     LoopDropped,
     #[error("handling the node's events: the loop's task did not finish")]
@@ -261,6 +267,13 @@ pub enum Unhandled {
     SpliceIn(#[source] SpliceInError),
 }
 
+/// Confirmation state of a newly seen or newly confirmed on-chain deposit.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum DepositConfirmation {
+    Confirmed,
+    Unconfirmed,
+}
+
 /// Something that changed in the wallet; what it now is, its reads say.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WalletEvent {
@@ -271,6 +284,11 @@ pub enum WalletEvent {
     },
     /// An invoice the wallet made reached its end unpaid, by the wallet's clock.
     InvoiceExpired { payment_hash: PaymentHash },
+    /// An on-chain deposit was first seen or confirmed.
+    OnchainReceived {
+        txid: Txid,
+        status: DepositConfirmation,
+    },
     /// A send the wallet made failed.
     PaymentFailed {
         payment_hash: PaymentHash,
@@ -395,6 +413,7 @@ pub(crate) struct Events {
 /// Startup repair outputs handed to the event loop when the node starts.
 pub(crate) struct StartupState {
     pub(crate) deadlines: Vec<(PaymentHash, Duration)>,
+    pub(crate) seen_deposits: HashMap<Txid, DepositConfirmation>,
     pub(crate) splice_events: Vec<SpliceInEvent>,
 }
 
@@ -481,10 +500,12 @@ async fn apply_record(kv: &KvStore, event: WalletEvent) -> Result<(), KvError> {
             payment_hash,
             reason,
         } => (payment_hash, Change::FailedBack(reason)),
-        // Its end is recorded as it is found.
-        WalletEvent::InvoiceExpired { .. } | WalletEvent::PaymentSucceeded { .. } => {
-            return Ok(());
-        }
+        WalletEvent::InvoiceExpired { .. }
+        | WalletEvent::OnchainReceived { .. }
+        | WalletEvent::PaymentSucceeded { .. }
+        | WalletEvent::SpliceInConfirmed { .. }
+        | WalletEvent::SpliceInFailed { .. }
+        | WalletEvent::SpliceInStarted { .. } => return Ok(()),
         WalletEvent::PaymentFailed {
             payment_hash,
             reason,
@@ -506,9 +527,6 @@ async fn apply_record(kv: &KvStore, event: WalletEvent) -> Result<(), KvError> {
             };
         }
         WalletEvent::PaymentReceived { payment_hash } => (payment_hash, Change::Received),
-        WalletEvent::SpliceInConfirmed { .. }
-        | WalletEvent::SpliceInFailed { .. }
-        | WalletEvent::SpliceInStarted { .. } => return Ok(()),
     };
     invoices::change(kv, payment_hash, change).await
 }
@@ -520,6 +538,7 @@ async fn record(kv: &KvStore, event: WalletEvent) -> Result<(), Unhandled> {
         | WalletEvent::PaymentFailed { payment_hash, .. }
         | WalletEvent::PaymentReceived { payment_hash } => payment_hash,
         WalletEvent::InvoiceExpired { .. }
+        | WalletEvent::OnchainReceived { .. }
         | WalletEvent::PaymentSucceeded { .. }
         | WalletEvent::SpliceInConfirmed { .. }
         | WalletEvent::SpliceInFailed { .. }
@@ -649,6 +668,63 @@ async fn expire(
     apply_expiry_outcomes(result, deadlines, sender)
 }
 
+fn output_confirmation(output: &UnspentOutput) -> DepositConfirmation {
+    match output.confirmation_status {
+        ConfirmationStatus::Confirmed { .. } => DepositConfirmation::Confirmed,
+        ConfirmationStatus::Unconfirmed => DepositConfirmation::Unconfirmed,
+    }
+}
+
+/// Confirmation state per external unspent txid; `Confirmed` wins if outputs ever disagree.
+pub(crate) fn seed_seen_deposits(unspent: &[UnspentOutput]) -> HashMap<Txid, DepositConfirmation> {
+    unspent
+        .iter()
+        .filter(|output| !output.is_internal)
+        .fold(HashMap::new(), |mut seen, output| {
+            let status = output_confirmation(output);
+            seen.entry(output.outpoint.txid)
+                .and_modify(|existing| {
+                    if status == DepositConfirmation::Confirmed {
+                        *existing = DepositConfirmation::Confirmed;
+                    }
+                })
+                .or_insert(status);
+            seen
+        })
+}
+
+fn is_external_deposit(synced: &OnchainSyncedTx) -> bool {
+    synced.direction == PaymentDirection::Inbound && synced.tx_type.is_none()
+}
+
+/// Spec 03, Events (`onchain_received`): emits newly seen or confirmed external deposits.
+fn detect_onchain_received(
+    seen: &mut HashMap<Txid, DepositConfirmation>,
+    synced_txs: &[OnchainSyncedTx],
+    unspent: &[UnspentOutput],
+) -> Vec<(Txid, DepositConfirmation)> {
+    let current = seed_seen_deposits(unspent);
+    let emitted = synced_txs
+        .iter()
+        .filter(|synced| is_external_deposit(synced))
+        .filter_map(|synced| {
+            let status = *current.get(&synced.txid)?;
+            let previous = seen.insert(synced.txid, status);
+            let emit = matches!(
+                (previous, status),
+                (None, _)
+                    | (
+                        Some(DepositConfirmation::Unconfirmed),
+                        DepositConfirmation::Confirmed
+                    )
+            );
+            emit.then_some((synced.txid, status))
+        })
+        .collect();
+    seen.retain(|txid, _| current.contains_key(txid));
+    emitted
+}
+
 /// The loop's work from start to stop; it ends, with why, only on a failure.
 async fn handle(
     node: &Arc<Node>,
@@ -663,6 +739,7 @@ async fn handle(
     for (payment_hash, deadline) in startup.deadlines {
         deadlines.add(payment_hash, deadline);
     }
+    let mut seen_deposits = startup.seen_deposits;
     for splice_event in startup.splice_events {
         let _ = sender.send(WalletEvent::from(splice_event));
     }
@@ -695,6 +772,19 @@ async fn handle(
             record(kv, event).await?;
             // None subscribed is no failure: what changed is in the store.
             let _ = sender.send(event);
+        }
+        if let Event::OnchainWalletSynced { txs, .. } = &event
+            && !txs.is_empty()
+        {
+            let node_for_unspent = Arc::clone(node);
+            let unspent = Handle::current()
+                .spawn_blocking(move || node_for_unspent.onchain_payment().list_unspent())
+                .await
+                .map_err(Unhandled::ListUnspent)?;
+            // Emitted before `splice_in::handle_event` so `onchain_received` precedes `splice_in_started`.
+            for (txid, status) in detect_onchain_received(&mut seen_deposits, txs, &unspent) {
+                let _ = sender.send(WalletEvent::OnchainReceived { txid, status });
+            }
         }
         for splice_event in splice_in::handle_event(node, kv, splice_in_config, &event)
             .await
@@ -1529,6 +1619,206 @@ mod tests {
                 ))
                 .unwrap(),
             Some(vec![2, 0])
+        );
+    }
+
+    fn unspent_output(txid: Txid, vout: u32, confirmed: bool, is_internal: bool) -> UnspentOutput {
+        use ldk_node::bitcoin::hashes::Hash as _;
+        use ldk_node::bitcoin::{BlockHash, OutPoint};
+
+        UnspentOutput {
+            outpoint: OutPoint::new(txid, vout),
+            value_sats: 50_000,
+            confirmation_status: if confirmed {
+                ConfirmationStatus::Confirmed {
+                    block_hash: BlockHash::from_byte_array([0xaa; 32]),
+                    height: 100,
+                    timestamp: 1_700_000_000,
+                }
+            } else {
+                ConfirmationStatus::Unconfirmed
+            },
+            is_locked: false,
+            is_internal,
+        }
+    }
+
+    fn inbound_deposit(txid: Txid) -> OnchainSyncedTx {
+        OnchainSyncedTx {
+            txid,
+            direction: PaymentDirection::Inbound,
+            tx_type: None,
+        }
+    }
+
+    #[test]
+    fn onchain_received_emits_when_a_deposit_is_first_seen_or_confirms() {
+        use ldk_node::bitcoin::hashes::Hash as _;
+
+        let tx_a = Txid::from_byte_array([0x11; 32]);
+        let tx_b = Txid::from_byte_array([0x22; 32]);
+        let splice_tx = Txid::from_byte_array([0x33; 32]);
+
+        let mut seen = seed_seen_deposits(&[]);
+        let unconfirmed = [unspent_output(tx_a, 0, false, false)];
+        assert_eq!(
+            detect_onchain_received(&mut seen, &[inbound_deposit(tx_a)], &unconfirmed),
+            vec![(tx_a, DepositConfirmation::Unconfirmed)]
+        );
+        assert_eq!(
+            detect_onchain_received(&mut seen, &[inbound_deposit(tx_a)], &unconfirmed),
+            vec![]
+        );
+        let confirmed = [unspent_output(tx_a, 0, true, false)];
+        assert_eq!(
+            detect_onchain_received(&mut seen, &[inbound_deposit(tx_a)], &confirmed),
+            vec![(tx_a, DepositConfirmation::Confirmed)]
+        );
+        assert_eq!(
+            detect_onchain_received(&mut seen, &[inbound_deposit(tx_a)], &confirmed),
+            vec![]
+        );
+        assert_eq!(
+            detect_onchain_received(&mut seen, &[inbound_deposit(tx_a)], &unconfirmed),
+            vec![]
+        );
+        assert_eq!(
+            detect_onchain_received(&mut seen, &[inbound_deposit(tx_a)], &confirmed),
+            vec![(tx_a, DepositConfirmation::Confirmed)]
+        );
+        let with_b = [
+            unspent_output(tx_a, 0, true, false),
+            unspent_output(tx_b, 0, true, false),
+        ];
+        assert_eq!(
+            detect_onchain_received(
+                &mut seen,
+                &[
+                    inbound_deposit(splice_tx),
+                    inbound_deposit(tx_b),
+                    inbound_deposit(tx_b),
+                ],
+                &with_b,
+            ),
+            vec![(tx_b, DepositConfirmation::Confirmed)]
+        );
+        assert_eq!(
+            detect_onchain_received(&mut seen, &[inbound_deposit(splice_tx)], &[]),
+            vec![]
+        );
+        assert!(seen.is_empty());
+    }
+
+    #[test]
+    fn onchain_received_excludes_change_closes_claims_and_sweeps() {
+        use ldk_node::bitcoin::hashes::Hash as _;
+        use ldk_node::bitcoin::secp256k1::PublicKey;
+        use ldk_node::lightning::ln::types::ChannelId;
+        use ldk_node::payment::TransactionType;
+
+        let counterparty =
+            PublicKey::from_slice(&[2_u8; 33]).expect("valid compressed test pubkey");
+        let channel_id = ChannelId([0xaa; 32]);
+        let deposit_tx = Txid::from_byte_array([0x60; 32]);
+        let change_tx = Txid::from_byte_array([0x61; 32]);
+        let unlabeled_sweep_tx = Txid::from_byte_array([0x62; 32]);
+        let self_send_tx = Txid::from_byte_array([0x63; 32]);
+        let coop_close_tx = Txid::from_byte_array([0x64; 32]);
+        let claim_tx = Txid::from_byte_array([0x65; 32]);
+        let sweep_tx = Txid::from_byte_array([0x66; 32]);
+
+        let unspent = [
+            unspent_output(deposit_tx, 0, false, false),
+            unspent_output(change_tx, 1, false, true),
+            unspent_output(unlabeled_sweep_tx, 0, true, true),
+            unspent_output(self_send_tx, 0, true, false),
+            unspent_output(coop_close_tx, 0, true, false),
+            unspent_output(claim_tx, 0, true, false),
+            unspent_output(sweep_tx, 0, true, true),
+        ];
+        let synced = [
+            inbound_deposit(deposit_tx),
+            OnchainSyncedTx {
+                txid: change_tx,
+                direction: PaymentDirection::Outbound,
+                tx_type: None,
+            },
+            inbound_deposit(unlabeled_sweep_tx),
+            OnchainSyncedTx {
+                txid: self_send_tx,
+                direction: PaymentDirection::Outbound,
+                tx_type: None,
+            },
+            OnchainSyncedTx {
+                txid: coop_close_tx,
+                direction: PaymentDirection::Inbound,
+                tx_type: Some(TransactionType::CooperativeClose {
+                    counterparty_node_id: counterparty,
+                    channel_id,
+                }),
+            },
+            OnchainSyncedTx {
+                txid: claim_tx,
+                direction: PaymentDirection::Inbound,
+                tx_type: Some(TransactionType::Claim {
+                    counterparty_node_id: counterparty,
+                    channel_id,
+                }),
+            },
+            OnchainSyncedTx {
+                txid: sweep_tx,
+                direction: PaymentDirection::Inbound,
+                tx_type: Some(TransactionType::Sweep {
+                    channels: Vec::new(),
+                }),
+            },
+        ];
+
+        let mut seen = seed_seen_deposits(&[]);
+        assert_eq!(
+            detect_onchain_received(&mut seen, &synced, &unspent),
+            vec![(deposit_tx, DepositConfirmation::Unconfirmed)]
+        );
+    }
+
+    #[test]
+    fn startup_seeded_deposits_do_not_reemit_until_they_confirm() {
+        use ldk_node::bitcoin::hashes::Hash as _;
+
+        let already_confirmed = Txid::from_byte_array([0x44; 32]);
+        let was_unconfirmed = Txid::from_byte_array([0x55; 32]);
+
+        let initial = [
+            unspent_output(already_confirmed, 0, true, false),
+            unspent_output(was_unconfirmed, 0, false, false),
+        ];
+        let mut seen = seed_seen_deposits(&initial);
+
+        assert_eq!(
+            detect_onchain_received(
+                &mut seen,
+                &[
+                    inbound_deposit(already_confirmed),
+                    inbound_deposit(was_unconfirmed),
+                ],
+                &initial,
+            ),
+            vec![]
+        );
+        let after_block = [
+            unspent_output(already_confirmed, 0, true, false),
+            unspent_output(was_unconfirmed, 0, true, false),
+        ];
+        assert_eq!(
+            detect_onchain_received(
+                &mut seen,
+                &[
+                    inbound_deposit(already_confirmed),
+                    inbound_deposit(was_unconfirmed),
+                ],
+                &after_block,
+            ),
+            vec![(was_unconfirmed, DepositConfirmation::Confirmed)]
         );
     }
 }

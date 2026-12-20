@@ -33,7 +33,8 @@ purpose. It is not in git: ticking a step or rewriting the plan is an edit,
 never a commit, and it lives only in the main checkout: sessions start there
 and work in a worktree by path. A reason that must outlast the plan goes in
 the spec it changes, and what is undecided goes in the owning spec's Open
-Questions.
+Questions. Designs and review drafts go in `.drafts/` in the main checkout,
+which `.gitignore`'s `.*` keeps out of git.
 Start at `specs/00-overview.md`, and read the owning spec before changing code
 it describes.
 
@@ -88,6 +89,30 @@ checkout a network of its own to drive by hand with `just tender`, once
   resolves. An upstream PR is squashed onto upstream on a branch of its own.
 - Push the fork commits before the commit here that pins them: `just pre-commit`,
   `just check` and `just e2e` fetch the forks from GitHub.
+- Before pinning a fork commit, run its full lib and integration suites with
+  the `bitcoind` and `electrs` versions its `scripts/download_bitcoind_electrs.sh`
+  names (in LDK Node, an older `bitcoind` times out `rbf_splice_out_max`
+  deterministically, which looks like a regression). Run LDK Node integration
+  tests at `--test-threads=8` (the default trips the harness's ~10 s `electrs`
+  waits) with stragglers rerun alone, and compare any failure against the last
+  full-pass pin. Nodes with zero-fee commitments need a chain source that
+  submits packages: `bitcoind` RPC, not the test Esplora.
+- Set a fresh `TMPDIR` removed on exit for fork test runs (e.g. under
+  `git rev-parse --path-format=absolute --git-common-dir`): LDK Node's
+  `random_storage_path()` never removes its node dirs, and a killed run leaves
+  `electrs` and `bitcoind` data dirs of ~860 MB each.
+- In rust-lightning, the dev toolchain is newer than upstream's, so run
+  `rustfmt --edition 2021` on touched files only (never `cargo fmt --all`), and
+  `(cd <crate> && ../ci/check-lint.sh)` for each crate touched
+  (`ci/check-lint.sh` takes no crate arguments), keeping only findings on
+  changed lines.
+- New TLV types and enum variant IDs a fork adds take fork-private numbers
+  (`1_000_001` for a field, `253` for a `u8` upgradable-enum variant), even in
+  commits meant for upstream; the upstream PR renumbers. Rebasing onto an
+  upstream that took the next number for another field would otherwise make the
+  fork misread data it wrote.
+- An upstream-PR branch carries whatever AI disclosure upstream's `CLAUDE.md`
+  or `CONTRIBUTING.md` asks for; pinned fork branches and this repo carry none.
 
 ## Guidelines
 - **No shortcuts.** Build the design that is right for the finished wallet,

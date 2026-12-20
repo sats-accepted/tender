@@ -57,7 +57,7 @@ pub use mnemonic::{
     WriteMnemonicError,
 };
 pub use pay::{Attempt, NotReason, ParseInvoiceError, PayError, Payment, Reason, SendState};
-pub use receive::ReceiveError;
+pub use receive::{Receivable, ReceiveError};
 pub use settings::{
     DataDir, EsploraLimits, EsploraSyncConcurrency, EsploraUrl, LogFilePath, LogSink, Lsp,
     NetworkDir, NetworkGraphCapacity, OnchainSyncInterval, RgsTimeout, RgsUrl, Settings,

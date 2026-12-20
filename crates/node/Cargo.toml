@@ -34,3 +34,6 @@ tokio = { version = "1", default-features = false, features = ["rt", "sync", "ti
 tender-core = { path = "../core" }
 tender-workspace-hack.workspace = true
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }

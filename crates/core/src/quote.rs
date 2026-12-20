@@ -128,6 +128,14 @@ fn listed(sizes: &BTreeSet<PaymentSizes>) -> String {
         .join(", ")
 }
 
+/// The offer `choose` selected, with bLIP-52's `opening_fee` for the amount, the fee the limit
+/// was checked against.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Chosen<T> {
+    pub offer: T,
+    pub opening_fee: Msat,
+}
+
 /// The offer whose quote is the cheapest for a receive of `amount` on an invoice lasting
 /// `expiry`.
 ///
@@ -140,7 +148,7 @@ pub fn choose<T>(
     expiry: Duration,
     limit: MaxLiquidityFee,
     offers: Vec<(Quote, T)>,
-) -> Result<T, Refusal> {
+) -> Result<Chosen<T>, Refusal> {
     let (allowed, max_rejected) = offers.into_iter().fold(
         (Vec::new(), None::<(ToSelfDelay, u32)>),
         |(mut allowed, max_rejected), (quote, offer)| match quote.to_self_delay.0 {
@@ -180,7 +188,10 @@ pub fn choose<T>(
     if fee > limit {
         Err(Refusal::FeeOverLimit { fee, limit, sizes })
     } else {
-        Ok(offer)
+        Ok(Chosen {
+            offer,
+            opening_fee: fee,
+        })
     }
 }
 
@@ -209,13 +220,14 @@ mod tests {
         max: Msat(u64::MAX),
     };
 
-    fn chosen(amount: u64, limit: u64, quotes: &[Quote]) -> Result<usize, Refusal> {
+    /// The index of the quote selected, and its fee.
+    fn chosen(amount: u64, limit: u64, quotes: &[Quote]) -> Result<(usize, Msat), Refusal> {
         let offers = quotes.iter().copied().zip(0..).collect();
         let limit = MaxLiquidityFee {
             proportional: Ppm(1_000_000),
             total: Some(Msat(limit)),
         };
-        choose(Msat(amount), HOUR, limit, offers)
+        choose(Msat(amount), HOUR, limit, offers).map(|chosen| (chosen.offer, chosen.opening_fee))
     }
 
     #[test]
@@ -232,8 +244,8 @@ mod tests {
             proportional: Ppm(0),
             ..QUOTE
         };
-        assert_eq!(chosen(200_000, 5_000, &[flat, QUOTE]), Ok(1));
-        assert_eq!(chosen(500_000, 5_000, &[flat, QUOTE]), Ok(0));
+        assert_eq!(chosen(200_000, 5_000, &[flat, QUOTE]), Ok((1, Msat(2_000))));
+        assert_eq!(chosen(500_000, 5_000, &[flat, QUOTE]), Ok((0, Msat(3_000))));
     }
 
     #[test]
@@ -246,7 +258,10 @@ mod tests {
             },
             ..QUOTE
         };
-        assert_eq!(chosen(500_000, 5_000, &[dearer, QUOTE]), Ok(1));
+        assert_eq!(
+            chosen(500_000, 5_000, &[dearer, QUOTE]),
+            Ok((1, Msat(5_000)))
+        );
         assert_eq!(
             chosen(500_000, 4_999, &[dearer, QUOTE]),
             Err(Refusal::FeeOverLimit {
@@ -269,7 +284,15 @@ mod tests {
             choose(Msat(amount), HOUR, MaxLiquidityFee::default(), offers)
         };
         for amount in 500_000..500_050 {
-            assert_eq!(chosen(amount, 20_000), Ok(()), "{amount}");
+            let opening_fee = Msat(u64::div_ceil(amount, 50));
+            assert_eq!(
+                chosen(amount, 20_000),
+                Ok(Chosen {
+                    offer: (),
+                    opening_fee
+                }),
+                "{amount}"
+            );
         }
         assert!(matches!(
             chosen(500_000, 20_001),
@@ -295,8 +318,8 @@ mod tests {
 
     #[test]
     fn the_sizes_include_both_ends() {
-        assert_eq!(chosen(10_000, 10_000, &[QUOTE]), Ok(0));
-        assert_eq!(chosen(1_000_000, 10_000, &[QUOTE]), Ok(0));
+        assert_eq!(chosen(10_000, 10_000, &[QUOTE]), Ok((0, Msat(1_000))));
+        assert_eq!(chosen(1_000_000, 10_000, &[QUOTE]), Ok((0, Msat(10_000))));
     }
 
     #[test]
@@ -335,7 +358,10 @@ mod tests {
             longest_expiry: HOUR / 2,
             ..QUOTE
         };
-        assert_eq!(chosen(500_000, 5_000, &[short, QUOTE]), Ok(1));
+        assert_eq!(
+            chosen(500_000, 5_000, &[short, QUOTE]),
+            Ok((1, Msat(5_000)))
+        );
     }
 
     #[test]
@@ -381,7 +407,10 @@ mod tests {
             to_self_delay: ToSelfDelaySupport::too_high(delay, 1_439).unwrap(),
             ..QUOTE
         };
-        assert_eq!(chosen(500_000, 5_000, &[tight, QUOTE]), Ok(1));
+        assert_eq!(
+            chosen(500_000, 5_000, &[tight, QUOTE]),
+            Ok((1, Msat(5_000)))
+        );
     }
 
     #[test]
@@ -638,8 +667,9 @@ mod tests {
                     prop_assert_eq!(Some(max), highest);
                     prop_assert!(u32::from(delay.blocks()) > max);
                 }
-                Ok(index) => {
+                Ok(Chosen { offer: index, opening_fee }) => {
                     let bought = quotes[index];
+                    prop_assert_eq!(Some(opening_fee), cheapest);
                     prop_assert_eq!(bought.to_self_delay, ToSelfDelaySupport::allowed());
                     prop_assert!(serves(bought.sizes, amount));
                     prop_assert!(bought.longest_expiry >= expiry);

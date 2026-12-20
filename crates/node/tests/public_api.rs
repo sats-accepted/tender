@@ -12,11 +12,15 @@ use tender_node::{
     Mnemonic, Msat, Network, NetworkGraphCapacity, NodeEntropy, NodeError, NotFailedBack, NotMsat,
     NotNetwork, OnchainSyncInterval, Paid, ParseInvoiceError, ParseOrSemanticError, ParserContract,
     PayError, Payment, PaymentHash, PaymentSizes, PendingPart, Ppm, PublicKey, QuoteRefusal,
-    ReceiveError, RecordDecodeError, Refusal, RgsTimeout, RgsUrl, ScanError, SendEnd, SendState,
-    Settings, SignedSplice, SocketAddress, SocketAddressParseError, SpliceInError, SpliceInFailure,
-    StartError, ToSelfDelay, TxPrevoutBudget, VssStoreId, VssStoreIdError, Wallet, WalletEvent,
-    bip39, bitcoin, ldk_network,
+    Receivable, ReceiveError, RecordDecodeError, Refusal, RgsTimeout, RgsUrl, ScanError, SendEnd,
+    SendState, Settings, SignedSplice, SocketAddress, SocketAddressParseError, SpliceInError,
+    SpliceInFailure, StartError, ToSelfDelay, TxPrevoutBudget, VssStoreId, VssStoreIdError, Wallet,
+    WalletEvent, bip39, bitcoin, ldk_network,
 };
+
+fn receivable_fee(receivable: &Receivable) -> (PaymentHash, Msat) {
+    (receivable.invoice.payment_hash(), receivable.lsp_fee)
+}
 
 fn match_public_errors(
     channel: &Channel,
@@ -193,6 +197,7 @@ fn settings_and_public_api_types_are_accessible_from_tender_node_alone() {
     let _bad_network: NotNetwork = "testnet".parse::<Network>().unwrap_err();
     let _bad_socket: SocketAddressParseError =
         "not-an-address".parse::<SocketAddress>().unwrap_err();
+    let _ = receivable_fee as fn(&Receivable) -> (PaymentHash, Msat);
     let _ = match_public_errors
         as fn(
             &Channel,

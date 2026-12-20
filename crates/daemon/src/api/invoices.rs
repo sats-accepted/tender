@@ -77,7 +77,8 @@ pub(super) async fn create(
             &request.description,
             request.expiry_secs.unwrap_or(DEFAULT_EXPIRY_SECS),
         )
-        .await?;
+        .await?
+        .invoice;
     let location = path_of(bolt11.payment_hash());
     let invoice = Invoice::new(bolt11, InvoiceState::Open { failure: None });
     Ok((

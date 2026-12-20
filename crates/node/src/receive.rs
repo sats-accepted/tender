@@ -17,7 +17,7 @@ use tender_core::amount::{Msat, Ppm};
 use tender_core::error::ErrorKind;
 use tender_core::fee_limit::MaxLiquidityFee;
 use tender_core::invoice::Paid;
-use tender_core::quote::{PaymentSizes, Quote, Refusal, ToSelfDelaySupport, choose};
+use tender_core::quote::{Chosen, PaymentSizes, Quote, Refusal, ToSelfDelaySupport, choose};
 use tender_core::to_self_delay::ToSelfDelay;
 use tokio::task::JoinError;
 
@@ -91,6 +91,14 @@ pub enum ReceiveError {
     },
     #[error("the channel to the LSP was not usable within {waited:?} to receive {amount}")]
     Unusable { amount: Msat, waited: Duration },
+}
+
+/// An invoice `receive` made, and the most the LSP may withhold from its payment (bLIP-52 has
+/// it withhold exactly this): the bought quote's `opening_fee` through LSPS2, zero over a channel.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Receivable {
+    pub invoice: Bolt11Invoice,
+    pub lsp_fee: Msat,
 }
 
 impl ReceiveError {
@@ -213,7 +221,8 @@ fn retried<T>(mut buy: impl FnMut() -> Result<T, ReceiveError>) -> Result<T, Rec
     })
 }
 
-/// An invoice for `amount` on inbound capacity bought with the quote the core chooses.
+/// An invoice for `amount` on inbound capacity bought with the quote the core chooses, and that
+/// quote's opening fee.
 fn bought(
     node: &Node,
     amount: Msat,
@@ -221,7 +230,7 @@ fn bought(
     expiry_secs: u32,
     limit: MaxLiquidityFee,
     delay: ToSelfDelay,
-) -> Result<Bolt11Invoice, ReceiveError> {
+) -> Result<(Bolt11Invoice, Msat), ReceiveError> {
     let failed = |source| match source {
         NodeError::LiquidityRequestFailed => ReceiveError::Liquidity { amount, source },
         NodeError::LiquiditySourceUnavailable => ReceiveError::LspUnavailable { amount, source },
@@ -235,18 +244,19 @@ fn bought(
         let offers = offers
             .into_iter()
             .filter_map(|offer| Some((quote(&offer, delay)?, offer)));
-        let offer = choose(amount, expiry, limit, offers.collect())
+        let Chosen { offer, opening_fee } = choose(amount, expiry, limit, offers.collect())
             .map_err(|source| ReceiveError::Quote { amount, source })?;
         bolt11
             .receive_via_jit_channel_with_offer(amount.0, description, expiry_secs, offer)
+            .map(|invoice| (invoice, opening_fee))
             .map_err(failed)
     })
 }
 
 impl Wallet {
     /// An invoice for `amount`: over a channel with room for it, or else through a JIT
-    /// channel bought only within the wallet's liquidity-fee limit. It is recorded in the
-    /// wallet's store before it is returned.
+    /// channel bought only within the wallet's liquidity-fee limit, with what the LSP withholds
+    /// from its payment. It is recorded in the wallet's store before it is returned.
     ///
     /// # Errors
     ///
@@ -258,7 +268,7 @@ impl Wallet {
         amount: Msat,
         description: &str,
         expiry_secs: u32,
-    ) -> Result<Bolt11Invoice, ReceiveError> {
+    ) -> Result<Receivable, ReceiveError> {
         receive::amount(amount).map_err(|_| ReceiveError::AmountZero)?;
         let description = Description::new(description.to_string())
             .map(Bolt11InvoiceDescription::Direct)
@@ -295,11 +305,12 @@ impl Wallet {
         // Detached on the wallet's runtime so dropping the caller's future never leaves an
         // invoice created by LDK Node unrecorded or unwatched.
         let task = self.runtime.spawn(async move {
-            let invoice = joined(handle.spawn_blocking(move || {
+            let (invoice, lsp_fee) = joined(handle.spawn_blocking(move || {
                 match route {
                     Route::Channel => node
                         .bolt11_payment()
                         .receive(amount.0, &description, expiry_secs)
+                        .map(|invoice| (invoice, Msat(0)))
                         .map_err(|source| match source {
                             NodeError::NotRunning => ReceiveError::NotRunning { amount, source },
                             source => ReceiveError::ChannelInvoice { amount, source },
@@ -320,7 +331,7 @@ impl Wallet {
             if let (Some(permit), Some(ends)) = (deadline_permit, ends) {
                 permit.send(invoice.payment_hash(), ends);
             }
-            Ok(invoice)
+            Ok(Receivable { invoice, lsp_fee })
         });
         joined(task).await.map_err(shutdown)?
     }
@@ -332,6 +343,8 @@ mod tests {
 
     use ldk_node::lightning::ln::channelmanager::PaymentId;
     use ldk_node::lightning_liquidity::lsps2::msgs::LSPS2OpeningFeeParams;
+    use ldk_node::lightning_liquidity::lsps2::utils::compute_opening_fee;
+    use proptest::prelude::*;
 
     use super::*;
 
@@ -681,6 +694,52 @@ mod tests {
         ];
         for (error, expected) in cases {
             assert_eq!(error.kind(), expected, "{error}");
+        }
+    }
+
+    fn any_rate() -> impl Strategy<Value = u32> {
+        prop_oneof![0..50_000_u32, any::<u32>(), Just(0), Just(u32::MAX)]
+    }
+
+    /// An amount, the largest whose product with `rate` fits a `u64` and those past it included.
+    fn any_amount(rate: u32) -> impl Strategy<Value = u64> {
+        let fits = u64::MAX / u64::from(rate.max(1));
+        prop_oneof![
+            0..10_000_000_u64,
+            0..=fits,
+            any::<u64>(),
+            Just(0),
+            Just(fits),
+            Just(u64::MAX),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn the_fee_a_receive_reports_is_the_fee_ldk_holds_the_lsp_to(
+            (proportional, amount) in any_rate().prop_flat_map(|rate| (Just(rate), any_amount(rate))),
+            min_fee in prop_oneof![0..1_000_000_u64, any::<u64>(), Just(0), Just(u64::MAX)],
+        ) {
+            let quote = Quote {
+                min_fee: Msat(min_fee),
+                proportional: Ppm(proportional),
+                sizes: PaymentSizes { min: Msat(0), max: Msat(u64::MAX) },
+                longest_expiry: Duration::from_hours(1),
+                to_self_delay: ToSelfDelaySupport::allowed(),
+            };
+            let limit = MaxLiquidityFee { proportional: Ppm(1_000_000), total: None };
+            let chosen = choose(Msat(amount), Duration::from_hours(1), limit, vec![(quote, ())]);
+            // `compute_opening_fee` multiplies in `u64` (lightning-liquidity `utils.rs:58-65`) and
+            // gives no fee where that overflows; LDK Node then buys nothing.
+            if let Some(fee) = compute_opening_fee(amount, min_fee, proportional.into()) {
+                match chosen {
+                    Err(Refusal::FeeOverLimit { fee: refused, .. }) => {
+                        prop_assert_eq!(refused, Msat(fee));
+                    }
+                    Ok(Chosen { opening_fee, .. }) => prop_assert_eq!(opening_fee, Msat(fee)),
+                    other => prop_assert!(false, "{other:?}"),
+                }
+            }
         }
     }
 }

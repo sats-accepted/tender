@@ -27,7 +27,7 @@ bip39 = { version = "3.0.0", default-features = false, features = ["zeroize"] }
 getrandom = { version = "0.3", default-features = false, features = ["std"] }
 # Spec 00, Constraints and Evidence: our fork of upstream main and ldk-node#1231 (LDK 0.3-rc5),
 # with the patches Evidence lists, on our rust-lightning 0.3 fork; all to be offered upstream.
-ldk-node = { git = "https://github.com/amackillop/ldk-node", rev = "e8d139d3e7716da5736998a518d2e816bb278042", default-features = false, features = ["chain-esplora"] }
+ldk-node = { git = "https://github.com/amackillop/ldk-node", rev = "1567da0e12a70739d7e6be0207fe72d195bd58d9", default-features = false, features = ["chain-esplora"] }
 log = { version = "0.4", default-features = false }
 thiserror = "2"
 tokio = { version = "1", default-features = false, features = ["rt", "sync", "time"] }

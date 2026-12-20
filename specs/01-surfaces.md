@@ -218,13 +218,27 @@ are in spec 06.
   comes from the API's reads. A client subscribes before it reads, so a
   change between the two still reaches it. Events are not replayed to a
   client that connects later.
-- An event can reach a client more than once. On every start, clean or
-  not, LDK raises a claimed payment's event again for as long as a
-  channel's monitor holds that payment's preimage, which later commitment
-  updates on an open channel prune (a quiet or closed channel keeps it).
-  The wallet does not drop the repeat: with no acknowledgement from the
-  client it cannot know which event arrived. A client re-reads the
-  resource an event names, and never counts an event as money.
+- An event can reach a client more than once across three cases: crash
+  windows, a failing `payment_store` write, and a one-time upgrade or
+  post-downgrade migration. On a clean restart LDK Node does not
+  re-queue `PaymentReceived` once `claim_id` is persisted in
+  `emitted_claim_ids` on the payment record (Evidence), and the wallet
+  drains LDK Node's unacknowledged event queue before `Node::start()`
+  with no client subscribed (spec 04, Atomicity, startup repair and
+  crash recovery). Delivery remains at-least-once: a crash between
+  persisting a claim's event and updating `payment_store` with
+  `emitted_claim_ids`, or between handling an event and acknowledging it
+  with `event_handled()`, replays it on the next start, and an event LDK
+  re-emits after a crash before `ChannelManager` persists can reach a
+  subscribed client again; during a sustained `payment_store` write
+  failure LDK Node emits at most one copy per process even if the host
+  keeps calling `event_handled()`; and upgrading from a
+  pre-`emitted_claim_ids` binary (or returning from a downgrade that
+  dropped the odd TLV) emits one migration copy on first load while a
+  monitor still holds the preimage. The wallet does not drop a repeat:
+  with no acknowledgement from the client it cannot know which event
+  arrived. A client re-reads the resource an event names, and never
+  counts an event as money.
 - A client too slow to keep up with the stream is told it fell behind, by
   an event of type `lagged`, and disconnected. It reconnects and reads
   again.
@@ -362,7 +376,7 @@ failures in spec 06, Failure Modes.
 | A process of another user connects to the socket | The daemon refuses the connection | Unaffected; nothing moved |
 | The socket's directory is open to other users | The daemon refuses to start, naming the directory | Unaffected; nothing moved |
 | The CLI stops following (Ctrl-C, a closed terminal) | Nothing in the daemon changes: the invoice stays open, the send goes on | Unaffected |
-| The daemon restarts | Events in between are not replayed, though a claimed payment's is raised again while its channel's monitor holds the preimage; the CLI reads state again | Unaffected |
+| The daemon restarts | Events in between are not replayed; a clean restart does not re-emit `invoice_paid` once `emitted_claim_ids` is persisted, while an event unacknowledged or uncommitted before a crash or during a failing `payment_store` write (or a one-time upgrade/downgrade migration while a monitor still holds the preimage) can still replay on the next start; the CLI reads state again | Unaffected |
 | The chain source is unreachable when the daemon starts | The daemon refuses to start, naming LDK Node's error: `Node::start` asks it for fee rates and syncs the Lightning wallet from it first (Evidence) | Unaffected; nothing moved |
 | The chain source stops answering a running daemon | The balance answers from the node's last chain view, `synced_at` saying when; the CLI warns once that is older than the age the user sets. A close the LSP tells the node of over their connection is seen; one it does not, and every confirmation, is not seen until the chain source answers | The wallet's while the outage is shorter than the `to_self_delay` the wallet set the LSP. Past it, a revoked commitment the LSP broadcast can go unpunished, and what it took becomes the LSP's (Evidence) |
 | A balance is read just after the daemon starts | The Lightning wallet syncs as the node starts; until the on-chain wallet's first background sync ends, the balance is the on-chain view the node last persisted and `synced_at` is from the run before, or null on a node's first start; the CLI warns if it is older than the age the user sets, or null | Unaffected |
@@ -573,6 +587,35 @@ spec 06, Evidence.
   encode `prefix` using the currency required for successful payment". bkb
   `bkb_lookup_bolt 11`. Inference: an invoice of another network cannot be
   paid on the wallet's, and only the wallet refuses it.
+- Read 2026-12-21, at LDK Node `1567da0` on rust-lightning `9eddac4ff`.
+  `ChannelManager::read` re-queues `Event::PaymentClaimed` while a
+  `ChannelMonitor` still stores the payment preimage
+  (`lightning/src/ln/channelmanager.rs:21759-21765, 21795-21799`, pruned
+  by `ChannelMonitorImpl::provide_secret` at
+  `lightning/src/chain/channelmonitor.rs:3558-3586` once the HTLC leaves
+  current and previous holder commitments and unrevoked counterparty
+  commitments). LDK Node `1567da0` wraps `PaymentDetails` in
+  `StoredPaymentDetails` inside `PaymentStore` and persists
+  `emitted_claim_ids: Vec<PaymentId>` at fork-private odd TLV
+  `1_000_001` (`optional_vec`, omitted when empty; preserved across
+  `update`, `insert_or_update`, `mutate`, and inbound `insert`,
+  `src/payment/store.rs:114-396`). Under
+  `inbound_payment_hash_index.lock_claim` (shared with
+  `Node::remove_payment`, which no Tender surface calls; removing a
+  payment while a monitor still holds its preimage would let LDK Node
+  replay it on the next start), `PaymentClaimed` skips queuing only when
+  the stored record is `Inbound` and `emitted_claim_ids` contains
+  `claim_id` (clearing `claim_id` from `published_in_process_claims`),
+  and otherwise uses `EventQueue::add_event_then` to suppress repeat
+  queuing for any `claim_id` in `published_in_process_claims` (bounding
+  sustained `payment_store` write failures to at most one copy per
+  process even after `event_handled()`) or already unhandled in the
+  queue with `claim_id == payment_id`, persist `Event::PaymentReceived`
+  before updating `payment_store` with `emitted_claim_id`, and publish
+  to memory and wake waiters once queue persistence succeeds even if
+  `payment_store` returns an error
+  (`src/event.rs:806-809, 831, 854-930, 1386-1412, 2214-2419`;
+  `src/lib.rs:3182-3203`).
 
 ## Open Questions
 

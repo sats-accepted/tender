@@ -645,16 +645,17 @@ Rust `std` from `rustc 1.99.1` (`58cf8f9c3`, 2026-10-13).
     kept raw BOLT11 text on `Invoice`. Outbound `GET /payments/{payment_hash}`
     uses O(1) `Node::payment` (`crates/node/src/pay.rs:445-456` at `e9961b6`).
 - **LDK Node and LDK KV namespaces**:
-  - LDK Node `cc477bc` (re-verified at `f6de704`, 2026-12-20;
+  - LDK Node `cc477bc` (re-verified at `1567da0`, 2026-12-21;
     `src/io/mod.rs:23-137`): `""` (`events`, `peers`,
     `node_metrics`, `vss_schema_version` at `src/io/vss_store.rs:81`,
-    `external_pathfinding_scores_cache` at `src/io/utils.rs:54`), `payments`,
-    `inbound_payments_by_hash` (`""`, `meta`), `pending_payments`,
-    `channel_tx_facts`, `splice_watch` (`""`, `settled`),
-    `forwarded_payments` (`details`, `replay_markers`, `channel_stats`,
-    `channel_pair_stats`), `lsps2_leases`, `lsps2_cache_targets`, `bdk_wallet`,
-    `static_invoices`.
-  - rust-lightning `8653ce2e1` (re-verified at `5db304c7b`, 2026-12-20;
+    `external_pathfinding_scores_cache` at `src/io/utils.rs:54`), `payments`
+    (carrying `emitted_claim_ids` at odd TLV `1_000_001` with no extra
+    namespace), `inbound_payments_by_hash` (`""`, `meta`),
+    `pending_payments`, `channel_tx_facts`, `splice_watch` (`""`,
+    `settled`), `forwarded_payments` (`details`, `replay_markers`,
+    `channel_stats`, `channel_pair_stats`), `lsps2_leases`,
+    `lsps2_cache_targets`, `bdk_wallet`, `static_invoices`.
+  - rust-lightning `8653ce2e1` (re-verified at `9eddac4ff`, 2026-12-20;
     `lightning/src/util/persist.rs:58-121`;
     `lightning-liquidity/src/persist.rs:31`): `""` (`manager`, `network_graph`,
     `scorer`, `output_sweeper`), `monitors`, `monitor_updates`,

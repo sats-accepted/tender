@@ -255,7 +255,10 @@ are in spec 06.
 - An event can reach a client more than once across four cases: crash
   windows, a failing `payment_store` write, a one-time upgrade or
   post-downgrade migration, and a `splice_in_held` raised again after a
-  restart for coins still held (spec 03, Events). On a clean restart LDK
+  restart for coins still held. That repeat reaches a client only when the
+  first decision that holds the coins comes after the API serves, such as
+  when the LSP reconnects late; before that, the client reads the hold from
+  `/balance` (spec 03, Events). On a clean restart LDK
   Node does not re-queue `PaymentReceived` once `claim_id` is persisted in
   `emitted_claim_ids` on the payment record (Evidence), and the wallet
   drains LDK Node's unacknowledged event queue before `Node::start()`

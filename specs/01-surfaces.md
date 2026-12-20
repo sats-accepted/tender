@@ -218,11 +218,13 @@ are in spec 06.
   comes from the API's reads. A client subscribes before it reads, so a
   change between the two still reaches it. Events are not replayed to a
   client that connects later.
-- An event can reach a client more than once: after a crash, LDK raises
-  again an event it had not marked handled, such as a claimed payment. The
-  wallet does not drop the repeat: with no acknowledgement from the client
-  it cannot know which event arrived. A client re-reads the resource an
-  event names, and never counts an event as money.
+- An event can reach a client more than once. On every start, clean or
+  not, LDK raises a claimed payment's event again for as long as a
+  channel's monitor holds that payment's preimage, which later commitment
+  updates on an open channel prune (a quiet or closed channel keeps it).
+  The wallet does not drop the repeat: with no acknowledgement from the
+  client it cannot know which event arrived. A client re-reads the
+  resource an event names, and never counts an event as money.
 - A client too slow to keep up with the stream is told it fell behind, by
   an event of type `lagged`, and disconnected. It reconnects and reads
   again.
@@ -360,7 +362,7 @@ failures in spec 06, Failure Modes.
 | A process of another user connects to the socket | The daemon refuses the connection | Unaffected; nothing moved |
 | The socket's directory is open to other users | The daemon refuses to start, naming the directory | Unaffected; nothing moved |
 | The CLI stops following (Ctrl-C, a closed terminal) | Nothing in the daemon changes: the invoice stays open, the send goes on | Unaffected |
-| The daemon restarts | Events in between are not replayed, though one LDK had not marked handled before a crash is raised again; the CLI reads state again | Unaffected |
+| The daemon restarts | Events in between are not replayed, though a claimed payment's is raised again while its channel's monitor holds the preimage; the CLI reads state again | Unaffected |
 | The chain source is unreachable when the daemon starts | The daemon refuses to start, naming LDK Node's error: `Node::start` asks it for fee rates and syncs the Lightning wallet from it first (Evidence) | Unaffected; nothing moved |
 | The chain source stops answering a running daemon | The balance answers from the node's last chain view, `synced_at` saying when; the CLI warns once that is older than the age the user sets. A close the LSP tells the node of over their connection is seen; one it does not, and every confirmation, is not seen until the chain source answers | The wallet's while the outage is shorter than the `to_self_delay` the wallet set the LSP. Past it, a revoked commitment the LSP broadcast can go unpunished, and what it took becomes the LSP's (Evidence) |
 | A balance is read just after the daemon starts | The Lightning wallet syncs as the node starts; until the on-chain wallet's first background sync ends, the balance is the on-chain view the node last persisted and `synced_at` is from the run before, or null on a node's first start; the CLI warns if it is older than the age the user sets, or null | Unaffected |

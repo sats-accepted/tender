@@ -1120,13 +1120,14 @@ read on 2026-11-22 or later say so.
   does not apply `max_response_size` to its 2xx body.)
 - The wallet's parser of scanned payment text comes from a fork, on a branch
   that holds every rev this repo pins: bitcoin-payment-instructions
-  `wallet-0.3` `b8a0dc1` of
+  `wallet-0.3` `5146cc5` of
   `github.com/amackillop/bitcoin-payment-instructions`, on Forgejo `main`
   `9761188` (0.9.0-rc1). It gives a BIP 321 on-chain fallback the BOLT 11
-  invoice's amount (`0913f94`) and names what `WrongNetwork` found
-  (`1aac542`, `b6a2af1`, `b8a0dc1`); each is offered upstream from a branch of its own,
-  `bip321-amountless-fallback` and `wrong-network-names-found` (spec 01,
-  Evidence). Read 2026-12-21.
+  invoice's amount (`0913f94`), names what `WrongNetwork` found (`1aac542`,
+  `b6a2af1`, `b8a0dc1`), and holds a URI's `amount=` to its methods with no
+  address (`44480de`, `5146cc5`); each is offered upstream from a branch of
+  its own, `bip321-amountless-fallback`, `wrong-network-names-found` and
+  `bip321-amount-binds-addressless` (spec 01, Evidence). Read 2026-12-21.
 - With zero-fee commitments on, LDK Node's Esplora chain source submits a
   dummy TRUC package at start and fails the start on any error: a 404 is
   `ChainSourceNotSupported`, anything else `ConnectionFailed`

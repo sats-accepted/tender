@@ -502,7 +502,7 @@ mod tests {
     /// When every test scans, a minute after [`ISSUED`].
     const NOW: Duration = ISSUED.saturating_add(Duration::from_mins(1));
     const EXPIRY: Duration = Duration::from_secs(3_600);
-    /// bitcoin-payment-instructions' reasons, `src/lib.rs:918`, `:989`, `:1018` and `:1022` at `b8a0dc1`.
+    /// bitcoin-payment-instructions' reasons, `src/lib.rs:919`, `:991`, `:1025` and `:1029` at `5146cc5`.
     const WHY_AMOUNTS: &str =
         "Had multiple different amounts in lightning payment methods in a BIP 321 bitcoin: URI";
     const WHY_AMOUNTLESS: &str =
@@ -613,6 +613,7 @@ mod tests {
                     format!("bitcoin:?lightning={bolt11}"),
                     format!("bitcoin:{address}?lightning={bolt11}"),
                     format!("bitcoin:{address}?amount=0.00002&lightning={bolt11}"),
+                    format!("bitcoin:?amount=0.00002&lightning={bolt11}"),
                     format!("BITCOIN:{address}?LIGHTNING={bolt11}"),
                     format!("  bitcoin:?lightning={bolt11}\n"),
                     format!("\t{bolt11} "),
@@ -944,12 +945,30 @@ mod tests {
             ..Invoice::regtest()
         }
         .signed();
-        let uri = format!("bitcoin:{ADDRESS}?amount=0.001&lightning={amountless}");
+        for uri in [
+            format!("bitcoin:{ADDRESS}?amount=0.001&lightning={amountless}"),
+            format!("bitcoin:?amount=0.001&lightning={amountless}"),
+        ] {
+            assert_eq!(
+                regtest(&uri),
+                Err(ScanError::Inconsistent {
+                    input: uri.clone(),
+                    why: WHY_AMOUNTLESS,
+                }),
+                "{uri}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_amount_binds_a_uri_with_no_address() {
+        let invoice = Invoice::regtest().signed();
+        let uri = format!("bitcoin:?amount=0.00001&lightning={invoice}");
         assert_eq!(
             regtest(&uri),
             Err(ScanError::Inconsistent {
                 input: uri.clone(),
-                why: WHY_AMOUNTLESS,
+                why: WHY_DIFFERED,
             })
         );
     }
@@ -962,8 +981,12 @@ mod tests {
                 ..Invoice::regtest()
             }
             .signed();
-            let uri = format!("bitcoin:{ADDRESS}?amount=0.00001&lightning={invoice}");
-            assert_eq!(regtest(&uri), Ok(invoice), "{uri}");
+            for uri in [
+                format!("bitcoin:{ADDRESS}?amount=0.00001&lightning={invoice}"),
+                format!("bitcoin:?amount=0.00001&lightning={invoice}"),
+            ] {
+                assert_eq!(regtest(&uri), Ok(invoice.clone()), "{uri}");
+            }
         }
     }
 
@@ -975,15 +998,19 @@ mod tests {
                 ..Invoice::regtest()
             }
             .signed();
-            let uri = format!("bitcoin:{ADDRESS}?amount=0.00001&lightning={invoice}");
-            assert_eq!(
-                regtest(&uri),
-                Err(ScanError::Inconsistent {
-                    input: uri.clone(),
-                    why: WHY_DIFFERED,
-                }),
-                "{uri}"
-            );
+            for uri in [
+                format!("bitcoin:{ADDRESS}?amount=0.00001&lightning={invoice}"),
+                format!("bitcoin:?amount=0.00001&lightning={invoice}"),
+            ] {
+                assert_eq!(
+                    regtest(&uri),
+                    Err(ScanError::Inconsistent {
+                        input: uri.clone(),
+                        why: WHY_DIFFERED,
+                    }),
+                    "{uri}"
+                );
+            }
         }
     }
 
@@ -995,16 +1022,19 @@ mod tests {
             ..Invoice::regtest()
         }
         .signed();
-        let equal = format!("bitcoin:{ADDRESS}?amount=0.00001001&lightning={invoice}");
-        assert_eq!(regtest(&equal), Ok(invoice.clone()));
-        let within_100_sat = format!("bitcoin:{ADDRESS}?amount=0.00001&lightning={invoice}");
-        assert_eq!(
-            regtest(&within_100_sat),
-            Err(ScanError::Inconsistent {
-                input: within_100_sat.clone(),
-                why: WHY_FALLBACKS,
-            })
-        );
+        for body in [ADDRESS, ""] {
+            let equal = format!("bitcoin:{body}?amount=0.00001001&lightning={invoice}");
+            assert_eq!(regtest(&equal), Ok(invoice.clone()), "{equal}");
+            let within_100_sat = format!("bitcoin:{body}?amount=0.00001&lightning={invoice}");
+            assert_eq!(
+                regtest(&within_100_sat),
+                Err(ScanError::Inconsistent {
+                    input: within_100_sat.clone(),
+                    why: WHY_FALLBACKS,
+                }),
+                "{within_100_sat}"
+            );
+        }
     }
 
     #[test]

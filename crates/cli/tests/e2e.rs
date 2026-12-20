@@ -818,27 +818,8 @@ fn an_address_is_one_of_the_wallets_network_and_never_repeats() -> Result<(), Bo
     Ok(())
 }
 
-#[test]
-#[ignore = "needs Docker and just images; run with just e2e"]
-fn a_deposit_with_a_channel_is_spliced_in_and_spendable_once_the_lsp_locks_it()
--> Result<(), Box<dyn Error>> {
-    let (project, wallet) = with_a_channel()?;
-    let opened = the_channel(&project)?;
-    let opened_txid = funding_txid(&opened)?;
-    assert_eq!(value(&opened)?, 99_000);
-    let mut events = wallet.subscribe()?;
-
-    let address = wallet.run(&["address"])?;
-    project.send_to_address(&address, 50_000)?;
-    project.mine(1)?;
-    lsp_at_tip(&project)?;
-
-    let started = events.wait_for(&wallet, tender_api::EVENT_SPLICE_IN_STARTED)?;
-    assert_eq!(started.path, "/balance");
-    assert_eq!(started.failure, None);
-
-    // `splice_in_started` fires before the broadcast splice tx is guaranteed in bitcoind's
-    // mempool, so mining immediately can miss it.
+fn wait_for_mempool_tx(project: &Project, exclude_txid: &str) -> Result<String, Box<dyn Error>> {
+    let mut found = None;
     let mut mempool_error = None;
     until(
         "the splice-in transaction to enter the mempool",
@@ -846,7 +827,10 @@ fn a_deposit_with_a_channel_is_spliced_in_and_spendable_once_the_lsp_locks_it()
         || {
             let raw = project.bitcoin_cli(&["getrawmempool"])?;
             match serde_json::from_str::<Vec<String>>(&raw) {
-                Ok(txids) => Ok(txids.iter().any(|txid| txid != opened_txid)),
+                Ok(txids) => {
+                    found = txids.into_iter().find(|txid| txid != exclude_txid);
+                    Ok(found.is_some())
+                }
                 Err(err) => {
                     mempool_error = Some(err);
                     Ok(true)
@@ -857,46 +841,20 @@ fn a_deposit_with_a_channel_is_spliced_in_and_spendable_once_the_lsp_locks_it()
     if let Some(err) = mempool_error {
         return Err(err.into());
     }
-    let before_lock: tender_api::Balance = wallet.api_get("/balance")?;
-    assert_eq!(before_lock.spendable_msat.0.0, 49_500_000);
+    Ok(found.ok_or("splice-in transaction missing from mempool")?)
+}
 
-    project.mine(1)?;
-    lsp_at_tip(&project)?;
-
-    let confirmed = events.wait_for(&wallet, tender_api::EVENT_SPLICE_IN_CONFIRMED)?;
-    assert_eq!(confirmed.path, "/balance");
-    assert_eq!(confirmed.failure, None);
-
-    let after: tender_api::Balance = wallet.api_get("/balance")?;
-    assert!(
-        after.spendable_msat.0.0 > 49_500_000 + 49_000_000
-            && after.spendable_msat.0.0 < 49_500_000 + 50_000_000,
-        "unexpected spendable_msat after splice-in: {after:?}"
-    );
-    assert_eq!(after.pending_msat.0.0, 0);
-
-    // On-chain sync runs on a separate timer from lightning sync, so `uncounted` can clear later.
-    let mut balance_error = None;
-    until("on-chain sync to clear uncounted", WAIT, || match wallet
-        .api_get::<tender_api::Balance>("/balance")
-    {
-        Err(err) => {
-            balance_error = Some(err);
-            Ok(true)
-        }
-        Ok(balance) => Ok(!balance.uncounted),
-    })?;
-    if let Some(err) = balance_error {
-        return Err(err);
-    }
-
+fn wait_for_spliced_channel(
+    project: &Project,
+    opened_txid: &str,
+) -> Result<serde_json::Value, Box<dyn Error>> {
     // `ChannelReady` fires when the wallet queues `splice_locked`, before the LSP processes it.
     let mut spliced = None;
     let mut channel_error = None;
     until(
         "the LSP to lock the spliced funding",
         WAIT,
-        || match the_channel(&project) {
+        || match the_channel(project) {
             Err(err) => {
                 channel_error = Some(err);
                 Ok(true)
@@ -917,7 +875,103 @@ fn a_deposit_with_a_channel_is_spliced_in_and_spendable_once_the_lsp_locks_it()
     if let Some(err) = channel_error {
         return Err(err);
     }
-    let spliced = spliced.ok_or("the LSP did not report the spliced channel")?;
+    Ok(spliced.ok_or("the LSP did not report the spliced channel")?)
+}
+
+#[test]
+#[ignore = "needs Docker and just images; run with just e2e"]
+fn a_deposit_with_a_channel_is_spliced_in_and_spendable_once_the_lsp_locks_it()
+-> Result<(), Box<dyn Error>> {
+    let (project, wallet) = with_a_channel()?;
+    let opened = the_channel(&project)?;
+    let opened_txid = funding_txid(&opened)?;
+    assert_eq!(value(&opened)?, 99_000);
+    let mut events = wallet.subscribe()?;
+
+    let address = wallet.run(&["address"])?;
+    let deposit_txid = project.send_to_address(&address, 50_000)?;
+
+    let seen = events.wait_for(&wallet, tender_api::EVENT_ONCHAIN_RECEIVED)?;
+    assert_eq!(seen.path, "/balance");
+    assert_eq!(seen.failure, None);
+
+    let unconfirmed: tender_api::Balance = wallet.api_get("/balance")?;
+    assert_eq!(unconfirmed.spendable_msat.0.0, 49_500_000);
+    assert_eq!(unconfirmed.pending_msat.0.0, 50_000_000);
+    assert!(!unconfirmed.uncounted);
+    assert_eq!(
+        unconfirmed.pending,
+        [tender_api::PendingPart::Unconfirmed {
+            amount_msat: tender_api::MsatString(tender_core::amount::Msat(50_000_000)),
+            txid: deposit_txid.clone(),
+        }]
+    );
+    assert_eq!(
+        wallet.run(&["balance"])?,
+        format!(
+            "49500000 msat spendable, 50000000 msat pending\n  50000000 msat unconfirmed \
+             ({deposit_txid})"
+        )
+    );
+
+    project.mine(1)?;
+    lsp_at_tip(&project)?;
+
+    let deposit_confirmed = events.wait_for(&wallet, tender_api::EVENT_ONCHAIN_RECEIVED)?;
+    assert_eq!(deposit_confirmed.path, "/balance");
+    assert_eq!(deposit_confirmed.failure, None);
+
+    let started = events.wait_for(&wallet, tender_api::EVENT_SPLICE_IN_STARTED)?;
+    assert_eq!(started.path, "/balance");
+    assert_eq!(started.failure, None);
+
+    // `splice_in_started` fires before the broadcast splice tx is guaranteed in bitcoind's
+    // mempool, so mining immediately can miss it.
+    let splice_txid = wait_for_mempool_tx(&project, opened_txid)?;
+
+    let before_lock: tender_api::Balance = wallet.api_get("/balance")?;
+    assert_eq!(before_lock.spendable_msat.0.0, 49_500_000);
+    assert!(!before_lock.uncounted);
+    let [
+        tender_api::PendingPart::Splicing {
+            amount_msat,
+            txid: Some(pending_txid),
+            confirmations: Some(0),
+        },
+    ] = before_lock.pending.as_slice()
+    else {
+        panic!("expected signed splicing pending part, got: {before_lock:?}");
+    };
+    assert_eq!(pending_txid, &splice_txid);
+    assert_eq!(before_lock.pending_msat, *amount_msat);
+    let splicing_msat = amount_msat.0.0;
+    assert!(
+        splicing_msat > 49_000_000 && splicing_msat < 50_000_000,
+        "unexpected splicing amount_msat: {before_lock:?}"
+    );
+    assert_eq!(
+        wallet.run(&["balance"])?,
+        format!(
+            "49500000 msat spendable, {splicing_msat} msat pending\n  {splicing_msat} msat \
+             splicing ({splice_txid}, unconfirmed)"
+        )
+    );
+
+    project.mine(1)?;
+    lsp_at_tip(&project)?;
+
+    let confirmed = events.wait_for(&wallet, tender_api::EVENT_SPLICE_IN_CONFIRMED)?;
+    assert_eq!(confirmed.path, "/balance");
+    assert_eq!(confirmed.failure, None);
+
+    let after: tender_api::Balance = wallet.api_get("/balance")?;
+    assert_eq!(after.spendable_msat.0.0, 49_500_000 + splicing_msat);
+    assert_eq!(after.pending_msat.0.0, 0);
+    assert!(after.pending.is_empty(), "{after:?}");
+    assert!(!after.uncounted);
+
+    let spliced = wait_for_spliced_channel(&project, opened_txid)?;
+    assert_eq!(funding_txid(&spliced)?, splice_txid);
     let added_sats = value(&spliced)? - 99_000;
     assert_eq!(after.spendable_msat.0.0, 49_500_000 + added_sats * 1_000);
     Ok(())

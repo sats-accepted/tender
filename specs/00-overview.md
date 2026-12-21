@@ -1395,6 +1395,14 @@ read on 2026-11-22 or later say so.
   `EventQueue::add_event_then` with `published_in_process_claims`; spec 01,
   Evidence). The LSP's LDK Server stays on `8902f23` on rust-lightning
   `8653ce2e1`.
+- Later on 2026-12-21 the wallet moved to LDK Node `f8cb7a8`, on the same
+  branch and rust-lightning `9eddac4ff`: `1567da0` plus `890a414`, which
+  applies this node's own splice round to the on-chain wallet once the chain
+  source accepts its broadcast, and `f8cb7a8`, which keeps every send from
+  spending that round's outputs until an on-chain sync reports it (spec 03,
+  Evidence). The upstream-PR branch `splice-applied-at-broadcast` carries
+  both squashed as `7438c99` and `15568c8`, on upstream `a25352d`. The LSP's
+  LDK Server stays on `8902f23` on rust-lightning `8653ce2e1`.
 - RUSTSEC-2026-0543 (2026-09-14, informational "unmaintained", no patched
   version; chronotope/chrono#1768) marks every chrono release unmaintained,
   with jiff and time as alternatives. The wallet does not depend on chrono:
@@ -1722,7 +1730,7 @@ read on 2026-11-22 or later say so.
   feerate would bring back the disagreement this spec rejects. Settled by an
   LDK Node hook that refuses an inbound channel by type, or a check once the
   channel exists and what the wallet does on a mismatch.
-- **Leaving the forks.** The wallet runs the fork's LDK Node `1567da0` on
+- **Leaving the forks.** The wallet runs the fork's LDK Node `f8cb7a8` on
   rust-lightning `9eddac4ff` and the LSP its `8902f23` on rust-lightning
   `8653ce2e1` (both on branch `wallet-0.3`), through LDK Server `3c4a656`; the
   wallet also takes esplora-client and bdk_esplora from forks (Evidence).
@@ -1751,6 +1759,8 @@ read on 2026-11-22 or later say so.
   `PaymentReceived` replay deduplication (`StoredPaymentDetails`
   `emitted_claim_ids` at fork-private odd TLV `1_000_001`, upstream `11`,
   and `EventQueue::add_event_then`),
+  its own splice rounds applied to the on-chain wallet at broadcast, their
+  outputs unspendable until a sync reports them,
   `Node::inbound_payment_by_hash` and its pre-`claim_funds` barrier,
   `OnchainPayment::{list_unspent, tx_status, max_send_amount}`,
   `UnspentOutput::is_internal`, `Event::OnchainWalletSynced` (`txs` at odd

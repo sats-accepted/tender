@@ -570,6 +570,7 @@ can already read the deposit and raise its `splice_in_held` or
 | A sibling splice round locks and supersedes an unconfirmed splice-in | `splice_in_failed` with `superseded`; its record is removed and its freed coins are decided on at the next trigger | The wallet's, on chain |
 | The daemon restarts while a splice-in or send is negotiated | Once LDK reports nothing pending for the `id` across its listed channels and queued events, a send is `failed` with `interrupted` and a splice-in removes its record and raises `splice_in_failed` with `interrupted`, deciding on its coins again at start | The wallet's; nothing was signed |
 | The daemon restarts after a splice is signed, before it locks | Reconciled: the splice-in or send resumes in `confirming` | The wallet's, in the channel once it locks |
+| An on-chain sync reads a backend that has not seen the wallet's broadcast splice yet (a load-balanced Esplora whose replicas lag), evicting it | Its spent coins are listed again, still locked. `uncounted` is falsely true from the splice's lock until the next on-chain sync that reports the splice, in the mempool or confirmed (Evidence) | The wallet's, in the channel once the splice locks; the coins stay locked meanwhile |
 | The daemon crashes during a direct send or direct bump after LDK Node signs and persists it, before Tender records `txid` | Reconciled at start via the durable operation ID: `txid` is appended, broadcast is ensured, and the send resumes in `confirming`; never marked `interrupted` or retried as a duplicate | The amount is the recipient's once the transaction confirms; the rest stays the wallet's |
 | Coins held over the fee limit | `fee_over_limit` in `pending` with the estimate and the limit, `splice_in_held` once per hold, and again after a restart, reaching a client only if it is subscribed when the first decision that holds the coins sends the event | The wallet's, on chain |
 | A send's resolved fee rate is over the limit, or its amount over the maximum | `422`, naming the estimate and limit, or the maximum; nothing is recorded | Nothing moved |
@@ -911,6 +912,28 @@ whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
     (`lightning-background-processor/src/lib.rs:1149`), reading open-channel
     `spendable_msat` and `incoming_payment` from the same `ChannelDetails`
     snapshot avoids the monitor-vs-manager double-count window.
+- Read on 2026-12-21 at LDK Node `f8cb7a8` (branch `wallet-0.3`):
+  - `ChainSource::continuously_process_broadcast_queue` hands the txids the
+    chain source accepted to `Wallet::queue_broadcast_rounds`
+    (`src/chain/mod.rs:627-661`, `src/wallet/mod.rs:455`). One task applies
+    each in broadcast order as unconfirmed, if it spends a locked outpoint,
+    is not yet in the wallet's graph, and is the latest round of a funding
+    payment whose `channel_tx_facts` carry this node's share
+    (`apply_broadcast_rounds`, `is_latest_own_funding_round`,
+    `src/wallet/mod.rs:497, 558`). A splice's inputs so leave `list_unspent`
+    when it is broadcast, not at the next on-chain sync.
+  - Until an on-chain sync reports such a round, in the mempool or by its
+    confirmation, `send_to_address`, the drain behind the max-amount queries
+    and channel funding mark its unconfirmed outputs unspendable
+    (`src/wallet/mod.rs:2351, 2801, 3249`); the balance still counts them.
+    A restart rebuilds that set from the facts of the wallet's unconfirmed
+    transactions (`unreported_rounds_at_start`, `src/wallet/mod.rs:276`,
+    called at `src/builder.rs:2105`).
+  - An Esplora sync from a backend that has not seen the round yet, such as
+    a load-balanced Esplora whose replicas lag, still evicts it: bdk_esplora
+    evicts every expected txid missing from a script's history
+    (`crates/esplora/src/async_ext.rs:448-480` at bdk `1028b3f`). Its inputs
+    are then listed again, still locked (Failure Modes).
 
 ## Open Questions
 

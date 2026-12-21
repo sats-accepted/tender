@@ -58,19 +58,19 @@ fn match_public_errors(
         _ => None,
     };
     let scan: Option<&ScanError> = match parse {
-        ParseInvoiceError::Clock(_)
-        | ParseInvoiceError::Duplicate { .. }
-        | ParseInvoiceError::Shutdown(_) => None,
+        ParseInvoiceError::Clock(_) | ParseInvoiceError::Shutdown(_) => None,
+        ParseInvoiceError::Duplicate { expired, .. }
+        | ParseInvoiceError::SentToAnother { expired, .. } => Some(expired),
         ParseInvoiceError::Scan(source)
         | ParseInvoiceError::Unchecked {
             expired: source, ..
         } => Some(source),
-        ParseInvoiceError::SentToAnother { expired, .. } => Some(expired),
     };
     let _repeats: Option<(PaymentHash, SendState)> = match parse {
         ParseInvoiceError::Duplicate {
             payment_hash,
             state,
+            ..
         } => Some((*payment_hash, *state)),
         _ => None,
     };

@@ -95,6 +95,8 @@ pub enum ParseInvoiceError {
     Duplicate {
         payment_hash: PaymentHash,
         state: SendState,
+        #[source]
+        expired: Box<ScanError>,
     },
     #[error(transparent)]
     Scan(ScanError),
@@ -420,6 +422,7 @@ fn expired_or_sent(input: &str, records: &Records, expired: ScanError) -> ParseI
         }) => ParseInvoiceError::Duplicate {
             payment_hash,
             state,
+            expired: Box::new(expired),
         },
         Err(PayError::SentToAnother {
             pays, sent, state, ..
@@ -1281,7 +1284,15 @@ mod tests {
             assert!(
                 matches!(
                     answered,
-                    ParseInvoiceError::Duplicate { payment_hash: HASH, state: found } if found == state
+                    ParseInvoiceError::Duplicate {
+                        payment_hash: HASH,
+                        state: found,
+                        ref expired,
+                    } if found == state
+                        && matches!(
+                            **expired,
+                            ScanError::Expired { ref input, .. } if *input == text
+                        )
                 ),
                 "{state}: {answered:?}"
             );

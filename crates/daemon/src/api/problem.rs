@@ -1068,22 +1068,27 @@ mod tests {
     #[test]
     fn a_text_retried_after_expiry_answers_the_send_it_repeats() {
         let hash = tender_node::PaymentHash([7; 32]);
-        let duplicate = Problem::from(ParseInvoiceError::Duplicate {
+        let duplicate = |state| ParseInvoiceError::Duplicate {
             payment_hash: hash,
-            state: tender_node::SendState::Succeeded { fee: None },
-        });
+            state,
+            expired: Box::new(expired()),
+        };
         assert_eq!(
-            location(duplicate),
+            location(Problem::from(duplicate(
+                tender_node::SendState::Succeeded { fee: None }
+            ))),
             Some(format!("/payments/{}", "07".repeat(32)))
         );
-        let duplicate = Problem::from(ParseInvoiceError::Duplicate {
-            payment_hash: hash,
-            state: tender_node::SendState::Pending,
-        })
-        .details();
+        let causes = chain(&duplicate(tender_node::SendState::Pending));
+        let text = two_invoices(Duration::from_hours(500_000));
+        assert!(
+            causes.iter().any(|cause| cause.contains(&text)),
+            "{causes:?}"
+        );
+        let details = Problem::from(duplicate(tender_node::SendState::Pending)).details();
         assert_eq!(
-            (duplicate.status, duplicate.kind.as_str()),
-            (409, "/problems/payment-exists")
+            (details.status, details.kind.as_str(), details.causes),
+            (409, "/problems/payment-exists", causes)
         );
 
         let unchecked = ParseInvoiceError::Unchecked {

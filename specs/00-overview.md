@@ -1120,16 +1120,25 @@ read on 2026-11-22 or later say so.
   does not apply `max_response_size` to its 2xx body.)
 - The wallet's parser of scanned payment text comes from a fork, on a branch
   that holds every rev this repo pins: bitcoin-payment-instructions
-  `wallet-0.3` `5722580` of
+  `wallet-0.3` `50562a8` of
   `github.com/amackillop/bitcoin-payment-instructions`, on Forgejo `main`
   `9761188` (0.9.0-rc1). It gives a BIP 321 on-chain fallback the BOLT 11
   invoice's amount (`0913f94`), names what `WrongNetwork` found (`1aac542`,
   `b6a2af1`, `b8a0dc1`), holds a URI's `amount=` to its methods with no
-  address (`44480de`, `5146cc5`), and skips the LNURL override for a
-  `bitcoin:` URI (`22b279d`, `5722580`); each is offered upstream from a
-  branch of its own, `bip321-amountless-fallback`,
-  `wrong-network-names-found`, `bip321-amount-binds-addressless` and
-  `bitcoin-uri-skips-lnurl` (spec 01, Evidence). Read 2026-12-21.
+  address (`44480de`, `5146cc5`), skips the LNURL override for a
+  `bitcoin:` URI (`22b279d`, `5722580`), decodes hex escapes in a `pop`
+  in either case (`d489461`), compares keys with escaped unreserved
+  characters decoded and refuses a key a URI query cannot hold
+  (`4f183dd`), ends a `bitcoin:` URI at its fragment (`b4c87fb`), refuses
+  `req-label` and `req-message` (`b37e389`), and drops an optional `pop`
+  that would open a browser (`50562a8`). Each is offered upstream from a
+  branch of its own (spec 01, Evidence): `bip321-amountless-fallback`,
+  `wrong-network-names-found`, `bip321-amount-binds-addressless-v2`
+  (superseding `bip321-amount-binds-addressless`),
+  `bitcoin-uri-skips-lnurl-v2` (superseding `bitcoin-uri-skips-lnurl`),
+  `bip321-pop-hex-escapes`, `bip321-percent-decoded-keys`,
+  `bip321-fragment-ends-query`, `bip321-req-label-message` and
+  `bip321-pop-web-scheme`. Read 2026-12-21.
 - With zero-fee commitments on, LDK Node's Esplora chain source submits a
   dummy TRUC package at start and fails the start on any error: a 404 is
   `ChainSourceNotSupported`, anything else `ConnectionFailed`

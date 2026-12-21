@@ -1004,6 +1004,147 @@ mod tests {
     }
 
     #[test]
+    fn a_uris_fragment_holds_no_method() {
+        let first = Invoice::regtest().signed();
+        let second = Invoice {
+            hash: 2,
+            ..Invoice::regtest()
+        }
+        .signed();
+        for uri in [
+            format!("bitcoin:{ADDRESS}?amount=0.00002&label={LNURL}#&lightning={first}"),
+            format!("bitcoin:{ADDRESS}?amount=0.00002&label=shop#&lightning={first}"),
+        ] {
+            assert_eq!(
+                regtest(&uri),
+                Err(ScanError::OnChainOnly { input: uri.clone() }),
+                "{uri}"
+            );
+        }
+        let uri = format!("bitcoin:?label=shop#&lightning={first}");
+        assert_eq!(
+            regtest(&uri),
+            Err(ScanError::Malformed {
+                input: uri.clone(),
+                cause: Malformed::Unrecognized,
+            })
+        );
+        let uri = format!("bitcoin:?lightning={first}#&lightning={second}");
+        assert_eq!(regtest(&uri), Ok(first));
+    }
+
+    #[test]
+    fn a_key_is_read_with_its_escaped_unreserved_characters_decoded() {
+        let first = Invoice::regtest().signed();
+        let second = Invoice {
+            hash: 2,
+            ..Invoice::regtest()
+        }
+        .signed();
+        let uri = format!("bitcoin:?%61mount=0.00001&lightning={first}");
+        assert_eq!(
+            regtest(&uri),
+            Err(ScanError::Inconsistent {
+                input: uri.clone(),
+                why: WHY_DIFFERED,
+            })
+        );
+        let uri = format!("bitcoin:?%6Cightning={first}&lightning={second}");
+        assert_eq!(regtest(&uri), Ok(first.clone()));
+        for uri in [
+            format!("bitcoin:{ADDRESS}?%72eq-pop=app:&lightning={first}"),
+            format!("bitcoin:?req%2Dpop=https:evil&lightning={first}"),
+        ] {
+            assert_eq!(
+                regtest(&uri),
+                Err(ScanError::RequiredParameter { input: uri.clone() }),
+                "{uri}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_key_holding_what_a_uri_query_cannot_is_malformed() {
+        /// bitcoin-payment-instructions' reason, `param_key` in `src/lib.rs` at `50562a8`.
+        const WHY: &str =
+            "A query parameter key in a BIP 321 bitcoin: URI held a character a URI query cannot";
+        let first = Invoice::regtest().signed();
+        let second = Invoice {
+            hash: 2,
+            ..Invoice::regtest()
+        }
+        .signed();
+        for uri in [
+            format!("bitcoin:?am\nount=0.00001&lightning={first}"),
+            format!("bitcoin:?ligh\ttning={second}&lightning={first}"),
+            format!("bitcoin:?re\rq-pop=https:evil&lightning={first}"),
+            format!("bitcoin:?a mount=0.00001&lightning={first}"),
+            format!("bitcoin:?amöunt=0.00001&lightning={first}"),
+        ] {
+            assert_eq!(
+                regtest(&uri),
+                Err(ScanError::Malformed {
+                    input: uri.clone(),
+                    cause: Malformed::Instructions(WHY),
+                }),
+                "{uri:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_key_with_a_bad_escape_is_malformed() {
+        /// bitcoin-payment-instructions' reason, `param_key` in `src/lib.rs` at `50562a8`.
+        const WHY: &str =
+            "A query parameter key in a BIP 321 bitcoin: URI was not properly %-encoded";
+        let invoice = Invoice::regtest().signed();
+        for key in ["%G1", "x%6", "x%"] {
+            let uri = format!("bitcoin:?{key}=1&lightning={invoice}");
+            assert_eq!(
+                regtest(&uri),
+                Err(ScanError::Malformed {
+                    input: uri.clone(),
+                    cause: Malformed::Instructions(WHY),
+                }),
+                "{uri}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_required_label_or_message_refuses_the_uri() {
+        let invoice = Invoice::regtest().signed();
+        for param in ["req-label=x", "req-message=x", "%72eq-message=x"] {
+            let uri = format!("bitcoin:?lightning={invoice}&{param}");
+            assert_eq!(
+                regtest(&uri),
+                Err(ScanError::RequiredParameter { input: uri.clone() }),
+                "{uri}"
+            );
+        }
+        let uri = format!("bitcoin:?lightning={invoice}&label=x&message=y");
+        assert_eq!(regtest(&uri), Ok(invoice));
+    }
+
+    #[test]
+    fn a_single_optional_pop_with_a_valid_value_never_refuses() {
+        let invoice = Invoice::regtest().signed();
+        for pop in [
+            "initiatingapp%3a",
+            "callbackuri%3abody%3fpop=",
+            "app%3a%3f",
+            "https%3aiwantyouripaddress.com",
+        ] {
+            for uri in [
+                format!("bitcoin:?lightning={invoice}&pop={pop}"),
+                format!("bitcoin:{ADDRESS}?lightning={invoice}&pop={pop}"),
+            ] {
+                assert_eq!(regtest(&uri), Ok(invoice.clone()), "{uri}");
+            }
+        }
+    }
+
+    #[test]
     fn an_amountless_invoice_beside_an_amount_is_inconsistent() {
         let amountless = Invoice {
             amount_msat: None,

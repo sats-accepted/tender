@@ -294,9 +294,15 @@ are in spec 06.
   or as `lightning=` in a BIP 321 `bitcoin:` URI, with or without an on-chain
   address beside it (Evidence). Surrounding whitespace is trimmed, and case
   is ignored wherever BIP 321 and bech32 allow it, as a QR code's
-  alphanumeric mode writes it all in uppercase. Every method in the text is
-  validated: one that does not parse or is of another network refuses the
-  whole text, as does a `req-` parameter the wallet does not implement. So
+  alphanumeric mode writes it all in uppercase. A `bitcoin:` URI ends at its
+  first `#`, as RFC 3986 ends a query there, so nothing in its fragment is a
+  method. A parameter's key is read with its percent-escaped unreserved
+  characters decoded, so `%61mount` is `amount`, and a key holding a
+  character BIP 321's grammar does not allow there, such as whitespace, a
+  control character or one outside ASCII, refuses the whole text. Every
+  method in the text is validated: one that does not parse or is of another
+  network refuses the whole text, as does a `req-` parameter the wallet does
+  not implement, `req-label`, `req-message` and `req-pop` among them. So
   do methods that disagree on the amount. Lightning amounts (BOLT11 and
   BOLT 12) must be equal to the millisatoshi, as must two Cashu requests'.
   Any two amounts in the text may differ by at most 100 sat, the parser's
@@ -314,8 +320,10 @@ are in spec 06.
   never a method: `lightning=` holds a BOLT11 (BIP 321), so an LNURL there
   is a malformed invoice, with or without an address beside it, and one in
   an optional parameter that holds no method, such as `label`, `message` or
-  `lnurl`, is ignored. Each refusal names the text it acted on, and one of
-  another network also names what it found.
+  `lnurl`, is ignored. The wallet opens no proof-of-payment callback, so it
+  ignores a single optional `pop` with a valid value too. Each refusal
+  names the text it acted on, and one of another network also names what
+  it found.
 - A send is pending until it succeeds or fails, and pending again when a
   failed send is tried again. The wallet records why its latest attempt
   failed, as LDK gave it, as it handles the failure's event, which LDK Node
@@ -672,7 +680,7 @@ spec 06, Evidence.
   `main` at `9761188`. BIP 321, "Reference Implementation", names it. bkb
   `bkb_lookup_bip 321`. The wallet uses the fork
   `github.com/amackillop/bitcoin-payment-instructions`, branch `wallet-0.3`
-  at `5722580`, which adds eight commits to `9761188` (spec 00, Evidence):
+  at `50562a8`, which adds thirteen commits to `9761188` (spec 00, Evidence):
   - `0913f94`: BIP 321's Appendix gives
     `bitcoin:175tWpb8K1S7NmH4Zx6rewF9WQrcZv245W?lightning=lnbc420bogusinvoice`
     as "Request funds to be paid over lightning to a BOLT 11 invoice with a
@@ -716,19 +724,64 @@ spec 06, Evidence.
     Lightning BOLT 11 invoices", so an LNURL as `lightning=` now fails as an
     invalid BOLT 11 invoice, with or without an address, where it was
     resolved before.
+  - `d489461`: upstream's `un_percent_encode` takes only `0` to `9` as hex
+    digits (`src/lib.rs:667` at `9761188`), so BIP 321's own
+    proof-of-payment example, `pop=initiatingapp%3a`, is refused as not
+    properly %-encoded. RFC 3986 section 2.1 makes a percent-encoded octet
+    `%` and two HEXDIGs and says "the uppercase hexadecimal digits 'A'
+    through 'F' are equivalent to the lowercase digits 'a' through 'f'". The
+    fork takes either case.
+  - `4f183dd`: upstream compares each parameter's key as written, so
+    `%61mount` is an unknown key, where RFC 3986 section 2.3 says URIs that
+    differ by a percent-encoded unreserved character "are equivalent", and
+    section 6.2.2.2 that such URIs "should be normalized by decoding any
+    percent-encoded octet that corresponds to an unreserved character". The
+    fork decodes those and keeps any other escape: section 2.2 says URIs
+    that differ by a percent-encoded reserved character "are not
+    equivalent", so `amount%3D` is another key. BIP 321's grammar gives a
+    key as `qchar *qchar`, where "qchar corresponds to valid characters of
+    an RFC 3986 URI query component, excluding the "=" and "&" characters".
+    WHATWG URL parsers drop a tab, CR or LF anywhere in a query (`url` 2.5.9
+    `src/parser.rs:75-79`, `:1548-1560`), so they read `am\nount` as
+    `amount`, which upstream ignores as unknown. The fork refuses a key
+    holding any character outside `qchar`, or a `%` not followed by two hex
+    digits, as `InvalidInstructions`.
+  - `b4c87fb`: BIP 321, "General Format": "Bitcoin URIs follow the general
+    format for URIs as set forth in RFC 3986", and RFC 3986 section 3.4 ends
+    the query at the first `#`. Upstream splits the whole text on `&`, so
+    `bitcoin:<address>?amount=0.00002&label=shop#&lightning=<invoice for
+    2,000 sat>` offers the invoice beside the address. The fork drops
+    everything from the first `#` of text whose first eight characters are
+    `bitcoin:` in any case, in `parse` and in `parse_resolved_instructions`,
+    which a BIP 353 name's URI reaches without `parse`.
+  - `b37e389`: upstream reads `label` and `message` and their `req-` forms
+    into locals only to refuse a second one of each
+    (`parse_resolved_instructions`, `src/lib.rs:855-901` at `9761188`), and
+    the `PaymentInstructionsImpl` it builds holds neither (`:969-980`).
+    BIP 321, "Forward compatibility": "If a client does not implement
+    handling a query parameter which has a key prefixed with req-, it MUST
+    consider the entire URI invalid." The fork refuses `req-label` and
+    `req-message` as `UnknownRequiredParameter`.
+  - `50562a8`: upstream refuses a URI whose `pop` or `req-pop` would not
+    open a local app. BIP 321 says that only of `req-pop`, and of
+    `pop=https%3aiwantyouripaddress.com` its appendix says "the wallet
+    should make a payment as it normally would but MUST NOT interact with
+    iwantyouripaddress.com". The fork drops such an optional `pop`, and
+    still refuses a second `pop` or `req-pop`, and an optional `pop` that is
+    not percent-encoded UTF-8 or has no value.
 
-  Amounts, at `5722580`: Lightning methods of different amounts are
-  inconsistent (`src/lib.rs:987-995`), as are Cashu requests of different
-  amounts (`:997-1005`), and so are methods, with `amount=` counted as one
-  of them (`:1015-1018`), whose amounts lie more than
-  `MAX_AMOUNT_DIFFERENCE` apart (`:1028`), which is 100 sat (`:498`)
+  Amounts, at `50562a8`: Lightning methods of different amounts are
+  inconsistent (`src/lib.rs:1047-1055`), as are Cashu requests of different
+  amounts (`:1057-1065`), and so are methods, with `amount=` counted as one
+  of them (`:1075-1078`), whose amounts lie more than
+  `MAX_AMOUNT_DIFFERENCE` apart (`:1088`), which is 100 sat (`:498`)
   compared in millisatoshis, so 100 sat apart is accepted and 100 sat and 1
   msat is not. An invoice with fallback addresses gives them its amount
   rounded up to whole satoshis (`:595-600`), which becomes the URI's
-  on-chain amount (`:810-815`), and an `amount=` that differs from it by any
-  amount is inconsistent (`:918-921`). A method with no amount, or one
+  on-chain amount (`:866-871`), and an `amount=` that differs from it by any
+  amount is inconsistent (`:979-982`). A method with no amount, or one
   denominated in another currency, beside a method with an amount, or beside
-  `amount=`, is inconsistent (`:1019-1027`).
+  `amount=`, is inconsistent (`:1079-1087`).
 
   The parse is `async`. Its only awaits are the resolver's `resolve_hrn`
   and `resolve_lnurl` (`src/lib.rs:1162`, `:1211` at `9761188`), so with a

@@ -15,7 +15,7 @@ workspace = true
 [dependencies]
 bitcoin = { version = "0.32", default-features = false, features = ["std"] }
 # Spec 01, Evidence: our fork of 0.9.0-rc1, with the patches Evidence lists, offered upstream.
-bitcoin-payment-instructions = { git = "https://github.com/amackillop/bitcoin-payment-instructions", rev = "5722580306cb62cf0cfb87c8adf2bf38cde8aef5", version = "=0.9.0-rc1", default-features = false }
+bitcoin-payment-instructions = { git = "https://github.com/amackillop/bitcoin-payment-instructions", rev = "50562a8abd5804140d8363972b1e0218eea042ca", version = "=0.9.0-rc1", default-features = false }
 lightning = { version = "0.3.0-rc5", default-features = false }
 # std: scan.rs uses ParseOrSemanticError as an error source; only `just check-core-build` sees it missing.
 lightning-invoice = { version = "0.35.0-rc5", default-features = false, features = ["std"] }

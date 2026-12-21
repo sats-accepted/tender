@@ -436,20 +436,6 @@ fn expired_or_sent(input: &str, records: &Records, expired: ScanError) -> ParseI
     }
 }
 
-/// Translates a `Node::payment` failure into the library's error.
-fn read_error(payment_hash: PaymentHash, source: NodeError) -> PayError {
-    match source {
-        NodeError::NotRunning => PayError::NotRunning {
-            payment_hash,
-            source,
-        },
-        source => PayError::Payment {
-            payment_hash,
-            source,
-        },
-    }
-}
-
 fn snapshot_applied(node: &Node) -> bool {
     node.status().latest_rgs_snapshot_timestamp.is_some()
 }
@@ -542,7 +528,10 @@ impl Wallet {
             let read = |payment_hash: PaymentHash| {
                 node.payment(&PaymentId(payment_hash.0))
                     .map(|details| (payment_hash, record(payment_hash, details.as_ref())))
-                    .map_err(|source| read_error(payment_hash, source))
+                    .map_err(|source| PayError::Payment {
+                        payment_hash,
+                        source,
+                    })
             };
             Ok(Records {
                 chosen: read(chosen)?,
@@ -624,7 +613,10 @@ impl Wallet {
                 payment_hash,
                 source,
             })?
-            .map_err(|source| read_error(payment_hash, source))?;
+            .map_err(|source| PayError::Payment {
+                payment_hash,
+                source,
+            })?;
         match record(payment_hash, details.as_ref()) {
             Record::Inbound | Record::Nothing => Ok(None),
             Record::Sent(Payment {

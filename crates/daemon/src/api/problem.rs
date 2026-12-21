@@ -1091,18 +1091,30 @@ mod tests {
             (409, "/problems/payment-exists", causes)
         );
 
+        // LDK Node's `Node::payment` checks no running state and fails only as `PersistenceFailed`
+        // (`1567da0` `src/lib.rs:3162-3164`, `src/data_store.rs:634-717`).
         let unchecked = ParseInvoiceError::Unchecked {
             expired: expired(),
-            source: Box::new(PayError::NotRunning {
+            source: Box::new(PayError::Payment {
                 payment_hash: hash,
-                source: NodeError::NotRunning,
+                source: NodeError::PersistenceFailed,
             }),
         };
-        let causes = chain(&unchecked);
         let details = Problem::from(unchecked).details();
         assert_eq!(
-            (details.status, details.kind, details.causes),
-            (503, "/problems/stopping".to_string(), causes)
+            (details.status, details.kind.as_str(), details.causes),
+            (
+                500,
+                "/problems/payments-unreadable",
+                vec![
+                    format!(
+                        "{}, and reading whether the wallet sent to an invoice it names failed",
+                        expired()
+                    ),
+                    format!("reading payment {}", "07".repeat(32)),
+                    "Failed to persist data.".to_string(),
+                ]
+            )
         );
     }
 

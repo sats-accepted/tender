@@ -18,6 +18,7 @@ pre-commit:
     @just check-core-graph
     @just check-embedder-graph
     @just check-lightning-features
+    @just check-core-build
     @just rust-check
     cargo clippy --locked -p tender-node --no-default-features --features storage-vss --lib -- --deny warnings
     cargo hakari generate --diff
@@ -169,18 +170,9 @@ check-embedder-graph:
     root={{quote(justfile_directory())}}
     dir=$(mktemp -d)
     trap 'rm -rf "$dir"' EXIT
-    # README, Embedding: the app's root carries every [patch.crates-io] entry but the workspace-hack's.
-    patches=$(sed -n '/^\[patch\.crates-io\]$/,/^\[/p' "$root/Cargo.toml" | grep -vE '^(\[|#|tender-workspace-hack )')
-    mkdir "$dir/src"
-    : > "$dir/src/lib.rs"
     graph() { cargo tree --quiet --manifest-path "$dir/Cargo.toml" --target all --prefix none "$@"; }
     for features in '"storage-vss"' '"storage-vss", "compact-graph"'; do
-        printf '%s\n' '[package]' 'name = "embedder"' 'version = "0.0.0"' 'edition = "2024"' 'publish = false' \
-            '' '[workspace]' '' '[dependencies]' \
-            "tender-node = { path = \"$root/crates/node\", default-features = false, features = [$features] }" \
-            '' '[patch.crates-io]' "$patches" > "$dir/Cargo.toml"
-        # Seeded so the app resolves the versions this workspace locks.
-        cp "$root/Cargo.lock" "$dir/Cargo.lock"
+        just embedder-app "$dir" "tender-node = { path = \"$root/crates/node\", default-features = false, features = [$features] }"
         duplicated=$(graph -e normal --format '{p}' -d --depth 0)
         found=$(grep -E '^lightning(-[a-z-]+)? ' <<< "$duplicated" | sort -u || true)
         [ -z "$found" ] || { printf 'check-embedder-graph: with [%s], the app resolves twice\n%s\n' "$features" "$found" >&2; exit 1; }
@@ -230,6 +222,34 @@ check-lightning-features:
     sets=${sets%$'\n'}
     [ "$(cut -d: -f2- <<< "$sets" | sort -u | wc -l)" -eq 1 ] \
         || { printf 'check-lightning-features: members build lightning differently\n%s\n' "$sets" >&2; exit 1; }
+
+# Fail when tender-core does not compile with only its own features, as an app outside this workspace builds it; needs the network
+check-core-build:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    root={{quote(justfile_directory())}}
+    dir=$(mktemp -d)
+    trap 'rm -rf "$dir"' EXIT
+    # Not tender-node: LDK Node turns on features tender-core needs, which would hide their absence.
+    just embedder-app "$dir" "tender-core = { path = \"$root/crates/core\" }"
+    CARGO_TARGET_DIR="$root/target/core-build" cargo check --quiet --manifest-path "$dir/Cargo.toml" --lib
+
+# Write to `dir` an app outside this workspace with one `dependency`, its root patched as README, Embedding says
+[private]
+embedder-app dir dependency:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    root={{quote(justfile_directory())}}
+    dir={{quote(dir)}}
+    # README, Embedding: the app's root carries every [patch.crates-io] entry but the workspace-hack's.
+    patches=$(sed -n '/^\[patch\.crates-io\]$/,/^\[/p' "$root/Cargo.toml" | grep -vE '^(\[|#|tender-workspace-hack )')
+    mkdir -p "$dir/src"
+    : > "$dir/src/lib.rs"
+    printf '%s\n' '[package]' 'name = "embedder"' 'version = "0.0.0"' 'edition = "2024"' 'publish = false' \
+        '' '[workspace]' '' '[dependencies]' {{quote(dependency)}} \
+        '' '[patch.crates-io]' "$patches" > "$dir/Cargo.toml"
+    # Seeded so the app resolves the versions this workspace locks.
+    cp "$root/Cargo.lock" "$dir/Cargo.lock"
 
 # Each link on docs/index.html, after the id of the last section or heading before it ("top" if none)
 [private]

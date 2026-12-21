@@ -347,7 +347,7 @@ dependencies = [
 [[package]]
 name = "bitcoin-payment-instructions"
 version = "0.9.0-rc1"
-source = "git+https://github.com/amackillop/bitcoin-payment-instructions?rev=5146cc5a3e113bce528a46ea4708c4a45779f161#5146cc5a3e113bce528a46ea4708c4a45779f161"
+source = "git+https://github.com/amackillop/bitcoin-payment-instructions?rev=5722580306cb62cf0cfb87c8adf2bf38cde8aef5#5722580306cb62cf0cfb87c8adf2bf38cde8aef5"
 dependencies = [
  "bitcoin",
  "lightning",

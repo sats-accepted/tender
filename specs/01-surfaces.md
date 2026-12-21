@@ -308,8 +308,12 @@ are in spec 06.
   taken. Text with no BOLT11 is refused, naming why in this order: a BOLT 12
   offer, then an on-chain address, then another method (Bark, Cashu, LNURL,
   or a BIP 353 or Lightning Address name). The wallet resolves no names and
-  no LNURL, so no parse reaches the network. Each refusal names the text it
-  acted on, and one of another network also names what it found.
+  no LNURL, so no parse reaches the network. In a `bitcoin:` URI an LNURL is
+  never a method: `lightning=` holds a BOLT11 (BIP 321), so an LNURL there
+  is a malformed invoice, with or without an address beside it, and one in
+  an optional parameter that holds no method, such as `label`, `message` or
+  `lnurl`, is ignored. Each refusal names the text it acted on, and one of
+  another network also names what it found.
 - A send is pending until it succeeds or fails, and pending again when a
   failed send is tried again. The wallet records why its latest attempt
   failed, as LDK gave it, as it handles the failure's event, which LDK Node
@@ -666,7 +670,7 @@ spec 06, Evidence.
   `main` at `9761188`. BIP 321, "Reference Implementation", names it. bkb
   `bkb_lookup_bip 321`. The wallet uses the fork
   `github.com/amackillop/bitcoin-payment-instructions`, branch `wallet-0.3`
-  at `5146cc5`, which adds six commits to `9761188` (spec 00, Evidence):
+  at `5722580`, which adds eight commits to `9761188` (spec 00, Evidence):
   - `0913f94`: BIP 321's Appendix gives
     `bitcoin:175tWpb8K1S7NmH4Zx6rewF9WQrcZv245W?lightning=lnbc420bogusinvoice`
     as "Request funds to be paid over lightning to a BOLT 11 invoice with a
@@ -696,8 +700,22 @@ spec 06, Evidence.
     one payment instruction provided in a query parameter". The fork
     compares `amount=` with every method that carries an amount, and refuses
     one with none beside it, with or without an address.
+  - `22b279d` and `5722580`: upstream's `8460fd3` meant a `bitcoin:` URI to
+    skip the LNURL override: "If we have a bitcoin: URI like
+    `bitcoin:thing?lnurl=LNURL...` we really shouldn't use the LNURL
+    override to only resolve the instructions as LNURL. Instead, we fall
+    back to normal URI parsing." But the scheme it compares with
+    `"bitcoin:"` comes from `split_once(instructions, ':')`, which drops the
+    colon (`src/lib.rs:1159`, `:1193` at `9761188`), so a `bitcoin:` URI
+    whose text, from its last `lnurl` to the next `&` or `#`, decodes as
+    bech32, such as an LNURL in its label, is resolved as that LNURL
+    (`:1197-1211`), and an invoice beside it is never offered. The fork
+    compares with `"bitcoin"`. BIP 321's "Query Keys" defines "lightning:
+    Lightning BOLT 11 invoices", so an LNURL as `lightning=` now fails as an
+    invalid BOLT 11 invoice, with or without an address, where it was
+    resolved before.
 
-  Amounts, at `5146cc5`: Lightning methods of different amounts are
+  Amounts, at `5722580`: Lightning methods of different amounts are
   inconsistent (`src/lib.rs:987-995`), as are Cashu requests of different
   amounts (`:997-1005`), and so are methods, with `amount=` counted as one
   of them (`:1015-1018`), whose amounts lie more than

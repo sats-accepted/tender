@@ -817,6 +817,59 @@ mod tests {
     }
 
     #[test]
+    fn an_lnurl_beside_the_invoice_leaves_it_payable() {
+        let invoice = Invoice::regtest().signed();
+        for uri in [
+            format!("bitcoin:?lightning={invoice}&label={LNURL}"),
+            format!("bitcoin:{ADDRESS}?lightning={invoice}&message={LNURL}"),
+        ] {
+            assert_eq!(regtest(&uri), Ok(invoice.clone()), "{uri}");
+        }
+    }
+
+    #[test]
+    fn an_lnurl_as_lightning_in_a_uri_is_a_malformed_bolt11() {
+        for uri in [
+            format!("bitcoin:?lightning={LNURL}"),
+            format!("bitcoin:{ADDRESS}?lightning={LNURL}"),
+        ] {
+            let refused = regtest(&uri);
+            assert!(
+                matches!(
+                    refused,
+                    Err(ScanError::Malformed {
+                        ref input,
+                        cause: Malformed::Bolt11(ParseOrSemanticError::ParseError(Bolt11ParseError::UnknownCurrency)),
+                    }) if *input == uri
+                ),
+                "{refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_lnurl_in_a_parameter_with_no_method_is_ignored() {
+        let uri = format!("bitcoin:{ADDRESS}?lnurl={LNURL}");
+        assert_eq!(
+            regtest(&uri),
+            Err(ScanError::OnChainOnly { input: uri.clone() })
+        );
+        for uri in [
+            format!("bitcoin:?lnurl={LNURL}"),
+            format!("bitcoin:?label={LNURL}"),
+        ] {
+            assert_eq!(
+                regtest(&uri),
+                Err(ScanError::Malformed {
+                    input: uri.clone(),
+                    cause: Malformed::Unrecognized,
+                }),
+                "{uri}"
+            );
+        }
+    }
+
+    #[test]
     fn a_broken_bark_address_or_cashu_request_is_malformed_naming_why() {
         for (text, cause) in [
             (

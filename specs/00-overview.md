@@ -1560,6 +1560,37 @@ read on 2026-11-22 or later say so.
   ESP32-P4 with 32 MB of PSRAM, the mainnet reservation alone failed to
   allocate (the commit message of `514904c`, "Let the builder size a new
   network graph", on the LDK Node fork's `wallet-0.3`).
+- rust-lightning `c541875f2` (in `9eddac4ff`, on the fork's `wallet-0.3`)
+  adds `compact-graph`, off by default (`lightning/Cargo.toml:28-29`). It
+  drops `ChannelUpdateInfo`'s `repr(C, align(32))` and `ChannelInfo`'s
+  `repr(align(128), C)` and changes nothing else
+  (`lightning/src/routing/gossip.rs:903-904, 1013-1014`); on x86_64 that
+  takes `ChannelInfo` from 384 to 216 B and `ChannelUpdateInfo` from 64 to
+  40 B (its commit message). Both are stored field by field with
+  `write_tlv_fields!` (`:943-957`, `:1130-1144`), so a graph written under
+  one layout reads back under the other. Outside tests, no code in
+  `lightning`, `lightning-rapid-gossip-sync` or
+  `lightning-background-processor` reads either struct's size or alignment,
+  and Rapid Gossip Sync fills the graph through `NetworkGraph`'s methods.
+  The 141 `routing::` lib tests pass at `9eddac4ff` with and without it.
+  Read and run 2026-12-21. `tender-node`'s `compact-graph` asks crates.io
+  for `lightning` with the feature, and the root `[patch.crates-io]` makes
+  that LDK Node's; Cargo unifies features across a build, so the layout is
+  the whole app's.
+- cargo-hakari 0.9.39, the flake's, unions a member's non-default features
+  into the workspace-hack, and `cargo hakari verify` fails on any dependency
+  built with two feature sets (hakari 0.18.0, `src/verify/mod.rs:41-60`). So
+  `.config/hakari.toml` keeps `lightning` out of hakari's traversal, which
+  verify honours (`src/hakari.rs:382-393`). The entry needs its `version`:
+  guppy 0.19.0 defaults it to `VersionReq::STAR`
+  (`src/graph/summaries/package_set.rs:235-236`), which matches no
+  prerelease, and `lightning` is `0.3.0-rc5`. Sources read at tag
+  `cargo-hakari-0.9.39` on 2026-12-21. Hakari then leaves
+  `lightning` out of the workspace-hack, so the hack names it by hand with
+  the `dnssec` that bitcoin-payment-instructions turns on: without it,
+  `tender-regtest`, which reaches `lightning` only through LDK Node, builds
+  it and the LDK crates above it a second time (its clippy check, rebuilt
+  alone, 21 s rather than 5 s). Measured 2026-12-21.
 - LDK signs a channel's announcement at 6 confirmations
   (`lightning/src/ln/channel.rs:13218`) and leaves route hints out of an
   invoice once any announced channel has 7: "If any public channel exists,
@@ -1718,7 +1749,10 @@ read on 2026-11-22 or later say so.
   with all of it and reads those settings. Either end's move needs its event
   queue drained first (variants 249, 251, 253 and 255) and no in-flight
   splices or pending reestablish forwards serialized under fork-only TLV
-  types.
+  types. rust-lightning's `compact-graph` (`c541875f2`) is carried for an
+  embedder, not for the wallet; whether it goes upstream is the embedder's
+  call, and the wallet can leave the forks without it by dropping
+  `tender-node`'s `compact-graph`.
 - **Recovery from the seed alone.** Channel state cannot be rebuilt from the
   seed. Which backup the wallet keeps (LDK peer storage with the LSP, a
   static channel backup, or a copy of the state elsewhere), and what a user

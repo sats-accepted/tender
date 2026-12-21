@@ -80,6 +80,7 @@ built=$(sed -n '/will be built/,/will be fetched/p' <<< "$plan" | grep -o '/nix/
 }
 nix build --no-link --quiet "${targets[@]}"
 members=$(cargo metadata --format-version 1 --no-deps | jq -r '.packages[].name')
+wide=$(nix eval --json "$checks" --apply 'cs: map (c: c.drvPath) (builtins.filter (c: c.compilesMembers or false) (builtins.attrValues cs))')
 while read -r drv; do
     log=$(nix log "$drv" 2> /dev/null) || {
         echo "  no build log for $drv" >&2
@@ -98,7 +99,9 @@ while read -r drv; do
     fi
     name=$(basename "$drv" .drv)
     echo "  ${name#*-} compiles: $(paste -sd ' ' <<< "$crates")"
-    if [ "$(wc -l <<< "$crates")" -gt 1 ] || ! grep -qxF "$crates" <<< "$members"; then
+    if grep -qvxF -f <(echo "$members") <<< "$crates" || {
+        [ "$(wc -l <<< "$crates")" -gt 1 ] && ! jq -e --arg d "$drv" 'any(. == $d)' <<< "$wide" > /dev/null
+    }; then
         echo "    more than its own crate" >&2
         status=1
     fi

@@ -2418,4 +2418,16 @@ mod tests {
         assert!(!written.contains(" DEBUG "), "{written}");
         assert!(!dir.0.file("ldk_node.log").exists());
     }
+
+    #[test]
+    fn the_network_graph_is_laid_out_for_size_only_with_compact_graph() {
+        use ldk_node::lightning::routing::gossip::{ChannelInfo, ChannelUpdateInfo};
+
+        let alignments = (align_of::<ChannelInfo>(), align_of::<ChannelUpdateInfo>());
+        if cfg!(feature = "compact-graph") {
+            assert!(alignments.0 < 128 && alignments.1 < 32, "{alignments:?}");
+        } else {
+            assert_eq!(alignments, (128, 32));
+        }
+    }
 }

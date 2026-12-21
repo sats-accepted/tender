@@ -341,6 +341,47 @@ in
         }
       );
 
+      # The layout test with compact-graph on. Its deps are its own: no other build turns the feature
+      # on, so on dev.deps it would recompile LDK Node and lightning on every edit below it.
+      tender-node-compact-graph =
+        let
+          args = dev.args // {
+            cargoExtraArgs = "--locked -p tender-node --features compact-graph";
+          };
+        in
+        craneLib.mkCargoDerivation (
+          builtins.removeAttrs args [ "cargoExtraArgs" ]
+          // {
+            pname = "tender-node-compact-graph";
+            pnameSuffix = "-test";
+            passthru = {
+              member = "tender-node";
+              devDependencies = true;
+              # Its deps hold no member, so `just rebuilds` lets it compile the members it is built on.
+              compilesMembers = true;
+            };
+            cargoArtifacts = craneLib.buildDepsOnly (
+              args
+              // {
+                dummySrc = stubs;
+                pname = "tender-compact-graph";
+                version = "0";
+              }
+            );
+            src = srcFor [ ] (closure [ "crates/node" ] ++ closure (devDeps "crates/node"));
+            doInstallCargoArtifacts = false;
+            doCheck = true;
+            buildPhaseCargoCommand = "";
+            # cargo test passes when its filter matches nothing; the stored log is coloured.
+            checkPhaseCargoCommand = ''
+              cargoWithProfile test ${args.cargoExtraArgs} --lib \
+                tests::the_network_graph_is_laid_out_for_size_only_with_compact_graph -- --exact 2>&1 \
+                | tee test.log
+              sed 's/\x1b\[[0-9;]*m//g' test.log | grep -q '^test result: ok\. 1 passed;'
+            '';
+          }
+        );
+
       fmt = craneLib.cargoFmt (
         common
         // {

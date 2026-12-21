@@ -16,6 +16,8 @@ workspace = true
 default = ["aws-lc-rs", "storage-sqlite"]
 # Spec 00, Evidence: rustls' provider; a host without it installs its own.
 aws-lc-rs = ["ldk-node/aws-lc-rs"]
+# Spec 00, Evidence: lays out the app's one LDK network graph for size, for a device with little RAM.
+compact-graph = ["dep:lightning", "lightning/compact-graph"]
 # Spec 04, Choosing a store: `Wallet::start` uses bundled SQLite; hosts pass VSS or a custom
 # `PaginatedKVStore` to `Wallet::start_with_store`.
 storage-sqlite = ["ldk-node/storage-sqlite-bundled"]
@@ -25,9 +27,10 @@ storage-vss = ["ldk-node/storage-vss"]
 # Spec 02, The mnemonic: enables Zeroize/ZeroizeOnDrop on ldk-node's bip39::Mnemonic.
 bip39 = { version = "3.0.0", default-features = false, features = ["zeroize"] }
 getrandom = { version = "0.3", default-features = false, features = ["std"] }
-# Spec 00, Constraints and Evidence: our fork of upstream main and ldk-node#1231 (LDK 0.3-rc5),
-# with the patches Evidence lists, on our rust-lightning 0.3 fork; all to be offered upstream.
+# Spec 00, Constraints and Evidence: our fork of upstream main and ldk-node#1231 (LDK 0.3-rc5), with
+# the patches Evidence lists, on our rust-lightning 0.3 fork; Leaving the forks says which go upstream.
 ldk-node = { git = "https://github.com/amackillop/ldk-node", rev = "1567da0e12a70739d7e6be0207fe72d195bd58d9", default-features = false, features = ["chain-esplora"] }
+lightning = { version = "0.3.0-rc5", default-features = false, optional = true }
 log = { version = "0.4", default-features = false }
 thiserror = "2"
 tokio = { version = "1", default-features = false, features = ["rt", "sync", "time"] }

@@ -46,7 +46,11 @@ An app depends on `tender-node` from git and picks LDK Node's stores
 [spec 06](specs/06-freshness.md)) and TLS provider by its features:
 `storage-sqlite` and `aws-lc-rs` by default, `storage-vss` on request. Without
 `aws-lc-rs`, the app installs a rustls provider before the start
-([spec 01, Start](specs/01-surfaces.md#start)).
+([spec 01, Start](specs/01-surfaces.md#start)). `compact-graph`, off by
+default, is for a device with little RAM: it lays LDK's network graph out
+for size rather than cache lines and changes nothing else. Cargo unifies
+features across the app, so it applies to the one `lightning` every crate
+in the app uses ([spec 00, Evidence](specs/00-overview.md#evidence)).
 
 An app with its own TLS provider that keeps LDK Node's state in VSS, and
 so starts with `Wallet::start_with_store`:
@@ -65,8 +69,10 @@ repository's root `Cargo.toml` but `tender-workspace-hack`'s: LDK Node's
 fork needs those forks to build, and `tender-core`'s
 bitcoin-payment-instructions needs `lightning` and `lightning-invoice` at
 LDK Node's revision so that `Bolt11Invoice` is one type. `just
-check-embedder-graph` builds such an app and fails if any lightning crate
-resolves twice.
+check-embedder-graph` inspects the dependency graphs of such an app, with
+and without `compact-graph`, and fails if any lightning crate resolves
+twice or if `lightning` has `compact-graph` other than when the app asks
+for it.
 
 `tender-workspace-hack` needs no patch: outside this workspace Cargo takes
 its empty stub from crates.io, so the features this workspace turns on for

@@ -6,6 +6,7 @@ check:
     @just check-headers
     @just check-hygiene
     @just check-core-graph
+    @just check-lightning-features
     nix flake check
     @just audit
     @just check-docs
@@ -16,6 +17,7 @@ pre-commit:
     @just check-hygiene
     @just check-core-graph
     @just check-embedder-graph
+    @just check-lightning-features
     @just rust-check
     cargo clippy --locked -p tender-node --no-default-features --features storage-vss --lib -- --deny warnings
     cargo hakari generate --diff
@@ -160,7 +162,7 @@ check-core-graph:
     found=$(grep -E '^(bitreq|tokio) ' <<< "$graph" | sort -u || true)
     [ -z "$found" ] || { printf 'check-core-graph: tender-core pulls in\n%s\n' "$found" >&2; exit 1; }
 
-# Fail when an app that embeds tender-node as README says resolves a lightning crate twice (spec 01, Evidence); needs the network
+# Fail when an app embedding tender-node as README says resolves lightning twice or gets compact-graph unasked; needs the network
 check-embedder-graph:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -171,19 +173,63 @@ check-embedder-graph:
     patches=$(sed -n '/^\[patch\.crates-io\]$/,/^\[/p' "$root/Cargo.toml" | grep -vE '^(\[|#|tender-workspace-hack )')
     mkdir "$dir/src"
     : > "$dir/src/lib.rs"
-    printf '%s\n' '[package]' 'name = "embedder"' 'version = "0.0.0"' 'edition = "2024"' 'publish = false' \
-        '' '[workspace]' '' '[dependencies]' \
-        "tender-node = { path = \"$root/crates/node\", default-features = false, features = [\"storage-vss\"] }" \
-        '' '[patch.crates-io]' "$patches" > "$dir/Cargo.toml"
-    # Seeded so the app resolves the versions this workspace locks.
-    cp "$root/Cargo.lock" "$dir/Cargo.lock"
-    graph() { cargo tree --quiet --manifest-path "$dir/Cargo.toml" -e normal --target all --prefix none --format '{p}' "$@"; }
-    duplicated=$(graph -d --depth 0)
-    found=$(grep -E '^lightning(-[a-z-]+)? ' <<< "$duplicated" | sort -u || true)
-    [ -z "$found" ] || { printf 'check-embedder-graph: the app resolves twice\n%s\n' "$found" >&2; exit 1; }
-    invoice=$(graph -i lightning-invoice --depth 0)
-    grep -q 'github.com/amackillop/rust-lightning' <<< "$invoice" \
-        || { printf 'check-embedder-graph: lightning-invoice is not the fork LDK Node pins\n%s\n' "$invoice" >&2; exit 1; }
+    graph() { cargo tree --quiet --manifest-path "$dir/Cargo.toml" --target all --prefix none "$@"; }
+    for features in '"storage-vss"' '"storage-vss", "compact-graph"'; do
+        printf '%s\n' '[package]' 'name = "embedder"' 'version = "0.0.0"' 'edition = "2024"' 'publish = false' \
+            '' '[workspace]' '' '[dependencies]' \
+            "tender-node = { path = \"$root/crates/node\", default-features = false, features = [$features] }" \
+            '' '[patch.crates-io]' "$patches" > "$dir/Cargo.toml"
+        # Seeded so the app resolves the versions this workspace locks.
+        cp "$root/Cargo.lock" "$dir/Cargo.lock"
+        duplicated=$(graph -e normal --format '{p}' -d --depth 0)
+        found=$(grep -E '^lightning(-[a-z-]+)? ' <<< "$duplicated" | sort -u || true)
+        [ -z "$found" ] || { printf 'check-embedder-graph: with [%s], the app resolves twice\n%s\n' "$features" "$found" >&2; exit 1; }
+        invoice=$(graph -e normal --format '{p}' -i lightning-invoice --depth 0)
+        grep -q 'github.com/amackillop/rust-lightning' <<< "$invoice" \
+            || { printf 'check-embedder-graph: lightning-invoice is not the fork LDK Node pins\n%s\n' "$invoice" >&2; exit 1; }
+        lightning=$(graph -e features -i lightning)
+        grep -q '^lightning v' <<< "$lightning" || { echo 'check-embedder-graph: cargo tree did not list lightning' >&2; exit 1; }
+        asked=$([[ $features == *compact-graph* ]] && echo yes || echo no)
+        got=$(grep -q '^lightning feature "compact-graph"' <<< "$lightning" && echo yes || echo no)
+        [ "$asked" = "$got" ] || { printf 'check-embedder-graph: with [%s], lightning has compact-graph: %s\n' "$features" "$got" >&2; exit 1; }
+        # The workspace-hack's hand-kept lightning line stands in for this graph, which has no hack.
+        kept=$(cargo metadata --locked --format-version 1 --no-deps --manifest-path "$root/Cargo.toml" \
+            | jq -r '.packages[] | select(.name == "tender-workspace-hack") | .dependencies[]
+                | select(.name == "lightning") | .features[]')
+        kept=$(grep -qx 'dnssec' <<< "$kept" && echo yes || echo no)
+        dnssec=$(grep -q '^lightning feature "dnssec"' <<< "$lightning" && echo yes || echo no)
+        [ "$kept" = "$dnssec" ] \
+            || { printf "check-embedder-graph: with [%s], lightning has dnssec: %s, the workspace-hack's line: %s\n" "$features" "$dnssec" "$kept" >&2; exit 1; }
+    done
+
+# Fail unless every member builds lightning alike on every target, which hakari's verify skips (spec 00, Evidence)
+check-lightning-features:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    metadata=$(cargo metadata --locked --format-version 1 --no-deps)
+    # The feature sets below are the union over targets, which hides a lightning one target drops.
+    for p in tender-node tender-workspace-hack; do
+        targets=$(jq -r --arg p "$p" '.packages[] | select(.name == $p) | .dependencies[]
+            | select(.name == "lightning") | .target // "every target"' <<< "$metadata")
+        [ -n "$targets" ] || { echo "check-lightning-features: $p has no lightning dependency" >&2; exit 1; }
+        [ "$(sort -u <<< "$targets")" = 'every target' ] \
+            || { printf 'check-lightning-features: %s depends on lightning for\n%s\n' "$p" "$targets" >&2; exit 1; }
+    done
+    names=$(jq -r '.packages[].name' <<< "$metadata")
+    [ -n "$names" ] || { echo 'check-lightning-features: cargo metadata listed no member' >&2; exit 1; }
+    mapfile -t members <<< "$names"
+    sets=
+    for m in "${members[@]}"; do
+        features=$(cargo tree --locked -p "$m" -e features -i lightning --target all --prefix none \
+            | sed -n 's/^lightning feature "\([^"]*\)".*/\1/p' | sort -u | paste -sd ' ')
+        [ -n "$features" ] || { echo "check-lightning-features: $m builds lightning with no feature" >&2; exit 1; }
+        [[ " $features " != *" compact-graph "* ]] \
+            || { echo "check-lightning-features: $m builds lightning with compact-graph: $features" >&2; exit 1; }
+        sets+="$m: $features"$'\n'
+    done
+    sets=${sets%$'\n'}
+    [ "$(cut -d: -f2- <<< "$sets" | sort -u | wc -l)" -eq 1 ] \
+        || { printf 'check-lightning-features: members build lightning differently\n%s\n' "$sets" >&2; exit 1; }
 
 # Each link on docs/index.html, after the id of the last section or heading before it ("top" if none)
 [private]

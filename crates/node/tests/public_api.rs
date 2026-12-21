@@ -48,8 +48,28 @@ fn match_public_errors(
         _ => None,
     };
     let scan: Option<&ScanError> = match parse {
-        ParseInvoiceError::Scan(source) => Some(source),
-        ParseInvoiceError::Clock(_) | ParseInvoiceError::Shutdown(_) => None,
+        ParseInvoiceError::Scan(source)
+        | ParseInvoiceError::Unchecked {
+            expired: source, ..
+        } => Some(source),
+        ParseInvoiceError::Clock(_)
+        | ParseInvoiceError::Duplicate { .. }
+        | ParseInvoiceError::Shutdown(_) => None,
+    };
+    let _repeats: Option<(PaymentHash, SendState)> = match parse {
+        ParseInvoiceError::Duplicate {
+            payment_hash,
+            state,
+        } => Some((*payment_hash, *state)),
+        _ => None,
+    };
+    let _unchecked: Option<&PayError> = match parse {
+        ParseInvoiceError::Unchecked { source, .. } => Some(source),
+        _ => None,
+    };
+    let _pays: Option<PaymentHash> = match scan {
+        Some(ScanError::Expired { pays, .. }) => Some(*pays),
+        _ => None,
     };
     let _malformed: Option<(
         Option<&ParseOrSemanticError>,

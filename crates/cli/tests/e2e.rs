@@ -1,14 +1,15 @@
-//! Spec 00 and spec 03 end to end on regtest, driving the wallet's CLI against its daemon on
-//! networks of its own. The first receive opens a JIT channel from the LSP; then a second one
+//! Spec 00, spec 01 and spec 03 end to end on regtest, driving the wallet's CLI against its daemon
+//! on networks of its own. The first receive opens a JIT channel from the LSP; then a second one
 //! that fits goes over that channel and the wallet pays over it, or one past its room after the
 //! daemon restarts is spliced into it, or one over its limit is refused. One bought before the
-//! channel opened and over its limit is failed back by the LSP, which opens no second channel.
-//! A freshly started wallet's send routes on the RGS snapshot alone, as the payer's invoice
-//! carries no route hint; with the RGS server down the wallet still receives, and that send is
-//! refused naming the server. A receive no quote of the LSP's fits is refused naming what the
-//! quotes allow. On-chain addresses belong to the wallet's network, never repeat across restarts,
-//! sync once funded, and splice automatically into the channel once confirmed. An LSP withholding
-//! more than it quoted is not driven.
+//! channel opened and over its limit is failed back by the LSP, which opens no second channel. A
+//! send retried once its invoice expired is answered with that send, whether it settled or the
+//! payer still holds it. A freshly started wallet's send routes on the RGS snapshot alone, as the
+//! payer's invoice carries no route hint; with the RGS server down the wallet still receives, and
+//! that send is refused naming the server. A receive no quote of the LSP's fits is refused naming
+//! what the quotes allow. On-chain addresses belong to the wallet's network, never repeat across
+//! restarts, sync once funded, and splice automatically into the channel once confirmed. An LSP
+//! withholding more than it quoted is not driven.
 
 use std::collections::VecDeque;
 use std::error::Error;
@@ -22,8 +23,8 @@ use std::{fs, thread};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper::client::conn::http1;
-use hyper::header::{ACCEPT, HOST};
-use hyper::{Method, Request};
+use hyper::header::{ACCEPT, CONTENT_TYPE, HOST, LOCATION};
+use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use rustix::process::{Pid, Signal, kill_process};
 use serde::de::DeserializeOwned;
@@ -168,27 +169,63 @@ impl Wallet {
 
     /// Sends `GET path` over the daemon's Unix socket and parses the JSON response.
     fn api_get<T: DeserializeOwned>(&self, path: &str) -> Result<T, Box<dyn Error>> {
+        let (status, _, body) = self.api(Method::GET, path, Bytes::new())?;
+        if !status.is_success() {
+            return Err(format!(
+                "GET {path} answered {status}: {}",
+                String::from_utf8_lossy(&body)
+            )
+            .into());
+        }
+        Ok(serde_json::from_slice(&body)?)
+    }
+
+    /// Sends `POST path` with a JSON `body` over the daemon's Unix socket: the status, the
+    /// `Location` header and the body parsed as JSON, whatever the status.
+    fn api_post(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<(StatusCode, Option<String>, serde_json::Value), Box<dyn Error>> {
+        let (status, location, body) =
+            self.api(Method::POST, path, Bytes::from(serde_json::to_vec(body)?))?;
+        let json = serde_json::from_slice(&body).map_err(|error| {
+            format!(
+                "POST {path} answered {status}: {}: {error}",
+                String::from_utf8_lossy(&body)
+            )
+        })?;
+        Ok((status, location, json))
+    }
+
+    /// Sends `method path` with `body` over the daemon's Unix socket: the status, the `Location`
+    /// header and the body.
+    fn api(
+        &self,
+        method: Method,
+        path: &str,
+        body: Bytes,
+    ) -> Result<(StatusCode, Option<String>, Bytes), Box<dyn Error>> {
         self.runtime.block_on(async {
             let stream = UnixStream::connect(&self.dirs.socket).await?;
             let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await?;
             tokio::spawn(connection);
             let request = Request::builder()
-                .method(Method::GET)
+                .method(method)
                 .uri(path)
                 .header(HOST, "tenderd")
                 .header(ACCEPT, "application/json")
-                .body(Full::new(Bytes::new()))?;
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(body))?;
             let response = sender.send_request(request).await?;
             let status = response.status();
+            let location = response
+                .headers()
+                .get(LOCATION)
+                .map(|value| value.to_str().map(str::to_string))
+                .transpose()?;
             let body = response.into_body().collect().await?.to_bytes();
-            if !status.is_success() {
-                return Err(format!(
-                    "GET {path} answered {status}: {}",
-                    String::from_utf8_lossy(&body)
-                )
-                .into());
-            }
-            Ok(serde_json::from_slice(&body)?)
+            Ok((status, location, body))
         })
     }
 
@@ -657,7 +694,129 @@ fn the_first_receive_opens_a_jit_channel_and_the_wallet_pays_over_it() -> Result
         wallet.run(&["balance"])?,
         "41499000 msat spendable, 0 msat pending"
     );
+
+    // Spec 01: a send retried once its invoice expired is answered with the send it repeats.
+    let expiring = || -> Result<String, Box<dyn Error>> {
+        let invoice = project.node(
+            "payer",
+            &["bolt11-receive", "1000sat", "--expiry-secs", "10"],
+        )?;
+        Ok(invoice["invoice"]
+            .as_str()
+            .ok_or("the payer gave no invoice")?
+            .to_string())
+    };
+    let paid_before = expiring()?;
+    assert_eq!(
+        wallet.run(&["pay", &paid_before])?,
+        "paid 1000000 msat, routing fee 1000 msat"
+    );
+    let never_paid = expiring()?;
+    // Past both 10 s expiries, as invoice timestamps are whole seconds.
+    std::thread::sleep(Duration::from_secs(12));
+    let retried = wallet.refused(&["pay", &paid_before])?;
+    assert!(retried.contains("/problems/payment-exists"), "{retried}");
+    let expired = wallet.refused(&["pay", &never_paid])?;
+    assert!(expired.contains("/problems/invoice-expired"), "{expired}");
+    assert_eq!(
+        wallet.run(&["balance"])?,
+        "40498000 msat spendable, 0 msat pending"
+    );
+
+    a_held_send_retried_after_expiry_is_answered_with_it(&project, &wallet)
+}
+
+/// Spec 01: the wallet pays a hold invoice of the payer's, whose send stays pending past the
+/// invoice's expiry until the payer claims it; a retry meanwhile is answered with the send.
+fn a_held_send_retried_after_expiry_is_answered_with_it(
+    project: &Project,
+    wallet: &Wallet,
+) -> Result<(), Box<dyn Error>> {
+    let held = project.node(
+        "payer",
+        &[
+            "bolt11-receive-for-hash",
+            HELD_HASH,
+            "1000sat",
+            "--expiry-secs",
+            "10",
+        ],
+    )?;
+    let held = held
+        .get("invoice")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("the payer gave no invoice")?
+        .to_string();
+    let mut paying = Running(
+        wallet
+            .command(&["pay", &held])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?,
+    );
+    std::thread::sleep(Duration::from_secs(12));
+    let (status, location, problem) =
+        wallet.api_post("/payments", &serde_json::json!({ "bolt11": held }))?;
+    assert_eq!(
+        (
+            status,
+            location.as_deref(),
+            problem.get("type").and_then(serde_json::Value::as_str)
+        ),
+        (
+            StatusCode::CONFLICT,
+            Some(format!("/payments/{HELD_HASH}").as_str()),
+            Some("/problems/payment-exists")
+        ),
+        "{problem}"
+    );
+    let still = wallet.api_get::<tender_api::Payment>(&format!("/payments/{HELD_HASH}"))?;
+    assert_eq!(still.state, tender_api::PaymentState::Pending);
+    let held_id = held_by_payer(project)?;
+    project.node("payer", &["bolt11-claim-for-id", &held_id, HELD_PREIMAGE])?;
+    let settled = exited(&mut paying, "tender pay", "the held send to settle")?;
+    let (mut stdout, mut stderr) = (String::new(), String::new());
+    paying
+        .0
+        .stdout
+        .take()
+        .ok_or("no stdout")?
+        .read_to_string(&mut stdout)?;
+    paying
+        .0
+        .stderr
+        .take()
+        .ok_or("no stderr")?
+        .read_to_string(&mut stderr)?;
+    assert!(settled.success(), "{stderr}");
+    assert_eq!(stdout.trim(), "paid 1000000 msat, routing fee 1000 msat");
+    assert_eq!(
+        wallet.run(&["balance"])?,
+        "39497000 msat spendable, 0 msat pending"
+    );
     Ok(())
+}
+
+/// The preimage of the invoice the payer holds.
+const HELD_PREIMAGE: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+/// SHA-256 of [`HELD_PREIMAGE`], the held invoice's payment hash.
+const HELD_HASH: &str = "66687aadf862bd776c8fc18b8e9f8e20089714856ee233b3902a591d0d5f2925";
+
+/// The ID the payer holds the payment to [`HELD_HASH`] under: the one LDK gave its
+/// `PaymentClaimable`, not the hash, as LDK Node stores no payment for a hold invoice before
+/// then (`src/event.rs`, `PaymentClaimable`, at the payer's LDK Node).
+fn held_by_payer(project: &Project) -> Result<String, Box<dyn Error>> {
+    let listed = project.node("payer", &["list-payments"])?;
+    listed
+        .get("list")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .find(|payment| payment.to_string().contains(HELD_HASH))
+        .and_then(|payment| payment.get("payment_id"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| format!("the payer holds no payment to {HELD_HASH}: {listed}").into())
 }
 
 #[test]

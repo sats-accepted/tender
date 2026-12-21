@@ -87,18 +87,36 @@ impl FromStr for Reason {
 pub enum ParseInvoiceError {
     #[error("parsing the text to pay: the clock is before the Unix epoch")]
     Clock(#[source] SystemTimeError),
+    /// The text expired, but the send to the invoice it pays is pending or succeeded.
+    #[error(
+        "the text to pay has expired, and the send to its invoice, payment {payment_hash}, is \
+         already {state}"
+    )]
+    Duplicate {
+        payment_hash: PaymentHash,
+        state: SendState,
+    },
     #[error(transparent)]
     Scan(ScanError),
     #[error("parsing the text to pay: the runtime shut down")]
     Shutdown(#[source] JoinError),
+    /// The text expired, and reading whether the wallet sent to the invoice it pays failed.
+    #[error("{expired}, and reading whether the wallet sent to its invoice failed")]
+    Unchecked {
+        expired: ScanError,
+        #[source]
+        source: Box<PayError>,
+    },
 }
 
 impl ParseInvoiceError {
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::Clock(_) => ErrorKind::Internal,
+            Self::Duplicate { .. } => ErrorKind::State,
             Self::Scan(error) => error.kind(),
             Self::Shutdown(_) => ErrorKind::Transient,
+            Self::Unchecked { source, .. } => source.kind(),
         }
     }
 }
@@ -338,6 +356,21 @@ fn attempt(payment_hash: PaymentHash, record: Record) -> Result<Attempt, PayErro
     }
 }
 
+/// What a text refused as `expired` answers, given what the store holds for `pays`, the invoice
+/// it pays: the send a retry repeats if it is pending or succeeded.
+fn expired_or_sent(pays: PaymentHash, record: Record, expired: ScanError) -> ParseInvoiceError {
+    match attempt(pays, record) {
+        Err(PayError::Duplicate {
+            payment_hash,
+            state,
+        }) => ParseInvoiceError::Duplicate {
+            payment_hash,
+            state,
+        },
+        Ok(_) | Err(_) => ParseInvoiceError::Scan(expired),
+    }
+}
+
 /// Translates a `Node::payment` failure into the library's error.
 fn read_error(payment_hash: PaymentHash, source: NodeError) -> PayError {
     match source {
@@ -442,12 +475,26 @@ impl Wallet {
     /// # Errors
     ///
     /// The text holds no BOLT11 invoice the wallet can pay, the clock is before the Unix epoch,
-    /// or the runtime shuts down.
+    /// or the runtime shuts down. Text refused as expired is instead a duplicate if the send to
+    /// the invoice it pays is pending or succeeded, as [`Wallet::send`] would answer it, and
+    /// unchecked if the store cannot be read to tell.
     pub async fn parse_invoice(&self, raw: String) -> Result<Bolt11Invoice, ParseInvoiceError> {
-        parse_invoice_on(&self.runtime, self.network, raw, || {
+        let parsed = parse_invoice_on(&self.runtime, self.network, raw, || {
             SystemTime::now().duration_since(UNIX_EPOCH)
         })
-        .await
+        .await;
+        match parsed {
+            Err(ParseInvoiceError::Scan(expired @ ScanError::Expired { pays, .. })) => {
+                Err(match self.record(pays).await {
+                    Ok(record) => expired_or_sent(pays, record, expired),
+                    Err(source) => ParseInvoiceError::Unchecked {
+                        expired,
+                        source: Box::new(source),
+                    },
+                })
+            }
+            parsed => parsed,
+        }
     }
 
     /// The send to the invoice for `payment_hash`, as the node's store has it, with why its
@@ -955,6 +1002,52 @@ mod tests {
             ParseInvoiceError::Shutdown(crate::cancelled()).kind(),
             ErrorKind::Transient
         );
+    }
+
+    #[test]
+    fn an_expired_text_answers_the_send_it_repeats() {
+        let expired = || ScanError::Expired {
+            input: "lnbcrt1expired".to_string(),
+            pays: HASH,
+            expires_at: Duration::from_secs(1),
+            now: Duration::from_secs(2),
+        };
+        let sent = |state| {
+            Record::Sent(Payment {
+                payment_hash: HASH,
+                amount: Some(Msat(1)),
+                state,
+            })
+        };
+        for state in [SendState::Pending, SendState::Succeeded { fee: None }] {
+            assert!(
+                matches!(
+                    expired_or_sent(HASH, sent(state), expired()),
+                    ParseInvoiceError::Duplicate { payment_hash: HASH, state: found } if found == state
+                ),
+                "{state}"
+            );
+        }
+        for record in [
+            sent(SendState::Failed { reason: None }),
+            Record::Inbound,
+            Record::Nothing,
+        ] {
+            assert!(
+                matches!(
+                    expired_or_sent(HASH, record, expired()),
+                    ParseInvoiceError::Scan(ScanError::Expired {
+                        ref input,
+                        pays: HASH,
+                        expires_at,
+                        now,
+                    }) if input == "lnbcrt1expired"
+                        && expires_at == Duration::from_secs(1)
+                        && now == Duration::from_secs(2)
+                ),
+                "{record:?}"
+            );
+        }
     }
 
     #[test]

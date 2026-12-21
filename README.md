@@ -74,6 +74,14 @@ and without `compact-graph`, and fails if any lightning crate resolves
 twice or if `lightning` has `compact-graph` other than when the app asks
 for it.
 
+The app must not turn on bitcoin-payment-instructions' `std` feature.
+`check-embedder-graph` checks that the app above, with only `tender-node` as
+its dependency, leaves it off; a dependency the app adds could still turn it
+on. With it on, the parser refuses an expired invoice by its own clock and
+names none, so a send retried after its invoice expired is refused as expired
+instead of answered with the send it repeats
+([spec 01, The API](specs/01-surfaces.md#the-api)).
+
 `tender-workspace-hack` needs no patch: outside this workspace Cargo takes
 its empty stub from crates.io, so the features this workspace turns on for
 its own builds (both stores, `aws-lc-rs`, and the binaries' tokio, rustix

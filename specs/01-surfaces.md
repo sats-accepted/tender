@@ -153,9 +153,11 @@ are in spec 06.
   (Evidence). A `POST` to `/payments` for an invoice whose send has
   failed tries it again: `200 OK`, the same path, the send pending again.
   One for an invoice whose send is pending or succeeded is `409 Conflict`,
-  with the send's path in `Location`. A send on chain is keyed by the
-  client's `id` instead, the same way, except that one reusing an `id` with
-  a different request is `409` too (spec 03, Sends on chain).
+  with the send's path in `Location`, even once that invoice, or another
+  BOLT11 in the text, has expired: a client that retries after a lost
+  response learns the send it made. A send on chain is keyed by the client's
+  `id` instead, the same way, except that one reusing an `id` with a
+  different request is `409` too (spec 03, Sends on chain).
 - Fields are `snake_case`, and the values of a field with a fixed set of
   them are lowercase strings. Hashes are lowercase hex, as Lightning and
   Bitcoin tools write them. Amounts
@@ -733,8 +735,11 @@ spec 06, Evidence.
   resolver whose futures are ready it finishes on its first poll. Without
   the crate's `std` feature it checks no expiry (`check_expiry`,
   `src/lib.rs:536`) and pulls in no tokio (`std` turns on `dnssec-prover`'s
-  `tokio`); lightning-invoice's `Bolt11Invoice::would_expire` is not
-  `std`-gated (`lightning-invoice/src/lib.rs:1570` at rust-lightning
+  `tokio`); lightning-invoice's `Bolt11Invoice::expires_at`, which the
+  wallet compares with its own clock as `would_expire` does, is not
+  `std`-gated and is `None` only for an expiry past `Duration`'s range,
+  which `would_expire` treats as never passing
+  (`lightning-invoice/src/lib.rs:1526`, `:1570` at rust-lightning
   `9eddac4ff`). It asks crates.io for `lightning` 0.3.0-rc5 and
   `lightning-invoice` 0.35.0-rc5, which the root's `[patch.crates-io]`
   points at rust-lightning `9eddac4ff`, LDK Node's. Measured in a scratch

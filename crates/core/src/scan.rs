@@ -20,6 +20,7 @@ use bitcoin_payment_instructions::{
     ark, cashu,
 };
 use lightning::offers::parse::Bolt12ParseError;
+use lightning::types::payment::PaymentHash;
 use lightning_invoice::{Bolt11Invoice, Currency, ParseOrSemanticError};
 
 use crate::error::ErrorKind;
@@ -243,14 +244,23 @@ pub enum ScanError {
     /// A BOLT 12 offer, bare or as `lno=`, and no BOLT11 beside it.
     #[error("{input:?} is a BOLT 12 offer, which the wallet cannot pay yet")]
     Bolt12 { input: String },
-    /// A BOLT11 in the text expired: `expires_at` (since the Unix epoch) is `None` where the
-    /// parser's own clock refused it, which only its `std` feature turns on.
-    #[error("{input:?} holds an invoice that {}", expired(*.expires_at, *.now))]
+    /// A BOLT11 in the text expired at `expires_at`, before `now`, both since the Unix epoch;
+    /// `pays` is the payment hash of the text's first BOLT11, the one it pays.
+    #[error(
+        "{input:?} holds an invoice that expired {} s after the Unix epoch, before {} s",
+        .expires_at.as_secs(),
+        .now.as_secs()
+    )]
     Expired {
         input: String,
-        expires_at: Option<Duration>,
+        pays: PaymentHash,
+        expires_at: Duration,
         now: Duration,
     },
+    /// The parser's own clock refused the text, which only its `std` feature turns on; it names
+    /// no invoice.
+    #[error("{input:?} holds an invoice that has expired, by the parser's clock")]
+    ExpiredByParser { input: String },
     /// BIP 321 parts disagree, as the parser judges them.
     #[error("the payment methods in {input:?} disagree: {why}")]
     Inconsistent { input: String, why: &'static str },
@@ -283,22 +293,12 @@ pub enum ScanError {
     },
 }
 
-fn expired(expires_at: Option<Duration>, now: Duration) -> String {
-    match expires_at {
-        None => "has expired, by the parser's clock".to_string(),
-        Some(at) => format!(
-            "expired {} s after the Unix epoch, before {} s",
-            at.as_secs(),
-            now.as_secs()
-        ),
-    }
-}
-
 impl ScanError {
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::Bolt12 { .. }
             | Self::Expired { .. }
+            | Self::ExpiredByParser { .. }
             | Self::Inconsistent { .. }
             | Self::Malformed { .. }
             | Self::OnChainOnly { .. }
@@ -364,7 +364,7 @@ pub fn scan(text: &str, network: Network, now: Duration) -> Result<Bolt11Invoice
             input: input.to_string(),
             broke: ParserContract::Pending,
         }),
-        Poll::Ready(Err(error)) => Err(refused(input, network, now, refuse.asked.get(), error)),
+        Poll::Ready(Err(error)) => Err(refused(input, network, refuse.asked.get(), error)),
         Poll::Ready(Ok(instructions)) => payable(input, now, &instructions),
     }
 }
@@ -400,17 +400,21 @@ fn payable(
             | PaymentMethod::OnChain(_) => None,
         })
         .collect();
-    if let Some(expired) = invoices.iter().find(|invoice| invoice.would_expire(now)) {
-        return Err(ScanError::Expired {
+    let Some(&first) = invoices.first() else {
+        return Err(unpayable(input, &methods));
+    };
+    let expired = invoices
+        .iter()
+        .find_map(|invoice| invoice.expires_at().filter(|&at| at < now));
+    match expired {
+        None => Ok(first.clone()),
+        Some(expires_at) => Err(ScanError::Expired {
             input: input.to_string(),
-            expires_at: expired.expires_at(),
+            pays: first.payment_hash(),
+            expires_at,
             now,
-        });
+        }),
     }
-    invoices
-        .first()
-        .map(|&invoice| invoice.clone())
-        .ok_or_else(|| unpayable(input, &methods))
 }
 
 /// Why instructions with no BOLT11 are refused: an offer first, then an address, then the first
@@ -443,13 +447,7 @@ fn unpayable(input: &str, methods: &[Option<&PaymentMethod>]) -> ScanError {
     }
 }
 
-fn refused(
-    input: &str,
-    network: Network,
-    now: Duration,
-    asked: Option<Method>,
-    error: ParseError,
-) -> ScanError {
+fn refused(input: &str, network: Network, asked: Option<Method>, error: ParseError) -> ScanError {
     let input = input.to_string();
     let malformed = |cause| ScanError::Malformed {
         input: input.clone(),
@@ -464,11 +462,7 @@ fn refused(
             Some(method) => ScanError::UnsupportedMethod { input, method },
         },
         ParseError::InconsistentInstructions(why) => ScanError::Inconsistent { input, why },
-        ParseError::InstructionsExpired => ScanError::Expired {
-            input,
-            expires_at: None,
-            now,
-        },
+        ParseError::InstructionsExpired => ScanError::ExpiredByParser { input },
         ParseError::InvalidArk(error) => malformed(Malformed::Bark(error.into())),
         ParseError::InvalidBolt11(error) => malformed(Malformed::Bolt11(error)),
         ParseError::InvalidBolt12(error) => malformed(Malformed::Bolt12(error)),
@@ -520,6 +514,7 @@ mod tests {
         hash: u8,
         amount_msat: Option<u64>,
         issued: Duration,
+        expiry: Duration,
         /// Whether it names an on-chain fallback address.
         fallback: bool,
     }
@@ -532,6 +527,7 @@ mod tests {
                 hash: 1,
                 amount_msat: Some(2_000_000),
                 issued: ISSUED,
+                expiry: EXPIRY,
                 fallback: false,
             }
         }
@@ -544,7 +540,7 @@ mod tests {
                 .payment_hash(PaymentHash([self.hash; 32]))
                 .payment_secret(PaymentSecret([2; 32]))
                 .duration_since_epoch(self.issued)
-                .expiry_time(EXPIRY)
+                .expiry_time(self.expiry)
                 .min_final_cltv_expiry_delta(144);
             let builder = if self.fallback {
                 builder.fallback(Fallback::PubKeyHash(bitcoin::PubkeyHash::from_byte_array(
@@ -728,7 +724,8 @@ mod tests {
             regtest(&uri),
             Err(ScanError::Expired {
                 input: uri.clone(),
-                expires_at: Some(issued + EXPIRY),
+                pays: first.payment_hash(),
+                expires_at: issued + EXPIRY,
                 now: NOW,
             })
         );
@@ -969,16 +966,31 @@ mod tests {
         let invoice = Invoice::regtest().signed();
         let text = invoice.to_string();
         let expires_at = ISSUED + EXPIRY;
-        assert_eq!(scan(&text, Network::Regtest, expires_at), Ok(invoice));
+        assert_eq!(
+            scan(&text, Network::Regtest, expires_at),
+            Ok(invoice.clone())
+        );
         let past = expires_at + Duration::from_secs(1);
         assert_eq!(
             scan(&text, Network::Regtest, past),
             Err(ScanError::Expired {
                 input: text.clone(),
-                expires_at: Some(expires_at),
+                pays: invoice.payment_hash(),
+                expires_at,
                 now: past,
             })
         );
+    }
+
+    #[test]
+    fn an_expiry_past_durations_range_never_passes() {
+        let invoice = Invoice {
+            expiry: Duration::from_secs(u64::MAX),
+            ..Invoice::regtest()
+        }
+        .signed();
+        assert_eq!(invoice.expires_at(), None);
+        assert_eq!(regtest(&invoice.to_string()), Ok(invoice));
     }
 
     #[test]

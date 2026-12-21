@@ -163,7 +163,7 @@ check-core-graph:
     found=$(grep -E '^(bitreq|tokio) ' <<< "$graph" | sort -u || true)
     [ -z "$found" ] || { printf 'check-core-graph: tender-core pulls in\n%s\n' "$found" >&2; exit 1; }
 
-# Fail when an app embedding tender-node as README says resolves lightning twice or gets compact-graph unasked; needs the network
+# Fail when an app embedding tender-node as README says resolves lightning twice, gets compact-graph unasked or turns on the parser's std; needs the network
 check-embedder-graph:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -192,6 +192,9 @@ check-embedder-graph:
         dnssec=$(grep -q '^lightning feature "dnssec"' <<< "$lightning" && echo yes || echo no)
         [ "$kept" = "$dnssec" ] \
             || { printf "check-embedder-graph: with [%s], lightning has dnssec: %s, the workspace-hack's line: %s\n" "$features" "$dnssec" "$kept" >&2; exit 1; }
+        parser=$(graph -e features -i bitcoin-payment-instructions)
+        ! grep -q '^bitcoin-payment-instructions feature "std"' <<< "$parser" \
+            || { printf 'check-embedder-graph: with [%s], the app turns on bitcoin-payment-instructions std, see README, Embedding\n' "$features" >&2; exit 1; }
     done
 
 # Fail unless every member builds lightning alike on every target, which hakari's verify skips (spec 00, Evidence)

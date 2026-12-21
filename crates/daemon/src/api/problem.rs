@@ -690,9 +690,16 @@ impl From<ParseInvoiceError> for Problem {
         let problem = |kind| Self::wallet(kind, error.kind(), &error);
         match &error {
             ParseInvoiceError::Clock(_) => problem(WalletProblem::ClockBeforeEpoch),
+            ParseInvoiceError::Duplicate { payment_hash, .. } => {
+                problem(WalletProblem::PaymentExists {
+                    payment_hash: *payment_hash,
+                })
+            }
             ParseInvoiceError::Scan(scan) => match scan {
                 ScanError::Bolt12 { .. } => problem(WalletProblem::Bolt12Unsupported),
-                ScanError::Expired { .. } => problem(WalletProblem::InvoiceExpired),
+                ScanError::Expired { .. } | ScanError::ExpiredByParser { .. } => {
+                    problem(WalletProblem::InvoiceExpired)
+                }
                 ScanError::Inconsistent { .. } => {
                     Self::http_because(HttpProblem::InstructionsInconsistent, &error)
                 }
@@ -713,41 +720,43 @@ impl From<ParseInvoiceError> for Problem {
                 }
             },
             ParseInvoiceError::Shutdown(_) => problem(WalletProblem::Stopping),
+            ParseInvoiceError::Unchecked { source, .. } => problem(pay_problem(source)),
         }
     }
 }
 
 impl From<PayError> for Problem {
     fn from(error: PayError) -> Self {
-        let problem = |kind| Self::wallet(kind, error.kind(), &error);
-        match &error {
-            PayError::AmountGiven { .. } => problem(WalletProblem::AmountGiven),
-            PayError::AmountMissing { .. } => problem(WalletProblem::AmountMissing),
-            PayError::AmountZero { .. } => problem(WalletProblem::ZeroAmount),
-            PayError::Duplicate { payment_hash, .. }
-            | PayError::DuplicateRaced { payment_hash, .. } => {
-                problem(WalletProblem::PaymentExists {
-                    payment_hash: *payment_hash,
-                })
-            }
-            PayError::Expired { .. } => problem(WalletProblem::InvoiceExpired),
-            PayError::Kv(_) => problem(WalletProblem::RecordFailed),
-            PayError::NoChannel { .. } => problem(WalletProblem::NoChannel),
-            PayError::NoSnapshot { .. } => problem(WalletProblem::NoSnapshot),
-            PayError::NotRunning { .. }
-            | PayError::ReadShutdown { .. }
-            | PayError::Shutdown { .. } => problem(WalletProblem::Stopping),
-            PayError::OtherNetwork {
-                currency, network, ..
-            } => problem(WalletProblem::OtherNetwork {
-                found: Found::Bolt11(*currency),
-                network: *network,
-            }),
-            PayError::OwnInvoice { .. } => problem(WalletProblem::OwnInvoice),
-            PayError::Payment { .. } => problem(WalletProblem::PaymentsUnreadable),
-            PayError::Send { .. } => problem(WalletProblem::SendRefused),
-            PayError::Unusable { .. } => problem(WalletProblem::ChannelUnusable),
+        Self::wallet(pay_problem(&error), error.kind(), &error)
+    }
+}
+
+fn pay_problem(error: &PayError) -> WalletProblem {
+    match error {
+        PayError::AmountGiven { .. } => WalletProblem::AmountGiven,
+        PayError::AmountMissing { .. } => WalletProblem::AmountMissing,
+        PayError::AmountZero { .. } => WalletProblem::ZeroAmount,
+        PayError::Duplicate { payment_hash, .. }
+        | PayError::DuplicateRaced { payment_hash, .. } => WalletProblem::PaymentExists {
+            payment_hash: *payment_hash,
+        },
+        PayError::Expired { .. } => WalletProblem::InvoiceExpired,
+        PayError::Kv(_) => WalletProblem::RecordFailed,
+        PayError::NoChannel { .. } => WalletProblem::NoChannel,
+        PayError::NoSnapshot { .. } => WalletProblem::NoSnapshot,
+        PayError::NotRunning { .. } | PayError::ReadShutdown { .. } | PayError::Shutdown { .. } => {
+            WalletProblem::Stopping
         }
+        PayError::OtherNetwork {
+            currency, network, ..
+        } => WalletProblem::OtherNetwork {
+            found: Found::Bolt11(*currency),
+            network: *network,
+        },
+        PayError::OwnInvoice { .. } => WalletProblem::OwnInvoice,
+        PayError::Payment { .. } => WalletProblem::PaymentsUnreadable,
+        PayError::Send { .. } => WalletProblem::SendRefused,
+        PayError::Unusable { .. } => WalletProblem::ChannelUnusable,
     }
 }
 
@@ -977,6 +986,47 @@ mod tests {
     }
 
     #[test]
+    fn a_text_retried_after_expiry_answers_the_send_it_repeats() {
+        let hash = tender_node::PaymentHash([7; 32]);
+        let duplicate = Problem::from(ParseInvoiceError::Duplicate {
+            payment_hash: hash,
+            state: tender_node::SendState::Succeeded { fee: None },
+        });
+        assert_eq!(
+            location(duplicate),
+            Some(format!("/payments/{}", "07".repeat(32)))
+        );
+        let duplicate = Problem::from(ParseInvoiceError::Duplicate {
+            payment_hash: hash,
+            state: tender_node::SendState::Pending,
+        })
+        .details();
+        assert_eq!(
+            (duplicate.status, duplicate.kind.as_str()),
+            (409, "/problems/payment-exists")
+        );
+
+        let unchecked = ParseInvoiceError::Unchecked {
+            expired: ScanError::Expired {
+                input: SCANNED.to_string(),
+                pays: hash,
+                expires_at: Duration::from_secs(1),
+                now: Duration::from_secs(2),
+            },
+            source: Box::new(PayError::NotRunning {
+                payment_hash: hash,
+                source: NodeError::NotRunning,
+            }),
+        };
+        let causes = chain(&unchecked);
+        let details = Problem::from(unchecked).details();
+        assert_eq!(
+            (details.status, details.kind, details.causes),
+            (503, "/problems/stopping".to_string(), causes)
+        );
+    }
+
+    #[test]
     fn a_send_the_node_refuses_is_the_requests_error_with_its_causes() {
         let error = PayError::Send {
             payment_hash: tender_node::PaymentHash([7; 32]),
@@ -1166,9 +1216,15 @@ mod tests {
             (
                 ScanError::Expired {
                     input: input(),
-                    expires_at: Some(Duration::from_secs(1)),
+                    pays: tender_node::PaymentHash([7; 32]),
+                    expires_at: Duration::from_secs(1),
                     now: Duration::from_secs(2),
                 },
+                422,
+                "invoice-expired",
+            ),
+            (
+                ScanError::ExpiredByParser { input: input() },
                 422,
                 "invoice-expired",
             ),

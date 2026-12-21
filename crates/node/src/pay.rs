@@ -348,8 +348,8 @@ fn record(payment_hash: PaymentHash, details: Option<&PaymentDetails>) -> Record
     }
 }
 
-/// Refuses an invoice of `invoice_currency` unless it is `network`'s; LDK checks no invoice's
-/// currency (spec 01, Evidence).
+/// Refuses an invoice of `invoice_currency` unless it is `network`'s; LDK takes a Simnet invoice
+/// as regtest's and refuses one only after the node reads its store (spec 01, Evidence).
 fn on_network(
     payment_hash: PaymentHash,
     network: Network,

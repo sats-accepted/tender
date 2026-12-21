@@ -164,7 +164,12 @@ are in spec 06.
   or a failed one: `409` of type `/problems/other-invoice-sent`, with that
   send's path in `Location`, the invoice the request would pay in
   `payment_hash` and the one sent to in `sent_payment_hash`. Only the
-  invoice the text pays is refused for being the wallet's own. A send on
+  invoice the text pays is refused for being the wallet's own. Text refused
+  as it is read, for anything but expiry, is refused before any send is
+  looked up, with no `Location`: a retry of text an earlier version of the
+  wallet paid and this one refuses, such as text whose only invoice is in
+  its fragment, gets that refusal, and the send stays readable at
+  `/payments/{payment_hash}`, by the hash of the invoice it paid. A send on
   chain is keyed by the client's
   `id` instead, the same way, except that one reusing an `id` with a
   different request is `409` too (spec 03, Sends on chain).
@@ -315,14 +320,17 @@ are in spec 06.
   network refuses the whole text, as does a `req-` parameter the wallet does
   not implement, `req-label`, `req-message` and `req-pop` among them. So
   do methods that disagree on the amount. Lightning amounts (BOLT11 and
-  BOLT 12) must be equal to the millisatoshi, as must two Cashu requests'.
+  BOLT 12) must be equal to the millisatoshi, as must two Cashu requests'
+  in `sat` or `msat`.
   Any two amounts in the text may differ by at most 100 sat, the parser's
   `MAX_AMOUNT_DIFFERENCE` (Evidence): `amount=`, with or without an address,
   and each method's, where an address with no `amount=` takes the invoice's.
   The exception is `amount=` beside an invoice with its own on-chain
   fallbacks, which must equal the invoice's amount rounded up to whole
   satoshis. A method with no amount beside one with an amount, or beside
-  `amount=`, refuses the text too. So does any BOLT11 in it that has
+  `amount=`, refuses the text too. So does a Cashu request with an amount in
+  another unit, which the parser cannot compare, beside a method with an
+  amount or none, or beside `amount=`. So does any BOLT11 in it that has
   expired, which the wallet checks itself. Only then is the first BOLT11
   taken. Text with no BOLT11 is refused, naming why in this order: a BOLT 12
   offer, then an on-chain address, then another method (Bark, Cashu, LNURL,
@@ -647,18 +655,22 @@ spec 06, Evidence.
   `start_tx_based_sync_loop` clamps it with
   `.max(WALLET_SYNC_INTERVAL_MINIMUM_SECS)` (10 s, `src/config.rs:203`,
   `src/chain/mod.rs:455-457`).
-- Read 2026-12-13, at LDK Node `21aee69` on rust-lightning `d94367cbb`.
-  Neither checks a BOLT11 invoice's currency before sending: LDK Node's
-  `Bolt11Payment::send` and `send_using_amount` go to `send_internal`, which
-  checks for a duplicate and the amount (`src/payment/bolt11.rs:157-258`,
-  267-318), and LDK's `pay_for_bolt11_invoice` checks the amount and routes
-  (`lightning/src/ln/outbound_payment.rs:1058-1111`). BOLT 11,
+- Read 2026-12-21, at LDK Node `1567da0` on rust-lightning `9eddac4ff`.
+  LDK's `pay_for_bolt11_invoice` refuses an invoice that is not valid for
+  the node's network, as `UnsupportedChain`, before it checks the amount or
+  routes (`lightning/src/ln/outbound_payment.rs:1087-1090`), and LDK Node's
+  `send_internal` maps that to `Error::InvalidNetwork`
+  (`src/payment/bolt11.rs:233-238`), after it has read its store for a
+  duplicate (`:168`). A simnet invoice is valid on regtest
+  (`is_valid_for_network`, `lightning-invoice/src/lib.rs:1649-1655`). BOLT 11,
   "Human-Readable Part": the prefix is "`ln` + BIP-0173 currency prefix
   (e.g. `lnbc` for Bitcoin mainnet, `lntb` for Bitcoin testnet, `lntbs` for
   Bitcoin signet, and `lnbcrt` for Bitcoin regtest)", and a writer "MUST
   encode `prefix` using the currency required for successful payment". bkb
   `bkb_lookup_bolt 11`. Inference: an invoice of another network cannot be
-  paid on the wallet's, and only the wallet refuses it.
+  paid on the wallet's. LDK refuses one too, but takes a simnet invoice as
+  regtest's and names no currency, so the wallet keeps its own check, which
+  runs before the node sees the invoice and names the currency it found.
 - Read 2026-12-21, at LDK Node `1567da0` on rust-lightning `9eddac4ff`.
   `ChannelManager::read` re-queues `Event::PaymentClaimed` while a
   `ChannelMonitor` still stores the payment preimage
@@ -732,8 +744,10 @@ spec 06, Evidence.
     `"bitcoin:"` comes from `split_once(instructions, ':')`, which drops the
     colon (`src/lib.rs:1159`, `:1193` at `9761188`), so a `bitcoin:` URI
     whose text, from its last `lnurl` to the next `&` or `#`, decodes as
-    bech32, such as an LNURL in its label, is resolved as that LNURL
-    (`:1197-1211`), and an invoice beside it is never offered. The fork
+    bech32, such as an LNURL in its label, takes the LNURL branch
+    (`:1197-1207`). There it is resolved if it decodes to a UTF-8 URL that
+    `check_lnurl_url` accepts, and refused as `InvalidLnurl` otherwise
+    (`:1208-1211`), so an invoice beside it is never offered. The fork
     compares with `"bitcoin"`. BIP 321's "Query Keys" defines "lightning:
     Lightning BOLT 11 invoices", so an LNURL as `lightning=` now fails as an
     invalid BOLT 11 invoice, with or without an address, where it was
@@ -786,16 +800,19 @@ spec 06, Evidence.
 
   Amounts, at `50562a8`: Lightning methods of different amounts are
   inconsistent (`src/lib.rs:1047-1055`), as are Cashu requests of different
-  amounts (`:1057-1065`), and so are methods, with `amount=` counted as one
+  amounts (`:1057-1065`), where a Cashu request has an amount only in `sat`
+  or `msat` (`:115-123`), and so are methods, with `amount=` counted as one
   of them (`:1075-1078`), whose amounts lie more than
   `MAX_AMOUNT_DIFFERENCE` apart (`:1088`), which is 100 sat (`:498`)
   compared in millisatoshis, so 100 sat apart is accepted and 100 sat and 1
   msat is not. An invoice with fallback addresses gives them its amount
   rounded up to whole satoshis (`:595-600`), which becomes the URI's
   on-chain amount (`:866-871`), and an `amount=` that differs from it by any
-  amount is inconsistent (`:979-982`). A method with no amount, or one
-  denominated in another currency, beside a method with an amount, or beside
-  `amount=`, is inconsistent (`:1079-1087`).
+  amount is inconsistent (`:979-982`). A method with no amount beside a
+  method with an amount, or beside `amount=`, is inconsistent
+  (`:1083-1087`). So is one denominated in another currency, such as a Cashu
+  request with an amount in another unit (`:157`), beside either of those
+  or beside a method with no amount (`:1079-1087`).
 
   The parse is `async`. Its only awaits are the resolver's `resolve_hrn`
   and `resolve_lnurl` (`src/lib.rs:1162`, `:1211` at `9761188`), so with a

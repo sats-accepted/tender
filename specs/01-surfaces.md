@@ -155,7 +155,17 @@ are in spec 06.
   One for an invoice whose send is pending or succeeded is `409 Conflict`,
   with the send's path in `Location`, even once that invoice, or another
   BOLT11 in the text, has expired: a client that retries after a lost
-  response learns the send it made. A send on chain is keyed by the client's
+  response learns the send it made. The text decides which earlier sends a
+  request is answered with: every BOLT11 that decodes from it, in a key, a
+  value or the fragment and of any network, not only the one the parser
+  picks, so a retry still finds its send after an upgrade changes which
+  invoice the parser reads first. Text naming another invoice whose send is
+  pending or succeeded is refused, even when the invoice it pays has no send
+  or a failed one: `409` of type `/problems/other-invoice-sent`, with that
+  send's path in `Location`, the invoice the request would pay in
+  `payment_hash` and the one sent to in `sent_payment_hash`. Only the
+  invoice the text pays is refused for being the wallet's own. A send on
+  chain is keyed by the client's
   `id` instead, the same way, except that one reusing an `id` with a
   different request is `409` too (spec 03, Sends on chain).
 - Fields are `snake_case`, and the values of a field with a fixed set of
@@ -190,7 +200,8 @@ are in spec 06.
   body that is not JSON, `404` for a resource that does not exist, `405` for
   a method its resource does not take, `409` for a request the wallet's
   state refuses (no channel with the LSP yet for a Lightning send, a send
-  already pending or succeeded, a send on chain's `id` reused for a
+  already pending or succeeded, to the invoice or to another the text names,
+  a send on chain's `id` reused for a
   different request, a bump of a send on chain that is not
   confirming, a send on chain or a receive needing inbound while a splice
   of the wallet's is unlocked), `422` for one a rule refuses (an

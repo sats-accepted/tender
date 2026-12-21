@@ -61,15 +61,19 @@ pub(super) async fn create(
     State(served): State<Served>,
     Body(request): Body<NewPayment>,
 ) -> Result<(StatusCode, [(HeaderName, String); 1], Json<PaymentResource>), Problem> {
-    let invoice = served.wallet.parse_invoice(request.bolt11).await?;
+    let payable = served.wallet.parse_invoice(request.bolt11).await?;
     let max_fee = request
         .max_routing_fee_msat
         .as_ref()
         .map(|fee| MaxRoutingFee(fee.0));
     let amount = request.amount_msat.as_ref().map(|amount| amount.0);
-    let payment_hash = invoice.payment_hash();
-    let payment_amount = invoice.amount_milli_satoshis().map(Msat).or(amount);
-    let status = match served.wallet.send(invoice, amount, max_fee).await? {
+    let payment_hash = payable.invoice().payment_hash();
+    let payment_amount = payable
+        .invoice()
+        .amount_milli_satoshis()
+        .map(Msat)
+        .or(amount);
+    let status = match served.wallet.send(payable, amount, max_fee).await? {
         Attempt::Again => StatusCode::OK,
         Attempt::First => StatusCode::CREATED,
     };

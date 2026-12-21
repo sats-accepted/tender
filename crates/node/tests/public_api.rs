@@ -11,15 +11,25 @@ use tender_node::{
     Malformed, MaxLiquidityFee, MaxOnchainFeeRate, MaxRoutingFee, MaxSpliceInFeeShare, Method,
     Mnemonic, Msat, Network, NetworkGraphCapacity, NodeEntropy, NodeError, NotFailedBack, NotMsat,
     NotNetwork, OnchainSyncInterval, Paid, ParseInvoiceError, ParseOrSemanticError, ParserContract,
-    PayError, Payment, PaymentHash, PaymentSizes, PendingPart, Ppm, PublicKey, QuoteRefusal,
-    Receivable, ReceiveError, RecordDecodeError, Refusal, RgsTimeout, RgsUrl, ScanError, SendEnd,
-    SendState, Settings, SignedSplice, SocketAddress, SocketAddressParseError, SpliceInError,
-    SpliceInFailure, StartError, ToSelfDelay, TxPrevoutBudget, VssStoreId, VssStoreIdError, Wallet,
-    WalletEvent, bip39, bitcoin, ldk_network,
+    PayError, Payable, Payment, PaymentHash, PaymentSizes, PendingPart, Ppm, PublicKey,
+    QuoteRefusal, Receivable, ReceiveError, RecordDecodeError, Refusal, RetrySet, RgsTimeout,
+    RgsUrl, ScanError, SendEnd, SendState, Settings, SignedSplice, SocketAddress,
+    SocketAddressParseError, SpliceInError, SpliceInFailure, StartError, ToSelfDelay,
+    TxPrevoutBudget, VssStoreId, VssStoreIdError, Wallet, WalletEvent, bip39, bitcoin, ldk_network,
 };
 
 fn receivable_fee(receivable: &Receivable) -> (PaymentHash, Msat) {
     (receivable.invoice.payment_hash(), receivable.lsp_fee)
+}
+
+fn payable_parts(payable: &Payable) -> (&str, &Bolt11Invoice, PaymentHash, Vec<PaymentHash>) {
+    let retry_set: &RetrySet = payable.retry_set();
+    (
+        payable.input(),
+        payable.invoice(),
+        retry_set.chosen(),
+        retry_set.hashes().collect(),
+    )
 }
 
 fn match_public_errors(
@@ -48,13 +58,14 @@ fn match_public_errors(
         _ => None,
     };
     let scan: Option<&ScanError> = match parse {
+        ParseInvoiceError::Clock(_)
+        | ParseInvoiceError::Duplicate { .. }
+        | ParseInvoiceError::Shutdown(_) => None,
         ParseInvoiceError::Scan(source)
         | ParseInvoiceError::Unchecked {
             expired: source, ..
         } => Some(source),
-        ParseInvoiceError::Clock(_)
-        | ParseInvoiceError::Duplicate { .. }
-        | ParseInvoiceError::Shutdown(_) => None,
+        ParseInvoiceError::SentToAnother { expired, .. } => Some(expired),
     };
     let _repeats: Option<(PaymentHash, SendState)> = match parse {
         ParseInvoiceError::Duplicate {
@@ -63,12 +74,18 @@ fn match_public_errors(
         } => Some((*payment_hash, *state)),
         _ => None,
     };
+    let _sent_to_another: Option<(PaymentHash, PaymentHash, SendState)> = match parse {
+        ParseInvoiceError::SentToAnother {
+            pays, sent, state, ..
+        } => Some((*pays, *sent, *state)),
+        _ => None,
+    };
     let _unchecked: Option<&PayError> = match parse {
         ParseInvoiceError::Unchecked { source, .. } => Some(source),
         _ => None,
     };
     let _pays: Option<PaymentHash> = match scan {
-        Some(ScanError::Expired { pays, .. }) => Some(*pays),
+        Some(ScanError::Expired { retry_set, .. }) => Some(retry_set.chosen()),
         _ => None,
     };
     let _malformed: Option<(
@@ -218,6 +235,7 @@ fn settings_and_public_api_types_are_accessible_from_tender_node_alone() {
     let _bad_socket: SocketAddressParseError =
         "not-an-address".parse::<SocketAddress>().unwrap_err();
     let _ = receivable_fee as fn(&Receivable) -> (PaymentHash, Msat);
+    let _ = payable_parts as fn(&Payable) -> (&str, &Bolt11Invoice, PaymentHash, Vec<PaymentHash>);
     let _ = match_public_errors
         as fn(
             &Channel,

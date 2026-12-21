@@ -141,6 +141,11 @@ pub(super) enum WalletProblem {
     NoQuotes,
     NoSnapshot,
     OnchainOnly,
+    /// The text names an invoice with a pending or succeeded send beside the one it pays.
+    OtherInvoiceSent {
+        payment_hash: PaymentHash,
+        sent_payment_hash: PaymentHash,
+    },
     OtherNetwork {
         found: Found,
         network: Network,
@@ -188,6 +193,7 @@ impl WalletProblem {
             Self::NoQuotes => "no-quotes",
             Self::NoSnapshot => "no-snapshot",
             Self::OnchainOnly => "onchain-only",
+            Self::OtherInvoiceSent { .. } => "other-invoice-sent",
             Self::OtherNetwork { .. } => "other-network",
             Self::OwnInvoice => "own-invoice",
             Self::ParserContract => "parser-contract",
@@ -229,6 +235,9 @@ impl WalletProblem {
             Self::NoQuotes => "The LSP sells no liquidity for now",
             Self::NoSnapshot => "No route without a snapshot of the network",
             Self::OnchainOnly => "The payment is on chain only",
+            Self::OtherInvoiceSent { .. } => {
+                "The text names another invoice whose send is pending or succeeded"
+            }
             Self::OtherNetwork { .. } => "The payment is of another network",
             Self::OwnInvoice => "The invoice is the wallet's own",
             Self::ParserContract => "The wallet's payment parser broke its contract",
@@ -243,6 +252,10 @@ impl WalletProblem {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm per problem type, each with its own text"
+    )]
     fn detail(&self) -> &'static str {
         match self {
             Self::AddressFailed => {
@@ -309,6 +322,11 @@ impl WalletProblem {
             Self::OnchainOnly => {
                 "`bolt11` holds an on-chain address and no BOLT11 invoice; send to the address at \
                  /onchain-payments, or ask the payee for an invoice."
+            }
+            Self::OtherInvoiceSent { .. } => {
+                "`bolt11` pays the invoice of `payment_hash`, and also names the invoice of \
+                 `sent_payment_hash`, which the wallet already sent to, so nothing was sent. Read \
+                 that send at the path in Location."
             }
             Self::OtherNetwork { .. } => {
                 "What the payment names is not of `wallet_network`, the wallet's network: a BOLT11 \
@@ -391,6 +409,13 @@ impl WalletProblem {
                 ("payment_sizes", sizes_value(payment_sizes)),
             ],
             Self::MethodUnsupported { method } => vec![("method", method_code(*method).into())],
+            Self::OtherInvoiceSent {
+                payment_hash,
+                sent_payment_hash,
+            } => vec![
+                ("payment_hash", payment_hash.to_string().into()),
+                ("sent_payment_hash", sent_payment_hash.to_string().into()),
+            ],
             Self::OtherNetwork { found, network } => vec![
                 found_field(found),
                 ("wallet_network", network.to_string().into()),
@@ -442,6 +467,9 @@ impl WalletProblem {
             | Self::Stopping
             | Self::ToSelfDelayTooHigh { .. }
             | Self::ZeroAmount => None,
+            Self::OtherInvoiceSent {
+                sent_payment_hash, ..
+            } => Some(super::payments::path_of(*sent_payment_hash)),
             Self::PaymentExists { payment_hash } => Some(super::payments::path_of(*payment_hash)),
         }
     }
@@ -719,6 +747,12 @@ impl From<ParseInvoiceError> for Problem {
                     })
                 }
             },
+            ParseInvoiceError::SentToAnother { pays, sent, .. } => {
+                problem(WalletProblem::OtherInvoiceSent {
+                    payment_hash: *pays,
+                    sent_payment_hash: *sent,
+                })
+            }
             ParseInvoiceError::Shutdown(_) => problem(WalletProblem::Stopping),
             ParseInvoiceError::Unchecked { source, .. } => problem(pay_problem(source)),
         }
@@ -756,6 +790,10 @@ fn pay_problem(error: &PayError) -> WalletProblem {
         PayError::OwnInvoice { .. } => WalletProblem::OwnInvoice,
         PayError::Payment { .. } => WalletProblem::PaymentsUnreadable,
         PayError::Send { .. } => WalletProblem::SendRefused,
+        PayError::SentToAnother { pays, sent, .. } => WalletProblem::OtherInvoiceSent {
+            payment_hash: *pays,
+            sent_payment_hash: *sent,
+        },
         PayError::Unusable { .. } => WalletProblem::ChannelUnusable,
     }
 }
@@ -779,6 +817,48 @@ mod tests {
     use tender_node::{InvoiceCurrency, NodeError};
 
     use super::*;
+
+    const HASH: PaymentHash = PaymentHash([7; 32]);
+    const SENT: PaymentHash = PaymentHash([9; 32]);
+
+    /// `bitcoin:?lightning=<HASH>&lightning=<SENT>`, regtest invoices issued at `issued` since
+    /// the Unix epoch and expiring an hour later.
+    fn two_invoices(issued: Duration) -> String {
+        use ldk_node::bitcoin::secp256k1::{Secp256k1, SecretKey};
+        use ldk_node::lightning_invoice::{Currency, InvoiceBuilder};
+        use ldk_node::lightning_types::payment::PaymentSecret;
+
+        let secp = Secp256k1::new();
+        let key = SecretKey::from_slice(&[0x42; 32]).unwrap();
+        let invoice = |payment_hash| {
+            InvoiceBuilder::new(Currency::Regtest)
+                .description("coffee".to_string())
+                .payment_hash(payment_hash)
+                .payment_secret(PaymentSecret([8; 32]))
+                .duration_since_epoch(issued)
+                .expiry_time(Duration::from_secs(3_600))
+                .min_final_cltv_expiry_delta(144)
+                .amount_milli_satoshis(1_000_000)
+                .build_signed(|digest| secp.sign_ecdsa_recoverable(digest, &key))
+                .unwrap()
+        };
+        format!(
+            "bitcoin:?lightning={}&lightning={}",
+            invoice(HASH),
+            invoice(SENT)
+        )
+    }
+
+    /// [`two_invoices`], scanned once both expired.
+    fn expired() -> ScanError {
+        let issued = Duration::from_hours(500_000);
+        tender_core::scan::scan(
+            &two_invoices(issued),
+            Network::Regtest,
+            issued + Duration::from_hours(2),
+        )
+        .unwrap_err()
+    }
 
     fn cancelled() -> tokio::task::JoinError {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1007,12 +1087,7 @@ mod tests {
         );
 
         let unchecked = ParseInvoiceError::Unchecked {
-            expired: ScanError::Expired {
-                input: SCANNED.to_string(),
-                pays: hash,
-                expires_at: Duration::from_secs(1),
-                now: Duration::from_secs(2),
-            },
+            expired: expired(),
             source: Box::new(PayError::NotRunning {
                 payment_hash: hash,
                 source: NodeError::NotRunning,
@@ -1024,6 +1099,53 @@ mod tests {
             (details.status, details.kind, details.causes),
             (503, "/problems/stopping".to_string(), causes)
         );
+    }
+
+    #[test]
+    fn a_text_naming_an_invoice_already_sent_to_is_a_conflict_pointing_at_that_send() {
+        let text = two_invoices(Duration::from_hours(500_000));
+        let unexpired = || PayError::SentToAnother {
+            input: text.clone(),
+            pays: HASH,
+            sent: SENT,
+            state: tender_node::SendState::Succeeded { fee: None },
+        };
+        let after_expiry = || ParseInvoiceError::SentToAnother {
+            pays: HASH,
+            sent: SENT,
+            state: tender_node::SendState::Pending,
+            expired: Box::new(expired()),
+        };
+        let path = format!("/payments/{}", "09".repeat(32));
+        let members = Map::from_iter([
+            ("payment_hash".to_string(), json!("07".repeat(32))),
+            ("sent_payment_hash".to_string(), json!("09".repeat(32))),
+        ]);
+        let both =
+            |cause: &String| cause.contains(&"07".repeat(32)) && cause.contains(&"09".repeat(32));
+        for (problem, causes) in [
+            (Problem::from(unexpired()), chain(&unexpired())),
+            (Problem::from(after_expiry()), chain(&after_expiry())),
+        ] {
+            assert!(
+                causes.iter().any(|cause| cause.contains(&text)),
+                "{causes:?}"
+            );
+            assert!(causes.iter().any(both), "{causes:?}");
+            let details = problem.details();
+            assert_eq!(
+                (
+                    details.status,
+                    details.kind.as_str(),
+                    details.causes,
+                    details.fields
+                ),
+                (409, "/problems/other-invoice-sent", causes, members.clone())
+            );
+        }
+        for problem in [Problem::from(unexpired()), Problem::from(after_expiry())] {
+            assert_eq!(location(problem), Some(path.clone()));
+        }
     }
 
     #[test]
@@ -1213,16 +1335,7 @@ mod tests {
                 422,
                 "bolt12-unsupported",
             ),
-            (
-                ScanError::Expired {
-                    input: input(),
-                    pays: tender_node::PaymentHash([7; 32]),
-                    expires_at: Duration::from_secs(1),
-                    now: Duration::from_secs(2),
-                },
-                422,
-                "invoice-expired",
-            ),
+            (expired(), 422, "invoice-expired"),
             (
                 ScanError::ExpiredByParser { input: input() },
                 422,

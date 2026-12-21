@@ -473,7 +473,7 @@ impl Receiving {
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
         let made = scan(&invoice, Network::Regtest, now)?;
         let read: serde_json::Value =
-            wallet.api_get(&format!("/invoices/{}", made.payment_hash()))?;
+            wallet.api_get(&format!("/invoices/{}", made.invoice().payment_hash()))?;
         if read.get("lsp_fee_msat").is_some() {
             return Err(format!("a read of the invoice carries lsp_fee_msat: {read}").into());
         }
@@ -694,6 +694,50 @@ fn the_first_receive_opens_a_jit_channel_and_the_wallet_pays_over_it() -> Result
         wallet.run(&["balance"])?,
         "41499000 msat spendable, 0 msat pending"
     );
+
+    // Spec 01: text naming an invoice the wallet already paid is answered with that send.
+    let other = project.node("payer", &["bolt11-receive", "1000sat"])?;
+    let other = other["invoice"]
+        .as_str()
+        .ok_or("the payer gave no invoice")?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
+    let hash = |bolt11: &str| -> Result<String, Box<dyn Error>> {
+        Ok(scan(bolt11, Network::Regtest, now)?
+            .invoice()
+            .payment_hash()
+            .to_string())
+    };
+    let (paid_hash, other_hash) = (hash(invoice)?, hash(other)?);
+    let text = format!("bitcoin:?%6Cightning={other}#&lightning={invoice}");
+    let (status, location, problem) =
+        wallet.api_post("/payments", &serde_json::json!({ "bolt11": text }))?;
+    assert_eq!(
+        (
+            status,
+            location.as_deref(),
+            problem.get("type").and_then(serde_json::Value::as_str),
+            problem
+                .get("payment_hash")
+                .and_then(serde_json::Value::as_str),
+            problem
+                .get("sent_payment_hash")
+                .and_then(serde_json::Value::as_str),
+        ),
+        (
+            StatusCode::CONFLICT,
+            Some(format!("/payments/{paid_hash}").as_str()),
+            Some("/problems/other-invoice-sent"),
+            Some(other_hash.as_str()),
+            Some(paid_hash.as_str()),
+        ),
+        "{problem}"
+    );
+    let (status, _, _) = wallet.api(
+        Method::GET,
+        &format!("/payments/{other_hash}"),
+        Bytes::new(),
+    )?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 
     // Spec 01: a send retried once its invoice expired is answered with the send it repeats.
     let expiring = || -> Result<String, Box<dyn Error>> {

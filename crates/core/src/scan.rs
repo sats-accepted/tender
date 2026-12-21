@@ -5,6 +5,7 @@ use std::cell::Cell;
 use std::fmt;
 use std::future::{Future, ready};
 use std::pin::pin;
+use std::str::FromStr;
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
@@ -245,7 +246,7 @@ pub enum ScanError {
     #[error("{input:?} is a BOLT 12 offer, which the wallet cannot pay yet")]
     Bolt12 { input: String },
     /// A BOLT11 in the text expired at `expires_at`, before `now`, both since the Unix epoch;
-    /// `pays` is the payment hash of the text's first BOLT11, the one it pays.
+    /// `retry_set` chooses the text's first BOLT11, the one it pays.
     #[error(
         "{input:?} holds an invoice that expired {} s after the Unix epoch, before {} s",
         .expires_at.as_secs(),
@@ -253,7 +254,7 @@ pub enum ScanError {
     )]
     Expired {
         input: String,
-        pays: PaymentHash,
+        retry_set: RetrySet,
         expires_at: Duration,
         now: Duration,
     },
@@ -310,6 +311,79 @@ impl ScanError {
     }
 }
 
+/// The payment hash of every BOLT11 invoice in a scanned text's raw text: the invoice the text
+/// pays first, then the others in the order they appear, each once.
+///
+/// Only [`scan`] builds one:
+///
+/// ```compile_fail,E0451
+/// use tender_core::scan::RetrySet;
+/// use lightning::types::payment::PaymentHash;
+/// let _ = RetrySet { chosen: PaymentHash([1; 32]), others: Vec::new() };
+/// ```
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RetrySet {
+    chosen: PaymentHash,
+    others: Vec<PaymentHash>,
+}
+
+impl RetrySet {
+    fn of(chosen: PaymentHash, text: &str) -> Self {
+        let others = text
+            .split(|c: char| matches!(c, ':' | '?' | '&' | '=' | '#') || c.is_whitespace())
+            .filter_map(|token| Bolt11Invoice::from_str(token).ok())
+            .map(|invoice| invoice.payment_hash())
+            .filter(|hash| *hash != chosen)
+            .fold(Vec::new(), |mut others, hash| {
+                if !others.contains(&hash) {
+                    others.push(hash);
+                }
+                others
+            });
+        Self { chosen, others }
+    }
+
+    /// The payment hash of the invoice the text pays.
+    pub fn chosen(&self) -> PaymentHash {
+        self.chosen
+    }
+
+    /// Every hash in the set, the chosen one first.
+    pub fn hashes(&self) -> impl Iterator<Item = PaymentHash> + '_ {
+        std::iter::once(self.chosen).chain(self.others.iter().copied())
+    }
+}
+
+/// A BOLT11 invoice the wallet can pay, with the text it was scanned from and that text's
+/// [`RetrySet`]; only [`scan`] builds one, so the set is always the invoice's text's.
+///
+/// ```compile_fail,E0451
+/// fn pair(payable: tender_core::scan::Payable, other: tender_core::scan::Payable) {
+///     let _ = tender_core::scan::Payable { retry_set: other.retry_set().clone(), ..payable };
+/// }
+/// ```
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Payable {
+    input: String,
+    invoice: Bolt11Invoice,
+    retry_set: RetrySet,
+}
+
+impl Payable {
+    /// The text as scanned, trimmed.
+    pub fn input(&self) -> &str {
+        &self.input
+    }
+
+    pub fn invoice(&self) -> &Bolt11Invoice {
+        &self.invoice
+    }
+
+    pub fn retry_set(&self) -> &RetrySet {
+        &self.retry_set
+    }
+}
+
 /// A resolver that resolves nothing, recording what it was asked to resolve.
 #[derive(Default)]
 struct Refuse {
@@ -343,14 +417,15 @@ impl HrnResolver for Refuse {
 /// The BOLT11 invoice that `text`, as a payer scanned or pasted it, pays: bare, behind
 /// `lightning:`, or in a BIP 321 `bitcoin:` URI's `lightning=`, surrounding whitespace trimmed.
 /// Every method in the text is validated, and every BOLT11 in it must be of `network` and
-/// unexpired at `now` (since the Unix epoch); then the first BOLT11 is the one returned.
+/// unexpired at `now` (since the Unix epoch); then the first BOLT11 is the one returned, with
+/// the text's [`RetrySet`].
 ///
 /// # Errors
 ///
 /// The text holds no BOLT11 (an offer, an address or another method), does not parse, is of
 /// another network, has an expired invoice, has parts that disagree or requires a parameter the
 /// wallet does not implement.
-pub fn scan(text: &str, network: Network, now: Duration) -> Result<Bolt11Invoice, ScanError> {
+pub fn scan(text: &str, network: Network, now: Duration) -> Result<Payable, ScanError> {
     let input = text.trim();
     let refuse = Refuse::default();
     let parsing = pin!(PaymentInstructions::parse(
@@ -387,7 +462,7 @@ fn payable(
     input: &str,
     now: Duration,
     instructions: &PaymentInstructions,
-) -> Result<Bolt11Invoice, ScanError> {
+) -> Result<Payable, ScanError> {
     let methods = methods(instructions);
     let invoices: Vec<&Bolt11Invoice> = methods
         .iter()
@@ -406,11 +481,16 @@ fn payable(
     let expired = invoices
         .iter()
         .find_map(|invoice| invoice.expires_at().filter(|&at| at < now));
+    let retry_set = RetrySet::of(first.payment_hash(), input);
     match expired {
-        None => Ok(first.clone()),
+        None => Ok(Payable {
+            input: input.to_string(),
+            invoice: first.clone(),
+            retry_set,
+        }),
         Some(expires_at) => Err(ScanError::Expired {
             input: input.to_string(),
-            pays: first.payment_hash(),
+            retry_set,
             expires_at,
             now,
         }),
@@ -570,6 +650,10 @@ mod tests {
     }
 
     fn regtest(text: &str) -> Result<Bolt11Invoice, ScanError> {
+        scanned(text).map(|payable| payable.invoice)
+    }
+
+    fn scanned(text: &str) -> Result<Payable, ScanError> {
         scan(text, Network::Regtest, NOW)
     }
 
@@ -724,7 +808,10 @@ mod tests {
             regtest(&uri),
             Err(ScanError::Expired {
                 input: uri.clone(),
-                pays: first.payment_hash(),
+                retry_set: RetrySet {
+                    chosen: first.payment_hash(),
+                    others: vec![second.payment_hash()],
+                },
                 expires_at: issued + EXPIRY,
                 now: NOW,
             })
@@ -741,6 +828,89 @@ mod tests {
         .signed();
         let uri = format!("bitcoin:?lightning={first}&lightning={second}");
         assert_eq!(regtest(&uri).unwrap(), first);
+    }
+
+    #[test]
+    fn a_payable_carries_its_trimmed_text_and_invoice() {
+        let invoice = Invoice::regtest().signed();
+        let text = format!("  bitcoin:?lightning={invoice}\n");
+        let payable = scanned(&text).unwrap();
+        assert_eq!(payable.input(), text.trim());
+        assert_eq!(payable.invoice(), &invoice);
+        assert_eq!(payable.retry_set().chosen(), invoice.payment_hash());
+    }
+
+    #[test]
+    fn the_retry_set_holds_an_invoice_the_parser_never_read() {
+        let a = Invoice::regtest().signed();
+        let b = Invoice {
+            hash: 2,
+            ..Invoice::regtest()
+        }
+        .signed();
+        let uri = format!("bitcoin:?%6Cightning={a}#&lightning={b}");
+        let payable = scanned(&uri).unwrap();
+        assert_eq!(payable.invoice(), &a);
+        assert_eq!(
+            payable.retry_set().hashes().collect::<Vec<_>>(),
+            vec![a.payment_hash(), b.payment_hash()]
+        );
+    }
+
+    #[test]
+    fn the_retry_set_holds_every_bolt11_in_the_text_once_the_paid_one_first() {
+        let paid = Invoice::regtest().signed();
+        let other = Invoice {
+            hash: 2,
+            ..Invoice::regtest()
+        }
+        .signed();
+        let signet = Invoice {
+            currency: Currency::Signet,
+            hash: 3,
+            ..Invoice::regtest()
+        }
+        .signed();
+        let upper = other.to_string().to_uppercase();
+        let both = vec![paid.payment_hash(), other.payment_hash()];
+        for (text, hashes) in [
+            (format!("{paid}"), vec![paid.payment_hash()]),
+            (format!("lightning:{paid}"), vec![paid.payment_hash()]),
+            (format!("bitcoin:?{other}=1&lightning={paid}"), both.clone()),
+            (format!("bitcoin:?lightning={paid}#{other}"), both.clone()),
+            (
+                format!("bitcoin:?lightning={paid}#pay {other}"),
+                both.clone(),
+            ),
+            (
+                format!("bitcoin:?lightning={paid}#lightning:{other}"),
+                both.clone(),
+            ),
+            (format!("bitcoin:?lightning={paid}&x={upper}"), both.clone()),
+            (
+                format!("bitcoin:?lightning={paid}&lightning={paid}"),
+                vec![paid.payment_hash()],
+            ),
+            (
+                format!("bitcoin:?lightning={paid}&x={other}&y={other}"),
+                both.clone(),
+            ),
+            (
+                format!("bitcoin:?lightning={paid}&x={other}#{paid}"),
+                both.clone(),
+            ),
+            (
+                format!("bitcoin:?lightning={paid}#{signet}"),
+                vec![paid.payment_hash(), signet.payment_hash()],
+            ),
+        ] {
+            let payable = scanned(&text).unwrap();
+            assert_eq!(
+                payable.retry_set().hashes().collect::<Vec<_>>(),
+                hashes,
+                "{text}"
+            );
+        }
     }
 
     #[test]
@@ -967,7 +1137,7 @@ mod tests {
         let text = invoice.to_string();
         let expires_at = ISSUED + EXPIRY;
         assert_eq!(
-            scan(&text, Network::Regtest, expires_at),
+            scan(&text, Network::Regtest, expires_at).map(|payable| payable.invoice),
             Ok(invoice.clone())
         );
         let past = expires_at + Duration::from_secs(1);
@@ -975,7 +1145,10 @@ mod tests {
             scan(&text, Network::Regtest, past),
             Err(ScanError::Expired {
                 input: text.clone(),
-                pays: invoice.payment_hash(),
+                retry_set: RetrySet {
+                    chosen: invoice.payment_hash(),
+                    others: Vec::new(),
+                },
                 expires_at,
                 now: past,
             })

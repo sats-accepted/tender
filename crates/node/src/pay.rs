@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, SystemTimeError, UNIX_EPOCH};
 use ldk_node::lightning::events::PaymentFailureReason;
 use ldk_node::lightning::ln::channelmanager::PaymentId;
 use ldk_node::lightning::routing::router::RouteParametersConfig;
-use ldk_node::lightning_invoice::{Bolt11Invoice, Currency};
+use ldk_node::lightning_invoice::Currency;
 use ldk_node::lightning_types::payment::PaymentHash;
 use ldk_node::payment::{PaymentDetails, PaymentDirection, PaymentStatus};
 use ldk_node::{Node, NodeError};
@@ -18,7 +18,7 @@ use tender_core::amount::Msat;
 use tender_core::error::ErrorKind;
 use tender_core::fee_limit::MaxRoutingFee;
 use tender_core::network::Network;
-use tender_core::scan::{InvoiceCurrency, ScanError, scan};
+use tender_core::scan::{InvoiceCurrency, Payable, RetrySet, ScanError, scan};
 use tender_core::send::{self, Amount, AmountError};
 use tokio::runtime::Handle;
 use tokio::task::{JoinError, JoinHandle};
@@ -98,10 +98,22 @@ pub enum ParseInvoiceError {
     },
     #[error(transparent)]
     Scan(ScanError),
+    /// The text expired, and another invoice it names has a pending or succeeded send.
+    #[error(
+        "the text to pay, for payment {pays}, has expired, and it also names payment {sent}, \
+         whose send is already {state}"
+    )]
+    SentToAnother {
+        pays: PaymentHash,
+        sent: PaymentHash,
+        state: SendState,
+        #[source]
+        expired: Box<ScanError>,
+    },
     #[error("parsing the text to pay: the runtime shut down")]
     Shutdown(#[source] JoinError),
-    /// The text expired, and reading whether the wallet sent to the invoice it pays failed.
-    #[error("{expired}, and reading whether the wallet sent to its invoice failed")]
+    /// The text expired, and reading whether the wallet sent to an invoice it names failed.
+    #[error("{expired}, and reading whether the wallet sent to an invoice it names failed")]
     Unchecked {
         expired: ScanError,
         #[source]
@@ -113,7 +125,7 @@ impl ParseInvoiceError {
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::Clock(_) => ErrorKind::Internal,
-            Self::Duplicate { .. } => ErrorKind::State,
+            Self::Duplicate { .. } | Self::SentToAnother { .. } => ErrorKind::State,
             Self::Scan(error) => error.kind(),
             Self::Shutdown(_) => ErrorKind::Transient,
             Self::Unchecked { source, .. } => source.kind(),
@@ -126,7 +138,7 @@ async fn parse_invoice_on(
     network: Network,
     raw: String,
     now: impl FnOnce() -> Result<Duration, SystemTimeError> + Send + 'static,
-) -> Result<Bolt11Invoice, ParseInvoiceError> {
+) -> Result<Payable, ParseInvoiceError> {
     joined(runtime.spawn_blocking(move || {
         let now = now().map_err(ParseInvoiceError::Clock)?;
         scan(&raw, network, now).map_err(ParseInvoiceError::Scan)
@@ -216,6 +228,18 @@ pub enum PayError {
         #[source]
         source: NodeError,
     },
+    /// Another invoice the text names has a pending or succeeded send, so the text is answered
+    /// with that send, not paid.
+    #[error(
+        "{input:?} pays payment {pays}, and it also names payment {sent}, whose send is already \
+         {state}"
+    )]
+    SentToAnother {
+        input: String,
+        pays: PaymentHash,
+        sent: PaymentHash,
+        state: SendState,
+    },
     #[error("sending payment {payment_hash}: the runtime shut down")]
     Shutdown {
         payment_hash: PaymentHash,
@@ -241,9 +265,10 @@ impl PayError {
             | Self::OtherNetwork { .. }
             | Self::OwnInvoice { .. }
             | Self::Send { .. } => ErrorKind::Rule,
-            Self::Duplicate { .. } | Self::DuplicateRaced { .. } | Self::NoChannel { .. } => {
-                ErrorKind::State
-            }
+            Self::Duplicate { .. }
+            | Self::DuplicateRaced { .. }
+            | Self::NoChannel { .. }
+            | Self::SentToAnother { .. } => ErrorKind::State,
             Self::Kv(_) | Self::Payment { .. } => ErrorKind::Internal,
             Self::NoSnapshot { .. }
             | Self::NotRunning { .. }
@@ -340,32 +365,69 @@ fn on_network(
     }
 }
 
-/// How a send to an invoice holding `record` may begin.
-fn attempt(payment_hash: PaymentHash, record: Record) -> Result<Attempt, PayError> {
-    match record {
-        Record::Inbound => Err(PayError::OwnInvoice { payment_hash }),
-        Record::Nothing => Ok(Attempt::First),
-        Record::Sent(Payment {
-            state: SendState::Failed { .. },
-            ..
-        }) => Ok(Attempt::Again),
-        Record::Sent(Payment { state, .. }) => Err(PayError::Duplicate {
-            payment_hash,
+/// What the store holds for each hash of a text's [`RetrySet`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Records {
+    chosen: (PaymentHash, Record),
+    others: Vec<(PaymentHash, Record)>,
+}
+
+/// How a send of text `input` whose hashes hold `records` may begin: refused for the wallet's
+/// own invoice, then answered with the first pending or succeeded send, the chosen one's first.
+fn attempt(input: &str, records: &Records) -> Result<Attempt, PayError> {
+    let (payment_hash, chosen) = records.chosen;
+    let unsent = match chosen {
+        Record::Inbound => return Err(PayError::OwnInvoice { payment_hash }),
+        Record::Nothing => Attempt::First,
+        Record::Sent(Payment { state, .. }) => match state {
+            SendState::Failed { .. } => Attempt::Again,
+            SendState::Pending | SendState::Succeeded { .. } => {
+                return Err(PayError::Duplicate {
+                    payment_hash,
+                    state,
+                });
+            }
+        },
+    };
+    let earlier = records
+        .others
+        .iter()
+        .find_map(|&(sent, record)| match record {
+            Record::Inbound | Record::Nothing => None,
+            Record::Sent(Payment { state, .. }) => match state {
+                SendState::Failed { .. } => None,
+                SendState::Pending | SendState::Succeeded { .. } => Some((sent, state)),
+            },
+        });
+    match earlier {
+        None => Ok(unsent),
+        Some((sent, state)) => Err(PayError::SentToAnother {
+            input: input.to_string(),
+            pays: payment_hash,
+            sent,
             state,
         }),
     }
 }
 
-/// What a text refused as `expired` answers, given what the store holds for `pays`, the invoice
-/// it pays: the send a retry repeats if it is pending or succeeded.
-fn expired_or_sent(pays: PaymentHash, record: Record, expired: ScanError) -> ParseInvoiceError {
-    match attempt(pays, record) {
+/// What text `input`, refused as `expired`, answers given what the store holds for its hashes:
+/// the pending or succeeded send a retry repeats, if any.
+fn expired_or_sent(input: &str, records: &Records, expired: ScanError) -> ParseInvoiceError {
+    match attempt(input, records) {
         Err(PayError::Duplicate {
             payment_hash,
             state,
         }) => ParseInvoiceError::Duplicate {
             payment_hash,
             state,
+        },
+        Err(PayError::SentToAnother {
+            pays, sent, state, ..
+        }) => ParseInvoiceError::SentToAnother {
+            pays,
+            sent,
+            state,
+            expired: Box::new(expired),
         },
         Ok(_) | Err(_) => ParseInvoiceError::Scan(expired),
     }
@@ -423,15 +485,16 @@ fn refused(
 }
 
 async fn recheck_after_wait<F, Fut>(
+    input: &str,
     payment_hash: PaymentHash,
     waited: bool,
     initial: Attempt,
     is_expired: impl FnOnce() -> bool,
-    record: F,
+    records: F,
 ) -> Result<Attempt, PayError>
 where
     F: FnOnce() -> Fut,
-    Fut: Future<Output = Result<Record, PayError>>,
+    Fut: Future<Output = Result<Records, PayError>>,
 {
     if !waited {
         return Ok(initial);
@@ -439,23 +502,31 @@ where
     if is_expired() {
         return Err(PayError::Expired { payment_hash });
     }
-    attempt(payment_hash, record().await?)
+    attempt(input, &records().await?)
 }
 
 impl Wallet {
-    /// What the store holds under the payment ID LDK Node gives a send to the invoice for
-    /// `payment_hash`.
-    async fn record(&self, payment_hash: PaymentHash) -> Result<Record, PayError> {
-        let payment_id = PaymentId(payment_hash.0);
-        let details = self
-            .blocking(move |node| node.payment(&payment_id))
-            .await
-            .map_err(|source| PayError::ReadShutdown {
-                payment_hash,
-                source,
-            })?
-            .map_err(|source| read_error(payment_hash, source))?;
-        Ok(record(payment_hash, details.as_ref()))
+    /// What the store holds under the payment ID LDK Node gives a send to each invoice of
+    /// `retry_set`.
+    async fn records(&self, retry_set: &RetrySet) -> Result<Records, PayError> {
+        let chosen = retry_set.chosen();
+        let others: Vec<PaymentHash> = retry_set.hashes().skip(1).collect();
+        self.blocking(move |node| {
+            let read = |payment_hash: PaymentHash| {
+                node.payment(&PaymentId(payment_hash.0))
+                    .map(|details| (payment_hash, record(payment_hash, details.as_ref())))
+                    .map_err(|source| read_error(payment_hash, source))
+            };
+            Ok(Records {
+                chosen: read(chosen)?,
+                others: others.into_iter().map(read).collect::<Result<_, _>>()?,
+            })
+        })
+        .await
+        .map_err(|source| PayError::ReadShutdown {
+            payment_hash: chosen,
+            source,
+        })?
     }
 
     /// Syncs a first snapshot of the network on the blocking pool; why it failed, if it left none.
@@ -469,24 +540,37 @@ impl Wallet {
         })
     }
 
-    /// The BOLT11 invoice that text a payer scanned or pasted pays, parsed on the blocking pool
-    /// by [`tender_core::scan::scan`] for the wallet's network at the wall clock's time.
+    /// The BOLT11 invoice that text a payer scanned or pasted pays, with that text and its
+    /// retry set, parsed on the blocking pool by [`tender_core::scan::scan`] for the wallet's
+    /// network at the wall clock's time.
     ///
     /// # Errors
     ///
     /// The text holds no BOLT11 invoice the wallet can pay, the clock is before the Unix epoch,
-    /// or the runtime shuts down. Text refused as expired is instead a duplicate if the send to
-    /// the invoice it pays is pending or succeeded, as [`Wallet::send`] would answer it, and
-    /// unchecked if the store cannot be read to tell.
-    pub async fn parse_invoice(&self, raw: String) -> Result<Bolt11Invoice, ParseInvoiceError> {
+    /// or the runtime shuts down. Text refused as expired is instead answered with a pending or
+    /// succeeded send to an invoice it names, as [`Wallet::send`] would answer it, and unchecked
+    /// if the store cannot be read to tell.
+    pub async fn parse_invoice(&self, raw: String) -> Result<Payable, ParseInvoiceError> {
         let parsed = parse_invoice_on(&self.runtime, self.network, raw, || {
             SystemTime::now().duration_since(UNIX_EPOCH)
         })
         .await;
         match parsed {
-            Err(ParseInvoiceError::Scan(expired @ ScanError::Expired { pays, .. })) => {
-                Err(match self.record(pays).await {
-                    Ok(record) => expired_or_sent(pays, record, expired),
+            Err(ParseInvoiceError::Scan(ScanError::Expired {
+                input,
+                retry_set,
+                expires_at,
+                now,
+            })) => {
+                let records = self.records(&retry_set).await;
+                let expired = ScanError::Expired {
+                    input: input.clone(),
+                    retry_set,
+                    expires_at,
+                    now,
+                };
+                Err(match records {
+                    Ok(records) => expired_or_sent(&input, &records, expired),
                     Err(source) => ParseInvoiceError::Unchecked {
                         expired,
                         source: Box::new(source),
@@ -542,31 +626,33 @@ impl Wallet {
         }
     }
 
-    /// Sends to `invoice`, naming `amount` only for an invoice that names none, with routing
-    /// fees held to `max_fee`, else to the configured limit, else to the default for the amount;
-    /// returns once the node has accepted the send, not once it settles. A send whose earlier
-    /// attempt failed is tried again. A send the node refuses at once, for no route among others,
-    /// it records as failed. With no snapshot of the network applied, it first syncs one, and
-    /// sends on the invoice's route hints if that fails.
+    /// Sends to `payable`'s invoice, naming `amount` only for an invoice that names none, with
+    /// routing fees held to `max_fee`, else to the configured limit, else to the default for the
+    /// amount; returns once the node has accepted the send, not once it settles. A send whose
+    /// earlier attempt failed is tried again. A send the node refuses at once, for no route
+    /// among others, it records as failed. With no snapshot of the network applied, it first
+    /// syncs one, and sends on the invoice's route hints if that fails.
     ///
     /// # Errors
     ///
-    /// The invoice is of another network, a send to it is pending or succeeded, it is the
-    /// wallet's own, the amount is named where the invoice names its own or missing or zero
-    /// where it names none, the invoice has expired, there is no usable channel, the record of why an earlier attempt
-    /// failed cannot be removed, the node refuses the send (naming the RGS server if no snapshot
-    /// could be synced), the store cannot be read, or the runtime shuts down.
+    /// The invoice is of another network, a send to it or to another invoice its text names is
+    /// pending or succeeded, it is the wallet's own, the amount is named where the invoice names
+    /// its own or missing or zero where it names none, the invoice has expired, there is no
+    /// usable channel, the record of why an earlier attempt failed cannot be removed, the node
+    /// refuses the send (naming the RGS server if no snapshot could be synced), the store cannot
+    /// be read, or the runtime shuts down.
     pub async fn send(
         &self,
-        invoice: Bolt11Invoice,
+        payable: Payable,
         amount: Option<Msat>,
         max_fee: Option<MaxRoutingFee>,
     ) -> Result<Attempt, PayError> {
+        let invoice = payable.invoice().clone();
         let payment_hash = invoice.payment_hash();
         on_network(payment_hash, self.network, invoice.currency())?;
         // Before the amount and expiry checks, so a send repeated after its invoice expired
         // still finds the one it repeats.
-        let initial_attempt = attempt(payment_hash, self.record(payment_hash).await?)?;
+        let initial_attempt = attempt(payable.input(), &self.records(payable.retry_set()).await?)?;
         let amount =
             send::amount(invoice.amount_milli_satoshis().map(Msat), amount).map_err(|error| {
                 match error {
@@ -613,11 +699,12 @@ impl Wallet {
         };
         // Again, after any wait: the invoice can expire, and another send can begin.
         let attempt = recheck_after_wait(
+            payable.input(),
             payment_hash,
             waited_channel || waited_sync,
             initial_attempt,
             || invoice.is_expired(),
-            || self.record(payment_hash),
+            || self.records(payable.retry_set()),
         )
         .await?;
         let route = RouteParametersConfig {
@@ -664,11 +751,63 @@ impl Wallet {
 
 #[cfg(test)]
 mod tests {
+    use ldk_node::lightning_invoice::Bolt11Invoice;
     use ldk_node::payment::PaymentKind;
 
     use super::*;
 
     const HASH: PaymentHash = PaymentHash([1; 32]);
+    const OTHER: PaymentHash = PaymentHash([2; 32]);
+    const THIRD: PaymentHash = PaymentHash([3; 32]);
+    const TEXT: &str = "bitcoin:?lightning=a&lightning=b";
+
+    /// The records of a text whose only invoice holds `record`.
+    fn alone(record: Record) -> Records {
+        Records {
+            chosen: (HASH, record),
+            others: Vec::new(),
+        }
+    }
+
+    fn sent(payment_hash: PaymentHash, state: SendState) -> Record {
+        Record::Sent(Payment {
+            payment_hash,
+            amount: Some(Msat(1)),
+            state,
+        })
+    }
+
+    /// A regtest invoice for `payment_hash`, issued at `issued` since the Unix epoch, expiring
+    /// an hour later.
+    fn invoice(payment_hash: PaymentHash, issued: Duration) -> Bolt11Invoice {
+        use ldk_node::bitcoin::secp256k1::{Secp256k1, SecretKey};
+        use ldk_node::lightning_invoice::InvoiceBuilder;
+        use ldk_node::lightning_types::payment::PaymentSecret;
+
+        let secp = Secp256k1::new();
+        let key = SecretKey::from_slice(&[0x42; 32]).unwrap();
+        InvoiceBuilder::new(Currency::Regtest)
+            .description("coffee".to_string())
+            .payment_hash(payment_hash)
+            .payment_secret(PaymentSecret([8; 32]))
+            .duration_since_epoch(issued)
+            .expiry_time(Duration::from_secs(3_600))
+            .min_final_cltv_expiry_delta(144)
+            .amount_milli_satoshis(1_000_000)
+            .build_signed(|digest| secp.sign_ecdsa_recoverable(digest, &key))
+            .unwrap()
+    }
+
+    /// The text `bitcoin:?lightning=<HASH>&lightning=<OTHER>`, scanned once both expired.
+    fn expired() -> ScanError {
+        let issued = Duration::from_hours(500_000);
+        let text = format!(
+            "bitcoin:?lightning={}&lightning={}",
+            invoice(HASH, issued),
+            invoice(OTHER, issued)
+        );
+        scan(&text, Network::Regtest, issued + Duration::from_hours(2)).unwrap_err()
+    }
 
     fn outbound(status: PaymentStatus, amount_msat: Option<u64>) -> PaymentDetails {
         PaymentDetails {
@@ -711,9 +850,12 @@ mod tests {
 
     #[test]
     fn a_first_send_is_first_and_one_after_a_failure_is_again() {
-        assert!(matches!(attempt(HASH, Record::Nothing), Ok(Attempt::First)));
+        assert!(matches!(
+            attempt(TEXT, &alone(Record::Nothing)),
+            Ok(Attempt::First)
+        ));
         let failed = record(HASH, Some(&outbound(PaymentStatus::Failed, Some(1))));
-        assert!(matches!(attempt(HASH, failed), Ok(Attempt::Again)));
+        assert!(matches!(attempt(TEXT, &alone(failed)), Ok(Attempt::Again)));
     }
 
     #[test]
@@ -721,8 +863,11 @@ mod tests {
         for status in [PaymentStatus::Pending, PaymentStatus::Succeeded] {
             let earlier = record(HASH, Some(&outbound(status, Some(1))));
             assert!(matches!(
-                attempt(HASH, earlier),
-                Err(PayError::Duplicate { .. })
+                attempt(TEXT, &alone(earlier)),
+                Err(PayError::Duplicate {
+                    payment_hash: HASH,
+                    ..
+                })
             ));
         }
     }
@@ -733,9 +878,84 @@ mod tests {
         received.direction = PaymentDirection::Inbound;
         assert_eq!(record(HASH, Some(&received)), Record::Inbound);
         assert!(matches!(
-            attempt(HASH, Record::Inbound),
-            Err(PayError::OwnInvoice { .. })
+            attempt(TEXT, &alone(Record::Inbound)),
+            Err(PayError::OwnInvoice { payment_hash: HASH })
         ));
+    }
+
+    #[test]
+    fn a_text_is_answered_by_a_send_to_any_invoice_it_names() {
+        let failed = SendState::Failed { reason: None };
+        let pending = SendState::Pending;
+        let succeeded = SendState::Succeeded { fee: None };
+        let records = |chosen, others: &[(PaymentHash, Record)]| Records {
+            chosen: (HASH, chosen),
+            others: others.to_vec(),
+        };
+        let other_sent = |state| PayError::SentToAnother {
+            input: TEXT.to_string(),
+            pays: HASH,
+            sent: OTHER,
+            state,
+        };
+        let cases = [
+            (
+                records(Record::Inbound, &[(OTHER, sent(OTHER, pending))]),
+                Err(PayError::OwnInvoice { payment_hash: HASH }),
+            ),
+            (
+                records(sent(HASH, succeeded), &[(OTHER, sent(OTHER, pending))]),
+                Err(PayError::Duplicate {
+                    payment_hash: HASH,
+                    state: succeeded,
+                }),
+            ),
+            (
+                records(sent(HASH, pending), &[(OTHER, Record::Nothing)]),
+                Err(PayError::Duplicate {
+                    payment_hash: HASH,
+                    state: pending,
+                }),
+            ),
+            (
+                records(Record::Nothing, &[(OTHER, sent(OTHER, pending))]),
+                Err(other_sent(pending)),
+            ),
+            (
+                records(Record::Nothing, &[(OTHER, sent(OTHER, succeeded))]),
+                Err(other_sent(succeeded)),
+            ),
+            (
+                records(sent(HASH, failed), &[(OTHER, sent(OTHER, succeeded))]),
+                Err(other_sent(succeeded)),
+            ),
+            (
+                records(
+                    Record::Nothing,
+                    &[(THIRD, Record::Nothing), (OTHER, sent(OTHER, pending))],
+                ),
+                Err(other_sent(pending)),
+            ),
+            (
+                records(
+                    Record::Nothing,
+                    &[(OTHER, Record::Inbound), (THIRD, sent(THIRD, failed))],
+                ),
+                Ok(Attempt::First),
+            ),
+            (
+                records(sent(HASH, failed), &[(OTHER, Record::Nothing)]),
+                Ok(Attempt::Again),
+            ),
+        ];
+        for (records, expected) in cases {
+            let decided = attempt(TEXT, &records);
+            assert_eq!(
+                format!("{decided:?}"),
+                format!("{expected:?}"),
+                "{records:?}"
+            );
+        }
     }
 
     #[test]
@@ -860,6 +1080,15 @@ mod tests {
                 ErrorKind::Rule,
             ),
             (
+                PayError::SentToAnother {
+                    input: TEXT.to_string(),
+                    pays: HASH,
+                    sent: OTHER,
+                    state: SendState::Pending,
+                },
+                ErrorKind::State,
+            ),
+            (
                 PayError::Shutdown {
                     payment_hash: HASH,
                     source: crate::cancelled(),
@@ -969,7 +1198,8 @@ mod tests {
             let parsed = parse_invoice_on(runtime.handle(), Network::Regtest, text.clone(), at)
                 .await
                 .unwrap();
-            assert_eq!(parsed, expected);
+            assert_eq!(parsed.invoice(), &expected);
+            assert_eq!(parsed.input(), text.trim());
 
             let refused = parse_invoice_on(runtime.handle(), Network::Signet, text.clone(), at)
                 .await
@@ -1005,53 +1235,77 @@ mod tests {
     }
 
     #[test]
-    fn an_expired_text_answers_the_send_it_repeats() {
-        let expired = || ScanError::Expired {
-            input: "lnbcrt1expired".to_string(),
-            pays: HASH,
-            expires_at: Duration::from_secs(1),
-            now: Duration::from_secs(2),
+    fn an_expired_text_answers_a_send_to_any_invoice_it_names() {
+        let text = match expired() {
+            ScanError::Expired { input, .. } => input,
+            other => panic!("{other:?}"),
         };
-        let sent = |state| {
-            Record::Sent(Payment {
-                payment_hash: HASH,
-                amount: Some(Msat(1)),
-                state,
-            })
+        let records = |chosen, other| Records {
+            chosen: (HASH, chosen),
+            others: vec![(OTHER, other)],
         };
         for state in [SendState::Pending, SendState::Succeeded { fee: None }] {
+            let answered = expired_or_sent(
+                &text,
+                &records(sent(HASH, state), Record::Nothing),
+                expired(),
+            );
             assert!(
                 matches!(
-                    expired_or_sent(HASH, sent(state), expired()),
+                    answered,
                     ParseInvoiceError::Duplicate { payment_hash: HASH, state: found } if found == state
                 ),
-                "{state}"
+                "{state}: {answered:?}"
             );
-        }
-        for record in [
-            sent(SendState::Failed { reason: None }),
-            Record::Inbound,
-            Record::Nothing,
-        ] {
+            let answered = expired_or_sent(
+                &text,
+                &records(Record::Nothing, sent(OTHER, state)),
+                expired(),
+            );
             assert!(
                 matches!(
-                    expired_or_sent(HASH, record, expired()),
-                    ParseInvoiceError::Scan(ScanError::Expired {
-                        ref input,
+                    answered,
+                    ParseInvoiceError::SentToAnother {
                         pays: HASH,
-                        expires_at,
-                        now,
-                    }) if input == "lnbcrt1expired"
-                        && expires_at == Duration::from_secs(1)
-                        && now == Duration::from_secs(2)
+                        sent: OTHER,
+                        state: found,
+                        ref expired,
+                    } if found == state
+                        && matches!(
+                            **expired,
+                            ScanError::Expired { ref input, .. } if *input == text
+                        )
                 ),
-                "{record:?}"
+                "{state}: {answered:?}"
+            );
+            assert_eq!(answered.kind(), ErrorKind::State);
+        }
+        for (chosen, other) in [
+            (
+                sent(HASH, SendState::Failed { reason: None }),
+                Record::Inbound,
+            ),
+            (Record::Inbound, Record::Nothing),
+            (
+                Record::Nothing,
+                sent(OTHER, SendState::Failed { reason: None }),
+            ),
+        ] {
+            let answered = expired_or_sent(&text, &records(chosen, other), expired());
+            assert!(
+                matches!(
+                    answered,
+                    ParseInvoiceError::Scan(ScanError::Expired { ref input, ref retry_set, .. })
+                        if *input == text
+                            && retry_set.hashes().collect::<Vec<_>>() == [HASH, OTHER]
+                ),
+                "{chosen:?} {other:?}: {answered:?}"
             );
         }
     }
 
     #[test]
-    fn send_rechecks_expiry_and_record_only_after_a_wait() {
+    fn send_rechecks_expiry_and_every_record_only_after_a_wait() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
@@ -1059,6 +1313,7 @@ mod tests {
             let mut expiry_checks = 0_usize;
             let mut record_checks = 0_usize;
             let warm = recheck_after_wait(
+                TEXT,
                 HASH,
                 false,
                 Attempt::Again,
@@ -1068,7 +1323,7 @@ mod tests {
                 },
                 || {
                     record_checks += 1;
-                    async { Ok(Record::Nothing) }
+                    async { Ok(alone(Record::Nothing)) }
                 },
             )
             .await
@@ -1078,6 +1333,7 @@ mod tests {
             assert_eq!(record_checks, 0);
 
             let expired = recheck_after_wait(
+                TEXT,
                 HASH,
                 true,
                 Attempt::First,
@@ -1092,11 +1348,12 @@ mod tests {
 
             let pending = record(HASH, Some(&outbound(PaymentStatus::Pending, Some(1))));
             let raced = recheck_after_wait(
+                TEXT,
                 HASH,
                 true,
                 Attempt::First,
                 || false,
-                || async { Ok(pending) },
+                || async { Ok(alone(pending)) },
             )
             .await;
             assert!(matches!(
@@ -1107,13 +1364,38 @@ mod tests {
                 })
             ));
 
-            let failed = record(HASH, Some(&outbound(PaymentStatus::Failed, Some(1))));
-            let retried = recheck_after_wait(
+            let other = recheck_after_wait(
+                TEXT,
                 HASH,
                 true,
                 Attempt::First,
                 || false,
-                || async { Ok(failed) },
+                || async {
+                    Ok(Records {
+                        chosen: (HASH, Record::Nothing),
+                        others: vec![(OTHER, sent(OTHER, SendState::Pending))],
+                    })
+                },
+            )
+            .await;
+            assert!(matches!(
+                other,
+                Err(PayError::SentToAnother {
+                    ref input,
+                    pays: HASH,
+                    sent: OTHER,
+                    state: SendState::Pending,
+                }) if input == TEXT
+            ));
+
+            let failed = record(HASH, Some(&outbound(PaymentStatus::Failed, Some(1))));
+            let retried = recheck_after_wait(
+                TEXT,
+                HASH,
+                true,
+                Attempt::First,
+                || false,
+                || async { Ok(alone(failed)) },
             )
             .await
             .unwrap();

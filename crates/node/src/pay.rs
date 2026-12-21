@@ -484,10 +484,27 @@ fn refused(
     }
 }
 
-async fn recheck_after_wait<F, Fut>(
+/// The channel's outcome once a send has waited.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AfterWait {
+    None,
+    Unusable { waited: Duration },
+    Usable,
+}
+
+/// Whether a send waited for a channel or a first snapshot, and the channel's outcome if so.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Waits {
+    /// The channel was usable at once and no snapshot was awaited.
+    NoWait,
+    Waited(AfterWait),
+}
+
+/// After a wait, what `records` hold wins over the channel's outcome, which wins over expiry.
+async fn after_waits<F, Fut>(
     input: &str,
     payment_hash: PaymentHash,
-    waited: bool,
+    waits: Waits,
     initial: Attempt,
     is_expired: impl FnOnce() -> bool,
     records: F,
@@ -496,13 +513,20 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<Records, PayError>>,
 {
-    if !waited {
-        return Ok(initial);
+    let channel = match waits {
+        Waits::NoWait => return Ok(initial),
+        Waits::Waited(channel) => channel,
+    };
+    let attempt = attempt(input, &records().await?)?;
+    match channel {
+        AfterWait::None => Err(PayError::NoChannel { payment_hash }),
+        AfterWait::Unusable { waited } => Err(PayError::Unusable {
+            payment_hash,
+            waited,
+        }),
+        AfterWait::Usable if is_expired() => Err(PayError::Expired { payment_hash }),
+        AfterWait::Usable => Ok(attempt),
     }
-    if is_expired() {
-        return Err(PayError::Expired { payment_hash });
-    }
-    attempt(input, &records().await?)
 }
 
 impl Wallet {
@@ -647,7 +671,7 @@ impl Wallet {
         amount: Option<Msat>,
         max_fee: Option<MaxRoutingFee>,
     ) -> Result<Attempt, PayError> {
-        let invoice = payable.invoice().clone();
+        let invoice = payable.invoice();
         let payment_hash = invoice.payment_hash();
         on_network(payment_hash, self.network, invoice.currency())?;
         // Before the amount and expiry checks, so a send repeated after its invoice expired
@@ -679,34 +703,38 @@ impl Wallet {
         }
         // Runs while the channel is awaited, and alone if the send stops there.
         let syncing = (!snapshot_applied(&self.node)).then(|| self.sync_first_snapshot());
-        let waited_channel = match self
+        // Non-empty above, so wait_channels returns None or Unusable only after polling.
+        let (waits, sync_failure) = match self
             .wait_channels(initial_channels)
             .await
             .map_err(shutdown)?
         {
-            Channels::None => return Err(PayError::NoChannel { payment_hash }),
-            Channels::Unusable { waited } => {
-                return Err(PayError::Unusable {
-                    payment_hash,
-                    waited,
-                });
+            Channels::None => (Waits::Waited(AfterWait::None), None),
+            Channels::Unusable { waited } => (Waits::Waited(AfterWait::Unusable { waited }), None),
+            Channels::Usable { waited, .. } => {
+                let (sync_failure, waited_sync) = match syncing {
+                    None => (None, false),
+                    Some(task) => (joined(task).await.map_err(shutdown)?, true),
+                };
+                let waits = if waited || waited_sync {
+                    Waits::Waited(AfterWait::Usable)
+                } else {
+                    Waits::NoWait
+                };
+                (waits, sync_failure)
             }
-            Channels::Usable { waited, .. } => waited,
-        };
-        let (sync_failure, waited_sync) = match syncing {
-            None => (None, false),
-            Some(task) => (joined(task).await.map_err(shutdown)?, true),
         };
         // Again, after any wait: the invoice can expire, and another send can begin.
-        let attempt = recheck_after_wait(
+        let attempt = after_waits(
             payable.input(),
             payment_hash,
-            waited_channel || waited_sync,
+            waits,
             initial_attempt,
             || invoice.is_expired(),
             || self.records(payable.retry_set()),
         )
         .await?;
+        let invoice = payable.into_invoice();
         let route = RouteParametersConfig {
             max_total_routing_fee_msat: Some(max_fee.0.0),
             ..RouteParametersConfig::default()
@@ -1304,102 +1332,135 @@ mod tests {
         }
     }
 
-    #[test]
-    fn send_rechecks_expiry_and_every_record_only_after_a_wait() {
+    /// [`after_waits`]'s answer, with how many times it checked expiry and read the records.
+    fn decided(
+        waits: Waits,
+        initial: Attempt,
+        expired: bool,
+        records: Records,
+    ) -> (String, usize, usize) {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
-        runtime.block_on(async {
-            let mut expiry_checks = 0_usize;
-            let mut record_checks = 0_usize;
-            let warm = recheck_after_wait(
-                TEXT,
-                HASH,
-                false,
-                Attempt::Again,
-                || {
-                    expiry_checks += 1;
-                    true
-                },
-                || {
-                    record_checks += 1;
-                    async { Ok(alone(Record::Nothing)) }
-                },
-            )
-            .await
-            .unwrap();
-            assert_eq!(warm, Attempt::Again);
-            assert_eq!(expiry_checks, 0);
-            assert_eq!(record_checks, 0);
+        let (mut expiry_checks, mut record_reads) = (0_usize, 0_usize);
+        let decided = runtime.block_on(after_waits(
+            TEXT,
+            HASH,
+            waits,
+            initial,
+            || {
+                expiry_checks += 1;
+                expired
+            },
+            || {
+                record_reads += 1;
+                async { Ok(records) }
+            },
+        ));
+        (format!("{decided:?}"), expiry_checks, record_reads)
+    }
 
-            let expired = recheck_after_wait(
-                TEXT,
-                HASH,
-                true,
-                Attempt::First,
-                || true,
-                || async { unreachable!("expired before record check") },
-            )
-            .await;
-            assert!(matches!(
-                expired,
-                Err(PayError::Expired { payment_hash: HASH })
-            ));
-
-            let pending = record(HASH, Some(&outbound(PaymentStatus::Pending, Some(1))));
-            let raced = recheck_after_wait(
-                TEXT,
-                HASH,
-                true,
-                Attempt::First,
-                || false,
-                || async { Ok(alone(pending)) },
-            )
-            .await;
-            assert!(matches!(
-                raced,
-                Err(PayError::Duplicate {
-                    payment_hash: HASH,
-                    state: SendState::Pending,
-                })
-            ));
-
-            let other = recheck_after_wait(
-                TEXT,
-                HASH,
-                true,
-                Attempt::First,
-                || false,
-                || async {
-                    Ok(Records {
-                        chosen: (HASH, Record::Nothing),
-                        others: vec![(OTHER, sent(OTHER, SendState::Pending))],
-                    })
+    #[test]
+    fn a_send_made_during_a_wait_wins_over_how_the_wait_ended() {
+        let failed = SendState::Failed { reason: None };
+        let pending = SendState::Pending;
+        let succeeded = SendState::Succeeded { fee: None };
+        let waited = Duration::from_secs(30);
+        let refused = |error: PayError| format!("{:?}", Err::<Attempt, _>(error));
+        let other = |state| {
+            (
+                Records {
+                    chosen: (HASH, Record::Nothing),
+                    others: vec![(OTHER, sent(OTHER, state))],
                 },
-            )
-            .await;
-            assert!(matches!(
-                other,
-                Err(PayError::SentToAnother {
-                    ref input,
+                refused(PayError::SentToAnother {
+                    input: TEXT.to_string(),
                     pays: HASH,
                     sent: OTHER,
-                    state: SendState::Pending,
-                }) if input == TEXT
-            ));
-
-            let failed = record(HASH, Some(&outbound(PaymentStatus::Failed, Some(1))));
-            let retried = recheck_after_wait(
-                TEXT,
-                HASH,
-                true,
-                Attempt::First,
-                || false,
-                || async { Ok(alone(failed)) },
+                    state,
+                }),
+                0,
             )
-            .await
-            .unwrap();
-            assert_eq!(retried, Attempt::Again);
-        });
+        };
+        let refusals = [
+            (
+                Waits::Waited(AfterWait::None),
+                PayError::NoChannel { payment_hash: HASH },
+                0,
+            ),
+            (
+                Waits::Waited(AfterWait::Unusable { waited }),
+                PayError::Unusable {
+                    payment_hash: HASH,
+                    waited,
+                },
+                0,
+            ),
+            (
+                Waits::Waited(AfterWait::Usable),
+                PayError::Expired { payment_hash: HASH },
+                1,
+            ),
+        ];
+        for (waits, refusal, expiry_checks) in refusals {
+            let refusal = refused(refusal);
+            let cases = [
+                (
+                    alone(sent(HASH, pending)),
+                    refused(PayError::Duplicate {
+                        payment_hash: HASH,
+                        state: pending,
+                    }),
+                    0,
+                ),
+                (
+                    alone(sent(HASH, succeeded)),
+                    refused(PayError::Duplicate {
+                        payment_hash: HASH,
+                        state: succeeded,
+                    }),
+                    0,
+                ),
+                other(pending),
+                other(succeeded),
+                (
+                    alone(Record::Inbound),
+                    refused(PayError::OwnInvoice { payment_hash: HASH }),
+                    0,
+                ),
+                (alone(Record::Nothing), refusal.clone(), expiry_checks),
+                (alone(sent(HASH, failed)), refusal.clone(), expiry_checks),
+            ];
+            for (records, expected, checks) in cases {
+                assert_eq!(
+                    decided(waits, Attempt::First, true, records.clone()),
+                    (expected, checks, 1),
+                    "{waits:?} {records:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn after_a_wait_that_ends_usable_and_unexpired_the_records_decide() {
+        let usable = Waits::Waited(AfterWait::Usable);
+        assert_eq!(
+            decided(usable, Attempt::Again, false, alone(Record::Nothing)),
+            ("Ok(First)".to_string(), 1, 1)
+        );
+        let failed = alone(sent(HASH, SendState::Failed { reason: None }));
+        assert_eq!(
+            decided(usable, Attempt::First, false, failed),
+            ("Ok(Again)".to_string(), 1, 1)
+        );
+    }
+
+    #[test]
+    fn with_no_wait_neither_expiry_nor_records_are_checked_again() {
+        let pending = alone(sent(HASH, SendState::Pending));
+        assert_eq!(
+            decided(Waits::NoWait, Attempt::Again, true, pending),
+            ("Ok(Again)".to_string(), 0, 0)
+        );
     }
 }

@@ -379,6 +379,10 @@ impl Payable {
         &self.invoice
     }
 
+    pub fn into_invoice(self) -> Bolt11Invoice {
+        self.invoice
+    }
+
     pub fn retry_set(&self) -> &RetrySet {
         &self.retry_set
     }

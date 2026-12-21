@@ -9,40 +9,80 @@ use std::path::PathBuf;
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
 use hyper::client::conn::http1;
-use hyper::header::{ACCEPT, CONTENT_TYPE, HOST, LOCATION};
+use hyper::header::{ACCEPT, CONTENT_TYPE, HOST, HeaderMap, LOCATION};
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tender_api::sse::{Event, Parser, TooLong};
-use tender_api::{self as wire, MsatString, PROBLEM_STOPPING, ProblemDetails};
+use tender_api::{
+    self as wire, MsatString, PROBLEM_OTHER_INVOICE_SENT, PROBLEM_PAYMENT_EXISTS, PROBLEM_STOPPING,
+    ProblemDetails,
+};
 use tokio::net::UnixStream;
 
 use crate::domain::{
     Address, Balance, Channel, EventError, InvalidResponse, Invoice, InvoiceRequest, Made, Node,
-    Payment, PaymentRequest, StreamEvent, parse_event,
+    Payment, PaymentHash, PaymentRequest, StreamEvent, parse_event,
 };
 
-/// RFC 9457 Problem Details as the CLI formats one.
+/// RFC 9457 Problem Details as the CLI formats one, with the answer's `Location`.
 #[derive(Debug)]
-pub struct Problem(ProblemDetails);
+pub struct Problem {
+    details: ProblemDetails,
+    location: Option<String>,
+}
 
 impl fmt::Display for Problem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} ({}). {}", self.0.title, self.0.kind, self.0.detail)?;
-        self.0
+        let details = &self.details;
+        write!(
+            f,
+            "{} ({}). {}",
+            details.title, details.kind, details.detail
+        )?;
+        details
             .fields
             .iter()
             .try_for_each(|(field, value)| match value {
                 Value::String(text) => write!(f, "\n  {field}: {text}"),
                 value => write!(f, "\n  {field}: {value}"),
             })?;
-        self.0
+        if let Some(location) = &self.location {
+            write!(f, "\n  Location: {location}")?;
+        }
+        details
             .causes
             .iter()
             .try_for_each(|cause| write!(f, "\n  because: {cause}"))
     }
+}
+
+/// How a problem the daemon answered with breaks the API contract.
+#[derive(Debug, Eq, PartialEq, thiserror::Error)]
+pub enum BrokenProblem {
+    #[error("it has no {member}")]
+    HashMissing { member: &'static str },
+    #[error("its {member} is {found}, not a payment hash")]
+    NotAHash { member: &'static str, found: String },
+    #[error("it has no Location")]
+    Unlocated,
+}
+
+/// A send the wallet already made that a refused send names.
+#[derive(Debug)]
+pub enum EarlierSend {
+    /// The send to the invoice, at this path.
+    Exists(String),
+    /// `sent`, another invoice the text names, has a send at `path`; the request would pay `pays`;
+    /// `refusal` is the answer that says so.
+    Other {
+        pays: PaymentHash,
+        sent: PaymentHash,
+        path: String,
+        refusal: ClientError,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -99,6 +139,13 @@ pub enum ClientError {
         #[source]
         source: InvalidResponse,
     },
+    #[error("the daemon's {kind} answer breaks the API contract: {broken}")]
+    InvalidProblem {
+        kind: &'static str,
+        broken: BrokenProblem,
+        #[source]
+        answer: Box<ClientError>,
+    },
     #[error("the daemon's answer to {method} {path} is not what the API describes")]
     Json {
         method: Method,
@@ -122,12 +169,13 @@ impl ClientError {
     /// that cannot be sent or answered in full is one its daemon went away under.
     pub fn unavailable(&self) -> bool {
         match self {
-            Self::Answered { problem, .. } => problem.0.kind == PROBLEM_STOPPING,
+            Self::Answered { problem, .. } => problem.details.kind == PROBLEM_STOPPING,
             Self::AnsweredUnexplained { .. }
             | Self::Build { .. }
             | Self::Encode { .. }
             | Self::Event(_)
             | Self::Invalid { .. }
+            | Self::InvalidProblem { .. }
             | Self::Json { .. }
             | Self::Stream(_) => false,
             Self::Body { .. } | Self::Request { .. } => true,
@@ -139,6 +187,83 @@ impl ClientError {
             ),
         }
     }
+
+    /// The earlier send this refusal names.
+    ///
+    /// # Errors
+    ///
+    /// This error itself if it names none, or [`ClientError::InvalidProblem`] for a
+    /// `payment-exists` or `other-invoice-sent` answer with no `Location`, or for an
+    /// `other-invoice-sent` one whose `payment_hash` or `sent_payment_hash` is missing or not a
+    /// payment hash.
+    pub fn earlier_send(self) -> Result<EarlierSend, Self> {
+        let Self::Answered { problem, .. } = &self else {
+            return Err(self);
+        };
+        let invalid = |kind, broken, answer| Self::InvalidProblem {
+            kind,
+            broken,
+            answer: Box::new(answer),
+        };
+        match problem.details.kind.as_str() {
+            PROBLEM_OTHER_INVOICE_SENT => match other_sent(problem) {
+                Err(broken) => Err(invalid(PROBLEM_OTHER_INVOICE_SENT, broken, self)),
+                Ok((pays, sent, path)) => Ok(EarlierSend::Other {
+                    pays,
+                    sent,
+                    path,
+                    refusal: self,
+                }),
+            },
+            PROBLEM_PAYMENT_EXISTS => match located(problem) {
+                Err(broken) => Err(invalid(PROBLEM_PAYMENT_EXISTS, broken, self)),
+                Ok(path) => Ok(EarlierSend::Exists(path)),
+            },
+            _ => Err(self),
+        }
+    }
+}
+
+/// The path of the send `problem` names.
+fn located(problem: &Problem) -> Result<String, BrokenProblem> {
+    problem
+        .location
+        .clone()
+        .filter(|location| !location.is_empty())
+        .ok_or(BrokenProblem::Unlocated)
+}
+
+/// The invoice an `other-invoice-sent` answer would pay, the one it sent to, and that send's
+/// path.
+fn other_sent(problem: &Problem) -> Result<(PaymentHash, PaymentHash, String), BrokenProblem> {
+    let hash = |member: &'static str| {
+        let value = problem
+            .details
+            .fields
+            .get(member)
+            .ok_or(BrokenProblem::HashMissing { member })?;
+        value
+            .as_str()
+            .and_then(|text| text.parse().ok())
+            .ok_or_else(|| BrokenProblem::NotAHash {
+                member,
+                found: value.to_string(),
+            })
+    };
+    Ok((
+        hash("payment_hash")?,
+        hash("sent_payment_hash")?,
+        located(problem)?,
+    ))
+}
+
+/// The answer's `Location`, if it holds a non-empty one.
+fn location(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(LOCATION)
+        .and_then(|location| location.to_str().ok())
+        .filter(|location| !location.is_empty())
+        .map(str::to_string)
 }
 
 /// The daemon's API, at its socket.
@@ -212,14 +337,10 @@ impl Client {
             .send(method.clone(), path, body, "application/json")
             .await?;
         let status = response.status();
-        let location = response
-            .headers()
-            .get(LOCATION)
-            .and_then(|location| location.to_str().ok())
-            .map(str::to_string);
+        let location = location(response.headers());
         let bytes = body_of(response, &method, path).await?;
         if !status.is_success() {
-            return Err(refused(method, path, status, &bytes));
+            return Err(refused(method, path, status, location, &bytes));
         }
         let resource = serde_json::from_slice(&bytes).map_err(|source| ClientError::Json {
             method,
@@ -330,8 +451,9 @@ impl Client {
             .await?;
         let status = response.status();
         if !status.is_success() {
+            let location = location(response.headers());
             let bytes = body_of(response, &Method::GET, path).await?;
-            return Err(refused(Method::GET, path, status, &bytes));
+            return Err(refused(Method::GET, path, status, location, &bytes));
         }
         Ok(Events {
             body: response.into_body(),
@@ -366,8 +488,15 @@ async fn body_of(
         .to_bytes())
 }
 
-/// The error a failed answer is: its problem, or its status and body where it holds none.
-fn refused(method: Method, path: &str, status: StatusCode, body: &[u8]) -> ClientError {
+/// The error a failed answer is: its problem and `Location`, or its status and body where it
+/// holds no problem.
+fn refused(
+    method: Method,
+    path: &str,
+    status: StatusCode,
+    location: Option<String>,
+    body: &[u8],
+) -> ClientError {
     match serde_json::from_slice::<ProblemDetails>(body) {
         Err(_) => ClientError::AnsweredUnexplained {
             method,
@@ -375,11 +504,11 @@ fn refused(method: Method, path: &str, status: StatusCode, body: &[u8]) -> Clien
             status,
             body: String::from_utf8_lossy(body).into_owned(),
         },
-        Ok(problem) => ClientError::Answered {
+        Ok(details) => ClientError::Answered {
             method,
             path: path.to_string(),
             status,
-            problem: Box::new(Problem(problem)),
+            problem: Box::new(Problem { details, location }),
         },
     }
 }
@@ -414,9 +543,209 @@ impl Events {
     }
 }
 
+/// A `409` the daemon answered a `POST /payments` with: a problem of type `kind`, with `fields`
+/// and `location`.
+#[cfg(test)]
+pub fn conflict(kind: &str, fields: &Value, location: Option<&str>) -> ClientError {
+    let mut problem = serde_json::json!({
+        "type": kind, "title": "t", "detail": "d", "status": 409, "causes": ["c"]
+    });
+    if let (Some(problem), Some(fields)) = (problem.as_object_mut(), fields.as_object()) {
+        problem.extend(fields.clone());
+    }
+    ClientError::Answered {
+        method: Method::POST,
+        path: "/payments".to_string(),
+        status: StatusCode::CONFLICT,
+        problem: Box::new(Problem {
+            details: serde_json::from_value(problem).unwrap(),
+            location: location.map(str::to_string),
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PAYS: &str = "07070707070707070707070707070707070707070707070707070707070707a7";
+    const SENT: &str = "09090909090909090909090909090909090909090909090909090909090909c9";
+    const AT: &str = "/payments/09090909090909090909090909090909090909090909090909090909090909c9";
+
+    fn other_sent(fields: &Value, location: Option<&str>) -> ClientError {
+        conflict(PROBLEM_OTHER_INVOICE_SENT, fields, location)
+    }
+
+    fn both() -> Value {
+        serde_json::json!({ "payment_hash": PAYS, "sent_payment_hash": SENT })
+    }
+
+    #[test]
+    fn a_problem_with_a_location_renders_it_before_its_causes() {
+        let rendered = conflict(PROBLEM_PAYMENT_EXISTS, &Value::Null, Some(AT)).to_string();
+        assert!(
+            rendered.ends_with(&format!("\n  Location: {AT}\n  because: c")),
+            "{rendered}"
+        );
+        let rendered = conflict(PROBLEM_PAYMENT_EXISTS, &Value::Null, None).to_string();
+        assert!(!rendered.contains("Location"), "{rendered}");
+    }
+
+    #[test]
+    fn a_payment_exists_answer_names_the_send_at_its_location() {
+        let found = conflict(PROBLEM_PAYMENT_EXISTS, &Value::Null, Some(AT)).earlier_send();
+        assert!(
+            matches!(found, Ok(EarlierSend::Exists(ref path)) if path == AT),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn an_other_invoice_sent_answer_names_both_payments_and_the_send() {
+        let found = other_sent(&both(), Some(AT)).earlier_send();
+        let Ok(EarlierSend::Other {
+            pays,
+            sent,
+            path,
+            refusal: ClientError::Answered { problem, .. },
+        }) = found
+        else {
+            panic!("{found:?}");
+        };
+        assert_eq!(
+            (
+                pays.to_string(),
+                sent.to_string(),
+                path,
+                problem.details.kind
+            ),
+            (
+                PAYS.to_string(),
+                SENT.to_string(),
+                AT.to_string(),
+                PROBLEM_OTHER_INVOICE_SENT.to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn an_earlier_send_answer_that_breaks_the_contract_is_refused_with_the_answer() {
+        let not_a_hash = |member: &'static str, found: &str| BrokenProblem::NotAHash {
+            member,
+            found: found.to_string(),
+        };
+        let short = SENT.chars().skip(1).collect::<String>();
+        let cases = [
+            (
+                conflict(PROBLEM_PAYMENT_EXISTS, &Value::Null, None),
+                PROBLEM_PAYMENT_EXISTS,
+                BrokenProblem::Unlocated,
+            ),
+            (
+                conflict(PROBLEM_PAYMENT_EXISTS, &Value::Null, Some("")),
+                PROBLEM_PAYMENT_EXISTS,
+                BrokenProblem::Unlocated,
+            ),
+            (
+                other_sent(&both(), None),
+                PROBLEM_OTHER_INVOICE_SENT,
+                BrokenProblem::Unlocated,
+            ),
+            (
+                other_sent(&both(), Some("")),
+                PROBLEM_OTHER_INVOICE_SENT,
+                BrokenProblem::Unlocated,
+            ),
+            (
+                other_sent(&serde_json::json!({ "sent_payment_hash": SENT }), Some(AT)),
+                PROBLEM_OTHER_INVOICE_SENT,
+                BrokenProblem::HashMissing {
+                    member: "payment_hash",
+                },
+            ),
+            (
+                other_sent(
+                    &serde_json::json!({ "payment_hash": PAYS, "sent_payment_hash": 9 }),
+                    Some(AT),
+                ),
+                PROBLEM_OTHER_INVOICE_SENT,
+                not_a_hash("sent_payment_hash", "9"),
+            ),
+            (
+                other_sent(
+                    &serde_json::json!({ "payment_hash": PAYS.to_uppercase(), "sent_payment_hash": SENT }),
+                    Some(AT),
+                ),
+                PROBLEM_OTHER_INVOICE_SENT,
+                not_a_hash("payment_hash", &format!("\"{}\"", PAYS.to_uppercase())),
+            ),
+            (
+                other_sent(
+                    &serde_json::json!({ "payment_hash": PAYS, "sent_payment_hash": short }),
+                    Some(AT),
+                ),
+                PROBLEM_OTHER_INVOICE_SENT,
+                not_a_hash("sent_payment_hash", &format!("\"{short}\"")),
+            ),
+        ];
+        for (refusal, kind, expected) in cases {
+            let found = refusal.earlier_send();
+            assert!(
+                matches!(
+                    found,
+                    Err(ClientError::InvalidProblem { kind: found_kind, ref broken, ref answer })
+                        if found_kind == kind
+                            && *broken == expected
+                            && matches!(**answer, ClientError::Answered { ref problem, .. } if problem.details.kind == kind)
+                ),
+                "{expected}: {found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_contract_breach_leads_and_the_daemons_answer_is_its_last_cause() {
+        let Err(error) = conflict(PROBLEM_PAYMENT_EXISTS, &Value::Null, None).earlier_send() else {
+            panic!("an unlocated payment-exists answer was taken");
+        };
+        assert_eq!(
+            tender_core::report::causes(&error),
+            "the daemon's /problems/payment-exists answer breaks the API contract: it has no \
+             Location: the daemon answered POST /payments with 409 Conflict: t \
+             (/problems/payment-exists). d\n  because: c"
+        );
+    }
+
+    #[test]
+    fn an_empty_location_header_is_no_location() {
+        let headers = |value: &'static str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(LOCATION, hyper::header::HeaderValue::from_static(value));
+            headers
+        };
+        assert_eq!(location(&headers(AT)), Some(AT.to_string()));
+        assert_eq!(location(&headers("")), None);
+        assert_eq!(location(&HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn another_refusal_names_no_earlier_send_and_is_given_back() {
+        let found = conflict("/problems/id-reused", &Value::Null, Some(AT)).earlier_send();
+        assert!(
+            matches!(found, Err(ClientError::Answered { ref problem, .. }) if problem.details.kind == "/problems/id-reused"),
+            "{found:?}"
+        );
+        let found = answered(PROBLEM_STOPPING).earlier_send();
+        assert!(
+            matches!(found, Err(ClientError::Answered { .. })),
+            "{found:?}"
+        );
+        let found = connect(io::ErrorKind::NotFound).earlier_send();
+        assert!(
+            matches!(found, Err(ClientError::Connect { .. })),
+            "{found:?}"
+        );
+    }
 
     fn answered(kind: &str) -> ClientError {
         let problem: ProblemDetails = serde_json::from_value(serde_json::json!({
@@ -427,7 +756,10 @@ mod tests {
             method: Method::GET,
             path: "/events".to_string(),
             status: StatusCode::SERVICE_UNAVAILABLE,
-            problem: Box::new(Problem(problem)),
+            problem: Box::new(Problem {
+                details: problem,
+                location: None,
+            }),
         }
     }
 

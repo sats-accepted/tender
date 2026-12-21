@@ -21,6 +21,10 @@ pub fn default_socket(network: Network) -> PathBuf {
 
 /// Prefix of every RFC 9457 `type` URI the daemon answers.
 pub const PROBLEM_PREFIX: &str = "/problems/";
+/// RFC 9457 `type` URI when the text to pay names another invoice the wallet already sent to.
+pub const PROBLEM_OTHER_INVOICE_SENT: &str = "/problems/other-invoice-sent";
+/// RFC 9457 `type` URI when a send to the invoice is already pending or succeeded.
+pub const PROBLEM_PAYMENT_EXISTS: &str = "/problems/payment-exists";
 /// RFC 9457 `type` URI when the wallet is stopping.
 pub const PROBLEM_STOPPING: &str = "/problems/stopping";
 

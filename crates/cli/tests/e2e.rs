@@ -15,7 +15,7 @@ use std::collections::VecDeque;
 use std::error::Error;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Command, ExitStatus, Output, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{fs, thread};
@@ -156,6 +156,25 @@ impl Wallet {
             return Err(format!("wallet {} exited {status}: {stderr}", args.join(" ")).into());
         }
         Ok(String::from_utf8_lossy(&stdout).trim().to_string())
+    }
+
+    /// Starts `tender args` with its stdout and stderr piped.
+    fn spawn(&self, args: &[&str]) -> Result<Running, std::io::Error> {
+        self.command(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map(Running)
+    }
+
+    /// Runs `tender args`, killing it and failing if it has not exited once `within` passes.
+    fn run_within(&self, within: Duration, args: &[&str]) -> Result<Ended, Box<dyn Error>> {
+        let command = format!("tender {}", args.join(" "));
+        let mut running = self.spawn(args)?;
+        until(&command, within, || {
+            Ok(status(&mut running, &command)?.is_some())
+        })?;
+        ended(&mut running)
     }
 
     /// Runs a command that must fail and returns what it wrote to stderr.
@@ -395,11 +414,36 @@ impl Drop for Running {
     }
 }
 
-/// `stdout`'s lines as they come, read errors included, so a read can give up after a deadline.
-fn lines(stdout: ChildStdout) -> Receiver<std::io::Result<String>> {
+struct Ended {
+    status: ExitStatus,
+    stdout: String,
+    stderr: String,
+}
+
+/// `running`'s exit status and the output not already taken from it, once it exits.
+fn ended(running: &mut Running) -> Result<Ended, Box<dyn Error>> {
+    let status = running.0.wait()?;
+    Ok(Ended {
+        status,
+        stdout: read_all(running.0.stdout.take())?,
+        stderr: read_all(running.0.stderr.take())?,
+    })
+}
+
+/// All `pipe` holds, or nothing if it is gone.
+fn read_all(pipe: Option<impl Read>) -> std::io::Result<String> {
+    let mut text = String::new();
+    if let Some(mut pipe) = pipe {
+        pipe.read_to_string(&mut text)?;
+    }
+    Ok(text)
+}
+
+/// `output`'s lines as they come, read errors included, so a read can give up after a deadline.
+fn lines(output: impl Read + Send + 'static) -> Receiver<std::io::Result<String>> {
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
-        BufReader::new(stdout)
+        BufReader::new(output)
             .lines()
             .try_for_each(|line| sender.send(line))
     });
@@ -739,18 +783,33 @@ fn the_first_receive_opens_a_jit_channel_and_the_wallet_pays_over_it() -> Result
     )?;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
-    // Spec 01: a send retried once its invoice expired is answered with the send it repeats.
+    a_send_retried_after_expiry_is_answered_with_it(&project, &wallet)?;
+    a_held_send_retried_after_expiry_is_answered_with_it(&project, &wallet)
+}
+
+/// Spec 01: a send retried once its invoice expired is answered with the send it repeats, which
+/// `pay` reads at once.
+fn a_send_retried_after_expiry_is_answered_with_it(
+    project: &Project,
+    wallet: &Wallet,
+) -> Result<(), Box<dyn Error>> {
     let expiring = || -> Result<String, Box<dyn Error>> {
         let invoice = project.node(
             "payer",
             &["bolt11-receive", "1000sat", "--expiry-secs", "10"],
         )?;
-        Ok(invoice["invoice"]
-            .as_str()
+        Ok(invoice
+            .get("invoice")
+            .and_then(serde_json::Value::as_str)
             .ok_or("the payer gave no invoice")?
             .to_string())
     };
     let paid_before = expiring()?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
+    let paid_hash = scan(&paid_before, Network::Regtest, now)?
+        .invoice()
+        .payment_hash()
+        .to_string();
     assert_eq!(
         wallet.run(&["pay", &paid_before])?,
         "paid 1000000 msat, routing fee 1000 msat"
@@ -758,8 +817,20 @@ fn the_first_receive_opens_a_jit_channel_and_the_wallet_pays_over_it() -> Result
     let never_paid = expiring()?;
     // Past both 10 s expiries, as invoice timestamps are whole seconds.
     std::thread::sleep(Duration::from_secs(12));
-    let retried = wallet.refused(&["pay", &paid_before])?;
-    assert!(retried.contains("/problems/payment-exists"), "{retried}");
+    // Spec 01: pay follows the send it is answered with, which ended before any event it hears.
+    let retried = wallet.run_within(WAIT, &["pay", &paid_before])?;
+    assert!(retried.status.success(), "{}", retried.stderr);
+    assert_eq!(
+        retried.stdout.trim(),
+        "paid 1000000 msat, routing fee 1000 msat"
+    );
+    assert!(
+        retried
+            .stderr
+            .contains(&format!("already exists at /payments/{paid_hash}")),
+        "{}",
+        retried.stderr
+    );
     let expired = wallet.refused(&["pay", &never_paid])?;
     assert!(expired.contains("/problems/invoice-expired"), "{expired}");
     assert_eq!(
@@ -767,11 +838,12 @@ fn the_first_receive_opens_a_jit_channel_and_the_wallet_pays_over_it() -> Result
         "40498000 msat spendable, 0 msat pending"
     );
 
-    a_held_send_retried_after_expiry_is_answered_with_it(&project, &wallet)
+    Ok(())
 }
 
 /// Spec 01: the wallet pays a hold invoice of the payer's, whose send stays pending past the
-/// invoice's expiry until the payer claims it; a retry meanwhile is answered with the send.
+/// invoice's expiry until the payer claims it; a retry meanwhile is answered with the send, and
+/// `pay` run again follows it until it settles.
 fn a_held_send_retried_after_expiry_is_answered_with_it(
     project: &Project,
     wallet: &Wallet,
@@ -791,13 +863,7 @@ fn a_held_send_retried_after_expiry_is_answered_with_it(
         .and_then(serde_json::Value::as_str)
         .ok_or("the payer gave no invoice")?
         .to_string();
-    let mut paying = Running(
-        wallet
-            .command(&["pay", &held])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?,
-    );
+    let mut paying = wallet.spawn(&["pay", &held])?;
     std::thread::sleep(Duration::from_secs(12));
     let (status, location, problem) =
         wallet.api_post("/payments", &serde_json::json!({ "bolt11": held }))?;
@@ -816,24 +882,56 @@ fn a_held_send_retried_after_expiry_is_answered_with_it(
     );
     let still = wallet.api_get::<tender_api::Payment>(&format!("/payments/{HELD_HASH}"))?;
     assert_eq!(still.state, tender_api::PaymentState::Pending);
+
+    let mut retrying = wallet.spawn(&["pay", &held])?;
+    let notices = lines(retrying.0.stderr.take().ok_or("no stderr")?);
+    let waiting = format!("waiting for the send at /payments/{HELD_HASH} to settle");
+    let (mut printed, mut waited) = (Vec::new(), false);
+    // Claimed only once the rerun read the send pending, so it settles while the rerun follows.
+    let followed = until("tender pay run again to follow the held send", WAIT, || {
+        printed.extend(notices.try_iter());
+        waited = printed
+            .iter()
+            .any(|line| line.as_ref().is_ok_and(|line| line.starts_with(&waiting)));
+        Ok(waited || crate::status(&mut retrying, "tender pay")?.is_some())
+    });
+    followed.map_err(|error| format!("{error}; it printed {printed:?}"))?;
+    if !waited {
+        // It exited, so its stderr ends and this drains what the reader had not yet passed on.
+        printed.extend(notices.iter());
+        return Err(format!("tender pay run again exited before following: {printed:?}").into());
+    }
+
     let held_id = held_by_payer(project)?;
     project.node("payer", &["bolt11-claim-for-id", &held_id, HELD_PREIMAGE])?;
-    let settled = exited(&mut paying, "tender pay", "the held send to settle")?;
-    let (mut stdout, mut stderr) = (String::new(), String::new());
-    paying
-        .0
-        .stdout
-        .take()
-        .ok_or("no stdout")?
-        .read_to_string(&mut stdout)?;
-    paying
-        .0
-        .stderr
-        .take()
-        .ok_or("no stderr")?
-        .read_to_string(&mut stderr)?;
-    assert!(settled.success(), "{stderr}");
-    assert_eq!(stdout.trim(), "paid 1000000 msat, routing fee 1000 msat");
+    exited(&mut paying, "tender pay", "the held send to settle")?;
+    let first = ended(&mut paying)?;
+    assert!(first.status.success(), "{}", first.stderr);
+    assert_eq!(
+        first.stdout.trim(),
+        "paid 1000000 msat, routing fee 1000 msat"
+    );
+    exited(
+        &mut retrying,
+        "tender pay",
+        "tender pay run again to settle",
+    )?;
+    let rerun = ended(&mut retrying)?;
+    let printed = printed
+        .into_iter()
+        .chain(notices.iter())
+        .collect::<Result<Vec<_>, _>>()?;
+    assert!(rerun.status.success(), "{printed:?}");
+    assert_eq!(
+        rerun.stdout.trim(),
+        "paid 1000000 msat, routing fee 1000 msat"
+    );
+    assert!(
+        printed
+            .iter()
+            .any(|line| line.contains(&format!("already exists at /payments/{HELD_HASH}"))),
+        "{printed:?}"
+    );
     assert_eq!(
         wallet.run(&["balance"])?,
         "39497000 msat spendable, 0 msat pending"

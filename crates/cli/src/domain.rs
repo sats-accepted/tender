@@ -2,6 +2,7 @@
 //! at the HTTP/SSE boundary so invalid combinations never reach logic or rendering.
 
 use std::fmt;
+use std::str::FromStr;
 use std::time::Duration;
 
 use tender_api::time::{NotRfc3339, parse_rfc3339};
@@ -95,6 +96,30 @@ pub enum InvalidResponse {
         payment_hash: String,
         state: &'static str,
     },
+}
+
+/// A payment hash as the API writes it: 64 lowercase hex digits.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PaymentHash(String);
+
+/// Text that is not 64 lowercase hex digits.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NotPaymentHash;
+
+impl FromStr for PaymentHash {
+    type Err = NotPaymentHash;
+
+    fn from_str(text: &str) -> Result<Self, NotPaymentHash> {
+        tender_api::hex::bytes32(text)
+            .map(|_| Self(text.to_string()))
+            .ok_or(NotPaymentHash)
+    }
+}
+
+impl fmt::Display for PaymentHash {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 /// An optional amount as the CLI renders it.
@@ -780,6 +805,24 @@ pub fn parse_event(kind: &str, data: &str) -> Result<StreamEvent, EventError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_payment_hash_is_64_lowercase_hex_digits() {
+        let hash = "0123456789abcdef".repeat(4);
+        assert_eq!(
+            hash.parse::<PaymentHash>().map(|h| h.to_string()),
+            Ok(hash.clone())
+        );
+        for text in [
+            hash.to_uppercase(),
+            hash.chars().skip(1).collect(),
+            format!("{hash}0"),
+            format!("{}g", hash.chars().skip(1).collect::<String>()),
+            String::new(),
+        ] {
+            assert_eq!(text.parse::<PaymentHash>(), Err(NotPaymentHash), "{text}");
+        }
+    }
 
     fn parse_channel(funding: &str, confirmations: &str) -> Result<Channel, InvalidResponse> {
         let raw: wire::Channel = serde_json::from_str(&format!(

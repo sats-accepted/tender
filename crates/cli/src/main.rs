@@ -14,10 +14,10 @@ use std::process::ExitCode;
 use std::time::{Duration, SystemTime, SystemTimeError, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
-use client::{Client, ClientError, Events};
+use client::{Answer, Client, ClientError, EarlierSend, Events};
 use domain::{
     Channel, ChannelState, Commitments, Failure, Funding, Invoice, InvoiceRequest, InvoiceState,
-    Payment, PaymentRequest, PaymentState, StreamEvent,
+    Payment, PaymentHash, PaymentRequest, PaymentState, StreamEvent,
 };
 use tender_api::default_socket;
 use tender_api::time::rfc3339;
@@ -131,6 +131,17 @@ enum CliError {
     PaymentFailed {
         path: String,
         failure: Option<Failure>,
+    },
+    #[error(
+        "the text pays payment {pays} and also names payment {sent}, which the wallet already \
+         sent to at {path}; nothing was sent"
+    )]
+    SentToAnother {
+        pays: PaymentHash,
+        sent: PaymentHash,
+        path: String,
+        #[source]
+        refusal: Box<ClientError>,
     },
     #[error("stopped following {path}; it goes on in the daemon")]
     Stopped { path: String },
@@ -396,14 +407,69 @@ async fn receive(client: &Client, request: &InvoiceRequest) -> Result<Paid, Box<
     }
 }
 
+#[derive(Debug, Eq, PartialEq)]
 struct SucceededPayment {
     amount: Option<Msat>,
     fee: Option<Msat>,
 }
 
+#[derive(Debug, Eq, PartialEq)]
 enum PaymentEnd {
     Failed(Option<Failure>),
     Succeeded(SucceededPayment),
+}
+
+/// How `payment` ended, or `None` while it is pending.
+fn payment_end(payment: Payment) -> Option<PaymentEnd> {
+    match payment.state {
+        PaymentState::Failed { failure } => Some(PaymentEnd::Failed(failure)),
+        PaymentState::Pending => None,
+        PaymentState::Succeeded { fee } => Some(PaymentEnd::Succeeded(SucceededPayment {
+            amount: payment.amount,
+            fee,
+        })),
+    }
+}
+
+/// The send a `POST /payments` leaves `pay` to follow.
+#[derive(Debug, Eq, PartialEq)]
+enum Posted {
+    /// One the wallet made before, at this path.
+    Earlier(String),
+    /// The one this request made, at this path.
+    New(String),
+}
+
+/// The send to follow after `answer` to a `POST /payments`, or why there is none.
+fn posted(answer: Result<Answer<Payment>, ClientError>) -> Result<Posted, Box<dyn Error>> {
+    match answer {
+        Err(error) => match error.earlier_send()? {
+            EarlierSend::Exists(path) => Ok(Posted::Earlier(path)),
+            EarlierSend::Other {
+                pays,
+                sent,
+                path,
+                refusal,
+            } => Err(CliError::SentToAnother {
+                pays,
+                sent,
+                path,
+                refusal: Box::new(refusal),
+            }
+            .into()),
+        },
+        Ok(sent) => sent
+            .location
+            .map(Posted::New)
+            .ok_or_else(|| CliError::NoLocation { what: "payment" }.into()),
+    }
+}
+
+fn paid(path: String, end: PaymentEnd) -> Result<SucceededPayment, Box<dyn Error>> {
+    match end {
+        PaymentEnd::Failed(failure) => Err(CliError::PaymentFailed { path, failure }.into()),
+        PaymentEnd::Succeeded(paid) => Ok(paid),
+    }
 }
 
 async fn pay(
@@ -421,14 +487,27 @@ async fn pay(
         path: "/payments",
         request: request.to_string(),
     };
-    let path = unless_interrupted(&mut interrupts, interrupted, async {
-        let sent = client.create_payment(request).await?;
-        let path = sent
-            .location
-            .ok_or(CliError::NoLocation { what: "payment" })?;
-        Ok(path)
+    let posted = unless_interrupted(&mut interrupts, interrupted, async {
+        posted(client.create_payment(request).await)
     })
     .await?;
+    let path = match posted {
+        Posted::Earlier(path) => {
+            eprintln!("a send to this invoice already exists at {path}");
+            // Events are not replayed, so a send that already ended is learnt only by reading it.
+            let stopped = CliError::Stopped { path: path.clone() };
+            let payment = unless_interrupted(&mut interrupts, stopped, async {
+                Ok(waiting_out(|| client.payment(&path)).await?)
+            })
+            .await?;
+            if let Some(end) = payment_end(payment) {
+                return paid(path, end);
+            }
+            eprintln!("waiting for the send at {path} to settle; Ctrl-C stops waiting");
+            path
+        }
+        Posted::New(path) => path,
+    };
     let stopped = CliError::Stopped { path: path.clone() };
     let end = unless_interrupted(
         &mut interrupts,
@@ -438,22 +517,12 @@ async fn pay(
             events,
             |event| seen_payment(event, &path),
             || client.payment(&path),
-            |payment: Payment| match payment.state {
-                PaymentState::Failed { failure } => Some(PaymentEnd::Failed(failure)),
-                PaymentState::Pending => None,
-                PaymentState::Succeeded { fee } => Some(PaymentEnd::Succeeded(SucceededPayment {
-                    amount: payment.amount,
-                    fee,
-                })),
-            },
+            payment_end,
             |never| match never {},
         ),
     )
     .await?;
-    match end {
-        PaymentEnd::Failed(failure) => Err(CliError::PaymentFailed { path, failure }.into()),
-        PaymentEnd::Succeeded(paid) => Ok(paid),
-    }
+    paid(path, end)
 }
 
 /// One line for `channel`: its ID, peer, state, amounts, funding and type.
@@ -679,9 +748,141 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use client::conflict;
     use domain::{EventError, parse_event};
+    use serde_json::{Value, json};
 
     use super::*;
+
+    const AT: &str = "/payments/09090909090909090909090909090909090909090909090909090909090909c9";
+
+    fn refused(kind: &str, fields: &Value, location: Option<&str>) -> Box<dyn Error> {
+        posted(Err(conflict(kind, fields, location))).unwrap_err()
+    }
+
+    #[test]
+    fn a_post_answered_with_a_send_to_the_invoice_follows_that_send() {
+        let found = posted(Err(conflict(
+            "/problems/payment-exists",
+            &Value::Null,
+            Some(AT),
+        )));
+        assert_eq!(found.ok(), Some(Posted::Earlier(AT.to_string())));
+        let found = refused("/problems/payment-exists", &Value::Null, None);
+        assert!(
+            matches!(
+                found.downcast_ref(),
+                Some(ClientError::InvalidProblem { .. })
+            ),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn a_post_answered_with_a_send_to_another_invoice_is_refused_naming_both() {
+        let (pays, sent) = ("07".repeat(32), "09".repeat(31) + "c9");
+        let found = refused(
+            "/problems/other-invoice-sent",
+            &json!({ "payment_hash": pays, "sent_payment_hash": sent }),
+            Some(AT),
+        );
+        let Some(CliError::SentToAnother {
+            pays: found_pays,
+            sent: found_sent,
+            path,
+            refusal,
+        }) = found.downcast_ref()
+        else {
+            panic!("{found:?}");
+        };
+        assert_eq!(
+            (
+                found_pays.to_string(),
+                found_sent.to_string(),
+                path.as_str()
+            ),
+            (pays, sent, AT)
+        );
+        assert!(
+            matches!(**refusal, ClientError::Answered { .. }),
+            "{refusal:?}"
+        );
+        let found = refused("/problems/other-invoice-sent", &Value::Null, Some(AT));
+        assert!(
+            matches!(
+                found.downcast_ref(),
+                Some(ClientError::InvalidProblem { .. })
+            ),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn a_post_answered_with_another_problem_is_that_problem() {
+        let found = refused("/problems/id-reused", &Value::Null, Some(AT));
+        assert!(
+            matches!(
+                found.downcast_ref(),
+                Some(ClientError::Answered {
+                    status: hyper::StatusCode::CONFLICT,
+                    ..
+                })
+            ),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn a_post_that_made_a_send_follows_it_at_its_location() {
+        let made = |location: Option<&str>| {
+            posted(Ok(Answer {
+                location: location.map(str::to_string),
+                resource: Payment {
+                    amount: None,
+                    state: PaymentState::Pending,
+                },
+            }))
+        };
+        assert_eq!(made(Some(AT)).ok(), Some(Posted::New(AT.to_string())));
+        let found = made(None).unwrap_err();
+        assert!(
+            matches!(
+                found.downcast_ref(),
+                Some(CliError::NoLocation { what: "payment" })
+            ),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn a_send_read_pending_is_followed_and_one_that_ended_is_pays_ending() {
+        let read = |state| Payment {
+            amount: Some(Msat(1_000_000)),
+            state,
+        };
+        assert_eq!(payment_end(read(PaymentState::Pending)), None);
+        assert_eq!(
+            payment_end(read(PaymentState::Succeeded {
+                fee: Some(Msat(1_000))
+            })),
+            Some(PaymentEnd::Succeeded(SucceededPayment {
+                amount: Some(Msat(1_000_000)),
+                fee: Some(Msat(1_000)),
+            }))
+        );
+        assert_eq!(
+            payment_end(read(PaymentState::Failed { failure: None })),
+            Some(PaymentEnd::Failed(None))
+        );
+        let ended = paid(AT.to_string(), PaymentEnd::Failed(None)).unwrap_err();
+        assert!(
+            matches!(
+                ended.downcast_ref(),
+                Some(CliError::PaymentFailed { path, failure: None }) if path == AT
+            ),
+            "{ended:?}"
+        );
+    }
 
     fn usable() -> Channel {
         Channel {

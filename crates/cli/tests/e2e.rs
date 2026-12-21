@@ -1382,6 +1382,89 @@ fn a_deposit_with_a_channel_is_spliced_in_and_spendable_once_the_lsp_locks_it()
 
 #[test]
 #[ignore = "needs Docker and just images; run with just e2e"]
+fn a_deposit_before_any_channel_is_spliced_in_after_the_first_receive() -> Result<(), Box<dyn Error>>
+{
+    let msat = |v| tender_api::MsatString(tender_core::amount::Msat(v));
+    let (project, wallet) = fresh()?;
+    let mut events = wallet.subscribe()?;
+
+    let deposit_txid = project.send_to_address(&wallet.run(&["address"])?, 50_000)?;
+    events.wait_for(&wallet, tender_api::EVENT_ONCHAIN_RECEIVED)?;
+    project.mine(1)?;
+    lsp_at_tip(&project)?;
+    let (_, before_confirmation) = events.wait_past(&wallet, tender_api::EVENT_ONCHAIN_RECEIVED)?;
+    assert_eq!(before_confirmation, Vec::<String>::new());
+    let waiting: tender_api::Balance = wallet.api_get("/balance")?;
+    assert_eq!(waiting.spendable_msat, msat(0));
+    assert_eq!(
+        waiting.pending,
+        [tender_api::PendingPart::NoChannel {
+            amount_msat: msat(50_000_000),
+        }]
+    );
+    assert!(!waiting.uncounted);
+    assert_eq!(
+        wallet.run(&["balance"])?,
+        "0 msat spendable, 50000000 msat pending\n  50000000 msat no_channel"
+    );
+
+    assert_eq!(receive(&wallet, &project, FIRST_MSAT)?, FIRST_RECEIVED);
+    let opened_txid = funding_txid(&the_channel(&project)?)?.to_string();
+
+    // The splice starts at the channel's `ChannelReady`, before the claim, and the two race.
+    let (_, before_splice) = events.wait_past(&wallet, tender_api::EVENT_SPLICE_IN_STARTED)?;
+    assert!(
+        before_splice.is_empty() || before_splice == [tender_api::EVENT_INVOICE_PAID],
+        "{before_splice:?}"
+    );
+    let splice_txid = wait_for_mempool_tx(&project, &opened_txid)?;
+    assert!(unconfirmed(&project, &opened_txid)?);
+    let splice: serde_json::Value = serde_json::from_str(&project.bitcoin_cli(&[
+        "getrawtransaction",
+        &splice_txid,
+        "true",
+    ])?)?;
+    let spent: BTreeSet<&str> = splice["vin"]
+        .as_array()
+        .ok_or("the splice has no inputs")?
+        .iter()
+        .map(|input| input["txid"].as_str().ok_or("an input has no txid"))
+        .collect::<Result<_, _>>()?;
+    assert_eq!(
+        (splice["vin"].as_array().map(Vec::len), spent),
+        (
+            Some(2),
+            BTreeSet::from([opened_txid.as_str(), deposit_txid.as_str()])
+        ),
+        "{splice}"
+    );
+    let splicing: tender_api::Balance = wallet.api_get("/balance")?;
+    assert_eq!(splicing.spendable_msat, msat(49_500_000));
+    // 50,000 sat less the fee of a one-coin splice, 867 WU at 253 sat/kWu (spec 03, Evidence).
+    assert_eq!(
+        splicing.pending,
+        [tender_api::PendingPart::Splicing {
+            amount_msat: msat(49_780_000),
+            txid: Some(splice_txid.clone()),
+            confirmations: Some(0),
+        }]
+    );
+
+    project.mine(1)?;
+    lsp_at_tip(&project)?;
+    events.wait_for(&wallet, tender_api::EVENT_SPLICE_IN_CONFIRMED)?;
+    let after: tender_api::Balance = wallet.api_get("/balance")?;
+    assert_eq!(after.spendable_msat, msat(49_500_000 + 49_780_000));
+    assert!(after.pending.is_empty(), "{after:?}");
+    assert!(!after.uncounted, "{after:?}");
+    let spliced = wait_for_spliced_channel(&project, &opened_txid)?;
+    assert_eq!(funding_txid(&spliced)?, splice_txid);
+    assert_eq!(value(&spliced)?, 99_000 + 49_780);
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs Docker and just images; run with just e2e"]
 fn a_deposit_too_small_for_its_fee_waits_until_more_arrives() -> Result<(), Box<dyn Error>> {
     let msat = |v| tender_api::MsatString(tender_core::amount::Msat(v));
     let (project, wallet) = with_a_channel()?;

@@ -587,10 +587,10 @@ impl Wallet {
     ///
     /// `fail_stop` is called once if a write to the node's payment store has an unknown outcome:
     /// the node then refuses every send with [`PayError::FailStopped`] and stops itself, and only
-    /// a new start recovers. It runs in the thread whose write failed, before that thread logs,
-    /// possibly under a payment lock or in a `Drop` impl, so it must return or exit the process
-    /// without blocking and must not call into the wallet. A panic in it is caught, unless that
-    /// thread is already unwinding, when the process aborts.
+    /// a new process recovers, as the data dir stays locked. It runs in the thread whose write
+    /// failed, before that thread logs, possibly under a payment lock or in a `Drop` impl, so it
+    /// must return or exit the process without blocking and must not call into the wallet. A
+    /// panic in it is caught, unless that thread is already unwinding, when the process aborts.
     ///
     /// # Errors
     ///
@@ -804,9 +804,13 @@ impl Wallet {
     /// Ends the event loop, and waits until it has, then stops the node. When started on a local
     /// data dir, that directory stays locked until the process ends.
     ///
+    /// Once the node has fail-stopped it answers `StopError::Node(NodeError::NotRunning)` without
+    /// waiting: the node's own stop runs on, detached, and nothing reports when it ends, so a
+    /// host has no signal that the old node's work is done before it builds on the same store.
+    ///
     /// # Errors
     ///
-    /// LDK Node fails to stop, or the runtime shuts down first.
+    /// LDK Node fails to stop, it has fail-stopped, or the runtime shuts down first.
     pub async fn stop(mut self) -> Result<(), StopError> {
         let Some(shutting_down) = self.shut_down() else {
             return Ok(());
@@ -852,9 +856,16 @@ mod tests {
     use crate::temp_data_dir::TempDataDir;
 
     /// The handler these tests start with: none fails a payment-store write.
-    #[expect(clippy::disallowed_macros, reason = "a test's report before it aborts")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a test's report before it aborts"
+    )]
     fn unexpected_fail_stop(stop: &FailStop) {
-        eprintln!("unexpected fail-stop: {stop}: {}", stop.cause);
+        use std::io::Write;
+
+        // `std::io::stderr` escapes libtest's capture, which `abort` would never print.
+        let report = format!("unexpected fail-stop: {stop}: {}\n", stop.cause);
+        let _ = std::io::stderr().write_all(report.as_bytes());
         // The node catches a panic in its handler, which would let the test pass.
         std::process::abort();
     }
@@ -1574,6 +1585,19 @@ mod tests {
             .await;
             assert!(refused_with_no_chain_source(&started));
         });
+        // LDK Node's fail-stop thread drops the store after the start returns, and SQLite's
+        // last close folds `-wal` into the database (fork `c7cb3aa` `src/lib.rs:3623-3660`).
+        let sidecars = ["-wal", "-shm"].map(|suffix| {
+            dir.0.file(&format!(
+                "{}{suffix}",
+                ldk_node::io::sqlite_store::SQLITE_DB_FILE_NAME
+            ))
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while sidecars.iter().any(|path| path.exists()) {
+            assert!(std::time::Instant::now() < deadline, "SQLite never closed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let secrets: Vec<Vec<u8>> = words
             .windows(2)
             .map(|pair| pair.join(" ").into_bytes())
@@ -1589,12 +1613,7 @@ mod tests {
             .into_iter()
             .filter(|path| path != &dir.0.file(mnemonic::FILE))
             .filter(|path| {
-                // SQLite deletes `-wal` at its last close, which LDK Node's fail-stop thread can
-                // run after the start returns (fork `c7cb3aa` `src/lib.rs:3621-3660`).
-                let bytes = match std::fs::read(path) {
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
-                    read => read.unwrap(),
-                };
+                let bytes = std::fs::read(path).unwrap();
                 secrets.iter().any(|secret| {
                     bytes
                         .windows(secret.len())
@@ -1609,9 +1628,13 @@ mod tests {
     /// Each key, by its namespaces, with the order it was created in and its value.
     type Entries = std::collections::BTreeMap<[String; 3], (usize, Vec<u8>)>;
 
-    /// LDK Node's store in memory, and how many keys it has created.
+    /// LDK Node's store in memory, and how many keys it has created; writes to the primary
+    /// namespace in its second field fail once that many more have succeeded.
     #[derive(Default)]
-    struct Memory(std::sync::Mutex<(usize, Entries)>);
+    struct Memory(
+        std::sync::Mutex<(usize, Entries)>,
+        std::sync::Mutex<Option<(&'static str, usize)>>,
+    );
 
     impl Memory {
         fn keys(&self, primary: &str, secondary: &str) -> Vec<(usize, String)> {
@@ -1644,6 +1667,17 @@ mod tests {
             key: &str,
             value: Vec<u8>,
         ) -> io::Result<()> {
+            if let Some((failing, left)) = self.1.lock().unwrap().as_mut()
+                && *failing == primary
+            {
+                if *left == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Other,
+                        "a write this test fails",
+                    ));
+                }
+                *left -= 1;
+            }
             let mut store = self.0.lock().unwrap();
             let (created, entries) = &mut *store;
             match entries.entry([primary.into(), secondary.into(), key.into()]) {
@@ -1976,6 +2010,75 @@ mod tests {
             .unwrap();
             assert!(wallet.status().await.unwrap().running);
             wallet.stop().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn a_fail_stopped_node_refuses_a_send_before_its_cached_record_answers() {
+        use ldk_node::bitcoin::secp256k1::{Secp256k1, SecretKey};
+        use ldk_node::lightning_invoice::InvoiceBuilder;
+        use ldk_node::lightning_types::payment::PaymentSecret;
+
+        let esplora = StubEsplora::start();
+        let settings = Settings {
+            esplora_url: esplora.url().parse().unwrap(),
+            log: LogSink::Facade,
+            rgs_url: "http://127.0.0.1:1".parse().unwrap(),
+            ..settings()
+        };
+        let memory = Arc::new(Memory::default());
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let secp = Secp256k1::new();
+        let key = SecretKey::from_slice(&[0x42; 32]).unwrap();
+        let invoice = InvoiceBuilder::new(Currency::Regtest)
+            .description("coffee".to_string())
+            .payment_hash(PaymentHash([9; 32]))
+            .payment_secret(PaymentSecret([8; 32]))
+            .duration_since_epoch(now)
+            .min_final_cltv_expiry_delta(144)
+            .amount_milli_satoshis(1_000_000)
+            .build_signed(|digest| secp.sign_ecdsa_recoverable(digest, &key))
+            .unwrap();
+        let payable = tender_core::scan::scan(&invoice.to_string(), Network::Regtest, now).unwrap();
+        let stops = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&stops);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+        runtime.block_on(async move {
+            let wallet = Wallet::start_with_store(
+                &settings,
+                vector(),
+                PaginatedKVStoreSyncWrapper(Arc::clone(&memory)),
+                handle,
+                move |stop: &FailStop| recorded.lock().unwrap().push(stop.clone()),
+            )
+            .await
+            .unwrap();
+            // The send's reservation is the one write it lets through: with no channel, LDK
+            // finds no route, and its rollback's write fails.
+            *memory.1.lock().unwrap() = Some(("payments", 1));
+            let sent = wallet
+                .blocking(move |node| node.bolt11_payment().send(&invoice, None))
+                .await
+                .unwrap();
+            assert!(matches!(sent, Err(NodeError::PersistenceFailed)), "{sent:?}");
+            let operations: Vec<_> = stops.lock().unwrap().iter().map(|stop| stop.operation).collect();
+            assert_eq!(operations, [ldk_node::FailStopOperation::RollbackWrite]);
+            // The record is still Pending, which would answer `Duplicate` without the check.
+            let refused = wallet.send(payable, None, None).await;
+            assert!(
+                matches!(&refused, Err(PayError::FailStopped { stop, .. }) if stop.operation == ldk_node::FailStopOperation::RollbackWrite),
+                "{refused:?}"
+            );
+            let stopped = wallet.stop().await;
+            assert!(
+                matches!(stopped, Err(StopError::Node(NodeError::NotRunning))),
+                "{stopped:?}"
+            );
         });
     }
 

@@ -307,8 +307,9 @@ pub enum Attempt {
 /// Where a send is in its life: pending, then succeeded or failed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SendState {
-    /// Why its latest attempt failed, as LDK gave it; unknown for a send the node refused as it
-    /// began, or whose record is lost.
+    /// Why its latest attempt failed, as the node's failure event gave it; unknown until that
+    /// event is handled, for a refusal at the hand-off LDK names no reason for, or for a send
+    /// whose record is lost.
     Failed {
         reason: Option<Reason>,
     },
@@ -473,7 +474,8 @@ fn refused(
             max_fee,
             source,
         },
-        // The fork sets the cause before it first answers FailStopped, and never clears it.
+        // Unreachable with no cause: the fork answers FailStopped only once its `OnceLock` holds
+        // one (`c7cb3aa` `src/fail_stop.rs:224-230`, `:241-243`; `src/lib.rs:1128-1130`).
         (NodeError::FailStopped, _, Some(stop)) => PayError::FailStopped {
             payment_hash,
             stop: Box::new(stop),
@@ -548,9 +550,8 @@ where
 
 impl Wallet {
     /// What the store holds under the payment ID LDK Node gives a send to each invoice of
-    /// `retry_set`.
-    /// What the store holds for `retry_set`'s hashes, refused first once the node has
-    /// fail-stopped: it then refuses every send, whichever invoice the text chooses.
+    /// `retry_set`, refused first once the node has fail-stopped: it then refuses every send,
+    /// whichever invoice the text chooses.
     async fn records(&self, retry_set: &RetrySet) -> Result<Records, PayError> {
         let chosen = retry_set.chosen();
         if let Some(stop) = self.node.fail_stop() {

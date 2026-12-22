@@ -212,9 +212,7 @@ async fn start(
 /// sysexits' `EX_IOERR`, which neither an ordinary error (1) nor a panic (101) exits with.
 const FAIL_STOP_EXIT: i32 = 74;
 
-/// The node's fail-stop handler (spec 01): the cause in one write to stderr, whose failure is
-/// ignored so a closed stderr cannot keep the process up, then the exit. It waits for nothing:
-/// the node is crash-safe, and the deployment's restart recovers.
+/// The node's fail-stop handler: the cause in one write to stderr, then the exit (spec 01).
 fn exit_fail_stopped(stop: &FailStop) {
     let report = format!("tenderd: error: {}\n", causes(stop));
     let _ = io::stderr().write_all(report.as_bytes());
@@ -224,7 +222,9 @@ fn exit_fail_stopped(stop: &FailStop) {
 /// The handler the daemon's in-process tests start with: none fails a payment-store write.
 #[cfg(test)]
 fn unexpected_fail_stop(stop: &FailStop) {
-    eprintln!("unexpected fail-stop: {}", causes(stop));
+    // `io::stderr` escapes libtest's capture, which `abort` would never print.
+    let report = format!("unexpected fail-stop: {}\n", causes(stop));
+    let _ = io::stderr().write_all(report.as_bytes());
     // The node catches a panic in its handler, which would let the test pass.
     std::process::abort();
 }

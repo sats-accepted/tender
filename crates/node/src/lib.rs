@@ -575,6 +575,10 @@ async fn joined<T>(task: JoinHandle<T>) -> Result<T, JoinError> {
     })
 }
 
+/// Run by a start between its lock and its first open, so a test can move what a path names.
+#[cfg(test)]
+static AFTER_LOCK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> = std::sync::Mutex::new(None);
+
 impl Wallet {
     /// Builds the node from `settings` and `mnemonic`, with LDK Node's SQLite store in `data_dir`,
     /// and starts it on `runtime`, which must be multi-threaded with its drivers enabled:
@@ -583,7 +587,10 @@ impl Wallet {
     ///
     /// It first locks `<data_dir>/<network>/` and refuses a legacy `fs_store/` without
     /// `ldk_node_data.sqlite`; once LDK Node's SQLite store is open, it holds the lock until the
-    /// process ends.
+    /// process ends. It resolves a relative `data_dir` against the working directory once, then
+    /// canonicalizes it once, and locks and opens every file through that one path. While the
+    /// wallet runs, the host keeps `wallet.lock` in place (never unlinked or replaced), renames
+    /// or replaces no component of that path, and opens the database only under this lock.
     ///
     /// `fail_stop` is called once if a write to the node's payment store has an unknown outcome:
     /// the node then refuses every send with [`PayError::FailStopped`] and stops itself, and only
@@ -594,8 +601,9 @@ impl Wallet {
     ///
     /// # Errors
     ///
-    /// The runtime is not multi-threaded or shuts down, the data dir cannot be created, made
-    /// 0700 or locked or another wallet holds it, `store.mode` is unreadable, corrupt, bound to
+    /// The runtime is not multi-threaded or shuts down, the data dir cannot be resolved,
+    /// created, canonicalized, made 0700 or locked, its path is not UTF-8, another wallet holds
+    /// it, `store.mode` is unreadable, corrupt, bound to
     /// another backend or marks a missing SQLite database ready, a legacy `fs_store/` exists
     /// without `ldk_node_data.sqlite`, LDK Node's store cannot be made 0600 or opened with
     /// verified `WAL` + `FULL` durability, the `tender` namespace schema check or startup repair
@@ -610,7 +618,11 @@ impl Wallet {
     ) -> Result<Self, StartError> {
         let dir = data_dir.network_dir(settings.network);
         Self::launched(settings, runtime, move |settings, handle| {
-            let lock = lock::locked(&dir).map_err(StartError::Lock)?;
+            let lock::Locked { dir, file: lock } = lock::locked(&dir).map_err(StartError::Lock)?;
+            #[cfg(test)]
+            if let Some(hook) = AFTER_LOCK.lock().ok().and_then(|mut slot| slot.take()) {
+                hook();
+            }
             let mode_state = prepare_sqlite_dir(&dir)?;
             restrict_node_sqlite(&dir)?;
             let sqlite = open_sqlite_store(&dir)?;
@@ -1536,6 +1548,203 @@ mod tests {
                 ..
             })
         )
+    }
+
+    /// Set in the child process a test that changes the working directory runs in.
+    const CHILD: &str = "TENDER_NODE_TEST_CHILD";
+
+    /// Whether this is `test`'s child process; if not, runs `test` alone in one, which must pass.
+    fn in_child(test: &str) -> bool {
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        let (child, first) = {
+            use std::io::Read as _;
+
+            let _spawning = lock::SPAWNING
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([test, "--exact", "--test-threads=1"])
+                .env(CHILD, "1")
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            // The child may release the locks it shares after `spawn` returns, but before it
+            // runs: its first byte comes after.
+            let mut first = [0; 1];
+            let read = child.stdout.as_mut().unwrap().read(&mut first).unwrap();
+            (child, first[..read].to_vec())
+        };
+        let output = child.wait_with_output().unwrap();
+        let stdout = [first, output.stdout].concat();
+        let stdout = String::from_utf8_lossy(&stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        false
+    }
+
+    /// A fresh directory of this process's for a child test's own trees.
+    fn child_root(test: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("tender-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root.canonicalize().unwrap()
+    }
+
+    /// Starts on `data_dir` with no chain source answering, running `after_lock` between the
+    /// lock and the first open.
+    fn start_moving(
+        data_dir: &str,
+        after_lock: impl FnOnce() + Send + 'static,
+    ) -> Result<Wallet, StartError> {
+        *AFTER_LOCK.lock().unwrap() = Some(Box::new(after_lock));
+        let settings = Settings {
+            esplora_url: "http://127.0.0.1:1".parse().unwrap(),
+            ..settings()
+        };
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(Wallet::start(
+            &settings,
+            &data_dir.parse().unwrap(),
+            vector(),
+            runtime.handle().clone(),
+            unexpected_fail_stop,
+        ))
+    }
+
+    /// Whether the regtest wallet in data dir `under` has LDK Node's database.
+    fn holds_store(under: &std::path::Path) -> bool {
+        under
+            .join("regtest")
+            .join(ldk_node::io::sqlite_store::SQLITE_DB_FILE_NAME)
+            .exists()
+    }
+
+    #[test]
+    fn a_working_directory_changed_after_the_lock_opens_no_other_store() {
+        if !in_child("tests::a_working_directory_changed_after_the_lock_opens_no_other_store") {
+            return;
+        }
+        let root = child_root("cwd-moved");
+        let (x, y) = (root.join("x"), root.join("y"));
+        std::fs::create_dir_all(&x).unwrap();
+        std::fs::create_dir_all(&y).unwrap();
+        let other: DataDir = y.join("w").display().to_string().parse().unwrap();
+        let _other = lock::locked(&other.network_dir(Network::Regtest)).unwrap();
+        std::env::set_current_dir(&x).unwrap();
+        let moved = y.clone();
+        let started = start_moving("w", move || std::env::set_current_dir(moved).unwrap());
+        assert!(refused_with_no_chain_source(&started));
+        assert!(holds_store(&x.join("w")));
+        assert!(!holds_store(&y.join("w")));
+        std::env::set_current_dir(&root).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_link_retargeted_after_the_lock_opens_no_other_store() {
+        if !in_child("tests::a_link_retargeted_after_the_lock_opens_no_other_store") {
+            return;
+        }
+        let root = child_root("link-moved");
+        let (x, y, link) = (root.join("x"), root.join("y"), root.join("link"));
+        std::fs::create_dir_all(&x).unwrap();
+        std::fs::create_dir_all(&y).unwrap();
+        std::os::unix::fs::symlink(&x, &link).unwrap();
+        let other: DataDir = y.join("w").display().to_string().parse().unwrap();
+        let _other = lock::locked(&other.network_dir(Network::Regtest)).unwrap();
+        let (moved, target) = (link.clone(), y.clone());
+        let started = start_moving(&link.join("w").display().to_string(), move || {
+            std::fs::remove_file(&moved).unwrap();
+            std::os::unix::fs::symlink(target, moved).unwrap();
+        });
+        assert!(refused_with_no_chain_source(&started));
+        assert!(holds_store(&x.join("w")));
+        assert!(!holds_store(&y.join("w")));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A directory whose name is not UTF-8, and its sibling named as a lossy display shows it.
+    fn invalid_and_lossy(root: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        use std::os::unix::ffi::OsStrExt;
+
+        let invalid = root.join(std::ffi::OsStr::from_bytes(b"\xff"));
+        let lossy = root.join("\u{fffd}");
+        std::fs::create_dir_all(&invalid).unwrap();
+        std::fs::create_dir_all(&lossy).unwrap();
+        (invalid, lossy)
+    }
+
+    #[test]
+    fn a_relative_data_dir_under_a_working_directory_that_is_not_utf8_is_refused() {
+        if !in_child(
+            "tests::a_relative_data_dir_under_a_working_directory_that_is_not_utf8_is_refused",
+        ) {
+            return;
+        }
+        let root = child_root("cwd-not-utf8");
+        let (invalid, lossy) = invalid_and_lossy(&root);
+        std::env::set_current_dir(&invalid).unwrap();
+        let started = start_moving("w", || {});
+        assert!(
+            matches!(&started, Err(StartError::Lock(LockError::NotUtf8 { path })) if *path == invalid.join("w").join("regtest")),
+            "{:?}",
+            started.err()
+        );
+        assert_eq!(std::fs::read_dir(&invalid).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(&lossy).unwrap().count(), 0);
+        std::env::set_current_dir(&root).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_data_dir_through_a_link_to_a_directory_that_is_not_utf8_is_refused() {
+        if !in_child("tests::a_data_dir_through_a_link_to_a_directory_that_is_not_utf8_is_refused")
+        {
+            return;
+        }
+        let root = child_root("link-not-utf8");
+        let (invalid, lossy) = invalid_and_lossy(&root);
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&invalid, &link).unwrap();
+        let started = start_moving(&link.join("w").display().to_string(), || {});
+        assert!(
+            matches!(&started, Err(StartError::Lock(LockError::NotUtf8 { path })) if *path == invalid.join("w").join("regtest")),
+            "{:?}",
+            started.err()
+        );
+        assert_eq!(
+            std::fs::read_dir(invalid.join("w").join("regtest"))
+                .unwrap()
+                .count(),
+            0
+        );
+        assert_eq!(std::fs::read_dir(&lossy).unwrap().count(), 0);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_relative_data_dir_under_its_lossy_sibling_opens_there_alone() {
+        if !in_child("tests::a_relative_data_dir_under_its_lossy_sibling_opens_there_alone") {
+            return;
+        }
+        let root = child_root("cwd-lossy");
+        let (invalid, lossy) = invalid_and_lossy(&root);
+        std::env::set_current_dir(&lossy).unwrap();
+        let started = start_moving("w", || {});
+        assert!(refused_with_no_chain_source(&started));
+        assert!(holds_store(&lossy.join("w")));
+        assert_eq!(std::fs::read_dir(&invalid).unwrap().count(), 0);
+        std::env::set_current_dir(&root).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// Every file under `dir`, its subdirectories' included.

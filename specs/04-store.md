@@ -366,6 +366,16 @@ existing state (which would trigger an LSP force-close, spec 02).
 - Before opening a local store in `<data_dir>/<network>/`, the local store
   adapter takes a non-blocking exclusive OS file lock (`File::try_lock` /
   `flock(LOCK_EX | LOCK_NB)`) on `wallet.lock`.
+- The lock and every store under it go through one path: a relative data dir
+  is resolved against the working directory once and the network's directory
+  canonicalized once, before the lock, so neither a later change of working
+  directory nor a link retargeted on the path puts another directory's store
+  under this lock. A path that is not UTF-8 is refused, as the absolute path
+  before anything is created and as the canonical one before the lock: LDK
+  Node takes its storage dir as a string. Tender never removes `wallet.lock`;
+  while the wallet runs, the host neither unlinks nor replaces it, renames or
+  replaces no component of the canonical path, and opens the database only
+  under this lock.
 - A locked directory refuses start before reading wallet records or node state,
   naming `wallet.lock`. A start failing before opening the store releases the
   lock; once opened, the lock stays held until process exit (because

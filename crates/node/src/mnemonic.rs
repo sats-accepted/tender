@@ -399,7 +399,10 @@ impl Mnemonic {
     /// The data dir cannot be locked or listed, already holds a mnemonic or anything else, or
     /// the file cannot be written, renamed or synced.
     pub fn write(&self, data_dir: &NetworkDir) -> Result<(), WriteMnemonicError> {
-        let _lock = lock::locked(data_dir).map_err(WriteMnemonicError::Lock)?;
+        let lock::Locked {
+            dir: ref data_dir,
+            file: _lock,
+        } = lock::locked(data_dir).map_err(WriteMnemonicError::Lock)?;
         let list = |source| WriteMnemonicError::List {
             data_dir: data_dir.clone(),
             source,

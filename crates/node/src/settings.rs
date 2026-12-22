@@ -79,11 +79,9 @@ impl AsRef<str> for DataDir {
 impl DataDir {
     /// The directory of `network`'s wallet in the data dir (spec 01, The data dir).
     pub fn network_dir(&self, network: Network) -> NetworkDir {
-        let path = Path::new(&self.0).join(network.dir());
         NetworkDir {
             network,
-            // Both parts are UTF-8, so the display loses nothing.
-            path: path.display().to_string(),
+            path: Path::new(&self.0).join(network.dir()),
         }
     }
 }
@@ -92,18 +90,18 @@ impl DataDir {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NetworkDir {
     network: Network,
-    path: String,
+    path: PathBuf,
 }
 
 impl fmt::Display for NetworkDir {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.path)
+        self.path.display().fmt(f)
     }
 }
 
 impl AsRef<Path> for NetworkDir {
     fn as_ref(&self) -> &Path {
-        Path::new(&self.path)
+        &self.path
     }
 }
 
@@ -114,7 +112,15 @@ impl NetworkDir {
 
     /// The path of the file `name` in the network's directory.
     pub(crate) fn file(&self, name: &str) -> PathBuf {
-        Path::new(&self.path).join(name)
+        self.path.join(name)
+    }
+
+    /// The same network's directory at `path`, such as this one's canonical path.
+    pub(crate) fn at(&self, path: PathBuf) -> Self {
+        Self {
+            network: self.network,
+            path,
+        }
     }
 }
 

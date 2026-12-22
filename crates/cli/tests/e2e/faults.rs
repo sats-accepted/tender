@@ -1,0 +1,368 @@
+//! Spec 01, Failure Modes: the node's fail-stop, driven by store calls the `fault-injection`
+//! build of `tenderd` fails or holds; `just e2e-faults` runs these against that build.
+
+use std::io::Write as _;
+use std::os::unix::net::UnixStream as StdUnixStream;
+
+use super::*;
+
+/// sysexits' `EX_IOERR`, which `tenderd` exits with once its node fail-stops.
+const FAIL_STOP_EXIT: i32 = 74;
+
+/// [`with_a_channel`]'s network and wallet, and the wallet's fault files; refused unless
+/// `just e2e-faults` named the `fault-injection` build of `tenderd`.
+fn faulty_wallet() -> Result<(Project, Wallet, Faults), Box<dyn Error>> {
+    if std::env::var_os(TENDERD_VAR).is_none() {
+        return Err(format!("{TENDERD_VAR} is unset; run with just e2e-faults").into());
+    }
+    let (project, wallet) = with_a_channel()?;
+    let faults = Faults::new(&wallet)?;
+    Ok((project, wallet, faults))
+}
+
+/// Where a wallet's gates signal, and its node's log.
+struct Faults {
+    dir: String,
+    ldk_log: PathBuf,
+}
+
+/// How a fail-stop's cause reads on `tenderd`'s stderr.
+enum Cause<'a> {
+    /// The store call's future was dropped.
+    Cancelled,
+    /// The plan failed the call of `op` on `path`.
+    Injected { op: &'a str, path: &'a str },
+}
+
+impl Faults {
+    fn new(wallet: &Wallet) -> Result<Self, Box<dyn Error>> {
+        let dir = wallet.dirs.data_dir.join("faults");
+        fs::create_dir_all(&dir)?;
+        Ok(Self {
+            dir: dir
+                .to_str()
+                .ok_or("the fault dir is not UTF-8")?
+                .to_string(),
+            ldk_log: wallet.dirs.data_dir.join("regtest").join("ldk_node.log"),
+        })
+    }
+
+    /// The environment that gives `tenderd` `plan`.
+    fn env<'a>(&'a self, plan: &'a str) -> [(&'a str, &'a str); 2] {
+        [("TENDER_FAULTS", plan), ("TENDER_FAULTS_DIR", &self.dir)]
+    }
+
+    /// Waits until a call reaches `gate`.
+    fn parked(&self, gate: &str) -> Result<(), Box<dyn Error>> {
+        let parked = Path::new(&self.dir).join(format!("{gate}.parked"));
+        until(&format!("a call to park at {gate}"), WAIT, || {
+            Ok(parked.exists())
+        })?;
+        Ok(())
+    }
+
+    /// Lets the call held at `gate` reach the store, or fails it.
+    fn release(&self, gate: &str, into_the_store: bool) -> std::io::Result<()> {
+        let release = if into_the_store { "call" } else { "error" };
+        fs::write(
+            Path::new(&self.dir).join(format!("{gate}.release")),
+            release,
+        )
+    }
+
+    /// How long the node's log is, so a run's own lines can be read after it.
+    fn log_len(&self) -> Result<usize, Box<dyn Error>> {
+        Ok(fs::read(&self.ldk_log)?.len())
+    }
+
+    /// Waits for `wallet`'s daemon to exit 74, with the fail-stop of `operation` on `hash`'s
+    /// record and its `cause` last on stderr. With `log_from`, the node logged past that offset
+    /// neither the injected call's failure nor a stop: the handler exits before either.
+    fn fail_stopped(
+        &self,
+        wallet: &mut Wallet,
+        operation: &str,
+        hash: &str,
+        cause: &Cause<'_>,
+        log_from: Option<usize>,
+    ) -> Result<(), Box<dyn Error>> {
+        let status = exited(&mut wallet.daemon, "tenderd", "tenderd to fail-stop")?;
+        let stderr = String::from_utf8_lossy(&fs::read(&wallet.log)?).into_owned();
+        assert_eq!(status.code(), Some(FAIL_STOP_EXIT), "{stderr}");
+        let last = stderr.lines().last().unwrap_or_default();
+        let stopped = format!(
+            "tenderd: error: the node stopped: its {operation} for payment {hash} has an unknown outcome: "
+        );
+        let (reads, failed_path) = match cause {
+            Cause::Cancelled => (
+                "the store call was abandoned before it completed".to_string(),
+                None,
+            ),
+            Cause::Injected { op, path } => (format!("injected fault: {op} {path}"), Some(path)),
+        };
+        assert!(
+            last.starts_with(&stopped) && last.contains(&reads),
+            "{stderr}"
+        );
+        if let Some(from) = log_from {
+            let log = fs::read(&self.ldk_log)?;
+            let appended = String::from_utf8_lossy(log.get(from..).unwrap_or_default());
+            let failed = failed_path.map(|path| format!("for key {path} failed"));
+            assert!(
+                !appended.contains("Shutting down LDK Node")
+                    && failed.is_none_or(|failed| !appended.contains(&failed)),
+                "{appended}"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// An invoice of the payer's for `amount`, and its payment hash.
+fn payer_invoice(project: &Project, amount: &str) -> Result<(String, String), Box<dyn Error>> {
+    let invoice = project.node("payer", &["bolt11-receive", amount])?;
+    let invoice = invoice
+        .get("invoice")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("the payer gave no invoice")?
+        .to_string();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
+    let hash = scan(&invoice, Network::Regtest, now)?
+        .invoice()
+        .payment_hash()
+        .to_string();
+    Ok((invoice, hash))
+}
+
+/// Past the wallet's 49,500 sat, so LDK finds no route and refuses the send as it takes it.
+const PAST_THE_BALANCE: &str = "100000sat";
+
+/// Sends to the payer's hold invoice for [`HELD_HASH`], and waits until the payer holds it.
+fn held_send(project: &Project, wallet: &Wallet) -> Result<String, Box<dyn Error>> {
+    let held = project.node("payer", &["bolt11-receive-for-hash", HELD_HASH, "1000sat"])?;
+    let held = held
+        .get("invoice")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("the payer gave no invoice")?
+        .to_string();
+    let (status, _, sent) = wallet.api_post("/payments", &serde_json::json!({ "bolt11": held }))?;
+    assert_eq!(status, StatusCode::CREATED, "{sent}");
+    let mut held_id = None;
+    until("the payer to hold the send", WAIT, || {
+        held_id = held_by_payer(project).ok();
+        Ok(held_id.is_some())
+    })?;
+    held_id.ok_or_else(|| "the payer holds no send".into())
+}
+
+/// Stops `wallet`'s daemon with SIGTERM, as a service manager does, and waits for it.
+fn terminated(wallet: &mut Wallet) -> Result<ExitStatus, Box<dyn Error>> {
+    kill_process(Pid::from_child(&wallet.daemon.0), Signal::TERM)?;
+    exited(&mut wallet.daemon, "tenderd", "tenderd to stop")
+}
+
+#[test]
+#[ignore = "needs Docker, just images and the fault-injection tenderd; run with just e2e-faults"]
+fn a_failed_rollback_write_exits_74_and_a_later_build_releases_the_send()
+-> Result<(), Box<dyn Error>> {
+    let (project, mut wallet, faults) = faulty_wallet()?;
+    let (invoice, hash) = payer_invoice(&project, PAST_THE_BALANCE)?;
+    let record = format!("payments//{hash}");
+    // The reserve writes the record Pending, then the rollback writes it Failed.
+    let plan = format!("write {record} 2 fail");
+    wallet.restart(&project, &faults.env(&plan))?;
+    let from = faults.log_len()?;
+    let posted = wallet.api_post("/payments", &serde_json::json!({ "bolt11": invoice }));
+    assert!(posted.is_err(), "the daemon answered: {posted:?}");
+    let write = Cause::Injected {
+        op: "write",
+        path: &record,
+    };
+    faults.fail_stopped(&mut wallet, "rollback write", &hash, &write, Some(from))?;
+
+    // The record is still Pending at attempt 0 with nothing in LDK, which the build fails.
+    let plan = format!("write {record} 1 fail");
+    let from = faults.log_len()?;
+    let stderr = fs::OpenOptions::new().append(true).open(&wallet.log)?;
+    wallet.spawn_again(&project, stderr.into(), &faults.env(&plan))?;
+    faults.fail_stopped(
+        &mut wallet,
+        "build reconcile write",
+        &hash,
+        &write,
+        Some(from),
+    )?;
+
+    wallet.start_again(&project, &[])?;
+    let failed = wallet.api_get::<tender_api::Payment>(&format!("/payments/{hash}"))?;
+    assert_eq!(
+        (failed.state, failed.failure.map(|failure| failure.reason)),
+        (
+            tender_api::PaymentState::Failed,
+            Some("unknown".to_string())
+        )
+    );
+    // Spec 01: a retry's own refusal is recorded with its reason.
+    let (status, _, refused) =
+        wallet.api_post("/payments", &serde_json::json!({ "bolt11": invoice }))?;
+    assert_eq!(
+        (
+            status,
+            refused.get("type").and_then(serde_json::Value::as_str)
+        ),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Some("/problems/send-refused")
+        ),
+        "{refused}"
+    );
+    let failed = wallet.api_get::<tender_api::Payment>(&format!("/payments/{hash}"))?;
+    assert_eq!(
+        (failed.state, failed.failure.map(|failure| failure.reason)),
+        (
+            tender_api::PaymentState::Failed,
+            Some("route_not_found".to_string())
+        )
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs Docker, just images and the fault-injection tenderd; run with just e2e-faults"]
+fn a_failure_write_that_fails_as_the_node_starts_exits_74() -> Result<(), Box<dyn Error>> {
+    let (project, mut wallet, faults) = faulty_wallet()?;
+    let held_id = held_send(&project, &wallet)?;
+    let record = format!("payments//{HELD_HASH}");
+    // The failure LDK reports is the record's first write in this run.
+    let plan = format!("write {record} 1 gate:r2");
+    wallet.restart(&project, &faults.env(&plan))?;
+    project.node("payer", &["bolt11-fail-for-id", &held_id])?;
+    faults.parked("r2")?;
+    // Killed with the failure unrecorded, so the next start handles it again.
+    wallet.daemon.stop();
+
+    let plan = format!("write {record} 1 fail");
+    let from = faults.log_len()?;
+    let stderr = fs::OpenOptions::new().append(true).open(&wallet.log)?;
+    wallet.spawn_again(&project, stderr.into(), &faults.env(&plan))?;
+    let write = Cause::Injected {
+        op: "write",
+        path: &record,
+    };
+    faults.fail_stopped(
+        &mut wallet,
+        "payment failure write",
+        HELD_HASH,
+        &write,
+        Some(from),
+    )
+}
+
+#[test]
+#[ignore = "needs Docker, just images and the fault-injection tenderd; run with just e2e-faults"]
+fn a_failure_write_its_stop_abandons_exits_74_as_cancelled() -> Result<(), Box<dyn Error>> {
+    let (project, mut wallet, faults) = faulty_wallet()?;
+    let held_id = held_send(&project, &wallet)?;
+    let plan = format!("write payments//{HELD_HASH} 1 gate:r2");
+    // One worker, so the stop's abort of the event handler runs before `main` is woken.
+    let env = faults.env(&plan);
+    let limits = [env[0], env[1], ("TOKIO_WORKER_THREADS", "1")];
+    wallet.restart(&project, &limits)?;
+    project.node("payer", &["bolt11-fail-for-id", &held_id])?;
+    faults.parked("r2")?;
+    // The stop waits out its 30 s timeout on the held write, then aborts it.
+    kill_process(Pid::from_child(&wallet.daemon.0), Signal::TERM)?;
+    faults.fail_stopped(
+        &mut wallet,
+        "payment failure write",
+        HELD_HASH,
+        &Cause::Cancelled,
+        None,
+    )
+}
+
+#[test]
+#[ignore = "needs Docker, just images and the fault-injection tenderd; run with just e2e-faults"]
+fn a_rollback_write_failing_while_the_only_worker_is_held_exits_74() -> Result<(), Box<dyn Error>> {
+    let (project, mut wallet, faults) = faulty_wallet()?;
+    let (invoice, hash) = payer_invoice(&project, PAST_THE_BALANCE)?;
+    let record = format!("payments//{hash}");
+    let plan = format!("write {record} 2 gate:r1");
+    let env = faults.env(&plan);
+    let limits = [env[0], env[1], ("TOKIO_WORKER_THREADS", "1")];
+    wallet.restart(&project, &limits)?;
+    let _paying = wallet.spawn(&["pay", &invoice])?;
+    faults.parked("r1")?;
+    // The send's rollback waits on a blocking thread; this request holds the only worker.
+    let mut blocking = StdUnixStream::connect(&wallet.dirs.socket)?;
+    blocking
+        .write_all(b"POST /faults/block HTTP/1.1\r\nHost: tenderd\r\nContent-Length: 0\r\n\r\n")?;
+    faults.parked("block")?;
+    let from = faults.log_len()?;
+    faults.release("r1", false)?;
+    let write = Cause::Injected {
+        op: "write",
+        path: &record,
+    };
+    faults.fail_stopped(&mut wallet, "rollback write", &hash, &write, Some(from))
+}
+
+#[test]
+#[ignore = "needs Docker, just images and the fault-injection tenderd; run with just e2e-faults"]
+fn a_fail_stop_with_stderr_closed_still_exits_74() -> Result<(), Box<dyn Error>> {
+    let (project, mut wallet, faults) = faulty_wallet()?;
+    let (invoice, hash) = payer_invoice(&project, PAST_THE_BALANCE)?;
+    let plan = format!("write payments//{hash} 2 fail");
+    let stopped = terminated(&mut wallet)?;
+    assert!(stopped.success(), "tenderd stopped with {stopped}");
+    wallet.spawn_again(&project, Stdio::piped(), &faults.env(&plan))?;
+    serving(&mut wallet.daemon, &wallet.dirs, &wallet.log)?;
+    drop(wallet.daemon.0.stderr.take());
+    let posted = wallet.api_post("/payments", &serde_json::json!({ "bolt11": invoice }));
+    assert!(posted.is_err(), "the daemon answered: {posted:?}");
+    let status = exited(&mut wallet.daemon, "tenderd", "tenderd to fail-stop")?;
+    assert_eq!(status.code(), Some(FAIL_STOP_EXIT));
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs Docker, just images and the fault-injection tenderd; run with just e2e-faults"]
+fn a_failed_publish_or_cold_tombstone_read_is_record_failed_and_the_daemon_serves_on()
+-> Result<(), Box<dyn Error>> {
+    let (project, mut wallet, faults) = faulty_wallet()?;
+    let (refused, refused_hash) = payer_invoice(&project, PAST_THE_BALANCE)?;
+    let (fresh, fresh_hash) = payer_invoice(&project, "1000sat")?;
+    // The rollback's event publish, then the reserve's read of a tombstone it has not cached.
+    let plan = format!("write //events 1 fail; read outbound_tombstones//{fresh_hash} 1 fail");
+    wallet.restart(&project, &faults.env(&plan))?;
+    for (invoice, hash) in [(&refused, &refused_hash), (&fresh, &fresh_hash)] {
+        let (status, _, problem) =
+            wallet.api_post("/payments", &serde_json::json!({ "bolt11": invoice }))?;
+        assert_eq!(
+            (
+                status,
+                problem.get("type").and_then(serde_json::Value::as_str)
+            ),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Some("/problems/record-failed")
+            ),
+            "{hash}: {problem}"
+        );
+        assert!(status_of(&mut wallet)?.is_none(), "{hash}: tenderd exited");
+    }
+    let failed = wallet.api_get::<tender_api::Payment>(&format!("/payments/{refused_hash}"))?;
+    assert_eq!(failed.state, tender_api::PaymentState::Failed);
+    let (status, _, _) = wallet.api(
+        Method::GET,
+        &format!("/payments/{fresh_hash}"),
+        Bytes::new(),
+    )?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    Ok(())
+}
+
+/// Whether `wallet`'s daemon has exited, and how.
+fn status_of(wallet: &mut Wallet) -> Result<Option<ExitStatus>, Box<dyn Error>> {
+    Ok(status(&mut wallet.daemon, "tenderd")?)
+}

@@ -103,6 +103,7 @@ Everything runs in the Nix dev shell (`nix develop`), through `just`:
 just pre-commit # fast local commit gate (run by the pre-commit hook)
 just check      # full hermetic validation and merge gate
 just e2e        # end-to-end scenarios, each on a regtest network in Docker
+just e2e-faults # the node's fail-stop scenarios, against a tenderd built with fault-injection
 ```
 
 To drive a wallet by hand on a regtest network of its own:

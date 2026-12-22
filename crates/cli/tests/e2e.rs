@@ -135,6 +135,39 @@ impl Wallet {
         Ok(())
     }
 
+    /// Starts `tenderd` again once the last one has exited, with `limits` in its environment,
+    /// its stderr to `stderr`, and returns it without waiting for it to serve.
+    fn spawn_again(
+        &mut self,
+        project: &Project,
+        stderr: Stdio,
+        limits: &[(&str, &str)],
+    ) -> Result<(), Box<dyn Error>> {
+        // A daemon that exited without draining left its socket behind.
+        let _ = fs::remove_file(&self.dirs.socket);
+        self.daemon = spawn_tenderd(
+            project,
+            &self.lsp_id,
+            &self.rgs_url,
+            &self.dirs,
+            stderr,
+            limits,
+        )?;
+        Ok(())
+    }
+
+    /// Starts `tenderd` again once the last one has exited, with `limits` in its environment,
+    /// and waits until it serves.
+    fn start_again(
+        &mut self,
+        project: &Project,
+        limits: &[(&str, &str)],
+    ) -> Result<(), Box<dyn Error>> {
+        let stderr = fs::OpenOptions::new().append(true).open(&self.log)?;
+        self.spawn_again(project, stderr.into(), limits)?;
+        serving(&mut self.daemon, &self.dirs, &self.log)
+    }
+
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_tender"));
         command.env("TENDER_SOCKET", &self.dirs.socket).args(args);
@@ -370,22 +403,28 @@ impl EventStream {
     }
 }
 
-/// `just e2e` builds it beside the CLI.
+/// The `tenderd` [`TENDERD_VAR`] names, else the one `just e2e` builds beside the CLI.
 fn tenderd() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_tender")).with_file_name("tenderd")
+    std::env::var_os(TENDERD_VAR).map_or_else(
+        || PathBuf::from(env!("CARGO_BIN_EXE_tender")).with_file_name("tenderd"),
+        PathBuf::from,
+    )
 }
 
-/// Starts `tenderd` on `project` and the wallet in `dirs`, with snapshots from `rgs_url`,
-/// logging to `log`, with `limits` in its environment, and waits until it serves its socket.
-fn start(
+/// Names the `tenderd` to run: `just e2e-faults` sets it to its `fault-injection` build.
+const TENDERD_VAR: &str = "TENDER_E2E_TENDERD";
+
+/// Spawns `tenderd` on `project` and the wallet in `dirs`, with snapshots from `rgs_url`, its
+/// stderr to `stderr`, with `limits` in its environment.
+fn spawn_tenderd(
     project: &Project,
     lsp_id: &str,
     rgs_url: &str,
     dirs: &Dirs,
-    log: &Path,
+    stderr: Stdio,
     limits: &[(&str, &str)],
 ) -> Result<Running, Box<dyn Error>> {
-    let mut daemon = Running(
+    Ok(Running(
         Command::new(tenderd())
             .env("TENDER_NETWORK", "regtest")
             .env("TENDER_DATA_DIR", &dirs.data_dir)
@@ -399,19 +438,40 @@ fn start(
             .env("TENDER_ONCHAIN_SYNC_INTERVAL_SECS", "10")
             .env("TENDER_SOCKET", &dirs.socket)
             .envs(limits.iter().copied())
-            .stderr(fs::OpenOptions::new().append(true).open(log)?)
+            .stderr(stderr)
             .spawn()?,
-    );
+    ))
+}
+
+/// Starts `tenderd` on `project` and the wallet in `dirs`, with snapshots from `rgs_url`,
+/// logging to `log`, with `limits` in its environment, and waits until it serves its socket.
+fn start(
+    project: &Project,
+    lsp_id: &str,
+    rgs_url: &str,
+    dirs: &Dirs,
+    log: &Path,
+    limits: &[(&str, &str)],
+) -> Result<Running, Box<dyn Error>> {
+    let stderr = fs::OpenOptions::new().append(true).open(log)?;
+    let mut daemon = spawn_tenderd(project, lsp_id, rgs_url, dirs, stderr.into(), limits)?;
+    serving(&mut daemon, dirs, log)?;
+    Ok(daemon)
+}
+
+/// Waits until `daemon` serves its socket in `dirs`, failing with its stderr in `log` if it
+/// exits first.
+fn serving(daemon: &mut Running, dirs: &Dirs, log: &Path) -> Result<(), Box<dyn Error>> {
     let mut died = None;
     until("tenderd to serve its socket", WAIT, || {
-        died = status(&mut daemon, "tenderd")?;
+        died = status(daemon, "tenderd")?;
         Ok(died.is_some() || dirs.socket.exists())
     })?;
     if let Some(status) = died {
         let stderr = String::from_utf8_lossy(&fs::read(log)?).into_owned();
         return Err(format!("tenderd exited {status}: {stderr}").into());
     }
-    Ok(daemon)
+    Ok(())
 }
 
 /// Waits up to `WAIT` for `running`, the process `command`, to exit.
@@ -433,6 +493,9 @@ fn status(
             source,
         })
 }
+
+#[path = "e2e/faults.rs"]
+mod faults;
 
 /// The daemon, or a wallet command left running, killed if the test ends before it does: a
 /// receive waits for its payment without end.
@@ -1173,6 +1236,26 @@ fn with_the_rgs_server_down_a_cold_start_receives_and_a_send_no_hint_reaches_nam
     assert!(
         refused.contains("/problems/no-snapshot") && refused.contains(rgs_url),
         "{refused}"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs Docker and just images; run with just e2e"]
+fn a_default_tenderd_serves_no_fault_route() -> Result<(), Box<dyn Error>> {
+    let project = Project::up()?;
+    project.bootstrap()?;
+    let lsp_id = project.lsp_id()?;
+    // No RGS server: nothing listens on port 1.
+    let wallet = Wallet::new(&project, &lsp_id, "http://127.0.0.1:1", &[])?;
+    let (status, _, problem) = wallet.api_post("/faults/block", &serde_json::json!({}))?;
+    assert_eq!(
+        (
+            status,
+            problem.get("type").and_then(serde_json::Value::as_str)
+        ),
+        (StatusCode::NOT_FOUND, Some("/problems/not-found")),
+        "{problem}"
     );
     Ok(())
 }

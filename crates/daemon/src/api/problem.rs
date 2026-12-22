@@ -121,6 +121,7 @@ pub(super) enum WalletProblem {
     ExpiryTooLong {
         longest_expiry: Duration,
     },
+    FailStopped,
     InvoiceExpired,
     InvoiceFailed,
     InvoiceUnreadable,
@@ -181,6 +182,7 @@ impl WalletProblem {
             Self::DescriptionTooLong => "description-too-long",
             Self::EventsEnded => "events-ended",
             Self::ExpiryTooLong { .. } => "expiry-too-long",
+            Self::FailStopped => "fail-stopped",
             Self::InvoiceExpired => "invoice-expired",
             Self::InvoiceFailed => "invoice-failed",
             Self::InvoiceUnreadable => "invoice-unreadable",
@@ -221,6 +223,7 @@ impl WalletProblem {
             Self::DescriptionTooLong => "The description does not fit in an invoice",
             Self::EventsEnded => "The wallet's events have ended",
             Self::ExpiryTooLong { .. } => "The invoice would outlast the LSP's quotes",
+            Self::FailStopped => "The node stopped after a write it cannot confirm",
             Self::InvoiceExpired => "The invoice has expired",
             Self::InvoiceFailed => "Making the invoice failed",
             Self::InvoiceUnreadable => "The invoice's record cannot be read",
@@ -285,6 +288,11 @@ impl WalletProblem {
             Self::ExpiryTooLong { .. } => {
                 "The receive needs inbound liquidity, and the LSP's quotes back an invoice of at \
                  most `longest_expiry_secs`; ask for a shorter `expiry_secs`."
+            }
+            Self::FailStopped => {
+                "A write to the node's payment store has an unknown outcome, so the node refuses \
+                 every send until the daemon restarts; its causes say which write. Ask again \
+                 once the daemon has restarted."
             }
             Self::InvoiceExpired => "Ask the payee for a new invoice.",
             Self::InvoiceFailed => "The node could not make the invoice; its causes say why.",
@@ -374,6 +382,7 @@ impl WalletProblem {
             | Self::ClockBeforeEpoch
             | Self::DescriptionTooLong
             | Self::EventsEnded
+            | Self::FailStopped
             | Self::InvoiceExpired
             | Self::InvoiceFailed
             | Self::InvoiceUnreadable
@@ -445,6 +454,7 @@ impl WalletProblem {
             | Self::DescriptionTooLong
             | Self::EventsEnded
             | Self::ExpiryTooLong { .. }
+            | Self::FailStopped
             | Self::InvoiceExpired
             | Self::InvoiceFailed
             | Self::InvoiceUnreadable
@@ -775,7 +785,8 @@ fn pay_problem(error: &PayError) -> WalletProblem {
             payment_hash: *payment_hash,
         },
         PayError::Expired { .. } => WalletProblem::InvoiceExpired,
-        PayError::Kv(_) => WalletProblem::RecordFailed,
+        PayError::FailStopped { .. } => WalletProblem::FailStopped,
+        PayError::Kv(_) | PayError::RecordFailed { .. } => WalletProblem::RecordFailed,
         PayError::NoChannel { .. } => WalletProblem::NoChannel,
         PayError::NoSnapshot { .. } => WalletProblem::NoSnapshot,
         PayError::NotRunning { .. } | PayError::ReadShutdown { .. } | PayError::Shutdown { .. } => {
@@ -1092,7 +1103,7 @@ mod tests {
         );
 
         // LDK Node's `Node::payment` checks no running state and fails only as `PersistenceFailed`
-        // (`1567da0` `src/lib.rs:3162-3164`, `src/data_store.rs:634-717`).
+        // (`c7cb3aa` `src/lib.rs:3199-3201`, `src/data_store.rs:453-458`, `:817-899`).
         let unchecked = ParseInvoiceError::Unchecked {
             expired: expired(),
             source: Box::new(PayError::Payment {
@@ -1115,6 +1126,68 @@ mod tests {
                     "Failed to persist data.".to_string(),
                 ]
             )
+        );
+    }
+
+    fn fail_stopped() -> PayError {
+        PayError::FailStopped {
+            payment_hash: HASH,
+            stop: Box::new(tender_node::FailStop {
+                operation: ldk_node::FailStopOperation::ReserveWrite,
+                payment_id: ldk_node::lightning::ln::channelmanager::PaymentId(HASH.0),
+                cause: ldk_node::FailStopCause::Io {
+                    kind: ldk_node::lightning::io::ErrorKind::Other,
+                    message: "disk".to_string(),
+                },
+            }),
+        }
+    }
+
+    #[test]
+    fn a_fail_stopped_send_is_unavailable_and_names_the_write_and_its_cause() {
+        let details = Problem::from(fail_stopped()).details();
+        assert_eq!(
+            (details.status, details.kind.as_str(), details.causes),
+            (
+                503,
+                "/problems/fail-stopped",
+                vec![
+                    format!("sending payment {HASH}"),
+                    format!(
+                        "the node stopped: its reservation write for payment {} has an unknown \
+                         outcome",
+                        "07".repeat(32)
+                    ),
+                    "disk (Other)".to_string(),
+                ]
+            )
+        );
+    }
+
+    #[test]
+    fn an_expired_text_on_a_fail_stopped_node_is_unavailable_not_a_conflict() {
+        let unchecked = ParseInvoiceError::Unchecked {
+            expired: expired(),
+            source: Box::new(fail_stopped()),
+        };
+        let details = Problem::from(unchecked).details();
+        assert_eq!(
+            (details.status, details.kind.as_str()),
+            (503, "/problems/fail-stopped")
+        );
+    }
+
+    #[test]
+    fn a_store_failure_at_a_send_is_record_failed() {
+        let details = Problem::from(PayError::RecordFailed {
+            payment_hash: HASH,
+            max_fee: tender_node::MaxRoutingFee(Msat(1)),
+            source: NodeError::PersistenceFailed,
+        })
+        .details();
+        assert_eq!(
+            (details.status, details.kind.as_str()),
+            (500, "/problems/record-failed")
         );
     }
 

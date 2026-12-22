@@ -109,9 +109,15 @@ mod tests {
         let handle = runtime.handle().clone();
         runtime.block_on(async move {
             let wallet = Arc::new(
-                Wallet::start(&settings, &data_dir, mnemonic, handle)
-                    .await
-                    .unwrap(),
+                Wallet::start(
+                    &settings,
+                    &data_dir,
+                    mnemonic,
+                    handle,
+                    crate::unexpected_fail_stop,
+                )
+                .await
+                .unwrap(),
             );
             let (_stop_tx, stop_rx) = watch::channel(false);
             let (served, mut released) = Served::new(Arc::clone(&wallet), stop_rx);

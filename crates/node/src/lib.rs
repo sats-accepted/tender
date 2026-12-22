@@ -49,7 +49,7 @@ pub use ldk_node::lightning_invoice::{
 };
 pub use ldk_node::lightning_types::payment::PaymentHash;
 pub use ldk_node::logger::LogLevel;
-pub use ldk_node::{BuildError, NodeError, bip39, bitcoin, io};
+pub use ldk_node::{BuildError, FailStop, NodeError, bip39, bitcoin, io};
 use ldk_node::{Builder, ChannelDetails, Node};
 pub use lock::LockError;
 pub use mnemonic::{
@@ -478,6 +478,10 @@ struct Started {
 }
 
 /// Initializes `tender`, builds LDK Node, runs exclusive startup repair, and starts the node.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each start passes its own store and store-mode hook, and the host its handler"
+)]
 fn build_and_start<S: PaginatedKVStore + Send + Sync + 'static>(
     settings: &Settings,
     storage_dir_path: Option<&NetworkDir>,
@@ -486,6 +490,7 @@ fn build_and_start<S: PaginatedKVStore + Send + Sync + 'static>(
     kv_store: S,
     store_mode_ready: bool,
     after_schema: impl FnOnce() -> Result<(), StartError>,
+    fail_stop: impl Fn(&FailStop) + Send + Sync + 'static,
 ) -> Result<Started, StartError> {
     let (shared, kv) = SharedStore::pair(kv_store);
     runtime
@@ -498,6 +503,7 @@ fn build_and_start<S: PaginatedKVStore + Send + Sync + 'static>(
     };
     let mut builder = Builder::from_config(config(settings, storage_dir_path));
     builder.set_runtime(runtime.clone()).map_err(refused)?;
+    builder.set_fail_stop_handler(fail_stop);
     match &settings.log {
         LogSink::Facade => {
             builder.set_log_facade_logger();
@@ -579,6 +585,13 @@ impl Wallet {
     /// `ldk_node_data.sqlite`; once LDK Node's SQLite store is open, it holds the lock until the
     /// process ends.
     ///
+    /// `fail_stop` is called once if a write to the node's payment store has an unknown outcome:
+    /// the node then refuses every send with [`PayError::FailStopped`] and stops itself, and only
+    /// a new start recovers. It runs in the thread whose write failed, before that thread logs,
+    /// possibly under a payment lock or in a `Drop` impl, so it must return or exit the process
+    /// without blocking and must not call into the wallet. A panic in it is caught, unless that
+    /// thread is already unwinding, when the process aborts.
+    ///
     /// # Errors
     ///
     /// The runtime is not multi-threaded or shuts down, the data dir cannot be created, made
@@ -593,6 +606,7 @@ impl Wallet {
         data_dir: &DataDir,
         mnemonic: Mnemonic,
         runtime: Handle,
+        fail_stop: impl Fn(&FailStop) + Send + Sync + 'static,
     ) -> Result<Self, StartError> {
         let dir = data_dir.network_dir(settings.network);
         Self::launched(settings, runtime, move |settings, handle| {
@@ -610,6 +624,7 @@ impl Wallet {
                 sqlite,
                 mode_state == StoreModeState::Ready,
                 || promote_sqlite_ready(&dir, mode_state),
+                fail_stop,
             )
         })
         .await
@@ -624,6 +639,13 @@ impl Wallet {
     /// Takes and opens no data dir, lock file, or SQLite database, and requires an explicit
     /// [`LogSink`] (`LogSink::Facade` or `LogSink::File` with a path).
     ///
+    /// `fail_stop` is called once if a write to the node's payment store has an unknown outcome:
+    /// the node then refuses every send with [`PayError::FailStopped`] and stops itself, and only
+    /// a new start recovers. It runs in the thread whose write failed, before that thread logs,
+    /// possibly under a payment lock or in a `Drop` impl, so it must return or exit the process
+    /// without blocking and must not call into the wallet. A panic in it is caught, unless that
+    /// thread is already unwinding, when the process aborts.
+    ///
     /// # Errors
     ///
     /// `settings.log` is `LogSink::File` with no path, the runtime is not multi-threaded or
@@ -634,12 +656,22 @@ impl Wallet {
         mnemonic: Mnemonic,
         store: S,
         runtime: Handle,
+        fail_stop: impl Fn(&FailStop) + Send + Sync + 'static,
     ) -> Result<Self, StartError> {
         if matches!(settings.log, LogSink::File { path: None, .. }) {
             return Err(StartError::DefaultLogSinkWithStore);
         }
         Self::launched(settings, runtime, move |settings, handle| {
-            build_and_start(settings, None, &mnemonic, &handle, store, false, || Ok(()))
+            build_and_start(
+                settings,
+                None,
+                &mnemonic,
+                &handle,
+                store,
+                false,
+                || Ok(()),
+                fail_stop,
+            )
         })
         .await
     }
@@ -819,6 +851,14 @@ mod tests {
     use super::*;
     use crate::temp_data_dir::TempDataDir;
 
+    /// The handler these tests start with: none fails a payment-store write.
+    #[expect(clippy::disallowed_macros, reason = "a test's report before it aborts")]
+    fn unexpected_fail_stop(stop: &FailStop) {
+        eprintln!("unexpected fail-stop: {stop}: {}", stop.cause);
+        // The node catches a panic in its handler, which would let the test pass.
+        std::process::abort();
+    }
+
     fn settings() -> Settings {
         Settings {
             network: Network::Regtest,
@@ -959,6 +999,7 @@ mod tests {
             &data_dir,
             vector(),
             runtime.handle().clone(),
+            unexpected_fail_stop,
         ));
         assert!(matches!(
             started,
@@ -979,6 +1020,7 @@ mod tests {
             &dir.data_dir(),
             vector(),
             runtime.handle().clone(),
+            unexpected_fail_stop,
         ));
         let lock_file = dir.0.file(lock::LOCK_FILE).display().to_string();
         assert!(
@@ -1004,6 +1046,7 @@ mod tests {
             &dir.data_dir(),
             vector(),
             runtime.handle().clone(),
+            unexpected_fail_stop,
         ));
         assert!(matches!(started, Err(StartError::NodeStoreMode { .. })));
         assert!(lock::locked(&dir.0).is_ok());
@@ -1047,6 +1090,7 @@ mod tests {
             &dir.data_dir(),
             vector(),
             runtime.handle().clone(),
+            unexpected_fail_stop,
         ));
         assert!(matches!(
             started,
@@ -1072,6 +1116,7 @@ mod tests {
             &dir.data_dir(),
             vector(),
             runtime.handle().clone(),
+            unexpected_fail_stop,
         ));
         assert!(refused_with_no_chain_source(&started));
         assert!(matches!(lock::locked(&dir.0), Err(LockError::InUse { .. })));
@@ -1104,6 +1149,7 @@ mod tests {
             &dir.data_dir(),
             vector(),
             runtime.handle().clone(),
+            unexpected_fail_stop,
         ));
         assert!(matches!(
             started,
@@ -1171,6 +1217,7 @@ mod tests {
             &dir.data_dir(),
             vector(),
             runtime.handle().clone(),
+            unexpected_fail_stop,
         ));
         assert!(matches!(
             started,
@@ -1213,6 +1260,7 @@ mod tests {
                 &dir.data_dir(),
                 vector(),
                 runtime.handle().clone(),
+                unexpected_fail_stop,
             )
             .await;
             assert!(refused_with_no_chain_source(&started));
@@ -1244,6 +1292,7 @@ mod tests {
             &dir.data_dir(),
             vector(),
             runtime.handle().clone(),
+            unexpected_fail_stop,
         ));
         assert!(matches!(
             started,
@@ -1280,6 +1329,7 @@ mod tests {
             &dir.data_dir(),
             vector(),
             runtime.handle().clone(),
+            unexpected_fail_stop,
         ));
         let sqlite_path = dir.0.file(ldk_node::io::sqlite_store::SQLITE_DB_FILE_NAME);
         assert!(matches!(
@@ -1317,6 +1367,7 @@ mod tests {
                 &dir.data_dir(),
                 vector(),
                 runtime.handle().clone(),
+                unexpected_fail_stop,
             )
             .await;
             assert!(refused_with_no_chain_source(&started));
@@ -1342,6 +1393,7 @@ mod tests {
             &dir.data_dir(),
             vector(),
             runtime.handle().clone(),
+            unexpected_fail_stop,
         ));
         assert!(matches!(
             started,
@@ -1378,6 +1430,7 @@ mod tests {
                 &dir.data_dir(),
                 vector(),
                 runtime.handle().clone(),
+                unexpected_fail_stop,
             )
             .await;
             assert!(refused_with_no_chain_source(&started));
@@ -1516,6 +1569,7 @@ mod tests {
                 &dir.data_dir(),
                 created,
                 runtime.handle().clone(),
+                unexpected_fail_stop,
             )
             .await;
             assert!(refused_with_no_chain_source(&started));
@@ -1535,7 +1589,12 @@ mod tests {
             .into_iter()
             .filter(|path| path != &dir.0.file(mnemonic::FILE))
             .filter(|path| {
-                let bytes = std::fs::read(path).unwrap();
+                // SQLite deletes `-wal` at its last close, which LDK Node's fail-stop thread can
+                // run after the start returns (fork `c7cb3aa` `src/lib.rs:3621-3660`).
+                let bytes = match std::fs::read(path) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
+                    read => read.unwrap(),
+                };
                 secrets.iter().any(|secret| {
                     bytes
                         .windows(secret.len())
@@ -1645,6 +1704,7 @@ mod tests {
             vector(),
             PaginatedKVStoreSyncWrapper(Arc::clone(&memory)),
             runtime.handle().clone(),
+            unexpected_fail_stop,
         ));
         assert!(matches!(started, Err(StartError::DefaultLogSinkWithStore)));
         assert_eq!(
@@ -1676,6 +1736,7 @@ mod tests {
             vector(),
             PaginatedKVStoreSyncWrapper(Arc::clone(&memory)),
             runtime.handle().clone(),
+            unexpected_fail_stop,
         ));
         assert!(refused_with_no_chain_source(&started));
         assert!(custom_log.exists());
@@ -1701,6 +1762,7 @@ mod tests {
                 vector(),
                 PaginatedKVStoreSyncWrapper(Arc::clone(&memory)),
                 runtime.handle().clone(),
+                unexpected_fail_stop,
             )
             .await;
             assert!(refused_with_no_chain_source(&started));
@@ -1908,6 +1970,7 @@ mod tests {
                 vector(),
                 PaginatedKVStoreSyncWrapper(Arc::clone(&memory)),
                 handle,
+                unexpected_fail_stop,
             )
             .await
             .unwrap();
@@ -1950,6 +2013,7 @@ mod tests {
                 vector(),
                 PaginatedKVStoreSyncWrapper(Arc::new(Memory::default())),
                 handle.clone(),
+                unexpected_fail_stop,
             )
             .await;
             assert!(matches!(
@@ -1964,6 +2028,7 @@ mod tests {
                 vector(),
                 PaginatedKVStoreSyncWrapper(Arc::new(Memory::default())),
                 handle.clone(),
+                unexpected_fail_stop,
             )
             .await
             .unwrap();
@@ -1993,6 +2058,7 @@ mod tests {
                 vector(),
                 PaginatedKVStoreSyncWrapper(Arc::new(Memory::default())),
                 handle.clone(),
+                unexpected_fail_stop,
             )
             .await;
             assert!(matches!(
@@ -2007,6 +2073,7 @@ mod tests {
                 vector(),
                 PaginatedKVStoreSyncWrapper(Arc::new(Memory::default())),
                 handle.clone(),
+                unexpected_fail_stop,
             )
             .await
             .unwrap();
@@ -2087,6 +2154,7 @@ mod tests {
             vector(),
             PaginatedKVStoreSyncWrapper(Arc::clone(&memory)),
             runtime.handle().clone(),
+            unexpected_fail_stop,
         ));
         assert!(refused_with_no_chain_source(&started));
         for key in [&orphan_key, &expired_key] {
@@ -2189,6 +2257,7 @@ mod tests {
             vector(),
             PaginatedKVStoreSyncWrapper(Arc::new(FailOpenInvoicesList(memory))),
             runtime.handle().clone(),
+            unexpected_fail_stop,
         ));
         assert!(matches!(
             started,
@@ -2216,6 +2285,7 @@ mod tests {
             vector(),
             PaginatedKVStoreSyncWrapper(Arc::clone(&memory)),
             runtime.handle().clone(),
+            unexpected_fail_stop,
         ));
         assert!(matches!(
             started,
@@ -2252,6 +2322,7 @@ mod tests {
                 &dir.data_dir(),
                 created,
                 runtime.handle().clone(),
+                unexpected_fail_stop,
             )
             .await;
             assert!(refused_with_no_chain_source(&started));
@@ -2379,6 +2450,7 @@ mod tests {
                 &dir.data_dir(),
                 created,
                 runtime.handle().clone(),
+                unexpected_fail_stop,
             )
             .await;
             assert!(refused_with_no_chain_source(&started));
@@ -2409,6 +2481,7 @@ mod tests {
                 &dir.data_dir(),
                 created,
                 runtime.handle().clone(),
+                unexpected_fail_stop,
             )
             .await;
             assert!(refused_with_no_chain_source(&started));

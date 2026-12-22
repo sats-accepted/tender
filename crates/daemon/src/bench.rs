@@ -341,9 +341,15 @@ async fn bench_http_endpoints(
         max_splice_in_fee_share: tender_node::MaxSpliceInFeeShare::default(),
     };
     let wallet = Arc::new(
-        Wallet::start(&settings, &data_dir, mnemonic, runtime)
-            .await
-            .unwrap(),
+        Wallet::start(
+            &settings,
+            &data_dir,
+            mnemonic,
+            runtime,
+            crate::unexpected_fail_stop,
+        )
+        .await
+        .unwrap(),
     );
     let (stop_tx, stop_rx) = watch::channel(false);
     let (served, _released) = Served::new(Arc::clone(&wallet), stop_rx);

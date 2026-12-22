@@ -9,7 +9,7 @@ mod mnemonic;
 mod socket;
 
 use std::future::IntoFuture;
-use std::io;
+use std::io::{self, Write};
 use std::pin::pin;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -19,8 +19,8 @@ use rustix::fs::Mode;
 use socket::{SocketError, SocketPath};
 use tender_core::report::causes;
 use tender_node::{
-    DataDir, Mnemonic, NetworkDir, PhraseError, ReadMnemonicError, Settings, StartError, StopError,
-    Wallet, WriteMnemonicError,
+    DataDir, FailStop, Mnemonic, NetworkDir, PhraseError, ReadMnemonicError, Settings, StartError,
+    StopError, Wallet, WriteMnemonicError,
 };
 use tokio::runtime::Handle;
 use tokio::signal::unix::{Signal, SignalKind, signal};
@@ -189,7 +189,13 @@ async fn start(
     data_dir: &DataDir,
     mnemonic: Mnemonic,
 ) -> Result<Wallet, DaemonError> {
-    let starting = Wallet::start(settings, data_dir, mnemonic, Handle::current());
+    let starting = Wallet::start(
+        settings,
+        data_dir,
+        mnemonic,
+        Handle::current(),
+        exit_fail_stopped,
+    );
     let stopping = || eprintln!("tenderd: stopping once started");
     let data_dir = data_dir.network_dir(settings.network);
     until_quit(signals, signalled, starting, stopping)
@@ -201,6 +207,26 @@ async fn start(
             data_dir,
             source: Box::new(source),
         })
+}
+
+/// sysexits' `EX_IOERR`, which neither an ordinary error (1) nor a panic (101) exits with.
+const FAIL_STOP_EXIT: i32 = 74;
+
+/// The node's fail-stop handler (spec 01): the cause in one write to stderr, whose failure is
+/// ignored so a closed stderr cannot keep the process up, then the exit. It waits for nothing:
+/// the node is crash-safe, and the deployment's restart recovers.
+fn exit_fail_stopped(stop: &FailStop) {
+    let report = format!("tenderd: error: {}\n", causes(stop));
+    let _ = io::stderr().write_all(report.as_bytes());
+    std::process::exit(FAIL_STOP_EXIT)
+}
+
+/// The handler the daemon's in-process tests start with: none fails a payment-store write.
+#[cfg(test)]
+fn unexpected_fail_stop(stop: &FailStop) {
+    eprintln!("unexpected fail-stop: {}", causes(stop));
+    // The node catches a panic in its handler, which would let the test pass.
+    std::process::abort();
 }
 
 /// Serves the API on `socket` until a signal, then until its connections have closed, and says

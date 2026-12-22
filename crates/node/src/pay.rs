@@ -13,7 +13,7 @@ use ldk_node::lightning::routing::router::RouteParametersConfig;
 use ldk_node::lightning_invoice::Currency;
 use ldk_node::lightning_types::payment::PaymentHash;
 use ldk_node::payment::{PaymentDetails, PaymentDirection, PaymentStatus};
-use ldk_node::{Node, NodeError};
+use ldk_node::{FailStop, Node, NodeError};
 use tender_core::amount::Msat;
 use tender_core::error::ErrorKind;
 use tender_core::fee_limit::MaxRoutingFee;
@@ -178,6 +178,13 @@ pub enum PayError {
     },
     #[error("the invoice for payment {payment_hash} has expired")]
     Expired { payment_hash: PaymentHash },
+    /// The node refuses every send until a new start (spec 01, Failure Modes).
+    #[error("sending payment {payment_hash}")]
+    FailStopped {
+        payment_hash: PaymentHash,
+        #[source]
+        stop: Box<FailStop>,
+    },
     #[error(transparent)]
     Kv(KvError),
     #[error("no channel to send payment {payment_hash} over; receive first")]
@@ -221,6 +228,14 @@ pub enum PayError {
         payment_hash: PaymentHash,
         #[source]
         source: JoinError,
+    },
+    /// The node's store failed before the send was handed to LDK, so nothing is in flight.
+    #[error("sending payment {payment_hash} within {max_fee}: the node's store failed")]
+    RecordFailed {
+        payment_hash: PaymentHash,
+        max_fee: MaxRoutingFee,
+        #[source]
+        source: NodeError,
     },
     /// The node refused the send as it began; for no route, LDK does not say which limit.
     #[error("sending payment {payment_hash} within {max_fee}")]
@@ -271,8 +286,9 @@ impl PayError {
             | Self::DuplicateRaced { .. }
             | Self::NoChannel { .. }
             | Self::SentToAnother { .. } => ErrorKind::State,
-            Self::Kv(_) | Self::Payment { .. } => ErrorKind::Internal,
-            Self::NoSnapshot { .. }
+            Self::Kv(_) | Self::Payment { .. } | Self::RecordFailed { .. } => ErrorKind::Internal,
+            Self::FailStopped { .. }
+            | Self::NoSnapshot { .. }
             | Self::NotRunning { .. }
             | Self::ReadShutdown { .. }
             | Self::Shutdown { .. }
@@ -441,31 +457,43 @@ fn snapshot_applied(node: &Node) -> bool {
 }
 
 /// Translates the node's refusal of a send into the library's error; `sync_failure` is why a
-/// first snapshot could not be synced from `rgs_url`, if none is applied.
+/// first snapshot could not be synced from `rgs_url`, if none is applied, and `fail_stop` is
+/// the node's [`Node::fail_stop`] read after the refusal.
 fn refused(
     payment_hash: PaymentHash,
     max_fee: MaxRoutingFee,
     rgs_url: &RgsUrl,
     sync_failure: Option<NodeError>,
+    fail_stop: Option<FailStop>,
     source: NodeError,
 ) -> PayError {
-    match (source, sync_failure) {
-        (source @ NodeError::DuplicatePayment, _) => PayError::DuplicateRaced {
+    match (source, sync_failure, fail_stop) {
+        (source @ NodeError::DuplicatePayment, _, _) => PayError::DuplicateRaced {
             payment_hash,
             max_fee,
             source,
         },
-        (source @ NodeError::NotRunning, _) => PayError::NotRunning {
+        // The fork sets the cause before it first answers FailStopped, and never clears it.
+        (NodeError::FailStopped, _, Some(stop)) => PayError::FailStopped {
+            payment_hash,
+            stop: Box::new(stop),
+        },
+        (source @ NodeError::NotRunning, _, _) => PayError::NotRunning {
             payment_hash,
             source,
         },
-        (NodeError::RouteNotFound, Some(sync_failure)) => PayError::NoSnapshot {
+        (source @ NodeError::PersistenceFailed, _, _) => PayError::RecordFailed {
+            payment_hash,
+            max_fee,
+            source,
+        },
+        (NodeError::RouteNotFound, Some(sync_failure), _) => PayError::NoSnapshot {
             payment_hash,
             max_fee,
             rgs_url: rgs_url.clone(),
             source: sync_failure,
         },
-        (source, _) => PayError::Send {
+        (source, _, _) => PayError::Send {
             payment_hash,
             max_fee,
             source,
@@ -521,8 +549,16 @@ where
 impl Wallet {
     /// What the store holds under the payment ID LDK Node gives a send to each invoice of
     /// `retry_set`.
+    /// What the store holds for `retry_set`'s hashes, refused first once the node has
+    /// fail-stopped: it then refuses every send, whichever invoice the text chooses.
     async fn records(&self, retry_set: &RetrySet) -> Result<Records, PayError> {
         let chosen = retry_set.chosen();
+        if let Some(stop) = self.node.fail_stop() {
+            return Err(PayError::FailStopped {
+                payment_hash: chosen,
+                stop: Box::new(stop),
+            });
+        }
         let others: Vec<PaymentHash> = retry_set.hashes().skip(1).collect();
         self.blocking(move |node| {
             let read = |payment_hash: PaymentHash| {
@@ -764,6 +800,7 @@ impl Wallet {
                     max_fee,
                     &self.rgs_url,
                     sync_failure,
+                    self.node.fail_stop(),
                     source,
                 ))
             }
@@ -1035,6 +1072,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines, reason = "one case per error variant")]
     fn each_pay_error_reports_its_kind() {
         let max_fee = MaxRoutingFee(Msat(1_000));
         let cases = [
@@ -1068,6 +1106,13 @@ mod tests {
             ),
             (PayError::Expired { payment_hash: HASH }, ErrorKind::Rule),
             (
+                PayError::FailStopped {
+                    payment_hash: HASH,
+                    stop: Box::new(fail_stop()),
+                },
+                ErrorKind::Transient,
+            ),
+            (
                 PayError::Kv(KvError::NewerSchema { found: 2, known: 1 }),
                 ErrorKind::Internal,
             ),
@@ -1093,6 +1138,14 @@ mod tests {
                     source: crate::cancelled(),
                 },
                 ErrorKind::Transient,
+            ),
+            (
+                PayError::RecordFailed {
+                    payment_hash: HASH,
+                    max_fee,
+                    source: NodeError::PersistenceFailed,
+                },
+                ErrorKind::Internal,
             ),
             (
                 PayError::Send {
@@ -1135,6 +1188,84 @@ mod tests {
         "http://127.0.0.1:1".parse().unwrap()
     }
 
+    fn fail_stop() -> FailStop {
+        FailStop {
+            operation: ldk_node::FailStopOperation::ReserveWrite,
+            payment_id: PaymentId(HASH.0),
+            cause: ldk_node::FailStopCause::Cancelled,
+        }
+    }
+
+    #[test]
+    fn a_fail_stopped_send_carries_the_nodes_cause_and_waits_for_a_restart() {
+        let error = refused(
+            HASH,
+            MaxRoutingFee(Msat(1)),
+            &rgs_url(),
+            None,
+            Some(fail_stop()),
+            NodeError::FailStopped,
+        );
+        assert!(
+            matches!(
+                &error,
+                PayError::FailStopped { payment_hash: HASH, stop } if **stop == fail_stop()
+            ),
+            "{error:?}"
+        );
+        assert_eq!(error.kind(), ErrorKind::Transient);
+    }
+
+    #[test]
+    fn a_fail_stopped_refusal_with_no_cause_read_stays_the_nodes_refusal() {
+        let error = refused(
+            HASH,
+            MaxRoutingFee(Msat(1)),
+            &rgs_url(),
+            None,
+            None,
+            NodeError::FailStopped,
+        );
+        assert!(
+            matches!(
+                &error,
+                PayError::Send {
+                    source: NodeError::FailStopped,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn a_store_failure_at_a_send_is_record_failed_with_or_without_a_fail_stop() {
+        let send = |fail_stop| {
+            refused(
+                HASH,
+                MaxRoutingFee(Msat(1)),
+                &rgs_url(),
+                Some(NodeError::GossipUpdateTimeout),
+                fail_stop,
+                NodeError::PersistenceFailed,
+            )
+        };
+        for error in [send(None), send(Some(fail_stop()))] {
+            assert!(
+                matches!(
+                    &error,
+                    PayError::RecordFailed {
+                        payment_hash: HASH,
+                        source: NodeError::PersistenceFailed,
+                        ..
+                    }
+                ),
+                "{error:?}"
+            );
+            assert_eq!(error.kind(), ErrorKind::Internal);
+        }
+    }
+
     #[test]
     fn no_route_after_a_failed_first_snapshot_names_the_rgs_server() {
         let error = refused(
@@ -1142,6 +1273,7 @@ mod tests {
             MaxRoutingFee(Msat(1)),
             &rgs_url(),
             Some(NodeError::GossipUpdateTimeout),
+            None,
             NodeError::RouteNotFound,
         );
         assert!(
@@ -1167,6 +1299,7 @@ mod tests {
                 MaxRoutingFee(Msat(1)),
                 &rgs_url(),
                 sync_failure,
+                None,
                 source,
             )
         };

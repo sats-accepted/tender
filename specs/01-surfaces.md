@@ -44,6 +44,14 @@ or a macaroon. A Unix socket only the user can open needs none. A macaroon,
 which can be narrowed (receive only, a spending cap), is the candidate once
 a remote client is designed (Open Questions).
 
+**Rejected: the daemon serving a browser.** A page can fetch no scheme
+that reaches a Unix socket (Evidence), so a page needs TCP. A port on the
+daemon would need a credential the daemon stores, and so its TCP
+rejection stands. `tender web` is a client of the socket that serves the
+page on loopback for the life of the command, with credentials that live
+and die with that run (The web bridge). It is not the remote client of
+Open Questions, and it listens on no address but `127.0.0.1`.
+
 **Rejected: an endpoint per command (`receive`, `pay`).** An invoice and a
 send each live past the request that made them and are read back later. As
 resources each has a path, the request that makes one is a `POST` to its
@@ -411,6 +419,174 @@ are in spec 06.
   the invoice stays open. A send first read between LDK Node marking it
   failed and the wallet recording why ends with no reason.
 
+### The web bridge
+
+- `tender web` serves a web page of the wallet, and the part of the API
+  the page uses, for the life of the command. It is a client of the
+  daemon's socket, as every CLI command is; the daemon serves nothing else
+  and holds no credential (Motivation). It starts whether or not the
+  daemon runs.
+- It listens on `127.0.0.1` alone, at the port it is given or one the
+  system picks, and speaks HTTP/1.1 only. A port that is taken refuses the
+  start, naming it. Port 80 is refused: a browser leaves the default port
+  out of `Origin` and `Host` (Evidence), which the bridge checks.
+- Every local user can reach the port, so the bridge admits no API request
+  without a credential of the run. Each credential is 32 bytes from the
+  operating system's CSPRNG, written on the wire as 64 lowercase hex
+  digits, held only in the bridge's memory, and compared in constant time
+  with every one of its kind. Where a credential keys an HMAC, the key is
+  its 32 bytes, not its hex.
+  - **A link code.** The bridge prints
+    `http://127.0.0.1:<port>/#code=<hex>` on stdout, numbered on stderr, at
+    the start and each time Enter is pressed in its terminal. With 16
+    unused codes live, Enter prints no link, and stderr says to wait for
+    one to expire. The code is in the fragment, which a browser puts in no
+    request and no referrer (Evidence). The page drops it from its address
+    and posts to `POST /session` the SHA-256 of the ASCII bytes
+    `tender-web/id` followed by the code's 32 bytes, as 64 lowercase hex
+    digits, never the code itself. The bridge answers with a session token
+    and a response key, signed under the code (below). The page takes a
+    session only from an answer that verifies, so a process that holds the
+    port without the code cannot give it one.
+  - A code opens one session, once, within 60 s of being printed; one not
+    used by then is forgotten. The bridge prints each session it opens,
+    naming the link. A code presented again, at any age, closes the session
+    it opened, and the bridge says so, as OAuth revokes what a code used
+    twice issued (Evidence). The page says a link was already used only
+    when that answer verifies under the code; any other answer but a
+    session it shows as a link that is not live.
+  - **A session token**, kept in the page's session storage, which is per
+    origin (Evidence), and sent as `Authorization: Bearer` on each request,
+    until the command ends or its code is presented again. It is not a
+    cookie: cookies are not isolated by port (Evidence), so a server on
+    another loopback port would receive one.
+  - **An event ticket**, taken with the token from
+    `POST /api/events/ticket` and used once within 30 s in the query of
+    `/api/events`, as `EventSource` cannot send a header (Evidence).
+  - **A response key**, returned with the token and never sent again. A
+    browser cannot tell the bridge from another process that holds its
+    port after the command ends; the key can.
+- The exchange and every API request the page makes, but the event
+  stream, carry `Tender-Nonce`, 16 random bytes as 32 lowercase hex
+  digits. `Tender-Mac` is the HMAC-SHA256 of the 16 nonce bytes, the status
+  as two bytes big-endian, and the body, as 64 lowercase hex digits.
+  - Signed under the session's key: every answer to an API request that
+    passed the credential and nonce checks below.
+  - Signed under the code: the exchange's `200` and its `401` for a code
+    already used.
+  - Unsigned: every other answer. That includes each refusal up to and
+    including the nonce check, every other `401`, every other refusal of an
+    exchange, the page's files and the event stream.
+
+  The page reads a whole body and verifies it before it parses anything,
+  and acts on no response that does not verify, except by ending its
+  session (below). An event is only a cue to read again, and what it
+  names is read through a signed response.
+- Before anything reaches the daemon, the bridge checks a request in this
+  order and refuses it at the first check it fails, each refusal with its
+  own type under `/problems/web-`:
+  - a request line that is not HTTP/1.1 with a path as its target (`400`);
+  - a `Host` other than `127.0.0.1:<port>`, which a rebound name sends
+    (`403`);
+  - an `Origin`, when present, other than `http://127.0.0.1:<port>`
+    (`403`);
+  - a method other than `GET` or `HEAD` without `Origin`, which a browser
+    always sends on one (Evidence; `403`);
+  - a `Sec-Fetch-Site`, when present, other than `same-origin`, except
+    `none` on `GET /` with `Sec-Fetch-Mode: navigate` (`403`);
+  - `OPTIONS`, so no preflight passes (`405`);
+  - a route it does not serve (`404`, or `405` for a method): it serves the
+    page's files, `POST /session`, `POST /api/events/ticket` and the routes
+    it forwards (below), with a query only on `/api/events` and only its
+    ticket;
+  - an API request with no live credential (`401`);
+  - on the exchange or an API request other than the event stream, a
+    `Tender-Nonce` that is missing or not 32 lowercase hex digits (`400`);
+  - a body that is not JSON where a route takes one (`415`), or any body
+    where it takes none (`400`);
+  - a body over 64 KiB (`413`);
+  - a path parameter that is not 64 lowercase hex digits (`400`);
+  - on the exchange, a body that does not parse, has no `id`, or whose
+    `id` is not 64 lowercase hex digits (`400`), before any code is looked
+    up.
+
+  `Host`, `Origin`, `Sec-Fetch-Site`, `Authorization`, `Tender-Nonce` and
+  `Content-Type` each appear at most once; a second one is refused at its
+  header's check. An exchange that passes every check is answered `200`
+  with a session, or `401` for a code already used or not held. Every
+  `401` carries `WWW-Authenticate: Bearer realm="tender-web"` (Evidence).
+- It forwards only these, to the daemon's routes of the same path without
+  `/api`: `GET /api/node`, `/api/balance`, `/api/channels`,
+  `/api/invoices/{payment_hash}`, `/api/payments/{payment_hash}` and
+  `/api/events`; `POST /api/invoices` and `/api/addresses`. It never
+  forwards a send, `/onchain-payments` or `/openapi.json`; letting it send
+  is a change to this section.
+  - It sends the method, the path, `Host: tenderd`, an `Accept` of its own
+    for the route, and the body with its `Content-Type` where the route
+    takes one, and no other header.
+  - It returns the status, `Content-Type` and body. A `Location` is moved
+    under `/api`, or dropped where it names no route the bridge forwards. A
+    body over 1 MiB is not returned: `502`, of a type of its own.
+  - It answers the event stream once the daemon has, so a page that reads
+    after its stream opens has subscribed first (The API).
+  - It answers a failure to reach the daemon with a `502` and never drops
+    the page's connection for one: one type, naming the socket, when it
+    could not connect and sent nothing; another once the request was sent,
+    as the daemon may have acted on it. On the event stream that `502` is
+    unsigned, as every answer there is, and the page learns why from its
+    next read.
+- Every response the bridge writes carries a content security policy that
+  allows only the bridge's own scripts, styles, images and connections, no
+  base, no form target and no framing, naming `frame-ancestors`, which does
+  not fall back to `default-src` (Evidence). It also carries
+  `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`,
+  `Referrer-Policy: no-referrer`, `Cache-Control: no-store` and
+  same-origin opener and resource policies. No response lets another
+  origin read it.
+- The page is a client of the API, as the CLI is:
+  - It converts every body into types that cannot hold an invalid value,
+    and says when one breaks the API's contract.
+  - It builds no markup from the API's text.
+  - It reads again what an event names, and reads everything each time
+    its stream opens, its window regains focus or Refresh is pressed.
+  - It holds its event stream only while it is visible, as a browser
+    limits its connections to one server (Evidence).
+  - It pays nothing: no route of the bridge spends.
+
+  It knows the event names of the `tender` it was built with, so another
+  event of a newer daemon reaches it only through those reads.
+- A page whose bridge is gone ends its session for good. When a request
+  cannot reach the bridge, its answer is unsigned or fails the key, or its
+  read of `/api/node` after a stream failure gets an answer the rule below
+  does not retry, the page:
+  - drops its token and key;
+  - closes its stream;
+  - removes every address, invoice and QR code it showed;
+  - says to press Enter in `tender web` for a new link, or to run it
+    again;
+  - and makes no further request.
+
+  A read answered with either `502` for the daemon is retried every
+  second, and once it succeeds the page reads everything again, as events
+  are not replayed. Every other `502`, and either one on a `POST`, is shown
+  and not retried; after the "sent" type on a `POST` the page says the
+  request may have been made. After its stream fails, the page reads
+  `/api/node` before it takes a ticket: on a `200` it takes one, waiting a
+  second first when the stream never opened; on a `502` for the daemon it
+  waits a second and reads again; any other answer ends its session.
+- On SIGINT or SIGTERM the bridge ends every event stream and exits
+  without waiting on a client. stdin closing, or stdout failing, ends only
+  its reading of Enter. Run in the background of an interactive shell, it
+  is stopped on its first read of the terminal, and the page's requests
+  hang; run it in the foreground or with stdin from `/dev/null`.
+- Runs are independent, each with its own port and credentials. Each tab
+  takes a link. A tab the browser copies session storage into shares that
+  session (Evidence).
+- stdout holds only links. stderr holds the links' numbers, the sessions
+  opened and closed, and errors, which name the operation, the method, the
+  path without its query, and the cause. Nothing the bridge prints, or
+  errs with, holds a credential but the link itself.
+
 ### Start
 
 - Store selection, store features, `LogSink` and local locking are specified
@@ -468,7 +644,9 @@ are in spec 06.
 The library owns the node, the event loop and every payment decision. The
 daemon owns the process, its configuration, its signals and the API
 listener. The CLI owns parsing commands, calling the API and rendering what
-comes back.
+comes back, and `tender web` its loopback listener, its credentials and
+what it forwards (The web bridge); neither the bridge nor its page decides
+a payment.
 
 The wallet's records of invoices, failed sends, splice-ins and sends on
 chain live in the node's store under primary namespace `tender` (spec 04).
@@ -489,7 +667,8 @@ networks have two sockets; with neither a path nor that variable the daemon
 refuses to start (Evidence). The CLI needs only the socket's path: the one
 it is given, or else the network's default under `XDG_RUNTIME_DIR`, so a
 CLI given no path refuses the command unless it has both a network and
-that variable.
+that variable. `tender web` also takes the port it listens on, by default
+one the system picks.
 
 The API can spend the wallet's funds. A client that can open the socket is
 trusted with everything the API does, as the user. The API never returns
@@ -522,11 +701,23 @@ failures in spec 06, Failure Modes.
 | A store that breaks spec 04's host clause loses, after the restart, a write a fail-stop left visible | A lost failure write leaves a send pending forever with nothing in LDK, as for an older version's pending record; a lost success repair returns the send to failed, so a retry once LDK has pruned it pays again. On SQLite this is an assumption, not demonstrated (spec 04, Evidence) | A lost reservation: the wallet's, nothing sent. A second payment: the payee's |
 | A follower read a send pending just before its rollback's event publish failed | It misses the change until its next event or resubscription; one reading after a later attempt began sees that attempt | Unaffected |
 | A restart releases an attempt whose failure LDK had queued but not delivered | Its failure is applied at startup, before any client subscribes, with no reason; LDK may deliver its own failure after the start, with its reason, which a read then shows. Neither is promised | The wallet's; nothing settled |
+| A page of another origin sends a request to `tender web` | Refused (`403`, `401` or `405`) before the daemon sees it | Unaffected; nothing moved |
+| Another local user connects to `tender web`'s port | It is served the page's files; every API request is refused, as it holds no link | Unaffected; nothing moved |
+| Another local user reads a link from the browser's command line as the user opens it, and uses it first | Its session reads the balance, channels and events and makes invoices and addresses, all of them the wallet's, until the user's page presents the link or the command ends; it cannot send. The terminal names the session it opened; the user's page says the link was already used, and presenting it closes that session | Unaffected; it cannot send |
+| A spent link is presented again: opened in a second tab, or by anyone who read it from scrollback, a captured stdout or a browser's command line | The session it opened is closed and its page cleared; the terminal names it; Enter prints a new link. Whoever saw a spent link can do this for as long as the command runs | Unaffected; nothing moved |
+| A link is opened 60 s or more after it was printed, unused | The page says the link is not live; Enter in `tender web` prints another | Unaffected; nothing moved |
+| `tender web` stops while a page is open | The page ends its session, clears what it showed and says to run `tender web` again; the daemon goes on | Unaffected |
+| A tab of a `tender web` that has stopped is reloaded, or one of its links opened in a new tab, while another local user's process holds its port | That process serves the page and reads the session's key from it; any address or invoice that page, or a tab sharing its session, shows is that process's. Only a link `tender web` has just printed is the wallet's | A payment to what those pages showed is that user's |
+| The daemon restarts while a page is open | A read gets `502` and is retried every second, then the page reads everything again; a `POST` in flight is not retried, and the page says it may have been made; events in between are not replayed | Unaffected |
+| The daemon is not running while `tender web` is | The page shows `502` naming the socket, and retries its reads | Unaffected; nothing moved |
+| The port given to `tender web` is taken | `tender web` refuses to start, naming the port | Unaffected; nothing moved |
 
 ## Constraints
 
 - No client polls: a client waits on the event stream.
-- Only the daemon's own user reaches the API.
+- Only the daemon's own user reaches the API; through `tender web`, only a
+  holder of a link it printed, opened within 60 s of printing, and never
+  to send.
 - Amounts on the API are integer millisatoshis, never floats (AGENTS.md).
 
 ## Evidence
@@ -930,6 +1121,66 @@ spec 06, Evidence.
   (`:2695-2706`). Until then a send to
   its ID is refused as a duplicate, which is what refuses a retry whose
   record an older version lost.
+- Read 2026-12-22, the live documents. Fetch (WHATWG), §2.1: "A fetch
+  scheme is "about", "blob", "data", "file", or an HTTP(S) scheme." "An
+  HTTP(S) scheme is "http" or "https"." Inference: no scheme a page can
+  fetch reaches a Unix socket. §3.2, "append a request `Origin` header",
+  step 4: "Otherwise, if request's method is neither GET nor HEAD, then:";
+  4.1 "If request's mode is not "cors", then switch on request's referrer
+  policy:", under which "no-referrer" is "Set serializedOrigin to `null`.";
+  4.2 "Append (Origin, serializedOrigin) to request's header list." The
+  `Request` constructor (§5.4), for a string input, has step 5.5 "Set
+  fallbackMode to "cors"" and step 16 "Let mode be init["mode"] if it
+  exists, and fallbackMode otherwise", and `fetch()` builds its request
+  with it (§5.6, step 2). Inference: the page's `fetch` of a path is in
+  `cors` mode, so its `POST` carries its own `Origin` under
+  `Referrer-Policy: no-referrer` too.
+- Read 2026-12-22. Referrer Policy, §8.4 "Strip url for use as a
+  referrer", step 5: "Set url's fragment to null." Fetch Metadata, §3,
+  "append the Fetch metadata headers for a request", step 1: "If r's
+  current URL is not an potentially trustworthy URL, return." (sic); §2.3,
+  step 4: `Sec-Fetch-Site` is `none` for "a navigation request that was
+  explicitly caused by a user's interaction with the user agent". Secure
+  Contexts, §3.1, step 4: "If origin's host matches one of the CIDR
+  notations 127.0.0.0/8 or ::1/128, return "Potentially Trustworthy"."
+  Web Cryptography API, §14: `[SecureContext, Exposed=(Window,Worker)]
+  interface SubtleCrypto`. Inference: a page at `http://127.0.0.1` gets
+  the Fetch Metadata headers and `crypto.subtle`, which signing needs.
+- Read 2026-12-22. HTML (WHATWG), §9.2.2: `EventSource`'s constructor is
+  `constructor(USVString url, optional EventSourceInit eventSourceInitDict
+  = {});`, with `dictionary EventSourceInit { boolean withCredentials =
+  false; };`, so a page cannot give it a header. §9.2.7: "Clients that
+  support HTTP's per-server connection limitation might run into trouble
+  when opening multiple pages from a site" that each hold an
+  `EventSource`. §12.2.2, the `sessionStorage` getter: it "Returns the
+  `Storage` object associated with that window's origin's session storage
+  area", and "After creating a new auxiliary browsing context and
+  document, the session storage is copied over." Inference: a context
+  opened from the page shares its session; a browser's own duplicating of
+  a tab is outside the standard and may copy it too. The URL Standard,
+  port state: "Set url's port to null, if port is url's scheme's default
+  port; otherwise to port." HTML §7.1.1, the ASCII serialization of an
+  origin: "If origin's port is non-null, append a U+003A COLON character
+  (:), and origin's port, serialized, to result." RFC 9110 §7.2: "The
+  "Host" header field in a request provides the host and port information
+  from the target URI"; §4.2.3: "If the port is equal to the default port
+  for a scheme, the normal form is to omit the port subcomponent."
+  Inference: a page at `http://127.0.0.1:80` sends
+  `Origin: http://127.0.0.1` and `Host: 127.0.0.1`.
+- Read 2026-12-22. RFC 6265, §8.5: "Cookies do not provide isolation by
+  port. If a cookie is readable by a service running on one port, the
+  cookie is also readable by a service running on another port of the
+  same server." RFC 6749, §4.1.2: "If an authorization code is used more
+  than once, the authorization server MUST deny the request and SHOULD
+  revoke (when possible) all tokens previously issued based on that
+  authorization code." RFC 9110, §15.5.2: "The server generating a 401
+  response MUST send a WWW-Authenticate header field (Section 11.6.1)
+  containing at least one challenge applicable to the target resource."
+  RFC 6750, §3: "All challenges defined by this specification MUST use the
+  auth-scheme value "Bearer". This scheme MUST be followed by one or more
+  auth-param values." CSP Level 3, §6.4.2: "frame-ancestors will
+  not fall back to the default-src directive's value if one is
+  specified."
 
 ## Open Questions
 

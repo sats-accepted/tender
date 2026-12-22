@@ -639,6 +639,13 @@ impl Wallet {
     /// Takes and opens no data dir, lock file, or SQLite database, and requires an explicit
     /// [`LogSink`] (`LogSink::Facade` or `LogSink::File` with a path).
     ///
+    /// `store` must keep spec 04's contract for a host's own store. Item 1: it is one exclusive
+    /// writer session from the build until this wallet is retired for good, and every write or
+    /// delete from an earlier instance, its handles and detached work included, is visible or can
+    /// never commit. A `VssStore` meets that only once spec 05's lease fences other clients of
+    /// its store ID, which it does not yet. After a write or remove reports an error or is
+    /// abandoned, what it serves before the next build reads it must be what survives a crash.
+    ///
     /// `fail_stop` is called once if a write to the node's payment store has an unknown outcome:
     /// the node then refuses every send with [`PayError::FailStopped`] and stops itself, and only
     /// a new start recovers. It runs in the thread whose write failed, before that thread logs,
@@ -2080,6 +2087,33 @@ mod tests {
                 "{stopped:?}"
             );
         });
+    }
+
+    #[test]
+    fn a_data_dir_stays_locked_after_stop() {
+        let esplora = StubEsplora::start();
+        let dir = TempDataDir::new("locked-after-stop");
+        let settings = Settings {
+            esplora_url: esplora.url().parse().unwrap(),
+            rgs_url: "http://127.0.0.1:1".parse().unwrap(),
+            ..settings()
+        };
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+        let data_dir = dir.data_dir();
+        runtime.block_on(async move {
+            let wallet =
+                Wallet::start(&settings, &data_dir, vector(), handle, unexpected_fail_stop)
+                    .await
+                    .unwrap();
+            assert!(wallet.status().await.unwrap().running);
+            wallet.stop().await.unwrap();
+        });
+        assert!(matches!(lock::locked(&dir.0), Err(LockError::InUse { .. })));
     }
 
     #[test]

@@ -11,21 +11,26 @@
 //! restarts, sync once funded, and splice automatically into the channel once confirmed. A deposit
 //! too small for its fee waits, reported once by `splice_in_held`, until a second makes a splice of
 //! both worth it, and one while the fee estimate is over the wallet's limit waits and is reported
-//! with the estimate and the limit. An LSP withholding more than it quoted is not driven.
+//! with the estimate and the limit. An LSP withholding more than it quoted is not driven. Through
+//! `tender web`, a page's session receives, and its link presented again closes it; no route of
+//! the bridge sends.
 
+use std::cell::Cell;
 use std::collections::{BTreeSet, VecDeque};
 use std::error::Error;
 use std::io::{BufRead, BufReader, Read};
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{fs, thread};
 
+use bitcoin_hashes::{Hash, HashEngine, Hmac, HmacEngine, sha256};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper::client::conn::http1;
-use hyper::header::{ACCEPT, CONTENT_TYPE, HOST, LOCATION};
+use hyper::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HOST, LOCATION, ORIGIN};
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use rustix::process::{Pid, Signal, kill_process};
@@ -33,7 +38,7 @@ use serde::de::DeserializeOwned;
 use tender_core::network::Network;
 use tender_core::scan::scan;
 use tender_regtest::{Project, until};
-use tokio::net::UnixStream;
+use tokio::net::{TcpStream, UnixStream};
 
 const WAIT: Duration = Duration::from_secs(60);
 
@@ -1817,6 +1822,510 @@ fn a_deposit_over_the_fee_limit_waits_and_is_reported() -> Result<(), Box<dyn Er
             estimate_sat_per_vb: 5,
             limit_sat_per_vb: 4,
         })
+    );
+    Ok(())
+}
+
+/// A `tender web` on a wallet's daemon, with its stdin a pipe and its links read as they come.
+struct Web {
+    /// The next request's `Tender-Nonce`; the bridge checks only its form.
+    nonce: Cell<u128>,
+    port: u16,
+    printed: Receiver<std::io::Result<String>>,
+    running: Running,
+}
+
+/// A link's code, the 32 bytes its fragment names.
+struct Code([u8; 32]);
+
+/// A session the bridge opened: its token, as hex, and its response key.
+struct Session {
+    key: [u8; 32],
+    token: String,
+}
+
+/// A request to the bridge, as a page sends it, with `Host` overridden where it is `Some`.
+struct Asked<'a> {
+    body: Option<serde_json::Value>,
+    host: Option<&'a str>,
+    method: Method,
+    origin: OriginHeader<'a>,
+    path: &'a str,
+    token: Option<&'a str>,
+}
+
+/// The `Origin` a request carries.
+enum OriginHeader<'a> {
+    /// None at all.
+    Absent,
+    /// This one in place of the page's.
+    Other(&'a str),
+    /// The page's, on a `POST` only, as a browser sends it.
+    Page,
+}
+
+impl<'a> Asked<'a> {
+    fn new(method: Method, path: &'a str, token: Option<&'a str>) -> Self {
+        Self {
+            body: None,
+            host: None,
+            method,
+            origin: OriginHeader::Page,
+            path,
+            token,
+        }
+    }
+}
+
+/// The bridge's answer to a request, with the nonce the request carried.
+struct Answered {
+    body: Bytes,
+    mac: Option<String>,
+    nonce: [u8; 16],
+    status: StatusCode,
+}
+
+impl Answered {
+    /// Whether its `Tender-Mac` is the HMAC-SHA256 under `key` of the nonce, the status as two
+    /// bytes big-endian, and the body (spec 01, The web bridge).
+    fn signed_by(&self, key: &[u8; 32]) -> bool {
+        let mut engine = HmacEngine::<sha256::Hash>::new(key);
+        engine.input(&self.nonce);
+        engine.input(&self.status.as_u16().to_be_bytes());
+        engine.input(&self.body);
+        let mac = Hmac::<sha256::Hash>::from_engine(engine).to_byte_array();
+        self.mac.as_deref() == Some(hex(&mac).as_str())
+    }
+
+    fn json<T: DeserializeOwned>(&self) -> Result<T, Box<dyn Error>> {
+        Ok(serde_json::from_slice(&self.body)?)
+    }
+
+    /// Its status and problem type, for a refusal.
+    fn problem(&self) -> Result<(StatusCode, String), Box<dyn Error>> {
+        let problem: serde_json::Value = self.json()?;
+        let kind = problem
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("a problem without a type")?;
+        Ok((self.status, kind.to_string()))
+    }
+}
+
+impl Web {
+    /// Starts `tender web --port 0` on `wallet`'s daemon, logging to `log`, and reads the link
+    /// it prints first.
+    fn start(wallet: &Wallet, log: &Path) -> Result<(Self, Code), Box<dyn Error>> {
+        let mut running = Running(
+            wallet
+                .command(&["web", "--port", "0"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(fs::File::create(log)?)
+                .spawn()?,
+        );
+        let printed = lines(running.0.stdout.take().ok_or("no stdout")?);
+        let mut web = Self {
+            nonce: Cell::new(0),
+            port: 0,
+            printed,
+            running,
+        };
+        let (port, code) = web.link()?;
+        web.port = port;
+        Ok((web, code))
+    }
+
+    /// The next link it prints: its port and code. No error names the link, which is a
+    /// credential.
+    fn link(&self) -> Result<(u16, Code), Box<dyn Error>> {
+        let line = match self.printed.recv_timeout(WAIT) {
+            Ok(line) => line?,
+            Err(_) => return Err(format!("tender web printed no link within {WAIT:?}").into()),
+        };
+        line.strip_prefix("http://127.0.0.1:")
+            .and_then(|rest| rest.split_once("/#code="))
+            .and_then(|(port, code)| Some((port.parse().ok()?, Code(unhex(code)?))))
+            .ok_or_else(|| "tender web printed a line that is not a link".into())
+    }
+
+    /// Presses Enter in its terminal and reads the link it prints.
+    fn press_enter(&mut self) -> Result<Code, Box<dyn Error>> {
+        use std::io::Write as _;
+        let stdin = self.running.0.stdin.as_mut().ok_or("no stdin")?;
+        stdin.write_all(b"\n")?;
+        stdin.flush()?;
+        let (port, code) = self.link()?;
+        assert_eq!(port, self.port);
+        Ok(code)
+    }
+
+    fn origin(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    /// Sends `asked` with the `Origin` it names and a fresh `Tender-Nonce`.
+    fn send(&self, wallet: &Wallet, asked: Asked<'_>) -> Result<Answered, Box<dyn Error>> {
+        let Asked {
+            body,
+            host,
+            method,
+            origin,
+            path,
+            token,
+        } = asked;
+        let nonce = self.nonce.get() + 1;
+        self.nonce.set(nonce);
+        let nonce = nonce.to_be_bytes();
+        let host = host.map_or_else(|| format!("127.0.0.1:{}", self.port), str::to_string);
+        let mut request = Request::builder()
+            .method(method.clone())
+            .uri(path)
+            .header(HOST, host)
+            .header("tender-nonce", hex(&nonce));
+        match origin {
+            OriginHeader::Absent => {}
+            OriginHeader::Other(other) => request = request.header(ORIGIN, other),
+            OriginHeader::Page => {
+                if method == Method::POST {
+                    request = request.header(ORIGIN, self.origin());
+                }
+            }
+        }
+        if let Some(token) = token {
+            request = request.header(AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let body = match body {
+            Some(body) => {
+                request = request.header(CONTENT_TYPE, "application/json");
+                Bytes::from(serde_json::to_vec(&body)?)
+            }
+            None => Bytes::new(),
+        };
+        let request = request.body(Full::new(body))?;
+        let port = self.port;
+        wallet.runtime.block_on(async {
+            let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
+            let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await?;
+            tokio::spawn(connection);
+            let response = sender.send_request(request).await?;
+            let status = response.status();
+            let mac = response
+                .headers()
+                .get("tender-mac")
+                .map(|value| value.to_str().map(str::to_string))
+                .transpose()?;
+            let body = response.into_body().collect().await?.to_bytes();
+            Ok(Answered {
+                body,
+                mac,
+                nonce,
+                status,
+            })
+        })
+    }
+
+    /// Posts to `/session` the id of `code`'s link.
+    fn present(&self, wallet: &Wallet, code: &Code) -> Result<Answered, Box<dyn Error>> {
+        let mut engine = sha256::Hash::engine();
+        engine.input(b"tender-web/id");
+        engine.input(&code.0);
+        let id = sha256::Hash::from_engine(engine).to_byte_array();
+        let mut asked = Asked::new(Method::POST, "/session", None);
+        asked.body = Some(serde_json::json!({ "id": hex(&id) }));
+        self.send(wallet, asked)
+    }
+
+    /// The session `code`'s link opens, from a `200` signed under the code. No error names
+    /// the answer's body, which holds the session's credentials.
+    fn open(&self, wallet: &Wallet, code: &Code) -> Result<Session, Box<dyn Error>> {
+        let answered = self.present(wallet, code)?;
+        if answered.status != StatusCode::OK || !answered.signed_by(&code.0) {
+            return Err(format!(
+                "a link's first exchange answered {}, signed under its code: {}",
+                answered.status,
+                answered.signed_by(&code.0)
+            )
+            .into());
+        }
+        let opened: serde_json::Value = answered.json()?;
+        let field = |name: &str| {
+            opened
+                .get(name)
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        };
+        match (field("token"), field("key").as_deref().and_then(unhex)) {
+            (Some(token), Some(key)) if unhex::<32>(&token).is_some() => Ok(Session { key, token }),
+            _ => Err("a session's token or key is not 64 lowercase hex digits".into()),
+        }
+    }
+
+    /// A signed `200` to `GET path` under `session`, parsed.
+    fn read<T: DeserializeOwned>(
+        &self,
+        wallet: &Wallet,
+        session: &Session,
+        path: &str,
+    ) -> Result<T, Box<dyn Error>> {
+        let answered = self.send(wallet, Asked::new(Method::GET, path, Some(&session.token)))?;
+        if answered.status != StatusCode::OK || !answered.signed_by(&session.key) {
+            return Err(format!(
+                "GET {path} answered {}, signed: {}: {}",
+                answered.status,
+                answered.signed_by(&session.key),
+                String::from_utf8_lossy(&answered.body)
+            )
+            .into());
+        }
+        answered.json()
+    }
+
+    /// The event stream, through a ticket `session` takes, once the bridge has answered it.
+    fn subscribe(&self, wallet: &Wallet, session: &Session) -> Result<EventStream, Box<dyn Error>> {
+        let answered = self.send(
+            wallet,
+            Asked::new(Method::POST, "/api/events/ticket", Some(&session.token)),
+        )?;
+        if answered.status != StatusCode::OK || !answered.signed_by(&session.key) {
+            return Err(format!("a ticket was answered {}", answered.status).into());
+        }
+        let ticket: serde_json::Value = answered.json()?;
+        let ticket = ticket
+            .get("ticket")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("an answer without a ticket")?;
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri(format!("/api/events?ticket={ticket}"))
+            .header(HOST, format!("127.0.0.1:{}", self.port))
+            .header(ACCEPT, "text/event-stream")
+            .body(Full::new(Bytes::new()))?;
+        let port = self.port;
+        wallet.runtime.block_on(async {
+            let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
+            let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await?;
+            tokio::spawn(connection);
+            let response = sender.send_request(request).await?;
+            if response.status() != StatusCode::OK {
+                return Err(format!("the event stream answered {}", response.status()).into());
+            }
+            Ok(EventStream {
+                body: response.into_body(),
+                buffered: VecDeque::new(),
+                parser: tender_api::sse::Parser::default(),
+            })
+        })
+    }
+}
+
+/// `bytes` as lowercase hex.
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::new(), |mut text, byte| {
+        let _ = write!(text, "{byte:02x}");
+        text
+    })
+}
+
+/// The `N` bytes `text` names, when it is exactly `2 * N` lowercase hex digits.
+fn unhex<const N: usize>(text: &str) -> Option<[u8; N]> {
+    let digits = text.as_bytes();
+    if digits.len() != 2 * N
+        || !digits
+            .iter()
+            .all(|d| matches!(d, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    let mut bytes = [0; N];
+    bytes
+        .iter_mut()
+        .zip(digits.as_chunks::<2>().0)
+        .try_for_each(|(byte, pair)| {
+            *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+            Some(())
+        })?;
+    Some(bytes)
+}
+
+#[test]
+#[ignore = "needs Docker and just images; run with just e2e"]
+fn a_session_through_the_web_bridge_receives_and_cannot_send() -> Result<(), Box<dyn Error>> {
+    let (project, wallet) = fresh()?;
+    let log = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("{}.tender-web.log", project.name()));
+    let (mut web, first) = Web::start(&wallet, &log)?;
+    a_link_presented_again_closes_its_session(&web, &wallet, &first)?;
+
+    // Spec 01: Enter prints a new link, and stdin closing ends only the bridge's reading of Enter.
+    let second = web.press_enter()?;
+    let session = web.open(&wallet, &second)?;
+    drop(web.running.0.stdin.take());
+    let balance: tender_api::Balance = web.read(&wallet, &session, "/api/balance")?;
+    synced_as_on_a_first_start(&balance)?;
+
+    let mut events = web.subscribe(&wallet, &session)?;
+    let mut asked = Asked::new(Method::POST, "/api/invoices", Some(&session.token));
+    asked.body = Some(serde_json::json!({ "amount_msat": FIRST_MSAT, "description": "web" }));
+    let made = web.send(&wallet, asked)?;
+    assert_eq!(
+        (made.status, made.signed_by(&session.key)),
+        (StatusCode::CREATED, true),
+        "{}",
+        String::from_utf8_lossy(&made.body)
+    );
+    let made: tender_api::Invoice = made.json()?;
+    assert_eq!(made.lsp_fee_msat.map(|fee| fee.0.0), Some(500_000));
+    project.node("payer", &["bolt11-send", &made.bolt11])?;
+    let path = format!("/invoices/{}", made.payment_hash);
+    assert_eq!(
+        events
+            .wait_for(&wallet, tender_api::EVENT_INVOICE_PAID)?
+            .path,
+        path
+    );
+    let paid: tender_api::Invoice = web.read(&wallet, &session, &format!("/api{path}"))?;
+    assert_eq!(
+        (
+            paid.state,
+            paid.received_msat.map(|msat| msat.0.0),
+            paid.withheld_msat.map(|msat| msat.0.0)
+        ),
+        (
+            tender_api::InvoiceState::Paid,
+            Some(49_500_000),
+            Some(500_000)
+        )
+    );
+
+    // Spec 01: no route of the bridge spends, so the daemon never sees the send.
+    let invoice = project.node("payer", &["bolt11-receive", "1000sat"])?;
+    let invoice = invoice["invoice"]
+        .as_str()
+        .ok_or("the payer gave no invoice")?;
+    let mut asked = Asked::new(Method::POST, "/api/payments", Some(&session.token));
+    asked.body = Some(serde_json::json!({ "bolt11": invoice }));
+    let send = web.send(&wallet, asked)?;
+    assert_eq!(
+        (send.problem()?, send.mac),
+        (
+            (StatusCode::NOT_FOUND, "/problems/web-not-found".to_string()),
+            None
+        )
+    );
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
+    let hash = scan(invoice, Network::Regtest, now)?
+        .invoice()
+        .payment_hash()
+        .to_string();
+    let (status, _, _) = wallet.api(Method::GET, &format!("/payments/{hash}"), Bytes::new())?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    a_request_of_another_origin_is_refused(&web, &wallet, &session)?;
+
+    // Spec 01: on SIGTERM the bridge exits without waiting on a client, here one that holds the
+    // event stream open, and the daemon goes on.
+    kill_process(Pid::from_child(&web.running.0), Signal::TERM)?;
+    let stopped = exited(&mut web.running, "tender web", "tender web to stop")?;
+    assert!(stopped.success(), "tender web stopped with {stopped}");
+    drop(events);
+    assert_eq!(
+        wallet.run(&["balance"])?,
+        "49500000 msat spendable, 0 msat pending"
+    );
+    Ok(())
+}
+
+/// Spec 01: a code presented again closes the session it opened, answered signed under it.
+fn a_link_presented_again_closes_its_session(
+    web: &Web,
+    wallet: &Wallet,
+    first: &Code,
+) -> Result<(), Box<dyn Error>> {
+    let closed = web.open(wallet, first)?;
+    let again = web.present(wallet, first)?;
+    assert_eq!(
+        (again.problem()?, again.signed_by(&first.0)),
+        (
+            (
+                StatusCode::UNAUTHORIZED,
+                "/problems/web-link-used".to_string()
+            ),
+            true
+        )
+    );
+    let refused = web.send(
+        wallet,
+        Asked::new(Method::GET, "/api/balance", Some(&closed.token)),
+    )?;
+    assert_eq!(
+        (refused.problem()?, refused.mac),
+        (
+            (
+                StatusCode::UNAUTHORIZED,
+                "/problems/web-unauthorized".to_string()
+            ),
+            None
+        )
+    );
+    Ok(())
+}
+
+/// Spec 01, Failure Modes: the Lightning wallet syncs as the node starts, so its time is set; until
+/// the on-chain wallet's first sync ends, its time and `synced_at` are null, and after it
+/// `synced_at` is the older of the two.
+fn synced_as_on_a_first_start(balance: &tender_api::Balance) -> Result<(), Box<dyn Error>> {
+    let parsed = |time: &Option<String>| {
+        time.as_deref()
+            .map(tender_api::time::parse_rfc3339)
+            .transpose()
+    };
+    let (lightning, onchain, synced) = (
+        parsed(&balance.lightning_synced_at)?,
+        parsed(&balance.onchain_synced_at)?,
+        parsed(&balance.synced_at)?,
+    );
+    let lightning = lightning.ok_or_else(|| format!("no Lightning sync time: {balance:?}"))?;
+    assert_eq!(
+        synced,
+        onchain.map(|onchain| lightning.min(onchain)),
+        "{balance:?}"
+    );
+    Ok(())
+}
+
+/// Spec 01: a request whose `Host` is a rebound name's, a `POST` whose `Origin` is another's, and
+/// a `POST` with no `Origin` are each refused, unsigned, before the credential is looked at.
+fn a_request_of_another_origin_is_refused(
+    web: &Web,
+    wallet: &Wallet,
+    session: &Session,
+) -> Result<(), Box<dyn Error>> {
+    let mut rebound = Asked::new(Method::GET, "/api/balance", Some(&session.token));
+    rebound.host = Some("rebind.example");
+    let other = format!("http://localhost:{}", web.port);
+    let mut crossed = Asked::new(Method::POST, "/api/invoices", Some(&session.token));
+    crossed.origin = OriginHeader::Other(&other);
+    crossed.body = Some(serde_json::json!({ "amount_msat": "1000" }));
+    let mut bare = Asked::new(Method::POST, "/api/invoices", Some(&session.token));
+    bare.origin = OriginHeader::Absent;
+    bare.body = Some(serde_json::json!({ "amount_msat": "1000" }));
+    let refused = [rebound, crossed, bare]
+        .into_iter()
+        .map(|asked| {
+            let answered = web.send(wallet, asked)?;
+            Ok((answered.problem()?, answered.mac))
+        })
+        .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+    let refusal = |kind: &str| ((StatusCode::FORBIDDEN, kind.to_string()), None);
+    assert_eq!(
+        refused,
+        [
+            refusal("/problems/web-wrong-host"),
+            refusal("/problems/web-wrong-origin"),
+            refusal("/problems/web-no-origin"),
+        ]
     );
     Ok(())
 }

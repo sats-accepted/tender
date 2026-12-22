@@ -2098,6 +2098,7 @@ dependencies = [
 name = "tender-cli"
 version = "0.0.1"
 dependencies = [
+ "bitcoin_hashes",
  "clap",
  "http-body-util",
  "hyper",

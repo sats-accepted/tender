@@ -31,5 +31,6 @@ tender-web = { path = "../web" }
 tender-workspace-hack.workspace = true
 
 [dev-dependencies]
+bitcoin_hashes = "0.14"
 rustix = { version = "1", default-features = false, features = ["process", "std"] }
 tender-regtest = { path = "../regtest" }

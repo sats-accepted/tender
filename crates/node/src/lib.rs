@@ -31,7 +31,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub use address::AddressError;
-pub use balance::{BalanceError, BalanceReport};
+pub use balance::{BalanceError, BalanceReport, WalletSyncTimes};
 pub use channels::{Channel, ChannelState, ChannelsError, Commitments, Funding};
 pub use follow::{FollowError, InvoiceEnd, SendEnd};
 pub use invoices::{Invoice, InvoiceError, InvoiceState, RecordError, RepairError};

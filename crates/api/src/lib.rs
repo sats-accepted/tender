@@ -116,6 +116,10 @@ pub struct Balance {
     /// wallets', as RFC 3339 in UTC; null until both have. A close or a confirmation since is
     /// not in the balance.
     pub synced_at: Option<String>,
+    /// When the node's Lightning wallet last synced, as RFC 3339 in UTC; null until it has.
+    pub lightning_synced_at: Option<String>,
+    /// When the node's on-chain wallet last synced, as RFC 3339 in UTC; null until it has.
+    pub onchain_synced_at: Option<String>,
 }
 
 /// The wallet's channels.

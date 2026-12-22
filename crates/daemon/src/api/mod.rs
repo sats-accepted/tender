@@ -140,7 +140,9 @@ fn balance_wire(report: &BalanceReport) -> Balance {
         pending_msat: MsatString(report.balance.pending),
         pending: report.pending.iter().map(pending_part_wire).collect(),
         uncounted: report.uncounted,
-        synced_at: report.synced_at.map(rfc3339),
+        synced_at: report.synced.synced_at().map(rfc3339),
+        lightning_synced_at: report.synced.lightning.map(rfc3339),
+        onchain_synced_at: report.synced.onchain.map(rfc3339),
     }
 }
 
@@ -298,9 +300,45 @@ mod tests {
             },
             pending: vec![part],
             uncounted: false,
-            synced_at: None,
+            synced: tender_node::WalletSyncTimes::default(),
         };
         assert_eq!(balance_wire(&report).pending, [expected]);
+    }
+
+    #[test]
+    fn balance_wire_gives_each_wallets_sync_time_and_the_older_as_synced_at() {
+        let report = |lightning: Option<u64>, onchain: Option<u64>| BalanceReport {
+            balance: tender_node::Balance {
+                spendable: tender_node::Msat(0),
+                pending: tender_node::Msat(0),
+            },
+            pending: Vec::new(),
+            uncounted: false,
+            synced: tender_node::WalletSyncTimes {
+                lightning: lightning.map(std::time::Duration::from_secs),
+                onchain: onchain.map(std::time::Duration::from_secs),
+            },
+        };
+        let times = |balance: Balance| {
+            (
+                balance.synced_at,
+                balance.lightning_synced_at,
+                balance.onchain_synced_at,
+            )
+        };
+        let at = |secs: &str| Some(format!("1970-01-01T00:0{secs}Z"));
+        assert_eq!(
+            times(balance_wire(&report(Some(90), Some(30)))),
+            (at("0:30"), at("1:30"), at("0:30"))
+        );
+        assert_eq!(
+            times(balance_wire(&report(None, Some(30)))),
+            (None, None, at("0:30"))
+        );
+        assert_eq!(
+            times(balance_wire(&report(Some(30), None))),
+            (None, at("0:30"), None)
+        );
     }
 
     #[test]

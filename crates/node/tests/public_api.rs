@@ -15,8 +15,8 @@ use tender_node::{
     PendingPart, Ppm, PublicKey, QuoteRefusal, Receivable, ReceiveError, RecordDecodeError,
     Refusal, RetrySet, RgsTimeout, RgsUrl, ScanError, SendEnd, SendState, Settings, SignedSplice,
     SocketAddress, SocketAddressParseError, SpliceInError, SpliceInFailure, StartError,
-    ToSelfDelay, TxPrevoutBudget, VssStoreId, VssStoreIdError, Wallet, WalletEvent, bip39, bitcoin,
-    ldk_network,
+    ToSelfDelay, TxPrevoutBudget, VssStoreId, VssStoreIdError, Wallet, WalletEvent,
+    WalletSyncTimes, bip39, bitcoin, ldk_network,
 };
 
 fn receivable_fee(receivable: &Receivable) -> (PaymentHash, Msat) {
@@ -227,7 +227,7 @@ fn settings_and_public_api_types_are_accessible_from_tender_node_alone() {
         balance,
         pending: Vec::new(),
         uncounted: false,
-        synced_at: None,
+        synced: WalletSyncTimes::default(),
     };
     assert_eq!(report.balance.spendable, Msat(1_000));
     assert_eq!(DEFAULT_EXPIRY_SECS, 3_600);

@@ -50,9 +50,23 @@ pub struct BalanceReport {
     pub pending: Vec<PendingPart<Txid>>,
     /// Whether funds exist that neither spendable nor pending includes (spec 03, The balance).
     pub uncounted: bool,
-    /// When the chain view behind the balance last synced, since the Unix epoch, by the core's
-    /// `synced_at`.
-    pub synced_at: Option<Duration>,
+    /// Read from the same node status as the balance.
+    pub synced: WalletSyncTimes,
+}
+
+/// When each of the node's wallets last synced, since the Unix epoch; `None` until it has.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct WalletSyncTimes {
+    pub lightning: Option<Duration>,
+    pub onchain: Option<Duration>,
+}
+
+impl WalletSyncTimes {
+    /// When the chain view behind a balance last synced, by the core's `synced_at`.
+    #[must_use]
+    pub fn synced_at(self) -> Option<Duration> {
+        synced_at(self.lightning, self.onchain)
+    }
 }
 
 fn channel_id(balance: &LightningBalance) -> ChannelId {
@@ -308,7 +322,7 @@ fn report(
         balance: computed.balance,
         pending: computed.pending,
         uncounted: computed.uncounted,
-        synced_at: None,
+        synced: WalletSyncTimes::default(),
     }
 }
 
@@ -317,7 +331,7 @@ struct NodeBalanceSnapshot {
     balances: BalanceDetails,
     unspent: Vec<UnspentOutput>,
     funding_fee_rate: FeeRate,
-    synced_at: Option<Duration>,
+    synced: WalletSyncTimes,
 }
 
 impl Wallet {
@@ -339,20 +353,19 @@ impl Wallet {
                 let funding_fee_rate =
                     FeeRate::from_sat_per_kwu(node.funding_fee_rate().to_sat_per_kwu());
                 let status = node.status();
-                let synced_at = synced_at(
-                    status
-                        .latest_lightning_wallet_sync_timestamp
-                        .map(Duration::from_secs),
-                    status
-                        .latest_onchain_wallet_sync_timestamp
-                        .map(Duration::from_secs),
-                );
                 NodeBalanceSnapshot {
                     channels,
                     balances,
                     unspent,
                     funding_fee_rate,
-                    synced_at,
+                    synced: WalletSyncTimes {
+                        lightning: status
+                            .latest_lightning_wallet_sync_timestamp
+                            .map(Duration::from_secs),
+                        onchain: status
+                            .latest_onchain_wallet_sync_timestamp
+                            .map(Duration::from_secs),
+                    },
                 }
             })
             .await
@@ -364,7 +377,7 @@ impl Wallet {
             max_splice_in_fee_share: self.max_splice_in_fee_share,
         };
         Ok(BalanceReport {
-            synced_at: snapshot.synced_at,
+            synced: snapshot.synced,
             ..report(
                 &snapshot.channels,
                 &snapshot.balances,
@@ -550,7 +563,7 @@ mod tests {
                     amount: Msat(5_250),
                 }],
                 uncounted: false,
-                synced_at: None,
+                synced: WalletSyncTimes::default(),
             }
         );
     }
@@ -680,7 +693,7 @@ mod tests {
                 balance: Balance::new([], []),
                 pending: Vec::new(),
                 uncounted: true,
-                synced_at: None,
+                synced: WalletSyncTimes::default(),
             }
         );
     }
@@ -701,7 +714,7 @@ mod tests {
                 balance: Balance::new([], []),
                 pending: Vec::new(),
                 uncounted: true,
-                synced_at: None,
+                synced: WalletSyncTimes::default(),
             }
         );
     }

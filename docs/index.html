@@ -913,7 +913,7 @@ Invoices and sends are resources, made by a <code>POST</code> to their collectio
 <thead><tr><th>Path</th><th>What</th></tr></thead>
 <tbody>
 <tr><td><code>GET /node</code></td><td>The node's ID</td></tr>
-<tr><td><code>GET /balance</code></td><td>Spendable, pending with each part's reason, <code>uncounted</code>, <code>synced_at</code></td></tr>
+<tr><td><code>GET /balance</code></td><td>Spendable, pending with each part's reason, <code>uncounted</code>, <code>synced_at</code> and each wallet's own sync time</td></tr>
 <tr><td><code>POST /addresses</code></td><td>A new on-chain address of the wallet's network, never one given before; <code>201</code> with no <code>Location</code>, as an address has no path to read back</td></tr>
 <tr><td><code>GET /channels</code></td><td>The node's channels: state, capacity, funding and its depth, zero-conf, commitments</td></tr>
 <tr><td><code>POST /invoices</code>, <code>GET /invoices/{payment_hash}</code></td><td>Make an invoice, with the most the LSP may withhold from its payment; read it, open (with why its latest payment failed), paid or expired</td></tr>

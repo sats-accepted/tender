@@ -1374,7 +1374,8 @@ fn a_default_tenderd_serves_no_fault_route() -> Result<(), Box<dyn Error>> {
 
 #[test]
 #[ignore = "needs Docker and just images; run with just e2e"]
-fn an_address_is_one_of_the_wallets_network_and_never_repeats() -> Result<(), Box<dyn Error>> {
+fn an_address_is_one_of_the_wallets_network_never_repeats_and_a_deposit_to_it_is_pending_once_both_wallets_sync()
+-> Result<(), Box<dyn Error>> {
     let project = Project::up()?;
     project.bootstrap()?;
     let lsp_id = project.lsp_id()?;
@@ -1404,6 +1405,8 @@ fn an_address_is_one_of_the_wallets_network_and_never_repeats() -> Result<(), Bo
         }
         Ok(balance) => Ok(!balance.uncounted
             && balance.synced_at.is_some()
+            && balance.lightning_synced_at.is_some()
+            && balance.onchain_synced_at.is_some()
             && balance.pending_msat.0.0 == 50_000_000
             && balance.pending
                 == [tender_api::PendingPart::NoChannel {

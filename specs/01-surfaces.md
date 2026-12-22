@@ -140,7 +140,7 @@ are in spec 06.
   |---|---|---|
   | `/node` | `GET` | The node: `id`, its public key |
   | `/addresses` | `POST` | A new address of the node's on-chain wallet: `address` (spec 03) |
-  | `/balance` | `GET` | `spendable_msat`, `pending_msat` (spec 00, One balance), `pending`, the parts of `pending_msat`, each with `amount_msat` and `reason` plus its reason's fields (`below_dust`: `added_msat`, `limit_msat`; `below_fee`: `fee_rate_sat_per_vb`; `fee_over_limit`: `estimate_sat_per_vb`, `limit_sat_per_vb`; `fee_over_share`: `fee_msat`, `max_share_percent`; `splicing`: `txid` and `confirmations`, both null until signed; `unconfirmed`: `txid`; `incoming_payment`, `no_channel` and `waiting`: none; spec 03, The balance), `uncounted`, whether funds are left out of both numbers (spec 03), and `synced_at`, when its chain view last synced |
+  | `/balance` | `GET` | `spendable_msat`, `pending_msat` (spec 00, One balance), `pending`, the parts of `pending_msat`, each with `amount_msat` and `reason` plus its reason's fields (`below_dust`: `added_msat`, `limit_msat`; `below_fee`: `fee_rate_sat_per_vb`; `fee_over_limit`: `estimate_sat_per_vb`, `limit_sat_per_vb`; `fee_over_share`: `fee_msat`, `max_share_percent`; `splicing`: `txid` and `confirmations`, both null until signed; `unconfirmed`: `txid`; `incoming_payment`, `no_channel` and `waiting`: none; spec 03, The balance), `uncounted`, whether funds are left out of both numbers (spec 03), `synced_at`, when its chain view last synced, and `lightning_synced_at` and `onchain_synced_at`, when each wallet last did |
   | `/channels` | `GET` | The node's channels, the one with the LSP among them: `channel_id`, `counterparty`, the peer's node ID, `state`, one of `opening`, `usable`, `offline` (ready but not live: its peer not connected or the channel not yet reestablished) or `closing` (a cooperative close begun and not yet signed; a channel whose close is signed or forced is not listed), `capacity_msat`, `spendable_msat` and `receivable_msat`, `funding_txid`, `funding_vout` and `confirmations`, the splice's once a splice locks and null until the funding is negotiated (`confirmations` also where LDK Node does not report it), `zero_conf`, whether its current funding locks unconfirmed, and `commitments`, one of `zero_fee`, `anchors` or `other`, these two null until the node knows them |
   | `/invoices` | `POST` | Makes an invoice from `amount_msat`, `description` and `expiry_secs`, within the daemon's liquidity-fee limit; the response also holds `lsp_fee_msat`, the most the LSP may withhold from its payment: the LSP's opening fee; bLIP-52 has the LSP forward at least the payment less it. It is the opening fee of the quote bought, 0 over a channel (spec 00, Liquidity) |
   | `/invoices/{payment_hash}` | `GET` | An invoice: `payment_hash`, `bolt11`, `amount_msat`, `description`, `expires_at` and `state`, one of `open`, `paid` or `expired`; once paid, `received_msat` and `withheld_msat`; while open, `failure`, why its latest payment was failed back, as an event gives it |
@@ -634,10 +634,14 @@ are in spec 06.
   of LDK Node's, only its log, and LDK Node keeps these times across
   restarts (Evidence), so `synced_at` is how a client learns the view is
   old. It says when the chain source last answered, not whether the chain
-  source is itself behind the chain's tip. A client warns when it is null
-  or older than an age the user sets; the CLI's is 300 s unless set, past
-  three missed on-chain syncs. The daemon and the CLI share a host, so its
-  age is read on the clock that timed the sync.
+  source is itself behind the chain's tip. A client with an age setting
+  warns when it is null or older than the age the user sets; the CLI's is
+  300 s unless set, past three missed on-chain syncs. The daemon and the
+  CLI share a host, so its age is read on the clock that timed the sync.
+  The balance also gives each wallet's own time, null until it has synced,
+  so a client can say which of the two is behind. The web page (The web
+  bridge) has no age setting: it shows the balance as of `synced_at`, with
+  each wallet's time beside it, and a null time as not yet synced.
 
 ## Boundaries
 
@@ -688,8 +692,8 @@ failures in spec 06, Failure Modes.
 | The CLI stops following (Ctrl-C, a closed terminal) | Nothing in the daemon changes: the invoice stays open, the send goes on | Unaffected |
 | The daemon restarts | Events in between are not replayed; a clean restart does not re-emit `invoice_paid` once `emitted_claim_ids` is persisted, while an event unacknowledged or uncommitted before a crash or during a failing `payment_store` write (or a one-time upgrade/downgrade migration while a monitor still holds the preimage) can still replay on the next start; the CLI reads state again | Unaffected |
 | The chain source is unreachable when the daemon starts | The daemon refuses to start, naming LDK Node's error: `Node::start` asks it for fee rates and syncs the Lightning wallet from it first (Evidence) | Unaffected; nothing moved |
-| The chain source stops answering a running daemon | The balance answers from the node's last chain view, `synced_at` saying when; the CLI warns once that is older than the age the user sets. A close the LSP tells the node of over their connection is seen; one it does not, and every confirmation, is not seen until the chain source answers | The wallet's while the outage is shorter than the `to_self_delay` the wallet set the LSP. Past it, a revoked commitment the LSP broadcast can go unpunished, and what it took becomes the LSP's (Evidence) |
-| A balance is read just after the daemon starts | The Lightning wallet syncs as the node starts; until the on-chain wallet's first background sync ends, the balance is the on-chain view the node last persisted and `synced_at` is from the run before, or null on a node's first start; the CLI warns if it is older than the age the user sets, or null | Unaffected |
+| The chain source stops answering a running daemon | The balance answers from the node's last chain view, `synced_at` saying when and each wallet's own time saying which sync stopped; the CLI warns once `synced_at` is older than the age the user sets. A close the LSP tells the node of over their connection is seen; one it does not, and every confirmation, is not seen until the chain source answers | The wallet's while the outage is shorter than the `to_self_delay` the wallet set the LSP. Past it, a revoked commitment the LSP broadcast can go unpunished, and what it took becomes the LSP's (Evidence) |
+| A balance is read just after the daemon starts | The Lightning wallet syncs as the node starts; until the on-chain wallet's first background sync ends, the balance is the on-chain view the node last persisted, and `synced_at` and `onchain_synced_at` are from the run before, or null on a node's first start; the CLI warns if `synced_at` is older than the age the user sets, or null | Unaffected |
 | Two daemons of different stores or networks, given one socket path, start together | One of them can replace the other's socket file; the CLI reaches only the daemon that bound last. When the other stops, it removes that socket file, and neither is reachable | Unaffected; each daemon has its own store |
 | A send to an invoice, offer or address of another network | Refused with `422` before the node sees it, naming what it found (an invoice's currency as BOLT 11's prefix gives it, `tbs` of `lntbs`; an offer's chains; the address; whether a Bark address is of mainnet) and the wallet's network | Unaffected; nothing moved |
 | A client falls behind the event stream | It is told so and disconnected; it reconnects and reads again | Unaffected |

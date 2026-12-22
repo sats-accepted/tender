@@ -18,6 +18,9 @@ default = ["aws-lc-rs", "storage-sqlite"]
 aws-lc-rs = ["ldk-node/aws-lc-rs"]
 # Spec 00, Evidence: lays out the app's one LDK network graph for size, for a device with little RAM.
 compact-graph = ["dep:lightning", "lightning/compact-graph"]
+# Spec 01, Failure Modes: `Wallet::start` fails or holds the store calls `TENDER_FAULTS` picks, for
+# `just e2e-faults`; off by default, and nix packages `tenderd` on default features.
+fault-injection = []
 # Spec 04, Choosing a store: `Wallet::start` uses bundled SQLite; hosts pass VSS or a custom
 # `PaginatedKVStore` to `Wallet::start_with_store`.
 storage-sqlite = ["ldk-node/storage-sqlite-bundled"]

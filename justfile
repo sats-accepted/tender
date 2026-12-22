@@ -296,6 +296,7 @@ docs-stale:
 # Lint with clippy, both real and test builds
 lint:
     cargo clippy --workspace --all-targets -- --deny warnings
+    cargo clippy -p tender-daemon --features fault-injection --all-targets -- --deny warnings
 
 # Run tests
 test:

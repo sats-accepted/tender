@@ -6,6 +6,8 @@ mod balance;
 #[cfg(test)]
 mod bench;
 mod channels;
+#[cfg(any(test, feature = "fault-injection"))]
+pub mod faults;
 mod follow;
 mod invoices;
 mod kv;
@@ -108,6 +110,10 @@ pub enum StartError {
          LogSink::File with a path)"
     )]
     DefaultLogSinkWithStore,
+    /// The `fault-injection` feature's plan cannot be read.
+    #[cfg(feature = "fault-injection")]
+    #[error("reading the store's fault plan")]
+    Faults(#[source] faults::PlanError),
     #[error(transparent)]
     Kv(KvError),
     #[error("legacy filesystem store at {path} exists without {sqlite_path}; move {path} aside")]
@@ -638,6 +644,8 @@ impl Wallet {
             let mode_state = prepare_sqlite_dir(&dir)?;
             restrict_node_sqlite(&dir)?;
             let sqlite = open_sqlite_store(&dir)?;
+            #[cfg(feature = "fault-injection")]
+            let sqlite = faults::FaultyStore::from_env(sqlite).map_err(StartError::Faults)?;
             // Held until the process ends: SqliteStore's StoreRuntime::Drop does not drain writes.
             mem::forget(lock);
             build_and_start(

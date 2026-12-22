@@ -182,7 +182,28 @@ pub fn router(served: Served) -> Result<Router, serde_json::Error> {
         let document = document.clone();
         async move { ([(CONTENT_TYPE, "application/json")], document) }
     };
-    Ok(with_refusals(router.route("/openapi.json", get(document))).with_state(served))
+    let router = router.route("/openapi.json", get(document));
+    #[cfg(feature = "fault-injection")]
+    let router = router.route("/faults/block", axum::routing::post(block_worker));
+    Ok(with_refusals(router).with_state(served))
+}
+
+/// Holds the worker it runs on, never yielding, from writing `block.parked` in the fault
+/// directory until the test writes `block.release` there.
+#[cfg(feature = "fault-injection")]
+async fn block_worker() -> axum::http::StatusCode {
+    use std::path::PathBuf;
+
+    let Some(dir) = std::env::var_os(tender_node::faults::DIR_VAR).map(PathBuf::from) else {
+        return axum::http::StatusCode::PRECONDITION_FAILED;
+    };
+    if std::fs::write(dir.join("block.parked"), b"").is_err() {
+        return axum::http::StatusCode::INTERNAL_SERVER_ERROR;
+    }
+    while !dir.join("block.release").exists() {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    axum::http::StatusCode::NO_CONTENT
 }
 
 /// Answers a path with no resource, or a method its resource does not take, as a problem.

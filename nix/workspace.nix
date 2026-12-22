@@ -159,6 +159,8 @@ let
   # Each dependent's non-default --features set must appear here or downstream builds recompile the member.
   extraFeatures = {
     "crates/api" = [ "openapi" ];
+    "crates/daemon" = [ "fault-injection" ];
+    "crates/node" = [ "fault-injection" ];
   };
 
   # A deps derivation and a chain of member artifacts per cargo profile: the binaries ship

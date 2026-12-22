@@ -16,6 +16,11 @@ path = "src/main.rs"
 [lints]
 workspace = true
 
+[features]
+# Spec 01, Failure Modes: tender-node's store faults, and a route that holds the worker it runs on,
+# for `just e2e-faults`; off by default, and nix packages `tenderd` on default features.
+fault-injection = ["tender-node/fault-injection"]
+
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 clap = { version = "4", features = ["derive", "env"] }

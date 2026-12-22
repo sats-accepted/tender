@@ -142,7 +142,7 @@ impl MacKey for ResponseKey {}
 pub struct LinkNumber(u64);
 
 /// A session's number within the run, from 1.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct SessionNumber(u64);
 
 #[cfg(test)]
@@ -170,11 +170,10 @@ pub enum Notice {
     LinkPrinted {
         link: LinkNumber,
     },
+    /// Presenting the link again closed its session, which was still open.
     LinkReused {
         link: LinkNumber,
         session: SessionNumber,
-        /// Whether presenting it closed the session, which was still open.
-        closed: bool,
     },
     SessionOpened {
         link: LinkNumber,
@@ -191,19 +190,9 @@ impl fmt::Display for Notice {
                 "link {link}, single use, valid {} s:",
                 LINK_LIFETIME.as_secs()
             ),
-            Self::LinkReused {
-                link,
-                session,
-                closed: true,
-            } => write!(f, "link {link} used again; session {session} closed"),
-            Self::LinkReused {
-                link,
-                session,
-                closed: false,
-            } => write!(
-                f,
-                "link {link} used again; session {session} was already closed"
-            ),
+            Self::LinkReused { link, session } => {
+                write!(f, "link {link} used again; session {session} closed")
+            }
             Self::SessionOpened { link, session } => {
                 write!(f, "link {link} opened session {session}")
             }
@@ -245,24 +234,34 @@ pub enum Exchanged {
         body: SecretBody,
         notice: Notice,
     },
-    /// [`Refusal::LinkUnknown`], unsigned: the run never printed the code, or forgot it unused.
+    Refused(NotOpened),
+}
+
+/// An exchange that opened no session, answered with its [`NotOpened::refusal`].
+#[derive(Debug)]
+pub enum NotOpened {
+    /// Unsigned: the run never printed the code, or forgot it unused.
     Unknown,
-    /// [`Refusal::LinkUsed`], signed under `code`.
+    /// Signed under `code`.
     Used {
         code: Code,
-        /// The session presenting the code closed, whose streams end.
-        closed: Option<SessionNumber>,
-        notice: Notice,
+        /// The session presenting the code closed, if it was still open.
+        closed: Option<Closed>,
     },
 }
 
-impl Exchanged {
-    /// The refusal it is answered with, or `None` for a session.
-    pub fn refusal(&self) -> Option<Refusal> {
+/// A session a link's reuse closed: its streams end, and its notice is said.
+#[derive(Debug)]
+pub struct Closed {
+    pub session: SessionNumber,
+    pub notice: Notice,
+}
+
+impl NotOpened {
+    pub fn refusal(&self) -> Refusal {
         match self {
-            Self::Opened { .. } => None,
-            Self::Unknown => Some(Refusal::LinkUnknown),
-            Self::Used { .. } => Some(Refusal::LinkUsed),
+            Self::Unknown => Refusal::LinkUnknown,
+            Self::Used { .. } => Refusal::LinkUsed,
         }
     }
 }
@@ -390,7 +389,7 @@ impl Credentials {
         let Some(link) = find(&self.links, |link| link.id.bytes(), id.bytes())
             .and_then(|index| self.links.get_mut(index))
         else {
-            return Exchanged::Unknown;
+            return Exchanged::Refused(NotOpened::Unknown);
         };
         match link.state {
             LinkState::Unused => {
@@ -420,16 +419,14 @@ impl Credentials {
             }
             LinkState::Used(session) => {
                 let (number, code) = (link.number, link.code.clone());
-                let closed = self.close(session);
-                Exchanged::Used {
-                    code,
-                    closed: closed.then_some(session),
+                let closed = self.close(session).then_some(Closed {
+                    session,
                     notice: Notice::LinkReused {
                         link: number,
                         session,
-                        closed,
                     },
-                }
+                });
+                Exchanged::Refused(NotOpened::Used { code, closed })
             }
         }
     }
@@ -539,18 +536,21 @@ mod tests {
         let start = Instant::now();
         let (mut credentials, _) = printed(start);
         let other = link_id(&Code::new([2; 32]));
-        let exchanged = credentials.exchange(&other, start, fresh(3), fresh(4));
-        assert!(matches!(exchanged, Exchanged::Unknown));
-        assert_eq!(exchanged.refusal(), Some(Refusal::LinkUnknown));
+        let Exchanged::Refused(unknown) = credentials.exchange(&other, start, fresh(3), fresh(4))
+        else {
+            panic!("opened");
+        };
+        assert!(matches!(unknown, NotOpened::Unknown));
+        assert_eq!(unknown.refusal(), Refusal::LinkUnknown);
     }
 
     #[test]
     fn a_code_opens_a_session_at_59_s_and_is_forgotten_unused_at_60_s() {
         let start = Instant::now();
         let (mut credentials, id) = printed(start);
-        let exchanged = credentials.exchange(&id, secs(start, 59), fresh(3), fresh(4));
-        assert_eq!(exchanged.refusal(), None);
-        let Exchanged::Opened { code, body, notice } = exchanged else {
+        let Exchanged::Opened { code, body, notice } =
+            credentials.exchange(&id, secs(start, 59), fresh(3), fresh(4))
+        else {
             panic!("not opened");
         };
         assert_eq!(code, Code::new([1; 32]));
@@ -571,7 +571,7 @@ mod tests {
         let (mut credentials, id) = printed(start);
         assert!(matches!(
             credentials.exchange(&id, secs(start, 60), fresh(3), fresh(4)),
-            Exchanged::Unknown
+            Exchanged::Refused(NotOpened::Unknown)
         ));
     }
 
@@ -582,18 +582,21 @@ mod tests {
         credentials.exchange(&id, secs(start, 59), fresh(3), fresh(4));
         let token = Token::new([3; 32]);
         credentials.ticket(SessionNumber(1), secs(start, 60), fresh(5));
-        let exchanged = credentials.exchange(&id, secs(start, 61), fresh(6), fresh(7));
-        assert_eq!(exchanged.refusal(), Some(Refusal::LinkUsed));
-        let Exchanged::Used {
-            code,
-            closed,
-            notice,
-        } = exchanged
+        let Exchanged::Refused(used) =
+            credentials.exchange(&id, secs(start, 61), fresh(6), fresh(7))
         else {
-            panic!("not used");
+            panic!("opened");
+        };
+        assert_eq!(used.refusal(), Refusal::LinkUsed);
+        let NotOpened::Used {
+            code,
+            closed: Some(Closed { session, notice }),
+        } = used
+        else {
+            panic!("not used, or closed nothing");
         };
         assert_eq!(code, Code::new([1; 32]));
-        assert_eq!(closed, Some(SessionNumber(1)));
+        assert_eq!(session, SessionNumber(1));
         assert_eq!(notice.to_string(), "link 1 used again; session 1 closed");
         assert!(credentials.session(&token).is_none());
         assert_eq!(credentials.ticket_index(&Ticket::new([5; 32])), None);
@@ -605,16 +608,10 @@ mod tests {
         let (mut credentials, id) = printed(start);
         credentials.exchange(&id, start, fresh(3), fresh(4));
         credentials.exchange(&id, start, fresh(5), fresh(6));
-        let Exchanged::Used { closed, notice, .. } =
-            credentials.exchange(&id, secs(start, 3_600), fresh(7), fresh(8))
-        else {
-            panic!("not used");
-        };
-        assert_eq!(closed, None);
-        assert_eq!(
-            notice.to_string(),
-            "link 1 used again; session 1 was already closed"
-        );
+        assert!(matches!(
+            credentials.exchange(&id, secs(start, 3_600), fresh(7), fresh(8)),
+            Exchanged::Refused(NotOpened::Used { closed: None, .. })
+        ));
     }
 
     #[test]

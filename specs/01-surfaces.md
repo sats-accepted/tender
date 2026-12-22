@@ -531,6 +531,14 @@ are in spec 06.
   header's check. An exchange that passes every check is answered `200`
   with a session, or `401` for a code already used or not held. Every
   `401` carries `WWW-Authenticate: Bearer realm="tender-web"` (Evidence).
+  A body that ends before it is whole is a `400`, one not whole within
+  30 s a `408`, and a failure of the bridge's own, such as no random bytes
+  from the operating system, a `500`, each of a type of its own and signed
+  when the request passed the credential and nonce checks.
+
+  These hold for a request the HTTP parser reads. One it cannot read gets
+  the parser's bare `400`, `414` or `431`, without the headers below, or
+  for an HTTP/2 preface no answer, and its connection closes (Evidence).
 - It forwards only these, to the daemon's routes of the same path without
   `/api`: `GET /api/node`, `/api/balance`, `/api/channels`,
   `/api/invoices/{payment_hash}`, `/api/payments/{payment_hash}` and
@@ -542,7 +550,9 @@ are in spec 06.
     takes one, and no other header.
   - It returns the status, `Content-Type` and body. A `Location` is moved
     under `/api`, or dropped where it names no route the bridge forwards. A
-    body over 1 MiB is not returned: `502`, of a type of its own.
+    body over 1 MiB is not returned: `502`, of a type of its own. An
+    informational status, which ends no request, is answered as a failure
+    once the request was sent (below).
   - It answers the event stream once the daemon has, so a page that reads
     after its stream opens has subscribed first (The API).
   - It answers a failure to reach the daemon with a `502` and never drops
@@ -594,6 +604,20 @@ are in spec 06.
   `/api/node` before it takes a ticket: on a `200` it takes one, waiting a
   second first when the stream never opened; on a `502` for the daemon it
   waits a second and reads again; any other answer ends its session.
+- Every local user can also hold the bridge's connections, so it bounds
+  them:
+  - A request's head must arrive within 30 s, or its connection closes,
+    and then its body within 30 s, or it is answered `408`. A page sends
+    each request whole at once.
+  - It serves at most 64 connections at once. Past them it answers a
+    connection `503`, of a type of its own, without reading it, and closes
+    it. A browser limits its connections to one server (Evidence), so 64
+    leaves room for several browsers. A page answered so has its answer
+    unsigned, or gets none, and ends its session (below), so a process
+    that holds the 64 costs the page its session; a new link opens another
+    once a connection frees.
+  - It relays at most 16 event streams at once, and answers another
+    `503`, of a type of its own. A page holds one while it is visible.
 - On SIGINT or SIGTERM the bridge ends every event stream and exits
   without waiting on a client. stdin closing, or stdout failing, ends only
   its reading of Enter. Run in the background of an interactive shell, it
@@ -605,7 +629,10 @@ are in spec 06.
 - stdout holds only links. stderr holds the links' numbers, the sessions
   opened and closed, and errors, which name the operation, the method, the
   path without its query, and the cause. Nothing the bridge prints, or
-  errs with, holds a credential but the link itself.
+  errs with, holds a credential but the link itself. A refusal prints
+  nothing. What a client without a credential can make happen at will, a
+  connection or a stream past its limit or an exchange whose body fails,
+  is said once a run, so no process can scroll the links away.
 
 ### Start
 
@@ -1202,6 +1229,21 @@ spec 06, Evidence.
   `if let Some(i) = fragment { src.truncate(i as usize); }`. Inference: a
   target with a fragment reaches the bridge without it, and the bridge
   cannot tell it had one.
+- Read 2026-12-22. hyper 1.12.0, `src/proto/h1/role.rs`,
+  `Server::on_error`: a parse error of the method, a header, the URI or
+  the version is answered `StatusCode::BAD_REQUEST`, `Parse::TooLarge`
+  `REQUEST_HEADER_FIELDS_TOO_LARGE` and `Parse::UriTooLong`
+  `URI_TOO_LONG`, a bare head; `_ => return None` for any other error.
+  `src/proto/h1/conn.rs` matches `H2_PREFACE`,
+  `b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"`, and a head not read in time
+  is `crate::Error::new_header_timeout()`, neither of which `on_error`
+  answers. `src/common/time.rs`, `Time::check`: a timeout left at its
+  default with no timer set is dropped (`Time::Empty => { warn!(..);
+  None }`). `Client::decoder`, `101 => return Ok(Some((DecodedLength::ZERO,
+  true)))`, while `100 | 102..=199` are skipped. Inference: the bridge's
+  checks and headers reach only requests the parser read; the server needs
+  a timer for its head timeout; and a daemon's `101` reaches the bridge as
+  a final answer with no body.
 - Read 2026-12-22. BOLT 11, "Encoding Overview", "Requirements", a writer:
   "SHOULD use upper case for QR codes (see BIP-0173)". BIP 173, "Bech32",
   under "Uppercase/lowercase": "inside QR codes uppercase SHOULD be used, as

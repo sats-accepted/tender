@@ -11,9 +11,7 @@ use http::request::Parts;
 use http::{HeaderMap, HeaderName, Method, StatusCode, Version};
 use serde::Deserialize;
 
-use crate::credential::{
-    Credentials, Found, Fresh, LinkId, ResponseKey, SecretBody, SessionNumber, Ticket, Token,
-};
+use crate::credential::{Credentials, Found, LinkId, ResponseKey, SessionNumber, Ticket, Token};
 use crate::hex;
 use crate::mac::Nonce;
 
@@ -22,7 +20,7 @@ pub const NONCE: HeaderName = HeaderName::from_static("tender-nonce");
 /// The header a signed answer's MAC is in.
 pub const MAC: HeaderName = HeaderName::from_static("tender-mac");
 /// The largest body a request may have, in bytes.
-pub const MAX_BODY: u64 = 64 * 1024;
+pub const MAX_BODY: usize = 64 * 1024;
 
 const SEC_FETCH_MODE: HeaderName = HeaderName::from_static("sec-fetch-mode");
 const SEC_FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
@@ -69,11 +67,19 @@ impl FromStr for Port {
     }
 }
 
+/// One of the page's files.
+#[derive(Debug)]
+pub struct Asset {
+    pub path: &'static str,
+    pub content_type: &'static str,
+    pub body: &'static [u8],
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     host: String,
     origin: String,
-    assets: &'static [&'static str],
+    assets: &'static [Asset],
 }
 
 impl Config {
@@ -82,7 +88,7 @@ impl Config {
     /// # Errors
     ///
     /// `port` is 0, which no listener is bound to, or 80.
-    pub fn new(port: u16, assets: &'static [&'static str]) -> Result<Self, PortError> {
+    pub fn new(port: u16, assets: &'static [Asset]) -> Result<Self, PortError> {
         match port {
             0 => Err(PortError::Unbound),
             80 => Err(PortError::Default),
@@ -172,16 +178,16 @@ pub enum Admission {
         refusal: Refusal,
         signing: Option<Signing>,
     },
-    /// One of the page's files, by its path.
-    Serve(&'static str),
+    Serve(&'static Asset),
     /// The stream of `session`, whose ticket admission spent. `session` may close before the
     /// shell registers the stream, so the shell checks [`Credentials::is_open`] after it does.
     Stream {
         session: SessionNumber,
     },
-    /// `POST /api/events/ticket`, answered `200` with the ticket admission issued.
+    /// `POST /api/events/ticket` from `session`, which the shell issues a ticket under the same
+    /// borrow of the credentials, answered `200` and signed.
     Ticket {
-        body: SecretBody,
+        session: SessionNumber,
         signing: Signing,
     },
 }
@@ -266,6 +272,58 @@ impl Refusal {
         }
     }
 
+    /// Its RFC 9457 `title`.
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::BadNonce => "Bad nonce",
+            Self::BadPath => "Bad path parameter",
+            Self::BadRequestLine => "Bad request line",
+            Self::BadSession => "Bad session request",
+            Self::CrossSite => "Cross-site request",
+            Self::LinkUnknown => "Link not live",
+            Self::LinkUsed => "Link already used",
+            Self::MethodNotAllowed { .. } => "Method not allowed",
+            Self::NoOrigin => "No origin",
+            Self::NotFound => "Not found",
+            Self::NotJson => "Not JSON",
+            Self::Preflight { .. } => "Preflight refused",
+            Self::TooLarge => "Body too large",
+            Self::Unauthorized => "No live credential",
+            Self::UnexpectedBody => "Unexpected body",
+            Self::WrongHost => "Wrong host",
+            Self::WrongOrigin => "Wrong origin",
+        }
+    }
+
+    /// Its RFC 9457 `detail`: what would let the request through.
+    pub fn detail(self) -> &'static str {
+        match self {
+            Self::BadNonce => "Send one Tender-Nonce of 32 lowercase hex digits.",
+            Self::BadPath => "A payment hash in the path is 64 lowercase hex digits.",
+            Self::BadRequestLine => "Send HTTP/1.1 with a path as the target.",
+            Self::BadSession => "Post {\"id\"} with the link's id in 64 lowercase hex digits.",
+            Self::CrossSite | Self::WrongOrigin => {
+                "Only the page the bridge serves may send this request."
+            }
+            Self::LinkUnknown => {
+                "The link was never printed or has expired; press Enter in tender web for a new one."
+            }
+            Self::LinkUsed => {
+                "The link was used already, and its session is closed; press Enter in tender web \
+                 for a new one."
+            }
+            Self::MethodNotAllowed { .. } => "The path takes only the methods in Allow.",
+            Self::NoOrigin => "A request other than GET or HEAD carries Origin.",
+            Self::NotFound => "The bridge serves no such path or query.",
+            Self::NotJson => "Send the body as application/json.",
+            Self::Preflight { .. } => "The bridge answers no request of another origin.",
+            Self::TooLarge => "A request body is at most 64 KiB.",
+            Self::Unauthorized => "Open a link tender web printed for a session.",
+            Self::UnexpectedBody => "The route takes no body.",
+            Self::WrongHost => "Address the bridge as 127.0.0.1 with its port.",
+        }
+    }
+
     /// The `Allow` a `405` carries, which RFC 9110 §15.5.6 requires.
     pub fn allow(self) -> Option<&'static str> {
         match self {
@@ -284,7 +342,7 @@ impl Refusal {
 #[derive(Clone, Copy, Debug)]
 enum Resource<'a> {
     Addresses,
-    Asset(&'static str),
+    Asset(&'static Asset),
     Balance,
     Channels,
     Events,
@@ -298,7 +356,7 @@ enum Resource<'a> {
 
 impl<'a> Resource<'a> {
     /// What `path` names; the bridge's routes before the page's files.
-    fn of(path: &'a str, assets: &'static [&'static str]) -> Option<Self> {
+    fn of(path: &'a str, assets: &'static [Asset]) -> Option<Self> {
         match path {
             "/api/addresses" => Some(Self::Addresses),
             "/api/balance" => Some(Self::Balance),
@@ -319,8 +377,8 @@ impl<'a> Resource<'a> {
                     .or_else(|| {
                         assets
                             .iter()
-                            .find(|asset| **asset == path)
-                            .map(|asset| Self::Asset(asset))
+                            .find(|asset| asset.path == path)
+                            .map(Self::Asset)
                     })
             }
         }
@@ -392,7 +450,7 @@ fn bearer(value: &[u8]) -> Option<Token> {
 
 /// What passed admission, before a ticket is spent or issued.
 enum Admitted {
-    Asset(&'static str),
+    Asset(&'static Asset),
     Exchange(Nonce),
     Forward(Route, Signing),
     Stream(usize),
@@ -530,7 +588,7 @@ fn check(head: &Parts, credentials: &Credentials, config: &Config) -> Result<Adm
         !length.iter().all(u8::is_ascii_digit)
             || std::str::from_utf8(length)
                 .ok()
-                .and_then(|length| length.parse::<u64>().ok())
+                .and_then(|length| length.parse::<usize>().ok())
                 .is_none_or(|length| length > MAX_BODY)
     }) {
         return Err(refuse(Refusal::TooLarge));
@@ -572,13 +630,12 @@ fn check(head: &Parts, credentials: &Credentials, config: &Config) -> Result<Adm
         .ok_or(unsigned(Refusal::Unauthorized))
 }
 
-/// Admits `head` at `now`; only a request that passes every check spends or is issued a ticket.
+/// Admits `head` at `now`; only a request that passes every check spends a ticket.
 pub fn admit(
     head: &Parts,
     credentials: &mut Credentials,
     config: &Config,
     now: Instant,
-    ticket: impl FnOnce() -> Fresh,
 ) -> Admission {
     credentials.forget_expired(now);
     let unauthorized = Admission::Refuse {
@@ -593,10 +650,27 @@ pub fn admit(
         Ok(Admitted::Stream(index)) => credentials
             .redeem(index)
             .map_or(unauthorized, |session| Admission::Stream { session }),
-        Ok(Admitted::Ticket(session, signing)) => credentials
-            .ticket(session, now, ticket())
-            .map_or(unauthorized, |body| Admission::Ticket { body, signing }),
+        Ok(Admitted::Ticket(session, signing)) => Admission::Ticket { session, signing },
     }
+}
+
+/// Where a `Location` the daemon answered with points on the bridge: under `/api`, when it
+/// names a read the bridge forwards.
+pub fn bridge_location(daemon: &str) -> Option<String> {
+    let path = format!("/api{daemon}");
+    let forwarded = match Resource::of(&path, &[])? {
+        Resource::Addresses
+        | Resource::Asset(_)
+        | Resource::Events
+        | Resource::Invoices
+        | Resource::Session
+        | Resource::Ticket => false,
+        Resource::Balance | Resource::Channels | Resource::Node => true,
+        Resource::Invoice(hash) | Resource::Payment(hash) => {
+            hex::decode::<32>(hash.as_bytes()).is_some()
+        }
+    };
+    forwarded.then_some(path)
 }
 
 #[derive(Deserialize)]

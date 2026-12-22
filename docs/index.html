@@ -231,8 +231,9 @@ in LDK Node's store, exclusive startup repair, the event loop and the splice-in 
 <li><a href="../crates/cli/src/main.rs"><code>tender-cli</code></a>, the <code>tender</code>
 binary, a client of that API.</li>
 <li><a href="../crates/web/src/lib.rs"><code>tender-web</code></a>, the bridge behind
-<code>tender web</code>, so far its pure core: which requests it admits, the run's links,
-sessions and tickets, and the MAC it signs answers with
+<code>tender web</code>: a pure core that decides which requests it admits, holds the run's
+links, sessions and tickets, and signs answers, and a shell that listens, forwards to the
+daemon's socket and prints the links
 (<a href="../specs/01-surfaces.md#the-web-bridge">spec 01</a>).</li>
 <li><a href="../crates/regtest/src/lib.rs"><code>tender-regtest</code></a>, the Docker harness
 the end-to-end test runs on.</li>
@@ -248,7 +249,7 @@ features it picks (<a href="../README.md#embedding-the-library">README</a>,
 <code class="commit">41a2c16</code>).</li>
 </ul>
 <figure>
-<svg viewBox="0 -4 680 304" role="img" aria-label="Dependencies between the wallet's crates, leaving out the generated workspace-hack every crate depends on: tender-cli depends on tender-api and tender-core; tender-api depends on tender-core; tender-daemon depends on tender-api, tender-node and tender-core; tender-node depends on tender-core and on the forked LDK Node. tender-regtest is only a dev-dependency of the CLI, for its end-to-end test. tender-web depends on no other crate of the wallet.">
+<svg viewBox="0 -4 680 304" role="img" aria-label="Dependencies between the wallet's crates, leaving out the generated workspace-hack every crate depends on: tender-cli depends on tender-api and tender-core; tender-api depends on tender-core; tender-daemon depends on tender-api, tender-node and tender-core; tender-node depends on tender-core and on the forked LDK Node. tender-regtest is only a dev-dependency of the CLI, for its end-to-end test. tender-cli also depends on tender-web, which depends on no other crate of the wallet.">
 <defs><marker id="a2" viewBox="0 0 8 8" refX="7" refY="4" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" orient="auto"><path d="M0,0 L8,4 L0,8 z" class="head"/></marker></defs>
 <rect x="30" y="30" width="170" height="56" rx="6" class="box shell"/>
 <text x="115" y="54" text-anchor="middle">tender-cli</text>
@@ -265,9 +266,9 @@ features it picks (<a href="../README.md#embedding-the-library">README</a>,
 <rect x="255" y="130" width="170" height="56" rx="6" class="box shell"/>
 <text x="340" y="154" text-anchor="middle">tender-node</text>
 <text x="340" y="172" text-anchor="middle" class="small">the node shell</text>
-<rect x="480" y="130" width="170" height="56" rx="6" class="box"/>
+<rect x="480" y="130" width="170" height="56" rx="6" class="box shell"/>
 <text x="565" y="154" text-anchor="middle">tender-web</text>
-<text x="565" y="172" text-anchor="middle" class="small">the web bridge's core</text>
+<text x="565" y="172" text-anchor="middle" class="small">the web bridge</text>
 <rect x="30" y="230" width="170" height="56" rx="6" class="box core"/>
 <text x="115" y="254" text-anchor="middle">tender-core</text>
 <text x="115" y="272" text-anchor="middle" class="small">pure: no I/O, no clock</text>
@@ -282,6 +283,7 @@ features it picks (<a href="../README.md#embedding-the-library">README</a>,
 <line x1="275" y1="86" x2="185" y2="228" class="edge" marker-end="url(#a2)"/>
 <line x1="300" y1="186" x2="195" y2="228" class="edge" marker-end="url(#a2)"/>
 <line x1="380" y1="186" x2="500" y2="228" class="edge" marker-end="url(#a2)"/>
+<path d="M200,78 H232 V108 H565 V128" class="edge" marker-end="url(#a2)"/>
 <path d="M115,30 V14 H565 V28" class="edge dashed" marker-end="url(#a2)"/>
 <text x="340" y="10" text-anchor="middle" class="small">dev-dependency, for the CLI's e2e test</text>
 </svg>

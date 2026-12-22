@@ -19,6 +19,7 @@ bitcoin = { version = "0.32", features = ["base64", "rand-std", "serde"] }
 bitcoin-units = { version = "0.1", default-features = false, features = ["serde", "std"] }
 bitcoin_hashes = { version = "0.14", features = ["io", "serde"] }
 bitflags = { version = "2", default-features = false, features = ["std"] }
+futures-util = { version = "0.3", features = ["channel", "io", "sink"] }
 getrandom = { version = "0.3", default-features = false, features = ["std"] }
 hex-conservative = { version = "0.2" }
 hyper = { version = "1", features = ["client", "http1", "server"] }

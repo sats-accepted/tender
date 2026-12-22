@@ -12,7 +12,18 @@ use crate::mac::link_id;
 const PORT: u16 = 4321;
 const HOST_VALUE: &str = "127.0.0.1:4321";
 const ORIGIN_VALUE: &str = "http://127.0.0.1:4321";
-const ASSETS: &[&str] = &["/", "/app.js"];
+const ASSETS: &[Asset] = &[
+    Asset {
+        path: "/",
+        content_type: "text/html",
+        body: b"",
+    },
+    Asset {
+        path: "/app.js",
+        content_type: "text/javascript",
+        body: b"",
+    },
+];
 const NONCE_HEX: &str = "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf";
 const ISSUED: [u8; 32] = [0x77; 32];
 const HASH: &str = "abababababababababababababababababababababababababababababababab";
@@ -145,13 +156,7 @@ fn events(run: &Run) -> Req {
 }
 
 fn admitted(run: &mut Run, req: &Req) -> Admission {
-    admit(
-        &req.parts(),
-        &mut run.credentials,
-        &config(),
-        run.now,
-        || Fresh(ISSUED),
-    )
+    admit(&req.parts(), &mut run.credentials, &config(), run.now)
 }
 
 fn admitted_with(run: &mut Run, req: impl FnOnce(&Run) -> Req) -> Admission {
@@ -232,11 +237,14 @@ fn the_page_and_the_exchange_need_no_session() {
     let mut run = run();
     assert!(matches!(
         admitted(&mut run, &Req::new(Method::GET, "/app.js")),
-        Admission::Serve("/app.js")
+        Admission::Serve(Asset {
+            path: "/app.js",
+            ..
+        })
     ));
     assert!(matches!(
         admitted(&mut run, &Req::new(Method::HEAD, "/")),
-        Admission::Serve("/")
+        Admission::Serve(Asset { path: "/", .. })
     ));
     let Admission::Exchange { nonce: sent } = admitted(&mut run, &exchange()) else {
         panic!("not an exchange");
@@ -258,11 +266,16 @@ fn an_event_stream_spends_its_ticket_once() {
 #[test]
 fn a_ticket_is_issued_to_the_session_signed_and_opens_its_stream() {
     let mut run = run();
-    let Admission::Ticket { body, signing } =
+    let Admission::Ticket { session, signing } =
         admitted_with(&mut run, |run| api_post(run, "/api/events/ticket"))
     else {
         panic!("no ticket");
     };
+    assert_eq!(session, SessionNumber::for_test(2));
+    let body = run
+        .credentials
+        .ticket(session, run.now, Fresh(ISSUED))
+        .unwrap();
     assert_eq!(
         body.as_bytes(),
         format!(r#"{{"ticket":"{}"}}"#, "77".repeat(32)).as_bytes()
@@ -396,7 +409,7 @@ fn row_4_refuses_a_cross_site_request_and_none_but_on_navigating_to_the_page() {
         .with("sec-fetch-mode", "navigate");
     assert!(matches!(
         admitted(&mut run, &navigate),
-        Admission::Serve("/")
+        Admission::Serve(Asset { path: "/", .. })
     ));
     let no_mode = Req::new(Method::GET, "/").with("sec-fetch-site", "none");
     assert_eq!(refused(&mut run, &no_mode), (Refusal::CrossSite, false));
@@ -523,13 +536,21 @@ fn row_6_checks_the_method_before_the_query() {
 
 #[test]
 fn row_6_matches_the_bridges_routes_before_the_pages_files() {
+    const SHADOWING: &[Asset] = &[
+        Asset {
+            path: "/api/node",
+            content_type: "text/html",
+            body: b"",
+        },
+        Asset {
+            path: "/session",
+            content_type: "text/html",
+            body: b"",
+        },
+    ];
     let mut run = run();
-    let config = Config::new(PORT, &["/", "/api/node", "/session"]).unwrap();
-    let mut admit_with = |req: Req| {
-        admit(&req.parts(), &mut run.credentials, &config, run.now, || {
-            Fresh(ISSUED)
-        })
-    };
+    let config = Config::new(PORT, SHADOWING).unwrap();
+    let mut admit_with = |req: Req| admit(&req.parts(), &mut run.credentials, &config, run.now);
     assert!(matches!(
         admit_with(Req::new(Method::GET, "/api/node")),
         Admission::Refuse {
@@ -768,6 +789,33 @@ fn row_11_refuses_a_path_parameter_that_is_not_64_lowercase_hex_digits_without_d
 }
 
 #[test]
+fn a_daemons_location_moves_under_api_only_when_it_names_a_forwarded_read() {
+    let hash = hash();
+    assert_eq!(
+        bridge_location(&format!("/invoices/{hash}")),
+        Some(format!("/api/invoices/{hash}"))
+    );
+    assert_eq!(
+        bridge_location(&format!("/payments/{hash}")),
+        Some(format!("/api/payments/{hash}"))
+    );
+    assert_eq!(bridge_location("/node"), Some("/api/node".to_string()));
+    for location in [
+        format!("/onchain-payments/{hash}"),
+        format!("/invoices/{}", hash.to_uppercase()),
+        format!("/invoices/{hash}?x=1"),
+        "/invoices".to_string(),
+        "/events".to_string(),
+        "/addresses".to_string(),
+        "https://example.com/node".to_string(),
+        "node".to_string(),
+        String::new(),
+    ] {
+        assert_eq!(bridge_location(&location), None, "{location}");
+    }
+}
+
+#[test]
 fn an_exchange_body_is_an_id_of_64_lowercase_hex_digits() {
     let id = "4a".repeat(32);
     assert!(exchange_id(format!(r#"{{"id":"{id}"}}"#).as_bytes()).is_ok());
@@ -827,6 +875,10 @@ fn each_refusal_has_its_status_and_a_problem_type_of_its_own() {
             "{refusal:?}"
         );
     }
+    assert!(
+        all.iter()
+            .all(|refusal| !refusal.title().is_empty() && refusal.detail().ends_with('.'))
+    );
     let mut types: Vec<&str> = all.iter().map(|refusal| refusal.problem_type()).collect();
     assert!(types.iter().all(|kind| kind.starts_with("/problems/web-")));
     types.sort_unstable();
@@ -1192,7 +1244,7 @@ proptest! {
                 prop_assert!(matches!(case.kind, Kind::Exchange));
             }
             (None, Admission::Serve(asset)) => {
-                prop_assert_eq!(asset, case.kind.target(&run, false));
+                prop_assert_eq!(asset.path, case.kind.target(&run, false));
             }
             (None, Admission::Stream { .. }) => {
                 prop_assert!(matches!(case.kind, Kind::Events));

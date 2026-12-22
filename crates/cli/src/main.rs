@@ -29,6 +29,8 @@ use tender_core::fee_limit::MaxRoutingFee;
 use tender_core::invoice::Paid;
 use tender_core::network::Network;
 use tender_core::report::causes;
+use tender_web::admit::Port;
+use tender_web::bridge::{self, Options, Terminal};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
 /// How often a follower tries a daemon that stopped.
@@ -103,6 +105,16 @@ enum Command {
         #[arg(long)]
         expiry_secs: Option<u32>,
     },
+    /// Serve a web page of the wallet on 127.0.0.1, printing a link to open it
+    ///
+    /// It serves until SIGINT or SIGTERM. Each link opens one session, once, within 60 s;
+    /// Enter prints a new one. Run it in the foreground, or with stdin from /dev/null: in the
+    /// background of an interactive shell it stops on its first read of the terminal.
+    Web {
+        /// The port to listen on; 0 lets the system pick one, and 80 is refused
+        #[arg(long, default_value = "0")]
+        port: Port,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -160,6 +172,34 @@ fn interrupts() -> Option<Signal> {
     signal(SignalKind::interrupt())
         .inspect_err(|error| eprintln!("warning: Ctrl-C ends the CLI at once: {error}"))
         .ok()
+}
+
+/// SIGINT or SIGTERM, listened for from now on; one that cannot be listened for keeps its
+/// default, which ends the CLI at once.
+fn stops() -> impl Future<Output = ()> {
+    let listen = |kind, name: &'static str| {
+        signal(kind)
+            .inspect_err(|error| eprintln!("warning: {name} ends tender web at once: {error}"))
+            .ok()
+    };
+    let next = |signal: Option<Signal>| async move {
+        if let Some(mut signal) = signal
+            && signal.recv().await.is_some()
+        {
+            return;
+        }
+        std::future::pending::<()>().await;
+    };
+    let (interrupt, terminate) = (
+        next(listen(SignalKind::interrupt(), "SIGINT")),
+        next(listen(SignalKind::terminate(), "SIGTERM")),
+    );
+    async move {
+        tokio::select! {
+            () = interrupt => {}
+            () = terminate => {}
+        }
+    }
 }
 
 /// Runs `work` unless Ctrl-C comes first, which ends only the CLI's part.
@@ -663,7 +703,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
         cli.network,
         std::env::var_os("XDG_RUNTIME_DIR").map(Into::into),
     )?;
-    let client = Client::new(socket);
+    let client = Client::new(socket.clone());
     match cli.command {
         Command::Address => {
             let address = client.create_address().await?;
@@ -720,6 +760,19 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
                     paid.received, paid.withheld
                 ),
             )?;
+        }
+        Command::Web { port } => {
+            let options = Options {
+                port,
+                socket,
+                assets: &[],
+            };
+            let terminal = Terminal {
+                stdin: io::BufReader::new(io::stdin()),
+                stdout: io::stdout(),
+                stderr: io::stderr(),
+            };
+            bridge::serve(options, terminal, stops()).await?;
         }
     }
     Ok(())

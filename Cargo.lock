@@ -2108,6 +2108,7 @@ dependencies = [
  "tender-api",
  "tender-core",
  "tender-regtest",
+ "tender-web",
  "tender-workspace-hack",
  "thiserror",
  "tokio",
@@ -2180,13 +2181,19 @@ name = "tender-web"
 version = "0.0.1"
 dependencies = [
  "bitcoin_hashes",
+ "futures-util",
+ "getrandom 0.3.4",
  "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "proptest",
  "serde",
  "serde_json",
  "subtle",
  "tender-workspace-hack",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -2199,6 +2206,7 @@ dependencies = [
  "bitcoin_hashes",
  "bitflags",
  "cc",
+ "futures-util",
  "getrandom 0.3.4",
  "hex-conservative 0.2.3",
  "hyper",

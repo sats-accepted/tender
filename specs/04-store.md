@@ -191,7 +191,7 @@ existing state (which would trigger an LSP force-close, spec 02).
   | `""` | `migration` | Version byte (`1`), `from_version` and `to_version` integers | Present only while migrating |
   | `invoices` | `<payment_hash_hex>` (64 lowercase hex) | Version byte (`1`), 8-byte big-endian BOLT11 byte length, BOLT11 UTF-8 text, 1-byte failure tag (`0` absent, `1` present), optional UTF-8 latest failed-back reason (reason code, plus withheld and quoted msat for `lsp_overcharged`; spec 01, The API) | Permanent |
   | `open_invoices` | `<payment_hash_hex>` (64 lowercase hex) | Version byte (`1`), 8-byte big-endian Unix timestamp (seconds) of expiry deadline (`expires_at + 4 h`, spec 01) | Removed when paid or expired |
-  | `sends` | `<payment_hash_hex>` (64 lowercase hex) | Version byte (`1`), latest send failure reason code | Removed on retry |
+  | `sends` | `<payment_hash_hex>` (64 lowercase hex) | Version byte (`1`), latest send failure reason code, written only for a send whose failed record older code wrote (spec 01, Invoices and sends) | Removed on retry |
   | `splice_ins` | `<user_splice_id_hex>` (32 lowercase hex) | Version byte (`1`), 8-byte big-endian fee rate in sat/kWu (`>= 253`), 1-byte contribution tag (`0` absent, `1` present followed by 8-byte big-endian added satoshis and 8-byte big-endian estimated fee satoshis), 1-byte state tag (`0` negotiating, `1` signed followed by 32-byte raw txid) (spec 03, Records and restarts) | Removed once locked or failed |
   | `onchain_payments` | `<id_hex>` (64 lowercase hex) | Version byte (`1`), immutable intent (`address`, `amount` or `all`, explicit `fee_rate_sat_per_vb`, `below_estimate`), resolved fee rate and `estimate_sat_per_vb`, active `user_splice_id` or direct-send operation ID, optional pending-bump marker, append-only signed versions (`txid`, `fee`, `rate`), optional pre-signing failure reason (spec 03, Records and restarts) | Permanent (idempotency ledger) |
 
@@ -344,8 +344,10 @@ existing state (which would trigger an LSP force-close, spec 02).
     `tender / invoices / <payment_hash_hex>` + one O(1)
     `Node::inbound_payment_by_hash(&payment_hash)`;
   - `GET /payments/{payment_hash}`: one O(1)
-    `Node::payment(&PaymentId(payment_hash.0))` + one `KVStore::read` of
-    `tender / sends / <payment_hash_hex>` when failed;
+    `Node::payment_record(&PaymentId(payment_hash.0))`, which holds the
+    send's amount and why its latest attempt failed, + one `KVStore::read`
+    of `tender / sends / <payment_hash_hex>` only for a failed record older
+    code wrote;
   - `GET /onchain-payments/{id}`: one `KVStore::read` of
     `tender / onchain_payments / <id_hex>` + O(versions) local BDK `tx_status`
     and pending-splice checks across that send's signed RBF versions.

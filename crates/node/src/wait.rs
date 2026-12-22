@@ -11,8 +11,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, SystemTimeError, UNIX_EPOCH};
 
 use ldk_node::bitcoin::Txid;
+use ldk_node::lightning::ln::channelmanager::PaymentId;
 use ldk_node::lightning_types::payment::PaymentHash;
-use ldk_node::payment::{ConfirmationStatus, PaymentDirection, UnspentOutput};
+use ldk_node::payment::{ConfirmationStatus, FailureProvenance, PaymentDirection, UnspentOutput};
 use ldk_node::{
     ChannelDetails, Event, Node, NodeError, OnchainSyncedTx, PaymentReceiveFailureReason,
 };
@@ -499,7 +500,30 @@ async fn reserve(sender: &mpsc::Sender<(PaymentHash, Duration)>) -> Option<Deadl
         .map(DeadlinePermit)
 }
 
-async fn apply_record(kv: &KvStore, event: WalletEvent) -> Result<(), KvError> {
+/// The send whose failure `event` reports.
+fn failed_send(event: WalletEvent) -> Option<PaymentHash> {
+    match event {
+        WalletEvent::PaymentFailed { payment_hash, .. } => Some(payment_hash),
+        _ => None,
+    }
+}
+
+/// How the node recorded the failure of the send to `payment_hash`; `None` unless it is failed.
+fn send_failure(
+    node: &Node,
+    payment_hash: PaymentHash,
+) -> Result<Option<FailureProvenance>, NodeError> {
+    node.payment_record(&PaymentId(payment_hash.0))
+        .map(|record| record.and_then(|record| record.failure))
+}
+
+/// Writes what `event` changes in the wallet's records; `failure` is how the node recorded the
+/// failure a `PaymentFailed` reports.
+async fn apply_record(
+    kv: &KvStore,
+    event: WalletEvent,
+    failure: Option<FailureProvenance>,
+) -> Result<(), KvError> {
     let (payment_hash, change) = match event {
         WalletEvent::FailedBack {
             payment_hash,
@@ -516,6 +540,10 @@ async fn apply_record(kv: &KvStore, event: WalletEvent) -> Result<(), KvError> {
             payment_hash,
             reason,
         } => {
+            // Only older code's record lacks the node's reason; for any other the event is stale.
+            if failure != Some(FailureProvenance::Legacy) {
+                return Ok(());
+            }
             return match kv.set_send_failure(payment_hash, reason).await {
                 Ok(()) => Ok(()),
                 Err(KvError::CorruptRecord {
@@ -538,7 +566,7 @@ async fn apply_record(kv: &KvStore, event: WalletEvent) -> Result<(), KvError> {
 }
 
 /// Writes what `event` changes in the wallet's own records.
-async fn record(kv: &KvStore, event: WalletEvent) -> Result<(), Unhandled> {
+async fn record(node: &Arc<Node>, kv: &KvStore, event: WalletEvent) -> Result<(), Unhandled> {
     let payment_hash = match event {
         WalletEvent::FailedBack { payment_hash, .. }
         | WalletEvent::PaymentFailed { payment_hash, .. }
@@ -553,12 +581,24 @@ async fn record(kv: &KvStore, event: WalletEvent) -> Result<(), Unhandled> {
             return Ok(());
         }
     };
-    apply_record(kv, event)
+    let failed = |source| Unhandled::Record {
+        payment_hash,
+        source,
+    };
+    let failure = match failed_send(event) {
+        Some(payment_hash) => {
+            let node = Arc::clone(node);
+            Handle::current()
+                .spawn_blocking(move || send_failure(&node, payment_hash))
+                .await
+                .map_err(|source| failed(RecordError::SendUnfinished(source)))?
+                .map_err(|source| failed(RecordError::Send(source)))?
+        }
+        None => None,
+    };
+    apply_record(kv, event, failure)
         .await
-        .map_err(|source| Unhandled::Record {
-            payment_hash,
-            source: RecordError::Kv(source),
-        })
+        .map_err(|source| failed(RecordError::Kv(source)))
 }
 
 fn replay_queued_events_with(
@@ -567,11 +607,21 @@ fn replay_queued_events_with(
     runtime: &Handle,
     mut next_event: impl FnMut() -> Option<Event>,
     mut event_handled: impl FnMut() -> Result<(), NodeError>,
+    mut failure: impl FnMut(PaymentHash) -> Result<Option<FailureProvenance>, NodeError>,
 ) -> Result<(), RepairError> {
     while let Some(event) = next_event() {
         if let Some(wallet_event) = translate(&event) {
+            let failure = failed_send(wallet_event)
+                .map(|payment_hash| {
+                    failure(payment_hash).map_err(|source| RepairError::Send {
+                        payment_hash,
+                        source,
+                    })
+                })
+                .transpose()?
+                .flatten();
             runtime
-                .block_on(apply_record(kv, wallet_event))
+                .block_on(apply_record(kv, wallet_event, failure))
                 .map_err(RepairError::Kv)?;
         }
         runtime
@@ -595,6 +645,7 @@ pub(crate) fn replay_queued_events(
         runtime,
         || node.next_event(),
         || node.event_handled(),
+        |payment_hash| send_failure(node, payment_hash),
     )
 }
 
@@ -777,7 +828,7 @@ async fn handle(
                 deadlines.remove(payment_hash);
             }
             // Recorded first, so a subscriber reading on the event finds it.
-            record(kv, event).await?;
+            record(node, kv, event).await?;
             // None subscribed is no failure: what changed is in the store.
             let _ = sender.send(event);
         }
@@ -838,11 +889,19 @@ impl Wallet {
 #[cfg(test)]
 mod tests {
     use ldk_node::lightning::events::PaymentFailureReason;
-    use ldk_node::lightning::ln::channelmanager::PaymentId;
 
     use super::*;
 
     const HASH: PaymentHash = PaymentHash([1; 32]);
+
+    /// A failed send's record as older code wrote it, with no reason of the node's.
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "the shape of a read of the node's record"
+    )]
+    fn legacy(_: PaymentHash) -> Result<Option<FailureProvenance>, NodeError> {
+        Ok(Some(FailureProvenance::Legacy))
+    }
 
     #[test]
     fn a_send_that_failed_is_an_event_with_ldks_reason() {
@@ -1235,12 +1294,13 @@ mod tests {
             kv.write(kv::PRIMARY, kv::SENDS_SECONDARY, &key, raw.clone())
                 .await
                 .unwrap();
-            record(
+            apply_record(
                 &kv,
                 WalletEvent::PaymentFailed {
                     payment_hash: HASH,
                     reason: Reason(Some(PaymentFailureReason::RouteNotFound)),
                 },
+                Some(FailureProvenance::Legacy),
             )
             .await
             .unwrap();
@@ -1346,6 +1406,7 @@ mod tests {
                 queued.borrow_mut().pop_front();
                 Ok(())
             },
+            legacy,
         )
         .unwrap();
         assert_eq!(acks, 4);
@@ -1384,6 +1445,7 @@ mod tests {
                 queued.borrow_mut().pop_front();
                 Ok(())
             },
+            legacy,
         )
         .unwrap();
         assert_eq!(acks, 1);
@@ -1474,6 +1536,7 @@ mod tests {
                 failing_kv.borrow_mut().pop_front();
                 Ok(())
             },
+            legacy,
         )
         .unwrap_err();
         assert!(!acked);
@@ -1490,11 +1553,86 @@ mod tests {
             handle,
             || failing_ack.front().cloned(),
             || Err(NodeError::PersistenceFailed),
+            legacy,
         )
         .unwrap_err();
         assert!(matches!(
             err,
             RepairError::EventHandled(NodeError::PersistenceFailed)
+        ));
+    }
+
+    #[test]
+    fn a_send_failure_the_node_recorded_or_that_is_stale_writes_no_send_row() {
+        use std::cell::RefCell;
+        use std::collections::VecDeque;
+
+        let kv = KvStore::in_memory();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let handle = runtime.handle();
+        let route = Some(PaymentFailureReason::RouteNotFound);
+        // A record failed by this node, then one a retry has made pending again.
+        for failure in [Some(FailureProvenance::Recorded(None)), None] {
+            let queued = RefCell::new(VecDeque::from([Event::PaymentFailed {
+                payment_id: PaymentId(HASH.0),
+                payment_hash: Some(HASH),
+                reason: route,
+            }]));
+            let mut read = Vec::new();
+            replay_queued_events_with(
+                &kv,
+                &[],
+                handle,
+                || queued.borrow().front().cloned(),
+                || {
+                    queued.borrow_mut().pop_front();
+                    Ok(())
+                },
+                |payment_hash| {
+                    read.push(payment_hash);
+                    Ok(failure)
+                },
+            )
+            .unwrap();
+            assert_eq!(read, [HASH]);
+            assert_eq!(handle.block_on(kv.send_failure(HASH)).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn a_failed_read_of_the_nodes_record_stops_replay_before_the_ack() {
+        let kv = KvStore::in_memory();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut acked = false;
+        let err = replay_queued_events_with(
+            &kv,
+            &[],
+            runtime.handle(),
+            || {
+                Some(Event::PaymentFailed {
+                    payment_id: PaymentId(HASH.0),
+                    payment_hash: Some(HASH),
+                    reason: None,
+                })
+            },
+            || {
+                acked = true;
+                Ok(())
+            },
+            |_| Err(NodeError::PersistenceFailed),
+        )
+        .unwrap_err();
+        assert!(!acked);
+        assert!(matches!(
+            err,
+            RepairError::Send {
+                payment_hash: HASH,
+                source: NodeError::PersistenceFailed
+            }
         ));
     }
 
@@ -1519,6 +1657,7 @@ mod tests {
                 queued.borrow_mut().pop_front();
                 Ok(())
             },
+            legacy,
         )
         .unwrap();
         acks

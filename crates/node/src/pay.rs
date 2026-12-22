@@ -12,7 +12,7 @@ use ldk_node::lightning::ln::channelmanager::PaymentId;
 use ldk_node::lightning::routing::router::RouteParametersConfig;
 use ldk_node::lightning_invoice::Currency;
 use ldk_node::lightning_types::payment::PaymentHash;
-use ldk_node::payment::{PaymentDetails, PaymentDirection, PaymentStatus};
+use ldk_node::payment::{FailureProvenance, PaymentDirection, PaymentRecord, PaymentStatus};
 use ldk_node::{FailStop, Node, NodeError};
 use tender_core::amount::Msat;
 use tender_core::error::ErrorKind;
@@ -307,9 +307,8 @@ pub enum Attempt {
 /// Where a send is in its life: pending, then succeeded or failed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SendState {
-    /// Why its latest attempt failed, as the node's failure event gave it; unknown until that
-    /// event is handled, for a refusal at the hand-off LDK names no reason for, or for a send
-    /// whose record is lost.
+    /// Why its latest attempt failed, as the node recorded it; for a send older code failed, as
+    /// its failure event gave it, and unknown until the wallet has handled that event.
     Failed {
         reason: Option<Reason>,
     },
@@ -347,15 +346,22 @@ enum Record {
     Sent(Payment),
 }
 
-fn record(payment_hash: PaymentHash, details: Option<&PaymentDetails>) -> Record {
-    match details {
+fn record(payment_hash: PaymentHash, stored: Option<&PaymentRecord>) -> Record {
+    match stored {
         None => Record::Nothing,
-        Some(details) if details.direction == PaymentDirection::Inbound => Record::Inbound,
-        Some(details) => Record::Sent(Payment {
+        Some(PaymentRecord { details, .. }) if details.direction == PaymentDirection::Inbound => {
+            Record::Inbound
+        }
+        Some(PaymentRecord { details, failure }) => Record::Sent(Payment {
             payment_hash,
             amount: details.amount_msat.map(Msat),
             state: match details.status {
-                PaymentStatus::Failed => SendState::Failed { reason: None },
+                PaymentStatus::Failed => SendState::Failed {
+                    reason: match failure {
+                        Some(FailureProvenance::Recorded(reason)) => Some(Reason(*reason)),
+                        Some(FailureProvenance::Legacy) | None => None,
+                    },
+                },
                 PaymentStatus::Pending => SendState::Pending,
                 PaymentStatus::Succeeded => SendState::Succeeded {
                     fee: details.fee_paid_msat.map(Msat),
@@ -563,8 +569,8 @@ impl Wallet {
         let others: Vec<PaymentHash> = retry_set.hashes().skip(1).collect();
         self.blocking(move |node| {
             let read = |payment_hash: PaymentHash| {
-                node.payment(&PaymentId(payment_hash.0))
-                    .map(|details| (payment_hash, record(payment_hash, details.as_ref())))
+                node.payment_record(&PaymentId(payment_hash.0))
+                    .map(|stored| (payment_hash, record(payment_hash, stored.as_ref())))
                     .map_err(|source| PayError::Payment {
                         payment_hash,
                         source,
@@ -634,17 +640,17 @@ impl Wallet {
         }
     }
 
-    /// The send to the invoice for `payment_hash`, as the node's store has it, with why its
-    /// latest attempt failed as the wallet recorded it; `None` if the wallet sent none.
+    /// The send to the invoice for `payment_hash`, its amount and why its latest attempt failed
+    /// from one read of the node's record; `None` if the wallet sent none.
     ///
     /// # Errors
     ///
-    /// The node's payment store cannot be read, the wallet's record of why it failed cannot be
-    /// read or is corrupt, or the runtime shuts down.
+    /// The node's payment store cannot be read, the wallet's record of why a send older code
+    /// failed cannot be read or is corrupt, or the runtime shuts down.
     pub async fn payment(&self, payment_hash: PaymentHash) -> Result<Option<Payment>, PayError> {
         let payment_id = PaymentId(payment_hash.0);
-        let details = self
-            .blocking(move |node| node.payment(&payment_id))
+        let stored = self
+            .blocking(move |node| node.payment_record(&payment_id))
             .await
             .map_err(|source| PayError::ReadShutdown {
                 payment_hash,
@@ -654,13 +660,15 @@ impl Wallet {
                 payment_hash,
                 source,
             })?;
-        match record(payment_hash, details.as_ref()) {
+        let legacy =
+            stored.as_ref().and_then(|stored| stored.failure) == Some(FailureProvenance::Legacy);
+        match record(payment_hash, stored.as_ref()) {
             Record::Inbound | Record::Nothing => Ok(None),
             Record::Sent(Payment {
                 state: SendState::Failed { .. },
                 amount,
                 ..
-            }) => {
+            }) if legacy => {
                 let kv = self.kv.clone();
                 let reason = joined(
                     self.runtime
@@ -813,7 +821,7 @@ impl Wallet {
 #[cfg(test)]
 mod tests {
     use ldk_node::lightning_invoice::Bolt11Invoice;
-    use ldk_node::payment::PaymentKind;
+    use ldk_node::payment::{PaymentDetails, PaymentKind};
 
     use super::*;
 
@@ -870,7 +878,17 @@ mod tests {
         scan(&text, Network::Regtest, issued + Duration::from_hours(2)).unwrap_err()
     }
 
-    fn outbound(status: PaymentStatus, amount_msat: Option<u64>) -> PaymentDetails {
+    /// A send's record as this node writes it: a failure has its reason, here none.
+    fn outbound(status: PaymentStatus, amount_msat: Option<u64>) -> PaymentRecord {
+        let failure =
+            (status == PaymentStatus::Failed).then_some(FailureProvenance::Recorded(None));
+        PaymentRecord {
+            details: outbound_details(status, amount_msat),
+            failure,
+        }
+    }
+
+    fn outbound_details(status: PaymentStatus, amount_msat: Option<u64>) -> PaymentDetails {
         PaymentDetails {
             id: PaymentId([1; 32]),
             kind: PaymentKind::Bolt11 {
@@ -899,7 +917,9 @@ mod tests {
         assert_eq!(state(PaymentStatus::Pending), Some(SendState::Pending));
         assert_eq!(
             state(PaymentStatus::Failed),
-            Some(SendState::Failed { reason: None })
+            Some(SendState::Failed {
+                reason: Some(Reason(None))
+            })
         );
         assert_eq!(
             state(PaymentStatus::Succeeded),
@@ -907,6 +927,36 @@ mod tests {
                 fee: Some(Msat(1_000))
             })
         );
+    }
+
+    #[test]
+    fn a_failed_send_has_the_reason_the_node_recorded_and_none_from_older_code() {
+        let failed = |failure| {
+            record(
+                HASH,
+                Some(&PaymentRecord {
+                    details: outbound_details(PaymentStatus::Failed, Some(1)),
+                    failure: Some(failure),
+                }),
+            )
+        };
+        let reason = |reason| {
+            Record::Sent(Payment {
+                payment_hash: HASH,
+                amount: Some(Msat(1)),
+                state: SendState::Failed { reason },
+            })
+        };
+        let route = Some(PaymentFailureReason::RouteNotFound);
+        assert_eq!(
+            failed(FailureProvenance::Recorded(route)),
+            reason(Some(Reason(route)))
+        );
+        assert_eq!(
+            failed(FailureProvenance::Recorded(None)),
+            reason(Some(Reason(None)))
+        );
+        assert_eq!(failed(FailureProvenance::Legacy), reason(None));
     }
 
     #[test]
@@ -936,7 +986,7 @@ mod tests {
     #[test]
     fn a_send_to_an_invoice_the_wallet_made_is_refused() {
         let mut received = outbound(PaymentStatus::Succeeded, Some(1));
-        received.direction = PaymentDirection::Inbound;
+        received.details.direction = PaymentDirection::Inbound;
         assert_eq!(record(HASH, Some(&received)), Record::Inbound);
         assert!(matches!(
             attempt(TEXT, &alone(Record::Inbound)),

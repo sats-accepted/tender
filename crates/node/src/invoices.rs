@@ -239,6 +239,10 @@ pub enum RecordError {
     Kv(KvError),
     #[error("reading the node's payments to check invoice state")]
     Payments(#[source] NodeError),
+    #[error("reading the node's record of the failed send")]
+    Send(#[source] NodeError),
+    #[error("reading the node's record of the failed send: its task did not finish")]
+    SendUnfinished(#[source] JoinError),
 }
 
 /// Exclusive startup repair failed before the wallet could begin serving (spec 04).
@@ -252,6 +256,12 @@ pub enum RepairError {
     Kv(KvError),
     #[error("reading the node's payments for invoice {payment_hash} during startup repair")]
     Payments {
+        payment_hash: PaymentHash,
+        #[source]
+        source: NodeError,
+    },
+    #[error("reading the node's record of failed send {payment_hash} during startup repair")]
+    Send {
         payment_hash: PaymentHash,
         #[source]
         source: NodeError,

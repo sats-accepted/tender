@@ -24,13 +24,17 @@ both:
 started the node itself when no daemon runs would bring all of them back as
 a second path, and is rejected with it.
 
-**Rejected: why a payment failed, kept in LDK Node's payment store.** A
-patch adding the reason to LDK Node's `PaymentDetails` would cover sends and
-payments the store has a record of. It has none for an invoice until a
-payment to it is claimable, nor for a first payment refused for its fee
-(Evidence), so the wallet would still keep invoice records of its own, and
-the reasons would be split across two stores. The wallet keeps them all in
-its own records; LDK Node's store stays the truth for what a payment is.
+**Why a send failed, kept in LDK Node's payment store; why an invoice's
+payment failed, in the wallet's.** LDK Node writes why a send's latest
+attempt failed in the write that marks the attempt failed, and a new attempt
+starts with none (Evidence). The wallet cannot do that itself: a failure's
+event names the invoice and the reason but not the attempt, so one applied
+late can lay an earlier attempt's reason over a later one's. An invoice is
+the other way round: LDK Node's store has no record for one until a payment
+to it is claimable, nor for a first payment refused for its fee (Evidence),
+so the wallet keeps an invoice's reason in its own records. A send that
+older code failed has no reason in its record, and the wallet keeps the
+reason its event gave.
 
 **Rejected, until a remote client exists: TCP with a credential.** Every
 client the design has runs as the user on the daemon's machine; the mobile
@@ -361,17 +365,20 @@ are in spec 06.
   names the text it acted on, and one of another network also names what
   it found.
 - A send is pending until it succeeds or fails, and pending again when a
-  failed send is tried again. The wallet records why its latest attempt
-  failed, as LDK gave it, as it handles the failure's event, which LDK Node
-  queues after its store marks the send failed: a read between the two
-  finds the send failed with no reason, which the event names. A retry
-  removes the record before it begins, so a retry made before that event is
-  handled can find the earlier attempt's reason, and one the node refuses
-  as it stops loses it. A send the wallet refuses before the node has it is
-  the request's error and leaves no record. One the node refuses as LDK
-  takes it is the request's error too, and LDK Node also records it failed
-  and raises `payment_failed`, naming the reason LDK gives the same
-  condition later (no route, an expired invoice) or none.
+  failed send is tried again. LDK Node records why its latest attempt
+  failed with the failure, as LDK gave it, or none where LDK gave none, as
+  for an attempt the node released at a restart. A read takes the send's
+  amount and its reason from that one record, so it never pairs one
+  attempt's amount with another's reason, and an event that lands after a
+  retry changes nothing a read shows. For a send older code failed, whose
+  record has no reason, the wallet records the one its failure's event
+  gives, as it handles that event: a read before then finds the send failed
+  with no reason. A retry removes that record before it begins, and one the
+  node refuses as it stops loses it. A send the wallet refuses before the
+  node has it is the request's error and leaves no record. One the node
+  refuses as LDK takes it is the request's error too, and LDK Node also
+  records it failed, with the reason LDK gives the same condition later (no
+  route, an expired invoice) or none, and raises `payment_failed`.
 - LDK Node records each attempt at a send before LDK sees it, so a send to
   an invoice whose send is pending or succeeded is refused, across restarts
   and while LDK still tracks it, and a failed send is tried again as a new
@@ -612,6 +619,15 @@ spec 06, Evidence.
 - LDK Node's `PaymentDetails` has no field for why a payment failed
   (`src/payment/store.rs:61-91` at `ef03aee`); the reason is only on the
   `PaymentFailed` event.
+- At `c7cb3aa` (read 2026-12-23) the fork keeps the reason beside the
+  record's attempt, outside `PaymentDetails`. A new attempt is written with
+  none (`src/payment/store.rs:155-162`). A rollback writes its reason in the
+  write that fails the attempt (`:556-576`), and so does LDK's failure when
+  it binds to the attempt (`src/event.rs:2715-2732`).
+  `Node::payment_record` returns the details and the failure from one read
+  (`src/lib.rs:3203-3214`), and a failed outbound record with no attempt, as
+  older code wrote, is `FailureProvenance::Legacy`
+  (`src/payment/store.rs:343-375`).
 - An arriving payment to an invoice the node made carries its preimage in
   `PaymentPurpose::Bolt11InvoicePayment`; LDK Node refuses as unknown only
   a payment with no record and no preimage (`src/event.rs:1529-1548` at

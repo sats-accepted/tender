@@ -538,6 +538,10 @@ fn build_and_start<S: PaginatedKVStore + Send + Sync + 'static>(
     let node = builder
         .build_with_store(mnemonic.entropy(), shared)
         .map_err(refused)?;
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_REPLAY.lock().ok().and_then(|mut slot| slot.take()) {
+        hook(&node);
+    }
     // Exclusive startup repair runs before Node::start and before Wallet is returned (spec 04).
     wait::replay_queued_events(&node, &kv, runtime).map_err(StartError::Repair)?;
     let channels = node.list_channels();
@@ -578,6 +582,14 @@ async fn joined<T>(task: JoinHandle<T>) -> Result<T, JoinError> {
 /// Run by a start between its lock and its first open, so a test can move what a path names.
 #[cfg(test)]
 static AFTER_LOCK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> = std::sync::Mutex::new(None);
+
+/// Run by a start between the node's build and its replay of queued events, so a test can read
+/// what the build repaired.
+#[cfg(test)]
+static BEFORE_REPLAY: std::sync::Mutex<Option<BuiltHook>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+type BuiltHook = Box<dyn FnOnce(&Node) + Send>;
 
 impl Wallet {
     /// Builds the node from `settings` and `mnemonic`, with LDK Node's SQLite store in `data_dir`,
@@ -873,6 +885,7 @@ mod tests {
 
     use super::*;
     use crate::temp_data_dir::TempDataDir;
+    use ldk_node::lightning::events::PaymentFailureReason;
 
     /// The handler these tests start with: none fails a payment-store write.
     #[expect(
@@ -2323,6 +2336,260 @@ mod tests {
             wallet.stop().await.unwrap();
         });
         assert!(matches!(lock::locked(&dir.0), Err(LockError::InUse { .. })));
+    }
+
+    /// A regtest invoice for `payment_hash` that names no amount.
+    fn amountless(payment_hash: PaymentHash) -> ldk_node::lightning_invoice::Bolt11Invoice {
+        use ldk_node::bitcoin::secp256k1::{Secp256k1, SecretKey};
+        use ldk_node::lightning_invoice::InvoiceBuilder;
+        use ldk_node::lightning_types::payment::PaymentSecret;
+
+        let secp = Secp256k1::new();
+        let key = SecretKey::from_slice(&[0x42; 32]).unwrap();
+        InvoiceBuilder::new(Currency::Regtest)
+            .description("coffee".to_string())
+            .payment_hash(payment_hash)
+            .payment_secret(PaymentSecret([8; 32]))
+            .current_timestamp()
+            .min_final_cltv_expiry_delta(144)
+            .build_signed(|digest| secp.sign_ecdsa_recoverable(digest, &key))
+            .unwrap()
+    }
+
+    /// Settings for a start on a host's store that no peer or RGS server answers.
+    fn offline(esplora: &StubEsplora) -> Settings {
+        Settings {
+            esplora_url: esplora.url().parse().unwrap(),
+            log: LogSink::Facade,
+            rgs_url: "http://127.0.0.1:1".parse().unwrap(),
+            ..settings()
+        }
+    }
+
+    /// Waits until nothing but the test holds `memory`, so no earlier node writes to it again.
+    fn released(memory: &Arc<Memory>) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while Arc::strong_count(memory) > 1 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the node kept its store"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one send, its repair and its retry, in order"
+    )]
+    fn a_send_the_build_releases_has_no_reason_and_its_retry_reads_from_one_record() {
+        use ldk_node::payment::{FailureProvenance, PaymentStatus};
+
+        if !in_child(
+            "tests::a_send_the_build_releases_has_no_reason_and_its_retry_reads_from_one_record",
+        ) {
+            return;
+        }
+        let esplora = StubEsplora::start();
+        let settings = offline(&esplora);
+        let hash = PaymentHash([9; 32]);
+        let invoice = amountless(hash);
+        let payment_id = ldk_node::lightning::ln::channelmanager::PaymentId(hash.0);
+        let memory = Arc::new(Memory::default());
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let start = |store: &Arc<Memory>| {
+            runtime.block_on(Wallet::start_with_store(
+                &settings,
+                vector(),
+                PaginatedKVStoreSyncWrapper(Arc::clone(store)),
+                runtime.handle().clone(),
+                |_: &FailStop| {},
+            ))
+        };
+
+        // The rollback's write fails, so the node fail-stops with attempt 0 reserved.
+        let wallet = start(&memory).unwrap();
+        *memory.1.lock().unwrap() = Some(("payments", 1));
+        let first = invoice.clone();
+        let sent = runtime
+            .block_on(wallet.blocking(move |node| {
+                node.bolt11_payment()
+                    .send_using_amount(&first, 1_000_000, None)
+            }))
+            .unwrap();
+        assert!(
+            matches!(sent, Err(NodeError::PersistenceFailed)),
+            "{sent:?}"
+        );
+        let _ = runtime.block_on(wallet.stop());
+        released(&memory);
+        *memory.1.lock().unwrap() = None;
+        assert_eq!(memory.keys("outbound_reservations", "").len(), 1);
+
+        let repaired = Arc::new(std::sync::Mutex::new(None));
+        let seen = Arc::clone(&repaired);
+        let raw = Arc::clone(&memory);
+        *BEFORE_REPLAY.lock().unwrap() = Some(Box::new(move |node: &Node| {
+            let record = node.payment_record(&payment_id).unwrap().unwrap();
+            *seen.lock().unwrap() = Some((
+                record.details.status,
+                record.failure,
+                raw.keys("outbound_reservations", "").len(),
+            ));
+        }));
+        let wallet = start(&memory).unwrap();
+        assert_eq!(
+            *repaired.lock().unwrap(),
+            Some((
+                PaymentStatus::Failed,
+                Some(FailureProvenance::Recorded(None)),
+                0
+            ))
+        );
+        let sends_key = kv::payment_hash_key(hash);
+        assert!(
+            memory
+                .read(kv::PRIMARY, kv::SENDS_SECONDARY, &sends_key)
+                .is_err()
+        );
+        // A row this node's record makes stale is never read.
+        memory
+            .write(
+                kv::PRIMARY,
+                kv::SENDS_SECONDARY,
+                &sends_key,
+                kv::encode_send_failure(Reason(Some(PaymentFailureReason::PaymentExpired))),
+            )
+            .unwrap();
+        let failed = |amount, reason| {
+            Some(Payment {
+                payment_hash: hash,
+                amount: Some(Msat(amount)),
+                state: SendState::Failed {
+                    reason: Some(Reason(reason)),
+                },
+            })
+        };
+        assert_eq!(
+            runtime.block_on(wallet.payment(hash)).unwrap(),
+            failed(1_000_000, None)
+        );
+
+        // With no channel LDK finds no route, and the rollback records why with attempt 1.
+        let mut events = wallet.subscribe();
+        let retry = invoice.clone();
+        let sent = runtime
+            .block_on(wallet.blocking(move |node| {
+                node.bolt11_payment()
+                    .send_using_amount(&retry, 2_000_000, None)
+            }))
+            .unwrap();
+        assert!(matches!(sent, Err(NodeError::RouteNotFound)), "{sent:?}");
+        let next = runtime
+            .block_on(async { tokio::time::timeout(Duration::from_secs(10), events.next()).await });
+        assert!(
+            matches!(next, Ok(Next::Event(WalletEvent::PaymentFailed { payment_hash, .. })) if payment_hash == hash),
+            "{next:?}"
+        );
+        assert_eq!(
+            runtime.block_on(wallet.payment(hash)).unwrap(),
+            failed(2_000_000, Some(PaymentFailureReason::RouteNotFound))
+        );
+        assert_eq!(
+            memory
+                .read(kv::PRIMARY, kv::SENDS_SECONDARY, &sends_key)
+                .unwrap(),
+            kv::encode_send_failure(Reason(Some(PaymentFailureReason::PaymentExpired)))
+        );
+        runtime.block_on(wallet.stop()).unwrap();
+    }
+
+    #[test]
+    fn a_send_older_code_failed_reads_its_reason_from_the_wallets_row() {
+        use ldk_node::lightning::ln::channelmanager::PaymentId;
+        use ldk_node::lightning::util::ser::Writeable;
+        use ldk_node::payment::{FailureProvenance, PaymentDetails, PaymentKind, PaymentStatus};
+
+        let esplora = StubEsplora::start();
+        let settings = offline(&esplora);
+        let hash = PaymentHash([7; 32]);
+        let payment_id = PaymentId(hash.0);
+        let memory = Arc::new(Memory::default());
+        memory
+            .write(
+                kv::PRIMARY,
+                kv::META_SECONDARY,
+                kv::SCHEMA_VERSION_KEY,
+                kv::SchemaVersion {
+                    version: kv::SCHEMA_VERSION,
+                    network: Network::Regtest,
+                }
+                .encode(),
+            )
+            .unwrap();
+        // `PaymentDetails` encodes no attempt, as LDK Node wrote a record before it had one.
+        let older = PaymentDetails {
+            id: payment_id,
+            kind: PaymentKind::Bolt11 {
+                hash,
+                preimage: None,
+                secret: None,
+                counterparty_skimmed_fee_msat: None,
+            },
+            amount_msat: Some(1_000_000),
+            fee_paid_msat: None,
+            direction: ldk_node::payment::PaymentDirection::Outbound,
+            status: PaymentStatus::Failed,
+            latest_update_timestamp: 0,
+        };
+        memory
+            .write("payments", "", &hash.to_string(), older.encode())
+            .unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let wallet = runtime
+            .block_on(Wallet::start_with_store(
+                &settings,
+                vector(),
+                PaginatedKVStoreSyncWrapper(Arc::clone(&memory)),
+                runtime.handle().clone(),
+                unexpected_fail_stop,
+            ))
+            .unwrap();
+        let record = runtime
+            .block_on(wallet.blocking(move |node| node.payment_record(&payment_id)))
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.failure, Some(FailureProvenance::Legacy));
+        let failed = |reason| {
+            Some(Payment {
+                payment_hash: hash,
+                amount: Some(Msat(1_000_000)),
+                state: SendState::Failed { reason },
+            })
+        };
+        assert_eq!(
+            runtime.block_on(wallet.payment(hash)).unwrap(),
+            failed(None)
+        );
+        let route = Reason(Some(PaymentFailureReason::RouteNotFound));
+        runtime
+            .block_on(wallet.kv.set_send_failure(hash, route))
+            .unwrap();
+        assert_eq!(
+            runtime.block_on(wallet.payment(hash)).unwrap(),
+            failed(Some(route))
+        );
+        runtime.block_on(wallet.stop()).unwrap();
     }
 
     #[test]

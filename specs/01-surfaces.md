@@ -427,8 +427,8 @@ are in spec 06.
   decides the end; a payment still not ended then fails, naming why the
   loop ended. A payment
   failed back to the invoice while it follows is passed to the caller, and
-  the invoice stays open. A send first read between LDK Node marking it
-  failed and the wallet recording why ends with no reason.
+  the invoice stays open. A send older code failed, first read between LDK
+  Node marking it failed and the wallet recording why, ends with no reason.
 
 ### The web bridge
 

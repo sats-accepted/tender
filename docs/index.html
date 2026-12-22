@@ -93,7 +93,7 @@ footer { margin-top: 3rem; font-size: .9rem; color: var(--muted); }
 <h1>Tender, explained</h1>
 <p class="lede">How self-custodial Lightning for merchants, with one channel and one balance, is
 put together, why it is built this way, and where it sits among Lightning wallets.</p>
-<p class="stamp">Checked against the code at <code class="commit" id="checked-against">dff262b</code>. The
+<p class="stamp">Checked against the code at <code class="commit" id="checked-against">90707cc</code>. The
 <a href="../specs/00-overview.md">specs</a> hold the rules and their Evidence; this page is
 the map.</p>
 </header>
@@ -128,6 +128,7 @@ the map.</p>
 <li><a href="#s-no-reason">A failed send can read back with no reason.</a></li>
 <li><a href="#s-other-network">The wallet refuses a simnet invoice on regtest, which LDK would pay.</a></li>
 <li><a href="#s-retry">A pay retried after its invoice expired is answered with the send it made.</a></li>
+<li><a href="#s-fail-stop">A store write whose outcome is unknown stops the daemon, on purpose.</a></li>
 <li><a href="#s-chain-source">tenderd will not start while its chain source is down, yet runs on through an outage.</a></li>
 <li><a href="#s-held">A deposit can stay on chain, held, while fees are high or it is small.</a></li>
 <li><a href="#s-late-expiry"><code>invoice_expired</code> can arrive a minute late, or never.</a></li>
@@ -135,6 +136,7 @@ the map.</p>
 <li><a href="#s-strings">Amounts in the JSON are strings.</a></li>
 <li><a href="#s-lagged">A slow client is disconnected, not just told.</a></li>
 <li><a href="#s-ctrl-c">The CLI's Ctrl-C cancels nothing.</a></li>
+<li><a href="#s-link">A <code>tender web</code> link opens one session, once.</a></li>
 <li><a href="#s-slots">Docker, not a lock file, caps the test networks.</a></li>
 </ul>
 </section>
@@ -215,7 +217,8 @@ too simple to fail. The property tests run on a fixed seed in the commit gate, a
 <ul>
 <li><a href="../crates/core/src/lib.rs"><code>tender-core</code></a>, the pure core: amounts,
 fee limits, a receive's route and the LSP quote it buys, the <code>to_self_delay</code> the wallet
-asks of the LSP, an invoice's state, the text a payer scanned read to the BOLT11 it pays, on-chain
+asks of the LSP, an invoice's state and the text of its QR code, the text a payer scanned read to
+the BOLT11 it pays, on-chain
 fee rates, whether to splice the wallet's coins in or hold them, the balance and its pending parts,
 failure kinds, and the network the wallet runs on, regtest or signet.</li>
 <li><a href="../crates/api/src/lib.rs"><code>tender-api</code></a>, the HTTP API's shared wire
@@ -225,7 +228,9 @@ derives behind an optional <code>openapi</code> feature only <code>tender-daemon
 enables.</li>
 <li><a href="../crates/node/src/lib.rs"><code>tender-node</code></a>, the node shell: LDK Node,
 the local data dir and lock (behind <code>storage-sqlite</code>), the <code>tender</code> namespace
-in LDK Node's store, exclusive startup repair, the event loop and the splice-in driver it runs.</li>
+in LDK Node's store, exclusive startup repair, the event loop and the splice-in driver it runs,
+and, behind a <code>fault-injection</code> feature off by default, a store that fails or holds
+the calls a test names (<code class="commit">6607b72</code>).</li>
 <li><a href="../crates/daemon/src/main.rs"><code>tender-daemon</code></a>, the
 <code>tenderd</code> binary: the process, its Unix socket, the HTTP API.</li>
 <li><a href="../crates/cli/src/main.rs"><code>tender-cli</code></a>, the <code>tender</code>
@@ -233,8 +238,10 @@ binary, a client of that API.</li>
 <li><a href="../crates/web/src/lib.rs"><code>tender-web</code></a>, the bridge behind
 <code>tender web</code>: a pure core that decides which requests it admits, holds the run's
 links, sessions and tickets, and signs answers, and a shell that listens, forwards to the
-daemon's socket and prints the links
-(<a href="../specs/01-surfaces.md#the-web-bridge">spec 01</a>).</li>
+daemon's socket and prints the links. It also serves the page, TypeScript in
+<code>crates/web/page</code> that its <code>build.rs</code> compiles with <code>tsc</code>, with
+no bundler and no npm, into the binary (<code class="commit">9fe1ed7</code>;
+<a href="../specs/01-surfaces.md#the-web-bridge">spec 01</a>).</li>
 <li><a href="../crates/regtest/src/lib.rs"><code>tender-regtest</code></a>, the Docker harness
 the end-to-end test runs on.</li>
 <li><a href="../crates/workspace-hack/Cargo.toml"><code>tender-workspace-hack</code></a>,
@@ -314,9 +321,9 @@ in.</p>
 <p>The wallet is a library, <code>tender-node</code>, and a surface wraps it without deciding
 anything. On a desktop or beside an integrator's service, <code>tenderd</code> hosts the
 library and keeps its node running, and the <code>tender</code> CLI is a client of its
-API.</p>
+API, as is <code>tender web</code>, which serves a browser a page of the wallet.</p>
 <figure>
-<svg viewBox="0 0 680 300" role="img" aria-label="On a desktop, tenderd runs the library and LDK Node and serves HTTP on a Unix socket; CLI processes connect to it. On a phone, the app embeds the library and is woken by an LSPS5 notification through a delivery service.">
+<svg viewBox="0 0 680 360" role="img" aria-label="On a desktop, tenderd runs the library and LDK Node and serves HTTP on a Unix socket; CLI processes and tender web connect to it, and a browser reaches tender web over HTTP on 127.0.0.1. On a phone, the app embeds the library and is woken by an LSPS5 notification through a delivery service.">
 <defs><marker id="a3" viewBox="0 0 8 8" refX="7" refY="4" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" orient="auto"><path d="M0,0 L8,4 L0,8 z" class="head"/></marker></defs>
 <text x="170" y="20" text-anchor="middle">Desktop, today</text>
 <text x="520" y="20" text-anchor="middle">Phone, in the specs only</text>
@@ -328,13 +335,21 @@ API.</p>
 <rect x="40" y="132" width="260" height="46" rx="4" class="box"/>
 <text x="170" y="153" text-anchor="middle">LDK Node</text>
 <text x="170" y="169" text-anchor="middle" class="small">channel, store, chain sync</text>
-<rect x="20" y="240" width="130" height="44" rx="6" class="box shell"/>
-<text x="85" y="267" text-anchor="middle">wallet CLI</text>
-<rect x="190" y="240" width="130" height="44" rx="6" class="box"/>
-<text x="255" y="267" text-anchor="middle">curl, others</text>
-<line x1="85" y1="240" x2="85" y2="197" class="edge" marker-end="url(#a3)"/>
-<line x1="255" y1="240" x2="255" y2="197" class="edge" marker-end="url(#a3)"/>
-<text x="170" y="222" text-anchor="middle" class="small">HTTP + SSE, Unix socket</text>
+<rect x="20" y="240" width="90" height="44" rx="6" class="box shell"/>
+<text x="65" y="267" text-anchor="middle">wallet CLI</text>
+<rect x="125" y="240" width="90" height="44" rx="6" class="box shell"/>
+<text x="170" y="267" text-anchor="middle">tender web</text>
+<rect x="230" y="240" width="90" height="44" rx="6" class="box"/>
+<text x="275" y="267" text-anchor="middle">curl, others</text>
+<line x1="65" y1="240" x2="65" y2="197" class="edge" marker-end="url(#a3)"/>
+<line x1="170" y1="240" x2="170" y2="197" class="edge" marker-end="url(#a3)"/>
+<line x1="275" y1="240" x2="275" y2="197" class="edge" marker-end="url(#a3)"/>
+<rect x="125" y="310" width="90" height="40" rx="6" class="box"/>
+<text x="170" y="335" text-anchor="middle">a browser</text>
+<line x1="170" y1="310" x2="170" y2="286" class="edge" marker-end="url(#a3)"/>
+<text x="178" y="302" class="small">HTTP, 127.0.0.1</text>
+<text x="222" y="214" text-anchor="middle" class="small">HTTP + SSE,</text>
+<text x="222" y="228" text-anchor="middle" class="small">Unix socket</text>
 <rect x="370" y="35" width="290" height="160" rx="6" class="box shell dashed"/>
 <text x="385" y="56">the app's process</text>
 <rect x="390" y="70" width="250" height="50" rx="4" class="box core dashed"/>
@@ -361,10 +376,19 @@ and the host's tokio runtime, which must be multi-threaded because LDK Node runs
 the network's directory, binds it to SQLite via <code>store.mode</code>, opens LDK Node's bundled
 SQLite store in verified <code>WAL</code> + <code>FULL</code> mode, checks or initializes the
 <code>tender</code> namespace (refusing a wiped namespace on an initialized store), and runs
-exclusive startup repair before starting the node (<code class="commit">292823c</code>).
+exclusive startup repair before starting the node (<code class="commit">292823c</code>). It
+resolves the data dir once and canonicalizes it once, before the lock, and opens every store
+through that one path, so neither a changed working directory nor a retargeted link puts another
+directory's store under this lock (<code class="commit">af3f265</code>). Both starts take the
+host's fail-stop handler, which the node calls once if a payment-store call on a send's path has
+an unknown outcome (<a href="#s-fail-stop">below</a>): the host decides what happens, and the
+library never exits on its own (<code class="commit">f340941</code>).
 <code>Wallet::start_with_store</code> takes an owned <code>PaginatedKVStore</code> the host built
 (such as VSS or a filesystem store) and requires an explicit <code>LogSink</code> (refusing
-<code>LogSink::File</code> without a path), taking no data dir and opening no lock file or SQLite database. The
+<code>LogSink::File</code> without a path), taking no data dir and opening no lock file or SQLite database.
+That store must be the only writer session on its data, and a <code>VssStore</code> is one only
+once spec 05's lease fences its other clients, so until then a host runs one instance per store
+ID (<code class="commit">7f2ca4a</code>; <a href="../specs/04-store.md#contract-for-a-hosts-own-kvstore">spec 04</a>). The
 settings also choose where LDK Node logs, a file or the <code>log</code> facade,
 how much the Esplora sync may hold in memory and, if the host asks, the largest other response
 it reads (<code class="commit">189bde3</code>, <code class="commit">28da686</code>,
@@ -402,12 +426,16 @@ wallet, and only then binds its socket, by default
 reach for one socket. On SIGINT or SIGTERM it stops taking connections, ends every event stream
 and stops the node; a second signal, counted from the start through the stop, quits at once
 (<a href="../crates/daemon/src/main.rs"><code>main.rs</code></a>,
-<code class="commit">368e6f4</code>).</p>
+<code class="commit">368e6f4</code>). Its fail-stop handler writes the cause to stderr and exits
+74, sysexits' <code>EX_IOERR</code>, which neither an ordinary error nor a panic uses, and the
+deployment restarts it (<code class="commit">f340941</code>).</p>
 <p><strong>The CLI</strong> starts no node. It finds the daemon's socket from its
 <code>--network</code> unless given <code>--socket</code>, and refuses with neither. Each command
 is a few HTTP requests over the
 socket, a fresh connection for each (<a href="../crates/cli/src/client.rs"><code>client.rs</code></a>);
-how it follows a payment is under <a href="#api">the API</a>.</p>
+how it follows a payment is under <a href="#api">the API</a>. <code>tender web</code> is a
+client of that socket too, and serves a browser on <code>127.0.0.1</code>
+(<a href="#web">the API</a>).</p>
 
 <h4>Surprises</h4>
 <div class="block">
@@ -532,7 +560,11 @@ amountless LSPS2 invoice, since without an amount a quote has no fee to check.</
 the most the LSP may withhold from its payment: the opening fee of the quote bought, or zero over
 a channel. <code>POST /invoices</code> answers it as <code>lsp_fee_msat</code>, and
 <code>tender receive</code> prints it under the invoice (<code class="commit">c06975c</code>,
-<code class="commit">8b1a9de</code>).</p>
+<code class="commit">8b1a9de</code>). The invoice also carries <code>qr</code>, the text of its
+QR code: the BIP 321 URI <code>bitcoin:?lightning=</code> and the invoice in uppercase, which a
+QR code holds in its compact alphanumeric mode. The core makes it from the BOLT11 text, so every
+surface draws the same code (<a href="../crates/core/src/invoice.rs"><code>receive_qr</code></a>,
+<code class="commit">6394f5e</code>).</p>
 <p><strong>Checking what arrives.</strong> LDK Node records the quote's fee in the invoice's
 payment metadata and fails back a payment whose skimmed fee exceeds it, upstream with no event
 and no record. The wallet's fork of LDK Node adds the event, <code>PaymentReceiveFailed</code>
@@ -665,9 +697,14 @@ the channel as a receive does, reads the store again if it waited
 (<code class="commit">ac24fb4</code>), and hands the send to LDK Node with the limit as the route's
 maximum total fee, which LDK's router holds every path and retry to. It answers as soon as LDK
 Node has the send, <code>201</code> for a first attempt and <code>200</code> for a retry.
-How the send ends arrives on the event stream; the event loop records why an attempt failed,
-and a retry clears that before it begins (<code class="commit">2714eaa</code>,
-<code class="commit">66f2256</code>). On the harness, 10,000 sat to the payer costs the LSP's
+Our LDK Node fork records each attempt in its payment store before LDK sees it, so a send to an
+invoice whose send is pending or succeeded is refused across restarts, and it writes why an
+attempt failed in the same write that fails it: a read takes the send's amount and its reason
+from that one record, never one attempt's amount with another's reason
+(<code class="commit">f340941</code>, <code class="commit">6fa80dc</code>). How the send ends
+arrives on the event stream. For a send older code failed, whose record has no reason, the event
+loop still records the one the event gives, and a retry clears it before it begins
+(<code class="commit">2714eaa</code>, <code class="commit">66f2256</code>). On the harness, 10,000 sat to the payer costs the LSP's
 1,000 msat hop fee, on a route found in the RGS snapshot: the payer's channel is announced, so
 its invoice carries no route hint (<code class="commit">c663853</code>,
 <code class="commit">823e400</code>).</p>
@@ -676,20 +713,23 @@ its invoice carries no route hint (<code class="commit">c663853</code>,
 <div class="block">
 <dl class="surprises">
 <dt id="s-send-fails-at-once">A send that fails at once is an error, and then reads back as failed.</dt>
-<dd>When LDK refuses a send as it begins, LDK Node records it failed before returning the
-error. So the <code>POST</code> fails, a <code>GET</code> says <code>failed</code>, and the
-next <code>POST</code> is a retry answered <code>200</code> (<code class="commit">b740df4</code>).
+<dd>When LDK refuses a send as LDK Node hands it over, LDK Node records it failed, with the
+reason LDK gives the same condition later (no route, an expired invoice) or none, before
+returning the error, and raises
+<code>payment_failed</code>. So the <code>POST</code> fails, a <code>GET</code> says
+<code>failed</code>, a follower hears of it, and the next <code>POST</code> is a retry answered
+<code>200</code> (<code class="commit">b740df4</code>, <code class="commit">8fa8f40</code>,
+<code class="commit">92323ae</code>).
 When the cause is no route within the limit, the refusal names the limit beside the node's
 "no route", which our LDK Node fork reports apart from other refusals
 (<a href="../specs/00-overview.md#failure-modes">spec 00, Failure Modes</a>).</dd>
 <dt id="s-no-reason">A failed send can read back with no reason.</dt>
-<dd>LDK Node marks a send failed before it queues the event, and the wallet records the reason
-only as it handles that event, so a read in between finds no reason; the
-<code>payment_failed</code> event carries it, but <code>tender pay</code> and
-<code>follow_send</code> report none rather than take the event's, which can belong to an
-earlier attempt (<code class="commit">ee9c28c</code>). A retry made before that event is
-handled can find the earlier attempt's reason
-(<a href="../specs/01-surfaces.md#invoices-and-sends">spec 01, Invoices and sends</a>).</dd>
+<dd>A restart that releases an attempt whose failure LDK had queued but not delivered records
+it failed with no reason; LDK may deliver its own failure after the start, with its reason,
+which a read then shows. A send that older code failed has a reason only once the wallet handles
+its event. <code>tender pay</code> and <code>follow_send</code> report what a read says, never
+an event's reason (<code class="commit">ee9c28c</code>, <code class="commit">6fa80dc</code>;
+<a href="../specs/01-surfaces.md#failure-modes">spec 01, Failure Modes</a>).</dd>
 <dt id="s-other-network">The wallet refuses a simnet invoice on regtest, which LDK would pay.</dt>
 <dd>LDK refuses an invoice of another network too, but only once LDK Node has read its store,
 naming nothing it found, and it takes a simnet invoice as regtest's. The wallet compares the
@@ -711,6 +751,17 @@ another invoice the text names has one, the answer is <code>409</code>
 that refusal instead, with no <code>Location</code>, so a retry of text an earlier version
 paid and this one refuses finds its send only by its hash (<code class="commit">7fdd484</code>;
 <a href="../specs/01-surfaces.md#the-api">spec 01, The API</a>).</dd>
+<dt id="s-fail-stop">A store write whose outcome is unknown stops the daemon, on purpose.</dt>
+<dd>When a payment-store call on a send's path returns an error or is abandoned before it
+completes, the node cannot tell what its store holds, so our LDK Node fork fail-stops it: every
+send answers <code>503</code> <code>/problems/fail-stopped</code>, naming the call, and
+<code>tenderd</code> writes the cause to stderr and exits 74 without draining, so every
+connection drops with no response. The node is crash-safe and the deployment's restart
+recovers; a persistent fault crash-loops until the store is fixed. A send whose store failed
+before LDK had it answers <code>500</code> <code>/problems/record-failed</code> instead, with
+nothing in flight (<code class="commit">f340941</code>, <code class="commit">3149378</code>;
+<a href="../specs/01-surfaces.md#failure-modes">spec 01, Failure Modes</a>,
+<a href="../specs/04-store.md#failure-modes">spec 04, Failure Modes</a>).</dd>
 </dl>
 </div>
 <h4>Today and the spec</h4>
@@ -741,7 +792,14 @@ spendable and what is incoming come from one snapshot of the channels, so a paym
 between two reads is never counted twice, and the channels are read before the on-chain outputs,
 so coins a starting splice-in locks are counted once. <code>uncounted</code> says some funds are
 in neither number: those of a closing or closed channel, coins locked with no splice-in to
-account for them, and a splice-in whose record is missing or unreadable.</p>
+account for them, and a splice-in whose record is missing or unreadable. Our LDK Node fork
+applies the wallet's own splice to its on-chain wallet once the chain source accepts the
+broadcast, so the coins it spends leave the list then, not at the next sync; a sync from a
+backend that has not yet seen the splice, such as a load-balanced Esplora whose replicas lag,
+lists them again, and <code>uncounted</code> reads true from the splice's lock until a sync
+reports it
+(<code class="commit">d4baa21</code>; <a href="../specs/03-balance.md#failure-modes">spec 03,
+Failure Modes</a>).</p>
 <p><strong>Coins on chain splice in on their own.</strong> At start, on each on-chain sync that
 changes the wallet's transactions or its tip, when a channel or splice becomes ready, and when a
 splice of the wallet's fails, the event loop asks the core whether to
@@ -767,7 +825,10 @@ the Lightning wallet and 80 for the on-chain one unless the settings change it (
 <code>--onchain-sync-interval-secs</code>, <code class="commit">3dc29c0</code>), and only logs its
 failures (<code class="commit">136e081</code>). So a balance carries <code>synced_at</code>, the older of
 the two wallets' last successful syncs, and the CLI warns when that is unknown or older than
-an age the user sets, 300 seconds unless set (<code class="commit">5291472</code>).</p>
+an age the user sets, 300 seconds unless set (<code class="commit">5291472</code>). Each
+wallet's own time comes beside it, <code>lightning_synced_at</code> and
+<code>onchain_synced_at</code>, which the web page shows next to <code>synced_at</code>, as it
+has no age to warn against (<code class="commit">e64d36e</code>).</p>
 
 <h4>Surprises</h4>
 <div class="block">
@@ -814,7 +875,8 @@ already-queued LDK events into the <code>tender</code> namespace and reconciles
 emitting events, passing over undecodable records untouched, and seeding the loop with every
 surviving open and <code>ClaimInProgress</code> deadline. Once running, one event loop handles new
 events (<a href="../crates/node/src/wait.rs"><code>wait.rs</code></a>): for each event it cares
-about it records why a payment failed, or clears an invoice's reason and removes
+about it records why an invoice's payment failed, and why a send failed only where older code
+failed it, or clears an invoice's reason and removes
 <code>open_invoices/&lt;h&gt;</code> when a payment arrives (passing over undecodable records
 without overwriting them), broadcasts a <code>WalletEvent</code> to every subscriber, and only then
 marks the event handled. For due deadlines, it runs three-phase expiry: read-only classification,
@@ -843,8 +905,9 @@ included; a follow
 that outlives the loop reads once more after each event that may have ended its payment, and
 fails with the loop's end only if the payment is still open (<code class="commit">0f4a221</code>,
 <code class="commit">d9204bd</code>).
-Why a payment failed, which LDK Node's store cannot say, the loop writes to the wallet's store
-before it broadcasts (<code class="commit">61eb2a7</code>, <code class="commit">2714eaa</code>).</p>
+Why an invoice's payment failed, which LDK Node's store cannot say, the loop writes to the
+wallet's store before it broadcasts (<code class="commit">61eb2a7</code>); why a send failed is on the send's record in LDK Node's
+store (<code class="commit">6fa80dc</code>).</p>
 <figure>
 <svg viewBox="0 0 680 230" role="img" aria-label="LDK Node writes its payment store first, then queues the event. The wallet's loop broadcasts it to every subscriber, then marks it handled. Each subscriber reads the store for what the payment now is.">
 <defs><marker id="a5" viewBox="0 0 8 8" refX="7" refY="4" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" orient="auto"><path d="M0,0 L8,4 L0,8 z" class="head"/></marker><marker id="a5h" viewBox="0 0 8 8" refX="7" refY="4" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" orient="auto"><path d="M0,0 L8,4 L0,8 z" class="head fill-accent"/></marker></defs>
@@ -905,7 +968,8 @@ Node loses").</dd>
 <p>The loop and startup repair implement spec 01 and spec 04. What they rest on, LDK Node's
 store-before-event ordering, serialized <code>EventQueue</code>,
 <code>inbound_payments_by_hash</code> index, and the fork's <code>PaymentReceiveFailed</code>,
-splice events, on-chain sync details and claimed-payment deduplication, is in
+splice events, on-chain sync details, claimed-payment deduplication, send reservations and
+the reason on a send's record, is in
 <a href="../specs/00-overview.md#evidence">spec 00, Evidence</a> and
 <a href="../specs/04-store.md#evidence">spec 04, Evidence</a>.</p>
 </div>
@@ -925,7 +989,7 @@ Invoices and sends are resources, made by a <code>POST</code> to their collectio
 <tr><td><code>GET /balance</code></td><td>Spendable, pending with each part's reason, <code>uncounted</code>, <code>synced_at</code> and each wallet's own sync time</td></tr>
 <tr><td><code>POST /addresses</code></td><td>A new on-chain address of the wallet's network, never one given before; <code>201</code> with no <code>Location</code>, as an address has no path to read back</td></tr>
 <tr><td><code>GET /channels</code></td><td>The node's channels: state, capacity, funding and its depth, zero-conf, commitments</td></tr>
-<tr><td><code>POST /invoices</code>, <code>GET /invoices/{payment_hash}</code></td><td>Make an invoice, with the most the LSP may withhold from its payment; read it, open (with why its latest payment failed), paid or expired</td></tr>
+<tr><td><code>POST /invoices</code>, <code>GET /invoices/{payment_hash}</code></td><td>Make an invoice, with the most the LSP may withhold from its payment and, there and on every read, the text of its QR code; read it, open (with why its latest payment failed), paid or expired</td></tr>
 <tr><td><code>POST /payments</code>, <code>GET /payments/{payment_hash}</code></td><td>Send to the BOLT11 in a scanned text; read the send, pending, succeeded or failed (with why)</td></tr>
 <tr><td><code>GET /events</code></td><td>Server-Sent Events: <code>invoice_paid</code>, <code>invoice_expired</code>, <code>invoice_payment_failed</code>, <code>payment_succeeded</code>, <code>payment_failed</code>, <code>onchain_received</code>, <code>splice_in_started</code>, <code>splice_in_held</code>, <code>splice_in_confirmed</code>, <code>splice_in_failed</code>, <code>lagged</code></td></tr>
 </tbody>
@@ -980,8 +1044,9 @@ strings. Errors are RFC 9457 Problem Details, one <code>type</code> per failure 
 library error reports its own failure kind (<a href="../crates/core/src/error.rs"><code>ErrorKind</code></a>),
 which the daemon maps to a status saying who can fix it: <code>422</code> for a rule (a fee
 over its limit, an invoice of another network), <code>409</code> for the wallet's state (no channel yet), <code>503</code> for
-something that may pass (the LSP out of reach, a payment claim in progress, or no route before the RGS server gives a first
-snapshot), <code>500</code> for the wallet's own fault
+something that may pass (the LSP out of reach, a payment claim in progress, no route before the RGS server gives a first
+snapshot, or the node fail-stopped), <code>500</code> for the wallet's own fault, a send's store
+failing before LDK has it among them
 (<a href="../crates/daemon/src/api/problem.rs"><code>problem.rs</code></a>). Wire types live
 in <a href="../crates/api/src/lib.rs"><code>tender-api</code></a> and stay at each end's
 boundary: the daemon converts from library types on send, and the CLI converts responses and
@@ -995,6 +1060,25 @@ two is missed; events are not replayed to one that connects later. The CLI's
 with the send the wallet already made reads it at once, as no event is replayed for one that
 has ended, and follows it while it is pending; one answered with a send to another invoice its
 text names stops there, naming both (<code class="commit">42085c7</code>).</p>
+<p id="web"><strong>A web page, through <code>tender web</code>.</strong> <code>tender web</code>
+is a client of the daemon's socket that serves a page of the wallet, and the part of the API the
+page uses, on <code>127.0.0.1</code> while the command runs; the daemon serves nothing more and
+holds no credential. It forwards no send, so the page cannot pay. Any local user can reach its
+port, so every API request needs a credential of the run, starting from a link it prints
+(<a href="#s-link">below</a>), and a request whose <code>Host</code> or <code>Origin</code> is
+not its own is refused first. Answers to requests that pass the credential checks are signed
+with the session's key, so an open page acts on nothing from a process that takes the port
+once the command ends; the page's files, the event stream and the early refusals are unsigned,
+and a tab reloaded on a port another user's process then holds loads that process's page, whose
+addresses and invoices are its own (<a href="../specs/01-surfaces.md#failure-modes">spec 01,
+Failure Modes</a>, the row for a stopped <code>tender web</code>'s tab). The page builds no
+markup from the API's text and draws an invoice's <code>qr</code> as a QR code
+(<a href="../crates/web/src/bridge.rs"><code>bridge.rs</code></a>,
+<a href="../crates/web/src/admit.rs"><code>admit.rs</code></a>,
+<code class="commit">f47f33a</code>, <code class="commit">9cfa0f4</code>,
+<code class="commit">9fe1ed7</code>, <code class="commit">77bb33d</code>;
+<a href="../specs/01-surfaces.md#the-web-bridge">spec 01, The web bridge</a>, for the
+credentials and the checks in order).</p>
 <figure>
 <svg viewBox="0 0 680 330" role="img" aria-label="tender receive: the CLI subscribes to the event stream, posts the invoice and prints it, then follows the stream. A failed payment is printed and it keeps following. On invoice_paid it reads the invoice, and only the read decides that it ended. On lagged it subscribes again and reads.">
 <defs><marker id="a9" viewBox="0 0 8 8" refX="7" refY="4" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" orient="auto"><path d="M0,0 L8,4 L0,8 z" class="head"/></marker><marker id="a9h" viewBox="0 0 8 8" refX="7" refY="4" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" orient="auto"><path d="M0,0 L8,4 L0,8 z" class="head fill-accent"/></marker></defs>
@@ -1038,6 +1122,12 @@ makes every client do that (<code class="commit">d09ac43</code>).</dd>
 <dt id="s-ctrl-c">The CLI's Ctrl-C cancels nothing.</dt>
 <dd>It stops the CLI following. The invoice stays open and the send goes on in the daemon; the
 CLI only says so (<code class="commit">c7d78f4</code>).</dd>
+<dt id="s-link">A <code>tender web</code> link opens one session, once.</dt>
+<dd>The first page to present a link's code within 60 seconds gets the session. Presented
+again, by a second tab or by anyone who read it from scrollback, the code closes the session it
+opened, as OAuth revokes what a code used twice issued. The page that presented it says the
+link was already used, and Enter in <code>tender web</code> prints a new one. Each tab takes a link of its own
+(<a href="../specs/01-surfaces.md#the-web-bridge">spec 01, The web bridge</a>).</dd>
 </dl>
 </div>
 <h4>Today and the spec</h4>
@@ -1064,7 +1154,7 @@ LDK Server, electrs and the RGS server at the commits the specs pin (<a href="..
 The RGS server snapshots once gossip settles and then every three hours, so the harness starts
 it once the payer's channel is in the LSP's graph (<code class="commit">c663853</code>).
 <code>tenderd</code> runs on the host, on regtest, and the test drives it through the CLI
-(<a href="../crates/cli/tests/e2e.rs"><code>e2e.rs</code></a>). Eleven scenarios run:
+(<a href="../crates/cli/tests/e2e.rs"><code>e2e.rs</code></a>). Fifteen scenarios run:
 two receives (the second fitting the first's channel), a send across the LSP routed on the
 snapshot and given as <code>LIGHTNING:</code> and the invoice in uppercase, a balance of
 51,500 sat received less 10,001 sent, a check via <code>tender channels</code> and the
@@ -1073,8 +1163,10 @@ LSP's listing that the one channel is zero-conf with zero-fee commitments
 paid invoice beside another, answered with the send already made
 (<code class="commit">c3cb2fd</code>), and sends retried after their invoices expired, one
 settled and one the payer still holds, each answered with its send
-(<code class="commit">50795e5</code>, <code class="commit">42085c7</code>); a receive past the
-channel's inbound room after a restart
+(<code class="commit">50795e5</code>, <code class="commit">42085c7</code>); a send refused for
+the balance, heard and read failed with its reason, then a held send the payer fails and a
+retry, which a follower woken by the failure reads pending (<code class="commit">92323ae</code>);
+a receive past the channel's inbound room after a restart
 that splices into the one channel and locks before any block is mined
 (<code class="commit">63ce1a0</code>, <code class="commit">96b6207</code>); a receive larger
 than the channel opened with, spliced in and paid (<code class="commit">322c8a9</code>); a buy made before the channel opened and
@@ -1084,18 +1176,31 @@ sat, bought at 1% on the default limit (<code class="commit">b6b3e78</code>); re
 each refused naming what the quotes allow (<code class="commit">1ffd08f</code>); a cold start
 with the RGS server down, which still receives, then sends to the payer, whose invoice
 carries no route hint, and is refused naming the server
-(<code class="commit">617378f</code>); and three addresses across a restart, all regtest's and
+(<code class="commit">617378f</code>); a default <code>tenderd</code>, which serves no fault
+route (<code class="commit">3149378</code>); three addresses across a restart, all regtest's and
 none repeated, with a deposit to the first seen by the on-chain sync, which the harness runs every
 10 seconds (<code class="commit">83287d4</code>, <code class="commit">3dc29c0</code>); a deposit
 to a wallet with a channel, seen arriving and confirming, spliced in and spendable once the LSP
-locks it (<code class="commit">3a67df8</code>, <code class="commit">f047da7</code>); a deposit too
+locks it (<code class="commit">3a67df8</code>, <code class="commit">f047da7</code>); a deposit to
+a wallet with no channel yet, spliced in once the first receive's channel is usable
+(<code class="commit">1ed7cca</code>); a deposit too
 small for its fee, held until a second makes a splice of both worth it
-(<code class="commit">6b55ba6</code>); and one held while the fee estimate is over the wallet's
+(<code class="commit">6b55ba6</code>); one held while the fee estimate is over the wallet's
 limit, for which the harness first builds a fee history that settles bitcoind's estimate at 5
-sat/vB (<code class="commit">74e8dae</code>).</p>
+sat/vB (<code class="commit">74e8dae</code>); and a session through <code>tender web</code>, driven
+as a page drives it and checking each answer's signature on its own: a link used twice closes
+its session, a receive is paid through the bridge and its event comes through, a send and
+another origin are refused, and SIGTERM stops the bridge with a stream open while the daemon
+goes on (<code class="commit">90707cc</code>). <code>just e2e-faults</code> runs six more against
+a <code>tenderd</code> built with <code>fault-injection</code>. Five fail or hold one store call
+to drive a fail-stop and check the exit code and what stderr names; the sixth fails an event
+publish and a cold tombstone read, each answered <code>500</code>
+<code>/problems/record-failed</code> while the daemon serves on
+(<code class="commit">6607b72</code>, <code class="commit">3149378</code>).</p>
 <p>Any session may run <code>just e2e</code> at any time. <code>just net-up</code> gives a
 checkout its own long-running network to drive by hand with <code>just tender</code> and
-<code>just tenderd</code>, once <code>just tenderd init</code> has created its wallet. Off the
+<code>just tenderd</code>, once <code>just tenderd init</code> has created its wallet, and
+<code>just web</code> serves the page on it. Off the
 harness, <code>just binaries</code> builds both binaries to run on a signet, as the
 <a href="../README.md">README</a> shows (<code class="commit">5afa91d</code>).</p>
 
@@ -1258,7 +1363,10 @@ graph counts and an LSPS2 delay check, the LSPS2 splice-in service,
 which splices by the client's advertised cap, the LSPS2 offers a caller chooses from, the
 wallet's RGS patches, a splice-in of exactly the coins a caller names, <code>SpliceDiscarded</code>
 (variant 249) and <code>splice_request_pending</code>, which coins are change and what each
-synced transaction is, and one <code>PaymentReceived</code> per claim across clean restarts
+synced transaction is, one <code>PaymentReceived</code> per claim across clean restarts, its own
+splice rounds applied to the on-chain wallet at broadcast (<code class="commit">d4baa21</code>),
+and the outbound send reservation, with its attempt number and failure reason, tombstones,
+<code>Node::payment_record</code> and the fail-stop (<code class="commit">f340941</code>)
 (<a href="../specs/00-overview.md#evidence">spec 00, Evidence</a>,
 <code class="commit">f922e6f</code>, <code class="commit">dc0b81e</code>,
 <code class="commit">2076ccc</code>,
@@ -1275,11 +1383,14 @@ upstream
 (<code class="commit">342838a</code>, <code class="commit">29d344c</code>).
 <strong>Costs:</strong> six forks to carry and rebase (LDK's three, esplora-client, bdk and
 bitcoin-payment-instructions), plus fork-only event variants 249, 251, 253 and 255 and
-odd TLV / state tags that must drain before switching back to upstream
+odd TLV / state tags, the send reservation's <code>1_000_003</code> and <code>1_000_005</code>
+among them, that must drain before switching back to upstream
 (<a href="../specs/00-overview.md#open-questions">spec 00, Open Questions</a>).
 <strong>Rejected:</strong> polling LDK Node's store, which never learns of a payment failed back
-before it had a record, an overcharge among them (<code class="commit">fec6e02</code>); and failure reasons in LDK Node's payment
-store, which has no record for an invoice before a payment arrives
+before it had a record, an overcharge among them (<code class="commit">fec6e02</code>); and an
+invoice's failure reasons in LDK Node's payment store, which has no record for one before a
+payment arrives. A send's reason moved there (<code class="commit">6fa80dc</code>): its event
+names no attempt, so one applied late could lay an earlier attempt's reason over a later one's
 (<a href="../specs/01-surfaces.md#motivation">spec 01, Motivation</a>).</p>
 
 <h3 id="d-store">Storage chosen by the host, one store per wallet</h3>
@@ -1295,7 +1406,9 @@ and network, as the library's <code>Mnemonic::vss_store_id</code> does for any h
 (<code class="commit">9b85d5e</code>), with <code>SigsAuth</code> (<code>m/877'/139'</code>), and
 binding each data dir via
 <code>store.mode</code>. Embedders using <code>Wallet::start_with_store</code> pass an owned
-single-session store handle and an explicit <code>LogSink</code>. In
+single-session store handle and an explicit <code>LogSink</code>; the store must be the only
+writer session on its data, and after a failed write serve only what survives a crash, which a
+fail-stop's recovery rests on (<code class="commit">7f2ca4a</code>). In
 <a href="../specs/04-store.md">spec 04</a>, the wallet's own records live in the same
 <code>PaginatedKVStore</code> LDK Node uses under primary namespace <code>tender</code> (one store,
 one backup boundary, one single-instance rule, no <code>rusqlite</code>), with a small
@@ -1317,8 +1430,11 @@ store to opt in; halting only on positive
 versions (<a href="../specs/06-freshness.md">spec 06</a>) on VSS, refusing unfenced or delayed
 stale writes and deletes while keeping unrelated non-money writes concurrent and catching
 old-blob/new-version substitution.
-<strong>Costs:</strong> single-key atomicity requires fixed write order and exclusive startup
-repair between <code>open_invoices</code> and <code>invoices</code>; a stateless VSS host with no
+<strong>Costs:</strong> that a store serves only what survives a crash after a failed write is
+assumed, not proven, on SQLite, and a store that breaks it can leave a send pending forever or let a retry pay twice after a fail-stop
+(<a href="../specs/04-store.md#evidence">spec 04, Evidence</a>,
+<a href="../specs/01-surfaces.md#failure-modes">spec 01, Failure Modes</a>); single-key
+atomicity requires fixed write order and exclusive startup repair between <code>open_invoices</code> and <code>invoices</code>; a stateless VSS host with no
 <code>FreshnessCell</code> cannot detect a VSS server rolling back its own database (an opt-in
 failure-atomic <code>FreshnessCell</code> catches rollback and divergent lineage within its own
 observed history and blocks return after a marked handoff, trusting the server on a fresh device,
@@ -1364,8 +1480,8 @@ Esplora's REST API. LDK Node dropped Electrum, whose protocol up to 1.6 asks by 
 a third party grow what a sync downloads; over Esplora LDK's Lightning sync asks by transaction
 and outpoint. <strong>Costs:</strong> two programs for the operator to run; the on-chain
 wallet's sync still asks by script, so dust sent to one of its addresses slows it, past a point
-until every sync times out; and LDK may
-drop this REST API too. <strong>Rejected:</strong> wallets syncing from the operator's Bitcoin
+until every sync times out; an Esplora whose replicas lag can briefly undo the wallet's own
+splice in its view (<a href="#balance">the balance</a>); and LDK may drop this REST API too. <strong>Rejected:</strong> wallets syncing from the operator's Bitcoin
 Core, since LDK Node would need its RPC credentials, which Bitcoin Core treats as significant
 control of the node, and Bitcoin Core's RPC is not built for the public Internet.
 <strong>Rejected, for now:</strong> rbitcoin, one Rust node that serves Electrum itself, though LDK Node no longer syncs over
@@ -1381,7 +1497,10 @@ and JSON on a Unix socket,
 resources rather than command endpoints, and Server-Sent Events
 (<a href="#processes">Processes</a>, <a href="#api">the API</a>). A payment arriving, an LSP that
 withheld more than it quoted and an LSPS5 request happen when they happen, and a send or
-receive should not first pay for a node start and the channel's reestablishment.
+receive should not first pay for a node start and the channel's reestablishment. A web page
+reaches the API through <code>tender web</code>, a process of its own that holds the page's
+credentials and forwards to the socket, so the daemon still serves nothing but its socket
+(<a href="#web">the API</a>).
 <strong>Costs:</strong> the CLI does nothing without <code>tenderd</code>; it refuses each command,
 naming the socket it tried (<a href="../specs/01-surfaces.md#failure-modes">spec 01, Failure Modes</a>). <strong>Rejected:</strong> TCP
 with a token or macaroon, until a remote client exists; gRPC, which needs a schema compiler and

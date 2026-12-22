@@ -50,7 +50,7 @@ const KNOWN_SECONDARIES: [&str; 5] = [
 
 /// LDK Node, `rust-lightning`, and `lightning-liquidity` `(primary, secondary)` namespaces
 /// checked by the `tender`-wipe guard (spec 04, Evidence).
-const LDK_NAMESPACES: [(&str, &str); 22] = [
+const LDK_NAMESPACES: [(&str, &str); 24] = [
     ("", ""),
     ("archived_monitors", ""),
     ("bdk_wallet", ""),
@@ -68,6 +68,8 @@ const LDK_NAMESPACES: [(&str, &str); 22] = [
     ("lsps2_cache_targets", ""),
     ("lsps2_leases", ""),
     ("monitors", ""),
+    ("outbound_reservations", ""),
+    ("outbound_tombstones", ""),
     ("payments", ""),
     ("pending_payments", ""),
     ("splice_watch", ""),
@@ -1597,6 +1599,8 @@ mod tests {
             ("bdk_wallet", "", "descriptor"),
             ("payments", "", "01"),
             ("monitors", "", "chan1"),
+            ("outbound_reservations", "", "02"),
+            ("outbound_tombstones", "", "03"),
             ("splice_watch", "settled", "tx1"),
         ] {
             let memory = Arc::new(Memory::default());

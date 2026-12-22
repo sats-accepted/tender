@@ -438,8 +438,10 @@ It does not own:
 
 LDK Node, `rust-lightning` and `lightning-liquidity` own their KV namespaces;
 Tender owns `tender`. Every pin update rechecks their primary namespaces
-(`src/io/mod.rs`, `lightning/src/util/persist.rs`,
-`lightning-liquidity/src/persist.rs`) to confirm `tender` remains unused.
+(`src/io/mod.rs`, LDK Node's `src/payment/reservation.rs` and
+`src/payment/tombstone.rs`, `lightning/src/util/persist.rs`,
+`lightning-liquidity/src/persist.rs`) to confirm `tender` remains unused,
+and the wipe guard lists every one.
 
 LDK Node fork patches required by this spec (each offered upstream):
 - **`SqliteStore`**: set `PRAGMA journal_mode = WAL` and `PRAGMA synchronous =
@@ -651,13 +653,15 @@ Rust `std` from `rustc 1.99.1` (`58cf8f9c3`, 2026-10-13).
     kept raw BOLT11 text on `Invoice`. Outbound `GET /payments/{payment_hash}`
     uses O(1) `Node::payment` (`crates/node/src/pay.rs:445-456` at `e9961b6`).
 - **LDK Node and LDK KV namespaces**:
-  - LDK Node `cc477bc` (re-verified at `1567da0`, 2026-12-21;
-    `src/io/mod.rs:23-137`): `""` (`events`, `peers`,
+  - LDK Node `cc477bc` (re-verified at `c7cb3aa`, 2026-12-22;
+    `src/io/mod.rs:23-137`, `src/payment/reservation.rs:40-41`,
+    `src/payment/tombstone.rs:25-26`): `""` (`events`, `peers`,
     `node_metrics`, `vss_schema_version` at `src/io/vss_store.rs:81`,
     `external_pathfinding_scores_cache` at `src/io/utils.rs:54`), `payments`
     (carrying `emitted_claim_ids` at odd TLV `1_000_001` with no extra
     namespace), `inbound_payments_by_hash` (`""`, `meta`),
-    `pending_payments`, `channel_tx_facts`, `splice_watch` (`""`,
+    `pending_payments`, `outbound_reservations`, `outbound_tombstones`,
+    `channel_tx_facts`, `splice_watch` (`""`,
     `settled`), `forwarded_payments` (`details`, `replay_markers`,
     `channel_stats`, `channel_pair_stats`), `lsps2_leases`,
     `lsps2_cache_targets`, `bdk_wallet`, `static_invoices`.

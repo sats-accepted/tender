@@ -1506,7 +1506,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_invoices_qr_text_is_a_bip_321_uri_with_the_invoice_in_uppercase() {
+        let invoice = Invoice::regtest().signed();
+        let qr = crate::invoice::receive_qr(&invoice.to_string());
+        let bolt11 = qr.strip_prefix("bitcoin:?lightning=").unwrap();
+        assert!(bolt11.starts_with("LNBCRT20U1"), "{qr}");
+        assert_eq!(bolt11, invoice.to_string().to_ascii_uppercase());
+    }
+
     proptest! {
+        #[test]
+        fn an_invoices_qr_text_scans_back_to_its_invoice(
+            hash in any::<u8>(),
+            amount_msat in prop::option::of(1..=u64::MAX / 10),
+            fallback in any::<bool>(),
+        ) {
+            let invoice = Invoice { hash, amount_msat, fallback, ..Invoice::regtest() }.signed();
+            prop_assert_eq!(regtest(&crate::invoice::receive_qr(&invoice.to_string())).unwrap(), invoice);
+        }
+
         #[test]
         fn the_schemes_and_keys_case_never_matters(
             scheme_case in prop::collection::vec(any::<bool>(), 9),

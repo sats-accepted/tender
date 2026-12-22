@@ -143,7 +143,7 @@ are in spec 06.
   | `/balance` | `GET` | `spendable_msat`, `pending_msat` (spec 00, One balance), `pending`, the parts of `pending_msat`, each with `amount_msat` and `reason` plus its reason's fields (`below_dust`: `added_msat`, `limit_msat`; `below_fee`: `fee_rate_sat_per_vb`; `fee_over_limit`: `estimate_sat_per_vb`, `limit_sat_per_vb`; `fee_over_share`: `fee_msat`, `max_share_percent`; `splicing`: `txid` and `confirmations`, both null until signed; `unconfirmed`: `txid`; `incoming_payment`, `no_channel` and `waiting`: none; spec 03, The balance), `uncounted`, whether funds are left out of both numbers (spec 03), `synced_at`, when its chain view last synced, and `lightning_synced_at` and `onchain_synced_at`, when each wallet last did |
   | `/channels` | `GET` | The node's channels, the one with the LSP among them: `channel_id`, `counterparty`, the peer's node ID, `state`, one of `opening`, `usable`, `offline` (ready but not live: its peer not connected or the channel not yet reestablished) or `closing` (a cooperative close begun and not yet signed; a channel whose close is signed or forced is not listed), `capacity_msat`, `spendable_msat` and `receivable_msat`, `funding_txid`, `funding_vout` and `confirmations`, the splice's once a splice locks and null until the funding is negotiated (`confirmations` also where LDK Node does not report it), `zero_conf`, whether its current funding locks unconfirmed, and `commitments`, one of `zero_fee`, `anchors` or `other`, these two null until the node knows them |
   | `/invoices` | `POST` | Makes an invoice from `amount_msat`, `description` and `expiry_secs`, within the daemon's liquidity-fee limit; the response also holds `lsp_fee_msat`, the most the LSP may withhold from its payment: the LSP's opening fee; bLIP-52 has the LSP forward at least the payment less it. It is the opening fee of the quote bought, 0 over a channel (spec 00, Liquidity) |
-  | `/invoices/{payment_hash}` | `GET` | An invoice: `payment_hash`, `bolt11`, `amount_msat`, `description`, `expires_at` and `state`, one of `open`, `paid` or `expired`; once paid, `received_msat` and `withheld_msat`; while open, `failure`, why its latest payment was failed back, as an event gives it |
+  | `/invoices/{payment_hash}` | `GET` | An invoice: `payment_hash`, `bolt11`, `qr`, the text of its QR code (Invoices and sends), `amount_msat`, `description`, `expires_at` and `state`, one of `open`, `paid` or `expired`; once paid, `received_msat` and `withheld_msat`; while open, `failure`, why its latest payment was failed back, as an event gives it |
   | `/payments` | `POST` | Sends to the BOLT11 invoice in `bolt11`, bare, behind `lightning:` or in a BIP 321 `bitcoin:` URI (Invoices and sends), within the routing-fee limit, and `amount_msat` for an invoice that names no amount |
   | `/payments/{payment_hash}` | `GET` | The send to an invoice, every attempt at it one resource: `payment_hash`, `amount_msat` and `state`, one of `pending`, `succeeded` or `failed`; once succeeded, `fee_msat`, null where LDK does not know it; once failed, `failure`, why the latest attempt did, where the wallet recorded it |
   | `/onchain-payments` | `POST` | Sends to `address` its `amount_msat`, a whole number of satoshis, or everything when `all` is true, exactly one of the two, at `fee_rate_sat_per_vb` if given and otherwise at the estimate within the on-chain fee-rate limit; `below_estimate`, true to allow a given rate under the estimate; `id`, 32 bytes as hex, is the client's (spec 03) |
@@ -334,6 +334,17 @@ are in spec 06.
   open; a payment received drops it. A failure for a payment hash the
   wallet made no invoice for is not recorded, and a record holds one reason
   at most, so a payer cannot grow what the wallet keeps.
+- An invoice's QR text is the BIP 321 URI `bitcoin:?lightning=` followed
+  by its `bolt11`, the text the API serves, in uppercase (Evidence), which
+  a send of this library reads back. BOLT 11 and BIP 173 ask for uppercase
+  in a QR code, as only uppercase fits its alphanumeric mode. The scheme
+  and the key stay lowercase. BIP 321 has a reader take either in any
+  case, but Android matches a scheme case-sensitively (Evidence), so a
+  wallet the system opens for `bitcoin` would not open on `BITCOIN:`
+  (inference). The key sits in a byte segment with `bitcoin:?` and `=`,
+  where uppercasing it saves nothing (inference: as a segment of its own
+  its 9 characters cost 50 bits and a header against 72 bits as bytes,
+  and splitting the bytes adds a second header).
 - A send takes the text a payer scanned or pasted, and the library parses
   it to the BOLT11 invoice it pays: the invoice bare, behind `lightning:`,
   or as `lightning=` in a BIP 321 `bitcoin:` URI, with or without an on-chain
@@ -547,6 +558,10 @@ are in spec 06.
   - It converts every body into types that cannot hold an invalid value,
     and says when one breaks the API's contract.
   - It builds no markup from the API's text.
+  - It draws an invoice's `qr` as a QR code of two segments, bytes for
+    `bitcoin:?lightning=` and alphanumeric for the invoice, as the
+    alphanumeric set holds the uppercase invoice but not `?` or `=`
+    (Evidence).
   - It reads again what an event names, and reads everything each time
     its stream opens, its window regains focus or Refresh is pressed.
   - It holds its event stream only while it is visible, as a browser
@@ -1171,6 +1186,29 @@ spec 06, Evidence.
   for a scheme, the normal form is to omit the port subcomponent."
   Inference: a page at `http://127.0.0.1:80` sends
   `Origin: http://127.0.0.1` and `Host: 127.0.0.1`.
+- Read 2026-12-22. BOLT 11, "Encoding Overview", "Requirements", a writer:
+  "SHOULD use upper case for QR codes (see BIP-0173)". BIP 173, "Bech32",
+  under "Uppercase/lowercase": "inside QR codes uppercase SHOULD be used, as
+  those permit the use of alphanumeric mode, which is 45% more compact than
+  the normal byte mode", and "Decoders MUST NOT accept strings where some
+  characters are uppercase and some are lowercase". Inference: that rule
+  holds of the bech32 string, so of the invoice alone, not the URI around
+  it. BIP 321, "ABNF grammar": "The scheme component ("bitcoin:") is
+  case-insensitive, and implementations must accept any combination of
+  uppercase and lowercase letters. The query parameter keys are also
+  case-insensitive."; "Query Keys": "lightning: Lightning BOLT 11 invoices";
+  "Appendix", "Examples", a BOLT 11 invoice with no fallback:
+  `bitcoin:?lightning=lnbc420bogusinvoice`. Android Developers, the
+  manifest's `<data>` element, `android:scheme`: "Scheme matching in the
+  Android framework is case-sensitive, unlike the RFC. As a result, always
+  specify schemes using lowercase letters." Inference: the scheme's case
+  matters only where the system dispatches the URI, not in a wallet's own
+  scanner. QR Code generator (Project Nayuki, MIT),
+  github.com/nayuki/QR-Code-generator, `typescript-javascript/qrcodegen.ts`
+  at `9a217d4`, `QrSegment`'s `ALPHANUMERIC_CHARSET`: "The set of all legal
+  characters in alphanumeric mode",
+  `"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:"`, which holds no
+  lowercase letter, `?` or `=`.
 - Read 2026-12-22. RFC 6265, §8.5: "Cookies do not provide isolation by
   port. If a cookie is readable by a service running on one port, the
   cookie is also readable by a service running on another port of the

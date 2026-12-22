@@ -12,7 +12,7 @@ use tender_api::{
     ProblemDetails,
 };
 use tender_core::amount::Msat;
-use tender_core::invoice::DEFAULT_EXPIRY_SECS;
+use tender_core::invoice::{DEFAULT_EXPIRY_SECS, receive_qr};
 use tender_node::{Invoice, InvoiceState, PaymentHash, Receivable};
 
 use super::Served;
@@ -37,6 +37,7 @@ fn invoice_wire(invoice: &Invoice, lsp_fee: Option<Msat>) -> InvoiceResource {
         description,
         expires_at: bolt11.expires_at().map(rfc3339),
         bolt11: invoice.as_str().to_owned(),
+        qr: receive_qr(invoice.as_str()),
         state,
         received_msat: paid.map(|paid| MsatString(paid.received)),
         withheld_msat: paid.map(|paid| MsatString(paid.withheld)),
@@ -176,6 +177,18 @@ mod tests {
         assert_eq!(paid["state"], "paid");
         assert_eq!(paid["received_msat"], "49000000");
         assert_eq!(paid["withheld_msat"], "1000000");
+    }
+
+    #[test]
+    fn an_invoice_carries_the_text_of_its_qr_code() {
+        let invoice = Invoice::new(bolt11(), InvoiceState::Open { failure: None });
+        let read = serde_json::to_value(invoice_wire(&invoice, None)).unwrap();
+        let served = read["bolt11"].as_str().unwrap();
+        assert!(served.starts_with("lnbcrt"), "{served}");
+        assert_eq!(
+            read["qr"],
+            format!("bitcoin:?lightning={}", served.to_ascii_uppercase())
+        );
     }
 
     #[test]

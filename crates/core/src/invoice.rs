@@ -1,10 +1,19 @@
-//! Spec 01, Invoices and sends: an invoice is open until it is paid or it expires, and when
-//! the wallet's clock says one has expired.
+//! Spec 01, Invoices and sends:
+//! - an invoice is open until it is paid or it expires;
+//! - when the wallet's clock says one has expired;
+//! - the text of an invoice's QR code.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use crate::amount::Msat;
+
+/// The text an invoice's QR code carries: the BIP 321 URI `bitcoin:?lightning=` and `bolt11`,
+/// an invoice's BOLT11 text as served, in uppercase (spec 01, Invoices and sends).
+#[must_use]
+pub fn receive_qr(bolt11: &str) -> String {
+    format!("bitcoin:?lightning={}", bolt11.to_ascii_uppercase())
+}
 
 /// How long an invoice stays payable when its maker names no expiry, in seconds.
 pub const DEFAULT_EXPIRY_SECS: u32 = 3_600;

@@ -217,6 +217,9 @@ pub struct Invoice {
     /// The invoice's payment hash, as lowercase hex.
     pub payment_hash: String,
     pub bolt11: String,
+    /// The text of its QR code: the BIP 321 URI `bitcoin:?lightning=` and `bolt11` in
+    /// uppercase.
+    pub qr: String,
     pub amount_msat: Option<MsatString>,
     pub description: String,
     /// When a payer's wallet stops paying it, as RFC 3339 in UTC.

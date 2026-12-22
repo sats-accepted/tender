@@ -1003,7 +1003,7 @@ mod tests {
 
     fn parse_invoice(extra: &str) -> Result<Invoice, InvalidResponse> {
         let raw: wire::Invoice = serde_json::from_str(&format!(
-            r#"{{"payment_hash":"07","bolt11":"lnbcrt1","amount_msat":"1000","description":"","expires_at":null,{extra}}}"#
+            r#"{{"payment_hash":"07","bolt11":"lnbcrt1","qr":"bitcoin:?lightning=LNBCRT1","amount_msat":"1000","description":"","expires_at":null,{extra}}}"#
         ))
         .unwrap();
         Invoice::try_from(raw)
@@ -1068,7 +1068,7 @@ mod tests {
 
     fn parse_made_of(amount: &str, state: &str, extra: &str) -> Result<Made, InvalidResponse> {
         let raw: wire::Invoice = serde_json::from_str(&format!(
-            r#"{{"payment_hash":"07","bolt11":"lnbcrt1","amount_msat":{amount},"description":"","expires_at":null,"state":{state}{extra}}}"#
+            r#"{{"payment_hash":"07","bolt11":"lnbcrt1","qr":"bitcoin:?lightning=LNBCRT1","amount_msat":{amount},"description":"","expires_at":null,"state":{state}{extra}}}"#
         ))
         .unwrap();
         Made::try_from(raw)

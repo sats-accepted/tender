@@ -118,43 +118,6 @@ impl Faults {
     }
 }
 
-/// An invoice of the payer's for `amount`, and its payment hash.
-fn payer_invoice(project: &Project, amount: &str) -> Result<(String, String), Box<dyn Error>> {
-    let invoice = project.node("payer", &["bolt11-receive", amount])?;
-    let invoice = invoice
-        .get("invoice")
-        .and_then(serde_json::Value::as_str)
-        .ok_or("the payer gave no invoice")?
-        .to_string();
-    let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
-    let hash = scan(&invoice, Network::Regtest, now)?
-        .invoice()
-        .payment_hash()
-        .to_string();
-    Ok((invoice, hash))
-}
-
-/// Past the wallet's 49,500 sat, so LDK finds no route and refuses the send as it takes it.
-const PAST_THE_BALANCE: &str = "100000sat";
-
-/// Sends to the payer's hold invoice for [`HELD_HASH`], and waits until the payer holds it.
-fn held_send(project: &Project, wallet: &Wallet) -> Result<String, Box<dyn Error>> {
-    let held = project.node("payer", &["bolt11-receive-for-hash", HELD_HASH, "1000sat"])?;
-    let held = held
-        .get("invoice")
-        .and_then(serde_json::Value::as_str)
-        .ok_or("the payer gave no invoice")?
-        .to_string();
-    let (status, _, sent) = wallet.api_post("/payments", &serde_json::json!({ "bolt11": held }))?;
-    assert_eq!(status, StatusCode::CREATED, "{sent}");
-    let mut held_id = None;
-    until("the payer to hold the send", WAIT, || {
-        held_id = held_by_payer(project).ok();
-        Ok(held_id.is_some())
-    })?;
-    held_id.ok_or_else(|| "the payer holds no send".into())
-}
-
 /// Stops `wallet`'s daemon with SIGTERM, as a service manager does, and waits for it.
 fn terminated(wallet: &mut Wallet) -> Result<ExitStatus, Box<dyn Error>> {
     kill_process(Pid::from_child(&wallet.daemon.0), Signal::TERM)?;
@@ -231,7 +194,7 @@ fn a_failed_rollback_write_exits_74_and_a_later_build_releases_the_send()
 #[ignore = "needs Docker, just images and the fault-injection tenderd; run with just e2e-faults"]
 fn a_failure_write_that_fails_as_the_node_starts_exits_74() -> Result<(), Box<dyn Error>> {
     let (project, mut wallet, faults) = faulty_wallet()?;
-    let held_id = held_send(&project, &wallet)?;
+    let (_, held_id) = held_send(&project, &wallet)?;
     let record = format!("payments//{HELD_HASH}");
     // The failure LDK reports is the record's first write in this run.
     let plan = format!("write {record} 1 gate:r2");
@@ -262,7 +225,7 @@ fn a_failure_write_that_fails_as_the_node_starts_exits_74() -> Result<(), Box<dy
 #[ignore = "needs Docker, just images and the fault-injection tenderd; run with just e2e-faults"]
 fn a_failure_write_its_stop_abandons_exits_74_as_cancelled() -> Result<(), Box<dyn Error>> {
     let (project, mut wallet, faults) = faulty_wallet()?;
-    let held_id = held_send(&project, &wallet)?;
+    let (_, held_id) = held_send(&project, &wallet)?;
     let plan = format!("write payments//{HELD_HASH} 1 gate:r2");
     // One worker, so the stop's abort of the event handler runs before `main` is woken.
     let env = faults.env(&plan);

@@ -1044,7 +1044,7 @@ const HELD_PREIMAGE: &str = "000000000000000000000000000000000000000000000000000
 /// SHA-256 of [`HELD_PREIMAGE`], the held invoice's payment hash.
 const HELD_HASH: &str = "66687aadf862bd776c8fc18b8e9f8e20089714856ee233b3902a591d0d5f2925";
 
-/// The ID the payer holds the payment to [`HELD_HASH`] under: the one LDK gave its
+/// The ID the payer holds the pending payment to [`HELD_HASH`] under: the one LDK gave its
 /// `PaymentClaimable`, not the hash, as LDK Node stores no payment for a hold invoice before
 /// then (`src/event.rs`, `PaymentClaimable`, at the payer's LDK Node).
 fn held_by_payer(project: &Project) -> Result<String, Box<dyn Error>> {
@@ -1054,11 +1054,123 @@ fn held_by_payer(project: &Project) -> Result<String, Box<dyn Error>> {
         .and_then(serde_json::Value::as_array)
         .into_iter()
         .flatten()
-        .find(|payment| payment.to_string().contains(HELD_HASH))
+        .find(|payment| {
+            payment.to_string().contains(HELD_HASH)
+                && payment.get("status").and_then(serde_json::Value::as_str) == Some("PENDING")
+        })
         .and_then(|payment| payment.get("payment_id"))
         .and_then(serde_json::Value::as_str)
         .map(str::to_string)
         .ok_or_else(|| format!("the payer holds no payment to {HELD_HASH}: {listed}").into())
+}
+
+/// An invoice of the payer's for `amount`, and its payment hash.
+fn payer_invoice(project: &Project, amount: &str) -> Result<(String, String), Box<dyn Error>> {
+    let invoice = project.node("payer", &["bolt11-receive", amount])?;
+    let invoice = invoice
+        .get("invoice")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("the payer gave no invoice")?
+        .to_string();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
+    let hash = scan(&invoice, Network::Regtest, now)?
+        .invoice()
+        .payment_hash()
+        .to_string();
+    Ok((invoice, hash))
+}
+
+/// Past the wallet's 49,500 sat, so LDK finds no route and refuses the send as it takes it.
+const PAST_THE_BALANCE: &str = "100000sat";
+
+/// Sends to the payer's hold invoice for [`HELD_HASH`], and waits until the payer holds it:
+/// the invoice, and the ID the payer holds the send under.
+fn held_send(project: &Project, wallet: &Wallet) -> Result<(String, String), Box<dyn Error>> {
+    let held = project.node("payer", &["bolt11-receive-for-hash", HELD_HASH, "1000sat"])?;
+    let held = held
+        .get("invoice")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("the payer gave no invoice")?
+        .to_string();
+    let (status, _, sent) = wallet.api_post("/payments", &serde_json::json!({ "bolt11": held }))?;
+    assert_eq!(status, StatusCode::CREATED, "{sent}");
+    let mut held_id = None;
+    until("the payer to hold the send", WAIT, || {
+        held_id = held_by_payer(project).ok();
+        Ok(held_id.is_some())
+    })?;
+    Ok((held, held_id.ok_or("the payer holds no send")?))
+}
+
+/// The send to `hash` as `GET` reads it: its state, and why it failed.
+fn read_send(
+    wallet: &Wallet,
+    hash: &str,
+) -> Result<(tender_api::PaymentState, Option<String>), Box<dyn Error>> {
+    let read = wallet.api_get::<tender_api::Payment>(&format!("/payments/{hash}"))?;
+    Ok((read.state, read.failure.map(|failure| failure.reason)))
+}
+
+#[test]
+#[ignore = "needs Docker and just images; run with just e2e"]
+fn a_follower_woken_by_a_failure_reads_the_retry_begun_before_its_reread()
+-> Result<(), Box<dyn Error>> {
+    use tender_api::PaymentState::{Failed, Pending, Succeeded};
+
+    let (project, wallet) = with_a_channel()?;
+    let mut events = wallet.subscribe()?;
+    // Spec 01: a send LDK refuses as it takes it is recorded failed with LDK's reason, and
+    // raises `payment_failed`.
+    let (refused, refused_hash) = payer_invoice(&project, PAST_THE_BALANCE)?;
+    let (status, _, problem) =
+        wallet.api_post("/payments", &serde_json::json!({ "bolt11": refused }))?;
+    assert_eq!(
+        (
+            status,
+            problem.get("type").and_then(serde_json::Value::as_str)
+        ),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Some("/problems/send-refused")
+        ),
+        "{problem}"
+    );
+    let woken = events.wait_for(&wallet, tender_api::EVENT_PAYMENT_FAILED)?;
+    assert_eq!(woken.path, format!("/payments/{refused_hash}"));
+    assert_eq!(
+        read_send(&wallet, &refused_hash)?,
+        (Failed, Some("route_not_found".to_string()))
+    );
+
+    let (held, failed_id) = held_send(&project, &wallet)?;
+    assert_eq!(read_send(&wallet, HELD_HASH)?, (Pending, None));
+    project.node("payer", &["bolt11-fail-for-id", &failed_id])?;
+    let woken = events.wait_for(&wallet, tender_api::EVENT_PAYMENT_FAILED)?;
+    assert_eq!(woken.path, format!("/payments/{HELD_HASH}"));
+    // Woken, and the next attempt begins before the follower reads again.
+    let (status, _, retried) =
+        wallet.api_post("/payments", &serde_json::json!({ "bolt11": held }))?;
+    assert_eq!(status, StatusCode::OK, "{retried}");
+    assert_eq!(read_send(&wallet, HELD_HASH)?, (Pending, None));
+    // The payer holds the retry once its HTLC arrives; until then a claim is refused.
+    let mut refused = String::new();
+    let claimed = until("the payer to hold the retry", WAIT, || {
+        let claim = held_by_payer(&project).and_then(|id| {
+            project
+                .node("payer", &["bolt11-claim-for-id", &id, HELD_PREIMAGE])
+                .map_err(Box::<dyn Error>::from)
+        });
+        Ok(claim.map_err(|error| refused = error.to_string()).is_ok())
+    });
+    claimed.map_err(|error| format!("{error}; the last claim: {refused}"))?;
+    events
+        .wait_for(&wallet, tender_api::EVENT_PAYMENT_SUCCEEDED)
+        .map_err(|error| {
+            let listed = project.node("payer", &["list-payments"]);
+            format!("{error}; the payer lists {listed:?}")
+        })?;
+    assert_eq!(read_send(&wallet, HELD_HASH)?, (Succeeded, None));
+    Ok(())
 }
 
 #[test]

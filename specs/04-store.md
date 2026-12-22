@@ -799,8 +799,9 @@ Rust `std` from `rustc 1.99.1` (`58cf8f9c3`, 2026-10-13).
     So a WAL sync that errors after the commit frame, or a write abandoned
     between frame and sync (LDK Node's SQLite write is a blocking job that
     runs on once its caller drops it, `c7cb3aa`
-    `src/io/sqlite_store/mod.rs:250-275`), can leave a frame a restart recovers from the page cache and
-    a later power loss or discard loses. That is possible, not demonstrated,
+    `src/io/sqlite_store/mod.rs:250-275`), can leave a frame a restart
+    recovers from the page cache and a later power loss or discard loses.
+    That is possible, not demonstrated,
     and which writes are lost together is not established.
 
 ## Open Questions

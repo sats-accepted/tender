@@ -1,0 +1,25 @@
+[package]
+name = "tender-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "tender web, the loopback bridge that serves a web page of Tender, self-custodial Bitcoin Lightning payments for merchants on LDK, and admits its requests to tenderd"
+keywords.workspace = true
+repository.workspace = true
+categories = ["cryptography::cryptocurrencies", "web-programming"]
+
+[lints]
+workspace = true
+
+[dependencies]
+bitcoin_hashes = "0.14"
+http = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+subtle = "2"
+thiserror = "2"
+tender-workspace-hack.workspace = true
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }

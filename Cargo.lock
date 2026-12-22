@@ -2176,6 +2176,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "tender-web"
+version = "0.0.1"
+dependencies = [
+ "bitcoin_hashes",
+ "http",
+ "proptest",
+ "serde",
+ "serde_json",
+ "subtle",
+ "tender-workspace-hack",
+ "thiserror",
+]
+
+[[package]]
 name = "tender-workspace-hack"
 version = "0.1.0"
 dependencies = [
@@ -2206,6 +2220,7 @@ dependencies = [
  "serde_core",
  "serde_json",
  "smallvec",
+ "subtle",
  "syn 2.0.119",
  "syn 3.0.10",
  "tokio",

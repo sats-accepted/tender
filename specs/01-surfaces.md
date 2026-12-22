@@ -509,8 +509,9 @@ are in spec 06.
   - a route it does not serve (`404`, or `405` for a method): it serves the
     page's files, `POST /session`, `POST /api/events/ticket` and the routes
     it forwards (below), with a query only on `/api/events` and only its
-    ticket;
-  - an API request with no live credential (`401`);
+    one `ticket` parameter;
+  - an API request with no live credential, which on the event stream is a
+    ticket that is missing, malformed or not live (`401`);
   - on the exchange or an API request other than the event stream, a
     `Tender-Nonce` that is missing or not 32 lowercase hex digits (`400`);
   - a body that is not JSON where a route takes one (`415`), or any body
@@ -520,6 +521,10 @@ are in spec 06.
   - on the exchange, a body that does not parse, has no `id`, or whose
     `id` is not 64 lowercase hex digits (`400`), before any code is looked
     up.
+
+  The HTTP parser drops a fragment from the target before these checks,
+  so `/api/node#x` is checked as `/api/node`: a target names no fragment
+  in HTTP/1.1, and a browser sends none (Evidence).
 
   `Host`, `Origin`, `Sec-Fetch-Site`, `Authorization`, `Tender-Nonce` and
   `Content-Type` each appear at most once; a second one is refused at its
@@ -1186,6 +1191,17 @@ spec 06, Evidence.
   for a scheme, the normal form is to omit the port subcomponent."
   Inference: a page at `http://127.0.0.1:80` sends
   `Origin: http://127.0.0.1` and `Host: 127.0.0.1`.
+- Read 2026-12-22. RFC 9110 §17.11: "fragment identifiers used within
+  URI references are not sent in requests". RFC 9112 §3.2.1:
+  `origin-form = absolute-path [ "?" query ]`. httparse 1.10.1,
+  `src/lib.rs`: a target byte may be any of `URI_MAP`,
+  `b'!'..=0x7e | 0x80..=0xFF`, which holds `#`. hyper 1.12.0,
+  `src/proto/h1/role.rs`, builds the target with
+  `http::Uri::from_maybe_shared(uri_bytes)?`, and http 1.5.0,
+  `src/uri/path.rs`, `PathAndQuery::from_shared`, cuts it there:
+  `if let Some(i) = fragment { src.truncate(i as usize); }`. Inference: a
+  target with a fragment reaches the bridge without it, and the bridge
+  cannot tell it had one.
 - Read 2026-12-22. BOLT 11, "Encoding Overview", "Requirements", a writer:
   "SHOULD use upper case for QR codes (see BIP-0173)". BIP 173, "Bech32",
   under "Uppercase/lowercase": "inside QR codes uppercase SHOULD be used, as

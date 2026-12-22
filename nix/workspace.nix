@@ -216,6 +216,7 @@ let
     "crates/api"
     "crates/core"
     "crates/node"
+    "crates/web"
   ];
 
   # Each holds its member's check artifacts, which the lints of the members above it reuse.

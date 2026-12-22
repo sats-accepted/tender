@@ -83,3 +83,26 @@ export function segments(runs: readonly Run[]): qrcodegen.QrSegment[] {
 export function encode(text: string): qrcodegen.QrCode {
   return qrcodegen.QrCode.encodeSegments(segments(split(text, MIDDLE)), qrcodegen.QrCode.Ecc.MEDIUM);
 }
+
+/** A run of dark modules in one row, `width` modules from column `x`. */
+export interface Bar {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+}
+
+/** The dark modules of a `size` by `size` code, row by row, each run of them one bar. */
+export function bars(size: number, dark: (x: number, y: number) => boolean): Bar[] {
+  const indices = Array.from({ length: size }, (_, index) => index);
+  return indices.flatMap((y) =>
+    indices.reduce<Bar[]>((row, x) => {
+      if (!dark(x, y)) {
+        return row;
+      }
+      const last = row.at(-1);
+      return last !== undefined && last.x + last.width === x
+        ? [...row.slice(0, -1), { x: last.x, y, width: last.width + 1 }]
+        : [...row, { x, y, width: 1 }];
+    }, []),
+  );
+}

@@ -129,9 +129,16 @@ export interface Read {
   readonly retried: boolean;
 }
 
+/** A read waiting on its path; `failed` once the daemon has failed a request it waited on. */
 interface Waiter {
   readonly failing: (problem: Problem) => void;
   readonly resolve: (read: Read) => void;
+  failed: boolean;
+}
+
+function told(waiter: Waiter, problem: Problem): void {
+  waiter.failed = true;
+  waiter.failing(problem);
 }
 
 function daemonFailure(answer: Answer): Problem | null {
@@ -204,7 +211,7 @@ export class Client {
     this.#ended.splice(0).forEach((listener) => listener());
   }
 
-  async send(method: "GET" | "POST", path: string, body?: unknown, signal?: AbortSignal): Promise<Answer> {
+  async send(method: "GET" | "POST", path: string, body?: unknown): Promise<Answer> {
     const session = this.#session;
     if (session === null) {
       return { kind: "ended" };
@@ -220,9 +227,6 @@ export class Client {
     const init: RequestInit = { method, headers, cache: "no-store", redirect: "error" };
     if (body !== undefined) {
       init.body = JSON.stringify(body);
-    }
-    if (signal !== undefined) {
-      init.signal = signal;
     }
     let status: number;
     let mac: string | null;
@@ -252,7 +256,7 @@ export class Client {
    */
   read(path: string, failing: (problem: Problem) => void): Promise<Read> {
     return new Promise((resolve) => {
-      const waiter = { failing, resolve };
+      const waiter = { failing, resolve, failed: false };
       const retrying = this.#retrying.get(path);
       if (retrying === undefined) {
         void this.#first(path, waiter);
@@ -269,7 +273,7 @@ export class Client {
       waiter.resolve({ answer, retried: false });
       return;
     }
-    waiter.failing(failure);
+    told(waiter, failure);
     const retrying = this.#retrying.get(path);
     if (retrying !== undefined) {
       retrying.push(waiter);
@@ -280,7 +284,9 @@ export class Client {
     try {
       await this.#retry(path, waiting);
     } finally {
-      this.#retrying.delete(path);
+      if (this.#retrying.get(path) === waiting) {
+        this.#retrying.delete(path);
+      }
     }
   }
 
@@ -295,14 +301,19 @@ export class Client {
       const next = await this.send("GET", path);
       const failed = daemonFailure(next);
       if (failed === null) {
-        asked.forEach((each) => each.resolve({ answer: next, retried: true }));
-        if (waiting.length === 0) {
+        const done = waiting.length === 0;
+        if (done) {
+          // Here, not in #first's finally: a caller resolved below may read `path` again first.
+          this.#retrying.delete(path);
+        }
+        asked.forEach((each) => each.resolve({ answer: next, retried: each.failed }));
+        if (done) {
           return;
         }
         wait = false;
       } else {
         waiting.unshift(...asked);
-        waiting.forEach((each) => each.failing(failed));
+        waiting.forEach((each) => told(each, failed));
         wait = true;
       }
     }

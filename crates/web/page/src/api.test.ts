@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { Client, DAEMON_FAILED, DAEMON_UNREACHABLE, type Read, hmacKey, keep, mayHaveBeenMade, verifies } from "./api.js";
-import { FakeBridge, KEY, MemoryStore, TOKEN, bytes, fixture, problem, session, until } from "./fakes.test.js";
+import { FakeBridge, KEY, MemoryStore, TOKEN, bytes, fixture, problem, session, settle, until } from "./fakes.test.js";
 
 const subtle = globalThis.crypto.subtle;
 
@@ -118,25 +118,40 @@ test("a retired client's 401 forgets nothing and tells no one, as a newer sessio
   assert.equal(bridge.sent.length, 1);
 });
 
-test("a read of a path being retried joins it, and is answered by a request sent after it", async () => {
-  let joined = false;
+test("a read that joins a retry while it sleeps is answered by the next request, and is not retried", async () => {
+  let up = false;
   const bridge = new FakeBridge(() =>
-    joined
+    up
       ? { status: 200, body: '{"id":"02ab"}', signedBy: KEY }
       : { status: 502, body: problem(DAEMON_UNREACHABLE, 502), signedBy: KEY },
   );
-  const { client: made } = await client(bridge);
+  let wake: () => void = () => undefined;
+  const asleep = new Promise<void>((resolve) => {
+    wake = resolve;
+  });
+  let sleeping = false;
+  const deps = {
+    ...bridge.deps(),
+    sleep: async (millis: number) => {
+      bridge.log.push(`sleep ${millis}`);
+      sleeping = true;
+      await asleep;
+    },
+  };
+  const store = new MemoryStore();
+  keep(store, TOKEN, KEY);
+  const made = new Client(deps, store, await session());
   const told: string[] = [];
   const first = made.read("/api/node", () => told.push("first"));
-  await until(() => told.length >= 1);
-  const before = bridge.sent.length;
+  await until(() => sleeping);
   const second = made.read("/api/node", () => told.push("second"));
-  joined = true;
+  up = true;
+  wake();
   const [one, two] = await Promise.all([first, second]);
   assert.deepEqual(one, { answer: { kind: "ok", status: 200, body: { id: "02ab" } }, retried: true });
-  assert.deepEqual(two, one);
-  assert.equal(bridge.sent.length, before + 1);
-  assert.ok(bridge.log.every((line) => line === "GET /api/node" || line === "sleep 1000"));
+  assert.deepEqual(two, { ...one, retried: false });
+  assert.deepEqual(told, ["first"]);
+  assert.deepEqual(bridge.log, ["GET /api/node", "sleep 1000", "GET /api/node"]);
 });
 
 test("a read that joins while a retry is in flight is answered by the next request, sent at once", async () => {
@@ -160,7 +175,7 @@ test("a read that joins while a retry is in flight is answered by the next reque
   const first = await made.read("/api/node", () => told.push("first"));
   assert.deepEqual(first.answer, { kind: "ok", status: 200, body: { id: "02aa" } });
   assert.ok(joiner !== null);
-  assert.deepEqual((await (joiner as Promise<Read>)).answer, { kind: "ok", status: 200, body: { id: "02bb" } });
+  assert.deepEqual(await (joiner as Promise<Read>), { answer: { kind: "ok", status: 200, body: { id: "02bb" } }, retried: false });
   assert.deepEqual(bridge.log, ["GET /api/node", "sleep 1000", "GET /api/node", "GET /api/node"]);
   assert.deepEqual(told, ["first"]);
 });
@@ -192,4 +207,61 @@ test("a read while one is in flight and not yet retried sends its own request", 
   assert.ok(first !== second);
   await Promise.all([first, second]);
   assert.deepEqual(bridge.log, ["GET /api/node", "GET /api/node"]);
+});
+
+test("a read made just as a retry of its path succeeds is answered by a request of its own", async () => {
+  let calls = 0;
+  const bridge = new FakeBridge(() =>
+    calls++ === 0
+      ? { status: 502, body: problem(DAEMON_UNREACHABLE, 502), signedBy: KEY }
+      : { status: 200, body: '{"id":"02ab"}', signedBy: KEY },
+  );
+  const { client: made } = await client(bridge);
+  const again = made.read("/api/node", () => undefined).then(() => made.read("/api/node", () => undefined));
+  const hung = new Promise<"hung">((resolve) => setTimeout(() => resolve("hung"), 1000));
+  const answered = await Promise.race([again, hung]);
+  assert.deepEqual(answered, { answer: { kind: "ok", status: 200, body: { id: "02ab" } }, retried: false });
+  assert.deepEqual(bridge.log, ["GET /api/node", "sleep 1000", "GET /api/node", "GET /api/node"]);
+});
+
+test("after a daemon restart, two paths retrying settle into one sleep each, and only a read it failed says retried", async () => {
+  let up = false;
+  const bridge = new FakeBridge(() =>
+    up
+      ? { status: 200, body: '{"id":"02ab"}', signedBy: KEY }
+      : { status: 502, body: problem(DAEMON_UNREACHABLE, 502), signedBy: KEY },
+  );
+  const deps = {
+    ...bridge.deps(),
+    sleep: async (millis: number) => {
+      bridge.log.push(`sleep ${millis}`);
+      up = true;
+    },
+  };
+  const store = new MemoryStore();
+  keep(store, TOKEN, KEY);
+  const made = new Client(deps, store, await session());
+  const paths = ["/api/node", "/api/balance"];
+  let rereads = 0;
+  let reading = 0;
+  // As the page does: a retried read reads everything again; capped, so a regression ends.
+  const read = async (path: string): Promise<Read> => {
+    reading += 1;
+    const answered = await made.read(path, () => undefined);
+    reading -= 1;
+    if (answered.retried && ++rereads < 20) {
+      void Promise.all(paths.map(read));
+    }
+    return answered;
+  };
+  await Promise.all(paths.map(read));
+  await until(() => reading === 0);
+  await settle();
+  const sent = bridge.sent.length;
+  assert.equal(rereads, 2);
+  assert.equal(bridge.log.filter((line) => line === "sleep 1000").length, 2);
+  assert.ok(bridge.sent.length <= 8, String(bridge.sent.length));
+  const fresh = made.read("/api/node", () => assert.ok(false, "not failing"));
+  assert.deepEqual(await fresh, { answer: { kind: "ok", status: 200, body: { id: "02ab" } }, retried: false });
+  assert.equal(bridge.sent.length, sent + 1);
 });

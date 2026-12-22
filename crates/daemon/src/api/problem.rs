@@ -290,9 +290,9 @@ impl WalletProblem {
                  most `longest_expiry_secs`; ask for a shorter `expiry_secs`."
             }
             Self::FailStopped => {
-                "A write to the node's payment store has an unknown outcome, so the node refuses \
-                 every send until the daemon restarts; its causes say which write. Ask again \
-                 once the daemon has restarted."
+                "A write to the node's payment store or to the wallet's lock records has an \
+                 unknown outcome, so the node refuses every send until the daemon restarts; its \
+                 causes say which write. Ask again once the daemon has restarted."
             }
             Self::InvoiceExpired => "Ask the payee for a new invoice.",
             Self::InvoiceFailed => "The node could not make the invoice; its causes say why.",
@@ -1134,7 +1134,9 @@ mod tests {
             payment_hash: HASH,
             stop: Box::new(tender_node::FailStop {
                 operation: ldk_node::FailStopOperation::ReserveWrite,
-                payment_id: ldk_node::lightning::ln::channelmanager::PaymentId(HASH.0),
+                record: ldk_node::FailStopRecord::Payment(
+                    ldk_node::lightning::ln::channelmanager::PaymentId(HASH.0),
+                ),
                 cause: ldk_node::FailStopCause::Io {
                     kind: ldk_node::lightning::io::ErrorKind::Other,
                     message: "disk".to_string(),

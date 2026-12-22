@@ -1592,7 +1592,8 @@ fn a_deposit_before_any_channel_is_spliced_in_after_the_first_receive() -> Resul
     let mut events = wallet.subscribe()?;
 
     let deposit_txid = project.send_to_address(&wallet.run(&["address"])?, 50_000)?;
-    events.wait_for(&wallet, tender_api::EVENT_ONCHAIN_RECEIVED)?;
+    let (_, before_sighting) = events.wait_past(&wallet, tender_api::EVENT_ONCHAIN_RECEIVED)?;
+    assert_eq!(before_sighting, Vec::<String>::new());
     project.mine(1)?;
     lsp_at_tip(&project)?;
     let (_, before_confirmation) = events.wait_past(&wallet, tender_api::EVENT_ONCHAIN_RECEIVED)?;
@@ -1614,12 +1615,7 @@ fn a_deposit_before_any_channel_is_spliced_in_after_the_first_receive() -> Resul
     assert_eq!(receive(&wallet, &project, FIRST_MSAT)?, FIRST_RECEIVED);
     let opened_txid = funding_txid(&the_channel(&project)?)?.to_string();
 
-    // The splice starts at the channel's `ChannelReady`, before the claim, and the two race.
     let (_, before_splice) = events.wait_past(&wallet, tender_api::EVENT_SPLICE_IN_STARTED)?;
-    assert!(
-        before_splice.is_empty() || before_splice == [tender_api::EVENT_INVOICE_PAID],
-        "{before_splice:?}"
-    );
     let splice_txid = wait_for_mempool_tx(&project, &opened_txid)?;
     assert!(unconfirmed(&project, &opened_txid)?);
     let splice: serde_json::Value = serde_json::from_str(&project.bitcoin_cli(&[
@@ -1643,7 +1639,8 @@ fn a_deposit_before_any_channel_is_spliced_in_after_the_first_receive() -> Resul
     );
     let splicing: tender_api::Balance = wallet.api_get("/balance")?;
     assert_eq!(splicing.spendable_msat, msat(49_500_000));
-    // 50,000 sat less the fee of a one-coin splice, 867 WU at 253 sat/kWu (spec 03, Evidence).
+    // 50,000 sat less the fee of a one-coin splice, 868 WU at 253 sat/kWu (spec 03, Evidence).
+    assert_eq!(splicing.pending_msat, msat(49_780_000));
     assert_eq!(
         splicing.pending,
         [tender_api::PendingPart::Splicing {
@@ -1652,12 +1649,19 @@ fn a_deposit_before_any_channel_is_spliced_in_after_the_first_receive() -> Resul
             confirmations: Some(0),
         }]
     );
+    assert!(!splicing.uncounted, "{splicing:?}");
 
     project.mine(1)?;
     lsp_at_tip(&project)?;
-    events.wait_for(&wallet, tender_api::EVENT_SPLICE_IN_CONFIRMED)?;
+    let (_, before_lock) = events.wait_past(&wallet, tender_api::EVENT_SPLICE_IN_CONFIRMED)?;
+    // The claim and splice-start notifications can arrive in either order.
+    assert_eq!(
+        [before_splice, before_lock].concat(),
+        [tender_api::EVENT_INVOICE_PAID]
+    );
     let after: tender_api::Balance = wallet.api_get("/balance")?;
     assert_eq!(after.spendable_msat, msat(49_500_000 + 49_780_000));
+    assert_eq!(after.pending_msat, msat(0));
     assert!(after.pending.is_empty(), "{after:?}");
     assert!(!after.uncounted, "{after:?}");
     let spliced = wait_for_spliced_channel(&project, &opened_txid)?;

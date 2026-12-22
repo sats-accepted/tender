@@ -610,12 +610,13 @@ impl Wallet {
     /// wallet runs, the host keeps `wallet.lock` in place (never unlinked or replaced), renames
     /// or replaces no component of that path, and opens the database only under this lock.
     ///
-    /// `fail_stop` is called once if a write to the node's payment store has an unknown outcome:
-    /// the node then refuses every send with [`PayError::FailStopped`] and stops itself, and only
-    /// a new process recovers, as the data dir stays locked. It runs in the thread whose write
-    /// failed, before that thread logs, possibly under a payment lock or in a `Drop` impl, so it
-    /// must return or exit the process without blocking and must not call into the wallet. A
-    /// panic in it is caught, unless that thread is already unwinding, when the process aborts.
+    /// `fail_stop` is called once if a write to the node's payment store or to the wallet's lock
+    /// records has an unknown outcome: the node then refuses every send with
+    /// [`PayError::FailStopped`] and stops itself, and only a new process recovers, as the data dir
+    /// stays locked. It runs in the thread whose write failed, before that thread logs, possibly
+    /// holding a payment lock or the lock on the wallet's lock records, or in a `Drop` impl, so it
+    /// must return or exit the process without blocking and must not call into the wallet. A panic
+    /// in it is caught, unless that thread is already unwinding, when the process aborts.
     ///
     /// # Errors
     ///
@@ -678,12 +679,13 @@ impl Wallet {
     /// its store ID, which it does not yet. After a write or remove reports an error or is
     /// abandoned, what it serves before the next build reads it must be what survives a crash.
     ///
-    /// `fail_stop` is called once if a write to the node's payment store has an unknown outcome:
-    /// the node then refuses every send with [`PayError::FailStopped`] and stops itself, and only
-    /// a new start recovers. It runs in the thread whose write failed, before that thread logs,
-    /// possibly under a payment lock or in a `Drop` impl, so it must return or exit the process
-    /// without blocking and must not call into the wallet. A panic in it is caught, unless that
-    /// thread is already unwinding, when the process aborts.
+    /// `fail_stop` is called once if a write to the node's payment store or to the wallet's lock
+    /// records has an unknown outcome: the node then refuses every send with
+    /// [`PayError::FailStopped`] and stops itself, and only a new start recovers. It runs in the
+    /// thread whose write failed, before that thread logs, possibly holding a payment lock or the
+    /// lock on the wallet's lock records, or in a `Drop` impl, so it must return or exit the
+    /// process without blocking and must not call into the wallet. A panic in it is caught, unless
+    /// that thread is already unwinding, when the process aborts.
     ///
     /// # Errors
     ///

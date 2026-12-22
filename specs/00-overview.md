@@ -1416,6 +1416,19 @@ read on 2026-11-22 or later say so.
   `Builder::set_fail_stop_handler` called once before the node stops itself
   (spec 01, Failure Modes). The LSP's LDK Server stays on `8902f23` on
   rust-lightning `8653ce2e1`.
+- On 2026-12-23 the wallet moved to LDK Node `45974b5`, on the same branch
+  and rust-lightning `9eddac4ff`: `c7cb3aa` plus the lock-owner record
+  (`c694ff0` to `45974b5`; spec 03, Evidence). The wallet records who holds
+  each lock it takes for LDK in one store key, `input_owners`, and unlocks
+  an output only once no owner lists it. A write of the owners, of the locks
+  an owner change moved, or of the wallet's pending changes before a
+  retirement, whose outcome is unknown, fail-stops the node as a
+  payment-path one does; `FailStop` now names the record the call acted on
+  as a `FailStopRecord` in place of its payment ID. The upstream-PR branch
+  `splice-applied-at-broadcast` adds the record, and the test for a round
+  applied after its splice locks, as `eb0733a` and `6f0b302` on `15568c8`; the fail-stop part needs the double-pay guard
+  upstream first. The LSP's LDK Server stays on `8902f23` on rust-lightning
+  `8653ce2e1`.
 - RUSTSEC-2026-0543 (2026-09-14, informational "unmaintained", no patched
   version; chronotope/chrono#1768) marks every chrono release unmaintained,
   with jiff and time as alternatives. The wallet does not depend on chrono:
@@ -1743,7 +1756,7 @@ read on 2026-11-22 or later say so.
   feerate would bring back the disagreement this spec rejects. Settled by an
   LDK Node hook that refuses an inbound channel by type, or a check once the
   channel exists and what the wallet does on a mismatch.
-- **Leaving the forks.** The wallet runs the fork's LDK Node `c7cb3aa` on
+- **Leaving the forks.** The wallet runs the fork's LDK Node `45974b5` on
   rust-lightning `9eddac4ff` and the LSP its `8902f23` on rust-lightning
   `8653ce2e1` (both on branch `wallet-0.3`), through LDK Server `3c4a656`; the
   wallet also takes esplora-client and bdk_esplora from forks (Evidence).
@@ -1777,7 +1790,10 @@ read on 2026-11-22 or later say so.
   the outbound send reservation with its attempt number and failure reason
   (odd TLVs `1_000_003` and `1_000_005`), tombstones,
   `Node::payment_record`, and the fail-stop (`NodeError::FailStopped`,
-  `Node::fail_stop`, `Builder::set_fail_stop_handler`),
+  `Node::fail_stop`, `Builder::set_fail_stop_handler`, `FailStopRecord`, and
+  the `InputOwnersWrite`, `OwnedLockWrite` and `WalletFlush` operations),
+  the `input_owners` record of who holds each wallet lock (`Owner` variants
+  253 to 255, fields at fork TLVs `1_000_002` up),
   `Node::inbound_payment_by_hash` and its pre-`claim_funds` barrier,
   `OnchainPayment::{list_unspent, tx_status, max_send_amount}`,
   `UnspentOutput::is_internal`, `Event::OnchainWalletSynced` (`txs` at odd
@@ -1788,7 +1804,9 @@ read on 2026-11-22 or later say so.
   with all of it and reads those settings. Either end's move needs its event
   queue drained first (variants 249, 251, 253 and 255) and no in-flight
   splices or pending reestablish forwards serialized under fork-only TLV
-  types. rust-lightning's `compact-graph` (`c541875f2`) is carried for an
+  types; a store that holds an `input_owners` key fails to start a revision
+  that numbers `Owner` otherwise, as upstream will, since `Owner` is not
+  upgradable, so the key needs migrating first. rust-lightning's `compact-graph` (`c541875f2`) is carried for an
   embedder, not for the wallet; whether it goes upstream is the embedder's
   call, and the wallet can leave the forks without it by dropping
   `tender-node`'s `compact-graph`.

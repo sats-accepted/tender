@@ -32,7 +32,7 @@ bip39 = { version = "3.0.0", default-features = false, features = ["zeroize"] }
 getrandom = { version = "0.3", default-features = false, features = ["std"] }
 # Spec 00, Constraints and Evidence: our fork of upstream main and ldk-node#1231 (LDK 0.3-rc5), with
 # the patches Evidence lists, on our rust-lightning 0.3 fork; Leaving the forks says which go upstream.
-ldk-node = { git = "https://github.com/amackillop/ldk-node", rev = "c7cb3aabc9d98f45fc730e44d55b4de1339225bd", default-features = false, features = ["chain-esplora"] }
+ldk-node = { git = "https://github.com/amackillop/ldk-node", rev = "45974b53eb2c057b3067697c5aee71def1bb25d6", default-features = false, features = ["chain-esplora"] }
 lightning = { version = "0.3.0-rc5", default-features = false, optional = true }
 log = { version = "0.4", default-features = false }
 thiserror = "2"

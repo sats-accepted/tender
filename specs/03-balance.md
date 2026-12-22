@@ -367,8 +367,10 @@ The stream gains these events:
   deposit, since a reconnect is not one.
 - `splice_in_confirmed`: a splice-in has locked, and its coins are
   spendable.
-- `splice_in_failed`: a splice-in failed, with why. Its coins are free again
-  and are decided on at the next trigger. Beyond LDK's negotiation failure
+- `splice_in_failed`: a splice-in failed, with why. Its coins are decided on
+  at the next trigger once they are free: at once for a round never signed,
+  and for a signed round once LDK Node retires its owner, which can take 6
+  blocks (Failure Modes). Beyond LDK's negotiation failure
   reasons, the wallet raises `abandoned` (a signed round LDK dropped before
   broadcast), `conflicted` (a channel close or confirmed conflict invalidated
   a signed round), `contribution_mismatch` (the built contribution did not
@@ -567,10 +569,21 @@ can already read the deposit and raise its `splice_in_held` or
 | A splice-in's negotiation fails (the LSP disconnects or aborts) | `splice_in_failed` with why; the coins show as pending again and are spliced in at the next trigger | The wallet's, on chain; LDK Node frees the coins' reservation when LDK discards the contribution (spec 00, Evidence) |
 | The built splice-in contribution mismatches what the wallet decided | `splice_in_failed` with `contribution_mismatch` once; LDK locks nothing and commits nothing, no record is left behind, the event loop keeps running, and the coins are decided on at the next trigger | The wallet's, on chain |
 | A signed splice-in round is abandoned by LDK before broadcast | `splice_in_failed` with `abandoned`; its record is removed and its freed coins are decided on at the next trigger | The wallet's, on chain |
-| A sibling splice round locks and supersedes an unconfirmed splice-in | `splice_in_failed` with `superseded`; its record is removed and its freed coins are decided on at the next trigger | The wallet's, on chain |
+| A sibling splice round locks and supersedes an unconfirmed splice-in | `splice_in_failed` with `superseded`; its record is removed. Coins it signed that the winner does not spend stay locked until the winner is 6 blocks deep (row below), then are decided on at the next trigger | The wallet's, on chain |
+| A sibling round, a fee bump or the LSP's own splice, replaces a signed splice round and locks (known limitation) | Coins of the replaced round that the winner does not spend stay locked until the winner is 6 blocks deep, about an hour. Until then they are missing from `pending`, with `uncounted` true while no other splice-in is in progress (row below). LDK Node keeps their lock to LDK's reorg depth (`ANTI_REORG_DELAY`, 6): the replaced round carries this node's signatures, and a one-block reorg can let it confirm instead, so releasing the coins earlier could double-spend them | The wallet's, on chain |
+| The wallet's splice locks at one confirmation, a reorg removes it and LDK closes the channel, and a fee-bump round that spends none of its coins, or another spend of the old funding, confirms instead (known limitation) | The coins only its rounds spent, the dead splice's and every losing fee bump's, stay locked, missing from `pending`, with `uncounted` true while no other splice-in is in progress (row below); nothing releases them. LDK Node keeps a signed round's coins until a confirmed transaction spends one of them, since releasing them while a round can still confirm could double-spend them, and here none ever does | The wallet's, on chain, unspent |
+| The LSP fails the wallet's splice after sending its `commitment_signed` | LDK closes the channel (LDK `channel.rs:2122-2138`, a `tx_abort` once the peer's `commitment_signed` is in). The splice's coins stay locked, missing from `pending`, with `uncounted` true while no other splice-in is in progress (row below), until the close is 6 blocks deep: the round may already carry this node's signatures, and LDK keeps such inputs reserved until then (LDK `channel.rs:7952-7954`, "Committed funding remains reserved until the closing transaction has enough confirmations") | The wallet's, on chain, if the close confirms on the old funding; if the LSP broadcasts the splice after the close and it confirms, they are in the closed channel's new funding, which LDK's monitor adopts once it is 6 blocks deep |
+| Coins stay locked by a dead round (rows above) while another splice-in is in progress (known limitation) | While the later splice-in is negotiating with no LDK candidate yet, the locked coins are counted in `pending` as part of it; once it has a candidate, they are in neither number and `uncounted` is false. The balance flags locked coins only while no splice-in candidate is live (`crates/node/src/balance.rs:265-301`) | The wallet's, on chain |
 | The daemon restarts while a splice-in or send is negotiated | Once LDK reports nothing pending for the `id` across its listed channels and queued events, a send is `failed` with `interrupted` and a splice-in removes its record and raises `splice_in_failed` with `interrupted`, deciding on its coins again at start | The wallet's; nothing was signed |
 | The daemon restarts after a splice is signed, before it locks | Reconciled: the splice-in or send resumes in `confirming` | The wallet's, in the channel once it locks |
-| An on-chain sync reads a backend that has not seen the wallet's broadcast splice yet (a load-balanced Esplora whose replicas lag), evicting it | Its spent coins are listed again, still locked. `uncounted` is falsely true from the splice's lock until the next on-chain sync that reports the splice, in the mempool or confirmed (Evidence) | The wallet's, in the channel once the splice locks; the coins stay locked meanwhile |
+| An on-chain sync reads a backend that has not seen the wallet's broadcast splice yet (a load-balanced Esplora whose replicas lag), evicting it | Its spent coins are listed again, still locked. `uncounted` is falsely true while the splice has locked and its coins are listed that way, until a later sync makes the splice canonical again; one in the same second as the eviction does not (Evidence) | The wallet's, in the channel once the splice locks; the coins stay locked meanwhile |
+| The daemon restarts while a locked splice is evicted that way | The coins stay locked across the restart: the splice's round is on record as their owner until it is 6 blocks deep (Evidence). `uncounted` stays falsely true as above | The wallet's, in the channel |
+| A store write of the wallet's lock owners, of the locks an owner change moved, or of the wallet's pending changes before a retirement fails or is abandoned (known limitation) | LDK Node stops itself, as it does for a payment write whose outcome is unknown: after it no lock moves, no coin selection starts, and a selection that was running keeps its locks, since the write may have landed. The next start reads the owners again. A store fault that persists stops every start | The wallet's; each coin keeps the lock the last completed write gave it |
+| The LSP's LDK Node, on a revision with the lock-owner record, stops cleanly while its LSPS2 buy loop or its broadcast loop is inside any armed write: the lock owners or the locks an owner change moved, for a splice it serves or a channel open it broadcasts (LSP-side; unreachable for the wallet, which serves no buys and opens no channel) | The stop drops the write mid-flight, so the node records an unknown outcome and fail-stops: that `Node` object cannot start again (Evidence). The store is left as a crash at that point leaves it, and a rebuild, which every process start is, recovers. The wallet's own node reaches the same end only through a write slower than its stop waits: its owner-retirement task is aborted once 5 s pass with no task finishing, and its event handler after 30 s (LDK Node `src/runtime.rs:207-232`, `src/config.rs:206-209`), so `tenderd` exits 74 instead of 0 and the restart recovers | The LSP's, on chain, locked as the last completed write left them |
+| A sync drops the parent of a coin the wallet signed into a splice from its view between the signing and its record, or before a start adopts the splice | The record takes every coin LDK Node signed, whatever the view says, so the coin stays locked until the splice or a conflicting spend is 6 blocks deep (Evidence) | The wallet's, in the channel once the splice locks |
+| LDK reloads an older signing session for a coin the wallet has since committed to another channel or a channel open (unreachable while the wallet has one channel and opens none) | LDK Node checks every input against the other owners again, refuses to sign and cancels the splice, so no second spend leaves the node. The coin stays locked by both owners until both have retired (Evidence) | The wallet's, on chain |
+| A splice round's promotion is queued in LDK's deferred monitor updates as the channel force-closes, and the wallet reads the monitor while it flushes | LDK Node reads the monitor's funding before and after the outputs it watches, and keeps the round's coins locked if the funding moved, until the winning round is 6 blocks deep (Evidence) | The wallet's, on chain |
+| LDK's sweeper respends a closed channel's output at a later block at no higher fee rate than its first sweep, and the chain backend refuses the replacement for too low a fee | Nothing changes in the balance: the closed channel's funds stay behind `uncounted` until the original sweep confirms, as for any sweep. LDK Node's own report names the refused replacement as the sweep's latest spend until then, a gap in LDK's sweeper report: it records a respend before broadcasting it and is never told the backend refused it (Evidence) | The wallet's: the original sweep confirms and pays the wallet, and the sweeper then records that transaction as the spend |
 | The daemon crashes during a direct send or direct bump after LDK Node signs and persists it, before Tender records `txid` | Reconciled at start via the durable operation ID: `txid` is appended, broadcast is ensured, and the send resumes in `confirming`; never marked `interrupted` or retried as a duplicate | The amount is the recipient's once the transaction confirms; the rest stays the wallet's |
 | Coins held over the fee limit | `fee_over_limit` in `pending` with the estimate and the limit, `splice_in_held` once per hold, and again after a restart, reaching a client only if it is subscribed when the first decision that holds the coins sends the event | The wallet's, on chain |
 | A send's resolved fee rate is over the limit, or its amount over the maximum | `422`, naming the estimate and limit, or the maximum; nothing is recorded | Nothing moved |
@@ -691,6 +704,14 @@ whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
   on-chain wallet is BIP 84, P2WPKH (`src/builder.rs:1801-1807`), an input
   of 272 WU. Inference: a single-coin splice-in is 870 WU, about 218 vB;
   each further coin adds about 68 vB.
+- Read on 2026-12-22 at rust-lightning `9eddac4ff`: `grind_signatures` is
+  a default feature (`lightning/Cargo.toml:34-36`), which LDK Node's
+  dependency keeps (`Cargo.toml:85` at LDK Node `45974b5`). It takes 1 WU
+  off each P2WPKH input's witness (`lightning/src/util/wallet_utils.rs:215-220`)
+  and off the input spending the old funding
+  (`lightning/src/ln/funding.rs:519-526`), so LDK prices a single-coin
+  splice-in at 868 WU: 220 sat at 253 sat/kWu, where the 870 WU above gives
+  221 sat.
 - lightning-kmp splices in every deeply confirmed coin that is not dust
   (`blockchain/electrum/SwapInManager.kt:38-51`), prices the splice at the
   funding feerate, and refuses it if the fee is over `maxRelativeFeeBasisPoints`
@@ -921,7 +942,15 @@ whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
     payment whose `channel_tx_facts` carry this node's share
     (`apply_broadcast_rounds`, `is_latest_own_funding_round`,
     `src/wallet/mod.rs:497, 558`). A splice's inputs so leave `list_unspent`
-    when it is broadcast, not at the next on-chain sync.
+    when that task applies it, not at the next on-chain sync. The task waits
+    for the wallet's persister, which a sync holds while it applies its
+    update (`src/wallet/mod.rs:830` at `45974b5`), and `ChannelReady` does
+    not wait for the task (`src/event.rs:3365-3421` there). A splice locked
+    at zero confirmations can so lock before its round is applied. The
+    wallet's splices lock at one (`outbound_splice_min_depth`,
+    `crates/node/src/lib.rs:197`), which the task is expected to precede
+    (inference: nothing in the cited code orders the two, so a lock that
+    wins anyway is handled as the next bullet says).
   - Until an on-chain sync reports such a round, in the mempool or by its
     confirmation, `send_to_address`, the drain behind the max-amount queries
     and channel funding mark its unconfirmed outputs unspendable
@@ -934,6 +963,72 @@ whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
     evicts every expected txid missing from a script's history
     (`crates/esplora/src/async_ext.rs:448-480` at bdk `1028b3f`). Its inputs
     are then listed again, still locked (Failure Modes).
+- Read on 2026-12-22 at LDK Node `45974b5`:
+  - The wallet records who holds each lock it takes for LDK in one store
+    key, `input_owners`: a splice's reservation, a signed splice round, or
+    a channel open it built (`Owner`, `src/wallet/input_owners.rs:56`). An
+    owner retires once its transaction or a spend of one of its coins is
+    6 blocks deep, or once LDK and the channel's monitor show its round can
+    no longer confirm (`retires`, `src/wallet/input_owners.rs:441`); the
+    coin is unlocked once no owner lists it. Sync's unlock on a confirmed
+    spend skips owned coins (`unlock_confirmed_spends`,
+    `src/wallet/mod.rs:971`). The start re-reads the record, re-locks every
+    owned coin and adopts every negotiated splice candidate as a round
+    (`sweep_locks_at_start`, `src/wallet/owned_locks.rs:654`).
+  - A splice that locks before its round is applied leaves the round to
+    apply if it is still its payment's latest: the lock records the
+    promotion and keeps the payment's tracker entry (unit test
+    `a_round_that_locks_before_it_is_applied_is_applied_after`).
+  - The owners write, the lock write after it and the flush before a
+    retirement are armed on the fail-stop cell (`write_owners`,
+    `persist_guarded`, `settle_with`, `src/wallet/owned_locks.rs:235, 257,
+    270`); every transition and `begin_selection`
+    (`src/wallet/owned_locks.rs:206`) refuses once it is set.
+  - `record_signed_round` records the outputs `sign_owned_inputs`
+    (`src/wallet/mod.rs:3610`) returned as signed (`src/event.rs:3950`, in
+    the `FundingTransactionReadyForSigning` handler), and the start adopts
+    every input of a negotiated candidate (`InputOwners::adopt_candidates`,
+    `src/wallet/input_owners.rs:383`).
+  - `InputOwners::sign` (`src/wallet/input_owners.rs:251`) checks every
+    input against the other owners before it accepts a round already on
+    record, and refuses one recorded for another channel or previous
+    funding (`SignRefusal::RecordedOtherwise`, `:153`).
+  - `sample_monitor` (`src/wallet/input_owners.rs:751`) reads
+    `get_funding_txo`, `get_outputs_to_watch`, then
+    `get_funding_txo` again, which take the monitor's lock separately
+    (rust-lightning `9eddac4ff`, `chain/channelmonitor.rs:2151, 2177-2180`),
+    and treats a moved funding as no monitor.
+  - `Node::stop` aborts the cancellable background tasks
+    (`StopSequence::run`, `src/lib.rs:3633`), each of which races a
+    cancellation token, polled first, against its future
+    (`src/runtime.rs:141-149`), so the abort drops the future at its
+    current await. The broadcast loop, which records an open's broadcast
+    attempt (`src/lib.rs:802-804`, `src/chain/mod.rs:660`), and the LSPS2
+    buy loop, which reserves a splice's inputs and releases or reconciles
+    them when LDK refuses the contribution (`src/lib.rs:1001-1019`,
+    `src/liquidity/service/lsps2.rs:1602-1615`), are spawned cancellable.
+    A `FailStopGuard` dropped while armed sets the cell with `Cancelled`
+    (`src/fail_stop.rs:315-322`), and `Node::start` refuses once the cell
+    is set (`src/lib.rs:330`).
+- Read on 2026-12-23 at rust-lightning `9eddac4ff`
+  (`lightning/src/util/sweep.rs`): the sweeper respends a tracked output at
+  most once per block height (`:518-521`), at the `OutputSpendingFee`
+  estimate and a locktime of that height (`:706-720`), so a respend under an
+  unchanged estimate is a new transaction at the same fee rate. It records
+  the respend as the output's latest spend (`:607`) before handing it to the
+  broadcaster, whose `broadcast_transactions` returns nothing (`:621-622`).
+  Any confirmed transaction spending the output marks it confirmed
+  (`:94-97`, `:724-737`). LDK Node reports that latest spend's txid as a
+  pending sweep's `latest_spending_txid` (`src/balance.rs:366-380` at
+  `45974b5`). Seen in LDK Node's `tests/reorg_test.rs:266` at
+  `f8cb7a8`, where bitcoind refused a node's respend with "insufficient
+  fee, rejecting replacement" and the test waited on its txid.
+- Read on 2026-12-22 at bdk `1028b3f`: a transaction counts as seen in the
+  mempool only while its last-seen time is later than its last eviction
+  (`crates/chain/src/tx_graph.rs:1215-1228`). A sync dates both by its
+  start, in whole seconds (`crates/core/src/spk_client.rs:296`), so one
+  that reports an evicted splice in the second it was evicted leaves it
+  evicted.
 
 ## Open Questions
 

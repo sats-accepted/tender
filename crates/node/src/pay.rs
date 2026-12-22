@@ -1242,7 +1242,7 @@ mod tests {
     fn fail_stop() -> FailStop {
         FailStop {
             operation: ldk_node::FailStopOperation::ReserveWrite,
-            payment_id: PaymentId(HASH.0),
+            record: ldk_node::FailStopRecord::Payment(PaymentId(HASH.0)),
             cause: ldk_node::FailStopCause::Cancelled,
         }
     }

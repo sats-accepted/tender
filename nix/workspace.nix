@@ -5,6 +5,8 @@
   runCommand,
   craneLib,
   cargo-hakari,
+  nodejs,
+  typescript,
 }:
 let
   root = ../.;
@@ -149,6 +151,11 @@ let
       cp -r --no-preserve=mode ${stubs}/. ${real}/. $out
     '';
 
+  # tender-web's build script compiles the page with tsc, so every build of it needs both.
+  web = "crates/web";
+  pageOf = dirs: lib.optional (lib.elem web dirs) (root + "/${web}/page");
+  tscOf = dirs: lib.optional (lib.elem web dirs) typescript;
+
   common = {
     inherit version;
     strictDeps = true;
@@ -187,7 +194,8 @@ let
           // chain deps artifacts (pathDeps dir)
           // {
             pname = pnameOf dir;
-            src = srcFor [ ] (closure [ dir ]);
+            src = srcFor (pageOf (closure [ dir ])) (closure [ dir ]);
+            nativeBuildInputs = tscOf (closure [ dir ]);
             cargoExtraArgs = "--locked -p ${pnameOf dir}";
             postBuild = lib.concatMapStrings (f: ''
               cargoWithProfile build --locked -p ${pnameOf dir} --features ${f}
@@ -234,8 +242,11 @@ let
           devDependencies = true;
         };
         src = srcFor (
-          [ (root + "/clippy.toml") ] ++ lib.optional (lib.elem dir ownLints) (root + "/${dir}/clippy.toml")
+          [ (root + "/clippy.toml") ]
+          ++ lib.optional (lib.elem dir ownLints) (root + "/${dir}/clippy.toml")
+          ++ pageOf (closure [ dir ] ++ closure (devDeps dir))
         ) (closure [ dir ] ++ closure (devDeps dir));
+        nativeBuildInputs = tscOf (closure [ dir ] ++ closure (devDeps dir));
         doInstallCargoArtifacts = lib.elem dir dependedOn;
         cargoExtraArgs = "--locked -p ${pnameOf dir}";
         cargoClippyExtraArgs = "--all-targets -- --deny warnings";
@@ -258,9 +269,11 @@ let
           devDependencies = true;
         };
         # The cases proptest saved from failures, which commonCargoSources leaves out.
-        src = srcFor [ (lib.fileset.maybeMissing (root + "/${dir}/proptest-regressions")) ] (
-          closure [ dir ] ++ closure (devDeps dir)
-        );
+        src = srcFor (
+          [ (lib.fileset.maybeMissing (root + "/${dir}/proptest-regressions")) ]
+          ++ pageOf (closure [ dir ] ++ closure (devDeps dir))
+        ) (closure [ dir ] ++ closure (devDeps dir));
+        nativeBuildInputs = tscOf (closure [ dir ] ++ closure (devDeps dir));
         doInstallCargoArtifacts = false;
         cargoExtraArgs = "--locked -p ${pnameOf dir}";
       }
@@ -273,7 +286,8 @@ let
       // chain release.deps release.artifacts (pathDeps dir)
       // {
         pname = bin;
-        src = srcFor [ ] (closure [ dir ]);
+        src = srcFor (pageOf (closure [ dir ])) (closure [ dir ]);
+        nativeBuildInputs = tscOf (closure [ dir ]);
         cargoExtraArgs = "--locked -p ${pnameOf dir} --bin ${bin}";
         doCheck = false;
         meta.mainProgram = bin;
@@ -384,6 +398,29 @@ in
             '';
           }
         );
+
+      # The page's TypeScript: compiled with its tests, which Node runs.
+      web =
+        runCommand "tender-web-page"
+          {
+            nativeBuildInputs = [
+              nodejs
+              typescript
+            ];
+            src = lib.fileset.toSource {
+              root = root + "/${web}/page";
+              fileset = root + "/${web}/page";
+            };
+          }
+          ''
+            cp -r --no-preserve=mode $src page
+            tsc -b page/tsconfig.test.json
+            shopt -s nullglob
+            tests=(page/build/*.test.js)
+            if [ "''${#tests[@]}" -eq 0 ]; then echo "error: tsc wrote no tests to page/build" >&2; exit 1; fi
+            node --test "''${tests[@]}"
+            touch $out
+          '';
 
       fmt = craneLib.cargoFmt (
         common

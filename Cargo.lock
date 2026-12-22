@@ -2191,6 +2191,8 @@ dependencies = [
  "serde",
  "serde_json",
  "subtle",
+ "tender-api",
+ "tender-core",
  "tender-workspace-hack",
  "thiserror",
  "tokio",

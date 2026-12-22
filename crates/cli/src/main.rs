@@ -765,7 +765,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
             let options = Options {
                 port,
                 socket,
-                assets: &[],
+                assets: tender_web::ASSETS,
             };
             let terminal = Terminal {
                 stdin: io::BufReader::new(io::stdin()),

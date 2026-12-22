@@ -100,7 +100,13 @@
           doCheck = false;
         };
         workspace = import ./nix/workspace.nix {
-          inherit (pkgs) lib runCommand cargo-hakari;
+          inherit (pkgs)
+            lib
+            runCommand
+            cargo-hakari
+            nodejs
+            typescript
+            ;
           inherit craneLib;
         };
       in
@@ -153,6 +159,9 @@
             deadnix
             nixfmt
             statix
+            # The web page: tsc builds it, and Node runs its tests
+            nodejs
+            typescript
           ]);
 
           shellHook = ''

@@ -1,0 +1,45 @@
+[
+  {
+    "payment_hash": "1111111111111111111111111111111111111111111111111111111111111111",
+    "bolt11": "lnbcrt10u1pexample",
+    "qr": "bitcoin:?lightning=LNBCRT10U1PEXAMPLE",
+    "amount_msat": "1000000",
+    "description": "coffee",
+    "expires_at": "2026-12-22T11:00:00Z",
+    "state": "expired"
+  },
+  {
+    "payment_hash": "1111111111111111111111111111111111111111111111111111111111111111",
+    "bolt11": "lnbcrt10u1pexample",
+    "qr": "bitcoin:?lightning=LNBCRT10U1PEXAMPLE",
+    "amount_msat": "1000000",
+    "description": "coffee",
+    "expires_at": "2026-12-22T11:00:00Z",
+    "state": "open"
+  },
+  {
+    "payment_hash": "1111111111111111111111111111111111111111111111111111111111111111",
+    "bolt11": "lnbcrt10u1pexample",
+    "qr": "bitcoin:?lightning=LNBCRT10U1PEXAMPLE",
+    "amount_msat": "1000000",
+    "description": "coffee",
+    "expires_at": "2026-12-22T11:00:00Z",
+    "state": "open",
+    "failure": {
+      "reason": "lsp_overcharged",
+      "withheld_msat": "3000",
+      "quoted_msat": "2000"
+    }
+  },
+  {
+    "payment_hash": "1111111111111111111111111111111111111111111111111111111111111111",
+    "bolt11": "lnbcrt10u1pexample",
+    "qr": "bitcoin:?lightning=LNBCRT10U1PEXAMPLE",
+    "amount_msat": "1000000",
+    "description": "coffee",
+    "expires_at": "2026-12-22T11:00:00Z",
+    "state": "paid",
+    "received_msat": "990000",
+    "withheld_msat": "10000"
+  }
+]

@@ -1,0 +1,1127 @@
+[
+  {
+    "decoder": "balance",
+    "kind": "EmptyPendingTxid",
+    "value": {
+      "lightning_synced_at": "2026-12-22T10:00:05Z",
+      "onchain_synced_at": "2026-12-22T10:00:00Z",
+      "pending": [
+        {
+          "added_msat": "2000",
+          "amount_msat": "1000",
+          "limit_msat": "330000",
+          "reason": "below_dust"
+        },
+        {
+          "amount_msat": "5000",
+          "fee_rate_sat_per_vb": 2,
+          "reason": "below_fee"
+        },
+        {
+          "amount_msat": "100000",
+          "estimate_sat_per_vb": 60,
+          "limit_sat_per_vb": 50,
+          "reason": "fee_over_limit"
+        },
+        {
+          "amount_msat": "200000",
+          "fee_msat": "30000",
+          "max_share_percent": 10,
+          "reason": "fee_over_share"
+        },
+        {
+          "amount_msat": "7000",
+          "reason": "incoming_payment"
+        },
+        {
+          "amount_msat": "8000",
+          "reason": "no_channel"
+        },
+        {
+          "amount_msat": "9000",
+          "confirmations": 1,
+          "reason": "splicing",
+          "txid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        {
+          "amount_msat": "10000",
+          "confirmations": null,
+          "reason": "splicing",
+          "txid": null
+        },
+        {
+          "amount_msat": "11000",
+          "reason": "unconfirmed",
+          "txid": ""
+        },
+        {
+          "amount_msat": "12000",
+          "reason": "waiting"
+        }
+      ],
+      "pending_msat": "363000",
+      "spendable_msat": "18446744073709551615",
+      "synced_at": "2026-12-22T10:00:00Z",
+      "uncounted": true
+    }
+  },
+  {
+    "decoder": "balance",
+    "kind": "HalfSignedSplice",
+    "value": {
+      "lightning_synced_at": "2026-12-22T10:00:05Z",
+      "onchain_synced_at": "2026-12-22T10:00:00Z",
+      "pending": [
+        {
+          "added_msat": "2000",
+          "amount_msat": "1000",
+          "limit_msat": "330000",
+          "reason": "below_dust"
+        },
+        {
+          "amount_msat": "5000",
+          "fee_rate_sat_per_vb": 2,
+          "reason": "below_fee"
+        },
+        {
+          "amount_msat": "100000",
+          "estimate_sat_per_vb": 60,
+          "limit_sat_per_vb": 50,
+          "reason": "fee_over_limit"
+        },
+        {
+          "amount_msat": "200000",
+          "fee_msat": "30000",
+          "max_share_percent": 10,
+          "reason": "fee_over_share"
+        },
+        {
+          "amount_msat": "7000",
+          "reason": "incoming_payment"
+        },
+        {
+          "amount_msat": "8000",
+          "reason": "no_channel"
+        },
+        {
+          "amount_msat": "9000",
+          "confirmations": null,
+          "reason": "splicing",
+          "txid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        {
+          "amount_msat": "10000",
+          "confirmations": null,
+          "reason": "splicing",
+          "txid": null
+        },
+        {
+          "amount_msat": "11000",
+          "reason": "unconfirmed",
+          "txid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
+        {
+          "amount_msat": "12000",
+          "reason": "waiting"
+        }
+      ],
+      "pending_msat": "363000",
+      "spendable_msat": "18446744073709551615",
+      "synced_at": "2026-12-22T10:00:00Z",
+      "uncounted": true
+    }
+  },
+  {
+    "decoder": "balance",
+    "kind": "InvalidFeeRate",
+    "value": {
+      "lightning_synced_at": "2026-12-22T10:00:05Z",
+      "onchain_synced_at": "2026-12-22T10:00:00Z",
+      "pending": [
+        {
+          "added_msat": "2000",
+          "amount_msat": "1000",
+          "limit_msat": "330000",
+          "reason": "below_dust"
+        },
+        {
+          "amount_msat": "5000",
+          "fee_rate_sat_per_vb": 0,
+          "reason": "below_fee"
+        },
+        {
+          "amount_msat": "100000",
+          "estimate_sat_per_vb": 60,
+          "limit_sat_per_vb": 50,
+          "reason": "fee_over_limit"
+        },
+        {
+          "amount_msat": "200000",
+          "fee_msat": "30000",
+          "max_share_percent": 10,
+          "reason": "fee_over_share"
+        },
+        {
+          "amount_msat": "7000",
+          "reason": "incoming_payment"
+        },
+        {
+          "amount_msat": "8000",
+          "reason": "no_channel"
+        },
+        {
+          "amount_msat": "9000",
+          "confirmations": 1,
+          "reason": "splicing",
+          "txid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        {
+          "amount_msat": "10000",
+          "confirmations": null,
+          "reason": "splicing",
+          "txid": null
+        },
+        {
+          "amount_msat": "11000",
+          "reason": "unconfirmed",
+          "txid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
+        {
+          "amount_msat": "12000",
+          "reason": "waiting"
+        }
+      ],
+      "pending_msat": "363000",
+      "spendable_msat": "18446744073709551615",
+      "synced_at": "2026-12-22T10:00:00Z",
+      "uncounted": true
+    }
+  },
+  {
+    "decoder": "balance",
+    "kind": "InvalidFeeShare",
+    "value": {
+      "lightning_synced_at": "2026-12-22T10:00:05Z",
+      "onchain_synced_at": "2026-12-22T10:00:00Z",
+      "pending": [
+        {
+          "added_msat": "2000",
+          "amount_msat": "1000",
+          "limit_msat": "330000",
+          "reason": "below_dust"
+        },
+        {
+          "amount_msat": "5000",
+          "fee_rate_sat_per_vb": 2,
+          "reason": "below_fee"
+        },
+        {
+          "amount_msat": "100000",
+          "estimate_sat_per_vb": 60,
+          "limit_sat_per_vb": 50,
+          "reason": "fee_over_limit"
+        },
+        {
+          "amount_msat": "200000",
+          "fee_msat": "30000",
+          "max_share_percent": 100,
+          "reason": "fee_over_share"
+        },
+        {
+          "amount_msat": "7000",
+          "reason": "incoming_payment"
+        },
+        {
+          "amount_msat": "8000",
+          "reason": "no_channel"
+        },
+        {
+          "amount_msat": "9000",
+          "confirmations": 1,
+          "reason": "splicing",
+          "txid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        {
+          "amount_msat": "10000",
+          "confirmations": null,
+          "reason": "splicing",
+          "txid": null
+        },
+        {
+          "amount_msat": "11000",
+          "reason": "unconfirmed",
+          "txid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
+        {
+          "amount_msat": "12000",
+          "reason": "waiting"
+        }
+      ],
+      "pending_msat": "363000",
+      "spendable_msat": "18446744073709551615",
+      "synced_at": "2026-12-22T10:00:00Z",
+      "uncounted": true
+    }
+  },
+  {
+    "decoder": "balance",
+    "kind": "Malformed",
+    "value": {
+      "lightning_synced_at": "2026-12-22T10:00:05Z",
+      "onchain_synced_at": "2026-12-22T10:00:00Z",
+      "pending": [
+        {
+          "added_msat": "2000",
+          "amount_msat": "1000",
+          "limit_msat": "330000",
+          "reason": "below_dust"
+        },
+        {
+          "amount_msat": "5000",
+          "fee_rate_sat_per_vb": 2,
+          "reason": "below_fee"
+        },
+        {
+          "amount_msat": "100000",
+          "estimate_sat_per_vb": 60,
+          "limit_sat_per_vb": 50,
+          "reason": "fee_over_limit"
+        },
+        {
+          "amount_msat": "200000",
+          "fee_msat": "30000",
+          "max_share_percent": 10,
+          "reason": "fee_over_share"
+        },
+        {
+          "amount_msat": "7000",
+          "reason": "incoming_payment"
+        },
+        {
+          "amount_msat": "8000",
+          "reason": "no_channel"
+        },
+        {
+          "amount_msat": "9000",
+          "confirmations": 1,
+          "reason": "splicing",
+          "txid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        {
+          "amount_msat": "10000",
+          "confirmations": null,
+          "reason": "splicing",
+          "txid": null
+        },
+        {
+          "amount_msat": "11000",
+          "reason": "unconfirmed",
+          "txid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
+        {
+          "amount_msat": "12000",
+          "reason": "waiting"
+        }
+      ],
+      "pending_msat": "363000",
+      "spendable_msat": " 12",
+      "synced_at": "2026-12-22T10:00:00Z",
+      "uncounted": true
+    }
+  },
+  {
+    "decoder": "balance",
+    "kind": "Malformed",
+    "value": {
+      "lightning_synced_at": "2026-12-22T10:00:05Z",
+      "onchain_synced_at": "2026-12-22T10:00:00Z",
+      "pending": [
+        {
+          "added_msat": "2000",
+          "amount_msat": "1000",
+          "limit_msat": "330000",
+          "reason": "below_dust"
+        },
+        {
+          "amount_msat": "5000",
+          "fee_rate_sat_per_vb": 2,
+          "reason": "below_fee"
+        },
+        {
+          "amount_msat": "100000",
+          "estimate_sat_per_vb": 60,
+          "limit_sat_per_vb": 50,
+          "reason": "fee_over_limit"
+        },
+        {
+          "amount_msat": "200000",
+          "fee_msat": "30000",
+          "max_share_percent": 10,
+          "reason": "fee_over_share"
+        },
+        {
+          "amount_msat": "7000",
+          "reason": "incoming_payment"
+        },
+        {
+          "amount_msat": "8000",
+          "reason": "no_channel"
+        },
+        {
+          "amount_msat": "9000",
+          "confirmations": 1,
+          "reason": "splicing",
+          "txid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        {
+          "amount_msat": "10000",
+          "confirmations": null,
+          "reason": "splicing",
+          "txid": null
+        },
+        {
+          "amount_msat": "11000",
+          "reason": "unconfirmed",
+          "txid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
+        {
+          "amount_msat": "12000",
+          "reason": "waiting"
+        }
+      ],
+      "pending_msat": "363000",
+      "spendable_msat": "18446744073709551616",
+      "synced_at": "2026-12-22T10:00:00Z",
+      "uncounted": true
+    }
+  },
+  {
+    "decoder": "balance",
+    "kind": "Malformed",
+    "value": {
+      "lightning_synced_at": "2026-12-22T10:00:05Z",
+      "onchain_synced_at": "2026-12-22T10:00:00Z",
+      "pending": [
+        {
+          "added_msat": "2000",
+          "amount_msat": "1000",
+          "limit_msat": "330000",
+          "reason": "refunded"
+        },
+        {
+          "amount_msat": "5000",
+          "fee_rate_sat_per_vb": 2,
+          "reason": "below_fee"
+        },
+        {
+          "amount_msat": "100000",
+          "estimate_sat_per_vb": 60,
+          "limit_sat_per_vb": 50,
+          "reason": "fee_over_limit"
+        },
+        {
+          "amount_msat": "200000",
+          "fee_msat": "30000",
+          "max_share_percent": 10,
+          "reason": "fee_over_share"
+        },
+        {
+          "amount_msat": "7000",
+          "reason": "incoming_payment"
+        },
+        {
+          "amount_msat": "8000",
+          "reason": "no_channel"
+        },
+        {
+          "amount_msat": "9000",
+          "confirmations": 1,
+          "reason": "splicing",
+          "txid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        {
+          "amount_msat": "10000",
+          "confirmations": null,
+          "reason": "splicing",
+          "txid": null
+        },
+        {
+          "amount_msat": "11000",
+          "reason": "unconfirmed",
+          "txid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
+        {
+          "amount_msat": "12000",
+          "reason": "waiting"
+        }
+      ],
+      "pending_msat": "363000",
+      "spendable_msat": "18446744073709551615",
+      "synced_at": "2026-12-22T10:00:00Z",
+      "uncounted": true
+    }
+  },
+  {
+    "decoder": "balance",
+    "kind": "PendingSumMismatch",
+    "value": {
+      "lightning_synced_at": "2026-12-22T10:00:05Z",
+      "onchain_synced_at": "2026-12-22T10:00:00Z",
+      "pending": [
+        {
+          "added_msat": "2000",
+          "amount_msat": "1000",
+          "limit_msat": "330000",
+          "reason": "below_dust"
+        },
+        {
+          "amount_msat": "5000",
+          "fee_rate_sat_per_vb": 2,
+          "reason": "below_fee"
+        },
+        {
+          "amount_msat": "100000",
+          "estimate_sat_per_vb": 60,
+          "limit_sat_per_vb": 50,
+          "reason": "fee_over_limit"
+        },
+        {
+          "amount_msat": "200000",
+          "fee_msat": "30000",
+          "max_share_percent": 10,
+          "reason": "fee_over_share"
+        },
+        {
+          "amount_msat": "7000",
+          "reason": "incoming_payment"
+        },
+        {
+          "amount_msat": "8000",
+          "reason": "no_channel"
+        },
+        {
+          "amount_msat": "9000",
+          "confirmations": 1,
+          "reason": "splicing",
+          "txid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        {
+          "amount_msat": "10000",
+          "confirmations": null,
+          "reason": "splicing",
+          "txid": null
+        },
+        {
+          "amount_msat": "11000",
+          "reason": "unconfirmed",
+          "txid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
+        {
+          "amount_msat": "12000",
+          "reason": "waiting"
+        }
+      ],
+      "pending_msat": "1",
+      "spendable_msat": "18446744073709551615",
+      "synced_at": "2026-12-22T10:00:00Z",
+      "uncounted": true
+    }
+  },
+  {
+    "decoder": "balance",
+    "field": "lightning_synced_at",
+    "kind": "SyncedAt",
+    "value": {
+      "lightning_synced_at": "2026-02-29T10:00:00Z",
+      "onchain_synced_at": "2026-12-22T10:00:00Z",
+      "pending": [
+        {
+          "added_msat": "2000",
+          "amount_msat": "1000",
+          "limit_msat": "330000",
+          "reason": "below_dust"
+        },
+        {
+          "amount_msat": "5000",
+          "fee_rate_sat_per_vb": 2,
+          "reason": "below_fee"
+        },
+        {
+          "amount_msat": "100000",
+          "estimate_sat_per_vb": 60,
+          "limit_sat_per_vb": 50,
+          "reason": "fee_over_limit"
+        },
+        {
+          "amount_msat": "200000",
+          "fee_msat": "30000",
+          "max_share_percent": 10,
+          "reason": "fee_over_share"
+        },
+        {
+          "amount_msat": "7000",
+          "reason": "incoming_payment"
+        },
+        {
+          "amount_msat": "8000",
+          "reason": "no_channel"
+        },
+        {
+          "amount_msat": "9000",
+          "confirmations": 1,
+          "reason": "splicing",
+          "txid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        {
+          "amount_msat": "10000",
+          "confirmations": null,
+          "reason": "splicing",
+          "txid": null
+        },
+        {
+          "amount_msat": "11000",
+          "reason": "unconfirmed",
+          "txid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
+        {
+          "amount_msat": "12000",
+          "reason": "waiting"
+        }
+      ],
+      "pending_msat": "363000",
+      "spendable_msat": "18446744073709551615",
+      "synced_at": "2026-12-22T10:00:00Z",
+      "uncounted": true
+    }
+  },
+  {
+    "decoder": "balance",
+    "field": "onchain_synced_at",
+    "kind": "SyncedAt",
+    "value": {
+      "lightning_synced_at": "2026-12-22T10:00:05Z",
+      "onchain_synced_at": "2026-02-29T10:00:00Z",
+      "pending": [
+        {
+          "added_msat": "2000",
+          "amount_msat": "1000",
+          "limit_msat": "330000",
+          "reason": "below_dust"
+        },
+        {
+          "amount_msat": "5000",
+          "fee_rate_sat_per_vb": 2,
+          "reason": "below_fee"
+        },
+        {
+          "amount_msat": "100000",
+          "estimate_sat_per_vb": 60,
+          "limit_sat_per_vb": 50,
+          "reason": "fee_over_limit"
+        },
+        {
+          "amount_msat": "200000",
+          "fee_msat": "30000",
+          "max_share_percent": 10,
+          "reason": "fee_over_share"
+        },
+        {
+          "amount_msat": "7000",
+          "reason": "incoming_payment"
+        },
+        {
+          "amount_msat": "8000",
+          "reason": "no_channel"
+        },
+        {
+          "amount_msat": "9000",
+          "confirmations": 1,
+          "reason": "splicing",
+          "txid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        {
+          "amount_msat": "10000",
+          "confirmations": null,
+          "reason": "splicing",
+          "txid": null
+        },
+        {
+          "amount_msat": "11000",
+          "reason": "unconfirmed",
+          "txid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
+        {
+          "amount_msat": "12000",
+          "reason": "waiting"
+        }
+      ],
+      "pending_msat": "363000",
+      "spendable_msat": "18446744073709551615",
+      "synced_at": "2026-12-22T10:00:00Z",
+      "uncounted": true
+    }
+  },
+  {
+    "decoder": "balance",
+    "field": "synced_at",
+    "kind": "SyncedAt",
+    "value": {
+      "lightning_synced_at": "2026-12-22T10:00:05Z",
+      "onchain_synced_at": "2026-12-22T10:00:00Z",
+      "pending": [
+        {
+          "added_msat": "2000",
+          "amount_msat": "1000",
+          "limit_msat": "330000",
+          "reason": "below_dust"
+        },
+        {
+          "amount_msat": "5000",
+          "fee_rate_sat_per_vb": 2,
+          "reason": "below_fee"
+        },
+        {
+          "amount_msat": "100000",
+          "estimate_sat_per_vb": 60,
+          "limit_sat_per_vb": 50,
+          "reason": "fee_over_limit"
+        },
+        {
+          "amount_msat": "200000",
+          "fee_msat": "30000",
+          "max_share_percent": 10,
+          "reason": "fee_over_share"
+        },
+        {
+          "amount_msat": "7000",
+          "reason": "incoming_payment"
+        },
+        {
+          "amount_msat": "8000",
+          "reason": "no_channel"
+        },
+        {
+          "amount_msat": "9000",
+          "confirmations": 1,
+          "reason": "splicing",
+          "txid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        {
+          "amount_msat": "10000",
+          "confirmations": null,
+          "reason": "splicing",
+          "txid": null
+        },
+        {
+          "amount_msat": "11000",
+          "reason": "unconfirmed",
+          "txid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
+        {
+          "amount_msat": "12000",
+          "reason": "waiting"
+        }
+      ],
+      "pending_msat": "363000",
+      "spendable_msat": "18446744073709551615",
+      "synced_at": "2026-02-29T10:00:00Z",
+      "uncounted": true
+    }
+  },
+  {
+    "decoder": "event",
+    "kind": "EventMissingFailure",
+    "value": {
+      "data": "{\"path\":\"/payments/2222222222222222222222222222222222222222222222222222222222222222\"}",
+      "event": "payment_failed"
+    }
+  },
+  {
+    "decoder": "event",
+    "kind": "EventMissingHeld",
+    "value": {
+      "data": "{\"path\":\"/balance\"}",
+      "event": "splice_in_held"
+    }
+  },
+  {
+    "decoder": "event",
+    "kind": "EventWithUnexpectedFailure",
+    "value": {
+      "data": "{\"failure\":{\"quoted_msat\":\"2000\",\"reason\":\"lsp_overcharged\",\"withheld_msat\":\"3000\"},\"path\":\"/invoices/1111111111111111111111111111111111111111111111111111111111111111\"}",
+      "event": "invoice_paid"
+    }
+  },
+  {
+    "decoder": "event",
+    "kind": "EventWithUnexpectedHeld",
+    "value": {
+      "data": "{\"held\":{\"amount_msat\":\"100000\",\"estimate_sat_per_vb\":60,\"limit_sat_per_vb\":50,\"reason\":\"fee_over_limit\"},\"path\":\"/invoices/1111111111111111111111111111111111111111111111111111111111111111\"}",
+      "event": "invoice_paid"
+    }
+  },
+  {
+    "decoder": "invoice",
+    "kind": "EmptyFailureReason",
+    "value": {
+      "amount_msat": "1000000",
+      "bolt11": "lnbcrt10u1pexample",
+      "description": "coffee",
+      "expires_at": "2026-12-22T11:00:00Z",
+      "failure": {
+        "reason": ""
+      },
+      "payment_hash": "1111111111111111111111111111111111111111111111111111111111111111",
+      "qr": "bitcoin:?lightning=LNBCRT10U1PEXAMPLE",
+      "state": "open"
+    }
+  },
+  {
+    "decoder": "invoice",
+    "kind": "EndedInvoiceWithFailure",
+    "value": {
+      "amount_msat": "1000000",
+      "bolt11": "lnbcrt10u1pexample",
+      "description": "coffee",
+      "expires_at": "2026-12-22T11:00:00Z",
+      "failure": {
+        "quoted_msat": "2000",
+        "reason": "lsp_overcharged",
+        "withheld_msat": "3000"
+      },
+      "payment_hash": "1111111111111111111111111111111111111111111111111111111111111111",
+      "qr": "bitcoin:?lightning=LNBCRT10U1PEXAMPLE",
+      "received_msat": "990000",
+      "state": "paid",
+      "withheld_msat": "10000"
+    }
+  },
+  {
+    "decoder": "made",
+    "kind": "LspFeeNotBelowAmount",
+    "value": {
+      "amount_msat": "1000000",
+      "bolt11": "lnbcrt10u1pexample",
+      "description": "coffee",
+      "expires_at": "2026-12-22T11:00:00Z",
+      "lsp_fee_msat": "1000000",
+      "payment_hash": "1111111111111111111111111111111111111111111111111111111111111111",
+      "qr": "bitcoin:?lightning=LNBCRT10U1PEXAMPLE",
+      "state": "open"
+    }
+  },
+  {
+    "decoder": "made",
+    "kind": "MadeEnded",
+    "value": {
+      "amount_msat": "1000000",
+      "bolt11": "lnbcrt10u1pexample",
+      "description": "coffee",
+      "expires_at": "2026-12-22T11:00:00Z",
+      "lsp_fee_msat": "10000",
+      "payment_hash": "1111111111111111111111111111111111111111111111111111111111111111",
+      "qr": "bitcoin:?lightning=LNBCRT10U1PEXAMPLE",
+      "state": "expired"
+    }
+  },
+  {
+    "decoder": "made",
+    "kind": "MadeWithoutAmount",
+    "value": {
+      "amount_msat": null,
+      "bolt11": "lnbcrt10u1pexample",
+      "description": "coffee",
+      "expires_at": "2026-12-22T11:00:00Z",
+      "lsp_fee_msat": "10000",
+      "payment_hash": "1111111111111111111111111111111111111111111111111111111111111111",
+      "qr": "bitcoin:?lightning=LNBCRT10U1PEXAMPLE",
+      "state": "open"
+    }
+  },
+  {
+    "decoder": "made",
+    "kind": "NoLspFee",
+    "value": {
+      "amount_msat": "1000000",
+      "bolt11": "lnbcrt10u1pexample",
+      "description": "coffee",
+      "expires_at": "2026-12-22T11:00:00Z",
+      "payment_hash": "1111111111111111111111111111111111111111111111111111111111111111",
+      "qr": "bitcoin:?lightning=LNBCRT10U1PEXAMPLE",
+      "state": "open"
+    }
+  },
+  {
+    "decoder": "invoice",
+    "kind": "PaidMissingAmounts",
+    "value": {
+      "amount_msat": "1000000",
+      "bolt11": "lnbcrt10u1pexample",
+      "description": "coffee",
+      "expires_at": "2026-12-22T11:00:00Z",
+      "payment_hash": "1111111111111111111111111111111111111111111111111111111111111111",
+      "qr": "bitcoin:?lightning=LNBCRT10U1PEXAMPLE",
+      "received_msat": "990000",
+      "state": "paid"
+    }
+  },
+  {
+    "decoder": "invoice",
+    "kind": "QuotedWithoutWithheld",
+    "value": {
+      "amount_msat": "1000000",
+      "bolt11": "lnbcrt10u1pexample",
+      "description": "coffee",
+      "expires_at": "2026-12-22T11:00:00Z",
+      "failure": {
+        "quoted_msat": "2000",
+        "reason": "lsp_overcharged"
+      },
+      "payment_hash": "1111111111111111111111111111111111111111111111111111111111111111",
+      "qr": "bitcoin:?lightning=LNBCRT10U1PEXAMPLE",
+      "state": "open"
+    }
+  },
+  {
+    "decoder": "invoice",
+    "kind": "UnpaidWithAmounts",
+    "value": {
+      "amount_msat": "1000000",
+      "bolt11": "lnbcrt10u1pexample",
+      "description": "coffee",
+      "expires_at": "2026-12-22T11:00:00Z",
+      "payment_hash": "1111111111111111111111111111111111111111111111111111111111111111",
+      "qr": "bitcoin:?lightning=LNBCRT10U1PEXAMPLE",
+      "received_msat": "1",
+      "state": "open"
+    }
+  },
+  {
+    "decoder": "channels",
+    "kind": "ConfirmationsWithoutFunding",
+    "value": {
+      "channels": [
+        {
+          "capacity_msat": "1000000000",
+          "channel_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "commitments": "anchors",
+          "confirmations": 3,
+          "counterparty": "02dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "funding_txid": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "funding_vout": 1,
+          "receivable_msat": "590000000",
+          "spendable_msat": "400000000",
+          "state": "closing",
+          "zero_conf": true
+        },
+        {
+          "capacity_msat": "1000000000",
+          "channel_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "commitments": "other",
+          "confirmations": 3,
+          "counterparty": "02dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "funding_txid": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "funding_vout": 1,
+          "receivable_msat": "590000000",
+          "spendable_msat": "400000000",
+          "state": "offline",
+          "zero_conf": true
+        },
+        {
+          "capacity_msat": "1000000000",
+          "channel_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "commitments": null,
+          "confirmations": 1,
+          "counterparty": "02dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "funding_txid": null,
+          "funding_vout": null,
+          "receivable_msat": "590000000",
+          "spendable_msat": "400000000",
+          "state": "opening",
+          "zero_conf": null
+        },
+        {
+          "capacity_msat": "1000000000",
+          "channel_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "commitments": "zero_fee",
+          "confirmations": 3,
+          "counterparty": "02dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "funding_txid": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "funding_vout": 1,
+          "receivable_msat": "590000000",
+          "spendable_msat": "400000000",
+          "state": "usable",
+          "zero_conf": true
+        }
+      ]
+    }
+  },
+  {
+    "decoder": "channels",
+    "kind": "HalfAFunding",
+    "value": {
+      "channels": [
+        {
+          "capacity_msat": "1000000000",
+          "channel_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "commitments": "anchors",
+          "confirmations": 3,
+          "counterparty": "02dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "funding_txid": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "funding_vout": null,
+          "receivable_msat": "590000000",
+          "spendable_msat": "400000000",
+          "state": "closing",
+          "zero_conf": true
+        },
+        {
+          "capacity_msat": "1000000000",
+          "channel_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "commitments": "other",
+          "confirmations": 3,
+          "counterparty": "02dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "funding_txid": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "funding_vout": 1,
+          "receivable_msat": "590000000",
+          "spendable_msat": "400000000",
+          "state": "offline",
+          "zero_conf": true
+        },
+        {
+          "capacity_msat": "1000000000",
+          "channel_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "commitments": null,
+          "confirmations": null,
+          "counterparty": "02dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "funding_txid": null,
+          "funding_vout": null,
+          "receivable_msat": "590000000",
+          "spendable_msat": "400000000",
+          "state": "opening",
+          "zero_conf": null
+        },
+        {
+          "capacity_msat": "1000000000",
+          "channel_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "commitments": "zero_fee",
+          "confirmations": 3,
+          "counterparty": "02dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "funding_txid": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "funding_vout": 1,
+          "receivable_msat": "590000000",
+          "spendable_msat": "400000000",
+          "state": "usable",
+          "zero_conf": true
+        }
+      ]
+    }
+  },
+  {
+    "decoder": "channels",
+    "kind": "Malformed",
+    "value": {
+      "channels": [
+        {
+          "capacity_msat": "1000000000",
+          "channel_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "commitments": "anchors",
+          "confirmations": 3,
+          "counterparty": "02dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "funding_txid": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "funding_vout": 1,
+          "receivable_msat": "590000000",
+          "spendable_msat": "400000000",
+          "state": "frozen",
+          "zero_conf": true
+        },
+        {
+          "capacity_msat": "1000000000",
+          "channel_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "commitments": "other",
+          "confirmations": 3,
+          "counterparty": "02dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "funding_txid": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "funding_vout": 1,
+          "receivable_msat": "590000000",
+          "spendable_msat": "400000000",
+          "state": "offline",
+          "zero_conf": true
+        },
+        {
+          "capacity_msat": "1000000000",
+          "channel_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "commitments": null,
+          "confirmations": null,
+          "counterparty": "02dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "funding_txid": null,
+          "funding_vout": null,
+          "receivable_msat": "590000000",
+          "spendable_msat": "400000000",
+          "state": "opening",
+          "zero_conf": null
+        },
+        {
+          "capacity_msat": "1000000000",
+          "channel_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "commitments": "zero_fee",
+          "confirmations": 3,
+          "counterparty": "02dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "funding_txid": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "funding_vout": 1,
+          "receivable_msat": "590000000",
+          "spendable_msat": "400000000",
+          "state": "usable",
+          "zero_conf": true
+        }
+      ]
+    }
+  },
+  {
+    "decoder": "address",
+    "kind": "EmptyAddress",
+    "value": {
+      "address": ""
+    }
+  },
+  {
+    "decoder": "node",
+    "kind": "EmptyNodeId",
+    "value": {
+      "id": ""
+    }
+  },
+  {
+    "decoder": "payment",
+    "kind": "NonFailedPaymentWithFailure",
+    "value": {
+      "amount_msat": "50000",
+      "failure": {
+        "quoted_msat": "2000",
+        "reason": "lsp_overcharged",
+        "withheld_msat": "3000"
+      },
+      "fee_msat": "12",
+      "payment_hash": "2222222222222222222222222222222222222222222222222222222222222222",
+      "state": "succeeded"
+    }
+  },
+  {
+    "decoder": "payment",
+    "kind": "SucceededMissingFee",
+    "value": {
+      "amount_msat": "50000",
+      "payment_hash": "2222222222222222222222222222222222222222222222222222222222222222",
+      "state": "succeeded"
+    }
+  },
+  {
+    "decoder": "payment",
+    "kind": "UnsucceededWithFee",
+    "value": {
+      "amount_msat": "50000",
+      "fee_msat": "1",
+      "payment_hash": "2222222222222222222222222222222222222222222222222222222222222222",
+      "state": "pending"
+    }
+  }
+]

@@ -1,0 +1,195 @@
+// Spec 01, The web bridge: the page's verification of every answer, and the rule that ends a session.
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import { Client, DAEMON_FAILED, DAEMON_UNREACHABLE, type Read, hmacKey, keep, mayHaveBeenMade, verifies } from "./api.js";
+import { FakeBridge, KEY, MemoryStore, TOKEN, bytes, fixture, problem, session, until } from "./fakes.test.js";
+
+const subtle = globalThis.crypto.subtle;
+
+test("a Tender-Mac verifies against the bridge's own vector, and not once any part changes", async () => {
+  const { mac } = fixture("vectors") as { mac: { key: string; nonce: string; status: number; body: string; mac: string } };
+  const key = await hmacKey(subtle, bytes(mac.key));
+  const body = new TextEncoder().encode(mac.body);
+  assert.equal(await verifies(subtle, key, bytes(mac.nonce), mac.status, body, mac.mac), true);
+  assert.equal(await verifies(subtle, key, bytes(mac.nonce), 201, body, mac.mac), false);
+  assert.equal(await verifies(subtle, key, bytes(`${mac.nonce.slice(0, 30)}00`), mac.status, body, mac.mac), false);
+  assert.equal(await verifies(subtle, key, bytes(mac.nonce), mac.status, new TextEncoder().encode('{"id":"08"}'), mac.mac), false);
+  assert.equal(await verifies(subtle, key, bytes(mac.nonce), mac.status, body, mac.mac.toUpperCase()), false);
+  assert.equal(await verifies(subtle, key, bytes(mac.nonce), mac.status, body, null), false);
+});
+
+async function client(bridge: FakeBridge): Promise<{ client: Client; store: MemoryStore; ends: string[] }> {
+  const store = new MemoryStore();
+  keep(store, TOKEN, KEY);
+  const made = new Client(bridge.deps(), store, await session());
+  const ends: string[] = [];
+  made.onEnd(() => ends.push("ended"));
+  return { client: made, store, ends };
+}
+
+test("a signed answer reads, carrying the token and a fresh nonce", async () => {
+  const bridge = new FakeBridge(() => ({ status: 200, body: '{"id":"02ab"}', signedBy: KEY }));
+  const { client: made } = await client(bridge);
+  assert.deepEqual(await made.send("GET", "/api/node"), { kind: "ok", status: 200, body: { id: "02ab" } });
+  await made.send("GET", "/api/node");
+  const [first, second] = bridge.sent;
+  assert.equal(first?.headers.authorization, `Bearer ${TOKEN}`);
+  assert.ok(/^[0-9a-f]{32}$/.test(first?.headers["tender-nonce"] ?? ""));
+  assert.ok(first?.headers["tender-nonce"] !== second?.headers["tender-nonce"]);
+});
+
+for (const [name, reply] of [
+  ["a fetch that rejects with a TypeError", () => new TypeError("Failed to fetch")],
+  ["a 401", () => ({ status: 401, body: problem("/problems/web-unauthorized", 401), signedBy: KEY })],
+  ["an unsigned answer", () => ({ status: 200, body: "{}" })],
+  ["an answer whose MAC fails the key", () => ({ status: 200, body: "{}", signedBy: "33".repeat(32) })],
+] as const) {
+  test(`${name} ends the session: it forgets the token and key and sends nothing more`, async () => {
+    const bridge = new FakeBridge(reply);
+    const { client: made, store, ends } = await client(bridge);
+    assert.deepEqual(await made.send("GET", "/api/balance"), { kind: "ended" });
+    assert.equal(store.items.size, 0);
+    assert.deepEqual(ends, ["ended"]);
+    assert.deepEqual(await made.send("GET", "/api/balance"), { kind: "ended" });
+    assert.equal(bridge.sent.length, 1);
+    assert.equal(made.ended, true);
+  });
+}
+
+test("the page's own abort does not end the session", async () => {
+  const bridge = new FakeBridge(() => new DOMException("aborted", "AbortError"));
+  const { client: made, store, ends } = await client(bridge);
+  assert.deepEqual(await made.send("GET", "/api/balance"), { kind: "aborted" });
+  assert.equal(store.items.size, 2);
+  assert.deepEqual(ends, []);
+});
+
+test("a read the daemon fails is read again a second later, and says it was retried", async () => {
+  let calls = 0;
+  const bridge = new FakeBridge(() =>
+    calls++ === 0
+      ? { status: 502, body: problem(DAEMON_UNREACHABLE, 502), signedBy: KEY }
+      : { status: 200, body: '{"id":"02ab"}', signedBy: KEY },
+  );
+  const { client: made } = await client(bridge);
+  const failing: string[] = [];
+  const read = await made.read("/api/node", (failed) => failing.push(failed.type));
+  assert.deepEqual(read, { answer: { kind: "ok", status: 200, body: { id: "02ab" } }, retried: true });
+  assert.deepEqual(failing, [DAEMON_UNREACHABLE]);
+  assert.deepEqual(bridge.slept, [1_000]);
+});
+
+test("a POST the daemon fails is not sent again, and the sent type says it may have been made", async () => {
+  for (const [type, made] of [
+    [DAEMON_FAILED, true],
+    [DAEMON_UNREACHABLE, false],
+  ] as const) {
+    const bridge = new FakeBridge(() => ({ status: 502, body: problem(type, 502), signedBy: KEY }));
+    const { client: posting } = await client(bridge);
+    const answer = await posting.send("POST", "/api/invoices", { amount_msat: "1000" });
+    assert.ok(answer.kind === "problem");
+    assert.equal(mayHaveBeenMade(answer.problem), made);
+    assert.deepEqual(bridge.slept, []);
+    assert.equal(bridge.sent.length, 1);
+    assert.equal(bridge.sent[0]?.headers["content-type"], "application/json");
+  }
+});
+
+test("a signed answer that is not JSON breaks the contract and keeps the session", async () => {
+  const bridge = new FakeBridge(() => ({ status: 200, body: "{", signedBy: KEY }));
+  const { client: made } = await client(bridge);
+  const answer = await made.send("GET", "/api/node");
+  assert.equal(answer.kind, "broken");
+  assert.equal(made.ended, false);
+});
+
+test("a retired client's 401 forgets nothing and tells no one, as a newer session owns the store", async () => {
+  const bridge = new FakeBridge(() => ({ status: 401, body: problem("/problems/web-unauthorized", 401), signedBy: KEY }));
+  const { client: made, store, ends } = await client(bridge);
+  const sent = made.send("GET", "/api/node");
+  made.retire();
+  keep(store, "66".repeat(32), "77".repeat(32));
+  assert.deepEqual(await sent, { kind: "ended" });
+  assert.equal(store.getItem("tender-web.token"), "66".repeat(32));
+  assert.deepEqual(ends, []);
+  assert.deepEqual(await made.send("GET", "/api/node"), { kind: "ended" });
+  assert.equal(bridge.sent.length, 1);
+});
+
+test("a read of a path being retried joins it, and is answered by a request sent after it", async () => {
+  let joined = false;
+  const bridge = new FakeBridge(() =>
+    joined
+      ? { status: 200, body: '{"id":"02ab"}', signedBy: KEY }
+      : { status: 502, body: problem(DAEMON_UNREACHABLE, 502), signedBy: KEY },
+  );
+  const { client: made } = await client(bridge);
+  const told: string[] = [];
+  const first = made.read("/api/node", () => told.push("first"));
+  await until(() => told.length >= 1);
+  const before = bridge.sent.length;
+  const second = made.read("/api/node", () => told.push("second"));
+  joined = true;
+  const [one, two] = await Promise.all([first, second]);
+  assert.deepEqual(one, { answer: { kind: "ok", status: 200, body: { id: "02ab" } }, retried: true });
+  assert.deepEqual(two, one);
+  assert.equal(bridge.sent.length, before + 1);
+  assert.ok(bridge.log.every((line) => line === "GET /api/node" || line === "sleep 1000"));
+});
+
+test("a read that joins while a retry is in flight is answered by the next request, sent at once", async () => {
+  let calls = 0;
+  let joiner: Promise<Read> | null = null;
+  const told: string[] = [];
+  const holder: { client: Client | null } = { client: null };
+  const bridge = new FakeBridge(() => {
+    calls += 1;
+    if (calls === 1) {
+      return { status: 502, body: problem(DAEMON_UNREACHABLE, 502), signedBy: KEY };
+    }
+    if (calls === 2) {
+      joiner = holder.client?.read("/api/node", () => told.push("joiner")) ?? null;
+      return { status: 200, body: '{"id":"02aa"}', signedBy: KEY };
+    }
+    return { status: 200, body: '{"id":"02bb"}', signedBy: KEY };
+  });
+  const { client: made } = await client(bridge);
+  holder.client = made;
+  const first = await made.read("/api/node", () => told.push("first"));
+  assert.deepEqual(first.answer, { kind: "ok", status: 200, body: { id: "02aa" } });
+  assert.ok(joiner !== null);
+  assert.deepEqual((await (joiner as Promise<Read>)).answer, { kind: "ok", status: 200, body: { id: "02bb" } });
+  assert.deepEqual(bridge.log, ["GET /api/node", "sleep 1000", "GET /api/node", "GET /api/node"]);
+  assert.deepEqual(told, ["first"]);
+});
+
+test("a read that joins while a retry is in flight is told when that retry fails", async () => {
+  let calls = 0;
+  const told: string[] = [];
+  const holder: { client: Client | null } = { client: null };
+  const bridge = new FakeBridge(() => {
+    calls += 1;
+    if (calls === 2) {
+      void holder.client?.read("/api/node", () => told.push("joiner"));
+    }
+    return calls < 3
+      ? { status: 502, body: problem(DAEMON_UNREACHABLE, 502), signedBy: KEY }
+      : { status: 200, body: '{"id":"02ab"}', signedBy: KEY };
+  });
+  const { client: made } = await client(bridge);
+  holder.client = made;
+  await made.read("/api/node", () => told.push("first"));
+  assert.deepEqual(told, ["first", "first", "joiner"]);
+});
+
+test("a read while one is in flight and not yet retried sends its own request", async () => {
+  const bridge = new FakeBridge(() => ({ status: 200, body: '{"id":"02ab"}', signedBy: KEY }));
+  const { client: made } = await client(bridge);
+  const first = made.read("/api/node", () => assert.ok(false, "not failing"));
+  const second = made.read("/api/node", () => assert.ok(false, "not failing"));
+  assert.ok(first !== second);
+  await Promise.all([first, second]);
+  assert.deepEqual(bridge.log, ["GET /api/node", "GET /api/node"]);
+});

@@ -1,0 +1,14 @@
+{
+  "compilerOptions": {
+    "strict": true,
+    "composite": true,
+    "declaration": true,
+    "target": "ES2022",
+    "module": "ES2022",
+    "moduleResolution": "bundler",
+    "lib": ["ES2022"],
+    "rootDir": "src/vendor",
+    "outDir": "build/vendor"
+  },
+  "include": ["src/vendor/*.ts"]
+}

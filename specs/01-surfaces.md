@@ -586,9 +586,10 @@ are in spec 06.
   It knows the event names of the `tender` it was built with, so another
   event of a newer daemon reaches it only through those reads.
 - A page whose bridge is gone ends its session for good. When a request
-  cannot reach the bridge, its answer is unsigned or fails the key, or its
-  read of `/api/node` after a stream failure gets an answer the rule below
-  does not retry, the page:
+  cannot reach the bridge, its answer is unsigned or fails the key, it is
+  answered `401`, the event ticket's request included, or its read of
+  `/api/node` after a stream failure gets an answer the rule below does
+  not retry, the page:
   - drops its token and key;
   - closes its stream;
   - removes every address, invoice and QR code it showed;
@@ -596,14 +597,16 @@ are in spec 06.
     again;
   - and makes no further request.
 
-  A read answered with either `502` for the daemon is retried every
-  second, and once it succeeds the page reads everything again, as events
-  are not replayed. Every other `502`, and either one on a `POST`, is shown
-  and not retried; after the "sent" type on a `POST` the page says the
-  request may have been made. After its stream fails, the page reads
-  `/api/node` before it takes a ticket: on a `200` it takes one, waiting a
-  second first when the stream never opened; on a `502` for the daemon it
-  waits a second and reads again; any other answer ends its session.
+  A read answered with either `502` for the daemon is retried every second,
+  and once it succeeds the page reads everything again, as events are not
+  replayed. A read of a path already being retried joins that read, so a
+  daemon that is down costs one request a second, and the bridge one line on
+  stderr. Every other `502`, and either one on a `POST`, is shown and not
+  retried; after the "sent" type on a `POST` the page says the request may
+  have been made. After its stream fails, the page reads `/api/node` before
+  it takes a ticket: on a `200` it takes one, waiting a second first when
+  the stream never opened; on a `502` for the daemon it waits a second and
+  reads again; any other answer ends its session.
 - Every local user can also hold the bridge's connections, so it bounds
   them:
   - A request's head must arrive within 30 s, or its connection closes,

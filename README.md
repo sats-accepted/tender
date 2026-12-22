@@ -36,6 +36,9 @@ it with mainnet funds.
 - `tender-daemon`: `tenderd`, which runs the library and serves an HTTP API
   on a Unix socket.
 - `tender-cli`: `tender`, a command-line client of that API.
+- `tender-web`: `tender web`, a bridge on `127.0.0.1` that serves a web page
+  of the wallet and admits its requests to the API. The page is TypeScript,
+  in `crates/web/page`, compiled by `tsc` with no bundler and no npm.
 - `tender-api`: the API's wire types, shared by the daemon and the CLI.
 - `tender-regtest`: a regtest network in Docker, with an LSP, a payer and an RGS server.
 
@@ -113,6 +116,7 @@ just net-up            # bitcoind, an Esplora server, the LSP, a payer, an RGS s
 just tenderd init      # create a wallet, once
 just tenderd           # run the daemon, until Ctrl-C
 just tender balance    # in another shell
+just web               # serve the web page; open the link it prints
 just net-down
 ```
 

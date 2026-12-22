@@ -1,0 +1,563 @@
+// Spec 01, The web bridge: the API's answers, read from `unknown` into the types of domain.ts.
+// Each invariant is a DecodeError named after the CLI's `InvalidResponse` variant it shares.
+
+import type {
+  Address,
+  Balance,
+  Channel,
+  ChannelState,
+  Commitments,
+  Failure,
+  Funding,
+  HeldPart,
+  Invoice,
+  InvoiceState,
+  LspFee,
+  Made,
+  Msat,
+  Node,
+  Payment,
+  PaymentState,
+  PendingPart,
+  SatPerVb,
+  SharePercent,
+  StreamEvent,
+  Timestamp,
+} from "./domain.js";
+
+export type DecodeKind =
+  | "ConfirmationsWithoutFunding"
+  | "EmptyAddress"
+  | "EmptyFailureReason"
+  | "EmptyNodeId"
+  | "EmptyPendingTxid"
+  | "EndedInvoiceWithFailure"
+  | "EventMissingFailure"
+  | "EventMissingHeld"
+  | "EventWithUnexpectedFailure"
+  | "EventWithUnexpectedHeld"
+  | "HalfAFunding"
+  | "HalfSignedSplice"
+  | "InvalidFeeRate"
+  | "InvalidFeeShare"
+  | "LspFeeNotBelowAmount"
+  | "MadeEnded"
+  | "MadeWithoutAmount"
+  | "Malformed"
+  | "NoLspFee"
+  | "NonFailedPaymentWithFailure"
+  | "PaidMissingAmounts"
+  | "PendingSumMismatch"
+  | "QuotedWithoutWithheld"
+  | "SucceededMissingFee"
+  | "SyncedAt"
+  | "UnpaidWithAmounts"
+  | "UnsucceededWithFee";
+
+/** An answer that breaks the API's contract; `field` names the time a `SyncedAt` is about. */
+export class DecodeError extends Error {
+  constructor(
+    readonly kind: DecodeKind,
+    detail: string,
+    readonly field: string | null = null,
+  ) {
+    super(`the daemon's answer broke the API contract: ${detail}`);
+    this.name = "DecodeError";
+  }
+}
+
+const U64_MAX = 18_446_744_073_709_551_615n;
+
+function malformed(at: string, expected: string): DecodeError {
+  return new DecodeError("Malformed", `${at} is not ${expected}`);
+}
+
+type Fields = Readonly<Record<string, unknown>>;
+
+function object(value: unknown, at: string): Fields {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw malformed(at, "an object");
+  }
+  return value as Fields;
+}
+
+function array(value: unknown, at: string): readonly unknown[] {
+  if (!Array.isArray(value)) {
+    throw malformed(at, "an array");
+  }
+  return value;
+}
+
+function present(fields: Fields, name: string, at: string): unknown {
+  if (!(name in fields)) {
+    throw malformed(`${at}.${name}`, "present");
+  }
+  return fields[name];
+}
+
+/** A field that is absent or null reads as null, as serde reads an `Option`. */
+function optional<T>(fields: Fields, name: string, read: (value: unknown, at: string) => T, at: string): T | null {
+  const value = fields[name];
+  return value === undefined || value === null ? null : read(value, `${at}.${name}`);
+}
+
+function string(value: unknown, at: string): string {
+  if (typeof value !== "string") {
+    throw malformed(at, "a string");
+  }
+  return value;
+}
+
+function boolean(value: unknown, at: string): boolean {
+  if (typeof value !== "boolean") {
+    throw malformed(at, "a boolean");
+  }
+  return value;
+}
+
+function integer(value: unknown, at: string, max: number): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0 || value > max) {
+    throw malformed(at, `an integer from 0 to ${max}`);
+  }
+  return value;
+}
+
+const u8 = (value: unknown, at: string): number => integer(value, at, 0xff);
+const u32 = (value: unknown, at: string): number => integer(value, at, 0xffff_ffff);
+const u64 = (value: unknown, at: string): number => integer(value, at, Number.MAX_SAFE_INTEGER);
+
+/** Millisatoshis from a string of decimal digits; `BigInt` alone takes `""`, `" 12 "` and `"0x10"`. */
+export function msat(value: unknown, at: string): Msat {
+  if (typeof value !== "string" || !/^[0-9]+$/.test(value) || BigInt(value) > U64_MAX) {
+    throw malformed(at, "millisatoshis as decimal digits up to u64::MAX");
+  }
+  return BigInt(value) as Msat;
+}
+
+/** A time as `YYYY-MM-DDTHH:MM:SSZ` in or after 1970 that names a real date and time, as tender-api's `parse_rfc3339`. */
+export function timestamp(text: string): Timestamp | null {
+  const match = /^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})Z$/.exec(text);
+  if (match === null) {
+    return null;
+  }
+  const [year, month, day, hour, minute, second] = match.slice(1).map(Number);
+  if (
+    year === undefined ||
+    month === undefined ||
+    day === undefined ||
+    hour === undefined ||
+    minute === undefined ||
+    second === undefined ||
+    year < 1970 ||
+    hour > 23 ||
+    minute > 59 ||
+    second > 59
+  ) {
+    return null;
+  }
+  const millis = Date.UTC(year, month - 1, day, hour, minute, second);
+  const date = new Date(millis);
+  const real =
+    date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
+  return real ? ((millis / 1000) as Timestamp) : null;
+}
+
+function time(value: unknown, at: string): Timestamp {
+  const read = timestamp(string(value, at));
+  if (read === null) {
+    throw malformed(at, "a time as YYYY-MM-DDTHH:MM:SSZ");
+  }
+  return read;
+}
+
+function syncTime(fields: Fields, name: string): Timestamp | null {
+  const value = fields[name];
+  if (value === undefined || value === null) {
+    return null;
+  }
+  const read = typeof value === "string" ? timestamp(value) : null;
+  if (read === null) {
+    throw new DecodeError("SyncedAt", `balance ${name} is not an RFC 3339 UTC timestamp`, name);
+  }
+  return read;
+}
+
+function rate(value: unknown, at: string, reason: string, field: string): SatPerVb {
+  const read = u64(value, at);
+  if (read === 0) {
+    throw new DecodeError("InvalidFeeRate", `pending ${reason} part has zero ${field}`);
+  }
+  return read as SatPerVb;
+}
+
+function share(value: unknown, at: string): SharePercent {
+  const read = u8(value, at);
+  if (read < 1 || read > 99) {
+    throw new DecodeError(
+      "InvalidFeeShare",
+      `pending fee_over_share part has max_share_percent ${read} outside 1..=99`,
+    );
+  }
+  return read as SharePercent;
+}
+
+function txid(value: unknown, at: string, reason: string): string {
+  const read = string(value, at);
+  if (read === "") {
+    throw new DecodeError("EmptyPendingTxid", `pending ${reason} part has an empty txid`);
+  }
+  return read;
+}
+
+export function node(value: unknown): Node {
+  const fields = object(value, "node");
+  const id = string(present(fields, "id", "node"), "node.id");
+  if (id === "") {
+    throw new DecodeError("EmptyNodeId", "the daemon returned an empty node ID");
+  }
+  return { id };
+}
+
+export function address(value: unknown): Address {
+  const fields = object(value, "address");
+  const read = string(present(fields, "address", "address"), "address.address");
+  if (read === "") {
+    throw new DecodeError("EmptyAddress", "the daemon returned an empty address");
+  }
+  return { address: read };
+}
+
+function feeOverLimit(fields: Fields, at: string): { estimate: SatPerVb; limit: SatPerVb } {
+  return {
+    estimate: rate(present(fields, "estimate_sat_per_vb", at), `${at}.estimate_sat_per_vb`, "fee_over_limit", "estimate_sat_per_vb"),
+    limit: rate(present(fields, "limit_sat_per_vb", at), `${at}.limit_sat_per_vb`, "fee_over_limit", "limit_sat_per_vb"),
+  };
+}
+
+function feeOverShare(fields: Fields, at: string): { fee: Msat; maxShare: SharePercent } {
+  return {
+    fee: msat(present(fields, "fee_msat", at), `${at}.fee_msat`),
+    maxShare: share(present(fields, "max_share_percent", at), `${at}.max_share_percent`),
+  };
+}
+
+function pendingPart(value: unknown, at: string): PendingPart {
+  const fields = object(value, at);
+  const amount = msat(present(fields, "amount_msat", at), `${at}.amount_msat`);
+  const reason = string(present(fields, "reason", at), `${at}.reason`);
+  const field = (name: string): unknown => present(fields, name, at);
+  switch (reason) {
+    case "below_dust":
+      return {
+        reason,
+        amount,
+        added: msat(field("added_msat"), `${at}.added_msat`),
+        limit: msat(field("limit_msat"), `${at}.limit_msat`),
+      };
+    case "below_fee":
+      return {
+        reason,
+        amount,
+        rate: rate(field("fee_rate_sat_per_vb"), `${at}.fee_rate_sat_per_vb`, reason, "fee_rate_sat_per_vb"),
+      };
+    case "fee_over_limit":
+      return { reason, amount, ...feeOverLimit(fields, at) };
+    case "fee_over_share":
+      return { reason, amount, ...feeOverShare(fields, at) };
+    case "incoming_payment":
+    case "no_channel":
+    case "waiting":
+      return { reason, amount };
+    case "splicing": {
+      const splice = optional(fields, "txid", string, at);
+      const confirmations = optional(fields, "confirmations", u32, at);
+      if ((splice === null) !== (confirmations === null)) {
+        throw new DecodeError(
+          "HalfSignedSplice",
+          "pending splicing part names a txid or confirmations without the other",
+        );
+      }
+      if (splice === "") {
+        throw new DecodeError("EmptyPendingTxid", "pending splicing part has an empty txid");
+      }
+      return {
+        reason,
+        amount,
+        signed: splice === null || confirmations === null ? null : { txid: splice, confirmations },
+      };
+    }
+    case "unconfirmed":
+      return { reason, amount, txid: txid(field("txid"), `${at}.txid`, reason) };
+    default:
+      throw malformed(`${at}.reason`, "a reason of a pending part");
+  }
+}
+
+export function balance(value: unknown): Balance {
+  const fields = object(value, "balance");
+  const parts = array(present(fields, "pending", "balance"), "balance.pending").map((part, index) =>
+    pendingPart(part, `balance.pending[${index}]`),
+  );
+  const pending = msat(present(fields, "pending_msat", "balance"), "balance.pending_msat");
+  const sum = parts.reduce((total, part) => total + part.amount, 0n);
+  if (sum !== pending) {
+    throw new DecodeError(
+      "PendingSumMismatch",
+      `balance pending_msat (${pending}) does not equal the sum of its pending parts (${sum} msat)`,
+    );
+  }
+  return {
+    spendable: msat(present(fields, "spendable_msat", "balance"), "balance.spendable_msat"),
+    pending,
+    parts,
+    uncounted: boolean(present(fields, "uncounted", "balance"), "balance.uncounted"),
+    syncedAt: syncTime(fields, "synced_at"),
+    lightningSyncedAt: syncTime(fields, "lightning_synced_at"),
+    onchainSyncedAt: syncTime(fields, "onchain_synced_at"),
+  };
+}
+
+function channelState(value: unknown, at: string): ChannelState {
+  const read = string(value, at);
+  switch (read) {
+    case "closing":
+    case "offline":
+    case "opening":
+    case "usable":
+      return read;
+    default:
+      throw malformed(at, "a channel state");
+  }
+}
+
+function commitments(value: unknown, at: string): Commitments {
+  const read = string(value, at);
+  switch (read) {
+    case "anchors":
+    case "other":
+    case "zero_fee":
+      return read;
+    default:
+      throw malformed(at, "a kind of commitments");
+  }
+}
+
+function channel(value: unknown, at: string): Channel {
+  const fields = object(value, at);
+  const id = string(present(fields, "channel_id", at), `${at}.channel_id`);
+  const fundingTxid = optional(fields, "funding_txid", string, at);
+  const vout = optional(fields, "funding_vout", u32, at);
+  const confirmations = optional(fields, "confirmations", u32, at);
+  let funding: Funding | null = null;
+  if (fundingTxid !== null && vout !== null) {
+    funding = { txid: fundingTxid, vout, confirmations };
+  } else if (fundingTxid !== null || vout !== null) {
+    throw new DecodeError("HalfAFunding", `channel ${id} names a funding txid or vout without the other`);
+  } else if (confirmations !== null) {
+    throw new DecodeError(
+      "ConfirmationsWithoutFunding",
+      `channel ${id} reports ${confirmations} confirmations with no funding output`,
+    );
+  }
+  return {
+    id,
+    counterparty: string(present(fields, "counterparty", at), `${at}.counterparty`),
+    state: channelState(present(fields, "state", at), `${at}.state`),
+    capacity: msat(present(fields, "capacity_msat", at), `${at}.capacity_msat`),
+    spendable: msat(present(fields, "spendable_msat", at), `${at}.spendable_msat`),
+    receivable: msat(present(fields, "receivable_msat", at), `${at}.receivable_msat`),
+    funding,
+    zeroConf: optional(fields, "zero_conf", boolean, at),
+    commitments: optional(fields, "commitments", commitments, at),
+  };
+}
+
+export function channels(value: unknown): readonly Channel[] {
+  const fields = object(value, "channels");
+  return array(present(fields, "channels", "channels"), "channels.channels").map((item, index) =>
+    channel(item, `channels.channels[${index}]`),
+  );
+}
+
+function failure(value: unknown, at: string): Failure {
+  const fields = object(value, at);
+  const reason = string(present(fields, "reason", at), `${at}.reason`);
+  if (reason === "") {
+    throw new DecodeError("EmptyFailureReason", "a failure object has an empty reason");
+  }
+  const withheld = optional(fields, "withheld_msat", msat, at);
+  const quoted = optional(fields, "quoted_msat", msat, at);
+  let lspFee: LspFee | null = null;
+  if (withheld !== null) {
+    lspFee = quoted === null ? { kind: "withheld", withheld } : { kind: "overcharged", withheld, quoted };
+  } else if (quoted !== null) {
+    throw new DecodeError(
+      "QuotedWithoutWithheld",
+      `failure ${JSON.stringify(reason)} names quoted_msat (${quoted}) without withheld_msat`,
+    );
+  }
+  return { reason, lspFee };
+}
+
+export function invoice(value: unknown): Invoice {
+  const at = "invoice";
+  const fields = object(value, at);
+  const hash = string(present(fields, "payment_hash", at), `${at}.payment_hash`);
+  const received = optional(fields, "received_msat", msat, at);
+  const withheld = optional(fields, "withheld_msat", msat, at);
+  const failed = optional(fields, "failure", failure, at);
+  const stateName = string(present(fields, "state", at), `${at}.state`);
+  const unpaid = (name: string): void => {
+    if (received !== null || withheld !== null) {
+      throw new DecodeError("UnpaidWithAmounts", `invoice ${hash} is ${name} yet carries received or withheld amounts`);
+    }
+  };
+  const ended = (name: string): void => {
+    if (failed !== null) {
+      throw new DecodeError("EndedInvoiceWithFailure", `invoice ${hash} is ${name} yet carries a failure`);
+    }
+  };
+  let state: InvoiceState;
+  switch (stateName) {
+    case "expired":
+      unpaid(stateName);
+      ended(stateName);
+      state = { kind: "expired" };
+      break;
+    case "open":
+      unpaid(stateName);
+      state = { kind: "open", failure: failed };
+      break;
+    case "paid":
+      ended(stateName);
+      if (received === null || withheld === null) {
+        throw new DecodeError("PaidMissingAmounts", `invoice ${hash} is paid without received_msat and withheld_msat`);
+      }
+      state = { kind: "paid", received, withheld };
+      break;
+    default:
+      throw malformed(`${at}.state`, "an invoice state");
+  }
+  return {
+    paymentHash: hash,
+    bolt11: string(present(fields, "bolt11", at), `${at}.bolt11`),
+    qr: string(present(fields, "qr", at), `${at}.qr`),
+    amount: optional(fields, "amount_msat", msat, at),
+    description: string(present(fields, "description", at), `${at}.description`),
+    expiresAt: optional(fields, "expires_at", time, at),
+    state,
+  };
+}
+
+/** The answer of `POST /api/invoices`: open, with `amount_msat` and `lsp_fee_msat` below it (spec 01, The API). */
+export function made(value: unknown): Made {
+  const read = invoice(value);
+  const fields = object(value, "invoice");
+  const hash = read.paymentHash;
+  if (read.state.kind !== "open") {
+    throw new DecodeError("MadeEnded", `invoice ${hash} was made ${read.state.kind}, not open`);
+  }
+  const lspFee = optional(fields, "lsp_fee_msat", msat, "invoice");
+  if (lspFee === null) {
+    throw new DecodeError("NoLspFee", `invoice ${hash} was made without lsp_fee_msat`);
+  }
+  if (read.amount === null) {
+    throw new DecodeError("MadeWithoutAmount", `invoice ${hash} was made without amount_msat`);
+  }
+  if (lspFee >= read.amount) {
+    throw new DecodeError(
+      "LspFeeNotBelowAmount",
+      `invoice ${hash} names an LSP fee of ${lspFee}, not below its amount ${read.amount}`,
+    );
+  }
+  return { invoice: read, amount: read.amount, lspFee };
+}
+
+export function payment(value: unknown): Payment {
+  const at = "payment";
+  const fields = object(value, at);
+  const hash = string(present(fields, "payment_hash", at), `${at}.payment_hash`);
+  const failed = optional(fields, "failure", failure, at);
+  const hasFee = "fee_msat" in fields;
+  const stateName = string(present(fields, "state", at), `${at}.state`);
+  const noFee = (name: string): void => {
+    if (hasFee) {
+      throw new DecodeError("UnsucceededWithFee", `payment ${hash} is ${name} yet carries a fee_msat field`);
+    }
+  };
+  const noFailure = (name: string): void => {
+    if (failed !== null) {
+      throw new DecodeError("NonFailedPaymentWithFailure", `payment ${hash} is ${name} yet carries a failure`);
+    }
+  };
+  let state: PaymentState;
+  switch (stateName) {
+    case "failed":
+      noFee(stateName);
+      state = { kind: "failed", failure: failed };
+      break;
+    case "pending":
+      noFee(stateName);
+      noFailure(stateName);
+      state = { kind: "pending" };
+      break;
+    case "succeeded":
+      noFailure(stateName);
+      if (!hasFee) {
+        throw new DecodeError("SucceededMissingFee", `payment ${hash} succeeded without a fee_msat field`);
+      }
+      state = { kind: "succeeded", fee: optional(fields, "fee_msat", msat, at) };
+      break;
+    default:
+      throw malformed(`${at}.state`, "a payment state");
+  }
+  return { paymentHash: hash, amount: optional(fields, "amount_msat", msat, at), state };
+}
+
+function heldPart(value: unknown, at: string): HeldPart {
+  const fields = object(value, at);
+  const amount = msat(present(fields, "amount_msat", at), `${at}.amount_msat`);
+  const reason = string(present(fields, "reason", at), `${at}.reason`);
+  switch (reason) {
+    case "fee_over_limit":
+      return { reason, amount, ...feeOverLimit(fields, at) };
+    case "fee_over_share":
+      return { reason, amount, ...feeOverShare(fields, at) };
+    default:
+      throw malformed(`${at}.reason`, "a reason of a held part");
+  }
+}
+
+/** The events whose data names why something failed, and the one that names a held part. */
+const FAILING: ReadonlySet<string> = new Set(["invoice_payment_failed", "payment_failed", "splice_in_failed"]);
+const HOLDING = "splice_in_held";
+
+/** One event of the stream, from its type and its data's text. */
+export function streamEvent(name: string, data: string): StreamEvent {
+  let value: unknown;
+  try {
+    value = JSON.parse(data);
+  } catch {
+    throw malformed(`the data of a ${name} event`, "JSON");
+  }
+  const fields = object(value, name);
+  if (name === "lagged") {
+    return { kind: "lagged", missed: u64(present(fields, "missed", name), `${name}.missed`) };
+  }
+  const path = string(present(fields, "path", name), `${name}.path`);
+  const failed = optional(fields, "failure", failure, name);
+  const held = optional(fields, "held", heldPart, name);
+  if (FAILING.has(name) && failed === null) {
+    throw new DecodeError("EventMissingFailure", `event ${name} for ${path} is missing its failure object`);
+  }
+  if (!FAILING.has(name) && failed !== null) {
+    throw new DecodeError("EventWithUnexpectedFailure", `event ${name} for ${path} carries an unexpected failure`);
+  }
+  if (name === HOLDING && held === null) {
+    throw new DecodeError("EventMissingHeld", `event ${name} for ${path} is missing its held part`);
+  }
+  if (name !== HOLDING && held !== null) {
+    throw new DecodeError("EventWithUnexpectedHeld", `event ${name} for ${path} carries an unexpected held part`);
+  }
+  return { kind: "changed", name, path, failure: failed, held };
+}

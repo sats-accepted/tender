@@ -1,0 +1,50 @@
+[
+  {
+    "data": "{\"path\":\"/invoices/1111111111111111111111111111111111111111111111111111111111111111\"}",
+    "event": "invoice_expired"
+  },
+  {
+    "data": "{\"path\":\"/invoices/1111111111111111111111111111111111111111111111111111111111111111\"}",
+    "event": "invoice_paid"
+  },
+  {
+    "data": "{\"failure\":{\"quoted_msat\":\"2000\",\"reason\":\"lsp_overcharged\",\"withheld_msat\":\"3000\"},\"path\":\"/invoices/1111111111111111111111111111111111111111111111111111111111111111\"}",
+    "event": "invoice_payment_failed"
+  },
+  {
+    "data": "{\"missed\":3}",
+    "event": "lagged"
+  },
+  {
+    "data": "{\"path\":\"/balance\"}",
+    "event": "onchain_received"
+  },
+  {
+    "data": "{\"failure\":{\"reason\":\"route_not_found\"},\"path\":\"/payments/2222222222222222222222222222222222222222222222222222222222222222\"}",
+    "event": "payment_failed"
+  },
+  {
+    "data": "{\"path\":\"/payments/2222222222222222222222222222222222222222222222222222222222222222\"}",
+    "event": "payment_succeeded"
+  },
+  {
+    "data": "{\"path\":\"/balance\"}",
+    "event": "splice_in_confirmed"
+  },
+  {
+    "data": "{\"failure\":{\"reason\":\"conflicted\"},\"path\":\"/balance\"}",
+    "event": "splice_in_failed"
+  },
+  {
+    "data": "{\"held\":{\"amount_msat\":\"100000\",\"estimate_sat_per_vb\":60,\"limit_sat_per_vb\":50,\"reason\":\"fee_over_limit\"},\"path\":\"/balance\"}",
+    "event": "splice_in_held"
+  },
+  {
+    "data": "{\"path\":\"/balance\"}",
+    "event": "splice_in_started"
+  },
+  {
+    "data": "{\"held\":{\"amount_msat\":\"200000\",\"fee_msat\":\"30000\",\"max_share_percent\":10,\"reason\":\"fee_over_share\"},\"path\":\"/balance\"}",
+    "event": "splice_in_held"
+  }
+]

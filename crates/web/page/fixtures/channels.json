@@ -1,0 +1,56 @@
+{
+  "channels": [
+    {
+      "channel_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "counterparty": "02dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "state": "closing",
+      "capacity_msat": "1000000000",
+      "spendable_msat": "400000000",
+      "receivable_msat": "590000000",
+      "funding_txid": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "funding_vout": 1,
+      "confirmations": 3,
+      "zero_conf": true,
+      "commitments": "anchors"
+    },
+    {
+      "channel_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "counterparty": "02dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "state": "offline",
+      "capacity_msat": "1000000000",
+      "spendable_msat": "400000000",
+      "receivable_msat": "590000000",
+      "funding_txid": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "funding_vout": 1,
+      "confirmations": 3,
+      "zero_conf": true,
+      "commitments": "other"
+    },
+    {
+      "channel_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "counterparty": "02dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "state": "opening",
+      "capacity_msat": "1000000000",
+      "spendable_msat": "400000000",
+      "receivable_msat": "590000000",
+      "funding_txid": null,
+      "funding_vout": null,
+      "confirmations": null,
+      "zero_conf": null,
+      "commitments": null
+    },
+    {
+      "channel_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "counterparty": "02dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "state": "usable",
+      "capacity_msat": "1000000000",
+      "spendable_msat": "400000000",
+      "receivable_msat": "590000000",
+      "funding_txid": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "funding_vout": 1,
+      "confirmations": 3,
+      "zero_conf": true,
+      "commitments": "zero_fee"
+    }
+  ]
+}

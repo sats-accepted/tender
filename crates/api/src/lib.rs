@@ -40,6 +40,22 @@ pub const EVENT_SPLICE_IN_FAILED: &str = "splice_in_failed";
 pub const EVENT_SPLICE_IN_HELD: &str = "splice_in_held";
 pub const EVENT_SPLICE_IN_STARTED: &str = "splice_in_started";
 
+/// Every event type the daemon's stream sends, in the order of the constants above: a client
+/// built from it listens for these and no others.
+pub const EVENT_NAMES: [&str; 11] = [
+    EVENT_INVOICE_EXPIRED,
+    EVENT_INVOICE_PAID,
+    EVENT_INVOICE_PAYMENT_FAILED,
+    EVENT_LAGGED,
+    EVENT_ONCHAIN_RECEIVED,
+    EVENT_PAYMENT_FAILED,
+    EVENT_PAYMENT_SUCCEEDED,
+    EVENT_SPLICE_IN_CONFIRMED,
+    EVENT_SPLICE_IN_FAILED,
+    EVENT_SPLICE_IN_HELD,
+    EVENT_SPLICE_IN_STARTED,
+];
+
 /// The wallet's Lightning node.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -390,6 +406,17 @@ mod tests {
     use tender_core::amount::Msat;
 
     use super::*;
+
+    #[test]
+    fn every_event_constant_is_in_event_names() {
+        let declared: Vec<&str> = include_str!("lib.rs")
+            .lines()
+            .filter_map(|line| line.strip_prefix("pub const EVENT_"))
+            .filter_map(|rest| rest.split_once(": &str = \""))
+            .filter_map(|(_, value)| value.strip_suffix("\";"))
+            .collect();
+        assert_eq!(declared, EVENT_NAMES);
+    }
 
     #[test]
     fn each_networks_daemon_defaults_to_a_socket_in_a_directory_of_its_own() {

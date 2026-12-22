@@ -29,4 +29,6 @@ tender-workspace-hack.workspace = true
 
 [dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] }
+tender-api = { path = "../api" }
+tender-core = { path = "../core" }
 tokio = { version = "1", default-features = false, features = ["io-util", "macros", "net", "rt", "sync", "time"] }

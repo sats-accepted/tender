@@ -1,0 +1,73 @@
+[
+  {
+    "spendable_msat": "18446744073709551615",
+    "pending_msat": "363000",
+    "pending": [
+      {
+        "reason": "below_dust",
+        "amount_msat": "1000",
+        "added_msat": "2000",
+        "limit_msat": "330000"
+      },
+      {
+        "reason": "below_fee",
+        "amount_msat": "5000",
+        "fee_rate_sat_per_vb": 2
+      },
+      {
+        "reason": "fee_over_limit",
+        "amount_msat": "100000",
+        "estimate_sat_per_vb": 60,
+        "limit_sat_per_vb": 50
+      },
+      {
+        "reason": "fee_over_share",
+        "amount_msat": "200000",
+        "fee_msat": "30000",
+        "max_share_percent": 10
+      },
+      {
+        "reason": "incoming_payment",
+        "amount_msat": "7000"
+      },
+      {
+        "reason": "no_channel",
+        "amount_msat": "8000"
+      },
+      {
+        "reason": "splicing",
+        "amount_msat": "9000",
+        "txid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "confirmations": 1
+      },
+      {
+        "reason": "splicing",
+        "amount_msat": "10000",
+        "txid": null,
+        "confirmations": null
+      },
+      {
+        "reason": "unconfirmed",
+        "amount_msat": "11000",
+        "txid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      {
+        "reason": "waiting",
+        "amount_msat": "12000"
+      }
+    ],
+    "uncounted": true,
+    "synced_at": "2026-12-22T10:00:00Z",
+    "lightning_synced_at": "2026-12-22T10:00:05Z",
+    "onchain_synced_at": "2026-12-22T10:00:00Z"
+  },
+  {
+    "spendable_msat": "0",
+    "pending_msat": "0",
+    "pending": [],
+    "uncounted": false,
+    "synced_at": null,
+    "lightning_synced_at": "2026-12-22T10:00:05Z",
+    "onchain_synced_at": null
+  }
+]

@@ -20,6 +20,7 @@ pre-commit:
     @just check-lightning-features
     @just check-core-build
     @just rust-check
+    @just web-check
     cargo clippy --locked -p tender-node --no-default-features --features storage-vss --lib -- --deny warnings
     cargo hakari generate --diff
     cargo hakari manage-deps --dry-run
@@ -43,6 +44,24 @@ rust-check:
     cargo fmt --check
     @just lint
     @just test
+
+# Compile the web page and its tests in a copy of its sources, and run the tests under Node
+web-check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    dir=$(mktemp -d)
+    trap 'rm -rf "$dir"' EXIT
+    cp -r crates/web/page/. "$dir"
+    rm -rf "$dir/build"
+    tsc -b "$dir/tsconfig.test.json"
+    shopt -s nullglob
+    tests=("$dir"/build/*.test.js)
+    if [ "${#tests[@]}" -eq 0 ]; then echo "error: tsc wrote no tests to $dir/build" >&2; exit 1; fi
+    node --test "${tests[@]}"
+
+# Rewrite the web page's fixtures from tender-api's types
+web-fixtures:
+    TENDER_WEB_FIXTURES=write cargo test -p tender-web page_fixtures
 
 # Advisories and yanked crates, which need the network; `nix flake check` covers the rest of deny.toml
 audit:
@@ -440,6 +459,11 @@ net-bitcoin-cli *args:
 [positional-arguments]
 tender *args:
     @just on-net tender-cli tender "$@"
+
+# Serve the web page against this checkout's network, until Ctrl-C
+[positional-arguments]
+web *args:
+    @just on-net tender-cli tender web "$@"
 
 # Run the wallet's daemon against this checkout's network, until Ctrl-C
 [positional-arguments]

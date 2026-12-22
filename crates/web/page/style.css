@@ -1,0 +1,12 @@
+/* Spec 01, The web bridge: the page's one stylesheet, served from the bridge alone. */
+body {
+  font-family: system-ui, sans-serif;
+  margin: 0 auto;
+  max-width: 48rem;
+  padding: 1rem;
+}
+
+#node {
+  font-family: ui-monospace, monospace;
+  overflow-wrap: anywhere;
+}

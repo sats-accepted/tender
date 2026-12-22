@@ -72,6 +72,13 @@ are in spec 06.
   exits. A signal while it starts stops the node once it has started. A
   second signal while it starts or stops exits at once, as a kill (spec 04,
   Failure Modes).
+- When the node fail-stops (Failure Modes), the daemon writes the cause to
+  stderr in one write and exits with code 74, sysexits' `EX_IOERR`, which
+  neither an ordinary error (1) nor a panic (101) uses. It drains nothing:
+  every open connection drops without a response, event streams included,
+  and a request admitted just before may answer `503 fail-stopped` or
+  `500 record-failed` first. The deployment restarts it (spec 04, Failure
+  Modes).
 - A mobile surface embeds the library and runs its node in the app's
   process; its own spec covers when it starts and stops.
 
@@ -227,10 +234,10 @@ are in spec 06.
   now (no channel with the LSP usable after the wait for it, the LSP out
   of reach, quoting nothing or failing a liquidity request, a send the node refused with
   no snapshot of the network after the RGS server failed to give one
-  (spec 00, Routing), the wallet stopping), and `500`
+  (spec 00, Routing), the wallet stopping, its node fail-stopped), and `500`
   for a failure of the wallet's own, such as its node's payment store
-  failing to read or its parser of text to pay breaking what the wallet
-  relies on. LDK Node answers an LSPS2 request that timed out and
+  failing to read, or failing as a send begins, before LDK has it, or its
+  parser of text to pay breaking what the wallet relies on. LDK Node answers an LSPS2 request that timed out and
   one the LSP refused with one error, so both are `503` (Evidence).
 - Why a payment failed, on an invoice, a send or an event, is an object
   whose `reason` names it, with its own fields. An LSP that withheld more
@@ -361,6 +368,19 @@ are in spec 06.
   handled can find the earlier attempt's reason, and one the node refuses
   as it stops loses it. A send refused before it starts is the
   request's error and leaves no record of the wallet's.
+- LDK Node records each attempt at a send before LDK sees it, so a send to
+  an invoice whose send is pending or succeeded is refused, across restarts
+  and while LDK still tracks it, and a failed send is tried again as a new
+  attempt (spec 00, Evidence). A send that settles twice is with the payee,
+  which alone can return it (Evidence); what can still make one is in
+  Failure Modes.
+- A payment-store call on a send's path whose outcome is unknown, a write
+  that returned an error or one abandoned before it completed, fail-stops
+  the node: it refuses every send with `503 fail-stopped`, naming the call,
+  then stops itself, receiving included, and only a new start recovers. A
+  send whose store failed before LDK had it answers `500 record-failed`,
+  with nothing in flight. Before a text's sends are looked up, a fail-stopped
+  node answers `503`, so a text repeating a pending send gets no `409`.
 - CLI `receive` prints the invoice and the most the LSP may withhold from
   its payment, then follows the stream until the invoice is paid or
   expires, printing each failed payment. CLI `pay` follows its send until
@@ -387,6 +407,14 @@ are in spec 06.
   offers SQLite (default) or VSS; an embedder passes an owned single-session
   `PaginatedKVStore` and an explicit `LogSink` through
   `Wallet::start_with_store`.
+- Both starts take the host's fail-stop handler, armed from the build. The
+  node calls it once, in the thread whose payment-store call had an unknown
+  outcome, before that thread logs, possibly under a payment lock or in a
+  `Drop`. It must return or exit the process, and must not call into the
+  wallet; one that blocks keeps the node from stopping. A panic in it is
+  caught, and the node stops itself as if it had returned, unless that
+  thread is already unwinding, when the process aborts. The library never
+  exits on its own.
 - The library's `aws-lc-rs` feature, on by default, gives LDK Node its
   rustls provider. A host that turns it off installs a provider before
   the start, or LDK Node refuses the build (Evidence).
@@ -472,6 +500,14 @@ failures in spec 06, Failure Modes.
 | Two daemons of different stores or networks, given one socket path, start together | One of them can replace the other's socket file; the CLI reaches only the daemon that bound last. When the other stops, it removes that socket file, and neither is reachable | Unaffected; each daemon has its own store |
 | A send to an invoice, offer or address of another network | Refused with `422` before the node sees it, naming what it found (an invoice's currency as BOLT 11's prefix gives it, `tbs` of `lntbs`; an offer's chains; the address; whether a Bark address is of mainnet) and the wallet's network | Unaffected; nothing moved |
 | A client falls behind the event stream | It is told so and disconnected; it reconnects and reads again | Unaffected |
+| A send whose record an older version lost, once LDK has pruned its payment | If it succeeded, the balance dropped and no send shows. A retry begins a new send; while LDK still tracks the payment, the retry is refused, or the send recorded succeeded if LDK lists it fulfilled. A send refused as a duplicate at its hand-off whose reservation then fails to clear can reach this case at a later start | If it succeeded, the payee's; a retry that settles pays the payee twice, and only the payee can return the second (Evidence) |
+| A failed record an older version wrote over a succeeded send, once LDK has pruned its payment | A retry begins a new attempt | If it settles, the payee holds both payments (Evidence) |
+| A pending record an older version left, whose success it consumed | The send shows pending forever. A retry is a `409` to it and `tender pay` following it never ends. A new invoice, with a new hash, recovers | Unaffected by the record: the payee has what settled |
+| The node fail-stops (a payment-store call on a send's path had an unknown outcome) | Every send answers `503 fail-stopped`, then the daemon exits 74 (Processes) and every connection drops without a response; a dropped `POST` does not say whether its send reached LDK, so the client reads it after the restart, and a retry finds its record. The restart recovers; a persistent fault crash-loops until the store is fixed (spec 04, Failure Modes) | A send LDK never received: the wallet's, with nothing sent. One that settled: the payee's, even if its success failed to record. One unresolved: in its HTLC until it resolves after the restart. A refund awaiting its invoice: the wallet's, until the restarted node fails it again |
+| A send's rollback write fails as LDK refuses it | The node fail-stops (row above); the restart releases the reservation, or finds the send failed, and a client reads it failed. A failed event publish after the write instead answers `500 record-failed` with the send recorded failed | The wallet's; nothing was sent |
+| A store that breaks spec 04's host clause loses, after the restart, a write a fail-stop left visible | A lost failure write leaves a send pending forever with nothing in LDK, as for an older version's pending record; a lost success repair returns the send to failed, so a retry once LDK has pruned it pays again. On SQLite this is an assumption, not demonstrated (spec 04, Evidence) | A lost reservation: the wallet's, nothing sent. A second payment: the payee's |
+| A follower read a send pending just before its rollback's event publish failed | It misses the change until its next event or resubscription; one reading after a later attempt began sees that attempt | Unaffected |
+| A restart releases an attempt whose failure LDK had queued but not delivered | Its failure is applied at startup, before any client subscribes, with no reason; LDK may deliver its own failure after the start, with its reason, which a read then shows. Neither is promised | The wallet's; nothing settled |
 
 ## Constraints
 
@@ -845,6 +881,31 @@ spec 06, Evidence.
   LDK Node's `unified-payments` feature takes another revision
   (`b787f0b` of a fork) with `lightning-dns-resolver`; the wallet builds
   LDK Node without it.
+- **Who holds a second payment** (read 2026-12-22, BOLT 4 in bkb `bolt:4`,
+  updated 2026-12-22; LDK Node `c7cb3aa` on rust-lightning `9eddac4ff`).
+  The payer cannot take back an HTLC the payee settled, so a send that
+  settles twice is the payee's to return. BOLT 4 lets a payee keep it: "A
+  _forwarding node_ MUST NOT, but a _final node_ MUST: if the payment hash
+  has already been paid: MAY treat the payment hash as unknown. MAY succeed
+  in accepting the HTLC." (*Returning Errors*, *Failure Messages*,
+  *Requirements*). An LDK Node payee keeps it: its `PaymentClaimable`
+  handler claims again with the stored preimage, rather than failing back,
+  a payment to a Succeeded record or to a Spontaneous record of any status
+  (`src/event.rs:1919-1941`); only a match with no stored preimage is
+  refused as a duplicate. Expiry rarely helps: LDK fails an HTLC for an
+  invoice whose payment secret it issued only once its expiry is before
+  the latest block's timestamp (`lightning/src/ln/inbound_payment.rs:497-500`),
+  which lags wall time (`channelmanager.rs:3037-3040`), while the payer's LDK
+  refuses to start a send past the invoice's wall-clock expiry
+  (`outbound_payment.rs:1706-1712`). So only an in-flight retry arriving
+  after the payee's block time passed the expiry comes back.
+- **A pruned payment** (read 2026-12-22, rust-lightning `9eddac4ff`). LDK
+  keeps a succeeded payment with no HTLC left for seven timer ticks and
+  prunes it at the eighth (`lightning/src/ln/outbound_payment.rs:59`,
+  `:2549-2551`), and drops an abandoned one once no parts remain
+  (`:2695-2706`). Until then a send to
+  its ID is refused as a duplicate, which is what refuses a retry whose
+  record an older version lost.
 
 ## Open Questions
 

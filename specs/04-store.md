@@ -397,6 +397,11 @@ uphold:
    `lazy: false` `remove` returns `Ok(())`, subsequent `read`/`list` observe
    it; a later `write` cancels or overwrites a pending `lazy: true` removal
    (Evidence).
+   After a `write` or `remove` reports an error or is abandoned, the store's
+   visible state equals its durable state before the next build reads it,
+   so a reader then sees only what survives a crash. A fail-stop's recovery
+   rests on this (spec 01, Failure Modes, which states what breaking it
+   costs). On SQLite it is an assumption, not a proof (Evidence).
 5. **Namespace isolation and valid alphabet**: keys scoped by
    `(primary, secondary, key)` over `KVSTORE_NAMESPACE_KEY_ALPHABET` (max 120
    bytes), empty `primary` implies empty `secondary`, `tender` isolated from
@@ -469,6 +474,7 @@ LDK Node fork patches required by this spec (each offered upstream):
 | Daemon is killed, or quit with a second signal while starting or stopping | Next start resumes from what LDK Node last persisted (`ChannelManager` written before the `ChannelMonitor`s it changed, Evidence); on VSS, follow spec 05 lease recovery | Unaffected |
 | `tender` namespace wiped while LDK state or a `ready` marker remains | Refused at start (`TenderNamespaceMissing`, releasing VSS lease cleanly per spec 05), blocking on-chain send retries until explicit recovery acknowledges ledger loss. Residual undetectable loss: selective deletion of individual `onchain_payments/<id>` keys while `schema_version` remains, or full store wipe + seed-only restore | Stopped while refused (subject to spec 01's `to_self_delay`). Once resumed, custody unaffected; **payment-safety failure**: reusing a prior `id` after `onchain_payments` loss risks duplicate on-chain sends (spec 03) |
 | Shared store backend fails while running (disk full, I/O error, VSS down) | Both Tender and LDK persistence fail; LDK panics on unrecoverable persistence failure (Evidence); on VSS, transient outages without unrecoverable persistence failure are ridden out (spec 05) | Unaffected while stopped, within `to_self_delay` |
+| A payment-store call on a send's path has an unknown outcome (a write that returned an error or was abandoned) | The node fail-stops: every send answers `503 fail-stopped`, the node stops itself, receiving included, and `tenderd` exits 74 without draining, so every connection drops without a response (spec 01). A known limitation: one storage error stops the whole node until a restart, and there is no sends-only mode and no recovery but the restart, which the deployment runs. A persistent fault, such as a full disk or a read-only filesystem, crash-loops the node until the operator fixes the store; the first exit is 74, a later one can fail earlier with 1 on Tender's own writes or 101 on the file logger. A backend that hangs hangs the call; LDK Node adds no deadline | As spec 01's fail-stop row. While it is down the node is offline like any stopped node: an inbound HTLC left unresolved near its expiry can make the LSP close the channel on chain, and a revoked commitment broadcast then goes unpunished if the outage outlasts `to_self_delay` |
 | Event-loop write or `event_handled` persistence fails | Event loop stops and `/events` answers `503` naming record (spec 01). Serialized `EventQueue` replays pre-commit failures; lost remote reply after commit may already be acked; Tender is safe under both via persist-before-ack and idempotent handlers | Unaffected (shared-backend row applies if backend is down) |
 | Batch expiry check or `open_invoices/<h>` removal fails in event loop | Zero `InvoiceExpired` emitted and event loop stops (`/events` `503`): evaluation or removal errors report `Unhandled::Expiry` naming the unresolved `payment_hashes`; join failure reports `Unhandled::ExpiryUnfinished` naming the full `due` slice. Already-removed items still read `paid`/`expired`; remaining entries re-evaluate on next startup repair (retaining corrupt, `ClaimInProgress`, and clock-rolled-back `Open`); subscribers re-read on stream end (spec 01) | Unaffected (shared-backend row applies if backend is down) |
 | Accepted inbound claim in flight (between pre-`claim_funds` barrier, `claim_funds`, `PaymentClaimed`/`ReplayEvent`, and `payments` update to `Succeeded`, including across restarts) | `Node::inbound_payment_by_hash` returns `ClaimInProgress`: `GET /invoices/{payment_hash}` answers `503` (never `expired`) and expiry/repair defer until `Succeeded` (or `ChannelManager` proves no HTLC/`PaymentClaimed` remains after a pre-`claim_funds` crash) | Unaffected; never flips `expired` to `paid` |
@@ -776,6 +782,26 @@ Rust `std` from `rustc 1.99.1` (`58cf8f9c3`, 2026-10-13).
     transaction to the chain. The other node should wait for that `error` to
     give the fallen-behind node an opportunity to fix its state first (e.g by
     restarting with a different backup)" (*Rationale*).
+  - **A store's visible state after a failed write** (checked 2026-12-22).
+    Jonathan Corbet, "PostgreSQL's fsync() surprise", LWN, 2018-04-18,
+    https://lwn.net/Articles/752063/, on hardware writeback failure on
+    Linux: after a failed buffered write, filesystem "behavior usually
+    includes discarding the data in the affected pages and marking them as
+    being clean", "a read of the blocks that were just written will likely
+    return something other than the data that was written", and an
+    `fsync()` on a descriptor opened after the error "will return
+    successfully". Craig Ringer reported it on pgsql-hackers at the end of
+    March 2018. SQLite's recovery keeps the WAL up to "the last valid commit
+    frame in WAL" (sqlite.org/walformat.html, §3), and its scan stops at the
+    first invalid frame (bundled `libsqlite3-sys` 0.39.1,
+    `sqlite3.c:68413-68428`), so it ignores the rest of that WAL; a commit
+    writes its commit frame, then syncs the WAL (`sqlite3.c:71123-71171`).
+    So a WAL sync that errors after the commit frame, or a write abandoned
+    between frame and sync (LDK Node's SQLite write is a blocking job that
+    runs on once its caller drops it, `c7cb3aa`
+    `src/io/sqlite_store/mod.rs:250-275`), can leave a frame a restart recovers from the page cache and
+    a later power loss or discard loses. That is possible, not demonstrated,
+    and which writes are lost together is not established.
 
 ## Open Questions
 

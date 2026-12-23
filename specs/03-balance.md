@@ -298,10 +298,13 @@ rust-lightning: a contribution goes only into a splice its owner initiates.
     that lowered the limit may be this one's twin, and a repeated send is
     answered with the first (`409`, spec 01).
   - One whose amount is within it, but whose amount plus routing-fee limit
-    is not, is sent. If the node refuses it as it begins (`422`, spec 01),
-    the refusal names that limit beside the routing-fee limit, since
-    either may be why: LDK says that no route fit, not which limit (spec 00,
-    Evidence). A later attempt's failure carries LDK's reason only.
+    is not, is sent. If the node finds no route for it as it begins (`422`
+    `/problems/send-refused`, spec 01), the refusal names that limit, read
+    again after it, in `limit_msat` beside the routing-fee limit in
+    `max_routing_fee_msat`, since either may be why: LDK says that no route
+    fit, not which limit (spec 00, Evidence). With no snapshot of the
+    network the refusal is `503` instead (spec 00, Routing), as a retry may
+    get one. A later attempt's failure carries LDK's reason only.
 - `pending_msat` is the sum of `pending`, a list of parts, each with
   `amount_msat` and a `reason`:
   - `below_dust`: confirmed coins whose splice-in would add less than LDK
@@ -598,7 +601,7 @@ can already read the deposit and raise its `splice_in_held` or
 | The daemon crashes during a direct send or direct bump after LDK Node signs and persists it, before Tender records `txid` | Reconciled at start via the durable operation ID: `txid` is appended, broadcast is ensured, and the send resumes in `confirming`; never marked `interrupted` or retried as a duplicate | The amount is the recipient's once the transaction confirms; the rest stays the wallet's |
 | Coins held over the fee limit | `fee_over_limit` in `pending` with the estimate and the limit, `splice_in_held` once per hold, and again after a restart, reaching a client only if it is subscribed when the first decision that holds the coins sends the event | The wallet's, on chain |
 | A send's resolved fee rate is over the limit, or its amount over the maximum | `422`, naming the estimate and limit, or the maximum; nothing is recorded | Nothing moved |
-| A Lightning send over the limit LDK reports for the next HTLC | Its amount alone over the limit: `422` before it is tried, naming that limit. Its amount within it but the node refusing the send as it begins: `422` naming that limit and the routing-fee limit | Nothing moved |
+| A Lightning send over the limit LDK reports for the next HTLC | Its amount alone over the limit: `422` before it is tried, naming that limit. Its amount within it, but not with its routing-fee limit, and the node finding no route as it begins: `422` naming both limits, or `503` with no snapshot of the network | Nothing moved |
 | A third party pays small coins to the wallet's addresses | They wait as `fee_over_share`, or `below_fee`, until they make a splice worth its fee; while they stay held as `fee_over_share`, each change in the held set that the driver observes raises one `splice_in_held`: coins that confirm in the same sync raise one together, and a fee change that moves a coin across its input fee raises one, at most once per 600 s estimate refresh. A decision that is no fee hold (a splice, `below_fee`, `below_dust`) raises none; each splice they start costs the payer more than three times its fee, about 1,500 sat at 2 sat/vB | The wallet's, on chain |
 | A send or a receive needing inbound while the wallet's splice is unlocked | `409` with the splice's `txid` once signed and confirmations | Nothing moved |
 | A send's negotiation fails | `failed` with why; a `POST` with the same `id` tries again | Nothing moved |

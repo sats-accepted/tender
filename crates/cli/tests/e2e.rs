@@ -1141,6 +1141,15 @@ fn a_follower_woken_by_a_failure_reads_the_retry_begun_before_its_reread()
         ),
         "{problem}"
     );
+    // Spec 03: within the limit alone and over it with the default fee limit, 1% plus 50 sat.
+    assert_eq!(
+        (
+            problem.get("limit_msat"),
+            problem.get("max_routing_fee_msat")
+        ),
+        (Some(&"49500000".into()), Some(&"545000".into())),
+        "{problem}"
+    );
     let woken = events.wait_for(&wallet, tender_api::EVENT_PAYMENT_FAILED)?;
     assert_eq!(woken.path, format!("/payments/{refused_hash}"));
     assert_eq!(

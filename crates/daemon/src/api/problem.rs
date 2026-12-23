@@ -14,6 +14,7 @@ use serde_json::{Map, Value, json};
 use tender_api::{PROBLEM_PREFIX, ProblemDetails};
 use tender_core::amount::Msat;
 use tender_core::error::ErrorKind;
+use tender_core::fee_limit::MaxRoutingFee;
 use tender_core::network::Network;
 use tender_core::quote::{PaymentSizes, Refusal};
 use tender_core::report::chain;
@@ -164,6 +165,12 @@ pub(super) enum WalletProblem {
     RecordFailed,
     RequiredParameter,
     SendRefused,
+    /// Of `SendRefused`'s type, with the limits that may be why.
+    SendRefusedOverLimit {
+        /// The most one payment can carry now, routing fees included.
+        limit: Msat,
+        max_fee: MaxRoutingFee,
+    },
     Stopping,
     ToSelfDelayTooHigh {
         delay: ToSelfDelay,
@@ -208,7 +215,7 @@ impl WalletProblem {
             Self::PaymentsUnreadable => "payments-unreadable",
             Self::RecordFailed => "record-failed",
             Self::RequiredParameter => "required-parameter",
-            Self::SendRefused => "send-refused",
+            Self::SendRefused | Self::SendRefusedOverLimit { .. } => "send-refused",
             Self::Stopping => "stopping",
             Self::ToSelfDelayTooHigh { .. } => "to-self-delay-too-high",
             Self::ZeroAmount => "zero-amount",
@@ -256,7 +263,7 @@ impl WalletProblem {
             Self::PaymentsUnreadable => "The node's payments cannot be read",
             Self::RecordFailed => "A record of the wallet's cannot be read or written",
             Self::RequiredParameter => "The URI requires a parameter the wallet does not implement",
-            Self::SendRefused => "The node refused the send",
+            Self::SendRefused | Self::SendRefusedOverLimit { .. } => "The node refused the send",
             Self::Stopping => "The wallet is stopping",
             Self::ToSelfDelayTooHigh { .. } => "The LSP does not allow the wallet's to_self_delay",
             Self::ZeroAmount => "The amount is zero",
@@ -372,6 +379,11 @@ impl WalletProblem {
             Self::SendRefused => {
                 "Its causes say why; if no route was found, raising the fee limit may help."
             }
+            Self::SendRefusedOverLimit { .. } => {
+                "No route was found. The amount with `max_routing_fee_msat` is over `limit_msat`, \
+                 the most this wallet can send in one payment now, so a smaller amount may go \
+                 through; if not, a higher fee limit may. Sends still pending lower `limit_msat`."
+            }
             Self::Stopping => "The wallet is stopping; ask again once it has started.",
             Self::ToSelfDelayTooHigh { .. } => {
                 "The receive needs inbound liquidity, and the LSP's quotes allow a to_self_delay \
@@ -442,6 +454,10 @@ impl WalletProblem {
                 found_field(found),
                 ("wallet_network", network.to_string().into()),
             ],
+            Self::SendRefusedOverLimit { limit, max_fee } => vec![
+                ("limit_msat", msat(*limit)),
+                ("max_routing_fee_msat", msat(max_fee.0)),
+            ],
             Self::ToSelfDelayTooHigh { delay, max } => vec![
                 ("to_self_delay_blocks", delay.blocks().into()),
                 ("max_client_to_self_delay_blocks", (*max).into()),
@@ -488,6 +504,7 @@ impl WalletProblem {
             | Self::RecordFailed
             | Self::RequiredParameter
             | Self::SendRefused
+            | Self::SendRefusedOverLimit { .. }
             | Self::Stopping
             | Self::ToSelfDelayTooHigh { .. }
             | Self::ZeroAmount => None,
@@ -816,6 +833,10 @@ fn pay_problem(error: &PayError) -> WalletProblem {
         PayError::OwnInvoice { .. } => WalletProblem::OwnInvoice,
         PayError::Payment { .. } => WalletProblem::PaymentsUnreadable,
         PayError::Send { .. } => WalletProblem::SendRefused,
+        PayError::SendOverLimit { limit, max_fee, .. } => WalletProblem::SendRefusedOverLimit {
+            limit: *limit,
+            max_fee: *max_fee,
+        },
         PayError::SentToAnother { pays, sent, .. } => WalletProblem::OtherInvoiceSent {
             payment_hash: *pays,
             sent_payment_hash: *sent,
@@ -1303,6 +1324,42 @@ mod tests {
                     NodeError::PaymentSendingFailed.to_string(),
                 ],
                 fields: serde_json::Map::new(),
+            }
+        );
+    }
+
+    #[test]
+    fn a_send_the_node_refuses_over_the_limit_with_its_fees_names_both_limits() {
+        let error = PayError::SendOverLimit {
+            payment_hash: HASH,
+            amount: Msat(49_500_000),
+            max_fee: MaxRoutingFee(Msat(545_000)),
+            limit: Msat(49_500_000),
+            source: NodeError::RouteNotFound,
+        };
+        let problem = WalletProblem::SendRefusedOverLimit {
+            limit: Msat(49_500_000),
+            max_fee: MaxRoutingFee(Msat(545_000)),
+        };
+        assert_eq!(
+            Problem::from(error).details(),
+            ProblemDetails {
+                kind: "/problems/send-refused".to_string(),
+                title: WalletProblem::SendRefused.title().to_string(),
+                status: 422,
+                detail: problem.detail().to_string(),
+                causes: vec![
+                    format!(
+                        "sending 49500000 msat for payment {HASH} within 545000 msat of routing \
+                         fees: no route, and the amount with its routing-fee limit is over the \
+                         49500000 msat one payment can carry now"
+                    ),
+                    NodeError::RouteNotFound.to_string(),
+                ],
+                fields: serde_json::Map::from_iter([
+                    ("limit_msat".to_string(), "49500000".into()),
+                    ("max_routing_fee_msat".to_string(), "545000".into()),
+                ]),
             }
         );
     }

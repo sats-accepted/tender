@@ -256,6 +256,20 @@ pub enum PayError {
         #[source]
         source: NodeError,
     },
+    /// The node found no route, and the amount with the routing-fee limit is over the most one
+    /// payment can carry, so either limit may be why.
+    #[error(
+        "sending {amount} for payment {payment_hash} within {max_fee}: no route, and the amount \
+         with its routing-fee limit is over the {limit} one payment can carry now"
+    )]
+    SendOverLimit {
+        payment_hash: PaymentHash,
+        amount: Msat,
+        max_fee: MaxRoutingFee,
+        limit: Msat,
+        #[source]
+        source: NodeError,
+    },
     /// Another invoice the text names has a pending or succeeded send, so the text is answered
     /// with that send, not paid.
     #[error(
@@ -293,7 +307,8 @@ impl PayError {
             | Self::Expired { .. }
             | Self::OtherNetwork { .. }
             | Self::OwnInvoice { .. }
-            | Self::Send { .. } => ErrorKind::Rule,
+            | Self::Send { .. }
+            | Self::SendOverLimit { .. } => ErrorKind::Rule,
             Self::Duplicate { .. }
             | Self::DuplicateRaced { .. }
             | Self::NoChannel { .. }
@@ -527,16 +542,23 @@ where
 }
 
 /// Translates the node's refusal of a send into the library's error; `sync_failure` is why a
-/// first snapshot could not be synced from `rgs_url`, if none is applied, and `fail_stop` is
-/// the node's [`Node::fail_stop`] read after the refusal.
+/// first snapshot could not be synced from `rgs_url`, if none is applied, and `limit`, the most
+/// one payment can carry, and `fail_stop`, the node's [`Node::fail_stop`], are read after the
+/// refusal.
 fn refused(
-    payment_hash: PaymentHash,
-    max_fee: MaxRoutingFee,
+    asked: Asked,
     rgs_url: &RgsUrl,
     sync_failure: Option<NodeError>,
+    limit: Option<Msat>,
     fail_stop: Option<FailStop>,
     source: NodeError,
 ) -> PayError {
+    let Asked {
+        payment_hash,
+        amount,
+        max_fee,
+    } = asked;
+    let over = limit.filter(|limit| send::fit(amount, max_fee, *limit) != Fit::Fits);
     match (source, sync_failure, fail_stop) {
         (source @ NodeError::DuplicatePayment, _, _) => PayError::DuplicateRaced {
             payment_hash,
@@ -564,10 +586,19 @@ fn refused(
             rgs_url: rgs_url.clone(),
             source: sync_failure,
         },
-        (source, _, _) => PayError::Send {
-            payment_hash,
-            max_fee,
-            source,
+        (source, _, _) => match over {
+            Some(limit) if source == NodeError::RouteNotFound => PayError::SendOverLimit {
+                payment_hash,
+                amount,
+                max_fee,
+                limit,
+                source,
+            },
+            None | Some(_) => PayError::Send {
+                payment_hash,
+                max_fee,
+                source,
+            },
         },
     }
 }
@@ -869,10 +900,10 @@ impl Wallet {
                 // Another sync may have applied one since.
                 let sync_failure = sync_failure.filter(|_| !snapshot_applied(&self.node));
                 Err(refused(
-                    payment_hash,
-                    max_fee,
+                    asked,
                     &self.rgs_url,
                     sync_failure,
+                    payment_limit(&self.node.list_channels()),
                     self.node.fail_stop(),
                     source,
                 ))
@@ -1279,6 +1310,16 @@ mod tests {
                 ErrorKind::Rule,
             ),
             (
+                PayError::SendOverLimit {
+                    payment_hash: HASH,
+                    amount: Msat(10),
+                    max_fee,
+                    limit: Msat(10),
+                    source: NodeError::RouteNotFound,
+                },
+                ErrorKind::Rule,
+            ),
+            (
                 PayError::SentToAnother {
                     input: TEXT.to_string(),
                     pays: HASH,
@@ -1310,6 +1351,13 @@ mod tests {
     fn rgs_url() -> RgsUrl {
         "http://127.0.0.1:1".parse().unwrap()
     }
+
+    /// A send of 1,000 msat with at most 1 msat of fees.
+    const ASKED: Asked = Asked {
+        payment_hash: HASH,
+        amount: Msat(1_000),
+        max_fee: MaxRoutingFee(Msat(1)),
+    };
 
     fn fail_stop() -> FailStop {
         FailStop {
@@ -1416,9 +1464,9 @@ mod tests {
     #[test]
     fn a_fail_stopped_send_carries_the_nodes_cause_and_waits_for_a_restart() {
         let error = refused(
-            HASH,
-            MaxRoutingFee(Msat(1)),
+            ASKED,
             &rgs_url(),
+            None,
             None,
             Some(fail_stop()),
             NodeError::FailStopped,
@@ -1435,14 +1483,7 @@ mod tests {
 
     #[test]
     fn a_fail_stopped_refusal_with_no_cause_read_stays_the_nodes_refusal() {
-        let error = refused(
-            HASH,
-            MaxRoutingFee(Msat(1)),
-            &rgs_url(),
-            None,
-            None,
-            NodeError::FailStopped,
-        );
+        let error = refused(ASKED, &rgs_url(), None, None, None, NodeError::FailStopped);
         assert!(
             matches!(
                 &error,
@@ -1459,10 +1500,10 @@ mod tests {
     fn a_store_failure_at_a_send_is_record_failed_with_or_without_a_fail_stop() {
         let send = |fail_stop| {
             refused(
-                HASH,
-                MaxRoutingFee(Msat(1)),
+                ASKED,
                 &rgs_url(),
                 Some(NodeError::GossipUpdateTimeout),
+                None,
                 fail_stop,
                 NodeError::PersistenceFailed,
             )
@@ -1486,10 +1527,10 @@ mod tests {
     #[test]
     fn no_route_after_a_failed_first_snapshot_names_the_rgs_server() {
         let error = refused(
-            HASH,
-            MaxRoutingFee(Msat(1)),
+            ASKED,
             &rgs_url(),
             Some(NodeError::GossipUpdateTimeout),
+            None,
             None,
             NodeError::RouteNotFound,
         );
@@ -1510,16 +1551,8 @@ mod tests {
 
     #[test]
     fn a_send_refused_with_a_snapshot_or_with_a_route_names_no_rgs_server() {
-        let send = |sync_failure, source| {
-            refused(
-                HASH,
-                MaxRoutingFee(Msat(1)),
-                &rgs_url(),
-                sync_failure,
-                None,
-                source,
-            )
-        };
+        let send =
+            |sync_failure, source| refused(ASKED, &rgs_url(), sync_failure, None, None, source);
         assert!(matches!(
             send(None, NodeError::RouteNotFound),
             PayError::Send { .. }
@@ -1541,6 +1574,52 @@ mod tests {
         assert!(matches!(
             send(Some(NodeError::GossipUpdateTimeout), NodeError::NotRunning),
             PayError::NotRunning { .. }
+        ));
+    }
+
+    #[test]
+    fn no_route_names_both_limits_only_for_a_send_they_take_over_what_one_payment_can_carry() {
+        let send = |sync_failure, limit: u64, source| {
+            refused(
+                ASKED,
+                &rgs_url(),
+                sync_failure,
+                Some(Msat(limit)),
+                None,
+                source,
+            )
+        };
+        for limit in [1_000, 999] {
+            let error = send(None, limit, NodeError::RouteNotFound);
+            assert!(
+                matches!(
+                    error,
+                    PayError::SendOverLimit {
+                        payment_hash: HASH,
+                        amount: Msat(1_000),
+                        max_fee: MaxRoutingFee(Msat(1)),
+                        limit: Msat(named),
+                        source: NodeError::RouteNotFound,
+                    } if named == limit
+                ),
+                "{error:?}"
+            );
+        }
+        assert!(matches!(
+            send(None, 1_001, NodeError::RouteNotFound),
+            PayError::Send { .. }
+        ));
+        assert!(matches!(
+            send(None, 1_000, NodeError::PaymentSendingFailed),
+            PayError::Send { .. }
+        ));
+        assert!(matches!(
+            send(
+                Some(NodeError::GossipUpdateTimeout),
+                1_000,
+                NodeError::RouteNotFound
+            ),
+            PayError::NoSnapshot { .. }
         ));
     }
 

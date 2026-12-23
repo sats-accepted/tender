@@ -183,14 +183,14 @@ existing state (which would trigger an LSP force-close, spec 02).
 
 - Every wallet record lives under primary namespace `tender`, conforming to
   `KVSTORE_NAMESPACE_KEY_ALPHABET` (max 120 bytes; Evidence), with a leading
-  1-byte format version (`1` for the current format):
+  1-byte format version. Each namespace has its own:
 
   | Secondary namespace | Key | Value | Lifetime |
   |---|---|---|---|
   | `""` | `schema_version` | Version byte (`1`), schema version integer (`1`), canonical network name | Permanent |
   | `""` | `migration` | Version byte (`1`), `from_version` and `to_version` integers | Present only while migrating |
   | `invoices` | `<payment_hash_hex>` (64 lowercase hex) | Version byte (`1`), 8-byte big-endian BOLT11 byte length, BOLT11 UTF-8 text, 1-byte failure tag (`0` absent, `1` present), optional UTF-8 latest failed-back reason (reason code, plus withheld and quoted msat for `lsp_overcharged`; spec 01, The API) | Permanent |
-  | `open_invoices` | `<payment_hash_hex>` (64 lowercase hex) | Version byte (`1`), 8-byte big-endian Unix timestamp (seconds) of expiry deadline (`expires_at + 4 h`, spec 01) | Removed when paid or expired |
+  | `open_invoices` | `<payment_hash_hex>` (64 lowercase hex) | Version byte (`2` for an invoice the wallet bought capacity for, else `1`), 8-byte big-endian Unix timestamp (seconds) of expiry deadline (`expires_at + 4 h`, spec 01) | Removed when paid or expired |
   | `sends` | `<payment_hash_hex>` (64 lowercase hex) | Version byte (`1`), latest send failure reason code, written only for a send whose failed record older code wrote (spec 01, Invoices and sends) | Removed on retry |
   | `splice_ins` | `<user_splice_id_hex>` (32 lowercase hex) | Version byte (`1`), 8-byte big-endian fee rate in sat/kWu (`>= 253`), 1-byte contribution tag (`0` absent, `1` present followed by 8-byte big-endian added satoshis and 8-byte big-endian estimated fee satoshis), 1-byte state tag (`0` negotiating, `1` signed followed by 32-byte raw txid) (spec 03, Records and restarts) | Removed once locked or failed |
   | `onchain_payments` | `<id_hex>` (64 lowercase hex) | Version byte (`1`), immutable intent (`address`, `amount` or `all`, explicit `fee_rate_sat_per_vb`, `below_estimate`), resolved fee rate and `estimate_sat_per_vb`, active `user_splice_id` or direct-send operation ID, optional pending-bump marker, append-only signed versions (`txid`, `fee`, `rate`), optional pre-signing failure reason (spec 03, Records and restarts) | Permanent (idempotency ledger) |
@@ -225,6 +225,10 @@ existing state (which would trigger an LSP force-close, spec 02).
   greater than known is undecodable: reading that resource answers `500` naming
   record and version; startup repair and event handling never overwrite or
   delete it.
+- `schema_version` moves when an older build would act wrongly on the store.
+  A record's version byte covers the rest: a change an older build can pass
+  over, at a cost named in Failure Modes, raises that namespace's version
+  and leaves `schema_version`, so the older build still opens the store.
 - Leftover `wallet.sqlite` files are neither read nor migrated.
 
 ### Atomicity, startup repair and crash recovery
@@ -493,6 +497,7 @@ LDK Node fork patches required by this spec (each offered upstream):
 | Batch expiry check or `open_invoices/<h>` removal fails in event loop | Zero `InvoiceExpired` emitted and event loop stops (`/events` `503`): evaluation or removal errors report `Unhandled::Expiry` naming the unresolved `payment_hashes`; join failure reports `Unhandled::ExpiryUnfinished` naming the full `due` slice. Already-removed items still read `paid`/`expired`; remaining entries re-evaluate on next startup repair (retaining corrupt, `ClaimInProgress`, and clock-rolled-back `Open`); subscribers re-read on stream end (spec 01) | Unaffected (shared-backend row applies if backend is down) |
 | Accepted inbound claim in flight (between pre-`claim_funds` barrier, `claim_funds`, `PaymentClaimed`/`ReplayEvent`, and `payments` update to `Succeeded`, including across restarts) | `Node::inbound_payment_by_hash` returns `ClaimInProgress`: `GET /invoices/{payment_hash}` answers `503` (never `expired`) and expiry/repair defer until `Succeeded` (or `ChannelManager` proves no HTLC/`PaymentClaimed` remains after a pre-`claim_funds` crash) | Unaffected; never flips `expired` to `paid` |
 | Single wallet record has version `0`, malformed bytes, or unknown future version | Reading that resource answers `500` naming record and version; startup repair leaves it untouched; start, event loop and `/balance` pass over it; `onchain_payments/<id>` retry/bump answer `500` (spec 01, spec 03) | Custody unaffected; open-invoice payments still claim |
+| An older build opens a store holding `open_invoices` rows of version `2` | It passes them over: no `invoice_expired` for those invoices, and each row stays until its invoice is paid or a newer build expires it | Unaffected; payments to them still claim |
 | Send failure record cannot be removed before retry | Retry answers `500` naming record and is not sent (spec 01) | Unaffected; nothing moved |
 
 ## Constraints

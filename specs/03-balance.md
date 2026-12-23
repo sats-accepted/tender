@@ -87,6 +87,7 @@ rust-lightning: a contribution goes only into a splice its owner initiates.
   - its channel with the LSP is usable;
   - no splice the wallet contributes to is being negotiated or waiting to
     lock;
+  - no bought invoice holds the coins back (Receives and the splice slot);
   - the fee rate resolved for it (Fee rate, below) is within the limit;
   - the splice's fee is at most the splice-in fee share of the coins;
   - what the splice adds to the channel is at least LDK Node's 546 sat dust
@@ -117,7 +118,8 @@ rust-lightning: a contribution goes only into a splice its owner initiates.
   - on each on-chain sync that changes the wallet's transactions or its chain
     tip;
   - when the channel becomes usable;
-  - when a splice the wallet contributed to locks or fails.
+  - when a splice the wallet contributed to locks or fails;
+  - when a payment is received, once its invoice is recorded as paid.
 
   Re-deciding on each block covers coins held over the limit as fee
   estimates fall.
@@ -249,12 +251,37 @@ rust-lightning: a contribution goes only into a splice its owner initiates.
   initiator (Evidence). The LSP's splice goes first, and the wallet's
   contribution waits for it.
 
-### Receives while the wallet's splice confirms
+### Receives and the splice slot
+
+A receive that needs new inbound capacity and a splice of the wallet's want
+the same slot. The LSP sells the receive's invoice either way, but while the
+wallet's splice is unlocked it can only hold the payment, usually until the
+payment is too close to expiry to deliver (Evidence). So whichever began
+first goes first, and a bought invoice counts as begun until it is paid or
+expires.
 
 - While a splice the wallet contributes to is unlocked, a receive that needs
   new inbound capacity is refused before any invoice or buy exists. The
   refusal is `409`, naming the splice's `txid` once signed and its
-  confirmations so far.
+  confirmations so far. It names no number of blocks to wait, since the
+  wallet cannot learn the LSP's depth. With several rounds, it names the
+  confirmed one, else the last signed.
+- That refusal reads LDK's pending splices alone. A splice only the LSP
+  funds refuses nothing: the LSP serves its own buys in turn.
+- No splice-in starts while an invoice the wallet bought capacity for is
+  unpaid and unexpired. This applies after every rule in Addresses and
+  deposits: it holds back only a splice-in that would otherwise start, and
+  the coins show as `waiting`.
+- That wait ends 6 blocks after the newest coin the splice-in would include
+  confirmed, about the default invoice expiry. Without an end, whoever can
+  make a shop issue invoices could keep its deposits out of the channel.
+  After it, a splice-in may start under a bought invoice, whose payment is
+  then held as above.
+- A buy and the start of a splice-in never overlap. A receive's check, buy
+  and record exclude the start of a splice-in, and a start decides again,
+  reading the channel and the bought invoices, once it excludes buys. A
+  start that finds a buy under way takes its turn when the buys in flight
+  end, and the event loop never waits for them.
 - A receive within the channel's existing inbound capacity is unaffected.
   So are Lightning sends: LDK bounds them by the smaller of the old and new
   funding (spec 00, Evidence).
@@ -351,8 +378,9 @@ rust-lightning: a contribution goes only into a splice its owner initiates.
     with its `txid` once signed and its confirmations;
   - `unconfirmed`: an unconfirmed output of the on-chain wallet, with its
     `txid`;
-  - `waiting`: confirmed coins waiting for the next splice-in to start, or
-    while another splice of the wallet's is unlocked.
+  - `waiting`: confirmed coins waiting for the next splice-in to start,
+    while another splice of the wallet's is unlocked, or while a bought
+    invoice holds them back.
 
   A deposit's confirmed coins can appear in two parts when some are worth at
   most their input fee (`below_fee`) and the rest are held or waiting.
@@ -506,9 +534,11 @@ can already read the deposit and raise its `splice_in_held` or
   reporting the confirmed version's `txid`, fee, rate and confirmations or
   the latest signed version's while `confirming` or `conflicted`, so a reorg
   takes a `confirmed` or `conflicted` send back to `confirming`. Whether a
-  splice of the wallet's is unlocked (for `409` refusals and `waiting`
-  coins) comes from LDK's pending splices together with any in-flight
-  `negotiating` record, never from the wallet's records alone.
+  splice of the wallet's is unlocked comes from LDK's pending splices. For
+  `waiting` coins, the start of a splice-in and a send's `409`, an in-flight
+  `negotiating` record counts too. For a receive's `409` it does not: a buy
+  excludes the start of a splice-in, so no record precedes its splice there,
+  and one that outlived its splice would refuse receives for nothing.
 - At start, under exclusive startup ownership before the wallet serves
   requests (spec 04) and once it has handled the events LDK Node queued
   before the stop, the wallet reconciles its records with the channel's
@@ -644,6 +674,9 @@ can already read the deposit and raise its `splice_in_held` or
 | A Lightning send over the limit LDK reports for the next HTLC | Its amount alone over the limit: `422` before it is tried, naming that limit. Its amount within it, but not with its routing-fee limit, and the node finding no route as it begins: `422` naming both limits, or `503` with no snapshot of the network | Nothing moved |
 | A third party pays small coins to the wallet's addresses | They wait as `fee_over_share`, or `below_fee`, until they make a splice worth its fee; while they stay held as `fee_over_share`, each change in the held set that the driver observes raises one `splice_in_held`: coins that confirm in the same sync raise one together, and a fee change that moves a coin across its input fee raises one, at most once per 600 s estimate refresh. A decision that is no fee hold (a splice, `below_fee`, `below_dust`) raises none; each splice they start costs the payer more than three times its fee, about 1,500 sat at 2 sat/vB | The wallet's, on chain |
 | A send or a receive needing inbound while the wallet's splice is unlocked | `409` with the splice's `txid` once signed and confirmations | Nothing moved |
+| Deposits keep confirming less than 6 blocks apart while some bought invoice is always open | Each new deposit restarts the wait, so none is spliced in, and `pending` shows them as `waiting`. A shop with steady deposits and large receives can reach this unprovoked. Someone sending it a coin every few blocks can cause it, at the cost of the coins | The wallet's, on chain |
+| A bought invoice's caller goes away before getting it | Coins wait for an invoice no one can pay, until it expires or the 6 blocks pass | The wallet's, on chain |
+| A bought invoice is paid while the wallet's splice is unlocked: after the 6 blocks, or after its expiry, which LDK allows for 2 hours | The LSP holds the payment, then forwards it if the splice locks in time, or fails it back and the payer can retry | The payer's until the LSP forwards it |
 | A send's negotiation fails | `failed` with why; a `POST` with the same `id` tries again | Nothing moved |
 | A send bid low sits unconfirmed | `confirming`. Further splices and receives needing inbound are refused until it confirms and locks; `bump` replaces it. The wallet cannot CPFP it: it owns no output of a splice-out, and the new funding is spent only by a TRUC commitment, which BIP 431 forbids an unconfirmed v2 parent (Evidence) | The amount is the recipient's once a version confirms; the rest stays in the channel, the wallet's |
 | A splice the wallet signed never confirms | Its coins and the channel's new funding stay pending. The old funding is still unspent and both commitments are valid, so either side can close on the old funding (inference from BOLT 2, "payments must be valid for all splice transactions"); once a close on the old funding confirms, a splice-out send moves to `conflicted` (`onchain_payment_conflicted`) and can no longer be bumped, and a splice-in raises `splice_in_failed` (`conflicted`) while its freed coins wait as `no_channel` for the next channel | The wallet's, as of the old funding |
@@ -738,7 +771,8 @@ whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
 - The LSP's LDK Node serves no LSPS2 buy on a channel with a client splice
   pending. It leaves the buy listed "to be served once the channel is free"
   (`src/liquidity/service/lsps2.rs:1416-1464`), serves it on `ChannelReady`
-  (`src/event.rs:2593-2604`), and fails it once its `valid_until` passes.
+  (`src/event.rs:2593-2604`), and fails it once its `valid_until` passes, if
+  its HTLC has not been failed back first (below).
 - LDK Node splices with `splice_in`, `splice_in_with_all`, `splice_out` and
   `splice_out_max`, and bumps with `bump_channel_funding_fee`
   (`src/lib.rs:2227, 2267, 2304, 2352, 2477`). It fails each with the
@@ -1194,6 +1228,26 @@ whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
     is listed as `ResolvingHTLCs` with none left to resolve (`:1693-1697`,
     `:11695-11699`), while the on-chain wallet can already list the payout.
     Traced in the source, not reproduced.
+- Read on 2026-12-23 at LDK Node `5bad9b7` and rust-lightning `b050555cf`
+  (paths under `lightning/src/` unless `src/liquidity`): a payment the
+  LSP holds for a buy nears its own expiry long before the quote's
+  `valid_until`, 48 h (`LSPS2_GETINFO_REQUEST_EXPIRY`,
+  `src/liquidity/service/lsps2.rs:48`).
+  - A bought invoice asks for a final CLTV delta of 44 and registers its
+    payment with the same 44 (`src/liquidity/client/lsps2/mod.rs:54`, 1280,
+    1294, 1319). An invoice LDK makes itself asks for 3 more than it
+    registers (`ln/channelmanager.rs:15420-15427`).
+  - The wallet fails an HTLC whose `cltv_expiry` is below its tip plus 44
+    (`ln/channelmanager.rs:9381-9389`). One sent at height H with nothing
+    added expires at H + 44, so the wallet takes it only until the next
+    block, and each block the payer adds buys one more.
+  - The LSP fails a held HTLC back once its tip reaches the outgoing
+    `cltv_expiry` less `HTLC_FAIL_BACK_BUFFER`, 39
+    (`ln/channelmanager.rs:17543`, `chain/channelmonitor.rs:326`, 339, 372).
+  - Inference: a splice needs a block to lock, so a payment with nothing
+    added never outlasts a wait for one.
+  - LDK takes a payment up to 2 hours after its invoice's expiry
+    (`ln/inbound_payment.rs:271-279`).
 - Read on 2026-12-22 at bdk `1028b3f`: a transaction counts as seen in the
   mempool only while its last-seen time is later than its last eviction
   (`crates/chain/src/tx_graph.rs:1215-1228`). A sync dates both by its

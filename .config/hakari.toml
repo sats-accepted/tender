@@ -17,5 +17,5 @@ platforms = [
 # It moves with the root lightning patch (hakari fails on a stale one); `*` matches no prerelease.
 [traversal-excludes]
 third-party = [
-    { name = "lightning", version = "=0.3.0-rc5", git = "https://github.com/amackillop/rust-lightning", rev = "9eddac4ff361d0b4bf1a5316f7c106a3cb56d256" },
+    { name = "lightning", version = "=0.3.0-rc5", git = "https://github.com/amackillop/rust-lightning", rev = "b050555cf4d77fe598d6d642e1b11ba5c7ccc348" },
 ]

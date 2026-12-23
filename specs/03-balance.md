@@ -583,7 +583,9 @@ can already read the deposit and raise its `splice_in_held` or
 | A sync drops the parent of a coin the wallet signed into a splice from its view between the signing and its record, or before a start adopts the splice | The record takes every coin LDK Node signed, whatever the view says, so the coin stays locked until the splice or a conflicting spend is 6 blocks deep (Evidence) | The wallet's, in the channel once the splice locks |
 | LDK reloads an older signing session for a coin the wallet has since committed to another channel or a channel open (unreachable while the wallet has one channel and opens none) | LDK Node checks every input against the other owners again, refuses to sign and cancels the splice, so no second spend leaves the node. The coin stays locked by both owners until both have retired (Evidence) | The wallet's, on chain |
 | A splice round's promotion is queued in LDK's deferred monitor updates as the channel force-closes, and the wallet reads the monitor while it flushes | LDK Node reads the monitor's funding before and after the outputs it watches, and keeps the round's coins locked if the funding moved, until the winning round is 6 blocks deep (Evidence) | The wallet's, on chain |
-| LDK's sweeper respends a closed channel's output at a later block at no higher fee rate than its first sweep, and the chain backend refuses the replacement for too low a fee | Nothing changes in the balance: the closed channel's funds stay behind `uncounted` until the original sweep confirms, as for any sweep. LDK Node's own report names the refused replacement as the sweep's latest spend until then, a gap in LDK's sweeper report: it records a respend before broadcasting it and is never told the backend refused it (Evidence) | The wallet's: the original sweep confirms and pays the wallet, and the sweeper then records that transaction as the spend |
+| The chain backend refuses LDK's fee bump of a closed channel's sweep: its relay policy asks for more than LDK's 253 sat/kW on top of the old fee, a fee spike raised its mempool minimum, or it counts the fee of an unconfirmed spend of the sweep's own output | Nothing changes in the balance: the closed channel's funds stay behind `uncounted` until a sweep confirms, as for any sweep. LDK records the replacement before broadcasting it and is never told of the refusal, so it rebroadcasts the replacement, not the original, at each new block, and bumps from the replacement's fee. LDK Node's own report names a refused replacement as the latest spend meanwhile (Evidence, Open Questions) | The wallet's: the original or a replacement confirms and pays the wallet, and the sweeper then records that transaction as the spend |
+| Fees are high for what a closed channel's outputs are worth: an output, new or left behind when only part of its sweep confirmed, is worth no more than its own input fee, or a new batch of outputs cannot pay its fee and a non-dust output (known limitation) | The sweep waits for fees to fall, with no event and no log line, however long that takes; the funds stay behind `uncounted`. While the wait is for a batch or an output left behind, LDK also rewrites its whole sweeper state every 30 s and tries one waiting output or batch per run, which can delay other sweeps by a run each (Evidence) | The wallet's, on chain in outputs only it can spend |
+| Fees rise while a sweep of several outputs is unconfirmed, past what some of them are worth (known limitation) | LDK bumps the whole batch, so the larger outputs pay for the smaller ones. Compared with sweeping the larger ones alone, the wallet loses the sum, over the smaller ones, of each one's input fee minus its value. Two things bound that: the sweep must still pay a non-dust output, and LDK Node caps every fee estimate at 2,000 sat/vB, a rate it does not expect to reach. None of the wallet's own fee limits covers a sweep (Open Questions). The alternative, leaving the sweep at its old fee, would hold back the larger outputs' full value until fees fall (Evidence) | The wallet's, less the fee |
 | The daemon crashes during a direct send or direct bump after LDK Node signs and persists it, before Tender records `txid` | Reconciled at start via the durable operation ID: `txid` is appended, broadcast is ensured, and the send resumes in `confirming`; never marked `interrupted` or retried as a duplicate | The amount is the recipient's once the transaction confirms; the rest stays the wallet's |
 | Coins held over the fee limit | `fee_over_limit` in `pending` with the estimate and the limit, `splice_in_held` once per hold, and again after a restart, reaching a client only if it is subscribed when the first decision that holds the coins sends the event | The wallet's, on chain |
 | A send's resolved fee rate is over the limit, or its amount over the maximum | `422`, naming the estimate and limit, or the maximum; nothing is recorded | Nothing moved |
@@ -1010,19 +1012,53 @@ whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
     A `FailStopGuard` dropped while armed sets the cell with `Cancelled`
     (`src/fail_stop.rs:315-322`), and `Node::start` refuses once the cell
     is set (`src/lib.rs:330`).
-- Read on 2026-12-23 at rust-lightning `9eddac4ff`
-  (`lightning/src/util/sweep.rs`): the sweeper respends a tracked output at
-  most once per block height (`:518-521`), at the `OutputSpendingFee`
-  estimate and a locktime of that height (`:706-720`), so a respend under an
-  unchanged estimate is a new transaction at the same fee rate. It records
-  the respend as the output's latest spend (`:607`) before handing it to the
-  broadcaster, whose `broadcast_transactions` returns nothing (`:621-622`).
-  Any confirmed transaction spending the output marks it confirmed
-  (`:94-97`, `:724-737`). LDK Node reports that latest spend's txid as a
-  pending sweep's `latest_spending_txid` (`src/balance.rs:366-380` at
-  `45974b5`). Seen in LDK Node's `tests/reorg_test.rs:266` at
-  `f8cb7a8`, where bitcoind refused a node's respend with "insufficient
-  fee, rejecting replacement" and the test waited on its txid.
+- Read on 2026-12-23 at rust-lightning `b050555cf`
+  (`lightning/src/util/sweep.rs`), which carries upstream PR #5181
+  (git.rust-bitcoin.org, open) without its last commit:
+  - The sweeper handles one output or batch per run, at most once per block
+    height (`:535`, `:587`), at the `OutputSpendingFee` estimate and no less
+    than 253 sat/kW (`:520-523`). The background processor runs it every
+    30 s (`lightning-background-processor/src/lib.rs:174`), and LDK Node
+    asks for that estimate at 12 blocks (`src/fee_estimator.rs:111` at
+    `5bad9b7`). LDK Node clamps every estimate to at most 500,000 sat/kW,
+    2,000 sat/vB, "roughly twice the highest estimates seen on mainnet, so it
+    should never bind in practice" (`:17-22`, `:79-85`).
+  - It rebroadcasts a pending batch's transaction unchanged until a
+    replacement pays the old fee plus 253 sat/kW for its own weight, at a
+    strictly higher fee rate (`:835-846`, `:868-882`).
+  - It records a spend as the output's latest (`:622`) before handing it to
+    the broadcaster, whose `broadcast_transactions` returns nothing
+    (`:636-637`). Any confirmed transaction spending the output marks it
+    confirmed (`:98-102`, `:886-897`). LDK Node reports that latest spend's
+    txid as a pending sweep's `latest_spending_txid`
+    (`src/balance.rs:366-380` at `5bad9b7`).
+  - A new output worth no more than its own input fee is not selected
+    (`:540-546`). A new batch that cannot pay its fee and a non-dust output
+    returns no transaction (`:847-853`), but by then the outputs were
+    rotated and the state marked for writing (`:587-588`). An output left
+    with a spend whose other inputs confirmed elsewhere loses that spend
+    (`:769-770`) and, if worth no more than its fee, is skipped
+    (`:777-779`). It is selected again on every run, since only a new spend
+    moves its broadcast height.
+  - A replacement keeps every input of its batch, with no check of each
+    input's worth (`:787-789`). Upstream's commit refuses to bump a batch
+    holding an input worth no more than its fee; the fork's `b050555cf`
+    removes that refusal.
+  - Up to `9eddac4ff`, the sweeper built a new transaction for every pending
+    output at each new height, at the current estimate, with none of these
+    checks. bitcoind refused a node's respend with "insufficient fee,
+    rejecting replacement" that way in LDK Node's `tests/reorg_test.rs:266`
+    at `f8cb7a8`, and the test waited on its txid.
+- Relay rules for a replacement, read on 2026-12-23. BIP 125, Implementation
+  Details: rule 3, "The replacement transaction pays an absolute fee of at
+  least the sum paid by the original transactions", and rule 4, "The
+  replacement transaction must also pay for its own bandwidth at or above
+  the rate set by the node's minimum relay fee setting." At Bitcoin Core
+  v32.2 (`361336edc`), `doc/policy/mempool-replacements.md` counts the
+  replaced transaction's in-mempool descendants among the originals, and
+  rule 4 uses the node's configurable `-incrementalrelayfee`. A transaction
+  under the mempool's current minimum is refused with "mempool min fee not
+  met" (`src/validation.cpp:704-707`).
 - Read on 2026-12-22 at bdk `1028b3f`: a transaction counts as seen in the
   mempool only while its last-seen time is later than its last eviction
   (`crates/chain/src/tx_graph.rs:1215-1228`). A sync dates both by its
@@ -1032,6 +1068,18 @@ whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
 
 ## Open Questions
 
+- **A limit on a sweep's fee rate.** LDK's sweeper takes its estimate from
+  LDK Node, and none of the wallet's fee limits covers it. The only cap is
+  LDK Node's 2,000 sat/vB (Evidence), and a batch bumped under it can pay
+  for outputs worth less than their fee (Failure Modes). Open: the limit's
+  default, and whether a sweep above it waits for fees to fall or goes out
+  at the limit. Settled with a fee rate limit in rust-lightning's sweeper.
+- **Telling LDK's sweeper that a broadcast was refused.** A refused
+  replacement stays the sweep's recorded spend, and the one LDK
+  rebroadcasts, until a sweep confirms or a later bump replaces it
+  (Failure Modes). The wallet does not show that txid, so only LDK Node's
+  own report is wrong. Settled by a broadcaster in rust-lightning that
+  reports what the backend accepted.
 - **Zero-conf splice-out.** The LSP could lock a pure splice-out at zero
   confirmations, saving the wait after every send, if it did so only when
   the splice's fee rate is at least its own estimate. That is an LSP patch

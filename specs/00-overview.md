@@ -1429,6 +1429,15 @@ read on 2026-11-22 or later say so.
   applied after its splice locks, as `eb0733a` and `6f0b302` on `15568c8`; the fail-stop part needs the double-pay guard
   upstream first. The LSP's LDK Server stays on `8902f23` on rust-lightning
   `8653ce2e1`.
+- On 2026-12-23 the wallet moved to LDK Node `5bad9b7`, on the same branch
+  and rust-lightning `b050555cf`: `45974b5` plus that rust-lightning rev and
+  a saved `reorg_test` case. `b050555cf` is `9eddac4ff` plus four commits of
+  upstream PR #5181 (git.rust-bitcoin.org, open; `c715a666d`, `bc43f1416`,
+  `fa4396833` and `ad9aae59a`, not its last, which picks the outputs of a
+  sweep at random), tests, and a fork change to when a batch is fee bumped
+  (spec 03, Evidence). The sweeper now keeps a broadcast sweep until a
+  replacement meets LDK's fee rule. Nothing serialized changes. The LSP's LDK Server
+  stays on `8902f23` on rust-lightning `8653ce2e1`.
 - RUSTSEC-2026-0543 (2026-09-14, informational "unmaintained", no patched
   version; chronotope/chrono#1768) marks every chrono release unmaintained,
   with jiff and time as alternatives. The wallet does not depend on chrono:
@@ -1756,13 +1765,14 @@ read on 2026-11-22 or later say so.
   feerate would bring back the disagreement this spec rejects. Settled by an
   LDK Node hook that refuses an inbound channel by type, or a check once the
   channel exists and what the wallet does on a mismatch.
-- **Leaving the forks.** The wallet runs the fork's LDK Node `45974b5` on
-  rust-lightning `9eddac4ff` and the LSP its `8902f23` on rust-lightning
+- **Leaving the forks.** The wallet runs the fork's LDK Node `5bad9b7` on
+  rust-lightning `b050555cf` and the LSP its `8902f23` on rust-lightning
   `8653ce2e1` (both on branch `wallet-0.3`), through LDK Server `3c4a656`; the
   wallet also takes esplora-client and bdk_esplora from forks (Evidence).
   Settled when upstream rust-lightning takes `ChannelManager::has_pending_inbound_payment`,
   `InboundHTLCStateDetails::AwaitingCommitmentToRemoveFulfill` at variant
-  253, the commitment and HTLC claim broadcast tag fixes,
+  253, the commitment and HTLC claim broadcast tag fixes, PR #5181's sweeper
+  commits with the fork's fee bump of a batch that holds an uneconomic input,
   the in-flight cap that follows splices (with
   `outbound_max_htlc_value_in_flight_msat` at odd TLV `1_000_001`) and the
   splice-in and LSPS2 commits (including per-attempt

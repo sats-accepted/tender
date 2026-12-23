@@ -333,9 +333,15 @@ two keyspaces and double `VssStore` internal runtimes and connections.
   #4) and stamps every item with a strictly increasing `key_seq` (reused
   identically across retries of that call, never reused for different content).
   Unrelated non-money writes (`PutObject` with `global_version = None`, spec
-  06) and standalone `DeleteObject`s (non-money or `lazy: true`) run
+  06) and standalone non-lazy `DeleteObject`s of non-money keys run
   **concurrently** across unrelated keys under per-key locks with their
-  synchronously assigned per-key sequence (`next_version`); only money-state
+  synchronously assigned per-key sequence (`next_version`). `lazy: true`
+  removals run one at a time, on a client and so a connection of their own,
+  so that a batch of them holds up no write to another key. Each waits its
+  turn before it takes its key's lock and keeps the sequence assigned when it
+  was asked for, so a later write to the key wins and the removal does
+  nothing. It is tried briefly, then given up and logged (Evidence). Only
+  money-state
   `PutObject`s (including money-state non-lazy removes) serialize through the
   money-state freshness lock so `vss_freshness_manifest`'s `key_seq` and
   conditional per-key `version`s advance in strict commit order while still
@@ -413,9 +419,14 @@ two keyspaces and double `VssStore` internal runtimes and connections.
   4. **fail closed if quiescence is uncertain**: if any task timed out,
      panicked, or failed to stop, **do not call `ReleaseLease`**; leave the
      lease `held` and halt/abort;
-  5. once quiescence is confirmed, stop `RenewLease` and drain all in-flight
-     writes and detached `lazy: true` removals (refusing `ReleaseLease` if
-     draining fails or times out), then call `ReleaseLease`.
+  5. once quiescence is confirmed, stop `RenewLease`, drop every `lazy: true`
+     removal still waiting its turn so that none takes it, and drain all
+     in-flight writes and the one lazy removal in flight (refusing
+     `ReleaseLease` if draining fails or times out, a limit that must outlast a
+     lazy removal's tries), then call `ReleaseLease`. A dropped removal is
+     never sent. Its key stays, which LDK allows for (Evidence). A request the
+     store gave up on may still reach the server late, which refuses it as the
+     lease is no longer `held`.
 - If `ReleaseLease` fails with a transport error (reply may have dropped after
   server commit), log the ambiguity: under `Strict` (or cross-device
   `DeviceId`), the next start tries a normal start first and uses
@@ -451,7 +462,8 @@ Fork patches required by this spec (each offered upstream):
     caller-supplied epoch on force-takeover, periodic `RenewLease` with
     dedicated timeout outside data locks that rides out transient failures and
     halts only on `LEASE_EPOCH_MISMATCH_EXCEPTION`, quiescence-gated stop/drain
-    before `ReleaseLease`), `lease_epoch` and per-key `key_seq` on
+    before `ReleaseLease` that drops the lazy removals still waiting),
+    `lease_epoch` and per-key `key_seq` on
     `PutObjectRequest` and `DeleteObjectRequest` keeping unrelated non-money
     writes concurrent, distinct lease-loss error (`VssLeaseLost`) and fatal
     halt on `LEASE_EPOCH_MISMATCH_EXCEPTION` inside the store executor
@@ -622,6 +634,31 @@ rust-lightning fork `8653ce2e1` (pinned by `cc477bc`), `vss-server`
     `DeleteObjectRequest` (`vss.proto:142-168`, `postgres_store.rs:495-519,
     627-655`) has no `global_version` and its 0-row result does not distinguish
     an absent key from a present key with mismatched version (`:642-649`).
+
+Read 2026-12-24, at LDK Node `0624eff`, rust-lightning `b050555cf` and
+`vss-client-ng` 0.6.0:
+
+- **Lazy removals** (`src/io/vss_store.rs`): a `lazy: true` `remove` waits for
+  a store-wide permit, then its key's lock, and goes over a second `VssClient`
+  (`:268-303, 391`). It is tried three times, 0.5 and 1.5 s apart with up to
+  100 ms of jitter each (`:836-846`; `vss-client-ng` `src/util/retry.rs`),
+  and a failure is logged (`:299`). The commit that adds this (`0624eff`)
+  states that `VssClient` keeps one connection per server, on which a write
+  waits for the answers to all earlier requests.
+- `vss-client-ng` gives each request 10 s (`src/client.rs:20, 209`), and so
+  each of the two requests of an LNURL-auth login
+  (`src/headers/lnurl_auth_jwt.rs:93, 107`). Inference: a removal a server
+  never answers holds the turn about 32 s, and under LNURL auth, where an
+  attempt may first log in, at most about 92 s.
+- **Lost lazy removals** (rust-lightning `lightning/src/util/persist.rs`):
+  after a full monitor write the persister removes the last
+  `maximum_pending_updates + 1` updates lazily (`:1837`), 101 with LDK Node's
+  100 (`src/builder.rs:135`). Stale updates are "not a problem for data
+  integrity, since updates are only read that are higher than the stored
+  [`ChannelMonitor`]'s `update_id`" (`:951-952`, filtered at `:1493`). LDK
+  Node does not call `cleanup_stale_updates`, so leftovers stay until the
+  channel is archived. What is left under an archived monitor the next build
+  removes non-lazily (`:1258-1259, 1683-1707`).
 
 ## Open Questions
 

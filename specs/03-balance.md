@@ -639,10 +639,16 @@ can already read the deposit and raise its `splice_in_held` or
       confirmed conflict, or abandoned before broadcast), carrying its
       `user_splice_id` and `txid`;
     - a maximum fee rate the caller sets on every splice and bump;
-    - the most a splice-out can send at a rate;
+    - the most a splice-out can send at a rate, a balance too low for one
+      told apart from a splice refused for now;
     - pending splices on `ChannelDetails`;
     - tracking external splice-outs' confirmation status, conflicts and
       reorgs across later splices and channel closes;
+    - a query for the rounds of the splice-outs made under given
+      `user_splice_id`s, each with whether it can still confirm, the status
+      change event raised again once a competing spend is 6 blocks deep, and
+      a splice-out it cannot follow cancelled before our signatures reach
+      LDK;
     - a caller-chosen `user_splice_id` on every splice call and its events,
       with the contribution's amount and fee returned;
     - an event for each on-chain sync that changed the wallet's transactions
@@ -1300,6 +1306,52 @@ whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
   start, in whole seconds (`crates/core/src/spk_client.rs:296`), so one
   that reports an evicted splice in the second it was evicted leaves it
   evicted.
+- Read on 2026-12-24 at LDK Node `0624eff`:
+  - `Node::splice_out_rounds(user_splice_ids)` (`src/lib.rs:3084`) returns a
+    `SpliceOutRound` (`txid`, `status`, `state`,
+    `src/splice_watch.rs:72`) for each round recorded under any of the ids.
+    A round is a transaction the node was asked to sign for the splice-out: a
+    first version, a fee bump, or a version the counterparty started. A txid
+    keeps every id it was built under.
+  - `state` is the first that holds (`src/splice_watch.rs:114-132`):
+    `Signed` for a confirmed round; `Dead` for one whose funding another
+    transaction spent `ANTI_REORG_DELAY` deep; `Signed` if a channel monitor
+    watches it, as our signatures may then have left; `Undecided` if LDK's
+    channel still tracks it; `Dead` if a monitor is on the funding it spends
+    and does not watch it; else `Undecided`, a missing monitor included.
+  - It reads the watch under one lock, then the channel manager, then the
+    monitors (`read_rounds`, `src/splice_watch.rs:135-147`). In another order
+    a round recorded, or signed and closed, between two reads would look
+    dead.
+  - Its documented conditions (`src/lib.rs:3056-3082`): pass the ids of all
+    attempts at one payment in one call, so that a round and the one that
+    beat it are in one answer. A round is recorded before LDK gets our
+    signatures, so none can have left for a splice-out without rounds,
+    though LDK may still be negotiating it (`splice_request_pending`).
+    `Dead`, or no round, may rest on a close or an abort LDK has yet to
+    persist, and a crash then brings the round back: another splice-out is
+    safe, paying any other way only once a spend of the round's funding is
+    `ANTI_REORG_DELAY` deep. Rounds recorded without ids are not returned,
+    nor is a wallet-funded fee bump of a splice-out to the wallet's own
+    address that leaves a surplus in the channel, if another splice locked
+    before it was negotiated. It may be called before `Node::start`.
+  - The ids are at odd TLV `1_000_001` of the watch
+    (`src/splice_watch.rs:178`). The commit that adds them (`3c7775c`) states
+    that an older version drops them when it writes the record again, so a
+    rollback during a payment loses the answer.
+  - With the event on, `SpliceTxStatusChanged` is raised again for each
+    beaten version when the winning spend reaches `ANTI_REORG_DELAY`, though
+    `splice_tx_status` then reads as before (`changes_seen`,
+    `src/splice_watch.rs:255-276`). An event that could not be queued is
+    raised by the next update (`src/splice_watch.rs:614-682`).
+  - A splice-out that does not spend the funding LDK reports for its channel
+    is cancelled before its signatures reach LDK
+    (`src/event.rs:4053-4063`). A contribution paying a script that is not
+    the wallet's counts as a splice-out (`round_to_follow`,
+    `src/splice_watch.rs:392`).
+  - `splice_out_max` and `max_splice_out_amount` return
+    `InsufficientFunds` when the balance cannot cover the fee and a non-dust
+    output (`src/lib.rs:2842-2845`).
 
 ## Open Questions
 

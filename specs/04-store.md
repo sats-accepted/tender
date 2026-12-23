@@ -405,7 +405,7 @@ uphold:
    VSS).
 2. **Durability on return**: `KVStore::write` and non-lazy `KVStore::remove`
    survive crash or power loss on `Ok(())` (`lazy: true` removals may finish
-   later and replay on restart).
+   later or be lost).
 3. **Atomic single-key replacement**: crash during `write` leaves complete old
    or complete new value, never torn bytes.
 4. **Per-key linear order and read-after-write consistency**: `write` and

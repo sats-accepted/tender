@@ -1474,6 +1474,19 @@ read on 2026-11-22 or later say so.
   held. The record gains the `Unattributed` variant (`252`) and, beside it,
   the marker key `input_owners_written`. The LSP's LDK Server stays on
   `8902f23` on rust-lightning `8653ce2e1`.
+- Later on 2026-12-24 the wallet moved to LDK Node `0624eff`, on the same
+  branch and rust-lightning `b050555cf`: `a120285` plus eight commits
+  (`a304302` to `0624eff`; spec 03, Evidence). `Node::splice_out_rounds`
+  says of each round of a splice-out whether it can still confirm, the
+  splice-out status change event is raised once more when a competing spend
+  is 6 blocks deep, a splice-out that cannot be followed is cancelled
+  unsigned, a maximum splice-out over too low a balance is
+  `InsufficientFunds`, no splice watch lock is held across a store write, a
+  claimable payment waits on fewer store reads, and `VssStore` runs its lazy
+  removals one at a time (spec 05, Evidence). The splice watch gains each
+  round's `user_splice_id` at fork-private odd TLV `1_000_001`; `a120285`
+  reads such a record and drops the ids when it writes it again. The LSP's
+  LDK Server stays on `8902f23` on rust-lightning `8653ce2e1`.
 - RUSTSEC-2026-0543 (2026-09-14, informational "unmaintained", no patched
   version; chronotope/chrono#1768) marks every chrono release unmaintained,
   with jiff and time as alternatives. The wallet does not depend on chrono:
@@ -1876,7 +1889,7 @@ read on 2026-11-22 or later say so.
   feerate would bring back the disagreement this spec rejects. Settled by an
   LDK Node hook that refuses an inbound channel by type, or a check once the
   channel exists and what the wallet does on a mismatch.
-- **Leaving the forks.** The wallet runs the fork's LDK Node `a120285` on
+- **Leaving the forks.** The wallet runs the fork's LDK Node `0624eff` on
   rust-lightning `b050555cf` and the LSP its `8902f23` on rust-lightning
   `8653ce2e1` (both on branch `wallet-0.3`), through LDK Server `3c4a656`; the
   wallet also takes esplora-client and bdk_esplora from forks (Evidence).
@@ -1917,6 +1930,12 @@ read on 2026-11-22 or later say so.
   252 to 255, fields at fork TLVs `1_000_002` up), its rebuild from the
   locks when lost, the failed build when it cannot be read and
   `Node::input_owners_report`,
+  `Node::splice_out_rounds` with the ids in the splice watch (fork TLV
+  `1_000_001`), the status change event when a competing spend settles, the
+  cancel of a splice-out that cannot be followed, `InsufficientFunds` from a
+  maximum splice-out, no splice watch lock across a store write, the
+  concurrent lookups for a claimable payment, `VssStore`'s lazy removals run
+  one at a time,
   `Node::inbound_payment_by_hash` and its pre-`claim_funds` barrier,
   `OnchainPayment::{list_unspent, tx_status, max_send_amount}`,
   `UnspentOutput::is_internal`, `Event::OnchainWalletSynced` (`txs` at odd

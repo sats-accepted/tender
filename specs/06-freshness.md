@@ -210,8 +210,9 @@ contents, write order and scope:
   (using `delete_items` for non-lazy removals of existing money-state keys),
   and update `FreshnessCell`:
   1. `ChannelMonitor` and `ChannelMonitorUpdate` (`monitors / "" / *` and
-     `monitor_updates / *`, excluding late superseded updates and `lazy: true`
-     removals of superseded/archived updates);
+     `monitor_updates / *`, excluding late superseded updates, `lazy: true`
+     removals of superseded/archived updates, and any removal of an update
+     whose `<m>` the manifest no longer lists);
   2. `ChannelManager` (`"" / manager`);
   3. Wallet records (`tender / *`) and LDK Node's prepared direct-send records
      (spec 03, Records and restarts).
@@ -226,7 +227,9 @@ contents, write order and scope:
   with `update_id <= superseded_through`; any incremental `monitor_updates /
   <m> / <u_i>` arriving under the write lock with `u_i <= superseded_through`
   is excluded from `pending_updates`, so LDK's `lazy: true` cleanup never
-  leaves a dangling entry blocking restart.
+  leaves a dangling entry blocking restart. LDK removes what a lost lazy
+  removal left under an archived monitor non-lazily at the next build (spec
+  05, Evidence); those removals bypass the manifest and `FreshnessCell`.
 - Non-money periodic or rebuildable keys (`network_graph`, `scorer`,
   `node_metrics`, `external_pathfinding_scores_cache`, `peers`, `events`,
   `payments`, `pending_payments`, `bdk_wallet`, archived monitors) and their
@@ -268,11 +271,12 @@ contents, write order and scope:
   order per target key across both `PutObjectRequest` and `DeleteObjectRequest`
   (including `lazy: true`, spec 04, Contract #4; spec 05). Unrelated non-money
   `PutObjectRequest`s (`network_graph`, `scorer`, `bdk_wallet`, `payments`,
-  `events`, `peers`, etc.) and standalone `DeleteObjectRequest`s (non-money
-  removals, lazy or non-lazy, and `lazy: true` money-state cleanups) run
-  **concurrently** across unrelated keys under per-key locks, conditional
-  per-key `KeyValue.version`, and `vss_key_fences` (never blocking behind a
-  global `PutObject` lock or `RenewLease`). Only money-state writes and
+  `events`, `peers`, etc.) and standalone non-lazy non-money
+  `DeleteObjectRequest`s run **concurrently** across unrelated keys under
+  per-key locks, conditional per-key `KeyValue.version`, and `vss_key_fences`
+  (never blocking behind a global `PutObject` lock or `RenewLease`).
+  `lazy: true` removals, money-state cleanups among them, run one at a time
+  on a client of their own (spec 05). Only money-state writes and
   money-state non-lazy removes serialize under the **money-state freshness
   lock** so `vss_freshness_manifest`'s `key_seq`, `freshness_seq`, and
   conditional per-key `version`s advance in strict commit order while
@@ -348,9 +352,12 @@ contents, write order and scope:
   <u_i>`, `tender / "" / {schema_version, migration}`), checks every
   authenticated `(PlaintextBlob.version, SHA-256(plaintext))` and exact
   presence/absence and key sets, and **pins the verified snapshot (plaintexts,
-  absences and listed key sets) in memory**. `Builder::build_with_store` and
-  Tender's schema check consume their `read` and `list` results directly from
-  that pinned snapshot; any subsequent live read of a tracked key checks
+  absences and listed key sets) in memory**. A lost lazy removal leaves its
+  key behind (spec 05), so a listed `monitor_updates / <m>` key at or below
+  `<m>.superseded_through` is no mismatch: LDK does not apply it.
+  `Builder::build_with_store` and Tender's schema check consume their `read`
+  and `list` results directly from that pinned snapshot; any subsequent live
+  read of a tracked key checks
   `(PlaintextBlob.version, SHA-256(plaintext))` and presence/absence against
   the live in-memory manifest, failing closed on contradiction.
 - **Empty-store bootstrap (`initialized == false`, spec 05)**: `VssStore`

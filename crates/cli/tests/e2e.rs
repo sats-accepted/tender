@@ -1157,26 +1157,40 @@ fn the_api_channel(wallet: &Wallet) -> Result<tender_api::Channel, Box<dyn Error
     Ok(channel)
 }
 
-/// Mines past the expiry of the payment the wallet's channel holds, until the wallet closes the
-/// channel. The LSP must be stopped, or it fails the payment back.
-fn mine_until_the_wallet_closes(project: &Project, wallet: &Wallet) -> Result<(), Box<dyn Error>> {
-    // LDK closes 3 blocks (`LATENCY_GRACE_PERIOD_BLOCKS`) past an expiry of at most 1,008
-    // (`DEFAULT_MAX_TOTAL_CLTV_EXPIRY_DELTA`).
-    const CHUNK: u32 = 100;
-    for _ in 0..=1_011 / CHUNK {
-        project.mine(CHUNK)?;
-        let tip = project.bitcoin_cli(&["getblockcount"])?;
-        project.esplora_at(&tip)?;
-        let mined = wallet.api_get::<tender_api::Balance>("/balance")?;
-        balance_once(wallet, u64::MAX, "a sync of the mined blocks", |balance| {
-            balance.lightning_synced_at > mined.lightning_synced_at
-        })?;
-        let listed: tender_api::Channels = wallet.api_get("/channels")?;
-        if listed.channels.is_empty() {
-            return Ok(());
-        }
-    }
-    Err("the wallet never closed its channel".into())
+/// Has the wallet send the payer 1,000 sat that it holds, and returns the block the payment
+/// expires at. The restart shows the send at once.
+fn held_send_expiry(project: &Project, wallet: &mut Wallet) -> Result<u32, Box<dyn Error>> {
+    held_send(project, wallet)?;
+    wallet.restart(project, &[])?;
+    let expiry = |balance: &tender_api::Balance| {
+        balance.pending.iter().find_map(|part| match part {
+            tender_api::PendingPart::Outgoing { timeout_height, .. } => Some(*timeout_height),
+            _ => None,
+        })
+    };
+    let held = balance_once(wallet, u64::MAX, "the held send", |balance| {
+        expiry(balance).is_some()
+    })?;
+    expiry(&held).ok_or_else(|| format!("no held send in {held:?}").into())
+}
+
+/// Mines past `expiry`, that of the payment the wallet's channel holds, and waits until the wallet
+/// closes the channel. The LSP must be stopped, or it fails the payment back.
+fn mine_until_the_wallet_closes(
+    project: &Project,
+    wallet: &Wallet,
+    expiry: u32,
+) -> Result<(), Box<dyn Error>> {
+    // LDK closes 3 blocks (`LATENCY_GRACE_PERIOD_BLOCKS`) past the expiry. Mined at once: a block
+    // after the close would confirm it before a test sees it in the mempool.
+    let tip: u32 = project.bitcoin_cli(&["getblockcount"])?.parse()?;
+    project.mine(expiry + 3 - tip)?;
+    until("the wallet to close its channel", 2 * WAIT, || {
+        Ok(wallet
+            .api_get::<tender_api::Channels>("/channels")
+            .is_ok_and(|listed| listed.channels.is_empty()))
+    })?;
+    Ok(())
 }
 
 /// Whether the mempool holds a spend of `channel`'s funding, with a child beside it.
@@ -1237,8 +1251,8 @@ fn a_force_closed_channels_funds_are_closing_until_swept_and_never_counted_twice
     const DEPOSIT_MSAT: u64 = 50_000_000;
     const OWNED_MSAT: u64 = 49_500_000 + DEPOSIT_MSAT;
 
-    let (project, wallet) = with_a_channel()?;
-    held_send(&project, &wallet)?;
+    let (project, mut wallet) = with_a_channel()?;
+    let expiry = held_send_expiry(&project, &mut wallet)?;
     let open: tender_api::Balance = wallet.api_get("/balance")?;
     let channel = the_api_channel(&wallet)?;
 
@@ -1247,13 +1261,13 @@ fn a_force_closed_channels_funds_are_closing_until_swept_and_never_counted_twice
     project.send_to_address(&wallet.run(&["address"])?, DEPOSIT_MSAT / 1_000)?;
     project.mine(1)?;
     balance_once(&wallet, OWNED_MSAT, "the deposit confirmed", |balance| {
-        matches!(
-            balance.pending.as_slice(),
-            [tender_api::PendingPart::NoChannel { .. }]
-        )
+        balance
+            .pending
+            .iter()
+            .any(|part| matches!(part, tender_api::PendingPart::NoChannel { .. }))
     })?;
 
-    mine_until_the_wallet_closes(&project, &wallet)?;
+    mine_until_the_wallet_closes(&project, &wallet, expiry)?;
     until("the wallet's commitment to be broadcast", WAIT, || {
         close_in_mempool(&project, &channel)
     })?;
@@ -1277,12 +1291,12 @@ fn a_close_with_no_coins_goes_out_when_a_deposit_after_a_restart_confirms()
     const RETRIED: Duration = Duration::from_secs(35);
 
     let (project, mut wallet) = with_a_channel()?;
-    held_send(&project, &wallet)?;
+    let expiry = held_send_expiry(&project, &mut wallet)?;
     let open: tender_api::Balance = wallet.api_get("/balance")?;
     let channel = the_api_channel(&wallet)?;
     project.stop("lsp")?;
 
-    mine_until_the_wallet_closes(&project, &wallet)?;
+    mine_until_the_wallet_closes(&project, &wallet, expiry)?;
     thread::sleep(RETRIED);
     assert!(!close_in_mempool(&project, &channel)?);
     let closed: tender_api::Balance = wallet.api_get("/balance")?;

@@ -496,11 +496,7 @@ impl Project {
     }
 
     /// Waits until the Esplora server serves the block at height `tip` as its last.
-    ///
-    /// # Errors
-    ///
-    /// The server does not catch up within a minute.
-    pub fn esplora_at(&self, tip: &str) -> Result<(), Error> {
+    fn esplora_at(&self, tip: &str) -> Result<(), Error> {
         let esplora = self.port("esplora", 3002)?;
         until(
             "the Esplora server to serve bitcoind's tip",

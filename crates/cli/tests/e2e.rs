@@ -1585,6 +1585,60 @@ fn a_deposit_with_a_channel_is_spliced_in_and_spendable_once_the_lsp_locks_it()
 
 #[test]
 #[ignore = "needs Docker and just images; run with just e2e"]
+fn a_splice_in_confirming_across_a_restart_is_counted_once_it_locks() -> Result<(), Box<dyn Error>>
+{
+    let (project, mut wallet) = with_a_channel()?;
+    let opened = the_channel(&project)?;
+    let opened_txid = funding_txid(&opened)?;
+    let mut events = wallet.subscribe()?;
+    let address = wallet.run(&["address"])?;
+    project.send_to_address(&address, 50_000)?;
+    events.wait_for(&wallet, tender_api::EVENT_ONCHAIN_RECEIVED)?;
+    project.mine(1)?;
+    lsp_at_tip(&project)?;
+    events.wait_past_decision(&wallet, tender_api::EVENT_SPLICE_IN_STARTED)?;
+    let splice_txid = wait_for_mempool_tx(&project, opened_txid)?;
+    let before: tender_api::Balance = wallet.api_get("/balance")?;
+    let [
+        tender_api::PendingPart::Splicing {
+            amount_msat,
+            txid: Some(pending_txid),
+            confirmations: Some(0),
+        },
+    ] = before.pending.as_slice()
+    else {
+        panic!("expected one signed splicing part, got: {before:?}");
+    };
+    assert_eq!(pending_txid, &splice_txid);
+    let splicing_msat = amount_msat.0.0;
+
+    drop(events);
+    wallet.restart(&project, &[])?;
+
+    let mut events = wallet.subscribe()?;
+    let restarted: tender_api::Balance = wallet.api_get("/balance")?;
+    assert_eq!(restarted.spendable_msat.0.0, 49_500_000);
+    assert_eq!(restarted.pending, before.pending);
+    assert!(!restarted.uncounted, "{restarted:?}");
+
+    project.mine(1)?;
+    lsp_at_tip(&project)?;
+    let (confirmed, earlier) = events.wait_past(&wallet, tender_api::EVENT_SPLICE_IN_CONFIRMED)?;
+    assert_eq!(confirmed.path, "/balance");
+    assert_eq!(confirmed.failure, None);
+    assert_eq!(earlier, Vec::<String>::new());
+
+    let after: tender_api::Balance = wallet.api_get("/balance")?;
+    assert_eq!(after.spendable_msat.0.0, 49_500_000 + splicing_msat);
+    assert!(after.pending.is_empty(), "{after:?}");
+    assert!(!after.uncounted, "{after:?}");
+    let spliced = wait_for_spliced_channel(&project, opened_txid)?;
+    assert_eq!(funding_txid(&spliced)?, splice_txid);
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs Docker and just images; run with just e2e"]
 fn a_deposit_before_any_channel_is_spliced_in_after_the_first_receive() -> Result<(), Box<dyn Error>>
 {
     let msat = |v| tender_api::MsatString(tender_core::amount::Msat(v));

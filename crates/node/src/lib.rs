@@ -3061,6 +3061,90 @@ mod tests {
     }
 
     #[test]
+    fn a_start_passes_over_an_unreadable_splice_in_record_and_balance_shows_uncounted() {
+        use ldk_node::UserSpliceId;
+        use tender_core::fee_rate::FeeRate;
+
+        use crate::kv::{SpliceInRecord, SpliceInRecordState};
+
+        let esplora = StubEsplora::start();
+        let settings = Settings {
+            esplora_url: esplora.url().parse().unwrap(),
+            log: LogSink::Facade,
+            rgs_url: "http://127.0.0.1:1".parse().unwrap(),
+            ..settings()
+        };
+        let memory = Arc::new(Memory::default());
+        memory
+            .write(
+                kv::PRIMARY,
+                kv::META_SECONDARY,
+                kv::SCHEMA_VERSION_KEY,
+                kv::SchemaVersion {
+                    version: kv::SCHEMA_VERSION,
+                    network: Network::Regtest,
+                }
+                .encode(),
+            )
+            .unwrap();
+        let unreadable_key = kv::user_splice_id_key(UserSpliceId(1));
+        let unreadable = vec![kv::RECORD_VERSION + 1, 0];
+        memory
+            .write(
+                kv::PRIMARY,
+                kv::SPLICE_INS_SECONDARY,
+                &unreadable_key,
+                unreadable.clone(),
+            )
+            .unwrap();
+        let orphan = SpliceInRecord {
+            user_splice_id: UserSpliceId(2),
+            rate: FeeRate::from_sat_per_kwu(500),
+            contribution: None,
+            state: SpliceInRecordState::Negotiating,
+        };
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_, kv) = SharedStore::pair(PaginatedKVStoreSyncWrapper(Arc::clone(&memory)));
+        runtime.block_on(async {
+            kv.write_splice_in(&orphan).await.unwrap();
+            let wallet = Wallet::start_with_store(
+                &settings,
+                vector(),
+                PaginatedKVStoreSyncWrapper(Arc::clone(&memory)),
+                runtime.handle().clone(),
+                unexpected_fail_stop,
+            )
+            .await
+            .unwrap();
+            let report = wallet.balance().await.unwrap();
+            assert!(report.uncounted, "{report:?}");
+            assert_eq!(report.pending, Vec::new());
+            // Fails if the record ended the event loop.
+            wallet.stop().await.unwrap();
+        });
+        // The repair ran on past the unreadable record to the orphan.
+        assert_eq!(
+            memory
+                .keys(kv::PRIMARY, kv::SPLICE_INS_SECONDARY)
+                .into_iter()
+                .map(|(_, key)| key)
+                .collect::<Vec<_>>(),
+            std::slice::from_ref(&unreadable_key)
+        );
+        assert_eq!(
+            memory
+                .read(kv::PRIMARY, kv::SPLICE_INS_SECONDARY, &unreadable_key)
+                .unwrap(),
+            unreadable
+        );
+    }
+
+    #[test]
     fn a_start_with_a_hosts_store_surfaces_repair_error_before_start() {
         struct FailOpenInvoicesList(Arc<Memory>);
 

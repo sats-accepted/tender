@@ -65,8 +65,8 @@ pub enum Action {
     Fail,
     /// Lets the call reach the store, then fails it whatever the store answered.
     FailAfter,
-    /// Holds the call: it writes `<gate>.parked` in the plan's directory, then waits for
-    /// `<gate>.release`, which holds `call` to let it reach the store or anything else to fail it.
+    /// Holds the call: it writes `<gate>.parked` in the plan's directory, then waits for text in
+    /// `<gate>.release`: `call` lets it reach the store, anything else fails it.
     Gate(String),
 }
 
@@ -289,8 +289,9 @@ fn held(dir: &Path, gate: &str) -> io::Result<oneshot::Receiver<Release>> {
                     return;
                 }
                 match std::fs::read_to_string(&file) {
-                    Ok(read) => break read,
-                    Err(_) => std::thread::sleep(POLL),
+                    // A writer creates the file before it writes to it.
+                    Ok(read) if !read.is_empty() => break read,
+                    Ok(_) | Err(_) => std::thread::sleep(POLL),
                 }
             };
             let _ = release.send(if read.trim() == "call" {
@@ -559,6 +560,38 @@ mod tests {
             assert_eq!(written.is_ok(), release == "call", "{gate}: {written:?}");
             assert_eq!(memory.read("payments", "", key).is_ok(), release == "call");
         }
+    }
+
+    #[test]
+    fn a_gate_waits_while_its_release_file_is_empty() {
+        let dir = TempDataDir::new("faults-empty");
+        std::fs::create_dir_all(dir.0.as_ref()).unwrap();
+        let release = dir.0.file("empty.release");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&release)
+            .status()
+            .unwrap();
+        assert!(made.success(), "{made}");
+        let memory = Arc::new(Memory::default());
+        let faulty = store(
+            &memory,
+            vec![rule(Op::Write, None, 1, Action::Gate("empty".to_string()))],
+            Some(dir.0.as_ref().to_path_buf()),
+        );
+        let runtime = runtime();
+        let call = runtime.spawn(async move { faulty.write("payments", "", "k", vec![1]).await });
+        // Opening a FIFO to write blocks until the gate opens it to read (fifo(7)).
+        let empty = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&release)
+            .unwrap();
+        let next = dir.0.file("empty.next");
+        std::fs::write(&next, "call").unwrap();
+        std::fs::rename(&next, &release).unwrap();
+        // The gate's pending read now ends with nothing read.
+        drop(empty);
+        runtime.block_on(call).unwrap().unwrap();
+        assert_eq!(memory.read("payments", "", "k").unwrap(), [1]);
     }
 
     /// The names of this process's threads, as Linux lists them.

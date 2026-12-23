@@ -254,24 +254,24 @@ where
 
 /// What a validated stream event means to a follower of a resource.
 #[derive(Debug, Eq, PartialEq)]
-enum Seen<A> {
+enum Seen<A, End> {
     /// About it, and ends nothing.
     Aside(A),
     /// About it, and may have ended it.
     Ending,
+    /// About it, and ends it as this unless a read finds another end.
+    Final(End),
     /// The stream fell behind, so events about it may be gone.
     Lagged,
     Other,
 }
 
-fn seen_invoice(event: StreamEvent, path: &str) -> Seen<Failure> {
+fn seen_invoice(event: StreamEvent, path: &str) -> Seen<Failure, InvoiceEnd> {
     match event {
-        StreamEvent::InvoiceExpired { path: event_path }
-        | StreamEvent::InvoicePaid { path: event_path }
-            if event_path == path =>
-        {
-            Seen::Ending
+        StreamEvent::InvoiceExpired { path: event_path } if event_path == path => {
+            Seen::Final(InvoiceEnd::Expired)
         }
+        StreamEvent::InvoicePaid { path: event_path } if event_path == path => Seen::Ending,
         StreamEvent::InvoicePaymentFailed {
             path: event_path,
             failure,
@@ -286,7 +286,7 @@ fn seen_invoice(event: StreamEvent, path: &str) -> Seen<Failure> {
     }
 }
 
-fn seen_payment(event: StreamEvent, path: &str) -> Seen<Infallible> {
+fn seen_payment(event: StreamEvent, path: &str) -> Seen<Infallible, PaymentEnd> {
     match event {
         StreamEvent::Lagged => Seen::Lagged,
         StreamEvent::PaymentFailed {
@@ -308,17 +308,17 @@ fn seen_payment(event: StreamEvent, path: &str) -> Seen<Infallible> {
 
 /// What a follower got from the event stream.
 #[derive(Debug, Eq, PartialEq)]
-enum Received<A> {
+enum Received<A, End> {
     /// The stream ended or broke unlagged, as it does when the daemon stops.
     Ended,
-    Seen(Seen<A>),
+    Seen(Seen<A, End>),
 }
 
 /// What `next` from the stream is to a follower reading with `classify`; a daemon away is `Ended`.
-fn received<A>(
+fn received<A, End>(
     next: Result<Option<StreamEvent>, ClientError>,
-    classify: impl Fn(StreamEvent) -> Seen<A>,
-) -> Result<Received<A>, ClientError> {
+    classify: impl Fn(StreamEvent) -> Seen<A, End>,
+) -> Result<Received<A, End>, ClientError> {
     match next {
         Err(error) if error.unavailable() => Ok(Received::Ended),
         Err(error) => Err(error),
@@ -329,9 +329,11 @@ fn received<A>(
 
 /// What a follower does next.
 #[derive(Debug, Eq, PartialEq)]
-enum Step<A> {
+enum Step<A, End> {
     /// Pass it to the caller, then read the stream on.
     Aside(A),
+    /// Read the resource again, which ends as this unless the read finds another end.
+    Final(End),
     /// Read the resource again.
     Read,
     /// Subscribe again, once `after` has passed if it is given, then read the resource.
@@ -340,24 +342,47 @@ enum Step<A> {
     Wait,
 }
 
-fn step<A>(received: Received<A>) -> Step<A> {
+fn step<A, End>(received: Received<A, End>) -> Step<A, End> {
     match received {
         // A stopping daemon ends each new stream at once; pausing keeps that from spinning.
         Received::Ended => Step::Resubscribe { after: Some(RETRY) },
         Received::Seen(Seen::Aside(found)) => Step::Aside(found),
         // A send failed and tried again reads as pending, and its next event wakes the follower.
         Received::Seen(Seen::Ending) => Step::Read,
+        Received::Seen(Seen::Final(end)) => Step::Final(end),
         Received::Seen(Seen::Lagged) => Step::Resubscribe { after: None },
         Received::Seen(Seen::Other) => Step::Wait,
     }
 }
 
-/// Follows a resource on `events` until a read via `read`, judged by `ended`, finishes it,
-/// returning that outcome.
+/// The daemon's events as a follower takes them.
+trait Stream {
+    async fn next(&mut self) -> Result<Option<StreamEvent>, ClientError>;
+    /// Subscribes again, waiting out a daemon that is away.
+    async fn resubscribe(&mut self) -> Result<(), ClientError>;
+}
+
+struct Subscribed<'a> {
+    client: &'a Client,
+    events: Events,
+}
+
+impl Stream for Subscribed<'_> {
+    async fn next(&mut self) -> Result<Option<StreamEvent>, ClientError> {
+        self.events.next().await
+    }
+
+    async fn resubscribe(&mut self) -> Result<(), ClientError> {
+        self.events = waiting_out(|| self.client.events()).await?;
+        Ok(())
+    }
+}
+
+/// Follows a resource on `events` until a read via `read`, judged by `ended`, finishes it or
+/// an event names its end, returning that outcome; a read's outcome wins over the event's.
 async fn follow<A, T, End, F>(
-    client: &Client,
-    mut events: Events,
-    classify: impl Fn(StreamEvent) -> Seen<A>,
+    mut events: impl Stream,
+    classify: impl Fn(StreamEvent) -> Seen<A, End>,
     mut read: impl FnMut() -> F,
     ended: impl Fn(T) -> Option<End>,
     mut aside: impl FnMut(A),
@@ -366,28 +391,31 @@ where
     F: Future<Output = Result<T, ClientError>>,
 {
     loop {
-        match step(received(events.next().await, &classify)?) {
+        let named = match step(received(events.next().await, &classify)?) {
             Step::Aside(found) => {
                 aside(found);
                 continue;
             }
-            Step::Read => {}
+            Step::Final(end) => Some(end),
+            Step::Read => None,
             Step::Resubscribe { after } => {
                 if let Some(pause) = after {
                     tokio::time::sleep(pause).await;
                 }
                 // Subscribed before the read, so a change between the two is not missed.
-                events = waiting_out(|| client.events()).await?;
+                events.resubscribe().await?;
+                None
             }
             Step::Wait => continue,
-        }
+        };
         let resource = waiting_out(&mut read).await?;
-        if let Some(done) = ended(resource) {
+        if let Some(done) = ended(resource).or(named) {
             return Ok(done);
         }
     }
 }
 
+#[derive(Debug, Eq, PartialEq)]
 enum InvoiceEnd {
     Expired,
     Paid(Paid),
@@ -427,8 +455,7 @@ async fn receive(client: &Client, request: &InvoiceRequest) -> Result<Paid, Box<
         &mut interrupts,
         stopped,
         follow(
-            client,
-            events,
+            Subscribed { client, events },
             |event| seen_invoice(event, &path),
             || client.invoice(&path),
             |invoice: Invoice| match invoice.state {
@@ -554,8 +581,7 @@ async fn pay(
         &mut interrupts,
         stopped,
         follow(
-            client,
-            events,
+            Subscribed { client, events },
             |event| seen_payment(event, &path),
             || client.payment(&path),
             payment_end,
@@ -1243,7 +1269,7 @@ mod tests {
         }
     }
 
-    fn payment(next: Result<Option<StreamEvent>, ClientError>) -> Received<Infallible> {
+    fn payment(next: Result<Option<StreamEvent>, ClientError>) -> Received<Infallible, PaymentEnd> {
         received(next, |event| seen_payment(event, "/payments/07")).unwrap()
     }
 
@@ -1276,23 +1302,88 @@ mod tests {
     #[test]
     fn an_ended_stream_resubscribes_after_a_pause_and_a_lag_at_once() {
         assert_eq!(
-            step::<Infallible>(Received::Ended),
+            step::<Infallible, PaymentEnd>(Received::Ended),
             Step::Resubscribe { after: Some(RETRY) }
         );
         assert_eq!(
-            step::<Infallible>(Received::Seen(Seen::Lagged)),
+            step::<Infallible, PaymentEnd>(Received::Seen(Seen::Lagged)),
             Step::Resubscribe { after: None }
         );
     }
 
     #[test]
     fn an_event_that_may_end_it_reads_it_at_once_and_another_waits() {
-        assert_eq!(step::<Infallible>(Received::Seen(Seen::Ending)), Step::Read);
-        assert_eq!(step::<Infallible>(Received::Seen(Seen::Other)), Step::Wait);
+        assert_eq!(
+            step::<Infallible, PaymentEnd>(Received::Seen(Seen::Ending)),
+            Step::Read
+        );
+        assert_eq!(
+            step::<Infallible, PaymentEnd>(Received::Seen(Seen::Other)),
+            Step::Wait
+        );
     }
 
     #[test]
     fn an_aside_is_passed_on() {
-        assert_eq!(step(Received::Seen(Seen::Aside(7))), Step::Aside(7));
+        assert_eq!(
+            step::<_, PaymentEnd>(Received::Seen(Seen::Aside(7))),
+            Step::Aside(7)
+        );
+    }
+
+    /// A stream of these events, then an error that ends a follow still waiting.
+    struct Sent(std::vec::IntoIter<StreamEvent>);
+
+    impl Stream for Sent {
+        fn next(&mut self) -> impl Future<Output = Result<Option<StreamEvent>, ClientError>> {
+            let spent = || connect(io::ErrorKind::PermissionDenied);
+            std::future::ready(self.0.next().map(Some).ok_or_else(spent))
+        }
+
+        fn resubscribe(&mut self) -> impl Future<Output = Result<(), ClientError>> {
+            std::future::ready(Ok(()))
+        }
+    }
+
+    /// Follows the invoice at `/invoices/07` over its expiry at `path`, a read giving `read`.
+    async fn follow_expiry(
+        path: &str,
+        read: Option<InvoiceEnd>,
+    ) -> Result<InvoiceEnd, Box<dyn Error>> {
+        let data = format!(r#"{{"path":"{path}"}}"#);
+        let event = parse_event("invoice_expired", &data).unwrap();
+        let mut read = Some(read);
+        follow(
+            Sent(vec![event].into_iter()),
+            |event| seen_invoice(event, "/invoices/07"),
+            move || std::future::ready(Ok(read.take().expect("one read"))),
+            |end| end,
+            |_| {},
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn an_invoice_read_open_after_its_expired_event_ends_as_expired() {
+        let end = follow_expiry("/invoices/07", None).await;
+        assert_eq!(end.unwrap(), InvoiceEnd::Expired);
+    }
+
+    #[tokio::test]
+    async fn an_invoice_read_paid_after_its_expired_event_ends_as_paid() {
+        let paid = Paid {
+            received: Msat(1_000),
+            withheld: Msat(0),
+        };
+        let end = follow_expiry("/invoices/07", Some(InvoiceEnd::Paid(paid))).await;
+        assert_eq!(end.unwrap(), InvoiceEnd::Paid(paid));
+    }
+
+    #[tokio::test]
+    async fn another_invoices_expired_event_does_not_end_a_follow() {
+        let end = follow_expiry("/invoices/08", None).await;
+        let error = end.unwrap_err();
+        let error = error.downcast_ref::<ClientError>();
+        assert!(error.is_some_and(|error| !error.unavailable()), "{error:?}");
     }
 }

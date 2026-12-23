@@ -430,15 +430,17 @@ are in spec 06.
   send whose store failed before LDK had it answers `500 record-failed`,
   with nothing in flight. Before a text's sends are looked up, a fail-stopped
   node answers `503`, so a text repeating a pending send gets no `409`.
-- CLI `receive` prints the invoice and the most the LSP may withhold from
-  its payment, then follows the stream until the invoice is paid or
-  expires, printing each failed payment. CLI `pay` follows its send until
-  it settles; to an address, until its transaction is broadcast or it fails
-  (spec 03, The CLI). A `pay` answered with the send the wallet already
-  made to the invoice reads it at once, as no event is replayed for one
-  that has ended, and follows it while it is pending; one answered with a
-  send to another invoice its text names stops there, naming both. Ctrl-C
-  stops the CLI following; the invoice stays open and the send goes on.
+- CLI `receive` prints the invoice and the most the LSP may withhold
+  from its payment, then follows the stream until the invoice is paid or
+  expires, printing each failed payment; like the library (below), it
+  ends as expired on `invoice_expired` if its read still says open. CLI
+  `pay` follows its send until it settles; to an address, until its
+  transaction is broadcast or it fails (spec 03, The CLI). A `pay`
+  answered with the send the wallet already made to the invoice reads it
+  at once, as no event is replayed for one that has ended, and follows
+  it while it is pending; one answered with a send to another invoice
+  its text names stops there, naming both. Ctrl-C stops the CLI
+  following; the invoice stays open and the send goes on.
 - The library follows an invoice or a send to its end for a surface that
   embeds it, as the CLI does over the event stream. It subscribes before
   its first read, and reads again after each event that may have ended it,

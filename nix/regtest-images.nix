@@ -63,7 +63,12 @@ let
   };
 
   images = {
-    BITCOIND = image "bitcoind" "bitcoind" [ pkgs.bitcoind ] { };
+    # sh and sleep run the miner's loop.
+    BITCOIND = image "bitcoind" "bitcoind" [
+      pkgs.bitcoind
+      pkgs.bash
+      pkgs.coreutils
+    ] { };
     ESPLORA = image "esplora" "electrs" [ (import ./esplora.nix { inherit pkgs; }) ] { };
     # cat hands the harness a node's macaroon and certificate.
     LDK_SERVER = image "ldk-server" "ldk-server" [

@@ -112,13 +112,19 @@ just e2e-faults # scenarios that fail or hold store calls, against a tenderd bui
 To drive a wallet by hand on a regtest network of its own:
 
 ```sh
-just net-up            # bitcoind, an Esplora server, the LSP, a payer, an RGS server
+just net-up 30         # bitcoind, an Esplora server, the LSP, a payer, an RGS server, a miner
 just tenderd init      # create a wallet, once
 just tenderd           # run the daemon, until Ctrl-C
 just tender balance    # in another shell
 just web               # serve the web page; open the link it prints
+just net-pay '<text>'  # pay an invoice, as its QR code or the page gives it
+just net-pay '<address>' 50000  # pay an on-chain address, in sats
 just net-down
 ```
+
+`net-up 30` mines a block every 30 seconds. `just net-up` alone runs no miner,
+and removes one already running; `just net-mine` mines by hand. Keep the text
+for `net-pay` in single quotes: a `?` in it is a glob to the shell.
 
 The recipes set `TENDER_NETWORK=regtest`. Outside them, `tenderd` and its
 `init`, `restore` and `show-seed` take the network as `--network` (or

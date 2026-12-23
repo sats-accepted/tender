@@ -2,15 +2,20 @@
 //! until taken down, with the wallet's settings for it. The recipes `net-*`, `tender` and
 //! `tenderd` drive it.
 
+mod payable;
+
 use std::error::Error;
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use tender_regtest::Project;
+use payable::Payable;
+use tender_regtest::{Payment, Project};
 
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.regtest/net");
-const USAGE: &str = "usage: tender-regtest up | down | env | mine [blocks] | fund <node> <sats> \
-                     | cli <node> <args...> | bitcoin-cli <args...>";
+const USAGE: &str = "usage: tender-regtest up [seconds] | down | env | mine [blocks] \
+                     | pay <invoice or address> [sats] | fund <node> <sats> | cli <node> <args...> \
+                     | bitcoin-cli <args...>";
 
 fn state() -> PathBuf {
     [ROOT, "net.env"].iter().collect()
@@ -29,10 +34,47 @@ fn number<T: std::str::FromStr<Err = std::num::ParseIntError>>(
         .map_err(|error| format!("{what} {input:?} is not a number: {error}"))
 }
 
+/// Pays what `text` holds as a customer would: an invoice from the payer node, an address
+/// from the harness's wallet.
+fn pay(text: &str, sats: Option<&str>) -> Result<(), Box<dyn Error>> {
+    let sats = sats.map(|sats| number::<u64>("sats", sats)).transpose()?;
+    match (text.parse::<Payable>()?, sats) {
+        (Payable::Address(address), Some(sats)) => {
+            let txid = Project::open(&state())?.send_to_address(&address, sats)?;
+            println!("sent {sats} sats in {txid}");
+            println!("it needs a block: from the miner (just net-up <seconds>), or just net-mine");
+        }
+        (Payable::Address(_), None) => {
+            return Err(
+                "an address names no amount to pay; give it in sats: just net-pay '<text>' <sats>"
+                    .into(),
+            );
+        }
+        (Payable::Invoice(invoice), None) => match Project::open(&state())?.pay(&invoice)? {
+            Payment::Failed { reason } => {
+                let reason = reason.as_deref().unwrap_or("no reason given");
+                return Err(format!("the payment failed: {reason}").into());
+            }
+            Payment::Succeeded => println!("the payment succeeded"),
+        },
+        (Payable::Invoice(_), Some(_)) => {
+            return Err("sats goes with an address only; an invoice is paid as it is".into());
+        }
+    }
+    Ok(())
+}
+
 fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
-        ["up"] => {
+        ["up", every @ ..] => {
+            let every = match every {
+                [] => None,
+                [seconds] => Some(seconds.parse::<NonZeroU32>().map_err(|error| {
+                    format!("{seconds:?} is not a whole number of seconds above zero: {error}")
+                })?),
+                _ => return Err(USAGE.into()),
+            };
             let (project, fresh) = Project::person(&state())?;
             let lsp_id = project.lsp_id()?;
             if fresh {
@@ -42,6 +84,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
             }
             // Holds no state of its own, so every up starts it or leaves it running.
             project.serve_gossip(&lsp_id)?;
+            project.mine_every(every)?;
             println!("LSP {lsp_id} at {}", project.port("lsp", 9735)?);
             println!("Esplora http://{}", project.port("esplora", 3002)?);
             println!("RGS http://{}", project.port("rgs", 8080)?);
@@ -85,6 +128,8 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         }
         ["mine"] => Project::open(&state())?.mine(1)?,
         ["mine", blocks] => Project::open(&state())?.mine(number("blocks", blocks)?)?,
+        ["pay", text] => pay(text, None)?,
+        ["pay", text, sats] => pay(text, Some(sats))?,
         ["fund", node, sats] => Project::open(&state())?.fund(node, number("sats", sats)?)?,
         ["bitcoin-cli", rest @ ..] => println!("{}", Project::open(&state())?.bitcoin_cli(rest)?),
         ["cli", node, rest @ ..] => {

@@ -1,7 +1,7 @@
-# One regtest network: bitcoind, an Esplora server, the LSP, a payer and an RGS server. A test or
-# a person runs a copy as a project of its own (`docker compose -p`); services keep their usual
-# ports inside it, and what the wallet on the host reaches is published on 127.0.0.1 at ports
-# Docker picks. Images and their tags come from images.env, which `just
+# One regtest network: bitcoind, an Esplora server, the LSP, a payer and an RGS server, and for
+# a person who asks, a miner. A test or a person runs a copy as a project of its own (`docker
+# compose -p`); services keep their usual ports inside it, and what the wallet on the host reaches
+# is published on 127.0.0.1 at ports Docker picks. Images and their tags come from images.env, which `just
 # images` writes; every compose call on a project needs it and the labels' variables.
 #
 #   wallet (host) ── lsp ── payer
@@ -41,6 +41,26 @@ services:
       test: [CMD, bitcoin-cli, -regtest, -rpcuser=harness, -rpcpassword=harness, getblockchaininfo]
       interval: 1s
       retries: 30
+
+  # A block every TENDER_MINE_EVERY seconds to the harness's wallet, for a person driving the
+  # network by hand; the harness starts it after the bootstrap made that wallet (Project::mine_every).
+  miner:
+    image: ${BITCOIND_IMAGE:?run just images}
+    labels: *labels
+    profiles: [miner]
+    environment: { EVERY: "${TENDER_MINE_EVERY:-}" }
+    # No set -e: a failed attempt logs bitcoin-cli's error and the next one still runs.
+    entrypoint:
+      - sh
+      - -c
+      - |
+        cli() { bitcoin-cli -regtest -rpcconnect=bitcoind -rpcuser=harness -rpcpassword=harness "$$@"; }
+        while sleep "$$EVERY"; do
+          address=$$(cli -rpcwallet=harness getnewaddress) && cli generatetoaddress 1 "$$address"
+        done
+    # sh as PID 1 ignores SIGTERM.
+    stop_signal: SIGKILL
+    depends_on: { bitcoind: { condition: service_healthy } }
 
   # The wallet's chain source. --jsonrpc-import: bitcoind's block files are in another
   # container. It has no healthcheck: it serves only once bitcoind leaves initial block download,

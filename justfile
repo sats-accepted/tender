@@ -429,9 +429,10 @@ e2e-clean which="":
         if [ "$held" = 0 ] && older "$started" 60; then docker network rm "$network" > /dev/null || true; fi
     done
 
-# Start this checkout's own regtest network in Docker, LSP and payer connected and the RGS server on their gossip, until net-down; `just tenderd init` once then creates its wallet
-net-up: images
-    cargo run -q -p tender-regtest -- up
+# Start this checkout's own regtest network in Docker, LSP and payer connected and the RGS server on their gossip, until net-down; `just tenderd init` once then creates its wallet. With seconds, a miner makes a block that often; without, any miner is removed
+[positional-arguments]
+net-up *seconds: images
+    cargo run -q -p tender-regtest -- up "$@"
 
 # Take this checkout's network down for good, with the wallet's state on it
 net-down:
@@ -440,6 +441,11 @@ net-down:
 # Mine blocks on this checkout's network
 net-mine blocks="1":
     cargo run -q -p tender-regtest -- mine {{quote(blocks)}}
+
+# Pay a quoted invoice from the payer, or a quoted address from the harness's wallet, which takes sats and needs a block
+[positional-arguments]
+net-pay text *sats:
+    cargo run -q -p tender-regtest -- pay "$@"
 
 # Send a node (lsp or payer) on-chain sats and confirm them
 net-fund node sats:

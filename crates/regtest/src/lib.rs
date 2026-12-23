@@ -7,9 +7,10 @@ use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::io::Write;
 use std::net::{SocketAddr, TcpStream};
+use std::num::NonZeroU32;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus};
+use std::process::{Command, ExitStatus, Output};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 use std::{fs, io};
@@ -117,6 +118,13 @@ impl Kind {
             Self::Test => "test",
         }
     }
+}
+
+/// How the payer's payment ended.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Payment {
+    Failed { reason: Option<String> },
+    Succeeded,
 }
 
 /// A running regtest network of its own, in a slot.
@@ -442,23 +450,39 @@ impl Project {
     ///
     /// The command fails or does not print JSON.
     pub fn node(&self, node: &str, args: &[&str]) -> Result<Value, Error> {
-        // The CLI defaults to the config's 0.0.0.0, which the certificate does not name.
-        let base = [
-            "exec",
-            "-T",
-            node,
-            "ldk-server-cli",
-            "-c",
-            "/config.toml",
-            "-b",
-            "localhost:3536",
-        ];
-        let output = self.compose(&[&base[..], args].concat())?;
+        let output = self.compose(&[&node_cli(node)[..], args].concat())?;
         serde_json::from_str(&output).map_err(|source| Error::Json {
             command: format!("{node} {}", args.join(" ")),
             output,
             source,
         })
+    }
+
+    /// Has the payer pay the BOLT11 `invoice` and waits up to a minute for how it ends.
+    ///
+    /// # Errors
+    ///
+    /// The payer refuses the invoice, or the payment has not ended within the minute.
+    pub fn pay(&self, invoice: &str) -> Result<Payment, Error> {
+        // Only the event `--wait` prints carries the reason: LDK Node does not store it.
+        let pay = ["pay", invoice, "--wait", "--wait-timeout", "60"];
+        let args = [&node_cli("payer")[..], &pay].concat();
+        let (mut command, line) = self.compose_command(&[], &args);
+        let output = output(&mut command, &line)?;
+        // ldk-server-cli exits 2 for a failed payment, and for a usage error, which prints no
+        // event (`ldk-server-cli/src/event_wait.rs` at 3c4a656).
+        match (
+            output.status.code(),
+            serde_json::from_slice::<Value>(&output.stdout),
+        ) {
+            (Some(2), Ok(event)) => Ok(Payment::Failed {
+                reason: event
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+            }),
+            _ => succeeded(&output, line).map(|_| Payment::Succeeded),
+        }
     }
 
     /// Kills `service`'s container, which stays down.
@@ -489,7 +513,13 @@ impl Project {
     ///
     /// bitcoin-cli fails, or the server does not catch up within a minute.
     pub fn bootstrap(&self) -> Result<(), Error> {
-        self.bitcoin_cli(&["createwallet", "harness"])?;
+        // Loaded again if bitcoind restarts, for the miner and a person's sends.
+        let wallet = [
+            "createwallet",
+            "wallet_name=harness",
+            "load_on_startup=true",
+        ];
+        self.bitcoin_cli(&[&["-named"][..], &wallet].concat())?;
         self.mine(101)?;
         let tip = self.bitcoin_cli(&["getblockcount"])?;
         self.esplora_at(&tip)
@@ -654,6 +684,25 @@ impl Project {
         self.mine(6)
     }
 
+    /// Has the miner make a block every `every` seconds, or removes it. It mines to the
+    /// harness's wallet, so call it after `bootstrap`.
+    ///
+    /// # Errors
+    ///
+    /// Docker fails.
+    pub fn mine_every(&self, every: Option<NonZeroU32>) -> Result<(), Error> {
+        match every {
+            None => self
+                .compose(&["rm", "--stop", "--force", "miner"])
+                .map(drop),
+            Some(seconds) => self.start(
+                &[("TENDER_MINE_EVERY", &seconds.to_string())],
+                &["--no-deps", "miner"],
+                1,
+            ),
+        }
+    }
+
     /// Removes the project's containers and volumes. With the compose file, `down` leaves out the
     /// services of a profile that is not active, the RGS server's among them.
     fn down(&self) -> Result<String, Error> {
@@ -668,6 +717,12 @@ impl Project {
     }
 
     fn compose_with(&self, env: &[(&str, &str)], args: &[&str]) -> Result<String, Error> {
+        let (mut command, line) = self.compose_command(env, args);
+        run(&mut command, &line)
+    }
+
+    /// The compose call for `args` with `env` added, and the line that shows it.
+    fn compose_command(&self, env: &[(&str, &str)], args: &[&str]) -> (Command, String) {
         let mut command = Command::new("docker");
         command
             .args(["compose", "-f", COMPOSE, "-p", &self.name])
@@ -679,7 +734,7 @@ impl Project {
             .flat_map(|&(key, value)| [key, "=", value, " "])
             .collect();
         let line = format!("{env}docker compose -p {} {}", self.name, args.join(" "));
-        run(&mut command, &line)
+        (command, line)
     }
 }
 
@@ -777,17 +832,40 @@ fn random_name() -> String {
     )
 }
 
+/// The `exec` arguments that run ldk-server-cli against `node`.
+fn node_cli(node: &str) -> [&str; 8] {
+    // The CLI defaults to the config's 0.0.0.0, which the certificate does not name.
+    [
+        "exec",
+        "-T",
+        node,
+        "ldk-server-cli",
+        "-c",
+        "/config.toml",
+        "-b",
+        "localhost:3536",
+    ]
+}
+
 /// Runs `command`, which `line` shows, and returns what it printed.
 fn run(command: &mut Command, line: &str) -> Result<String, Error> {
-    let output = command.output().map_err(|source| Error::Spawn {
+    succeeded(&output(command, line)?, line.to_string())
+}
+
+fn output(command: &mut Command, line: &str) -> Result<Output, Error> {
+    command.output().map_err(|source| Error::Spawn {
         command: line.to_string(),
         source,
-    })?;
+    })
+}
+
+/// What `command` printed, if it succeeded.
+fn succeeded(output: &Output, command: String) -> Result<String, Error> {
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     } else {
         Err(Error::Failed {
-            command: line.to_string(),
+            command,
             status: output.status,
             stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
         })

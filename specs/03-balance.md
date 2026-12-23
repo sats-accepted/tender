@@ -684,7 +684,9 @@ can already read the deposit and raise its `splice_in_held` or
 | An on-chain sync reads a backend that has not seen the wallet's broadcast splice yet (a load-balanced Esplora whose replicas lag), evicting it | Its spent coins are listed again, still locked. `uncounted` is falsely true while the splice has locked and its coins are listed that way, until a later sync makes the splice canonical again; one in the same second as the eviction does not (Evidence) | The wallet's, in the channel once the splice locks; the coins stay locked meanwhile |
 | The daemon restarts while a locked splice is evicted that way | The coins stay locked across the restart: the splice's round is on record as their owner until it is 6 blocks deep (Evidence). `uncounted` stays falsely true as above | The wallet's, in the channel |
 | A store write of the wallet's lock owners, of the locks an owner change moved, or of the wallet's pending changes before a retirement fails or is abandoned (known limitation) | LDK Node stops itself, as it does for a payment write whose outcome is unknown: after it no lock moves, no coin selection starts, and a selection that was running keeps its locks, since the write may have landed. The next start reads the owners again. A store fault that persists stops every start | The wallet's; each coin keeps the lock the last completed write gave it |
-| The wallet's lock-owner record cannot be read at start: a failed store read, a corrupt record, or an `Owner` variant the running revision does not know, as after a rollback (known limitation) | LDK Node starts, keeps every lock and writes no owner. It refuses every splice the wallet has a share in: a splice-in as it starts, with no event, its coins staying in `pending`; a splice-out before signing, by cancelling it, so its send ends `failed` (Evidence). Lightning payments go on. A failed read clears at a start that reads the record. A record that cannot be decoded stays so until a revision that decodes it runs, or for good if it is corrupt. Only log lines report it, and nothing in the wallet repairs it (Open Questions) | The wallet's, on chain, and in the channel for a splice-out |
+| A store read of the lock-owner record or of its marker fails at start | The node does not start: the build fails with `BuildError::ReadFailed`, nothing is written and every lock stays. A supervisor's restart tries again, and a store fault that persists stops every start (Evidence) | The wallet's, on chain, and in the channel |
+| The lock-owner record is lost: deleted beside its marker, damaged, or holding an `Owner` variant the running revision does not know, as after a rollback (known limitation) | LDK Node rebuilds it from the locks, each locked coin held for a reason unknown, and splices work again from that start: the rounds LDK lists get their coins back and can be signed, as can their fee bumps. A held coin is unlocked only once a transaction spending it is 6 blocks deep, which for some never happens: a reservation or negotiation the restart dropped (the likeliest), a round signed and then abandoned, a live round abandoned after the rebuild, a coin of a replaced round that the promoted one does not spend, a round of a closed channel that never confirms, a promoted round that never confirms, a failed channel open, or a lock whose owner was never written. A coin held for good stays held through later rollbacks. A force-close that needs fees can still spend a held coin (Evidence) | The wallet's, on chain; for a coin a promoted splice spends, in the channel. Spending a held coin from the seed while a signed round can still confirm can invalidate the channel's funding |
+| The lock-owner record and its marker are both gone, or the record decodes but does not cover the locks: an older version that keeps no record ran on the store and locked coins in between, or damage changed an outpoint and nothing else (known limitation) | Nothing detects either. The start can free the coin of a promoted splice that has yet to confirm, so that another spend of it can invalidate the channel's funding (Evidence) | The channel's funds, both sides' balances, are at risk if the coin is spent again |
 | The LSP's LDK Node, on a revision with the lock-owner record, stops cleanly while its LSPS2 buy loop or its broadcast loop is inside any armed write: the lock owners or the locks an owner change moved, for a splice it serves or a channel open it broadcasts (LSP-side; unreachable for the wallet, which serves no buys and opens no channel) | The stop drops the write mid-flight, so the node records an unknown outcome and fail-stops: that `Node` object cannot start again (Evidence). The store is left as a crash at that point leaves it, and a rebuild, which every process start is, recovers. The wallet's own node reaches the same end only through a write slower than its stop waits: its owner-retirement task is aborted once 5 s pass with no task finishing, and its event handler after 30 s (LDK Node `src/runtime.rs:207-232`, `src/config.rs:206-209`), so `tenderd` exits 74 instead of 0 and the restart recovers | The LSP's, on chain, locked as the last completed write left them |
 | A sync drops the parent of a coin the wallet signed into a splice from its view between the signing and its record, or before a start adopts the splice | The record takes every coin LDK Node signed, whatever the view says, so the coin stays locked until the splice or a conflicting spend is 6 blocks deep (Evidence) | The wallet's, in the channel once the splice locks |
 | LDK reloads an older signing session for a coin the wallet has since committed to another channel or a channel open (unreachable while the wallet has one channel and opens none) | LDK Node checks every input against the other owners again, refuses to sign and cancels the splice, so no second spend leaves the node. The coin stays locked by both owners until both have retired (Evidence) | The wallet's, on chain |
@@ -1094,37 +1096,42 @@ whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
     evicts every expected txid missing from a script's history
     (`crates/esplora/src/async_ext.rs:448-480` at bdk `1028b3f`). Its inputs
     are then listed again, still locked (Failure Modes).
-- Read on 2026-12-22 at LDK Node `45974b5`:
+- Read on 2026-12-24 at LDK Node `a120285`:
   - The wallet records who holds each lock it takes for LDK in one store
-    key, `input_owners`: a splice's reservation, a signed splice round, or
-    a channel open it built (`Owner`, `src/wallet/input_owners.rs:56`). An
-    owner retires once its transaction or a spend of one of its coins is
-    6 blocks deep, or once LDK and the channel's monitor show its round can
-    no longer confirm (`retires`, `src/wallet/input_owners.rs:441`); the
-    coin is unlocked once no owner lists it. Sync's unlock on a confirmed
-    spend skips owned coins (`unlock_confirmed_spends`,
-    `src/wallet/mod.rs:971`). The start re-reads the record, re-locks every
-    owned coin and adopts every negotiated splice candidate as a round
-    (`sweep_locks_at_start`, `src/wallet/owned_locks.rs:654`).
+    key, `input_owners`: a splice's reservation, a signed splice round, a
+    channel open it built, or a locked coin whose reason was lost (`Owner`,
+    `src/wallet/input_owners.rs:68`). An owner of the first three retires
+    once its transaction or a spend of one of its coins is 6 blocks deep, or
+    once LDK and the channel's monitor show its round can no longer confirm.
+    One whose reason was lost (`Unattributed`) retires only on the spend
+    (`retires`, `src/wallet/input_owners.rs:489`). The coin is unlocked once
+    no owner lists it. Sync's unlock on a confirmed spend skips owned coins
+    (`unlock_confirmed_spends`, `src/wallet/mod.rs:971`). The start works on
+    the owners the build read, locks every owned coin again and adopts every
+    negotiated splice candidate as a round (`sweep_locks_at_start`,
+    `src/wallet/owned_locks.rs:637`).
   - A splice that locks before its round is applied leaves the round to
     apply if it is still its payment's latest: the lock records the
     promotion and keeps the payment's tracker entry (unit test
     `a_round_that_locks_before_it_is_applied_is_applied_after`).
   - The owners write, the lock write after it and the flush before a
     retirement are armed on the fail-stop cell (`write_owners`,
-    `persist_guarded`, `settle_with`, `src/wallet/owned_locks.rs:235, 257,
-    270`); every transition and `begin_selection`
-    (`src/wallet/owned_locks.rs:206`) refuses once it is set.
+    `persist_guarded`, `settle_with`, `src/wallet/owned_locks.rs:226, 262,
+    275`), as is the marker's write (`mark_owners_written`, `:247`); every
+    transition and `begin_selection` (`src/wallet/owned_locks.rs:195`)
+    refuses once it is set.
   - `record_signed_round` records the outputs `sign_owned_inputs`
-    (`src/wallet/mod.rs:3610`) returned as signed (`src/event.rs:3950`, in
+    (`src/wallet/mod.rs:3610`) returned as signed (`src/event.rs:3942`, in
     the `FundingTransactionReadyForSigning` handler), and the start adopts
     every input of a negotiated candidate (`InputOwners::adopt_candidates`,
-    `src/wallet/input_owners.rs:383`).
-  - `InputOwners::sign` (`src/wallet/input_owners.rs:251`) checks every
+    `src/wallet/input_owners.rs:431`).
+  - `InputOwners::sign` (`src/wallet/input_owners.rs:289`) checks every
     input against the other owners before it accepts a round already on
     record, and refuses one recorded for another channel or previous
-    funding (`SignRefusal::RecordedOtherwise`, `:153`).
-  - `sample_monitor` (`src/wallet/input_owners.rs:751`) reads
+    funding (`SignRefusal::RecordedOtherwise`, `:173`). A coin held for an
+    unknown reason is signed only for a round with the same previous funding
+    as a round on record that spends it.
+  - `sample_monitor` (`src/wallet/input_owners.rs:796`) reads
     `get_funding_txo`, `get_outputs_to_watch`, then
     `get_funding_txo` again, which take the monitor's lock separately
     (rust-lightning `9eddac4ff`, `chain/channelmonitor.rs:2151, 2177-2180`),
@@ -1134,42 +1141,41 @@ whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
     cancellation token, polled first, against its future
     (`src/runtime.rs:141-149`), so the abort drops the future at its
     current await. The broadcast loop, which records an open's broadcast
-    attempt (`src/lib.rs:802-804`, `src/chain/mod.rs:660`), and the LSPS2
+    attempt (`src/lib.rs:803-805`, `src/chain/mod.rs:660`), and the LSPS2
     buy loop, which reserves a splice's inputs and releases or reconciles
-    them when LDK refuses the contribution (`src/lib.rs:1001-1019`,
+    them when LDK refuses the contribution (`src/lib.rs:1002-1019`,
     `src/liquidity/service/lsps2.rs:1602-1615`), are spawned cancellable.
     A `FailStopGuard` dropped while armed sets the cell with `Cancelled`
-    (`src/fail_stop.rs:315-322`), and `Node::start` refuses once the cell
-    is set (`src/lib.rs:330`).
-- Read on 2026-12-23 at LDK Node `5bad9b7`:
-  - `InputOwnersStore::read` returns a decode failure as `InvalidData`,
-    through the same error as a failed read; only a missing key reads as no
-    owners (`src/wallet/input_owners.rs:768-783`). `Owner` is not
-    upgradable, so an unknown variant fails the decode (`:79-81`).
-  - The build logs the error and goes on (`src/builder.rs:2259-2262`). The
-    start sweep logs it, marks the owners unreadable, changes no lock and
-    returns `Ok` (`src/wallet/owned_locks.rs:657-667`). Until a start reads
-    them, neither `settle_with` (`:276-282`) nor `record_signed_round`
-    (`:526`) writes.
-  - A splice-in reserves its inputs through `settle_with` before LDK takes
-    the contribution (`src/lib.rs:2712`, `:2735`), so it is refused there,
-    and the wallet then removes its record and raises nothing
-    (`crates/node/src/splice_in.rs:419-422`). A splice-out reserves none
-    (`src/lib.rs:2685-2695`) and is cancelled by the
-    `FundingTransactionReadyForSigning` handler
-    (`src/event.rs:3978-3986`). LDK raises that event when the node has
-    inputs or outputs in the round (`has_local_contribution`,
-    `lightning/src/ln/interactivetxs.rs:726-728` and
-    `ln/channel.rs:2076-2079` at rust-lightning `b050555cf`).
-  - The cancelled splice's events are not replayed for unreadable owners
-    (`src/event.rs:3679-3686`, `:4196-4205`), so the queue moves on.
-  - The upstream-PR branch reads the record the same way at `6f0b302`
-    (`src/wallet/input_owners.rs:671-686`, `src/builder.rs:2017-2020`).
-  - With the record deleted, the start sweep has only LDK's negotiated
-    candidates to rebuild rounds from, and unlocks a coin that no owner,
+    (`src/fail_stop.rs:316-323`), and `Node::start` refuses once the cell
+    is set (`src/lib.rs:331`).
+  - The build reads the record and its marker, `input_owners_written`
+    (`InputOwnersStore::read`, `src/wallet/input_owners.rs:905`). A missing
+    key and the store's `InvalidData`, which `VssStore` gives for a value it
+    cannot parse or decrypt (`src/io/vss_store.rs:555-567`), are answers
+    about the value; any other error fails the build with `ReadFailed`
+    (`src/wallet/input_owners.rs:913-930`, `src/builder.rs:2258-2264`).
+  - A record that does not decode, or is missing beside its marker, is
+    rebuilt with one `Unattributed` owner for each coin BDK has locked
+    (`resolve_read`, `src/wallet/input_owners.rs:876`). `Owner` is not
+    upgradable, so an unknown variant fails the decode. The start sweep
+    writes the record, even an empty one, and after it the marker
+    (`src/wallet/owned_locks.rs:667-681`). A record missing without its
+    marker reads as never written: the sweep unlocks a coin that no owner,
     unnegotiated candidate or recorded funding holds (`plan_sweep`,
-    `src/wallet/input_owners.rs:627-654`). Inference: that includes a coin
-    of a signed round LDK no longer lists.
+    `src/wallet/input_owners.rs:675`). Inference: that includes the coin of
+    a promoted splice that has yet to confirm, whose inputs LDK no longer
+    lists.
+  - `Node::input_owners_report` (`src/lib.rs:1117`) returns why this build
+    rebuilt the record, `None` if it did not, and the coins whose only owner
+    is an `Unattributed` (`InputOwners::held`,
+    `src/wallet/input_owners.rs:189`), which every later session reports
+    from the record. It leaves out a coin that a round on record spends.
+  - The coin selection that pays a force-close's fees lists locked confirmed
+    coins (`src/wallet/mod.rs:3500-3511`), held ones among them.
+- Read on 2026-12-23 at the upstream-PR branch `6f0b302`: it reads a record
+  that does not decode as it reads a failed store read
+  (`src/wallet/input_owners.rs:671-686`, `src/builder.rs:2017-2020`), and
+  rebuilds neither.
 - Read on 2026-12-23 at rust-lightning `b050555cf`
   (`lightning/src/util/sweep.rs`), which carries upstream PR #5181
   (git.rust-bitcoin.org, open) without its last commit:
@@ -1350,8 +1356,3 @@ whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
   and spend the deposit at once. It needs the LSP to treat such a channel as
   an LSPS2 client channel, with zero reserve and no anchor reserve. Settled
   if waiting for the first Lightning receive proves a wart.
-- **An unreadable lock-owner record.** Only log lines report it, and
-  nothing in the wallet repairs it (Failure Modes). Open: how the wallet
-  reports it and how it recovers. Deleting the record is not a recovery by
-  itself, since it could free coins that a signed round still spends
-  (Evidence). Settled before on-chain sends rely on it.

@@ -24,7 +24,7 @@ getrandom = { version = "0.3", default-features = false, features = ["std"] }
 hex-conservative = { version = "0.2" }
 hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["http1", "server", "service", "tokio"] }
-ldk-node = { git = "https://github.com/amackillop/ldk-node", rev = "5bad9b7e39d1f53eb437c1e60bf6864b4b7258aa", default-features = false, features = ["aws-lc-rs", "chain-esplora", "storage-sqlite-bundled", "storage-vss"] }
+ldk-node = { git = "https://github.com/amackillop/ldk-node", rev = "a1202854ea25385d15f2fd7068900fba3e646a2e", default-features = false, features = ["aws-lc-rs", "chain-esplora", "storage-sqlite-bundled", "storage-vss"] }
 lightning-invoice = { git = "https://github.com/amackillop/rust-lightning", rev = "b050555cf4d77fe598d6d642e1b11ba5c7ccc348", default-features = false, features = ["serde", "std"] }
 memchr = { version = "2" }
 num-traits = { version = "0.2", default-features = false, features = ["std"] }

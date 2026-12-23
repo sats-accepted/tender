@@ -1465,6 +1465,15 @@ read on 2026-11-22 or later say so.
   (spec 03, Evidence). The sweeper now keeps a broadcast sweep until a
   replacement meets LDK's fee rule. Nothing serialized changes. The LSP's LDK Server
   stays on `8902f23` on rust-lightning `8653ce2e1`.
+- On 2026-12-24 the wallet moved to LDK Node `a120285`, on the same branch
+  and rust-lightning `b050555cf`: `5bad9b7` plus a test change (`0ef4d4e`)
+  and three commits (`2373e8d` to `a120285`; spec 03, Evidence). A
+  lock-owner record that does not decode, or was deleted, is now rebuilt from
+  the locks, a failed read of it fails the build, and
+  `Node::input_owners_report` says why it was rebuilt and which coins stay
+  held. The record gains the `Unattributed` variant (`252`) and, beside it,
+  the marker key `input_owners_written`. The LSP's LDK Server stays on
+  `8902f23` on rust-lightning `8653ce2e1`.
 - RUSTSEC-2026-0543 (2026-09-14, informational "unmaintained", no patched
   version; chronotope/chrono#1768) marks every chrono release unmaintained,
   with jiff and time as alternatives. The wallet does not depend on chrono:
@@ -1867,7 +1876,7 @@ read on 2026-11-22 or later say so.
   feerate would bring back the disagreement this spec rejects. Settled by an
   LDK Node hook that refuses an inbound channel by type, or a check once the
   channel exists and what the wallet does on a mismatch.
-- **Leaving the forks.** The wallet runs the fork's LDK Node `5bad9b7` on
+- **Leaving the forks.** The wallet runs the fork's LDK Node `a120285` on
   rust-lightning `b050555cf` and the LSP its `8902f23` on rust-lightning
   `8653ce2e1` (both on branch `wallet-0.3`), through LDK Server `3c4a656`; the
   wallet also takes esplora-client and bdk_esplora from forks (Evidence).
@@ -1905,7 +1914,9 @@ read on 2026-11-22 or later say so.
   `Node::fail_stop`, `Builder::set_fail_stop_handler`, `FailStopRecord`, and
   the `InputOwnersWrite`, `OwnedLockWrite` and `WalletFlush` operations),
   the `input_owners` record of who holds each wallet lock (`Owner` variants
-  253 to 255, fields at fork TLVs `1_000_002` up),
+  252 to 255, fields at fork TLVs `1_000_002` up), its rebuild from the
+  locks when lost, the failed build when it cannot be read and
+  `Node::input_owners_report`,
   `Node::inbound_payment_by_hash` and its pre-`claim_funds` barrier,
   `OnchainPayment::{list_unspent, tx_status, max_send_amount}`,
   `UnspentOutput::is_internal`, `Event::OnchainWalletSynced` (`txs` at odd
@@ -1916,10 +1927,11 @@ read on 2026-11-22 or later say so.
   with all of it and reads those settings. Either end's move needs its event
   queue drained first (variants 249, 251, 253 and 255) and no in-flight
   splices or pending reestablish forwards serialized under fork-only TLV
-  types; a revision that numbers `Owner` otherwise, as upstream will, cannot
-  decode a store's `input_owners` key, since `Owner` is not upgradable: it
-  starts, keeps every lock and refuses every splice the wallet has a share in
-  (spec 03, Failure Modes), so the key needs migrating first.
+  types. A revision that numbers `Owner` otherwise, as upstream will, cannot
+  decode a store's `input_owners` key, since `Owner` is not upgradable. If it
+  rebuilds a lost record as this one does, it starts, keeps every lock and
+  holds each for a reason unknown (spec 03, Failure Modes), so the key needs
+  no migration first; one without the rebuild needs the key migrated.
   rust-lightning's `compact-graph` (`c541875f2`) is carried for an embedder,
   not for the wallet; whether it goes upstream is the embedder's call, and the
   wallet can leave the forks without it by dropping `tender-node`'s

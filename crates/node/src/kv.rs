@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use ldk_node::UserSpliceId;
 use ldk_node::bitcoin::Txid;
+use ldk_node::bitcoin::address::ParseError;
 use ldk_node::bitcoin::hashes::Hash as _;
 use ldk_node::lightning::io;
 use ldk_node::lightning::util::persist::{
@@ -18,10 +19,13 @@ use ldk_node::lightning::util::persist::{
 use ldk_node::lightning_invoice::{Bolt11Invoice, ParseOrSemanticError};
 use ldk_node::lightning_types::payment::PaymentHash;
 use tender_core::amount::Sat;
-use tender_core::fee_rate::FeeRate;
+use tender_core::fee_rate::{FeeRate, SatPerVbZero};
 use tender_core::network::{Network, NotNetwork};
+use tender_core::onchain_send::NotExactAmount;
 use tender_core::receive::Route;
+use tokio::sync::Mutex;
 
+use crate::onchain_sends::{NotOnchainSendFailure, OnchainSendTag};
 use crate::pay::{NotReason, Reason};
 use crate::wait::{FailedBack, NotFailedBack};
 
@@ -30,6 +34,7 @@ pub(crate) const PRIMARY: &str = "tender";
 /// Secondary namespace for store metadata (`schema_version`, `migration`).
 pub(crate) const META_SECONDARY: &str = "";
 pub(crate) const INVOICES_SECONDARY: &str = "invoices";
+pub(crate) const ONCHAIN_PAYMENTS_SECONDARY: &str = "onchain_payments";
 pub(crate) const OPEN_INVOICES_SECONDARY: &str = "open_invoices";
 pub(crate) const SENDS_SECONDARY: &str = "sends";
 pub(crate) const SPLICE_INS_SECONDARY: &str = "splice_ins";
@@ -37,7 +42,7 @@ pub(crate) const SCHEMA_VERSION_KEY: &str = "schema_version";
 pub(crate) const MIGRATION_KEY: &str = "migration";
 
 pub(crate) const RECORD_VERSION: u8 = 1;
-pub(crate) const SCHEMA_VERSION: u32 = 1;
+pub(crate) const SCHEMA_VERSION: u32 = 2;
 /// The version of an `open_invoices` record whose invoice the wallet bought capacity for.
 pub(crate) const BOUGHT_OPEN_INVOICE_VERSION: u8 = 2;
 
@@ -45,7 +50,7 @@ pub(crate) const BOUGHT_OPEN_INVOICE_VERSION: u8 = 2;
 /// `schema_version` is absent.
 const KNOWN_SECONDARIES: [&str; 5] = [
     "invoices",
-    "onchain_payments",
+    ONCHAIN_PAYMENTS_SECONDARY,
     "open_invoices",
     "sends",
     "splice_ins",
@@ -90,7 +95,13 @@ pub(crate) struct SharedStore<S>(Arc<S>);
 impl<S: PaginatedKVStore + Send + Sync + 'static> SharedStore<S> {
     pub(crate) fn pair(store: S) -> (Self, KvStore) {
         let shared = Arc::new(store);
-        (Self(Arc::clone(&shared)), KvStore(shared))
+        (
+            Self(Arc::clone(&shared)),
+            KvStore {
+                store: shared,
+                onchain_sends: Arc::default(),
+            },
+        )
     }
 }
 
@@ -178,9 +189,16 @@ trait DynKv: Send + Sync {
         primary: &str,
         secondary: &str,
     ) -> BoxFuture<Result<Vec<String>, io::Error>>;
+
+    fn list_page_async(
+        &self,
+        primary: &str,
+        secondary: &str,
+        page: Option<PageToken>,
+    ) -> BoxFuture<Result<PaginatedListResponse, io::Error>>;
 }
 
-impl<S: KVStore + Send + Sync + 'static> DynKv for S {
+impl<S: PaginatedKVStore + Send + Sync + 'static> DynKv for S {
     fn read_async(
         &self,
         primary: &str,
@@ -217,10 +235,23 @@ impl<S: KVStore + Send + Sync + 'static> DynKv for S {
     ) -> BoxFuture<Result<Vec<String>, io::Error>> {
         Box::pin(self.list(primary, secondary))
     }
+
+    fn list_page_async(
+        &self,
+        primary: &str,
+        secondary: &str,
+        page: Option<PageToken>,
+    ) -> BoxFuture<Result<PaginatedListResponse, io::Error>> {
+        Box::pin(self.list_paginated(primary, secondary, page))
+    }
 }
 
 #[derive(Clone)]
-pub(crate) struct KvStore(Arc<dyn DynKv>);
+pub(crate) struct KvStore {
+    store: Arc<dyn DynKv>,
+    /// Held from the read to the write of a change to an `onchain_payments` record.
+    pub(crate) onchain_sends: Arc<Mutex<()>>,
+}
 
 impl KvStore {
     pub(crate) async fn read_optional(
@@ -229,7 +260,7 @@ impl KvStore {
         secondary: &str,
         key: &str,
     ) -> Result<Option<Vec<u8>>, io::Error> {
-        match self.0.read_async(primary, secondary, key).await {
+        match self.store.read_async(primary, secondary, key).await {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
             Ok(bytes) => Ok(Some(bytes)),
@@ -243,7 +274,7 @@ impl KvStore {
         key: &str,
         buf: Vec<u8>,
     ) -> Result<(), io::Error> {
-        self.0.write_async(primary, secondary, key, buf).await
+        self.store.write_async(primary, secondary, key, buf).await
     }
 
     pub(crate) async fn remove(
@@ -253,7 +284,9 @@ impl KvStore {
         key: &str,
     ) -> Result<(), io::Error> {
         // Non-lazy so the removal is durable before returning (spec 04, Contract #2).
-        self.0.remove_async(primary, secondary, key, false).await
+        self.store
+            .remove_async(primary, secondary, key, false)
+            .await
     }
 
     pub(crate) async fn list(
@@ -261,7 +294,17 @@ impl KvStore {
         primary: &str,
         secondary: &str,
     ) -> Result<Vec<String>, io::Error> {
-        self.0.list_async(primary, secondary).await
+        self.store.list_async(primary, secondary).await
+    }
+
+    /// One page of keys, newest first; `page` is the token the page before it returned.
+    pub(crate) async fn list_page(
+        &self,
+        primary: &str,
+        secondary: &str,
+        page: Option<PageToken>,
+    ) -> Result<PaginatedListResponse, io::Error> {
+        self.store.list_page_async(primary, secondary, page).await
     }
 
     /// Records `reason` under `tender / sends / <payment_hash_hex>`.
@@ -1003,12 +1046,20 @@ pub enum RecordDecodeError {
     Empty,
     #[error("record fee rate {sat_per_kwu} sat/kWu is below LDK's 253 sat/kWu floor")]
     FeeRateBelowFloor { sat_per_kwu: u64 },
+    #[error("record holds no valid Bitcoin address")]
+    InvalidAddress(#[source] Box<ParseError>),
+    #[error("record holds no valid amount on chain")]
+    InvalidAmount(#[source] NotExactAmount),
     #[error("record contribution flag {tag} is invalid (expected 0 or 1)")]
     InvalidContributionTag { tag: u8 },
     #[error("record failure flag {tag} is invalid (expected 0 or 1)")]
     InvalidFailureTag { tag: u8 },
+    #[error("record holds no valid fee rate")]
+    InvalidFeeRate(#[source] SatPerVbZero),
     #[error("record is {found} bytes; expected {expected}")]
     InvalidLength { expected: usize, found: usize },
+    #[error("record's {field} flag {tag} is unknown")]
+    InvalidOnchainSendTag { field: OnchainSendTag, tag: u8 },
     #[error("record splice state flag {tag} is invalid (expected 0 or 1)")]
     InvalidSpliceStateTag { tag: u8 },
     #[error("record of invoice {expected} holds invoice {recorded}")]
@@ -1016,6 +1067,8 @@ pub enum RecordDecodeError {
         expected: Box<PaymentHash>,
         recorded: Box<PaymentHash>,
     },
+    #[error("record of a signed send holds no signed version")]
+    NoSignedVersion,
     #[error("record text is not valid UTF-8")]
     NotUtf8,
     #[error("record has {count} unexpected trailing bytes")]
@@ -1026,6 +1079,8 @@ pub enum RecordDecodeError {
     UnknownFailedBack(#[source] Box<NotFailedBack>),
     #[error("record names unknown network")]
     UnknownNetwork(#[source] NotNetwork),
+    #[error("record names unknown reason for a failed send on chain")]
+    UnknownOnchainSendFailure(#[source] NotOnchainSendFailure),
     #[error("record names unknown send failure reason")]
     UnknownSendReason(#[source] NotReason),
     #[error("record format version {found} is unsupported (expected 1..={known})")]
@@ -1226,7 +1281,7 @@ pub enum KvError {
     WrongNetwork { expected: Network, found: Network },
 }
 
-fn kv_io(operation: KvOperation, source: io::Error) -> KvError {
+pub(crate) fn kv_io(operation: KvOperation, source: io::Error) -> KvError {
     KvError::Io {
         operation: Box::new(operation),
         source: source.into(),
@@ -1318,7 +1373,7 @@ fn verify_existing_schema(
     bytes: &[u8],
     expected_network: Network,
     migration: Option<MigrationMarker>,
-) -> Result<(), KvError> {
+) -> Result<SchemaVersion, KvError> {
     let found = SchemaVersion::decode(bytes).map_err(|source| KvError::CorruptRecord {
         secondary: META_SECONDARY.to_string(),
         key: SCHEMA_VERSION_KEY.to_string(),
@@ -1337,17 +1392,43 @@ fn verify_existing_schema(
         });
     }
     if let Some(marker) = migration {
-        // Schema 1 is the initial version, so no migration transition exists yet.
+        // No build writes one: the step from 1 to 2 rewrites no record (spec 04).
         return Err(KvError::UnexpectedMigration {
             current: found.version,
             from: marker.from_version,
             to: marker.to_version,
         });
     }
-    Ok(())
+    Ok(found)
 }
 
-/// Checks or initializes `tender / "" / schema_version` and `tender / "" / migration` before
+/// Writes the current schema version for `network`.
+async fn write_schema(store: &KvStore, network: Network) -> Result<(), KvError> {
+    let current = SchemaVersion {
+        version: SCHEMA_VERSION,
+        network,
+    };
+    store
+        .write(
+            PRIMARY,
+            META_SECONDARY,
+            SCHEMA_VERSION_KEY,
+            current.encode(),
+        )
+        .await
+        .map_err(|source| {
+            kv_io(
+                KvOperation::Write {
+                    primary: PRIMARY.to_string(),
+                    secondary: META_SECONDARY.to_string(),
+                    key: SCHEMA_VERSION_KEY.to_string(),
+                },
+                source,
+            )
+        })
+}
+
+/// Checks, initializes or advances `tender / "" / schema_version` and `tender / "" / migration` before
 /// `Node::start`, enforcing the `TenderNamespaceMissing` wipe guard (spec 04).
 pub(crate) async fn init_schema(
     store: &KvStore,
@@ -1378,25 +1459,16 @@ pub(crate) async fn init_schema(
                 });
             }
             ensure_fresh_store(store, store_mode_ready).await?;
-            let fresh = SchemaVersion {
-                version: SCHEMA_VERSION,
-                network: expected_network,
-            };
-            store
-                .write(PRIMARY, META_SECONDARY, SCHEMA_VERSION_KEY, fresh.encode())
-                .await
-                .map_err(|source| {
-                    kv_io(
-                        KvOperation::Write {
-                            primary: PRIMARY.to_string(),
-                            secondary: META_SECONDARY.to_string(),
-                            key: SCHEMA_VERSION_KEY.to_string(),
-                        },
-                        source,
-                    )
-                })
+            write_schema(store, expected_network).await
         }
-        Some(bytes) => verify_existing_schema(&bytes, expected_network, migration),
+        Some(bytes) => {
+            let found = verify_existing_schema(&bytes, expected_network, migration)?;
+            // A step that rewrites records first needs the `migration` marker (spec 04).
+            if found.version < SCHEMA_VERSION {
+                write_schema(store, expected_network).await?;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -1428,6 +1500,9 @@ mod tests {
     pub(crate) struct Memory(Mutex<(usize, Entries, Vec<bool>)>);
 
     impl Memory {
+        /// Keys in a page: few, so that a test with three records reads a second page.
+        const PAGE: usize = 2;
+
         fn keys(&self, primary: &str, secondary: &str) -> Vec<(usize, String)> {
             self.0
                 .lock()
@@ -1497,13 +1572,20 @@ mod tests {
             &self,
             primary: &str,
             secondary: &str,
-            _page_token: Option<PageToken>,
+            page_token: Option<PageToken>,
         ) -> io::Result<PaginatedListResponse> {
+            let before = page_token.map_or(usize::MAX, |token| token.as_str().parse().unwrap());
             let mut keys = self.keys(primary, secondary);
+            keys.retain(|(created, _)| *created < before);
             keys.sort_unstable_by_key(|(created, _)| std::cmp::Reverse(*created));
+            let more = keys.len() > Self::PAGE;
+            keys.truncate(Self::PAGE);
             Ok(PaginatedListResponse {
+                next_page_token: keys
+                    .last()
+                    .filter(|_| more)
+                    .map(|(created, _)| PageToken::new(created.to_string())),
                 keys: keys.into_iter().map(|(_, key)| key).collect(),
-                next_page_token: None,
             })
         }
     }
@@ -1598,6 +1680,60 @@ mod tests {
             })
         );
         block_on(init_schema(&kv, Network::Regtest, true)).unwrap();
+    }
+
+    fn schema(version: u32) -> Vec<u8> {
+        SchemaVersion {
+            version,
+            network: Network::Regtest,
+        }
+        .encode()
+    }
+
+    #[test]
+    fn a_store_on_schema_1_advances_to_2_keeping_its_records() {
+        let memory = Arc::new(Memory::default());
+        let kv = kv_with(Arc::clone(&memory));
+        let hash = PaymentHash([7; 32]);
+        let deadline = Duration::from_secs(1_700_000_000);
+        memory
+            .write(PRIMARY, META_SECONDARY, SCHEMA_VERSION_KEY, schema(1))
+            .unwrap();
+        block_on(kv.write_open_invoice(hash, deadline, Capacity::Bought)).unwrap();
+
+        for _ in 0..2 {
+            block_on(init_schema(&kv, Network::Regtest, true)).unwrap();
+            assert_eq!(
+                memory
+                    .read(PRIMARY, META_SECONDARY, SCHEMA_VERSION_KEY)
+                    .unwrap(),
+                schema(2)
+            );
+            assert_eq!(
+                memory.list(PRIMARY, META_SECONDARY).unwrap(),
+                [SCHEMA_VERSION_KEY]
+            );
+        }
+        assert_eq!(
+            block_on(kv.read_open_invoice(hash)).unwrap(),
+            Some(OpenInvoice {
+                deadline,
+                capacity: Capacity::Bought
+            })
+        );
+    }
+
+    #[test]
+    fn a_fresh_store_names_schema_2_in_the_form_a_build_on_1_reads_and_refuses() {
+        let memory = Arc::new(Memory::default());
+        let kv = kv_with(Arc::clone(&memory));
+        block_on(init_schema(&kv, Network::Regtest, false)).unwrap();
+        assert_eq!(
+            memory
+                .read(PRIMARY, META_SECONDARY, SCHEMA_VERSION_KEY)
+                .unwrap(),
+            [&[1, 0, 0, 0, 2], b"regtest".as_slice()].concat()
+        );
     }
 
     #[test]
@@ -1741,7 +1877,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             block_on(init_schema(&kv, Network::Regtest, true)),
-            Err(KvError::NewerSchema { found: 2, known: 1 })
+            Err(KvError::NewerSchema { found: 3, known: 2 })
         ));
     }
 
@@ -1765,8 +1901,8 @@ mod tests {
             block_on(init_schema(&kv, Network::Regtest, false)),
             Err(KvError::NewerMigration {
                 from: 1,
-                to: 2,
-                known: 1
+                to: 3,
+                known: 2
             })
         ));
 
@@ -1805,7 +1941,7 @@ mod tests {
                 MIGRATION_KEY,
                 MigrationMarker {
                     from_version: 1,
-                    to_version: 1,
+                    to_version: 2,
                 }
                 .encode(),
             )
@@ -1814,9 +1950,9 @@ mod tests {
         assert!(matches!(
             block_on(init_schema(&kv, Network::Regtest, true)),
             Err(KvError::UnexpectedMigration {
-                current: 1,
+                current: 2,
                 from: 1,
-                to: 1
+                to: 2
             })
         ));
     }
@@ -1835,6 +1971,7 @@ mod tests {
             PRIMARY,
             META_SECONDARY,
             INVOICES_SECONDARY,
+            ONCHAIN_PAYMENTS_SECONDARY,
             OPEN_INVOICES_SECONDARY,
             SENDS_SECONDARY,
             SCHEMA_VERSION_KEY,

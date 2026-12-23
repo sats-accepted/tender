@@ -31,6 +31,7 @@ use crate::invoices::{
     self, BatchLookupError, Change, ExpireBatchError, ExpiryOutcome, RecordError, RepairError,
 };
 use crate::kv::{self, KvError, KvStore};
+use crate::onchain_sends;
 use crate::pay::Reason;
 use crate::slot::SpliceSlot;
 use crate::splice_in::{
@@ -623,6 +624,9 @@ fn replay_queued_events_with(
                 .block_on(apply_record(kv, wallet_event, failure))
                 .map_err(RepairError::Kv)?;
         }
+        runtime
+            .block_on(onchain_sends::record_event(kv, channels, &event))
+            .map_err(RepairError::Kv)?;
         runtime
             .block_on(splice_in::replay_event(kv, channels, &event))
             .map_err(RepairError::Kv)?;
@@ -1495,6 +1499,72 @@ mod tests {
                 .unwrap(),
             Some(raw)
         );
+    }
+
+    #[test]
+    fn a_queued_signature_of_a_send_is_recorded_before_it_is_acknowledged_and_once_if_replayed() {
+        use ldk_node::UserChannelId;
+        use ldk_node::bitcoin::hashes::Hash as _;
+        use ldk_node::bitcoin::{Address, OutPoint, Txid};
+        use tender_core::fee_rate::FeeRate;
+        use tender_core::onchain_send::Amount;
+
+        use crate::onchain_sends::{OnchainSendId, Recorded, Request, SignedVersion};
+        use crate::splice_in::tests::usable_channel;
+
+        let kv = KvStore::in_memory();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let handle = runtime.handle();
+        let id = OnchainSendId([4; 32]);
+        let request = Request {
+            address: "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080"
+                .parse::<Address<_>>()
+                .unwrap()
+                .assume_checked(),
+            amount: Amount::All,
+            fee_rate: None,
+        };
+        let estimate = FeeRate::from_sat_per_kwu(500);
+        let begun = handle
+            .block_on(kv.begin_onchain_send(id, request, estimate))
+            .unwrap()
+            .unwrap();
+        let txid = Txid::from_byte_array([9; 32]);
+        let channel = usable_channel();
+        let signed = Event::SpliceNegotiated {
+            channel_id: channel.channel_id,
+            user_channel_id: UserChannelId(42),
+            counterparty_node_id: channel.counterparty.node_id,
+            new_funding_txo: OutPoint::new(txid, 0),
+            user_splice_id: Some(begun.user_splice_id()),
+        };
+        for _ in 0..2 {
+            // The acknowledgement fails, so the next start gets the event again.
+            let replayed = replay_queued_events_with(
+                &kv,
+                &[],
+                handle,
+                || Some(signed.clone()),
+                || {
+                    let recorded = handle.block_on(kv.onchain_send(id)).unwrap().unwrap();
+                    let Recorded::Signed(versions) = recorded.recorded else {
+                        panic!("acknowledged before it was recorded");
+                    };
+                    assert_eq!(
+                        versions.iter().collect::<Vec<_>>(),
+                        [&SignedVersion { txid, cost: None }]
+                    );
+                    Err(NodeError::PersistenceFailed)
+                },
+                legacy,
+            );
+            assert!(matches!(
+                replayed,
+                Err(RepairError::EventHandled(NodeError::PersistenceFailed))
+            ));
+        }
     }
 
     #[test]

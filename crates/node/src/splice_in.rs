@@ -208,10 +208,10 @@ fn snapshot_node(node: &Node) -> Result<NodeSnapshot, SystemTimeError> {
     })
 }
 
-fn next_user_splice_id() -> Result<UserSpliceId, SpliceInError> {
+pub(crate) fn next_user_splice_id() -> Result<UserSpliceId, getrandom::Error> {
     let mut bytes = [0_u8; 16];
     loop {
-        getrandom::fill(&mut bytes).map_err(SpliceInError::Entropy)?;
+        getrandom::fill(&mut bytes)?;
         let id = u128::from_be_bytes(bytes);
         if id != 0 {
             return Ok(UserSpliceId(id));
@@ -622,7 +622,7 @@ pub(crate) async fn start(
         driver.config,
         snapshot,
         &mut driver.last_hold,
-        next_user_splice_id,
+        || next_user_splice_id().map_err(SpliceInError::Entropy),
         move |target, rate, outpoints, expected, user_splice_id| {
             let ldk_rate = bitcoin::FeeRate::from_sat_per_kwu(rate.sat_per_kwu());
             Handle::current().spawn_blocking(move || {

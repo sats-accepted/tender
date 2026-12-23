@@ -15,6 +15,7 @@ mod kv;
 mod lock;
 mod locks;
 mod mnemonic;
+mod onchain_sends;
 mod pay;
 mod receive;
 mod settings;
@@ -67,6 +68,7 @@ pub use mnemonic::{
     EntropyError, Mnemonic, PhraseError, ReadMnemonicError, VssStoreId, VssStoreIdError,
     WriteMnemonicError,
 };
+pub use onchain_sends::{NotOnchainSendFailure, OnchainSendTag};
 pub use pay::{Attempt, NotReason, ParseInvoiceError, PayError, Payment, Reason, SendState};
 pub use receive::{Receivable, ReceiveError};
 pub use settings::{
@@ -614,6 +616,9 @@ fn build_and_start<S: PaginatedKVStore + Send + Sync + 'static>(
         .block_on(splice_in::reconcile_orphaned_negotiating(
             &kv, &node, &channels,
         ))
+        .map_err(|source| StartError::Repair(RepairError::Kv(source)))?;
+    runtime
+        .block_on(onchain_sends::repair(&kv, &node, &channels))
         .map_err(|source| StartError::Repair(RepairError::Kv(source)))?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -3163,6 +3168,88 @@ mod tests {
                 .unwrap(),
             unreadable
         );
+    }
+
+    #[test]
+    fn a_start_on_a_schema_1_store_interrupts_an_unsigned_send_and_passes_over_an_unreadable_one() {
+        use tender_core::fee_rate::FeeRate;
+        use tender_core::onchain_send::Amount;
+
+        use crate::onchain_sends::{
+            Attempt, OnchainSend, OnchainSendFailure, OnchainSendId, Recorded, Request,
+        };
+
+        let settings = Settings {
+            esplora_url: "http://127.0.0.1:1".parse().unwrap(),
+            log: LogSink::Facade,
+            ..settings()
+        };
+        let schema = |version| {
+            kv::SchemaVersion {
+                version,
+                network: Network::Regtest,
+            }
+            .encode()
+        };
+        let unreadable = OnchainSendId([1; 32]);
+        let unsigned = OnchainSendId([2; 32]);
+        let request = Request {
+            address: "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080"
+                .parse::<bitcoin::Address<_>>()
+                .unwrap()
+                .assume_checked(),
+            amount: Amount::All,
+            fee_rate: None,
+        };
+        let estimate = FeeRate::from_sat_per_kwu(500);
+        let memory = Arc::new(Memory::default());
+        let (_, kv) = SharedStore::pair(PaginatedKVStoreSyncWrapper(Arc::clone(&memory)));
+        for (secondary, key, value) in [
+            (kv::META_SECONDARY, kv::SCHEMA_VERSION_KEY, schema(1)),
+            (
+                kv::ONCHAIN_PAYMENTS_SECONDARY,
+                &unreadable.to_string(),
+                vec![0],
+            ),
+        ] {
+            memory.write(kv::PRIMARY, secondary, key, value).unwrap();
+        }
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let begun = runtime
+            .block_on(kv.begin_onchain_send(unsigned, request.clone(), estimate))
+            .unwrap()
+            .unwrap();
+        let started = runtime.block_on(Wallet::start_with_store(
+            &settings,
+            vector(),
+            PaginatedKVStoreSyncWrapper(Arc::clone(&memory)),
+            runtime.handle().clone(),
+            unexpected_fail_stop,
+        ));
+        assert!(refused_with_no_chain_source(&started));
+        assert_eq!(
+            runtime.block_on(kv.onchain_send(unsigned)).unwrap(),
+            Some(OnchainSend {
+                request,
+                attempt: Attempt {
+                    estimate,
+                    user_splice_id: begun.user_splice_id(),
+                    built: None,
+                },
+                replaced: Vec::new(),
+                recorded: Recorded::Failed(OnchainSendFailure::Interrupted),
+            })
+        );
+        let read = |secondary, key: &str| memory.read(kv::PRIMARY, secondary, key).unwrap();
+        assert_eq!(
+            read(kv::ONCHAIN_PAYMENTS_SECONDARY, &unreadable.to_string()),
+            [0]
+        );
+        assert_eq!(read(kv::META_SECONDARY, kv::SCHEMA_VERSION_KEY), schema(2));
     }
 
     #[test]

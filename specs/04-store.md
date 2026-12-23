@@ -195,13 +195,13 @@ existing state (which would trigger an LSP force-close, spec 02).
 
   | Secondary namespace | Key | Value | Lifetime |
   |---|---|---|---|
-  | `""` | `schema_version` | Version byte (`1`), schema version integer (`1`), canonical network name | Permanent |
+  | `""` | `schema_version` | Version byte (`1`), schema version integer (`2`), canonical network name | Permanent |
   | `""` | `migration` | Version byte (`1`), `from_version` and `to_version` integers | Present only while migrating |
   | `invoices` | `<payment_hash_hex>` (64 lowercase hex) | Version byte (`1`), 8-byte big-endian BOLT11 byte length, BOLT11 UTF-8 text, 1-byte failure tag (`0` absent, `1` present), optional UTF-8 latest failed-back reason (reason code, plus withheld and quoted msat for `lsp_overcharged`; spec 01, The API) | Permanent |
   | `open_invoices` | `<payment_hash_hex>` (64 lowercase hex) | Version byte (`2` for an invoice the wallet bought capacity for, else `1`), 8-byte big-endian Unix timestamp (seconds) of expiry deadline (`expires_at + 4 h`, spec 01) | Removed when paid or expired |
   | `sends` | `<payment_hash_hex>` (64 lowercase hex) | Version byte (`1`), latest send failure reason code, written only for a send whose failed record older code wrote (spec 01, Invoices and sends) | Removed on retry |
   | `splice_ins` | `<user_splice_id_hex>` (32 lowercase hex) | Version byte (`1`), 8-byte big-endian fee rate in sat/kWu (`>= 253`), 1-byte contribution tag (`0` absent, `1` present followed by 8-byte big-endian added satoshis and 8-byte big-endian estimated fee satoshis), 1-byte state tag (`0` negotiating, `1` signed followed by 32-byte raw txid) (spec 03, Records and restarts) | Removed once locked or failed |
-  | `onchain_payments` | `<id_hex>` (64 lowercase hex) | Version byte (`1`), immutable intent (`address`, `amount` or `all`, explicit `fee_rate_sat_per_vb`, `below_estimate`), resolved fee rate and `estimate_sat_per_vb`, active `user_splice_id` or direct-send operation ID, optional pending-bump marker, append-only signed versions (`txid`, `fee`, `rate`), optional pre-signing failure reason (spec 03, Records and restarts) | Permanent (idempotency ledger) |
+  | `onchain_payments` | `<id_hex>` (64 lowercase hex) | Version byte (`1`), then with every integer 8-byte big-endian and every option a 1-byte tag (`0` absent, `1` present): the immutable request (address byte length and UTF-8 text; optional amount in msat, absent for `all`; optional named fee rate in sat/vB, followed if present by 1-byte `below_estimate`), the attempt (estimate in sat/kWu, `>= 253`; 1-byte kind, `1` a splice-out, followed by its 16-byte big-endian `user_splice_id`; optional built amount and fee in satoshis), the number of attempts that retries replaced and the 16-byte `user_splice_id` of each, oldest first, 1-byte state (`0` negotiating; `1` failed before signing, followed by the UTF-8 reason code; `2` signed, followed by the number of signed versions, at least 1, and each version oldest first: 32-byte raw txid, optional fee in satoshis and rate in sat/kWu, absent if LDK no longer listed the round when it was recorded). The attempt's rate is the named one, else the estimate. A direct send's operation ID and a pending-bump marker (spec 03, Records and restarts) raise the record's version, and `schema_version` with it (below) | Permanent (idempotency ledger) |
 
 - At start, under exclusive store ownership and before `Node::start`, startup
   reads `tender / "" / migration` and `tender / "" / schema_version`:
@@ -228,7 +228,7 @@ existing state (which would trigger an LSP force-close, spec 02).
       wiped VSS keys on an initialized store are caught earlier by
       `MissingInitializedState`, spec 05);
     - otherwise (genuinely fresh store): write `tender / "" / schema_version`
-      (`1`, `network`).
+      (`2`, `network`).
 - Any wallet record with version byte `0`, malformed bytes, or version byte
   greater than known is undecodable: reading that resource answers `500` naming
   record and version; startup repair and event handling never overwrite or
@@ -237,6 +237,17 @@ existing state (which would trigger an LSP force-close, spec 02).
   A record's version byte covers the rest: a change an older build can pass
   over, at a cost named in Failure Modes, raises that namespace's version
   and leaves `schema_version`, so the older build still opens the store.
+- Schema 2 adds `onchain_payments`. A build on schema 1 would act wrongly on
+  a store that holds a send: it acknowledges the send's `SpliceNegotiated`
+  without recording it. Once that splice locks, LDK no longer lists it, so
+  the next newer build would mark a paid send `interrupted`, and a retry
+  would pay it again. The step from 1 to 2 changes no record, so it writes
+  only `schema_version`.
+- A change to the format of an `onchain_payments` record moves
+  `schema_version` too, for the same reason: an older build passes over a
+  record it cannot read, and acknowledges that send's events without
+  recording them. A new failure reason code is such a change, as an older
+  build cannot decode it.
 - Leftover `wallet.sqlite` files are neither read nor migrated.
 
 ### Atomicity, startup repair and crash recovery
@@ -370,7 +381,11 @@ existing state (which would trigger an LSP force-close, spec 02).
     `list_payments` rebuild);
   - active splice-ins list `tender / splice_ins`;
   - sends on chain stream `tender / onchain_payments` page by page via
-    `PaginatedKVStore::list_paginated` with bounded memory;
+    `PaginatedKVStore::list_paginated` with bounded memory. The start reads
+    every record. A splice event reads them newest first up to the send it
+    belongs to, and all of them if it belongs to none, as a splice-in's does.
+    There is no bound but the number of sends. It is accepted because sends
+    on chain are few, and an index would be a second record to keep in step;
   - collection endpoints page newest-first directly over
     `PaginatedKVStore::list_paginated` using its opaque `PageToken` (creation
     order stays stable across updates, Evidence).
@@ -507,6 +522,7 @@ LDK Node fork patches required by this spec (each offered upstream):
 | Accepted inbound claim in flight (between pre-`claim_funds` barrier, `claim_funds`, `PaymentClaimed`/`ReplayEvent`, and `payments` update to `Succeeded`, including across restarts) | `Node::inbound_payment_by_hash` returns `ClaimInProgress`: `GET /invoices/{payment_hash}` answers `503` (never `expired`) and expiry/repair defer until `Succeeded` (or `ChannelManager` proves no HTLC/`PaymentClaimed` remains after a pre-`claim_funds` crash) | Unaffected; never flips `expired` to `paid` |
 | Single wallet record has version `0`, malformed bytes, or unknown future version | Reading that resource answers `500` naming record and version; startup repair leaves it untouched; start, event loop and `/balance` pass over it; `onchain_payments/<id>` retry/bump answer `500` (spec 01, spec 03) | Custody unaffected; open-invoice payments still claim |
 | An older build opens a store holding `open_invoices` rows of version `2` | It passes them over: no `invoice_expired` for those invoices, and each row stays until its invoice is paid or a newer build expires it | Unaffected; payments to them still claim |
+| A build on schema 1 opens a store a newer build has started on | Start refused naming both schema versions, whether or not the store holds a send on chain; there is no way back to the older build | Unaffected; nothing moved |
 | Send failure record cannot be removed before retry | Retry answers `500` naming record and is not sent (spec 01) | Unaffected; nothing moved |
 
 ## Constraints

@@ -113,6 +113,17 @@ pub(crate) fn closing(channel: &ChannelDetails) -> bool {
         .is_some_and(|state| state != ChannelShutdownState::NotShuttingDown)
 }
 
+/// The most one payment can carry over `channels`, routing fees included; `None` if none is
+/// usable. The sum of their limits, as LDK can split a payment over them.
+pub(crate) fn payment_limit(channels: &[ChannelDetails]) -> Option<Msat> {
+    channels
+        .iter()
+        .filter(|channel| channel.is_usable)
+        .map(|channel| channel.next_outbound_htlc_limit_msat)
+        .reduce(u64::saturating_add)
+        .map(Msat)
+}
+
 impl From<&ChannelDetails> for Channel {
     fn from(channel: &ChannelDetails) -> Self {
         Self {
@@ -202,6 +213,22 @@ mod tests {
             current_dust_exposure_msat: None,
             splice_details: None,
         }
+    }
+
+    #[test]
+    fn a_payments_limit_sums_the_usable_channels_and_is_none_without_one() {
+        let channel = |is_usable, next_outbound_htlc_limit_msat| ChannelDetails {
+            is_usable,
+            next_outbound_htlc_limit_msat,
+            ..listed()
+        };
+        assert_eq!(payment_limit(&[]), None);
+        assert_eq!(payment_limit(&[channel(false, 5)]), None);
+        assert_eq!(payment_limit(&[channel(true, 0)]), Some(Msat(0)));
+        assert_eq!(
+            payment_limit(&[channel(true, 5), channel(false, 7), channel(true, 11)]),
+            Some(Msat(16))
+        );
     }
 
     #[test]

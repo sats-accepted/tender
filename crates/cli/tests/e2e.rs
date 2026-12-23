@@ -1085,8 +1085,9 @@ fn payer_invoice(project: &Project, amount: &str) -> Result<(String, String), Bo
     Ok((invoice, hash))
 }
 
-/// Past the wallet's 49,500 sat, so LDK finds no route and refuses the send as it takes it.
-const PAST_THE_BALANCE: &str = "100000sat";
+/// All of the wallet's 49,500 sat, which leaves nothing for the LSP's 1 sat routing fee, so LDK
+/// finds no route and refuses the send as it takes it; the wallet refuses 1 msat more itself.
+const WHOLE_BALANCE: &str = "49500sat";
 
 /// Sends to the payer's hold invoice for [`HELD_HASH`], and waits until the payer holds it:
 /// the invoice, and the ID the payer holds the send under.
@@ -1126,7 +1127,7 @@ fn a_follower_woken_by_a_failure_reads_the_retry_begun_before_its_reread()
     let mut events = wallet.subscribe()?;
     // Spec 01: a send LDK refuses as it takes it is recorded failed with LDK's reason, and
     // raises `payment_failed`.
-    let (refused, refused_hash) = payer_invoice(&project, PAST_THE_BALANCE)?;
+    let (refused, refused_hash) = payer_invoice(&project, WHOLE_BALANCE)?;
     let (status, _, problem) =
         wallet.api_post("/payments", &serde_json::json!({ "bolt11": refused }))?;
     assert_eq!(

@@ -129,7 +129,7 @@ fn terminated(wallet: &mut Wallet) -> Result<ExitStatus, Box<dyn Error>> {
 fn a_failed_rollback_write_exits_74_and_a_later_build_releases_the_send()
 -> Result<(), Box<dyn Error>> {
     let (project, mut wallet, faults) = faulty_wallet()?;
-    let (invoice, hash) = payer_invoice(&project, PAST_THE_BALANCE)?;
+    let (invoice, hash) = payer_invoice(&project, WHOLE_BALANCE)?;
     let record = format!("payments//{hash}");
     // The reserve writes the record Pending, then the rollback writes it Failed.
     let plan = format!("write {record} 2 fail");
@@ -248,7 +248,7 @@ fn a_failure_write_its_stop_abandons_exits_74_as_cancelled() -> Result<(), Box<d
 #[ignore = "needs Docker, just images and the fault-injection tenderd; run with just e2e-faults"]
 fn a_rollback_write_failing_while_the_only_worker_is_held_exits_74() -> Result<(), Box<dyn Error>> {
     let (project, mut wallet, faults) = faulty_wallet()?;
-    let (invoice, hash) = payer_invoice(&project, PAST_THE_BALANCE)?;
+    let (invoice, hash) = payer_invoice(&project, WHOLE_BALANCE)?;
     let record = format!("payments//{hash}");
     let plan = format!("write {record} 2 gate:r1");
     let env = faults.env(&plan);
@@ -274,7 +274,7 @@ fn a_rollback_write_failing_while_the_only_worker_is_held_exits_74() -> Result<(
 #[ignore = "needs Docker, just images and the fault-injection tenderd; run with just e2e-faults"]
 fn a_fail_stop_with_stderr_closed_still_exits_74() -> Result<(), Box<dyn Error>> {
     let (project, mut wallet, faults) = faulty_wallet()?;
-    let (invoice, hash) = payer_invoice(&project, PAST_THE_BALANCE)?;
+    let (invoice, hash) = payer_invoice(&project, WHOLE_BALANCE)?;
     let plan = format!("write payments//{hash} 2 fail");
     let stopped = terminated(&mut wallet)?;
     assert!(stopped.success(), "tenderd stopped with {stopped}");
@@ -293,7 +293,7 @@ fn a_fail_stop_with_stderr_closed_still_exits_74() -> Result<(), Box<dyn Error>>
 fn a_failed_publish_or_cold_tombstone_read_is_record_failed_and_the_daemon_serves_on()
 -> Result<(), Box<dyn Error>> {
     let (project, mut wallet, faults) = faulty_wallet()?;
-    let (refused, refused_hash) = payer_invoice(&project, PAST_THE_BALANCE)?;
+    let (refused, refused_hash) = payer_invoice(&project, WHOLE_BALANCE)?;
     let (fresh, fresh_hash) = payer_invoice(&project, "1000sat")?;
     // The rollback's event publish, then the reserve's read of a tombstone it has not cached.
     let plan = format!("write //events 1 fail; read outbound_tombstones//{fresh_hash} 1 fail");

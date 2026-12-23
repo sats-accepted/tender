@@ -19,10 +19,11 @@ use tender_core::error::ErrorKind;
 use tender_core::fee_limit::MaxRoutingFee;
 use tender_core::network::Network;
 use tender_core::scan::{InvoiceCurrency, Payable, RetrySet, ScanError, scan};
-use tender_core::send::{self, Amount, AmountError};
+use tender_core::send::{self, Amount, AmountError, Fit};
 use tokio::runtime::Handle;
 use tokio::task::{JoinError, JoinHandle};
 
+use crate::channels::payment_limit;
 use crate::kv::KvError;
 use crate::{Channels, RgsUrl, Wallet, joined};
 
@@ -162,6 +163,16 @@ pub enum PayError {
     },
     #[error("the invoice for payment {payment_hash} names no amount, and the send named none")]
     AmountMissing { payment_hash: PaymentHash },
+    /// Refused before the node is asked, so nothing is recorded.
+    #[error(
+        "sending {amount} for payment {payment_hash}: that is over the {limit} one payment can \
+         carry now, routing fees included"
+    )]
+    AmountOverLimit {
+        payment_hash: PaymentHash,
+        amount: Msat,
+        limit: Msat,
+    },
     #[error("the invoice for payment {payment_hash} names no amount, and the send named zero")]
     AmountZero { payment_hash: PaymentHash },
     #[error("payment {payment_hash} is already {state}")]
@@ -277,6 +288,7 @@ impl PayError {
         match self {
             Self::AmountGiven { .. }
             | Self::AmountMissing { .. }
+            | Self::AmountOverLimit { .. }
             | Self::AmountZero { .. }
             | Self::Expired { .. }
             | Self::OtherNetwork { .. }
@@ -461,6 +473,57 @@ fn expired_or_sent(input: &str, records: &Records, expired: ScanError) -> ParseI
 
 fn snapshot_applied(node: &Node) -> bool {
     node.status().latest_rgs_snapshot_timestamp.is_some()
+}
+
+fn amount_refused(payment_hash: PaymentHash, error: AmountError) -> PayError {
+    match error {
+        AmountError::Given { invoice, given } => PayError::AmountGiven {
+            payment_hash,
+            invoice,
+            given,
+        },
+        AmountError::Missing => PayError::AmountMissing { payment_hash },
+        AmountError::Zero => PayError::AmountZero { payment_hash },
+    }
+}
+
+/// What the node is asked to send.
+#[derive(Clone, Copy, Debug)]
+struct Asked {
+    payment_hash: PaymentHash,
+    amount: Msat,
+    max_fee: MaxRoutingFee,
+}
+
+/// Refuses a send no route can carry, unless `records`, read after `limit`, hold a send that text
+/// `input` repeats, which may be what lowered the limit. With no `limit`, no channel is usable
+/// any more, which is the node's to refuse.
+async fn within_limit<F, Fut>(
+    input: &str,
+    asked: Asked,
+    limit: Option<Msat>,
+    records: F,
+) -> Result<(), PayError>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<Records, PayError>>,
+{
+    let Asked {
+        payment_hash,
+        amount,
+        max_fee,
+    } = asked;
+    match limit {
+        Some(limit) if send::fit(amount, max_fee, limit) == Fit::Over => {
+            attempt(input, &records().await?)?;
+            Err(PayError::AmountOverLimit {
+                payment_hash,
+                amount,
+                limit,
+            })
+        }
+        None | Some(_) => Ok(()),
+    }
 }
 
 /// Translates the node's refusal of a send into the library's error; `sync_failure` is why a
@@ -702,9 +765,10 @@ impl Wallet {
     /// The invoice is of another network, a send to it or to another invoice its text names is
     /// pending or succeeded, it is the wallet's own, the amount is named where the invoice names
     /// its own or missing or zero where it names none, the invoice has expired, there is no
-    /// usable channel, the record of why an earlier attempt failed cannot be removed, the node
-    /// refuses the send (naming the RGS server if no snapshot could be synced), the store cannot
-    /// be read, or the runtime shuts down.
+    /// usable channel, the amount is over the most one payment can carry now, the record of why
+    /// an earlier attempt failed cannot be removed, the node refuses the send (naming the RGS
+    /// server if no snapshot could be synced), the store cannot be read, or the runtime shuts
+    /// down.
     pub async fn send(
         &self,
         payable: Payable,
@@ -717,18 +781,8 @@ impl Wallet {
         // Before the amount and expiry checks, so a send repeated after its invoice expired
         // still finds the one it repeats.
         let initial_attempt = attempt(payable.input(), &self.records(payable.retry_set()).await?)?;
-        let amount =
-            send::amount(invoice.amount_milli_satoshis().map(Msat), amount).map_err(|error| {
-                match error {
-                    AmountError::Given { invoice, given } => PayError::AmountGiven {
-                        payment_hash,
-                        invoice,
-                        given,
-                    },
-                    AmountError::Missing => PayError::AmountMissing { payment_hash },
-                    AmountError::Zero => PayError::AmountZero { payment_hash },
-                }
-            })?;
+        let amount = send::amount(invoice.amount_milli_satoshis().map(Msat), amount)
+            .map_err(|error| amount_refused(payment_hash, error))?;
         let max_fee = MaxRoutingFee::resolve(max_fee, self.max_routing_fee, amount.into());
         if invoice.is_expired() {
             return Err(PayError::Expired { payment_hash });
@@ -773,6 +827,16 @@ impl Wallet {
             || invoice.is_expired(),
             || self.records(payable.retry_set()),
         )
+        .await?;
+        let limit = payment_limit(&self.node.list_channels());
+        let asked = Asked {
+            payment_hash,
+            amount: amount.into(),
+            max_fee,
+        };
+        within_limit(payable.input(), asked, limit, || {
+            self.records(payable.retry_set())
+        })
         .await?;
         let invoice = payable.into_invoice();
         let route = RouteParametersConfig {
@@ -1139,6 +1203,14 @@ mod tests {
                 PayError::AmountMissing { payment_hash: HASH },
                 ErrorKind::Rule,
             ),
+            (
+                PayError::AmountOverLimit {
+                    payment_hash: HASH,
+                    amount: Msat(20),
+                    limit: Msat(10),
+                },
+                ErrorKind::Rule,
+            ),
             (PayError::AmountZero { payment_hash: HASH }, ErrorKind::Rule),
             (
                 PayError::Duplicate {
@@ -1244,6 +1316,100 @@ mod tests {
             operation: ldk_node::FailStopOperation::ReserveWrite,
             record: ldk_node::FailStopRecord::Payment(PaymentId(HASH.0)),
             cause: ldk_node::FailStopCause::Cancelled,
+        }
+    }
+
+    /// [`within_limit`]'s answer to a send of `amount` msat with `max_fee` msat of fees, with how
+    /// many times it read the records.
+    fn checked(
+        amount: u64,
+        max_fee: u64,
+        limit: Option<u64>,
+        records: Result<Records, PayError>,
+    ) -> (Result<(), PayError>, usize) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut record_reads = 0_usize;
+        let asked = Asked {
+            payment_hash: HASH,
+            amount: Msat(amount),
+            max_fee: MaxRoutingFee(Msat(max_fee)),
+        };
+        let checked = runtime.block_on(within_limit(TEXT, asked, limit.map(Msat), || {
+            record_reads += 1;
+            async { records }
+        }));
+        (checked, record_reads)
+    }
+
+    #[test]
+    fn only_a_send_whose_amount_alone_is_over_the_limit_is_refused_before_the_node_is_asked() {
+        for unsent in [
+            Record::Nothing,
+            sent(HASH, SendState::Failed { reason: None }),
+        ] {
+            assert!(matches!(
+                checked(1_001, 0, Some(1_000), Ok(alone(unsent))),
+                (
+                    Err(PayError::AmountOverLimit {
+                        payment_hash: HASH,
+                        amount: Msat(1_001),
+                        limit: Msat(1_000),
+                    }),
+                    1
+                )
+            ));
+        }
+        for (amount, max_fee, limit) in [
+            (1_000, 0, Some(1_000)),
+            (1_000, 50, Some(1_000)),
+            (1_001, 0, None),
+        ] {
+            assert!(matches!(
+                checked(amount, max_fee, limit, Ok(alone(Record::Nothing))),
+                (Ok(()), 0)
+            ));
+        }
+    }
+
+    #[test]
+    fn a_send_over_the_limit_whose_records_cannot_be_read_again_is_answered_with_why() {
+        let unread = PayError::Payment {
+            payment_hash: HASH,
+            source: NodeError::PersistenceFailed,
+        };
+        assert!(matches!(
+            checked(1_001, 0, Some(1_000), Err(unread)),
+            (
+                Err(PayError::Payment {
+                    payment_hash: HASH,
+                    source: NodeError::PersistenceFailed,
+                }),
+                1
+            )
+        ));
+    }
+
+    #[test]
+    fn a_send_over_the_limit_that_repeats_one_is_answered_with_that_send() {
+        for state in [SendState::Pending, SendState::Succeeded { fee: None }] {
+            assert!(matches!(
+                checked(1_001, 0, Some(1_000), Ok(alone(sent(HASH, state)))).0,
+                Err(PayError::Duplicate { payment_hash: HASH, state: found }) if found == state
+            ));
+            let other = Records {
+                chosen: (HASH, Record::Nothing),
+                others: vec![(OTHER, sent(OTHER, state))],
+            };
+            assert!(matches!(
+                checked(1_001, 0, Some(1_000), Ok(other)).0,
+                Err(PayError::SentToAnother {
+                    pays: HASH,
+                    sent: OTHER,
+                    ..
+                })
+            ));
         }
     }
 

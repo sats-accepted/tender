@@ -285,10 +285,18 @@ rust-lightning: a contribution goes only into a splice its owner initiates.
   offers the LSP, which carries the amount and every routing fee
   after it, and LDK's router takes the limit LDK reports for the next HTLC
   as the first hop's liquidity, so it never routes over the cap (Evidence).
-  That limit is the cap less the HTLCs already in flight, so other sends
-  pending lower it.
+  That limit is the lower of what the HTLCs already in flight leave of the
+  cap and of the wallet's balance, so other sends pending lower it.
   - A Lightning send whose amount alone is over that limit is refused
-    before it is tried, naming the limit (`422`): no route can carry it.
+    before it is tried (`422`, `/problems/amount-over-limit`, with the limit
+    in `limit_msat`): no route can carry it, in one part or several, since
+    every part leaves over a usable channel (Evidence). The limit is the sum
+    of those channels' limits, as LDK can split a payment over them. It is
+    read once, after the send's waits. One that rises after the read costs a
+    refusal that records nothing, and one that falls leaves the node to
+    refuse the send. Before the refusal the store is read again, as the send
+    that lowered the limit may be this one's twin, and a repeated send is
+    answered with the first (`409`, spec 01).
   - One whose amount is within it, but whose amount plus routing-fee limit
     is not, is sent. If the node refuses it as it begins (`422`, spec 01),
     the refusal names that limit beside the routing-fee limit, since
@@ -750,6 +758,18 @@ whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
   first hop's exact liquidity (`CandidateRouteHop::effective_capacity`,
   `lightning/src/routing/router.rs:1937-1939`). Inference: no route it
   finds offers an HTLC over it.
+- Read on 2026-12-23 at rust-lightning `b050555cf`: that limit is the
+  wallet's balance less its outbound HTLCs and the reserve the peer asks of
+  it, less any commitment fee it must leave room for, then lowered by the
+  dust exposure limit and the peer's in-flight cap, and zero while the peer's
+  maximum number of HTLCs is pending
+  (`lightning/src/sign/tx_builder.rs:683-835`); with a splice unlocked it is
+  the smallest over the fundings (`lightning/src/ln/channel.rs:15261-15282`).
+  Inference: with a cap that follows the channel's value, the balance is the
+  lower of the two, so the limit is `spendable_msat` or less. The router
+  takes what a payment's earlier parts use of a hop, fees included, from that
+  hop's limit (`lightning/src/routing/router.rs:3012-3019`, `:3699-3710`).
+  Inference: the limit bounds the whole payment, not each part.
 - rust-lightning's cooperative close takes the fee from the funder's output
   (`build_closing_transaction`, `channel.rs:8042-8060`).
   `closing_complete`, the simple close in which "the node sending

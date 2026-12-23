@@ -112,6 +112,10 @@ pub(super) enum WalletProblem {
     AmountOutsideSizes {
         payment_sizes: BTreeSet<PaymentSizes>,
     },
+    AmountOverLimit {
+        /// The most one payment can carry now, routing fees included.
+        limit: Msat,
+    },
     Bolt12Unsupported,
     ChannelUnusable,
     ClaimInProgress,
@@ -175,6 +179,7 @@ impl WalletProblem {
             Self::AmountGiven => "amount-given",
             Self::AmountMissing => "amount-missing",
             Self::AmountOutsideSizes { .. } => "amount-outside-sizes",
+            Self::AmountOverLimit { .. } => "amount-over-limit",
             Self::Bolt12Unsupported => "bolt12-unsupported",
             Self::ChannelUnusable => "channel-unusable",
             Self::ClaimInProgress => "claim-in-progress",
@@ -216,6 +221,9 @@ impl WalletProblem {
             Self::AmountGiven => "The invoice names its own amount",
             Self::AmountMissing => "The invoice names no amount",
             Self::AmountOutsideSizes { .. } => "The LSP does not serve this amount",
+            Self::AmountOverLimit { .. } => {
+                "The amount is over what this wallet can send in one payment now"
+            }
             Self::Bolt12Unsupported => "The payment is a BOLT 12 offer",
             Self::ChannelUnusable => "The channel with the LSP is not usable",
             Self::ClaimInProgress => "A payment to this invoice is being claimed",
@@ -269,6 +277,10 @@ impl WalletProblem {
             Self::AmountOutsideSizes { .. } => {
                 "The receive needs inbound liquidity, which the LSP sells for the payments in \
                  `payment_sizes`; receive an amount within them."
+            }
+            Self::AmountOverLimit { .. } => {
+                "It can send at most `limit_msat`, routing fees included. Sends still pending \
+                 lower that."
             }
             Self::Bolt12Unsupported => {
                 "`bolt11` holds a BOLT 12 offer and no BOLT11 invoice; ask the payee for one."
@@ -405,6 +417,7 @@ impl WalletProblem {
             Self::AmountOutsideSizes { payment_sizes } => {
                 vec![("payment_sizes", sizes_value(payment_sizes))]
             }
+            Self::AmountOverLimit { limit } => vec![("limit_msat", msat(*limit))],
             Self::ExpiryTooLong { longest_expiry } => {
                 vec![("longest_expiry_secs", longest_expiry.as_secs().into())]
             }
@@ -447,6 +460,7 @@ impl WalletProblem {
             | Self::AmountGiven
             | Self::AmountMissing
             | Self::AmountOutsideSizes { .. }
+            | Self::AmountOverLimit { .. }
             | Self::Bolt12Unsupported
             | Self::ChannelUnusable
             | Self::ClaimInProgress
@@ -779,6 +793,7 @@ fn pay_problem(error: &PayError) -> WalletProblem {
     match error {
         PayError::AmountGiven { .. } => WalletProblem::AmountGiven,
         PayError::AmountMissing { .. } => WalletProblem::AmountMissing,
+        PayError::AmountOverLimit { limit, .. } => WalletProblem::AmountOverLimit { limit: *limit },
         PayError::AmountZero { .. } => WalletProblem::ZeroAmount,
         PayError::Duplicate { payment_hash, .. }
         | PayError::DuplicateRaced { payment_hash, .. } => WalletProblem::PaymentExists {
@@ -1238,6 +1253,32 @@ mod tests {
         for problem in [Problem::from(unexpired()), Problem::from(after_expiry())] {
             assert_eq!(location(problem), Some(path.clone()));
         }
+    }
+
+    #[test]
+    fn a_send_over_what_one_payment_can_carry_is_refused_naming_the_most_it_can() {
+        let error = PayError::AmountOverLimit {
+            payment_hash: HASH,
+            amount: Msat(120_000_000),
+            limit: Msat(49_500_000),
+        };
+        let problem = WalletProblem::AmountOverLimit {
+            limit: Msat(49_500_000),
+        };
+        assert_eq!(
+            Problem::from(error).details(),
+            ProblemDetails {
+                kind: "/problems/amount-over-limit".to_string(),
+                title: problem.title().to_string(),
+                status: 422,
+                detail: problem.detail().to_string(),
+                causes: vec![format!(
+                    "sending 120000000 msat for payment {HASH}: that is over the 49500000 msat \
+                     one payment can carry now, routing fees included"
+                )],
+                fields: serde_json::Map::from_iter([("limit_msat".to_string(), "49500000".into())]),
+            }
+        );
     }
 
     #[test]

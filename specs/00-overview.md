@@ -234,8 +234,9 @@ Questions).
 - An amount that is neither spendable nor resolved (a deposit not yet
   spliced in, a splice-in waiting for the LSP's depth, an incoming payment not
   yet claimed, a closed channel's funds not yet swept) is shown as pending
-  beside the balance, never added to it, each part with why it waits (spec 03,
-  The balance).
+  beside the balance, never added to it, each part with why it waits. So is a
+  payment on its way out for longer than one should take, which may still
+  arrive or come back (spec 03, The balance).
 
 ### Fee limits
 

@@ -34,6 +34,8 @@ pub enum InvalidResponse {
     EmptyNodeId,
     #[error("pending closing part has an empty channel ID")]
     EmptyPendingChannelId,
+    #[error("pending outgoing part has an empty payment hash")]
+    EmptyPendingPaymentHash,
     #[error("pending {reason} part has an empty txid")]
     EmptyPendingTxid { reason: &'static str },
     #[error("invoice {payment_hash} is {state} yet carries a failure")]
@@ -291,6 +293,20 @@ fn pending_part_from_wire(part: wire::PendingPart) -> Result<PendingPart<String>
         wire::PendingPart::NoChannel { amount_msat } => Ok(PendingPart::NoChannel {
             amount: amount_msat.0,
         }),
+        wire::PendingPart::Outgoing {
+            amount_msat,
+            payment_hash,
+            timeout_height,
+        } => {
+            if payment_hash.is_empty() {
+                return Err(InvalidResponse::EmptyPendingPaymentHash);
+            }
+            Ok(PendingPart::Outgoing {
+                amount: amount_msat.0,
+                payment_hash,
+                timeout_height,
+            })
+        }
         wire::PendingPart::Splicing {
             amount_msat,
             txid,
@@ -962,6 +978,21 @@ mod tests {
             closing("", "null"),
             Err(InvalidResponse::EmptyPendingChannelId)
         );
+        let outgoing = |hash: &str| {
+            parse(&format!(
+                r#"{{"reason":"outgoing","amount_msat":"1000","payment_hash":"{hash}","timeout_height":344}}"#
+            ))
+            .map(|balance| balance.pending_parts)
+        };
+        assert_eq!(
+            outgoing("ee"),
+            Ok(vec![PendingPart::Outgoing {
+                amount: Msat(1_000),
+                payment_hash: "ee".to_string(),
+                timeout_height: 344,
+            }])
+        );
+        assert_eq!(outgoing(""), Err(InvalidResponse::EmptyPendingPaymentHash));
         assert_eq!(
             parse(r#"{"reason":"splicing","amount_msat":"1000","txid":"aa","confirmations":null}"#),
             Err(InvalidResponse::HalfSignedSplice)

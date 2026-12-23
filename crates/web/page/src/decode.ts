@@ -32,6 +32,7 @@ export type DecodeKind =
   | "EmptyFailureReason"
   | "EmptyNodeId"
   | "EmptyPendingChannelId"
+  | "EmptyPendingPaymentHash"
   | "EmptyPendingTxid"
   | "EndedInvoiceWithFailure"
   | "EventMissingFailure"
@@ -281,6 +282,13 @@ function pendingPart(value: unknown, at: string): PendingPart {
     case "no_channel":
     case "waiting":
       return { reason, amount };
+    case "outgoing": {
+      const paymentHash = string(field("payment_hash"), `${at}.payment_hash`);
+      if (paymentHash === "") {
+        throw new DecodeError("EmptyPendingPaymentHash", "pending outgoing part has an empty payment hash");
+      }
+      return { reason, amount, paymentHash, timeoutHeight: u32(field("timeout_height"), `${at}.timeout_height`) };
+    }
     case "splicing": {
       const splice = optional(fields, "txid", string, at);
       const confirmations = optional(fields, "confirmations", u32, at);

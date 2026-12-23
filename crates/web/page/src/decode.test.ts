@@ -40,7 +40,7 @@ test("every fixture tender-api serializes decodes", () => {
   assert.deepEqual(decode.address(fixture("address")), { address: "bcrt1qfixtureaddress", qr: "bitcoin:BCRT1QFIXTUREADDRESS" });
   const [full, first] = (fixture("balance") as unknown[]).map(decode.balance);
   assert.equal(full?.spendable, 18_446_744_073_709_551_615n);
-  assert.equal(full?.parts.length, 12);
+  assert.equal(full?.parts.length, 13);
   assert.deepEqual(
     full?.parts.map((part) => part.reason),
     [
@@ -52,6 +52,7 @@ test("every fixture tender-api serializes decodes", () => {
       "fee_over_share",
       "incoming_payment",
       "no_channel",
+      "outgoing",
       "splicing",
       "splicing",
       "unconfirmed",
@@ -102,6 +103,7 @@ const EVERY_KIND: Record<decode.DecodeKind, true> = {
   EmptyFailureReason: true,
   EmptyNodeId: true,
   EmptyPendingChannelId: true,
+  EmptyPendingPaymentHash: true,
   EmptyPendingTxid: true,
   EndedInvoiceWithFailure: true,
   EventMissingFailure: true,
@@ -142,7 +144,7 @@ test("each invariant's fixture is refused with its own error", () => {
     payment: decode.payment,
   };
   const invalid = fixture("invalid") as { kind: decode.DecodeKind; decoder: string; value: unknown; field?: string }[];
-  assert.equal(invalid.length, 35);
+  assert.equal(invalid.length, 36);
   assert.deepEqual([...new Set(invalid.map(({ kind }) => kind))].sort(), Object.keys(EVERY_KIND).sort());
   for (const { kind, decoder, value, field } of invalid) {
     const run = decoders[decoder];

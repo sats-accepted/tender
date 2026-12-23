@@ -8,6 +8,7 @@ use std::time::Duration;
 use crate::amount::{Msat, Sat};
 use crate::closing::{ChannelClaim, Unlocks, closing};
 use crate::fee_rate::{Bid, MaxOnchainFeeRate, SatPerVb};
+use crate::outgoing::{SendInFlight, Stuck, StuckSendAfter, outgoing};
 use crate::splice_in::{self, Coin, Decision, Hold, MaxSpliceInFeeShare, decide, input_fee};
 
 /// The one balance the user sees.
@@ -88,7 +89,7 @@ pub struct SignedSplice<Tx> {
 
 /// One part of `pending_msat`, carrying why it waits and the fields spec 03 names for that reason.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub enum PendingPart<Tx, Ch = Tx> {
+pub enum PendingPart<Tx, Ch = Tx, Ph = Tx> {
     BelowDust {
         amount: Msat,
         added: Msat,
@@ -119,6 +120,11 @@ pub enum PendingPart<Tx, Ch = Tx> {
     NoChannel {
         amount: Msat,
     },
+    Outgoing {
+        amount: Msat,
+        payment_hash: Ph,
+        timeout_height: u32,
+    },
     Splicing {
         amount: Msat,
         signed: Option<SignedSplice<Tx>>,
@@ -132,7 +138,7 @@ pub enum PendingPart<Tx, Ch = Tx> {
     },
 }
 
-impl<Tx, Ch> PendingPart<Tx, Ch> {
+impl<Tx, Ch, Ph> PendingPart<Tx, Ch, Ph> {
     pub const fn amount(&self) -> Msat {
         match self {
             Self::BelowDust { amount, .. }
@@ -142,6 +148,7 @@ impl<Tx, Ch> PendingPart<Tx, Ch> {
             | Self::FeeOverShare { amount, .. }
             | Self::IncomingPayment { amount }
             | Self::NoChannel { amount }
+            | Self::Outgoing { amount, .. }
             | Self::Splicing { amount, .. }
             | Self::Unconfirmed { amount, .. }
             | Self::Waiting { amount } => *amount,
@@ -168,7 +175,7 @@ pub struct LiveSpliceIn<Tx> {
     clippy::struct_excessive_bools,
     reason = "one flag per spec 03 uncounted cause"
 )]
-pub struct BalanceSnapshot<Tx, Ch = Tx> {
+pub struct BalanceSnapshot<Tx, Ch = Tx, Ph = Tx> {
     pub spendable: Vec<Msat>,
     pub incoming_htlcs: Vec<Msat>,
     pub unconfirmed: Vec<UnconfirmedCoin<Tx>>,
@@ -182,6 +189,8 @@ pub struct BalanceSnapshot<Tx, Ch = Tx> {
     pub claims: Vec<ChannelClaim<Ch>>,
     /// Precondition: read no earlier than `claims`.
     pub tip: u32,
+    pub sends: Vec<SendInFlight<Ph>>,
+    pub stuck_send_after: StuckSendAfter,
     pub has_closing_or_changed_channel: bool,
     pub has_missing_splice_in_record: bool,
     pub has_unaccounted_locked_coins: bool,
@@ -189,9 +198,9 @@ pub struct BalanceSnapshot<Tx, Ch = Tx> {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ComputedBalance<Tx, Ch = Tx> {
+pub struct ComputedBalance<Tx, Ch = Tx, Ph = Tx> {
     pub balance: Balance,
-    pub pending: Vec<PendingPart<Tx, Ch>>,
+    pub pending: Vec<PendingPart<Tx, Ch, Ph>>,
     pub uncounted: bool,
 }
 
@@ -199,10 +208,10 @@ fn sum_sats(coins: &[Sat]) -> Msat {
     total(coins.iter().copied().map(Msat::from))
 }
 
-fn push_below_fee_partition<Tx, Ch>(
+fn push_below_fee_partition<Tx, Ch, Ph>(
     confirmed: &[Sat],
     bid: Bid,
-    pending: &mut Vec<PendingPart<Tx, Ch>>,
+    pending: &mut Vec<PendingPart<Tx, Ch, Ph>>,
 ) -> Vec<Sat> {
     let Some(resolved) = bid.resolved() else {
         return Vec::new();
@@ -221,12 +230,12 @@ fn push_below_fee_partition<Tx, Ch>(
     kept
 }
 
-fn push_confirmed_parts<Tx, Ch>(
+fn push_confirmed_parts<Tx, Ch, Ph>(
     confirmed: &[Sat],
     channel: splice_in::Channel,
     bid: Bid,
     max_share: MaxSpliceInFeeShare,
-    pending: &mut Vec<PendingPart<Tx, Ch>>,
+    pending: &mut Vec<PendingPart<Tx, Ch, Ph>>,
 ) {
     let decision = decide(
         channel,
@@ -287,11 +296,11 @@ fn push_confirmed_parts<Tx, Ch>(
 }
 
 /// Spec 03, The balance: computes `spendable`, `pending`, and `uncounted` from a node snapshot.
-pub fn compute_balance<Tx: Ord, Ch: Copy + Ord>(
-    snapshot: BalanceSnapshot<Tx, Ch>,
-) -> ComputedBalance<Tx, Ch> {
+pub fn compute_balance<Tx: Ord, Ch: Copy + Ord, Ph>(
+    snapshot: BalanceSnapshot<Tx, Ch, Ph>,
+) -> ComputedBalance<Tx, Ch, Ph> {
     let incoming = total(snapshot.incoming_htlcs);
-    let mut pending: Vec<PendingPart<Tx, Ch>> = (incoming > Msat(0))
+    let mut pending: Vec<PendingPart<Tx, Ch, Ph>> = (incoming > Msat(0))
         .then_some(PendingPart::IncomingPayment { amount: incoming })
         .into_iter()
         .chain(
@@ -338,11 +347,25 @@ pub fn compute_balance<Tx: Ord, Ch: Copy + Ord>(
             }),
     );
 
+    let outgoing = outgoing(snapshot.sends, snapshot.stuck_send_after);
+    pending.extend(outgoing.stuck.into_iter().map(
+        |Stuck {
+             payment_hash,
+             amount,
+             timeout_height,
+         }| PendingPart::Outgoing {
+            amount,
+            payment_hash,
+            timeout_height,
+        },
+    ));
+
     let balance = Balance::new(snapshot.spendable, pending.iter().map(PendingPart::amount));
     ComputedBalance {
         balance,
         pending,
         uncounted: closing.uncounted
+            || outgoing.uncounted
             || snapshot.has_closing_or_changed_channel
             || snapshot.has_missing_splice_in_record
             || snapshot.has_unaccounted_locked_coins
@@ -364,6 +387,7 @@ mod tests {
     use super::*;
     use crate::closing::{Claim, Listing};
     use crate::fee_rate::FeeRate;
+    use crate::outgoing::{Htlc, HtlcState, SendStatus};
     use crate::splice_in::DUST_LIMIT;
 
     fn secs(secs: u64) -> Duration {
@@ -382,6 +406,8 @@ mod tests {
             max_splice_in_fee_share: MaxSpliceInFeeShare::default(),
             claims: Vec::new(),
             tip: 100,
+            sends: Vec::new(),
+            stuck_send_after: StuckSendAfter::default(),
             has_closing_or_changed_channel: false,
             has_missing_splice_in_record: false,
             has_unaccounted_locked_coins: false,
@@ -684,6 +710,47 @@ mod tests {
     }
 
     #[test]
+    fn a_stuck_send_is_an_outgoing_part_beside_the_spendable_it_left() {
+        let send = |status| SendInFlight {
+            payment_hash: "hash",
+            status,
+            age: None,
+            htlcs: vec![Htlc {
+                amount: Msat(5_000),
+                timeout_height: 200,
+                state: HtlcState::InFlight,
+            }],
+        };
+        let stuck = compute_balance(BalanceSnapshot {
+            spendable: vec![Msat(44_000)],
+            sends: vec![send(SendStatus::Pending)],
+            ..empty_snapshot()
+        });
+        assert_eq!(
+            stuck,
+            ComputedBalance {
+                balance: Balance {
+                    spendable: Msat(44_000),
+                    pending: Msat(5_000),
+                },
+                pending: vec![PendingPart::Outgoing {
+                    amount: Msat(5_000),
+                    payment_hash: "hash",
+                    timeout_height: 200,
+                }],
+                uncounted: false,
+            }
+        );
+
+        let unclear = compute_balance(BalanceSnapshot {
+            sends: vec![send(SendStatus::Unclear)],
+            ..empty_snapshot()
+        });
+        assert_eq!(unclear.pending, Vec::new());
+        assert!(unclear.uncounted);
+    }
+
+    #[test]
     fn uncounted_flags_each_spec_cause_and_nothing_else() {
         assert!(
             !compute_balance(BalanceSnapshot {
@@ -938,6 +1005,8 @@ mod tests {
                 max_splice_in_fee_share: MaxSpliceInFeeShare::new(share_pct).unwrap(),
                 claims: Vec::new(),
                 tip: 100,
+                sends: Vec::new(),
+                stuck_send_after: StuckSendAfter::default(),
                 has_closing_or_changed_channel: false,
                 has_missing_splice_in_record: false,
                 has_unaccounted_locked_coins: false,
@@ -956,6 +1025,7 @@ mod tests {
                 | PendingPart::Waiting { amount } => Some(*amount),
                 PendingPart::Closing { .. }
                 | PendingPart::IncomingPayment { .. }
+                | PendingPart::Outgoing { .. }
                 | PendingPart::Splicing { .. }
                 | PendingPart::Unconfirmed { .. } => None,
             }));

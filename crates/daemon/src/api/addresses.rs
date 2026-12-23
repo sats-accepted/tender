@@ -101,6 +101,7 @@ mod tests {
             max_routing_fee: None,
             max_onchain_fee_rate: tender_node::MaxOnchainFeeRate::default(),
             max_splice_in_fee_share: tender_node::MaxSpliceInFeeShare::default(),
+            stuck_send_after: tender_node::StuckSendAfter::default(),
         };
         let mnemonic = Mnemonic::create(&data_dir.network_dir(settings.network)).unwrap();
         let runtime = tokio::runtime::Builder::new_multi_thread()

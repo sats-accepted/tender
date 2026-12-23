@@ -50,6 +50,8 @@ export function pending(part: PendingPart): string {
       return `${amount}: an incoming payment not yet claimed`;
     case "no_channel":
       return `${amount}: confirmed, waiting for a usable channel`;
+    case "outgoing":
+      return `${amount}: payment ${part.paymentHash}, still in flight; it can time out after block ${part.timeoutHeight}`;
     case "splicing":
       return `${amount}: splicing into the channel (${splice(part.signed)})`;
     case "unconfirmed":

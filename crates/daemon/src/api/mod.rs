@@ -19,7 +19,9 @@ use axum::{Json, Router};
 use tender_api::time::rfc3339;
 use tender_api::{Balance, MsatString, Node, PendingPart as WirePendingPart, ProblemDetails};
 use tender_node::bitcoin::Txid;
-use tender_node::{BalanceReport, ChannelId, PendingPart, SignedSplice, Unlocks, Wallet};
+use tender_node::{
+    BalanceReport, ChannelId, PaymentHash, PendingPart, SignedSplice, Unlocks, Wallet,
+};
 use tokio::sync::{mpsc, watch};
 use utoipa::OpenApi;
 use utoipa::openapi::OpenApi as Document;
@@ -71,7 +73,7 @@ async fn node(State(served): State<Served>) -> Json<Node> {
     })
 }
 
-fn pending_part_wire(part: &PendingPart<Txid, ChannelId>) -> WirePendingPart {
+fn pending_part_wire(part: &PendingPart<Txid, ChannelId, PaymentHash>) -> WirePendingPart {
     match *part {
         PendingPart::BelowDust {
             amount,
@@ -121,6 +123,15 @@ fn pending_part_wire(part: &PendingPart<Txid, ChannelId>) -> WirePendingPart {
         },
         PendingPart::NoChannel { amount } => WirePendingPart::NoChannel {
             amount_msat: MsatString(amount),
+        },
+        PendingPart::Outgoing {
+            amount,
+            payment_hash,
+            timeout_height,
+        } => WirePendingPart::Outgoing {
+            amount_msat: MsatString(amount),
+            payment_hash: payment_hash.to_string(),
+            timeout_height,
         },
         PendingPart::Splicing { amount, signed } => {
             let (txid, confirmations) = match signed {
@@ -304,7 +315,10 @@ mod tests {
         assert_eq!(schemas["Lagged"]["required"], serde_json::json!(["missed"]));
     }
 
-    fn check_pending_part_wire(part: PendingPart<Txid, ChannelId>, expected: WirePendingPart) {
+    fn check_pending_part_wire(
+        part: PendingPart<Txid, ChannelId, PaymentHash>,
+        expected: WirePendingPart,
+    ) {
         let report = BalanceReport {
             balance: tender_node::Balance {
                 spendable: tender_node::Msat(10_000),
@@ -445,6 +459,18 @@ mod tests {
             },
             WirePendingPart::NoChannel {
                 amount_msat: msat(10_000),
+            },
+        );
+        check_pending_part_wire(
+            PendingPart::Outgoing {
+                amount: Msat(10_000),
+                payment_hash: PaymentHash([0xee; 32]),
+                timeout_height: 344,
+            },
+            WirePendingPart::Outgoing {
+                amount_msat: msat(10_000),
+                payment_hash: "ee".repeat(32),
+                timeout_height: 344,
             },
         );
         check_pending_part_wire(

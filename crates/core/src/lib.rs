@@ -9,6 +9,7 @@ pub mod fee_limit;
 pub mod fee_rate;
 pub mod invoice;
 pub mod network;
+pub mod outgoing;
 pub mod quote;
 pub mod receive;
 pub mod report;

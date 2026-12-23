@@ -1372,6 +1372,57 @@ fn a_channel_the_lsp_force_closes_is_uncounted_then_its_sweep_is_pending_coins()
     Ok(())
 }
 
+#[test]
+#[ignore = "needs Docker and just images; run with just e2e"]
+fn a_stuck_send_is_outgoing_across_a_restart_until_it_fails_back() -> Result<(), Box<dyn Error>> {
+    const OPENED_MSAT: u64 = 49_500_000;
+    // An hour, on both sides of the restart, so only the restart can show the send.
+    const THRESHOLD: &[(&str, &str)] = &[("TENDER_STUCK_SEND_AFTER_SECS", "3600")];
+    let is_outgoing =
+        |part: &tender_api::PendingPart| matches!(part, tender_api::PendingPart::Outgoing { .. });
+    let stuck = |wallet: &Wallet| -> Result<(u64, u32), Box<dyn Error>> {
+        let balance = balance_once(wallet, OPENED_MSAT, "the held send", |balance| {
+            balance.pending.iter().any(is_outgoing)
+        })?;
+        let [
+            tender_api::PendingPart::Outgoing {
+                amount_msat,
+                payment_hash,
+                timeout_height,
+            },
+        ] = balance.pending.as_slice()
+        else {
+            return Err(format!("more than the held send is pending: {balance:?}").into());
+        };
+        assert_eq!(payment_hash, HELD_HASH);
+        assert_eq!(balance.spendable_msat.0.0 + amount_msat.0.0, OPENED_MSAT);
+        assert!(!balance.uncounted, "{balance:?}");
+        Ok((amount_msat.0.0, *timeout_height))
+    };
+
+    let (project, mut wallet) = with_a_channel()?;
+    wallet.restart(&project, THRESHOLD)?;
+    let (_, held_id) = held_send(&project, &wallet)?;
+    let young: tender_api::Balance = wallet.api_get("/balance")?;
+    assert_eq!(young.pending, []);
+    assert!(young.spendable_msat.0.0 < OPENED_MSAT, "{young:?}");
+    assert!(!young.uncounted, "{young:?}");
+
+    wallet.restart(&project, THRESHOLD)?;
+    let (amount, timeout_height) = stuck(&wallet)?;
+    // The payer's 1,000 sat, and the LSP's fee of 1 sat.
+    assert_eq!(amount, 1_001_000);
+    let tip: u32 = project.bitcoin_cli(&["getblockcount"])?.parse()?;
+    assert!(timeout_height > tip, "{timeout_height} at {tip}");
+
+    project.node("payer", &["bolt11-fail-for-id", &held_id])?;
+    let back = balance_once(&wallet, OPENED_MSAT, "the send back", |balance| {
+        balance.pending.is_empty() && balance.spendable_msat.0.0 == OPENED_MSAT
+    })?;
+    assert!(!back.uncounted, "{back:?}");
+    Ok(())
+}
+
 /// The send to `hash` as `GET` reads it: its state, and why it failed.
 fn read_send(
     wallet: &Wallet,

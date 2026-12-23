@@ -9,6 +9,7 @@ mod channels;
 #[cfg(any(test, feature = "fault-injection"))]
 pub mod faults;
 mod follow;
+mod hand_off;
 mod invoices;
 mod kv;
 mod lock;
@@ -35,6 +36,7 @@ pub use address::AddressError;
 pub use balance::{BalanceError, BalanceReport, WalletSyncTimes};
 pub use channels::{Channel, ChannelState, ChannelsError, Commitments, Funding};
 pub use follow::{FollowError, InvoiceEnd, SendEnd};
+use hand_off::HandOffs;
 pub use invoices::{Invoice, InvoiceError, InvoiceState, RecordError, RepairError};
 pub use kv::{KvError, KvOperation, RecordDecodeError, WipeEvidence};
 use kv::{KvStore, SharedStore};
@@ -83,6 +85,7 @@ pub use tender_core::fee_limit::{MaxLiquidityFee, MaxRoutingFee};
 pub use tender_core::fee_rate::{MaxOnchainFeeRate, NotSatPerVb, SatPerVb, SatPerVbZero};
 pub use tender_core::invoice::{DEFAULT_EXPIRY_SECS, Paid, address_qr, receive_qr};
 pub use tender_core::network::{Network, NotNetwork};
+pub use tender_core::outgoing::StuckSendAfter;
 pub use tender_core::quote::{PaymentSizes, Refusal as QuoteRefusal};
 pub use tender_core::receive::UnlockedSplice;
 use tender_core::report;
@@ -308,6 +311,7 @@ pub struct Wallet {
     max_routing_fee: Option<MaxRoutingFee>,
     max_onchain_fee_rate: MaxOnchainFeeRate,
     max_splice_in_fee_share: MaxSpliceInFeeShare,
+    hand_offs: HandOffs,
     rgs_url: RgsUrl,
     runtime: Handle,
     node: Arc<Node>,
@@ -823,6 +827,7 @@ impl Wallet {
             max_routing_fee: settings.max_routing_fee,
             max_onchain_fee_rate: settings.max_onchain_fee_rate,
             max_splice_in_fee_share: settings.max_splice_in_fee_share,
+            hand_offs: HandOffs::new(settings.stuck_send_after),
             rgs_url: settings.rgs_url.clone(),
             runtime,
             node,
@@ -988,6 +993,7 @@ mod tests {
             max_routing_fee: None,
             max_onchain_fee_rate: MaxOnchainFeeRate::default(),
             max_splice_in_fee_share: MaxSpliceInFeeShare::default(),
+            stuck_send_after: StuckSendAfter::default(),
         }
     }
 

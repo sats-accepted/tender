@@ -647,6 +647,13 @@ fn described_pending(part: &PendingPart<String>) -> String {
         } => format!("{amount} fee_over_share (fee {fee}, max {max_share})"),
         PendingPart::IncomingPayment { amount } => format!("{amount} incoming_payment"),
         PendingPart::NoChannel { amount } => format!("{amount} no_channel"),
+        PendingPart::Outgoing {
+            amount,
+            payment_hash,
+            timeout_height,
+        } => format!(
+            "{amount} outgoing (payment {payment_hash}, can time out after block {timeout_height})"
+        ),
         PendingPart::Splicing { amount, signed } => match signed {
             None => format!("{amount} splicing (negotiating)"),
             Some(SignedSplice {
@@ -688,8 +695,9 @@ async fn balance(client: &Client, max_age: MaxAge) -> Result<(), Box<dyn Error>>
     }
     if balance.uncounted {
         eprintln!(
-            "warning: some funds of a closing or closed channel, an unrecorded splice-in, or \
-             unaccounted locked coins may not be in this balance"
+            "warning: some funds of a closing or closed channel, a send in flight that is not \
+             known to be pending, an unrecorded splice-in, or unaccounted locked coins may not \
+             be in this balance"
         );
     }
     match freshness(now, balance.synced_at, max_age) {
@@ -986,6 +994,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines, reason = "one case per kind of part")]
     fn every_pending_part_renders_its_amount_reason_and_fields() {
         use tender_core::fee_rate::{MaxOnchainFeeRate, SatPerVb};
         use tender_core::splice_in::MaxSpliceInFeeShare;
@@ -1045,6 +1054,14 @@ mod tests {
                 amount: Msat(50_000_000),
             }),
             "50000000 msat no_channel"
+        );
+        assert_eq!(
+            described_pending(&PendingPart::Outgoing {
+                amount: Msat(1_001_000),
+                payment_hash: "ee".to_string(),
+                timeout_height: 344,
+            }),
+            "1001000 msat outgoing (payment ee, can time out after block 344)"
         );
         assert_eq!(
             described_pending(&PendingPart::Splicing {

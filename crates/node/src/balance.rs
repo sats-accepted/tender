@@ -8,11 +8,14 @@ use std::time::Duration;
 use ldk_node::bitcoin::{OutPoint, Txid};
 use ldk_node::lightning::chain::channelmonitor::BalanceSource;
 use ldk_node::lightning::ln::channel_state::SpliceCandidateStatus;
+use ldk_node::lightning::ln::channelmanager::PaymentId;
 use ldk_node::lightning::ln::types::ChannelId;
-use ldk_node::payment::{ConfirmationStatus, UnspentOutput};
+use ldk_node::lightning_types::payment::PaymentHash;
+use ldk_node::payment::{ConfirmationStatus, PaymentStatus, UnspentOutput};
 use ldk_node::{
     BalanceDetails, ChannelDetails, InboundHTLCDetails, InboundHTLCStateDetails, LightningBalance,
-    Node, PendingSweepBalance, SpliceCandidate, SpliceParameters, UserSpliceId,
+    Node, OutboundHTLCDetails, OutboundHTLCStateDetails, PendingSweepBalance, SpliceCandidate,
+    SpliceParameters, UserSpliceId,
 };
 use tender_core::amount::{Msat, Sat};
 use tender_core::balance::{
@@ -22,6 +25,7 @@ use tender_core::balance::{
 use tender_core::closing::{ChannelClaim, Claim, Listing};
 use tender_core::error::ErrorKind;
 use tender_core::fee_rate::{Bid, FeeRate};
+use tender_core::outgoing::{Htlc, HtlcState, SendInFlight, SendStatus, StuckSendAfter};
 use tokio::task::JoinError;
 
 use crate::Wallet;
@@ -50,7 +54,7 @@ impl BalanceError {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BalanceReport {
     pub balance: Balance,
-    pub pending: Vec<PendingPart<Txid, ChannelId>>,
+    pub pending: Vec<PendingPart<Txid, ChannelId, PaymentHash>>,
     /// Whether funds may exist that neither spendable nor pending includes (spec 03, The balance).
     pub uncounted: bool,
     /// Read from the same node status as the balance.
@@ -171,6 +175,75 @@ fn pending_inbound_htlc_msat(htlc: &InboundHTLCDetails) -> Option<Msat> {
             | InboundHTLCStateDetails::AwaitingRemoteRevokeToRemoveFulfill,
         )
         | None => None,
+    }
+}
+
+const fn htlc_state(state: Option<&OutboundHTLCStateDetails>) -> HtlcState {
+    match state {
+        None => HtlcState::Unreadable,
+        Some(
+            OutboundHTLCStateDetails::AwaitingCommitmentToRemoveSuccess
+            | OutboundHTLCStateDetails::AwaitingForward
+            | OutboundHTLCStateDetails::AwaitingRemoteRevokeToRemoveFailure
+            | OutboundHTLCStateDetails::AwaitingRemoteRevokeToRemoveSuccess,
+        ) => HtlcState::Settled,
+        Some(
+            OutboundHTLCStateDetails::AwaitingRemoteRevokeToAdd
+            | OutboundHTLCStateDetails::Committed,
+        ) => HtlcState::InFlight,
+    }
+}
+
+/// The sends whose HTLCs open `channels` list, in the order of their hashes.
+fn sends(
+    channels: &[ChannelDetails],
+    status: impl Fn(PaymentHash) -> SendStatus,
+    ages: impl FnOnce() -> BTreeMap<PaymentHash, Duration>,
+) -> Vec<SendInFlight<PaymentHash>> {
+    let by_hash = channels
+        .iter()
+        .filter(|channel| !closing(channel))
+        .flat_map(|channel| &channel.pending_outbound_htlcs)
+        .fold(
+            BTreeMap::<PaymentHash, Vec<Htlc>>::new(),
+            |mut by_hash, htlc: &OutboundHTLCDetails| {
+                by_hash.entry(htlc.payment_hash).or_default().push(Htlc {
+                    amount: Msat(htlc.amount_msat),
+                    timeout_height: htlc.cltv_expiry,
+                    state: htlc_state(htlc.state.as_ref()),
+                });
+                by_hash
+            },
+        );
+    let read: Vec<_> = by_hash
+        .into_iter()
+        .map(|(payment_hash, htlcs)| (payment_hash, status(payment_hash), htlcs))
+        .collect();
+    // After the records: a retry starts its clock, then has its record read pending again.
+    let ages = ages();
+    read.into_iter()
+        .map(|(payment_hash, status, htlcs)| SendInFlight {
+            payment_hash,
+            status,
+            age: ages.get(&payment_hash).copied(),
+            htlcs,
+        })
+        .collect()
+}
+
+fn send_status(node: &Node, payment_hash: PaymentHash) -> SendStatus {
+    // LDK Node's ID of a BOLT 11 send is its hash (`send_internal`, src/payment/bolt11.rs).
+    match node.payment_record(&PaymentId(payment_hash.0)) {
+        Err(error) => {
+            log::warn!("reading the record of the send {payment_hash} in flight: {error}");
+            SendStatus::Unclear
+        }
+        Ok(None) => SendStatus::Unclear,
+        Ok(Some(record)) => match record.details.status {
+            PaymentStatus::Failed => SendStatus::Unclear,
+            PaymentStatus::Pending => SendStatus::Pending,
+            PaymentStatus::Succeeded => SendStatus::Succeeded,
+        },
     }
 }
 
@@ -369,6 +442,8 @@ fn settled_sample(node: &impl Reads) -> Sample {
 
 fn report(
     sample: &Sample,
+    sends: Vec<SendInFlight<PaymentHash>>,
+    stuck_send_after: StuckSendAfter,
     funding_fee_rate: FeeRate,
     splice_records: &SpliceInRecords,
     config: SpliceInConfig,
@@ -464,6 +539,8 @@ fn report(
         max_splice_in_fee_share: config.max_splice_in_fee_share,
         claims: sample.claims(),
         tip: *tip,
+        sends,
+        stuck_send_after,
         has_closing_or_changed_channel: !changed.is_empty() || channels.iter().any(closing),
         has_missing_splice_in_record: missing_record,
         has_unaccounted_locked_coins: has_unaccounted_locked,
@@ -479,6 +556,7 @@ fn report(
 
 struct NodeBalanceSnapshot {
     sample: Sample,
+    sends: Vec<SendInFlight<PaymentHash>>,
     funding_fee_rate: FeeRate,
     synced: WalletSyncTimes,
 }
@@ -492,14 +570,21 @@ impl Wallet {
     /// Reading `tender / splice_ins` fails, or the runtime shuts down.
     pub async fn balance(&self) -> Result<BalanceReport, BalanceError> {
         // Node before KV: a newly started splice's record is written before LDK creates its candidate.
+        let hand_offs = self.hand_offs.clone();
         let snapshot = self
-            .blocking(|node| {
+            .blocking(move |node| {
                 let sample = settled_sample(node);
+                let sends = sends(
+                    &sample.channels,
+                    |payment_hash| send_status(node, payment_hash),
+                    || hand_offs.ages(),
+                );
                 let funding_fee_rate =
                     FeeRate::from_sat_per_kwu(node.funding_fee_rate().to_sat_per_kwu());
                 let status = node.status();
                 NodeBalanceSnapshot {
                     sample,
+                    sends,
                     funding_fee_rate,
                     synced: WalletSyncTimes {
                         lightning: status
@@ -523,6 +608,8 @@ impl Wallet {
             synced: snapshot.synced,
             ..report(
                 &snapshot.sample,
+                snapshot.sends,
+                self.hand_offs.stuck_after(),
                 snapshot.funding_fee_rate,
                 &splice_records,
                 config,
@@ -542,7 +629,7 @@ mod tests {
     use ldk_node::config::ChannelConfig;
     use ldk_node::lightning::ln::channel_state::{ChannelShutdownState, ConfirmedSpliceCandidate};
     use ldk_node::lightning_types::features::{ChannelTypeFeatures, InitFeatures};
-    use ldk_node::lightning_types::payment::{PaymentHash, PaymentPreimage};
+    use ldk_node::lightning_types::payment::PaymentPreimage;
     use ldk_node::{
         ChannelCounterparty, SpliceCandidate, SpliceContribution, SpliceDetails, UserChannelId,
         UserSpliceId,
@@ -588,7 +675,14 @@ mod tests {
             balances: balances.clone(),
             tip: TIP,
         };
-        super::report(&sample, funding_fee_rate, splice_records, config)
+        super::report(
+            &sample,
+            Vec::new(),
+            StuckSendAfter::default(),
+            funding_fee_rate,
+            splice_records,
+            config,
+        )
     }
 
     fn htlc_awaiting_preimage(channel: u8, amount_satoshis: u64) -> LightningBalance {
@@ -805,8 +899,135 @@ mod tests {
         assert!(!during_async_persist.uncounted);
     }
 
+    fn outbound_htlc(
+        hash: u8,
+        amount_msat: u64,
+        state: Option<OutboundHTLCStateDetails>,
+    ) -> OutboundHTLCDetails {
+        OutboundHTLCDetails {
+            htlc_id: Some(1),
+            amount_msat,
+            cltv_expiry: 200,
+            payment_hash: PaymentHash([hash; 32]),
+            state,
+            skimmed_fee_msat: None,
+            is_dust: false,
+        }
+    }
+
     #[test]
-    fn an_outbound_htlc_is_not_pending() {
+    fn an_htlc_is_in_flight_only_while_the_capacity_is_without_it_and_it_is_not_fulfilled() {
+        let read = [
+            None,
+            Some(OutboundHTLCStateDetails::AwaitingCommitmentToRemoveSuccess),
+            Some(OutboundHTLCStateDetails::AwaitingForward),
+            Some(OutboundHTLCStateDetails::AwaitingRemoteRevokeToAdd),
+            Some(OutboundHTLCStateDetails::AwaitingRemoteRevokeToRemoveFailure),
+            Some(OutboundHTLCStateDetails::AwaitingRemoteRevokeToRemoveSuccess),
+            Some(OutboundHTLCStateDetails::Committed),
+        ]
+        .map(|state| htlc_state(state.as_ref()));
+        assert_eq!(
+            read,
+            [
+                HtlcState::Unreadable,
+                HtlcState::Settled,
+                HtlcState::Settled,
+                HtlcState::InFlight,
+                HtlcState::Settled,
+                HtlcState::Settled,
+                HtlcState::InFlight,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_send_is_its_hashs_htlcs_on_open_channels_with_its_record_and_age() {
+        let committed = || Some(OutboundHTLCStateDetails::Committed);
+        let queued = OutboundHTLCDetails {
+            htlc_id: None,
+            ..outbound_htlc(
+                2,
+                7_000,
+                Some(OutboundHTLCStateDetails::AwaitingRemoteRevokeToAdd),
+            )
+        };
+        let open = ChannelDetails {
+            pending_outbound_htlcs: vec![
+                outbound_htlc(2, 5_000, committed()),
+                outbound_htlc(1, 3_000, committed()),
+                queued,
+            ],
+            ..open_channel(1, 48_000_000)
+        };
+        let closing = ChannelDetails {
+            channel_shutdown_state: Some(ChannelShutdownState::ShutdownInitiated),
+            pending_outbound_htlcs: vec![outbound_htlc(3, 9_000, committed())],
+            ..open_channel(2, 48_000_000)
+        };
+        let age = Duration::from_secs(5);
+        let found = sends(
+            &[open, closing],
+            |hash| {
+                if hash == PaymentHash([1; 32]) {
+                    SendStatus::Succeeded
+                } else {
+                    SendStatus::Pending
+                }
+            },
+            || BTreeMap::from([(PaymentHash([2; 32]), age)]),
+        );
+        let in_flight = |msat| Htlc {
+            amount: Msat(msat),
+            timeout_height: 200,
+            state: HtlcState::InFlight,
+        };
+        assert_eq!(
+            found,
+            [
+                SendInFlight {
+                    payment_hash: PaymentHash([1; 32]),
+                    status: SendStatus::Succeeded,
+                    age: None,
+                    htlcs: vec![in_flight(3_000)],
+                },
+                SendInFlight {
+                    payment_hash: PaymentHash([2; 32]),
+                    status: SendStatus::Pending,
+                    age: Some(age),
+                    htlcs: vec![in_flight(5_000), in_flight(7_000)],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_send_tried_again_while_the_balance_is_read_has_its_new_attempts_age() {
+        let hash = PaymentHash([1; 32]);
+        let channel = ChannelDetails {
+            pending_outbound_htlcs: vec![outbound_htlc(
+                1,
+                3_000,
+                Some(OutboundHTLCStateDetails::Committed),
+            )],
+            ..open_channel(1, 48_000_000)
+        };
+        let clocks = RefCell::new(BTreeMap::from([(hash, Duration::from_secs(90))]));
+        let found = sends(
+            &[channel],
+            |hash| {
+                // The retry comes just before its record is read.
+                clocks.borrow_mut().insert(hash, Duration::ZERO);
+                SendStatus::Pending
+            },
+            || clocks.borrow().clone(),
+        );
+        let ages: Vec<_> = found.iter().map(|send| send.age).collect();
+        assert_eq!(ages, [Some(Duration::ZERO)]);
+    }
+
+    #[test]
+    fn an_open_channels_outbound_claim_in_ldks_monitor_is_not_pending() {
         let htlc = LightningBalance::MaybeTimeoutClaimableHTLC {
             channel_id: ChannelId([1; 32]),
             counterparty_node_id: lsp(),
@@ -817,15 +1038,11 @@ mod tests {
         };
         let channel = ChannelDetails {
             pending_inbound_htlcs: vec![inbound_htlc(4, 7_000, None)],
-            pending_outbound_htlcs: vec![ldk_node::OutboundHTLCDetails {
-                htlc_id: Some(1),
-                amount_msat: 5_000,
-                cltv_expiry: 200,
-                payment_hash: PaymentHash([2; 32]),
-                state: Some(ldk_node::OutboundHTLCStateDetails::Committed),
-                skimmed_fee_msat: None,
-                is_dust: false,
-            }],
+            pending_outbound_htlcs: vec![outbound_htlc(
+                2,
+                5_000,
+                Some(OutboundHTLCStateDetails::Committed),
+            )],
             ..open_channel(1, 48_000_000)
         };
         let reported = report(
@@ -1081,6 +1298,8 @@ mod tests {
         fn reported(&self) -> BalanceReport {
             super::report(
                 &settled_sample(self),
+                Vec::new(),
+                StuckSendAfter::default(),
                 FeeRate::from_sat_per_kwu(500),
                 &SpliceInRecords::default(),
                 config(),
@@ -1121,7 +1340,7 @@ mod tests {
         Moving::new(vec![stage], []).reported()
     }
 
-    fn closing_part(unlocks: Unlocks) -> PendingPart<Txid, ChannelId> {
+    fn closing_part(unlocks: Unlocks) -> PendingPart<Txid, ChannelId, PaymentHash> {
         PendingPart::Closing {
             amount: Msat(OWED * 1_000),
             channel: closed(),
@@ -1728,6 +1947,8 @@ mod tests {
         };
         let reported = super::report(
             &settled_sample(&node),
+            Vec::new(),
+            StuckSendAfter::default(),
             FeeRate::from_sat_per_kwu(500),
             &records,
             config(),

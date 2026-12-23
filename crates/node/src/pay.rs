@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, SystemTimeError, UNIX_EPOCH};
 use ldk_node::lightning::events::PaymentFailureReason;
 use ldk_node::lightning::ln::channelmanager::PaymentId;
 use ldk_node::lightning::routing::router::RouteParametersConfig;
-use ldk_node::lightning_invoice::Currency;
+use ldk_node::lightning_invoice::{Bolt11Invoice, Currency};
 use ldk_node::lightning_types::payment::PaymentHash;
 use ldk_node::payment::{FailureProvenance, PaymentDirection, PaymentRecord, PaymentStatus};
 use ldk_node::{FailStop, Node, NodeError};
@@ -784,6 +784,24 @@ impl Wallet {
         }
     }
 
+    /// Gives the node the send, with the clock its age is read from (spec 03, The balance).
+    async fn hand_over(
+        &self,
+        invoice: Bolt11Invoice,
+        amount: Amount,
+        route: RouteParametersConfig,
+    ) -> Result<Result<PaymentId, NodeError>, JoinError> {
+        let hand_offs = self.hand_offs.clone();
+        self.blocking(move |node| {
+            let payments = node.bolt11_payment();
+            hand_offs.hand_over(invoice.payment_hash(), || match amount {
+                Amount::Given(msat) => payments.send_using_amount(&invoice, msat.0, Some(route)),
+                Amount::Invoice(_) => payments.send(&invoice, Some(route)),
+            })
+        })
+        .await
+    }
+
     /// Sends to `payable`'s invoice, naming `amount` only for an invoice that names none, with
     /// routing fees held to `max_fee`, else to the configured limit, else to the default for the
     /// amount; returns once the node has accepted the send, not once it settles. A send whose
@@ -886,13 +904,7 @@ impl Wallet {
             .map_err(PayError::Kv)?;
         }
         let outcome = self
-            .blocking(move |node| match amount {
-                Amount::Given(amount) => {
-                    node.bolt11_payment()
-                        .send_using_amount(&invoice, amount.0, Some(route))
-                }
-                Amount::Invoice(_) => node.bolt11_payment().send(&invoice, Some(route)),
-            })
+            .hand_over(invoice, amount, route)
             .await
             .map_err(shutdown)?;
         match outcome {
@@ -915,7 +927,6 @@ impl Wallet {
 
 #[cfg(test)]
 mod tests {
-    use ldk_node::lightning_invoice::Bolt11Invoice;
     use ldk_node::payment::{PaymentDetails, PaymentKind};
 
     use super::*;

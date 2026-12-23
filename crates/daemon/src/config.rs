@@ -2,6 +2,7 @@
 
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use clap::{Args, FromArgMatches, Subcommand};
 use tender_api::default_socket;
@@ -11,7 +12,7 @@ use tender_core::network::Network;
 use tender_node::{
     DataDir, EsploraLimits, EsploraUrl, LogSink, Lsp, MaxOnchainFeeRate, MaxSpliceInFeeShare,
     NetworkDir, NetworkGraphCapacity, OnchainSyncInterval, PublicKey, RgsUrl, Settings,
-    SocketAddress, ToSelfDelay,
+    SocketAddress, StuckSendAfter, ToSelfDelay,
 };
 
 use crate::socket::{SocketPath, SocketPathError};
@@ -147,6 +148,9 @@ pub struct Config {
     /// [default: 30]
     #[arg(long, env = "TENDER_MAX_SPLICE_IN_FEE_PERCENT")]
     max_splice_in_fee_percent: Option<MaxSpliceInFeeShare>,
+    /// Seconds a send may be in flight before the balance shows it as `outgoing` [default: 60]
+    #[arg(long, env = "TENDER_STUCK_SEND_AFTER_SECS")]
+    stuck_send_after_secs: Option<u64>,
     /// Seconds between background syncs of the on-chain wallet, at least 10 [default: LDK Node's 80]
     #[arg(long, env = "TENDER_ONCHAIN_SYNC_INTERVAL_SECS")]
     onchain_sync_interval_secs: Option<OnchainSyncInterval>,
@@ -220,6 +224,11 @@ impl Config {
                     .map(|msat| MaxRoutingFee(Msat(msat))),
                 max_onchain_fee_rate: self.max_onchain_fee_rate_sat_per_vb.unwrap_or_default(),
                 max_splice_in_fee_share: self.max_splice_in_fee_percent.unwrap_or_default(),
+                stuck_send_after: self
+                    .stuck_send_after_secs
+                    .map_or_else(StuckSendAfter::default, |secs| {
+                        StuckSendAfter(Duration::from_secs(secs))
+                    }),
             },
             socket,
         })
@@ -282,6 +291,7 @@ mod tests {
             "--max-routing-fee-msat=5000",
             "--max-onchain-fee-rate-sat-per-vb=12",
             "--max-splice-in-fee-percent=15",
+            "--stuck-send-after-secs=90",
             "--graph-capacity-nodes=1000",
             "--graph-capacity-channels=4000",
             "--onchain-sync-interval-secs=10",
@@ -315,6 +325,7 @@ mod tests {
                 max_routing_fee: Some(MaxRoutingFee(Msat(5_000))),
                 max_onchain_fee_rate: "12".parse().unwrap(),
                 max_splice_in_fee_share: "15".parse().unwrap(),
+                stuck_send_after: StuckSendAfter(Duration::from_secs(90)),
             }
         );
     }
@@ -570,7 +581,7 @@ mod tests {
     }
 
     #[test]
-    fn onchain_fee_rate_and_splice_in_share_default_and_refuse_invalid_overrides() {
+    fn onchain_fee_rate_splice_in_share_and_stuck_sends_default_and_refuse_invalid_overrides() {
         let defaults = with(&[]).daemon(Some("/run/user/1000".into())).unwrap();
         assert_eq!(
             defaults.settings.max_onchain_fee_rate,
@@ -580,6 +591,10 @@ mod tests {
             defaults.settings.max_splice_in_fee_share,
             MaxSpliceInFeeShare::default()
         );
+        assert_eq!(
+            defaults.settings.stuck_send_after,
+            StuckSendAfter(Duration::from_secs(60))
+        );
 
         for flag in [
             "--max-onchain-fee-rate-sat-per-vb=0",
@@ -587,6 +602,7 @@ mod tests {
             "--max-splice-in-fee-percent=0",
             "--max-splice-in-fee-percent=100",
             "--max-splice-in-fee-percent=30%",
+            "--stuck-send-after-secs=1.5",
         ] {
             let mut args = required();
             args.push(flag.to_string());

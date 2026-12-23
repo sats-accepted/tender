@@ -55,6 +55,13 @@ export type PendingPart =
     }
   | { readonly reason: "incoming_payment"; readonly amount: Msat }
   | { readonly reason: "no_channel"; readonly amount: Msat }
+  | {
+      readonly reason: "outgoing";
+      readonly amount: Msat;
+      readonly paymentHash: string;
+      /** The block after which the send can time out, which is no promise that it returns. */
+      readonly timeoutHeight: number;
+    }
   | { readonly reason: "splicing"; readonly amount: Msat; readonly signed: SignedSplice | null }
   | { readonly reason: "unconfirmed"; readonly amount: Msat; readonly txid: string }
   | { readonly reason: "waiting"; readonly amount: Msat };

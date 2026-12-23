@@ -1298,6 +1298,8 @@ mod tests {
                 max_splice_in_fee_share: share,
                 claims: Vec::new(),
                 tip: 100,
+                sends: Vec::new(),
+                stuck_send_after: crate::outgoing::StuckSendAfter::default(),
                 has_closing_or_changed_channel: false,
                 has_missing_splice_in_record: false,
                 has_unaccounted_locked_coins: false,

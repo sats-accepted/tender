@@ -376,6 +376,12 @@ expires.
     splice-in fee share, with the fee and the share;
   - `incoming_payment`: an HTLC to the wallet not yet claimed;
   - `no_channel`: confirmed coins waiting for a usable channel;
+  - `outgoing`: a stuck send (below), what its payments in flight on an open
+    channel hold, routing fees included, with its `payment_hash` and
+    `timeout_height`, the last block at which one of them expires. The send
+    can time out only after that block, and may still succeed. A payment too
+    small for an output of its own on the commitment has the height too,
+    though nothing on chain could time it out;
   - `splicing`: what a splice-in adds, from its negotiation until it locks,
     with its `txid` once signed and its confirmations;
   - `unconfirmed`: an unconfirmed output of the on-chain wallet, with its
@@ -383,6 +389,19 @@ expires.
   - `waiting`: confirmed coins waiting for the next splice-in to start,
     while another splice of the wallet's is unlocked, or while a bought
     invoice holds them back.
+
+  A send in flight is in neither number: it has left `spendable_msat`, and
+  within seconds it is the payee's or is back. One still in flight after the
+  stuck-send threshold is shown as `outgoing`, wherever it waits: with a node
+  on the route, or in the wallet's own channel for the LSP to answer. The
+  threshold is 60 s unless `--stuck-send-after-secs` says otherwise. LDK
+  starts no new attempt after 10 s (Evidence), so a send that old has nothing
+  left to wait for but an answer. It is a display choice and changes nothing
+  about the send. The wallet keeps the time it handed a send to LDK Node in
+  memory only, so a send still in flight after a restart is `outgoing` at
+  once, and time the host spends suspended may not count towards the
+  threshold. A send LDK Node records as succeeded is the payee's in full, even
+  while part of it is still in flight.
 
   A deposit's confirmed coins can appear in two parts when some are worth at
   most their input fee (`below_fee`) and the rest are held or waiting.
@@ -398,6 +417,9 @@ expires.
     and a sweep whose transaction is built or whose channel is
     unknown. The on-chain wallet may already list the same coins;
   - a channel that changed across every read;
+  - a send in flight on an open channel whose record says it failed, is
+    missing or cannot be read, or that LDK reports in a state it does not
+    name;
   - a splice-in whose record is missing or cannot be decoded, or any
     undecodable splice-in record (Failure Modes);
   - locked on-chain coins with no live splice-in candidate and no
@@ -692,6 +714,8 @@ can already read the deposit and raise its `splice_in_held` or
 | The wallet closes the channel by force, as LDK does when a payment it sent is past its expiry and the LSP is gone | The channel's funds leave `spendable_msat` and stay behind `uncounted` until a commitment confirms. The wallet broadcasts its own once it has confirmed coins to pay for it, and without any it waits for a deposit or for the LSP's commitment (spec 00, Channel type). Once the wallet's confirms, its output is `closing` with an `unlock_height` the LSP's `to_self_delay` away, then the sweep's coins as in the row below. Payments that were on the channel stay behind `uncounted`. If the LSP's confirms instead, it is as the row below | The wallet's; spec 00's Failure Modes say what is at risk while the close waits |
 | The LSP closes the channel by force | `uncounted` until its commitment is six blocks deep; then `closing` with no `unlock_height` until LDK's sweeper spends the output, within about 30 s unless it waits for fees to fall (below); then the sweep's coins in `pending`, which wait as `no_channel` for the next channel. `uncounted` stays true beside them until the sweep is 4,038 blocks deep, about four weeks, as LDK tracks it that long (Evidence). Payments that were on the channel are behind `uncounted` | The wallet's, on chain |
 | A channel closes, or a splice locks, while the balance is read | It is read again, up to three times in all; a channel that changes across each is left out of both numbers, with `uncounted` true, until the next read | Unaffected |
+| A node on the route holds a send, or the LSP does not answer it | Its amount and fees leave `spendable_msat`; from the stuck-send threshold on it is `outgoing`, until it succeeds, fails, or LDK closes the channel for a payment past its expiry | The payment's: the payee's once it reveals the preimage, else the wallet's again |
+| The wallet restarts with a send in flight | The send is `outgoing` at once, however young, as the wallet does not remember when it was sent | As the row above |
 | LDK has released a closed channel's output, and its sweeper does not track it yet or the on-chain wallet has not synced it (known limitation) | The funds are in neither number and `uncounted` is false, for as long as LDK Node takes to handle the event, or until the next on-chain sync; longer if handling it fails and is replayed. LDK Node exposes nothing that says so | The wallet's, on chain |
 | The LSP closes the channel while coins wait to splice in | The coins wait as `no_channel` for the next channel | The wallet's, on chain |
 
@@ -1229,6 +1253,18 @@ whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
     is listed as `ResolvingHTLCs` with none left to resolve (`:1693-1697`,
     `:11695-11699`), while the on-chain wallet can already list the payout.
     Traced in the source, not reproduced.
+  - `outbound_capacity_msat` counts the wallet's payments as the LSP's next
+    commitment has them (`ln/channel.rs:6799-6812`): one queued or offered is
+    out of it at once, and one the LSP failed stays out until the LSP commits
+    to its removal (`:5746-5785`). LDK reports the payment as
+    `AwaitingRemoteRevokeToAdd` or `Committed` for that whole time, and as
+    `AwaitingRemoteRevokeToRemoveFailure` from when the capacity has it back
+    (`:461-488`, `:6750-6778`).
+  - `PaymentSent` is raised at the first part fulfilled, while others can
+    remain in flight (`ln/outbound_payment.rs:2452-2474`).
+  - LDK Node retries a payment for 10 s (`src/config.rs:41, 453-455`), and
+    records it as pending before it hands it to LDK
+    (`src/payment/bolt11.rs`, `send_internal`).
 - Read on 2026-12-23 at LDK Node `5bad9b7` and rust-lightning `b050555cf`
   (paths under `lightning/src/` unless `src/liquidity`): a payment the
   LSP holds for a buy nears its own expiry long before the quote's

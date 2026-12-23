@@ -11,6 +11,7 @@ use ldk_node::logger::LogLevel;
 use tender_core::fee_limit::{MaxLiquidityFee, MaxRoutingFee};
 use tender_core::fee_rate::MaxOnchainFeeRate;
 use tender_core::network::Network;
+use tender_core::outgoing::StuckSendAfter;
 use tender_core::splice_in::MaxSpliceInFeeShare;
 use tender_core::to_self_delay::ToSelfDelay;
 
@@ -548,6 +549,7 @@ pub struct Settings {
     pub max_routing_fee: Option<MaxRoutingFee>,
     pub max_onchain_fee_rate: MaxOnchainFeeRate,
     pub max_splice_in_fee_share: MaxSpliceInFeeShare,
+    pub stuck_send_after: StuckSendAfter,
 }
 
 impl fmt::Display for Settings {
@@ -586,12 +588,21 @@ impl fmt::Display for Settings {
                 self.max_splice_in_fee_share
             )?;
         }
+        if self.stuck_send_after != StuckSendAfter::default() {
+            write!(
+                f,
+                ", sends stuck after {} s",
+                self.stuck_send_after.0.as_secs()
+            )?;
+        }
         Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     #[test]
@@ -776,6 +787,7 @@ mod tests {
             max_routing_fee: None,
             max_onchain_fee_rate: MaxOnchainFeeRate::default(),
             max_splice_in_fee_share: MaxSpliceInFeeShare::default(),
+            stuck_send_after: StuckSendAfter::default(),
         };
         let shown = settings.to_string();
         assert!(
@@ -789,12 +801,14 @@ mod tests {
         assert!(!shown.contains("to_self_delay"), "{shown}");
         assert!(!shown.contains("max on-chain fee rate"), "{shown}");
         assert!(!shown.contains("max splice-in fee share"), "{shown}");
+        assert!(!shown.contains("sends stuck"), "{shown}");
         let with_facade = Settings {
             onchain_sync_interval: Some(OnchainSyncInterval::new(10).unwrap()),
             log: LogSink::Facade,
             our_to_self_delay: ToSelfDelay::new(288).unwrap(),
             max_onchain_fee_rate: "10".parse().unwrap(),
             max_splice_in_fee_share: "20".parse().unwrap(),
+            stuck_send_after: StuckSendAfter(Duration::from_secs(90)),
             ..settings
         };
         assert!(
@@ -804,9 +818,10 @@ mod tests {
             "{with_facade}"
         );
         assert!(
-            with_facade
-                .to_string()
-                .ends_with(", max on-chain fee rate 10 sat/vB, max splice-in fee share 20%"),
+            with_facade.to_string().ends_with(
+                ", max on-chain fee rate 10 sat/vB, max splice-in fee share 20%, sends stuck \
+                 after 90 s"
+            ),
             "{with_facade}"
         );
     }

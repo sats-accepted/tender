@@ -15,9 +15,9 @@ use tender_node::{
     PayError, Payable, Payment, PaymentHash, PaymentId, PaymentSizes, PendingPart, Ppm, PublicKey,
     QuoteRefusal, Receivable, ReceiveError, RecordDecodeError, Refusal, RetrySet, RgsTimeout,
     RgsUrl, ScanError, SendEnd, SendState, Settings, SignedSplice, SocketAddress,
-    SocketAddressParseError, SpliceInError, SpliceInFailure, StartError, ToSelfDelay,
-    TxPrevoutBudget, Unlocks, VssStoreId, VssStoreIdError, Wallet, WalletEvent, WalletSyncTimes,
-    address_qr, bip39, bitcoin, ldk_network, receive_qr,
+    SocketAddressParseError, SpliceInError, SpliceInFailure, StartError, StuckSendAfter,
+    ToSelfDelay, TxPrevoutBudget, Unlocks, VssStoreId, VssStoreIdError, Wallet, WalletEvent,
+    WalletSyncTimes, address_qr, bip39, bitcoin, ldk_network, receive_qr,
 };
 
 fn receivable_fee(receivable: &Receivable) -> (PaymentHash, Msat) {
@@ -161,7 +161,7 @@ const _: Option<
             NotFailedBack,
             NotMsat,
             HeldPart,
-            PendingPart<bitcoin::Txid, ChannelId>,
+            PendingPart<bitcoin::Txid, ChannelId, PaymentHash>,
             SignedSplice<bitcoin::Txid>,
             SpliceInError,
             SpliceInFailure,
@@ -210,6 +210,7 @@ fn settings_and_public_api_types_are_accessible_from_tender_node_alone() {
         max_routing_fee: Some(MaxRoutingFee(Msat(5_000))),
         max_onchain_fee_rate: MaxOnchainFeeRate::default(),
         max_splice_in_fee_share: MaxSpliceInFeeShare::default(),
+        stuck_send_after: StuckSendAfter::default(),
     };
     assert_eq!(ldk_network(settings.network), bitcoin::Network::Regtest);
 

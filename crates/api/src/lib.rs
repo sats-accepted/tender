@@ -110,6 +110,12 @@ pub enum PendingPart {
     NoChannel {
         amount_msat: MsatString,
     },
+    Outgoing {
+        amount_msat: MsatString,
+        payment_hash: String,
+        /// The block after which the send can time out, which is no promise that it returns.
+        timeout_height: u32,
+    },
     Splicing {
         amount_msat: MsatString,
         txid: Option<String>,
@@ -134,8 +140,8 @@ pub struct Balance {
     pub pending_msat: MsatString,
     /// The parts of `pending_msat`, each with why it waits.
     pub pending: Vec<PendingPart>,
-    /// Whether some funds of a closing or closed channel, an unrecorded splice-in, or
-    /// unaccounted locked coins may be left out.
+    /// Whether some funds of a closing or closed channel, a send in flight that is not known to
+    /// be pending, an unrecorded splice-in, or unaccounted locked coins may be left out.
     pub uncounted: bool,
     /// When the node's chain view last synced, the older of its Lightning and on-chain
     /// wallets', as RFC 3339 in UTC; null until both have. A close or a confirmation since is
@@ -474,6 +480,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines, reason = "one case per kind of part")]
     fn every_pending_part_round_trips_tagged_by_reason() {
         let msat = |v| MsatString(Msat(v));
         let check = |part: PendingPart, expected: serde_json::Value| {
@@ -540,6 +547,14 @@ mod tests {
                 amount_msat: msat(50_000_000),
             },
             serde_json::json!({"reason": "no_channel", "amount_msat": "50000000"}),
+        );
+        check(
+            PendingPart::Outgoing {
+                amount_msat: msat(1_001_000),
+                payment_hash: "ee".repeat(32),
+                timeout_height: 344,
+            },
+            serde_json::json!({"reason": "outgoing", "amount_msat": "1001000", "payment_hash": "ee".repeat(32), "timeout_height": 344}),
         );
         check(
             PendingPart::Splicing {

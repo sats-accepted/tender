@@ -32,6 +32,7 @@ test("each pending part says its amount and why it is not spendable yet", () => 
     ],
     [{ reason: "incoming_payment", amount: sat(5) }, "5 sat: an incoming payment not yet claimed"],
     [{ reason: "no_channel", amount: sat(7) }, "7 sat: confirmed, waiting for a usable channel"],
+    [{ reason: "outgoing", amount: sat(6), paymentHash: "ee", timeoutHeight: 344 }, "6 sat: payment ee, still in flight; it can time out after block 344"],
     [{ reason: "splicing", amount: sat(9), signed: null }, "9 sat: splicing into the channel (negotiating)"],
     [{ reason: "splicing", amount: sat(9), signed: { txid: TXID, confirmations: 0 } }, `9 sat: splicing into the channel (${TXID}, unconfirmed)`],
     [{ reason: "splicing", amount: sat(9), signed: { txid: TXID, confirmations: 1 } }, `9 sat: splicing into the channel (${TXID}, 1 confirmation)`],

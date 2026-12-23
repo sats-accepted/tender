@@ -101,6 +101,11 @@ fn pending_parts() -> Vec<PendingPart> {
         PendingPart::NoChannel {
             amount_msat: msat(8_000),
         },
+        PendingPart::Outgoing {
+            amount_msat: msat(13_000),
+            payment_hash: hash("ee"),
+            timeout_height: 344,
+        },
         PendingPart::Splicing {
             amount_msat: msat(9_000),
             txid: Some(hash("aa")),
@@ -129,11 +134,12 @@ fn pending_parts() -> Vec<PendingPart> {
             PendingPart::FeeOverShare { .. } => 4,
             PendingPart::IncomingPayment { .. } => 5,
             PendingPart::NoChannel { .. } => 6,
-            PendingPart::Splicing { .. } => 7,
-            PendingPart::Unconfirmed { .. } => 8,
-            PendingPart::Waiting { .. } => 9,
+            PendingPart::Outgoing { .. } => 7,
+            PendingPart::Splicing { .. } => 8,
+            PendingPart::Unconfirmed { .. } => 9,
+            PendingPart::Waiting { .. } => 10,
         },
-        10,
+        11,
     );
     parts
 }
@@ -150,6 +156,7 @@ fn balances() -> Vec<Balance> {
             | PendingPart::FeeOverShare { amount_msat, .. }
             | PendingPart::IncomingPayment { amount_msat }
             | PendingPart::NoChannel { amount_msat }
+            | PendingPart::Outgoing { amount_msat, .. }
             | PendingPart::Splicing { amount_msat, .. }
             | PendingPart::Unconfirmed { amount_msat, .. }
             | PendingPart::Waiting { amount_msat } => amount_msat.0.0,
@@ -453,7 +460,7 @@ fn invalid_balances() -> Vec<Value> {
         invalid(kind, "balance", with(balance.clone(), edit))
     };
     let (below_fee, share) = (part("below_fee"), part("fee_over_share"));
-    let closing = part("closing");
+    let (closing, outgoing) = (part("closing"), part("outgoing"));
     let (splicing, unconfirmed) = (part("splicing"), part("unconfirmed"));
     let time = |field: &'static str| {
         let mut fixture = edited("SyncedAt", &|b| b[field] = json!("2026-02-29T10:00:00Z"));
@@ -463,6 +470,9 @@ fn invalid_balances() -> Vec<Value> {
     vec![
         edited("EmptyPendingChannelId", &|b| {
             b["pending"][closing]["channel_id"] = json!("");
+        }),
+        edited("EmptyPendingPaymentHash", &|b| {
+            b["pending"][outgoing]["payment_hash"] = json!("");
         }),
         edited("EmptyPendingTxid", &|b| {
             b["pending"][unconfirmed]["txid"] = json!("");

@@ -50,6 +50,12 @@
           "reason": "no_channel"
         },
         {
+          "amount_msat": "13000",
+          "payment_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "reason": "outgoing",
+          "timeout_height": 344
+        },
+        {
           "amount_msat": "9000",
           "confirmations": 1,
           "reason": "splicing",
@@ -71,7 +77,91 @@
           "reason": "waiting"
         }
       ],
-      "pending_msat": "370000",
+      "pending_msat": "383000",
+      "spendable_msat": "18446744073709551615",
+      "synced_at": "2026-12-22T10:00:00Z",
+      "uncounted": true
+    }
+  },
+  {
+    "decoder": "balance",
+    "kind": "EmptyPendingPaymentHash",
+    "value": {
+      "lightning_synced_at": "2026-12-22T10:00:05Z",
+      "onchain_synced_at": "2026-12-22T10:00:00Z",
+      "pending": [
+        {
+          "added_msat": "2000",
+          "amount_msat": "1000",
+          "limit_msat": "330000",
+          "reason": "below_dust"
+        },
+        {
+          "amount_msat": "5000",
+          "fee_rate_sat_per_vb": 2,
+          "reason": "below_fee"
+        },
+        {
+          "amount_msat": "3000",
+          "channel_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "reason": "closing",
+          "unlock_height": 144
+        },
+        {
+          "amount_msat": "4000",
+          "channel_id": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "reason": "closing",
+          "unlock_height": null
+        },
+        {
+          "amount_msat": "100000",
+          "estimate_sat_per_vb": 60,
+          "limit_sat_per_vb": 50,
+          "reason": "fee_over_limit"
+        },
+        {
+          "amount_msat": "200000",
+          "fee_msat": "30000",
+          "max_share_percent": 10,
+          "reason": "fee_over_share"
+        },
+        {
+          "amount_msat": "7000",
+          "reason": "incoming_payment"
+        },
+        {
+          "amount_msat": "8000",
+          "reason": "no_channel"
+        },
+        {
+          "amount_msat": "13000",
+          "payment_hash": "",
+          "reason": "outgoing",
+          "timeout_height": 344
+        },
+        {
+          "amount_msat": "9000",
+          "confirmations": 1,
+          "reason": "splicing",
+          "txid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        {
+          "amount_msat": "10000",
+          "confirmations": null,
+          "reason": "splicing",
+          "txid": null
+        },
+        {
+          "amount_msat": "11000",
+          "reason": "unconfirmed",
+          "txid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
+        {
+          "amount_msat": "12000",
+          "reason": "waiting"
+        }
+      ],
+      "pending_msat": "383000",
       "spendable_msat": "18446744073709551615",
       "synced_at": "2026-12-22T10:00:00Z",
       "uncounted": true
@@ -128,6 +218,12 @@
           "reason": "no_channel"
         },
         {
+          "amount_msat": "13000",
+          "payment_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "reason": "outgoing",
+          "timeout_height": 344
+        },
+        {
           "amount_msat": "9000",
           "confirmations": 1,
           "reason": "splicing",
@@ -149,7 +245,7 @@
           "reason": "waiting"
         }
       ],
-      "pending_msat": "370000",
+      "pending_msat": "383000",
       "spendable_msat": "18446744073709551615",
       "synced_at": "2026-12-22T10:00:00Z",
       "uncounted": true
@@ -206,6 +302,12 @@
           "reason": "no_channel"
         },
         {
+          "amount_msat": "13000",
+          "payment_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "reason": "outgoing",
+          "timeout_height": 344
+        },
+        {
           "amount_msat": "9000",
           "confirmations": null,
           "reason": "splicing",
@@ -227,7 +329,7 @@
           "reason": "waiting"
         }
       ],
-      "pending_msat": "370000",
+      "pending_msat": "383000",
       "spendable_msat": "18446744073709551615",
       "synced_at": "2026-12-22T10:00:00Z",
       "uncounted": true
@@ -284,6 +386,12 @@
           "reason": "no_channel"
         },
         {
+          "amount_msat": "13000",
+          "payment_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "reason": "outgoing",
+          "timeout_height": 344
+        },
+        {
           "amount_msat": "9000",
           "confirmations": 1,
           "reason": "splicing",
@@ -305,7 +413,7 @@
           "reason": "waiting"
         }
       ],
-      "pending_msat": "370000",
+      "pending_msat": "383000",
       "spendable_msat": "18446744073709551615",
       "synced_at": "2026-12-22T10:00:00Z",
       "uncounted": true
@@ -362,6 +470,12 @@
           "reason": "no_channel"
         },
         {
+          "amount_msat": "13000",
+          "payment_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "reason": "outgoing",
+          "timeout_height": 344
+        },
+        {
           "amount_msat": "9000",
           "confirmations": 1,
           "reason": "splicing",
@@ -383,7 +497,7 @@
           "reason": "waiting"
         }
       ],
-      "pending_msat": "370000",
+      "pending_msat": "383000",
       "spendable_msat": "18446744073709551615",
       "synced_at": "2026-12-22T10:00:00Z",
       "uncounted": true
@@ -440,6 +554,12 @@
           "reason": "no_channel"
         },
         {
+          "amount_msat": "13000",
+          "payment_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "reason": "outgoing",
+          "timeout_height": 344
+        },
+        {
           "amount_msat": "9000",
           "confirmations": 1,
           "reason": "splicing",
@@ -461,7 +581,7 @@
           "reason": "waiting"
         }
       ],
-      "pending_msat": "370000",
+      "pending_msat": "383000",
       "spendable_msat": " 12",
       "synced_at": "2026-12-22T10:00:00Z",
       "uncounted": true
@@ -518,6 +638,12 @@
           "reason": "no_channel"
         },
         {
+          "amount_msat": "13000",
+          "payment_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "reason": "outgoing",
+          "timeout_height": 344
+        },
+        {
           "amount_msat": "9000",
           "confirmations": 1,
           "reason": "splicing",
@@ -539,7 +665,7 @@
           "reason": "waiting"
         }
       ],
-      "pending_msat": "370000",
+      "pending_msat": "383000",
       "spendable_msat": "18446744073709551616",
       "synced_at": "2026-12-22T10:00:00Z",
       "uncounted": true
@@ -596,6 +722,12 @@
           "reason": "no_channel"
         },
         {
+          "amount_msat": "13000",
+          "payment_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "reason": "outgoing",
+          "timeout_height": 344
+        },
+        {
           "amount_msat": "9000",
           "confirmations": 1,
           "reason": "splicing",
@@ -617,7 +749,7 @@
           "reason": "waiting"
         }
       ],
-      "pending_msat": "370000",
+      "pending_msat": "383000",
       "spendable_msat": "18446744073709551615",
       "synced_at": "2026-12-22T10:00:00Z",
       "uncounted": true
@@ -672,6 +804,12 @@
         {
           "amount_msat": "8000",
           "reason": "no_channel"
+        },
+        {
+          "amount_msat": "13000",
+          "payment_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "reason": "outgoing",
+          "timeout_height": 344
         },
         {
           "amount_msat": "9000",
@@ -753,6 +891,12 @@
           "reason": "no_channel"
         },
         {
+          "amount_msat": "13000",
+          "payment_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "reason": "outgoing",
+          "timeout_height": 344
+        },
+        {
           "amount_msat": "9000",
           "confirmations": 1,
           "reason": "splicing",
@@ -774,7 +918,7 @@
           "reason": "waiting"
         }
       ],
-      "pending_msat": "370000",
+      "pending_msat": "383000",
       "spendable_msat": "18446744073709551615",
       "synced_at": "2026-12-22T10:00:00Z",
       "uncounted": true
@@ -832,6 +976,12 @@
           "reason": "no_channel"
         },
         {
+          "amount_msat": "13000",
+          "payment_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "reason": "outgoing",
+          "timeout_height": 344
+        },
+        {
           "amount_msat": "9000",
           "confirmations": 1,
           "reason": "splicing",
@@ -853,7 +1003,7 @@
           "reason": "waiting"
         }
       ],
-      "pending_msat": "370000",
+      "pending_msat": "383000",
       "spendable_msat": "18446744073709551615",
       "synced_at": "2026-12-22T10:00:00Z",
       "uncounted": true
@@ -911,6 +1061,12 @@
           "reason": "no_channel"
         },
         {
+          "amount_msat": "13000",
+          "payment_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "reason": "outgoing",
+          "timeout_height": 344
+        },
+        {
           "amount_msat": "9000",
           "confirmations": 1,
           "reason": "splicing",
@@ -932,7 +1088,7 @@
           "reason": "waiting"
         }
       ],
-      "pending_msat": "370000",
+      "pending_msat": "383000",
       "spendable_msat": "18446744073709551615",
       "synced_at": "2026-02-29T10:00:00Z",
       "uncounted": true

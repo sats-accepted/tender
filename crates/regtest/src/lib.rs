@@ -378,7 +378,8 @@ impl Project {
     /// A command fails, or a step does not happen within a minute.
     pub fn connect_payer(&self, lsp_id: &str) -> Result<(), Error> {
         let wait = Duration::from_secs(60);
-        self.send_onchain("lsp", 10_000_000)?;
+        // Ten coins: a splice spends only confirmed ones, so with one a second waits for a block.
+        (0..10).try_for_each(|_| self.send_onchain("lsp", 1_000_000))?;
         self.send_onchain("payer", 3_000_000)?;
         self.mine(6)?;
         until("both nodes to see their funds", wait, || {

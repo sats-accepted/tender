@@ -1328,7 +1328,7 @@ fn a_channel_the_lsp_force_closes_is_uncounted_then_its_sweep_is_pending_coins()
     assert_eq!(open.spendable_msat.0.0, OWNED_MSAT);
     assert!(!open.uncounted, "{open:?}");
 
-    // The LSP's fee bump spends confirmed coins only, and its one coin here is the open's change.
+    // The commitment relays only once the open it spends has confirmed (BIP 431).
     project.mine(1)?;
     lsp_at_tip(&project)?;
     let channel = the_channel(&project)?;
@@ -1546,9 +1546,6 @@ fn a_receive_past_the_channels_room_after_a_restart_is_spliced_into_it()
     // 49,500 sat forwarded plus the LSP's 100% over-provisioning.
     let opened = the_channel(&project)?;
     assert_eq!(value(&opened)?, 99_000);
-    // The open spent the harness LSP's one coin; a splice spends only confirmed ones.
-    project.mine(1)?;
-    lsp_at_tip(&project)?;
     // The splice's HTLC is skimmed, which the channel takes only if its config outlasts the
     // restart.
     wallet.restart(&project, &[])?;
@@ -1599,9 +1596,6 @@ const OVER_THE_CHANNEL_RECEIVED: &str = "received 118800000 msat, the LSP withhe
 #[ignore = "needs Docker and just images; run with just e2e"]
 fn a_receive_over_the_channels_opening_value_is_spliced_into_it() -> Result<(), Box<dyn Error>> {
     let (project, wallet) = with_a_channel()?;
-    // The open spent the harness LSP's one coin; a splice spends only confirmed ones.
-    project.mine(1)?;
-    lsp_at_tip(&project)?;
 
     // The splice raises the channel's in-flight cap with its value.
     assert_eq!(
@@ -1628,9 +1622,6 @@ fn a_buy_made_before_the_channel_and_over_its_value_is_spliced_into_it()
     let first = Receiving::new(&wallet, FIRST_MSAT)?;
     let second = Receiving::new(&wallet, OVER_THE_CHANNEL_MSAT)?;
     assert_eq!(first.paid(&project)?, FIRST_RECEIVED);
-    // A splice spends only confirmed coins.
-    project.mine(1)?;
-    lsp_at_tip(&project)?;
 
     // The wallet advertises no in-flight cap short of the channel's value, so the LSP splices the
     // buy in rather than failing it back.

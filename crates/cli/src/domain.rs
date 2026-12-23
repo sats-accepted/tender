@@ -12,6 +12,7 @@ use tender_api::{
 };
 use tender_core::amount::Msat;
 use tender_core::balance::{PendingPart, SignedSplice};
+use tender_core::closing::Unlocks;
 use tender_core::fee_limit::MaxRoutingFee;
 use tender_core::fee_rate::{MaxOnchainFeeRate, SatPerVb};
 use tender_core::invoice::Paid;
@@ -31,6 +32,8 @@ pub enum InvalidResponse {
     EmptyFailureReason,
     #[error("the daemon returned an empty node ID")]
     EmptyNodeId,
+    #[error("pending closing part has an empty channel ID")]
+    EmptyPendingChannelId,
     #[error("pending {reason} part has an empty txid")]
     EmptyPendingTxid { reason: &'static str },
     #[error("invoice {payment_hash} is {state} yet carries a failure")]
@@ -220,6 +223,7 @@ pub struct Balance {
     pub synced_at: Option<Duration>,
 }
 
+#[expect(clippy::too_many_lines, reason = "one arm per kind of part")]
 fn pending_part_from_wire(part: wire::PendingPart) -> Result<PendingPart<String>, InvalidResponse> {
     let rate = |value, reason, field| {
         SatPerVb::new(value).map_err(|_| InvalidResponse::InvalidFeeRate { field, reason })
@@ -241,6 +245,20 @@ fn pending_part_from_wire(part: wire::PendingPart) -> Result<PendingPart<String>
             amount: amount_msat.0,
             rate: rate(fee_rate_sat_per_vb, "below_fee", "fee_rate_sat_per_vb")?,
         }),
+        wire::PendingPart::Closing {
+            amount_msat,
+            channel_id,
+            unlock_height,
+        } => {
+            if channel_id.is_empty() {
+                return Err(InvalidResponse::EmptyPendingChannelId);
+            }
+            Ok(PendingPart::Closing {
+                amount: amount_msat.0,
+                channel: channel_id,
+                unlocks: unlock_height.map_or(Unlocks::Released, Unlocks::AtHeight),
+            })
+        }
         wire::PendingPart::FeeOverLimit {
             amount_msat,
             estimate_sat_per_vb,
@@ -923,6 +941,26 @@ mod tests {
                 amount: Msat(1_000),
                 signed: None,
             }]
+        );
+        let closing = |channel: &str, height: &str| {
+            parse(&format!(
+                r#"{{"reason":"closing","amount_msat":"1000","channel_id":"{channel}","unlock_height":{height}}}"#
+            ))
+            .map(|balance| balance.pending_parts)
+        };
+        for (height, unlocks) in [("144", Unlocks::AtHeight(144)), ("null", Unlocks::Released)] {
+            assert_eq!(
+                closing("cc", height),
+                Ok(vec![PendingPart::Closing {
+                    amount: Msat(1_000),
+                    channel: "cc".to_string(),
+                    unlocks,
+                }])
+            );
+        }
+        assert_eq!(
+            closing("", "null"),
+            Err(InvalidResponse::EmptyPendingChannelId)
         );
         assert_eq!(
             parse(r#"{"reason":"splicing","amount_msat":"1000","txid":"aa","confirmations":null}"#),

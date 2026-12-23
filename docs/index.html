@@ -784,14 +784,14 @@ name it (tenderd's <code>--graph-capacity-nodes</code> and <code>--graph-capacit
 held against the wallet, that is its whole side of the channel, less any payment on its way
 out. Beside it, never added to it, is <em>pending</em>, each part with its reason: a payment to
 the wallet not yet claimed, an on-chain output not yet confirmed, confirmed coins waiting for a
-channel or a splice, held over a fee limit or too small to splice, and what a splice-in adds
-until it locks (<a href="../crates/node/src/balance.rs"><code>node/balance.rs</code></a> reads
+channel or a splice, held over a fee limit or too small to splice, what a splice-in adds
+until it locks, and what a closed channel owes while nothing else can hold it too (<a href="../crates/node/src/balance.rs"><code>node/balance.rs</code></a> reads
 LDK Node, <a href="../crates/core/src/balance.rs"><code>core/balance.rs</code></a> sorts and
 sums, <code class="commit">0a34198</code>, <code class="commit">dcfa19a</code>). What is
 spendable and what is incoming come from one snapshot of the channels, so a payment settling
 between two reads is never counted twice, and the channels are read before the on-chain outputs,
-so coins a starting splice-in locks are counted once. <code>uncounted</code> says some funds are
-in neither number: those of a closing or closed channel, coins locked with no splice-in to
+so coins a starting splice-in locks are counted once. <code>uncounted</code> says some funds may
+be in neither number: the rest of a closing or closed channel's, coins locked with no splice-in to
 account for them, and a splice-in whose record is missing or unreadable. Our LDK Node fork
 applies the wallet's own splice to its on-chain wallet once the chain source accepts the
 broadcast, so the coins it spends leave the list then, not at the next sync; a sync from a

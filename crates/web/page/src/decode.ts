@@ -30,6 +30,7 @@ export type DecodeKind =
   | "EmptyAddress"
   | "EmptyFailureReason"
   | "EmptyNodeId"
+  | "EmptyPendingChannelId"
   | "EmptyPendingTxid"
   | "EndedInvoiceWithFailure"
   | "EventMissingFailure"
@@ -260,6 +261,13 @@ function pendingPart(value: unknown, at: string): PendingPart {
         amount,
         rate: rate(field("fee_rate_sat_per_vb"), `${at}.fee_rate_sat_per_vb`, reason, "fee_rate_sat_per_vb"),
       };
+    case "closing": {
+      const channel = string(field("channel_id"), `${at}.channel_id`);
+      if (channel === "") {
+        throw new DecodeError("EmptyPendingChannelId", "pending closing part has an empty channel ID");
+      }
+      return { reason, amount, channel, unlockHeight: optional(fields, "unlock_height", u32, at) };
+    }
     case "fee_over_limit":
       return { reason, amount, ...feeOverLimit(fields, at) };
     case "fee_over_share":

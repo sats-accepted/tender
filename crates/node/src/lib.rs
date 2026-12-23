@@ -75,6 +75,7 @@ pub use status::{GraphSize, StatusError, SyncTimes, WalletStatus};
 pub use store_mode::{StoreBackend, StoreModeError, StoreModeParseError, StoreModeState};
 pub use tender_core::amount::{Msat, NotMsat, Ppm};
 pub use tender_core::balance::{Balance, PendingPart, SignedSplice};
+pub use tender_core::closing::Unlocks;
 pub use tender_core::error::ErrorKind;
 pub use tender_core::fee_limit::{MaxLiquidityFee, MaxRoutingFee};
 pub use tender_core::fee_rate::{MaxOnchainFeeRate, NotSatPerVb, SatPerVb, SatPerVbZero};

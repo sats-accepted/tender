@@ -34,6 +34,13 @@ export type PendingPart =
   | { readonly reason: "below_dust"; readonly amount: Msat; readonly added: Msat; readonly limit: Msat }
   | { readonly reason: "below_fee"; readonly amount: Msat; readonly rate: SatPerVb }
   | {
+      readonly reason: "closing";
+      readonly amount: Msat;
+      readonly channel: string;
+      /** The block that releases the funds, as LDK expects; null once they are. */
+      readonly unlockHeight: number | null;
+    }
+  | {
       readonly reason: "fee_over_limit";
       readonly amount: Msat;
       readonly estimate: SatPerVb;

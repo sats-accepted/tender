@@ -16,8 +16,8 @@ use tender_node::{
     QuoteRefusal, Receivable, ReceiveError, RecordDecodeError, Refusal, RetrySet, RgsTimeout,
     RgsUrl, ScanError, SendEnd, SendState, Settings, SignedSplice, SocketAddress,
     SocketAddressParseError, SpliceInError, SpliceInFailure, StartError, ToSelfDelay,
-    TxPrevoutBudget, VssStoreId, VssStoreIdError, Wallet, WalletEvent, WalletSyncTimes, bip39,
-    bitcoin, ldk_network, receive_qr,
+    TxPrevoutBudget, Unlocks, VssStoreId, VssStoreIdError, Wallet, WalletEvent, WalletSyncTimes,
+    bip39, bitcoin, ldk_network, receive_qr,
 };
 
 fn receivable_fee(receivable: &Receivable) -> (PaymentHash, Msat) {
@@ -161,10 +161,11 @@ const _: Option<
             NotFailedBack,
             NotMsat,
             HeldPart,
-            PendingPart<bitcoin::Txid>,
+            PendingPart<bitcoin::Txid, ChannelId>,
             SignedSplice<bitcoin::Txid>,
             SpliceInError,
             SpliceInFailure,
+            Unlocks,
         ),
     ),
 > = None;

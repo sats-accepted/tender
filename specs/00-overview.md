@@ -218,10 +218,11 @@ Questions).
   needs to know. On-chain funds the wallet receives are spliced into the channel,
   and on-chain sends are spliced out of it (spec 03). The wallet does not show
   the user a separate on-chain balance.
-- An amount that is on its way but not yet spendable (a deposit not yet
+- An amount that is neither spendable nor resolved (a deposit not yet
   spliced in, a splice-in waiting for the LSP's depth, an incoming payment not
-  yet claimed) is shown as pending beside the balance, never added to it,
-  each part with why it waits (spec 03, The balance).
+  yet claimed, a closed channel's funds not yet swept) is shown as pending
+  beside the balance, never added to it, each part with why it waits (spec 03,
+  The balance).
 
 ### Fee limits
 

@@ -25,6 +25,7 @@ use tender_core::amount::Msat;
 use tender_core::balance::{
     DEFAULT_MAX_AGE_SECS, Freshness, MaxAge, PendingPart, SignedSplice, freshness,
 };
+use tender_core::closing::Unlocks;
 use tender_core::fee_limit::MaxRoutingFee;
 use tender_core::invoice::Paid;
 use tender_core::network::Network;
@@ -68,7 +69,7 @@ struct Cli {
 enum Command {
     /// Print a new on-chain address
     Address,
-    /// Print what the wallet can spend, and what is on its way beside it
+    /// Print what the wallet can spend, and what is pending beside it
     Balance {
         /// The most age, in seconds, of the chain view behind the balance before it is warned of
         #[arg(
@@ -624,6 +625,16 @@ fn described_pending(part: &PendingPart<String>) -> String {
             limit,
         } => format!("{amount} below_dust (would add {added}, limit {limit})"),
         PendingPart::BelowFee { amount, rate } => format!("{amount} below_fee ({rate})"),
+        PendingPart::Closing {
+            amount,
+            channel,
+            unlocks,
+        } => match unlocks {
+            Unlocks::AtHeight(height) => {
+                format!("{amount} closing (channel {channel}, unlocks at block {height})")
+            }
+            Unlocks::Released => format!("{amount} closing (channel {channel}, released)"),
+        },
         PendingPart::FeeOverLimit {
             amount,
             estimate,
@@ -677,8 +688,8 @@ async fn balance(client: &Client, max_age: MaxAge) -> Result<(), Box<dyn Error>>
     }
     if balance.uncounted {
         eprintln!(
-            "warning: funds from a closing or closed channel, an unrecorded splice-in, or \
-             unaccounted locked coins are not in this balance"
+            "warning: some funds of a closing or closed channel, an unrecorded splice-in, or \
+             unaccounted locked coins may not be in this balance"
         );
     }
     match freshness(now, balance.synced_at, max_age) {
@@ -993,6 +1004,19 @@ mod tests {
                 rate: SatPerVb::new(2).unwrap(),
             }),
             "69000 msat below_fee (2 sat/vB)"
+        );
+        let closing = |unlocks| PendingPart::Closing {
+            amount: Msat(40_000_000),
+            channel: "cc".to_string(),
+            unlocks,
+        };
+        assert_eq!(
+            described_pending(&closing(Unlocks::AtHeight(144))),
+            "40000000 msat closing (channel cc, unlocks at block 144)"
+        );
+        assert_eq!(
+            described_pending(&closing(Unlocks::Released)),
+            "40000000 msat closing (channel cc, released)"
         );
         assert_eq!(
             described_pending(&PendingPart::FeeOverLimit {

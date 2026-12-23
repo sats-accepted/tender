@@ -20,6 +20,8 @@ test("each pending part says its amount and why it is not spendable yet", () => 
   const parts: [PendingPart, string][] = [
     [{ reason: "below_dust", amount: sat(766), added: sat(545), limit: sat(546) }, "766 sat: its splice-in would add 545 sat, under the dust limit of 546 sat"],
     [{ reason: "below_fee", amount: sat(69), rate: 2 as SatPerVb }, "69 sat: coins each worth at most their own input fee at 2 sat/vB"],
+    [{ reason: "closing", amount: sat(8), channel: "cc", unlockHeight: 144 }, "8 sat: from closed channel cc, locked until block 144"],
+    [{ reason: "closing", amount: sat(8), channel: "cc", unlockHeight: null }, "8 sat: from closed channel cc, released and to be swept on chain"],
     [
       { reason: "fee_over_limit", amount: sat(100), estimate: 26 as SatPerVb, limit: 25 as SatPerVb },
       "100 sat: held, as the fee estimate of 26 sat/vB is over the limit of 25 sat/vB",

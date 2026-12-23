@@ -2,21 +2,24 @@
 //! balances, on-chain outputs, fee estimate, and `tender / splice_ins` records into the core's
 //! `compute_balance`.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use ldk_node::bitcoin::Txid;
+use ldk_node::bitcoin::{OutPoint, Txid};
+use ldk_node::lightning::chain::channelmonitor::BalanceSource;
 use ldk_node::lightning::ln::channel_state::SpliceCandidateStatus;
 use ldk_node::lightning::ln::types::ChannelId;
 use ldk_node::payment::{ConfirmationStatus, UnspentOutput};
 use ldk_node::{
     BalanceDetails, ChannelDetails, InboundHTLCDetails, InboundHTLCStateDetails, LightningBalance,
-    SpliceCandidate, SpliceParameters, UserSpliceId,
+    Node, PendingSweepBalance, SpliceCandidate, SpliceParameters, UserSpliceId,
 };
 use tender_core::amount::{Msat, Sat};
 use tender_core::balance::{
     Balance, BalanceSnapshot, LiveSpliceIn, PendingPart, SignedSplice, UnconfirmedCoin,
     compute_balance, synced_at,
 };
+use tender_core::closing::{ChannelClaim, Claim, Listing};
 use tender_core::error::ErrorKind;
 use tender_core::fee_rate::{Bid, FeeRate};
 use tokio::task::JoinError;
@@ -47,8 +50,8 @@ impl BalanceError {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BalanceReport {
     pub balance: Balance,
-    pub pending: Vec<PendingPart<Txid>>,
-    /// Whether funds exist that neither spendable nor pending includes (spec 03, The balance).
+    pub pending: Vec<PendingPart<Txid, ChannelId>>,
+    /// Whether funds may exist that neither spendable nor pending includes (spec 03, The balance).
     pub uncounted: bool,
     /// Read from the same node status as the balance.
     pub synced: WalletSyncTimes,
@@ -69,14 +72,90 @@ impl WalletSyncTimes {
     }
 }
 
-fn channel_id(balance: &LightningBalance) -> ChannelId {
-    match balance {
-        LightningBalance::ClaimableAwaitingConfirmations { channel_id, .. }
-        | LightningBalance::ClaimableOnChannelClose { channel_id, .. }
-        | LightningBalance::ContentiousClaimable { channel_id, .. }
-        | LightningBalance::CounterpartyRevokedOutputClaimable { channel_id, .. }
-        | LightningBalance::MaybePreimageClaimableHTLC { channel_id, .. }
-        | LightningBalance::MaybeTimeoutClaimableHTLC { channel_id, .. } => *channel_id,
+fn monitored(
+    balance: &LightningBalance,
+    listing: impl Fn(ChannelId) -> Listing,
+) -> ChannelClaim<ChannelId> {
+    let (channel, amount, claim) = match *balance {
+        LightningBalance::ClaimableAwaitingConfirmations {
+            channel_id,
+            amount_satoshis,
+            confirmation_height,
+            source: BalanceSource::HolderForceClosed,
+            ..
+        } => (
+            channel_id,
+            amount_satoshis,
+            Claim::HolderForceClosed {
+                height: confirmation_height,
+            },
+        ),
+        LightningBalance::ClaimableAwaitingConfirmations {
+            channel_id,
+            amount_satoshis,
+            source:
+                BalanceSource::CoopClose | BalanceSource::CounterpartyForceClosed | BalanceSource::Htlc,
+            ..
+        }
+        | LightningBalance::ClaimableOnChannelClose {
+            channel_id,
+            amount_satoshis,
+            ..
+        }
+        | LightningBalance::ContentiousClaimable {
+            channel_id,
+            amount_satoshis,
+            ..
+        }
+        | LightningBalance::CounterpartyRevokedOutputClaimable {
+            channel_id,
+            amount_satoshis,
+            ..
+        }
+        | LightningBalance::MaybePreimageClaimableHTLC {
+            channel_id,
+            amount_satoshis,
+            ..
+        }
+        | LightningBalance::MaybeTimeoutClaimableHTLC {
+            channel_id,
+            amount_satoshis,
+            ..
+        } => (channel_id, amount_satoshis, Claim::Monitored),
+    };
+    ChannelClaim {
+        channel: Some(channel),
+        listing: listing(channel),
+        claim,
+        amount: Sat(amount),
+    }
+}
+
+fn swept(
+    balance: &PendingSweepBalance,
+    listing: impl Fn(ChannelId) -> Listing,
+) -> ChannelClaim<ChannelId> {
+    let (channel, amount, claim) = match *balance {
+        PendingSweepBalance::AwaitingThresholdConfirmations {
+            channel_id,
+            amount_satoshis,
+            ..
+        }
+        | PendingSweepBalance::BroadcastAwaitingConfirmation {
+            channel_id,
+            amount_satoshis,
+            ..
+        } => (channel_id, amount_satoshis, Claim::Swept),
+        PendingSweepBalance::PendingBroadcast {
+            channel_id,
+            amount_satoshis,
+        } => (channel_id, amount_satoshis, Claim::Unswept),
+    };
+    ChannelClaim {
+        channel,
+        listing: channel.map_or(Listing::Unlisted, listing),
+        claim,
+        amount: Sat(amount),
     }
 }
 
@@ -210,25 +289,129 @@ fn collect_live_splice_ins(
     (live, missing_record)
 }
 
+/// The node's calls that one balance reads its channels and coins from.
+trait Reads {
+    fn channels(&self) -> Vec<ChannelDetails>;
+    fn unspent(&self) -> Vec<UnspentOutput>;
+    fn balances(&self) -> BalanceDetails;
+    fn tip(&self) -> u32;
+}
+
+impl Reads for Node {
+    fn channels(&self) -> Vec<ChannelDetails> {
+        self.list_channels()
+    }
+
+    fn unspent(&self) -> Vec<UnspentOutput> {
+        self.onchain_payment().list_unspent()
+    }
+
+    fn balances(&self) -> BalanceDetails {
+        self.list_balances()
+    }
+
+    fn tip(&self) -> u32 {
+        self.status().current_best_block.height
+    }
+}
+
+struct Sample {
+    /// Those listed alike at the start and the end of the reads.
+    channels: Vec<ChannelDetails>,
+    changed: BTreeSet<ChannelId>,
+    unspent: Vec<UnspentOutput>,
+    balances: BalanceDetails,
+    tip: u32,
+}
+
+impl Sample {
+    fn listing(&self, id: ChannelId) -> Listing {
+        if self.changed.contains(&id) {
+            return Listing::Changed;
+        }
+        match self
+            .channels
+            .iter()
+            .find(|channel| channel.channel_id == id)
+        {
+            None => Listing::Unlisted,
+            Some(channel) if closing(channel) => Listing::Closing,
+            Some(_) => Listing::Open,
+        }
+    }
+
+    fn claims(&self) -> Vec<ChannelClaim<ChannelId>> {
+        let listing = |id| self.listing(id);
+        let monitors = self.balances.lightning_balances.iter();
+        let sweeper = self.balances.pending_balances_from_channel_closures.iter();
+        monitors
+            .map(|balance| monitored(balance, listing))
+            .chain(sweeper.map(|balance| swept(balance, listing)))
+            .collect()
+    }
+}
+
+/// The channels listed in only one of two reads, or closing or funded otherwise in the other.
+fn changed(before: &[ChannelDetails], after: &[ChannelDetails]) -> BTreeSet<ChannelId> {
+    let by_id = |channels: &[ChannelDetails]| -> BTreeMap<ChannelId, (bool, Option<OutPoint>)> {
+        channels
+            .iter()
+            .map(|channel| (channel.channel_id, (closing(channel), channel.funding_txo)))
+            .collect()
+    };
+    let (before, after) = (by_id(before), by_id(after));
+    before
+        .keys()
+        .chain(after.keys())
+        .filter(|id| before.get(*id) != after.get(*id))
+        .copied()
+        .collect()
+}
+
+fn sample(node: &impl Reads) -> Sample {
+    // Spec 03, The balance: coins read after the balances could be in both, and so could an
+    // output released between the tip and the balances, were the tip read first.
+    let mut channels = node.channels();
+    // After the channels: a starting splice-in locks its coins, then adds its candidate.
+    let unspent = node.unspent();
+    let balances = node.balances();
+    let tip = node.tip();
+    let changed = changed(&channels, &node.channels());
+    channels.retain(|channel| !changed.contains(&channel.channel_id));
+    Sample {
+        channels,
+        changed,
+        unspent,
+        balances,
+        tip,
+    }
+}
+
+/// The first sample no channel changed across, or the last of three.
+fn settled_sample(node: &impl Reads) -> Sample {
+    let first = sample(node);
+    (1..3).fold(first, |last, _| {
+        if last.changed.is_empty() {
+            last
+        } else {
+            sample(node)
+        }
+    })
+}
+
 fn report(
-    channels: &[ChannelDetails],
-    balances: &BalanceDetails,
-    unspent: &[UnspentOutput],
+    sample: &Sample,
     funding_fee_rate: FeeRate,
     splice_records: &SpliceInRecords,
     config: SpliceInConfig,
 ) -> BalanceReport {
-    let is_open = |id: ChannelId| {
-        channels
-            .iter()
-            .any(|channel| !closing(channel) && channel.channel_id == id)
-    };
-    let has_closing = channels.iter().any(closing);
-    let has_elsewhere = balances
-        .lightning_balances
-        .iter()
-        .any(|balance| !is_open(channel_id(balance)));
-
+    let Sample {
+        channels,
+        changed,
+        unspent,
+        balances: _,
+        tip,
+    } = sample;
     let spendable = channels
         .iter()
         .filter(|channel| !closing(channel))
@@ -311,9 +494,9 @@ fn report(
         channel,
         bid,
         max_splice_in_fee_share: config.max_splice_in_fee_share,
-        has_closing_or_closed_funds: has_closing
-            || has_elsewhere
-            || !balances.pending_balances_from_channel_closures.is_empty(),
+        claims: sample.claims(),
+        tip: *tip,
+        has_closing_or_changed_channel: !changed.is_empty() || channels.iter().any(closing),
         has_missing_splice_in_record: missing_record,
         has_unaccounted_locked_coins: has_unaccounted_locked,
         has_undecodable_splice_in_record: splice_records.undecodable > 0,
@@ -327,9 +510,7 @@ fn report(
 }
 
 struct NodeBalanceSnapshot {
-    channels: Vec<ChannelDetails>,
-    balances: BalanceDetails,
-    unspent: Vec<UnspentOutput>,
+    sample: Sample,
     funding_fee_rate: FeeRate,
     synced: WalletSyncTimes,
 }
@@ -345,18 +526,12 @@ impl Wallet {
         // Node before KV: a newly started splice's record is written before LDK creates its candidate.
         let snapshot = self
             .blocking(|node| {
-                // Channels before unspent: a splice-in starting between the reads locks coins
-                // before adding a candidate, so coins are never counted twice.
-                let channels = node.list_channels();
-                let balances = node.list_balances();
-                let unspent = node.onchain_payment().list_unspent();
+                let sample = settled_sample(node);
                 let funding_fee_rate =
                     FeeRate::from_sat_per_kwu(node.funding_fee_rate().to_sat_per_kwu());
                 let status = node.status();
                 NodeBalanceSnapshot {
-                    channels,
-                    balances,
-                    unspent,
+                    sample,
                     funding_fee_rate,
                     synced: WalletSyncTimes {
                         lightning: status
@@ -379,9 +554,7 @@ impl Wallet {
         Ok(BalanceReport {
             synced: snapshot.synced,
             ..report(
-                &snapshot.channels,
-                &snapshot.balances,
-                &snapshot.unspent,
+                &snapshot.sample,
                 snapshot.funding_fee_rate,
                 &splice_records,
                 config,
@@ -392,17 +565,22 @@ impl Wallet {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::{Cell, RefCell};
+    use std::collections::VecDeque;
+
+    use ldk_node::bitcoin::BlockHash;
     use ldk_node::bitcoin::hashes::Hash as _;
     use ldk_node::bitcoin::secp256k1::PublicKey;
-    use ldk_node::bitcoin::{BlockHash, OutPoint};
     use ldk_node::config::ChannelConfig;
     use ldk_node::lightning::ln::channel_state::{ChannelShutdownState, ConfirmedSpliceCandidate};
     use ldk_node::lightning_types::features::{ChannelTypeFeatures, InitFeatures};
-    use ldk_node::lightning_types::payment::PaymentHash;
+    use ldk_node::lightning_types::payment::{PaymentHash, PaymentPreimage};
     use ldk_node::{
         ChannelCounterparty, SpliceCandidate, SpliceContribution, SpliceDetails, UserChannelId,
         UserSpliceId,
     };
+    use proptest::prelude::*;
+    use tender_core::closing::Unlocks;
     use tender_core::fee_rate::MaxOnchainFeeRate;
     use tender_core::splice_in::MaxSpliceInFeeShare;
 
@@ -421,6 +599,27 @@ mod tests {
             max_onchain_fee_rate: MaxOnchainFeeRate::default(),
             max_splice_in_fee_share: MaxSpliceInFeeShare::default(),
         }
+    }
+
+    const TIP: u32 = 100;
+
+    /// The report of reads no channel changed across, at `TIP`.
+    fn report(
+        channels: &[ChannelDetails],
+        balances: &BalanceDetails,
+        unspent: &[UnspentOutput],
+        funding_fee_rate: FeeRate,
+        splice_records: &SpliceInRecords,
+        config: SpliceInConfig,
+    ) -> BalanceReport {
+        let sample = Sample {
+            channels: channels.to_vec(),
+            changed: BTreeSet::new(),
+            unspent: unspent.to_vec(),
+            balances: balances.clone(),
+            tip: TIP,
+        };
+        super::report(&sample, funding_fee_rate, splice_records, config)
     }
 
     fn htlc_awaiting_preimage(channel: u8, amount_satoshis: u64) -> LightningBalance {
@@ -717,6 +916,419 @@ mod tests {
                 synced: WalletSyncTimes::default(),
             }
         );
+    }
+
+    /// What a channel closed with, in sats, however it closed.
+    const OWED: u64 = 40_000;
+    /// The block that releases a force close's output.
+    const RELEASED: u32 = TIP + 1;
+
+    fn closed() -> ChannelId {
+        ChannelId([1; 32])
+    }
+
+    fn on_close() -> LightningBalance {
+        LightningBalance::ClaimableOnChannelClose {
+            channel_id: closed(),
+            counterparty_node_id: lsp(),
+            amount_satoshis: OWED,
+            transaction_fee_satoshis: 0,
+            outbound_payment_htlc_rounded_msat: 0,
+            outbound_forwarded_htlc_rounded_msat: 0,
+            inbound_claiming_htlc_rounded_msat: 0,
+            inbound_htlc_rounded_msat: 0,
+        }
+    }
+
+    fn confirming(source: BalanceSource) -> LightningBalance {
+        LightningBalance::ClaimableAwaitingConfirmations {
+            channel_id: closed(),
+            counterparty_node_id: lsp(),
+            amount_satoshis: OWED,
+            confirmation_height: RELEASED,
+            source,
+        }
+    }
+
+    fn unswept() -> PendingSweepBalance {
+        PendingSweepBalance::PendingBroadcast {
+            channel_id: Some(closed()),
+            amount_satoshis: OWED,
+        }
+    }
+
+    fn sweeping() -> PendingSweepBalance {
+        PendingSweepBalance::BroadcastAwaitingConfirmation {
+            channel_id: Some(closed()),
+            latest_broadcast_height: RELEASED,
+            latest_spending_txid: Txid::from_byte_array([9; 32]),
+            amount_satoshis: OWED,
+        }
+    }
+
+    /// What the node holds at one moment of a close.
+    #[derive(Clone, Debug)]
+    struct Stage {
+        listed: Option<ChannelShutdownState>,
+        monitor: Option<LightningBalance>,
+        sweep: Option<PendingSweepBalance>,
+        payout: Option<UnspentOutput>,
+        tip: u32,
+    }
+
+    fn stage(listed: Option<ChannelShutdownState>, monitor: Option<LightningBalance>) -> Stage {
+        Stage {
+            listed,
+            monitor,
+            sweep: None,
+            payout: None,
+            tip: TIP,
+        }
+    }
+
+    fn open() -> Stage {
+        stage(
+            Some(ChannelShutdownState::NotShuttingDown),
+            Some(on_close()),
+        )
+    }
+
+    fn seen(stage: Stage) -> Stage {
+        Stage {
+            payout: Some(unconfirmed_utxo(9, OWED)),
+            ..stage
+        }
+    }
+
+    fn confirmed(stage: Stage) -> Stage {
+        Stage {
+            payout: Some(confirmed_utxo(9, OWED, false)),
+            ..stage
+        }
+    }
+
+    /// Nothing holds the funds: LDK released them, and what takes them next has not yet.
+    fn released() -> Stage {
+        Stage {
+            tip: RELEASED,
+            ..stage(None, None)
+        }
+    }
+
+    /// From an output's release through its sweep, to the on-chain wallet's coins.
+    fn sweep_stages() -> Vec<Stage> {
+        let swept = |sweep| Stage {
+            sweep: Some(sweep),
+            ..released()
+        };
+        vec![
+            released(),
+            swept(unswept()),
+            swept(sweeping()),
+            seen(swept(sweeping())),
+            confirmed(swept(sweeping())),
+        ]
+    }
+
+    fn force_closed(source: BalanceSource) -> Vec<Stage> {
+        let confirming = stage(None, Some(confirming(source)));
+        let at_release = Stage {
+            tip: RELEASED,
+            ..confirming.clone()
+        };
+        [
+            open(),
+            stage(None, Some(on_close())),
+            confirming,
+            at_release,
+        ]
+        .into_iter()
+        .chain(sweep_stages())
+        .collect()
+    }
+
+    /// A close whose signature the wallet gave before a disconnect: LDK lists the channel as
+    /// resolving HTLCs while the LSP's broadcast of it reaches the on-chain wallet.
+    fn closed_while_listed() -> Vec<Stage> {
+        let listed = |state| stage(Some(state), Some(on_close()));
+        let resolving = listed(ChannelShutdownState::ResolvingHTLCs);
+        let unlisted = stage(None, Some(on_close()));
+        let coop = stage(None, Some(confirming(BalanceSource::CoopClose)));
+        vec![
+            open(),
+            listed(ChannelShutdownState::NegotiatingClosingFee),
+            resolving.clone(),
+            seen(resolving),
+            seen(unlisted),
+            confirmed(coop),
+        ]
+    }
+
+    /// A justice claim: LDK pays the on-chain wallet directly, with no sweep.
+    fn paid_directly() -> Vec<Stage> {
+        let claim = stage(
+            None,
+            Some(confirming(BalanceSource::CounterpartyForceClosed)),
+        );
+        vec![
+            open(),
+            stage(None, Some(on_close())),
+            claim,
+            released(),
+            confirmed(released()),
+        ]
+    }
+
+    /// A node a close moves through as its calls are made, beside a channel that stays open.
+    struct Moving {
+        stages: Vec<Stage>,
+        at: Cell<usize>,
+        /// How many stages pass before each read; none once it runs out.
+        steps: RefCell<VecDeque<usize>>,
+        /// The stages the last read of the balances saw the monitor and the sweeper at.
+        balances_at: Cell<(usize, usize)>,
+    }
+
+    /// The open channel's capacity, in msat.
+    const OTHER: u64 = 1_000_000;
+
+    impl Moving {
+        fn new(stages: Vec<Stage>, steps: impl IntoIterator<Item = usize>) -> Self {
+            Self {
+                stages,
+                at: Cell::new(0),
+                steps: RefCell::new(steps.into_iter().collect()),
+                balances_at: Cell::new((0, 0)),
+            }
+        }
+
+        fn read(&self) -> (usize, &Stage) {
+            let step = self.steps.borrow_mut().pop_front().unwrap_or(0);
+            let at = (self.at.get() + step).min(self.stages.len() - 1);
+            self.at.set(at);
+            (at, &self.stages[at])
+        }
+
+        fn reported(&self) -> BalanceReport {
+            super::report(
+                &settled_sample(self),
+                FeeRate::from_sat_per_kwu(500),
+                &SpliceInRecords::default(),
+                config(),
+            )
+        }
+    }
+
+    impl Reads for Moving {
+        fn channels(&self) -> Vec<ChannelDetails> {
+            let listed = self.read().1.listed.map(|state| ChannelDetails {
+                channel_shutdown_state: Some(state),
+                ..open_channel(1, OWED * 1_000)
+            });
+            listed.into_iter().chain([open_channel(2, OTHER)]).collect()
+        }
+
+        fn unspent(&self) -> Vec<UnspentOutput> {
+            self.read().1.payout.clone().into_iter().collect()
+        }
+
+        fn balances(&self) -> BalanceDetails {
+            let (monitor_at, monitor) = self.read();
+            let (sweeper_at, sweeper) = self.read();
+            self.balances_at.set((monitor_at, sweeper_at));
+            BalanceDetails {
+                pending_balances_from_channel_closures: sweeper.sweep.clone().into_iter().collect(),
+                ..balances(monitor.monitor.clone().into_iter().collect())
+            }
+        }
+
+        fn tip(&self) -> u32 {
+            self.read().1.tip
+        }
+    }
+
+    /// The balance as `stage` stands, with nothing moving.
+    fn at_rest(stage: Stage) -> BalanceReport {
+        Moving::new(vec![stage], []).reported()
+    }
+
+    fn closing_part(unlocks: Unlocks) -> PendingPart<Txid, ChannelId> {
+        PendingPart::Closing {
+            amount: Msat(OWED * 1_000),
+            channel: closed(),
+            unlocks,
+        }
+    }
+
+    #[test]
+    fn the_wallets_force_close_is_closing_until_its_output_is_swept() {
+        let stages = force_closed(BalanceSource::HolderForceClosed);
+        let pending: Vec<_> = stages
+            .into_iter()
+            .map(at_rest)
+            .map(|report| (report.pending, report.uncounted))
+            .collect();
+        let txid = Txid::from_byte_array([9; 32]);
+        let amount = Msat(OWED * 1_000);
+        assert_eq!(
+            pending,
+            [
+                (vec![], false),
+                (vec![], true),
+                (vec![closing_part(Unlocks::AtHeight(RELEASED))], false),
+                (vec![], true),
+                (vec![], false),
+                (vec![closing_part(Unlocks::Released)], false),
+                (vec![], true),
+                (vec![PendingPart::Unconfirmed { amount, txid }], true),
+                (vec![PendingPart::Waiting { amount }], true),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_listed_closing_channel_is_uncounted_in_every_state_whether_or_not_its_payout_is_seen() {
+        for state in [
+            ChannelShutdownState::NegotiatingClosingFee,
+            ChannelShutdownState::ResolvingHTLCs,
+            ChannelShutdownState::ShutdownComplete,
+            ChannelShutdownState::ShutdownInitiated,
+        ] {
+            let listed = stage(Some(state), Some(on_close()));
+            let unseen = at_rest(listed.clone());
+            assert_eq!(unseen.balance, Balance::new([Msat(OTHER)], []), "{state:?}");
+            assert!(unseen.uncounted, "{state:?}");
+            let payout = at_rest(seen(listed));
+            assert_eq!(
+                payout.balance,
+                Balance::new([Msat(OTHER)], [Msat(OWED * 1_000)]),
+                "{state:?}"
+            );
+            assert!(payout.uncounted, "{state:?}");
+        }
+    }
+
+    #[test]
+    fn a_closed_channels_funds_the_on_chain_wallet_may_hold_are_uncounted() {
+        let (channel_id, counterparty_node_id, amount_satoshis) = (closed(), lsp(), OWED);
+        let payment_hash = PaymentHash([2; 32]);
+        let monitored = [
+            confirming(BalanceSource::CoopClose),
+            confirming(BalanceSource::CounterpartyForceClosed),
+            confirming(BalanceSource::Htlc),
+            on_close(),
+            LightningBalance::ContentiousClaimable {
+                channel_id,
+                counterparty_node_id,
+                amount_satoshis,
+                timeout_height: RELEASED,
+                payment_hash,
+                payment_preimage: PaymentPreimage([3; 32]),
+            },
+            LightningBalance::CounterpartyRevokedOutputClaimable {
+                channel_id,
+                counterparty_node_id,
+                amount_satoshis,
+            },
+            htlc_awaiting_preimage(1, OWED),
+            LightningBalance::MaybeTimeoutClaimableHTLC {
+                channel_id,
+                counterparty_node_id,
+                amount_satoshis,
+                claimable_height: RELEASED,
+                payment_hash,
+                outbound_payment: true,
+            },
+        ]
+        .map(|balance| stage(None, Some(balance)));
+        let swept = [
+            sweeping(),
+            PendingSweepBalance::AwaitingThresholdConfirmations {
+                channel_id: Some(channel_id),
+                latest_spending_txid: Txid::from_byte_array([9; 32]),
+                confirmation_hash: BlockHash::from_byte_array([3; 32]),
+                confirmation_height: TIP,
+                amount_satoshis,
+            },
+            PendingSweepBalance::PendingBroadcast {
+                channel_id: None,
+                amount_satoshis,
+            },
+        ]
+        .map(|sweep| Stage {
+            sweep: Some(sweep),
+            ..stage(None, None)
+        });
+        for stage in monitored.into_iter().chain(swept) {
+            let reported = at_rest(stage.clone());
+            assert_eq!(reported.pending, [], "{stage:?}");
+            assert!(reported.uncounted, "{stage:?}");
+        }
+    }
+
+    #[test]
+    fn a_channel_that_closes_between_the_reads_is_read_again_and_its_payout_counted_once() {
+        let stages = vec![open(), seen(stage(None, Some(on_close())))];
+        // Open at the first read, closed with its payout seen by the second.
+        let reported = Moving::new(stages, [0, 1]).reported();
+        assert_eq!(
+            reported.balance,
+            Balance::new([Msat(OTHER)], [Msat(OWED * 1_000)])
+        );
+        assert!(reported.uncounted);
+    }
+
+    #[test]
+    fn a_channel_that_changes_across_every_sample_is_left_out_and_flagged() {
+        let flapping = [
+            ChannelShutdownState::NotShuttingDown,
+            ChannelShutdownState::ResolvingHTLCs,
+        ]
+        .map(|state| stage(Some(state), Some(on_close())));
+        let stages: Vec<Stage> = flapping.into_iter().cycle().take(6).collect();
+        // Each sample: channels, unspent, monitor, sweeper, tip, channels.
+        let steps = [0, 0, 0, 0, 0, 1]
+            .into_iter()
+            .chain([1, 0, 0, 0, 0, 1].repeat(2));
+        let moving = Moving::new(stages, steps);
+        assert_eq!(
+            moving.reported(),
+            BalanceReport {
+                balance: Balance::new([Msat(OTHER)], []),
+                pending: Vec::new(),
+                uncounted: true,
+                synced: WalletSyncTimes::default(),
+            }
+        );
+        assert_eq!(moving.at.get(), 5);
+    }
+
+    proptest! {
+        /// Spec 03, The balance: however the close moves between the reads, its funds are never
+        /// counted twice, and are missed in silence only between LDK's release of them and what
+        /// takes them next.
+        #[test]
+        fn a_closes_funds_are_counted_at_most_once_and_missed_only_with_a_flag_or_in_the_gap(
+            (stages, gap) in prop_oneof![
+                Just((force_closed(BalanceSource::HolderForceClosed), Some(4))),
+                Just((force_closed(BalanceSource::CounterpartyForceClosed), Some(4))),
+                Just((closed_while_listed(), None)),
+                Just((paid_directly(), Some(3))),
+            ],
+            start in 0..9_usize,
+            steps in proptest::collection::vec(prop_oneof![4 => Just(0_usize), 2 => Just(1), 1 => Just(2)], 18),
+        ) {
+            let moving = Moving::new(stages, steps);
+            moving.at.set(start.min(moving.stages.len() - 1));
+            let reported = moving.reported();
+            let total = reported.balance.spendable.0 + reported.balance.pending.0 - OTHER;
+            prop_assert!(total == 0 || total == OWED * 1_000, "{:?}", reported);
+            if total == 0 && !reported.uncounted {
+                let (monitor, sweeper) = moving.balances_at.get();
+                prop_assert!(gap.is_some_and(|gap| monitor >= gap), "{:?}", reported);
+                prop_assert!(moving.stages[sweeper].sweep.is_none());
+            }
+        }
     }
 
     #[test]
@@ -1079,6 +1691,86 @@ mod tests {
             config(),
         );
         assert!(unconfirmed_locked.uncounted);
+    }
+
+    /// A node whose splice-in starts, coin locked and candidate added, right after the first read.
+    struct SpliceInStarts {
+        started: Cell<bool>,
+        candidate: SpliceCandidate,
+    }
+
+    impl Reads for SpliceInStarts {
+        fn channels(&self) -> Vec<ChannelDetails> {
+            let splice_details = self.started.replace(true).then(|| SpliceDetails {
+                candidates: vec![self.candidate.clone()],
+                confirmed_candidate: None,
+                received_splice_locked_txid: None,
+            });
+            vec![ChannelDetails {
+                splice_details,
+                ..open_channel(1, OTHER)
+            }]
+        }
+
+        fn unspent(&self) -> Vec<UnspentOutput> {
+            vec![confirmed_utxo(0x20, 50_000, self.started.replace(true))]
+        }
+
+        fn balances(&self) -> BalanceDetails {
+            self.started.set(true);
+            balances(Vec::new())
+        }
+
+        fn tip(&self) -> u32 {
+            self.started.set(true);
+            TIP
+        }
+    }
+
+    #[test]
+    fn a_splice_in_that_starts_between_the_reads_has_its_coins_counted_once() {
+        let id = UserSpliceId(7);
+        let contribution = SpliceContribution {
+            parameters: SpliceParameters::In {
+                amount_sats: 49_565,
+            },
+            estimated_fee_sats: 435,
+            feerate_sat_per_kwu: 500,
+            user_splice_id: Some(id),
+        };
+        let node = SpliceInStarts {
+            started: Cell::new(false),
+            candidate: SpliceCandidate {
+                contribution: Some(contribution),
+                status: SpliceCandidateStatus::Negotiated {
+                    txid: Txid::from_byte_array([0xaa; 32]),
+                    new_channel_value_satoshis: 99_565,
+                },
+            },
+        };
+        let records = SpliceInRecords {
+            records: vec![SpliceInRecord {
+                user_splice_id: id,
+                rate: FeeRate::from_sat_per_kwu(500),
+                contribution: None,
+                state: SpliceInRecordState::Negotiating,
+            }],
+            undecodable: 0,
+        };
+        let reported = super::report(
+            &settled_sample(&node),
+            FeeRate::from_sat_per_kwu(500),
+            &records,
+            config(),
+        );
+        assert_eq!(
+            reported.pending,
+            [PendingPart::Splicing {
+                amount: Msat(50_000_000),
+                signed: None,
+            }]
+        );
+        assert!(!reported.uncounted);
     }
 
     #[test]

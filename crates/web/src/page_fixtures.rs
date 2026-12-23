@@ -75,6 +75,16 @@ fn pending_parts() -> Vec<PendingPart> {
             amount_msat: msat(5_000),
             fee_rate_sat_per_vb: 2,
         },
+        PendingPart::Closing {
+            amount_msat: msat(3_000),
+            channel_id: hash("cc"),
+            unlock_height: Some(144),
+        },
+        PendingPart::Closing {
+            amount_msat: msat(4_000),
+            channel_id: hash("dd"),
+            unlock_height: None,
+        },
         PendingPart::FeeOverLimit {
             amount_msat: msat(100_000),
             estimate_sat_per_vb: 60,
@@ -114,15 +124,16 @@ fn pending_parts() -> Vec<PendingPart> {
         |part| match part {
             PendingPart::BelowDust { .. } => 0,
             PendingPart::BelowFee { .. } => 1,
-            PendingPart::FeeOverLimit { .. } => 2,
-            PendingPart::FeeOverShare { .. } => 3,
-            PendingPart::IncomingPayment { .. } => 4,
-            PendingPart::NoChannel { .. } => 5,
-            PendingPart::Splicing { .. } => 6,
-            PendingPart::Unconfirmed { .. } => 7,
-            PendingPart::Waiting { .. } => 8,
+            PendingPart::Closing { .. } => 2,
+            PendingPart::FeeOverLimit { .. } => 3,
+            PendingPart::FeeOverShare { .. } => 4,
+            PendingPart::IncomingPayment { .. } => 5,
+            PendingPart::NoChannel { .. } => 6,
+            PendingPart::Splicing { .. } => 7,
+            PendingPart::Unconfirmed { .. } => 8,
+            PendingPart::Waiting { .. } => 9,
         },
-        9,
+        10,
     );
     parts
 }
@@ -134,6 +145,7 @@ fn balances() -> Vec<Balance> {
         .map(|part| match part {
             PendingPart::BelowDust { amount_msat, .. }
             | PendingPart::BelowFee { amount_msat, .. }
+            | PendingPart::Closing { amount_msat, .. }
             | PendingPart::FeeOverLimit { amount_msat, .. }
             | PendingPart::FeeOverShare { amount_msat, .. }
             | PendingPart::IncomingPayment { amount_msat }
@@ -434,6 +446,7 @@ fn invalid_balances() -> Vec<Value> {
         invalid(kind, "balance", with(balance.clone(), edit))
     };
     let (below_fee, share) = (part("below_fee"), part("fee_over_share"));
+    let closing = part("closing");
     let (splicing, unconfirmed) = (part("splicing"), part("unconfirmed"));
     let time = |field: &'static str| {
         let mut fixture = edited("SyncedAt", &|b| b[field] = json!("2026-02-29T10:00:00Z"));
@@ -441,6 +454,9 @@ fn invalid_balances() -> Vec<Value> {
         fixture
     };
     vec![
+        edited("EmptyPendingChannelId", &|b| {
+            b["pending"][closing]["channel_id"] = json!("");
+        }),
         edited("EmptyPendingTxid", &|b| {
             b["pending"][unconfirmed]["txid"] = json!("");
         }),

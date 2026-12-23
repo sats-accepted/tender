@@ -24,7 +24,7 @@ use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{fs, thread};
 
 use bitcoin_hashes::{Hash, HashEngine, Hmac, HmacEngine, sha256};
@@ -1107,6 +1107,102 @@ fn held_send(project: &Project, wallet: &Wallet) -> Result<(String, String), Box
         Ok(held_id.is_some())
     })?;
     Ok((held, held_id.ok_or("the payer holds no send")?))
+}
+
+/// Reads the balance until one reading is `ready`, and returns it. None may count more than
+/// `owned_msat`, all the wallet has.
+fn balance_once(
+    wallet: &Wallet,
+    owned_msat: u64,
+    what: &str,
+    ready: impl Fn(&tender_api::Balance) -> bool,
+) -> Result<tender_api::Balance, Box<dyn Error>> {
+    let deadline = Instant::now() + 2 * WAIT;
+    loop {
+        let balance: tender_api::Balance = wallet.api_get("/balance")?;
+        let counted = balance.spendable_msat.0.0 + balance.pending_msat.0.0;
+        assert!(
+            counted <= owned_msat,
+            "more than the wallet has: {balance:?}"
+        );
+        if ready(&balance) {
+            return Ok(balance);
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("the balance never showed {what}: {balance:?}").into());
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+#[ignore = "needs Docker and just images; run with just e2e"]
+fn a_channel_the_lsp_force_closes_is_uncounted_then_its_sweep_is_pending_coins()
+-> Result<(), Box<dyn Error>> {
+    const OWNED_MSAT: u64 = 49_500_000;
+    /// More than the sweep of one output pays at the harness's fee rates.
+    const MAX_SWEEP_FEE_MSAT: u64 = 2_000_000;
+    let (project, wallet) = with_a_channel()?;
+    let open: tender_api::Balance = wallet.api_get("/balance")?;
+    assert_eq!(open.spendable_msat.0.0, OWNED_MSAT);
+    assert!(!open.uncounted, "{open:?}");
+
+    // The LSP's fee bump spends confirmed coins only, and its one coin here is the open's change.
+    project.mine(1)?;
+    lsp_at_tip(&project)?;
+    let channel = the_channel(&project)?;
+    let field = |name: &str| {
+        channel[name]
+            .as_str()
+            .ok_or(format!("no {name}: {channel}"))
+    };
+    project.node(
+        "lsp",
+        &[
+            "force-close-channel",
+            field("user_channel_id")?,
+            field("counterparty_node_id")?,
+        ],
+    )?;
+    let closed = balance_once(&wallet, OWNED_MSAT, "the channel closed", |balance| {
+        balance.spendable_msat.0.0 == 0
+    })?;
+    assert_eq!(closed.pending, []);
+    assert!(closed.uncounted, "{closed:?}");
+    until("the LSP's commitment to be broadcast", WAIT, || {
+        // The commitment pays no fee, so it comes with the child that pays for both.
+        Ok(project
+            .bitcoin_cli(&["getmempoolinfo"])?
+            .contains("\"size\": 2"))
+    })?;
+
+    // Six blocks deep, LDK releases the wallet's output to its sweeper.
+    project.mine(6)?;
+    balance_once(&wallet, OWNED_MSAT, "the sweep", |balance| {
+        for part in &balance.pending {
+            if let tender_api::PendingPart::Closing { unlock_height, .. } = part {
+                assert_eq!(*unlock_height, None, "{balance:?}");
+            }
+        }
+        balance
+            .pending
+            .iter()
+            .any(|part| matches!(part, tender_api::PendingPart::Unconfirmed { .. }))
+    })?;
+    project.mine(1)?;
+    let coins = balance_once(&wallet, OWNED_MSAT, "the sweep's coins", |balance| {
+        matches!(
+            balance.pending.as_slice(),
+            [tender_api::PendingPart::NoChannel { .. }]
+        )
+    })?;
+    assert_eq!(coins.spendable_msat.0.0, 0);
+    assert!(
+        coins.pending_msat.0.0 < OWNED_MSAT
+            && coins.pending_msat.0.0 >= OWNED_MSAT - MAX_SWEEP_FEE_MSAT,
+        "{coins:?}"
+    );
+    Ok(())
 }
 
 /// The send to `hash` as `GET` reads it: its state, and why it failed.

@@ -38,6 +38,10 @@ export function pending(part: PendingPart): string {
       return `${amount}: its splice-in would add ${formatted(part.added)}, under the dust limit of ${formatted(part.limit)}`;
     case "below_fee":
       return `${amount}: coins each worth at most their own input fee at ${part.rate} sat/vB`;
+    case "closing":
+      return part.unlockHeight === null
+        ? `${amount}: from closed channel ${part.channel}, released and to be swept on chain`
+        : `${amount}: from closed channel ${part.channel}, locked until block ${part.unlockHeight}`;
     case "fee_over_limit":
       return `${amount}: held, as the fee estimate of ${part.estimate} sat/vB is over the limit of ${part.limit} sat/vB`;
     case "fee_over_share":

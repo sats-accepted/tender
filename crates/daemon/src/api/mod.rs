@@ -19,7 +19,7 @@ use axum::{Json, Router};
 use tender_api::time::rfc3339;
 use tender_api::{Balance, MsatString, Node, PendingPart as WirePendingPart, ProblemDetails};
 use tender_node::bitcoin::Txid;
-use tender_node::{BalanceReport, PendingPart, SignedSplice, Wallet};
+use tender_node::{BalanceReport, ChannelId, PendingPart, SignedSplice, Unlocks, Wallet};
 use tokio::sync::{mpsc, watch};
 use utoipa::OpenApi;
 use utoipa::openapi::OpenApi as Document;
@@ -71,7 +71,7 @@ async fn node(State(served): State<Served>) -> Json<Node> {
     })
 }
 
-fn pending_part_wire(part: &PendingPart<Txid>) -> WirePendingPart {
+fn pending_part_wire(part: &PendingPart<Txid, ChannelId>) -> WirePendingPart {
     match *part {
         PendingPart::BelowDust {
             amount,
@@ -85,6 +85,18 @@ fn pending_part_wire(part: &PendingPart<Txid>) -> WirePendingPart {
         PendingPart::BelowFee { amount, rate } => WirePendingPart::BelowFee {
             amount_msat: MsatString(amount),
             fee_rate_sat_per_vb: rate.get(),
+        },
+        PendingPart::Closing {
+            amount,
+            channel,
+            unlocks,
+        } => WirePendingPart::Closing {
+            amount_msat: MsatString(amount),
+            channel_id: channel.to_string(),
+            unlock_height: match unlocks {
+                Unlocks::AtHeight(height) => Some(height),
+                Unlocks::Released => None,
+            },
         },
         PendingPart::FeeOverLimit {
             amount,
@@ -292,7 +304,7 @@ mod tests {
         assert_eq!(schemas["Lagged"]["required"], serde_json::json!(["missed"]));
     }
 
-    fn check_pending_part_wire(part: PendingPart<Txid>, expected: WirePendingPart) {
+    fn check_pending_part_wire(part: PendingPart<Txid, ChannelId>, expected: WirePendingPart) {
         let report = BalanceReport {
             balance: tender_node::Balance {
                 spendable: tender_node::Msat(10_000),
@@ -402,6 +414,23 @@ mod tests {
         let txid = Txid::from_byte_array([0x12; 32]);
         let tx = txid.to_string();
         let msat = |v| MsatString(Msat(v));
+        for (unlocks, unlock_height) in [
+            (Unlocks::AtHeight(144), Some(144)),
+            (Unlocks::Released, None),
+        ] {
+            check_pending_part_wire(
+                PendingPart::Closing {
+                    amount: Msat(10_000),
+                    channel: ChannelId([0xcc; 32]),
+                    unlocks,
+                },
+                WirePendingPart::Closing {
+                    amount_msat: msat(10_000),
+                    channel_id: "cc".repeat(32),
+                    unlock_height,
+                },
+            );
+        }
         check_pending_part_wire(
             PendingPart::IncomingPayment {
                 amount: Msat(10_000),

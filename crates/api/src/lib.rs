@@ -85,6 +85,12 @@ pub enum PendingPart {
         amount_msat: MsatString,
         fee_rate_sat_per_vb: u64,
     },
+    Closing {
+        amount_msat: MsatString,
+        channel_id: String,
+        /// The block that releases the funds, as LDK expects; null once they are.
+        unlock_height: Option<u32>,
+    },
     FeeOverLimit {
         amount_msat: MsatString,
         estimate_sat_per_vb: u64,
@@ -115,18 +121,18 @@ pub enum PendingPart {
     },
 }
 
-/// What the wallet can spend, and what is on its way beside it.
+/// What the wallet can spend, and what is pending beside it.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Balance {
     /// What the wallet can send now.
     pub spendable_msat: MsatString,
-    /// On its way but not yet spendable, and never added to `spendable_msat`.
+    /// Not spendable and not resolved, and never added to `spendable_msat`.
     pub pending_msat: MsatString,
     /// The parts of `pending_msat`, each with why it waits.
     pub pending: Vec<PendingPart>,
-    /// Whether funds of a closing or closed channel, an unrecorded splice-in, or unaccounted
-    /// locked coins are left out.
+    /// Whether some funds of a closing or closed channel, an unrecorded splice-in, or
+    /// unaccounted locked coins may be left out.
     pub uncounted: bool,
     /// When the node's chain view last synced, the older of its Lightning and on-chain
     /// wallets', as RFC 3339 in UTC; null until both have. A close or a confirmation since is
@@ -487,6 +493,22 @@ mod tests {
                 fee_rate_sat_per_vb: 2,
             },
             serde_json::json!({"reason": "below_fee", "amount_msat": "69000", "fee_rate_sat_per_vb": 2}),
+        );
+        check(
+            PendingPart::Closing {
+                amount_msat: msat(40_000_000),
+                channel_id: "cc".repeat(32),
+                unlock_height: Some(144),
+            },
+            serde_json::json!({"reason": "closing", "amount_msat": "40000000", "channel_id": "cc".repeat(32), "unlock_height": 144}),
+        );
+        check(
+            PendingPart::Closing {
+                amount_msat: msat(40_000_000),
+                channel_id: "cc".repeat(32),
+                unlock_height: None,
+            },
+            serde_json::json!({"reason": "closing", "amount_msat": "40000000", "channel_id": "cc".repeat(32), "unlock_height": null}),
         );
         check(
             PendingPart::FeeOverLimit {

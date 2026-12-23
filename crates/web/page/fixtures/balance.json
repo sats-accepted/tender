@@ -1,7 +1,7 @@
 [
   {
     "spendable_msat": "18446744073709551615",
-    "pending_msat": "363000",
+    "pending_msat": "370000",
     "pending": [
       {
         "reason": "below_dust",
@@ -13,6 +13,18 @@
         "reason": "below_fee",
         "amount_msat": "5000",
         "fee_rate_sat_per_vb": 2
+      },
+      {
+        "reason": "closing",
+        "amount_msat": "3000",
+        "channel_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "unlock_height": 144
+      },
+      {
+        "reason": "closing",
+        "amount_msat": "4000",
+        "channel_id": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "unlock_height": null
       },
       {
         "reason": "fee_over_limit",

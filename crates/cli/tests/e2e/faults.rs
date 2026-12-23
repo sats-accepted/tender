@@ -1,9 +1,13 @@
-//! Spec 01, Failure Modes: the node's fail-stop, and spec 03, Receives and the splice slot: a buy
-//! held open. Both are driven by store calls the `fault-injection` build of `tenderd` fails or
-//! holds; `just e2e-faults` runs these against that build.
+//! Spec 01, Failure Modes: the node's fail-stop, spec 03, Receives and the splice slot: a buy
+//! held open, and spec 03, Failure Modes: a lock record that no longer decodes. All are driven by
+//! store calls the `fault-injection` build of `tenderd` fails or holds; `just e2e-faults` runs
+//! these against that build.
 
 use std::io::Write as _;
 use std::os::unix::net::UnixStream as StdUnixStream;
+
+use ldk_node::io::sqlite_store::{KV_TABLE_NAME, SQLITE_DB_FILE_NAME, SqliteStore};
+use ldk_node::lightning::util::persist::KVStore;
 
 use super::*;
 
@@ -392,4 +396,94 @@ fn a_splice_in_due_during_a_buy_starts_once_the_buy_ends() -> Result<(), Box<dyn
 /// Whether `wallet`'s daemon has exited, and how.
 fn status_of(wallet: &mut Wallet) -> Result<Option<ExitStatus>, Box<dyn Error>> {
     Ok(status(&mut wallet.daemon, "tenderd")?)
+}
+
+/// Overwrites the stopped wallet's `input_owners` record with bytes that do not decode.
+fn damage_the_lock_record(wallet: &Wallet) -> Result<(), Box<dyn Error>> {
+    let store = SqliteStore::new(
+        wallet.dirs.data_dir.join("regtest"),
+        Some(SQLITE_DB_FILE_NAME.to_string()),
+        Some(KV_TABLE_NAME.to_string()),
+    )?;
+    wallet.runtime.block_on(KVStore::write(
+        &store,
+        "input_owners",
+        "",
+        "input_owners",
+        vec![0xff],
+    ))?;
+    Ok(())
+}
+
+/// What `tenderd` warned on stderr past the first `from` bytes of its log.
+fn warnings(wallet: &Wallet, from: usize) -> Result<Vec<String>, Box<dyn Error>> {
+    let log = fs::read(&wallet.log)?;
+    Ok(String::from_utf8_lossy(log.get(from..).unwrap_or_default())
+        .lines()
+        .filter_map(|line| line.strip_prefix("tenderd: warning: "))
+        .map(str::to_string)
+        .collect())
+}
+
+#[test]
+#[ignore = "needs Docker, just images and the fault-injection tenderd; run with just e2e-faults"]
+fn a_broken_lock_record_warns_and_splices_in() -> Result<(), Box<dyn Error>> {
+    const HELD: &str = "50000 sat are still yours but are kept out of payments and splices, and \
+                        may stay so";
+    let (project, mut wallet, faults) = faulty_wallet()?;
+    let opened = the_channel(&project)?;
+    let opened_txid = funding_txid(&opened)?;
+    // After this start the record's first write is the splice-in's reservation, so the kill
+    // leaves its coin locked.
+    let plan = "write input_owners//input_owners 1 gate:owners";
+    wallet.restart(&project, &faults.env(plan))?;
+    let address = wallet.run(&["address"])?;
+    project.send_to_address(&address, 50_000)?;
+    project.mine(1)?;
+    faults.parked("owners")?;
+    wallet.daemon.stop();
+    damage_the_lock_record(&wallet)?;
+
+    let from = fs::read(&wallet.log)?.len();
+    wallet.start_again(&project, &[])?;
+    let rebuilt = format!(
+        "the wallet lost its record of which coins are in use (its 1 bytes do not decode: Packet \
+         extended beyond the provided bytes) and has rebuilt it; {HELD}"
+    );
+    assert_eq!(warnings(&wallet, from)?, [rebuilt]);
+    let held: tender_api::Balance = wallet.api_get("/balance")?;
+    assert!(held.uncounted, "{held:?}");
+    assert_eq!(held.pending, [], "{held:?}");
+
+    let from = fs::read(&wallet.log)?.len();
+    wallet.restart(&project, &[])?;
+    assert_eq!(warnings(&wallet, from)?, [HELD]);
+
+    let address = wallet.run(&["address"])?;
+    project.send_to_address(&address, 40_000)?;
+    project.mine(1)?;
+    lsp_at_tip(&project)?;
+    let splice_txid = wait_for_mempool_tx(&project, opened_txid)?;
+    project.mine(1)?;
+    lsp_at_tip(&project)?;
+    let spliced = wait_for_spliced_channel(&project, opened_txid)?;
+    assert_eq!(funding_txid(&spliced)?, splice_txid);
+    // The fresh coin alone, less its fee.
+    let added = value(&spliced)? - value(&opened)?;
+    assert!(added > 39_000 && added < 40_000, "added {added} sat");
+    let spendable = 49_500_000 + added * 1_000;
+    let mut after = None;
+    until("the wallet to spend what it spliced in", WAIT, || {
+        let balance = wallet.api_get::<tender_api::Balance>("/balance");
+        let done = balance
+            .as_ref()
+            .map_or(true, |balance| balance.spendable_msat.0.0 == spendable);
+        after = Some(balance);
+        Ok(done)
+    })?;
+    let after = after.ok_or("no balance was read")??;
+    assert_eq!(after.spendable_msat.0.0, spendable);
+    assert_eq!(after.pending, [], "{after:?}");
+    assert!(after.uncounted, "{after:?}");
+    Ok(())
 }

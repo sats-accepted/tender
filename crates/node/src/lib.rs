@@ -13,6 +13,7 @@ mod hand_off;
 mod invoices;
 mod kv;
 mod lock;
+mod locks;
 mod mnemonic;
 mod pay;
 mod receive;
@@ -47,7 +48,7 @@ use ldk_node::config::{
 };
 pub use ldk_node::entropy::NodeEntropy;
 pub use ldk_node::lightning::ln::channelmanager::PaymentId;
-pub use ldk_node::lightning::ln::msgs::{SocketAddress, SocketAddressParseError};
+pub use ldk_node::lightning::ln::msgs::{DecodeError, SocketAddress, SocketAddressParseError};
 pub use ldk_node::lightning::ln::types::ChannelId;
 pub use ldk_node::lightning::util::persist::PaginatedKVStore;
 pub use ldk_node::lightning_invoice::{
@@ -61,6 +62,7 @@ pub use ldk_node::{
 };
 use ldk_node::{Builder, ChannelDetails, Node};
 pub use lock::LockError;
+pub use locks::{HeldCoin, LockReport, LockReportError, LostLockRecord};
 pub use mnemonic::{
     EntropyError, Mnemonic, PhraseError, ReadMnemonicError, VssStoreId, VssStoreIdError,
     WriteMnemonicError,
@@ -77,7 +79,7 @@ use splice_in::{SpliceInConfig, SpliceInEvent};
 pub use splice_in::{SpliceInError, SpliceInFailure};
 pub use status::{GraphSize, StatusError, SyncTimes, WalletStatus};
 pub use store_mode::{StoreBackend, StoreModeError, StoreModeParseError, StoreModeState};
-pub use tender_core::amount::{Msat, NotMsat, Ppm};
+pub use tender_core::amount::{Msat, NotMsat, Ppm, Sat};
 pub use tender_core::balance::{Balance, PendingPart, SignedSplice};
 pub use tender_core::closing::Unlocks;
 pub use tender_core::error::ErrorKind;

@@ -794,7 +794,7 @@ spendable and what is incoming come from one snapshot of the channels, so a paym
 between two reads is never counted twice, and the channels are read before the on-chain outputs,
 so coins a starting splice-in locks are counted once. <code>uncounted</code> says some funds may
 be in neither number: the rest of a closing or closed channel's, coins locked with no splice-in to
-account for them, a send in flight whose record does not say it is pending, and a splice-in whose
+account for them or for a reason that was lost, a send in flight whose record does not say it is pending, and a splice-in whose
 record is missing or unreadable. Our LDK Node fork
 applies the wallet's own splice to its on-chain wallet once the chain source accepts the
 broadcast, so the coins it spends leave the list then, not at the next sync; a sync from a

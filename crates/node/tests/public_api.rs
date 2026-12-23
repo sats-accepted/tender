@@ -5,16 +5,17 @@ use std::num::NonZeroU64;
 
 use tender_node::{
     Balance, BalanceReport, BarkAddress, Bolt11Invoice, BuildError, CashuRequest, Channel,
-    ChannelId, CreationError, Currency, DEFAULT_EXPIRY_SECS, DepositConfirmation, EntropyError,
-    ErrorKind, EsploraLimits, EsploraSyncConcurrency, EsploraUrl, FailStop, FailStopCause,
-    FailStopOperation, FailStopRecord, FailedBack, Found, HeldPart, Invoice, InvoiceCurrency,
-    InvoiceEnd, InvoiceError, InvoiceState, LogFilePath, LogLevel, LogSink, Lsp, Malformed,
-    MaxLiquidityFee, MaxOnchainFeeRate, MaxRoutingFee, MaxSpliceInFeeShare, Method, Mnemonic, Msat,
-    Network, NetworkGraphCapacity, NodeEntropy, NodeError, NotFailedBack, NotMsat, NotNetwork,
+    ChannelId, CreationError, Currency, DEFAULT_EXPIRY_SECS, DecodeError, DepositConfirmation,
+    EntropyError, ErrorKind, EsploraLimits, EsploraSyncConcurrency, EsploraUrl, FailStop,
+    FailStopCause, FailStopOperation, FailStopRecord, FailedBack, Found, HeldCoin, HeldPart,
+    Invoice, InvoiceCurrency, InvoiceEnd, InvoiceError, InvoiceState, LockReport, LockReportError,
+    LogFilePath, LogLevel, LogSink, LostLockRecord, Lsp, Malformed, MaxLiquidityFee,
+    MaxOnchainFeeRate, MaxRoutingFee, MaxSpliceInFeeShare, Method, Mnemonic, Msat, Network,
+    NetworkGraphCapacity, NodeEntropy, NodeError, NotFailedBack, NotMsat, NotNetwork,
     OnchainSyncInterval, Paid, ParseInvoiceError, ParseOrSemanticError, ParserContract, PayError,
     Payable, Payment, PaymentHash, PaymentId, PaymentSizes, PendingPart, Ppm, PublicKey,
     QuoteRefusal, Receivable, ReceiveError, RecordDecodeError, Refusal, RetrySet, RgsTimeout,
-    RgsUrl, ScanError, SendEnd, SendState, Settings, SignedSplice, SocketAddress,
+    RgsUrl, Sat, ScanError, SendEnd, SendState, Settings, SignedSplice, SocketAddress,
     SocketAddressParseError, SpliceInError, SpliceInFailure, StartError, StuckSendAfter,
     ToSelfDelay, TxPrevoutBudget, Unlocks, VssStoreId, VssStoreIdError, Wallet, WalletEvent,
     WalletSyncTimes, address_qr, bip39, bitcoin, ldk_network, receive_qr,
@@ -22,6 +23,19 @@ use tender_node::{
 
 fn receivable_fee(receivable: &Receivable) -> (PaymentHash, Msat) {
     (receivable.invoice.payment_hash(), receivable.lsp_fee)
+}
+
+async fn lock_parts(wallet: &Wallet) -> Result<(Option<DecodeError>, Sat), LockReportError> {
+    let report: LockReport = wallet.lock_report().await?;
+    let _coins: Option<(bitcoin::OutPoint, Sat)> = report
+        .held
+        .first()
+        .map(|coin: &HeldCoin| (coin.outpoint, coin.value));
+    let error = match &report.rebuilt {
+        Some(LostLockRecord::Undecodable { error, .. }) => Some(error.clone()),
+        Some(LostLockRecord::Deleted | LostLockRecord::Unreadable { .. }) | None => None,
+    };
+    Ok((error, report.held_total()))
 }
 
 fn payable_parts(payable: &Payable) -> (&str, &Bolt11Invoice, PaymentHash, Vec<PaymentHash>) {
@@ -240,6 +254,7 @@ fn settings_and_public_api_types_are_accessible_from_tender_node_alone() {
     let _bad_socket: SocketAddressParseError =
         "not-an-address".parse::<SocketAddress>().unwrap_err();
     let _ = receivable_fee as fn(&Receivable) -> (PaymentHash, Msat);
+    let _ = lock_parts;
     let _ = payable_parts as fn(&Payable) -> (&str, &Bolt11Invoice, PaymentHash, Vec<PaymentHash>);
     let _ = match_public_errors
         as fn(

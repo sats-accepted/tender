@@ -31,6 +31,7 @@ use tokio::task::JoinError;
 use crate::Wallet;
 use crate::channels::closing;
 use crate::kv::{KvError, SpliceInRecord, SpliceInRecordState, SpliceInRecords};
+use crate::locks::held_coins;
 use crate::splice_in::{self, SpliceInConfig, candidate_signed, reported_round};
 
 #[derive(Debug, thiserror::Error)]
@@ -334,6 +335,8 @@ fn collect_live_splice_ins(
 trait Reads {
     fn channels(&self) -> Vec<ChannelDetails>;
     fn unspent(&self) -> Vec<UnspentOutput>;
+    /// The outpoints locked for a reason that was lost.
+    fn held(&self) -> Vec<OutPoint>;
     fn balances(&self) -> BalanceDetails;
     fn tip(&self) -> u32;
 }
@@ -345,6 +348,10 @@ impl Reads for Node {
 
     fn unspent(&self) -> Vec<UnspentOutput> {
         self.onchain_payment().list_unspent()
+    }
+
+    fn held(&self) -> Vec<OutPoint> {
+        self.input_owners_report().held
     }
 
     fn balances(&self) -> BalanceDetails {
@@ -361,6 +368,7 @@ struct Sample {
     channels: Vec<ChannelDetails>,
     changed: BTreeSet<ChannelId>,
     unspent: Vec<UnspentOutput>,
+    held: Vec<OutPoint>,
     balances: BalanceDetails,
     tip: u32,
 }
@@ -415,6 +423,7 @@ fn sample(node: &impl Reads) -> Sample {
     let mut channels = node.channels();
     // After the channels: a starting splice-in locks its coins, then adds its candidate.
     let unspent = node.unspent();
+    let held = node.held();
     let balances = node.balances();
     let tip = node.tip();
     let changed = changed(&channels, &node.channels());
@@ -423,6 +432,7 @@ fn sample(node: &impl Reads) -> Sample {
         channels,
         changed,
         unspent,
+        held,
         balances,
         tip,
     }
@@ -440,6 +450,61 @@ fn settled_sample(node: &impl Reads) -> Sample {
     })
 }
 
+/// What the wallet's locked coins add to a balance.
+struct LockedCoins {
+    /// The splice-in being negotiated that holds them.
+    negotiating: Option<LiveSpliceIn<Txid>>,
+    /// Whether some are in neither number.
+    unaccounted: bool,
+}
+
+fn locked_coins(
+    unspent: &[UnspentOutput],
+    held: &[OutPoint],
+    has_live_splice_in_candidate: bool,
+    records: &[SpliceInRecord],
+) -> LockedCoins {
+    let has_held = !held_coins(held, unspent).is_empty();
+    if has_live_splice_in_candidate {
+        return LockedCoins {
+            negotiating: None,
+            unaccounted: has_held,
+        };
+    }
+    // Coins locked before `funding_contributed` creates a candidate, or awaiting `DiscardFunding`
+    // release (ldk-node c99d02a src/event.rs:3196), are never dropped silently.
+    let locked = || {
+        unspent
+            .iter()
+            .filter(|output| output.is_locked && !held.contains(&output.outpoint))
+    };
+    let confirmed: Vec<Sat> = locked()
+        .filter(|output| {
+            matches!(
+                output.confirmation_status,
+                ConfirmationStatus::Confirmed { .. }
+            )
+        })
+        .map(|output| Sat(output.value_sats))
+        .collect();
+    let has_negotiating = records
+        .iter()
+        .any(|record| matches!(record.state, SpliceInRecordState::Negotiating));
+    let negotiating = (has_negotiating && !confirmed.is_empty()).then(|| LiveSpliceIn {
+        added: Sat(confirmed
+            .iter()
+            .fold(0_u64, |acc, sat| acc.saturating_add(sat.0))),
+        signed: None,
+    });
+    let unrecorded = !has_negotiating && !confirmed.is_empty();
+    let has_unconfirmed = locked()
+        .any(|output| matches!(output.confirmation_status, ConfirmationStatus::Unconfirmed));
+    LockedCoins {
+        negotiating,
+        unaccounted: has_held || unrecorded || has_unconfirmed,
+    }
+}
+
 fn report(
     sample: &Sample,
     sends: Vec<SendInFlight<PaymentHash>>,
@@ -452,6 +517,7 @@ fn report(
         channels,
         changed,
         unspent,
+        held,
         balances: _,
         tip,
     } = sample;
@@ -486,45 +552,13 @@ fn report(
     let (mut live_splice_ins, missing_record) =
         collect_live_splice_ins(channels, &splice_records.records, config);
     let has_live_splice_in_candidate = !live_splice_ins.is_empty() || missing_record;
-    // Coins locked before `funding_contributed` creates a candidate, or awaiting `DiscardFunding`
-    // release (ldk-node c99d02a src/event.rs:3196), are never dropped silently.
-    let mut has_unaccounted_locked = false;
-    if !has_live_splice_in_candidate {
-        let locked_confirmed: Vec<Sat> = unspent
-            .iter()
-            .filter(|output| {
-                output.is_locked
-                    && matches!(
-                        output.confirmation_status,
-                        ConfirmationStatus::Confirmed { .. }
-                    )
-            })
-            .map(|output| Sat(output.value_sats))
-            .collect();
-        if !locked_confirmed.is_empty() {
-            let has_negotiating = splice_records
-                .records
-                .iter()
-                .any(|record| matches!(record.state, SpliceInRecordState::Negotiating));
-            if has_negotiating {
-                let added = Sat(locked_confirmed
-                    .iter()
-                    .fold(0_u64, |acc, sat| acc.saturating_add(sat.0)));
-                live_splice_ins.push(LiveSpliceIn {
-                    added,
-                    signed: None,
-                });
-            } else {
-                has_unaccounted_locked = true;
-            }
-        }
-        if unspent.iter().any(|output| {
-            output.is_locked
-                && matches!(output.confirmation_status, ConfirmationStatus::Unconfirmed)
-        }) {
-            has_unaccounted_locked = true;
-        }
-    }
+    let locked = locked_coins(
+        unspent,
+        held,
+        has_live_splice_in_candidate,
+        &splice_records.records,
+    );
+    live_splice_ins.extend(locked.negotiating);
     let (channel, _) = splice_in::channel_state(config.lsp, channels, &splice_records.records);
     let bid = Bid::resolve(None, funding_fee_rate, config.max_onchain_fee_rate);
 
@@ -543,7 +577,7 @@ fn report(
         stuck_send_after,
         has_closing_or_changed_channel: !changed.is_empty() || channels.iter().any(closing),
         has_missing_splice_in_record: missing_record,
-        has_unaccounted_locked_coins: has_unaccounted_locked,
+        has_unaccounted_locked_coins: locked.unaccounted,
         has_undecodable_splice_in_record: splice_records.undecodable > 0,
     });
     BalanceReport {
@@ -672,6 +706,7 @@ mod tests {
             channels: channels.to_vec(),
             changed: BTreeSet::new(),
             unspent: unspent.to_vec(),
+            held: Vec::new(),
             balances: balances.clone(),
             tip: TIP,
         };
@@ -1320,6 +1355,10 @@ mod tests {
             self.read().1.payout.clone().into_iter().collect()
         }
 
+        fn held(&self) -> Vec<OutPoint> {
+            Vec::new()
+        }
+
         fn balances(&self) -> BalanceDetails {
             let (monitor_at, monitor) = self.read();
             let (sweeper_at, sweeper) = self.read();
@@ -1822,6 +1861,125 @@ mod tests {
         );
     }
 
+    /// The report of one open channel beside `unspent`, of which `held` are held.
+    fn report_holding(
+        channel: ChannelDetails,
+        unspent: &[UnspentOutput],
+        held: &[&UnspentOutput],
+        splice_records: &SpliceInRecords,
+    ) -> BalanceReport {
+        let sample = Sample {
+            channels: vec![channel],
+            changed: BTreeSet::new(),
+            unspent: unspent.to_vec(),
+            held: held.iter().map(|output| output.outpoint).collect(),
+            balances: balances(Vec::new()),
+            tip: TIP,
+        };
+        super::report(
+            &sample,
+            Vec::new(),
+            StuckSendAfter::default(),
+            FeeRate::from_sat_per_kwu(500),
+            splice_records,
+            config(),
+        )
+    }
+
+    #[test]
+    fn a_held_coin_is_uncounted_and_never_part_of_a_negotiating_splice_in() {
+        let negotiating = SpliceInRecords {
+            records: vec![SpliceInRecord {
+                user_splice_id: UserSpliceId(10),
+                rate: FeeRate::from_sat_per_kwu(500),
+                contribution: None,
+                state: SpliceInRecordState::Negotiating,
+            }],
+            undecodable: 0,
+        };
+        let held = confirmed_utxo(0x30, 30_000, true);
+        let reserved = confirmed_utxo(0x31, 20_000, true);
+        let beside_a_reservation = report_holding(
+            open_channel(1, 49_500_000),
+            &[held.clone(), reserved],
+            &[&held],
+            &negotiating,
+        );
+        assert_eq!(
+            beside_a_reservation.pending,
+            vec![PendingPart::Splicing {
+                amount: Msat(20_000_000),
+                signed: None,
+            }]
+        );
+        assert!(beside_a_reservation.uncounted);
+
+        let alone = report_holding(
+            open_channel(1, 49_500_000),
+            std::slice::from_ref(&held),
+            &[&held],
+            &negotiating,
+        );
+        assert_eq!(alone.pending, Vec::new());
+        assert!(alone.uncounted);
+    }
+
+    #[test]
+    fn a_held_coin_beside_a_live_splice_in_is_uncounted() {
+        let id = UserSpliceId(7);
+        let contribution = SpliceContribution {
+            parameters: SpliceParameters::In {
+                amount_sats: 49_565,
+            },
+            estimated_fee_sats: 435,
+            feerate_sat_per_kwu: 500,
+            user_splice_id: Some(id),
+        };
+        let channel = ChannelDetails {
+            splice_details: Some(SpliceDetails {
+                candidates: vec![SpliceCandidate {
+                    status: SpliceCandidateStatus::AwaitingSignatures {
+                        is_initiator: true,
+                        funding_feerate_sat_per_1000_weight: 500,
+                        new_channel_value_satoshis: 99_565,
+                        txid: Txid::from_byte_array([4; 32]),
+                    },
+                    contribution: Some(contribution),
+                }],
+                confirmed_candidate: None,
+                received_splice_locked_txid: None,
+            }),
+            ..open_channel(1, 49_500_000)
+        };
+        let records = SpliceInRecords {
+            records: vec![SpliceInRecord {
+                user_splice_id: id,
+                rate: FeeRate::from_sat_per_kwu(500),
+                contribution: None,
+                state: SpliceInRecordState::Negotiating,
+            }],
+            undecodable: 0,
+        };
+        let held = confirmed_utxo(0x30, 30_000, true);
+        let without = report_holding(channel.clone(), std::slice::from_ref(&held), &[], &records);
+        assert!(!without.uncounted);
+        let with = report_holding(channel, std::slice::from_ref(&held), &[&held], &records);
+        assert_eq!(with.pending, without.pending);
+        assert!(with.uncounted);
+    }
+
+    #[test]
+    fn a_held_outpoint_already_spent_is_not_uncounted() {
+        let spent = confirmed_utxo(0x30, 30_000, true);
+        let reported = report_holding(
+            open_channel(1, 49_500_000),
+            &[],
+            &[&spent],
+            &SpliceInRecords::default(),
+        );
+        assert!(!reported.uncounted);
+    }
+
     #[test]
     fn locked_confirmed_coins_without_a_live_candidate_are_splicing_or_uncounted() {
         let negotiating = SpliceInRecords {
@@ -1902,6 +2060,11 @@ mod tests {
 
         fn unspent(&self) -> Vec<UnspentOutput> {
             vec![confirmed_utxo(0x20, 50_000, self.started.replace(true))]
+        }
+
+        fn held(&self) -> Vec<OutPoint> {
+            self.started.set(true);
+            Vec::new()
         }
 
         fn balances(&self) -> BalanceDetails {

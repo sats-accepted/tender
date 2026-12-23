@@ -19,8 +19,8 @@ use rustix::fs::Mode;
 use socket::{SocketError, SocketPath};
 use tender_core::report::causes;
 use tender_node::{
-    DataDir, FailStop, Mnemonic, NetworkDir, PhraseError, ReadMnemonicError, Settings, StartError,
-    StopError, Wallet, WriteMnemonicError,
+    DataDir, FailStop, LockReport, Mnemonic, NetworkDir, PhraseError, ReadMnemonicError, Settings,
+    StartError, StopError, Wallet, WriteMnemonicError,
 };
 use tokio::runtime::Handle;
 use tokio::signal::unix::{Signal, SignalKind, signal};
@@ -247,6 +247,34 @@ async fn start(
         })
 }
 
+/// The warning each start prints while `report` applies (spec 03, Failure Modes).
+fn lock_warning(report: &LockReport) -> Option<String> {
+    let held = (!report.held.is_empty()).then(|| {
+        format!(
+            "{} are still yours but are kept out of payments and splices, and may stay so",
+            report.held_total()
+        )
+    });
+    let Some(lost) = &report.rebuilt else {
+        return held;
+    };
+    let effect = held.unwrap_or_else(|| "no coins are affected".to_string());
+    Some(format!(
+        "the wallet lost its record of which coins are in use ({lost}) and has rebuilt it; \
+         {effect}"
+    ))
+}
+
+async fn warn_of_locks(wallet: &Wallet) {
+    let warning = match wallet.lock_report().await {
+        Ok(report) => lock_warning(&report),
+        Err(error) => Some(causes(&error)),
+    };
+    if let Some(warning) = warning {
+        eprintln!("tenderd: warning: {warning}");
+    }
+}
+
 /// sysexits' `EX_IOERR`, which neither an ordinary error (1) nor a panic (101) exits with.
 const FAIL_STOP_EXIT: i32 = 74;
 
@@ -354,6 +382,7 @@ async fn run(daemon: Daemon) -> Result<(), DaemonError> {
     let mut at_start = Signalled::Never;
     let wallet =
         Arc::new(start(&mut signals, &mut at_start, &settings, &data_dir, mnemonic).await?);
+    warn_of_locks(&wallet).await;
     let served = match at_start {
         Signalled::Never => {
             eprintln!(
@@ -455,6 +484,8 @@ fn reported(result: Result<(), DaemonError>) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+
+    use tender_node::{HeldCoin, LostLockRecord, Sat, bitcoin::OutPoint};
 
     use super::*;
 
@@ -618,6 +649,59 @@ mod tests {
                 )),
             ]
         );
+    }
+
+    /// The warning for a report rebuilt or not, holding one coin of each of `sats`.
+    fn warned(rebuilt: bool, sats: &[u64]) -> Option<String> {
+        lock_warning(&LockReport {
+            rebuilt: rebuilt.then_some(LostLockRecord::Deleted),
+            held: sats
+                .iter()
+                .map(|sat| HeldCoin {
+                    outpoint: OutPoint::null(),
+                    value: Sat(*sat),
+                })
+                .collect(),
+        })
+    }
+
+    #[test]
+    fn a_rebuild_with_held_coins_warns_of_both() {
+        assert_eq!(
+            warned(true, &[30_000, 20_000]).as_deref(),
+            Some(
+                "the wallet lost its record of which coins are in use (it was deleted) and has \
+                 rebuilt it; 50000 sat are still yours but are kept out of payments and splices, \
+                 and may stay so"
+            )
+        );
+    }
+
+    #[test]
+    fn a_rebuild_with_no_held_coin_warns_of_the_rebuild() {
+        assert_eq!(
+            warned(true, &[]).as_deref(),
+            Some(
+                "the wallet lost its record of which coins are in use (it was deleted) and has \
+                 rebuilt it; no coins are affected"
+            )
+        );
+    }
+
+    #[test]
+    fn coins_still_held_after_an_earlier_rebuild_are_warned_of() {
+        assert_eq!(
+            warned(false, &[50_000]).as_deref(),
+            Some(
+                "50000 sat are still yours but are kept out of payments and splices, and may stay \
+                 so"
+            )
+        );
+    }
+
+    #[test]
+    fn nothing_rebuilt_and_nothing_held_warns_of_nothing() {
+        assert_eq!(warned(false, &[]), None);
     }
 
     #[test]

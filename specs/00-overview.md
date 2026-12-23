@@ -1814,12 +1814,14 @@ read on 2026-11-22 or later say so.
   with all of it and reads those settings. Either end's move needs its event
   queue drained first (variants 249, 251, 253 and 255) and no in-flight
   splices or pending reestablish forwards serialized under fork-only TLV
-  types; a store that holds an `input_owners` key fails to start a revision
-  that numbers `Owner` otherwise, as upstream will, since `Owner` is not
-  upgradable, so the key needs migrating first. rust-lightning's `compact-graph` (`c541875f2`) is carried for an
-  embedder, not for the wallet; whether it goes upstream is the embedder's
-  call, and the wallet can leave the forks without it by dropping
-  `tender-node`'s `compact-graph`.
+  types; a revision that numbers `Owner` otherwise, as upstream will, cannot
+  decode a store's `input_owners` key, since `Owner` is not upgradable: it
+  starts, keeps every lock and refuses every splice the wallet has a share in
+  (spec 03, Failure Modes), so the key needs migrating first.
+  rust-lightning's `compact-graph` (`c541875f2`) is carried for an embedder,
+  not for the wallet; whether it goes upstream is the embedder's call, and the
+  wallet can leave the forks without it by dropping `tender-node`'s
+  `compact-graph`.
 - **Recovery from the seed alone.** Channel state cannot be rebuilt from the
   seed. Which backup the wallet keeps (LDK peer storage with the LSP, a
   static channel backup, or a copy of the state elsewhere), and what a user

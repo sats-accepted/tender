@@ -27,7 +27,7 @@ use tender_core::receive::{self, Inbound, Refused, Route, UnlockedSplice, route}
 
 use crate::channels::closing;
 use crate::invoices;
-use crate::kv::KvError;
+use crate::kv::{Capacity, KvError};
 use crate::slot::{Buying, SpliceSlot};
 use crate::splice_in::unlocked_splice;
 use crate::{Channels, Wallet, joined};
@@ -377,6 +377,7 @@ impl Wallet {
             || self.lsp_channels(),
         )
         .await?;
+        let capacity = Capacity::from(route);
         // Detached on the wallet's runtime so dropping the caller's future never leaves an
         // invoice created by LDK Node unrecorded or unwatched.
         let task = self.runtime.spawn(async move {
@@ -395,13 +396,12 @@ impl Wallet {
             }))
             .await
             .map_err(shutdown)??;
-            let ends =
-                invoices::record(&kv, &invoice)
-                    .await
-                    .map_err(|source| ReceiveError::Record {
-                        payment_hash: invoice.payment_hash(),
-                        source,
-                    })?;
+            let ends = invoices::record(&kv, &invoice, capacity)
+                .await
+                .map_err(|source| ReceiveError::Record {
+                    payment_hash: invoice.payment_hash(),
+                    source,
+                })?;
             // A loop that has ended leaves no permit and raises no event, which its end says.
             if let (Some(permit), Some(ends)) = (deadline_permit, ends) {
                 permit.send(invoice.payment_hash(), ends);

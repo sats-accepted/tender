@@ -2046,6 +2046,33 @@ fn a_receive_needing_inbound_while_a_splice_in_confirms_is_refused() -> Result<(
 
 #[test]
 #[ignore = "needs Docker and just images; run with just e2e"]
+fn a_deposit_waits_while_a_bought_invoice_is_open() -> Result<(), Box<dyn Error>> {
+    let (project, wallet) = with_a_channel()?;
+    let bought = Receiving::new(&wallet, "60000000")?;
+    let mut events = wallet.subscribe()?;
+    project.send_to_address(&wallet.run(&["address"])?, 50_000)?;
+    events.wait_for(&wallet, tender_api::EVENT_ONCHAIN_RECEIVED)?;
+    project.mine(1)?;
+    lsp_at_tip(&project)?;
+    events.wait_for(&wallet, tender_api::EVENT_ONCHAIN_RECEIVED)?;
+    let waiting: tender_api::Balance = wallet.api_get("/balance")?;
+    assert_eq!(
+        waiting.pending,
+        [tender_api::PendingPart::Waiting {
+            amount_msat: tender_api::MsatString(tender_core::amount::Msat(50_000_000)),
+        }]
+    );
+
+    let height = project.bitcoin_cli(&["getblockcount"])?;
+    bought.paid(&project)?;
+    let (_, before) = events.wait_past(&wallet, tender_api::EVENT_SPLICE_IN_STARTED)?;
+    assert_eq!(before, [tender_api::EVENT_INVOICE_PAID]);
+    assert_eq!(project.bitcoin_cli(&["getblockcount"])?, height);
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs Docker and just images; run with just e2e"]
 fn a_deposit_before_any_channel_is_spliced_in_after_the_first_receive() -> Result<(), Box<dyn Error>>
 {
     let msat = |v| tender_api::MsatString(tender_core::amount::Msat(v));
@@ -2115,11 +2142,9 @@ fn a_deposit_before_any_channel_is_spliced_in_after_the_first_receive() -> Resul
     project.mine(1)?;
     lsp_at_tip(&project)?;
     let (_, before_lock) = events.wait_past(&wallet, tender_api::EVENT_SPLICE_IN_CONFIRMED)?;
-    // The claim and splice-start notifications can arrive in either order.
-    assert_eq!(
-        [before_splice, before_lock].concat(),
-        [tender_api::EVENT_INVOICE_PAID]
-    );
+    // The first receive's own bought invoice holds the splice-in back until it is paid.
+    assert_eq!(before_splice, [tender_api::EVENT_INVOICE_PAID]);
+    assert_eq!(before_lock, Vec::<String>::new());
     let after: tender_api::Balance = wallet.api_get("/balance")?;
     assert_eq!(after.spendable_msat, msat(49_500_000 + 49_780_000));
     assert_eq!(after.pending_msat, msat(0));

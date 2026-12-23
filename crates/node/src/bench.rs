@@ -21,7 +21,7 @@ use tender_core::invoice::{DEFAULT_EXPIRY_SECS, deadline};
 use tender_core::network::Network;
 
 use crate::invoices::{self, Change, ExpiryOutcome, InvoiceState};
-use crate::kv::{self, KvStore, SharedStore};
+use crate::kv::{self, Capacity, KvStore, SharedStore};
 use crate::mnemonic::Mnemonic;
 use crate::temp_data_dir::TempDataDir;
 use crate::wait::FailedBack;
@@ -229,7 +229,8 @@ fn seed(scale: usize, runtime: &tokio::runtime::Handle) -> Seeded {
                 open_hash = hash;
             }
             let bolt11 = signed_invoice(&secp, &key, hash, secret, open_ts);
-            invoices::record(&kv, &bolt11).await.unwrap();
+            let recorded = invoices::record(&kv, &bolt11, Capacity::Existing).await;
+            recorded.unwrap();
         }
         for i in 0..DUE_INVOICES {
             let hash = PaymentHash(tagged_bytes(7, i));
@@ -372,7 +373,11 @@ fn bench_expiry(
         || {
             runtime.block_on(async {
                 for &(hash, ends) in due_slice {
-                    seeded.kv.write_open_invoice(hash, ends).await.unwrap();
+                    seeded
+                        .kv
+                        .write_open_invoice(hash, ends, Capacity::Existing)
+                        .await
+                        .unwrap();
                 }
             });
         },

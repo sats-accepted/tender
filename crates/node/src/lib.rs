@@ -3011,7 +3011,7 @@ mod tests {
                 kv::PRIMARY,
                 kv::OPEN_INVOICES_SECONDARY,
                 &orphan_key,
-                kv::encode_open_invoice(Duration::from_secs(1_700_000_000)),
+                kv::encode_open_invoice(Duration::from_secs(1_700_000_000), kv::Capacity::Existing),
             )
             .unwrap();
 
@@ -3041,7 +3041,7 @@ mod tests {
                 kv::PRIMARY,
                 kv::OPEN_INVOICES_SECONDARY,
                 &expired_key,
-                kv::encode_open_invoice(Duration::from_secs(1_700_000_060)),
+                kv::encode_open_invoice(Duration::from_secs(1_700_000_060), kv::Capacity::Existing),
             )
             .unwrap();
 

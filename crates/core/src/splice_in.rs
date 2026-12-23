@@ -158,7 +158,8 @@ pub enum Hold {
     NoChannel,
     /// There are no confirmed, unreserved coins to splice in.
     Nothing,
-    /// Another splice the wallet contributes to is negotiating or waiting to lock.
+    /// Another splice the wallet contributes to is negotiating or waiting to lock, or an invoice
+    /// it bought capacity for is open.
     Waiting,
 }
 
@@ -186,7 +187,9 @@ impl fmt::Display for Hold {
             }
             Self::NoChannel => f.write_str("no usable channel with the LSP"),
             Self::Nothing => f.write_str("no confirmed unreserved coins"),
-            Self::Waiting => f.write_str("another splice of the wallet's is unlocked"),
+            Self::Waiting => f.write_str(
+                "another splice of the wallet's is unlocked, or an invoice it bought capacity for is open",
+            ),
         }
     }
 }
@@ -281,6 +284,31 @@ pub fn decide<T>(
         included: kept,
         max_fee: Sat(u64::try_from(fee_sats).unwrap_or(u64::MAX)),
         rate,
+    }
+}
+
+/// The confirmations at which a splice-in's newest coin no longer waits for a bought invoice
+/// (spec 03, Receives and the splice slot).
+pub const BOUGHT_WAIT_ENDS: u32 = 6;
+
+/// `decision`, with a start held as [`Hold::Waiting`] while an invoice the wallet bought capacity
+/// for is `bought_open`, until each coin has [`BOUGHT_WAIT_ENDS`] `confirmations`. A hold stays as
+/// it is, so [`LastHold`] sees no change.
+pub fn behind_bought<T>(
+    decision: Decision<T>,
+    bought_open: bool,
+    confirmations: impl Fn(&T) -> u32,
+) -> Decision<T> {
+    match decision {
+        Decision::Start { ref included, .. }
+            if bought_open
+                && included
+                    .iter()
+                    .any(|coin| confirmations(&coin.id) < BOUGHT_WAIT_ENDS) =>
+        {
+            Decision::Hold(Hold::Waiting)
+        }
+        decision => decision,
     }
 }
 
@@ -812,6 +840,60 @@ mod tests {
     fn any_share() -> impl Strategy<Value = MaxSpliceInFeeShare> {
         (MaxSpliceInFeeShare::MIN..=MaxSpliceInFeeShare::MAX)
             .prop_map(|percent| MaxSpliceInFeeShare::new(percent).unwrap())
+    }
+
+    fn estimate(sat_per_kwu: u64) -> Bid {
+        Bid::Estimate(FeeRate::from_sat_per_kwu(sat_per_kwu))
+    }
+
+    #[test]
+    fn a_start_waits_while_a_bought_invoice_is_open() {
+        let coins = [coin(1, 50_000), coin(2, 50_000)];
+        let start = decide(
+            Channel::Ready,
+            coins,
+            estimate(500),
+            MaxSpliceInFeeShare::default(),
+        );
+        assert!(matches!(start, Decision::Start { .. }));
+        let newest = |confirmations| move |id: &u32| if *id == 2 { confirmations } else { 100 };
+
+        for confirmations in [1, 5] {
+            assert_eq!(
+                behind_bought(start.clone(), true, newest(confirmations)),
+                Decision::Hold(Hold::Waiting)
+            );
+            assert_eq!(
+                behind_bought(start.clone(), false, newest(confirmations)),
+                start
+            );
+        }
+        assert_eq!(behind_bought(start.clone(), true, newest(6)), start);
+    }
+
+    #[test]
+    fn a_coin_left_out_of_a_start_does_not_make_it_wait() {
+        let coins = [coin(1, 50_000), coin(2, 1)];
+        let start = decide(
+            Channel::Ready,
+            coins,
+            estimate(500),
+            MaxSpliceInFeeShare::default(),
+        );
+        let confirmations = |id: &u32| if *id == 2 { 1 } else { 6 };
+        assert!(matches!(
+            &start,
+            Decision::Start { included, .. } if matches!(included[..], [Coin { id: 1, .. }])
+        ));
+        assert_eq!(behind_bought(start.clone(), true, confirmations), start);
+    }
+
+    #[test]
+    fn a_fee_hold_is_not_replaced_by_a_bought_invoice() {
+        let share = MaxSpliceInFeeShare::default();
+        let held = decide(Channel::Ready, [coin(1, 600)], estimate(253), share);
+        assert!(matches!(held, Decision::Hold(Hold::FeeOverShare { .. })));
+        assert_eq!(behind_bought(held.clone(), true, |_| 1), held);
     }
 
     proptest! {

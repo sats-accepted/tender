@@ -20,6 +20,7 @@ use ldk_node::lightning_types::payment::PaymentHash;
 use tender_core::amount::Sat;
 use tender_core::fee_rate::FeeRate;
 use tender_core::network::{Network, NotNetwork};
+use tender_core::receive::Route;
 
 use crate::pay::{NotReason, Reason};
 use crate::wait::{FailedBack, NotFailedBack};
@@ -37,6 +38,8 @@ pub(crate) const MIGRATION_KEY: &str = "migration";
 
 pub(crate) const RECORD_VERSION: u8 = 1;
 pub(crate) const SCHEMA_VERSION: u32 = 1;
+/// The version of an `open_invoices` record whose invoice the wallet bought capacity for.
+pub(crate) const BOUGHT_OPEN_INVOICE_VERSION: u8 = 2;
 
 /// Known secondary namespaces under `tender` checked for unexpected orphan keys when
 /// `schema_version` is absent.
@@ -398,13 +401,14 @@ impl KvStore {
         &self,
         payment_hash: PaymentHash,
         deadline: Duration,
+        capacity: Capacity,
     ) -> Result<(), KvError> {
         let key = payment_hash_key(payment_hash);
         self.write(
             PRIMARY,
             OPEN_INVOICES_SECONDARY,
             &key,
-            encode_open_invoice(deadline),
+            encode_open_invoice(deadline, capacity),
         )
         .await
         .map_err(|source| {
@@ -423,7 +427,7 @@ impl KvStore {
     pub(crate) async fn read_open_invoice(
         &self,
         payment_hash: PaymentHash,
-    ) -> Result<Option<Duration>, KvError> {
+    ) -> Result<Option<OpenInvoice>, KvError> {
         let key = payment_hash_key(payment_hash);
         let bytes = self
             .read_optional(PRIMARY, OPEN_INVOICES_SECONDARY, &key)
@@ -911,28 +915,63 @@ pub(crate) fn decode_invoice_record(
     })
 }
 
-pub(crate) fn encode_open_invoice(deadline: Duration) -> Vec<u8> {
+/// The inbound capacity an invoice was made on.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Capacity {
+    /// Bought from the LSP for this invoice.
+    Bought,
+    /// The channel's own.
+    Existing,
+}
+
+impl From<Route> for Capacity {
+    fn from(route: Route) -> Self {
+        match route {
+            Route::Channel => Self::Existing,
+            Route::Lsps2 => Self::Bought,
+        }
+    }
+}
+
+/// A decoded `open_invoices` record.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct OpenInvoice {
+    pub(crate) deadline: Duration,
+    pub(crate) capacity: Capacity,
+}
+
+pub(crate) fn encode_open_invoice(deadline: Duration, capacity: Capacity) -> Vec<u8> {
     let mut out = Vec::with_capacity(9);
-    out.push(RECORD_VERSION);
+    out.push(match capacity {
+        Capacity::Bought => BOUGHT_OPEN_INVOICE_VERSION,
+        Capacity::Existing => RECORD_VERSION,
+    });
     out.extend_from_slice(&deadline.as_secs().to_be_bytes());
     out
 }
 
-pub(crate) fn decode_open_invoice(bytes: &[u8]) -> Result<Duration, RecordDecodeError> {
+pub(crate) fn decode_open_invoice(bytes: &[u8]) -> Result<OpenInvoice, RecordDecodeError> {
     let (&format_version, rest) = bytes.split_first().ok_or(RecordDecodeError::Empty)?;
-    if format_version == 0 || format_version > RECORD_VERSION {
-        return Err(RecordDecodeError::UnsupportedVersion {
-            found: format_version,
-            known: RECORD_VERSION,
-        });
-    }
+    let capacity = match format_version {
+        RECORD_VERSION => Capacity::Existing,
+        BOUGHT_OPEN_INVOICE_VERSION => Capacity::Bought,
+        found => {
+            return Err(RecordDecodeError::UnsupportedVersion {
+                found,
+                known: BOUGHT_OPEN_INVOICE_VERSION,
+            });
+        }
+    };
     let Ok(secs_bytes) = <[u8; 8]>::try_from(rest) else {
         return Err(RecordDecodeError::InvalidLength {
             expected: 9,
             found: bytes.len(),
         });
     };
-    Ok(Duration::from_secs(u64::from_be_bytes(secs_bytes)))
+    Ok(OpenInvoice {
+        deadline: Duration::from_secs(u64::from_be_bytes(secs_bytes)),
+        capacity,
+    })
 }
 
 pub(crate) fn encode_send_failure(reason: Reason) -> Vec<u8> {
@@ -1376,6 +1415,12 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn only_an_invoice_the_lsp_sold_capacity_for_is_recorded_as_bought() {
+        assert_eq!(Capacity::from(Route::Channel), Capacity::Existing);
+        assert_eq!(Capacity::from(Route::Lsps2), Capacity::Bought);
+    }
 
     type Entries = BTreeMap<[String; 3], (usize, Vec<u8>)>;
 
@@ -1959,15 +2004,17 @@ mod tests {
         let memory = Arc::new(Memory::default());
         let kv = kv_with(Arc::clone(&memory));
 
-        block_on(kv.write_open_invoice(hash, deadline)).unwrap();
-        let raw = memory.read(PRIMARY, OPEN_INVOICES_SECONDARY, &key).unwrap();
-        assert_eq!(raw.len(), 9);
-        assert_eq!(raw[0], RECORD_VERSION);
-        assert_eq!(&raw[1..9], &deadline.as_secs().to_be_bytes());
-        assert_eq!(
-            block_on(kv.read_open_invoice(hash)).unwrap(),
-            Some(deadline)
-        );
+        for (capacity, version) in [(Capacity::Existing, 1), (Capacity::Bought, 2)] {
+            block_on(kv.write_open_invoice(hash, deadline, capacity)).unwrap();
+            let raw = memory.read(PRIMARY, OPEN_INVOICES_SECONDARY, &key).unwrap();
+            assert_eq!(raw.len(), 9);
+            assert_eq!(raw[0], version);
+            assert_eq!(&raw[1..9], &deadline.as_secs().to_be_bytes());
+            assert_eq!(
+                block_on(kv.read_open_invoice(hash)).unwrap(),
+                Some(OpenInvoice { deadline, capacity })
+            );
+        }
         assert_eq!(
             block_on(kv.list_open_invoices()).unwrap(),
             vec![key.clone()]
@@ -1980,11 +2027,11 @@ mod tests {
         assert_eq!(decode_open_invoice(&[]), Err(RecordDecodeError::Empty));
         assert_eq!(
             decode_open_invoice(&[0, 0, 0, 0, 0, 0, 0, 0, 1]),
-            Err(RecordDecodeError::UnsupportedVersion { found: 0, known: 1 })
+            Err(RecordDecodeError::UnsupportedVersion { found: 0, known: 2 })
         );
         assert_eq!(
-            decode_open_invoice(&[2, 0, 0, 0, 0, 0, 0, 0, 1]),
-            Err(RecordDecodeError::UnsupportedVersion { found: 2, known: 1 })
+            decode_open_invoice(&[3, 0, 0, 0, 0, 0, 0, 0, 1]),
+            Err(RecordDecodeError::UnsupportedVersion { found: 3, known: 2 })
         );
         assert_eq!(
             decode_open_invoice(&[1, 0, 0, 0]),

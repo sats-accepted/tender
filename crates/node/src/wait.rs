@@ -835,7 +835,8 @@ async fn handle(
             if let WalletEvent::PaymentReceived { payment_hash } = event {
                 deadlines.remove(payment_hash);
             }
-            // Recorded first, so a subscriber reading on the event finds it.
+            // Recorded first, so a subscriber reading on the event finds it, and because
+            // `splice_in::handle_event` below holds a deposit while a paid invoice's row remains.
             record(node, kv, event).await?;
             // None subscribed is no failure: what changed is in the store.
             let _ = sender.send(event);
@@ -898,6 +899,7 @@ mod tests {
     use ldk_node::lightning::events::PaymentFailureReason;
 
     use super::*;
+    use crate::kv::Capacity;
 
     const HASH: PaymentHash = PaymentHash([1; 32]);
 
@@ -1375,7 +1377,9 @@ mod tests {
             .build()
             .unwrap();
         let handle = runtime.handle();
-        handle.block_on(invoices::record(&kv, &bolt11)).unwrap();
+        handle
+            .block_on(invoices::record(&kv, &bolt11, Capacity::Existing))
+            .unwrap();
 
         let queued = RefCell::new(VecDeque::from([
             Event::PaymentReceiveFailed {

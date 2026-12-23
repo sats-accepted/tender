@@ -74,6 +74,12 @@ pub fn deadline(expires_at: Duration) -> Option<Duration> {
     expires_at.checked_add(LATE_CLAIM)
 }
 
+/// Whether an invoice that ends at `deadline` is short of its own expiry at `now`, which comes
+/// before that end. Both count from the Unix epoch.
+pub fn unexpired(deadline: Duration, now: Duration) -> bool {
+    now.saturating_add(LATE_CLAIM) <= deadline
+}
+
 /// The longest the wallet sleeps before it reads its clock again, as a monotonic timer does
 /// not run while the machine is suspended.
 pub const WAKE_CAP: Duration = Duration::from_secs(60);
@@ -300,6 +306,14 @@ mod tests {
         assert_eq!(deadlines.due(secs(50)), Vec::<char>::new());
         assert_eq!(deadlines.due(secs(101)), ['b', 'a']);
         assert_eq!(deadlines.due(secs(200)), Vec::<char>::new());
+    }
+
+    #[test]
+    fn an_invoice_is_unexpired_through_its_expiry() {
+        let ends = deadline(secs(100)).unwrap();
+        assert!(unexpired(ends, secs(99)));
+        assert!(unexpired(ends, secs(100)));
+        assert!(!unexpired(ends, secs(101)));
     }
 
     #[test]

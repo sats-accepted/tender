@@ -272,11 +272,12 @@ expires.
   unpaid and unexpired. This applies after every rule in Addresses and
   deposits: it holds back only a splice-in that would otherwise start, and
   the coins show as `waiting`.
-- That wait ends 6 blocks after the newest coin the splice-in would include
-  confirmed, about the default invoice expiry. Without an end, whoever can
-  make a shop issue invoices could keep its deposits out of the channel.
-  After it, a splice-in may start under a bought invoice, whose payment is
-  then held as above.
+- That wait ends once the newest coin the splice-in would include has 6
+  confirmations, or one block later: they are counted from LDK's best block,
+  which can trail the on-chain wallet's as a block arrives. That is about
+  the default invoice expiry. Without an end, whoever can make a shop issue
+  invoices could keep its deposits out of the channel. After it, a splice-in
+  may start under a bought invoice, whose payment is then held as above.
 - A buy and the start of a splice-in never overlap. A receive's check, buy
   and record exclude the start of a splice-in, and a start decides again,
   reading the channel and the bought invoices, once it excludes buys. A
@@ -677,8 +678,8 @@ can already read the deposit and raise its `splice_in_held` or
 | A send or a receive needing inbound while the wallet's splice is unlocked | `409` with the splice's `txid` once signed and confirmations | Nothing moved |
 | A receive needing inbound while a splice-in is starting, or queued behind another receive's buy | It waits up to 10 s, then `503` (`splice-starting`). Asked again once the splice-in has begun, it gets the `409` above | Nothing moved |
 | Deposits keep confirming less than 6 blocks apart while some bought invoice is always open | Each new deposit restarts the wait, so none is spliced in, and `pending` shows them as `waiting`. A shop with steady deposits and large receives can reach this unprovoked. Someone sending it a coin every few blocks can cause it, at the cost of the coins | The wallet's, on chain |
-| A bought invoice's caller goes away before getting it | Coins wait for an invoice no one can pay, until it expires or the 6 blocks pass | The wallet's, on chain |
-| A bought invoice is paid while the wallet's splice is unlocked: after the 6 blocks, or after its expiry, which LDK allows for 2 hours | The LSP holds the payment, then forwards it if the splice locks in time, or fails it back and the payer can retry | The payer's until the LSP forwards it |
+| A bought invoice's caller goes away before getting it | Coins wait for an invoice no one can pay, until it expires or the wait ends at 6 confirmations | The wallet's, on chain |
+| A bought invoice is paid while the wallet's splice is unlocked: after the wait's end at 6 confirmations, or after its expiry, which LDK allows for 2 hours | The LSP holds the payment, then forwards it if the splice locks in time, or fails it back and the payer can retry | The payer's until the LSP forwards it |
 | A send's negotiation fails | `failed` with why; a `POST` with the same `id` tries again | Nothing moved |
 | A send bid low sits unconfirmed | `confirming`. Further splices and receives needing inbound are refused until it confirms and locks; `bump` replaces it. The wallet cannot CPFP it: it owns no output of a splice-out, and the new funding is spent only by a TRUC commitment, which BIP 431 forbids an unconfirmed v2 parent (Evidence) | The amount is the recipient's once a version confirms; the rest stays in the channel, the wallet's |
 | A splice the wallet signed never confirms | Its coins and the channel's new funding stay pending. The old funding is still unspent and both commitments are valid, so either side can close on the old funding (inference from BOLT 2, "payments must be valid for all splice transactions"); once a close on the old funding confirms, a splice-out send moves to `conflicted` (`onchain_payment_conflicted`) and can no longer be bumped, and a splice-in raises `splice_in_failed` (`conflicted`) while its freed coins wait as `no_channel` for the next channel | The wallet's, as of the old funding |

@@ -8,11 +8,13 @@ use ldk_node::lightning_types::payment::PaymentHash;
 use ldk_node::payment::InboundPaymentLookup;
 use ldk_node::{Node, NodeError};
 use tender_core::error::ErrorKind;
-use tender_core::invoice::{InvoiceState as CoreState, Paid, WAKE_CAP, deadline, state};
+use tender_core::invoice::{InvoiceState as CoreState, Paid, WAKE_CAP, deadline, state, unexpired};
 use tokio::task::JoinError;
 
 use crate::Wallet;
-use crate::kv::{self, InvoiceRecord, KvError, KvStore, parse_payment_hash_key};
+use crate::kv::{
+    self, Capacity, InvoiceRecord, KvError, KvStore, OpenInvoice, parse_payment_hash_key,
+};
 use crate::receive::{LookupArrival, arrival_from_lookup};
 use crate::wait::FailedBack;
 
@@ -130,15 +132,43 @@ impl Invoice {
 pub(crate) async fn record(
     kv: &KvStore,
     invoice: &Bolt11Invoice,
+    capacity: Capacity,
 ) -> Result<Option<Duration>, KvError> {
     let payment_hash = invoice.payment_hash();
     let ends = invoice.expires_at().and_then(deadline);
     if let Some(ends) = ends {
-        kv.write_open_invoice(payment_hash, ends).await?;
+        kv.write_open_invoice(payment_hash, ends, capacity).await?;
     }
     kv.write_invoice(payment_hash, &invoice.to_string(), None)
         .await?;
     Ok(ends)
+}
+
+/// Whether an invoice the wallet bought capacity for is recorded as unpaid and is unexpired at
+/// `now`, since the Unix epoch. Undecodable records are passed over (spec 04).
+pub(crate) async fn bought_open(kv: &KvStore, now: Duration) -> Result<bool, KvError> {
+    for key in kv.list_open_invoices().await? {
+        let Some(payment_hash) = parse_payment_hash_key(&key) else {
+            continue;
+        };
+        match kv.read_open_invoice(payment_hash).await {
+            Err(KvError::CorruptRecord {
+                secondary,
+                key,
+                source,
+            }) => log::warn!(
+                "passing over undecodable record {}/{secondary}/{key}: {source}",
+                kv::PRIMARY
+            ),
+            Err(error) => return Err(error),
+            Ok(Some(OpenInvoice {
+                deadline,
+                capacity: Capacity::Bought,
+            })) if unexpired(deadline, now) => return Ok(true),
+            Ok(_) => {}
+        }
+    }
+    Ok(false)
 }
 
 /// The state now of the recorded invoice `bolt11`.
@@ -782,7 +812,7 @@ mod tests {
         let expected_deadline = bolt11.expires_at().and_then(deadline).unwrap();
 
         assert_eq!(
-            block_on(record(&kv, &bolt11)).unwrap(),
+            block_on(record(&kv, &bolt11, Capacity::Existing)).unwrap(),
             Some(expected_deadline)
         );
         assert_eq!(
@@ -794,7 +824,10 @@ mod tests {
         );
         assert_eq!(
             block_on(kv.read_open_invoice(hash)).unwrap(),
-            Some(expected_deadline)
+            Some(OpenInvoice {
+                deadline: expected_deadline,
+                capacity: Capacity::Existing,
+            })
         );
         assert_eq!(
             block_on(kv.invoice(hash)).unwrap(),
@@ -814,6 +847,44 @@ mod tests {
     }
 
     #[test]
+    fn only_a_bought_unpaid_invoice_short_of_its_expiry_is_bought_and_open() {
+        let kv = KvStore::in_memory();
+        let now = Duration::from_secs(1_700_000_000);
+        let open = |now| block_on(bought_open(&kv, now)).unwrap();
+        let bolt11 = invoice_at(PaymentHash([1; 32]), UNIX_EPOCH + now);
+        let expires_at = bolt11.expires_at().unwrap();
+        assert!(!open(now));
+
+        block_on(record(&kv, &bolt11, Capacity::Existing)).unwrap();
+        assert!(!open(now));
+        block_on(record(&kv, &bolt11, Capacity::Bought)).unwrap();
+        assert!(open(now));
+        assert!(open(expires_at));
+        assert!(!open(expires_at + Duration::from_secs(1)));
+
+        block_on(change(&kv, bolt11.payment_hash(), Change::Received)).unwrap();
+        assert!(!open(now));
+    }
+
+    #[test]
+    fn an_undecodable_open_invoice_hides_no_bought_one() {
+        let kv = KvStore::in_memory();
+        let now = Duration::from_secs(1_700_000_000);
+        let newer = [&[3][..], &(now.as_secs() * 2).to_be_bytes()].concat();
+        block_on(kv.write(
+            PRIMARY,
+            OPEN_INVOICES_SECONDARY,
+            &payment_hash_key(PaymentHash([0; 32])),
+            newer,
+        ))
+        .unwrap();
+        assert!(!block_on(bought_open(&kv, now)).unwrap());
+        let bolt11 = invoice_at(PaymentHash([1; 32]), UNIX_EPOCH + now);
+        block_on(record(&kv, &bolt11, Capacity::Bought)).unwrap();
+        assert!(block_on(bought_open(&kv, now)).unwrap());
+    }
+
+    #[test]
     fn payment_received_clears_failure_before_removing_open_invoice_and_is_idempotent() {
         let store = Arc::new(TracingStore::default());
         let kv = kv_with(Arc::clone(&store));
@@ -821,7 +892,7 @@ mod tests {
         let hash = bolt11.payment_hash();
         let key = payment_hash_key(hash);
 
-        block_on(record(&kv, &bolt11)).unwrap();
+        block_on(record(&kv, &bolt11, Capacity::Existing)).unwrap();
         block_on(change(&kv, hash, Change::FailedBack(OVERCHARGED))).unwrap();
         assert_eq!(
             block_on(kv.invoice(hash)).unwrap().unwrap().failure,
@@ -877,7 +948,8 @@ mod tests {
         store
             .write(PRIMARY, INVOICES_SECONDARY, &key, raw_bad.clone())
             .unwrap();
-        block_on(kv.write_open_invoice(corrupt, Duration::from_secs(100))).unwrap();
+        block_on(kv.write_open_invoice(corrupt, Duration::from_secs(100), Capacity::Existing))
+            .unwrap();
         store.clear_ops();
 
         block_on(change(&kv, corrupt, Change::FailedBack(OVERCHARGED))).unwrap();
@@ -889,7 +961,10 @@ mod tests {
         );
         assert_eq!(
             block_on(kv.read_open_invoice(corrupt)).unwrap(),
-            Some(Duration::from_secs(100))
+            Some(OpenInvoice {
+                deadline: Duration::from_secs(100),
+                capacity: Capacity::Existing,
+            })
         );
     }
 
@@ -1036,12 +1111,17 @@ mod tests {
                 encoded_forged.clone(),
             )
             .unwrap();
-        block_on(kv.write_open_invoice(forged_hash, now + Duration::from_hours(5))).unwrap();
+        block_on(kv.write_open_invoice(
+            forged_hash,
+            now + Duration::from_hours(5),
+            Capacity::Existing,
+        ))
+        .unwrap();
 
         let valid_hash = PaymentHash([0xbb; 32]);
         let valid_invoice = invoice_at(valid_hash, future_ts);
         let valid_deadline = valid_invoice.expires_at().and_then(deadline).unwrap();
-        block_on(record(&kv, &valid_invoice)).unwrap();
+        block_on(record(&kv, &valid_invoice, Capacity::Existing)).unwrap();
 
         assert!(matches!(
             block_on(kv.invoice(forged_hash)),
@@ -1107,16 +1187,24 @@ mod tests {
             (in_progress, past_ts),
             (open_clock_back, future_ts),
         ] {
-            block_on(record(&kv, &invoice_at(hash, ts))).unwrap();
+            block_on(record(&kv, &invoice_at(hash, ts), Capacity::Existing)).unwrap();
         }
         let open_deadline = invoice_at(open_clock_back, future_ts)
             .expires_at()
             .and_then(deadline)
             .unwrap();
-        block_on(kv.write_open_invoice(missing, now.saturating_sub(Duration::from_hours(1))))
-            .unwrap();
-        block_on(kv.write_open_invoice(corrupt, now.saturating_sub(Duration::from_hours(1))))
-            .unwrap();
+        block_on(kv.write_open_invoice(
+            missing,
+            now.saturating_sub(Duration::from_hours(1)),
+            Capacity::Existing,
+        ))
+        .unwrap();
+        block_on(kv.write_open_invoice(
+            corrupt,
+            now.saturating_sub(Duration::from_hours(1)),
+            Capacity::Existing,
+        ))
+        .unwrap();
         store
             .write(
                 PRIMARY,
@@ -1192,7 +1280,7 @@ mod tests {
         let hash = PaymentHash([0x55; 32]);
         let bolt11 = invoice_at(hash, past_ts);
         let original_deadline = bolt11.expires_at().and_then(deadline).unwrap();
-        block_on(record(&kv, &bolt11)).unwrap();
+        block_on(record(&kv, &bolt11, Capacity::Existing)).unwrap();
 
         let mut deadlines = Deadlines::default();
         deadlines.add(hash, original_deadline);
@@ -1257,7 +1345,7 @@ mod tests {
         let b = PaymentHash([2; 32]);
         let c = PaymentHash([3; 32]);
         for hash in [a, b, c] {
-            block_on(record(&kv, &invoice_at(hash, past_ts))).unwrap();
+            block_on(record(&kv, &invoice_at(hash, past_ts), Capacity::Existing)).unwrap();
         }
         let due = [a, b, c];
 
@@ -1348,7 +1436,7 @@ mod tests {
         let b = PaymentHash([2; 32]);
         let c = PaymentHash([3; 32]);
         for hash in [a, b, c] {
-            block_on(record(&kv, &invoice_at(hash, past_ts))).unwrap();
+            block_on(record(&kv, &invoice_at(hash, past_ts), Capacity::Existing)).unwrap();
         }
         *store.fail_remove.lock().unwrap() =
             Some((OPEN_INVOICES_SECONDARY.to_string(), payment_hash_key(b)));
@@ -1396,7 +1484,8 @@ mod tests {
         let corrupt_invoice = PaymentHash([6; 32]);
         let corrupt_open = PaymentHash([7; 32]);
 
-        block_on(kv.write_open_invoice(orphan, now + Duration::from_hours(1))).unwrap();
+        block_on(kv.write_open_invoice(orphan, now + Duration::from_hours(1), Capacity::Existing))
+            .unwrap();
 
         for (hash, ts) in [
             (claimed, future_ts),
@@ -1404,7 +1493,7 @@ mod tests {
             (in_progress, past_ts),
             (open, future_ts),
         ] {
-            block_on(record(&kv, &invoice_at(hash, ts))).unwrap();
+            block_on(record(&kv, &invoice_at(hash, ts), Capacity::Existing)).unwrap();
         }
         let in_progress_deadline = invoice_at(in_progress, past_ts)
             .expires_at()
@@ -1416,9 +1505,11 @@ mod tests {
             .unwrap();
 
         let corrupt_inv_key = payment_hash_key(corrupt_invoice);
-        block_on(
-            kv.write_open_invoice(corrupt_invoice, now.saturating_sub(Duration::from_hours(1))),
-        )
+        block_on(kv.write_open_invoice(
+            corrupt_invoice,
+            now.saturating_sub(Duration::from_hours(1)),
+            Capacity::Existing,
+        ))
         .unwrap();
         store
             .write(PRIMARY, INVOICES_SECONDARY, &corrupt_inv_key, vec![2, 9, 9])
@@ -1464,7 +1555,10 @@ mod tests {
         );
         assert_eq!(
             block_on(kv.read_open_invoice(open)).unwrap(),
-            Some(open_deadline)
+            Some(OpenInvoice {
+                deadline: open_deadline,
+                capacity: Capacity::Existing,
+            })
         );
         assert!(
             block_on(kv.read_open_invoice(corrupt_invoice))
@@ -1488,7 +1582,7 @@ mod tests {
         let hash = PaymentHash([0x44; 32]);
         let bolt11 = invoice_at(hash, past_ts);
         let expected_deadline = bolt11.expires_at().and_then(deadline).unwrap();
-        block_on(record(&kv, &bolt11)).unwrap();
+        block_on(record(&kv, &bolt11, Capacity::Existing)).unwrap();
 
         let deadlines = block_on(repair_open_invoices_with(&kv, now, |_| {
             Ok(InboundPaymentLookup::ClaimInProgress {
@@ -1499,7 +1593,10 @@ mod tests {
         assert_eq!(deadlines, vec![(hash, expected_deadline)]);
         assert_eq!(
             block_on(kv.read_open_invoice(hash)).unwrap(),
-            Some(expected_deadline)
+            Some(OpenInvoice {
+                deadline: expected_deadline,
+                capacity: Capacity::Existing,
+            })
         );
     }
 
@@ -1513,9 +1610,20 @@ mod tests {
         let expired = PaymentHash([2; 32]);
         let failing = PaymentHash([3; 32]);
         let failing_key = payment_hash_key(failing);
-        block_on(kv.write_open_invoice(orphan, now + Duration::from_hours(1))).unwrap();
-        block_on(record(&kv, &invoice_at(expired, past_ts))).unwrap();
-        block_on(record(&kv, &invoice_at(failing, past_ts))).unwrap();
+        block_on(kv.write_open_invoice(orphan, now + Duration::from_hours(1), Capacity::Existing))
+            .unwrap();
+        block_on(record(
+            &kv,
+            &invoice_at(expired, past_ts),
+            Capacity::Existing,
+        ))
+        .unwrap();
+        block_on(record(
+            &kv,
+            &invoice_at(failing, past_ts),
+            Capacity::Existing,
+        ))
+        .unwrap();
 
         *store.fail_list.lock().unwrap() = true;
         assert!(matches!(

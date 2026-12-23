@@ -6,17 +6,18 @@ use std::num::NonZeroU64;
 use tender_node::{
     Balance, BalanceReport, BarkAddress, Bolt11Invoice, BuildError, CashuRequest, Channel,
     ChannelId, CreationError, Currency, DEFAULT_EXPIRY_SECS, DepositConfirmation, EntropyError,
-    ErrorKind, EsploraLimits, EsploraSyncConcurrency, EsploraUrl, FailedBack, Found, HeldPart,
-    Invoice, InvoiceCurrency, InvoiceEnd, InvoiceError, InvoiceState, LogFilePath, LogLevel,
-    LogSink, Lsp, Malformed, MaxLiquidityFee, MaxOnchainFeeRate, MaxRoutingFee,
-    MaxSpliceInFeeShare, Method, Mnemonic, Msat, Network, NetworkGraphCapacity, NodeEntropy,
-    NodeError, NotFailedBack, NotMsat, NotNetwork, OnchainSyncInterval, Paid, ParseInvoiceError,
-    ParseOrSemanticError, ParserContract, PayError, Payable, Payment, PaymentHash, PaymentSizes,
-    PendingPart, Ppm, PublicKey, QuoteRefusal, Receivable, ReceiveError, RecordDecodeError,
-    Refusal, RetrySet, RgsTimeout, RgsUrl, ScanError, SendEnd, SendState, Settings, SignedSplice,
-    SocketAddress, SocketAddressParseError, SpliceInError, SpliceInFailure, StartError,
-    ToSelfDelay, TxPrevoutBudget, VssStoreId, VssStoreIdError, Wallet, WalletEvent,
-    WalletSyncTimes, bip39, bitcoin, ldk_network,
+    ErrorKind, EsploraLimits, EsploraSyncConcurrency, EsploraUrl, FailStop, FailStopCause,
+    FailStopOperation, FailStopRecord, FailedBack, Found, HeldPart, Invoice, InvoiceCurrency,
+    InvoiceEnd, InvoiceError, InvoiceState, LogFilePath, LogLevel, LogSink, Lsp, Malformed,
+    MaxLiquidityFee, MaxOnchainFeeRate, MaxRoutingFee, MaxSpliceInFeeShare, Method, Mnemonic, Msat,
+    Network, NetworkGraphCapacity, NodeEntropy, NodeError, NotFailedBack, NotMsat, NotNetwork,
+    OnchainSyncInterval, Paid, ParseInvoiceError, ParseOrSemanticError, ParserContract, PayError,
+    Payable, Payment, PaymentHash, PaymentId, PaymentSizes, PendingPart, Ppm, PublicKey,
+    QuoteRefusal, Receivable, ReceiveError, RecordDecodeError, Refusal, RetrySet, RgsTimeout,
+    RgsUrl, ScanError, SendEnd, SendState, Settings, SignedSplice, SocketAddress,
+    SocketAddressParseError, SpliceInError, SpliceInFailure, StartError, ToSelfDelay,
+    TxPrevoutBudget, VssStoreId, VssStoreIdError, Wallet, WalletEvent, WalletSyncTimes, bip39,
+    bitcoin, ldk_network, receive_qr,
 };
 
 fn receivable_fee(receivable: &Receivable) -> (PaymentHash, Msat) {
@@ -247,4 +248,52 @@ fn settings_and_public_api_types_are_accessible_from_tender_node_alone() {
             &RecordDecodeError,
             &EntropyError,
         ) -> (ChannelId, ErrorKind);
+}
+
+fn fail_stop_parts(
+    stop: &FailStop,
+) -> (
+    FailStopOperation,
+    Option<PaymentId>,
+    Option<bitcoin::io::ErrorKind>,
+) {
+    let payment = match stop.record {
+        FailStopRecord::InputOwners | FailStopRecord::Wallet => None,
+        FailStopRecord::Payment(id) => Some(id),
+    };
+    let kind = match &stop.cause {
+        FailStopCause::Cancelled => None,
+        FailStopCause::Io { kind, .. } => Some(*kind),
+    };
+    (stop.operation, payment, kind)
+}
+
+#[test]
+fn fail_stop_and_qr_text_are_usable_from_tender_node_alone() {
+    let payment = FailStop {
+        operation: FailStopOperation::PaymentSentWrite,
+        record: FailStopRecord::Payment(PaymentId([7; 32])),
+        cause: FailStopCause::Io {
+            kind: bitcoin::io::ErrorKind::Other,
+            message: String::from("injected"),
+        },
+    };
+    assert_eq!(
+        fail_stop_parts(&payment),
+        (
+            FailStopOperation::PaymentSentWrite,
+            Some(PaymentId([7; 32])),
+            Some(bitcoin::io::ErrorKind::Other),
+        )
+    );
+    let wallet = FailStop {
+        operation: FailStopOperation::WalletFlush,
+        record: FailStopRecord::Wallet,
+        cause: FailStopCause::Cancelled,
+    };
+    assert_eq!(
+        fail_stop_parts(&wallet),
+        (FailStopOperation::WalletFlush, None, None)
+    );
+    assert_eq!(receive_qr("lnbcrt1qqq"), "bitcoin:?lightning=LNBCRT1QQQ");
 }

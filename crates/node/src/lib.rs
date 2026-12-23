@@ -43,6 +43,7 @@ use ldk_node::config::{
     EsploraTxSource,
 };
 pub use ldk_node::entropy::NodeEntropy;
+pub use ldk_node::lightning::ln::channelmanager::PaymentId;
 pub use ldk_node::lightning::ln::msgs::{SocketAddress, SocketAddressParseError};
 pub use ldk_node::lightning::ln::types::ChannelId;
 pub use ldk_node::lightning::util::persist::PaginatedKVStore;
@@ -51,7 +52,10 @@ pub use ldk_node::lightning_invoice::{
 };
 pub use ldk_node::lightning_types::payment::PaymentHash;
 pub use ldk_node::logger::LogLevel;
-pub use ldk_node::{BuildError, FailStop, NodeError, bip39, bitcoin, io};
+pub use ldk_node::{
+    BuildError, FailStop, FailStopCause, FailStopOperation, FailStopRecord, NodeError, bip39,
+    bitcoin, io,
+};
 use ldk_node::{Builder, ChannelDetails, Node};
 pub use lock::LockError;
 pub use mnemonic::{
@@ -74,7 +78,7 @@ pub use tender_core::balance::{Balance, PendingPart, SignedSplice};
 pub use tender_core::error::ErrorKind;
 pub use tender_core::fee_limit::{MaxLiquidityFee, MaxRoutingFee};
 pub use tender_core::fee_rate::{MaxOnchainFeeRate, NotSatPerVb, SatPerVb, SatPerVbZero};
-pub use tender_core::invoice::{DEFAULT_EXPIRY_SECS, Paid};
+pub use tender_core::invoice::{DEFAULT_EXPIRY_SECS, Paid, receive_qr};
 pub use tender_core::network::{Network, NotNetwork};
 pub use tender_core::quote::{PaymentSizes, Refusal as QuoteRefusal};
 pub use tender_core::scan::{

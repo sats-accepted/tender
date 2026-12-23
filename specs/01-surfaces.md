@@ -445,9 +445,12 @@ are in spec 06.
 - The library follows an invoice or a send to its end for a surface that
   embeds it, as the CLI does over the event stream. It subscribes before
   its first read, and reads again after each event that may have ended it,
-  after missing events and once the event loop ends, so only a read
-  decides the end; a payment still not ended then fails, naming why the
-  loop ended. A payment
+  after missing events and once the event loop ends, so a read decides
+  the end; a payment still not ended then fails, naming why the loop
+  ended. The one end an event decides is an invoice's expiry: after
+  `invoice_expired` it reads once more, and if that read still says open,
+  as after the clock has stepped back, it ends as expired, since the
+  wallet watches that deadline no longer. A payment
   failed back to the invoice while it follows is passed to the caller, and
   the invoice stays open. A send older code failed, first read between LDK
   Node marking it failed and the wallet recording why, ends with no reason.

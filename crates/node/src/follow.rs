@@ -1,5 +1,5 @@
-//! Spec 01, Invoices and sends: following an invoice or a send until a read says it ended,
-//! with events only deciding when to read again.
+//! Spec 01, Invoices and sends: following an invoice or a send until a read says it ended or
+//! the wallet's event says the invoice expired.
 
 use std::convert::Infallible;
 
@@ -14,26 +14,26 @@ use crate::{InvoiceError, PaymentHash, Wallet};
 
 /// What an event means to a follower of one payment hash.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Seen<A> {
+enum Seen<A, T> {
     /// About it, and ends nothing.
     Aside(A),
     /// About it, and may have ended it.
     Ending,
+    /// About it, and ends it as this unless a read finds another end.
+    Final(T),
     Other,
 }
 
-fn seen_invoice(event: WalletEvent, payment_hash: PaymentHash) -> Seen<FailedBack> {
+fn seen_invoice(event: WalletEvent, payment_hash: PaymentHash) -> Seen<FailedBack, InvoiceEnd> {
     match event {
         WalletEvent::FailedBack {
             payment_hash: hash,
             reason,
         } if hash == payment_hash => Seen::Aside(reason),
-        WalletEvent::InvoiceExpired { payment_hash: hash }
-        | WalletEvent::PaymentReceived { payment_hash: hash }
-            if hash == payment_hash =>
-        {
-            Seen::Ending
+        WalletEvent::InvoiceExpired { payment_hash: hash } if hash == payment_hash => {
+            Seen::Final(InvoiceEnd::Expired)
         }
+        WalletEvent::PaymentReceived { payment_hash: hash } if hash == payment_hash => Seen::Ending,
         WalletEvent::FailedBack { .. }
         | WalletEvent::InvoiceExpired { .. }
         | WalletEvent::OnchainReceived { .. }
@@ -47,7 +47,7 @@ fn seen_invoice(event: WalletEvent, payment_hash: PaymentHash) -> Seen<FailedBac
     }
 }
 
-fn seen_send(event: WalletEvent, payment_hash: PaymentHash) -> Seen<Infallible> {
+fn seen_send(event: WalletEvent, payment_hash: PaymentHash) -> Seen<Infallible, SendEnd> {
     match event {
         WalletEvent::PaymentFailed {
             payment_hash: hash, ..
@@ -179,12 +179,13 @@ impl Wallet {
 }
 
 /// Once `ended` names why the loop ended, reads after each event that may have ended the
-/// payment and after missed events, failing if it is open once no event follows.
-async fn follow<A, T, R>(
+/// payment and after missed events, failing if it is open once no event follows. An event
+/// that names the end gives it to a payment that read still finds open.
+async fn follow<A, T: Copy, R>(
     mut events: Subscription,
     payment_hash: PaymentHash,
     mut read: impl FnMut() -> R,
-    seen: impl Fn(WalletEvent, PaymentHash) -> Seen<A>,
+    seen: impl Fn(WalletEvent, PaymentHash) -> Seen<A, T>,
     mut aside: impl FnMut(A),
     ended: impl Fn() -> Option<EventsEnded>,
 ) -> Result<T, FollowError>
@@ -196,11 +197,15 @@ where
             return Ok(end);
         }
         if let Some(source) = ended() {
-            while until_read(&mut events, payment_hash, &seen, &mut aside).await
-                == Woke::MayHaveEnded
-            {
-                if let Some(end) = read().await? {
-                    return Ok(end);
+            loop {
+                match until_read(&mut events, payment_hash, &seen, &mut aside).await {
+                    Woke::Closed => break,
+                    Woke::Final(end) => return Ok(read().await?.unwrap_or(end)),
+                    Woke::MayHaveEnded => {
+                        if let Some(end) = read().await? {
+                            return Ok(end);
+                        }
+                    }
                 }
             }
             return read().await?.ok_or(FollowError::Ended {
@@ -208,31 +213,37 @@ where
                 source,
             });
         }
-        until_read(&mut events, payment_hash, &seen, &mut aside).await;
+        match until_read(&mut events, payment_hash, &seen, &mut aside).await {
+            Woke::Closed | Woke::MayHaveEnded => {}
+            Woke::Final(end) => return Ok(read().await?.unwrap_or(end)),
+        }
     }
 }
 
 /// Why a follower stopped waiting on its events.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Woke {
+enum Woke<T> {
     Closed,
+    /// An event ended the payment as this, unless a read finds another end.
+    Final(T),
     /// An event may have ended the payment, or some were missed.
     MayHaveEnded,
 }
 
 /// Waits on `events` until one may have ended `payment_hash`, some were missed, or none follow.
-async fn until_read<A>(
+async fn until_read<A, T>(
     events: &mut Subscription,
     payment_hash: PaymentHash,
-    seen: impl Fn(WalletEvent, PaymentHash) -> Seen<A>,
+    seen: impl Fn(WalletEvent, PaymentHash) -> Seen<A, T>,
     mut aside: impl FnMut(A),
-) -> Woke {
+) -> Woke<T> {
     loop {
         match events.next().await {
             Next::Ended => return Woke::Closed,
             Next::Event(event) => match seen(event, payment_hash) {
                 Seen::Aside(found) => aside(found),
                 Seen::Ending => return Woke::MayHaveEnded,
+                Seen::Final(end) => return Woke::Final(end),
                 Seen::Other => {}
             },
             Next::Lagged(_) => return Woke::MayHaveEnded,
@@ -301,7 +312,10 @@ mod tests {
             splice_held,
             splice_started,
         ] = every_event(HASH);
-        assert_eq!(seen_invoice(expired, HASH), Seen::Ending);
+        assert_eq!(
+            seen_invoice(expired, HASH),
+            Seen::Final(InvoiceEnd::Expired)
+        );
         assert_eq!(seen_invoice(received, HASH), Seen::Ending);
         assert_eq!(seen_invoice(onchain_received, HASH), Seen::Other);
         assert_eq!(seen_invoice(failed, HASH), Seen::Other);
@@ -399,6 +413,16 @@ mod tests {
         sent: &[WalletEvent],
         reads: &[Option<InvoiceEnd>],
     ) -> (Result<InvoiceEnd, FollowError>, usize, Vec<FailedBack>) {
+        follow_past(0, capacity, sent, reads)
+    }
+
+    /// As `follow_to_loop_end`, with the loop still running the first `running` times asked.
+    fn follow_past(
+        running: usize,
+        capacity: usize,
+        sent: &[WalletEvent],
+        reads: &[Option<InvoiceEnd>],
+    ) -> (Result<InvoiceEnd, FollowError>, usize, Vec<FailedBack>) {
         let (sender, template) = broadcast::channel(capacity);
         for &event in sent {
             sender.send(event).unwrap();
@@ -411,7 +435,11 @@ mod tests {
             std::future::ready(Ok(read))
         };
         let mut asides = Vec::new();
-        let ended = || Some(EventsEnded::STOPPED);
+        let asked = std::cell::Cell::new(0);
+        let ended = || {
+            let before = asked.replace(asked.get() + 1);
+            (before >= running).then_some(EventsEnded::STOPPED)
+        };
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
@@ -439,6 +467,50 @@ mod tests {
         let (followed, reads, _) =
             follow_to_loop_end(16, &[other], &[None, Some(InvoiceEnd::Expired)]);
         assert_eq!(followed.unwrap(), InvoiceEnd::Expired);
+        assert_eq!(reads, 2);
+    }
+
+    #[test]
+    fn an_invoice_read_open_after_its_expired_event_ends_as_expired() {
+        let expired = WalletEvent::InvoiceExpired { payment_hash: HASH };
+        for running in [0, 1] {
+            let (followed, reads, _) = follow_past(running, 16, &[expired], &[]);
+            assert_eq!(followed.unwrap(), InvoiceEnd::Expired);
+            assert_eq!(reads, 2);
+        }
+    }
+
+    #[test]
+    fn an_invoice_read_paid_after_its_expired_event_ends_as_paid() {
+        let expired = WalletEvent::InvoiceExpired { payment_hash: HASH };
+        for running in [0, 1] {
+            let (followed, reads, _) = follow_past(
+                running,
+                16,
+                &[expired],
+                &[None, Some(InvoiceEnd::Paid(PAID))],
+            );
+            assert_eq!(followed.unwrap(), InvoiceEnd::Paid(PAID));
+            assert_eq!(reads, 2);
+        }
+    }
+
+    #[test]
+    fn another_invoices_expired_event_does_not_end_a_follow() {
+        let expired = WalletEvent::InvoiceExpired {
+            payment_hash: OTHER,
+        };
+        let (followed, reads, _) = follow_to_loop_end(16, &[expired], &[]);
+        assert!(
+            matches!(
+                followed,
+                Err(FollowError::Ended {
+                    payment_hash: HASH,
+                    ..
+                })
+            ),
+            "{followed:?}"
+        );
         assert_eq!(reads, 2);
     }
 

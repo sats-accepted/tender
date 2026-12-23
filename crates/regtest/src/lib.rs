@@ -18,8 +18,10 @@ use std::{fs, io};
 use serde_json::Value;
 pub use slot::CAP;
 use slot::Slot;
+use status::{Recorded, Seen, Status, status};
 
 mod slot;
+mod status;
 
 const COMPOSE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/compose.yaml");
 const IMAGES: &str = concat!(
@@ -30,6 +32,11 @@ const POLL: Duration = Duration::from_millis(250);
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error(
+        "{path} was made with another Docker, or records none: run this where it was made, \
+         or remove .regtest/net by hand"
+    )]
+    Elsewhere { path: PathBuf },
     #[error(
         "bitcoind paid no exact {sat_per_vb} sat/vB in {attempts} builds; it last accepted {last}"
     )]
@@ -68,6 +75,8 @@ pub enum Error {
         #[source]
         source: serde_json::Error,
     },
+    #[error("another net-up or net-down holds {path}")]
+    Locked { path: PathBuf },
     #[error("no slot was free in {waited:?} of {cap}; docker last said: {refused}")]
     NoSlot {
         cap: usize,
@@ -99,6 +108,8 @@ pub enum Error {
     },
     #[error("{path} has no valid {field}")]
     StateField { path: PathBuf, field: &'static str },
+    #[error("this checkout's network has stopped ({path}); just net-up starts a fresh one")]
+    Stopped { path: PathBuf },
     #[error("waited {after:?} for {what}")]
     Timeout { what: String, after: Duration },
 }
@@ -157,29 +168,24 @@ impl Project {
         Ok(project)
     }
 
-    /// A person's network, which `state` follows across processes: its name first, created
-    /// exclusively so two net-ups cannot both start one, then its slot and start time, then
-    /// a mark once it is ready. Brought back up as it was when `state` is ready, with the
-    /// same labels, so compose recreates only what changed images replace. Also says whether
-    /// it is fresh, for the caller to set it up and then call `ready`.
+    /// A person's network, which `state` follows across processes: its name and Docker first,
+    /// created exclusively so two net-ups cannot both start one, then its slot and start time,
+    /// then a mark once it is ready. A running one is left as it is, with the same labels, so
+    /// compose recreates only what changed images replace. Also says whether it is fresh, for
+    /// the caller to set it up and then call `ready`.
     ///
     /// # Errors
     ///
-    /// `state` exists but is not ready, it or images.env cannot be read or written, no slot
-    /// comes free, or a service does not come up healthy.
+    /// `state` exists but its network is not running, it or images.env cannot be read or
+    /// written, no slot comes free, or a service does not come up healthy.
     pub fn person(state: &Path) -> Result<(Self, bool), Error> {
         if state.exists() {
-            let saved = Saved::read(state)?;
-            if !saved.ready {
-                return Err(Error::NotReady {
-                    path: state.to_path_buf(),
-                });
-            }
-            let project = saved.project()?;
+            let project = Self::open(state)?;
             project.start(&[], &[], 3)?;
             return Ok((project, false));
         }
         let name = random_name();
+        let daemon = daemon_id()?;
         let fail = |action| {
             move |source| Error::State {
                 action,
@@ -194,14 +200,20 @@ impl Project {
             .create_new(true)
             .open(state)
             .map_err(fail("creating"))?;
-        writeln!(file, "TENDER_REGTEST_PROJECT={name}").map_err(fail("writing"))?;
+        writeln!(
+            file,
+            "TENDER_REGTEST_PROJECT={name}\nTENDER_REGTEST_DAEMON={daemon}"
+        )
+        .map_err(fail("writing"))?;
         let slot = Slot::take(Kind::Person)?;
         let started = now();
         let env = env(Kind::Person, started, slot.name())?;
         writeln!(
             file,
-            "TENDER_REGTEST_NETWORK={}\nTENDER_REGTEST_STARTED={started}",
-            slot.name()
+            "TENDER_REGTEST_NETWORK={}\nTENDER_REGTEST_NETWORK_ID={}\n\
+             TENDER_REGTEST_STARTED={started}",
+            slot.name(),
+            slot.id()
         )
         .map_err(fail("writing"))?;
         // Kept only once `state` names it, so net-down can always free it.
@@ -233,42 +245,112 @@ impl Project {
         writeln!(file, "TENDER_REGTEST_READY=1").map_err(fail)
     }
 
-    /// The person's network `state` names, as it is.
+    /// The person's running network that `state` names.
     ///
     /// # Errors
     ///
-    /// `state` is missing, unreadable or incomplete, or images.env is unreadable.
+    /// `state` is missing, unreadable or incomplete, its network was made with another Docker,
+    /// is not set up or has stopped, or images.env is unreadable.
     pub fn open(state: &Path) -> Result<Self, Error> {
-        Saved::read(state)?.project()
+        let saved = Saved::read(state)?;
+        let path = state.to_path_buf();
+        match saved.status()? {
+            Status::Elsewhere => Err(Error::Elsewhere { path }),
+            Status::Running => saved.project(),
+            Status::Stopped => Err(Error::Stopped { path }),
+            Status::Unfinished => Err(Error::NotReady { path }),
+        }
     }
 
-    /// Takes a person's network down for good: its containers and volumes, its slot, and
-    /// `state`, however far its net-up got. A slot already gone counts as removed.
+    /// Held by a net-up or net-down of the network `state` follows until dropped, so that
+    /// neither takes down what another has just made.
     ///
     /// # Errors
     ///
-    /// `state` is unreadable, or docker fails to take the containers down, in which case
-    /// `state` is kept for a retry.
-    pub fn take_down(state: &Path) -> Result<(), Error> {
-        let saved = Saved::read(state)?;
-        if let Ok(project) = saved.project() {
-            project.down()?;
+    /// Another holds it, or its file beside `state` cannot be made.
+    pub fn lock(state: &Path) -> Result<fs::File, Error> {
+        let path = state.with_extension("lock");
+        let fail = |action| {
+            let path = path.clone();
+            move |source| Error::State {
+                action,
+                path,
+                source,
+            }
+        };
+        fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))
+            .map_err(fail("creating the directory of"))?;
+        let file = fs::File::create(&path).map_err(fail("creating"))?;
+        match file.try_lock() {
+            Ok(()) => Ok(file),
+            Err(fs::TryLockError::WouldBlock) => Err(Error::Locked { path }),
+            Err(fs::TryLockError::Error(source)) => Err(fail("locking")(source)),
         }
-        if let Some(network) = &saved.network {
-            let line = format!("docker network rm {network}");
-            match run(
-                Command::new("docker").args(["network", "rm", network]),
-                &line,
-            ) {
-                Err(Error::Failed { stderr, .. }) if stderr.contains("not found") => {}
-                removed => removed.map(drop)?,
+    }
+
+    /// Takes down the network `state` names if it has stopped, and says whether it did.
+    ///
+    /// # Errors
+    ///
+    /// `state` is unreadable, its network was made with another Docker, or `take_down` fails.
+    pub fn clear_stopped(state: &Path, data: &Path) -> Result<bool, Error> {
+        if !state.exists() {
+            return Ok(false);
+        }
+        match Saved::read(state)?.status()? {
+            Status::Elsewhere => Err(Error::Elsewhere {
+                path: state.to_path_buf(),
+            }),
+            Status::Running | Status::Unfinished => Ok(false),
+            Status::Stopped => Self::take_down(state, data).map(|()| true),
+        }
+    }
+
+    /// Takes a person's network down for good, however far its net-up got or whatever is left
+    /// of it: its containers and volumes, its slot if still its own, the wallet in `data`, and
+    /// `state` last. Without a `state`, only `data` is left to remove.
+    ///
+    /// # Errors
+    ///
+    /// The network was made with another Docker, and nothing is removed; or `state` is
+    /// unreadable, or docker or a removal fails, and `state` is kept for a retry.
+    pub fn take_down(state: &Path, data: &Path) -> Result<(), Error> {
+        let fail = |path: &Path| {
+            let path = path.to_path_buf();
+            move |source| Error::State {
+                action: "removing",
+                path,
+                source,
+            }
+        };
+        let saved = state.exists().then(|| Saved::read(state)).transpose()?;
+        if let Some(saved) = &saved {
+            if saved.status()? == Status::Elsewhere {
+                return Err(Error::Elsewhere {
+                    path: state.to_path_buf(),
+                });
+            }
+            match saved.project() {
+                // A net-up that got no further than its name started nothing.
+                Err(Error::StateField { .. }) => {}
+                project => project?.down().map(drop)?,
+            }
+            // By ID, so a later network under the same name is left alone.
+            if let Some(id) = &saved.network_id {
+                let line = format!("docker network rm {id}");
+                match run(Command::new("docker").args(["network", "rm", id]), &line) {
+                    Err(Error::Failed { stderr, .. }) if stderr.contains("not found") => {}
+                    removed => removed.map(drop)?,
+                }
             }
         }
-        fs::remove_file(state).map_err(|source| Error::State {
-            action: "removing",
-            path: state.to_path_buf(),
-            source,
-        })
+        if data.exists() {
+            fs::remove_dir_all(data).map_err(fail(data))?;
+        }
+        if saved.is_some() {
+            fs::remove_file(state).map_err(fail(state))?;
+        }
+        Ok(())
     }
 
     /// The LSP's node ID.
@@ -758,7 +840,9 @@ impl Drop for Project {
 struct Saved {
     path: PathBuf,
     name: Option<String>,
+    daemon: Option<String>,
     network: Option<String>,
+    network_id: Option<String>,
     started: Option<u64>,
     ready: bool,
 }
@@ -780,10 +864,39 @@ impl Saved {
         Ok(Self {
             path: path.to_path_buf(),
             name: get("TENDER_REGTEST_PROJECT"),
+            daemon: get("TENDER_REGTEST_DAEMON"),
             network: get("TENDER_REGTEST_NETWORK"),
+            network_id: get("TENDER_REGTEST_NETWORK_ID"),
             started: get("TENDER_REGTEST_STARTED").and_then(|v| v.parse().ok()),
             ready: get("TENDER_REGTEST_READY").is_some(),
         })
+    }
+
+    /// Asks Docker about the network, and only if it is the Docker that made it.
+    fn status(&self) -> Result<Status, Error> {
+        let recorded = Recorded {
+            daemon: self.daemon.as_deref(),
+            network: self.network_id.as_deref(),
+            ready: self.ready,
+        };
+        let daemon = daemon_id()?;
+        let ours = self.daemon.as_ref() == Some(&daemon);
+        let network = match &self.network {
+            Some(name) if ours => network_id(name)?,
+            _ => None,
+        };
+        let running = match &self.name {
+            Some(name) if ours => running_services(name)?,
+            _ => Vec::new(),
+        };
+        Ok(status(
+            &recorded,
+            &Seen {
+                daemon,
+                network,
+                running,
+            },
+        ))
     }
 
     fn project(&self) -> Result<Project, Error> {
@@ -823,6 +936,58 @@ fn env(kind: Kind, started: u64, network: &str) -> Result<Vec<(String, String)>,
             ("TENDER_REGTEST_NETWORK".to_string(), network.to_string()),
         ])
         .collect())
+}
+
+fn docker(args: &[&str]) -> Result<String, Error> {
+    run(
+        Command::new("docker").args(args),
+        &format!("docker {}", args.join(" ")),
+    )
+}
+
+/// The ID of the Docker engine the CLI talks to, which stays across restarts: it is kept in
+/// the data directory (moby `daemon/id.go` at docker-v29.10.1).
+fn daemon_id() -> Result<String, Error> {
+    let args = ["info", "--format", "{{.ID}}"];
+    let id = docker(&args)?.trim().to_string();
+    if id.is_empty() {
+        return Err(Error::Field {
+            command: format!("docker {}", args.join(" ")),
+            field: "ID",
+        });
+    }
+    Ok(id)
+}
+
+/// The ID of the network called `name`, if there is one.
+fn network_id(name: &str) -> Result<Option<String>, Error> {
+    let listed = docker(&[
+        "network",
+        "ls",
+        "--no-trunc",
+        "--format",
+        "{{.ID}} {{.Name}}",
+    ])?;
+    Ok(listed
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .find(|(_, listed)| *listed == name)
+        .map(|(id, _)| id.to_string()))
+}
+
+/// The services of compose project `name` that have a running container.
+fn running_services(name: &str) -> Result<Vec<String>, Error> {
+    let project = format!("label=com.docker.compose.project={name}");
+    let listed = docker(&[
+        "ps",
+        "--filter",
+        &project,
+        "--filter",
+        "status=running",
+        "--format",
+        r#"{{.Label "com.docker.compose.service"}}"#,
+    ])?;
+    Ok(listed.lines().map(str::to_string).collect())
 }
 
 fn random_name() -> String {

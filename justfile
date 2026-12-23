@@ -429,7 +429,7 @@ e2e-clean which="":
         if [ "$held" = 0 ] && older "$started" 60; then docker network rm "$network" > /dev/null || true; fi
     done
 
-# Start this checkout's own regtest network in Docker, LSP and payer connected and the RGS server on their gossip, until net-down; `just tenderd init` once then creates its wallet. With seconds, a miner makes a block that often; without, any miner is removed
+# Start this checkout's own regtest network in Docker, LSP and payer connected and the RGS server on their gossip, until net-down, replacing a stopped one and its wallet; `just tenderd init` once then creates its wallet. With seconds, a miner makes a block that often; without, any miner is removed
 [positional-arguments]
 net-up *seconds: images
     cargo run -q -p tender-regtest -- up "$@"

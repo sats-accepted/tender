@@ -75,6 +75,10 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
                 })?),
                 _ => return Err(USAGE.into()),
             };
+            let _lock = Project::lock(&state())?;
+            if Project::clear_stopped(&state(), &data_dir())? {
+                println!("removed what was left of a stopped network, its wallet included");
+            }
             let (project, fresh) = Project::person(&state())?;
             let lsp_id = project.lsp_id()?;
             if fresh {
@@ -90,13 +94,9 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
             println!("RGS http://{}", project.port("rgs", 8080)?);
         }
         ["down"] => {
-            Project::take_down(&state())?;
-            // The wallet's channels lived on this network's chain.
-            let dir = data_dir();
-            if dir.exists() {
-                std::fs::remove_dir_all(&dir)
-                    .map_err(|error| format!("removing {}: {error}", dir.display()))?;
-            }
+            let _lock = Project::lock(&state())?;
+            // The wallet goes too: its channels lived on this network's chain.
+            Project::take_down(&state(), &data_dir())?;
         }
         ["env"] => {
             let project = Project::open(&state())?;

@@ -16,7 +16,10 @@ const POLL: Duration = Duration::from_secs(1);
 
 /// A slot network this process created, and so holds.
 #[derive(Debug)]
-pub(crate) struct Slot(String);
+pub(crate) struct Slot {
+    name: String,
+    id: String,
+}
 
 impl Slot {
     /// Takes the first free slot, waiting while all are held or Docker's pools are spent.
@@ -28,7 +31,7 @@ impl Slot {
             for index in 0..CAP {
                 let name = format!("tender-regtest-slot-{index}");
                 match create(&name, kind) {
-                    Ok(()) => return Ok(Self(name)),
+                    Ok(id) => return Ok(Self { name, id }),
                     Err(Error::Failed { stderr, .. }) if unavailable(&stderr) => refused = stderr,
                     Err(error) => return Err(error),
                 }
@@ -54,34 +57,37 @@ impl Slot {
     }
 
     pub(crate) fn name(&self) -> &str {
-        &self.0
+        &self.name
     }
 
-    /// Keeps the slot past this process, for a person's project, and gives its name.
-    pub(crate) fn keep(self) -> String {
-        let name = self.0.clone();
+    /// The network's ID, which tells it from a later one of the same name.
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Keeps the slot past this process, for a person's project.
+    pub(crate) fn keep(self) {
         std::mem::forget(self);
-        name
     }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
         let removed = Command::new("docker")
-            .args(["network", "rm", &self.0])
+            .args(["network", "rm", &self.id])
             .output();
         if !removed.is_ok_and(|output| output.status.success()) {
             let _ = writeln!(
                 io::stderr(),
                 "removing slot {} failed; just e2e-clean removes it once nothing holds it",
-                self.0
+                self.name
             );
         }
     }
 }
 
-/// Creates the slot, stamped as it is taken so e2e-clean's grace starts now.
-fn create(name: &str, kind: Kind) -> Result<(), Error> {
+/// Creates the slot, stamped as it is taken so e2e-clean's grace starts now, and gives its ID.
+fn create(name: &str, kind: Kind) -> Result<String, Error> {
     let args = [
         "network".to_string(),
         "create".to_string(),
@@ -95,7 +101,7 @@ fn create(name: &str, kind: Kind) -> Result<(), Error> {
         Command::new("docker").args(&args),
         &format!("docker {}", args.join(" ")),
     )
-    .map(drop)
+    .map(|id| id.trim().to_string())
 }
 
 /// Whether docker refused because the slot is held or every address pool is in use.

@@ -1134,10 +1134,8 @@ link was already used, and Enter in <code>tender web</code> prints a new one. Ea
 <div class="block today">
 <p>The API serves what spec 01 lists, except what spec 03 adds for sending on chain, which no
 code serves yet: <code>/onchain-payments</code> and its <code>onchain_payment_*</code> events;
-the refusal of a Lightning send whose amount is over the next HTLC's limit, and that limit named
-when the node refuses one that the routing-fee limit takes over it; and the refusal of a receive
-that needs new inbound capacity while the wallet's splice is unlocked. Every client the design
-has runs as the user on the
+and the refusal of a receive that needs new inbound capacity while the wallet's splice is
+unlocked. Every client the design has runs as the user on the
 daemon's machine. An integrator's service on another machine would be a remote client; how one
 would authenticate is an open question, with a macaroon over TCP the candidate.</p>
 </div>

@@ -8,7 +8,8 @@
 //! payer's invoice carries no route hint; with the RGS server down the wallet still receives, and
 //! that send is refused naming the server. A receive no quote of the LSP's fits is refused naming
 //! what the quotes allow. On-chain addresses belong to the wallet's network, never repeat across
-//! restarts, sync once funded, and splice automatically into the channel once confirmed. A deposit
+//! restarts, sync once funded, and splice automatically into the channel once confirmed, after
+//! which a send above the channel's opening value, refused before, succeeds. A deposit
 //! too small for its fee waits, reported once by `splice_in_held`, until a second makes a splice of
 //! both worth it, and one while the fee estimate is over the wallet's limit waits and is reported
 //! with the estimate and the limit. An LSP withholding more than it quoted is not driven. Through
@@ -1159,6 +1160,27 @@ fn a_follower_woken_by_a_failure_reads_the_retry_begun_before_its_reread()
 
     let (held, failed_id) = held_send(&project, &wallet)?;
     assert_eq!(read_send(&wallet, HELD_HASH)?, (Pending, None));
+    // Spec 03: the held 1,000 sat and its 1 sat fee lower the limit, and a refusal over it leaves
+    // the failed send's record as it was.
+    let (status, _, problem) =
+        wallet.api_post("/payments", &serde_json::json!({ "bolt11": refused }))?;
+    assert_eq!(
+        (
+            status,
+            problem.get("type").and_then(serde_json::Value::as_str),
+            problem.get("limit_msat")
+        ),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Some("/problems/amount-over-limit"),
+            Some(&"48499000".into())
+        ),
+        "{problem}"
+    );
+    assert_eq!(
+        read_send(&wallet, &refused_hash)?,
+        (Failed, Some("route_not_found".to_string()))
+    );
     project.node("payer", &["bolt11-fail-for-id", &failed_id])?;
     let woken = events.wait_for(&wallet, tender_api::EVENT_PAYMENT_FAILED)?;
     assert_eq!(woken.path, format!("/payments/{HELD_HASH}"));
@@ -1590,6 +1612,84 @@ fn a_deposit_with_a_channel_is_spliced_in_and_spendable_once_the_lsp_locks_it()
     assert_eq!(funding_txid(&spliced)?, splice_txid);
     let added_sats = value(&spliced)? - 99_000;
     assert_eq!(after.spendable_msat.0.0, 49_500_000 + added_sats * 1_000);
+    Ok(())
+}
+
+/// Has the payer pay the LSP `sats`, so the LSP can forward that much to the payer.
+fn fund_the_way_to_the_payer(project: &Project, sats: u64) -> Result<(), Box<dyn Error>> {
+    let amount = format!("{sats}sat");
+    let invoice = project.node("lsp", &["bolt11-receive", &amount])?;
+    let invoice = invoice
+        .get("invoice")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("the LSP gave no invoice")?;
+    project.node("payer", &["bolt11-send", invoice])?;
+    until("the LSP to hold what the payer sent", WAIT, || {
+        let channels = project.node("lsp", &["list-channels"])?;
+        let channels = channels
+            .get("channels")
+            .and_then(serde_json::Value::as_array);
+        // The payer opened its channel; the LSP opened the wallet's.
+        Ok(channels.into_iter().flatten().any(|channel| {
+            channel["is_outbound"].as_bool() == Some(false)
+                && channel["outbound_capacity_msat"].as_u64() >= Some(sats * 1_000)
+        }))
+    })?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs Docker and just images; run with just e2e"]
+fn a_lightning_send_above_the_opening_value_succeeds_after_a_splice_in()
+-> Result<(), Box<dyn Error>> {
+    let (project, wallet) = with_a_channel()?;
+    let opened = the_channel(&project)?;
+    assert_eq!(value(&opened)?, 99_000);
+    fund_the_way_to_the_payer(&project, 150_000)?;
+    let (invoice, hash) = payer_invoice(&project, "120000sat")?;
+
+    // Spec 03: over what one payment can carry, so refused before the node records anything.
+    let (status, _, problem) =
+        wallet.api_post("/payments", &serde_json::json!({ "bolt11": invoice }))?;
+    assert_eq!(
+        (
+            status,
+            problem.get("type").and_then(serde_json::Value::as_str),
+            problem.get("limit_msat")
+        ),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Some("/problems/amount-over-limit"),
+            Some(&"49500000".into())
+        ),
+        "{problem}"
+    );
+    let (status, _, _) = wallet.api(Method::GET, &format!("/payments/{hash}"), Bytes::new())?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let mut events = wallet.subscribe()?;
+    project.send_to_address(&wallet.run(&["address"])?, 100_000)?;
+    events.wait_for(&wallet, tender_api::EVENT_ONCHAIN_RECEIVED)?;
+    project.mine(1)?;
+    lsp_at_tip(&project)?;
+    events.wait_for(&wallet, tender_api::EVENT_SPLICE_IN_STARTED)?;
+    let opened_txid = funding_txid(&opened)?;
+    wait_for_mempool_tx(&project, opened_txid)?;
+    project.mine(1)?;
+    lsp_at_tip(&project)?;
+    events.wait_for(&wallet, tender_api::EVENT_SPLICE_IN_CONFIRMED)?;
+    wait_for_spliced_channel(&project, opened_txid)?;
+
+    let before: tender_api::Balance = wallet.api_get("/balance")?;
+    assert_eq!(
+        wallet.run(&["pay", &invoice])?,
+        "paid 120000000 msat, routing fee 1000 msat"
+    );
+    let after: tender_api::Balance = wallet.api_get("/balance")?;
+    assert_eq!(
+        before.spendable_msat.0.0 - after.spendable_msat.0.0,
+        120_001_000
+    );
     Ok(())
 }
 

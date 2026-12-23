@@ -93,6 +93,9 @@ are in spec 06.
   the loop left unhandled replays at the next start, and that start's repair
   takes up an expiry the loop left. The daemon writes the failure to stderr
   and exits 1.
+- A daemon that cannot serve, as when another already answers on its
+  socket, still stops the wallet it started, then exits 1. If the stop fails
+  too, or a second signal quits it, stderr names both errors.
 - When the node fail-stops (Failure Modes), the daemon writes the cause to
   stderr in one write and exits with code 74, sysexits' `EX_IOERR`, which
   neither an ordinary error (1) nor a panic (101) uses. It drains nothing:

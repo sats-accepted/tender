@@ -195,16 +195,6 @@ pub struct EventsEnded {
     source: Option<Arc<Unhandled>>,
 }
 
-impl From<&End> for EventsEnded {
-    fn from(end: &End) -> Self {
-        let source = match end {
-            End::Failed(unhandled) => Some(Arc::clone(unhandled)),
-            End::Stopped => None,
-        };
-        Self { source }
-    }
-}
-
 #[cfg(test)]
 impl EventsEnded {
     /// A loop told to stop.
@@ -474,14 +464,19 @@ impl Events {
 
     /// Why the loop ended, once every subscriber can see it has.
     pub(crate) fn ended(&self) -> Option<EventsEnded> {
-        self.template.is_closed().then(|| {
-            self.end.get().map_or(
-                EventsEnded {
-                    source: Some(Arc::new(Unhandled::LoopDropped)),
-                },
-                EventsEnded::from,
-            )
+        self.template.is_closed().then(|| EventsEnded {
+            source: self.unhandled(),
         })
+    }
+
+    /// The error the loop ended on, `None` if it was told to stop; read once it has ended, as a
+    /// loop with no end recorded is taken to have been dropped.
+    pub(crate) fn unhandled(&self) -> Option<Arc<Unhandled>> {
+        match self.end.get() {
+            None => Some(Arc::new(Unhandled::LoopDropped)),
+            Some(End::Failed(unhandled)) => Some(Arc::clone(unhandled)),
+            Some(End::Stopped) => None,
+        }
     }
 
     /// Reserves a slot for one new invoice's deadline; waits while the channel is full, or
@@ -1161,6 +1156,35 @@ mod tests {
             ended.source.as_deref(),
             Some(Unhandled::LoopUnfinished(error)) if error.is_panic()
         ));
+    }
+
+    #[test]
+    fn a_loop_that_fails_once_told_to_stop_is_read_as_failed_once_it_has_ended() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let unhandled = runtime.block_on(async {
+            let mut events = events_doing(|mut stop| async move {
+                let _ = stop.changed().await;
+                failed(stop).await
+            });
+            events.end().unwrap().await;
+            events.unhandled()
+        });
+        assert!(matches!(unhandled.as_deref(), Some(Unhandled::Clock(_))));
+    }
+
+    #[test]
+    fn a_loop_told_to_stop_is_read_as_stopped_once_it_has_ended() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let unhandled = runtime.block_on(async {
+            let mut events = events_doing(stopped);
+            events.end().unwrap().await;
+            events.unhandled()
+        });
+        assert!(unhandled.is_none());
     }
 
     #[test]

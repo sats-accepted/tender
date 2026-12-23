@@ -81,6 +81,7 @@ pub use tender_core::fee_rate::{MaxOnchainFeeRate, NotSatPerVb, SatPerVb, SatPer
 pub use tender_core::invoice::{DEFAULT_EXPIRY_SECS, Paid, receive_qr};
 pub use tender_core::network::{Network, NotNetwork};
 pub use tender_core::quote::{PaymentSizes, Refusal as QuoteRefusal};
+use tender_core::report;
 pub use tender_core::scan::{
     BarkAddress, CashuRequest, Found, InvoiceCurrency, Malformed, Method, ParserContract, Payable,
     RetrySet, ScanError,
@@ -169,12 +170,53 @@ pub enum StartError {
     StoreMode(StoreModeError),
 }
 
+/// Why [`Wallet::stop`] failed. An event loop that ended on an error left the event it was on
+/// unhandled, to replay at the next start.
 #[derive(Debug, thiserror::Error)]
 pub enum StopError {
-    #[error("stopping the node")]
-    Node(#[source] NodeError),
-    #[error("stopping the node: the runtime shut down")]
-    Shutdown(#[source] JoinError),
+    /// The node stopped, but the event loop had ended on an error.
+    #[error("the event loop ended on an error")]
+    Events(#[source] Arc<Unhandled>),
+    #[error("stopping the node{}", loop_ended_on(unhandled.as_deref()))]
+    Node {
+        #[source]
+        source: NodeError,
+        /// The error the event loop ended on, `None` if it stopped as told.
+        unhandled: Option<Arc<Unhandled>>,
+    },
+    #[error("stopping the node: the runtime shut down{}", loop_ended_on(unhandled.as_deref()))]
+    Shutdown {
+        #[source]
+        source: JoinError,
+        /// The error the event loop ended on, `None` if it stopped as told; a loop the shutdown
+        /// cut off reads as [`Unhandled::LoopDropped`], even if it was failing on another error.
+        unhandled: Option<Arc<Unhandled>>,
+    },
+}
+
+/// `unhandled` with its causes, for a message whose own source is another error.
+fn loop_ended_on(unhandled: Option<&Unhandled>) -> String {
+    unhandled.map_or_else(String::new, |unhandled| {
+        format!(
+            " (the wallet's event loop had ended on: {})",
+            report::causes(unhandled)
+        )
+    })
+}
+
+impl StopError {
+    /// What a stop came to, from the node's stop and the error the event loop ended on.
+    fn of(
+        stopped: Result<Result<(), NodeError>, JoinError>,
+        unhandled: Option<Arc<Unhandled>>,
+    ) -> Result<(), Self> {
+        match (stopped, unhandled) {
+            (Err(source), unhandled) => Err(Self::Shutdown { source, unhandled }),
+            (Ok(Err(source)), unhandled) => Err(Self::Node { source, unhandled }),
+            (Ok(Ok(())), None) => Ok(()),
+            (Ok(Ok(())), Some(unhandled)) => Err(Self::Events(unhandled)),
+        }
+    }
 }
 
 /// The network as LDK Node and `bitcoin` name it, such as for a `VssStoreBuilder`.
@@ -849,22 +891,21 @@ impl Wallet {
     /// Ends the event loop, and waits until it has, then stops the node. When started on a local
     /// data dir, that directory stays locked until the process ends.
     ///
-    /// Once the node has fail-stopped it answers `StopError::Node(NodeError::NotRunning)` without
+    /// Once the node has fail-stopped it answers [`StopError::Node`] with `NotRunning` without
     /// waiting: the node's own stop runs on, detached, and nothing reports when it ends, so a
     /// host has no signal that the old node's work is done before it builds on the same store.
     ///
     /// # Errors
     ///
-    /// LDK Node fails to stop, it has fail-stopped, or the runtime shuts down first.
+    /// The event loop ended on an error, before or while it was told to stop; LDK Node fails to
+    /// stop or has fail-stopped; or the runtime shuts down first. Each failure of the node's
+    /// stop, a fail-stop's included, also carries how the loop ended.
     pub async fn stop(mut self) -> Result<(), StopError> {
         let Some(shutting_down) = self.shut_down() else {
             return Ok(());
         };
-        let stopped = joined(shutting_down)
-            .await
-            .and_then(|stopped| stopped)
-            .map_err(StopError::Shutdown)?;
-        stopped.map_err(StopError::Node)
+        let stopped = joined(shutting_down).await.and_then(|stopped| stopped);
+        StopError::of(stopped, self.events.unhandled())
     }
 }
 
@@ -2319,7 +2360,10 @@ mod tests {
             );
             let stopped = wallet.stop().await;
             assert!(
-                matches!(stopped, Err(StopError::Node(NodeError::NotRunning))),
+                matches!(
+                    stopped,
+                    Err(StopError::Node { source: NodeError::NotRunning, unhandled: None })
+                ),
                 "{stopped:?}"
             );
         });
@@ -2604,6 +2648,222 @@ mod tests {
             failed(Some(route))
         );
         runtime.block_on(wallet.stop()).unwrap();
+    }
+
+    /// How long the test below waits on the loop, and the loop on it.
+    const HOLD: Duration = Duration::from_secs(30);
+
+    /// A store whose removal of an open invoice signals `entered`, waits up to 30 s for `release`,
+    /// then fails.
+    struct HeldRemoval {
+        memory: Arc<Memory>,
+        entered: std::sync::mpsc::Sender<()>,
+        release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl KVStoreSync for HeldRemoval {
+        fn read(&self, primary: &str, secondary: &str, key: &str) -> io::Result<Vec<u8>> {
+            self.memory.read(primary, secondary, key)
+        }
+
+        fn write(
+            &self,
+            primary: &str,
+            secondary: &str,
+            key: &str,
+            value: Vec<u8>,
+        ) -> io::Result<()> {
+            self.memory.write(primary, secondary, key, value)
+        }
+
+        fn remove(&self, primary: &str, secondary: &str, key: &str, lazy: bool) -> io::Result<()> {
+            if primary == kv::PRIMARY && secondary == kv::OPEN_INVOICES_SECONDARY {
+                self.entered.send(()).unwrap();
+                let released = self.release.lock().unwrap().recv_timeout(HOLD);
+                return Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    released.map_or("the removal was never released", |()| "the removal failed"),
+                ));
+            }
+            self.memory.remove(primary, secondary, key, lazy)
+        }
+
+        fn list(&self, primary: &str, secondary: &str) -> io::Result<Vec<String>> {
+            self.memory.list(primary, secondary)
+        }
+    }
+
+    impl PaginatedKVStoreSync for HeldRemoval {
+        fn list_paginated(
+            &self,
+            primary: &str,
+            secondary: &str,
+            page_token: Option<PageToken>,
+        ) -> io::Result<PaginatedListResponse> {
+            self.memory.list_paginated(primary, secondary, page_token)
+        }
+    }
+
+    #[test]
+    fn a_loop_that_fails_mid_event_once_told_to_stop_fails_the_stop_with_its_error() {
+        let esplora = StubEsplora::start();
+        let settings = Settings {
+            esplora_url: esplora.url().parse().unwrap(),
+            log: LogSink::Facade,
+            rgs_url: "http://127.0.0.1:1".parse().unwrap(),
+            ..settings()
+        };
+        let payment_hash = PaymentHash([0xdd; 32]);
+        let (entered, entering) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let store = Arc::new(HeldRemoval {
+            memory: Arc::new(Memory::default()),
+            entered,
+            release: std::sync::Mutex::new(released),
+        });
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+        let stopped = runtime.block_on(async move {
+            let wallet = Wallet::start_with_store(
+                &settings,
+                vector(),
+                PaginatedKVStoreSyncWrapper(store),
+                handle,
+                unexpected_fail_stop,
+            )
+            .await
+            .unwrap();
+            let deadline = wallet.events.reserve_deadline().await.unwrap();
+            deadline.send(payment_hash, Duration::ZERO);
+            tokio::task::spawn_blocking(move || entering.recv_timeout(HOLD))
+                .await
+                .unwrap()
+                .expect("the loop never began removing the open invoice");
+            let mut stopping = std::pin::pin!(wallet.stop());
+            tokio::select! {
+                biased;
+                _ = &mut stopping => panic!("stopped while the loop was mid-event"),
+                () = std::future::ready(()) => {}
+            }
+            release.send(()).unwrap();
+            stopping.await
+        });
+        assert!(
+            matches!(
+                &stopped,
+                Err(StopError::Events(unhandled))
+                    if matches!(&**unhandled, Unhandled::Expiry { payment_hashes, .. }
+                        if payment_hashes == &[payment_hash])
+            ),
+            "{stopped:?}"
+        );
+    }
+
+    #[test]
+    fn a_stop_reports_the_loop_error_alone_once_the_node_stopped() {
+        let unhandled = Arc::new(Unhandled::LoopDropped);
+        assert!(matches!(
+            StopError::of(Ok(Ok(())), Some(Arc::clone(&unhandled))),
+            Err(StopError::Events(events)) if Arc::ptr_eq(&events, &unhandled)
+        ));
+        assert!(StopError::of(Ok(Ok(())), None).is_ok());
+    }
+
+    #[test]
+    fn a_failed_node_stop_carries_how_the_loop_ended() {
+        let unhandled = Arc::new(Unhandled::LoopDropped);
+        assert!(matches!(
+            StopError::of(Ok(Err(NodeError::NotRunning)), Some(Arc::clone(&unhandled))),
+            Err(StopError::Node { source: NodeError::NotRunning, unhandled: Some(events) })
+                if Arc::ptr_eq(&events, &unhandled)
+        ));
+        assert!(matches!(
+            StopError::of(Ok(Err(NodeError::NotRunning)), None),
+            Err(StopError::Node {
+                source: NodeError::NotRunning,
+                unhandled: None
+            })
+        ));
+        assert!(matches!(
+            StopError::of(Err(cancelled()), Some(Arc::clone(&unhandled))),
+            Err(StopError::Shutdown { source, unhandled: Some(events) })
+                if source.is_cancelled() && Arc::ptr_eq(&events, &unhandled)
+        ));
+        assert!(matches!(
+            StopError::of(Err(cancelled()), None),
+            Err(StopError::Shutdown {
+                unhandled: None,
+                ..
+            })
+        ));
+    }
+
+    /// A loop error with a cause of its own, which a message must keep.
+    fn event_unhandled() -> Arc<Unhandled> {
+        Arc::new(Unhandled::EventHandled(NodeError::PersistenceFailed))
+    }
+
+    #[test]
+    fn a_loop_error_alone_is_reported_with_its_causes() {
+        assert_eq!(
+            report::causes(&StopError::Events(event_unhandled())),
+            format!(
+                "the event loop ended on an error: marking an event of the node's handled: {}",
+                NodeError::PersistenceFailed
+            )
+        );
+    }
+
+    #[test]
+    fn a_failed_node_stop_is_reported_with_the_causes_of_both_errors() {
+        let failed = |unhandled| {
+            report::causes(&StopError::Node {
+                source: NodeError::NotRunning,
+                unhandled,
+            })
+        };
+        assert_eq!(
+            failed(Some(event_unhandled())),
+            format!(
+                "stopping the node (the wallet's event loop had ended on: marking an event of the \
+                 node's handled: {}): {}",
+                NodeError::PersistenceFailed,
+                NodeError::NotRunning
+            )
+        );
+        assert_eq!(
+            failed(None),
+            format!("stopping the node: {}", NodeError::NotRunning)
+        );
+    }
+
+    #[test]
+    fn a_stop_the_runtime_cut_off_is_reported_with_the_causes_of_both_errors() {
+        let cut_off = |unhandled| {
+            let source = cancelled();
+            let cause = source.to_string();
+            let error = StopError::Shutdown { source, unhandled };
+            (report::causes(&error), cause)
+        };
+        let (reported, cause) = cut_off(Some(event_unhandled()));
+        assert_eq!(
+            reported,
+            format!(
+                "stopping the node: the runtime shut down (the wallet's event loop had ended on: \
+                 marking an event of the node's handled: {}): {cause}",
+                NodeError::PersistenceFailed
+            )
+        );
+        let (reported, cause) = cut_off(None);
+        assert_eq!(
+            reported,
+            format!("stopping the node: the runtime shut down: {cause}")
+        );
     }
 
     #[test]

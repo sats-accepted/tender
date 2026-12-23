@@ -84,6 +84,15 @@ are in spec 06.
   exits. A signal while it starts stops the node once it has started. A
   second signal while it starts or stops exits at once, as a kill (spec 04,
   Failure Modes).
+- `Wallet::stop` reports how the event loop ended along with its own
+  result, as a stop ends the only handle that could read it. It succeeds
+  only if the loop stopped as told and the node stopped. A loop that ended
+  on an error, before the stop or on the event it was handling when told to
+  stop, fails it with that error, and a failure of the node's own stop
+  carries it too, so neither hides the other. An event of the node's that
+  the loop left unhandled replays at the next start, and that start's repair
+  takes up an expiry the loop left. The daemon writes the failure to stderr
+  and exits 1.
 - When the node fail-stops (Failure Modes), the daemon writes the cause to
   stderr in one write and exits with code 74, sysexits' `EX_IOERR`, which
   neither an ordinary error (1) nor a panic (101) uses. It drains nothing:
@@ -751,6 +760,7 @@ failures in spec 06, Failure Modes.
 | A send whose record an older version lost, once LDK has pruned its payment | If it succeeded, the balance dropped and no send shows. A retry begins a new send; while LDK still tracks the payment, the retry is refused, or the send recorded succeeded if LDK lists it fulfilled. A send refused as a duplicate at its hand-off whose reservation then fails to clear can reach this case at a later start | If it succeeded, the payee's; a retry that settles pays the payee twice, and only the payee can return the second (Evidence) |
 | A failed record an older version wrote over a succeeded send, once LDK has pruned its payment | A retry begins a new attempt | If it settles, the payee holds both payments (Evidence) |
 | A pending record an older version left, whose success it consumed | The send shows pending forever. A retry is a `409` to it and `tender pay` following it never ends. A new invoice, with a new hash, recovers | Unaffected by the record: the payee has what settled |
+| The event loop ends on an error (spec 04, Failure Modes) | `/events` answers `503` while the node runs on, and the daemon keeps serving until a signal stops it. It then names the loop's error on stderr and exits 1, even if the node stops cleanly. The next start takes up what the loop left (Processes) | Unaffected |
 | The node fail-stops (a payment-store call on a send's path, or a write of the wallet's lock records, had an unknown outcome; spec 03) | Every send answers `503 fail-stopped`, then the daemon exits 74 (Processes) and every connection drops without a response; a dropped `POST` does not say whether its send reached LDK, so the client reads it after the restart, and a retry finds its record. The restart recovers; a persistent fault crash-loops until the store is fixed (spec 04, Failure Modes) | A send LDK never received: the wallet's, with nothing sent. One that settled: the payee's, even if its success failed to record. One unresolved: in its HTLC until it resolves after the restart. A refund awaiting its invoice: the wallet's, until the restarted node fails it again |
 | A send's rollback write fails as LDK refuses it | The node fail-stops (row above); the restart releases the reservation, or finds the send failed, and a client reads it failed. A failed event publish after the write instead answers `500 record-failed` with the send recorded failed. After a panic in the send that the request catches instead, the node runs on, and a retry is a `409` to the stranded reservation until the next start | The wallet's; nothing was sent |
 | A store that breaks spec 04's host clause loses, after the restart, a write a fail-stop left visible | A lost failure write leaves a send pending forever with nothing in LDK, as for an older version's pending record; a lost success repair returns the send to failed, so a retry once LDK has pruned it pays again. On SQLite this is an assumption, not demonstrated (spec 04, Evidence) | A lost reservation: the wallet's, nothing sent. A second payment: the payee's |

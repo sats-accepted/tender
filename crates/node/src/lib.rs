@@ -240,7 +240,7 @@ fn config(settings: &Settings, storage_dir_path: Option<&NetworkDir>) -> Config 
         storage_dir_path: storage_dir_path.map_or_else(String::new, ToString::to_string),
         network: ldk_network(settings.network),
         listening_addresses: None,
-        trusted_peers_0conf: lsp.clone(),
+        trusted_peers_0conf: lsp,
         // Spec 00, Zero confirmations: the LSP's splices lock at once, the wallet's own after a
         // confirmation, bumpable until then (spec 03).
         inbound_splice_min_depth: Some(0),
@@ -255,9 +255,11 @@ fn config(settings: &Settings, storage_dir_path: Option<&NetworkDir>) -> Config 
         lsps2_max_total_lsp_fee_limit_msat: settings.max_liquidity_fee.total.map(|total| total.0),
         our_to_self_delay: Some(settings.our_to_self_delay.blocks()),
         anchor_channels_config: AnchorChannelsConfig {
-            trusted_peers_no_reserve: lsp,
+            // Spec 00, Channel type: LDK Node never broadcasts the wallet's own close of a channel
+            // with a peer listed here, whatever coins the wallet has.
+            trusted_peers_no_reserve: Vec::new(),
+            per_channel_reserve_sats: 0,
             enable_zero_fee_commitments: true,
-            ..AnchorChannelsConfig::default()
         },
         ..Config::default()
     }
@@ -1010,10 +1012,13 @@ mod tests {
     #[test]
     fn no_on_chain_reserve_is_held_for_the_lsp() {
         let anchors = config(&settings(), None).anchor_channels_config;
-        assert_eq!(
-            anchors.trusted_peers_no_reserve,
-            vec![settings().lsp.node_id]
-        );
+        assert_eq!(anchors.per_channel_reserve_sats, 0);
+    }
+
+    #[test]
+    fn a_close_of_the_channel_is_not_left_to_the_lsp_to_confirm() {
+        let anchors = config(&settings(), None).anchor_channels_config;
+        assert_eq!(anchors.trusted_peers_no_reserve, Vec::new());
     }
 
     #[test]

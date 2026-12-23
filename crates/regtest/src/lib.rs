@@ -461,6 +461,15 @@ impl Project {
         })
     }
 
+    /// Kills `service`'s container, which stays down.
+    ///
+    /// # Errors
+    ///
+    /// Docker fails.
+    pub fn stop(&self, service: &str) -> Result<(), Error> {
+        self.compose(&["stop", "-t", "0", service]).map(drop)
+    }
+
     /// Mines `blocks` to the harness's own wallet.
     ///
     /// # Errors
@@ -483,6 +492,15 @@ impl Project {
         self.bitcoin_cli(&["createwallet", "harness"])?;
         self.mine(101)?;
         let tip = self.bitcoin_cli(&["getblockcount"])?;
+        self.esplora_at(&tip)
+    }
+
+    /// Waits until the Esplora server serves the block at height `tip` as its last.
+    ///
+    /// # Errors
+    ///
+    /// The server does not catch up within a minute.
+    pub fn esplora_at(&self, tip: &str) -> Result<(), Error> {
         let esplora = self.port("esplora", 3002)?;
         until(
             "the Esplora server to serve bitcoind's tip",

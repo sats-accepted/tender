@@ -161,16 +161,20 @@ its 1.0.
   selects them until the splice confirms or is abandoned. No other open,
   splice or on-chain send may spend a reserved coin, and the reservation
   survives a restart. A coin spent twice by accident does the same damage as
-  one spent twice on purpose (Failure Modes).
+  one spent twice on purpose (Failure Modes). The one exception is the
+  wallet's own force-close, which may spend a coin reserved for its splice
+  until that splice's transaction is broadcast: a close does not wait for a
+  splice still being negotiated (Evidence).
 
 ### What the defaults trust
 
 The LSP never holds the user's keys, and is trusted for liveness and
 liquidity. The defaults also trust it, and others, in the ways below, and
-six of them put funds at stake (Failure Modes): until the LSP's open or
+seven of them put funds at stake (Failure Modes): until the LSP's open or
 splice confirms, it could double-spend the funding and take what the
 channel holds; with no fee reserve, a received payment it does not
-settle can expire into its hands; if the wallet stays offline past
+settle can expire into its hands, as it can when the LSP operator's chain
+source does not relay the wallet's close; if the wallet stays offline past
 `our_to_self_delay`, the LSP could broadcast a revoked state and claim the
 channel before the wallet penalizes it; on VSS under default
 `TakeoverOnStart`, a second concurrent or thawed instance can broadcast a
@@ -188,11 +192,12 @@ cost of trusting less, are inferred from that section, not specified:
 | --- | --- | --- | --- |
 | The LSP does not double-spend its open before it confirms, with the amount received at stake | Accepted at zero confirmations | The first receive waits for the open to confirm | Zero confirmations |
 | The LSP does not double-spend its splice before it confirms, with the whole channel balance at stake | Locked at zero confirmations | A receive that needs a splice waits for it to confirm | Zero confirmations |
-| Someone with coins confirms a force-close, with a received payment the LSP does not settle at stake | The wallet keeps no fee reserve | Coins held on chain, outside the balance | Channel type |
+| The LSP confirms a force-close when the wallet has no coins to, with a received payment the LSP does not settle at stake | The wallet keeps no fee reserve | Coins held on chain, outside the balance | Channel type |
 | The LSP does not broadcast a revoked state while the wallet is offline longer than ~10 days, with the channel balance at stake | `our_to_self_delay` of 1,440 blocks (equal to the LSP's `max_client_to_self_delay`) | Longer lockup for the LSP on a force-close; raising `our_to_self_delay` past the LSP's `max_client_to_self_delay` makes the wallet refuse receives needing inbound liquidity | Liquidity |
 | No second active or thawed instance broadcasts a revoked commitment before hitting a refused VSS write or renewal, with the channel balance at stake | `TakeoverOnStart` on VSS (serverless-safe; enforces one valid writer, not one running process) | Every device sharing the store configured with a persistent local `device_id` (`DeviceId` policy) or `Strict` policy (requiring explicit `--force-takeover <epoch>` after every unclean stop) | spec 05, Acquisition, lease policy and handoff |
 | The VSS server does not roll back channel state, with the channel balance at stake (when an offline HTLC timeout broadcasts before reconnecting or when the LSP colludes with the VSS operator) | Stateless VSS with no local freshness cell | A local durable `FreshnessCell` (non-volatile storage, app storage, or a file on disk), or a local SQLite store | spec 06, Default stateless mode and its hard limit |
 | The snapshot server's view of the network | Routes from a Rapid Gossip Sync snapshot | A cold start waits for gossip from peers | Routing |
+| The chain source relays the wallet's force-close and reports blocks and fees truthfully, with a received payment the LSP does not settle, the channel balance if the LSP publishes a revoked state, and the wallet's coins on chain at stake | The LSP operator's Esplora server | A Bitcoin Core and an Esplora server of the user's own | Boundaries |
 | The chain source keeps the scripts, transactions and outputs the wallet watches private | The LSP operator's Esplora server | A Bitcoin Core and an Esplora server of the user's own | Boundaries |
 
 Which of these become settings, and on which surfaces, is open (Open
@@ -201,13 +206,21 @@ Questions).
 ### Channel type: zero-fee commitments
 
 - The channel uses zero-fee commitments: the commitment transaction pays no
-  fee and carries a keyless pay-to-anchor output, so whoever has coins can
-  get it confirmed by spending that output in a child transaction. Neither
-  side ever proposes a commitment feerate, so the two cannot disagree on one.
+  fee and carries a keyless pay-to-anchor output, so whoever holds the
+  commitment and has coins can get it confirmed by spending that output in a
+  child transaction. Neither side ever proposes a commitment feerate, so the
+  two cannot disagree on one.
 - The wallet holds on-chain coins only until they splice into the channel
-  (spec 03), and keeps none as a fee reserve. It relies on the LSP, or anyone
-  else holding coins, to get a force-close confirmed. This is the same trust
-  Phoenix users place in their LSP.
+  (spec 03), and keeps none as a fee reserve. With none, it relies on the LSP
+  to get a force-close confirmed, the same trust Phoenix users place in their
+  LSP.
+- When the wallet closes the channel itself, any confirmed coins it has pay
+  for the child, and it broadcasts the commitment and the child together.
+  With too few it broadcasts neither, so nobody else sees the commitment to
+  pay for it. It keeps trying while it runs, across restarts too, so a
+  deposit made later gets the close out once it has confirmed, the wallet has
+  synced it, and it covers LDK's target rate as it has risen by then
+  (Evidence).
 
 ### One balance
 
@@ -232,6 +245,11 @@ Questions).
   silently. The refusal names the limit, and the quote wherever there is
   one. An on-chain send may name its own fee rate instead (spec 03,
   Fee rate).
+- The fees of the wallet's own force-close and of its claims on that close's
+  payments are the exception: only the coins the wallet has on chain and
+  LDK's target rate bound them. The target starts at the fee estimate, rises
+  while the close is unconfirmed until it is 5 times the estimate, and never
+  falls when the estimate does (Evidence, Open Questions).
 - Each limit has a default in the library, and the user can override it;
   none has to be set. A default lets ordinary payments through and refuses
   a quote far above what the market charges. Each value below names its
@@ -455,8 +473,12 @@ it. The last column was checked on the date in Evidence.
 
 | Failure | What the user sees | Who holds the funds |
 |---|---|---|
-| LSP offline, no payments pending | Cannot send or receive; the balance is still shown | The wallet's. It can broadcast its commitment, but with no coins of its own it needs someone to pay for the child transaction before the commitment confirms. Nothing is at risk while it waits |
-| LSP goes silent after the wallet revealed the preimage of a payment it received | The payment shows as received but the channel stops updating | At risk: the LSP can wait for the payment's expiry and claim it on chain, and the wallet cannot confirm its own commitment and claim first without coins for the child transaction (Open Questions) |
+| LSP offline, no payments pending | Cannot send or receive; the balance is still shown | The wallet's. Nothing is at risk while it waits, and nothing closes the channel |
+| LSP goes silent after the wallet revealed the preimage of a payment it received | The payment shows as received but the channel stops updating | At risk: the LSP can wait for the payment's expiry and claim it on chain. To claim it first the wallet has to be running, with confirmed coins it has synced that cover both its commitment and its claim at LDK's target rate (Open Questions) |
+| The wallet closes the channel with too few confirmed coins for the child at LDK's target rate | The close waits, though the coins might pay a lower rate; a large enough deposit gets it out once it confirms | The wallet's, but for a payment it has claimed that expires first, as in the row above |
+| The wallet closes the channel while fees are high, or its close stays unconfirmed for many blocks | The close and its claims confirm at LDK's target rate, up to 5 times the estimate and over the on-chain fee-rate limit | The wallet's, less a fee that can take every coin it has on chain; the channel's balance pays none of it |
+| The LSP goes silent and so does the chain source its operator runs: it drops the wallet's close, hides new blocks or inflates the fee estimates | The close stays unconfirmed however many coins the wallet has, or pays far more than it needs to | The wallet's, but for a payment it has claimed that expires first, which the LSP can then claim. A chain source of the user's own avoids it (What the defaults trust) |
+| The wallet starts on a stale store (a rolled-back server or a restored backup, spec 06) that holds a sent payment at least 3 blocks past its expiry, or a received one it has claimed that expires within 36 blocks or has expired | The wallet closes the channel on a revoked commitment, and broadcasts it at once if it has confirmed coins. With none, the close is saved, across restarts, and goes out if a deposit confirms while the channel's funding is still unspent. An honest LSP the wallet reaches closes on its latest state, and once that confirms a deposit sends nothing, so with no coins at the start the loss takes an LSP that is unreachable, holds its close back or cannot get it confirmed (Evidence) | The LSP can claim the whole channel balance once the revoked commitment confirms. If the LSP's close confirms instead, the wallet is paid its balance |
 | LSP quotes over the liquidity-fee limit | The receive is refused before an invoice exists, with the cheapest quote's fee for the amount, the limit, and the payment sizes the LSP serves | Nothing moved |
 | The amount is outside every quote's payment-size range | The receive is refused before an invoice exists, with the payment sizes the LSP serves; no quote has a fee for the amount | Nothing moved |
 | The invoice would outlast every quote that serves the amount | The receive is refused before an invoice exists, with the longest expiry those quotes allow | Nothing moved |
@@ -476,7 +498,7 @@ it. The last column was checked on the date in Evidence.
 | Third party spams dust to one of the wallet's on-chain addresses | The on-chain wallet's sync asks by script and pages through that address's whole history, 25 transactions a request, from the first page on every sync; once that takes longer than LDK Node's 60 s on-chain sync timeout, every on-chain sync fails (inference). The Lightning sync asks by transaction and outpoint and is unaffected (Evidence) | Unaffected; the on-chain view and `synced_at` stop advancing while on-chain syncs fail |
 | LSP double-spends a zero-confirmation open | The new channel and the payment received through it disappear | The LSP. This is the trust the wallet places in it, and the reason it is placed in the LSP only |
 | LSP double-spends its input to a zero-confirmation splice, on purpose or because it reused a coin it had not reserved | The splice never confirms. The old funding output is still unspent, but the wallet's commitments on it were revoked by the updates made after the splice locked, so the channel can only be closed by the LSP or on a revoked state | The LSP can take the whole channel balance, not only what the splice added (inference from how splicing reuses commitment numbers; not traced in LDK's code) |
-| The wallet broadcasts a revoked state | Nothing; only a buggy or malicious wallet does this | The LSP claims the state's outputs with the revocation key. With no reserve the wallet's side of that state may be empty, so the wallet risks nothing by trying: this is the risk the LSP accepts for its clients |
+| The wallet broadcasts a revoked state | Nothing; only a buggy or malicious wallet does this, or one on a stale store (above) | The LSP claims the state's outputs with the revocation key. With no reserve the wallet's side of that state may be empty, so the wallet risks nothing by trying: this is the risk the LSP accepts for its clients. On a stale store that side can be the whole channel balance (above) |
 | RGS snapshot unavailable | Sends route on the last snapshot applied. On a cold start a send routes on the invoice's route hints alone, and one they do not reach is refused, naming the RGS server and why the sync failed (Routing) | Unaffected |
 | Wallet state lost, seed kept | See Open Questions | See Open Questions |
 
@@ -1725,6 +1747,62 @@ read on 2026-11-22 or later say so.
   `allows_our_to_self_delay` with `Error::LiquidityToSelfDelayTooHigh`
   (`src/liquidity/client/lsps2/mod.rs:505-512`, `src/error.rs:141`).
 
+- Read 2026-12-23, at LDK Node `5bad9b7` on rust-lightning `b050555cf`. LDK
+  Node drops `BumpTransactionEvent::ChannelClose`, the only way a zero-fee
+  commitment is broadcast, for a peer in `trusted_peers_no_reserve`
+  (`src/event.rs:3741-3757`), whose documentation says "we won't take any
+  action to get the required channel closing transactions confirmed
+  ourselves" (`src/config.rs:559-568`). For any other peer it spends "*any*
+  on-chain funds available", and the reserve it holds back is
+  `per_channel_reserve_sats` for each channel (`src/config.rs:569-587`,
+  `src/lib.rs:3870-3901`), 25,000 sat unless set. Inference: an empty list
+  and a value of 0 hold no reserve and still get a close out. The coins it
+  offers include locked ones, as a close "may not wait for a funding that is
+  still being negotiated", and must be confirmed and unspent
+  (`src/wallet/mod.rs:3500-3511`). BDK counts a coin as spent once a
+  transaction the wallet has synced spends it, confirmed or not (bdk
+  `1028b3f`, `crates/chain/src/tx_graph.rs:1275-1285`). ldk-node#1219
+  reports the dropped close, and ldk-server#322 lets an operator set the
+  per-channel reserve.
+- Read 2026-12-23, at rust-lightning `b050555cf`, under `lightning/src/`
+  unless the path names another crate. A close of a channel with an anchor
+  is handed over as that event (`chain/onchaintx.rs:711-725`). The
+  commitment and its child are broadcast in one call
+  (`events/bump_transaction/mod.rs:539-545`), and neither is when coin
+  selection fails at the target rate on a zero-fee commitment
+  (`:401-418`). The child may weigh at most 1,000 vB (`:392`,
+  `ln/chan_utils.rs:103`), so many small coins can fail where one of their
+  total would not. The event is raised again when a sync sees a new tip
+  (`chain/package.rs:1512-1518`), at start and every 30 s
+  (`lightning-background-processor/src/lib.rs:1016-1017`, `:169`,
+  `:1376-1382`), from a claim saved with the channel monitor
+  (`chain/onchaintx.rs:385-389`). The target is LDK Node's 6-block estimate
+  while either side's current or previous commitment holds a payment, or a
+  revoked one is on chain, and its 12-block one otherwise
+  (`chain/channelmonitor.rs:3485-3515`, LDK Node
+  `src/fee_estimator.rs:104-111`). A bump over an estimate that has not risen
+  adds 25%, to at most 5 times the estimate at that step, and never lowers
+  the target (`chain/package.rs:1592-1622`). LDK Node holds each estimate to
+  2,000 sat/vB (`src/fee_estimator.rs:17-22`), so the target can reach 10,000
+  sat/vB. Inference: the target rises while the wallet has no coins and
+  nothing is broadcast.
+- Inference from the two entries above: once the wallet has synced the
+  child, the coin it spends is no longer offered, so a wallet with no other
+  confirmed coin can neither raise the close's fee nor send it again.
+- Read 2026-12-23, at rust-lightning `b050555cf`, under `lightning/src/`. A
+  channel monitor closes the channel on its own commitment for a sent payment
+  3 blocks past its expiry, or a received one whose preimage it holds from
+  36 blocks before it on, and not once a spend of the funding has confirmed
+  (`chain/channelmonitor.rs:326, 339, 6481-6541`). The channel manager then
+  drops the channel (`ln/channelmanager.rs:14738-14766`), answers the peer's
+  `channel_reestablish` for it with an invalid one "to force channel closure"
+  (`:14241-14264`), and an LDK peer closes on that
+  (`ln/channel.rs:11164-11169`). `panic_on_stale_state` needs the channel
+  still present (`:11172-11188`). A claim on an output that another
+  transaction spent is dropped after the reorg delay
+  (`chain/onchaintx.rs:1099-1122`). Inference: a close queued from a stale
+  store loses to the honest LSP's own once that confirms.
+
 ## Open Questions
 
 - **The LSP's patches.** The splice branch of the LSPS2 service, which
@@ -1753,6 +1831,25 @@ read on 2026-11-22 or later say so.
   amount. The wallet makes no offers yet. Settled before it does, by a
   proportional cap in LDK Node beside the total, as jkczyz proposed in
   ldk-node#999.
+- **A limit on what the wallet's own close pays.** Holding the close back
+  over the on-chain fee-rate limit would leave the balance in the channel,
+  so the limit should cap the rate and the close go out at it. Settled by an
+  LDK Node setting that caps the rate of the close and its claims, and by
+  whether a claimed payment about to expire may cost more than the limit.
+- **A close with too few coins for LDK's target rate.** LDK broadcasts
+  nothing, though the coins might pay a rate that confirms. Settled by a
+  rust-lightning change that pays the highest rate the coins allow, less what
+  a claimed payment's own claim will need.
+- **Raising the fee of a close with one coin.** Once the wallet has synced
+  the close's child, the coin the child spends is no longer offered, so a
+  wallet with no other confirmed coin cannot raise the fee or send the close
+  again (Evidence, an inference). Settled by an LDK Node change that offers a
+  pending child's own coin to its replacement, for the close and its claims
+  alike.
+- **A close from a stale store.** Nothing holds back a close queued from a
+  rolled-back or restored store once the wallet has coins (Failure Modes).
+  Settled, before mainnet, by whether the wallet pays for a close only from a
+  store it can show is fresh (spec 06).
 - **Claiming a received payment without coins.** If the LSP goes silent
   holding a payment the wallet has claimed, the wallet must confirm its
   commitment and its HTLC-success transaction before the payment's expiry.

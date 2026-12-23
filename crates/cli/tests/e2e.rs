@@ -12,9 +12,10 @@
 //! which a send above the channel's opening value, refused before, succeeds. A deposit
 //! too small for its fee waits, reported once by `splice_in_held`, until a second makes a splice of
 //! both worth it, and one while the fee estimate is over the wallet's limit waits and is reported
-//! with the estimate and the limit. An LSP withholding more than it quoted is not driven. Through
-//! `tender web`, a page's session receives, and its link presented again closes it; no route of
-//! the bridge sends.
+//! with the estimate and the limit. With the LSP gone and a payment past its expiry, the wallet's
+//! own close reaches the chain, paid for by the coins it has or by a deposit made after a restart.
+//! An LSP withholding more than it quoted is not driven. Through `tender web`, a page's session
+//! receives, and its link presented again closes it; no route of the bridge sends.
 
 use std::cell::Cell;
 use std::collections::{BTreeSet, VecDeque};
@@ -49,9 +50,15 @@ struct Wallet {
     daemon: Running,
     dirs: Dirs,
     log: PathBuf,
-    lsp_id: String,
+    lsp: Lsp,
     rgs_url: String,
     runtime: tokio::runtime::Runtime,
+}
+
+/// Where the wallet reaches the LSP, read while the LSP runs: Docker names no port of a stopped one.
+struct Lsp {
+    address: String,
+    node_id: String,
 }
 
 /// The daemon's data dir and its socket's dir, removed on drop.
@@ -103,7 +110,11 @@ impl Wallet {
             let stderr = String::from_utf8_lossy(&fs::read(&log)?).into_owned();
             return Err(format!("tenderd init exited {init}: {stderr}").into());
         }
-        let daemon = start(project, lsp_id, rgs_url, &dirs, &log, limits)?;
+        let lsp = Lsp {
+            address: project.port("lsp", 9735)?.to_string(),
+            node_id: lsp_id.to_owned(),
+        };
+        let daemon = start(project, &lsp, rgs_url, &dirs, &log, limits)?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -111,7 +122,7 @@ impl Wallet {
             daemon,
             dirs,
             log,
-            lsp_id: lsp_id.to_owned(),
+            lsp,
             rgs_url: rgs_url.to_owned(),
             runtime,
         })
@@ -132,7 +143,7 @@ impl Wallet {
         }
         self.daemon = start(
             project,
-            &self.lsp_id,
+            &self.lsp,
             &self.rgs_url,
             &self.dirs,
             &self.log,
@@ -153,7 +164,7 @@ impl Wallet {
         let _ = fs::remove_file(&self.dirs.socket);
         self.daemon = spawn_tenderd(
             project,
-            &self.lsp_id,
+            &self.lsp,
             &self.rgs_url,
             &self.dirs,
             stderr,
@@ -424,7 +435,7 @@ const TENDERD_VAR: &str = "TENDER_E2E_TENDERD";
 /// stderr to `stderr`, with `limits` in its environment.
 fn spawn_tenderd(
     project: &Project,
-    lsp_id: &str,
+    lsp: &Lsp,
     rgs_url: &str,
     dirs: &Dirs,
     stderr: Stdio,
@@ -438,8 +449,8 @@ fn spawn_tenderd(
                 "TENDER_ESPLORA_URL",
                 format!("http://{}", project.port("esplora", 3002)?),
             )
-            .env("TENDER_LSP_ADDRESS", project.port("lsp", 9735)?.to_string())
-            .env("TENDER_LSP_NODE_ID", lsp_id)
+            .env("TENDER_LSP_ADDRESS", &lsp.address)
+            .env("TENDER_LSP_NODE_ID", &lsp.node_id)
             .env("TENDER_RGS_URL", rgs_url)
             .env("TENDER_ONCHAIN_SYNC_INTERVAL_SECS", "10")
             .env("TENDER_SOCKET", &dirs.socket)
@@ -453,14 +464,14 @@ fn spawn_tenderd(
 /// logging to `log`, with `limits` in its environment, and waits until it serves its socket.
 fn start(
     project: &Project,
-    lsp_id: &str,
+    lsp: &Lsp,
     rgs_url: &str,
     dirs: &Dirs,
     log: &Path,
     limits: &[(&str, &str)],
 ) -> Result<Running, Box<dyn Error>> {
     let stderr = fs::OpenOptions::new().append(true).open(log)?;
-    let mut daemon = spawn_tenderd(project, lsp_id, rgs_url, dirs, stderr.into(), limits)?;
+    let mut daemon = spawn_tenderd(project, lsp, rgs_url, dirs, stderr.into(), limits)?;
     serving(&mut daemon, dirs, log)?;
     Ok(daemon)
 }
@@ -1133,6 +1144,162 @@ fn balance_once(
         }
         thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// LDK's default `our_to_self_delay`, which the LSP asks of the wallet.
+const TO_SELF_DELAY: u32 = 144;
+
+/// The wallet's one channel, as its API lists it.
+fn the_api_channel(wallet: &Wallet) -> Result<tender_api::Channel, Box<dyn Error>> {
+    let listed: tender_api::Channels = wallet.api_get("/channels")?;
+    let [channel] = <[tender_api::Channel; 1]>::try_from(listed.channels)
+        .map_err(|channels| format!("the wallet lists {channels:?}"))?;
+    Ok(channel)
+}
+
+/// Mines past the expiry of the payment the wallet's channel holds, until the wallet closes the
+/// channel. The LSP must be stopped, or it fails the payment back.
+fn mine_until_the_wallet_closes(project: &Project, wallet: &Wallet) -> Result<(), Box<dyn Error>> {
+    // LDK closes 3 blocks (`LATENCY_GRACE_PERIOD_BLOCKS`) past an expiry of at most 1,008
+    // (`DEFAULT_MAX_TOTAL_CLTV_EXPIRY_DELTA`).
+    const CHUNK: u32 = 100;
+    for _ in 0..=1_011 / CHUNK {
+        project.mine(CHUNK)?;
+        let tip = project.bitcoin_cli(&["getblockcount"])?;
+        project.esplora_at(&tip)?;
+        let mined = wallet.api_get::<tender_api::Balance>("/balance")?;
+        balance_once(wallet, u64::MAX, "a sync of the mined blocks", |balance| {
+            balance.lightning_synced_at > mined.lightning_synced_at
+        })?;
+        let listed: tender_api::Channels = wallet.api_get("/channels")?;
+        if listed.channels.is_empty() {
+            return Ok(());
+        }
+    }
+    Err("the wallet never closed its channel".into())
+}
+
+/// Whether the mempool holds a spend of `channel`'s funding, with a child beside it.
+fn close_in_mempool(
+    project: &Project,
+    channel: &tender_api::Channel,
+) -> Result<bool, tender_regtest::Error> {
+    let funding = serde_json::json!([{
+        "txid": channel.funding_txid,
+        "vout": channel.funding_vout,
+    }]);
+    let spend = project.bitcoin_cli(&["gettxspendingprevout", &funding.to_string()])?;
+    Ok(spend.contains("spendingtxid")
+        && project
+            .bitcoin_cli(&["getmempoolinfo"])?
+            .contains("\"size\": 2"))
+}
+
+/// The wallet's `closing` part once its own close, in the mempool, confirms in the next block:
+/// what `open` had to spend, until the LSP's `to_self_delay` has passed.
+fn assert_the_close_confirms(
+    project: &Project,
+    wallet: &Wallet,
+    owned_msat: u64,
+    channel: tender_api::Channel,
+    open: &tender_api::Balance,
+) -> Result<(), Box<dyn Error>> {
+    project.mine(1)?;
+    let confirmed: u32 = project.bitcoin_cli(&["getblockcount"])?.parse()?;
+    let closing = balance_once(wallet, owned_msat, "a closing part", |balance| {
+        balance.pending.iter().any(is_closing)
+    })?;
+    assert_eq!(closing.spendable_msat.0.0, 0);
+    // The held payment's own output.
+    assert!(closing.uncounted);
+    let parts: Vec<_> = closing.pending.into_iter().filter(is_closing).collect();
+    assert_eq!(
+        parts,
+        [tender_api::PendingPart::Closing {
+            amount_msat: tender_api::MsatString(tender_core::amount::Msat(
+                open.spendable_msat.0.0 / 1_000 * 1_000
+            )),
+            channel_id: channel.channel_id,
+            unlock_height: Some(confirmed + TO_SELF_DELAY - 1),
+        }]
+    );
+    Ok(())
+}
+
+fn is_closing(part: &tender_api::PendingPart) -> bool {
+    matches!(part, tender_api::PendingPart::Closing { .. })
+}
+
+#[test]
+#[ignore = "needs Docker and just images; run with just e2e"]
+fn a_force_closed_channels_funds_are_closing_until_swept_and_never_counted_twice()
+-> Result<(), Box<dyn Error>> {
+    const DEPOSIT_MSAT: u64 = 50_000_000;
+    const OWNED_MSAT: u64 = 49_500_000 + DEPOSIT_MSAT;
+
+    let (project, wallet) = with_a_channel()?;
+    held_send(&project, &wallet)?;
+    let open: tender_api::Balance = wallet.api_get("/balance")?;
+    let channel = the_api_channel(&wallet)?;
+
+    // With the LSP gone the deposit stays on chain, where it pays for the commitment to confirm.
+    project.stop("lsp")?;
+    project.send_to_address(&wallet.run(&["address"])?, DEPOSIT_MSAT / 1_000)?;
+    project.mine(1)?;
+    balance_once(&wallet, OWNED_MSAT, "the deposit confirmed", |balance| {
+        matches!(
+            balance.pending.as_slice(),
+            [tender_api::PendingPart::NoChannel { .. }]
+        )
+    })?;
+
+    mine_until_the_wallet_closes(&project, &wallet)?;
+    until("the wallet's commitment to be broadcast", WAIT, || {
+        close_in_mempool(&project, &channel)
+    })?;
+    assert_the_close_confirms(&project, &wallet, OWNED_MSAT, channel, &open)?;
+
+    project.mine(TO_SELF_DELAY - 1)?;
+    // More than the deposit can only be the sweep's coins, once no part is closing.
+    balance_once(&wallet, OWNED_MSAT, "the sweep's coins", |balance| {
+        !balance.pending.iter().any(is_closing) && balance.pending_msat.0.0 > DEPOSIT_MSAT
+    })?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs Docker and just images; run with just e2e"]
+fn a_close_with_no_coins_goes_out_when_a_deposit_after_a_restart_confirms()
+-> Result<(), Box<dyn Error>> {
+    const DEPOSIT_MSAT: u64 = 50_000_000;
+    const OWNED_MSAT: u64 = 49_500_000 + DEPOSIT_MSAT;
+    /// Past LDK's 30 s between its tries at a close (`REBROADCAST_TIMER`).
+    const RETRIED: Duration = Duration::from_secs(35);
+
+    let (project, mut wallet) = with_a_channel()?;
+    held_send(&project, &wallet)?;
+    let open: tender_api::Balance = wallet.api_get("/balance")?;
+    let channel = the_api_channel(&wallet)?;
+    project.stop("lsp")?;
+
+    mine_until_the_wallet_closes(&project, &wallet)?;
+    thread::sleep(RETRIED);
+    assert!(!close_in_mempool(&project, &channel)?);
+    let closed: tender_api::Balance = wallet.api_get("/balance")?;
+    assert_eq!(closed.spendable_msat.0.0, 0);
+    assert_eq!(closed.pending, []);
+    assert!(closed.uncounted, "{closed:?}");
+
+    wallet.restart(&project, &[])?;
+    thread::sleep(RETRIED);
+    assert!(!close_in_mempool(&project, &channel)?);
+
+    project.send_to_address(&wallet.run(&["address"])?, DEPOSIT_MSAT / 1_000)?;
+    project.mine(1)?;
+    until("the wallet's commitment to be broadcast", 2 * WAIT, || {
+        close_in_mempool(&project, &channel)
+    })?;
+    assert_the_close_confirms(&project, &wallet, OWNED_MSAT, channel, &open)
 }
 
 #[test]

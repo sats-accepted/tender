@@ -1242,7 +1242,7 @@ the user channels.</p>
 
 <h3 id="d-zero-fee">Zero-fee commitments</h3>
 <figure>
-<svg viewBox="0 0 680 210" role="img" aria-label="On an anchor channel the LSP proposes a commitment feerate with update_fee and the wallet force-closes if it is below the wallet's own floor. With zero-fee commitments that message is gone: the commitment pays no fee and has a pay-to-anchor output anyone with coins can spend to confirm it.">
+<svg viewBox="0 0 680 210" role="img" aria-label="On an anchor channel the LSP proposes a commitment feerate with update_fee and the wallet force-closes if it is below the wallet's own floor. With zero-fee commitments that message is gone: the commitment pays no fee and has a pay-to-anchor output, and a child transaction that spends it pays to confirm both.">
 <defs><marker id="a6" viewBox="0 0 8 8" refX="7" refY="4" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" orient="auto"><path d="M0,0 L8,4 L0,8 z" class="head"/></marker><marker id="a6h" viewBox="0 0 8 8" refX="7" refY="4" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" orient="auto"><path d="M0,0 L8,4 L0,8 z" class="head fill-risk"/></marker></defs>
 <text x="160" y="20" text-anchor="middle">Anchor channel (rejected)</text>
 <text x="510" y="20" text-anchor="middle">Zero-fee commitments (chosen)</text>
@@ -1267,16 +1267,16 @@ the user channels.</p>
 <rect x="400" y="110" width="220" height="44" rx="4" class="box"/>
 <text x="510" y="128" text-anchor="middle" class="small">commitment pays 0 fee, carries a</text>
 <text x="510" y="143" text-anchor="middle" class="small">keyless pay-to-anchor output</text>
-<text x="510" y="185" text-anchor="middle" class="small">whoever has coins confirms it with a child</text>
+<text x="510" y="185" text-anchor="middle" class="small">a child that spends it pays for both</text>
 </svg>
 <figcaption>What zero-fee commitments remove: the feerate message, and with it the one
 disagreement that closes a channel on its own.</figcaption>
 </figure>
 <p><strong>Chosen:</strong> a commitment that pays no fee and carries a keyless pay-to-anchor
 output, so neither side ever proposes a feerate. <strong>Costs:</strong> LDK documents these
-channels as needing on-chain funds to bump a force-close, and the wallet keeps none; it relies
-on the LSP, or anyone with coins, to get one confirmed. LDK Node also accepts types that carry
-a feerate, which only the <a href="#harness">harness</a> checks for. <strong>Rejected:</strong>
+channels as needing on-chain funds to bump a force-close, and the wallet keeps none in reserve;
+unless it has coins on chain, it relies on the LSP to get one confirmed. LDK Node also accepts
+types that carry a feerate, which only the <a href="#harness">harness</a> checks for. <strong>Rejected:</strong>
 non-anchor and anchor channels, where the LSP proposes a feerate and the wallet force-closes
 when its own estimate says it is too low; and the legacy anchors Phoenix started on, which LDK
 does not support.</p>
@@ -1302,8 +1302,9 @@ only what the splice added.</p>
 <tr><td>A zero-conf splice, until it confirms</td><td>It can take the whole channel balance (an inference in spec 00, not traced in LDK's code)</td></tr>
 <tr><td>Not broadcasting a revoked state while the wallet is offline longer than its <code>to_self_delay</code>, 1,440 blocks (about ten days) by default</td><td>The LSP can claim the channel balance</td></tr>
 <tr><td>Liveness</td><td>No sends or receives while it is down; with no payment pending, nothing is at risk while it waits</td></tr>
-<tr><td>Confirming a force-close</td><td>The wallet has no coins for the child transaction, so it waits for someone who does</td></tr>
+<tr><td>Confirming a force-close</td><td>With no coins for the child transaction, the wallet waits for the LSP or a deposit</td></tr>
 <tr><td>Staying responsive after the wallet reveals a preimage</td><td>At risk: it can wait for the HTLC to expire and claim it on chain (an open question in spec 00)</td></tr>
+<tr><td>Relaying the wallet's own force-close, as the chain source's operator</td><td>The close stays unconfirmed however many coins the wallet has</td></tr>
 <tr><td>Privacy, as the chain source's operator</td><td>It sees every script, transaction and output the wallet watches</td></tr>
 </tbody>
 </table>
@@ -1317,7 +1318,7 @@ the quote before the wallet claims a payment
 <p><strong>Chosen:</strong> the LSP opens the channel with no reserve against the wallet, so the
 user can send the whole balance (<code>disable_client_reserve</code> in the harness's
 <a href="../crates/regtest/compose.yaml"><code>compose.yaml</code></a>), and the wallet holds no
-on-chain reserve for anchor fees (<code>trusted_peers_no_reserve</code>).
+on-chain reserve for anchor fees (<code>per_channel_reserve_sats</code> of 0).
 <strong>Costs:</strong> the LSP risks a client broadcasting an old state with nothing of its own
 to lose, which LDK Node's documentation says to accept only from clients you trust.
 <strong>Rejected:</strong> a reserve the user owns but cannot spend, for a reason no user needs

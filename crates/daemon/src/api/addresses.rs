@@ -26,7 +26,7 @@ pub(super) async fn create(
         StatusCode::CREATED,
         Json(Address {
             address: address.to_string(),
-            qr: address_qr(&address, None),
+            qr: address_qr(&address),
         }),
     ))
 }

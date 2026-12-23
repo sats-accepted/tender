@@ -6,9 +6,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use bitcoin::{Address, Denomination};
+use bitcoin::Address;
 
-use crate::amount::{Msat, NonZeroSat};
+use crate::amount::Msat;
 
 /// The text an invoice's QR code carries: the BIP 321 URI `bitcoin:?lightning=` and `bolt11`,
 /// an invoice's BOLT11 text as served, in uppercase (spec 01, Invoices and sends).
@@ -18,18 +18,10 @@ pub fn receive_qr(bolt11: &str) -> String {
 }
 
 /// The text an on-chain address's QR code carries: the BIP 321 URI `bitcoin:` and `address`,
-/// uppercase if it is segwit, with `amount`, if any, as `amount=` in decimal BTC (spec 01,
-/// Invoices and sends).
+/// uppercase if it is segwit (spec 01, Invoices and sends).
 #[must_use]
-pub fn address_qr(address: &Address, amount: Option<NonZeroSat>) -> String {
-    let uri = address.to_qr_uri();
-    match amount {
-        None => uri,
-        Some(NonZeroSat(sat)) => {
-            let btc = bitcoin::Amount::from_sat(sat.get()).to_string_in(Denomination::Bitcoin);
-            format!("{uri}?amount={btc}")
-        }
-    }
+pub fn address_qr(address: &Address) -> String {
+    address.to_qr_uri()
 }
 
 /// How long an invoice stays payable when its maker names no expiry, in seconds.
@@ -145,7 +137,6 @@ impl<K: Copy + Ord> Deadlines<K> {
 #[cfg(test)]
 mod tests {
     use std::future::ready;
-    use std::num::NonZeroU64;
     use std::pin::pin;
     use std::str::FromStr;
     use std::task::{Context, Poll, Waker};
@@ -219,10 +210,6 @@ mod tests {
             .assume_checked()
     }
 
-    fn sats(amount: u64) -> NonZeroSat {
-        NonZeroSat(NonZeroU64::new(amount).unwrap())
-    }
-
     #[test]
     fn a_segwit_address_is_uppercase_in_its_qr_text() {
         for (text, expected) in [
@@ -235,7 +222,7 @@ mod tests {
                 "bitcoin:TB1P0VZTR8Q25CZUKA5U4TA5PQU0H8DXKF72MAM89CPG4TG40FM8WGMQP3GV99",
             ),
         ] {
-            assert_eq!(address_qr(&address(text), None), expected);
+            assert_eq!(address_qr(&address(text)), expected);
         }
     }
 
@@ -245,23 +232,7 @@ mod tests {
             "mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn",
             "2MzQwSSnBHWHqSAqtTVQ6v47XtaisrJa1Vc",
         ] {
-            assert_eq!(address_qr(&address(text), None), format!("bitcoin:{text}"));
-        }
-    }
-
-    #[test]
-    fn an_address_qr_texts_amount_is_in_decimal_btc() {
-        let base58 = "mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn";
-        for (amount, btc) in [
-            (1, "0.00000001"),
-            (50_000, "0.0005"),
-            (100_000_000, "1"),
-            (2_100_000_000_000_000, "21000000"),
-        ] {
-            assert_eq!(
-                address_qr(&address(base58), Some(sats(amount))),
-                format!("bitcoin:{base58}?amount={btc}")
-            );
+            assert_eq!(address_qr(&address(text)), format!("bitcoin:{text}"));
         }
     }
 
@@ -286,15 +257,11 @@ mod tests {
 
     proptest! {
         #[test]
-        fn an_address_qr_text_reads_back_as_its_address_and_amount(
+        fn an_address_qr_text_reads_back_as_its_address(
             (address, network) in any_address(),
-            amount in proptest::option::of(1..=2_100_000_000_000_000_u64),
         ) {
-            let text = address_qr(&address, amount.and_then(NonZeroU64::new).map(NonZeroSat));
-            prop_assert_eq!(
-                read_back(&text, network),
-                (address, amount.map(|sat| sat * 1_000))
-            );
+            let text = address_qr(&address);
+            prop_assert_eq!(read_back(&text, network), (address, None));
         }
     }
 

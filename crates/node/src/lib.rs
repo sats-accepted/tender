@@ -77,7 +77,7 @@ use splice_in::{SpliceInConfig, SpliceInEvent};
 pub use splice_in::{SpliceInError, SpliceInFailure};
 pub use status::{GraphSize, StatusError, SyncTimes, WalletStatus};
 pub use store_mode::{StoreBackend, StoreModeError, StoreModeParseError, StoreModeState};
-pub use tender_core::amount::{Msat, NonZeroSat, NotMsat, Ppm};
+pub use tender_core::amount::{Msat, NotMsat, Ppm};
 pub use tender_core::balance::{Balance, PendingPart, SignedSplice};
 pub use tender_core::closing::Unlocks;
 pub use tender_core::error::ErrorKind;

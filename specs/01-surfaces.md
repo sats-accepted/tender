@@ -363,10 +363,7 @@ are in spec 06.
 - An on-chain address's QR text is the BIP 321 URI `bitcoin:` followed by
   the address, in uppercase if it is segwit (bech32 or bech32m) and
   unchanged if it is base58, whose letters mean different digits in either
-  case (Evidence). The scheme stays lowercase, as an invoice's does. With
-  an amount, which is never zero, `?amount=` and the amount in decimal BTC
-  follow. The API's `qr` names no amount; an app that embeds the library
-  may.
+  case (Evidence). The scheme stays lowercase, as an invoice's does.
 - A send takes the text a payer scanned or pasted, and the library parses
   it to the BOLT11 invoice it pays: the invoice bare, behind `lightning:`,
   or as `lightning=` in a BIP 321 `bitcoin:` URI, with or without an on-chain
@@ -1314,19 +1311,13 @@ spec 06, Evidence.
   not fall back to the default-src directive's value if one is
   specified."
 - Read 2026-12-23. BIP 321, "ABNF grammar": `bitcoinaddress = *base58 /
-  *bech32 / *bech32m` and `amountparam = "amount=" *digit [ "." *digit ]`;
-  "Transfer amount": "If an amount is provided, it MUST be specified in
-  decimal BTC. All amounts MUST contain no commas and use a period (.) as
-  the separating character". base58ck 0.1.101, `BASE58_CHARS`
-  (`src/lib.rs:24`), holds both cases of most letters as separate digits,
-  so uppercasing a base58 address changes its value. rust-bitcoin
-  0.32.102, `Address::to_qr_uri` (`bitcoin/src/address/mod.rs:606-633`):
-  "If the address is bech32, the address becomes uppercase. If the address
-  is base58, the address is left mixed case", as `format!("bitcoin:{:#}",
-  self)`. bitcoin-units 0.1.101, `Amount::to_string_in`
-  (`units/src/amount.rs`), writes the whole and fractional parts by
-  integer division and remainder and drops trailing zeros
-  (`fmt_satoshi_in`).
+  *bech32 / *bech32m`. base58ck 0.1.101, `BASE58_CHARS` (`src/lib.rs:24`),
+  holds both cases of most letters as separate digits, so uppercasing a
+  base58 address changes its value. rust-bitcoin 0.32.102,
+  `Address::to_qr_uri` (`bitcoin/src/address/mod.rs:606-633`): "If the
+  address is bech32, the address becomes uppercase. If the address is
+  base58, the address is left mixed case", as `format!("bitcoin:{:#}",
+  self)`.
 
 ## Open Questions
 

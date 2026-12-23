@@ -2,7 +2,6 @@
 //! API: an amount on the wire is a string of decimal digits.
 
 use std::fmt;
-use std::num::NonZeroU64;
 use std::str::FromStr;
 
 /// An amount in millisatoshis, LSPS0's unit for amounts on the wire.
@@ -67,10 +66,6 @@ impl From<Sat> for Msat {
         Msat(sat.0.saturating_mul(1_000))
     }
 }
-
-/// An amount in satoshis that is not zero.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct NonZeroSat(pub NonZeroU64);
 
 /// A rate in parts per million.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]

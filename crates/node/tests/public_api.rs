@@ -10,9 +10,9 @@ use tender_node::{
     FailStopOperation, FailStopRecord, FailedBack, Found, HeldPart, Invoice, InvoiceCurrency,
     InvoiceEnd, InvoiceError, InvoiceState, LogFilePath, LogLevel, LogSink, Lsp, Malformed,
     MaxLiquidityFee, MaxOnchainFeeRate, MaxRoutingFee, MaxSpliceInFeeShare, Method, Mnemonic, Msat,
-    Network, NetworkGraphCapacity, NodeEntropy, NodeError, NonZeroSat, NotFailedBack, NotMsat,
-    NotNetwork, OnchainSyncInterval, Paid, ParseInvoiceError, ParseOrSemanticError, ParserContract,
-    PayError, Payable, Payment, PaymentHash, PaymentId, PaymentSizes, PendingPart, Ppm, PublicKey,
+    Network, NetworkGraphCapacity, NodeEntropy, NodeError, NotFailedBack, NotMsat, NotNetwork,
+    OnchainSyncInterval, Paid, ParseInvoiceError, ParseOrSemanticError, ParserContract, PayError,
+    Payable, Payment, PaymentHash, PaymentId, PaymentSizes, PendingPart, Ppm, PublicKey,
     QuoteRefusal, Receivable, ReceiveError, RecordDecodeError, Refusal, RetrySet, RgsTimeout,
     RgsUrl, ScanError, SendEnd, SendState, Settings, SignedSplice, SocketAddress,
     SocketAddressParseError, SpliceInError, SpliceInFailure, StartError, StuckSendAfter,
@@ -303,10 +303,7 @@ fn fail_stop_and_qr_text_are_usable_from_tender_node_alone() {
             .parse()
             .unwrap();
     assert_eq!(
-        address_qr(
-            &address.assume_checked(),
-            NonZeroU64::new(50_000).map(NonZeroSat)
-        ),
-        "bitcoin:BCRT1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KYGT080?amount=0.0005"
+        address_qr(&address.assume_checked()),
+        "bitcoin:BCRT1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KYGT080"
     );
 }

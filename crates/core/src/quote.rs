@@ -120,12 +120,20 @@ impl fmt::Display for Refusal {
 
 impl std::error::Error for Refusal {}
 
+/// The most payment sizes a [`Refusal`]'s message names; the LSP decides how many it quotes.
+const MAX_LISTED_SIZES: usize = 4;
+
 fn listed(sizes: &BTreeSet<PaymentSizes>) -> String {
-    sizes
+    let named = sizes
         .iter()
+        .take(MAX_LISTED_SIZES)
         .map(PaymentSizes::to_string)
         .collect::<Vec<_>>()
-        .join(", ")
+        .join(", ");
+    match sizes.len().saturating_sub(MAX_LISTED_SIZES) {
+        0 => named,
+        more => format!("{named}, and {more} more"),
+    }
 }
 
 /// The offer `choose` selected, with bLIP-52's `opening_fee` for the amount, the fee the limit
@@ -330,6 +338,40 @@ mod tests {
                 sizes: [QUOTE.sizes].into()
             })
         );
+    }
+
+    #[test]
+    fn a_refusals_message_names_up_to_4_sizes_and_counts_the_rest() {
+        let sizes = |count: u64| -> BTreeSet<PaymentSizes> {
+            (1..=count)
+                .map(|n| PaymentSizes {
+                    min: Msat(n),
+                    max: Msat(n * 10),
+                })
+                .collect()
+        };
+        let four = "1 msat to 10 msat, 2 msat to 20 msat, 3 msat to 30 msat, 4 msat to 40 msat";
+        for (count, listed) in [(4, four.to_owned()), (6, format!("{four}, and 2 more"))] {
+            let outside = Refusal::AmountOutsideSizes {
+                sizes: sizes(count),
+            };
+            assert_eq!(
+                outside.to_string(),
+                format!("the LSP serves payments of {listed}")
+            );
+            let over = Refusal::FeeOverLimit {
+                fee: Msat(5_000),
+                limit: Msat(4_999),
+                sizes: sizes(count),
+            };
+            assert_eq!(
+                over.to_string(),
+                format!(
+                    "the LSP asks 5000 msat, over the limit of 4999 msat; \
+                     it serves payments of {listed}"
+                )
+            );
+        }
     }
 
     #[test]

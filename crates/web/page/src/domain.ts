@@ -23,6 +23,7 @@ export interface Node {
 
 export interface Address {
   readonly address: string;
+  readonly qr: string;
 }
 
 export interface SignedSplice {

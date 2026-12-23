@@ -1345,11 +1345,13 @@ mod tests {
         assert_eq!(
             Address::try_from(wire::Address {
                 address: String::new(),
+                qr: String::new(),
             }),
             Err(InvalidResponse::EmptyAddress)
         );
         let addr = Address::try_from(wire::Address {
             address: "bcrt1qexample".to_string(),
+            qr: "bitcoin:BCRT1QEXAMPLE".to_string(),
         })
         .unwrap();
         assert_eq!(addr.to_string(), "bcrt1qexample");

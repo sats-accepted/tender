@@ -1290,7 +1290,23 @@
     "decoder": "address",
     "kind": "EmptyAddress",
     "value": {
-      "address": ""
+      "address": "",
+      "qr": "bitcoin:BCRT1QFIXTUREADDRESS"
+    }
+  },
+  {
+    "decoder": "address",
+    "kind": "EmptyAddressQr",
+    "value": {
+      "address": "bcrt1qfixtureaddress",
+      "qr": ""
+    }
+  },
+  {
+    "decoder": "address",
+    "kind": "Malformed",
+    "value": {
+      "address": "bcrt1qfixtureaddress"
     }
   },
   {

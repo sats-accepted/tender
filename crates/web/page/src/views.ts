@@ -25,13 +25,13 @@ function svg<K extends keyof SVGElementTagNameMap>(tag: K, attributes: Record<st
 }
 
 /** `qr` drawn as a QR code: one rect per run of dark modules, on a light square. */
-export function qrCode(qr: string): SVGSVGElement {
+export function qrCode(qr: string, label: string): SVGSVGElement {
   const code = encode(qr);
   const side = String(code.size + 2 * QUIET);
   const drawn = svg("svg", {
     viewBox: `0 0 ${side} ${side}`,
     role: "img",
-    "aria-label": "The invoice as a QR code",
+    "aria-label": label,
     "shape-rendering": "crispEdges",
     class: "qr",
   });
@@ -92,7 +92,7 @@ export function invoice(read: Invoice, lspFee: Msat | null): Node[] {
     ...(read.description === "" ? [] : [el("p", read.description)]),
     ...(lspFee === null ? [] : [el("p", `The LSP may withhold up to ${formatted(lspFee)} of it.`)]),
     copyable(read.bolt11),
-    qrCode(read.qr),
+    qrCode(read.qr, "The invoice as a QR code"),
     ...(read.expiresAt === null ? [] : [el("p", `Payable until ${text.time(read.expiresAt)}.`)]),
     el("p", text.invoiceState(read.state)),
   ];

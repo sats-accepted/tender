@@ -10,14 +10,14 @@ use tender_node::{
     FailStopOperation, FailStopRecord, FailedBack, Found, HeldPart, Invoice, InvoiceCurrency,
     InvoiceEnd, InvoiceError, InvoiceState, LogFilePath, LogLevel, LogSink, Lsp, Malformed,
     MaxLiquidityFee, MaxOnchainFeeRate, MaxRoutingFee, MaxSpliceInFeeShare, Method, Mnemonic, Msat,
-    Network, NetworkGraphCapacity, NodeEntropy, NodeError, NotFailedBack, NotMsat, NotNetwork,
-    OnchainSyncInterval, Paid, ParseInvoiceError, ParseOrSemanticError, ParserContract, PayError,
-    Payable, Payment, PaymentHash, PaymentId, PaymentSizes, PendingPart, Ppm, PublicKey,
+    Network, NetworkGraphCapacity, NodeEntropy, NodeError, NonZeroSat, NotFailedBack, NotMsat,
+    NotNetwork, OnchainSyncInterval, Paid, ParseInvoiceError, ParseOrSemanticError, ParserContract,
+    PayError, Payable, Payment, PaymentHash, PaymentId, PaymentSizes, PendingPart, Ppm, PublicKey,
     QuoteRefusal, Receivable, ReceiveError, RecordDecodeError, Refusal, RetrySet, RgsTimeout,
     RgsUrl, ScanError, SendEnd, SendState, Settings, SignedSplice, SocketAddress,
     SocketAddressParseError, SpliceInError, SpliceInFailure, StartError, ToSelfDelay,
     TxPrevoutBudget, Unlocks, VssStoreId, VssStoreIdError, Wallet, WalletEvent, WalletSyncTimes,
-    bip39, bitcoin, ldk_network, receive_qr,
+    address_qr, bip39, bitcoin, ldk_network, receive_qr,
 };
 
 fn receivable_fee(receivable: &Receivable) -> (PaymentHash, Msat) {
@@ -297,4 +297,15 @@ fn fail_stop_and_qr_text_are_usable_from_tender_node_alone() {
         (FailStopOperation::WalletFlush, None, None)
     );
     assert_eq!(receive_qr("lnbcrt1qqq"), "bitcoin:?lightning=LNBCRT1QQQ");
+    let address: bitcoin::Address<bitcoin::address::NetworkUnchecked> =
+        "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080"
+            .parse()
+            .unwrap();
+    assert_eq!(
+        address_qr(
+            &address.assume_checked(),
+            NonZeroU64::new(50_000).map(NonZeroSat)
+        ),
+        "bitcoin:BCRT1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KYGT080?amount=0.0005"
+    );
 }

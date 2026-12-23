@@ -354,6 +354,13 @@ fn payments() -> Vec<Payment> {
     payments
 }
 
+fn address() -> Address {
+    Address {
+        address: "bcrt1qfixtureaddress".to_string(),
+        qr: "bitcoin:BCRT1QFIXTUREADDRESS".to_string(),
+    }
+}
+
 fn changed(path: String) -> Changed {
     Changed {
         path,
@@ -608,9 +615,19 @@ fn invalid_others() -> Vec<Value> {
             "EmptyAddress",
             "address",
             json!(Address {
-                address: String::new()
+                address: String::new(),
+                ..address()
             }),
         ),
+        invalid(
+            "EmptyAddressQr",
+            "address",
+            json!(Address {
+                qr: String::new(),
+                ..address()
+            }),
+        ),
+        invalid("Malformed", "address", without(json!(address()), "qr")),
         invalid("EmptyNodeId", "node", json!(Node { id: String::new() })),
     ]
 }
@@ -664,12 +681,7 @@ fn vectors() -> Value {
 
 #[test]
 fn the_pages_fixtures_are_what_tender_api_serializes() {
-    json_fixture(
-        "address",
-        &Address {
-            address: "bcrt1qfixtureaddress".to_string(),
-        },
-    );
+    json_fixture("address", &address());
     json_fixture("balance", &balances());
     json_fixture("channels", &channels());
     json_fixture("events", &events());

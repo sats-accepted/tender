@@ -1,18 +1,35 @@
 //! Spec 01, Invoices and sends:
 //! - an invoice is open until it is paid or it expires;
 //! - when the wallet's clock says one has expired;
-//! - the text of an invoice's QR code.
+//! - the text of an invoice's QR code, and of an on-chain address's.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use crate::amount::Msat;
+use bitcoin::{Address, Denomination};
+
+use crate::amount::{Msat, NonZeroSat};
 
 /// The text an invoice's QR code carries: the BIP 321 URI `bitcoin:?lightning=` and `bolt11`,
 /// an invoice's BOLT11 text as served, in uppercase (spec 01, Invoices and sends).
 #[must_use]
 pub fn receive_qr(bolt11: &str) -> String {
     format!("bitcoin:?lightning={}", bolt11.to_ascii_uppercase())
+}
+
+/// The text an on-chain address's QR code carries: the BIP 321 URI `bitcoin:` and `address`,
+/// uppercase if it is segwit, with `amount`, if any, as `amount=` in decimal BTC (spec 01,
+/// Invoices and sends).
+#[must_use]
+pub fn address_qr(address: &Address, amount: Option<NonZeroSat>) -> String {
+    let uri = address.to_qr_uri();
+    match amount {
+        None => uri,
+        Some(NonZeroSat(sat)) => {
+            let btc = bitcoin::Amount::from_sat(sat.get()).to_string_in(Denomination::Bitcoin);
+            format!("{uri}?amount={btc}")
+        }
+    }
 }
 
 /// How long an invoice stays payable when its maker names no expiry, in seconds.
@@ -121,9 +138,159 @@ impl<K: Copy + Ord> Deadlines<K> {
 
 #[cfg(test)]
 mod tests {
+    use std::future::ready;
+    use std::num::NonZeroU64;
+    use std::pin::pin;
+    use std::str::FromStr;
+    use std::task::{Context, Poll, Waker};
+
+    use bitcoin::address::{KnownHrp, NetworkUnchecked};
+    use bitcoin::hashes::Hash as _;
+    use bitcoin::{Network, PubkeyHash, ScriptHash, WitnessProgram, WitnessVersion};
+    use bitcoin_payment_instructions::amount::Amount;
+    use bitcoin_payment_instructions::hrn_resolution::{
+        HrnResolutionFuture, HrnResolver, HumanReadableName, LNURLResolutionFuture,
+    };
+    use bitcoin_payment_instructions::{
+        PaymentInstructions, PaymentMethod, PossiblyResolvedPaymentMethod,
+    };
     use proptest::prelude::*;
 
     use super::*;
+
+    struct NoNames;
+
+    impl HrnResolver for NoNames {
+        fn resolve_hrn<'a>(&'a self, _: &'a HumanReadableName) -> HrnResolutionFuture<'a> {
+            Box::pin(ready(Err("no names")))
+        }
+
+        fn resolve_lnurl<'a>(&'a self, _: &'a str) -> HrnResolutionFuture<'a> {
+            Box::pin(ready(Err("no LNURL")))
+        }
+
+        fn resolve_lnurl_to_invoice(
+            &self,
+            _: String,
+            _: Amount,
+            _: [u8; 32],
+        ) -> LNURLResolutionFuture<'_> {
+            Box::pin(ready(Err("no LNURL")))
+        }
+    }
+
+    /// The on-chain address and amount in millisatoshis that a BIP 321 parser reads in `uri`.
+    fn read_back(uri: &str, network: Network) -> (bitcoin::Address, Option<u64>) {
+        let parsing = pin!(PaymentInstructions::parse(uri, network, &NoNames, false));
+        let Poll::Ready(parsed) = parsing.poll(&mut Context::from_waker(Waker::noop())) else {
+            panic!("parsing {uri} did not finish");
+        };
+        let (methods, amount): (Vec<PaymentMethod>, _) = match parsed.unwrap() {
+            PaymentInstructions::ConfigurableAmount(configurable) => (
+                configurable
+                    .methods()
+                    .map(|method| match method {
+                        PossiblyResolvedPaymentMethod::LNURLPay { .. } => panic!("LNURL in {uri}"),
+                        PossiblyResolvedPaymentMethod::Resolved(method) => method.clone(),
+                    })
+                    .collect(),
+                None,
+            ),
+            PaymentInstructions::FixedAmount(fixed) => (
+                fixed.methods().to_vec(),
+                fixed.onchain_payment_amount().map(|a| a.milli_sats()),
+            ),
+        };
+        match methods.as_slice() {
+            [PaymentMethod::OnChain(address)] => (address.clone(), amount),
+            other => panic!("{uri} holds {other:?}"),
+        }
+    }
+
+    fn address(text: &str) -> bitcoin::Address {
+        bitcoin::Address::<NetworkUnchecked>::from_str(text)
+            .unwrap()
+            .assume_checked()
+    }
+
+    fn sats(amount: u64) -> NonZeroSat {
+        NonZeroSat(NonZeroU64::new(amount).unwrap())
+    }
+
+    #[test]
+    fn a_segwit_address_is_uppercase_in_its_qr_text() {
+        for (text, expected) in [
+            (
+                "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080",
+                "bitcoin:BCRT1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KYGT080",
+            ),
+            (
+                "tb1p0vztr8q25czuka5u4ta5pqu0h8dxkf72mam89cpg4tg40fm8wgmqp3gv99",
+                "bitcoin:TB1P0VZTR8Q25CZUKA5U4TA5PQU0H8DXKF72MAM89CPG4TG40FM8WGMQP3GV99",
+            ),
+        ] {
+            assert_eq!(address_qr(&address(text), None), expected);
+        }
+    }
+
+    #[test]
+    fn a_base58_address_is_unchanged_in_its_qr_text() {
+        for text in [
+            "mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn",
+            "2MzQwSSnBHWHqSAqtTVQ6v47XtaisrJa1Vc",
+        ] {
+            assert_eq!(address_qr(&address(text), None), format!("bitcoin:{text}"));
+        }
+    }
+
+    #[test]
+    fn an_address_qr_texts_amount_is_in_decimal_btc() {
+        let base58 = "mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn";
+        for (amount, btc) in [
+            (1, "0.00000001"),
+            (50_000, "0.0005"),
+            (100_000_000, "1"),
+            (2_100_000_000_000_000, "21000000"),
+        ] {
+            assert_eq!(
+                address_qr(&address(base58), Some(sats(amount))),
+                format!("bitcoin:{base58}?amount={btc}")
+            );
+        }
+    }
+
+    fn any_address() -> impl Strategy<Value = (bitcoin::Address, Network)> {
+        let network = prop_oneof![Just(Network::Regtest), Just(Network::Signet)];
+        (network, 0..5_u8, any::<[u8; 32]>()).prop_map(|(network, kind, bytes)| {
+            let short: [u8; 20] = std::array::from_fn(|i| bytes[i]);
+            let witness = |version, program: &[u8]| {
+                let program = WitnessProgram::new(version, program).unwrap();
+                bitcoin::Address::from_witness_program(program, KnownHrp::from(network))
+            };
+            let address = match kind {
+                0 => bitcoin::Address::p2pkh(PubkeyHash::from_byte_array(short), network),
+                1 => bitcoin::Address::p2sh_from_hash(ScriptHash::from_byte_array(short), network),
+                2 => witness(WitnessVersion::V0, &short),
+                3 => witness(WitnessVersion::V0, &bytes),
+                _ => witness(WitnessVersion::V1, &bytes),
+            };
+            (address, network)
+        })
+    }
+
+    proptest! {
+        #[test]
+        fn an_address_qr_text_reads_back_as_its_address_and_amount(
+            (address, network) in any_address(),
+            amount in proptest::option::of(1..=2_100_000_000_000_000_u64),
+        ) {
+            let text = address_qr(&address, amount.and_then(NonZeroU64::new).map(NonZeroSat));
+            prop_assert_eq!(
+                read_back(&text, network),
+                (address, amount.map(|sat| sat * 1_000))
+            );
+        }
+    }
 
     #[test]
     fn an_invoice_is_due_only_once_its_deadline_has_passed_and_only_once() {

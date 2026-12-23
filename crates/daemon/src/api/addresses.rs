@@ -4,6 +4,7 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use tender_api::{Address, ProblemDetails};
+use tender_core::invoice::address_qr;
 
 use super::Served;
 use super::problem::Problem;
@@ -25,6 +26,7 @@ pub(super) async fn create(
         StatusCode::CREATED,
         Json(Address {
             address: address.to_string(),
+            qr: address_qr(&address, None),
         }),
     ))
 }
@@ -126,7 +128,8 @@ mod tests {
             let first = post_address(&app).await;
             let second = post_address(&app).await;
             assert_ne!(first.address, second.address);
-            for address in [&first.address, &second.address] {
+            for Address { address, qr } in [&first, &second] {
+                assert_eq!(*qr, format!("bitcoin:{}", address.to_ascii_uppercase()));
                 let parsed = bitcoin::Address::<NetworkUnchecked>::from_str(address).unwrap();
                 assert!(
                     parsed.require_network(bitcoin::Network::Regtest).is_ok(),

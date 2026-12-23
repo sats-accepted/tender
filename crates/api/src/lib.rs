@@ -69,6 +69,9 @@ pub struct Node {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Address {
     pub address: String,
+    /// The text of its QR code: the BIP 321 URI `bitcoin:` and `address`, uppercase if it is
+    /// segwit.
+    pub qr: String,
 }
 
 /// One part of `pending_msat`, tagged by its `reason` (spec 01, The API; spec 03, The balance).

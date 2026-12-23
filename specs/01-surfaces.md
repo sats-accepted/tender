@@ -151,7 +151,7 @@ are in spec 06.
   | Path | Method | What |
   |---|---|---|
   | `/node` | `GET` | The node: `id`, its public key |
-  | `/addresses` | `POST` | A new address of the node's on-chain wallet: `address` (spec 03) |
+  | `/addresses` | `POST` | A new address of the node's on-chain wallet: `address` (spec 03) and `qr`, the text of its QR code (Invoices and sends) |
   | `/balance` | `GET` | `spendable_msat`, `pending_msat` (spec 00, One balance), `pending`, the parts of `pending_msat`, each with `amount_msat` and `reason` plus its reason's fields (`below_dust`: `added_msat`, `limit_msat`; `below_fee`: `fee_rate_sat_per_vb`; `closing`: `channel_id` and `unlock_height`, null once the funds are released; `fee_over_limit`: `estimate_sat_per_vb`, `limit_sat_per_vb`; `fee_over_share`: `fee_msat`, `max_share_percent`; `splicing`: `txid` and `confirmations`, both null until signed; `unconfirmed`: `txid`; `incoming_payment`, `no_channel` and `waiting`: none; spec 03, The balance), `uncounted`, whether funds may be left out of both numbers (spec 03), `synced_at`, when its chain view last synced, and `lightning_synced_at` and `onchain_synced_at`, when each wallet last did |
   | `/channels` | `GET` | The node's channels, the one with the LSP among them: `channel_id`, `counterparty`, the peer's node ID, `state`, one of `opening`, `usable`, `offline` (ready but not live: its peer not connected or the channel not yet reestablished) or `closing` (a cooperative close begun and not yet signed; a channel whose close is signed or forced is not listed), `capacity_msat`, `spendable_msat` and `receivable_msat`, `funding_txid`, `funding_vout` and `confirmations`, the splice's once a splice locks and null until the funding is negotiated (`confirmations` also where LDK Node does not report it), `zero_conf`, whether its current funding locks unconfirmed, and `commitments`, one of `zero_fee`, `anchors` or `other`, these two null until the node knows them |
   | `/invoices` | `POST` | Makes an invoice from `amount_msat`, `description` and `expiry_secs`, within the daemon's liquidity-fee limit; the response also holds `lsp_fee_msat`, the most the LSP may withhold from its payment: the LSP's opening fee; bLIP-52 has the LSP forward at least the payment less it. It is the opening fee of the quote bought, 0 over a channel (spec 00, Liquidity) |
@@ -360,6 +360,13 @@ are in spec 06.
   where uppercasing it saves nothing (inference: as a segment of its own
   its 9 characters cost 50 bits and a header against 72 bits as bytes,
   and splitting the bytes adds a second header).
+- An on-chain address's QR text is the BIP 321 URI `bitcoin:` followed by
+  the address, in uppercase if it is segwit (bech32 or bech32m) and
+  unchanged if it is base58, whose letters mean different digits in either
+  case (Evidence). The scheme stays lowercase, as an invoice's does. With
+  an amount, which is never zero, `?amount=` and the amount in decimal BTC
+  follow. The API's `qr` names no amount; an app that embeds the library
+  may.
 - A send takes the text a payer scanned or pasted, and the library parses
   it to the BOLT11 invoice it pays: the invoice bare, behind `lightning:`,
   or as `lightning=` in a BIP 321 `bitcoin:` URI, with or without an on-chain
@@ -592,6 +599,8 @@ are in spec 06.
     `bitcoin:?lightning=` and alphanumeric for the invoice, as the
     alphanumeric set holds the uppercase invoice but not `?` or `=`
     (Evidence).
+  - It draws a new address's `qr` as a QR code beside the address, its
+    segments chosen by bit cost.
   - It reads again what an event names, and reads everything each time
     its stream opens, its window regains focus or Refresh is pressed.
   - It holds its event stream only while it is visible, as a browser
@@ -1301,6 +1310,20 @@ spec 06, Evidence.
   auth-param values." CSP Level 3, §6.4.2: "frame-ancestors will
   not fall back to the default-src directive's value if one is
   specified."
+- Read 2026-12-23. BIP 321, "ABNF grammar": `bitcoinaddress = *base58 /
+  *bech32 / *bech32m` and `amountparam = "amount=" *digit [ "." *digit ]`;
+  "Transfer amount": "If an amount is provided, it MUST be specified in
+  decimal BTC. All amounts MUST contain no commas and use a period (.) as
+  the separating character". base58ck 0.1.101, `BASE58_CHARS`
+  (`src/lib.rs:24`), holds both cases of most letters as separate digits,
+  so uppercasing a base58 address changes its value. rust-bitcoin
+  0.32.102, `Address::to_qr_uri` (`bitcoin/src/address/mod.rs:606-633`):
+  "If the address is bech32, the address becomes uppercase. If the address
+  is base58, the address is left mixed case", as `format!("bitcoin:{:#}",
+  self)`. bitcoin-units 0.1.101, `Amount::to_string_in`
+  (`units/src/amount.rs`), writes the whole and fractional parts by
+  integer division and remainder and drops trailing zeros
+  (`fmt_satoshi_in`).
 
 ## Open Questions
 

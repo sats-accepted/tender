@@ -37,7 +37,7 @@ test("a time is YYYY-MM-DDTHH:MM:SSZ naming a real time in or after 1970", () =>
 
 test("every fixture tender-api serializes decodes", () => {
   assert.equal(decode.node(fixture("node")).id.length, 66);
-  assert.equal(decode.address(fixture("address")).address, "bcrt1qfixtureaddress");
+  assert.deepEqual(decode.address(fixture("address")), { address: "bcrt1qfixtureaddress", qr: "bitcoin:BCRT1QFIXTUREADDRESS" });
   const [full, first] = (fixture("balance") as unknown[]).map(decode.balance);
   assert.equal(full?.spendable, 18_446_744_073_709_551_615n);
   assert.equal(full?.parts.length, 12);
@@ -98,6 +98,7 @@ test("every fixture tender-api serializes decodes", () => {
 const EVERY_KIND: Record<decode.DecodeKind, true> = {
   ConfirmationsWithoutFunding: true,
   EmptyAddress: true,
+  EmptyAddressQr: true,
   EmptyFailureReason: true,
   EmptyNodeId: true,
   EmptyPendingChannelId: true,
@@ -141,7 +142,7 @@ test("each invariant's fixture is refused with its own error", () => {
     payment: decode.payment,
   };
   const invalid = fixture("invalid") as { kind: decode.DecodeKind; decoder: string; value: unknown; field?: string }[];
-  assert.equal(invalid.length, 33);
+  assert.equal(invalid.length, 35);
   assert.deepEqual([...new Set(invalid.map(({ kind }) => kind))].sort(), Object.keys(EVERY_KIND).sort());
   for (const { kind, decoder, value, field } of invalid) {
     const run = decoders[decoder];

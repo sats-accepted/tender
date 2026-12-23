@@ -308,7 +308,7 @@ function address(container: HTMLElement, shell: Shell): Page {
           return;
         }
         note.textContent = "";
-        result.replaceChildren(views.copyable(made.value.address));
+        result.replaceChildren(views.copyable(made.value.address), views.qrCode(made.value.qr, "The address as a QR code"));
       })
       .catch((error: unknown) => {
         note.textContent = failure(error);

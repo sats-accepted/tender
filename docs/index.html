@@ -987,7 +987,7 @@ Invoices and sends are resources, made by a <code>POST</code> to their collectio
 <tbody>
 <tr><td><code>GET /node</code></td><td>The node's ID</td></tr>
 <tr><td><code>GET /balance</code></td><td>Spendable, pending with each part's reason, <code>uncounted</code>, <code>synced_at</code> and each wallet's own sync time</td></tr>
-<tr><td><code>POST /addresses</code></td><td>A new on-chain address of the wallet's network, never one given before; <code>201</code> with no <code>Location</code>, as an address has no path to read back</td></tr>
+<tr><td><code>POST /addresses</code></td><td>A new on-chain address of the wallet's network, never one given before, with the text of its QR code; <code>201</code> with no <code>Location</code>, as an address has no path to read back</td></tr>
 <tr><td><code>GET /channels</code></td><td>The node's channels: state, capacity, funding and its depth, zero-conf, commitments</td></tr>
 <tr><td><code>POST /invoices</code>, <code>GET /invoices/{payment_hash}</code></td><td>Make an invoice, with the most the LSP may withhold from its payment and, there and on every read, the text of its QR code; read it, open (with why its latest payment failed), paid or expired</td></tr>
 <tr><td><code>POST /payments</code>, <code>GET /payments/{payment_hash}</code></td><td>Send to the BOLT11 in a scanned text; read the send, pending, succeeded or failed (with why)</td></tr>
@@ -1072,7 +1072,7 @@ once the command ends; the page's files, the event stream and the early refusals
 and a tab reloaded on a port another user's process then holds loads that process's page, whose
 addresses and invoices are its own (<a href="../specs/01-surfaces.md#failure-modes">spec 01,
 Failure Modes</a>, the row for a stopped <code>tender web</code>'s tab). The page builds no
-markup from the API's text and draws an invoice's <code>qr</code> as a QR code
+markup from the API's text and draws an invoice's and a new address's <code>qr</code> as a QR code
 (<a href="../crates/web/src/bridge.rs"><code>bridge.rs</code></a>,
 <a href="../crates/web/src/admit.rs"><code>admit.rs</code></a>,
 <code class="commit">f47f33a</code>, <code class="commit">9cfa0f4</code>,

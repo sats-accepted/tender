@@ -28,6 +28,7 @@ import type {
 export type DecodeKind =
   | "ConfirmationsWithoutFunding"
   | "EmptyAddress"
+  | "EmptyAddressQr"
   | "EmptyFailureReason"
   | "EmptyNodeId"
   | "EmptyPendingChannelId"
@@ -225,7 +226,11 @@ export function address(value: unknown): Address {
   if (read === "") {
     throw new DecodeError("EmptyAddress", "the daemon returned an empty address");
   }
-  return { address: read };
+  const qr = string(present(fields, "qr", "address"), "address.qr");
+  if (qr === "") {
+    throw new DecodeError("EmptyAddressQr", "the daemon returned an address with an empty qr");
+  }
+  return { address: read, qr };
 }
 
 function feeOverLimit(fields: Fields, at: string): { estimate: SatPerVb; limit: SatPerVb } {

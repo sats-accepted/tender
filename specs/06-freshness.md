@@ -99,12 +99,13 @@ contents, write order and scope:
   a consistent whole-store rollback by the VSS server (or an operator restoring
   an older backup); it trusts the VSS server for freshness as well as
   availability (spec 00, What the defaults trust).
-- **Hard limit without a cell**: on reconnect to an honest LSP, BOLT 2
+- **Hard limit without a cell**: on reconnect to an honest LSP that still has
+  the channel, BOLT 2
   `channel_reestablish` with `next_remote_commitment_number` above ours and
   valid `your_last_per_commitment_secret` makes LDK halt via
   `panic_on_stale_state` before broadcasting a revoked commitment, leaving the
   honest LSP to force-close to static `to_remote` (Evidence). Funds remain at
-  stake in two cases:
+  stake in three cases:
   1. `Node::start` runs `initialize_wallets` chain sync *before* peers connect
      (Evidence), so a stale `ChannelMonitor` can queue a revoked holder
      commitment before `channel_reestablish` arrives, for a sent HTLC past its
@@ -117,7 +118,16 @@ contents, write order and scope:
      balance is lost once the revoked commitment confirms;
   2. an LSP colluding with the VSS operator can withhold honest
      `channel_reestablish`, induce a revoked broadcast, and sweep the channel
-     balance under BOLT 5.
+     balance under BOLT 5;
+  3. an honest LSP that has already closed the channel no longer knows it, and
+     answers the wallet's `channel_reestablish` with an invalid one (Evidence).
+     The wallet closes on that and, unless it has seen a spend of the funding
+     confirm, queues its own commitment, revoked if the store is stale, with
+     no payment near its expiry: confirmed coins send it at once, and without
+     any it waits as in 1. A wallet restarted after halting on the LSP's proof
+     comes here if the LSP has closed in between. So a host never starts from
+     an old copy, and after such a halt does not start a wallet with coins on
+     chain until the LSP's close has confirmed.
 - Restoring any historical backup (local or remote) to resume an active channel
   is forbidden unless verified to be the exact latest persisted state.
 
@@ -513,7 +523,7 @@ spec 05's lease-epoch client, offered upstream):
 |---|---|---|
 | Existing non-empty `V1` VSS store has no `vss_freshness_manifest` (e.g., written by an unpatched LDK Node, or manifest deleted) | Refused at start (`StartError::MissingFreshnessManifest`) before `Builder::build_with_store` and `Node::start`, releasing the VSS lease cleanly and leaving any `FreshnessCell` untouched; never adopted in-place and never bypassed by `ResetCell`. Because `store_id` derives from the seed and network (spec 05), recovery is seed-only: stop any running instance, wipe the store's rows server-side for `(user_token, store_id)`, then start with `--init-vss` (plus confirmed `--reset-freshness-cell` if a populated cell is attached) | Unaffected while refused (nothing moved). Once wiped for seed-only recovery (spec 02): on-chain funds are the wallet's; channel balance becomes the wallet's once an honest LSP answers zero-commitment `channel_reestablish` by force-closing to static `to_remote` (unswept until static-output scanning lands, spec 02 Open Questions); pending HTLCs at the loss are not recovered, and spec 02's LSP trust applies |
 | VSS server rolls back store (whole-store or selective channel-key rollback), serves divergent lineage, or a server migration / `HandedOff` cell / unseen multi-device session diverges from a populated `FreshnessCell` | Refused (`StartError::FreshnessMismatch`, naming cell state/checkpoint, store checkpoint, and any mismatched key) before `Builder::build_with_store` and `Node::start`, releasing VSS lease cleanly and leaving cell untouched. Genuine rollback: restore true latest VSS state or wipe the store server-side and run `--init-vss` for seed-only recovery (spec 02), never override onto stale state. Deliberate handoff (marked `HandedOff`): import current device's `FreshnessMark` over a trusted channel, or confirm gated `FreshnessStartMode::ResetCell` / `--reset-freshness-cell` (retaining VSS freshness trust for unseen session). **Unmarked superseded device**: if old device stopped without `HandedOff`, a dishonest VSS server can replay its exact checkpoint or successor's startup `seq + 1` with matching `GetLease`, passing silently without warning. Verified server migration / deliberate `--init-vss` reset: gated `ResetCell`. Residuals: selective rollback of an individual unbounded `tender/*` or prepared direct-send record while manifest stays intact; deleted-and-recreated `version = 1` substitution on untracked keys | Unaffected for channel state within cell's observed lineage. If an unmarked superseded device restarts against a dishonest replay, or if `ResetCell` is confirmed onto stale state or an intermediate unseen snapshot, broadcasting a revoked commitment lets the LSP claim the channel balance under BOLT 5. Selective loss of `onchain_payments/<id>` or a prepared record risks duplicate on-chain sends (spec 03) |
-| VSS server rolls back store on a stateless host (no `FreshnessCell`, or fresh/erased cell on first start), or user restores a stale local backup over an active channel | Node loads stale channel state silently. On reconnect to an honest LSP, `channel_reestablish` triggers `panic_on_stale_state` unless `initialize_wallets` queues a revoked holder commitment first (spec 00, Failure Modes). Confirmed coins send that one at once; with none it stays queued, across restarts, until a deposit pays for it or the LSP's own close confirms; a colluding LSP can withhold `channel_reestablish` and induce a revoked broadcast | At risk: if a revoked commitment is broadcast (offline/startup HTLC timeout before reconnect, a deposit that pays for one queued then before the LSP's close confirms, or colluding LSP + VSS operator), LSP claims the entire channel balance under BOLT 5. If honest LSP triggers `panic_on_stale_state` first, awaits LSP force-close to static `to_remote` (spec 02) |
+| VSS server rolls back store on a stateless host (no `FreshnessCell`, or fresh/erased cell on first start), or user restores a stale local backup over an active channel | Node loads stale channel state silently. On reconnect to an honest LSP that still has the channel, `channel_reestablish` triggers `panic_on_stale_state` unless `initialize_wallets` queues a revoked holder commitment first (spec 00, Failure Modes). One that has closed it sends an invalid one, on which the wallet queues a revoked holder commitment. Confirmed coins send that one at once; with none it stays queued, across restarts, until a deposit pays for it or the LSP's own close confirms; a colluding LSP can withhold `channel_reestablish` and induce a revoked broadcast | At risk: if a revoked commitment is broadcast (offline/startup HTLC timeout before reconnect, a deposit that pays for one queued then before the LSP's close confirms, a reconnect after the LSP closed and before that close confirms, or colluding LSP + VSS operator), LSP claims the entire channel balance under BOLT 5. If honest LSP triggers `panic_on_stale_state` first, awaits LSP force-close to static `to_remote` (spec 02) |
 | `FreshnessCell` fails to read, decode, or write failure-atomically and durably, or a money-state `PutObjectRequest` commit is ambiguous/cancelled | On start: refused (`StartError::FreshnessCellFailed`), never falling back to unchecked start. At runtime: `VssStore` never reuses `freshness_seq` or `key_seq` for different content, freezes the money-state freshness gate, and returns `Err(io::Error)` without acknowledging (halting LDK on monitor/manager failure and failing API call on `tender/*`). On recovery, re-reading the failure-atomic cell handles both complete old state (`cur_seq` -> exact match or `new_seq` direct descendant, catching cell up to `new_seq` before any `new_seq + 1` remote advance) and complete new state (`new_seq` -> exact match) cleanly | Unaffected while stopped, within `to_self_delay`; if cell is erased and recreated empty, next start trusts VSS server once |
 
 ## Constraints
@@ -521,7 +531,8 @@ spec 05's lease-epoch client, offered upstream):
 - Running VSS without a `FreshnessCell` is the default stateless VSS mode and
   trusts the VSS server for freshness (no rollback) as well as availability,
   with the channel balance at stake if a rolled-back state broadcasts a revoked
-  commitment before an honest `channel_reestablish` or against a colluding LSP
+  commitment before an honest `channel_reestablish`, on the invalid one an
+  honest LSP sends for a channel it has closed, or against a colluding LSP
   (spec 00, What the defaults trust).
 - Supplying a durable, failure-atomic `FreshnessCell` removes that trust for
   the cell's own observed lineage on subsequent starts; a fresh device,
@@ -600,6 +611,19 @@ rust-lightning fork `8653ce2e1` (pinned by `cc477bc`), `vss-server`
     (`:1811-1813`), remove live monitors on archive (`:1888`) and gapped
     updates (`:1599`) with `lazy = false`, and clean up superseded or archived
     `monitor_updates` with `lazy = true` (`:1735-1740, 1905, 1919-1922`).
+
+Read 2026-12-23, at rust-lightning `b050555cf`, under `lightning/src/`:
+
+- A `channel_reestablish` for a channel the manager does not hold is answered
+  with one whose commitment numbers are zero, then an error
+  (`ln/channelmanager.rs:14241-14271`). The comment there: "If the closing
+  transaction from our point of view remains unconfirmed, it'll enter a race
+  with the counterparty's to-be-broadcast latest commitment transaction."
+- A funded channel that receives a `next_commitment_number` of zero closes
+  (`ln/channel.rs:11164-11169`).
+- The monitor then queues its latest holder commitment for broadcast unless it
+  has seen a spend of the funding confirm
+  (`chain/channelmonitor.rs:4445-4460`).
 
 ## Open Questions
 

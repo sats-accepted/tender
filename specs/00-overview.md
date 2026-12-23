@@ -180,13 +180,15 @@ channel before the wallet penalizes it; on VSS under default
 `TakeoverOnStart`, a second concurrent or thawed instance can broadcast a
 revoked commitment before hitting a refused write or renewal; and on
 stateless VSS without a local freshness cell, a rolled-back store can
-broadcast a revoked commitment before reconnecting or against a colluding
-LSP and lose the channel balance under BOLT 5. Each trust buys something the user would
-otherwise wait for, hold or run: a receive that does not wait for a block,
-a single balance, a fast cold start, a stateless or serverless host, or no
-node of the user's own. Each row names what the default trusts and the
-section that owns it. What the snapshot server is trusted with, and the
-cost of trusting less, are inferred from that section, not specified:
+broadcast a revoked commitment before reconnecting, on reconnecting
+after the LSP has closed the channel, or against a colluding LSP, and
+lose the channel balance under BOLT 5. Each trust buys something the
+user would otherwise wait for, hold or run: a receive that does not wait
+for a block, a single balance, a fast cold start, a stateless or
+serverless host, or no node of the user's own. Each row names what the
+default trusts and the section that owns it. What the snapshot server is
+trusted with, and the cost of trusting less, are inferred from that
+section, not specified:
 
 | Trust | Default | Trusting less would cost | Owner |
 | --- | --- | --- | --- |
@@ -195,7 +197,7 @@ cost of trusting less, are inferred from that section, not specified:
 | The LSP confirms a force-close when the wallet has no coins to, with a received payment the LSP does not settle at stake | The wallet keeps no fee reserve | Coins held on chain, outside the balance | Channel type |
 | The LSP does not broadcast a revoked state while the wallet is offline longer than ~10 days, with the channel balance at stake | `our_to_self_delay` of 1,440 blocks (equal to the LSP's `max_client_to_self_delay`) | Longer lockup for the LSP on a force-close; raising `our_to_self_delay` past the LSP's `max_client_to_self_delay` makes the wallet refuse receives needing inbound liquidity | Liquidity |
 | No second active or thawed instance broadcasts a revoked commitment before hitting a refused VSS write or renewal, with the channel balance at stake | `TakeoverOnStart` on VSS (serverless-safe; enforces one valid writer, not one running process) | Every device sharing the store configured with a persistent local `device_id` (`DeviceId` policy) or `Strict` policy (requiring explicit `--force-takeover <epoch>` after every unclean stop) | spec 05, Acquisition, lease policy and handoff |
-| The VSS server does not roll back channel state, with the channel balance at stake (when an offline HTLC timeout broadcasts before reconnecting or when the LSP colludes with the VSS operator) | Stateless VSS with no local freshness cell | A local durable `FreshnessCell` (non-volatile storage, app storage, or a file on disk), or a local SQLite store | spec 06, Default stateless mode and its hard limit |
+| The VSS server does not roll back channel state, with the channel balance at stake (when an offline HTLC timeout broadcasts before reconnecting, when the wallet reconnects after the LSP closed the channel and before that close confirms, or when the LSP colludes with the VSS operator) | Stateless VSS with no local freshness cell | A local durable `FreshnessCell` (non-volatile storage, app storage, or a file on disk), or a local SQLite store | spec 06, Default stateless mode and its hard limit |
 | The snapshot server's view of the network | Routes from a Rapid Gossip Sync snapshot | A cold start waits for gossip from peers | Routing |
 | The chain source relays the wallet's force-close and reports blocks and fees truthfully, with a received payment the LSP does not settle, the channel balance if the LSP publishes a revoked state, and the wallet's coins on chain at stake | The LSP operator's Esplora server | A Bitcoin Core and an Esplora server of the user's own | Boundaries |
 | The chain source keeps the scripts, transactions and outputs the wallet watches private | The LSP operator's Esplora server | A Bitcoin Core and an Esplora server of the user's own | Boundaries |
@@ -480,6 +482,7 @@ it. The last column was checked on the date in Evidence.
 | The wallet closes the channel while fees are high, or its close stays unconfirmed for many blocks | The close and its claims confirm at LDK's target rate, up to 5 times the estimate and over the on-chain fee-rate limit | The wallet's, less a fee that can take every coin it has on chain; the channel's balance pays none of it |
 | The LSP goes silent and so does the chain source its operator runs: it drops the wallet's close, hides new blocks or inflates the fee estimates | The close stays unconfirmed however many coins the wallet has, or pays far more than it needs to | The wallet's, but for a payment it has claimed that expires first, which the LSP can then claim. A chain source of the user's own avoids it (What the defaults trust) |
 | The wallet starts on a stale store (a rolled-back server or a restored backup, spec 06) that holds a sent payment at least 3 blocks past its expiry, or a received one it has claimed that expires within 36 blocks or has expired | The wallet closes the channel on a revoked commitment, and broadcasts it at once if it has confirmed coins. With none, the close is saved, across restarts, and goes out if a deposit confirms while the channel's funding is still unspent. An honest LSP the wallet reaches closes on its latest state, and once that confirms a deposit sends nothing, so with no coins at the start the loss takes an LSP that is unreachable, holds its close back or cannot get it confirmed (Evidence) | The LSP can claim the whole channel balance once the revoked commitment confirms. If the LSP's close confirms instead, the wallet is paid its balance |
+| The wallet starts on a stale store, such as when it restarts after halting on the LSP's proof that it is stale (spec 06), after the LSP has closed the channel and before the wallet has seen that close confirm | The LSP no longer knows the channel and answers the wallet's `channel_reestablish` with an invalid one, on which the wallet closes on its own revoked commitment, sent or saved as in the row above. No payment need be near its expiry. A host never starts from an old copy, and after such a halt does not start a wallet with coins on chain until the LSP's close has confirmed (spec 06, Evidence) | The LSP can claim the whole channel balance once the revoked commitment confirms. If the LSP's close confirms instead, the wallet is paid its balance |
 | LSP quotes over the liquidity-fee limit | The receive is refused before an invoice exists, with the cheapest quote's fee for the amount, the limit, and the payment sizes the LSP serves | Nothing moved |
 | The amount is outside every quote's payment-size range | The receive is refused before an invoice exists, with the payment sizes the LSP serves; no quote has a fee for the amount | Nothing moved |
 | The invoice would outlast every quote that serves the amount | The receive is refused before an invoice exists, with the longest expiry those quotes allow | Nothing moved |

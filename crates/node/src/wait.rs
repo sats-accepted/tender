@@ -20,7 +20,7 @@ use ldk_node::{
 use tender_core::amount::{Msat, NotMsat};
 use tender_core::error::ErrorKind;
 use tender_core::invoice::Deadlines;
-use tender_core::splice_in::{HeldPart, LastHold};
+use tender_core::splice_in::HeldPart;
 use tokio::runtime::Handle;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, mpsc, watch};
@@ -32,7 +32,10 @@ use crate::invoices::{
 };
 use crate::kv::{self, KvError, KvStore};
 use crate::pay::Reason;
-use crate::splice_in::{self, SpliceInConfig, SpliceInError, SpliceInEvent, SpliceInFailure};
+use crate::slot::SpliceSlot;
+use crate::splice_in::{
+    self, Driver, SpliceInConfig, SpliceInError, SpliceInEvent, SpliceInFailure,
+};
 
 /// How many events a subscriber may fall behind before it is told it has.
 const BACKLOG: usize = 256;
@@ -420,6 +423,7 @@ impl Events {
         kv: KvStore,
         startup: StartupState,
         splice_in_config: SpliceInConfig,
+        splice_slot: SpliceSlot,
     ) -> Self {
         let end = Arc::new(OnceLock::new());
         // The loop holds the only senders, so however it ends, every subscriber sees it.
@@ -432,7 +436,7 @@ impl Events {
                 &node,
                 &kv,
                 startup,
-                splice_in_config,
+                Driver::new(splice_in_config, splice_slot),
                 &handling,
                 &mut stopping,
                 &mut new_deadlines,
@@ -783,7 +787,7 @@ async fn handle(
     node: &Arc<Node>,
     kv: &KvStore,
     startup: StartupState,
-    splice_in_config: SpliceInConfig,
+    mut driver: Driver,
     sender: &broadcast::Sender<WalletEvent>,
     stop: &mut watch::Receiver<bool>,
     new_deadlines: &mut mpsc::Receiver<(PaymentHash, Duration)>,
@@ -793,11 +797,10 @@ async fn handle(
         deadlines.add(payment_hash, deadline);
     }
     let mut seen_deposits = startup.seen_deposits;
-    let mut last_hold = LastHold::default();
     for splice_event in startup.splice_events {
         let _ = sender.send(WalletEvent::from(splice_event));
     }
-    if let Some(splice_event) = splice_in::drive(node, kv, splice_in_config, &mut last_hold)
+    if let Some(splice_event) = splice_in::drive(node, kv, &mut driver)
         .await
         .map_err(Unhandled::SpliceIn)?
     {
@@ -816,6 +819,16 @@ async fn handle(
                 continue;
             }
             () = tokio::time::sleep(wait.unwrap_or_default()), if wait.is_some() => continue,
+            starting = driver.queued() => {
+                if let Some(splice_event) =
+                    splice_in::start(node, kv, &mut driver, starting)
+                        .await
+                        .map_err(Unhandled::SpliceIn)?
+                {
+                    let _ = sender.send(WalletEvent::from(splice_event));
+                }
+                continue;
+            }
             event = node.next_event_async() => event,
         };
         if let Some(event) = translate(&event) {
@@ -840,10 +853,9 @@ async fn handle(
                 let _ = sender.send(WalletEvent::OnchainReceived { txid, status });
             }
         }
-        for splice_event in
-            splice_in::handle_event(node, kv, splice_in_config, &mut last_hold, &event)
-                .await
-                .map_err(Unhandled::SpliceIn)?
+        for splice_event in splice_in::handle_event(node, kv, &mut driver, &event)
+            .await
+            .map_err(Unhandled::SpliceIn)?
         {
             let _ = sender.send(WalletEvent::from(splice_event));
         }

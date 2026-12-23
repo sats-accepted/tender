@@ -397,7 +397,7 @@ e2e filter="": images
     cargo build -q -p tender-daemon
     cargo test -p tender-cli --test e2e -- --ignored --skip faults:: {{quote(filter)}}
 
-# Run the fail-stop scenarios (spec 01, Failure Modes) against a tenderd built with fault-injection
+# Run the scenarios that fail or hold store calls (spec 01, Failure Modes) against a tenderd built with fault-injection
 e2e-faults filter="faults::": images
     cargo build -q -p tender-daemon --features fault-injection --target-dir target/faults
     TENDER_E2E_TENDERD={{quote(justfile_directory() / "target/faults/debug/tenderd")}} cargo test -p tender-cli --test e2e -- --ignored {{quote(filter)}}

@@ -62,6 +62,7 @@ pub(super) fn path_of(payment_hash: PaymentHash) -> String {
     responses(
         (status = CREATED, body = InvoiceResource, headers(("Location" = String))),
         (status = BAD_REQUEST, body = ProblemDetails, content_type = "application/problem+json"),
+        (status = CONFLICT, body = ProblemDetails, content_type = "application/problem+json"),
         (status = PAYLOAD_TOO_LARGE, body = ProblemDetails, content_type = "application/problem+json"),
         (status = UNSUPPORTED_MEDIA_TYPE, body = ProblemDetails, content_type = "application/problem+json"),
         (status = UNPROCESSABLE_ENTITY, body = ProblemDetails, content_type = "application/problem+json"),

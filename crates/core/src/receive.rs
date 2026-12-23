@@ -1,7 +1,11 @@
 //! Spec 00, Liquidity: a receive buys inbound capacity only when no channel has room for it,
-//! and is refused when its amount is zero.
+//! and is refused when its amount is zero. Spec 03, Receives and the splice slot: one that would
+//! buy is refused while a splice of the wallet's is unlocked.
+
+use std::fmt;
 
 use crate::amount::Msat;
+use crate::balance::SignedSplice;
 
 /// A usable channel, as a receive sees it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -26,6 +30,34 @@ pub enum Route {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AmountZero;
 
+/// A splice the wallet contributes to that has not locked.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum UnlockedSplice<Tx> {
+    /// Queued, being negotiated or being signed, so with no transaction to name yet.
+    Negotiating,
+    Signed(SignedSplice<Tx>),
+}
+
+impl<Tx: fmt::Display> fmt::Display for UnlockedSplice<Tx> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Negotiating => f.write_str("a splice still being negotiated"),
+            Self::Signed(SignedSplice {
+                txid,
+                confirmations,
+            }) => write!(f, "splice {txid} at {confirmations} confirmation(s)"),
+        }
+    }
+}
+
+/// Why a receive has no route.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Refused<Tx> {
+    AmountZero,
+    /// It needs inbound capacity, which the LSP cannot add while `0` is unlocked.
+    SpliceUnlocked(UnlockedSplice<Tx>),
+}
+
 /// Checks that a receive's `amount` is above zero.
 ///
 /// # Errors
@@ -39,19 +71,26 @@ pub fn amount(amount: Msat) -> Result<Msat, AmountZero> {
     }
 }
 
-/// The route for a receive of `amount`, given each usable channel, judged alone.
+/// The route for a receive of `amount`, given each usable channel, judged alone, and the wallet's
+/// `unlocked` splice, if any.
 ///
 /// # Errors
 ///
-/// `amount` is zero.
-pub fn route(amount: Msat, channels: &[Inbound]) -> Result<Route, AmountZero> {
-    self::amount(amount)?;
+/// `amount` is zero, or no channel has room for it while a splice of the wallet's is unlocked.
+pub fn route<Tx>(
+    amount: Msat,
+    channels: &[Inbound],
+    unlocked: Option<UnlockedSplice<Tx>>,
+) -> Result<Route, Refused<Tx>> {
+    self::amount(amount).map_err(|AmountZero| Refused::AmountZero)?;
     let takes = |channel: &Inbound| channel.htlc_maximum >= amount && channel.room >= amount;
-    Ok(if channels.iter().any(takes) {
-        Route::Channel
-    } else {
-        Route::Lsps2
-    })
+    if channels.iter().any(takes) {
+        return Ok(Route::Channel);
+    }
+    match unlocked {
+        None => Ok(Route::Lsps2),
+        Some(splice) => Err(Refused::SpliceUnlocked(splice)),
+    }
 }
 
 #[cfg(test)]
@@ -59,6 +98,11 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+
+    /// The route with no splice of the wallet's unlocked.
+    fn route(amount: Msat, channels: &[Inbound]) -> Result<Route, Refused<u8>> {
+        super::route(amount, channels, None)
+    }
 
     fn channel(room: u64, htlc_maximum: u64) -> Inbound {
         Inbound {
@@ -114,10 +158,10 @@ mod tests {
     fn a_receive_of_zero_is_refused() {
         assert_eq!(amount(Msat(0)), Err(AmountZero));
         assert_eq!(amount(Msat(1)), Ok(Msat(1)));
-        assert_eq!(route(Msat(0), &[]), Err(AmountZero));
+        assert_eq!(route(Msat(0), &[]), Err(Refused::AmountZero));
         assert_eq!(
             route(Msat(0), &[channel(1_000_000, 5_000_000)]),
-            Err(AmountZero)
+            Err(Refused::AmountZero)
         );
     }
 
@@ -179,6 +223,22 @@ mod tests {
         prop_oneof![3 => (1..10_000_000_u64, channels()), 4 => near, 1 => wide]
     }
 
+    #[test]
+    fn a_receive_needing_inbound_is_refused_while_our_splice_is_unlocked() {
+        let channels = [channel(3_900_000, 5_000_000)];
+        let signed = UnlockedSplice::Signed(SignedSplice {
+            txid: 7,
+            confirmations: 1,
+        });
+        for unlocked in [UnlockedSplice::Negotiating, signed] {
+            let refused = Err(Refused::SpliceUnlocked(unlocked));
+            let route = |amount| super::route(Msat(amount), &channels, Some(unlocked));
+            assert_eq!(route(3_900_001), refused);
+            assert_eq!(route(3_900_000), Ok(Route::Channel));
+            assert_eq!(route(0), Err(Refused::AmountZero));
+        }
+    }
+
     proptest! {
         #[test]
         fn a_receive_takes_a_channel_only_when_one_carries_it_alone(
@@ -194,7 +254,7 @@ mod tests {
 
         #[test]
         fn a_receive_of_zero_is_refused_whatever_the_channels(channels in channels()) {
-            prop_assert_eq!(route(Msat(0), &channels), Err(AmountZero));
+            prop_assert_eq!(route(Msat(0), &channels), Err(Refused::AmountZero));
         }
 
         #[test]

@@ -4,6 +4,7 @@
 
 use std::time::Duration;
 
+use ldk_node::bitcoin::Txid;
 use ldk_node::lightning_invoice::{
     Bolt11Invoice, Bolt11InvoiceDescription, CreationError, Description,
 };
@@ -12,24 +13,31 @@ use ldk_node::liquidity::LSPS2Offer;
 use ldk_node::payment::{
     InboundPaymentLookup, PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus,
 };
-use ldk_node::{Node, NodeError};
+use ldk_node::{ChannelDetails, Node, NodeError};
 use tender_core::amount::{Msat, Ppm};
 use tender_core::error::ErrorKind;
 use tender_core::fee_limit::MaxLiquidityFee;
 use tender_core::invoice::Paid;
 use tender_core::quote::{Chosen, PaymentSizes, Quote, Refusal, ToSelfDelaySupport, choose};
 use tender_core::to_self_delay::ToSelfDelay;
+use tokio::runtime::Handle;
 use tokio::task::JoinError;
 
-use tender_core::receive::{self, Inbound, Route, route};
+use tender_core::receive::{self, Inbound, Refused, Route, UnlockedSplice, route};
 
+use crate::channels::closing;
 use crate::invoices;
 use crate::kv::KvError;
+use crate::slot::{Buying, SpliceSlot};
+use crate::splice_in::unlocked_splice;
 use crate::{Channels, Wallet, joined};
 
 /// How often a buy is tried, each time with fresh quotes, while the LSP does not answer or
 /// refuses: LDK Node's count for the quotes it chooses itself.
 const BUY_ATTEMPTS: usize = 3;
+
+/// How long a receive waits for a splice-in to start, or for the buys that one is queued behind.
+const SLOT_WAIT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, thiserror::Error)]
 pub enum ReceiveError {
@@ -89,6 +97,15 @@ pub enum ReceiveError {
         #[source]
         source: JoinError,
     },
+    #[error(
+        "a receive of {amount} needs inbound capacity, and a splice-in was still starting after {waited:?}"
+    )]
+    SpliceStarting { amount: Msat, waited: Duration },
+    #[error("a receive of {amount} needs inbound capacity, which waits for {splice} to lock")]
+    SpliceUnlocked {
+        amount: Msat,
+        splice: UnlockedSplice<Txid>,
+    },
     #[error("the channel to the LSP was not usable within {waited:?} to receive {amount}")]
     Unusable { amount: Msat, waited: Duration },
 }
@@ -125,7 +142,9 @@ impl ReceiveError {
                 ..
             }
             | Self::Shutdown { .. }
+            | Self::SpliceStarting { .. }
             | Self::Unusable { .. } => ErrorKind::Transient,
+            Self::SpliceUnlocked { .. } => ErrorKind::State,
         }
     }
 }
@@ -253,13 +272,72 @@ fn bought(
     })
 }
 
+/// The route for a receive of `amount` over the LSP's `channels`.
+fn routed(amount: Msat, channels: &[ChannelDetails]) -> Result<Route, ReceiveError> {
+    let inbound: Vec<_> = channels
+        .iter()
+        .filter(|channel| channel.is_usable)
+        // LDK knows the maximum once the peer has accepted the channel, before it is usable.
+        .filter_map(|channel| {
+            channel.inbound_htlc_maximum_msat.map(|maximum| Inbound {
+                room: Msat(channel.inbound_capacity_msat),
+                htlc_maximum: Msat(maximum),
+            })
+        })
+        .collect();
+    let unlocked = channels
+        .iter()
+        .filter(|channel| !closing(channel))
+        .find_map(unlocked_splice);
+    route(amount, &inbound, unlocked).map_err(|refused| match refused {
+        Refused::AmountZero => ReceiveError::AmountZero,
+        Refused::SpliceUnlocked(splice) => ReceiveError::SpliceUnlocked { amount, splice },
+    })
+}
+
+/// The route for a receive of `amount`, and the splice slot when it needs a buy, which is decided
+/// again on `list`'s channels once the slot is held; `wait` bounds the wait for it.
+async fn route_held(
+    runtime: &Handle,
+    slot: &SpliceSlot,
+    wait: Duration,
+    amount: Msat,
+    channels: &[ChannelDetails],
+    list: impl FnOnce() -> Vec<ChannelDetails>,
+) -> Result<(Route, Option<Buying>), ReceiveError> {
+    if routed(amount, channels)? == Route::Channel {
+        return Ok((Route::Channel, None));
+    }
+    let waiting = {
+        // The caller's task may be on no runtime, and a timer takes the current one's.
+        let _entered = runtime.enter();
+        tokio::time::timeout(wait, slot.buy())
+    };
+    let buying = waiting.await.map_err(|_| ReceiveError::SpliceStarting {
+        amount,
+        waited: wait,
+    })?;
+    let channels = list();
+    if !channels.is_empty() && !channels.iter().any(|channel| channel.is_usable) {
+        return Err(ReceiveError::Unusable {
+            amount,
+            waited: Duration::ZERO,
+        });
+    }
+    Ok(match routed(amount, &channels)? {
+        Route::Channel => (Route::Channel, None),
+        Route::Lsps2 => (Route::Lsps2, Some(buying)),
+    })
+}
+
 impl Wallet {
     /// An invoice for `amount`, recorded in the wallet's store before it is returned; a JIT
     /// channel is bought only within the liquidity-fee limit, and [`Receivable`] has its fee.
     ///
     /// # Errors
     ///
-    /// The amount is zero, the description is too long, the channel does not become usable, no
+    /// The amount is zero, the description is too long, the channel does not become usable, the
+    /// receive needs inbound capacity while a splice of the wallet's is starting or unlocked, no
     /// quote of the LSP's fits the receive and the limit, buying the liquidity, making the
     /// invoice or recording it fails, or the runtime shuts down.
     pub async fn receive(
@@ -282,18 +360,6 @@ impl Wallet {
             Channels::Unusable { waited } => return Err(ReceiveError::Unusable { amount, waited }),
             Channels::Usable { channels, .. } => channels,
         };
-        let inbound: Vec<_> = channels
-            .iter()
-            .filter(|channel| channel.is_usable)
-            // LDK knows the maximum once the peer has accepted the channel, before it is usable.
-            .filter_map(|channel| {
-                channel.inbound_htlc_maximum_msat.map(|maximum| Inbound {
-                    room: Msat(channel.inbound_capacity_msat),
-                    htlc_maximum: Msat(maximum),
-                })
-            })
-            .collect();
-        let route = route(amount, &inbound).map_err(|_| ReceiveError::AmountZero)?;
         let limit = self.max_liquidity_fee;
         let delay = self.our_to_self_delay;
         let kv = self.kv.clone();
@@ -301,6 +367,16 @@ impl Wallet {
         let handle = self.runtime.clone();
         // Reserved before spawning so sending after recording never blocks or fails.
         let deadline_permit = self.events.reserve_deadline().await;
+        // Awaited here and not in the task, so a caller gone while it waits buys nothing.
+        let (route, buying) = route_held(
+            &self.runtime,
+            &self.splice_slot,
+            SLOT_WAIT,
+            amount,
+            &channels,
+            || self.lsp_channels(),
+        )
+        .await?;
         // Detached on the wallet's runtime so dropping the caller's future never leaves an
         // invoice created by LDK Node unrecorded or unwatched.
         let task = self.runtime.spawn(async move {
@@ -330,6 +406,7 @@ impl Wallet {
             if let (Some(permit), Some(ends)) = (deadline_permit, ends) {
                 permit.send(invoice.payment_hash(), ends);
             }
+            drop(buying);
             Ok(Receivable { invoice, lsp_fee })
         });
         joined(task).await.map_err(shutdown)?
@@ -340,12 +417,139 @@ impl Wallet {
 mod tests {
     use std::collections::BTreeSet;
 
+    use ldk_node::lightning::ln::channel_state::{ChannelShutdownState, SpliceCandidateStatus};
     use ldk_node::lightning::ln::channelmanager::PaymentId;
     use ldk_node::lightning_liquidity::lsps2::msgs::LSPS2OpeningFeeParams;
     use ldk_node::lightning_liquidity::lsps2::utils::compute_opening_fee;
     use proptest::prelude::*;
 
     use super::*;
+    use crate::slot::Starts;
+    use crate::splice_in::tests::{ours, splice, usable_channel};
+
+    /// `usable_channel` with room for 500,000 msat.
+    fn with_room() -> ChannelDetails {
+        ChannelDetails {
+            inbound_htlc_maximum_msat: Some(50_000_000),
+            ..usable_channel()
+        }
+    }
+
+    /// `with_room`, with the wallet's splice queued on it.
+    fn splicing() -> ChannelDetails {
+        ChannelDetails {
+            splice_details: Some(splice(vec![ours(
+                SpliceCandidateStatus::WaitingOnQuiescence,
+            )])),
+            ..with_room()
+        }
+    }
+
+    fn on_a_runtime<F: Future>(run: impl FnOnce(Handle) -> F) -> F::Output {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(run(runtime.handle().clone()))
+    }
+
+    #[test]
+    fn a_splice_on_a_closing_channel_refuses_no_receive() {
+        let shutting_down = ChannelDetails {
+            channel_shutdown_state: Some(ChannelShutdownState::ShutdownInitiated),
+            is_usable: false,
+            ..splicing()
+        };
+        let routed = |channel| routed(Msat(500_001), &[channel]);
+        assert!(matches!(routed(shutting_down), Ok(Route::Lsps2)));
+        assert!(matches!(
+            routed(splicing()),
+            Err(ReceiveError::SpliceUnlocked { .. })
+        ));
+    }
+
+    #[test]
+    fn a_receive_that_waited_for_the_driver_sees_the_splice_it_started() {
+        on_a_runtime(|runtime| async move {
+            let slot = SpliceSlot::default();
+            let starting = Starts::new(slot.clone()).try_start().unwrap();
+            let before = [with_room()];
+            let routed = route_held(
+                &runtime,
+                &slot,
+                Duration::from_secs(60),
+                Msat(500_001),
+                &before,
+                || vec![splicing()],
+            );
+            let (routed, ()) = tokio::join!(routed, async {
+                tokio::task::yield_now().await;
+                drop(starting);
+            });
+            assert!(matches!(
+                routed,
+                Err(ReceiveError::SpliceUnlocked {
+                    amount: Msat(500_001),
+                    splice: UnlockedSplice::Negotiating,
+                })
+            ));
+        });
+    }
+
+    #[test]
+    fn a_receive_waits_no_longer_than_its_bound_for_a_splice_in_to_start() {
+        on_a_runtime(|runtime| async move {
+            let slot = SpliceSlot::default();
+            let _starting = Starts::new(slot.clone()).try_start().unwrap();
+            let wait = Duration::from_millis(1);
+            let channels = [with_room()];
+            let held = |amount| {
+                route_held(&runtime, &slot, wait, Msat(amount), &channels, || {
+                    vec![with_room()]
+                })
+            };
+            let refused = held(500_001).await.unwrap_err();
+            assert!(matches!(
+                refused,
+                ReceiveError::SpliceStarting { amount: Msat(500_001), waited } if waited == wait
+            ));
+            assert_eq!(refused.kind(), ErrorKind::Transient);
+            assert!(matches!(held(500_000).await, Ok((Route::Channel, None))));
+        });
+    }
+
+    #[test]
+    fn a_receive_holds_the_slot_only_to_buy() {
+        on_a_runtime(|runtime| async move {
+            let slot = SpliceSlot::default();
+            let mut starts = Starts::new(slot.clone());
+            let wait = Duration::from_secs(60);
+            let channels = [with_room()];
+            let held =
+                |after| route_held(&runtime, &slot, wait, Msat(500_001), &channels, || after);
+            let bought = held(vec![with_room()]).await.unwrap();
+            assert!(matches!(bought, (Route::Lsps2, Some(_))));
+            assert!(starts.try_start().is_none());
+            drop(bought);
+            drop(starts.queued().await);
+
+            let roomier = ChannelDetails {
+                inbound_capacity_msat: 500_001,
+                ..with_room()
+            };
+            let routed = held(vec![roomier]).await.unwrap();
+            assert!(matches!(routed, (Route::Channel, None)));
+            let unusable = ChannelDetails {
+                is_usable: false,
+                ..with_room()
+            };
+            assert!(matches!(
+                held(vec![unusable]).await,
+                Err(ReceiveError::Unusable { .. })
+            ));
+            assert!(starts.try_start().is_some());
+        });
+    }
 
     fn inbound(hash: [u8; 32], status: PaymentStatus, skimmed: Option<u64>) -> PaymentDetails {
         PaymentDetails {

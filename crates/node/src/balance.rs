@@ -16,8 +16,8 @@ use ldk_node::{
 };
 use tender_core::amount::{Msat, Sat};
 use tender_core::balance::{
-    Balance, BalanceSnapshot, LiveSpliceIn, PendingPart, SignedSplice, UnconfirmedCoin,
-    compute_balance, synced_at,
+    Balance, BalanceSnapshot, LiveSpliceIn, PendingPart, UnconfirmedCoin, compute_balance,
+    synced_at,
 };
 use tender_core::closing::{ChannelClaim, Claim, Listing};
 use tender_core::error::ErrorKind;
@@ -27,7 +27,7 @@ use tokio::task::JoinError;
 use crate::Wallet;
 use crate::channels::closing;
 use crate::kv::{KvError, SpliceInRecord, SpliceInRecordState, SpliceInRecords};
-use crate::splice_in::{self, SpliceInConfig};
+use crate::splice_in::{self, SpliceInConfig, candidate_signed, reported_round};
 
 #[derive(Debug, thiserror::Error)]
 pub enum BalanceError {
@@ -174,24 +174,6 @@ fn pending_inbound_htlc_msat(htlc: &InboundHTLCDetails) -> Option<Msat> {
     }
 }
 
-fn candidate_signed(
-    candidate: &SpliceCandidate,
-    confirmed: Option<(Txid, u32)>,
-) -> Option<SignedSplice<Txid>> {
-    match &candidate.status {
-        SpliceCandidateStatus::Negotiated { txid, .. } => {
-            let confirmations = confirmed
-                .filter(|(confirmed_txid, _)| *confirmed_txid == *txid)
-                .map_or(0, |(_, depth)| depth);
-            Some(SignedSplice {
-                txid: *txid,
-                confirmations,
-            })
-        }
-        _ => None,
-    }
-}
-
 struct SpliceInGroup<'a> {
     id: Option<UserSpliceId>,
     entries: Vec<(&'a SpliceCandidate, u64)>,
@@ -242,21 +224,7 @@ fn collect_live_splice_ins(
                 },
             );
         for group in groups {
-            let chosen = confirmed
-                .and_then(|(confirmed_txid, _)| {
-                    group.entries.iter().copied().find(|(candidate, _)| {
-                        matches!(
-                            candidate.status,
-                            SpliceCandidateStatus::Negotiated { txid, .. } if txid == confirmed_txid
-                        )
-                    })
-                })
-                .or_else(|| {
-                    group.entries.iter().copied().rfind(|(candidate, _)| {
-                        matches!(candidate.status, SpliceCandidateStatus::Negotiated { .. })
-                    })
-                })
-                .or_else(|| group.entries.last().copied());
+            let chosen = reported_round(&group.entries, confirmed, |(candidate, _)| candidate);
             let Some((candidate, amount_sats)) = chosen else {
                 continue;
             };
@@ -580,6 +548,7 @@ mod tests {
         UserSpliceId,
     };
     use proptest::prelude::*;
+    use tender_core::balance::SignedSplice;
     use tender_core::closing::Unlocks;
     use tender_core::fee_rate::MaxOnchainFeeRate;
     use tender_core::splice_in::MaxSpliceInFeeShare;

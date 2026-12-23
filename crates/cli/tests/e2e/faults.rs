@@ -1,5 +1,6 @@
-//! Spec 01, Failure Modes: the node's fail-stop, driven by store calls the `fault-injection`
-//! build of `tenderd` fails or holds; `just e2e-faults` runs these against that build.
+//! Spec 01, Failure Modes: the node's fail-stop, and spec 03, Receives and the splice slot: a buy
+//! held open. Both are driven by store calls the `fault-injection` build of `tenderd` fails or
+//! holds; `just e2e-faults` runs these against that build.
 
 use std::io::Write as _;
 use std::os::unix::net::UnixStream as StdUnixStream;
@@ -322,6 +323,69 @@ fn a_failed_publish_or_cold_tombstone_read_is_record_failed_and_the_daemon_serve
         Bytes::new(),
     )?;
     assert_eq!(status, StatusCode::NOT_FOUND);
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs Docker, just images and the fault-injection tenderd; run with just e2e-faults"]
+fn a_splice_in_due_during_a_buy_starts_once_the_buy_ends() -> Result<(), Box<dyn Error>> {
+    let (project, mut wallet, faults) = faulty_wallet()?;
+    // A buy holds the splice slot until its invoice is recorded.
+    let plan = "write tender/open_invoices/* 1 gate:buy";
+    wallet.restart(&project, &faults.env(plan))?;
+    let mut events = wallet.subscribe()?;
+    let mut buying = wallet.spawn_receive("60000000")?;
+    faults.parked("buy")?;
+
+    project.send_to_address(&wallet.run(&["address"])?, 50_000)?;
+    events.wait_for(&wallet, tender_api::EVENT_ONCHAIN_RECEIVED)?;
+    project.mine(1)?;
+    lsp_at_tip(&project)?;
+    let (_, before) = events.wait_past(&wallet, tender_api::EVENT_ONCHAIN_RECEIVED)?;
+    assert_eq!(before, Vec::<String>::new());
+    // The driver decides just after that event; a whole sync later, it has queued its start.
+    let synced = wallet
+        .api_get::<tender_api::Balance>("/balance")?
+        .onchain_synced_at;
+    until("another on-chain sync", WAIT, || {
+        Ok(wallet
+            .api_get::<tender_api::Balance>("/balance")
+            .is_ok_and(|now| now.onchain_synced_at != synced))
+    })?;
+    let refused = |wallet: &Wallet| -> Result<(StatusCode, String), Box<dyn Error>> {
+        let request = serde_json::json!({ "amount_msat": "60000000", "description": "" });
+        let (status, _, problem) = wallet.api_post("/invoices", &request)?;
+        Ok((status, problem["type"].as_str().unwrap_or_default().into()))
+    };
+    // Only a queued start makes a second buy wait.
+    assert_eq!(
+        refused(&wallet)?,
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "/problems/splice-starting".to_string()
+        )
+    );
+
+    // Failed, so no bought invoice is left open.
+    let height = project.bitcoin_cli(&["getblockcount"])?;
+    faults.release("buy", false)?;
+    let bought = ended(&mut buying)?;
+    assert!(!bought.status.success(), "{}", bought.stdout);
+    assert!(
+        bought.stderr.contains("/problems/invoice-unrecorded"),
+        "{}",
+        bought.stderr
+    );
+    let (_, before) = events.wait_past(&wallet, tender_api::EVENT_SPLICE_IN_STARTED)?;
+    assert_eq!(before, Vec::<String>::new());
+    assert_eq!(project.bitcoin_cli(&["getblockcount"])?, height);
+    assert_eq!(
+        refused(&wallet)?,
+        (
+            StatusCode::CONFLICT,
+            "/problems/splice-unlocked".to_string()
+        )
+    );
     Ok(())
 }
 

@@ -255,7 +255,10 @@ are in spec 06.
   Lightning send whose amount is over the most its next HTLC can carry, an
   expired invoice, the
   node's own refusal of a send), `503` while the wallet cannot answer for
-  now (no channel with the LSP usable after the wait for it, the LSP out
+  now (no channel with the LSP usable after the wait for it, or none left
+  usable once a receive had waited for a splice-in to start, a splice-in
+  still starting after a receive waited 10 s for it (spec 03, Receives and
+  the splice slot), the LSP out
   of reach, quoting nothing or failing a liquidity request, a send the node refused with
   no snapshot of the network after the RGS server failed to give one
   (spec 00, Routing), the wallet stopping, its node fail-stopped), and `500`
@@ -1322,6 +1325,15 @@ spec 06, Evidence.
   `pay_for_offer` already takes the caller's `PaymentId`. Keysend has no
   caller; BOLT12 covers payments without an invoice. Settled when an offers
   path is built.
+- **How long a receive may take.** One that needs inbound capacity can take
+  about 70 s: 30 s for the channel to come back, 10 s for a splice-in to
+  start, and 30 s for three attempts at a buy, plus 10 s if the node has
+  just started and is still learning which protocols the LSP speaks. A
+  client that gives up sooner learns nothing, and once the buy has begun,
+  the invoice is bought and recorded without it. The choice is a deadline
+  for the whole receive, set in the library, and with it what a caller that
+  leaves during the buy gets: nothing, as now, or a way to read the invoice
+  it paid for. Settled by the maintainer.
 - **The channel becoming usable again.** LDK Node raises no event when the
   channel with the LSP is usable after a start, so the wait before a send
   or receive polls for it. Settled by an LDK Node event for it.

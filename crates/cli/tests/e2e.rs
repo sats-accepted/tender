@@ -1845,6 +1845,40 @@ fn a_splice_in_confirming_across_a_restart_is_counted_once_it_locks() -> Result<
 
 #[test]
 #[ignore = "needs Docker and just images; run with just e2e"]
+fn a_receive_needing_inbound_while_a_splice_in_confirms_is_refused() -> Result<(), Box<dyn Error>> {
+    const OVER_ROOM_MSAT: &str = "60000000";
+    let (project, wallet) = with_a_channel()?;
+    let opened_txid = funding_txid(&the_channel(&project)?)?.to_string();
+    let mut events = wallet.subscribe()?;
+    project.send_to_address(&wallet.run(&["address"])?, 50_000)?;
+    events.wait_for(&wallet, tender_api::EVENT_ONCHAIN_RECEIVED)?;
+    project.mine(1)?;
+    lsp_at_tip(&project)?;
+    events.wait_past_decision(&wallet, tender_api::EVENT_SPLICE_IN_STARTED)?;
+    let splice_txid = wait_for_mempool_tx(&project, &opened_txid)?;
+
+    let request = serde_json::json!({ "amount_msat": OVER_ROOM_MSAT, "description": "" });
+    let (status, location, problem) = wallet.api_post("/invoices", &request)?;
+    assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+    assert_eq!(location, None);
+    assert_eq!(problem["type"], "/problems/splice-unlocked");
+    assert_eq!(problem["txid"], splice_txid.as_str());
+    assert_eq!(problem["confirmations"], 0);
+
+    assert_eq!(
+        receive(&wallet, &project, "1000000")?,
+        "received 1000000 msat, the LSP withheld 0 msat"
+    );
+
+    project.mine(1)?;
+    lsp_at_tip(&project)?;
+    events.wait_for(&wallet, tender_api::EVENT_SPLICE_IN_CONFIRMED)?;
+    receive(&wallet, &project, OVER_ROOM_MSAT)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs Docker and just images; run with just e2e"]
 fn a_deposit_before_any_channel_is_spliced_in_after_the_first_receive() -> Result<(), Box<dyn Error>>
 {
     let msat = |v| tender_api::MsatString(tender_core::amount::Msat(v));

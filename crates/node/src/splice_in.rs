@@ -7,14 +7,18 @@ use std::sync::Arc;
 
 use ldk_node::bitcoin::secp256k1::PublicKey;
 use ldk_node::bitcoin::{self, OutPoint, Txid};
+use ldk_node::lightning::ln::channel_state::SpliceCandidateStatus;
 use ldk_node::lightning::ln::types::ChannelId;
 use ldk_node::payment::{ConfirmationStatus, OnchainTxStatus, UnspentOutput};
 use ldk_node::{
-    ChannelDetails, Event, ExpectedSpliceInContribution, Node, NodeError, SpliceContribution,
-    SpliceDiscardReason, SpliceFailureReason, SpliceParameters, UserChannelId, UserSpliceId,
+    ChannelDetails, Event, ExpectedSpliceInContribution, Node, NodeError, SpliceCandidate,
+    SpliceContribution, SpliceDiscardReason, SpliceFailureReason, SpliceParameters, UserChannelId,
+    UserSpliceId,
 };
 use tender_core::amount::Sat;
+use tender_core::balance::SignedSplice;
 use tender_core::fee_rate::{Bid, FeeRate, MaxOnchainFeeRate};
+use tender_core::receive::UnlockedSplice;
 use tender_core::splice_in::{
     Channel as CoreChannel, Coin, Decision, HeldPart, LastHold, MaxSpliceInFeeShare, decide,
     fee_hold,
@@ -26,6 +30,7 @@ use crate::channels::ChannelState;
 use crate::kv::{
     self, KvError, KvStore, RecordedContribution, SpliceInRecord, SpliceInRecordState,
 };
+use crate::slot::{SpliceSlot, Starting, Starts};
 
 /// Why a splice-in failed.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -191,12 +196,63 @@ fn next_user_splice_id() -> Result<UserSpliceId, SpliceInError> {
 }
 
 fn has_wallet_splice(channel: &ChannelDetails) -> bool {
-    channel.splice_details.as_ref().is_some_and(|details| {
-        details
-            .candidates
-            .iter()
-            .any(|candidate| candidate.contribution.is_some())
+    unlocked_splice(channel).is_some()
+}
+
+/// The txid and depth of `candidate` once signed, given the round of its channel that confirmed.
+pub(crate) fn candidate_signed(
+    candidate: &SpliceCandidate,
+    confirmed: Option<(Txid, u32)>,
+) -> Option<SignedSplice<Txid>> {
+    let SpliceCandidateStatus::Negotiated { txid, .. } = candidate.status else {
+        return None;
+    };
+    Some(SignedSplice {
+        txid,
+        confirmations: confirmed
+            .filter(|(confirmed_txid, _)| *confirmed_txid == txid)
+            .map_or(0, |(_, depth)| depth),
     })
+}
+
+/// The one of a splice's `rounds` to report: the confirmed one, else the last signed, else the
+/// last.
+pub(crate) fn reported_round<'a, R: Copy>(
+    rounds: &[R],
+    confirmed: Option<(Txid, u32)>,
+    candidate: impl Fn(R) -> &'a SpliceCandidate,
+) -> Option<R> {
+    let txid = |round| candidate_signed(candidate(round), None).map(|signed| signed.txid);
+    let find_last = |matches: &dyn Fn(Txid) -> bool| {
+        rounds
+            .iter()
+            .copied()
+            .rfind(|round| txid(*round).is_some_and(matches))
+    };
+    confirmed
+        .and_then(|(confirmed, _)| find_last(&|txid| txid == confirmed))
+        .or_else(|| find_last(&|_| true))
+        .or_else(|| rounds.last().copied())
+}
+
+/// The wallet's splice `channel` has yet to lock, from LDK alone (spec 03, Records and restarts).
+/// A splice only the LSP funds is not one.
+pub(crate) fn unlocked_splice(channel: &ChannelDetails) -> Option<UnlockedSplice<Txid>> {
+    let details = channel.splice_details.as_ref()?;
+    let confirmed = details
+        .confirmed_candidate
+        .as_ref()
+        .map(|candidate| (candidate.txid, candidate.confirmations));
+    let ours: Vec<&SpliceCandidate> = details
+        .candidates
+        .iter()
+        .filter(|candidate| candidate.contribution.is_some())
+        .collect();
+    let round = reported_round(&ours, confirmed, |candidate| candidate)?;
+    Some(
+        candidate_signed(round, confirmed)
+            .map_or(UnlockedSplice::Negotiating, UnlockedSplice::Signed),
+    )
 }
 
 pub(crate) fn channel_state(
@@ -325,6 +381,57 @@ async fn remove_or_pass_over(kv: &KvStore, id: UserSpliceId) -> Result<(), KvErr
     }
 }
 
+/// A splice-in to start on `target`.
+struct Start {
+    target: ChannelTarget,
+    included: Vec<Coin<OutPoint>>,
+    max_fee: Sat,
+    rate: FeeRate,
+}
+
+enum Decided {
+    /// Nothing starts; the event is a fee hold that is new.
+    Hold(Option<SpliceInEvent>),
+    Start(Start),
+}
+
+async fn decide_on(
+    kv: &KvStore,
+    config: SpliceInConfig,
+    snapshot: &NodeSnapshot,
+    last_hold: &mut LastHold<OutPoint>,
+) -> Result<Decided, SpliceInError> {
+    let records = kv.list_splice_ins().await?.records;
+    let (channel, target) = channel_state(config.lsp, &snapshot.channels, &records);
+    let coins = confirmed_unreserved_coins(&snapshot.unspent);
+    let bid = Bid::resolve(None, snapshot.funding_fee_rate, config.max_onchain_fee_rate);
+    let decision = decide(
+        channel,
+        coins.iter().copied(),
+        bid,
+        config.max_splice_in_fee_share,
+    );
+    if let Some(part) = last_hold.observe(fee_hold(&decision, &coins, bid)) {
+        return Ok(Decided::Hold(Some(SpliceInEvent::Held { part })));
+    }
+    Ok(match (decision, target) {
+        (
+            Decision::Start {
+                included,
+                max_fee,
+                rate,
+            },
+            Some(target),
+        ) => Decided::Start(Start {
+            target,
+            included,
+            max_fee,
+            rate,
+        }),
+        _ => Decided::Hold(None),
+    })
+}
+
 async fn drive_with<F, Fut>(
     kv: &KvStore,
     config: SpliceInConfig,
@@ -343,29 +450,14 @@ where
     ) -> Fut,
     Fut: Future<Output = Result<Result<SpliceContribution, NodeError>, JoinError>>,
 {
-    let records = kv.list_splice_ins().await?.records;
-    let (channel, target) = channel_state(config.lsp, &snapshot.channels, &records);
-    let coins = confirmed_unreserved_coins(&snapshot.unspent);
-    let bid = Bid::resolve(None, snapshot.funding_fee_rate, config.max_onchain_fee_rate);
-    let decision = decide(
-        channel,
-        coins.iter().copied(),
-        bid,
-        config.max_splice_in_fee_share,
-    );
-    if let Some(part) = last_hold.observe(fee_hold(&decision, &coins, bid)) {
-        return Ok(Some(SpliceInEvent::Held { part }));
-    }
-    let Decision::Start {
+    let Start {
+        target,
         included,
         max_fee,
         rate,
-    } = decision
-    else {
-        return Ok(None);
-    };
-    let Some(target) = target else {
-        return Ok(None);
+    } = match decide_on(kv, config, &snapshot, last_hold).await? {
+        Decided::Hold(event) => return Ok(event),
+        Decided::Start(start) => start,
     };
     let Some(total_input_sats) = included
         .iter()
@@ -424,28 +516,80 @@ where
     }
 }
 
+/// The automatic splice-ins' driver: its settings, and what it keeps between decisions.
+pub(crate) struct Driver {
+    config: SpliceInConfig,
+    last_hold: LastHold<OutPoint>,
+    starts: Starts,
+}
+
+impl Driver {
+    pub(crate) fn new(config: SpliceInConfig, slot: SpliceSlot) -> Self {
+        Self {
+            config,
+            last_hold: LastHold::default(),
+            starts: Starts::new(slot),
+        }
+    }
+
+    /// The slot for a splice-in that [`drive`] found due while a buy was under way, to pass to
+    /// [`start`]; pending while there is none. Once polled, it goes before later buys, and dropping
+    /// it keeps that place.
+    pub(crate) async fn queued(&mut self) -> Starting {
+        self.starts.queued().await
+    }
+}
+
+/// The slot for a splice-in that `snapshot` says is due. `None` when none is, with the event of a
+/// new fee hold, or when a buy is under way, which queues the start.
+async fn due_with(
+    kv: &KvStore,
+    snapshot: &NodeSnapshot,
+    driver: &mut Driver,
+) -> Result<(Option<Starting>, Option<SpliceInEvent>), SpliceInError> {
+    let decided = decide_on(kv, driver.config, snapshot, &mut driver.last_hold).await?;
+    Ok(match decided {
+        Decided::Hold(event) => (None, event),
+        Decided::Start(_) => (driver.starts.try_start(), None),
+    })
+}
+
+async fn snapshot(node: &Arc<Node>, lsp: PublicKey) -> Result<NodeSnapshot, SpliceInError> {
+    let node = Arc::clone(node);
+    Handle::current()
+        .spawn_blocking(move || snapshot_node(&node))
+        .await
+        .map_err(|source| SpliceInError::Snapshot { lsp, source })
+}
+
 /// Spec 03, Addresses and deposits: decides and starts a splice-in if ready. Spec 03, Events:
-/// raises a fee hold only when it differs from `last_hold`.
+/// raises a fee hold only when it differs from the last.
 pub(crate) async fn drive(
     node: &Arc<Node>,
     kv: &KvStore,
-    config: SpliceInConfig,
-    last_hold: &mut LastHold<OutPoint>,
+    driver: &mut Driver,
 ) -> Result<Option<SpliceInEvent>, SpliceInError> {
-    let snapshot_node_ref = Arc::clone(node);
-    let snapshot = Handle::current()
-        .spawn_blocking(move || snapshot_node(&snapshot_node_ref))
-        .await
-        .map_err(|source| SpliceInError::Snapshot {
-            lsp: config.lsp,
-            source,
-        })?;
+    let decided_on = snapshot(node, driver.config.lsp).await?;
+    match due_with(kv, &decided_on, driver).await? {
+        (None, event) => Ok(event),
+        (Some(starting), _) => start(node, kv, driver, starting).await,
+    }
+}
+
+/// Decides again, now that no buy can overlap, and starts a splice-in if one is still due.
+pub(crate) async fn start(
+    node: &Arc<Node>,
+    kv: &KvStore,
+    driver: &mut Driver,
+    _starting: Starting,
+) -> Result<Option<SpliceInEvent>, SpliceInError> {
+    let snapshot = snapshot(node, driver.config.lsp).await?;
     let node_for_splice = Arc::clone(node);
     drive_with(
         kv,
-        config,
+        driver.config,
         snapshot,
-        last_hold,
+        &mut driver.last_hold,
         next_user_splice_id,
         move |target, rate, outpoints, expected, user_splice_id| {
             let ldk_rate = bitcoin::FeeRate::from_sat_per_kwu(rate.sat_per_kwu());
@@ -728,20 +872,19 @@ pub(crate) async fn reconcile_orphaned_negotiating(
 pub(crate) async fn handle_event(
     node: &Arc<Node>,
     kv: &KvStore,
-    config: SpliceInConfig,
-    last_hold: &mut LastHold<OutPoint>,
+    driver: &mut Driver,
     event: &Event,
 ) -> Result<Vec<SpliceInEvent>, SpliceInError> {
     match event {
-        Event::ChannelClosed { .. } => reconcile_signed(node, kv, config.lsp).await,
+        Event::ChannelClosed { .. } => reconcile_signed(node, kv, driver.config.lsp).await,
         Event::ChannelReady { funding_txo, .. } => {
             let mut events = on_channel_ready_with(kv, funding_txo.map(|txo| txo.txid)).await?;
-            events.extend(drive(node, kv, config, last_hold).await?);
+            events.extend(drive(node, kv, driver).await?);
             Ok(events)
         }
         Event::OnchainWalletSynced { .. } => {
-            let mut events = reconcile_signed(node, kv, config.lsp).await?;
-            events.extend(drive(node, kv, config, last_hold).await?);
+            let mut events = reconcile_signed(node, kv, driver.config.lsp).await?;
+            events.extend(drive(node, kv, driver).await?);
             Ok(events)
         }
         Event::SpliceDiscarded {
@@ -751,7 +894,7 @@ pub(crate) async fn handle_event(
             ..
         } => {
             let mut events = on_splice_discarded_with(kv, *user_splice_id, *txid, *reason).await?;
-            events.extend(drive(node, kv, config, last_hold).await?);
+            events.extend(drive(node, kv, driver).await?);
             Ok(events)
         }
         Event::SpliceNegotiated {
@@ -781,7 +924,7 @@ pub(crate) async fn handle_event(
             ..
         } => {
             handle_splice_negotiation_failed_with(kv, *user_splice_id, reason.as_ref(), || {
-                drive(node, kv, config, last_hold)
+                drive(node, kv, driver)
             })
             .await
         }
@@ -830,16 +973,17 @@ pub(crate) async fn replay_event(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::cell::RefCell;
+    use std::time::Duration;
 
     use ldk_node::bitcoin::BlockHash;
     use ldk_node::bitcoin::hashes::Hash as _;
     use ldk_node::config::ChannelConfig;
-    use ldk_node::lightning::ln::channel_state::{ChannelShutdownState, SpliceCandidateStatus};
+    use ldk_node::lightning::ln::channel_state::ChannelShutdownState;
     use ldk_node::lightning_types::features::{ChannelTypeFeatures, InitFeatures};
     use ldk_node::lightning_types::string::UntrustedString;
-    use ldk_node::{ChannelCounterparty, SpliceCandidate, SpliceDetails};
+    use ldk_node::{ChannelCounterparty, ConfirmedSpliceCandidate, SpliceDetails};
     use tender_core::amount::Msat;
     use tender_core::fee_rate::SatPerVb;
 
@@ -859,7 +1003,7 @@ mod tests {
         }
     }
 
-    fn usable_channel() -> ChannelDetails {
+    pub(crate) fn usable_channel() -> ChannelDetails {
         ChannelDetails {
             channel_id: ChannelId([1; 32]),
             counterparty: ChannelCounterparty {
@@ -931,6 +1075,7 @@ mod tests {
 
     fn block_on<F: Future>(future: F) -> F::Output {
         tokio::runtime::Builder::new_current_thread()
+            .enable_time()
             .build()
             .unwrap()
             .block_on(future)
@@ -1596,6 +1741,150 @@ mod tests {
                 Some(locked_before_crash)
             );
             assert_eq!(kv.read_splice_in(orphan_id).await.unwrap(), None);
+        });
+    }
+
+    pub(crate) fn splice(candidates: Vec<SpliceCandidate>) -> SpliceDetails {
+        SpliceDetails {
+            candidates,
+            confirmed_candidate: None,
+            received_splice_locked_txid: None,
+        }
+    }
+
+    pub(crate) fn ours(status: SpliceCandidateStatus) -> SpliceCandidate {
+        SpliceCandidate {
+            contribution: Some(SpliceContribution {
+                parameters: SpliceParameters::In {
+                    amount_sats: 10_000,
+                },
+                estimated_fee_sats: 435,
+                feerate_sat_per_kwu: 500,
+                user_splice_id: Some(UserSpliceId(1)),
+            }),
+            status,
+        }
+    }
+
+    fn txid(byte: u8) -> Txid {
+        Txid::from_byte_array([byte; 32])
+    }
+
+    fn negotiated(byte: u8) -> SpliceCandidateStatus {
+        SpliceCandidateStatus::Negotiated {
+            txid: txid(byte),
+            new_channel_value_satoshis: 60_000,
+        }
+    }
+
+    fn unlocked(details: SpliceDetails) -> Option<UnlockedSplice<Txid>> {
+        unlocked_splice(&ChannelDetails {
+            splice_details: Some(details),
+            ..usable_channel()
+        })
+    }
+
+    #[test]
+    fn our_splice_is_unlocked_in_every_status_and_named_once_signed() {
+        let signed = |byte, confirmations| {
+            Some(UnlockedSplice::Signed(SignedSplice {
+                txid: txid(byte),
+                confirmations,
+            }))
+        };
+        for status in [
+            SpliceCandidateStatus::WaitingOnQuiescence,
+            SpliceCandidateStatus::WaitingOnLock,
+            SpliceCandidateStatus::AwaitingAck {
+                is_initiator: true,
+                funding_feerate_sat_per_1000_weight: 500,
+            },
+            SpliceCandidateStatus::ConstructingTransaction {
+                is_initiator: true,
+                funding_feerate_sat_per_1000_weight: 500,
+                new_channel_value_satoshis: 60_000,
+            },
+            SpliceCandidateStatus::AwaitingSignatures {
+                is_initiator: true,
+                funding_feerate_sat_per_1000_weight: 500,
+                new_channel_value_satoshis: 60_000,
+                txid: txid(9),
+            },
+        ] {
+            let alone = unlocked(splice(vec![ours(status.clone())]));
+            assert_eq!(alone, Some(UnlockedSplice::Negotiating), "{status:?}");
+            let bumping = unlocked(splice(vec![ours(negotiated(1)), ours(status.clone())]));
+            assert_eq!(bumping, signed(1, 0), "{status:?}");
+        }
+        let rounds = || vec![ours(negotiated(1)), ours(negotiated(2))];
+        assert_eq!(unlocked(splice(rounds())), signed(2, 0));
+        let confirmed = SpliceDetails {
+            confirmed_candidate: Some(ConfirmedSpliceCandidate {
+                txid: txid(1),
+                confirmations: 3,
+                confirmations_required: 6,
+                splice_locked_sent: false,
+            }),
+            ..splice(rounds())
+        };
+        assert_eq!(unlocked(confirmed), signed(1, 3));
+    }
+
+    #[test]
+    fn a_splice_only_the_lsp_funds_refuses_nothing() {
+        let lsps = SpliceCandidate {
+            contribution: None,
+            status: negotiated(1),
+        };
+        assert_eq!(unlocked(splice(vec![lsps])), None);
+        assert_eq!(unlocked(splice(Vec::new())), None);
+        assert_eq!(unlocked_splice(&usable_channel()), None);
+    }
+
+    fn due_snapshot() -> NodeSnapshot {
+        held_snapshot(
+            vec![usable_channel()],
+            vec![confirmed_utxo(0, 50_000, false)],
+            500,
+        )
+    }
+
+    #[test]
+    fn a_splice_in_due_while_a_receive_is_buying_is_queued_with_no_record() {
+        let kv = KvStore::in_memory();
+        let slot = SpliceSlot::default();
+        let mut driver = Driver::new(config(), slot.clone());
+        block_on(async {
+            let buying = slot.buy().await;
+            let due = due_with(&kv, &due_snapshot(), &mut driver).await.unwrap();
+            assert!(matches!(due, (None, None)));
+            assert_eq!(kv.list_splice_ins().await.unwrap().records, Vec::new());
+            drop(buying);
+            let queued = tokio::time::timeout(Duration::from_secs(5), driver.queued()).await;
+            drop(queued.expect("the start was queued"));
+            let due = due_with(&kv, &due_snapshot(), &mut driver).await.unwrap();
+            assert!(matches!(due, (Some(_), None)));
+        });
+    }
+
+    #[test]
+    fn a_held_deposit_takes_no_slot_and_is_reported_though_a_receive_is_buying() {
+        let kv = KvStore::in_memory();
+        let slot = SpliceSlot::default();
+        let mut driver = Driver::new(config(), slot.clone());
+        let held = held_snapshot(
+            vec![usable_channel()],
+            vec![confirmed_utxo(0, 600, false)],
+            253,
+        );
+        block_on(async {
+            let buying = slot.buy().await;
+            let (starting, event) = due_with(&kv, &held, &mut driver).await.unwrap();
+            assert!(starting.is_none());
+            assert_eq!(event, Some(over_share(600_000, 221_000)));
+            drop(buying);
+            let queued = tokio::time::timeout(Duration::from_millis(1), driver.queued()).await;
+            assert!(queued.is_err(), "a hold queued a start");
         });
     }
 

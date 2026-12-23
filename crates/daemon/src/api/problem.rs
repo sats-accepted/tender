@@ -19,9 +19,10 @@ use tender_core::network::Network;
 use tender_core::quote::{PaymentSizes, Refusal};
 use tender_core::report::chain;
 use tender_core::to_self_delay::ToSelfDelay;
+use tender_node::bitcoin::Txid;
 use tender_node::{
     AddressError, BalanceError, ChannelsError, Found, InvoiceError, Method, ParseInvoiceError,
-    PayError, PaymentHash, ReceiveError, ScanError,
+    PayError, PaymentHash, ReceiveError, ScanError, SignedSplice, UnlockedSplice,
 };
 
 /// Maps the library's failure kind to its HTTP status.
@@ -171,6 +172,11 @@ pub(super) enum WalletProblem {
         limit: Msat,
         max_fee: MaxRoutingFee,
     },
+    SpliceStarting,
+    SpliceUnlocked {
+        /// `None` until it is signed.
+        signed: Option<SignedSplice<Txid>>,
+    },
     Stopping,
     ToSelfDelayTooHigh {
         delay: ToSelfDelay,
@@ -216,6 +222,8 @@ impl WalletProblem {
             Self::RecordFailed => "record-failed",
             Self::RequiredParameter => "required-parameter",
             Self::SendRefused | Self::SendRefusedOverLimit { .. } => "send-refused",
+            Self::SpliceStarting => "splice-starting",
+            Self::SpliceUnlocked { .. } => "splice-unlocked",
             Self::Stopping => "stopping",
             Self::ToSelfDelayTooHigh { .. } => "to-self-delay-too-high",
             Self::ZeroAmount => "zero-amount",
@@ -264,6 +272,8 @@ impl WalletProblem {
             Self::RecordFailed => "A record of the wallet's cannot be read or written",
             Self::RequiredParameter => "The URI requires a parameter the wallet does not implement",
             Self::SendRefused | Self::SendRefusedOverLimit { .. } => "The node refused the send",
+            Self::SpliceStarting => "A splice of the wallet's is starting",
+            Self::SpliceUnlocked { .. } => "A splice of the wallet's has not locked",
             Self::Stopping => "The wallet is stopping",
             Self::ToSelfDelayTooHigh { .. } => "The LSP does not allow the wallet's to_self_delay",
             Self::ZeroAmount => "The amount is zero",
@@ -384,6 +394,22 @@ impl WalletProblem {
                  the most this wallet can send in one payment now, so a smaller amount may go \
                  through; if not, a higher fee limit may. Sends still pending lower `limit_msat`."
             }
+            Self::SpliceStarting => {
+                "The receive needs new inbound capacity, and a deposit's splice into the channel \
+                 was still starting; ask again, or receive an amount the channel has room for."
+            }
+            Self::SpliceUnlocked { signed: None } => {
+                "The receive needs new inbound capacity, which the LSP can add only once the \
+                 wallet's splice, still being negotiated, locks. Ask again after \
+                 `splice_in_confirmed` or `splice_in_failed`, or receive an amount the \
+                 channel has room for."
+            }
+            Self::SpliceUnlocked { signed: Some(_) } => {
+                "The receive needs new inbound capacity, which the LSP can add only once the \
+                 wallet's splice `txid` locks; it has `confirmations` so far. Ask again after \
+                 `splice_in_confirmed` or `splice_in_failed`, or receive an amount the \
+                 channel has room for."
+            }
             Self::Stopping => "The wallet is stopping; ask again once it has started.",
             Self::ToSelfDelayTooHigh { .. } => {
                 "The receive needs inbound liquidity, and the LSP's quotes allow a to_self_delay \
@@ -424,6 +450,8 @@ impl WalletProblem {
             | Self::RecordFailed
             | Self::RequiredParameter
             | Self::SendRefused
+            | Self::SpliceStarting
+            | Self::SpliceUnlocked { signed: None }
             | Self::Stopping
             | Self::ZeroAmount => Vec::new(),
             Self::AmountOutsideSizes { payment_sizes } => {
@@ -457,6 +485,16 @@ impl WalletProblem {
             Self::SendRefusedOverLimit { limit, max_fee } => vec![
                 ("limit_msat", msat(*limit)),
                 ("max_routing_fee_msat", msat(max_fee.0)),
+            ],
+            Self::SpliceUnlocked {
+                signed:
+                    Some(SignedSplice {
+                        txid,
+                        confirmations,
+                    }),
+            } => vec![
+                ("txid", txid.to_string().into()),
+                ("confirmations", (*confirmations).into()),
             ],
             Self::ToSelfDelayTooHigh { delay, max } => vec![
                 ("to_self_delay_blocks", delay.blocks().into()),
@@ -505,6 +543,8 @@ impl WalletProblem {
             | Self::RequiredParameter
             | Self::SendRefused
             | Self::SendRefusedOverLimit { .. }
+            | Self::SpliceStarting
+            | Self::SpliceUnlocked { .. }
             | Self::Stopping
             | Self::ToSelfDelayTooHigh { .. }
             | Self::ZeroAmount => None,
@@ -749,6 +789,13 @@ impl From<ReceiveError> for Problem {
                 }
             },
             ReceiveError::Record { .. } => problem(WalletProblem::InvoiceUnrecorded),
+            ReceiveError::SpliceStarting { .. } => problem(WalletProblem::SpliceStarting),
+            ReceiveError::SpliceUnlocked { splice, .. } => problem(WalletProblem::SpliceUnlocked {
+                signed: match splice {
+                    UnlockedSplice::Negotiating => None,
+                    UnlockedSplice::Signed(signed) => Some(*signed),
+                },
+            }),
             ReceiveError::Unusable { .. } => problem(WalletProblem::ChannelUnusable),
         }
     }
@@ -1077,6 +1124,43 @@ mod tests {
         .details();
         assert_eq!(failed.status, 503);
         assert_eq!(failed.kind, "/problems/liquidity-request-failed");
+    }
+
+    #[test]
+    fn a_receive_waiting_for_our_splice_is_a_conflict_naming_it_once_signed() {
+        let refused = |splice| {
+            Problem::from(ReceiveError::SpliceUnlocked {
+                amount: Msat(1),
+                splice,
+            })
+            .details()
+        };
+        let negotiating = refused(UnlockedSplice::Negotiating);
+        assert_eq!(negotiating.status, 409);
+        assert_eq!(negotiating.kind, "/problems/splice-unlocked");
+        assert_eq!(Value::from(negotiating.fields), json!({}));
+
+        let signed = refused(UnlockedSplice::Signed(SignedSplice {
+            txid: "ab".repeat(32).parse().unwrap(),
+            confirmations: 2,
+        }));
+        assert_eq!(signed.status, 409);
+        assert_eq!(signed.kind, "/problems/splice-unlocked");
+        assert_eq!(
+            Value::from(signed.fields),
+            json!({ "txid": "ab".repeat(32), "confirmations": 2 })
+        );
+    }
+
+    #[test]
+    fn a_receive_that_gave_up_on_a_starting_splice_is_temporary() {
+        let starting = Problem::from(ReceiveError::SpliceStarting {
+            amount: Msat(1),
+            waited: Duration::from_secs(10),
+        })
+        .details();
+        assert_eq!(starting.status, 503);
+        assert_eq!(starting.kind, "/problems/splice-starting");
     }
 
     /// The `Location` header of `problem`'s answer, once it is a 409.

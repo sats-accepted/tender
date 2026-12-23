@@ -281,7 +281,9 @@ expires.
   and record exclude the start of a splice-in, and a start decides again,
   reading the channel and the bought invoices, once it excludes buys. A
   start that finds a buy under way takes its turn when the buys in flight
-  end, and the event loop never waits for them.
+  end, and the event loop never waits for them. A receive waits up to 10 s
+  for a start, or for the buys one is queued behind, and is then refused
+  with `503`; one whose caller goes away while it waits buys nothing.
 - A receive within the channel's existing inbound capacity is unaffected.
   So are Lightning sends: LDK bounds them by the smaller of the old and new
   funding (spec 00, Evidence).
@@ -674,6 +676,7 @@ can already read the deposit and raise its `splice_in_held` or
 | A Lightning send over the limit LDK reports for the next HTLC | Its amount alone over the limit: `422` before it is tried, naming that limit. Its amount within it, but not with its routing-fee limit, and the node finding no route as it begins: `422` naming both limits, or `503` with no snapshot of the network | Nothing moved |
 | A third party pays small coins to the wallet's addresses | They wait as `fee_over_share`, or `below_fee`, until they make a splice worth its fee; while they stay held as `fee_over_share`, each change in the held set that the driver observes raises one `splice_in_held`: coins that confirm in the same sync raise one together, and a fee change that moves a coin across its input fee raises one, at most once per 600 s estimate refresh. A decision that is no fee hold (a splice, `below_fee`, `below_dust`) raises none; each splice they start costs the payer more than three times its fee, about 1,500 sat at 2 sat/vB | The wallet's, on chain |
 | A send or a receive needing inbound while the wallet's splice is unlocked | `409` with the splice's `txid` once signed and confirmations | Nothing moved |
+| A receive needing inbound while a splice-in is starting, or queued behind another receive's buy | It waits up to 10 s, then `503` (`splice-starting`). Asked again once the splice-in has begun, it gets the `409` above | Nothing moved |
 | Deposits keep confirming less than 6 blocks apart while some bought invoice is always open | Each new deposit restarts the wait, so none is spliced in, and `pending` shows them as `waiting`. A shop with steady deposits and large receives can reach this unprovoked. Someone sending it a coin every few blocks can cause it, at the cost of the coins | The wallet's, on chain |
 | A bought invoice's caller goes away before getting it | Coins wait for an invoice no one can pay, until it expires or the 6 blocks pass | The wallet's, on chain |
 | A bought invoice is paid while the wallet's splice is unlocked: after the 6 blocks, or after its expiry, which LDK allows for 2 hours | The LSP holds the payment, then forwards it if the splice locks in time, or fails it back and the payer can retry | The payer's until the LSP forwards it |

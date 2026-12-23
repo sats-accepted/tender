@@ -16,6 +16,7 @@ mod mnemonic;
 mod pay;
 mod receive;
 mod settings;
+mod slot;
 mod splice_in;
 mod status;
 mod store_mode;
@@ -69,6 +70,7 @@ pub use settings::{
     NetworkDir, NetworkGraphCapacity, OnchainSyncInterval, RgsTimeout, RgsUrl, Settings,
     SettingsError, TxPrevoutBudget,
 };
+use slot::SpliceSlot;
 use splice_in::{SpliceInConfig, SpliceInEvent};
 pub use splice_in::{SpliceInError, SpliceInFailure};
 pub use status::{GraphSize, StatusError, SyncTimes, WalletStatus};
@@ -82,6 +84,7 @@ pub use tender_core::fee_rate::{MaxOnchainFeeRate, NotSatPerVb, SatPerVb, SatPer
 pub use tender_core::invoice::{DEFAULT_EXPIRY_SECS, Paid, receive_qr};
 pub use tender_core::network::{Network, NotNetwork};
 pub use tender_core::quote::{PaymentSizes, Refusal as QuoteRefusal};
+pub use tender_core::receive::UnlockedSplice;
 use tender_core::report;
 pub use tender_core::scan::{
     BarkAddress, CashuRequest, Found, InvoiceCurrency, Malformed, Method, ParserContract, Payable,
@@ -307,6 +310,7 @@ pub struct Wallet {
     runtime: Handle,
     node: Arc<Node>,
     events: Events,
+    splice_slot: SpliceSlot,
 }
 
 /// How long a started node may take to reestablish its channel with the LSP.
@@ -795,6 +799,7 @@ impl Wallet {
             max_onchain_fee_rate: settings.max_onchain_fee_rate,
             max_splice_in_fee_share: settings.max_splice_in_fee_share,
         };
+        let splice_slot = SpliceSlot::default();
         let events = Events::start(
             &runtime,
             Arc::clone(&node),
@@ -805,6 +810,7 @@ impl Wallet {
                 splice_events: initial_splice_events,
             },
             splice_in_config,
+            splice_slot.clone(),
         );
         Ok(Self {
             network: settings.network,
@@ -819,6 +825,7 @@ impl Wallet {
             runtime,
             node,
             events,
+            splice_slot,
         })
     }
 

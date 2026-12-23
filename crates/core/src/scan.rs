@@ -1,5 +1,6 @@
 //! Spec 01, Invoices and sends: text a payer scanned or pasted, parsed to the BOLT11 invoice a
-//! send pays, or why the wallet cannot pay it.
+//! send pays, or why the wallet cannot pay it. Spec 03, The CLI: the same text, parsed to an invoice
+//! or an on-chain address.
 
 use std::cell::Cell;
 use std::fmt;
@@ -24,6 +25,7 @@ use lightning::offers::parse::Bolt12ParseError;
 use lightning::types::payment::PaymentHash;
 use lightning_invoice::{Bolt11Invoice, Currency, ParseOrSemanticError};
 
+use crate::amount::Sat;
 use crate::error::ErrorKind;
 use crate::network::Network;
 
@@ -238,7 +240,7 @@ impl fmt::Display for ParserContract {
     }
 }
 
-/// Why scanned text is not a BOLT11 invoice the wallet can pay. `input` is the text trimmed.
+/// Why scanned text names nothing the wallet can pay. `input` is the text trimmed.
 #[derive(Debug, thiserror::Error)]
 #[cfg_attr(test, derive(PartialEq))]
 pub enum ScanError {
@@ -271,7 +273,8 @@ pub enum ScanError {
         #[source]
         cause: Malformed,
     },
-    /// An address, bare or in a URI, with no Lightning method beside it.
+    /// An address, bare or in a URI, with no Lightning method beside it; only from [`scan`], as
+    /// [`destination`] takes one.
     #[error("{input:?} is paid only on chain, which the wallet cannot send to yet")]
     OnChainOnly { input: String },
     #[error(
@@ -314,7 +317,7 @@ impl ScanError {
 /// The payment hash of every BOLT11 invoice in a scanned text's raw text: the invoice the text
 /// pays first, then the others in the order they appear, each once.
 ///
-/// Only [`scan`] builds one:
+/// Only [`destination`] builds one:
 ///
 /// ```compile_fail,E0451
 /// use tender_core::scan::RetrySet;
@@ -355,7 +358,7 @@ impl RetrySet {
 }
 
 /// A BOLT11 invoice the wallet can pay, with the text it was scanned from and that text's
-/// [`RetrySet`]; only [`scan`] builds one, so the set is always the invoice's text's.
+/// [`RetrySet`]; only [`destination`] builds one, so the set is always the invoice's text's.
 ///
 /// ```compile_fail,E0451
 /// fn pair(payable: tender_core::scan::Payable, other: tender_core::scan::Payable) {
@@ -386,6 +389,32 @@ impl Payable {
     pub fn retry_set(&self) -> &RetrySet {
         &self.retry_set
     }
+}
+
+/// An on-chain address of the wallet's network, with the amount its text asks for; only
+/// [`destination`] builds one.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OnchainPayee {
+    address: Address,
+    asked: Option<Sat>,
+}
+
+impl OnchainPayee {
+    pub fn address(&self) -> &Address {
+        &self.address
+    }
+
+    /// A BIP 321 URI's `amount=`, which can be zero; `None` where the text names none.
+    pub fn asked(&self) -> Option<Sat> {
+        self.asked
+    }
+}
+
+/// What a payer's text names to pay.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Destination {
+    Bolt11(Payable),
+    OnChain(OnchainPayee),
 }
 
 /// A resolver that resolves nothing, recording what it was asked to resolve.
@@ -430,6 +459,21 @@ impl HrnResolver for Refuse {
 /// another network, has an expired invoice, has parts that disagree or requires a parameter the
 /// wallet does not implement.
 pub fn scan(text: &str, network: Network, now: Duration) -> Result<Payable, ScanError> {
+    match destination(text, network, now)? {
+        Destination::Bolt11(payable) => Ok(payable),
+        Destination::OnChain(_) => Err(ScanError::OnChainOnly {
+            input: text.trim().to_string(),
+        }),
+    }
+}
+
+/// What `text`, as a payer scanned or pasted it, pays: the BOLT11 invoice [`scan`] finds in it,
+/// else its first on-chain address, bare or in a BIP 321 `bitcoin:` URI with no BOLT 12 offer.
+///
+/// # Errors
+///
+/// As [`scan`], but never [`ScanError::OnChainOnly`].
+pub fn destination(text: &str, network: Network, now: Duration) -> Result<Destination, ScanError> {
     let input = text.trim();
     let refuse = Refuse::default();
     let parsing = pin!(PaymentInstructions::parse(
@@ -444,7 +488,7 @@ pub fn scan(text: &str, network: Network, now: Duration) -> Result<Payable, Scan
             broke: ParserContract::Pending,
         }),
         Poll::Ready(Err(error)) => Err(refused(input, network, refuse.asked.get(), error)),
-        Poll::Ready(Ok(instructions)) => payable(input, now, &instructions),
+        Poll::Ready(Ok(instructions)) => payee(input, now, &instructions),
     }
 }
 
@@ -462,11 +506,21 @@ fn methods(instructions: &PaymentInstructions) -> Vec<Option<&PaymentMethod>> {
     }
 }
 
-fn payable(
+/// What the text's `amount=` asks to be paid on chain, in whole satoshis as the parser reads it.
+fn onchain_asked(instructions: &PaymentInstructions) -> Option<Sat> {
+    match instructions {
+        PaymentInstructions::ConfigurableAmount(_) => None,
+        PaymentInstructions::FixedAmount(fixed) => fixed
+            .onchain_payment_amount()
+            .map(|amount| Sat(amount.sats_rounding_up())),
+    }
+}
+
+fn payee(
     input: &str,
     now: Duration,
     instructions: &PaymentInstructions,
-) -> Result<Payable, ScanError> {
+) -> Result<Destination, ScanError> {
     let methods = methods(instructions);
     let invoices: Vec<&Bolt11Invoice> = methods
         .iter()
@@ -480,18 +534,18 @@ fn payable(
         })
         .collect();
     let Some(&first) = invoices.first() else {
-        return Err(unpayable(input, &methods));
+        return onchain(input, &methods, onchain_asked(instructions));
     };
     let expired = invoices
         .iter()
         .find_map(|invoice| invoice.expires_at().filter(|&at| at < now));
     let retry_set = RetrySet::of(first.payment_hash(), input);
     match expired {
-        None => Ok(Payable {
+        None => Ok(Destination::Bolt11(Payable {
             input: input.to_string(),
             invoice: first.clone(),
             retry_set,
-        }),
+        })),
         Some(expires_at) => Err(ScanError::Expired {
             input: input.to_string(),
             retry_set,
@@ -501,16 +555,27 @@ fn payable(
     }
 }
 
-/// Why instructions with no BOLT11 are refused: an offer first, then an address, then the first
-/// other method.
-fn unpayable(input: &str, methods: &[Option<&PaymentMethod>]) -> ScanError {
+/// The address of instructions with no BOLT11, unless an offer is beside it; with no address, they
+/// are refused for the first other method.
+fn onchain(
+    input: &str,
+    methods: &[Option<&PaymentMethod>],
+    asked: Option<Sat>,
+) -> Result<Destination, ScanError> {
     let input = input.to_string();
-    let any = |wanted: fn(&PaymentMethod) -> bool| methods.iter().flatten().any(|m| wanted(m));
-    if any(|method| matches!(method, PaymentMethod::LightningBolt12(_))) {
-        return ScanError::Bolt12 { input };
+    let is_offer = |method: &&PaymentMethod| matches!(method, PaymentMethod::LightningBolt12(_));
+    if methods.iter().flatten().any(is_offer) {
+        return Err(ScanError::Bolt12 { input });
     }
-    if any(|method| matches!(method, PaymentMethod::OnChain(_))) {
-        return ScanError::OnChainOnly { input };
+    let address = methods.iter().flatten().find_map(|method| match method {
+        PaymentMethod::OnChain(address) => Some(address.clone()),
+        PaymentMethod::Bark(_)
+        | PaymentMethod::Cashu(_)
+        | PaymentMethod::LightningBolt11(_)
+        | PaymentMethod::LightningBolt12(_) => None,
+    });
+    if let Some(address) = address {
+        return Ok(Destination::OnChain(OnchainPayee { address, asked }));
     }
     let other = methods.iter().find_map(|method| match method {
         None => Some(Method::Lnurl),
@@ -522,13 +587,13 @@ fn unpayable(input: &str, methods: &[Option<&PaymentMethod>]) -> ScanError {
             | PaymentMethod::OnChain(_),
         ) => None,
     });
-    match other {
+    Err(match other {
         None => ScanError::Parser {
             input,
             broke: ParserContract::NoMethod,
         },
         Some(method) => ScanError::UnsupportedMethod { input, method },
-    }
+    })
 }
 
 fn refused(input: &str, network: Network, asked: Option<Method>, error: ParseError) -> ScanError {
@@ -949,6 +1014,114 @@ mod tests {
                     input: text.clone()
                 })
             );
+        }
+    }
+
+    fn named(text: &str) -> Result<Destination, ScanError> {
+        destination(text, Network::Regtest, NOW)
+    }
+
+    #[test]
+    fn an_address_with_no_lightning_method_beside_it_is_an_on_chain_destination() {
+        let address: Address<NetworkUnchecked> = ADDRESS.parse().unwrap();
+        let address = address.require_network(bitcoin::Network::Regtest).unwrap();
+        for (text, asked) in [
+            (ADDRESS.to_string(), None),
+            (format!(" {}\n", ADDRESS.to_uppercase()), None),
+            (format!("bitcoin:{ADDRESS}"), None),
+            (format!("bitcoin:{ADDRESS}?label=shop"), None),
+            (format!("bitcoin:{ADDRESS}?tark={TARK}"), None),
+        ] {
+            let payee = OnchainPayee {
+                address: address.clone(),
+                asked,
+            };
+            assert_eq!(named(&text), Ok(Destination::OnChain(payee)), "{text}");
+        }
+    }
+
+    #[test]
+    fn an_on_chain_destination_carries_the_amount_its_uri_asks_for() {
+        for (amount, sats) in [("0.1", 10_000_000), ("0.00000001", 1), ("0", 0)] {
+            let text = format!("bitcoin:{ADDRESS}?amount={amount}");
+            let Ok(Destination::OnChain(payee)) = named(&text) else {
+                panic!("{text} is no on-chain destination");
+            };
+            assert_eq!(payee.asked(), Some(Sat(sats)), "{text}");
+            assert_eq!(payee.address().to_string(), ADDRESS);
+        }
+    }
+
+    #[test]
+    fn of_several_addresses_the_first_is_the_destination() {
+        let other = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx";
+        for (first, second) in [(SIGNET_ADDRESS, other), (other, SIGNET_ADDRESS)] {
+            let text = format!("bitcoin:{first}?tb={second}");
+            let Ok(Destination::OnChain(payee)) = destination(&text, Network::Signet, NOW) else {
+                panic!("{text} is no on-chain destination");
+            };
+            assert_eq!(payee.address().to_string(), first);
+        }
+    }
+
+    #[test]
+    fn an_invoice_beside_an_address_is_the_destination() {
+        let invoice = Invoice::regtest().signed();
+        for text in [
+            invoice.to_string(),
+            format!("bitcoin:{ADDRESS}?lightning={invoice}"),
+            format!("bitcoin:{ADDRESS}?amount=0.00002&lightning={invoice}"),
+        ] {
+            let payable = scanned(&text).unwrap();
+            assert_eq!(payable.invoice(), &invoice);
+            assert_eq!(named(&text), Ok(Destination::Bolt11(payable)), "{text}");
+        }
+    }
+
+    #[test]
+    fn an_expired_invoice_beside_an_address_never_falls_back_to_the_address() {
+        let expired = Invoice {
+            issued: NOW.checked_sub(EXPIRY + Duration::from_secs(1)).unwrap(),
+            ..Invoice::regtest()
+        }
+        .signed();
+        let refused = named(&format!("bitcoin:{ADDRESS}?lightning={expired}"));
+        assert!(
+            matches!(refused, Err(ScanError::Expired { .. })),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn an_address_of_another_network_is_no_destination() {
+        for text in [
+            SIGNET_ADDRESS.to_string(),
+            format!("bitcoin:{SIGNET_ADDRESS}?amount=0.1"),
+        ] {
+            assert_eq!(
+                named(&text),
+                Err(ScanError::WrongNetwork {
+                    input: text.clone(),
+                    network: Network::Regtest,
+                    found: Found::OnChain(SIGNET_ADDRESS.parse().unwrap()),
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn what_scan_refuses_for_more_than_being_on_chain_is_no_destination() {
+        for text in [
+            offer(None).to_string(),
+            format!("bitcoin:{ADDRESS}?lno={}", offer(None)),
+            format!("bitcoin:{ADDRESS}?req-unknown=1"),
+            format!("bitcoin:?creq={CREQ}"),
+            LNURL.to_string(),
+            "not a payment".to_string(),
+        ] {
+            let refused = named(&text).unwrap_err();
+            assert!(!matches!(refused, ScanError::OnChainOnly { .. }), "{text}");
+            assert_eq!(scanned(&text), Err(refused), "{text}");
         }
     }
 

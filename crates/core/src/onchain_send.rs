@@ -1,0 +1,974 @@
+//! Spec 03, Sends on chain and Fee rate: the rate a send bids, whether it is spliced out of the
+//! channel or spends the wallet's coins, why it is refused, and the state of a signed one.
+
+use std::fmt;
+use std::num::NonZeroU32;
+
+use bitcoin::Address;
+
+use crate::amount::{Msat, Sat};
+use crate::fee_rate::{Bid, FeeRate, MaxOnchainFeeRate, ResolvedRate, SatPerVb};
+use crate::receive::UnlockedSplice;
+
+/// A fee rate the send's request names.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NamedRate {
+    pub rate: SatPerVb,
+    /// Whether the request allows `rate` to be under the estimate.
+    pub below_estimate: bool,
+}
+
+/// Why a send has no fee rate to bid.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum RateRefused {
+    /// The request names `named`, under `estimate`, without allowing it.
+    #[error("{named} is below the estimate of {}", .estimate.sat_per_vb_ceil())]
+    BelowEstimate { named: SatPerVb, estimate: FeeRate },
+    /// The request names no rate, and the estimate is over the wallet's limit.
+    #[error("the estimate of {} is over the limit of {limit}", .estimate.sat_per_vb_ceil())]
+    OverLimit {
+        estimate: FeeRate,
+        limit: MaxOnchainFeeRate,
+    },
+}
+
+/// The rate a send bids: the one it names, with no limit check, else the estimate.
+///
+/// # Errors
+///
+/// The named rate is below the estimate without allowing it, or none is named and the estimate is
+/// over `limit`.
+pub fn rate(
+    named: Option<NamedRate>,
+    estimate: FeeRate,
+    limit: MaxOnchainFeeRate,
+) -> Result<ResolvedRate, RateRefused> {
+    if let Some(NamedRate {
+        rate: named,
+        below_estimate: false,
+    }) = named
+        && FeeRate::from(named) < estimate
+    {
+        return Err(RateRefused::BelowEstimate { named, estimate });
+    }
+    match Bid::resolve(named.map(|named| named.rate), estimate, limit) {
+        Bid::Estimate(rate) => Ok(ResolvedRate::Estimate(rate)),
+        Bid::Named(rate) => Ok(ResolvedRate::Named(rate)),
+        Bid::OverLimit { estimate, limit } => Err(RateRefused::OverLimit { estimate, limit }),
+    }
+}
+
+/// A whole number of satoshis above zero.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ExactAmount(Sat);
+
+/// Why an amount cannot be sent on chain, whatever the wallet holds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum NotExactAmount {
+    #[error("{0} is not a whole number of satoshis")]
+    NotWholeSats(Msat),
+    #[error("a send on chain needs an amount above zero")]
+    Zero,
+}
+
+impl ExactAmount {
+    pub const fn sat(self) -> Sat {
+        self.0
+    }
+}
+
+impl TryFrom<Msat> for ExactAmount {
+    type Error = NotExactAmount;
+
+    fn try_from(amount: Msat) -> Result<Self, NotExactAmount> {
+        match (amount.0 / 1_000, amount.0 % 1_000) {
+            (0, 0) => Err(NotExactAmount::Zero),
+            (sats, 0) => Ok(Self(Sat(sats))),
+            _ => Err(NotExactAmount::NotWholeSats(amount)),
+        }
+    }
+}
+
+/// How much a send asks to pay.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Amount {
+    /// The most the wallet can send.
+    All,
+    Exact(ExactAmount),
+}
+
+/// An unspent output of the on-chain wallet.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Unspent {
+    pub value: Sat,
+    pub confirmed: bool,
+    /// Whether a splice may spend it, or its owner is unknown; a send never does.
+    pub locked: bool,
+}
+
+/// What a send can be paid from. Each `max` is LDK Node's, for the send's address and rate: what
+/// can arrive once the fee is paid, zero if that is nothing.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Source<Tx> {
+    /// The usable channel with the LSP, with no splice of the wallet's unlocked.
+    Channel { max: Sat },
+    /// The on-chain wallet. Only for a wallet with no channel with the LSP listed in any state: one
+    /// that is merely offline is [`Self::Unusable`].
+    Coins { unspent: Vec<Unspent>, max: Sat },
+    /// A channel with the LSP, usable or not, whose splice of the wallet's is unlocked.
+    Splicing(UnlockedSplice<Tx>),
+    /// A channel with the LSP that cannot splice now: opening, offline or closing.
+    Unusable,
+}
+
+/// What the coins a send from the on-chain wallet cannot spend are worth; zero for a send from the
+/// channel. A coin both locked and unconfirmed counts as locked.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LeftOut {
+    pub locked: Sat,
+    pub unconfirmed: Sat,
+}
+
+impl LeftOut {
+    const NOTHING: Self = Self {
+        locked: Sat(0),
+        unconfirmed: Sat(0),
+    };
+}
+
+impl fmt::Display for LeftOut {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} locked and {} unconfirmed",
+            self.locked, self.unconfirmed
+        )
+    }
+}
+
+/// How a send is made; `rate` is both its bid and the most it may pay.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Decision {
+    /// Spend on-chain coins, confirmed and unlocked ones only.
+    Direct {
+        amount: Sat,
+        rate: ResolvedRate,
+    },
+    /// Spend every confirmed, unlocked coin, leaving `left_out` behind.
+    DirectAll {
+        left_out: LeftOut,
+        rate: ResolvedRate,
+    },
+    SpliceOut {
+        amount: Sat,
+        rate: ResolvedRate,
+    },
+    /// Splice out the most the channel allows, leaving it open.
+    SpliceOutAll {
+        rate: ResolvedRate,
+    },
+}
+
+/// Why a send is refused, with nothing moved.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum Refused<Tx> {
+    /// Nodes relay no output of `amount` to the address, so it would never confirm.
+    #[error("{amount} is below {limit}, the least an output to the address can carry")]
+    BelowDust { amount: Sat, limit: Sat },
+    #[error("the channel with the LSP is not usable now")]
+    ChannelUnusable,
+    /// Everything was asked for, and no coin is confirmed and unlocked.
+    #[error("the wallet has no coin it can spend now: {left_out}")]
+    NoSpendableCoin { left_out: LeftOut },
+    /// Everything was asked for, and it does not cover the fee and an output that relays.
+    #[error("nothing is left to send at {rate} once the fee is paid{}", besides(*.left_out))]
+    NothingToSend {
+        left_out: LeftOut,
+        rate: ResolvedRate,
+    },
+    #[error("{amount} is over {max}, the most the wallet can send at {rate}{}", besides(*.left_out))]
+    OverMaximum {
+        amount: Sat,
+        left_out: LeftOut,
+        max: Sat,
+        rate: ResolvedRate,
+    },
+    #[error("the wallet's last splice has yet to lock: {0}")]
+    SpliceUnlocked(UnlockedSplice<Tx>),
+}
+
+fn besides(left_out: LeftOut) -> String {
+    if left_out == LeftOut::NOTHING {
+        String::new()
+    } else {
+        format!(", besides {left_out}")
+    }
+}
+
+fn total(unspent: &[Unspent], counted: impl Fn(&Unspent) -> bool) -> Sat {
+    unspent
+        .iter()
+        .filter(|coin| counted(coin))
+        .fold(Sat(0), |sum, coin| Sat(sum.0.saturating_add(coin.value.0)))
+}
+
+/// How to send `amount` to `to` at `rate` from `source`.
+///
+/// # Errors
+///
+/// The amount is one no output to `to` can carry or over the most `source` can send, everything
+/// comes to nothing, no coin can be spent, or the channel cannot splice now.
+pub fn decide<Tx>(
+    source: Source<Tx>,
+    to: &Address,
+    amount: Amount,
+    rate: ResolvedRate,
+) -> Result<Decision, Refused<Tx>> {
+    let dust = Sat(to.script_pubkey().minimal_non_dust().to_sat());
+    if let Amount::Exact(ExactAmount(amount)) = amount
+        && amount < dust
+    {
+        return Err(Refused::BelowDust {
+            amount,
+            limit: dust,
+        });
+    }
+    let within = |max: Sat, left_out: LeftOut| match amount {
+        Amount::All if max < dust => Err(Refused::NothingToSend { left_out, rate }),
+        Amount::Exact(ExactAmount(amount)) if amount > max => Err(Refused::OverMaximum {
+            amount,
+            left_out,
+            max,
+            rate,
+        }),
+        Amount::All | Amount::Exact(_) => Ok(()),
+    };
+    match source {
+        Source::Channel { max } => {
+            within(max, LeftOut::NOTHING)?;
+            Ok(match amount {
+                Amount::All => Decision::SpliceOutAll { rate },
+                Amount::Exact(ExactAmount(amount)) => Decision::SpliceOut { amount, rate },
+            })
+        }
+        Source::Coins { unspent, max } => {
+            let left_out = LeftOut {
+                locked: total(&unspent, |coin| coin.locked),
+                unconfirmed: total(&unspent, |coin| !coin.confirmed && !coin.locked),
+            };
+            let spendable = total(&unspent, |coin| coin.confirmed && !coin.locked);
+            if amount == Amount::All && spendable == Sat(0) {
+                return Err(Refused::NoSpendableCoin { left_out });
+            }
+            // LDK Node reads the coins and `max` apart, so the lower one is all that both allow.
+            within(max.min(spendable), left_out)?;
+            Ok(match amount {
+                Amount::All => Decision::DirectAll { left_out, rate },
+                Amount::Exact(ExactAmount(amount)) => Decision::Direct { amount, rate },
+            })
+        }
+        Source::Splicing(splice) => Err(Refused::SpliceUnlocked(splice)),
+        Source::Unusable => Err(Refused::ChannelUnusable),
+    }
+}
+
+/// One signed transaction of a send: the first, or a fee bump of it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Version<Tx> {
+    pub txid: Tx,
+    pub fee: Sat,
+    pub rate: FeeRate,
+}
+
+/// Where one version stands on chain. One the node does not know is `Unconfirmed`, as nothing shows
+/// that it cannot confirm.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Observation<Tx> {
+    Confirmed {
+        confirmations: NonZeroU32,
+    },
+    /// `by` has confirmed, and spends what this version or an unconfirmed ancestor of it spends.
+    Conflicted {
+        by: Tx,
+    },
+    Unconfirmed,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SignedState {
+    Confirmed {
+        confirmations: NonZeroU32,
+    },
+    Confirming,
+    /// A confirmed transaction that is not the send's rules out every version, unless a reorg
+    /// removes it.
+    Conflicted,
+}
+
+/// A signed send, as a read reports it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SignedSend<Tx> {
+    pub state: SignedState,
+    /// The confirmed version, else the latest signed.
+    pub version: Version<Tx>,
+}
+
+/// The state of a send whose `versions` were signed in this order; `None` if none was.
+///
+/// Precondition: `versions` has every signed round that pays the send, the LSP's fee bumps
+/// included; if a missing one confirms, a paid send reads as [`SignedState::Conflicted`].
+pub fn state<Tx: Copy + Eq>(versions: &[(Version<Tx>, Observation<Tx>)]) -> Option<SignedSend<Tx>> {
+    let confirmed = versions
+        .iter()
+        .rev()
+        .find_map(|(version, seen)| match *seen {
+            Observation::Confirmed { confirmations } => Some(SignedSend {
+                state: SignedState::Confirmed { confirmations },
+                version: *version,
+            }),
+            Observation::Conflicted { .. } | Observation::Unconfirmed => None,
+        });
+    let &(latest, _) = versions.last()?;
+    // Versions are observed one by one, so a reorg in between can show each ruled out by another.
+    let foreign = |by| versions.iter().all(|(version, _)| version.txid != by);
+    let conflicted = versions
+        .iter()
+        .all(|(_, seen)| matches!(*seen, Observation::Conflicted { by } if foreign(by)));
+    Some(confirmed.unwrap_or(SignedSend {
+        state: if conflicted {
+            SignedState::Conflicted
+        } else {
+            SignedState::Confirming
+        },
+        version: latest,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use bitcoin::address::NetworkUnchecked;
+    use bitcoin::hashes::Hash as _;
+    use bitcoin::{
+        PubkeyHash, ScriptBuf, ScriptHash, WPubkeyHash, WScriptHash, WitnessProgram, WitnessVersion,
+    };
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::balance::SignedSplice;
+
+    /// The least a P2WPKH output can carry, at Bitcoin Core's default dust relay fee.
+    const P2WPKH_DUST: u64 = 294;
+
+    fn to() -> Address {
+        "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080"
+            .parse::<Address<NetworkUnchecked>>()
+            .unwrap()
+            .assume_checked()
+    }
+
+    fn sat_vb(value: u64) -> SatPerVb {
+        SatPerVb::new(value).unwrap()
+    }
+
+    fn at(value: u64) -> ResolvedRate {
+        ResolvedRate::Named(sat_vb(value))
+    }
+
+    fn exactly(sats: u64) -> Amount {
+        Amount::Exact(Msat::from(Sat(sats)).try_into().unwrap())
+    }
+
+    fn free(value: u64) -> Unspent {
+        Unspent {
+            value: Sat(value),
+            confirmed: true,
+            locked: false,
+        }
+    }
+
+    fn locked(value: u64) -> Unspent {
+        Unspent {
+            locked: true,
+            ..free(value)
+        }
+    }
+
+    fn unconfirmed(value: u64) -> Unspent {
+        Unspent {
+            confirmed: false,
+            ..free(value)
+        }
+    }
+
+    fn left_out(locked: u64, unconfirmed: u64) -> LeftOut {
+        LeftOut {
+            locked: Sat(locked),
+            unconfirmed: Sat(unconfirmed),
+        }
+    }
+
+    fn channel(max: u64) -> Source<u8> {
+        Source::Channel { max: Sat(max) }
+    }
+
+    fn coins(unspent: &[Unspent], max: u64) -> Source<u8> {
+        Source::Coins {
+            unspent: unspent.to_vec(),
+            max: Sat(max),
+        }
+    }
+
+    fn send(source: Source<u8>, amount: Amount) -> Result<Decision, Refused<u8>> {
+        decide(source, &to(), amount, at(5))
+    }
+
+    #[test]
+    fn a_named_rate_at_or_over_the_estimate_is_bid_with_no_limit_check() {
+        let limit = MaxOnchainFeeRate(sat_vb(1));
+        let estimate = FeeRate::from_sat_per_kwu(500);
+        for named in [2, 3, 1_000] {
+            let named = NamedRate {
+                rate: sat_vb(named),
+                below_estimate: false,
+            };
+            assert_eq!(
+                rate(Some(named), estimate, limit),
+                Ok(ResolvedRate::Named(named.rate))
+            );
+        }
+    }
+
+    #[test]
+    fn a_named_rate_under_the_estimate_is_refused_unless_the_request_allows_it() {
+        let estimate = FeeRate::from_sat_per_kwu(501);
+        let named = |below_estimate| {
+            Some(NamedRate {
+                rate: sat_vb(2),
+                below_estimate,
+            })
+        };
+        let refused = RateRefused::BelowEstimate {
+            named: sat_vb(2),
+            estimate,
+        };
+        let limit = MaxOnchainFeeRate::default();
+        assert_eq!(rate(named(false), estimate, limit), Err(refused));
+        assert_eq!(
+            refused.to_string(),
+            "2 sat/vB is below the estimate of 3 sat/vB"
+        );
+        assert_eq!(rate(named(true), estimate, limit), Ok(at(2)));
+    }
+
+    #[test]
+    fn a_send_that_names_no_rate_is_refused_once_the_estimate_is_over_the_limit() {
+        let limit = MaxOnchainFeeRate::default();
+        let within = FeeRate::from_sat_per_kwu(6_250);
+        assert_eq!(
+            rate(None, within, limit),
+            Ok(ResolvedRate::Estimate(within))
+        );
+        let estimate = FeeRate::from_sat_per_kwu(6_251);
+        let refused = RateRefused::OverLimit { estimate, limit };
+        assert_eq!(rate(None, estimate, limit), Err(refused));
+        assert_eq!(
+            refused.to_string(),
+            "the estimate of 26 sat/vB is over the limit of 25 sat/vB"
+        );
+    }
+
+    #[test]
+    fn an_amount_on_chain_is_a_whole_number_of_satoshis_above_zero() {
+        assert_eq!(
+            ExactAmount::try_from(Msat(1_000)).map(ExactAmount::sat),
+            Ok(Sat(1))
+        );
+        assert_eq!(ExactAmount::try_from(Msat(0)), Err(NotExactAmount::Zero));
+        for msat in [1, 999, 1_001] {
+            assert_eq!(
+                ExactAmount::try_from(Msat(msat)),
+                Err(NotExactAmount::NotWholeSats(Msat(msat)))
+            );
+        }
+    }
+
+    #[test]
+    fn a_send_with_a_usable_channel_is_spliced_out_of_it() {
+        assert_eq!(
+            send(channel(10_000), exactly(10_000)),
+            Ok(Decision::SpliceOut {
+                amount: Sat(10_000),
+                rate: at(5)
+            })
+        );
+        assert_eq!(
+            send(channel(10_000), Amount::All),
+            Ok(Decision::SpliceOutAll { rate: at(5) })
+        );
+    }
+
+    #[test]
+    fn a_send_with_no_channel_spends_the_coins() {
+        assert_eq!(
+            send(coins(&[free(6_000), free(5_000)], 10_000), exactly(10_000)),
+            Ok(Decision::Direct {
+                amount: Sat(10_000),
+                rate: at(5)
+            })
+        );
+        assert_eq!(
+            send(coins(&[free(6_000), free(5_000)], 10_000), Amount::All),
+            Ok(Decision::DirectAll {
+                left_out: left_out(0, 0),
+                rate: at(5)
+            })
+        );
+    }
+
+    #[test]
+    fn a_send_while_the_wallets_splice_is_unlocked_is_refused_naming_it() {
+        let signed = UnlockedSplice::Signed(SignedSplice {
+            txid: 7,
+            confirmations: 0,
+        });
+        for splice in [UnlockedSplice::Negotiating, signed] {
+            for amount in [Amount::All, exactly(10_000)] {
+                assert_eq!(
+                    send(Source::Splicing(splice), amount),
+                    Err(Refused::SpliceUnlocked(splice))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_send_while_the_channel_is_unusable_is_refused_and_spends_no_coins() {
+        for amount in [Amount::All, exactly(10_000)] {
+            assert_eq!(
+                send(Source::Unusable, amount),
+                Err(Refused::ChannelUnusable)
+            );
+        }
+    }
+
+    #[test]
+    fn a_send_over_the_maximum_is_refused_naming_it() {
+        let over = |left_out, max| Refused::OverMaximum {
+            amount: Sat(10_001),
+            left_out,
+            max: Sat(max),
+            rate: at(5),
+        };
+        let nothing = left_out(0, 0);
+        let some = left_out(700, 60);
+        assert_eq!(
+            send(channel(10_000), exactly(10_001)),
+            Err(over(nothing, 10_000))
+        );
+        let some_held = coins(&[free(10_500), locked(700), unconfirmed(60)], 10_000);
+        assert_eq!(send(some_held, exactly(10_001)), Err(over(some, 10_000)));
+        assert_eq!(send(coins(&[], 0), exactly(10_001)), Err(over(nothing, 0)));
+        assert_eq!(
+            over(nothing, 10_000).to_string(),
+            "10001 sat is over 10000 sat, the most the wallet can send at 5 sat/vB"
+        );
+        assert_eq!(
+            over(some, 10_000).to_string(),
+            "10001 sat is over 10000 sat, the most the wallet can send at 5 sat/vB, \
+             besides 700 sat locked and 60 sat unconfirmed"
+        );
+    }
+
+    #[test]
+    fn sending_all_of_too_little_to_pay_the_fee_is_refused() {
+        let nothing = |locked, unconfirmed| {
+            Err(Refused::NothingToSend {
+                left_out: left_out(locked, unconfirmed),
+                rate: at(5),
+            })
+        };
+        assert_eq!(send(channel(0), Amount::All), nothing(0, 0));
+        assert_eq!(send(channel(P2WPKH_DUST - 1), Amount::All), nothing(0, 0));
+        assert!(send(channel(P2WPKH_DUST), Amount::All).is_ok());
+        let too_little = [free(300), locked(9_000), unconfirmed(50)];
+        assert_eq!(send(coins(&too_little, 0), Amount::All), nothing(9_000, 50));
+    }
+
+    #[test]
+    fn sending_all_with_no_confirmed_unlocked_coin_is_refused_for_that_and_not_the_fee() {
+        let both = Unspent {
+            confirmed: false,
+            ..locked(9_000)
+        };
+        for (unspent, left_out) in [
+            (vec![], left_out(0, 0)),
+            (vec![unconfirmed(50_000)], left_out(0, 50_000)),
+            (vec![locked(9_000)], left_out(9_000, 0)),
+            (vec![both], left_out(9_000, 0)),
+            (vec![both, unconfirmed(50_000)], left_out(9_000, 50_000)),
+        ] {
+            assert_eq!(
+                send(coins(&unspent, 45_000), Amount::All),
+                Err(Refused::NoSpendableCoin { left_out })
+            );
+        }
+        let refused = Refused::<u8>::NoSpendableCoin {
+            left_out: left_out(0, 50_000),
+        };
+        assert_eq!(
+            refused.to_string(),
+            "the wallet has no coin it can spend now: 0 sat locked and 50000 sat unconfirmed"
+        );
+    }
+
+    #[test]
+    fn an_amount_no_output_to_the_address_can_carry_is_refused() {
+        let taproot = WitnessProgram::new(WitnessVersion::V1, &[7; 32]).unwrap();
+        for (script, limit) in [
+            (
+                ScriptBuf::new_p2pkh(&PubkeyHash::from_byte_array([7; 20])),
+                546,
+            ),
+            (
+                ScriptBuf::new_p2sh(&ScriptHash::from_byte_array([7; 20])),
+                540,
+            ),
+            (ScriptBuf::new_witness_program(&taproot), 330),
+            (
+                ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([7; 20])),
+                P2WPKH_DUST,
+            ),
+            (
+                ScriptBuf::new_p2wsh(&WScriptHash::from_byte_array([7; 32])),
+                330,
+            ),
+        ] {
+            let to = Address::from_script(&script, bitcoin::Network::Regtest).unwrap();
+            for source in [channel(10_000), coins(&[free(11_000)], 10_000)] {
+                assert_eq!(
+                    decide(source.clone(), &to, exactly(limit - 1), at(5)),
+                    Err(Refused::BelowDust {
+                        amount: Sat(limit - 1),
+                        limit: Sat(limit),
+                    }),
+                    "{to}"
+                );
+                assert!(decide(source, &to, exactly(limit), at(5)).is_ok(), "{to}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_locked_or_unconfirmed_coin_is_never_offered_even_if_the_maximum_counts_it() {
+        for held in [
+            locked(50_000),
+            unconfirmed(50_000),
+            Unspent {
+                confirmed: false,
+                ..locked(50_000)
+            },
+        ] {
+            let refused = send(coins(&[free(10_000), held], 55_000), exactly(10_001));
+            assert!(
+                matches!(
+                    refused,
+                    Err(Refused::OverMaximum {
+                        max: Sat(10_000),
+                        ..
+                    })
+                ),
+                "{refused:?}"
+            );
+            let refused = send(coins(&[held], 45_000), Amount::All);
+            assert!(
+                matches!(refused, Err(Refused::NoSpendableCoin { .. })),
+                "{refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sending_all_the_coins_says_how_much_stays_locked_or_unconfirmed() {
+        let unspent = [free(10_000), locked(700), locked(30), unconfirmed(60)];
+        assert_eq!(
+            send(coins(&unspent, 9_000), Amount::All),
+            Ok(Decision::DirectAll {
+                left_out: left_out(730, 60),
+                rate: at(5)
+            })
+        );
+    }
+
+    fn version(txid: u8) -> Version<u8> {
+        Version {
+            txid,
+            fee: Sat(u64::from(txid) * 100),
+            rate: FeeRate::from(sat_vb(u64::from(txid) + 1)),
+        }
+    }
+
+    fn confirmed(depth: u32) -> Observation<u8> {
+        Observation::Confirmed {
+            confirmations: NonZeroU32::new(depth).unwrap(),
+        }
+    }
+
+    /// The state and reported txid of versions 1, 2, ... seen as `seen`.
+    fn seen(seen: &[Observation<u8>]) -> Option<(SignedState, u8)> {
+        let versions: Vec<_> = (1..).map(version).zip(seen.iter().copied()).collect();
+        state(&versions).map(|send| {
+            assert_eq!(send.version, version(send.version.txid));
+            (send.state, send.version.txid)
+        })
+    }
+
+    fn confirmed_at(depth: u32) -> SignedState {
+        SignedState::Confirmed {
+            confirmations: NonZeroU32::new(depth).unwrap(),
+        }
+    }
+
+    const UNCONFIRMED: Observation<u8> = Observation::Unconfirmed;
+    /// A transaction that is no version of the send, such as a close on the old funding.
+    const CLOSE: Observation<u8> = Observation::Conflicted { by: 99 };
+
+    #[test]
+    fn a_send_with_no_signed_version_has_no_signed_state() {
+        assert_eq!(seen(&[]), None);
+    }
+
+    #[test]
+    fn a_confirming_send_reports_its_latest_version() {
+        assert_eq!(seen(&[UNCONFIRMED]), Some((SignedState::Confirming, 1)));
+        assert_eq!(
+            seen(&[UNCONFIRMED, UNCONFIRMED]),
+            Some((SignedState::Confirming, 2))
+        );
+    }
+
+    #[test]
+    fn an_earlier_version_that_confirms_confirms_the_send_and_is_the_one_reported() {
+        let by_first = Observation::Conflicted { by: 1 };
+        assert_eq!(
+            seen(&[confirmed(3), by_first, by_first]),
+            Some((confirmed_at(3), 1))
+        );
+    }
+
+    #[test]
+    fn a_reorg_takes_a_confirmed_or_conflicted_send_back_to_confirming() {
+        let by_first = Observation::Conflicted { by: 1 };
+        assert_eq!(seen(&[confirmed(1), by_first]), Some((confirmed_at(1), 1)));
+        assert_eq!(seen(&[CLOSE, CLOSE]), Some((SignedState::Conflicted, 2)));
+        assert_eq!(
+            seen(&[UNCONFIRMED, UNCONFIRMED]),
+            Some((SignedState::Confirming, 2))
+        );
+    }
+
+    #[test]
+    fn a_send_is_conflicted_only_once_every_version_is() {
+        assert_eq!(seen(&[CLOSE]), Some((SignedState::Conflicted, 1)));
+        assert_eq!(seen(&[CLOSE, CLOSE]), Some((SignedState::Conflicted, 2)));
+        for some in [[CLOSE, UNCONFIRMED], [UNCONFIRMED, CLOSE]] {
+            assert_eq!(seen(&some), Some((SignedState::Confirming, 2)));
+        }
+    }
+
+    #[test]
+    fn versions_ruled_out_only_by_each_other_are_confirming() {
+        let by = |by| Observation::Conflicted { by };
+        assert_eq!(seen(&[by(2), by(1)]), Some((SignedState::Confirming, 2)));
+        assert_eq!(seen(&[by(2), CLOSE]), Some((SignedState::Confirming, 2)));
+    }
+
+    fn any_sat_per_vb() -> impl Strategy<Value = SatPerVb> {
+        prop_oneof![3 => 1..=200_u64, 1 => 1..=u64::MAX].prop_map(sat_vb)
+    }
+
+    fn any_estimate() -> impl Strategy<Value = FeeRate> {
+        prop_oneof![3 => 0..=50_000_u64, 1 => any::<u64>()].prop_map(FeeRate::from_sat_per_kwu)
+    }
+
+    fn any_unspent() -> impl Strategy<Value = Unspent> {
+        (0..=100_000_u64, any::<bool>(), any::<bool>()).prop_map(|(value, confirmed, locked)| {
+            Unspent {
+                value: Sat(value),
+                confirmed,
+                locked,
+            }
+        })
+    }
+
+    fn any_amount() -> impl Strategy<Value = Amount> {
+        prop_oneof![1 => Just(Amount::All), 3 => (1..=200_000_u64).prop_map(exactly)]
+    }
+
+    fn any_observation() -> impl Strategy<Value = Observation<u8>> {
+        prop_oneof![
+            1 => (1..=10_u32).prop_map(confirmed),
+            3 => prop_oneof![1..=5_u8, Just(99)].prop_map(|by| Observation::Conflicted { by }),
+            2 => Just(UNCONFIRMED),
+        ]
+    }
+
+    /// The most LDK Node says can arrive out of `there` for `fee`: zero if that is dust.
+    fn most(there: u64, fee: u64) -> u64 {
+        there
+            .checked_sub(fee)
+            .filter(|most| *most >= P2WPKH_DUST)
+            .unwrap_or(0)
+    }
+
+    /// What `amount` pays, if a send of it was decided; `max` is what everything comes to.
+    fn leaves(amount: Amount, max: u64) -> u64 {
+        match amount {
+            Amount::All => max,
+            Amount::Exact(exact) => exact.sat().0,
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn a_rate_the_wallet_chooses_is_never_over_the_limit(
+            estimate in any_estimate(),
+            limit in any_sat_per_vb().prop_map(MaxOnchainFeeRate),
+        ) {
+            match rate(None, estimate, limit) {
+                Ok(chosen) => {
+                    prop_assert_eq!(chosen, ResolvedRate::Estimate(estimate));
+                    prop_assert!(chosen.fee_rate() <= FeeRate::from(limit));
+                }
+                Err(refused) => {
+                    prop_assert!(estimate > FeeRate::from(limit));
+                    prop_assert_eq!(refused, RateRefused::OverLimit { estimate, limit });
+                }
+            }
+        }
+
+        #[test]
+        fn a_named_rate_is_bid_as_given_or_refused_and_the_estimate_as_shown_never_is(
+            named in any_sat_per_vb(),
+            below_estimate: bool,
+            estimate in any_estimate(),
+            limit in any_sat_per_vb().prop_map(MaxOnchainFeeRate),
+        ) {
+            let naming = |rate| Some(NamedRate { rate, below_estimate });
+            let expected = if !below_estimate && FeeRate::from(named) < estimate {
+                Err(RateRefused::BelowEstimate { named, estimate })
+            } else {
+                Ok(ResolvedRate::Named(named))
+            };
+            prop_assert_eq!(rate(naming(named), estimate, limit), expected);
+            // Past this, converting back to sat/kWu saturates.
+            prop_assume!(estimate.sat_per_kwu() <= u64::MAX - 250);
+            let shown = estimate.sat_per_vb_ceil();
+            prop_assert_eq!(rate(naming(shown), estimate, limit), Ok(ResolvedRate::Named(shown)));
+        }
+
+        #[test]
+        fn an_amount_on_chain_is_the_millisatoshis_asked_or_refused(msat: u64) {
+            match ExactAmount::try_from(Msat(msat)) {
+                Ok(exact) => prop_assert_eq!(Msat::from(exact.sat()), Msat(msat)),
+                Err(NotExactAmount::NotWholeSats(refused)) => {
+                    prop_assert!(refused == Msat(msat) && !msat.is_multiple_of(1_000));
+                }
+                Err(NotExactAmount::Zero) => prop_assert_eq!(msat, 0),
+            }
+        }
+
+        #[test]
+        fn a_splice_out_sends_what_was_asked_and_is_refused_only_if_it_does_not_fit_with_its_fee(
+            there in 0..=200_000_u64,
+            fee in 100..=50_000_u64,
+            amount in any_amount(),
+        ) {
+            let max = most(there, fee);
+            let decided = send(channel(max), amount);
+            let leaves = leaves(amount, max);
+            let fits = leaves + fee <= there;
+            match decided {
+                Ok(Decision::SpliceOut { amount: sent, .. }) => {
+                    prop_assert_eq!(amount, exactly(sent.0));
+                    prop_assert!(fits);
+                }
+                Ok(Decision::SpliceOutAll { .. }) => {
+                    prop_assert_eq!(amount, Amount::All);
+                    prop_assert!(max >= P2WPKH_DUST);
+                }
+                Err(_) => prop_assert!(!fits || leaves < P2WPKH_DUST),
+                Ok(sent) => prop_assert!(false, "{sent:?} spends coins with a channel"),
+            }
+        }
+
+        #[test]
+        fn a_direct_send_never_takes_more_than_the_confirmed_unlocked_coins(
+            unspent in proptest::collection::vec(any_unspent(), 0..6),
+            max in 0..=400_000_u64,
+            amount in any_amount(),
+        ) {
+            let sum = |counted: fn(&&Unspent) -> bool| -> u64 {
+                unspent.iter().filter(counted).map(|coin| coin.value.0).sum()
+            };
+            let spendable = sum(|coin| coin.confirmed && !coin.locked);
+            let held = left_out(
+                sum(|coin| coin.locked),
+                sum(|coin| !coin.confirmed && !coin.locked),
+            );
+            let allowed = max.min(spendable);
+            match send(coins(&unspent, max), amount) {
+                Ok(Decision::Direct { amount: sent, .. }) => {
+                    prop_assert_eq!(amount, exactly(sent.0));
+                    prop_assert!(sent.0 <= allowed);
+                }
+                Ok(Decision::DirectAll { left_out, .. }) => {
+                    prop_assert_eq!(amount, Amount::All);
+                    prop_assert!(allowed >= P2WPKH_DUST);
+                    prop_assert_eq!(left_out, held);
+                }
+                Err(Refused::OverMaximum { amount: asked, left_out, max, .. }) => {
+                    prop_assert!(asked.0 > allowed);
+                    prop_assert_eq!((max, left_out), (Sat(allowed), held));
+                }
+                Err(Refused::NoSpendableCoin { left_out }) => {
+                    prop_assert!(amount == Amount::All && spendable == 0);
+                    prop_assert_eq!(left_out, held);
+                }
+                Err(Refused::NothingToSend { left_out, .. }) => {
+                    prop_assert!(amount == Amount::All && spendable > 0 && allowed < P2WPKH_DUST);
+                    prop_assert_eq!(left_out, held);
+                }
+                Err(Refused::BelowDust { amount: asked, .. }) => {
+                    prop_assert!(asked.0 < P2WPKH_DUST);
+                }
+                other => prop_assert!(false, "{other:?} with no channel"),
+            }
+        }
+
+        #[test]
+        fn a_signed_send_is_confirmed_by_any_version_and_conflicted_only_by_others(
+            observed in proptest::collection::vec(any_observation(), 1..=5),
+        ) {
+            let (state, reported) = seen(&observed).unwrap();
+            let last = u8::try_from(observed.len()).unwrap();
+            let is_confirmed = |seen: &Observation<u8>| matches!(seen, Observation::Confirmed { .. });
+            let ruled_out = observed.iter().all(|seen| {
+                matches!(seen, Observation::Conflicted { by } if *by > last)
+            });
+            match state {
+                SignedState::Confirmed { confirmations } => prop_assert_eq!(
+                    observed[usize::from(reported) - 1],
+                    Observation::Confirmed { confirmations }
+                ),
+                SignedState::Confirming => {
+                    prop_assert!(!observed.iter().any(is_confirmed) && !ruled_out);
+                    prop_assert_eq!(reported, last);
+                }
+                SignedState::Conflicted => {
+                    prop_assert!(ruled_out);
+                    prop_assert_eq!(reported, last);
+                }
+            }
+        }
+    }
+}

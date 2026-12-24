@@ -12,17 +12,19 @@ use axum::http::header::{CONTENT_TYPE, LOCATION};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value, json};
 use tender_api::{PROBLEM_PREFIX, ProblemDetails};
-use tender_core::amount::Msat;
+use tender_core::amount::{Msat, Sat};
 use tender_core::error::ErrorKind;
 use tender_core::fee_limit::MaxRoutingFee;
+use tender_core::fee_rate::{FeeRate, MaxOnchainFeeRate, SatPerVb};
 use tender_core::network::Network;
 use tender_core::quote::{PaymentSizes, Refusal};
 use tender_core::report::chain;
 use tender_core::to_self_delay::ToSelfDelay;
 use tender_node::bitcoin::Txid;
 use tender_node::{
-    AddressError, BalanceError, ChannelsError, Found, InvoiceError, Method, ParseInvoiceError,
-    PayError, PaymentHash, ReceiveError, ScanError, SignedSplice, UnlockedSplice,
+    AddressError, BalanceError, ChannelsError, Found, InvoiceError, Method, OnchainRefused,
+    OnchainSendError, OnchainSendId, OnchainSendReason, ParseInvoiceError, PayError, PaymentHash,
+    RateRefused, ReceiveError, ScanError, SettleError, SignedSplice, UnlockedSplice,
 };
 
 /// Maps the library's failure kind to its HTTP status.
@@ -38,6 +40,7 @@ fn status_for(kind: ErrorKind) -> StatusCode {
 /// Failure modes decided at the HTTP boundary alone (syntax, routing, content type).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum HttpProblem {
+    AddressUnparseable,
     BodyNotJson,
     BodyTooLarge,
     InstructionsInconsistent,
@@ -50,11 +53,12 @@ pub(super) enum HttpProblem {
 impl HttpProblem {
     fn status(self) -> StatusCode {
         match self {
+            Self::AddressUnparseable
+            | Self::InstructionsInconsistent
+            | Self::InvoiceUnparseable
+            | Self::MalformedBody => StatusCode::BAD_REQUEST,
             Self::BodyNotJson => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             Self::BodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-            Self::InstructionsInconsistent | Self::InvoiceUnparseable | Self::MalformedBody => {
-                StatusCode::BAD_REQUEST
-            }
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             Self::NotFound => StatusCode::NOT_FOUND,
         }
@@ -62,6 +66,7 @@ impl HttpProblem {
 
     fn slug(self) -> &'static str {
         match self {
+            Self::AddressUnparseable => "address-unparseable",
             Self::BodyNotJson => "body-not-json",
             Self::BodyTooLarge => "body-too-large",
             Self::InstructionsInconsistent => "instructions-inconsistent",
@@ -74,6 +79,7 @@ impl HttpProblem {
 
     fn title(self) -> &'static str {
         match self {
+            Self::AddressUnparseable => "The address does not parse",
             Self::BodyNotJson => "The body is not JSON",
             Self::BodyTooLarge => "The body is too large",
             Self::InstructionsInconsistent => "The payment methods disagree",
@@ -86,6 +92,9 @@ impl HttpProblem {
 
     fn detail(self) -> &'static str {
         match self {
+            Self::AddressUnparseable => {
+                "Send a valid Bitcoin address in `address`; its causes say what is wrong."
+            }
             Self::BodyNotJson => "Send the body as JSON, with Content-Type: application/json.",
             Self::BodyTooLarge => "Send a smaller body.",
             Self::InstructionsInconsistent => {
@@ -105,12 +114,24 @@ impl HttpProblem {
     }
 }
 
+/// Which operation is waiting on an in-flight splice or the splice slot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum SpliceWaiter {
+    OnchainSend,
+    Receive,
+}
+
 /// Failure modes reported by the library; their HTTP status comes from `ErrorKind`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum WalletProblem {
     AddressFailed,
+    AmountBelowDust {
+        amount: Sat,
+        limit: Sat,
+    },
     AmountGiven,
     AmountMissing,
+    AmountNotWholeSatoshis,
     AmountOutsideSizes {
         payment_sizes: BTreeSet<PaymentSizes>,
     },
@@ -119,7 +140,9 @@ pub(super) enum WalletProblem {
         limit: Msat,
     },
     Bolt12Unsupported,
-    ChannelUnusable,
+    ChannelUnusable {
+        waited: bool,
+    },
     ClaimInProgress,
     ClockBeforeEpoch,
     DescriptionTooLong,
@@ -128,6 +151,15 @@ pub(super) enum WalletProblem {
         longest_expiry: Duration,
     },
     FailStopped,
+    FeeRateBelowEstimate {
+        estimate: FeeRate,
+        named: SatPerVb,
+    },
+    FeeRateOverLimit {
+        estimate: FeeRate,
+        limit: MaxOnchainFeeRate,
+    },
+    FeeRateTooLow,
     InvoiceExpired,
     InvoiceFailed,
     InvoiceUnreadable,
@@ -147,7 +179,23 @@ pub(super) enum WalletProblem {
     NoChannel,
     NoQuotes,
     NoSnapshot,
+    NothingToSend,
+    OnchainAllUnsupported,
+    OnchainAmountOverMaximum {
+        max: Sat,
+    },
     OnchainOnly,
+    OnchainPaymentBusy,
+    OnchainPaymentDuplicate {
+        existing_id: OnchainSendId,
+    },
+    OnchainPaymentExists {
+        id: OnchainSendId,
+    },
+    OnchainPaymentIdConflict {
+        id: OnchainSendId,
+    },
+    OnchainSendFailed,
     /// The text names an invoice with a pending or succeeded send beside the one it pays.
     OtherInvoiceSent {
         payment_hash: PaymentHash,
@@ -172,10 +220,14 @@ pub(super) enum WalletProblem {
         limit: Msat,
         max_fee: MaxRoutingFee,
     },
-    SpliceStarting,
+    SpliceOutRefused,
+    SpliceStarting {
+        waiter: SpliceWaiter,
+    },
     SpliceUnlocked {
         /// `None` until it is signed.
         signed: Option<SignedSplice<Txid>>,
+        waiter: SpliceWaiter,
     },
     Stopping,
     ToSelfDelayTooHigh {
@@ -189,18 +241,23 @@ impl WalletProblem {
     fn slug(&self) -> &'static str {
         match self {
             Self::AddressFailed => "address-failed",
+            Self::AmountBelowDust { .. } => "amount-below-dust",
             Self::AmountGiven => "amount-given",
             Self::AmountMissing => "amount-missing",
+            Self::AmountNotWholeSatoshis => "amount-not-whole-satoshis",
             Self::AmountOutsideSizes { .. } => "amount-outside-sizes",
             Self::AmountOverLimit { .. } => "amount-over-limit",
             Self::Bolt12Unsupported => "bolt12-unsupported",
-            Self::ChannelUnusable => "channel-unusable",
+            Self::ChannelUnusable { .. } => "channel-unusable",
             Self::ClaimInProgress => "claim-in-progress",
             Self::ClockBeforeEpoch => "clock-before-epoch",
             Self::DescriptionTooLong => "description-too-long",
             Self::EventsEnded => "events-ended",
             Self::ExpiryTooLong { .. } => "expiry-too-long",
             Self::FailStopped => "fail-stopped",
+            Self::FeeRateBelowEstimate { .. } => "fee-rate-below-estimate",
+            Self::FeeRateOverLimit { .. } => "fee-rate-over-limit",
+            Self::FeeRateTooLow => "fee-rate-too-low",
             Self::InvoiceExpired => "invoice-expired",
             Self::InvoiceFailed => "invoice-failed",
             Self::InvoiceUnreadable => "invoice-unreadable",
@@ -212,7 +269,15 @@ impl WalletProblem {
             Self::NoChannel => "no-channel",
             Self::NoQuotes => "no-quotes",
             Self::NoSnapshot => "no-snapshot",
+            Self::NothingToSend => "nothing-to-send",
+            Self::OnchainAllUnsupported => "onchain-all-unsupported",
+            Self::OnchainAmountOverMaximum { .. } => "amount-over-maximum",
             Self::OnchainOnly => "onchain-only",
+            Self::OnchainPaymentBusy => "onchain-payment-busy",
+            Self::OnchainPaymentDuplicate { .. } => "onchain-payment-duplicate",
+            Self::OnchainPaymentExists { .. } => "onchain-payment-exists",
+            Self::OnchainPaymentIdConflict { .. } => "onchain-payment-id-conflict",
+            Self::OnchainSendFailed => "onchain-send-failed",
             Self::OtherInvoiceSent { .. } => "other-invoice-sent",
             Self::OtherNetwork { .. } => "other-network",
             Self::OwnInvoice => "own-invoice",
@@ -222,7 +287,8 @@ impl WalletProblem {
             Self::RecordFailed => "record-failed",
             Self::RequiredParameter => "required-parameter",
             Self::SendRefused | Self::SendRefusedOverLimit { .. } => "send-refused",
-            Self::SpliceStarting => "splice-starting",
+            Self::SpliceOutRefused => "splice-out-refused",
+            Self::SpliceStarting { .. } => "splice-starting",
             Self::SpliceUnlocked { .. } => "splice-unlocked",
             Self::Stopping => "stopping",
             Self::ToSelfDelayTooHigh { .. } => "to-self-delay-too-high",
@@ -233,20 +299,25 @@ impl WalletProblem {
     fn title(&self) -> &'static str {
         match self {
             Self::AddressFailed => "Generating an address failed",
+            Self::AmountBelowDust { .. } => "The amount is below the address's dust limit",
             Self::AmountGiven => "The invoice names its own amount",
             Self::AmountMissing => "The invoice names no amount",
+            Self::AmountNotWholeSatoshis => "The amount is not a whole number of satoshis",
             Self::AmountOutsideSizes { .. } => "The LSP does not serve this amount",
             Self::AmountOverLimit { .. } => {
                 "The amount is over what this wallet can send in one payment now"
             }
             Self::Bolt12Unsupported => "The payment is a BOLT 12 offer",
-            Self::ChannelUnusable => "The channel with the LSP is not usable",
+            Self::ChannelUnusable { .. } => "The channel with the LSP is not usable",
             Self::ClaimInProgress => "A payment to this invoice is being claimed",
             Self::ClockBeforeEpoch => "The clock is before the Unix epoch",
             Self::DescriptionTooLong => "The description does not fit in an invoice",
             Self::EventsEnded => "The wallet's events have ended",
             Self::ExpiryTooLong { .. } => "The invoice would outlast the LSP's quotes",
             Self::FailStopped => "The node stopped after a write it cannot confirm",
+            Self::FeeRateBelowEstimate { .. } => "The fee rate is below the estimate",
+            Self::FeeRateOverLimit { .. } => "The on-chain fee rate is over the limit",
+            Self::FeeRateTooLow => "The fee rate is below 1 sat/vB",
             Self::InvoiceExpired => "The invoice has expired",
             Self::InvoiceFailed => "Making the invoice failed",
             Self::InvoiceUnreadable => "The invoice's record cannot be read",
@@ -260,7 +331,21 @@ impl WalletProblem {
             Self::NoChannel => "The wallet has no channel yet",
             Self::NoQuotes => "The LSP sells no liquidity for now",
             Self::NoSnapshot => "No route without a snapshot of the network",
+            Self::NothingToSend => "Nothing can be sent on chain at this fee rate",
+            Self::OnchainAllUnsupported => "Sending everything on chain is not supported yet",
+            Self::OnchainAmountOverMaximum { .. } => {
+                "The amount is over what this wallet can send on chain at this fee rate"
+            }
             Self::OnchainOnly => "The payment is on chain only",
+            Self::OnchainPaymentBusy => "The on-chain send's record is busy",
+            Self::OnchainPaymentDuplicate { .. } => {
+                "Another send to this address and amount may still confirm"
+            }
+            Self::OnchainPaymentExists { .. } => "A send on chain under this id already exists",
+            Self::OnchainPaymentIdConflict { .. } => {
+                "This id belongs to a different on-chain send request"
+            }
+            Self::OnchainSendFailed => "Making or reading the on-chain send failed",
             Self::OtherInvoiceSent { .. } => {
                 "The text names another invoice whose send is pending or succeeded"
             }
@@ -272,7 +357,8 @@ impl WalletProblem {
             Self::RecordFailed => "A record of the wallet's cannot be read or written",
             Self::RequiredParameter => "The URI requires a parameter the wallet does not implement",
             Self::SendRefused | Self::SendRefusedOverLimit { .. } => "The node refused the send",
-            Self::SpliceStarting => "A splice of the wallet's is starting",
+            Self::SpliceOutRefused => "The node refused the splice-out",
+            Self::SpliceStarting { .. } => "A splice of the wallet's is starting",
             Self::SpliceUnlocked { .. } => "A splice of the wallet's has not locked",
             Self::Stopping => "The wallet is stopping",
             Self::ToSelfDelayTooHigh { .. } => "The LSP does not allow the wallet's to_self_delay",
@@ -289,8 +375,14 @@ impl WalletProblem {
             Self::AddressFailed => {
                 "The node could not generate a new on-chain address; its causes say why."
             }
+            Self::AmountBelowDust { .. } => {
+                "Send at least `limit_msat`, the smallest output this address can carry."
+            }
             Self::AmountGiven => "Leave `amount_msat` out: this invoice names the amount it asks.",
             Self::AmountMissing => "Name the amount to send in `amount_msat`.",
+            Self::AmountNotWholeSatoshis => {
+                "On-chain amounts must be a whole number of satoshis (a multiple of 1000 msat)."
+            }
             Self::AmountOutsideSizes { .. } => {
                 "The receive needs inbound liquidity, which the LSP sells for the payments in \
                  `payment_sizes`; receive an amount within them."
@@ -302,7 +394,10 @@ impl WalletProblem {
             Self::Bolt12Unsupported => {
                 "`bolt11` holds a BOLT 12 offer and no BOLT11 invoice; ask the payee for one."
             }
-            Self::ChannelUnusable => {
+            Self::ChannelUnusable { waited: false } => {
+                "The channel with the LSP is not usable now; ask again once it is."
+            }
+            Self::ChannelUnusable { waited: true } => {
                 "The channel with the LSP did not come back in time; ask again once it has."
             }
             Self::ClaimInProgress => {
@@ -323,6 +418,15 @@ impl WalletProblem {
                  unknown outcome, so the node refuses every send until the daemon restarts; its \
                  causes say which write. Ask again once the daemon has restarted."
             }
+            Self::FeeRateBelowEstimate { .. } => {
+                "`fee_rate_sat_per_vb` is below `estimate_sat_per_vb`; raise the rate or set \
+                 `below_estimate: true`."
+            }
+            Self::FeeRateOverLimit { .. } => {
+                "The estimate `estimate_sat_per_vb` is over `limit_sat_per_vb`; wait for fees to \
+                 fall, raise --max-onchain-fee-rate-sat-per-vb, or name `fee_rate_sat_per_vb`."
+            }
+            Self::FeeRateTooLow => "Name a `fee_rate_sat_per_vb` of at least 1 sat/vB.",
             Self::InvoiceExpired => "Ask the payee for a new invoice.",
             Self::InvoiceFailed => "The node could not make the invoice; its causes say why.",
             Self::InvoiceUnreadable => {
@@ -356,9 +460,38 @@ impl WalletProblem {
                  answers; if the hints reach the payee, the fee limit or the channel's balance may \
                  be why."
             }
+            Self::NothingToSend => {
+                "The wallet cannot cover a dust-sized output and its fee at this rate."
+            }
+            Self::OnchainAllUnsupported => {
+                "Send an explicit `amount_msat`; `all: true` is not supported yet."
+            }
+            Self::OnchainAmountOverMaximum { .. } => {
+                "Send at most `max_msat` at this fee rate, or try a lower fee rate."
+            }
             Self::OnchainOnly => {
                 "`bolt11` holds an on-chain address and no BOLT11 invoice; send to the address at \
                  /onchain-payments, or ask the payee for an invoice."
+            }
+            Self::OnchainPaymentBusy => {
+                "Another request or event holds this send's record; read the send or retry with \
+                 the same `id`."
+            }
+            Self::OnchainPaymentDuplicate { .. } => {
+                "Read the earlier send at the path in Location, or repeat with `send_anyway: true` \
+                 to pay again."
+            }
+            Self::OnchainPaymentExists { .. } => {
+                "Read the send at the path in Location; a send that may still pay or has cannot \
+                 be retried."
+            }
+            Self::OnchainPaymentIdConflict { .. } => {
+                "Read the earlier send at the path in Location, or use a new `id` for a different \
+                 request."
+            }
+            Self::OnchainSendFailed => {
+                "The wallet could not complete the on-chain send operation; read the `id` or \
+                 retry under the same `id`."
             }
             Self::OtherInvoiceSent { .. } => {
                 "`bolt11` pays the invoice of `payment_hash`, and also names the invoice of \
@@ -394,17 +527,49 @@ impl WalletProblem {
                  the most this wallet can send in one payment now, so a smaller amount may go \
                  through; if not, a higher fee limit may. Sends still pending lower `limit_msat`."
             }
-            Self::SpliceStarting => {
+            Self::SpliceOutRefused => {
+                "The node could not start the splice-out; read the `id` or retry under the same \
+                 `id` once the cause clears."
+            }
+            Self::SpliceStarting {
+                waiter: SpliceWaiter::OnchainSend,
+            } => {
+                "A purchase of inbound capacity or the start of another splice kept the splice \
+                 slot; retry under the same `id` once it finishes."
+            }
+            Self::SpliceStarting {
+                waiter: SpliceWaiter::Receive,
+            } => {
                 "The receive needs new inbound capacity, and a deposit's splice into the channel \
                  was still starting; ask again, or receive an amount the channel has room for."
             }
-            Self::SpliceUnlocked { signed: None } => {
+            Self::SpliceUnlocked {
+                signed: None,
+                waiter: SpliceWaiter::OnchainSend,
+            } => {
+                "Another splice of the wallet's is still being negotiated; wait for it to confirm \
+                 or fail, then retry under the same `id`."
+            }
+            Self::SpliceUnlocked {
+                signed: Some(_),
+                waiter: SpliceWaiter::OnchainSend,
+            } => {
+                "Another splice `txid` of the wallet's has not locked (`confirmations` so far); \
+                 wait for it to confirm or fail, then retry under the same `id`."
+            }
+            Self::SpliceUnlocked {
+                signed: None,
+                waiter: SpliceWaiter::Receive,
+            } => {
                 "The receive needs new inbound capacity, which the LSP can add only once the \
                  wallet's splice, still being negotiated, locks. Ask again after \
                  `splice_in_confirmed` or `splice_in_failed`, or receive an amount the \
                  channel has room for."
             }
-            Self::SpliceUnlocked { signed: Some(_) } => {
+            Self::SpliceUnlocked {
+                signed: Some(_),
+                waiter: SpliceWaiter::Receive,
+            } => {
                 "The receive needs new inbound capacity, which the LSP can add only once the \
                  wallet's splice `txid` locks; it has `confirmations` so far. Ask again after \
                  `splice_in_confirmed` or `splice_in_failed`, or receive an amount the \
@@ -421,18 +586,24 @@ impl WalletProblem {
     }
 
     /// Its own members; a name here must not be a standard member's, which flatten would repeat.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm per problem type, each with its own structured fields"
+    )]
     fn fields(&self) -> Map<String, Value> {
         let fields = match self {
             Self::AddressFailed
             | Self::AmountGiven
             | Self::AmountMissing
+            | Self::AmountNotWholeSatoshis
             | Self::Bolt12Unsupported
-            | Self::ChannelUnusable
+            | Self::ChannelUnusable { .. }
             | Self::ClaimInProgress
             | Self::ClockBeforeEpoch
             | Self::DescriptionTooLong
             | Self::EventsEnded
             | Self::FailStopped
+            | Self::FeeRateTooLow
             | Self::InvoiceExpired
             | Self::InvoiceFailed
             | Self::InvoiceUnreadable
@@ -442,7 +613,13 @@ impl WalletProblem {
             | Self::NoChannel
             | Self::NoQuotes
             | Self::NoSnapshot
+            | Self::NothingToSend
+            | Self::OnchainAllUnsupported
             | Self::OnchainOnly
+            | Self::OnchainPaymentBusy
+            | Self::OnchainPaymentExists { .. }
+            | Self::OnchainPaymentIdConflict { .. }
+            | Self::OnchainSendFailed
             | Self::OwnInvoice
             | Self::ParserContract
             | Self::PaymentExists { .. }
@@ -450,10 +627,15 @@ impl WalletProblem {
             | Self::RecordFailed
             | Self::RequiredParameter
             | Self::SendRefused
-            | Self::SpliceStarting
-            | Self::SpliceUnlocked { signed: None }
+            | Self::SpliceOutRefused
+            | Self::SpliceStarting { .. }
+            | Self::SpliceUnlocked { signed: None, .. }
             | Self::Stopping
             | Self::ZeroAmount => Vec::new(),
+            Self::AmountBelowDust { amount, limit } => vec![
+                ("amount_msat", msat(Msat::from(*amount))),
+                ("limit_msat", msat(Msat::from(*limit))),
+            ],
             Self::AmountOutsideSizes { payment_sizes } => {
                 vec![("payment_sizes", sizes_value(payment_sizes))]
             }
@@ -461,6 +643,20 @@ impl WalletProblem {
             Self::ExpiryTooLong { longest_expiry } => {
                 vec![("longest_expiry_secs", longest_expiry.as_secs().into())]
             }
+            Self::FeeRateBelowEstimate { estimate, named } => vec![
+                ("fee_rate_sat_per_vb", named.get().into()),
+                (
+                    "estimate_sat_per_vb",
+                    estimate.sat_per_vb_ceil().get().into(),
+                ),
+            ],
+            Self::FeeRateOverLimit { estimate, limit } => vec![
+                (
+                    "estimate_sat_per_vb",
+                    estimate.sat_per_vb_ceil().get().into(),
+                ),
+                ("limit_sat_per_vb", limit.0.get().into()),
+            ],
             Self::LiquidityFeeOverLimit {
                 fee,
                 limit,
@@ -471,6 +667,12 @@ impl WalletProblem {
                 ("payment_sizes", sizes_value(payment_sizes)),
             ],
             Self::MethodUnsupported { method } => vec![("method", method_code(*method).into())],
+            Self::OnchainAmountOverMaximum { max } => {
+                vec![("max_msat", msat(Msat::from(*max)))]
+            }
+            Self::OnchainPaymentDuplicate { existing_id } => {
+                vec![("existing_id", existing_id.to_string().into())]
+            }
             Self::OtherInvoiceSent {
                 payment_hash,
                 sent_payment_hash,
@@ -492,6 +694,7 @@ impl WalletProblem {
                         txid,
                         confirmations,
                     }),
+                ..
             } => vec![
                 ("txid", txid.to_string().into()),
                 ("confirmations", (*confirmations).into()),
@@ -511,18 +714,23 @@ impl WalletProblem {
     fn location(&self) -> Option<String> {
         match self {
             Self::AddressFailed
+            | Self::AmountBelowDust { .. }
             | Self::AmountGiven
             | Self::AmountMissing
+            | Self::AmountNotWholeSatoshis
             | Self::AmountOutsideSizes { .. }
             | Self::AmountOverLimit { .. }
             | Self::Bolt12Unsupported
-            | Self::ChannelUnusable
+            | Self::ChannelUnusable { .. }
             | Self::ClaimInProgress
             | Self::ClockBeforeEpoch
             | Self::DescriptionTooLong
             | Self::EventsEnded
             | Self::ExpiryTooLong { .. }
             | Self::FailStopped
+            | Self::FeeRateBelowEstimate { .. }
+            | Self::FeeRateOverLimit { .. }
+            | Self::FeeRateTooLow
             | Self::InvoiceExpired
             | Self::InvoiceFailed
             | Self::InvoiceUnreadable
@@ -534,7 +742,12 @@ impl WalletProblem {
             | Self::NoChannel
             | Self::NoQuotes
             | Self::NoSnapshot
+            | Self::NothingToSend
+            | Self::OnchainAllUnsupported
+            | Self::OnchainAmountOverMaximum { .. }
             | Self::OnchainOnly
+            | Self::OnchainPaymentBusy
+            | Self::OnchainSendFailed
             | Self::OtherNetwork { .. }
             | Self::OwnInvoice
             | Self::ParserContract
@@ -543,11 +756,18 @@ impl WalletProblem {
             | Self::RequiredParameter
             | Self::SendRefused
             | Self::SendRefusedOverLimit { .. }
-            | Self::SpliceStarting
+            | Self::SpliceOutRefused
+            | Self::SpliceStarting { .. }
             | Self::SpliceUnlocked { .. }
             | Self::Stopping
             | Self::ToSelfDelayTooHigh { .. }
             | Self::ZeroAmount => None,
+            Self::OnchainPaymentDuplicate { existing_id } => {
+                Some(super::onchain_payments::path_of(*existing_id))
+            }
+            Self::OnchainPaymentExists { id } | Self::OnchainPaymentIdConflict { id } => {
+                Some(super::onchain_payments::path_of(*id))
+            }
             Self::OtherInvoiceSent {
                 sent_payment_hash, ..
             } => Some(super::payments::path_of(*sent_payment_hash)),
@@ -675,7 +895,7 @@ impl Problem {
         Self::new(Kind::Wallet(problem, error_kind), Some(error))
     }
 
-    fn details(self) -> ProblemDetails {
+    pub(super) fn details(self) -> ProblemDetails {
         ProblemDetails {
             kind: format!("{PROBLEM_PREFIX}{}", self.kind.slug()),
             title: self.kind.title().to_string(),
@@ -789,14 +1009,19 @@ impl From<ReceiveError> for Problem {
                 }
             },
             ReceiveError::Record { .. } => problem(WalletProblem::InvoiceUnrecorded),
-            ReceiveError::SpliceStarting { .. } => problem(WalletProblem::SpliceStarting),
+            ReceiveError::SpliceStarting { .. } => problem(WalletProblem::SpliceStarting {
+                waiter: SpliceWaiter::Receive,
+            }),
             ReceiveError::SpliceUnlocked { splice, .. } => problem(WalletProblem::SpliceUnlocked {
                 signed: match splice {
                     UnlockedSplice::Negotiating => None,
                     UnlockedSplice::Signed(signed) => Some(*signed),
                 },
+                waiter: SpliceWaiter::Receive,
             }),
-            ReceiveError::Unusable { .. } => problem(WalletProblem::ChannelUnusable),
+            ReceiveError::Unusable { .. } => {
+                problem(WalletProblem::ChannelUnusable { waited: true })
+            }
         }
     }
 }
@@ -888,7 +1113,103 @@ fn pay_problem(error: &PayError) -> WalletProblem {
             payment_hash: *pays,
             sent_payment_hash: *sent,
         },
-        PayError::Unusable { .. } => WalletProblem::ChannelUnusable,
+        PayError::Unusable { .. } => WalletProblem::ChannelUnusable { waited: true },
+    }
+}
+
+impl From<OnchainSendError> for Problem {
+    fn from(error: OnchainSendError) -> Self {
+        Self::wallet(onchain_send_problem(error.reason()), error.kind(), &error)
+    }
+}
+
+fn onchain_send_problem(reason: &OnchainSendReason) -> WalletProblem {
+    let unfinished = |source: &tokio::task::JoinError| {
+        if source.is_panic() {
+            WalletProblem::OnchainSendFailed
+        } else {
+            WalletProblem::Stopping
+        }
+    };
+    let settle = |source: &SettleError| match source {
+        SettleError::Ask { source, .. } => unfinished(source),
+        SettleError::Kv(_) => WalletProblem::RecordFailed,
+    };
+    match reason {
+        OnchainSendReason::AllUnsupported => WalletProblem::OnchainAllUnsupported,
+        OnchainSendReason::BuiltUnrecorded(_) | OnchainSendReason::Unrecorded(_) => {
+            WalletProblem::RecordFailed
+        }
+        OnchainSendReason::CannotSplice { .. } | OnchainSendReason::SpliceRefused { .. } => {
+            WalletProblem::SpliceOutRefused
+        }
+        OnchainSendReason::Decide(source)
+        | OnchainSendReason::Lost(source)
+        | OnchainSendReason::Unfinished(source) => unfinished(source),
+        OnchainSendReason::DuplicateInFlight { existing } => {
+            WalletProblem::OnchainPaymentDuplicate {
+                existing_id: existing.id,
+            }
+        }
+        OnchainSendReason::Entropy(_) => WalletProblem::OnchainSendFailed,
+        OnchainSendReason::FailStopped(_) => WalletProblem::FailStopped,
+        OnchainSendReason::NoChannel => WalletProblem::NoChannel,
+        OnchainSendReason::Offline
+        | OnchainSendReason::Refused(OnchainRefused::ChannelUnusable) => {
+            WalletProblem::ChannelUnusable { waited: false }
+        }
+        OnchainSendReason::OtherNetwork {
+            address, network, ..
+        } => WalletProblem::OtherNetwork {
+            found: Found::OnChain((**address).clone()),
+            network: *network,
+        },
+        OnchainSendReason::OtherRequest { existing } => {
+            WalletProblem::OnchainPaymentIdConflict { id: existing.id }
+        }
+        OnchainSendReason::Rate(RateRefused::BelowEstimate { named, estimate }) => {
+            WalletProblem::FeeRateBelowEstimate {
+                estimate: *estimate,
+                named: *named,
+            }
+        }
+        OnchainSendReason::Rate(RateRefused::OverLimit { estimate, limit }) => {
+            WalletProblem::FeeRateOverLimit {
+                estimate: *estimate,
+                limit: *limit,
+            }
+        }
+        OnchainSendReason::Refused(OnchainRefused::BelowDust { amount, limit }) => {
+            WalletProblem::AmountBelowDust {
+                amount: *amount,
+                limit: *limit,
+            }
+        }
+        OnchainSendReason::Refused(
+            OnchainRefused::NoSpendableCoin { .. } | OnchainRefused::NothingToSend { .. },
+        ) => WalletProblem::NothingToSend,
+        OnchainSendReason::Refused(OnchainRefused::OverMaximum { max, .. }) => {
+            WalletProblem::OnchainAmountOverMaximum { max: *max }
+        }
+        OnchainSendReason::Refused(OnchainRefused::SpliceUnlocked(splice)) => {
+            WalletProblem::SpliceUnlocked {
+                signed: match splice {
+                    UnlockedSplice::Negotiating => None,
+                    UnlockedSplice::Signed(signed) => Some(*signed),
+                },
+                waiter: SpliceWaiter::OnchainSend,
+            }
+        }
+        OnchainSendReason::SlotTaken { .. } => WalletProblem::SpliceStarting {
+            waiter: SpliceWaiter::OnchainSend,
+        },
+        OnchainSendReason::StateUnknown { .. } => WalletProblem::OnchainPaymentBusy,
+        OnchainSendReason::Underway { existing } => {
+            WalletProblem::OnchainPaymentExists { id: existing.id }
+        }
+        OnchainSendReason::Unread(source) | OnchainSendReason::Unsettled { source, .. } => {
+            settle(source)
+        }
     }
 }
 
@@ -1787,5 +2108,128 @@ mod tests {
             "{:?}",
             details.causes
         );
+    }
+
+    fn onchain_problem(reason: &OnchainSendReason, kind: ErrorKind) -> Problem {
+        Problem::wallet(onchain_send_problem(reason), kind, reason)
+    }
+
+    #[test]
+    fn onchain_send_conflicts_carry_location_and_expected_fields() {
+        use tender_core::fee_rate::ResolvedRate;
+        use tender_core::onchain_send::Amount;
+        use tender_node::bitcoin::Address;
+        use tender_node::bitcoin::address::NetworkUnchecked;
+        use tender_node::{OnchainPayment, OnchainSendState};
+
+        let id = OnchainSendId([0xaa; 32]);
+        let existing_id = OnchainSendId([0xbb; 32]);
+        let payment = |id| OnchainPayment {
+            id,
+            address: "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080"
+                .parse::<Address<NetworkUnchecked>>()
+                .unwrap()
+                .assume_checked(),
+            amount: Amount::Exact(Msat(50_000_000).try_into().unwrap()),
+            estimate: FeeRate::from_sat_per_kwu(500),
+            rate: ResolvedRate::Estimate(FeeRate::from_sat_per_kwu(500)),
+            state: OnchainSendState::Negotiating,
+        };
+        let check = |reason: OnchainSendReason, expected_kind: &str, expected_loc: &str| {
+            let details = onchain_problem(&reason, ErrorKind::State).details();
+            assert_eq!(details.status, 409);
+            assert_eq!(details.kind, expected_kind);
+            let response = onchain_problem(&reason, ErrorKind::State).into_response();
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            assert_eq!(response.headers()[LOCATION], expected_loc);
+        };
+        check(
+            OnchainSendReason::Underway {
+                existing: Box::new(payment(id)),
+            },
+            tender_api::PROBLEM_ONCHAIN_PAYMENT_EXISTS,
+            &format!("/onchain-payments/{id}"),
+        );
+        check(
+            OnchainSendReason::OtherRequest {
+                existing: Box::new(payment(id)),
+            },
+            tender_api::PROBLEM_ONCHAIN_PAYMENT_ID_CONFLICT,
+            &format!("/onchain-payments/{id}"),
+        );
+        let duplicate = OnchainSendReason::DuplicateInFlight {
+            existing: Box::new(payment(existing_id)),
+        };
+        let details = onchain_problem(&duplicate, ErrorKind::State).details();
+        assert_eq!(details.status, 409);
+        assert_eq!(details.kind, tender_api::PROBLEM_ONCHAIN_PAYMENT_DUPLICATE);
+        assert_eq!(details.fields["existing_id"], existing_id.to_string());
+        let response = onchain_problem(&duplicate, ErrorKind::State).into_response();
+        assert_eq!(
+            response.headers()[LOCATION],
+            format!("/onchain-payments/{existing_id}")
+        );
+    }
+
+    #[test]
+    fn onchain_send_rule_refusals_carry_limits_and_estimates() {
+        use tender_core::fee_rate::ResolvedRate;
+        use tender_core::onchain_send::LeftOut;
+
+        let dust = onchain_problem(
+            &OnchainSendReason::Refused(OnchainRefused::BelowDust {
+                amount: Sat(100),
+                limit: Sat(294),
+            }),
+            ErrorKind::Rule,
+        )
+        .details();
+        assert_eq!(dust.status, 422);
+        assert_eq!(dust.kind, "/problems/amount-below-dust");
+        assert_eq!(dust.fields["amount_msat"], "100000");
+        assert_eq!(dust.fields["limit_msat"], "294000");
+
+        let max = onchain_problem(
+            &OnchainSendReason::Refused(OnchainRefused::OverMaximum {
+                amount: Sat(100_000),
+                left_out: LeftOut {
+                    locked: Sat(0),
+                    unconfirmed: Sat(0),
+                },
+                max: Sat(80_000),
+                rate: ResolvedRate::Estimate(FeeRate::from_sat_per_kwu(500)),
+            }),
+            ErrorKind::Rule,
+        )
+        .details();
+        assert_eq!(max.status, 422);
+        assert_eq!(max.kind, "/problems/amount-over-maximum");
+        assert_eq!(max.fields["max_msat"], "80000000");
+
+        let below = onchain_problem(
+            &OnchainSendReason::Rate(RateRefused::BelowEstimate {
+                named: SatPerVb::new(1).unwrap(),
+                estimate: FeeRate::from_sat_per_kwu(1_000),
+            }),
+            ErrorKind::Rule,
+        )
+        .details();
+        assert_eq!(below.status, 422);
+        assert_eq!(below.kind, "/problems/fee-rate-below-estimate");
+        assert_eq!(below.fields["fee_rate_sat_per_vb"], 1);
+        assert_eq!(below.fields["estimate_sat_per_vb"], 4);
+
+        let over = onchain_problem(
+            &OnchainSendReason::Rate(RateRefused::OverLimit {
+                estimate: FeeRate::from_sat_per_kwu(7_500),
+                limit: MaxOnchainFeeRate::default(),
+            }),
+            ErrorKind::Rule,
+        )
+        .details();
+        assert_eq!(over.status, 422);
+        assert_eq!(over.kind, "/problems/fee-rate-over-limit");
+        assert_eq!(over.fields["estimate_sat_per_vb"], 30);
+        assert_eq!(over.fields["limit_sat_per_vb"], 25);
     }
 }

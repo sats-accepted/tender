@@ -22,13 +22,22 @@ use tokio::time::Instant;
 use crate::channels::{ChannelState, closing};
 use crate::kv::{KvError, KvStore, SpliceInRecordState};
 use crate::onchain_sends::{
-    Answered, OnchainPayment, OnchainSendId, Request, SettleError, Splices, ask_blocking,
-    has_unrounded_send, splices_on_node,
+    Answered, OnchainPayment, OnchainSendId, OtherSends, Request, SettleError, Splices,
+    ask_blocking, has_unrounded_send, splices_on_node,
 };
+use crate::pay::Attempt;
 use crate::receive::SLOT_WAIT;
 use crate::slot::{SpliceSlot, Starting};
 use crate::splice_in::{ChannelTarget, unlocked_splice};
 use crate::{Wallet, ldk_network};
+
+/// Whether a send may proceed when an earlier open send under another `id` to the same address and
+/// amount may still confirm (spec 03, Sends on chain).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DuplicateSend {
+    Allow,
+    Refuse,
+}
 
 /// Why a request to send on chain did not start a payment, or that its outcome is not known.
 ///
@@ -94,6 +103,8 @@ pub enum OnchainSendReason {
     },
     #[error("deciding on it: the task did not finish")]
     Decide(#[source] JoinError),
+    #[error("another send to the same address and amount may still confirm")]
+    DuplicateInFlight { existing: Box<OnchainPayment> },
     #[error("reading OS entropy for its splice")]
     Entropy(#[source] getrandom::Error),
     /// The node refuses every send until a new start (spec 01, Failure Modes).
@@ -109,6 +120,7 @@ pub enum OnchainSendReason {
     Offline,
     #[error("its address is not of {network}, the wallet's network")]
     OtherNetwork {
+        address: Box<Address<NetworkUnchecked>>,
         network: Network,
         #[source]
         source: ParseError,
@@ -195,7 +207,8 @@ impl OnchainSendReason {
             Self::Decide(source) | Self::Lost(source) | Self::Unfinished(source) => {
                 unfinished(source)
             }
-            Self::NoChannel
+            Self::DuplicateInFlight { .. }
+            | Self::NoChannel
             | Self::OtherRequest { .. }
             | Self::Refused(Refused::SpliceUnlocked(_))
             | Self::Underway { .. } => ErrorKind::State,
@@ -475,14 +488,31 @@ impl<N: SpliceOutNode> Sender<N> {
         starting: Starting,
         id: OnchainSendId,
         request: Request,
+        duplicate: DuplicateSend,
         patience: Patience,
-    ) -> Result<OnchainPayment, OnchainSendError> {
+    ) -> Result<(Attempt, OnchainPayment), OnchainSendError> {
         let Self { kv, limit, node } = self;
-        // Settle other open sends before taking `id`'s lock (never hold two send locks at once).
-        let sends = kv
-            .settle_other_negotiating_onchain_sends(Some(id), asking(&node))
+        // Check `id` itself before other sends so a repeat under `id` reports itself (spec 03).
+        kv.no_onchain_send_in_the_way(id, &request, &node, patience)
+            .await?;
+        let match_request = match duplicate {
+            DuplicateSend::Allow => None,
+            DuplicateSend::Refuse => Some(&request),
+        };
+        // Settle and check other open sends before taking `id`'s lock (never hold two send locks).
+        let OtherSends {
+            duplicate,
+            negotiating: sends,
+        } = kv
+            .settle_and_check_other_onchain_sends(Some(id), match_request, asking(&node))
             .await
             .map_err(|source| OnchainSendError::new(id, OnchainSendReason::Unread(source)))?;
+        if let Some(existing) = duplicate {
+            return Err(OnchainSendError::new(
+                id,
+                OnchainSendReason::DuplicateInFlight { existing },
+            ));
+        }
         let splice_in = kv
             .list_splice_ins()
             .await
@@ -511,7 +541,7 @@ impl<N: SpliceOutNode> Sender<N> {
         id: OnchainSendId,
         request: Request,
         patience: Patience,
-    ) -> Result<OnchainPayment, OnchainSendError> {
+    ) -> Result<(Attempt, OnchainPayment), OnchainSendError> {
         let waited = patience.wait;
         self.kv
             .no_onchain_send_in_the_way(id, &request, &self.node, patience)
@@ -531,7 +561,8 @@ impl<N: SpliceOutNode> Sender<N> {
         wait: Duration,
         id: OnchainSendId,
         request: Request,
-    ) -> Result<OnchainPayment, OnchainSendError> {
+        duplicate: DuplicateSend,
+    ) -> Result<(Attempt, OnchainPayment), OnchainSendError> {
         let patience = Patience::from_now(wait);
         let waiting = {
             // The caller's task may be on no runtime, and a timer takes the current one's.
@@ -540,7 +571,7 @@ impl<N: SpliceOutNode> Sender<N> {
         };
         let task = match waiting.await {
             Err(_) => runtime.spawn(self.not_begun(id, request, patience)),
-            Ok(starting) => runtime.spawn(self.send(starting, id, request, patience)),
+            Ok(starting) => runtime.spawn(self.send(starting, id, request, duplicate, patience)),
         };
         task.await
             .map_err(|source| OnchainSendError::new(id, OnchainSendReason::Unfinished(source)))?
@@ -579,18 +610,36 @@ impl Wallet {
         to: Address<NetworkUnchecked>,
         amount: Amount,
         fee_rate: Option<NamedRate>,
-    ) -> Result<OnchainPayment, OnchainSendError> {
+        duplicate: DuplicateSend,
+    ) -> Result<(Attempt, OnchainPayment), OnchainSendError> {
         let network = self.network;
-        let address = to.require_network(ldk_network(network)).map_err(|source| {
-            OnchainSendError::new(id, OnchainSendReason::OtherNetwork { network, source })
-        })?;
+        let address = to
+            .clone()
+            .require_network(ldk_network(network))
+            .map_err(|source| {
+                OnchainSendError::new(
+                    id,
+                    OnchainSendReason::OtherNetwork {
+                        address: Box::new(to),
+                        network,
+                        source,
+                    },
+                )
+            })?;
         let request = Request {
             address,
             amount,
             fee_rate,
         };
         self.sender()
-            .send_on(&self.runtime, &self.splice_slot, SLOT_WAIT, id, request)
+            .send_on(
+                &self.runtime,
+                &self.splice_slot,
+                SLOT_WAIT,
+                id,
+                request,
+                duplicate,
+            )
             .await
     }
 
@@ -651,6 +700,7 @@ pub(crate) mod tests {
     use crate::onchain_sends::{
         Attempt, OnchainSend, OnchainSendFailure, OnchainSendState, Recorded,
     };
+    use crate::pay::Attempt as SendAttempt;
     use crate::slot::Starts;
     use crate::splice_in::tests::usable_channel;
     use ldk_node::SpliceOutRoundState::{Dead, Signed, Undecided};
@@ -813,9 +863,21 @@ pub(crate) mod tests {
         id: OnchainSendId,
         request: Request,
     ) -> Result<OnchainPayment, OnchainSendError> {
+        make_with(kv, node, id, request, DuplicateSend::Refuse)
+            .await
+            .map(|(_, payment)| payment)
+    }
+
+    async fn make_with(
+        kv: &KvStore,
+        node: &FakeNode,
+        id: OnchainSendId,
+        request: Request,
+        duplicate: DuplicateSend,
+    ) -> Result<(SendAttempt, OnchainPayment), OnchainSendError> {
         let starting = SpliceSlot::default().start().await;
         sender(kv, node)
-            .send(starting, id, request, patience())
+            .send(starting, id, request, duplicate, patience())
             .await
     }
 
@@ -829,8 +891,16 @@ pub(crate) mod tests {
         request: Request,
     ) -> Result<OnchainPayment, OnchainSendError> {
         sender(kv, node)
-            .send_on(&Handle::current(), slot, WAIT, id, request)
+            .send_on(
+                &Handle::current(),
+                slot,
+                WAIT,
+                id,
+                request,
+                DuplicateSend::Refuse,
+            )
             .await
+            .map(|(_, payment)| payment)
     }
 
     fn exactly(sats: u64) -> Amount {
@@ -848,6 +918,13 @@ pub(crate) mod tests {
     fn other() -> Request {
         Request {
             fee_rate: Some(named(3)),
+            ..request()
+        }
+    }
+
+    fn other_amount() -> Request {
+        Request {
+            amount: exactly(40_000),
             ..request()
         }
     }
@@ -1241,7 +1318,12 @@ pub(crate) mod tests {
     #[test]
     fn of_two_requests_at_once_ldk_is_asked_for_one() {
         const OTHER_ID: OnchainSendId = OnchainSendId([0xcd; 32]);
-        for (id, second) in [(ID, request()), (ID, other()), (OTHER_ID, request())] {
+        for (id, second) in [
+            (ID, request()),
+            (ID, other()),
+            (OTHER_ID, request()),
+            (OTHER_ID, other_amount()),
+        ] {
             let is_same = second == request();
             let memory = Arc::new(Memory::default());
             let kv = interleaved(&memory, usize::MAX);
@@ -1256,11 +1338,15 @@ pub(crate) mod tests {
             assert!(first.is_ok(), "{first:?}");
             let refused = second.unwrap_err();
             let is_expected = match refused.reason() {
+                OnchainSendReason::DuplicateInFlight { existing } => {
+                    id == OTHER_ID && is_same && existing.id == ID
+                }
                 OnchainSendReason::OtherRequest { existing } => {
                     id == ID && !is_same && existing.rate.fee_rate() == ESTIMATE
                 }
                 OnchainSendReason::Refused(refused) => {
                     id == OTHER_ID
+                        && !is_same
                         && *refused == Refused::SpliceUnlocked(UnlockedSplice::Negotiating)
                 }
                 OnchainSendReason::Underway { .. } => id == ID && is_same,
@@ -1507,7 +1593,14 @@ pub(crate) mod tests {
             let wait = Duration::from_millis(1);
             let send = async |id| {
                 sender(&kv, &node)
-                    .send_on(&Handle::current(), &slot, wait, id, request())
+                    .send_on(
+                        &Handle::current(),
+                        &slot,
+                        wait,
+                        id,
+                        request(),
+                        DuplicateSend::Refuse,
+                    )
                     .await
             };
             let id = OnchainSendId([0xcd; 32]);
@@ -1541,7 +1634,14 @@ pub(crate) mod tests {
                     .unwrap();
                 let repeat = async |request| {
                     sender(&kv, &node)
-                        .send_on(&Handle::current(), &slot, wait, ID, request)
+                        .send_on(
+                            &Handle::current(),
+                            &slot,
+                            wait,
+                            ID,
+                            request,
+                            DuplicateSend::Refuse,
+                        )
                         .await
                 };
                 for request in [request(), other()] {
@@ -1661,7 +1761,7 @@ pub(crate) mod tests {
             fake.ldk.channels = vec![usable_channel()];
             fake.ldk.pending.clear();
         });
-        let blocked = block_on(make(&kv, &node, ID, request())).unwrap_err();
+        let blocked = block_on(make(&kv, &node, ID, other_amount())).unwrap_err();
         assert_eq!(blocked.kind(), ErrorKind::State);
         assert!(matches!(
             blocked.reason(),
@@ -1671,7 +1771,7 @@ pub(crate) mod tests {
         assert_eq!(node.asked().len(), 1);
 
         node.set(|fake| fake.ldk.rounds = vec![(other_splice, round(7, Undecided))]);
-        block_on(make(&kv, &node, ID, request())).unwrap();
+        block_on(make(&kv, &node, ID, other_amount())).unwrap();
         assert_eq!(node.asked().len(), 2);
 
         let (_, kv) = store();
@@ -1683,6 +1783,337 @@ pub(crate) mod tests {
             Recorded::Failed(OnchainSendFailure::Interrupted)
         );
         assert_eq!(node.asked().len(), 1);
+    }
+
+    fn confirmed_round(tx_byte: u8) -> ldk_node::SpliceOutRound {
+        use ldk_node::bitcoin::BlockHash;
+        use ldk_node::bitcoin::hashes::Hash as _;
+        ldk_node::SpliceOutRound {
+            txid: Txid::from_byte_array([tx_byte; 32]),
+            status: ldk_node::SpliceTxStatus::Confirmed {
+                height: 100,
+                block_hash: BlockHash::all_zeros(),
+                confirmations: 1,
+            },
+            state: Signed,
+        }
+    }
+
+    fn conflicted_round(tx_byte: u8, by_byte: u8) -> ldk_node::SpliceOutRound {
+        use ldk_node::bitcoin::hashes::Hash as _;
+        ldk_node::SpliceOutRound {
+            txid: Txid::from_byte_array([tx_byte; 32]),
+            status: ldk_node::SpliceTxStatus::Conflicted {
+                by: Txid::from_byte_array([by_byte; 32]),
+                height: 100,
+            },
+            state: Dead,
+        }
+    }
+
+    #[test]
+    fn duplicate_address_and_amount_is_refused_while_negotiating_or_confirming() {
+        const FIRST_ID: OnchainSendId = OnchainSendId([0x11; 32]);
+        const SECOND_ID: OnchainSendId = OnchainSendId([0x22; 32]);
+
+        let (_, kv) = store();
+        let node = FakeNode::usable();
+        let (first_attempt, _) = block_on(make_with(
+            &kv,
+            &node,
+            FIRST_ID,
+            request(),
+            DuplicateSend::Refuse,
+        ))
+        .unwrap();
+        assert_eq!(first_attempt, SendAttempt::First);
+        let (_, first_splice) = node.asked()[0].clone();
+
+        let different_rate = Request {
+            fee_rate: Some(named(4)),
+            ..request()
+        };
+        let refused = block_on(make_with(
+            &kv,
+            &node,
+            SECOND_ID,
+            different_rate.clone(),
+            DuplicateSend::Refuse,
+        ))
+        .unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::State);
+        assert!(matches!(
+            refused.reason(),
+            OnchainSendReason::DuplicateInFlight { existing } if existing.id == FIRST_ID
+        ));
+
+        let same_id = block_on(make_with(
+            &kv,
+            &node,
+            FIRST_ID,
+            different_rate.clone(),
+            DuplicateSend::Refuse,
+        ))
+        .unwrap_err();
+        assert!(matches!(
+            same_id.reason(),
+            OnchainSendReason::OtherRequest { existing } if existing.id == FIRST_ID
+        ));
+
+        node.set(|fake| {
+            fake.ldk.channels = vec![usable_channel()];
+            fake.ldk.pending.clear();
+            fake.ldk.rounds = vec![(first_splice, round(7, Signed))];
+        });
+        hear(&kv, &node.ldk(), &signed_event(Some(first_splice), 7)).unwrap();
+        let confirming = block_on(make_with(
+            &kv,
+            &node,
+            SECOND_ID,
+            different_rate,
+            DuplicateSend::Refuse,
+        ))
+        .unwrap_err();
+        assert!(matches!(
+            confirming.reason(),
+            OnchainSendReason::DuplicateInFlight { existing }
+                if existing.id == FIRST_ID
+                    && matches!(
+                        existing.state,
+                        OnchainSendState::Signed(signed) if signed.state == SignedState::Confirming
+                    )
+        ));
+    }
+
+    #[test]
+    fn duplicate_override_and_confirmed_earlier_send_allow_new_id() {
+        const FIRST_ID: OnchainSendId = OnchainSendId([0x11; 32]);
+        const SECOND_ID: OnchainSendId = OnchainSendId([0x22; 32]);
+        const THIRD_ID: OnchainSendId = OnchainSendId([0x33; 32]);
+
+        let (_, kv) = store();
+        let node = FakeNode::usable();
+        block_on(make_with(
+            &kv,
+            &node,
+            FIRST_ID,
+            request(),
+            DuplicateSend::Refuse,
+        ))
+        .unwrap();
+        let (_, first_splice) = node.asked()[0].clone();
+
+        node.set(|fake| {
+            fake.ldk.channels = vec![usable_channel()];
+            fake.ldk.pending.clear();
+            fake.ldk.best_height = 100;
+            fake.ldk.rounds = vec![(first_splice, conflicted_round(7, 9))];
+        });
+        hear(&kv, &node.ldk(), &signed_event(Some(first_splice), 7)).unwrap();
+        let shallow_conflicted = block_on(make_with(
+            &kv,
+            &node,
+            SECOND_ID,
+            request(),
+            DuplicateSend::Refuse,
+        ))
+        .unwrap_err();
+        assert!(matches!(
+            shallow_conflicted.reason(),
+            OnchainSendReason::DuplicateInFlight { existing } if existing.id == FIRST_ID
+        ));
+
+        let (allowed_attempt, _) = block_on(make_with(
+            &kv,
+            &node,
+            SECOND_ID,
+            request(),
+            DuplicateSend::Allow,
+        ))
+        .unwrap();
+        assert_eq!(allowed_attempt, SendAttempt::First);
+
+        let (_, second_splice) = node.asked()[1].clone();
+        node.set(|fake| {
+            fake.ldk.channels = vec![usable_channel()];
+            fake.ldk.pending.clear();
+            fake.ldk.rounds = vec![
+                (first_splice, confirmed_round(7)),
+                (second_splice, confirmed_round(8)),
+            ];
+        });
+        hear(&kv, &node.ldk(), &signed_event(Some(second_splice), 8)).unwrap();
+        let (third_attempt, _) = block_on(make_with(
+            &kv,
+            &node,
+            THIRD_ID,
+            request(),
+            DuplicateSend::Refuse,
+        ))
+        .unwrap();
+        assert_eq!(third_attempt, SendAttempt::First);
+    }
+
+    #[test]
+    fn request_id_is_checked_before_duplicate_scan() {
+        const EXISTING_ID: OnchainSendId = OnchainSendId([0x11; 32]);
+        const IN_FLIGHT_ID: OnchainSendId = OnchainSendId([0x22; 32]);
+        const SECOND_IN_FLIGHT: OnchainSendId = OnchainSendId([0x33; 32]);
+
+        let (_, kv) = store();
+        let node = FakeNode::usable();
+        block_on(make_with(
+            &kv,
+            &node,
+            EXISTING_ID,
+            other_amount(),
+            DuplicateSend::Refuse,
+        ))
+        .unwrap();
+        let (_, existing_splice) = node.asked()[0].clone();
+        node.set(|fake| {
+            fake.ldk.channels = vec![usable_channel()];
+            fake.ldk.pending.clear();
+            fake.ldk.rounds = vec![(existing_splice, confirmed_round(6))];
+        });
+        hear(&kv, &node.ldk(), &signed_event(Some(existing_splice), 6)).unwrap();
+
+        block_on(make_with(
+            &kv,
+            &node,
+            IN_FLIGHT_ID,
+            request(),
+            DuplicateSend::Refuse,
+        ))
+        .unwrap();
+
+        let other_req = block_on(make_with(
+            &kv,
+            &node,
+            EXISTING_ID,
+            request(),
+            DuplicateSend::Refuse,
+        ))
+        .unwrap_err();
+        assert_eq!(other_req.kind(), ErrorKind::State);
+        assert!(matches!(
+            other_req.reason(),
+            OnchainSendReason::OtherRequest { existing } if existing.id == EXISTING_ID
+        ));
+
+        let (_, in_flight_splice) = node.asked()[1].clone();
+        node.set(|fake| {
+            fake.ldk.channels = vec![usable_channel()];
+            fake.ldk.pending.clear();
+            fake.ldk.best_height = 100;
+            fake.ldk.rounds = vec![
+                (existing_splice, confirmed_round(6)),
+                (in_flight_splice, conflicted_round(7, 9)),
+            ];
+        });
+        hear(&kv, &node.ldk(), &signed_event(Some(in_flight_splice), 7)).unwrap();
+
+        block_on(make_with(
+            &kv,
+            &node,
+            SECOND_IN_FLIGHT,
+            request(),
+            DuplicateSend::Allow,
+        ))
+        .unwrap();
+
+        let underway = block_on(make_with(
+            &kv,
+            &node,
+            IN_FLIGHT_ID,
+            request(),
+            DuplicateSend::Refuse,
+        ))
+        .unwrap_err();
+        assert_eq!(underway.kind(), ErrorKind::State);
+        assert!(matches!(
+            underway.reason(),
+            OnchainSendReason::Underway { existing } if existing.id == IN_FLIGHT_ID
+        ));
+    }
+
+    #[test]
+    fn retrying_a_failed_send_is_refused_while_another_id_may_still_confirm() {
+        const FAILED_ID: OnchainSendId = OnchainSendId([0x11; 32]);
+        const IN_FLIGHT_ID: OnchainSendId = OnchainSendId([0x22; 32]);
+
+        let (_, kv) = store();
+        let node = FakeNode::usable();
+        node.set(|fake| fake.answer = Answer::Refuses(NodeError::InsufficientFunds));
+        assert!(
+            block_on(make_with(
+                &kv,
+                &node,
+                FAILED_ID,
+                request(),
+                DuplicateSend::Refuse
+            ))
+            .is_err()
+        );
+
+        node.set(|fake| fake.answer = Answer::Takes);
+        block_on(make_with(
+            &kv,
+            &node,
+            IN_FLIGHT_ID,
+            request(),
+            DuplicateSend::Refuse,
+        ))
+        .unwrap();
+        let (_, in_flight_splice) = node.asked()[1].clone();
+
+        let duplicate = block_on(make_with(
+            &kv,
+            &node,
+            FAILED_ID,
+            request(),
+            DuplicateSend::Refuse,
+        ))
+        .unwrap_err();
+        assert_eq!(duplicate.kind(), ErrorKind::State);
+        assert!(matches!(
+            duplicate.reason(),
+            OnchainSendReason::DuplicateInFlight { existing } if existing.id == IN_FLIGHT_ID
+        ));
+
+        node.set(|fake| {
+            fake.ldk.channels = vec![usable_channel()];
+            fake.ldk.pending.clear();
+            fake.ldk.best_height = 100;
+            fake.ldk.rounds = vec![(in_flight_splice, conflicted_round(7, 9))];
+        });
+        hear(&kv, &node.ldk(), &signed_event(Some(in_flight_splice), 7)).unwrap();
+        let (attempt, payment) = block_on(make_with(
+            &kv,
+            &node,
+            FAILED_ID,
+            request(),
+            DuplicateSend::Allow,
+        ))
+        .unwrap();
+        assert_eq!(attempt, SendAttempt::Again);
+        assert_eq!(payment.id, FAILED_ID);
+    }
+
+    #[test]
+    fn retrying_a_failed_send_returns_attempt_again() {
+        let (_, kv) = store();
+        let node = FakeNode::usable();
+        node.set(|fake| fake.answer = Answer::Refuses(NodeError::InsufficientFunds));
+        let refused = block_on(make_with(&kv, &node, ID, request(), DuplicateSend::Refuse));
+        assert!(refused.is_err());
+
+        node.set(|fake| fake.answer = Answer::Takes);
+        let (attempt, payment) =
+            block_on(make_with(&kv, &node, ID, request(), DuplicateSend::Refuse)).unwrap();
+        assert_eq!(attempt, SendAttempt::Again);
+        assert_eq!(payment.id, ID);
+        assert_eq!(payment.state, OnchainSendState::Negotiating);
     }
 
     #[test]

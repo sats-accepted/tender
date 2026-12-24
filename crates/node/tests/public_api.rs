@@ -6,9 +6,9 @@ use std::num::NonZeroU64;
 use tender_node::{
     Balance, BalanceReport, BarkAddress, Bolt11Invoice, BuildError, CashuRequest, Channel,
     ChannelId, CreationError, Currency, DEFAULT_EXPIRY_SECS, DecodeError, DepositConfirmation,
-    EntropyError, ErrorKind, EsploraLimits, EsploraSyncConcurrency, EsploraUrl, ExactAmount,
-    FailStop, FailStopCause, FailStopOperation, FailStopRecord, FailedBack, FeeRate, Found,
-    HeldCoin, HeldPart, Invoice, InvoiceCurrency, InvoiceEnd, InvoiceError, InvoiceState,
+    DuplicateSend, EntropyError, ErrorKind, EsploraLimits, EsploraSyncConcurrency, EsploraUrl,
+    ExactAmount, FailStop, FailStopCause, FailStopOperation, FailStopRecord, FailedBack, FeeRate,
+    Found, HeldCoin, HeldPart, Invoice, InvoiceCurrency, InvoiceEnd, InvoiceError, InvoiceState,
     LockReport, LockReportError, LogFilePath, LogLevel, LogSink, LostLockRecord, Lsp, Malformed,
     MaxLiquidityFee, MaxOnchainFeeRate, MaxRoutingFee, MaxSpliceInFeeShare, Method, Mnemonic, Msat,
     NamedRate, Network, NetworkGraphCapacity, NodeEntropy, NodeError, NotExactAmount,
@@ -53,10 +53,15 @@ async fn send_on_chain(
         rate,
         below_estimate: false,
     };
-    let sent = wallet.send_onchain(id, to, amount, Some(named)).await;
+    let sent = wallet
+        .send_onchain(id, to, amount, Some(named), DuplicateSend::Refuse)
+        .await;
     let payment: OnchainPayment = match sent.map_err(OnchainSendError::into_reason) {
-        Err(OnchainSendReason::Underway { existing }) => *existing,
-        sent => sent?,
+        Err(
+            OnchainSendReason::DuplicateInFlight { existing }
+            | OnchainSendReason::Underway { existing },
+        ) => *existing,
+        sent => sent?.1,
     };
     let _failure: Option<OnchainSendFailure> = match payment.state {
         OnchainSendState::Failed(failure) => Some(failure),

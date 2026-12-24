@@ -21,6 +21,12 @@ pub fn default_socket(network: Network) -> PathBuf {
 
 /// Prefix of every RFC 9457 `type` URI the daemon answers.
 pub const PROBLEM_PREFIX: &str = "/problems/";
+/// RFC 9457 `type` URI when another send to the same address and amount may still confirm.
+pub const PROBLEM_ONCHAIN_PAYMENT_DUPLICATE: &str = "/problems/onchain-payment-duplicate";
+/// RFC 9457 `type` URI when a send on chain under this id already exists and cannot be retried.
+pub const PROBLEM_ONCHAIN_PAYMENT_EXISTS: &str = "/problems/onchain-payment-exists";
+/// RFC 9457 `type` URI when a send on chain's id is reused with a different request.
+pub const PROBLEM_ONCHAIN_PAYMENT_ID_CONFLICT: &str = "/problems/onchain-payment-id-conflict";
 /// RFC 9457 `type` URI when the text to pay names another invoice the wallet already sent to.
 pub const PROBLEM_OTHER_INVOICE_SENT: &str = "/problems/other-invoice-sent";
 /// RFC 9457 `type` URI when a send to the invoice is already pending or succeeded.
@@ -339,6 +345,74 @@ impl<'de> Deserialize<'de> for Fee {
     }
 }
 
+/// A send on chain to make (spec 01, The API; spec 03, Sends on chain).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct NewOnchainPayment {
+    /// The client's id for the send: 32 bytes as lowercase hex.
+    pub id: String,
+    /// The destination Bitcoin address of the wallet's network.
+    pub address: String,
+    /// What to send, a whole number of satoshis; omit when `all` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amount_msat: Option<MsatString>,
+    /// Send everything the wallet can; omit or false when `amount_msat` is set.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all: bool,
+    /// Explicit fee rate in whole sat/vB; omitted, the wallet uses LDK's estimate within its limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fee_rate_sat_per_vb: Option<u64>,
+    /// True to allow a named `fee_rate_sat_per_vb` below LDK's estimate.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub below_estimate: bool,
+    /// True to send under a new `id` even when an earlier send to the same address and amount
+    /// may still confirm.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub send_anyway: bool,
+}
+
+/// Where a send on chain is in its life (spec 03, Sends on chain).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum OnchainPaymentState {
+    Confirmed,
+    Confirming,
+    Conflicted,
+    Failed,
+    Negotiating,
+}
+
+/// A send on chain, every attempt at it one (spec 01, The API).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct OnchainPayment {
+    /// The send's id: 32 bytes as lowercase hex.
+    pub id: String,
+    pub address: String,
+    /// What the request asked to send, or null for `all` before built.
+    pub amount_msat: Option<MsatString>,
+    /// The fee rate of the shown signed version, else what the latest attempt bid, in whole sat/vB.
+    pub fee_rate_sat_per_vb: u64,
+    /// LDK's funding-fee estimate when the latest attempt was made, in whole sat/vB.
+    pub estimate_sat_per_vb: u64,
+    pub state: OnchainPaymentState,
+    /// Once signed: the confirmed version's txid, else the latest signed version's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub txid: Option<String>,
+    /// Once signed: the fee of the shown version, or null where LDK did not list it.
+    #[serde(default, skip_serializing_if = "Fee::is_not_yet")]
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<String>))]
+    pub fee_msat: Fee,
+    /// Once signed: confirmations of the shown version (`0` while confirming or conflicted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmations: Option<u32>,
+    /// Once failed: why the send failed before any version was signed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<Failure>,
+}
+
 /// A send to an invoice, every attempt at it one.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -450,6 +524,46 @@ mod tests {
         assert_eq!(
             default_socket(Network::Signet),
             Path::new("tender/signet/tenderd.sock")
+        );
+    }
+
+    #[test]
+    fn an_onchain_payment_omits_signed_and_failed_fields_when_unset() {
+        let negotiating = OnchainPayment {
+            id: "ab".repeat(32),
+            address: "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080".to_string(),
+            amount_msat: Some(MsatString(Msat(50_000_000))),
+            fee_rate_sat_per_vb: 2,
+            estimate_sat_per_vb: 2,
+            state: OnchainPaymentState::Negotiating,
+            txid: None,
+            fee_msat: Fee::NotYet,
+            confirmations: None,
+            failure: None,
+        };
+        let value = serde_json::to_value(&negotiating).unwrap();
+        assert_eq!(value["state"], "negotiating");
+        assert!(value.get("txid").is_none());
+        assert!(value.get("fee_msat").is_none());
+        assert!(value.get("confirmations").is_none());
+        assert!(value.get("failure").is_none());
+        assert_eq!(
+            serde_json::from_value::<OnchainPayment>(value).unwrap(),
+            negotiating
+        );
+
+        let unknown_fee = OnchainPayment {
+            state: OnchainPaymentState::Confirming,
+            txid: Some("cd".repeat(32)),
+            fee_msat: Fee::Unknown,
+            confirmations: Some(0),
+            ..negotiating
+        };
+        let value = serde_json::to_value(&unknown_fee).unwrap();
+        assert_eq!(value.get("fee_msat"), Some(&serde_json::Value::Null));
+        assert_eq!(
+            serde_json::from_value::<OnchainPayment>(value).unwrap(),
+            unknown_fee
         );
     }
 

@@ -158,7 +158,7 @@ are in spec 06.
   | `/invoices/{payment_hash}` | `GET` | An invoice: `payment_hash`, `bolt11`, `qr`, the text of its QR code (Invoices and sends), `amount_msat`, `description`, `expires_at` and `state`, one of `open`, `paid` or `expired`; once paid, `received_msat` and `withheld_msat`; while open, `failure`, why its latest payment was failed back, as an event gives it |
   | `/payments` | `POST` | Sends to the BOLT11 invoice in `bolt11`, bare, behind `lightning:` or in a BIP 321 `bitcoin:` URI (Invoices and sends), within the routing-fee limit, and `amount_msat` for an invoice that names no amount |
   | `/payments/{payment_hash}` | `GET` | The send to an invoice, every attempt at it one resource: `payment_hash`, `amount_msat` and `state`, one of `pending`, `succeeded` or `failed`; once succeeded, `fee_msat`, null where LDK does not know it; once failed, `failure`, why the latest attempt did, where the wallet recorded it |
-  | `/onchain-payments` | `POST` | Sends to `address` its `amount_msat`, a whole number of satoshis, or everything when `all` is true, exactly one of the two, at `fee_rate_sat_per_vb` if given and otherwise at the estimate within the on-chain fee-rate limit; `below_estimate`, true to allow a given rate under the estimate; `id`, 32 bytes as hex, is the client's (spec 03) |
+  | `/onchain-payments` | `POST` | Sends to `address` its `amount_msat`, a whole number of satoshis, or everything when `all` is true, exactly one of the two, at `fee_rate_sat_per_vb` if given and otherwise at the estimate within the on-chain fee-rate limit; `below_estimate`, true to allow a given rate under the estimate; `send_anyway`, true to send under a new `id` while another send to the same address and amount may still confirm; `id`, 32 bytes as hex, is the client's (spec 03) |
   | `/onchain-payments/{id}` | `GET` | A send on chain: `id`, `address`, `amount_msat`, `fee_rate_sat_per_vb`, `estimate_sat_per_vb`, the estimate it was made against, and `state`, one of `negotiating`, `confirming`, `confirmed`, `conflicted` or `failed`; once signed, `txid`, `fee_msat` and `confirmations`; once failed, `failure` |
   | `/onchain-payments/{id}/bump` | `POST` | Replaces a `confirming` send's transaction at `fee_rate_sat_per_vb` (spec 03) |
   | `/events` | `GET` | The event stream |
@@ -203,7 +203,10 @@ are in spec 06.
   `/payments/{payment_hash}`, by the hash of the invoice it paid. A send on
   chain is keyed by the client's
   `id` instead, the same way, except that one reusing an `id` with a
-  different request is `409` too (spec 03, Sends on chain).
+  different request is `409` too, and one under another `id` with the same
+  address and amount as an open send that may still confirm is `409` with the
+  earlier send's path in `Location` unless `send_anyway` is true (spec 03,
+  Sends on chain).
 - Fields are `snake_case`, and the values of a field with a fixed set of
   them are lowercase strings. Hashes are lowercase hex, as Lightning and
   Bitcoin tools write them. Amounts
@@ -238,7 +241,9 @@ are in spec 06.
   state refuses (no channel with the LSP yet for a Lightning send, a send
   already pending or succeeded, to the invoice or to another the text names,
   a send on chain's `id` reused for a
-  different request, a bump of a send on chain that is not
+  different request, another open send on chain to the same address and amount
+  that may still confirm (unless `send_anyway` is true), a bump of a send on
+  chain that is not
   confirming, a send on chain or a receive needing inbound while a splice
   of the wallet's is unlocked), `422` for one a rule refuses (an
   amount of zero, an amount over the most a send on chain can carry, an

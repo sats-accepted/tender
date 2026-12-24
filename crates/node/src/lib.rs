@@ -83,7 +83,7 @@ pub use settings::{
 use slot::SpliceSlot;
 use splice_in::{SpliceInConfig, SpliceInEvent};
 pub use splice_in::{SpliceInError, SpliceInFailure};
-pub use splice_out::{OnchainSendError, OnchainSendReason};
+pub use splice_out::{DuplicateSend, OnchainSendError, OnchainSendReason};
 pub use status::{GraphSize, StatusError, SyncTimes, WalletStatus};
 pub use store_mode::{StoreBackend, StoreModeError, StoreModeParseError, StoreModeState};
 pub use tender_core::amount::{Msat, NotMsat, Ppm, Sat};
@@ -2435,7 +2435,9 @@ mod tests {
         elsewhere.block_on(async {
             let id = OnchainSendId([7; 32]);
             let amount = OnchainAmount::Exact(Msat(50_000_000).try_into().unwrap());
-            let send = |to: &str| wallet.send_onchain(id, to.parse().unwrap(), amount, None);
+            let send = |to: &str| {
+                wallet.send_onchain(id, to.parse().unwrap(), amount, None, DuplicateSend::Refuse)
+            };
             let refused = send("bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080").await;
             let refused = refused.unwrap_err();
             assert!(

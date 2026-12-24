@@ -34,6 +34,7 @@ use crate::kv::{
     KvError, KvOperation, KvStore, ONCHAIN_PAYMENTS_SECONDARY, PRIMARY, RECORD_VERSION,
     RecordDecodeError, kv_io, parse_payment_hash_key, payment_hash_key,
 };
+use crate::pay::Attempt as SendAttempt;
 use crate::slot::Starting;
 use crate::splice_in::next_user_splice_id;
 use crate::splice_out::{
@@ -126,7 +127,7 @@ impl Versions {
 }
 
 /// Why a send failed before any version of it was signed.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum OnchainSendFailure {
     CannotInitiateRbf,
     ChannelClosing,
@@ -334,7 +335,7 @@ impl<N> Decided<N> {
 impl<N: SpliceOutNode> BegunSend<N> {
     /// Asks LDK for the splice, which nothing else does, and records the answer. The send as it is
     /// then, or why it failed at once.
-    pub(crate) async fn make(self) -> Result<OnchainPayment, OnchainSendError> {
+    pub(crate) async fn make(self) -> Result<(SendAttempt, OnchainPayment), OnchainSendError> {
         let Self {
             held,
             kv,
@@ -344,6 +345,11 @@ impl<N: SpliceOutNode> BegunSend<N> {
             starting: _starting,
         } = self;
         let id = held.id;
+        let attempt = if send.replaced.is_empty() {
+            SendAttempt::First
+        } else {
+            SendAttempt::Again
+        };
         let user_splice_id = send.attempt.user_splice_id;
         let SpliceOut { amount, rate, .. } = splice_out;
         let answer = blocking(&node, move |node| {
@@ -380,7 +386,7 @@ impl<N: SpliceOutNode> BegunSend<N> {
                             OnchainSendError::new(id, OnchainSendReason::BuiltUnrecorded(source))
                         })?;
                 }
-                return Ok(payment);
+                return Ok((attempt, payment));
             }
         };
         log::warn!("splice {user_splice_id} of send {id}: {why}");
@@ -407,7 +413,9 @@ impl<N: SpliceOutNode> BegunSend<N> {
                 match payment.state {
                     OnchainSendState::Failed(_) => Err(OnchainSendError::new(id, why)),
                     // LDK has the splice after all, so an error would invite a second payment.
-                    OnchainSendState::Negotiating | OnchainSendState::Signed(_) => Ok(payment),
+                    OnchainSendState::Negotiating | OnchainSendState::Signed(_) => {
+                        Ok((attempt, payment))
+                    }
                 }
             }
         }
@@ -1345,6 +1353,25 @@ enum Stored {
     Unreadable,
 }
 
+/// What other open sends hold back or duplicate a new send (spec 03, Sends on chain).
+pub(crate) struct OtherSends {
+    pub(crate) duplicate: Option<Box<OnchainPayment>>,
+    pub(crate) negotiating: Vec<UserSpliceId>,
+}
+
+/// Whether a send in `state` with LDK answer `splices` may still confirm.
+fn may_still_confirm(state: &OnchainSendState, splices: &Splices) -> bool {
+    match state {
+        OnchainSendState::Failed(_) => false,
+        OnchainSendState::Negotiating => true,
+        OnchainSendState::Signed(signed) => match signed.state {
+            SignedState::Confirmed { .. } => false,
+            SignedState::Confirming => true,
+            SignedState::Conflicted => splices.is_open(),
+        },
+    }
+}
+
 impl KvStore {
     /// Reads and decodes `tender / onchain_payments / <id_hex>`.
     pub(crate) async fn onchain_send(
@@ -1619,7 +1646,25 @@ impl KvStore {
     where
         F: Future<Output = Result<Splices, E>>,
     {
+        Ok(self
+            .settle_and_check_other_onchain_sends(skip, None, ask)
+            .await?
+            .negotiating)
+    }
+
+    /// Settles every open `Negotiating` send other than `skip`, and if `match_request` is given,
+    /// returns any other open send to the same address and amount that may still confirm.
+    pub(crate) async fn settle_and_check_other_onchain_sends<E: From<KvError>, F>(
+        &self,
+        skip: Option<OnchainSendId>,
+        match_request: Option<&Request>,
+        ask: impl Fn(OnchainSendId, Vec<UserSpliceId>) -> F,
+    ) -> Result<OtherSends, E>
+    where
+        F: Future<Output = Result<Splices, E>>,
+    {
         let mut negotiating = Vec::new();
+        let mut duplicate = None;
         for id in self.onchain_sends.open() {
             if skip == Some(id) {
                 continue;
@@ -1630,25 +1675,48 @@ impl KvStore {
                     self.onchain_sends.clear_seen(&held);
                     self.onchain_sends.set_open(&held, false);
                 }
-                Stored::Send(send) if send.recorded == Recorded::Negotiating => {
-                    let (settled, _) = self
-                        .settle_held_send(
-                            &held,
-                            *send,
-                            None,
-                            Queued::SinceTheStart,
-                            Observe::OutsideLoop,
-                            &ask,
-                        )
-                        .await?;
-                    if settled.recorded == Recorded::Negotiating {
-                        negotiating.push(settled.attempt.user_splice_id);
+                Stored::Send(send) => {
+                    let matches_target = match_request.is_some_and(|target| {
+                        send.request.address == target.address
+                            && send.request.amount == target.amount
+                    });
+                    if send.recorded == Recorded::Negotiating {
+                        let (settled, splices) = self
+                            .settle_held_send(
+                                &held,
+                                *send,
+                                None,
+                                Queued::SinceTheStart,
+                                Observe::OutsideLoop,
+                                &ask,
+                            )
+                            .await?;
+                        if settled.recorded == Recorded::Negotiating {
+                            negotiating.push(settled.attempt.user_splice_id);
+                        }
+                        if matches_target && duplicate.is_none() {
+                            let payment = settled.payment(id, &splices);
+                            if may_still_confirm(&payment.state, &splices) {
+                                duplicate = Some(Box::new(payment));
+                            }
+                        }
+                    } else if matches_target && duplicate.is_none() {
+                        let splices = ask(id, send.user_splice_ids()).await?;
+                        let payment = send.payment(id, &splices);
+                        if may_still_confirm(&payment.state, &splices) {
+                            duplicate = Some(Box::new(payment));
+                        }
                     }
                 }
-                Stored::Send(_) | Stored::Unreadable => {}
+                // Fail open: the duplicate scan is best-effort on top of the `id` guarantee
+                // (spec 03, Failure Modes).
+                Stored::Unreadable => {}
             }
         }
-        Ok(negotiating)
+        Ok(OtherSends {
+            duplicate,
+            negotiating,
+        })
     }
 
     /// Settles every readable send at start, in any state: a round of one that failed, or an

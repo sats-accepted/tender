@@ -1,0 +1,527 @@
+//! Spec 01, The API and spec 03, Sends on chain: `/onchain-payments`, sending to a Bitcoin
+//! address under a client-chosen id and reading a send's current state.
+
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::http::header::LOCATION;
+use axum::http::{HeaderName, StatusCode};
+use tender_api::hex::bytes32;
+use tender_api::{
+    Fee, MsatString, NewOnchainPayment, OnchainPayment as OnchainPaymentResource,
+    OnchainPaymentState, ProblemDetails,
+};
+use tender_core::amount::Msat;
+use tender_core::error::ErrorKind;
+use tender_core::fee_rate::SatPerVb;
+use tender_core::onchain_send::{Amount, ExactAmount, NamedRate, NotExactAmount, SignedState};
+use tender_node::bitcoin::Address;
+use tender_node::bitcoin::address::NetworkUnchecked;
+use tender_node::{Attempt, DuplicateSend, OnchainPayment, OnchainSendId, OnchainSendState};
+
+use super::Served;
+use super::body::Body;
+use super::events::onchain_send_failure_wire;
+use super::problem::{HttpProblem, Problem, WalletProblem};
+
+/// An on-chain payment id a path or body names, in lowercase hex.
+pub(super) fn onchain_send_id(hex: &str) -> Option<OnchainSendId> {
+    bytes32(hex).map(OnchainSendId)
+}
+
+pub(super) fn path_of(id: OnchainSendId) -> String {
+    format!("/onchain-payments/{id}")
+}
+
+/// A validated request to send on chain, converted to domain types at the HTTP boundary.
+struct ParsedRequest {
+    address: Address<NetworkUnchecked>,
+    amount: Amount,
+    duplicate: DuplicateSend,
+    fee_rate: Option<NamedRate>,
+    id: OnchainSendId,
+}
+
+#[derive(Debug, thiserror::Error)]
+enum MalformedOnchainPayment {
+    #[error("`all` and `amount_msat` cannot both be set")]
+    AmountAndAll,
+    #[error("either `amount_msat` or `all: true` must be set")]
+    AmountOrAllMissing,
+    #[error("`below_estimate` requires `fee_rate_sat_per_vb`")]
+    BelowEstimateWithoutRate,
+    #[error("`id` must be 64 lowercase hex characters")]
+    InvalidId,
+}
+
+fn parse_request(request: &NewOnchainPayment) -> Result<ParsedRequest, Problem> {
+    let id = onchain_send_id(&request.id).ok_or_else(|| {
+        Problem::http_because(
+            HttpProblem::MalformedBody,
+            &MalformedOnchainPayment::InvalidId,
+        )
+    })?;
+    let address = request
+        .address
+        .parse::<Address<NetworkUnchecked>>()
+        .map_err(|source| Problem::http_because(HttpProblem::AddressUnparseable, &source))?;
+    let amount = match (request.amount_msat, request.all) {
+        (Some(_), true) => {
+            return Err(Problem::http_because(
+                HttpProblem::MalformedBody,
+                &MalformedOnchainPayment::AmountAndAll,
+            ));
+        }
+        (None, false) => {
+            return Err(Problem::http_because(
+                HttpProblem::MalformedBody,
+                &MalformedOnchainPayment::AmountOrAllMissing,
+            ));
+        }
+        (None, true) => Amount::All,
+        (Some(amount), false) => match ExactAmount::try_from(amount.0) {
+            Ok(exact) => Amount::Exact(exact),
+            Err(error @ NotExactAmount::NotWholeSats(_)) => {
+                return Err(Problem::wallet(
+                    WalletProblem::AmountNotWholeSatoshis,
+                    ErrorKind::Rule,
+                    &error,
+                ));
+            }
+            Err(error @ NotExactAmount::Zero) => {
+                return Err(Problem::wallet(
+                    WalletProblem::ZeroAmount,
+                    ErrorKind::Rule,
+                    &error,
+                ));
+            }
+        },
+    };
+    let fee_rate = match (request.fee_rate_sat_per_vb, request.below_estimate) {
+        (None, true) => {
+            return Err(Problem::http_because(
+                HttpProblem::MalformedBody,
+                &MalformedOnchainPayment::BelowEstimateWithoutRate,
+            ));
+        }
+        (None, false) => None,
+        (Some(sat_per_vb), below_estimate) => {
+            let rate = SatPerVb::new(sat_per_vb).map_err(|error| {
+                Problem::wallet(WalletProblem::FeeRateTooLow, ErrorKind::Rule, &error)
+            })?;
+            Some(NamedRate {
+                rate,
+                below_estimate,
+            })
+        }
+    };
+    let duplicate = if request.send_anyway {
+        DuplicateSend::Allow
+    } else {
+        DuplicateSend::Refuse
+    };
+    Ok(ParsedRequest {
+        address,
+        amount,
+        duplicate,
+        fee_rate,
+        id,
+    })
+}
+
+fn onchain_payment_wire(payment: &OnchainPayment) -> OnchainPaymentResource {
+    let amount_msat = match payment.amount {
+        Amount::All => None,
+        Amount::Exact(exact) => Some(MsatString(Msat::from(exact.sat()))),
+    };
+    let base_rate = payment.rate.sat_per_vb().get();
+    let (fee_rate_sat_per_vb, state, txid, fee_msat, confirmations, failure) = match payment.state {
+        OnchainSendState::Failed(reason) => (
+            base_rate,
+            OnchainPaymentState::Failed,
+            None,
+            Fee::NotYet,
+            None,
+            Some(onchain_send_failure_wire(reason)),
+        ),
+        OnchainSendState::Negotiating => (
+            base_rate,
+            OnchainPaymentState::Negotiating,
+            None,
+            Fee::NotYet,
+            None,
+            None,
+        ),
+        OnchainSendState::Signed(signed) => {
+            let (fee_rate, fee_msat) = match signed.version.cost {
+                None => (base_rate, Fee::Unknown),
+                Some(cost) => {
+                    // Keep a user-named rate as given (spec 03, Fee rate); use the signed
+                    // version's rate when a replacement bid a different one.
+                    let fee_rate = if cost.rate == payment.rate.fee_rate() {
+                        base_rate
+                    } else {
+                        cost.rate.sat_per_vb_ceil().get()
+                    };
+                    (fee_rate, Fee::Known(MsatString(Msat::from(cost.fee))))
+                }
+            };
+            let (state, confirmations) = match signed.state {
+                SignedState::Confirmed { confirmations } => {
+                    (OnchainPaymentState::Confirmed, confirmations.get())
+                }
+                SignedState::Confirming => (OnchainPaymentState::Confirming, 0),
+                SignedState::Conflicted => (OnchainPaymentState::Conflicted, 0),
+            };
+            (
+                fee_rate,
+                state,
+                Some(signed.version.txid.to_string()),
+                fee_msat,
+                Some(confirmations),
+                None,
+            )
+        }
+    };
+    OnchainPaymentResource {
+        id: payment.id.to_string(),
+        address: payment.address.to_string(),
+        amount_msat,
+        fee_rate_sat_per_vb,
+        estimate_sat_per_vb: payment.estimate.sat_per_vb_ceil().get(),
+        state,
+        txid,
+        fee_msat,
+        confirmations,
+        failure,
+    }
+}
+
+fn created(
+    id: OnchainSendId,
+    attempt: Attempt,
+    payment: &OnchainPayment,
+) -> (
+    StatusCode,
+    [(HeaderName, String); 1],
+    Json<OnchainPaymentResource>,
+) {
+    let status = match attempt {
+        Attempt::Again => StatusCode::OK,
+        Attempt::First => StatusCode::CREATED,
+    };
+    (
+        status,
+        [(LOCATION, path_of(id))],
+        Json(onchain_payment_wire(payment)),
+    )
+}
+
+#[utoipa::path(
+    post,
+    path = "/onchain-payments",
+    request_body = NewOnchainPayment,
+    responses(
+        (status = CREATED, description = "The first send on chain under this id", body = OnchainPaymentResource, headers(("Location" = String))),
+        (status = OK, description = "A failed send on chain under this id, tried again", body = OnchainPaymentResource, headers(("Location" = String))),
+        (status = BAD_REQUEST, body = ProblemDetails, content_type = "application/problem+json"),
+        (status = CONFLICT, body = ProblemDetails, content_type = "application/problem+json"),
+        (status = PAYLOAD_TOO_LARGE, body = ProblemDetails, content_type = "application/problem+json"),
+        (status = UNSUPPORTED_MEDIA_TYPE, body = ProblemDetails, content_type = "application/problem+json"),
+        (status = UNPROCESSABLE_ENTITY, body = ProblemDetails, content_type = "application/problem+json"),
+        (status = INTERNAL_SERVER_ERROR, body = ProblemDetails, content_type = "application/problem+json"),
+        (status = SERVICE_UNAVAILABLE, body = ProblemDetails, content_type = "application/problem+json"),
+    )
+)]
+pub(super) async fn create(
+    State(served): State<Served>,
+    Body(request): Body<NewOnchainPayment>,
+) -> Result<
+    (
+        StatusCode,
+        [(HeaderName, String); 1],
+        Json<OnchainPaymentResource>,
+    ),
+    Problem,
+> {
+    let ParsedRequest {
+        address,
+        amount,
+        duplicate,
+        fee_rate,
+        id,
+    } = parse_request(&request)?;
+    let (attempt, payment) = served
+        .wallet
+        .send_onchain(id, address, amount, fee_rate, duplicate)
+        .await?;
+    Ok(created(id, attempt, &payment))
+}
+
+#[utoipa::path(
+    get,
+    path = "/onchain-payments/{id}",
+    params(("id" = String, Path, description = "The send's id, as 64 lowercase hex characters")),
+    responses(
+        (status = OK, body = OnchainPaymentResource),
+        (status = NOT_FOUND, body = ProblemDetails, content_type = "application/problem+json"),
+        (status = INTERNAL_SERVER_ERROR, body = ProblemDetails, content_type = "application/problem+json"),
+        (status = SERVICE_UNAVAILABLE, body = ProblemDetails, content_type = "application/problem+json"),
+    )
+)]
+pub(super) async fn read(
+    State(served): State<Served>,
+    Path(hex): Path<String>,
+) -> Result<Json<OnchainPaymentResource>, Problem> {
+    let not_found = || Problem::http(HttpProblem::NotFound);
+    let id = onchain_send_id(&hex).ok_or_else(not_found)?;
+    let payment = served
+        .wallet
+        .onchain_payment(id)
+        .await?
+        .ok_or_else(not_found)?;
+    Ok(Json(onchain_payment_wire(&payment)))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU32;
+
+    use tender_core::amount::Sat;
+    use tender_core::fee_rate::{FeeRate, ResolvedRate};
+    use tender_core::onchain_send::{Cost, SignedSend, Version};
+    use tender_node::OnchainSendFailure;
+    use tender_node::bitcoin::Txid;
+    use tender_node::bitcoin::hashes::Hash as _;
+
+    use super::*;
+
+    const ADDRESS: &str = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
+
+    fn valid_request() -> NewOnchainPayment {
+        NewOnchainPayment {
+            id: "ab".repeat(32),
+            address: ADDRESS.to_string(),
+            amount_msat: Some(MsatString(Msat(50_000_000))),
+            all: false,
+            fee_rate_sat_per_vb: None,
+            below_estimate: false,
+            send_anyway: false,
+        }
+    }
+
+    #[test]
+    fn request_validation_refuses_bad_shape() {
+        let cases = [
+            (
+                NewOnchainPayment {
+                    id: "not-hex".to_string(),
+                    ..valid_request()
+                },
+                "/problems/malformed-body",
+            ),
+            (
+                NewOnchainPayment {
+                    address: "not-an-address".to_string(),
+                    ..valid_request()
+                },
+                "/problems/address-unparseable",
+            ),
+            (
+                NewOnchainPayment {
+                    all: true,
+                    ..valid_request()
+                },
+                "/problems/malformed-body",
+            ),
+            (
+                NewOnchainPayment {
+                    amount_msat: None,
+                    all: false,
+                    ..valid_request()
+                },
+                "/problems/malformed-body",
+            ),
+            (
+                NewOnchainPayment {
+                    below_estimate: true,
+                    ..valid_request()
+                },
+                "/problems/malformed-body",
+            ),
+        ];
+        for (req, expected_kind) in cases {
+            let details = parse_request(&req).err().unwrap().details();
+            assert_eq!(details.status, 400);
+            assert_eq!(details.kind, expected_kind);
+        }
+    }
+
+    #[test]
+    fn request_validation_refuses_invalid_amounts_and_rates_and_accepts_overrides() {
+        let cases = [
+            (
+                NewOnchainPayment {
+                    amount_msat: Some(MsatString(Msat(0))),
+                    ..valid_request()
+                },
+                "/problems/zero-amount",
+            ),
+            (
+                NewOnchainPayment {
+                    amount_msat: Some(MsatString(Msat(1_500))),
+                    ..valid_request()
+                },
+                "/problems/amount-not-whole-satoshis",
+            ),
+            (
+                NewOnchainPayment {
+                    fee_rate_sat_per_vb: Some(0),
+                    ..valid_request()
+                },
+                "/problems/fee-rate-too-low",
+            ),
+        ];
+        for (req, expected_kind) in cases {
+            let details = parse_request(&req).err().unwrap().details();
+            assert_eq!(details.status, 422);
+            assert_eq!(details.kind, expected_kind);
+        }
+
+        let parsed = parse_request(&NewOnchainPayment {
+            fee_rate_sat_per_vb: Some(1),
+            below_estimate: true,
+            send_anyway: true,
+            ..valid_request()
+        })
+        .ok()
+        .unwrap();
+        assert_eq!(parsed.duplicate, DuplicateSend::Allow);
+        assert_eq!(
+            parsed.fee_rate,
+            Some(NamedRate {
+                rate: SatPerVb::new(1).unwrap(),
+                below_estimate: true,
+            })
+        );
+    }
+
+    fn payment(rate: ResolvedRate, state: OnchainSendState) -> serde_json::Value {
+        serde_json::to_value(onchain_payment_wire(&OnchainPayment {
+            id: OnchainSendId([0xab; 32]),
+            address: ADDRESS
+                .parse::<Address<NetworkUnchecked>>()
+                .unwrap()
+                .assume_checked(),
+            amount: Amount::Exact(ExactAmount::try_from(Msat(50_000_000)).unwrap()),
+            estimate: FeeRate::from_sat_per_kwu(500),
+            rate,
+            state,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn onchain_payment_wire_maps_every_state_and_fee_rate_rule() {
+        let txid = Txid::from_byte_array([0xcd; 32]);
+        let named_one = ResolvedRate::Named(SatPerVb::new(1).unwrap());
+
+        let negotiating = payment(named_one, OnchainSendState::Negotiating);
+        assert_eq!(negotiating["state"], "negotiating");
+        assert_eq!(negotiating["fee_rate_sat_per_vb"], 1);
+        assert_eq!(negotiating["estimate_sat_per_vb"], 2);
+        assert!(negotiating.get("txid").is_none());
+        assert!(negotiating.get("fee_msat").is_none());
+        assert!(negotiating.get("confirmations").is_none());
+        assert!(negotiating.get("failure").is_none());
+
+        let confirming = payment(
+            named_one,
+            OnchainSendState::Signed(SignedSend {
+                state: SignedState::Confirming,
+                version: Version {
+                    txid,
+                    cost: Some(Cost {
+                        fee: Sat(700),
+                        rate: FeeRate::from_sat_per_kwu(253),
+                    }),
+                },
+            }),
+        );
+        assert_eq!(confirming["state"], "confirming");
+        assert_eq!(confirming["fee_rate_sat_per_vb"], 1);
+        assert_eq!(confirming["fee_msat"], "700000");
+        assert_eq!(confirming["confirmations"], 0);
+        assert_eq!(confirming["txid"], txid.to_string());
+
+        let confirmed = payment(
+            named_one,
+            OnchainSendState::Signed(SignedSend {
+                state: SignedState::Confirmed {
+                    confirmations: NonZeroU32::new(3).unwrap(),
+                },
+                version: Version {
+                    txid,
+                    cost: Some(Cost {
+                        fee: Sat(1_400),
+                        rate: FeeRate::from_sat_per_kwu(1_000),
+                    }),
+                },
+            }),
+        );
+        assert_eq!(confirmed["state"], "confirmed");
+        assert_eq!(confirmed["fee_rate_sat_per_vb"], 4);
+        assert_eq!(confirmed["fee_msat"], "1400000");
+        assert_eq!(confirmed["confirmations"], 3);
+
+        let conflicted = payment(
+            named_one,
+            OnchainSendState::Signed(SignedSend {
+                state: SignedState::Conflicted,
+                version: Version { txid, cost: None },
+            }),
+        );
+        assert_eq!(conflicted["state"], "conflicted");
+        assert_eq!(conflicted.get("fee_msat"), Some(&serde_json::Value::Null));
+        assert_eq!(conflicted["confirmations"], 0);
+
+        let failed = payment(
+            named_one,
+            OnchainSendState::Failed(OnchainSendFailure::PeerDisconnected),
+        );
+        assert_eq!(failed["state"], "failed");
+        assert_eq!(
+            failed["failure"],
+            serde_json::json!({"reason": "peer_disconnected"})
+        );
+        assert!(failed.get("txid").is_none());
+    }
+
+    #[test]
+    fn created_response_sets_status_and_location_from_attempt() {
+        let id = OnchainSendId([0xab; 32]);
+        let domain = OnchainPayment {
+            id,
+            address: ADDRESS
+                .parse::<Address<NetworkUnchecked>>()
+                .unwrap()
+                .assume_checked(),
+            amount: Amount::Exact(ExactAmount::try_from(Msat(50_000_000)).unwrap()),
+            estimate: FeeRate::from_sat_per_kwu(500),
+            rate: ResolvedRate::Estimate(FeeRate::from_sat_per_kwu(500)),
+            state: OnchainSendState::Negotiating,
+        };
+        let (first_status, first_headers, _) = created(id, Attempt::First, &domain);
+        assert_eq!(first_status, StatusCode::CREATED);
+        assert_eq!(
+            first_headers,
+            [(LOCATION, format!("/onchain-payments/{id}"))]
+        );
+
+        let (again_status, again_headers, _) = created(id, Attempt::Again, &domain);
+        assert_eq!(again_status, StatusCode::OK);
+        assert_eq!(
+            again_headers,
+            [(LOCATION, format!("/onchain-payments/{id}"))]
+        );
+    }
+}

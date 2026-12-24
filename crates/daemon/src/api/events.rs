@@ -18,13 +18,14 @@ use tender_api::{
     HeldPart as WireHeldPart, Lagged, MsatString, ProblemDetails,
 };
 use tender_node::{
-    FailedBack, HeldPart, Next, OnchainSendFailure, OnchainSendId, Reason, SpliceInFailure,
-    Subscription, WalletEvent,
+    FailedBack, HeldPart, Next, OnchainSendFailure, Reason, SpliceInFailure, Subscription,
+    WalletEvent,
 };
 use tokio::sync::watch;
 
 use super::Served;
 use super::invoices;
+use super::onchain_payments;
 use super::payments;
 use super::problem::{Problem, WalletProblem};
 
@@ -44,16 +45,12 @@ pub(super) fn reason_wire(reason: Reason) -> Failure {
     }
 }
 
-fn onchain_send_failure_wire(reason: OnchainSendFailure) -> Failure {
+pub(super) fn onchain_send_failure_wire(reason: OnchainSendFailure) -> Failure {
     Failure {
         reason: reason.code().to_string(),
         withheld_msat: None,
         quoted_msat: None,
     }
-}
-
-fn onchain_payment_path(id: OnchainSendId) -> String {
-    format!("/onchain-payments/{id}")
 }
 
 fn splice_in_failure_wire(reason: SpliceInFailure) -> Failure {
@@ -111,20 +108,20 @@ fn named(event: WalletEvent) -> (&'static str, Changed) {
         ),
         WalletEvent::OnchainPaymentConfirmed { id, .. } => (
             EVENT_ONCHAIN_PAYMENT_CONFIRMED,
-            changed(onchain_payment_path(id), None),
+            changed(onchain_payments::path_of(id), None),
         ),
         WalletEvent::OnchainPaymentConfirming { id, .. } => (
             EVENT_ONCHAIN_PAYMENT_CONFIRMING,
-            changed(onchain_payment_path(id), None),
+            changed(onchain_payments::path_of(id), None),
         ),
         WalletEvent::OnchainPaymentConflicted { id, .. } => (
             EVENT_ONCHAIN_PAYMENT_CONFLICTED,
-            changed(onchain_payment_path(id), None),
+            changed(onchain_payments::path_of(id), None),
         ),
         WalletEvent::OnchainPaymentFailed { id, reason } => (
             EVENT_ONCHAIN_PAYMENT_FAILED,
             changed(
-                onchain_payment_path(id),
+                onchain_payments::path_of(id),
                 Some(onchain_send_failure_wire(reason)),
             ),
         ),
@@ -257,7 +254,7 @@ mod tests {
 
     use futures_util::StreamExt;
     use tender_core::amount::Msat;
-    use tender_node::{PaymentHash, Refusal};
+    use tender_node::{OnchainSendId, PaymentHash, Refusal};
 
     use super::*;
 

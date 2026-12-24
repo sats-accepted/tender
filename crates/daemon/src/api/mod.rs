@@ -6,6 +6,7 @@ mod body;
 mod channels;
 mod events;
 mod invoices;
+mod onchain_payments;
 mod payments;
 mod problem;
 
@@ -191,6 +192,8 @@ fn routes() -> OpenApiRouter<Served> {
         .routes(routes!(invoices::create))
         .routes(routes!(invoices::read))
         .routes(routes!(node))
+        .routes(routes!(onchain_payments::create))
+        .routes(routes!(onchain_payments::read))
         .routes(routes!(payments::create))
         .routes(routes!(payments::read))
 }
@@ -283,6 +286,8 @@ mod tests {
                 "/invoices",
                 "/invoices/{payment_hash}",
                 "/node",
+                "/onchain-payments",
+                "/onchain-payments/{id}",
                 "/payments",
                 "/payments/{payment_hash}"
             ]

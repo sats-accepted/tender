@@ -201,7 +201,7 @@ existing state (which would trigger an LSP force-close, spec 02).
   | `open_invoices` | `<payment_hash_hex>` (64 lowercase hex) | Version byte (`2` for an invoice the wallet bought capacity for, else `1`), 8-byte big-endian Unix timestamp (seconds) of expiry deadline (`expires_at + 4 h`, spec 01) | Removed when paid or expired |
   | `sends` | `<payment_hash_hex>` (64 lowercase hex) | Version byte (`1`), latest send failure reason code, written only for a send whose failed record older code wrote (spec 01, Invoices and sends) | Removed on retry |
   | `splice_ins` | `<user_splice_id_hex>` (32 lowercase hex) | Version byte (`1`), 8-byte big-endian fee rate in sat/kWu (`>= 253`), 1-byte contribution tag (`0` absent, `1` present followed by 8-byte big-endian added satoshis and 8-byte big-endian estimated fee satoshis), 1-byte state tag (`0` negotiating, `1` signed followed by 32-byte raw txid) (spec 03, Records and restarts) | Removed once locked or failed |
-  | `onchain_payments` | `<id_hex>` (64 lowercase hex) | Version byte (`1`), then with every integer 8-byte big-endian and every option a 1-byte tag (`0` absent, `1` present): the immutable request (address byte length and UTF-8 text; optional amount in msat, absent for `all`; optional named fee rate in sat/vB, followed if present by 1-byte `below_estimate`), the attempt (estimate in sat/kWu, `>= 253`; 1-byte kind, `1` a splice-out, followed by its 16-byte big-endian `user_splice_id`; optional built amount and fee in satoshis), the number of attempts that retries replaced and the 16-byte `user_splice_id` of each, oldest first, 1-byte state (`0` negotiating; `1` failed before signing, followed by the UTF-8 reason code; `2` signed, followed by the number of signed versions, at least 1, and each version oldest first: 32-byte raw txid, optional fee in satoshis and rate in sat/kWu, absent if LDK no longer listed the round when it was recorded). The attempt's rate is the named one, else the estimate. A direct send's operation ID and a pending-bump marker (spec 03, Records and restarts) raise the record's version, and `schema_version` with it (below) | Permanent (idempotency ledger) |
+  | `onchain_payments` | `<id_hex>` (64 lowercase hex) | Version byte (`1`), then with every integer 8-byte big-endian and every option a 1-byte tag (`0` absent, `1` present): the immutable request (address byte length and UTF-8 text; optional amount in msat, absent for `all`; optional named fee rate in sat/vB, followed if present by 1-byte `below_estimate`), the attempt (estimate in sat/kWu, `>= 253`; 1-byte kind, `1` a splice-out, followed by its 16-byte big-endian `user_splice_id`; optional built amount and fee in satoshis), the number of attempts that retries replaced and the 16-byte `user_splice_id` of each, oldest first, 1-byte state (`0` negotiating; `1` failed before signing, followed by the UTF-8 reason code; `2` signed, followed by the number of signed versions, at least 1, and each version, those of one funding oldest first (spec 03, Records and restarts): 32-byte raw txid, optional fee in satoshis and rate in sat/kWu, absent if LDK no longer listed the round when it was recorded). The attempt's rate is the named one, else the estimate. A direct send's operation ID and a pending-bump marker (spec 03, Records and restarts) raise the record's version, and `schema_version` with it (below) | Permanent (idempotency ledger) |
 
 - At start, under exclusive store ownership and before `Node::start`, startup
   reads `tender / "" / migration` and `tender / "" / schema_version`:
@@ -372,8 +372,8 @@ existing state (which would trigger an LSP force-close, spec 02).
     of `tender / sends / <payment_hash_hex>` only for a failed record older
     code wrote;
   - `GET /onchain-payments/{id}`: one `KVStore::read` of
-    `tender / onchain_payments / <id_hex>` + O(versions) local BDK `tx_status`
-    and pending-splice checks across that send's signed RBF versions.
+    `tender / onchain_payments / <id_hex>` + one local `splice_out_rounds`
+    for a splice-out, or O(versions) local BDK `tx_status` for a direct send.
 - **Startup scans and collection paging**:
   - open-invoice deadlines list only `tender / open_invoices`, read only
     referenced `tender / invoices/<h>` keys, and query O(1)
@@ -381,11 +381,18 @@ existing state (which would trigger an LSP force-close, spec 02).
     `list_payments` rebuild);
   - active splice-ins list `tender / splice_ins`;
   - sends on chain stream `tender / onchain_payments` page by page via
-    `PaginatedKVStore::list_paginated` with bounded memory. The start reads
-    every record. A splice event reads them newest first up to the send it
-    belongs to, and all of them if it belongs to none, as a splice-in's does.
-    There is no bound but the number of sends. It is accepted because sends
-    on chain are few, and an index would be a second record to keep in step;
+    `PaginatedKVStore::list_paginated`. The start reads every record once and
+    asks LDK Node about the rounds of each. It keeps in memory only the ids of
+    the open sends, and of the attempts LDK reported ended and still calls
+    pending (spec 03, Records and restarts). A change in the status of
+    a splice-out's transaction reads and asks about each open send once, and
+    no other. It comes when LDK Node starts to follow the transaction, at most
+    once per block for its first 6 confirmations, and at a competing spend's
+    first and sixth. `SpliceNegotiated` and `SpliceNegotiationFailed` read
+    records newest first up to the send they belong to, and all of them if
+    they belong to none, as a splice-in's do. That and the start have no bound
+    but the number of sends. It is accepted because sends on chain are few,
+    and an index would be a second record to keep in step;
   - collection endpoints page newest-first directly over
     `PaginatedKVStore::list_paginated` using its opaque `PageToken` (creation
     order stays stable across updates, Evidence).

@@ -16,6 +16,7 @@ use ldk_node::lightning_types::payment::PaymentHash;
 use ldk_node::payment::{ConfirmationStatus, FailureProvenance, PaymentDirection, UnspentOutput};
 use ldk_node::{
     ChannelDetails, Event, Node, NodeError, OnchainSyncedTx, PaymentReceiveFailureReason,
+    UserSpliceId,
 };
 use tender_core::amount::{Msat, NotMsat};
 use tender_core::error::ErrorKind;
@@ -31,7 +32,7 @@ use crate::invoices::{
     self, BatchLookupError, Change, ExpireBatchError, ExpiryOutcome, RecordError, RepairError,
 };
 use crate::kv::{self, KvError, KvStore};
-use crate::onchain_sends;
+use crate::onchain_sends::{self, SettleError, Splices};
 use crate::pay::Reason;
 use crate::slot::SpliceSlot;
 use crate::splice_in::{
@@ -253,6 +254,8 @@ pub enum Unhandled {
     LoopDropped,
     #[error("handling the node's events: the loop's task did not finish")]
     LoopUnfinished(#[source] JoinError),
+    #[error("applying a splice event to the sends on chain")]
+    OnchainSend(#[source] SettleError),
     #[error("recording what changed for payment {payment_hash}")]
     Record {
         payment_hash: PaymentHash,
@@ -608,6 +611,7 @@ fn replay_queued_events_with(
     mut next_event: impl FnMut() -> Option<Event>,
     mut event_handled: impl FnMut() -> Result<(), NodeError>,
     mut failure: impl FnMut(PaymentHash) -> Result<Option<FailureProvenance>, NodeError>,
+    splices: impl Fn(Vec<UserSpliceId>) -> Splices,
 ) -> Result<(), RepairError> {
     while let Some(event) = next_event() {
         if let Some(wallet_event) = translate(&event) {
@@ -625,7 +629,7 @@ fn replay_queued_events_with(
                 .map_err(RepairError::Kv)?;
         }
         runtime
-            .block_on(onchain_sends::record_event(kv, channels, &event))
+            .block_on(onchain_sends::replay_event(kv, &event, &splices))
             .map_err(RepairError::Kv)?;
         runtime
             .block_on(splice_in::replay_event(kv, channels, &event))
@@ -649,6 +653,7 @@ pub(crate) fn replay_queued_events(
         || node.next_event(),
         || node.event_handled(),
         |payment_hash| send_failure(node, payment_hash),
+        |user_splice_ids| onchain_sends::splices_on_node(node, user_splice_ids),
     )
 }
 
@@ -786,12 +791,19 @@ pub(crate) fn detect_onchain_received(
     emitted
 }
 
+/// What the loop keeps from one event to the next.
+struct LoopState {
+    deadlines: Deadlines<PaymentHash>,
+    driver: Driver,
+    seen_deposits: HashMap<Txid, DepositConfirmation>,
+}
+
 /// The loop's work from start to stop; it ends, with why, only on a failure.
 async fn handle(
     node: &Arc<Node>,
     kv: &KvStore,
     startup: StartupState,
-    mut driver: Driver,
+    driver: Driver,
     sender: &broadcast::Sender<WalletEvent>,
     stop: &mut watch::Receiver<bool>,
     new_deadlines: &mut mpsc::Receiver<(PaymentHash, Duration)>,
@@ -800,11 +812,15 @@ async fn handle(
     for (payment_hash, deadline) in startup.deadlines {
         deadlines.add(payment_hash, deadline);
     }
-    let mut seen_deposits = startup.seen_deposits;
+    let mut state = LoopState {
+        deadlines,
+        driver,
+        seen_deposits: startup.seen_deposits,
+    };
     for splice_event in startup.splice_events {
         let _ = sender.send(WalletEvent::from(splice_event));
     }
-    if let Some(splice_event) = splice_in::drive(node, kv, &mut driver)
+    if let Some(splice_event) = splice_in::drive(node, kv, &mut state.driver)
         .await
         .map_err(Unhandled::SpliceIn)?
     {
@@ -812,20 +828,20 @@ async fn handle(
     }
     loop {
         // First on every pass, so a run of ready events cannot hold an expiry back.
-        expire(node, kv, &mut deadlines, sender).await?;
-        let wait = deadlines.wait(now()?);
+        expire(node, kv, &mut state.deadlines, sender).await?;
+        let wait = state.deadlines.wait(now()?);
         // Told to stop only between events, so no record is half done when the node stops.
         let event = tokio::select! {
             biased;
             _ = stop.changed() => return Ok(()),
             Some((payment_hash, deadline)) = new_deadlines.recv() => {
-                deadlines.add(payment_hash, deadline);
+                state.deadlines.add(payment_hash, deadline);
                 continue;
             }
             () = tokio::time::sleep(wait.unwrap_or_default()), if wait.is_some() => continue,
-            starting = driver.queued() => {
+            starting = state.driver.queued() => {
                 if let Some(splice_event) =
-                    splice_in::start(node, kv, &mut driver, starting)
+                    splice_in::start(node, kv, &mut state.driver, starting)
                         .await
                         .map_err(Unhandled::SpliceIn)?
                 {
@@ -835,39 +851,57 @@ async fn handle(
             }
             event = node.next_event_async() => event,
         };
-        if let Some(event) = translate(&event) {
-            if let WalletEvent::PaymentReceived { payment_hash } = event {
-                deadlines.remove(payment_hash);
-            }
-            // Recorded first, so a subscriber reading on the event finds it, and because
-            // `splice_in::handle_event` below holds a deposit while a paid invoice's row remains.
-            record(node, kv, event).await?;
-            // None subscribed is no failure: what changed is in the store.
-            let _ = sender.send(event);
-        }
-        if let Event::OnchainWalletSynced { txs, .. } = &event
-            && !txs.is_empty()
-        {
-            let node_for_unspent = Arc::clone(node);
-            let unspent = Handle::current()
-                .spawn_blocking(move || node_for_unspent.onchain_payment().list_unspent())
-                .await
-                .map_err(Unhandled::ListUnspent)?;
-            // Before `splice_in::handle_event`: spec 03 orders this sync's `onchain_received` first.
-            for (txid, status) in detect_onchain_received(&mut seen_deposits, txs, &unspent) {
-                let _ = sender.send(WalletEvent::OnchainReceived { txid, status });
-            }
-        }
-        for splice_event in splice_in::handle_event(node, kv, &mut driver, &event)
-            .await
-            .map_err(Unhandled::SpliceIn)?
-        {
-            let _ = sender.send(WalletEvent::from(splice_event));
-        }
-        // An event not yet marked handled replays on the next start, which subscribers
-        // reading the store take in their stride.
-        node.event_handled().map_err(Unhandled::EventHandled)?;
+        on_event(node, kv, &mut state, sender, &event, || {
+            node.event_handled()
+        })
+        .await?;
     }
+}
+
+/// Applies `event` to the wallet, then calls `acknowledge`, unless applying it failed.
+async fn on_event(
+    node: &Arc<Node>,
+    kv: &KvStore,
+    state: &mut LoopState,
+    sender: &broadcast::Sender<WalletEvent>,
+    event: &Event,
+    acknowledge: impl FnOnce() -> Result<(), NodeError>,
+) -> Result<(), Unhandled> {
+    if let Some(event) = translate(event) {
+        if let WalletEvent::PaymentReceived { payment_hash } = event {
+            state.deadlines.remove(payment_hash);
+        }
+        // Recorded first, so a subscriber reading on the event finds it, and because
+        // `splice_in::handle_event` below holds a deposit while a paid invoice's row remains.
+        record(node, kv, event).await?;
+        // None subscribed is no failure: what changed is in the store.
+        let _ = sender.send(event);
+    }
+    if let Event::OnchainWalletSynced { txs, .. } = event
+        && !txs.is_empty()
+    {
+        let node_for_unspent = Arc::clone(node);
+        let unspent = Handle::current()
+            .spawn_blocking(move || node_for_unspent.onchain_payment().list_unspent())
+            .await
+            .map_err(Unhandled::ListUnspent)?;
+        // Before `splice_in::handle_event`: spec 03 orders this sync's `onchain_received` first.
+        for (txid, status) in detect_onchain_received(&mut state.seen_deposits, txs, &unspent) {
+            let _ = sender.send(WalletEvent::OnchainReceived { txid, status });
+        }
+    }
+    onchain_sends::handle_event(node, kv, event)
+        .await
+        .map_err(Unhandled::OnchainSend)?;
+    for splice_event in splice_in::handle_event(node, kv, &mut state.driver, event)
+        .await
+        .map_err(Unhandled::SpliceIn)?
+    {
+        let _ = sender.send(WalletEvent::from(splice_event));
+    }
+    // An event not yet marked handled replays on the next start, which subscribers
+    // reading the store take in their stride.
+    acknowledge().map_err(Unhandled::EventHandled)
 }
 
 /// Waits for the loop's `work` to end, then records how before `sender` drops, so every
@@ -900,10 +934,25 @@ impl Wallet {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use ldk_node::UserChannelId;
+    use ldk_node::bitcoin::hashes::Hash as _;
+    use ldk_node::bitcoin::{Address, OutPoint};
     use ldk_node::lightning::events::PaymentFailureReason;
+    use ldk_node::lightning::io;
+    use ldk_node::lightning::util::persist::{
+        KVStoreSync, PageToken, PaginatedKVStoreSync, PaginatedKVStoreSyncWrapper,
+        PaginatedListResponse,
+    };
+    use tender_core::fee_rate::{FeeRate, MaxOnchainFeeRate};
+    use tender_core::onchain_send::Amount;
+    use tender_core::splice_in::MaxSpliceInFeeShare;
 
     use super::*;
-    use crate::kv::Capacity;
+    use crate::kv::{Capacity, Memory};
+    use crate::onchain_sends::{OnchainSendId, Recorded, Request, SignedVersion};
+    use crate::splice_in::tests::usable_channel;
 
     const HASH: PaymentHash = PaymentHash([1; 32]);
 
@@ -914,6 +963,10 @@ mod tests {
     )]
     fn legacy(_: PaymentHash) -> Result<Option<FailureProvenance>, NodeError> {
         Ok(Some(FailureProvenance::Legacy))
+    }
+
+    fn no_splices(_: Vec<UserSpliceId>) -> Splices {
+        Splices::default()
     }
 
     #[test]
@@ -1451,6 +1504,7 @@ mod tests {
                 Ok(())
             },
             legacy,
+            no_splices,
         )
         .unwrap();
         assert_eq!(acks, 4);
@@ -1490,6 +1544,7 @@ mod tests {
                 Ok(())
             },
             legacy,
+            no_splices,
         )
         .unwrap();
         assert_eq!(acks, 1);
@@ -1501,23 +1556,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_queued_signature_of_a_send_is_recorded_before_it_is_acknowledged_and_once_if_replayed() {
-        use ldk_node::UserChannelId;
-        use ldk_node::bitcoin::hashes::Hash as _;
-        use ldk_node::bitcoin::{Address, OutPoint, Txid};
-        use tender_core::fee_rate::FeeRate;
-        use tender_core::onchain_send::Amount;
+    const SEND: OnchainSendId = OnchainSendId([4; 32]);
 
-        use crate::onchain_sends::{OnchainSendId, Recorded, Request, SignedVersion};
-        use crate::splice_in::tests::usable_channel;
-
-        let kv = KvStore::in_memory();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        let handle = runtime.handle();
-        let id = OnchainSendId([4; 32]);
+    /// Begins an attempt at [`SEND`] in `kv`, and returns the event of its signature as `txid`.
+    fn signature_of_a_send(kv: &KvStore, handle: &Handle, txid: Txid) -> Event {
         let request = Request {
             address: "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080"
                 .parse::<Address<_>>()
@@ -1528,18 +1570,144 @@ mod tests {
         };
         let estimate = FeeRate::from_sat_per_kwu(500);
         let begun = handle
-            .block_on(kv.begin_onchain_send(id, request, estimate))
+            .block_on(kv.begin_onchain_send(SEND, request, estimate))
             .unwrap()
             .unwrap();
-        let txid = Txid::from_byte_array([9; 32]);
         let channel = usable_channel();
-        let signed = Event::SpliceNegotiated {
+        Event::SpliceNegotiated {
             channel_id: channel.channel_id,
             user_channel_id: UserChannelId(42),
             counterparty_node_id: channel.counterparty.node_id,
             new_funding_txo: OutPoint::new(txid, 0),
             user_splice_id: Some(begun.user_splice_id()),
+        }
+    }
+
+    /// A store in memory that fails every write while told to.
+    struct Refusing {
+        memory: Arc<Memory>,
+        is_refusing: Arc<AtomicBool>,
+    }
+
+    impl KVStoreSync for Refusing {
+        fn read(&self, primary: &str, secondary: &str, key: &str) -> io::Result<Vec<u8>> {
+            self.memory.read(primary, secondary, key)
+        }
+
+        fn write(&self, primary: &str, secondary: &str, key: &str, buf: Vec<u8>) -> io::Result<()> {
+            if self.is_refusing.load(Ordering::SeqCst) {
+                return Err(io::Error::new(io::ErrorKind::Other, "refused"));
+            }
+            self.memory.write(primary, secondary, key, buf)
+        }
+
+        fn remove(&self, primary: &str, secondary: &str, key: &str, lazy: bool) -> io::Result<()> {
+            self.memory.remove(primary, secondary, key, lazy)
+        }
+
+        fn list(&self, primary: &str, secondary: &str) -> io::Result<Vec<String>> {
+            self.memory.list(primary, secondary)
+        }
+    }
+
+    impl PaginatedKVStoreSync for Refusing {
+        fn list_paginated(
+            &self,
+            primary: &str,
+            secondary: &str,
+            page_token: Option<PageToken>,
+        ) -> io::Result<PaginatedListResponse> {
+            self.memory.list_paginated(primary, secondary, page_token)
+        }
+    }
+
+    #[test]
+    fn a_running_nodes_signature_of_a_send_is_acknowledged_only_once_it_is_recorded() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = runtime.handle();
+        let is_refusing = Arc::new(AtomicBool::new(false));
+        let kv = KvStore::from_store(PaginatedKVStoreSyncWrapper(Arc::new(Refusing {
+            memory: Arc::new(Memory::default()),
+            is_refusing: Arc::clone(&is_refusing),
+        })));
+        let txid = Txid::from_byte_array([9; 32]);
+        let signed = signature_of_a_send(&kv, handle, txid);
+
+        let mut builder = ldk_node::Builder::from_config(ldk_node::config::Config {
+            network: ldk_node::bitcoin::Network::Regtest,
+            ..ldk_node::config::Config::default()
+        });
+        builder.set_log_facade_logger();
+        builder.set_chain_source_esplora("http://127.0.0.1:1".to_string(), None);
+        let node = Arc::new(
+            builder
+                .build_with_store(
+                    crate::Mnemonic::from_entropy(&[7; 16]).unwrap().entropy(),
+                    PaginatedKVStoreSyncWrapper(Arc::new(Memory::default())),
+                )
+                .unwrap(),
+        );
+        let config = SpliceInConfig {
+            lsp: usable_channel().counterparty.node_id,
+            max_onchain_fee_rate: MaxOnchainFeeRate::default(),
+            max_splice_in_fee_share: MaxSpliceInFeeShare::default(),
         };
+        let mut state = LoopState {
+            deadlines: Deadlines::default(),
+            driver: Driver::new(config, SpliceSlot::default()),
+            seen_deposits: HashMap::new(),
+        };
+        let (sender, _) = broadcast::channel(BACKLOG);
+
+        is_refusing.store(true, Ordering::SeqCst);
+        let refused = handle.block_on(on_event(&node, &kv, &mut state, &sender, &signed, || {
+            panic!("acknowledged though it was not recorded")
+        }));
+        assert!(matches!(
+            refused,
+            Err(Unhandled::OnchainSend(SettleError::Kv(KvError::Io { .. })))
+        ));
+
+        is_refusing.store(false, Ordering::SeqCst);
+        let mut is_acknowledged = false;
+        let acknowledge = || {
+            is_acknowledged = true;
+            Ok(())
+        };
+        handle
+            .block_on(on_event(
+                &node,
+                &kv,
+                &mut state,
+                &sender,
+                &signed,
+                acknowledge,
+            ))
+            .unwrap();
+        assert!(is_acknowledged);
+        let recorded = handle.block_on(kv.onchain_send(SEND)).unwrap().unwrap();
+        let Recorded::Signed(versions) = recorded.recorded else {
+            panic!("acknowledged before it was recorded");
+        };
+        assert_eq!(
+            versions.iter().collect::<Vec<_>>(),
+            [&SignedVersion { txid, cost: None }]
+        );
+    }
+
+    #[test]
+    fn a_queued_signature_of_a_send_is_recorded_before_it_is_acknowledged_and_once_if_replayed() {
+        let kv = KvStore::in_memory();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let handle = runtime.handle();
+        let txid = Txid::from_byte_array([9; 32]);
+        let signed = signature_of_a_send(&kv, handle, txid);
         for _ in 0..2 {
             // The acknowledgement fails, so the next start gets the event again.
             let replayed = replay_queued_events_with(
@@ -1548,7 +1716,7 @@ mod tests {
                 handle,
                 || Some(signed.clone()),
                 || {
-                    let recorded = handle.block_on(kv.onchain_send(id)).unwrap().unwrap();
+                    let recorded = handle.block_on(kv.onchain_send(SEND)).unwrap().unwrap();
                     let Recorded::Signed(versions) = recorded.recorded else {
                         panic!("acknowledged before it was recorded");
                     };
@@ -1559,6 +1727,7 @@ mod tests {
                     Err(NodeError::PersistenceFailed)
                 },
                 legacy,
+                no_splices,
             );
             assert!(matches!(
                 replayed,
@@ -1647,6 +1816,7 @@ mod tests {
                 Ok(())
             },
             legacy,
+            no_splices,
         )
         .unwrap_err();
         assert!(!acked);
@@ -1664,6 +1834,7 @@ mod tests {
             || failing_ack.front().cloned(),
             || Err(NodeError::PersistenceFailed),
             legacy,
+            no_splices,
         )
         .unwrap_err();
         assert!(matches!(
@@ -1704,6 +1875,7 @@ mod tests {
                     read.push(payment_hash);
                     Ok(failure)
                 },
+                no_splices,
             )
             .unwrap();
             assert_eq!(read, [HASH]);
@@ -1734,6 +1906,7 @@ mod tests {
                 Ok(())
             },
             |_| Err(NodeError::PersistenceFailed),
+            no_splices,
         )
         .unwrap_err();
         assert!(!acked);
@@ -1768,6 +1941,7 @@ mod tests {
                 Ok(())
             },
             legacy,
+            no_splices,
         )
         .unwrap();
         acks

@@ -68,7 +68,7 @@ pub use mnemonic::{
     EntropyError, Mnemonic, PhraseError, ReadMnemonicError, VssStoreId, VssStoreIdError,
     WriteMnemonicError,
 };
-pub use onchain_sends::{NotOnchainSendFailure, OnchainSendTag};
+pub use onchain_sends::{NotOnchainSendFailure, OnchainSendId, OnchainSendTag, SettleError};
 pub use pay::{Attempt, NotReason, ParseInvoiceError, PayError, Payment, Reason, SendState};
 pub use receive::{Receivable, ReceiveError};
 pub use settings::{
@@ -618,7 +618,9 @@ fn build_and_start<S: PaginatedKVStore + Send + Sync + 'static>(
         ))
         .map_err(|source| StartError::Repair(RepairError::Kv(source)))?;
     runtime
-        .block_on(onchain_sends::repair(&kv, &node, &channels))
+        .block_on(onchain_sends::repair(&kv, |user_splice_ids| {
+            onchain_sends::splices_on_node(&node, user_splice_ids)
+        }))
         .map_err(|source| StartError::Repair(RepairError::Kv(source)))?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)

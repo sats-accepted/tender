@@ -23,9 +23,8 @@ use tender_core::fee_rate::{FeeRate, SatPerVbZero};
 use tender_core::network::{Network, NotNetwork};
 use tender_core::onchain_send::NotExactAmount;
 use tender_core::receive::Route;
-use tokio::sync::Mutex;
 
-use crate::onchain_sends::{NotOnchainSendFailure, OnchainSendTag};
+use crate::onchain_sends::{NotOnchainSendFailure, OnchainSendTag, Sends};
 use crate::pay::{NotReason, Reason};
 use crate::wait::{FailedBack, NotFailedBack};
 
@@ -99,7 +98,7 @@ impl<S: PaginatedKVStore + Send + Sync + 'static> SharedStore<S> {
             Self(Arc::clone(&shared)),
             KvStore {
                 store: shared,
-                onchain_sends: Arc::default(),
+                onchain_sends: Sends::default(),
             },
         )
     }
@@ -249,8 +248,7 @@ impl<S: PaginatedKVStore + Send + Sync + 'static> DynKv for S {
 #[derive(Clone)]
 pub(crate) struct KvStore {
     store: Arc<dyn DynKv>,
-    /// Held from the read to the write of a change to an `onchain_payments` record.
-    pub(crate) onchain_sends: Arc<Mutex<()>>,
+    pub(crate) onchain_sends: Sends,
 }
 
 impl KvStore {

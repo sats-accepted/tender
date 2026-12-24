@@ -272,12 +272,19 @@ pub fn decide<Tx>(
     }
 }
 
-/// One signed transaction of a send: the first, or a fee bump of it.
+/// What the wallet pays for one version; in a round the LSP started, only for the wallet's part.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Cost {
+    pub fee: Sat,
+    pub rate: FeeRate,
+}
+
+/// One signed transaction of a send: the first, or a fee bump of it, whoever started it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Version<Tx> {
     pub txid: Tx,
-    pub fee: Sat,
-    pub rate: FeeRate,
+    /// `None` if LDK did not list the transaction when it was read.
+    pub cost: Option<Cost>,
 }
 
 /// Where one version stands on chain. One the node does not know is `Unconfirmed`, as nothing shows
@@ -315,8 +322,8 @@ pub struct SignedSend<Tx> {
 
 /// The state of a send whose `versions` were signed in this order; `None` if none was.
 ///
-/// Precondition: `versions` has every signed round that pays the send, the LSP's fee bumps
-/// included; if a missing one confirms, a paid send reads as [`SignedState::Conflicted`].
+/// Precondition: `versions` has every round that pays the send and may be signed, the LSP's fee
+/// bumps included; if a missing one confirms, a paid send reads as [`SignedState::Conflicted`].
 pub fn state<Tx: Copy + Eq>(versions: &[(Version<Tx>, Observation<Tx>)]) -> Option<SignedSend<Tx>> {
     let confirmed = versions
         .iter()
@@ -699,11 +706,14 @@ mod tests {
         );
     }
 
+    /// Version 2 is one whose cost is not known.
     fn version(txid: u8) -> Version<u8> {
         Version {
             txid,
-            fee: Sat(u64::from(txid) * 100),
-            rate: FeeRate::from(sat_vb(u64::from(txid) + 1)),
+            cost: (txid != 2).then(|| Cost {
+                fee: Sat(u64::from(txid) * 100),
+                rate: FeeRate::from(sat_vb(u64::from(txid) + 1)),
+            }),
         }
     }
 

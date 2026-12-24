@@ -20,10 +20,10 @@ use tokio::task::JoinError;
 use tokio::time::Instant;
 
 use crate::channels::{ChannelState, closing};
-use crate::kv::{KvError, KvStore};
+use crate::kv::{KvError, KvStore, SpliceInRecordState};
 use crate::onchain_sends::{
     Answered, OnchainPayment, OnchainSendId, Request, SettleError, Splices, ask_blocking,
-    splices_on_node,
+    has_unrounded_send, splices_on_node,
 };
 use crate::receive::SLOT_WAIT;
 use crate::slot::{SpliceSlot, Starting};
@@ -219,8 +219,9 @@ enum SendChannel {
 }
 
 impl SendChannel {
-    /// Of `channels`, all with the LSP.
-    fn of(channels: &[ChannelDetails]) -> Self {
+    /// Of `channels`, all with the LSP. `has_negotiating` is true when another send or splice-in
+    /// has an in-flight negotiating record that LDK may not list yet.
+    fn of(channels: &[ChannelDetails], has_negotiating: bool) -> Self {
         let splice = channels
             .iter()
             .filter(|channel| !closing(channel))
@@ -232,12 +233,20 @@ impl SendChannel {
         };
         match (splice, in_state(ChannelState::Usable)) {
             (Some(splice), _) => Self::Splicing(splice),
+            (None, Some(_)) if has_negotiating => Self::Splicing(UnlockedSplice::Negotiating),
             (None, Some(usable)) => Self::Usable(usable.into()),
             (None, None) if in_state(ChannelState::Offline).is_some() => Self::Offline,
             (None, None) if channels.is_empty() => Self::None,
             (None, None) => Self::Unusable,
         }
     }
+}
+
+/// In-flight `negotiating` records other than this send's, read before taking its lock.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Negotiating {
+    pub(crate) sends: Vec<UserSpliceId>,
+    pub(crate) splice_in: bool,
 }
 
 /// A splice-out that was decided on.
@@ -259,6 +268,8 @@ pub(crate) trait SpliceOutNode: Clone + Send + Sync + 'static {
     fn estimate(&self) -> FeeRate;
     /// Why the node refuses every send, once it does.
     fn fail_stop(&self) -> Option<FailStop>;
+    /// Whether LDK Node's splice watch has any round for `user_splice_id`.
+    fn has_round(&self, user_splice_id: UserSpliceId) -> bool;
     /// The most that can arrive at `to`.
     fn max_splice_out(
         &self,
@@ -297,6 +308,10 @@ impl SpliceOutNode for LspNode {
 
     fn fail_stop(&self) -> Option<FailStop> {
         self.node.fail_stop()
+    }
+
+    fn has_round(&self, user_splice_id: UserSpliceId) -> bool {
+        !self.node.splice_out_rounds(vec![user_splice_id]).is_empty()
     }
 
     fn max_splice_out(
@@ -387,12 +402,17 @@ pub(crate) fn decide<N: SpliceOutNode>(
     node: &N,
     request: &Request,
     limit: MaxOnchainFeeRate,
+    negotiating: &Negotiating,
 ) -> Result<(FeeRate, SpliceOut), OnchainSendReason> {
     if let Some(stop) = node.fail_stop() {
         return Err(OnchainSendReason::FailStopped(Box::new(stop)));
     }
+    // Check round existence before reading channels so a round created between the two shows in
+    // one of them.
+    let has_negotiating = negotiating.splice_in
+        || has_unrounded_send(&negotiating.sends, |splice| node.has_round(splice));
     let refused = OnchainSendReason::Refused;
-    let target = match SendChannel::of(&node.channels()) {
+    let target = match SendChannel::of(&node.channels(), has_negotiating) {
         SendChannel::None => return Err(OnchainSendReason::NoChannel),
         SendChannel::Offline => return Err(OnchainSendReason::Offline),
         SendChannel::Splicing(splice) => return Err(refused(Refused::SpliceUnlocked(splice))),
@@ -458,10 +478,30 @@ impl<N: SpliceOutNode> Sender<N> {
         patience: Patience,
     ) -> Result<OnchainPayment, OnchainSendError> {
         let Self { kv, limit, node } = self;
+        // Settle other open sends before taking `id`'s lock (never hold two send locks at once).
+        let sends = kv
+            .settle_other_negotiating_onchain_sends(Some(id), asking(&node))
+            .await
+            .map_err(|source| OnchainSendError::new(id, OnchainSendReason::Unread(source)))?;
+        let splice_in = kv
+            .list_splice_ins()
+            .await
+            .map_err(|source| {
+                OnchainSendError::new(id, OnchainSendReason::Unread(SettleError::Kv(source)))
+            })?
+            .records
+            .iter()
+            .any(|record| matches!(record.state, SpliceInRecordState::Negotiating));
         let cleared = kv
             .clear_onchain_send(starting, id, request, node, patience)
             .await?;
-        cleared.decide(limit).await?.begin().await?.make().await
+        cleared
+            .decide(limit, Negotiating { sends, splice_in })
+            .await?
+            .begin()
+            .await?
+            .make()
+            .await
     }
 
     /// Why the send of `id` is not begun once `patience` for the slot has run out: an earlier one
@@ -696,6 +736,14 @@ pub(crate) mod tests {
             self.fake().fail_stop.clone()
         }
 
+        fn has_round(&self, user_splice_id: UserSpliceId) -> bool {
+            self.fake()
+                .ldk
+                .rounds
+                .iter()
+                .any(|(splice, _)| *splice == user_splice_id)
+        }
+
         fn max_splice_out(
             &self,
             _target: ChannelTarget,
@@ -857,8 +905,15 @@ pub(crate) mod tests {
             (vec![opening(), offline()], SendChannel::Offline),
             (vec![usable_channel(), waiting()], queued),
         ] {
-            assert_eq!(SendChannel::of(&channels), expected, "{channels:?}");
+            assert_eq!(SendChannel::of(&channels, false), expected, "{channels:?}");
         }
+        assert_eq!(
+            SendChannel::of(&[usable_channel()], true),
+            SendChannel::Splicing(UnlockedSplice::Negotiating)
+        );
+        assert_eq!(SendChannel::of(&[], true), SendChannel::None);
+        assert_eq!(SendChannel::of(&[offline()], true), SendChannel::Offline);
+        assert_eq!(SendChannel::of(&[opening()], true), SendChannel::Unusable);
     }
 
     #[test]
@@ -1593,5 +1648,81 @@ pub(crate) mod tests {
             let unread = block_on(make(&kv, &node, ID, request)).unwrap_err();
             assert!(matches!(unread.reason(), OnchainSendReason::Unread(_)));
         }
+    }
+
+    #[test]
+    fn another_negotiating_send_holds_back_a_new_send_until_it_has_a_round_or_settles() {
+        const OTHER_ID: OnchainSendId = OnchainSendId([0xcd; 32]);
+        let (_, kv) = store();
+        let node = FakeNode::usable();
+        block_on(make(&kv, &node, OTHER_ID, request())).unwrap();
+        let (_, other_splice) = node.asked()[0].clone();
+        node.set(|fake| {
+            fake.ldk.channels = vec![usable_channel()];
+            fake.ldk.pending.clear();
+        });
+        let blocked = block_on(make(&kv, &node, ID, request())).unwrap_err();
+        assert_eq!(blocked.kind(), ErrorKind::State);
+        assert!(matches!(
+            blocked.reason(),
+            OnchainSendReason::Refused(Refused::SpliceUnlocked(UnlockedSplice::Negotiating))
+        ));
+        assert_eq!(block_on(kv.onchain_send(ID)).unwrap(), None);
+        assert_eq!(node.asked().len(), 1);
+
+        node.set(|fake| fake.ldk.rounds = vec![(other_splice, round(7, Undecided))]);
+        block_on(make(&kv, &node, ID, request())).unwrap();
+        assert_eq!(node.asked().len(), 2);
+
+        let (_, kv) = store();
+        let node = FakeNode::usable();
+        block_on(begin_unasked(&kv, OTHER_ID, request(), ESTIMATE));
+        block_on(make(&kv, &node, ID, request())).unwrap();
+        assert_eq!(
+            read(&kv, OTHER_ID).recorded,
+            Recorded::Failed(OnchainSendFailure::Interrupted)
+        );
+        assert_eq!(node.asked().len(), 1);
+    }
+
+    #[test]
+    fn a_negotiating_splice_in_record_holds_back_a_send_but_not_a_repeat() {
+        let (_, kv) = store();
+        let node = FakeNode::usable();
+        let splice_in = crate::kv::SpliceInRecord {
+            user_splice_id: UserSpliceId(55),
+            rate: ESTIMATE,
+            contribution: None,
+            state: SpliceInRecordState::Negotiating,
+        };
+        block_on(kv.write_splice_in(&splice_in)).unwrap();
+
+        let blocked = block_on(make(&kv, &node, ID, request())).unwrap_err();
+        assert!(matches!(
+            blocked.reason(),
+            OnchainSendReason::Refused(Refused::SpliceUnlocked(UnlockedSplice::Negotiating))
+        ));
+        assert_eq!(block_on(kv.onchain_send(ID)).unwrap(), None);
+
+        let signed = crate::kv::SpliceInRecord {
+            state: SpliceInRecordState::Signed {
+                txid: <Txid as ldk_node::bitcoin::hashes::Hash>::from_byte_array([0x11; 32]),
+            },
+            ..splice_in
+        };
+        block_on(kv.write_splice_in(&signed)).unwrap();
+        block_on(make(&kv, &node, ID, request())).unwrap();
+
+        block_on(kv.write_splice_in(&splice_in)).unwrap();
+        let repeat = block_on(make(&kv, &node, ID, request())).unwrap_err();
+        assert!(matches!(
+            repeat.reason(),
+            OnchainSendReason::Underway { .. }
+        ));
+        let other_req = block_on(make(&kv, &node, ID, other())).unwrap_err();
+        assert!(matches!(
+            other_req.reason(),
+            OnchainSendReason::OtherRequest { .. }
+        ));
     }
 }

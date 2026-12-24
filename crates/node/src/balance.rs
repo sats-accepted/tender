@@ -32,6 +32,7 @@ use crate::Wallet;
 use crate::channels::closing;
 use crate::kv::{KvError, SpliceInRecord, SpliceInRecordState, SpliceInRecords};
 use crate::locks::held_coins;
+use crate::onchain_sends::has_unrounded_send;
 use crate::splice_in::{self, SpliceInConfig, candidate_signed, reported_round};
 
 #[derive(Debug, thiserror::Error)]
@@ -511,6 +512,7 @@ fn report(
     stuck_send_after: StuckSendAfter,
     funding_fee_rate: FeeRate,
     splice_records: &SpliceInRecords,
+    has_negotiating_send: bool,
     config: SpliceInConfig,
 ) -> BalanceReport {
     let Sample {
@@ -559,7 +561,12 @@ fn report(
         &splice_records.records,
     );
     live_splice_ins.extend(locked.negotiating);
-    let (channel, _) = splice_in::channel_state(config.lsp, channels, &splice_records.records);
+    let (channel, _) = splice_in::channel_state(
+        config.lsp,
+        channels,
+        &splice_records.records,
+        has_negotiating_send,
+    );
     let bid = Bid::resolve(None, funding_fee_rate, config.max_onchain_fee_rate);
 
     let computed = compute_balance(BalanceSnapshot {
@@ -592,6 +599,7 @@ struct NodeBalanceSnapshot {
     sample: Sample,
     sends: Vec<SendInFlight<PaymentHash>>,
     funding_fee_rate: FeeRate,
+    has_negotiating_send: bool,
     synced: WalletSyncTimes,
 }
 
@@ -601,12 +609,20 @@ impl Wallet {
     ///
     /// # Errors
     ///
-    /// Reading `tender / splice_ins` fails, or the runtime shuts down.
+    /// Reading `tender / splice_ins` or `tender / onchain_payments` fails, or the runtime shuts
+    /// down.
     pub async fn balance(&self) -> Result<BalanceReport, BalanceError> {
-        // Node before KV: a newly started splice's record is written before LDK creates its candidate.
+        let negotiating_sends = self.kv.negotiating_onchain_sends(None).await?;
+        // Node before splice_ins KV: a newly started splice-in's record is written before LDK
+        // creates its candidate.
         let hand_offs = self.hand_offs.clone();
         let snapshot = self
             .blocking(move |node| {
+                // Check round existence before reading channels so a round created between the two
+                // shows in one of them.
+                let has_negotiating_send = has_unrounded_send(&negotiating_sends, |splice| {
+                    !node.splice_out_rounds(vec![splice]).is_empty()
+                });
                 let sample = settled_sample(node);
                 let sends = sends(
                     &sample.channels,
@@ -620,6 +636,7 @@ impl Wallet {
                     sample,
                     sends,
                     funding_fee_rate,
+                    has_negotiating_send,
                     synced: WalletSyncTimes {
                         lightning: status
                             .latest_lightning_wallet_sync_timestamp
@@ -646,6 +663,7 @@ impl Wallet {
                 self.hand_offs.stuck_after(),
                 snapshot.funding_fee_rate,
                 &splice_records,
+                snapshot.has_negotiating_send,
                 config,
             )
         })
@@ -716,6 +734,7 @@ mod tests {
             StuckSendAfter::default(),
             funding_fee_rate,
             splice_records,
+            false,
             config,
         )
     }
@@ -1337,6 +1356,7 @@ mod tests {
                 StuckSendAfter::default(),
                 FeeRate::from_sat_per_kwu(500),
                 &SpliceInRecords::default(),
+                false,
                 config(),
             )
         }
@@ -1882,6 +1902,7 @@ mod tests {
             StuckSendAfter::default(),
             FeeRate::from_sat_per_kwu(500),
             splice_records,
+            false,
             config(),
         )
     }
@@ -2114,6 +2135,7 @@ mod tests {
             StuckSendAfter::default(),
             FeeRate::from_sat_per_kwu(500),
             &records,
+            false,
             config(),
         );
         assert_eq!(
@@ -2143,5 +2165,70 @@ mod tests {
             .kind(),
             ErrorKind::Internal
         );
+    }
+
+    #[test]
+    fn an_onchain_send_puts_confirmed_coins_in_waiting_without_uncounted() {
+        let coin = confirmed_utxo(1, 50_000, false);
+        let sample = Sample {
+            channels: vec![open_channel(1, 100_000_000)],
+            changed: BTreeSet::new(),
+            unspent: vec![coin.clone()],
+            held: Vec::new(),
+            balances: balances(Vec::new()),
+            tip: TIP,
+        };
+        let from_record = super::report(
+            &sample,
+            Vec::new(),
+            StuckSendAfter::default(),
+            FeeRate::from_sat_per_kwu(500),
+            &SpliceInRecords::default(),
+            true,
+            config(),
+        );
+        assert_eq!(
+            from_record.pending,
+            [PendingPart::Waiting {
+                amount: Msat(50_000_000),
+            }]
+        );
+        assert!(!from_record.uncounted);
+
+        let splice_out_candidate = SpliceCandidate {
+            contribution: Some(SpliceContribution {
+                parameters: SpliceParameters::Out { outputs: vec![] },
+                estimated_fee_sats: 400,
+                feerate_sat_per_kwu: 500,
+                user_splice_id: Some(UserSpliceId(9)),
+            }),
+            status: SpliceCandidateStatus::Negotiated {
+                txid: Txid::from_byte_array([0xee; 32]),
+                new_channel_value_satoshis: 60_000,
+            },
+        };
+        let with_candidate = ChannelDetails {
+            splice_details: Some(SpliceDetails {
+                candidates: vec![splice_out_candidate],
+                confirmed_candidate: None,
+                received_splice_locked_txid: None,
+            }),
+            ..open_channel(1, 100_000_000)
+        };
+        let from_ldk = report(
+            &[with_candidate],
+            &balances(Vec::new()),
+            &[coin],
+            FeeRate::from_sat_per_kwu(500),
+            &SpliceInRecords::default(),
+            config(),
+        );
+        assert_eq!(
+            from_ldk.pending,
+            [PendingPart::Waiting {
+                amount: Msat(50_000_000),
+            }]
+        );
+        assert!(!from_ldk.uncounted);
     }
 }

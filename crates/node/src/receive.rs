@@ -901,6 +901,56 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_receive_needing_inbound_is_refused_while_a_splice_out_is_unlocked() {
+        use ldk_node::bitcoin::hashes::Hash as _;
+        use tender_core::balance::SignedSplice;
+
+        let txid = Txid::from_byte_array([0x99; 32]);
+        let candidate = |status| ldk_node::SpliceCandidate {
+            contribution: Some(ldk_node::SpliceContribution {
+                parameters: ldk_node::SpliceParameters::Out { outputs: vec![] },
+                estimated_fee_sats: 400,
+                feerate_sat_per_kwu: 500,
+                user_splice_id: Some(ldk_node::UserSpliceId(7)),
+            }),
+            status,
+        };
+        for (status, expected) in [
+            (
+                SpliceCandidateStatus::WaitingOnQuiescence,
+                UnlockedSplice::Negotiating,
+            ),
+            (
+                SpliceCandidateStatus::Negotiated {
+                    txid,
+                    new_channel_value_satoshis: 60_000,
+                },
+                UnlockedSplice::Signed(SignedSplice {
+                    txid,
+                    confirmations: 0,
+                }),
+            ),
+        ] {
+            let channel = ChannelDetails {
+                inbound_capacity_msat: 50_000,
+                inbound_htlc_maximum_msat: Some(50_000),
+                splice_details: Some(splice(vec![candidate(status)])),
+                ..usable_channel()
+            };
+            assert_eq!(
+                routed(Msat(50_000), std::slice::from_ref(&channel)).unwrap(),
+                Route::Channel
+            );
+            let refused = routed(Msat(50_001), &[channel]).unwrap_err();
+            assert!(matches!(
+                refused,
+                ReceiveError::SpliceUnlocked { amount, splice }
+                    if amount == Msat(50_001) && splice == expected
+            ));
+        }
+    }
+
     fn any_rate() -> impl Strategy<Value = u32> {
         prop_oneof![0..50_000_u32, any::<u32>(), Just(0), Just(u32::MAX)]
     }

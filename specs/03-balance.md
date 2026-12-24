@@ -718,12 +718,14 @@ can already read the deposit and raise its `splice_in_held` or
   while LDK has a splice of it pending, a listed channel holds a waiting or
   negotiating candidate under any of its ids, or a round of it is not dead.
   That holds for the moment between the wallet handling a failure and LDK
-  dropping its event, and after a reorg deeper than 6 blocks. Whether a splice of
-  the wallet's is unlocked comes from LDK's pending splices. For
-  `waiting` coins, the start of a splice-in and a send's `409`, an in-flight
-  `negotiating` record counts too. For a receive's `409` it does not: a buy
-  excludes the start of a splice, so no record precedes its splice there,
-  and one that outlived its splice would refuse receives for nothing.
+  dropping its event, and after a reorg deeper than 6 blocks. Whether a splice
+  of the wallet's is unlocked comes from LDK's pending splices. For `waiting`
+  coins, the start of a splice-in and a send's `409`, an in-flight
+  `negotiating` record counts too (a send's record, until a round exists for
+  its current `user_splice_id`; LDK's pending splices are read after that).
+  For a receive's `409` it does not: a buy excludes the start of a splice, so no
+  record precedes its splice there, and one that outlived its splice would
+  refuse receives for nothing.
 - At start, under exclusive startup ownership before the wallet serves
   requests (spec 04) and once it has handled the events LDK Node queued
   before the stop, the wallet reconciles its records with the channel's

@@ -31,6 +31,7 @@ use crate::invoices::bought_open;
 use crate::kv::{
     self, KvError, KvStore, RecordedContribution, SpliceInRecord, SpliceInRecordState,
 };
+use crate::onchain_sends::{SettleError, ask_blocking, has_unrounded_send, splices_on_node};
 use crate::slot::{SpliceSlot, Starting, Starts};
 
 /// Why a splice-in failed.
@@ -150,6 +151,8 @@ pub enum SpliceInError {
         #[source]
         source: JoinError,
     },
+    #[error("settling open sends on chain before deciding on a splice-in")]
+    SettleOnchainSends(#[source] SettleError),
     #[error("snapshotting LDK node state for LSP {lsp}: task did not finish")]
     Snapshot {
         lsp: PublicKey,
@@ -184,6 +187,7 @@ impl From<&ChannelDetails> for ChannelTarget {
 
 struct NodeSnapshot {
     channels: Vec<ChannelDetails>,
+    has_negotiating_send: bool,
     unspent: Vec<UnspentOutput>,
     funding_fee_rate: FeeRate,
     /// LDK's best block, which can trail the one `unspent` is synced to.
@@ -207,9 +211,18 @@ impl NodeSnapshot {
     }
 }
 
-fn snapshot_node(node: &Node) -> Result<NodeSnapshot, SystemTimeError> {
+fn snapshot_node(
+    node: &Node,
+    negotiating_sends: &[UserSpliceId],
+) -> Result<NodeSnapshot, SystemTimeError> {
+    // Check round existence before reading channels so a round created between the two shows in
+    // one of them.
+    let has_negotiating_send = has_unrounded_send(negotiating_sends, |splice| {
+        !node.splice_out_rounds(vec![splice]).is_empty()
+    });
     Ok(NodeSnapshot {
         channels: node.list_channels(),
+        has_negotiating_send,
         unspent: node.onchain_payment().list_unspent(),
         funding_fee_rate: FeeRate::from_sat_per_kwu(node.funding_fee_rate().to_sat_per_kwu()),
         tip: node.status().current_best_block.height,
@@ -292,15 +305,17 @@ pub(crate) fn channel_state(
     lsp: PublicKey,
     channels: &[ChannelDetails],
     records: &[SpliceInRecord],
+    has_negotiating_send: bool,
 ) -> (CoreChannel, Option<ChannelTarget>) {
     let Some(channel) = channels.iter().find(|channel| {
         channel.counterparty.node_id == lsp && ChannelState::from(*channel) == ChannelState::Usable
     }) else {
         return (CoreChannel::Unavailable, None);
     };
-    let negotiating = records
-        .iter()
-        .any(|record| matches!(record.state, SpliceInRecordState::Negotiating));
+    let negotiating = has_negotiating_send
+        || records
+            .iter()
+            .any(|record| matches!(record.state, SpliceInRecordState::Negotiating));
     if has_wallet_splice(channel) || negotiating {
         return (CoreChannel::Busy, None);
     }
@@ -429,7 +444,12 @@ async fn decide_on(
     last_hold: &mut LastHold<OutPoint>,
 ) -> Result<Decided, SpliceInError> {
     let records = kv.list_splice_ins().await?.records;
-    let (channel, target) = channel_state(config.lsp, &snapshot.channels, &records);
+    let (channel, target) = channel_state(
+        config.lsp,
+        &snapshot.channels,
+        &records,
+        snapshot.has_negotiating_send,
+    );
     let coins = confirmed_unreserved_coins(&snapshot.unspent);
     let bid = Bid::resolve(None, snapshot.funding_fee_rate, config.max_onchain_fee_rate);
     let decision = decide(
@@ -588,10 +608,22 @@ async fn due_with(
     })
 }
 
-async fn snapshot(node: &Arc<Node>, lsp: PublicKey) -> Result<NodeSnapshot, SpliceInError> {
+async fn snapshot(
+    node: &Arc<Node>,
+    kv: &KvStore,
+    lsp: PublicKey,
+) -> Result<NodeSnapshot, SpliceInError> {
+    let node_for_ask = Arc::clone(node);
+    let negotiating_sends = kv
+        .settle_other_negotiating_onchain_sends(
+            None,
+            ask_blocking(move |ids| splices_on_node(&node_for_ask, ids)),
+        )
+        .await
+        .map_err(SpliceInError::SettleOnchainSends)?;
     let node = Arc::clone(node);
     Handle::current()
-        .spawn_blocking(move || snapshot_node(&node))
+        .spawn_blocking(move || snapshot_node(&node, &negotiating_sends))
         .await
         .map_err(|source| SpliceInError::Snapshot { lsp, source })?
         .map_err(SpliceInError::Clock)
@@ -604,7 +636,7 @@ pub(crate) async fn drive(
     kv: &KvStore,
     driver: &mut Driver,
 ) -> Result<Option<SpliceInEvent>, SpliceInError> {
-    let decided_on = snapshot(node, driver.config.lsp).await?;
+    let decided_on = snapshot(node, kv, driver.config.lsp).await?;
     match due_with(kv, &decided_on, driver).await? {
         (None, event) => Ok(event),
         (Some(starting), _) => start(node, kv, driver, starting).await,
@@ -618,7 +650,7 @@ pub(crate) async fn start(
     driver: &mut Driver,
     _starting: Starting,
 ) -> Result<Option<SpliceInEvent>, SpliceInError> {
-    let snapshot = snapshot(node, driver.config.lsp).await?;
+    let snapshot = snapshot(node, kv, driver.config.lsp).await?;
     let node_for_splice = Arc::clone(node);
     drive_with(
         kv,
@@ -1199,6 +1231,7 @@ pub(crate) mod tests {
             tip: 100,
             now: NOW,
             channels: vec![usable_channel()],
+            has_negotiating_send: false,
             unspent: vec![small, large.clone(), locked, unconfirmed],
             funding_fee_rate: rate,
         };
@@ -1284,6 +1317,7 @@ pub(crate) mod tests {
             tip: 100,
             now: NOW,
             channels,
+            has_negotiating_send: false,
             unspent,
             funding_fee_rate: FeeRate::from_sat_per_kwu(kwu),
         }
@@ -1527,6 +1561,7 @@ pub(crate) mod tests {
             tip: 100,
             now: NOW,
             channels: vec![usable_channel()],
+            has_negotiating_send: false,
             unspent: vec![confirmed_utxo(1, 50_000, false)],
             funding_fee_rate: rate,
         };
@@ -1586,6 +1621,7 @@ pub(crate) mod tests {
             tip: 100,
             now: NOW,
             channels: vec![usable_channel()],
+            has_negotiating_send: false,
             unspent: vec![confirmed_utxo(1, 50_000, false)],
             funding_fee_rate: FeeRate::from_sat_per_kwu(500),
         };
@@ -1621,6 +1657,7 @@ pub(crate) mod tests {
             tip: 100,
             now: NOW,
             channels: vec![usable_channel()],
+            has_negotiating_send: false,
             unspent: vec![confirmed_utxo(0, 50_000, false)],
             funding_fee_rate: FeeRate::from_sat_per_kwu(500),
         };
@@ -1694,7 +1731,7 @@ pub(crate) mod tests {
             kv.write_splice_in(&orphan).await.unwrap();
             let before = kv.list_splice_ins().await.unwrap().records;
             assert_eq!(
-                channel_state(lsp(), &[usable_channel()], &before),
+                channel_state(lsp(), &[usable_channel()], &before, false),
                 (CoreChannel::Busy, None)
             );
 
@@ -1716,7 +1753,7 @@ pub(crate) mod tests {
             kv.remove_splice_in(live_id).await.unwrap();
             let after = kv.list_splice_ins().await.unwrap().records;
             assert!(matches!(
-                channel_state(lsp(), &[usable_channel()], &after),
+                channel_state(lsp(), &[usable_channel()], &after, false),
                 (CoreChannel::Ready, Some(_))
             ));
         });
@@ -2056,7 +2093,7 @@ pub(crate) mod tests {
             ..usable_channel()
         };
         assert!(matches!(
-            channel_state(lsp(), &[lsp_only], &[]),
+            channel_state(lsp(), &[lsp_only], &[], false),
             (CoreChannel::Ready, Some(_))
         ));
 
@@ -2079,7 +2116,7 @@ pub(crate) mod tests {
             ..usable_channel()
         };
         assert_eq!(
-            channel_state(lsp(), &[wallet_splice], &[]),
+            channel_state(lsp(), &[wallet_splice], &[], false),
             (CoreChannel::Busy, None)
         );
     }
@@ -2360,6 +2397,7 @@ pub(crate) mod tests {
             tip: 100,
             now: NOW,
             channels: vec![usable_channel()],
+            has_negotiating_send: false,
             unspent: Vec::new(),
             funding_fee_rate: FeeRate::from(SatPerVb::new(2).unwrap()),
         };
@@ -2497,5 +2535,45 @@ pub(crate) mod tests {
             );
             assert_eq!(kv.read_splice_in(discarded_id).await.unwrap(), None);
         });
+    }
+
+    #[test]
+    fn a_negotiating_onchain_send_holds_back_a_splice_in_and_emits_no_fee_hold() {
+        assert_eq!(
+            channel_state(lsp(), &[usable_channel()], &[], true),
+            (CoreChannel::Busy, None)
+        );
+        assert_eq!(
+            channel_state(lsp(), &[], &[], true),
+            (CoreChannel::Unavailable, None)
+        );
+
+        let kv = KvStore::in_memory();
+        let mut last_hold = LastHold::default();
+        let blocked = NodeSnapshot {
+            has_negotiating_send: true,
+            ..due_snapshot()
+        };
+        block_on(async {
+            assert_eq!(
+                drive_held(&kv, config(), blocked, &mut last_hold).await,
+                None
+            );
+            let small_blocked = NodeSnapshot {
+                has_negotiating_send: true,
+                ..held_snapshot(
+                    vec![usable_channel()],
+                    vec![confirmed_utxo(0, 600, false)],
+                    253,
+                )
+            };
+            assert_eq!(
+                drive_held(&kv, config(), small_blocked, &mut last_hold).await,
+                None
+            );
+            assert!(starts_at(&kv, 100).await);
+        });
+        assert!(has_unrounded_send(&[UserSpliceId(1)], |_| false));
+        assert!(!has_unrounded_send(&[UserSpliceId(1)], |_| true));
     }
 }

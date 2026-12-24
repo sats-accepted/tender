@@ -35,8 +35,8 @@ use crate::kv::{
 use crate::slot::Starting;
 use crate::splice_in::next_user_splice_id;
 use crate::splice_out::{
-    OnchainSendError, OnchainSendReason, Patience, SpliceOut, SpliceOutNode, asking, blocking,
-    decide, stopped,
+    Negotiating, OnchainSendError, OnchainSendReason, Patience, SpliceOut, SpliceOutNode, asking,
+    blocking, decide, stopped,
 };
 
 /// A send on chain, by the 32 bytes its client chose.
@@ -263,11 +263,12 @@ impl<N: SpliceOutNode> Cleared<N> {
     pub(crate) async fn decide(
         self,
         limit: MaxOnchainFeeRate,
+        negotiating: Negotiating,
     ) -> Result<Decided<N>, OnchainSendError> {
         let id = self.held.id;
         let node = self.node.clone();
         blocking(&node, move |node| {
-            match decide(node, &self.request, limit) {
+            match decide(node, &self.request, limit, &negotiating) {
                 Err(reason) => Err(OnchainSendError::new(id, reason)),
                 Ok((estimate, splice_out)) => Ok(Decided {
                     cleared: self,
@@ -1367,6 +1368,59 @@ impl KvStore {
         Ok(())
     }
 
+    /// Current `user_splice_id` of every open send other than `skip` whose record is still
+    /// `Negotiating`, without settling or failing on undecodable records.
+    pub(crate) async fn negotiating_onchain_sends(
+        &self,
+        skip: Option<OnchainSendId>,
+    ) -> Result<Vec<UserSpliceId>, KvError> {
+        let mut negotiating = Vec::new();
+        for id in self.onchain_sends.open() {
+            if skip == Some(id) {
+                continue;
+            }
+            let held = self.onchain_sends.lock(id).await;
+            if let Stored::Send(send) = self.stored_onchain_send(&held).await?
+                && send.recorded == Recorded::Negotiating
+            {
+                negotiating.push(send.attempt.user_splice_id);
+            }
+        }
+        Ok(negotiating)
+    }
+
+    /// Settles every open send other than `skip`, returning the current `user_splice_id` of each
+    /// one that remains `Negotiating`.
+    pub(crate) async fn settle_other_negotiating_onchain_sends<E: From<KvError>, F>(
+        &self,
+        skip: Option<OnchainSendId>,
+        ask: impl Fn(OnchainSendId, Vec<UserSpliceId>) -> F,
+    ) -> Result<Vec<UserSpliceId>, E>
+    where
+        F: Future<Output = Result<Splices, E>>,
+    {
+        let mut negotiating = Vec::new();
+        for id in self.onchain_sends.open() {
+            if skip == Some(id) {
+                continue;
+            }
+            let held = self.onchain_sends.lock(id).await;
+            match self.stored_onchain_send(&held).await? {
+                Stored::Missing => self.onchain_sends.set_open(&held, false),
+                Stored::Unreadable => {}
+                Stored::Send(send) => {
+                    let (settled, _) = self
+                        .settle_held_send(&held, *send, None, Queued::SinceTheStart, &ask)
+                        .await?;
+                    if settled.recorded == Recorded::Negotiating {
+                        negotiating.push(settled.attempt.user_splice_id);
+                    }
+                }
+            }
+        }
+        Ok(negotiating)
+    }
+
     /// Settles every readable send at start, in any state: a round of one that failed, or an
     /// unrecorded one of one that is signed, can confirm too.
     async fn settle_every_onchain_send<E: From<KvError>, F>(
@@ -1690,6 +1744,16 @@ fn read_splices(
         pending,
         rounds,
     }
+}
+
+/// Whether any `negotiating` send's current attempt still has no round in LDK Node's watch.
+/// Callers check this before reading LDK's listed channels so a round created in between shows in
+/// one of the two reads (spec 03, Records and restarts).
+pub(crate) fn has_unrounded_send(
+    negotiating_sends: &[UserSpliceId],
+    mut has_round: impl FnMut(UserSpliceId) -> bool,
+) -> bool {
+    negotiating_sends.iter().any(|&splice| !has_round(splice))
 }
 
 /// Asks `node` about the splices of a send, given the ids of all its attempts. Blocks.

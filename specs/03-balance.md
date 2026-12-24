@@ -785,11 +785,11 @@ can already read the deposit and raise its `splice_in_held` or
 
 - `tender address` prints a new address.
 - `tender pay <destination> [amount | all] [--fee-rate <sat/vB>
-  [--below-estimate]]` takes a
+  [--below-estimate]] [--id <id>] [--send-anyway]` takes a
   BOLT11 invoice or an address. The library parses which one it is. For an
-  address the CLI makes the send's `id`, and follows the send until it is
-  `confirming` or `failed`, printing the `txid`, the fee, and the rate
-  against the estimate.
+  address the CLI makes the send's `id` (unless `--id` is given), prints it,
+  and follows the send until it is `confirming` or `failed`, printing the
+  `txid`, the fee, and the rate against the estimate.
 - `tender bump <id> <sat/vB>` bumps a `confirming` send.
 - `tender balance` prints each pending part with its reason.
 

@@ -1,14 +1,17 @@
 //! Spec 01, The API: the CLI's valid-only domain types, converted from `tender_api` wire structs
 //! at the HTTP/SSE boundary so invalid combinations never reach logic or rendering.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
+use std::num::NonZeroU32;
 use std::str::FromStr;
 use std::time::Duration;
 
 use tender_api::time::{NotRfc3339, parse_rfc3339};
 use tender_api::{
     self as wire, EVENT_INVOICE_EXPIRED, EVENT_INVOICE_PAID, EVENT_INVOICE_PAYMENT_FAILED,
-    EVENT_LAGGED, EVENT_PAYMENT_FAILED, EVENT_PAYMENT_SUCCEEDED,
+    EVENT_LAGGED, EVENT_ONCHAIN_PAYMENT_CONFIRMED, EVENT_ONCHAIN_PAYMENT_CONFIRMING,
+    EVENT_ONCHAIN_PAYMENT_CONFLICTED, EVENT_ONCHAIN_PAYMENT_FAILED, EVENT_PAYMENT_FAILED,
+    EVENT_PAYMENT_SUCCEEDED,
 };
 use tender_core::amount::Msat;
 use tender_core::balance::{PendingPart, SignedSplice};
@@ -80,6 +83,32 @@ pub enum InvalidResponse {
         payment_hash: String,
         state: &'static str,
     },
+    #[error("on-chain payment {id} is {state} with {confirmations} confirmations, expected 0")]
+    OnchainConfirmationsNonZero {
+        id: String,
+        state: &'static str,
+        confirmations: u32,
+    },
+    #[error("on-chain payment {id} is confirmed with zero confirmations")]
+    OnchainConfirmedZeroConfirmations { id: String },
+    #[error("on-chain payment {id} has an empty address")]
+    OnchainEmptyAddress { id: String },
+    #[error("on-chain payment {id} is failed without a failure object")]
+    OnchainFailedMissingFailure { id: String },
+    #[error("on-chain payment has invalid id {id:?}")]
+    OnchainInvalidId { id: String },
+    #[error("on-chain payment {id} has zero {field}")]
+    OnchainInvalidRate { id: String, field: &'static str },
+    #[error("on-chain payment {id} is {state} yet carries a failure")]
+    OnchainNonFailedWithFailure { id: String, state: &'static str },
+    #[error("on-chain payment {id} is {state} without confirmations")]
+    OnchainSignedMissingConfirmations { id: String, state: &'static str },
+    #[error("on-chain payment {id} is {state} without a fee_msat field")]
+    OnchainSignedMissingFee { id: String, state: &'static str },
+    #[error("on-chain payment {id} is {state} without a non-empty txid")]
+    OnchainSignedMissingTxid { id: String, state: &'static str },
+    #[error("on-chain payment {id} is {state} yet carries signed fields")]
+    OnchainUnsignedWithSignedFields { id: String, state: &'static str },
     #[error("invoice {payment_hash} is paid without received_msat and withheld_msat")]
     PaidMissingAmounts { payment_hash: String },
     #[error(
@@ -126,6 +155,81 @@ impl FromStr for PaymentHash {
 impl fmt::Display for PaymentHash {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
+    }
+}
+
+/// An on-chain payment id as the API writes it: 64 lowercase hex digits.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OnchainSendId(String);
+
+/// Text that is not 64 lowercase hex digits.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[error("expected 64 lowercase hex characters")]
+pub struct NotOnchainSendId;
+
+impl OnchainSendId {
+    /// Generates a new random 32-byte id from OS entropy.
+    pub fn random() -> Result<Self, getrandom::Error> {
+        let mut bytes = [0_u8; 32];
+        getrandom::fill(&mut bytes)?;
+        let hex = bytes
+            .iter()
+            .fold(String::with_capacity(64), |mut hex, byte| {
+                let _ = write!(hex, "{byte:02x}");
+                hex
+            });
+        Ok(Self(hex))
+    }
+}
+
+impl FromStr for OnchainSendId {
+    type Err = NotOnchainSendId;
+
+    fn from_str(text: &str) -> Result<Self, NotOnchainSendId> {
+        tender_api::hex::bytes32(text)
+            .map(|_| Self(text.to_string()))
+            .ok_or(NotOnchainSendId)
+    }
+}
+
+impl fmt::Display for OnchainSendId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// What amount an on-chain send asks for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OnchainAmount {
+    All,
+    Exact(Msat),
+}
+
+/// A named on-chain fee rate, optionally allowed below the current estimate.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OnchainFeeRate {
+    pub sat_per_vb: u64,
+    pub below_estimate: bool,
+}
+
+/// Outgoing on-chain send parameters.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OnchainPaymentRequest {
+    pub id: OnchainSendId,
+    pub address: String,
+    pub amount: OnchainAmount,
+    pub fee_rate: Option<OnchainFeeRate>,
+    pub send_anyway: bool,
+}
+
+impl fmt::Display for OnchainPaymentRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.amount {
+            OnchainAmount::All => write!(f, "pay {} all (id {})", self.address, self.id),
+            OnchainAmount::Exact(amount) => {
+                write!(f, "pay {} {amount} (id {})", self.address, self.id)
+            }
+        }
     }
 }
 
@@ -723,6 +827,214 @@ impl TryFrom<wire::Payment> for Payment {
     }
 }
 
+/// State of an on-chain payment as the daemon reported it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum OnchainPaymentState {
+    Confirmed {
+        txid: String,
+        fee: Option<Msat>,
+        confirmations: NonZeroU32,
+    },
+    Confirming {
+        txid: String,
+        fee: Option<Msat>,
+    },
+    Conflicted {
+        txid: String,
+        fee: Option<Msat>,
+    },
+    Failed {
+        failure: Failure,
+    },
+    Negotiating,
+}
+
+/// A validated on-chain payment resource from the daemon.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OnchainPayment {
+    pub id: OnchainSendId,
+    pub address: String,
+    pub amount: Option<Msat>,
+    pub fee_rate: SatPerVb,
+    pub estimate: SatPerVb,
+    pub state: OnchainPaymentState,
+}
+
+fn signed_onchain_fields(
+    id: &str,
+    state: &'static str,
+    txid: Option<String>,
+    fee_msat: wire::Fee,
+    confirmations: Option<u32>,
+    failure: Option<&wire::Failure>,
+) -> Result<(String, Option<Msat>, u32), InvalidResponse> {
+    if failure.is_some() {
+        return Err(InvalidResponse::OnchainNonFailedWithFailure {
+            id: id.to_string(),
+            state,
+        });
+    }
+    let txid = txid.filter(|txid| !txid.is_empty()).ok_or_else(|| {
+        InvalidResponse::OnchainSignedMissingTxid {
+            id: id.to_string(),
+            state,
+        }
+    })?;
+    let fee = match fee_msat {
+        wire::Fee::Known(fee) => Some(fee.0),
+        wire::Fee::NotYet => {
+            return Err(InvalidResponse::OnchainSignedMissingFee {
+                id: id.to_string(),
+                state,
+            });
+        }
+        wire::Fee::Unknown => None,
+    };
+    let confirmations =
+        confirmations.ok_or_else(|| InvalidResponse::OnchainSignedMissingConfirmations {
+            id: id.to_string(),
+            state,
+        })?;
+    Ok((txid, fee, confirmations))
+}
+
+fn onchain_state_from_wire(
+    id: String,
+    state: wire::OnchainPaymentState,
+    txid: Option<String>,
+    fee_msat: wire::Fee,
+    confirmations: Option<u32>,
+    failure: Option<wire::Failure>,
+) -> Result<OnchainPaymentState, InvalidResponse> {
+    match state {
+        wire::OnchainPaymentState::Confirmed => {
+            let (txid, fee, confirmations) = signed_onchain_fields(
+                &id,
+                "confirmed",
+                txid,
+                fee_msat,
+                confirmations,
+                failure.as_ref(),
+            )?;
+            let confirmations = NonZeroU32::new(confirmations)
+                .ok_or(InvalidResponse::OnchainConfirmedZeroConfirmations { id })?;
+            Ok(OnchainPaymentState::Confirmed {
+                txid,
+                fee,
+                confirmations,
+            })
+        }
+        wire::OnchainPaymentState::Confirming => {
+            let (txid, fee, confirmations) = signed_onchain_fields(
+                &id,
+                "confirming",
+                txid,
+                fee_msat,
+                confirmations,
+                failure.as_ref(),
+            )?;
+            if confirmations != 0 {
+                return Err(InvalidResponse::OnchainConfirmationsNonZero {
+                    id,
+                    state: "confirming",
+                    confirmations,
+                });
+            }
+            Ok(OnchainPaymentState::Confirming { txid, fee })
+        }
+        wire::OnchainPaymentState::Conflicted => {
+            let (txid, fee, confirmations) = signed_onchain_fields(
+                &id,
+                "conflicted",
+                txid,
+                fee_msat,
+                confirmations,
+                failure.as_ref(),
+            )?;
+            if confirmations != 0 {
+                return Err(InvalidResponse::OnchainConfirmationsNonZero {
+                    id,
+                    state: "conflicted",
+                    confirmations,
+                });
+            }
+            Ok(OnchainPaymentState::Conflicted { txid, fee })
+        }
+        wire::OnchainPaymentState::Failed => {
+            if txid.is_some() || !fee_msat.is_not_yet() || confirmations.is_some() {
+                return Err(InvalidResponse::OnchainUnsignedWithSignedFields {
+                    id,
+                    state: "failed",
+                });
+            }
+            let failure = failure.ok_or(InvalidResponse::OnchainFailedMissingFailure { id })?;
+            Ok(OnchainPaymentState::Failed {
+                failure: Failure::try_from(failure)?,
+            })
+        }
+        wire::OnchainPaymentState::Negotiating => {
+            if txid.is_some() || !fee_msat.is_not_yet() || confirmations.is_some() {
+                return Err(InvalidResponse::OnchainUnsignedWithSignedFields {
+                    id,
+                    state: "negotiating",
+                });
+            }
+            if failure.is_some() {
+                return Err(InvalidResponse::OnchainNonFailedWithFailure {
+                    id,
+                    state: "negotiating",
+                });
+            }
+            Ok(OnchainPaymentState::Negotiating)
+        }
+    }
+}
+
+impl TryFrom<wire::OnchainPayment> for OnchainPayment {
+    type Error = InvalidResponse;
+
+    fn try_from(payment: wire::OnchainPayment) -> Result<Self, Self::Error> {
+        let id =
+            payment
+                .id
+                .parse::<OnchainSendId>()
+                .map_err(|_| InvalidResponse::OnchainInvalidId {
+                    id: payment.id.clone(),
+                })?;
+        if payment.address.is_empty() {
+            return Err(InvalidResponse::OnchainEmptyAddress { id: payment.id });
+        }
+        let fee_rate = SatPerVb::new(payment.fee_rate_sat_per_vb).map_err(|_| {
+            InvalidResponse::OnchainInvalidRate {
+                id: payment.id.clone(),
+                field: "fee_rate_sat_per_vb",
+            }
+        })?;
+        let estimate = SatPerVb::new(payment.estimate_sat_per_vb).map_err(|_| {
+            InvalidResponse::OnchainInvalidRate {
+                id: payment.id.clone(),
+                field: "estimate_sat_per_vb",
+            }
+        })?;
+        let state = onchain_state_from_wire(
+            payment.id,
+            payment.state,
+            payment.txid,
+            payment.fee_msat,
+            payment.confirmations,
+            payment.failure,
+        )?;
+        Ok(Self {
+            id,
+            address: payment.address,
+            amount: payment.amount_msat.map(|amount| amount.0),
+            fee_rate,
+            estimate,
+            state,
+        })
+    }
+}
+
 /// A validated event from the daemon's SSE stream.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum StreamEvent {
@@ -737,6 +1049,19 @@ pub enum StreamEvent {
         failure: Failure,
     },
     Lagged,
+    OnchainPaymentConfirmed {
+        path: String,
+    },
+    OnchainPaymentConfirming {
+        path: String,
+    },
+    OnchainPaymentConflicted {
+        path: String,
+    },
+    OnchainPaymentFailed {
+        path: String,
+        failure: Failure,
+    },
     /// An event type this CLI does not know, from a newer daemon.
     Other,
     PaymentFailed {
@@ -781,6 +1106,10 @@ pub fn parse_event(kind: &str, data: &str) -> Result<StreamEvent, EventError> {
         EVENT_INVOICE_EXPIRED
             | EVENT_INVOICE_PAID
             | EVENT_INVOICE_PAYMENT_FAILED
+            | EVENT_ONCHAIN_PAYMENT_CONFIRMED
+            | EVENT_ONCHAIN_PAYMENT_CONFIRMING
+            | EVENT_ONCHAIN_PAYMENT_CONFLICTED
+            | EVENT_ONCHAIN_PAYMENT_FAILED
             | EVENT_PAYMENT_FAILED
             | EVENT_PAYMENT_SUCCEEDED
     );
@@ -838,6 +1167,19 @@ pub fn parse_event(kind: &str, data: &str) -> Result<StreamEvent, EventError> {
         EVENT_INVOICE_PAYMENT_FAILED => {
             let (path, failure) = with_failure(EVENT_INVOICE_PAYMENT_FAILED, changed)?;
             Ok(StreamEvent::InvoicePaymentFailed { path, failure })
+        }
+        EVENT_ONCHAIN_PAYMENT_CONFIRMED => Ok(StreamEvent::OnchainPaymentConfirmed {
+            path: no_failure(EVENT_ONCHAIN_PAYMENT_CONFIRMED, changed)?,
+        }),
+        EVENT_ONCHAIN_PAYMENT_CONFIRMING => Ok(StreamEvent::OnchainPaymentConfirming {
+            path: no_failure(EVENT_ONCHAIN_PAYMENT_CONFIRMING, changed)?,
+        }),
+        EVENT_ONCHAIN_PAYMENT_CONFLICTED => Ok(StreamEvent::OnchainPaymentConflicted {
+            path: no_failure(EVENT_ONCHAIN_PAYMENT_CONFLICTED, changed)?,
+        }),
+        EVENT_ONCHAIN_PAYMENT_FAILED => {
+            let (path, failure) = with_failure(EVENT_ONCHAIN_PAYMENT_FAILED, changed)?;
+            Ok(StreamEvent::OnchainPaymentFailed { path, failure })
         }
         EVENT_PAYMENT_FAILED => {
             let (path, failure) = with_failure(EVENT_PAYMENT_FAILED, changed)?;
@@ -1386,5 +1728,147 @@ mod tests {
         })
         .unwrap();
         assert_eq!(addr.to_string(), "bcrt1qexample");
+    }
+
+    fn parse_onchain(extra: &str) -> Result<OnchainPayment, InvalidResponse> {
+        let id = "ab".repeat(32);
+        let raw: wire::OnchainPayment = serde_json::from_str(&format!(
+            r#"{{"id":"{id}","address":"bcrt1qexample","amount_msat":"50000000",
+            "fee_rate_sat_per_vb":2,"estimate_sat_per_vb":3,{extra}}}"#
+        ))
+        .unwrap();
+        OnchainPayment::try_from(raw)
+    }
+
+    #[test]
+    fn onchain_payment_validates_every_state_and_signed_fields() {
+        let id = "ab".repeat(32);
+        assert_eq!(
+            parse_onchain(r#""state":"negotiating""#).unwrap().state,
+            OnchainPaymentState::Negotiating
+        );
+        assert_eq!(
+            parse_onchain(
+                r#""state":"confirming","txid":"cd","fee_msat":"700000","confirmations":0"#
+            )
+            .unwrap()
+            .state,
+            OnchainPaymentState::Confirming {
+                txid: "cd".to_string(),
+                fee: Some(Msat(700_000)),
+            }
+        );
+        assert_eq!(
+            parse_onchain(r#""state":"confirmed","txid":"cd","fee_msat":null,"confirmations":2"#)
+                .unwrap()
+                .state,
+            OnchainPaymentState::Confirmed {
+                txid: "cd".to_string(),
+                fee: None,
+                confirmations: NonZeroU32::new(2).unwrap(),
+            }
+        );
+        assert_eq!(
+            parse_onchain(r#""state":"conflicted","txid":"cd","fee_msat":null,"confirmations":0"#)
+                .unwrap()
+                .state,
+            OnchainPaymentState::Conflicted {
+                txid: "cd".to_string(),
+                fee: None,
+            }
+        );
+        assert!(matches!(
+            parse_onchain(r#""state":"failed","failure":{"reason":"peer_disconnected"}"#)
+                .unwrap()
+                .state,
+            OnchainPaymentState::Failed { .. }
+        ));
+        assert_eq!(
+            parse_onchain(r#""state":"negotiating","txid":"cd""#),
+            Err(InvalidResponse::OnchainUnsignedWithSignedFields {
+                id: id.clone(),
+                state: "negotiating",
+            })
+        );
+        assert_eq!(
+            parse_onchain(r#""state":"failed""#),
+            Err(InvalidResponse::OnchainFailedMissingFailure { id: id.clone() })
+        );
+        assert_eq!(
+            parse_onchain(r#""state":"confirming","txid":"cd","confirmations":0"#),
+            Err(InvalidResponse::OnchainSignedMissingFee {
+                id: id.clone(),
+                state: "confirming",
+            })
+        );
+        assert_eq!(
+            parse_onchain(
+                r#""state":"confirming","txid":"cd","fee_msat":"700000","confirmations":1"#
+            ),
+            Err(InvalidResponse::OnchainConfirmationsNonZero {
+                id: id.clone(),
+                state: "confirming",
+                confirmations: 1,
+            })
+        );
+        assert_eq!(
+            parse_onchain(
+                r#""state":"confirmed","txid":"cd","fee_msat":"700000","confirmations":0"#
+            ),
+            Err(InvalidResponse::OnchainConfirmedZeroConfirmations { id })
+        );
+    }
+
+    #[test]
+    fn onchain_payment_events_parse_and_validate_failures() {
+        let path = format!("/onchain-payments/{}", "ab".repeat(32));
+        assert_eq!(
+            parse_event(
+                EVENT_ONCHAIN_PAYMENT_CONFIRMING,
+                &format!(r#"{{"path":"{path}"}}"#)
+            )
+            .unwrap(),
+            StreamEvent::OnchainPaymentConfirming { path: path.clone() }
+        );
+        assert_eq!(
+            parse_event(
+                EVENT_ONCHAIN_PAYMENT_CONFIRMED,
+                &format!(r#"{{"path":"{path}"}}"#)
+            )
+            .unwrap(),
+            StreamEvent::OnchainPaymentConfirmed { path: path.clone() }
+        );
+        assert_eq!(
+            parse_event(
+                EVENT_ONCHAIN_PAYMENT_CONFLICTED,
+                &format!(r#"{{"path":"{path}"}}"#)
+            )
+            .unwrap(),
+            StreamEvent::OnchainPaymentConflicted { path: path.clone() }
+        );
+        assert!(matches!(
+            parse_event(
+                EVENT_ONCHAIN_PAYMENT_FAILED,
+                &format!(r#"{{"path":"{path}","failure":{{"reason":"peer_disconnected"}}}}"#)
+            )
+            .unwrap(),
+            StreamEvent::OnchainPaymentFailed { .. }
+        ));
+        assert!(matches!(
+            parse_event(
+                EVENT_ONCHAIN_PAYMENT_FAILED,
+                &format!(r#"{{"path":"{path}"}}"#)
+            ),
+            Err(EventError::Invalid {
+                source: InvalidResponse::EventMissingFailure { .. },
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn random_onchain_send_id_round_trips_through_from_str() {
+        let id = OnchainSendId::random().unwrap();
+        assert_eq!(id.to_string().parse::<OnchainSendId>(), Ok(id));
     }
 }

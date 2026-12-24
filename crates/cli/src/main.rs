@@ -9,27 +9,32 @@ use std::convert::Infallible;
 use std::error::Error;
 use std::fmt::Display;
 use std::io::{self, Write};
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::str::FromStr;
 use std::time::{Duration, SystemTime, SystemTimeError, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
-use client::{Answer, Client, ClientError, EarlierSend, Events};
+use client::{Answer, Client, ClientError, EarlierOnchainSend, EarlierSend, Events};
 use domain::{
     Channel, ChannelState, Commitments, Failure, Funding, Invoice, InvoiceRequest, InvoiceState,
-    Payment, PaymentHash, PaymentRequest, PaymentState, StreamEvent,
+    OnchainAmount, OnchainFeeRate, OnchainPayment, OnchainPaymentRequest, OnchainPaymentState,
+    OnchainSendId, Payment, PaymentHash, PaymentRequest, PaymentState, StreamEvent,
 };
 use tender_api::default_socket;
 use tender_api::time::rfc3339;
-use tender_core::amount::Msat;
+use tender_core::amount::{Msat, Sat};
 use tender_core::balance::{
     DEFAULT_MAX_AGE_SECS, Freshness, MaxAge, PendingPart, SignedSplice, freshness,
 };
 use tender_core::closing::Unlocks;
 use tender_core::fee_limit::MaxRoutingFee;
+use tender_core::fee_rate::SatPerVb;
 use tender_core::invoice::Paid;
 use tender_core::network::Network;
 use tender_core::report::causes;
+use tender_core::scan::{Destination, Found, ScanError, destination as scan_destination};
 use tender_web::admit::Port;
 use tender_web::bridge::{self, Options, Terminal};
 use tokio::signal::unix::{Signal, SignalKind, signal};
@@ -65,6 +70,34 @@ struct Cli {
     command: Command,
 }
 
+/// Positional amount for `tender pay`: a millisatoshi integer or `all`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PayAmount {
+    All,
+    Msat(Msat),
+}
+
+#[derive(Debug, Eq, PartialEq, thiserror::Error)]
+#[error("invalid amount {text:?}: expected a millisatoshi integer or `all`")]
+struct InvalidPayAmount {
+    text: String,
+}
+
+impl FromStr for PayAmount {
+    type Err = InvalidPayAmount;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        if text == "all" {
+            return Ok(Self::All);
+        }
+        text.parse::<u64>()
+            .map(|msat| Self::Msat(Msat(msat)))
+            .map_err(|_| InvalidPayAmount {
+                text: text.to_string(),
+            })
+    }
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Print a new on-chain address
@@ -83,18 +116,33 @@ enum Command {
     Channels,
     /// Print the node's ID
     Info,
-    /// Pay a BOLT11 invoice, then follow the payment until it settles
+    /// Pay a BOLT11 invoice or an on-chain address, then follow the payment until it settles
     Pay {
-        /// The invoice as scanned or pasted: bare, behind `lightning:`, or in a BIP 321
+        /// The invoice or address as scanned or pasted: bare, behind `lightning:`, or in a BIP 321
         /// `bitcoin:` URI, in lowercase or uppercase
-        invoice: String,
-        /// The amount, in millisatoshis, for an invoice that names none
+        destination: String,
+        /// The amount in millisatoshis, or `all` to send everything on chain
+        amount: Option<PayAmount>,
+        /// The amount, in millisatoshis, for an invoice that names none (or an on-chain address)
         #[arg(long)]
         amount_msat: Option<u64>,
         /// The most to pay in routing fees, in millisatoshis [default: the daemon's, else 1% of
         /// the amount plus 50 sat]
         #[arg(long, env = "TENDER_MAX_ROUTING_FEE_MSAT")]
         max_routing_fee_msat: Option<u64>,
+        /// The on-chain fee rate, in sat/vB [default: the daemon's estimate, within its limit]
+        #[arg(long, value_name = "SAT_PER_VB")]
+        fee_rate: Option<u64>,
+        /// Allow a named `--fee-rate` below the current estimate
+        #[arg(long)]
+        below_estimate: bool,
+        /// Retry or follow an earlier on-chain send under this 64-character lowercase hex id
+        #[arg(long)]
+        id: Option<OnchainSendId>,
+        /// Send under a new id even if another open send to the same address and amount may still
+        /// confirm
+        #[arg(long)]
+        send_anyway: bool,
     },
     /// Print an invoice for an amount, then follow it until it is paid or expires
     Receive {
@@ -120,10 +168,26 @@ enum Command {
 
 #[derive(Debug, thiserror::Error)]
 enum CliError {
+    #[error("amount was given both positionally and with --amount-msat; pass it once")]
+    AmountGivenTwice,
+    #[error("--below-estimate requires --fee-rate")]
+    BelowEstimateWithoutRate,
     #[error("Ctrl-C before posting to {path}; nothing was asked of the daemon")]
     Cancelled { path: &'static str },
     #[error("reading the clock to age the balance: it is before the Unix epoch")]
     ClockBeforeEpoch(#[source] SystemTimeError),
+    #[error(
+        "another open on-chain send {existing_id} to the same address and amount may still confirm \
+         at {path}; pass --send-anyway to pay again"
+    )]
+    DuplicateOnchainSend {
+        existing_id: OnchainSendId,
+        path: String,
+        #[source]
+        refusal: Box<ClientError>,
+    },
+    #[error("reading OS entropy for the on-chain payment id")]
+    Entropy(#[source] getrandom::Error),
     #[error("invoice {path} expired unpaid")]
     Expired { path: String },
     #[error("Ctrl-C while posting {request} to {path}; whatever the daemon began goes on there")]
@@ -134,6 +198,22 @@ enum CliError {
     NoNetwork,
     #[error("no --socket is given and XDG_RUNTIME_DIR, under which it defaults, is unset")]
     NoSocket,
+    #[error("on-chain sends require an amount in millisatoshis, `all`, or a BIP 321 URI amount")]
+    OnchainAmountMissing,
+    #[error("on-chain payment {path} ({txid}) was conflicted by another confirmed transaction")]
+    OnchainConflicted { path: String, txid: String },
+    #[error("this id belongs to a different on-chain send at {path}; omit --id for a new send")]
+    OnchainIdConflict {
+        path: String,
+        #[source]
+        refusal: Box<ClientError>,
+    },
+    #[error(
+        "on-chain options (`all`, --fee-rate, --below-estimate, --id, --send-anyway) apply only to on-chain addresses"
+    )]
+    OnchainOptionForLightning,
+    #[error("on-chain payment {path} failed: {failure}")]
+    OnchainPaymentFailed { path: String, failure: Failure },
     #[error("printing {what}")]
     Output {
         what: String,
@@ -145,6 +225,8 @@ enum CliError {
         path: String,
         failure: Option<Failure>,
     },
+    #[error("--max-routing-fee-msat applies only to Lightning invoices")]
+    RoutingFeeOnChain,
     #[error(
         "the text pays payment {pays} and also names payment {sent}, which the wallet already \
          sent to at {path}; nothing was sent"
@@ -158,13 +240,24 @@ enum CliError {
     },
     #[error("stopped following {path}; it goes on in the daemon")]
     Stopped { path: String },
+    #[error("the URI asks for {asked} ({asked_msat}), which differs from the given amount {given}")]
+    UriAmountMismatch {
+        asked: Sat,
+        asked_msat: Msat,
+        given: Msat,
+    },
+    #[error("the URI asks for {asked}, which conflicts with `all`")]
+    UriAmountWithAll { asked: Sat },
 }
 
 fn print(what: impl Into<String>, line: impl Display) -> Result<(), CliError> {
-    writeln!(io::stdout(), "{line}").map_err(|source| CliError::Output {
-        what: what.into(),
-        source,
-    })
+    let mut stdout = io::stdout();
+    writeln!(stdout, "{line}")
+        .and_then(|()| stdout.flush())
+        .map_err(|source| CliError::Output {
+            what: what.into(),
+            source,
+        })
 }
 
 /// Ctrl-C from now on, so none between two steps is missed; without it, Ctrl-C ends the CLI
@@ -280,6 +373,10 @@ fn seen_invoice(event: StreamEvent, path: &str) -> Seen<Failure, InvoiceEnd> {
         StreamEvent::InvoiceExpired { .. }
         | StreamEvent::InvoicePaid { .. }
         | StreamEvent::InvoicePaymentFailed { .. }
+        | StreamEvent::OnchainPaymentConfirmed { .. }
+        | StreamEvent::OnchainPaymentConfirming { .. }
+        | StreamEvent::OnchainPaymentConflicted { .. }
+        | StreamEvent::OnchainPaymentFailed { .. }
         | StreamEvent::Other
         | StreamEvent::PaymentFailed { .. }
         | StreamEvent::PaymentSucceeded { .. } => Seen::Other,
@@ -300,6 +397,32 @@ fn seen_payment(event: StreamEvent, path: &str) -> Seen<Infallible, PaymentEnd> 
         StreamEvent::InvoiceExpired { .. }
         | StreamEvent::InvoicePaid { .. }
         | StreamEvent::InvoicePaymentFailed { .. }
+        | StreamEvent::OnchainPaymentConfirmed { .. }
+        | StreamEvent::OnchainPaymentConfirming { .. }
+        | StreamEvent::OnchainPaymentConflicted { .. }
+        | StreamEvent::OnchainPaymentFailed { .. }
+        | StreamEvent::Other
+        | StreamEvent::PaymentFailed { .. }
+        | StreamEvent::PaymentSucceeded { .. } => Seen::Other,
+    }
+}
+
+fn seen_onchain_payment(event: StreamEvent, path: &str) -> Seen<Infallible, OnchainPaymentEnd> {
+    match event {
+        StreamEvent::Lagged => Seen::Lagged,
+        StreamEvent::OnchainPaymentConfirmed { path: event_path }
+        | StreamEvent::OnchainPaymentConfirming { path: event_path }
+        | StreamEvent::OnchainPaymentConflicted { path: event_path }
+        | StreamEvent::OnchainPaymentFailed {
+            path: event_path, ..
+        } if event_path == path => Seen::Ending,
+        StreamEvent::InvoiceExpired { .. }
+        | StreamEvent::InvoicePaid { .. }
+        | StreamEvent::InvoicePaymentFailed { .. }
+        | StreamEvent::OnchainPaymentConfirmed { .. }
+        | StreamEvent::OnchainPaymentConfirming { .. }
+        | StreamEvent::OnchainPaymentConflicted { .. }
+        | StreamEvent::OnchainPaymentFailed { .. }
         | StreamEvent::Other
         | StreamEvent::PaymentFailed { .. }
         | StreamEvent::PaymentSucceeded { .. } => Seen::Other,
@@ -592,6 +715,371 @@ async fn pay(
     paid(path, end)
 }
 
+#[derive(Debug, Eq, PartialEq)]
+struct SentOnchain {
+    txid: String,
+    fee: Option<Msat>,
+    fee_rate: SatPerVb,
+    estimate: SatPerVb,
+    confirmations: Option<NonZeroU32>,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum OnchainPaymentEnd {
+    Conflicted { txid: String },
+    Failed(Failure),
+    Sent(SentOnchain),
+}
+
+fn onchain_payment_end(payment: OnchainPayment) -> Option<OnchainPaymentEnd> {
+    let fee_rate = payment.fee_rate;
+    let estimate = payment.estimate;
+    match payment.state {
+        OnchainPaymentState::Confirmed {
+            txid,
+            fee,
+            confirmations,
+        } => Some(OnchainPaymentEnd::Sent(SentOnchain {
+            txid,
+            fee,
+            fee_rate,
+            estimate,
+            confirmations: Some(confirmations),
+        })),
+        OnchainPaymentState::Confirming { txid, fee } => {
+            Some(OnchainPaymentEnd::Sent(SentOnchain {
+                txid,
+                fee,
+                fee_rate,
+                estimate,
+                confirmations: None,
+            }))
+        }
+        OnchainPaymentState::Conflicted { txid, .. } => {
+            Some(OnchainPaymentEnd::Conflicted { txid })
+        }
+        OnchainPaymentState::Failed { failure } => Some(OnchainPaymentEnd::Failed(failure)),
+        OnchainPaymentState::Negotiating => None,
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum PostedOnchain {
+    Earlier(String),
+    New {
+        path: String,
+        payment: OnchainPayment,
+    },
+}
+
+fn posted_onchain(
+    answer: Result<Answer<OnchainPayment>, ClientError>,
+) -> Result<PostedOnchain, Box<dyn Error>> {
+    match answer {
+        Err(error) => match error.earlier_onchain_send()? {
+            EarlierOnchainSend::Duplicate {
+                existing_id,
+                path,
+                refusal,
+            } => Err(CliError::DuplicateOnchainSend {
+                existing_id,
+                path,
+                refusal: Box::new(refusal),
+            }
+            .into()),
+            EarlierOnchainSend::Exists(path) => Ok(PostedOnchain::Earlier(path)),
+            EarlierOnchainSend::IdConflict { path, refusal } => Err(CliError::OnchainIdConflict {
+                path,
+                refusal: Box::new(refusal),
+            }
+            .into()),
+        },
+        Ok(sent) => {
+            let path = sent.location.ok_or(CliError::NoLocation {
+                what: "on-chain payment",
+            })?;
+            Ok(PostedOnchain::New {
+                path,
+                payment: sent.resource,
+            })
+        }
+    }
+}
+
+fn sent_onchain(path: String, end: OnchainPaymentEnd) -> Result<SentOnchain, Box<dyn Error>> {
+    match end {
+        OnchainPaymentEnd::Conflicted { txid } => {
+            Err(CliError::OnchainConflicted { path, txid }.into())
+        }
+        OnchainPaymentEnd::Failed(failure) => {
+            Err(CliError::OnchainPaymentFailed { path, failure }.into())
+        }
+        OnchainPaymentEnd::Sent(sent) => Ok(sent),
+    }
+}
+
+fn described_onchain_sent(sent: &SentOnchain) -> String {
+    let fee = domain::shown(sent.fee);
+    match sent.confirmations.map(NonZeroU32::get) {
+        None => format!(
+            "sent {}, fee {fee}, fee rate {} (estimate {})",
+            sent.txid, sent.fee_rate, sent.estimate
+        ),
+        Some(1) => format!(
+            "sent {} (1 confirmation), fee {fee}, fee rate {} (estimate {})",
+            sent.txid, sent.fee_rate, sent.estimate
+        ),
+        Some(confirmations) => format!(
+            "sent {} ({confirmations} confirmations), fee {fee}, fee rate {} (estimate {})",
+            sent.txid, sent.fee_rate, sent.estimate
+        ),
+    }
+}
+
+async fn pay_onchain(
+    client: &Client,
+    request: &OnchainPaymentRequest,
+) -> Result<SentOnchain, Box<dyn Error>> {
+    let mut interrupts = interrupts();
+    let cancelled = CliError::Cancelled {
+        path: "/onchain-payments",
+    };
+    // Subscribed before it exists, so nothing about it goes unseen.
+    let events = unless_interrupted(&mut interrupts, cancelled, async {
+        Ok(client.events().await?)
+    })
+    .await?;
+    // Printed before POST so a caller interrupted mid-request still has the id to retry or read.
+    print("the on-chain payment id", format!("id {}", request.id))?;
+    let interrupted = CliError::Interrupted {
+        path: "/onchain-payments",
+        request: request.to_string(),
+    };
+    let posted = unless_interrupted(&mut interrupts, interrupted, async {
+        posted_onchain(client.create_onchain_payment(request).await)
+    })
+    .await?;
+    let path = match posted {
+        PostedOnchain::Earlier(path) => {
+            eprintln!("an on-chain send under this id already exists at {path}");
+            let stopped = CliError::Stopped { path: path.clone() };
+            let payment = unless_interrupted(&mut interrupts, stopped, async {
+                Ok(waiting_out(|| client.onchain_payment(&path)).await?)
+            })
+            .await?;
+            if let Some(end) = onchain_payment_end(payment) {
+                return sent_onchain(path, end);
+            }
+            eprintln!("waiting for the on-chain send at {path} to settle; Ctrl-C stops waiting");
+            path
+        }
+        PostedOnchain::New { path, payment } => {
+            if let Some(end) = onchain_payment_end(payment) {
+                return sent_onchain(path, end);
+            }
+            path
+        }
+    };
+    let stopped = CliError::Stopped { path: path.clone() };
+    let end = unless_interrupted(
+        &mut interrupts,
+        stopped,
+        follow(
+            Subscribed { client, events },
+            |event| seen_onchain_payment(event, &path),
+            || client.onchain_payment(&path),
+            onchain_payment_end,
+            |never| match never {},
+        ),
+    )
+    .await?;
+    sent_onchain(path, end)
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum Target {
+    Bolt11,
+    OnChain { address: String, asked: Option<Sat> },
+    Unknown,
+}
+
+/// Classifies `text` via `tender_core::scan::destination` without rejecting expired invoices
+/// locally so the daemon can still match an expired BOLT11 against its retry set.
+fn classify_destination(text: &str, network: Option<Network>, has_amount: bool) -> Target {
+    let networks: &[Network] = match network {
+        Some(Network::Regtest) => &[Network::Regtest],
+        Some(Network::Signet) => &[Network::Signet],
+        None => &[Network::Regtest, Network::Signet],
+    };
+    let mut wrong_network_address = None;
+    for &net in networks {
+        match scan_destination(text, net, Duration::ZERO) {
+            Ok(Destination::Bolt11(_)) => return Target::Bolt11,
+            Ok(Destination::OnChain(payee)) => {
+                return Target::OnChain {
+                    address: payee.address().to_string(),
+                    asked: payee.asked(),
+                };
+            }
+            Err(ScanError::WrongNetwork {
+                found: Found::OnChain(address),
+                ..
+            }) => {
+                wrong_network_address = Some(address.assume_checked().to_string());
+            }
+            Err(_) => {}
+        }
+    }
+    // Route wrong-network addresses with an amount to `/onchain-payments` (and without one to
+    // `/payments`) so the daemon reports `other-network` instead of missing-amount.
+    match (wrong_network_address, has_amount) {
+        (Some(address), true) => Target::OnChain {
+            address,
+            asked: None,
+        },
+        _ => Target::Unknown,
+    }
+}
+
+struct PayInput {
+    destination: String,
+    amount: Option<PayAmount>,
+    amount_msat: Option<u64>,
+    max_routing_fee_msat: Option<u64>,
+    fee_rate: Option<u64>,
+    below_estimate: bool,
+    id: Option<OnchainSendId>,
+    send_anyway: bool,
+    network: Option<Network>,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum PlannedPay {
+    Bolt11(PaymentRequest),
+    OnChain {
+        address: String,
+        amount: OnchainAmount,
+        fee_rate: Option<OnchainFeeRate>,
+        id: Option<OnchainSendId>,
+        send_anyway: bool,
+    },
+}
+
+fn plan_pay(input: PayInput) -> Result<PlannedPay, CliError> {
+    let amount = match (input.amount, input.amount_msat) {
+        (Some(_), Some(_)) => return Err(CliError::AmountGivenTwice),
+        (Some(amount), None) => Some(amount),
+        (None, Some(msat)) => Some(PayAmount::Msat(Msat(msat))),
+        (None, None) => None,
+    };
+    let has_onchain_option = matches!(amount, Some(PayAmount::All))
+        || input.fee_rate.is_some()
+        || input.below_estimate
+        || input.id.is_some()
+        || input.send_anyway;
+    let target = classify_destination(&input.destination, input.network, amount.is_some());
+    let plan_onchain = |address: String, asked: Option<Sat>| -> Result<PlannedPay, CliError> {
+        if input.max_routing_fee_msat.is_some() {
+            return Err(CliError::RoutingFeeOnChain);
+        }
+        let fee_rate = match (input.fee_rate, input.below_estimate) {
+            (None, true) => return Err(CliError::BelowEstimateWithoutRate),
+            (None, false) => None,
+            (Some(sat_per_vb), below_estimate) => Some(OnchainFeeRate {
+                sat_per_vb,
+                below_estimate,
+            }),
+        };
+        let resolved_amount = match (asked, amount) {
+            (Some(asked), Some(PayAmount::All)) => {
+                return Err(CliError::UriAmountWithAll { asked });
+            }
+            (Some(asked), Some(PayAmount::Msat(given))) => {
+                let asked_msat = Msat::from(asked);
+                if given != asked_msat {
+                    return Err(CliError::UriAmountMismatch {
+                        asked,
+                        asked_msat,
+                        given,
+                    });
+                }
+                OnchainAmount::Exact(given)
+            }
+            (Some(asked), None) => OnchainAmount::Exact(Msat::from(asked)),
+            (None, Some(PayAmount::All)) => OnchainAmount::All,
+            (None, Some(PayAmount::Msat(given))) => OnchainAmount::Exact(given),
+            (None, None) => return Err(CliError::OnchainAmountMissing),
+        };
+        Ok(PlannedPay::OnChain {
+            address,
+            amount: resolved_amount,
+            fee_rate,
+            id: input.id,
+            send_anyway: input.send_anyway,
+        })
+    };
+    let plan_bolt11 = |bolt11: String| -> Result<PlannedPay, CliError> {
+        if has_onchain_option {
+            return Err(CliError::OnchainOptionForLightning);
+        }
+        let amount = match amount {
+            None => None,
+            Some(PayAmount::All) => return Err(CliError::OnchainOptionForLightning),
+            Some(PayAmount::Msat(amount)) => Some(amount),
+        };
+        Ok(PlannedPay::Bolt11(PaymentRequest {
+            bolt11,
+            amount,
+            max_routing_fee: input
+                .max_routing_fee_msat
+                .map(|fee| MaxRoutingFee(Msat(fee))),
+        }))
+    };
+    match (target, has_onchain_option) {
+        (Target::Bolt11, _) | (Target::Unknown, false) => plan_bolt11(input.destination),
+        (Target::OnChain { address, asked }, _) => plan_onchain(address, asked),
+        (Target::Unknown, true) => plan_onchain(input.destination.trim().to_string(), None),
+    }
+}
+
+async fn run_pay(client: &Client, input: PayInput) -> Result<(), Box<dyn Error>> {
+    match plan_pay(input)? {
+        PlannedPay::Bolt11(request) => {
+            let paid = pay(client, &request).await?;
+            print(
+                "the payment sent",
+                format!(
+                    "paid {}, routing fee {}",
+                    domain::shown(paid.amount),
+                    domain::shown(paid.fee)
+                ),
+            )?;
+        }
+        PlannedPay::OnChain {
+            address,
+            amount,
+            fee_rate,
+            id,
+            send_anyway,
+        } => {
+            let id = match id {
+                None => OnchainSendId::random().map_err(CliError::Entropy)?,
+                Some(id) => id,
+            };
+            let request = OnchainPaymentRequest {
+                id,
+                address,
+                amount,
+                fee_rate,
+                send_anyway,
+            };
+            let sent = pay_onchain(client, &request).await?;
+            print("the on-chain payment sent", described_onchain_sent(&sent))?;
+        }
+    }
+    Ok(())
+}
+
 /// One line for `channel`: its ID, peer, state, amounts, funding and type.
 fn described(channel: &Channel) -> String {
     let state = match channel.state {
@@ -768,24 +1256,30 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
             print("the node ID", node.id())?;
         }
         Command::Pay {
-            invoice,
+            destination,
+            amount,
             amount_msat,
             max_routing_fee_msat,
+            fee_rate,
+            below_estimate,
+            id,
+            send_anyway,
         } => {
-            let request = PaymentRequest {
-                bolt11: invoice,
-                amount: amount_msat.map(Msat),
-                max_routing_fee: max_routing_fee_msat.map(|fee| MaxRoutingFee(Msat(fee))),
-            };
-            let paid = pay(&client, &request).await?;
-            print(
-                "the payment sent",
-                format!(
-                    "paid {}, routing fee {}",
-                    domain::shown(paid.amount),
-                    domain::shown(paid.fee)
-                ),
-            )?;
+            run_pay(
+                &client,
+                PayInput {
+                    destination,
+                    amount,
+                    amount_msat,
+                    max_routing_fee_msat,
+                    fee_rate,
+                    below_estimate,
+                    id,
+                    send_anyway,
+                    network: cli.network,
+                },
+            )
+            .await?;
         }
         Command::Receive {
             amount_msat,
@@ -1385,5 +1879,302 @@ mod tests {
         let error = end.unwrap_err();
         let error = error.downcast_ref::<ClientError>();
         assert!(error.is_some_and(|error| !error.unavailable()), "{error:?}");
+    }
+
+    const REGTEST_ADDR: &str = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
+    const MAINNET_ADDR: &str = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
+
+    fn pay_input(destination: &str) -> PayInput {
+        PayInput {
+            destination: destination.to_string(),
+            amount: None,
+            amount_msat: None,
+            max_routing_fee_msat: None,
+            fee_rate: None,
+            below_estimate: false,
+            id: None,
+            send_anyway: false,
+            network: None,
+        }
+    }
+
+    #[test]
+    fn pay_amount_parses_msat_or_all_and_refuses_other_text() {
+        assert_eq!("all".parse::<PayAmount>(), Ok(PayAmount::All));
+        assert_eq!(
+            "50000000".parse::<PayAmount>(),
+            Ok(PayAmount::Msat(Msat(50_000_000)))
+        );
+        assert!(matches!(
+            "50sat".parse::<PayAmount>(),
+            Err(InvalidPayAmount { .. })
+        ));
+    }
+
+    #[test]
+    fn plan_pay_routes_addresses_and_bip321_uris_and_refuses_mismatched_amounts() {
+        let bare = plan_pay(PayInput {
+            amount: Some(PayAmount::Msat(Msat(50_000_000))),
+            fee_rate: Some(4),
+            below_estimate: true,
+            send_anyway: true,
+            ..pay_input(REGTEST_ADDR)
+        })
+        .unwrap();
+        assert_eq!(
+            bare,
+            PlannedPay::OnChain {
+                address: REGTEST_ADDR.to_string(),
+                amount: OnchainAmount::Exact(Msat(50_000_000)),
+                fee_rate: Some(OnchainFeeRate {
+                    sat_per_vb: 4,
+                    below_estimate: true,
+                }),
+                id: None,
+                send_anyway: true,
+            }
+        );
+
+        let uri = format!("bitcoin:{REGTEST_ADDR}?amount=0.0005");
+        let from_uri = plan_pay(pay_input(&uri)).unwrap();
+        assert_eq!(
+            from_uri,
+            PlannedPay::OnChain {
+                address: REGTEST_ADDR.to_string(),
+                amount: OnchainAmount::Exact(Msat(50_000_000)),
+                fee_rate: None,
+                id: None,
+                send_anyway: false,
+            }
+        );
+
+        let same_amount = plan_pay(PayInput {
+            amount: Some(PayAmount::Msat(Msat(50_000_000))),
+            ..pay_input(&uri)
+        })
+        .unwrap();
+        assert_eq!(same_amount, from_uri);
+
+        let mismatch = plan_pay(PayInput {
+            amount: Some(PayAmount::Msat(Msat(60_000_000))),
+            ..pay_input(&uri)
+        })
+        .unwrap_err();
+        assert!(matches!(
+            mismatch,
+            CliError::UriAmountMismatch {
+                asked: Sat(50_000),
+                asked_msat: Msat(50_000_000),
+                given: Msat(60_000_000),
+            }
+        ));
+
+        let uri_with_all = plan_pay(PayInput {
+            amount: Some(PayAmount::All),
+            ..pay_input(&uri)
+        })
+        .unwrap_err();
+        assert!(matches!(
+            uri_with_all,
+            CliError::UriAmountWithAll { asked: Sat(50_000) }
+        ));
+
+        let missing_amount = plan_pay(pay_input(REGTEST_ADDR)).unwrap_err();
+        assert!(matches!(missing_amount, CliError::OnchainAmountMissing));
+
+        let wrong_net_with_amount = plan_pay(PayInput {
+            amount: Some(PayAmount::Msat(Msat(50_000_000))),
+            network: Some(Network::Regtest),
+            ..pay_input(MAINNET_ADDR)
+        })
+        .unwrap();
+        assert!(matches!(
+            wrong_net_with_amount,
+            PlannedPay::OnChain { address, .. } if address == MAINNET_ADDR
+        ));
+    }
+
+    #[test]
+    fn plan_pay_refuses_incompatible_flags_and_double_amounts() {
+        assert!(matches!(
+            plan_pay(PayInput {
+                amount: Some(PayAmount::Msat(Msat(1_000))),
+                amount_msat: Some(1_000),
+                ..pay_input(REGTEST_ADDR)
+            }),
+            Err(CliError::AmountGivenTwice)
+        ));
+        assert!(matches!(
+            plan_pay(PayInput {
+                amount: Some(PayAmount::Msat(Msat(50_000_000))),
+                max_routing_fee_msat: Some(1_000),
+                ..pay_input(REGTEST_ADDR)
+            }),
+            Err(CliError::RoutingFeeOnChain)
+        ));
+        assert!(matches!(
+            plan_pay(PayInput {
+                amount: Some(PayAmount::Msat(Msat(50_000_000))),
+                below_estimate: true,
+                ..pay_input(REGTEST_ADDR)
+            }),
+            Err(CliError::BelowEstimateWithoutRate)
+        ));
+    }
+
+    #[test]
+    fn plan_pay_routes_expired_bolt11_to_payments_and_refuses_onchain_options() {
+        use ldk_node::bitcoin::secp256k1::{Secp256k1, SecretKey};
+        use ldk_node::lightning_invoice::{Currency, InvoiceBuilder};
+        use ldk_node::lightning_types::payment::{PaymentHash as LdkPaymentHash, PaymentSecret};
+
+        let secp = Secp256k1::new();
+        let key = SecretKey::from_slice(&[0x42; 32]).unwrap();
+        let invoice = InvoiceBuilder::new(Currency::Regtest)
+            .description("expired".to_string())
+            .payment_hash(LdkPaymentHash([7; 32]))
+            .payment_secret(PaymentSecret([9; 32]))
+            .timestamp(UNIX_EPOCH + Duration::from_secs(10))
+            .expiry_time(Duration::from_secs(60))
+            .min_final_cltv_expiry_delta(144)
+            .build_signed(|hash| secp.sign_ecdsa_recoverable(hash, &key))
+            .unwrap()
+            .to_string();
+
+        let planned = plan_pay(PayInput {
+            amount: Some(PayAmount::Msat(Msat(1_000_000))),
+            ..pay_input(&invoice)
+        })
+        .unwrap();
+        assert_eq!(
+            planned,
+            PlannedPay::Bolt11(PaymentRequest {
+                bolt11: invoice.clone(),
+                amount: Some(Msat(1_000_000)),
+                max_routing_fee: None,
+            })
+        );
+
+        let bip321 = format!("bitcoin:{REGTEST_ADDR}?lightning={invoice}");
+        assert!(matches!(
+            plan_pay(pay_input(&bip321)).unwrap(),
+            PlannedPay::Bolt11(_)
+        ));
+
+        for bad in [
+            PayInput {
+                fee_rate: Some(2),
+                ..pay_input(&invoice)
+            },
+            PayInput {
+                send_anyway: true,
+                ..pay_input(&invoice)
+            },
+            PayInput {
+                amount: Some(PayAmount::All),
+                ..pay_input(&invoice)
+            },
+        ] {
+            assert!(matches!(
+                plan_pay(bad),
+                Err(CliError::OnchainOptionForLightning)
+            ));
+        }
+    }
+
+    #[test]
+    fn onchain_events_and_end_rendering_pin_confirming_confirmed_conflicted_and_failed() {
+        let id_hex = "ab".repeat(32);
+        let path = format!("/onchain-payments/{id_hex}");
+        for (kind, data) in [
+            (
+                "onchain_payment_confirming",
+                format!(r#"{{"path":"{path}"}}"#),
+            ),
+            (
+                "onchain_payment_confirmed",
+                format!(r#"{{"path":"{path}"}}"#),
+            ),
+            (
+                "onchain_payment_conflicted",
+                format!(r#"{{"path":"{path}"}}"#),
+            ),
+            (
+                "onchain_payment_failed",
+                format!(r#"{{"path":"{path}","failure":{{"reason":"peer_disconnected"}}}}"#),
+            ),
+        ] {
+            let event = parse_event(kind, &data).unwrap();
+            assert_eq!(seen_onchain_payment(event, &path), Seen::Ending);
+        }
+        let other = parse_event(
+            "onchain_payment_confirming",
+            &format!(r#"{{"path":"/onchain-payments/{}"}}"#, "cd".repeat(32)),
+        )
+        .unwrap();
+        assert_eq!(seen_onchain_payment(other, &path), Seen::Other);
+
+        let sent = SentOnchain {
+            txid: "ef".repeat(32),
+            fee: Some(Msat(700_000)),
+            fee_rate: SatPerVb::new(2).unwrap(),
+            estimate: SatPerVb::new(4).unwrap(),
+            confirmations: None,
+        };
+        assert_eq!(
+            described_onchain_sent(&sent),
+            format!(
+                "sent {}, fee 700000 msat, fee rate 2 sat/vB (estimate 4 sat/vB)",
+                "ef".repeat(32)
+            )
+        );
+        let confirmed = SentOnchain {
+            fee: None,
+            confirmations: Some(NonZeroU32::new(1).unwrap()),
+            ..sent
+        };
+        assert_eq!(
+            described_onchain_sent(&confirmed),
+            format!(
+                "sent {} (1 confirmation), fee unknown, fee rate 2 sat/vB (estimate 4 sat/vB)",
+                "ef".repeat(32)
+            )
+        );
+    }
+
+    #[test]
+    fn posted_onchain_maps_conflicts_and_new_location() {
+        let id = "ab".repeat(32);
+        let path = format!("/onchain-payments/{id}");
+        let dup = posted_onchain(Err(conflict(
+            tender_api::PROBLEM_ONCHAIN_PAYMENT_DUPLICATE,
+            &json!({ "existing_id": id }),
+            Some(&path),
+        )))
+        .unwrap_err();
+        assert!(matches!(
+            dup.downcast_ref(),
+            Some(CliError::DuplicateOnchainSend { existing_id, path: p, .. })
+                if existing_id.to_string() == id && p == &path
+        ));
+
+        let exists = posted_onchain(Err(conflict(
+            tender_api::PROBLEM_ONCHAIN_PAYMENT_EXISTS,
+            &Value::Null,
+            Some(&path),
+        )))
+        .unwrap();
+        assert_eq!(exists, PostedOnchain::Earlier(path.clone()));
+
+        let id_conflict = posted_onchain(Err(conflict(
+            tender_api::PROBLEM_ONCHAIN_PAYMENT_ID_CONFLICT,
+            &Value::Null,
+            Some(&path),
+        )))
+        .unwrap_err();
+        assert!(matches!(
+            id_conflict.downcast_ref(),
+            Some(CliError::OnchainIdConflict { path: p, .. }) if p == &path
+        ));
     }
 }

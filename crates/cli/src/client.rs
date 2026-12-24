@@ -17,14 +17,16 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tender_api::sse::{Event, Parser, TooLong};
 use tender_api::{
-    self as wire, MsatString, PROBLEM_OTHER_INVOICE_SENT, PROBLEM_PAYMENT_EXISTS, PROBLEM_STOPPING,
-    ProblemDetails,
+    self as wire, MsatString, PROBLEM_ONCHAIN_PAYMENT_DUPLICATE, PROBLEM_ONCHAIN_PAYMENT_EXISTS,
+    PROBLEM_ONCHAIN_PAYMENT_ID_CONFLICT, PROBLEM_OTHER_INVOICE_SENT, PROBLEM_PAYMENT_EXISTS,
+    PROBLEM_STOPPING, ProblemDetails,
 };
 use tokio::net::UnixStream;
 
 use crate::domain::{
     Address, Balance, Channel, EventError, InvalidResponse, Invoice, InvoiceRequest, Made, Node,
-    Payment, PaymentHash, PaymentRequest, StreamEvent, parse_event,
+    OnchainAmount, OnchainPayment, OnchainPaymentRequest, OnchainSendId, Payment, PaymentHash,
+    PaymentRequest, StreamEvent, parse_event,
 };
 
 /// RFC 9457 Problem Details as the CLI formats one, with the answer's `Location`.
@@ -64,10 +66,29 @@ impl fmt::Display for Problem {
 pub enum BrokenProblem {
     #[error("it has no {member}")]
     HashMissing { member: &'static str },
+    #[error("it has no {member}")]
+    IdMissing { member: &'static str },
     #[error("its {member} is {found}, not a payment hash")]
     NotAHash { member: &'static str, found: String },
+    #[error("its {member} is {found}, not an on-chain payment id")]
+    NotAnOnchainId { member: &'static str, found: String },
     #[error("it has no Location")]
     Unlocated,
+}
+
+/// An on-chain send the wallet already has that a refused `POST /onchain-payments` names.
+#[derive(Debug)]
+pub enum EarlierOnchainSend {
+    /// Another open send to the same address and amount may still confirm.
+    Duplicate {
+        existing_id: OnchainSendId,
+        path: String,
+        refusal: ClientError,
+    },
+    /// A send under this id already exists and cannot be retried.
+    Exists(String),
+    /// This id belongs to a different on-chain send request.
+    IdConflict { path: String, refusal: ClientError },
 }
 
 /// A send the wallet already made that a refused send names.
@@ -222,6 +243,45 @@ impl ClientError {
             _ => Err(self),
         }
     }
+
+    /// The earlier on-chain send this refusal names.
+    ///
+    /// # Errors
+    ///
+    /// This error itself if it names none, or [`ClientError::InvalidProblem`] when a conflict
+    /// problem breaks its `Location` or `existing_id` contract.
+    pub fn earlier_onchain_send(self) -> Result<EarlierOnchainSend, Self> {
+        let Self::Answered { problem, .. } = &self else {
+            return Err(self);
+        };
+        let invalid = |kind, broken, answer| Self::InvalidProblem {
+            kind,
+            broken,
+            answer: Box::new(answer),
+        };
+        match problem.details.kind.as_str() {
+            PROBLEM_ONCHAIN_PAYMENT_DUPLICATE => match duplicate_onchain(problem) {
+                Err(broken) => Err(invalid(PROBLEM_ONCHAIN_PAYMENT_DUPLICATE, broken, self)),
+                Ok((existing_id, path)) => Ok(EarlierOnchainSend::Duplicate {
+                    existing_id,
+                    path,
+                    refusal: self,
+                }),
+            },
+            PROBLEM_ONCHAIN_PAYMENT_EXISTS => match located(problem) {
+                Err(broken) => Err(invalid(PROBLEM_ONCHAIN_PAYMENT_EXISTS, broken, self)),
+                Ok(path) => Ok(EarlierOnchainSend::Exists(path)),
+            },
+            PROBLEM_ONCHAIN_PAYMENT_ID_CONFLICT => match located(problem) {
+                Err(broken) => Err(invalid(PROBLEM_ONCHAIN_PAYMENT_ID_CONFLICT, broken, self)),
+                Ok(path) => Ok(EarlierOnchainSend::IdConflict {
+                    path,
+                    refusal: self,
+                }),
+            },
+            _ => Err(self),
+        }
+    }
 }
 
 /// The path of the send `problem` names.
@@ -255,6 +315,24 @@ fn other_sent(problem: &Problem) -> Result<(PaymentHash, PaymentHash, String), B
         hash("sent_payment_hash")?,
         located(problem)?,
     ))
+}
+
+/// The existing send id and path an `onchain-payment-duplicate` refusal carries.
+fn duplicate_onchain(problem: &Problem) -> Result<(OnchainSendId, String), BrokenProblem> {
+    let member = "existing_id";
+    let value = problem
+        .details
+        .fields
+        .get(member)
+        .ok_or(BrokenProblem::IdMissing { member })?;
+    let existing_id = value
+        .as_str()
+        .and_then(|text| text.parse().ok())
+        .ok_or_else(|| BrokenProblem::NotAnOnchainId {
+            member,
+            found: value.to_string(),
+        })?;
+    Ok((existing_id, located(problem)?))
 }
 
 /// The answer's `Location`, if it holds a non-empty one.
@@ -441,6 +519,42 @@ impl Client {
     pub async fn payment(&self, path: &str) -> Result<Payment, ClientError> {
         let raw: wire::Payment = self.get_wire(path).await?;
         Payment::try_from(raw).map_err(|source| invalid(Method::GET, path, source))
+    }
+
+    pub async fn create_onchain_payment(
+        &self,
+        request: &OnchainPaymentRequest,
+    ) -> Result<Answer<OnchainPayment>, ClientError> {
+        let path = "/onchain-payments";
+        let (amount_msat, all) = match request.amount {
+            OnchainAmount::All => (None, true),
+            OnchainAmount::Exact(amount) => (Some(MsatString(amount)), false),
+        };
+        let (fee_rate_sat_per_vb, below_estimate) = match request.fee_rate {
+            None => (None, false),
+            Some(rate) => (Some(rate.sat_per_vb), rate.below_estimate),
+        };
+        let body = wire::NewOnchainPayment {
+            id: request.id.to_string(),
+            address: request.address.clone(),
+            amount_msat,
+            all,
+            fee_rate_sat_per_vb,
+            below_estimate,
+            send_anyway: request.send_anyway,
+        };
+        let answer: Answer<wire::OnchainPayment> = self.post_wire(path, &body).await?;
+        let resource = OnchainPayment::try_from(answer.resource)
+            .map_err(|source| invalid(Method::POST, path, source))?;
+        Ok(Answer {
+            location: answer.location,
+            resource,
+        })
+    }
+
+    pub async fn onchain_payment(&self, path: &str) -> Result<OnchainPayment, ClientError> {
+        let raw: wire::OnchainPayment = self.get_wire(path).await?;
+        OnchainPayment::try_from(raw).map_err(|source| invalid(Method::GET, path, source))
     }
 
     /// The daemon's event stream, from now on.
@@ -781,5 +895,84 @@ mod tests {
         assert!(connect(io::ErrorKind::NotFound).unavailable());
         assert!(connect(io::ErrorKind::ConnectionRefused).unavailable());
         assert!(!connect(io::ErrorKind::PermissionDenied).unavailable());
+    }
+
+    #[test]
+    fn onchain_conflicts_decode_location_and_existing_id_or_refuse_contract_breach() {
+        let id = "ab".repeat(32);
+        let at = format!("/onchain-payments/{id}");
+        let dup = conflict(
+            PROBLEM_ONCHAIN_PAYMENT_DUPLICATE,
+            &serde_json::json!({ "existing_id": id }),
+            Some(&at),
+        )
+        .earlier_onchain_send();
+        assert!(matches!(
+            dup,
+            Ok(EarlierOnchainSend::Duplicate {
+                existing_id,
+                path,
+                ..
+            }) if existing_id.to_string() == id && path == at
+        ));
+
+        let exists = conflict(PROBLEM_ONCHAIN_PAYMENT_EXISTS, &Value::Null, Some(&at))
+            .earlier_onchain_send();
+        assert!(matches!(
+            exists,
+            Ok(EarlierOnchainSend::Exists(path)) if path == at
+        ));
+
+        let id_conflict = conflict(PROBLEM_ONCHAIN_PAYMENT_ID_CONFLICT, &Value::Null, Some(&at))
+            .earlier_onchain_send();
+        assert!(matches!(
+            id_conflict,
+            Ok(EarlierOnchainSend::IdConflict { path, .. }) if path == at
+        ));
+
+        for (problem, expected) in [
+            (
+                conflict(PROBLEM_ONCHAIN_PAYMENT_DUPLICATE, &Value::Null, Some(&at)),
+                BrokenProblem::IdMissing {
+                    member: "existing_id",
+                },
+            ),
+            (
+                conflict(
+                    PROBLEM_ONCHAIN_PAYMENT_DUPLICATE,
+                    &serde_json::json!({ "existing_id": "bad" }),
+                    Some(&at),
+                ),
+                BrokenProblem::NotAnOnchainId {
+                    member: "existing_id",
+                    found: "\"bad\"".to_string(),
+                },
+            ),
+            (
+                conflict(
+                    PROBLEM_ONCHAIN_PAYMENT_DUPLICATE,
+                    &serde_json::json!({ "existing_id": id }),
+                    None,
+                ),
+                BrokenProblem::Unlocated,
+            ),
+            (
+                conflict(PROBLEM_ONCHAIN_PAYMENT_EXISTS, &Value::Null, None),
+                BrokenProblem::Unlocated,
+            ),
+            (
+                conflict(PROBLEM_ONCHAIN_PAYMENT_ID_CONFLICT, &Value::Null, Some("")),
+                BrokenProblem::Unlocated,
+            ),
+        ] {
+            let found = problem.earlier_onchain_send();
+            assert!(
+                matches!(
+                    found,
+                    Err(ClientError::InvalidProblem { ref broken, .. }) if *broken == expected
+                ),
+                "{expected}: {found:?}"
+            );
+        }
     }
 }

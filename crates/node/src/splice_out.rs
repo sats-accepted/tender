@@ -1,0 +1,1597 @@
+//! Spec 03, Sends on chain and Fee rate: a send of an exact amount, spliced out of the channel with
+//! the LSP. Spec 03, Receives and the splice slot: its start excludes a buy and a splice-in's.
+
+use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
+
+use ldk_node::bitcoin::address::{NetworkUnchecked, ParseError};
+use ldk_node::bitcoin::secp256k1::PublicKey;
+use ldk_node::bitcoin::{self, Address, Txid};
+use ldk_node::{ChannelDetails, FailStop, Node, NodeError, SpliceContribution, UserSpliceId};
+use tender_core::amount::Sat;
+use tender_core::error::ErrorKind;
+use tender_core::fee_rate::{FeeRate, MaxOnchainFeeRate, ResolvedRate};
+use tender_core::network::Network;
+use tender_core::onchain_send::{self, Amount, NamedRate, RateRefused, Refused};
+use tender_core::receive::UnlockedSplice;
+use tokio::runtime::Handle;
+use tokio::task::JoinError;
+use tokio::time::Instant;
+
+use crate::channels::{ChannelState, closing};
+use crate::kv::{KvError, KvStore};
+use crate::onchain_sends::{
+    Answered, OnchainPayment, OnchainSendId, Request, SettleError, Splices, ask_blocking,
+    splices_on_node,
+};
+use crate::receive::SLOT_WAIT;
+use crate::slot::{SpliceSlot, Starting};
+use crate::splice_in::{ChannelTarget, unlocked_splice};
+use crate::{Wallet, ldk_network};
+
+/// Why a request to send on chain did not start a payment, or that its outcome is not known.
+///
+/// An error says nothing about the `id` as a whole and never means that paying again under a new
+/// `id` is safe. To try the same payment again, repeat it under the same `id`; to learn what
+/// became of it, call [`Wallet::onchain_payment`]. A new `id` is a new payment.
+#[derive(Debug)]
+pub struct OnchainSendError {
+    id: OnchainSendId,
+    reason: Box<OnchainSendReason>,
+}
+
+impl OnchainSendError {
+    pub(crate) fn new(id: OnchainSendId, reason: OnchainSendReason) -> Self {
+        Self {
+            id,
+            reason: Box::new(reason),
+        }
+    }
+
+    pub const fn id(&self) -> OnchainSendId {
+        self.id
+    }
+
+    pub fn reason(&self) -> &OnchainSendReason {
+        &self.reason
+    }
+
+    pub fn into_reason(self) -> OnchainSendReason {
+        *self.reason
+    }
+
+    pub fn kind(&self) -> ErrorKind {
+        self.reason.kind()
+    }
+}
+
+impl fmt::Display for OnchainSendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { id, reason } = self;
+        write!(f, "send {id}: {reason}")
+    }
+}
+
+impl std::error::Error for OnchainSendError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.reason.source()
+    }
+}
+
+/// Why a send on chain was not made, is not known to have been, or could not be read.
+#[derive(Debug, thiserror::Error)]
+pub enum OnchainSendReason {
+    #[error("the wallet cannot send everything yet")]
+    AllUnsupported,
+    #[error("LDK has it, but what LDK built for it was not recorded")]
+    BuiltUnrecorded(#[source] KvError),
+    #[error("asking LDK Node for the most it can pay at {rate}: the channel cannot splice now")]
+    CannotSplice {
+        rate: ResolvedRate,
+        #[source]
+        source: NodeError,
+    },
+    #[error("deciding on it: the task did not finish")]
+    Decide(#[source] JoinError),
+    #[error("reading OS entropy for its splice")]
+    Entropy(#[source] getrandom::Error),
+    /// The node refuses every send until a new start (spec 01, Failure Modes).
+    #[error("the node has fail-stopped")]
+    FailStopped(#[source] Box<FailStop>),
+    /// Whether LDK took the splice was not learned. LDK had nothing of it afterwards, so the send is
+    /// on record as failed.
+    #[error("asking LDK for its splice: the task did not finish")]
+    Lost(#[source] JoinError),
+    #[error("there is no channel to make it from; receive first")]
+    NoChannel,
+    #[error("the LSP is not connected, or its channel not yet reestablished")]
+    Offline,
+    #[error("its address is not of {network}, the wallet's network")]
+    OtherNetwork {
+        network: Network,
+        #[source]
+        source: ParseError,
+    },
+    #[error("the id is of another request")]
+    OtherRequest { existing: Box<OnchainPayment> },
+    #[error("choosing its fee rate")]
+    Rate(#[source] RateRefused),
+    #[error("it is refused")]
+    Refused(#[source] Refused<Txid>),
+    #[error(
+        "not begun, as a purchase of inbound capacity or the start of another splice was still \
+         under way after {waited:?}"
+    )]
+    SlotTaken { waited: Duration },
+    /// The send is on record as failed.
+    #[error("LDK Node refused to splice {amount} out at {rate}")]
+    SpliceRefused {
+        amount: Sat,
+        rate: FeeRate,
+        #[source]
+        source: NodeError,
+    },
+    /// Another request for the send, a read of it or an event holds its record.
+    #[error("its state is not known, as its record was still in use after {waited:?}")]
+    StateUnknown { waited: Duration },
+    #[error("the same request was made before")]
+    Underway { existing: Box<OnchainPayment> },
+    /// The task that makes or reads the send ended early.
+    #[error("the task did not finish")]
+    Unfinished(#[source] JoinError),
+    #[error("reading it, or bringing its record up to date")]
+    Unread(#[source] SettleError),
+    /// LDK was not asked for the splice.
+    #[error("recording it before asking LDK for its splice")]
+    Unrecorded(#[source] KvError),
+    /// The send is on record as being negotiated until it is next settled.
+    #[error("{why}, and bringing its record up to date then failed")]
+    Unsettled {
+        why: Box<Self>,
+        #[source]
+        source: SettleError,
+    },
+}
+
+/// The kind of a task's end without an output: a panic, or its runtime's shutdown.
+fn unfinished(error: &JoinError) -> ErrorKind {
+    if error.is_panic() {
+        ErrorKind::Internal
+    } else {
+        ErrorKind::Transient
+    }
+}
+
+fn unsettled(error: &SettleError) -> ErrorKind {
+    match error {
+        SettleError::Ask { source, .. } => unfinished(source),
+        SettleError::Kv(_) => ErrorKind::Internal,
+    }
+}
+
+impl OnchainSendReason {
+    fn kind(&self) -> ErrorKind {
+        match self {
+            Self::AllUnsupported
+            | Self::OtherNetwork { .. }
+            | Self::Rate(_)
+            | Self::Refused(
+                Refused::BelowDust { .. }
+                | Refused::NoSpendableCoin { .. }
+                | Refused::NothingToSend { .. }
+                | Refused::OverMaximum { .. },
+            ) => ErrorKind::Rule,
+            Self::BuiltUnrecorded(_) | Self::Entropy(_) | Self::Unrecorded(_) => {
+                ErrorKind::Internal
+            }
+            Self::CannotSplice { .. }
+            | Self::FailStopped(_)
+            | Self::Offline
+            | Self::Refused(Refused::ChannelUnusable)
+            | Self::SlotTaken { .. }
+            | Self::SpliceRefused { .. }
+            | Self::StateUnknown { .. } => ErrorKind::Transient,
+            Self::Decide(source) | Self::Lost(source) | Self::Unfinished(source) => {
+                unfinished(source)
+            }
+            Self::NoChannel
+            | Self::OtherRequest { .. }
+            | Self::Refused(Refused::SpliceUnlocked(_))
+            | Self::Underway { .. } => ErrorKind::State,
+            Self::Unread(source) | Self::Unsettled { source, .. } => unsettled(source),
+        }
+    }
+}
+
+/// The channel with the LSP, as a send sees it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SendChannel {
+    /// None is listed, in any state.
+    None,
+    /// Ready, but the LSP is not connected or the channel not yet reestablished.
+    Offline,
+    /// Usable or not, with a splice of the wallet's that has yet to lock.
+    Splicing(UnlockedSplice<Txid>),
+    /// Opening or closing.
+    Unusable,
+    Usable(ChannelTarget),
+}
+
+impl SendChannel {
+    /// Of `channels`, all with the LSP.
+    fn of(channels: &[ChannelDetails]) -> Self {
+        let splice = channels
+            .iter()
+            .filter(|channel| !closing(channel))
+            .find_map(unlocked_splice);
+        let in_state = |state| {
+            channels
+                .iter()
+                .find(|channel| ChannelState::from(*channel) == state)
+        };
+        match (splice, in_state(ChannelState::Usable)) {
+            (Some(splice), _) => Self::Splicing(splice),
+            (None, Some(usable)) => Self::Usable(usable.into()),
+            (None, None) if in_state(ChannelState::Offline).is_some() => Self::Offline,
+            (None, None) if channels.is_empty() => Self::None,
+            (None, None) => Self::Unusable,
+        }
+    }
+}
+
+/// A splice-out that was decided on.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct SpliceOut {
+    pub(crate) target: ChannelTarget,
+    pub(crate) to: Address,
+    /// What arrives; the fee comes on top.
+    pub(crate) amount: Sat,
+    /// Both the bid and the most it may pay.
+    pub(crate) rate: FeeRate,
+}
+
+/// What a send asks of LDK Node. Every call blocks.
+pub(crate) trait SpliceOutNode: Clone + Send + Sync + 'static {
+    /// Every channel with the LSP.
+    fn channels(&self) -> Vec<ChannelDetails>;
+    /// LDK's funding-fee estimate.
+    fn estimate(&self) -> FeeRate;
+    /// Why the node refuses every send, once it does.
+    fn fail_stop(&self) -> Option<FailStop>;
+    /// The most that can arrive at `to`.
+    fn max_splice_out(
+        &self,
+        target: ChannelTarget,
+        to: &Address,
+        rate: FeeRate,
+    ) -> Result<Sat, NodeError>;
+    fn splice_out(
+        &self,
+        splice: &SpliceOut,
+        user_splice_id: UserSpliceId,
+    ) -> Result<SpliceContribution, NodeError>;
+    fn splices(&self, user_splice_ids: Vec<UserSpliceId>) -> Splices;
+}
+
+#[derive(Clone)]
+struct LspNode {
+    node: Arc<Node>,
+    lsp: PublicKey,
+}
+
+const fn ldk_rate(rate: FeeRate) -> bitcoin::FeeRate {
+    bitcoin::FeeRate::from_sat_per_kwu(rate.sat_per_kwu())
+}
+
+impl SpliceOutNode for LspNode {
+    fn channels(&self) -> Vec<ChannelDetails> {
+        let mut channels = self.node.list_channels();
+        channels.retain(|channel| channel.counterparty.node_id == self.lsp);
+        channels
+    }
+
+    fn estimate(&self) -> FeeRate {
+        FeeRate::from_sat_per_kwu(self.node.funding_fee_rate().to_sat_per_kwu())
+    }
+
+    fn fail_stop(&self) -> Option<FailStop> {
+        self.node.fail_stop()
+    }
+
+    fn max_splice_out(
+        &self,
+        target: ChannelTarget,
+        to: &Address,
+        rate: FeeRate,
+    ) -> Result<Sat, NodeError> {
+        let rate = Some(ldk_rate(rate));
+        self.node
+            .max_splice_out_amount(
+                &target.user_channel_id,
+                target.counterparty_node_id,
+                to,
+                rate,
+                rate,
+            )
+            .map(Sat)
+    }
+
+    fn splice_out(
+        &self,
+        splice: &SpliceOut,
+        user_splice_id: UserSpliceId,
+    ) -> Result<SpliceContribution, NodeError> {
+        let rate = Some(ldk_rate(splice.rate));
+        self.node.splice_out(
+            &splice.target.user_channel_id,
+            splice.target.counterparty_node_id,
+            &splice.to,
+            splice.amount.0,
+            rate,
+            rate,
+            user_splice_id,
+        )
+    }
+
+    fn splices(&self, user_splice_ids: Vec<UserSpliceId>) -> Splices {
+        splices_on_node(&self.node, user_splice_ids)
+    }
+}
+
+/// Runs `call` on the current runtime's blocking pool.
+pub(crate) async fn blocking<N: SpliceOutNode, T: Send + 'static>(
+    node: &N,
+    call: impl FnOnce(&N) -> T + Send + 'static,
+) -> Result<T, JoinError> {
+    let node = node.clone();
+    Handle::current().spawn_blocking(move || call(&node)).await
+}
+
+/// Asks `node` about the splices of a send.
+pub(crate) fn asking<N: SpliceOutNode>(
+    node: &N,
+) -> impl Fn(OnchainSendId, Vec<UserSpliceId>) -> Answered + use<N> {
+    let node = node.clone();
+    ask_blocking(move |user_splice_ids| node.splices(user_splice_ids))
+}
+
+/// Why the node has fail-stopped, if that is why it answered `error`.
+pub(crate) fn stopped<N: SpliceOutNode>(node: &N, error: NodeError) -> Option<Box<FailStop>> {
+    matches!(error, NodeError::FailStopped | NodeError::NotRunning)
+        .then(|| node.fail_stop())
+        .flatten()
+        .map(Box::new)
+}
+
+/// The most that can arrive at `to` out of the channel; zero if it cannot pay the fee.
+fn most<N: SpliceOutNode>(
+    node: &N,
+    target: ChannelTarget,
+    to: &Address,
+    rate: FeeRate,
+) -> Result<Sat, NodeError> {
+    // LDK cuts a splice's rate to the u32 its `splice_init` carries, unchecked (rust-lightning
+    // `b050555cf`, `channel.rs:15875`).
+    if u32::try_from(rate.sat_per_kwu()).is_err() {
+        return Ok(Sat(0));
+    }
+    match node.max_splice_out(target, to, rate) {
+        Err(NodeError::InsufficientFunds) => Ok(Sat(0)),
+        most => most,
+    }
+}
+
+/// Decides how `request` is sent, from the channel as it is now, and LDK's estimate then. Blocks.
+pub(crate) fn decide<N: SpliceOutNode>(
+    node: &N,
+    request: &Request,
+    limit: MaxOnchainFeeRate,
+) -> Result<(FeeRate, SpliceOut), OnchainSendReason> {
+    if let Some(stop) = node.fail_stop() {
+        return Err(OnchainSendReason::FailStopped(Box::new(stop)));
+    }
+    let refused = OnchainSendReason::Refused;
+    let target = match SendChannel::of(&node.channels()) {
+        SendChannel::None => return Err(OnchainSendReason::NoChannel),
+        SendChannel::Offline => return Err(OnchainSendReason::Offline),
+        SendChannel::Splicing(splice) => return Err(refused(Refused::SpliceUnlocked(splice))),
+        SendChannel::Unusable => return Err(refused(Refused::ChannelUnusable)),
+        SendChannel::Usable(target) => target,
+    };
+    let estimate = node.estimate();
+    let rate =
+        onchain_send::rate(request.fee_rate, estimate, limit).map_err(OnchainSendReason::Rate)?;
+    let max =
+        most(node, target, &request.address, rate.fee_rate()).map_err(|source| {
+            match stopped(node, source) {
+                None => OnchainSendReason::CannotSplice { rate, source },
+                Some(stop) => OnchainSendReason::FailStopped(stop),
+            }
+        })?;
+    match onchain_send::splice_out(max, &request.address, request.amount, rate).map_err(refused)? {
+        onchain_send::SpliceOut::All { .. } => Err(OnchainSendReason::AllUnsupported),
+        onchain_send::SpliceOut::Exact { amount, rate } => Ok((
+            estimate,
+            SpliceOut {
+                target,
+                to: request.address.clone(),
+                amount,
+                rate: rate.fee_rate(),
+            },
+        )),
+    }
+}
+
+/// How long a request waits in all for the splice slot and then its send's lock.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Patience {
+    pub(crate) until: Instant,
+    pub(crate) wait: Duration,
+}
+
+impl Patience {
+    pub(crate) fn from_now(wait: Duration) -> Self {
+        Self {
+            until: Instant::now() + wait,
+            wait,
+        }
+    }
+}
+
+/// What makes sends on chain.
+#[derive(Clone)]
+struct Sender<N> {
+    kv: KvStore,
+    limit: MaxOnchainFeeRate,
+    node: N,
+}
+
+impl<N: SpliceOutNode> Sender<N> {
+    /// Makes the send of `id`, holding the splice slot, then the send's lock, until LDK's answer
+    /// is on record.
+    async fn send(
+        self,
+        starting: Starting,
+        id: OnchainSendId,
+        request: Request,
+        patience: Patience,
+    ) -> Result<OnchainPayment, OnchainSendError> {
+        let Self { kv, limit, node } = self;
+        let cleared = kv
+            .clear_onchain_send(starting, id, request, node, patience)
+            .await?;
+        cleared.decide(limit).await?.begin().await?.make().await
+    }
+
+    /// Why the send of `id` is not begun once `patience` for the slot has run out: an earlier one
+    /// under its id, if that is in its way too.
+    async fn not_begun(
+        self,
+        id: OnchainSendId,
+        request: Request,
+        patience: Patience,
+    ) -> Result<OnchainPayment, OnchainSendError> {
+        let waited = patience.wait;
+        self.kv
+            .no_onchain_send_in_the_way(id, &request, &self.node, patience)
+            .await?;
+        Err(OnchainSendError::new(
+            id,
+            OnchainSendReason::SlotTaken { waited },
+        ))
+    }
+
+    /// Makes the send on `runtime`. A caller gone while this waits for the slot, `wait` at most,
+    /// sends nothing; after that the send goes on without it.
+    async fn send_on(
+        self,
+        runtime: &Handle,
+        slot: &SpliceSlot,
+        wait: Duration,
+        id: OnchainSendId,
+        request: Request,
+    ) -> Result<OnchainPayment, OnchainSendError> {
+        let patience = Patience::from_now(wait);
+        let waiting = {
+            // The caller's task may be on no runtime, and a timer takes the current one's.
+            let _entered = runtime.enter();
+            tokio::time::timeout_at(patience.until, slot.start())
+        };
+        let task = match waiting.await {
+            Err(_) => runtime.spawn(self.not_begun(id, request, patience)),
+            Ok(starting) => runtime.spawn(self.send(starting, id, request, patience)),
+        };
+        task.await
+            .map_err(|source| OnchainSendError::new(id, OnchainSendReason::Unfinished(source)))?
+    }
+}
+
+impl Wallet {
+    /// Sends `amount` to `to` by splicing it out of the channel, with the fee on top, at `fee_rate`
+    /// if given and else at LDK's estimate within the configured limit. Returns once LDK has the
+    /// splice, not once it is signed.
+    ///
+    /// `id` is the caller's. To try the same payment again, repeat it under the same `id`; to learn
+    /// what became of it, call [`Wallet::onchain_payment`]. A new `id` is a new payment. Every
+    /// attempt under one `id` together pays at most once. Once [`Wallet::onchain_payment`] reads a
+    /// send as failed, it will not pay unless retried under the same `id`: a new `id` can make
+    /// another request, and repeating the same `id` tries again unless a late signature of a losing
+    /// round has turned it conflicted.
+    ///
+    /// Waits up to 10 s while capacity is bought, another splice starts or an earlier request for
+    /// the send holds it. A future dropped while capacity is bought or a splice starts sends
+    /// nothing; one dropped later leaves the send to go on.
+    ///
+    /// # Errors
+    ///
+    /// An error says only why this request did not start a payment, or that its outcome is not
+    /// known; it never says anything about the `id` as a whole, or that paying again under a new
+    /// `id` is safe.
+    ///
+    /// The address is of another network, the `id` is of another request or of a send that may
+    /// still pay or has, the slot stays taken, there is no usable channel, a splice of the wallet's
+    /// is unlocked, the fee rate or the amount is refused, everything is asked for, LDK Node
+    /// refuses the splice or has fail-stopped, the store fails or the runtime shuts down.
+    pub async fn send_onchain(
+        &self,
+        id: OnchainSendId,
+        to: Address<NetworkUnchecked>,
+        amount: Amount,
+        fee_rate: Option<NamedRate>,
+    ) -> Result<OnchainPayment, OnchainSendError> {
+        let network = self.network;
+        let address = to.require_network(ldk_network(network)).map_err(|source| {
+            OnchainSendError::new(id, OnchainSendReason::OtherNetwork { network, source })
+        })?;
+        let request = Request {
+            address,
+            amount,
+            fee_rate,
+        };
+        self.sender()
+            .send_on(&self.runtime, &self.splice_slot, SLOT_WAIT, id, request)
+            .await
+    }
+
+    /// The send on chain of `id` as it is now; `None` if there is none.
+    ///
+    /// To learn what became of a send after an error or disconnect, read it here. Once a send reads
+    /// as [`crate::OnchainSendState::Failed`], it will not pay unless retried under the same `id`:
+    /// to pay with another request after that, use a new `id` (repeating the same `id` tries again
+    /// unless a late signature of a losing round has turned it conflicted).
+    ///
+    /// # Errors
+    ///
+    /// The send's record cannot be read, or the runtime shuts down.
+    pub async fn onchain_payment(
+        &self,
+        id: OnchainSendId,
+    ) -> Result<Option<OnchainPayment>, OnchainSendError> {
+        let Sender { kv, node, .. } = self.sender();
+        let task = async move { kv.onchain_payment(id, asking(&node)).await };
+        self.runtime
+            .spawn(task)
+            .await
+            .map_err(|source| OnchainSendError::new(id, OnchainSendReason::Unfinished(source)))?
+            .map_err(|source| OnchainSendError::new(id, OnchainSendReason::Unread(source)))
+    }
+
+    fn sender(&self) -> Sender<LspNode> {
+        Sender {
+            kv: self.kv.clone(),
+            limit: self.max_onchain_fee_rate,
+            node: LspNode {
+                node: Arc::clone(&self.node),
+                lsp: self.lsp,
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::future::poll_fn;
+    use std::pin::pin;
+    use std::sync::{Mutex, MutexGuard, PoisonError, mpsc};
+    use std::task::Poll;
+
+    use ldk_node::UserChannelId;
+    use ldk_node::lightning::ln::channel_state::{ChannelShutdownState, SpliceCandidateStatus};
+    use tender_core::amount::Msat;
+    use tender_core::fee_rate::SatPerVb;
+    use tender_core::onchain_send::{LeftOut, SignedState};
+
+    use super::*;
+    use crate::kv::Memory;
+    use crate::onchain_sends::tests::{
+        ESTIMATE, ID, Ldk, begin_unasked, block_on, candidate, channel, hear, interleaved,
+        keeping_failed, negotiated, patience, read, repair_by, request, round, signed_event, store,
+    };
+    use crate::onchain_sends::{
+        Attempt, OnchainSend, OnchainSendFailure, OnchainSendState, Recorded,
+    };
+    use crate::slot::Starts;
+    use crate::splice_in::tests::usable_channel;
+    use ldk_node::SpliceOutRoundState::{Dead, Signed, Undecided};
+
+    /// What LDK does when it is asked for a splice.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum Answer {
+        Panics,
+        Refuses(NodeError),
+        Takes,
+        TakesAndPanics,
+        TakesAndRefuses,
+    }
+
+    pub(crate) struct Fake {
+        pub(crate) answer: Answer,
+        asked: Vec<(SpliceOut, UserSpliceId)>,
+        estimate: FeeRate,
+        /// Told of a splice LDK is asked for, and waited for before it answers.
+        gate: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+        fail_stop: Option<FailStop>,
+        ldk: Ldk,
+        max: Result<u64, NodeError>,
+        max_asked: Vec<FeeRate>,
+        /// Why the node fail-stops once it answers with an error.
+        stops_with: Option<FailStop>,
+    }
+
+    /// LDK Node, with its channels and what it says of the splices in `ldk`.
+    #[derive(Clone)]
+    pub(crate) struct FakeNode(Arc<Mutex<Fake>>);
+
+    impl FakeNode {
+        pub(crate) fn over(ldk: Ldk) -> Self {
+            Self(Arc::new(Mutex::new(Fake {
+                answer: Answer::Takes,
+                asked: Vec::new(),
+                estimate: ESTIMATE,
+                gate: None,
+                fail_stop: None,
+                ldk,
+                max: Ok(50_000),
+                max_asked: Vec::new(),
+                stops_with: None,
+            })))
+        }
+
+        fn usable() -> Self {
+            Self::over(Ldk {
+                channels: vec![usable_channel()],
+                ..Ldk::default()
+            })
+        }
+
+        fn fake(&self) -> MutexGuard<'_, Fake> {
+            self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        pub(crate) fn set(&self, change: impl FnOnce(&mut Fake)) {
+            change(&mut self.fake());
+        }
+
+        /// The splices LDK was asked for.
+        pub(crate) fn asked(&self) -> Vec<(SpliceOut, UserSpliceId)> {
+            self.fake().asked.clone()
+        }
+
+        fn ldk(&self) -> Ldk {
+            self.fake().ldk.clone()
+        }
+    }
+
+    impl SpliceOutNode for FakeNode {
+        fn channels(&self) -> Vec<ChannelDetails> {
+            self.fake().ldk.channels.clone()
+        }
+
+        fn estimate(&self) -> FeeRate {
+            self.fake().estimate
+        }
+
+        fn fail_stop(&self) -> Option<FailStop> {
+            self.fake().fail_stop.clone()
+        }
+
+        fn max_splice_out(
+            &self,
+            _target: ChannelTarget,
+            _to: &Address,
+            rate: FeeRate,
+        ) -> Result<Sat, NodeError> {
+            let mut fake = self.fake();
+            fake.max_asked.push(rate);
+            if fake.max.is_err() {
+                fake.fail_stop = fake.stops_with.take();
+            }
+            fake.max.map(Sat)
+        }
+
+        fn splice_out(
+            &self,
+            splice: &SpliceOut,
+            user_splice_id: UserSpliceId,
+        ) -> Result<SpliceContribution, NodeError> {
+            let gate = {
+                let mut fake = self.fake();
+                fake.asked.push((splice.clone(), user_splice_id));
+                fake.gate.take()
+            };
+            if let Some((reached, opened)) = gate {
+                reached.send(()).unwrap();
+                opened.recv().unwrap();
+            }
+            let mut fake = self.fake();
+            let answer = fake.answer;
+            let taken = candidate(user_splice_id, SpliceCandidateStatus::WaitingOnQuiescence);
+            if matches!(
+                answer,
+                Answer::Takes | Answer::TakesAndPanics | Answer::TakesAndRefuses
+            ) {
+                fake.ldk.pending.push(user_splice_id);
+                fake.ldk.channels = vec![channel(vec![taken.clone()])];
+            }
+            match answer {
+                Answer::Panics | Answer::TakesAndPanics => panic!("LDK's answer is lost"),
+                Answer::Refuses(error) => {
+                    fake.fail_stop = fake.stops_with.take();
+                    Err(error)
+                }
+                Answer::Takes => Ok(taken.contribution.unwrap()),
+                Answer::TakesAndRefuses => Err(NodeError::ChannelSplicingFailed),
+            }
+        }
+
+        fn splices(&self, user_splice_ids: Vec<UserSpliceId>) -> Splices {
+            self.fake().ldk.splices(&user_splice_ids)
+        }
+    }
+
+    fn sender(kv: &KvStore, node: &FakeNode) -> Sender<FakeNode> {
+        Sender {
+            kv: kv.clone(),
+            limit: MaxOnchainFeeRate::default(),
+            node: node.clone(),
+        }
+    }
+
+    /// Makes the send with the splice slot free.
+    pub(crate) async fn make(
+        kv: &KvStore,
+        node: &FakeNode,
+        id: OnchainSendId,
+        request: Request,
+    ) -> Result<OnchainPayment, OnchainSendError> {
+        let starting = SpliceSlot::default().start().await;
+        sender(kv, node)
+            .send(starting, id, request, patience())
+            .await
+    }
+
+    const WAIT: Duration = Duration::from_secs(60);
+
+    async fn send_on(
+        kv: &KvStore,
+        node: &FakeNode,
+        slot: &SpliceSlot,
+        id: OnchainSendId,
+        request: Request,
+    ) -> Result<OnchainPayment, OnchainSendError> {
+        sender(kv, node)
+            .send_on(&Handle::current(), slot, WAIT, id, request)
+            .await
+    }
+
+    fn exactly(sats: u64) -> Amount {
+        Amount::Exact(Msat::from(Sat(sats)).try_into().unwrap())
+    }
+
+    fn named(sat_per_vb: u64) -> NamedRate {
+        NamedRate {
+            rate: SatPerVb::new(sat_per_vb).unwrap(),
+            below_estimate: false,
+        }
+    }
+
+    /// The request as it was, at another rate.
+    fn other() -> Request {
+        Request {
+            fee_rate: Some(named(3)),
+            ..request()
+        }
+    }
+
+    fn splicing(status: SpliceCandidateStatus) -> ChannelDetails {
+        channel(vec![candidate(UserSpliceId(9), status)])
+    }
+
+    fn offline() -> ChannelDetails {
+        ChannelDetails {
+            is_usable: false,
+            ..usable_channel()
+        }
+    }
+
+    fn opening() -> ChannelDetails {
+        ChannelDetails {
+            is_channel_ready: false,
+            ..offline()
+        }
+    }
+
+    fn close(channel: ChannelDetails) -> ChannelDetails {
+        ChannelDetails {
+            channel_shutdown_state: Some(ChannelShutdownState::ShutdownInitiated),
+            ..channel
+        }
+    }
+
+    #[test]
+    fn a_send_tells_no_channel_an_offline_an_unusable_and_a_splicing_one_apart() {
+        let usable = SendChannel::Usable(ChannelTarget {
+            user_channel_id: UserChannelId(42),
+            counterparty_node_id: usable_channel().counterparty.node_id,
+        });
+        let queued = SendChannel::Splicing(UnlockedSplice::Negotiating);
+        let waiting = || splicing(SpliceCandidateStatus::WaitingOnQuiescence);
+        let unusable = SendChannel::Unusable;
+        for (channels, expected) in [
+            (vec![], SendChannel::None),
+            (vec![usable_channel()], usable),
+            (vec![offline()], SendChannel::Offline),
+            (vec![opening()], unusable),
+            (vec![close(usable_channel())], unusable),
+            (vec![waiting()], queued),
+            (
+                vec![ChannelDetails {
+                    is_usable: false,
+                    ..waiting()
+                }],
+                queued,
+            ),
+            (vec![close(waiting())], unusable),
+            (vec![close(offline()), usable_channel()], usable),
+            (vec![opening(), offline()], SendChannel::Offline),
+            (vec![usable_channel(), waiting()], queued),
+        ] {
+            assert_eq!(SendChannel::of(&channels), expected, "{channels:?}");
+        }
+    }
+
+    #[test]
+    fn a_send_hands_ldk_the_amount_the_address_and_its_bid_and_is_then_on_record() {
+        let bids = [
+            (None, ESTIMATE),
+            (Some(named(3)), FeeRate::from_sat_per_kwu(750)),
+            (Some(named(1_000)), FeeRate::from_sat_per_kwu(250_000)),
+        ];
+        for (fee_rate, bid) in bids {
+            let (_, kv) = store();
+            let node = FakeNode::usable();
+            let asked = Request {
+                fee_rate,
+                ..request()
+            };
+            let payment = block_on(make(&kv, &node, ID, asked.clone())).unwrap();
+            let [(splice, user_splice_id)] = node.asked().try_into().unwrap();
+            assert_eq!(
+                splice,
+                SpliceOut {
+                    target: (&usable_channel()).into(),
+                    to: asked.address.clone(),
+                    amount: Sat(50_000),
+                    rate: bid,
+                }
+            );
+            assert_eq!(node.fake().max_asked, [bid]);
+            let recorded = read(&kv, ID);
+            assert_eq!(
+                recorded,
+                OnchainSend {
+                    request: asked.clone(),
+                    attempt: Attempt {
+                        estimate: ESTIMATE,
+                        user_splice_id,
+                        built: recorded.attempt.built,
+                    },
+                    replaced: Vec::new(),
+                    recorded: Recorded::Negotiating,
+                }
+            );
+            assert_eq!(recorded.attempt.built.unwrap().amount, Sat(50_000));
+            assert_eq!(payment.rate.fee_rate(), bid);
+            assert_eq!(
+                (payment.id, &payment.address, payment.amount),
+                (ID, &asked.address, asked.amount)
+            );
+            assert_eq!(payment.state, OnchainSendState::Negotiating);
+            let shown = block_on(kv.onchain_payment(ID, asking(&node))).unwrap();
+            assert_eq!(shown, Some(payment));
+        }
+        let (_, kv) = store();
+        let none = block_on(kv.onchain_payment(ID, asking(&FakeNode::usable())));
+        assert_eq!(none.unwrap(), None);
+    }
+
+    /// Makes `request` on a new store and returns why it is refused, having recorded nothing and
+    /// asked LDK for no splice.
+    fn refused(node: &FakeNode, request: Request) -> OnchainSendError {
+        let (_, kv) = store();
+        let refused = block_on(make(&kv, node, ID, request)).unwrap_err();
+        assert_eq!(block_on(kv.onchain_send(ID)).unwrap(), None, "{refused}");
+        assert!(node.asked().is_empty(), "{refused}");
+        refused
+    }
+
+    #[test]
+    fn a_send_the_channel_cannot_make_now_is_refused_and_records_nothing() {
+        let with = |channels: Vec<ChannelDetails>| {
+            FakeNode::over(Ldk {
+                channels,
+                ..Ldk::default()
+            })
+        };
+        let none = refused(&with(vec![]), request());
+        assert!(matches!(none.reason(), OnchainSendReason::NoChannel));
+        assert_eq!(none.kind(), ErrorKind::State);
+        let away = refused(&with(vec![offline()]), request());
+        assert!(matches!(away.reason(), OnchainSendReason::Offline));
+        assert_eq!(away.kind(), ErrorKind::Transient);
+        let unusable = refused(&with(vec![opening()]), request());
+        assert!(matches!(
+            unusable.reason(),
+            OnchainSendReason::Refused(Refused::ChannelUnusable)
+        ));
+        assert_eq!(unusable.kind(), ErrorKind::Transient);
+        for status in [SpliceCandidateStatus::WaitingOnQuiescence, negotiated(7)] {
+            let splicing = splicing(status);
+            let expected = unlocked_splice(&splicing).unwrap();
+            let unlocked = refused(&with(vec![splicing]), request());
+            assert!(matches!(
+                unlocked.reason(),
+                OnchainSendReason::Refused(Refused::SpliceUnlocked(splice)) if *splice == expected
+            ));
+            assert_eq!(unlocked.kind(), ErrorKind::State);
+        }
+    }
+
+    #[test]
+    fn a_send_whose_rate_or_amount_is_refused_records_nothing() {
+        let dear = FakeNode::usable();
+        dear.set(|fake| fake.estimate = FeeRate::from_sat_per_kwu(6_251));
+        let over = refused(&dear, request());
+        assert!(matches!(
+            over.reason(),
+            OnchainSendReason::Rate(RateRefused::OverLimit { .. })
+        ));
+        let below = refused(
+            &FakeNode::usable(),
+            Request {
+                fee_rate: Some(named(1)),
+                ..request()
+            },
+        );
+        assert!(matches!(
+            below.reason(),
+            OnchainSendReason::Rate(RateRefused::BelowEstimate { .. })
+        ));
+        let dust = refused(
+            &FakeNode::usable(),
+            Request {
+                amount: exactly(293),
+                ..request()
+            },
+        );
+        assert!(matches!(
+            dust.reason(),
+            OnchainSendReason::Refused(Refused::BelowDust {
+                limit: Sat(294),
+                ..
+            })
+        ));
+        let all = refused(
+            &FakeNode::usable(),
+            Request {
+                amount: Amount::All,
+                ..request()
+            },
+        );
+        assert!(matches!(all.reason(), OnchainSendReason::AllUnsupported));
+        for error in [over, below, dust, all] {
+            assert_eq!(error.kind(), ErrorKind::Rule, "{error}");
+        }
+    }
+
+    #[test]
+    fn a_channel_that_cannot_pay_the_fee_sends_at_most_zero_and_any_other_error_is_no_maximum() {
+        let over = |max: Result<u64, NodeError>, fee_rate, expected: u64| {
+            let node = FakeNode::usable();
+            node.set(|fake| fake.max = max);
+            let error = refused(
+                &node,
+                Request {
+                    fee_rate,
+                    ..request()
+                },
+            );
+            assert_eq!(error.kind(), ErrorKind::Rule);
+            let reason = error.into_reason();
+            let OnchainSendReason::Refused(Refused::OverMaximum { max, left_out, .. }) = reason
+            else {
+                panic!("{reason:?}");
+            };
+            assert_eq!(max, Sat(expected));
+            let nothing = LeftOut {
+                locked: Sat(0),
+                unconfirmed: Sat(0),
+            };
+            assert_eq!(left_out, nothing);
+            node.fake().max_asked.len()
+        };
+        assert_eq!(over(Ok(49_999), None, 49_999), 1);
+        assert_eq!(over(Err(NodeError::InsufficientFunds), None, 0), 1);
+        // 2^32 sat/kWu is 17,179,869.184 sat/vB: LDK is not asked about what it cannot bid.
+        assert_eq!(over(Ok(50_000), Some(named(17_179_870)), 0), 0);
+        assert_eq!(over(Ok(50_000), Some(named(u64::MAX)), 0), 0);
+        assert_eq!(over(Ok(49_999), Some(named(17_179_869)), 49_999), 1);
+
+        for error in [NodeError::ChannelSplicingFailed, NodeError::NotRunning] {
+            let node = FakeNode::usable();
+            node.set(|fake| fake.max = Err(error));
+            let refused = refused(&node, request());
+            assert!(matches!(
+                refused.reason(),
+                OnchainSendReason::CannotSplice { source, .. } if *source == error
+            ));
+            assert_eq!(refused.kind(), ErrorKind::Transient);
+        }
+    }
+
+    #[test]
+    fn a_splice_ldk_refuses_fails_the_send_at_once_and_repeating_it_tries_again() {
+        let (_, kv) = store();
+        let node = FakeNode::usable();
+        let error = NodeError::ChannelSplicingFailed;
+        node.set(|fake| fake.answer = Answer::Refuses(error));
+        for tried in 1..=2 {
+            let refused = block_on(make(&kv, &node, ID, request())).unwrap_err();
+            assert!(matches!(
+                refused.reason(),
+                OnchainSendReason::SpliceRefused { source, .. } if *source == error
+            ));
+            assert_eq!(refused.kind(), ErrorKind::Transient);
+            assert_eq!(
+                read(&kv, ID).recorded,
+                Recorded::Failed(OnchainSendFailure::Refused)
+            );
+            assert_eq!(node.asked().len(), tried);
+        }
+        node.set(|fake| fake.answer = Answer::Takes);
+        assert!(block_on(make(&kv, &node, ID, request())).is_ok());
+        let ids: Vec<_> = node.asked().into_iter().map(|(_, id)| id).collect();
+        let retried = read(&kv, ID);
+        assert_eq!(retried.replaced, ids[..2]);
+        assert_eq!(retried.attempt.user_splice_id, ids[2]);
+    }
+
+    #[test]
+    fn an_answer_that_is_lost_is_no_refusal_and_the_send_is_as_ldk_has_it() {
+        let (_, kv) = store();
+        let node = FakeNode::usable();
+        node.set(|fake| fake.answer = Answer::Panics);
+        let lost = block_on(make(&kv, &node, ID, request())).unwrap_err();
+        assert!(
+            matches!(lost.reason(), OnchainSendReason::Lost(_)),
+            "{lost:?}"
+        );
+        assert_eq!(
+            read(&kv, ID).recorded,
+            Recorded::Failed(OnchainSendFailure::Interrupted)
+        );
+
+        for answer in [Answer::TakesAndPanics, Answer::TakesAndRefuses] {
+            let (_, kv) = store();
+            let node = FakeNode::usable();
+            node.set(|fake| fake.answer = answer);
+            let payment = block_on(make(&kv, &node, ID, request())).unwrap();
+            assert_eq!(payment.state, OnchainSendState::Negotiating);
+            assert_eq!(read(&kv, ID).recorded, Recorded::Negotiating);
+            let again = block_on(make(&kv, &node, ID, request())).unwrap_err();
+            assert!(matches!(again.reason(), OnchainSendReason::Underway { .. }));
+            assert_eq!(node.asked().len(), 1, "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn a_failed_send_is_tried_again_only_once_every_round_of_it_is_dead() {
+        for (pending, state, goes) in [
+            (false, None, true),
+            (false, Some(Dead), true),
+            (false, Some(Signed), false),
+            (false, Some(Undecided), false),
+            (true, None, false),
+            (true, Some(Dead), false),
+        ] {
+            let (_, kv) = store();
+            let node = FakeNode::usable();
+            node.set(|fake| fake.answer = Answer::Refuses(NodeError::ChannelSplicingFailed));
+            block_on(make(&kv, &node, ID, request())).unwrap_err();
+            let (_, first) = node.asked()[0].clone();
+            // A crash brought back what LDK had of it.
+            node.set(|fake| {
+                fake.answer = Answer::Takes;
+                fake.ldk.pending = pending.then_some(first).into_iter().collect();
+                let rounds = state.map(|state| (first, round(7, state)));
+                fake.ldk.rounds = rounds.into_iter().collect();
+            });
+            let retried = block_on(make(&kv, &node, ID, request()));
+            assert_eq!(node.asked().len(), if goes { 2 } else { 1 });
+            match retried.map_err(OnchainSendError::into_reason) {
+                Err(OnchainSendReason::Underway { existing }) => {
+                    assert!(!goes);
+                    assert!(!matches!(existing.state, OnchainSendState::Failed(_)));
+                }
+                retried => assert!(goes && retried.is_ok(), "{retried:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_repeated_request_is_answered_with_its_send_whatever_the_channel_does() {
+        let (_, kv) = store();
+        let node = FakeNode::usable();
+        let first = block_on(make(&kv, &node, ID, request())).unwrap();
+        let (_, splice) = node.asked()[0].clone();
+        let states: [(Vec<ChannelDetails>, _); 4] = [
+            (node.ldk().channels, OnchainSendState::Negotiating),
+            (vec![], OnchainSendState::Negotiating),
+            (vec![offline()], OnchainSendState::Negotiating),
+            (vec![usable_channel()], first.state),
+        ];
+        for (channels, state) in states {
+            node.set(|fake| fake.ldk.channels = channels);
+            let again = block_on(make(&kv, &node, ID, request())).unwrap_err();
+            assert_eq!(again.kind(), ErrorKind::State);
+            let again = again.into_reason();
+            let OnchainSendReason::Underway { existing } = again else {
+                panic!("{again:?}");
+            };
+            assert_eq!(existing.state, state);
+            let other = block_on(make(&kv, &node, ID, other())).unwrap_err();
+            assert_eq!(other.kind(), ErrorKind::State);
+            assert!(matches!(
+                other.reason(),
+                OnchainSendReason::OtherRequest { existing } if existing.amount == first.amount
+            ));
+        }
+        node.set(|fake| {
+            fake.ldk.pending.clear();
+            fake.ldk.rounds = vec![(splice, round(7, Signed))];
+        });
+        hear(&kv, &node.ldk(), &signed_event(Some(splice), 7)).unwrap();
+        let again = block_on(make(&kv, &node, ID, request())).unwrap_err();
+        assert!(matches!(
+            again.reason(),
+            OnchainSendReason::Underway { existing } if matches!(
+                existing.state,
+                OnchainSendState::Signed(signed) if signed.state == SignedState::Confirming
+            )
+        ));
+        assert_eq!(node.asked().len(), 1);
+    }
+
+    #[test]
+    fn of_two_requests_at_once_ldk_is_asked_for_one() {
+        const OTHER_ID: OnchainSendId = OnchainSendId([0xcd; 32]);
+        for (id, second) in [(ID, request()), (ID, other()), (OTHER_ID, request())] {
+            let is_same = second == request();
+            let memory = Arc::new(Memory::default());
+            let kv = interleaved(&memory, usize::MAX);
+            let node = FakeNode::usable();
+            let slot = SpliceSlot::default();
+            let (first, second) = block_on(async {
+                tokio::join!(
+                    send_on(&kv, &node, &slot, ID, request()),
+                    send_on(&kv, &node, &slot, id, second.clone()),
+                )
+            });
+            assert!(first.is_ok(), "{first:?}");
+            let refused = second.unwrap_err();
+            let is_expected = match refused.reason() {
+                OnchainSendReason::OtherRequest { existing } => {
+                    id == ID && !is_same && existing.rate.fee_rate() == ESTIMATE
+                }
+                OnchainSendReason::Refused(refused) => {
+                    id == OTHER_ID
+                        && *refused == Refused::SpliceUnlocked(UnlockedSplice::Negotiating)
+                }
+                OnchainSendReason::Underway { .. } => id == ID && is_same,
+                _ => false,
+            };
+            assert!(is_expected, "{refused:?}");
+            assert_eq!(node.asked().len(), 1);
+        }
+    }
+
+    /// `future`'s output, or `None` once it still waits after `polls` polls, and is dropped.
+    async fn within_polls<F: Future>(polls: usize, future: F) -> Option<F::Output> {
+        let mut future = pin!(future);
+        let mut left = polls;
+        poll_fn(|context| {
+            if left == 0 {
+                return Poll::Ready(None);
+            }
+            left -= 1;
+            match future.as_mut().poll(context) {
+                Poll::Pending if left == 0 => Poll::Ready(None),
+                polled => polled.map(Some),
+            }
+        })
+        .await
+    }
+
+    #[test]
+    fn a_client_gone_at_any_await_leaves_no_send_or_one_that_ldk_has() {
+        let mut went = [0_usize; 2];
+        for polls in 0.. {
+            let memory = Arc::new(Memory::default());
+            let kv = interleaved(&memory, usize::MAX);
+            let node = FakeNode::usable();
+            let slot = SpliceSlot::default();
+            let is_done = block_on(async {
+                let buying = slot.buy().await;
+                let sending = send_on(&kv, &node, &slot, ID, request());
+                let (made, ()) = tokio::join!(within_polls(polls, sending), async {
+                    tokio::task::yield_now().await;
+                    drop(buying);
+                });
+                // Free once the send, if it began, has ended.
+                drop(slot.start().await);
+                made.is_some()
+            });
+            let recorded = block_on(kv.onchain_send(ID)).unwrap();
+            let asked = node.asked();
+            assert_eq!(asked.len(), usize::from(recorded.is_some()));
+            if let Some(send) = recorded {
+                assert_eq!(send.attempt.user_splice_id, asked[0].1);
+                assert!(send.attempt.built.is_some());
+            }
+            went[asked.len()] += 1;
+
+            let again = block_on(make(&kv, &node, ID, request()));
+            assert_eq!(again.is_ok(), asked.is_empty(), "{again:?}");
+            assert_eq!(node.asked().len(), 1);
+            if is_done {
+                break;
+            }
+        }
+        // At once and while it waited; then after the send began, besides the time it stayed.
+        assert!(went[0] >= 2 && went[1] >= 2, "{went:?}");
+    }
+
+    /// Makes a send in a store that fails after `writes` writes, starts again if the process died
+    /// then, and repeats the request.
+    fn cut_short(
+        answer: Answer,
+        writes: usize,
+        [is_retry, keeps_failed, keeps_splice, restarts]: [bool; 4],
+    ) {
+        let memory = Arc::new(Memory::default());
+        if is_retry {
+            let kv = interleaved(&memory, usize::MAX);
+            block_on(begin_unasked(&kv, ID, request(), ESTIMATE));
+        }
+        let node = FakeNode::usable();
+        node.set(|fake| fake.answer = answer);
+        let failing = if keeps_failed {
+            keeping_failed
+        } else {
+            interleaved
+        };
+        let made = block_on(make(&failing(&memory, writes), &node, ID, request()));
+        let case = format!(
+            "{answer:?}, retry {is_retry}, keeps failed {keeps_failed}, keeps splice \
+             {keeps_splice}, restarts {restarts}, {writes} writes: {made:?}"
+        );
+        // A retry settles the lost attempt first.
+        let recorded_by = if is_retry { 2 } else { 1 };
+        assert_eq!(
+            node.asked().len(),
+            usize::from(writes >= recorded_by),
+            "{case}"
+        );
+        if writes < recorded_by {
+            let error = made.as_ref().unwrap_err();
+            let is_told = match error.reason() {
+                OnchainSendReason::Unread(_) => writes + 1 < recorded_by,
+                OnchainSendReason::Unrecorded(_) => writes + 1 == recorded_by,
+                _ => false,
+            };
+            assert!(is_told, "{case}");
+        }
+
+        node.set(|fake| {
+            fake.answer = Answer::Takes;
+            if restarts && !keeps_splice {
+                fake.ldk.pending.clear();
+                fake.ldk.channels = vec![usable_channel()];
+            }
+        });
+        let has_splice = !node.ldk().pending.is_empty();
+        let kv = interleaved(&memory, usize::MAX);
+        if restarts {
+            repair_by(&kv, &node.ldk()).unwrap();
+            let known = block_on(kv.onchain_send(ID)).unwrap();
+            if let Some((_, asked)) = node.asked().last() {
+                assert_eq!(
+                    known.as_ref().unwrap().attempt.user_splice_id,
+                    *asked,
+                    "{case}"
+                );
+            }
+            let is_negotiating = known.is_some_and(|send| send.recorded == Recorded::Negotiating);
+            assert_eq!(is_negotiating, has_splice, "{case}");
+        }
+
+        let asked = node.asked().len();
+        let again = block_on(make(&kv, &node, ID, request()));
+        assert_eq!(again.is_ok(), !has_splice, "{case}: {again:?}");
+        assert_eq!(
+            node.asked().len() - asked,
+            usize::from(!has_splice),
+            "{case}"
+        );
+        assert_eq!(node.ldk().pending.len(), 1, "{case}");
+    }
+
+    #[test]
+    fn a_send_cut_short_at_any_write_kept_or_not_is_repaired_and_repeating_it_pays_once() {
+        let failed = NodeError::ChannelSplicingFailed;
+        for answer in [
+            Answer::Takes,
+            Answer::Refuses(failed),
+            Answer::TakesAndPanics,
+        ] {
+            // One more than any send makes, so the last runs to its end.
+            for writes in 0..=4 {
+                for flags in 0..16_u8 {
+                    let flag = |at: u8| flags >> at & 1 == 1;
+                    cut_short(answer, writes, [flag(0), flag(1), flag(2), flag(3)]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn what_ldk_built_not_being_recorded_is_an_error_that_says_ldk_has_the_send() {
+        let memory = Arc::new(Memory::default());
+        let node = FakeNode::usable();
+        let error = block_on(make(&interleaved(&memory, 1), &node, ID, request())).unwrap_err();
+        assert!(matches!(
+            error.reason(),
+            OnchainSendReason::BuiltUnrecorded(_)
+        ));
+        assert_eq!(error.kind(), ErrorKind::Internal);
+
+        let memory = Arc::new(Memory::default());
+        node.set(|fake| {
+            fake.ldk = FakeNode::usable().ldk();
+            fake.answer = Answer::Refuses(NodeError::ChannelSplicingFailed);
+        });
+        let error = block_on(make(&interleaved(&memory, 1), &node, ID, request())).unwrap_err();
+        assert!(matches!(
+            error.reason(),
+            OnchainSendReason::Unsettled { why, .. }
+                if matches!(**why, OnchainSendReason::SpliceRefused { .. })
+        ));
+        assert_eq!(error.kind(), ErrorKind::Internal);
+    }
+
+    #[test]
+    fn until_ldks_answer_is_on_record_no_splice_in_starts_and_no_event_changes_the_send() {
+        let (_, kv) = store();
+        let node = FakeNode::usable();
+        let slot = SpliceSlot::default();
+        let (reached, is_reached) = mpsc::channel();
+        let (open, opened) = mpsc::channel();
+        node.set(|fake| fake.gate = Some((reached, opened)));
+        block_on(async {
+            let sending = send_on(&kv, &node, &slot, ID, request());
+            let during = async {
+                tokio::task::spawn_blocking(move || is_reached.recv().unwrap())
+                    .await
+                    .unwrap();
+                let mut starts = Starts::new(slot.clone());
+                assert!(starts.try_start().is_none());
+                // LDK has nothing of the attempt yet, so settling it now would fail it.
+                let mut read = pin!(kv.onchain_payment(ID, asking(&node)));
+                assert!(within_polls(1, read.as_mut()).await.is_none());
+                open.send(()).unwrap();
+                let shown = read.await.unwrap().unwrap();
+                assert_eq!(shown.state, OnchainSendState::Negotiating);
+                assert!(
+                    kv.onchain_send(ID)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .attempt
+                        .built
+                        .is_some()
+                );
+                drop(starts.queued().await);
+            };
+            let (made, ()) = tokio::join!(sending, during);
+            made.unwrap();
+        });
+    }
+
+    #[test]
+    fn a_send_waits_for_the_slot_without_its_lock_and_is_refused_after_its_bound() {
+        let (_, kv) = store();
+        let node = FakeNode::usable();
+        let slot = SpliceSlot::default();
+        block_on(async {
+            // A start the event loop queued has the slot before the loop takes it up, and the loop
+            // may first wait for the lock of a send.
+            let mut starts = Starts::new(slot.clone());
+            let buying = slot.buy().await;
+            assert!(starts.try_start().is_none());
+            assert!(within_polls(1, starts.queued()).await.is_none());
+            drop(buying);
+            let mut sending = pin!(send_on(&kv, &node, &slot, ID, request()));
+            assert!(within_polls(1, sending.as_mut()).await.is_none());
+            let read = kv.onchain_payment(ID, asking(&node));
+            assert_eq!(within_polls(1, read).await.unwrap().unwrap(), None);
+            drop(starts.queued().await);
+            sending.await.unwrap();
+
+            let _buying = slot.buy().await;
+            let wait = Duration::from_millis(1);
+            let send = async |id| {
+                sender(&kv, &node)
+                    .send_on(&Handle::current(), &slot, wait, id, request())
+                    .await
+            };
+            let id = OnchainSendId([0xcd; 32]);
+            let refused = send(id).await.unwrap_err();
+            assert!(matches!(
+                refused.reason(),
+                OnchainSendReason::SlotTaken { waited } if *waited == wait
+            ));
+            assert_eq!(refused.kind(), ErrorKind::Transient);
+            assert_eq!(kv.onchain_send(id).await.unwrap(), None);
+            // One already made is answered with itself all the same.
+            let made = send(ID).await.unwrap_err();
+            assert!(matches!(made.reason(), OnchainSendReason::Underway { .. }));
+            assert_eq!(node.asked().len(), 1);
+        });
+    }
+
+    #[test]
+    fn a_repeat_is_told_the_state_is_unknown_while_the_first_request_is_stalled() {
+        let (_, kv) = store();
+        let node = FakeNode::usable();
+        let slot = SpliceSlot::default();
+        let (reached, is_reached) = mpsc::channel();
+        let (open, opened) = mpsc::channel();
+        node.set(|fake| fake.gate = Some((reached, opened)));
+        let wait = Duration::from_millis(1);
+        block_on(async {
+            let repeats = async {
+                tokio::task::spawn_blocking(move || is_reached.recv().unwrap())
+                    .await
+                    .unwrap();
+                let repeat = async |request| {
+                    sender(&kv, &node)
+                        .send_on(&Handle::current(), &slot, wait, ID, request)
+                        .await
+                };
+                for request in [request(), other()] {
+                    let answer = tokio::time::timeout(Duration::from_secs(10), repeat(request));
+                    let unknown = answer.await.expect("no answer").unwrap_err();
+                    assert!(matches!(
+                        unknown.reason(),
+                        OnchainSendReason::StateUnknown { waited } if *waited == wait
+                    ));
+                    assert_eq!(unknown.kind(), ErrorKind::Transient);
+                }
+                open.send(()).unwrap();
+            };
+            let (made, ()) = tokio::join!(send_on(&kv, &node, &slot, ID, request()), repeats);
+            made.unwrap();
+        });
+        assert_eq!(node.asked().len(), 1);
+    }
+
+    #[test]
+    fn a_fail_stopped_node_is_asked_for_no_send_and_its_cause_is_kept() {
+        let stop = FailStop {
+            operation: ldk_node::FailStopOperation::InputOwnersWrite,
+            record: ldk_node::FailStopRecord::InputOwners,
+            cause: ldk_node::FailStopCause::Cancelled,
+        };
+        let is_kept = |error: &OnchainSendError| {
+            assert_eq!(error.kind(), ErrorKind::Transient);
+            matches!(error.reason(), OnchainSendReason::FailStopped(kept) if **kept == stop)
+        };
+        let node = FakeNode::over(Ldk::default());
+        node.set(|fake| fake.fail_stop = Some(stop.clone()));
+        assert!(is_kept(&refused(&node, request())));
+
+        // It stops while LDK Node is asked.
+        for error in [NodeError::FailStopped, NodeError::NotRunning] {
+            let (_, kv) = store();
+            let node = FakeNode::usable();
+            node.set(|fake| {
+                fake.answer = Answer::Refuses(error);
+                fake.stops_with = Some(stop.clone());
+            });
+            let stopped = block_on(make(&kv, &node, ID, request())).unwrap_err();
+            assert!(is_kept(&stopped));
+            assert_eq!(
+                read(&kv, ID).recorded,
+                Recorded::Failed(OnchainSendFailure::Refused)
+            );
+            let node = FakeNode::usable();
+            node.set(|fake| {
+                fake.max = Err(error);
+                fake.stops_with = Some(stop.clone());
+            });
+            assert!(is_kept(&refused(&node, request())));
+        }
+    }
+
+    #[test]
+    fn a_task_that_ends_without_an_answer_is_the_wallets_fault_only_if_it_panicked() {
+        let shut_down = || crate::cancelled();
+        let panicked =
+            || block_on(async { tokio::spawn(async { panic!("lost") }).await }).unwrap_err();
+        for (source, kind) in [
+            (shut_down as fn() -> JoinError, ErrorKind::Transient),
+            (panicked, ErrorKind::Internal),
+        ] {
+            for reason in [
+                OnchainSendReason::Decide(source()),
+                OnchainSendReason::Lost(source()),
+                OnchainSendReason::Unfinished(source()),
+                OnchainSendReason::Unread(SettleError::Ask {
+                    id: ID,
+                    source: source(),
+                }),
+            ] {
+                let error = OnchainSendError::new(ID, reason);
+                assert_eq!(error.kind(), kind, "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_error_names_the_send_and_its_reason() {
+        let error = refused(&FakeNode::over(Ldk::default()), request());
+        assert_eq!(
+            error.to_string(),
+            format!("send {ID}: there is no channel to make it from; receive first")
+        );
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_settled_is_unread() {
+        let memory = Arc::new(Memory::default());
+        block_on(begin_unasked(
+            &interleaved(&memory, usize::MAX),
+            ID,
+            request(),
+            ESTIMATE,
+        ));
+        // Settling the lost attempt fails.
+        let kv = interleaved(&memory, 0);
+        let node = FakeNode::usable();
+        for request in [request(), other()] {
+            let unread = block_on(make(&kv, &node, ID, request)).unwrap_err();
+            assert!(matches!(unread.reason(), OnchainSendReason::Unread(_)));
+        }
+    }
+}

@@ -6,19 +6,22 @@ use std::num::NonZeroU64;
 use tender_node::{
     Balance, BalanceReport, BarkAddress, Bolt11Invoice, BuildError, CashuRequest, Channel,
     ChannelId, CreationError, Currency, DEFAULT_EXPIRY_SECS, DecodeError, DepositConfirmation,
-    EntropyError, ErrorKind, EsploraLimits, EsploraSyncConcurrency, EsploraUrl, FailStop,
-    FailStopCause, FailStopOperation, FailStopRecord, FailedBack, Found, HeldCoin, HeldPart,
-    Invoice, InvoiceCurrency, InvoiceEnd, InvoiceError, InvoiceState, LockReport, LockReportError,
-    LogFilePath, LogLevel, LogSink, LostLockRecord, Lsp, Malformed, MaxLiquidityFee,
-    MaxOnchainFeeRate, MaxRoutingFee, MaxSpliceInFeeShare, Method, Mnemonic, Msat, Network,
-    NetworkGraphCapacity, NodeEntropy, NodeError, NotFailedBack, NotMsat, NotNetwork,
+    EntropyError, ErrorKind, EsploraLimits, EsploraSyncConcurrency, EsploraUrl, ExactAmount,
+    FailStop, FailStopCause, FailStopOperation, FailStopRecord, FailedBack, FeeRate, Found,
+    HeldCoin, HeldPart, Invoice, InvoiceCurrency, InvoiceEnd, InvoiceError, InvoiceState,
+    LockReport, LockReportError, LogFilePath, LogLevel, LogSink, LostLockRecord, Lsp, Malformed,
+    MaxLiquidityFee, MaxOnchainFeeRate, MaxRoutingFee, MaxSpliceInFeeShare, Method, Mnemonic, Msat,
+    NamedRate, Network, NetworkGraphCapacity, NodeEntropy, NodeError, NotExactAmount,
+    NotFailedBack, NotMsat, NotNetwork, OnchainAmount, OnchainPayment, OnchainRefused,
+    OnchainSendError, OnchainSendFailure, OnchainSendId, OnchainSendReason, OnchainSendState,
     OnchainSyncInterval, Paid, ParseInvoiceError, ParseOrSemanticError, ParserContract, PayError,
     Payable, Payment, PaymentHash, PaymentId, PaymentSizes, PendingPart, Ppm, PublicKey,
-    QuoteRefusal, Receivable, ReceiveError, RecordDecodeError, Refusal, RetrySet, RgsTimeout,
-    RgsUrl, Sat, ScanError, SendEnd, SendState, Settings, SignedSplice, SocketAddress,
-    SocketAddressParseError, SpliceInError, SpliceInFailure, StartError, StuckSendAfter,
-    ToSelfDelay, TxPrevoutBudget, Unlocks, VssStoreId, VssStoreIdError, Wallet, WalletEvent,
-    WalletSyncTimes, address_qr, bip39, bitcoin, ldk_network, receive_qr,
+    QuoteRefusal, RateRefused, Receivable, ReceiveError, RecordDecodeError, Refusal, ResolvedRate,
+    RetrySet, RgsTimeout, RgsUrl, Sat, SatPerVb, ScanError, SendEnd, SendState, Settings,
+    SignedSend, SignedSplice, SocketAddress, SocketAddressParseError, SpliceInError,
+    SpliceInFailure, StartError, StuckSendAfter, ToSelfDelay, TxPrevoutBudget, Unlocks, VssStoreId,
+    VssStoreIdError, Wallet, WalletEvent, WalletSyncTimes, address_qr, bip39, bitcoin, ldk_network,
+    receive_qr,
 };
 
 fn receivable_fee(receivable: &Receivable) -> (PaymentHash, Msat) {
@@ -36,6 +39,48 @@ async fn lock_parts(wallet: &Wallet) -> Result<(Option<DecodeError>, Sat), LockR
         Some(LostLockRecord::Deleted | LostLockRecord::Unreadable { .. }) | None => None,
     };
     Ok((error, report.held_total()))
+}
+
+async fn send_on_chain(
+    wallet: &Wallet,
+    id: OnchainSendId,
+    to: bitcoin::Address<bitcoin::address::NetworkUnchecked>,
+    amount: ExactAmount,
+    rate: SatPerVb,
+) -> Result<(ResolvedRate, Option<SignedSend<bitcoin::Txid>>), OnchainSendReason> {
+    let amount = OnchainAmount::Exact(amount);
+    let named = NamedRate {
+        rate,
+        below_estimate: false,
+    };
+    let sent = wallet.send_onchain(id, to, amount, Some(named)).await;
+    let payment: OnchainPayment = match sent.map_err(OnchainSendError::into_reason) {
+        Err(OnchainSendReason::Underway { existing }) => *existing,
+        sent => sent?,
+    };
+    let _failure: Option<OnchainSendFailure> = match payment.state {
+        OnchainSendState::Failed(failure) => Some(failure),
+        OnchainSendState::Negotiating | OnchainSendState::Signed(_) => None,
+    };
+    let sent = wallet.onchain_payment(id).await;
+    let state = sent
+        .map_err(OnchainSendError::into_reason)?
+        .map(|sent| sent.state);
+    Ok(match state {
+        Some(OnchainSendState::Signed(signed)) => (payment.rate, Some(signed)),
+        _ => (payment.rate, None),
+    })
+}
+
+fn onchain_refusal(error: &OnchainSendError) -> (ErrorKind, Option<(Sat, Option<FeeRate>)>) {
+    let limits = match error.reason() {
+        OnchainSendReason::Rate(RateRefused::OverLimit { estimate, .. }) => {
+            Some((Sat(0), Some(*estimate)))
+        }
+        OnchainSendReason::Refused(OnchainRefused::OverMaximum { max, .. }) => Some((*max, None)),
+        _ => None,
+    };
+    (error.kind(), limits)
 }
 
 fn payable_parts(payable: &Payable) -> (&str, &Bolt11Invoice, PaymentHash, Vec<PaymentHash>) {
@@ -255,6 +300,8 @@ fn settings_and_public_api_types_are_accessible_from_tender_node_alone() {
         "not-an-address".parse::<SocketAddress>().unwrap_err();
     let _ = receivable_fee as fn(&Receivable) -> (PaymentHash, Msat);
     let _ = lock_parts;
+    let _ = (send_on_chain, onchain_refusal);
+    assert_eq!(ExactAmount::try_from(Msat(0)), Err(NotExactAmount::Zero));
     let _ = payable_parts as fn(&Payable) -> (&str, &Bolt11Invoice, PaymentHash, Vec<PaymentHash>);
     let _ = match_public_errors
         as fn(

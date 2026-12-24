@@ -169,8 +169,17 @@ pub enum SpliceInError {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ChannelTarget {
-    user_channel_id: UserChannelId,
-    counterparty_node_id: PublicKey,
+    pub(crate) user_channel_id: UserChannelId,
+    pub(crate) counterparty_node_id: PublicKey,
+}
+
+impl From<&ChannelDetails> for ChannelTarget {
+    fn from(channel: &ChannelDetails) -> Self {
+        Self {
+            user_channel_id: channel.user_channel_id,
+            counterparty_node_id: channel.counterparty.node_id,
+        }
+    }
 }
 
 struct NodeSnapshot {
@@ -295,13 +304,7 @@ pub(crate) fn channel_state(
     if has_wallet_splice(channel) || negotiating {
         return (CoreChannel::Busy, None);
     }
-    (
-        CoreChannel::Ready,
-        Some(ChannelTarget {
-            user_channel_id: channel.user_channel_id,
-            counterparty_node_id: channel.counterparty.node_id,
-        }),
-    )
+    (CoreChannel::Ready, Some(channel.into()))
 }
 
 pub(crate) fn confirmed_unreserved_coins(unspent: &[UnspentOutput]) -> Vec<Coin<OutPoint>> {
@@ -561,7 +564,7 @@ impl Driver {
         }
     }
 
-    /// The slot for a splice-in that [`drive`] found due while a buy was under way, to pass to
+    /// The slot for a splice-in that [`drive`] found due while the slot was taken, to pass to
     /// [`start`]; pending while there is none. Once polled, it goes before later buys, and dropping
     /// it keeps that place.
     pub(crate) async fn queued(&mut self) -> Starting {
@@ -570,7 +573,7 @@ impl Driver {
 }
 
 /// The slot for a splice-in that is due by `snapshot` and the invoices recorded so far. `None` when
-/// none is, with the event of a new fee hold, or when a buy is under way, which queues the start.
+/// none is, with the event of a new fee hold, or when the slot is taken, which queues the start.
 async fn due_with(
     kv: &KvStore,
     snapshot: &NodeSnapshot,
@@ -608,7 +611,7 @@ pub(crate) async fn drive(
     }
 }
 
-/// Decides again, now that no buy can overlap, and starts a splice-in if one is still due.
+/// Decides again, now that no buy or send can overlap, and starts a splice-in if one is still due.
 pub(crate) async fn start(
     node: &Arc<Node>,
     kv: &KvStore,

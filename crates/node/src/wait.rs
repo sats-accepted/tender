@@ -951,6 +951,7 @@ mod tests {
 
     use super::*;
     use crate::kv::{Capacity, Memory};
+    use crate::onchain_sends::tests::begin_unasked;
     use crate::onchain_sends::{OnchainSendId, Recorded, Request, SignedVersion};
     use crate::splice_in::tests::usable_channel;
 
@@ -1569,17 +1570,14 @@ mod tests {
             fee_rate: None,
         };
         let estimate = FeeRate::from_sat_per_kwu(500);
-        let begun = handle
-            .block_on(kv.begin_onchain_send(SEND, request, estimate))
-            .unwrap()
-            .unwrap();
+        let user_splice_id = handle.block_on(begin_unasked(kv, SEND, request, estimate));
         let channel = usable_channel();
         Event::SpliceNegotiated {
             channel_id: channel.channel_id,
             user_channel_id: UserChannelId(42),
             counterparty_node_id: channel.counterparty.node_id,
             new_funding_txo: OutPoint::new(txid, 0),
-            user_splice_id: Some(begun.user_splice_id()),
+            user_splice_id: Some(user_splice_id),
         }
     }
 
@@ -1703,6 +1701,7 @@ mod tests {
     fn a_queued_signature_of_a_send_is_recorded_before_it_is_acknowledged_and_once_if_replayed() {
         let kv = KvStore::in_memory();
         let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
             .build()
             .unwrap();
         let handle = runtime.handle();

@@ -21,6 +21,7 @@ mod receive;
 mod settings;
 mod slot;
 mod splice_in;
+mod splice_out;
 mod status;
 mod store_mode;
 #[cfg(test)]
@@ -68,7 +69,10 @@ pub use mnemonic::{
     EntropyError, Mnemonic, PhraseError, ReadMnemonicError, VssStoreId, VssStoreIdError,
     WriteMnemonicError,
 };
-pub use onchain_sends::{NotOnchainSendFailure, OnchainSendId, OnchainSendTag, SettleError};
+pub use onchain_sends::{
+    NotOnchainSendFailure, OnchainPayment, OnchainSendFailure, OnchainSendId, OnchainSendState,
+    OnchainSendTag, SettleError,
+};
 pub use pay::{Attempt, NotReason, ParseInvoiceError, PayError, Payment, Reason, SendState};
 pub use receive::{Receivable, ReceiveError};
 pub use settings::{
@@ -79,6 +83,7 @@ pub use settings::{
 use slot::SpliceSlot;
 use splice_in::{SpliceInConfig, SpliceInEvent};
 pub use splice_in::{SpliceInError, SpliceInFailure};
+pub use splice_out::{OnchainSendError, OnchainSendReason};
 pub use status::{GraphSize, StatusError, SyncTimes, WalletStatus};
 pub use store_mode::{StoreBackend, StoreModeError, StoreModeParseError, StoreModeState};
 pub use tender_core::amount::{Msat, NotMsat, Ppm, Sat};
@@ -86,9 +91,15 @@ pub use tender_core::balance::{Balance, PendingPart, SignedSplice};
 pub use tender_core::closing::Unlocks;
 pub use tender_core::error::ErrorKind;
 pub use tender_core::fee_limit::{MaxLiquidityFee, MaxRoutingFee};
-pub use tender_core::fee_rate::{MaxOnchainFeeRate, NotSatPerVb, SatPerVb, SatPerVbZero};
+pub use tender_core::fee_rate::{
+    FeeRate, MaxOnchainFeeRate, NotSatPerVb, ResolvedRate, SatPerVb, SatPerVbZero,
+};
 pub use tender_core::invoice::{DEFAULT_EXPIRY_SECS, Paid, address_qr, receive_qr};
 pub use tender_core::network::{Network, NotNetwork};
+pub use tender_core::onchain_send::{
+    Amount as OnchainAmount, Cost, ExactAmount, LeftOut, NamedRate, NotExactAmount, RateRefused,
+    Refused as OnchainRefused, SignedSend, SignedState, Version,
+};
 pub use tender_core::outgoing::StuckSendAfter;
 pub use tender_core::quote::{PaymentSizes, Refusal as QuoteRefusal};
 pub use tender_core::receive::UnlockedSplice;
@@ -2398,6 +2409,51 @@ mod tests {
     }
 
     #[test]
+    fn a_wallet_with_no_channel_refuses_a_send_on_chain_and_records_none() {
+        let esplora = StubEsplora::start();
+        let memory = Arc::new(Memory::default());
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let wallet = runtime
+            .block_on(Wallet::start_with_store(
+                &offline(&esplora),
+                vector(),
+                PaginatedKVStoreSyncWrapper(memory),
+                runtime.handle().clone(),
+                unexpected_fail_stop,
+            ))
+            .unwrap();
+        // The caller may be on another runtime, which has no timer.
+        let elsewhere = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        elsewhere.block_on(async {
+            let id = OnchainSendId([7; 32]);
+            let amount = OnchainAmount::Exact(Msat(50_000_000).try_into().unwrap());
+            let send = |to: &str| wallet.send_onchain(id, to.parse().unwrap(), amount, None);
+            let refused = send("bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080").await;
+            let refused = refused.unwrap_err();
+            assert!(
+                matches!(refused.reason(), OnchainSendReason::NoChannel),
+                "{refused:?}"
+            );
+            let refused = send("tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx")
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(refused.reason(), OnchainSendReason::OtherNetwork { .. }),
+                "{refused:?}"
+            );
+            assert_eq!(refused.kind(), ErrorKind::Rule);
+            assert_eq!(wallet.onchain_payment(id).await.unwrap(), None);
+        });
+        runtime.block_on(wallet.stop()).unwrap();
+    }
+
+    #[test]
     fn a_data_dir_stays_locked_after_stop() {
         let esplora = StubEsplora::start();
         let dir = TempDataDir::new("locked-after-stop");
@@ -3177,6 +3233,7 @@ mod tests {
         use tender_core::fee_rate::FeeRate;
         use tender_core::onchain_send::Amount;
 
+        use crate::onchain_sends::tests::begin_unasked;
         use crate::onchain_sends::{
             Attempt, OnchainSend, OnchainSendFailure, OnchainSendId, Recorded, Request,
         };
@@ -3221,10 +3278,8 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let begun = runtime
-            .block_on(kv.begin_onchain_send(unsigned, request.clone(), estimate))
-            .unwrap()
-            .unwrap();
+        let user_splice_id =
+            runtime.block_on(begin_unasked(&kv, unsigned, request.clone(), estimate));
         let started = runtime.block_on(Wallet::start_with_store(
             &settings,
             vector(),
@@ -3239,7 +3294,7 @@ mod tests {
                 request,
                 attempt: Attempt {
                     estimate,
-                    user_splice_id: begun.user_splice_id(),
+                    user_splice_id,
                     built: None,
                 },
                 replaced: Vec::new(),

@@ -36,8 +36,9 @@ use crate::{Channels, Wallet, joined};
 /// refuses: LDK Node's count for the quotes it chooses itself.
 const BUY_ATTEMPTS: usize = 3;
 
-/// How long a receive waits for a splice-in to start, or for the buys that one is queued behind.
-const SLOT_WAIT: Duration = Duration::from_secs(10);
+/// How long a receive waits for a splice of the wallet's to start, or for the buys that one is queued
+/// behind; and a send on chain for the splice slot.
+pub(crate) const SLOT_WAIT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, thiserror::Error)]
 pub enum ReceiveError {
@@ -98,7 +99,7 @@ pub enum ReceiveError {
         source: JoinError,
     },
     #[error(
-        "a receive of {amount} needs inbound capacity, and a splice-in was still starting after {waited:?}"
+        "a receive of {amount} needs inbound capacity, and a splice was still starting after {waited:?}"
     )]
     SpliceStarting { amount: Msat, waited: Duration },
     #[error("a receive of {amount} needs inbound capacity, which waits for {splice} to lock")]

@@ -1,5 +1,5 @@
-//! Spec 03, Receives and the splice slot: a buy of inbound capacity and the start of a splice-in
-//! exclude each other.
+//! Spec 03, Receives and the splice slot: a buy of inbound capacity, the start of a splice-in and
+//! that of a send on chain exclude each other.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -17,7 +17,7 @@ pub(crate) struct Buying {
     _held: OwnedRwLockReadGuard<()>,
 }
 
-/// Held while a splice-in is decided on and handed to LDK.
+/// Held while a splice of the wallet's, in or out, is decided on and handed to LDK.
 #[derive(Debug)]
 pub(crate) struct Starting {
     _held: OwnedRwLockWriteGuard<()>,
@@ -28,6 +28,14 @@ impl SpliceSlot {
     pub(crate) async fn buy(&self) -> Buying {
         Buying {
             _held: Arc::clone(&self.0).read_owned().await,
+        }
+    }
+
+    /// Waits for the buys and the start under way or queued. The event loop must not: it takes the
+    /// slot by [`Starts`].
+    pub(crate) async fn start(&self) -> Starting {
+        Starting {
+            _held: Arc::clone(&self.0).write_owned().await,
         }
     }
 }
@@ -43,7 +51,8 @@ impl Starts {
         Self { slot, queued: None }
     }
 
-    /// The slot, or `None` while a buy is under way, which leaves a start for [`Self::queued`].
+    /// The slot, or `None` while a buy or a send's start is under way, which leaves a start for
+    /// [`Self::queued`].
     pub(crate) fn try_start(&mut self) -> Option<Starting> {
         let lock = Arc::clone(&self.slot.0);
         if let Ok(held) = Arc::clone(&lock).try_write_owned() {

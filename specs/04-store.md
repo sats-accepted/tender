@@ -373,7 +373,9 @@ existing state (which would trigger an LSP force-close, spec 02).
     code wrote;
   - `GET /onchain-payments/{id}`: one `KVStore::read` of
     `tender / onchain_payments / <id_hex>` + one local `splice_out_rounds`
-    for a splice-out, or O(versions) local BDK `tx_status` for a direct send.
+    for a single-attempt splice-out (N + 1 local calls when a send has N > 1
+    attempts after retries), or O(versions) local BDK `tx_status` for a direct
+    send.
 - **Startup scans and collection paging**:
   - open-invoice deadlines list only `tender / open_invoices`, read only
     referenced `tender / invoices/<h>` keys, and query O(1)
@@ -385,7 +387,8 @@ existing state (which would trigger an LSP force-close, spec 02).
     asks LDK Node about the rounds of each. It keeps in memory only the ids of
     the open sends, and of the attempts LDK reported ended and still calls
     pending (spec 03, Records and restarts). A change in the status of
-    a splice-out's transaction reads and asks about each open send once, and
+    a splice-out's transaction reads each open send once (and queries its
+    local rounds: 1 call for a single attempt, N + 1 for N > 1 attempts), and
     no other. It comes when LDK Node starts to follow the transaction, at most
     once per block for its first 6 confirmations, and at a competing spend's
     first and sixth. `SpliceNegotiated` and `SpliceNegotiationFailed` read

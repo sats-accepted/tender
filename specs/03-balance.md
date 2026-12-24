@@ -159,7 +159,14 @@ rust-lightning: a contribution goes only into a splice its owner initiates.
   - a named rate is below 1 sat/vB, or below the estimate without
     `below_estimate` (`422`, with the estimate);
   - the address is not of the wallet's network, or the amount is not a whole
-    number of satoshis (`422`).
+    number of satoshis (`422`);
+  - the channel is offline, opening or closing, the node has fail-stopped, or
+    a buy or the start of another splice keeps the splice slot (`503`;
+    Receives and the splice slot).
+
+  Its `id` is looked up before any of these but the network's, so repeating
+  the request of a send that may still pay, or has, is `409` (below) whatever
+  the channel does.
 - A send is in one of five states:
   - `negotiating`: being negotiated with the LSP, or waiting for a round that
     nothing shows was sent and nothing rules out;
@@ -200,7 +207,9 @@ rust-lightning: a contribution goes only into a splice its owner initiates.
 - The wallet bids LDK's funding-fee estimate, which targets confirmation
   within 12 blocks (Evidence). A send may name its own rate instead.
 - A rate the send names is used as given, with no limit check, as long as
-  it is at least 1 sat/vB. One below the
+  it is at least 1 sat/vB. LDK carries a splice's rate in 32 bits of sat/kWu
+  (Evidence), so at a higher one, from 17,179,870 sat/vB, the most a send can
+  pay is zero. One below the
   estimate is `422`, naming the estimate, unless the request also sets
   `below_estimate`: such a send can hold the channel's splice slot, and
   with it receives that need new inbound, until it confirms.
@@ -287,13 +296,23 @@ expires.
   the default invoice expiry. Without an end, whoever can make a shop issue
   invoices could keep its deposits out of the channel. After it, a splice-in
   may start under a bought invoice, whose payment is then held as above.
-- A buy and the start of a splice-in never overlap. A receive's check, buy
-  and record exclude the start of a splice-in, and a start decides again,
-  reading the channel and the bought invoices, once it excludes buys. A
-  start that finds a buy under way takes its turn when the buys in flight
-  end, and the event loop never waits for them. A receive waits up to 10 s
-  for a start, or for the buys one is queued behind, and is then refused
-  with `503`; one whose caller goes away while it waits buys nothing.
+- A buy, the start of a splice-in and that of a send never overlap. A
+  receive's check, buy and record exclude the start of a splice, and a start
+  decides again, reading the channel and the bought invoices, once it
+  excludes buys. A splice-in's start that finds a buy or a send's start under
+  way takes its turn when those in flight end, and the event loop never waits
+  for them. A receive waits up to 10 s for a start, or for the buys one is
+  queued behind, and is then refused with `503`; one whose caller goes away
+  while it waits buys nothing.
+- A send's start excludes the others from its first check until LDK's answer
+  is on record. No other splice of the wallet's can start in between, so the
+  unlocked splice it looks for is still the whole answer when it asks LDK. It
+  waits up to 10 s for its turn, and for another request that holds its `id`,
+  together. Then it is refused with `503`, or with `409` if its `id` already
+  names a send that is in its way. If the `id`'s record is still in use, by
+  another request, a read or an event, the `503` says that the send's state is
+  not known. One whose caller goes away while it waits for its turn sends
+  nothing.
 - A receive within the channel's existing inbound capacity is unaffected.
   So are Lightning sends: LDK bounds them by the smaller of the old and new
   funding (spec 00, Evidence).
@@ -528,6 +547,23 @@ can already read the deposit and raise its `splice_in_held` or
   read, request comparison, record write and LDK call, so concurrent
   requests or bumps for the same `id` cannot race a read-modify-write on
   `onchain_payments/<id>` (Evidence).
+- A send takes the splice slot first and its own lock second. The event loop
+  can own the slot, through a splice-in's start it queued, while it waits for
+  a send's lock. So nothing waits for the slot, or for a second send's lock,
+  while it holds one.
+- Once it holds the slot, a send goes on whether or not its caller still
+  waits, until it ends or the process does.
+- An error or refusal of a send says only why this request did not start a
+  payment, or that its outcome is not known. It never says anything about the
+  `id` as a whole, and never that paying again under a new `id` is safe. One
+  rule holds for clients: to try the same payment again, repeat it under the
+  same `id`; to learn what became of it, read the `id` (`GET
+  /onchain-payments/{id}`). A new `id` is a new payment. A send that reads
+  `failed` is over and will not pay unless retried under the same `id` (LDK
+  Node reports a failure only once LDK has persisted it, and live settling
+  otherwise waits until every round is beaten 6 blocks deep): a new `id` can
+  make another request, and repeating the same `id` tries again unless a late
+  `SpliceNegotiated` of a losing round has turned the send `conflicted`.
 - The wallet records each send and each splice-in before LDK sees it:
   - its `id`;
   - LDK's `user_splice_id` for a splice (a new one for each retry of a failed
@@ -585,29 +621,30 @@ can already read the deposit and raise its `splice_in_held` or
 
   So the wallet reads the listed channels (waiting or negotiating candidates
   and signed rounds), whether LDK still has a splice pending under any
-  `user_splice_id` on the record, per-attempt round ownership when a send has
-  more than one id, and then asks LDK Node for the rounds of all of them in
-  one call. In the other order, a splice signed and closed between the reads
-  would show in neither, and reading ownership after the combined rounds could
-  credit a newly signed round to an older snapshot. Settling a send, showing
-  it and trying it again all go by this one answer. To settle, under the
-  send's lock:
+  `user_splice_id` on the record, per-attempt round summaries (which ids have
+  non-dead rounds or all rounds beaten 6 blocks deep) when a send has more
+  than one id, and then asks LDK Node for the rounds of all of them in one
+  call. In the other order, a splice signed and closed between the reads would
+  show in neither, and reading per-attempt rounds after the combined snapshot
+  could credit a newly signed round to an older snapshot. Settling a send,
+  showing it and trying it again all go by this one answer. To settle, under
+  the send's lock:
   1. each round that has confirmed is added as a version;
   2. at start (where every LDK answer comes from disk), or while running for
      attempts whose hand-over to LDK was refused or unknown, a `negotiating`
      send becomes `failed` if nothing is pending, no listed channel holds a
      waiting or negotiating candidate under any of its ids, and every round is
-     dead (or there is none). While running, any attempt LDK accepted
-     (`splice_out` returned `Ok`, or LDK held live state for it at start or
-     while running) ends in two cases only:
-     - its persisted `SpliceNegotiationFailed` arrived since the start, no
-       round of the send is `Signed` or `Undecided`, no listed channel holds a
-       waiting or negotiating candidate under any of its ids, and every
-       pending id of the send has been reported failed (the unfiltered pending
-       answer stays true until LDK drops the event);
-     - every accepted attempt has at least one round, every round of the send
-       is beaten 6 blocks deep (`ANTI_REORG_DELAY`) and marked dead, and
-       nothing is pending under any of its ids by the unfiltered answer.
+     dead (or there is none). While running, when no round of the send is
+     `Signed` or `Undecided`, no listed channel holds a waiting or negotiating
+     candidate under any of its ids, and every pending id of the send has been
+     reported failed (the unfiltered pending answer stays true until LDK drops
+     the event), each attempt LDK accepted (`splice_out` returned `Ok`, or LDK
+     held live state for it at start or while running) ends in one of two
+     cases:
+     - its persisted `SpliceNegotiationFailed` arrived since the start;
+     - it has at least one round, every round of that attempt is beaten 6
+       blocks deep (`ANTI_REORG_DELAY`) and marked dead, and it is not
+       pending.
 
      A round that merely reads dead is not enough while running, as a cancel
      or close drops the splice in memory before LDK persists it or queues its
@@ -659,7 +696,9 @@ can already read the deposit and raise its `splice_in_held` or
   not depend on the order, nor does a retry, and once a version confirms,
   that one is named.
 - When the outcome of asking LDK for a splice is unknown, the wallet records
-  no failure, and settles the send.
+  no failure, and settles the send. If LDK has the splice after all, the answer
+  is the send. If the send is then `failed`, the answer is an error, as when
+  LDK refuses the splice.
 - Once a splice-in is signed, the wallet records its `txid`. Once a send is
   signed, and on each bump, the wallet appends that version's `txid`, and its
   fee and rate if LDK lists them, to the record without overwriting earlier
@@ -683,7 +722,7 @@ can already read the deposit and raise its `splice_in_held` or
   the wallet's is unlocked comes from LDK's pending splices. For
   `waiting` coins, the start of a splice-in and a send's `409`, an in-flight
   `negotiating` record counts too. For a receive's `409` it does not: a buy
-  excludes the start of a splice-in, so no record precedes its splice there,
+  excludes the start of a splice, so no record precedes its splice there,
   and one that outlived its splice would refuse receives for nothing.
 - At start, under exclusive startup ownership before the wallet serves
   requests (spec 04) and once it has handled the events LDK Node queued
@@ -827,7 +866,7 @@ can already read the deposit and raise its `splice_in_held` or
 | Coins stay locked by a dead round (rows above) while another splice-in is in progress (known limitation) | While the later splice-in is negotiating with no LDK candidate yet, the locked coins are counted in `pending` as part of it; once it has a candidate, they are in neither number and `uncounted` is false. The balance flags these coins only while no splice-in candidate is live (`crates/node/src/balance.rs:461-506`) | The wallet's, on chain |
 | The daemon restarts while a splice-in or send is negotiated | Once LDK reports nothing pending for the `id` across its channels and queued events, and for a send LDK Node has no round that may still confirm, a send is `failed` with `interrupted` (with LDK's reason if LDK Node had queued its failure) and a splice-in removes its record and raises `splice_in_failed` with `interrupted`, deciding on its coins again at start. A splice-in whose failure LDK still holds raises it with LDK's reason once that event is handled, and counts as negotiating until then | The wallet's; nothing was signed |
 | A channel closes once a splice's signatures can leave, and the daemon restarts while LDK's `SpliceNegotiated` is still inside `ChannelManager` (known limitation) | `splice_in_failed` with `interrupted`, although the splice can still confirm; the later event finds no record and raises nothing | The wallet's |
-| A send is recorded as `negotiating` and LDK never got it, with the daemon still running: the write returned an error though the store kept it, or LDK refused the splice and recording that failed | The send stays `negotiating` until it is next settled, at the latest at the next start, and is then `interrupted`. Until then a retry of its `id` and any other send answer `409`, and no splice-in starts | The wallet's; nothing was signed |
+| A send is recorded as `negotiating` and LDK never got it, with the daemon still running: the write returned an error though the store kept it, or LDK refused the splice and recording that failed | The send stays `negotiating` until it is next settled, at the latest at the next start, and is then `interrupted`. A `POST` with its `id` settles it and tries again. Until then any other send answers `409`, and no splice-in starts | The wallet's; nothing was signed |
 | The daemon restarts after a splice is signed, before it locks | Reconciled: the splice-in or send resumes in `confirming` | The wallet's, in the channel once it locks |
 | An on-chain sync reads a backend that has not seen the wallet's broadcast splice yet (a load-balanced Esplora whose replicas lag), evicting it | Its spent coins are listed again, still locked. `uncounted` is falsely true while the splice has locked and its coins are listed that way, until a later sync makes the splice canonical again; one in the same second as the eviction does not (Evidence) | The wallet's, in the channel once the splice locks; the coins stay locked meanwhile |
 | The daemon restarts while a locked splice is evicted that way | The coins stay locked across the restart: the splice's round is on record as their owner until it is 6 blocks deep (Evidence). `uncounted` stays falsely true as above. After a lost record `tenderd` also warns, falsely, that the coins are held | The wallet's, in the channel |
@@ -848,15 +887,20 @@ can already read the deposit and raise its `splice_in_held` or
 | A Lightning send over the limit LDK reports for the next HTLC | Its amount alone over the limit: `422` before it is tried, naming that limit. Its amount within it, but not with its routing-fee limit, and the node finding no route as it begins: `422` naming both limits, or `503` with no snapshot of the network | Nothing moved |
 | A third party pays small coins to the wallet's addresses | They wait as `fee_over_share`, or `below_fee`, until they make a splice worth its fee; while they stay held as `fee_over_share`, each change in the held set that the driver observes raises one `splice_in_held`: coins that confirm in the same sync raise one together, and a fee change that moves a coin across its input fee raises one, at most once per 600 s estimate refresh. A decision that is no fee hold (a splice, `below_fee`, `below_dust`) raises none; each splice they start costs the payer more than three times its fee, about 1,500 sat at 2 sat/vB | The wallet's, on chain |
 | A send or a receive needing inbound while the wallet's splice is unlocked | `409` with the splice's `txid` once signed and confirmations | Nothing moved |
-| A receive needing inbound while a splice-in is starting, or queued behind another receive's buy | It waits up to 10 s, then `503` (`splice-starting`). Asked again once the splice-in has begun, it gets the `409` above | Nothing moved |
+| A receive needing inbound while a splice-in or a send is starting, or queued behind another receive's buy | It waits up to 10 s, then `503` (`splice-starting`). Asked again once the splice has begun, it gets the `409` above | Nothing moved |
+| A send while a receive buys capacity or a splice-in is starting | It waits up to 10 s, then `503`, or `409` if its `id` already names a send that is in its way. A buy from an LSP that does not answer can take longer than that. An earlier request for the same `id` may be about to send, so only the `id` is safe to repeat | Nothing moved by this request |
+| A send's `id` is repeated while the first request for it is stalled, as by a store that does not answer | `503` after 10 s, saying that the send's state is not known. Only the same `id` is safe to repeat | As for any send |
+| The node fail-stops before or while a send is made | `503` with the cause. Nothing is recorded if the fail-stop is seen before the attempt is written; if the node fail-stops while LDK Node is asked, the attempt is recorded as `failed`. After a restart the same `id` tries again | Nothing moved |
+| LDK takes a send's splice, and the write of what it built fails | `500`, saying that LDK has the send. The send goes on as `negotiating`, and what LDK built is recorded once it is signed, if LDK lists it then. A `POST` with the same `id` is `409` | As for any send |
 | Deposits keep confirming less than 6 blocks apart while some bought invoice is always open | Each new deposit restarts the wait, so none is spliced in, and `pending` shows them as `waiting`. A shop with steady deposits and large receives can reach this unprovoked. Someone sending it a coin every few blocks can cause it, at the cost of the coins | The wallet's, on chain |
 | A bought invoice's caller goes away before getting it | Coins wait for an invoice no one can pay, until it expires or the wait ends at 6 confirmations | The wallet's, on chain |
 | A bought invoice is paid while the wallet's splice is unlocked: after the wait's end at 6 confirmations, or after its expiry, which LDK allows for 2 hours | The LSP holds the payment, then forwards it if the splice locks in time, or fails it back and the payer can retry | The payer's until the LSP forwards it |
 | A send's negotiation fails | `failed` with why; a `POST` with the same `id` tries again, unless LDK still has it or a round of it may still confirm (rows below) | Nothing moved |
-| LDK reports a send as failed though the wallet's signatures left: the process dies after sending them and before LDK persists its channels, or the LSP commits and closes, and the channel is then force-closed | `confirming`. `confirmed` if its transaction confirms. If the close does, `conflicted` at its first confirmation, then `failed` with `interrupted` once it is 6 blocks deep. A `POST` with the same `id` is `409` until then. A client that sends again under a new `id` before then can pay twice | The amount is the recipient's if the transaction confirms; else the wallet's |
-| A channel closes on a splice-out the LSP signs first, after the monitor update that holds the round is queued and before it is written | `failed`, as nothing shows that the wallet's signatures left. Once the update is written it can turn `confirming`, then as the row above | As the row above |
+| LDK reports a send as failed though the wallet's signatures left: the process dies after sending them and before LDK persists its channels, or the LSP commits and closes, and the channel is then force-closed | `confirming`. `confirmed` if its transaction confirms. If the close does, `conflicted` at its first confirmation, then `failed` (with LDK's failure reason if reported since the start, else `interrupted`) once it is 6 blocks deep. A `POST` with the same `id` is `409` until then. A client that sends again under a new `id` before then can pay twice | The amount is the recipient's if the transaction confirms; else the wallet's |
+| A channel closes on a splice-out the LSP signs first, after the monitor update that holds the round is queued and before it is written | Stays `negotiating` while running until the monitor write finishes (turning it `confirming`, then as the row above) or a persisted failure arrives or a round is beaten 6 blocks deep. LDK sends the wallet's `tx_signatures` only after the monitor update is persisted, so a restart before that write either resumes `negotiating` from the persisted `ChannelManager` or settles `failed` (`interrupted`) for good | As the row above |
 | The LSP stalls a splice-out for good (known limitation) | The send stays `negotiating`, or `confirming` once the LSP has committed, across reconnects and restarts. It cannot be cancelled once LDK has the wallet's signatures. Other sends, splice-ins and receives needing inbound wait. Only a force-close ends it: the send is `failed` at once if the LSP had not committed, else as two rows above. No surface closes the channel, so the user has no way out | The wallet's, in the channel until a round confirms. The LSP is trusted for liveness |
-| A splice locks at one confirmation, a later send spends its output, and a reorg removes the splice, on which LDK closes the channel; another spend of the old funding then confirms. Or a zero-conf funding that a send spends never confirms (known limitation) | The funding the send spends never exists, so nothing can confirm for it or against it. It stays `confirming`, or `negotiating` if its signatures never showed as sent, for good. Its `id` answers `409` for good, and it holds nothing else back once LDK has dropped the splice. The user sends again under a new `id` | The recipient got nothing. The amount is still part of the balance of the channel LDK closed. A zero-conf funding that never confirms is as spec 00's Failure Modes say |
+| A splice locks at one confirmation, a later send spends its output, and a reorg removes the splice, on which LDK closes the channel; another spend of the old funding then confirms. Or a zero-conf funding that a send spends never confirms (known limitation) | The funding the send spends never exists, so nothing can confirm for it or against it. It stays `confirming`, or `negotiating` if its signatures never showed as sent, for good. Its `id` answers `409` for good, and it holds nothing else back once LDK has dropped the splice. Once the user verifies independently on chain that the superseded funding was spent by another confirmed transaction (an absent confirmation alone does not prove it will never confirm), the user may send again under a new `id` | The recipient got nothing. The amount is still part of the balance of the channel LDK closed. A zero-conf funding that never confirms is as spec 00's Failure Modes say |
+| The blocking task asking LDK for a splice panics after LDK accepted it, and before the wallet queries LDK the channel persists a resumable round, drops it in memory without persisting the failure, and the process crashes (multi-fault edge case) | Live settling sees no accepted mark, pending id, candidate, or round, so it records `failed`; a retry under the same `id` or a new `id` can pay a second time if the crash restores the earlier round and it confirms | At risk: up to the send's amount (the recipient can be paid twice if both the restored round and the retry confirm; otherwise the wallet's) |
 | A send bid low sits unconfirmed | `confirming`. Further splices and receives needing inbound are refused until it confirms and locks; `bump` replaces it. The wallet cannot CPFP it: it owns no output of a splice-out, and the new funding is spent only by a TRUC commitment, which BIP 431 forbids an unconfirmed v2 parent (Evidence) | The amount is the recipient's once a version confirms; the rest stays in the channel, the wallet's |
 | A splice the wallet signed never confirms | Its coins and the channel's new funding stay pending. The old funding is still unspent and both commitments are valid, so either side can close on the old funding (inference from BOLT 2, "payments must be valid for all splice transactions"); once a close on the old funding confirms, a splice-out send moves to `conflicted` (`onchain_payment_conflicted`) and can no longer be bumped, and a splice-in raises `splice_in_failed` (`conflicted`) while its freed coins wait as `no_channel` for the next channel | The wallet's, as of the old funding |
 | The LSP is unreachable when a send needs a splice | `503`; nothing is recorded | Nothing moved |
@@ -948,7 +992,9 @@ whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
 - `splice_init` carries `funding_contribution_satoshis`,
   `funding_feerate_per_kw`, `locktime`, `funding_pubkey` and
   `require_confirmed_inputs`, and no depth (`lightning/src/ln/msgs.rs:453-467`;
-  `splice_ack`, 469-483).
+  `splice_ack`, 469-483). Read on 2026-12-24 at rust-lightning `b050555cf`:
+  the rate is a `u32` in sat/kWu, and LDK casts the contribution's rate to it
+  with `as u32`, unchecked (`lightning/src/ln/channel.rs:15875`).
 - The LSP's LDK Node serves no LSPS2 buy on a channel with a client splice
   pending. It leaves the buy listed "to be served once the channel is free"
   (`src/liquidity/service/lsps2.rs:1416-1464`), serves it on `ChannelReady`

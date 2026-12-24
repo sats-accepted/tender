@@ -169,6 +169,28 @@ pub enum Decision {
     },
 }
 
+/// How a send is spliced out of the channel.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SpliceOut {
+    /// The most the channel allows, leaving it open.
+    All {
+        rate: ResolvedRate,
+    },
+    Exact {
+        amount: Sat,
+        rate: ResolvedRate,
+    },
+}
+
+impl From<SpliceOut> for Decision {
+    fn from(splice_out: SpliceOut) -> Self {
+        match splice_out {
+            SpliceOut::All { rate } => Self::SpliceOutAll { rate },
+            SpliceOut::Exact { amount, rate } => Self::SpliceOut { amount, rate },
+        }
+    }
+}
+
 /// Why a send is refused, with nothing moved.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum Refused<Tx> {
@@ -212,6 +234,57 @@ fn total(unspent: &[Unspent], counted: impl Fn(&Unspent) -> bool) -> Sat {
         .fold(Sat(0), |sum, coin| Sat(sum.0.saturating_add(coin.value.0)))
 }
 
+/// Refuses an exact amount that no output to `to` can carry; returns the least one can.
+fn above_dust<Tx>(to: &Address, amount: Amount) -> Result<Sat, Refused<Tx>> {
+    let limit = Sat(to.script_pubkey().minimal_non_dust().to_sat());
+    match amount {
+        Amount::Exact(ExactAmount(amount)) if amount < limit => {
+            Err(Refused::BelowDust { amount, limit })
+        }
+        Amount::All | Amount::Exact(_) => Ok(limit),
+    }
+}
+
+/// Refuses an exact amount over `max`, and everything if that is under `dust`.
+fn within<Tx>(
+    amount: Amount,
+    dust: Sat,
+    max: Sat,
+    left_out: LeftOut,
+    rate: ResolvedRate,
+) -> Result<(), Refused<Tx>> {
+    match amount {
+        Amount::All if max < dust => Err(Refused::NothingToSend { left_out, rate }),
+        Amount::Exact(ExactAmount(amount)) if amount > max => Err(Refused::OverMaximum {
+            amount,
+            left_out,
+            max,
+            rate,
+        }),
+        Amount::All | Amount::Exact(_) => Ok(()),
+    }
+}
+
+/// How to splice `amount` out to `to` at `rate`, from a usable channel with no splice of the
+/// wallet's unlocked. `max` is LDK Node's, as for [`Source::Channel`].
+///
+/// # Errors
+///
+/// The amount is one no output to `to` can carry or over `max`, or everything comes to nothing.
+pub fn splice_out<Tx>(
+    max: Sat,
+    to: &Address,
+    amount: Amount,
+    rate: ResolvedRate,
+) -> Result<SpliceOut, Refused<Tx>> {
+    let dust = above_dust(to, amount)?;
+    within(amount, dust, max, LeftOut::NOTHING, rate)?;
+    Ok(match amount {
+        Amount::All => SpliceOut::All { rate },
+        Amount::Exact(ExactAmount(amount)) => SpliceOut::Exact { amount, rate },
+    })
+}
+
 /// How to send `amount` to `to` at `rate` from `source`.
 ///
 /// # Errors
@@ -224,33 +297,9 @@ pub fn decide<Tx>(
     amount: Amount,
     rate: ResolvedRate,
 ) -> Result<Decision, Refused<Tx>> {
-    let dust = Sat(to.script_pubkey().minimal_non_dust().to_sat());
-    if let Amount::Exact(ExactAmount(amount)) = amount
-        && amount < dust
-    {
-        return Err(Refused::BelowDust {
-            amount,
-            limit: dust,
-        });
-    }
-    let within = |max: Sat, left_out: LeftOut| match amount {
-        Amount::All if max < dust => Err(Refused::NothingToSend { left_out, rate }),
-        Amount::Exact(ExactAmount(amount)) if amount > max => Err(Refused::OverMaximum {
-            amount,
-            left_out,
-            max,
-            rate,
-        }),
-        Amount::All | Amount::Exact(_) => Ok(()),
-    };
+    let dust = above_dust(to, amount)?;
     match source {
-        Source::Channel { max } => {
-            within(max, LeftOut::NOTHING)?;
-            Ok(match amount {
-                Amount::All => Decision::SpliceOutAll { rate },
-                Amount::Exact(ExactAmount(amount)) => Decision::SpliceOut { amount, rate },
-            })
-        }
+        Source::Channel { max } => splice_out(max, to, amount, rate).map(Decision::from),
         Source::Coins { unspent, max } => {
             let left_out = LeftOut {
                 locked: total(&unspent, |coin| coin.locked),
@@ -261,7 +310,7 @@ pub fn decide<Tx>(
                 return Err(Refused::NoSpendableCoin { left_out });
             }
             // LDK Node reads the coins and `max` apart, so the lower one is all that both allow.
-            within(max.min(spendable), left_out)?;
+            within(amount, dust, max.min(spendable), left_out, rate)?;
             Ok(match amount {
                 Amount::All => Decision::DirectAll { left_out, rate },
                 Amount::Exact(ExactAmount(amount)) => Decision::Direct { amount, rate },

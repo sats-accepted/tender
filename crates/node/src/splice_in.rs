@@ -9,7 +9,6 @@ use std::time::{Duration, SystemTime, SystemTimeError, UNIX_EPOCH};
 use ldk_node::bitcoin::secp256k1::PublicKey;
 use ldk_node::bitcoin::{self, OutPoint, Txid};
 use ldk_node::lightning::ln::channel_state::SpliceCandidateStatus;
-use ldk_node::lightning::ln::types::ChannelId;
 use ldk_node::payment::{ConfirmationStatus, OnchainTxStatus, UnspentOutput};
 use ldk_node::{
     ChannelDetails, Event, ExpectedSpliceInContribution, Node, NodeError, SpliceCandidate,
@@ -837,7 +836,7 @@ async fn reconcile_signed(
 async fn reconcile_orphaned_negotiating_with(
     kv: &KvStore,
     channels: &[ChannelDetails],
-    is_splice_request_pending: impl Fn(ChannelId, PublicKey, UserSpliceId) -> bool,
+    is_splice_request_pending: impl Fn(UserSpliceId) -> bool,
 ) -> Result<Vec<SpliceInEvent>, KvError> {
     let live_ids: HashSet<UserSpliceId> = channels
         .iter()
@@ -853,13 +852,7 @@ async fn reconcile_orphaned_negotiating_with(
             continue;
         }
         let pending_in_ldk = live_ids.contains(&record.user_splice_id)
-            || channels.iter().any(|channel| {
-                is_splice_request_pending(
-                    channel.channel_id,
-                    channel.counterparty.node_id,
-                    record.user_splice_id,
-                )
-            });
+            || is_splice_request_pending(record.user_splice_id);
         if !pending_in_ldk {
             remove_or_pass_over(kv, record.user_splice_id).await?;
             events.push(SpliceInEvent::Failed {
@@ -877,10 +870,7 @@ pub(crate) async fn reconcile_orphaned_negotiating(
     node: &Node,
     channels: &[ChannelDetails],
 ) -> Result<Vec<SpliceInEvent>, KvError> {
-    reconcile_orphaned_negotiating_with(kv, channels, |channel_id, counterparty, id| {
-        node.splice_request_pending(&channel_id, counterparty, id)
-    })
-    .await
+    reconcile_orphaned_negotiating_with(kv, channels, |id| node.splice_request_pending(id)).await
 }
 
 /// Whether `event` can make a splice-in due.
@@ -1001,6 +991,7 @@ pub(crate) mod tests {
     use ldk_node::config::ChannelConfig;
     use ldk_node::lightning::ln::channel_state::ChannelShutdownState;
     use ldk_node::lightning::ln::channelmanager::PaymentId;
+    use ldk_node::lightning::ln::types::ChannelId;
     use ldk_node::lightning_types::features::{ChannelTypeFeatures, InitFeatures};
     use ldk_node::lightning_types::payment::PaymentHash;
     use ldk_node::lightning_types::string::UntrustedString;
@@ -1706,10 +1697,9 @@ pub(crate) mod tests {
 
             kv.write_splice_in(&live).await.unwrap();
             kv.write_splice_in(&signed).await.unwrap();
-            let events =
-                reconcile_orphaned_negotiating_with(&kv, &[channel_with_live], |_, _, _| false)
-                    .await
-                    .unwrap();
+            let events = reconcile_orphaned_negotiating_with(&kv, &[channel_with_live], |_| false)
+                .await
+                .unwrap();
             assert_eq!(
                 events,
                 vec![SpliceInEvent::Failed {
@@ -1747,23 +1737,13 @@ pub(crate) mod tests {
             contribution: None,
             state: SpliceInRecordState::Negotiating,
         };
-        let channel = usable_channel();
-        let expected_channel_id = channel.channel_id;
-        let expected_peer = channel.counterparty.node_id;
-
         block_on(async {
             kv.write_splice_in(&locked_before_crash).await.unwrap();
             kv.write_splice_in(&orphan).await.unwrap();
 
-            let events = reconcile_orphaned_negotiating_with(
-                &kv,
-                std::slice::from_ref(&channel),
-                |channel_id, peer, id| {
-                    assert_eq!(channel_id, expected_channel_id);
-                    assert_eq!(peer, expected_peer);
-                    id == locked_before_crash_id
-                },
-            )
+            let events = reconcile_orphaned_negotiating_with(&kv, &[usable_channel()], |id| {
+                id == locked_before_crash_id
+            })
             .await
             .unwrap();
 
@@ -1778,6 +1758,43 @@ pub(crate) mod tests {
                 Some(locked_before_crash)
             );
             assert_eq!(kv.read_splice_in(orphan_id).await.unwrap(), None);
+        });
+    }
+
+    #[test]
+    fn startup_repair_leaves_a_closed_channels_splice_in_to_its_queued_failure() {
+        let kv = KvStore::in_memory();
+        let id = UserSpliceId(212);
+        let record = SpliceInRecord {
+            user_splice_id: id,
+            rate: FeeRate::from_sat_per_kwu(500),
+            contribution: None,
+            state: SpliceInRecordState::Negotiating,
+        };
+
+        block_on(async {
+            kv.write_splice_in(&record).await.unwrap();
+
+            let at_start = reconcile_orphaned_negotiating_with(&kv, &[], |asked| asked == id)
+                .await
+                .unwrap();
+            assert_eq!(at_start, Vec::new());
+            assert_eq!(kv.read_splice_in(id).await.unwrap(), Some(record));
+
+            let delivered = on_splice_negotiation_failed_with(
+                &kv,
+                Some(id),
+                Some(&SpliceFailureReason::ChannelClosing),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                delivered,
+                Some(SpliceInEvent::Failed {
+                    reason: SpliceInFailure::ChannelClosing,
+                })
+            );
+            assert_eq!(kv.read_splice_in(id).await.unwrap(), None);
         });
     }
 

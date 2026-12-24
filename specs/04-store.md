@@ -146,6 +146,14 @@ existing state (which would trigger an LSP force-close, spec 02).
   journal_mode = WAL` and `PRAGMA synchronous = FULL` on open, reads back both
   effective pragmas, and refuses to open if effective `journal_mode` is not
   `wal` or effective `synchronous` is below `FULL` (`2`).
+- **Lazy removals on SQLite** (LDK Node fork): a `lazy: true` removal joins a
+  queue, and a background task deletes all that wait in one transaction. A
+  batch that fails is rolled back, logged and dropped. Removals still waiting
+  when the store is dropped or the process ends are lost, which leaves stale
+  keys behind and costs space (Evidence).
+- **The data dir is on a local disk.** SQLite does not support `WAL` over a
+  network filesystem, and its locking over NFS is unreliable (Failure Modes,
+  Evidence).
 - **Daemon options**: `tenderd` selects SQLite (default) or VSS via flags /
   environment variables (`--vss-url`, `--init-vss`, `--vss-lease-policy`,
   `--force-takeover <epoch>` in spec 05; `--reset-freshness-cell` in spec 06).
@@ -461,7 +469,8 @@ and the wipe guard lists every one.
 
 LDK Node fork patches required by this spec (each offered upstream):
 - **`SqliteStore`**: set `PRAGMA journal_mode = WAL` and `PRAGMA synchronous =
-  FULL`, verify effective pragmas on open, and refuse incompatible settings.
+  FULL`, verify effective pragmas on open, and refuse incompatible settings;
+  delete lazy removals in one background transaction.
 - **`EventQueue`**: serialize `add_event` and `event_handled` under one async
   lock across `read/encode -> persist_queue -> publish to memory`.
 - **`PaymentStore` / `Node`**: durable `inbound_payments_by_hash` index and
@@ -824,6 +833,13 @@ Rust `std` from `rustc 1.99.1` (`58cf8f9c3`, 2026-10-13).
     recovers from the page cache and a later power loss or discard loses.
     That is possible, not demonstrated,
     and which writes are lost together is not established.
+- **`SqliteStore`'s lazy removals** (LDK Node `66690f5`,
+  `src/io/sqlite_store/mod.rs`, read 2026-12-24): a `lazy: true` removal is
+  queued (`:235`) and one task deletes all queued keys in one transaction
+  (`:707`, `:776`); non-lazy removals still finish before they return. A
+  failed batch is rolled back and logged, and its keys stay. Dropping the
+  store drops the queued removals and waits for the operation that holds the
+  connection (`:274`). `TestSyncStore` no longer passes the flag on.
 
 ## Open Questions
 

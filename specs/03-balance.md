@@ -483,7 +483,8 @@ The stream gains these events:
   match what the wallet decided, refused before locking inputs or committing
   to LDK), `interrupted` (an unsigned record orphaned across a restart), and
   `superseded` (a sibling splice round locked and superseded an unconfirmed
-  round).
+  round). A negotiation failure is raised once LDK has saved it, so a crash
+  cannot bring the round back (Evidence).
 - `onchain_payment_confirming`, `onchain_payment_confirmed`,
   `onchain_payment_conflicted` and `onchain_payment_failed`: a send changed
   state. `onchain_payment_failed` is raised when pre-signing negotiation
@@ -583,12 +584,15 @@ can already read the deposit and raise its `splice_in_held` or
   - an unsigned record (`negotiating`, not already `failed`) is marked
     `failed` with `interrupted` only when LDK confirms no pending splice
     candidate on its listed channels, no pending splice request or event
-    inside `ChannelManager` for those channels, no queued event, and no
-    prepared direct transaction exists for it (definitely unsigned; for a
-    channel LDK no longer lists, such as a force-close mid-negotiation, the
-    record fails as `interrupted`, since LDK can report nothing pending for
-    it). Any send whose signed status is ambiguous or whose record cannot be
-    decoded is never marked `interrupted` and never auto-retried;
+    inside `ChannelManager` on any channel, a closed one included until LDK
+    archives its monitor, no queued event, and no prepared direct transaction
+    exists for it. That leaves it unsigned, with one exception (Failure
+    Modes): the query does not match a `SpliceNegotiated` that a close left
+    inside `ChannelManager`. A splice-in whose channel closed
+    while its failure is still inside `ChannelManager` keeps its record until
+    that event is handled, and fails with LDK's reason. Any send whose signed
+    status is ambiguous or whose record cannot be decoded is never marked
+    `interrupted` and never auto-retried;
   - a record that cannot be decoded is left as it is and passed over: it
     never refuses the start, stops the event loop or fails `/balance`. Any
     live splice-in whose record is missing or cannot be decoded, or any
@@ -632,8 +636,9 @@ can already read the deposit and raise its `splice_in_held` or
       and fee rate before locking inputs or committing to LDK);
     - a query (`splice_request_pending`) for whether LDK still tracks a
       splice request by `user_splice_id` in channel state or in
-      `ChannelManager`'s pending events, callable before `Node::start` so
-      startup reconciliation does not drop an active splice-in;
+      `ChannelManager`'s pending events, on closed channels too, callable
+      before `Node::start` so startup reconciliation does not drop an active
+      splice-in;
     - an event when LDK Node discards a negotiated or signed splice round
       the wallet contributed to (channel closed, sibling superseded,
       confirmed conflict, or abandoned before broadcast), carrying its
@@ -688,7 +693,8 @@ can already read the deposit and raise its `splice_in_held` or
 | The wallet's splice locks at one confirmation, a reorg removes it and LDK closes the channel, and a fee-bump round that spends none of its coins, or another spend of the old funding, confirms instead (known limitation) | The coins only its rounds spent, the dead splice's and every losing fee bump's, stay locked, missing from `pending`, with `uncounted` true while no other splice-in is in progress (row below); nothing releases them. LDK Node keeps a signed round's coins until a confirmed transaction spends one of them, since releasing them while a round can still confirm could double-spend them, and here none ever does | The wallet's, on chain, unspent |
 | The LSP fails the wallet's splice after sending its `commitment_signed` | LDK closes the channel (LDK `channel.rs:2122-2138`, a `tx_abort` once the peer's `commitment_signed` is in). The splice's coins stay locked, missing from `pending`, with `uncounted` true while no other splice-in is in progress (row below), until the close is 6 blocks deep: the round may already carry this node's signatures, and LDK keeps such inputs reserved until then (LDK `channel.rs:7952-7954`, "Committed funding remains reserved until the closing transaction has enough confirmations") | The wallet's, on chain, if the close confirms on the old funding; if the LSP broadcasts the splice after the close and it confirms, they are in the closed channel's new funding, which LDK's monitor adopts once it is 6 blocks deep |
 | Coins stay locked by a dead round (rows above) while another splice-in is in progress (known limitation) | While the later splice-in is negotiating with no LDK candidate yet, the locked coins are counted in `pending` as part of it; once it has a candidate, they are in neither number and `uncounted` is false. The balance flags these coins only while no splice-in candidate is live (`crates/node/src/balance.rs:461-506`) | The wallet's, on chain |
-| The daemon restarts while a splice-in or send is negotiated | Once LDK reports nothing pending for the `id` across its listed channels and queued events, a send is `failed` with `interrupted` and a splice-in removes its record and raises `splice_in_failed` with `interrupted`, deciding on its coins again at start | The wallet's; nothing was signed |
+| The daemon restarts while a splice-in or send is negotiated | Once LDK reports nothing pending for the `id` across its channels and queued events, a send is `failed` with `interrupted` and a splice-in removes its record and raises `splice_in_failed` with `interrupted`, deciding on its coins again at start. A splice-in whose failure LDK still holds raises it with LDK's reason once that event is handled, and counts as negotiating until then | The wallet's; nothing was signed |
+| A channel closes once a splice's signatures can leave, and the daemon restarts while LDK's `SpliceNegotiated` is still inside `ChannelManager` (known limitation) | `splice_in_failed` with `interrupted`, although the splice can still confirm; the later event finds no record and raises nothing | The wallet's |
 | The daemon restarts after a splice is signed, before it locks | Reconciled: the splice-in or send resumes in `confirming` | The wallet's, in the channel once it locks |
 | An on-chain sync reads a backend that has not seen the wallet's broadcast splice yet (a load-balanced Esplora whose replicas lag), evicting it | Its spent coins are listed again, still locked. `uncounted` is falsely true while the splice has locked and its coins are listed that way, until a later sync makes the splice canonical again; one in the same second as the eviction does not (Evidence) | The wallet's, in the channel once the splice locks; the coins stay locked meanwhile |
 | The daemon restarts while a locked splice is evicted that way | The coins stay locked across the restart: the splice's round is on record as their owner until it is 6 blocks deep (Evidence). `uncounted` stays falsely true as above. After a lost record `tenderd` also warns, falsely, that the coins are held | The wallet's, in the channel |
@@ -1352,6 +1358,44 @@ whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
   - `splice_out_max` and `max_splice_out_amount` return
     `InsufficientFunds` when the balance cannot cover the fee and a non-dust
     output (`src/lib.rs:2842-2845`).
+- Read on 2026-12-24 at LDK Node `66690f5`:
+  - `Node::splice_request_pending(user_splice_id)` (`src/lib.rs:2569`) asks
+    `ChannelManager` about the channel of every monitor the node holds, so it
+    also covers a closed channel until LDK archives its monitor, at least
+    4,032 blocks after all the channel's funds are first seen settled on
+    chain. One id can have several contributions, and a fee bump can outlive
+    the splice-out it bumps: it then still pays.
+  - A `SpliceNegotiationFailed` is replayed once, so that LDK offers it again
+    only after writing the channel manager with it (`replay_until_saved`,
+    `src/event.rs:1298`). Until handled, `splice_request_pending` stays true,
+    and every later event waits behind it. `ChannelClosed` and
+    `SpliceDiscarded` are not held back. A saved failure does not tell whether
+    the round can confirm: LDK also reports a round as failed whose
+    signatures may have left. A close queues `SpliceNegotiated`, not a
+    failure, for a round whose signatures can leave (rust-lightning
+    `b050555cf`, `ln/channel.rs:7917-7933`, `ln/channelmanager.rs:4903-4918`),
+    and `splice_request_pending` does not match that event
+    (`ln/channelmanager.rs:5534-5556`).
+  - After a fail-stop every splice and fee bump returns `FailStopped`, checked
+    again under the mutex that hands LDK the contribution
+    (`begin_hand_over`, `src/wallet/owned_locks.rs:202`) and after the write
+    before signing. LDK can still take a contribution if the cause is set just
+    after the check; the node signs nothing more in that session, and a
+    splice already waiting for its signatures goes on in the next build.
+  - A splice-out's round belongs to the last request it was signed for, which
+    replaces `0624eff`'s keeping of every id: if LDK drops a splice-out and a
+    later one builds the same transaction, only the later id returns it
+    (`src/lib.rs:3094`). The stored format is unchanged. A round is signed
+    only while LDK lists it under the id being recorded, and the node hands
+    LDK no other contribution between that and the signatures
+    (`src/event.rs:1196`). One LDK already has can still take the round's
+    place; the record then names another id of the same payment, except for
+    two splice-outs asked for at the same time (`src/wallet/owned_locks.rs:193`,
+    commit `7f5351c`).
+  - `splice_out_rounds`' documented condition for paying the recipient another
+    way is now that LDK has persisted the failure, which
+    `SpliceNegotiationFailed` tells, or that a spend of the round's funding is
+    `ANTI_REORG_DELAY` deep (`src/lib.rs:3104-3110`).
 
 ## Open Questions
 

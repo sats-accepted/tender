@@ -1487,6 +1487,17 @@ read on 2026-11-22 or later say so.
   round's `user_splice_id` at fork-private odd TLV `1_000_001`; `a120285`
   reads such a record and drops the ids when it writes it again. The LSP's
   LDK Server stays on `8902f23` on rust-lightning `8653ce2e1`.
+- Later on 2026-12-24 the wallet moved to LDK Node `66690f5`, on the same
+  branch and rust-lightning `b050555cf`: `0624eff` plus seven commits
+  (`063985f` to `66690f5`; spec 03, Evidence; spec 04, Evidence). `SqliteStore`
+  deletes its lazy removals in one background transaction,
+  `Node::splice_request_pending` takes the `user_splice_id` alone and answers
+  for closed channels too, a failed splice is reported once LDK has saved the
+  failure, no splice or fee bump of one is taken after a fail-stop, a
+  splice-out's round belongs to one request and is signed only for the one on
+  record, and `TestSyncStore`, which only tests run, finishes a change it has
+  begun. Nothing serialized changes. The LSP's LDK Server stays on `8902f23` on
+  rust-lightning `8653ce2e1`.
 - RUSTSEC-2026-0543 (2026-09-14, informational "unmaintained", no patched
   version; chronotope/chrono#1768) marks every chrono release unmaintained,
   with jiff and time as alternatives. The wallet does not depend on chrono:
@@ -1889,7 +1900,7 @@ read on 2026-11-22 or later say so.
   feerate would bring back the disagreement this spec rejects. Settled by an
   LDK Node hook that refuses an inbound channel by type, or a check once the
   channel exists and what the wallet does on a mismatch.
-- **Leaving the forks.** The wallet runs the fork's LDK Node `0624eff` on
+- **Leaving the forks.** The wallet runs the fork's LDK Node `66690f5` on
   rust-lightning `b050555cf` and the LSP its `8902f23` on rust-lightning
   `8653ce2e1` (both on branch `wallet-0.3`), through LDK Server `3c4a656`; the
   wallet also takes esplora-client and bdk_esplora from forks (Evidence).
@@ -1935,7 +1946,9 @@ read on 2026-11-22 or later say so.
   cancel of a splice-out that cannot be followed, `InsufficientFunds` from a
   maximum splice-out, no splice watch lock across a store write, the
   concurrent lookups for a claimable payment, `VssStore`'s lazy removals run
-  one at a time,
+  one at a time, `SqliteStore`'s run in one transaction, a failed splice
+  reported once it is saved, one request per splice-out round, signed only for
+  the request on record,
   `Node::inbound_payment_by_hash` and its pre-`claim_funds` barrier,
   `OnchainPayment::{list_unspent, tx_status, max_send_amount}`,
   `UnspentOutput::is_internal`, `Event::OnchainWalletSynced` (`txs` at odd

@@ -165,9 +165,23 @@ impl Project {
     ///
     /// images.env is missing, no slot comes free, or a service does not come up healthy.
     pub fn up() -> Result<Self, Error> {
+        Self::up_with(&[])
+    }
+
+    /// Starts a test's network like [`Self::up`], adding `extra` to the compose environment.
+    ///
+    /// # Errors
+    ///
+    /// images.env is missing, no slot comes free, or a service does not come up healthy.
+    pub fn up_with(extra: &[(&str, &str)]) -> Result<Self, Error> {
         // Stamped once the slot is held, so time spent waiting for one does not age it.
         let slot = Slot::take(Kind::Test)?;
-        let env = env(Kind::Test, now(), slot.name())?;
+        let mut env = env(Kind::Test, now(), slot.name())?;
+        env.extend(
+            extra
+                .iter()
+                .map(|&(key, value)| (key.to_string(), value.to_string())),
+        );
         // Made before `up`, so a failed start is still taken down on drop.
         let project = Self {
             kind: Kind::Test,

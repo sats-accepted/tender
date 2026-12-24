@@ -699,7 +699,11 @@ fn opened_by_lsp(project: &Project) -> Result<Vec<serde_json::Value>, Box<dyn Er
 
 /// A network with the payer connected to the LSP, and the LSP's node ID.
 fn connected() -> Result<(Project, String), Box<dyn Error>> {
-    let project = Project::up()?;
+    connected_with(&[])
+}
+
+fn connected_with(extra: &[(&str, &str)]) -> Result<(Project, String), Box<dyn Error>> {
+    let project = Project::up_with(extra)?;
     project.bootstrap()?;
     let lsp_id = project.lsp_id()?;
     project.connect_payer(&lsp_id)?;
@@ -2873,5 +2877,450 @@ fn a_request_of_another_origin_is_refused(
             refusal("/problems/web-no-origin"),
         ]
     );
+    Ok(())
+}
+
+/// Parses `id <64-hex>` and `sent <txid>, ...` from `tender pay <address> <amount>` stdout.
+fn parse_onchain_pay_output(output: &str) -> Result<(String, String), Box<dyn Error>> {
+    let mut lines = output.lines();
+    let id = lines
+        .next()
+        .and_then(|line| line.strip_prefix("id "))
+        .ok_or_else(|| format!("missing `id <hex>` line: {output:?}"))?
+        .to_string();
+    let sent_line = lines
+        .next()
+        .ok_or_else(|| format!("missing `sent <txid>` line: {output:?}"))?;
+    let txid = sent_line
+        .strip_prefix("sent ")
+        .and_then(|rest| rest.split([',', ' ']).next())
+        .filter(|txid| !txid.is_empty())
+        .ok_or_else(|| format!("missing txid in sent line: {sent_line:?}"))?
+        .to_string();
+    Ok((id, txid))
+}
+
+fn new_harness_address(project: &Project) -> Result<String, Box<dyn Error>> {
+    Ok(project
+        .bitcoin_cli(&["-rpcwallet=harness", "getnewaddress"])?
+        .trim()
+        .to_string())
+}
+
+fn received_confirmed_btc(project: &Project, address: &str) -> Result<String, Box<dyn Error>> {
+    Ok(project
+        .bitcoin_cli(&["-rpcwallet=harness", "getreceivedbyaddress", address, "1"])?
+        .trim()
+        .to_string())
+}
+
+fn wait_for_onchain_event(
+    events: &mut EventStream,
+    wallet: &Wallet,
+    kind: &str,
+    path: &str,
+) -> Result<(), Box<dyn Error>> {
+    loop {
+        let seen = events.wait_for(wallet, kind)?;
+        if seen.path == path {
+            return Ok(());
+        }
+    }
+}
+
+fn assert_onchain_conflict(
+    wallet: &Wallet,
+    id: &str,
+    address: &str,
+    amount_msat: &str,
+    expected_type: &str,
+    expected_location: &str,
+) -> Result<serde_json::Value, Box<dyn Error>> {
+    let (status, location, problem) = wallet.api_post(
+        "/onchain-payments",
+        &serde_json::json!({
+            "id": id,
+            "address": address,
+            "amount_msat": amount_msat,
+        }),
+    )?;
+    assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+    assert_eq!(location.as_deref(), Some(expected_location));
+    assert_eq!(
+        problem.get("type").and_then(serde_json::Value::as_str),
+        Some(expected_type)
+    );
+    Ok(problem)
+}
+
+#[test]
+#[ignore = "needs Docker and just images; run with just e2e"]
+fn an_onchain_send_splices_out_and_the_address_receives_it() -> Result<(), Box<dyn Error>> {
+    const SEND_MSAT: &str = "20000000";
+    let (project, wallet) = with_a_channel()?;
+    let opened = the_channel(&project)?;
+    let opened_txid = funding_txid(&opened)?.to_string();
+    let recipient = new_harness_address(&project)?;
+    let mut events = wallet.subscribe()?;
+
+    let output = wallet.run(&["pay", &recipient, SEND_MSAT])?;
+    let (id, txid) = parse_onchain_pay_output(&output)?;
+    let path = format!("/onchain-payments/{id}");
+    wait_for_onchain_event(
+        &mut events,
+        &wallet,
+        tender_api::EVENT_ONCHAIN_PAYMENT_CONFIRMING,
+        &path,
+    )?;
+
+    let confirming: tender_api::OnchainPayment = wallet.api_get(&path)?;
+    assert_eq!(confirming.id, id);
+    assert_eq!(confirming.address, recipient);
+    assert_eq!(confirming.amount_msat.map(|a| a.0.0), Some(20_000_000));
+    assert_eq!(
+        confirming.state,
+        tender_api::OnchainPaymentState::Confirming
+    );
+    assert_eq!(confirming.txid.as_deref(), Some(txid.as_str()));
+    assert_eq!(confirming.confirmations, Some(0));
+    let tender_api::Fee::Known(fee) = confirming.fee_msat else {
+        panic!("expected known fee_msat, got: {confirming:?}");
+    };
+    assert!(fee.0.0 > 0, "{confirming:?}");
+
+    let dup_problem = assert_onchain_conflict(
+        &wallet,
+        &"11".repeat(32),
+        &recipient,
+        SEND_MSAT,
+        tender_api::PROBLEM_ONCHAIN_PAYMENT_DUPLICATE,
+        &path,
+    )?;
+    assert_eq!(dup_problem["existing_id"], id);
+    assert_onchain_conflict(
+        &wallet,
+        &id,
+        &recipient,
+        SEND_MSAT,
+        tender_api::PROBLEM_ONCHAIN_PAYMENT_EXISTS,
+        &path,
+    )?;
+    assert_onchain_conflict(
+        &wallet,
+        &id,
+        &recipient,
+        "15000000",
+        tender_api::PROBLEM_ONCHAIN_PAYMENT_ID_CONFLICT,
+        &path,
+    )?;
+
+    project.mine(1)?;
+    lsp_at_tip(&project)?;
+    wait_for_onchain_event(
+        &mut events,
+        &wallet,
+        tender_api::EVENT_ONCHAIN_PAYMENT_CONFIRMED,
+        &path,
+    )?;
+
+    let confirmed: tender_api::OnchainPayment = wallet.api_get(&path)?;
+    assert_eq!(confirmed.state, tender_api::OnchainPaymentState::Confirmed);
+    assert_eq!(confirmed.txid.as_deref(), Some(txid.as_str()));
+    assert!(
+        confirmed.confirmations.is_some_and(|c| c >= 1),
+        "{confirmed:?}"
+    );
+    assert_eq!(received_confirmed_btc(&project, &recipient)?, "0.00020000");
+
+    let spliced = wait_for_spliced_channel(&project, &opened_txid)?;
+    assert_eq!(funding_txid(&spliced)?, txid);
+
+    let expected_spendable = 49_500_000 - 20_000_000 - fee.0.0;
+    let after = balance_once(
+        &wallet,
+        expected_spendable,
+        "spendable balance after splice-out",
+        |b| b.spendable_msat.0.0 == expected_spendable && b.pending.is_empty(),
+    )?;
+    assert_eq!(after.spendable_msat.0.0, expected_spendable);
+    assert!(!after.uncounted);
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs Docker and just images; run with just e2e"]
+fn a_deposit_during_a_send_waits_then_is_spliced_in_once_the_send_locks()
+-> Result<(), Box<dyn Error>> {
+    let (project, wallet) = with_a_channel()?;
+    let recipient = new_harness_address(&project)?;
+    let mut events = wallet.subscribe()?;
+
+    let output = wallet.run(&["pay", &recipient, "20000000"])?;
+    let (id, send_txid) = parse_onchain_pay_output(&output)?;
+    let path = format!("/onchain-payments/{id}");
+    wait_for_onchain_event(
+        &mut events,
+        &wallet,
+        tender_api::EVENT_ONCHAIN_PAYMENT_CONFIRMING,
+        &path,
+    )?;
+
+    let deposit_addr = wallet.run(&["address"])?;
+    let deposit_txid = project.send_to_address(&deposit_addr, 50_000)?;
+    events.wait_for(&wallet, tender_api::EVENT_ONCHAIN_RECEIVED)?;
+
+    // Confirm only the deposit so the splice-out stays unlocked in the mempool.
+    let miner_addr = new_harness_address(&project)?;
+    project.bitcoin_cli(&[
+        "generateblock",
+        &miner_addr,
+        &format!("[\"{deposit_txid}\"]"),
+    ])?;
+    lsp_at_tip(&project)?;
+    events.wait_for(&wallet, tender_api::EVENT_ONCHAIN_RECEIVED)?;
+
+    let waiting: tender_api::Balance = wallet.api_get("/balance")?;
+    assert!(
+        waiting.pending.iter().any(|part| {
+            matches!(
+                part,
+                tender_api::PendingPart::Waiting { amount_msat } if amount_msat.0.0 == 50_000_000
+            )
+        }),
+        "expected confirmed deposit to wait during unlocked splice-out: {waiting:?}"
+    );
+    assert!(unconfirmed(&project, &send_txid)?);
+
+    project.mine(1)?;
+    lsp_at_tip(&project)?;
+    wait_for_onchain_event(
+        &mut events,
+        &wallet,
+        tender_api::EVENT_ONCHAIN_PAYMENT_CONFIRMED,
+        &path,
+    )?;
+    events.wait_for(&wallet, tender_api::EVENT_SPLICE_IN_STARTED)?;
+    let splice_in_txid = wait_for_mempool_tx(&project, &send_txid)?;
+
+    project.mine(1)?;
+    lsp_at_tip(&project)?;
+    events.wait_for(&wallet, tender_api::EVENT_SPLICE_IN_CONFIRMED)?;
+    let spliced = wait_for_spliced_channel(&project, &send_txid)?;
+    assert_eq!(funding_txid(&spliced)?, splice_in_txid);
+    Ok(())
+}
+
+fn wait_for_splice_locked(
+    project: &Project,
+    wallet: &Wallet,
+    prev_funding_txid: &str,
+    expected_txid: &str,
+) -> Result<(), Box<dyn Error>> {
+    let spliced = wait_for_spliced_channel(project, prev_funding_txid)?;
+    assert_eq!(funding_txid(&spliced)?, expected_txid);
+    let mut channel_error = None;
+    until(
+        "the wallet to lock the spliced funding",
+        WAIT,
+        || match the_api_channel(wallet) {
+            Ok(channel) => Ok(channel.funding_txid.as_deref() == Some(expected_txid)),
+            Err(err) => {
+                channel_error = Some(err);
+                Ok(true)
+            }
+        },
+    )?;
+    if let Some(err) = channel_error {
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs Docker and just images; run with just e2e"]
+fn a_receive_needing_inbound_while_a_send_confirms_is_refused() -> Result<(), Box<dyn Error>> {
+    const OVER_ROOM_MSAT: &str = "60000000";
+    let (project, wallet) = with_a_channel()?;
+    let opened = the_channel(&project)?;
+    let opened_txid = funding_txid(&opened)?;
+    let recipient = new_harness_address(&project)?;
+    let mut events = wallet.subscribe()?;
+
+    let output = wallet.run(&["pay", &recipient, "20000000"])?;
+    let (id, send_txid) = parse_onchain_pay_output(&output)?;
+    let path = format!("/onchain-payments/{id}");
+    wait_for_onchain_event(
+        &mut events,
+        &wallet,
+        tender_api::EVENT_ONCHAIN_PAYMENT_CONFIRMING,
+        &path,
+    )?;
+
+    let request = serde_json::json!({ "amount_msat": OVER_ROOM_MSAT, "description": "" });
+    let (status, location, problem) = wallet.api_post("/invoices", &request)?;
+    assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+    assert_eq!(location, None);
+    assert_eq!(problem["type"], "/problems/splice-unlocked");
+    assert_eq!(problem["txid"], send_txid.as_str());
+    assert_eq!(problem["confirmations"], 0);
+
+    assert_eq!(
+        receive(&wallet, &project, "1000000")?,
+        "received 1000000 msat, the LSP withheld 0 msat"
+    );
+
+    project.mine(1)?;
+    lsp_at_tip(&project)?;
+    wait_for_onchain_event(
+        &mut events,
+        &wallet,
+        tender_api::EVENT_ONCHAIN_PAYMENT_CONFIRMED,
+        &path,
+    )?;
+    wait_for_splice_locked(&project, &wallet, opened_txid, &send_txid)?;
+    receive(&wallet, &project, OVER_ROOM_MSAT)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs Docker and just images; run with just e2e"]
+fn a_retry_of_a_send_through_a_new_channel_after_a_close_gets_409() -> Result<(), Box<dyn Error>> {
+    const SEND_MSAT: &str = "20000000";
+    let (project, wallet) = with_a_channel()?;
+    let recipient = new_harness_address(&project)?;
+    let send_id = "22".repeat(32);
+    let path = format!("/onchain-payments/{send_id}");
+    let mut events = wallet.subscribe()?;
+
+    let output = wallet.run(&["pay", &recipient, SEND_MSAT, "--id", &send_id])?;
+    let (id, send_txid) = parse_onchain_pay_output(&output)?;
+    assert_eq!(id, send_id);
+    wait_for_onchain_event(
+        &mut events,
+        &wallet,
+        tender_api::EVENT_ONCHAIN_PAYMENT_CONFIRMING,
+        &path,
+    )?;
+    let opened = the_channel(&project)?;
+    let opened_txid = funding_txid(&opened)?;
+    project.mine(1)?;
+    lsp_at_tip(&project)?;
+    wait_for_onchain_event(
+        &mut events,
+        &wallet,
+        tender_api::EVENT_ONCHAIN_PAYMENT_CONFIRMED,
+        &path,
+    )?;
+    wait_for_splice_locked(&project, &wallet, opened_txid, &send_txid)?;
+    let confirmed: tender_api::OnchainPayment = wallet.api_get(&path)?;
+    assert_eq!(
+        confirmed.state,
+        tender_api::OnchainPaymentState::Confirmed,
+        "{confirmed:?}"
+    );
+
+    let channel = the_channel(&project)?;
+    let field = |name: &str| {
+        channel[name]
+            .as_str()
+            .ok_or_else(|| format!("no {name}: {channel}"))
+    };
+    project.node(
+        "lsp",
+        &[
+            "force-close-channel",
+            field("user_channel_id")?,
+            field("counterparty_node_id")?,
+        ],
+    )?;
+    project.mine(1)?;
+    lsp_at_tip(&project)?;
+    balance_once(
+        &wallet,
+        49_500_000,
+        "the closed channel to clear spendable",
+        |b| b.spendable_msat.0.0 == 0,
+    )?;
+
+    assert_eq!(receive(&wallet, &project, FIRST_MSAT)?, FIRST_RECEIVED);
+
+    assert_onchain_conflict(
+        &wallet,
+        &send_id,
+        &recipient,
+        SEND_MSAT,
+        tender_api::PROBLEM_ONCHAIN_PAYMENT_EXISTS,
+        &path,
+    )?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs Docker and just images; run with just e2e"]
+fn the_lsp_bumps_a_splice_out_and_its_version_confirms() -> Result<(), Box<dyn Error>> {
+    // LDK Server defaults contribute_only_to_own_splices to true, blocking counterparty RBF.
+    let (project, lsp_id) =
+        connected_with(&[("TENDER_LSP_CONTRIBUTE_ONLY_TO_OWN_SPLICES", "false")])?;
+    project.serve_gossip(&lsp_id)?;
+    let rgs_url = format!("http://{}", project.port("rgs", 8080)?);
+    let wallet = Wallet::new(&project, &lsp_id, &rgs_url, &[])?;
+    assert_eq!(receive(&wallet, &project, FIRST_MSAT)?, FIRST_RECEIVED);
+    // Clear the zero-conf open from the mempool so wait_for_mempool_tx sees only the replacement.
+    project.mine(1)?;
+    lsp_at_tip(&project)?;
+
+    let recipient = new_harness_address(&project)?;
+    let mut events = wallet.subscribe()?;
+
+    let output = wallet.run(&["pay", &recipient, "20000000"])?;
+    let (id, txid_v1) = parse_onchain_pay_output(&output)?;
+    let path = format!("/onchain-payments/{id}");
+    wait_for_onchain_event(
+        &mut events,
+        &wallet,
+        tender_api::EVENT_ONCHAIN_PAYMENT_CONFIRMING,
+        &path,
+    )?;
+
+    let channel = the_channel(&project)?;
+    let field = |name: &str| {
+        channel[name]
+            .as_str()
+            .ok_or_else(|| format!("no {name}: {channel}"))
+    };
+    project.node(
+        "lsp",
+        &[
+            "splice-in",
+            field("user_channel_id")?,
+            field("counterparty_node_id")?,
+            "5000sat",
+        ],
+    )?;
+    let txid_v2 = wait_for_mempool_tx(&project, &txid_v1)?;
+    assert_ne!(txid_v2, txid_v1);
+    let mempool: Vec<String> = serde_json::from_str(&project.bitcoin_cli(&["getrawmempool"])?)?;
+    assert!(
+        !mempool.contains(&txid_v1),
+        "v1 still in mempool: {mempool:?}"
+    );
+
+    project.mine(1)?;
+    lsp_at_tip(&project)?;
+    wait_for_onchain_event(
+        &mut events,
+        &wallet,
+        tender_api::EVENT_ONCHAIN_PAYMENT_CONFIRMED,
+        &path,
+    )?;
+
+    let confirmed: tender_api::OnchainPayment = wallet.api_get(&path)?;
+    assert_eq!(confirmed.state, tender_api::OnchainPaymentState::Confirmed);
+    assert_eq!(confirmed.txid.as_deref(), Some(txid_v2.as_str()));
+    assert!(
+        confirmed.confirmations.is_some_and(|c| c >= 1),
+        "{confirmed:?}"
+    );
+    assert_eq!(received_confirmed_btc(&project, &recipient)?, "0.00020000");
     Ok(())
 }

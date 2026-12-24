@@ -1,7 +1,8 @@
-//! Spec 01, Failure Modes: the node's fail-stop, spec 03, Receives and the splice slot: a buy
-//! held open, and spec 03, Failure Modes: a lock record that no longer decodes. All are driven by
-//! store calls the `fault-injection` build of `tenderd` fails or holds; `just e2e-faults` runs
-//! these against that build.
+//! Spec 01, Failure Modes: the node's fail-stop; spec 03, Receives and the splice slot: a buy
+//! held open; spec 03, Failure Modes: a lock record that no longer decodes; and spec 03, Records
+//! and restarts: killing `tenderd` at each write of an on-chain send. All are driven by store
+//! calls the `fault-injection` build of `tenderd` fails or holds; `just e2e-faults` runs these
+//! against that build.
 
 use std::io::Write as _;
 use std::os::unix::net::UnixStream as StdUnixStream;
@@ -486,4 +487,248 @@ fn a_broken_lock_record_warns_and_splices_in() -> Result<(), Box<dyn Error>> {
     assert_eq!(after.pending, [], "{after:?}");
     assert!(after.uncounted, "{after:?}");
     Ok(())
+}
+
+struct KillPoint<'a> {
+    address: &'a str,
+    amount_msat: &'a str,
+    gate: &'a str,
+    id: &'a str,
+    nth: usize,
+}
+
+fn kill_at_onchain_write(
+    project: &Project,
+    wallet: &mut Wallet,
+    faults: &Faults,
+    point: &KillPoint<'_>,
+) -> Result<(), Box<dyn Error>> {
+    let plan = format!(
+        "write tender/onchain_payments/{} {} gate:{}",
+        point.id, point.nth, point.gate
+    );
+    wallet.restart(project, &faults.env(&plan))?;
+    let mut paying = wallet.spawn(&["pay", point.address, point.amount_msat, "--id", point.id])?;
+    faults.parked(point.gate)?;
+    wallet.daemon.stop();
+    // Once POST returns Negotiating, `tender pay` waits out a daemon restart instead of exiting.
+    paying.stop();
+    wallet.start_again(project, &[])
+}
+
+fn confirm_onchain_send(
+    project: &Project,
+    wallet: &Wallet,
+    events: &mut EventStream,
+    prev_funding_txid: &str,
+    path: &str,
+    address: &str,
+    expected_btc: &str,
+) -> Result<(), Box<dyn Error>> {
+    project.mine(1)?;
+    lsp_at_tip(project)?;
+    wait_for_onchain_event(
+        events,
+        wallet,
+        tender_api::EVENT_ONCHAIN_PAYMENT_CONFIRMED,
+        path,
+    )?;
+    let confirmed: tender_api::OnchainPayment = wallet.api_get(path)?;
+    assert_eq!(
+        confirmed.state,
+        tender_api::OnchainPaymentState::Confirmed,
+        "{confirmed:?}"
+    );
+    let txid = confirmed
+        .txid
+        .as_deref()
+        .ok_or_else(|| format!("confirmed send has no txid: {confirmed:?}"))?;
+    wait_for_splice_locked(project, wallet, prev_funding_txid, txid)?;
+    assert_eq!(received_confirmed_btc(project, address)?, expected_btc);
+    Ok(())
+}
+
+/// Write 1 (begin): before the `Negotiating` record commits and before LDK is called.
+fn verify_kill_at_write_one(
+    project: &Project,
+    wallet: &mut Wallet,
+    faults: &Faults,
+) -> Result<(), Box<dyn Error>> {
+    let prev = funding_txid(&the_channel(project)?)?.to_string();
+    let id = "a1".repeat(32);
+    let path = format!("/onchain-payments/{id}");
+    let addr = new_harness_address(project)?;
+    kill_at_onchain_write(
+        project,
+        wallet,
+        faults,
+        &KillPoint {
+            address: &addr,
+            amount_msat: "15000000",
+            gate: "w1",
+            id: &id,
+            nth: 1,
+        },
+    )?;
+    let (status, _, _) = wallet.api(Method::GET, &path, Bytes::new())?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let mut events = wallet.subscribe()?;
+    let out = wallet.run(&["pay", &addr, "15000000", "--id", &id])?;
+    let _ = parse_onchain_pay_output(&out)?;
+    wait_for_onchain_event(
+        &mut events,
+        wallet,
+        tender_api::EVENT_ONCHAIN_PAYMENT_CONFIRMING,
+        &path,
+    )?;
+    confirm_onchain_send(
+        project,
+        wallet,
+        &mut events,
+        &prev,
+        &path,
+        &addr,
+        "0.00015000",
+    )
+}
+
+/// Write 2 (built): after LDK accepted the splice, before its built contribution commits.
+fn verify_kill_at_write_two(
+    project: &Project,
+    wallet: &mut Wallet,
+    faults: &Faults,
+) -> Result<(), Box<dyn Error>> {
+    let prev = funding_txid(&the_channel(project)?)?.to_string();
+    let id = "a2".repeat(32);
+    let path = format!("/onchain-payments/{id}");
+    let addr = new_harness_address(project)?;
+    kill_at_onchain_write(
+        project,
+        wallet,
+        faults,
+        &KillPoint {
+            address: &addr,
+            amount_msat: "10000000",
+            gate: "w2",
+            id: &id,
+            nth: 2,
+        },
+    )?;
+    let mut events = wallet.subscribe()?;
+    let after: tender_api::OnchainPayment = wallet.api_get(&path)?;
+    match after.state {
+        tender_api::OnchainPaymentState::Confirming => {
+            assert_onchain_conflict(
+                wallet,
+                &id,
+                &addr,
+                "10000000",
+                tender_api::PROBLEM_ONCHAIN_PAYMENT_EXISTS,
+                &path,
+            )?;
+        }
+        tender_api::OnchainPaymentState::Failed => {
+            wallet.run(&["pay", &addr, "10000000", "--id", &id])?;
+            wait_for_onchain_event(
+                &mut events,
+                wallet,
+                tender_api::EVENT_ONCHAIN_PAYMENT_CONFIRMING,
+                &path,
+            )?;
+        }
+        tender_api::OnchainPaymentState::Negotiating => {
+            assert_onchain_conflict(
+                wallet,
+                &id,
+                &addr,
+                "10000000",
+                tender_api::PROBLEM_ONCHAIN_PAYMENT_EXISTS,
+                &path,
+            )?;
+            wait_for_onchain_event(
+                &mut events,
+                wallet,
+                tender_api::EVENT_ONCHAIN_PAYMENT_CONFIRMING,
+                &path,
+            )?;
+        }
+        other => {
+            return Err(format!("unexpected state after kill at write 2: {other:?}").into());
+        }
+    }
+    confirm_onchain_send(
+        project,
+        wallet,
+        &mut events,
+        &prev,
+        &path,
+        &addr,
+        "0.00010000",
+    )
+}
+
+/// Write 3 (signed): on `SpliceNegotiated`, before `Signed` commits or is acknowledged.
+fn verify_kill_at_write_three(
+    project: &Project,
+    wallet: &mut Wallet,
+    faults: &Faults,
+) -> Result<(), Box<dyn Error>> {
+    let prev = funding_txid(&the_channel(project)?)?.to_string();
+    let id = "a3".repeat(32);
+    let path = format!("/onchain-payments/{id}");
+    let addr = new_harness_address(project)?;
+    kill_at_onchain_write(
+        project,
+        wallet,
+        faults,
+        &KillPoint {
+            address: &addr,
+            amount_msat: "10000000",
+            gate: "w3",
+            id: &id,
+            nth: 3,
+        },
+    )?;
+    let mut events = wallet.subscribe()?;
+    let after: tender_api::OnchainPayment = wallet.api_get(&path)?;
+    if after.state == tender_api::OnchainPaymentState::Negotiating {
+        wait_for_onchain_event(
+            &mut events,
+            wallet,
+            tender_api::EVENT_ONCHAIN_PAYMENT_CONFIRMING,
+            &path,
+        )?;
+    } else {
+        assert_eq!(
+            after.state,
+            tender_api::OnchainPaymentState::Confirming,
+            "{after:?}"
+        );
+    }
+    assert_onchain_conflict(
+        wallet,
+        &id,
+        &addr,
+        "10000000",
+        tender_api::PROBLEM_ONCHAIN_PAYMENT_EXISTS,
+        &path,
+    )?;
+    confirm_onchain_send(
+        project,
+        wallet,
+        &mut events,
+        &prev,
+        &path,
+        &addr,
+        "0.00010000",
+    )
+}
+
+#[test]
+#[ignore = "needs Docker, just images and the fault-injection tenderd; run with just e2e-faults"]
+fn a_kill_at_each_write_of_an_onchain_send_recovers_and_pays_once() -> Result<(), Box<dyn Error>> {
+    let (project, mut wallet, faults) = faulty_wallet()?;
+    verify_kill_at_write_one(&project, &mut wallet, &faults)?;
+    verify_kill_at_write_two(&project, &mut wallet, &faults)?;
+    verify_kill_at_write_three(&project, &mut wallet, &faults)
 }

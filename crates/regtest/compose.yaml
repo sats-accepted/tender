@@ -160,3 +160,4 @@ configs:
       inbound_splice_min_depth = 1
       # Spec 00, One channel: a buy the LSP cannot splice fails back, never opening a second.
       existing_client_buys = "splice_or_fail"
+      contribute_only_to_own_splices = ${TENDER_LSP_CONTRIBUTE_ONLY_TO_OWN_SPLICES:-true}

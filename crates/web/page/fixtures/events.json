@@ -16,6 +16,22 @@
     "event": "lagged"
   },
   {
+    "data": "{\"path\":\"/onchain-payments/3333333333333333333333333333333333333333333333333333333333333333\"}",
+    "event": "onchain_payment_confirmed"
+  },
+  {
+    "data": "{\"path\":\"/onchain-payments/3333333333333333333333333333333333333333333333333333333333333333\"}",
+    "event": "onchain_payment_confirming"
+  },
+  {
+    "data": "{\"path\":\"/onchain-payments/3333333333333333333333333333333333333333333333333333333333333333\"}",
+    "event": "onchain_payment_conflicted"
+  },
+  {
+    "data": "{\"failure\":{\"reason\":\"peer_disconnected\"},\"path\":\"/onchain-payments/3333333333333333333333333333333333333333333333333333333333333333\"}",
+    "event": "onchain_payment_failed"
+  },
+  {
     "data": "{\"path\":\"/balance\"}",
     "event": "onchain_received"
   },

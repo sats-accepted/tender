@@ -117,6 +117,10 @@ test("every event but lagged has its own label, and a name without one shows as 
     invoice_expired: "Invoice expired",
     invoice_paid: "Invoice paid",
     invoice_payment_failed: "A payment to an invoice failed",
+    onchain_payment_confirmed: "On-chain payment confirmed",
+    onchain_payment_confirming: "On-chain payment confirming",
+    onchain_payment_conflicted: "On-chain payment conflicted",
+    onchain_payment_failed: "On-chain payment failed",
     onchain_received: "Received on chain",
     payment_failed: "Payment failed",
     payment_succeeded: "Payment succeeded",
@@ -128,5 +132,5 @@ test("every event but lagged has its own label, and a name without one shows as 
   for (const [name, label] of Object.entries(labels)) {
     assert.equal(text.event(name), label, name);
   }
-  assert.equal(text.event("onchain_payment_confirmed"), "onchain_payment_confirmed");
+  assert.equal(text.event("unknown_event"), "unknown_event");
 });

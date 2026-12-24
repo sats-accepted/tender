@@ -826,12 +826,14 @@ impl Wallet {
             max_splice_in_fee_share: settings.max_splice_in_fee_share,
         };
         let splice_slot = SpliceSlot::default();
+        let queued_onchain_send_events = kv.onchain_sends.attach_events();
         let events = Events::start(
             &runtime,
             Arc::clone(&node),
             kv.clone(),
             StartupState {
                 deadlines: initial_deadlines,
+                queued_onchain_send_events,
                 seen_deposits: initial_deposits,
                 splice_events: initial_splice_events,
             },

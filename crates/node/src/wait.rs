@@ -32,7 +32,9 @@ use crate::invoices::{
     self, BatchLookupError, Change, ExpireBatchError, ExpiryOutcome, RecordError, RepairError,
 };
 use crate::kv::{self, KvError, KvStore};
-use crate::onchain_sends::{self, SettleError, Splices};
+use crate::onchain_sends::{
+    self, OnchainSendEvent, OnchainSendFailure, OnchainSendId, SettleError, Splices,
+};
 use crate::pay::Reason;
 use crate::slot::SpliceSlot;
 use crate::splice_in::{
@@ -283,6 +285,17 @@ pub enum WalletEvent {
     },
     /// An invoice the wallet made reached its end unpaid, by the wallet's clock.
     InvoiceExpired { payment_hash: PaymentHash },
+    /// An on-chain send confirmed on chain.
+    OnchainPaymentConfirmed { id: OnchainSendId, txid: Txid },
+    /// An on-chain send was signed and is confirming, or returned to confirming after a reorg.
+    OnchainPaymentConfirming { id: OnchainSendId, txid: Txid },
+    /// An on-chain send conflicted with a confirmed transaction.
+    OnchainPaymentConflicted { id: OnchainSendId, txid: Txid },
+    /// An on-chain send was recorded as failed.
+    OnchainPaymentFailed {
+        id: OnchainSendId,
+        reason: OnchainSendFailure,
+    },
     /// An on-chain deposit was first seen or confirmed.
     OnchainReceived {
         txid: Txid,
@@ -306,6 +319,21 @@ pub enum WalletEvent {
     SpliceInHeld { held: HeldPart },
     /// A splice-in was negotiated and signed.
     SpliceInStarted { txid: Txid },
+}
+
+impl From<OnchainSendEvent> for WalletEvent {
+    fn from(event: OnchainSendEvent) -> Self {
+        match event {
+            OnchainSendEvent::Confirmed { id, txid } => Self::OnchainPaymentConfirmed { id, txid },
+            OnchainSendEvent::Confirming { id, txid } => {
+                Self::OnchainPaymentConfirming { id, txid }
+            }
+            OnchainSendEvent::Conflicted { id, txid } => {
+                Self::OnchainPaymentConflicted { id, txid }
+            }
+            OnchainSendEvent::Failed { id, reason } => Self::OnchainPaymentFailed { id, reason },
+        }
+    }
 }
 
 impl From<SpliceInEvent> for WalletEvent {
@@ -416,6 +444,7 @@ pub(crate) struct Events {
 /// Startup repair outputs handed to the event loop when the node starts.
 pub(crate) struct StartupState {
     pub(crate) deadlines: Vec<(PaymentHash, Duration)>,
+    pub(crate) queued_onchain_send_events: mpsc::UnboundedReceiver<OnchainSendEvent>,
     pub(crate) seen_deposits: HashMap<Txid, DepositConfirmation>,
     pub(crate) splice_events: Vec<SpliceInEvent>,
 }
@@ -533,6 +562,10 @@ async fn apply_record(
             reason,
         } => (payment_hash, Change::FailedBack(reason)),
         WalletEvent::InvoiceExpired { .. }
+        | WalletEvent::OnchainPaymentConfirmed { .. }
+        | WalletEvent::OnchainPaymentConfirming { .. }
+        | WalletEvent::OnchainPaymentConflicted { .. }
+        | WalletEvent::OnchainPaymentFailed { .. }
         | WalletEvent::OnchainReceived { .. }
         | WalletEvent::PaymentSucceeded { .. }
         | WalletEvent::SpliceInConfirmed { .. }
@@ -575,6 +608,10 @@ async fn record(node: &Arc<Node>, kv: &KvStore, event: WalletEvent) -> Result<()
         | WalletEvent::PaymentFailed { payment_hash, .. }
         | WalletEvent::PaymentReceived { payment_hash } => payment_hash,
         WalletEvent::InvoiceExpired { .. }
+        | WalletEvent::OnchainPaymentConfirmed { .. }
+        | WalletEvent::OnchainPaymentConfirming { .. }
+        | WalletEvent::OnchainPaymentConflicted { .. }
+        | WalletEvent::OnchainPaymentFailed { .. }
         | WalletEvent::OnchainReceived { .. }
         | WalletEvent::PaymentSucceeded { .. }
         | WalletEvent::SpliceInConfirmed { .. }
@@ -795,6 +832,7 @@ pub(crate) fn detect_onchain_received(
 struct LoopState {
     deadlines: Deadlines<PaymentHash>,
     driver: Driver,
+    queued_onchain_send_events: mpsc::UnboundedReceiver<OnchainSendEvent>,
     seen_deposits: HashMap<Txid, DepositConfirmation>,
 }
 
@@ -815,6 +853,7 @@ async fn handle(
     let mut state = LoopState {
         deadlines,
         driver,
+        queued_onchain_send_events: startup.queued_onchain_send_events,
         seen_deposits: startup.seen_deposits,
     };
     for splice_event in startup.splice_events {
@@ -834,6 +873,10 @@ async fn handle(
         let event = tokio::select! {
             biased;
             _ = stop.changed() => return Ok(()),
+            Some(send_event) = state.queued_onchain_send_events.recv() => {
+                let _ = sender.send(WalletEvent::from(send_event));
+                continue;
+            }
             Some((payment_hash, deadline)) = new_deadlines.recv() => {
                 state.deadlines.add(payment_hash, deadline);
                 continue;
@@ -890,7 +933,7 @@ async fn on_event(
             let _ = sender.send(WalletEvent::OnchainReceived { txid, status });
         }
     }
-    onchain_sends::handle_event(node, kv, event)
+    let onchain_send_events = onchain_sends::handle_event(node, kv, event)
         .await
         .map_err(Unhandled::OnchainSend)?;
     for splice_event in splice_in::handle_event(node, kv, &mut state.driver, event)
@@ -901,7 +944,16 @@ async fn on_event(
     }
     // An event not yet marked handled replays on the next start, which subscribers
     // reading the store take in their stride.
-    acknowledge().map_err(Unhandled::EventHandled)
+    acknowledge().map_err(Unhandled::EventHandled)?;
+    // After `acknowledge`: `SpliceNegotiationFailed` stays pending in LDK until handled, so a
+    // subscriber reading on `onchain_payment_failed` would otherwise still see `negotiating`.
+    while let Ok(send_event) = state.queued_onchain_send_events.try_recv() {
+        let _ = sender.send(WalletEvent::from(send_event));
+    }
+    for send_event in onchain_send_events {
+        let _ = sender.send(WalletEvent::from(send_event));
+    }
+    Ok(())
 }
 
 /// Waits for the loop's `work` to end, then records how before `sender` drops, so every
@@ -1657,9 +1709,10 @@ mod tests {
         let mut state = LoopState {
             deadlines: Deadlines::default(),
             driver: Driver::new(config, SpliceSlot::default()),
+            queued_onchain_send_events: kv.onchain_sends.attach_events(),
             seen_deposits: HashMap::new(),
         };
-        let (sender, _) = broadcast::channel(BACKLOG);
+        let (sender, mut receiver) = broadcast::channel(BACKLOG);
 
         is_refusing.store(true, Ordering::SeqCst);
         let refused = handle.block_on(on_event(&node, &kv, &mut state, &sender, &signed, || {
@@ -1669,10 +1722,17 @@ mod tests {
             refused,
             Err(Unhandled::OnchainSend(SettleError::Kv(KvError::Io { .. })))
         ));
+        assert!(receiver.try_recv().is_err());
 
         is_refusing.store(false, Ordering::SeqCst);
+        let outside = OnchainSendId([0x42; 32]);
+        kv.onchain_sends.emit(OnchainSendEvent::Failed {
+            id: outside,
+            reason: OnchainSendFailure::Refused,
+        });
         let mut is_acknowledged = false;
         let acknowledge = || {
+            assert!(receiver.try_recv().is_err());
             is_acknowledged = true;
             Ok(())
         };
@@ -1687,6 +1747,17 @@ mod tests {
             ))
             .unwrap();
         assert!(is_acknowledged);
+        assert_eq!(
+            receiver.try_recv(),
+            Ok(WalletEvent::OnchainPaymentFailed {
+                id: outside,
+                reason: OnchainSendFailure::Refused,
+            })
+        );
+        assert_eq!(
+            receiver.try_recv(),
+            Ok(WalletEvent::OnchainPaymentConfirming { id: SEND, txid })
+        );
         let recorded = handle.block_on(kv.onchain_send(SEND)).unwrap().unwrap();
         let Recorded::Signed(versions) = recorded.recorded else {
             panic!("acknowledged before it was recorded");

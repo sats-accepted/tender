@@ -89,7 +89,7 @@ test("every fixture tender-api serializes decodes", () => {
   const events = (fixture("events") as { event: string; data: string }[]).map(({ event, data }) =>
     decode.streamEvent(event, data),
   );
-  assert.equal(events.length, 12);
+  assert.equal(events.length, 16);
   assert.deepEqual(
     events.filter((event) => event.kind === "changed" && event.held !== null).map((event) => event.kind === "changed" && event.held?.reason),
     ["fee_over_limit", "fee_over_share"],

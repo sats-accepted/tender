@@ -11,11 +11,16 @@ use futures_util::stream;
 use serde::Serialize;
 use tender_api::{
     Changed, EVENT_INVOICE_EXPIRED, EVENT_INVOICE_PAID, EVENT_INVOICE_PAYMENT_FAILED, EVENT_LAGGED,
-    EVENT_ONCHAIN_RECEIVED, EVENT_PAYMENT_FAILED, EVENT_PAYMENT_SUCCEEDED,
-    EVENT_SPLICE_IN_CONFIRMED, EVENT_SPLICE_IN_FAILED, EVENT_SPLICE_IN_HELD,
-    EVENT_SPLICE_IN_STARTED, Failure, HeldPart as WireHeldPart, Lagged, MsatString, ProblemDetails,
+    EVENT_ONCHAIN_PAYMENT_CONFIRMED, EVENT_ONCHAIN_PAYMENT_CONFIRMING,
+    EVENT_ONCHAIN_PAYMENT_CONFLICTED, EVENT_ONCHAIN_PAYMENT_FAILED, EVENT_ONCHAIN_RECEIVED,
+    EVENT_PAYMENT_FAILED, EVENT_PAYMENT_SUCCEEDED, EVENT_SPLICE_IN_CONFIRMED,
+    EVENT_SPLICE_IN_FAILED, EVENT_SPLICE_IN_HELD, EVENT_SPLICE_IN_STARTED, Failure,
+    HeldPart as WireHeldPart, Lagged, MsatString, ProblemDetails,
 };
-use tender_node::{FailedBack, HeldPart, Next, Reason, SpliceInFailure, Subscription, WalletEvent};
+use tender_node::{
+    FailedBack, HeldPart, Next, OnchainSendFailure, OnchainSendId, Reason, SpliceInFailure,
+    Subscription, WalletEvent,
+};
 use tokio::sync::watch;
 
 use super::Served;
@@ -37,6 +42,18 @@ pub(super) fn reason_wire(reason: Reason) -> Failure {
         withheld_msat: None,
         quoted_msat: None,
     }
+}
+
+fn onchain_send_failure_wire(reason: OnchainSendFailure) -> Failure {
+    Failure {
+        reason: reason.code().to_string(),
+        withheld_msat: None,
+        quoted_msat: None,
+    }
+}
+
+fn onchain_payment_path(id: OnchainSendId) -> String {
+    format!("/onchain-payments/{id}")
 }
 
 fn splice_in_failure_wire(reason: SpliceInFailure) -> Failure {
@@ -91,6 +108,25 @@ fn named(event: WalletEvent) -> (&'static str, Changed) {
         WalletEvent::InvoiceExpired { payment_hash } => (
             EVENT_INVOICE_EXPIRED,
             changed(invoices::path_of(payment_hash), None),
+        ),
+        WalletEvent::OnchainPaymentConfirmed { id, .. } => (
+            EVENT_ONCHAIN_PAYMENT_CONFIRMED,
+            changed(onchain_payment_path(id), None),
+        ),
+        WalletEvent::OnchainPaymentConfirming { id, .. } => (
+            EVENT_ONCHAIN_PAYMENT_CONFIRMING,
+            changed(onchain_payment_path(id), None),
+        ),
+        WalletEvent::OnchainPaymentConflicted { id, .. } => (
+            EVENT_ONCHAIN_PAYMENT_CONFLICTED,
+            changed(onchain_payment_path(id), None),
+        ),
+        WalletEvent::OnchainPaymentFailed { id, reason } => (
+            EVENT_ONCHAIN_PAYMENT_FAILED,
+            changed(
+                onchain_payment_path(id),
+                Some(onchain_send_failure_wire(reason)),
+            ),
         ),
         WalletEvent::OnchainReceived { .. } => (
             EVENT_ONCHAIN_RECEIVED,
@@ -192,7 +228,9 @@ fn streamed<S: Source + Send + 'static>(
             status = OK,
             description = "Server-Sent Events: invoice_paid, invoice_expired, invoice_payment_failed, \
                            payment_succeeded, payment_failed, onchain_received, splice_in_started, \
-                           splice_in_held, splice_in_confirmed and splice_in_failed, each with a \
+                           splice_in_held, splice_in_confirmed, splice_in_failed, \
+                           onchain_payment_confirming, onchain_payment_confirmed, \
+                           onchain_payment_conflicted and onchain_payment_failed, each with a \
                            Changed as its data, and lagged, with a Lagged, before the stream ends",
             content_type = "text/event-stream",
             body = String,
@@ -290,6 +328,46 @@ mod tests {
         let (name, data) = json(WalletEvent::PaymentSucceeded { payment_hash: HASH });
         assert_eq!(name, "payment_succeeded");
         assert_eq!(data["path"], format!("/payments/{}", "07".repeat(32)));
+    }
+
+    #[test]
+    fn onchain_payment_events_name_the_send_by_path_and_any_failure_reason() {
+        use tender_node::bitcoin::Txid;
+        use tender_node::bitcoin::hashes::Hash as _;
+
+        let id = OnchainSendId([0x09; 32]);
+        let path = format!("/onchain-payments/{}", "09".repeat(32));
+        let txid = Txid::from_byte_array([0xcd; 32]);
+        for (event, expected_name) in [
+            (
+                WalletEvent::OnchainPaymentConfirmed { id, txid },
+                "onchain_payment_confirmed",
+            ),
+            (
+                WalletEvent::OnchainPaymentConfirming { id, txid },
+                "onchain_payment_confirming",
+            ),
+            (
+                WalletEvent::OnchainPaymentConflicted { id, txid },
+                "onchain_payment_conflicted",
+            ),
+        ] {
+            let (name, data) = json(event);
+            assert_eq!(name, expected_name);
+            assert_eq!(data, serde_json::json!({"path": path}));
+        }
+        let (name, data) = json(WalletEvent::OnchainPaymentFailed {
+            id,
+            reason: OnchainSendFailure::PeerDisconnected,
+        });
+        assert_eq!(name, "onchain_payment_failed");
+        assert_eq!(
+            data,
+            serde_json::json!({
+                "path": path,
+                "failure": {"reason": "peer_disconnected"}
+            })
+        );
     }
 
     #[test]

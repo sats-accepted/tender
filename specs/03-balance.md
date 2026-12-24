@@ -521,15 +521,16 @@ The stream gains these events:
   signed sends, the first evaluation at start records each send's state in
   memory without raising events, and later evaluations when a direct send is
   signed and on
-  `SpliceNegotiated`, `ChannelReady`, the on-chain sync event and a
-  splice-out's status change event compare each send's derived state
-  (`confirming`, `confirmed` or `conflicted`) against the last state seen in
-  memory and raise the event for any change, including a reorg back to
-  `confirming`.
+  `SpliceNegotiated`, `SpliceNegotiationFailed`, `ChannelReady`, the
+  on-chain sync event and a splice-out's status change event compare each
+  send's derived state (`confirming`, `confirmed` or `conflicted`) against
+  the last state seen in memory and raise the event for any change,
+  including a reorg back to `confirming`.
   Chain transitions among those three states missed while the daemon was
-  down raise no event on restart, as `invoice_expired` does (spec 01);
-  LDK-queued `SpliceNegotiated` and `SpliceNegotiationFailed` events still
-  replay until handled.
+  down, and failures recorded during exclusive pre-start replay or repair
+  (before any client can subscribe), raise no event on restart, as
+  `invoice_expired` does (spec 01); LDK-queued `SpliceNegotiated` and
+  `SpliceNegotiationFailed` events still replay until handled.
 
 Each names the resource it changed by path: `/balance`, or the send.
 
@@ -657,9 +658,9 @@ can already read the deposit and raise its `splice_in_held` or
      remembered for live settling: at start, repair settles every send from
      disk.
 - The wallet settles every send at start, and settles every open send on
-  `SpliceNegotiated`, `SpliceNegotiationFailed`, `ChannelReady`, and
-  `SpliceTxStatusChanged`. A round dies with an event or a restart, so nothing
-  polls:
+  `SpliceNegotiated`, `SpliceNegotiationFailed`, `ChannelReady`,
+  `OnchainWalletSynced`, and `SpliceTxStatusChanged`. A round dies with an
+  event or a restart, so nothing polls:
   - on an open channel, once LDK drops it with the wallet's signatures never
     sent. LDK persists and reports that;
   - once another transaction spending the same funding, such as a close or a

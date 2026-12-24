@@ -36,6 +36,10 @@ fn seen_invoice(event: WalletEvent, payment_hash: PaymentHash) -> Seen<FailedBac
         WalletEvent::PaymentReceived { payment_hash: hash } if hash == payment_hash => Seen::Ending,
         WalletEvent::FailedBack { .. }
         | WalletEvent::InvoiceExpired { .. }
+        | WalletEvent::OnchainPaymentConfirmed { .. }
+        | WalletEvent::OnchainPaymentConfirming { .. }
+        | WalletEvent::OnchainPaymentConflicted { .. }
+        | WalletEvent::OnchainPaymentFailed { .. }
         | WalletEvent::OnchainReceived { .. }
         | WalletEvent::PaymentFailed { .. }
         | WalletEvent::PaymentReceived { .. }
@@ -59,6 +63,10 @@ fn seen_send(event: WalletEvent, payment_hash: PaymentHash) -> Seen<Infallible, 
         }
         WalletEvent::FailedBack { .. }
         | WalletEvent::InvoiceExpired { .. }
+        | WalletEvent::OnchainPaymentConfirmed { .. }
+        | WalletEvent::OnchainPaymentConfirming { .. }
+        | WalletEvent::OnchainPaymentConflicted { .. }
+        | WalletEvent::OnchainPaymentFailed { .. }
         | WalletEvent::OnchainReceived { .. }
         | WalletEvent::PaymentFailed { .. }
         | WalletEvent::PaymentReceived { .. }
@@ -262,17 +270,25 @@ mod tests {
     const HASH: PaymentHash = PaymentHash([1; 32]);
     const OTHER: PaymentHash = PaymentHash([2; 32]);
 
-    fn every_event(payment_hash: PaymentHash) -> [WalletEvent; 10] {
+    fn every_event(payment_hash: PaymentHash) -> [WalletEvent; 14] {
         use ldk_node::bitcoin::Txid;
         use ldk_node::bitcoin::hashes::Hash as _;
 
         let txid = Txid::from_byte_array([0x11; 32]);
+        let id = crate::OnchainSendId(payment_hash.0);
         [
             WalletEvent::FailedBack {
                 payment_hash,
                 reason: FailedBack::Refused(Refusal::Duplicate),
             },
             WalletEvent::InvoiceExpired { payment_hash },
+            WalletEvent::OnchainPaymentConfirmed { id, txid },
+            WalletEvent::OnchainPaymentConfirming { id, txid },
+            WalletEvent::OnchainPaymentConflicted { id, txid },
+            WalletEvent::OnchainPaymentFailed {
+                id,
+                reason: crate::OnchainSendFailure::PeerDisconnected,
+            },
             WalletEvent::OnchainReceived {
                 txid,
                 status: crate::DepositConfirmation::Confirmed,
@@ -303,6 +319,10 @@ mod tests {
         let [
             failed_back,
             expired,
+            onchain_confirmed,
+            onchain_confirming,
+            onchain_conflicted,
+            onchain_failed,
             onchain_received,
             failed,
             received,
@@ -317,6 +337,10 @@ mod tests {
             Seen::Final(InvoiceEnd::Expired)
         );
         assert_eq!(seen_invoice(received, HASH), Seen::Ending);
+        assert_eq!(seen_invoice(onchain_confirmed, HASH), Seen::Other);
+        assert_eq!(seen_invoice(onchain_confirming, HASH), Seen::Other);
+        assert_eq!(seen_invoice(onchain_conflicted, HASH), Seen::Other);
+        assert_eq!(seen_invoice(onchain_failed, HASH), Seen::Other);
         assert_eq!(seen_invoice(onchain_received, HASH), Seen::Other);
         assert_eq!(seen_invoice(failed, HASH), Seen::Other);
         assert_eq!(seen_invoice(succeeded, HASH), Seen::Other);
@@ -340,6 +364,10 @@ mod tests {
         let [
             failed_back,
             expired,
+            onchain_confirmed,
+            onchain_confirming,
+            onchain_conflicted,
+            onchain_failed,
             onchain_received,
             failed,
             received,
@@ -353,6 +381,10 @@ mod tests {
         assert_eq!(seen_send(succeeded, HASH), Seen::Ending);
         assert_eq!(seen_send(failed_back, HASH), Seen::Other);
         assert_eq!(seen_send(expired, HASH), Seen::Other);
+        assert_eq!(seen_send(onchain_confirmed, HASH), Seen::Other);
+        assert_eq!(seen_send(onchain_confirming, HASH), Seen::Other);
+        assert_eq!(seen_send(onchain_conflicted, HASH), Seen::Other);
+        assert_eq!(seen_send(onchain_failed, HASH), Seen::Other);
         assert_eq!(seen_send(onchain_received, HASH), Seen::Other);
         assert_eq!(seen_send(received, HASH), Seen::Other);
         assert_eq!(seen_send(splice_confirmed, HASH), Seen::Other);

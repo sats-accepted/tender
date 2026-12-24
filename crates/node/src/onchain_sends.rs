@@ -23,9 +23,11 @@ use ldk_node::{
 };
 use tender_core::amount::{Msat, Sat};
 use tender_core::fee_rate::{FeeRate, MaxOnchainFeeRate, ResolvedRate, SatPerVb};
-use tender_core::onchain_send::{self, Amount, Cost, NamedRate, Observation, SignedSend, Version};
+use tender_core::onchain_send::{
+    self, Amount, Cost, NamedRate, Observation, SignedSend, SignedState, Version,
+};
 use tokio::runtime::Handle;
-use tokio::sync::OwnedMutexGuard;
+use tokio::sync::{OwnedMutexGuard, mpsc};
 use tokio::task::JoinError;
 
 use crate::kv::{
@@ -313,6 +315,7 @@ impl<N> Decided<N> {
             recorded: Recorded::Negotiating,
         };
         // Before the write, which can return an error and still be kept.
+        kv.onchain_sends.clear_seen(&held);
         kv.onchain_sends.set_open(&held, true);
         kv.write_onchain_send(&held, &send)
             .await
@@ -382,7 +385,14 @@ impl<N: SpliceOutNode> BegunSend<N> {
         };
         log::warn!("splice {user_splice_id} of send {id}: {why}");
         match kv
-            .settle_held_send(&held, send, ended, Queued::SinceTheStart, asking(&node))
+            .settle_held_send(
+                &held,
+                send,
+                ended,
+                Queued::SinceTheStart,
+                Observe::OutsideLoop,
+                asking(&node),
+            )
             .await
         {
             Err(source) => Err(OnchainSendError::new(
@@ -751,6 +761,26 @@ impl OnchainSend {
         matches!(self.recorded, Recorded::Failed(_)) && splices.is_over()
     }
 
+    /// The derived phase of this send's stored signed versions alone, without unstored rounds.
+    fn stored_phase(&self, splices: &Splices) -> Option<SignedPhase> {
+        let Recorded::Signed(versions) = &self.recorded else {
+            return None;
+        };
+        let versions: Vec<_> = versions
+            .iter()
+            .copied()
+            .map(|version| {
+                let seen = splices
+                    .rounds
+                    .iter()
+                    .find(|round| round.txid == version.txid)
+                    .map_or(Observation::Unconfirmed, |round| observation(&round.status));
+                (version, seen)
+            })
+            .collect();
+        onchain_send::state(&versions).map(|signed| SignedPhase::from(signed.state))
+    }
+
     /// The send's state.
     fn shown(&self, splices: &Splices) -> OnchainSendState {
         let stored: Vec<SignedVersion> = match &self.recorded {
@@ -1074,12 +1104,83 @@ fn decode(bytes: &[u8]) -> Result<OnchainSend, RecordDecodeError> {
     }
 }
 
+/// A state change of a send on chain (spec 03, Events).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum OnchainSendEvent {
+    Confirmed {
+        id: OnchainSendId,
+        txid: Txid,
+    },
+    Confirming {
+        id: OnchainSendId,
+        txid: Txid,
+    },
+    Conflicted {
+        id: OnchainSendId,
+        txid: Txid,
+    },
+    Failed {
+        id: OnchainSendId,
+        reason: OnchainSendFailure,
+    },
+}
+
+/// The derived phase of a signed send, compared in memory across evaluations (spec 03, Events).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SignedPhase {
+    Confirmed,
+    Confirming,
+    Conflicted,
+}
+
+impl From<SignedState> for SignedPhase {
+    fn from(state: SignedState) -> Self {
+        match state {
+            SignedState::Confirmed { .. } => Self::Confirmed,
+            SignedState::Confirming => Self::Confirming,
+            SignedState::Conflicted => Self::Conflicted,
+        }
+    }
+}
+
+impl SignedPhase {
+    fn event(self, id: OnchainSendId, txid: Txid) -> OnchainSendEvent {
+        match self {
+            Self::Confirmed => OnchainSendEvent::Confirmed { id, txid },
+            Self::Confirming => OnchainSendEvent::Confirming { id, txid },
+            Self::Conflicted => OnchainSendEvent::Conflicted { id, txid },
+        }
+    }
+}
+
+/// Whether [`Sends::observe_phase`] retains the new phase in `seen` after comparing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Seen {
+    Drop,
+    Keep,
+}
+
+/// How [`KvStore::change_asked_send`] updates the open set and raises events after a write.
+enum Observe<'a> {
+    /// Live event loop: updates `open` and `seen`, collecting any state-change event.
+    Collect(&'a mut Vec<OnchainSendEvent>),
+    /// Background or request path outside the event loop: emits a transition to `Failed` through
+    /// the loop's channel and keeps signed sends open until the loop observes them.
+    OutsideLoop,
+    /// Startup replay before `repair`: leaves `seen` for `repair` and emits nothing.
+    Replay,
+    /// Startup `repair`: seeds `seen` for open signed sends without raising events.
+    Seed,
+}
+
 /// What the wallet keeps in memory of its sends.
 #[derive(Clone, Default)]
 pub(crate) struct Sends {
     /// Attempts that LDK accepted (`splice_out` returned `Ok`, or LDK held live state for them at
     /// start or while running). While running, an accepted attempt ends only by the two-case rule.
     accepted: Arc<Mutex<HashSet<UserSpliceId>>>,
+    /// Delivers `Failed` transitions recorded outside the event loop to the loop's broadcast.
+    events: Arc<Mutex<Option<mpsc::UnboundedSender<OnchainSendEvent>>>>,
     /// One per send, held across every read, question to LDK and write that changes its record.
     locks: Arc<Mutex<HashMap<OnchainSendId, Weak<tokio::sync::Mutex<()>>>>>,
     /// Those still negotiating or for which [`Splices::is_open`] when last asked about. The repair
@@ -1088,6 +1189,8 @@ pub(crate) struct Sends {
     /// Each send's attempts that LDK has reported ended since the start, kept until the send
     /// settles out of `Negotiating`.
     reported: Arc<Mutex<HashMap<OnchainSendId, Vec<Ended>>>>,
+    /// Last derived phase observed for open signed sends (left as is if a record turns undecodable).
+    seen: Arc<Mutex<HashMap<OnchainSendId, SignedPhase>>>,
 }
 
 /// Held by the one task that may change the record of `id`. Whoever holds one waits for no other and
@@ -1159,6 +1262,52 @@ impl Sends {
         } else {
             of_send.push(ended);
         }
+    }
+
+    pub(crate) fn attach_events(&self) -> mpsc::UnboundedReceiver<OnchainSendEvent> {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let mut events = self.events.lock().unwrap_or_else(PoisonError::into_inner);
+        *events = Some(sender);
+        receiver
+    }
+
+    pub(crate) fn emit(&self, event: OnchainSendEvent) {
+        let events = self.events.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(sender) = events.as_ref() {
+            let _ = sender.send(event);
+        }
+    }
+
+    fn is_open(&self, held: &SendLock) -> bool {
+        let open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        open.contains(&held.id)
+    }
+
+    fn clear_seen(&self, held: &SendLock) {
+        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        seen.remove(&held.id);
+    }
+
+    fn seed_seen(&self, held: &SendLock, phase: Option<SignedPhase>) {
+        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        match phase {
+            None => {
+                seen.remove(&held.id);
+            }
+            Some(phase) => {
+                seen.insert(held.id, phase);
+            }
+        }
+    }
+
+    /// Updates `seen` for `held`'s send and reports whether `phase` differs from the last seen one.
+    fn observe_phase(&self, held: &SendLock, phase: SignedPhase, retain: Seen) -> bool {
+        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        let previous = match retain {
+            Seen::Drop => seen.remove(&held.id),
+            Seen::Keep => seen.insert(held.id, phase),
+        };
+        previous != Some(phase)
     }
 
     /// Drops in-memory settlement tracking once `send` is no longer `Negotiating`.
@@ -1266,13 +1415,17 @@ impl KvStore {
         &self,
         held: &SendLock,
         send: OnchainSend,
+        observe: Observe<'_>,
         ask: impl Fn(OnchainSendId, Vec<UserSpliceId>) -> F,
         change: impl FnOnce(OnchainSend, &Splices) -> Option<OnchainSend>,
     ) -> Result<(OnchainSend, Splices), E>
     where
         F: Future<Output = Result<Splices, E>>,
     {
+        let was_negotiating = send.recorded == Recorded::Negotiating;
+        let was_open = self.onchain_sends.is_open(held);
         let splices = ask(held.id, send.user_splice_ids()).await?;
+        let prior_closed_phase = (!was_open).then(|| send.stored_phase(&splices)).flatten();
         let send = match change(send.clone(), &splices) {
             None => send,
             Some(changed) => {
@@ -1281,6 +1434,8 @@ impl KvStore {
             }
         };
         // After the write: a send whose change was not recorded stays open.
+        let keep_open = matches!(send.recorded, Recorded::Negotiating) || splices.is_open();
+        let retain_seen = if keep_open { Seen::Keep } else { Seen::Drop };
         if matches!(send.recorded, Recorded::Negotiating) {
             for splice in splices
                 .pending
@@ -1292,8 +1447,65 @@ impl KvStore {
             }
             self.onchain_sends.set_open(held, true);
         } else {
-            self.onchain_sends.set_open(held, splices.is_open());
             self.onchain_sends.clear_settled(held, &send);
+            match observe {
+                Observe::Collect(_) | Observe::Replay | Observe::Seed => {
+                    self.onchain_sends.set_open(held, splices.is_open());
+                }
+                Observe::OutsideLoop => {
+                    // Keep signed sends in `open` so the event loop still observes final transitions.
+                    if matches!(send.recorded, Recorded::Failed(_)) {
+                        self.onchain_sends.set_open(held, splices.is_open());
+                    } else if splices.is_open() {
+                        self.onchain_sends.set_open(held, true);
+                    }
+                }
+            }
+        }
+        match observe {
+            Observe::Collect(events) => match send.shown(&splices) {
+                OnchainSendState::Failed(_) | OnchainSendState::Negotiating => {
+                    self.onchain_sends.clear_seen(held);
+                    if was_negotiating && let Recorded::Failed(reason) = send.recorded {
+                        events.push(OnchainSendEvent::Failed {
+                            id: held.id,
+                            reason,
+                        });
+                    }
+                }
+                OnchainSendState::Signed(signed) => {
+                    let phase = SignedPhase::from(signed.state);
+                    if prior_closed_phase == Some(phase) {
+                        self.onchain_sends
+                            .seed_seen(held, keep_open.then_some(phase));
+                    } else if self.onchain_sends.observe_phase(held, phase, retain_seen) {
+                        events.push(phase.event(held.id, signed.version.txid));
+                    }
+                }
+            },
+            Observe::OutsideLoop => {
+                if was_negotiating && let Recorded::Failed(reason) = send.recorded {
+                    self.onchain_sends.clear_seen(held);
+                    self.onchain_sends.emit(OnchainSendEvent::Failed {
+                        id: held.id,
+                        reason,
+                    });
+                } else if let Some(phase) = prior_closed_phase
+                    && splices.is_open()
+                {
+                    self.onchain_sends.seed_seen(held, Some(phase));
+                }
+            }
+            Observe::Replay => {}
+            Observe::Seed => match send.shown(&splices) {
+                OnchainSendState::Failed(_) | OnchainSendState::Negotiating => {
+                    self.onchain_sends.clear_seen(held);
+                }
+                OnchainSendState::Signed(signed) => {
+                    let phase = keep_open.then(|| SignedPhase::from(signed.state));
+                    self.onchain_sends.seed_seen(held, phase);
+                }
+            },
         }
         Ok((send, splices))
     }
@@ -1303,6 +1515,7 @@ impl KvStore {
         &self,
         id: OnchainSendId,
         queued: Queued,
+        observe: Observe<'_>,
         ask: impl Fn(OnchainSendId, Vec<UserSpliceId>) -> F,
     ) -> Result<(), E>
     where
@@ -1313,12 +1526,13 @@ impl KvStore {
         let held = self.onchain_sends.lock(id).await;
         match self.stored_onchain_send(&held).await? {
             Stored::Missing => {
+                self.onchain_sends.clear_seen(&held);
                 self.onchain_sends.set_open(&held, false);
                 Ok(())
             }
             Stored::Unreadable => Ok(()),
             Stored::Send(send) => self
-                .settle_held_send(&held, *send, None, queued, ask)
+                .settle_held_send(&held, *send, None, queued, observe, ask)
                 .await
                 .map(drop),
         }
@@ -1330,6 +1544,7 @@ impl KvStore {
         send: OnchainSend,
         ended: Option<Ended>,
         queued: Queued,
+        observe: Observe<'_>,
         ask: impl Fn(OnchainSendId, Vec<UserSpliceId>) -> F,
     ) -> Result<(OnchainSend, Splices), E>
     where
@@ -1344,7 +1559,7 @@ impl KvStore {
                 reported: &reported,
             },
         };
-        self.change_asked_send(held, send, ask, |send, splices| {
+        self.change_asked_send(held, send, observe, ask, |send, splices| {
             send.settled(splices, ended, mode)
         })
         .await
@@ -1355,6 +1570,7 @@ impl KvStore {
         &self,
         skip: Option<OnchainSendId>,
         queued: Queued,
+        mut events: Option<&mut Vec<OnchainSendEvent>>,
         ask: impl Fn(OnchainSendId, Vec<UserSpliceId>) -> F,
     ) -> Result<(), E>
     where
@@ -1362,7 +1578,11 @@ impl KvStore {
     {
         for id in self.onchain_sends.open() {
             if skip != Some(id) {
-                self.settle_onchain_send(id, queued, &ask).await?;
+                let observe = match events.as_deref_mut() {
+                    Some(events) => Observe::Collect(events),
+                    None => Observe::Replay,
+                };
+                self.settle_onchain_send(id, queued, observe, &ask).await?;
             }
         }
         Ok(())
@@ -1389,8 +1609,8 @@ impl KvStore {
         Ok(negotiating)
     }
 
-    /// Settles every open send other than `skip`, returning the current `user_splice_id` of each
-    /// one that remains `Negotiating`.
+    /// Settles every open `Negotiating` send other than `skip`, returning the current
+    /// `user_splice_id` of each one that remains `Negotiating`.
     pub(crate) async fn settle_other_negotiating_onchain_sends<E: From<KvError>, F>(
         &self,
         skip: Option<OnchainSendId>,
@@ -1406,16 +1626,26 @@ impl KvStore {
             }
             let held = self.onchain_sends.lock(id).await;
             match self.stored_onchain_send(&held).await? {
-                Stored::Missing => self.onchain_sends.set_open(&held, false),
-                Stored::Unreadable => {}
-                Stored::Send(send) => {
+                Stored::Missing => {
+                    self.onchain_sends.clear_seen(&held);
+                    self.onchain_sends.set_open(&held, false);
+                }
+                Stored::Send(send) if send.recorded == Recorded::Negotiating => {
                     let (settled, _) = self
-                        .settle_held_send(&held, *send, None, Queued::SinceTheStart, &ask)
+                        .settle_held_send(
+                            &held,
+                            *send,
+                            None,
+                            Queued::SinceTheStart,
+                            Observe::OutsideLoop,
+                            &ask,
+                        )
                         .await?;
                     if settled.recorded == Recorded::Negotiating {
                         negotiating.push(settled.attempt.user_splice_id);
                     }
                 }
+                Stored::Send(_) | Stored::Unreadable => {}
             }
         }
         Ok(negotiating)
@@ -1434,7 +1664,7 @@ impl KvStore {
         loop {
             let Page { ids, next, .. } = self.onchain_sends_page(page).await?;
             for id in ids {
-                self.settle_onchain_send(id, Queued::BeforeTheStart, &ask)
+                self.settle_onchain_send(id, Queued::BeforeTheStart, Observe::Seed, &ask)
                     .await?;
             }
             if next.is_none() {
@@ -1454,7 +1684,14 @@ impl KvStore {
             match self.onchain_send(held.id).await? {
                 None => Ok(None),
                 Some(send) => self
-                    .settle_held_send(held, send, None, Queued::SinceTheStart, asking(node))
+                    .settle_held_send(
+                        held,
+                        send,
+                        None,
+                        Queued::SinceTheStart,
+                        Observe::OutsideLoop,
+                        asking(node),
+                    )
                     .await
                     .map(Some),
             }
@@ -1782,7 +2019,7 @@ pub enum SettleError {
     Kv(#[from] KvError),
 }
 
-/// Applies a splice event of LDK Node's to the sends it concerns.
+/// Applies a splice or sync event of LDK Node's to the sends it concerns.
 ///
 /// A round the LSP started, to replace the wallet's, carries the wallet's contribution and its
 /// `user_splice_id` along, so its [`Event::SpliceNegotiated`] adds a version like any other.
@@ -1790,14 +2027,17 @@ async fn record_event<E: From<KvError>, F>(
     kv: &KvStore,
     event: &Event,
     queued: Queued,
+    mut events: Option<&mut Vec<OnchainSendEvent>>,
     ask: impl Fn(OnchainSendId, Vec<UserSpliceId>) -> F,
 ) -> Result<(), E>
 where
     F: Future<Output = Result<Splices, E>>,
 {
     match event {
-        Event::ChannelReady { .. } | Event::SpliceTxStatusChanged { .. } => {
-            kv.settle_open_sends(None, queued, &ask).await
+        Event::ChannelReady { .. }
+        | Event::OnchainWalletSynced { .. }
+        | Event::SpliceTxStatusChanged { .. } => {
+            kv.settle_open_sends(None, queued, events, &ask).await
         }
         Event::SpliceNegotiated {
             new_funding_txo,
@@ -1819,7 +2059,11 @@ where
                     Owner::Send(held, send) => {
                         let id = held.id;
                         handled = Some(id);
-                        kv.change_asked_send(&held, *send, &ask, |send, splices| {
+                        let observe = match events.as_deref_mut() {
+                            Some(events) => Observe::Collect(events),
+                            None => Observe::Replay,
+                        };
+                        kv.change_asked_send(&held, *send, observe, &ask, |send, splices| {
                             let is_replaced = send.attempt.user_splice_id != *user_splice_id;
                             let signed = send.with_round(*user_splice_id, txid, splices)?;
                             if is_replaced {
@@ -1835,7 +2079,7 @@ where
                     }
                 }
             }
-            kv.settle_open_sends(handled, queued, &ask).await
+            kv.settle_open_sends(handled, queued, events, &ask).await
         }
         Event::SpliceNegotiationFailed {
             reason,
@@ -1859,12 +2103,16 @@ where
                             kv.onchain_sends.accept(*user_splice_id);
                             kv.onchain_sends.report(&held, ended);
                         }
-                        kv.settle_held_send(&held, *send, Some(ended), queued, &ask)
+                        let observe = match events.as_deref_mut() {
+                            Some(events) => Observe::Collect(events),
+                            None => Observe::Replay,
+                        };
+                        kv.settle_held_send(&held, *send, Some(ended), queued, observe, &ask)
                             .await?;
                     }
                 }
             }
-            kv.settle_open_sends(handled, queued, &ask).await
+            kv.settle_open_sends(handled, queued, events, &ask).await
         }
         _ => Ok(()),
     }
@@ -1875,7 +2123,7 @@ pub(crate) async fn handle_event(
     node: &Arc<Node>,
     kv: &KvStore,
     event: &Event,
-) -> Result<(), SettleError> {
+) -> Result<Vec<OnchainSendEvent>, SettleError> {
     let node = Arc::clone(node);
     handle_event_with(kv, event, move |user_splice_ids| {
         splices_on_node(&node, user_splice_ids)
@@ -1887,8 +2135,17 @@ async fn handle_event_with(
     kv: &KvStore,
     event: &Event,
     splices: impl Fn(Vec<UserSpliceId>) -> Splices + Clone + Send + 'static,
-) -> Result<(), SettleError> {
-    record_event(kv, event, Queued::SinceTheStart, ask_blocking(splices)).await
+) -> Result<Vec<OnchainSendEvent>, SettleError> {
+    let mut events = Vec::new();
+    record_event(
+        kv,
+        event,
+        Queued::SinceTheStart,
+        Some(&mut events),
+        ask_blocking(splices),
+    )
+    .await?;
+    Ok(events)
 }
 
 /// What LDK and LDK Node say of the splices of a send, once they have answered.
@@ -1915,9 +2172,13 @@ pub(crate) async fn replay_event(
     event: &Event,
     splices: impl Fn(Vec<UserSpliceId>) -> Splices,
 ) -> Result<(), KvError> {
-    record_event(kv, event, Queued::BeforeTheStart, |_, user_splice_ids| {
-        ready(Ok(splices(user_splice_ids)))
-    })
+    record_event(
+        kv,
+        event,
+        Queued::BeforeTheStart,
+        None,
+        |_, user_splice_ids| ready(Ok(splices(user_splice_ids))),
+    )
     .await
 }
 
@@ -1946,7 +2207,6 @@ pub(crate) mod tests {
     use ldk_node::lightning_types::string::UntrustedString;
     use ldk_node::{NodeError, SpliceCandidate, SpliceDetails, SpliceOutput, UserChannelId};
     use proptest::prelude::*;
-    use tender_core::onchain_send::SignedState;
 
     use super::OnchainSendState as Shown;
     use super::*;
@@ -2330,7 +2590,11 @@ pub(crate) mod tests {
     }
 
     /// The running node's `event`, by the way the event loop takes.
-    pub(crate) fn hear(kv: &KvStore, ldk: &Ldk, event: &Event) -> Result<(), SettleError> {
+    pub(crate) fn hear(
+        kv: &KvStore,
+        ldk: &Ldk,
+        event: &Event,
+    ) -> Result<Vec<OnchainSendEvent>, SettleError> {
         let ldk = ldk.clone();
         block_on(handle_event_with(kv, event, move |asked| {
             ldk.splices(&asked)
@@ -2338,7 +2602,9 @@ pub(crate) mod tests {
     }
 
     fn live(kv: &KvStore, ldk: &Ldk, event: &Event) -> Option<OnchainSendId> {
-        changed_by(kv, || hear(kv, ldk, event).unwrap())
+        changed_by(kv, || {
+            hear(kv, ldk, event).unwrap();
+        })
     }
 
     /// An event queued before the start, by the way the start takes.
@@ -3382,8 +3648,13 @@ pub(crate) mod tests {
             rounds: vec![(other, round(20, UNDECIDED))],
             ..Ldk::default()
         };
-        block_on(kv.settle_onchain_send(id(200), Queued::SinceTheStart, other_drained.ask()))
-            .unwrap();
+        block_on(kv.settle_onchain_send(
+            id(200),
+            Queued::SinceTheStart,
+            Observe::OutsideLoop,
+            other_drained.ask(),
+        ))
+        .unwrap();
         assert_eq!(kept(), [(id(200), vec![ended(other)])]);
 
         // Once `ID` settles to `Failed`, its report is dropped immediately while `other`'s stays.
@@ -3398,8 +3669,13 @@ pub(crate) mod tests {
             assert_eq!(kept(), [(id(200), vec![ended(other)])]);
             assert!(!may_retry(&kv, &undrained));
 
-            block_on(kv.settle_onchain_send(ID, Queued::SinceTheStart, Ldk::default().ask()))
-                .unwrap();
+            block_on(kv.settle_onchain_send(
+                ID,
+                Queued::SinceTheStart,
+                Observe::OutsideLoop,
+                Ldk::default().ask(),
+            ))
+            .unwrap();
             assert!(may_retry(&kv, &Ldk::default()));
             splice = begin(&kv, &Ldk::default(), request()).unwrap();
         }
@@ -4046,8 +4322,13 @@ pub(crate) mod tests {
                     "{refused:?}"
                 );
             }
-            block_on(kv.settle_onchain_send(id, Queued::SinceTheStart, Ldk::default().ask()))
-                .unwrap();
+            block_on(kv.settle_onchain_send(
+                id,
+                Queued::SinceTheStart,
+                Observe::OutsideLoop,
+                Ldk::default().ask(),
+            ))
+            .unwrap();
             assert_eq!(raw(&memory, id), bytes);
         }
     }
@@ -4173,9 +4454,16 @@ pub(crate) mod tests {
             }
         };
         block_on(async {
+            let mut events = Vec::new();
             let (signed, settled) = tokio::join!(
-                record_event(&kv, &signed, Queued::SinceTheStart, ldk.ask()),
-                kv.settle_onchain_send(ID, Queued::SinceTheStart, slowly),
+                record_event(
+                    &kv,
+                    &signed,
+                    Queued::SinceTheStart,
+                    Some(&mut events),
+                    ldk.ask()
+                ),
+                kv.settle_onchain_send(ID, Queued::SinceTheStart, Observe::OutsideLoop, slowly),
             );
             signed.unwrap();
             settled.unwrap();
@@ -4194,9 +4482,12 @@ pub(crate) mod tests {
         let ldk = RefCell::new(Ldk::default());
         block_on(async {
             let held = kv.onchain_sends.lock(ID).await;
-            let settle = kv.settle_onchain_send(ID, Queued::SinceTheStart, |_, asked| {
-                ready(Ok::<_, KvError>(ldk.borrow().splices(&asked)))
-            });
+            let settle = kv.settle_onchain_send(
+                ID,
+                Queued::SinceTheStart,
+                Observe::OutsideLoop,
+                |_, asked| ready(Ok::<_, KvError>(ldk.borrow().splices(&asked))),
+            );
             let ((), settled) = tokio::join!(
                 async {
                     tokio::task::yield_now().await;
@@ -4220,8 +4511,12 @@ pub(crate) mod tests {
         let ldk = Ldk::default();
         block_on(async {
             let held = kv.onchain_sends.lock(id(1)).await;
-            let mut own =
-                std::pin::pin!(kv.settle_onchain_send(id(1), Queued::SinceTheStart, ldk.ask()));
+            let mut own = std::pin::pin!(kv.settle_onchain_send(
+                id(1),
+                Queued::SinceTheStart,
+                Observe::OutsideLoop,
+                ldk.ask()
+            ));
             tokio::select! {
                 biased;
                 _ = &mut own => panic!("settled under another task's lock"),
@@ -4229,7 +4524,7 @@ pub(crate) mod tests {
             }
             tokio::select! {
                 biased;
-                settled = kv.settle_onchain_send(id(2), Queued::SinceTheStart, ldk.ask()) => settled.unwrap(),
+                settled = kv.settle_onchain_send(id(2), Queued::SinceTheStart, Observe::OutsideLoop, ldk.ask()) => settled.unwrap(),
                 () = tokio::task::yield_now() => panic!("waited for another send's lock"),
             }
             drop(held);
@@ -5110,6 +5405,334 @@ pub(crate) mod tests {
             Recorded::Failed(_) | Recorded::Negotiating => Vec::new(),
             Recorded::Signed(versions) => versions.iter().copied().collect(),
         }
+    }
+
+    fn sync_event() -> Event {
+        Event::OnchainWalletSynced {
+            txids: Vec::new(),
+            tip_height: 100,
+            txs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn startup_repair_seeds_signed_sends_and_raises_nothing() {
+        let (memory, kv) = store();
+        let confirming_id = OnchainSendId([0x11; 32]);
+        let confirmed_id = OnchainSendId([0x22; 32]);
+        let conflicted_id = OnchainSendId([0x33; 32]);
+        let orphaned_id = OnchainSendId([0x44; 32]);
+        let already_failed_id = OnchainSendId([0x55; 32]);
+
+        let with_splice = |splice, recorded| OnchainSend {
+            attempt: attempt(UserSpliceId(splice)),
+            ..send(recorded)
+        };
+        put(
+            &memory,
+            confirming_id,
+            encode(&with_splice(1, versions(&[1]))),
+        );
+        put(
+            &memory,
+            confirmed_id,
+            encode(&with_splice(2, versions(&[2]))),
+        );
+        put(
+            &memory,
+            conflicted_id,
+            encode(&with_splice(3, versions(&[3]))),
+        );
+        put(
+            &memory,
+            orphaned_id,
+            encode(&with_splice(4, Recorded::Negotiating)),
+        );
+        put(
+            &memory,
+            already_failed_id,
+            encode(&with_splice(
+                5,
+                Recorded::Failed(OnchainSendFailure::PeerDisconnected),
+            )),
+        );
+
+        let initial = Ldk {
+            best_height: 100,
+            rounds: vec![
+                (UserSpliceId(1), round(1, SIGNED)),
+                (UserSpliceId(2), confirmed(2, 2)),
+                (UserSpliceId(3), beaten(3, 99, DEAD)),
+            ],
+            ..Ldk::default()
+        };
+        repair_by(&kv, &initial).unwrap();
+        assert_eq!(read(&kv, orphaned_id).recorded, interrupted());
+        assert_eq!(hear(&kv, &initial, &status_event()).unwrap(), vec![]);
+
+        let moved = Ldk {
+            best_height: 105,
+            rounds: vec![
+                (UserSpliceId(1), confirmed(1, 1)),
+                (UserSpliceId(2), round(2, SIGNED)),
+                (UserSpliceId(3), beaten(3, 99, DEAD)),
+            ],
+            ..Ldk::default()
+        };
+        let mut events = hear(&kv, &moved, &status_event()).unwrap();
+        events.sort_by_key(|event| match event {
+            OnchainSendEvent::Confirmed { id, .. }
+            | OnchainSendEvent::Confirming { id, .. }
+            | OnchainSendEvent::Conflicted { id, .. }
+            | OnchainSendEvent::Failed { id, .. } => id.0,
+        });
+        assert_eq!(
+            events,
+            vec![
+                OnchainSendEvent::Confirmed {
+                    id: confirming_id,
+                    txid: txid(1),
+                },
+                OnchainSendEvent::Confirming {
+                    id: confirmed_id,
+                    txid: txid(2),
+                },
+            ]
+        );
+        assert!(!kv.onchain_sends.open().contains(&conflicted_id));
+    }
+
+    #[test]
+    fn live_signed_send_emits_on_phase_changes_including_reorg_and_sync() {
+        let (memory, kv) = store();
+        put(&memory, ID, encode(&send(Recorded::Negotiating)));
+        let ldk_unconfirmed = Ldk::with_rounds(&[round(1, SIGNED)]);
+        repair_by(&kv, &Ldk::with_pending(&[FIRST])).unwrap();
+
+        assert_eq!(
+            hear(&kv, &ldk_unconfirmed, &signed_event(Some(FIRST), 1)).unwrap(),
+            vec![OnchainSendEvent::Confirming {
+                id: ID,
+                txid: txid(1)
+            }]
+        );
+        let bumped = Ldk::with_rounds(&[round(1, SIGNED), round(2, SIGNED)]);
+        assert_eq!(
+            hear(&kv, &bumped, &signed_event(Some(FIRST), 2)).unwrap(),
+            vec![]
+        );
+        let one_conf = Ldk::with_rounds(&[round(1, SIGNED), confirmed(2, 1)]);
+        assert_eq!(
+            hear(&kv, &one_conf, &sync_event()).unwrap(),
+            vec![OnchainSendEvent::Confirmed {
+                id: ID,
+                txid: txid(2)
+            }]
+        );
+        let two_conf = Ldk::with_rounds(&[round(1, SIGNED), confirmed(2, 2)]);
+        assert_eq!(hear(&kv, &two_conf, &sync_event()).unwrap(), vec![]);
+        assert_eq!(
+            hear(&kv, &bumped, &status_event()).unwrap(),
+            vec![OnchainSendEvent::Confirming {
+                id: ID,
+                txid: txid(2)
+            }]
+        );
+        let conflicted = Ldk {
+            best_height: 100,
+            rounds: vec![(FIRST, beaten(1, 9, DEAD)), (FIRST, beaten(2, 9, DEAD))],
+            ..Ldk::default()
+        };
+        assert_eq!(
+            hear(&kv, &conflicted, &status_event()).unwrap(),
+            vec![OnchainSendEvent::Conflicted {
+                id: ID,
+                txid: txid(2)
+            }]
+        );
+        let deep = Ldk {
+            best_height: 105,
+            ..conflicted
+        };
+        assert_eq!(hear(&kv, &deep, &status_event()).unwrap(), vec![]);
+        assert_eq!(kv.onchain_sends.open(), Vec::<OnchainSendId>::new());
+    }
+
+    #[test]
+    fn negotiation_failure_emits_failed_once_even_while_pending_and_late_signature_overrides() {
+        let (memory, kv) = store();
+        put(&memory, ID, encode(&send(Recorded::Negotiating)));
+        repair_by(&kv, &Ldk::with_pending(&[FIRST])).unwrap();
+
+        assert_eq!(
+            hear(&kv, &Ldk::with_pending(&[FIRST]), &failed_event(FIRST)).unwrap(),
+            vec![OnchainSendEvent::Failed {
+                id: ID,
+                reason: OnchainSendFailure::PeerDisconnected,
+            }]
+        );
+        assert_eq!(
+            hear(&kv, &Ldk::default(), &channel_ready_event()).unwrap(),
+            vec![]
+        );
+        assert_eq!(kv.onchain_sends.open(), Vec::<OnchainSendId>::new());
+
+        let late_losing = Ldk {
+            best_height: 105,
+            rounds: vec![(FIRST, beaten(7, 9, DEAD))],
+            ..Ldk::default()
+        };
+        assert_eq!(
+            hear(&kv, &late_losing, &signed_event(Some(FIRST), 7)).unwrap(),
+            vec![OnchainSendEvent::Conflicted {
+                id: ID,
+                txid: txid(7)
+            }]
+        );
+    }
+
+    #[test]
+    fn outside_loop_settlement_emits_failed_and_keeps_signed_send_open_for_loop() {
+        let (memory, kv) = store();
+        let mut outside = kv.onchain_sends.attach_events();
+        let failed_id = OnchainSendId([0xaa; 32]);
+        let signed_id = OnchainSendId([0xbb; 32]);
+        put(&memory, failed_id, encode(&send(Recorded::Negotiating)));
+        put(
+            &memory,
+            signed_id,
+            encode(&OnchainSend {
+                attempt: attempt(SECOND),
+                ..send(versions(&[2]))
+            }),
+        );
+        let at_start = Ldk {
+            pending: vec![FIRST],
+            rounds: vec![(SECOND, round(2, SIGNED))],
+            ..Ldk::default()
+        };
+        repair_by(&kv, &at_start).unwrap();
+
+        let live_round = Ldk {
+            pending: vec![FIRST],
+            rounds: vec![(FIRST, round(1, SIGNED)), (SECOND, round(2, SIGNED))],
+            ..Ldk::default()
+        };
+        assert_eq!(
+            hear(&kv, &live_round, &failed_event(FIRST)).unwrap(),
+            vec![OnchainSendEvent::Confirming {
+                id: failed_id,
+                txid: txid(1),
+            }]
+        );
+
+        let now = Ldk {
+            best_height: 106,
+            rounds: vec![(FIRST, beaten(1, 9, DEAD)), (SECOND, confirmed(2, 6))],
+            ..Ldk::default()
+        };
+        let remaining =
+            block_on(kv.settle_other_negotiating_onchain_sends(None, now.ask())).unwrap();
+        assert_eq!(remaining, Vec::<UserSpliceId>::new());
+        assert_eq!(
+            outside.try_recv(),
+            Ok(OnchainSendEvent::Failed {
+                id: failed_id,
+                reason: OnchainSendFailure::PeerDisconnected,
+            })
+        );
+        let node = FakeNode::over(now.clone());
+        let check =
+            block_on(kv.no_onchain_send_in_the_way(signed_id, &request(), &node, patience()));
+        assert!(check.is_err());
+        assert!(kv.onchain_sends.open().contains(&signed_id));
+
+        assert_eq!(
+            hear(&kv, &now, &status_event()).unwrap(),
+            vec![OnchainSendEvent::Confirmed {
+                id: signed_id,
+                txid: txid(2),
+            }]
+        );
+        assert_eq!(kv.onchain_sends.open(), Vec::<OnchainSendId>::new());
+    }
+
+    #[test]
+    fn retry_clears_seen_so_new_attempt_emits_confirming() {
+        let (memory, kv) = store();
+        put(&memory, ID, encode(&send(Recorded::Negotiating)));
+        repair_by(&kv, &Ldk::with_pending(&[FIRST])).unwrap();
+
+        let unstored = Ldk {
+            pending: vec![FIRST],
+            rounds: vec![(FIRST, round(1, SIGNED))],
+            ..Ldk::default()
+        };
+        assert_eq!(
+            hear(&kv, &unstored, &status_event()).unwrap(),
+            vec![OnchainSendEvent::Confirming {
+                id: ID,
+                txid: txid(1)
+            }]
+        );
+        assert_eq!(
+            hear(&kv, &Ldk::default(), &failed_event(FIRST)).unwrap(),
+            vec![OnchainSendEvent::Failed {
+                id: ID,
+                reason: OnchainSendFailure::PeerDisconnected,
+            }]
+        );
+        let second = block_on(begin_by(&kv, &Ldk::default(), ID, request(), ESTIMATE)).unwrap();
+        let ldk_second = Ldk {
+            rounds: vec![(second, round(2, SIGNED))],
+            ..Ldk::default()
+        };
+        assert_eq!(
+            hear(&kv, &ldk_second, &signed_event(Some(second), 2)).unwrap(),
+            vec![OnchainSendEvent::Confirming {
+                id: ID,
+                txid: txid(2)
+            }]
+        );
+    }
+
+    #[test]
+    fn closed_signed_send_ignores_late_losing_signature_without_duplicate_confirmed() {
+        let (memory, kv) = store();
+        put(&memory, ID, encode(&send(versions(&[1]))));
+        let six_conf = Ldk {
+            best_height: 106,
+            rounds: vec![(FIRST, confirmed(1, 6))],
+            ..Ldk::default()
+        };
+        repair_by(&kv, &six_conf).unwrap();
+        assert_eq!(kv.onchain_sends.open(), Vec::<OnchainSendId>::new());
+
+        let with_undecided_loser = Ldk {
+            best_height: 106,
+            rounds: vec![(FIRST, confirmed(1, 6)), (FIRST, beaten(2, 1, UNDECIDED))],
+            ..Ldk::default()
+        };
+        let node = FakeNode::over(with_undecided_loser.clone());
+        let check = block_on(kv.no_onchain_send_in_the_way(ID, &request(), &node, patience()));
+        assert!(check.is_err());
+        assert_eq!(kv.onchain_sends.open(), vec![ID]);
+        assert_eq!(
+            hear(&kv, &with_undecided_loser, &signed_event(Some(FIRST), 2)).unwrap(),
+            vec![]
+        );
+        assert_eq!(kv.onchain_sends.open(), vec![ID]);
+
+        let with_dead_loser = Ldk {
+            best_height: 106,
+            rounds: vec![(FIRST, confirmed(1, 6)), (FIRST, beaten(2, 1, DEAD))],
+            ..Ldk::default()
+        };
+        assert_eq!(
+            hear(&kv, &with_dead_loser, &status_event()).unwrap(),
+            vec![]
+        );
+        assert_eq!(kv.onchain_sends.open(), Vec::<OnchainSendId>::new());
     }
 
     proptest! {

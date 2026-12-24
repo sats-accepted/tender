@@ -24,6 +24,7 @@ mod slot;
 mod status;
 
 const COMPOSE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/compose.yaml");
+const COMPOSE_TEST: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/compose.test.yaml");
 const IMAGES: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../.regtest-images/images.env"
@@ -138,8 +139,17 @@ pub enum Payment {
     Succeeded,
 }
 
+/// The compose files for a project of `kind`: tests overlay bounded tmpfs mounts over `/data`.
+fn compose_files(kind: Kind) -> &'static [&'static str] {
+    match kind {
+        Kind::Person => &[COMPOSE],
+        Kind::Test => &[COMPOSE, COMPOSE_TEST],
+    }
+}
+
 /// A running regtest network of its own, in a slot.
 pub struct Project {
+    kind: Kind,
     name: String,
     env: Vec<(String, String)>,
     // A test's slot, dropped after `Project::drop` has taken the project down; a person's
@@ -160,6 +170,7 @@ impl Project {
         let env = env(Kind::Test, now(), slot.name())?;
         // Made before `up`, so a failed start is still taken down on drop.
         let project = Self {
+            kind: Kind::Test,
             name: random_name(),
             env,
             slot: Some(slot),
@@ -219,6 +230,7 @@ impl Project {
         // Kept only once `state` names it, so net-down can always free it.
         slot.keep();
         let project = Self {
+            kind: Kind::Person,
             name,
             env,
             slot: None,
@@ -807,8 +819,12 @@ impl Project {
     /// The compose call for `args` with `env` added, and the line that shows it.
     fn compose_command(&self, env: &[(&str, &str)], args: &[&str]) -> (Command, String) {
         let mut command = Command::new("docker");
+        command.arg("compose");
+        for file in compose_files(self.kind) {
+            command.args(["-f", file]);
+        }
         command
-            .args(["compose", "-f", COMPOSE, "-p", &self.name])
+            .args(["-p", &self.name])
             .args(args)
             .envs(self.env.clone())
             .envs(env.iter().copied());
@@ -917,6 +933,7 @@ impl Saved {
             .started
             .ok_or_else(|| missing("TENDER_REGTEST_STARTED"))?;
         Ok(Project {
+            kind: Kind::Person,
             name,
             env: env(Kind::Person, started, network)?,
             slot: None,
@@ -1291,5 +1308,11 @@ mod tests {
             "127.0.0.1:32768".parse().ok()
         );
         assert_eq!(parse_port(""), None);
+    }
+
+    #[test]
+    fn test_projects_apply_the_tmpfs_overlay_and_person_projects_do_not() {
+        assert_eq!(compose_files(Kind::Person), &[COMPOSE]);
+        assert_eq!(compose_files(Kind::Test), &[COMPOSE, COMPOSE_TEST]);
     }
 }

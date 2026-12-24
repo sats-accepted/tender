@@ -1,0 +1,21 @@
+# Test-only overlay (Kind::Test): bounded tmpfs over /data; never pass to net-up.
+
+services:
+  bitcoind:
+    volumes: !reset []
+    tmpfs:
+      - /data:size=512m
+  esplora:
+    volumes: !reset []
+    tmpfs:
+      - /data:size=512m
+  lsp:
+    volumes: !reset []
+    tmpfs:
+      - /data:size=256m
+  payer:
+    volumes: !reset []
+    tmpfs:
+      - /data:size=256m
+
+volumes: !reset {}

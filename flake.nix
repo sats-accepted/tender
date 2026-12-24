@@ -162,7 +162,11 @@
             # The web page: tsc builds it, and Node runs its tests
             nodejs
             typescript
-          ]);
+          ])
+          ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+            # Skip fsync in fork integration suites (run durability tests un-wrapped)
+            pkgs.libeatmydata
+          ];
 
           shellHook = ''
             echo "================================================================================"

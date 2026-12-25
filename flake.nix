@@ -99,6 +99,7 @@
           # Its tests need a PostgreSQL server.
           doCheck = false;
         };
+        esplora = import ./nix/esplora.nix { inherit pkgs; };
         workspace = import ./nix/workspace.nix {
           inherit (pkgs)
             lib
@@ -177,6 +178,35 @@
 
             echo "Development Environment Ready."
             echo "================================================================================"
+          '';
+        };
+
+        # Shell for upstream fork worktrees.
+        devShells.fork = pkgs.mkShell {
+          nativeBuildInputs = [ pkgs.pkg-config ];
+          buildInputs = [
+            pkgs.openssl
+            pkgs.stdenv.cc.cc.lib
+          ];
+          packages = [
+            toolchain
+            pkgs.bitcoind
+            esplora
+          ]
+          ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+            pkgs.libeatmydata
+          ];
+
+          BITCOIND_EXE = pkgs.lib.getExe' pkgs.bitcoind "bitcoind";
+          ELECTRS_EXE = pkgs.lib.getExe' esplora "electrs";
+
+          shellHook = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+            export LD_LIBRARY_PATH="${
+              pkgs.lib.makeLibraryPath [
+                pkgs.openssl
+                pkgs.stdenv.cc.cc.lib
+              ]
+            }''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           '';
         };
       }

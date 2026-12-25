@@ -109,6 +109,10 @@ just e2e        # end-to-end scenarios, each on a regtest network in Docker
 just e2e-faults # scenarios that fail or hold store calls, against a tenderd built with fault-injection
 ```
 
+Upstream fork test suites (`ldk-node`, `ldk-server`, `rust-lightning`, `bdk`)
+run in `nix develop <path-to-this-repo>#fork` (`devShells.fork`), which
+exports pinned `bitcoind` and `electrs` binaries.
+
 To drive a wallet by hand on a regtest network of its own:
 
 ```sh
@@ -116,6 +120,8 @@ just net-up 30         # bitcoind, an Esplora server, the LSP, a payer, an RGS s
 just tenderd init      # create a wallet, once
 just tenderd           # run the daemon, until Ctrl-C
 just tender balance    # in another shell
+just tender pay '<text>' [<msat>|all] [--fee-rate <sat/vB> [--below-estimate]]  # pay an invoice or address (msat, unlike net-pay's sats)
+just tender bump <id> <sat/vB>  # fee-bump a confirming on-chain send
 just web               # serve the web page; open the link it prints
 just net-pay '<text>'  # pay an invoice, as its QR code or the page gives it
 just net-pay '<address>' 50000  # pay an on-chain address, in sats

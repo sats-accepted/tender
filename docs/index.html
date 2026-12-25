@@ -93,7 +93,7 @@ footer { margin-top: 3rem; font-size: .9rem; color: var(--muted); }
 <h1>Tender, explained</h1>
 <p class="lede">How self-custodial Lightning for merchants, with one channel and one balance, is
 put together, why it is built this way, and where it sits among Lightning wallets.</p>
-<p class="stamp">Checked against the code at <code class="commit" id="checked-against">90707cc</code>. The
+<p class="stamp">Checked against the code at <code class="commit" id="checked-against">e972e48</code>. The
 <a href="../specs/00-overview.md">specs</a> hold the rules and their Evidence; this page is
 the map.</p>
 </header>
@@ -154,7 +154,8 @@ to the wallets that connect to it.</p>
 <p>The bar is Phoenix, with a merchant as its user: one channel to the LSP, a single balance, and a first receive that
 works without the user knowing what a channel is. The LSP opens that channel at zero
 confirmations when the first payment arrives, and grows it by splicing from then on, never
-by opening a second one. Every fee the LSP or the network can charge is
+by opening a second one (sharing one splice slot with deposits and on-chain sends,
+<a href="#receiving">Receiving</a>). Every fee the LSP or the network can charge is
 checked against a limit before the wallet accepts it, and every amount is an
 integer with its unit in its type: <code>Msat</code>, <code>Sat</code>. What the defaults
 trust the LSP and others with, and what trusting less would cost, is a table in
@@ -218,8 +219,14 @@ too simple to fail. The property tests run on a fixed seed in the commit gate, a
 <li><a href="../crates/core/src/lib.rs"><code>tender-core</code></a>, the pure core: amounts,
 fee limits, a receive's route and the LSP quote it buys, the <code>to_self_delay</code> the wallet
 asks of the LSP, an invoice's state and the text of its QR code, the text a payer scanned read to
-the BOLT11 it pays, on-chain
-fee rates, whether to splice the wallet's coins in or hold them, the balance and its pending parts,
+the BOLT11 or on-chain address it pays, on-chain
+fee rates, whether to splice the wallet's coins in or hold them, how a send on chain is made
+(<a href="../crates/core/src/onchain_send.rs"><code>onchain_send.rs</code></a>,
+<code class="commit">ba4e688</code>), the balance and its pending parts including
+<code>closing</code> and <code>outgoing</code>
+(<a href="../crates/core/src/closing.rs"><code>closing.rs</code></a>,
+<a href="../crates/core/src/outgoing.rs"><code>outgoing.rs</code></a>,
+<code class="commit">f0b838e</code>, <code class="commit">482f889</code>),
 failure kinds, and the network the wallet runs on, regtest or signet.</li>
 <li><a href="../crates/api/src/lib.rs"><code>tender-api</code></a>, the HTTP API's shared wire
 structs, RFC 3339 timestamps, lowercase-hex hashes, the SSE parser and the socket's default path
@@ -228,7 +235,19 @@ derives behind an optional <code>openapi</code> feature only <code>tender-daemon
 enables.</li>
 <li><a href="../crates/node/src/lib.rs"><code>tender-node</code></a>, the node shell: LDK Node,
 the local data dir and lock (behind <code>storage-sqlite</code>), the <code>tender</code> namespace
-in LDK Node's store, exclusive startup repair, the event loop and the splice-in driver it runs,
+in LDK Node's store (<code>schema_version</code> 2 added <code>onchain_payments</code> beside
+<code>invoices</code>, <code>open_invoices</code> and <code>splice_ins</code>;
+<code class="commit">0a48617</code>; schema 4 moved it to record version 3 for direct sends and
+fee bumps; <code class="commit">848d8bc</code>), exclusive startup repair,
+the shared splice slot (<a href="../crates/node/src/slot.rs"><code>slot.rs</code></a>,
+<code class="commit">5f9e872</code>), the event loop and the splice-in driver it runs, on-chain sends
+(splice-out, <code>all</code>, direct sends when no channel exists, and fee bumps;
+<a href="../crates/node/src/onchain_sends.rs"><code>onchain_sends.rs</code></a>,
+<a href="../crates/node/src/splice_out.rs"><code>splice_out.rs</code></a>,
+<code class="commit">36a2a1f</code>, <code class="commit">2a76c74</code>,
+<code class="commit">91cda24</code>, <code class="commit">848d8bc</code>), lock-owner rebuild
+reports (<a href="../crates/node/src/locks.rs"><code>locks.rs</code></a>,
+<code class="commit">2deb4e0</code>),
 and, behind a <code>fault-injection</code> feature off by default, a store that fails or holds
 the calls a test names (<code class="commit">6607b72</code>).</li>
 <li><a href="../crates/daemon/src/main.rs"><code>tender-daemon</code></a>, the
@@ -380,9 +399,15 @@ exclusive startup repair before starting the node (<code class="commit">292823c<
 resolves the data dir once and canonicalizes it once, before the lock, and opens every store
 through that one path, so neither a changed working directory nor a retargeted link puts another
 directory's store under this lock (<code class="commit">af3f265</code>). Both starts take the
-host's fail-stop handler, which the node calls once if a payment-store call on a send's path has
-an unknown outcome (<a href="#s-fail-stop">below</a>): the host decides what happens, and the
-library never exits on its own (<code class="commit">f340941</code>).
+host's fail-stop handler, which the node calls once if a store call on a send's path, a
+lock-owner write or a prepared on-chain transaction write has an unknown outcome
+(<a href="#s-fail-stop">below</a>): the host decides what happens, and the library never exits on
+its own (<code class="commit">f340941</code>, <code class="commit">eb96f01</code>,
+<code class="commit">80e5ca4</code>, <code class="commit">fd5bbee</code>). After starting, the host
+reads <code>Wallet::lock_report()</code>
+(<a href="../crates/node/src/locks.rs"><code>locks.rs</code></a>,
+<code class="commit">2deb4e0</code>), as <code>tenderd</code> does, to learn whether LDK Node
+rebuilt a lost lock-owner record and which unspent coins remain <code>held</code>.
 <code>Wallet::start_with_store</code> takes an owned <code>PaginatedKVStore</code> the host built
 (such as VSS or a filesystem store) and requires an explicit <code>LogSink</code> (refusing
 <code>LogSink::File</code> without a path), taking no data dir and opening no lock file or SQLite database.
@@ -408,7 +433,10 @@ The library installs no signal handler and owns no runtime; cancelling is droppi
 <code>Wallet::follow_invoice</code> and <code>Wallet::follow_send</code> follow one invoice or
 send on it until a read says it ended, so an app that embeds the library need not write that
 loop again (<a href="../crates/node/src/follow.rs"><code>follow.rs</code></a>,
-<code class="commit">c5a3a13</code>).</p>
+<code class="commit">c5a3a13</code>). <code>Wallet::follow_invoice</code> reads once after
+<code>invoice_expired</code> and ends as expired if the read still says open, guarding against a
+wall-clock step-back (<code class="commit">8195d17</code>). <code>Wallet::stop</code> reports how
+the event loop ended (<code class="commit">5085db0</code>).</p>
 <p><strong>tenderd</strong> reads flags, each settable by a <code>TENDER_*</code> variable, and
 no file. The network, <code>regtest</code> or <code>signet</code>, has no default
 (<code class="commit">10fb28d</code>), and each network's wallet lives in a directory of its own,
@@ -421,10 +449,13 @@ LDK Node's store, <code>ldk_node_data.sqlite</code>, and log (<code class="commi
 start refuses a missing or group/other-accessible mnemonic file (<code class="commit">e841570</code>,
 <code class="commit">3d6e7ca</code>, <code class="commit">6b89337</code>;
 <a href="../specs/02-keys.md">spec 02</a>). On start it sets its umask to 077, starts the
-wallet, and only then binds its socket, by default
-<code>$XDG_RUNTIME_DIR/tender/&lt;network&gt;/tenderd.sock</code>, so daemons of two networks never
-reach for one socket. On SIGINT or SIGTERM it stops taking connections, ends every event stream
-and stops the node; a second signal, counted from the start through the stop, quits at once
+wallet, warns on stderr if LDK Node rebuilt its lock-owner record or still holds unspent coins
+from an earlier rebuild (<code class="commit">2deb4e0</code>), and only then binds its socket, by
+default <code>$XDG_RUNTIME_DIR/tender/&lt;network&gt;/tenderd.sock</code>, so daemons of two
+networks never reach for one socket. <code>--stuck-send-after-secs</code> sets when an in-flight
+send reads as <code>outgoing</code> (60 seconds by default, <code class="commit">482f889</code>). On
+SIGINT or SIGTERM it stops taking connections, ends every event stream and stops the node; a second
+signal, counted from the start through the stop, quits at once
 (<a href="../crates/daemon/src/main.rs"><code>main.rs</code></a>,
 <code class="commit">368e6f4</code>). Its fail-stop handler writes the cause to stderr and exits
 74, sysexits' <code>EX_IOERR</code>, which neither an ordinary error nor a panic uses, and the
@@ -502,7 +533,15 @@ between them (<code class="commit">d9a6600</code>). Otherwise the wallet buys in
 under LSPS2 (bLIP-52): the invoice routes through a short channel ID the LSP hands out, and
 when the payment reaches the LSP it opens a channel to the wallet at zero confirmations, or
 splices that capacity into the existing channel at zero confirmations, and forwards at least
-the payment less its opening fee.</p>
+the payment less its opening fee. While a splice the wallet contributes to is unlocked, a receive
+needing new inbound capacity is refused with <code>409</code>
+<code>/problems/splice-unlocked</code> (naming the splice's <code>txid</code> once signed and its
+confirmations) before any invoice or buy exists, and waits up to 10 seconds for a splice start
+(<code>503</code>); conversely, an unpaid, unexpired bought invoice holds a splice-in back up to 6
+confirmations on the newest coin (<code class="commit">5f9e872</code>,
+<code class="commit">1efadb0</code>;
+<a href="../specs/03-balance.md#receives-and-the-splice-slot">spec 03, Receives and the splice
+slot</a>).</p>
 <figure>
 <svg viewBox="0 0 680 400" role="img" aria-label="A first receive: the wallet buys through LSPS2 within its fee limit and gets an invoice; the payer pays it; the LSP opens a zero-conf channel and forwards the amount less its fee; the wallet claims only if the fee withheld is at most the fee it bought.">
 <defs><marker id="a4" viewBox="0 0 8 8" refX="7" refY="4" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" orient="auto"><path d="M0,0 L8,4 L0,8 z" class="head"/></marker><marker id="a4h" viewBox="0 0 8 8" refX="7" refY="4" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" orient="auto"><path d="M0,0 L8,4 L0,8 z" class="head fill-accent"/></marker></defs>
@@ -694,8 +733,12 @@ names, or for an invoice of the wallet's own once a payment to it is recorded
 (<code class="commit">c3cb2fd</code>). It checks the amount
 (<a href="../crates/core/src/send.rs"><code>send::amount</code></a>) and the expiry, waits for
 the channel as a receive does, reads the store again if it waited
-(<code class="commit">ac24fb4</code>), and hands the send to LDK Node with the limit as the route's
-maximum total fee, which LDK's router holds every path and retry to. It answers as soon as LDK
+(<code class="commit">ac24fb4</code>), refuses an amount over the channel's in-flight cap up front
+(<code>422</code> <code>/problems/amount-over-limit</code>, <code class="commit">faf7804</code>), and
+hands the send to LDK Node with the limit as the route's
+maximum total fee, which LDK's router holds every path and retry to. When no route fits within the
+cap, <code>422</code> <code>/problems/send-refused</code> names both <code>limit_msat</code> and
+<code>max_routing_fee_msat</code> (<code class="commit">827df1f</code>). It answers as soon as LDK
 Node has the send, <code>201</code> for a first attempt and <code>200</code> for a retry.
 Our LDK Node fork records each attempt in its payment store before LDK sees it, so a send to an
 invoice whose send is pending or succeeded is refused across restarts, and it writes why an
@@ -708,6 +751,28 @@ loop still records the one the event gives, and a retry clears it before it begi
 1,000 msat hop fee, on a route found in the RGS snapshot: the payer's channel is announced, so
 its invoice carries no route hint (<code class="commit">c663853</code>,
 <code class="commit">823e400</code>).</p>
+<p><strong>Sending on chain.</strong> <code>POST /onchain-payments</code> sends an amount or
+<code>all</code> to an address of the wallet's network under a client-chosen 64-hex
+<code>id</code>, with an optional whole sat/vB fee rate (requiring <code>below_estimate</code>
+below the estimate). With a usable channel it splices out (<code class="commit">36a2a1f</code>,
+<code class="commit">2a76c74</code>; <code>all</code> keeps the channel open, bounded by LDK's
+minimum channel value and a commitment output); with no channel and no unresolved closed channel
+it spends confirmed unlocked coins directly via prepare-persist-broadcast
+(<code class="commit">4c282f7</code>, <code class="commit">91cda24</code>). Records live in
+<code>tender/onchain_payments/&lt;id&gt;</code> (<code class="commit">0a48617</code>,
+<code class="commit">848d8bc</code>), serialized per <code>id</code> under the shared splice slot,
+refusing duplicate open sends (<code>409</code>, overridden by <code>send_anyway</code>) and
+settling against LDK Node's <code>splice_out_rounds</code> and prepared direct sends
+(<code class="commit">1191991</code>, <code class="commit">0232c1c</code>).
+<code>POST /onchain-payments/{id}/bump</code> replaces a <code>confirming</code> send at a higher
+fee rate: channel-only RBF for a splice-out and prepared RBF for a direct send
+(<code class="commit">848d8bc</code>, <code class="commit">e3656b6</code>). <code>tender pay</code>
+handles both invoices and addresses (with <code>all</code>, <code>--fee-rate</code>,
+<code>--below-estimate</code>, <code>--id</code> and <code>--send-anyway</code>;
+<code class="commit">5db2c0b</code>), and <code>tender bump &lt;id&gt; &lt;sat/vB&gt;</code> bumps a
+confirming send (<code class="commit">e3656b6</code>;
+<a href="../specs/03-balance.md#sends-on-chain">spec 03, Sends on chain</a>,
+<a href="../specs/03-balance.md#records-and-restarts">Records and restarts</a>).</p>
 
 <h4>Surprises</h4>
 <div class="block">
@@ -752,14 +817,17 @@ that refusal instead, with no <code>Location</code>, so a retry of text an earli
 paid and this one refuses finds its send only by its hash (<code class="commit">7fdd484</code>;
 <a href="../specs/01-surfaces.md#the-api">spec 01, The API</a>).</dd>
 <dt id="s-fail-stop">A store write whose outcome is unknown stops the daemon, on purpose.</dt>
-<dd>When a payment-store call on a send's path returns an error or is abandoned before it
-completes, the node cannot tell what its store holds, so our LDK Node fork fail-stops it: every
+<dd>When a payment-store call on a send's path, a lock-owner write or a prepared on-chain transaction
+write returns an error or is abandoned before it completes, the node cannot tell what its store
+holds, so our LDK Node fork fail-stops it: every
 send answers <code>503</code> <code>/problems/fail-stopped</code>, naming the call, and
 <code>tenderd</code> writes the cause to stderr and exits 74 without draining, so every
 connection drops with no response. The node is crash-safe and the deployment's restart
 recovers; a persistent fault crash-loops until the store is fixed. A send whose store failed
 before LDK had it answers <code>500</code> <code>/problems/record-failed</code> instead, with
-nothing in flight (<code class="commit">f340941</code>, <code class="commit">3149378</code>;
+nothing in flight (<code class="commit">f340941</code>, <code class="commit">3149378</code>,
+<code class="commit">eb96f01</code>, <code class="commit">80e5ca4</code>,
+<code class="commit">fd5bbee</code>;
 <a href="../specs/01-surfaces.md#failure-modes">spec 01, Failure Modes</a>,
 <a href="../specs/04-store.md#failure-modes">spec 04, Failure Modes</a>).</dd>
 </dl>
@@ -777,7 +845,8 @@ name it (tenderd's <code>--graph-capacity-nodes</code> and <code>--graph-capacit
 <code class="commit">28711fa</code>).</p>
 </div>
 <p class="refs">Rules: <a href="../specs/00-overview.md#routing">spec 00, Routing</a>,
-<a href="../specs/01-surfaces.md#the-api">spec 01, The API</a>.</p>
+<a href="../specs/01-surfaces.md#the-api">spec 01, The API</a>,
+<a href="../specs/03-balance.md#sends-on-chain">spec 03, Sends on chain</a>.</p>
 
 <h3 id="balance">The one balance</h3>
 <p>The balance is the outbound capacity of every channel not shutting down. With no reserve
@@ -785,16 +854,21 @@ held against the wallet, that is its whole side of the channel, less any payment
 out. Beside it, never added to it, is <em>pending</em>, each part with its reason: a payment to
 the wallet not yet claimed, an on-chain output not yet confirmed, confirmed coins waiting for a
 channel or a splice, held over a fee limit or too small to splice, what a splice-in adds
-until it locks, what a closed channel owes while nothing else can hold it too, and a send still
-in flight after a minute, or at once if it was sent before a restart
-(<a href="../crates/node/src/balance.rs"><code>node/balance.rs</code></a> reads
+until it locks, what a closed channel owes while nothing else can hold it too
+(<code>closing</code>, <code class="commit">f0b838e</code>), and a send still
+in flight after <code>--stuck-send-after-secs</code> (60 s default), or at once if it was sent
+before a restart (<code>outgoing</code>, <code class="commit">482f889</code>;
+<a href="../crates/node/src/balance.rs"><code>node/balance.rs</code></a> reads
 LDK Node, <a href="../crates/core/src/balance.rs"><code>core/balance.rs</code></a> sorts and
 sums, <code class="commit">0a34198</code>, <code class="commit">dcfa19a</code>). What is
 spendable and what is incoming come from one snapshot of the channels, so a payment settling
 between two reads is never counted twice, and the channels are read before the on-chain outputs,
 so coins a starting splice-in locks are counted once. <code>uncounted</code> says some funds may
 be in neither number: the rest of a closing or closed channel's, coins locked with no splice-in to
-account for them or for a reason that was lost, a send in flight whose record does not say it is pending, and a splice-in whose
+account for them or <code>held</code> after a rebuilt lock-owner record (which sets
+<code>uncounted</code> whatever splice-in is live, is never added to a splice-in, and is warned of
+at daemon start; <code class="commit">2deb4e0</code>), a send in flight whose record does not say
+it is pending, and a splice-in whose
 record is missing or unreadable. Our LDK Node fork
 applies the wallet's own splice to its on-chain wallet once the chain source accepts the
 broadcast, so the coins it spends leave the list then, not at the next sync; a sync from a
@@ -812,7 +886,10 @@ sat/vB by default, and only if the fee is at most the splice-in fee share, 30% b
 coin worth no more than its own input fee is left out. Otherwise the coins wait as a pending
 part naming the estimate and the limit, or the fee and the share, and
 <code>splice_in_held</code> reports each new hold of these two kinds once; coins below their fee
-or the dust limit wait in <code>pending</code> with no event. A reconnect is no trigger, so a
+or the dust limit wait in <code>pending</code> with no event. Coins also show as
+<code>waiting</code> while an unpaid, unexpired bought invoice holds a splice-in back (up to 6
+confirmations on the newest coin; <code class="commit">1efadb0</code>) or while an on-chain send
+is negotiating or confirming (<code class="commit">7b37a28</code>). A reconnect is no trigger, so a
 hold can last until the next block or deposit (<code class="commit">fa3fa78</code>,
 <code class="commit">7a4f6bc</code>, <code class="commit">96d8aa4</code>,
 <code class="commit">b51211c</code>). The wallet writes the splice-in's record to
@@ -854,9 +931,9 @@ would add less than LDK Node's 546 sat dust limit waits too (<code class="commit
 </div>
 <h4>Today and the spec</h4>
 <div class="block today">
-<p>Spec 00 splices on-chain funds into the channel and on-chain sends out of it, so there is no
-second balance, and <a href="../specs/03-balance.md">spec 03</a> specifies how. The code splices
-deposits in; nothing sends on chain yet, and a splice-in bids the estimate and cannot be bumped
+<p>The code splices deposits in, sends on chain by splice-out (or directly when there is no
+channel), and fee-bumps confirming sends. A splice-in still bids the estimate and cannot be bumped;
+zero-conf splice-out and zero-conf on-chain receive remain open
 (<a href="../specs/03-balance.md#open-questions">spec 03, Open Questions</a>).</p>
 </div>
 <p class="refs">Rules: <a href="../specs/00-overview.md#one-balance">spec 00, One balance</a>,
@@ -887,17 +964,23 @@ marks the event handled. For due deadlines, it runs three-phase expiry: read-onl
 step-backs and <code>ClaimInProgress</code> at <code>WAKE_CAP</code>), emitting zero events if
 evaluation or removal fails (<code class="commit">5562952</code>,
 <a href="../specs/04-store.md">spec 04</a>). The same loop drives splice-ins
-(<a href="#balance">the balance</a>): it raises <code>onchain_received</code> when a deposit is
-first seen and when it confirms, and <code>splice_in_started</code>, <code>splice_in_held</code>,
-<code>splice_in_confirmed</code> and <code>splice_in_failed</code>. A deposit's
+(<a href="#balance">the balance</a>) and tracks on-chain sends: it raises
+<code>onchain_received</code> when a deposit is first seen and when it confirms,
+<code>splice_in_started</code>, <code>splice_in_held</code>, <code>splice_in_confirmed</code>
+and <code>splice_in_failed</code>, and <code>onchain_payment_confirming</code>,
+<code>onchain_payment_confirmed</code>, <code>onchain_payment_conflicted</code>,
+<code>onchain_payment_failed</code> and <code>onchain_payment_bump_failed</code>
+(<code class="commit">d7efefa</code>, <code class="commit">848d8bc</code>). A deposit's
 <code>onchain_received</code> comes before the splice event of the same sync, but a decision on
 an event queued earlier can already see the deposit and start or hold its splice first
 (<a href="../specs/03-balance.md#events">spec 03, Events</a>). Startup repair replays queued
 splice events into <code>tender/splice_ins</code> and drops a
 negotiation the node no longer tracks (<code class="commit">d8309e2</code>,
 <code class="commit">a96218d</code>, <code class="commit">bb0ddea</code>,
-<code class="commit">b51211c</code>). A subscriber more than 256 events behind is told it
-lagged.</p>
+<code class="commit">b51211c</code>), and settles <code>tender/onchain_payments</code>,
+replaying queued splice events and reconciling or broadcasting
+prepared direct sends and bumps without raising events for chain transitions missed while down.
+A subscriber more than 256 events behind is told it lagged.</p>
 <p>An event says that something changed, not what is now true. That is LDK Node's payment
 store, which LDK Node updates <em>before</em> it queues the event for a claimed, sent or failed
 payment. So a reader subscribes, reads the store, and reads again on each event about its
@@ -972,7 +1055,8 @@ Node loses").</dd>
 store-before-event ordering, serialized <code>EventQueue</code>,
 <code>inbound_payments_by_hash</code> index, and the fork's <code>PaymentReceiveFailed</code>,
 splice events, on-chain sync details, claimed-payment deduplication, send reservations and
-the reason on a send's record, is in
+the reason on a send's record, lock-owner tracking, <code>splice_out_rounds</code>, and prepared
+direct sends and bumps, is in
 <a href="../specs/00-overview.md#evidence">spec 00, Evidence</a> and
 <a href="../specs/04-store.md#evidence">spec 04, Evidence</a>.</p>
 </div>
@@ -994,7 +1078,8 @@ Invoices and sends are resources, made by a <code>POST</code> to their collectio
 <tr><td><code>GET /channels</code></td><td>The node's channels: state, capacity, funding and its depth, zero-conf, commitments</td></tr>
 <tr><td><code>POST /invoices</code>, <code>GET /invoices/{payment_hash}</code></td><td>Make an invoice, with the most the LSP may withhold from its payment and, there and on every read, the text of its QR code; read it, open (with why its latest payment failed), paid or expired</td></tr>
 <tr><td><code>POST /payments</code>, <code>GET /payments/{payment_hash}</code></td><td>Send to the BOLT11 in a scanned text; read the send, pending, succeeded or failed (with why)</td></tr>
-<tr><td><code>GET /events</code></td><td>Server-Sent Events: <code>invoice_paid</code>, <code>invoice_expired</code>, <code>invoice_payment_failed</code>, <code>payment_succeeded</code>, <code>payment_failed</code>, <code>onchain_received</code>, <code>splice_in_started</code>, <code>splice_in_held</code>, <code>splice_in_confirmed</code>, <code>splice_in_failed</code>, <code>lagged</code></td></tr>
+<tr><td><code>POST /onchain-payments</code>, <code>GET /onchain-payments/{id}</code>, <code>POST /onchain-payments/{id}/bump</code></td><td>Send an amount or <code>all</code> to an on-chain address (splice-out, or direct send when no channel exists) under a client <code>id</code>, with optional fee rate and <code>below_estimate</code>; read the send (<code>negotiating</code>, <code>confirming</code>, <code>confirmed</code>, <code>conflicted</code>, <code>failed</code>); fee-bump a <code>confirming</code> send (<code class="commit">0232c1c</code>, <code class="commit">e3656b6</code>)</td></tr>
+<tr><td><code>GET /events</code></td><td>Server-Sent Events: <code>invoice_paid</code>, <code>invoice_expired</code>, <code>invoice_payment_failed</code>, <code>payment_succeeded</code>, <code>payment_failed</code>, <code>onchain_received</code>, <code>onchain_payment_confirming</code>, <code>onchain_payment_confirmed</code>, <code>onchain_payment_conflicted</code>, <code>onchain_payment_failed</code>, <code>onchain_payment_bump_failed</code>, <code>splice_in_started</code>, <code>splice_in_held</code>, <code>splice_in_confirmed</code>, <code>splice_in_failed</code>, <code>lagged</code></td></tr>
 </tbody>
 </table>
 </div>
@@ -1057,9 +1142,11 @@ events into valid-only domain types on receipt
 (<a href="../crates/cli/src/domain.rs"><code>cli/domain.rs</code></a>). And an event names
 the resource it is about by path; what that resource is now, the client reads.</p>
 <p>A client subscribes to <code>/events</code> before it reads or posts, so nothing between the
-two is missed; events are not replayed to one that connects later. The CLI's
-<code>receive</code> and <code>pay</code> work this way
-(<a href="../crates/cli/src/main.rs"><code>cli/main.rs</code></a>). A <code>pay</code> answered
+two is missed; events are not replayed to one that connects later. The CLI's <code>receive</code> and <code>pay</code> work this way
+(<a href="../crates/cli/src/main.rs"><code>cli/main.rs</code></a>). <code>tender receive</code>
+reads once on <code>invoice_expired</code> so a payment that arrived wins, and ends as expired
+even if that read still says <code>open</code> after a wall-clock step-back
+(<code class="commit">22f79c5</code>). A Lightning <code>pay</code> answered
 with the send the wallet already made reads it at once, as no event is replayed for one that
 has ended, and follows it while it is pending; one answered with a send to another invoice its
 text names stops there, naming both (<code class="commit">42085c7</code>).</p>
@@ -1083,7 +1170,7 @@ markup from the API's text and draws an invoice's and a new address's <code>qr</
 <a href="../specs/01-surfaces.md#the-web-bridge">spec 01, The web bridge</a>, for the
 credentials and the checks in order).</p>
 <figure>
-<svg viewBox="0 0 680 330" role="img" aria-label="tender receive: the CLI subscribes to the event stream, posts the invoice and prints it, then follows the stream. A failed payment is printed and it keeps following. On invoice_paid it reads the invoice, and only the read decides that it ended. On lagged it subscribes again and reads.">
+<svg viewBox="0 0 680 330" role="img" aria-label="tender receive: the CLI subscribes to the event stream, posts the invoice and prints it, then follows the stream. A failed payment is printed and it keeps following. On invoice_paid or invoice_expired it reads the invoice; only a read decides that it ended, except that an open read after invoice_expired still ends as expired. On lagged it subscribes again and reads.">
 <defs><marker id="a9" viewBox="0 0 8 8" refX="7" refY="4" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" orient="auto"><path d="M0,0 L8,4 L0,8 z" class="head"/></marker><marker id="a9h" viewBox="0 0 8 8" refX="7" refY="4" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" orient="auto"><path d="M0,0 L8,4 L0,8 z" class="head fill-accent"/></marker></defs>
 <text x="120" y="20" text-anchor="middle">tender receive</text>
 <text x="520" y="20" text-anchor="middle">tenderd</text>
@@ -1107,7 +1194,9 @@ credentials and the checks in order).</p>
 <text x="320" y="309" text-anchor="middle" class="small">lagged, or the daemon away: subscribe again, then read again</text>
 </svg>
 <figcaption>Subscribing before posting means no event about the new invoice can be missed, and
-only a read decides that it ended. <code>pay</code> follows its send the same way.</figcaption>
+only a read decides that it ended, except that an open read after <code>invoice_expired</code>
+still ends as expired (<code class="commit">22f79c5</code>). <code>pay</code> follows its send the
+same way.</figcaption>
 </figure>
 
 <h4>Surprises</h4>
@@ -1135,12 +1224,12 @@ link was already used, and Enter in <code>tender web</code> prints a new one. Ea
 </div>
 <h4>Today and the spec</h4>
 <div class="block today">
-<p>The API serves what spec 01 lists, except what spec 03 adds for sending on chain, which no
-code serves yet: <code>/onchain-payments</code> and its <code>onchain_payment_*</code> events;
-and the refusal of a receive that needs new inbound capacity while the wallet's splice is
-unlocked. Every client the design has runs as the user on the
-daemon's machine. An integrator's service on another machine would be a remote client; how one
-would authenticate is an open question, with a macaroon over TCP the candidate.</p>
+<p>The API serves what spec 01 and spec 03 specify, including <code>/onchain-payments</code>,
+<code>/onchain-payments/{id}/bump</code>, their <code>onchain_payment_*</code> events, and
+refusing receives needing new inbound while a wallet splice is unlocked. Every client the design
+has runs as the user on the daemon's machine. An integrator's service on another machine would be a
+remote client; how one would authenticate is an open question, with a macaroon over TCP the
+candidate.</p>
 </div>
 <p class="refs">Rules: <a href="../specs/01-surfaces.md#the-api">spec 01, The API</a>, and its
 <a href="../specs/01-surfaces.md#evidence">Evidence</a> for RFCs 9110, 9457 and 7493.</p>
@@ -1155,7 +1244,7 @@ LDK Server, electrs and the RGS server at the commits the specs pin (<a href="..
 The RGS server snapshots once gossip settles and then every three hours, so the harness starts
 it once the payer's channel is in the LSP's graph (<code class="commit">c663853</code>).
 <code>tenderd</code> runs on the host, on regtest, and the test drives it through the CLI
-(<a href="../crates/cli/tests/e2e.rs"><code>e2e.rs</code></a>). Fifteen scenarios run:
+(<a href="../crates/cli/tests/e2e.rs"><code>e2e.rs</code></a>). Thirty-four scenarios run:
 two receives (the second fitting the first's channel), a send across the LSP routed on the
 snapshot and given as <code>LIGHTNING:</code> and the invoice in uppercase, a balance of
 51,500 sat received less 10,001 sent, a check via <code>tender channels</code> and the
@@ -1164,7 +1253,10 @@ LSP's listing that the one channel is zero-conf with zero-fee commitments
 paid invoice beside another, answered with the send already made
 (<code class="commit">c3cb2fd</code>), and sends retried after their invoices expired, one
 settled and one the payer still holds, each answered with its send
-(<code class="commit">50795e5</code>, <code class="commit">42085c7</code>); a send refused for
+(<code class="commit">50795e5</code>, <code class="commit">42085c7</code>); wallet and LSP
+force-closes with <code>closing</code> sweeps and a deposit confirming after a restart
+(<code class="commit">f0b838e</code>, <code class="commit">7c73637</code>); a stuck send showing as <code>outgoing</code> across a
+restart until it fails back (<code class="commit">482f889</code>); a send refused for
 the balance, heard and read failed with its reason, then a held send the payer fails and a
 retry, which a follower woken by the failure reads pending (<code class="commit">92323ae</code>);
 a receive past the channel's inbound room after a restart
@@ -1182,22 +1274,37 @@ route (<code class="commit">3149378</code>); three addresses across a restart, a
 none repeated, with a deposit to the first seen by the on-chain sync, which the harness runs every
 10 seconds (<code class="commit">83287d4</code>, <code class="commit">3dc29c0</code>); a deposit
 to a wallet with a channel, seen arriving and confirming, spliced in and spendable once the LSP
-locks it (<code class="commit">3a67df8</code>, <code class="commit">f047da7</code>); a deposit to
+locks it (<code class="commit">3a67df8</code>, <code class="commit">f047da7</code>); a Lightning
+send above the channel's opening value after a splice-in (<code class="commit">79df7c3</code>);
+a splice-in confirming across a restart (<code class="commit">a6f6497</code>); splice-slot exclusion
+between receives, bought invoices, deposits and sends (<code class="commit">5f9e872</code>,
+<code class="commit">1efadb0</code>, <code class="commit">dee368b</code>); a deposit to
 a wallet with no channel yet, spliced in once the first receive's channel is usable
 (<code class="commit">1ed7cca</code>); a deposit too
 small for its fee, held until a second makes a splice of both worth it
 (<code class="commit">6b55ba6</code>); one held while the fee estimate is over the wallet's
 limit, for which the harness first builds a fee history that settles bitcoind's estimate at 5
-sat/vB (<code class="commit">74e8dae</code>); and a session through <code>tender web</code>, driven
+sat/vB (<code class="commit">74e8dae</code>); a session through <code>tender web</code>, driven
 as a page drives it and checking each answer's signature on its own: a link used twice closes
 its session, a receive is paid through the bridge and its event comes through, a send and
 another origin are refused, and SIGTERM stops the bridge with a stream open while the daemon
-goes on (<code class="commit">90707cc</code>). <code>just e2e-faults</code> runs six more against
+goes on (<code class="commit">90707cc</code>); and on-chain sends: splice-out,
+<code>all</code>, direct send with no channel, LSP RBF bump, wallet <code>bump</code> of a low-bid
+send, refusals (including an unresolved force-close and an active splice), and idempotent retries
+across restarts (<code class="commit">dee368b</code>, <code class="commit">00b9cb7</code>,
+<code class="commit">9489adc</code>, <code class="commit">79cc630</code>,
+<code class="commit">2923a4f</code>, <code class="commit">9dbdb44</code>).
+<code>just e2e-faults</code> runs eleven more against
 a <code>tenderd</code> built with <code>fault-injection</code>. Five fail or hold one store call
-to drive a fail-stop and check the exit code and what stderr names; the sixth fails an event
+to drive a fail-stop and check the exit code and what stderr names; one fails an event
 publish and a cold tombstone read, each answered <code>500</code>
 <code>/problems/record-failed</code> while the daemon serves on
-(<code class="commit">6607b72</code>, <code class="commit">3149378</code>).</p>
+(<code class="commit">6607b72</code>, <code class="commit">3149378</code>); one holds a buy
+against a splice-in on the splice slot (<code class="commit">5f9e872</code>); one breaks the
+lock-owner record to check the rebuild warning (<code class="commit">2deb4e0</code>); and three kill
+the daemon at each write of a splice-out, a direct send and a direct RBF bump to confirm recovery
+pays once (<code class="commit">dee368b</code>, <code class="commit">9489adc</code>,
+<code class="commit">9dbdb44</code>).</p>
 <p>Any session may run <code>just e2e</code> at any time. <code>just net-up</code> gives a
 checkout its own long-running network to drive by hand with <code>just tender</code> and
 <code>just tenderd</code>, once <code>just tenderd init</code> has created its wallet, and
@@ -1219,9 +1326,9 @@ namespace, only Docker (<a href="../crates/regtest/src/slot.rs"><code>slot.rs</c
 <div class="block today">
 <p>The harness checks the channel's type, because LDK Node also accepts channel types that
 carry a commitment feerate and nothing else would catch one
-(<code class="commit">004efc4</code>). No force-close runs in it; one run by hand relayed a
-feerate-0 commitment and its child through Bitcoin Core as a package
-(<a href="../specs/00-overview.md#evidence">spec 00, Evidence</a>).</p>
+(<code class="commit">004efc4</code>), and runs wallet and LSP force-closes, including a zero-fee
+commitment and its child relayed through Esplora to Bitcoin Core as a package once a deposit
+confirms after a restart (<code class="commit">f0b838e</code>, <code class="commit">7c73637</code>).</p>
 </div>
 <p class="refs">Recipes: <a href="../justfile"><code>justfile</code></a>; rules for agents
 running them: <a href="../AGENTS.md">AGENTS.md</a>.</p>
@@ -1348,9 +1455,11 @@ per-attempt splice IDs, caller-chosen HTLC failure reasons, persisted
 eligibility decided per splice, a knob that keeps a node's contributions out of splices its
 peer starts, a network graph the caller sizes, broadcasting a splice that a monitor
 update releases, a read-only in-flight inbound claim query, a state for a claim still in the
-holding cell, corrected broadcast tags for claims, and the <code>compact-graph</code> feature,
+holding cell, corrected broadcast tags for claims, the <code>compact-graph</code> feature,
 carried for an embedder (<code class="commit">dc0b81e</code>,
-<code class="commit">fd9078c</code>); LDK Node
+<code class="commit">fd9078c</code>), and a sweeper that keeps a broadcast sweep until a replacement
+meets LDK's fee rule (from upstream PR #5181 without random selection;
+<code class="commit">2ffcbb1</code>); LDK Node
 adds <code>ldk-node#1231</code>, <code>PaymentReceiveFailed</code> (variant 255), splice
 min-depth knobs and that contribution knob, a builder-sized network graph, the caller's
 <code>to_self_delay</code>, rustls' provider behind a default <code>aws-lc-rs</code> feature
@@ -1368,7 +1477,16 @@ wallet's RGS patches, a splice-in of exactly the coins a caller names, <code>Spl
 synced transaction is, one <code>PaymentReceived</code> per claim across clean restarts, its own
 splice rounds applied to the on-chain wallet at broadcast (<code class="commit">d4baa21</code>),
 and the outbound send reservation, with its attempt number and failure reason, tombstones,
-<code>Node::payment_record</code> and the fail-stop (<code class="commit">f340941</code>)
+<code>Node::payment_record</code> and the fail-stop (<code class="commit">f340941</code>),
+<code>input_owners</code> lock tracking with rebuild-on-loss (<code>Unattributed</code>,
+<code>input_owners_report</code>; <code class="commit">eb96f01</code>,
+<code class="commit">f5c8bb9</code>), <code>Node::splice_out_rounds</code> (watch TLV
+<code>1_000_001</code>; <code class="commit">f8eb4b5</code>), replay-until-saved
+<code>SpliceNegotiationFailed</code> (<code class="commit">a0351c2</code>), prepared direct
+on-chain sends and prepared direct RBF bumps in <code>prepared_onchain_txs</code> (TLVs
+<code>1_000_002+</code>, enum tags <code>253</code> to <code>255</code>;
+<code class="commit">80e5ca4</code>, <code class="commit">fd5bbee</code>), and channel-only
+<code>Node::bump_splice_out_fee</code> (<code class="commit">fd5bbee</code>)
 (<a href="../specs/00-overview.md#evidence">spec 00, Evidence</a>,
 <code class="commit">f922e6f</code>, <code class="commit">dc0b81e</code>,
 <code class="commit">2076ccc</code>,
@@ -1415,7 +1533,9 @@ fail-stop's recovery rests on (<code class="commit">7f2ca4a</code>). In
 <code>PaginatedKVStore</code> LDK Node uses under primary namespace <code>tender</code> (one store,
 one backup boundary, one single-instance rule, no <code>rusqlite</code>), with a small
 <code>open_invoices</code> namespace to bound startup reads, <code>splice_ins</code> for the
-splice-ins in flight (<code class="commit">fed290c</code>), a durable authoritative O(1)
+splice-ins in flight (<code class="commit">fed290c</code>), <code>onchain_payments</code>
+(added in <code>schema_version</code> 2, moved to record version 3 in schema 4 for direct sends
+and fee bumps; <code class="commit">0a48617</code>, <code class="commit">848d8bc</code>), a durable authoritative O(1)
 <code>inbound_payments_by_hash</code> index in LDK Node for invoice reads and expiry checks, and
 <code>PaginatedKVStore::list_paginated</code> for newest-first paging. Embedders wanting a
 filesystem store pass their own <code>PaginatedKVStore</code> to

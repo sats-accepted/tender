@@ -1538,6 +1538,18 @@ read on 2026-11-22 or later say so.
   `Error::PersistenceFailed`, and startup backfill still returns
   `BuildError::ReadFailed`. No new KV namespace or TLV is added. The LSP's
   LDK Server stays on `8902f23` on rust-lightning `8653ce2e1`.
+- On 2026-12-26 the wallet moved to LDK Node `e429267`, on the same branch
+  (`wallet-0.3`) and rust-lightning `b050555cf`: `4cd3712` plus one commit
+  (`e429267`). `Event::ChannelClosed` gains `last_local_balance_msat` and
+  `channel_funding_txo` (`src/event.rs`, TLVs `1_000_001` and `1_000_003`),
+  and `OnchainSyncedTx` gains `payment_id` (TLV `1_000_001`); each decodes as
+  `None` from earlier bytes. `OnchainPayment::tx_wallet_delta`
+  (`src/payment/onchain.rs:226`) returns a `WalletTxDelta` (sent, received,
+  fee when every prevout is known, canonical status). The wallet graph now
+  receives the sweeper's spendable prevouts, at startup for every tracked
+  output and before a sweep broadcast for those it spends
+  (`src/wallet/mod.rs:419-509`). The LSP's LDK Server stays on `8902f23` on
+  rust-lightning `8653ce2e1`.
 - RUSTSEC-2026-0543 (2026-09-14, informational "unmaintained", no patched
   version; chronotope/chrono#1768) marks every chrono release unmaintained,
   with jiff and time as alternatives. The wallet does not depend on chrono:
@@ -1940,7 +1952,7 @@ read on 2026-11-22 or later say so.
   feerate would bring back the disagreement this spec rejects. Settled by an
   LDK Node hook that refuses an inbound channel by type, or a check once the
   channel exists and what the wallet does on a mismatch.
-- **Leaving the forks.** The wallet runs the fork's LDK Node `4cd3712` on
+- **Leaving the forks.** The wallet runs the fork's LDK Node `e429267` on
   rust-lightning `b050555cf` and the LSP its `8902f23` on rust-lightning
   `8653ce2e1` (both on branch `wallet-0.3`), through LDK Server `3c4a656`; the
   wallet also takes esplora-client and bdk_esplora from forks (Evidence).
@@ -1992,6 +2004,9 @@ read on 2026-11-22 or later say so.
   `Node::inbound_payment_by_hash` and its pre-`claim_funds` barrier,
   `Error::CorruptPaymentRecord` on `Node::payment_record` and
   `Node::inbound_payment_by_hash`,
+  `Event::ChannelClosed`'s `last_local_balance_msat` and
+  `channel_funding_txo`, `OnchainSyncedTx::payment_id`,
+  `OnchainPayment::tx_wallet_delta`, sweeper prevouts in the wallet graph,
   `OnchainPayment::{list_unspent, tx_status, max_send_amount, best_block_height,
   prepare_send_to_address, prepare_send_all_to_address, prepare_bump_fee_rbf,
   prepared_onchain_tx, broadcast_prepared_onchain_tx}`, `DirectBumpOutcome`,

@@ -2167,6 +2167,7 @@ mod tests {
             txid,
             direction: PaymentDirection::Inbound,
             tx_type: None,
+            payment_id: None,
         }
     }
 
@@ -2261,12 +2262,14 @@ mod tests {
                 txid: change_tx,
                 direction: PaymentDirection::Outbound,
                 tx_type: None,
+                payment_id: None,
             },
             inbound_deposit(unlabeled_sweep_tx),
             OnchainSyncedTx {
                 txid: self_send_tx,
                 direction: PaymentDirection::Outbound,
                 tx_type: None,
+                payment_id: None,
             },
             OnchainSyncedTx {
                 txid: coop_close_tx,
@@ -2275,6 +2278,7 @@ mod tests {
                     counterparty_node_id: counterparty,
                     channel_id,
                 }),
+                payment_id: None,
             },
             OnchainSyncedTx {
                 txid: claim_tx,
@@ -2283,6 +2287,7 @@ mod tests {
                     counterparty_node_id: counterparty,
                     channel_id,
                 }),
+                payment_id: None,
             },
             OnchainSyncedTx {
                 txid: sweep_tx,
@@ -2290,6 +2295,7 @@ mod tests {
                 tx_type: Some(TransactionType::Sweep {
                     channels: Vec::new(),
                 }),
+                payment_id: None,
             },
         ];
 

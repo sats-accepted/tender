@@ -1403,6 +1403,7 @@ pub(crate) mod tests {
                 txid,
                 direction: PaymentDirection::Inbound,
                 tx_type: None,
+                payment_id: None,
             };
             assert_eq!(
                 detect_onchain_received(&mut seen, &[synced], &deposit()),
@@ -2241,6 +2242,8 @@ pub(crate) mod tests {
                 user_channel_id,
                 counterparty_node_id: lsp(),
                 reason: None,
+                last_local_balance_msat: None,
+                channel_funding_txo: None,
             },
             Event::SpliceNegotiated {
                 channel_id,

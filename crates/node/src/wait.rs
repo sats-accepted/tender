@@ -284,9 +284,15 @@ pub enum WalletEvent {
     },
     /// An invoice the wallet made reached its end unpaid, by the wallet's clock.
     InvoiceExpired { payment_hash: PaymentHash },
+    /// A fee bump of an on-chain send failed before signing, or its round died.
+    OnchainPaymentBumpFailed {
+        id: OnchainSendId,
+        reason: OnchainSendFailure,
+    },
     /// An on-chain send confirmed on chain.
     OnchainPaymentConfirmed { id: OnchainSendId, txid: Txid },
-    /// An on-chain send was signed and is confirming, or returned to confirming after a reorg.
+    /// An on-chain send or replacement transaction was signed and is confirming, or returned to
+    /// confirming after a reorg.
     OnchainPaymentConfirming { id: OnchainSendId, txid: Txid },
     /// An on-chain send conflicted with a confirmed transaction.
     OnchainPaymentConflicted { id: OnchainSendId, txid: Txid },
@@ -323,6 +329,9 @@ pub enum WalletEvent {
 impl From<OnchainSendEvent> for WalletEvent {
     fn from(event: OnchainSendEvent) -> Self {
         match event {
+            OnchainSendEvent::BumpFailed { id, reason } => {
+                Self::OnchainPaymentBumpFailed { id, reason }
+            }
             OnchainSendEvent::Confirmed { id, txid } => Self::OnchainPaymentConfirmed { id, txid },
             OnchainSendEvent::Confirming { id, txid } => {
                 Self::OnchainPaymentConfirming { id, txid }
@@ -561,6 +570,7 @@ async fn apply_record(
             reason,
         } => (payment_hash, Change::FailedBack(reason)),
         WalletEvent::InvoiceExpired { .. }
+        | WalletEvent::OnchainPaymentBumpFailed { .. }
         | WalletEvent::OnchainPaymentConfirmed { .. }
         | WalletEvent::OnchainPaymentConfirming { .. }
         | WalletEvent::OnchainPaymentConflicted { .. }
@@ -607,6 +617,7 @@ async fn record(node: &Arc<Node>, kv: &KvStore, event: WalletEvent) -> Result<()
         | WalletEvent::PaymentFailed { payment_hash, .. }
         | WalletEvent::PaymentReceived { payment_hash } => payment_hash,
         WalletEvent::InvoiceExpired { .. }
+        | WalletEvent::OnchainPaymentBumpFailed { .. }
         | WalletEvent::OnchainPaymentConfirmed { .. }
         | WalletEvent::OnchainPaymentConfirming { .. }
         | WalletEvent::OnchainPaymentConflicted { .. }
@@ -1765,11 +1776,11 @@ mod tests {
             Ok(WalletEvent::OnchainPaymentConfirming { id: SEND, txid })
         );
         let recorded = handle.block_on(kv.onchain_send(SEND)).unwrap().unwrap();
-        let Recorded::Signed(versions) = recorded.recorded else {
+        let Recorded::Signed(signed) = recorded.recorded else {
             panic!("acknowledged before it was recorded");
         };
         assert_eq!(
-            versions.iter().collect::<Vec<_>>(),
+            signed.versions.iter().collect::<Vec<_>>(),
             [&SignedVersion { txid, cost: None }]
         );
     }
@@ -1793,11 +1804,11 @@ mod tests {
                 || Some(signed.clone()),
                 || {
                     let recorded = handle.block_on(kv.onchain_send(SEND)).unwrap().unwrap();
-                    let Recorded::Signed(versions) = recorded.recorded else {
+                    let Recorded::Signed(signed) = recorded.recorded else {
                         panic!("acknowledged before it was recorded");
                     };
                     assert_eq!(
-                        versions.iter().collect::<Vec<_>>(),
+                        signed.versions.iter().collect::<Vec<_>>(),
                         [&SignedVersion { txid, cost: None }]
                     );
                     Err(NodeError::PersistenceFailed)

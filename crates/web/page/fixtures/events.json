@@ -16,6 +16,10 @@
     "event": "lagged"
   },
   {
+    "data": "{\"failure\":{\"reason\":\"fee_rate_too_low\"},\"path\":\"/onchain-payments/3333333333333333333333333333333333333333333333333333333333333333\"}",
+    "event": "onchain_payment_bump_failed"
+  },
+  {
     "data": "{\"path\":\"/onchain-payments/3333333333333333333333333333333333333333333333333333333333333333\"}",
     "event": "onchain_payment_confirmed"
   },

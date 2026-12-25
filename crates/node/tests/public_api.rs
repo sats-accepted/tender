@@ -4,24 +4,24 @@
 use std::num::NonZeroU64;
 
 use tender_node::{
-    Balance, BalanceReport, BarkAddress, Bolt11Invoice, BuildError, CashuRequest, Channel,
-    ChannelId, CreationError, Currency, DEFAULT_EXPIRY_SECS, DecodeError, DepositConfirmation,
-    DuplicateSend, EntropyError, ErrorKind, EsploraLimits, EsploraSyncConcurrency, EsploraUrl,
-    ExactAmount, FailStop, FailStopCause, FailStopOperation, FailStopRecord, FailedBack, FeeRate,
-    Found, HeldCoin, HeldPart, Invoice, InvoiceCurrency, InvoiceEnd, InvoiceError, InvoiceState,
-    LockReport, LockReportError, LogFilePath, LogLevel, LogSink, LostLockRecord, Lsp, Malformed,
-    MaxLiquidityFee, MaxOnchainFeeRate, MaxRoutingFee, MaxSpliceInFeeShare, Method, Mnemonic, Msat,
-    NamedRate, Network, NetworkGraphCapacity, NodeEntropy, NodeError, NotExactAmount,
-    NotFailedBack, NotMsat, NotNetwork, OnchainAmount, OnchainPayment, OnchainRefused,
-    OnchainSendError, OnchainSendFailure, OnchainSendId, OnchainSendReason, OnchainSendState,
-    OnchainSyncInterval, Paid, ParseInvoiceError, ParseOrSemanticError, ParserContract, PayError,
-    Payable, Payment, PaymentHash, PaymentId, PaymentSizes, PendingPart, Ppm, PublicKey,
-    QuoteRefusal, RateRefused, Receivable, ReceiveError, RecordDecodeError, Refusal, ResolvedRate,
-    RetrySet, RgsTimeout, RgsUrl, Sat, SatPerVb, ScanError, SendEnd, SendState, Settings,
-    SignedSend, SignedSplice, SocketAddress, SocketAddressParseError, SpliceInError,
-    SpliceInFailure, StartError, StuckSendAfter, ToSelfDelay, TxPrevoutBudget, Unlocks, VssStoreId,
-    VssStoreIdError, Wallet, WalletEvent, WalletSyncTimes, address_qr, bip39, bitcoin, ldk_network,
-    receive_qr,
+    Balance, BalanceReport, BarkAddress, Bolt11Invoice, BuildError, BumpOnchainError,
+    BumpOnchainReason, CashuRequest, Channel, ChannelId, CreationError, Currency,
+    DEFAULT_EXPIRY_SECS, DecodeError, DepositConfirmation, DuplicateSend, EntropyError, ErrorKind,
+    EsploraLimits, EsploraSyncConcurrency, EsploraUrl, ExactAmount, FailStop, FailStopCause,
+    FailStopOperation, FailStopRecord, FailedBack, FeeRate, Found, HeldCoin, HeldPart, Invoice,
+    InvoiceCurrency, InvoiceEnd, InvoiceError, InvoiceState, LockReport, LockReportError,
+    LogFilePath, LogLevel, LogSink, LostLockRecord, Lsp, Malformed, MaxLiquidityFee,
+    MaxOnchainFeeRate, MaxRoutingFee, MaxSpliceInFeeShare, Method, Mnemonic, Msat, NamedRate,
+    Network, NetworkGraphCapacity, NodeEntropy, NodeError, NotExactAmount, NotFailedBack, NotMsat,
+    NotNetwork, OnchainAmount, OnchainPayment, OnchainRefused, OnchainSendError,
+    OnchainSendFailure, OnchainSendId, OnchainSendReason, OnchainSendState, OnchainSyncInterval,
+    Paid, ParseInvoiceError, ParseOrSemanticError, ParserContract, PayError, Payable, Payment,
+    PaymentHash, PaymentId, PaymentSizes, PendingPart, Ppm, PublicKey, QuoteRefusal, RateRefused,
+    Receivable, ReceiveError, RecordDecodeError, Refusal, ResolvedRate, RetrySet, RgsTimeout,
+    RgsUrl, Sat, SatPerVb, ScanError, SendEnd, SendState, Settings, SignedSend, SignedSplice,
+    SocketAddress, SocketAddressParseError, SpliceInError, SpliceInFailure, StartError,
+    StuckSendAfter, ToSelfDelay, TxPrevoutBudget, Unlocks, VssStoreId, VssStoreIdError, Wallet,
+    WalletEvent, WalletSyncTimes, address_qr, bip39, bitcoin, ldk_network, receive_qr,
 };
 
 fn receivable_fee(receivable: &Receivable) -> (PaymentHash, Msat) {
@@ -72,6 +72,8 @@ async fn send_on_chain(
     let state = sent
         .map_err(OnchainSendError::into_reason)?
         .map(|sent| sent.state);
+    let bumped: Result<OnchainPayment, BumpOnchainError> = wallet.bump_onchain(id, rate).await;
+    let _bump_reason: Option<BumpOnchainReason> = bumped.err().map(BumpOnchainError::into_reason);
     Ok(match state {
         Some(OnchainSendState::Signed(signed)) => (built_amount, payment.rate, Some(signed)),
         _ => (built_amount, payment.rate, None),

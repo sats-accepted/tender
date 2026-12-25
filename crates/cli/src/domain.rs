@@ -9,9 +9,9 @@ use std::time::Duration;
 use tender_api::time::{NotRfc3339, parse_rfc3339};
 use tender_api::{
     self as wire, EVENT_INVOICE_EXPIRED, EVENT_INVOICE_PAID, EVENT_INVOICE_PAYMENT_FAILED,
-    EVENT_LAGGED, EVENT_ONCHAIN_PAYMENT_CONFIRMED, EVENT_ONCHAIN_PAYMENT_CONFIRMING,
-    EVENT_ONCHAIN_PAYMENT_CONFLICTED, EVENT_ONCHAIN_PAYMENT_FAILED, EVENT_PAYMENT_FAILED,
-    EVENT_PAYMENT_SUCCEEDED,
+    EVENT_LAGGED, EVENT_ONCHAIN_PAYMENT_BUMP_FAILED, EVENT_ONCHAIN_PAYMENT_CONFIRMED,
+    EVENT_ONCHAIN_PAYMENT_CONFIRMING, EVENT_ONCHAIN_PAYMENT_CONFLICTED,
+    EVENT_ONCHAIN_PAYMENT_FAILED, EVENT_PAYMENT_FAILED, EVENT_PAYMENT_SUCCEEDED,
 };
 use tender_core::amount::Msat;
 use tender_core::balance::{PendingPart, SignedSplice};
@@ -1049,6 +1049,10 @@ pub enum StreamEvent {
         failure: Failure,
     },
     Lagged,
+    OnchainPaymentBumpFailed {
+        path: String,
+        failure: Failure,
+    },
     OnchainPaymentConfirmed {
         path: String,
     },
@@ -1091,6 +1095,22 @@ pub enum EventError {
     },
 }
 
+fn is_known_event(kind: &str) -> bool {
+    matches!(
+        kind,
+        EVENT_INVOICE_EXPIRED
+            | EVENT_INVOICE_PAID
+            | EVENT_INVOICE_PAYMENT_FAILED
+            | EVENT_ONCHAIN_PAYMENT_BUMP_FAILED
+            | EVENT_ONCHAIN_PAYMENT_CONFIRMED
+            | EVENT_ONCHAIN_PAYMENT_CONFIRMING
+            | EVENT_ONCHAIN_PAYMENT_CONFLICTED
+            | EVENT_ONCHAIN_PAYMENT_FAILED
+            | EVENT_PAYMENT_FAILED
+            | EVENT_PAYMENT_SUCCEEDED
+    )
+}
+
 /// Parses and validates one SSE event into a domain [`StreamEvent`].
 pub fn parse_event(kind: &str, data: &str) -> Result<StreamEvent, EventError> {
     if kind == EVENT_LAGGED {
@@ -1101,19 +1121,7 @@ pub fn parse_event(kind: &str, data: &str) -> Result<StreamEvent, EventError> {
         })?;
         return Ok(StreamEvent::Lagged);
     }
-    let known = matches!(
-        kind,
-        EVENT_INVOICE_EXPIRED
-            | EVENT_INVOICE_PAID
-            | EVENT_INVOICE_PAYMENT_FAILED
-            | EVENT_ONCHAIN_PAYMENT_CONFIRMED
-            | EVENT_ONCHAIN_PAYMENT_CONFIRMING
-            | EVENT_ONCHAIN_PAYMENT_CONFLICTED
-            | EVENT_ONCHAIN_PAYMENT_FAILED
-            | EVENT_PAYMENT_FAILED
-            | EVENT_PAYMENT_SUCCEEDED
-    );
-    if !known {
+    if !is_known_event(kind) {
         return Ok(StreamEvent::Other);
     }
     let changed: wire::Changed = serde_json::from_str(data).map_err(|source| EventError::Json {
@@ -1167,6 +1175,10 @@ pub fn parse_event(kind: &str, data: &str) -> Result<StreamEvent, EventError> {
         EVENT_INVOICE_PAYMENT_FAILED => {
             let (path, failure) = with_failure(EVENT_INVOICE_PAYMENT_FAILED, changed)?;
             Ok(StreamEvent::InvoicePaymentFailed { path, failure })
+        }
+        EVENT_ONCHAIN_PAYMENT_BUMP_FAILED => {
+            let (path, failure) = with_failure(EVENT_ONCHAIN_PAYMENT_BUMP_FAILED, changed)?;
+            Ok(StreamEvent::OnchainPaymentBumpFailed { path, failure })
         }
         EVENT_ONCHAIN_PAYMENT_CONFIRMED => Ok(StreamEvent::OnchainPaymentConfirmed {
             path: no_failure(EVENT_ONCHAIN_PAYMENT_CONFIRMED, changed)?,
@@ -1846,6 +1858,24 @@ mod tests {
             .unwrap(),
             StreamEvent::OnchainPaymentConflicted { path: path.clone() }
         );
+        assert!(matches!(
+            parse_event(
+                EVENT_ONCHAIN_PAYMENT_BUMP_FAILED,
+                &format!(r#"{{"path":"{path}","failure":{{"reason":"fee_rate_too_low"}}}}"#)
+            )
+            .unwrap(),
+            StreamEvent::OnchainPaymentBumpFailed { .. }
+        ));
+        assert!(matches!(
+            parse_event(
+                EVENT_ONCHAIN_PAYMENT_BUMP_FAILED,
+                &format!(r#"{{"path":"{path}"}}"#)
+            ),
+            Err(EventError::Invalid {
+                source: InvalidResponse::EventMissingFailure { .. },
+                ..
+            })
+        ));
         assert!(matches!(
             parse_event(
                 EVENT_ONCHAIN_PAYMENT_FAILED,

@@ -552,6 +552,7 @@ function heldPart(value: unknown, at: string): HeldPart {
 /** The events whose data names why something failed, and the one that names a held part. */
 const FAILING: ReadonlySet<string> = new Set([
   "invoice_payment_failed",
+  "onchain_payment_bump_failed",
   "onchain_payment_failed",
   "payment_failed",
   "splice_in_failed",

@@ -38,6 +38,7 @@ pub const EVENT_INVOICE_EXPIRED: &str = "invoice_expired";
 pub const EVENT_INVOICE_PAID: &str = "invoice_paid";
 pub const EVENT_INVOICE_PAYMENT_FAILED: &str = "invoice_payment_failed";
 pub const EVENT_LAGGED: &str = "lagged";
+pub const EVENT_ONCHAIN_PAYMENT_BUMP_FAILED: &str = "onchain_payment_bump_failed";
 pub const EVENT_ONCHAIN_PAYMENT_CONFIRMED: &str = "onchain_payment_confirmed";
 pub const EVENT_ONCHAIN_PAYMENT_CONFIRMING: &str = "onchain_payment_confirming";
 pub const EVENT_ONCHAIN_PAYMENT_CONFLICTED: &str = "onchain_payment_conflicted";
@@ -52,11 +53,12 @@ pub const EVENT_SPLICE_IN_STARTED: &str = "splice_in_started";
 
 /// Every event type the daemon's stream sends, in the order of the constants above: a client
 /// built from it listens for these and no others.
-pub const EVENT_NAMES: [&str; 15] = [
+pub const EVENT_NAMES: [&str; 16] = [
     EVENT_INVOICE_EXPIRED,
     EVENT_INVOICE_PAID,
     EVENT_INVOICE_PAYMENT_FAILED,
     EVENT_LAGGED,
+    EVENT_ONCHAIN_PAYMENT_BUMP_FAILED,
     EVENT_ONCHAIN_PAYMENT_CONFIRMED,
     EVENT_ONCHAIN_PAYMENT_CONFIRMING,
     EVENT_ONCHAIN_PAYMENT_CONFLICTED,

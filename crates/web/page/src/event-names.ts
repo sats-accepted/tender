@@ -4,6 +4,7 @@ export const EVENT_NAMES = [
   "invoice_paid",
   "invoice_payment_failed",
   "lagged",
+  "onchain_payment_bump_failed",
   "onchain_payment_confirmed",
   "onchain_payment_confirming",
   "onchain_payment_conflicted",

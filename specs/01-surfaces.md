@@ -281,9 +281,10 @@ are in spec 06.
   its `event` field, one of `invoice_paid`, `invoice_expired`,
   `invoice_payment_failed`, `payment_succeeded`, `payment_failed`,
   `onchain_received`, `splice_in_started`, `splice_in_held`,
-  `splice_in_confirmed`, `splice_in_failed`, `onchain_payment_confirming`,
-  `onchain_payment_confirmed`, `onchain_payment_conflicted`,
-  `onchain_payment_failed` (spec 03, Events) and `lagged`. The data of each
+  `splice_in_confirmed`, `splice_in_failed`, `onchain_payment_bump_failed`,
+  `onchain_payment_confirming`, `onchain_payment_confirmed`,
+  `onchain_payment_conflicted`, `onchain_payment_failed` (spec 03, Events) and
+  `lagged`. The data of each
   but `lagged` names the resource it is about, by path. `splice_in_held`'s
   data also carries `held`: the `pending` part it reports, tagged by its
   `reason` with that part's fields, as it was when the hold began or,

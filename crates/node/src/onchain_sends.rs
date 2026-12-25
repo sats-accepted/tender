@@ -110,6 +110,14 @@ impl Versions {
         std::iter::once(&self.first).chain(&self.later)
     }
 
+    pub(crate) fn has_later(&self) -> bool {
+        !self.later.is_empty()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        1 + self.later.len()
+    }
+
     /// With `version` before the first that `is_earlier` puts it before, else last; or with the cost
     /// its transaction lacked.
     fn with(mut self, version: SignedVersion, is_earlier: impl Fn(Txid, Txid) -> bool) -> Self {
@@ -218,6 +226,30 @@ impl FromStr for OnchainSendFailure {
     }
 }
 
+/// Persistent state of a signed send, including fee-bump metadata that cannot exist on
+/// `Negotiating` or `Failed` records.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct SignedRecord {
+    pub(crate) versions: Versions,
+    /// Fresh splice IDs allocated for fee bumps of this signed send (distinct from `replaced`).
+    pub(crate) bump_splices: Vec<UserSpliceId>,
+    /// In-flight direct RBF bump operation version, persisted before `prepare_bump_fee_rbf`.
+    pub(crate) pending_direct_bump: Option<u32>,
+    /// Highest direct RBF bump operation version recorded in `versions`.
+    pub(crate) latest_direct_bump: Option<u32>,
+}
+
+impl SignedRecord {
+    pub(crate) fn one(first: SignedVersion) -> Self {
+        Self {
+            versions: Versions::one(first),
+            bump_splices: Vec::new(),
+            pending_direct_bump: None,
+            latest_direct_bump: None,
+        }
+    }
+}
+
 /// What the store knows of a send. Whether a signed one is confirming, confirmed or conflicted is
 /// never stored, as a reorg can change it: `tender_core::onchain_send::state` derives it.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -225,7 +257,7 @@ pub(crate) enum Recorded {
     /// No round could confirm when this was written.
     Failed(OnchainSendFailure),
     Negotiating,
-    Signed(Versions),
+    Signed(SignedRecord),
 }
 
 /// A `tender / onchain_payments / <id_hex>` record.
@@ -407,14 +439,19 @@ async fn record_direct_prepared<N: SpliceOutNode>(
         .await
         .map_err(|source| OnchainSendError::new(id, OnchainSendReason::SignedUnrecorded(source)))?;
     kv.onchain_sends.clear_settled(held, &signed);
-    kv.onchain_sends
-        .seed_seen(held, Some(SignedPhase::Confirming));
+    kv.onchain_sends.seed_seen(
+        held,
+        Some(SeenSigned {
+            phase: SignedPhase::Confirming,
+            txid: prepared.txid,
+        }),
+    );
     kv.onchain_sends.emit(OnchainSendEvent::Confirming {
         id,
         txid: prepared.txid,
     });
     if let Err(source) = blocking(node, move |node| {
-        node.broadcast_prepared(id, op_id);
+        let _ = node.broadcast_prepared(id, op_id);
     })
     .await
     {
@@ -435,7 +472,7 @@ async fn make_direct<N: SpliceOutNode>(
     attempt: SendAttempt,
 ) -> Result<(SendAttempt, OnchainPayment), OnchainSendError> {
     let id = held.id;
-    let Some(op_id) = send.direct_op_id(id) else {
+    let Some(op_id) = send.pending_direct_op_id(id) else {
         unreachable!("Plan::Direct holds a direct attempt");
     };
     let DirectSend { amount, rate, .. } = direct;
@@ -632,7 +669,9 @@ pub(crate) struct Splices {
     live_rounds: Vec<UserSpliceId>,
     /// The attempts LDK still has, or whose end it has yet to report.
     pending: Vec<UserSpliceId>,
-    rounds: Vec<SpliceOutRound>,
+    pub(crate) rounds: Vec<SpliceOutRound>,
+    /// Attempts of this send that have at least one round in `SpliceOutRoundState::Signed`.
+    signed_rounds: Vec<UserSpliceId>,
 }
 
 impl Splices {
@@ -741,7 +780,7 @@ pub(crate) struct DirectView {
     /// BDK wallet's best block height (`OnchainPayment::best_block_height`), read before `tx_statuses`.
     pub(crate) best_height: u32,
     pub(crate) fail_stopped: bool,
-    /// Queried only while `attempt.built` is `None`.
+    /// Queried while `attempt.built` is `None` or a direct bump is pending (`pending_direct_bump`).
     pub(crate) prepared: PreparedState,
     /// BDK `tx_status` for direct versions (stored or prepared) not present in `splices.rounds`.
     pub(crate) tx_statuses: HashMap<Txid, OnchainTxStatus>,
@@ -788,7 +827,7 @@ impl SendView {
         let stored = has_direct
             .then(|| match &send.recorded {
                 Recorded::Failed(_) | Recorded::Negotiating => None,
-                Recorded::Signed(versions) => Some(versions.iter().map(|version| version.txid)),
+                Recorded::Signed(signed) => Some(signed.versions.iter().map(|v| v.txid)),
             })
             .flatten()
             .into_iter()
@@ -841,11 +880,11 @@ pub(crate) struct SendQuery {
 
 /// How a negotiating send may end during settlement.
 ///
-/// The live two-case rule (`Live`) holds only while a send has no fee bump under the same
-/// `user_splice_id`: a queued bump could outlive an earlier round's failure or six-deep loss.
-/// `OnchainSend` admits no bump transition until C7 settles per-bump ids.
+/// The live two-case rule (`Live`) holds for negotiating attempts because every wallet-initiated
+/// fee bump carries its own `UserSpliceId` in `Recorded::Signed.bump_splices`, never on a
+/// `Negotiating` record.
 #[derive(Clone, Copy, Debug)]
-enum Settle<'a> {
+pub(crate) enum Settle<'a> {
     /// Before `Node::start`, when every LDK answer comes from disk.
     AtStart,
     /// While the node runs. Every attempt LDK accepted (in `accepted`) ends only by its persisted
@@ -870,7 +909,7 @@ fn spender(round: &SpliceOutRound) -> Option<Txid> {
 
 /// When LDK Node queued an event.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Queued {
+pub(crate) enum Queued {
     /// LDK may since have gone back to a state it wrote before it reported this.
     BeforeTheStart,
     SinceTheStart,
@@ -878,14 +917,14 @@ enum Queued {
 
 /// The end of an attempt, as LDK or LDK Node reports it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Ended {
+pub(crate) struct Ended {
     user_splice_id: UserSpliceId,
     why: OnchainSendFailure,
 }
 
 /// The end of either a direct or splice-out attempt.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum EndedAttempt {
+pub(crate) enum EndedAttempt {
     Direct(OnchainSendFailure),
     Splice(Ended),
 }
@@ -998,38 +1037,82 @@ impl OnchainSend {
         }
     }
 
-    pub(crate) fn direct_op_id(&self, id: OnchainSendId) -> Option<OnchainOperationId> {
-        match self.attempt.kind {
-            AttemptKind::Direct { version } => Some(OnchainOperationId {
-                payment_id: PaymentId(id.0),
-                version,
-            }),
-            AttemptKind::SpliceOut(_) => None,
+    pub(crate) fn bump_splices(&self) -> &[UserSpliceId] {
+        match &self.recorded {
+            Recorded::Failed(_) | Recorded::Negotiating => &[],
+            Recorded::Signed(signed) => &signed.bump_splices,
         }
+    }
+
+    pub(crate) fn pending_direct_bump(&self) -> Option<u32> {
+        match &self.recorded {
+            Recorded::Failed(_) | Recorded::Negotiating => None,
+            Recorded::Signed(signed) => signed.pending_direct_bump,
+        }
+    }
+
+    pub(crate) fn latest_direct_bump(&self) -> Option<u32> {
+        match &self.recorded {
+            Recorded::Failed(_) | Recorded::Negotiating => None,
+            Recorded::Signed(signed) => signed.latest_direct_bump,
+        }
+    }
+
+    /// The in-flight direct operation id: an unbuilt initial direct attempt or a pending direct bump.
+    pub(crate) fn pending_direct_op_id(&self, id: OnchainSendId) -> Option<OnchainOperationId> {
+        match (&self.attempt.kind, &self.recorded) {
+            (AttemptKind::Direct { version }, _) if self.attempt.built.is_none() => {
+                Some(OnchainOperationId {
+                    payment_id: PaymentId(id.0),
+                    version: *version,
+                })
+            }
+            (_, Recorded::Signed(signed)) => {
+                signed
+                    .pending_direct_bump
+                    .map(|version| OnchainOperationId {
+                        payment_id: PaymentId(id.0),
+                        version,
+                    })
+            }
+            _ => None,
+        }
+    }
+
+    /// The latest built direct operation id to rebroadcast during startup repair.
+    pub(crate) fn rebroadcast_direct_op_id(&self, id: OnchainSendId) -> Option<OnchainOperationId> {
+        self.attempt.built?;
+        let version = self.latest_direct_bump().or(match self.attempt.kind {
+            AttemptKind::Direct { version } => Some(version),
+            AttemptKind::SpliceOut(_) => None,
+        })?;
+        Some(OnchainOperationId {
+            payment_id: PaymentId(id.0),
+            version,
+        })
     }
 
     pub(crate) fn query(&self, id: OnchainSendId) -> SendQuery {
         let stored_txids = if self.next_direct_version > 0 {
             match &self.recorded {
                 Recorded::Failed(_) | Recorded::Negotiating => Vec::new(),
-                Recorded::Signed(versions) => versions.iter().map(|version| version.txid).collect(),
+                Recorded::Signed(signed) => signed.versions.iter().map(|v| v.txid).collect(),
             }
         } else {
             Vec::new()
         };
         SendQuery {
-            direct_op: self
-                .direct_op_id(id)
-                .filter(|_| self.attempt.built.is_none()),
+            direct_op: self.pending_direct_op_id(id),
             stored_txids,
             user_splice_ids: self.user_splice_ids(),
         }
     }
 
-    /// Whether `user_splice_id` is of any splice-out attempt at the send.
+    /// Whether `user_splice_id` is of any splice-out attempt or bump at the send.
     fn holds(&self, user_splice_id: UserSpliceId) -> bool {
         self.current_user_splice_id() == Some(user_splice_id)
             || self.replaced.contains(&user_splice_id)
+            || self.bump_splices().contains(&user_splice_id)
     }
 
     /// What another attempt at `request` would inherit, or why it may not begin.
@@ -1097,8 +1180,16 @@ impl OnchainSend {
     pub(crate) fn with_prepared(mut self, prepared: PreparedOnchainTx) -> Self {
         let version = prepared_version(prepared);
         self.recorded = Recorded::Signed(match self.recorded {
-            Recorded::Failed(_) | Recorded::Negotiating => Versions::one(version),
-            Recorded::Signed(versions) => versions.with(version, |_, _| false),
+            Recorded::Failed(_) | Recorded::Negotiating => SignedRecord::one(version),
+            Recorded::Signed(mut signed) => {
+                signed.versions = signed.versions.with(version, |_, _| false);
+                if let Some(pending) = signed.pending_direct_bump.take()
+                    && signed.versions.has_later()
+                {
+                    signed.latest_direct_bump = Some(pending);
+                }
+                signed
+            }
         });
         if matches!(self.attempt.kind, AttemptKind::Direct { .. }) {
             self.attempt.built = self
@@ -1119,7 +1210,7 @@ impl OnchainSend {
         txid: Txid,
         view: &SendView,
     ) -> Option<Self> {
-        let is_replaced = self.current_user_splice_id() != Some(user_splice_id);
+        let is_replaced = self.replaced.contains(&user_splice_id);
         let mut next = self
             .clone()
             .with_round(user_splice_id, txid, &view.splices)
@@ -1157,9 +1248,12 @@ impl OnchainSend {
     fn with_signed(mut self, txid: Txid, splices: &Splices) -> Self {
         let version = splices.version(txid);
         self.recorded = Recorded::Signed(match self.recorded {
-            Recorded::Failed(_) | Recorded::Negotiating => Versions::one(version),
-            Recorded::Signed(versions) => {
-                versions.with(version, |first, second| splices.is_earlier(first, second))
+            Recorded::Failed(_) | Recorded::Negotiating => SignedRecord::one(version),
+            Recorded::Signed(mut signed) => {
+                signed.versions = signed
+                    .versions
+                    .with(version, |first, second| splices.is_earlier(first, second));
+                signed
             }
         });
         let attempt = &mut self.attempt;
@@ -1170,6 +1264,58 @@ impl OnchainSend {
         self
     }
 
+    /// Materializes every signed splice round in `splices` (and any confirmed round) into the
+    /// record so bump metadata always lives inside `Recorded::Signed`.
+    pub(crate) fn with_signed_rounds(self, splices: &Splices) -> Self {
+        splices
+            .rounds
+            .iter()
+            .filter(|round| round.state == SpliceOutRoundState::Signed)
+            .fold(self, |send, round| send.with_signed(round.txid, splices))
+            .with_confirmed(splices)
+    }
+
+    pub(crate) fn log_replaced_signed_rounds(
+        &self,
+        id: OnchainSendId,
+        before: &Self,
+        splices: &Splices,
+    ) {
+        if self == before {
+            return;
+        }
+        let had_txid = |txid: Txid| match &before.recorded {
+            Recorded::Signed(signed) => signed.versions.iter().any(|version| version.txid == txid),
+            Recorded::Failed(_) | Recorded::Negotiating => false,
+        };
+        for &uid in &before.replaced {
+            if !splices.signed_rounds.contains(&uid) {
+                continue;
+            }
+            let mut logged = false;
+            for round in splices
+                .listed
+                .iter()
+                .filter(|round| round.user_splice_id == Some(uid))
+            {
+                let txid = round.version.txid;
+                if !had_txid(txid) {
+                    log::error!(
+                        "transaction {txid} of send {id} is signed for splice \
+                         {uid}, which a retry has replaced: the send may pay twice"
+                    );
+                    logged = true;
+                }
+            }
+            if !logged {
+                log::error!(
+                    "send {id} materialized a signed round for splice {uid}, \
+                     which a retry has replaced: the send may pay twice"
+                );
+            }
+        }
+    }
+
     /// Every change to the record made by an answer includes this, or a send could be closed (see
     /// [`SendView::is_open`]) with a payment missing from it.
     fn with_confirmed(self, splices: &Splices) -> Self {
@@ -1178,12 +1324,14 @@ impl OnchainSend {
             .fold(self, |send, txid| send.with_signed(txid, splices))
     }
 
-    /// Every splice-out attempt's id, to be asked about together: a round of one can rule out another's.
-    fn user_splice_ids(&self) -> Vec<UserSpliceId> {
+    /// Every splice-out attempt and bump id, to be asked about together: a round of one can rule
+    /// out another's.
+    pub(crate) fn user_splice_ids(&self) -> Vec<UserSpliceId> {
         self.replaced
             .iter()
             .copied()
             .chain(self.current_user_splice_id())
+            .chain(self.bump_splices().iter().copied())
             .collect()
     }
 
@@ -1213,7 +1361,13 @@ impl OnchainSend {
             PreparedState::Corrupt => {
                 return (settled != self).then_some(settled);
             }
-            PreparedState::Absent => {}
+            PreparedState::Absent => {
+                if (matches!(mode, Settle::AtStart) || !view.direct.fail_stopped)
+                    && let Recorded::Signed(signed) = &mut settled.recorded
+                {
+                    signed.pending_direct_bump = None;
+                }
+            }
         }
         if settled.recorded == Recorded::Negotiating {
             let failure = match self.attempt.kind {
@@ -1276,24 +1430,28 @@ impl OnchainSend {
             && view.direct.prepared == PreparedState::Absent
     }
 
-    /// The derived phase of this send's stored signed versions alone, without unstored rounds.
-    fn stored_phase(&self, view: &SendView) -> Option<SignedPhase> {
-        let Recorded::Signed(versions) = &self.recorded else {
+    /// The derived phase and txid of this send's stored signed versions alone, without unstored rounds.
+    fn stored_seen(&self, view: &SendView) -> Option<SeenSigned> {
+        let Recorded::Signed(signed) = &self.recorded else {
             return None;
         };
-        let versions: Vec<_> = versions
+        let versions: Vec<_> = signed
+            .versions
             .iter()
             .copied()
             .map(|version| (version, view.observation(version.txid)))
             .collect();
-        onchain_send::state(&versions).map(|signed| SignedPhase::from(signed.state))
+        onchain_send::state(&versions).map(|signed| SeenSigned {
+            phase: SignedPhase::from(signed.state),
+            txid: signed.version.txid,
+        })
     }
 
     /// The send's state.
     pub(crate) fn shown(&self, view: &SendView) -> OnchainSendState {
         let stored: Vec<SignedVersion> = match &self.recorded {
             Recorded::Failed(_) | Recorded::Negotiating => Vec::new(),
-            Recorded::Signed(versions) => versions.iter().copied().collect(),
+            Recorded::Signed(signed) => signed.versions.iter().copied().collect(),
         };
         let unstored_splices = view
             .splices
@@ -1335,6 +1493,8 @@ pub enum OnchainSendTag {
     Built,
     Cost,
     FeeRate,
+    LatestDirectBump,
+    PendingDirectBump,
     State,
 }
 
@@ -1347,12 +1507,14 @@ impl fmt::Display for OnchainSendTag {
             Self::Built => "built splice",
             Self::Cost => "version cost",
             Self::FeeRate => "fee rate",
+            Self::LatestDirectBump => "latest direct bump",
+            Self::PendingDirectBump => "pending direct bump",
             Self::State => "state",
         })
     }
 }
 
-pub(crate) const ONCHAIN_SEND_RECORD_VERSION: u8 = 2;
+pub(crate) const ONCHAIN_SEND_RECORD_VERSION: u8 = 3;
 const SPLICE_OUT: u8 = 1;
 const DIRECT: u8 = 2;
 
@@ -1364,6 +1526,16 @@ fn encode_optional<const N: usize>(out: &mut Vec<u8>, fields: Option<[u64; N]>) 
             for field in fields {
                 out.extend_from_slice(&field.to_be_bytes());
             }
+        }
+    }
+}
+
+fn encode_optional_u32(out: &mut Vec<u8>, value: Option<u32>) {
+    match value {
+        None => out.push(0),
+        Some(value) => {
+            out.push(1);
+            out.extend_from_slice(&value.to_be_bytes());
         }
     }
 }
@@ -1422,16 +1594,22 @@ fn encode(send: &OnchainSend) -> Vec<u8> {
             out.extend_from_slice(failure.code().as_bytes());
         }
         Recorded::Negotiating => out.push(0),
-        Recorded::Signed(versions) => {
+        Recorded::Signed(signed) => {
             out.push(2);
-            out.extend_from_slice(&(versions.iter().count() as u64).to_be_bytes());
-            for SignedVersion { txid, cost } in versions.iter() {
+            out.extend_from_slice(&(signed.versions.iter().count() as u64).to_be_bytes());
+            for SignedVersion { txid, cost } in signed.versions.iter() {
                 out.extend_from_slice(&txid.to_byte_array());
                 encode_optional(
                     &mut out,
                     cost.map(|cost| [cost.fee.0, cost.rate.sat_per_kwu()]),
                 );
             }
+            out.extend_from_slice(&(signed.bump_splices.len() as u64).to_be_bytes());
+            for user_splice_id in &signed.bump_splices {
+                out.extend_from_slice(&user_splice_id.0.to_be_bytes());
+            }
+            encode_optional_u32(&mut out, signed.pending_direct_bump);
+            encode_optional_u32(&mut out, signed.latest_direct_bump);
         }
     }
     out
@@ -1490,6 +1668,13 @@ impl<'a> Reader<'a> {
             *slot = self.u64()?;
         }
         Ok(Some(fields))
+    }
+
+    fn optional_u32(&mut self, field: OnchainSendTag) -> Result<Option<u32>, RecordDecodeError> {
+        if !self.flag(field)? {
+            return Ok(None);
+        }
+        self.u32().map(Some)
     }
 
     fn text(&mut self, count: usize) -> Result<&'a str, RecordDecodeError> {
@@ -1588,7 +1773,7 @@ fn decode_replaced(reader: &mut Reader<'_>) -> Result<Vec<UserSpliceId>, RecordD
     (0..count).map(|_| reader.user_splice_id()).collect()
 }
 
-fn decode_recorded(reader: &mut Reader<'_>) -> Result<Recorded, RecordDecodeError> {
+fn decode_recorded(reader: &mut Reader<'_>, version: u8) -> Result<Recorded, RecordDecodeError> {
     match reader.array()? {
         [0] => Ok(Recorded::Negotiating),
         [1] => reader
@@ -1601,11 +1786,28 @@ fn decode_recorded(reader: &mut Reader<'_>) -> Result<Recorded, RecordDecodeErro
                 .u64()?
                 .checked_sub(1)
                 .ok_or(RecordDecodeError::NoSignedVersion)?;
-            Ok(Recorded::Signed(Versions {
+            let versions = Versions {
                 first: reader.version()?,
                 later: (0..later)
                     .map(|_| reader.version())
                     .collect::<Result<_, _>>()?,
+            };
+            let (bump_splices, pending_direct_bump, latest_direct_bump) = if version >= 3 {
+                let count = reader.u64()?;
+                let bump_splices = (0..count)
+                    .map(|_| reader.user_splice_id())
+                    .collect::<Result<_, _>>()?;
+                let pending_direct_bump = reader.optional_u32(OnchainSendTag::PendingDirectBump)?;
+                let latest_direct_bump = reader.optional_u32(OnchainSendTag::LatestDirectBump)?;
+                (bump_splices, pending_direct_bump, latest_direct_bump)
+            } else {
+                (Vec::new(), None, None)
+            };
+            Ok(Recorded::Signed(SignedRecord {
+                versions,
+                bump_splices,
+                pending_direct_bump,
+                latest_direct_bump,
             }))
         }
         [tag] => Err(RecordDecodeError::InvalidOnchainSendTag {
@@ -1639,12 +1841,52 @@ fn decode(bytes: &[u8]) -> Result<OnchainSend, RecordDecodeError> {
         });
     }
     let replaced = decode_replaced(&mut reader)?;
-    let recorded = decode_recorded(&mut reader)?;
+    let recorded = decode_recorded(&mut reader, found)?;
     if matches!(attempt.kind, AttemptKind::Direct { .. })
         && attempt.built.is_some()
         && !matches!(recorded, Recorded::Signed(_))
     {
         return Err(RecordDecodeError::DirectBuiltWithoutSigned);
+    }
+    if let Recorded::Signed(signed) = &recorded {
+        if !signed.bump_splices.is_empty()
+            && !matches!(attempt.kind, AttemptKind::SpliceOut(_))
+            && replaced.is_empty()
+        {
+            return Err(RecordDecodeError::BumpSplicesWithoutSpliceAttempt);
+        }
+        if signed.pending_direct_bump.is_some() || signed.latest_direct_bump.is_some() {
+            let AttemptKind::Direct { version: base } = attempt.kind else {
+                return Err(RecordDecodeError::DirectBumpWithoutBuiltDirect);
+            };
+            if attempt.built.is_none() {
+                return Err(RecordDecodeError::DirectBumpWithoutBuiltDirect);
+            }
+            if let Some(latest) = signed.latest_direct_bump
+                && (!signed.versions.has_later() || latest <= base || latest >= next_direct_version)
+            {
+                return Err(RecordDecodeError::InvalidLatestDirectBump {
+                    base,
+                    latest,
+                    next: next_direct_version,
+                    version_count: signed.versions.len(),
+                });
+            }
+            if let Some(pending) = signed.pending_direct_bump
+                && (pending <= base
+                    || pending >= next_direct_version
+                    || signed
+                        .latest_direct_bump
+                        .is_some_and(|latest| pending <= latest))
+            {
+                return Err(RecordDecodeError::InvalidPendingDirectBump {
+                    base,
+                    latest: signed.latest_direct_bump,
+                    next: next_direct_version,
+                    pending,
+                });
+            }
+        }
     }
     let send = OnchainSend {
         request,
@@ -1665,6 +1907,10 @@ fn decode(bytes: &[u8]) -> Result<OnchainSend, RecordDecodeError> {
 /// A state change of a send on chain (spec 03, Events).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum OnchainSendEvent {
+    BumpFailed {
+        id: OnchainSendId,
+        reason: OnchainSendFailure,
+    },
     Confirmed {
         id: OnchainSendId,
         txid: Txid,
@@ -1685,10 +1931,17 @@ pub(crate) enum OnchainSendEvent {
 
 /// The derived phase of a signed send, compared in memory across evaluations (spec 03, Events).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum SignedPhase {
+pub(crate) enum SignedPhase {
     Confirmed,
     Confirming,
     Conflicted,
+}
+
+/// Last observed phase and reported txid of a signed send, so a replacement txid emits again.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct SeenSigned {
+    pub(crate) phase: SignedPhase,
+    pub(crate) txid: Txid,
 }
 
 impl From<SignedState> for SignedPhase {
@@ -1702,7 +1955,7 @@ impl From<SignedState> for SignedPhase {
 }
 
 impl SignedPhase {
-    fn event(self, id: OnchainSendId, txid: Txid) -> OnchainSendEvent {
+    pub(crate) fn event(self, id: OnchainSendId, txid: Txid) -> OnchainSendEvent {
         match self {
             Self::Confirmed => OnchainSendEvent::Confirmed { id, txid },
             Self::Confirming => OnchainSendEvent::Confirming { id, txid },
@@ -1711,20 +1964,20 @@ impl SignedPhase {
     }
 }
 
-/// Whether [`Sends::observe_phase`] retains the new phase in `seen` after comparing.
+/// Whether [`Sends::observe_seen`] retains the new observation in `seen` after comparing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Seen {
+pub(crate) enum Seen {
     Drop,
     Keep,
 }
 
 /// How [`KvStore::change_asked_send`] updates the open set and raises events after a write.
-enum Observe<'a> {
+pub(crate) enum Observe<'a> {
     /// Live event loop: updates `open` and `seen`, collecting any state-change event.
     Collect(&'a mut Vec<OnchainSendEvent>),
     /// Background or request path outside the event loop: emits `Failed` and the first signed
-    /// phase of a direct send through the loop's channel, closing a direct send that is already
-    /// final and keeping signed splice sends open until the loop observes them.
+    /// phase of a direct send or bump through the loop's channel, closing a direct send that is
+    /// already final and keeping signed splice sends open until the loop observes them.
     OutsideLoop,
     /// Startup replay before `repair`: leaves `seen` for `repair` and emits nothing.
     Replay,
@@ -1739,7 +1992,7 @@ pub(crate) struct Sends {
     /// start or while running). While running, an accepted attempt ends only by the two-case rule.
     accepted: Arc<Mutex<HashSet<UserSpliceId>>>,
     /// Delivers transitions recorded outside the event loop (`Failed`, and the first signed phase
-    /// of a direct send) to the loop's broadcast.
+    /// of a direct send or bump) to the loop's broadcast.
     events: Arc<Mutex<Option<mpsc::UnboundedSender<OnchainSendEvent>>>>,
     /// One per send, held across every read, question to LDK and write that changes its record.
     locks: Arc<Mutex<HashMap<OnchainSendId, Weak<tokio::sync::Mutex<()>>>>>,
@@ -1748,15 +2001,15 @@ pub(crate) struct Sends {
     /// Each send's attempts that LDK has reported ended since the start, kept until the send
     /// settles out of `Negotiating`.
     reported: Arc<Mutex<HashMap<OnchainSendId, Vec<Ended>>>>,
-    /// Last derived phase observed for open signed sends (left as is if a record turns undecodable).
-    seen: Arc<Mutex<HashMap<OnchainSendId, SignedPhase>>>,
+    /// Last derived phase and txid observed for open signed sends (left as is if undecodable).
+    seen: Arc<Mutex<HashMap<OnchainSendId, SeenSigned>>>,
 }
 
 /// Held by the one task that may change the record of `id`. Whoever holds one waits for no other and
 /// never for the splice slot, whose holder may be waiting for this one.
 #[derive(Debug)]
-struct SendLock {
-    id: OnchainSendId,
+pub(crate) struct SendLock {
+    pub(crate) id: OnchainSendId,
     _held: OwnedMutexGuard<()>,
 }
 
@@ -1796,7 +2049,7 @@ impl Sends {
         open.iter().copied().collect()
     }
 
-    fn set_open(&self, held: &SendLock, is_open: bool) {
+    pub(crate) fn set_open(&self, held: &SendLock, is_open: bool) {
         let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
         if is_open {
             open.insert(held.id);
@@ -1847,30 +2100,30 @@ impl Sends {
         seen.remove(&held.id);
     }
 
-    fn seed_seen(&self, held: &SendLock, phase: Option<SignedPhase>) {
+    pub(crate) fn seed_seen(&self, held: &SendLock, seen_state: Option<SeenSigned>) {
         let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
-        match phase {
+        match seen_state {
             None => {
                 seen.remove(&held.id);
             }
-            Some(phase) => {
-                seen.insert(held.id, phase);
+            Some(seen_state) => {
+                seen.insert(held.id, seen_state);
             }
         }
     }
 
-    /// Updates `seen` for `held`'s send and reports whether `phase` differs from the last seen one.
-    fn observe_phase(&self, held: &SendLock, phase: SignedPhase, retain: Seen) -> bool {
+    /// Updates `seen` for `held`'s send and reports whether `(phase, txid)` differs from the last seen.
+    pub(crate) fn observe_seen(&self, held: &SendLock, current: SeenSigned, retain: Seen) -> bool {
         let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
         let previous = match retain {
             Seen::Drop => seen.remove(&held.id),
-            Seen::Keep => seen.insert(held.id, phase),
+            Seen::Keep => seen.insert(held.id, current),
         };
-        previous != Some(phase)
+        previous != Some(current)
     }
 
     /// Drops in-memory settlement tracking once `send` is no longer `Negotiating`.
-    fn clear_settled(&self, held: &SendLock, send: &OnchainSend) {
+    pub(crate) fn clear_settled(&self, held: &SendLock, send: &OnchainSend) {
         let mut reported = self.reported.lock().unwrap_or_else(PoisonError::into_inner);
         reported.remove(&held.id);
         let mut accepted = self.accepted.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1972,7 +2225,11 @@ impl KvStore {
             })
     }
 
-    async fn write_onchain_send(&self, held: &SendLock, send: &OnchainSend) -> Result<(), KvError> {
+    pub(crate) async fn write_onchain_send(
+        &self,
+        held: &SendLock,
+        send: &OnchainSend,
+    ) -> Result<(), KvError> {
         let key = held.id.to_string();
         self.write(PRIMARY, ONCHAIN_PAYMENTS_SECONDARY, &key, encode(send))
             .await
@@ -2016,12 +2273,11 @@ impl KvStore {
         change: impl FnOnce(OnchainSend, &SendView) -> Option<OnchainSend>,
     ) -> Result<(OnchainSend, SendView), O::Error> {
         let was_negotiating = send.recorded == Recorded::Negotiating;
-        let unbuilt_direct_op = send
-            .direct_op_id(held.id)
-            .filter(|_| send.attempt.built.is_none());
+        let pending_direct_op = send.pending_direct_op_id(held.id);
+        let was_pending_direct_bump = send.pending_direct_bump();
         let was_open = self.onchain_sends.is_open(held);
         let view = oracle.ask(held.id, send.query(held.id)).await?;
-        let prior_closed_phase = (!was_open).then(|| send.stored_phase(&view)).flatten();
+        let prior_closed_seen = (!was_open).then(|| send.stored_seen(&view)).flatten();
         let send = match change(send.clone(), &view) {
             None => send,
             Some(changed) => {
@@ -2037,9 +2293,9 @@ impl KvStore {
             self.onchain_sends.set_open(held, false);
             return Ok((send, view));
         }
-        if let Some(op_id) = unbuilt_direct_op
+        if let Some(op_id) = pending_direct_op
             && matches!(view.direct.prepared, PreparedState::Found(_))
-            && send.attempt.built.is_some()
+            && send.pending_direct_op_id(held.id).is_none()
         {
             oracle.broadcast_prepared(held.id, op_id).await?;
         }
@@ -2048,25 +2304,37 @@ impl KvStore {
             &send,
             &view,
             was_negotiating,
-            prior_closed_phase,
+            was_pending_direct_bump,
+            prior_closed_seen,
             observe,
         );
         Ok((send, view))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "keeps prior transition flags together for open/seen event reconciliation"
+    )]
     fn record_open_and_observe(
         &self,
         held: &SendLock,
         send: &OnchainSend,
         view: &SendView,
         was_negotiating: bool,
-        prior_closed_phase: Option<SignedPhase>,
+        was_pending_direct_bump: Option<u32>,
+        prior_closed_seen: Option<SeenSigned>,
         observe: Observe<'_>,
     ) {
         // After the write: a send whose change was not recorded stays open.
         let signed_open = view.is_signed_open(send);
         let keep_open = view.is_open(send);
         let retain_seen = if keep_open { Seen::Keep } else { Seen::Drop };
+        let direct_signed_now = was_negotiating
+            && matches!(send.attempt.kind, AttemptKind::Direct { .. })
+            && send.attempt.built.is_some();
+        let direct_bump_signed_now = was_pending_direct_bump.is_some()
+            && send.pending_direct_bump().is_none()
+            && send.latest_direct_bump() == was_pending_direct_bump;
         if matches!(send.recorded, Recorded::Negotiating) {
             for splice in view
                 .splices
@@ -2085,11 +2353,11 @@ impl KvStore {
                     self.onchain_sends.set_open(held, signed_open);
                 }
                 Observe::OutsideLoop => {
-                    let direct_signed_now = was_negotiating
-                        && matches!(send.attempt.kind, AttemptKind::Direct { .. })
-                        && send.attempt.built.is_some();
                     // Splice sends stay in `open` so the loop observes their final transition.
-                    if matches!(send.recorded, Recorded::Failed(_)) || direct_signed_now {
+                    if matches!(send.recorded, Recorded::Failed(_))
+                        || direct_signed_now
+                        || direct_bump_signed_now
+                    {
                         self.onchain_sends.set_open(held, signed_open);
                     } else if signed_open {
                         self.onchain_sends.set_open(held, true);
@@ -2109,12 +2377,15 @@ impl KvStore {
                     }
                 }
                 OnchainSendState::Signed(signed) => {
-                    let phase = SignedPhase::from(signed.state);
-                    if prior_closed_phase == Some(phase) {
+                    let current = SeenSigned {
+                        phase: SignedPhase::from(signed.state),
+                        txid: signed.version.txid,
+                    };
+                    if prior_closed_seen == Some(current) {
                         self.onchain_sends
-                            .seed_seen(held, keep_open.then_some(phase));
-                    } else if self.onchain_sends.observe_phase(held, phase, retain_seen) {
-                        events.push(phase.event(held.id, signed.version.txid));
+                            .seed_seen(held, keep_open.then_some(current));
+                    } else if self.onchain_sends.observe_seen(held, current, retain_seen) {
+                        events.push(current.phase.event(held.id, current.txid));
                     }
                 }
             },
@@ -2125,20 +2396,21 @@ impl KvStore {
                         id: held.id,
                         reason,
                     });
-                } else if was_negotiating
-                    && matches!(send.attempt.kind, AttemptKind::Direct { .. })
-                    && send.attempt.built.is_some()
+                } else if (direct_signed_now || direct_bump_signed_now)
                     && let OnchainSendState::Signed(signed) = send.shown(view)
                 {
-                    let phase = SignedPhase::from(signed.state);
-                    if self.onchain_sends.observe_phase(held, phase, retain_seen) {
+                    let current = SeenSigned {
+                        phase: SignedPhase::from(signed.state),
+                        txid: signed.version.txid,
+                    };
+                    if self.onchain_sends.observe_seen(held, current, retain_seen) {
                         self.onchain_sends
-                            .emit(phase.event(held.id, signed.version.txid));
+                            .emit(current.phase.event(held.id, current.txid));
                     }
-                } else if let Some(phase) = prior_closed_phase
+                } else if let Some(seen_state) = prior_closed_seen
                     && signed_open
                 {
-                    self.onchain_sends.seed_seen(held, Some(phase));
+                    self.onchain_sends.seed_seen(held, Some(seen_state));
                 }
             }
             Observe::Replay => {}
@@ -2147,8 +2419,11 @@ impl KvStore {
                     self.onchain_sends.clear_seen(held);
                 }
                 OnchainSendState::Signed(signed) => {
-                    let phase = keep_open.then(|| SignedPhase::from(signed.state));
-                    self.onchain_sends.seed_seen(held, phase);
+                    let seen_state = keep_open.then(|| SeenSigned {
+                        phase: SignedPhase::from(signed.state),
+                        txid: signed.version.txid,
+                    });
+                    self.onchain_sends.seed_seen(held, seen_state);
                 }
             },
         }
@@ -2173,19 +2448,18 @@ impl KvStore {
             }
             Stored::Unreadable => Ok(None),
             Stored::Send(send) => {
-                let was_unbuilt_direct =
-                    send.direct_op_id(id).is_some() && send.attempt.built.is_none();
+                let was_pending_direct = send.pending_direct_op_id(id).is_some();
                 let (settled, view) = self
                     .settle_held_send(&held, *send, None, queued, observe, oracle)
                     .await?;
                 let already_broadcast =
-                    was_unbuilt_direct && matches!(view.direct.prepared, PreparedState::Found(_));
+                    was_pending_direct && matches!(view.direct.prepared, PreparedState::Found(_));
                 Ok(Some((settled, view, already_broadcast)))
             }
         }
     }
 
-    async fn settle_held_send<O: SendOracle>(
+    pub(crate) async fn settle_held_send<O: SendOracle>(
         &self,
         held: &SendLock,
         send: OnchainSend,
@@ -2354,7 +2628,7 @@ impl KvStore {
                     .await?
                     && !already_broadcast
                     && view.direct.prepared != PreparedState::Corrupt
-                    && let Some(op_id) = send.direct_op_id(id)
+                    && let Some(op_id) = send.rebroadcast_direct_op_id(id)
                     && matches!(
                         send.shown(&view),
                         OnchainSendState::Signed(SignedSend {
@@ -2374,7 +2648,7 @@ impl KvStore {
     }
 
     /// The send of `held`'s id once it is settled, with what LDK and LDK Node say of it.
-    async fn settled_onchain_send<N: SpliceOutNode>(
+    pub(crate) async fn settled_onchain_send<N: SpliceOutNode>(
         &self,
         held: &SendLock,
         node: &N,
@@ -2396,7 +2670,9 @@ impl KvStore {
                     if view.direct.prepared == PreparedState::Corrupt {
                         return Err(SettleError::CorruptPrepared {
                             id: held.id,
-                            version: send.direct_op_id(held.id).map_or(0, |op| op.version),
+                            version: send
+                                .pending_direct_op_id(held.id)
+                                .map_or(0, |op| op.version),
                         });
                     }
                     Ok(Some((send, view)))
@@ -2423,7 +2699,7 @@ impl KvStore {
     }
 
     /// The lock of the send of `id`, if it is free by the end of `patience`.
-    async fn lock_onchain_send(
+    pub(crate) async fn lock_onchain_send(
         &self,
         id: OnchainSendId,
         patience: Patience,
@@ -2493,7 +2769,7 @@ impl KvStore {
         if view.direct.prepared == PreparedState::Corrupt {
             return Err(SettleError::CorruptPrepared {
                 id,
-                version: send.direct_op_id(id).map_or(0, |op| op.version),
+                version: send.pending_direct_op_id(id).map_or(0, |op| op.version),
             });
         }
         Ok(Some(send.payment(id, &view)))
@@ -2595,7 +2871,7 @@ fn signed_rounds(channels: &[ChannelDetails]) -> impl Iterator<Item = Round> {
         })
 }
 
-fn is_active_candidate(status: &SpliceCandidateStatus) -> bool {
+pub(crate) fn is_active_candidate(status: &SpliceCandidateStatus) -> bool {
     match status {
         SpliceCandidateStatus::AwaitingAck { .. }
         | SpliceCandidateStatus::AwaitingSignatures { .. }
@@ -2653,6 +2929,7 @@ fn read_splices(
     let per_id = (user_splice_ids.len() > 1).then(|| {
         let mut deep_rounds = Vec::new();
         let mut live_rounds = Vec::new();
+        let mut signed_rounds = Vec::new();
         for &splice in &user_splice_ids {
             let id_rounds = splice_out_rounds(vec![splice]);
             if id_rounds
@@ -2660,6 +2937,12 @@ fn read_splices(
                 .any(|round| round.state != SpliceOutRoundState::Dead)
             {
                 live_rounds.push(splice);
+            }
+            if id_rounds
+                .iter()
+                .any(|round| round.state == SpliceOutRoundState::Signed)
+            {
+                signed_rounds.push(splice);
             }
             if !id_rounds.is_empty()
                 && id_rounds
@@ -2669,10 +2952,10 @@ fn read_splices(
                 deep_rounds.push(splice);
             }
         }
-        (deep_rounds, live_rounds)
+        (deep_rounds, live_rounds, signed_rounds)
     });
     let rounds = splice_out_rounds(user_splice_ids.clone());
-    let (deep_rounds, live_rounds) = per_id.unwrap_or_else(|| {
+    let (deep_rounds, live_rounds, signed_rounds) = per_id.unwrap_or_else(|| {
         let is_deep = !rounds.is_empty()
             && rounds
                 .iter()
@@ -2680,13 +2963,25 @@ fn read_splices(
         let is_live = rounds
             .iter()
             .any(|round| round.state != SpliceOutRoundState::Dead);
+        let is_signed = rounds
+            .iter()
+            .any(|round| round.state == SpliceOutRoundState::Signed);
         (
             if is_deep {
                 user_splice_ids.clone()
             } else {
                 Vec::new()
             },
-            if is_live { user_splice_ids } else { Vec::new() },
+            if is_live {
+                user_splice_ids.clone()
+            } else {
+                Vec::new()
+            },
+            if is_signed {
+                user_splice_ids
+            } else {
+                Vec::new()
+            },
         )
     });
     Splices {
@@ -2697,6 +2992,7 @@ fn read_splices(
         live_rounds,
         pending,
         rounds,
+        signed_rounds,
     }
 }
 
@@ -2826,21 +3122,23 @@ pub(crate) fn broadcast_prepared_best_effort(
     node: &Node,
     id: OnchainSendId,
     op_id: OnchainOperationId,
-) {
+) -> Option<PreparedBroadcastOutcome> {
     match node.onchain_payment().broadcast_prepared_onchain_tx(op_id) {
-        Ok(PreparedBroadcastOutcome::Broadcast { .. }) => {}
-        Ok(PreparedBroadcastOutcome::Skipped { txid }) => {
+        Ok(outcome @ PreparedBroadcastOutcome::Broadcast { .. }) => Some(outcome),
+        Ok(outcome @ PreparedBroadcastOutcome::Skipped { txid }) => {
             log::info!(
                 "skipped rebroadcast of prepared direct send {id} (version {}, txid {txid}): \
                  already resolved or blocked",
                 op_id.version
             );
+            Some(outcome)
         }
         Err(source) => {
             log::warn!(
                 "rebroadcasting prepared direct send {id} (version {}): {source}",
                 op_id.version
             );
+            None
         }
     }
 }
@@ -2872,6 +3170,25 @@ pub enum SettleError {
         #[source]
         source: NodeError,
     },
+}
+
+fn should_emit_bump_failed(
+    queued: Queued,
+    settled: &OnchainSend,
+    user_splice_id: UserSpliceId,
+    view: &SendView,
+) -> bool {
+    queued == Queued::SinceTheStart
+        && settled.bump_splices().contains(&user_splice_id)
+        && !view.splices.signed_rounds.contains(&user_splice_id)
+        && view.direct.prepared != PreparedState::Corrupt
+        && matches!(
+            settled.shown(view),
+            OnchainSendState::Signed(SignedSend {
+                state: SignedState::Confirming,
+                ..
+            })
+        )
 }
 
 /// Applies a splice or sync event of LDK Node's to the sends it concerns.
@@ -2950,15 +3267,24 @@ async fn record_event<O: SendOracle>(
                             Some(events) => Observe::Collect(events),
                             None => Observe::Replay,
                         };
-                        kv.settle_held_send(
-                            &held,
-                            *send,
-                            Some(EndedAttempt::Splice(ended)),
-                            queued,
-                            observe,
-                            oracle,
-                        )
-                        .await?;
+                        let (settled, view) = kv
+                            .settle_held_send(
+                                &held,
+                                *send,
+                                Some(EndedAttempt::Splice(ended)),
+                                queued,
+                                observe,
+                                oracle,
+                            )
+                            .await?;
+                        if let Some(events) = events.as_deref_mut()
+                            && should_emit_bump_failed(queued, &settled, *user_splice_id, &view)
+                        {
+                            events.push(OnchainSendEvent::BumpFailed {
+                                id,
+                                reason: ended.why,
+                            });
+                        }
                     }
                 }
             }
@@ -2992,16 +3318,19 @@ impl SendOracle for NodeOracle {
         op_id: OnchainOperationId,
     ) -> Result<(), SettleError> {
         let node = Arc::clone(&self.0);
-        if let Err(source) = Handle::current()
+        match Handle::current()
             .spawn_blocking(move || broadcast_prepared_best_effort(&node, id, op_id))
             .await
         {
-            log::warn!(
-                "rebroadcasting prepared direct send {id} (version {}): task did not finish: {source}",
-                op_id.version
-            );
+            Ok(_) => Ok(()),
+            Err(source) => {
+                log::warn!(
+                    "rebroadcasting prepared direct send {id} (version {}): task did not finish: {source}",
+                    op_id.version
+                );
+                Ok(())
+            }
         }
-        Ok(())
     }
 }
 
@@ -3174,9 +3503,14 @@ pub(crate) mod tests {
     }
 
     fn versions(bytes: &[u8]) -> Recorded {
-        Recorded::Signed(Versions {
-            first: version(bytes[0]),
-            later: bytes[1..].iter().copied().map(version).collect(),
+        Recorded::Signed(SignedRecord {
+            versions: Versions {
+                first: version(bytes[0]),
+                later: bytes[1..].iter().copied().map(version).collect(),
+            },
+            bump_splices: Vec::new(),
+            pending_direct_bump: None,
+            latest_direct_bump: None,
         })
     }
 
@@ -3654,8 +3988,8 @@ pub(crate) mod tests {
     #[test]
     fn a_record_has_the_layout_of_spec_04() {
         let address = request().address.to_string();
-        let mut head_v2 = vec![ONCHAIN_SEND_RECORD_VERSION, 0, 0, 0, 0, 0, 0, 0, 44];
-        head_v2.extend_from_slice(address.as_bytes());
+        let mut head_v3 = vec![ONCHAIN_SEND_RECORD_VERSION, 0, 0, 0, 0, 0, 0, 0, 44];
+        head_v3.extend_from_slice(address.as_bytes());
         let mut head_v1 = vec![1, 0, 0, 0, 0, 0, 0, 0, 44];
         head_v1.extend_from_slice(address.as_bytes());
         let mut splice = vec![0, 0, 0, 0, 0, 0, 1, 0xf4, 1];
@@ -3669,8 +4003,8 @@ pub(crate) mod tests {
             },
             ..send(Recorded::Failed(OnchainSendFailure::Interrupted))
         };
-        let expected_v2 = [
-            &head_v2[..],
+        let expected_v3 = [
+            &head_v3[..],
             &[0, 0],
             &splice,
             &[0],
@@ -3680,7 +4014,7 @@ pub(crate) mod tests {
             b"interrupted",
         ]
         .concat();
-        assert_eq!(encode(&bare), expected_v2);
+        assert_eq!(encode(&bare), expected_v3);
         // A v1 record on disk decodes cleanly as splice-out with `next_direct_version = 0`.
         let v1_bare = [
             &head_v1[..],
@@ -3693,6 +4027,20 @@ pub(crate) mod tests {
         ]
         .concat();
         assert_eq!(decode(&v1_bare), Ok(bare));
+    }
+
+    #[test]
+    fn a_signed_record_has_the_v3_layout_and_decodes_v1_and_v2() {
+        let address = request().address.to_string();
+        let mut head_v3 = vec![ONCHAIN_SEND_RECORD_VERSION, 0, 0, 0, 0, 0, 0, 0, 44];
+        head_v3.extend_from_slice(address.as_bytes());
+        let mut head_v2 = vec![2, 0, 0, 0, 0, 0, 0, 0, 44];
+        head_v2.extend_from_slice(address.as_bytes());
+        let mut head_v1 = vec![1, 0, 0, 0, 0, 0, 0, 0, 44];
+        head_v1.extend_from_slice(address.as_bytes());
+        let mut splice = vec![0, 0, 0, 0, 0, 0, 1, 0xf4, 1];
+        splice.extend_from_slice(&[0; 15]);
+        splice.push(1);
 
         let full = OnchainSend {
             request: Request {
@@ -3704,6 +4052,26 @@ pub(crate) mod tests {
             ..send_built(versions(&[7]))
         };
         let expected = [
+            &head_v3[..],
+            &[1, 0, 0, 0, 0, 2, 0xfa, 0xf0, 0x80],
+            &[1, 0, 0, 0, 0, 0, 0, 0, 3, 1],
+            &splice,
+            &[1, 0, 0, 0, 0, 0, 0, 0xc3, 0x50],
+            &[0, 0, 0, 0, 0, 0, 0x02, 0xbc],
+            &2_u32.to_be_bytes(),
+            &[0, 0, 0, 0, 0, 0, 0, 1],
+            &2_u128.to_be_bytes(),
+            &[2, 0, 0, 0, 0, 0, 0, 0, 1],
+            &[7; 32],
+            &[1, 0, 0, 0, 0, 0, 0, 0x02, 0xbc],
+            &[0, 0, 0, 0, 0, 0, 0x1b, 0x58],
+            &[0; 8],
+            &[0],
+            &[0],
+        ]
+        .concat();
+        assert_eq!(encode(&full), expected);
+        let v2_full = [
             &head_v2[..],
             &[1, 0, 0, 0, 0, 2, 0xfa, 0xf0, 0x80],
             &[1, 0, 0, 0, 0, 0, 0, 0, 3, 1],
@@ -3719,7 +4087,7 @@ pub(crate) mod tests {
             &[0, 0, 0, 0, 0, 0, 0x1b, 0x58],
         ]
         .concat();
-        assert_eq!(encode(&full), expected);
+        assert_eq!(decode(&v2_full), Ok(full.clone()));
         let v1_full = [
             &head_v1[..],
             &[1, 0, 0, 0, 0, 2, 0xfa, 0xf0, 0x80],
@@ -3747,8 +4115,8 @@ pub(crate) mod tests {
     #[test]
     fn a_direct_record_has_the_v2_layout_of_spec_04() {
         let address = request().address.to_string();
-        let mut head_v2 = vec![ONCHAIN_SEND_RECORD_VERSION, 0, 0, 0, 0, 0, 0, 0, 44];
-        head_v2.extend_from_slice(address.as_bytes());
+        let mut head_v3 = vec![ONCHAIN_SEND_RECORD_VERSION, 0, 0, 0, 0, 0, 0, 0, 44];
+        head_v3.extend_from_slice(address.as_bytes());
         let direct = OnchainSend {
             request: Request {
                 amount: Amount::All,
@@ -3760,7 +4128,7 @@ pub(crate) mod tests {
             recorded: Recorded::Negotiating,
         };
         let expected_direct = [
-            &head_v2[..],
+            &head_v3[..],
             &[0, 0],
             &[0, 0, 0, 0, 0, 0, 1, 0xf4, 2],
             &0_u32.to_be_bytes(),
@@ -3776,7 +4144,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_record_with_a_value_no_send_has_is_undecodable() {
-        // Offsets in the v2 record of 'all' at no named rate, after the version, the length and the
+        // Offsets in the v3 record of 'all' at no named rate, after the version, the length and the
         // address of 44 characters.
         const AMOUNT: usize = 53;
         const FEE_RATE: usize = AMOUNT + 1;
@@ -4324,16 +4692,21 @@ pub(crate) mod tests {
             panic!("the send is signed");
         };
         assert_eq!(
-            recorded.iter().copied().collect::<Vec<_>>(),
+            recorded.versions.iter().copied().collect::<Vec<_>>(),
             [version(7), uncosted(9)]
         );
     }
 
     #[test]
     fn a_missing_cost_is_filled_in_once_ldk_lists_the_round_and_then_kept() {
-        let known = send(Recorded::Signed(Versions {
-            first: uncosted(7),
-            later: vec![uncosted(9)],
+        let known = send(Recorded::Signed(SignedRecord {
+            versions: Versions {
+                first: uncosted(7),
+                later: vec![uncosted(9)],
+            },
+            bump_splices: Vec::new(),
+            pending_direct_bump: None,
+            latest_direct_bump: None,
         }));
         let channels = [channel(vec![
             candidate(FIRST, negotiated(7)),
@@ -4350,7 +4723,7 @@ pub(crate) mod tests {
             panic!("the send is signed");
         };
         assert_eq!(
-            recorded.iter().copied().collect::<Vec<_>>(),
+            recorded.versions.iter().copied().collect::<Vec<_>>(),
             [uncosted(7), version(9)]
         );
 
@@ -4508,7 +4881,7 @@ pub(crate) mod tests {
             user_splice_id,
             why: OnchainSendFailure::PeerDisconnected,
         };
-        let is_confirmed = Recorded::Signed(Versions::one(uncosted(7)));
+        let is_confirmed = Recorded::Signed(SignedRecord::one(uncosted(7)));
         let failed = Recorded::Failed(OnchainSendFailure::PeerDisconnected);
         for (ended, pending, ends_as) in [
             (None, false, Some(interrupted())),
@@ -4553,10 +4926,15 @@ pub(crate) mod tests {
 
     #[test]
     fn settling_a_failed_or_signed_send_changes_it_only_if_an_unrecorded_round_confirmed() {
-        let one = |byte| Recorded::Signed(Versions::one(uncosted(byte)));
-        let both = Recorded::Signed(Versions {
-            first: uncosted(9),
-            later: vec![uncosted(7)],
+        let one = |byte| Recorded::Signed(SignedRecord::one(uncosted(byte)));
+        let both = Recorded::Signed(SignedRecord {
+            versions: Versions {
+                first: uncosted(9),
+                later: vec![uncosted(7)],
+            },
+            bump_splices: Vec::new(),
+            pending_direct_bump: None,
+            latest_direct_bump: None,
         });
         let ended = Ended {
             user_splice_id: FIRST,
@@ -5110,7 +5488,15 @@ pub(crate) mod tests {
         live(&kv, &decided, &signed_event(Some(FIRST), 7));
         assert_eq!(kv.onchain_sends.open(), []);
         let both = Versions::one(uncosted(7)).with(uncosted(9), |_, _| false);
-        assert_eq!(read(&kv, ID).recorded, Recorded::Signed(both));
+        assert_eq!(
+            read(&kv, ID).recorded,
+            Recorded::Signed(SignedRecord {
+                versions: both,
+                bump_splices: Vec::new(),
+                pending_direct_bump: None,
+                latest_direct_bump: None,
+            })
+        );
     }
 
     #[test]
@@ -5140,7 +5526,7 @@ pub(crate) mod tests {
 
         // The round is on record from when LDK did not list it.
         let (memory, kv) = store();
-        let known = Recorded::Signed(Versions::one(uncosted(7)));
+        let known = Recorded::Signed(SignedRecord::one(uncosted(7)));
         put(&memory, ID, encode(&send(known)));
         assert_eq!(live(&kv, &listed, &signed(7)), Some(ID));
         assert_eq!(read(&kv, ID), send_built(versions(&[7])));
@@ -5183,8 +5569,18 @@ pub(crate) mod tests {
             let Recorded::Signed(known) = versions(&stored) else {
                 unreachable!()
             };
-            let after = known.with(version(added), |first, second| first < second);
-            assert_eq!(Recorded::Signed(after), versions(&ends_as));
+            let after = known
+                .versions
+                .with(version(added), |first, second| first < second);
+            assert_eq!(
+                Recorded::Signed(SignedRecord {
+                    versions: after,
+                    bump_splices: Vec::new(),
+                    pending_direct_bump: None,
+                    latest_direct_bump: None,
+                }),
+                versions(&ends_as)
+            );
         }
     }
 
@@ -5327,7 +5723,7 @@ pub(crate) mod tests {
         assert_eq!(live(&kv, &ldk, &status_event()), Some(ID));
         assert_eq!(
             read(&kv, ID).recorded,
-            Recorded::Signed(Versions::one(uncosted(7)))
+            Recorded::Signed(SignedRecord::one(uncosted(7)))
         );
         assert_eq!(shown(&kv, &ldk), shown_as(confirmed_at(1), uncosted(7)));
         assert_eq!(live(&kv, &ldk, &status_event()), None);
@@ -5705,7 +6101,7 @@ pub(crate) mod tests {
         });
         assert_eq!(
             read(&kv, ID),
-            send(Recorded::Signed(Versions::one(uncosted(7))))
+            send(Recorded::Signed(SignedRecord::one(uncosted(7))))
         );
     }
 
@@ -5944,9 +6340,17 @@ pub(crate) mod tests {
             Just(Recorded::Negotiating),
             (
                 any_version(),
-                proptest::collection::vec(any_version(), 0..4)
+                proptest::collection::vec(any_version(), 0..4),
+                proptest::collection::vec(any::<u128>().prop_map(UserSpliceId), 0..4),
             )
-                .prop_map(|(first, later)| Recorded::Signed(Versions { first, later })),
+                .prop_map(|(first, later, bump_splices)| {
+                    Recorded::Signed(SignedRecord {
+                        versions: Versions { first, later },
+                        bump_splices,
+                        pending_direct_bump: None,
+                        latest_direct_bump: None,
+                    })
+                }),
         ]
     }
 
@@ -5959,24 +6363,32 @@ pub(crate) mod tests {
             replaced,
             any_recorded(),
         )
-            .prop_map(|(request, mut attempt, extra_direct, replaced, recorded)| {
-                let next_direct_version = match attempt.kind {
-                    AttemptKind::Direct { version } => {
-                        if !matches!(recorded, Recorded::Signed(_)) {
-                            attempt.built = None;
+            .prop_map(
+                |(request, mut attempt, extra_direct, mut replaced, mut recorded)| {
+                    let next_direct_version = match attempt.kind {
+                        AttemptKind::Direct { version } => {
+                            if !matches!(recorded, Recorded::Signed(_)) {
+                                attempt.built = None;
+                            }
+                            if let Recorded::Signed(signed) = &mut recorded
+                                && !signed.bump_splices.is_empty()
+                                && replaced.is_empty()
+                            {
+                                replaced.push(FIRST);
+                            }
+                            version.saturating_add(1).max(extra_direct)
                         }
-                        version.saturating_add(1).max(extra_direct)
+                        AttemptKind::SpliceOut(_) => extra_direct,
+                    };
+                    OnchainSend {
+                        request,
+                        attempt,
+                        next_direct_version,
+                        replaced,
+                        recorded,
                     }
-                    AttemptKind::SpliceOut(_) => extra_direct,
-                };
-                OnchainSend {
-                    request,
-                    attempt,
-                    next_direct_version,
-                    replaced,
-                    recorded,
-                }
-            })
+                },
+            )
     }
 
     /// A change the wallet can make to a record.
@@ -6681,7 +7093,7 @@ pub(crate) mod tests {
     fn signed(send: &OnchainSend) -> Vec<SignedVersion> {
         match &send.recorded {
             Recorded::Failed(_) | Recorded::Negotiating => Vec::new(),
-            Recorded::Signed(versions) => versions.iter().copied().collect(),
+            Recorded::Signed(signed) => signed.versions.iter().copied().collect(),
         }
     }
 
@@ -6759,7 +7171,8 @@ pub(crate) mod tests {
         };
         let mut events = hear(&kv, &moved, &status_event()).unwrap();
         events.sort_by_key(|event| match event {
-            OnchainSendEvent::Confirmed { id, .. }
+            OnchainSendEvent::BumpFailed { id, .. }
+            | OnchainSendEvent::Confirmed { id, .. }
             | OnchainSendEvent::Confirming { id, .. }
             | OnchainSendEvent::Conflicted { id, .. }
             | OnchainSendEvent::Failed { id, .. } => id.0,
@@ -6797,7 +7210,10 @@ pub(crate) mod tests {
         let bumped = Ldk::with_rounds(&[round(1, SIGNED), round(2, SIGNED)]);
         assert_eq!(
             hear(&kv, &bumped, &signed_event(Some(FIRST), 2)).unwrap(),
-            vec![]
+            vec![OnchainSendEvent::Confirming {
+                id: ID,
+                txid: txid(2)
+            }]
         );
         let one_conf = Ldk::with_rounds(&[round(1, SIGNED), confirmed(2, 1)]);
         assert_eq!(
@@ -6864,7 +7280,10 @@ pub(crate) mod tests {
         };
         assert_eq!(
             hear(&kv, &v1_and_v2, &signed_event(Some(FIRST), 2)).unwrap(),
-            vec![]
+            vec![OnchainSendEvent::Confirming {
+                id: ID,
+                txid: txid(2)
+            }]
         );
         assert_eq!(read(&kv, ID).recorded, versions(&[1, 2]));
 
@@ -7846,5 +8265,508 @@ pub(crate) mod tests {
                 (_, is_shown) => prop_assert!(false, "{is_shown:?} at the end: {made:?}"),
             }
         }
+    }
+
+    fn v1_bytes_of(send: &OnchainSend) -> Vec<u8> {
+        let AttemptKind::SpliceOut(uid) = send.attempt.kind else {
+            panic!("v1 only encodes splice-out");
+        };
+        let mut out = vec![1_u8];
+        let address = send.request.address.to_string();
+        out.extend_from_slice(&(address.len() as u64).to_be_bytes());
+        out.extend_from_slice(address.as_bytes());
+        encode_optional(
+            &mut out,
+            match send.request.amount {
+                Amount::All => None,
+                Amount::Exact(exact) => Some([Msat::from(exact.sat()).0]),
+            },
+        );
+        encode_optional(
+            &mut out,
+            send.request.fee_rate.map(|named| [named.rate.get()]),
+        );
+        if let Some(named) = send.request.fee_rate {
+            out.push(u8::from(named.below_estimate));
+        }
+        out.extend_from_slice(&send.attempt.estimate.sat_per_kwu().to_be_bytes());
+        out.push(SPLICE_OUT);
+        out.extend_from_slice(&uid.0.to_be_bytes());
+        encode_optional(
+            &mut out,
+            send.attempt
+                .built
+                .map(|built| [built.amount.0, built.fee.0]),
+        );
+        out.extend_from_slice(&(send.replaced.len() as u64).to_be_bytes());
+        for replaced in &send.replaced {
+            out.extend_from_slice(&replaced.0.to_be_bytes());
+        }
+        let Recorded::Signed(signed) = &send.recorded else {
+            panic!("expected signed");
+        };
+        out.push(2);
+        out.extend_from_slice(&(signed.versions.iter().count() as u64).to_be_bytes());
+        for SignedVersion { txid, cost } in signed.versions.iter() {
+            out.extend_from_slice(&txid.to_byte_array());
+            encode_optional(
+                &mut out,
+                cost.map(|cost| [cost.fee.0, cost.rate.sat_per_kwu()]),
+            );
+        }
+        out
+    }
+
+    fn v2_bytes_of(send: &OnchainSend) -> Vec<u8> {
+        let mut bytes = encode(send);
+        bytes[0] = 2;
+        if let Recorded::Signed(_) = &send.recorded {
+            // Strip v3 tail: bump_splices count (8) + pending Option<u32> (1) + latest Option<u32> (1).
+            bytes.truncate(bytes.len() - 10);
+        }
+        bytes
+    }
+
+    fn built_direct_send(
+        base: u32,
+        next: u32,
+        versions: &[u8],
+        pending_direct_bump: Option<u32>,
+        latest_direct_bump: Option<u32>,
+    ) -> OnchainSend {
+        OnchainSend {
+            attempt: Attempt {
+                built: Some(BUILT),
+                ..direct_attempt(base)
+            },
+            ..direct_send(
+                base,
+                next,
+                Recorded::Signed(SignedRecord {
+                    versions: Versions {
+                        first: version(versions[0]),
+                        later: versions[1..].iter().copied().map(version).collect(),
+                    },
+                    bump_splices: Vec::new(),
+                    pending_direct_bump,
+                    latest_direct_bump,
+                }),
+            )
+        }
+    }
+
+    #[test]
+    fn record_v3_decodes_v1_and_v2_and_rejects_invalid_bump_invariants() {
+        let splice_signed = send(versions(&[7]));
+        assert_eq!(decode(&v1_bytes_of(&splice_signed)), Ok(splice_signed));
+
+        let direct_signed = built_direct_send(0, 1, &[7], None, None);
+        assert_eq!(decode(&v2_bytes_of(&direct_signed)), Ok(direct_signed));
+
+        let v3_direct = built_direct_send(0, 3, &[7, 9], Some(2), Some(1));
+        assert_eq!(decode(&encode(&v3_direct)), Ok(v3_direct));
+
+        let v3_splice = OnchainSend {
+            recorded: Recorded::Signed(SignedRecord {
+                versions: Versions::one(version(7)),
+                bump_splices: vec![UserSpliceId(99)],
+                pending_direct_bump: None,
+                latest_direct_bump: None,
+            }),
+            ..send(Recorded::Negotiating)
+        };
+        assert_eq!(decode(&encode(&v3_splice)), Ok(v3_splice));
+
+        let bad_bump_splices = OnchainSend {
+            recorded: Recorded::Signed(SignedRecord {
+                versions: Versions::one(version(7)),
+                bump_splices: vec![UserSpliceId(99)],
+                pending_direct_bump: None,
+                latest_direct_bump: None,
+            }),
+            ..built_direct_send(0, 1, &[7], None, None)
+        };
+        assert_eq!(
+            decode(&encode(&bad_bump_splices)),
+            Err(RecordDecodeError::BumpSplicesWithoutSpliceAttempt)
+        );
+
+        let pending_on_splice = OnchainSend {
+            recorded: Recorded::Signed(SignedRecord {
+                versions: Versions::one(version(7)),
+                bump_splices: Vec::new(),
+                pending_direct_bump: Some(1),
+                latest_direct_bump: None,
+            }),
+            ..send(Recorded::Negotiating)
+        };
+        assert_eq!(
+            decode(&encode(&pending_on_splice)),
+            Err(RecordDecodeError::DirectBumpWithoutBuiltDirect)
+        );
+
+        let latest_on_unbuilt = OnchainSend {
+            attempt: direct_attempt(0),
+            ..built_direct_send(0, 2, &[7, 9], None, Some(1))
+        };
+        assert_eq!(
+            decode(&encode(&latest_on_unbuilt)),
+            Err(RecordDecodeError::DirectBumpWithoutBuiltDirect)
+        );
+
+        for (next, vers, latest) in [(2, vec![7], 1), (2, vec![7, 9], 0), (2, vec![7, 9], 2)] {
+            let bad = built_direct_send(0, next, &vers, None, Some(latest));
+            assert_eq!(
+                decode(&encode(&bad)),
+                Err(RecordDecodeError::InvalidLatestDirectBump {
+                    base: 0,
+                    latest,
+                    next,
+                    version_count: vers.len(),
+                })
+            );
+        }
+
+        for (next, latest, pending) in [(2, None, 0), (2, None, 2), (3, Some(1), 1)] {
+            let bad = built_direct_send(0, next, &[7, 9], Some(pending), latest);
+            assert_eq!(
+                decode(&encode(&bad)),
+                Err(RecordDecodeError::InvalidPendingDirectBump {
+                    base: 0,
+                    latest,
+                    next,
+                    pending,
+                })
+            );
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn v3_encode_decode_round_trips_reachable_direct_and_splice_bump_states(
+            request in any_request(),
+            base in 0..=10_u32,
+            has_latest in any::<bool>(),
+            has_pending in any::<bool>(),
+            first in any_version(),
+            extra_versions in proptest::collection::vec(any_version(), 0..3),
+            bump_splices in proptest::collection::vec(any::<u128>().prop_map(UserSpliceId), 0..4),
+        ) {
+            let mut later = extra_versions;
+            if has_latest && later.is_empty() {
+                later.push(version(9));
+            }
+            let latest_direct_bump = has_latest.then_some(base + 1);
+            let pending_direct_bump = has_pending.then_some(base + if has_latest { 2 } else { 1 });
+            let next_direct_version = base + 1 + u32::from(has_latest) + u32::from(has_pending);
+            let direct = OnchainSend {
+                request: request.clone(),
+                attempt: Attempt {
+                    estimate: ESTIMATE,
+                    kind: AttemptKind::Direct { version: base },
+                    built: Some(BUILT),
+                },
+                next_direct_version,
+                replaced: if bump_splices.is_empty() { Vec::new() } else { vec![FIRST] },
+                recorded: Recorded::Signed(SignedRecord {
+                    versions: Versions { first, later: later.clone() },
+                    bump_splices: bump_splices.clone(),
+                    pending_direct_bump,
+                    latest_direct_bump,
+                }),
+            };
+            prop_assert_eq!(decode(&encode(&direct)), Ok(direct));
+
+            let splice = OnchainSend {
+                request,
+                attempt: attempt(FIRST),
+                next_direct_version: 0,
+                replaced: Vec::new(),
+                recorded: Recorded::Signed(SignedRecord {
+                    versions: Versions { first, later },
+                    bump_splices,
+                    pending_direct_bump: None,
+                    latest_direct_bump: None,
+                }),
+            };
+            prop_assert_eq!(decode(&encode(&splice)), Ok(splice));
+        }
+    }
+
+    #[test]
+    fn bump_failed_event_filters_replay_non_bump_ids_signed_rounds_and_non_confirming() {
+        let bump_id = UserSpliceId(99);
+        let signed_bump = OnchainSend {
+            replaced: vec![UserSpliceId(50)],
+            recorded: Recorded::Signed(SignedRecord {
+                versions: Versions::one(version(7)),
+                bump_splices: vec![bump_id],
+                pending_direct_bump: None,
+                latest_direct_bump: None,
+            }),
+            ..send(Recorded::Negotiating)
+        };
+        let (memory, kv) = store();
+        put(&memory, ID, encode(&signed_bump));
+        let base_ldk = Ldk {
+            rounds: vec![(FIRST, round(7, SIGNED))],
+            ..Ldk::default()
+        };
+
+        let events = block_on(handle_event_with(
+            &kv,
+            &failed_event(bump_id),
+            &base_ldk.oracle(),
+        ))
+        .unwrap();
+        assert!(events.contains(&OnchainSendEvent::BumpFailed {
+            id: ID,
+            reason: OnchainSendFailure::PeerDisconnected,
+        }));
+
+        let dead_bump_ldk = Ldk {
+            rounds: vec![(FIRST, round(7, SIGNED)), (bump_id, round(9, DEAD))],
+            ..Ldk::default()
+        };
+        let events = block_on(handle_event_with(
+            &kv,
+            &failed_event(bump_id),
+            &dead_bump_ldk.oracle(),
+        ))
+        .unwrap();
+        assert!(events.contains(&OnchainSendEvent::BumpFailed {
+            id: ID,
+            reason: OnchainSendFailure::PeerDisconnected,
+        }));
+
+        let mut replay_events = Vec::new();
+        block_on(record_event(
+            &kv,
+            &failed_event(bump_id),
+            Queued::BeforeTheStart,
+            Some(&mut replay_events),
+            &base_ldk.oracle(),
+        ))
+        .unwrap();
+        assert_eq!(replay_events, vec![]);
+
+        for non_bump in [FIRST, UserSpliceId(50)] {
+            let events = block_on(handle_event_with(
+                &kv,
+                &failed_event(non_bump),
+                &base_ldk.oracle(),
+            ))
+            .unwrap();
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, OnchainSendEvent::BumpFailed { .. }))
+            );
+        }
+
+        let signed_bump_ldk = Ldk {
+            rounds: vec![(FIRST, round(7, SIGNED)), (bump_id, round(9, SIGNED))],
+            ..Ldk::default()
+        };
+        let events = block_on(handle_event_with(
+            &kv,
+            &failed_event(bump_id),
+            &signed_bump_ldk.oracle(),
+        ))
+        .unwrap();
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, OnchainSendEvent::BumpFailed { .. }))
+        );
+
+        for terminal in [confirmed(7, 1), beaten(7, 99, DEAD)] {
+            let terminal_ldk = Ldk {
+                rounds: vec![(FIRST, terminal)],
+                ..Ldk::default()
+            };
+            let events = block_on(handle_event_with(
+                &kv,
+                &failed_event(bump_id),
+                &terminal_ldk.oracle(),
+            ))
+            .unwrap();
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, OnchainSendEvent::BumpFailed { .. }))
+            );
+        }
+    }
+
+    #[test]
+    fn seen_signed_emits_confirming_on_new_replacement_txid_and_suppresses_same_pair() {
+        let bump_id = UserSpliceId(99);
+        let initial = OnchainSend {
+            recorded: Recorded::Signed(SignedRecord {
+                versions: Versions::one(version(7)),
+                bump_splices: vec![bump_id],
+                pending_direct_bump: None,
+                latest_direct_bump: None,
+            }),
+            ..send(Recorded::Negotiating)
+        };
+        let (memory, kv) = store();
+        put(&memory, ID, encode(&initial));
+        let ldk_v0 = Ldk {
+            rounds: vec![(FIRST, round(7, SIGNED))],
+            ..Ldk::default()
+        };
+        repair_by(&kv, &ldk_v0).unwrap();
+
+        assert_eq!(
+            block_on(handle_event_with(&kv, &status_event(), &ldk_v0.oracle())).unwrap(),
+            vec![]
+        );
+
+        let ldk_v1 = Ldk {
+            rounds: vec![(FIRST, round(7, SIGNED)), (bump_id, round(9, SIGNED))],
+            ..Ldk::default()
+        };
+        assert_eq!(
+            block_on(handle_event_with(
+                &kv,
+                &signed_event(Some(bump_id), 9),
+                &ldk_v1.oracle(),
+            ))
+            .unwrap(),
+            vec![OnchainSendEvent::Confirming {
+                id: ID,
+                txid: txid(9),
+            }]
+        );
+        assert_eq!(
+            block_on(handle_event_with(&kv, &status_event(), &ldk_v1.oracle())).unwrap(),
+            vec![]
+        );
+
+        let ldk_v0_confirmed = Ldk {
+            rounds: vec![(FIRST, confirmed(7, 1)), (bump_id, round(9, SIGNED))],
+            ..Ldk::default()
+        };
+        assert_eq!(
+            block_on(handle_event_with(
+                &kv,
+                &status_event(),
+                &ldk_v0_confirmed.oracle(),
+            ))
+            .unwrap(),
+            vec![OnchainSendEvent::Confirmed {
+                id: ID,
+                txid: txid(7),
+            }]
+        );
+    }
+
+    #[test]
+    fn pending_direct_bump_settlement_and_startup_repair_reconcile_crash_points() {
+        let pending = built_direct_send(0, 2, &[7], Some(1), None);
+        let (memory, kv) = store();
+        put(&memory, ID, encode(&pending));
+
+        let absent_ok = Ldk::default();
+        repair_by(&kv, &absent_ok).unwrap();
+        assert_eq!(read(&kv, ID), built_direct_send(0, 2, &[7], None, None));
+
+        put(&memory, ID, encode(&pending));
+        let live_stopped = Ldk {
+            fail_stopped: true,
+            ..Ldk::default()
+        };
+        block_on(async {
+            let held = kv.onchain_sends.lock(ID).await;
+            kv.settle_held_send(
+                &held,
+                pending.clone(),
+                None,
+                Queued::SinceTheStart,
+                Observe::OutsideLoop,
+                &live_stopped.oracle(),
+            )
+            .await
+            .unwrap();
+        });
+        assert_eq!(read(&kv, ID).pending_direct_bump(), Some(1));
+
+        repair_by(&kv, &live_stopped).unwrap();
+        assert_eq!(read(&kv, ID).pending_direct_bump(), None);
+
+        put(&memory, ID, encode(&pending));
+        let found = Ldk {
+            prepared: HashMap::from([(direct_op(ID, 1), Ok(PreparedState::Found(prepared_tx(9))))]),
+            ..Ldk::default()
+        };
+        let broadcasts = RefCell::new(Vec::new());
+        block_on(repair(
+            &kv,
+            |id, query| found.view(id, &query, false),
+            |_, op_id| {
+                broadcasts.borrow_mut().push(op_id);
+                Ok(())
+            },
+        ))
+        .unwrap();
+        let after = read(&kv, ID);
+        assert_eq!(after.pending_direct_bump(), None);
+        assert_eq!(after.latest_direct_bump(), Some(1));
+        assert_eq!(broadcasts.into_inner(), vec![direct_op(ID, 1)]);
+
+        // A subsequent restart rebroadcasts the latest direct bump version (1), not 0.
+        let rebroadcasts = RefCell::new(Vec::new());
+        block_on(repair(
+            &kv,
+            |id, query| absent_ok.view(id, &query, false),
+            |_, op_id| {
+                rebroadcasts.borrow_mut().push(op_id);
+                Ok(())
+            },
+        ))
+        .unwrap();
+        assert_eq!(rebroadcasts.into_inner(), vec![direct_op(ID, 1)]);
+
+        // Corrupt prepared record reports the pending bump version and keeps pending_direct_bump.
+        put(&memory, ID, encode(&pending));
+        let corrupt = Ldk {
+            prepared: HashMap::from([(direct_op(ID, 1), Ok(PreparedState::Corrupt))]),
+            ..Ldk::default()
+        };
+        assert!(matches!(
+            block_on(kv.onchain_payment(ID, &corrupt.oracle())),
+            Err(SettleError::CorruptPrepared { id, version: 1 }) if id == ID
+        ));
+        assert_eq!(read(&kv, ID).pending_direct_bump(), Some(1));
+    }
+
+    #[test]
+    fn with_negotiated_round_does_not_treat_bump_splice_as_replaced() {
+        let bump_id = UserSpliceId(99);
+        let send = OnchainSend {
+            recorded: Recorded::Signed(SignedRecord {
+                versions: Versions::one(version(7)),
+                bump_splices: vec![bump_id],
+                pending_direct_bump: None,
+                latest_direct_bump: None,
+            }),
+            ..send(Recorded::Negotiating)
+        };
+        assert!(!send.is_retry());
+        assert!(send.holds(bump_id));
+        let view = view_of(Splices {
+            rounds: vec![round(9, SIGNED)],
+            ..Splices::default()
+        });
+        let updated = send
+            .with_negotiated_round(ID, bump_id, txid(9), &view)
+            .unwrap();
+        assert!(!updated.is_retry());
+        let Recorded::Signed(signed) = updated.recorded else {
+            panic!("expected signed");
+        };
+        assert_eq!(signed.versions.len(), 2);
     }
 }

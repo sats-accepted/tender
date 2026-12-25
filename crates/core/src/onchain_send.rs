@@ -457,6 +457,79 @@ pub fn state<Tx: Copy + Eq>(versions: &[(Version<Tx>, Observation<Tx>)]) -> Opti
     }))
 }
 
+/// A bump fee rate whose sat/kWu value overflows `u32` (rust-lightning `splice_init` and
+/// `bitcoin-units` `Weight * FeeRate` guard).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[error("bump fee rate {rate} exceeds u32 sat/kWu")]
+pub struct BumpRateTooHigh {
+    pub rate: SatPerVb,
+}
+
+/// Converts a bump fee rate to [`FeeRate`] if its sat/kWu fits in `u32`.
+///
+/// # Errors
+///
+/// Returns [`BumpRateTooHigh`] when `FeeRate::from(rate).sat_per_kwu()` does not fit in `u32`.
+pub fn check_bump_rate(rate: SatPerVb) -> Result<FeeRate, BumpRateTooHigh> {
+    let fee_rate = FeeRate::from(rate);
+    if u32::try_from(fee_rate.sat_per_kwu()).is_err() {
+        return Err(BumpRateTooHigh { rate });
+    }
+    Ok(fee_rate)
+}
+
+/// Lifecycle state of a channel as seen by a splice-out fee bump.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BumpChannelState {
+    Closing,
+    Offline,
+    Opening,
+    Usable,
+}
+
+/// One LSP channel's state and splice candidates for classifying a splice-out bump.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BumpChannelView<Target> {
+    pub target: Target,
+    pub state: BumpChannelState,
+    pub has_active_candidate: bool,
+    pub has_send_negotiated_candidate: bool,
+}
+
+/// Whether the LSP channels allow initiating a splice-out fee bump.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BumpChannel<Target> {
+    Negotiating,
+    NoPendingSplice,
+    Offline,
+    Unusable,
+    Usable(Target),
+}
+
+/// Classifies the LSP channels for bumping a signed splice-out send.
+pub fn bump_channel<Target: Copy>(channels: &[BumpChannelView<Target>]) -> BumpChannel<Target> {
+    let Some(channel) = channels
+        .iter()
+        .find(|channel| channel.has_send_negotiated_candidate)
+    else {
+        return BumpChannel::NoPendingSplice;
+    };
+    if channel.state == BumpChannelState::Closing {
+        return BumpChannel::Unusable;
+    }
+    if channels
+        .iter()
+        .any(|c| c.state != BumpChannelState::Closing && c.has_active_candidate)
+    {
+        return BumpChannel::Negotiating;
+    }
+    match channel.state {
+        BumpChannelState::Closing | BumpChannelState::Opening => BumpChannel::Unusable,
+        BumpChannelState::Offline => BumpChannel::Offline,
+        BumpChannelState::Usable => BumpChannel::Usable(channel.target),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use bitcoin::address::NetworkUnchecked;
@@ -1092,5 +1165,73 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn check_bump_rate_accepts_u32_kwu_and_refuses_overflow() {
+        let max_vb = u64::from(u32::MAX) / FeeRate::SAT_PER_KWU_PER_SAT_PER_VB;
+        assert_eq!(
+            check_bump_rate(sat_vb(1)),
+            Ok(FeeRate::from_sat_per_kwu(253))
+        );
+        assert_eq!(
+            check_bump_rate(sat_vb(max_vb)),
+            Ok(FeeRate::from_sat_per_kwu(max_vb * 250))
+        );
+        assert_eq!(
+            check_bump_rate(sat_vb(max_vb + 1)),
+            Err(BumpRateTooHigh {
+                rate: sat_vb(max_vb + 1),
+            })
+        );
+        assert_eq!(
+            check_bump_rate(sat_vb(u64::MAX)),
+            Err(BumpRateTooHigh {
+                rate: sat_vb(u64::MAX),
+            })
+        );
+    }
+
+    #[test]
+    fn bump_channel_classifies_every_state_and_precedence() {
+        let view =
+            |target, state, has_active_candidate, has_send_negotiated_candidate| BumpChannelView {
+                target,
+                state,
+                has_active_candidate,
+                has_send_negotiated_candidate,
+            };
+        assert_eq!(bump_channel::<u8>(&[]), BumpChannel::NoPendingSplice);
+        assert_eq!(
+            bump_channel(&[view(1, BumpChannelState::Usable, true, false)]),
+            BumpChannel::NoPendingSplice
+        );
+        assert_eq!(
+            bump_channel(&[view(1, BumpChannelState::Closing, true, true)]),
+            BumpChannel::Unusable
+        );
+        assert_eq!(
+            bump_channel(&[view(1, BumpChannelState::Offline, true, true)]),
+            BumpChannel::Negotiating
+        );
+        assert_eq!(
+            bump_channel(&[
+                view(1, BumpChannelState::Usable, false, true),
+                view(2, BumpChannelState::Offline, true, false),
+            ]),
+            BumpChannel::Negotiating
+        );
+        assert_eq!(
+            bump_channel(&[view(1, BumpChannelState::Offline, false, true)]),
+            BumpChannel::Offline
+        );
+        assert_eq!(
+            bump_channel(&[view(1, BumpChannelState::Opening, false, true)]),
+            BumpChannel::Unusable
+        );
+        assert_eq!(
+            bump_channel(&[view(7, BumpChannelState::Usable, false, true)]),
+            BumpChannel::Usable(7)
+        );
     }
 }

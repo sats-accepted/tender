@@ -522,19 +522,24 @@ The stream gains these events:
   `superseded` (a sibling splice round locked and superseded an unconfirmed
   round). A negotiation failure is raised once LDK has saved it, so a crash
   cannot bring the round back (Evidence).
-- `onchain_payment_confirming`, `onchain_payment_confirmed`,
-  `onchain_payment_conflicted` and `onchain_payment_failed`: a send changed
-  state. `onchain_payment_failed` is raised when a send is recorded as
-  `failed` (Records and restarts), which can be long after LDK reports the
-  failure; a failed bump leaves an already-signed send in `confirming`. For
-  signed sends, the first evaluation at start records each send's state in
-  memory without raising events, and later evaluations when a direct send is
-  signed and on
-  `SpliceNegotiated`, `SpliceNegotiationFailed`, `ChannelReady`, the
-  on-chain sync event and a splice-out's status change event compare each
-  send's derived state (`confirming`, `confirmed` or `conflicted`) against
-  the last state seen in memory and raise the event for any change,
-  including a reorg back to `confirming`.
+- `onchain_payment_bump_failed`, `onchain_payment_confirming`,
+  `onchain_payment_confirmed`, `onchain_payment_conflicted` and
+  `onchain_payment_failed`: a send changed state, signed a replacement
+  transaction, or had an async splice fee bump fail. `onchain_payment_failed`
+  is raised when a send is recorded as `failed` (Records and restarts), which
+  can be long after LDK reports the failure; a failed bump leaves an
+  already-signed send in `confirming` and raises `onchain_payment_bump_failed`
+  (carrying the failure reason) when LDK reports `SpliceNegotiationFailed`
+  since start for one of the send's `bump_splices` ids that has no `Signed`
+  round while the send still shows `confirming`. For signed sends, the first
+  evaluation at start records each send's `(state, txid)` in memory without
+  raising events, and later evaluations when a direct send or direct bump is
+  signed and on `SpliceNegotiated`, `SpliceNegotiationFailed`, `ChannelReady`,
+  the on-chain sync event and a splice-out's status change event compare each
+  send's derived `(state, txid)` (`confirming`, `confirmed` or `conflicted`,
+  with the reported version's `txid`) against the last pair seen in memory and
+  raise the event for any change, including a new replacement `txid` (wallet or
+  LSP bump) and a reorg back to `confirming`.
   Chain transitions among those three states missed while the daemon was
   down, and failures recorded during exclusive pre-start replay or repair
   (before any client can subscribe), raise no event on restart, as
@@ -612,8 +617,10 @@ can already read the deposit and raise its `splice_in_held` or
   included, and raises `SpliceNegotiated` for it (Evidence). Were such a
   round missing from the record and confirmed, a paid send would read as
   `conflicted`, and the merchant could pay again. So the wallet matches a
-  round to its send by `user_splice_id` alone, and a send keeps one id from
-  its first signature on, its own fee bumps included.
+  round to its send by `user_splice_id` alone: an attempt keeps one id across
+  LSP replacements, while each fee bump requested by the wallet allocates a
+  fresh `user_splice_id` stored in `bump_splices` (capped at 64) alongside the
+  initial and replaced ids.
 - A signature overrides a failure recorded for the same attempt, since the
   transaction may be broadcast. A failure never overrides a signature.
 - The record keeps the `user_splice_id` of every attempt a retry has
@@ -660,12 +667,13 @@ can already read the deposit and raise its `splice_in_held` or
      or close drops the splice in memory before LDK persists it or queues its
      failure. This two-case rule holds only while a send has no fee bump under
      the same `user_splice_id` (a queued bump could outlive an earlier round's
-     failure or six-deep loss; no fee bump exists until C7 settles per-bump
-     ids). The failure reason is LDK's if its report of the current attempt's
-     failure led here (kept in memory until the send leaves `negotiating`),
-     else `interrupted`. A failure replayed from before the start is not
-     remembered for live settling: at start, repair settles every send from
-     disk.
+     failure or six-deep loss). Because each wallet-requested fee bump uses a
+     fresh `user_splice_id` in `bump_splices`, this two-case rule continues to
+     hold for live settling. The failure reason is LDK's if its report of the
+     current attempt's failure led here (kept in memory until the send leaves
+     `negotiating`), else `interrupted`. A failure replayed from before the
+     start is not remembered for live settling: at start, repair settles every
+     send from disk.
 - The wallet settles every send at start, and settles every open send on
   `SpliceNegotiated`, `SpliceNegotiationFailed`, `ChannelReady`,
   `OnchainWalletSynced`, and `SpliceTxStatusChanged`. A round dies with an
@@ -720,8 +728,12 @@ can already read the deposit and raise its `splice_in_held` or
   Retrying a failed send is allowed only when its record is `failed`, every
   replaced splice-out is over, and `prepared_onchain_tx` is absent.
 - Versions on record come from `SpliceNegotiated` and from confirmed rounds
-  only. A round LDK Node calls signed is one whose signatures may have left.
-  It can still die, so it shows in a read and is never recorded.
+  only; `bump_onchain` also materializes unrecorded signed rounds in the same
+  atomic write that persists a splice bump id, once it verifies a `Negotiated`
+  candidate on a usable channel (and logs an error if a materialized round
+  belongs to a replaced attempt). Otherwise a round LDK Node calls signed is
+  one whose signatures may have left; it can still die, so it shows in a read
+  and is never recorded.
 - Versions of one funding are kept in the order they were negotiated, and
   what LDK built for the attempt is kept too, whichever of the two events of
   a round comes first. Nothing is promised across fundings (a bump carried

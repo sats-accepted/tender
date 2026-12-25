@@ -373,6 +373,7 @@ fn seen_invoice(event: StreamEvent, path: &str) -> Seen<Failure, InvoiceEnd> {
         StreamEvent::InvoiceExpired { .. }
         | StreamEvent::InvoicePaid { .. }
         | StreamEvent::InvoicePaymentFailed { .. }
+        | StreamEvent::OnchainPaymentBumpFailed { .. }
         | StreamEvent::OnchainPaymentConfirmed { .. }
         | StreamEvent::OnchainPaymentConfirming { .. }
         | StreamEvent::OnchainPaymentConflicted { .. }
@@ -397,6 +398,7 @@ fn seen_payment(event: StreamEvent, path: &str) -> Seen<Infallible, PaymentEnd> 
         StreamEvent::InvoiceExpired { .. }
         | StreamEvent::InvoicePaid { .. }
         | StreamEvent::InvoicePaymentFailed { .. }
+        | StreamEvent::OnchainPaymentBumpFailed { .. }
         | StreamEvent::OnchainPaymentConfirmed { .. }
         | StreamEvent::OnchainPaymentConfirming { .. }
         | StreamEvent::OnchainPaymentConflicted { .. }
@@ -419,6 +421,7 @@ fn seen_onchain_payment(event: StreamEvent, path: &str) -> Seen<Infallible, Onch
         StreamEvent::InvoiceExpired { .. }
         | StreamEvent::InvoicePaid { .. }
         | StreamEvent::InvoicePaymentFailed { .. }
+        | StreamEvent::OnchainPaymentBumpFailed { .. }
         | StreamEvent::OnchainPaymentConfirmed { .. }
         | StreamEvent::OnchainPaymentConfirming { .. }
         | StreamEvent::OnchainPaymentConflicted { .. }

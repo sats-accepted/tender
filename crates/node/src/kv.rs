@@ -41,7 +41,7 @@ pub(crate) const SCHEMA_VERSION_KEY: &str = "schema_version";
 pub(crate) const MIGRATION_KEY: &str = "migration";
 
 pub(crate) const RECORD_VERSION: u8 = 1;
-pub(crate) const SCHEMA_VERSION: u32 = 3;
+pub(crate) const SCHEMA_VERSION: u32 = 4;
 /// The version of an `open_invoices` record whose invoice the wallet bought capacity for.
 pub(crate) const BOUGHT_OPEN_INVOICE_VERSION: u8 = 2;
 
@@ -1040,8 +1040,12 @@ pub(crate) fn decode_send_failure(bytes: &[u8]) -> Result<Reason, RecordDecodeEr
 
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum RecordDecodeError {
+    #[error("record holds bump splice ids without a splice-out attempt")]
+    BumpSplicesWithoutSpliceAttempt,
     #[error("record holds no valid BOLT11 invoice")]
     CorruptInvoice(#[source] Box<ParseOrSemanticError>),
+    #[error("record holds direct bump metadata without a built direct attempt")]
+    DirectBumpWithoutBuiltDirect,
     #[error("record holds a built direct attempt that is not signed")]
     DirectBuiltWithoutSigned,
     #[error("record is empty")]
@@ -1060,10 +1064,28 @@ pub enum RecordDecodeError {
     InvalidFailureTag { tag: u8 },
     #[error("record holds no valid fee rate")]
     InvalidFeeRate(#[source] SatPerVbZero),
+    #[error(
+        "record latest_direct_bump {latest} is invalid for base {base}, next {next}, and {version_count} version(s)"
+    )]
+    InvalidLatestDirectBump {
+        base: u32,
+        latest: u32,
+        next: u32,
+        version_count: usize,
+    },
     #[error("record is {found} bytes; expected {expected}")]
     InvalidLength { expected: usize, found: usize },
     #[error("record's {field} flag {tag} is unknown")]
     InvalidOnchainSendTag { field: OnchainSendTag, tag: u8 },
+    #[error(
+        "record pending_direct_bump {pending} is invalid for base {base}, latest {latest:?}, and next {next}"
+    )]
+    InvalidPendingDirectBump {
+        base: u32,
+        latest: Option<u32>,
+        next: u32,
+        pending: u32,
+    },
     #[error("record splice state flag {tag} is invalid (expected 0 or 1)")]
     InvalidSpliceStateTag { tag: u8 },
     #[error("record of invoice {expected} holds invoice {recorded}")]
@@ -1695,8 +1717,8 @@ mod tests {
     }
 
     #[test]
-    fn a_store_on_schema_1_or_2_advances_to_3_keeping_its_records() {
-        for initial in [1_u32, 2] {
+    fn a_store_on_schema_1_2_or_3_advances_to_4_keeping_its_records() {
+        for initial in [1_u32, 2, 3] {
             let memory = Arc::new(Memory::default());
             let kv = kv_with(Arc::clone(&memory));
             let hash = PaymentHash([7; 32]);
@@ -1712,7 +1734,7 @@ mod tests {
                     memory
                         .read(PRIMARY, META_SECONDARY, SCHEMA_VERSION_KEY)
                         .unwrap(),
-                    schema(3)
+                    schema(4)
                 );
                 assert_eq!(
                     memory.list(PRIMARY, META_SECONDARY).unwrap(),
@@ -1730,7 +1752,7 @@ mod tests {
     }
 
     #[test]
-    fn a_fresh_store_names_schema_3_in_the_form_a_build_on_2_reads_and_refuses() {
+    fn a_fresh_store_names_schema_4_in_the_form_a_build_on_3_reads_and_refuses() {
         let memory = Arc::new(Memory::default());
         let kv = kv_with(Arc::clone(&memory));
         block_on(init_schema(&kv, Network::Regtest, false)).unwrap();
@@ -1738,7 +1760,7 @@ mod tests {
             memory
                 .read(PRIMARY, META_SECONDARY, SCHEMA_VERSION_KEY)
                 .unwrap(),
-            [&[1, 0, 0, 0, 3], b"regtest".as_slice()].concat()
+            [&[1, 0, 0, 0, 4], b"regtest".as_slice()].concat()
         );
     }
 
@@ -1885,7 +1907,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             block_on(init_schema(&kv, Network::Regtest, true)),
-            Err(KvError::NewerSchema { found: 4, known: 3 })
+            Err(KvError::NewerSchema { found: 5, known: 4 })
         ));
     }
 
@@ -1909,8 +1931,8 @@ mod tests {
             block_on(init_schema(&kv, Network::Regtest, false)),
             Err(KvError::NewerMigration {
                 from: 1,
-                to: 4,
-                known: 3
+                to: 5,
+                known: 4
             })
         ));
 
@@ -1948,8 +1970,8 @@ mod tests {
                 META_SECONDARY,
                 MIGRATION_KEY,
                 MigrationMarker {
-                    from_version: 2,
-                    to_version: 3,
+                    from_version: 3,
+                    to_version: 4,
                 }
                 .encode(),
             )
@@ -1958,9 +1980,9 @@ mod tests {
         assert!(matches!(
             block_on(init_schema(&kv, Network::Regtest, true)),
             Err(KvError::UnexpectedMigration {
-                current: 3,
-                from: 2,
-                to: 3
+                current: 4,
+                from: 3,
+                to: 4
             })
         ));
     }

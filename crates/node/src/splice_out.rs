@@ -9,16 +9,22 @@ use std::time::Duration;
 use ldk_node::bitcoin::address::{NetworkUnchecked, ParseError};
 use ldk_node::bitcoin::secp256k1::PublicKey;
 use ldk_node::bitcoin::{self, Address, Txid};
+use ldk_node::lightning::ln::channel_state::SpliceCandidateStatus;
+use ldk_node::lightning::ln::channelmanager::PaymentId;
 use ldk_node::payment::ConfirmationStatus;
 use ldk_node::{
-    ChannelDetails, FailStop, Node, NodeError, OnchainOperationId, PreparedOnchainTx,
-    SpliceContribution, UserSpliceId,
+    ChannelDetails, DirectBumpOutcome, FailStop, Node, NodeError, OnchainOperationId,
+    PreparedBroadcastOutcome, PreparedOnchainTx, SpliceBumpOutcome, SpliceContribution,
+    SpliceOutRoundState, UserSpliceId,
 };
 use tender_core::amount::Sat;
 use tender_core::error::ErrorKind;
-use tender_core::fee_rate::{FeeRate, MaxOnchainFeeRate, ResolvedRate};
+use tender_core::fee_rate::{FeeRate, MaxOnchainFeeRate, ResolvedRate, SatPerVb};
 use tender_core::network::Network;
-use tender_core::onchain_send::{self, Amount, NamedRate, RateRefused, Refused, Unspent};
+use tender_core::onchain_send::{
+    self, Amount, BumpChannel, BumpChannelState, BumpChannelView, NamedRate, RateRefused, Refused,
+    SignedSend, SignedState, Unspent,
+};
 use tender_core::receive::UnlockedSplice;
 use tokio::runtime::Handle;
 use tokio::task::JoinError;
@@ -27,14 +33,18 @@ use tokio::time::Instant;
 use crate::channels::{ChannelState, closing};
 use crate::kv::{KvError, KvStore, SpliceInRecordState};
 use crate::onchain_sends::{
-    OnchainPayment, OnchainSendId, OtherSends, Request, SendOracle, SendQuery, SendView,
-    SettleError, broadcast_prepared_best_effort, has_unrounded_send, send_view_on_node,
+    AttemptKind, Observe, OnchainPayment, OnchainSend, OnchainSendEvent, OnchainSendId,
+    OnchainSendState, OtherSends, PreparedState, Queued, Recorded, Request, Seen, SeenSigned,
+    SendOracle, SendQuery, SendView, SettleError, SignedPhase, broadcast_prepared_best_effort,
+    has_unrounded_send, is_active_candidate, send_view_on_node,
 };
 use crate::pay::Attempt;
 use crate::receive::SLOT_WAIT;
 use crate::slot::{SpliceSlot, Starting};
-use crate::splice_in::{ChannelTarget, unlocked_splice};
+use crate::splice_in::{ChannelTarget, next_user_splice_id, unlocked_splice};
 use crate::{Wallet, ldk_network};
+
+const MAX_BUMP_SPLICES: usize = 64;
 
 /// Whether a send may proceed when an earlier open send under another `id` to the same address and
 /// amount may still confirm (spec 03, Sends on chain).
@@ -241,6 +251,144 @@ impl OnchainSendReason {
     }
 }
 
+/// Why a fee bump of an on-chain send did not proceed, or that its outcome is not known.
+#[derive(Debug)]
+pub struct BumpOnchainError {
+    id: OnchainSendId,
+    reason: Box<BumpOnchainReason>,
+}
+
+impl BumpOnchainError {
+    pub(crate) fn new(id: OnchainSendId, reason: BumpOnchainReason) -> Self {
+        Self {
+            id,
+            reason: Box::new(reason),
+        }
+    }
+
+    pub const fn id(&self) -> OnchainSendId {
+        self.id
+    }
+
+    pub fn reason(&self) -> &BumpOnchainReason {
+        &self.reason
+    }
+
+    pub fn into_reason(self) -> BumpOnchainReason {
+        *self.reason
+    }
+
+    pub fn kind(&self) -> ErrorKind {
+        self.reason.kind()
+    }
+}
+
+impl fmt::Display for BumpOnchainError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { id, reason } = self;
+        write!(f, "bump send {id}: {reason}")
+    }
+}
+
+impl std::error::Error for BumpOnchainError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.reason.source()
+    }
+}
+
+/// Why a fee bump of a confirming on-chain send was refused, failed, or could not be read.
+#[derive(Debug, thiserror::Error)]
+pub enum BumpOnchainReason {
+    #[error("a splice or fee bump is already in progress on the channel")]
+    BumpInProgress { existing: Box<OnchainPayment> },
+    #[error("LDK Node refused to bump the direct send to {fee_rate}")]
+    CannotBumpDirect {
+        fee_rate: SatPerVb,
+        #[source]
+        source: NodeError,
+    },
+    #[error("LDK Node refused to bump the splice-out to {fee_rate}")]
+    CannotBumpSplice {
+        fee_rate: SatPerVb,
+        #[source]
+        source: NodeError,
+    },
+    #[error("the channel with the LSP is not usable now")]
+    ChannelUnusable,
+    #[error("a closed channel still has unresolved funds")]
+    CloseUnresolved,
+    #[error("the send has exhausted all direct-send attempt versions")]
+    DirectVersionExhausted,
+    #[error("reading OS entropy for its splice bump")]
+    Entropy(#[source] getrandom::Error),
+    #[error("the node has fail-stopped")]
+    FailStopped(#[source] Box<FailStop>),
+    #[error(
+        "{rate} is below the minimum replacement fee rate of {}",
+        .min.sat_per_vb_ceil()
+    )]
+    FeeRateBelowMinimum { min: FeeRate, rate: SatPerVb },
+    #[error("insufficient funds to bump the send to {rate}")]
+    InsufficientFunds { rate: SatPerVb },
+    #[error("asking LDK to bump the send: the task did not finish")]
+    Lost(#[source] JoinError),
+    #[error("the send cannot be fee-bumped")]
+    NotBumpable { existing: Box<OnchainPayment> },
+    #[error("the send is not confirming")]
+    NotConfirming { existing: Box<OnchainPayment> },
+    #[error("no on-chain send exists under that id")]
+    NotFound,
+    #[error("the LSP is not connected, or its channel not yet reestablished")]
+    Offline,
+    #[error("LDK Node prepared the direct bump, but recording its signed transaction failed")]
+    SignedUnrecorded(#[source] KvError),
+    #[error(
+        "not begun, as a purchase of inbound capacity or the start of another splice was still \
+         under way after {waited:?}"
+    )]
+    SlotTaken { waited: Duration },
+    #[error("its state is not known, as its record was still in use after {waited:?}")]
+    StateUnknown { waited: Duration },
+    #[error("the task did not finish")]
+    Unfinished(#[source] JoinError),
+    #[error("reading it, or bringing its record up to date")]
+    Unread(#[source] SettleError),
+    #[error("recording the bump before asking LDK")]
+    Unrecorded(#[source] KvError),
+    #[error("{why}, and bringing its record up to date then failed")]
+    Unsettled {
+        #[source]
+        source: SettleError,
+        why: Box<Self>,
+    },
+}
+
+impl BumpOnchainReason {
+    fn kind(&self) -> ErrorKind {
+        match self {
+            Self::BumpInProgress { .. }
+            | Self::NotBumpable { .. }
+            | Self::NotConfirming { .. }
+            | Self::NotFound => ErrorKind::State,
+            Self::CannotBumpDirect { .. }
+            | Self::CannotBumpSplice { .. }
+            | Self::ChannelUnusable
+            | Self::CloseUnresolved
+            | Self::FailStopped(_)
+            | Self::Offline
+            | Self::SlotTaken { .. }
+            | Self::StateUnknown { .. } => ErrorKind::Transient,
+            Self::DirectVersionExhausted
+            | Self::Entropy(_)
+            | Self::SignedUnrecorded(_)
+            | Self::Unrecorded(_) => ErrorKind::Internal,
+            Self::FeeRateBelowMinimum { .. } | Self::InsufficientFunds { .. } => ErrorKind::Rule,
+            Self::Lost(source) | Self::Unfinished(source) => unfinished(source),
+            Self::Unread(source) | Self::Unsettled { source, .. } => unsettled(source),
+        }
+    }
+}
+
 /// The channel with the LSP, as a send sees it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SendChannel {
@@ -325,6 +473,8 @@ pub(crate) trait SpliceOutNode: Clone + Send + Sync + 'static {
     fn fail_stop(&self) -> Option<FailStop>;
     /// Whether LDK Node's splice watch has any round for `user_splice_id`.
     fn has_round(&self, user_splice_id: UserSpliceId) -> bool;
+    /// Whether LDK still considers `user_splice_id` pending.
+    fn is_splice_request_pending(&self, user_splice_id: UserSpliceId) -> bool;
     /// Whether any closed channel monitor still holds unresolved `lightning_balances`.
     fn has_unresolved_close(&self) -> bool;
     /// The most that can arrive at `to` by spending confirmed, unlocked on-chain coins.
@@ -341,13 +491,31 @@ pub(crate) trait SpliceOutNode: Clone + Send + Sync + 'static {
         op_id: OnchainOperationId,
         send: &DirectSend,
     ) -> Result<PreparedOnchainTx, NodeError>;
+    fn prepare_bump_direct(
+        &self,
+        op_id: OnchainOperationId,
+        replaces_txids: Vec<Txid>,
+        fee_rate: FeeRate,
+        min_confirmations: Option<u32>,
+    ) -> Result<DirectBumpOutcome, NodeError>;
+    fn bump_splice_out_fee(
+        &self,
+        target: ChannelTarget,
+        expected_prior_ids: Vec<UserSpliceId>,
+        fee_rate: FeeRate,
+        user_splice_id: UserSpliceId,
+    ) -> Result<SpliceBumpOutcome, NodeError>;
     fn splice_out(
         &self,
         splice: &SpliceOut,
         user_splice_id: UserSpliceId,
     ) -> Result<SpliceContribution, NodeError>;
     fn send_view(&self, id: OnchainSendId, query: SendQuery) -> Result<SendView, SettleError>;
-    fn broadcast_prepared(&self, id: OnchainSendId, op_id: OnchainOperationId);
+    fn broadcast_prepared(
+        &self,
+        id: OnchainSendId,
+        op_id: OnchainOperationId,
+    ) -> Option<PreparedBroadcastOutcome>;
     fn unspent(&self) -> Vec<Unspent>;
 }
 
@@ -378,6 +546,10 @@ impl SpliceOutNode for LspNode {
 
     fn has_round(&self, user_splice_id: UserSpliceId) -> bool {
         !self.node.splice_out_rounds(vec![user_splice_id]).is_empty()
+    }
+
+    fn is_splice_request_pending(&self, user_splice_id: UserSpliceId) -> bool {
+        self.node.splice_request_pending(user_splice_id)
     }
 
     fn has_unresolved_close(&self) -> bool {
@@ -424,6 +596,37 @@ impl SpliceOutNode for LspNode {
         }
     }
 
+    fn prepare_bump_direct(
+        &self,
+        op_id: OnchainOperationId,
+        replaces_txids: Vec<Txid>,
+        fee_rate: FeeRate,
+        min_confirmations: Option<u32>,
+    ) -> Result<DirectBumpOutcome, NodeError> {
+        self.node.onchain_payment().prepare_bump_fee_rbf(
+            op_id,
+            replaces_txids,
+            ldk_rate(fee_rate),
+            min_confirmations,
+        )
+    }
+
+    fn bump_splice_out_fee(
+        &self,
+        target: ChannelTarget,
+        expected_prior_ids: Vec<UserSpliceId>,
+        fee_rate: FeeRate,
+        user_splice_id: UserSpliceId,
+    ) -> Result<SpliceBumpOutcome, NodeError> {
+        self.node.bump_splice_out_fee(
+            &target.user_channel_id,
+            target.counterparty_node_id,
+            expected_prior_ids,
+            ldk_rate(fee_rate),
+            user_splice_id,
+        )
+    }
+
     fn splice_out(
         &self,
         splice: &SpliceOut,
@@ -455,8 +658,12 @@ impl SpliceOutNode for LspNode {
         send_view_on_node(&self.node, id, query)
     }
 
-    fn broadcast_prepared(&self, id: OnchainSendId, op_id: OnchainOperationId) {
-        broadcast_prepared_best_effort(&self.node, id, op_id);
+    fn broadcast_prepared(
+        &self,
+        id: OnchainSendId,
+        op_id: OnchainOperationId,
+    ) -> Option<PreparedBroadcastOutcome> {
+        broadcast_prepared_best_effort(&self.node, id, op_id)
     }
 
     fn unspent(&self) -> Vec<Unspent> {
@@ -506,14 +713,16 @@ impl<N: SpliceOutNode> SendOracle for SpliceOutOracle<N> {
         id: OnchainSendId,
         op_id: OnchainOperationId,
     ) -> Result<(), SettleError> {
-        if let Err(source) = blocking(&self.0, move |node| node.broadcast_prepared(id, op_id)).await
-        {
-            log::warn!(
-                "rebroadcasting prepared direct send {id} (version {}): task did not finish: {source}",
-                op_id.version
-            );
+        match blocking(&self.0, move |node| node.broadcast_prepared(id, op_id)).await {
+            Ok(_) => Ok(()),
+            Err(source) => {
+                log::warn!(
+                    "rebroadcasting prepared direct send {id} (version {}): task did not finish: {source}",
+                    op_id.version
+                );
+                Ok(())
+            }
         }
-        Ok(())
     }
 }
 
@@ -756,6 +965,546 @@ impl<N: SpliceOutNode> Sender<N> {
     }
 }
 
+/// What fee-bumps confirming sends on chain.
+#[derive(Clone)]
+struct Bumper<N> {
+    kv: KvStore,
+    node: N,
+}
+
+impl<N: SpliceOutNode> Bumper<N> {
+    async fn bump_on(
+        self,
+        runtime: &Handle,
+        slot: &SpliceSlot,
+        wait: Duration,
+        id: OnchainSendId,
+        fee_rate: SatPerVb,
+    ) -> Result<OnchainPayment, BumpOnchainError> {
+        let patience = Patience::from_now(wait);
+        let waiting = {
+            let _entered = runtime.enter();
+            tokio::time::timeout_at(patience.until, slot.start())
+        };
+        let starting = waiting.await.map_err(|_| {
+            BumpOnchainError::new(id, BumpOnchainReason::SlotTaken { waited: wait })
+        })?;
+        runtime
+            .spawn(self.bump(starting, id, fee_rate, patience))
+            .await
+            .map_err(|source| BumpOnchainError::new(id, BumpOnchainReason::Unfinished(source)))?
+    }
+
+    async fn bump(
+        self,
+        _starting: Starting,
+        id: OnchainSendId,
+        fee_rate: SatPerVb,
+        patience: Patience,
+    ) -> Result<OnchainPayment, BumpOnchainError> {
+        let Self { kv, node } = self;
+        let held = kv.lock_onchain_send(id, patience).await.map_err(|err| {
+            let reason = match err.into_reason() {
+                OnchainSendReason::StateUnknown { waited } => {
+                    BumpOnchainReason::StateUnknown { waited }
+                }
+                OnchainSendReason::Unread(source) => BumpOnchainReason::Unread(source),
+                _ => unreachable!("lock_onchain_send only returns StateUnknown"),
+            };
+            BumpOnchainError::new(id, reason)
+        })?;
+        let Some((before, view)) = kv.settled_onchain_send(&held, &node).await.map_err(|err| {
+            let reason = match err.into_reason() {
+                OnchainSendReason::Unread(source) => BumpOnchainReason::Unread(source),
+                _ => unreachable!("settled_onchain_send only returns Unread"),
+            };
+            BumpOnchainError::new(id, reason)
+        })?
+        else {
+            return Err(BumpOnchainError::new(id, BumpOnchainReason::NotFound));
+        };
+        let send = before.clone().with_signed_rounds(&view.splices);
+        let payment = send.payment(id, &view);
+        if !matches!(
+            payment.state,
+            OnchainSendState::Signed(SignedSend {
+                state: SignedState::Confirming,
+                ..
+            })
+        ) {
+            return Err(BumpOnchainError::new(
+                id,
+                BumpOnchainReason::NotConfirming {
+                    existing: Box::new(payment),
+                },
+            ));
+        }
+        if let Some(stop) = blocking(&node, SpliceOutNode::fail_stop)
+            .await
+            .map_err(|source| BumpOnchainError::new(id, BumpOnchainReason::Lost(source)))?
+        {
+            return Err(BumpOnchainError::new(
+                id,
+                BumpOnchainReason::FailStopped(Box::new(stop)),
+            ));
+        }
+        let checked_rate = onchain_send::check_bump_rate(fee_rate).map_err(|_| {
+            BumpOnchainError::new(id, BumpOnchainReason::InsufficientFunds { rate: fee_rate })
+        })?;
+        let has_signed_splice = view
+            .splices
+            .rounds
+            .iter()
+            .any(|round| round.state == SpliceOutRoundState::Signed);
+        let has_signed_direct =
+            matches!(send.attempt.kind, AttemptKind::Direct { .. }) && send.attempt.built.is_some();
+        match (has_signed_direct, has_signed_splice) {
+            (true, true) | (false, false) => Err(BumpOnchainError::new(
+                id,
+                BumpOnchainReason::NotBumpable {
+                    existing: Box::new(payment),
+                },
+            )),
+            (true, false) => {
+                bump_direct(kv, node, held, send, view, payment, fee_rate, checked_rate).await
+            }
+            (false, true) => {
+                bump_splice(
+                    kv,
+                    node,
+                    held,
+                    before,
+                    send,
+                    view,
+                    payment,
+                    fee_rate,
+                    checked_rate,
+                )
+                .await
+            }
+        }
+    }
+}
+
+async fn settle_after_direct_refusal<N: SpliceOutNode>(
+    kv: &KvStore,
+    node: &N,
+    held: &crate::onchain_sends::SendLock,
+    send: OnchainSend,
+    why: BumpOnchainReason,
+) -> Result<OnchainPayment, BumpOnchainError> {
+    let id = held.id;
+    let (settled, view) = match kv
+        .settle_held_send(
+            held,
+            send,
+            None,
+            Queued::SinceTheStart,
+            Observe::OutsideLoop,
+            &oracle(node),
+        )
+        .await
+    {
+        Ok(settled) => settled,
+        Err(source) => {
+            return Err(BumpOnchainError::new(
+                id,
+                BumpOnchainReason::Unsettled {
+                    source,
+                    why: Box::new(why),
+                },
+            ));
+        }
+    };
+    if view.direct.prepared == PreparedState::Corrupt {
+        return Err(BumpOnchainError::new(
+            id,
+            BumpOnchainReason::Unread(SettleError::CorruptPrepared {
+                id,
+                version: settled.pending_direct_op_id(id).map_or(0, |op| op.version),
+            }),
+        ));
+    }
+    if matches!(view.direct.prepared, PreparedState::Found(_)) {
+        return Ok(settled.payment(id, &view));
+    }
+    let refreshed = settled.payment(id, &view);
+    if matches!(why, BumpOnchainReason::CannotBumpDirect { .. })
+        && !matches!(
+            refreshed.state,
+            OnchainSendState::Signed(SignedSend {
+                state: SignedState::Confirming,
+                ..
+            })
+        )
+    {
+        return Err(BumpOnchainError::new(
+            id,
+            BumpOnchainReason::NotConfirming {
+                existing: Box::new(refreshed),
+            },
+        ));
+    }
+    Err(BumpOnchainError::new(id, why))
+}
+
+async fn finish_direct_bump_broadcast<N: SpliceOutNode>(
+    kv: &KvStore,
+    node: &N,
+    held: &crate::onchain_sends::SendLock,
+    signed: OnchainSend,
+    view: &SendView,
+    op_id: OnchainOperationId,
+    prepared: PreparedOnchainTx,
+) -> OnchainPayment {
+    let id = held.id;
+    let version = op_id.version;
+    let broadcast = blocking(node, move |node| node.broadcast_prepared(id, op_id)).await;
+    match broadcast {
+        Ok(Some(PreparedBroadcastOutcome::Skipped { .. })) => {
+            let query = signed.query(id);
+            match blocking(node, move |node| node.send_view(id, query)).await {
+                Ok(Ok(refreshed_view)) => {
+                    let refreshed = signed.payment(id, &refreshed_view);
+                    let signed_open = refreshed_view.is_open(&signed);
+                    kv.onchain_sends.set_open(held, signed_open);
+                    if let OnchainSendState::Signed(shown) = refreshed.state {
+                        let current = SeenSigned {
+                            phase: SignedPhase::from(shown.state),
+                            txid: shown.version.txid,
+                        };
+                        let retain = if signed_open { Seen::Keep } else { Seen::Drop };
+                        if kv.onchain_sends.observe_seen(held, current, retain) {
+                            kv.onchain_sends.emit(current.phase.event(id, current.txid));
+                        }
+                    }
+                    return refreshed;
+                }
+                Ok(Err(source)) => {
+                    log::warn!(
+                        "refreshing direct bump {id} (version {version}) after skip: {source}"
+                    );
+                }
+                Err(source) => {
+                    log::warn!(
+                        "refreshing direct bump {id} (version {version}) after skip: \
+                         task did not finish: {source}"
+                    );
+                }
+            }
+            return signed.payment(id, view);
+        }
+        Ok(Some(PreparedBroadcastOutcome::Broadcast { .. }) | None) => {}
+        Err(source) => {
+            log::warn!(
+                "broadcasting direct bump {id} (version {version}): task did not finish: {source}"
+            );
+        }
+    }
+    let current = SeenSigned {
+        phase: SignedPhase::Confirming,
+        txid: prepared.txid,
+    };
+    kv.onchain_sends.set_open(held, true);
+    if kv.onchain_sends.observe_seen(held, current, Seen::Keep) {
+        kv.onchain_sends.emit(OnchainSendEvent::Confirming {
+            id,
+            txid: prepared.txid,
+        });
+    }
+    signed.payment(id, view)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "holds the locked direct bump context across prepare, persist, and broadcast"
+)]
+async fn bump_direct<N: SpliceOutNode>(
+    kv: KvStore,
+    node: N,
+    held: crate::onchain_sends::SendLock,
+    mut send: OnchainSend,
+    view: SendView,
+    payment: OnchainPayment,
+    fee_rate: SatPerVb,
+    checked_rate: FeeRate,
+) -> Result<OnchainPayment, BumpOnchainError> {
+    let id = held.id;
+    let close_blocked = blocking(&node, |node| {
+        node.channels().is_empty() && node.has_unresolved_close()
+    })
+    .await
+    .map_err(|source| BumpOnchainError::new(id, BumpOnchainReason::Lost(source)))?;
+    if close_blocked {
+        return Err(BumpOnchainError::new(
+            id,
+            BumpOnchainReason::CloseUnresolved,
+        ));
+    }
+    let replaces_txids: Vec<Txid> = match &send.recorded {
+        Recorded::Signed(signed) => signed
+            .versions
+            .iter()
+            .map(|version| version.txid)
+            .filter(|txid| !view.splices.rounds.iter().any(|round| round.txid == *txid))
+            .collect(),
+        Recorded::Failed(_) | Recorded::Negotiating => Vec::new(),
+    };
+    if replaces_txids.is_empty() {
+        return Err(BumpOnchainError::new(
+            id,
+            BumpOnchainReason::NotBumpable {
+                existing: Box::new(payment),
+            },
+        ));
+    }
+    let version = send.next_direct_version;
+    let next = version
+        .checked_add(1)
+        .ok_or_else(|| BumpOnchainError::new(id, BumpOnchainReason::DirectVersionExhausted))?;
+    if let Recorded::Signed(signed) = &mut send.recorded {
+        signed.pending_direct_bump = Some(version);
+    }
+    send.next_direct_version = next;
+    kv.write_onchain_send(&held, &send)
+        .await
+        .map_err(|source| BumpOnchainError::new(id, BumpOnchainReason::Unrecorded(source)))?;
+    let op_id = OnchainOperationId {
+        payment_id: PaymentId(id.0),
+        version,
+    };
+    let answer = blocking(&node, move |node| {
+        node.prepare_bump_direct(op_id, replaces_txids, checked_rate, Some(1))
+            .map_err(|source| (stopped(node, source), source))
+    })
+    .await;
+    let why = match answer {
+        Err(source) => return Err(BumpOnchainError::new(id, BumpOnchainReason::Lost(source))),
+        Ok(Ok(DirectBumpOutcome::Prepared(prepared))) => {
+            let signed = send.with_prepared(prepared);
+            kv.write_onchain_send(&held, &signed)
+                .await
+                .map_err(|source| {
+                    BumpOnchainError::new(id, BumpOnchainReason::SignedUnrecorded(source))
+                })?;
+            kv.onchain_sends.clear_settled(&held, &signed);
+            return Ok(finish_direct_bump_broadcast(
+                &kv, &node, &held, signed, &view, op_id, prepared,
+            )
+            .await);
+        }
+        Ok(Ok(DirectBumpOutcome::FeeRateTooLow {
+            min_fee_rate_sat_per_kwu,
+        })) => BumpOnchainReason::FeeRateBelowMinimum {
+            min: FeeRate::from_sat_per_kwu(min_fee_rate_sat_per_kwu),
+            rate: fee_rate,
+        },
+        Ok(Err((Some(stop), _))) => {
+            return Err(BumpOnchainError::new(
+                id,
+                BumpOnchainReason::FailStopped(stop),
+            ));
+        }
+        Ok(Err((None, NodeError::InsufficientFunds | NodeError::InvalidFeeRate))) => {
+            BumpOnchainReason::InsufficientFunds { rate: fee_rate }
+        }
+        Ok(Err((None, source))) => BumpOnchainReason::CannotBumpDirect { fee_rate, source },
+    };
+    settle_after_direct_refusal(&kv, &node, &held, send, why).await
+}
+
+async fn pop_bump_splice_id<N: SpliceOutNode>(
+    kv: &KvStore,
+    node: &N,
+    held: &crate::onchain_sends::SendLock,
+    mut send: OnchainSend,
+    bump_id: UserSpliceId,
+    payment: OnchainPayment,
+    why: BumpOnchainReason,
+) -> Result<OnchainPayment, BumpOnchainError> {
+    let id = held.id;
+    let in_ldk = match blocking(node, move |node| {
+        node.is_splice_request_pending(bump_id) || node.has_round(bump_id)
+    })
+    .await
+    {
+        Ok(in_ldk) => in_ldk,
+        Err(source) => {
+            return Err(BumpOnchainError::new(
+                id,
+                BumpOnchainReason::Unsettled {
+                    source: SettleError::Ask { id, source },
+                    why: Box::new(why),
+                },
+            ));
+        }
+    };
+    if in_ldk {
+        return Ok(payment);
+    }
+    if let Recorded::Signed(signed) = &mut send.recorded
+        && signed.bump_splices.last() == Some(&bump_id)
+    {
+        signed.bump_splices.pop();
+        if let Err(source) = kv.write_onchain_send(held, &send).await {
+            return Err(BumpOnchainError::new(
+                id,
+                BumpOnchainReason::Unsettled {
+                    source: SettleError::Kv(source),
+                    why: Box::new(why),
+                },
+            ));
+        }
+    }
+    Err(BumpOnchainError::new(id, why))
+}
+
+fn classify_bump_channels(
+    channels: &[ChannelDetails],
+    expected_prior_ids: &[UserSpliceId],
+) -> BumpChannel<ChannelTarget> {
+    let views: Vec<_> = channels
+        .iter()
+        .map(|channel| {
+            let (has_active_candidate, has_send_negotiated_candidate) =
+                match channel.splice_details.as_ref() {
+                    None => (false, false),
+                    Some(details) => {
+                        let has_active = details
+                            .candidates
+                            .iter()
+                            .any(|candidate| is_active_candidate(&candidate.status));
+                        let has_negotiated = details.confirmed_candidate.is_none()
+                            && details.candidates.iter().any(|candidate| {
+                                matches!(candidate.status, SpliceCandidateStatus::Negotiated { .. })
+                                    && candidate
+                                        .contribution
+                                        .as_ref()
+                                        .and_then(|contribution| contribution.user_splice_id)
+                                        .is_some_and(|uid| expected_prior_ids.contains(&uid))
+                            });
+                        (has_active, has_negotiated)
+                    }
+                };
+            let state = match ChannelState::from(channel) {
+                ChannelState::Closing => BumpChannelState::Closing,
+                ChannelState::Offline => BumpChannelState::Offline,
+                ChannelState::Opening => BumpChannelState::Opening,
+                ChannelState::Usable => BumpChannelState::Usable,
+            };
+            BumpChannelView {
+                target: ChannelTarget::from(channel),
+                state,
+                has_active_candidate,
+                has_send_negotiated_candidate,
+            }
+        })
+        .collect();
+    onchain_send::bump_channel(&views)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "holds the locked splice bump context across persist and LDK handoff"
+)]
+async fn bump_splice<N: SpliceOutNode>(
+    kv: KvStore,
+    node: N,
+    held: crate::onchain_sends::SendLock,
+    before: OnchainSend,
+    mut send: OnchainSend,
+    view: SendView,
+    payment: OnchainPayment,
+    fee_rate: SatPerVb,
+    checked_rate: FeeRate,
+) -> Result<OnchainPayment, BumpOnchainError> {
+    let id = held.id;
+    let channels = blocking(&node, SpliceOutNode::channels)
+        .await
+        .map_err(|source| BumpOnchainError::new(id, BumpOnchainReason::Lost(source)))?;
+    let expected_prior_ids = send.user_splice_ids();
+    let target = match classify_bump_channels(&channels, &expected_prior_ids) {
+        BumpChannel::Negotiating => {
+            return Err(BumpOnchainError::new(
+                id,
+                BumpOnchainReason::BumpInProgress {
+                    existing: Box::new(payment),
+                },
+            ));
+        }
+        BumpChannel::NoPendingSplice => {
+            return Err(BumpOnchainError::new(
+                id,
+                BumpOnchainReason::NotBumpable {
+                    existing: Box::new(payment),
+                },
+            ));
+        }
+        BumpChannel::Offline => return Err(BumpOnchainError::new(id, BumpOnchainReason::Offline)),
+        BumpChannel::Unusable => {
+            return Err(BumpOnchainError::new(
+                id,
+                BumpOnchainReason::ChannelUnusable,
+            ));
+        }
+        BumpChannel::Usable(target) => target,
+    };
+    if send.bump_splices().len() >= MAX_BUMP_SPLICES {
+        return Err(BumpOnchainError::new(
+            id,
+            BumpOnchainReason::NotBumpable {
+                existing: Box::new(payment),
+            },
+        ));
+    }
+    let bump_id = next_user_splice_id()
+        .map_err(|source| BumpOnchainError::new(id, BumpOnchainReason::Entropy(source)))?;
+    let materialized = send.clone();
+    if let Recorded::Signed(signed) = &mut send.recorded {
+        signed.bump_splices.push(bump_id);
+    }
+    kv.write_onchain_send(&held, &send)
+        .await
+        .map_err(|source| BumpOnchainError::new(id, BumpOnchainReason::Unrecorded(source)))?;
+    if materialized != before {
+        kv.onchain_sends.clear_settled(&held, &send);
+        kv.onchain_sends.set_open(&held, true);
+        materialized.log_replaced_signed_rounds(id, &before, &view.splices);
+    }
+    let answer = blocking(&node, move |node| {
+        node.bump_splice_out_fee(target, expected_prior_ids, checked_rate, bump_id)
+            .map_err(|source| (stopped(node, source), source))
+    })
+    .await;
+    let why = match answer {
+        Err(source) => return Err(BumpOnchainError::new(id, BumpOnchainReason::Lost(source))),
+        Ok(Ok(SpliceBumpOutcome::Bumped(_))) => return Ok(payment),
+        Ok(Ok(SpliceBumpOutcome::FeeRateTooLow {
+            min_fee_rate_sat_per_kwu,
+        })) => BumpOnchainReason::FeeRateBelowMinimum {
+            min: FeeRate::from_sat_per_kwu(min_fee_rate_sat_per_kwu),
+            rate: fee_rate,
+        },
+        Ok(Ok(SpliceBumpOutcome::NegotiationInProgress)) => BumpOnchainReason::BumpInProgress {
+            existing: Box::new(payment.clone()),
+        },
+        Ok(Ok(SpliceBumpOutcome::NotBumpable)) => BumpOnchainReason::NotBumpable {
+            existing: Box::new(payment.clone()),
+        },
+        Ok(Err((Some(stop), _))) => {
+            return Err(BumpOnchainError::new(
+                id,
+                BumpOnchainReason::FailStopped(stop),
+            ));
+        }
+        Ok(Err((None, NodeError::InsufficientFunds))) => {
+            BumpOnchainReason::InsufficientFunds { rate: fee_rate }
+        }
+        Ok(Err((None, source))) => BumpOnchainReason::CannotBumpSplice { fee_rate, source },
+    };
+    pop_bump_splice_id(&kv, &node, &held, send, bump_id, payment, why).await
+}
+
 impl Wallet {
     /// Sends `amount` (an exact amount, fee on top, or [`Amount::All`] for the most the channel
     /// allows or every confirmed, unlocked on-chain coin when there is no channel) to `to`, at
@@ -847,6 +1596,42 @@ impl Wallet {
             .map_err(|source| OnchainSendError::new(id, OnchainSendReason::Unread(source)))
     }
 
+    /// Fee-bumps a confirming on-chain send under `id` to `fee_rate`.
+    ///
+    /// For a direct send, prepares, records, and best-effort broadcasts a replacement transaction
+    /// without shrinking recipient outputs, returning the updated payment (or the refreshed state
+    /// if broadcast was skipped because the send had already resolved). For a splice-out, queues a
+    /// channel-only replacement splice with the LSP and returns the pre-bump payment; the
+    /// replacement transaction or bump failure arrives via [`crate::WalletEvent::OnchainPaymentConfirming`]
+    /// or [`crate::WalletEvent::OnchainPaymentBumpFailed`].
+    ///
+    /// Waits up to 10 s while capacity is bought, another splice starts, or an earlier request for
+    /// the send holds it. A future dropped while waiting for the splice slot bumps nothing; one
+    /// dropped later leaves the bump to go on.
+    ///
+    /// # Errors
+    ///
+    /// The send does not exist, is not confirming, cannot be bumped, the channel is offline,
+    /// unusable, or busy with another splice, no channel is listed while a closed channel is still
+    /// unresolved, the fee rate is below the replacement minimum, funds are insufficient, LDK Node
+    /// refuses or has fail-stopped, the store fails, or the runtime shuts down.
+    pub async fn bump_onchain(
+        &self,
+        id: OnchainSendId,
+        fee_rate: SatPerVb,
+    ) -> Result<OnchainPayment, BumpOnchainError> {
+        let bumper = Bumper {
+            kv: self.kv.clone(),
+            node: LspNode {
+                node: Arc::clone(&self.node),
+                lsp: self.lsp,
+            },
+        };
+        bumper
+            .bump_on(&self.runtime, &self.splice_slot, SLOT_WAIT, id, fee_rate)
+            .await
+    }
+
     fn sender(&self) -> Sender<LspNode> {
         Sender {
             kv: self.kv.clone(),
@@ -911,12 +1696,41 @@ pub(crate) mod tests {
         Refuses(NodeError),
     }
 
+    /// What LDK Node does when it is asked to prepare a direct bump.
+    #[derive(Clone, Copy, Debug)]
+    enum DirectBumpAnswer {
+        ConfirmsAndRefuses(Txid, NodeError),
+        Panics,
+        Prepared(PreparedOnchainTx),
+        PreparedAndPanics(PreparedOnchainTx),
+        Refuses(NodeError),
+        TooLow(u64),
+    }
+
+    /// What LDK Node does when it is asked to bump a splice-out.
+    #[derive(Clone, Debug)]
+    enum SpliceBumpAnswer {
+        Bumped,
+        FeeRateTooLow(u64),
+        NegotiationInProgress,
+        NotBumpable,
+        Panics,
+        Refuses(NodeError),
+        TakesAndRefuses,
+    }
+
     pub(crate) struct Fake {
         pub(crate) answer: Answer,
         asked: Vec<(SpliceOut, UserSpliceId)>,
+        bump_answer: SpliceBumpAnswer,
+        bump_asked: Vec<(ChannelTarget, Vec<UserSpliceId>, FeeRate, UserSpliceId)>,
         direct_answer: DirectAnswer,
         direct_asked: Vec<(OnchainOperationId, DirectSend)>,
         direct_broadcasts: Vec<OnchainOperationId>,
+        direct_broadcast_outcome: Option<PreparedBroadcastOutcome>,
+        direct_bump_answer: DirectBumpAnswer,
+        direct_bump_asked: Vec<(OnchainOperationId, Vec<Txid>, FeeRate, Option<u32>)>,
+        direct_confirm_on_broadcast: Option<Txid>,
         estimate: FeeRate,
         /// Told of a splice LDK is asked for, and waited for before it answers.
         gate: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
@@ -954,9 +1768,17 @@ pub(crate) mod tests {
             Self(Arc::new(Mutex::new(Fake {
                 answer: Answer::Takes,
                 asked: Vec::new(),
+                bump_answer: SpliceBumpAnswer::Bumped,
+                bump_asked: Vec::new(),
                 direct_answer: DirectAnswer::Prepares(direct_prepared(7, 50_000, 700, ESTIMATE)),
                 direct_asked: Vec::new(),
                 direct_broadcasts: Vec::new(),
+                direct_broadcast_outcome: None,
+                direct_bump_answer: DirectBumpAnswer::Prepared(direct_prepared(
+                    9, 50_000, 1_400, ESTIMATE,
+                )),
+                direct_bump_asked: Vec::new(),
+                direct_confirm_on_broadcast: None,
                 estimate: ESTIMATE,
                 gate: None,
                 fail_stop: None,
@@ -1025,6 +1847,10 @@ pub(crate) mod tests {
                 .any(|(splice, _)| *splice == user_splice_id)
         }
 
+        fn is_splice_request_pending(&self, user_splice_id: UserSpliceId) -> bool {
+            self.fake().ldk.pending.contains(&user_splice_id)
+        }
+
         fn has_unresolved_close(&self) -> bool {
             self.fake().has_unresolved_close
         }
@@ -1083,6 +1909,98 @@ pub(crate) mod tests {
             }
         }
 
+        fn prepare_bump_direct(
+            &self,
+            op_id: OnchainOperationId,
+            replaces_txids: Vec<Txid>,
+            fee_rate: FeeRate,
+            min_confirmations: Option<u32>,
+        ) -> Result<DirectBumpOutcome, NodeError> {
+            let mut fake = self.fake();
+            fake.direct_bump_asked
+                .push((op_id, replaces_txids, fee_rate, min_confirmations));
+            match fake.direct_bump_answer {
+                DirectBumpAnswer::ConfirmsAndRefuses(txid, error) => {
+                    fake.ldk.tx_statuses.insert(
+                        txid,
+                        OnchainTxStatus::Confirmed {
+                            height: 100,
+                            block_hash: BlockHash::all_zeros(),
+                            confirmations: 1,
+                        },
+                    );
+                    Err(error)
+                }
+                DirectBumpAnswer::Panics => {
+                    fake.fail_stop = fake.stops_with.take();
+                    panic!("direct bump prepare panicked");
+                }
+                DirectBumpAnswer::Prepared(prepared) => {
+                    fake.ldk
+                        .prepared
+                        .insert(op_id, Ok(PreparedState::Found(prepared)));
+                    Ok(DirectBumpOutcome::Prepared(prepared))
+                }
+                DirectBumpAnswer::PreparedAndPanics(prepared) => {
+                    fake.ldk
+                        .prepared
+                        .insert(op_id, Ok(PreparedState::Found(prepared)));
+                    panic!("direct bump prepare panicked after persisting");
+                }
+                DirectBumpAnswer::Refuses(error) => {
+                    fake.fail_stop = fake.stops_with.take();
+                    Err(error)
+                }
+                DirectBumpAnswer::TooLow(min_fee_rate_sat_per_kwu) => {
+                    Ok(DirectBumpOutcome::FeeRateTooLow {
+                        min_fee_rate_sat_per_kwu,
+                    })
+                }
+            }
+        }
+
+        fn bump_splice_out_fee(
+            &self,
+            target: ChannelTarget,
+            expected_prior_ids: Vec<UserSpliceId>,
+            fee_rate: FeeRate,
+            user_splice_id: UserSpliceId,
+        ) -> Result<SpliceBumpOutcome, NodeError> {
+            let mut fake = self.fake();
+            fake.bump_asked
+                .push((target, expected_prior_ids, fee_rate, user_splice_id));
+            let answer = fake.bump_answer.clone();
+            match answer {
+                SpliceBumpAnswer::Bumped => {
+                    let taken =
+                        candidate(user_splice_id, SpliceCandidateStatus::WaitingOnQuiescence);
+                    fake.ldk.pending.push(user_splice_id);
+                    Ok(SpliceBumpOutcome::Bumped(taken.contribution.unwrap()))
+                }
+                SpliceBumpAnswer::FeeRateTooLow(min_fee_rate_sat_per_kwu) => {
+                    Ok(SpliceBumpOutcome::FeeRateTooLow {
+                        min_fee_rate_sat_per_kwu,
+                    })
+                }
+                SpliceBumpAnswer::NegotiationInProgress => {
+                    Ok(SpliceBumpOutcome::NegotiationInProgress)
+                }
+                SpliceBumpAnswer::NotBumpable => Ok(SpliceBumpOutcome::NotBumpable),
+                SpliceBumpAnswer::Panics => {
+                    fake.fail_stop = fake.stops_with.take();
+                    panic!("splice bump panicked");
+                }
+                SpliceBumpAnswer::Refuses(error) => {
+                    fake.fail_stop = fake.stops_with.take();
+                    Err(error)
+                }
+                SpliceBumpAnswer::TakesAndRefuses => {
+                    fake.ldk.pending.push(user_splice_id);
+                    Err(NodeError::ChannelSplicingFailed)
+                }
+            }
+        }
+
         fn splice_out(
             &self,
             splice: &SpliceOut,
@@ -1123,8 +2041,29 @@ pub(crate) mod tests {
             fake.ldk.view(id, &query, fake.fail_stop.is_some())
         }
 
-        fn broadcast_prepared(&self, _id: OnchainSendId, op_id: OnchainOperationId) {
-            self.fake().direct_broadcasts.push(op_id);
+        fn broadcast_prepared(
+            &self,
+            _id: OnchainSendId,
+            op_id: OnchainOperationId,
+        ) -> Option<PreparedBroadcastOutcome> {
+            let mut fake = self.fake();
+            fake.direct_broadcasts.push(op_id);
+            if let Some(txid) = fake.direct_confirm_on_broadcast.take() {
+                fake.ldk.tx_statuses.insert(
+                    txid,
+                    OnchainTxStatus::Confirmed {
+                        height: 100,
+                        block_hash: BlockHash::all_zeros(),
+                        confirmations: 1,
+                    },
+                );
+            }
+            Some(
+                fake.direct_broadcast_outcome
+                    .unwrap_or(PreparedBroadcastOutcome::Broadcast {
+                        txid: Txid::from_byte_array([9; 32]),
+                    }),
+            )
         }
 
         fn unspent(&self) -> Vec<Unspent> {
@@ -3188,5 +4127,782 @@ pub(crate) mod tests {
         assert_eq!(err.kind(), ErrorKind::Internal);
         assert_eq!(node.fake().direct_asked, Vec::new());
         assert_eq!(read(&kv, ID), exhausted);
+    }
+
+    fn bump(
+        kv: &KvStore,
+        node: &FakeNode,
+        id: OnchainSendId,
+        rate: u64,
+    ) -> Result<OnchainPayment, BumpOnchainError> {
+        let bumper = Bumper {
+            kv: kv.clone(),
+            node: node.clone(),
+        };
+        let slot = SpliceSlot::default();
+        block_on(async {
+            bumper
+                .bump_on(
+                    &Handle::current(),
+                    &slot,
+                    WAIT,
+                    id,
+                    SatPerVb::new(rate).unwrap(),
+                )
+                .await
+        })
+    }
+
+    fn seed_direct_confirming(kv: &KvStore, version: u32, next: u32, tx_byte: u8) -> OnchainSend {
+        let stored = OnchainSend {
+            request: request(),
+            attempt: Attempt {
+                estimate: ESTIMATE,
+                kind: AttemptKind::Direct { version },
+                built: Some(crate::onchain_sends::Built {
+                    amount: Sat(50_000),
+                    fee: Sat(700),
+                }),
+            },
+            next_direct_version: next,
+            replaced: Vec::new(),
+            recorded: Recorded::Signed(crate::onchain_sends::SignedRecord::one(
+                crate::onchain_sends::SignedVersion {
+                    txid: Txid::from_byte_array([tx_byte; 32]),
+                    cost: Some(tender_core::onchain_send::Cost {
+                        fee: Sat(700),
+                        rate: ESTIMATE,
+                    }),
+                },
+            )),
+        };
+        let held = block_on(kv.lock_onchain_send(ID, patience())).unwrap();
+        block_on(kv.write_onchain_send(&held, &stored)).unwrap();
+        stored
+    }
+
+    fn seed_splice_confirming(kv: &KvStore, uid: UserSpliceId, recorded: Recorded) -> OnchainSend {
+        let stored = OnchainSend {
+            request: request(),
+            attempt: Attempt {
+                estimate: ESTIMATE,
+                kind: AttemptKind::SpliceOut(uid),
+                built: None,
+            },
+            next_direct_version: 0,
+            replaced: Vec::new(),
+            recorded,
+        };
+        let held = block_on(kv.lock_onchain_send(ID, patience())).unwrap();
+        block_on(kv.write_onchain_send(&held, &stored)).unwrap();
+        stored
+    }
+
+    #[test]
+    fn bump_onchain_refuses_not_found_non_confirming_and_corrupt_records() {
+        let (memory, kv) = store();
+        let node = FakeNode::over(Ldk::default());
+        assert!(matches!(
+            bump(&kv, &node, ID, 10).unwrap_err().reason(),
+            BumpOnchainReason::NotFound
+        ));
+
+        let uid = UserSpliceId(1);
+        seed_splice_confirming(&kv, uid, Recorded::Negotiating);
+        assert!(matches!(
+            bump(&kv, &node, ID, 10).unwrap_err().reason(),
+            BumpOnchainReason::NotConfirming { .. }
+        ));
+
+        seed_splice_confirming(&kv, uid, Recorded::Failed(OnchainSendFailure::Refused));
+        assert!(matches!(
+            bump(&kv, &node, ID, 10).unwrap_err().reason(),
+            BumpOnchainReason::NotConfirming { .. }
+        ));
+
+        let direct = seed_direct_confirming(&kv, 0, 1, 7);
+        node.set(|fake| {
+            fake.ldk.tx_statuses.insert(
+                Txid::from_byte_array([7; 32]),
+                OnchainTxStatus::Confirmed {
+                    height: 100,
+                    block_hash: BlockHash::all_zeros(),
+                    confirmations: 1,
+                },
+            );
+        });
+        assert!(matches!(
+            bump(&kv, &node, ID, 10).unwrap_err().reason(),
+            BumpOnchainReason::NotConfirming { .. }
+        ));
+
+        node.set(|fake| {
+            fake.ldk.tx_statuses.insert(
+                Txid::from_byte_array([7; 32]),
+                OnchainTxStatus::Conflicted {
+                    height: 100,
+                    by: Txid::from_byte_array([88; 32]),
+                },
+            );
+        });
+        assert!(matches!(
+            bump(&kv, &node, ID, 10).unwrap_err().reason(),
+            BumpOnchainReason::NotConfirming { .. }
+        ));
+
+        let mut pending_corrupt = direct;
+        pending_corrupt.next_direct_version = 2;
+        if let Recorded::Signed(signed) = &mut pending_corrupt.recorded {
+            signed.pending_direct_bump = Some(1);
+        }
+        let held = block_on(kv.lock_onchain_send(ID, patience())).unwrap();
+        block_on(kv.write_onchain_send(&held, &pending_corrupt)).unwrap();
+        drop(held);
+        node.set(|fake| {
+            fake.ldk.tx_statuses.clear();
+            fake.ldk
+                .prepared
+                .insert(op_id(ID, 1), Ok(PreparedState::Corrupt));
+        });
+        assert!(matches!(
+            bump(&kv, &node, ID, 10).unwrap_err().reason(),
+            BumpOnchainReason::Unread(SettleError::CorruptPrepared { id, version: 1 })
+                if *id == ID
+        ));
+
+        memory
+            .write(
+                crate::kv::PRIMARY,
+                crate::kv::ONCHAIN_PAYMENTS_SECONDARY,
+                &ID.to_string(),
+                vec![0],
+            )
+            .unwrap();
+        assert!(matches!(
+            bump(&kv, &node, ID, 10).unwrap_err().reason(),
+            BumpOnchainReason::Unread(SettleError::Kv(KvError::CorruptRecord { .. }))
+        ));
+    }
+
+    #[test]
+    fn bump_onchain_direct_prepares_persists_broadcasts_and_handles_skip() {
+        let (_, kv) = store();
+        let mut events = kv.onchain_sends.attach_events();
+        let node = FakeNode::over(Ldk::default());
+        seed_direct_confirming(&kv, 0, 1, 7);
+        let prepared = direct_prepared(9, 50_000, 1_400, FeeRate::from_sat_per_kwu(2_500));
+        node.set(|fake| fake.direct_bump_answer = DirectBumpAnswer::Prepared(prepared));
+
+        let after = bump(&kv, &node, ID, 10).unwrap();
+        assert_eq!(
+            after.state,
+            OnchainSendState::Signed(SignedSend {
+                state: SignedState::Confirming,
+                version: crate::onchain_sends::SignedVersion {
+                    txid: prepared.txid,
+                    cost: Some(tender_core::onchain_send::Cost {
+                        fee: Sat(1_400),
+                        rate: FeeRate::from_sat_per_kwu(2_500),
+                    }),
+                },
+            })
+        );
+        assert_eq!(node.fake().direct_broadcasts, vec![op_id(ID, 1)]);
+        assert_eq!(
+            events.try_recv(),
+            Ok(OnchainSendEvent::Confirming {
+                id: ID,
+                txid: prepared.txid,
+            })
+        );
+        let stored = read(&kv, ID);
+        assert_eq!(stored.pending_direct_bump(), None);
+        assert_eq!(stored.latest_direct_bump(), Some(1));
+        assert_eq!(stored.next_direct_version, 2);
+
+        let (_, kv) = store();
+        let node = FakeNode::over(Ldk::default());
+        seed_direct_confirming(&kv, 0, 1, 7);
+        node.set(|fake| {
+            fake.direct_bump_answer = DirectBumpAnswer::Prepared(prepared);
+            fake.direct_broadcast_outcome = Some(PreparedBroadcastOutcome::Skipped {
+                txid: prepared.txid,
+            });
+            fake.direct_confirm_on_broadcast = Some(Txid::from_byte_array([7; 32]));
+        });
+        let skipped = bump(&kv, &node, ID, 10).unwrap();
+        assert!(matches!(
+            skipped.state,
+            OnchainSendState::Signed(SignedSend {
+                state: SignedState::Confirmed { .. },
+                version,
+            }) if version.txid == Txid::from_byte_array([7; 32])
+        ));
+    }
+
+    #[test]
+    fn bump_onchain_direct_refusals_clear_pending_and_failures_keep_it() {
+        for (answer, check) in [
+            (DirectBumpAnswer::TooLow(3_000), "too_low"),
+            (
+                DirectBumpAnswer::Refuses(NodeError::InsufficientFunds),
+                "funds",
+            ),
+            (
+                DirectBumpAnswer::Refuses(NodeError::InvalidFeeRate),
+                "funds",
+            ),
+        ] {
+            let (_, kv) = store();
+            let node = FakeNode::over(Ldk::default());
+            seed_direct_confirming(&kv, 0, 1, 7);
+            node.set(|fake| fake.direct_bump_answer = answer);
+            let err = bump(&kv, &node, ID, 10).unwrap_err();
+            match check {
+                "too_low" => assert!(matches!(
+                    err.reason(),
+                    BumpOnchainReason::FeeRateBelowMinimum { min, .. }
+                        if *min == FeeRate::from_sat_per_kwu(3_000)
+                )),
+                _ => assert!(matches!(
+                    err.reason(),
+                    BumpOnchainReason::InsufficientFunds { .. }
+                )),
+            }
+            assert_eq!(read(&kv, ID).pending_direct_bump(), None);
+        }
+
+        let (_, kv) = store();
+        let node = FakeNode::over(Ldk::default());
+        seed_direct_confirming(&kv, 0, 1, 7);
+        node.set(|fake| fake.has_unresolved_close = true);
+        assert!(matches!(
+            bump(&kv, &node, ID, 10).unwrap_err().reason(),
+            BumpOnchainReason::CloseUnresolved
+        ));
+        assert_eq!(node.fake().direct_bump_asked, []);
+        node.set(|fake| fake.has_unresolved_close = false);
+        assert!(matches!(
+            bump(&kv, &node, ID, u64::MAX).unwrap_err().reason(),
+            BumpOnchainReason::InsufficientFunds { .. }
+        ));
+        assert_eq!(node.fake().direct_bump_asked, []);
+
+        let (_, kv) = store();
+        let node = FakeNode::over(Ldk::default());
+        seed_direct_confirming(&kv, u32::MAX - 1, u32::MAX, 7);
+        let err = bump(&kv, &node, ID, 10).unwrap_err();
+        assert!(matches!(
+            err.reason(),
+            BumpOnchainReason::DirectVersionExhausted
+        ));
+        assert_eq!(err.kind(), ErrorKind::Internal);
+
+        let (_, kv) = store();
+        let node = FakeNode::over(Ldk::default());
+        seed_direct_confirming(&kv, 0, 1, 7);
+        let stop = FailStop {
+            operation: ldk_node::FailStopOperation::PreparedOnchainTxWrite,
+            record: ldk_node::FailStopRecord::Wallet,
+            cause: ldk_node::FailStopCause::Cancelled,
+        };
+        node.set(|fake| {
+            fake.direct_bump_answer = DirectBumpAnswer::Refuses(NodeError::FailStopped);
+            fake.stops_with = Some(stop.clone());
+        });
+        assert!(matches!(
+            bump(&kv, &node, ID, 10).unwrap_err().reason(),
+            BumpOnchainReason::FailStopped(_)
+        ));
+        assert_eq!(read(&kv, ID).pending_direct_bump(), Some(1));
+
+        let prepared = direct_prepared(9, 50_000, 1_400, FeeRate::from_sat_per_kwu(2_500));
+        for panic_answer in [
+            DirectBumpAnswer::Panics,
+            DirectBumpAnswer::PreparedAndPanics(prepared),
+        ] {
+            let (_, kv) = store();
+            let node = FakeNode::over(Ldk::default());
+            seed_direct_confirming(&kv, 0, 1, 7);
+            node.set(|fake| fake.direct_bump_answer = panic_answer);
+            assert!(matches!(
+                bump(&kv, &node, ID, 10).unwrap_err().reason(),
+                BumpOnchainReason::Lost(_)
+            ));
+            assert_eq!(read(&kv, ID).pending_direct_bump(), Some(1));
+        }
+    }
+
+    #[test]
+    fn bump_onchain_filters_dead_splice_txid_and_refuses_dual_signed_or_roundless() {
+        let (_, kv) = store();
+        let old_splice = UserSpliceId(11);
+        let mut mixed = seed_direct_confirming(&kv, 0, 1, 7);
+        mixed.replaced.push(old_splice);
+        let splice_view = Ldk {
+            rounds: vec![(old_splice, round(5, Signed))],
+            ..Ldk::default()
+        }
+        .splices(&[old_splice]);
+        mixed = mixed.with_signed_rounds(&splice_view);
+        let held = block_on(kv.lock_onchain_send(ID, patience())).unwrap();
+        block_on(kv.write_onchain_send(&held, &mixed)).unwrap();
+        drop(held);
+
+        // Dual-signed (direct built + signed splice round) refused with NotBumpable.
+        let dual_node = FakeNode::over(Ldk {
+            rounds: vec![(old_splice, round(5, Signed))],
+            ..Ldk::default()
+        });
+        assert!(matches!(
+            bump(&kv, &dual_node, ID, 10).unwrap_err().reason(),
+            BumpOnchainReason::NotBumpable { .. }
+        ));
+
+        // Dead replaced splice round is filtered out of replaces_txids on direct bump.
+        let dead_node = FakeNode::over(Ldk {
+            rounds: vec![(old_splice, round(5, Dead))],
+            ..Ldk::default()
+        });
+        let _ = bump(&kv, &dead_node, ID, 10).unwrap();
+        let asked = &dead_node.fake().direct_bump_asked;
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].1, vec![Txid::from_byte_array([7; 32])]);
+
+        // Stored splice version with no signed rounds refused with NotBumpable.
+        let (_, kv) = store();
+        seed_splice_confirming(
+            &kv,
+            UserSpliceId(1),
+            Recorded::Signed(crate::onchain_sends::SignedRecord::one(
+                crate::onchain_sends::SignedVersion {
+                    txid: Txid::from_byte_array([7; 32]),
+                    cost: None,
+                },
+            )),
+        );
+        let roundless = FakeNode::over(Ldk {
+            rounds: vec![(UserSpliceId(1), round(7, Dead))],
+            ..Ldk::default()
+        });
+        assert!(matches!(
+            bump(&kv, &roundless, ID, 10).unwrap_err().reason(),
+            BumpOnchainReason::NotBumpable { .. }
+        ));
+    }
+
+    #[test]
+    fn bump_onchain_splice_materializes_before_negotiated_and_pops_on_clean_refusals() {
+        let uid = UserSpliceId(1);
+        let (_, kv) = store();
+        seed_splice_confirming(&kv, uid, Recorded::Negotiating);
+        let node = FakeNode::over(Ldk {
+            channels: vec![channel(vec![candidate(uid, negotiated(7))])],
+            rounds: vec![(uid, round(7, Signed))],
+            ..Ldk::default()
+        });
+        let after = bump(&kv, &node, ID, 10).unwrap();
+        assert!(matches!(
+            after.state,
+            OnchainSendState::Signed(SignedSend {
+                state: SignedState::Confirming,
+                ..
+            })
+        ));
+        let stored = read(&kv, ID);
+        assert_eq!(stored.bump_splices().len(), 1);
+        assert_eq!(node.fake().bump_asked.len(), 1);
+        assert_eq!(node.fake().bump_asked[0].1, vec![uid]);
+        assert_eq!(node.fake().bump_asked[0].3, stored.bump_splices()[0]);
+
+        for (answer, kind) in [
+            (SpliceBumpAnswer::FeeRateTooLow(3_000), "too_low"),
+            (SpliceBumpAnswer::NegotiationInProgress, "in_progress"),
+            (SpliceBumpAnswer::NotBumpable, "not_bumpable"),
+            (
+                SpliceBumpAnswer::Refuses(NodeError::InsufficientFunds),
+                "funds",
+            ),
+            (
+                SpliceBumpAnswer::Refuses(NodeError::ChannelSplicingFailed),
+                "splice_err",
+            ),
+        ] {
+            let (_, kv) = store();
+            seed_splice_confirming(&kv, uid, Recorded::Negotiating);
+            let node = FakeNode::over(Ldk {
+                channels: vec![channel(vec![candidate(uid, negotiated(7))])],
+                rounds: vec![(uid, round(7, Signed))],
+                ..Ldk::default()
+            });
+            node.set(|fake| fake.bump_answer = answer);
+            let err = bump(&kv, &node, ID, 10).unwrap_err();
+            match kind {
+                "too_low" => assert!(matches!(
+                    err.reason(),
+                    BumpOnchainReason::FeeRateBelowMinimum { .. }
+                )),
+                "in_progress" => assert!(matches!(
+                    err.reason(),
+                    BumpOnchainReason::BumpInProgress { .. }
+                )),
+                "not_bumpable" => assert!(matches!(
+                    err.reason(),
+                    BumpOnchainReason::NotBumpable { .. }
+                )),
+                "funds" => assert!(matches!(
+                    err.reason(),
+                    BumpOnchainReason::InsufficientFunds { .. }
+                )),
+                _ => assert!(matches!(
+                    err.reason(),
+                    BumpOnchainReason::CannotBumpSplice { .. }
+                )),
+            }
+            assert_eq!(read(&kv, ID).bump_splices(), []);
+        }
+    }
+
+    #[test]
+    fn bump_onchain_splice_keeps_id_on_unknown_and_enforces_channel_and_cap_guards() {
+        let uid = UserSpliceId(1);
+        let ready_ldk = || Ldk {
+            channels: vec![channel(vec![candidate(uid, negotiated(7))])],
+            rounds: vec![(uid, round(7, Signed))],
+            ..Ldk::default()
+        };
+
+        let (_, kv) = store();
+        seed_splice_confirming(&kv, uid, Recorded::Negotiating);
+        let node = FakeNode::over(ready_ldk());
+        node.set(|fake| fake.bump_answer = SpliceBumpAnswer::TakesAndRefuses);
+        assert!(bump(&kv, &node, ID, 10).is_ok());
+        assert_eq!(read(&kv, ID).bump_splices().len(), 1);
+
+        let (_, kv) = store();
+        seed_splice_confirming(&kv, uid, Recorded::Negotiating);
+        let node = FakeNode::over(ready_ldk());
+        let stop = FailStop {
+            operation: ldk_node::FailStopOperation::OwnedLockWrite,
+            record: ldk_node::FailStopRecord::Wallet,
+            cause: ldk_node::FailStopCause::Cancelled,
+        };
+        node.set(|fake| {
+            fake.bump_answer = SpliceBumpAnswer::Refuses(NodeError::FailStopped);
+            fake.stops_with = Some(stop);
+        });
+        assert!(matches!(
+            bump(&kv, &node, ID, 10).unwrap_err().reason(),
+            BumpOnchainReason::FailStopped(_)
+        ));
+        assert_eq!(read(&kv, ID).bump_splices().len(), 1);
+
+        let (_, kv) = store();
+        seed_splice_confirming(&kv, uid, Recorded::Negotiating);
+        let node = FakeNode::over(ready_ldk());
+        node.set(|fake| fake.bump_answer = SpliceBumpAnswer::Panics);
+        assert!(matches!(
+            bump(&kv, &node, ID, 10).unwrap_err().reason(),
+            BumpOnchainReason::Lost(_)
+        ));
+        assert_eq!(read(&kv, ID).bump_splices().len(), 1);
+
+        let mut offline_ch = channel(vec![candidate(uid, negotiated(7))]);
+        offline_ch.is_usable = false;
+        let offline = FakeNode::over(Ldk {
+            channels: vec![offline_ch],
+            rounds: vec![(uid, round(7, Signed))],
+            ..Ldk::default()
+        });
+        let (_, kv) = store();
+        seed_splice_confirming(&kv, uid, Recorded::Negotiating);
+        assert!(matches!(
+            bump(&kv, &offline, ID, 10).unwrap_err().reason(),
+            BumpOnchainReason::Offline
+        ));
+
+        let mut closing_ch = channel(vec![candidate(uid, negotiated(7))]);
+        closing_ch.channel_shutdown_state = Some(ChannelShutdownState::NegotiatingClosingFee);
+        let closing = FakeNode::over(Ldk {
+            channels: vec![closing_ch],
+            rounds: vec![(uid, round(7, Signed))],
+            ..Ldk::default()
+        });
+        assert!(matches!(
+            bump(&kv, &closing, ID, 10).unwrap_err().reason(),
+            BumpOnchainReason::ChannelUnusable
+        ));
+
+        let busy = FakeNode::over(Ldk {
+            channels: vec![channel(vec![
+                candidate(uid, negotiated(7)),
+                candidate(UserSpliceId(2), SpliceCandidateStatus::WaitingOnQuiescence),
+            ])],
+            rounds: vec![(uid, round(7, Signed))],
+            ..Ldk::default()
+        });
+        assert!(matches!(
+            bump(&kv, &busy, ID, 10).unwrap_err().reason(),
+            BumpOnchainReason::BumpInProgress { .. }
+        ));
+
+        let no_cand = FakeNode::over(Ldk {
+            channels: vec![usable_channel()],
+            rounds: vec![(uid, round(7, Signed))],
+            ..Ldk::default()
+        });
+        assert!(matches!(
+            bump(&kv, &no_cand, ID, 10).unwrap_err().reason(),
+            BumpOnchainReason::NotBumpable { .. }
+        ));
+
+        let (_, kv) = store();
+        let mut full_record =
+            crate::onchain_sends::SignedRecord::one(crate::onchain_sends::SignedVersion {
+                txid: Txid::from_byte_array([7; 32]),
+                cost: None,
+            });
+        full_record.bump_splices = (100..100 + MAX_BUMP_SPLICES as u128)
+            .map(UserSpliceId)
+            .collect();
+        seed_splice_confirming(&kv, uid, Recorded::Signed(full_record));
+        let ready = FakeNode::over(ready_ldk());
+        assert!(matches!(
+            bump(&kv, &ready, ID, 10).unwrap_err().reason(),
+            BumpOnchainReason::NotBumpable { .. }
+        ));
+    }
+
+    #[test]
+    fn bump_onchain_handles_invalid_payment_id_slot_taken_and_confirmed_candidate() {
+        let (_, kv) = store();
+        let node = FakeNode::over(Ldk::default());
+        seed_direct_confirming(&kv, 0, 1, 7);
+        node.set(|fake| {
+            fake.direct_bump_answer = DirectBumpAnswer::Refuses(NodeError::InvalidPaymentId);
+        });
+        assert!(matches!(
+            bump(&kv, &node, ID, 10).unwrap_err().reason(),
+            BumpOnchainReason::CannotBumpDirect {
+                source: NodeError::InvalidPaymentId,
+                ..
+            }
+        ));
+        assert_eq!(read(&kv, ID).pending_direct_bump(), None);
+
+        let (_, kv) = store();
+        let node = FakeNode::over(Ldk::default());
+        seed_direct_confirming(&kv, 0, 1, 7);
+        node.set(|fake| {
+            fake.direct_bump_answer = DirectBumpAnswer::ConfirmsAndRefuses(
+                Txid::from_byte_array([7; 32]),
+                NodeError::InvalidPaymentId,
+            );
+        });
+        assert!(matches!(
+            bump(&kv, &node, ID, 10).unwrap_err().reason(),
+            BumpOnchainReason::NotConfirming { .. }
+        ));
+        assert_eq!(read(&kv, ID).pending_direct_bump(), None);
+
+        let slot = SpliceSlot::default();
+        let guard = block_on(slot.start());
+        let bumper = Bumper {
+            kv: kv.clone(),
+            node: FakeNode::over(Ldk::default()),
+        };
+        let err = block_on(async {
+            bumper
+                .bump_on(
+                    &Handle::current(),
+                    &slot,
+                    Duration::from_millis(10),
+                    ID,
+                    SatPerVb::new(10).unwrap(),
+                )
+                .await
+        })
+        .unwrap_err();
+        assert!(matches!(err.reason(), BumpOnchainReason::SlotTaken { .. }));
+        drop(guard);
+
+        let uid = UserSpliceId(1);
+        let mut confirmed_ch = channel(vec![candidate(uid, negotiated(7))]);
+        confirmed_ch
+            .splice_details
+            .as_mut()
+            .unwrap()
+            .confirmed_candidate = Some(ldk_node::ConfirmedSpliceCandidate {
+            txid: Txid::from_byte_array([7; 32]),
+            confirmations: 1,
+            confirmations_required: 6,
+            splice_locked_sent: false,
+        });
+        assert_eq!(
+            classify_bump_channels(&[confirmed_ch], &[uid]),
+            BumpChannel::NoPendingSplice
+        );
+    }
+
+    #[test]
+    fn bump_onchain_direct_records_before_broadcast_and_recovers_signed_unrecorded() {
+        let memory = Arc::new(Memory::default());
+        let seed_kv = interleaved(&memory, usize::MAX);
+        seed_direct_confirming(&seed_kv, 0, 1, 7);
+        let prepared = direct_prepared(9, 50_000, 1_400, FeeRate::from_sat_per_kwu(2_500));
+        let node = FakeNode::over(Ldk::default());
+        node.set(|fake| fake.direct_bump_answer = DirectBumpAnswer::Prepared(prepared));
+
+        let fail_second_write = interleaved(&memory, 1);
+        let err = bump(&fail_second_write, &node, ID, 10).unwrap_err();
+        assert!(matches!(
+            err.reason(),
+            BumpOnchainReason::SignedUnrecorded(KvError::Io { .. })
+        ));
+        assert_eq!(err.kind(), ErrorKind::Internal);
+        assert_eq!(node.fake().direct_broadcasts, []);
+        assert_eq!(read(&seed_kv, ID).pending_direct_bump(), Some(1));
+
+        let healthy_kv = interleaved(&memory, usize::MAX);
+        let shown = block_on(healthy_kv.onchain_payment(ID, &oracle(&node)))
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            shown.state,
+            OnchainSendState::Signed(SignedSend {
+                state: SignedState::Confirming,
+                version,
+            }) if version.txid == prepared.txid
+        ));
+        assert_eq!(node.fake().direct_broadcasts, []);
+
+        let mut events = healthy_kv.onchain_sends.attach_events();
+        let held = block_on(healthy_kv.lock_onchain_send(ID, patience())).unwrap();
+        let (settled_send, settled_view) = block_on(healthy_kv.settled_onchain_send(&held, &node))
+            .unwrap()
+            .unwrap();
+        drop(held);
+        let settled = settled_send.payment(ID, &settled_view);
+        assert!(matches!(
+            settled.state,
+            OnchainSendState::Signed(SignedSend {
+                state: SignedState::Confirming,
+                version,
+            }) if version.txid == prepared.txid
+        ));
+        assert_eq!(node.fake().direct_broadcasts, vec![op_id(ID, 1)]);
+        assert_eq!(read(&healthy_kv, ID).pending_direct_bump(), None);
+        assert_eq!(read(&healthy_kv, ID).latest_direct_bump(), Some(1));
+        assert_eq!(
+            events.try_recv(),
+            Ok(OnchainSendEvent::Confirming {
+                id: ID,
+                txid: prepared.txid,
+            })
+        );
+    }
+
+    #[test]
+    fn bump_onchain_reports_unrecorded_unsettled_and_defers_splice_materialization() {
+        let memory = Arc::new(Memory::default());
+        let seed_kv = interleaved(&memory, usize::MAX);
+        seed_direct_confirming(&seed_kv, 0, 1, 7);
+        let node = FakeNode::over(Ldk::default());
+        let fail_first_write = interleaved(&memory, 0);
+        let err = bump(&fail_first_write, &node, ID, 10).unwrap_err();
+        assert!(matches!(
+            err.reason(),
+            BumpOnchainReason::Unrecorded(KvError::Io { .. })
+        ));
+        assert_eq!(err.kind(), ErrorKind::Internal);
+        assert_eq!(node.fake().direct_bump_asked, []);
+        assert_eq!(read(&seed_kv, ID).pending_direct_bump(), None);
+
+        let memory = Arc::new(Memory::default());
+        let seed_kv = interleaved(&memory, usize::MAX);
+        seed_direct_confirming(&seed_kv, 0, 1, 7);
+        let node = FakeNode::over(Ldk::default());
+        node.set(|fake| fake.direct_bump_answer = DirectBumpAnswer::TooLow(3_000));
+        let fail_second_write = interleaved(&memory, 1);
+        let err = bump(&fail_second_write, &node, ID, 10).unwrap_err();
+        assert!(matches!(
+            err.reason(),
+            BumpOnchainReason::Unsettled {
+                source: SettleError::Kv(KvError::Io { .. }),
+                why,
+            } if matches!(why.as_ref(), BumpOnchainReason::FeeRateBelowMinimum { .. })
+        ));
+        assert_eq!(read(&seed_kv, ID).pending_direct_bump(), Some(1));
+
+        let uid = UserSpliceId(1);
+        let ready_ldk = || Ldk {
+            channels: vec![channel(vec![candidate(uid, negotiated(7))])],
+            rounds: vec![(uid, round(7, Signed))],
+            ..Ldk::default()
+        };
+
+        let memory = Arc::new(Memory::default());
+        let seed_kv = interleaved(&memory, usize::MAX);
+        seed_splice_confirming(&seed_kv, uid, Recorded::Negotiating);
+        let node = FakeNode::over(ready_ldk());
+        let fail_first_write = interleaved(&memory, 0);
+        let err = bump(&fail_first_write, &node, ID, 10).unwrap_err();
+        assert!(matches!(
+            err.reason(),
+            BumpOnchainReason::Unrecorded(KvError::Io { .. })
+        ));
+        assert_eq!(node.fake().bump_asked, []);
+        assert_eq!(read(&seed_kv, ID).recorded, Recorded::Negotiating);
+        assert_eq!(read(&seed_kv, ID).bump_splices(), []);
+
+        let memory = Arc::new(Memory::default());
+        let seed_kv = interleaved(&memory, usize::MAX);
+        seed_splice_confirming(&seed_kv, uid, Recorded::Negotiating);
+        let node = FakeNode::over(ready_ldk());
+        node.set(|fake| fake.bump_answer = SpliceBumpAnswer::FeeRateTooLow(3_000));
+        let fail_second_write = interleaved(&memory, 1);
+        let err = bump(&fail_second_write, &node, ID, 10).unwrap_err();
+        assert!(matches!(
+            err.reason(),
+            BumpOnchainReason::Unsettled {
+                source: SettleError::Kv(KvError::Io { .. }),
+                why,
+            } if matches!(why.as_ref(), BumpOnchainReason::FeeRateBelowMinimum { .. })
+        ));
+        assert_eq!(read(&seed_kv, ID).bump_splices().len(), 1);
+
+        let (_, kv) = store();
+        seed_splice_confirming(&kv, uid, Recorded::Negotiating);
+        let mut offline_ch = channel(vec![candidate(uid, negotiated(7))]);
+        offline_ch.is_usable = false;
+        let offline = FakeNode::over(Ldk {
+            channels: vec![offline_ch],
+            rounds: vec![(uid, round(7, Signed))],
+            ..Ldk::default()
+        });
+        assert!(matches!(
+            bump(&kv, &offline, ID, 10).unwrap_err().reason(),
+            BumpOnchainReason::Offline
+        ));
+        assert_eq!(read(&kv, ID).recorded, Recorded::Negotiating);
+
+        let no_cand = FakeNode::over(Ldk {
+            channels: vec![usable_channel()],
+            rounds: vec![(uid, round(7, Signed))],
+            ..Ldk::default()
+        });
+        assert!(matches!(
+            bump(&kv, &no_cand, ID, 10).unwrap_err().reason(),
+            BumpOnchainReason::NotBumpable { .. }
+        ));
+        assert_eq!(read(&kv, ID).recorded, Recorded::Negotiating);
+
+        assert!(matches!(
+            bump(&kv, &FakeNode::over(ready_ldk()), ID, u64::MAX)
+                .unwrap_err()
+                .reason(),
+            BumpOnchainReason::InsufficientFunds { .. }
+        ));
+        assert_eq!(read(&kv, ID).recorded, Recorded::Negotiating);
     }
 }

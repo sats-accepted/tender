@@ -11,11 +11,12 @@ use serde_json::{Value, json};
 use tender_api::{
     Address, Balance, Changed, Channel, ChannelState, Channels, Commitments, EVENT_INVOICE_EXPIRED,
     EVENT_INVOICE_PAID, EVENT_INVOICE_PAYMENT_FAILED, EVENT_LAGGED, EVENT_NAMES,
-    EVENT_ONCHAIN_PAYMENT_CONFIRMED, EVENT_ONCHAIN_PAYMENT_CONFIRMING,
-    EVENT_ONCHAIN_PAYMENT_CONFLICTED, EVENT_ONCHAIN_PAYMENT_FAILED, EVENT_ONCHAIN_RECEIVED,
-    EVENT_PAYMENT_FAILED, EVENT_PAYMENT_SUCCEEDED, EVENT_SPLICE_IN_CONFIRMED,
-    EVENT_SPLICE_IN_FAILED, EVENT_SPLICE_IN_HELD, EVENT_SPLICE_IN_STARTED, Failure, Fee, HeldPart,
-    Invoice, InvoiceState, Lagged, MsatString, Node, Payment, PaymentState, PendingPart,
+    EVENT_ONCHAIN_PAYMENT_BUMP_FAILED, EVENT_ONCHAIN_PAYMENT_CONFIRMED,
+    EVENT_ONCHAIN_PAYMENT_CONFIRMING, EVENT_ONCHAIN_PAYMENT_CONFLICTED,
+    EVENT_ONCHAIN_PAYMENT_FAILED, EVENT_ONCHAIN_RECEIVED, EVENT_PAYMENT_FAILED,
+    EVENT_PAYMENT_SUCCEEDED, EVENT_SPLICE_IN_CONFIRMED, EVENT_SPLICE_IN_FAILED,
+    EVENT_SPLICE_IN_HELD, EVENT_SPLICE_IN_STARTED, Failure, Fee, HeldPart, Invoice, InvoiceState,
+    Lagged, MsatString, Node, Payment, PaymentState, PendingPart,
 };
 use tender_core::amount::Msat;
 
@@ -398,6 +399,9 @@ fn event_data(name: &str) -> Value {
         EVENT_INVOICE_EXPIRED | EVENT_INVOICE_PAID => json!(changed(invoice)),
         EVENT_INVOICE_PAYMENT_FAILED => json!(with_failure(invoice, overcharged())),
         EVENT_LAGGED => json!(Lagged { missed: 3 }),
+        EVENT_ONCHAIN_PAYMENT_BUMP_FAILED => {
+            json!(with_failure(onchain_payment, plain("fee_rate_too_low")))
+        }
         EVENT_ONCHAIN_PAYMENT_CONFIRMED
         | EVENT_ONCHAIN_PAYMENT_CONFIRMING
         | EVENT_ONCHAIN_PAYMENT_CONFLICTED => json!(changed(onchain_payment)),

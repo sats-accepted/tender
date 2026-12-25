@@ -11,11 +11,12 @@ use futures_util::stream;
 use serde::Serialize;
 use tender_api::{
     Changed, EVENT_INVOICE_EXPIRED, EVENT_INVOICE_PAID, EVENT_INVOICE_PAYMENT_FAILED, EVENT_LAGGED,
-    EVENT_ONCHAIN_PAYMENT_CONFIRMED, EVENT_ONCHAIN_PAYMENT_CONFIRMING,
-    EVENT_ONCHAIN_PAYMENT_CONFLICTED, EVENT_ONCHAIN_PAYMENT_FAILED, EVENT_ONCHAIN_RECEIVED,
-    EVENT_PAYMENT_FAILED, EVENT_PAYMENT_SUCCEEDED, EVENT_SPLICE_IN_CONFIRMED,
-    EVENT_SPLICE_IN_FAILED, EVENT_SPLICE_IN_HELD, EVENT_SPLICE_IN_STARTED, Failure,
-    HeldPart as WireHeldPart, Lagged, MsatString, ProblemDetails,
+    EVENT_ONCHAIN_PAYMENT_BUMP_FAILED, EVENT_ONCHAIN_PAYMENT_CONFIRMED,
+    EVENT_ONCHAIN_PAYMENT_CONFIRMING, EVENT_ONCHAIN_PAYMENT_CONFLICTED,
+    EVENT_ONCHAIN_PAYMENT_FAILED, EVENT_ONCHAIN_RECEIVED, EVENT_PAYMENT_FAILED,
+    EVENT_PAYMENT_SUCCEEDED, EVENT_SPLICE_IN_CONFIRMED, EVENT_SPLICE_IN_FAILED,
+    EVENT_SPLICE_IN_HELD, EVENT_SPLICE_IN_STARTED, Failure, HeldPart as WireHeldPart, Lagged,
+    MsatString, ProblemDetails,
 };
 use tender_node::{
     FailedBack, HeldPart, Next, OnchainSendFailure, Reason, SpliceInFailure, Subscription,
@@ -105,6 +106,13 @@ fn named(event: WalletEvent) -> (&'static str, Changed) {
         WalletEvent::InvoiceExpired { payment_hash } => (
             EVENT_INVOICE_EXPIRED,
             changed(invoices::path_of(payment_hash), None),
+        ),
+        WalletEvent::OnchainPaymentBumpFailed { id, reason } => (
+            EVENT_ONCHAIN_PAYMENT_BUMP_FAILED,
+            changed(
+                onchain_payments::path_of(id),
+                Some(onchain_send_failure_wire(reason)),
+            ),
         ),
         WalletEvent::OnchainPaymentConfirmed { id, .. } => (
             EVENT_ONCHAIN_PAYMENT_CONFIRMED,
@@ -226,9 +234,10 @@ fn streamed<S: Source + Send + 'static>(
             description = "Server-Sent Events: invoice_paid, invoice_expired, invoice_payment_failed, \
                            payment_succeeded, payment_failed, onchain_received, splice_in_started, \
                            splice_in_held, splice_in_confirmed, splice_in_failed, \
-                           onchain_payment_confirming, onchain_payment_confirmed, \
-                           onchain_payment_conflicted and onchain_payment_failed, each with a \
-                           Changed as its data, and lagged, with a Lagged, before the stream ends",
+                           onchain_payment_bump_failed, onchain_payment_confirming, \
+                           onchain_payment_confirmed, onchain_payment_conflicted and \
+                           onchain_payment_failed, each with a Changed as its data, and lagged, \
+                           with a Lagged, before the stream ends",
             content_type = "text/event-stream",
             body = String,
         ),
@@ -363,6 +372,18 @@ mod tests {
             serde_json::json!({
                 "path": path,
                 "failure": {"reason": "peer_disconnected"}
+            })
+        );
+        let (name, data) = json(WalletEvent::OnchainPaymentBumpFailed {
+            id,
+            reason: OnchainSendFailure::FeeRateTooLow,
+        });
+        assert_eq!(name, "onchain_payment_bump_failed");
+        assert_eq!(
+            data,
+            serde_json::json!({
+                "path": path,
+                "failure": {"reason": "fee_rate_too_low"}
             })
         );
     }

@@ -117,6 +117,7 @@ test("every event but lagged has its own label, and a name without one shows as 
     invoice_expired: "Invoice expired",
     invoice_paid: "Invoice paid",
     invoice_payment_failed: "A payment to an invoice failed",
+    onchain_payment_bump_failed: "On-chain payment bump failed",
     onchain_payment_confirmed: "On-chain payment confirmed",
     onchain_payment_confirming: "On-chain payment confirming",
     onchain_payment_conflicted: "On-chain payment conflicted",

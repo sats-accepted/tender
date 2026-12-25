@@ -83,7 +83,9 @@ pub use settings::{
 use slot::SpliceSlot;
 use splice_in::{SpliceInConfig, SpliceInEvent};
 pub use splice_in::{SpliceInError, SpliceInFailure};
-pub use splice_out::{DuplicateSend, OnchainSendError, OnchainSendReason};
+pub use splice_out::{
+    BumpOnchainError, BumpOnchainReason, DuplicateSend, OnchainSendError, OnchainSendReason,
+};
 pub use status::{GraphSize, StatusError, SyncTimes, WalletStatus};
 pub use store_mode::{StoreBackend, StoreModeError, StoreModeParseError, StoreModeState};
 pub use tender_core::amount::{Msat, NotMsat, Ppm, Sat};
@@ -3324,7 +3326,7 @@ mod tests {
             read(kv::ONCHAIN_PAYMENTS_SECONDARY, &unreadable.to_string()),
             [0]
         );
-        assert_eq!(read(kv::META_SECONDARY, kv::SCHEMA_VERSION_KEY), schema(3));
+        assert_eq!(read(kv::META_SECONDARY, kv::SCHEMA_VERSION_KEY), schema(4));
     }
 
     #[test]

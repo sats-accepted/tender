@@ -36,6 +36,7 @@ fn seen_invoice(event: WalletEvent, payment_hash: PaymentHash) -> Seen<FailedBac
         WalletEvent::PaymentReceived { payment_hash: hash } if hash == payment_hash => Seen::Ending,
         WalletEvent::FailedBack { .. }
         | WalletEvent::InvoiceExpired { .. }
+        | WalletEvent::OnchainPaymentBumpFailed { .. }
         | WalletEvent::OnchainPaymentConfirmed { .. }
         | WalletEvent::OnchainPaymentConfirming { .. }
         | WalletEvent::OnchainPaymentConflicted { .. }
@@ -63,6 +64,7 @@ fn seen_send(event: WalletEvent, payment_hash: PaymentHash) -> Seen<Infallible, 
         }
         WalletEvent::FailedBack { .. }
         | WalletEvent::InvoiceExpired { .. }
+        | WalletEvent::OnchainPaymentBumpFailed { .. }
         | WalletEvent::OnchainPaymentConfirmed { .. }
         | WalletEvent::OnchainPaymentConfirming { .. }
         | WalletEvent::OnchainPaymentConflicted { .. }

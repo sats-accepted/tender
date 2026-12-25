@@ -1018,26 +1018,32 @@ can already read the deposit and raise its `splice_in_held` or
 ## Evidence
 
 Read on 2026-12-04 at rust-lightning `1040fee89`, LDK Node `ed9f725`, LDK
-Server `86a22ab`, and checked on 2026-12-05 at the pins of spec 00,
-rust-lightning `d94367cbb`, LDK Node `681da29` and LDK Server `ba5c446`,
-whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
-3.2.0. The receivers' answers to a refused `tx_init_rbf` were read on
-2026-12-08 at the same revisions, and external splice-out tracking on
-2026-12-11 at LDK Node `21aee69`.
+Server `86a22ab`, checked on 2026-12-05 at rust-lightning `d94367cbb`, LDK Node
+`681da29` and LDK Server `ba5c446` (with the receivers' answers to a refused
+`tx_init_rbf` read on 2026-12-08 at the same revisions, and external splice-out
+tracking read on 2026-12-11 at LDK Node `21aee69`), and re-verified on
+2026-12-25 at the current pins of spec 00: wallet rust-lightning `b050555cf`,
+LDK Node `a56fe9d`, `bdk_wallet` 3.2.0, bdk `1028b3f`, and LSP LDK Server
+`3c4a656` (pinning LDK Node `8902f23` and rust-lightning `8653ce2e1`), whose
+line numbers are given below; bolts master `191462825`.
 
-- rust-lightning refuses to RBF a splice on a channel whose own
-  `minimum_depth` is 0 ("has option_zeroconf, cannot RBF"), or when either
-  splice depth is 0 (`is_rbf_compatible`,
-  `lightning/src/ln/channel.rs:13599-13615`). Both the sender
-  (`can_initiate_rbf`, 13652) and the receiver (`validate_tx_init_rbf`,
-  14393) check it, and the receiver answers a `tx_init_rbf` this check
-  refuses with `tx_abort`, keeping the channel (`RbfUnavailable`,
-  14425-14426). The commit that added the splice-depth check (`ed992d1e0`,
-  in `v0.3-rc4`) gives its reason: "Any zero-conf setting ... still does,
-  since a funding scope may then be considered locked in before its
-  transaction confirms". Inference: the LSP's zero-conf open, and its outbound depth of
-  0, keep every splice on the channel from being bumped, whatever the
-  wallet sets.
+- Upstream rust-lightning (`v0.3-rc4`, commit `ed992d1e0`) refused to RBF a
+  splice on a channel whose own `minimum_depth` is 0 or when either splice
+  depth is 0, stating: "Any zero-conf setting ... still does, since a funding
+  scope may then be considered locked in before its transaction confirms".
+  Re-verified on 2026-12-25 at the pinned fork `b050555cf`: `is_rbf_compatible`
+  (`lightning/src/ln/channel.rs:13733-13754`) refuses RBF only when the channel
+  type requires `option_zeroconf`
+  (`self.funding.get_channel_type().requires_zero_conf()`) or when any
+  negotiated splice candidate has effective `minimum_depth == 0`. Both the
+  sender (`can_initiate_rbf`, `channel.rs:13796-13803`, which also checks
+  `rbf_would_join_counterparty_splice`) and the receiver
+  (`validate_tx_init_rbf`, `channel.rs:14549-14615`) check `is_rbf_compatible`,
+  and the receiver answers a refused `tx_init_rbf` with `tx_abort`, keeping the
+  channel (`RbfUnavailable`, `channel.rs:14582`). Inference: on a channel
+  opened at zero confirmations without the `option_zeroconf` channel type, a
+  splice whose effective depth is nonzero at both ends (such as one the wallet
+  contributes to) can be RBFed, while a zero-conf LSP-only buy splice cannot.
 - BOLT 2, "The `tx_init_rbf` Message": "MUST NOT send `tx_init_rbf` if it
   has previously sent `splice_locked`" and "MUST NOT send `tx_init_rbf` if
   `option_zeroconf` has been negotiated". The rationale: "Since splice
@@ -1049,7 +1055,7 @@ whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
   `error` and fail the channel". BOLT 9 lists `option_zeroconf` (bits
   50/51) as "Understands zeroconf channel types", in contexts `INT`.
   rust-lightning sets it only as optional in its init features
-  (`lightning/src/ln/channelmanager.rs:18709`), and LDK proposes no channel
+  (`lightning/src/ln/channelmanager.rs:18831`), and LDK proposes no channel
   type with it. Inference: the channel type does not include
   `option_zeroconf`, and the per-splice rule keeps the rationale, as
   a splice is bumped only while no `splice_locked` has been sent for it. On
@@ -1057,19 +1063,26 @@ whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
   departs from the text (Open Questions).
 - A node's depth for a splice is the larger of its own settings that
   apply: its outbound depth if it contributes inputs or outputs, its inbound
-  depth if the peer does (`splice_minimum_depth`, `channel.rs:5194-5203`).
+  depth if the peer does (`splice_minimum_depth`,
+  `lightning/src/ln/channel.rs:5230-5239`).
   Each end uses only its own settings. A side contributes if it adds inputs other than
   the shared one, or outputs, the shared output counting for the initiator
   (`has_local_contribution` and `has_remote_contribution`,
-  `lightning/src/ln/interactivetxs.rs:678-721`, 2099-2104). Inference: a
+  `lightning/src/ln/interactivetxs.rs:689-732`, 2110-2115). Inference: a
   pure splice-out contributes an output, so the LSP's inbound depth applies
   to it.
 - `funding_contributed` queues a contribution while the channel is busy
-  (`channel.rs:13741-13862`). An acceptor with a queued contribution merges
-  it into the peer's `splice_init` (`resolve_queued_contribution`, 14255;
-  `splice_init`, 14296-14348), and answers with
+  (`channel.rs:13891-14032`). An acceptor with a queued contribution merges
+  it into the peer's `splice_init` (`resolve_queued_contribution`, 14405-14450;
+  `splice_init`, 14452-14546), and answers with
   `Abort(FeeRateTooHigh)` when the peer's rate is over the queued
-  contribution's maximum (14271-14277).
+  contribution's maximum (14431-14432). Re-verified on 2026-12-25 at
+  rust-lightning `b050555cf`: when
+  `ChannelConfig::contribute_only_to_own_splices` is set
+  (`channel.rs:14421-14425`), `resolve_queued_contribution` returns
+  `Ok((None, spliceable_balance))` on a fresh counterparty splice or a
+  counterparty-only RBF, so the queued contribution neither merges into nor
+  aborts the peer's splice.
 - BOLT 2, Quiescence, Rationale: "If both sides send `stfu` simultaneously,
   they will both set `initiator` to `1`, in which case the 'initiator' is
   arbitrarily considered to be the channel funder (the sender of
@@ -1077,45 +1090,56 @@ whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
 - `splice_init` carries `funding_contribution_satoshis`,
   `funding_feerate_per_kw`, `locktime`, `funding_pubkey` and
   `require_confirmed_inputs`, and no depth (`lightning/src/ln/msgs.rs:453-467`;
-  `splice_ack`, 469-483). Read on 2026-12-24 at rust-lightning `b050555cf`:
+  `splice_ack`, 473-483). Re-verified on 2026-12-25 at rust-lightning `b050555cf`:
   the rate is a `u32` in sat/kWu, and LDK casts the contribution's rate to it
   with `as u32`, unchecked (`lightning/src/ln/channel.rs:15875`).
-- The LSP's LDK Node serves no LSPS2 buy on a channel with a client splice
-  pending. It leaves the buy listed "to be served once the channel is free"
-  (`src/liquidity/service/lsps2.rs:1416-1464`), serves it on `ChannelReady`
-  (`src/event.rs:2593-2604`), and fails it once its `valid_until` passes, if
-  its HTLC has not been failed back first (below).
-- LDK Node splices with `splice_in`, `splice_in_with_all`, `splice_out` and
-  `splice_out_max`, and bumps with `bump_channel_funding_fee`
-  (`src/lib.rs:2227, 2267, 2304, 2352, 2477`). It fails each with the
-  fieldless `Error::ChannelSplicingFailed`. It bids the `ChannelFunding`
-  estimate, a 12-block target (`src/fee_estimator.rs:102`), and caps the
-  negotiated rate at 1.5 times it (`max_funding_feerate`, 182-185). Neither
-  the estimate nor the most a splice-out can send (`max_splice_out_output`,
-  `src/lib.rs:2988-3003`) is public.
-- `splice_in_with_all` spends every confirmed coin in full with no change
-  output, and refuses when they come to less than the dust limit over the
-  anchor reserve (`src/lib.rs:2074-2160`). The anchor reserve is 0 for a
-  trusted peer (3138-3155). Its coins come from
-  `list_confirmed_funding_inputs`, which skips locked and unconfirmed coins
-  (`src/wallet/mod.rs:2433-2454`).
+- The LSP's LDK Node (re-verified on 2026-12-25 at `8902f23` via LDK Server
+  `3c4a656`) serves no LSPS2 buy on a channel with a client splice pending. It
+  leaves the buy listed "to be served once the channel is free"
+  (`src/liquidity/service/lsps2.rs:1432-1480`, comment at `:1448`), serves it
+  on `ChannelReady` (`src/event.rs:2754-2766`), and fails it once its
+  `valid_until` passes, if its HTLC has not been failed back first (below).
+- Re-verified on 2026-12-25 at LDK Node `a56fe9d`: upstream splicing uses
+  `splice_in` (`src/lib.rs:2455`), `splice_in_with_all` (`:2509`),
+  `splice_out` (`:2624`), `splice_out_max` (`:2681`), and
+  `bump_channel_funding_fee` (`:2986`); upstream failed each with the fieldless
+  `Error::ChannelSplicingFailed` and kept both the funding estimate and
+  `max_splice_out_output` (`src/lib.rs:3867-3882`) private. The fork at
+  `a56fe9d` adds `splice_in_with_inputs` (`:2546`) and `bump_splice_out_fee`
+  (`:3130`), exposes `Node::funding_fee_rate` (`src/lib.rs:2424`, returning the
+  `ChannelFunding` 12-block estimate at `src/fee_estimator.rs:102`; default
+  max negotiated rate 1.5 times it via `max_funding_feerate` at
+  `src/fee_estimator.rs:182-185`, overridable via `max_fee_rate`) and
+  `Node::max_splice_out_amount` (`src/lib.rs:2937`), returns
+  `SpliceContribution` / `SpliceBumpOutcome`, and surfaces typed errors
+  (`InsufficientFunds`, `InvalidOutpoint`, `SpliceContributionMismatch`,
+  `InvalidFeeRate`, `FailStopped`) alongside `Error::ChannelSplicingFailed`.
+- Re-verified on 2026-12-25 at LDK Node `a56fe9d`:
+  `build_splice_in_with_all_contribution` (`src/lib.rs:2380-2420`, via
+  `splice_in_with_all` at `:2509`) spends confirmed coins minus
+  `excluded_outpoints` in full with no change output, and refuses with
+  `Error::InsufficientFunds` when value added is below `DUST_LIMIT_SATS` after
+  the anchor reserve. The anchor reserve is 0 for peers in
+  `trusted_peers_no_reserve` (`total_anchor_channels_reserve_sats`,
+  `src/lib.rs:4201-4218`). Its coins come from `list_confirmed_funding_inputs`,
+  which skips locked and unconfirmed coins (`src/wallet/mod.rs:3077-3130`).
 - LDK charges a splice's initiator the common fields (42 WU,
   `TX_COMMON_FIELDS_WEIGHT`, `lightning/src/ln/interactivetxs.rs:58`), the
   new P2WSH funding output (172 WU) and the input spending the old funding
   (384 WU with its 2-of-2 witness), beside its own inputs
-  (`estimate_transaction_fee`, `lightning/src/ln/funding.rs:482-525`;
-  constants at `lightning/src/ln/chan_utils.rs:115-149`). LDK Node's
-  on-chain wallet is BIP 84, P2WPKH (`src/builder.rs:1801-1807`), an input
-  of 272 WU. Inference: a single-coin splice-in is 870 WU, about 218 vB;
-  each further coin adds about 68 vB.
-- Read on 2026-12-22 at rust-lightning `9eddac4ff`: `grind_signatures` is
-  a default feature (`lightning/Cargo.toml:34-36`), which LDK Node's
-  dependency keeps (`Cargo.toml:85` at LDK Node `45974b5`). It takes 1 WU
-  off each P2WPKH input's witness (`lightning/src/util/wallet_utils.rs:215-220`)
-  and off the input spending the old funding
-  (`lightning/src/ln/funding.rs:519-526`), so LDK prices a single-coin
-  splice-in at 868 WU: 220 sat at 253 sat/kWu, where the 870 WU above gives
-  221 sat.
+  (`estimate_transaction_fee`, `lightning/src/ln/funding.rs:482-530`;
+  constants at `lightning/src/ln/chan_utils.rs:115-150`). LDK Node's
+  on-chain wallet is BIP 84, P2WPKH (`src/builder.rs:2034-2046` at `a56fe9d`),
+  an input of 272 WU. Inference: a single-coin splice-in is 870 WU, about
+  218 vB; each further coin adds about 68 vB.
+- Re-verified on 2026-12-25 at rust-lightning `b050555cf` and LDK Node
+  `a56fe9d`: `grind_signatures` is a default feature
+  (`lightning/Cargo.toml:34-36`), which LDK Node's dependency keeps
+  (`Cargo.toml:85`). It takes 1 WU off each P2WPKH input's witness
+  (`lightning/src/util/wallet_utils.rs:215-221`) and off the input spending
+  the old funding (`lightning/src/ln/funding.rs:519-526`), so LDK prices a
+  single-coin splice-in at 868 WU: 220 sat at 253 sat/kWu, where the 870 WU
+  above gives 221 sat.
 - lightning-kmp splices in every deeply confirmed coin that is not dust
   (`blockchain/electrum/SwapInManager.kt:38-51`), prices the splice at the
   funding feerate, and refuses it if the fee is over `maxRelativeFeeBasisPoints`
@@ -1132,26 +1156,27 @@ whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
   Over the three years from 2023-12-04 its median was 3, its 90th
   percentile 29 and its 95th 57 sat/vB, and it was above 25 sat/vB in
   11.5% of windows and above 50 in 6.1%.
-- LDK Node's direct on-chain sends take an optional rate:
-  `send_to_address`, `send_all_to_address` and `bump_fee_rbf`
-  (`src/payment/onchain.rs:75, 101, 134`). Their new address is `new_address`
-  (60).
-- The most a splice-out can send keeps the channel at
-  `MIN_CHANNEL_VALUE_SATOSHIS` (1,000; `lightning/src/ln/channel.rs:1044`)
-  and a commitment output. On a zero-reserve channel it holds no reserve
-  back (`get_next_splice_out_maximum_sat`,
-  `lightning/src/sign/tx_builder.rs:359-482`, the branch at 434-437). A
-  splice keeps the channel's zero reserve (`channel.rs:2954-2962`).
+- Re-verified on 2026-12-25 at LDK Node `a56fe9d`: direct on-chain sends take
+  an optional rate: `send_to_address`, `send_all_to_address` and `bump_fee_rbf`
+  (`src/payment/onchain.rs:344, 381, 455`). Their new address is `new_address`
+  (`:186`).
+- Re-verified on 2026-12-25 at rust-lightning `b050555cf`: the most a
+  splice-out can send keeps the channel at `MIN_CHANNEL_VALUE_SATOSHIS` (1,000;
+  `lightning/src/ln/channel.rs:1055`) and a commitment output. On a
+  zero-reserve channel it holds no reserve back
+  (`get_next_splice_out_maximum_sat`, `lightning/src/sign/tx_builder.rs:359-482`,
+  the branch at 430-436). A splice keeps the channel's zero reserve
+  (`channel.rs:2983-2990`).
 - `ChannelDetails::next_outbound_htlc_limit_msat` is "the available
   outbound capacity for sending a single HTLC"
-  (`lightning/src/ln/channel_state.rs:422-429`). LDK bounds it by the
+  (`lightning/src/ln/channel_state.rs:431-438`). LDK bounds it by the
   peer's `max_htlc_value_in_flight_msat` less the outbound HTLCs already in
-  flight (`lightning/src/sign/tx_builder.rs:769-774`), which the fork
+  flight (`lightning/src/sign/tx_builder.rs:797-802`), which the fork
   caps at each funding's value (spec 00, Evidence). LDK's router takes that limit as the
   first hop's exact liquidity (`CandidateRouteHop::effective_capacity`,
-  `lightning/src/routing/router.rs:1937-1939`). Inference: no route it
+  `lightning/src/routing/router.rs:1935-1939`). Inference: no route it
   finds offers an HTLC over it.
-- Read on 2026-12-23 at rust-lightning `b050555cf`: that limit is the
+- Re-verified on 2026-12-25 at rust-lightning `b050555cf`: that limit is the
   wallet's balance less its outbound HTLCs and the reserve the peer asks of
   it, less any commitment fee it must leave room for, then lowered by the
   dust exposure limit and the peer's in-flight cap, and zero while the peer's
@@ -1164,130 +1189,149 @@ whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
   hop's limit (`lightning/src/routing/router.rs:3012-3019`, `:3699-3710`).
   Inference: the limit bounds the whole payment, not each part.
 - rust-lightning's cooperative close takes the fee from the funder's output
-  (`build_closing_transaction`, `channel.rs:8042-8060`).
+  (`build_closing_transaction`, `channel.rs:8138-8160` at `b050555cf`).
   `closing_complete`, the simple close in which "the node sending
   `closing_complete` ('the closer') pays the fees" (BOLT 3), appears in
   `msgs.rs` and `peer_handler.rs` but in no channel code.
-- A splice transaction is version 2 (`lightning/src/ln/interactivetxs.rs:323`).
-  BIP 431, rule 2: "Any TRUC transaction's unconfirmed ancestors must all be
-  TRUC". `validate_splice_init` checks no floor on the initiator's fee rate
-  (read through, `channel.rs`; inference from its absence).
-- LDK Node raises `SpliceNegotiated` and `SpliceNegotiationFailed`, the
-  latter with an optional `SpliceFailureReason` and the `SpliceParameters`
-  it tried (`src/event.rs:136-172, 232, 488, 505`). The fork's per-attempt
-  `user_splice_id` reaches LDK Node's handlers, not its caller
-  (`event.rs:3252`). LDK Node's `ChannelDetails` (`src/types.rs:458`) has no
-  `splice_details`, which rust-lightning's has (`SpliceDetails`,
-  `lightning/src/ln/channel_state.rs:536, 747-774`).
-- LDK Node applies each on-chain sync with `bdk_wallet`'s events helper, and
-  turns its `WalletEvent`s (`TxConfirmed`, `TxUnconfirmed`, `TxReplaced`,
-  `TxDropped`, `ChainTipChanged`; `bdk_wallet` `src/wallet/event.rs`) into
-  payment-store updates, with no `Event` to its caller
-  (`src/wallet/mod.rs:533-560`, 742-800). ldk-node#448 (draft) proposes
-  `OnchainPaymentReceived` and `OnchainPaymentSuccessful`, raised only after
-  `ANTI_REORG_DELAY`. Inference: too late to start a splice-in on the first
-  confirmation.
-- LDK Node's `interactive_funding_figures` skips any splice round whose
-  `onchain_payment_fields` move zero wallet funds, such as a splice-out to
-  an external address (`src/wallet/mod.rs:3046-3058` at `21aee69`;
-  ldk-node#930 notes external splice-outs leave no payment record), and
+- A splice transaction is version 2 (`lightning/src/ln/interactivetxs.rs:334`
+  at `b050555cf`). BIP 431, rule 2: "Any TRUC transaction's unconfirmed
+  ancestors must all be TRUC". `validate_splice_init` checks no floor on the
+  initiator's fee rate (read through, `channel.rs:14291-14328`; inference from
+  its absence).
+- Re-verified on 2026-12-25 at LDK Node `a56fe9d` and rust-lightning
+  `b050555cf`: LDK Node raises `Event::SpliceNegotiated`
+  (`src/event.rs:501-517`) and `Event::SpliceNegotiationFailed`
+  (`src/event.rs:531-554`), carrying an optional `SpliceFailureReason`
+  (`:145-182`), `SpliceParameters` (`:241-265`), and
+  `user_splice_id: Option<UserSpliceId>` (exposing the per-attempt id to
+  callers). LDK Node's `ChannelDetails` (`src/types.rs:496`, field
+  `splice_details` at `:689`) exposes `SpliceDetails` (`src/types.rs:696-710`),
+  wrapping rust-lightning's `SpliceDetails`
+  (`lightning/src/ln/channel_state.rs:545, 756-783`).
+- Upstream LDK Node turned `bdk_wallet`'s `WalletEvent`s (`TxConfirmed`,
+  `TxUnconfirmed`, `TxReplaced`, `TxDropped`, `ChainTipChanged`; `bdk_wallet`
+  `src/wallet/event.rs`) into payment-store updates with no `Event` to its
+  caller, and ldk-node#448 (draft) proposes `OnchainPaymentReceived` and
+  `OnchainPaymentSuccessful`, raised only after `ANTI_REORG_DELAY` (inference:
+  too late to start a splice-in on the first confirmation). Re-verified on
+  2026-12-25 at LDK Node `a56fe9d`: `Wallet::apply_update`
+  (`src/wallet/mod.rs:850-896`) and `update_payment_store`
+  (`src/wallet/mod.rs:1070`) still update the payment store, and when
+  `Config::emit_onchain_wallet_synced_events` (`src/config.rs:467`) is set,
+  `report_sync` (`src/wallet/mod.rs:390-398`, called at `:879`) emits
+  `Event::OnchainWalletSynced` on each sync that changes transactions or the
+  chain tip.
+- Re-verified on 2026-12-25 at LDK Node `a56fe9d` and rust-lightning
+  `b050555cf`: LDK Node's `interactive_funding_figures` skips any splice round
+  whose `onchain_payment_fields` move zero wallet funds, such as a splice-out
+  to an external address (`src/wallet/mod.rs:4626-4642`; ldk-node#930 notes
+  external splice-outs leave no payment record), and
   `get_incremental_sync_request` syncs only the on-chain wallet's revealed
-  scripts (`start_sync_with_revealed_spks`, `src/wallet/mod.rs:500-502`).
+  scripts (`start_sync_with_revealed_spks`, `src/wallet/mod.rs:821-823`).
   `ChannelDetails::confirmations` reports confirmations for the channel's
-  current funding only (`lightning/src/ln/channel_state.rs:648` at
-  `d94367cbb`), and `ChannelManager::list_channels` returns open channels
-  only (`lightning/src/ln/channelmanager.rs:4336-4338` at `d94367cbb`,
-  wrapped by `Node::list_channels` at `src/lib.rs:1451-1457` at `21aee69`).
-  Inference: BDK never observes an external splice-out, and once a later
-  splice locks or the channel closes, `ChannelDetails` no longer reports it
-  either, leaving no source for confirmations, conflicts or reorgs unless
-  LDK Node tracks the splice-out across later splices and channel closes.
+  current funding only (`lightning/src/ln/channel_state.rs:657`), and
+  `ChannelManager::list_channels` returns open channels only
+  (`lightning/src/ln/channelmanager.rs:4369-4371`, wrapped by
+  `Node::list_channels` at `src/lib.rs:1516-1522`). Inference: BDK never
+  observes an external splice-out, and once a later splice locks or the channel
+  closes, `ChannelDetails` no longer reports it either, leaving no source for
+  confirmations, conflicts or reorgs unless LDK Node tracks the splice-out
+  across later splices and channel closes.
 - LDK floors every fee estimate at `FEERATE_FLOOR_SATS_PER_KW`, 253
-  (`lightning/src/chain/chaininterface.rs:373-389`).
+  (`lightning/src/chain/chaininterface.rs:373-390`, re-verified 2026-12-25 at
+  `b050555cf`).
 - LDK Node reads its fee estimates once as it starts (`initialize_wallets`,
-  `src/chain/mod.rs:355-362`), then again on each tick of its background
-  sync loop's fee interval (463-470, 493-495), every
-  `fee_rate_cache_update_interval_secs`: 600 by default
-  (`DEFAULT_FEE_RATE_CACHE_UPDATE_INTERVAL_SECS`, `src/config.rs:32`, 701,
-  718-726), which Tender leaves unset (`esplora_sync_config`,
-  `crates/node/src/lib.rs`). Read on 2026-12-21 at LDK Node `1567da0`.
+  `src/chain/mod.rs:349-375`, fee update at `:359`), then again on each tick
+  of its background sync loop's fee interval (`src/chain/mod.rs:464-471,
+  494-496`), every `fee_rate_cache_update_interval_secs`: 600 by default
+  (`DEFAULT_FEE_RATE_CACHE_UPDATE_INTERVAL_SECS`, `src/config.rs:32, 701,
+  718-728`), which Tender leaves unset (`esplora_sync_config`,
+  `crates/node/src/lib.rs:290`). Re-verified on 2026-12-25 at LDK Node
+  `a56fe9d`.
 - LDK Node applies a sync's update to the wallet (`Wallet::apply_update`,
-  `src/wallet/mod.rs:589-599`) before it queues the sync's
-  `OnchainWalletSynced` event (`report_sync`, 613, 274-282), so the wallet's
-  unspent outputs show the sync before its event is handled. Read on
-  2026-12-21 at LDK Node `1567da0`.
+  `src/wallet/mod.rs:850-872`) before it queues the sync's
+  `OnchainWalletSynced` event (`report_sync`, called at `:879`, defined at
+  `:390-398`), so the wallet's unspent outputs show the sync before its event
+  is handled. Re-verified on 2026-12-25 at LDK Node `a56fe9d`.
 - A channel the client opens is accepted by the LSP's LDK Node
-  (`src/event.rs:2180-2319`), at zero confirmations only through its
-  `ZeroConf` trusted path (2280-2286). The LSPS2 splice depths apply only to
-  LSPS2 client channels, found by their buy (`apply_channel_splice_min_depths`,
-  `src/liquidity/service/lsps2.rs:197-215`). LDK Server keeps an
+  (`OpenChannelRequest`, `src/event.rs:2309-2445`), at zero confirmations only
+  through its `TrustedChannelFeatures::ZeroConf` path (`:2409-2417`). The LSPS2
+  splice settings apply only to LSPS2 client channels
+  (`apply_channel_splice_settings`, `src/liquidity/service/lsps2.rs:228-250`,
+  formerly `apply_channel_splice_min_depths`). LDK Server keeps an
   `anchor_per_channel_reserve_sats` for each anchor channel
-  (`ldk-server/src/util/config.rs:83`).
-- Read on 2026-12-17 at LDK Node `2f5f198` (branch `wallet-0.3`): upstream
-  exposes no UTXO listing, no per-txid status with confirmed conflicts for
-  non-funding sends (`fail_funding_payment_lost_to_conflict` handles only
-  funding records, `ldk-node#1078`; `bump_fee_rbf` keeps the original
-  `PaymentId`), and no maximum direct-send query. The fork adds three methods
-  on `OnchainPayment` (and UniFFI):
-  - `list_unspent` (`src/payment/onchain.rs:109`, `UnspentOutput` at `:27`,
-    `Wallet::list_unspent` at `src/wallet/mod.rs:2511`), returning each
+  (`ldk-server/src/util/config.rs:84`). Re-verified on 2026-12-25 at LSP's LDK
+  Node `8902f23` and LDK Server `3c4a656`.
+- Re-verified on 2026-12-25 at LDK Node `a56fe9d` (originally added at `2f5f198`
+  on branch `wallet-0.3`): upstream exposes no UTXO listing, no per-txid status
+  with confirmed conflicts for non-funding sends
+  (`fail_funding_payment_lost_to_conflict` handles only funding records,
+  `ldk-node#1078`; `bump_fee_rbf` keeps the original `PaymentId`), and no
+  maximum direct-send query. The fork adds three methods on `OnchainPayment`
+  (and UniFFI):
+  - `list_unspent` (`src/payment/onchain.rs:194`, `UnspentOutput` at `:106`,
+    `Wallet::list_unspent` at `src/wallet/mod.rs:2989`), returning each
     unspent output's `OutPoint`, value in satoshis, `ConfirmationStatus` and
     `is_locked`;
-  - `tx_status` (`src/payment/onchain.rs:120`, `OnchainTxStatus` at `:42`,
-    `Wallet::tx_status` at `src/wallet/mod.rs:2535`), returning
+  - `tx_status` (`src/payment/onchain.rs:205`, `OnchainTxStatus` at `:124`,
+    `Wallet::tx_status` at `src/wallet/mod.rs:3015`), returning
     `Unconfirmed`, `Confirmed { height, block_hash, confirmations }` or
     `Conflicted { by, height }` (including conflicts on unconfirmed
     ancestors) from the BDK transaction graph;
-  - `max_send_amount` (`src/payment/onchain.rs:189`, `Wallet::max_send_amount`
-    at `src/wallet/mod.rs:2454`), returning the satoshis `send_all_to_address`
+  - `max_send_amount` (`src/payment/onchain.rs:418`, `Wallet::max_send_amount`
+    at `src/wallet/mod.rs:2926`), returning the satoshis `send_all_to_address`
     would send to an address for the given `retain_reserves` and `fee_rate`
     without modifying wallet state.
-- At LDK Node `cc477bc` (2026-12-17), `OnchainPayment::send_to_address`,
-  `send_all_to_address` and `max_send_amount` take a trailing
-  `min_confirmations: Option<u32>` (`src/payment/onchain.rs:138, 174, 210`;
-  `src/wallet/mod.rs:2461, 2668`), forwarded to `bdk_wallet`'s
-  `TxBuilder::exclude_below_confirmations` (`Some(1)` excludes unconfirmed
-  outputs; `None`/`Some(0)` preserves upstream behavior).
-- Read on 2026-12-18 at LDK Node `cc477bc` and rust-lightning `8653ce2e1`:
-  `Wallet::send_to_address` (`src/wallet/mod.rs:2790-2840`, wrapped by
-  `OnchainPayment::send_to_address` at `src/payment/onchain.rs:87-95,
-  138-152`) and `Wallet::bump_fee_rbf` (`src/wallet/mod.rs:4547-4580`) sign
-  the transaction, persist BDK's changeset and payment store, and immediately
-  call `self.broadcaster.broadcast(tx)` before returning `Txid` to the
-  caller, with no caller-supplied operation ID. `KVStore::write`
-  (`lightning/src/util/persist.rs:289-305`) orders writes per key without a
+- Re-verified on 2026-12-25 at LDK Node `a56fe9d` (originally added at
+  `cc477bc`): `OnchainPayment::send_to_address`, `send_all_to_address` and
+  `max_send_amount` take a trailing `min_confirmations: Option<u32>`
+  (`src/payment/onchain.rs:344, 381, 418`; `prepare_*` variants at
+  `:222, 252, 288`), forwarded to `bdk_wallet`'s
+  `TxBuilder::exclude_below_confirmations` (`src/wallet/mod.rs:2828, 3268,
+  4028`; `Some(1)` excludes unconfirmed outputs; `None`/`Some(0)` preserves
+  upstream behavior).
+- Re-verified on 2026-12-25 at LDK Node `a56fe9d` and rust-lightning
+  `b050555cf`: `Wallet::send_to_address` (`src/wallet/mod.rs:4193-4246`,
+  wrapped by `OnchainPayment::send_to_address_inner` / `send_to_address` at
+  `src/payment/onchain.rs:171-180, 344-360`) and `Wallet::bump_fee_rbf`
+  (`src/wallet/mod.rs:5948-5982`, broadcast at `:5977`) sign the transaction,
+  persist BDK's changeset and payment store, and immediately call
+  `self.broadcaster.broadcast(tx)` before returning `Txid` to the caller, with
+  no caller-supplied operation ID. `KVStore::write`
+  (`lightning/src/util/persist.rs:289-310`) orders writes per key without a
   compare-and-swap primitive, so LDK Node serializes read-modify-write
   transitions under a mutation lock (`DataStore::mutate_with`,
-  `src/data_store.rs:436-476`); Tender requires equivalent per-`id`
+  `src/data_store.rs:495-512`); Tender requires equivalent per-`id`
   serialization on `onchain_payments/<id>`.
-- Read on 2026-12-20 at LDK Node `a85058b`:
+- Re-verified on 2026-12-25 at LDK Node `a56fe9d`:
   `build_splice_in_with_all_contribution` refuses a splice-in with
   `Error::InsufficientFunds` when
   `contribution.value_added().to_sat() < DUST_LIMIT_SATS`
-  (`src/lib.rs:2297-2306`), where `DUST_LIMIT_SATS` is `546`
-  (`src/wallet/mod.rs:119`).
-- Read on 2026-12-20 at LDK Node `c99d02a` (branch `wallet-0.3`) and
-  rust-lightning `5db304c7b`:
-  - `Node::splice_in_with_inputs` (`src/lib.rs:2509`) splices in the exact
+  (`src/lib.rs:2400-2409`), where `DUST_LIMIT_SATS` is `546`
+  (`src/wallet/mod.rs:160`).
+- Re-verified on 2026-12-25 at LDK Node `a56fe9d` (originally added at
+  `c99d02a`) and rust-lightning `b050555cf`:
+  - `Node::splice_in_with_inputs` (`src/lib.rs:2546`) splices in the exact
     `OutPoint`s the caller names with no change output, resolving them via
-    `Wallet::confirmed_funding_inputs_for` (`src/wallet/mod.rs:2823`),
+    `Wallet::confirmed_funding_inputs_for` (`src/wallet/mod.rs:3135`),
     verifying an optional `ExpectedSpliceInContribution`
-    (`src/types.rs:724`, `total_input_sats` and `max_fee_sats`, alongside
+    (`src/types.rs:725`, `total_input_sats` and `max_fee_sats`, alongside
     the resolved fee rate and empty change outputs) in
-    `splice_in_manual_inputs_contribution` (`src/lib.rs:2235-2314`) before locking inputs or calling LDK (refusing
-    with `NodeError::SpliceContributionMismatch` at `src/error.rs:165`
-    without locking any coins), and locking them atomically via
-    `Wallet::lock_unreserved_outpoints` (`src/wallet/mod.rs:2350`), failing
+    `splice_in_manual_inputs_contribution` (`src/lib.rs:2270-2354`) before
+    locking inputs or calling LDK (refusing with
+    `NodeError::SpliceContributionMismatch` at `src/error.rs:165` without
+    locking any coins), and locking them atomically via
+    `Wallet::lock_unreserved_outpoints` (`src/wallet/mod.rs:2652`), failing
     with `NodeError::InvalidOutpoint` (`src/error.rs:163`) if the list is
     empty, has duplicates, or names an unknown, unconfirmed, immature
     coinbase, or locked coin.
-  - `Event::SpliceDiscarded` (`src/event.rs:582`, variant 249 at `:699`;
-    `SpliceDiscardReason` at `src/event.rs:711`: `Abandoned`,
+  - `Event::SpliceDiscarded` (`src/event.rs:598`, variant 249 at `:716`;
+    `SpliceDiscardReason` at `src/event.rs:748`: `Abandoned`,
     `ChannelClosed`, `Conflicted`, `Superseded`) is emitted when LDK Node
     fails or drops a negotiated or signed splice round with a local
     contribution. On an open channel's `DiscardFunding`
-    (`resolve_open_channel_discard_funding`, `src/event.rs:1396`, called at
-    `:3137`), `Abandoned` is emitted only for `FundingInfo::Tx` and
+    (`resolve_open_channel_discard_funding`, `src/event.rs:1722`, called at
+    `:3712`), `Abandoned` is emitted only for `FundingInfo::Tx` and
     `FundingInfo::OutPoint`, not `FundingInfo::Contribution`, because
     rust-lightning queues `DiscardFunding(Contribution)` before
     `SpliceNegotiationFailed`
@@ -1296,24 +1340,24 @@ whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
     `channel_id`, optional `txid`, `reason`, and optional `user_splice_id`
     (persisted on `FundingTxCandidate` at fork TLV `1_000_001`,
     `src/wallet/payment_tracker.rs:48`).
-  - `Node::splice_request_pending` (`src/lib.rs:2533`, callable before
+  - `Node::splice_request_pending` (`src/lib.rs:2576`, callable before
     `Node::start`) forwards to `ChannelManager::splice_request_pending`
     (`lightning/src/ln/channelmanager.rs:5514`), returning true while a
     `user_splice_id` is live in channel state or still has a `ChannelReady`
     or `SpliceNegotiationFailed` event pending inside `ChannelManager`.
-- Read on 2026-12-20 at rust-lightning `9eddac4ff` and LDK Node `e8d139d`
-  (branch `wallet-0.3`):
-  - `UnspentOutput::is_internal` (`src/payment/onchain.rs:38`, populated in
-    `Wallet::list_unspent` at `src/wallet/mod.rs:2738`) reports whether the
+- Re-verified on 2026-12-25 at rust-lightning `b050555cf` and LDK Node
+  `a56fe9d` (originally added at `9eddac4ff` / `e8d139d`):
+  - `UnspentOutput::is_internal` (`src/payment/onchain.rs:117`, populated in
+    `Wallet::list_unspent` at `src/wallet/mod.rs:3003`) reports whether the
     output belongs to BDK's `KeychainKind::Internal` (BDK send change via
-    the internal change descriptor at `src/builder.rs:1889, 1905`,
-    `WalletSource::get_change_script` at `src/wallet/mod.rs:5277`, and
-    `OutputSweeper` sweeps at `src/wallet/mod.rs:5470`) rather
-    than `KeychainKind::External` (`new_address`, cooperative close shutdown
-    scripts, and direct claims).
-  - `Event::OnchainWalletSynced` (`src/event.rs:556`, variant 253 at `:693`)
-    carries `txs: Vec<OnchainSyncedTx>` (optional odd TLV field `5` at `:696`,
-    `OnchainSyncedTx` at `src/event.rs:715`: `txid`, `direction`, and
+    the internal change descriptor at `src/builder.rs:2040, 2056`,
+    `WalletSource::get_change_script` at `src/wallet/mod.rs:6363`, and
+    `OutputSweeper` sweeps via `ChangeDestinationSource::get_change_destination_script`
+    at `src/wallet/mod.rs:6556`) rather than `KeychainKind::External`
+    (`new_address`, cooperative close shutdown scripts, and direct claims).
+  - `Event::OnchainWalletSynced` (`src/event.rs:568`, variant 253 at `:706`)
+    carries `txs: Vec<OnchainSyncedTx>` (optional odd TLV field `5` at `:709`,
+    `OnchainSyncedTx` at `src/event.rs:728`: `txid`, `direction`, and
     `tx_type: Option<TransactionType>`), populated directly from
     `Wallet::update_payment_store` before queueing the sync event so
     callers distinguish external deposits (`Inbound` with `tx_type: None`)
@@ -1321,13 +1365,13 @@ whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
     without scanning `list_payments` or losing RBF-replaced transactions
     that settle and leave the payment tracker in the same sync.
   - `BroadcastPackage::channel_tx_facts` (`src/tx_broadcaster.rs:36`) and
-    `Wallet::record_broadcast_facts` (`src/wallet/mod.rs:344`), called by
-    `ChainSource::continuously_process_broadcast_queue` (`src/chain/mod.rs:658`)
+    `Wallet::record_broadcast_facts` (`src/wallet/mod.rs:460`), called by
+    `ChainSource::continuously_process_broadcast_queue` (`src/chain/mod.rs:659`)
     before network broadcast, record LDK's broadcast `TransactionType` as
     `self_role` facts so monitor claims paying the external destination
     script are classified as `Some(TransactionType::Claim { .. })` on first
     sync rather than waiting for `SpendableOutputs` after `ANTI_REORG_DELAY`.
-    In rust-lightning `9eddac4ff`, `BumpTransactionEventHandler::handle_htlc_resolution`
+    In rust-lightning `b050555cf`, `BumpTransactionEventHandler::handle_htlc_resolution`
     (`lightning/src/events/bump_transaction/mod.rs:793`) tags anchor HTLC
     resolutions as `Claim` and `OnchainTxHandler::transaction_type`
     (`lightning/src/chain/onchaintx.rs:493`, used at `:541, 934, 1152, 1259`)
@@ -1335,7 +1379,7 @@ whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
     maps every broadcast tag directly except `Funding` (which LDK reuses on
     0-conf splice rebroadcasts per `chaininterface.rs:37-42`).
   - `InboundHTLCStateDetails::AwaitingCommitmentToRemoveFulfill`
-    (`rust-lightning` `9eddac4ff` `lightning/src/ln/channel_state.rs:57`,
+    (`rust-lightning` `b050555cf` `lightning/src/ln/channel_state.rs:57`,
     upgradable TLV tag `253` at `:75`; `get_pending_inbound_htlc_details` at
     `lightning/src/ln/channel.rs:6668`) separates holding-cell `ClaimHTLC`
     entries (whose `htlc.state` remains `Committed` and which
@@ -1343,43 +1387,46 @@ whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
     `outbound_capacity_msat`) from `InboundHTLCState::LocalRemoved(Fulfill)`
     (`AwaitingRemoteRevokeToRemoveFulfill`, already added to
     `outbound_capacity_msat` at `channel.rs:5736, 5741-5743, 5782-5785`).
-    Because `ChainMonitor::new_async_beta` (`src/builder.rs:2187`,
+    Because `ChainMonitor::new_async_beta` (`src/builder.rs:2356`,
     `deferred = true`) flushes `PendingMonitorOp::Update` only after
     `ChannelManager` persistence completes
     (`lightning-background-processor/src/lib.rs:1149`), reading open-channel
     `spendable_msat` and `incoming_payment` from the same `ChannelDetails`
     snapshot avoids the monitor-vs-manager double-count window.
-- Read on 2026-12-21 at LDK Node `f8cb7a8` (branch `wallet-0.3`):
+- Re-verified on 2026-12-25 at LDK Node `a56fe9d` and bdk `1028b3f` (originally
+  added at `f8cb7a8`):
   - `ChainSource::continuously_process_broadcast_queue` hands the txids the
     chain source accepted to `Wallet::queue_broadcast_rounds`
-    (`src/chain/mod.rs:627-661`, `src/wallet/mod.rs:455`). One task applies
+    (`src/chain/mod.rs:642-678`, `src/wallet/mod.rs:490`). One task applies
     each in broadcast order as unconfirmed, if it spends a locked outpoint,
     is not yet in the wallet's graph, and is the latest round of a funding
     payment whose `channel_tx_facts` carry this node's share
     (`apply_broadcast_rounds`, `is_latest_own_funding_round`,
-    `src/wallet/mod.rs:497, 558`). A splice's inputs so leave `list_unspent`
+    `src/wallet/mod.rs:532, 593`). A splice's inputs so leave `list_unspent`
     when that task applies it, not at the next on-chain sync. The task waits
     for the wallet's persister, which a sync holds while it applies its
-    update (`src/wallet/mod.rs:830` at `45974b5`), and `ChannelReady` does
-    not wait for the task (`src/event.rs:3365-3421` there). A splice locked
+    update (`src/wallet/mod.rs:853`), and `ChannelReady` does
+    not wait for the task (`src/event.rs:3399-3465`). A splice locked
     at zero confirmations can so lock before its round is applied. The
     wallet's splices lock at one (`outbound_splice_min_depth`,
-    `crates/node/src/lib.rs:197`), which the task is expected to precede
+    `crates/node/src/lib.rs:267`), which the task is expected to precede
     (inference: nothing in the cited code orders the two, so a lock that
     wins anyway is handled as the next bullet says).
   - Until an on-chain sync reports such a round, in the mempool or by its
-    confirmation, `send_to_address`, the drain behind the max-amount queries
-    and channel funding mark its unconfirmed outputs unspendable
-    (`src/wallet/mod.rs:2351, 2801, 3249`); the balance still counts them.
-    A restart rebuilds that set from the facts of the wallet's unconfirmed
-    transactions (`unreported_rounds_at_start`, `src/wallet/mod.rs:276`,
-    called at `src/builder.rs:2105`).
+    confirmation, `create_funding_transaction`, `build_drain_psbt`,
+    `build_and_sign_send_tx` and `prepare_bump_fee_rbf` mark its unconfirmed
+    outputs unspendable (`unreported_round_outputs` callers at
+    `src/wallet/mod.rs:2361, 2821, 3220, 4011`); the balance still counts
+    them. A restart rebuilds that set from the facts of the wallet's
+    unconfirmed transactions (`unreported_rounds_at_start`,
+    `src/wallet/mod.rs:311`, called at `src/builder.rs:2256`).
   - An Esplora sync from a backend that has not seen the round yet, such as
     a load-balanced Esplora whose replicas lag, still evicts it: bdk_esplora
     evicts every expected txid missing from a script's history
     (`crates/esplora/src/async_ext.rs:448-480` at bdk `1028b3f`). Its inputs
     are then listed again, still locked (Failure Modes).
-- Read on 2026-12-24 at LDK Node `a120285`:
+- Re-verified on 2026-12-25 at LDK Node `a56fe9d` and rust-lightning
+  `b050555cf` (originally added at `a120285`):
   - The wallet records who holds each lock it takes for LDK in one store
     key, `input_owners`: a splice's reservation, a signed splice round, a
     channel open it built, or a locked coin whose reason was lost (`Owner`,
@@ -1389,22 +1436,23 @@ whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
     One whose reason was lost (`Unattributed`) retires only on the spend
     (`retires`, `src/wallet/input_owners.rs:489`). The coin is unlocked once
     no owner lists it. Sync's unlock on a confirmed spend skips owned coins
-    (`unlock_confirmed_spends`, `src/wallet/mod.rs:971`). The start works on
+    (`unlock_confirmed_spends`, `src/wallet/mod.rs:994`). The start works on
     the owners the build read, locks every owned coin again and adopts every
     negotiated splice candidate as a round (`sweep_locks_at_start`,
-    `src/wallet/owned_locks.rs:637`).
+    `src/wallet/owned_locks.rs:668`).
   - A splice that locks before its round is applied leaves the round to
     apply if it is still its payment's latest: the lock records the
     promotion and keeps the payment's tracker entry (unit test
-    `a_round_that_locks_before_it_is_applied_is_applied_after`).
+    `a_round_that_locks_before_it_is_applied_is_applied_after`,
+    `src/wallet/mod.rs:16819`).
   - The owners write, the lock write after it and the flush before a
     retirement are armed on the fail-stop cell (`write_owners`,
-    `persist_guarded`, `settle_with`, `src/wallet/owned_locks.rs:226, 262,
-    275`), as is the marker's write (`mark_owners_written`, `:247`); every
-    transition and `begin_selection` (`src/wallet/owned_locks.rs:195`)
+    `persist_guarded`, `settle_with`, `src/wallet/owned_locks.rs:257, 293,
+    306`), as is the marker's write (`mark_owners_written`, `:278`); every
+    transition and `begin_selection` (`src/wallet/owned_locks.rs:226`)
     refuses once it is set.
   - `record_signed_round` records the outputs `sign_owned_inputs`
-    (`src/wallet/mod.rs:3610`) returned as signed (`src/event.rs:3942`, in
+    (`src/wallet/mod.rs:4496`) returned as signed (`src/event.rs:4045`, in
     the `FundingTransactionReadyForSigning` handler), and the start adopts
     every input of a negotiated candidate (`InputOwners::adopt_candidates`,
     `src/wallet/input_owners.rs:431`).
@@ -1414,52 +1462,52 @@ whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
     funding (`SignRefusal::RecordedOtherwise`, `:173`). A coin held for an
     unknown reason is signed only for a round with the same previous funding
     as a round on record that spends it.
-  - `sample_monitor` (`src/wallet/input_owners.rs:796`) reads
+  - `sample_monitor` (`src/wallet/input_owners.rs:805`) reads
     `get_funding_txo`, `get_outputs_to_watch`, then
     `get_funding_txo` again, which take the monitor's lock separately
-    (rust-lightning `9eddac4ff`, `chain/channelmonitor.rs:2151, 2177-2180`),
+    (rust-lightning `b050555cf`, `chain/channelmonitor.rs:2151, 2177-2180`),
     and treats a moved funding as no monitor.
   - `Node::stop` aborts the cancellable background tasks
-    (`StopSequence::run`, `src/lib.rs:3633`), each of which races a
+    (`StopSequence::run`, `src/lib.rs:3956`), each of which races a
     cancellation token, polled first, against its future
     (`src/runtime.rs:141-149`), so the abort drops the future at its
     current await. The broadcast loop, which records an open's broadcast
-    attempt (`src/lib.rs:803-805`, `src/chain/mod.rs:660`), and the LSPS2
+    attempt (`src/lib.rs:810-812`, `src/chain/mod.rs:660`), and the LSPS2
     buy loop, which reserves a splice's inputs and releases or reconciles
-    them when LDK refuses the contribution (`src/lib.rs:1002-1019`,
-    `src/liquidity/service/lsps2.rs:1602-1615`), are spawned cancellable.
+    them when LDK refuses the contribution (`src/lib.rs:1009-1027`,
+    `src/liquidity/service/lsps2.rs:1602-1625`), are spawned cancellable.
     A `FailStopGuard` dropped while armed sets the cell with `Cancelled`
-    (`src/fail_stop.rs:316-323`), and `Node::start` refuses once the cell
-    is set (`src/lib.rs:331`).
+    (`src/fail_stop.rs:325-332`), and `Node::start` refuses once the cell
+    is set (`src/lib.rs:335-338`).
   - The build reads the record and its marker, `input_owners_written`
-    (`InputOwnersStore::read`, `src/wallet/input_owners.rs:905`). A missing
+    (`InputOwnersStore::read`, `src/wallet/input_owners.rs:914`). A missing
     key and the store's `InvalidData`, which `VssStore` gives for a value it
-    cannot parse or decrypt (`src/io/vss_store.rs:555-567`), are answers
+    cannot parse or decrypt (`src/io/vss_store.rs:575-589`), are answers
     about the value; any other error fails the build with `ReadFailed`
-    (`src/wallet/input_owners.rs:913-930`, `src/builder.rs:2258-2264`).
+    (`src/wallet/input_owners.rs:922-940`, `src/builder.rs:2265-2269`).
   - A record that does not decode, or is missing beside its marker, is
     rebuilt with one `Unattributed` owner for each coin BDK has locked
-    (`resolve_read`, `src/wallet/input_owners.rs:876`). `Owner` is not
+    (`resolve_read`, `src/wallet/input_owners.rs:885`). `Owner` is not
     upgradable, so an unknown variant fails the decode. The start sweep
     writes the record, even an empty one, and after it the marker
-    (`src/wallet/owned_locks.rs:667-681`). A record missing without its
+    (`src/wallet/owned_locks.rs:698-712`). A record missing without its
     marker reads as never written: the sweep unlocks a coin that no owner,
     unnegotiated candidate or recorded funding holds (`plan_sweep`,
     `src/wallet/input_owners.rs:675`). Inference: that includes the coin of
     a promoted splice that has yet to confirm, whose inputs LDK no longer
     lists.
-  - `Node::input_owners_report` (`src/lib.rs:1117`) returns why this build
+  - `Node::input_owners_report` (`src/lib.rs:1124`) returns why this build
     rebuilt the record, `None` if it did not, and the coins whose only owner
     is an `Unattributed` (`InputOwners::held`,
     `src/wallet/input_owners.rs:189`), which every later session reports
     from the record. It leaves out a coin that a round on record spends.
   - The coin selection that pays a force-close's fees lists locked confirmed
-    coins (`src/wallet/mod.rs:3500-3511`), held ones among them.
+    coins (`src/wallet/mod.rs:4381-4393`), held ones among them.
 - Read on 2026-12-23 at the upstream-PR branch `6f0b302`: it reads a record
   that does not decode as it reads a failed store read
   (`src/wallet/input_owners.rs:671-686`, `src/builder.rs:2017-2020`), and
   rebuilds neither.
-- Read on 2026-12-23 at rust-lightning `b050555cf`
+- Re-verified on 2026-12-25 at rust-lightning `b050555cf`
   (`lightning/src/util/sweep.rs`), which carries upstream PR #5181
   (git.rust-bitcoin.org, open) without its last commit:
   - The sweeper handles one output or batch per run, at most once per block
@@ -1467,7 +1515,7 @@ whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
     than 253 sat/kW (`:520-523`). The background processor runs it every
     30 s (`lightning-background-processor/src/lib.rs:174`), and LDK Node
     asks for that estimate at 12 blocks (`src/fee_estimator.rs:111` at
-    `5bad9b7`). LDK Node clamps every estimate to at most 500,000 sat/kW,
+    `a56fe9d`). LDK Node clamps every estimate to at most 500,000 sat/kW,
     2,000 sat/vB, "roughly twice the highest estimates seen on mainnet, so it
     should never bind in practice" (`:17-22`, `:79-85`).
   - It rebroadcasts a pending batch's transaction unchanged until a
@@ -1478,7 +1526,7 @@ whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
     (`:636-637`). Any confirmed transaction spending the output marks it
     confirmed (`:98-102`, `:886-897`). LDK Node reports that latest spend's
     txid as a pending sweep's `latest_spending_txid`
-    (`src/balance.rs:366-380` at `5bad9b7`).
+    (`src/balance.rs:373, :389` at `a56fe9d`).
   - A new output worth no more than its own input fee is not selected
     (`:540-546`). A new batch that cannot pay its fee and a non-dust output
     returns no transaction (`:847-853`), but by then the outputs were
@@ -1506,8 +1554,8 @@ whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
   rule 4 uses the node's configurable `-incrementalrelayfee`. A transaction
   under the mempool's current minimum is refused with "mempool min fee not
   met" (`src/validation.cpp:704-707`).
-- Read on 2026-12-23 at rust-lightning `b050555cf` (paths under
-  `lightning/src/`) and LDK Node `5bad9b7` (paths under `src/`):
+- Re-verified on 2026-12-25 at rust-lightning `b050555cf` (paths under
+  `lightning/src/`) and LDK Node `a56fe9d` (paths under `src/`):
   - The monitor reports the wallet's output of its own confirmed commitment
     as `ClaimableAwaitingConfirmations` with source `HolderForceClosed`
     (`chain/channelmonitor.rs:3055-3064`), until the commitment's height
@@ -1518,8 +1566,8 @@ whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
     sweeper is written as it takes the output (`util/sweep.rs:435-480`).
   - LDK Node hands that event's outputs to the sweeper as it handles it,
     leaving out those that already pay the on-chain wallet
-    (`src/event.rs:2886-2903`). `list_balances` reads the monitors, then the
-    sweeper (`src/lib.rs:3301-3345`), so an output released between the two
+    (`src/event.rs:2984-3002`). `list_balances` reads the monitors, then the
+    sweeper (`src/lib.rs:3576-3621`), so an output released between the two
     is in both.
   - The wallet's commitment goes out with a child its on-chain coins pay for
     (spec 00, Evidence). Seen on the harness on 2026-12-23 at LDK Node
@@ -1529,10 +1577,10 @@ whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
     as released 143 blocks above that block, for a `to_self_delay` of 144.
   - The sweeper builds its first spend on a 30 s timer
     (`lightning-background-processor/src/lib.rs:174, 1294-1299`), or as LDK
-    Node's `sync_wallets` ends (`src/lib.rs:3111`). Once it has built one,
+    Node's `sync_wallets` ends (`src/lib.rs:3386`). Once it has built one,
     the output's status never returns to `PendingInitialBroadcast`
     (`util/sweep.rs:150-250`), the one LDK Node reports as
-    `PendingBroadcast` (`src/balance.rs:361-366`). It tracks a sweep until
+    `PendingBroadcast` (`src/balance.rs:361-365`). It tracks a sweep until
     4,038 blocks after it confirms (`PRUNE_DELAY_BLOCKS`,
     `util/sweep.rs:52`).
   - The LSP funds the channel, so it proposes the closing fee and the wallet
@@ -1553,11 +1601,11 @@ whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
     remain in flight (`ln/outbound_payment.rs:2452-2474`).
   - LDK Node retries a payment for 10 s (`src/config.rs:41, 453-455`), and
     records it as pending before it hands it to LDK
-    (`src/payment/bolt11.rs`, `send_internal`).
-- Read on 2026-12-23 at LDK Node `5bad9b7` and rust-lightning `b050555cf`
-  (paths under `lightning/src/` unless `src/liquidity`): a payment the
-  LSP holds for a buy nears its own expiry long before the quote's
-  `valid_until`, 48 h (`LSPS2_GETINFO_REQUEST_EXPIRY`,
+    (`src/payment/bolt11.rs:176`, `send_internal`).
+- Re-verified on 2026-12-25 at LDK Node `a56fe9d` (and LSP `8902f23`) and
+  rust-lightning `b050555cf` (paths under `lightning/src/` unless
+  `src/liquidity`): a payment the LSP holds for a buy nears its own expiry
+  long before the quote's `valid_until`, 48 h (`LSPS2_GETINFO_REQUEST_EXPIRY`,
   `src/liquidity/service/lsps2.rs:48`).
   - A bought invoice asks for a final CLTV delta of 44 and registers its
     payment with the same 44 (`src/liquidity/client/lsps2/mod.rs:54`, 1280,
@@ -1574,19 +1622,21 @@ whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
     added never outlasts a wait for one.
   - LDK takes a payment up to 2 hours after its invoice's expiry
     (`ln/inbound_payment.rs:271-279`).
-- Read on 2026-12-22 at bdk `1028b3f`: a transaction counts as seen in the
-  mempool only while its last-seen time is later than its last eviction
+- Re-verified on 2026-12-25 at bdk `1028b3f`: a transaction counts as seen in
+  the mempool only while its last-seen time is later than its last eviction
   (`crates/chain/src/tx_graph.rs:1215-1228`). A sync dates both by its
   start, in whole seconds (`crates/core/src/spk_client.rs:296`), so one
   that reports an evicted splice in the second it was evicted leaves it
   evicted.
-- Read on 2026-12-24 at LDK Node `0624eff`:
-  - `Node::splice_out_rounds(user_splice_ids)` (`src/lib.rs:3084`) returns a
-    `SpliceOutRound` (`txid`, `status`, `state`,
-    `src/splice_watch.rs:72`) for each round recorded under any of the ids.
-    A round is a transaction the node was asked to sign for the splice-out: a
-    first version, a fee bump, or a version the counterparty started. A txid
-    keeps every id it was built under.
+- Re-verified on 2026-12-25 at LDK Node `a56fe9d` (originally added at
+  `0624eff`):
+  - `Node::splice_out_rounds(user_splice_ids)` (`src/lib.rs:3310`) returns a
+    `SpliceOutRound` (`txid`, `status`, `state`, `src/splice_watch.rs:72`) for
+    each round recorded under any of the ids. A round is a transaction the node
+    was asked to sign for the splice-out: a first version, a fee bump, or a
+    version the counterparty started. At `0624eff` a txid kept every id it was
+    built under; at `a56fe9d` it belongs to the last request it was signed for
+    (next bullet).
   - `state` is the first that holds (`src/splice_watch.rs:114-132`):
     `Signed` for a confirmed round; `Dead` for one whose funding another
     transaction spent `ANTI_REORG_DELAY` deep; `Signed` if a channel monitor
@@ -1594,10 +1644,10 @@ whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
     channel still tracks it; `Dead` if a monitor is on the funding it spends
     and does not watch it; else `Undecided`, a missing monitor included.
   - It reads the watch under one lock, then the channel manager, then the
-    monitors (`read_rounds`, `src/splice_watch.rs:135-147`). In another order
+    monitors (`read_rounds`, `src/splice_watch.rs:142-158`). In another order
     a round recorded, or signed and closed, between two reads would look
     dead.
-  - Its documented conditions (`src/lib.rs:3056-3082`): pass the ids of all
+  - Its documented conditions (`src/lib.rs:3278-3309`): pass the ids of all
     attempts at one payment in one call, so that a round and the one that
     beat it are in one answer. A round is recorded before LDK gets our
     signatures, so none can have left for a splice-out without rounds,
@@ -1610,28 +1660,30 @@ whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
     address that leaves a surplus in the channel, if another splice locked
     before it was negotiated. It may be called before `Node::start`.
   - Rounds come in the order they were recorded, those with a spend
-    `ANTI_REORG_DELAY` deep after all others (`State::rounds`). Such a watch
-    is taken out of the live ones, and no later block or reorg changes it
-    (`split_settled`, `State::settle`, `src/splice_watch.rs`).
+    `ANTI_REORG_DELAY` deep after all others (`State::rounds`,
+    `src/splice_watch.rs:466`). Such a watch is taken out of the live ones,
+    and no later block or reorg changes it (`split_settled`, `State::settle`,
+    `src/splice_watch.rs:368, 475`).
   - The ids are at odd TLV `1_000_001` of the watch
-    (`src/splice_watch.rs:178`). The commit that adds them (`3c7775c`) states
+    (`src/splice_watch.rs:190`). The commit that adds them (`3c7775c`) states
     that an older version drops them when it writes the record again, so a
     rollback during a payment loses the answer.
   - With the event on, `SpliceTxStatusChanged` is raised again for each
     beaten version when the winning spend reaches `ANTI_REORG_DELAY`, though
     `splice_tx_status` then reads as before (`changes_seen`,
-    `src/splice_watch.rs:255-276`). An event that could not be queued is
-    raised by the next update (`src/splice_watch.rs:614-682`).
+    `src/splice_watch.rs:269-289`). An event that could not be queued is
+    raised by the next update (`src/splice_watch.rs:640-700`).
   - A splice-out that does not spend the funding LDK reports for its channel
     is cancelled before its signatures reach LDK
-    (`src/event.rs:4053-4063`). A contribution paying a script that is not
+    (`src/event.rs:4138-4152`). A contribution paying a script that is not
     the wallet's counts as a splice-out (`round_to_follow`,
-    `src/splice_watch.rs:392`).
+    `src/splice_watch.rs:414`).
   - `splice_out_max` and `max_splice_out_amount` return
     `InsufficientFunds` when the balance cannot cover the fee and a non-dust
-    output (`src/lib.rs:2842-2845`).
-- Read on 2026-12-24 at LDK Node `66690f5`:
-  - `Node::splice_request_pending(user_splice_id)` (`src/lib.rs:2569`) asks
+    output (`src/lib.rs:2916-2919`).
+- Re-verified on 2026-12-25 at LDK Node `a56fe9d` and rust-lightning
+  `b050555cf` (originally added at `66690f5`):
+  - `Node::splice_request_pending(user_splice_id)` (`src/lib.rs:2576`) asks
     `ChannelManager` about the channel of every monitor the node holds, so it
     also covers a closed channel until LDK archives its monitor, at least
     4,032 blocks after all the channel's funds are first seen settled on
@@ -1650,31 +1702,33 @@ whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
     (`ln/channelmanager.rs:5534-5556`).
   - After a fail-stop every splice and fee bump returns `FailStopped`, checked
     again under the mutex that hands LDK the contribution
-    (`begin_hand_over`, `src/wallet/owned_locks.rs:202`) and after the write
+    (`begin_hand_over`, `src/wallet/owned_locks.rs:206`) and after the write
     before signing. LDK can still take a contribution if the cause is set just
     after the check; the node signs nothing more in that session, and a
     splice already waiting for its signatures goes on in the next build.
   - A splice-out's round belongs to the last request it was signed for, which
     replaces `0624eff`'s keeping of every id: if LDK drops a splice-out and a
     later one builds the same transaction, only the later id returns it
-    (`src/lib.rs:3094`). The stored format is unchanged. A round is signed
+    (`src/lib.rs:3285-3287`). The stored format is unchanged. A round is signed
     only while LDK lists it under the id being recorded, and the node hands
     LDK no other contribution between that and the signatures
-    (`src/event.rs:1196`). One LDK already has can still take the round's
-    place; the record then names another id of the same payment, except for
-    two splice-outs asked for at the same time (`src/wallet/owned_locks.rs:193`,
-    commit `7f5351c`).
+    (`watch_splice_out`, `src/event.rs:1196`). One LDK already has can still
+    take the round's place; the record then names another id of the same
+    payment, except for two splice-outs asked for at the same time
+    (`src/wallet/owned_locks.rs:197-205`, commit `7f5351c`).
   - `splice_out_rounds`' documented condition for paying the recipient another
     way is now that LDK has persisted the failure, which
     `SpliceNegotiationFailed` tells, or that a spend of the round's funding is
-    `ANTI_REORG_DELAY` deep (`src/lib.rs:3104-3110`).
-- Read on 2026-12-25 at LDK Node `815c1c3`:
+    `ANTI_REORG_DELAY` deep (`src/lib.rs:3299-3301`).
+- Re-verified on 2026-12-25 at LDK Node `a56fe9d` (originally added at
+  `815c1c3`):
   - `OnchainPayment::{prepare_send_to_address, prepare_send_all_to_address,
     prepared_onchain_tx, broadcast_prepared_onchain_tx, best_block_height}`
-    (`src/payment/onchain.rs`) implement prepare-persist-broadcast for direct
-    on-chain sends keyed by `OnchainOperationId { payment_id, version }` in the
-    `prepared_onchain_txs` namespace (`src/io/mod.rs`, `src/wallet/prepared_tx.rs`,
-    fork-private TLVs `1_000_002+` and enum tags `253+`).
+    (`src/payment/onchain.rs:210, 222, 252, 312, 324`) implement
+    prepare-persist-broadcast for direct on-chain sends keyed by
+    `OnchainOperationId { payment_id, version }` in the `prepared_onchain_txs`
+    namespace (`src/io/mod.rs:47`, `src/wallet/prepared_tx.rs`, fork-private TLVs
+    `1_000_002+` and enum tags `253+`).
   - `prepare_send_to_address` and `prepare_send_all_to_address` (draining
     without anchor reserves) select inputs and sign the transaction, then
     persist `PreparedOnchainTxRecord` armed with
@@ -1697,9 +1751,10 @@ whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
     transactions without `seen_ats` when conflicted), and when the transaction
     is neither confirmed, conflicted, nor blocked by a conflict or missing
     parent, ensures payment/tracker records exist and queues broadcast
-    (otherwise it skips writing payment records and broadcasting while still
-    returning `Ok(txid)`). Both `send_to_address` and `bump_fee_rbf` re-check
-    `fail_stop.admit()` under the `persister` lock.
+    (otherwise it skips writing payment records and broadcasting, returning
+    `Ok(PreparedBroadcastOutcome::Skipped { txid })` at `a56fe9d`, superseding
+    `815c1c3`'s `Ok(txid)`; next bullet). Both `send_to_address` and
+    `bump_fee_rbf` re-check `fail_stop.admit()` under the `persister` lock.
 - Read on 2026-12-25 at LDK Node `a56fe9d`:
   - `DirectBumpOutcome` (`src/payment/onchain.rs:52-65`),
     `PreparedBroadcastOutcome` (`src/payment/onchain.rs:70-82`), and
@@ -1754,7 +1809,7 @@ whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
     typed `SpliceContributionError` into
     `SpliceBumpOutcome::{Bumped, FeeRateTooLow, NegotiationInProgress,
     NotBumpable}` or `Error::ChannelSplicingFailed`.
-- Read on 2026-12-24 at rust-lightning `b050555cf` and LDK Node `5bad9b7`,
+- Re-verified on 2026-12-25 at rust-lightning `b050555cf` and LDK Node `a56fe9d`,
   on a round the LSP starts over the wallet's splice-out:
   - On `tx_init_rbf` the receiver puts its own contribution in the new round:
     the one it has queued, else that of the round before, adjusted to the new
@@ -1771,11 +1826,11 @@ whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
   - `SpliceNegotiated` is raised for any round with a local contribution, with
     the id of the contribution in that round (`channel.rs:10164-10179`,
     `channelmanager.rs:13124-13142`). LDK Node passes on the id and
-    `new_funding_txo` (`src/event.rs:4083-4143`). The id is local: the LSP's
+    `new_funding_txo` (`src/event.rs:4196-4265`). The id is local: the LSP's
     own never reaches the wallet.
   - The round's fee and rate are not in the event, only in its candidate in
     `ChannelDetails::splice_details` while LDK lists it
-    (`src/types.rs:738-779`). As the receiver, the wallet pays only for its
+    (`src/types.rs:696-779`). As the receiver, the wallet pays only for its
     own output's weight (`compute_feerate_adjustment`,
     `funding.rs:1187-1300`).
   - The side whose inputs are worth less sends its `tx_signatures` first, and
@@ -1787,8 +1842,8 @@ whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
     channel to close (`channel.rs:10124-10179`, `:7911-7935`). A peer that has
     the wallet's and withholds its own can broadcast the round before the
     wallet hears of it. LDK Node follows each round of a splice-out from
-    before it signs it (`watch_splice_out`, `src/event.rs:1145-1202`, called
-    at `:4030`), so `Node::splice_tx_status` knows such a round already.
+    before it signs it (`watch_splice_out`, `src/event.rs:1196-1223`, called
+    at `:4118`), so `Node::splice_tx_status` knows such a round already.
   - The background processor hands LDK's events to LDK Node before it persists
     the `ChannelManager` (`lightning-background-processor/src/lib.rs:1034`,
     `:1133-1145`), and a round awaiting signatures is persisted with the
@@ -1806,12 +1861,13 @@ whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
     with `ChannelClosing` (`channel.rs:7911-7965`;
     `fail_splice_awaiting_signatures_on_channel_close`,
     `splicing_tests.rs:6689-6853`). So after a crash that follows the sending,
-    the reported failure is of a round that can confirm. LDK Node's tests at
-    `8e9ea25` reproduce it on two nodes
+    the reported failure is of a round that can confirm. LDK Node's tests
+    (added at `8e9ea25`, at `tests/integration_tests_rust.rs:8399, 8424` at
+    `a56fe9d`) reproduce it on two nodes
     (`splice_out_reported_failed_after_a_crash_confirms`,
-    `splice_out_reported_failed_after_a_crash_dies_once_the_close_settles`,
-    `tests/integration_tests_rust.rs`): the query calls the round `Signed`
-    throughout, and `Dead` once the close is 6 blocks deep, with an event.
+    `splice_out_reported_failed_after_a_crash_dies_once_the_close_settles`):
+    the query calls the round `Signed` throughout, and `Dead` once the close
+    is 6 blocks deep, with an event.
   - A round awaiting signatures that the wallet has signed, or the LSP has
     committed to, cannot be cancelled (`channel.rs:14196-14205`), and it
     resumes after a reconnect or restart (`:7865-7890`). A cooperative close

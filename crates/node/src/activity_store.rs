@@ -15,11 +15,13 @@ use ldk_node::lightning::util::persist::PageToken;
 use ldk_node::lightning_types::payment::PaymentHash;
 use tender_core::activity::{
     ActivityArithmeticError, ActivityCursor, ActivityEntry, ActivityId, ActivityIdError,
-    ActivityKind, ActivityMeta, ActivityPage, ActivityStatus, CheckpointPlan, CloseActivityStatus,
-    ClosingType, LnSendActivityStatus, MaxActivityEntries, NotSendFailure, OnchainActivityStatus,
-    OnchainSendActivityStatus, OnchainSendId, Priced, SendFailure, SignedMsat,
-    SpliceInActivityStatus, UnattributedId, UserSpliceId, apply_checkpoint_phase1_to_settled_sum,
-    plan_checkpoint, settled_delta_adjustment, unpend_key,
+    ActivityKind, ActivityMeta, ActivityPage, ActivityStatus, ArithmeticOp, CheckpointPlan,
+    CloseActivityStatus, ClosingType, ConfirmStatus, LnSendActivityStatus, MaxActivityEntries,
+    NotSendFailure, OnchainActivityStatus, OnchainSendActivityStatus, OnchainSendId,
+    PendingCandidate, Priced, ReconcileInput, ReconcileOutcome, ReconcileSuspendReason,
+    SendFailure, SettledSnapshotGate, SignedMsat, SpliceInActivityStatus, UnattributedBudget,
+    UnattributedId, UserSpliceId, apply_checkpoint_phase1_to_settled_sum, confirm_across_syncs,
+    plan_checkpoint, reconcile_settled, settled_delta_adjustment, unpend_key,
 };
 use tender_core::amount::Msat;
 use tender_core::error::ErrorKind;
@@ -30,7 +32,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use crate::invoices::InvalidCursorCause;
 use crate::kv::{
     ACTIVITY_CHECKPOINT_KEY, ACTIVITY_META_SECONDARY, ACTIVITY_SECONDARY, KvError, KvOperation,
-    KvStore, PRIMARY, kv_io,
+    KvStore, PRIMARY, kv_io, payment_hash_key,
 };
 
 pub(crate) const ACTIVITY_RECORD_VERSION: u8 = 1;
@@ -51,11 +53,13 @@ pub enum ActivityTagField {
     FundingTxoOption,
     InBalance,
     IsCanonical,
+    IsCoopClose,
     Kind,
     LnSendStatus,
     OnchainAmountOption,
     OnchainSendStatus,
     OpeningBalanceOption,
+    SettledAtHeightOption,
     SpliceInStatus,
     TxidOption,
     UnlockHeightOption,
@@ -76,11 +80,13 @@ impl fmt::Display for ActivityTagField {
             Self::FundingTxoOption => "funding_txo_option",
             Self::InBalance => "in_balance",
             Self::IsCanonical => "is_canonical",
+            Self::IsCoopClose => "is_coop_close",
             Self::Kind => "kind",
             Self::LnSendStatus => "ln_send_status",
             Self::OnchainAmountOption => "onchain_amount_option",
             Self::OnchainSendStatus => "onchain_send_status",
             Self::OpeningBalanceOption => "opening_balance_option",
+            Self::SettledAtHeightOption => "settled_at_height_option",
             Self::SpliceInStatus => "splice_in_status",
             Self::TxidOption => "txid_option",
             Self::UnlockHeightOption => "unlock_height_option",
@@ -92,6 +98,8 @@ impl fmt::Display for ActivityTagField {
 /// Strict decoding failure for a `tender/activity` entry or `tender/activity_meta/checkpoint`.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum ActivityDecodeError {
+    #[error("channel close metadata repeats txid {txid}")]
+    DuplicateCloseTx { txid: Txid },
     #[error("activity checkpoint pending_delete repeats key {id}")]
     DuplicatePendingDelete { id: ActivityId },
     #[error("activity record is empty")]
@@ -222,13 +230,20 @@ pub enum ActivityPageError {
         #[source]
         source: KvError,
     },
+    #[error("reading activity entries: the runtime shut down")]
+    Shutdown {
+        next: Option<ActivityCursor>,
+        #[source]
+        source: tokio::task::JoinError,
+    },
 }
 
 impl ActivityPageError {
     pub fn kind(&self) -> ErrorKind {
         match self {
-            Self::InvalidCursor { .. } => ErrorKind::Rule,
             Self::CorruptMeta { .. } | Self::Kv { .. } | Self::List { .. } => ErrorKind::Internal,
+            Self::InvalidCursor { .. } => ErrorKind::Rule,
+            Self::Shutdown { .. } => ErrorKind::Transient,
         }
     }
 
@@ -237,7 +252,9 @@ impl ActivityPageError {
     pub fn next(&self) -> Option<ActivityPageNext<'_>> {
         match self {
             Self::InvalidCursor { .. } | Self::List { .. } => None,
-            Self::CorruptMeta { next, .. } | Self::Kv { next, .. } => Some(
+            Self::CorruptMeta { next, .. }
+            | Self::Kv { next, .. }
+            | Self::Shutdown { next, .. } => Some(
                 next.as_ref()
                     .map_or(ActivityPageNext::LastPage, ActivityPageNext::Cursor),
             ),
@@ -1165,6 +1182,7 @@ enum MetaCache {
 
 #[derive(Default)]
 struct WriterState {
+    last_emitted_unattributed: Option<UnattributedId>,
     meta: MetaCache,
     scan: ScanState,
     scan_generation: u64,
@@ -1268,9 +1286,127 @@ impl Drop for RowWriteGuard<'_> {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "no caller yet"))]
+/// Confirmed closing, claim, or sweep transaction attached to a channel close entry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct AttachedCloseTx {
+    pub(crate) claimed: SignedMsat,
+    pub(crate) fee: Option<Msat>,
+    pub(crate) is_coop_close: bool,
+}
+
+/// Persisted attached-tx metadata for one closed channel in `tender/activity_meta/close_txs_<id>`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ChannelCloseTxs {
+    pub(crate) close_txid: Option<Txid>,
+    pub(crate) settled_at_height: Option<u32>,
+    pub(crate) txs: BTreeMap<Txid, AttachedCloseTx>,
+}
+
+pub(crate) fn close_txs_key(channel_id: ChannelId) -> String {
+    format!("close_txs_{}", payment_hash_key(PaymentHash(channel_id.0)))
+}
+
+fn encode_channel_close_txs(close_txs: &ChannelCloseTxs) -> Vec<u8> {
+    let mut out = Vec::with_capacity(47 + close_txs.txs.len().saturating_mul(58));
+    out.push(ACTIVITY_RECORD_VERSION);
+    push_option(&mut out, close_txs.close_txid, |buf, txid| {
+        buf.extend_from_slice(txid.as_byte_array());
+    });
+    push_option(&mut out, close_txs.settled_at_height, |buf, height| {
+        buf.extend_from_slice(&height.to_be_bytes());
+    });
+    out.extend_from_slice(&(close_txs.txs.len() as u64).to_be_bytes());
+    for (txid, attached) in &close_txs.txs {
+        out.extend_from_slice(txid.as_byte_array());
+        out.extend_from_slice(&attached.claimed.0.to_be_bytes());
+        push_option(&mut out, attached.fee, |buf, fee| {
+            buf.extend_from_slice(&fee.0.to_be_bytes());
+        });
+        push_bool(&mut out, attached.is_coop_close);
+    }
+    out
+}
+
+fn decode_channel_close_txs(bytes: &[u8]) -> Result<ChannelCloseTxs, ActivityDecodeError> {
+    let mut reader = check_version(bytes)?;
+    let close_txid = reader.read_option(ActivityTagField::TxidOption, Reader::read_txid)?;
+    let settled_at_height =
+        reader.read_option(ActivityTagField::SettledAtHeightOption, Reader::read_u32)?;
+    let count_u64 = reader.read_u64()?;
+    let count = usize::try_from(count_u64).map_err(|_| ActivityDecodeError::Truncated {
+        len: reader.total_len,
+        min_len: usize::MAX,
+    })?;
+    let mut txs = BTreeMap::new();
+    for _ in 0..count {
+        let txid = reader.read_txid()?;
+        let claimed = SignedMsat(reader.read_i128()?);
+        let fee = reader.read_option(ActivityTagField::FeeOption, Reader::read_msat)?;
+        let is_coop_close = reader.read_bool(ActivityTagField::IsCoopClose)?;
+        if txs
+            .insert(
+                txid,
+                AttachedCloseTx {
+                    claimed,
+                    fee,
+                    is_coop_close,
+                },
+            )
+            .is_some()
+        {
+            return Err(ActivityDecodeError::DuplicateCloseTx { txid });
+        }
+    }
+    reader.finish()?;
+    Ok(ChannelCloseTxs {
+        close_txid,
+        settled_at_height,
+        txs,
+    })
+}
+
+/// Inputs for settled-snapshot reconciliation under the activity writer lock.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one flag per settled-snapshot gate condition"
+)]
+pub(crate) struct SettledReconcileSnapshot {
+    pub(crate) balance_uncounted: bool,
+    pub(crate) has_blocking_pending_part: bool,
+    pub(crate) has_negotiating_onchain_send: bool,
+    pub(crate) has_pending_outbound_htlcs: bool,
+    pub(crate) lightning_synced_secs: Option<u64>,
+    pub(crate) now_secs: u64,
+    pub(crate) onchain_synced_secs: Option<u64>,
+    pub(crate) settled_balance: Msat,
+    pub(crate) wallet_started_at_secs: u64,
+}
+
+/// Outcome of one writer-lock-serialized settled-snapshot reconciliation pass.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SettledReconcileResult {
+    AwaitingConfirmation(PendingCandidate),
+    Balanced,
+    CoalescedUnattributed {
+        delta_adjustment: SignedMsat,
+        id: UnattributedId,
+    },
+    EmittedUnattributed {
+        delta: SignedMsat,
+        id: UnattributedId,
+    },
+    GateNotSettled,
+    OpeningBalanceSet(SignedMsat),
+    PendingDelete,
+    ScanPending,
+    SeedFailed,
+    Suspended(ReconcileSuspendReason),
+}
+
 #[derive(Debug)]
 pub(crate) enum ModifyOutcome {
+    #[cfg_attr(not(test), expect(dead_code, reason = "inspected by store tests"))]
     PassedOverCorrupt {
         id: ActivityId,
         source: CorruptRowError,
@@ -1279,18 +1415,15 @@ pub(crate) enum ModifyOutcome {
     Written,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "no caller yet"))]
 pub(crate) type UpsertOutcome = ModifyOutcome;
 
 /// Outcome of resuming an interrupted Phase 2 delete pass.
-#[cfg_attr(not(test), expect(dead_code, reason = "no caller yet"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ResumeOutcome {
     Deleted { count: usize },
     Idle,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "no caller yet"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CheckpointStepOutcome {
     NoOp,
@@ -1305,7 +1438,6 @@ pub(crate) enum CheckpointStepOutcome {
 }
 
 /// Outcome of summing net deltas across the in-memory `ActivityIndex`.
-#[cfg_attr(not(test), expect(dead_code, reason = "no caller yet"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum EntriesSum {
     Known(SignedMsat),
@@ -1315,7 +1447,6 @@ pub(crate) enum EntriesSum {
 }
 
 /// Snapshot of the in-memory `ActivityIndex` and cached checkpoint metadata.
-#[cfg_attr(not(test), expect(dead_code, reason = "no caller yet"))]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "one flag per snapshot readiness or corruption condition"
@@ -1346,7 +1477,6 @@ impl Drop for ScanGuard {
 
 /// Persistence, background index builder, and crash-safe two-phase checkpoint driver for
 /// `tender/activity` and `tender/activity_meta`.
-#[cfg_attr(not(test), expect(dead_code, reason = "no caller yet"))]
 #[derive(Clone)]
 pub(crate) struct ActivityStore {
     kv: KvStore,
@@ -1354,7 +1484,6 @@ pub(crate) struct ActivityStore {
     writer: Arc<Mutex<WriterState>>,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "no caller yet"))]
 impl ActivityStore {
     pub(crate) fn new(kv: KvStore) -> Self {
         Self {
@@ -1435,9 +1564,12 @@ impl ActivityStore {
         };
 
         let existing_present = existing.is_some();
-        let Some(entry) = f(existing) else {
+        let Some(entry) = f(existing.clone()) else {
             return Ok(ModifyOutcome::Unchanged);
         };
+        if existing.as_ref() == Some(&entry) {
+            return Ok(ModifyOutcome::Unchanged);
+        }
         if entry.id() != id
             || (entry.finalized && matches!(entry.status(), ActivityStatus::Pending))
         {
@@ -1478,6 +1610,429 @@ impl ActivityStore {
             return Err(ActivityStoreError::Arithmetic(arith_err));
         }
         Ok(ModifyOutcome::Written)
+    }
+
+    /// Updates `close_txs_<channel_id>` then `cc_<channel_id>` under the writer lock; replay
+    /// covers a crash between the two writes.
+    ///
+    /// Corrupt existing metadata or close rows are passed over without overwriting bytes and mark
+    /// `corrupt_rows_present = true`.
+    pub(crate) async fn update_channel_close<F>(
+        &self,
+        channel_id: ChannelId,
+        update: F,
+    ) -> Result<ModifyOutcome, ActivityStoreError>
+    where
+        F: FnOnce(
+            Option<ActivityEntry>,
+            ChannelCloseTxs,
+            u64,
+        ) -> Option<(ActivityEntry, ChannelCloseTxs)>,
+    {
+        let id = ActivityId::ChannelClose(channel_id);
+        let entry_key = id.to_string();
+        let meta_key = close_txs_key(channel_id);
+        let mut state = self.writer.lock().await;
+        let loaded_meta = self.ensure_meta_lenient(&mut state).await?;
+        let checkpoint_count = loaded_meta.as_ref().map_or(0, |meta| meta.checkpoint_count);
+
+        let existing_txs = match read_existing_close_txs(&self.kv, &meta_key).await? {
+            ExistingCloseTxs::Corrupt(source) => {
+                state.mark_corrupt();
+                return Ok(ModifyOutcome::PassedOverCorrupt { id, source });
+            }
+            ExistingCloseTxs::Missing => ChannelCloseTxs::default(),
+            ExistingCloseTxs::Present(txs) => txs,
+        };
+        let existing_entry = match read_existing_entry(&self.kv, id, &entry_key).await? {
+            ExistingRow::Corrupt(source) => {
+                state.mark_corrupt();
+                return Ok(ModifyOutcome::PassedOverCorrupt { id, source });
+            }
+            ExistingRow::Missing => None,
+            ExistingRow::Present(entry) => Some(entry),
+        };
+        let existing_present = existing_entry.is_some();
+
+        let Some((entry, next_txs)) = update(
+            existing_entry.clone(),
+            existing_txs.clone(),
+            checkpoint_count,
+        ) else {
+            return Ok(ModifyOutcome::Unchanged);
+        };
+        if existing_entry.as_ref() == Some(&entry) && next_txs == existing_txs {
+            return Ok(ModifyOutcome::Unchanged);
+        }
+        if entry.id() != id
+            || (entry.finalized && matches!(entry.status(), ActivityStatus::Pending))
+        {
+            return Err(ActivityStoreError::InvalidEntry { id });
+        }
+        let delta = entry.net_delta().map_err(ActivityStoreError::Arithmetic)?;
+
+        if next_txs != existing_txs {
+            write_close_txs_raw(&self.kv, &meta_key, &next_txs).await?;
+        }
+        clear_pending_delete_before_write(
+            &self.kv,
+            &mut state,
+            loaded_meta.as_ref(),
+            &id,
+            existing_present,
+        )
+        .await?;
+
+        let mut row_guard = RowWriteGuard {
+            disarmed: false,
+            state: &mut state,
+        };
+        let write_res = row_guard_write(&self.kv, &entry_key, encode_activity_entry(&entry)).await;
+        if let Err(source) = write_res {
+            return Err(ActivityStoreError::Kv(kv_io(
+                KvOperation::Write {
+                    primary: PRIMARY.to_string(),
+                    secondary: ACTIVITY_SECONDARY.to_string(),
+                    key: entry_key,
+                },
+                source,
+            )));
+        }
+        row_guard.disarmed = true;
+        drop(row_guard);
+
+        if let Err(arith_err) = state.record_upsert(IndexedEntry { delta, entry }) {
+            state.invalidate_index();
+            return Err(ActivityStoreError::Arithmetic(arith_err));
+        }
+        Ok(ModifyOutcome::Written)
+    }
+
+    pub(crate) async fn mark_corrupt(&self) {
+        let mut state = self.writer.lock().await;
+        state.mark_corrupt();
+    }
+
+    pub(crate) async fn live_entries(&self) -> Vec<ActivityEntry> {
+        let state = self.writer.lock().await;
+        match &state.scan {
+            ScanState::Building { .. } => Vec::new(),
+            ScanState::Ready(index) => index.live.values().cloned().collect(),
+        }
+    }
+
+    pub(crate) async fn close_txids_for(
+        &self,
+        channel_ids: &[ChannelId],
+    ) -> Result<Vec<Txid>, ActivityStoreError> {
+        let mut txids = Vec::new();
+        for &channel_id in channel_ids {
+            let key = close_txs_key(channel_id);
+            match read_existing_close_txs(&self.kv, &key).await? {
+                ExistingCloseTxs::Corrupt(_) => {
+                    self.mark_corrupt().await;
+                }
+                ExistingCloseTxs::Missing => {}
+                ExistingCloseTxs::Present(close_txs) => {
+                    if let Some(close_txid) = close_txs.close_txid {
+                        txids.push(close_txid);
+                    }
+                    txids.extend(close_txs.txs.keys().copied());
+                }
+            }
+        }
+        Ok(txids)
+    }
+
+    /// Reconciles a settled balance snapshot against `opening_balance + checkpoint_balance + sum`
+    /// under the writer lock so concurrent pruning cannot race `settled_sum`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single writer-lock reconciliation state machine"
+    )]
+    pub(crate) async fn reconcile_settled_snapshot(
+        &self,
+        snapshot: SettledReconcileSnapshot,
+        pending_candidate: &mut Option<PendingCandidate>,
+    ) -> Result<SettledReconcileResult, ActivityStoreError> {
+        let mut state = self.writer.lock().await;
+        let meta = match self.ensure_meta_strict(&mut state).await {
+            Ok(meta) => meta,
+            Err(ActivityStoreError::CorruptMeta(_)) => {
+                *pending_candidate = None;
+                return Ok(SettledReconcileResult::Suspended(
+                    ReconcileSuspendReason::CorruptRows,
+                ));
+            }
+            Err(err) => return Err(err),
+        };
+        if !meta.pending_delete.is_empty() {
+            return Ok(SettledReconcileResult::PendingDelete);
+        }
+
+        let (corrupt_rows_present, unpriced_present, entries_sum, unattr_count, newest_unattr) =
+            match &state.scan {
+                ScanState::Building { .. } => return Ok(SettledReconcileResult::ScanPending),
+                ScanState::Ready(index) => {
+                    let corrupt =
+                        index.corrupt_rows_present || matches!(state.meta, MetaCache::Corrupt);
+                    let unpriced = !index.unpriced.is_empty();
+                    let sum = if corrupt || unpriced {
+                        None
+                    } else {
+                        index
+                            .total_entries_sum()
+                            .map_err(ActivityStoreError::Arithmetic)?
+                    };
+                    (
+                        corrupt,
+                        unpriced,
+                        sum,
+                        index.unattributed.len(),
+                        index.unattributed.last().copied(),
+                    )
+                }
+            };
+
+        let gate = SettledSnapshotGate {
+            index_ready: true,
+            lightning_synced_after_start: snapshot
+                .lightning_synced_secs
+                .is_some_and(|t| t > snapshot.wallet_started_at_secs),
+            onchain_synced_after_start: snapshot
+                .onchain_synced_secs
+                .is_some_and(|t| t > snapshot.wallet_started_at_secs),
+            balance_uncounted: snapshot.balance_uncounted,
+            has_blocking_pending_part: snapshot.has_blocking_pending_part,
+            has_pending_outbound_htlcs: snapshot.has_pending_outbound_htlcs,
+            has_negotiating_onchain_send: snapshot.has_negotiating_onchain_send,
+            unpriced_present,
+            corrupt_rows_present,
+        };
+        if gate.corrupt_rows_present {
+            *pending_candidate = None;
+            return Ok(SettledReconcileResult::Suspended(
+                ReconcileSuspendReason::CorruptRows,
+            ));
+        }
+        if gate.unpriced_present {
+            *pending_candidate = None;
+            return Ok(SettledReconcileResult::Suspended(
+                ReconcileSuspendReason::UnpricedEntries,
+            ));
+        }
+        if !gate.is_settled() {
+            return Ok(SettledReconcileResult::GateNotSettled);
+        }
+        let Some(entries_sum) = entries_sum else {
+            *pending_candidate = None;
+            return Ok(SettledReconcileResult::Suspended(
+                ReconcileSuspendReason::UnpricedEntries,
+            ));
+        };
+        let (Some(lightning_secs), Some(onchain_secs)) =
+            (snapshot.lightning_synced_secs, snapshot.onchain_synced_secs)
+        else {
+            return Ok(SettledReconcileResult::GateNotSettled);
+        };
+
+        let max_pending_un = meta
+            .pending_delete
+            .keys()
+            .filter_map(|id| match id {
+                ActivityId::Unattributed(ep) => Some(*ep),
+                _ => None,
+            })
+            .max();
+        let max_seen_un = [
+            newest_unattr,
+            max_pending_un,
+            state.last_emitted_unattributed,
+        ]
+        .into_iter()
+        .flatten()
+        .max();
+        let next_unattr = match max_seen_un {
+            None => UnattributedId(1),
+            Some(prev) => UnattributedId(prev.0.checked_add(1).ok_or(
+                ActivityStoreError::Arithmetic(ActivityArithmeticError::CountOverflow {
+                    added: 1,
+                    count: prev.0,
+                }),
+            )?),
+        };
+        let budget = UnattributedBudget::from_state(unattr_count, newest_unattr, next_unattr);
+        let outcome = reconcile_settled(&ReconcileInput {
+            meta: &meta,
+            settled_balance: snapshot.settled_balance,
+            entries_sum,
+            corrupt_rows_present: false,
+            unpriced_present: false,
+            unattributed: budget,
+            now_secs: snapshot.now_secs,
+        })
+        .map_err(ActivityStoreError::Arithmetic)?;
+
+        match outcome {
+            ReconcileOutcome::Balanced => {
+                *pending_candidate = None;
+                Ok(SettledReconcileResult::Balanced)
+            }
+            ReconcileOutcome::Suspended { reason } => {
+                *pending_candidate = None;
+                Ok(SettledReconcileResult::Suspended(reason))
+            }
+            ReconcileOutcome::SetOpeningBalance { opening_balance } => match confirm_across_syncs(
+                *pending_candidate,
+                opening_balance,
+                lightning_secs,
+                onchain_secs,
+            ) {
+                ConfirmStatus::Confirmed(confirmed_balance) => {
+                    let next_meta = ActivityMeta {
+                        opening_balance: Some(confirmed_balance),
+                        updated_at_secs: snapshot.now_secs,
+                        ..meta
+                    };
+                    persist_meta(&self.kv, &mut state, next_meta).await?;
+                    *pending_candidate = None;
+                    Ok(SettledReconcileResult::OpeningBalanceSet(confirmed_balance))
+                }
+                ConfirmStatus::Pending(cand) => {
+                    *pending_candidate = Some(cand);
+                    Ok(SettledReconcileResult::AwaitingConfirmation(cand))
+                }
+            },
+            ReconcileOutcome::EmitUnattributed(entry) => {
+                let ActivityKind::Unattributed { delta, episode } = entry.kind else {
+                    unreachable!("EmitUnattributed always wraps ActivityKind::Unattributed");
+                };
+                match confirm_across_syncs(*pending_candidate, delta, lightning_secs, onchain_secs)
+                {
+                    ConfirmStatus::Pending(cand) => {
+                        *pending_candidate = Some(cand);
+                        Ok(SettledReconcileResult::AwaitingConfirmation(cand))
+                    }
+                    ConfirmStatus::Confirmed(_) => {
+                        *pending_candidate = None;
+                        let id = entry.id();
+                        let key = id.to_string();
+                        let mut row_guard = RowWriteGuard {
+                            disarmed: false,
+                            state: &mut state,
+                        };
+                        if let Err(source) =
+                            row_guard_write(&self.kv, &key, encode_activity_entry(&entry)).await
+                        {
+                            return Err(ActivityStoreError::Kv(kv_io(
+                                KvOperation::Write {
+                                    primary: PRIMARY.to_string(),
+                                    secondary: ACTIVITY_SECONDARY.to_string(),
+                                    key,
+                                },
+                                source,
+                            )));
+                        }
+                        row_guard.disarmed = true;
+                        drop(row_guard);
+                        state.last_emitted_unattributed = Some(episode);
+                        if let Err(arith_err) = state.record_upsert(IndexedEntry {
+                            delta: Priced::Known(delta),
+                            entry,
+                        }) {
+                            state.invalidate_index();
+                            return Err(ActivityStoreError::Arithmetic(arith_err));
+                        }
+                        Ok(SettledReconcileResult::EmittedUnattributed { delta, id: episode })
+                    }
+                }
+            }
+            ReconcileOutcome::CoalesceUnattributed {
+                id: episode,
+                delta_adjustment,
+            } => match confirm_across_syncs(
+                *pending_candidate,
+                delta_adjustment,
+                lightning_secs,
+                onchain_secs,
+            ) {
+                ConfirmStatus::Pending(cand) => {
+                    *pending_candidate = Some(cand);
+                    Ok(SettledReconcileResult::AwaitingConfirmation(cand))
+                }
+                ConfirmStatus::Confirmed(_) => {
+                    *pending_candidate = None;
+                    let id = ActivityId::Unattributed(episode);
+                    let key = id.to_string();
+                    let existing = match read_existing_entry(&self.kv, id, &key).await? {
+                        ExistingRow::Corrupt(_) => {
+                            state.mark_corrupt();
+                            return Ok(SettledReconcileResult::Suspended(
+                                ReconcileSuspendReason::CorruptRows,
+                            ));
+                        }
+                        ExistingRow::Missing => {
+                            state.invalidate_index();
+                            return Ok(SettledReconcileResult::ScanPending);
+                        }
+                        ExistingRow::Present(entry) => entry,
+                    };
+                    let ActivityKind::Unattributed {
+                        delta: old_delta, ..
+                    } = existing.kind
+                    else {
+                        state.mark_corrupt();
+                        return Ok(SettledReconcileResult::Suspended(
+                            ReconcileSuspendReason::CorruptRows,
+                        ));
+                    };
+                    let new_delta = old_delta.checked_add(delta_adjustment).ok_or(
+                        ActivityStoreError::Arithmetic(ActivityArithmeticError::SignedOverflow {
+                            lhs: old_delta,
+                            operation: ArithmeticOp::SettledDeltaAdjustment,
+                            rhs: delta_adjustment,
+                        }),
+                    )?;
+                    let updated = ActivityEntry {
+                        created_at_secs: existing.created_at_secs,
+                        finalized: true,
+                        kind: ActivityKind::Unattributed {
+                            delta: new_delta,
+                            episode,
+                        },
+                    };
+                    let mut row_guard = RowWriteGuard {
+                        disarmed: false,
+                        state: &mut state,
+                    };
+                    if let Err(source) =
+                        row_guard_write(&self.kv, &key, encode_activity_entry(&updated)).await
+                    {
+                        return Err(ActivityStoreError::Kv(kv_io(
+                            KvOperation::Write {
+                                primary: PRIMARY.to_string(),
+                                secondary: ACTIVITY_SECONDARY.to_string(),
+                                key,
+                            },
+                            source,
+                        )));
+                    }
+                    row_guard.disarmed = true;
+                    drop(row_guard);
+                    if let Err(arith_err) = state.record_upsert(IndexedEntry {
+                        delta: Priced::Known(new_delta),
+                        entry: updated,
+                    }) {
+                        state.invalidate_index();
+                        return Err(ActivityStoreError::Arithmetic(arith_err));
+                    }
+                    Ok(SettledReconcileResult::CoalescedUnattributed {
+                        delta_adjustment,
+                        id: episode,
+                    })
+                }
+            },
+        }
     }
 
     /// Serves one page directly from `PaginatedKVStore::list_paginated` without waiting for the
@@ -1863,6 +2418,83 @@ enum MetaReadError {
     Kv(KvError),
 }
 
+enum ExistingCloseTxs {
+    Corrupt(CorruptRowError),
+    Missing,
+    Present(ChannelCloseTxs),
+}
+
+async fn read_existing_close_txs(
+    kv: &KvStore,
+    key: &str,
+) -> Result<ExistingCloseTxs, ActivityStoreError> {
+    match kv
+        .read_optional(PRIMARY, ACTIVITY_META_SECONDARY, key)
+        .await
+    {
+        Err(source) if source.kind() == io::ErrorKind::InvalidData => {
+            let kv_err = kv_io(
+                KvOperation::Read {
+                    primary: PRIMARY.to_string(),
+                    secondary: ACTIVITY_META_SECONDARY.to_string(),
+                    key: key.to_string(),
+                },
+                source,
+            );
+            log::warn!(
+                "passing over unreadable channel close metadata {PRIMARY}/{ACTIVITY_META_SECONDARY}/{key}: {kv_err}"
+            );
+            Ok(ExistingCloseTxs::Corrupt(CorruptRowError::UnreadableValue(
+                kv_err,
+            )))
+        }
+        Err(source) => Err(ActivityStoreError::Kv(kv_io(
+            KvOperation::Read {
+                primary: PRIMARY.to_string(),
+                secondary: ACTIVITY_META_SECONDARY.to_string(),
+                key: key.to_string(),
+            },
+            source,
+        ))),
+        Ok(None) => Ok(ExistingCloseTxs::Missing),
+        Ok(Some(bytes)) => match decode_channel_close_txs(&bytes) {
+            Err(decode_err) => {
+                log::warn!(
+                    "passing over corrupt channel close metadata {PRIMARY}/{ACTIVITY_META_SECONDARY}/{key}: {decode_err}"
+                );
+                Ok(ExistingCloseTxs::Corrupt(CorruptRowError::Decode(
+                    decode_err,
+                )))
+            }
+            Ok(txs) => Ok(ExistingCloseTxs::Present(txs)),
+        },
+    }
+}
+
+async fn write_close_txs_raw(
+    kv: &KvStore,
+    key: &str,
+    close_txs: &ChannelCloseTxs,
+) -> Result<(), ActivityStoreError> {
+    kv.write(
+        PRIMARY,
+        ACTIVITY_META_SECONDARY,
+        key,
+        encode_channel_close_txs(close_txs),
+    )
+    .await
+    .map_err(|source| {
+        ActivityStoreError::Kv(kv_io(
+            KvOperation::Write {
+                primary: PRIMARY.to_string(),
+                secondary: ACTIVITY_META_SECONDARY.to_string(),
+                key: key.to_string(),
+            },
+            source,
+        ))
+    })
+}
+
 enum ExistingRow {
     Corrupt(CorruptRowError),
     Missing,
@@ -2173,7 +2805,16 @@ async fn remove_entry_raw(kv: &KvStore, id: ActivityId) -> Result<(), ActivitySt
                 },
                 source,
             ))
-        })
+        })?;
+    if let ActivityId::ChannelClose(channel_id) = id {
+        let meta_key = close_txs_key(channel_id);
+        if let Err(source) = kv.remove(PRIMARY, ACTIVITY_META_SECONDARY, &meta_key).await {
+            log::warn!(
+                "removing channel close metadata {PRIMARY}/{ACTIVITY_META_SECONDARY}/{meta_key} after folding {id}: {source}"
+            );
+        }
+    }
+    Ok(())
 }
 
 enum ScannedKey {

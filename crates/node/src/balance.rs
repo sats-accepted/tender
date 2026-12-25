@@ -30,6 +30,7 @@ use tokio::task::JoinError;
 
 use crate::Wallet;
 use crate::channels::closing;
+use crate::hand_off::HandOffs;
 use crate::kv::{KvError, SpliceInRecord, SpliceInRecordState, SpliceInRecords};
 use crate::locks::held_coins;
 use crate::onchain_sends::has_unrounded_send;
@@ -645,7 +646,88 @@ struct NodeBalanceSnapshot {
     sends: Vec<SendInFlight<PaymentHash>>,
     funding_fee_rate: FeeRate,
     has_negotiating_send: bool,
+    has_pending_outbound_htlcs: bool,
     synced: WalletSyncTimes,
+}
+
+pub(crate) struct ReconcileBalanceSnapshot {
+    pub(crate) has_negotiating_onchain_send: bool,
+    pub(crate) has_pending_outbound_htlcs: bool,
+    pub(crate) report: BalanceReport,
+}
+
+pub(crate) async fn reconcile_balance_snapshot(
+    node: &std::sync::Arc<Node>,
+    kv: &crate::kv::KvStore,
+    hand_offs: &HandOffs,
+    config: SpliceInConfig,
+) -> Result<ReconcileBalanceSnapshot, BalanceError> {
+    let has_negotiating_onchain_send = kv.has_negotiating_onchain_send().await?;
+    let negotiating_sends = kv.negotiating_onchain_sends(None).await?;
+    let stuck_after = hand_offs.stuck_after();
+    let hand_offs = hand_offs.clone();
+    let node = std::sync::Arc::clone(node);
+    let snapshot = tokio::runtime::Handle::current()
+        .spawn_blocking(move || read_node_balance_snapshot(&node, &negotiating_sends, &hand_offs))
+        .await
+        .map_err(BalanceError::Shutdown)?;
+    let splice_records = kv.list_splice_ins().await?;
+    let report = BalanceReport {
+        synced: snapshot.synced,
+        ..report(
+            &snapshot.sample,
+            snapshot.sends,
+            stuck_after,
+            snapshot.funding_fee_rate,
+            &splice_records,
+            snapshot.has_negotiating_send,
+            config,
+        )
+    };
+    Ok(ReconcileBalanceSnapshot {
+        has_negotiating_onchain_send,
+        has_pending_outbound_htlcs: snapshot.has_pending_outbound_htlcs,
+        report,
+    })
+}
+
+fn read_node_balance_snapshot(
+    node: &Node,
+    negotiating_sends: &[UserSpliceId],
+    hand_offs: &HandOffs,
+) -> NodeBalanceSnapshot {
+    // Check round existence before reading channels so a round created between the two
+    // shows in one of them.
+    let has_negotiating_send = has_unrounded_send(negotiating_sends, |splice| {
+        !node.splice_out_rounds(vec![splice]).is_empty()
+    });
+    let sample = settled_sample(node);
+    let has_pending_outbound_htlcs = sample
+        .channels
+        .iter()
+        .any(|channel| !channel.pending_outbound_htlcs.is_empty());
+    let sends = sends(
+        &sample.channels,
+        |payment_hash| send_status(node, payment_hash),
+        || hand_offs.ages(),
+    );
+    let funding_fee_rate = FeeRate::from_sat_per_kwu(node.funding_fee_rate().to_sat_per_kwu());
+    let status = node.status();
+    NodeBalanceSnapshot {
+        sample,
+        sends,
+        funding_fee_rate,
+        has_negotiating_send,
+        has_pending_outbound_htlcs,
+        synced: WalletSyncTimes {
+            lightning: status
+                .latest_lightning_wallet_sync_timestamp
+                .map(Duration::from_secs),
+            onchain: status
+                .latest_onchain_wallet_sync_timestamp
+                .map(Duration::from_secs),
+        },
+    }
 }
 
 impl Wallet {
@@ -662,36 +744,7 @@ impl Wallet {
         // creates its candidate.
         let hand_offs = self.hand_offs.clone();
         let snapshot = self
-            .blocking(move |node| {
-                // Check round existence before reading channels so a round created between the two
-                // shows in one of them.
-                let has_negotiating_send = has_unrounded_send(&negotiating_sends, |splice| {
-                    !node.splice_out_rounds(vec![splice]).is_empty()
-                });
-                let sample = settled_sample(node);
-                let sends = sends(
-                    &sample.channels,
-                    |payment_hash| send_status(node, payment_hash),
-                    || hand_offs.ages(),
-                );
-                let funding_fee_rate =
-                    FeeRate::from_sat_per_kwu(node.funding_fee_rate().to_sat_per_kwu());
-                let status = node.status();
-                NodeBalanceSnapshot {
-                    sample,
-                    sends,
-                    funding_fee_rate,
-                    has_negotiating_send,
-                    synced: WalletSyncTimes {
-                        lightning: status
-                            .latest_lightning_wallet_sync_timestamp
-                            .map(Duration::from_secs),
-                        onchain: status
-                            .latest_onchain_wallet_sync_timestamp
-                            .map(Duration::from_secs),
-                    },
-                }
-            })
+            .blocking(move |node| read_node_balance_snapshot(node, &negotiating_sends, &hand_offs))
             .await
             .map_err(BalanceError::Shutdown)?;
         let splice_records = self.kv.list_splice_ins().await?;

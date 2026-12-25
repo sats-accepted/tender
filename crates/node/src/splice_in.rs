@@ -13,8 +13,9 @@ use ldk_node::payment::{ConfirmationStatus, OnchainTxStatus, UnspentOutput};
 use ldk_node::{
     ChannelDetails, Event, ExpectedSpliceInContribution, Node, NodeError, SpliceCandidate,
     SpliceContribution, SpliceDiscardReason, SpliceFailureReason, SpliceParameters, UserChannelId,
-    UserSpliceId,
+    UserSpliceId, WalletTxDelta,
 };
+use tender_core::activity::SpliceInActivityStatus;
 use tender_core::amount::Sat;
 use tender_core::balance::SignedSplice;
 use tender_core::fee_rate::{Bid, FeeRate, MaxOnchainFeeRate};
@@ -26,6 +27,8 @@ use tender_core::splice_in::{
 use tokio::runtime::Handle;
 use tokio::task::JoinError;
 
+use crate::activity;
+use crate::activity_store::{ActivityStore, ActivityStoreError};
 use crate::channels::ChannelState;
 use crate::invoices::bought_open;
 use crate::kv::{
@@ -124,7 +127,40 @@ pub(crate) struct SpliceInConfig {
 }
 
 #[derive(Debug, thiserror::Error)]
+pub(crate) enum SpliceInStoreError {
+    #[error("recording splice-in {user_splice_id} in activity feed")]
+    Activity {
+        #[source]
+        source: Box<ActivityStoreError>,
+        user_splice_id: UserSpliceId,
+    },
+    #[error(transparent)]
+    Kv(#[from] KvError),
+}
+
+impl From<SpliceInStoreError> for SpliceInError {
+    fn from(err: SpliceInStoreError) -> Self {
+        match err {
+            SpliceInStoreError::Activity {
+                source,
+                user_splice_id,
+            } => Self::Activity {
+                source,
+                user_splice_id,
+            },
+            SpliceInStoreError::Kv(err) => Self::Kv(err),
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
 pub enum SpliceInError {
+    #[error("recording splice-in {user_splice_id} in activity feed")]
+    Activity {
+        #[source]
+        source: Box<ActivityStoreError>,
+        user_splice_id: UserSpliceId,
+    },
     #[error("reading the clock to decide on a splice-in")]
     Clock(#[source] SystemTimeError),
     #[error(
@@ -570,7 +606,7 @@ where
 
 /// The automatic splice-ins' driver: its settings, and what it keeps between decisions.
 pub(crate) struct Driver {
-    config: SpliceInConfig,
+    pub(crate) config: SpliceInConfig,
     last_hold: LastHold<OutPoint>,
     starts: Starts,
 }
@@ -611,10 +647,11 @@ async fn due_with(
 async fn snapshot(
     node: &Arc<Node>,
     kv: &KvStore,
+    activity: &ActivityStore,
     lsp: PublicKey,
 ) -> Result<NodeSnapshot, SpliceInError> {
     let negotiating_sends = kv
-        .settle_other_negotiating_onchain_sends(None, &node_oracle(node))
+        .settle_other_negotiating_onchain_sends(activity, None, &node_oracle(node))
         .await
         .map_err(SpliceInError::SettleOnchainSends)?;
     let node = Arc::clone(node);
@@ -630,12 +667,13 @@ async fn snapshot(
 pub(crate) async fn drive(
     node: &Arc<Node>,
     kv: &KvStore,
+    activity: &ActivityStore,
     driver: &mut Driver,
 ) -> Result<Option<SpliceInEvent>, SpliceInError> {
-    let decided_on = snapshot(node, kv, driver.config.lsp).await?;
+    let decided_on = snapshot(node, kv, activity, driver.config.lsp).await?;
     match due_with(kv, &decided_on, driver).await? {
         (None, event) => Ok(event),
-        (Some(starting), _) => start(node, kv, driver, starting).await,
+        (Some(starting), _) => start(node, kv, activity, driver, starting).await,
     }
 }
 
@@ -643,10 +681,11 @@ pub(crate) async fn drive(
 pub(crate) async fn start(
     node: &Arc<Node>,
     kv: &KvStore,
+    activity: &ActivityStore,
     driver: &mut Driver,
     _starting: Starting,
 ) -> Result<Option<SpliceInEvent>, SpliceInError> {
-    let snapshot = snapshot(node, kv, driver.config.lsp).await?;
+    let snapshot = snapshot(node, kv, activity, driver.config.lsp).await?;
     let node_for_splice = Arc::clone(node);
     drive_with(
         kv,
@@ -672,12 +711,20 @@ pub(crate) async fn start(
     .await
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "keeps splice-in negotiated inputs together across persistence and activity recording"
+)]
 async fn on_splice_negotiated_with(
     kv: &KvStore,
+    activity: &ActivityStore,
     user_splice_id: Option<UserSpliceId>,
     txid: Txid,
+    tx_status: Option<OnchainTxStatus>,
+    tx_delta: Option<WalletTxDelta>,
+    best_height: u32,
     find_contribution: impl FnOnce(UserSpliceId) -> Option<RecordedContribution>,
-) -> Result<Option<SpliceInEvent>, KvError> {
+) -> Result<Option<SpliceInEvent>, SpliceInStoreError> {
     let Some(id) = user_splice_id else {
         return Ok(None);
     };
@@ -688,19 +735,35 @@ async fn on_splice_negotiated_with(
         record.contribution = find_contribution(id);
     }
     record.state = SpliceInRecordState::Signed { txid };
+    activity::record_splice_in_signed(
+        activity,
+        id,
+        record.contribution,
+        txid,
+        tx_status,
+        tx_delta,
+        best_height,
+        activity::unix_now_secs(),
+    )
+    .await
+    .map_err(|source| SpliceInStoreError::Activity {
+        source: Box::new(source),
+        user_splice_id: id,
+    })?;
     write_or_pass_over(kv, &record).await?;
     Ok(Some(SpliceInEvent::Started { txid }))
 }
 
 async fn on_splice_negotiation_failed_with(
     kv: &KvStore,
+    activity: &ActivityStore,
     user_splice_id: Option<UserSpliceId>,
     reason: Option<&SpliceFailureReason>,
-) -> Result<Option<SpliceInEvent>, KvError> {
+) -> Result<Option<SpliceInEvent>, SpliceInStoreError> {
     let Some(id) = user_splice_id else {
         return Ok(None);
     };
-    let RecordLookup::Found(_) = read_splice_in_lookup(kv, id).await? else {
+    let RecordLookup::Found(record) = read_splice_in_lookup(kv, id).await? else {
         return Ok(None);
     };
     match reason {
@@ -712,6 +775,25 @@ async fn on_splice_negotiation_failed_with(
         }
         _ => {}
     }
+    let signed_txid = match record.state {
+        SpliceInRecordState::Negotiating => None,
+        SpliceInRecordState::Signed { txid } => Some(txid),
+    };
+    if signed_txid.is_some() || record.contribution.is_some() {
+        activity::record_splice_in_failed(
+            activity,
+            id,
+            record.contribution,
+            signed_txid,
+            SpliceInActivityStatus::Failed,
+            activity::unix_now_secs(),
+        )
+        .await
+        .map_err(|source| SpliceInStoreError::Activity {
+            source: Box::new(source),
+            user_splice_id: id,
+        })?;
+    }
     remove_or_pass_over(kv, id).await?;
     Ok(Some(SpliceInEvent::Failed {
         reason: SpliceInFailure::from(reason),
@@ -720,15 +802,35 @@ async fn on_splice_negotiation_failed_with(
 
 async fn on_splice_discarded_with(
     kv: &KvStore,
+    activity: &ActivityStore,
     user_splice_id: Option<UserSpliceId>,
     txid: Option<Txid>,
     reason: SpliceDiscardReason,
-) -> Result<Vec<SpliceInEvent>, KvError> {
+) -> Result<Vec<SpliceInEvent>, SpliceInStoreError> {
     let failure = SpliceInFailure::from(reason);
+    let activity_status = activity::splice_discard_status(reason);
+    let now_secs = activity::unix_now_secs();
     if let Some(id) = user_splice_id {
-        let RecordLookup::Found(_) = read_splice_in_lookup(kv, id).await? else {
+        let RecordLookup::Found(record) = read_splice_in_lookup(kv, id).await? else {
             return Ok(Vec::new());
         };
+        let signed_txid = match record.state {
+            SpliceInRecordState::Negotiating => None,
+            SpliceInRecordState::Signed { txid } => Some(txid),
+        };
+        activity::record_splice_in_failed(
+            activity,
+            id,
+            record.contribution,
+            txid.or(signed_txid),
+            activity_status,
+            now_secs,
+        )
+        .await
+        .map_err(|source| SpliceInStoreError::Activity {
+            source: Box::new(source),
+            user_splice_id: id,
+        })?;
         remove_or_pass_over(kv, id).await?;
         return Ok(vec![SpliceInEvent::Failed { reason: failure }]);
     }
@@ -739,6 +841,19 @@ async fn on_splice_discarded_with(
     let mut events = Vec::new();
     for record in records {
         if matches!(record.state, SpliceInRecordState::Signed { txid } if txid == discarded_txid) {
+            activity::record_splice_in_failed(
+                activity,
+                record.user_splice_id,
+                record.contribution,
+                Some(discarded_txid),
+                activity_status,
+                now_secs,
+            )
+            .await
+            .map_err(|source| SpliceInStoreError::Activity {
+                source: Box::new(source),
+                user_splice_id: record.user_splice_id,
+            })?;
             remove_or_pass_over(kv, record.user_splice_id).await?;
             events.push(SpliceInEvent::Failed { reason: failure });
         }
@@ -748,15 +863,35 @@ async fn on_splice_discarded_with(
 
 async fn on_channel_ready_with(
     kv: &KvStore,
+    activity: &ActivityStore,
     funding_txid: Option<Txid>,
-) -> Result<Vec<SpliceInEvent>, KvError> {
+    tx_status: Option<OnchainTxStatus>,
+    tx_delta: Option<WalletTxDelta>,
+    best_height: u32,
+) -> Result<Vec<SpliceInEvent>, SpliceInStoreError> {
     let Some(funding_txid) = funding_txid else {
         return Ok(Vec::new());
     };
     let records = kv.list_splice_ins().await?.records;
+    let now_secs = activity::unix_now_secs();
     let mut events = Vec::new();
     for record in records {
         if matches!(record.state, SpliceInRecordState::Signed { txid } if txid == funding_txid) {
+            activity::record_splice_in_signed(
+                activity,
+                record.user_splice_id,
+                record.contribution,
+                funding_txid,
+                tx_status.clone(),
+                tx_delta,
+                best_height,
+                now_secs,
+            )
+            .await
+            .map_err(|source| SpliceInStoreError::Activity {
+                source: Box::new(source),
+                user_splice_id: record.user_splice_id,
+            })?;
             remove_or_pass_over(kv, record.user_splice_id).await?;
             events.push(SpliceInEvent::Confirmed { txid: funding_txid });
         }
@@ -771,24 +906,63 @@ enum SignedOutcome {
     Pending,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct SignedTxView {
+    delta: Option<WalletTxDelta>,
+    outcome: SignedOutcome,
+    status: Option<OnchainTxStatus>,
+}
+
 async fn reconcile_signed_records(
     kv: &KvStore,
+    activity: &ActivityStore,
     records: &[SpliceInRecord],
-    mut classify: impl FnMut(Txid) -> SignedOutcome,
-) -> Result<Vec<SpliceInEvent>, KvError> {
+    best_height: u32,
+    mut classify: impl FnMut(Txid) -> SignedTxView,
+) -> Result<Vec<SpliceInEvent>, SpliceInStoreError> {
     let mut events = Vec::new();
+    let now_secs = activity::unix_now_secs();
     for record in records {
         let SpliceInRecordState::Signed { txid } = record.state else {
             continue;
         };
-        match classify(txid) {
+        let view = classify(txid);
+        match view.outcome {
             SignedOutcome::Conflicted => {
+                activity::record_splice_in_failed(
+                    activity,
+                    record.user_splice_id,
+                    record.contribution,
+                    Some(txid),
+                    SpliceInActivityStatus::Conflicted,
+                    now_secs,
+                )
+                .await
+                .map_err(|source| SpliceInStoreError::Activity {
+                    source: Box::new(source),
+                    user_splice_id: record.user_splice_id,
+                })?;
                 remove_or_pass_over(kv, record.user_splice_id).await?;
                 events.push(SpliceInEvent::Failed {
                     reason: SpliceInFailure::Conflicted,
                 });
             }
             SignedOutcome::Locked => {
+                activity::record_splice_in_signed(
+                    activity,
+                    record.user_splice_id,
+                    record.contribution,
+                    txid,
+                    view.status,
+                    view.delta,
+                    best_height,
+                    now_secs,
+                )
+                .await
+                .map_err(|source| SpliceInStoreError::Activity {
+                    source: Box::new(source),
+                    user_splice_id: record.user_splice_id,
+                })?;
                 remove_or_pass_over(kv, record.user_splice_id).await?;
                 events.push(SpliceInEvent::Confirmed { txid });
             }
@@ -802,7 +976,7 @@ fn classify_signed_on_node(
     node: &Node,
     lsp: PublicKey,
     txids: &[Txid],
-) -> Vec<(Txid, SignedOutcome)> {
+) -> (u32, Vec<(Txid, SignedTxView)>) {
     let locked_txids: HashSet<Txid> = node
         .list_channels()
         .into_iter()
@@ -810,27 +984,36 @@ fn classify_signed_on_node(
         .filter_map(|channel| channel.funding_txo.map(|txo| txo.txid))
         .collect();
     let onchain = node.onchain_payment();
-    txids
+    let best_height = onchain.best_block_height();
+    let views = txids
         .iter()
         .map(|&txid| {
+            let status = onchain.tx_status(&txid);
+            let delta = onchain.tx_wallet_delta(&txid);
             let outcome = if locked_txids.contains(&txid) {
                 SignedOutcome::Locked
-            } else if matches!(
-                onchain.tx_status(&txid),
-                Some(OnchainTxStatus::Conflicted { .. })
-            ) {
+            } else if matches!(status, Some(OnchainTxStatus::Conflicted { .. })) {
                 SignedOutcome::Conflicted
             } else {
                 SignedOutcome::Pending
             };
-            (txid, outcome)
+            (
+                txid,
+                SignedTxView {
+                    delta,
+                    outcome,
+                    status,
+                },
+            )
         })
-        .collect()
+        .collect();
+    (best_height, views)
 }
 
 async fn reconcile_signed(
     node: &Arc<Node>,
     kv: &KvStore,
+    activity: &ActivityStore,
     lsp: PublicKey,
 ) -> Result<Vec<SpliceInEvent>, SpliceInError> {
     let records = kv.list_splice_ins().await?.records;
@@ -846,7 +1029,7 @@ async fn reconcile_signed(
     }
     let node_ref = Arc::clone(node);
     let txids_for_task = signed_txids.clone();
-    let outcomes = Handle::current()
+    let (best_height, outcomes) = Handle::current()
         .spawn_blocking(move || classify_signed_on_node(&node_ref, lsp, &txids_for_task))
         .await
         .map_err(|source| SpliceInError::ReconcileSigned {
@@ -854,21 +1037,27 @@ async fn reconcile_signed(
             txids: signed_txids,
             source,
         })?;
-    reconcile_signed_records(kv, &records, |txid| {
-        outcomes
-            .iter()
-            .find_map(|(id, outcome)| (*id == txid).then_some(*outcome))
-            .unwrap_or(SignedOutcome::Pending)
-    })
-    .await
-    .map_err(SpliceInError::Kv)
+    Ok(
+        reconcile_signed_records(kv, activity, &records, best_height, |txid| {
+            outcomes
+                .iter()
+                .find_map(|(id, view)| (*id == txid).then(|| view.clone()))
+                .unwrap_or(SignedTxView {
+                    delta: None,
+                    outcome: SignedOutcome::Pending,
+                    status: None,
+                })
+        })
+        .await?,
+    )
 }
 
 async fn reconcile_orphaned_negotiating_with(
     kv: &KvStore,
+    activity: &ActivityStore,
     channels: &[ChannelDetails],
     is_splice_request_pending: impl Fn(UserSpliceId) -> bool,
-) -> Result<Vec<SpliceInEvent>, KvError> {
+) -> Result<Vec<SpliceInEvent>, SpliceInStoreError> {
     let live_ids: HashSet<UserSpliceId> = channels
         .iter()
         .filter_map(|channel| channel.splice_details.as_ref())
@@ -885,6 +1074,21 @@ async fn reconcile_orphaned_negotiating_with(
         let pending_in_ldk = live_ids.contains(&record.user_splice_id)
             || is_splice_request_pending(record.user_splice_id);
         if !pending_in_ldk {
+            if record.contribution.is_some() {
+                activity::record_splice_in_failed(
+                    activity,
+                    record.user_splice_id,
+                    record.contribution,
+                    None,
+                    SpliceInActivityStatus::Failed,
+                    activity::unix_now_secs(),
+                )
+                .await
+                .map_err(|source| SpliceInStoreError::Activity {
+                    source: Box::new(source),
+                    user_splice_id: record.user_splice_id,
+                })?;
+            }
             remove_or_pass_over(kv, record.user_splice_id).await?;
             events.push(SpliceInEvent::Failed {
                 reason: SpliceInFailure::Interrupted,
@@ -898,10 +1102,14 @@ async fn reconcile_orphaned_negotiating_with(
 /// have replayed and neither `splice_details` nor `ChannelManager` tracks them.
 pub(crate) async fn reconcile_orphaned_negotiating(
     kv: &KvStore,
+    activity: &ActivityStore,
     node: &Node,
     channels: &[ChannelDetails],
-) -> Result<Vec<SpliceInEvent>, KvError> {
-    reconcile_orphaned_negotiating_with(kv, channels, |id| node.splice_request_pending(id)).await
+) -> Result<Vec<SpliceInEvent>, SpliceInStoreError> {
+    reconcile_orphaned_negotiating_with(kv, activity, channels, |id| {
+        node.splice_request_pending(id)
+    })
+    .await
 }
 
 /// Whether `event` can make a splice-in due.
@@ -919,22 +1127,45 @@ fn runs_driver(event: &Event) -> bool {
 pub(crate) async fn handle_event(
     node: &Arc<Node>,
     kv: &KvStore,
+    activity: &ActivityStore,
     driver: &mut Driver,
     event: &Event,
 ) -> Result<Vec<SpliceInEvent>, SpliceInError> {
     let mut events = match event {
         Event::ChannelClosed { .. } | Event::OnchainWalletSynced { .. } => {
-            reconcile_signed(node, kv, driver.config.lsp).await?
+            reconcile_signed(node, kv, activity, driver.config.lsp).await?
         }
         Event::ChannelReady { funding_txo, .. } => {
-            on_channel_ready_with(kv, funding_txo.map(|txo| txo.txid)).await?
+            let txid = funding_txo.map(|txo| txo.txid);
+            let (tx_status, tx_delta, best_height) = match txid {
+                None => (None, None, 0),
+                Some(txid) => {
+                    let node_ref = Arc::clone(node);
+                    Handle::current()
+                        .spawn_blocking(move || {
+                            let onchain = node_ref.onchain_payment();
+                            (
+                                onchain.tx_status(&txid),
+                                onchain.tx_wallet_delta(&txid),
+                                onchain.best_block_height(),
+                            )
+                        })
+                        .await
+                        .map_err(|source| SpliceInError::ListChannels {
+                            txid,
+                            user_splice_id: None,
+                            source,
+                        })?
+                }
+            };
+            on_channel_ready_with(kv, activity, txid, tx_status, tx_delta, best_height).await?
         }
         Event::SpliceDiscarded {
             reason,
             txid,
             user_splice_id,
             ..
-        } => on_splice_discarded_with(kv, *user_splice_id, *txid, *reason).await?,
+        } => on_splice_discarded_with(kv, activity, *user_splice_id, *txid, *reason).await?,
         Event::SpliceNegotiated {
             new_funding_txo,
             user_splice_id,
@@ -942,17 +1173,32 @@ pub(crate) async fn handle_event(
         } => {
             let node_ref = Arc::clone(node);
             let txid = new_funding_txo.txid;
-            let channels = Handle::current()
-                .spawn_blocking(move || node_ref.list_channels())
+            let (channels, tx_status, tx_delta, best_height) = Handle::current()
+                .spawn_blocking(move || {
+                    let onchain = node_ref.onchain_payment();
+                    (
+                        node_ref.list_channels(),
+                        onchain.tx_status(&txid),
+                        onchain.tx_wallet_delta(&txid),
+                        onchain.best_block_height(),
+                    )
+                })
                 .await
                 .map_err(|source| SpliceInError::ListChannels {
                     txid,
                     user_splice_id: *user_splice_id,
                     source,
                 })?;
-            let started = on_splice_negotiated_with(kv, *user_splice_id, txid, |id| {
-                find_contribution_in_channels(&channels, id)
-            })
+            let started = on_splice_negotiated_with(
+                kv,
+                activity,
+                *user_splice_id,
+                txid,
+                tx_status,
+                tx_delta,
+                best_height,
+                |id| find_contribution_in_channels(&channels, id),
+            )
             .await?;
             started.into_iter().collect()
         }
@@ -960,14 +1206,14 @@ pub(crate) async fn handle_event(
             reason,
             user_splice_id,
             ..
-        } => on_splice_negotiation_failed_with(kv, *user_splice_id, reason.as_ref())
+        } => on_splice_negotiation_failed_with(kv, activity, *user_splice_id, reason.as_ref())
             .await?
             .into_iter()
             .collect(),
         _ => Vec::new(),
     };
     if runs_driver(event) {
-        events.extend(drive(node, kv, driver).await?);
+        events.extend(drive(node, kv, activity, driver).await?);
     }
     Ok(events)
 }
@@ -975,12 +1221,15 @@ pub(crate) async fn handle_event(
 /// Applies queued splice-in events during exclusive startup replay before `Node::start` (spec 04).
 pub(crate) async fn replay_event(
     kv: &KvStore,
+    activity: &ActivityStore,
     channels: &[ChannelDetails],
     event: &Event,
-) -> Result<(), KvError> {
+) -> Result<(), SpliceInStoreError> {
     match event {
         Event::ChannelReady { funding_txo, .. } => {
-            let _ = on_channel_ready_with(kv, funding_txo.map(|txo| txo.txid)).await?;
+            let _ =
+                on_channel_ready_with(kv, activity, funding_txo.map(|txo| txo.txid), None, None, 0)
+                    .await?;
         }
         Event::SpliceDiscarded {
             reason,
@@ -988,16 +1237,23 @@ pub(crate) async fn replay_event(
             user_splice_id,
             ..
         } => {
-            let _ = on_splice_discarded_with(kv, *user_splice_id, *txid, *reason).await?;
+            let _ = on_splice_discarded_with(kv, activity, *user_splice_id, *txid, *reason).await?;
         }
         Event::SpliceNegotiated {
             new_funding_txo,
             user_splice_id,
             ..
         } => {
-            let _ = on_splice_negotiated_with(kv, *user_splice_id, new_funding_txo.txid, |id| {
-                find_contribution_in_channels(channels, id)
-            })
+            let _ = on_splice_negotiated_with(
+                kv,
+                activity,
+                *user_splice_id,
+                new_funding_txo.txid,
+                None,
+                None,
+                0,
+                |id| find_contribution_in_channels(channels, id),
+            )
             .await?;
         }
         Event::SpliceNegotiationFailed {
@@ -1005,7 +1261,9 @@ pub(crate) async fn replay_event(
             user_splice_id,
             ..
         } => {
-            let _ = on_splice_negotiation_failed_with(kv, *user_splice_id, reason.as_ref()).await?;
+            let _ =
+                on_splice_negotiation_failed_with(kv, activity, *user_splice_id, reason.as_ref())
+                    .await?;
         }
         _ => {}
     }
@@ -1525,8 +1783,10 @@ pub(crate) mod tests {
 
             let snapshot = held_snapshot(vec![usable_channel()], unspent(), 1_250);
             let (store, hold) = (&kv, &mut last_hold);
+            let activity = ActivityStore::new(kv.clone());
             let mut events: Vec<SpliceInEvent> = on_splice_negotiation_failed_with(
                 &kv,
+                &activity,
                 Some(id),
                 Some(&SpliceFailureReason::PeerDisconnected),
             )
@@ -1734,9 +1994,14 @@ pub(crate) mod tests {
 
             kv.write_splice_in(&live).await.unwrap();
             kv.write_splice_in(&signed).await.unwrap();
-            let events = reconcile_orphaned_negotiating_with(&kv, &[channel_with_live], |_| false)
-                .await
-                .unwrap();
+            let events = reconcile_orphaned_negotiating_with(
+                &kv,
+                &ActivityStore::new(kv.clone()),
+                &[channel_with_live],
+                |_| false,
+            )
+            .await
+            .unwrap();
             assert_eq!(
                 events,
                 vec![SpliceInEvent::Failed {
@@ -1778,9 +2043,12 @@ pub(crate) mod tests {
             kv.write_splice_in(&locked_before_crash).await.unwrap();
             kv.write_splice_in(&orphan).await.unwrap();
 
-            let events = reconcile_orphaned_negotiating_with(&kv, &[usable_channel()], |id| {
-                id == locked_before_crash_id
-            })
+            let events = reconcile_orphaned_negotiating_with(
+                &kv,
+                &ActivityStore::new(kv.clone()),
+                &[usable_channel()],
+                |id| id == locked_before_crash_id,
+            )
             .await
             .unwrap();
 
@@ -1812,14 +2080,20 @@ pub(crate) mod tests {
         block_on(async {
             kv.write_splice_in(&record).await.unwrap();
 
-            let at_start = reconcile_orphaned_negotiating_with(&kv, &[], |asked| asked == id)
-                .await
-                .unwrap();
+            let at_start = reconcile_orphaned_negotiating_with(
+                &kv,
+                &ActivityStore::new(kv.clone()),
+                &[],
+                |asked| asked == id,
+            )
+            .await
+            .unwrap();
             assert_eq!(at_start, Vec::new());
             assert_eq!(kv.read_splice_in(id).await.unwrap(), Some(record));
 
             let delivered = on_splice_negotiation_failed_with(
                 &kv,
+                &ActivityStore::new(kv.clone()),
                 Some(id),
                 Some(&SpliceFailureReason::ChannelClosing),
             )
@@ -2135,8 +2409,12 @@ pub(crate) mod tests {
         };
 
         block_on(async {
+            let activity = ActivityStore::new(kv.clone());
             kv.write_splice_in(&initial).await.unwrap();
-            let started = on_splice_negotiated_with(&kv, Some(id), txid, |_| Some(backfilled))
+            let started =
+                on_splice_negotiated_with(&kv, &activity, Some(id), txid, None, None, 0, |_| {
+                    Some(backfilled)
+                })
                 .await
                 .unwrap();
             assert_eq!(started, Some(SpliceInEvent::Started { txid }));
@@ -2149,7 +2427,9 @@ pub(crate) mod tests {
                 })
             );
 
-            let confirmed = on_channel_ready_with(&kv, Some(txid)).await.unwrap();
+            let confirmed = on_channel_ready_with(&kv, &activity, Some(txid), None, None, 0)
+                .await
+                .unwrap();
             assert_eq!(confirmed, vec![SpliceInEvent::Confirmed { txid }]);
             assert_eq!(kv.read_splice_in(id).await.unwrap(), None);
         });
@@ -2168,9 +2448,11 @@ pub(crate) mod tests {
         };
 
         block_on(async {
+            let activity = ActivityStore::new(kv.clone());
             kv.write_splice_in(&record).await.unwrap();
             let other_event = on_splice_negotiation_failed_with(
                 &kv,
+                &activity,
                 Some(other),
                 Some(&SpliceFailureReason::PeerDisconnected),
             )
@@ -2181,6 +2463,7 @@ pub(crate) mod tests {
 
             let our_event = on_splice_negotiation_failed_with(
                 &kv,
+                &activity,
                 Some(ours),
                 Some(&SpliceFailureReason::CounterpartyAborted {
                     msg: UntrustedString("busy".to_string()),
@@ -2302,7 +2585,8 @@ pub(crate) mod tests {
                 })
                 .await
                 .unwrap();
-                let events = on_splice_discarded_with(&kv, Some(id), Some(txid), reason)
+                let activity = ActivityStore::new(kv.clone());
+                let events = on_splice_discarded_with(&kv, &activity, Some(id), Some(txid), reason)
                     .await
                     .unwrap();
                 assert_eq!(
@@ -2324,8 +2608,10 @@ pub(crate) mod tests {
             })
             .await
             .unwrap();
+            let activity = ActivityStore::new(kv.clone());
             let events = on_splice_discarded_with(
                 &kv,
+                &activity,
                 None,
                 Some(legacy_txid),
                 SpliceDiscardReason::ChannelClosed,
@@ -2342,6 +2628,7 @@ pub(crate) mod tests {
 
             let unknown = on_splice_discarded_with(
                 &kv,
+                &activity,
                 Some(UserSpliceId(999)),
                 None,
                 SpliceDiscardReason::Abandoned,
@@ -2368,11 +2655,16 @@ pub(crate) mod tests {
         };
 
         block_on(async {
+            let activity = ActivityStore::new(kv.clone());
             kv.write_splice_in(&record).await.unwrap();
             let records = kv.list_splice_ins().await.unwrap().records;
-            let events = reconcile_signed_records(&kv, &records, |seen| {
+            let events = reconcile_signed_records(&kv, &activity, &records, 0, |seen| {
                 assert_eq!(seen, txid);
-                SignedOutcome::Conflicted
+                SignedTxView {
+                    delta: None,
+                    outcome: SignedOutcome::Conflicted,
+                    status: None,
+                }
             })
             .await
             .unwrap();
@@ -2402,19 +2694,30 @@ pub(crate) mod tests {
         };
 
         block_on(async {
+            let activity = ActivityStore::new(kv.clone());
             kv.write(kv::PRIMARY, kv::SPLICE_INS_SECONDARY, &key, vec![0])
                 .await
                 .unwrap();
 
             assert_eq!(
-                on_splice_negotiated_with(&kv, Some(corrupt_id), txid, |_| None)
-                    .await
-                    .unwrap(),
+                on_splice_negotiated_with(
+                    &kv,
+                    &activity,
+                    Some(corrupt_id),
+                    txid,
+                    None,
+                    None,
+                    0,
+                    |_| None,
+                )
+                .await
+                .unwrap(),
                 None
             );
             assert_eq!(
                 on_splice_negotiation_failed_with(
                     &kv,
+                    &activity,
                     Some(corrupt_id),
                     Some(&SpliceFailureReason::LocallyCanceled),
                 )
@@ -2425,6 +2728,7 @@ pub(crate) mod tests {
             assert_eq!(
                 on_splice_discarded_with(
                     &kv,
+                    &activity,
                     Some(corrupt_id),
                     Some(txid),
                     SpliceDiscardReason::Abandoned,
@@ -2513,10 +2817,11 @@ pub(crate) mod tests {
             .await
             .unwrap();
 
-            replay_event(&kv, std::slice::from_ref(&channel), &negotiated)
+            let activity = ActivityStore::new(kv.clone());
+            replay_event(&kv, &activity, std::slice::from_ref(&channel), &negotiated)
                 .await
                 .unwrap();
-            replay_event(&kv, std::slice::from_ref(&channel), &discarded)
+            replay_event(&kv, &activity, std::slice::from_ref(&channel), &discarded)
                 .await
                 .unwrap();
 

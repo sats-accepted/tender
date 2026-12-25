@@ -23,6 +23,7 @@ use tender_core::send::{self, Amount, AmountError, Fit};
 use tokio::runtime::Handle;
 use tokio::task::{JoinError, JoinHandle};
 
+use crate::activity;
 use crate::channels::payment_limit;
 use crate::kv::KvError;
 use crate::{Channels, RgsUrl, Wallet, joined};
@@ -818,6 +819,10 @@ impl Wallet {
     /// an earlier attempt failed cannot be removed, the node refuses the send (naming the RGS
     /// server if no snapshot could be synced), the store cannot be read, or the runtime shuts
     /// down.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "hands off invoice send and records pending activity entry on acceptance"
+    )]
     pub async fn send(
         &self,
         payable: Payable,
@@ -907,21 +912,48 @@ impl Wallet {
             .hand_over(invoice, amount, route)
             .await
             .map_err(shutdown)?;
-        match outcome {
+        let payment_id = match outcome {
+            Ok(payment_id) => payment_id,
             Err(source) => {
                 // Another sync may have applied one since.
                 let sync_failure = sync_failure.filter(|_| !snapshot_applied(&self.node));
-                Err(refused(
+                return Err(refused(
                     asked,
                     &self.rgs_url,
                     sync_failure,
                     payment_limit(&self.node.list_channels()),
                     self.node.fail_stop(),
                     source,
-                ))
+                ));
             }
-            Ok(_) => Ok(attempt),
+        };
+        let already_terminal = matches!(
+            self.blocking(move |node| node.payment_record(&payment_id))
+                .await,
+            Ok(Ok(Some(ref record)))
+                if matches!(
+                    record.details.status,
+                    PaymentStatus::Failed | PaymentStatus::Succeeded
+                )
+        );
+        if !already_terminal {
+            let mode = match attempt {
+                Attempt::Again => activity::LnSendPendingMode::AllowRetryOfFailed,
+                Attempt::First => activity::LnSendPendingMode::Initial,
+            };
+            if let Err(err) = activity::record_ln_send_pending(
+                &self.activity,
+                payment_hash,
+                amount.into(),
+                mode,
+                activity::unix_now_secs(),
+            )
+            .await
+            {
+                log::warn!("recording pending ln_send {payment_hash} in activity feed: {err}");
+            }
         }
+        Ok(attempt)
     }
 }
 

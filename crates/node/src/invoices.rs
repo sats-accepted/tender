@@ -16,6 +16,7 @@ use tender_core::invoice::{InvoiceState as CoreState, Paid, WAKE_CAP, deadline, 
 use tokio::task::JoinError;
 
 use crate::Wallet;
+use crate::activity_store::ActivityStoreError;
 use crate::kv::{
     self, Capacity, InvoiceRecord, KvError, KvOperation, KvStore, OpenInvoice,
     parse_payment_hash_key,
@@ -435,6 +436,10 @@ pub enum RecordError {
 /// Exclusive startup repair failed before the wallet could begin serving (spec 04).
 #[derive(Debug, thiserror::Error)]
 pub enum RepairError {
+    #[error("repairing activity feed during startup repair")]
+    Activity(#[source] ActivityStoreError),
+    #[error("reading node state for activity feed during startup repair")]
+    ActivityNode(#[source] NodeError),
     #[error("repairing open invoices: the clock is before the Unix epoch")]
     Clock(#[source] SystemTimeError),
     #[error("acknowledging a replayed node event during startup repair")]

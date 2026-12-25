@@ -21,7 +21,7 @@ use ldk_node::payment::OnchainTxStatus;
 use ldk_node::{
     ChannelDetails, Event, Node, NodeError, OnchainOperationId, PreparedBroadcastOutcome,
     PreparedOnchainTx, SpliceContribution, SpliceFailureReason, SpliceOutRound,
-    SpliceOutRoundState, SpliceParameters, SpliceTxStatus, UserSpliceId,
+    SpliceOutRoundState, SpliceParameters, SpliceTxStatus, UserSpliceId, WalletTxDelta,
 };
 use tender_core::amount::{Msat, Sat};
 use tender_core::fee_rate::{FeeRate, MaxOnchainFeeRate, ResolvedRate, SatPerVb};
@@ -32,6 +32,8 @@ use tokio::runtime::Handle;
 use tokio::sync::{OwnedMutexGuard, mpsc};
 use tokio::task::JoinError;
 
+use crate::activity::{self, OnchainSendWriteMode};
+use crate::activity_store::{ActivityStore, ActivityStoreError};
 use crate::kv::{
     KvError, KvOperation, KvStore, ONCHAIN_PAYMENTS_SECONDARY, PRIMARY, RecordDecodeError, kv_io,
     parse_payment_hash_key,
@@ -90,7 +92,7 @@ pub(crate) struct Versions {
 }
 
 impl Versions {
-    fn one(first: SignedVersion) -> Self {
+    pub(crate) fn one(first: SignedVersion) -> Self {
         Self {
             first,
             later: Vec::new(),
@@ -274,6 +276,7 @@ struct Prior {
 /// splice slot, taken first, and the send's. This and what it becomes keep the store and the node of
 /// the check to themselves, so that no step can go by others or by another decision.
 pub(crate) struct Cleared<N> {
+    activity: ActivityStore,
     held: SendLock,
     kv: KvStore,
     next_direct_version: u32,
@@ -295,6 +298,7 @@ pub(crate) struct Decided<N> {
 /// Dropping it records nothing, so an attempt whose outcome is unknown stays negotiating.
 #[must_use = "LDK is to be asked for this attempt's send"]
 pub(crate) struct BegunSend<N> {
+    activity: ActivityStore,
     held: SendLock,
     kv: KvStore,
     node: N,
@@ -333,6 +337,7 @@ impl<N> Decided<N> {
         let Self {
             cleared:
                 Cleared {
+                    activity,
                     held,
                     kv,
                     next_direct_version,
@@ -378,7 +383,17 @@ impl<N> Decided<N> {
         kv.write_onchain_send(&held, &send)
             .await
             .map_err(|source| OnchainSendError::new(id, OnchainSendReason::Unrecorded(source)))?;
+        let _ = record_send_activity(
+            &activity,
+            id,
+            &send,
+            &SendView::default(),
+            OnchainSendWriteMode::Upsert,
+            false,
+        )
+        .await;
         Ok(BegunSend {
+            activity,
             held,
             kv,
             node,
@@ -394,6 +409,7 @@ impl<N: SpliceOutNode> BegunSend<N> {
     /// answer. The send as it is then, or why it failed at once.
     pub(crate) async fn make(self) -> Result<(SendAttempt, OnchainPayment), OnchainSendError> {
         let Self {
+            activity,
             held,
             kv,
             node,
@@ -407,15 +423,22 @@ impl<N: SpliceOutNode> BegunSend<N> {
             SendAttempt::First
         };
         match plan {
-            Plan::Direct(direct) => make_direct(held, kv, node, send, direct, attempt).await,
+            Plan::Direct(direct) => {
+                make_direct(activity, held, kv, node, send, direct, attempt).await
+            }
             Plan::SpliceOut(splice_out) => {
-                make_splice(held, kv, node, send, splice_out, attempt).await
+                make_splice(activity, held, kv, node, send, splice_out, attempt).await
             }
         }
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "holds the locked direct-send context across persist, activity record, and broadcast"
+)]
 async fn record_direct_prepared<N: SpliceOutNode>(
+    activity: &ActivityStore,
     held: &SendLock,
     kv: &KvStore,
     node: &N,
@@ -429,6 +452,15 @@ async fn record_direct_prepared<N: SpliceOutNode>(
     kv.write_onchain_send(held, &signed)
         .await
         .map_err(|source| OnchainSendError::new(id, OnchainSendReason::SignedUnrecorded(source)))?;
+    let _ = record_send_activity(
+        activity,
+        id,
+        &signed,
+        &SendView::default(),
+        OnchainSendWriteMode::Upsert,
+        false,
+    )
+    .await;
     kv.onchain_sends.clear_settled(held, &signed);
     kv.onchain_sends.seed_seen(
         held,
@@ -455,6 +487,7 @@ async fn record_direct_prepared<N: SpliceOutNode>(
 }
 
 async fn make_direct<N: SpliceOutNode>(
+    activity: ActivityStore,
     held: SendLock,
     kv: KvStore,
     node: N,
@@ -490,12 +523,16 @@ async fn make_direct<N: SpliceOutNode>(
             },
         ),
         Ok(Ok(prepared)) => {
-            return record_direct_prepared(&held, &kv, &node, send, op_id, prepared, attempt).await;
+            return record_direct_prepared(
+                &activity, &held, &kv, &node, send, op_id, prepared, attempt,
+            )
+            .await;
         }
     };
     log::warn!("direct send {id} (version {}): {why}", op_id.version);
     match kv
         .settle_held_send(
+            &activity,
             &held,
             send,
             ended,
@@ -549,6 +586,7 @@ async fn make_direct<N: SpliceOutNode>(
 }
 
 async fn make_splice<N: SpliceOutNode>(
+    activity: ActivityStore,
     held: SendLock,
     kv: KvStore,
     node: N,
@@ -599,6 +637,15 @@ async fn make_splice<N: SpliceOutNode>(
                 }
                 None => send,
             };
+            let _ = record_send_activity(
+                &activity,
+                id,
+                &send,
+                &SendView::default(),
+                OnchainSendWriteMode::Upsert,
+                false,
+            )
+            .await;
             let payment = send.payment(id, &SendView::default());
             return Ok((attempt, payment));
         }
@@ -606,6 +653,7 @@ async fn make_splice<N: SpliceOutNode>(
     log::warn!("splice {user_splice_id} of send {id}: {why}");
     match kv
         .settle_held_send(
+            &activity,
             &held,
             send,
             ended,
@@ -800,6 +848,7 @@ impl DirectView {
 pub(crate) struct SendView {
     pub(crate) direct: DirectView,
     pub(crate) splices: Splices,
+    pub(crate) tx_deltas: HashMap<Txid, WalletTxDelta>,
 }
 
 impl SendView {
@@ -2040,6 +2089,15 @@ impl Sends {
         open.iter().copied().collect()
     }
 
+    #[cfg(test)]
+    pub(crate) async fn lock_for_test(&self, id: OnchainSendId) -> SendLock {
+        self.lock(id).await
+    }
+
+    pub(crate) fn open_ids(&self) -> Vec<OnchainSendId> {
+        self.open()
+    }
+
     pub(crate) fn set_open(&self, held: &SendLock, is_open: bool) {
         let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
         if is_open {
@@ -2255,14 +2313,15 @@ impl KvStore {
 
     /// Changes `send`, read under `held`, by what `oracle` returns for its attempts, unless
     /// `change` is `None`; returns it as it is then, with that answer.
-    async fn change_asked_send<O: SendOracle>(
+    async fn change_asked_send<O: SendOracle<Error = SettleError>>(
         &self,
+        activity: &ActivityStore,
         held: &SendLock,
         send: OnchainSend,
         observe: Observe<'_>,
         oracle: &O,
         change: impl FnOnce(OnchainSend, &SendView) -> Option<OnchainSend>,
-    ) -> Result<(OnchainSend, SendView), O::Error> {
+    ) -> Result<(OnchainSend, SendView), SettleError> {
         let was_negotiating = send.recorded == Recorded::Negotiating;
         let pending_direct_op = send.pending_direct_op_id(held.id);
         let was_pending_direct_bump = send.pending_direct_bump();
@@ -2284,6 +2343,16 @@ impl KvStore {
             self.onchain_sends.set_open(held, false);
             return Ok((send, view));
         }
+        let strict = !matches!(observe, Observe::OutsideLoop);
+        let write_mode = match observe {
+            Observe::OutsideLoop | Observe::Seed if !view.is_open(&send) => {
+                OnchainSendWriteMode::UpdateExistingOnly
+            }
+            Observe::Collect(_) | Observe::OutsideLoop | Observe::Replay | Observe::Seed => {
+                OnchainSendWriteMode::Upsert
+            }
+        };
+        record_send_activity(activity, held.id, &send, &view, write_mode, strict).await?;
         if let Some(op_id) = pending_direct_op
             && matches!(view.direct.prepared, PreparedState::Found(_))
             && send.pending_direct_op_id(held.id).is_none()
@@ -2421,13 +2490,14 @@ impl KvStore {
     }
 
     /// Settles the send of `id`, if its record can be read. An attempt ends in no other way.
-    async fn settle_onchain_send<O: SendOracle>(
+    async fn settle_onchain_send<O: SendOracle<Error = SettleError>>(
         &self,
+        activity: &ActivityStore,
         id: OnchainSendId,
         queued: Queued,
         observe: Observe<'_>,
         oracle: &O,
-    ) -> Result<Option<(OnchainSend, SendView, bool)>, O::Error> {
+    ) -> Result<Option<(OnchainSend, SendView, bool)>, SettleError> {
         // Held from before the read: an answer older than another task's write could fail what it
         // signed.
         let held = self.onchain_sends.lock(id).await;
@@ -2441,7 +2511,7 @@ impl KvStore {
             Stored::Send(send) => {
                 let was_pending_direct = send.pending_direct_op_id(id).is_some();
                 let (settled, view) = self
-                    .settle_held_send(&held, *send, None, queued, observe, oracle)
+                    .settle_held_send(activity, &held, *send, None, queued, observe, oracle)
                     .await?;
                 let already_broadcast =
                     was_pending_direct && matches!(view.direct.prepared, PreparedState::Found(_));
@@ -2450,15 +2520,20 @@ impl KvStore {
         }
     }
 
-    pub(crate) async fn settle_held_send<O: SendOracle>(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "keeps activity store alongside lock, send, settle mode, and oracle"
+    )]
+    pub(crate) async fn settle_held_send<O: SendOracle<Error = SettleError>>(
         &self,
+        activity: &ActivityStore,
         held: &SendLock,
         send: OnchainSend,
         ended: Option<EndedAttempt>,
         queued: Queued,
         observe: Observe<'_>,
         oracle: &O,
-    ) -> Result<(OnchainSend, SendView), O::Error> {
+    ) -> Result<(OnchainSend, SendView), SettleError> {
         let reported = self.onchain_sends.reported(held);
         let accepted = self.onchain_sends.accepted_of(&send);
         let mode = match queued {
@@ -2468,31 +2543,44 @@ impl KvStore {
                 reported: &reported,
             },
         };
-        self.change_asked_send(held, send, observe, oracle, |send, view| {
+        self.change_asked_send(activity, held, send, observe, oracle, |send, view| {
             send.settled(view, ended, mode)
         })
         .await
     }
 
     /// Settles every open send other than `skip`.
-    async fn settle_open_sends<O: SendOracle>(
+    async fn settle_open_sends<O: SendOracle<Error = SettleError>>(
         &self,
+        activity: &ActivityStore,
         skip: Option<OnchainSendId>,
         queued: Queued,
         mut events: Option<&mut Vec<OnchainSendEvent>>,
         oracle: &O,
-    ) -> Result<(), O::Error> {
+    ) -> Result<(), SettleError> {
         for id in self.onchain_sends.open() {
             if skip != Some(id) {
                 let observe = match events.as_deref_mut() {
                     Some(events) => Observe::Collect(events),
                     None => Observe::Replay,
                 };
-                self.settle_onchain_send(id, queued, observe, oracle)
+                self.settle_onchain_send(activity, id, queued, observe, oracle)
                     .await?;
             }
         }
         Ok(())
+    }
+
+    pub(crate) async fn has_negotiating_onchain_send(&self) -> Result<bool, KvError> {
+        for id in self.onchain_sends.open() {
+            let held = self.onchain_sends.lock(id).await;
+            if let Stored::Send(send) = self.stored_onchain_send(&held).await?
+                && send.recorded == Recorded::Negotiating
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Current `user_splice_id` of every open splice-out send other than `skip` whose record is
@@ -2519,25 +2607,29 @@ impl KvStore {
 
     /// Settles every open `Negotiating` send other than `skip`, returning the current
     /// `user_splice_id` of each splice-out that remains `Negotiating`.
-    pub(crate) async fn settle_other_negotiating_onchain_sends<O: SendOracle>(
+    pub(crate) async fn settle_other_negotiating_onchain_sends<
+        O: SendOracle<Error = SettleError>,
+    >(
         &self,
+        activity: &ActivityStore,
         skip: Option<OnchainSendId>,
         oracle: &O,
-    ) -> Result<Vec<UserSpliceId>, O::Error> {
+    ) -> Result<Vec<UserSpliceId>, SettleError> {
         Ok(self
-            .settle_and_check_other_onchain_sends(skip, None, oracle)
+            .settle_and_check_other_onchain_sends(activity, skip, None, oracle)
             .await?
             .negotiating)
     }
 
     /// Settles every open `Negotiating` send other than `skip`, and if `match_request` is given,
     /// returns any other open send to the same address and amount that may still confirm.
-    pub(crate) async fn settle_and_check_other_onchain_sends<O: SendOracle>(
+    pub(crate) async fn settle_and_check_other_onchain_sends<O: SendOracle<Error = SettleError>>(
         &self,
+        activity: &ActivityStore,
         skip: Option<OnchainSendId>,
         match_request: Option<&Request>,
         oracle: &O,
-    ) -> Result<OtherSends, O::Error> {
+    ) -> Result<OtherSends, SettleError> {
         let mut negotiating = Vec::new();
         let mut duplicate = None;
         for id in self.onchain_sends.open() {
@@ -2558,6 +2650,7 @@ impl KvStore {
                     if send.recorded == Recorded::Negotiating {
                         let (settled, view) = self
                             .settle_held_send(
+                                activity,
                                 &held,
                                 *send,
                                 None,
@@ -2609,13 +2702,23 @@ impl KvStore {
     /// Settles every readable send at start, in any state: a round of one that failed, or an
     /// unrecorded one of one that is signed, can confirm too. Also rebroadcasts any confirming
     /// signed direct send whose broadcast may have been cut short before the stop.
-    async fn settle_every_onchain_send<O: SendOracle>(&self, oracle: &O) -> Result<(), O::Error> {
+    async fn settle_every_onchain_send<O: SendOracle<Error = SettleError>>(
+        &self,
+        activity: &ActivityStore,
+        oracle: &O,
+    ) -> Result<(), SettleError> {
         let mut page = None;
         loop {
             let Page { ids, next, .. } = self.onchain_sends_page(page).await?;
             for id in ids {
                 if let Some((send, view, already_broadcast)) = self
-                    .settle_onchain_send(id, Queued::BeforeTheStart, Observe::Seed, oracle)
+                    .settle_onchain_send(
+                        activity,
+                        id,
+                        Queued::BeforeTheStart,
+                        Observe::Seed,
+                        oracle,
+                    )
                     .await?
                     && !already_broadcast
                     && view.direct.prepared != PreparedState::Corrupt
@@ -2641,6 +2744,7 @@ impl KvStore {
     /// The send of `held`'s id once it is settled, with what LDK and LDK Node say of it.
     pub(crate) async fn settled_onchain_send<N: SpliceOutNode>(
         &self,
+        activity: &ActivityStore,
         held: &SendLock,
         node: &N,
     ) -> Result<Option<(OnchainSend, SendView)>, OnchainSendError> {
@@ -2650,6 +2754,7 @@ impl KvStore {
                 Some(send) => {
                     let (send, view) = self
                         .settle_held_send(
+                            activity,
                             held,
                             send,
                             None,
@@ -2678,11 +2783,12 @@ impl KvStore {
     /// What one at `request` under `held`'s id would inherit, once the send is settled.
     async fn prior_of<N: SpliceOutNode>(
         &self,
+        activity: &ActivityStore,
         held: &SendLock,
         request: &Request,
         node: &N,
     ) -> Result<Prior, OnchainSendError> {
-        let Some((send, view)) = self.settled_onchain_send(held, node).await? else {
+        let Some((send, view)) = self.settled_onchain_send(activity, held, node).await? else {
             return Ok(Prior::default());
         };
         send.into_prior(held.id, request, &view)
@@ -2707,13 +2813,16 @@ impl KvStore {
     /// An error if a send keeps an attempt at `request` under `id` from beginning now.
     pub(crate) async fn no_onchain_send_in_the_way<N: SpliceOutNode>(
         &self,
+        activity: &ActivityStore,
         id: OnchainSendId,
         request: &Request,
         node: &N,
         patience: Patience,
     ) -> Result<(), OnchainSendError> {
         let held = self.lock_onchain_send(id, patience).await?;
-        self.prior_of(&held, request, node).await.map(drop)
+        self.prior_of(activity, &held, request, node)
+            .await
+            .map(drop)
     }
 
     /// Settles the send of `id` and clears `request` for an attempt under it, if the id is new, or
@@ -2721,6 +2830,7 @@ impl KvStore {
     /// nothing change the record, until what this returns is dropped.
     pub(crate) async fn clear_onchain_send<N: SpliceOutNode>(
         &self,
+        activity: ActivityStore,
         starting: Starting,
         id: OnchainSendId,
         request: Request,
@@ -2731,8 +2841,9 @@ impl KvStore {
         let Prior {
             next_direct_version,
             replaced,
-        } = self.prior_of(&held, &request, &node).await?;
+        } = self.prior_of(&activity, &held, &request, &node).await?;
         Ok(Cleared {
+            activity,
             held,
             kv: self.clone(),
             next_direct_version,
@@ -3041,6 +3152,7 @@ pub(crate) fn send_view_on_node(
     };
     let fail_stopped = node.fail_stop().is_some();
     let mut tx_statuses = HashMap::new();
+    let mut tx_deltas = HashMap::new();
     for txid in query
         .stored_txids
         .into_iter()
@@ -3052,6 +3164,18 @@ pub(crate) fn send_view_on_node(
         {
             tx_statuses.insert(txid, status);
         }
+        if !tx_deltas.contains_key(&txid)
+            && let Some(delta) = onchain.tx_wallet_delta(&txid)
+        {
+            tx_deltas.insert(txid, delta);
+        }
+    }
+    for round in &splices.rounds {
+        if !tx_deltas.contains_key(&round.txid)
+            && let Some(delta) = onchain.tx_wallet_delta(&round.txid)
+        {
+            tx_deltas.insert(round.txid, delta);
+        }
     }
     Ok(SendView {
         direct: DirectView {
@@ -3061,6 +3185,7 @@ pub(crate) fn send_view_on_node(
             tx_statuses,
         },
         splices,
+        tx_deltas,
     })
 }
 
@@ -3137,6 +3262,12 @@ pub(crate) fn broadcast_prepared_best_effort(
 /// Why a send on chain could not be brought up to date.
 #[derive(Debug, thiserror::Error)]
 pub enum SettleError {
+    #[error("recording activity entry for send {id}")]
+    Activity {
+        id: OnchainSendId,
+        #[source]
+        source: Box<ActivityStoreError>,
+    },
     #[error("asking LDK about send {id}: the task did not finish")]
     Ask {
         id: OnchainSendId,
@@ -3182,22 +3313,51 @@ fn should_emit_bump_failed(
         )
 }
 
+async fn record_send_activity(
+    activity: &ActivityStore,
+    id: OnchainSendId,
+    send: &OnchainSend,
+    view: &SendView,
+    mode: OnchainSendWriteMode,
+    strict: bool,
+) -> Result<(), SettleError> {
+    match activity::record_onchain_send(activity, id, send, view, mode, activity::unix_now_secs())
+        .await
+    {
+        Ok(()) => Ok(()),
+        Err(source) if strict => Err(SettleError::Activity {
+            id,
+            source: Box::new(source),
+        }),
+        Err(source) => {
+            log::warn!("recording activity entry for on-chain send {id}: {source}");
+            Ok(())
+        }
+    }
+}
+
 /// Applies a splice or sync event of LDK Node's to the sends it concerns.
 ///
 /// A round the LSP started, to replace the wallet's, carries the wallet's contribution and its
 /// `user_splice_id` along, so its [`Event::SpliceNegotiated`] adds a version like any other.
-async fn record_event<O: SendOracle>(
+#[expect(
+    clippy::too_many_lines,
+    reason = "dispatches all splice and sync events to send settlement and activity recording"
+)]
+async fn record_event<O: SendOracle<Error = SettleError>>(
     kv: &KvStore,
+    activity: &ActivityStore,
     event: &Event,
     queued: Queued,
     mut events: Option<&mut Vec<OnchainSendEvent>>,
     oracle: &O,
-) -> Result<(), O::Error> {
+) -> Result<(), SettleError> {
     match event {
         Event::ChannelReady { .. }
         | Event::OnchainWalletSynced { .. }
         | Event::SpliceTxStatusChanged { .. } => {
-            kv.settle_open_sends(None, queued, events, oracle).await
+            kv.settle_open_sends(activity, None, queued, events, oracle)
+                .await
         }
         Event::SpliceNegotiated {
             new_funding_txo,
@@ -3223,14 +3383,22 @@ async fn record_event<O: SendOracle>(
                             Some(events) => Observe::Collect(events),
                             None => Observe::Replay,
                         };
-                        kv.change_asked_send(&held, *send, observe, oracle, |send, view| {
-                            send.with_negotiated_round(id, *user_splice_id, txid, view)
-                        })
+                        kv.change_asked_send(
+                            activity,
+                            &held,
+                            *send,
+                            observe,
+                            oracle,
+                            |send, view| {
+                                send.with_negotiated_round(id, *user_splice_id, txid, view)
+                            },
+                        )
                         .await?;
                     }
                 }
             }
-            kv.settle_open_sends(handled, queued, events, oracle).await
+            kv.settle_open_sends(activity, handled, queued, events, oracle)
+                .await
         }
         Event::SpliceNegotiationFailed {
             reason,
@@ -3260,6 +3428,7 @@ async fn record_event<O: SendOracle>(
                         };
                         let (settled, view) = kv
                             .settle_held_send(
+                                activity,
                                 &held,
                                 *send,
                                 Some(EndedAttempt::Splice(ended)),
@@ -3279,7 +3448,8 @@ async fn record_event<O: SendOracle>(
                     }
                 }
             }
-            kv.settle_open_sends(handled, queued, events, oracle).await
+            kv.settle_open_sends(activity, handled, queued, events, oracle)
+                .await
         }
         _ => Ok(()),
     }
@@ -3360,24 +3530,35 @@ where
 pub(crate) async fn handle_event(
     node: &Arc<Node>,
     kv: &KvStore,
+    activity: &ActivityStore,
     event: &Event,
 ) -> Result<Vec<OnchainSendEvent>, SettleError> {
-    handle_event_with(kv, event, &node_oracle(node)).await
+    handle_event_with(kv, activity, event, &node_oracle(node)).await
 }
 
 async fn handle_event_with<O: SendOracle<Error = SettleError>>(
     kv: &KvStore,
+    activity: &ActivityStore,
     event: &Event,
     oracle: &O,
 ) -> Result<Vec<OnchainSendEvent>, SettleError> {
     let mut events = Vec::new();
-    record_event(kv, event, Queued::SinceTheStart, Some(&mut events), oracle).await?;
+    record_event(
+        kv,
+        activity,
+        event,
+        Queued::SinceTheStart,
+        Some(&mut events),
+        oracle,
+    )
+    .await?;
     Ok(events)
 }
 
 /// Applies an event queued before the stop, during exclusive startup replay (spec 04).
 pub(crate) async fn replay_event(
     kv: &KvStore,
+    activity: &ActivityStore,
     event: &Event,
     ask: impl Fn(OnchainSendId, SendQuery) -> Result<SendView, SettleError>,
 ) -> Result<(), SettleError> {
@@ -3385,18 +3566,19 @@ pub(crate) async fn replay_event(
         ask,
         broadcast: |_, _| Ok(()),
     };
-    record_event(kv, event, Queued::BeforeTheStart, None, &oracle).await
+    record_event(kv, activity, event, Queued::BeforeTheStart, None, &oracle).await
 }
 
 /// Spec 03, Records and restarts: settles every send once the queued events have been replayed and
 /// before the node starts, rebroadcasting any confirming direct sends.
 pub(crate) async fn repair(
     kv: &KvStore,
+    activity: &ActivityStore,
     ask: impl Fn(OnchainSendId, SendQuery) -> Result<SendView, SettleError>,
     broadcast: impl Fn(OnchainSendId, OnchainOperationId) -> Result<(), SettleError>,
 ) -> Result<(), SettleError> {
     let oracle = SyncOracle { ask, broadcast };
-    kv.settle_every_onchain_send(&oracle).await
+    kv.settle_every_onchain_send(activity, &oracle).await
 }
 
 #[cfg(test)]
@@ -3574,7 +3756,14 @@ pub(crate) mod tests {
         let node = FakeNode::over(ldk.clone());
         let amount = request.amount;
         let to = request.address.clone();
-        let cleared = kv.clear_onchain_send(starting, id, request, node, patience());
+        let cleared = kv.clear_onchain_send(
+            ActivityStore::new(kv.clone()),
+            starting,
+            id,
+            request,
+            node,
+            patience(),
+        );
         let cleared = match cleared.await {
             Err(error) => match error.into_reason() {
                 OnchainSendReason::OtherRequest { existing } => {
@@ -3793,6 +3982,7 @@ pub(crate) mod tests {
                     tx_statuses,
                 },
                 splices,
+                tx_deltas: HashMap::new(),
             })
         }
 
@@ -3841,6 +4031,7 @@ pub(crate) mod tests {
         SendView {
             direct: DirectView::default(),
             splices,
+            tx_deltas: HashMap::new(),
         }
     }
 
@@ -3917,7 +4108,8 @@ pub(crate) mod tests {
         event: &Event,
     ) -> Result<Vec<OnchainSendEvent>, SettleError> {
         let oracle = ldk.oracle();
-        block_on(handle_event_with(kv, event, &oracle))
+        let activity = ActivityStore::new(kv.clone());
+        block_on(handle_event_with(kv, &activity, event, &oracle))
     }
 
     fn live(kv: &KvStore, ldk: &Ldk, event: &Event) -> Option<OnchainSendId> {
@@ -3928,7 +4120,8 @@ pub(crate) mod tests {
 
     /// An event queued before the start, by the way the start takes.
     fn replayed(kv: &KvStore, ldk: &Ldk, event: &Event) -> Option<OnchainSendId> {
-        let replay = replay_event(kv, event, |id, query| {
+        let activity = ActivityStore::new(kv.clone());
+        let replay = replay_event(kv, &activity, event, |id, query| {
             ldk.view(id, &query, ldk.fail_stopped)
         });
         changed_by(kv, || block_on(replay).unwrap())
@@ -3953,8 +4146,10 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn repair_by(kv: &KvStore, ldk: &Ldk) -> Result<(), SettleError> {
+        let activity = ActivityStore::new(kv.clone());
         block_on(repair(
             kv,
+            &activity,
             |id, query| ldk.view(id, &query, ldk.fail_stopped),
             |_, _| Ok(()),
         ))
@@ -5229,6 +5424,7 @@ pub(crate) mod tests {
             ..Ldk::default()
         };
         block_on(kv.settle_onchain_send(
+            &ActivityStore::new(kv.clone()),
             id(200),
             Queued::SinceTheStart,
             Observe::OutsideLoop,
@@ -5250,6 +5446,7 @@ pub(crate) mod tests {
             assert!(!may_retry(&kv, &undrained));
 
             block_on(kv.settle_onchain_send(
+                &ActivityStore::new(kv.clone()),
                 ID,
                 Queued::SinceTheStart,
                 Observe::OutsideLoop,
@@ -5896,10 +6093,19 @@ pub(crate) mod tests {
             let ldk = Ldk::default();
             let node = FakeNode::over(ldk.clone());
             let starting = block_on(SpliceSlot::default().start());
-            let clear = kv.clear_onchain_send(starting, id, request(), node.clone(), patience());
+            let clear = kv.clear_onchain_send(
+                ActivityStore::new(kv.clone()),
+                starting,
+                id,
+                request(),
+                node.clone(),
+                patience(),
+            );
             let cleared = block_on(clear).map(drop);
             let request = request();
-            let in_the_way = kv.no_onchain_send_in_the_way(id, &request, &node, patience());
+            let activity = ActivityStore::new(kv.clone());
+            let in_the_way =
+                kv.no_onchain_send_in_the_way(&activity, id, &request, &node, patience());
             let in_the_way = block_on(in_the_way);
             let unread = |result: Result<(), OnchainSendError>| {
                 let error = result.unwrap_err();
@@ -5929,6 +6135,7 @@ pub(crate) mod tests {
                 );
             }
             block_on(kv.settle_onchain_send(
+                &ActivityStore::new(kv.clone()),
                 id,
                 Queued::SinceTheStart,
                 Observe::OutsideLoop,
@@ -5979,7 +6186,9 @@ pub(crate) mod tests {
             secondary: &str,
             key: &str,
         ) -> impl Future<Output = Result<Vec<u8>, io::Error>> + 'static + Send {
-            self.reads.fetch_add(1, Ordering::SeqCst);
+            if secondary == ONCHAIN_PAYMENTS_SECONDARY {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+            }
             let read = KVStore::read(&self.memory, primary, secondary, key);
             async move {
                 let read = read.await;
@@ -5995,12 +6204,16 @@ pub(crate) mod tests {
             key: &str,
             buf: Vec<u8>,
         ) -> impl Future<Output = Result<(), io::Error>> + 'static + Send {
-            let left = self
-                .writes
-                .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
-                    left.checked_sub(1)
-                });
-            let is_kept = left.is_ok() || self.keeps_failed;
+            let track = secondary == ONCHAIN_PAYMENTS_SECONDARY;
+            let left = if track {
+                self.writes
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                        left.checked_sub(1)
+                    })
+            } else {
+                Ok(0)
+            };
+            let is_kept = !track || left.is_ok() || self.keeps_failed;
             let write = is_kept.then(|| KVStore::write(&self.memory, primary, secondary, key, buf));
             async move {
                 if let Some(write) = write {
@@ -6077,15 +6290,23 @@ pub(crate) mod tests {
         let slowly = SlowOracle(&ldk);
         block_on(async {
             let mut events = Vec::new();
+            let activity = ActivityStore::new(kv.clone());
             let (signed, settled) = tokio::join!(
                 record_event(
                     &kv,
+                    &activity,
                     &signed,
                     Queued::SinceTheStart,
                     Some(&mut events),
                     &oracle,
                 ),
-                kv.settle_onchain_send(ID, Queued::SinceTheStart, Observe::OutsideLoop, &slowly),
+                kv.settle_onchain_send(
+                    &activity,
+                    ID,
+                    Queued::SinceTheStart,
+                    Observe::OutsideLoop,
+                    &slowly,
+                ),
             );
             signed.unwrap();
             settled.unwrap();
@@ -6126,7 +6347,9 @@ pub(crate) mod tests {
         let cell_oracle = CellOracle(&ldk);
         block_on(async {
             let held = kv.onchain_sends.lock(ID).await;
+            let activity = ActivityStore::new(kv.clone());
             let settle = kv.settle_onchain_send(
+                &activity,
                 ID,
                 Queued::SinceTheStart,
                 Observe::OutsideLoop,
@@ -6147,6 +6370,77 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn activity_write_io_error_returns_settle_activity_in_live_and_replay_hooks() {
+        use ldk_node::lightning::util::persist::{KVStoreSync, PaginatedKVStoreSync};
+
+        struct FailActivity {
+            memory: Arc<Memory>,
+        }
+        impl KVStoreSync for FailActivity {
+            fn read(&self, p: &str, s: &str, k: &str) -> io::Result<Vec<u8>> {
+                self.memory.read(p, s, k)
+            }
+            fn write(&self, p: &str, s: &str, k: &str, buf: Vec<u8>) -> io::Result<()> {
+                if s == crate::kv::ACTIVITY_SECONDARY {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Other,
+                        "activity write failed",
+                    ));
+                }
+                self.memory.write(p, s, k, buf)
+            }
+            fn remove(&self, p: &str, s: &str, k: &str, lazy: bool) -> io::Result<()> {
+                self.memory.remove(p, s, k, lazy)
+            }
+            fn list(&self, p: &str, s: &str) -> io::Result<Vec<String>> {
+                self.memory.list(p, s)
+            }
+        }
+        impl PaginatedKVStoreSync for FailActivity {
+            fn list_paginated(
+                &self,
+                p: &str,
+                s: &str,
+                tok: Option<PageToken>,
+            ) -> io::Result<PaginatedListResponse> {
+                self.memory.list_paginated(p, s, tok)
+            }
+        }
+
+        let memory = Arc::new(Memory::default());
+        put(&memory, ID, encode(&send(Recorded::Negotiating)));
+        let kv = KvStore::from_store(PaginatedKVStoreSyncWrapper(Arc::new(FailActivity {
+            memory,
+        })));
+        let activity = ActivityStore::new(kv.clone());
+        let ldk = Ldk::with_rounds(&[confirmed(7, 6)]);
+
+        let live_err = block_on(handle_event_with(
+            &kv,
+            &activity,
+            &signed_event(Some(FIRST), 7),
+            &ldk.oracle(),
+        ))
+        .unwrap_err();
+        assert!(matches!(
+            live_err,
+            SettleError::Activity { id, .. } if id == ID
+        ));
+
+        let replay_err = block_on(replay_event(
+            &kv,
+            &activity,
+            &signed_event(Some(FIRST), 7),
+            |id, query| ldk.view(id, &query, false),
+        ))
+        .unwrap_err();
+        assert!(matches!(
+            replay_err,
+            SettleError::Activity { id, .. } if id == ID
+        ));
+    }
+
+    #[test]
     fn a_send_waits_for_its_own_lock_alone_and_no_lock_outlives_its_use() {
         let (memory, kv) = store();
         for byte in [1, 2] {
@@ -6155,7 +6449,9 @@ pub(crate) mod tests {
         let oracle = Ldk::default().oracle();
         block_on(async {
             let held = kv.onchain_sends.lock(id(1)).await;
+            let activity = ActivityStore::new(kv.clone());
             let mut own = std::pin::pin!(kv.settle_onchain_send(
+                &activity,
                 id(1),
                 Queued::SinceTheStart,
                 Observe::OutsideLoop,
@@ -6168,7 +6464,7 @@ pub(crate) mod tests {
             }
             tokio::select! {
                 biased;
-                settled = kv.settle_onchain_send(id(2), Queued::SinceTheStart, Observe::OutsideLoop, &oracle) => {
+                settled = kv.settle_onchain_send(&activity, id(2), Queued::SinceTheStart, Observe::OutsideLoop, &oracle) => {
                     settled.unwrap();
                 }
                 () = tokio::task::yield_now() => panic!("waited for another send's lock"),
@@ -6190,7 +6486,14 @@ pub(crate) mod tests {
         block_on(async {
             let clear = |starting| {
                 let patience = Patience::from_now(wait);
-                kv.clear_onchain_send(starting, ID, request(), node.clone(), patience)
+                kv.clear_onchain_send(
+                    ActivityStore::new(kv.clone()),
+                    starting,
+                    ID,
+                    request(),
+                    node.clone(),
+                    patience,
+                )
             };
             let slot = SpliceSlot::default();
             let held = kv.onchain_sends.lock(ID).await;
@@ -6206,7 +6509,9 @@ pub(crate) mod tests {
             let patience = Patience::from_now(std::time::Duration::ZERO);
             tokio::time::sleep(wait).await;
             let request = request();
-            let in_the_way = kv.no_onchain_send_in_the_way(ID, &request, &node, patience);
+            let activity = ActivityStore::new(kv.clone());
+            let in_the_way =
+                kv.no_onchain_send_in_the_way(&activity, ID, &request, &node, patience);
             let in_the_way = in_the_way.await.unwrap_err();
             assert!(matches!(
                 in_the_way.reason(),
@@ -6658,9 +6963,12 @@ pub(crate) mod tests {
             self.kv.onchain_sends = Sends::default();
             let answer = self.answer();
             for event in std::mem::take(&mut self.events) {
-                block_on(replay_event(&self.kv, &event, |id, query| {
-                    answer.view(id, &query, answer.fail_stopped)
-                }))
+                block_on(replay_event(
+                    &self.kv,
+                    &ActivityStore::new(self.kv.clone()),
+                    &event,
+                    |id, query| answer.view(id, &query, answer.fail_stopped),
+                ))
                 .unwrap();
             }
             repair_by(&self.kv, &answer).unwrap();
@@ -7370,8 +7678,12 @@ pub(crate) mod tests {
             rounds: vec![(FIRST, beaten(1, 9, DEAD)), (SECOND, confirmed(2, 6))],
             ..Ldk::default()
         };
-        let remaining =
-            block_on(kv.settle_other_negotiating_onchain_sends(None, &now.oracle())).unwrap();
+        let remaining = block_on(kv.settle_other_negotiating_onchain_sends(
+            &ActivityStore::new(kv.clone()),
+            None,
+            &now.oracle(),
+        ))
+        .unwrap();
         assert_eq!(remaining, Vec::<UserSpliceId>::new());
         assert_eq!(
             outside.try_recv(),
@@ -7381,8 +7693,13 @@ pub(crate) mod tests {
             })
         );
         let node = FakeNode::over(now.clone());
-        let check =
-            block_on(kv.no_onchain_send_in_the_way(signed_id, &request(), &node, patience()));
+        let check = block_on(kv.no_onchain_send_in_the_way(
+            &ActivityStore::new(kv.clone()),
+            signed_id,
+            &request(),
+            &node,
+            patience(),
+        ));
         assert!(check.is_err());
         assert!(kv.onchain_sends.open().contains(&signed_id));
 
@@ -7453,7 +7770,13 @@ pub(crate) mod tests {
             ..Ldk::default()
         };
         let node = FakeNode::over(with_undecided_loser.clone());
-        let check = block_on(kv.no_onchain_send_in_the_way(ID, &request(), &node, patience()));
+        let check = block_on(kv.no_onchain_send_in_the_way(
+            &ActivityStore::new(kv.clone()),
+            ID,
+            &request(),
+            &node,
+            patience(),
+        ));
         assert!(check.is_err());
         assert_eq!(kv.onchain_sends.open(), vec![ID]);
         assert_eq!(
@@ -7541,6 +7864,7 @@ pub(crate) mod tests {
                     ..DirectView::default()
                 },
                 splices: Splices::default(),
+                tx_deltas: HashMap::new(),
             };
             assert_eq!(view.is_open(&direct_signed), expected);
         }
@@ -7560,6 +7884,7 @@ pub(crate) mod tests {
                 rounds: vec![beaten(7, 99, SIGNED)],
                 ..Splices::default()
             },
+            tx_deltas: HashMap::new(),
         };
         assert!(mixed_splice_open.is_open(&mixed));
         let mixed_both_final = SendView {
@@ -7593,6 +7918,7 @@ pub(crate) mod tests {
                 ..DirectView::default()
             },
             splices: Splices::default(),
+            tx_deltas: HashMap::new(),
         };
         assert_eq!(
             negotiating.clone().settled(
@@ -7627,6 +7953,7 @@ pub(crate) mod tests {
                 ..DirectView::default()
             },
             splices: Splices::default(),
+            tx_deltas: HashMap::new(),
         };
         assert_eq!(
             negotiating.shown(&found_view),
@@ -7697,6 +8024,7 @@ pub(crate) mod tests {
         });
         let req = request();
         let other = block_on(kv.settle_and_check_other_onchain_sends(
+            &ActivityStore::new(kv.clone()),
             Some(id(9)),
             Some(&req),
             &ldk.oracle(),
@@ -7712,18 +8040,30 @@ pub(crate) mod tests {
         ));
 
         let node = FakeNode::over(ldk);
-        let in_the_way =
-            block_on(kv.no_onchain_send_in_the_way(corrupt_id, &req, &node, patience()))
-                .unwrap_err();
+        let in_the_way = block_on(kv.no_onchain_send_in_the_way(
+            &ActivityStore::new(kv.clone()),
+            corrupt_id,
+            &req,
+            &node,
+            patience(),
+        ))
+        .unwrap_err();
         assert!(matches!(
             in_the_way.reason(),
             OnchainSendReason::Unread(SettleError::CorruptPrepared { id, version: 0 })
                 if *id == corrupt_id
         ));
         let starting = block_on(SpliceSlot::default().start());
-        let cleared = block_on(kv.clear_onchain_send(starting, corrupt_id, req, node, patience()))
-            .err()
-            .unwrap();
+        let cleared = block_on(kv.clear_onchain_send(
+            ActivityStore::new(kv.clone()),
+            starting,
+            corrupt_id,
+            req,
+            node,
+            patience(),
+        ))
+        .err()
+        .unwrap();
         assert!(matches!(
             cleared.reason(),
             OnchainSendReason::Unread(SettleError::CorruptPrepared { id, version: 0 })
@@ -7779,6 +8119,10 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "checks startup repair and live reconciliation direct-send broadcasts together"
+    )]
     fn startup_repair_and_live_reconciliation_broadcast_prepared_direct_sends() {
         let (memory, kv) = store();
         let unrecorded_id = id(1);
@@ -7830,6 +8174,7 @@ pub(crate) mod tests {
         let broadcast_ops = RefCell::new(Vec::new());
         block_on(repair(
             &kv,
+            &ActivityStore::new(kv.clone()),
             |id, query| ldk.view(id, &query, ldk.fail_stopped),
             |send_id, op_id| {
                 // Record must already hold the signed version before broadcast runs.
@@ -7869,7 +8214,13 @@ pub(crate) mod tests {
             ..Ldk::default()
         };
         let oracle = live_ldk.oracle();
-        let events = block_on(handle_event_with(&kv, &sync_event(), &oracle)).unwrap();
+        let events = block_on(handle_event_with(
+            &kv,
+            &ActivityStore::new(kv.clone()),
+            &sync_event(),
+            &oracle,
+        ))
+        .unwrap();
         assert_eq!(
             events,
             vec![OnchainSendEvent::Confirming {
@@ -7898,6 +8249,7 @@ pub(crate) mod tests {
         assert!(matches!(
             block_on(repair(
                 &fail_kv,
+                &ActivityStore::new(fail_kv.clone()),
                 |id, query| fail_ldk.view(id, &query, fail_ldk.fail_stopped),
                 |_, op_id| {
                     broadcasts_after_write_err.borrow_mut().push(op_id);
@@ -7918,6 +8270,7 @@ pub(crate) mod tests {
         assert!(matches!(
             block_on(repair(
                 &err_kv,
+                &ActivityStore::new(err_kv.clone()),
                 |id, query| fail_ldk.view(id, &query, fail_ldk.fail_stopped),
                 |id, op_id| Err(SettleError::Broadcast {
                     id,
@@ -7951,6 +8304,7 @@ pub(crate) mod tests {
         let oracle = ldk.oracle();
         block_on(handle_event_with(
             &kv,
+            &ActivityStore::new(kv.clone()),
             &signed_event(Some(FIRST), 5),
             &oracle,
         ))
@@ -8068,7 +8422,12 @@ pub(crate) mod tests {
             ..Ldk::default()
         };
         assert_eq!(
-            block_on(kv.settle_other_negotiating_onchain_sends(None, &ldk.oracle())).unwrap(),
+            block_on(kv.settle_other_negotiating_onchain_sends(
+                &ActivityStore::new(kv.clone()),
+                None,
+                &ldk.oracle(),
+            ))
+            .unwrap(),
             vec![UserSpliceId(2)]
         );
     }
@@ -8485,6 +8844,10 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers replay, non-bump, signed-round, and terminal bump_failed filters"
+    )]
     fn bump_failed_event_filters_replay_non_bump_ids_signed_rounds_and_non_confirming() {
         let bump_id = UserSpliceId(99);
         let signed_bump = OnchainSend {
@@ -8506,6 +8869,7 @@ pub(crate) mod tests {
 
         let events = block_on(handle_event_with(
             &kv,
+            &ActivityStore::new(kv.clone()),
             &failed_event(bump_id),
             &base_ldk.oracle(),
         ))
@@ -8521,6 +8885,7 @@ pub(crate) mod tests {
         };
         let events = block_on(handle_event_with(
             &kv,
+            &ActivityStore::new(kv.clone()),
             &failed_event(bump_id),
             &dead_bump_ldk.oracle(),
         ))
@@ -8533,6 +8898,7 @@ pub(crate) mod tests {
         let mut replay_events = Vec::new();
         block_on(record_event(
             &kv,
+            &ActivityStore::new(kv.clone()),
             &failed_event(bump_id),
             Queued::BeforeTheStart,
             Some(&mut replay_events),
@@ -8544,6 +8910,7 @@ pub(crate) mod tests {
         for non_bump in [FIRST, UserSpliceId(50)] {
             let events = block_on(handle_event_with(
                 &kv,
+                &ActivityStore::new(kv.clone()),
                 &failed_event(non_bump),
                 &base_ldk.oracle(),
             ))
@@ -8561,6 +8928,7 @@ pub(crate) mod tests {
         };
         let events = block_on(handle_event_with(
             &kv,
+            &ActivityStore::new(kv.clone()),
             &failed_event(bump_id),
             &signed_bump_ldk.oracle(),
         ))
@@ -8578,6 +8946,7 @@ pub(crate) mod tests {
             };
             let events = block_on(handle_event_with(
                 &kv,
+                &ActivityStore::new(kv.clone()),
                 &failed_event(bump_id),
                 &terminal_ldk.oracle(),
             ))
@@ -8611,7 +8980,13 @@ pub(crate) mod tests {
         repair_by(&kv, &ldk_v0).unwrap();
 
         assert_eq!(
-            block_on(handle_event_with(&kv, &status_event(), &ldk_v0.oracle())).unwrap(),
+            block_on(handle_event_with(
+                &kv,
+                &ActivityStore::new(kv.clone()),
+                &status_event(),
+                &ldk_v0.oracle(),
+            ))
+            .unwrap(),
             vec![]
         );
 
@@ -8622,6 +8997,7 @@ pub(crate) mod tests {
         assert_eq!(
             block_on(handle_event_with(
                 &kv,
+                &ActivityStore::new(kv.clone()),
                 &signed_event(Some(bump_id), 9),
                 &ldk_v1.oracle(),
             ))
@@ -8632,7 +9008,13 @@ pub(crate) mod tests {
             }]
         );
         assert_eq!(
-            block_on(handle_event_with(&kv, &status_event(), &ldk_v1.oracle())).unwrap(),
+            block_on(handle_event_with(
+                &kv,
+                &ActivityStore::new(kv.clone()),
+                &status_event(),
+                &ldk_v1.oracle(),
+            ))
+            .unwrap(),
             vec![]
         );
 
@@ -8643,6 +9025,7 @@ pub(crate) mod tests {
         assert_eq!(
             block_on(handle_event_with(
                 &kv,
+                &ActivityStore::new(kv.clone()),
                 &status_event(),
                 &ldk_v0_confirmed.oracle(),
             ))
@@ -8672,6 +9055,7 @@ pub(crate) mod tests {
         block_on(async {
             let held = kv.onchain_sends.lock(ID).await;
             kv.settle_held_send(
+                &ActivityStore::new(kv.clone()),
                 &held,
                 pending.clone(),
                 None,
@@ -8695,6 +9079,7 @@ pub(crate) mod tests {
         let broadcasts = RefCell::new(Vec::new());
         block_on(repair(
             &kv,
+            &ActivityStore::new(kv.clone()),
             |id, query| found.view(id, &query, false),
             |_, op_id| {
                 broadcasts.borrow_mut().push(op_id);
@@ -8711,6 +9096,7 @@ pub(crate) mod tests {
         let rebroadcasts = RefCell::new(Vec::new());
         block_on(repair(
             &kv,
+            &ActivityStore::new(kv.clone()),
             |id, query| absent_ok.view(id, &query, false),
             |_, op_id| {
                 rebroadcasts.borrow_mut().push(op_id);

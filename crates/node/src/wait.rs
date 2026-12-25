@@ -17,6 +17,7 @@ use ldk_node::payment::{ConfirmationStatus, FailureProvenance, PaymentDirection,
 use ldk_node::{
     ChannelDetails, Event, Node, NodeError, OnchainSyncedTx, PaymentReceiveFailureReason,
 };
+use tender_core::activity::{MaxActivityEntries, PendingCandidate};
 use tender_core::amount::{Msat, NotMsat};
 use tender_core::error::ErrorKind;
 use tender_core::invoice::Deadlines;
@@ -27,6 +28,10 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::{JoinError, JoinHandle};
 
 use crate::Wallet;
+use crate::activity::{self, ActivityHookError, ActivitySource};
+use crate::activity_store::{ActivityStore, ActivityStoreError};
+use crate::balance;
+use crate::hand_off::HandOffs;
 use crate::invoices::{
     self, BatchLookupError, Change, ExpireBatchError, ExpiryOutcome, RecordError, RepairError,
 };
@@ -37,7 +42,7 @@ use crate::onchain_sends::{
 use crate::pay::Reason;
 use crate::slot::SpliceSlot;
 use crate::splice_in::{
-    self, Driver, SpliceInConfig, SpliceInError, SpliceInEvent, SpliceInFailure,
+    self, Driver, SpliceInConfig, SpliceInError, SpliceInEvent, SpliceInFailure, SpliceInStoreError,
 };
 
 /// How many events a subscriber may fall behind before it is told it has.
@@ -230,6 +235,12 @@ fn format_invoices(hashes: &[PaymentHash]) -> String {
 /// replays on the next start.
 #[derive(Debug, thiserror::Error)]
 pub enum Unhandled {
+    #[error("recording activity entry for a node event")]
+    Activity(#[source] ActivityStoreError),
+    #[error("reading node state for an activity entry")]
+    ActivityNode(#[source] NodeError),
+    #[error("reading node state for an activity entry: task did not finish")]
+    ActivityUnfinished(#[source] JoinError),
     #[error("reading the clock to tell which invoices have expired: it is before the Unix epoch")]
     Clock(#[source] SystemTimeError),
     #[error("marking an event of the node's handled")]
@@ -451,10 +462,14 @@ pub(crate) struct Events {
 
 /// Startup repair outputs handed to the event loop when the node starts.
 pub(crate) struct StartupState {
+    pub(crate) activity: ActivityStore,
     pub(crate) deadlines: Vec<(PaymentHash, Duration)>,
+    pub(crate) hand_offs: HandOffs,
+    pub(crate) max_activity_entries: MaxActivityEntries,
     pub(crate) queued_onchain_send_events: mpsc::UnboundedReceiver<OnchainSendEvent>,
     pub(crate) seen_deposits: HashMap<Txid, DepositConfirmation>,
     pub(crate) splice_events: Vec<SpliceInEvent>,
+    pub(crate) wallet_started_at_secs: u64,
 }
 
 impl Events {
@@ -651,10 +666,16 @@ async fn record(node: &Arc<Node>, kv: &KvStore, event: WalletEvent) -> Result<()
         .map_err(|source| failed(RecordError::Kv(source)))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "replay hooks inject store, activity store, channels, runtime, event source, ack, failure lookup, and send oracle"
+)]
 fn replay_queued_events_with(
     kv: &KvStore,
+    activity: &ActivityStore,
     channels: &[ChannelDetails],
     runtime: &Handle,
+    source: &impl ActivitySource,
     mut next_event: impl FnMut() -> Option<Event>,
     mut event_handled: impl FnMut() -> Result<(), NodeError>,
     mut failure: impl FnMut(PaymentHash) -> Result<Option<FailureProvenance>, NodeError>,
@@ -676,14 +697,32 @@ fn replay_queued_events_with(
                 .map_err(RepairError::Kv)?;
         }
         runtime
-            .block_on(onchain_sends::replay_event(kv, &event, &ask))
+            .block_on(activity::handle_node_event_with(
+                activity,
+                source,
+                &event,
+                activity::unix_now_secs(),
+            ))
+            .map_err(|err| match err {
+                ActivityHookError::Node(source) => RepairError::ActivityNode(source),
+                ActivityHookError::Shutdown(_) => {
+                    unreachable!("sync startup replay never spawns blocking tasks")
+                }
+                ActivityHookError::Store(source) => RepairError::Activity(source),
+            })?;
+        runtime
+            .block_on(onchain_sends::replay_event(kv, activity, &event, &ask))
             .map_err(|source| match source {
+                SettleError::Activity { source, .. } => RepairError::Activity(*source),
                 SettleError::Kv(source) => RepairError::Kv(source),
                 source => RepairError::OnchainSend(source),
             })?;
         runtime
-            .block_on(splice_in::replay_event(kv, channels, &event))
-            .map_err(RepairError::Kv)?;
+            .block_on(splice_in::replay_event(kv, activity, channels, &event))
+            .map_err(|err| match err {
+                SpliceInStoreError::Activity { source, .. } => RepairError::Activity(*source),
+                SpliceInStoreError::Kv(source) => RepairError::Kv(source),
+            })?;
         event_handled().map_err(RepairError::EventHandled)?;
     }
     Ok(())
@@ -693,13 +732,16 @@ fn replay_queued_events_with(
 pub(crate) fn replay_queued_events(
     node: &Node,
     kv: &KvStore,
+    activity: &ActivityStore,
     runtime: &Handle,
 ) -> Result<(), RepairError> {
     let channels = node.list_channels();
     replay_queued_events_with(
         kv,
+        activity,
         &channels,
         runtime,
+        node,
         || node.next_event(),
         || node.event_handled(),
         |payment_hash| send_failure(node, payment_hash),
@@ -843,10 +885,16 @@ pub(crate) fn detect_onchain_received(
 
 /// What the loop keeps from one event to the next.
 struct LoopState {
+    activity: ActivityStore,
     deadlines: Deadlines<PaymentHash>,
     driver: Driver,
+    hand_offs: HandOffs,
+    max_activity_entries: MaxActivityEntries,
+    pending_reconcile_candidate: Option<PendingCandidate>,
     queued_onchain_send_events: mpsc::UnboundedReceiver<OnchainSendEvent>,
     seen_deposits: HashMap<Txid, DepositConfirmation>,
+    splice_in_config: SpliceInConfig,
+    wallet_started_at_secs: u64,
 }
 
 /// The loop's work from start to stop; it ends, with why, only on a failure.
@@ -863,16 +911,23 @@ async fn handle(
     for (payment_hash, deadline) in startup.deadlines {
         deadlines.add(payment_hash, deadline);
     }
+    let splice_in_config = driver.config;
     let mut state = LoopState {
+        activity: startup.activity,
         deadlines,
         driver,
+        hand_offs: startup.hand_offs,
+        max_activity_entries: startup.max_activity_entries,
+        pending_reconcile_candidate: None,
         queued_onchain_send_events: startup.queued_onchain_send_events,
         seen_deposits: startup.seen_deposits,
+        splice_in_config,
+        wallet_started_at_secs: startup.wallet_started_at_secs,
     };
     for splice_event in startup.splice_events {
         let _ = sender.send(WalletEvent::from(splice_event));
     }
-    if let Some(splice_event) = splice_in::drive(node, kv, &mut state.driver)
+    if let Some(splice_event) = splice_in::drive(node, kv, &state.activity, &mut state.driver)
         .await
         .map_err(Unhandled::SpliceIn)?
     {
@@ -897,7 +952,7 @@ async fn handle(
             () = tokio::time::sleep(wait.unwrap_or_default()), if wait.is_some() => continue,
             starting = state.driver.queued() => {
                 if let Some(splice_event) =
-                    splice_in::start(node, kv, &mut state.driver, starting)
+                    splice_in::start(node, kv, &state.activity, &mut state.driver, starting)
                         .await
                         .map_err(Unhandled::SpliceIn)?
                 {
@@ -912,6 +967,21 @@ async fn handle(
         })
         .await?;
     }
+}
+
+fn triggers_activity_reconcile(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::ChannelClosed { .. }
+            | Event::ChannelReady { .. }
+            | Event::OnchainWalletSynced { .. }
+            | Event::PaymentFailed { .. }
+            | Event::PaymentReceived { .. }
+            | Event::PaymentSuccessful { .. }
+            | Event::SpliceDiscarded { .. }
+            | Event::SpliceNegotiationFailed { .. }
+            | Event::SpliceTxStatusChanged { .. }
+    )
 }
 
 /// Applies `event` to the wallet, then calls `acknowledge`, unless applying it failed.
@@ -946,10 +1016,17 @@ async fn on_event(
             let _ = sender.send(WalletEvent::OnchainReceived { txid, status });
         }
     }
-    let onchain_send_events = onchain_sends::handle_event(node, kv, event)
+    activity::handle_node_event(node, &state.activity, event, activity::unix_now_secs())
+        .await
+        .map_err(|err| match err {
+            ActivityHookError::Node(source) => Unhandled::ActivityNode(source),
+            ActivityHookError::Shutdown(source) => Unhandled::ActivityUnfinished(source),
+            ActivityHookError::Store(source) => Unhandled::Activity(source),
+        })?;
+    let onchain_send_events = onchain_sends::handle_event(node, kv, &state.activity, event)
         .await
         .map_err(Unhandled::OnchainSend)?;
-    for splice_event in splice_in::handle_event(node, kv, &mut state.driver, event)
+    for splice_event in splice_in::handle_event(node, kv, &state.activity, &mut state.driver, event)
         .await
         .map_err(Unhandled::SpliceIn)?
     {
@@ -965,6 +1042,53 @@ async fn on_event(
     }
     for send_event in onchain_send_events {
         let _ = sender.send(WalletEvent::from(send_event));
+    }
+    // Background index retry, pruning, and reconciliation run strictly after acknowledgement.
+    if !state.activity.index_snapshot().await.index_ready {
+        let scan = state.activity.spawn_index_scan(&Handle::current());
+        drop(tokio::spawn(async move {
+            match scan.await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => log::warn!("activity index scan retry failed: {err}"),
+                Err(err) => log::warn!("activity index scan retry task did not finish: {err}"),
+            }
+        }));
+    }
+    if let Err(err) = state
+        .activity
+        .run_checkpoint_step(state.max_activity_entries, activity::unix_now_secs())
+        .await
+    {
+        log::warn!("activity checkpoint step failed: {err}");
+    }
+    if triggers_activity_reconcile(event) {
+        match balance::reconcile_balance_snapshot(
+            node,
+            kv,
+            &state.hand_offs,
+            state.splice_in_config,
+        )
+        .await
+        {
+            Ok(snapshot) => {
+                if let Err(err) = activity::reconcile_after_ack(
+                    node,
+                    kv,
+                    &state.activity,
+                    snapshot,
+                    state.wallet_started_at_secs,
+                    &mut state.pending_reconcile_candidate,
+                    activity::unix_now_secs(),
+                )
+                .await
+                {
+                    log::warn!("activity settled reconciliation failed: {err}");
+                }
+            }
+            Err(err) => {
+                log::warn!("reading balance snapshot for activity reconciliation failed: {err}");
+            }
+        }
     }
     Ok(())
 }
@@ -1534,10 +1658,13 @@ mod tests {
             },
         ]));
         let mut acks = 0usize;
+        let activity = ActivityStore::new(kv.clone());
         replay_queued_events_with(
             &kv,
+            &activity,
             &[],
             handle,
+            &NoopSource,
             || queued.borrow().front().cloned(),
             || {
                 acks += 1;
@@ -1580,6 +1707,56 @@ mod tests {
         assert_eq!(acks, 4);
     }
 
+    struct NoopSource;
+
+    impl ActivitySource for NoopSource {
+        fn best_block_height(&self) -> u32 {
+            0
+        }
+
+        fn list_balances(&self) -> ldk_node::BalanceDetails {
+            ldk_node::BalanceDetails {
+                total_onchain_balance_sats: 0,
+                spendable_onchain_balance_sats: 0,
+                total_anchor_channels_reserve_sats: 0,
+                total_lightning_balance_sats: 0,
+                lightning_balances: Vec::new(),
+                pending_balances_from_channel_closures: Vec::new(),
+            }
+        }
+
+        fn list_channels(&self) -> Vec<ChannelDetails> {
+            Vec::new()
+        }
+
+        fn list_unspent(&self) -> Vec<UnspentOutput> {
+            Vec::new()
+        }
+
+        fn payment_record(
+            &self,
+            _payment_id: &PaymentId,
+        ) -> Result<Option<ldk_node::payment::PaymentRecord>, NodeError> {
+            Ok(None)
+        }
+
+        fn send_view(
+            &self,
+            _id: OnchainSendId,
+            _query: SendQuery,
+        ) -> Result<SendView, SettleError> {
+            Ok(SendView::default())
+        }
+
+        fn tx_status(&self, _txid: &Txid) -> Option<ldk_node::payment::OnchainTxStatus> {
+            None
+        }
+
+        fn tx_wallet_delta(&self, _txid: &Txid) -> Option<ldk_node::WalletTxDelta> {
+            None
+        }
+    }
+
     #[test]
     fn startup_replay_passes_over_corrupt_send_record_and_acknowledges_event() {
         use std::cell::RefCell;
@@ -1603,10 +1780,13 @@ mod tests {
             reason: Some(PaymentFailureReason::RouteNotFound),
         }]));
         let mut acks = 0usize;
+        let activity = ActivityStore::new(kv.clone());
         replay_queued_events_with(
             &kv,
+            &activity,
             &[],
             handle,
+            &NoopSource,
             || queued.borrow().front().cloned(),
             || {
                 acks += 1;
@@ -1724,10 +1904,16 @@ mod tests {
             max_splice_in_fee_share: MaxSpliceInFeeShare::default(),
         };
         let mut state = LoopState {
+            activity: ActivityStore::new(kv.clone()),
             deadlines: Deadlines::default(),
             driver: Driver::new(config, SpliceSlot::default()),
+            hand_offs: HandOffs::new(crate::StuckSendAfter::default()),
+            max_activity_entries: MaxActivityEntries::default(),
+            pending_reconcile_candidate: None,
             queued_onchain_send_events: kv.onchain_sends.attach_events(),
             seen_deposits: HashMap::new(),
+            splice_in_config: config,
+            wallet_started_at_secs: 0,
         };
         let (sender, mut receiver) = broadcast::channel(BACKLOG);
 
@@ -1799,8 +1985,10 @@ mod tests {
             // The acknowledgement fails, so the next start gets the event again.
             let replayed = replay_queued_events_with(
                 &kv,
+                &ActivityStore::new(kv.clone()),
                 &[],
                 handle,
+                &NoopSource,
                 || Some(signed.clone()),
                 || {
                     let recorded = handle.block_on(kv.onchain_send(SEND)).unwrap().unwrap();
@@ -1894,8 +2082,10 @@ mod tests {
         let mut acked = false;
         let err = replay_queued_events_with(
             &kv,
+            &ActivityStore::new(kv.clone()),
             &[],
             handle,
+            &NoopSource,
             || failing_kv.borrow().front().cloned(),
             || {
                 acked = true;
@@ -1916,8 +2106,10 @@ mod tests {
         }]);
         let err = replay_queued_events_with(
             &kv,
+            &ActivityStore::new(kv.clone()),
             &[],
             handle,
+            &NoopSource,
             || failing_ack.front().cloned(),
             || Err(NodeError::PersistenceFailed),
             legacy,
@@ -1951,8 +2143,10 @@ mod tests {
             let mut read = Vec::new();
             replay_queued_events_with(
                 &kv,
+                &ActivityStore::new(kv.clone()),
                 &[],
                 handle,
+                &NoopSource,
                 || queued.borrow().front().cloned(),
                 || {
                     queued.borrow_mut().pop_front();
@@ -1979,8 +2173,10 @@ mod tests {
         let mut acked = false;
         let err = replay_queued_events_with(
             &kv,
+            &ActivityStore::new(kv.clone()),
             &[],
             runtime.handle(),
+            &NoopSource,
             || {
                 Some(Event::PaymentFailed {
                     payment_id: PaymentId(HASH.0),
@@ -2019,8 +2215,10 @@ mod tests {
         let mut acks = 0usize;
         replay_queued_events_with(
             kv,
+            &ActivityStore::new(kv.clone()),
             channels,
             handle,
+            &NoopSource,
             || queued.borrow().front().cloned(),
             || {
                 acks += 1;
@@ -2345,5 +2543,192 @@ mod tests {
             ),
             vec![(was_unconfirmed, DepositConfirmation::Confirmed)]
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies pre-ack IO stop for replay and live loop plus post-ack pruning order"
+    )]
+    fn activity_kv_io_error_stops_replay_and_live_loop_before_ack_and_pruning_runs_after_ack() {
+        use ldk_node::lightning::util::persist::PaginatedKVStoreSyncWrapper;
+        use tender_core::activity::{ActivityEntry, ActivityKind, PRUNE_BATCH};
+
+        struct FailActivityOnly {
+            memory: Arc<Memory>,
+            fail: Arc<AtomicBool>,
+        }
+
+        impl KVStoreSync for FailActivityOnly {
+            fn read(&self, primary: &str, secondary: &str, key: &str) -> io::Result<Vec<u8>> {
+                self.memory.read(primary, secondary, key)
+            }
+
+            fn write(
+                &self,
+                primary: &str,
+                secondary: &str,
+                key: &str,
+                buf: Vec<u8>,
+            ) -> io::Result<()> {
+                if secondary == kv::ACTIVITY_SECONDARY && self.fail.load(Ordering::SeqCst) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Other,
+                        "activity write failed",
+                    ));
+                }
+                self.memory.write(primary, secondary, key, buf)
+            }
+
+            fn remove(
+                &self,
+                primary: &str,
+                secondary: &str,
+                key: &str,
+                lazy: bool,
+            ) -> io::Result<()> {
+                self.memory.remove(primary, secondary, key, lazy)
+            }
+
+            fn list(&self, primary: &str, secondary: &str) -> io::Result<Vec<String>> {
+                self.memory.list(primary, secondary)
+            }
+        }
+
+        impl PaginatedKVStoreSync for FailActivityOnly {
+            fn list_paginated(
+                &self,
+                primary: &str,
+                secondary: &str,
+                page_token: Option<PageToken>,
+            ) -> io::Result<PaginatedListResponse> {
+                self.memory.list_paginated(primary, secondary, page_token)
+            }
+        }
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = runtime.handle();
+        let fail = Arc::new(AtomicBool::new(true));
+        let memory = Arc::new(Memory::default());
+        let kv = KvStore::from_store(PaginatedKVStoreSyncWrapper(Arc::new(FailActivityOnly {
+            memory: Arc::clone(&memory),
+            fail: Arc::clone(&fail),
+        })));
+        let activity = ActivityStore::new(kv.clone());
+        let recv = Event::PaymentReceived {
+            payment_id: PaymentId([0xaa; 32]),
+            payment_hash: PaymentHash([0xbb; 32]),
+            amount_msat: 5_000,
+            custom_records: Vec::new(),
+        };
+
+        let mut replay_acked = false;
+        let replay_err = replay_queued_events_with(
+            &kv,
+            &activity,
+            &[],
+            handle,
+            &NoopSource,
+            || Some(recv.clone()),
+            || {
+                replay_acked = true;
+                Ok(())
+            },
+            legacy,
+            no_splices,
+        )
+        .unwrap_err();
+        assert!(!replay_acked);
+        assert!(matches!(
+            replay_err,
+            RepairError::Activity(ActivityStoreError::Kv(KvError::Io { .. }))
+        ));
+
+        let mut builder = ldk_node::Builder::from_config(ldk_node::config::Config {
+            network: ldk_node::bitcoin::Network::Regtest,
+            ..ldk_node::config::Config::default()
+        });
+        builder.set_log_facade_logger();
+        builder.set_chain_source_esplora("http://127.0.0.1:1".to_string(), None);
+        let node = Arc::new(
+            builder
+                .build_with_store(
+                    crate::Mnemonic::from_entropy(&[8; 16]).unwrap().entropy(),
+                    PaginatedKVStoreSyncWrapper(Arc::new(Memory::default())),
+                )
+                .unwrap(),
+        );
+        let config = SpliceInConfig {
+            lsp: usable_channel().counterparty.node_id,
+            max_onchain_fee_rate: MaxOnchainFeeRate::default(),
+            max_splice_in_fee_share: MaxSpliceInFeeShare::default(),
+        };
+        let mut state = LoopState {
+            activity: activity.clone(),
+            deadlines: Deadlines::default(),
+            driver: Driver::new(config, SpliceSlot::default()),
+            hand_offs: HandOffs::new(crate::StuckSendAfter::default()),
+            max_activity_entries: MaxActivityEntries::new(PRUNE_BATCH).unwrap(),
+            pending_reconcile_candidate: None,
+            queued_onchain_send_events: kv.onchain_sends.attach_events(),
+            seen_deposits: HashMap::new(),
+            splice_in_config: config,
+            wallet_started_at_secs: 0,
+        };
+        let (sender, _) = broadcast::channel(BACKLOG);
+
+        let live_err = handle
+            .block_on(on_event(&node, &kv, &mut state, &sender, &recv, || {
+                panic!("acknowledged though activity write failed")
+            }))
+            .unwrap_err();
+        assert!(matches!(
+            live_err,
+            Unhandled::Activity(ActivityStoreError::Kv(KvError::Io { .. }))
+        ));
+
+        fail.store(false, Ordering::SeqCst);
+        handle.block_on(async {
+            activity.spawn_index_scan(handle).await.unwrap().unwrap();
+            for i in 0..u8::try_from(PRUNE_BATCH).unwrap() {
+                let mut pid = [0_u8; 32];
+                pid[0] = i;
+                activity
+                    .upsert_entry(ActivityEntry {
+                        created_at_secs: u64::from(i) + 1,
+                        finalized: true,
+                        kind: ActivityKind::LnReceive {
+                            amount: Msat(1_000),
+                            fee: Msat(0),
+                            payment_hash: PaymentHash(pid),
+                            payment_id: PaymentId(pid),
+                        },
+                    })
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let ack_saw_checkpoint = std::cell::Cell::new(None);
+        handle
+            .block_on(on_event(&node, &kv, &mut state, &sender, &recv, || {
+                let err = memory
+                    .read(
+                        kv::PRIMARY,
+                        kv::ACTIVITY_META_SECONDARY,
+                        kv::ACTIVITY_CHECKPOINT_KEY,
+                    )
+                    .unwrap_err();
+                ack_saw_checkpoint.set(Some(err.kind()));
+                Ok(())
+            }))
+            .unwrap();
+        assert_eq!(ack_saw_checkpoint.get(), Some(io::ErrorKind::NotFound));
+        let meta_after = handle.block_on(activity.read_meta()).unwrap();
+        assert_eq!(meta_after.checkpoint_count, PRUNE_BATCH as u64);
     }
 }

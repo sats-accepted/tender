@@ -4,24 +4,32 @@
 use std::num::NonZeroU64;
 
 use tender_node::{
-    Balance, BalanceReport, BarkAddress, Bolt11Invoice, BuildError, BumpOnchainError,
-    BumpOnchainReason, CashuRequest, Channel, ChannelId, CreationError, Currency, CursorError,
+    ActivityArithmeticError, ActivityCursor, ActivityDecodeError, ActivityEntry,
+    ActivityEntryError, ActivityId, ActivityIdError, ActivityKind, ActivityPage, ActivityPageEntry,
+    ActivityPageError, ActivityPageNext, ActivityStatus, ActivityStoreError, ActivityTagField,
+    ArithmeticOp, Balance, BalanceReport, BarkAddress, Bolt11Invoice, BuildError, BumpOnchainError,
+    BumpOnchainReason, CashuRequest, Channel, ChannelId, CheckpointSummary, CloseActivityStatus,
+    ClosingType, CorruptMetaError, CorruptRowError, CreationError, Currency, CursorError,
     DEFAULT_EXPIRY_SECS, DecodeError, DepositConfirmation, DuplicateSend, EntropyError, ErrorKind,
-    EsploraLimits, EsploraSyncConcurrency, EsploraUrl, ExactAmount, FailStop, FailStopCause,
-    FailStopOperation, FailStopRecord, FailedBack, FeeRate, Found, HeldCoin, HeldPart,
-    InvalidCursorCause, Invoice, InvoiceCurrency, InvoiceCursor, InvoiceEnd, InvoiceEntry,
-    InvoiceEntryError, InvoiceError, InvoicePage, InvoiceState, InvoicesError, LockReport,
-    LockReportError, LogFilePath, LogLevel, LogSink, LostLockRecord, Lsp, Malformed,
-    MaxLiquidityFee, MaxOnchainFeeRate, MaxRoutingFee, MaxSpliceInFeeShare, Method, Mnemonic, Msat,
-    NamedRate, Network, NetworkGraphCapacity, NodeEntropy, NodeError, NotExactAmount,
-    NotFailedBack, NotMsat, NotNetwork, OnchainAmount, OnchainPayment, OnchainRefused,
-    OnchainSendError, OnchainSendFailure, OnchainSendId, OnchainSendReason, OnchainSendState,
-    OnchainSyncInterval, PageNext, Paid, ParseInvoiceError, ParseOrSemanticError, ParserContract,
-    PayError, Payable, Payment, PaymentHash, PaymentId, PaymentSizes, PendingPart, Ppm, PublicKey,
-    QuoteRefusal, RateRefused, Receivable, ReceiveError, RecordDecodeError, Refusal, ResolvedRate,
-    RetrySet, RgsTimeout, RgsUrl, Sat, SatPerVb, ScanError, SendEnd, SendState, Settings,
-    SignedSend, SignedSplice, SocketAddress, SocketAddressParseError, SpliceInError,
-    SpliceInFailure, StartError, StuckSendAfter, ToSelfDelay, TxPrevoutBudget, Unlocks, VssStoreId,
+    EsploraLimits, EsploraSyncConcurrency, EsploraUrl, ExactAmount, FINALIZATION_DEPTH, FailStop,
+    FailStopCause, FailStopOperation, FailStopRecord, FailedBack, FeeRate, Found, HeldCoin,
+    HeldPart, InvalidCursorCause, Invoice, InvoiceCurrency, InvoiceCursor, InvoiceEnd,
+    InvoiceEntry, InvoiceEntryError, InvoiceError, InvoicePage, InvoiceState, InvoicesError,
+    LnSendActivityStatus, LockReport, LockReportError, LogFilePath, LogLevel, LogSink,
+    LostLockRecord, Lsp, MAX_UNATTRIBUTED_ENTRIES, Malformed, MaxActivityEntries,
+    MaxActivityEntriesTooLow, MaxLiquidityFee, MaxOnchainFeeRate, MaxRoutingFee,
+    MaxSpliceInFeeShare, Method, Mnemonic, Msat, NamedRate, Network, NetworkGraphCapacity,
+    NodeEntropy, NodeError, NotExactAmount, NotFailedBack, NotMsat, NotNetwork, NotSendFailure,
+    OnchainActivityStatus, OnchainAmount, OnchainPayment, OnchainRefused,
+    OnchainSendActivityStatus, OnchainSendError, OnchainSendFailure, OnchainSendId,
+    OnchainSendReason, OnchainSendState, OnchainSyncInterval, PRUNE_BATCH, PageNext, Paid,
+    ParseInvoiceError, ParseOrSemanticError, ParserContract, PayError, Payable, Payment,
+    PaymentHash, PaymentId, PaymentSizes, PendingPart, Ppm, Priced, PublicKey, QuoteRefusal,
+    RateRefused, Receivable, ReceiveError, RecordDecodeError, Refusal, ResolvedRate, RetrySet,
+    RgsTimeout, RgsUrl, Sat, SatPerVb, ScanError, SendEnd, SendFailure, SendState, Settings,
+    SignedMsat, SignedSend, SignedSplice, SocketAddress, SocketAddressParseError,
+    SpliceInActivityStatus, SpliceInError, SpliceInFailure, StartError, StuckSendAfter,
+    ToSelfDelay, TxPrevoutBudget, UnattributedId, Unlocks, UserSpliceId, VssStoreId,
     VssStoreIdError, Wallet, WalletEvent, WalletSyncTimes, address_qr, bip39, bitcoin, ldk_network,
     receive_qr,
 };
@@ -248,6 +256,39 @@ fn match_public_errors(
     (id, receive.kind())
 }
 
+async fn list_activity(
+    wallet: &Wallet,
+    cursor: Option<ActivityCursor>,
+) -> Result<(Option<ActivityCursor>, Vec<Option<ActivityEntry>>), ActivityPageError> {
+    let page: ActivityPage<ActivityPageEntry> = wallet.activity(cursor).await?;
+    let _: Option<CheckpointSummary> = page.checkpoint;
+    let next = page.next;
+    let items = page
+        .entries
+        .into_iter()
+        .map(|entry| match entry {
+            ActivityPageEntry::Entry(entry) => Some(entry),
+            ActivityPageEntry::Problem { error, .. } => {
+                let _: ErrorKind = error.kind();
+                None
+            }
+        })
+        .collect();
+    Ok((next, items))
+}
+
+fn match_activity_error(error: &ActivityPageError) -> Option<ActivityPageNext<'_>> {
+    match error {
+        ActivityPageError::CorruptMeta { .. }
+        | ActivityPageError::InvalidCursor { .. }
+        | ActivityPageError::Kv { .. }
+        | ActivityPageError::List { .. }
+        | ActivityPageError::Shutdown { .. } => {}
+    }
+    let _: ErrorKind = error.kind();
+    error.next()
+}
+
 #[expect(
     clippy::type_complexity,
     reason = "single signature pinning all remaining re-exported public types"
@@ -285,6 +326,33 @@ const _: Option<
             SpliceInError,
             SpliceInFailure,
             Unlocks,
+        ),
+        (
+            ActivityArithmeticError,
+            ActivityDecodeError,
+            ActivityEntryError,
+            ActivityId,
+            ActivityIdError,
+            ActivityKind,
+            ActivityStatus,
+            ActivityStoreError,
+            ActivityTagField,
+            ArithmeticOp,
+            CloseActivityStatus,
+            ClosingType,
+            CorruptMetaError,
+            CorruptRowError,
+            LnSendActivityStatus,
+            MaxActivityEntriesTooLow,
+            NotSendFailure,
+            OnchainActivityStatus,
+            OnchainSendActivityStatus,
+            Priced,
+            SendFailure,
+            SignedMsat,
+            SpliceInActivityStatus,
+            UnattributedId,
+            UserSpliceId,
         ),
     ),
 > = None;
@@ -329,6 +397,7 @@ fn settings_and_public_api_types_are_accessible_from_tender_node_alone() {
         max_routing_fee: Some(MaxRoutingFee(Msat(5_000))),
         max_onchain_fee_rate: MaxOnchainFeeRate::default(),
         max_splice_in_fee_share: MaxSpliceInFeeShare::default(),
+        max_activity_entries: MaxActivityEntries::default(),
         stuck_send_after: StuckSendAfter::default(),
     };
     assert_eq!(ldk_network(settings.network), bitcoin::Network::Regtest);
@@ -353,6 +422,10 @@ fn settings_and_public_api_types_are_accessible_from_tender_node_alone() {
     };
     assert_eq!(report.balance.spendable, Msat(1_000));
     assert_eq!(DEFAULT_EXPIRY_SECS, 3_600);
+    const {
+        assert!(FINALIZATION_DEPTH == 6 && PRUNE_BATCH == 50 && MAX_UNATTRIBUTED_ENTRIES == 32);
+    }
+    let _ = (list_activity, match_activity_error);
 
     let _bad_msat: NotMsat = "abc".parse::<Msat>().unwrap_err();
     let _bad_network: NotNetwork = "testnet".parse::<Network>().unwrap_err();

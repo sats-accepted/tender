@@ -1320,11 +1320,12 @@ fn unfinished_problem(source: &tokio::task::JoinError) -> WalletProblem {
 
 fn settle_problem(source: &SettleError) -> WalletProblem {
     match source {
-        SettleError::Ask { source, .. } => unfinished_problem(source),
-        SettleError::Broadcast { .. }
+        SettleError::Activity { .. }
+        | SettleError::Broadcast { .. }
         | SettleError::CorruptPrepared { .. }
         | SettleError::Kv(_)
         | SettleError::Prepared { .. } => WalletProblem::RecordFailed,
+        SettleError::Ask { source, .. } => unfinished_problem(source),
     }
 }
 

@@ -30,6 +30,8 @@ use tokio::runtime::Handle;
 use tokio::task::JoinError;
 use tokio::time::Instant;
 
+use crate::activity;
+use crate::activity_store::ActivityStore;
 use crate::channels::{ChannelState, closing};
 use crate::kv::{KvError, KvStore, SpliceInRecordState};
 use crate::onchain_sends::{
@@ -206,11 +208,12 @@ fn unfinished(error: &JoinError) -> ErrorKind {
 
 fn unsettled(error: &SettleError) -> ErrorKind {
     match error {
-        SettleError::Ask { source, .. } => unfinished(source),
-        SettleError::Broadcast { .. }
+        SettleError::Activity { .. }
+        | SettleError::Broadcast { .. }
         | SettleError::CorruptPrepared { .. }
         | SettleError::Kv(_)
         | SettleError::Prepared { .. } => ErrorKind::Internal,
+        SettleError::Ask { source, .. } => unfinished(source),
     }
 }
 
@@ -862,6 +865,7 @@ impl Patience {
 /// What makes sends on chain.
 #[derive(Clone)]
 struct Sender<N> {
+    activity: ActivityStore,
     kv: KvStore,
     limit: MaxOnchainFeeRate,
     node: N,
@@ -878,9 +882,14 @@ impl<N: SpliceOutNode> Sender<N> {
         duplicate: DuplicateSend,
         patience: Patience,
     ) -> Result<(Attempt, OnchainPayment), OnchainSendError> {
-        let Self { kv, limit, node } = self;
+        let Self {
+            activity,
+            kv,
+            limit,
+            node,
+        } = self;
         // Check `id` itself before other sends so a repeat under `id` reports itself (spec 03).
-        kv.no_onchain_send_in_the_way(id, &request, &node, patience)
+        kv.no_onchain_send_in_the_way(&activity, id, &request, &node, patience)
             .await?;
         let match_request = match duplicate {
             DuplicateSend::Allow => None,
@@ -891,7 +900,12 @@ impl<N: SpliceOutNode> Sender<N> {
             duplicate,
             negotiating: sends,
         } = kv
-            .settle_and_check_other_onchain_sends(Some(id), match_request, &oracle(&node))
+            .settle_and_check_other_onchain_sends(
+                &activity,
+                Some(id),
+                match_request,
+                &oracle(&node),
+            )
             .await
             .map_err(|source| OnchainSendError::new(id, OnchainSendReason::Unread(source)))?;
         if let Some(existing) = duplicate {
@@ -910,7 +924,7 @@ impl<N: SpliceOutNode> Sender<N> {
             .iter()
             .any(|record| matches!(record.state, SpliceInRecordState::Negotiating));
         let cleared = kv
-            .clear_onchain_send(starting, id, request, node, patience)
+            .clear_onchain_send(activity, starting, id, request, node, patience)
             .await?;
         cleared
             .decide(limit, Negotiating { sends, splice_in })
@@ -931,7 +945,7 @@ impl<N: SpliceOutNode> Sender<N> {
     ) -> Result<(Attempt, OnchainPayment), OnchainSendError> {
         let waited = patience.wait;
         self.kv
-            .no_onchain_send_in_the_way(id, &request, &self.node, patience)
+            .no_onchain_send_in_the_way(&self.activity, id, &request, &self.node, patience)
             .await?;
         Err(OnchainSendError::new(
             id,
@@ -968,6 +982,7 @@ impl<N: SpliceOutNode> Sender<N> {
 /// What fee-bumps confirming sends on chain.
 #[derive(Clone)]
 struct Bumper<N> {
+    activity: ActivityStore,
     kv: KvStore,
     node: N,
 }
@@ -1002,7 +1017,7 @@ impl<N: SpliceOutNode> Bumper<N> {
         fee_rate: SatPerVb,
         patience: Patience,
     ) -> Result<OnchainPayment, BumpOnchainError> {
-        let Self { kv, node } = self;
+        let Self { activity, kv, node } = self;
         let held = kv.lock_onchain_send(id, patience).await.map_err(|err| {
             let reason = match err.into_reason() {
                 OnchainSendReason::StateUnknown { waited } => {
@@ -1013,13 +1028,16 @@ impl<N: SpliceOutNode> Bumper<N> {
             };
             BumpOnchainError::new(id, reason)
         })?;
-        let Some((before, view)) = kv.settled_onchain_send(&held, &node).await.map_err(|err| {
-            let reason = match err.into_reason() {
-                OnchainSendReason::Unread(source) => BumpOnchainReason::Unread(source),
-                _ => unreachable!("settled_onchain_send only returns Unread"),
-            };
-            BumpOnchainError::new(id, reason)
-        })?
+        let Some((before, view)) = kv
+            .settled_onchain_send(&activity, &held, &node)
+            .await
+            .map_err(|err| {
+                let reason = match err.into_reason() {
+                    OnchainSendReason::Unread(source) => BumpOnchainReason::Unread(source),
+                    _ => unreachable!("settled_onchain_send only returns Unread"),
+                };
+                BumpOnchainError::new(id, reason)
+            })?
         else {
             return Err(BumpOnchainError::new(id, BumpOnchainReason::NotFound));
         };
@@ -1066,7 +1084,18 @@ impl<N: SpliceOutNode> Bumper<N> {
                 },
             )),
             (true, false) => {
-                bump_direct(kv, node, held, send, view, payment, fee_rate, checked_rate).await
+                bump_direct(
+                    activity,
+                    kv,
+                    node,
+                    held,
+                    send,
+                    view,
+                    payment,
+                    fee_rate,
+                    checked_rate,
+                )
+                .await
             }
             (false, true) => {
                 bump_splice(
@@ -1087,6 +1116,7 @@ impl<N: SpliceOutNode> Bumper<N> {
 }
 
 async fn settle_after_direct_refusal<N: SpliceOutNode>(
+    activity: &ActivityStore,
     kv: &KvStore,
     node: &N,
     held: &crate::onchain_sends::SendLock,
@@ -1096,6 +1126,7 @@ async fn settle_after_direct_refusal<N: SpliceOutNode>(
     let id = held.id;
     let (settled, view) = match kv
         .settle_held_send(
+            activity,
             held,
             send,
             None,
@@ -1220,6 +1251,7 @@ async fn finish_direct_bump_broadcast<N: SpliceOutNode>(
     reason = "holds the locked direct bump context across prepare, persist, and broadcast"
 )]
 async fn bump_direct<N: SpliceOutNode>(
+    activity: ActivityStore,
     kv: KvStore,
     node: N,
     held: crate::onchain_sends::SendLock,
@@ -1287,6 +1319,18 @@ async fn bump_direct<N: SpliceOutNode>(
                 .map_err(|source| {
                     BumpOnchainError::new(id, BumpOnchainReason::SignedUnrecorded(source))
                 })?;
+            if let Err(source) = activity::record_onchain_send(
+                &activity,
+                id,
+                &signed,
+                &view,
+                activity::OnchainSendWriteMode::Upsert,
+                activity::unix_now_secs(),
+            )
+            .await
+            {
+                log::warn!("recording activity entry for bumped direct send {id}: {source}");
+            }
             kv.onchain_sends.clear_settled(&held, &signed);
             return Ok(finish_direct_bump_broadcast(
                 &kv, &node, &held, signed, &view, op_id, prepared,
@@ -1310,7 +1354,7 @@ async fn bump_direct<N: SpliceOutNode>(
         }
         Ok(Err((None, source))) => BumpOnchainReason::CannotBumpDirect { fee_rate, source },
     };
-    settle_after_direct_refusal(&kv, &node, &held, send, why).await
+    settle_after_direct_refusal(&activity, &kv, &node, &held, send, why).await
 }
 
 async fn pop_bump_splice_id<N: SpliceOutNode>(
@@ -1621,6 +1665,7 @@ impl Wallet {
         fee_rate: SatPerVb,
     ) -> Result<OnchainPayment, BumpOnchainError> {
         let bumper = Bumper {
+            activity: self.activity.clone(),
             kv: self.kv.clone(),
             node: LspNode {
                 node: Arc::clone(&self.node),
@@ -1634,6 +1679,7 @@ impl Wallet {
 
     fn sender(&self) -> Sender<LspNode> {
         Sender {
+            activity: self.activity.clone(),
             kv: self.kv.clone(),
             limit: self.max_onchain_fee_rate,
             node: LspNode {
@@ -2073,6 +2119,7 @@ pub(crate) mod tests {
 
     fn sender(kv: &KvStore, node: &FakeNode) -> Sender<FakeNode> {
         Sender {
+            activity: ActivityStore::new(kv.clone()),
             kv: kv.clone(),
             limit: MaxOnchainFeeRate::default(),
             node: node.clone(),
@@ -4136,6 +4183,7 @@ pub(crate) mod tests {
         rate: u64,
     ) -> Result<OnchainPayment, BumpOnchainError> {
         let bumper = Bumper {
+            activity: ActivityStore::new(kv.clone()),
             kv: kv.clone(),
             node: node.clone(),
         };
@@ -4708,6 +4756,7 @@ pub(crate) mod tests {
         let slot = SpliceSlot::default();
         let guard = block_on(slot.start());
         let bumper = Bumper {
+            activity: ActivityStore::new(kv.clone()),
             kv: kv.clone(),
             node: FakeNode::over(Ldk::default()),
         };
@@ -4778,9 +4827,13 @@ pub(crate) mod tests {
 
         let mut events = healthy_kv.onchain_sends.attach_events();
         let held = block_on(healthy_kv.lock_onchain_send(ID, patience())).unwrap();
-        let (settled_send, settled_view) = block_on(healthy_kv.settled_onchain_send(&held, &node))
-            .unwrap()
-            .unwrap();
+        let (settled_send, settled_view) = block_on(healthy_kv.settled_onchain_send(
+            &ActivityStore::new(healthy_kv.clone()),
+            &held,
+            &node,
+        ))
+        .unwrap()
+        .unwrap();
         drop(held);
         let settled = settled_send.payment(ID, &settled_view);
         assert!(matches!(

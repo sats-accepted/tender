@@ -498,6 +498,120 @@ expires.
   tracks it, or, for an output that pays the on-chain wallet directly, until
   that wallet's next sync (Failure Modes).
 
+### The activity feed
+
+The wallet records a durable, append-and-update activity ledger in
+`tender / activity` and `tender / activity_meta` (spec 04) that reconciles
+against the settled balance:
+
+```text
+opening_balance + checkpoint_balance + sum(settled_entries) == settled_balance
+```
+
+where `settled_balance = spendable_msat + pending_msat`.
+
+There are eight activity kinds, keyed by fixed-width lowercase hex identifiers:
+
+| Prefix | Kind | Source | Net delta (`msat`) |
+|---|---|---|---|
+| `lr_` | Lightning receive (`PaymentId`) | `PaymentReceived` | `+amount` |
+| `ls_` | Lightning send (`PaymentHash`) | `Wallet::send` (pending, never downgrades `Settled`), `PaymentSuccessful`, `PaymentFailed` | `-(amount + fee)` when `Settled` with known fee; `0` when `Pending` or `Failed`; `Unknown` while `Settled` without fee until finalized, then `0` |
+| `od_` | On-chain deposit (`PaymentId`) | `OnchainWalletSynced` (`tx_type: None`, inbound); authoritative `txid` always comes from `Node::payment_record(payment_id)`, never from `OnchainSyncedTx.txid` (a replaced transaction can emit an older txid under the same `PaymentId`) | `+amount` when `Confirmed` or `Unconfirmed` and still in `list_unspent()`; `0` when evicted or `Conflicted` |
+| `os_` | On-chain send (`OnchainSendId`) | `onchain_sends` creation, signing, RBF bump, and settlement | `-(amount + fee) + returned_to_wallet` when `Confirmed`, or `Confirming` while `is_canonical`; `0` when evicted (`!is_canonical`), `Negotiating`, `Failed`, or `Conflicted`; `Unknown` while `Confirmed` without amount/fee until finalized, then `0` |
+| `si_` | Splice-in (`UserSpliceId`) | `SpliceNegotiated`, `SpliceDiscarded`, `SpliceNegotiationFailed`, `ChannelReady`, and `OnchainWalletSynced` (persisted before `tender / splice_ins` removes the record) | `-fee` when `Unconfirmed` or `Confirmed`; `0` when `Conflicted` or `Failed` |
+| `ab_` | Anchor bump (`Txid`) | `OnchainWalletSynced` (`TransactionType::AnchorBump`) | `-fee` when `Confirmed`, or `Unconfirmed` and `is_canonical`; `0` when evicted or `Conflicted`; fee is `None` if `sent_sats < received_sats` |
+| `cc_` | Channel close (`ChannelId`) | `ChannelClosed` plus confirmed `CooperativeClose`, `UnilateralClose`, `Claim`, and `Sweep` transactions tracked in `tender / activity_meta / close_txs_<channel_id_hex>` | `0` while `Closing`; once `Settled`, `claimed - channel_balance` for cooperative closes that carry `channel_balance`, `-fee` when `channel_balance` is absent and fee is known, `Unknown` when both are absent until finalized, then `0` |
+| `un_` | Unattributed drift (`UnattributedId`) | Settled-snapshot reconciliation | `delta` (signed) |
+
+- **`returned_to_wallet` for self-sends.** For a direct on-chain send,
+  `returned_to_wallet = (amount + fee) - (sent_sats - received_sats)` when the
+  wallet's net outflow is less than `amount + fee`. For a splice-out (whose
+  BDK `sent_sats` is `0` and whose transaction type is `InteractiveFunding`),
+  `returned_to_wallet = received_sats * 1000`. Both direct self-sends and
+  self splice-outs yield net delta `-fee`.
+- **Cooperative closes versus force closes.** `channel_balance` is captured
+  from `last_local_balance_msat` only for cooperative closes
+  (`LocallyInitiatedCooperativeClosure` and
+  `CounterpartyInitiatedCooperativeClosure`), because `rust-lightning`
+  requires no pending splice, no pending inbound HTLCs, no pending outbound
+  HTLCs, and no pending fee update before cooperative closing negotiation
+  starts (Evidence). Cooperative closes record `fee = 0` for LSP-funded
+  channels and expose `close_loss = channel_balance - claimed - fee`. Every
+  force close (`LocalForce`, `RemoteForce`, `Revoked`, `Other`) leaves
+  `channel_balance` absent so settled reconciliation books the exact net loss
+  without a spurious `close_loss` offset.
+- **Multi-channel batch sweeps and late sweeps.** When a confirmed `Sweep`
+  transaction spends outputs from multiple channels, input amounts from
+  `PendingSweepBalance` split `fee_sats` pro rata using largest-remainder
+  rounding. Only confirmed `CooperativeClose`, `UnilateralClose`, `Claim`,
+  and `Sweep` transactions attach to `cc_<channel_id>`. A close with
+  `last_local_balance_msat == Some(0)` (or both `channel_funding_txo` and
+  `last_local_balance_msat` absent) and no attached or pending balances is
+  skipped. If a late confirmed sweep or claim attaches after finalization,
+  the entry updates under the writer lock and adjusts the in-memory settled
+  sum by the difference. If a late confirmed sweep or claim arrives for a
+  channel whose `cc_` row was already folded into the checkpoint (`existing`
+  absent and `checkpoint_count > 0`), no new `cc_` row is rebuilt on top of
+  the checkpoint and settled reconciliation absorbs the late sweep cleanly.
+- **Finalization and read-only live joins.** Entries finalize once confirmed
+  at least `6` blocks deep (`FINALIZATION_DEPTH = 6`, matching
+  `ANTI_REORG_DELAY`), immediately on creation or settlement (`lr_`,
+  `ls_::Settled`, and `un_`), or immediately for terminal zero-delta entries
+  (failed `si_`, and non-open failed or conflicted `os_`). Failed `ls_` sends
+  have zero delta and are foldable into the checkpoint, while remaining
+  unfinalized so a retry can reuse the key. A `cc_` entry transitions to
+  `Settled` under the same predicate that clears `uncounted` for that channel
+  (no live channel entry, no `lightning_balances`, and every
+  `PendingSweepBalance` confirmed), and finalizes only when either:
+  - at least one attached payout transaction is present and every attached
+    transaction is `>= 6` blocks deep,
+  - its recorded closing transaction is `>= 6` blocks deep,
+  - it is a cooperative close with `channel_balance == Some(0)` (a dust-only
+    close never finalizes before its closing transaction reaches depth 6 or
+    the no-payout wait below completes), or
+  - it has no attached payout transactions and no BDK-tracked closing
+    transaction, and `best_block_height - settled_at_height >= 6`, where
+    `settled_at_height` is recorded in `close_txs_<channel_id>` when the close
+    is first observed `Settled` with zero attached transactions (unblocking
+    sub-dust force closes and dust-only cooperative closes that BDK drops).
+  `Wallet::activity` serves directly from `tender / activity` without waiting
+  for the background index scan and applies read-only live status joins only
+  to unfinalized entries, never mutating KV on read.
+- **Settled-snapshot gate, baseline, and unattributed drift.** Reconciliation
+  runs strictly after `event_handled()` under the writer lock, only when:
+  - the background index scan has completed (`index_ready`),
+  - both `lightning` and `onchain` wallets have synced strictly after
+    `wallet_started_at_secs`,
+  - `uncounted` is `false` and no `Closing`, `IncomingPayment`, `Outgoing`,
+    or `Splicing` `PendingPart` is present,
+  - no pending outbound HTLCs and no `Negotiating` on-chain send exist,
+  - no `Unpriced` entry and no corrupt row or corrupt checkpoint metadata are
+    present, and `pending_delete` is empty.
+
+  On the first settled snapshots with `opening_balance == None`, open
+  on-chain sends, signed splice-ins, and unconfirmed inbound on-chain
+  deposits (`od_`) are seeded first; any seeding error skips the baseline
+  capture pass cleanly (fail closed). Once seeding succeeds,
+  `opening_balance` is persisted only after two consecutive settled sync
+  cycles (with both Lightning and on-chain sync advancing) confirm the exact
+  same candidate value, resetting on mismatch, with zero `un_` entries
+  emitted. After baseline capture, a non-zero residual is emitted as a new
+  `un_` entry only after two consecutive sync cycles confirm the exact same
+  delta; a `Balanced` snapshot clears any pending candidate. At most `32`
+  unfolded `un_` entries (`MAX_UNATTRIBUTED_ENTRIES = 32`) are retained;
+  further confirmed drift coalesces into the newest unfolded `un_` entry.
+- **Event-hook errors, corrupt rows, and post-ack checkpointing.** Activity
+  hooks run in both startup replay (`replay_queued_events`) and the live
+  event loop (`on_event`) strictly before `event_handled()`. A real KV I/O
+  or node-read error stops replay or the event loop before acknowledgement so
+  the event replays cleanly on restart. A corrupt existing activity row,
+  corrupt close-tx metadata, or corrupt checkpoint metadata is passed over
+  without overwriting bytes, sets `corrupt_rows_present = true` (suspending
+  `un_` reconciliation), and leaves payments running. Bounded two-phase
+  pruning (`PRUNE_BATCH = 50`, `Settings::max_activity_entries` default
+  `10_000`, minimum `50`) and `resume_pending_delete` run strictly after
+  `event_handled()` (and `resume_pending_delete` at startup before replay).
+
 ### Events
 
 The stream gains these events:
@@ -1008,6 +1122,9 @@ can already read the deposit and raise its `splice_in_held` or
 | The wallet restarts with a send in flight | The send is `outgoing` at once, however young, as the wallet does not remember when it was sent | As the row above |
 | LDK has released a closed channel's output, and its sweeper does not track it yet or the on-chain wallet has not synced it (known limitation) | The funds are in neither number and `uncounted` is false, for as long as LDK Node takes to handle the event, or until the next on-chain sync; longer if handling it fails and is replayed. LDK Node exposes nothing that says so | The wallet's, on chain |
 | The LSP closes the channel while coins wait to splice in | The coins wait as `no_channel` for the next channel | The wallet's, on chain |
+| An activity hook hits a KV I/O error or node-read error in startup replay or the live event loop | Replay or the loop stops before `event_handled()`, leaving the event unacknowledged to replay idempotently on restart; pruning and reconciliation never run before `event_handled()` | Unaffected |
+| An existing activity row, close-tx metadata record, or checkpoint metadata record is corrupt | The corrupt record is passed over untouched with a warning, `corrupt_rows_present` stays true to suspend `un_` reconciliation, payments keep running, and `Wallet::activity` surfaces an entry-level or page-level error | Unaffected |
+| A late confirmed sweep or claim attaches after a channel close entry finalized | The `cc_` entry updates under the writer lock with the attached payout and fee, and adjusts the in-memory settled sum by the delta difference | Unaffected |
 
 ## Constraints
 
@@ -1934,6 +2051,12 @@ line numbers are given below; bolts master `191462825`.
     happens."
   - Inference: an LSP that never heard of the failure, or lost it in a crash
     of its own, follows BOLT 2 when it completes the round.
+- Checked on 2026-12-26 in `rust-lightning` `b050555cf`,
+  `lightning/src/ln/channel.rs:11685-11707`: `closing_negotiation_ready()`
+  requires `pending_splice.is_none()`, `pending_inbound_htlcs.is_empty()`,
+  `pending_outbound_htlcs.is_empty()`, `pending_update_fee.is_none()`, and
+  `remote_announced_update_fee.is_none()` before cooperative closing
+  negotiation begins.
 
 ## Open Questions
 

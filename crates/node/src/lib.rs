@@ -1,6 +1,7 @@
 //! Spec 00: the node shell. Builds and runs LDK Node as the LSP's client; the
 //! configuration is pure and tested, the rest only calls LDK Node.
 
+mod activity;
 mod activity_store;
 mod address;
 mod balance;
@@ -36,6 +37,7 @@ use std::panic::resume_unwind;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use activity_store::ActivityStore;
 pub use activity_store::{
     ActivityDecodeError, ActivityEntryError, ActivityPageEntry, ActivityPageError,
     ActivityPageNext, ActivityStoreError, ActivityTagField, CorruptMetaError, CorruptRowError,
@@ -89,13 +91,21 @@ pub use settings::{
     SettingsError, TxPrevoutBudget,
 };
 use slot::SpliceSlot;
-use splice_in::{SpliceInConfig, SpliceInEvent};
+use splice_in::{SpliceInConfig, SpliceInEvent, SpliceInStoreError};
 pub use splice_in::{SpliceInError, SpliceInFailure};
 pub use splice_out::{
     BumpOnchainError, BumpOnchainReason, DuplicateSend, OnchainSendError, OnchainSendReason,
 };
 pub use status::{GraphSize, StatusError, SyncTimes, WalletStatus};
 pub use store_mode::{StoreBackend, StoreModeError, StoreModeParseError, StoreModeState};
+pub use tender_core::activity::{
+    ActivityArithmeticError, ActivityEntry, ActivityId, ActivityIdError, ActivityKind,
+    ActivityPage, ActivityStatus, ArithmeticOp, CheckpointSummary, CloseActivityStatus,
+    ClosingType, FINALIZATION_DEPTH, LnSendActivityStatus, MAX_UNATTRIBUTED_ENTRIES,
+    MaxActivityEntries, MaxActivityEntriesTooLow, NotSendFailure, OnchainActivityStatus,
+    OnchainSendActivityStatus, PRUNE_BATCH, Priced, SendFailure, SignedMsat,
+    SpliceInActivityStatus, UnattributedId, UserSpliceId,
+};
 pub use tender_core::amount::{Msat, NotMsat, Ppm, Sat};
 pub use tender_core::balance::{Balance, PendingPart, SignedSplice};
 pub use tender_core::closing::Unlocks;
@@ -329,6 +339,7 @@ fn esplora_sync_config(
 /// they may be awaited from any runtime. `stop` it before that runtime shuts down: a drop only
 /// begins the shutdown.
 pub struct Wallet {
+    activity: ActivityStore,
     network: Network,
     kv: KvStore,
     lsp: PublicKey,
@@ -559,17 +570,20 @@ fn open_sqlite_store(
 }
 
 struct Started {
+    activity: ActivityStore,
     node: Node,
     kv: KvStore,
     initial_deadlines: Vec<(PaymentHash, Duration)>,
     initial_deposits: HashMap<bitcoin::Txid, DepositConfirmation>,
     initial_splice_events: Vec<SpliceInEvent>,
+    wallet_started_at_secs: u64,
 }
 
 /// Initializes `tender`, builds LDK Node, runs exclusive startup repair, and starts the node.
 #[expect(
     clippy::too_many_arguments,
-    reason = "each start passes its own store and store-mode hook, and the host its handler"
+    clippy::too_many_lines,
+    reason = "each start passes its own store and store-mode hook, and runs full ordered startup repair"
 )]
 fn build_and_start<S: PaginatedKVStore + Send + Sync + 'static>(
     settings: &Settings,
@@ -632,43 +646,67 @@ fn build_and_start<S: PaginatedKVStore + Send + Sync + 'static>(
         hook(&node);
     }
     // Exclusive startup repair runs before Node::start and before Wallet is returned (spec 04).
-    wait::replay_queued_events(&node, &kv, runtime).map_err(StartError::Repair)?;
+    let activity = ActivityStore::new(kv.clone());
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|source| StartError::Repair(RepairError::Clock(source)))?;
+    match runtime.block_on(activity.resume_pending_delete(now.as_secs())) {
+        Ok(_) => {}
+        Err(ActivityStoreError::CorruptMeta(source)) => {
+            log::warn!(
+                "passing over corrupt activity checkpoint metadata during startup: {source}"
+            );
+        }
+        Err(source) => return Err(StartError::Repair(RepairError::Activity(source))),
+    }
+    wait::replay_queued_events(&node, &kv, &activity, runtime).map_err(StartError::Repair)?;
     let channels = node.list_channels();
     let initial_splice_events = runtime
         .block_on(splice_in::reconcile_orphaned_negotiating(
-            &kv, &node, &channels,
+            &kv, &activity, &node, &channels,
         ))
-        .map_err(|source| StartError::Repair(RepairError::Kv(source)))?;
+        .map_err(|err| {
+            StartError::Repair(match err {
+                SpliceInStoreError::Activity { source, .. } => RepairError::Activity(*source),
+                SpliceInStoreError::Kv(source) => RepairError::Kv(source),
+            })
+        })?;
     runtime
         .block_on(onchain_sends::repair(
             &kv,
+            &activity,
             |id, query| onchain_sends::send_view_on_node(&node, id, query),
             |id, op_id| onchain_sends::broadcast_prepared_on_node(&node, id, op_id),
         ))
         .map_err(|source| {
             StartError::Repair(match source {
+                SettleError::Activity { source, .. } => RepairError::Activity(*source),
                 SettleError::Kv(source) => RepairError::Kv(source),
                 source => RepairError::OnchainSend(source),
             })
         })?;
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|source| StartError::Repair(RepairError::Clock(source)))?;
     let initial_deadlines = runtime
         .block_on(invoices::repair_open_invoices(&node, &kv, now))
         .map_err(StartError::Repair)?;
     // Seeded before `Node::start` so first-sync deposits still raise `onchain_received`.
     let initial_deposits = wait::seed_seen_deposits(&node.onchain_payment().list_unspent());
+    let status = node.status();
+    let wallet_started_at_secs = now
+        .as_secs()
+        .max(status.latest_lightning_wallet_sync_timestamp.unwrap_or(0))
+        .max(status.latest_onchain_wallet_sync_timestamp.unwrap_or(0));
     node.start().map_err(|source| StartError::Start {
         settings: Box::new(settings.clone()),
         source,
     })?;
     Ok(Started {
+        activity,
         node,
         kv,
         initial_deadlines,
         initial_deposits,
         initial_splice_events,
+        wallet_started_at_secs,
     })
 }
 
@@ -822,11 +860,13 @@ impl Wallet {
             return Err(StartError::Runtime { flavor });
         }
         let Started {
+            activity,
             node,
             kv,
             initial_deadlines,
             initial_deposits,
             initial_splice_events,
+            wallet_started_at_secs,
         } = {
             let settings = settings.clone();
             let handle = runtime.clone();
@@ -838,6 +878,7 @@ impl Wallet {
             source,
         })??;
         let node = Arc::new(node);
+        let hand_offs = HandOffs::new(settings.stuck_send_after);
         let splice_in_config = SpliceInConfig {
             lsp: settings.lsp.node_id,
             max_onchain_fee_rate: settings.max_onchain_fee_rate,
@@ -845,20 +886,33 @@ impl Wallet {
         };
         let splice_slot = SpliceSlot::default();
         let queued_onchain_send_events = kv.onchain_sends.attach_events();
+        let scan = activity.spawn_index_scan(&runtime);
+        drop(runtime.spawn(async move {
+            match scan.await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => log::warn!("initial activity index scan failed: {err}"),
+                Err(err) => log::warn!("initial activity index scan task did not finish: {err}"),
+            }
+        }));
         let events = Events::start(
             &runtime,
             Arc::clone(&node),
             kv.clone(),
             StartupState {
+                activity: activity.clone(),
                 deadlines: initial_deadlines,
+                hand_offs: hand_offs.clone(),
+                max_activity_entries: settings.max_activity_entries,
                 queued_onchain_send_events,
                 seen_deposits: initial_deposits,
                 splice_events: initial_splice_events,
+                wallet_started_at_secs,
             },
             splice_in_config,
             splice_slot.clone(),
         );
         Ok(Self {
+            activity,
             network: settings.network,
             kv,
             lsp: settings.lsp.node_id,
@@ -867,7 +921,7 @@ impl Wallet {
             max_routing_fee: settings.max_routing_fee,
             max_onchain_fee_rate: settings.max_onchain_fee_rate,
             max_splice_in_fee_share: settings.max_splice_in_fee_share,
-            hand_offs: HandOffs::new(settings.stuck_send_after),
+            hand_offs,
             rgs_url: settings.rgs_url.clone(),
             runtime,
             node,
@@ -1033,6 +1087,7 @@ mod tests {
             max_routing_fee: None,
             max_onchain_fee_rate: MaxOnchainFeeRate::default(),
             max_splice_in_fee_share: MaxSpliceInFeeShare::default(),
+            max_activity_entries: MaxActivityEntries::default(),
             stuck_send_after: StuckSendAfter::default(),
         }
     }

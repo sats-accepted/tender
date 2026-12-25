@@ -224,6 +224,7 @@ impl Config {
                     .map(|msat| MaxRoutingFee(Msat(msat))),
                 max_onchain_fee_rate: self.max_onchain_fee_rate_sat_per_vb.unwrap_or_default(),
                 max_splice_in_fee_share: self.max_splice_in_fee_percent.unwrap_or_default(),
+                max_activity_entries: tender_node::MaxActivityEntries::default(),
                 stuck_send_after: self
                     .stuck_send_after_secs
                     .map_or_else(StuckSendAfter::default, |secs| {
@@ -325,6 +326,7 @@ mod tests {
                 max_routing_fee: Some(MaxRoutingFee(Msat(5_000))),
                 max_onchain_fee_rate: "12".parse().unwrap(),
                 max_splice_in_fee_share: "15".parse().unwrap(),
+                max_activity_entries: tender_node::MaxActivityEntries::default(),
                 stuck_send_after: StuckSendAfter(Duration::from_secs(90)),
             }
         );

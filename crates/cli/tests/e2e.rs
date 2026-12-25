@@ -4721,3 +4721,253 @@ fn invoices_page_newest_first_and_survive_a_restart() -> Result<(), Box<dyn Erro
     );
     Ok(())
 }
+
+/// Every entry of the activity feed, newest first, and the last page's checkpoint.
+fn activity_feed(
+    wallet: &Wallet,
+) -> Result<
+    (
+        Vec<tender_api::ActivityEntry>,
+        Option<tender_api::ActivityCheckpoint>,
+    ),
+    Box<dyn Error>,
+> {
+    let mut entries = Vec::new();
+    let mut path = "/activity".to_string();
+    loop {
+        let page: tender_api::ActivityPage = wallet.api_get(&path)?;
+        for item in page.entries {
+            match item {
+                tender_api::ActivityPageItem::Entry(entry) => entries.push(*entry),
+                problem @ tender_api::ActivityPageItem::Problem { .. } => {
+                    return Err(format!("{path} holds {problem:?}").into());
+                }
+            }
+        }
+        let Some(next) = page.next else {
+            return Ok((entries, page.checkpoint));
+        };
+        path = format!("/activity?cursor={next}");
+    }
+}
+
+/// Mines until both wallets have synced three more times. The node reconciles the feed only on
+/// an event, and books a difference only once two syncs agree on it (spec 03, The activity feed).
+fn mine_past_reconciliation(project: &Project, wallet: &Wallet) -> Result<(), Box<dyn Error>> {
+    let synced = || -> Result<_, Box<dyn Error>> {
+        let balance: tender_api::Balance = wallet.api_get("/balance")?;
+        Ok((balance.lightning_synced_at, balance.onchain_synced_at))
+    };
+    let mut last = synced()?;
+    let (mut lightning, mut onchain) = (0, 0);
+    let deadline = Instant::now() + 4 * WAIT;
+    while lightning < 3 || onchain < 3 {
+        if Instant::now() >= deadline {
+            return Err(format!("the wallets stopped syncing at {last:?}").into());
+        }
+        project.mine(1)?;
+        lsp_at_tip(project)?;
+        // Past one on-chain sync, so each block is an event of its own.
+        thread::sleep(Duration::from_secs(11));
+        let now = synced()?;
+        lightning += u32::from(now.0 != last.0);
+        onchain += u32::from(now.1 != last.1);
+        last = now;
+    }
+    Ok(())
+}
+
+/// Spec 03: the opening balance, what was folded and every entry's change add up to the balance.
+fn assert_feed_adds_up(
+    entries: &[tender_api::ActivityEntry],
+    checkpoint: Option<&tender_api::ActivityCheckpoint>,
+    balance: &tender_api::Balance,
+) -> Result<(), Box<dyn Error>> {
+    let checkpoint = checkpoint.ok_or("the feed has no checkpoint")?;
+    let opening = checkpoint
+        .opening_balance_msat
+        .ok_or("the feed has no opening balance")?;
+    let mut sum = opening.0.0 + checkpoint.checkpoint_balance_msat.0.0;
+    for entry in entries {
+        sum += entry
+            .delta_msat
+            .ok_or_else(|| format!("unpriced entry: {entry:?}"))?
+            .0
+            .0;
+    }
+    assert!(balance.pending.is_empty(), "{balance:?}");
+    assert_eq!(
+        sum,
+        i128::from(balance.spendable_msat.0.0),
+        "{checkpoint:?} {entries:#?}"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs Docker and just images; run with just e2e"]
+#[expect(clippy::too_many_lines, reason = "one wallet's history, flow by flow")]
+fn activity_feed_reconciles_to_balance_across_flows_and_restart() -> Result<(), Box<dyn Error>> {
+    let (project, mut wallet) = fresh()?;
+
+    // Recorded before any money moves, so it can absorb no error in what follows.
+    let deadline = Instant::now() + 4 * WAIT;
+    let opening = loop {
+        let (entries, checkpoint) = activity_feed(&wallet)?;
+        assert!(entries.is_empty(), "{entries:?}");
+        if let Some(opening) = checkpoint.and_then(|c| c.opening_balance_msat) {
+            break opening.0.0;
+        }
+        if Instant::now() >= deadline {
+            return Err("the feed never recorded an opening balance".into());
+        }
+        project.mine(1)?;
+        lsp_at_tip(&project)?;
+        thread::sleep(Duration::from_secs(11));
+    };
+    assert_eq!(opening, 0);
+
+    assert_eq!(receive(&wallet, &project, FIRST_MSAT)?, FIRST_RECEIVED);
+    let invoice = project.node("payer", &["bolt11-receive", "10000sat", "-d", "e2e"])?;
+    let invoice = invoice["invoice"]
+        .as_str()
+        .ok_or("the payer gave no invoice")?;
+    assert_eq!(
+        wallet.run(&["pay", invoice])?,
+        "paid 10000000 msat, routing fee 1000 msat"
+    );
+
+    // With a channel, a confirmed deposit is spliced in.
+    let opened = the_channel(&project)?;
+    let opened_txid = funding_txid(&opened)?;
+    let mut events = wallet.subscribe()?;
+    let address = wallet.run(&["address"])?;
+    let deposit_txid = project.send_to_address(&address, 50_000)?;
+    events.wait_for(&wallet, tender_api::EVENT_ONCHAIN_RECEIVED)?;
+    project.mine(1)?;
+    lsp_at_tip(&project)?;
+    events.wait_for(&wallet, tender_api::EVENT_SPLICE_IN_STARTED)?;
+    let splice_in_txid = wait_for_mempool_tx(&project, opened_txid)?;
+    project.mine(1)?;
+    lsp_at_tip(&project)?;
+    events.wait_for(&wallet, tender_api::EVENT_SPLICE_IN_CONFIRMED)?;
+    let spliced = wait_for_spliced_channel(&project, opened_txid)?;
+    let added_msat = (value(&spliced)? - 99_000) * 1_000;
+
+    let recipient = new_harness_address(&project)?;
+    let output = wallet.run(&["pay", &recipient, "20000000"])?;
+    let (send_id, send_txid) = parse_onchain_pay_output(&output)?;
+    let send_path = format!("/onchain-payments/{send_id}");
+    wait_for_onchain_event(
+        &mut events,
+        &wallet,
+        tender_api::EVENT_ONCHAIN_PAYMENT_CONFIRMING,
+        &send_path,
+    )?;
+    let send: tender_api::OnchainPayment = wallet.api_get(&send_path)?;
+    let send_fee = known_fee_msat(&send)?;
+    project.mine(1)?;
+    lsp_at_tip(&project)?;
+    wait_for_onchain_event(
+        &mut events,
+        &wallet,
+        tender_api::EVENT_ONCHAIN_PAYMENT_CONFIRMED,
+        &send_path,
+    )?;
+    drop(events);
+
+    // Six deep, the on-chain entries finalize.
+    project.mine(6)?;
+    lsp_at_tip(&project)?;
+    mine_past_reconciliation(&project, &wallet)?;
+
+    let expected_msat = 49_500_000 - 10_001_000 + added_msat - 20_000_000 - send_fee;
+    let settled = |balance: &tender_api::Balance| {
+        balance.spendable_msat.0.0 == expected_msat
+            && balance.pending.is_empty()
+            && !balance.uncounted
+    };
+    let balance = balance_once(&wallet, expected_msat, "every flow settled", settled)?;
+    let (entries, checkpoint) = activity_feed(&wallet)?;
+
+    let signed = |msat: u64| i128::from(msat);
+    let deltas: Vec<_> = entries
+        .iter()
+        .map(|entry| {
+            let kind = match &entry.kind {
+                tender_api::ActivityKind::LnReceive { .. } => "ln_receive",
+                tender_api::ActivityKind::LnSend { .. } => "ln_send",
+                tender_api::ActivityKind::OnchainDeposit { txid, .. } => {
+                    assert_eq!(txid, &deposit_txid);
+                    "onchain_deposit"
+                }
+                tender_api::ActivityKind::OnchainSend {
+                    onchain_payment_id,
+                    txid,
+                    ..
+                } => {
+                    assert_eq!(onchain_payment_id, &send_id);
+                    assert_eq!(txid.as_deref(), Some(send_txid.as_str()));
+                    "onchain_send"
+                }
+                tender_api::ActivityKind::SpliceIn { txid, .. } => {
+                    assert_eq!(txid.as_deref(), Some(splice_in_txid.as_str()));
+                    "splice_in"
+                }
+                other => panic!("unexpected entry: {other:?}"),
+            };
+            (kind, entry.delta_msat.map(|delta| delta.0.0))
+        })
+        .collect();
+    // Newest first by creation.
+    assert_eq!(
+        deltas,
+        [
+            ("onchain_send", Some(-signed(20_000_000 + send_fee))),
+            ("splice_in", Some(-signed(50_000_000 - added_msat))),
+            ("onchain_deposit", Some(signed(50_000_000))),
+            ("ln_send", Some(-signed(10_001_000))),
+            ("ln_receive", Some(signed(49_500_000))),
+        ],
+        "{entries:#?}"
+    );
+    for (entry, prefix) in entries.iter().zip(["os_", "si_", "od_", "ls_", "lr_"]) {
+        assert!(entry.id.starts_with(prefix), "{entry:?}");
+        tender_api::time::parse_rfc3339(&entry.created_at)?;
+        assert_eq!(
+            entry.status,
+            tender_api::ActivityStatus::Settled,
+            "{entry:?}"
+        );
+        assert!(entry.finalized, "{entry:?}");
+    }
+    assert_feed_adds_up(&entries, checkpoint.as_ref(), &balance)?;
+
+    wallet.restart(&project, &[])?;
+    // Again past reconciliation, which must find no difference in what it reloaded.
+    mine_past_reconciliation(&project, &wallet)?;
+    let balance = balance_once(
+        &wallet,
+        expected_msat,
+        "the balance after a restart",
+        settled,
+    )?;
+    let (restarted, restarted_checkpoint) = activity_feed(&wallet)?;
+    assert_eq!(restarted, entries);
+    assert_eq!(restarted_checkpoint, checkpoint);
+    assert_feed_adds_up(&restarted, restarted_checkpoint.as_ref(), &balance)?;
+
+    for (path, kind) in [
+        ("/activity?cursor=not-a-cursor", "/problems/invalid-cursor"),
+        ("/activity?bogus=1", "/problems/malformed-query"),
+    ] {
+        let (status, _, body) = wallet.api(Method::GET, path, Bytes::new())?;
+        let problem: tender_api::ProblemDetails = serde_json::from_slice(&body)?;
+        assert_eq!(
+            (status, problem.status, problem.kind.as_str()),
+            (StatusCode::BAD_REQUEST, 400, kind),
+            "{path}: {problem:?}"
+        );
+    }
+    Ok(())
+}

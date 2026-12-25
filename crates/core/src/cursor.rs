@@ -45,48 +45,78 @@ impl InvoiceCursor {
 
 impl fmt::Display for InvoiceCursor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(Self::PREFIX)?;
-        for byte in &self.0 {
-            write!(f, "{byte:02x}")?;
-        }
-        Ok(())
+        fmt_cursor(f, Self::PREFIX, &self.0)
     }
 }
 
-fn lower_nibble(byte: u8, offset: usize) -> Result<u8, CursorError> {
-    match byte {
-        b'0'..=b'9' => Ok(byte - b'0'),
-        b'a'..=b'f' => Ok(byte - b'a' + 10),
-        _ => Err(CursorError::InvalidHex { byte, offset }),
+/// Opaque cursor positioning a `GET /activity` page read.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct ActivityCursor(Vec<u8>);
+
+impl ActivityCursor {
+    pub const PREFIX: &'static str = "activity.";
+
+    /// Wraps non-empty raw store page-token bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CursorError::EmptyToken`] when `bytes` is empty.
+    pub fn new(bytes: Vec<u8>) -> Result<Self, CursorError> {
+        if bytes.is_empty() {
+            return Err(CursorError::EmptyToken);
+        }
+        Ok(Self(bytes))
     }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl fmt::Display for ActivityCursor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt_cursor(f, Self::PREFIX, &self.0)
+    }
+}
+
+fn fmt_cursor(f: &mut fmt::Formatter<'_>, prefix: &'static str, bytes: &[u8]) -> fmt::Result {
+    f.write_str(prefix)?;
+    crate::hex::fmt_lower(f, bytes)
+}
+
+fn parse_cursor(s: &str, prefix: &'static str) -> Result<Vec<u8>, CursorError> {
+    let hex = s
+        .strip_prefix(prefix)
+        .ok_or_else(|| CursorError::WrongPrefix {
+            cursor: s.to_string(),
+            expected: prefix,
+        })?;
+    if hex.is_empty() {
+        return Err(CursorError::EmptyToken);
+    }
+    let bytes = hex.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
+        return Err(CursorError::OddHexLength { len: bytes.len() });
+    }
+    let mut out = vec![0_u8; bytes.len() / 2];
+    crate::hex::decode_lower_into(hex, &mut out)
+        .map_err(|(byte, offset)| CursorError::InvalidHex { byte, offset })?;
+    Ok(out)
 }
 
 impl FromStr for InvoiceCursor {
     type Err = CursorError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let hex = s
-            .strip_prefix(Self::PREFIX)
-            .ok_or_else(|| CursorError::WrongPrefix {
-                cursor: s.to_string(),
-                expected: Self::PREFIX,
-            })?;
-        if hex.is_empty() {
-            return Err(CursorError::EmptyToken);
-        }
-        let bytes = hex.as_bytes();
-        if !bytes.len().is_multiple_of(2) {
-            return Err(CursorError::OddHexLength { len: bytes.len() });
-        }
-        let (pairs, _) = bytes.as_chunks::<2>();
-        let mut out = Vec::with_capacity(pairs.len());
-        for (index, &[high, low]) in pairs.iter().enumerate() {
-            let offset = index * 2;
-            let hi = lower_nibble(high, offset)?;
-            let lo = lower_nibble(low, offset + 1)?;
-            out.push((hi << 4) | lo);
-        }
-        Ok(Self(out))
+        parse_cursor(s, Self::PREFIX).map(Self)
+    }
+}
+
+impl FromStr for ActivityCursor {
+    type Err = CursorError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        parse_cursor(s, Self::PREFIX).map(Self)
     }
 }
 
@@ -141,6 +171,51 @@ mod tests {
         }
     }
 
+    #[test]
+    fn activity_cursor_new_and_rejects_malformed_inputs() {
+        assert_eq!(
+            ActivityCursor::new(Vec::new()),
+            Err(CursorError::EmptyToken)
+        );
+        let cursor = ActivityCursor::new(b"ab".to_vec()).unwrap();
+        assert_eq!(cursor.as_bytes(), b"ab");
+        assert_eq!(cursor.to_string(), "activity.6162");
+
+        for bad in ["", "invoices.31", "act.31", "ACTIVITY.31", "31"] {
+            assert_eq!(
+                bad.parse::<ActivityCursor>(),
+                Err(CursorError::WrongPrefix {
+                    cursor: bad.to_string(),
+                    expected: ActivityCursor::PREFIX,
+                }),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            "activity.".parse::<ActivityCursor>(),
+            Err(CursorError::EmptyToken)
+        );
+        for (bad, len) in [("activity.3", 1), ("activity.313", 3)] {
+            assert_eq!(
+                bad.parse::<ActivityCursor>(),
+                Err(CursorError::OddHexLength { len }),
+                "{bad}"
+            );
+        }
+        for (bad, byte, offset) in [
+            ("activity.3A", b'A', 1),
+            ("activity.AA", b'A', 0),
+            ("activity.zz", b'z', 0),
+            ("activity.31  ", b' ', 2),
+        ] {
+            assert_eq!(
+                bad.parse::<ActivityCursor>(),
+                Err(CursorError::InvalidHex { byte, offset }),
+                "{bad}"
+            );
+        }
+    }
+
     proptest! {
         #[test]
         fn non_empty_bytes_round_trip_through_display_and_from_str(
@@ -149,6 +224,17 @@ mod tests {
             let cursor = InvoiceCursor::new(bytes.clone()).unwrap();
             let text = cursor.to_string();
             let parsed: InvoiceCursor = text.parse().unwrap();
+            prop_assert_eq!(parsed.as_bytes(), bytes.as_slice());
+            prop_assert_eq!(parsed, cursor);
+        }
+
+        #[test]
+        fn activity_cursor_round_trips_non_empty_bytes(
+            bytes in prop::collection::vec(any::<u8>(), 1..=64)
+        ) {
+            let cursor = ActivityCursor::new(bytes.clone()).unwrap();
+            let text = cursor.to_string();
+            let parsed: ActivityCursor = text.parse().unwrap();
             prop_assert_eq!(parsed.as_bytes(), bytes.as_slice());
             prop_assert_eq!(parsed, cursor);
         }

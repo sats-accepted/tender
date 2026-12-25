@@ -10,6 +10,17 @@ use crate::amount::{Msat, Sat};
 use crate::fee_rate::{Bid, FeeRate, MaxOnchainFeeRate, ResolvedRate, SatPerVb};
 use crate::receive::UnlockedSplice;
 
+/// A send on chain, by the 32 bytes its client chose.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct OnchainSendId(pub [u8; 32]);
+
+/// The record's key: 64 lowercase hex characters.
+impl fmt::Display for OnchainSendId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        crate::hex::fmt_lower(f, &self.0)
+    }
+}
+
 /// A fee rate the send's request names.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NamedRate {

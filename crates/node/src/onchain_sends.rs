@@ -34,7 +34,7 @@ use tokio::task::JoinError;
 
 use crate::kv::{
     KvError, KvOperation, KvStore, ONCHAIN_PAYMENTS_SECONDARY, PRIMARY, RecordDecodeError, kv_io,
-    parse_payment_hash_key, payment_hash_key,
+    parse_payment_hash_key,
 };
 use crate::pay::Attempt as SendAttempt;
 use crate::slot::Starting;
@@ -44,16 +44,7 @@ use crate::splice_out::{
     SpliceOutNode, blocking, decide, oracle, stopped,
 };
 
-/// A send on chain, by the 32 bytes its client chose.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct OnchainSendId(pub [u8; 32]);
-
-/// The record's key: 64 lowercase hex characters.
-impl fmt::Display for OnchainSendId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&payment_hash_key(PaymentHash(self.0)))
-    }
-}
+pub use tender_core::onchain_send::OnchainSendId;
 
 /// What the client asked for; a retry under the same id must ask for the same.
 #[derive(Clone, Debug, Eq, PartialEq)]

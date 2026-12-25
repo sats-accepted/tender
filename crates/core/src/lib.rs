@@ -1,6 +1,7 @@
 //! Spec 00: the wallet's pure core. No I/O, no clock, no randomness and no
 //! network; the shell passes their results in as values.
 
+pub mod activity;
 pub mod amount;
 pub mod balance;
 pub mod closing;
@@ -8,6 +9,7 @@ pub mod cursor;
 pub mod error;
 pub mod fee_limit;
 pub mod fee_rate;
+pub(crate) mod hex;
 pub mod invoice;
 pub mod network;
 pub mod onchain_send;

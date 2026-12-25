@@ -153,7 +153,8 @@ rust-lightning: a contribution goes only into a splice its owner initiates.
     failed send too. It stops holding once the channel closes, so it is not
     what makes a retry safe: the rule for a failed send below is;
   - the amount is over the most the wallet can send at that fee rate (`422`,
-    with that maximum);
+    with that maximum), or for `all` the wallet cannot cover a dust-sized
+    output and its fee at that rate (`422`);
   - the resolved fee rate is over the limit (`422`, with the estimate and the
     limit);
   - a named rate is below 1 sat/vB, or below the estimate without

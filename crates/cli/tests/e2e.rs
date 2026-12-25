@@ -3324,3 +3324,98 @@ fn the_lsp_bumps_a_splice_out_and_its_version_confirms() -> Result<(), Box<dyn E
     assert_eq!(received_confirmed_btc(&project, &recipient)?, "0.00020000");
     Ok(())
 }
+
+#[test]
+#[ignore = "needs Docker and just images; run with just e2e"]
+fn sending_all_leaves_the_channel_open_with_nothing_on_the_wallets_side()
+-> Result<(), Box<dyn Error>> {
+    let (project, wallet) = with_a_channel()?;
+    let opened = the_channel(&project)?;
+    let opened_txid = funding_txid(&opened)?;
+    let recipient = new_harness_address(&project)?;
+    let mut events = wallet.subscribe()?;
+
+    let output = wallet.run(&["pay", &recipient, "all"])?;
+    let (id, send_txid) = parse_onchain_pay_output(&output)?;
+    let path = format!("/onchain-payments/{id}");
+    wait_for_onchain_event(
+        &mut events,
+        &wallet,
+        tender_api::EVENT_ONCHAIN_PAYMENT_CONFIRMING,
+        &path,
+    )?;
+
+    let confirming: tender_api::OnchainPayment = wallet.api_get(&path)?;
+    assert_eq!(
+        confirming.state,
+        tender_api::OnchainPaymentState::Confirming
+    );
+    assert_eq!(confirming.txid.as_deref(), Some(send_txid.as_str()));
+    let Some(sent_msat) = confirming.amount_msat.map(|a| a.0.0) else {
+        panic!("expected built amount_msat, got: {confirming:?}");
+    };
+    assert!(sent_msat > 0, "{confirming:?}");
+    assert!(sent_msat.is_multiple_of(1_000), "{confirming:?}");
+    let tender_api::Fee::Known(fee) = confirming.fee_msat else {
+        panic!("expected known fee_msat, got: {confirming:?}");
+    };
+    assert!(fee.0.0 > 0, "{confirming:?}");
+    assert_eq!(sent_msat + fee.0.0, 49_500_000, "{confirming:?}");
+
+    project.mine(1)?;
+    lsp_at_tip(&project)?;
+    wait_for_onchain_event(
+        &mut events,
+        &wallet,
+        tender_api::EVENT_ONCHAIN_PAYMENT_CONFIRMED,
+        &path,
+    )?;
+    wait_for_splice_locked(&project, &wallet, opened_txid, &send_txid)?;
+
+    let confirmed: tender_api::OnchainPayment = wallet.api_get(&path)?;
+    assert_eq!(confirmed.state, tender_api::OnchainPaymentState::Confirmed);
+    assert_eq!(confirmed.txid.as_deref(), Some(send_txid.as_str()));
+    assert_eq!(confirmed.amount_msat.map(|a| a.0.0), Some(sent_msat));
+    assert!(
+        confirmed.confirmations.is_some_and(|c| c >= 1),
+        "{confirmed:?}"
+    );
+    let sent_sats = sent_msat / 1_000;
+    let expected_btc = format!("{}.{:08}", sent_sats / 100_000_000, sent_sats % 100_000_000);
+    assert_eq!(received_confirmed_btc(&project, &recipient)?, expected_btc);
+
+    let channel = the_api_channel(&wallet)?;
+    assert_eq!(channel.state, tender_api::ChannelState::Usable);
+    assert_eq!(channel.funding_txid.as_deref(), Some(send_txid.as_str()));
+    assert_eq!(channel.spendable_msat.0.0, 0, "{channel:?}");
+
+    balance_once(
+        &wallet,
+        49_500_000,
+        "zero spendable balance after sending all",
+        |b| {
+            b.spendable_msat.0.0 == 0
+                && b.pending_msat.0.0 == 0
+                && b.pending.is_empty()
+                && !b.uncounted
+        },
+    )?;
+
+    let (status, location, problem) = wallet.api_post(
+        "/onchain-payments",
+        &serde_json::json!({
+            "id": "33".repeat(32),
+            "address": recipient,
+            "all": true,
+        }),
+    )?;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{problem}");
+    assert_eq!(location, None);
+    assert_eq!(problem["type"], "/problems/nothing-to-send");
+
+    assert_eq!(
+        receive(&wallet, &project, "1000000")?,
+        "received 1000000 msat, the LSP withheld 0 msat"
+    );
+    Ok(())
+}

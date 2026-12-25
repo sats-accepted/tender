@@ -11,20 +11,22 @@ use axum::http::StatusCode;
 use axum::http::header::{CONTENT_TYPE, LOCATION};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value, json};
-use tender_api::{PROBLEM_PREFIX, ProblemDetails};
+use tender_api::{OnchainPaymentState, PROBLEM_PREFIX, ProblemDetails};
 use tender_core::amount::{Msat, Sat};
 use tender_core::error::ErrorKind;
 use tender_core::fee_limit::MaxRoutingFee;
 use tender_core::fee_rate::{FeeRate, MaxOnchainFeeRate, SatPerVb};
 use tender_core::network::Network;
+use tender_core::onchain_send::SignedState;
 use tender_core::quote::{PaymentSizes, Refusal};
 use tender_core::report::chain;
 use tender_core::to_self_delay::ToSelfDelay;
 use tender_node::bitcoin::Txid;
 use tender_node::{
-    AddressError, BalanceError, ChannelsError, Found, InvoiceError, Method, OnchainRefused,
-    OnchainSendError, OnchainSendId, OnchainSendReason, ParseInvoiceError, PayError, PaymentHash,
-    RateRefused, ReceiveError, ScanError, SettleError, SignedSplice, UnlockedSplice,
+    AddressError, BalanceError, BumpOnchainError, BumpOnchainReason, ChannelsError, Found,
+    InvoiceError, Method, OnchainRefused, OnchainSendError, OnchainSendId, OnchainSendReason,
+    OnchainSendState, ParseInvoiceError, PayError, PaymentHash, RateRefused, ReceiveError,
+    ScanError, SettleError, SignedSplice, UnlockedSplice,
 };
 
 /// Maps the library's failure kind to its HTTP status.
@@ -117,6 +119,7 @@ impl HttpProblem {
 /// Which operation is waiting on an in-flight splice or the splice slot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum SpliceWaiter {
+    Bump,
     OnchainSend,
     Receive,
 }
@@ -140,6 +143,17 @@ pub(super) enum WalletProblem {
         limit: Msat,
     },
     Bolt12Unsupported,
+    BumpFeeRateTooLow {
+        fee_rate: SatPerVb,
+        min: FeeRate,
+    },
+    BumpInProgress {
+        id: OnchainSendId,
+    },
+    BumpInsufficientFunds {
+        fee_rate: SatPerVb,
+    },
+    BumpRefused,
     ChannelUnusable {
         waited: bool,
     },
@@ -196,6 +210,13 @@ pub(super) enum WalletProblem {
     OnchainPaymentIdConflict {
         id: OnchainSendId,
     },
+    OnchainPaymentNotBumpable {
+        id: OnchainSendId,
+    },
+    OnchainPaymentNotConfirming {
+        id: OnchainSendId,
+        state: Box<OnchainSendState>,
+    },
     OnchainSendFailed,
     /// The text names an invoice with a pending or succeeded send beside the one it pays.
     OtherInvoiceSent {
@@ -249,6 +270,10 @@ impl WalletProblem {
             Self::AmountOutsideSizes { .. } => "amount-outside-sizes",
             Self::AmountOverLimit { .. } => "amount-over-limit",
             Self::Bolt12Unsupported => "bolt12-unsupported",
+            Self::BumpFeeRateTooLow { .. } => "bump-fee-rate-too-low",
+            Self::BumpInProgress { .. } => "onchain-payment-bump-in-progress",
+            Self::BumpInsufficientFunds { .. } => "bump-insufficient-funds",
+            Self::BumpRefused => "bump-refused",
             Self::ChannelUnusable { .. } | Self::CloseUnresolved => "channel-unusable",
             Self::ClaimInProgress => "claim-in-progress",
             Self::ClockBeforeEpoch => "clock-before-epoch",
@@ -278,6 +303,8 @@ impl WalletProblem {
             Self::OnchainPaymentDuplicate { .. } => "onchain-payment-duplicate",
             Self::OnchainPaymentExists { .. } => "onchain-payment-exists",
             Self::OnchainPaymentIdConflict { .. } => "onchain-payment-id-conflict",
+            Self::OnchainPaymentNotBumpable { .. } => "onchain-payment-not-bumpable",
+            Self::OnchainPaymentNotConfirming { .. } => "onchain-payment-not-confirming",
             Self::OnchainSendFailed => "onchain-send-failed",
             Self::OtherInvoiceSent { .. } => "other-invoice-sent",
             Self::OtherNetwork { .. } => "other-network",
@@ -309,6 +336,14 @@ impl WalletProblem {
                 "The amount is over what this wallet can send in one payment now"
             }
             Self::Bolt12Unsupported => "The payment is a BOLT 12 offer",
+            Self::BumpFeeRateTooLow { .. } => "The bump fee rate is below the replacement minimum",
+            Self::BumpInProgress { .. } => {
+                "A splice or fee bump is already in progress on the channel"
+            }
+            Self::BumpInsufficientFunds { .. } => {
+                "Insufficient funds to bump the send at this fee rate"
+            }
+            Self::BumpRefused => "The node refused the fee bump",
             Self::ChannelUnusable { .. } => "The channel with the LSP is not usable",
             Self::ClaimInProgress => "A payment to this invoice is being claimed",
             Self::ClockBeforeEpoch => "The clock is before the Unix epoch",
@@ -347,6 +382,8 @@ impl WalletProblem {
             Self::OnchainPaymentIdConflict { .. } => {
                 "This id belongs to a different on-chain send request"
             }
+            Self::OnchainPaymentNotBumpable { .. } => "The on-chain send cannot be fee-bumped",
+            Self::OnchainPaymentNotConfirming { .. } => "The on-chain send is not confirming",
             Self::OnchainSendFailed => "Making or reading the on-chain send failed",
             Self::OtherInvoiceSent { .. } => {
                 "The text names another invoice whose send is pending or succeeded"
@@ -395,6 +432,22 @@ impl WalletProblem {
             }
             Self::Bolt12Unsupported => {
                 "`bolt11` holds a BOLT 12 offer and no BOLT11 invoice; ask the payee for one."
+            }
+            Self::BumpFeeRateTooLow { .. } => {
+                "Raise `fee_rate_sat_per_vb` to at least `min_fee_rate_sat_per_vb`."
+            }
+            Self::BumpInProgress { .. } => {
+                "Wait for the in-flight splice or bump to finish, then read the send at Location \
+                 or retry."
+            }
+            Self::BumpInsufficientFunds { .. } => {
+                "The channel or on-chain wallet cannot cover the extra fee for \
+                 `fee_rate_sat_per_vb`; try a lower fee rate or wait for the transaction to \
+                 confirm."
+            }
+            Self::BumpRefused => {
+                "The node could not bump the on-chain send; read the send or retry once the cause \
+                 clears."
             }
             Self::ChannelUnusable { waited: false } => {
                 "The channel with the LSP is not usable now; ask again once it is."
@@ -497,6 +550,13 @@ impl WalletProblem {
                 "Read the earlier send at the path in Location, or use a new `id` for a different \
                  request."
             }
+            Self::OnchainPaymentNotBumpable { .. } => {
+                "Read the send at the path in Location; it has no active bumpable transaction or \
+                 reached its bump limit."
+            }
+            Self::OnchainPaymentNotConfirming { .. } => {
+                "Read the send at the path in Location; only a confirming send can be fee-bumped."
+            }
             Self::OnchainSendFailed => {
                 "The wallet could not complete the on-chain send operation; read the `id` or \
                  retry under the same `id`."
@@ -540,6 +600,12 @@ impl WalletProblem {
                  `id` once the cause clears."
             }
             Self::SpliceStarting {
+                waiter: SpliceWaiter::Bump,
+            } => {
+                "A purchase of inbound capacity or the start of another splice kept the splice \
+                 slot; retry the bump once it finishes."
+            }
+            Self::SpliceStarting {
                 waiter: SpliceWaiter::OnchainSend,
             } => {
                 "A purchase of inbound capacity or the start of another splice kept the splice \
@@ -553,14 +619,14 @@ impl WalletProblem {
             }
             Self::SpliceUnlocked {
                 signed: None,
-                waiter: SpliceWaiter::OnchainSend,
+                waiter: SpliceWaiter::Bump | SpliceWaiter::OnchainSend,
             } => {
                 "Another splice of the wallet's is still being negotiated; wait for it to confirm \
                  or fail, then retry under the same `id`."
             }
             Self::SpliceUnlocked {
                 signed: Some(_),
-                waiter: SpliceWaiter::OnchainSend,
+                waiter: SpliceWaiter::Bump | SpliceWaiter::OnchainSend,
             } => {
                 "Another splice `txid` of the wallet's has not locked (`confirmations` so far); \
                  wait for it to confirm or fail, then retry under the same `id`."
@@ -605,6 +671,8 @@ impl WalletProblem {
             | Self::AmountMissing
             | Self::AmountNotWholeSatoshis
             | Self::Bolt12Unsupported
+            | Self::BumpInProgress { .. }
+            | Self::BumpRefused
             | Self::ChannelUnusable { .. }
             | Self::ClaimInProgress
             | Self::ClockBeforeEpoch
@@ -628,6 +696,7 @@ impl WalletProblem {
             | Self::OnchainPaymentBusy
             | Self::OnchainPaymentExists { .. }
             | Self::OnchainPaymentIdConflict { .. }
+            | Self::OnchainPaymentNotBumpable { .. }
             | Self::OnchainSendFailed
             | Self::OwnInvoice
             | Self::ParserContract
@@ -649,6 +718,16 @@ impl WalletProblem {
                 vec![("payment_sizes", sizes_value(payment_sizes))]
             }
             Self::AmountOverLimit { limit } => vec![("limit_msat", msat(*limit))],
+            Self::BumpFeeRateTooLow { fee_rate, min } => vec![
+                ("fee_rate_sat_per_vb", fee_rate.get().into()),
+                (
+                    "min_fee_rate_sat_per_vb",
+                    min.sat_per_vb_ceil().get().into(),
+                ),
+            ],
+            Self::BumpInsufficientFunds { fee_rate } => {
+                vec![("fee_rate_sat_per_vb", fee_rate.get().into())]
+            }
             Self::ExpiryTooLong { longest_expiry } => {
                 vec![("longest_expiry_secs", longest_expiry.as_secs().into())]
             }
@@ -681,6 +760,9 @@ impl WalletProblem {
             }
             Self::OnchainPaymentDuplicate { existing_id } => {
                 vec![("existing_id", existing_id.to_string().into())]
+            }
+            Self::OnchainPaymentNotConfirming { state, .. } => {
+                vec![("state", json!(wire_onchain_state(state)))]
             }
             Self::OtherInvoiceSent {
                 payment_hash,
@@ -730,6 +812,9 @@ impl WalletProblem {
             | Self::AmountOutsideSizes { .. }
             | Self::AmountOverLimit { .. }
             | Self::Bolt12Unsupported
+            | Self::BumpFeeRateTooLow { .. }
+            | Self::BumpInsufficientFunds { .. }
+            | Self::BumpRefused
             | Self::ChannelUnusable { .. }
             | Self::ClaimInProgress
             | Self::ClockBeforeEpoch
@@ -775,7 +860,11 @@ impl WalletProblem {
             Self::OnchainPaymentDuplicate { existing_id } => {
                 Some(super::onchain_payments::path_of(*existing_id))
             }
-            Self::OnchainPaymentExists { id } | Self::OnchainPaymentIdConflict { id } => {
+            Self::BumpInProgress { id }
+            | Self::OnchainPaymentExists { id }
+            | Self::OnchainPaymentIdConflict { id }
+            | Self::OnchainPaymentNotBumpable { id }
+            | Self::OnchainPaymentNotConfirming { id, .. } => {
                 Some(super::onchain_payments::path_of(*id))
             }
             Self::OtherInvoiceSent {
@@ -1127,6 +1216,101 @@ fn pay_problem(error: &PayError) -> WalletProblem {
     }
 }
 
+fn wire_onchain_state(state: &OnchainSendState) -> OnchainPaymentState {
+    match state {
+        OnchainSendState::Failed(_) => OnchainPaymentState::Failed,
+        OnchainSendState::Negotiating => OnchainPaymentState::Negotiating,
+        OnchainSendState::Signed(signed) => match signed.state {
+            SignedState::Confirmed { .. } => OnchainPaymentState::Confirmed,
+            SignedState::Confirming => OnchainPaymentState::Confirming,
+            SignedState::Conflicted => OnchainPaymentState::Conflicted,
+        },
+    }
+}
+
+fn unfinished_problem(source: &tokio::task::JoinError) -> WalletProblem {
+    if source.is_panic() {
+        WalletProblem::OnchainSendFailed
+    } else {
+        WalletProblem::Stopping
+    }
+}
+
+fn settle_problem(source: &SettleError) -> WalletProblem {
+    match source {
+        SettleError::Ask { source, .. } => unfinished_problem(source),
+        SettleError::Broadcast { .. }
+        | SettleError::CorruptPrepared { .. }
+        | SettleError::Kv(_)
+        | SettleError::Prepared { .. } => WalletProblem::RecordFailed,
+    }
+}
+
+fn problem_for_bump(
+    reason: &BumpOnchainReason,
+    kind: ErrorKind,
+    error: &(dyn Error + 'static),
+) -> Problem {
+    if matches!(reason, BumpOnchainReason::NotFound) {
+        return Problem::http_because(HttpProblem::NotFound, error);
+    }
+    Problem::wallet(bump_onchain_problem(reason), kind, error)
+}
+
+impl From<BumpOnchainError> for Problem {
+    fn from(error: BumpOnchainError) -> Self {
+        problem_for_bump(error.reason(), error.kind(), &error)
+    }
+}
+
+fn bump_onchain_problem(reason: &BumpOnchainReason) -> WalletProblem {
+    match reason {
+        BumpOnchainReason::BumpInProgress { existing } => {
+            WalletProblem::BumpInProgress { id: existing.id }
+        }
+        BumpOnchainReason::CannotBumpDirect { .. } | BumpOnchainReason::CannotBumpSplice { .. } => {
+            WalletProblem::BumpRefused
+        }
+        BumpOnchainReason::ChannelUnusable => WalletProblem::ChannelUnusable { waited: false },
+        BumpOnchainReason::CloseUnresolved => WalletProblem::CloseUnresolved,
+        BumpOnchainReason::DirectVersionExhausted | BumpOnchainReason::Entropy(_) => {
+            WalletProblem::OnchainSendFailed
+        }
+        BumpOnchainReason::FailStopped(_) => WalletProblem::FailStopped,
+        BumpOnchainReason::FeeRateBelowMinimum { min, rate } => WalletProblem::BumpFeeRateTooLow {
+            fee_rate: *rate,
+            min: *min,
+        },
+        BumpOnchainReason::InsufficientFunds { rate } => {
+            WalletProblem::BumpInsufficientFunds { fee_rate: *rate }
+        }
+        BumpOnchainReason::Lost(source) | BumpOnchainReason::Unfinished(source) => {
+            unfinished_problem(source)
+        }
+        BumpOnchainReason::NotBumpable { existing } => {
+            WalletProblem::OnchainPaymentNotBumpable { id: existing.id }
+        }
+        BumpOnchainReason::NotConfirming { existing } => {
+            WalletProblem::OnchainPaymentNotConfirming {
+                id: existing.id,
+                state: Box::new(existing.state),
+            }
+        }
+        BumpOnchainReason::NotFound => unreachable!("handled before wallet problem mapping"),
+        BumpOnchainReason::Offline => WalletProblem::LspUnavailable,
+        BumpOnchainReason::SignedUnrecorded(_) | BumpOnchainReason::Unrecorded(_) => {
+            WalletProblem::RecordFailed
+        }
+        BumpOnchainReason::SlotTaken { .. } => WalletProblem::SpliceStarting {
+            waiter: SpliceWaiter::Bump,
+        },
+        BumpOnchainReason::StateUnknown { .. } => WalletProblem::OnchainPaymentBusy,
+        BumpOnchainReason::Unread(source) | BumpOnchainReason::Unsettled { source, .. } => {
+            settle_problem(source)
+        }
+    }
+}
+
 impl From<OnchainSendError> for Problem {
     fn from(error: OnchainSendError) -> Self {
         Self::wallet(onchain_send_problem(error.reason()), error.kind(), &error)
@@ -1134,20 +1318,6 @@ impl From<OnchainSendError> for Problem {
 }
 
 fn onchain_send_problem(reason: &OnchainSendReason) -> WalletProblem {
-    let unfinished = |source: &tokio::task::JoinError| {
-        if source.is_panic() {
-            WalletProblem::OnchainSendFailed
-        } else {
-            WalletProblem::Stopping
-        }
-    };
-    let settle = |source: &SettleError| match source {
-        SettleError::Ask { source, .. } => unfinished(source),
-        SettleError::Broadcast { .. }
-        | SettleError::CorruptPrepared { .. }
-        | SettleError::Kv(_)
-        | SettleError::Prepared { .. } => WalletProblem::RecordFailed,
-    };
     match reason {
         OnchainSendReason::BuiltUnrecorded(_)
         | OnchainSendReason::SignedUnrecorded(_)
@@ -1160,7 +1330,7 @@ fn onchain_send_problem(reason: &OnchainSendReason) -> WalletProblem {
         }
         OnchainSendReason::Decide(source)
         | OnchainSendReason::Lost(source)
-        | OnchainSendReason::Unfinished(source) => unfinished(source),
+        | OnchainSendReason::Unfinished(source) => unfinished_problem(source),
         OnchainSendReason::DirectVersionExhausted | OnchainSendReason::Entropy(_) => {
             WalletProblem::OnchainSendFailed
         }
@@ -1227,7 +1397,7 @@ fn onchain_send_problem(reason: &OnchainSendReason) -> WalletProblem {
             WalletProblem::OnchainPaymentExists { id: existing.id }
         }
         OnchainSendReason::Unread(source) | OnchainSendReason::Unsettled { source, .. } => {
-            settle(source)
+            settle_problem(source)
         }
     }
 }
@@ -2393,5 +2563,232 @@ mod tests {
         .details();
         assert_eq!(exhausted.status, 500);
         assert_eq!(exhausted.kind, "/problems/onchain-send-failed");
+    }
+
+    fn sample_onchain_payment(
+        id: OnchainSendId,
+        state: OnchainSendState,
+    ) -> tender_node::OnchainPayment {
+        use tender_core::onchain_send::{Amount, ExactAmount};
+        use tender_node::bitcoin::Address;
+        use tender_node::bitcoin::address::NetworkUnchecked;
+
+        tender_node::OnchainPayment {
+            id,
+            address: "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080"
+                .parse::<Address<NetworkUnchecked>>()
+                .unwrap()
+                .assume_checked(),
+            amount: Amount::Exact(ExactAmount::try_from(Msat(50_000_000)).unwrap()),
+            built_amount: Some(Sat(50_000)),
+            estimate: FeeRate::from_sat_per_kwu(500),
+            rate: tender_core::fee_rate::ResolvedRate::Estimate(FeeRate::from_sat_per_kwu(500)),
+            state,
+        }
+    }
+
+    #[test]
+    fn bump_onchain_rule_and_state_errors_map_fields_and_locations() {
+        use std::num::NonZeroU32;
+
+        use tender_core::onchain_send::{SignedSend, Version};
+        use tender_node::OnchainSendFailure;
+        use tender_node::bitcoin::Txid;
+        use tender_node::bitcoin::hashes::Hash as _;
+
+        let id = OnchainSendId([0xab; 32]);
+        let path = format!("/onchain-payments/{id}");
+        let bump = |reason, kind| problem_for_bump(&reason, kind, &reason);
+
+        let not_found = bump(BumpOnchainReason::NotFound, ErrorKind::State).details();
+        assert_eq!(not_found.status, 404);
+        assert_eq!(not_found.kind, "/problems/not-found");
+
+        let too_low = bump(
+            BumpOnchainReason::FeeRateBelowMinimum {
+                min: FeeRate::from_sat_per_kwu(2_501),
+                rate: SatPerVb::new(5).unwrap(),
+            },
+            ErrorKind::Rule,
+        )
+        .details();
+        assert_eq!(too_low.status, 422);
+        assert_eq!(too_low.kind, "/problems/bump-fee-rate-too-low");
+        assert_eq!(too_low.fields["fee_rate_sat_per_vb"], 5);
+        assert_eq!(too_low.fields["min_fee_rate_sat_per_vb"], 11);
+
+        let funds = bump(
+            BumpOnchainReason::InsufficientFunds {
+                rate: SatPerVb::new(10).unwrap(),
+            },
+            ErrorKind::Rule,
+        )
+        .details();
+        assert_eq!(funds.status, 422);
+        assert_eq!(funds.kind, "/problems/bump-insufficient-funds");
+        assert_eq!(funds.fields["fee_rate_sat_per_vb"], 10);
+
+        for (in_progress, expected_kind) in [
+            (true, "/problems/onchain-payment-bump-in-progress"),
+            (false, "/problems/onchain-payment-not-bumpable"),
+        ] {
+            let make = || {
+                let existing = Box::new(sample_onchain_payment(id, OnchainSendState::Negotiating));
+                let reason = if in_progress {
+                    BumpOnchainReason::BumpInProgress { existing }
+                } else {
+                    BumpOnchainReason::NotBumpable { existing }
+                };
+                bump(reason, ErrorKind::State)
+            };
+            let response = make().into_response();
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            assert_eq!(response.headers()[LOCATION], path);
+            assert_eq!(make().details().kind, expected_kind);
+        }
+
+        let txid = Txid::from_byte_array([7; 32]);
+        for (state, expected) in [
+            (OnchainSendState::Negotiating, "negotiating"),
+            (
+                OnchainSendState::Signed(SignedSend {
+                    state: SignedState::Confirmed {
+                        confirmations: NonZeroU32::new(1).unwrap(),
+                    },
+                    version: Version { txid, cost: None },
+                }),
+                "confirmed",
+            ),
+            (
+                OnchainSendState::Signed(SignedSend {
+                    state: SignedState::Conflicted,
+                    version: Version { txid, cost: None },
+                }),
+                "conflicted",
+            ),
+            (
+                OnchainSendState::Failed(OnchainSendFailure::Refused),
+                "failed",
+            ),
+        ] {
+            let make = || {
+                bump(
+                    BumpOnchainReason::NotConfirming {
+                        existing: Box::new(sample_onchain_payment(id, state)),
+                    },
+                    ErrorKind::State,
+                )
+            };
+            let details = make().details();
+            assert_eq!(details.status, 409);
+            assert_eq!(details.kind, "/problems/onchain-payment-not-confirming");
+            assert_eq!(details.fields["state"], expected);
+            assert_eq!(make().into_response().headers()[LOCATION], path);
+        }
+    }
+
+    #[test]
+    fn bump_onchain_transient_errors_map_to_problems() {
+        let bump = |reason| {
+            Problem::wallet(bump_onchain_problem(&reason), ErrorKind::Transient, &reason).details()
+        };
+        let rate = SatPerVb::new(10).unwrap();
+        let stop = tender_node::FailStop {
+            operation: ldk_node::FailStopOperation::PreparedOnchainTxWrite,
+            record: ldk_node::FailStopRecord::Wallet,
+            cause: ldk_node::FailStopCause::Cancelled,
+        };
+        for (reason, expected_kind) in [
+            (
+                BumpOnchainReason::CannotBumpDirect {
+                    fee_rate: rate,
+                    source: NodeError::InvalidFeeRate,
+                },
+                "/problems/bump-refused",
+            ),
+            (
+                BumpOnchainReason::CannotBumpSplice {
+                    fee_rate: rate,
+                    source: NodeError::ChannelSplicingFailed,
+                },
+                "/problems/bump-refused",
+            ),
+            (
+                BumpOnchainReason::ChannelUnusable,
+                "/problems/channel-unusable",
+            ),
+            (
+                BumpOnchainReason::CloseUnresolved,
+                "/problems/channel-unusable",
+            ),
+            (BumpOnchainReason::Offline, "/problems/lsp-unavailable"),
+            (
+                BumpOnchainReason::SlotTaken {
+                    waited: Duration::from_secs(10),
+                },
+                "/problems/splice-starting",
+            ),
+            (
+                BumpOnchainReason::StateUnknown {
+                    waited: Duration::from_secs(10),
+                },
+                "/problems/onchain-payment-busy",
+            ),
+            (
+                BumpOnchainReason::FailStopped(Box::new(stop)),
+                "/problems/fail-stopped",
+            ),
+        ] {
+            let details = bump(reason);
+            assert_eq!(details.status, 503, "{expected_kind}");
+            assert_eq!(details.kind, expected_kind);
+        }
+    }
+
+    #[test]
+    fn bump_onchain_internal_errors_map_to_problems() {
+        let id = OnchainSendId([0xab; 32]);
+        let bump = |reason| {
+            Problem::wallet(bump_onchain_problem(&reason), ErrorKind::Internal, &reason).details()
+        };
+        let kv_io = || tender_node::KvError::Io {
+            operation: Box::new(tender_node::KvOperation::Write {
+                primary: "tender".to_string(),
+                secondary: "onchain_payments".to_string(),
+                key: id.to_string(),
+            }),
+            source: std::io::Error::other("disk full"),
+        };
+        for (reason, expected_kind) in [
+            (
+                BumpOnchainReason::DirectVersionExhausted,
+                "/problems/onchain-send-failed",
+            ),
+            (
+                BumpOnchainReason::SignedUnrecorded(kv_io()),
+                "/problems/record-failed",
+            ),
+            (
+                BumpOnchainReason::Unrecorded(kv_io()),
+                "/problems/record-failed",
+            ),
+            (
+                BumpOnchainReason::Unread(SettleError::CorruptPrepared { id, version: 1 }),
+                "/problems/record-failed",
+            ),
+            (
+                BumpOnchainReason::Unsettled {
+                    source: SettleError::Kv(kv_io()),
+                    why: Box::new(BumpOnchainReason::InsufficientFunds {
+                        rate: SatPerVb::new(10).unwrap(),
+                    }),
+                },
+                "/problems/record-failed",
+            ),
+        ] {
+            let details = bump(reason);
+            assert_eq!(details.status, 500, "{expected_kind}");
+            assert_eq!(details.kind, expected_kind);
+        }
     }
 }

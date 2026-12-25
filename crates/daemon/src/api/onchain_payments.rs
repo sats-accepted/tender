@@ -7,8 +7,8 @@ use axum::http::header::LOCATION;
 use axum::http::{HeaderName, StatusCode};
 use tender_api::hex::bytes32;
 use tender_api::{
-    Fee, MsatString, NewOnchainPayment, OnchainPayment as OnchainPaymentResource,
-    OnchainPaymentState, ProblemDetails,
+    BumpOnchainPayment, Fee, MsatString, NewOnchainPayment,
+    OnchainPayment as OnchainPaymentResource, OnchainPaymentState, ProblemDetails,
 };
 use tender_core::amount::Msat;
 use tender_core::error::ErrorKind;
@@ -255,6 +255,39 @@ pub(super) async fn create(
         .send_onchain(id, address, amount, fee_rate, duplicate)
         .await?;
     Ok(created(id, attempt, &payment))
+}
+
+fn parse_bump_request(request: BumpOnchainPayment) -> Result<SatPerVb, Problem> {
+    SatPerVb::new(request.fee_rate_sat_per_vb)
+        .map_err(|error| Problem::wallet(WalletProblem::FeeRateTooLow, ErrorKind::Rule, &error))
+}
+
+#[utoipa::path(
+    post,
+    path = "/onchain-payments/{id}/bump",
+    params(("id" = String, Path, description = "The send's id, as 64 lowercase hex characters")),
+    request_body = BumpOnchainPayment,
+    responses(
+        (status = OK, description = "The send after recording the bump (or the pre-bump send while a splice bump negotiates)", body = OnchainPaymentResource),
+        (status = BAD_REQUEST, body = ProblemDetails, content_type = "application/problem+json"),
+        (status = NOT_FOUND, body = ProblemDetails, content_type = "application/problem+json"),
+        (status = CONFLICT, body = ProblemDetails, content_type = "application/problem+json"),
+        (status = PAYLOAD_TOO_LARGE, body = ProblemDetails, content_type = "application/problem+json"),
+        (status = UNSUPPORTED_MEDIA_TYPE, body = ProblemDetails, content_type = "application/problem+json"),
+        (status = UNPROCESSABLE_ENTITY, body = ProblemDetails, content_type = "application/problem+json"),
+        (status = INTERNAL_SERVER_ERROR, body = ProblemDetails, content_type = "application/problem+json"),
+        (status = SERVICE_UNAVAILABLE, body = ProblemDetails, content_type = "application/problem+json"),
+    )
+)]
+pub(super) async fn bump(
+    State(served): State<Served>,
+    Path(hex): Path<String>,
+    Body(request): Body<BumpOnchainPayment>,
+) -> Result<Json<OnchainPaymentResource>, Problem> {
+    let id = onchain_send_id(&hex).ok_or_else(|| Problem::http(HttpProblem::NotFound))?;
+    let fee_rate = parse_bump_request(request)?;
+    let payment = served.wallet.bump_onchain(id, fee_rate).await?;
+    Ok(Json(onchain_payment_wire(&payment)))
 }
 
 #[utoipa::path(
@@ -557,5 +590,27 @@ mod tests {
 
         let built = payment(Some(Sat(48_500)));
         assert_eq!(built["amount_msat"], "48500000");
+    }
+
+    #[test]
+    fn bump_request_validation_refuses_zero_and_accepts_positive_rates() {
+        let details = parse_bump_request(BumpOnchainPayment {
+            fee_rate_sat_per_vb: 0,
+        })
+        .err()
+        .unwrap()
+        .details();
+        assert_eq!(details.status, 422);
+        assert_eq!(details.kind, "/problems/fee-rate-too-low");
+
+        for rate in [1, 25] {
+            assert_eq!(
+                parse_bump_request(BumpOnchainPayment {
+                    fee_rate_sat_per_vb: rate,
+                })
+                .ok(),
+                Some(SatPerVb::new(rate).unwrap())
+            );
+        }
     }
 }

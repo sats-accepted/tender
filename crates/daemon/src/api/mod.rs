@@ -192,6 +192,7 @@ fn routes() -> OpenApiRouter<Served> {
         .routes(routes!(invoices::create))
         .routes(routes!(invoices::read))
         .routes(routes!(node))
+        .routes(routes!(onchain_payments::bump))
         .routes(routes!(onchain_payments::create))
         .routes(routes!(onchain_payments::read))
         .routes(routes!(payments::create))
@@ -288,6 +289,7 @@ mod tests {
                 "/node",
                 "/onchain-payments",
                 "/onchain-payments/{id}",
+                "/onchain-payments/{id}/bump",
                 "/payments",
                 "/payments/{payment_hash}"
             ]
@@ -318,6 +320,10 @@ mod tests {
             ]
         );
         assert_eq!(schemas["Lagged"]["required"], serde_json::json!(["missed"]));
+        assert_eq!(
+            schemas["BumpOnchainPayment"]["required"],
+            serde_json::json!(["fee_rate_sat_per_vb"])
+        );
     }
 
     fn check_pending_part_wire(

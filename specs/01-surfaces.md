@@ -160,7 +160,7 @@ are in spec 06.
   | `/payments/{payment_hash}` | `GET` | The send to an invoice, every attempt at it one resource: `payment_hash`, `amount_msat` and `state`, one of `pending`, `succeeded` or `failed`; once succeeded, `fee_msat`, null where LDK does not know it; once failed, `failure`, why the latest attempt did, where the wallet recorded it |
   | `/onchain-payments` | `POST` | Sends to `address` its `amount_msat`, a whole number of satoshis, or everything when `all` is true, exactly one of the two, at `fee_rate_sat_per_vb` if given and otherwise at the estimate within the on-chain fee-rate limit; `below_estimate`, true to allow a given rate under the estimate; `send_anyway`, true to send under a new `id` while another send to the same address and amount may still confirm; `id`, 32 bytes as hex, is the client's (spec 03) |
   | `/onchain-payments/{id}` | `GET` | A send on chain: `id`, `address`, `amount_msat` (what the request asked, or for `all` what the send pays once recorded or listed, null before then or if lost before signing), `fee_rate_sat_per_vb`, `estimate_sat_per_vb`, the estimate it was made against, and `state`, one of `negotiating`, `confirming`, `confirmed`, `conflicted` or `failed`; once signed, `txid`, `fee_msat` and `confirmations`; once failed, `failure` |
-  | `/onchain-payments/{id}/bump` | `POST` | Replaces a `confirming` send's transaction at `fee_rate_sat_per_vb` (spec 03) |
+  | `/onchain-payments/{id}/bump` | `POST` | Replaces a `confirming` send's transaction at `fee_rate_sat_per_vb` (spec 03), returning `200 OK` with the `OnchainPayment` (for a direct send, after recording and best-effort broadcasting the replacement; for a splice-out, the pre-bump payment while the replacement negotiates) |
   | `/events` | `GET` | The event stream |
   | `/openapi.json` | `GET` | An OpenAPI document of the API, generated from the routes it serves |
 
@@ -243,8 +243,10 @@ are in spec 06.
   a send on chain's `id` reused for a
   different request, another open send on chain to the same address and amount
   that may still confirm (unless `send_anyway` is true), a bump of a send on
-  chain that is not
-  confirming, a send on chain or a receive needing inbound while a splice
+  chain that is not `confirming` (`/problems/onchain-payment-not-confirming`),
+  cannot be bumped (`/problems/onchain-payment-not-bumpable`), or already has
+  a splice or bump in progress (`/problems/onchain-payment-bump-in-progress`),
+  a send on chain or a receive needing inbound while a splice
   of the wallet's is unlocked), `422` for one a rule refuses (an
   amount of zero, an amount over the most a send on chain can carry, an
   on-chain amount that is not whole satoshis, an address of another network,
@@ -252,7 +254,10 @@ are in spec 06.
   address of one, text to pay holding no BOLT11 invoice (a BOLT 12 offer,
   an address alone, or a method the wallet does not support) or a BIP 321
   `req-` parameter it does not implement, a fee rate below 1 sat/vB, too
-  low to replace, or under the estimate without `below_estimate`, an
+  low to replace (`/problems/bump-fee-rate-too-low`, with
+  `fee_rate_sat_per_vb` and `min_fee_rate_sat_per_vb`), insufficient funds for
+  a bump (`/problems/bump-insufficient-funds`, with `fee_rate_sat_per_vb`), or
+  under the estimate without `below_estimate`, an
   amount named for an invoice that names its own or missing for one that
   names none, a send to an invoice the wallet made, a fee over its limit,
   a receive needing inbound whose `our_to_self_delay`, amount or expiry no quote of the LSP's
@@ -264,7 +269,9 @@ are in spec 06.
   usable once a receive had waited for a splice-in to start, a splice-in
   still starting after a receive waited 10 s for it (spec 03, Receives and
   the splice slot), the LSP out
-  of reach, quoting nothing or failing a liquidity request, a send the node refused with
+  of reach, quoting nothing or failing a liquidity request, the node refusing
+  a bump (`/problems/bump-refused`), a direct bump while a closed channel has
+  unresolved funds (`/problems/channel-unusable`), a send the node refused with
   no snapshot of the network after the RGS server failed to give one
   (spec 00, Routing), the wallet stopping, its node fail-stopped), and `500`
   for a failure of the wallet's own, such as its node's payment store
@@ -318,8 +325,11 @@ are in spec 06.
   dropped the odd TLV) emits one migration copy on first load while a
   monitor still holds the preimage. The wallet does not drop a repeat:
   with no acknowledgement from the client it cannot know which event
-  arrived. A client re-reads the resource an event names, and never
-  counts an event as money.
+  arrived. `onchain_payment_bump_failed` is emitted only live (never on
+  startup replay), only for a bump id recorded in `bump_splices` whose round
+  is unsigned or dead, and only while the send still reads as `confirming`. A
+  client re-reads the resource an event names, and never counts an event as
+  money.
 - A client too slow to keep up with the stream is told it fell behind, by
   an event of type `lagged`, and disconnected. It reconnects and reads
   again.
@@ -445,8 +455,17 @@ are in spec 06.
   answered with the send the wallet already made to the invoice reads it
   at once, as no event is replayed for one that has ended, and follows
   it while it is pending; one answered with a send to another invoice
-  its text names stops there, naming both. Ctrl-C stops the CLI
-  following; the invoice stays open and the send goes on.
+  its text names stops there, naming both. CLI `bump <id> <sat/vB>`
+  subscribes to `/events` and reads the send before posting
+  `/onchain-payments/{id}/bump`; on a direct bump or fast splice bump it
+  prints the replacement and exits `0`, on an asynchronous splice bump it
+  waits on `/events` for a new `txid`, terminal state, or
+  `onchain_payment_bump_failed` (re-reading on `lagged` or stream end and
+  exiting non-zero if unchanged, so it does not keep waiting on an ended or
+  lagged stream; it still waits on an open stream until the bump settles or
+  Ctrl-C), and on an ambiguous transport error after sending it reads the send
+  instead of re-posting. Ctrl-C stops the
+  CLI following; the invoice stays open and the send or bump goes on.
 - The library follows an invoice or a send to its end for a surface that
   embeds it, as the CLI does over the event stream. It subscribes before
   its first read, and reads again after each event that may have ended it,

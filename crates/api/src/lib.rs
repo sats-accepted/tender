@@ -347,6 +347,15 @@ impl<'de> Deserialize<'de> for Fee {
     }
 }
 
+/// A fee bump of a confirming on-chain send (spec 01, The API; spec 03, Sends on chain).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct BumpOnchainPayment {
+    /// Replacement fee rate in whole sat/vB.
+    pub fee_rate_sat_per_vb: u64,
+}
+
 /// A send on chain to make (spec 01, The API; spec 03, Sends on chain).
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -753,5 +762,24 @@ mod tests {
             refused.to_string(),
             "unknown variant `waiting`, expected `fee_over_limit` or `fee_over_share`"
         );
+    }
+
+    #[test]
+    fn bump_onchain_payment_round_trips_and_denies_unknown_fields() {
+        let req = BumpOnchainPayment {
+            fee_rate_sat_per_vb: 12,
+        };
+        let encoded = serde_json::to_value(req).unwrap();
+        assert_eq!(encoded, serde_json::json!({"fee_rate_sat_per_vb": 12}));
+        assert_eq!(
+            serde_json::from_value::<BumpOnchainPayment>(encoded).unwrap(),
+            req
+        );
+        let refused = serde_json::from_value::<BumpOnchainPayment>(serde_json::json!({
+            "fee_rate_sat_per_vb": 12,
+            "extra": true,
+        }))
+        .unwrap_err();
+        assert!(refused.to_string().contains("unknown field `extra`"));
     }
 }

@@ -112,6 +112,14 @@ enum Command {
         )]
         max_age_secs: u64,
     },
+    /// Fee-bump a confirming on-chain send to a higher fee rate
+    Bump {
+        /// The send's 64-character lowercase hex id
+        id: OnchainSendId,
+        /// Replacement fee rate, in whole sat/vB
+        #[arg(value_name = "SAT_PER_VB")]
+        fee_rate: u64,
+    },
     /// Print the node's channels, one per line
     Channels,
     /// Print the node's ID
@@ -172,8 +180,62 @@ enum CliError {
     AmountGivenTwice,
     #[error("--below-estimate requires --fee-rate")]
     BelowEstimateWithoutRate,
+    #[error("fee bump of {path} failed: {failure}")]
+    BumpFailed { path: String, failure: Failure },
+    #[error("fee bump of {path} failed ({failure}), and reading the send then failed")]
+    BumpFailedUnread {
+        path: String,
+        failure: Failure,
+        #[source]
+        source: Box<ClientError>,
+    },
+    #[error(
+        "daemon connection lost while bumping {path} (still confirming {txid}); outcome unknown \
+         — check the send or retry"
+    )]
+    BumpOutcomeUnknown {
+        path: String,
+        txid: String,
+        #[source]
+        source: Box<ClientError>,
+    },
+    #[error(
+        "daemon connection lost while bumping {path} ({}), and reading the send then failed",
+        causes(.post_error.as_ref())
+    )]
+    BumpOutcomeUnread {
+        path: String,
+        post_error: Box<ClientError>,
+        #[source]
+        source: Box<ClientError>,
+    },
+    #[error(
+        "event stream failed while waiting for bump of {path}; outcome unknown — check the send \
+         or retry"
+    )]
+    BumpStreamEnded {
+        path: String,
+        #[source]
+        source: Box<ClientError>,
+    },
+    #[error(
+        "event stream interrupted while waiting for bump of {path}; outcome unknown — check the \
+         send or retry"
+    )]
+    BumpStreamInterrupted { path: String },
+    #[error(
+        "event stream failed while waiting for bump of {path} ({}), and reading the send then \
+         failed",
+        causes(.stream_error.as_ref())
+    )]
+    BumpStreamUnread {
+        path: String,
+        stream_error: Box<ClientError>,
+        #[source]
+        source: Box<ClientError>,
+    },
     #[error("Ctrl-C before posting to {path}; nothing was asked of the daemon")]
-    Cancelled { path: &'static str },
+    Cancelled { path: Cow<'static, str> },
     #[error("reading the clock to age the balance: it is before the Unix epoch")]
     ClockBeforeEpoch(#[source] SystemTimeError),
     #[error(
@@ -191,7 +253,10 @@ enum CliError {
     #[error("invoice {path} expired unpaid")]
     Expired { path: String },
     #[error("Ctrl-C while posting {request} to {path}; whatever the daemon began goes on there")]
-    Interrupted { path: &'static str, request: String },
+    Interrupted {
+        path: Cow<'static, str>,
+        request: String,
+    },
     #[error("the daemon gave no Location for the {what} it made")]
     NoLocation { what: &'static str },
     #[error("no --socket is given, nor the --network whose socket it defaults to")]
@@ -549,14 +614,16 @@ enum InvoiceEnd {
 
 async fn receive(client: &Client, request: &InvoiceRequest) -> Result<Paid, Box<dyn Error>> {
     let mut interrupts = interrupts();
-    let cancelled = CliError::Cancelled { path: "/invoices" };
+    let cancelled = CliError::Cancelled {
+        path: Cow::Borrowed("/invoices"),
+    };
     // Subscribed before it exists, so nothing about it goes unseen.
     let events = unless_interrupted(&mut interrupts, cancelled, async {
         Ok(client.events().await?)
     })
     .await?;
     let interrupted = CliError::Interrupted {
-        path: "/invoices",
+        path: Cow::Borrowed("/invoices"),
         request: request.to_string(),
     };
     let path = unless_interrupted(&mut interrupts, interrupted, async {
@@ -671,14 +738,16 @@ async fn pay(
     request: &PaymentRequest,
 ) -> Result<SucceededPayment, Box<dyn Error>> {
     let mut interrupts = interrupts();
-    let cancelled = CliError::Cancelled { path: "/payments" };
+    let cancelled = CliError::Cancelled {
+        path: Cow::Borrowed("/payments"),
+    };
     // Subscribed before it exists, so nothing about it goes unseen.
     let events = unless_interrupted(&mut interrupts, cancelled, async {
         Ok(client.events().await?)
     })
     .await?;
     let interrupted = CliError::Interrupted {
-        path: "/payments",
+        path: Cow::Borrowed("/payments"),
         request: request.to_string(),
     };
     let posted = unless_interrupted(&mut interrupts, interrupted, async {
@@ -845,7 +914,7 @@ async fn pay_onchain(
 ) -> Result<SentOnchain, Box<dyn Error>> {
     let mut interrupts = interrupts();
     let cancelled = CliError::Cancelled {
-        path: "/onchain-payments",
+        path: Cow::Borrowed("/onchain-payments"),
     };
     // Subscribed before it exists, so nothing about it goes unseen.
     let events = unless_interrupted(&mut interrupts, cancelled, async {
@@ -855,7 +924,7 @@ async fn pay_onchain(
     // Printed before POST so a caller interrupted mid-request still has the id to retry or read.
     print("the on-chain payment id", format!("id {}", request.id))?;
     let interrupted = CliError::Interrupted {
-        path: "/onchain-payments",
+        path: Cow::Borrowed("/onchain-payments"),
         request: request.to_string(),
     };
     let posted = unless_interrupted(&mut interrupts, interrupted, async {
@@ -897,6 +966,324 @@ async fn pay_onchain(
     )
     .await?;
     sent_onchain(path, end)
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum BumpOutcome {
+    Bumped(SentOnchain),
+    Confirmed(SentOnchain),
+    Conflicted { txid: String },
+    Failed(Failure),
+    Negotiating,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum BumpDecision {
+    Done(BumpOutcome),
+    Wait { old_txid: String },
+}
+
+#[derive(Debug)]
+enum BumpEvent {
+    BumpFailed(Failure),
+    Changed,
+    Ended(Option<ClientError>),
+    Lagged,
+    Other,
+}
+
+fn confirming_txid(payment: &OnchainPayment) -> Option<String> {
+    match &payment.state {
+        OnchainPaymentState::Confirming { txid, .. } => Some(txid.clone()),
+        OnchainPaymentState::Confirmed { .. }
+        | OnchainPaymentState::Conflicted { .. }
+        | OnchainPaymentState::Failed { .. }
+        | OnchainPaymentState::Negotiating => None,
+    }
+}
+
+fn non_confirming_outcome(payment: OnchainPayment) -> Option<BumpOutcome> {
+    let fee_rate = payment.fee_rate;
+    let estimate = payment.estimate;
+    match payment.state {
+        OnchainPaymentState::Confirmed {
+            txid,
+            fee,
+            confirmations,
+        } => Some(BumpOutcome::Confirmed(SentOnchain {
+            txid,
+            fee,
+            fee_rate,
+            estimate,
+            confirmations: Some(confirmations),
+        })),
+        OnchainPaymentState::Confirming { .. } => None,
+        OnchainPaymentState::Conflicted { txid, .. } => Some(BumpOutcome::Conflicted { txid }),
+        OnchainPaymentState::Failed { failure } => Some(BumpOutcome::Failed(failure)),
+        OnchainPaymentState::Negotiating => Some(BumpOutcome::Negotiating),
+    }
+}
+
+fn bump_immediate_outcome(after: OnchainPayment, prior_txid: Option<&str>) -> BumpDecision {
+    let fee_rate = after.fee_rate;
+    let estimate = after.estimate;
+    match after.state {
+        OnchainPaymentState::Confirmed {
+            txid,
+            fee,
+            confirmations,
+        } => BumpDecision::Done(BumpOutcome::Confirmed(SentOnchain {
+            txid,
+            fee,
+            fee_rate,
+            estimate,
+            confirmations: Some(confirmations),
+        })),
+        OnchainPaymentState::Confirming { txid, fee } => {
+            if prior_txid.is_some_and(|prior| prior != txid) {
+                BumpDecision::Done(BumpOutcome::Bumped(SentOnchain {
+                    txid,
+                    fee,
+                    fee_rate,
+                    estimate,
+                    confirmations: None,
+                }))
+            } else {
+                BumpDecision::Wait { old_txid: txid }
+            }
+        }
+        OnchainPaymentState::Conflicted { txid, .. } => {
+            BumpDecision::Done(BumpOutcome::Conflicted { txid })
+        }
+        OnchainPaymentState::Failed { failure } => BumpDecision::Done(BumpOutcome::Failed(failure)),
+        OnchainPaymentState::Negotiating => BumpDecision::Done(BumpOutcome::Negotiating),
+    }
+}
+
+fn bump_settled_outcome(current: OnchainPayment, old_txid: &str) -> Option<BumpOutcome> {
+    let fee_rate = current.fee_rate;
+    let estimate = current.estimate;
+    match current.state {
+        OnchainPaymentState::Confirming { txid, fee } if txid != old_txid => {
+            Some(BumpOutcome::Bumped(SentOnchain {
+                txid,
+                fee,
+                fee_rate,
+                estimate,
+                confirmations: None,
+            }))
+        }
+        OnchainPaymentState::Confirming { .. } => None,
+        _ => non_confirming_outcome(current),
+    }
+}
+
+fn seen_bump(event: StreamEvent, path: &str) -> BumpEvent {
+    match event {
+        StreamEvent::Lagged => BumpEvent::Lagged,
+        StreamEvent::OnchainPaymentBumpFailed {
+            path: event_path,
+            failure,
+        } if event_path == path => BumpEvent::BumpFailed(failure),
+        StreamEvent::OnchainPaymentConfirmed { path: event_path }
+        | StreamEvent::OnchainPaymentConfirming { path: event_path }
+        | StreamEvent::OnchainPaymentConflicted { path: event_path }
+            if event_path == path =>
+        {
+            BumpEvent::Changed
+        }
+        StreamEvent::InvoiceExpired { .. }
+        | StreamEvent::InvoicePaid { .. }
+        | StreamEvent::InvoicePaymentFailed { .. }
+        | StreamEvent::OnchainPaymentBumpFailed { .. }
+        | StreamEvent::OnchainPaymentConfirmed { .. }
+        | StreamEvent::OnchainPaymentConfirming { .. }
+        | StreamEvent::OnchainPaymentConflicted { .. }
+        | StreamEvent::OnchainPaymentFailed { .. }
+        | StreamEvent::Other
+        | StreamEvent::PaymentFailed { .. }
+        | StreamEvent::PaymentSucceeded { .. } => BumpEvent::Other,
+    }
+}
+
+async fn wait_for_bump<F>(
+    mut events: impl Stream,
+    path: &str,
+    old_txid: &str,
+    mut read: impl FnMut() -> F,
+) -> Result<BumpOutcome, Box<dyn Error>>
+where
+    F: Future<Output = Result<OnchainPayment, ClientError>>,
+{
+    loop {
+        let next = match events.next().await {
+            Ok(Some(event)) => seen_bump(event, path),
+            Ok(None) => BumpEvent::Ended(None),
+            Err(error) if error.unavailable() => BumpEvent::Ended(Some(error)),
+            Err(error) => return Err(error.into()),
+        };
+        match next {
+            BumpEvent::BumpFailed(failure) => {
+                let current =
+                    waiting_out(&mut read)
+                        .await
+                        .map_err(|source| CliError::BumpFailedUnread {
+                            path: path.to_string(),
+                            failure: failure.clone(),
+                            source: Box::new(source),
+                        })?;
+                if let Some(outcome) = bump_settled_outcome(current, old_txid) {
+                    return Ok(outcome);
+                }
+                return Err(CliError::BumpFailed {
+                    path: path.to_string(),
+                    failure,
+                }
+                .into());
+            }
+            BumpEvent::Changed => {
+                let current = waiting_out(&mut read).await?;
+                if let Some(outcome) = bump_settled_outcome(current, old_txid) {
+                    return Ok(outcome);
+                }
+            }
+            BumpEvent::Ended(Some(stream_error)) => {
+                let current = match waiting_out(&mut read).await {
+                    Ok(current) => current,
+                    Err(source) => {
+                        return Err(CliError::BumpStreamUnread {
+                            path: path.to_string(),
+                            stream_error: Box::new(stream_error),
+                            source: Box::new(source),
+                        }
+                        .into());
+                    }
+                };
+                if let Some(outcome) = bump_settled_outcome(current, old_txid) {
+                    return Ok(outcome);
+                }
+                return Err(CliError::BumpStreamEnded {
+                    path: path.to_string(),
+                    source: Box::new(stream_error),
+                }
+                .into());
+            }
+            BumpEvent::Ended(None) | BumpEvent::Lagged => {
+                let current = waiting_out(&mut read).await?;
+                if let Some(outcome) = bump_settled_outcome(current, old_txid) {
+                    return Ok(outcome);
+                }
+                return Err(CliError::BumpStreamInterrupted {
+                    path: path.to_string(),
+                }
+                .into());
+            }
+            BumpEvent::Other => {}
+        }
+    }
+}
+
+async fn resolve_ambiguous_bump<F>(
+    path: String,
+    prior_txid: Option<&str>,
+    error: ClientError,
+    mut read: impl FnMut() -> F,
+) -> Result<BumpOutcome, Box<dyn Error>>
+where
+    F: Future<Output = Result<OnchainPayment, ClientError>>,
+{
+    let current = match waiting_out(&mut read).await {
+        Ok(current) => current,
+        Err(source) => {
+            return Err(CliError::BumpOutcomeUnread {
+                path,
+                post_error: Box::new(error),
+                source: Box::new(source),
+            }
+            .into());
+        }
+    };
+    match bump_immediate_outcome(current, prior_txid) {
+        BumpDecision::Done(outcome) => Ok(outcome),
+        BumpDecision::Wait { old_txid } => Err(CliError::BumpOutcomeUnknown {
+            path,
+            txid: old_txid,
+            source: Box::new(error),
+        }
+        .into()),
+    }
+}
+
+fn described_bump_outcome(outcome: &BumpOutcome) -> String {
+    match outcome {
+        BumpOutcome::Bumped(sent) | BumpOutcome::Confirmed(sent) => described_onchain_sent(sent),
+        BumpOutcome::Conflicted { txid } => format!("conflicted {txid}"),
+        BumpOutcome::Failed(failure) => format!("failed: {failure}"),
+        BumpOutcome::Negotiating => "negotiating".to_string(),
+    }
+}
+
+async fn bump_onchain(
+    client: &Client,
+    id: OnchainSendId,
+    fee_rate: u64,
+) -> Result<BumpOutcome, Box<dyn Error>> {
+    let mut interrupts = interrupts();
+    let path = format!("/onchain-payments/{id}");
+    let bump_path = format!("{path}/bump");
+    let id_hex = id.to_string();
+    let cancelled = CliError::Cancelled {
+        path: Cow::Owned(bump_path.clone()),
+    };
+    let events = unless_interrupted(&mut interrupts, cancelled, async {
+        Ok(client.events().await?)
+    })
+    .await?;
+    let cancelled = CliError::Cancelled {
+        path: Cow::Owned(bump_path.clone()),
+    };
+    let prior_txid = unless_interrupted(&mut interrupts, cancelled, async {
+        Ok(confirming_txid(&client.onchain_payment(&path).await?))
+    })
+    .await?;
+    let interrupted = CliError::Interrupted {
+        path: Cow::Owned(bump_path),
+        request: format!("bump {id} to {fee_rate} sat/vB"),
+    };
+    let posted = unless_interrupted(&mut interrupts, interrupted, async {
+        Ok(client.bump_onchain_payment(&id_hex, fee_rate).await)
+    })
+    .await?;
+    let after = match posted {
+        Ok(after) => after,
+        Err(error) if error.unavailable() && !matches!(error, ClientError::Connect { .. }) => {
+            let stopped = CliError::Stopped { path: path.clone() };
+            return unless_interrupted(
+                &mut interrupts,
+                stopped,
+                resolve_ambiguous_bump(path.clone(), prior_txid.as_deref(), error, || {
+                    client.onchain_payment(&path)
+                }),
+            )
+            .await;
+        }
+        Err(error) => return Err(error.into()),
+    };
+    match bump_immediate_outcome(after, prior_txid.as_deref()) {
+        BumpDecision::Done(outcome) => Ok(outcome),
+        BumpDecision::Wait { old_txid } => {
+            eprintln!("waiting for the fee bump of {path} to sign; Ctrl-C stops waiting");
+            let stopped = CliError::Stopped { path: path.clone() };
+            unless_interrupted(
+                &mut interrupts,
+                stopped,
+                wait_for_bump(Subscribed { client, events }, &path, &old_txid, || {
+                    client.onchain_payment(&path)
+                }),
+            )
+            .await
+        }
+    }
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -1247,6 +1634,10 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
         }
         Command::Balance { max_age_secs } => {
             balance(&client, MaxAge(Duration::from_secs(max_age_secs))).await?;
+        }
+        Command::Bump { id, fee_rate } => {
+            let outcome = bump_onchain(&client, id, fee_rate).await?;
+            print("the fee bump", described_bump_outcome(&outcome))?;
         }
         Command::Channels => {
             let channels = client.channels().await?;
@@ -2179,5 +2570,354 @@ mod tests {
             id_conflict.downcast_ref(),
             Some(CliError::OnchainIdConflict { path: p, .. }) if p == &path
         ));
+    }
+
+    fn bump_sample(rate: u64, state: OnchainPaymentState) -> OnchainPayment {
+        OnchainPayment {
+            id: OnchainSendId::from_str(&"ab".repeat(32)).unwrap(),
+            address: REGTEST_ADDR.to_string(),
+            amount: Some(Msat(50_000_000)),
+            fee_rate: SatPerVb::new(rate).unwrap(),
+            estimate: SatPerVb::new(4).unwrap(),
+            state,
+        }
+    }
+
+    #[test]
+    fn cli_parses_bump_subcommand_and_rejects_invalid_id() {
+        let id_hex = "ab".repeat(32);
+        let parsed = Cli::try_parse_from(["tender", "bump", &id_hex, "15"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Bump { id, fee_rate: 15 } if id.to_string() == id_hex
+        ));
+        assert!(Cli::try_parse_from(["tender", "bump", "not-hex", "15"]).is_err());
+    }
+
+    #[test]
+    fn bump_immediate_outcome_distinguishes_sync_async_and_terminal_states() {
+        let old = "11".repeat(32);
+        let new = "22".repeat(32);
+        let confirming = |txid: &str, rate| {
+            bump_sample(
+                rate,
+                OnchainPaymentState::Confirming {
+                    txid: txid.to_string(),
+                    fee: Some(Msat(2_000_000)),
+                },
+            )
+        };
+        assert!(matches!(
+            bump_immediate_outcome(confirming(&new, 10), Some(&old)),
+            BumpDecision::Done(BumpOutcome::Bumped(sent)) if sent.txid == new
+        ));
+        assert_eq!(
+            bump_immediate_outcome(confirming(&old, 10), None),
+            BumpDecision::Wait {
+                old_txid: old.clone()
+            }
+        );
+        assert_eq!(
+            bump_immediate_outcome(confirming(&old, 10), Some(&old)),
+            BumpDecision::Wait {
+                old_txid: old.clone()
+            }
+        );
+        assert_eq!(
+            bump_immediate_outcome(confirming(&old, 4), Some(&old)),
+            BumpDecision::Wait {
+                old_txid: old.clone()
+            }
+        );
+        assert_eq!(
+            bump_immediate_outcome(confirming(&old, 4), None),
+            BumpDecision::Wait {
+                old_txid: old.clone()
+            }
+        );
+        assert!(matches!(
+            bump_immediate_outcome(
+                bump_sample(
+                    4,
+                    OnchainPaymentState::Confirmed {
+                        txid: old.clone(),
+                        fee: Some(Msat(1_000_000)),
+                        confirmations: NonZeroU32::new(1).unwrap(),
+                    }
+                ),
+                Some(&old),
+            ),
+            BumpDecision::Done(BumpOutcome::Confirmed(sent)) if sent.txid == old
+        ));
+        assert!(matches!(
+            bump_immediate_outcome(
+                bump_sample(
+                    4,
+                    OnchainPaymentState::Conflicted {
+                        txid: old.clone(),
+                        fee: None,
+                    }
+                ),
+                Some(&old),
+            ),
+            BumpDecision::Done(BumpOutcome::Conflicted { txid }) if txid == old
+        ));
+        assert!(matches!(
+            bump_immediate_outcome(
+                bump_sample(
+                    4,
+                    OnchainPaymentState::Failed {
+                        failure: Failure::try_from(tender_api::Failure {
+                            reason: "interrupted".to_string(),
+                            withheld_msat: None,
+                            quoted_msat: None,
+                        })
+                        .unwrap(),
+                    }
+                ),
+                Some(&old),
+            ),
+            BumpDecision::Done(BumpOutcome::Failed(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn wait_for_bump_handles_new_txid_failure_terminal_win_lag_and_stream_end() {
+        struct EndedStream;
+        impl Stream for EndedStream {
+            fn next(&mut self) -> impl Future<Output = Result<Option<StreamEvent>, ClientError>> {
+                std::future::ready(Ok(None))
+            }
+
+            fn resubscribe(&mut self) -> impl Future<Output = Result<(), ClientError>> {
+                std::future::ready(Ok(()))
+            }
+        }
+
+        let id = "ab".repeat(32);
+        let path = format!("/onchain-payments/{id}");
+        let old = "11".repeat(32);
+        let new = "22".repeat(32);
+        let confirming = |txid: &str, rate| {
+            bump_sample(
+                rate,
+                OnchainPaymentState::Confirming {
+                    txid: txid.to_string(),
+                    fee: Some(Msat(2_000_000)),
+                },
+            )
+        };
+        let confirmed = bump_sample(
+            4,
+            OnchainPaymentState::Confirmed {
+                txid: old.clone(),
+                fee: Some(Msat(1_000_000)),
+                confirmations: NonZeroU32::new(1).unwrap(),
+            },
+        );
+        let confirming_event = parse_event(
+            "onchain_payment_confirming",
+            &json!({ "path": path }).to_string(),
+        )
+        .unwrap();
+        let bump_failed_event = parse_event(
+            "onchain_payment_bump_failed",
+            &json!({ "path": path, "failure": { "reason": "peer_disconnected" } }).to_string(),
+        )
+        .unwrap();
+        let lagged_event = parse_event("lagged", &json!({ "missed": 1 }).to_string()).unwrap();
+
+        let mut reads = vec![confirming(&old, 4), confirming(&new, 10)].into_iter();
+        let outcome = wait_for_bump(
+            Sent(vec![confirming_event.clone(), confirming_event].into_iter()),
+            &path,
+            &old,
+            || std::future::ready(Ok(reads.next().unwrap())),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(outcome, BumpOutcome::Bumped(sent) if sent.txid == new));
+
+        let err = wait_for_bump(
+            Sent(vec![bump_failed_event.clone()].into_iter()),
+            &path,
+            &old,
+            || std::future::ready(Ok(confirming(&old, 4))),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err.downcast_ref(),
+            Some(CliError::BumpFailed { path: p, failure })
+                if p == &path && failure.to_string() == "peer_disconnected"
+        ));
+
+        let won = wait_for_bump(
+            Sent(vec![bump_failed_event].into_iter()),
+            &path,
+            &old,
+            || std::future::ready(Ok(confirmed.clone())),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(won, BumpOutcome::Confirmed(sent) if sent.txid == old));
+
+        let lagged_ok = wait_for_bump(
+            Sent(vec![lagged_event.clone()].into_iter()),
+            &path,
+            &old,
+            || std::future::ready(Ok(confirming(&new, 10))),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(lagged_ok, BumpOutcome::Bumped(sent) if sent.txid == new));
+
+        let lagged_err = wait_for_bump(Sent(vec![lagged_event].into_iter()), &path, &old, || {
+            std::future::ready(Ok(confirming(&old, 4)))
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            lagged_err.downcast_ref(),
+            Some(CliError::BumpStreamInterrupted { path: p }) if p == &path
+        ));
+
+        let ended_err = wait_for_bump(EndedStream, &path, &old, || {
+            std::future::ready(Ok(confirming(&old, 4)))
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            ended_err.downcast_ref(),
+            Some(CliError::BumpStreamInterrupted { path: p }) if p == &path
+        ));
+    }
+
+    #[tokio::test]
+    async fn resolve_ambiguous_bump_reads_instead_of_retrying() {
+        let id = "ab".repeat(32);
+        let path = format!("/onchain-payments/{id}");
+        let old = "11".repeat(32);
+        let new = "22".repeat(32);
+        let confirming = |txid: &str, rate| {
+            bump_sample(
+                rate,
+                OnchainPaymentState::Confirming {
+                    txid: txid.to_string(),
+                    fee: Some(Msat(2_000_000)),
+                },
+            )
+        };
+        let done = resolve_ambiguous_bump(
+            path.clone(),
+            Some(&old),
+            connect(io::ErrorKind::ConnectionRefused),
+            || std::future::ready(Ok(confirming(&new, 10))),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(done, BumpOutcome::Bumped(sent) if sent.txid == new));
+
+        let unknown = resolve_ambiguous_bump(
+            path.clone(),
+            Some(&old),
+            connect(io::ErrorKind::ConnectionRefused),
+            || std::future::ready(Ok(confirming(&old, 4))),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            unknown.downcast_ref(),
+            Some(CliError::BumpOutcomeUnknown { path: p, txid, .. })
+                if p == &path && txid == &old
+        ));
+    }
+
+    #[tokio::test]
+    async fn wait_for_bump_and_ambiguous_resolve_preserve_error_causes() {
+        struct ErrorStream(Option<ClientError>);
+        impl Stream for ErrorStream {
+            fn next(&mut self) -> impl Future<Output = Result<Option<StreamEvent>, ClientError>> {
+                std::future::ready(Err(self.0.take().unwrap()))
+            }
+
+            fn resubscribe(&mut self) -> impl Future<Output = Result<(), ClientError>> {
+                std::future::ready(Ok(()))
+            }
+        }
+
+        let id = "ab".repeat(32);
+        let path = format!("/onchain-payments/{id}");
+        let old = "11".repeat(32);
+        let confirming = bump_sample(
+            4,
+            OnchainPaymentState::Confirming {
+                txid: old.clone(),
+                fee: Some(Msat(2_000_000)),
+            },
+        );
+        let bump_failed_event = parse_event(
+            "onchain_payment_bump_failed",
+            &json!({ "path": path, "failure": { "reason": "peer_disconnected" } }).to_string(),
+        )
+        .unwrap();
+        let read_err = || connect(io::ErrorKind::PermissionDenied);
+
+        let failed_unread = wait_for_bump(
+            Sent(vec![bump_failed_event].into_iter()),
+            &path,
+            &old,
+            || std::future::ready(Err(read_err())),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            failed_unread.downcast_ref(),
+            Some(CliError::BumpFailedUnread { path: p, failure, .. })
+                if p == &path && failure.to_string() == "peer_disconnected"
+        ));
+        assert!(failed_unread.source().is_some());
+
+        let ended = wait_for_bump(
+            ErrorStream(Some(connect(io::ErrorKind::ConnectionRefused))),
+            &path,
+            &old,
+            || std::future::ready(Ok(confirming.clone())),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            ended.downcast_ref(),
+            Some(CliError::BumpStreamEnded { path: p, .. }) if p == &path
+        ));
+        assert!(ended.source().is_some());
+
+        let ended_unread = wait_for_bump(
+            ErrorStream(Some(connect(io::ErrorKind::ConnectionRefused))),
+            &path,
+            &old,
+            || std::future::ready(Err(read_err())),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            ended_unread.downcast_ref(),
+            Some(CliError::BumpStreamUnread { path: p, .. }) if p == &path
+        ));
+        assert!(ended_unread.source().is_some());
+
+        let outcome_unread = resolve_ambiguous_bump(
+            path.clone(),
+            Some(&old),
+            connect(io::ErrorKind::ConnectionRefused),
+            || std::future::ready(Err(read_err())),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            outcome_unread.downcast_ref(),
+            Some(CliError::BumpOutcomeUnread { path: p, .. }) if p == &path
+        ));
+        assert!(outcome_unread.source().is_some());
     }
 }

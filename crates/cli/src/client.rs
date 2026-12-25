@@ -557,6 +557,20 @@ impl Client {
         OnchainPayment::try_from(raw).map_err(|source| invalid(Method::GET, path, source))
     }
 
+    pub async fn bump_onchain_payment(
+        &self,
+        id: &str,
+        fee_rate_sat_per_vb: u64,
+    ) -> Result<OnchainPayment, ClientError> {
+        let path = format!("/onchain-payments/{id}/bump");
+        let body = wire::BumpOnchainPayment {
+            fee_rate_sat_per_vb,
+        };
+        let answer: Answer<wire::OnchainPayment> = self.post_wire(&path, &body).await?;
+        OnchainPayment::try_from(answer.resource)
+            .map_err(|source| invalid(Method::POST, &path, source))
+    }
+
     /// The daemon's event stream, from now on.
     pub async fn events(&self) -> Result<Events, ClientError> {
         let path = "/events";
@@ -974,5 +988,114 @@ mod tests {
                 "{expected}: {found:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn bump_onchain_payment_posts_rate_and_decodes_response_and_problem() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        struct RemoveOnDrop(PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        async fn read_http_request(stream: &mut tokio::net::UnixStream) -> String {
+            let mut buf = Vec::new();
+            let mut chunk = [0_u8; 1024];
+            let header_end = loop {
+                let n = stream.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "unexpected EOF reading request headers");
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let headers = std::str::from_utf8(&buf[..header_end]).unwrap();
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .unwrap_or(0);
+            while buf.len() < header_end + content_length {
+                let n = stream.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "unexpected EOF reading request body");
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            String::from_utf8(buf).unwrap()
+        }
+
+        let id = "ab".repeat(32);
+        let expected_path = format!("/onchain-payments/{id}/bump");
+        let socket =
+            std::env::temp_dir().join(format!("tender-cli-bump-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&socket);
+        let _cleanup = RemoveOnDrop(socket.clone());
+        let listener = UnixListener::bind(&socket).unwrap();
+        let client = Client::new(socket);
+
+        let expected_path_clone = expected_path.clone();
+        let id_clone = id.clone();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let req = read_http_request(&mut stream).await;
+            assert!(req.starts_with(&format!("POST {expected_path_clone} HTTP/1.1\r\n")));
+            assert!(req.ends_with(r#"{"fee_rate_sat_per_vb":15}"#));
+            let body = serde_json::json!({
+                "id": id_clone,
+                "address": "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080",
+                "amount_msat": "50000000",
+                "fee_rate_sat_per_vb": 15,
+                "estimate_sat_per_vb": 4,
+                "state": "confirming",
+                "txid": "cd".repeat(32),
+                "fee_msat": "2100000",
+                "confirmations": 0
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut stream).await;
+            let problem = serde_json::json!({
+                "type": "/problems/bump-fee-rate-too-low",
+                "title": "too low",
+                "status": 422,
+                "detail": "raise it",
+                "causes": [],
+                "fee_rate_sat_per_vb": 2,
+                "min_fee_rate_sat_per_vb": 5
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 422 Unprocessable Entity\r\ncontent-type: application/problem+json\r\ncontent-length: {}\r\n\r\n{problem}",
+                problem.len()
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let ok = client.bump_onchain_payment(&id, 15).await.unwrap();
+        assert_eq!(ok.fee_rate.get(), 15);
+        assert!(matches!(
+            ok.state,
+            crate::domain::OnchainPaymentState::Confirming { .. }
+        ));
+
+        let err = client.bump_onchain_payment(&id, 2).await.unwrap_err();
+        assert!(matches!(
+            err,
+            ClientError::Answered { status: StatusCode::UNPROCESSABLE_ENTITY, path, problem, .. }
+                if path == expected_path && problem.details.kind == "/problems/bump-fee-rate-too-low"
+        ));
+        server.await.unwrap();
     }
 }

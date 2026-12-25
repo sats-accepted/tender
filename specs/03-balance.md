@@ -148,7 +148,10 @@ rust-lightning: a contribution goes only into a splice its owner initiates.
   confirmation), and `all` spends every confirmed, unlocked coin (leaving
   locked and unconfirmed coins out).
 - With a channel, a send never spends on-chain coins. Coins not yet spliced
-  in stay pending and splice in as above.
+  in stay pending and splice in as above. One narrow exception applies to an
+  already-signed unconfirmed direct send: if a channel opens before it
+  confirms, bumping that direct send still spends on-chain coins to replace it
+  while retaining the channel's anchor reserve.
 - A send is refused when:
   - a splice the wallet contributes to is unlocked (`409`, with that splice's
     `txid` once signed and its confirmations). That holds for the retry of a
@@ -200,14 +203,31 @@ rust-lightning: a contribution goes only into a splice its owner initiates.
   reorg cannot turn a retry into a second payment), or a send with a
   different request, is `409`, with the send's path in `Location`.
 - `POST /onchain-payments/{id}/bump` replaces a `confirming` send's
-  transaction at the fee rate it gives:
-  - a splice-out by RBF of the splice;
-  - a direct send by RBF of the transaction.
+  transaction at the fee rate it gives and returns `200 OK` with the
+  `OnchainPayment`:
+  - a splice-out by channel-only RBF of the splice (never spending on-chain
+    coins). The response returns the pre-bump payment while the replacement
+    negotiates; the replacement transaction or failure arrives on `/events`
+    (`onchain_payment_confirming` with the new `txid`, or
+    `onchain_payment_bump_failed`);
+  - a direct send by RBF of the transaction without shrinking recipient
+    outputs, persisting the prepared replacement before best-effort broadcast
+    and returning the updated payment (or the refreshed state if broadcast was
+    skipped because the send already resolved).
 
   The rate must be one the replacement can carry: above the transaction's
   own, and enough for the replacement rules (Evidence). Anything less is
-  `422`. A bump names its rate, so no limit applies to it.
-  An `id` with no send is `404`; a send not `confirming` is `409`.
+  `422` (`/problems/bump-fee-rate-too-low`, with `fee_rate_sat_per_vb` and
+  `min_fee_rate_sat_per_vb`); insufficient channel or on-chain funds is `422`
+  (`/problems/bump-insufficient-funds`, with `fee_rate_sat_per_vb`). A bump
+  names its rate, so no limit applies to it. An `id` with no send (or invalid
+  hex) is `404`; a rate of `0` is `422` (`/problems/fee-rate-too-low`); a send
+  not `confirming` is `409` (`/problems/onchain-payment-not-confirming`); one
+  that cannot be bumped is `409` (`/problems/onchain-payment-not-bumpable`);
+  a channel with an active splice or bump is `409`
+  (`/problems/onchain-payment-bump-in-progress`); a direct bump while a closed
+  channel has unresolved funds is `503` (`/problems/channel-unusable`); a node
+  refusal is `503` (`/problems/bump-refused`).
 
 ### Fee rate
 
@@ -834,7 +854,14 @@ can already read the deposit and raise its `splice_in_held` or
   address the CLI makes the send's `id` (unless `--id` is given), prints it,
   and follows the send until it is `confirming` or `failed`, printing the
   `txid`, the fee, and the rate against the estimate.
-- `tender bump <id> <sat/vB>` bumps a `confirming` send.
+- `tender bump <id> <sat/vB>` subscribes to `/events`, reads the send, and
+  posts `/onchain-payments/{id}/bump`. It prints the replacement when returned
+  immediately, otherwise waits on `/events` for a new `txid`, a terminal
+  state, or `onchain_payment_bump_failed` (re-reading on `lagged` or stream
+  end and exiting non-zero if unchanged, so it does not keep waiting on an
+  ended or lagged stream; it still waits on an open stream until the bump
+  settles or Ctrl-C). On an ambiguous transport error after sending it reads
+  the send instead of re-posting.
 - `tender balance` prints each pending part with its reason.
 
 ## Boundaries
@@ -957,6 +984,9 @@ can already read the deposit and raise its `splice_in_held` or
 | A splice locks at one confirmation, a later send spends its output, and a reorg removes the splice, on which LDK closes the channel; another spend of the old funding then confirms. Or a zero-conf funding that a send spends never confirms (known limitation) | The funding the send spends never exists, so nothing can confirm for it or against it. It stays `confirming`, or `negotiating` if its signatures never showed as sent, for good. Its `id` answers `409` for good, and it holds nothing else back once LDK has dropped the splice. Once the user verifies independently on chain that the superseded funding was spent by another confirmed transaction (an absent confirmation alone does not prove it will never confirm), the user may send again under a new `id` | The recipient got nothing. The amount is still part of the balance of the channel LDK closed. A zero-conf funding that never confirms is as spec 00's Failure Modes say |
 | The blocking task asking LDK for a splice panics after LDK accepted it, and before the wallet queries LDK the channel persists a resumable round, drops it in memory without persisting the failure, and the process crashes (multi-fault edge case) | Live settling sees no accepted mark, pending id, candidate, or round, so it records `failed`; a retry under the same `id` or a new `id` can pay a second time if the crash restores the earlier round and it confirms | At risk: up to the send's amount (the recipient can be paid twice if both the restored round and the retry confirm; otherwise the wallet's) |
 | A send bid low sits unconfirmed | `confirming`. Further splices and receives needing inbound are refused until it confirms and locks; `bump` replaces it. The wallet cannot CPFP it: it owns no output of a splice-out, and the new funding is spent only by a TRUC commitment, which BIP 431 forbids an unconfirmed v2 parent (Evidence) | The amount is the recipient's once a version confirms; the rest stays in the channel, the wallet's |
+| An `all` splice-out sent below estimate is later bumped (channel-only RBF) | Refused with `422` (`bump-insufficient-funds`), with no on-chain coins spent and the bump id popped from the record | The wallet's: the original splice stays `confirming` |
+| Peer disconnects while a splice bump is queued in `quiescent_action` | LDK keeps the bump queued until reconnect; another bump attempt answers `409` (`onchain-payment-bump-in-progress`), and `tender bump` waits (Ctrl-C stops waiting) | The wallet's: the original splice stays `confirming` until the bump negotiates and signs |
+| LDK Node's `prepared_onchain_txs` record for a pending direct bump is corrupt | Startup repair, event loop and duplicate scans log a warning and pass over it (keeping `pending_direct_bump`); `GET`, `POST` and `bump` on that `id` answer `500` (`record-failed`) | Custody unaffected; either the original or the prepared bump transaction may confirm |
 | A splice the wallet signed never confirms | Its coins and the channel's new funding stay pending. The old funding is still unspent and both commitments are valid, so either side can close on the old funding (inference from BOLT 2, "payments must be valid for all splice transactions"); once a close on the old funding confirms, a splice-out send moves to `conflicted` (`onchain_payment_conflicted`) and can no longer be bumped, and a splice-in raises `splice_in_failed` (`conflicted`) while its freed coins wait as `no_channel` for the next channel | The wallet's, as of the old funding |
 | The LSP is unreachable when a send needs a splice | `503`; nothing is recorded | Nothing moved |
 | A deposit is reorged out and its sender double-spends it, before the splice reaches the LSP's depth | The splice never confirms; once the double-spend confirms, the wallet raises `splice_in_failed` (`conflicted`) and the splice's part leaves `pending` | Nothing of the wallet's: the deposit was never confirmed for it |

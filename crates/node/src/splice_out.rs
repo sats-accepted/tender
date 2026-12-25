@@ -1,5 +1,6 @@
-//! Spec 03, Sends on chain and Fee rate: a send of an exact amount, spliced out of the channel with
-//! the LSP. Spec 03, Receives and the splice slot: its start excludes a buy and a splice-in's.
+//! Spec 03, Sends on chain and Fee rate: a send of an exact amount or `all`, spliced out of the
+//! channel with the LSP. Spec 03, Receives and the splice slot: its start excludes a buy and a
+//! splice-in's.
 
 use std::fmt;
 use std::sync::Arc;
@@ -91,8 +92,6 @@ impl std::error::Error for OnchainSendError {
 /// Why a send on chain was not made, is not known to have been, or could not be read.
 #[derive(Debug, thiserror::Error)]
 pub enum OnchainSendReason {
-    #[error("the wallet cannot send everything yet")]
-    AllUnsupported,
     #[error("LDK has it, but what LDK built for it was not recorded")]
     BuiltUnrecorded(#[source] KvError),
     #[error("asking LDK Node for the most it can pay at {rate}: the channel cannot splice now")]
@@ -139,7 +138,7 @@ pub enum OnchainSendReason {
     /// The send is on record as failed.
     #[error("LDK Node refused to splice {amount} out at {rate}")]
     SpliceRefused {
-        amount: Sat,
+        amount: Amount,
         rate: FeeRate,
         #[source]
         source: NodeError,
@@ -185,8 +184,7 @@ fn unsettled(error: &SettleError) -> ErrorKind {
 impl OnchainSendReason {
     fn kind(&self) -> ErrorKind {
         match self {
-            Self::AllUnsupported
-            | Self::OtherNetwork { .. }
+            Self::OtherNetwork { .. }
             | Self::Rate(_)
             | Self::Refused(
                 Refused::BelowDust { .. }
@@ -267,8 +265,8 @@ pub(crate) struct Negotiating {
 pub(crate) struct SpliceOut {
     pub(crate) target: ChannelTarget,
     pub(crate) to: Address,
-    /// What arrives; the fee comes on top.
-    pub(crate) amount: Sat,
+    /// What arrives (fee on top), or [`Amount::All`] for the most the channel allows.
+    pub(crate) amount: Amount,
     /// Both the bid and the most it may pay.
     pub(crate) rate: FeeRate,
 }
@@ -351,15 +349,25 @@ impl SpliceOutNode for LspNode {
         user_splice_id: UserSpliceId,
     ) -> Result<SpliceContribution, NodeError> {
         let rate = Some(ldk_rate(splice.rate));
-        self.node.splice_out(
-            &splice.target.user_channel_id,
-            splice.target.counterparty_node_id,
-            &splice.to,
-            splice.amount.0,
-            rate,
-            rate,
-            user_splice_id,
-        )
+        match splice.amount {
+            Amount::All => self.node.splice_out_max(
+                &splice.target.user_channel_id,
+                splice.target.counterparty_node_id,
+                &splice.to,
+                rate,
+                rate,
+                user_splice_id,
+            ),
+            Amount::Exact(exact) => self.node.splice_out(
+                &splice.target.user_channel_id,
+                splice.target.counterparty_node_id,
+                &splice.to,
+                exact.sat().0,
+                rate,
+                rate,
+                user_splice_id,
+            ),
+        }
     }
 
     fn splices(&self, user_splice_ids: Vec<UserSpliceId>) -> Splices {
@@ -443,16 +451,17 @@ pub(crate) fn decide<N: SpliceOutNode>(
             }
         })?;
     match onchain_send::splice_out(max, &request.address, request.amount, rate).map_err(refused)? {
-        onchain_send::SpliceOut::All { .. } => Err(OnchainSendReason::AllUnsupported),
-        onchain_send::SpliceOut::Exact { amount, rate } => Ok((
-            estimate,
-            SpliceOut {
-                target,
-                to: request.address.clone(),
-                amount,
-                rate: rate.fee_rate(),
-            },
-        )),
+        onchain_send::SpliceOut::All { rate } | onchain_send::SpliceOut::Exact { rate, .. } => {
+            Ok((
+                estimate,
+                SpliceOut {
+                    target,
+                    to: request.address.clone(),
+                    amount: request.amount,
+                    rate: rate.fee_rate(),
+                },
+            ))
+        }
     }
 }
 
@@ -579,9 +588,10 @@ impl<N: SpliceOutNode> Sender<N> {
 }
 
 impl Wallet {
-    /// Sends `amount` to `to` by splicing it out of the channel, with the fee on top, at `fee_rate`
-    /// if given and else at LDK's estimate within the configured limit. Returns once LDK has the
-    /// splice, not once it is signed.
+    /// Sends `amount` (an exact amount, fee on top, or [`Amount::All`] for the most the channel
+    /// allows) to `to` by splicing it out of the channel, at `fee_rate` if given and else at LDK's
+    /// estimate within the configured limit. Returns once LDK has the splice, not once it is
+    /// signed.
     ///
     /// `id` is the caller's. To try the same payment again, repeat it under the same `id`; to learn
     /// what became of it, call [`Wallet::onchain_payment`]. A new `id` is a new payment. Every
@@ -602,8 +612,8 @@ impl Wallet {
     ///
     /// The address is of another network, the `id` is of another request or of a send that may
     /// still pay or has, the slot stays taken, there is no usable channel, a splice of the wallet's
-    /// is unlocked, the fee rate or the amount is refused, everything is asked for, LDK Node
-    /// refuses the splice or has fail-stopped, the store fails or the runtime shuts down.
+    /// is unlocked, the fee rate or the amount is refused, LDK Node refuses the splice or has
+    /// fail-stopped, the store fails or the runtime shuts down.
     pub async fn send_onchain(
         &self,
         id: OnchainSendId,
@@ -1014,7 +1024,7 @@ pub(crate) mod tests {
                 SpliceOut {
                     target: (&usable_channel()).into(),
                     to: asked.address.clone(),
-                    amount: Sat(50_000),
+                    amount: asked.amount,
                     rate: bid,
                 }
             );
@@ -1034,6 +1044,7 @@ pub(crate) mod tests {
                 }
             );
             assert_eq!(recorded.attempt.built.unwrap().amount, Sat(50_000));
+            assert_eq!(payment.built_amount, Some(Sat(50_000)));
             assert_eq!(payment.rate.fee_rate(), bid);
             assert_eq!(
                 (payment.id, &payment.address, payment.amount),
@@ -1124,17 +1135,155 @@ pub(crate) mod tests {
                 ..
             })
         ));
-        let all = refused(
-            &FakeNode::usable(),
-            Request {
-                amount: Amount::All,
-                ..request()
-            },
-        );
-        assert!(matches!(all.reason(), OnchainSendReason::AllUnsupported));
-        for error in [over, below, dust, all] {
+        for error in [over, below, dust] {
             assert_eq!(error.kind(), ErrorKind::Rule, "{error}");
         }
+    }
+
+    #[test]
+    fn sending_all_splices_out_max_and_reports_the_built_amount_at_once() {
+        let (_, kv) = store();
+        let node = FakeNode::usable();
+        let asked = Request {
+            amount: Amount::All,
+            ..request()
+        };
+        let payment = block_on(make(&kv, &node, ID, asked.clone())).unwrap();
+        let [(splice, user_splice_id)] = node.asked().try_into().unwrap();
+        assert_eq!(
+            splice,
+            SpliceOut {
+                target: (&usable_channel()).into(),
+                to: asked.address.clone(),
+                amount: Amount::All,
+                rate: ESTIMATE,
+            }
+        );
+        assert_eq!(payment.amount, Amount::All);
+        assert_eq!(payment.built_amount, Some(Sat(50_000)));
+        assert_eq!(read(&kv, ID).attempt.user_splice_id, user_splice_id);
+        let shown = block_on(kv.onchain_payment(ID, asking(&node))).unwrap();
+        assert_eq!(shown, Some(payment));
+
+        let (_, refused_kv) = store();
+        let refusing = FakeNode::usable();
+        refusing.set(|fake| fake.answer = Answer::Refuses(NodeError::ChannelSplicingFailed));
+        let err = block_on(make(&refused_kv, &refusing, ID, asked)).unwrap_err();
+        assert!(
+            matches!(
+                err.reason(),
+                OnchainSendReason::SpliceRefused {
+                    amount: Amount::All,
+                    ..
+                }
+            ),
+            "{err}"
+        );
+        assert!(err.to_string().contains("splice all out at"), "{err}");
+    }
+
+    #[test]
+    fn sending_all_with_nothing_left_is_refused_and_records_nothing() {
+        for max in [Ok(0), Ok(293), Err(NodeError::InsufficientFunds)] {
+            let node = FakeNode::usable();
+            node.set(|fake| fake.max = max);
+            let error = refused(
+                &node,
+                Request {
+                    amount: Amount::All,
+                    ..request()
+                },
+            );
+            assert!(
+                matches!(
+                    error.reason(),
+                    OnchainSendReason::Refused(Refused::NothingToSend { .. })
+                ),
+                "{max:?}: {error}"
+            );
+            assert_eq!(error.kind(), ErrorKind::Rule, "{max:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn duplicate_all_send_to_same_address_is_refused_until_overridden() {
+        const FIRST_ID: OnchainSendId = OnchainSendId([0x11; 32]);
+        const SECOND_ID: OnchainSendId = OnchainSendId([0x22; 32]);
+
+        let (_, kv) = store();
+        let node = FakeNode::usable();
+        let all = Request {
+            amount: Amount::All,
+            ..request()
+        };
+        block_on(make_with(
+            &kv,
+            &node,
+            FIRST_ID,
+            all.clone(),
+            DuplicateSend::Refuse,
+        ))
+        .unwrap();
+
+        let duplicate = block_on(make_with(
+            &kv,
+            &node,
+            SECOND_ID,
+            all.clone(),
+            DuplicateSend::Refuse,
+        ))
+        .unwrap_err();
+        assert_eq!(duplicate.kind(), ErrorKind::State);
+        assert!(matches!(
+            duplicate.reason(),
+            OnchainSendReason::DuplicateInFlight { existing }
+                if existing.id == FIRST_ID
+                    && existing.amount == Amount::All
+                    && existing.built_amount == Some(Sat(50_000))
+        ));
+
+        let (_, first_splice) = node.asked()[0].clone();
+        node.set(|fake| {
+            fake.ldk.channels = vec![usable_channel()];
+            fake.ldk.pending.clear();
+            fake.ldk.rounds = vec![(first_splice, round(7, Signed))];
+        });
+        hear(&kv, &node.ldk(), &signed_event(Some(first_splice), 7)).unwrap();
+
+        let exact = block_on(make_with(
+            &kv,
+            &node,
+            SECOND_ID,
+            request(),
+            DuplicateSend::Refuse,
+        ));
+        assert!(exact.is_ok(), "{exact:?}");
+
+        let third_id = OnchainSendId([0x33; 32]);
+        let (_, second_splice) = node.asked()[1].clone();
+        node.set(|fake| {
+            fake.ldk.channels = vec![usable_channel()];
+            fake.ldk.pending.clear();
+            fake.ldk.rounds = vec![
+                (first_splice, round(7, Signed)),
+                (second_splice, round(8, Signed)),
+            ];
+        });
+        hear(&kv, &node.ldk(), &signed_event(Some(second_splice), 8)).unwrap();
+        let refused_third = block_on(make_with(
+            &kv,
+            &node,
+            third_id,
+            all.clone(),
+            DuplicateSend::Refuse,
+        ))
+        .unwrap_err();
+        assert!(matches!(
+            refused_third.reason(),
+            OnchainSendReason::DuplicateInFlight { existing } if existing.id == FIRST_ID
+        ));
+        let allowed = block_on(make_with(&kv, &node, third_id, all, DuplicateSend::Allow));
+        assert!(allowed.is_ok(), "{allowed:?}");
     }
 
     #[test]

@@ -377,15 +377,23 @@ impl<N: SpliceOutNode> BegunSend<N> {
             Ok(Ok(contribution)) => {
                 // Before writing `built`, so `BuiltUnrecorded` still counts the attempt accepted.
                 kv.onchain_sends.accept(user_splice_id);
+                let send = match built(&contribution)
+                    .and_then(|built| send.clone().with_built(user_splice_id, built))
+                {
+                    Some(updated) => {
+                        kv.write_onchain_send(&held, &updated)
+                            .await
+                            .map_err(|source| {
+                                OnchainSendError::new(
+                                    id,
+                                    OnchainSendReason::BuiltUnrecorded(source),
+                                )
+                            })?;
+                        updated
+                    }
+                    None => send,
+                };
                 let payment = send.payment(id, &Splices::default());
-                let built = built(&contribution);
-                if let Some(send) = built.and_then(|built| send.with_built(user_splice_id, built)) {
-                    kv.write_onchain_send(&held, &send)
-                        .await
-                        .map_err(|source| {
-                            OnchainSendError::new(id, OnchainSendReason::BuiltUnrecorded(source))
-                        })?;
-                }
                 return Ok((attempt, payment));
             }
         };
@@ -472,6 +480,13 @@ impl Splices {
         self.listed
             .iter()
             .find(|round| round.user_splice_id == Some(user_splice_id))
+            .and_then(|round| round.built)
+    }
+
+    fn built_for_txid(&self, txid: Txid) -> Option<Built> {
+        self.listed
+            .iter()
+            .find(|round| round.version.txid == txid)
             .and_then(|round| round.built)
     }
 
@@ -584,6 +599,9 @@ pub struct OnchainPayment {
     pub address: Address,
     /// What the request asked to send.
     pub amount: Amount,
+    /// What arrives at the address once recorded or listed by LDK; `None` before then or if lost
+    /// before signing.
+    pub built_amount: Option<Sat>,
     /// LDK's estimate when the latest attempt was made.
     pub estimate: FeeRate,
     /// What the latest attempt bid.
@@ -636,13 +654,30 @@ impl OnchainSend {
     }
 
     fn payment(&self, id: OnchainSendId, splices: &Splices) -> OnchainPayment {
+        let state = self.shown(splices);
+        let fallback = || {
+            self.attempt.built.or_else(|| {
+                self.user_splice_ids()
+                    .into_iter()
+                    .rev()
+                    .find_map(|splice| splices.built(splice))
+            })
+        };
+        let built_amount = match state {
+            OnchainSendState::Signed(signed) => splices
+                .built_for_txid(signed.version.txid)
+                .or_else(fallback),
+            OnchainSendState::Failed(_) | OnchainSendState::Negotiating => fallback(),
+        }
+        .map(|built| built.amount);
         OnchainPayment {
             id,
             address: self.request.address.clone(),
             amount: self.request.amount,
+            built_amount,
             estimate: self.attempt.estimate,
             rate: self.rate(),
-            state: self.shown(splices),
+            state,
         }
     }
 
@@ -2419,6 +2454,7 @@ pub(crate) mod tests {
     ) -> Result<UserSpliceId, Existing> {
         let starting = SpliceSlot::default().start().await;
         let node = FakeNode::over(ldk.clone());
+        let amount = request.amount;
         let to = request.address.clone();
         let cleared = kv.clear_onchain_send(starting, id, request, node, patience());
         let cleared = match cleared.await {
@@ -2439,7 +2475,7 @@ pub(crate) mod tests {
             splice_out: SpliceOut {
                 target: (&usable_channel()).into(),
                 to,
-                amount: BUILT.amount,
+                amount,
                 rate: estimate,
             },
         };
@@ -3146,6 +3182,85 @@ pub(crate) mod tests {
             ..BUILT
         };
         assert_eq!(first.with_built(FIRST, later), None);
+    }
+
+    #[test]
+    fn payment_built_amount_comes_from_attempt_or_newest_listed_splice() {
+        let round_with = |user_splice_id, byte, amount_sats| Round {
+            user_splice_id: Some(user_splice_id),
+            version: version(byte),
+            built: Some(Built {
+                amount: Sat(amount_sats),
+                fee: Sat(700),
+            }),
+        };
+        let unbuilt = send(Recorded::Negotiating);
+        assert_eq!(unbuilt.payment(ID, &Splices::default()).built_amount, None);
+
+        let with_built = unbuilt.clone().with_built(FIRST, BUILT).unwrap();
+        let older_listed = Splices {
+            listed: vec![round_with(FIRST, 7, 42_000)],
+            ..Splices::default()
+        };
+        assert_eq!(
+            with_built.payment(ID, &Splices::default()).built_amount,
+            Some(BUILT.amount)
+        );
+        assert_eq!(
+            with_built.payment(ID, &older_listed).built_amount,
+            Some(BUILT.amount)
+        );
+
+        let retried_unbuilt = OnchainSend {
+            attempt: Attempt {
+                built: None,
+                ..retried().attempt
+            },
+            ..retried()
+        };
+        let both_listed = Splices {
+            listed: vec![
+                round_with(FIRST, 7, 41_000),
+                round_with(SECOND, 8, 42_000),
+                round_with(retried_unbuilt.attempt.user_splice_id, 9, 43_000),
+            ],
+            ..Splices::default()
+        };
+        assert_eq!(
+            retried_unbuilt.payment(ID, &both_listed).built_amount,
+            Some(Sat(43_000))
+        );
+
+        let only_replaced_listed = Splices {
+            listed: vec![round_with(FIRST, 7, 41_000), round_with(SECOND, 8, 42_000)],
+            ..Splices::default()
+        };
+        assert_eq!(
+            retried_unbuilt
+                .payment(ID, &only_replaced_listed)
+                .built_amount,
+            Some(Sat(42_000))
+        );
+
+        let replaced_signed_late = OnchainSend {
+            attempt: Attempt {
+                built: Some(BUILT),
+                ..retried().attempt
+            },
+            recorded: versions(&[7]),
+            ..retried()
+        };
+        let replaced_listed = Splices {
+            listed: vec![round_with(FIRST, 7, 41_000)],
+            rounds: vec![round(7, SIGNED)],
+            ..Splices::default()
+        };
+        assert_eq!(
+            replaced_signed_late
+                .payment(ID, &replaced_listed)
+                .built_amount,
+            Some(Sat(41_000))
+        );
     }
 
     #[test]

@@ -180,7 +180,6 @@ pub(super) enum WalletProblem {
     NoQuotes,
     NoSnapshot,
     NothingToSend,
-    OnchainAllUnsupported,
     OnchainAmountOverMaximum {
         max: Sat,
     },
@@ -270,7 +269,6 @@ impl WalletProblem {
             Self::NoQuotes => "no-quotes",
             Self::NoSnapshot => "no-snapshot",
             Self::NothingToSend => "nothing-to-send",
-            Self::OnchainAllUnsupported => "onchain-all-unsupported",
             Self::OnchainAmountOverMaximum { .. } => "amount-over-maximum",
             Self::OnchainOnly => "onchain-only",
             Self::OnchainPaymentBusy => "onchain-payment-busy",
@@ -332,7 +330,6 @@ impl WalletProblem {
             Self::NoQuotes => "The LSP sells no liquidity for now",
             Self::NoSnapshot => "No route without a snapshot of the network",
             Self::NothingToSend => "Nothing can be sent on chain at this fee rate",
-            Self::OnchainAllUnsupported => "Sending everything on chain is not supported yet",
             Self::OnchainAmountOverMaximum { .. } => {
                 "The amount is over what this wallet can send on chain at this fee rate"
             }
@@ -462,9 +459,6 @@ impl WalletProblem {
             }
             Self::NothingToSend => {
                 "The wallet cannot cover a dust-sized output and its fee at this rate."
-            }
-            Self::OnchainAllUnsupported => {
-                "Send an explicit `amount_msat`; `all: true` is not supported yet."
             }
             Self::OnchainAmountOverMaximum { .. } => {
                 "Send at most `max_msat` at this fee rate, or try a lower fee rate."
@@ -614,7 +608,6 @@ impl WalletProblem {
             | Self::NoQuotes
             | Self::NoSnapshot
             | Self::NothingToSend
-            | Self::OnchainAllUnsupported
             | Self::OnchainOnly
             | Self::OnchainPaymentBusy
             | Self::OnchainPaymentExists { .. }
@@ -743,7 +736,6 @@ impl WalletProblem {
             | Self::NoQuotes
             | Self::NoSnapshot
             | Self::NothingToSend
-            | Self::OnchainAllUnsupported
             | Self::OnchainAmountOverMaximum { .. }
             | Self::OnchainOnly
             | Self::OnchainPaymentBusy
@@ -1136,7 +1128,6 @@ fn onchain_send_problem(reason: &OnchainSendReason) -> WalletProblem {
         SettleError::Kv(_) => WalletProblem::RecordFailed,
     };
     match reason {
-        OnchainSendReason::AllUnsupported => WalletProblem::OnchainAllUnsupported,
         OnchainSendReason::BuiltUnrecorded(_) | OnchainSendReason::Unrecorded(_) => {
             WalletProblem::RecordFailed
         }
@@ -2131,6 +2122,7 @@ mod tests {
                 .unwrap()
                 .assume_checked(),
             amount: Amount::Exact(Msat(50_000_000).try_into().unwrap()),
+            built_amount: Some(Sat(50_000)),
             estimate: FeeRate::from_sat_per_kwu(500),
             rate: ResolvedRate::Estimate(FeeRate::from_sat_per_kwu(500)),
             state: OnchainSendState::Negotiating,
@@ -2231,5 +2223,19 @@ mod tests {
         assert_eq!(over.kind, "/problems/fee-rate-over-limit");
         assert_eq!(over.fields["estimate_sat_per_vb"], 30);
         assert_eq!(over.fields["limit_sat_per_vb"], 25);
+
+        let nothing = onchain_problem(
+            &OnchainSendReason::Refused(OnchainRefused::NothingToSend {
+                left_out: LeftOut {
+                    locked: Sat(0),
+                    unconfirmed: Sat(0),
+                },
+                rate: ResolvedRate::Estimate(FeeRate::from_sat_per_kwu(500)),
+            }),
+            ErrorKind::Rule,
+        )
+        .details();
+        assert_eq!(nothing.status, 422);
+        assert_eq!(nothing.kind, "/problems/nothing-to-send");
     }
 }

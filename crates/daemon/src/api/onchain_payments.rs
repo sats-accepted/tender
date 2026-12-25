@@ -130,7 +130,7 @@ fn parse_request(request: &NewOnchainPayment) -> Result<ParsedRequest, Problem> 
 
 fn onchain_payment_wire(payment: &OnchainPayment) -> OnchainPaymentResource {
     let amount_msat = match payment.amount {
-        Amount::All => None,
+        Amount::All => payment.built_amount.map(|sat| MsatString(Msat::from(sat))),
         Amount::Exact(exact) => Some(MsatString(Msat::from(exact.sat()))),
     };
     let base_rate = payment.rate.sat_per_vb().get();
@@ -403,6 +403,14 @@ mod tests {
                 below_estimate: true,
             })
         );
+        let all_parsed = parse_request(&NewOnchainPayment {
+            amount_msat: None,
+            all: true,
+            ..valid_request()
+        })
+        .ok()
+        .unwrap();
+        assert_eq!(all_parsed.amount, Amount::All);
     }
 
     fn payment(rate: ResolvedRate, state: OnchainSendState) -> serde_json::Value {
@@ -413,6 +421,7 @@ mod tests {
                 .unwrap()
                 .assume_checked(),
             amount: Amount::Exact(ExactAmount::try_from(Msat(50_000_000)).unwrap()),
+            built_amount: Some(Sat(50_000)),
             estimate: FeeRate::from_sat_per_kwu(500),
             rate,
             state,
@@ -506,6 +515,7 @@ mod tests {
                 .unwrap()
                 .assume_checked(),
             amount: Amount::Exact(ExactAmount::try_from(Msat(50_000_000)).unwrap()),
+            built_amount: Some(Sat(50_000)),
             estimate: FeeRate::from_sat_per_kwu(500),
             rate: ResolvedRate::Estimate(FeeRate::from_sat_per_kwu(500)),
             state: OnchainSendState::Negotiating,
@@ -523,5 +533,29 @@ mod tests {
             again_headers,
             [(LOCATION, format!("/onchain-payments/{id}"))]
         );
+    }
+
+    #[test]
+    fn onchain_payment_wire_maps_all_amount_from_built_amount() {
+        let payment = |built_amount| {
+            serde_json::to_value(onchain_payment_wire(&OnchainPayment {
+                id: OnchainSendId([0xab; 32]),
+                address: ADDRESS
+                    .parse::<Address<NetworkUnchecked>>()
+                    .unwrap()
+                    .assume_checked(),
+                amount: Amount::All,
+                built_amount,
+                estimate: FeeRate::from_sat_per_kwu(500),
+                rate: ResolvedRate::Estimate(FeeRate::from_sat_per_kwu(500)),
+                state: OnchainSendState::Negotiating,
+            }))
+            .unwrap()
+        };
+        let unbuilt = payment(None);
+        assert_eq!(unbuilt.get("amount_msat"), Some(&serde_json::Value::Null));
+
+        let built = payment(Some(Sat(48_500)));
+        assert_eq!(built["amount_msat"], "48500000");
     }
 }

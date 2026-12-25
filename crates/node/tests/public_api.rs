@@ -45,10 +45,10 @@ async fn send_on_chain(
     wallet: &Wallet,
     id: OnchainSendId,
     to: bitcoin::Address<bitcoin::address::NetworkUnchecked>,
-    amount: ExactAmount,
+    amount: Option<ExactAmount>,
     rate: SatPerVb,
-) -> Result<(ResolvedRate, Option<SignedSend<bitcoin::Txid>>), OnchainSendReason> {
-    let amount = OnchainAmount::Exact(amount);
+) -> Result<(Option<Sat>, ResolvedRate, Option<SignedSend<bitcoin::Txid>>), OnchainSendReason> {
+    let amount = amount.map_or(OnchainAmount::All, OnchainAmount::Exact);
     let named = NamedRate {
         rate,
         below_estimate: false,
@@ -63,6 +63,7 @@ async fn send_on_chain(
         ) => *existing,
         sent => sent?.1,
     };
+    let built_amount: Option<Sat> = payment.built_amount;
     let _failure: Option<OnchainSendFailure> = match payment.state {
         OnchainSendState::Failed(failure) => Some(failure),
         OnchainSendState::Negotiating | OnchainSendState::Signed(_) => None,
@@ -72,8 +73,8 @@ async fn send_on_chain(
         .map_err(OnchainSendError::into_reason)?
         .map(|sent| sent.state);
     Ok(match state {
-        Some(OnchainSendState::Signed(signed)) => (payment.rate, Some(signed)),
-        _ => (payment.rate, None),
+        Some(OnchainSendState::Signed(signed)) => (built_amount, payment.rate, Some(signed)),
+        _ => (built_amount, payment.rate, None),
     })
 }
 

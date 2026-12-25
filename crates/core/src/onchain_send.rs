@@ -97,6 +97,15 @@ pub enum Amount {
     Exact(ExactAmount),
 }
 
+impl fmt::Display for Amount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::All => f.write_str("all"),
+            Self::Exact(exact) => write!(f, "{}", exact.sat()),
+        }
+    }
+}
+
 /// An unspent output of the on-chain wallet.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Unspent {
@@ -546,6 +555,12 @@ mod tests {
                 Err(NotExactAmount::NotWholeSats(Msat(msat)))
             );
         }
+    }
+
+    #[test]
+    fn an_amount_displays_as_all_or_its_satoshis() {
+        assert_eq!(Amount::All.to_string(), "all");
+        assert_eq!(exactly(50_000).to_string(), "50000 sat");
     }
 
     #[test]

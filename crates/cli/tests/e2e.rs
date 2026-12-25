@@ -3718,3 +3718,275 @@ fn a_direct_send_is_refused_while_a_force_close_is_unresolved() -> Result<(), Bo
     )?;
     Ok(())
 }
+
+fn assert_onchain_refusal(
+    wallet: &Wallet,
+    body: &serde_json::Value,
+    expected_status: StatusCode,
+    expected_type: &str,
+) -> Result<serde_json::Value, Box<dyn Error>> {
+    let id = body
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| format!("refusal request has no id: {body}"))?;
+    let (status, location, problem) = wallet.api_post("/onchain-payments", body)?;
+    assert_eq!(status, expected_status, "{problem}");
+    assert_eq!(location, None);
+    assert_eq!(
+        problem.get("type").and_then(serde_json::Value::as_str),
+        Some(expected_type),
+        "{problem}"
+    );
+    let (get_status, _, _) = wallet.api(
+        Method::GET,
+        &format!("/onchain-payments/{id}"),
+        Bytes::new(),
+    )?;
+    assert_eq!(get_status, StatusCode::NOT_FOUND);
+    Ok(problem)
+}
+
+fn assert_onchain_rate_refusals(wallet: &Wallet, recipient: &str) -> Result<(), Box<dyn Error>> {
+    let over_limit = assert_onchain_refusal(
+        wallet,
+        &serde_json::json!({
+            "id": "61".repeat(32),
+            "address": recipient,
+            "amount_msat": "15000000",
+        }),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "/problems/fee-rate-over-limit",
+    )?;
+    assert_eq!(
+        over_limit
+            .get("estimate_sat_per_vb")
+            .and_then(serde_json::Value::as_u64),
+        Some(5),
+        "{over_limit}"
+    );
+    assert_eq!(
+        over_limit
+            .get("limit_sat_per_vb")
+            .and_then(serde_json::Value::as_u64),
+        Some(4),
+        "{over_limit}"
+    );
+
+    let below_est = assert_onchain_refusal(
+        wallet,
+        &serde_json::json!({
+            "id": "62".repeat(32),
+            "address": recipient,
+            "amount_msat": "15000000",
+            "fee_rate_sat_per_vb": 1,
+        }),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "/problems/fee-rate-below-estimate",
+    )?;
+    assert_eq!(
+        below_est
+            .get("fee_rate_sat_per_vb")
+            .and_then(serde_json::Value::as_u64),
+        Some(1),
+        "{below_est}"
+    );
+    assert_eq!(
+        below_est
+            .get("estimate_sat_per_vb")
+            .and_then(serde_json::Value::as_u64),
+        Some(5),
+        "{below_est}"
+    );
+    Ok(())
+}
+
+fn assert_onchain_amount_and_network_refusals(
+    wallet: &Wallet,
+    recipient: &str,
+) -> Result<u64, Box<dyn Error>> {
+    let over_max = assert_onchain_refusal(
+        wallet,
+        &serde_json::json!({
+            "id": "63".repeat(32),
+            "address": recipient,
+            "amount_msat": "100000000",
+            "fee_rate_sat_per_vb": 5,
+        }),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "/problems/amount-over-maximum",
+    )?;
+    let max_msat: u64 = over_max
+        .get("max_msat")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("missing max_msat")?
+        .parse()?;
+    assert!(
+        max_msat.is_multiple_of(1_000) && max_msat < 49_500_000,
+        "{over_max}"
+    );
+
+    let below_dust = assert_onchain_refusal(
+        wallet,
+        &serde_json::json!({
+            "id": "64".repeat(32),
+            "address": recipient,
+            "amount_msat": "100000",
+            "fee_rate_sat_per_vb": 5,
+        }),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "/problems/amount-below-dust",
+    )?;
+    assert_eq!(
+        below_dust
+            .get("amount_msat")
+            .and_then(serde_json::Value::as_str),
+        Some("100000")
+    );
+    assert_eq!(
+        below_dust
+            .get("limit_msat")
+            .and_then(serde_json::Value::as_str),
+        Some("294000")
+    );
+
+    assert_onchain_refusal(
+        wallet,
+        &serde_json::json!({
+            "id": "65".repeat(32),
+            "address": recipient,
+            "amount_msat": "1000500",
+            "fee_rate_sat_per_vb": 5,
+        }),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "/problems/amount-not-whole-satoshis",
+    )?;
+
+    let wrong_net = assert_onchain_refusal(
+        wallet,
+        &serde_json::json!({
+            "id": "66".repeat(32),
+            "address": "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+            "amount_msat": "15000000",
+            "fee_rate_sat_per_vb": 5,
+        }),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "/problems/other-network",
+    )?;
+    assert_eq!(
+        wrong_net
+            .get("wallet_network")
+            .and_then(serde_json::Value::as_str),
+        Some("regtest")
+    );
+    assert_eq!(
+        wrong_net.get("address").and_then(serde_json::Value::as_str),
+        Some("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4")
+    );
+    Ok(max_msat)
+}
+
+#[test]
+#[ignore = "needs Docker and just images; run with just e2e"]
+fn a_send_while_a_splice_confirms_is_refused() -> Result<(), Box<dyn Error>> {
+    let (project, lsp_id) = connected()?;
+    project.settle_fee_estimate(5)?;
+    project.serve_gossip(&lsp_id)?;
+    let rgs_url = format!("http://{}", project.port("rgs", 8080)?);
+    let wallet = Wallet::new(
+        &project,
+        &lsp_id,
+        &rgs_url,
+        &[("TENDER_MAX_ONCHAIN_FEE_RATE_SAT_PER_VB", "4")],
+    )?;
+    assert_eq!(receive(&wallet, &project, FIRST_MSAT)?, FIRST_RECEIVED);
+    project.mine(1)?;
+    lsp_at_tip(&project)?;
+    let opened_txid = funding_txid(&the_channel(&project)?)?.to_string();
+    let recipient = new_harness_address(&project)?;
+    let mut events = wallet.subscribe()?;
+
+    assert_onchain_rate_refusals(&wallet, &recipient)?;
+    let max_msat = assert_onchain_amount_and_network_refusals(&wallet, &recipient)?;
+
+    let out = wallet.run(&[
+        "pay",
+        &recipient,
+        "15000000",
+        "--fee-rate",
+        "1",
+        "--below-estimate",
+    ])?;
+    let (id1, txid1) = parse_onchain_pay_output(&out)?;
+    let path1 = format!("/onchain-payments/{id1}");
+    wait_for_onchain_event(
+        &mut events,
+        &wallet,
+        tender_api::EVENT_ONCHAIN_PAYMENT_CONFIRMING,
+        &path1,
+    )?;
+    let confirming1: tender_api::OnchainPayment = wallet.api_get(&path1)?;
+    assert_eq!(confirming1.fee_rate_sat_per_vb, 1, "{confirming1:?}");
+    assert_eq!(confirming1.estimate_sat_per_vb, 5, "{confirming1:?}");
+
+    let recipient2 = new_harness_address(&project)?;
+    let id2 = "67".repeat(32);
+    let unlocked = assert_onchain_refusal(
+        &wallet,
+        &serde_json::json!({
+            "id": id2,
+            "address": recipient2,
+            "amount_msat": "10000000",
+            "fee_rate_sat_per_vb": 5,
+        }),
+        StatusCode::CONFLICT,
+        "/problems/splice-unlocked",
+    )?;
+    assert_eq!(unlocked["txid"], txid1.as_str(), "{unlocked}");
+    assert_eq!(unlocked["confirmations"], 0, "{unlocked}");
+
+    assert_eq!(wait_for_mempool_tx(&project, &opened_txid)?, txid1);
+    project.mine(1)?;
+    lsp_at_tip(&project)?;
+    wait_for_onchain_event(
+        &mut events,
+        &wallet,
+        tender_api::EVENT_ONCHAIN_PAYMENT_CONFIRMED,
+        &path1,
+    )?;
+    wait_for_splice_locked(&project, &wallet, &opened_txid, &txid1)?;
+
+    let out2 = wallet.run(&[
+        "pay",
+        &recipient2,
+        "10000000",
+        "--fee-rate",
+        "5",
+        "--id",
+        &id2,
+    ])?;
+    let (got_id2, txid2) = parse_onchain_pay_output(&out2)?;
+    assert_eq!(got_id2, id2);
+    let path2 = format!("/onchain-payments/{id2}");
+    wait_for_onchain_event(
+        &mut events,
+        &wallet,
+        tender_api::EVENT_ONCHAIN_PAYMENT_CONFIRMING,
+        &path2,
+    )?;
+    let confirming2: tender_api::OnchainPayment = wallet.api_get(&path2)?;
+    let fee2 = known_fee_msat(&confirming2)?;
+    assert_eq!(max_msat, 49_500_000 - fee2, "{confirming2:?}");
+    assert_eq!(wait_for_mempool_tx(&project, &txid1)?, txid2);
+    project.mine(1)?;
+    lsp_at_tip(&project)?;
+    wait_for_onchain_event(
+        &mut events,
+        &wallet,
+        tender_api::EVENT_ONCHAIN_PAYMENT_CONFIRMED,
+        &path2,
+    )?;
+    wait_for_splice_locked(&project, &wallet, &txid1, &txid2)?;
+    assert_eq!(received_confirmed_btc(&project, &recipient)?, "0.00015000");
+    assert_eq!(received_confirmed_btc(&project, &recipient2)?, "0.00010000");
+    Ok(())
+}

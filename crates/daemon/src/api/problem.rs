@@ -2268,6 +2268,63 @@ mod tests {
     }
 
     #[test]
+    fn onchain_send_splice_unlocked_and_wrong_network_refusals() {
+        use tender_core::balance::SignedSplice;
+        use tender_core::receive::UnlockedSplice;
+        use tender_node::bitcoin::address::NetworkUnchecked;
+        use tender_node::bitcoin::hashes::Hash as _;
+        use tender_node::bitcoin::{Address, Txid};
+
+        let negotiating = onchain_problem(
+            &OnchainSendReason::Refused(OnchainRefused::SpliceUnlocked(
+                UnlockedSplice::Negotiating,
+            )),
+            ErrorKind::State,
+        )
+        .details();
+        assert_eq!(negotiating.status, 409);
+        assert_eq!(negotiating.kind, "/problems/splice-unlocked");
+        assert!(negotiating.fields.is_empty(), "{negotiating:?}");
+        assert!(negotiating.detail.contains("being negotiated"));
+
+        let txid = Txid::from_byte_array([0xcd; 32]);
+        let signed = onchain_problem(
+            &OnchainSendReason::Refused(OnchainRefused::SpliceUnlocked(UnlockedSplice::Signed(
+                SignedSplice {
+                    txid,
+                    confirmations: 2,
+                },
+            ))),
+            ErrorKind::State,
+        )
+        .details();
+        assert_eq!(signed.status, 409);
+        assert_eq!(signed.kind, "/problems/splice-unlocked");
+        assert_eq!(signed.fields["txid"], txid.to_string());
+        assert_eq!(signed.fields["confirmations"], 2);
+
+        let mainnet_str = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
+        let mainnet: Address<NetworkUnchecked> = mainnet_str.parse().unwrap();
+        let source = mainnet
+            .clone()
+            .require_network(tender_node::bitcoin::Network::Regtest)
+            .unwrap_err();
+        let wrong_net = onchain_problem(
+            &OnchainSendReason::OtherNetwork {
+                address: Box::new(mainnet),
+                network: Network::Regtest,
+                source,
+            },
+            ErrorKind::Rule,
+        )
+        .details();
+        assert_eq!(wrong_net.status, 422);
+        assert_eq!(wrong_net.kind, "/problems/other-network");
+        assert_eq!(wrong_net.fields["wallet_network"], "regtest");
+        assert_eq!(wrong_net.fields["address"], mainnet_str);
+    }
+
+    #[test]
     fn direct_onchain_send_errors_map_to_expected_problems() {
         use tender_core::fee_rate::ResolvedRate;
 

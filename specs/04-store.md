@@ -231,8 +231,10 @@ existing state (which would trigger an LSP force-close, spec 02).
       (`4`, `network`).
 - Any wallet record with version byte `0`, malformed bytes, or version byte
   greater than known is undecodable: reading that resource answers `500` naming
-  record and version; startup repair and event handling never overwrite or
-  delete it.
+  record and version (and a collection read carries that `500` in the entry's
+  `problem` while serving the rest of the page); startup repair and event
+  handling never overwrite or delete it. Keys in `tender / invoices` are never
+  removed.
 - `schema_version` moves when an older build would act wrongly on the store.
   A record's version byte covers the rest: a change an older build can pass
   over, at a cost named in Failure Modes, raises that namespace's version
@@ -470,8 +472,14 @@ uphold:
    bytes), empty `primary` implies empty `secondary`, `tender` isolated from
    LDK, missing keys return `ErrorKind::NotFound`, unknown namespaces list
    empty.
-6. **Stable pagination across updates**: `list_paginated` orders newest-first
-   by creation order and keeps position unchanged across value updates.
+6. **Stable pagination across updates**: `list_paginated` returns at most 50
+   keys per page, orders newest-first by creation order, and keeps position
+   unchanged across value updates. Returned tokens remain valid across restarts
+   and after any key is removed, including the key the token was made from. A
+   token the store cannot parse is refused with `ErrorKind::InvalidInput`, and
+   a stored value that cannot be decrypted or decoded returns
+   `ErrorKind::InvalidData` (distinct from outages). `tender / invoices` keys
+   are never removed.
 7. **Confidentiality and integrity at rest**: local files mode `0600` in a
    `0700` dir; remote stores encrypt both keys and values client-side with
    seed-derived authenticated encryption binding each ciphertext to its key as
@@ -544,7 +552,7 @@ LDK Node fork patches required by this spec (each offered upstream):
 | Event-loop write or `event_handled` persistence fails | Event loop stops and `/events` answers `503` naming record (spec 01). Serialized `EventQueue` replays pre-commit failures; lost remote reply after commit may already be acked; Tender is safe under both via persist-before-ack and idempotent handlers | Unaffected (shared-backend row applies if backend is down) |
 | Batch expiry check or `open_invoices/<h>` removal fails in event loop | Zero `InvoiceExpired` emitted and event loop stops (`/events` `503`): evaluation or removal errors report `Unhandled::Expiry` naming the unresolved `payment_hashes`; join failure reports `Unhandled::ExpiryUnfinished` naming the full `due` slice. Already-removed items still read `paid`/`expired`; remaining entries re-evaluate on next startup repair (retaining corrupt, `ClaimInProgress`, and clock-rolled-back `Open`); subscribers re-read on stream end (spec 01) | Unaffected (shared-backend row applies if backend is down) |
 | Accepted inbound claim in flight (between pre-`claim_funds` barrier, `claim_funds`, `PaymentClaimed`/`ReplayEvent`, and `payments` update to `Succeeded`, including across restarts) | `Node::inbound_payment_by_hash` returns `ClaimInProgress`: `GET /invoices/{payment_hash}` answers `503` (never `expired`) and expiry/repair defer until `Succeeded` (or `ChannelManager` proves no HTLC/`PaymentClaimed` remains after a pre-`claim_funds` crash) | Unaffected; never flips `expired` to `paid` |
-| Single wallet record has version `0`, malformed bytes, or unknown future version | Reading that resource answers `500` naming record and version; startup repair leaves it untouched; start, event loop and `/balance` pass over it; `onchain_payments/<id>` retry/bump answer `500` (spec 01, spec 03) | Custody unaffected; open-invoice payments still claim |
+| Single wallet record has version `0`, malformed bytes, or unknown future version | Reading that resource answers `500` naming record and version; collection reads carry that `500` in that entry's `problem` while serving the rest of the page; startup repair leaves it untouched; start, event loop and `/balance` pass over it; `onchain_payments/<id>` retry/bump answer `500` (spec 01, spec 03) | Custody unaffected; open-invoice payments still claim |
 | An older build opens a store holding `open_invoices` rows of version `2` | It passes them over: no `invoice_expired` for those invoices, and each row stays until its invoice is paid or a newer build expires it | Unaffected; payments to them still claim |
 | A build on an older schema (`1`, `2` or `3`) opens a store a newer build has started on | Start refused naming both schema versions, whether or not the store holds a send on chain; there is no way back to the older build | Unaffected; nothing moved |
 | Send failure record cannot be removed before retry | Retry answers `500` naming record and is not sent (spec 01) | Unaffected; nothing moved |
@@ -882,6 +890,30 @@ Rust `std` from `rustc 1.99.1` (`58cf8f9c3`, 2026-10-13).
   failed batch is rolled back and logged, and its keys stay. Dropping the
   store drops the queued removals and waits for the operation that holds the
   connection (`:274`). `TestSyncStore` no longer passes the flag on.
+- **Pagination tokens and `InvalidData` / `InvalidInput`** (read 2026-12-25):
+  - `rust-lightning` `b050555cf` (`lightning/src/util/persist.rs:379-396,
+    435-458`): `PageToken` wraps a `String` scoped to one
+    `(primary_namespace, secondary_namespace)` pair; the trait promises only
+    reverse creation order and tokens valid "within a reasonable timeframe"
+    across deleted entries, not across restarts.
+  - LDK Node `4cd3712` `SqliteStore` (`src/io/sqlite_store/mod.rs:52,
+    550-569, 651-658, 922-1024`): `PAGE_SIZE = 50`; `sort_order` initializes to
+    `MAX(sort_order) + 1` on open; upserts update only `value` and preserve
+    `sort_order`; tokens are `last_sort_order.to_string()` (decimal `i64`),
+    queried with `sort_order < :token_sort_order ORDER BY sort_order DESC, key
+    ASC LIMIT 51`; unparseable tokens return `io::ErrorKind::InvalidInput`.
+  - LDK Node `4cd3712` `VssStore` (`src/io/vss_store.rs:78, 530-551, 554-590,
+    698-725`): `PAGE_SIZE = 50`; `list_keys` maps
+    `VssError::InvalidRequestError` (when a token was supplied) to
+    `io::ErrorKind::InvalidInput` and filters empty `next_page_token` to
+    `None`; `read_internal` maps `Storable::decode` failures to
+    `io::ErrorKind::InvalidData`.
+  - `vss-server` `4063706` (`impls/src/postgres/sql/v0_create_vss_db.sql:9`,
+    `impls/src/postgres_store.rs:39-57, 391-397, 689-735`): `sort_order` is
+    `BIGSERIAL NOT NULL UNIQUE`, untouched by upsert;
+    `LIST_KEY_VERSIONS_MAX_PAGE_SIZE = 100`; tokens are `sort_order.to_string()`
+    and `decode_page_token` rejects non-integers or negative values with
+    `VssError::InvalidRequestError`.
 
 ## Open Questions
 
@@ -898,7 +930,9 @@ Rust `std` from `rustc 1.99.1` (`58cf8f9c3`, 2026-10-13).
 - **Migrating between store backends.** Moving an existing wallet between
   SQLite and VSS (or another `PaginatedKVStore`) is not specified.
   `MigratableKVStore::list_all_keys` covers LDK's namespaces and `tender`, so
-  an offline migration command can copy every key once needed.
+  an offline migration command can copy every key once needed. Copying keys
+  replaces creation order with copy order and invalidates existing list
+  cursors.
 - **Whether to persist `network_graph` and `bdk_wallet` to the store.** An RGS
   sync at start may be fast enough to skip persisting `network_graph`, while
   persisting `bdk_wallet` likely avoids a long on-chain rescan at the cost of

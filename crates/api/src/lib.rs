@@ -287,6 +287,32 @@ pub struct Invoice {
     pub failure: Option<Failure>,
 }
 
+/// One entry in a page of invoices: either the invoice or a problem reading it (spec 01, The API).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(untagged)]
+pub enum InvoiceEntry {
+    Invoice {
+        path: String,
+        created_at: String,
+        invoice: Box<Invoice>,
+    },
+    Problem {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        created_at: Option<String>,
+        problem: Box<ProblemDetails>,
+    },
+}
+
+/// One page of invoices, newest first by creation order (spec 01, The API).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct Invoices {
+    pub entries: Vec<InvoiceEntry>,
+    pub next: Option<String>,
+}
+
 /// A send to make.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -781,5 +807,73 @@ mod tests {
         }))
         .unwrap_err();
         assert!(refused.to_string().contains("unknown field `extra`"));
+    }
+
+    #[test]
+    fn invoices_page_round_trips_invoice_and_problem_entries() {
+        let invoice = Invoice {
+            payment_hash: "ab".repeat(32),
+            bolt11: "lnbcrt1qqq".to_string(),
+            qr: "bitcoin:?lightning=LNBCRT1QQQ".to_string(),
+            amount_msat: Some(MsatString(Msat(1_000))),
+            description: "coffee".to_string(),
+            expires_at: Some("2026-12-25T15:00:00Z".to_string()),
+            state: InvoiceState::Open,
+            received_msat: None,
+            withheld_msat: None,
+            lsp_fee_msat: None,
+            failure: None,
+        };
+        let problem = ProblemDetails {
+            kind: "/problems/invoice-unreadable".to_string(),
+            title: "The invoice cannot be read".to_string(),
+            status: 500,
+            detail: "Check the store.".to_string(),
+            causes: vec!["corrupt".to_string()],
+            fields: Map::new(),
+        };
+        let page = Invoices {
+            entries: vec![
+                InvoiceEntry::Invoice {
+                    path: format!("/invoices/{}", "ab".repeat(32)),
+                    created_at: "2026-12-25T14:00:00Z".to_string(),
+                    invoice: Box::new(invoice),
+                },
+                InvoiceEntry::Problem {
+                    path: Some(format!("/invoices/{}", "cd".repeat(32))),
+                    created_at: None,
+                    problem: Box::new(problem.clone()),
+                },
+                InvoiceEntry::Problem {
+                    path: None,
+                    created_at: None,
+                    problem: Box::new(problem),
+                },
+            ],
+            next: Some("invoices.3132".to_string()),
+        };
+        let encoded = serde_json::to_value(&page).unwrap();
+        assert_eq!(encoded["entries"][0]["created_at"], "2026-12-25T14:00:00Z");
+        assert!(encoded["entries"][0].get("invoice").is_some());
+        assert_eq!(encoded["entries"][1]["created_at"], Value::Null);
+        assert_eq!(
+            encoded["entries"][1]["path"],
+            format!("/invoices/{}", "cd".repeat(32))
+        );
+        assert!(encoded["entries"][2].get("path").is_none());
+        assert_eq!(encoded["entries"][2]["created_at"], Value::Null);
+        assert_eq!(encoded["next"], "invoices.3132");
+        assert_eq!(serde_json::from_value::<Invoices>(encoded).unwrap(), page);
+
+        let last = Invoices {
+            entries: Vec::new(),
+            next: None,
+        };
+        let last_encoded = serde_json::to_value(&last).unwrap();
+        assert_eq!(last_encoded["next"], Value::Null);
+        assert_eq!(
+            serde_json::from_value::<Invoices>(last_encoded).unwrap(),
+            last
+        );
     }
 }

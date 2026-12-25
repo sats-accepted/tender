@@ -40,7 +40,10 @@ pub use balance::{BalanceError, BalanceReport, WalletSyncTimes};
 pub use channels::{Channel, ChannelState, ChannelsError, Commitments, Funding};
 pub use follow::{FollowError, InvoiceEnd, SendEnd};
 use hand_off::HandOffs;
-pub use invoices::{Invoice, InvoiceError, InvoiceState, RecordError, RepairError};
+pub use invoices::{
+    InvalidCursorCause, Invoice, InvoiceEntry, InvoiceEntryError, InvoiceError, InvoicePage,
+    InvoiceState, InvoicesError, PageNext, RecordError, RepairError,
+};
 pub use kv::{KvError, KvOperation, RecordDecodeError, WipeEvidence};
 use kv::{KvStore, SharedStore};
 pub use ldk_node::bitcoin::secp256k1::PublicKey;
@@ -91,6 +94,7 @@ pub use store_mode::{StoreBackend, StoreModeError, StoreModeParseError, StoreMod
 pub use tender_core::amount::{Msat, NotMsat, Ppm, Sat};
 pub use tender_core::balance::{Balance, PendingPart, SignedSplice};
 pub use tender_core::closing::Unlocks;
+pub use tender_core::cursor::{CursorError, InvoiceCursor};
 pub use tender_core::error::ErrorKind;
 pub use tender_core::fee_limit::{MaxLiquidityFee, MaxRoutingFee};
 pub use tender_core::fee_rate::{

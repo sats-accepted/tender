@@ -5,24 +5,76 @@ use std::num::NonZeroU64;
 
 use tender_node::{
     Balance, BalanceReport, BarkAddress, Bolt11Invoice, BuildError, BumpOnchainError,
-    BumpOnchainReason, CashuRequest, Channel, ChannelId, CreationError, Currency,
+    BumpOnchainReason, CashuRequest, Channel, ChannelId, CreationError, Currency, CursorError,
     DEFAULT_EXPIRY_SECS, DecodeError, DepositConfirmation, DuplicateSend, EntropyError, ErrorKind,
     EsploraLimits, EsploraSyncConcurrency, EsploraUrl, ExactAmount, FailStop, FailStopCause,
-    FailStopOperation, FailStopRecord, FailedBack, FeeRate, Found, HeldCoin, HeldPart, Invoice,
-    InvoiceCurrency, InvoiceEnd, InvoiceError, InvoiceState, LockReport, LockReportError,
-    LogFilePath, LogLevel, LogSink, LostLockRecord, Lsp, Malformed, MaxLiquidityFee,
-    MaxOnchainFeeRate, MaxRoutingFee, MaxSpliceInFeeShare, Method, Mnemonic, Msat, NamedRate,
-    Network, NetworkGraphCapacity, NodeEntropy, NodeError, NotExactAmount, NotFailedBack, NotMsat,
-    NotNetwork, OnchainAmount, OnchainPayment, OnchainRefused, OnchainSendError,
-    OnchainSendFailure, OnchainSendId, OnchainSendReason, OnchainSendState, OnchainSyncInterval,
-    Paid, ParseInvoiceError, ParseOrSemanticError, ParserContract, PayError, Payable, Payment,
-    PaymentHash, PaymentId, PaymentSizes, PendingPart, Ppm, PublicKey, QuoteRefusal, RateRefused,
-    Receivable, ReceiveError, RecordDecodeError, Refusal, ResolvedRate, RetrySet, RgsTimeout,
-    RgsUrl, Sat, SatPerVb, ScanError, SendEnd, SendState, Settings, SignedSend, SignedSplice,
-    SocketAddress, SocketAddressParseError, SpliceInError, SpliceInFailure, StartError,
-    StuckSendAfter, ToSelfDelay, TxPrevoutBudget, Unlocks, VssStoreId, VssStoreIdError, Wallet,
-    WalletEvent, WalletSyncTimes, address_qr, bip39, bitcoin, ldk_network, receive_qr,
+    FailStopOperation, FailStopRecord, FailedBack, FeeRate, Found, HeldCoin, HeldPart,
+    InvalidCursorCause, Invoice, InvoiceCurrency, InvoiceCursor, InvoiceEnd, InvoiceEntry,
+    InvoiceEntryError, InvoiceError, InvoicePage, InvoiceState, InvoicesError, LockReport,
+    LockReportError, LogFilePath, LogLevel, LogSink, LostLockRecord, Lsp, Malformed,
+    MaxLiquidityFee, MaxOnchainFeeRate, MaxRoutingFee, MaxSpliceInFeeShare, Method, Mnemonic, Msat,
+    NamedRate, Network, NetworkGraphCapacity, NodeEntropy, NodeError, NotExactAmount,
+    NotFailedBack, NotMsat, NotNetwork, OnchainAmount, OnchainPayment, OnchainRefused,
+    OnchainSendError, OnchainSendFailure, OnchainSendId, OnchainSendReason, OnchainSendState,
+    OnchainSyncInterval, PageNext, Paid, ParseInvoiceError, ParseOrSemanticError, ParserContract,
+    PayError, Payable, Payment, PaymentHash, PaymentId, PaymentSizes, PendingPart, Ppm, PublicKey,
+    QuoteRefusal, RateRefused, Receivable, ReceiveError, RecordDecodeError, Refusal, ResolvedRate,
+    RetrySet, RgsTimeout, RgsUrl, Sat, SatPerVb, ScanError, SendEnd, SendState, Settings,
+    SignedSend, SignedSplice, SocketAddress, SocketAddressParseError, SpliceInError,
+    SpliceInFailure, StartError, StuckSendAfter, ToSelfDelay, TxPrevoutBudget, Unlocks, VssStoreId,
+    VssStoreIdError, Wallet, WalletEvent, WalletSyncTimes, address_qr, bip39, bitcoin, ldk_network,
+    receive_qr,
 };
+
+async fn list_invoices(
+    wallet: &Wallet,
+    cursor: Option<InvoiceCursor>,
+) -> Result<(Option<InvoiceCursor>, Vec<Option<Invoice>>), InvoicesError> {
+    let page: InvoicePage = wallet.invoices(cursor).await?;
+    let next = page.next;
+    let items = page
+        .entries
+        .into_iter()
+        .map(|entry| match entry {
+            InvoiceEntry::Invoice { invoice, .. } => Some(invoice),
+            InvoiceEntry::Problem { error, .. } => {
+                let _: ErrorKind = error.kind();
+                None
+            }
+        })
+        .collect();
+    Ok((next, items))
+}
+
+fn match_invoices_error(error: &InvoicesError) -> Option<PageNext<'_>> {
+    match error {
+        InvoicesError::InvalidCursor { source, .. } => {
+            let _ = match source {
+                InvalidCursorCause::NotUtf8(_) => true,
+                InvalidCursorCause::Rejected(_) => false,
+            };
+        }
+        InvoicesError::Clock { .. }
+        | InvoicesError::Kv { .. }
+        | InvoicesError::List { .. }
+        | InvoicesError::NotRunning { .. }
+        | InvoicesError::Payments { .. }
+        | InvoicesError::Shutdown { .. } => {}
+    }
+    error.next()
+}
+
+fn match_invoice_entry_error(error: &InvoiceEntryError) -> ErrorKind {
+    match error {
+        InvoiceEntryError::ClaimInProgress { .. }
+        | InvoiceEntryError::CorruptPaymentRecord { .. }
+        | InvoiceEntryError::CorruptRecord(_)
+        | InvoiceEntryError::InvalidKey { .. }
+        | InvoiceEntryError::MissingRecord { .. }
+        | InvoiceEntryError::UnreadableValue(_)
+        | InvoiceEntryError::Unrecorded { .. } => error.kind(),
+    }
+}
 
 fn receivable_fee(receivable: &Receivable) -> (PaymentHash, Msat) {
     (receivable.invoice.payment_hash(), receivable.lsp_fee)
@@ -308,6 +360,12 @@ fn settings_and_public_api_types_are_accessible_from_tender_node_alone() {
         "not-an-address".parse::<SocketAddress>().unwrap_err();
     let _ = receivable_fee as fn(&Receivable) -> (PaymentHash, Msat);
     let _ = lock_parts;
+    let _ = (
+        list_invoices,
+        match_invoices_error,
+        match_invoice_entry_error,
+    );
+    let _ = "invoices.".parse::<InvoiceCursor>().unwrap_err() as CursorError;
     let _ = (send_on_chain, onchain_refusal);
     assert_eq!(ExactAmount::try_from(Msat(0)), Err(NotExactAmount::Zero));
     let _ = payable_parts as fn(&Payable) -> (&str, &Bolt11Invoice, PaymentHash, Vec<PaymentHash>);

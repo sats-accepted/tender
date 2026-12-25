@@ -24,9 +24,10 @@ use tender_core::to_self_delay::ToSelfDelay;
 use tender_node::bitcoin::Txid;
 use tender_node::{
     AddressError, BalanceError, BumpOnchainError, BumpOnchainReason, ChannelsError, Found,
-    InvoiceError, Method, OnchainRefused, OnchainSendError, OnchainSendId, OnchainSendReason,
-    OnchainSendState, ParseInvoiceError, PayError, PaymentHash, RateRefused, ReceiveError,
-    ScanError, SettleError, SignedSplice, UnlockedSplice,
+    InvoiceCursor, InvoiceEntryError, InvoiceError, InvoicesError, Method, OnchainRefused,
+    OnchainSendError, OnchainSendId, OnchainSendReason, OnchainSendState, PageNext,
+    ParseInvoiceError, PayError, PaymentHash, RateRefused, ReceiveError, ScanError, SettleError,
+    SignedSplice, UnlockedSplice,
 };
 
 /// Maps the library's failure kind to its HTTP status.
@@ -46,8 +47,10 @@ pub(super) enum HttpProblem {
     BodyNotJson,
     BodyTooLarge,
     InstructionsInconsistent,
+    InvalidCursor,
     InvoiceUnparseable,
     MalformedBody,
+    MalformedQuery,
     MethodNotAllowed,
     NotFound,
 }
@@ -57,8 +60,10 @@ impl HttpProblem {
         match self {
             Self::AddressUnparseable
             | Self::InstructionsInconsistent
+            | Self::InvalidCursor
             | Self::InvoiceUnparseable
-            | Self::MalformedBody => StatusCode::BAD_REQUEST,
+            | Self::MalformedBody
+            | Self::MalformedQuery => StatusCode::BAD_REQUEST,
             Self::BodyNotJson => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             Self::BodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
@@ -72,8 +77,10 @@ impl HttpProblem {
             Self::BodyNotJson => "body-not-json",
             Self::BodyTooLarge => "body-too-large",
             Self::InstructionsInconsistent => "instructions-inconsistent",
+            Self::InvalidCursor => "invalid-cursor",
             Self::InvoiceUnparseable => "invoice-unparseable",
             Self::MalformedBody => "malformed-body",
+            Self::MalformedQuery => "malformed-query",
             Self::MethodNotAllowed => "method-not-allowed",
             Self::NotFound => "not-found",
         }
@@ -85,8 +92,10 @@ impl HttpProblem {
             Self::BodyNotJson => "The body is not JSON",
             Self::BodyTooLarge => "The body is too large",
             Self::InstructionsInconsistent => "The payment methods disagree",
+            Self::InvalidCursor => "The cursor is invalid",
             Self::InvoiceUnparseable => "The invoice does not parse",
             Self::MalformedBody => "The body does not fit the request",
+            Self::MalformedQuery => "The query string is invalid",
             Self::MethodNotAllowed => "Method not allowed",
             Self::NotFound => "No such resource",
         }
@@ -103,11 +112,18 @@ impl HttpProblem {
                 "The payment methods in `bolt11` disagree, such as on the amount; its causes say \
                  how. Ask the payee for a BOLT11 invoice."
             }
+            Self::InvalidCursor => {
+                "Pass the opaque cursor returned in `next`, or omit `cursor` to start from the \
+                 first page."
+            }
             Self::InvoiceUnparseable => {
                 "Send a BOLT11 invoice in `bolt11`: bare, behind `lightning:`, or in a BIP 321 \
                  `bitcoin:` URI. Its causes say what is wrong."
             }
             Self::MalformedBody => "Fix the body as its causes say; /openapi.json describes it.",
+            Self::MalformedQuery => {
+                "Fix the query parameters as its causes say; /openapi.json describes them."
+            }
             Self::MethodNotAllowed => {
                 "This resource takes only the methods its Allow header lists."
             }
@@ -963,10 +979,17 @@ impl Kind {
     }
 }
 
+enum ProblemNext {
+    Cursor(String),
+    LastPage,
+}
+
 /// An error the API answers with: its kind and every cause it carries.
 pub(super) struct Problem {
     kind: Kind,
     causes: Vec<String>,
+    /// Present only on page failures after listing succeeded.
+    next: Option<Box<ProblemNext>>,
 }
 
 impl Problem {
@@ -974,7 +997,15 @@ impl Problem {
         Self {
             kind,
             causes: error.map(chain).unwrap_or_default(),
+            next: None,
         }
+    }
+
+    fn with_next(mut self, next: Option<&InvoiceCursor>) -> Self {
+        self.next = Some(Box::new(next.map_or(ProblemNext::LastPage, |cursor| {
+            ProblemNext::Cursor(cursor.to_string())
+        })));
+        self
     }
 
     pub(super) fn http(kind: HttpProblem) -> Self {
@@ -995,13 +1026,21 @@ impl Problem {
     }
 
     pub(super) fn details(self) -> ProblemDetails {
+        let mut fields = self.kind.fields();
+        if let Some(next) = self.next {
+            let value = match *next {
+                ProblemNext::Cursor(cursor) => Value::String(cursor),
+                ProblemNext::LastPage => Value::Null,
+            };
+            fields.insert("next".to_string(), value);
+        }
         ProblemDetails {
             kind: format!("{PROBLEM_PREFIX}{}", self.kind.slug()),
             title: self.kind.title().to_string(),
             status: self.kind.status().as_u16(),
             detail: self.kind.detail().to_string(),
             causes: self.causes,
-            fields: self.kind.fields(),
+            fields,
         }
     }
 }
@@ -1066,6 +1105,49 @@ impl From<InvoiceError> for Problem {
             }
         };
         Self::wallet(problem, error.kind(), &error)
+    }
+}
+
+impl From<InvoiceEntryError> for Problem {
+    fn from(error: InvoiceEntryError) -> Self {
+        let problem = match &error {
+            InvoiceEntryError::ClaimInProgress { .. } => WalletProblem::ClaimInProgress,
+            InvoiceEntryError::CorruptPaymentRecord { .. }
+            | InvoiceEntryError::Unrecorded { .. } => WalletProblem::PaymentsUnreadable,
+            InvoiceEntryError::CorruptRecord(_)
+            | InvoiceEntryError::InvalidKey { .. }
+            | InvoiceEntryError::MissingRecord { .. }
+            | InvoiceEntryError::UnreadableValue(_) => WalletProblem::InvoiceUnreadable,
+        };
+        Self::wallet(problem, error.kind(), &error)
+    }
+}
+
+impl From<InvoicesError> for Problem {
+    fn from(error: InvoicesError) -> Self {
+        let kind = error.kind();
+        let problem = match &error {
+            InvoicesError::Clock { .. } => {
+                Self::wallet(WalletProblem::ClockBeforeEpoch, kind, &error)
+            }
+            InvoicesError::InvalidCursor { .. } => {
+                Self::http_because(HttpProblem::InvalidCursor, &error)
+            }
+            InvoicesError::Kv { .. } | InvoicesError::List { .. } => {
+                Self::wallet(WalletProblem::InvoiceUnreadable, kind, &error)
+            }
+            InvoicesError::NotRunning { .. } | InvoicesError::Shutdown { .. } => {
+                Self::wallet(WalletProblem::Stopping, kind, &error)
+            }
+            InvoicesError::Payments { .. } => {
+                Self::wallet(WalletProblem::PaymentsUnreadable, kind, &error)
+            }
+        };
+        match error.next() {
+            None => problem,
+            Some(PageNext::Cursor(cursor)) => problem.with_next(Some(cursor)),
+            Some(PageNext::LastPage) => problem.with_next(None),
+        }
     }
 }
 
@@ -1841,6 +1923,165 @@ mod tests {
                 ]
             )
         );
+    }
+
+    #[test]
+    fn every_invoice_entry_error_maps_to_its_problem_type() {
+        let kv_corrupt = tender_node::KvError::CorruptRecord {
+            secondary: "invoices".to_string(),
+            key: HASH.to_string(),
+            source: tender_node::RecordDecodeError::Empty,
+        };
+        let kv_invalid = tender_node::KvError::Io {
+            operation: Box::new(tender_node::KvOperation::Read {
+                primary: "tender".to_string(),
+                secondary: "invoices".to_string(),
+                key: HASH.to_string(),
+            }),
+            source: std::io::Error::new(std::io::ErrorKind::InvalidData, "bad decrypt"),
+        };
+        for (error, status, kind) in [
+            (
+                InvoiceEntryError::ClaimInProgress { payment_hash: HASH },
+                503,
+                "/problems/claim-in-progress",
+            ),
+            (
+                InvoiceEntryError::CorruptPaymentRecord {
+                    payment_hash: HASH,
+                    source: NodeError::CorruptPaymentRecord,
+                },
+                500,
+                "/problems/payments-unreadable",
+            ),
+            (
+                InvoiceEntryError::CorruptRecord(kv_corrupt),
+                500,
+                "/problems/invoice-unreadable",
+            ),
+            (
+                InvoiceEntryError::InvalidKey {
+                    key: "not-a-hash".to_string(),
+                },
+                500,
+                "/problems/invoice-unreadable",
+            ),
+            (
+                InvoiceEntryError::MissingRecord { payment_hash: HASH },
+                500,
+                "/problems/invoice-unreadable",
+            ),
+            (
+                InvoiceEntryError::UnreadableValue(kv_invalid),
+                500,
+                "/problems/invoice-unreadable",
+            ),
+            (
+                InvoiceEntryError::Unrecorded { payment_hash: HASH },
+                500,
+                "/problems/payments-unreadable",
+            ),
+        ] {
+            let details = Problem::from(error).details();
+            assert_eq!(
+                (details.status, details.kind.as_str()),
+                (status, kind),
+                "{details:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn invoices_page_errors_include_next_only_after_listing_succeeds() {
+        let cursor = InvoiceCursor::new(b"42".to_vec()).unwrap();
+        let cursor_text = cursor.to_string();
+        let list_io = || tender_node::KvError::Io {
+            operation: Box::new(tender_node::KvOperation::List {
+                primary: "tender".to_string(),
+                secondary: "invoices".to_string(),
+            }),
+            source: std::io::Error::other("disk"),
+        };
+        let invalid = Problem::from(InvoicesError::InvalidCursor {
+            cursor: cursor.clone(),
+            source: tender_node::InvalidCursorCause::Rejected(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "bad token",
+            )),
+        })
+        .details();
+        assert_eq!(invalid.status, 400);
+        assert_eq!(invalid.kind, "/problems/invalid-cursor");
+        assert!(!invalid.fields.contains_key("next"), "{invalid:?}");
+
+        let list = Problem::from(InvoicesError::List { source: list_io() }).details();
+        assert_eq!(list.status, 500);
+        assert_eq!(list.kind, "/problems/invoice-unreadable");
+        assert!(!list.fields.contains_key("next"), "{list:?}");
+
+        let clock_err = std::time::UNIX_EPOCH
+            .duration_since(std::time::UNIX_EPOCH + Duration::from_secs(1))
+            .unwrap_err();
+        for next in [Some(cursor.clone()), None] {
+            let expected = next.as_ref().map_or(Value::Null, |_| json!(cursor_text));
+            for (error, status, kind) in [
+                (
+                    InvoicesError::Clock {
+                        next: next.clone(),
+                        payment_hash: HASH,
+                        source: clock_err.clone(),
+                    },
+                    500,
+                    "/problems/clock-before-epoch",
+                ),
+                (
+                    InvoicesError::Kv {
+                        next: next.clone(),
+                        source: list_io(),
+                    },
+                    500,
+                    "/problems/invoice-unreadable",
+                ),
+                (
+                    InvoicesError::NotRunning {
+                        next: next.clone(),
+                        payment_hash: HASH,
+                        source: NodeError::NotRunning,
+                    },
+                    503,
+                    "/problems/stopping",
+                ),
+                (
+                    InvoicesError::Payments {
+                        next: next.clone(),
+                        payment_hash: HASH,
+                        source: NodeError::PersistenceFailed,
+                    },
+                    500,
+                    "/problems/payments-unreadable",
+                ),
+                (
+                    InvoicesError::Shutdown {
+                        next: next.clone(),
+                        payment_hash: HASH,
+                        source: cancelled(),
+                    },
+                    503,
+                    "/problems/stopping",
+                ),
+            ] {
+                let details = Problem::from(error).details();
+                assert_eq!(
+                    (
+                        details.status,
+                        details.kind.as_str(),
+                        details.fields.get("next")
+                    ),
+                    (status, kind, Some(&expected)),
+                    "{details:?}"
+                );
+            }
+        }
     }
 
     #[test]

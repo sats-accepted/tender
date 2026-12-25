@@ -154,6 +154,7 @@ are in spec 06.
   | `/addresses` | `POST` | A new address of the node's on-chain wallet: `address` (spec 03) and `qr`, the text of its QR code (Invoices and sends) |
   | `/balance` | `GET` | `spendable_msat`, `pending_msat` (spec 00, One balance), `pending`, the parts of `pending_msat`, each with `amount_msat` and `reason` plus its reason's fields (`below_dust`: `added_msat`, `limit_msat`; `below_fee`: `fee_rate_sat_per_vb`; `closing`: `channel_id` and `unlock_height`, null once the funds are released; `fee_over_limit`: `estimate_sat_per_vb`, `limit_sat_per_vb`; `fee_over_share`: `fee_msat`, `max_share_percent`; `outgoing`: `payment_hash` and `timeout_height`; `splicing`: `txid` and `confirmations`, both null until signed; `unconfirmed`: `txid`; `incoming_payment`, `no_channel` and `waiting`: none; spec 03, The balance), `uncounted`, whether funds may be left out of both numbers (spec 03), `synced_at`, when its chain view last synced, and `lightning_synced_at` and `onchain_synced_at`, when each wallet last did |
   | `/channels` | `GET` | The node's channels, the one with the LSP among them: `channel_id`, `counterparty`, the peer's node ID, `state`, one of `opening`, `usable`, `offline` (ready but not live: its peer not connected or the channel not yet reestablished) or `closing` (a cooperative close begun and not yet signed; a channel whose close is signed or forced is not listed), `capacity_msat`, `spendable_msat` and `receivable_msat`, `funding_txid`, `funding_vout` and `confirmations`, the splice's once a splice locks and null until the funding is negotiated (`confirmations` also where LDK Node does not report it), `zero_conf`, whether its current funding locks unconfirmed, and `commitments`, one of `zero_fee`, `anchors` or `other`, these two null until the node knows them |
+  | `/invoices` | `GET` | One page of invoices, newest first by creation order (`?cursor=` opaque token): `entries`, each with `path` (omitted for a key that is not a payment hash), `created_at` (RFC 3339 from the invoice, null when unreadable), and either `invoice` (as `GET /invoices/{payment_hash}` answers it) or `problem` (Problem Details for that entry); and `next`, the cursor for the next page or `null` on the last |
   | `/invoices` | `POST` | Makes an invoice from `amount_msat`, `description` and `expiry_secs`, within the daemon's liquidity-fee limit; the response also holds `lsp_fee_msat`, the most the LSP may withhold from its payment: the LSP's opening fee; bLIP-52 has the LSP forward at least the payment less it. It is the opening fee of the quote bought, 0 over a channel (spec 00, Liquidity) |
   | `/invoices/{payment_hash}` | `GET` | An invoice: `payment_hash`, `bolt11`, `qr`, the text of its QR code (Invoices and sends), `amount_msat`, `description`, `expires_at` and `state`, one of `open`, `paid` or `expired`; once paid, `received_msat` and `withheld_msat`; while open, `failure`, why its latest payment was failed back, as an event gives it |
   | `/payments` | `POST` | Sends to the BOLT11 invoice in `bolt11`, bare, behind `lightning:` or in a BIP 321 `bitcoin:` URI (Invoices and sends), within the routing-fee limit, and `amount_msat` for an invoice that names no amount |
@@ -164,6 +165,28 @@ are in spec 06.
   | `/events` | `GET` | The event stream |
   | `/openapi.json` | `GET` | An OpenAPI document of the API, generated from the routes it serves |
 
+- `GET /invoices` orders entries by store creation order, newest first; a
+  state change or failure update never moves an entry. Every invoice whose
+  write had returned before the client read the first page appears exactly once
+  in a full pass; states are read page by page, so two pages can observe
+  different moments (a client keeping up subscribes to `/events` first). Clients
+  must not sort or deduplicate by `created_at`, which comes from the BOLT11
+  timestamp and disagrees with creation order after a clock step back. Each
+  page holds at most 50 entries and may be short or empty while still carrying
+  a non-null `next`; stop when `next` is `null`. `cursor` is opaque
+  (`invoices.<lowercase_hex>`); any wrong-prefix, malformed, or store-rejected
+  cursor answers `400 /problems/invalid-cursor` (restart from the first page),
+  and any unknown, duplicate, or malformed query parameter answers
+  `400 /problems/malformed-query`. A problem belonging to a single record
+  (corrupt invoice record, `InvalidData` value read, `CorruptPaymentRecord`,
+  unrecorded claim, non-hash key, listed key reading absent, or
+  `503 /problems/claim-in-progress`) appears in that entry's `problem` and is
+  logged at `warn`, while the rest of the page is served. A page-level failure
+  (non-`InvalidData` I/O, store/node outage, clock error, stopping) carries
+  `next` once key listing succeeded (`null` on the last page) and omits `next`
+  when listing failed or the cursor was invalid: retry the same cursor first,
+  and move to `next` only if it keeps failing, as moving on skips up to 50
+  entries.
 - `/channels` gives a channel's details, for a client to show on request
   and to check spec 00's One channel rules against. The balance a client
   shows is `/balance` alone: a channel's `spendable_msat` and
@@ -234,9 +257,11 @@ are in spec 06.
   method the resource does not take, or a body that is not JSON or does
   not fit the route, is a Problem Details object too.
 - The status says who can fix it: `400` for a request that does not parse or
-  whose body has the wrong shape (a `bolt11` that does not parse, or whose
-  payment methods disagree), `413` for a body too large, `415` for a
-  body that is not JSON, `404` for a resource that does not exist, `405` for
+  whose body or query has the wrong shape (a `bolt11` that does not parse, or
+  whose payment methods disagree, an invalid list cursor
+  `/problems/invalid-cursor`, or an unknown, duplicate, or malformed query
+  parameter `/problems/malformed-query`), `413` for a body too large, `415` for
+  a body that is not JSON, `404` for a resource that does not exist, `405` for
   a method its resource does not take, `409` for a request the wallet's
   state refuses (no channel with the LSP yet for a Lightning send, a send
   already pending or succeeded, to the invoice or to another the text names,

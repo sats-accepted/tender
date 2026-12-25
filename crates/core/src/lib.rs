@@ -4,6 +4,7 @@
 pub mod amount;
 pub mod balance;
 pub mod closing;
+pub mod cursor;
 pub mod error;
 pub mod fee_limit;
 pub mod fee_rate;

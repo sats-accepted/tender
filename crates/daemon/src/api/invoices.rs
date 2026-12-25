@@ -2,18 +2,20 @@
 
 use axum::Json;
 use axum::extract::{Path, State};
-use axum::http::HeaderName;
-use axum::http::StatusCode;
 use axum::http::header::LOCATION;
+use axum::http::{HeaderName, StatusCode, Uri};
 use tender_api::hex::bytes32;
 use tender_api::time::rfc3339;
 use tender_api::{
-    Invoice as InvoiceResource, InvoiceState as WireInvoiceState, MsatString, NewInvoice,
-    ProblemDetails,
+    Invoice as InvoiceResource, InvoiceEntry as WireInvoiceEntry, InvoiceState as WireInvoiceState,
+    Invoices, MsatString, NewInvoice, ProblemDetails,
 };
 use tender_core::amount::Msat;
 use tender_core::invoice::{DEFAULT_EXPIRY_SECS, receive_qr};
-use tender_node::{Invoice, InvoiceState, PaymentHash, Receivable};
+use tender_node::{
+    CursorError, Invoice, InvoiceCursor, InvoiceEntry, InvoicePage, InvoiceState, PaymentHash,
+    Receivable,
+};
 
 use super::Served;
 use super::body::Body;
@@ -92,6 +94,136 @@ pub(super) async fn create(
         [(LOCATION, location)],
         Json(invoice_wire(&invoice, Some(lsp_fee))),
     ))
+}
+
+#[derive(Debug, Eq, PartialEq, thiserror::Error)]
+enum QueryError {
+    #[error("query parameter {name:?} appears more than once")]
+    DuplicateParameter { name: String },
+    #[error(transparent)]
+    InvalidCursor(CursorError),
+    #[error("query string {query:?} is malformed")]
+    Malformed { query: String },
+    #[error("unknown query parameter {name:?}")]
+    UnknownParameter { name: String },
+}
+
+fn percent_decode(raw: &str) -> Option<String> {
+    let hex = |byte: u8| match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    };
+    let mut bytes = raw.bytes();
+    let mut out = Vec::with_capacity(raw.len());
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let hi = hex(bytes.next()?)?;
+            let lo = hex(bytes.next()?)?;
+            out.push((hi << 4) | lo);
+        } else {
+            out.push(byte);
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn parse_invoice_query(query: Option<&str>) -> Result<Option<InvoiceCursor>, QueryError> {
+    let Some(query) = query.filter(|q| !q.is_empty()) else {
+        return Ok(None);
+    };
+    let mut cursor = None;
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            return Err(QueryError::Malformed {
+                query: query.to_string(),
+            });
+        }
+        let (raw_key, raw_value) = pair.split_once('=').ok_or_else(|| QueryError::Malformed {
+            query: query.to_string(),
+        })?;
+        let key = percent_decode(raw_key).ok_or_else(|| QueryError::Malformed {
+            query: query.to_string(),
+        })?;
+        let value = percent_decode(raw_value).ok_or_else(|| QueryError::Malformed {
+            query: query.to_string(),
+        })?;
+        if key != "cursor" {
+            return Err(QueryError::UnknownParameter { name: key });
+        }
+        if cursor.is_some() {
+            return Err(QueryError::DuplicateParameter { name: key });
+        }
+        cursor = Some(
+            value
+                .parse::<InvoiceCursor>()
+                .map_err(QueryError::InvalidCursor)?,
+        );
+    }
+    Ok(cursor)
+}
+
+fn query_problem(error: QueryError) -> Problem {
+    match error {
+        other @ (QueryError::DuplicateParameter { .. }
+        | QueryError::Malformed { .. }
+        | QueryError::UnknownParameter { .. }) => {
+            Problem::http_because(HttpProblem::MalformedQuery, &other)
+        }
+        QueryError::InvalidCursor(source) => {
+            Problem::http_because(HttpProblem::InvalidCursor, &source)
+        }
+    }
+}
+
+fn entry_wire(entry: InvoiceEntry) -> WireInvoiceEntry {
+    match entry {
+        InvoiceEntry::Invoice {
+            created_at,
+            invoice,
+        } => WireInvoiceEntry::Invoice {
+            path: path_of(invoice.bolt11().payment_hash()),
+            created_at: rfc3339(created_at),
+            invoice: Box::new(invoice_wire(&invoice, None)),
+        },
+        InvoiceEntry::Problem {
+            created_at,
+            error,
+            payment_hash,
+        } => WireInvoiceEntry::Problem {
+            path: payment_hash.map(path_of),
+            created_at: created_at.map(rfc3339),
+            problem: Box::new(Problem::from(error).details()),
+        },
+    }
+}
+
+fn page_wire(page: InvoicePage) -> Invoices {
+    Invoices {
+        entries: page.entries.into_iter().map(entry_wire).collect(),
+        next: page.next.map(|cursor| cursor.to_string()),
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/invoices",
+    params(("cursor" = Option<String>, Query, description = "Opaque cursor from a previous page's `next` field")),
+    responses(
+        (status = OK, body = Invoices),
+        (status = BAD_REQUEST, body = ProblemDetails, content_type = "application/problem+json"),
+        (status = INTERNAL_SERVER_ERROR, body = ProblemDetails, content_type = "application/problem+json"),
+        (status = SERVICE_UNAVAILABLE, body = ProblemDetails, content_type = "application/problem+json"),
+    )
+)]
+pub(super) async fn list(
+    State(served): State<Served>,
+    uri: Uri,
+) -> Result<Json<Invoices>, Problem> {
+    let cursor = parse_invoice_query(uri.query()).map_err(query_problem)?;
+    let page = served.wallet.invoices(cursor).await?;
+    Ok(Json(page_wire(page)))
 }
 
 #[utoipa::path(
@@ -239,5 +371,180 @@ mod tests {
         ))
         .unwrap();
         assert!(expired.get("failure").is_none());
+    }
+
+    #[test]
+    fn invoice_query_accepts_only_one_valid_cursor_parameter() {
+        assert_eq!(parse_invoice_query(None), Ok(None));
+        assert_eq!(parse_invoice_query(Some("")), Ok(None));
+        assert_eq!(
+            parse_invoice_query(Some("cursor=invoices.3132")),
+            Ok(Some(InvoiceCursor::new(b"12".to_vec()).unwrap()))
+        );
+        assert_eq!(
+            parse_invoice_query(Some("cursor=invoices%2E3132")),
+            Ok(Some(InvoiceCursor::new(b"12".to_vec()).unwrap()))
+        );
+        for (raw, expected_error, slug) in [
+            (
+                "cursor=payments.31",
+                QueryError::InvalidCursor(CursorError::WrongPrefix {
+                    cursor: "payments.31".to_string(),
+                    expected: InvoiceCursor::PREFIX,
+                }),
+                "/problems/invalid-cursor",
+            ),
+            (
+                "cursor=invoices.zz",
+                QueryError::InvalidCursor(CursorError::InvalidHex {
+                    byte: b'z',
+                    offset: 0,
+                }),
+                "/problems/invalid-cursor",
+            ),
+            (
+                "cursor=",
+                QueryError::InvalidCursor(CursorError::WrongPrefix {
+                    cursor: String::new(),
+                    expected: InvoiceCursor::PREFIX,
+                }),
+                "/problems/invalid-cursor",
+            ),
+            (
+                "limit=10",
+                QueryError::UnknownParameter {
+                    name: "limit".to_string(),
+                },
+                "/problems/malformed-query",
+            ),
+            (
+                "cursor=invoices.31&cursor=invoices.32",
+                QueryError::DuplicateParameter {
+                    name: "cursor".to_string(),
+                },
+                "/problems/malformed-query",
+            ),
+            (
+                "cursor",
+                QueryError::Malformed {
+                    query: "cursor".to_string(),
+                },
+                "/problems/malformed-query",
+            ),
+            (
+                "cursor=invoices%ZZ",
+                QueryError::Malformed {
+                    query: "cursor=invoices%ZZ".to_string(),
+                },
+                "/problems/malformed-query",
+            ),
+        ] {
+            let error = parse_invoice_query(Some(raw)).unwrap_err();
+            assert_eq!(error, expected_error, "{raw}");
+            let details = query_problem(error).details();
+            assert_eq!(
+                (details.status, details.kind.as_str()),
+                (400, slug),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn page_wire_maps_invoices_and_problem_entries() {
+        let invoice = Invoice::new(bolt11(), InvoiceState::Open { failure: None });
+        let hash = invoice.bolt11().payment_hash();
+        let created_at = invoice.bolt11().duration_since_epoch();
+        let page = InvoicePage {
+            entries: vec![
+                InvoiceEntry::Invoice {
+                    created_at,
+                    invoice,
+                },
+                InvoiceEntry::Problem {
+                    created_at: None,
+                    error: tender_node::InvoiceEntryError::InvalidKey {
+                        key: "bad-key".to_string(),
+                    },
+                    payment_hash: None,
+                },
+                InvoiceEntry::Problem {
+                    created_at: Some(created_at),
+                    error: tender_node::InvoiceEntryError::ClaimInProgress { payment_hash: hash },
+                    payment_hash: Some(hash),
+                },
+            ],
+            next: Some(InvoiceCursor::new(b"10".to_vec()).unwrap()),
+        };
+        let encoded = serde_json::to_value(page_wire(page)).unwrap();
+        assert_eq!(encoded["entries"][0]["path"], path_of(hash));
+        assert_eq!(encoded["entries"][0]["created_at"], rfc3339(created_at));
+        assert_eq!(encoded["entries"][0]["invoice"]["state"], "open");
+        assert!(encoded["entries"][1].get("path").is_none());
+        assert_eq!(encoded["entries"][1]["created_at"], serde_json::Value::Null);
+        assert_eq!(
+            encoded["entries"][1]["problem"]["type"],
+            "/problems/invoice-unreadable"
+        );
+        assert_eq!(encoded["entries"][2]["path"], path_of(hash));
+        assert_eq!(
+            encoded["entries"][2]["problem"]["type"],
+            "/problems/claim-in-progress"
+        );
+        assert_eq!(encoded["entries"][2]["problem"]["status"], 503);
+        assert_eq!(encoded["next"], "invoices.3130");
+    }
+
+    #[test]
+    fn max_description_page_of_50_invoices_fits_under_web_bridge_limit() {
+        use ldk_node::bitcoin::secp256k1::{Secp256k1, SecretKey};
+        use ldk_node::lightning_invoice::{Currency, InvoiceBuilder};
+        use ldk_node::lightning_types::payment::PaymentSecret;
+        let secp = Secp256k1::new();
+        let key = SecretKey::from_slice(&[0x42; 32]).unwrap();
+        let max_desc = "a".repeat(639);
+        let overcharged = tender_node::FailedBack::Overcharged {
+            withheld: Msat(2_000_000),
+            quoted: Msat(1_000_000),
+        };
+        let entries = (0_u8..50)
+            .map(|i| {
+                let bolt11 = InvoiceBuilder::new(Currency::Regtest)
+                    .description(max_desc.clone())
+                    .payment_hash(PaymentHash([i; 32]))
+                    .payment_secret(PaymentSecret([i; 32]))
+                    .current_timestamp()
+                    .expiry_time(std::time::Duration::from_secs(3_600))
+                    .min_final_cltv_expiry_delta(144)
+                    .amount_milli_satoshis(50_000_000)
+                    .build_signed(|hash| secp.sign_ecdsa_recoverable(hash, &key))
+                    .unwrap();
+                let created_at = bolt11.duration_since_epoch();
+                let state = if i % 2 == 0 {
+                    InvoiceState::Paid(tender_node::Paid {
+                        received: Msat(49_500_000),
+                        withheld: Msat(500_000),
+                    })
+                } else {
+                    InvoiceState::Open {
+                        failure: Some(overcharged),
+                    }
+                };
+                InvoiceEntry::Invoice {
+                    created_at,
+                    invoice: Invoice::new(bolt11, state),
+                }
+            })
+            .collect();
+        let json = serde_json::to_vec(&page_wire(InvoicePage {
+            entries,
+            next: Some(InvoiceCursor::new(b"100".to_vec()).unwrap()),
+        }))
+        .unwrap();
+        assert!(
+            json.len() < 1_048_576,
+            "50 max-description invoices serialized to {} bytes",
+            json.len()
+        );
     }
 }

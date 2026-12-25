@@ -4597,3 +4597,127 @@ fn a_send_bid_low_is_bumped_and_the_bump_confirms() -> Result<(), Box<dyn Error>
     verify_splice_out_bump()?;
     verify_direct_send_bump()
 }
+
+fn expect_invoice(
+    entry: &tender_api::InvoiceEntry,
+) -> Result<&tender_api::Invoice, Box<dyn Error>> {
+    match entry {
+        tender_api::InvoiceEntry::Invoice { invoice, .. } => Ok(invoice),
+        other @ tender_api::InvoiceEntry::Problem { .. } => {
+            Err(format!("expected invoice entry, got {other:?}").into())
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs Docker and just images; run with just e2e"]
+fn invoices_page_newest_first_and_survive_a_restart() -> Result<(), Box<dyn Error>> {
+    let (project, mut wallet) = with_a_channel()?;
+    let initial: tender_api::Invoices = wallet.api_get("/invoices")?;
+    assert_eq!(initial.entries.len(), 1);
+    assert_eq!(initial.next, None);
+    let first = expect_invoice(&initial.entries[0])?;
+    assert_eq!(first.state, tender_api::InvoiceState::Paid);
+    let mut created = vec![first.payment_hash.clone()];
+
+    let mut mid_bolt11 = None;
+    let mut mid_hash = None;
+    for i in 2..=52_u32 {
+        let (status, _, body) = wallet.api_post(
+            "/invoices",
+            &serde_json::json!({
+                "amount_msat": "1000",
+                "description": format!("invoice-{i}"),
+            }),
+        )?;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let hash = body["payment_hash"]
+            .as_str()
+            .ok_or("missing payment_hash")?
+            .to_string();
+        if i == 25 {
+            mid_bolt11 = Some(body["bolt11"].as_str().ok_or("missing bolt11")?.to_string());
+            mid_hash = Some(hash.clone());
+        }
+        created.push(hash);
+    }
+
+    let mut events = wallet.subscribe()?;
+    let mid_bolt11 = mid_bolt11.ok_or("mid bolt11 not set")?;
+    let mid_hash = mid_hash.ok_or("mid hash not set")?;
+    project.node("payer", &["bolt11-send", &mid_bolt11])?;
+    let (changed, _) = events.wait_past(&wallet, tender_api::EVENT_INVOICE_PAID)?;
+    assert_eq!(changed.path, format!("/invoices/{mid_hash}"));
+    let mid_single: tender_api::Invoice = wallet.api_get(&format!("/invoices/{mid_hash}"))?;
+    assert_eq!(mid_single.state, tender_api::InvoiceState::Paid);
+
+    let expected: Vec<String> = created.iter().rev().cloned().collect();
+    let page1: tender_api::Invoices = wallet.api_get("/invoices")?;
+    assert_eq!(page1.entries.len(), 50);
+    let cursor = page1.next.clone().ok_or("expected page 1 next cursor")?;
+    assert!(cursor.starts_with("invoices."), "{cursor}");
+
+    let page1_hashes: Vec<String> = page1
+        .entries
+        .iter()
+        .map(|entry| {
+            let invoice = expect_invoice(entry)?;
+            if let tender_api::InvoiceEntry::Invoice { path, .. } = entry {
+                assert_eq!(path, &format!("/invoices/{}", invoice.payment_hash));
+            }
+            let expected_state = if invoice.payment_hash == mid_hash {
+                tender_api::InvoiceState::Paid
+            } else {
+                tender_api::InvoiceState::Open
+            };
+            assert_eq!(invoice.state, expected_state);
+            Ok(invoice.payment_hash.clone())
+        })
+        .collect::<Result<_, Box<dyn Error>>>()?;
+    assert_eq!(page1_hashes, expected[..50]);
+
+    for sample_hash in [&expected[0], &mid_hash] {
+        let single: serde_json::Value = wallet.api_get(&format!("/invoices/{sample_hash}"))?;
+        let listed = page1
+            .entries
+            .iter()
+            .filter_map(|entry| expect_invoice(entry).ok())
+            .find(|invoice| &invoice.payment_hash == sample_hash)
+            .ok_or("sample hash missing from page 1")?;
+        assert_eq!(serde_json::to_value(listed)?, single);
+    }
+
+    for (query, expected_type) in [
+        ("?cursor=payments.31", "/problems/invalid-cursor"),
+        ("?cursor=invoices.zz", "/problems/invalid-cursor"),
+        ("?limit=10", "/problems/malformed-query"),
+    ] {
+        let (status, _, body) =
+            wallet.api(Method::GET, &format!("/invoices{query}"), Bytes::new())?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body:?}");
+        let problem: serde_json::Value = serde_json::from_slice(&body)?;
+        assert_eq!(problem["type"], expected_type, "{query}: {problem}");
+    }
+
+    wallet.restart(&project, &[])?;
+
+    let page2: tender_api::Invoices = wallet.api_get(&format!("/invoices?cursor={cursor}"))?;
+    assert_eq!(page2.next, None);
+    assert_eq!(page2.entries.len(), 2);
+    let page2_items: Vec<(String, tender_api::InvoiceState)> = page2
+        .entries
+        .iter()
+        .map(|entry| {
+            let invoice = expect_invoice(entry)?;
+            Ok((invoice.payment_hash.clone(), invoice.state))
+        })
+        .collect::<Result<_, Box<dyn Error>>>()?;
+    assert_eq!(
+        page2_items,
+        vec![
+            (expected[50].clone(), tender_api::InvoiceState::Open),
+            (expected[51].clone(), tender_api::InvoiceState::Paid),
+        ]
+    );
+    Ok(())
+}

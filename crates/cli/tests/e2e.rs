@@ -3990,3 +3990,161 @@ fn a_send_while_a_splice_confirms_is_refused() -> Result<(), Box<dyn Error>> {
     assert_eq!(received_confirmed_btc(&project, &recipient2)?, "0.00010000");
     Ok(())
 }
+
+fn assert_duplicate_in_flight(
+    wallet: &Wallet,
+    new_id: &str,
+    recipient: &str,
+    amount_msat: &str,
+    existing_id: &str,
+    existing_path: &str,
+) -> Result<(), Box<dyn Error>> {
+    let dup = assert_onchain_conflict(
+        wallet,
+        new_id,
+        recipient,
+        amount_msat,
+        tender_api::PROBLEM_ONCHAIN_PAYMENT_DUPLICATE,
+        existing_path,
+    )?;
+    assert_eq!(
+        dup.get("existing_id").and_then(serde_json::Value::as_str),
+        Some(existing_id),
+        "{dup}"
+    );
+    let (missing_status, _, _) = wallet.api(
+        Method::GET,
+        &format!("/onchain-payments/{new_id}"),
+        Bytes::new(),
+    )?;
+    assert_eq!(missing_status, StatusCode::NOT_FOUND);
+    Ok(())
+}
+
+fn confirm_splice_send(
+    project: &Project,
+    wallet: &Wallet,
+    events: &mut EventStream,
+    prev_funding_txid: &str,
+    send_txid: &str,
+    path: &str,
+) -> Result<(), Box<dyn Error>> {
+    project.mine(1)?;
+    lsp_at_tip(project)?;
+    wait_for_onchain_event(
+        events,
+        wallet,
+        tender_api::EVENT_ONCHAIN_PAYMENT_CONFIRMED,
+        path,
+    )?;
+    wait_for_splice_locked(project, wallet, prev_funding_txid, send_txid)
+}
+
+#[test]
+#[ignore = "needs Docker and just images; run with just e2e"]
+fn a_retried_send_with_the_same_id_pays_once() -> Result<(), Box<dyn Error>> {
+    const SEND_MSAT: &str = "20000000";
+
+    let (project, mut wallet) = with_a_channel()?;
+    project.mine(1)?;
+    lsp_at_tip(&project)?;
+    let opened_txid = funding_txid(&the_channel(&project)?)?.to_string();
+    let recipient = new_harness_address(&project)?;
+    let mut events = wallet.subscribe()?;
+
+    let id1 = "81".repeat(32);
+    let path1 = format!("/onchain-payments/{id1}");
+    let out1 = wallet.run(&["pay", &recipient, SEND_MSAT, "--id", &id1])?;
+    let (got_id1, txid1) = parse_onchain_pay_output(&out1)?;
+    assert_eq!(got_id1, id1);
+    wait_for_onchain_event(
+        &mut events,
+        &wallet,
+        tender_api::EVENT_ONCHAIN_PAYMENT_CONFIRMING,
+        &path1,
+    )?;
+    assert_eq!(wait_for_mempool_tx(&project, &opened_txid)?, txid1);
+
+    assert_onchain_conflict(
+        &wallet,
+        &id1,
+        &recipient,
+        SEND_MSAT,
+        tender_api::PROBLEM_ONCHAIN_PAYMENT_EXISTS,
+        &path1,
+    )?;
+    assert_onchain_conflict(
+        &wallet,
+        &id1,
+        &recipient,
+        "15000000",
+        tender_api::PROBLEM_ONCHAIN_PAYMENT_ID_CONFLICT,
+        &path1,
+    )?;
+
+    let id2 = "82".repeat(32);
+    assert_duplicate_in_flight(&wallet, &id2, &recipient, SEND_MSAT, &id1, &path1)?;
+
+    wallet.restart(&project, &[])?;
+    let after_restart: tender_api::OnchainPayment = wallet.api_get(&path1)?;
+    assert_eq!(
+        after_restart.state,
+        tender_api::OnchainPaymentState::Confirming,
+        "{after_restart:?}"
+    );
+    assert_eq!(after_restart.txid.as_deref(), Some(txid1.as_str()));
+    assert_onchain_conflict(
+        &wallet,
+        &id1,
+        &recipient,
+        SEND_MSAT,
+        tender_api::PROBLEM_ONCHAIN_PAYMENT_EXISTS,
+        &path1,
+    )?;
+    assert_duplicate_in_flight(
+        &wallet,
+        &"83".repeat(32),
+        &recipient,
+        SEND_MSAT,
+        &id1,
+        &path1,
+    )?;
+
+    let mut events = wallet.subscribe()?;
+    confirm_splice_send(&project, &wallet, &mut events, &opened_txid, &txid1, &path1)?;
+
+    wallet.restart(&project, &[])?;
+    let confirmed: tender_api::OnchainPayment = wallet.api_get(&path1)?;
+    assert_eq!(
+        confirmed.state,
+        tender_api::OnchainPaymentState::Confirmed,
+        "{confirmed:?}"
+    );
+    assert_eq!(confirmed.txid.as_deref(), Some(txid1.as_str()));
+    assert_eq!(confirmed.confirmations, Some(1), "{confirmed:?}");
+    assert_onchain_conflict(
+        &wallet,
+        &id1,
+        &recipient,
+        SEND_MSAT,
+        tender_api::PROBLEM_ONCHAIN_PAYMENT_EXISTS,
+        &path1,
+    )?;
+    assert_eq!(received_confirmed_btc(&project, &recipient)?, "0.00020000");
+
+    let mut events = wallet.subscribe()?;
+    let out2 = wallet.run(&["pay", &recipient, SEND_MSAT, "--id", &id2])?;
+    let (got_id2, txid2) = parse_onchain_pay_output(&out2)?;
+    assert_eq!(got_id2, id2);
+    let path2 = format!("/onchain-payments/{id2}");
+    wait_for_onchain_event(
+        &mut events,
+        &wallet,
+        tender_api::EVENT_ONCHAIN_PAYMENT_CONFIRMING,
+        &path2,
+    )?;
+    assert_eq!(wait_for_mempool_tx(&project, &txid1)?, txid2);
+    confirm_splice_send(&project, &wallet, &mut events, &txid1, &txid2, &path2)?;
+    assert_eq!(received_confirmed_btc(&project, &recipient)?, "0.00040000");
+    Ok(())
+}

@@ -6819,6 +6819,57 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn earlier_rbf_version_confirming_reports_and_emits_that_version() {
+        let (memory, kv) = store();
+        put(&memory, ID, encode(&send(Recorded::Negotiating)));
+        repair_by(&kv, &Ldk::with_pending(&[FIRST])).unwrap();
+
+        let v1 = Ldk {
+            channels: vec![channel(vec![candidate(FIRST, negotiated(1))])],
+            rounds: vec![(FIRST, round(1, SIGNED))],
+            ..Ldk::default()
+        };
+        assert_eq!(
+            hear(&kv, &v1, &signed_event(Some(FIRST), 1)).unwrap(),
+            vec![OnchainSendEvent::Confirming {
+                id: ID,
+                txid: txid(1)
+            }]
+        );
+        let v1_and_v2 = Ldk {
+            channels: vec![channel(vec![
+                candidate(FIRST, negotiated(1)),
+                candidate(FIRST, negotiated(2)),
+            ])],
+            rounds: vec![(FIRST, round(1, SIGNED)), (FIRST, round(2, SIGNED))],
+            ..Ldk::default()
+        };
+        assert_eq!(
+            hear(&kv, &v1_and_v2, &signed_event(Some(FIRST), 2)).unwrap(),
+            vec![]
+        );
+        assert_eq!(read(&kv, ID).recorded, versions(&[1, 2]));
+
+        let earlier_won = Ldk {
+            best_height: 100,
+            rounds: vec![(FIRST, confirmed(1, 1)), (FIRST, beaten(2, 1, DEAD))],
+            ..Ldk::default()
+        };
+        assert_eq!(
+            hear(&kv, &earlier_won, &status_event()).unwrap(),
+            vec![OnchainSendEvent::Confirmed {
+                id: ID,
+                txid: txid(1)
+            }]
+        );
+        assert_eq!(hear(&kv, &earlier_won, &status_event()).unwrap(), vec![]);
+        assert_eq!(
+            shown(&kv, &earlier_won),
+            shown_as(confirmed_at(1), version(1))
+        );
+    }
+
+    #[test]
     fn negotiation_failure_emits_failed_once_even_while_pending_and_late_signature_overrides() {
         let (memory, kv) = store();
         put(&memory, ID, encode(&send(Recorded::Negotiating)));

@@ -1,6 +1,7 @@
 //! Spec 01, The API: the routes the daemon serves, and the `OpenAPI` document generated from
 //! them.
 
+mod activity;
 mod addresses;
 mod body;
 mod channels;
@@ -9,6 +10,7 @@ mod invoices;
 mod onchain_payments;
 mod payments;
 mod problem;
+mod query;
 
 use std::sync::Arc;
 
@@ -185,6 +187,7 @@ async fn balance(State(served): State<Served>) -> Result<Json<Balance>, Problem>
 
 fn routes() -> OpenApiRouter<Served> {
     OpenApiRouter::with_openapi(Api::openapi())
+        .routes(routes!(activity::list))
         .routes(routes!(addresses::create))
         .routes(routes!(balance))
         .routes(routes!(channels::list))
@@ -280,6 +283,7 @@ mod tests {
         assert_eq!(
             paths,
             [
+                "/activity",
                 "/addresses",
                 "/balance",
                 "/channels",
@@ -336,6 +340,45 @@ mod tests {
         );
         assert!(schemas["Invoices"].is_object());
         assert!(schemas["InvoiceEntry"].is_object());
+        let activity_get = &document["paths"]["/activity"]["get"];
+        assert_eq!(
+            activity_get["parameters"][0]["name"],
+            serde_json::json!("cursor")
+        );
+        assert_eq!(
+            activity_get["parameters"][0]["in"],
+            serde_json::json!("query")
+        );
+        for name in [
+            "ActivityCheckpoint",
+            "ActivityEntry",
+            "ActivityKind",
+            "ActivityPage",
+            "ActivityPageItem",
+            "SignedMsat",
+        ] {
+            assert!(schemas[name].is_object(), "{name}");
+        }
+        assert_eq!(schemas["SignedMsat"]["pattern"], "^(0|-?[1-9][0-9]*)$");
+        let kinds: Vec<_> = schemas["ActivityKind"]["oneOf"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|kind| &kind["properties"]["kind"]["enum"][0])
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "anchor_bump",
+                "channel_close",
+                "ln_receive",
+                "ln_send",
+                "onchain_deposit",
+                "onchain_send",
+                "splice_in",
+                "unattributed"
+            ]
+        );
     }
 
     fn check_pending_part_wire(

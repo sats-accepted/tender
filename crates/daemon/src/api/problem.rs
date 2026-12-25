@@ -23,11 +23,11 @@ use tender_core::report::chain;
 use tender_core::to_self_delay::ToSelfDelay;
 use tender_node::bitcoin::Txid;
 use tender_node::{
-    AddressError, BalanceError, BumpOnchainError, BumpOnchainReason, ChannelsError, Found,
-    InvoiceCursor, InvoiceEntryError, InvoiceError, InvoicesError, Method, OnchainRefused,
-    OnchainSendError, OnchainSendId, OnchainSendReason, OnchainSendState, PageNext,
-    ParseInvoiceError, PayError, PaymentHash, RateRefused, ReceiveError, ScanError, SettleError,
-    SignedSplice, UnlockedSplice,
+    ActivityArithmeticError, ActivityEntryError, ActivityPageError, ActivityPageNext, AddressError,
+    BalanceError, BumpOnchainError, BumpOnchainReason, ChannelsError, Found, InvoiceEntryError,
+    InvoiceError, InvoicesError, Method, OnchainRefused, OnchainSendError, OnchainSendId,
+    OnchainSendReason, OnchainSendState, PageNext, ParseInvoiceError, PayError, PaymentHash,
+    RateRefused, ReceiveError, ScanError, SettleError, SignedSplice, UnlockedSplice,
 };
 
 /// Maps the library's failure kind to its HTTP status.
@@ -143,6 +143,7 @@ pub(super) enum SpliceWaiter {
 /// Failure modes reported by the library; their HTTP status comes from `ErrorKind`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum WalletProblem {
+    ActivityUnreadable,
     AddressFailed,
     AmountBelowDust {
         amount: Sat,
@@ -278,6 +279,7 @@ pub(super) enum WalletProblem {
 impl WalletProblem {
     fn slug(&self) -> &'static str {
         match self {
+            Self::ActivityUnreadable => "activity-unreadable",
             Self::AddressFailed => "address-failed",
             Self::AmountBelowDust { .. } => "amount-below-dust",
             Self::AmountGiven => "amount-given",
@@ -342,6 +344,7 @@ impl WalletProblem {
 
     fn title(&self) -> &'static str {
         match self {
+            Self::ActivityUnreadable => "The activity feed cannot be read",
             Self::AddressFailed => "Generating an address failed",
             Self::AmountBelowDust { .. } => "The amount is below the address's dust limit",
             Self::AmountGiven => "The invoice names its own amount",
@@ -427,6 +430,9 @@ impl WalletProblem {
     )]
     fn detail(&self) -> &'static str {
         match self {
+            Self::ActivityUnreadable => {
+                "A record of the activity feed cannot be read; its causes say which and why."
+            }
             Self::AddressFailed => {
                 "The node could not generate a new on-chain address; its causes say why."
             }
@@ -682,7 +688,8 @@ impl WalletProblem {
     )]
     fn fields(&self) -> Map<String, Value> {
         let fields = match self {
-            Self::AddressFailed
+            Self::ActivityUnreadable
+            | Self::AddressFailed
             | Self::AmountGiven
             | Self::AmountMissing
             | Self::AmountNotWholeSatoshis
@@ -820,7 +827,8 @@ impl WalletProblem {
     /// The path of the resource it is about, for its `Location` header.
     fn location(&self) -> Option<String> {
         match self {
-            Self::AddressFailed
+            Self::ActivityUnreadable
+            | Self::AddressFailed
             | Self::AmountBelowDust { .. }
             | Self::AmountGiven
             | Self::AmountMissing
@@ -1001,10 +1009,10 @@ impl Problem {
         }
     }
 
-    fn with_next(mut self, next: Option<&InvoiceCursor>) -> Self {
-        self.next = Some(Box::new(next.map_or(ProblemNext::LastPage, |cursor| {
-            ProblemNext::Cursor(cursor.to_string())
-        })));
+    fn with_next(mut self, next: Option<String>) -> Self {
+        self.next = Some(Box::new(
+            next.map_or(ProblemNext::LastPage, ProblemNext::Cursor),
+        ));
         self
     }
 
@@ -1059,6 +1067,46 @@ impl IntoResponse for Problem {
             response.headers_mut().insert(LOCATION, value);
         }
         response
+    }
+}
+
+impl From<ActivityArithmeticError> for Problem {
+    fn from(error: ActivityArithmeticError) -> Self {
+        Self::wallet(
+            WalletProblem::ActivityUnreadable,
+            ErrorKind::Internal,
+            &error,
+        )
+    }
+}
+
+impl From<ActivityEntryError> for Problem {
+    fn from(error: ActivityEntryError) -> Self {
+        Self::wallet(WalletProblem::ActivityUnreadable, error.kind(), &error)
+    }
+}
+
+impl From<ActivityPageError> for Problem {
+    fn from(error: ActivityPageError) -> Self {
+        let kind = error.kind();
+        let problem = match &error {
+            ActivityPageError::CorruptMeta { .. }
+            | ActivityPageError::Kv { .. }
+            | ActivityPageError::List { .. } => {
+                Self::wallet(WalletProblem::ActivityUnreadable, kind, &error)
+            }
+            ActivityPageError::InvalidCursor { .. } => {
+                Self::http_because(HttpProblem::InvalidCursor, &error)
+            }
+            ActivityPageError::Shutdown { .. } => {
+                Self::wallet(WalletProblem::Stopping, kind, &error)
+            }
+        };
+        match error.next() {
+            None => problem,
+            Some(ActivityPageNext::Cursor(cursor)) => problem.with_next(Some(cursor.to_string())),
+            Some(ActivityPageNext::LastPage) => problem.with_next(None),
+        }
     }
 }
 
@@ -1145,7 +1193,7 @@ impl From<InvoicesError> for Problem {
         };
         match error.next() {
             None => problem,
-            Some(PageNext::Cursor(cursor)) => problem.with_next(Some(cursor)),
+            Some(PageNext::Cursor(cursor)) => problem.with_next(Some(cursor.to_string())),
             Some(PageNext::LastPage) => problem.with_next(None),
         }
     }
@@ -1501,7 +1549,7 @@ impl From<JsonRejection> for Problem {
 #[cfg(test)]
 mod tests {
     use tender_node::bitcoin::constants::ChainHash;
-    use tender_node::{InvoiceCurrency, NodeError};
+    use tender_node::{InvoiceCurrency, InvoiceCursor, NodeError};
 
     use super::*;
 
@@ -3051,6 +3099,70 @@ mod tests {
             let details = bump(reason);
             assert_eq!(details.status, 500, "{expected_kind}");
             assert_eq!(details.kind, expected_kind);
+        }
+    }
+
+    #[test]
+    fn an_activity_page_failure_keeps_next_once_the_keys_were_listed() {
+        let cursor = tender_node::ActivityCursor::new(b"10".to_vec()).unwrap();
+        let io = || tender_node::KvError::Io {
+            operation: Box::new(tender_node::KvOperation::List {
+                primary: "tender".to_string(),
+                secondary: "activity".to_string(),
+            }),
+            source: std::io::Error::other("disk"),
+        };
+        let read = |error: ActivityPageError| {
+            let details = Problem::from(error).details();
+            (
+                details.status,
+                details.kind,
+                details.fields.get("next").cloned(),
+            )
+        };
+        let unreadable = "/problems/activity-unreadable".to_string();
+        assert_eq!(
+            read(ActivityPageError::InvalidCursor {
+                cursor: cursor.clone(),
+                source: tender_node::InvalidCursorCause::Rejected(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "bad token",
+                )),
+            }),
+            (400, "/problems/invalid-cursor".to_string(), None)
+        );
+        assert_eq!(
+            read(ActivityPageError::List { source: io() }),
+            (500, unreadable.clone(), None)
+        );
+        for next in [Some(cursor), None] {
+            let expected = Some(
+                next.as_ref()
+                    .map_or(Value::Null, |cursor| json!(cursor.to_string())),
+            );
+            assert_eq!(
+                read(ActivityPageError::Kv {
+                    next: next.clone(),
+                    source: io(),
+                }),
+                (500, unreadable.clone(), expected.clone())
+            );
+            assert_eq!(
+                read(ActivityPageError::CorruptMeta {
+                    next: next.clone(),
+                    source: Box::new(tender_node::CorruptMetaError::Decode(
+                        tender_node::ActivityDecodeError::Empty
+                    )),
+                }),
+                (500, unreadable.clone(), expected.clone())
+            );
+            assert_eq!(
+                read(ActivityPageError::Shutdown {
+                    next,
+                    source: cancelled(),
+                }),
+                (503, "/problems/stopping".to_string(), expected)
+            );
         }
     }
 }

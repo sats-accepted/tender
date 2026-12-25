@@ -152,6 +152,7 @@ are in spec 06.
   |---|---|---|
   | `/node` | `GET` | The node: `id`, its public key |
   | `/addresses` | `POST` | A new address of the node's on-chain wallet: `address` (spec 03) and `qr`, the text of its QR code (Invoices and sends) |
+  | `/activity` | `GET` | One page of the activity feed, every change to the wallet's balance (spec 03, The activity feed; see below) |
   | `/balance` | `GET` | `spendable_msat`, `pending_msat` (spec 00, One balance), `pending`, the parts of `pending_msat`, each with `amount_msat` and `reason` plus its reason's fields (`below_dust`: `added_msat`, `limit_msat`; `below_fee`: `fee_rate_sat_per_vb`; `closing`: `channel_id` and `unlock_height`, null once the funds are released; `fee_over_limit`: `estimate_sat_per_vb`, `limit_sat_per_vb`; `fee_over_share`: `fee_msat`, `max_share_percent`; `outgoing`: `payment_hash` and `timeout_height`; `splicing`: `txid` and `confirmations`, both null until signed; `unconfirmed`: `txid`; `incoming_payment`, `no_channel` and `waiting`: none; spec 03, The balance), `uncounted`, whether funds may be left out of both numbers (spec 03), `synced_at`, when its chain view last synced, and `lightning_synced_at` and `onchain_synced_at`, when each wallet last did |
   | `/channels` | `GET` | The node's channels, the one with the LSP among them: `channel_id`, `counterparty`, the peer's node ID, `state`, one of `opening`, `usable`, `offline` (ready but not live: its peer not connected or the channel not yet reestablished) or `closing` (a cooperative close begun and not yet signed; a channel whose close is signed or forced is not listed), `capacity_msat`, `spendable_msat` and `receivable_msat`, `funding_txid`, `funding_vout` and `confirmations`, the splice's once a splice locks and null until the funding is negotiated (`confirmations` also where LDK Node does not report it), `zero_conf`, whether its current funding locks unconfirmed, and `commitments`, one of `zero_fee`, `anchors` or `other`, these two null until the node knows them |
   | `/invoices` | `GET` | One page of invoices, newest first by creation order (`?cursor=` opaque token): `entries`, each with `path` (omitted for a key that is not a payment hash), `created_at` (RFC 3339 from the invoice, null when unreadable), and either `invoice` (as `GET /invoices/{payment_hash}` answers it) or `problem` (Problem Details for that entry); and `next`, the cursor for the next page or `null` on the last |
@@ -187,6 +188,46 @@ are in spec 06.
   when listing failed or the cursor was invalid: retry the same cursor first,
   and move to `next` only if it keeps failing, as moving on skips up to 50
   entries.
+- `GET /activity` orders `entries` by store creation order, newest first,
+  and an update never moves one. It takes one optional `?cursor=`, the opaque
+  `next` of a previous page (`activity.<lowercase_hex>`); pages hold at most
+  50 entries, may be short or empty with a non-null `next`, and end where
+  `next` is `null`. Cursor and query errors answer as for `/invoices`. It
+  never repeats what `/balance` answers.
+- Each activity entry has `id`, `created_at`, when it was first recorded,
+  `status`, one of `pending`, `settled` or `failed`, `delta_msat`, its signed
+  change to the balance, null while that is not yet known, `finalized`,
+  whether the wallet takes it as final, and `kind`, with its kind's own
+  fields beside these (`state` is the finer status of a kind that has one). A
+  final entry can still change: a late sweep updates its `channel_close`, and
+  once 32 `unattributed` entries are unfolded, further drift is added to the
+  newest (spec 03):
+
+  | `kind` | Fields |
+  |---|---|
+  | `anchor_bump` | `txid`, `channel_id` and `fee_msat` (either may be null), `confirmations`, `state`: `unconfirmed`, `confirmed` or `conflicted` |
+  | `channel_close` | `channel_id`, `closing_type` (`cooperative`, `local_force`, `remote_force`, `revoked` or `other`), `channel_balance_msat`, the balance before a cooperative close and null for any other, `claimed_msat`, signed, what the close's transactions brought the wallet net of what they spent of its own, `fee_msat`, `close_loss_msat`, the balance before the close less what was claimed and the fee, null until a cooperative close settles with both known, `funding_txid`, `funding_vout`, `unlock_height`, `state`: `closing` or `settled` |
+  | `ln_receive` | `payment_hash`, `amount_msat`, `fee_msat` |
+  | `ln_send` | `payment_hash`, `amount_msat`, `fee_msat`, null until known, and `failure`, null unless it failed; its state is `status` |
+  | `onchain_deposit` | `txid`, `amount_msat`, `confirmations`, `state`: `unconfirmed`, `confirmed` or `conflicted` |
+  | `onchain_send` | `onchain_payment_id`, the send at `/onchain-payments/{id}`, `address`, `amount_msat`, `fee_msat`, `returned_msat`, what of the two came back to the wallet's own addresses, `txid`, `confirmations`, `state`, as `/onchain-payments/{id}` gives it |
+  | `splice_in` | `txid`, null until signed, `added_msat`, `fee_msat`, `confirmations`, `state`: `unconfirmed`, `confirmed`, `conflicted` or `failed` |
+  | `unattributed` | none: a change of the balance that no other entry accounts for, all of it in `delta_msat` |
+
+  A send the node refused as it began moved nothing and has no entry; it
+  reads failed at `/payments/{payment_hash}`.
+- The last page's `checkpoint` holds `opening_balance_msat`, the balance from
+  before the feed's first entry, null until the wallet records it,
+  `checkpoint_balance_msat` and `checkpoint_count`, the sum and number of
+  entries folded out of the feed (spec 03), and `updated_at`. It is null on
+  every other page, and on the last while there is neither an opening balance
+  nor a folded entry.
+- An activity record that is corrupt, unreadable as `InvalidData`, keyed by
+  no activity id, or too large to price is that item's `problem`, a `500`
+  `/problems/activity-unreadable`, with its `id` where the key is one, and the
+  rest of the page is served. A page-level failure carries `next` as for
+  `/invoices`: a store failure or a corrupt checkpoint is `500`, the wallet
+  stopping `503`.
 - `/channels` gives a channel's details, for a client to show on request
   and to check spec 00's One channel rules against. The balance a client
   shows is `/balance` alone: a channel's `spendable_msat` and

@@ -12,7 +12,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 use tender_core::network::Network;
 
-pub use self::amount::MsatString;
+pub use self::amount::{MsatString, SignedMsatString};
 
 /// The socket's path under `XDG_RUNTIME_DIR` when none is named, for a daemon of `network`.
 pub fn default_socket(network: Network) -> PathBuf {
@@ -78,6 +78,179 @@ pub const EVENT_NAMES: [&str; 16] = [
 pub struct Node {
     /// The node's ID: its public key, as hex.
     pub id: String,
+}
+
+/// Whether an activity entry's money has moved (spec 01, The API).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityStatus {
+    Failed,
+    Pending,
+    Settled,
+}
+
+/// Where a channel close is in its life.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityCloseState {
+    Closing,
+    Settled,
+}
+
+/// Where the transaction of a deposit or an anchor bump is.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityTxState {
+    Confirmed,
+    Conflicted,
+    Unconfirmed,
+}
+
+/// Where a splice-in is in its life.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ActivitySpliceState {
+    Confirmed,
+    Conflicted,
+    Failed,
+    Unconfirmed,
+}
+
+/// How a channel was closed.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityClosingType {
+    Cooperative,
+    LocalForce,
+    Other,
+    RemoteForce,
+    Revoked,
+}
+
+/// What an activity entry records, tagged by `kind` (spec 01, The API; spec 03, The activity
+/// feed).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ActivityKind {
+    AnchorBump {
+        channel_id: Option<String>,
+        confirmations: u32,
+        fee_msat: Option<MsatString>,
+        state: ActivityTxState,
+        txid: String,
+    },
+    ChannelClose {
+        channel_id: String,
+        closing_type: ActivityClosingType,
+        /// The wallet's balance before a cooperative close; null for any other.
+        channel_balance_msat: Option<MsatString>,
+        claimed_msat: SignedMsatString,
+        fee_msat: Option<MsatString>,
+        /// What a settled cooperative close lost beyond its fee; null until then.
+        close_loss_msat: Option<SignedMsatString>,
+        funding_txid: Option<String>,
+        funding_vout: Option<u32>,
+        state: ActivityCloseState,
+        unlock_height: Option<u32>,
+    },
+    LnReceive {
+        amount_msat: MsatString,
+        fee_msat: MsatString,
+        payment_hash: String,
+    },
+    /// Its state is the entry's `status`.
+    LnSend {
+        amount_msat: MsatString,
+        failure: Option<Failure>,
+        fee_msat: Option<MsatString>,
+        payment_hash: String,
+    },
+    OnchainDeposit {
+        amount_msat: MsatString,
+        confirmations: u32,
+        state: ActivityTxState,
+        txid: String,
+    },
+    OnchainSend {
+        /// The send's id at `/onchain-payments/{id}`.
+        onchain_payment_id: String,
+        address: String,
+        amount_msat: Option<MsatString>,
+        fee_msat: Option<MsatString>,
+        /// What of the amount and fee came back to the wallet's own addresses.
+        returned_msat: MsatString,
+        confirmations: u32,
+        state: OnchainPaymentState,
+        txid: Option<String>,
+    },
+    SpliceIn {
+        added_msat: MsatString,
+        confirmations: u32,
+        fee_msat: MsatString,
+        state: ActivitySpliceState,
+        txid: Option<String>,
+    },
+    /// A change of the balance that no other entry accounts for.
+    Unattributed {},
+}
+
+/// One entry of the activity feed.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct ActivityEntry {
+    pub id: String,
+    /// When the entry was first recorded, as RFC 3339 in UTC.
+    pub created_at: String,
+    pub status: ActivityStatus,
+    /// The entry's change to the wallet's balance; null while it is not yet known.
+    pub delta_msat: Option<SignedMsatString>,
+    /// Whether the entry is final, by confirmation depth where it has one, and so may be folded
+    /// into the checkpoint; a late sweep or coalesced drift can still update it.
+    pub finalized: bool,
+    #[serde(flatten)]
+    pub kind: ActivityKind,
+}
+
+/// One item in a page of activity: either the entry or a problem reading it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(untagged)]
+pub enum ActivityPageItem {
+    Entry(Box<ActivityEntry>),
+    Problem {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        problem: Box<ProblemDetails>,
+    },
+}
+
+/// What the feed no longer lists, folded into totals, and the balance it began from.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct ActivityCheckpoint {
+    /// The balance from before the feed's first entry; null until the wallet records it.
+    pub opening_balance_msat: Option<SignedMsatString>,
+    /// The sum of the folded entries' changes.
+    pub checkpoint_balance_msat: SignedMsatString,
+    /// How many entries were folded.
+    pub checkpoint_count: u64,
+    pub updated_at: String,
+}
+
+/// One page of the activity feed, newest first by creation order (spec 01, The API).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct ActivityPage {
+    pub entries: Vec<ActivityPageItem>,
+    /// Null on every page but the last.
+    pub checkpoint: Option<ActivityCheckpoint>,
+    pub next: Option<String>,
 }
 
 /// A new address of the node's on-chain wallet (spec 03, Addresses and deposits).
@@ -538,6 +711,7 @@ pub struct ProblemDetails {
 
 #[cfg(test)]
 mod tests {
+    use tender_core::activity::SignedMsat;
     use tender_core::amount::Msat;
 
     use super::*;
@@ -873,6 +1047,198 @@ mod tests {
         assert_eq!(last_encoded["next"], Value::Null);
         assert_eq!(
             serde_json::from_value::<Invoices>(last_encoded).unwrap(),
+            last
+        );
+    }
+
+    fn check_activity_item(item: &ActivityPageItem, expected: &Value) {
+        let encoded = serde_json::to_value(item).unwrap();
+        assert_eq!(&encoded, expected);
+        assert_eq!(
+            serde_json::from_value::<ActivityPageItem>(encoded).unwrap(),
+            *item
+        );
+    }
+
+    #[test]
+    #[expect(clippy::too_many_lines, reason = "one case per kind of entry")]
+    fn every_activity_kind_round_trips_tagged_by_kind() {
+        let msat = |v| MsatString(Msat(v));
+        let signed = |v| SignedMsatString(SignedMsat(v));
+        let check = |kind: ActivityKind, delta: Option<i128>, fields: Value| {
+            let mut expected = serde_json::json!({
+                "id": "id",
+                "created_at": "2026-12-25T14:00:00Z",
+                "status": "pending",
+                "delta_msat": delta.map(|v| v.to_string()),
+                "finalized": false,
+            });
+            expected
+                .as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            check_activity_item(
+                &ActivityPageItem::Entry(Box::new(ActivityEntry {
+                    id: "id".to_string(),
+                    created_at: "2026-12-25T14:00:00Z".to_string(),
+                    status: ActivityStatus::Pending,
+                    delta_msat: delta.map(signed),
+                    finalized: false,
+                    kind,
+                })),
+                &expected,
+            );
+        };
+        check(
+            ActivityKind::AnchorBump {
+                channel_id: None,
+                confirmations: 0,
+                fee_msat: None,
+                state: ActivityTxState::Unconfirmed,
+                txid: "aa".to_string(),
+            },
+            None,
+            serde_json::json!({"kind": "anchor_bump", "channel_id": null, "confirmations": 0, "fee_msat": null, "state": "unconfirmed", "txid": "aa"}),
+        );
+        check(
+            ActivityKind::ChannelClose {
+                channel_id: "cc".to_string(),
+                closing_type: ActivityClosingType::Cooperative,
+                channel_balance_msat: Some(msat(5_000)),
+                claimed_msat: signed(3_000),
+                fee_msat: Some(msat(0)),
+                close_loss_msat: Some(signed(2_000)),
+                funding_txid: Some("ff".to_string()),
+                funding_vout: Some(1),
+                state: ActivityCloseState::Settled,
+                unlock_height: None,
+            },
+            Some(-2_000),
+            serde_json::json!({"kind": "channel_close", "channel_id": "cc", "closing_type": "cooperative", "channel_balance_msat": "5000", "claimed_msat": "3000", "fee_msat": "0", "close_loss_msat": "2000", "funding_txid": "ff", "funding_vout": 1, "state": "settled", "unlock_height": null}),
+        );
+        check(
+            ActivityKind::LnReceive {
+                amount_msat: msat(9_007_199_254_740_993),
+                fee_msat: msat(0),
+                payment_hash: "ee".to_string(),
+            },
+            Some(9_007_199_254_740_993),
+            serde_json::json!({"kind": "ln_receive", "amount_msat": "9007199254740993", "fee_msat": "0", "payment_hash": "ee"}),
+        );
+        check(
+            ActivityKind::LnSend {
+                amount_msat: msat(1_000),
+                failure: Some(Failure {
+                    reason: "route_not_found".to_string(),
+                    withheld_msat: None,
+                    quoted_msat: None,
+                }),
+                fee_msat: None,
+                payment_hash: "ee".to_string(),
+            },
+            Some(0),
+            serde_json::json!({"kind": "ln_send", "amount_msat": "1000", "failure": {"reason": "route_not_found"}, "fee_msat": null, "payment_hash": "ee"}),
+        );
+        check(
+            ActivityKind::OnchainDeposit {
+                amount_msat: msat(1_000),
+                confirmations: 2,
+                state: ActivityTxState::Confirmed,
+                txid: "aa".to_string(),
+            },
+            Some(1_000),
+            serde_json::json!({"kind": "onchain_deposit", "amount_msat": "1000", "confirmations": 2, "state": "confirmed", "txid": "aa"}),
+        );
+        check(
+            ActivityKind::OnchainSend {
+                onchain_payment_id: "0d".to_string(),
+                address: "bcrt1q".to_string(),
+                amount_msat: Some(msat(2_000)),
+                fee_msat: Some(msat(100)),
+                returned_msat: msat(0),
+                confirmations: 0,
+                state: OnchainPaymentState::Confirming,
+                txid: Some("aa".to_string()),
+            },
+            Some(-2_100),
+            serde_json::json!({"kind": "onchain_send", "onchain_payment_id": "0d", "address": "bcrt1q", "amount_msat": "2000", "fee_msat": "100", "returned_msat": "0", "confirmations": 0, "state": "confirming", "txid": "aa"}),
+        );
+        check(
+            ActivityKind::SpliceIn {
+                added_msat: msat(5_000),
+                confirmations: 0,
+                fee_msat: msat(300),
+                state: ActivitySpliceState::Failed,
+                txid: None,
+            },
+            Some(0),
+            serde_json::json!({"kind": "splice_in", "added_msat": "5000", "confirmations": 0, "fee_msat": "300", "state": "failed", "txid": null}),
+        );
+        check(
+            ActivityKind::Unattributed {},
+            Some(-1),
+            serde_json::json!({"kind": "unattributed"}),
+        );
+    }
+
+    #[test]
+    fn an_activity_page_round_trips_problem_items_checkpoint_and_cursor() {
+        let problem = ProblemDetails {
+            kind: "/problems/activity-unreadable".to_string(),
+            title: "The activity feed cannot be read".to_string(),
+            status: 500,
+            detail: "Check the store.".to_string(),
+            causes: vec!["corrupt".to_string()],
+            fields: Map::new(),
+        };
+        let encoded_problem = serde_json::to_value(&problem).unwrap();
+        check_activity_item(
+            &ActivityPageItem::Problem {
+                id: Some("lr_00".to_string()),
+                problem: Box::new(problem.clone()),
+            },
+            &serde_json::json!({"id": "lr_00", "problem": encoded_problem}),
+        );
+        check_activity_item(
+            &ActivityPageItem::Problem {
+                id: None,
+                problem: Box::new(problem),
+            },
+            &serde_json::json!({"problem": encoded_problem}),
+        );
+
+        let middle = ActivityPage {
+            entries: Vec::new(),
+            checkpoint: None,
+            next: Some("activity.3132".to_string()),
+        };
+        let encoded = serde_json::to_value(&middle).unwrap();
+        assert_eq!(
+            encoded,
+            serde_json::json!({"entries": [], "checkpoint": null, "next": "activity.3132"})
+        );
+        assert_eq!(
+            serde_json::from_value::<ActivityPage>(encoded).unwrap(),
+            middle
+        );
+
+        let last = ActivityPage {
+            entries: Vec::new(),
+            checkpoint: Some(ActivityCheckpoint {
+                opening_balance_msat: None,
+                checkpoint_balance_msat: SignedMsatString(SignedMsat(-7)),
+                checkpoint_count: 50,
+                updated_at: "2026-12-25T14:00:00Z".to_string(),
+            }),
+            next: None,
+        };
+        let encoded = serde_json::to_value(&last).unwrap();
+        assert_eq!(
+            encoded["checkpoint"],
+            serde_json::json!({"opening_balance_msat": null, "checkpoint_balance_msat": "-7", "checkpoint_count": 50, "updated_at": "2026-12-25T14:00:00Z"})
+        );
+        assert_eq!(
+            serde_json::from_value::<ActivityPage>(encoded).unwrap(),
             last
         );
     }

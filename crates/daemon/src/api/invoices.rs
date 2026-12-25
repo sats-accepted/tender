@@ -13,14 +13,14 @@ use tender_api::{
 use tender_core::amount::Msat;
 use tender_core::invoice::{DEFAULT_EXPIRY_SECS, receive_qr};
 use tender_node::{
-    CursorError, Invoice, InvoiceCursor, InvoiceEntry, InvoicePage, InvoiceState, PaymentHash,
-    Receivable,
+    Invoice, InvoiceCursor, InvoiceEntry, InvoicePage, InvoiceState, PaymentHash, Receivable,
 };
 
 use super::Served;
 use super::body::Body;
 use super::events::failed_back_wire;
 use super::problem::{HttpProblem, Problem};
+use super::query::{parse_cursor_query, query_problem};
 
 /// `invoice` on the wire, with `lsp_fee` only in the response that made it.
 fn invoice_wire(invoice: &Invoice, lsp_fee: Option<Msat>) -> InvoiceResource {
@@ -96,87 +96,6 @@ pub(super) async fn create(
     ))
 }
 
-#[derive(Debug, Eq, PartialEq, thiserror::Error)]
-enum QueryError {
-    #[error("query parameter {name:?} appears more than once")]
-    DuplicateParameter { name: String },
-    #[error(transparent)]
-    InvalidCursor(CursorError),
-    #[error("query string {query:?} is malformed")]
-    Malformed { query: String },
-    #[error("unknown query parameter {name:?}")]
-    UnknownParameter { name: String },
-}
-
-fn percent_decode(raw: &str) -> Option<String> {
-    let hex = |byte: u8| match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    };
-    let mut bytes = raw.bytes();
-    let mut out = Vec::with_capacity(raw.len());
-    while let Some(byte) = bytes.next() {
-        if byte == b'%' {
-            let hi = hex(bytes.next()?)?;
-            let lo = hex(bytes.next()?)?;
-            out.push((hi << 4) | lo);
-        } else {
-            out.push(byte);
-        }
-    }
-    String::from_utf8(out).ok()
-}
-
-fn parse_invoice_query(query: Option<&str>) -> Result<Option<InvoiceCursor>, QueryError> {
-    let Some(query) = query.filter(|q| !q.is_empty()) else {
-        return Ok(None);
-    };
-    let mut cursor = None;
-    for pair in query.split('&') {
-        if pair.is_empty() {
-            return Err(QueryError::Malformed {
-                query: query.to_string(),
-            });
-        }
-        let (raw_key, raw_value) = pair.split_once('=').ok_or_else(|| QueryError::Malformed {
-            query: query.to_string(),
-        })?;
-        let key = percent_decode(raw_key).ok_or_else(|| QueryError::Malformed {
-            query: query.to_string(),
-        })?;
-        let value = percent_decode(raw_value).ok_or_else(|| QueryError::Malformed {
-            query: query.to_string(),
-        })?;
-        if key != "cursor" {
-            return Err(QueryError::UnknownParameter { name: key });
-        }
-        if cursor.is_some() {
-            return Err(QueryError::DuplicateParameter { name: key });
-        }
-        cursor = Some(
-            value
-                .parse::<InvoiceCursor>()
-                .map_err(QueryError::InvalidCursor)?,
-        );
-    }
-    Ok(cursor)
-}
-
-fn query_problem(error: QueryError) -> Problem {
-    match error {
-        other @ (QueryError::DuplicateParameter { .. }
-        | QueryError::Malformed { .. }
-        | QueryError::UnknownParameter { .. }) => {
-            Problem::http_because(HttpProblem::MalformedQuery, &other)
-        }
-        QueryError::InvalidCursor(source) => {
-            Problem::http_because(HttpProblem::InvalidCursor, &source)
-        }
-    }
-}
-
 fn entry_wire(entry: InvoiceEntry) -> WireInvoiceEntry {
     match entry {
         InvoiceEntry::Invoice {
@@ -221,7 +140,7 @@ pub(super) async fn list(
     State(served): State<Served>,
     uri: Uri,
 ) -> Result<Json<Invoices>, Problem> {
-    let cursor = parse_invoice_query(uri.query()).map_err(query_problem)?;
+    let cursor = parse_cursor_query::<InvoiceCursor>(uri.query()).map_err(query_problem)?;
     let page = served.wallet.invoices(cursor).await?;
     Ok(Json(page_wire(page)))
 }
@@ -253,6 +172,9 @@ pub(super) async fn read(
 
 #[cfg(test)]
 mod tests {
+    use tender_node::CursorError;
+
+    use super::super::query::QueryError;
     use super::*;
 
     #[test]
@@ -375,14 +297,14 @@ mod tests {
 
     #[test]
     fn invoice_query_accepts_only_one_valid_cursor_parameter() {
-        assert_eq!(parse_invoice_query(None), Ok(None));
-        assert_eq!(parse_invoice_query(Some("")), Ok(None));
+        assert_eq!(parse_cursor_query::<InvoiceCursor>(None), Ok(None));
+        assert_eq!(parse_cursor_query::<InvoiceCursor>(Some("")), Ok(None));
         assert_eq!(
-            parse_invoice_query(Some("cursor=invoices.3132")),
+            parse_cursor_query::<InvoiceCursor>(Some("cursor=invoices.3132")),
             Ok(Some(InvoiceCursor::new(b"12".to_vec()).unwrap()))
         );
         assert_eq!(
-            parse_invoice_query(Some("cursor=invoices%2E3132")),
+            parse_cursor_query::<InvoiceCursor>(Some("cursor=invoices%2E3132")),
             Ok(Some(InvoiceCursor::new(b"12".to_vec()).unwrap()))
         );
         for (raw, expected_error, slug) in [
@@ -439,7 +361,7 @@ mod tests {
                 "/problems/malformed-query",
             ),
         ] {
-            let error = parse_invoice_query(Some(raw)).unwrap_err();
+            let error = parse_cursor_query::<InvoiceCursor>(Some(raw)).unwrap_err();
             assert_eq!(error, expected_error, "{raw}");
             let details = query_problem(error).details();
             assert_eq!(

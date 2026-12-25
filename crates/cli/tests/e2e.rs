@@ -2891,12 +2891,7 @@ fn parse_onchain_pay_output(output: &str) -> Result<(String, String), Box<dyn Er
     let sent_line = lines
         .next()
         .ok_or_else(|| format!("missing `sent <txid>` line: {output:?}"))?;
-    let txid = sent_line
-        .strip_prefix("sent ")
-        .and_then(|rest| rest.split([',', ' ']).next())
-        .filter(|txid| !txid.is_empty())
-        .ok_or_else(|| format!("missing txid in sent line: {sent_line:?}"))?
-        .to_string();
+    let txid = parse_onchain_sent_txid(sent_line)?;
     Ok((id, txid))
 }
 
@@ -4147,4 +4142,458 @@ fn a_retried_send_with_the_same_id_pays_once() -> Result<(), Box<dyn Error>> {
     confirm_splice_send(&project, &wallet, &mut events, &txid1, &txid2, &path2)?;
     assert_eq!(received_confirmed_btc(&project, &recipient)?, "0.00040000");
     Ok(())
+}
+
+fn parse_onchain_sent_txid(output: &str) -> Result<String, Box<dyn Error>> {
+    let sent_line = output
+        .lines()
+        .find(|line| line.starts_with("sent "))
+        .ok_or_else(|| format!("missing `sent <txid>` line: {output:?}"))?;
+    let txid = sent_line
+        .strip_prefix("sent ")
+        .and_then(|rest| rest.split([',', ' ']).next())
+        .filter(|txid| !txid.is_empty())
+        .ok_or_else(|| format!("missing txid in sent line: {sent_line:?}"))?
+        .to_string();
+    Ok(txid)
+}
+
+fn raw_mempool(project: &Project) -> Result<BTreeSet<String>, Box<dyn Error>> {
+    let raw = project.bitcoin_cli(&["getrawmempool"])?;
+    let txids: Vec<String> = serde_json::from_str(&raw)?;
+    Ok(txids.into_iter().collect())
+}
+
+fn msat_to_btc(msat: u64) -> Result<String, Box<dyn Error>> {
+    if msat == 0 || !msat.is_multiple_of(1_000) {
+        return Err(format!("expected positive whole-sat msat, got {msat}").into());
+    }
+    let sats = msat / 1_000;
+    Ok(format!("{}.{:08}", sats / 100_000_000, sats % 100_000_000))
+}
+
+fn assert_refused_all_unchanged_then_confirms(
+    project: &Project,
+    wallet: &Wallet,
+    events: &mut EventStream,
+    path: &str,
+    expected_txid: &str,
+    recipient: &str,
+    mempool_before: &BTreeSet<String>,
+) -> Result<(), Box<dyn Error>> {
+    assert_eq!(raw_mempool(project)?, *mempool_before);
+    let still: tender_api::OnchainPayment = wallet.api_get(path)?;
+    assert_eq!(still.state, tender_api::OnchainPaymentState::Confirming);
+    assert_eq!(still.txid.as_deref(), Some(expected_txid));
+    assert_eq!(still.fee_rate_sat_per_vb, 1);
+    project.mine(1)?;
+    lsp_at_tip(project)?;
+    wait_for_onchain_event(
+        events,
+        wallet,
+        tender_api::EVENT_ONCHAIN_PAYMENT_CONFIRMED,
+        path,
+    )?;
+    let confirmed: tender_api::OnchainPayment = wallet.api_get(path)?;
+    assert_eq!(confirmed.state, tender_api::OnchainPaymentState::Confirmed);
+    assert_eq!(confirmed.txid.as_deref(), Some(expected_txid));
+    assert_eq!(confirmed.fee_rate_sat_per_vb, 1);
+    let msat = confirmed
+        .amount_msat
+        .map(|a| a.0.0)
+        .ok_or_else(|| format!("confirmed all send missing amount_msat: {confirmed:?}"))?;
+    assert_eq!(
+        received_confirmed_btc(project, recipient)?,
+        msat_to_btc(msat)?
+    );
+    Ok(())
+}
+
+fn wait_for_tx_in_mempool(project: &Project, expected_txid: &str) -> Result<(), Box<dyn Error>> {
+    let mut mempool_error = None;
+    until("the transaction to enter the mempool", WAIT, || {
+        let raw = project.bitcoin_cli(&["getrawmempool"])?;
+        match serde_json::from_str::<Vec<String>>(&raw) {
+            Ok(txids) => Ok(txids.iter().any(|txid| txid == expected_txid)),
+            Err(err) => {
+                mempool_error = Some(err);
+                Ok(true)
+            }
+        }
+    })?;
+    if let Some(err) = mempool_error {
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+fn assert_bump_problem(
+    wallet: &Wallet,
+    path: &str,
+    fee_rate_sat_per_vb: u64,
+    expected_status: StatusCode,
+    expected_type: &str,
+) -> Result<(Option<String>, serde_json::Value), Box<dyn Error>> {
+    let (status, location, problem) = wallet.api_post(
+        path,
+        &serde_json::json!({ "fee_rate_sat_per_vb": fee_rate_sat_per_vb }),
+    )?;
+    assert_eq!(status, expected_status, "{path}: {problem}");
+    assert_eq!(
+        problem.get("type").and_then(serde_json::Value::as_str),
+        Some(expected_type),
+        "{path}: {problem}"
+    );
+    Ok((location, problem))
+}
+
+fn assert_splice_bump_refusals(wallet: &Wallet, bump_path: &str) -> Result<(), Box<dyn Error>> {
+    let unknown_path = format!("/onchain-payments/{}/bump", "99".repeat(32));
+    assert_bump_problem(
+        wallet,
+        &unknown_path,
+        5,
+        StatusCode::NOT_FOUND,
+        "/problems/not-found",
+    )?;
+    assert_bump_problem(
+        wallet,
+        "/onchain-payments/not-hex/bump",
+        5,
+        StatusCode::NOT_FOUND,
+        "/problems/not-found",
+    )?;
+    assert_bump_problem(
+        wallet,
+        bump_path,
+        0,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "/problems/fee-rate-too-low",
+    )?;
+    let (_, too_low) = assert_bump_problem(
+        wallet,
+        bump_path,
+        1,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "/problems/bump-fee-rate-too-low",
+    )?;
+    assert_eq!(
+        too_low
+            .get("fee_rate_sat_per_vb")
+            .and_then(serde_json::Value::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        too_low
+            .get("min_fee_rate_sat_per_vb")
+            .and_then(serde_json::Value::as_u64),
+        Some(2),
+        "{too_low}"
+    );
+    Ok(())
+}
+
+fn run_bump(wallet: &Wallet, id: &str, rate: &str) -> Result<(String, String), Box<dyn Error>> {
+    let ended = wallet.run_within(WAIT, &["bump", id, rate])?;
+    assert!(
+        ended.status.success(),
+        "tender bump {id} {rate} exited {}: {}",
+        ended.status,
+        ended.stderr
+    );
+    Ok((parse_onchain_sent_txid(&ended.stdout)?, ended.stderr))
+}
+
+fn verify_splice_out_bump() -> Result<(), Box<dyn Error>> {
+    const SEND_MSAT: &str = "20000000";
+
+    let (project, wallet) = with_a_channel()?;
+    project.mine(1)?;
+    lsp_at_tip(&project)?;
+    let opened_txid = funding_txid(&the_channel(&project)?)?.to_string();
+    let recipient1 = new_harness_address(&project)?;
+    let recipient2 = new_harness_address(&project)?;
+    let mut events = wallet.subscribe()?;
+
+    let out = wallet.run(&[
+        "pay",
+        &recipient1,
+        SEND_MSAT,
+        "--fee-rate",
+        "1",
+        "--below-estimate",
+    ])?;
+    let (id1, old_txid) = parse_onchain_pay_output(&out)?;
+    let path1 = format!("/onchain-payments/{id1}");
+    let bump_path1 = format!("{path1}/bump");
+    wait_for_onchain_event(
+        &mut events,
+        &wallet,
+        tender_api::EVENT_ONCHAIN_PAYMENT_CONFIRMING,
+        &path1,
+    )?;
+    wait_for_tx_in_mempool(&project, &old_txid)?;
+    assert_splice_bump_refusals(&wallet, &bump_path1)?;
+
+    let mut bump_events = wallet.subscribe()?;
+    let (new_txid, bump_stderr) = run_bump(&wallet, &id1, "5")?;
+    assert!(
+        bump_stderr.contains("waiting for the fee bump"),
+        "expected async wait notice on stderr: {bump_stderr:?}"
+    );
+    assert_ne!(new_txid, old_txid, "expected replacement txid");
+    wait_for_onchain_event(
+        &mut bump_events,
+        &wallet,
+        tender_api::EVENT_ONCHAIN_PAYMENT_CONFIRMING,
+        &path1,
+    )?;
+    wait_for_tx_in_mempool(&project, &new_txid)?;
+    assert!(!raw_mempool(&project)?.contains(&old_txid));
+
+    project.mine(1)?;
+    lsp_at_tip(&project)?;
+    wait_for_onchain_event(
+        &mut bump_events,
+        &wallet,
+        tender_api::EVENT_ONCHAIN_PAYMENT_CONFIRMED,
+        &path1,
+    )?;
+    let confirmed: tender_api::OnchainPayment = wallet.api_get(&path1)?;
+    assert_eq!(confirmed.state, tender_api::OnchainPaymentState::Confirmed);
+    assert_eq!(confirmed.txid.as_deref(), Some(new_txid.as_str()));
+    assert_eq!(confirmed.fee_rate_sat_per_vb, 5);
+    assert_eq!(received_confirmed_btc(&project, &recipient1)?, "0.00020000");
+    wait_for_splice_locked(&project, &wallet, &opened_txid, &new_txid)?;
+
+    let (location, not_confirming) = assert_bump_problem(
+        &wallet,
+        &bump_path1,
+        10,
+        StatusCode::CONFLICT,
+        "/problems/onchain-payment-not-confirming",
+    )?;
+    assert_eq!(location.as_deref(), Some(path1.as_str()));
+    assert_eq!(
+        not_confirming
+            .get("state")
+            .and_then(serde_json::Value::as_str),
+        Some("confirmed")
+    );
+    verify_splice_all_bump_refused(&project, &wallet, &recipient2)
+}
+
+fn verify_splice_all_bump_refused(
+    project: &Project,
+    wallet: &Wallet,
+    recipient: &str,
+) -> Result<(), Box<dyn Error>> {
+    const DEPOSIT_SAT: u64 = 50_000;
+    const DEPOSIT_MSAT: u64 = DEPOSIT_SAT * 1_000;
+    let mut all_events = wallet.subscribe()?;
+    let all_out = wallet.run(&[
+        "pay",
+        recipient,
+        "all",
+        "--fee-rate",
+        "1",
+        "--below-estimate",
+    ])?;
+    let (all_id, all_txid) = parse_onchain_pay_output(&all_out)?;
+    let all_path = format!("/onchain-payments/{all_id}");
+    wait_for_onchain_event(
+        &mut all_events,
+        wallet,
+        tender_api::EVENT_ONCHAIN_PAYMENT_CONFIRMING,
+        &all_path,
+    )?;
+    wait_for_tx_in_mempool(project, &all_txid)?;
+
+    let deposit_addr = wallet.run(&["address"])?;
+    let deposit_txid = project.send_to_address(&deposit_addr, DEPOSIT_SAT)?;
+    all_events.wait_for(wallet, tender_api::EVENT_ONCHAIN_RECEIVED)?;
+    // Confirm only the deposit so the all splice-out stays unconfirmed in the mempool.
+    let miner_addr = new_harness_address(project)?;
+    project.bitcoin_cli(&[
+        "generateblock",
+        &miner_addr,
+        &format!("[\"{deposit_txid}\"]"),
+    ])?;
+    lsp_at_tip(project)?;
+    all_events.wait_for(wallet, tender_api::EVENT_ONCHAIN_RECEIVED)?;
+    let has_waiting = |w: &Wallet| -> Result<bool, Box<dyn Error>> {
+        let balance: tender_api::Balance = w.api_get("/balance")?;
+        Ok(balance.pending.iter().any(|part| {
+            matches!(
+                part,
+                tender_api::PendingPart::Waiting { amount_msat } if amount_msat.0.0 == DEPOSIT_MSAT
+            )
+        }))
+    };
+    assert!(
+        has_waiting(wallet)?,
+        "expected confirmed deposit to wait during unlocked all splice-out"
+    );
+
+    let mempool_before = raw_mempool(project)?;
+    assert!(mempool_before.contains(&all_txid));
+    let (_, funds) = assert_bump_problem(
+        wallet,
+        &format!("{all_path}/bump"),
+        50,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "/problems/bump-insufficient-funds",
+    )?;
+    assert_eq!(
+        funds
+            .get("fee_rate_sat_per_vb")
+            .and_then(serde_json::Value::as_u64),
+        Some(50)
+    );
+    assert!(
+        has_waiting(wallet)?,
+        "expected refused splice-out bump to leave waiting on-chain deposit untouched"
+    );
+    assert_refused_all_unchanged_then_confirms(
+        project,
+        wallet,
+        &mut all_events,
+        &all_path,
+        &all_txid,
+        recipient,
+        &mempool_before,
+    )
+}
+
+fn verify_direct_all_bump_refused(
+    project: &Project,
+    wallet: &Wallet,
+    events: &mut EventStream,
+    recipient: &str,
+) -> Result<(), Box<dyn Error>> {
+    let (all_id, all_txid, _) = start_direct_payment(
+        wallet,
+        events,
+        &[
+            "pay",
+            recipient,
+            "all",
+            "--fee-rate",
+            "1",
+            "--below-estimate",
+        ],
+    )?;
+    let all_path = format!("/onchain-payments/{all_id}");
+    wait_for_tx_in_mempool(project, &all_txid)?;
+    let mempool_before = raw_mempool(project)?;
+    assert!(mempool_before.contains(&all_txid));
+    let (_, funds) = assert_bump_problem(
+        wallet,
+        &format!("{all_path}/bump"),
+        5,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "/problems/bump-insufficient-funds",
+    )?;
+    assert_eq!(
+        funds
+            .get("fee_rate_sat_per_vb")
+            .and_then(serde_json::Value::as_u64),
+        Some(5)
+    );
+    assert_refused_all_unchanged_then_confirms(
+        project,
+        wallet,
+        events,
+        &all_path,
+        &all_txid,
+        recipient,
+        &mempool_before,
+    )
+}
+
+fn verify_direct_send_bump() -> Result<(), Box<dyn Error>> {
+    let (project, wallet) = fresh()?;
+    let mut events = wallet.subscribe()?;
+    let recipient1 = new_harness_address(&project)?;
+    let recipient2 = new_harness_address(&project)?;
+
+    project.send_to_address(&wallet.run(&["address"])?, 100_000)?;
+    events.wait_past(&wallet, tender_api::EVENT_ONCHAIN_RECEIVED)?;
+    project.mine(1)?;
+    lsp_at_tip(&project)?;
+    events.wait_past(&wallet, tender_api::EVENT_ONCHAIN_RECEIVED)?;
+    wait_for_no_channel_balance(&wallet, 100_000_000, "funded direct wallet for bump")?;
+
+    let (id1, old_txid, _) = start_direct_payment(
+        &wallet,
+        &mut events,
+        &[
+            "pay",
+            &recipient1,
+            "20000000",
+            "--fee-rate",
+            "1",
+            "--below-estimate",
+        ],
+    )?;
+    let path1 = format!("/onchain-payments/{id1}");
+    let bump_path1 = format!("{path1}/bump");
+    wait_for_tx_in_mempool(&project, &old_txid)?;
+
+    let (_, too_low) = assert_bump_problem(
+        &wallet,
+        &bump_path1,
+        1,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "/problems/bump-fee-rate-too-low",
+    )?;
+    assert_eq!(
+        too_low
+            .get("fee_rate_sat_per_vb")
+            .and_then(serde_json::Value::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        too_low
+            .get("min_fee_rate_sat_per_vb")
+            .and_then(serde_json::Value::as_u64),
+        Some(3),
+        "{too_low}"
+    );
+
+    let mut bump_events = wallet.subscribe()?;
+    let (new_txid, bump_stderr) = run_bump(&wallet, &id1, "5")?;
+    assert!(
+        bump_stderr.is_empty(),
+        "expected sync direct bump with empty stderr: {bump_stderr:?}"
+    );
+    assert_ne!(new_txid, old_txid, "expected replacement txid");
+    wait_for_onchain_event(
+        &mut bump_events,
+        &wallet,
+        tender_api::EVENT_ONCHAIN_PAYMENT_CONFIRMING,
+        &path1,
+    )?;
+    wait_for_tx_in_mempool(&project, &new_txid)?;
+    assert!(!raw_mempool(&project)?.contains(&old_txid));
+
+    let confirmed = confirm_direct_payment(
+        &project,
+        &wallet,
+        &mut bump_events,
+        &path1,
+        &new_txid,
+        &recipient1,
+        20_000_000,
+    )?;
+    assert_eq!(confirmed.fee_rate_sat_per_vb, 5);
+
+    verify_direct_all_bump_refused(&project, &wallet, &mut events, &recipient2)
+}
+
+#[test]
+#[ignore = "needs Docker and just images; run with just e2e"]
+fn a_send_bid_low_is_bumped_and_the_bump_confirms() -> Result<(), Box<dyn Error>> {
+    verify_splice_out_bump()?;
+    verify_direct_send_bump()
 }

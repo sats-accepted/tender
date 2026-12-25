@@ -1136,3 +1136,238 @@ fn a_kill_at_each_write_of_a_direct_send_recovers_and_pays_once() -> Result<(), 
     })?;
     Ok(())
 }
+
+fn start_low_direct_send(
+    project: &Project,
+    wallet: &Wallet,
+    id: &str,
+    addr: &str,
+) -> Result<(String, String), Box<dyn Error>> {
+    let mut events = wallet.subscribe()?;
+    let path = format!("/onchain-payments/{id}");
+    let out = wallet.run(&[
+        "pay",
+        addr,
+        DIRECT_SEND_STR,
+        "--id",
+        id,
+        "--fee-rate",
+        "1",
+        "--below-estimate",
+    ])?;
+    let (_, v0_txid) = parse_onchain_pay_output(&out)?;
+    wait_for_onchain_event(
+        &mut events,
+        wallet,
+        tender_api::EVENT_ONCHAIN_PAYMENT_CONFIRMING,
+        &path,
+    )?;
+    wait_for_tx_in_mempool(project, &v0_txid)?;
+    Ok((path, v0_txid))
+}
+
+fn verify_direct_bump_kill_after_pending(
+    project: &Project,
+    wallet: &mut Wallet,
+    faults: &Faults,
+) -> Result<u64, Box<dyn Error>> {
+    let id = "b1".repeat(32);
+    let addr = new_harness_address(project)?;
+    let (path, v0_txid) = start_low_direct_send(project, wallet, &id, &addr)?;
+
+    wallet.restart(
+        project,
+        &faults.env("write prepared_onchain_txs//* 1 gate:bw1"),
+    )?;
+    let mut bumping = wallet.spawn(&["bump", &id, "5"])?;
+    faults.parked("bw1")?;
+    wallet.daemon.stop();
+    bumping.stop();
+    wallet.start_again(project, &[])?;
+
+    let after: tender_api::OnchainPayment = wallet.api_get(&path)?;
+    assert_eq!(after.state, tender_api::OnchainPaymentState::Confirming);
+    assert_eq!(after.txid.as_deref(), Some(v0_txid.as_str()));
+    assert_eq!(after.fee_rate_sat_per_vb, 1);
+    wait_for_tx_in_mempool(project, &v0_txid)?;
+
+    let mut events = wallet.subscribe()?;
+    let bump_out = wallet.run(&["bump", &id, "5"])?;
+    let v2_txid = parse_onchain_sent_txid(&bump_out)?;
+    assert_ne!(v2_txid, v0_txid);
+    wait_for_tx_in_mempool(project, &v2_txid)?;
+    let confirmed = confirm_direct_payment(
+        project,
+        wallet,
+        &mut events,
+        &path,
+        &v2_txid,
+        &addr,
+        DIRECT_SEND_MSAT,
+    )?;
+    assert_eq!(confirmed.fee_rate_sat_per_vb, 5);
+    spent_msat(&confirmed)
+}
+
+fn verify_reconciled_direct_bump(
+    project: &Project,
+    wallet: &Wallet,
+    path: &str,
+    addr: &str,
+    v0_txid: &str,
+) -> Result<u64, Box<dyn Error>> {
+    let mut events = wallet.subscribe()?;
+    let after: tender_api::OnchainPayment = wallet.api_get(path)?;
+    assert_eq!(after.state, tender_api::OnchainPaymentState::Confirming);
+    assert_eq!(after.fee_rate_sat_per_vb, 5);
+    let v1_txid = after
+        .txid
+        .as_deref()
+        .ok_or_else(|| format!("reconciled direct bump has no txid: {after:?}"))?;
+    assert_ne!(v1_txid, v0_txid);
+    wait_for_tx_in_mempool(project, v1_txid)?;
+    let confirmed = confirm_direct_payment(
+        project,
+        wallet,
+        &mut events,
+        path,
+        v1_txid,
+        addr,
+        DIRECT_SEND_MSAT,
+    )?;
+    assert_eq!(confirmed.fee_rate_sat_per_vb, 5);
+    spent_msat(&confirmed)
+}
+
+fn verify_direct_bump_kill_after_prepared(
+    project: &Project,
+    wallet: &mut Wallet,
+    faults: &Faults,
+) -> Result<u64, Box<dyn Error>> {
+    let id = "b2".repeat(32);
+    let addr = new_harness_address(project)?;
+    let (path, v0_txid) = start_low_direct_send(project, wallet, &id, &addr)?;
+
+    let plan = format!("write tender/onchain_payments/{id} 2 gate:bw2");
+    wallet.restart(project, &faults.env(&plan))?;
+    let mut bumping = wallet.spawn(&["bump", &id, "5"])?;
+    faults.parked("bw2")?;
+    wallet.daemon.stop();
+    bumping.stop();
+    wallet.start_again(project, &[])?;
+
+    verify_reconciled_direct_bump(project, wallet, &path, &addr, &v0_txid)
+}
+
+fn verify_direct_bump_fail_after_prepared(
+    project: &Project,
+    wallet: &mut Wallet,
+    faults: &Faults,
+) -> Result<u64, Box<dyn Error>> {
+    let id = "b3".repeat(32);
+    let addr = new_harness_address(project)?;
+    let (path, v0_txid) = start_low_direct_send(project, wallet, &id, &addr)?;
+
+    wallet.restart(
+        project,
+        &faults.env("write prepared_onchain_txs//* 1 fail-after"),
+    )?;
+    let mut bumping = wallet.spawn(&["bump", &id, "5"])?;
+    let key_path = format!("prepared_onchain_txs//{id}_00000001");
+    faults.fail_stopped(
+        wallet,
+        "prepared on-chain transaction write",
+        &id,
+        &Cause::Injected {
+            op: "write",
+            path: &key_path,
+        },
+        None,
+    )?;
+    bumping.stop();
+    wallet.start_again(project, &[])?;
+
+    verify_reconciled_direct_bump(project, wallet, &path, &addr, &v0_txid)
+}
+
+fn verify_direct_bump_signed_landed_never_broadcast(
+    project: &Project,
+    wallet: &mut Wallet,
+    faults: &Faults,
+) -> Result<u64, Box<dyn Error>> {
+    let id = "b4".repeat(32);
+    let addr = new_harness_address(project)?;
+    let (path, v0_txid) = start_low_direct_send(project, wallet, &id, &addr)?;
+
+    let plan = format!("write tender/onchain_payments/{id} 2 fail-after");
+    wallet.restart(project, &faults.env(&plan))?;
+    let (status, location, problem) = wallet.api_post(
+        &format!("{path}/bump"),
+        &serde_json::json!({ "fee_rate_sat_per_vb": 5 }),
+    )?;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{problem}");
+    assert_eq!(location, None);
+    assert_eq!(
+        problem.get("type").and_then(serde_json::Value::as_str),
+        Some("/problems/record-failed"),
+        "{problem}"
+    );
+    let before: tender_api::OnchainPayment = wallet.api_get(&path)?;
+    assert_eq!(before.state, tender_api::OnchainPaymentState::Confirming);
+    assert_eq!(before.fee_rate_sat_per_vb, 5);
+    let v1_txid = before
+        .txid
+        .clone()
+        .ok_or_else(|| format!("signed direct bump has no txid: {before:?}"))?;
+    assert_ne!(v1_txid, v0_txid);
+    let mempool: Vec<String> = serde_json::from_str(&project.bitcoin_cli(&["getrawmempool"])?)?;
+    assert!(
+        mempool.contains(&v0_txid),
+        "expected v0 to remain in mempool before restart: {mempool:?}"
+    );
+    assert!(
+        !mempool.contains(&v1_txid),
+        "SignedUnrecorded bump broadcast before restart: {mempool:?}"
+    );
+
+    wallet.restart(project, &[])?;
+    let mut events = wallet.subscribe()?;
+    let after: tender_api::OnchainPayment = wallet.api_get(&path)?;
+    assert_eq!(after.state, tender_api::OnchainPaymentState::Confirming);
+    assert_eq!(after.txid.as_deref(), Some(v1_txid.as_str()));
+    wait_for_tx_in_mempool(project, &v1_txid)?;
+    let confirmed = confirm_direct_payment(
+        project,
+        wallet,
+        &mut events,
+        &path,
+        &v1_txid,
+        &addr,
+        DIRECT_SEND_MSAT,
+    )?;
+    assert_eq!(confirmed.fee_rate_sat_per_vb, 5);
+    spent_msat(&confirmed)
+}
+
+#[test]
+#[ignore = "needs Docker, just images and the fault-injection tenderd; run with just e2e-faults"]
+fn a_kill_at_each_write_of_a_direct_bump_recovers_and_pays_once() -> Result<(), Box<dyn Error>> {
+    let msat = |v| tender_api::MsatString(tender_core::amount::Msat(v));
+    let (project, mut wallet, faults) = faulty_direct_wallet()?;
+    let mut spent = 0_u64;
+    spent += verify_direct_bump_kill_after_pending(&project, &mut wallet, &faults)?;
+    spent += verify_direct_bump_kill_after_prepared(&project, &mut wallet, &faults)?;
+    spent += verify_direct_bump_fail_after_prepared(&project, &mut wallet, &faults)?;
+    spent += verify_direct_bump_signed_landed_never_broadcast(&project, &mut wallet, &faults)?;
+
+    let remaining = 200_000_000 - spent;
+    balance_once(&wallet, remaining, "exact remaining direct balance", |b| {
+        b.spendable_msat.0.0 == 0
+            && b.pending
+                == [tender_api::PendingPart::NoChannel {
+                    amount_msat: msat(remaining),
+                }]
+            && !b.uncounted
+    })?;
+    Ok(())
+}

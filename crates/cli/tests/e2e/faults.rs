@@ -732,3 +732,407 @@ fn a_kill_at_each_write_of_an_onchain_send_recovers_and_pays_once() -> Result<()
     verify_kill_at_write_two(&project, &mut wallet, &faults)?;
     verify_kill_at_write_three(&project, &mut wallet, &faults)
 }
+
+fn faulty_direct_wallet() -> Result<(Project, Wallet, Faults), Box<dyn Error>> {
+    if std::env::var_os(TENDERD_VAR).is_none() {
+        return Err(format!("{TENDERD_VAR} is unset; run with just e2e-faults").into());
+    }
+    let msat = |v| tender_api::MsatString(tender_core::amount::Msat(v));
+    let (project, wallet) = fresh()?;
+    let faults = Faults::new(&wallet)?;
+    let mut events = wallet.subscribe()?;
+    project.send_to_address(&wallet.run(&["address"])?, 200_000)?;
+    events.wait_past(&wallet, tender_api::EVENT_ONCHAIN_RECEIVED)?;
+    project.mine(1)?;
+    lsp_at_tip(&project)?;
+    events.wait_past(&wallet, tender_api::EVENT_ONCHAIN_RECEIVED)?;
+    balance_once(&wallet, 200_000_000, "funded direct wallet", |b| {
+        b.spendable_msat.0.0 == 0
+            && b.pending
+                == [tender_api::PendingPart::NoChannel {
+                    amount_msat: msat(200_000_000),
+                }]
+            && !b.uncounted
+    })?;
+    Ok((project, wallet, faults))
+}
+
+struct DirectKill<'a> {
+    address: &'a str,
+    amount_msat: &'a str,
+    gate: &'a str,
+    id: &'a str,
+    plan: &'a str,
+}
+
+fn kill_at_direct_plan(
+    project: &Project,
+    wallet: &mut Wallet,
+    faults: &Faults,
+    point: &DirectKill<'_>,
+) -> Result<(), Box<dyn Error>> {
+    wallet.restart(project, &faults.env(point.plan))?;
+    let mut paying = wallet.spawn(&["pay", point.address, point.amount_msat, "--id", point.id])?;
+    faults.parked(point.gate)?;
+    wallet.daemon.stop();
+    paying.stop();
+    wallet.start_again(project, &[])
+}
+
+const DIRECT_SEND_MSAT: u64 = 20_000_000;
+const DIRECT_SEND_STR: &str = "20000000";
+
+fn spent_msat(payment: &tender_api::OnchainPayment) -> Result<u64, Box<dyn Error>> {
+    Ok(DIRECT_SEND_MSAT + known_fee_msat(payment)?)
+}
+
+/// Write 1: before `Negotiating` commits and before LDK Node prepares the transaction.
+fn verify_direct_kill_at_write_one(
+    project: &Project,
+    wallet: &mut Wallet,
+    faults: &Faults,
+) -> Result<u64, Box<dyn Error>> {
+    let id = "d1".repeat(32);
+    let path = format!("/onchain-payments/{id}");
+    let addr = new_harness_address(project)?;
+    let plan = format!("write tender/onchain_payments/{id} 1 gate:dw1");
+    kill_at_direct_plan(
+        project,
+        wallet,
+        faults,
+        &DirectKill {
+            address: &addr,
+            amount_msat: DIRECT_SEND_STR,
+            gate: "dw1",
+            id: &id,
+            plan: &plan,
+        },
+    )?;
+    let (status, _, _) = wallet.api(Method::GET, &path, Bytes::new())?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let mut events = wallet.subscribe()?;
+    let out = wallet.run(&["pay", &addr, DIRECT_SEND_STR, "--id", &id])?;
+    let (_, txid) = parse_onchain_pay_output(&out)?;
+    wait_for_onchain_event(
+        &mut events,
+        wallet,
+        tender_api::EVENT_ONCHAIN_PAYMENT_CONFIRMING,
+        &path,
+    )?;
+    let confirmed = confirm_direct_payment(
+        project,
+        wallet,
+        &mut events,
+        &path,
+        &txid,
+        &addr,
+        DIRECT_SEND_MSAT,
+    )?;
+    spent_msat(&confirmed)
+}
+
+/// Write 2: after `Negotiating` commits, before `prepared_onchain_txs` commits.
+fn verify_direct_kill_at_prepared_write(
+    project: &Project,
+    wallet: &mut Wallet,
+    faults: &Faults,
+) -> Result<u64, Box<dyn Error>> {
+    let id = "d2".repeat(32);
+    let path = format!("/onchain-payments/{id}");
+    let addr = new_harness_address(project)?;
+    let plan = "write prepared_onchain_txs//* 1 gate:dw2";
+    kill_at_direct_plan(
+        project,
+        wallet,
+        faults,
+        &DirectKill {
+            address: &addr,
+            amount_msat: DIRECT_SEND_STR,
+            gate: "dw2",
+            id: &id,
+            plan,
+        },
+    )?;
+    let after: tender_api::OnchainPayment = wallet.api_get(&path)?;
+    assert_eq!(
+        after.state,
+        tender_api::OnchainPaymentState::Failed,
+        "{after:?}"
+    );
+    assert_eq!(
+        after.failure.as_ref().map(|f| f.reason.as_str()),
+        Some("interrupted"),
+        "{after:?}"
+    );
+    let mut events = wallet.subscribe()?;
+    let (status, location, body) = wallet.api_post(
+        "/onchain-payments",
+        &serde_json::json!({
+            "id": id,
+            "address": addr,
+            "amount_msat": DIRECT_SEND_STR,
+        }),
+    )?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(location.as_deref(), Some(path.as_str()));
+    let retried: tender_api::OnchainPayment = serde_json::from_value(body)?;
+    let txid = retried
+        .txid
+        .as_deref()
+        .ok_or_else(|| format!("retried direct send has no txid: {retried:?}"))?;
+    wait_for_onchain_event(
+        &mut events,
+        wallet,
+        tender_api::EVENT_ONCHAIN_PAYMENT_CONFIRMING,
+        &path,
+    )?;
+    let confirmed = confirm_direct_payment(
+        project,
+        wallet,
+        &mut events,
+        &path,
+        txid,
+        &addr,
+        DIRECT_SEND_MSAT,
+    )?;
+    spent_msat(&confirmed)
+}
+
+/// Kills after `prepared_onchain_txs` committed: before BDK persist, before payment-store persist,
+/// or before Tender's `Signed` record commits. Restart repair reconciles `Signed` and broadcasts.
+fn verify_direct_kill_after_prepared(
+    project: &Project,
+    wallet: &mut Wallet,
+    faults: &Faults,
+    id_byte: &str,
+    plan_template: &str,
+    gate: &str,
+) -> Result<u64, Box<dyn Error>> {
+    let id = id_byte.repeat(32);
+    let path = format!("/onchain-payments/{id}");
+    let addr = new_harness_address(project)?;
+    let plan = plan_template.replace("{id}", &id);
+    kill_at_direct_plan(
+        project,
+        wallet,
+        faults,
+        &DirectKill {
+            address: &addr,
+            amount_msat: DIRECT_SEND_STR,
+            gate,
+            id: &id,
+            plan: &plan,
+        },
+    )?;
+    let mut events = wallet.subscribe()?;
+    let after: tender_api::OnchainPayment = wallet.api_get(&path)?;
+    assert_eq!(
+        after.state,
+        tender_api::OnchainPaymentState::Confirming,
+        "{after:?}"
+    );
+    let txid = after
+        .txid
+        .as_deref()
+        .ok_or_else(|| format!("reconciled direct send has no txid: {after:?}"))?;
+    assert_onchain_conflict(
+        wallet,
+        &id,
+        &addr,
+        DIRECT_SEND_STR,
+        tender_api::PROBLEM_ONCHAIN_PAYMENT_EXISTS,
+        &path,
+    )?;
+    let confirmed = confirm_direct_payment(
+        project,
+        wallet,
+        &mut events,
+        &path,
+        txid,
+        &addr,
+        DIRECT_SEND_MSAT,
+    )?;
+    spent_msat(&confirmed)
+}
+
+/// `fail-after` on `prepared_onchain_txs`: the record lands, LDK Node fail-stops (exit 74), and
+/// restart repair reconciles `Signed` and broadcasts it once.
+fn verify_direct_fail_after_prepared(
+    project: &Project,
+    wallet: &mut Wallet,
+    faults: &Faults,
+) -> Result<u64, Box<dyn Error>> {
+    let id = "d6".repeat(32);
+    let path = format!("/onchain-payments/{id}");
+    let addr = new_harness_address(project)?;
+    wallet.restart(
+        project,
+        &faults.env("write prepared_onchain_txs//* 1 fail-after"),
+    )?;
+    let mut paying = wallet.spawn(&["pay", &addr, DIRECT_SEND_STR, "--id", &id])?;
+    let key_path = format!("prepared_onchain_txs//{id}_00000000");
+    faults.fail_stopped(
+        wallet,
+        "prepared on-chain transaction write",
+        &id,
+        &Cause::Injected {
+            op: "write",
+            path: &key_path,
+        },
+        None,
+    )?;
+    paying.stop();
+    wallet.start_again(project, &[])?;
+
+    let mut events = wallet.subscribe()?;
+    let after: tender_api::OnchainPayment = wallet.api_get(&path)?;
+    assert_eq!(
+        after.state,
+        tender_api::OnchainPaymentState::Confirming,
+        "{after:?}"
+    );
+    let txid = after
+        .txid
+        .as_deref()
+        .ok_or_else(|| format!("reconciled direct send has no txid: {after:?}"))?;
+    assert_onchain_conflict(
+        wallet,
+        &id,
+        &addr,
+        DIRECT_SEND_STR,
+        tender_api::PROBLEM_ONCHAIN_PAYMENT_EXISTS,
+        &path,
+    )?;
+    let confirmed = confirm_direct_payment(
+        project,
+        wallet,
+        &mut events,
+        &path,
+        txid,
+        &addr,
+        DIRECT_SEND_MSAT,
+    )?;
+    spent_msat(&confirmed)
+}
+
+/// `fail-after` on Tender's `Signed` write: `Signed` lands on disk, POST returns 500 without
+/// broadcasting, and the next start rebroadcasts the signed transaction once.
+fn verify_direct_signed_landed_never_broadcast(
+    project: &Project,
+    wallet: &mut Wallet,
+    faults: &Faults,
+) -> Result<u64, Box<dyn Error>> {
+    let id = "d7".repeat(32);
+    let path = format!("/onchain-payments/{id}");
+    let addr = new_harness_address(project)?;
+    let plan = format!("write tender/onchain_payments/{id} 2 fail-after");
+    wallet.restart(project, &faults.env(&plan))?;
+    let (status, location, problem) = wallet.api_post(
+        "/onchain-payments",
+        &serde_json::json!({
+            "id": id,
+            "address": addr,
+            "amount_msat": DIRECT_SEND_STR,
+        }),
+    )?;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{problem}");
+    assert_eq!(location, None);
+    assert_eq!(
+        problem.get("type").and_then(serde_json::Value::as_str),
+        Some("/problems/record-failed"),
+        "{problem}"
+    );
+    let before: tender_api::OnchainPayment = wallet.api_get(&path)?;
+    assert_eq!(
+        before.state,
+        tender_api::OnchainPaymentState::Confirming,
+        "{before:?}"
+    );
+    let txid = before
+        .txid
+        .clone()
+        .ok_or_else(|| format!("signed direct send has no txid: {before:?}"))?;
+    let mempool: Vec<String> = serde_json::from_str(&project.bitcoin_cli(&["getrawmempool"])?)?;
+    assert!(
+        !mempool.contains(&txid),
+        "SignedUnrecorded broadcast before restart: {mempool:?}"
+    );
+
+    wallet.restart(project, &[])?;
+    let mut events = wallet.subscribe()?;
+    let after: tender_api::OnchainPayment = wallet.api_get(&path)?;
+    assert_eq!(
+        after.state,
+        tender_api::OnchainPaymentState::Confirming,
+        "{after:?}"
+    );
+    assert_eq!(after.txid.as_deref(), Some(txid.as_str()));
+    until("startup repair to rebroadcast the signed tx", WAIT, || {
+        Ok(project.bitcoin_cli(&["getrawmempool"])?.contains(&txid))
+    })?;
+    assert_onchain_conflict(
+        wallet,
+        &id,
+        &addr,
+        DIRECT_SEND_STR,
+        tender_api::PROBLEM_ONCHAIN_PAYMENT_EXISTS,
+        &path,
+    )?;
+    let confirmed = confirm_direct_payment(
+        project,
+        wallet,
+        &mut events,
+        &path,
+        &txid,
+        &addr,
+        DIRECT_SEND_MSAT,
+    )?;
+    spent_msat(&confirmed)
+}
+
+#[test]
+#[ignore = "needs Docker, just images and the fault-injection tenderd; run with just e2e-faults"]
+fn a_kill_at_each_write_of_a_direct_send_recovers_and_pays_once() -> Result<(), Box<dyn Error>> {
+    let msat = |v| tender_api::MsatString(tender_core::amount::Msat(v));
+    let (project, mut wallet, faults) = faulty_direct_wallet()?;
+    let mut spent = 0_u64;
+    spent += verify_direct_kill_at_write_one(&project, &mut wallet, &faults)?;
+    spent += verify_direct_kill_at_prepared_write(&project, &mut wallet, &faults)?;
+    spent += verify_direct_kill_after_prepared(
+        &project,
+        &mut wallet,
+        &faults,
+        "d3",
+        "write bdk_wallet//tx_graph 1 gate:dw3",
+        "dw3",
+    )?;
+    spent += verify_direct_kill_after_prepared(
+        &project,
+        &mut wallet,
+        &faults,
+        "d4",
+        "write payments//* 1 gate:dw3b",
+        "dw3b",
+    )?;
+    spent += verify_direct_kill_after_prepared(
+        &project,
+        &mut wallet,
+        &faults,
+        "d5",
+        "write tender/onchain_payments/{id} 2 gate:dw4",
+        "dw4",
+    )?;
+    spent += verify_direct_fail_after_prepared(&project, &mut wallet, &faults)?;
+    spent += verify_direct_signed_landed_never_broadcast(&project, &mut wallet, &faults)?;
+
+    let remaining = 200_000_000 - spent;
+    balance_once(&wallet, remaining, "exact remaining direct balance", |b| {
+        b.spendable_msat.0.0 == 0
+            && b.pending
+                == [tender_api::PendingPart::NoChannel {
+                    amount_msat: msat(remaining),
+                }]
+            && !b.uncounted
+    })?;
+    Ok(())
+}

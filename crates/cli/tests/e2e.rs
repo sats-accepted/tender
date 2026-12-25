@@ -3419,3 +3419,302 @@ fn sending_all_leaves_the_channel_open_with_nothing_on_the_wallets_side()
     );
     Ok(())
 }
+
+fn confirm_direct_payment(
+    project: &Project,
+    wallet: &Wallet,
+    events: &mut EventStream,
+    path: &str,
+    expected_txid: &str,
+    recipient: &str,
+    expected_msat: u64,
+) -> Result<tender_api::OnchainPayment, Box<dyn Error>> {
+    project.mine(1)?;
+    lsp_at_tip(project)?;
+    wait_for_onchain_event(
+        events,
+        wallet,
+        tender_api::EVENT_ONCHAIN_PAYMENT_CONFIRMED,
+        path,
+    )?;
+    let confirmed: tender_api::OnchainPayment = wallet.api_get(path)?;
+    assert_eq!(confirmed.state, tender_api::OnchainPaymentState::Confirmed);
+    assert_eq!(confirmed.txid.as_deref(), Some(expected_txid));
+    assert_eq!(confirmed.amount_msat.map(|a| a.0.0), Some(expected_msat));
+    assert_eq!(confirmed.confirmations, Some(1), "{confirmed:?}");
+    let sent_sats = expected_msat / 1_000;
+    let expected_btc = format!("{}.{:08}", sent_sats / 100_000_000, sent_sats % 100_000_000);
+    assert_eq!(received_confirmed_btc(project, recipient)?, expected_btc);
+    Ok(confirmed)
+}
+
+fn known_fee_msat(payment: &tender_api::OnchainPayment) -> Result<u64, Box<dyn Error>> {
+    let tender_api::Fee::Known(fee) = payment.fee_msat else {
+        return Err(format!("expected known fee_msat, got: {payment:?}").into());
+    };
+    assert!(fee.0.0 > 0, "{payment:?}");
+    Ok(fee.0.0)
+}
+
+fn start_direct_payment(
+    wallet: &Wallet,
+    events: &mut EventStream,
+    args: &[&str],
+) -> Result<(String, String, tender_api::OnchainPayment), Box<dyn Error>> {
+    let out = wallet.run(args)?;
+    let (id, txid) = parse_onchain_pay_output(&out)?;
+    let path = format!("/onchain-payments/{id}");
+    wait_for_onchain_event(
+        events,
+        wallet,
+        tender_api::EVENT_ONCHAIN_PAYMENT_CONFIRMING,
+        &path,
+    )?;
+    let confirming: tender_api::OnchainPayment = wallet.api_get(&path)?;
+    assert_eq!(
+        confirming.state,
+        tender_api::OnchainPaymentState::Confirming
+    );
+    assert_eq!(confirming.txid.as_deref(), Some(txid.as_str()));
+    let _ = known_fee_msat(&confirming)?;
+    Ok((id, txid, confirming))
+}
+
+fn wait_for_no_channel_balance(
+    wallet: &Wallet,
+    amount_msat: u64,
+    label: &str,
+) -> Result<(), Box<dyn Error>> {
+    let expected = [tender_api::PendingPart::NoChannel {
+        amount_msat: tender_api::MsatString(tender_core::amount::Msat(amount_msat)),
+    }];
+    balance_once(wallet, amount_msat, label, |b| {
+        b.spendable_msat.0.0 == 0 && b.pending == expected && !b.uncounted
+    })?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs Docker and just images; run with just e2e"]
+fn an_onchain_send_with_no_channel_spends_the_coins() -> Result<(), Box<dyn Error>> {
+    let msat = |v| tender_api::MsatString(tender_core::amount::Msat(v));
+    let (project, wallet) = fresh()?;
+    let mut events = wallet.subscribe()?;
+    let recipient1 = new_harness_address(&project)?;
+    let recipient2 = new_harness_address(&project)?;
+
+    let (status, location, problem) = wallet.api_post(
+        "/onchain-payments",
+        &serde_json::json!({
+            "id": "41".repeat(32),
+            "address": recipient1,
+            "all": true,
+        }),
+    )?;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{problem}");
+    assert_eq!(location, None);
+    assert_eq!(problem["type"], "/problems/nothing-to-send");
+
+    project.send_to_address(&wallet.run(&["address"])?, 100_000)?;
+    events.wait_past(&wallet, tender_api::EVENT_ONCHAIN_RECEIVED)?;
+    project.mine(1)?;
+    lsp_at_tip(&project)?;
+    events.wait_past(&wallet, tender_api::EVENT_ONCHAIN_RECEIVED)?;
+    wait_for_no_channel_balance(&wallet, 100_000_000, "confirmed deposit")?;
+
+    let (id1, txid1, confirming1) =
+        start_direct_payment(&wallet, &mut events, &["pay", &recipient1, "40000000"])?;
+    let fee1 = known_fee_msat(&confirming1)?;
+    let path1 = format!("/onchain-payments/{id1}");
+    assert_eq!(confirming1.amount_msat.map(|a| a.0.0), Some(40_000_000));
+    assert_onchain_conflict(
+        &wallet,
+        &id1,
+        &recipient1,
+        "40000000",
+        tender_api::PROBLEM_ONCHAIN_PAYMENT_EXISTS,
+        &path1,
+    )?;
+    confirm_direct_payment(
+        &project,
+        &wallet,
+        &mut events,
+        &path1,
+        &txid1,
+        &recipient1,
+        40_000_000,
+    )?;
+
+    let change_msat = 60_000_000 - fee1;
+    let unconf_txid = project.send_to_address(&wallet.run(&["address"])?, 15_000)?;
+    balance_once(
+        &wallet,
+        change_msat + 15_000_000,
+        "exact-send change confirmed and 15_000 sat deposit unconfirmed",
+        |b| {
+            b.spendable_msat.0.0 == 0
+                && !b.uncounted
+                && b.pending.len() == 2
+                && b.pending.contains(&tender_api::PendingPart::NoChannel {
+                    amount_msat: msat(change_msat),
+                })
+                && b.pending.contains(&tender_api::PendingPart::Unconfirmed {
+                    amount_msat: msat(15_000_000),
+                    txid: unconf_txid.clone(),
+                })
+        },
+    )?;
+
+    let (id2, txid2, confirming2) =
+        start_direct_payment(&wallet, &mut events, &["pay", &recipient2, "all"])?;
+    let fee2 = known_fee_msat(&confirming2)?;
+    let expected_all_msat = change_msat - fee2;
+    assert_eq!(
+        confirming2.amount_msat.map(|a| a.0.0),
+        Some(expected_all_msat),
+        "{confirming2:?}"
+    );
+    confirm_direct_payment(
+        &project,
+        &wallet,
+        &mut events,
+        &format!("/onchain-payments/{id2}"),
+        &txid2,
+        &recipient2,
+        expected_all_msat,
+    )?;
+
+    wait_for_no_channel_balance(
+        &wallet,
+        15_000_000,
+        "only the previously unconfirmed coin remains",
+    )?;
+    Ok(())
+}
+
+fn lsp_force_close(
+    project: &Project,
+    wallet: &Wallet,
+    owned_msat: u64,
+) -> Result<(), Box<dyn Error>> {
+    project.mine(1)?;
+    lsp_at_tip(project)?;
+    let channel = the_channel(project)?;
+    let field = |name: &str| {
+        channel
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| format!("no {name}: {channel}"))
+    };
+    project.node(
+        "lsp",
+        &[
+            "force-close-channel",
+            field("user_channel_id")?,
+            field("counterparty_node_id")?,
+        ],
+    )?;
+    balance_once(wallet, owned_msat, "the channel closed", |b| {
+        b.spendable_msat.0.0 == 0 && b.uncounted
+    })?;
+    until("the LSP's commitment to be broadcast", WAIT, || {
+        Ok(project
+            .bitcoin_cli(&["getmempoolinfo"])?
+            .contains("\"size\": 2"))
+    })?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs Docker and just images; run with just e2e"]
+fn a_direct_send_is_refused_while_a_force_close_is_unresolved() -> Result<(), Box<dyn Error>> {
+    const OWNED_MSAT: u64 = 49_500_000;
+    const DEPOSIT_SAT: u64 = 30_000;
+    const DEPOSIT_MSAT: u64 = DEPOSIT_SAT * 1_000;
+    const MAX_SWEEP_FEE_MSAT: u64 = 2_000_000;
+
+    let (project, wallet) = with_a_channel()?;
+    let mut events = wallet.subscribe()?;
+    lsp_force_close(&project, &wallet, OWNED_MSAT)?;
+
+    project.send_to_address(&wallet.run(&["address"])?, DEPOSIT_SAT)?;
+    project.mine(1)?;
+    balance_once(
+        &wallet,
+        OWNED_MSAT + DEPOSIT_MSAT,
+        "confirmed deposit while close is unresolved",
+        |b| {
+            b.spendable_msat.0.0 == 0
+                && b.uncounted
+                && b.pending
+                    .iter()
+                    .any(|p| matches!(p, tender_api::PendingPart::NoChannel { .. }))
+        },
+    )?;
+
+    let recipient = new_harness_address(&project)?;
+    let send_id = "42".repeat(32);
+    let path = format!("/onchain-payments/{send_id}");
+    let (status, location, problem) = wallet.api_post(
+        "/onchain-payments",
+        &serde_json::json!({
+            "id": send_id,
+            "address": recipient,
+            "amount_msat": "40000000",
+        }),
+    )?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{problem}");
+    assert_eq!(location, None);
+    assert_eq!(problem["type"], "/problems/channel-unusable", "{problem}");
+    assert_eq!(
+        problem["detail"],
+        "A closed channel still has unresolved funds; ask again once they settle.",
+        "{problem}"
+    );
+    let (get_status, _, _) = wallet.api(Method::GET, &path, Bytes::new())?;
+    assert_eq!(get_status, StatusCode::NOT_FOUND);
+
+    project.mine(5)?;
+    balance_once(
+        &wallet,
+        OWNED_MSAT + DEPOSIT_MSAT,
+        "the close released to the sweeper",
+        |b| {
+            b.pending
+                .iter()
+                .any(|p| matches!(p, tender_api::PendingPart::Unconfirmed { .. }))
+        },
+    )?;
+    project.mine(1)?;
+    balance_once(
+        &wallet,
+        OWNED_MSAT + DEPOSIT_MSAT,
+        "the sweep confirmed while still tracked by OutputSweeper",
+        |b| {
+            b.spendable_msat.0.0 == 0
+                && b.uncounted
+                && b.pending_msat.0.0 >= OWNED_MSAT + DEPOSIT_MSAT - MAX_SWEEP_FEE_MSAT
+                && matches!(
+                    b.pending.as_slice(),
+                    [tender_api::PendingPart::NoChannel { .. }]
+                )
+        },
+    )?;
+
+    let (id, txid, _) = start_direct_payment(
+        &wallet,
+        &mut events,
+        &["pay", &recipient, "40000000", "--id", &send_id],
+    )?;
+    assert_eq!(id, send_id);
+    confirm_direct_payment(
+        &project,
+        &wallet,
+        &mut events,
+        &path,
+        &txid,
+        &recipient,
+        40_000_000,
+    )?;
+    Ok(())
+}

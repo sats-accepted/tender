@@ -1732,8 +1732,8 @@ mod tests {
             (409, "/problems/payment-exists", causes)
         );
 
-        // LDK Node's `Node::payment` checks no running state and fails only as `PersistenceFailed`
-        // (`c7cb3aa` `src/lib.rs:3199-3201`, `src/data_store.rs:453-458`, `:817-899`).
+        // LDK Node's `Node::payment_record` checks no running state and fails as `PersistenceFailed`
+        // or `CorruptPaymentRecord` (`4cd3712` `src/lib.rs:3521-3527`, `src/data_store.rs:28-55`).
         let unchecked = ParseInvoiceError::Unchecked {
             expired: expired(),
             source: Box::new(PayError::Payment {
@@ -1820,6 +1820,26 @@ mod tests {
         assert_eq!(
             (details.status, details.kind.as_str()),
             (500, "/problems/record-failed")
+        );
+    }
+
+    #[test]
+    fn a_corrupt_payment_record_is_payments_unreadable_not_send_refused() {
+        let details = Problem::from(PayError::Payment {
+            payment_hash: HASH,
+            source: NodeError::CorruptPaymentRecord,
+        })
+        .details();
+        assert_eq!(
+            (details.status, details.kind.as_str(), details.causes),
+            (
+                500,
+                "/problems/payments-unreadable",
+                vec![
+                    format!("reading payment {HASH}"),
+                    "The persisted payment record is corrupt.".to_string(),
+                ]
+            )
         );
     }
 

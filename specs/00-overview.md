@@ -1523,6 +1523,21 @@ read on 2026-11-22 or later say so.
   `SpliceBumpOutcome` (`Bumped`, `FeeRateTooLow`, `NegotiationInProgress`, or
   `NotBumpable`). The LSP's LDK Server stays on `8902f23` on rust-lightning
   `8653ce2e1`.
+- Later on 2026-12-25 the wallet moved to LDK Node `4cd3712`, on the same branch
+  (`wallet-0.3`) and rust-lightning `b050555cf`: `a56fe9d` plus one commit
+  (`4cd3712`). `Error` gains `CorruptPaymentRecord` (`src/error.rs:179`,
+  `bindings/ldk_node.udl`), surfaced only from `Node::payment_record`
+  (`src/lib.rs:3521-3527`) and `Node::inbound_payment_by_hash`
+  (`src/lib.rs:3536-3544`, `src/payment/inbound_hash_index.rs:306, 311, 324`)
+  via crate-private `DataStoreReadError` (`src/data_store.rs:28-55`) when a
+  stored payment record, legacy-ID record, or inbound hash index entry cannot
+  be decrypted or decoded, including `io::ErrorKind::InvalidData` reads (such
+  as bad VSS decryption or decoding). All other read and write paths
+  (`Bolt11Payment::send` reserve, `claim_for_id`, `remove_payment`, event
+  handlers, and `list_payments`) still flatten corrupt reads to
+  `Error::PersistenceFailed`, and startup backfill still returns
+  `BuildError::ReadFailed`. No new KV namespace or TLV is added. The LSP's
+  LDK Server stays on `8902f23` on rust-lightning `8653ce2e1`.
 - RUSTSEC-2026-0543 (2026-09-14, informational "unmaintained", no patched
   version; chronotope/chrono#1768) marks every chrono release unmaintained,
   with jiff and time as alternatives. The wallet does not depend on chrono:
@@ -1925,7 +1940,7 @@ read on 2026-11-22 or later say so.
   feerate would bring back the disagreement this spec rejects. Settled by an
   LDK Node hook that refuses an inbound channel by type, or a check once the
   channel exists and what the wallet does on a mismatch.
-- **Leaving the forks.** The wallet runs the fork's LDK Node `a56fe9d` on
+- **Leaving the forks.** The wallet runs the fork's LDK Node `4cd3712` on
   rust-lightning `b050555cf` and the LSP its `8902f23` on rust-lightning
   `8653ce2e1` (both on branch `wallet-0.3`), through LDK Server `3c4a656`; the
   wallet also takes esplora-client and bdk_esplora from forks (Evidence).
@@ -1975,6 +1990,8 @@ read on 2026-11-22 or later say so.
   reported once it is saved, one request per splice-out round, signed only for
   the request on record,
   `Node::inbound_payment_by_hash` and its pre-`claim_funds` barrier,
+  `Error::CorruptPaymentRecord` on `Node::payment_record` and
+  `Node::inbound_payment_by_hash`,
   `OnchainPayment::{list_unspent, tx_status, max_send_amount, best_block_height,
   prepare_send_to_address, prepare_send_all_to_address, prepare_bump_fee_rbf,
   prepared_onchain_tx, broadcast_prepared_onchain_tx}`, `DirectBumpOutcome`,

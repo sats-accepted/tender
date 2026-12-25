@@ -178,6 +178,29 @@ pub enum Decision {
     },
 }
 
+/// How a direct send spends confirmed, unlocked on-chain coins.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Direct {
+    /// Spend every confirmed, unlocked coin, leaving `left_out` behind.
+    All {
+        left_out: LeftOut,
+        rate: ResolvedRate,
+    },
+    Exact {
+        amount: Sat,
+        rate: ResolvedRate,
+    },
+}
+
+impl From<Direct> for Decision {
+    fn from(direct: Direct) -> Self {
+        match direct {
+            Direct::All { left_out, rate } => Self::DirectAll { left_out, rate },
+            Direct::Exact { amount, rate } => Self::Direct { amount, rate },
+        }
+    }
+}
+
 /// How a send is spliced out of the channel.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SpliceOut {
@@ -208,6 +231,8 @@ pub enum Refused<Tx> {
     BelowDust { amount: Sat, limit: Sat },
     #[error("the channel with the LSP is not usable now")]
     ChannelUnusable,
+    #[error("a closed channel still has unresolved funds")]
+    CloseUnresolved,
     /// Everything was asked for, and no coin is confirmed and unlocked.
     #[error("the wallet has no coin it can spend now: {left_out}")]
     NoSpendableCoin { left_out: LeftOut },
@@ -294,6 +319,37 @@ pub fn splice_out<Tx>(
     })
 }
 
+/// How to send `amount` to `to` at `rate` directly from confirmed, unlocked on-chain coins.
+/// `max` is LDK Node's, as for [`Source::Coins`].
+///
+/// # Errors
+///
+/// The amount is one no output to `to` can carry or over `max`, everything comes to nothing, or no
+/// coin is confirmed and unlocked.
+pub fn direct<Tx>(
+    unspent: &[Unspent],
+    max: Sat,
+    to: &Address,
+    amount: Amount,
+    rate: ResolvedRate,
+) -> Result<Direct, Refused<Tx>> {
+    let dust = above_dust(to, amount)?;
+    let left_out = LeftOut {
+        locked: total(unspent, |coin| coin.locked),
+        unconfirmed: total(unspent, |coin| !coin.confirmed && !coin.locked),
+    };
+    let spendable = total(unspent, |coin| coin.confirmed && !coin.locked);
+    if amount == Amount::All && spendable == Sat(0) {
+        return Err(Refused::NoSpendableCoin { left_out });
+    }
+    // LDK Node reads the coins and `max` apart, so the lower one is all that both allow.
+    within(amount, dust, max.min(spendable), left_out, rate)?;
+    Ok(match amount {
+        Amount::All => Direct::All { left_out, rate },
+        Amount::Exact(ExactAmount(amount)) => Direct::Exact { amount, rate },
+    })
+}
+
 /// How to send `amount` to `to` at `rate` from `source`.
 ///
 /// # Errors
@@ -306,27 +362,19 @@ pub fn decide<Tx>(
     amount: Amount,
     rate: ResolvedRate,
 ) -> Result<Decision, Refused<Tx>> {
-    let dust = above_dust(to, amount)?;
     match source {
         Source::Channel { max } => splice_out(max, to, amount, rate).map(Decision::from),
         Source::Coins { unspent, max } => {
-            let left_out = LeftOut {
-                locked: total(&unspent, |coin| coin.locked),
-                unconfirmed: total(&unspent, |coin| !coin.confirmed && !coin.locked),
-            };
-            let spendable = total(&unspent, |coin| coin.confirmed && !coin.locked);
-            if amount == Amount::All && spendable == Sat(0) {
-                return Err(Refused::NoSpendableCoin { left_out });
-            }
-            // LDK Node reads the coins and `max` apart, so the lower one is all that both allow.
-            within(amount, dust, max.min(spendable), left_out, rate)?;
-            Ok(match amount {
-                Amount::All => Decision::DirectAll { left_out, rate },
-                Amount::Exact(ExactAmount(amount)) => Decision::Direct { amount, rate },
-            })
+            direct(&unspent, max, to, amount, rate).map(Decision::from)
         }
-        Source::Splicing(splice) => Err(Refused::SpliceUnlocked(splice)),
-        Source::Unusable => Err(Refused::ChannelUnusable),
+        Source::Splicing(splice) => {
+            above_dust(to, amount)?;
+            Err(Refused::SpliceUnlocked(splice))
+        }
+        Source::Unusable => {
+            above_dust(to, amount)?;
+            Err(Refused::ChannelUnusable)
+        }
     }
 }
 

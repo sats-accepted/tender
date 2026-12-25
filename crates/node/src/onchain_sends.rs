@@ -40,8 +40,8 @@ use crate::pay::Attempt as SendAttempt;
 use crate::slot::Starting;
 use crate::splice_in::next_user_splice_id;
 use crate::splice_out::{
-    Negotiating, OnchainSendError, OnchainSendReason, Patience, SpliceOut, SpliceOutNode, blocking,
-    decide, oracle, stopped,
+    DirectSend, Negotiating, OnchainSendError, OnchainSendReason, Patience, Plan, SpliceOut,
+    SpliceOutNode, blocking, decide, oracle, stopped,
 };
 
 /// A send on chain, by the 32 bytes its client chose.
@@ -265,23 +265,23 @@ pub(crate) struct Cleared<N> {
 pub(crate) struct Decided<N> {
     cleared: Cleared<N>,
     estimate: FeeRate,
-    splice_out: SpliceOut,
+    plan: Plan,
 }
 
 /// An attempt on record that LDK has yet to be asked for, under the locks of the check before it.
 /// Dropping it records nothing, so an attempt whose outcome is unknown stays negotiating.
-#[must_use = "LDK is to be asked for this attempt's splice"]
+#[must_use = "LDK is to be asked for this attempt's send"]
 pub(crate) struct BegunSend<N> {
     held: SendLock,
     kv: KvStore,
     node: N,
+    plan: Plan,
     send: OnchainSend,
-    splice_out: SpliceOut,
     starting: Starting,
 }
 
 impl<N: SpliceOutNode> Cleared<N> {
-    /// Decides how the request is sent, from the channel as it is now.
+    /// Decides how the request is sent, from the channel and coins as they are now.
     pub(crate) async fn decide(
         self,
         limit: MaxOnchainFeeRate,
@@ -292,10 +292,10 @@ impl<N: SpliceOutNode> Cleared<N> {
         blocking(&node, move |node| {
             match decide(node, &self.request, limit, &negotiating) {
                 Err(reason) => Err(OnchainSendError::new(id, reason)),
-                Ok((estimate, splice_out)) => Ok(Decided {
+                Ok((estimate, plan)) => Ok(Decided {
                     cleared: self,
                     estimate,
-                    splice_out,
+                    plan,
                 }),
             }
         })
@@ -319,17 +319,30 @@ impl<N> Decided<N> {
                     starting,
                 },
             estimate,
-            splice_out,
+            plan,
         } = self;
         let id = held.id;
-        // New for every attempt: LDK Node may repeat the events of an earlier one.
-        let user_splice_id = next_user_splice_id()
-            .map_err(|source| OnchainSendError::new(id, OnchainSendReason::Entropy(source)))?;
+        let (kind, next_direct_version) = match &plan {
+            Plan::Direct(_) => {
+                let version = next_direct_version;
+                let next = version.checked_add(1).ok_or_else(|| {
+                    OnchainSendError::new(id, OnchainSendReason::DirectVersionExhausted)
+                })?;
+                (AttemptKind::Direct { version }, next)
+            }
+            Plan::SpliceOut(_) => {
+                // New for every attempt: LDK Node may repeat the events of an earlier one.
+                let user_splice_id = next_user_splice_id().map_err(|source| {
+                    OnchainSendError::new(id, OnchainSendReason::Entropy(source))
+                })?;
+                (AttemptKind::SpliceOut(user_splice_id), next_direct_version)
+            }
+        };
         let send = OnchainSend {
             request,
             attempt: Attempt {
                 estimate,
-                kind: AttemptKind::SpliceOut(user_splice_id),
+                kind,
                 built: None,
             },
             next_direct_version,
@@ -346,107 +359,248 @@ impl<N> Decided<N> {
             held,
             kv,
             node,
+            plan,
             send,
-            splice_out,
             starting,
         })
     }
 }
 
 impl<N: SpliceOutNode> BegunSend<N> {
-    /// Asks LDK for the splice, which nothing else does, and records the answer. The send as it is
-    /// then, or why it failed at once.
+    /// Asks LDK for the splice or prepared direct send, which nothing else does, and records the
+    /// answer. The send as it is then, or why it failed at once.
     pub(crate) async fn make(self) -> Result<(SendAttempt, OnchainPayment), OnchainSendError> {
         let Self {
             held,
             kv,
             node,
+            plan,
             send,
-            splice_out,
             starting: _starting,
         } = self;
-        let id = held.id;
         let attempt = if send.is_retry() {
             SendAttempt::Again
         } else {
             SendAttempt::First
         };
-        let AttemptKind::SpliceOut(user_splice_id) = send.attempt.kind else {
-            unreachable!("BegunSend holds a splice-out attempt");
-        };
-        let SpliceOut { amount, rate, .. } = splice_out;
-        let answer = blocking(&node, move |node| {
-            node.splice_out(&splice_out, user_splice_id)
-                .map_err(|source| (stopped(node, source), source))
-        })
-        .await;
-        let (ended, why) = match answer {
-            Err(source) => (None, OnchainSendReason::Lost(source)),
-            Ok(Err((stopped, source))) => {
-                let refused = EndedAttempt::Splice(Ended {
-                    user_splice_id,
-                    why: OnchainSendFailure::Refused,
-                });
-                let why = match stopped {
-                    None => OnchainSendReason::SpliceRefused {
-                        amount,
-                        rate,
-                        source,
-                    },
-                    Some(stop) => OnchainSendReason::FailStopped(stop),
-                };
-                (Some(refused), why)
+        match plan {
+            Plan::Direct(direct) => make_direct(held, kv, node, send, direct, attempt).await,
+            Plan::SpliceOut(splice_out) => {
+                make_splice(held, kv, node, send, splice_out, attempt).await
             }
-            Ok(Ok(contribution)) => {
-                // Before writing `built`, so `BuiltUnrecorded` still counts the attempt accepted.
-                kv.onchain_sends.accept(user_splice_id);
-                let send = match built(&contribution)
-                    .and_then(|built| send.clone().with_built(user_splice_id, built))
-                {
-                    Some(updated) => {
-                        kv.write_onchain_send(&held, &updated)
-                            .await
-                            .map_err(|source| {
-                                OnchainSendError::new(
-                                    id,
-                                    OnchainSendReason::BuiltUnrecorded(source),
-                                )
-                            })?;
-                        updated
-                    }
-                    None => send,
-                };
-                let payment = send.payment(id, &SendView::default());
-                return Ok((attempt, payment));
-            }
-        };
-        log::warn!("splice {user_splice_id} of send {id}: {why}");
-        match kv
-            .settle_held_send(
-                &held,
-                send,
-                ended,
-                Queued::SinceTheStart,
-                Observe::OutsideLoop,
-                &oracle(&node),
-            )
-            .await
-        {
-            Err(source) => Err(OnchainSendError::new(
+        }
+    }
+}
+
+async fn record_direct_prepared<N: SpliceOutNode>(
+    held: &SendLock,
+    kv: &KvStore,
+    node: &N,
+    send: OnchainSend,
+    op_id: OnchainOperationId,
+    prepared: PreparedOnchainTx,
+    attempt: SendAttempt,
+) -> Result<(SendAttempt, OnchainPayment), OnchainSendError> {
+    let id = held.id;
+    let signed = send.with_prepared(prepared);
+    kv.write_onchain_send(held, &signed)
+        .await
+        .map_err(|source| OnchainSendError::new(id, OnchainSendReason::SignedUnrecorded(source)))?;
+    kv.onchain_sends.clear_settled(held, &signed);
+    kv.onchain_sends
+        .seed_seen(held, Some(SignedPhase::Confirming));
+    kv.onchain_sends.emit(OnchainSendEvent::Confirming {
+        id,
+        txid: prepared.txid,
+    });
+    if let Err(source) = blocking(node, move |node| {
+        node.broadcast_prepared(id, op_id);
+    })
+    .await
+    {
+        log::warn!(
+            "broadcasting prepared direct send {id} (version {}): task did not finish: {source}",
+            op_id.version
+        );
+    }
+    Ok((attempt, signed.payment(id, &SendView::default())))
+}
+
+async fn make_direct<N: SpliceOutNode>(
+    held: SendLock,
+    kv: KvStore,
+    node: N,
+    send: OnchainSend,
+    direct: DirectSend,
+    attempt: SendAttempt,
+) -> Result<(SendAttempt, OnchainPayment), OnchainSendError> {
+    let id = held.id;
+    let Some(op_id) = send.direct_op_id(id) else {
+        unreachable!("Plan::Direct holds a direct attempt");
+    };
+    let DirectSend { amount, rate, .. } = direct;
+    let answer = blocking(&node, move |node| {
+        node.prepare_direct(op_id, &direct)
+            .map_err(|source| (stopped(node, source), source))
+    })
+    .await;
+    let (ended, why) = match answer {
+        Err(source) => (None, OnchainSendReason::Lost(source)),
+        Ok(Err((Some(stop), _))) => {
+            log::warn!("direct send {id} (version {}): {stop}", op_id.version);
+            return Err(OnchainSendError::new(
                 id,
-                OnchainSendReason::Unsettled {
-                    why: Box::new(why),
+                OnchainSendReason::FailStopped(stop),
+            ));
+        }
+        Ok(Err((None, source))) => (
+            Some(EndedAttempt::Direct(OnchainSendFailure::Refused)),
+            OnchainSendReason::DirectRefused {
+                amount,
+                rate,
+                source,
+            },
+        ),
+        Ok(Ok(prepared)) => {
+            return record_direct_prepared(&held, &kv, &node, send, op_id, prepared, attempt).await;
+        }
+    };
+    log::warn!("direct send {id} (version {}): {why}", op_id.version);
+    match kv
+        .settle_held_send(
+            &held,
+            send,
+            ended,
+            Queued::SinceTheStart,
+            Observe::OutsideLoop,
+            &oracle(&node),
+        )
+        .await
+    {
+        Err(source) => Err(OnchainSendError::new(
+            id,
+            OnchainSendReason::Unsettled {
+                why: Box::new(why),
+                source,
+            },
+        )),
+        Ok((send, view)) => {
+            if view.direct.prepared == PreparedState::Corrupt {
+                return Err(OnchainSendError::new(
+                    id,
+                    OnchainSendReason::Unsettled {
+                        why: Box::new(why),
+                        source: SettleError::CorruptPrepared {
+                            id,
+                            version: op_id.version,
+                        },
+                    },
+                ));
+            }
+            let payment = send.payment(id, &view);
+            match payment.state {
+                OnchainSendState::Failed(_) => Err(OnchainSendError::new(id, why)),
+                OnchainSendState::Negotiating if view.direct.fail_stopped => {
+                    let stop = blocking(&node, SpliceOutNode::fail_stop)
+                        .await
+                        .ok()
+                        .flatten();
+                    Err(OnchainSendError::new(
+                        id,
+                        stop.map_or(why, |stop| OnchainSendReason::FailStopped(Box::new(stop))),
+                    ))
+                }
+                // LDK has the transaction or a prior splice after all, so an error would invite a
+                // second payment.
+                OnchainSendState::Negotiating | OnchainSendState::Signed(_) => {
+                    Ok((attempt, payment))
+                }
+            }
+        }
+    }
+}
+
+async fn make_splice<N: SpliceOutNode>(
+    held: SendLock,
+    kv: KvStore,
+    node: N,
+    send: OnchainSend,
+    splice_out: SpliceOut,
+    attempt: SendAttempt,
+) -> Result<(SendAttempt, OnchainPayment), OnchainSendError> {
+    let id = held.id;
+    let AttemptKind::SpliceOut(user_splice_id) = send.attempt.kind else {
+        unreachable!("Plan::SpliceOut holds a splice-out attempt");
+    };
+    let SpliceOut { amount, rate, .. } = splice_out;
+    let answer = blocking(&node, move |node| {
+        node.splice_out(&splice_out, user_splice_id)
+            .map_err(|source| (stopped(node, source), source))
+    })
+    .await;
+    let (ended, why) = match answer {
+        Err(source) => (None, OnchainSendReason::Lost(source)),
+        Ok(Err((stopped, source))) => {
+            let refused = EndedAttempt::Splice(Ended {
+                user_splice_id,
+                why: OnchainSendFailure::Refused,
+            });
+            let why = match stopped {
+                None => OnchainSendReason::SpliceRefused {
+                    amount,
+                    rate,
                     source,
                 },
-            )),
-            Ok((send, view)) => {
-                let payment = send.payment(id, &view);
-                match payment.state {
-                    OnchainSendState::Failed(_) => Err(OnchainSendError::new(id, why)),
-                    // LDK has the splice after all, so an error would invite a second payment.
-                    OnchainSendState::Negotiating | OnchainSendState::Signed(_) => {
-                        Ok((attempt, payment))
-                    }
+                Some(stop) => OnchainSendReason::FailStopped(stop),
+            };
+            (Some(refused), why)
+        }
+        Ok(Ok(contribution)) => {
+            // Before writing `built`, so `BuiltUnrecorded` still counts the attempt accepted.
+            kv.onchain_sends.accept(user_splice_id);
+            let send = match built(&contribution)
+                .and_then(|built| send.clone().with_built(user_splice_id, built))
+            {
+                Some(updated) => {
+                    kv.write_onchain_send(&held, &updated)
+                        .await
+                        .map_err(|source| {
+                            OnchainSendError::new(id, OnchainSendReason::BuiltUnrecorded(source))
+                        })?;
+                    updated
+                }
+                None => send,
+            };
+            let payment = send.payment(id, &SendView::default());
+            return Ok((attempt, payment));
+        }
+    };
+    log::warn!("splice {user_splice_id} of send {id}: {why}");
+    match kv
+        .settle_held_send(
+            &held,
+            send,
+            ended,
+            Queued::SinceTheStart,
+            Observe::OutsideLoop,
+            &oracle(&node),
+        )
+        .await
+    {
+        Err(source) => Err(OnchainSendError::new(
+            id,
+            OnchainSendReason::Unsettled {
+                why: Box::new(why),
+                source,
+            },
+        )),
+        Ok((send, view)) => {
+            let payment = send.payment(id, &view);
+            match payment.state {
+                OnchainSendState::Failed(_) => Err(OnchainSendError::new(id, why)),
+                // LDK has the splice after all, so an error would invite a second payment.
+                OnchainSendState::Negotiating | OnchainSendState::Signed(_) => {
+                    Ok((attempt, payment))
                 }
             }
         }
@@ -732,7 +886,6 @@ struct Ended {
 /// The end of either a direct or splice-out attempt.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum EndedAttempt {
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by direct-send execution"))]
     Direct(OnchainSendFailure),
     Splice(Ended),
 }
@@ -1215,6 +1368,11 @@ fn encode_optional<const N: usize>(out: &mut Vec<u8>, fields: Option<[u64; N]>) 
     }
 }
 
+#[cfg(test)]
+pub(crate) fn encode_for_test(send: &OnchainSend) -> Vec<u8> {
+    encode(send)
+}
+
 fn encode(send: &OnchainSend) -> Vec<u8> {
     let OnchainSend {
         request,
@@ -1564,8 +1722,9 @@ enum Seen {
 enum Observe<'a> {
     /// Live event loop: updates `open` and `seen`, collecting any state-change event.
     Collect(&'a mut Vec<OnchainSendEvent>),
-    /// Background or request path outside the event loop: emits a transition to `Failed` through
-    /// the loop's channel and keeps signed sends open until the loop observes them.
+    /// Background or request path outside the event loop: emits `Failed` and the first signed
+    /// phase of a direct send through the loop's channel, closing a direct send that is already
+    /// final and keeping signed splice sends open until the loop observes them.
     OutsideLoop,
     /// Startup replay before `repair`: leaves `seen` for `repair` and emits nothing.
     Replay,
@@ -1579,7 +1738,8 @@ pub(crate) struct Sends {
     /// Attempts that LDK accepted (`splice_out` returned `Ok`, or LDK held live state for them at
     /// start or while running). While running, an accepted attempt ends only by the two-case rule.
     accepted: Arc<Mutex<HashSet<UserSpliceId>>>,
-    /// Delivers `Failed` transitions recorded outside the event loop to the loop's broadcast.
+    /// Delivers transitions recorded outside the event loop (`Failed`, and the first signed phase
+    /// of a direct send) to the loop's broadcast.
     events: Arc<Mutex<Option<mpsc::UnboundedSender<OnchainSendEvent>>>>,
     /// One per send, held across every read, question to LDK and write that changes its record.
     locks: Arc<Mutex<HashMap<OnchainSendId, Weak<tokio::sync::Mutex<()>>>>>,
@@ -1925,8 +2085,11 @@ impl KvStore {
                     self.onchain_sends.set_open(held, signed_open);
                 }
                 Observe::OutsideLoop => {
-                    // Keep signed sends in `open` so the event loop still observes final transitions.
-                    if matches!(send.recorded, Recorded::Failed(_)) {
+                    let direct_signed_now = was_negotiating
+                        && matches!(send.attempt.kind, AttemptKind::Direct { .. })
+                        && send.attempt.built.is_some();
+                    // Splice sends stay in `open` so the loop observes their final transition.
+                    if matches!(send.recorded, Recorded::Failed(_)) || direct_signed_now {
                         self.onchain_sends.set_open(held, signed_open);
                     } else if signed_open {
                         self.onchain_sends.set_open(held, true);
@@ -1962,6 +2125,16 @@ impl KvStore {
                         id: held.id,
                         reason,
                     });
+                } else if was_negotiating
+                    && matches!(send.attempt.kind, AttemptKind::Direct { .. })
+                    && send.attempt.built.is_some()
+                    && let OnchainSendState::Signed(signed) = send.shown(view)
+                {
+                    let phase = SignedPhase::from(signed.state);
+                    if self.onchain_sends.observe_phase(held, phase, retain_seen) {
+                        self.onchain_sends
+                            .emit(phase.event(held.id, signed.version.txid));
+                    }
                 } else if let Some(phase) = prior_closed_phase
                     && signed_open
                 {
@@ -3074,12 +3247,12 @@ pub(crate) mod tests {
         let decided = Decided {
             cleared,
             estimate,
-            splice_out: SpliceOut {
+            plan: Plan::SpliceOut(SpliceOut {
                 target: (&usable_channel()).into(),
                 to,
                 amount,
                 rate: estimate,
-            },
+            }),
         };
         Ok(decided
             .begin()

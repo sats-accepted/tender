@@ -2448,7 +2448,13 @@ mod tests {
             let refused = send("bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080").await;
             let refused = refused.unwrap_err();
             assert!(
-                matches!(refused.reason(), OnchainSendReason::NoChannel),
+                matches!(
+                    refused.reason(),
+                    OnchainSendReason::Refused(tender_core::onchain_send::Refused::OverMaximum {
+                        max: Sat(0),
+                        ..
+                    })
+                ),
                 "{refused:?}"
             );
             let refused = send("tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx")

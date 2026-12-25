@@ -9,14 +9,16 @@ use std::time::Duration;
 use ldk_node::bitcoin::address::{NetworkUnchecked, ParseError};
 use ldk_node::bitcoin::secp256k1::PublicKey;
 use ldk_node::bitcoin::{self, Address, Txid};
+use ldk_node::payment::ConfirmationStatus;
 use ldk_node::{
-    ChannelDetails, FailStop, Node, NodeError, OnchainOperationId, SpliceContribution, UserSpliceId,
+    ChannelDetails, FailStop, Node, NodeError, OnchainOperationId, PreparedOnchainTx,
+    SpliceContribution, UserSpliceId,
 };
 use tender_core::amount::Sat;
 use tender_core::error::ErrorKind;
 use tender_core::fee_rate::{FeeRate, MaxOnchainFeeRate, ResolvedRate};
 use tender_core::network::Network;
-use tender_core::onchain_send::{self, Amount, NamedRate, RateRefused, Refused};
+use tender_core::onchain_send::{self, Amount, NamedRate, RateRefused, Refused, Unspent};
 use tender_core::receive::UnlockedSplice;
 use tokio::runtime::Handle;
 use tokio::task::JoinError;
@@ -96,6 +98,12 @@ impl std::error::Error for OnchainSendError {
 pub enum OnchainSendReason {
     #[error("LDK has it, but what LDK built for it was not recorded")]
     BuiltUnrecorded(#[source] KvError),
+    #[error("asking LDK Node for the most it can send directly at {rate}")]
+    CannotSendDirect {
+        rate: ResolvedRate,
+        #[source]
+        source: NodeError,
+    },
     #[error("asking LDK Node for the most it can pay at {rate}: the channel cannot splice now")]
     CannotSplice {
         rate: ResolvedRate,
@@ -104,6 +112,16 @@ pub enum OnchainSendReason {
     },
     #[error("deciding on it: the task did not finish")]
     Decide(#[source] JoinError),
+    /// The send is on record as failed.
+    #[error("LDK Node refused to send {amount} directly at {rate}")]
+    DirectRefused {
+        amount: Amount,
+        rate: FeeRate,
+        #[source]
+        source: NodeError,
+    },
+    #[error("the send has exhausted all direct-send attempt versions")]
+    DirectVersionExhausted,
     #[error("another send to the same address and amount may still confirm")]
     DuplicateInFlight { existing: Box<OnchainPayment> },
     #[error("reading OS entropy for its splice")]
@@ -111,12 +129,10 @@ pub enum OnchainSendReason {
     /// The node refuses every send until a new start (spec 01, Failure Modes).
     #[error("the node has fail-stopped")]
     FailStopped(#[source] Box<FailStop>),
-    /// Whether LDK took the splice was not learned. LDK had nothing of it afterwards, so the send is
-    /// on record as failed.
-    #[error("asking LDK for its splice: the task did not finish")]
+    /// Whether LDK took the attempt was not learned. LDK had nothing of it afterwards, so the send
+    /// is on record as failed.
+    #[error("asking LDK for its send: the task did not finish")]
     Lost(#[source] JoinError),
-    #[error("there is no channel to make it from; receive first")]
-    NoChannel,
     #[error("the LSP is not connected, or its channel not yet reestablished")]
     Offline,
     #[error("its address is not of {network}, the wallet's network")]
@@ -132,6 +148,8 @@ pub enum OnchainSendReason {
     Rate(#[source] RateRefused),
     #[error("it is refused")]
     Refused(#[source] Refused<Txid>),
+    #[error("LDK Node prepared the direct send, but recording its signed transaction failed")]
+    SignedUnrecorded(#[source] KvError),
     #[error(
         "not begun, as a purchase of inbound capacity or the start of another splice was still \
          under way after {waited:?}"
@@ -155,8 +173,8 @@ pub enum OnchainSendReason {
     Unfinished(#[source] JoinError),
     #[error("reading it, or bringing its record up to date")]
     Unread(#[source] SettleError),
-    /// LDK was not asked for the splice.
-    #[error("recording it before asking LDK for its splice")]
+    /// LDK was not asked for the send.
+    #[error("recording it before asking LDK for its send")]
     Unrecorded(#[source] KvError),
     /// The send is on record as being negotiated until it is next settled.
     #[error("{why}, and bringing its record up to date then failed")]
@@ -197,13 +215,17 @@ impl OnchainSendReason {
                 | Refused::NothingToSend { .. }
                 | Refused::OverMaximum { .. },
             ) => ErrorKind::Rule,
-            Self::BuiltUnrecorded(_) | Self::Entropy(_) | Self::Unrecorded(_) => {
-                ErrorKind::Internal
-            }
-            Self::CannotSplice { .. }
+            Self::BuiltUnrecorded(_)
+            | Self::DirectVersionExhausted
+            | Self::Entropy(_)
+            | Self::SignedUnrecorded(_)
+            | Self::Unrecorded(_) => ErrorKind::Internal,
+            Self::CannotSendDirect { .. }
+            | Self::CannotSplice { .. }
+            | Self::DirectRefused { .. }
             | Self::FailStopped(_)
             | Self::Offline
-            | Self::Refused(Refused::ChannelUnusable)
+            | Self::Refused(Refused::ChannelUnusable | Refused::CloseUnresolved)
             | Self::SlotTaken { .. }
             | Self::SpliceRefused { .. }
             | Self::StateUnknown { .. } => ErrorKind::Transient,
@@ -211,7 +233,6 @@ impl OnchainSendReason {
                 unfinished(source)
             }
             Self::DuplicateInFlight { .. }
-            | Self::NoChannel
             | Self::OtherRequest { .. }
             | Self::Refused(Refused::SpliceUnlocked(_))
             | Self::Underway { .. } => ErrorKind::State,
@@ -223,7 +244,9 @@ impl OnchainSendReason {
 /// The channel with the LSP, as a send sees it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SendChannel {
-    /// None is listed, in any state.
+    /// No channel is listed, and a closed channel still has unresolved `lightning_balances`.
+    Closing,
+    /// None is listed, in any state, and no closed channel is unresolved.
     None,
     /// Ready, but the LSP is not connected or the channel not yet reestablished.
     Offline,
@@ -236,8 +259,9 @@ enum SendChannel {
 
 impl SendChannel {
     /// Of `channels`, all with the LSP. `has_negotiating` is true when another send or splice-in
-    /// has an in-flight negotiating record that LDK may not list yet.
-    fn of(channels: &[ChannelDetails], has_negotiating: bool) -> Self {
+    /// has an in-flight negotiating record that LDK may not list yet. `has_unresolved_close` is
+    /// true while closed-channel monitors still report `lightning_balances`.
+    fn of(channels: &[ChannelDetails], has_negotiating: bool, has_unresolved_close: bool) -> Self {
         let splice = channels
             .iter()
             .filter(|channel| !closing(channel))
@@ -252,6 +276,7 @@ impl SendChannel {
             (None, Some(_)) if has_negotiating => Self::Splicing(UnlockedSplice::Negotiating),
             (None, Some(usable)) => Self::Usable(usable.into()),
             (None, None) if in_state(ChannelState::Offline).is_some() => Self::Offline,
+            (None, None) if channels.is_empty() && has_unresolved_close => Self::Closing,
             (None, None) if channels.is_empty() => Self::None,
             (None, None) => Self::Unusable,
         }
@@ -265,6 +290,14 @@ pub(crate) struct Negotiating {
     pub(crate) splice_in: bool,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct DirectSend {
+    /// What arrives (fee on top), or [`Amount::All`] for every confirmed, unlocked coin.
+    pub(crate) amount: Amount,
+    pub(crate) rate: FeeRate,
+    pub(crate) to: Address,
+}
+
 /// A splice-out that was decided on.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct SpliceOut {
@@ -274,6 +307,12 @@ pub(crate) struct SpliceOut {
     pub(crate) amount: Amount,
     /// Both the bid and the most it may pay.
     pub(crate) rate: FeeRate,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Plan {
+    Direct(DirectSend),
+    SpliceOut(SpliceOut),
 }
 
 /// What a send asks of LDK Node. Every call blocks.
@@ -286,6 +325,10 @@ pub(crate) trait SpliceOutNode: Clone + Send + Sync + 'static {
     fn fail_stop(&self) -> Option<FailStop>;
     /// Whether LDK Node's splice watch has any round for `user_splice_id`.
     fn has_round(&self, user_splice_id: UserSpliceId) -> bool;
+    /// Whether any closed channel monitor still holds unresolved `lightning_balances`.
+    fn has_unresolved_close(&self) -> bool;
+    /// The most that can arrive at `to` by spending confirmed, unlocked on-chain coins.
+    fn max_direct(&self, to: &Address, rate: FeeRate) -> Result<Sat, NodeError>;
     /// The most that can arrive at `to`.
     fn max_splice_out(
         &self,
@@ -293,6 +336,11 @@ pub(crate) trait SpliceOutNode: Clone + Send + Sync + 'static {
         to: &Address,
         rate: FeeRate,
     ) -> Result<Sat, NodeError>;
+    fn prepare_direct(
+        &self,
+        op_id: OnchainOperationId,
+        send: &DirectSend,
+    ) -> Result<PreparedOnchainTx, NodeError>;
     fn splice_out(
         &self,
         splice: &SpliceOut,
@@ -300,6 +348,7 @@ pub(crate) trait SpliceOutNode: Clone + Send + Sync + 'static {
     ) -> Result<SpliceContribution, NodeError>;
     fn send_view(&self, id: OnchainSendId, query: SendQuery) -> Result<SendView, SettleError>;
     fn broadcast_prepared(&self, id: OnchainSendId, op_id: OnchainOperationId);
+    fn unspent(&self) -> Vec<Unspent>;
 }
 
 #[derive(Clone)]
@@ -331,6 +380,17 @@ impl SpliceOutNode for LspNode {
         !self.node.splice_out_rounds(vec![user_splice_id]).is_empty()
     }
 
+    fn has_unresolved_close(&self) -> bool {
+        !self.node.list_balances().lightning_balances.is_empty()
+    }
+
+    fn max_direct(&self, to: &Address, rate: FeeRate) -> Result<Sat, NodeError> {
+        self.node
+            .onchain_payment()
+            .max_send_amount(to, false, Some(ldk_rate(rate)), Some(1))
+            .map(Sat)
+    }
+
     fn max_splice_out(
         &self,
         target: ChannelTarget,
@@ -347,6 +407,21 @@ impl SpliceOutNode for LspNode {
                 rate,
             )
             .map(Sat)
+    }
+
+    fn prepare_direct(
+        &self,
+        op_id: OnchainOperationId,
+        send: &DirectSend,
+    ) -> Result<PreparedOnchainTx, NodeError> {
+        let rate = Some(ldk_rate(send.rate));
+        let onchain = self.node.onchain_payment();
+        match send.amount {
+            Amount::All => onchain.prepare_send_all_to_address(op_id, &send.to, rate, Some(1)),
+            Amount::Exact(exact) => {
+                onchain.prepare_send_to_address(op_id, &send.to, exact.sat().0, rate, Some(1))
+            }
+        }
     }
 
     fn splice_out(
@@ -382,6 +457,22 @@ impl SpliceOutNode for LspNode {
 
     fn broadcast_prepared(&self, id: OnchainSendId, op_id: OnchainOperationId) {
         broadcast_prepared_best_effort(&self.node, id, op_id);
+    }
+
+    fn unspent(&self) -> Vec<Unspent> {
+        self.node
+            .onchain_payment()
+            .list_unspent()
+            .into_iter()
+            .map(|output| Unspent {
+                value: Sat(output.value_sats),
+                confirmed: matches!(
+                    output.confirmation_status,
+                    ConfirmationStatus::Confirmed { .. }
+                ),
+                locked: output.is_locked,
+            })
+            .collect()
     }
 }
 
@@ -452,13 +543,28 @@ fn most<N: SpliceOutNode>(
     }
 }
 
-/// Decides how `request` is sent, from the channel as it is now, and LDK's estimate then. Blocks.
+/// The most that can arrive at `to` from confirmed, unlocked on-chain coins; zero if none cover
+/// the fee.
+fn most_direct<N: SpliceOutNode>(node: &N, to: &Address, rate: FeeRate) -> Result<Sat, NodeError> {
+    // `bitcoin-units` `Weight * FeeRate` multiplies unchecked (`fee_rate.rs:138-140`), which can
+    // panic while holding BDK's mutex or wrap on huge rates.
+    if u32::try_from(rate.sat_per_kwu()).is_err() {
+        return Ok(Sat(0));
+    }
+    match node.max_direct(to, rate) {
+        Err(NodeError::InsufficientFunds) => Ok(Sat(0)),
+        most => most,
+    }
+}
+
+/// Decides how `request` is sent, from the channel and coins as they are now, and LDK's estimate
+/// then. Blocks.
 pub(crate) fn decide<N: SpliceOutNode>(
     node: &N,
     request: &Request,
     limit: MaxOnchainFeeRate,
     negotiating: &Negotiating,
-) -> Result<(FeeRate, SpliceOut), OnchainSendReason> {
+) -> Result<(FeeRate, Plan), OnchainSendReason> {
     if let Some(stop) = node.fail_stop() {
         return Err(OnchainSendReason::FailStopped(Box::new(stop)));
     }
@@ -467,34 +573,63 @@ pub(crate) fn decide<N: SpliceOutNode>(
     let has_negotiating = negotiating.splice_in
         || has_unrounded_send(&negotiating.sends, |splice| node.has_round(splice));
     let refused = OnchainSendReason::Refused;
-    let target = match SendChannel::of(&node.channels(), has_negotiating) {
-        SendChannel::None => return Err(OnchainSendReason::NoChannel),
-        SendChannel::Offline => return Err(OnchainSendReason::Offline),
-        SendChannel::Splicing(splice) => return Err(refused(Refused::SpliceUnlocked(splice))),
-        SendChannel::Unusable => return Err(refused(Refused::ChannelUnusable)),
-        SendChannel::Usable(target) => target,
-    };
-    let estimate = node.estimate();
-    let rate =
-        onchain_send::rate(request.fee_rate, estimate, limit).map_err(OnchainSendReason::Rate)?;
-    let max =
-        most(node, target, &request.address, rate.fee_rate()).map_err(|source| {
-            match stopped(node, source) {
-                None => OnchainSendReason::CannotSplice { rate, source },
-                Some(stop) => OnchainSendReason::FailStopped(stop),
+    let channels = node.channels();
+    let has_unresolved_close = channels.is_empty() && node.has_unresolved_close();
+    match SendChannel::of(&channels, has_negotiating, has_unresolved_close) {
+        SendChannel::Closing => Err(refused(Refused::CloseUnresolved)),
+        SendChannel::None => {
+            let estimate = node.estimate();
+            let rate = onchain_send::rate(request.fee_rate, estimate, limit)
+                .map_err(OnchainSendReason::Rate)?;
+            let unspent = node.unspent();
+            let max =
+                most_direct(node, &request.address, rate.fee_rate()).map_err(
+                    |source| match stopped(node, source) {
+                        None => OnchainSendReason::CannotSendDirect { rate, source },
+                        Some(stop) => OnchainSendReason::FailStopped(stop),
+                    },
+                )?;
+            match onchain_send::direct(&unspent, max, &request.address, request.amount, rate)
+                .map_err(refused)?
+            {
+                onchain_send::Direct::All { rate, .. }
+                | onchain_send::Direct::Exact { rate, .. } => Ok((
+                    estimate,
+                    Plan::Direct(DirectSend {
+                        amount: request.amount,
+                        rate: rate.fee_rate(),
+                        to: request.address.clone(),
+                    }),
+                )),
             }
-        })?;
-    match onchain_send::splice_out(max, &request.address, request.amount, rate).map_err(refused)? {
-        onchain_send::SpliceOut::All { rate } | onchain_send::SpliceOut::Exact { rate, .. } => {
-            Ok((
-                estimate,
-                SpliceOut {
-                    target,
-                    to: request.address.clone(),
-                    amount: request.amount,
-                    rate: rate.fee_rate(),
-                },
-            ))
+        }
+        SendChannel::Offline => Err(OnchainSendReason::Offline),
+        SendChannel::Splicing(splice) => Err(refused(Refused::SpliceUnlocked(splice))),
+        SendChannel::Unusable => Err(refused(Refused::ChannelUnusable)),
+        SendChannel::Usable(target) => {
+            let estimate = node.estimate();
+            let rate = onchain_send::rate(request.fee_rate, estimate, limit)
+                .map_err(OnchainSendReason::Rate)?;
+            let max = most(node, target, &request.address, rate.fee_rate()).map_err(|source| {
+                match stopped(node, source) {
+                    None => OnchainSendReason::CannotSplice { rate, source },
+                    Some(stop) => OnchainSendReason::FailStopped(stop),
+                }
+            })?;
+            match onchain_send::splice_out(max, &request.address, request.amount, rate)
+                .map_err(refused)?
+            {
+                onchain_send::SpliceOut::All { rate }
+                | onchain_send::SpliceOut::Exact { rate, .. } => Ok((
+                    estimate,
+                    Plan::SpliceOut(SpliceOut {
+                        target,
+                        to: request.address.clone(),
+                        amount: request.amount,
+                        rate: rate.fee_rate(),
+                    }),
+                )),
+            }
         }
     }
 }
@@ -623,9 +758,10 @@ impl<N: SpliceOutNode> Sender<N> {
 
 impl Wallet {
     /// Sends `amount` (an exact amount, fee on top, or [`Amount::All`] for the most the channel
-    /// allows) to `to` by splicing it out of the channel, at `fee_rate` if given and else at LDK's
-    /// estimate within the configured limit. Returns once LDK has the splice, not once it is
-    /// signed.
+    /// allows or every confirmed, unlocked on-chain coin when there is no channel) to `to`, at
+    /// `fee_rate` if given and else at LDK's estimate within the configured limit. Returns once
+    /// LDK has the splice or has prepared the direct transaction, which is then queued for
+    /// broadcast, best-effort.
     ///
     /// `id` is the caller's. To try the same payment again, repeat it under the same `id`; to learn
     /// what became of it, call [`Wallet::onchain_payment`]. A new `id` is a new payment. Every
@@ -645,9 +781,10 @@ impl Wallet {
     /// `id` is safe.
     ///
     /// The address is of another network, the `id` is of another request or of a send that may
-    /// still pay or has, the slot stays taken, there is no usable channel, a splice of the wallet's
-    /// is unlocked, the fee rate or the amount is refused, LDK Node refuses the splice or has
-    /// fail-stopped, the store fails or the runtime shuts down.
+    /// still pay or has, the slot stays taken, the channel is offline, opening or closing, with no
+    /// channel listed a closed channel is still unresolved, a splice of the wallet's is unlocked,
+    /// the fee rate or the amount is refused, LDK Node refuses the send or has fail-stopped, the
+    /// store fails or the runtime shuts down.
     pub async fn send_onchain(
         &self,
         id: OnchainSendId,
@@ -729,8 +866,13 @@ pub(crate) mod tests {
     use std::sync::{Mutex, MutexGuard, PoisonError, mpsc};
     use std::task::Poll;
 
-    use ldk_node::UserChannelId;
+    use ldk_node::bitcoin::BlockHash;
+    use ldk_node::bitcoin::hashes::Hash as _;
     use ldk_node::lightning::ln::channel_state::{ChannelShutdownState, SpliceCandidateStatus};
+    use ldk_node::lightning::ln::channelmanager::PaymentId;
+    use ldk_node::lightning::util::persist::KVStoreSync;
+    use ldk_node::payment::OnchainTxStatus;
+    use ldk_node::{Event, UserChannelId};
     use tender_core::amount::Msat;
     use tender_core::fee_rate::SatPerVb;
     use tender_core::onchain_send::{LeftOut, SignedState};
@@ -742,7 +884,8 @@ pub(crate) mod tests {
         keeping_failed, negotiated, patience, read, repair_by, request, round, signed_event, store,
     };
     use crate::onchain_sends::{
-        Attempt, AttemptKind, OnchainSend, OnchainSendFailure, OnchainSendState, Recorded,
+        Attempt, AttemptKind, OnchainSend, OnchainSendEvent, OnchainSendFailure, OnchainSendState,
+        PreparedState, Recorded,
     };
     use crate::pay::Attempt as SendAttempt;
     use crate::slot::Starts;
@@ -759,36 +902,71 @@ pub(crate) mod tests {
         TakesAndRefuses,
     }
 
+    /// What LDK Node does when it is asked to prepare a direct send.
+    #[derive(Clone, Copy, Debug)]
+    enum DirectAnswer {
+        Panics,
+        Prepares(PreparedOnchainTx),
+        PreparesAndPanics(PreparedOnchainTx),
+        Refuses(NodeError),
+    }
+
     pub(crate) struct Fake {
         pub(crate) answer: Answer,
         asked: Vec<(SpliceOut, UserSpliceId)>,
+        direct_answer: DirectAnswer,
+        direct_asked: Vec<(OnchainOperationId, DirectSend)>,
+        direct_broadcasts: Vec<OnchainOperationId>,
         estimate: FeeRate,
         /// Told of a splice LDK is asked for, and waited for before it answers.
         gate: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
         fail_stop: Option<FailStop>,
+        has_unresolved_close: bool,
         ldk: Ldk,
         max: Result<u64, NodeError>,
         max_asked: Vec<FeeRate>,
+        max_direct: Result<u64, NodeError>,
         /// Why the node fail-stops once it answers with an error.
         stops_with: Option<FailStop>,
+        unspent: Vec<Unspent>,
     }
 
     /// LDK Node, with its channels and what it says of the splices in `ldk`.
     #[derive(Clone)]
     pub(crate) struct FakeNode(Arc<Mutex<Fake>>);
 
+    fn direct_prepared(
+        byte: u8,
+        amount_sats: u64,
+        fee_sats: u64,
+        rate: FeeRate,
+    ) -> PreparedOnchainTx {
+        PreparedOnchainTx {
+            txid: Txid::from_byte_array([byte; 32]),
+            amount_sats,
+            fee_sats,
+            feerate_sat_per_kwu: rate.sat_per_kwu(),
+        }
+    }
+
     impl FakeNode {
         pub(crate) fn over(ldk: Ldk) -> Self {
             Self(Arc::new(Mutex::new(Fake {
                 answer: Answer::Takes,
                 asked: Vec::new(),
+                direct_answer: DirectAnswer::Prepares(direct_prepared(7, 50_000, 700, ESTIMATE)),
+                direct_asked: Vec::new(),
+                direct_broadcasts: Vec::new(),
                 estimate: ESTIMATE,
                 gate: None,
                 fail_stop: None,
+                has_unresolved_close: false,
                 ldk,
                 max: Ok(50_000),
                 max_asked: Vec::new(),
+                max_direct: Ok(0),
                 stops_with: None,
+                unspent: Vec::new(),
             })))
         }
 
@@ -797,6 +975,15 @@ pub(crate) mod tests {
                 channels: vec![usable_channel()],
                 ..Ldk::default()
             })
+        }
+
+        fn direct(unspent: Vec<Unspent>, max_direct: u64) -> Self {
+            let node = Self::over(Ldk::default());
+            node.set(|fake| {
+                fake.unspent = unspent;
+                fake.max_direct = Ok(max_direct);
+            });
+            node
         }
 
         fn fake(&self) -> MutexGuard<'_, Fake> {
@@ -838,6 +1025,19 @@ pub(crate) mod tests {
                 .any(|(splice, _)| *splice == user_splice_id)
         }
 
+        fn has_unresolved_close(&self) -> bool {
+            self.fake().has_unresolved_close
+        }
+
+        fn max_direct(&self, _to: &Address, rate: FeeRate) -> Result<Sat, NodeError> {
+            let mut fake = self.fake();
+            fake.max_asked.push(rate);
+            if fake.max_direct.is_err() {
+                fake.fail_stop = fake.stops_with.take();
+            }
+            fake.max_direct.map(Sat)
+        }
+
         fn max_splice_out(
             &self,
             _target: ChannelTarget,
@@ -850,6 +1050,37 @@ pub(crate) mod tests {
                 fake.fail_stop = fake.stops_with.take();
             }
             fake.max.map(Sat)
+        }
+
+        fn prepare_direct(
+            &self,
+            op_id: OnchainOperationId,
+            send: &DirectSend,
+        ) -> Result<PreparedOnchainTx, NodeError> {
+            let mut fake = self.fake();
+            fake.direct_asked.push((op_id, send.clone()));
+            match fake.direct_answer {
+                DirectAnswer::Panics => {
+                    fake.fail_stop = fake.stops_with.take();
+                    panic!("direct send prepare panicked");
+                }
+                DirectAnswer::Prepares(prepared) => {
+                    fake.ldk
+                        .prepared
+                        .insert(op_id, Ok(PreparedState::Found(prepared)));
+                    Ok(prepared)
+                }
+                DirectAnswer::PreparesAndPanics(prepared) => {
+                    fake.ldk
+                        .prepared
+                        .insert(op_id, Ok(PreparedState::Found(prepared)));
+                    panic!("direct send prepare panicked after persisting");
+                }
+                DirectAnswer::Refuses(error) => {
+                    fake.fail_stop = fake.stops_with.take();
+                    Err(error)
+                }
+            }
         }
 
         fn splice_out(
@@ -892,7 +1123,13 @@ pub(crate) mod tests {
             fake.ldk.view(id, &query, fake.fail_stop.is_some())
         }
 
-        fn broadcast_prepared(&self, _id: OnchainSendId, _op_id: OnchainOperationId) {}
+        fn broadcast_prepared(&self, _id: OnchainSendId, op_id: OnchainOperationId) {
+            self.fake().direct_broadcasts.push(op_id);
+        }
+
+        fn unspent(&self) -> Vec<Unspent> {
+            self.fake().unspent.clone()
+        }
     }
 
     fn sender(kv: &KvStore, node: &FakeNode) -> Sender<FakeNode> {
@@ -1029,15 +1266,26 @@ pub(crate) mod tests {
             (vec![opening(), offline()], SendChannel::Offline),
             (vec![usable_channel(), waiting()], queued),
         ] {
-            assert_eq!(SendChannel::of(&channels, false), expected, "{channels:?}");
+            assert_eq!(
+                SendChannel::of(&channels, false, false),
+                expected,
+                "{channels:?}"
+            );
         }
         assert_eq!(
-            SendChannel::of(&[usable_channel()], true),
+            SendChannel::of(&[usable_channel()], true, false),
             SendChannel::Splicing(UnlockedSplice::Negotiating)
         );
-        assert_eq!(SendChannel::of(&[], true), SendChannel::None);
-        assert_eq!(SendChannel::of(&[offline()], true), SendChannel::Offline);
-        assert_eq!(SendChannel::of(&[opening()], true), SendChannel::Unusable);
+        assert_eq!(SendChannel::of(&[], true, false), SendChannel::None);
+        assert_eq!(SendChannel::of(&[], false, true), SendChannel::Closing);
+        assert_eq!(
+            SendChannel::of(&[offline()], true, false),
+            SendChannel::Offline
+        );
+        assert_eq!(
+            SendChannel::of(&[opening()], true, false),
+            SendChannel::Unusable
+        );
     }
 
     #[test]
@@ -1116,8 +1364,19 @@ pub(crate) mod tests {
             })
         };
         let none = refused(&with(vec![]), request());
-        assert!(matches!(none.reason(), OnchainSendReason::NoChannel));
-        assert_eq!(none.kind(), ErrorKind::State);
+        assert!(matches!(
+            none.reason(),
+            OnchainSendReason::Refused(Refused::OverMaximum { max: Sat(0), .. })
+        ));
+        assert_eq!(none.kind(), ErrorKind::Rule);
+        let unresolved = with(vec![]);
+        unresolved.set(|fake| fake.has_unresolved_close = true);
+        let closing_refused = refused(&unresolved, request());
+        assert!(matches!(
+            closing_refused.reason(),
+            OnchainSendReason::Refused(Refused::CloseUnresolved)
+        ));
+        assert_eq!(closing_refused.kind(), ErrorKind::Transient);
         let away = refused(&with(vec![offline()]), request());
         assert!(matches!(away.reason(), OnchainSendReason::Offline));
         assert_eq!(away.kind(), ErrorKind::Transient);
@@ -1914,10 +2173,14 @@ pub(crate) mod tests {
 
     #[test]
     fn an_error_names_the_send_and_its_reason() {
-        let error = refused(&FakeNode::over(Ldk::default()), request());
+        let node = FakeNode::over(Ldk {
+            channels: vec![offline()],
+            ..Ldk::default()
+        });
+        let error = refused(&node, request());
         assert_eq!(
             error.to_string(),
-            format!("send {ID}: there is no channel to make it from; receive first")
+            format!("send {ID}: the LSP is not connected, or its channel not yet reestablished")
         );
     }
 
@@ -2344,5 +2607,586 @@ pub(crate) mod tests {
             other_req.reason(),
             OnchainSendReason::OtherRequest { .. }
         ));
+    }
+
+    fn op_id(id: OnchainSendId, version: u32) -> OnchainOperationId {
+        OnchainOperationId {
+            payment_id: PaymentId(id.0),
+            version,
+        }
+    }
+
+    fn coin(value: u64, confirmed: bool, locked: bool) -> Unspent {
+        Unspent {
+            value: Sat(value),
+            confirmed,
+            locked,
+        }
+    }
+
+    #[test]
+    fn a_direct_send_prepares_records_emits_and_tracks_onchain_state() {
+        let (_, kv) = store();
+        let mut events = kv.onchain_sends.attach_events();
+        let node = FakeNode::direct(
+            vec![
+                coin(80_000, true, false),
+                coin(10_000, false, false),
+                coin(5_000, true, true),
+            ],
+            79_300,
+        );
+        let prepared = direct_prepared(9, 50_000, 700, ESTIMATE);
+        node.set(|fake| fake.direct_answer = DirectAnswer::Prepares(prepared));
+
+        let (attempt, payment) =
+            block_on(make_with(&kv, &node, ID, request(), DuplicateSend::Refuse)).unwrap();
+        assert_eq!(attempt, SendAttempt::First);
+        assert_eq!(payment.built_amount, Some(Sat(50_000)));
+        assert!(matches!(
+            payment.state,
+            OnchainSendState::Signed(signed)
+                if signed.state == SignedState::Confirming && signed.version.txid == prepared.txid
+        ));
+        assert_eq!(
+            events.try_recv(),
+            Ok(OnchainSendEvent::Confirming {
+                id: ID,
+                txid: prepared.txid,
+            })
+        );
+        assert_eq!(node.fake().direct_broadcasts, vec![op_id(ID, 0)]);
+        let stored = read(&kv, ID);
+        assert_eq!(stored.attempt.kind, AttemptKind::Direct { version: 0 });
+        assert_eq!(stored.next_direct_version, 1);
+        assert!(matches!(stored.recorded, Recorded::Signed(_)));
+
+        let sync = Event::OnchainWalletSynced {
+            tip_height: 100,
+            txids: Vec::new(),
+            txs: Vec::new(),
+        };
+        assert_eq!(hear(&kv, &node.ldk(), &sync).unwrap(), vec![]);
+        node.set(|fake| {
+            fake.ldk.tx_statuses.insert(
+                prepared.txid,
+                OnchainTxStatus::Confirmed {
+                    height: 100,
+                    block_hash: BlockHash::all_zeros(),
+                    confirmations: 1,
+                },
+            );
+        });
+        assert_eq!(
+            hear(&kv, &node.ldk(), &sync).unwrap(),
+            vec![OnchainSendEvent::Confirmed {
+                id: ID,
+                txid: prepared.txid,
+            }]
+        );
+        node.set(|fake| {
+            fake.ldk
+                .tx_statuses
+                .insert(prepared.txid, OnchainTxStatus::Unconfirmed);
+        });
+        assert_eq!(
+            hear(&kv, &node.ldk(), &sync).unwrap(),
+            vec![OnchainSendEvent::Confirming {
+                id: ID,
+                txid: prepared.txid,
+            }]
+        );
+        node.set(|fake| {
+            fake.ldk.tx_statuses.insert(
+                prepared.txid,
+                OnchainTxStatus::Conflicted {
+                    by: Txid::from_byte_array([0xee; 32]),
+                    height: 101,
+                },
+            );
+        });
+        assert_eq!(
+            hear(&kv, &node.ldk(), &sync).unwrap(),
+            vec![OnchainSendEvent::Conflicted {
+                id: ID,
+                txid: prepared.txid,
+            }]
+        );
+    }
+
+    #[test]
+    fn a_direct_all_send_spends_confirmed_unlocked_coins_only() {
+        let (_, kv) = store();
+        let node = FakeNode::direct(
+            vec![
+                coin(80_000, true, false),
+                coin(10_000, false, false),
+                coin(5_000, true, true),
+            ],
+            79_300,
+        );
+        let all_id = OnchainSendId([0xcd; 32]);
+        let all_req = Request {
+            amount: Amount::All,
+            ..request()
+        };
+        let all_prepared = direct_prepared(11, 79_300, 700, ESTIMATE);
+        node.set(|fake| fake.direct_answer = DirectAnswer::Prepares(all_prepared));
+        let (_, all_payment) = block_on(make_with(
+            &kv,
+            &node,
+            all_id,
+            all_req.clone(),
+            DuplicateSend::Refuse,
+        ))
+        .unwrap();
+        assert_eq!(all_payment.built_amount, Some(Sat(79_300)));
+        assert_eq!(
+            node.fake().direct_asked.last().unwrap().1.amount,
+            Amount::All
+        );
+
+        let no_spendable =
+            FakeNode::direct(vec![coin(10_000, false, false), coin(5_000, true, true)], 0);
+        let err = refused(&no_spendable, all_req);
+        assert!(matches!(
+            err.reason(),
+            OnchainSendReason::Refused(Refused::NoSpendableCoin {
+                left_out: LeftOut {
+                    locked: Sat(5_000),
+                    unconfirmed: Sat(10_000),
+                },
+            })
+        ));
+    }
+
+    #[test]
+    fn direct_send_is_refused_while_close_unresolved_and_allowed_once_swept() {
+        let (_, kv) = store();
+        let node = FakeNode::direct(vec![coin(80_000, true, false)], 79_300);
+        node.set(|fake| fake.has_unresolved_close = true);
+
+        let err = block_on(make(&kv, &node, ID, request())).unwrap_err();
+        assert!(matches!(
+            err.reason(),
+            OnchainSendReason::Refused(Refused::CloseUnresolved)
+        ));
+        assert_eq!(err.kind(), ErrorKind::Transient);
+        assert_eq!(block_on(kv.onchain_send(ID)).unwrap(), None);
+
+        node.set(|fake| fake.has_unresolved_close = false);
+        let payment = block_on(make(&kv, &node, ID, request())).unwrap();
+        assert!(matches!(payment.state, OnchainSendState::Signed(_)));
+    }
+
+    #[test]
+    fn signed_unrecorded_direct_send_shows_confirming_and_reconciles_with_broadcast() {
+        let memory = Arc::new(Memory::default());
+        let kv = interleaved(&memory, 1);
+        let node = FakeNode::direct(vec![coin(80_000, true, false)], 79_300);
+        let prepared = direct_prepared(12, 50_000, 700, ESTIMATE);
+        node.set(|fake| fake.direct_answer = DirectAnswer::Prepares(prepared));
+
+        let err = block_on(make(&kv, &node, ID, request())).unwrap_err();
+        assert!(matches!(
+            err.reason(),
+            OnchainSendReason::SignedUnrecorded(KvError::Io { .. })
+        ));
+        assert_eq!(err.kind(), ErrorKind::Internal);
+        assert_eq!(read(&kv, ID).recorded, Recorded::Negotiating);
+        assert_eq!(
+            node.fake().direct_broadcasts,
+            Vec::<OnchainOperationId>::new()
+        );
+
+        let node_oracle = oracle(&node);
+        let shown = block_on(kv.onchain_payment(ID, &node_oracle))
+            .unwrap()
+            .unwrap();
+        assert_eq!(shown.built_amount, Some(Sat(50_000)));
+        assert!(matches!(
+            shown.state,
+            OnchainSendState::Signed(signed)
+                if signed.state == SignedState::Confirming && signed.version.txid == prepared.txid
+        ));
+
+        let healthy_kv = interleaved(&memory, usize::MAX);
+        let mut events = healthy_kv.onchain_sends.attach_events();
+        let repeat = block_on(make(&healthy_kv, &node, ID, request())).unwrap_err();
+        assert!(matches!(
+            repeat.reason(),
+            OnchainSendReason::Underway { .. }
+        ));
+        assert!(matches!(
+            read(&healthy_kv, ID).recorded,
+            Recorded::Signed(_)
+        ));
+        assert_eq!(node.fake().direct_broadcasts, vec![op_id(ID, 0)]);
+        assert_eq!(
+            events.try_recv(),
+            Ok(OnchainSendEvent::Confirming {
+                id: ID,
+                txid: prepared.txid,
+            })
+        );
+    }
+
+    #[test]
+    fn signed_unrecorded_direct_send_already_deep_emits_confirmed_and_closes_open_set() {
+        let memory = Arc::new(Memory::default());
+        let kv = interleaved(&memory, 1);
+        let node = FakeNode::direct(vec![coin(80_000, true, false)], 79_300);
+        let prepared = direct_prepared(21, 50_000, 700, ESTIMATE);
+        node.set(|fake| fake.direct_answer = DirectAnswer::Prepares(prepared));
+
+        let err = block_on(make(&kv, &node, ID, request())).unwrap_err();
+        assert!(matches!(
+            err.reason(),
+            OnchainSendReason::SignedUnrecorded(KvError::Io { .. })
+        ));
+
+        node.set(|fake| {
+            fake.ldk.best_height = 110;
+            fake.ldk.tx_statuses.insert(
+                prepared.txid,
+                OnchainTxStatus::Confirmed {
+                    height: 100,
+                    block_hash: BlockHash::all_zeros(),
+                    confirmations: 11,
+                },
+            );
+        });
+        let healthy_kv = interleaved(&memory, usize::MAX);
+        let mut events = healthy_kv.onchain_sends.attach_events();
+        let repeat = block_on(make(&healthy_kv, &node, ID, request())).unwrap_err();
+        assert!(matches!(
+            repeat.reason(),
+            OnchainSendReason::Underway { .. }
+        ));
+        assert_eq!(
+            events.try_recv(),
+            Ok(OnchainSendEvent::Confirmed {
+                id: ID,
+                txid: prepared.txid,
+            })
+        );
+        assert_eq!(
+            events.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        );
+        let sync = Event::OnchainWalletSynced {
+            tip_height: 111,
+            txids: Vec::new(),
+            txs: Vec::new(),
+        };
+        assert_eq!(hear(&healthy_kv, &node.ldk(), &sync).unwrap(), vec![]);
+    }
+
+    #[test]
+    fn fail_stopped_during_direct_prepare_leaves_negotiating_until_restart_repair() {
+        let (_, kv) = store();
+        let node = FakeNode::direct(vec![coin(80_000, true, false)], 79_300);
+        let stop = FailStop {
+            operation: ldk_node::FailStopOperation::PreparedOnchainTxWrite,
+            record: ldk_node::FailStopRecord::Payment(PaymentId(ID.0)),
+            cause: ldk_node::FailStopCause::Cancelled,
+        };
+        node.set(|fake| {
+            fake.direct_answer = DirectAnswer::Refuses(NodeError::FailStopped);
+            fake.stops_with = Some(stop);
+        });
+
+        let err = block_on(make(&kv, &node, ID, request())).unwrap_err();
+        assert!(matches!(err.reason(), OnchainSendReason::FailStopped(_)));
+        assert_eq!(err.kind(), ErrorKind::Transient);
+        assert_eq!(read(&kv, ID).recorded, Recorded::Negotiating);
+
+        let repeat = block_on(make(&kv, &node, ID, request())).unwrap_err();
+        assert!(matches!(
+            repeat.reason(),
+            OnchainSendReason::Underway { .. }
+        ));
+        assert_eq!(read(&kv, ID).recorded, Recorded::Negotiating);
+
+        let mut restarted_ldk = node.ldk();
+        restarted_ldk.fail_stopped = false;
+        repair_by(&kv, &restarted_ldk).unwrap();
+        assert_eq!(
+            read(&kv, ID).recorded,
+            Recorded::Failed(OnchainSendFailure::Interrupted)
+        );
+    }
+
+    #[test]
+    fn direct_prepare_panic_recovers_if_prepared_or_keeps_negotiating_if_fail_stopped() {
+        let prepared = direct_prepared(15, 50_000, 700, ESTIMATE);
+        let (_, kv) = store();
+        let mut events = kv.onchain_sends.attach_events();
+        let node = FakeNode::direct(vec![coin(80_000, true, false)], 79_300);
+        node.set(|fake| {
+            fake.direct_answer = DirectAnswer::PreparesAndPanics(prepared);
+        });
+        let (_, recovered) =
+            block_on(make_with(&kv, &node, ID, request(), DuplicateSend::Refuse)).unwrap();
+        assert!(matches!(
+            recovered.state,
+            OnchainSendState::Signed(signed) if signed.version.txid == prepared.txid
+        ));
+        assert_eq!(node.fake().direct_broadcasts, vec![op_id(ID, 0)]);
+        assert_eq!(
+            events.try_recv(),
+            Ok(OnchainSendEvent::Confirming {
+                id: ID,
+                txid: prepared.txid,
+            })
+        );
+
+        let (_, kv_stop) = store();
+        let node_stop = FakeNode::direct(vec![coin(80_000, true, false)], 79_300);
+        node_stop.set(|fake| {
+            fake.direct_answer = DirectAnswer::Panics;
+            fake.stops_with = Some(FailStop {
+                operation: ldk_node::FailStopOperation::PreparedOnchainTxWrite,
+                record: ldk_node::FailStopRecord::Payment(PaymentId(ID.0)),
+                cause: ldk_node::FailStopCause::Cancelled,
+            });
+        });
+        let stopped = block_on(make(&kv_stop, &node_stop, ID, request())).unwrap_err();
+        assert!(matches!(
+            stopped.reason(),
+            OnchainSendReason::FailStopped(_)
+        ));
+        assert_eq!(stopped.kind(), ErrorKind::Transient);
+        assert_eq!(read(&kv_stop, ID).recorded, Recorded::Negotiating);
+
+        let (_, kv_plain) = store();
+        let node_plain = FakeNode::direct(vec![coin(80_000, true, false)], 79_300);
+        node_plain.set(|fake| fake.direct_answer = DirectAnswer::Panics);
+        let lost = block_on(make(&kv_plain, &node_plain, ID, request())).unwrap_err();
+        assert!(matches!(lost.reason(), OnchainSendReason::Lost(_)));
+        assert_eq!(lost.kind(), ErrorKind::Internal);
+        assert_eq!(
+            read(&kv_plain, ID).recorded,
+            Recorded::Failed(OnchainSendFailure::Interrupted)
+        );
+    }
+
+    #[test]
+    fn corrupt_prepared_record_after_direct_refusal_returns_unsettled_and_keeps_negotiating() {
+        let (_, kv) = store();
+        let node = FakeNode::direct(vec![coin(80_000, true, false)], 79_300);
+        node.set(|fake| {
+            fake.direct_answer = DirectAnswer::Refuses(NodeError::InsufficientFunds);
+            fake.ldk
+                .prepared
+                .insert(op_id(ID, 0), Ok(PreparedState::Corrupt));
+        });
+
+        let err = block_on(make(&kv, &node, ID, request())).unwrap_err();
+        assert!(matches!(
+            err.reason(),
+            OnchainSendReason::Unsettled {
+                source: SettleError::CorruptPrepared { id, version: 0 },
+                ..
+            } if *id == ID
+        ));
+        assert_eq!(err.kind(), ErrorKind::Internal);
+        assert_eq!(read(&kv, ID).recorded, Recorded::Negotiating);
+    }
+
+    #[test]
+    fn direct_send_blocks_duplicate_other_id_until_confirmed() {
+        const SECOND_ID: OnchainSendId = OnchainSendId([0x22; 32]);
+
+        let (_, kv) = store();
+        let node = FakeNode::direct(vec![coin(80_000, true, false)], 79_300);
+        let prepared = direct_prepared(23, 50_000, 700, ESTIMATE);
+        node.set(|fake| fake.direct_answer = DirectAnswer::Prepares(prepared));
+        block_on(make_with(&kv, &node, ID, request(), DuplicateSend::Refuse)).unwrap();
+
+        let dup = block_on(make_with(
+            &kv,
+            &node,
+            SECOND_ID,
+            request(),
+            DuplicateSend::Refuse,
+        ))
+        .unwrap_err();
+        assert_eq!(dup.kind(), ErrorKind::State);
+        assert!(matches!(
+            dup.reason(),
+            OnchainSendReason::DuplicateInFlight { existing } if existing.id == ID
+        ));
+
+        node.set(|fake| {
+            fake.ldk.tx_statuses.insert(
+                prepared.txid,
+                OnchainTxStatus::Confirmed {
+                    height: 100,
+                    block_hash: BlockHash::all_zeros(),
+                    confirmations: 1,
+                },
+            );
+            fake.direct_answer = DirectAnswer::Prepares(direct_prepared(24, 50_000, 700, ESTIMATE));
+        });
+        let (attempt, _) = block_on(make_with(
+            &kv,
+            &node,
+            SECOND_ID,
+            request(),
+            DuplicateSend::Refuse,
+        ))
+        .unwrap();
+        assert_eq!(attempt, SendAttempt::First);
+    }
+
+    #[test]
+    fn direct_refused_settles_failed_and_retries_increment_version_returning_again() {
+        let (_, kv) = store();
+        let node = FakeNode::direct(vec![coin(80_000, true, false)], 79_300);
+        node.set(|fake| fake.direct_answer = DirectAnswer::Refuses(NodeError::InsufficientFunds));
+
+        let err = block_on(make(&kv, &node, ID, request())).unwrap_err();
+        assert!(matches!(
+            err.reason(),
+            OnchainSendReason::DirectRefused {
+                source: NodeError::InsufficientFunds,
+                ..
+            }
+        ));
+        assert_eq!(err.kind(), ErrorKind::Transient);
+        assert_eq!(
+            read(&kv, ID).recorded,
+            Recorded::Failed(OnchainSendFailure::Refused)
+        );
+        assert_eq!(read(&kv, ID).next_direct_version, 1);
+
+        let prepared = direct_prepared(14, 50_000, 700, ESTIMATE);
+        node.set(|fake| fake.direct_answer = DirectAnswer::Prepares(prepared));
+        let (attempt, payment) =
+            block_on(make_with(&kv, &node, ID, request(), DuplicateSend::Refuse)).unwrap();
+        assert_eq!(attempt, SendAttempt::Again);
+        assert!(matches!(payment.state, OnchainSendState::Signed(_)));
+        let stored = read(&kv, ID);
+        assert_eq!(stored.attempt.kind, AttemptKind::Direct { version: 1 });
+        assert_eq!(stored.next_direct_version, 2);
+        assert_eq!(node.fake().direct_broadcasts, vec![op_id(ID, 1)]);
+    }
+
+    #[test]
+    fn cross_mode_retries_preserve_versions_and_replaced_splices() {
+        let prepared = direct_prepared(14, 50_000, 700, ESTIMATE);
+
+        let (_, kv_d2s) = store();
+        let node_d2s = FakeNode::direct(vec![coin(80_000, true, false)], 79_300);
+        node_d2s
+            .set(|fake| fake.direct_answer = DirectAnswer::Refuses(NodeError::InsufficientFunds));
+        block_on(make(&kv_d2s, &node_d2s, ID, request())).unwrap_err();
+        node_d2s.set(|fake| fake.ldk.channels = vec![usable_channel()]);
+        let (attempt, _) = block_on(make_with(
+            &kv_d2s,
+            &node_d2s,
+            ID,
+            request(),
+            DuplicateSend::Refuse,
+        ))
+        .unwrap();
+        assert_eq!(attempt, SendAttempt::Again);
+        let stored_d2s = read(&kv_d2s, ID);
+        assert!(matches!(stored_d2s.attempt.kind, AttemptKind::SpliceOut(_)));
+        assert_eq!(stored_d2s.next_direct_version, 1);
+        assert_eq!(stored_d2s.replaced, Vec::new());
+
+        let (_, kv_s2d) = store();
+        let node_s2d = FakeNode::usable();
+        node_s2d.set(|fake| {
+            fake.answer = Answer::Refuses(NodeError::ChannelSplicingFailed);
+            fake.unspent = vec![coin(80_000, true, false)];
+            fake.max_direct = Ok(79_300);
+        });
+        block_on(make(&kv_s2d, &node_s2d, ID, request())).unwrap_err();
+        let AttemptKind::SpliceOut(first_splice) = read(&kv_s2d, ID).attempt.kind else {
+            panic!("expected SpliceOut first attempt");
+        };
+        node_s2d.set(|fake| {
+            fake.ldk.channels.clear();
+            fake.direct_answer = DirectAnswer::Prepares(prepared);
+        });
+        let (attempt, _) = block_on(make_with(
+            &kv_s2d,
+            &node_s2d,
+            ID,
+            request(),
+            DuplicateSend::Refuse,
+        ))
+        .unwrap();
+        assert_eq!(attempt, SendAttempt::Again);
+        let stored_s2d = read(&kv_s2d, ID);
+        assert_eq!(stored_s2d.attempt.kind, AttemptKind::Direct { version: 0 });
+        assert_eq!(stored_s2d.next_direct_version, 1);
+        assert_eq!(stored_s2d.replaced, vec![first_splice]);
+    }
+
+    #[test]
+    fn direct_send_caps_rates_past_u32_sat_per_kwu_without_asking_ldk() {
+        let node = FakeNode::direct(vec![coin(80_000, true, false)], 79_300);
+        let absurd = Request {
+            fee_rate: Some(named(u64::from(u32::MAX))),
+            ..request()
+        };
+        let err = refused(&node, absurd);
+        assert!(matches!(
+            err.reason(),
+            OnchainSendReason::Refused(Refused::OverMaximum { max: Sat(0), .. })
+        ));
+        assert_eq!(node.fake().max_asked, Vec::new());
+    }
+
+    #[test]
+    fn cannot_send_direct_and_direct_version_exhausted_record_nothing() {
+        let node = FakeNode::direct(vec![coin(80_000, true, false)], 0);
+        node.set(|fake| fake.max_direct = Err(NodeError::NotRunning));
+        let err = refused(&node, request());
+        assert!(matches!(
+            err.reason(),
+            OnchainSendReason::CannotSendDirect {
+                source: NodeError::NotRunning,
+                ..
+            }
+        ));
+        assert_eq!(err.kind(), ErrorKind::Transient);
+
+        let (memory, kv) = store();
+        let exhausted = OnchainSend {
+            request: request(),
+            attempt: Attempt {
+                estimate: ESTIMATE,
+                kind: AttemptKind::Direct {
+                    version: u32::MAX - 1,
+                },
+                built: None,
+            },
+            next_direct_version: u32::MAX,
+            replaced: Vec::new(),
+            recorded: Recorded::Failed(OnchainSendFailure::Refused),
+        };
+        let bytes = crate::onchain_sends::encode_for_test(&exhausted);
+        memory
+            .write(
+                crate::kv::PRIMARY,
+                crate::kv::ONCHAIN_PAYMENTS_SECONDARY,
+                &ID.to_string(),
+                bytes,
+            )
+            .unwrap();
+        let node = FakeNode::direct(vec![coin(80_000, true, false)], 79_300);
+        let err = block_on(make(&kv, &node, ID, request())).unwrap_err();
+        assert!(matches!(
+            err.reason(),
+            OnchainSendReason::DirectVersionExhausted
+        ));
+        assert_eq!(err.kind(), ErrorKind::Internal);
+        assert_eq!(node.fake().direct_asked, Vec::new());
+        assert_eq!(read(&kv, ID), exhausted);
     }
 }

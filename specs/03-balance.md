@@ -143,8 +143,10 @@ rust-lightning: a contribution goes only into a splice its owner initiates.
   reserve held against the wallet, that is the whole balance less the fee,
   bounded by LDK's minimum channel value and by keeping a commitment output
   (Evidence). The channel stays open.
-- With no channel, a send spends the wallet's on-chain coins directly, and
-  `all` spends every one of them.
+- With no channel and no unresolved closed channel, a send spends the
+  wallet's confirmed, unlocked on-chain coins directly (at least one
+  confirmation), and `all` spends every confirmed, unlocked coin (leaving
+  locked and unconfirmed coins out).
 - With a channel, a send never spends on-chain coins. Coins not yet spliced
   in stay pending and splice in as above.
 - A send is refused when:
@@ -161,9 +163,10 @@ rust-lightning: a contribution goes only into a splice its owner initiates.
     `below_estimate` (`422`, with the estimate);
   - the address is not of the wallet's network, or the amount is not a whole
     number of satoshis (`422`);
-  - the channel is offline, opening or closing, the node has fail-stopped, or
-    a buy or the start of another splice keeps the splice slot (`503`;
-    Receives and the splice slot).
+  - the channel is offline, opening or closing, with no channel listed a
+    closed channel is unresolved (`lightning_balances` non-empty), the node
+    has fail-stopped, or a buy or the start of another splice keeps the splice
+    slot (`503`; Receives and the splice slot).
 
   Its `id` is looked up before any of these but the network's, so repeating
   the request of a send that may still pay, or has, is `409` (below) whatever
@@ -688,6 +691,34 @@ can already read the deposit and raise its `splice_in_held` or
 
   A send leaves the set only with every confirmed round on its record. An
   answer that brings a late signature adds those rounds too.
+- **Settling and open-set rules for direct sends.** A direct attempt is keyed
+  by `OnchainOperationId { payment_id: PaymentId(id), version }` in LDK Node's
+  `prepared_onchain_txs` namespace. Settling queries `prepared_onchain_tx` only
+  while `attempt.built` is unset and before reading `node.fail_stop()`:
+  1. if `prepared_onchain_tx` returns `Found(prepared)`, the send records the
+     prepared transaction as a signed version with `attempt.built` and
+     broadcasts it (a read shows `confirming` with `txid`, fee, rate and built
+     amount even before Tender writes the record);
+  2. if `prepared_onchain_tx` returns `CorruptPreparedOnchainTx`, background
+     paths (startup repair, event loop and duplicate scans) log a warning and
+     pass over the send without marking it `failed`, while `GET` and same-`id`
+     `POST` answer `500`. A real KV I/O error fails the call or start without
+     marking the send `failed`;
+  3. if `prepared_onchain_tx` returns `None`, a `negotiating` direct send
+     becomes `failed` only once every replaced splice-out attempt is over, at
+     start (from disk) or while running when the node has not fail-stopped.
+     While `fail_stopped` is set, a live direct send stays `negotiating` until
+     restart reconciles `prepared_onchain_txs`.
+
+  A direct send stays in the in-memory `open` set while `negotiating`, or while
+  none of its direct versions is confirmed 6 blocks deep (`ANTI_REORG_DELAY`)
+  and not all of them are conflicted 6 blocks deep (according to BDK's
+  `tx_status` and `best_block_height`). At start, repair rebroadcasts every
+  reconciled direct send and every already-signed direct send that still shows
+  as `confirming` (passing over corrupt or absent prepared records for
+  already-recorded sends and failing start on store or fail-stop errors).
+  Retrying a failed send is allowed only when its record is `failed`, every
+  replaced splice-out is over, and `prepared_onchain_tx` is absent.
 - Versions on record come from `SpliceNegotiated` and from confirmed rounds
   only. A round LDK Node calls signed is one whose signatures may have left.
   It can still die, so it shows in a read and is never recorded.
@@ -890,7 +921,9 @@ can already read the deposit and raise its `splice_in_held` or
 | The chain backend refuses LDK's fee bump of a closed channel's sweep: its relay policy asks for more than LDK's 253 sat/kW on top of the old fee, a fee spike raised its mempool minimum, or it counts the fee of an unconfirmed spend of the sweep's own output | Nothing changes in the balance: the closed channel's funds stay behind `uncounted` until a sweep confirms, as for any sweep. LDK records the replacement before broadcasting it and is never told of the refusal, so it rebroadcasts the replacement, not the original, at each new block, and bumps from the replacement's fee. LDK Node's own report names a refused replacement as the latest spend meanwhile (Evidence, Open Questions) | The wallet's: the original or a replacement confirms and pays the wallet, and the sweeper then records that transaction as the spend |
 | Fees are high for what a closed channel's outputs are worth: an output, new or left behind when only part of its sweep confirmed, is worth no more than its own input fee, or a new batch of outputs cannot pay its fee and a non-dust output (known limitation) | The sweep waits for fees to fall, with no event and no log line, however long that takes. A new output is `closing` with no `unlock_height` meanwhile, and one left behind stays behind `uncounted`. While the wait is for a batch or an output left behind, LDK also rewrites its whole sweeper state every 30 s and tries one waiting output or batch per run, which can delay other sweeps by a run each (Evidence) | The wallet's, on chain in outputs only it can spend |
 | Fees rise while a sweep of several outputs is unconfirmed, past what some of them are worth (known limitation) | LDK bumps the whole batch, so the larger outputs pay for the smaller ones. Compared with sweeping the larger ones alone, the wallet loses the sum, over the smaller ones, of each one's input fee minus its value. Two things bound that: the sweep must still pay a non-dust output, and LDK Node caps every fee estimate at 2,000 sat/vB, a rate it does not expect to reach. None of the wallet's own fee limits covers a sweep (Open Questions). The alternative, leaving the sweep at its old fee, would hold back the larger outputs' full value until fees fall (Evidence) | The wallet's, less the fee |
-| The daemon crashes during a direct send or direct bump after LDK Node signs and persists it, before Tender records `txid` | Reconciled at start via the durable operation ID: `txid` is appended, broadcast is ensured, and the send resumes in `confirming`; never marked `interrupted` or retried as a duplicate | The amount is the recipient's once the transaction confirms; the rest stays the wallet's |
+| The daemon crashes during a direct send or direct bump after LDK Node signs and persists it, before Tender records `txid` (including between BDK changeset persist and `payments/` / `pending_payments/` write) | Reconciled at start via the durable operation ID: `txid` is appended, `broadcast_prepared_onchain_tx` re-applies any missing BDK/payment/tracker records and queues broadcast (restoring evicted-send protection and tip-change rebroadcast), and the send resumes in `confirming`; never marked `interrupted` or retried as a duplicate | The amount is the recipient's once the transaction confirms; the rest stays the wallet's |
+| LDK Node's `prepared_onchain_txs` record for an unrecorded direct send is corrupt | Startup repair, event loop and other-`id` duplicate scans log a warning and pass over it (leaving the send untouched and never marking it `failed`); `GET /onchain-payments/{id}` and same-`id` `POST` answer `500`. LDK Node may still rebroadcast the transaction if it had already been applied to BDK, and because the duplicate scan skips it, a new `id` to the same address and amount is not flagged | Custody unaffected; sending under a new `id` while the corrupt record's transaction may confirm can pay twice |
+| A direct send is requested after any close while the closed channel is still unresolved (known limitation) | Refused with `503` (`channel-unusable`) while no channel is listed and `lightning_balances` is non-empty: through `to_self_delay` after a holder force-close, while any HTLC remains unresolved on the closed channel's monitor, or until 6 confirmations after a cooperative or counterparty close. Once outputs release to `OutputSweeper`, direct sends succeed even while `OutputSweeper` tracks confirmed sweeps for 4,038 blocks. If a used zero-conf channel closes and its funding never confirms, `ClaimableOnChannelClose` never clears, so direct sends stay refused until a new channel opens | The wallet's: confirmed coins stay available to pay force-close anchor and HTLC claim fees |
 | Coins held over the fee limit | `fee_over_limit` in `pending` with the estimate and the limit, `splice_in_held` once per hold, and again after a restart, reaching a client only if it is subscribed when the first decision that holds the coins sends the event | The wallet's, on chain |
 | A send's resolved fee rate is over the limit, or its amount over the maximum | `422`, naming the estimate and limit, or the maximum; nothing is recorded | Nothing moved |
 | A Lightning send over the limit LDK reports for the next HTLC | Its amount alone over the limit: `422` before it is tried, naming that limit. Its amount within it, but not with its routing-fee limit, and the node finding no route as it begins: `422` naming both limits, or `503` with no snapshot of the network | Nothing moved |
@@ -899,8 +932,9 @@ can already read the deposit and raise its `splice_in_held` or
 | A receive needing inbound while a splice-in or a send is starting, or queued behind another receive's buy | It waits up to 10 s, then `503` (`splice-starting`). Asked again once the splice has begun, it gets the `409` above | Nothing moved |
 | A send while a receive buys capacity or a splice-in is starting | It waits up to 10 s, then `503`, or `409` if its `id` already names a send that is in its way. A buy from an LSP that does not answer can take longer than that. An earlier request for the same `id` may be about to send, so only the `id` is safe to repeat | Nothing moved by this request |
 | A send's `id` is repeated while the first request for it is stalled, as by a store that does not answer | `503` after 10 s, saying that the send's state is not known. Only the same `id` is safe to repeat | As for any send |
-| The node fail-stops before or while a send is made | `503` with the cause. Nothing is recorded if the fail-stop is seen before the attempt is written; if the node fail-stops while LDK Node is asked, the attempt is recorded as `failed`. After a restart the same `id` tries again | Nothing moved |
+| The node fail-stops before or while a send is made | `503` with the cause. Nothing is recorded if the fail-stop is seen before the attempt is written; if the node fail-stops while LDK Node is asked for a splice-out, the attempt is recorded as `failed`; if it fail-stops while preparing a direct send, the call leaves the record `negotiating`. If the prepared record landed before the fail-stop, `GET` reads `confirming` and the next settle records `signed` live, though broadcast happens only after restart; otherwise restart repair settles it `interrupted`. After a restart the same `id` tries again if it settled `failed` | Nothing moved unless the direct send's prepared record landed before the fail-stop, in which case restart broadcasts it once |
 | LDK takes a send's splice, and the write of what it built fails | `500`, saying that LDK has the send. The send goes on as `negotiating`, and what LDK built is recorded once it is signed, if LDK lists it then. A `POST` with the same `id` is `409` | As for any send |
+| LDK Node prepares a direct send, and the write of `signed` fails | `500` (`record-failed`), and the call does not broadcast. If the write did not land, the record stays `negotiating` while `GET` reads `confirming` from `prepared_onchain_txs`, and the next sync, same-`id` `POST` (`409`), or restart records `signed` and broadcasts; if the write did land, restart repair or LDK Node's tip-change rebroadcast broadcasts it. Only the same `id` is safe to repeat | As for any send |
 | Deposits keep confirming less than 6 blocks apart while some bought invoice is always open | Each new deposit restarts the wait, so none is spliced in, and `pending` shows them as `waiting`. A shop with steady deposits and large receives can reach this unprovoked. Someone sending it a coin every few blocks can cause it, at the cost of the coins | The wallet's, on chain |
 | A bought invoice's caller goes away before getting it | Coins wait for an invoice no one can pay, until it expires or the wait ends at 6 confirmations | The wallet's, on chain |
 | A bought invoice is paid while the wallet's splice is unlocked: after the wait's end at 6 confirmations, or after its expiry, which LDK allows for 2 hours | The LSP holds the payment, then forwards it if the splice locks in time, or fails it back and the payer can retry | The payer's until the LSP forwards it |

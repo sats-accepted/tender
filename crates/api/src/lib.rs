@@ -391,7 +391,7 @@ pub struct OnchainPayment {
     /// The send's id: 32 bytes as lowercase hex.
     pub id: String,
     pub address: String,
-    /// What the request asked to send, or for `all` what the splice sends once recorded or listed
+    /// What the request asked to send, or for `all` what the send pays once recorded or listed
     /// (null before then, or if lost before signing).
     pub amount_msat: Option<MsatString>,
     /// The fee rate of the shown signed version, else what the latest attempt bid, in whole sat/vB.

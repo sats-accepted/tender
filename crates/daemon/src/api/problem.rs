@@ -145,7 +145,9 @@ pub(super) enum WalletProblem {
     },
     ClaimInProgress,
     ClockBeforeEpoch,
+    CloseUnresolved,
     DescriptionTooLong,
+    DirectSendRefused,
     EventsEnded,
     ExpiryTooLong {
         longest_expiry: Duration,
@@ -247,10 +249,11 @@ impl WalletProblem {
             Self::AmountOutsideSizes { .. } => "amount-outside-sizes",
             Self::AmountOverLimit { .. } => "amount-over-limit",
             Self::Bolt12Unsupported => "bolt12-unsupported",
-            Self::ChannelUnusable { .. } => "channel-unusable",
+            Self::ChannelUnusable { .. } | Self::CloseUnresolved => "channel-unusable",
             Self::ClaimInProgress => "claim-in-progress",
             Self::ClockBeforeEpoch => "clock-before-epoch",
             Self::DescriptionTooLong => "description-too-long",
+            Self::DirectSendRefused => "direct-send-refused",
             Self::EventsEnded => "events-ended",
             Self::ExpiryTooLong { .. } => "expiry-too-long",
             Self::FailStopped => "fail-stopped",
@@ -309,7 +312,9 @@ impl WalletProblem {
             Self::ChannelUnusable { .. } => "The channel with the LSP is not usable",
             Self::ClaimInProgress => "A payment to this invoice is being claimed",
             Self::ClockBeforeEpoch => "The clock is before the Unix epoch",
+            Self::CloseUnresolved => "A closed channel is still settling",
             Self::DescriptionTooLong => "The description does not fit in an invoice",
+            Self::DirectSendRefused => "The node refused the direct on-chain send",
             Self::EventsEnded => "The wallet's events have ended",
             Self::ExpiryTooLong { .. } => "The invoice would outlast the LSP's quotes",
             Self::FailStopped => "The node stopped after a write it cannot confirm",
@@ -402,7 +407,14 @@ impl WalletProblem {
                  finishes."
             }
             Self::ClockBeforeEpoch => "Set the system clock right.",
+            Self::CloseUnresolved => {
+                "A closed channel still has unresolved funds; ask again once they settle."
+            }
             Self::DescriptionTooLong => "Shorten the description.",
+            Self::DirectSendRefused => {
+                "The node could not prepare the direct on-chain send; read the `id` or retry \
+                 under the same `id` once the cause clears."
+            }
             Self::EventsEnded => {
                 "The wallet's event loop has ended, so no event follows; restart the daemon."
             }
@@ -411,9 +423,10 @@ impl WalletProblem {
                  most `longest_expiry_secs`; ask for a shorter `expiry_secs`."
             }
             Self::FailStopped => {
-                "A write to the node's payment store or to the wallet's lock records has an \
-                 unknown outcome, so the node refuses every send until the daemon restarts; its \
-                 causes say which write. Ask again once the daemon has restarted."
+                "A write to the node's payment store, prepared on-chain sends, or the wallet's \
+                 lock records has an unknown outcome, so the node refuses every send until the \
+                 daemon restarts; its causes say which write. Ask again once the daemon has \
+                 restarted."
             }
             Self::FeeRateBelowEstimate { .. } => {
                 "`fee_rate_sat_per_vb` is below `estimate_sat_per_vb`; raise the rate or set \
@@ -458,7 +471,8 @@ impl WalletProblem {
                  be why."
             }
             Self::NothingToSend => {
-                "The wallet cannot cover a dust-sized output and its fee at this rate."
+                "The wallet has no confirmed, unlocked funds that cover a dust-sized output and \
+                 its fee at this rate."
             }
             Self::OnchainAmountOverMaximum { .. } => {
                 "Send at most `max_msat` at this fee rate, or try a lower fee rate."
@@ -594,7 +608,9 @@ impl WalletProblem {
             | Self::ChannelUnusable { .. }
             | Self::ClaimInProgress
             | Self::ClockBeforeEpoch
+            | Self::CloseUnresolved
             | Self::DescriptionTooLong
+            | Self::DirectSendRefused
             | Self::EventsEnded
             | Self::FailStopped
             | Self::FeeRateTooLow
@@ -717,7 +733,9 @@ impl WalletProblem {
             | Self::ChannelUnusable { .. }
             | Self::ClaimInProgress
             | Self::ClockBeforeEpoch
+            | Self::CloseUnresolved
             | Self::DescriptionTooLong
+            | Self::DirectSendRefused
             | Self::EventsEnded
             | Self::ExpiryTooLong { .. }
             | Self::FailStopped
@@ -1131,8 +1149,11 @@ fn onchain_send_problem(reason: &OnchainSendReason) -> WalletProblem {
         | SettleError::Prepared { .. } => WalletProblem::RecordFailed,
     };
     match reason {
-        OnchainSendReason::BuiltUnrecorded(_) | OnchainSendReason::Unrecorded(_) => {
-            WalletProblem::RecordFailed
+        OnchainSendReason::BuiltUnrecorded(_)
+        | OnchainSendReason::SignedUnrecorded(_)
+        | OnchainSendReason::Unrecorded(_) => WalletProblem::RecordFailed,
+        OnchainSendReason::CannotSendDirect { .. } | OnchainSendReason::DirectRefused { .. } => {
+            WalletProblem::DirectSendRefused
         }
         OnchainSendReason::CannotSplice { .. } | OnchainSendReason::SpliceRefused { .. } => {
             WalletProblem::SpliceOutRefused
@@ -1140,14 +1161,15 @@ fn onchain_send_problem(reason: &OnchainSendReason) -> WalletProblem {
         OnchainSendReason::Decide(source)
         | OnchainSendReason::Lost(source)
         | OnchainSendReason::Unfinished(source) => unfinished(source),
+        OnchainSendReason::DirectVersionExhausted | OnchainSendReason::Entropy(_) => {
+            WalletProblem::OnchainSendFailed
+        }
         OnchainSendReason::DuplicateInFlight { existing } => {
             WalletProblem::OnchainPaymentDuplicate {
                 existing_id: existing.id,
             }
         }
-        OnchainSendReason::Entropy(_) => WalletProblem::OnchainSendFailed,
         OnchainSendReason::FailStopped(_) => WalletProblem::FailStopped,
-        OnchainSendReason::NoChannel => WalletProblem::NoChannel,
         OnchainSendReason::Offline
         | OnchainSendReason::Refused(OnchainRefused::ChannelUnusable) => {
             WalletProblem::ChannelUnusable { waited: false }
@@ -1178,6 +1200,9 @@ fn onchain_send_problem(reason: &OnchainSendReason) -> WalletProblem {
                 amount: *amount,
                 limit: *limit,
             }
+        }
+        OnchainSendReason::Refused(OnchainRefused::CloseUnresolved) => {
+            WalletProblem::CloseUnresolved
         }
         OnchainSendReason::Refused(
             OnchainRefused::NoSpendableCoin { .. } | OnchainRefused::NothingToSend { .. },
@@ -2240,5 +2265,76 @@ mod tests {
         .details();
         assert_eq!(nothing.status, 422);
         assert_eq!(nothing.kind, "/problems/nothing-to-send");
+    }
+
+    #[test]
+    fn direct_onchain_send_errors_map_to_expected_problems() {
+        use tender_core::fee_rate::ResolvedRate;
+
+        let direct_refused = onchain_problem(
+            &OnchainSendReason::DirectRefused {
+                amount: tender_core::onchain_send::Amount::All,
+                rate: FeeRate::from_sat_per_kwu(500),
+                source: NodeError::InsufficientFunds,
+            },
+            ErrorKind::Transient,
+        )
+        .details();
+        assert_eq!(direct_refused.status, 503);
+        assert_eq!(direct_refused.kind, "/problems/direct-send-refused");
+
+        let cannot_direct = onchain_problem(
+            &OnchainSendReason::CannotSendDirect {
+                rate: ResolvedRate::Estimate(FeeRate::from_sat_per_kwu(500)),
+                source: NodeError::NotRunning,
+            },
+            ErrorKind::Transient,
+        )
+        .details();
+        assert_eq!(cannot_direct.status, 503);
+        assert_eq!(cannot_direct.kind, "/problems/direct-send-refused");
+
+        let corrupt_prepared = onchain_problem(
+            &OnchainSendReason::Unread(SettleError::CorruptPrepared {
+                id: OnchainSendId([1; 32]),
+                version: 0,
+            }),
+            ErrorKind::Internal,
+        )
+        .details();
+        assert_eq!(corrupt_prepared.status, 500);
+        assert_eq!(corrupt_prepared.kind, "/problems/record-failed");
+
+        let signed_unrecorded = onchain_problem(
+            &OnchainSendReason::SignedUnrecorded(tender_node::KvError::Io {
+                operation: Box::new(tender_node::KvOperation::Write {
+                    primary: "tender".to_string(),
+                    secondary: "onchain_payments".to_string(),
+                    key: "01".repeat(32),
+                }),
+                source: std::io::Error::other("disk full"),
+            }),
+            ErrorKind::Internal,
+        )
+        .details();
+        assert_eq!(signed_unrecorded.status, 500);
+        assert_eq!(signed_unrecorded.kind, "/problems/record-failed");
+
+        let close_unresolved = onchain_problem(
+            &OnchainSendReason::Refused(OnchainRefused::CloseUnresolved),
+            ErrorKind::Transient,
+        )
+        .details();
+        assert_eq!(close_unresolved.status, 503);
+        assert_eq!(close_unresolved.kind, "/problems/channel-unusable");
+        assert!(close_unresolved.detail.contains("closed channel"));
+
+        let exhausted = onchain_problem(
+            &OnchainSendReason::DirectVersionExhausted,
+            ErrorKind::Internal,
+        )
+        .details();
+        assert_eq!(exhausted.status, 500);
+        assert_eq!(exhausted.kind, "/problems/onchain-send-failed");
     }
 }

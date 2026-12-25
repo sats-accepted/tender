@@ -204,10 +204,14 @@ state was lost:
   restored wallet has no commitment to broadcast.
 
 The wallet's own records under primary namespace `tender` (invoices, send
-failures, splice-ins and sends on chain, spec 04) hold no keys or custody
-material: a restored wallet starts with an empty `tender` namespace and
-loses that history, while existing balances follow the seed-only rules
-above. Losing `tender / onchain_payments` does lose the client-`id` idempotency
+failures, splice-ins, sends on chain, activity history and checkpoint metadata,
+spec 04) hold no keys or custody material: a restored wallet starts with an
+empty `tender` namespace and loses that history, while existing balances follow
+the seed-only rules above. Activity history (`tender / activity` and
+`tender / activity_meta`) cannot be rebuilt from the mnemonic and chain alone;
+a seed-only restore begins with an empty feed and records a new opening
+baseline on its first settled snapshot, while keeping the store preserves the
+feed and checkpoint. Losing `tender / onchain_payments` does lose the client-`id` idempotency
 ledger for sends on chain (detected at start if `tender` was wiped beside
 LDK state, spec 04; undetectable after a full store wipe and seed-only
 restore): clients must not reuse prior `id`s after store loss without

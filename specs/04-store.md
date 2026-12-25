@@ -24,9 +24,10 @@ The daemon offers SQLite (local, default) or VSS (remote).
 ### Choices and rejected alternatives
 
 **Wallet records in LDK Node's store, under primary namespace `tender`.** The
-wallet's own records (invoices, send failures, active splice-ins and sends on
-chain) live in the same `PaginatedKVStore` LDK Node uses, under primary
-namespace `tender`. One store covers the whole wallet: one backup boundary, one
+wallet's own records (invoices, send failures, active splice-ins, sends on
+chain, activity entries and checkpoint metadata) live in the same
+`PaginatedKVStore` LDK Node uses, under primary namespace `tender`. One store
+covers the whole wallet: one backup boundary, one
 single-instance boundary, no `wallet.sqlite`, and no unconditional `rusqlite`
 in `tender-node`. This reverses two rejections from spec 01 (`7740303`):
 
@@ -195,8 +196,10 @@ existing state (which would trigger an LSP force-close, spec 02).
 
   | Secondary namespace | Key | Value | Lifetime |
   |---|---|---|---|
-  | `""` | `schema_version` | Version byte (`1`), schema version integer (`4`), canonical network name | Permanent |
+  | `""` | `schema_version` | Version byte (`1`), schema version integer (`5`), canonical network name | Permanent |
   | `""` | `migration` | Version byte (`1`), `from_version` and `to_version` integers | Present only while migrating |
+  | `activity` | `<activity_id>` (`ab_`, `cc_`, `lr_`, `ls_`, `od_`, `os_`, `si_`, or `un_` followed by fixed-width lowercase hex) | Version byte (`1`), 1-byte kind tag (`0..=7`), 8-byte big-endian Unix timestamp (seconds), 1-byte finalized flag (`0` or `1`), and kind-specific big-endian binary payload (1-byte `0`/`1` option/bool tags, 8-byte big-endian UTF-8 lengths) | Folded into `checkpoint` once finalized (or failed for `ls_` sends) beyond cap |
+  | `activity_meta` | `checkpoint` | Version byte (`1`), optional 16-byte big-endian signed `opening_balance`, 16-byte big-endian signed `checkpoint_balance`, 8-byte big-endian `checkpoint_count`, 8-byte big-endian `updated_at_secs`, 8-byte big-endian `pending_delete` count followed by each entry's 8-byte big-endian key byte length, `<activity_id>` UTF-8 key, and 16-byte big-endian signed folded delta | Permanent once written |
   | `invoices` | `<payment_hash_hex>` (64 lowercase hex) | Version byte (`1`), 8-byte big-endian BOLT11 byte length, BOLT11 UTF-8 text, 1-byte failure tag (`0` absent, `1` present), optional UTF-8 latest failed-back reason (reason code, plus withheld and quoted msat for `lsp_overcharged`; spec 01, The API) | Permanent |
   | `open_invoices` | `<payment_hash_hex>` (64 lowercase hex) | Version byte (`2` for an invoice the wallet bought capacity for, else `1`), 8-byte big-endian Unix timestamp (seconds) of expiry deadline (`expires_at + 4 h`, spec 01) | Removed when paid or expired |
   | `sends` | `<payment_hash_hex>` (64 lowercase hex) | Version byte (`1`), latest send failure reason code, written only for a send whose failed record older code wrote (spec 01, Invoices and sends) | Removed on retry |
@@ -228,13 +231,20 @@ existing state (which would trigger an LSP force-close, spec 02).
       wiped VSS keys on an initialized store are caught earlier by
       `MissingInitializedState`, spec 05);
     - otherwise (genuinely fresh store): write `tender / "" / schema_version`
-      (`4`, `network`).
-- Any wallet record with version byte `0`, malformed bytes, or version byte
-  greater than known is undecodable: reading that resource answers `500` naming
-  record and version (and a collection read carries that `500` in the entry's
-  `problem` while serving the rest of the page); startup repair and event
-  handling never overwrite or delete it. Keys in `tender / invoices` are never
-  removed.
+      (`5`, `network`).
+- Any wallet record with version byte `0`, malformed bytes, trailing bytes, or
+  version byte greater than known is undecodable: reading that resource answers
+  `500` naming record and version (and a collection read carries that `500` in
+  the entry's `problem` while serving the rest of the page); startup repair and
+  event handling never overwrite or delete it. In `tender / activity`, passing
+  over a corrupt row also marks `corrupt_rows_present` so reconciliation
+  suspends rather than booking spurious drift. A corrupt or `InvalidData`
+  `tender / activity_meta / checkpoint` is never overwritten: activity row
+  writes pass over checkpoint updates and mark `corrupt_rows_present` (keeping
+  reconciliation and checkpointing suspended while keeping the event loop alive
+  for payments), checkpoint and resume operations fail with `CorruptMeta`, and
+  paginated reads fail the page with `CorruptMeta`. Keys in `tender / invoices`
+  are never removed.
 - `schema_version` moves when an older build would act wrongly on the store.
   A record's version byte covers the rest: a change an older build can pass
   over, at a cost named in Failure Modes, raises that namespace's version
@@ -258,6 +268,13 @@ existing state (which would trigger an LSP force-close, spec 02).
   acknowledging events without updating it. Existing version `1` and `2`
   records remain readable with empty bump metadata, so the step from 3 to 4
   changes no record and writes only `schema_version`.
+- Schema 5 adds `tender / activity` and `tender / activity_meta` for the
+  unified activity feed and its two-phase checkpoint state. A build on schema
+  4 would ignore activity writes and acknowledge events without updating the
+  feed or checkpoint, leaving history out of sync. Upgrading from 4 to 5
+  changes no existing record and writes only `schema_version`; both new
+  namespaces start empty with `opening_balance` unset so the first settled
+  snapshot records the baseline.
 - A change to the format of an `onchain_payments` record moves
   `schema_version` too, for the same reason: an older build passes over a
   record it cannot read, and acknowledges that send's events without
@@ -338,6 +355,41 @@ existing state (which would trigger an LSP force-close, spec 02).
   restart; a lost reply after remote commit may already be acknowledged. Tender
   persists its own record before calling `event_handled` and keeps every event
   handler idempotent on replay.
+- **Two-phase activity checkpointing**: pruning `tender / activity` runs only
+  after `event_handled` returns, serialized with upserts and reconciliation
+  under one writer lock, and never folds `Pending` entries or refuses writes:
+  1. **Phase 1**: write `tender / activity_meta / checkpoint` with updated
+     `checkpoint_balance`, `checkpoint_count`, and non-empty `pending_delete`
+     mapping each folded key to its signed delta. Immediately after Phase 1
+     succeeds, subtract the batch's delta from the in-memory `settled_sum` and
+     remove those keys from the in-memory index so a failed Phase 2 delete never
+     double-counts in memory.
+  2. **Phase 2**: delete each key in `pending_delete` non-lazily from
+     `tender / activity`, then write `checkpoint` with an empty
+     `pending_delete`.
+  If a crash or I/O failure interrupts Phase 2, the next startup or checkpoint
+  step deletes any remaining keys in `pending_delete` and clears
+  `pending_delete` without re-adding `checkpoint_balance`. If a live upsert
+  reuses a key still listed in `pending_delete` (for example, a retried `ls_`
+  send or a late sweep updating a `cc_` close): if the old row is still present
+  on disk, it reverses that key's folded delta and count in `checkpoint` and
+  persists the updated `checkpoint` before writing the reused row; if Phase 2
+  already deleted the old row on disk, it removes the key from `pending_delete`
+  without reversing `checkpoint_balance` or `checkpoint_count` and persists the
+  updated `checkpoint` before writing the new row. In either case it then
+  inserts the new row's full delta into the in-memory index. Any error or
+  cancellation while writing `checkpoint` invalidates the cached `checkpoint`
+  and resets the in-memory index to rescan from the store.
+- **Background activity index build**: startup reads only
+  `tender / activity_meta / checkpoint` and does not block on scanning
+  `tender / activity`. A background task pages `tender / activity` with at most
+  8 concurrent reads to build the in-memory `ActivityIndex` while live
+  upserts buffer in `pending_updates` keyed by `ActivityId`. When the scan
+  completes, it merges `pending_updates` by key (replacing any scanned value
+  for that key rather than adding its delta twice), skips keys still in
+  `pending_delete`, propagates `corrupt_rows_present` if any row failed to
+  decode, and marks the index ready. On a transient KV I/O error the index
+  stays unready with buffered updates preserved so a later retry completes it.
 
 ### Queries and pagination
 
@@ -414,7 +466,12 @@ existing state (which would trigger an LSP force-close, spec 02).
     and an index would be a second record to keep in step;
   - collection endpoints page newest-first directly over
     `PaginatedKVStore::list_paginated` using its opaque `PageToken` (creation
-    order stays stable across updates, Evidence).
+    order stays stable across updates, Evidence). `tender / activity` serves
+    pages immediately before the background index scan finishes, skips keys
+    listed in `pending_delete` or already removed by concurrent Phase 2
+    pruning, surfaces corrupt or unreadable rows as entry-level problems
+    without failing valid neighbors, and attaches `checkpoint` summary metadata
+    on the final page only.
 
 ### Local single-instance lock
 
@@ -554,7 +611,9 @@ LDK Node fork patches required by this spec (each offered upstream):
 | Accepted inbound claim in flight (between pre-`claim_funds` barrier, `claim_funds`, `PaymentClaimed`/`ReplayEvent`, and `payments` update to `Succeeded`, including across restarts) | `Node::inbound_payment_by_hash` returns `ClaimInProgress`: `GET /invoices/{payment_hash}` answers `503` (never `expired`) and expiry/repair defer until `Succeeded` (or `ChannelManager` proves no HTLC/`PaymentClaimed` remains after a pre-`claim_funds` crash) | Unaffected; never flips `expired` to `paid` |
 | Single wallet record has version `0`, malformed bytes, or unknown future version | Reading that resource answers `500` naming record and version; collection reads carry that `500` in that entry's `problem` while serving the rest of the page; startup repair leaves it untouched; start, event loop and `/balance` pass over it; `onchain_payments/<id>` retry/bump answer `500` (spec 01, spec 03) | Custody unaffected; open-invoice payments still claim |
 | An older build opens a store holding `open_invoices` rows of version `2` | It passes them over: no `invoice_expired` for those invoices, and each row stays until its invoice is paid or a newer build expires it | Unaffected; payments to them still claim |
-| A build on an older schema (`1`, `2` or `3`) opens a store a newer build has started on | Start refused naming both schema versions, whether or not the store holds a send on chain; there is no way back to the older build | Unaffected; nothing moved |
+| A build on an older schema (`1`, `2`, `3` or `4`) opens a store a newer build has started on | Start refused naming both schema versions, whether or not the store holds a send on chain; there is no way back to the older build | Unaffected; nothing moved |
+| Two-phase activity checkpoint interrupted after Phase 1 writes `pending_delete` | Next startup or checkpoint attempt deletes remaining `pending_delete` keys and clears `pending_delete` without re-adding `checkpoint_balance`; reusing a key before Phase 2 persists the unpended `checkpoint` before writing the row so resume preserves it | Unaffected; activity totals stay exact |
+| Transient KV I/O failure during background activity index scan | Index remains unready and reconciliation/pruning stay suspended until a retry completes the scan; paginated activity reads continue serving directly from `tender / activity` | Unaffected |
 | Send failure record cannot be removed before retry | Retry answers `500` naming record and is not sent (spec 01) | Unaffected; nothing moved |
 
 ## Constraints

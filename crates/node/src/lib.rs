@@ -1,6 +1,7 @@
 //! Spec 00: the node shell. Builds and runs LDK Node as the LSP's client; the
 //! configuration is pure and tested, the rest only calls LDK Node.
 
+mod activity_store;
 mod address;
 mod balance;
 #[cfg(test)]
@@ -35,6 +36,10 @@ use std::panic::resume_unwind;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub use activity_store::{
+    ActivityDecodeError, ActivityEntryError, ActivityPageEntry, ActivityPageError,
+    ActivityPageNext, ActivityStoreError, ActivityTagField, CorruptMetaError, CorruptRowError,
+};
 pub use address::AddressError;
 pub use balance::{BalanceError, BalanceReport, WalletSyncTimes};
 pub use channels::{Channel, ChannelState, ChannelsError, Commitments, Funding};
@@ -94,7 +99,7 @@ pub use store_mode::{StoreBackend, StoreModeError, StoreModeParseError, StoreMod
 pub use tender_core::amount::{Msat, NotMsat, Ppm, Sat};
 pub use tender_core::balance::{Balance, PendingPart, SignedSplice};
 pub use tender_core::closing::Unlocks;
-pub use tender_core::cursor::{CursorError, InvoiceCursor};
+pub use tender_core::cursor::{ActivityCursor, CursorError, InvoiceCursor};
 pub use tender_core::error::ErrorKind;
 pub use tender_core::fee_limit::{MaxLiquidityFee, MaxRoutingFee};
 pub use tender_core::fee_rate::{
@@ -3330,7 +3335,7 @@ mod tests {
             read(kv::ONCHAIN_PAYMENTS_SECONDARY, &unreadable.to_string()),
             [0]
         );
-        assert_eq!(read(kv::META_SECONDARY, kv::SCHEMA_VERSION_KEY), schema(4));
+        assert_eq!(read(kv::META_SECONDARY, kv::SCHEMA_VERSION_KEY), schema(5));
     }
 
     #[test]

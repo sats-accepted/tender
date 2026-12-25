@@ -32,6 +32,9 @@ use crate::wait::{FailedBack, NotFailedBack};
 pub(crate) const PRIMARY: &str = "tender";
 /// Secondary namespace for store metadata (`schema_version`, `migration`).
 pub(crate) const META_SECONDARY: &str = "";
+pub(crate) const ACTIVITY_SECONDARY: &str = "activity";
+pub(crate) const ACTIVITY_META_SECONDARY: &str = "activity_meta";
+pub(crate) const ACTIVITY_CHECKPOINT_KEY: &str = "checkpoint";
 pub(crate) const INVOICES_SECONDARY: &str = "invoices";
 pub(crate) const ONCHAIN_PAYMENTS_SECONDARY: &str = "onchain_payments";
 pub(crate) const OPEN_INVOICES_SECONDARY: &str = "open_invoices";
@@ -41,18 +44,20 @@ pub(crate) const SCHEMA_VERSION_KEY: &str = "schema_version";
 pub(crate) const MIGRATION_KEY: &str = "migration";
 
 pub(crate) const RECORD_VERSION: u8 = 1;
-pub(crate) const SCHEMA_VERSION: u32 = 4;
+pub(crate) const SCHEMA_VERSION: u32 = 5;
 /// The version of an `open_invoices` record whose invoice the wallet bought capacity for.
 pub(crate) const BOUGHT_OPEN_INVOICE_VERSION: u8 = 2;
 
 /// Known secondary namespaces under `tender` checked for unexpected orphan keys when
 /// `schema_version` is absent.
-const KNOWN_SECONDARIES: [&str; 5] = [
-    "invoices",
+const KNOWN_SECONDARIES: [&str; 7] = [
+    ACTIVITY_SECONDARY,
+    ACTIVITY_META_SECONDARY,
+    INVOICES_SECONDARY,
     ONCHAIN_PAYMENTS_SECONDARY,
-    "open_invoices",
-    "sends",
-    "splice_ins",
+    OPEN_INVOICES_SECONDARY,
+    SENDS_SECONDARY,
+    SPLICE_INS_SECONDARY,
 ];
 
 /// LDK Node, `rust-lightning`, and `lightning-liquidity` `(primary, secondary)` namespaces
@@ -1418,7 +1423,7 @@ fn verify_existing_schema(
         });
     }
     if let Some(marker) = migration {
-        // No build writes one: steps 1 to 3 rewrite no record (spec 04).
+        // No build writes one: steps 1 to 4 rewrite no record (spec 04).
         return Err(KvError::UnexpectedMigration {
             current: found.version,
             from: marker.from_version,
@@ -1717,8 +1722,8 @@ mod tests {
     }
 
     #[test]
-    fn a_store_on_schema_1_2_or_3_advances_to_4_keeping_its_records() {
-        for initial in [1_u32, 2, 3] {
+    fn a_store_on_schema_1_2_3_or_4_advances_to_5_keeping_its_records() {
+        for initial in [1_u32, 2, 3, 4] {
             let memory = Arc::new(Memory::default());
             let kv = kv_with(Arc::clone(&memory));
             let hash = PaymentHash([7; 32]);
@@ -1734,11 +1739,19 @@ mod tests {
                     memory
                         .read(PRIMARY, META_SECONDARY, SCHEMA_VERSION_KEY)
                         .unwrap(),
-                    schema(4)
+                    schema(5)
                 );
                 assert_eq!(
                     memory.list(PRIMARY, META_SECONDARY).unwrap(),
                     [SCHEMA_VERSION_KEY]
+                );
+                assert_eq!(
+                    memory.list(PRIMARY, ACTIVITY_SECONDARY).unwrap(),
+                    Vec::<String>::new()
+                );
+                assert_eq!(
+                    memory.list(PRIMARY, ACTIVITY_META_SECONDARY).unwrap(),
+                    Vec::<String>::new()
                 );
             }
             assert_eq!(
@@ -1752,7 +1765,7 @@ mod tests {
     }
 
     #[test]
-    fn a_fresh_store_names_schema_4_in_the_form_a_build_on_3_reads_and_refuses() {
+    fn a_fresh_store_names_schema_5_in_the_form_a_build_on_4_reads_and_refuses() {
         let memory = Arc::new(Memory::default());
         let kv = kv_with(Arc::clone(&memory));
         block_on(init_schema(&kv, Network::Regtest, false)).unwrap();
@@ -1760,7 +1773,7 @@ mod tests {
             memory
                 .read(PRIMARY, META_SECONDARY, SCHEMA_VERSION_KEY)
                 .unwrap(),
-            [&[1, 0, 0, 0, 4], b"regtest".as_slice()].concat()
+            [&[1, 0, 0, 0, 5], b"regtest".as_slice()].concat()
         );
     }
 
@@ -1867,6 +1880,22 @@ mod tests {
             Err(KvError::OrphanData { secondary, key })
                 if secondary == "sends" && key == "ab".repeat(32)
         ));
+
+        for (orphan_secondary, orphan_key) in [
+            (ACTIVITY_SECONDARY, "un_0000000000000001"),
+            (ACTIVITY_META_SECONDARY, ACTIVITY_CHECKPOINT_KEY),
+        ] {
+            let memory = Arc::new(Memory::default());
+            memory
+                .write(PRIMARY, orphan_secondary, orphan_key, vec![1])
+                .unwrap();
+            let kv = kv_with(Arc::clone(&memory));
+            assert!(matches!(
+                block_on(init_schema(&kv, Network::Regtest, false)),
+                Err(KvError::OrphanData { secondary, key })
+                    if secondary == orphan_secondary && key == orphan_key
+            ));
+        }
     }
 
     #[test]
@@ -1907,7 +1936,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             block_on(init_schema(&kv, Network::Regtest, true)),
-            Err(KvError::NewerSchema { found: 5, known: 4 })
+            Err(KvError::NewerSchema { found: 6, known: 5 })
         ));
     }
 
@@ -1931,8 +1960,8 @@ mod tests {
             block_on(init_schema(&kv, Network::Regtest, false)),
             Err(KvError::NewerMigration {
                 from: 1,
-                to: 5,
-                known: 4
+                to: 6,
+                known: 5
             })
         ));
 
@@ -1970,8 +1999,8 @@ mod tests {
                 META_SECONDARY,
                 MIGRATION_KEY,
                 MigrationMarker {
-                    from_version: 3,
-                    to_version: 4,
+                    from_version: 4,
+                    to_version: 5,
                 }
                 .encode(),
             )
@@ -1980,9 +2009,9 @@ mod tests {
         assert!(matches!(
             block_on(init_schema(&kv, Network::Regtest, true)),
             Err(KvError::UnexpectedMigration {
-                current: 4,
-                from: 3,
-                to: 4
+                current: 5,
+                from: 4,
+                to: 5
             })
         ));
     }
@@ -2000,6 +2029,9 @@ mod tests {
         for item in [
             PRIMARY,
             META_SECONDARY,
+            ACTIVITY_SECONDARY,
+            ACTIVITY_META_SECONDARY,
+            ACTIVITY_CHECKPOINT_KEY,
             INVOICES_SECONDARY,
             ONCHAIN_PAYMENTS_SECONDARY,
             OPEN_INVOICES_SECONDARY,

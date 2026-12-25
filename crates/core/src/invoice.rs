@@ -42,8 +42,8 @@ pub enum InvoiceState {
     Paid(Paid),
 }
 
-/// How long past an invoice's expiry LDK may still claim a payment to it: the two hours it
-/// adds, and two more for the block-header time it counts from running ahead of the clock.
+/// How long past an invoice's expiry LDK may still claim a payment to it, if the host clock does
+/// not jump forward, and chain sync's lag plus the header time's lead at creation is at most 2 h.
 pub const LATE_CLAIM: Duration = Duration::from_hours(4);
 
 /// The state, at `now`, of an invoice expiring at `expires_at` (never, if `None`), given its

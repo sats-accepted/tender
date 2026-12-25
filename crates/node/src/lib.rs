@@ -360,16 +360,11 @@ pub struct Wallet {
 const RECONNECT: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(100);
 
-/// The wallet's channels with the LSP, once one is usable.
+/// Whether the wallet has channels with the LSP, and a usable one.
 pub(crate) enum Channels {
     None,
-    Unusable {
-        waited: Duration,
-    },
-    Usable {
-        channels: Vec<ChannelDetails>,
-        waited: bool,
-    },
+    Unusable { waited: Duration },
+    Usable { waited: bool },
 }
 
 #[cfg(feature = "storage-sqlite")]
@@ -961,7 +956,6 @@ impl Wallet {
             }
             if channels.iter().any(|channel| channel.is_usable) {
                 return Ok(Channels::Usable {
-                    channels,
                     waited: deadline.is_some(),
                 });
             }
@@ -976,7 +970,7 @@ impl Wallet {
         }
     }
 
-    /// The wallet's channels with the LSP, once one is usable or after `RECONNECT`.
+    /// [`Self::wait_channels`] on the LSP channels listed now.
     pub(crate) async fn channels(&self) -> Result<Channels, JoinError> {
         self.wait_channels(self.lsp_channels()).await
     }

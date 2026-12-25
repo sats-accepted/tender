@@ -296,17 +296,27 @@ fn routed(amount: Msat, channels: &[ChannelDetails]) -> Result<Route, ReceiveErr
     })
 }
 
-/// The route for a receive of `amount`, and the splice slot when it needs a buy, which is decided
-/// again on `list`'s channels once the slot is held; `wait` bounds the wait for it.
+/// [`routed`] over channels just listed, refused when there are some and none is usable.
+fn routed_now(amount: Msat, channels: &[ChannelDetails]) -> Result<Route, ReceiveError> {
+    if !channels.is_empty() && !channels.iter().any(|channel| channel.is_usable) {
+        return Err(ReceiveError::Unusable {
+            amount,
+            waited: Duration::ZERO,
+        });
+    }
+    routed(amount, channels)
+}
+
+/// The route for a receive of `amount` over `list`'s channels, and the splice slot when it needs
+/// a buy, which is decided again once the slot is held; `wait` bounds the wait for it.
 async fn route_held(
     runtime: &Handle,
     slot: &SpliceSlot,
     wait: Duration,
     amount: Msat,
-    channels: &[ChannelDetails],
-    list: impl FnOnce() -> Vec<ChannelDetails>,
+    list: impl Fn() -> Vec<ChannelDetails>,
 ) -> Result<(Route, Option<Buying>), ReceiveError> {
-    if routed(amount, channels)? == Route::Channel {
+    if routed_now(amount, &list())? == Route::Channel {
         return Ok((Route::Channel, None));
     }
     let waiting = {
@@ -318,14 +328,7 @@ async fn route_held(
         amount,
         waited: wait,
     })?;
-    let channels = list();
-    if !channels.is_empty() && !channels.iter().any(|channel| channel.is_usable) {
-        return Err(ReceiveError::Unusable {
-            amount,
-            waited: Duration::ZERO,
-        });
-    }
-    Ok(match routed(amount, &channels)? {
+    Ok(match routed_now(amount, &list())? {
         Route::Channel => (Route::Channel, None),
         Route::Lsps2 => (Route::Lsps2, Some(buying)),
     })
@@ -356,11 +359,9 @@ impl Wallet {
             })?;
         // A channel that does not come back is refused, not replaced by a second one.
         let shutdown = move |source| ReceiveError::Shutdown { amount, source };
-        let channels = match self.channels().await.map_err(shutdown)? {
-            Channels::None => Vec::new(),
-            Channels::Unusable { waited } => return Err(ReceiveError::Unusable { amount, waited }),
-            Channels::Usable { channels, .. } => channels,
-        };
+        if let Channels::Unusable { waited } = self.channels().await.map_err(shutdown)? {
+            return Err(ReceiveError::Unusable { amount, waited });
+        }
         let limit = self.max_liquidity_fee;
         let delay = self.our_to_self_delay;
         let kv = self.kv.clone();
@@ -369,15 +370,11 @@ impl Wallet {
         // Reserved before spawning so sending after recording never blocks or fails.
         let deadline_permit = self.events.reserve_deadline().await;
         // Awaited here and not in the task, so a caller gone while it waits buys nothing.
-        let (route, buying) = route_held(
-            &self.runtime,
-            &self.splice_slot,
-            SLOT_WAIT,
-            amount,
-            &channels,
-            || self.lsp_channels(),
-        )
-        .await?;
+        let (route, buying) =
+            route_held(&self.runtime, &self.splice_slot, SLOT_WAIT, amount, || {
+                self.lsp_channels()
+            })
+            .await?;
         let capacity = Capacity::from(route);
         // Detached on the wallet's runtime so dropping the caller's future never leaves an
         // invoice created by LDK Node unrecorded or unwatched.
@@ -446,6 +443,20 @@ mod tests {
         }
     }
 
+    /// Lists `first`, then `then`.
+    fn in_turn(first: ChannelDetails, then: ChannelDetails) -> impl Fn() -> Vec<ChannelDetails> {
+        let first = std::cell::Cell::new(Some(first));
+        let then = std::cell::Cell::new(Some(then));
+        move || {
+            vec![
+                first
+                    .take()
+                    .or_else(|| then.take())
+                    .expect("listed at most twice"),
+            ]
+        }
+    }
+
     fn on_a_runtime<F: Future>(run: impl FnOnce(Handle) -> F) -> F::Output {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -474,14 +485,12 @@ mod tests {
         on_a_runtime(|runtime| async move {
             let slot = SpliceSlot::default();
             let starting = Starts::new(slot.clone()).try_start().unwrap();
-            let before = [with_room()];
             let routed = route_held(
                 &runtime,
                 &slot,
                 Duration::from_secs(60),
                 Msat(500_001),
-                &before,
-                || vec![splicing()],
+                in_turn(with_room(), splicing()),
             );
             let (routed, ()) = tokio::join!(routed, async {
                 tokio::task::yield_now().await;
@@ -503,12 +512,8 @@ mod tests {
             let slot = SpliceSlot::default();
             let _starting = Starts::new(slot.clone()).try_start().unwrap();
             let wait = Duration::from_millis(1);
-            let channels = [with_room()];
-            let held = |amount| {
-                route_held(&runtime, &slot, wait, Msat(amount), &channels, || {
-                    vec![with_room()]
-                })
-            };
+            let held =
+                |amount| route_held(&runtime, &slot, wait, Msat(amount), || vec![with_room()]);
             let refused = held(500_001).await.unwrap_err();
             assert!(matches!(
                 refused,
@@ -525,10 +530,11 @@ mod tests {
             let slot = SpliceSlot::default();
             let mut starts = Starts::new(slot.clone());
             let wait = Duration::from_secs(60);
-            let channels = [with_room()];
-            let held =
-                |after| route_held(&runtime, &slot, wait, Msat(500_001), &channels, || after);
-            let bought = held(vec![with_room()]).await.unwrap();
+            let held = |after| {
+                let list = in_turn(with_room(), after);
+                route_held(&runtime, &slot, wait, Msat(500_001), list)
+            };
+            let bought = held(with_room()).await.unwrap();
             assert!(matches!(bought, (Route::Lsps2, Some(_))));
             assert!(starts.try_start().is_none());
             drop(bought);
@@ -538,17 +544,61 @@ mod tests {
                 inbound_capacity_msat: 500_001,
                 ..with_room()
             };
-            let routed = held(vec![roomier]).await.unwrap();
+            let routed = held(roomier).await.unwrap();
             assert!(matches!(routed, (Route::Channel, None)));
             let unusable = ChannelDetails {
                 is_usable: false,
                 ..with_room()
             };
             assert!(matches!(
-                held(vec![unusable]).await,
+                held(unusable).await,
                 Err(ReceiveError::Unusable { .. })
             ));
             assert!(starts.try_start().is_some());
+        });
+    }
+
+    #[test]
+    fn a_receive_refuses_a_channel_listed_offline() {
+        on_a_runtime(|runtime| async move {
+            let slot = SpliceSlot::default();
+            // Held, so a receive that went on to buy would answer SpliceStarting.
+            let _starting = Starts::new(slot.clone()).try_start().unwrap();
+            let offline = ChannelDetails {
+                is_usable: false,
+                ..with_room()
+            };
+            let wait = Duration::from_millis(1);
+            let routed = route_held(&runtime, &slot, wait, Msat(500_000), || {
+                vec![offline.clone()]
+            });
+            assert!(matches!(
+                routed.await,
+                Err(ReceiveError::Unusable {
+                    amount: Msat(500_000),
+                    waited: Duration::ZERO,
+                })
+            ));
+        });
+    }
+
+    #[test]
+    fn a_receive_the_listed_channel_no_longer_has_room_for_buys() {
+        on_a_runtime(|runtime| async move {
+            let slot = SpliceSlot::default();
+            let mut starts = Starts::new(slot.clone());
+            let shrunk = ChannelDetails {
+                inbound_capacity_msat: 499_999,
+                ..with_room()
+            };
+            let wait = Duration::from_secs(60);
+            let routed = route_held(&runtime, &slot, wait, Msat(500_000), || {
+                vec![shrunk.clone()]
+            })
+            .await
+            .unwrap();
+            assert!(matches!(routed, (Route::Lsps2, Some(_))));
+            assert!(starts.try_start().is_none());
         });
     }
 

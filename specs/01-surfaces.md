@@ -912,7 +912,13 @@ spec 06, Evidence.
   it has seen, and Bitcoin Core accepts a block timestamped up to
   `MAX_FUTURE_BLOCK_TIME`, two hours, ahead of its clock (`2 * 60 * 60`;
   bitcoin/bitcoin `6b83576`). Inference: no payment is claimed later than
-  four hours past the expiry an invoice states.
+  four hours past the expiry an invoice states, on two assumptions. First,
+  two errors add to at most two hours: how far the header time counted from
+  ran ahead of the host's clock when the invoice was made, and how far
+  `highest_seen_timestamp` trails that clock when the payment arrives. If
+  chain sync lags further, LDK can still claim after the bound. Second, the
+  host's clock does not jump forward past the deadline, which would end an
+  invoice that LDK would still claim.
 - LDK Node gives a send to a BOLT11 invoice the ID of its payment hash, and
   refuses one whose earlier record is pending or succeeded with
   `DuplicatePayment`; when LDK refuses the send as it begins, other than

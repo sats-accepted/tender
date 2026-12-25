@@ -1,12 +1,11 @@
 //! Spec 03, Records and restarts, and spec 04, Key layout and schema versioning: the
 //! `tender / onchain_payments` records of sends on chain, how each is settled from what LDK and
-//! LDK Node say of its splices, and what a read of one shows.
+//! LDK Node say of its splices and prepared direct sends, and what a read of one shows.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::{Future, ready};
 use std::num::NonZeroU32;
-use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
@@ -15,11 +14,14 @@ use ldk_node::bitcoin::hashes::Hash as _;
 use ldk_node::bitcoin::{Address, Txid};
 use ldk_node::lightning::chain::channelmonitor::ANTI_REORG_DELAY;
 use ldk_node::lightning::ln::channel_state::SpliceCandidateStatus;
+use ldk_node::lightning::ln::channelmanager::PaymentId;
 use ldk_node::lightning::util::persist::PageToken;
 use ldk_node::lightning_types::payment::PaymentHash;
+use ldk_node::payment::OnchainTxStatus;
 use ldk_node::{
-    ChannelDetails, Event, Node, SpliceContribution, SpliceFailureReason, SpliceOutRound,
-    SpliceOutRoundState, SpliceParameters, SpliceTxStatus, UserSpliceId,
+    ChannelDetails, Event, Node, NodeError, OnchainOperationId, PreparedOnchainTx,
+    SpliceContribution, SpliceFailureReason, SpliceOutRound, SpliceOutRoundState, SpliceParameters,
+    SpliceTxStatus, UserSpliceId,
 };
 use tender_core::amount::{Msat, Sat};
 use tender_core::fee_rate::{FeeRate, MaxOnchainFeeRate, ResolvedRate, SatPerVb};
@@ -31,15 +33,15 @@ use tokio::sync::{OwnedMutexGuard, mpsc};
 use tokio::task::JoinError;
 
 use crate::kv::{
-    KvError, KvOperation, KvStore, ONCHAIN_PAYMENTS_SECONDARY, PRIMARY, RECORD_VERSION,
-    RecordDecodeError, kv_io, parse_payment_hash_key, payment_hash_key,
+    KvError, KvOperation, KvStore, ONCHAIN_PAYMENTS_SECONDARY, PRIMARY, RecordDecodeError, kv_io,
+    parse_payment_hash_key, payment_hash_key,
 };
 use crate::pay::Attempt as SendAttempt;
 use crate::slot::Starting;
 use crate::splice_in::next_user_splice_id;
 use crate::splice_out::{
-    Negotiating, OnchainSendError, OnchainSendReason, Patience, SpliceOut, SpliceOutNode, asking,
-    blocking, decide, stopped,
+    Negotiating, OnchainSendError, OnchainSendReason, Patience, SpliceOut, SpliceOutNode, blocking,
+    decide, oracle, stopped,
 };
 
 /// A send on chain, by the 32 bytes its client chose.
@@ -61,13 +63,20 @@ pub(crate) struct Request {
     pub(crate) fee_rate: Option<NamedRate>,
 }
 
-/// One try at a request, on record before LDK is asked for its splice.
+/// How an attempt at a send on chain is executed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AttemptKind {
+    Direct { version: u32 },
+    SpliceOut(UserSpliceId),
+}
+
+/// One try at a request, on record before LDK is asked for its splice or prepared transaction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Attempt {
     /// LDK's estimate when the attempt was made.
     pub(crate) estimate: FeeRate,
-    pub(crate) user_splice_id: UserSpliceId,
-    /// `None` until LDK has built the splice.
+    pub(crate) kind: AttemptKind,
+    /// `None` until LDK has built the transaction.
     pub(crate) built: Option<Built>,
 }
 
@@ -224,9 +233,18 @@ pub(crate) enum Recorded {
 pub(crate) struct OnchainSend {
     pub(crate) request: Request,
     pub(crate) attempt: Attempt,
-    /// The attempts a retry replaced, oldest first; LDK can still sign one a crash brought back.
+    /// Next unused direct-send operation version for this send's `id`.
+    pub(crate) next_direct_version: u32,
+    /// Splice-out attempts a retry replaced, oldest first; LDK can still sign one a crash brought back.
     pub(crate) replaced: Vec<UserSpliceId>,
     pub(crate) recorded: Recorded,
+}
+
+/// What a retry inherits from the failed send it replaces.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct Prior {
+    next_direct_version: u32,
+    replaced: Vec<UserSpliceId>,
 }
 
 /// A request under an id of which nothing can be paid, checked under the locks this holds: the
@@ -235,8 +253,9 @@ pub(crate) struct OnchainSend {
 pub(crate) struct Cleared<N> {
     held: SendLock,
     kv: KvStore,
+    next_direct_version: u32,
     node: N,
-    /// The attempts that another one replaces.
+    /// The splice-out attempts that another one replaces.
     replaced: Vec<UserSpliceId>,
     request: Request,
     starting: Starting,
@@ -293,6 +312,7 @@ impl<N> Decided<N> {
                 Cleared {
                     held,
                     kv,
+                    next_direct_version,
                     node,
                     replaced,
                     request,
@@ -309,9 +329,10 @@ impl<N> Decided<N> {
             request,
             attempt: Attempt {
                 estimate,
-                user_splice_id,
+                kind: AttemptKind::SpliceOut(user_splice_id),
                 built: None,
             },
+            next_direct_version,
             replaced,
             recorded: Recorded::Negotiating,
         };
@@ -345,12 +366,14 @@ impl<N: SpliceOutNode> BegunSend<N> {
             starting: _starting,
         } = self;
         let id = held.id;
-        let attempt = if send.replaced.is_empty() {
-            SendAttempt::First
-        } else {
+        let attempt = if send.is_retry() {
             SendAttempt::Again
+        } else {
+            SendAttempt::First
         };
-        let user_splice_id = send.attempt.user_splice_id;
+        let AttemptKind::SpliceOut(user_splice_id) = send.attempt.kind else {
+            unreachable!("BegunSend holds a splice-out attempt");
+        };
         let SpliceOut { amount, rate, .. } = splice_out;
         let answer = blocking(&node, move |node| {
             node.splice_out(&splice_out, user_splice_id)
@@ -360,10 +383,10 @@ impl<N: SpliceOutNode> BegunSend<N> {
         let (ended, why) = match answer {
             Err(source) => (None, OnchainSendReason::Lost(source)),
             Ok(Err((stopped, source))) => {
-                let refused = Ended {
+                let refused = EndedAttempt::Splice(Ended {
                     user_splice_id,
                     why: OnchainSendFailure::Refused,
-                };
+                });
                 let why = match stopped {
                     None => OnchainSendReason::SpliceRefused {
                         amount,
@@ -393,7 +416,7 @@ impl<N: SpliceOutNode> BegunSend<N> {
                     }
                     None => send,
                 };
-                let payment = send.payment(id, &Splices::default());
+                let payment = send.payment(id, &SendView::default());
                 return Ok((attempt, payment));
             }
         };
@@ -405,7 +428,7 @@ impl<N: SpliceOutNode> BegunSend<N> {
                 ended,
                 Queued::SinceTheStart,
                 Observe::OutsideLoop,
-                asking(&node),
+                &oracle(&node),
             )
             .await
         {
@@ -416,8 +439,8 @@ impl<N: SpliceOutNode> BegunSend<N> {
                     source,
                 },
             )),
-            Ok((send, splices)) => {
-                let payment = send.payment(id, &splices);
+            Ok((send, view)) => {
+                let payment = send.payment(id, &view);
                 match payment.state {
                     OnchainSendState::Failed(_) => Err(OnchainSendError::new(id, why)),
                     // LDK has the splice after all, so an error would invite a second payment.
@@ -438,8 +461,8 @@ struct Round {
     built: Option<Built>,
 }
 
-/// What LDK and LDK Node say of the splices of one send, all its attempts together. Settling a send,
-/// showing it and trying it again all go by one of these, from [`splices_on_node`].
+/// What LDK and LDK Node say of the splices of one send, all its splice-out attempts together,
+/// from [`splices_on_node`]; combined with [`DirectView`] in [`SendView`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Splices {
     /// No later than the block `rounds` were read at.
@@ -539,6 +562,129 @@ impl Splices {
     }
 }
 
+/// What LDK Node's `prepared_onchain_txs` store holds for a direct attempt.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum PreparedState {
+    #[default]
+    Absent,
+    /// Record exists on disk but failed to decode (`NodeError::CorruptPreparedOnchainTx`).
+    Corrupt,
+    Found(PreparedOnchainTx),
+}
+
+impl PreparedState {
+    fn found(self) -> Option<PreparedOnchainTx> {
+        match self {
+            Self::Absent | Self::Corrupt => None,
+            Self::Found(prepared) => Some(prepared),
+        }
+    }
+}
+
+/// What LDK Node's on-chain wallet says of a send's direct attempts and versions.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct DirectView {
+    /// BDK wallet's best block height (`OnchainPayment::best_block_height`), read before `tx_statuses`.
+    pub(crate) best_height: u32,
+    pub(crate) fail_stopped: bool,
+    /// Queried only while `attempt.built` is `None`.
+    pub(crate) prepared: PreparedState,
+    /// BDK `tx_status` for direct versions (stored or prepared) not present in `splices.rounds`.
+    pub(crate) tx_statuses: HashMap<Txid, OnchainTxStatus>,
+}
+
+impl DirectView {
+    fn status_confirmed_deep(&self, txid: Txid) -> bool {
+        matches!(
+            self.tx_statuses.get(&txid),
+            Some(OnchainTxStatus::Confirmed { confirmations, .. })
+                if *confirmations >= ANTI_REORG_DELAY
+        )
+    }
+
+    fn status_conflicted_deep(&self, txid: Txid) -> bool {
+        matches!(
+            self.tx_statuses.get(&txid),
+            Some(OnchainTxStatus::Conflicted { height, .. })
+                if (self.best_height + 1).saturating_sub(*height) >= ANTI_REORG_DELAY
+        )
+    }
+}
+
+/// Combined splice-out and direct-send snapshot from LDK Node for one send.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct SendView {
+    pub(crate) direct: DirectView,
+    pub(crate) splices: Splices,
+}
+
+impl SendView {
+    fn observation(&self, txid: Txid) -> Observation<Txid> {
+        if let Some(round) = self.splices.rounds.iter().find(|round| round.txid == txid) {
+            return observation(&round.status);
+        }
+        self.direct
+            .tx_statuses
+            .get(&txid)
+            .map_or(Observation::Unconfirmed, direct_observation)
+    }
+
+    fn direct_txids<'a>(&'a self, send: &'a OnchainSend) -> impl Iterator<Item = Txid> + 'a {
+        let has_direct = send.next_direct_version > 0;
+        let stored = has_direct
+            .then(|| match &send.recorded {
+                Recorded::Failed(_) | Recorded::Negotiating => None,
+                Recorded::Signed(versions) => Some(versions.iter().map(|version| version.txid)),
+            })
+            .flatten()
+            .into_iter()
+            .flatten();
+        let prepared = self.direct.prepared.found().map(|prepared| prepared.txid);
+        stored
+            .chain(prepared)
+            .filter(|txid| !self.splices.rounds.iter().any(|round| round.txid == *txid))
+    }
+
+    fn direct_is_open(&self, send: &OnchainSend) -> bool {
+        let mut has_any = false;
+        let mut all_conflicted_deep = true;
+        for txid in self.direct_txids(send) {
+            has_any = true;
+            if self.direct.status_confirmed_deep(txid) {
+                return false;
+            }
+            if !self.direct.status_conflicted_deep(txid) {
+                all_conflicted_deep = false;
+            }
+        }
+        has_any && !all_conflicted_deep
+    }
+
+    /// Whether any signed splice round or direct version of `send` is still open.
+    fn is_signed_open(&self, send: &OnchainSend) -> bool {
+        if self.direct.prepared == PreparedState::Corrupt {
+            return false;
+        }
+        self.splices.is_open() || self.direct_is_open(send)
+    }
+
+    /// Whether `send` must remain in the in-memory `open` set.
+    pub(crate) fn is_open(&self, send: &OnchainSend) -> bool {
+        if self.direct.prepared == PreparedState::Corrupt {
+            return false;
+        }
+        matches!(send.recorded, Recorded::Negotiating) || self.is_signed_open(send)
+    }
+}
+
+/// Inputs [`send_view_on_node`] reads from LDK Node for one send.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct SendQuery {
+    pub(crate) direct_op: Option<OnchainOperationId>,
+    pub(crate) stored_txids: Vec<Txid>,
+    pub(crate) user_splice_ids: Vec<UserSpliceId>,
+}
+
 /// How a negotiating send may end during settlement.
 ///
 /// The live two-case rule (`Live`) holds only while a send has no fee bump under the same
@@ -583,6 +729,14 @@ struct Ended {
     why: OnchainSendFailure,
 }
 
+/// The end of either a direct or splice-out attempt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EndedAttempt {
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by direct-send execution"))]
+    Direct(OnchainSendFailure),
+    Splice(Ended),
+}
+
 /// The state of a send, as a read reports it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OnchainSendState {
@@ -621,6 +775,50 @@ fn observation(status: &SpliceTxStatus) -> Observation<Txid> {
     }
 }
 
+fn direct_observation(status: &OnchainTxStatus) -> Observation<Txid> {
+    match status {
+        OnchainTxStatus::Confirmed { confirmations, .. } => Observation::Confirmed {
+            confirmations: NonZeroU32::new(*confirmations).unwrap_or(NonZeroU32::MIN),
+        },
+        OnchainTxStatus::Conflicted { by, .. } => Observation::Conflicted { by: *by },
+        OnchainTxStatus::Unconfirmed => Observation::Unconfirmed,
+    }
+}
+
+fn prepared_version(prepared: PreparedOnchainTx) -> SignedVersion {
+    SignedVersion {
+        txid: prepared.txid,
+        cost: Some(Cost {
+            fee: Sat(prepared.fee_sats),
+            rate: FeeRate::from_sat_per_kwu(prepared.feerate_sat_per_kwu),
+        }),
+    }
+}
+
+fn prepared_built(prepared: PreparedOnchainTx) -> Built {
+    Built {
+        amount: Sat(prepared.amount_sats),
+        fee: Sat(prepared.fee_sats),
+    }
+}
+
+fn splices_live_ended(splices: &Splices, accepted: &[UserSpliceId], reported: &[Ended]) -> bool {
+    let is_reported =
+        |id: &UserSpliceId| reported.iter().any(|report| report.user_splice_id == *id);
+    let all_rounds_dead = splices
+        .rounds
+        .iter()
+        .all(|round| round.state == SpliceOutRoundState::Dead);
+    let attempt_ended = |splice: &UserSpliceId| {
+        is_reported(splice)
+            || (splices.deep_rounds.contains(splice) && !splices.pending.contains(splice))
+    };
+    all_rounds_dead
+        && splices.candidates.is_empty()
+        && splices.pending.iter().all(is_reported)
+        && accepted.iter().all(attempt_ended)
+}
+
 impl OnchainSend {
     /// The rate the attempt bid (spec 03, Fee rate).
     fn rate(&self) -> ResolvedRate {
@@ -631,40 +829,92 @@ impl OnchainSend {
             })
     }
 
-    /// Whether `user_splice_id` is of any attempt at the send.
-    fn holds(&self, user_splice_id: UserSpliceId) -> bool {
-        self.attempt.user_splice_id == user_splice_id || self.replaced.contains(&user_splice_id)
+    /// Whether this send is a retry of an earlier splice-out or direct attempt under the same id.
+    pub(crate) fn is_retry(&self) -> bool {
+        !self.replaced.is_empty()
+            || match self.attempt.kind {
+                AttemptKind::Direct { version } => version > 0,
+                AttemptKind::SpliceOut(_) => self.next_direct_version > 0,
+            }
     }
 
-    /// The attempts that another one at `request` would replace, or why it may not begin.
-    fn into_replaced(
+    pub(crate) fn current_user_splice_id(&self) -> Option<UserSpliceId> {
+        match self.attempt.kind {
+            AttemptKind::Direct { .. } => None,
+            AttemptKind::SpliceOut(id) => Some(id),
+        }
+    }
+
+    pub(crate) fn direct_op_id(&self, id: OnchainSendId) -> Option<OnchainOperationId> {
+        match self.attempt.kind {
+            AttemptKind::Direct { version } => Some(OnchainOperationId {
+                payment_id: PaymentId(id.0),
+                version,
+            }),
+            AttemptKind::SpliceOut(_) => None,
+        }
+    }
+
+    pub(crate) fn query(&self, id: OnchainSendId) -> SendQuery {
+        let stored_txids = if self.next_direct_version > 0 {
+            match &self.recorded {
+                Recorded::Failed(_) | Recorded::Negotiating => Vec::new(),
+                Recorded::Signed(versions) => versions.iter().map(|version| version.txid).collect(),
+            }
+        } else {
+            Vec::new()
+        };
+        SendQuery {
+            direct_op: self
+                .direct_op_id(id)
+                .filter(|_| self.attempt.built.is_none()),
+            stored_txids,
+            user_splice_ids: self.user_splice_ids(),
+        }
+    }
+
+    /// Whether `user_splice_id` is of any splice-out attempt at the send.
+    fn holds(&self, user_splice_id: UserSpliceId) -> bool {
+        self.current_user_splice_id() == Some(user_splice_id)
+            || self.replaced.contains(&user_splice_id)
+    }
+
+    /// What another attempt at `request` would inherit, or why it may not begin.
+    fn into_prior(
         self,
         id: OnchainSendId,
         request: &Request,
-        splices: &Splices,
-    ) -> Result<Vec<UserSpliceId>, OnchainSendReason> {
-        let existing = Box::new(self.payment(id, splices));
+        view: &SendView,
+    ) -> Result<Prior, OnchainSendReason> {
+        let existing = Box::new(self.payment(id, view));
         if self.request != *request {
             return Err(OnchainSendReason::OtherRequest { existing });
         }
-        if !self.may_retry(splices) {
+        if !self.may_retry(view) {
             return Err(OnchainSendReason::Underway { existing });
         }
-        Ok(self.user_splice_ids())
+        Ok(Prior {
+            next_direct_version: self.next_direct_version,
+            replaced: self.user_splice_ids(),
+        })
     }
 
-    fn payment(&self, id: OnchainSendId, splices: &Splices) -> OnchainPayment {
-        let state = self.shown(splices);
+    pub(crate) fn payment(&self, id: OnchainSendId, view: &SendView) -> OnchainPayment {
+        let state = self.shown(view);
         let fallback = || {
-            self.attempt.built.or_else(|| {
-                self.user_splice_ids()
-                    .into_iter()
-                    .rev()
-                    .find_map(|splice| splices.built(splice))
-            })
+            self.attempt
+                .built
+                .or_else(|| view.direct.prepared.found().map(prepared_built))
+                .or_else(|| {
+                    self.user_splice_ids()
+                        .into_iter()
+                        .rev()
+                        .find_map(|splice| view.splices.built(splice))
+                })
         };
         let built_amount = match state {
-            OnchainSendState::Signed(signed) => splices
+            OnchainSendState::Signed(signed) => view
+                .splices
                 .built_for_txid(signed.version.txid)
                 .or_else(fallback),
             OnchainSendState::Failed(_) | OnchainSendState::Negotiating => fallback(),
@@ -681,17 +931,60 @@ impl OnchainSend {
         }
     }
 
-    /// With what LDK built for the attempt of `user_splice_id`, or `None` if nothing changes.
+    /// With what LDK built for the splice-out attempt of `user_splice_id`, or `None` if nothing changes.
     fn with_built(mut self, user_splice_id: UserSpliceId, built: Built) -> Option<Self> {
-        (self.attempt.user_splice_id == user_splice_id && self.attempt.built.is_none()).then(|| {
-            self.attempt.built = Some(built);
-            self
-        })
+        (self.current_user_splice_id() == Some(user_splice_id) && self.attempt.built.is_none())
+            .then(|| {
+                self.attempt.built = Some(built);
+                self
+            })
+    }
+
+    /// With LDK Node's prepared direct transaction recorded as a signed version and built amount.
+    pub(crate) fn with_prepared(mut self, prepared: PreparedOnchainTx) -> Self {
+        let version = prepared_version(prepared);
+        self.recorded = Recorded::Signed(match self.recorded {
+            Recorded::Failed(_) | Recorded::Negotiating => Versions::one(version),
+            Recorded::Signed(versions) => versions.with(version, |_, _| false),
+        });
+        if matches!(self.attempt.kind, AttemptKind::Direct { .. }) {
+            self.attempt.built = self
+                .attempt
+                .built
+                .or_else(|| Some(prepared_built(prepared)));
+        }
+        self
     }
 
     /// With the round of `txid` signed for `user_splice_id`, and each confirmed round, as a version;
     /// `None` if nothing changes or it is of no attempt. A signature overrides a failure, and one of a replaced attempt counts too: its
     /// transaction may be broadcast, so another attempt could pay again.
+    fn with_negotiated_round(
+        self,
+        id: OnchainSendId,
+        user_splice_id: UserSpliceId,
+        txid: Txid,
+        view: &SendView,
+    ) -> Option<Self> {
+        let is_replaced = self.current_user_splice_id() != Some(user_splice_id);
+        let mut next = self
+            .clone()
+            .with_round(user_splice_id, txid, &view.splices)
+            .inspect(|_| {
+                if is_replaced {
+                    log::error!(
+                        "transaction {txid} of send {id} is signed for splice \
+                         {user_splice_id}, which a retry has replaced: the send may pay twice"
+                    );
+                }
+            })
+            .unwrap_or_else(|| self.clone());
+        if let PreparedState::Found(prepared) = view.direct.prepared {
+            next = next.with_prepared(prepared);
+        }
+        (next != self).then_some(next)
+    }
+
     fn with_round(
         self,
         user_splice_id: UserSpliceId,
@@ -717,78 +1010,102 @@ impl OnchainSend {
             }
         });
         let attempt = &mut self.attempt;
-        attempt.built = attempt
-            .built
-            .or_else(|| splices.built(attempt.user_splice_id));
+        attempt.built = attempt.built.or_else(|| match attempt.kind {
+            AttemptKind::Direct { .. } => None,
+            AttemptKind::SpliceOut(id) => splices.built(id),
+        });
         self
     }
 
     /// Every change to the record made by an answer includes this, or a send could be closed (see
-    /// [`Splices::is_open`]) with a payment missing from it.
+    /// [`SendView::is_open`]) with a payment missing from it.
     fn with_confirmed(self, splices: &Splices) -> Self {
         splices
             .confirmed()
             .fold(self, |send, txid| send.with_signed(txid, splices))
     }
 
-    /// Every attempt's id, to be asked about together: a round of one can rule out another's.
+    /// Every splice-out attempt's id, to be asked about together: a round of one can rule out another's.
     fn user_splice_ids(&self) -> Vec<UserSpliceId> {
         self.replaced
             .iter()
             .copied()
-            .chain([self.attempt.user_splice_id])
+            .chain(self.current_user_splice_id())
             .collect()
     }
 
-    /// With each confirmed round as a version, and failed if it was negotiating and `mode` proves
-    /// nothing of it can be paid any more; `None` if nothing changes. `ended` is the report that
-    /// led here, if one did. It alone fails nothing: LDK can report the end of a round that may
-    /// still confirm.
+    /// With each confirmed splice round and any prepared direct transaction as a version, and
+    /// failed if it was negotiating and `mode` proves nothing of it can be paid any more; `None`
+    /// if nothing changes. `ended` is the report that led here, if one did. It alone fails nothing:
+    /// LDK can report the end of a round that may still confirm.
     ///
-    /// While running, each accepted attempt ends in one of two cases (spec 03, Records and
+    /// While running, each accepted splice attempt ends in one of two cases (spec 03, Records and
     /// restarts; holds only with no fee bump under the same `user_splice_id`), when no round of the
     /// send is `Signed` or `Undecided`, no listed channel holds a waiting or negotiating candidate
     /// under any of its ids, and every pending id has been reported failed:
     /// 1. its persisted `SpliceNegotiationFailed` arrived since the start;
     /// 2. it has at least one round, every round of that attempt is beaten `ANTI_REORG_DELAY`
     ///    blocks deep and dead, and it is not pending.
-    fn settled(self, splices: &Splices, ended: Option<Ended>, mode: Settle<'_>) -> Option<Self> {
-        let mut settled = self.clone().with_confirmed(splices);
+    fn settled(
+        self,
+        view: &SendView,
+        ended: Option<EndedAttempt>,
+        mode: Settle<'_>,
+    ) -> Option<Self> {
+        let mut settled = self.clone().with_confirmed(&view.splices);
+        match view.direct.prepared {
+            PreparedState::Found(prepared) => {
+                settled = settled.with_prepared(prepared);
+            }
+            PreparedState::Corrupt => {
+                return (settled != self).then_some(settled);
+            }
+            PreparedState::Absent => {}
+        }
         if settled.recorded == Recorded::Negotiating {
-            let ended_for_current = ended
-                .filter(|ended| ended.user_splice_id == self.attempt.user_splice_id)
-                .map(|ended| ended.why);
-            let failure = match mode {
-                Settle::AtStart => splices
-                    .is_over()
-                    .then(|| ended_for_current.unwrap_or(OnchainSendFailure::Interrupted)),
-                Settle::Live { accepted, reported } => {
-                    let is_reported = |id: &UserSpliceId| {
-                        reported.iter().any(|report| report.user_splice_id == *id)
+            let failure = match self.attempt.kind {
+                AttemptKind::Direct { .. } => {
+                    let ended_direct = match ended {
+                        Some(EndedAttempt::Direct(why)) => Some(why),
+                        Some(EndedAttempt::Splice(_)) | None => None,
                     };
-                    let reported_current = reported
-                        .iter()
-                        .rev()
-                        .find(|report| report.user_splice_id == self.attempt.user_splice_id)
-                        .map(|report| report.why);
-                    let all_rounds_dead = splices
-                        .rounds
-                        .iter()
-                        .all(|round| round.state == SpliceOutRoundState::Dead);
-                    let attempt_ended = |splice: &UserSpliceId| {
-                        is_reported(splice)
-                            || (splices.deep_rounds.contains(splice)
-                                && !splices.pending.contains(splice))
+                    match mode {
+                        Settle::AtStart => view
+                            .splices
+                            .is_over()
+                            .then(|| ended_direct.unwrap_or(OnchainSendFailure::Interrupted)),
+                        Settle::Live { accepted, reported } => (!view.direct.fail_stopped
+                            && splices_live_ended(&view.splices, accepted, reported))
+                        .then(|| ended_direct.unwrap_or(OnchainSendFailure::Interrupted)),
+                    }
+                }
+                AttemptKind::SpliceOut(current_splice) => {
+                    let ended_for_current = match ended {
+                        Some(EndedAttempt::Splice(ended))
+                            if ended.user_splice_id == current_splice =>
+                        {
+                            Some(ended.why)
+                        }
+                        Some(EndedAttempt::Direct(_) | EndedAttempt::Splice(_)) | None => None,
                     };
-                    let is_ended = all_rounds_dead
-                        && splices.candidates.is_empty()
-                        && splices.pending.iter().all(is_reported)
-                        && accepted.iter().all(attempt_ended);
-                    is_ended.then(|| {
-                        ended_for_current
-                            .or(reported_current)
-                            .unwrap_or(OnchainSendFailure::Interrupted)
-                    })
+                    match mode {
+                        Settle::AtStart => view
+                            .splices
+                            .is_over()
+                            .then(|| ended_for_current.unwrap_or(OnchainSendFailure::Interrupted)),
+                        Settle::Live { accepted, reported } => {
+                            let reported_current = reported
+                                .iter()
+                                .rev()
+                                .find(|report| report.user_splice_id == current_splice)
+                                .map(|report| report.why);
+                            splices_live_ended(&view.splices, accepted, reported).then(|| {
+                                ended_for_current
+                                    .or(reported_current)
+                                    .unwrap_or(OnchainSendFailure::Interrupted)
+                            })
+                        }
+                    }
                 }
             };
             if let Some(why) = failure {
@@ -800,57 +1117,57 @@ impl OnchainSend {
 
     /// Whether another attempt may begin. LDK can still sign an attempt it has pending, which cannot be
     /// told here from one whose end it has reported and yet to drop.
-    fn may_retry(&self, splices: &Splices) -> bool {
-        matches!(self.recorded, Recorded::Failed(_)) && splices.is_over()
+    fn may_retry(&self, view: &SendView) -> bool {
+        matches!(self.recorded, Recorded::Failed(_))
+            && view.splices.is_over()
+            && view.direct.prepared == PreparedState::Absent
     }
 
     /// The derived phase of this send's stored signed versions alone, without unstored rounds.
-    fn stored_phase(&self, splices: &Splices) -> Option<SignedPhase> {
+    fn stored_phase(&self, view: &SendView) -> Option<SignedPhase> {
         let Recorded::Signed(versions) = &self.recorded else {
             return None;
         };
         let versions: Vec<_> = versions
             .iter()
             .copied()
-            .map(|version| {
-                let seen = splices
-                    .rounds
-                    .iter()
-                    .find(|round| round.txid == version.txid)
-                    .map_or(Observation::Unconfirmed, |round| observation(&round.status));
-                (version, seen)
-            })
+            .map(|version| (version, view.observation(version.txid)))
             .collect();
         onchain_send::state(&versions).map(|signed| SignedPhase::from(signed.state))
     }
 
     /// The send's state.
-    fn shown(&self, splices: &Splices) -> OnchainSendState {
+    pub(crate) fn shown(&self, view: &SendView) -> OnchainSendState {
         let stored: Vec<SignedVersion> = match &self.recorded {
             Recorded::Failed(_) | Recorded::Negotiating => Vec::new(),
             Recorded::Signed(versions) => versions.iter().copied().collect(),
         };
-        let unstored = splices
+        let unstored_splices = view
+            .splices
             .rounds
             .iter()
             .filter(|round| round.state == SpliceOutRoundState::Signed)
-            .map(|round| splices.version(round.txid))
+            .map(|round| view.splices.version(round.txid))
             .filter(|round| stored.iter().all(|version| version.txid != round.txid));
-        // Stored ones last: the last is the one shown until a version confirms.
-        let versions: Vec<_> = unstored
+        let unstored_prepared = view
+            .direct
+            .prepared
+            .found()
+            .map(prepared_version)
+            .filter(|prepared| stored.iter().all(|version| version.txid != prepared.txid));
+        // Stored ones after unstored splices; prepared last so it shows if unrecorded.
+        let versions: Vec<_> = unstored_splices
             .chain(stored.iter().copied())
-            .map(|version| {
-                let seen = splices
-                    .rounds
-                    .iter()
-                    .find(|round| round.txid == version.txid)
-                    .map_or(Observation::Unconfirmed, |round| observation(&round.status));
-                (version, seen)
-            })
+            .chain(unstored_prepared)
+            .map(|version| (version, view.observation(version.txid)))
             .collect();
         match (onchain_send::state(&versions), &self.recorded) {
             (Some(signed), _) => OnchainSendState::Signed(signed),
-            (None, Recorded::Failed(why)) if splices.is_over() => OnchainSendState::Failed(*why),
+            (None, Recorded::Failed(why))
+                if view.splices.is_over() && view.direct.prepared == PreparedState::Absent =>
+            {
+                OnchainSendState::Failed(*why)
+            }
             (None, _) => OnchainSendState::Negotiating,
         }
     }
@@ -882,8 +1199,9 @@ impl fmt::Display for OnchainSendTag {
     }
 }
 
-/// The attempt tag of a splice-out, the only kind there is.
+pub(crate) const ONCHAIN_SEND_RECORD_VERSION: u8 = 2;
 const SPLICE_OUT: u8 = 1;
+const DIRECT: u8 = 2;
 
 fn encode_optional<const N: usize>(out: &mut Vec<u8>, fields: Option<[u64; N]>) {
     match fields {
@@ -901,10 +1219,11 @@ fn encode(send: &OnchainSend) -> Vec<u8> {
     let OnchainSend {
         request,
         attempt,
+        next_direct_version,
         replaced,
         recorded,
     } = send;
-    let mut out = vec![RECORD_VERSION];
+    let mut out = vec![ONCHAIN_SEND_RECORD_VERSION];
     let address = request.address.to_string();
     out.extend_from_slice(&(address.len() as u64).to_be_bytes());
     out.extend_from_slice(address.as_bytes());
@@ -920,12 +1239,21 @@ fn encode(send: &OnchainSend) -> Vec<u8> {
         out.push(u8::from(named.below_estimate));
     }
     out.extend_from_slice(&attempt.estimate.sat_per_kwu().to_be_bytes());
-    out.push(SPLICE_OUT);
-    out.extend_from_slice(&attempt.user_splice_id.0.to_be_bytes());
+    match attempt.kind {
+        AttemptKind::Direct { version } => {
+            out.push(DIRECT);
+            out.extend_from_slice(&version.to_be_bytes());
+        }
+        AttemptKind::SpliceOut(user_splice_id) => {
+            out.push(SPLICE_OUT);
+            out.extend_from_slice(&user_splice_id.0.to_be_bytes());
+        }
+    }
     encode_optional(
         &mut out,
         attempt.built.map(|built| [built.amount.0, built.fee.0]),
     );
+    out.extend_from_slice(&next_direct_version.to_be_bytes());
     out.extend_from_slice(&(replaced.len() as u64).to_be_bytes());
     for user_splice_id in replaced {
         out.extend_from_slice(&user_splice_id.0.to_be_bytes());
@@ -974,6 +1302,10 @@ impl<'a> Reader<'a> {
         let mut array = [0; N];
         array.copy_from_slice(self.bytes(N)?);
         Ok(array)
+    }
+
+    fn u32(&mut self) -> Result<u32, RecordDecodeError> {
+        self.array().map(u32::from_be_bytes)
     }
 
     fn u64(&mut self) -> Result<u64, RecordDecodeError> {
@@ -1067,18 +1399,23 @@ fn decode_request(reader: &mut Reader<'_>) -> Result<Request, RecordDecodeError>
     })
 }
 
-fn decode_attempt(reader: &mut Reader<'_>) -> Result<Attempt, RecordDecodeError> {
+fn decode_attempt(reader: &mut Reader<'_>, version: u8) -> Result<Attempt, RecordDecodeError> {
     let estimate = fee_rate(reader.u64()?)?;
-    let [tag] = reader.array()?;
-    if tag != SPLICE_OUT {
-        return Err(RecordDecodeError::InvalidOnchainSendTag {
-            field: OnchainSendTag::Attempt,
-            tag,
-        });
-    }
+    let kind = match (version, reader.array()?) {
+        (_, [SPLICE_OUT]) => AttemptKind::SpliceOut(reader.user_splice_id()?),
+        (2.., [DIRECT]) => AttemptKind::Direct {
+            version: reader.u32()?,
+        },
+        (_, [tag]) => {
+            return Err(RecordDecodeError::InvalidOnchainSendTag {
+                field: OnchainSendTag::Attempt,
+                tag,
+            });
+        }
+    };
     Ok(Attempt {
         estimate,
-        user_splice_id: reader.user_splice_id()?,
+        kind,
         built: reader
             .optional(OnchainSendTag::Built)?
             .map(|[amount, fee]| Built {
@@ -1122,21 +1459,41 @@ fn decode_recorded(reader: &mut Reader<'_>) -> Result<Recorded, RecordDecodeErro
 
 fn decode(bytes: &[u8]) -> Result<OnchainSend, RecordDecodeError> {
     let (&found, rest) = bytes.split_first().ok_or(RecordDecodeError::Empty)?;
-    if found != RECORD_VERSION {
+    if found == 0 || found > ONCHAIN_SEND_RECORD_VERSION {
         return Err(RecordDecodeError::UnsupportedVersion {
             found,
-            known: RECORD_VERSION,
+            known: ONCHAIN_SEND_RECORD_VERSION,
         });
     }
     let mut reader = Reader {
         rest,
         len: bytes.len(),
     };
+    let request = decode_request(&mut reader)?;
+    let attempt = decode_attempt(&mut reader, found)?;
+    let next_direct_version = if found >= 2 { reader.u32()? } else { 0 };
+    if let AttemptKind::Direct { version } = attempt.kind
+        && next_direct_version <= version
+    {
+        return Err(RecordDecodeError::InvalidDirectVersion {
+            next: next_direct_version,
+            version,
+        });
+    }
+    let replaced = decode_replaced(&mut reader)?;
+    let recorded = decode_recorded(&mut reader)?;
+    if matches!(attempt.kind, AttemptKind::Direct { .. })
+        && attempt.built.is_some()
+        && !matches!(recorded, Recorded::Signed(_))
+    {
+        return Err(RecordDecodeError::DirectBuiltWithoutSigned);
+    }
     let send = OnchainSend {
-        request: decode_request(&mut reader)?,
-        attempt: decode_attempt(&mut reader)?,
-        replaced: decode_replaced(&mut reader)?,
-        recorded: decode_recorded(&mut reader)?,
+        request,
+        attempt,
+        next_direct_version,
+        replaced,
+        recorded,
     };
     if reader.rest.is_empty() {
         Ok(send)
@@ -1226,8 +1583,7 @@ pub(crate) struct Sends {
     events: Arc<Mutex<Option<mpsc::UnboundedSender<OnchainSendEvent>>>>,
     /// One per send, held across every read, question to LDK and write that changes its record.
     locks: Arc<Mutex<HashMap<OnchainSendId, Weak<tokio::sync::Mutex<()>>>>>,
-    /// Those still negotiating or for which [`Splices::is_open`] when last asked about. The repair
-    /// at start fills it.
+    /// Those for which [`SendView::is_open`] held when last asked about. The repair at start fills it.
     open: Arc<Mutex<HashSet<OnchainSendId>>>,
     /// Each send's attempts that LDK has reported ended since the start, kept until the send
     /// settles out of `Negotiating`.
@@ -1394,15 +1750,33 @@ pub(crate) struct OtherSends {
     pub(crate) negotiating: Vec<UserSpliceId>,
 }
 
-/// Whether a send in `state` with LDK answer `splices` may still confirm.
-fn may_still_confirm(state: &OnchainSendState, splices: &Splices) -> bool {
+/// What settling asks of LDK Node for a send, plus rebroadcast when a prepared direct send is
+/// reconciled.
+pub(crate) trait SendOracle {
+    type Error: From<KvError>;
+
+    fn ask(
+        &self,
+        id: OnchainSendId,
+        query: SendQuery,
+    ) -> impl Future<Output = Result<SendView, Self::Error>>;
+
+    fn broadcast_prepared(
+        &self,
+        id: OnchainSendId,
+        op_id: OnchainOperationId,
+    ) -> impl Future<Output = Result<(), Self::Error>>;
+}
+
+/// Whether a send in `state` with LDK answer `view` may still confirm.
+fn may_still_confirm(state: &OnchainSendState, send: &OnchainSend, view: &SendView) -> bool {
     match state {
         OnchainSendState::Failed(_) => false,
         OnchainSendState::Negotiating => true,
         OnchainSendState::Signed(signed) => match signed.state {
             SignedState::Confirmed { .. } => false,
             SignedState::Confirming => true,
-            SignedState::Conflicted => splices.is_open(),
+            SignedState::Conflicted => view.is_signed_open(send),
         },
     }
 }
@@ -1471,61 +1845,97 @@ impl KvStore {
         }
     }
 
-    /// Changes `send`, read under `held`, by what `ask` returns for its attempts, unless `change` is
-    /// `None`; returns it as it is then, with that answer.
-    async fn change_asked_send<E: From<KvError>, F>(
+    /// Changes `send`, read under `held`, by what `oracle` returns for its attempts, unless
+    /// `change` is `None`; returns it as it is then, with that answer.
+    async fn change_asked_send<O: SendOracle>(
         &self,
         held: &SendLock,
         send: OnchainSend,
         observe: Observe<'_>,
-        ask: impl Fn(OnchainSendId, Vec<UserSpliceId>) -> F,
-        change: impl FnOnce(OnchainSend, &Splices) -> Option<OnchainSend>,
-    ) -> Result<(OnchainSend, Splices), E>
-    where
-        F: Future<Output = Result<Splices, E>>,
-    {
+        oracle: &O,
+        change: impl FnOnce(OnchainSend, &SendView) -> Option<OnchainSend>,
+    ) -> Result<(OnchainSend, SendView), O::Error> {
         let was_negotiating = send.recorded == Recorded::Negotiating;
+        let unbuilt_direct_op = send
+            .direct_op_id(held.id)
+            .filter(|_| send.attempt.built.is_none());
         let was_open = self.onchain_sends.is_open(held);
-        let splices = ask(held.id, send.user_splice_ids()).await?;
-        let prior_closed_phase = (!was_open).then(|| send.stored_phase(&splices)).flatten();
-        let send = match change(send.clone(), &splices) {
+        let view = oracle.ask(held.id, send.query(held.id)).await?;
+        let prior_closed_phase = (!was_open).then(|| send.stored_phase(&view)).flatten();
+        let send = match change(send.clone(), &view) {
             None => send,
             Some(changed) => {
                 self.write_onchain_send(held, &changed).await?;
                 changed
             }
         };
+        if view.direct.prepared == PreparedState::Corrupt {
+            log::warn!(
+                "passing over send {} with corrupt prepared transaction record",
+                held.id
+            );
+            self.onchain_sends.set_open(held, false);
+            return Ok((send, view));
+        }
+        if let Some(op_id) = unbuilt_direct_op
+            && matches!(view.direct.prepared, PreparedState::Found(_))
+            && send.attempt.built.is_some()
+        {
+            oracle.broadcast_prepared(held.id, op_id).await?;
+        }
+        self.record_open_and_observe(
+            held,
+            &send,
+            &view,
+            was_negotiating,
+            prior_closed_phase,
+            observe,
+        );
+        Ok((send, view))
+    }
+
+    fn record_open_and_observe(
+        &self,
+        held: &SendLock,
+        send: &OnchainSend,
+        view: &SendView,
+        was_negotiating: bool,
+        prior_closed_phase: Option<SignedPhase>,
+        observe: Observe<'_>,
+    ) {
         // After the write: a send whose change was not recorded stays open.
-        let keep_open = matches!(send.recorded, Recorded::Negotiating) || splices.is_open();
+        let signed_open = view.is_signed_open(send);
+        let keep_open = view.is_open(send);
         let retain_seen = if keep_open { Seen::Keep } else { Seen::Drop };
         if matches!(send.recorded, Recorded::Negotiating) {
-            for splice in splices
+            for splice in view
+                .splices
                 .pending
                 .iter()
-                .chain(&splices.candidates)
-                .chain(&splices.live_rounds)
+                .chain(&view.splices.candidates)
+                .chain(&view.splices.live_rounds)
             {
                 self.onchain_sends.accept(*splice);
             }
             self.onchain_sends.set_open(held, true);
         } else {
-            self.onchain_sends.clear_settled(held, &send);
+            self.onchain_sends.clear_settled(held, send);
             match observe {
                 Observe::Collect(_) | Observe::Replay | Observe::Seed => {
-                    self.onchain_sends.set_open(held, splices.is_open());
+                    self.onchain_sends.set_open(held, signed_open);
                 }
                 Observe::OutsideLoop => {
                     // Keep signed sends in `open` so the event loop still observes final transitions.
                     if matches!(send.recorded, Recorded::Failed(_)) {
-                        self.onchain_sends.set_open(held, splices.is_open());
-                    } else if splices.is_open() {
+                        self.onchain_sends.set_open(held, signed_open);
+                    } else if signed_open {
                         self.onchain_sends.set_open(held, true);
                     }
                 }
             }
         }
         match observe {
-            Observe::Collect(events) => match send.shown(&splices) {
+            Observe::Collect(events) => match send.shown(view) {
                 OnchainSendState::Failed(_) | OnchainSendState::Negotiating => {
                     self.onchain_sends.clear_seen(held);
                     if was_negotiating && let Recorded::Failed(reason) = send.recorded {
@@ -1553,13 +1963,13 @@ impl KvStore {
                         reason,
                     });
                 } else if let Some(phase) = prior_closed_phase
-                    && splices.is_open()
+                    && signed_open
                 {
                     self.onchain_sends.seed_seen(held, Some(phase));
                 }
             }
             Observe::Replay => {}
-            Observe::Seed => match send.shown(&splices) {
+            Observe::Seed => match send.shown(view) {
                 OnchainSendState::Failed(_) | OnchainSendState::Negotiating => {
                     self.onchain_sends.clear_seen(held);
                 }
@@ -1569,20 +1979,16 @@ impl KvStore {
                 }
             },
         }
-        Ok((send, splices))
     }
 
     /// Settles the send of `id`, if its record can be read. An attempt ends in no other way.
-    async fn settle_onchain_send<E: From<KvError>, F>(
+    async fn settle_onchain_send<O: SendOracle>(
         &self,
         id: OnchainSendId,
         queued: Queued,
         observe: Observe<'_>,
-        ask: impl Fn(OnchainSendId, Vec<UserSpliceId>) -> F,
-    ) -> Result<(), E>
-    where
-        F: Future<Output = Result<Splices, E>>,
-    {
+        oracle: &O,
+    ) -> Result<Option<(OnchainSend, SendView, bool)>, O::Error> {
         // Held from before the read: an answer older than another task's write could fail what it
         // signed.
         let held = self.onchain_sends.lock(id).await;
@@ -1590,28 +1996,31 @@ impl KvStore {
             Stored::Missing => {
                 self.onchain_sends.clear_seen(&held);
                 self.onchain_sends.set_open(&held, false);
-                Ok(())
+                Ok(None)
             }
-            Stored::Unreadable => Ok(()),
-            Stored::Send(send) => self
-                .settle_held_send(&held, *send, None, queued, observe, ask)
-                .await
-                .map(drop),
+            Stored::Unreadable => Ok(None),
+            Stored::Send(send) => {
+                let was_unbuilt_direct =
+                    send.direct_op_id(id).is_some() && send.attempt.built.is_none();
+                let (settled, view) = self
+                    .settle_held_send(&held, *send, None, queued, observe, oracle)
+                    .await?;
+                let already_broadcast =
+                    was_unbuilt_direct && matches!(view.direct.prepared, PreparedState::Found(_));
+                Ok(Some((settled, view, already_broadcast)))
+            }
         }
     }
 
-    async fn settle_held_send<E: From<KvError>, F>(
+    async fn settle_held_send<O: SendOracle>(
         &self,
         held: &SendLock,
         send: OnchainSend,
-        ended: Option<Ended>,
+        ended: Option<EndedAttempt>,
         queued: Queued,
         observe: Observe<'_>,
-        ask: impl Fn(OnchainSendId, Vec<UserSpliceId>) -> F,
-    ) -> Result<(OnchainSend, Splices), E>
-    where
-        F: Future<Output = Result<Splices, E>>,
-    {
+        oracle: &O,
+    ) -> Result<(OnchainSend, SendView), O::Error> {
         let reported = self.onchain_sends.reported(held);
         let accepted = self.onchain_sends.accepted_of(&send);
         let mode = match queued {
@@ -1621,37 +2030,35 @@ impl KvStore {
                 reported: &reported,
             },
         };
-        self.change_asked_send(held, send, observe, ask, |send, splices| {
-            send.settled(splices, ended, mode)
+        self.change_asked_send(held, send, observe, oracle, |send, view| {
+            send.settled(view, ended, mode)
         })
         .await
     }
 
     /// Settles every open send other than `skip`.
-    async fn settle_open_sends<E: From<KvError>, F>(
+    async fn settle_open_sends<O: SendOracle>(
         &self,
         skip: Option<OnchainSendId>,
         queued: Queued,
         mut events: Option<&mut Vec<OnchainSendEvent>>,
-        ask: impl Fn(OnchainSendId, Vec<UserSpliceId>) -> F,
-    ) -> Result<(), E>
-    where
-        F: Future<Output = Result<Splices, E>>,
-    {
+        oracle: &O,
+    ) -> Result<(), O::Error> {
         for id in self.onchain_sends.open() {
             if skip != Some(id) {
                 let observe = match events.as_deref_mut() {
                     Some(events) => Observe::Collect(events),
                     None => Observe::Replay,
                 };
-                self.settle_onchain_send(id, queued, observe, &ask).await?;
+                self.settle_onchain_send(id, queued, observe, oracle)
+                    .await?;
             }
         }
         Ok(())
     }
 
-    /// Current `user_splice_id` of every open send other than `skip` whose record is still
-    /// `Negotiating`, without settling or failing on undecodable records.
+    /// Current `user_splice_id` of every open splice-out send other than `skip` whose record is
+    /// still `Negotiating`, without settling or failing on undecodable records.
     pub(crate) async fn negotiating_onchain_sends(
         &self,
         skip: Option<OnchainSendId>,
@@ -1664,40 +2071,35 @@ impl KvStore {
             let held = self.onchain_sends.lock(id).await;
             if let Stored::Send(send) = self.stored_onchain_send(&held).await?
                 && send.recorded == Recorded::Negotiating
+                && let Some(user_splice_id) = send.current_user_splice_id()
             {
-                negotiating.push(send.attempt.user_splice_id);
+                negotiating.push(user_splice_id);
             }
         }
         Ok(negotiating)
     }
 
     /// Settles every open `Negotiating` send other than `skip`, returning the current
-    /// `user_splice_id` of each one that remains `Negotiating`.
-    pub(crate) async fn settle_other_negotiating_onchain_sends<E: From<KvError>, F>(
+    /// `user_splice_id` of each splice-out that remains `Negotiating`.
+    pub(crate) async fn settle_other_negotiating_onchain_sends<O: SendOracle>(
         &self,
         skip: Option<OnchainSendId>,
-        ask: impl Fn(OnchainSendId, Vec<UserSpliceId>) -> F,
-    ) -> Result<Vec<UserSpliceId>, E>
-    where
-        F: Future<Output = Result<Splices, E>>,
-    {
+        oracle: &O,
+    ) -> Result<Vec<UserSpliceId>, O::Error> {
         Ok(self
-            .settle_and_check_other_onchain_sends(skip, None, ask)
+            .settle_and_check_other_onchain_sends(skip, None, oracle)
             .await?
             .negotiating)
     }
 
     /// Settles every open `Negotiating` send other than `skip`, and if `match_request` is given,
     /// returns any other open send to the same address and amount that may still confirm.
-    pub(crate) async fn settle_and_check_other_onchain_sends<E: From<KvError>, F>(
+    pub(crate) async fn settle_and_check_other_onchain_sends<O: SendOracle>(
         &self,
         skip: Option<OnchainSendId>,
         match_request: Option<&Request>,
-        ask: impl Fn(OnchainSendId, Vec<UserSpliceId>) -> F,
-    ) -> Result<OtherSends, E>
-    where
-        F: Future<Output = Result<Splices, E>>,
-    {
+        oracle: &O,
+    ) -> Result<OtherSends, O::Error> {
         let mut negotiating = Vec::new();
         let mut duplicate = None;
         for id in self.onchain_sends.open() {
@@ -1716,29 +2118,41 @@ impl KvStore {
                             && send.request.amount == target.amount
                     });
                     if send.recorded == Recorded::Negotiating {
-                        let (settled, splices) = self
+                        let (settled, view) = self
                             .settle_held_send(
                                 &held,
                                 *send,
                                 None,
                                 Queued::SinceTheStart,
                                 Observe::OutsideLoop,
-                                &ask,
+                                oracle,
                             )
                             .await?;
-                        if settled.recorded == Recorded::Negotiating {
-                            negotiating.push(settled.attempt.user_splice_id);
+                        if view.direct.prepared == PreparedState::Corrupt {
+                            continue;
+                        }
+                        if settled.recorded == Recorded::Negotiating
+                            && let Some(user_splice_id) = settled.current_user_splice_id()
+                        {
+                            negotiating.push(user_splice_id);
                         }
                         if matches_target && duplicate.is_none() {
-                            let payment = settled.payment(id, &splices);
-                            if may_still_confirm(&payment.state, &splices) {
+                            let payment = settled.payment(id, &view);
+                            if may_still_confirm(&payment.state, &settled, &view) {
                                 duplicate = Some(Box::new(payment));
                             }
                         }
                     } else if matches_target && duplicate.is_none() {
-                        let splices = ask(id, send.user_splice_ids()).await?;
-                        let payment = send.payment(id, &splices);
-                        if may_still_confirm(&payment.state, &splices) {
+                        let view = oracle.ask(id, send.query(id)).await?;
+                        if view.direct.prepared == PreparedState::Corrupt {
+                            log::warn!(
+                                "passing over send {id} with corrupt prepared transaction record"
+                            );
+                            self.onchain_sends.set_open(&held, false);
+                            continue;
+                        }
+                        let payment = send.payment(id, &view);
+                        if may_still_confirm(&payment.state, &send, &view) {
                             duplicate = Some(Box::new(payment));
                         }
                     }
@@ -1755,20 +2169,29 @@ impl KvStore {
     }
 
     /// Settles every readable send at start, in any state: a round of one that failed, or an
-    /// unrecorded one of one that is signed, can confirm too.
-    async fn settle_every_onchain_send<E: From<KvError>, F>(
-        &self,
-        ask: impl Fn(OnchainSendId, Vec<UserSpliceId>) -> F,
-    ) -> Result<(), E>
-    where
-        F: Future<Output = Result<Splices, E>>,
-    {
+    /// unrecorded one of one that is signed, can confirm too. Also rebroadcasts any confirming
+    /// signed direct send whose broadcast may have been cut short before the stop.
+    async fn settle_every_onchain_send<O: SendOracle>(&self, oracle: &O) -> Result<(), O::Error> {
         let mut page = None;
         loop {
             let Page { ids, next, .. } = self.onchain_sends_page(page).await?;
             for id in ids {
-                self.settle_onchain_send(id, Queued::BeforeTheStart, Observe::Seed, &ask)
-                    .await?;
+                if let Some((send, view, already_broadcast)) = self
+                    .settle_onchain_send(id, Queued::BeforeTheStart, Observe::Seed, oracle)
+                    .await?
+                    && !already_broadcast
+                    && view.direct.prepared != PreparedState::Corrupt
+                    && let Some(op_id) = send.direct_op_id(id)
+                    && matches!(
+                        send.shown(&view),
+                        OnchainSendState::Signed(SignedSend {
+                            state: SignedState::Confirming,
+                            ..
+                        })
+                    )
+                {
+                    oracle.broadcast_prepared(id, op_id).await?;
+                }
             }
             if next.is_none() {
                 return Ok(());
@@ -1782,21 +2205,29 @@ impl KvStore {
         &self,
         held: &SendLock,
         node: &N,
-    ) -> Result<Option<(OnchainSend, Splices)>, OnchainSendError> {
+    ) -> Result<Option<(OnchainSend, SendView)>, OnchainSendError> {
         let settled = async {
             match self.onchain_send(held.id).await? {
                 None => Ok(None),
-                Some(send) => self
-                    .settle_held_send(
-                        held,
-                        send,
-                        None,
-                        Queued::SinceTheStart,
-                        Observe::OutsideLoop,
-                        asking(node),
-                    )
-                    .await
-                    .map(Some),
+                Some(send) => {
+                    let (send, view) = self
+                        .settle_held_send(
+                            held,
+                            send,
+                            None,
+                            Queued::SinceTheStart,
+                            Observe::OutsideLoop,
+                            &oracle(node),
+                        )
+                        .await?;
+                    if view.direct.prepared == PreparedState::Corrupt {
+                        return Err(SettleError::CorruptPrepared {
+                            id: held.id,
+                            version: send.direct_op_id(held.id).map_or(0, |op| op.version),
+                        });
+                    }
+                    Ok(Some((send, view)))
+                }
             }
         };
         settled
@@ -1804,17 +2235,17 @@ impl KvStore {
             .map_err(|source| OnchainSendError::new(held.id, OnchainSendReason::Unread(source)))
     }
 
-    /// The attempts that one at `request` under `held`'s id would replace, once the send is settled.
-    async fn replaced_by<N: SpliceOutNode>(
+    /// What one at `request` under `held`'s id would inherit, once the send is settled.
+    async fn prior_of<N: SpliceOutNode>(
         &self,
         held: &SendLock,
         request: &Request,
         node: &N,
-    ) -> Result<Vec<UserSpliceId>, OnchainSendError> {
-        let Some((send, splices)) = self.settled_onchain_send(held, node).await? else {
-            return Ok(Vec::new());
+    ) -> Result<Prior, OnchainSendError> {
+        let Some((send, view)) = self.settled_onchain_send(held, node).await? else {
+            return Ok(Prior::default());
         };
-        send.into_replaced(held.id, request, &splices)
+        send.into_prior(held.id, request, &view)
             .map_err(|reason| OnchainSendError::new(held.id, reason))
     }
 
@@ -1842,7 +2273,7 @@ impl KvStore {
         patience: Patience,
     ) -> Result<(), OnchainSendError> {
         let held = self.lock_onchain_send(id, patience).await?;
-        self.replaced_by(&held, request, node).await.map(drop)
+        self.prior_of(&held, request, node).await.map(drop)
     }
 
     /// Settles the send of `id` and clears `request` for an attempt under it, if the id is new, or
@@ -1857,10 +2288,14 @@ impl KvStore {
         patience: Patience,
     ) -> Result<Cleared<N>, OnchainSendError> {
         let held = self.lock_onchain_send(id, patience).await?;
-        let replaced = self.replaced_by(&held, &request, &node).await?;
+        let Prior {
+            next_direct_version,
+            replaced,
+        } = self.prior_of(&held, &request, &node).await?;
         Ok(Cleared {
             held,
             kv: self.clone(),
+            next_direct_version,
             node,
             replaced,
             request,
@@ -1869,20 +2304,26 @@ impl KvStore {
     }
 
     /// The send of `id` as it is now, which this does not change.
-    pub(crate) async fn onchain_payment<E: From<KvError>, F>(
+    pub(crate) async fn onchain_payment<O: SendOracle>(
         &self,
         id: OnchainSendId,
-        ask: impl FnOnce(OnchainSendId, Vec<UserSpliceId>) -> F,
-    ) -> Result<Option<OnchainPayment>, E>
+        oracle: &O,
+    ) -> Result<Option<OnchainPayment>, SettleError>
     where
-        F: Future<Output = Result<Splices, E>>,
+        SettleError: From<O::Error>,
     {
         let _held = self.onchain_sends.lock(id).await;
         let Some(send) = self.onchain_send(id).await? else {
             return Ok(None);
         };
-        let splices = ask(id, send.user_splice_ids()).await?;
-        Ok(Some(send.payment(id, &splices)))
+        let view = oracle.ask(id, send.query(id)).await?;
+        if view.direct.prepared == PreparedState::Corrupt {
+            return Err(SettleError::CorruptPrepared {
+                id,
+                version: send.direct_op_id(id).map_or(0, |op| op.version),
+            });
+        }
+        Ok(Some(send.payment(id, &view)))
     }
 
     /// The page after `page`'s, passing over undecodable keys (spec 04).
@@ -2109,38 +2550,155 @@ pub(crate) fn splices_on_node(node: &Node, user_splice_ids: Vec<UserSpliceId>) -
     )
 }
 
+/// Asks `node` about both the splice-out and direct-send state of one send. Blocks.
+pub(crate) fn send_view_on_node(
+    node: &Node,
+    id: OnchainSendId,
+    query: SendQuery,
+) -> Result<SendView, SettleError> {
+    let onchain = node.onchain_payment();
+    let best_height = onchain.best_block_height();
+    let splices = if query.user_splice_ids.is_empty() {
+        Splices::default()
+    } else {
+        splices_on_node(node, query.user_splice_ids)
+    };
+    // Read `prepared` before `fail_stop` so a fail-stop racing with prepare never settles as failed.
+    let prepared = match query.direct_op {
+        None => PreparedState::Absent,
+        Some(op) => match onchain.prepared_onchain_tx(op) {
+            Ok(None) => PreparedState::Absent,
+            Ok(Some(prepared)) => PreparedState::Found(prepared),
+            Err(NodeError::CorruptPreparedOnchainTx) => PreparedState::Corrupt,
+            Err(source) => {
+                return Err(SettleError::Prepared {
+                    id,
+                    version: op.version,
+                    source,
+                });
+            }
+        },
+    };
+    let fail_stopped = node.fail_stop().is_some();
+    let mut tx_statuses = HashMap::new();
+    for txid in query
+        .stored_txids
+        .into_iter()
+        .chain(prepared.found().map(|prepared| prepared.txid))
+    {
+        if !splices.rounds.iter().any(|round| round.txid == txid)
+            && !tx_statuses.contains_key(&txid)
+            && let Some(status) = onchain.tx_status(&txid)
+        {
+            tx_statuses.insert(txid, status);
+        }
+    }
+    Ok(SendView {
+        direct: DirectView {
+            best_height,
+            fail_stopped,
+            prepared,
+            tx_statuses,
+        },
+        splices,
+    })
+}
+
+fn classify_startup_broadcast(
+    id: OnchainSendId,
+    op_id: OnchainOperationId,
+    result: Result<Txid, NodeError>,
+) -> Result<(), SettleError> {
+    match result {
+        Ok(_) => Ok(()),
+        Err(source @ (NodeError::CorruptPreparedOnchainTx | NodeError::InvalidPaymentId)) => {
+            log::warn!(
+                "passing over startup rebroadcast of direct send {id} (version {}): {source}",
+                op_id.version
+            );
+            Ok(())
+        }
+        Err(source) => Err(SettleError::Broadcast {
+            id,
+            version: op_id.version,
+            source,
+        }),
+    }
+}
+
+/// Rebroadcasts a prepared direct send during startup repair. Passes over corrupt or absent
+/// records for already-recorded sends; fails start on store or fail-stop errors.
+pub(crate) fn broadcast_prepared_on_node(
+    node: &Node,
+    id: OnchainSendId,
+    op_id: OnchainOperationId,
+) -> Result<(), SettleError> {
+    classify_startup_broadcast(
+        id,
+        op_id,
+        node.onchain_payment().broadcast_prepared_onchain_tx(op_id),
+    )
+}
+
+/// Best-effort rebroadcast of a prepared direct send on a live path.
+pub(crate) fn broadcast_prepared_best_effort(
+    node: &Node,
+    id: OnchainSendId,
+    op_id: OnchainOperationId,
+) {
+    if let Err(source) = node.onchain_payment().broadcast_prepared_onchain_tx(op_id) {
+        log::warn!(
+            "rebroadcasting prepared direct send {id} (version {}): {source}",
+            op_id.version
+        );
+    }
+}
+
 /// Why a send on chain could not be brought up to date.
 #[derive(Debug, thiserror::Error)]
 pub enum SettleError {
-    #[error("asking LDK about the splices of send {id}: the task did not finish")]
+    #[error("asking LDK about send {id}: the task did not finish")]
     Ask {
         id: OnchainSendId,
         #[source]
         source: JoinError,
     },
+    #[error("rebroadcasting prepared direct send {id} (version {version})")]
+    Broadcast {
+        id: OnchainSendId,
+        version: u32,
+        #[source]
+        source: NodeError,
+    },
+    #[error("LDK Node's prepared transaction record for send {id} (version {version}) is corrupt")]
+    CorruptPrepared { id: OnchainSendId, version: u32 },
     #[error(transparent)]
     Kv(#[from] KvError),
+    #[error("reading LDK Node's prepared transaction record for send {id} (version {version})")]
+    Prepared {
+        id: OnchainSendId,
+        version: u32,
+        #[source]
+        source: NodeError,
+    },
 }
 
 /// Applies a splice or sync event of LDK Node's to the sends it concerns.
 ///
 /// A round the LSP started, to replace the wallet's, carries the wallet's contribution and its
 /// `user_splice_id` along, so its [`Event::SpliceNegotiated`] adds a version like any other.
-async fn record_event<E: From<KvError>, F>(
+async fn record_event<O: SendOracle>(
     kv: &KvStore,
     event: &Event,
     queued: Queued,
     mut events: Option<&mut Vec<OnchainSendEvent>>,
-    ask: impl Fn(OnchainSendId, Vec<UserSpliceId>) -> F,
-) -> Result<(), E>
-where
-    F: Future<Output = Result<Splices, E>>,
-{
+    oracle: &O,
+) -> Result<(), O::Error> {
     match event {
         Event::ChannelReady { .. }
         | Event::OnchainWalletSynced { .. }
         | Event::SpliceTxStatusChanged { .. } => {
-            kv.settle_open_sends(None, queued, events, &ask).await
+            kv.settle_open_sends(None, queued, events, oracle).await
         }
         Event::SpliceNegotiated {
             new_funding_txo,
@@ -2166,23 +2724,14 @@ where
                             Some(events) => Observe::Collect(events),
                             None => Observe::Replay,
                         };
-                        kv.change_asked_send(&held, *send, observe, &ask, |send, splices| {
-                            let is_replaced = send.attempt.user_splice_id != *user_splice_id;
-                            let signed = send.with_round(*user_splice_id, txid, splices)?;
-                            if is_replaced {
-                                log::error!(
-                                    "transaction {txid} of send {id} is signed for splice \
-                                     {user_splice_id}, which a retry has replaced: the send may \
-                                     pay twice"
-                                );
-                            }
-                            Some(signed)
+                        kv.change_asked_send(&held, *send, observe, oracle, |send, view| {
+                            send.with_negotiated_round(id, *user_splice_id, txid, view)
                         })
                         .await?;
                     }
                 }
             }
-            kv.settle_open_sends(handled, queued, events, &ask).await
+            kv.settle_open_sends(handled, queued, events, oracle).await
         }
         Event::SpliceNegotiationFailed {
             reason,
@@ -2210,14 +2759,89 @@ where
                             Some(events) => Observe::Collect(events),
                             None => Observe::Replay,
                         };
-                        kv.settle_held_send(&held, *send, Some(ended), queued, observe, &ask)
-                            .await?;
+                        kv.settle_held_send(
+                            &held,
+                            *send,
+                            Some(EndedAttempt::Splice(ended)),
+                            queued,
+                            observe,
+                            oracle,
+                        )
+                        .await?;
                     }
                 }
             }
-            kv.settle_open_sends(handled, queued, events, &ask).await
+            kv.settle_open_sends(handled, queued, events, oracle).await
         }
         _ => Ok(()),
+    }
+}
+
+/// Live `SendOracle` backed by an `Arc<Node>`, offloading blocking calls onto the blocking pool.
+pub(crate) struct NodeOracle(Arc<Node>);
+
+pub(crate) fn node_oracle(node: &Arc<Node>) -> NodeOracle {
+    NodeOracle(Arc::clone(node))
+}
+
+impl SendOracle for NodeOracle {
+    type Error = SettleError;
+
+    async fn ask(&self, id: OnchainSendId, query: SendQuery) -> Result<SendView, SettleError> {
+        let node = Arc::clone(&self.0);
+        Handle::current()
+            .spawn_blocking(move || send_view_on_node(&node, id, query))
+            .await
+            .map_err(|source| SettleError::Ask { id, source })?
+    }
+
+    async fn broadcast_prepared(
+        &self,
+        id: OnchainSendId,
+        op_id: OnchainOperationId,
+    ) -> Result<(), SettleError> {
+        let node = Arc::clone(&self.0);
+        if let Err(source) = Handle::current()
+            .spawn_blocking(move || broadcast_prepared_best_effort(&node, id, op_id))
+            .await
+        {
+            log::warn!(
+                "rebroadcasting prepared direct send {id} (version {}): task did not finish: {source}",
+                op_id.version
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Startup `SendOracle` running synchronously on `&Node` under `runtime.block_on` (LDK Node's
+/// `Runtime::block_on` uses `block_in_place`, matching `repair_open_invoices`).
+struct SyncOracle<A, B> {
+    ask: A,
+    broadcast: B,
+}
+
+impl<A, B> SendOracle for SyncOracle<A, B>
+where
+    A: Fn(OnchainSendId, SendQuery) -> Result<SendView, SettleError>,
+    B: Fn(OnchainSendId, OnchainOperationId) -> Result<(), SettleError>,
+{
+    type Error = SettleError;
+
+    fn ask(
+        &self,
+        id: OnchainSendId,
+        query: SendQuery,
+    ) -> impl Future<Output = Result<SendView, SettleError>> {
+        ready((self.ask)(id, query))
+    }
+
+    fn broadcast_prepared(
+        &self,
+        id: OnchainSendId,
+        op_id: OnchainOperationId,
+    ) -> impl Future<Output = Result<(), SettleError>> {
+        ready((self.broadcast)(id, op_id))
     }
 }
 
@@ -2227,72 +2851,41 @@ pub(crate) async fn handle_event(
     kv: &KvStore,
     event: &Event,
 ) -> Result<Vec<OnchainSendEvent>, SettleError> {
-    let node = Arc::clone(node);
-    handle_event_with(kv, event, move |user_splice_ids| {
-        splices_on_node(&node, user_splice_ids)
-    })
-    .await
+    handle_event_with(kv, event, &node_oracle(node)).await
 }
 
-async fn handle_event_with(
+async fn handle_event_with<O: SendOracle<Error = SettleError>>(
     kv: &KvStore,
     event: &Event,
-    splices: impl Fn(Vec<UserSpliceId>) -> Splices + Clone + Send + 'static,
+    oracle: &O,
 ) -> Result<Vec<OnchainSendEvent>, SettleError> {
     let mut events = Vec::new();
-    record_event(
-        kv,
-        event,
-        Queued::SinceTheStart,
-        Some(&mut events),
-        ask_blocking(splices),
-    )
-    .await?;
+    record_event(kv, event, Queued::SinceTheStart, Some(&mut events), oracle).await?;
     Ok(events)
-}
-
-/// What LDK and LDK Node say of the splices of a send, once they have answered.
-pub(crate) type Answered = Pin<Box<dyn Future<Output = Result<Splices, SettleError>> + Send>>;
-
-/// Runs `splices`, which blocks, on the current runtime's blocking pool.
-pub(crate) fn ask_blocking(
-    splices: impl Fn(Vec<UserSpliceId>) -> Splices + Clone + Send + 'static,
-) -> impl Fn(OnchainSendId, Vec<UserSpliceId>) -> Answered {
-    move |id, user_splice_ids| {
-        let splices = splices.clone();
-        Box::pin(async move {
-            Handle::current()
-                .spawn_blocking(move || splices(user_splice_ids))
-                .await
-                .map_err(|source| SettleError::Ask { id, source })
-        })
-    }
 }
 
 /// Applies an event queued before the stop, during exclusive startup replay (spec 04).
 pub(crate) async fn replay_event(
     kv: &KvStore,
     event: &Event,
-    splices: impl Fn(Vec<UserSpliceId>) -> Splices,
-) -> Result<(), KvError> {
-    record_event(
-        kv,
-        event,
-        Queued::BeforeTheStart,
-        None,
-        |_, user_splice_ids| ready(Ok(splices(user_splice_ids))),
-    )
-    .await
+    ask: impl Fn(OnchainSendId, SendQuery) -> Result<SendView, SettleError>,
+) -> Result<(), SettleError> {
+    let oracle = SyncOracle {
+        ask,
+        broadcast: |_, _| Ok(()),
+    };
+    record_event(kv, event, Queued::BeforeTheStart, None, &oracle).await
 }
 
 /// Spec 03, Records and restarts: settles every send once the queued events have been replayed and
-/// before the node starts.
+/// before the node starts, rebroadcasting any confirming direct sends.
 pub(crate) async fn repair(
     kv: &KvStore,
-    splices: impl Fn(Vec<UserSpliceId>) -> Splices,
-) -> Result<(), KvError> {
-    kv.settle_every_onchain_send(|_, user_splice_ids| ready(Ok(splices(user_splice_ids))))
-        .await
+    ask: impl Fn(OnchainSendId, SendQuery) -> Result<SendView, SettleError>,
+    broadcast: impl Fn(OnchainSendId, OnchainOperationId) -> Result<(), SettleError>,
+) -> Result<(), SettleError> {
+    let oracle = SyncOracle { ask, broadcast };
+    kv.settle_every_onchain_send(&oracle).await
 }
 
 #[cfg(test)]
@@ -2357,7 +2950,15 @@ pub(crate) mod tests {
     fn attempt(user_splice_id: UserSpliceId) -> Attempt {
         Attempt {
             estimate: FeeRate::from_sat_per_kwu(500),
-            user_splice_id,
+            kind: AttemptKind::SpliceOut(user_splice_id),
+            built: None,
+        }
+    }
+
+    fn direct_attempt(version: u32) -> Attempt {
+        Attempt {
+            estimate: FeeRate::from_sat_per_kwu(500),
+            kind: AttemptKind::Direct { version },
             built: None,
         }
     }
@@ -2392,6 +2993,7 @@ pub(crate) mod tests {
         OnchainSend {
             request: request(),
             attempt: attempt(FIRST),
+            next_direct_version: 0,
             replaced: Vec::new(),
             recorded,
         }
@@ -2479,7 +3081,13 @@ pub(crate) mod tests {
                 rate: estimate,
             },
         };
-        Ok(decided.begin().await.unwrap().send.attempt.user_splice_id)
+        Ok(decided
+            .begin()
+            .await
+            .unwrap()
+            .send
+            .current_user_splice_id()
+            .unwrap())
     }
 
     /// Records the first attempt at a send that LDK is never asked for.
@@ -2500,7 +3108,8 @@ pub(crate) mod tests {
 
     /// The payment `send` reads as, by `ldk`.
     fn payment(send: &OnchainSend, ldk: &Ldk) -> Box<OnchainPayment> {
-        Box::new(send.payment(ID, &ldk.splices(&send.user_splice_ids())))
+        let view = ldk.view(ID, &send.query(ID), ldk.fail_stopped).unwrap();
+        Box::new(send.payment(ID, &view))
     }
 
     /// A candidate of the wallet's splice-out, with the cost [`version`] gives its transaction.
@@ -2576,8 +3185,11 @@ pub(crate) mod tests {
     pub(crate) struct Ldk {
         pub(crate) best_height: u32,
         pub(crate) channels: Vec<ChannelDetails>,
+        pub(crate) fail_stopped: bool,
         pub(crate) pending: Vec<UserSpliceId>,
+        pub(crate) prepared: HashMap<OnchainOperationId, Result<PreparedState, NodeError>>,
         pub(crate) rounds: Vec<(UserSpliceId, SpliceOutRound)>,
+        pub(crate) tx_statuses: HashMap<Txid, OnchainTxStatus>,
     }
 
     impl Ldk {
@@ -2619,11 +3231,100 @@ pub(crate) mod tests {
             )
         }
 
+        pub(crate) fn view(
+            &self,
+            id: OnchainSendId,
+            query: &SendQuery,
+            fail_stopped: bool,
+        ) -> Result<SendView, SettleError> {
+            let splices = if query.user_splice_ids.is_empty() {
+                Splices::default()
+            } else {
+                self.splices(&query.user_splice_ids)
+            };
+            let prepared = match query.direct_op {
+                None => PreparedState::Absent,
+                Some(op) => match self.prepared.get(&op) {
+                    None => PreparedState::Absent,
+                    Some(Ok(state)) => *state,
+                    Some(Err(source)) => {
+                        return Err(SettleError::Prepared {
+                            id,
+                            version: op.version,
+                            source: *source,
+                        });
+                    }
+                },
+            };
+            let mut tx_statuses = HashMap::new();
+            for txid in query
+                .stored_txids
+                .iter()
+                .copied()
+                .chain(prepared.found().map(|prepared| prepared.txid))
+            {
+                if !splices.rounds.iter().any(|round| round.txid == txid)
+                    && let Some(status) = self.tx_statuses.get(&txid)
+                {
+                    tx_statuses.insert(txid, status.clone());
+                }
+            }
+            Ok(SendView {
+                direct: DirectView {
+                    best_height: self.best_height,
+                    fail_stopped,
+                    prepared,
+                    tx_statuses,
+                },
+                splices,
+            })
+        }
+
+        fn oracle(&self) -> LdkOracle {
+            LdkOracle {
+                ldk: self.clone(),
+                broadcasts: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct LdkOracle {
+        ldk: Ldk,
+        broadcasts: Arc<Mutex<Vec<OnchainOperationId>>>,
+    }
+
+    impl LdkOracle {
+        fn broadcasts(&self) -> Vec<OnchainOperationId> {
+            self.broadcasts.lock().unwrap().clone()
+        }
+    }
+
+    impl SendOracle for LdkOracle {
+        type Error = SettleError;
+
         fn ask(
             &self,
-        ) -> impl Fn(OnchainSendId, Vec<UserSpliceId>) -> std::future::Ready<Result<Splices, KvError>>
-        {
-            |_, asked| ready(Ok(self.splices(&asked)))
+            id: OnchainSendId,
+            query: SendQuery,
+        ) -> impl Future<Output = Result<SendView, SettleError>> {
+            ready(self.ldk.view(id, &query, self.ldk.fail_stopped))
+        }
+
+        fn broadcast_prepared(
+            &self,
+            _id: OnchainSendId,
+            op_id: OnchainOperationId,
+        ) -> impl Future<Output = Result<(), SettleError>> {
+            self.broadcasts.lock().unwrap().push(op_id);
+            ready(Ok(()))
+        }
+    }
+
+    fn view_of(splices: Splices) -> SendView {
+        SendView {
+            direct: DirectView::default(),
+            splices,
         }
     }
 
@@ -2699,10 +3400,8 @@ pub(crate) mod tests {
         ldk: &Ldk,
         event: &Event,
     ) -> Result<Vec<OnchainSendEvent>, SettleError> {
-        let ldk = ldk.clone();
-        block_on(handle_event_with(kv, event, move |asked| {
-            ldk.splices(&asked)
-        }))
+        let oracle = ldk.oracle();
+        block_on(handle_event_with(kv, event, &oracle))
     }
 
     fn live(kv: &KvStore, ldk: &Ldk, event: &Event) -> Option<OnchainSendId> {
@@ -2713,7 +3412,9 @@ pub(crate) mod tests {
 
     /// An event queued before the start, by the way the start takes.
     fn replayed(kv: &KvStore, ldk: &Ldk, event: &Event) -> Option<OnchainSendId> {
-        let replay = replay_event(kv, event, |asked| ldk.splices(&asked));
+        let replay = replay_event(kv, event, |id, query| {
+            ldk.view(id, &query, ldk.fail_stopped)
+        });
         changed_by(kv, || block_on(replay).unwrap())
     }
 
@@ -2735,12 +3436,16 @@ pub(crate) mod tests {
         Event::SpliceTxStatusChanged { txid: txid(7) }
     }
 
-    pub(crate) fn repair_by(kv: &KvStore, ldk: &Ldk) -> Result<(), KvError> {
-        block_on(repair(kv, |asked| ldk.splices(&asked)))
+    pub(crate) fn repair_by(kv: &KvStore, ldk: &Ldk) -> Result<(), SettleError> {
+        block_on(repair(
+            kv,
+            |id, query| ldk.view(id, &query, ldk.fail_stopped),
+            |_, _| Ok(()),
+        ))
     }
 
     /// The repair at start, when LDK has nothing pending and LDK Node no round.
-    fn repair_idle(kv: &KvStore, channels: &[ChannelDetails]) -> Result<(), KvError> {
+    fn repair_idle(kv: &KvStore, channels: &[ChannelDetails]) -> Result<(), SettleError> {
         repair_by(kv, &Ldk::listing(channels))
     }
 
@@ -2758,8 +3463,10 @@ pub(crate) mod tests {
     #[test]
     fn a_record_has_the_layout_of_spec_04() {
         let address = request().address.to_string();
-        let mut head = vec![1, 0, 0, 0, 0, 0, 0, 0, 44];
-        head.extend_from_slice(address.as_bytes());
+        let mut head_v2 = vec![ONCHAIN_SEND_RECORD_VERSION, 0, 0, 0, 0, 0, 0, 0, 44];
+        head_v2.extend_from_slice(address.as_bytes());
+        let mut head_v1 = vec![1, 0, 0, 0, 0, 0, 0, 0, 44];
+        head_v1.extend_from_slice(address.as_bytes());
         let mut splice = vec![0, 0, 0, 0, 0, 0, 1, 0xf4, 1];
         splice.extend_from_slice(&[0; 15]);
         splice.push(1);
@@ -2771,8 +3478,21 @@ pub(crate) mod tests {
             },
             ..send(Recorded::Failed(OnchainSendFailure::Interrupted))
         };
-        let expected = [
-            &head[..],
+        let expected_v2 = [
+            &head_v2[..],
+            &[0, 0],
+            &splice,
+            &[0],
+            &0_u32.to_be_bytes(),
+            &[0; 8],
+            &[1],
+            b"interrupted",
+        ]
+        .concat();
+        assert_eq!(encode(&bare), expected_v2);
+        // A v1 record on disk decodes cleanly as splice-out with `next_direct_version = 0`.
+        let v1_bare = [
+            &head_v1[..],
             &[0, 0],
             &splice,
             &[0],
@@ -2781,18 +3501,36 @@ pub(crate) mod tests {
             b"interrupted",
         ]
         .concat();
-        assert_eq!(encode(&bare), expected);
+        assert_eq!(decode(&v1_bare), Ok(bare));
 
         let full = OnchainSend {
             request: Request {
                 fee_rate: Some(named(3, true)),
                 ..request()
             },
+            next_direct_version: 2,
             replaced: vec![SECOND],
             ..send_built(versions(&[7]))
         };
         let expected = [
-            &head[..],
+            &head_v2[..],
+            &[1, 0, 0, 0, 0, 2, 0xfa, 0xf0, 0x80],
+            &[1, 0, 0, 0, 0, 0, 0, 0, 3, 1],
+            &splice,
+            &[1, 0, 0, 0, 0, 0, 0, 0xc3, 0x50],
+            &[0, 0, 0, 0, 0, 0, 0x02, 0xbc],
+            &2_u32.to_be_bytes(),
+            &[0, 0, 0, 0, 0, 0, 0, 1],
+            &2_u128.to_be_bytes(),
+            &[2, 0, 0, 0, 0, 0, 0, 0, 1],
+            &[7; 32],
+            &[1, 0, 0, 0, 0, 0, 0, 0x02, 0xbc],
+            &[0, 0, 0, 0, 0, 0, 0x1b, 0x58],
+        ]
+        .concat();
+        assert_eq!(encode(&full), expected);
+        let v1_full = [
+            &head_v1[..],
             &[1, 0, 0, 0, 0, 2, 0xfa, 0xf0, 0x80],
             &[1, 0, 0, 0, 0, 0, 0, 0, 3, 1],
             &splice,
@@ -2806,19 +3544,56 @@ pub(crate) mod tests {
             &[0, 0, 0, 0, 0, 0, 0x1b, 0x58],
         ]
         .concat();
-        assert_eq!(encode(&full), expected);
+        assert_eq!(
+            decode(&v1_full),
+            Ok(OnchainSend {
+                next_direct_version: 0,
+                ..full
+            })
+        );
+    }
+
+    #[test]
+    fn a_direct_record_has_the_v2_layout_of_spec_04() {
+        let address = request().address.to_string();
+        let mut head_v2 = vec![ONCHAIN_SEND_RECORD_VERSION, 0, 0, 0, 0, 0, 0, 0, 44];
+        head_v2.extend_from_slice(address.as_bytes());
+        let direct = OnchainSend {
+            request: Request {
+                amount: Amount::All,
+                ..request()
+            },
+            attempt: direct_attempt(0),
+            next_direct_version: 1,
+            replaced: Vec::new(),
+            recorded: Recorded::Negotiating,
+        };
+        let expected_direct = [
+            &head_v2[..],
+            &[0, 0],
+            &[0, 0, 0, 0, 0, 0, 1, 0xf4, 2],
+            &0_u32.to_be_bytes(),
+            &[0],
+            &1_u32.to_be_bytes(),
+            &[0; 8],
+            &[0],
+        ]
+        .concat();
+        assert_eq!(encode(&direct), expected_direct);
+        assert_eq!(decode(&expected_direct), Ok(direct));
     }
 
     #[test]
     fn a_record_with_a_value_no_send_has_is_undecodable() {
-        // Offsets in the record of 'all' at no named rate, after the version, the length and the
+        // Offsets in the v2 record of 'all' at no named rate, after the version, the length and the
         // address of 44 characters.
         const AMOUNT: usize = 53;
         const FEE_RATE: usize = AMOUNT + 1;
         const ESTIMATE: usize = FEE_RATE + 1;
         const ATTEMPT: usize = ESTIMATE + 8;
         const BUILT: usize = ATTEMPT + 17;
-        const STATE: usize = BUILT + 1 + 8;
+        const NEXT_DIRECT: usize = BUILT + 1;
+        const STATE: usize = NEXT_DIRECT + 4 + 8;
         let all = OnchainSend {
             request: Request {
                 amount: Amount::All,
@@ -2837,7 +3612,7 @@ pub(crate) mod tests {
             (AMOUNT, 2, OnchainSendTag::Amount),
             (FEE_RATE, 2, OnchainSendTag::FeeRate),
             (ATTEMPT, 0, OnchainSendTag::Attempt),
-            (ATTEMPT, 2, OnchainSendTag::Attempt),
+            (ATTEMPT, 3, OnchainSendTag::Attempt),
             (BUILT, 2, OnchainSendTag::Built),
             (STATE, 3, OnchainSendTag::State),
         ] {
@@ -2846,10 +3621,13 @@ pub(crate) mod tests {
                 Err(RecordDecodeError::InvalidOnchainSendTag { field, tag })
             );
         }
-        for found in [0, 2] {
+        for found in [0, ONCHAIN_SEND_RECORD_VERSION + 1] {
             assert_eq!(
                 bad_tag(0, found),
-                Err(RecordDecodeError::UnsupportedVersion { found, known: 1 })
+                Err(RecordDecodeError::UnsupportedVersion {
+                    found,
+                    known: ONCHAIN_SEND_RECORD_VERSION,
+                })
             );
         }
         assert_eq!(
@@ -2892,6 +3670,57 @@ pub(crate) mod tests {
             decode(&[&good[..], &[9]].concat()),
             Err(RecordDecodeError::TrailingBytes { count: 1 })
         );
+    }
+
+    #[test]
+    fn a_v2_record_refuses_invalid_direct_version_and_v1_refuses_direct_tag() {
+        const ATTEMPT: usize = 53 + 1 + 1 + 8;
+        let all = OnchainSend {
+            request: Request {
+                amount: Amount::All,
+                ..request()
+            },
+            ..send(Recorded::Negotiating)
+        };
+        let mut v1_direct = encode(&all);
+        v1_direct[0] = 1;
+        v1_direct[ATTEMPT] = DIRECT;
+        assert_eq!(
+            decode(&v1_direct),
+            Err(RecordDecodeError::InvalidOnchainSendTag {
+                field: OnchainSendTag::Attempt,
+                tag: DIRECT,
+            })
+        );
+        let mut invalid_direct = encode(&OnchainSend {
+            attempt: direct_attempt(2),
+            next_direct_version: 3,
+            ..all
+        });
+        let direct_next_offset = ATTEMPT + 5 + 1;
+        for next in [0_u32, 1, 2] {
+            invalid_direct[direct_next_offset..direct_next_offset + 4]
+                .copy_from_slice(&next.to_be_bytes());
+            assert_eq!(
+                decode(&invalid_direct),
+                Err(RecordDecodeError::InvalidDirectVersion { next, version: 2 })
+            );
+        }
+        for recorded in [Recorded::Negotiating, interrupted()] {
+            let built_unsigned = encode(&OnchainSend {
+                attempt: Attempt {
+                    built: Some(BUILT),
+                    ..direct_attempt(0)
+                },
+                next_direct_version: 1,
+                recorded,
+                ..send(Recorded::Negotiating)
+            });
+            assert_eq!(
+                decode(&built_unsigned),
+                Err(RecordDecodeError::DirectBuiltWithoutSigned)
+            );
+        }
     }
 
     #[test]
@@ -3195,15 +4024,15 @@ pub(crate) mod tests {
             }),
         };
         let unbuilt = send(Recorded::Negotiating);
-        assert_eq!(unbuilt.payment(ID, &Splices::default()).built_amount, None);
+        assert_eq!(unbuilt.payment(ID, &SendView::default()).built_amount, None);
 
         let with_built = unbuilt.clone().with_built(FIRST, BUILT).unwrap();
-        let older_listed = Splices {
+        let older_listed = view_of(Splices {
             listed: vec![round_with(FIRST, 7, 42_000)],
             ..Splices::default()
-        };
+        });
         assert_eq!(
-            with_built.payment(ID, &Splices::default()).built_amount,
+            with_built.payment(ID, &SendView::default()).built_amount,
             Some(BUILT.amount)
         );
         assert_eq!(
@@ -3218,23 +4047,23 @@ pub(crate) mod tests {
             },
             ..retried()
         };
-        let both_listed = Splices {
+        let both_listed = view_of(Splices {
             listed: vec![
                 round_with(FIRST, 7, 41_000),
                 round_with(SECOND, 8, 42_000),
-                round_with(retried_unbuilt.attempt.user_splice_id, 9, 43_000),
+                round_with(retried_unbuilt.current_user_splice_id().unwrap(), 9, 43_000),
             ],
             ..Splices::default()
-        };
+        });
         assert_eq!(
             retried_unbuilt.payment(ID, &both_listed).built_amount,
             Some(Sat(43_000))
         );
 
-        let only_replaced_listed = Splices {
+        let only_replaced_listed = view_of(Splices {
             listed: vec![round_with(FIRST, 7, 41_000), round_with(SECOND, 8, 42_000)],
             ..Splices::default()
-        };
+        });
         assert_eq!(
             retried_unbuilt
                 .payment(ID, &only_replaced_listed)
@@ -3250,11 +4079,11 @@ pub(crate) mod tests {
             recorded: versions(&[7]),
             ..retried()
         };
-        let replaced_listed = Splices {
+        let replaced_listed = view_of(Splices {
             listed: vec![round_with(FIRST, 7, 41_000)],
             rounds: vec![round(7, SIGNED)],
             ..Splices::default()
-        };
+        });
         assert_eq!(
             replaced_signed_late
                 .payment(ID, &replaced_listed)
@@ -3518,8 +4347,12 @@ pub(crate) mod tests {
                     ..Splices::default()
                 };
                 assert_eq!(
-                    send.settled(&splices, ended, Settle::AtStart)
-                        .map(|send| send.recorded),
+                    send.settled(
+                        &view_of(splices.clone()),
+                        ended.map(EndedAttempt::Splice),
+                        Settle::AtStart
+                    )
+                    .map(|send| send.recorded),
                     expected,
                     "{ended:?}, {splices:?}"
                 );
@@ -3559,7 +4392,11 @@ pub(crate) mod tests {
                     };
                     assert_eq!(
                         send(recorded.clone())
-                            .settled(&splices, ended, Settle::AtStart)
+                            .settled(
+                                &view_of(splices.clone()),
+                                ended.map(EndedAttempt::Splice),
+                                Settle::AtStart,
+                            )
                             .map(|send| send.recorded),
                         expected,
                         "{recorded:?}, {splices:?}"
@@ -3662,7 +4499,7 @@ pub(crate) mod tests {
                         ..Splices::default()
                     };
                     assert_eq!(
-                        sent.may_retry(&splices),
+                        sent.may_retry(&view_of(splices.clone())),
                         expected,
                         "{recorded:?}, {splices:?}"
                     );
@@ -3835,7 +4672,7 @@ pub(crate) mod tests {
             id(200),
             Queued::SinceTheStart,
             Observe::OutsideLoop,
-            other_drained.ask(),
+            &other_drained.oracle(),
         ))
         .unwrap();
         assert_eq!(kept(), [(id(200), vec![ended(other)])]);
@@ -3856,7 +4693,7 @@ pub(crate) mod tests {
                 ID,
                 Queued::SinceTheStart,
                 Observe::OutsideLoop,
-                Ldk::default().ask(),
+                &Ldk::default().oracle(),
             ))
             .unwrap();
             assert!(may_retry(&kv, &Ldk::default()));
@@ -4256,12 +5093,12 @@ pub(crate) mod tests {
 
     fn shown(kv: &KvStore, ldk: &Ldk) -> Shown {
         let send = read(kv, ID);
-        send.shown(&ldk.splices(&send.user_splice_ids()))
+        send.shown(&ldk.view(ID, &send.query(ID), ldk.fail_stopped).unwrap())
     }
 
     fn may_retry(kv: &KvStore, ldk: &Ldk) -> bool {
         let send = read(kv, ID);
-        send.may_retry(&ldk.splices(&send.user_splice_ids()))
+        send.may_retry(&ldk.view(ID, &send.query(ID), ldk.fail_stopped).unwrap())
     }
 
     fn shown_as(state: SignedState, version: SignedVersion) -> Shown {
@@ -4373,8 +5210,8 @@ pub(crate) mod tests {
         assert_eq!(shown(&kv, &ldk), shown_as(confirmed_at(1), uncosted(9)));
     }
 
-    fn by_rounds(rounds: &[SpliceOutRound]) -> Splices {
-        Ldk::with_rounds(rounds).splices(&[FIRST])
+    fn by_rounds(rounds: &[SpliceOutRound]) -> SendView {
+        view_of(Ldk::with_rounds(rounds).splices(&[FIRST]))
     }
 
     #[test]
@@ -4450,7 +5287,11 @@ pub(crate) mod tests {
     #[test]
     fn an_unreadable_record_stops_no_start_blocks_its_id_and_is_never_written() {
         let (memory, kv) = store();
-        let newer = [&[RECORD_VERSION + 1], &encode(&unsigned(3))[1..]].concat();
+        let newer = [
+            &[ONCHAIN_SEND_RECORD_VERSION + 1],
+            &encode(&unsigned(3))[1..],
+        ]
+        .concat();
         let unreadable = [(id(3), newer), (id(4), vec![]), (id(5), vec![1, 2, 3])];
         put(&memory, id(1), encode(&unsigned(1)));
         for (id, bytes) in &unreadable {
@@ -4489,10 +5330,14 @@ pub(crate) mod tests {
                     other => panic!("{other:?}"),
                 }
             };
+            let payment_err = match block_on(kv.onchain_payment(id, &ldk.oracle())).unwrap_err() {
+                SettleError::Kv(error) => error,
+                other => panic!("{other:?}"),
+            };
             let refused = [
                 unread(cleared),
                 unread(in_the_way),
-                block_on(kv.onchain_payment(id, ldk.ask())).unwrap_err(),
+                payment_err,
                 block_on(kv.onchain_send(id)).unwrap_err(),
             ];
             for refused in refused {
@@ -4509,7 +5354,7 @@ pub(crate) mod tests {
                 id,
                 Queued::SinceTheStart,
                 Observe::OutsideLoop,
-                Ldk::default().ask(),
+                &Ldk::default().oracle(),
             ))
             .unwrap();
             assert_eq!(raw(&memory, id), bytes);
@@ -4621,21 +5466,37 @@ pub(crate) mod tests {
 
     #[test]
     fn a_failure_never_overwrites_a_signature_written_at_the_same_time() {
+        struct SlowOracle<'a>(&'a Ldk);
+        impl SendOracle for SlowOracle<'_> {
+            type Error = SettleError;
+
+            async fn ask(
+                &self,
+                id: OnchainSendId,
+                query: SendQuery,
+            ) -> Result<SendView, SettleError> {
+                let view = self.0.view(id, &query, self.0.fail_stopped)?;
+                for _ in 0..20 {
+                    tokio::task::yield_now().await;
+                }
+                Ok(view)
+            }
+
+            fn broadcast_prepared(
+                &self,
+                _id: OnchainSendId,
+                _op_id: OnchainOperationId,
+            ) -> impl Future<Output = Result<(), SettleError>> {
+                ready(Ok(()))
+            }
+        }
         let memory = Arc::new(Memory::default());
         let kv = interleaved(&memory, usize::MAX);
         put(&memory, ID, encode(&send(Recorded::Negotiating)));
         let signed = signed_event(Some(FIRST), 7);
         let ldk = Ldk::default();
-        // Slow enough for the signature to be written between this settling's read and its write.
-        let slowly = |_, asked: Vec<UserSpliceId>| {
-            let splices = ldk.splices(&asked);
-            async move {
-                for _ in 0..20 {
-                    tokio::task::yield_now().await;
-                }
-                Ok::<_, KvError>(splices)
-            }
-        };
+        let oracle = ldk.oracle();
+        let slowly = SlowOracle(&ldk);
         block_on(async {
             let mut events = Vec::new();
             let (signed, settled) = tokio::join!(
@@ -4644,9 +5505,9 @@ pub(crate) mod tests {
                     &signed,
                     Queued::SinceTheStart,
                     Some(&mut events),
-                    ldk.ask()
+                    &oracle,
                 ),
-                kv.settle_onchain_send(ID, Queued::SinceTheStart, Observe::OutsideLoop, slowly),
+                kv.settle_onchain_send(ID, Queued::SinceTheStart, Observe::OutsideLoop, &slowly),
             );
             signed.unwrap();
             settled.unwrap();
@@ -4659,17 +5520,39 @@ pub(crate) mod tests {
 
     #[test]
     fn ldk_is_asked_only_once_the_sends_lock_is_held() {
+        struct CellOracle<'a>(&'a RefCell<Ldk>);
+        impl SendOracle for CellOracle<'_> {
+            type Error = SettleError;
+
+            fn ask(
+                &self,
+                id: OnchainSendId,
+                query: SendQuery,
+            ) -> impl Future<Output = Result<SendView, SettleError>> {
+                let ldk = self.0.borrow();
+                ready(ldk.view(id, &query, ldk.fail_stopped))
+            }
+
+            fn broadcast_prepared(
+                &self,
+                _id: OnchainSendId,
+                _op_id: OnchainOperationId,
+            ) -> impl Future<Output = Result<(), SettleError>> {
+                ready(Ok(()))
+            }
+        }
         let memory = Arc::new(Memory::default());
         let kv = interleaved(&memory, usize::MAX);
         put(&memory, ID, encode(&send(Recorded::Negotiating)));
         let ldk = RefCell::new(Ldk::default());
+        let cell_oracle = CellOracle(&ldk);
         block_on(async {
             let held = kv.onchain_sends.lock(ID).await;
             let settle = kv.settle_onchain_send(
                 ID,
                 Queued::SinceTheStart,
                 Observe::OutsideLoop,
-                |_, asked| ready(Ok::<_, KvError>(ldk.borrow().splices(&asked))),
+                &cell_oracle,
             );
             let ((), settled) = tokio::join!(
                 async {
@@ -4691,14 +5574,14 @@ pub(crate) mod tests {
         for byte in [1, 2] {
             put(&memory, id(byte), encode(&unsigned(byte)));
         }
-        let ldk = Ldk::default();
+        let oracle = Ldk::default().oracle();
         block_on(async {
             let held = kv.onchain_sends.lock(id(1)).await;
             let mut own = std::pin::pin!(kv.settle_onchain_send(
                 id(1),
                 Queued::SinceTheStart,
                 Observe::OutsideLoop,
-                ldk.ask()
+                &oracle,
             ));
             tokio::select! {
                 biased;
@@ -4707,7 +5590,9 @@ pub(crate) mod tests {
             }
             tokio::select! {
                 biased;
-                settled = kv.settle_onchain_send(id(2), Queued::SinceTheStart, Observe::OutsideLoop, ldk.ask()) => settled.unwrap(),
+                settled = kv.settle_onchain_send(id(2), Queued::SinceTheStart, Observe::OutsideLoop, &oracle) => {
+                    settled.unwrap();
+                }
                 () = tokio::task::yield_now() => panic!("waited for another send's lock"),
             }
             drop(held);
@@ -4834,16 +5719,17 @@ pub(crate) mod tests {
     }
 
     fn any_attempt() -> impl Strategy<Value = Attempt> {
-        (
-            any_fee_rate(),
-            any::<u128>(),
-            proptest::option::of(any_built()),
-        )
-            .prop_map(|(estimate, splice, built)| Attempt {
+        let kind = prop_oneof![
+            any::<u128>().prop_map(|splice| AttemptKind::SpliceOut(UserSpliceId(splice))),
+            (0..u32::MAX).prop_map(|version| AttemptKind::Direct { version }),
+        ];
+        (any_fee_rate(), kind, proptest::option::of(any_built())).prop_map(
+            |(estimate, kind, built)| Attempt {
                 estimate,
-                user_splice_id: UserSpliceId(splice),
+                kind,
                 built,
-            })
+            },
+        )
     }
 
     fn any_version() -> impl Strategy<Value = SignedVersion> {
@@ -4875,14 +5761,31 @@ pub(crate) mod tests {
 
     fn any_send() -> impl Strategy<Value = OnchainSend> {
         let replaced = proptest::collection::vec(any::<u128>().prop_map(UserSpliceId), 0..4);
-        (any_request(), any_attempt(), replaced, any_recorded()).prop_map(
-            |(request, attempt, replaced, recorded)| OnchainSend {
-                request,
-                attempt,
-                replaced,
-                recorded,
-            },
+        (
+            any_request(),
+            any_attempt(),
+            0..=4_u32,
+            replaced,
+            any_recorded(),
         )
+            .prop_map(|(request, mut attempt, extra_direct, replaced, recorded)| {
+                let next_direct_version = match attempt.kind {
+                    AttemptKind::Direct { version } => {
+                        if !matches!(recorded, Recorded::Signed(_)) {
+                            attempt.built = None;
+                        }
+                        version.saturating_add(1).max(extra_direct)
+                    }
+                    AttemptKind::SpliceOut(_) => extra_direct,
+                };
+                OnchainSend {
+                    request,
+                    attempt,
+                    next_direct_version,
+                    replaced,
+                    recorded,
+                }
+            })
     }
 
     /// A change the wallet can make to a record.
@@ -5130,6 +6033,7 @@ pub(crate) mod tests {
                     .map(|(splice, _)| *splice)
                     .collect(),
                 rounds: self.rounds.iter().map(seen).collect(),
+                ..Ldk::default()
             }
         }
 
@@ -5160,8 +6064,8 @@ pub(crate) mod tests {
             self.kv.onchain_sends = Sends::default();
             let answer = self.answer();
             for event in std::mem::take(&mut self.events) {
-                block_on(replay_event(&self.kv, &event, |asked| {
-                    answer.splices(&asked)
+                block_on(replay_event(&self.kv, &event, |id, query| {
+                    answer.view(id, &query, answer.fail_stopped)
                 }))
                 .unwrap();
             }
@@ -5815,7 +6719,7 @@ pub(crate) mod tests {
             ..Ldk::default()
         };
         let remaining =
-            block_on(kv.settle_other_negotiating_onchain_sends(None, now.ask())).unwrap();
+            block_on(kv.settle_other_negotiating_onchain_sends(None, &now.oracle())).unwrap();
         assert_eq!(remaining, Vec::<UserSpliceId>::new());
         assert_eq!(
             outside.try_recv(),
@@ -5918,6 +6822,590 @@ pub(crate) mod tests {
         assert_eq!(kv.onchain_sends.open(), Vec::<OnchainSendId>::new());
     }
 
+    fn direct_send(version: u32, next_direct_version: u32, recorded: Recorded) -> OnchainSend {
+        OnchainSend {
+            request: request(),
+            attempt: direct_attempt(version),
+            next_direct_version,
+            replaced: Vec::new(),
+            recorded,
+        }
+    }
+
+    fn prepared_tx(byte: u8) -> PreparedOnchainTx {
+        PreparedOnchainTx {
+            txid: txid(byte),
+            amount_sats: 50_000,
+            fee_sats: u64::from(byte) * 100,
+            feerate_sat_per_kwu: 1_000 * u64::from(byte),
+        }
+    }
+
+    fn direct_op(id: OnchainSendId, version: u32) -> OnchainOperationId {
+        OnchainOperationId {
+            payment_id: PaymentId(id.0),
+            version,
+        }
+    }
+
+    #[test]
+    fn send_view_is_open_tracks_splice_direct_and_mixed_depths_accurately() {
+        let conf = |confirmations| OnchainTxStatus::Confirmed {
+            height: 100,
+            block_hash: BlockHash::all_zeros(),
+            confirmations,
+        };
+        let beat = OnchainTxStatus::Conflicted {
+            by: txid(99),
+            height: 100,
+        };
+        let splice_signed = send(versions(&[7]));
+        for (expected, round) in [
+            (true, confirmed(7, 5)),
+            (false, confirmed(7, 6)),
+            (false, beaten(7, 9, DEAD)),
+        ] {
+            let view = view_of(Splices {
+                best_height: 105,
+                rounds: vec![round],
+                ..Splices::default()
+            });
+            assert_eq!(view.is_open(&splice_signed), expected);
+        }
+
+        let direct_signed = direct_send(0, 1, versions(&[8]));
+        for (expected, best_height, status) in [
+            (true, 100, None),
+            (true, 100, Some(OnchainTxStatus::Unconfirmed)),
+            (true, 104, Some(conf(5))),
+            (false, 105, Some(conf(6))),
+            (true, 104, Some(beat.clone())),
+            (false, 105, Some(beat)),
+        ] {
+            let view = SendView {
+                direct: DirectView {
+                    best_height,
+                    tx_statuses: status.into_iter().map(|s| (txid(8), s)).collect(),
+                    ..DirectView::default()
+                },
+                splices: Splices::default(),
+            };
+            assert_eq!(view.is_open(&direct_signed), expected);
+        }
+
+        let mixed = OnchainSend {
+            replaced: vec![FIRST],
+            ..direct_send(0, 1, versions(&[7, 8]))
+        };
+        let mixed_splice_open = SendView {
+            direct: DirectView {
+                best_height: 105,
+                tx_statuses: HashMap::from([(txid(8), conf(6))]),
+                ..DirectView::default()
+            },
+            splices: Splices {
+                best_height: 105,
+                rounds: vec![beaten(7, 99, SIGNED)],
+                ..Splices::default()
+            },
+        };
+        assert!(mixed_splice_open.is_open(&mixed));
+        let mixed_both_final = SendView {
+            splices: Splices {
+                best_height: 105,
+                rounds: vec![beaten(7, 99, DEAD)],
+                ..Splices::default()
+            },
+            ..mixed_splice_open
+        };
+        assert!(!mixed_both_final.is_open(&mixed));
+    }
+
+    #[test]
+    fn direct_send_settling_handles_at_start_live_fail_stopped_and_prepared() {
+        let negotiating = direct_send(0, 1, Recorded::Negotiating);
+        let prepared = prepared_tx(7);
+
+        let absent_view = SendView::default();
+        assert_eq!(
+            negotiating
+                .clone()
+                .settled(&absent_view, None, Settle::AtStart)
+                .map(|s| s.recorded),
+            Some(interrupted())
+        );
+
+        let stopped_view = SendView {
+            direct: DirectView {
+                fail_stopped: true,
+                ..DirectView::default()
+            },
+            splices: Splices::default(),
+        };
+        assert_eq!(
+            negotiating.clone().settled(
+                &stopped_view,
+                Some(EndedAttempt::Direct(OnchainSendFailure::Refused)),
+                Settle::Live {
+                    accepted: &[],
+                    reported: &[],
+                },
+            ),
+            None
+        );
+
+        assert_eq!(
+            negotiating
+                .clone()
+                .settled(
+                    &absent_view,
+                    Some(EndedAttempt::Direct(OnchainSendFailure::Refused)),
+                    Settle::Live {
+                        accepted: &[],
+                        reported: &[],
+                    },
+                )
+                .map(|s| s.recorded),
+            Some(Recorded::Failed(OnchainSendFailure::Refused))
+        );
+
+        let found_view = SendView {
+            direct: DirectView {
+                prepared: PreparedState::Found(prepared),
+                ..DirectView::default()
+            },
+            splices: Splices::default(),
+        };
+        assert_eq!(
+            negotiating.shown(&found_view),
+            shown_as(SignedState::Confirming, version(7))
+        );
+        assert_eq!(
+            negotiating.payment(ID, &found_view).built_amount,
+            Some(Sat(prepared.amount_sats))
+        );
+        let reconciled = negotiating
+            .clone()
+            .settled(&found_view, None, Settle::AtStart)
+            .unwrap();
+        assert_eq!(reconciled.recorded, versions(&[7]));
+        assert_eq!(
+            reconciled.attempt.built,
+            Some(Built {
+                amount: Sat(prepared.amount_sats),
+                fee: Sat(prepared.fee_sats),
+            })
+        );
+
+        assert_eq!(negotiating.query(ID).direct_op, Some(direct_op(ID, 0)));
+        assert_eq!(reconciled.query(ID).direct_op, None);
+        let late_splice_signed = OnchainSend {
+            replaced: vec![FIRST],
+            ..direct_send(0, 1, versions(&[5]))
+        };
+        assert_eq!(
+            late_splice_signed.query(ID).direct_op,
+            Some(direct_op(ID, 0))
+        );
+    }
+
+    #[test]
+    fn corrupt_prepared_record_passes_over_in_background_and_errors_500_on_get_and_same_id_post() {
+        let (memory, kv) = store();
+        let corrupt_id = id(1);
+        let healthy_id = id(2);
+        put(
+            &memory,
+            corrupt_id,
+            encode(&direct_send(0, 1, Recorded::Negotiating)),
+        );
+        put(&memory, healthy_id, encode(&unsigned(2)));
+
+        let ldk = Ldk {
+            prepared: HashMap::from([(direct_op(corrupt_id, 0), Ok(PreparedState::Corrupt))]),
+            ..Ldk::default()
+        };
+
+        repair_by(&kv, &ldk).unwrap();
+        assert_eq!(read(&kv, corrupt_id).recorded, Recorded::Negotiating);
+        assert_eq!(read(&kv, healthy_id).recorded, interrupted());
+        assert!(!kv.onchain_sends.open().contains(&corrupt_id));
+
+        block_on(async {
+            let held = kv.onchain_sends.lock(corrupt_id).await;
+            kv.onchain_sends.set_open(&held, true);
+        });
+        assert_eq!(hear(&kv, &ldk, &sync_event()).unwrap(), vec![]);
+        assert_eq!(read(&kv, corrupt_id).recorded, Recorded::Negotiating);
+        assert!(!kv.onchain_sends.open().contains(&corrupt_id));
+
+        block_on(async {
+            let held = kv.onchain_sends.lock(corrupt_id).await;
+            kv.onchain_sends.set_open(&held, true);
+        });
+        let req = request();
+        let other = block_on(kv.settle_and_check_other_onchain_sends(
+            Some(id(9)),
+            Some(&req),
+            &ldk.oracle(),
+        ))
+        .unwrap();
+        assert!(other.duplicate.is_none());
+        assert_eq!(other.negotiating, Vec::<UserSpliceId>::new());
+        assert!(!kv.onchain_sends.open().contains(&corrupt_id));
+
+        assert!(matches!(
+            block_on(kv.onchain_payment(corrupt_id, &ldk.oracle())),
+            Err(SettleError::CorruptPrepared { id, version: 0 }) if id == corrupt_id
+        ));
+
+        let node = FakeNode::over(ldk);
+        let in_the_way =
+            block_on(kv.no_onchain_send_in_the_way(corrupt_id, &req, &node, patience()))
+                .unwrap_err();
+        assert!(matches!(
+            in_the_way.reason(),
+            OnchainSendReason::Unread(SettleError::CorruptPrepared { id, version: 0 })
+                if *id == corrupt_id
+        ));
+        let starting = block_on(SpliceSlot::default().start());
+        let cleared = block_on(kv.clear_onchain_send(starting, corrupt_id, req, node, patience()))
+            .err()
+            .unwrap();
+        assert!(matches!(
+            cleared.reason(),
+            OnchainSendReason::Unread(SettleError::CorruptPrepared { id, version: 0 })
+                if *id == corrupt_id
+        ));
+    }
+
+    #[test]
+    fn prepared_io_error_fails_repair_loop_and_get_without_marking_send_failed() {
+        let (memory, kv) = store();
+        put(
+            &memory,
+            ID,
+            encode(&direct_send(0, 1, Recorded::Negotiating)),
+        );
+        let ldk = Ldk {
+            prepared: HashMap::from([(direct_op(ID, 0), Err(NodeError::PersistenceFailed))]),
+            ..Ldk::default()
+        };
+
+        assert!(matches!(
+            repair_by(&kv, &ldk),
+            Err(SettleError::Prepared {
+                id,
+                version: 0,
+                source: NodeError::PersistenceFailed,
+            }) if id == ID
+        ));
+        assert_eq!(read(&kv, ID).recorded, Recorded::Negotiating);
+
+        block_on(async {
+            let held = kv.onchain_sends.lock(ID).await;
+            kv.onchain_sends.set_open(&held, true);
+        });
+        assert!(matches!(
+            hear(&kv, &ldk, &sync_event()),
+            Err(SettleError::Prepared {
+                id,
+                version: 0,
+                source: NodeError::PersistenceFailed,
+            }) if id == ID
+        ));
+        assert_eq!(read(&kv, ID).recorded, Recorded::Negotiating);
+
+        assert!(matches!(
+            block_on(kv.onchain_payment(ID, &ldk.oracle())),
+            Err(SettleError::Prepared {
+                id,
+                version: 0,
+                source: NodeError::PersistenceFailed,
+            }) if id == ID
+        ));
+    }
+
+    #[test]
+    fn startup_repair_and_live_reconciliation_broadcast_prepared_direct_sends() {
+        let (memory, kv) = store();
+        let unrecorded_id = id(1);
+        let confirming_id = id(2);
+        let confirmed_id = id(3);
+
+        put(
+            &memory,
+            unrecorded_id,
+            encode(&direct_send(0, 1, Recorded::Negotiating)),
+        );
+        let signed_confirming = OnchainSend {
+            attempt: Attempt {
+                built: Some(BUILT),
+                ..direct_attempt(0)
+            },
+            ..direct_send(0, 1, versions(&[2]))
+        };
+        put(&memory, confirming_id, encode(&signed_confirming));
+        let signed_confirmed = OnchainSend {
+            attempt: Attempt {
+                built: Some(BUILT),
+                ..direct_attempt(0)
+            },
+            ..direct_send(0, 1, versions(&[3]))
+        };
+        put(&memory, confirmed_id, encode(&signed_confirmed));
+
+        let ldk = Ldk {
+            best_height: 105,
+            prepared: HashMap::from([(
+                direct_op(unrecorded_id, 0),
+                Ok(PreparedState::Found(prepared_tx(1))),
+            )]),
+            tx_statuses: HashMap::from([
+                (txid(2), OnchainTxStatus::Unconfirmed),
+                (
+                    txid(3),
+                    OnchainTxStatus::Confirmed {
+                        height: 100,
+                        block_hash: BlockHash::all_zeros(),
+                        confirmations: 6,
+                    },
+                ),
+            ]),
+            ..Ldk::default()
+        };
+
+        let broadcast_ops = RefCell::new(Vec::new());
+        block_on(repair(
+            &kv,
+            |id, query| ldk.view(id, &query, ldk.fail_stopped),
+            |send_id, op_id| {
+                // Record must already hold the signed version before broadcast runs.
+                if send_id == unrecorded_id {
+                    let stored = decode(&raw(&memory, unrecorded_id)).unwrap();
+                    assert_eq!(stored.recorded, versions(&[1]));
+                    assert!(stored.attempt.built.is_some());
+                }
+                broadcast_ops.borrow_mut().push(op_id);
+                Ok(())
+            },
+        ))
+        .unwrap();
+        let mut broadcast_ops = broadcast_ops.into_inner();
+        broadcast_ops.sort_by_key(|op| op.payment_id.0);
+        assert_eq!(
+            broadcast_ops,
+            vec![direct_op(unrecorded_id, 0), direct_op(confirming_id, 0)]
+        );
+        assert_eq!(read(&kv, unrecorded_id).recorded, versions(&[1]));
+        assert!(kv.onchain_sends.open().contains(&unrecorded_id));
+        assert!(kv.onchain_sends.open().contains(&confirming_id));
+        assert!(!kv.onchain_sends.open().contains(&confirmed_id));
+
+        let (memory, kv) = store();
+        put(
+            &memory,
+            ID,
+            encode(&direct_send(0, 1, Recorded::Negotiating)),
+        );
+        block_on(async {
+            let held = kv.onchain_sends.lock(ID).await;
+            kv.onchain_sends.set_open(&held, true);
+        });
+        let live_ldk = Ldk {
+            prepared: HashMap::from([(direct_op(ID, 0), Ok(PreparedState::Found(prepared_tx(7))))]),
+            ..Ldk::default()
+        };
+        let oracle = live_ldk.oracle();
+        let events = block_on(handle_event_with(&kv, &sync_event(), &oracle)).unwrap();
+        assert_eq!(
+            events,
+            vec![OnchainSendEvent::Confirming {
+                id: ID,
+                txid: txid(7),
+            }]
+        );
+        assert_eq!(oracle.broadcasts(), vec![direct_op(ID, 0)]);
+        assert_eq!(read(&kv, ID).recorded, versions(&[7]));
+    }
+
+    #[test]
+    fn a_failed_record_write_does_not_broadcast_and_broadcast_error_keeps_signed() {
+        let fail_memory = Arc::new(Memory::default());
+        put(
+            &fail_memory,
+            ID,
+            encode(&direct_send(0, 1, Recorded::Negotiating)),
+        );
+        let fail_kv = interleaved(&fail_memory, 0);
+        let fail_ldk = Ldk {
+            prepared: HashMap::from([(direct_op(ID, 0), Ok(PreparedState::Found(prepared_tx(7))))]),
+            ..Ldk::default()
+        };
+        let broadcasts_after_write_err = RefCell::new(Vec::new());
+        assert!(matches!(
+            block_on(repair(
+                &fail_kv,
+                |id, query| fail_ldk.view(id, &query, fail_ldk.fail_stopped),
+                |_, op_id| {
+                    broadcasts_after_write_err.borrow_mut().push(op_id);
+                    Ok(())
+                },
+            )),
+            Err(SettleError::Kv(KvError::Io { .. }))
+        ));
+        assert_eq!(broadcasts_after_write_err.into_inner(), Vec::new());
+
+        let err_memory = Arc::new(Memory::default());
+        let (_, err_kv) = SharedStore::pair(PaginatedKVStoreSyncWrapper(Arc::clone(&err_memory)));
+        put(
+            &err_memory,
+            ID,
+            encode(&direct_send(0, 1, Recorded::Negotiating)),
+        );
+        assert!(matches!(
+            block_on(repair(
+                &err_kv,
+                |id, query| fail_ldk.view(id, &query, fail_ldk.fail_stopped),
+                |id, op_id| Err(SettleError::Broadcast {
+                    id,
+                    version: op_id.version,
+                    source: NodeError::PersistenceFailed,
+                }),
+            )),
+            Err(SettleError::Broadcast {
+                id,
+                version: 0,
+                source: NodeError::PersistenceFailed,
+            }) if id == ID
+        ));
+        assert_eq!(read(&err_kv, ID).recorded, versions(&[7]));
+    }
+
+    #[test]
+    fn late_splice_negotiated_on_unbuilt_direct_send_records_prepared_before_broadcasting() {
+        let (memory, kv) = store();
+        let mixed = OnchainSend {
+            replaced: vec![FIRST],
+            ..direct_send(0, 1, Recorded::Negotiating)
+        };
+        put(&memory, ID, encode(&mixed));
+        let ldk = Ldk {
+            channels: vec![channel(vec![candidate(FIRST, negotiated(5))])],
+            prepared: HashMap::from([(direct_op(ID, 0), Ok(PreparedState::Found(prepared_tx(7))))]),
+            rounds: vec![(FIRST, round(5, SIGNED))],
+            ..Ldk::default()
+        };
+        let oracle = ldk.oracle();
+        block_on(handle_event_with(
+            &kv,
+            &signed_event(Some(FIRST), 5),
+            &oracle,
+        ))
+        .unwrap();
+        let stored = read(&kv, ID);
+        assert_eq!(stored.recorded, versions(&[5, 7]));
+        assert_eq!(
+            stored.attempt.built,
+            Some(Built {
+                amount: Sat(50_000),
+                fee: Sat(700),
+            })
+        );
+        assert_eq!(oracle.broadcasts(), vec![direct_op(ID, 0)]);
+    }
+
+    #[test]
+    fn classify_startup_broadcast_passes_over_corrupt_or_missing_and_fails_on_store_errors() {
+        let op = direct_op(ID, 3);
+        assert!(classify_startup_broadcast(ID, op, Ok(txid(7))).is_ok());
+        assert!(
+            classify_startup_broadcast(ID, op, Err(NodeError::CorruptPreparedOnchainTx)).is_ok()
+        );
+        assert!(classify_startup_broadcast(ID, op, Err(NodeError::InvalidPaymentId)).is_ok());
+        assert!(matches!(
+            classify_startup_broadcast(ID, op, Err(NodeError::PersistenceFailed)),
+            Err(SettleError::Broadcast {
+                id,
+                version: 3,
+                source: NodeError::PersistenceFailed,
+            }) if id == ID
+        ));
+        assert!(matches!(
+            classify_startup_broadcast(ID, op, Err(NodeError::FailStopped)),
+            Err(SettleError::Broadcast {
+                id,
+                version: 3,
+                source: NodeError::FailStopped,
+            }) if id == ID
+        ));
+    }
+
+    #[test]
+    fn is_retry_covers_all_four_splice_and_direct_transition_pairs() {
+        let first_splice = send(Recorded::Negotiating);
+        assert!(!first_splice.is_retry());
+
+        let first_direct = direct_send(0, 1, Recorded::Negotiating);
+        assert!(!first_direct.is_retry());
+
+        let splice_to_splice = OnchainSend {
+            attempt: attempt(SECOND),
+            replaced: vec![FIRST],
+            ..send(Recorded::Negotiating)
+        };
+        assert!(splice_to_splice.is_retry());
+
+        let splice_to_direct = OnchainSend {
+            replaced: vec![FIRST],
+            ..direct_send(0, 1, Recorded::Negotiating)
+        };
+        assert!(splice_to_direct.is_retry());
+
+        let direct_to_direct = direct_send(1, 2, Recorded::Negotiating);
+        assert!(direct_to_direct.is_retry());
+
+        let direct_to_splice = OnchainSend {
+            next_direct_version: 1,
+            ..send(Recorded::Negotiating)
+        };
+        assert!(direct_to_splice.is_retry());
+    }
+
+    #[test]
+    fn negotiating_onchain_sends_and_other_scan_exclude_direct_attempts() {
+        let (memory, kv) = store();
+        let direct_id = id(1);
+        let splice_id = id(2);
+        put(
+            &memory,
+            direct_id,
+            encode(&direct_send(0, 1, Recorded::Negotiating)),
+        );
+        put(&memory, splice_id, encode(&unsigned(2)));
+        block_on(async {
+            for each in [direct_id, splice_id] {
+                let held = kv.onchain_sends.lock(each).await;
+                kv.onchain_sends.set_open(&held, true);
+            }
+        });
+
+        assert_eq!(
+            block_on(kv.negotiating_onchain_sends(None)).unwrap(),
+            vec![UserSpliceId(2)]
+        );
+
+        let ldk = Ldk {
+            fail_stopped: true,
+            pending: vec![UserSpliceId(2)],
+            ..Ldk::default()
+        };
+        assert_eq!(
+            block_on(kv.settle_other_negotiating_onchain_sends(None, &ldk.oracle())).unwrap(),
+            vec![UserSpliceId(2)]
+        );
+    }
+
     proptest! {
         #[test]
         fn every_record_decodes_to_the_send_it_was_encoded_from(send in any_send()) {
@@ -5953,18 +7441,36 @@ pub(crate) mod tests {
                 let before = known.clone();
                 let changed = match step {
                     Step::Begin(request, attempt, splices) => {
-                        let replaced = known.clone().into_replaced(ID, &request, &splices);
-                        replaced.ok().map(|replaced| OnchainSend {
-                            request,
-                            attempt,
-                            replaced,
-                            recorded: Recorded::Negotiating,
+                        let prior = known.clone().into_prior(ID, &request, &view_of(splices));
+                        prior.ok().map(|prior| {
+                            let (attempt, next_direct_version) = match attempt.kind {
+                                AttemptKind::Direct { .. } => {
+                                    let version = prior.next_direct_version;
+                                    (
+                                        Attempt {
+                                            kind: AttemptKind::Direct { version },
+                                            ..attempt
+                                        },
+                                        version + 1,
+                                    )
+                                }
+                                AttemptKind::SpliceOut(_) => (attempt, prior.next_direct_version),
+                            };
+                            OnchainSend {
+                                request,
+                                attempt,
+                                next_direct_version,
+                                replaced: prior.replaced,
+                                recorded: Recorded::Negotiating,
+                            }
                         })
                     }
                     Step::Built(splice, built) => known.clone().with_built(splice, built),
-                    Step::Settle(splices, ended) => {
-                        known.clone().settled(&splices, ended, Settle::AtStart)
-                    }
+                    Step::Settle(splices, ended) => known.clone().settled(
+                        &view_of(splices),
+                        ended.map(EndedAttempt::Splice),
+                        Settle::AtStart,
+                    ),
                     Step::Sign(splice, version, mut splices) => {
                         splices.listed.push(Round {
                             user_splice_id: Some(splice),
@@ -5996,7 +7502,10 @@ pub(crate) mod tests {
                 prop_assert_eq!(kept.len(), signed(&before).len());
                 prop_assert!(kept.is_sorted());
                 prop_assert!(known.replaced.starts_with(&before.replaced));
-                prop_assert!(known.holds(before.attempt.user_splice_id));
+                if let Some(before_splice) = before.current_user_splice_id() {
+                    prop_assert!(known.holds(before_splice));
+                }
+                prop_assert!(known.next_direct_version >= before.next_direct_version);
                 let is_signed = |send: &OnchainSend| matches!(send.recorded, Recorded::Signed(_));
                 prop_assert!(!is_signed(&before) || is_signed(&known));
             }

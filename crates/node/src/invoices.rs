@@ -15,6 +15,7 @@ use crate::Wallet;
 use crate::kv::{
     self, Capacity, InvoiceRecord, KvError, KvStore, OpenInvoice, parse_payment_hash_key,
 };
+use crate::onchain_sends::SettleError;
 use crate::receive::{LookupArrival, arrival_from_lookup};
 use crate::wait::FailedBack;
 
@@ -284,6 +285,8 @@ pub enum RepairError {
     EventHandled(#[source] NodeError),
     #[error(transparent)]
     Kv(KvError),
+    #[error("reconciling sends on chain during startup repair")]
+    OnchainSend(#[source] SettleError),
     #[error("reading the node's payments for invoice {payment_hash} during startup repair")]
     Payments {
         payment_hash: PaymentHash,

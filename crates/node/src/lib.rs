@@ -629,10 +629,17 @@ fn build_and_start<S: PaginatedKVStore + Send + Sync + 'static>(
         ))
         .map_err(|source| StartError::Repair(RepairError::Kv(source)))?;
     runtime
-        .block_on(onchain_sends::repair(&kv, |user_splice_ids| {
-            onchain_sends::splices_on_node(&node, user_splice_ids)
-        }))
-        .map_err(|source| StartError::Repair(RepairError::Kv(source)))?;
+        .block_on(onchain_sends::repair(
+            &kv,
+            |id, query| onchain_sends::send_view_on_node(&node, id, query),
+            |id, op_id| onchain_sends::broadcast_prepared_on_node(&node, id, op_id),
+        ))
+        .map_err(|source| {
+            StartError::Repair(match source {
+                SettleError::Kv(source) => RepairError::Kv(source),
+                source => RepairError::OnchainSend(source),
+            })
+        })?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|source| StartError::Repair(RepairError::Clock(source)))?;
@@ -3239,7 +3246,7 @@ mod tests {
 
         use crate::onchain_sends::tests::begin_unasked;
         use crate::onchain_sends::{
-            Attempt, OnchainSend, OnchainSendFailure, OnchainSendId, Recorded, Request,
+            Attempt, AttemptKind, OnchainSend, OnchainSendFailure, OnchainSendId, Recorded, Request,
         };
 
         let settings = Settings {
@@ -3298,9 +3305,10 @@ mod tests {
                 request,
                 attempt: Attempt {
                     estimate,
-                    user_splice_id,
+                    kind: AttemptKind::SpliceOut(user_splice_id),
                     built: None,
                 },
+                next_direct_version: 0,
                 replaced: Vec::new(),
                 recorded: Recorded::Failed(OnchainSendFailure::Interrupted),
             })
@@ -3310,7 +3318,7 @@ mod tests {
             read(kv::ONCHAIN_PAYMENTS_SECONDARY, &unreadable.to_string()),
             [0]
         );
-        assert_eq!(read(kv::META_SECONDARY, kv::SCHEMA_VERSION_KEY), schema(2));
+        assert_eq!(read(kv::META_SECONDARY, kv::SCHEMA_VERSION_KEY), schema(3));
     }
 
     #[test]

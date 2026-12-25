@@ -41,7 +41,7 @@ pub(crate) const SCHEMA_VERSION_KEY: &str = "schema_version";
 pub(crate) const MIGRATION_KEY: &str = "migration";
 
 pub(crate) const RECORD_VERSION: u8 = 1;
-pub(crate) const SCHEMA_VERSION: u32 = 2;
+pub(crate) const SCHEMA_VERSION: u32 = 3;
 /// The version of an `open_invoices` record whose invoice the wallet bought capacity for.
 pub(crate) const BOUGHT_OPEN_INVOICE_VERSION: u8 = 2;
 
@@ -1042,6 +1042,8 @@ pub(crate) fn decode_send_failure(bytes: &[u8]) -> Result<Reason, RecordDecodeEr
 pub enum RecordDecodeError {
     #[error("record holds no valid BOLT11 invoice")]
     CorruptInvoice(#[source] Box<ParseOrSemanticError>),
+    #[error("record holds a built direct attempt that is not signed")]
+    DirectBuiltWithoutSigned,
     #[error("record is empty")]
     Empty,
     #[error("record fee rate {sat_per_kwu} sat/kWu is below LDK's 253 sat/kWu floor")]
@@ -1052,6 +1054,8 @@ pub enum RecordDecodeError {
     InvalidAmount(#[source] NotExactAmount),
     #[error("record contribution flag {tag} is invalid (expected 0 or 1)")]
     InvalidContributionTag { tag: u8 },
+    #[error("record direct attempt version {version} is not below next_direct_version {next}")]
+    InvalidDirectVersion { next: u32, version: u32 },
     #[error("record failure flag {tag} is invalid (expected 0 or 1)")]
     InvalidFailureTag { tag: u8 },
     #[error("record holds no valid fee rate")]
@@ -1392,7 +1396,7 @@ fn verify_existing_schema(
         });
     }
     if let Some(marker) = migration {
-        // No build writes one: the step from 1 to 2 rewrites no record (spec 04).
+        // No build writes one: steps 1 to 3 rewrite no record (spec 04).
         return Err(KvError::UnexpectedMigration {
             current: found.version,
             from: marker.from_version,
@@ -1691,40 +1695,42 @@ mod tests {
     }
 
     #[test]
-    fn a_store_on_schema_1_advances_to_2_keeping_its_records() {
-        let memory = Arc::new(Memory::default());
-        let kv = kv_with(Arc::clone(&memory));
-        let hash = PaymentHash([7; 32]);
-        let deadline = Duration::from_secs(1_700_000_000);
-        memory
-            .write(PRIMARY, META_SECONDARY, SCHEMA_VERSION_KEY, schema(1))
-            .unwrap();
-        block_on(kv.write_open_invoice(hash, deadline, Capacity::Bought)).unwrap();
+    fn a_store_on_schema_1_or_2_advances_to_3_keeping_its_records() {
+        for initial in [1_u32, 2] {
+            let memory = Arc::new(Memory::default());
+            let kv = kv_with(Arc::clone(&memory));
+            let hash = PaymentHash([7; 32]);
+            let deadline = Duration::from_secs(1_700_000_000);
+            memory
+                .write(PRIMARY, META_SECONDARY, SCHEMA_VERSION_KEY, schema(initial))
+                .unwrap();
+            block_on(kv.write_open_invoice(hash, deadline, Capacity::Bought)).unwrap();
 
-        for _ in 0..2 {
-            block_on(init_schema(&kv, Network::Regtest, true)).unwrap();
+            for _ in 0..2 {
+                block_on(init_schema(&kv, Network::Regtest, true)).unwrap();
+                assert_eq!(
+                    memory
+                        .read(PRIMARY, META_SECONDARY, SCHEMA_VERSION_KEY)
+                        .unwrap(),
+                    schema(3)
+                );
+                assert_eq!(
+                    memory.list(PRIMARY, META_SECONDARY).unwrap(),
+                    [SCHEMA_VERSION_KEY]
+                );
+            }
             assert_eq!(
-                memory
-                    .read(PRIMARY, META_SECONDARY, SCHEMA_VERSION_KEY)
-                    .unwrap(),
-                schema(2)
-            );
-            assert_eq!(
-                memory.list(PRIMARY, META_SECONDARY).unwrap(),
-                [SCHEMA_VERSION_KEY]
+                block_on(kv.read_open_invoice(hash)).unwrap(),
+                Some(OpenInvoice {
+                    deadline,
+                    capacity: Capacity::Bought
+                })
             );
         }
-        assert_eq!(
-            block_on(kv.read_open_invoice(hash)).unwrap(),
-            Some(OpenInvoice {
-                deadline,
-                capacity: Capacity::Bought
-            })
-        );
     }
 
     #[test]
-    fn a_fresh_store_names_schema_2_in_the_form_a_build_on_1_reads_and_refuses() {
+    fn a_fresh_store_names_schema_3_in_the_form_a_build_on_2_reads_and_refuses() {
         let memory = Arc::new(Memory::default());
         let kv = kv_with(Arc::clone(&memory));
         block_on(init_schema(&kv, Network::Regtest, false)).unwrap();
@@ -1732,7 +1738,7 @@ mod tests {
             memory
                 .read(PRIMARY, META_SECONDARY, SCHEMA_VERSION_KEY)
                 .unwrap(),
-            [&[1, 0, 0, 0, 2], b"regtest".as_slice()].concat()
+            [&[1, 0, 0, 0, 3], b"regtest".as_slice()].concat()
         );
     }
 
@@ -1879,7 +1885,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             block_on(init_schema(&kv, Network::Regtest, true)),
-            Err(KvError::NewerSchema { found: 3, known: 2 })
+            Err(KvError::NewerSchema { found: 4, known: 3 })
         ));
     }
 
@@ -1903,8 +1909,8 @@ mod tests {
             block_on(init_schema(&kv, Network::Regtest, false)),
             Err(KvError::NewerMigration {
                 from: 1,
-                to: 3,
-                known: 2
+                to: 4,
+                known: 3
             })
         ));
 
@@ -1942,8 +1948,8 @@ mod tests {
                 META_SECONDARY,
                 MIGRATION_KEY,
                 MigrationMarker {
-                    from_version: 1,
-                    to_version: 2,
+                    from_version: 2,
+                    to_version: 3,
                 }
                 .encode(),
             )
@@ -1952,9 +1958,9 @@ mod tests {
         assert!(matches!(
             block_on(init_schema(&kv, Network::Regtest, true)),
             Err(KvError::UnexpectedMigration {
-                current: 2,
-                from: 1,
-                to: 2
+                current: 3,
+                from: 2,
+                to: 3
             })
         ));
     }

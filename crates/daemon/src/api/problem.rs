@@ -1125,7 +1125,10 @@ fn onchain_send_problem(reason: &OnchainSendReason) -> WalletProblem {
     };
     let settle = |source: &SettleError| match source {
         SettleError::Ask { source, .. } => unfinished(source),
-        SettleError::Kv(_) => WalletProblem::RecordFailed,
+        SettleError::Broadcast { .. }
+        | SettleError::CorruptPrepared { .. }
+        | SettleError::Kv(_)
+        | SettleError::Prepared { .. } => WalletProblem::RecordFailed,
     };
     match reason {
         OnchainSendReason::BuiltUnrecorded(_) | OnchainSendReason::Unrecorded(_) => {

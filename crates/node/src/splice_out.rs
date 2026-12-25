@@ -9,7 +9,9 @@ use std::time::Duration;
 use ldk_node::bitcoin::address::{NetworkUnchecked, ParseError};
 use ldk_node::bitcoin::secp256k1::PublicKey;
 use ldk_node::bitcoin::{self, Address, Txid};
-use ldk_node::{ChannelDetails, FailStop, Node, NodeError, SpliceContribution, UserSpliceId};
+use ldk_node::{
+    ChannelDetails, FailStop, Node, NodeError, OnchainOperationId, SpliceContribution, UserSpliceId,
+};
 use tender_core::amount::Sat;
 use tender_core::error::ErrorKind;
 use tender_core::fee_rate::{FeeRate, MaxOnchainFeeRate, ResolvedRate};
@@ -23,8 +25,8 @@ use tokio::time::Instant;
 use crate::channels::{ChannelState, closing};
 use crate::kv::{KvError, KvStore, SpliceInRecordState};
 use crate::onchain_sends::{
-    Answered, OnchainPayment, OnchainSendId, OtherSends, Request, SettleError, Splices,
-    ask_blocking, has_unrounded_send, splices_on_node,
+    OnchainPayment, OnchainSendId, OtherSends, Request, SendOracle, SendQuery, SendView,
+    SettleError, broadcast_prepared_best_effort, has_unrounded_send, send_view_on_node,
 };
 use crate::pay::Attempt;
 use crate::receive::SLOT_WAIT;
@@ -177,7 +179,10 @@ fn unfinished(error: &JoinError) -> ErrorKind {
 fn unsettled(error: &SettleError) -> ErrorKind {
     match error {
         SettleError::Ask { source, .. } => unfinished(source),
-        SettleError::Kv(_) => ErrorKind::Internal,
+        SettleError::Broadcast { .. }
+        | SettleError::CorruptPrepared { .. }
+        | SettleError::Kv(_)
+        | SettleError::Prepared { .. } => ErrorKind::Internal,
     }
 }
 
@@ -293,7 +298,8 @@ pub(crate) trait SpliceOutNode: Clone + Send + Sync + 'static {
         splice: &SpliceOut,
         user_splice_id: UserSpliceId,
     ) -> Result<SpliceContribution, NodeError>;
-    fn splices(&self, user_splice_ids: Vec<UserSpliceId>) -> Splices;
+    fn send_view(&self, id: OnchainSendId, query: SendQuery) -> Result<SendView, SettleError>;
+    fn broadcast_prepared(&self, id: OnchainSendId, op_id: OnchainOperationId);
 }
 
 #[derive(Clone)]
@@ -370,8 +376,12 @@ impl SpliceOutNode for LspNode {
         }
     }
 
-    fn splices(&self, user_splice_ids: Vec<UserSpliceId>) -> Splices {
-        splices_on_node(&self.node, user_splice_ids)
+    fn send_view(&self, id: OnchainSendId, query: SendQuery) -> Result<SendView, SettleError> {
+        send_view_on_node(&self.node, id, query)
+    }
+
+    fn broadcast_prepared(&self, id: OnchainSendId, op_id: OnchainOperationId) {
+        broadcast_prepared_best_effort(&self.node, id, op_id);
     }
 }
 
@@ -384,12 +394,36 @@ pub(crate) async fn blocking<N: SpliceOutNode, T: Send + 'static>(
     Handle::current().spawn_blocking(move || call(&node)).await
 }
 
-/// Asks `node` about the splices of a send.
-pub(crate) fn asking<N: SpliceOutNode>(
-    node: &N,
-) -> impl Fn(OnchainSendId, Vec<UserSpliceId>) -> Answered + use<N> {
-    let node = node.clone();
-    ask_blocking(move |user_splice_ids| node.splices(user_splice_ids))
+/// `SendOracle` backed by a [`SpliceOutNode`], offloading blocking calls onto the blocking pool.
+pub(crate) struct SpliceOutOracle<N>(N);
+
+pub(crate) fn oracle<N: SpliceOutNode>(node: &N) -> SpliceOutOracle<N> {
+    SpliceOutOracle(node.clone())
+}
+
+impl<N: SpliceOutNode> SendOracle for SpliceOutOracle<N> {
+    type Error = SettleError;
+
+    async fn ask(&self, id: OnchainSendId, query: SendQuery) -> Result<SendView, SettleError> {
+        blocking(&self.0, move |node| node.send_view(id, query))
+            .await
+            .map_err(|source| SettleError::Ask { id, source })?
+    }
+
+    async fn broadcast_prepared(
+        &self,
+        id: OnchainSendId,
+        op_id: OnchainOperationId,
+    ) -> Result<(), SettleError> {
+        if let Err(source) = blocking(&self.0, move |node| node.broadcast_prepared(id, op_id)).await
+        {
+            log::warn!(
+                "rebroadcasting prepared direct send {id} (version {}): task did not finish: {source}",
+                op_id.version
+            );
+        }
+        Ok(())
+    }
 }
 
 /// Why the node has fail-stopped, if that is why it answered `error`.
@@ -513,7 +547,7 @@ impl<N: SpliceOutNode> Sender<N> {
             duplicate,
             negotiating: sends,
         } = kv
-            .settle_and_check_other_onchain_sends(Some(id), match_request, asking(&node))
+            .settle_and_check_other_onchain_sends(Some(id), match_request, &oracle(&node))
             .await
             .map_err(|source| OnchainSendError::new(id, OnchainSendReason::Unread(source)))?;
         if let Some(existing) = duplicate {
@@ -668,7 +702,7 @@ impl Wallet {
         id: OnchainSendId,
     ) -> Result<Option<OnchainPayment>, OnchainSendError> {
         let Sender { kv, node, .. } = self.sender();
-        let task = async move { kv.onchain_payment(id, asking(&node)).await };
+        let task = async move { kv.onchain_payment(id, &oracle(&node)).await };
         self.runtime
             .spawn(task)
             .await
@@ -708,7 +742,7 @@ pub(crate) mod tests {
         keeping_failed, negotiated, patience, read, repair_by, request, round, signed_event, store,
     };
     use crate::onchain_sends::{
-        Attempt, OnchainSend, OnchainSendFailure, OnchainSendState, Recorded,
+        Attempt, AttemptKind, OnchainSend, OnchainSendFailure, OnchainSendState, Recorded,
     };
     use crate::pay::Attempt as SendAttempt;
     use crate::slot::Starts;
@@ -853,9 +887,12 @@ pub(crate) mod tests {
             }
         }
 
-        fn splices(&self, user_splice_ids: Vec<UserSpliceId>) -> Splices {
-            self.fake().ldk.splices(&user_splice_ids)
+        fn send_view(&self, id: OnchainSendId, query: SendQuery) -> Result<SendView, SettleError> {
+            let fake = self.fake();
+            fake.ldk.view(id, &query, fake.fail_stop.is_some())
         }
+
+        fn broadcast_prepared(&self, _id: OnchainSendId, _op_id: OnchainOperationId) {}
     }
 
     fn sender(kv: &KvStore, node: &FakeNode) -> Sender<FakeNode> {
@@ -1036,9 +1073,10 @@ pub(crate) mod tests {
                     request: asked.clone(),
                     attempt: Attempt {
                         estimate: ESTIMATE,
-                        user_splice_id,
+                        kind: AttemptKind::SpliceOut(user_splice_id),
                         built: recorded.attempt.built,
                     },
+                    next_direct_version: 0,
                     replaced: Vec::new(),
                     recorded: Recorded::Negotiating,
                 }
@@ -1051,11 +1089,11 @@ pub(crate) mod tests {
                 (ID, &asked.address, asked.amount)
             );
             assert_eq!(payment.state, OnchainSendState::Negotiating);
-            let shown = block_on(kv.onchain_payment(ID, asking(&node))).unwrap();
+            let shown = block_on(kv.onchain_payment(ID, &oracle(&node))).unwrap();
             assert_eq!(shown, Some(payment));
         }
         let (_, kv) = store();
-        let none = block_on(kv.onchain_payment(ID, asking(&FakeNode::usable())));
+        let none = block_on(kv.onchain_payment(ID, &oracle(&FakeNode::usable())));
         assert_eq!(none.unwrap(), None);
     }
 
@@ -1161,8 +1199,8 @@ pub(crate) mod tests {
         );
         assert_eq!(payment.amount, Amount::All);
         assert_eq!(payment.built_amount, Some(Sat(50_000)));
-        assert_eq!(read(&kv, ID).attempt.user_splice_id, user_splice_id);
-        let shown = block_on(kv.onchain_payment(ID, asking(&node))).unwrap();
+        assert_eq!(read(&kv, ID).current_user_splice_id(), Some(user_splice_id));
+        let shown = block_on(kv.onchain_payment(ID, &oracle(&node))).unwrap();
         assert_eq!(shown, Some(payment));
 
         let (_, refused_kv) = store();
@@ -1355,7 +1393,7 @@ pub(crate) mod tests {
         let ids: Vec<_> = node.asked().into_iter().map(|(_, id)| id).collect();
         let retried = read(&kv, ID);
         assert_eq!(retried.replaced, ids[..2]);
-        assert_eq!(retried.attempt.user_splice_id, ids[2]);
+        assert_eq!(retried.current_user_splice_id(), Some(ids[2]));
     }
 
     #[test]
@@ -1546,7 +1584,7 @@ pub(crate) mod tests {
             let asked = node.asked();
             assert_eq!(asked.len(), usize::from(recorded.is_some()));
             if let Some(send) = recorded {
-                assert_eq!(send.attempt.user_splice_id, asked[0].1);
+                assert_eq!(send.current_user_splice_id(), Some(asked[0].1));
                 assert!(send.attempt.built.is_some());
             }
             went[asked.len()] += 1;
@@ -1617,8 +1655,8 @@ pub(crate) mod tests {
             let known = block_on(kv.onchain_send(ID)).unwrap();
             if let Some((_, asked)) = node.asked().last() {
                 assert_eq!(
-                    known.as_ref().unwrap().attempt.user_splice_id,
-                    *asked,
+                    known.as_ref().unwrap().current_user_splice_id(),
+                    Some(*asked),
                     "{case}"
                 );
             }
@@ -1697,7 +1735,8 @@ pub(crate) mod tests {
                 let mut starts = Starts::new(slot.clone());
                 assert!(starts.try_start().is_none());
                 // LDK has nothing of the attempt yet, so settling it now would fail it.
-                let mut read = pin!(kv.onchain_payment(ID, asking(&node)));
+                let node_oracle = oracle(&node);
+                let mut read = pin!(kv.onchain_payment(ID, &node_oracle));
                 assert!(within_polls(1, read.as_mut()).await.is_none());
                 open.send(()).unwrap();
                 let shown = read.await.unwrap().unwrap();
@@ -1733,7 +1772,8 @@ pub(crate) mod tests {
             drop(buying);
             let mut sending = pin!(send_on(&kv, &node, &slot, ID, request()));
             assert!(within_polls(1, sending.as_mut()).await.is_none());
-            let read = kv.onchain_payment(ID, asking(&node));
+            let node_oracle = oracle(&node);
+            let read = kv.onchain_payment(ID, &node_oracle);
             assert_eq!(within_polls(1, read).await.unwrap().unwrap(), None);
             drop(starts.queued().await);
             sending.await.unwrap();

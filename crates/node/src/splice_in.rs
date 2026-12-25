@@ -31,7 +31,7 @@ use crate::invoices::bought_open;
 use crate::kv::{
     self, KvError, KvStore, RecordedContribution, SpliceInRecord, SpliceInRecordState,
 };
-use crate::onchain_sends::{SettleError, ask_blocking, has_unrounded_send, splices_on_node};
+use crate::onchain_sends::{SettleError, has_unrounded_send, node_oracle};
 use crate::slot::{SpliceSlot, Starting, Starts};
 
 /// Why a splice-in failed.
@@ -613,12 +613,8 @@ async fn snapshot(
     kv: &KvStore,
     lsp: PublicKey,
 ) -> Result<NodeSnapshot, SpliceInError> {
-    let node_for_ask = Arc::clone(node);
     let negotiating_sends = kv
-        .settle_other_negotiating_onchain_sends(
-            None,
-            ask_blocking(move |ids| splices_on_node(&node_for_ask, ids)),
-        )
+        .settle_other_negotiating_onchain_sends(None, &node_oracle(node))
         .await
         .map_err(SpliceInError::SettleOnchainSends)?;
     let node = Arc::clone(node);

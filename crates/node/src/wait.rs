@@ -16,7 +16,6 @@ use ldk_node::lightning_types::payment::PaymentHash;
 use ldk_node::payment::{ConfirmationStatus, FailureProvenance, PaymentDirection, UnspentOutput};
 use ldk_node::{
     ChannelDetails, Event, Node, NodeError, OnchainSyncedTx, PaymentReceiveFailureReason,
-    UserSpliceId,
 };
 use tender_core::amount::{Msat, NotMsat};
 use tender_core::error::ErrorKind;
@@ -33,7 +32,7 @@ use crate::invoices::{
 };
 use crate::kv::{self, KvError, KvStore};
 use crate::onchain_sends::{
-    self, OnchainSendEvent, OnchainSendFailure, OnchainSendId, SettleError, Splices,
+    self, OnchainSendEvent, OnchainSendFailure, OnchainSendId, SendQuery, SendView, SettleError,
 };
 use crate::pay::Reason;
 use crate::slot::SpliceSlot;
@@ -648,7 +647,7 @@ fn replay_queued_events_with(
     mut next_event: impl FnMut() -> Option<Event>,
     mut event_handled: impl FnMut() -> Result<(), NodeError>,
     mut failure: impl FnMut(PaymentHash) -> Result<Option<FailureProvenance>, NodeError>,
-    splices: impl Fn(Vec<UserSpliceId>) -> Splices,
+    ask: impl Fn(OnchainSendId, SendQuery) -> Result<SendView, SettleError>,
 ) -> Result<(), RepairError> {
     while let Some(event) = next_event() {
         if let Some(wallet_event) = translate(&event) {
@@ -666,8 +665,11 @@ fn replay_queued_events_with(
                 .map_err(RepairError::Kv)?;
         }
         runtime
-            .block_on(onchain_sends::replay_event(kv, &event, &splices))
-            .map_err(RepairError::Kv)?;
+            .block_on(onchain_sends::replay_event(kv, &event, &ask))
+            .map_err(|source| match source {
+                SettleError::Kv(source) => RepairError::Kv(source),
+                source => RepairError::OnchainSend(source),
+            })?;
         runtime
             .block_on(splice_in::replay_event(kv, channels, &event))
             .map_err(RepairError::Kv)?;
@@ -690,7 +692,7 @@ pub(crate) fn replay_queued_events(
         || node.next_event(),
         || node.event_handled(),
         |payment_hash| send_failure(node, payment_hash),
-        |user_splice_ids| onchain_sends::splices_on_node(node, user_splice_ids),
+        |id, query| onchain_sends::send_view_on_node(node, id, query),
     )
 }
 
@@ -1018,8 +1020,12 @@ mod tests {
         Ok(Some(FailureProvenance::Legacy))
     }
 
-    fn no_splices(_: Vec<UserSpliceId>) -> Splices {
-        Splices::default()
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "matches replay_queued_events_with's ask callback"
+    )]
+    fn no_splices(_: OnchainSendId, _: SendQuery) -> Result<SendView, SettleError> {
+        Ok(SendView::default())
     }
 
     #[test]

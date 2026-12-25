@@ -713,10 +713,12 @@ Rust `std` from `rustc 1.99.1` (`58cf8f9c3`, 2026-10-13).
     (carrying `emitted_claim_ids` at odd TLV `1_000_001` with no extra
     namespace), `inbound_payments_by_hash` (`""`, `meta`),
     `pending_payments`, `outbound_reservations`, `outbound_tombstones`,
-    `channel_tx_facts`, `splice_watch` (`""`,
-    `settled`), `forwarded_payments` (`details`, `replay_markers`,
-    `channel_stats`, `channel_pair_stats`), `lsps2_leases`,
-    `lsps2_cache_targets`, `bdk_wallet`, `static_invoices`.
+    `channel_tx_facts`, `splice_watch` (`""`, `settled`),
+    `forwarded_payments` (`details`, `replay_markers`, `channel_stats`,
+    `channel_pair_stats`), `lsps2_leases`, `lsps2_cache_targets`,
+    `bdk_wallet`, `static_invoices`. Later fork revisions added
+    `input_owners` (`45974b5`, 2026-12-23) and `prepared_onchain_txs`
+    (`815c1c3`, 2026-12-25; `src/io/mod.rs`).
   - rust-lightning `8653ce2e1` (re-verified at `9eddac4ff`, 2026-12-20;
     `lightning/src/util/persist.rs:58-121`;
     `lightning-liquidity/src/persist.rs:31`): `""` (`manager`, `network_graph`,

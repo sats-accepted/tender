@@ -1498,6 +1498,18 @@ read on 2026-11-22 or later say so.
   record, and `TestSyncStore`, which only tests run, finishes a change it has
   begun. Nothing serialized changes. The LSP's LDK Server stays on `8902f23` on
   rust-lightning `8653ce2e1`.
+- On 2026-12-25 the wallet moved to LDK Node `815c1c3`, on the same branch and
+  rust-lightning `b050555cf`: `66690f5` plus one commit (`815c1c3`; spec 03,
+  Evidence; spec 04, Evidence). `OnchainPayment` gains
+  `prepare_send_to_address`, `prepare_send_all_to_address`,
+  `prepared_onchain_tx`, `broadcast_prepared_onchain_tx` and
+  `best_block_height`, keyed by `OnchainOperationId` in the new
+  `prepared_onchain_txs` KV namespace (fork-private TLV tags `1_000_002` up and
+  amount enum variants `253` and `254`), `FailStopOperation` gains
+  `PreparedOnchainTxWrite` and `PreparedOnchainTxPersist`, `Error` gains
+  `CorruptPreparedOnchainTx` and `PreparedOnchainTxMismatch`, and direct sends
+  and RBF bumps re-check the fail-stop under the wallet persister lock. The
+  LSP's LDK Server stays on `8902f23` on rust-lightning `8653ce2e1`.
 - RUSTSEC-2026-0543 (2026-09-14, informational "unmaintained", no patched
   version; chronotope/chrono#1768) marks every chrono release unmaintained,
   with jiff and time as alternatives. The wallet does not depend on chrono:
@@ -1900,7 +1912,7 @@ read on 2026-11-22 or later say so.
   feerate would bring back the disagreement this spec rejects. Settled by an
   LDK Node hook that refuses an inbound channel by type, or a check once the
   channel exists and what the wallet does on a mismatch.
-- **Leaving the forks.** The wallet runs the fork's LDK Node `66690f5` on
+- **Leaving the forks.** The wallet runs the fork's LDK Node `815c1c3` on
   rust-lightning `b050555cf` and the LSP its `8902f23` on rust-lightning
   `8653ce2e1` (both on branch `wallet-0.3`), through LDK Server `3c4a656`; the
   wallet also takes esplora-client and bdk_esplora from forks (Evidence).
@@ -1950,7 +1962,11 @@ read on 2026-11-22 or later say so.
   reported once it is saved, one request per splice-out round, signed only for
   the request on record,
   `Node::inbound_payment_by_hash` and its pre-`claim_funds` barrier,
-  `OnchainPayment::{list_unspent, tx_status, max_send_amount}`,
+  `OnchainPayment::{list_unspent, tx_status, max_send_amount, best_block_height,
+  prepare_send_to_address, prepare_send_all_to_address, prepared_onchain_tx,
+  broadcast_prepared_onchain_tx}`, the `prepared_onchain_txs` KV namespace
+  (fork TLVs `1_000_002` up and amount variants `253` and `254`) with
+  `FailStopOperation::{PreparedOnchainTxWrite, PreparedOnchainTxPersist}`,
   `UnspentOutput::is_internal`, `Event::OnchainWalletSynced` (`txs` at odd
   TLV 5), broadcast-time `self_role` provenance facts, and
   `min_confirmations` on direct sends, and

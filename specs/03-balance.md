@@ -1592,6 +1592,38 @@ whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
     way is now that LDK has persisted the failure, which
     `SpliceNegotiationFailed` tells, or that a spend of the round's funding is
     `ANTI_REORG_DELAY` deep (`src/lib.rs:3104-3110`).
+- Read on 2026-12-25 at LDK Node `815c1c3`:
+  - `OnchainPayment::{prepare_send_to_address, prepare_send_all_to_address,
+    prepared_onchain_tx, broadcast_prepared_onchain_tx, best_block_height}`
+    (`src/payment/onchain.rs`) implement prepare-persist-broadcast for direct
+    on-chain sends keyed by `OnchainOperationId { payment_id, version }` in the
+    `prepared_onchain_txs` namespace (`src/io/mod.rs`, `src/wallet/prepared_tx.rs`,
+    fork-private TLVs `1_000_002+` and enum tags `253+`).
+  - `prepare_send_to_address` and `prepare_send_all_to_address` (draining
+    without anchor reserves) select inputs and sign the transaction, then
+    persist `PreparedOnchainTxRecord` armed with
+    `FailStopOperation::PreparedOnchainTxWrite` before applying the
+    transaction to BDK or persisting its changeset, then apply the transaction
+    to BDK and ensure both `payments/<pid>` and `pending_payments/<pid>` exist
+    under one `FailStopOperation::PreparedOnchainTxPersist` guard. Persisting
+    the prepared record and payment entries commits the send: a later
+    chain-tip update can rebroadcast it, and it cannot be cancelled.
+    Re-calling with the same `op_id` and matching normalized request
+    (`Option<FeeRate>` compared, not the moving estimate) is idempotent;
+    changed parameters return `Error::PreparedOnchainTxMismatch`, explicit
+    rates below 253 sat/kWu fail with `Error::InvalidFeeRate`, and undecodable
+    records return `Error::CorruptPreparedOnchainTx` distinct from
+    `Error::PersistenceFailed`.
+  - `prepared_onchain_tx` is callable before `Node::start` and after a
+    fail-stop; `broadcast_prepared_onchain_tx` is callable before `Node::start`
+    for startup recovery, re-applies missing/evicted transactions subject to
+    `restore_evicted_sends`'s conflict and missing-parent checks (inserting raw
+    transactions without `seen_ats` when conflicted), and when the transaction
+    is neither confirmed, conflicted, nor blocked by a conflict or missing
+    parent, ensures payment/tracker records exist and queues broadcast
+    (otherwise it skips writing payment records and broadcasting while still
+    returning `Ok(txid)`). Both `send_to_address` and `bump_fee_rbf` re-check
+    `fail_stop.admit()` under the `persister` lock.
 - Read on 2026-12-24 at rust-lightning `b050555cf` and LDK Node `5bad9b7`,
   on a round the LSP starts over the wallet's splice-out:
   - On `tx_init_rbf` the receiver puts its own contribution in the new round:

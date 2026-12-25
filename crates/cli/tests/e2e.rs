@@ -1375,11 +1375,11 @@ fn a_channel_the_lsp_force_closes_is_uncounted_then_its_sweep_is_pending_coins()
             .any(|part| matches!(part, tender_api::PendingPart::Unconfirmed { .. }))
     })?;
     project.mine(1)?;
-    let coins = balance_once(&wallet, OWNED_MSAT, "the sweep's coins", |balance| {
+    let coins = balance_once(&wallet, OWNED_MSAT, "the sweep's coins alone", |balance| {
         matches!(
             balance.pending.as_slice(),
             [tender_api::PendingPart::NoChannel { .. }]
-        )
+        ) && !balance.uncounted
     })?;
     assert_eq!(coins.spendable_msat.0.0, 0);
     assert!(
@@ -3687,7 +3687,7 @@ fn a_direct_send_is_refused_while_a_force_close_is_unresolved() -> Result<(), Bo
         "the sweep confirmed while still tracked by OutputSweeper",
         |b| {
             b.spendable_msat.0.0 == 0
-                && b.uncounted
+                && !b.uncounted
                 && b.pending_msat.0.0 >= OWNED_MSAT + DEPOSIT_MSAT - MAX_SWEEP_FEE_MSAT
                 && matches!(
                     b.pending.as_slice(),

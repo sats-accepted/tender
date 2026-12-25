@@ -368,11 +368,13 @@ expires.
 - A closed channel's funds move from its monitor to LDK's sweeper to the
   on-chain wallet, and no one call reads all three. The wallet prefers
   missing funds for one read to counting them twice:
-  - It reads the channels, the on-chain coins, the monitors, the sweeper, the
-    best block and the channels again, in that order. A splice-in that starts
-    in between locks its coins, then appears on its channel, so coins read
-    before the channels would be counted as coins and again as a splice-in.
-    Coins that reach the on-chain wallet after it is read are missed.
+  - It reads the channels, which sweeps the on-chain wallet has confirmed, the
+    on-chain coins, the monitors, the sweeper, the best block and the channels
+    again, in that order. A splice-in that starts in between locks its coins,
+    then appears on its channel, so coins read before the channels would be
+    counted as coins and again as a splice-in. Coins that reach the on-chain
+    wallet after it is read are missed. A sweep whose confirmation were read
+    after the coins could be taken as counted without being among them.
   - An output can be in both the monitor and the sweeper: it moves between
     their reads, or a crash follows its release. LDK persists the two and the
     best block apart, so a restart can load a monitor and a best block from
@@ -471,8 +473,12 @@ expires.
     commitment not yet six blocks deep, a payment that was on the channel, an
     output of the wallet's that the monitor lists at or past its
     `unlock_height` or while the sweeper lists anything of the same channel,
-    and a sweep whose transaction is built or whose channel is
-    unknown. The on-chain wallet may already list the same coins;
+    a sweep whose transaction is built, until the on-chain wallet has that
+    transaction confirmed, and one not built whose channel is unknown. The
+    on-chain wallet may already list the same coins. A transaction of the
+    LSP's that spends the output instead pays the wallet nothing, so the
+    on-chain wallet never has it, and the flag stays until LDK stops tracking
+    the output (Failure Modes);
   - a channel that changed across every read;
   - a send in flight on an open channel whose record says it failed, is
     missing or cannot be read, or that LDK reports in a state it does not
@@ -942,7 +948,7 @@ can already read the deposit and raise its `splice_in_held` or
 | A sibling round, a fee bump or the LSP's own splice, replaces a signed splice round and locks (known limitation) | Coins of the replaced round that the winner does not spend stay locked until the winner is 6 blocks deep, about an hour. Until then they are missing from `pending`, with `uncounted` true while no other splice-in is in progress (row below). LDK Node keeps their lock to LDK's reorg depth (`ANTI_REORG_DELAY`, 6): the replaced round carries this node's signatures, and a one-block reorg can let it confirm instead, so releasing the coins earlier could double-spend them | The wallet's, on chain |
 | The wallet's splice locks at one confirmation, a reorg removes it and LDK closes the channel, and a fee-bump round that spends none of its coins, or another spend of the old funding, confirms instead (known limitation) | The coins only its rounds spent, the dead splice's and every losing fee bump's, stay locked, missing from `pending`, with `uncounted` true while no other splice-in is in progress (row below); nothing releases them. LDK Node keeps a signed round's coins until a confirmed transaction spends one of them, since releasing them while a round can still confirm could double-spend them, and here none ever does | The wallet's, on chain, unspent |
 | The LSP fails the wallet's splice after sending its `commitment_signed` | LDK closes the channel (LDK `channel.rs:2122-2138`, a `tx_abort` once the peer's `commitment_signed` is in). The splice's coins stay locked, missing from `pending`, with `uncounted` true while no other splice-in is in progress (row below), until the close is 6 blocks deep: the round may already carry this node's signatures, and LDK keeps such inputs reserved until then (LDK `channel.rs:7952-7954`, "Committed funding remains reserved until the closing transaction has enough confirmations") | The wallet's, on chain, if the close confirms on the old funding; if the LSP broadcasts the splice after the close and it confirms, they are in the closed channel's new funding, which LDK's monitor adopts once it is 6 blocks deep |
-| Coins stay locked by a dead round (rows above) while another splice-in is in progress (known limitation) | While the later splice-in is negotiating with no LDK candidate yet, the locked coins are counted in `pending` as part of it; once it has a candidate, they are in neither number and `uncounted` is false. The balance flags these coins only while no splice-in candidate is live (`crates/node/src/balance.rs:461-506`) | The wallet's, on chain |
+| Coins stay locked by a dead round (rows above) while another splice-in is in progress (known limitation) | While the later splice-in is negotiating with no LDK candidate yet, the locked coins are counted in `pending` as part of it; once it has a candidate, they are in neither number and `uncounted` is false. The balance flags these coins only while no splice-in candidate is live (`crates/node/src/balance.rs`, `locked_coins`) | The wallet's, on chain |
 | The daemon restarts while a splice-in or send is negotiated | Once LDK reports nothing pending for the `id` across its channels and queued events, and for a send LDK Node has no round that may still confirm, a send is `failed` with `interrupted` (with LDK's reason if LDK Node had queued its failure) and a splice-in removes its record and raises `splice_in_failed` with `interrupted`, deciding on its coins again at start. A splice-in whose failure LDK still holds raises it with LDK's reason once that event is handled, and counts as negotiating until then | The wallet's; nothing was signed |
 | A channel closes once a splice's signatures can leave, and the daemon restarts while LDK's `SpliceNegotiated` is still inside `ChannelManager` (known limitation) | `splice_in_failed` with `interrupted`, although the splice can still confirm; the later event finds no record and raises nothing | The wallet's |
 | A send is recorded as `negotiating` and LDK never got it, with the daemon still running: the write returned an error though the store kept it, or LDK refused the splice and recording that failed | The send stays `negotiating` until it is next settled, at the latest at the next start, and is then `interrupted`. A `POST` with its `id` settles it and tries again. Until then any other send answers `409`, and no splice-in starts | The wallet's; nothing was signed |
@@ -995,7 +1001,8 @@ can already read the deposit and raise its `splice_in_held` or
 | The wallet's records (`tender` namespace) are wiped, LDK Node's store kept | Detected at start: missing `tender / "" / schema_version` beside existing LDK state refuses startup (`TenderNamespaceMissing`, spec 04), blocking on-chain send retries until an explicit recovery action acknowledges ledger loss. Residual undetectable loss: selective deletion of individual `onchain_payments/<id>` keys while `schema_version` remains, or a full store wipe followed by seed-only restore | Custody of existing balances is unaffected, **but** losing `onchain_payments` is a payment-safety failure: reusing a prior `id` after ledger loss can trigger a duplicate on-chain payment, and absence of a transaction on chain cannot exclude a previously signed or in-flight payment (clients must never reuse prior `id`s after ledger loss without independent confirmation) |
 | A splice-in or on-chain send record cannot be decoded | The node still starts and `/balance` still answers; any request naming an unreadable send by `id` (read, retry or bump) answers `500` naming the record, blocking duplicate sends on an ambiguous record, and a live splice-in whose record is missing or cannot be decoded, or any undecodable splice-in record (which may be a negotiation not yet in `splice_details`), shows in `uncounted`, not `pending`. Unlocked-splice checks still read LDK's pending splices. The duplicate scan for requests under another `id` skips unreadable records | Custody unaffected; ambiguous sends are blocked rather than retried |
 | The wallet closes the channel by force, as LDK does when a payment it sent is past its expiry and the LSP is gone | The channel's funds leave `spendable_msat` and stay behind `uncounted` until a commitment confirms. The wallet broadcasts its own once it has confirmed coins to pay for it, and without any it waits for a deposit or for the LSP's commitment (spec 00, Channel type). Once the wallet's confirms, its output is `closing` with an `unlock_height` the LSP's `to_self_delay` away, then the sweep's coins as in the row below. Payments that were on the channel stay behind `uncounted`. If the LSP's confirms instead, it is as the row below | The wallet's; spec 00's Failure Modes say what is at risk while the close waits |
-| The LSP closes the channel by force | `uncounted` until its commitment is six blocks deep; then `closing` with no `unlock_height` until LDK's sweeper spends the output, within about 30 s unless it waits for fees to fall (below); then the sweep's coins in `pending`, which wait as `no_channel` for the next channel. `uncounted` stays true beside them until the sweep is 4,038 blocks deep, about four weeks, as LDK tracks it that long (Evidence). Payments that were on the channel are behind `uncounted` | The wallet's, on chain |
+| The LSP closes the channel by force | `uncounted` until its commitment is six blocks deep; then `closing` with no `unlock_height` until LDK's sweeper spends the output, within about 30 s unless it waits for fees to fall (below); then the sweep's coins in `pending`, which wait as `no_channel` for the next channel. `uncounted` clears once the on-chain wallet has the sweep confirmed. Payments that were on the channel are behind `uncounted` | The wallet's, on chain |
+| The LSP's own transaction spends an output LDK's sweeper tracks, as it can when the wallet closed on a revoked state (known limitation) | Until the sweeper builds its own spend, `pending_msat` still counts the output as `closing`; from then on `uncounted` stays true until the LSP's transaction is 4,038 blocks deep, about four weeks, as LDK tracks the output that long (Evidence) and the on-chain wallet has no record of a transaction that pays it nothing | The LSP's: the wallet lost that output |
 | A channel closes, or a splice locks, while the balance is read | It is read again, up to three times in all; a channel that changes across each is left out of both numbers, with `uncounted` true, until the next read | Unaffected |
 | A node on the route holds a send, or the LSP does not answer it | Its amount and fees leave `spendable_msat`; from the stuck-send threshold on it is `outgoing`, until it succeeds, fails, or LDK closes the channel for a payment past its expiry | The payment's: the payee's once it reveals the preimage, else the wallet's again |
 | The wallet restarts with a send in flight | The send is `outgoing` at once, however young, as the wallet does not remember when it was sent | As the row above |
@@ -1582,7 +1589,10 @@ line numbers are given below; bolts master `191462825`.
     (`util/sweep.rs:150-250`), the one LDK Node reports as
     `PendingBroadcast` (`src/balance.rs:361-365`). It tracks a sweep until
     4,038 blocks after it confirms (`PRUNE_DELAY_BLOCKS`,
-    `util/sweep.rs:52`).
+    `util/sweep.rs:52`), whoever's transaction spent the output (`:886-900`).
+  - LDK Node's `OnchainPayment::tx_status` answers from the on-chain wallet's
+    own chain and transactions, spent ones included, and with nothing for a
+    transaction it has no record of (`src/wallet/mod.rs:3015`).
   - The LSP funds the channel, so it proposes the closing fee and the wallet
     answers with a signature (`ln/channel.rs:12255-12263`), after which the
     LSP can broadcast. A disconnect before the LSP's last `closing_signed`

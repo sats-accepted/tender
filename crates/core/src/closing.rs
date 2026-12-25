@@ -23,7 +23,9 @@ pub enum Claim {
     HolderForceClosed { height: u32 },
     /// The channel monitor's, of any other kind.
     Monitored,
-    /// The sweeper's, with a transaction spending it built.
+    /// The sweeper's, its spend confirmed in the on-chain wallet before the coins were read.
+    Settled,
+    /// The sweeper's, with any other transaction spending it built.
     Swept,
     /// The sweeper's, with no transaction spending it built yet.
     Unswept,
@@ -62,7 +64,7 @@ impl Unlocks {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Disposition<Ch> {
     Counted(Ch, Unlocks),
-    /// An open channel's, whose funds are in `spendable` already.
+    /// Counted already: an open channel's in `spendable`, a settled sweep's in the wallet's coins.
     Excluded,
     /// The on-chain wallet or another claim may hold the same funds.
     Flagged,
@@ -71,9 +73,8 @@ enum Disposition<Ch> {
 /// `sweeping` is every channel the sweeper lists a claim for.
 fn dispose<Ch: Ord>(claim: ChannelClaim<Ch>, sweeping: &BTreeSet<Ch>, tip: u32) -> Disposition<Ch> {
     match (claim.listing, claim.claim, claim.channel) {
-        (Listing::Open, Claim::HolderForceClosed { .. } | Claim::Monitored, _) => {
-            Disposition::Excluded
-        }
+        (Listing::Open, Claim::HolderForceClosed { .. } | Claim::Monitored, _)
+        | (_, Claim::Settled, _) => Disposition::Excluded,
         // Spec 03, The balance: LDK persists the monitor, the sweeper and the tip apart, so after a
         // crash the sweeper can hold an output whose monitor and tip predate its release.
         (Listing::Unlisted, Claim::HolderForceClosed { height }, Some(channel))
@@ -106,7 +107,7 @@ pub(crate) fn closing<Ch: Copy + Ord>(
     let claims: Vec<_> = claims.into_iter().collect();
     let sweeping: BTreeSet<Ch> = claims
         .iter()
-        .filter(|claim| matches!(claim.claim, Claim::Swept | Claim::Unswept))
+        .filter(|claim| matches!(claim.claim, Claim::Settled | Claim::Swept | Claim::Unswept))
         .filter_map(|claim| claim.channel)
         .collect();
     claims.into_iter().fold(none, |mut closing, claim| {
@@ -191,6 +192,7 @@ mod tests {
     fn a_force_close_the_sweeper_lists_too_is_not_counted_whatever_the_tip() {
         let stale = claim(1, force_closed(TIP + 1), 50);
         for (sweep, counted) in [
+            (Claim::Settled, vec![]),
             (Claim::Swept, vec![]),
             (Claim::Unswept, vec![(1, Msat(50_000), Unlocks::Released)]),
         ] {
@@ -229,6 +231,16 @@ mod tests {
     }
 
     #[test]
+    fn a_settled_sweep_is_neither_a_part_nor_uncounted_with_or_without_its_channel() {
+        let settled = claim(1, Claim::Settled, 50);
+        let nameless = ChannelClaim {
+            channel: None,
+            ..settled
+        };
+        assert_eq!(parts(&[settled, nameless]), (vec![], false));
+    }
+
+    #[test]
     fn a_sweep_with_no_channel_is_uncounted() {
         let sweep = ChannelClaim {
             channel: None,
@@ -257,6 +269,7 @@ mod tests {
             prop_oneof![
                 3 => (TIP - 2..=TIP + 2).prop_map(force_closed),
                 1 => Just(Claim::Monitored),
+                1 => Just(Claim::Settled),
                 1 => Just(Claim::Swept),
                 2 => Just(Claim::Unswept),
             ],
@@ -271,14 +284,15 @@ mod tests {
     }
 
     proptest! {
-        /// Each claim is counted, an open channel's, or flagged; nothing is dropped in silence.
+        /// Each claim is counted, counted elsewhere, or flagged; nothing is dropped in silence.
         #[test]
         fn a_claim_counts_only_where_nothing_else_can_hold_it_and_any_other_is_flagged(
             claims in proptest::collection::vec(any_claim(), 0..8),
         ) {
             let sweeping = |channel| {
                 claims.iter().any(|claim| {
-                    claim.channel == channel && matches!(claim.claim, Claim::Swept | Claim::Unswept)
+                    claim.channel == channel
+                        && matches!(claim.claim, Claim::Settled | Claim::Swept | Claim::Unswept)
                 })
             };
             let exact = |claim: &ChannelClaim<u8>| {
@@ -286,19 +300,20 @@ mod tests {
                     && claim.listing == Listing::Unlisted
                     && match claim.claim {
                         Claim::HolderForceClosed { height } => height > TIP && !sweeping(claim.channel),
-                        Claim::Monitored | Claim::Swept => false,
+                        Claim::Monitored | Claim::Settled | Claim::Swept => false,
                         Claim::Unswept => true,
                     }
             };
-            let open = |claim: &ChannelClaim<u8>| {
-                claim.listing == Listing::Open
-                    && matches!(claim.claim, Claim::HolderForceClosed { .. } | Claim::Monitored)
+            let elsewhere = |claim: &ChannelClaim<u8>| match claim.claim {
+                Claim::HolderForceClosed { .. } | Claim::Monitored => claim.listing == Listing::Open,
+                Claim::Settled => true,
+                Claim::Swept | Claim::Unswept => false,
             };
             let (parts, uncounted) = parts(&claims);
             let counted: u64 = parts.iter().map(|(_, amount, _)| amount.0).sum();
             let owed: u64 = claims.iter().filter(|claim| exact(claim)).map(|c| c.amount.0).sum();
             prop_assert_eq!(counted, owed * 1_000);
-            prop_assert_eq!(uncounted, claims.iter().any(|c| !exact(c) && !open(c)));
+            prop_assert_eq!(uncounted, claims.iter().any(|c| !exact(c) && !elsewhere(c)));
         }
     }
 }

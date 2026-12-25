@@ -11,7 +11,7 @@ use ldk_node::lightning::ln::channel_state::SpliceCandidateStatus;
 use ldk_node::lightning::ln::channelmanager::PaymentId;
 use ldk_node::lightning::ln::types::ChannelId;
 use ldk_node::lightning_types::payment::PaymentHash;
-use ldk_node::payment::{ConfirmationStatus, PaymentStatus, UnspentOutput};
+use ldk_node::payment::{ConfirmationStatus, OnchainTxStatus, PaymentStatus, UnspentOutput};
 use ldk_node::{
     BalanceDetails, ChannelDetails, InboundHTLCDetails, InboundHTLCStateDetails, LightningBalance,
     Node, OutboundHTLCDetails, OutboundHTLCStateDetails, PendingSweepBalance, SpliceCandidate,
@@ -137,11 +137,32 @@ fn monitored(
     }
 }
 
+/// The transaction LDK's sweeper last knew to spend an output, once it has built or seen one.
+fn spending_txid(balance: &PendingSweepBalance) -> Option<Txid> {
+    match *balance {
+        PendingSweepBalance::AwaitingThresholdConfirmations {
+            latest_spending_txid,
+            ..
+        }
+        | PendingSweepBalance::BroadcastAwaitingConfirmation {
+            latest_spending_txid,
+            ..
+        } => Some(latest_spending_txid),
+        PendingSweepBalance::PendingBroadcast { .. } => None,
+    }
+}
+
 fn swept(
     balance: &PendingSweepBalance,
+    settled: &BTreeSet<Txid>,
     listing: impl Fn(ChannelId) -> Listing,
 ) -> ChannelClaim<ChannelId> {
-    let (channel, amount, claim) = match *balance {
+    let claim = match spending_txid(balance) {
+        None => Claim::Unswept,
+        Some(txid) if settled.contains(&txid) => Claim::Settled,
+        Some(_) => Claim::Swept,
+    };
+    let (channel, amount) = match *balance {
         PendingSweepBalance::AwaitingThresholdConfirmations {
             channel_id,
             amount_satoshis,
@@ -151,11 +172,11 @@ fn swept(
             channel_id,
             amount_satoshis,
             ..
-        } => (channel_id, amount_satoshis, Claim::Swept),
-        PendingSweepBalance::PendingBroadcast {
+        }
+        | PendingSweepBalance::PendingBroadcast {
             channel_id,
             amount_satoshis,
-        } => (channel_id, amount_satoshis, Claim::Unswept),
+        } => (channel_id, amount_satoshis),
     };
     ChannelClaim {
         channel,
@@ -335,6 +356,8 @@ fn collect_live_splice_ins(
 /// The node's calls that one balance reads its channels and coins from.
 trait Reads {
     fn channels(&self) -> Vec<ChannelDetails>;
+    /// The sweeps that the on-chain wallet has confirmed.
+    fn settled(&self) -> BTreeSet<Txid>;
     fn unspent(&self) -> Vec<UnspentOutput>;
     /// The outpoints locked for a reason that was lost.
     fn held(&self) -> Vec<OutPoint>;
@@ -345,6 +368,23 @@ trait Reads {
 impl Reads for Node {
     fn channels(&self) -> Vec<ChannelDetails> {
         self.list_channels()
+    }
+
+    fn settled(&self) -> BTreeSet<Txid> {
+        let onchain = self.onchain_payment();
+        self.list_balances()
+            .pending_balances_from_channel_closures
+            .iter()
+            .filter_map(spending_txid)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter(|txid| {
+                matches!(
+                    onchain.tx_status(txid),
+                    Some(OnchainTxStatus::Confirmed { .. })
+                )
+            })
+            .collect()
     }
 
     fn unspent(&self) -> Vec<UnspentOutput> {
@@ -368,6 +408,7 @@ struct Sample {
     /// Those listed alike at the start and the end of the reads.
     channels: Vec<ChannelDetails>,
     changed: BTreeSet<ChannelId>,
+    settled: BTreeSet<Txid>,
     unspent: Vec<UnspentOutput>,
     held: Vec<OutPoint>,
     balances: BalanceDetails,
@@ -396,7 +437,7 @@ impl Sample {
         let sweeper = self.balances.pending_balances_from_channel_closures.iter();
         monitors
             .map(|balance| monitored(balance, listing))
-            .chain(sweeper.map(|balance| swept(balance, listing)))
+            .chain(sweeper.map(|balance| swept(balance, &self.settled, listing)))
             .collect()
     }
 }
@@ -422,6 +463,8 @@ fn sample(node: &impl Reads) -> Sample {
     // Spec 03, The balance: coins read after the balances could be in both, and so could an
     // output released between the tip and the balances, were the tip read first.
     let mut channels = node.channels();
+    // Before the coins: a sweep that confirms after they are read is not among them.
+    let settled = node.settled();
     // After the channels: a starting splice-in locks its coins, then adds its candidate.
     let unspent = node.unspent();
     let held = node.held();
@@ -432,6 +475,7 @@ fn sample(node: &impl Reads) -> Sample {
     Sample {
         channels,
         changed,
+        settled,
         unspent,
         held,
         balances,
@@ -518,6 +562,7 @@ fn report(
     let Sample {
         channels,
         changed,
+        settled: _,
         unspent,
         held,
         balances: _,
@@ -723,6 +768,7 @@ mod tests {
         let sample = Sample {
             channels: channels.to_vec(),
             changed: BTreeSet::new(),
+            settled: BTreeSet::new(),
             unspent: unspent.to_vec(),
             held: Vec::new(),
             balances: balances.clone(),
@@ -1206,6 +1252,16 @@ mod tests {
         }
     }
 
+    fn sweep_confirmed() -> PendingSweepBalance {
+        PendingSweepBalance::AwaitingThresholdConfirmations {
+            channel_id: Some(closed()),
+            latest_spending_txid: Txid::from_byte_array([9; 32]),
+            confirmation_hash: BlockHash::from_byte_array([3; 32]),
+            confirmation_height: TIP,
+            amount_satoshis: OWED,
+        }
+    }
+
     /// What the node holds at one moment of a close.
     #[derive(Clone, Debug)]
     struct Stage {
@@ -1213,6 +1269,8 @@ mod tests {
         monitor: Option<LightningBalance>,
         sweep: Option<PendingSweepBalance>,
         payout: Option<UnspentOutput>,
+        /// Whether the on-chain wallet has the payout's transaction confirmed.
+        settled: bool,
         tip: u32,
     }
 
@@ -1222,6 +1280,7 @@ mod tests {
             monitor,
             sweep: None,
             payout: None,
+            settled: false,
             tip: TIP,
         }
     }
@@ -1243,6 +1302,7 @@ mod tests {
     fn confirmed(stage: Stage) -> Stage {
         Stage {
             payout: Some(confirmed_utxo(9, OWED, false)),
+            settled: true,
             ..stage
         }
     }
@@ -1267,6 +1327,7 @@ mod tests {
             swept(sweeping()),
             seen(swept(sweeping())),
             confirmed(swept(sweeping())),
+            confirmed(swept(sweep_confirmed())),
         ]
     }
 
@@ -1371,6 +1432,14 @@ mod tests {
             listed.into_iter().chain([open_channel(2, OTHER)]).collect()
         }
 
+        fn settled(&self) -> BTreeSet<Txid> {
+            let settled = self.read().1.settled;
+            settled
+                .then(|| Txid::from_byte_array([9; 32]))
+                .into_iter()
+                .collect()
+        }
+
         fn unspent(&self) -> Vec<UnspentOutput> {
             self.read().1.payout.clone().into_iter().collect()
         }
@@ -1428,7 +1497,8 @@ mod tests {
                 (vec![closing_part(Unlocks::Released)], false),
                 (vec![], true),
                 (vec![PendingPart::Unconfirmed { amount, txid }], true),
-                (vec![PendingPart::Waiting { amount }], true),
+                (vec![PendingPart::Waiting { amount }], false),
+                (vec![PendingPart::Waiting { amount }], false),
             ]
         );
     }
@@ -1490,13 +1560,7 @@ mod tests {
         .map(|balance| stage(None, Some(balance)));
         let swept = [
             sweeping(),
-            PendingSweepBalance::AwaitingThresholdConfirmations {
-                channel_id: Some(channel_id),
-                latest_spending_txid: Txid::from_byte_array([9; 32]),
-                confirmation_hash: BlockHash::from_byte_array([3; 32]),
-                confirmation_height: TIP,
-                amount_satoshis,
-            },
+            sweep_confirmed(),
             PendingSweepBalance::PendingBroadcast {
                 channel_id: None,
                 amount_satoshis,
@@ -1511,6 +1575,37 @@ mod tests {
             assert_eq!(reported.pending, [], "{stage:?}");
             assert!(reported.uncounted, "{stage:?}");
         }
+    }
+
+    #[test]
+    fn a_confirmed_sweep_is_not_uncounted_once_its_coins_are_spent() {
+        let stages = sweep_stages();
+        let spent = stages.last().cloned().map(|stage| Stage {
+            payout: None,
+            ..stage
+        });
+        let reported = at_rest(spent.unwrap());
+        assert_eq!(reported.pending, []);
+        assert!(!reported.uncounted);
+    }
+
+    #[test]
+    fn a_sweep_that_confirms_between_the_reads_is_never_missed_in_silence() {
+        let last = sweep_stages().pop().unwrap();
+        let before = Stage {
+            payout: None,
+            settled: false,
+            ..last.clone()
+        };
+        // Confirmed after the second read, which asks what settled and must not read the coins.
+        let reported = Moving::new(vec![before, last], [0, 0, 1]).reported();
+        assert_eq!(
+            reported.pending,
+            [PendingPart::Waiting {
+                amount: Msat(OWED * 1_000)
+            }]
+        );
+        assert!(reported.uncounted);
     }
 
     #[test]
@@ -1533,10 +1628,10 @@ mod tests {
         ]
         .map(|state| stage(Some(state), Some(on_close())));
         let stages: Vec<Stage> = flapping.into_iter().cycle().take(6).collect();
-        // Each sample: channels, unspent, monitor, sweeper, tip, channels.
-        let steps = [0, 0, 0, 0, 0, 1]
+        // Each sample: channels, settled, unspent, monitor, sweeper, tip, channels.
+        let steps = [0, 0, 0, 0, 0, 0, 1]
             .into_iter()
-            .chain([1, 0, 0, 0, 0, 1].repeat(2));
+            .chain([1, 0, 0, 0, 0, 0, 1].repeat(2));
         let moving = Moving::new(stages, steps);
         assert_eq!(
             moving.reported(),
@@ -1562,8 +1657,8 @@ mod tests {
                 Just((closed_while_listed(), None)),
                 Just((paid_directly(), Some(3))),
             ],
-            start in 0..9_usize,
-            steps in proptest::collection::vec(prop_oneof![4 => Just(0_usize), 2 => Just(1), 1 => Just(2)], 18),
+            start in 0..10_usize,
+            steps in proptest::collection::vec(prop_oneof![4 => Just(0_usize), 2 => Just(1), 1 => Just(2)], 21),
         ) {
             let moving = Moving::new(stages, steps);
             moving.at.set(start.min(moving.stages.len() - 1));
@@ -1891,6 +1986,7 @@ mod tests {
         let sample = Sample {
             channels: vec![channel],
             changed: BTreeSet::new(),
+            settled: BTreeSet::new(),
             unspent: unspent.to_vec(),
             held: held.iter().map(|output| output.outpoint).collect(),
             balances: balances(Vec::new()),
@@ -2079,6 +2175,11 @@ mod tests {
             }]
         }
 
+        fn settled(&self) -> BTreeSet<Txid> {
+            self.started.set(true);
+            BTreeSet::new()
+        }
+
         fn unspent(&self) -> Vec<UnspentOutput> {
             vec![confirmed_utxo(0x20, 50_000, self.started.replace(true))]
         }
@@ -2173,6 +2274,7 @@ mod tests {
         let sample = Sample {
             channels: vec![open_channel(1, 100_000_000)],
             changed: BTreeSet::new(),
+            settled: BTreeSet::new(),
             unspent: vec![coin.clone()],
             held: Vec::new(),
             balances: balances(Vec::new()),

@@ -11,8 +11,9 @@ use tender_api::{
     self as wire, EVENT_INVOICE_EXPIRED, EVENT_INVOICE_PAID, EVENT_INVOICE_PAYMENT_FAILED,
     EVENT_LAGGED, EVENT_ONCHAIN_PAYMENT_BUMP_FAILED, EVENT_ONCHAIN_PAYMENT_CONFIRMED,
     EVENT_ONCHAIN_PAYMENT_CONFIRMING, EVENT_ONCHAIN_PAYMENT_CONFLICTED,
-    EVENT_ONCHAIN_PAYMENT_FAILED, EVENT_PAYMENT_FAILED, EVENT_PAYMENT_SUCCEEDED,
+    EVENT_ONCHAIN_PAYMENT_FAILED, EVENT_PAYMENT_FAILED, EVENT_PAYMENT_SUCCEEDED, MsatString,
 };
+use tender_core::activity::{ActivityId, ActivityIdError, SignedMsat};
 use tender_core::amount::Msat;
 use tender_core::balance::{PendingPart, SignedSplice};
 use tender_core::closing::Unlocks;
@@ -24,6 +25,12 @@ use tender_core::splice_in::MaxSpliceInFeeShare;
 /// A response or event that parsed as JSON but broke the API's invariants.
 #[derive(Debug, Eq, PartialEq, thiserror::Error)]
 pub enum InvalidResponse {
+    #[error("activity entry {id} carries a failure but is not a failed send")]
+    ActivityFailureNotFailed { id: ActivityId },
+    #[error("an entry's id is not an activity id")]
+    ActivityId(#[source] ActivityIdError),
+    #[error("channel close {id} carries {field}, which its closing type and state rule out")]
+    CloseFieldRuledOut { id: ActivityId, field: &'static str },
     #[error("channel {channel_id} reports {confirmations} confirmations with no funding output")]
     ConfirmationsWithoutFunding {
         channel_id: String,
@@ -33,6 +40,8 @@ pub enum InvalidResponse {
     EmptyAddress,
     #[error("a failure object has an empty reason")]
     EmptyFailureReason,
+    #[error("the daemon returned an empty {field}")]
+    EmptyField { field: &'static str },
     #[error("the daemon returned an empty node ID")]
     EmptyNodeId,
     #[error("pending closing part has an empty channel ID")]
@@ -63,6 +72,11 @@ pub enum InvalidResponse {
     },
     #[error("pending fee_over_share part has max_share_percent {percent} outside 1..=99")]
     InvalidFeeShare { percent: u8 },
+    #[error("invoice entry path {path:?} is not the path of invoice {payment_hash:?}")]
+    InvoicePath {
+        path: String,
+        payment_hash: Option<String>,
+    },
     #[error("invoice {payment_hash} names an LSP fee of {lsp_fee}, not below its amount {amount}")]
     LspFeeNotBelowAmount {
         payment_hash: String,
@@ -83,6 +97,8 @@ pub enum InvalidResponse {
         payment_hash: String,
         state: &'static str,
     },
+    #[error("{field} {value:?} is not 64 lowercase hex digits")]
+    NotHex32 { field: &'static str, value: String },
     #[error("on-chain payment {id} is {state} with {confirmations} confirmations, expected 0")]
     OnchainConfirmationsNonZero {
         id: String,
@@ -122,6 +138,12 @@ pub enum InvalidResponse {
     SucceededMissingFee { payment_hash: String },
     #[error("balance synced_at is not an RFC 3339 UTC timestamp")]
     SyncedAt(#[source] NotRfc3339),
+    #[error("{field} is not an RFC 3339 UTC timestamp")]
+    Time {
+        field: &'static str,
+        #[source]
+        source: NotRfc3339,
+    },
     #[error("invoice {payment_hash} is {state} yet carries received or withheld amounts")]
     UnpaidWithAmounts {
         payment_hash: String,
@@ -1204,6 +1226,634 @@ pub fn parse_event(kind: &str, data: &str) -> Result<StreamEvent, EventError> {
     }
 }
 
+/// A list's opaque cursor, as the daemon gave it or the user handed it back.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Cursor(String);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[error("a cursor cannot be empty")]
+pub struct EmptyCursor;
+
+impl FromStr for Cursor {
+    type Err = EmptyCursor;
+
+    fn from_str(text: &str) -> Result<Self, EmptyCursor> {
+        if text.is_empty() {
+            return Err(EmptyCursor);
+        }
+        Ok(Self(text.to_string()))
+    }
+}
+
+impl fmt::Display for Cursor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// A txid, channel ID or other 32 bytes as lowercase hex.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Hex32(String);
+
+impl Hex32 {
+    fn read(field: &'static str, value: String) -> Result<Self, InvalidResponse> {
+        match tender_api::hex::bytes32(&value) {
+            None => Err(InvalidResponse::NotHex32 { field, value }),
+            Some(_) => Ok(Self(value)),
+        }
+    }
+}
+
+impl fmt::Display for Hex32 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// A domain enum with the same variants as a wire enum, shown by the API's name for each.
+macro_rules! mirrored {
+    ($(#[$doc:meta])* $name:ident = $wire:ident { $($variant:ident => $shown:literal),+ $(,)? }) => {
+        $(#[$doc])*
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        pub enum $name {
+            $($variant),+
+        }
+
+        impl From<wire::$wire> for $name {
+            fn from(value: wire::$wire) -> Self {
+                match value {
+                    $(wire::$wire::$variant => Self::$variant),+
+                }
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(match self {
+                    $(Self::$variant => $shown),+
+                })
+            }
+        }
+    };
+}
+
+mirrored!(ActivityStatus = ActivityStatus {
+    Failed => "failed",
+    Pending => "pending",
+    Settled => "settled",
+});
+mirrored!(CloseState = ActivityCloseState {
+    Closing => "closing",
+    Settled => "settled",
+});
+mirrored!(SendState = OnchainPaymentState {
+    Confirmed => "confirmed",
+    Confirming => "confirming",
+    Conflicted => "conflicted",
+    Failed => "failed",
+    Negotiating => "negotiating",
+});
+mirrored!(SpliceState = ActivitySpliceState {
+    Confirmed => "confirmed",
+    Conflicted => "conflicted",
+    Failed => "failed",
+    Unconfirmed => "unconfirmed",
+});
+mirrored!(TxState = ActivityTxState {
+    Confirmed => "confirmed",
+    Conflicted => "conflicted",
+    Unconfirmed => "unconfirmed",
+});
+
+/// A close the wallet did not agree with the peer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Forced {
+    LocalForce,
+    Other,
+    RemoteForce,
+    Revoked,
+}
+
+/// Where a cooperative close is, with what it lost beyond its fee once that is known.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CooperativeStage {
+    Closing,
+    Settled { loss: Option<SignedMsat> },
+}
+
+/// How a channel was closed; only a cooperative close has a balance from before it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Close {
+    Cooperative {
+        balance: Option<Msat>,
+        stage: CooperativeStage,
+    },
+    Forced {
+        how: Forced,
+        state: CloseState,
+    },
+}
+
+impl Close {
+    fn read(
+        id: ActivityId,
+        closing_type: wire::ActivityClosingType,
+        state: CloseState,
+        balance: Option<Msat>,
+        loss: Option<SignedMsat>,
+    ) -> Result<Self, InvalidResponse> {
+        let ruled_out = |field| InvalidResponse::CloseFieldRuledOut { id, field };
+        let how = match closing_type {
+            wire::ActivityClosingType::Cooperative => {
+                let progress = match (state, loss) {
+                    (CloseState::Closing, None) => CooperativeStage::Closing,
+                    (CloseState::Closing, Some(_)) => return Err(ruled_out("close_loss_msat")),
+                    (CloseState::Settled, loss) => CooperativeStage::Settled { loss },
+                };
+                return Ok(Self::Cooperative {
+                    balance,
+                    stage: progress,
+                });
+            }
+            wire::ActivityClosingType::LocalForce => Forced::LocalForce,
+            wire::ActivityClosingType::Other => Forced::Other,
+            wire::ActivityClosingType::RemoteForce => Forced::RemoteForce,
+            wire::ActivityClosingType::Revoked => Forced::Revoked,
+        };
+        if balance.is_some() {
+            return Err(ruled_out("channel_balance_msat"));
+        }
+        if loss.is_some() {
+            return Err(ruled_out("close_loss_msat"));
+        }
+        Ok(Self::Forced { how, state })
+    }
+
+    pub fn state(self) -> CloseState {
+        match self {
+            Self::Cooperative {
+                stage: CooperativeStage::Closing,
+                ..
+            } => CloseState::Closing,
+            Self::Cooperative {
+                stage: CooperativeStage::Settled { .. },
+                ..
+            } => CloseState::Settled,
+            Self::Forced { state, .. } => state,
+        }
+    }
+}
+
+/// A transaction output.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Outpoint {
+    pub txid: Hex32,
+    pub vout: u32,
+}
+
+/// What an activity entry records.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ActivityKind {
+    AnchorBump {
+        channel_id: Option<Hex32>,
+        confirmations: u32,
+        fee: Option<Msat>,
+        state: TxState,
+        txid: Hex32,
+    },
+    ChannelClose {
+        channel_id: Hex32,
+        claimed: SignedMsat,
+        close: Close,
+        fee: Option<Msat>,
+        funding: Option<Outpoint>,
+        unlock_height: Option<u32>,
+    },
+    LnReceive {
+        amount: Msat,
+        fee: Msat,
+        payment_hash: PaymentHash,
+    },
+    LnSend {
+        amount: Msat,
+        failure: Option<Failure>,
+        fee: Option<Msat>,
+        payment_hash: PaymentHash,
+    },
+    OnchainDeposit {
+        amount: Msat,
+        confirmations: u32,
+        state: TxState,
+        txid: Hex32,
+    },
+    OnchainSend {
+        address: String,
+        amount: Option<Msat>,
+        confirmations: u32,
+        fee: Option<Msat>,
+        id: OnchainSendId,
+        returned: Msat,
+        state: SendState,
+        txid: Option<Hex32>,
+    },
+    SpliceIn {
+        added: Msat,
+        confirmations: u32,
+        fee: Msat,
+        state: SpliceState,
+        txid: Option<Hex32>,
+    },
+    Unattributed,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ActivityEntry {
+    pub id: ActivityId,
+    pub created_at: Duration,
+    pub status: ActivityStatus,
+    pub delta: Option<SignedMsat>,
+    pub finalized: bool,
+    pub kind: ActivityKind,
+}
+
+/// The daemon's problem with one entry of a list, which leaves the rest of the page served.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ItemProblem {
+    kind: String,
+    title: String,
+    detail: String,
+    causes: Vec<String>,
+}
+
+impl TryFrom<wire::ProblemDetails> for ItemProblem {
+    type Error = InvalidResponse;
+
+    fn try_from(problem: wire::ProblemDetails) -> Result<Self, Self::Error> {
+        if problem.kind.is_empty() {
+            return Err(InvalidResponse::EmptyField {
+                field: "problem type",
+            });
+        }
+        Ok(Self {
+            kind: problem.kind,
+            title: problem.title,
+            detail: problem.detail,
+            causes: problem.causes,
+        })
+    }
+}
+
+impl fmt::Display for ItemProblem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} ({}). {}", self.title, self.kind, self.detail)?;
+        self.causes
+            .iter()
+            .try_for_each(|cause| write!(f, "\n  because: {cause}"))
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ActivityItem {
+    Entry(Box<ActivityEntry>),
+    Problem {
+        id: Option<ActivityId>,
+        problem: Box<ItemProblem>,
+    },
+}
+
+/// What the feed no longer lists, folded into totals.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Checkpoint {
+    pub opening_balance: Option<SignedMsat>,
+    pub balance: SignedMsat,
+    pub count: u64,
+    pub updated_at: Duration,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ActivityPage {
+    pub entries: Vec<ActivityItem>,
+    pub checkpoint: Option<Checkpoint>,
+    pub next: Option<Cursor>,
+}
+
+fn time(field: &'static str, text: &str) -> Result<Duration, InvalidResponse> {
+    parse_rfc3339(text).map_err(|source| InvalidResponse::Time { field, source })
+}
+
+fn non_empty(field: &'static str, value: String) -> Result<String, InvalidResponse> {
+    if value.is_empty() {
+        return Err(InvalidResponse::EmptyField { field });
+    }
+    Ok(value)
+}
+
+fn activity_id(id: &str) -> Result<ActivityId, InvalidResponse> {
+    id.parse().map_err(InvalidResponse::ActivityId)
+}
+
+fn payment_hash(value: String) -> Result<PaymentHash, InvalidResponse> {
+    value.parse().map_err(|_| InvalidResponse::NotHex32 {
+        field: "payment_hash",
+        value,
+    })
+}
+
+fn cursor(next: Option<String>) -> Result<Option<Cursor>, InvalidResponse> {
+    next.map(|next| {
+        next.parse()
+            .map_err(|EmptyCursor| InvalidResponse::EmptyField { field: "next" })
+    })
+    .transpose()
+}
+
+#[expect(clippy::too_many_lines, reason = "one arm per kind of entry")]
+fn activity_kind(
+    id: ActivityId,
+    status: ActivityStatus,
+    kind: wire::ActivityKind,
+) -> Result<ActivityKind, InvalidResponse> {
+    let msat = |amount: MsatString| amount.0;
+    Ok(match kind {
+        wire::ActivityKind::AnchorBump {
+            channel_id,
+            confirmations,
+            fee_msat,
+            state,
+            txid,
+        } => ActivityKind::AnchorBump {
+            channel_id: channel_id
+                .map(|id| Hex32::read("channel_id", id))
+                .transpose()?,
+            confirmations,
+            fee: fee_msat.map(msat),
+            state: state.into(),
+            txid: Hex32::read("txid", txid)?,
+        },
+        wire::ActivityKind::ChannelClose {
+            channel_id,
+            closing_type,
+            channel_balance_msat,
+            claimed_msat,
+            fee_msat,
+            close_loss_msat,
+            funding_txid,
+            funding_vout,
+            state,
+            unlock_height,
+        } => {
+            let funding = match (funding_txid, funding_vout) {
+                (None, None) => None,
+                (Some(txid), Some(vout)) => Some(Outpoint {
+                    txid: Hex32::read("funding_txid", txid)?,
+                    vout,
+                }),
+                _ => return Err(InvalidResponse::HalfAFunding { channel_id }),
+            };
+            ActivityKind::ChannelClose {
+                channel_id: Hex32::read("channel_id", channel_id)?,
+                claimed: claimed_msat.0,
+                close: Close::read(
+                    id,
+                    closing_type,
+                    state.into(),
+                    channel_balance_msat.map(msat),
+                    close_loss_msat.map(|loss| loss.0),
+                )?,
+                fee: fee_msat.map(msat),
+                funding,
+                unlock_height,
+            }
+        }
+        wire::ActivityKind::LnReceive {
+            amount_msat,
+            fee_msat,
+            payment_hash: hash,
+        } => ActivityKind::LnReceive {
+            amount: amount_msat.0,
+            fee: fee_msat.0,
+            payment_hash: payment_hash(hash)?,
+        },
+        wire::ActivityKind::LnSend {
+            amount_msat,
+            failure,
+            fee_msat,
+            payment_hash: hash,
+        } => {
+            if failure.is_some() && status != ActivityStatus::Failed {
+                return Err(InvalidResponse::ActivityFailureNotFailed { id });
+            }
+            ActivityKind::LnSend {
+                amount: amount_msat.0,
+                failure: failure.map(Failure::try_from).transpose()?,
+                fee: fee_msat.map(msat),
+                payment_hash: payment_hash(hash)?,
+            }
+        }
+        wire::ActivityKind::OnchainDeposit {
+            amount_msat,
+            confirmations,
+            state,
+            txid,
+        } => ActivityKind::OnchainDeposit {
+            amount: amount_msat.0,
+            confirmations,
+            state: state.into(),
+            txid: Hex32::read("txid", txid)?,
+        },
+        wire::ActivityKind::OnchainSend {
+            onchain_payment_id,
+            address,
+            amount_msat,
+            fee_msat,
+            returned_msat,
+            confirmations,
+            state,
+            txid,
+        } => ActivityKind::OnchainSend {
+            address: non_empty("address", address)?,
+            amount: amount_msat.map(msat),
+            confirmations,
+            fee: fee_msat.map(msat),
+            id: onchain_payment_id
+                .parse()
+                .map_err(|_| InvalidResponse::NotHex32 {
+                    field: "onchain_payment_id",
+                    value: onchain_payment_id,
+                })?,
+            returned: returned_msat.0,
+            state: state.into(),
+            txid: txid.map(|txid| Hex32::read("txid", txid)).transpose()?,
+        },
+        wire::ActivityKind::SpliceIn {
+            added_msat,
+            confirmations,
+            fee_msat,
+            state,
+            txid,
+        } => ActivityKind::SpliceIn {
+            added: added_msat.0,
+            confirmations,
+            fee: fee_msat.0,
+            state: state.into(),
+            txid: txid.map(|txid| Hex32::read("txid", txid)).transpose()?,
+        },
+        wire::ActivityKind::Unattributed {} => ActivityKind::Unattributed,
+    })
+}
+
+impl TryFrom<wire::ActivityPageItem> for ActivityItem {
+    type Error = InvalidResponse;
+
+    fn try_from(item: wire::ActivityPageItem) -> Result<Self, Self::Error> {
+        Ok(match item {
+            wire::ActivityPageItem::Entry(entry) => {
+                let id = activity_id(&entry.id)?;
+                let status = entry.status.into();
+                Self::Entry(Box::new(ActivityEntry {
+                    id,
+                    created_at: time("created_at", &entry.created_at)?,
+                    status,
+                    delta: entry.delta_msat.map(|delta| delta.0),
+                    finalized: entry.finalized,
+                    kind: activity_kind(id, status, entry.kind)?,
+                }))
+            }
+            wire::ActivityPageItem::Problem { id, problem } => Self::Problem {
+                id: id.as_deref().map(activity_id).transpose()?,
+                problem: Box::new(ItemProblem::try_from(*problem)?),
+            },
+        })
+    }
+}
+
+impl TryFrom<wire::ActivityPage> for ActivityPage {
+    type Error = InvalidResponse;
+
+    fn try_from(page: wire::ActivityPage) -> Result<Self, Self::Error> {
+        Ok(Self {
+            entries: page
+                .entries
+                .into_iter()
+                .map(ActivityItem::try_from)
+                .collect::<Result<_, _>>()?,
+            checkpoint: page
+                .checkpoint
+                .map(|checkpoint| {
+                    Ok::<_, InvalidResponse>(Checkpoint {
+                        opening_balance: checkpoint.opening_balance_msat.map(|msat| msat.0),
+                        balance: checkpoint.checkpoint_balance_msat.0,
+                        count: checkpoint.checkpoint_count,
+                        updated_at: time("updated_at", &checkpoint.updated_at)?,
+                    })
+                })
+                .transpose()?,
+            next: cursor(page.next)?,
+        })
+    }
+}
+
+/// An invoice as a page of them lists it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ListedInvoice {
+    pub created_at: Duration,
+    pub payment_hash: PaymentHash,
+    pub amount: Option<Msat>,
+    pub description: String,
+    pub expires_at: Option<Duration>,
+    pub invoice: Invoice,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum InvoiceItem {
+    Invoice(Box<ListedInvoice>),
+    Problem {
+        payment_hash: Option<PaymentHash>,
+        created_at: Option<Duration>,
+        problem: Box<ItemProblem>,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InvoicePage {
+    pub entries: Vec<InvoiceItem>,
+    pub next: Option<Cursor>,
+}
+
+fn invoice_path(payment_hash: &PaymentHash) -> String {
+    format!("/invoices/{payment_hash}")
+}
+
+impl TryFrom<wire::InvoiceEntry> for InvoiceItem {
+    type Error = InvalidResponse;
+
+    fn try_from(entry: wire::InvoiceEntry) -> Result<Self, Self::Error> {
+        Ok(match entry {
+            wire::InvoiceEntry::Invoice {
+                path,
+                created_at,
+                invoice,
+            } => {
+                let hash = payment_hash(invoice.payment_hash.clone())?;
+                if path != invoice_path(&hash) {
+                    return Err(InvalidResponse::InvoicePath {
+                        path,
+                        payment_hash: Some(invoice.payment_hash),
+                    });
+                }
+                Self::Invoice(Box::new(ListedInvoice {
+                    created_at: time("created_at", &created_at)?,
+                    payment_hash: hash,
+                    amount: invoice.amount_msat.map(|amount| amount.0),
+                    description: invoice.description.clone(),
+                    expires_at: invoice
+                        .expires_at
+                        .as_deref()
+                        .map(|at| time("expires_at", at))
+                        .transpose()?,
+                    invoice: Invoice::try_from(*invoice)?,
+                }))
+            }
+            wire::InvoiceEntry::Problem {
+                path,
+                created_at,
+                problem,
+            } => Self::Problem {
+                payment_hash: path
+                    .map(|path| {
+                        path.strip_prefix("/invoices/")
+                            .and_then(|hash| hash.parse().ok())
+                            .ok_or(InvalidResponse::InvoicePath {
+                                path,
+                                payment_hash: None,
+                            })
+                    })
+                    .transpose()?,
+                created_at: created_at
+                    .as_deref()
+                    .map(|at| time("created_at", at))
+                    .transpose()?,
+                problem: Box::new(ItemProblem::try_from(*problem)?),
+            },
+        })
+    }
+}
+
+impl TryFrom<wire::Invoices> for InvoicePage {
+    type Error = InvalidResponse;
+
+    fn try_from(page: wire::Invoices) -> Result<Self, Self::Error> {
+        Ok(Self {
+            entries: page
+                .entries
+                .into_iter()
+                .map(InvoiceItem::try_from)
+                .collect::<Result<_, _>>()?,
+            next: cursor(page.next)?,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1900,5 +2550,432 @@ mod tests {
     fn random_onchain_send_id_round_trips_through_from_str() {
         let id = OnchainSendId::random().unwrap();
         assert_eq!(id.to_string().parse::<OnchainSendId>(), Ok(id));
+    }
+
+    use serde_json::{Value, json};
+
+    fn h(byte: &str) -> String {
+        byte.repeat(32)
+    }
+
+    fn problem() -> Value {
+        json!({"type": "/problems/activity-unreadable", "title": "t", "status": 500,
+               "detail": "d", "causes": ["c"], "record": "r"})
+    }
+
+    fn entry(id: &str, status: &str, delta: Option<&str>, kind: &Value) -> Value {
+        let mut entry = json!({"id": id, "created_at": "2026-12-25T14:00:00Z",
+                               "status": status, "delta_msat": delta, "finalized": true});
+        entry
+            .as_object_mut()
+            .unwrap()
+            .extend(kind.as_object().unwrap().clone());
+        entry
+    }
+
+    fn close(closing_type: &str, state: &str, balance: Option<&str>, loss: Option<&str>) -> Value {
+        json!({"kind": "channel_close", "channel_id": h("cc"), "closing_type": closing_type,
+               "channel_balance_msat": balance, "claimed_msat": "-3", "fee_msat": null,
+               "close_loss_msat": loss, "funding_txid": h("ff"), "funding_vout": 1,
+               "state": state, "unlock_height": 9})
+    }
+
+    fn activity(value: Value) -> Result<ActivityPage, InvalidResponse> {
+        ActivityPage::try_from(serde_json::from_value::<wire::ActivityPage>(value).unwrap())
+    }
+
+    fn one_entry(value: &Value) -> Result<ActivityPage, InvalidResponse> {
+        activity(json!({"entries": [value], "checkpoint": null, "next": null}))
+    }
+
+    fn hex(byte: &str) -> Hex32 {
+        Hex32(h(byte))
+    }
+
+    #[test]
+    #[expect(clippy::too_many_lines, reason = "one case per kind of entry")]
+    fn every_activity_kind_converts_to_its_domain_type() {
+        let read = |kind: Value| {
+            let id = format!("lr_{}", h("01"));
+            let page = one_entry(&entry(&id, "failed", Some("-4"), &kind)).unwrap();
+            let [ActivityItem::Entry(read)] = page.entries.as_slice() else {
+                panic!("{page:?}");
+            };
+            assert_eq!(
+                (
+                    read.id,
+                    read.created_at,
+                    read.status,
+                    read.delta,
+                    read.finalized
+                ),
+                (
+                    id.parse().unwrap(),
+                    parse_rfc3339("2026-12-25T14:00:00Z").unwrap(),
+                    ActivityStatus::Failed,
+                    Some(SignedMsat(-4)),
+                    true
+                )
+            );
+            read.kind.clone()
+        };
+        assert_eq!(
+            read(
+                json!({"kind": "anchor_bump", "channel_id": h("cc"), "confirmations": 2,
+                "fee_msat": "3", "state": "confirmed", "txid": h("aa")})
+            ),
+            ActivityKind::AnchorBump {
+                channel_id: Some(hex("cc")),
+                confirmations: 2,
+                fee: Some(Msat(3)),
+                state: TxState::Confirmed,
+                txid: hex("aa"),
+            }
+        );
+        let closed = |close| ActivityKind::ChannelClose {
+            channel_id: hex("cc"),
+            claimed: SignedMsat(-3),
+            close,
+            fee: None,
+            funding: Some(Outpoint {
+                txid: hex("ff"),
+                vout: 1,
+            }),
+            unlock_height: Some(9),
+        };
+        assert_eq!(
+            read(close("cooperative", "settled", Some("5"), Some("2"))),
+            closed(Close::Cooperative {
+                balance: Some(Msat(5)),
+                stage: CooperativeStage::Settled {
+                    loss: Some(SignedMsat(2))
+                },
+            })
+        );
+        assert_eq!(
+            read(close("cooperative", "closing", Some("5"), None)),
+            closed(Close::Cooperative {
+                balance: Some(Msat(5)),
+                stage: CooperativeStage::Closing,
+            })
+        );
+        for (closing_type, how) in [
+            ("local_force", Forced::LocalForce),
+            ("other", Forced::Other),
+            ("remote_force", Forced::RemoteForce),
+            ("revoked", Forced::Revoked),
+        ] {
+            assert_eq!(
+                read(close(closing_type, "closing", None, None)),
+                closed(Close::Forced {
+                    how,
+                    state: CloseState::Closing
+                })
+            );
+        }
+        assert_eq!(
+            read(
+                json!({"kind": "ln_receive", "amount_msat": "9007199254740993",
+                "fee_msat": "0", "payment_hash": h("ee")})
+            ),
+            ActivityKind::LnReceive {
+                amount: Msat(9_007_199_254_740_993),
+                fee: Msat(0),
+                payment_hash: h("ee").parse().unwrap(),
+            }
+        );
+        assert_eq!(
+            read(json!({"kind": "ln_send", "amount_msat": "1",
+                "failure": {"reason": "route_not_found"}, "fee_msat": null,
+                "payment_hash": h("ee")})),
+            ActivityKind::LnSend {
+                amount: Msat(1),
+                failure: Some(Failure {
+                    reason: "route_not_found".to_string(),
+                    lsp_fee: None
+                }),
+                fee: None,
+                payment_hash: h("ee").parse().unwrap(),
+            }
+        );
+        assert_eq!(
+            read(
+                json!({"kind": "onchain_deposit", "amount_msat": "1", "confirmations": 0,
+                "state": "conflicted", "txid": h("aa")})
+            ),
+            ActivityKind::OnchainDeposit {
+                amount: Msat(1),
+                confirmations: 0,
+                state: TxState::Conflicted,
+                txid: hex("aa"),
+            }
+        );
+        assert_eq!(
+            read(
+                json!({"kind": "onchain_send", "onchain_payment_id": h("04"),
+                "address": "bcrt1q", "amount_msat": null, "fee_msat": "1", "returned_msat": "2",
+                "confirmations": 0, "state": "negotiating", "txid": null})
+            ),
+            ActivityKind::OnchainSend {
+                address: "bcrt1q".to_string(),
+                amount: None,
+                confirmations: 0,
+                fee: Some(Msat(1)),
+                id: h("04").parse().unwrap(),
+                returned: Msat(2),
+                state: SendState::Negotiating,
+                txid: None,
+            }
+        );
+        assert_eq!(
+            read(
+                json!({"kind": "splice_in", "added_msat": "5", "confirmations": 1,
+                "fee_msat": "3", "state": "unconfirmed", "txid": h("aa")})
+            ),
+            ActivityKind::SpliceIn {
+                added: Msat(5),
+                confirmations: 1,
+                fee: Msat(3),
+                state: SpliceState::Unconfirmed,
+                txid: Some(hex("aa")),
+            }
+        );
+        assert_eq!(
+            read(json!({"kind": "unattributed"})),
+            ActivityKind::Unattributed
+        );
+    }
+
+    #[test]
+    fn a_page_converts_its_checkpoint_cursor_and_unreadable_entries() {
+        let id = format!("lr_{}", h("07"));
+        let page = activity(json!({
+            "entries": [{"id": id, "problem": problem()}, {"problem": problem()}],
+            "checkpoint": {"opening_balance_msat": null, "checkpoint_balance_msat": "-7",
+                "checkpoint_count": 50, "updated_at": "2026-12-25T14:00:00Z"},
+            "next": "activity.31",
+        }))
+        .unwrap();
+        let problem = Box::new(ItemProblem {
+            kind: "/problems/activity-unreadable".to_string(),
+            title: "t".to_string(),
+            detail: "d".to_string(),
+            causes: vec!["c".to_string()],
+        });
+        assert_eq!(
+            page,
+            ActivityPage {
+                entries: vec![
+                    ActivityItem::Problem {
+                        id: Some(id.parse().unwrap()),
+                        problem: problem.clone()
+                    },
+                    ActivityItem::Problem { id: None, problem },
+                ],
+                checkpoint: Some(Checkpoint {
+                    opening_balance: None,
+                    balance: SignedMsat(-7),
+                    count: 50,
+                    updated_at: parse_rfc3339("2026-12-25T14:00:00Z").unwrap(),
+                }),
+                next: Some("activity.31".parse().unwrap()),
+            }
+        );
+    }
+
+    #[test]
+    fn invalid_activity_data_is_refused_naming_what_is_wrong() {
+        let id = format!("lr_{}", h("01"));
+        let parsed: ActivityId = id.parse().unwrap();
+        let receive = |hash: &str| {
+            json!({"kind": "ln_receive", "amount_msat": "1", "fee_msat": "0",
+                   "payment_hash": hash})
+        };
+        assert_eq!(
+            one_entry(&entry(&id, "settled", None, &receive("ee"))),
+            Err(InvalidResponse::NotHex32 {
+                field: "payment_hash",
+                value: "ee".to_string()
+            })
+        );
+        assert!(matches!(
+            one_entry(&entry("zz_00", "settled", None, &receive(&h("ee")))),
+            Err(InvalidResponse::ActivityId(ActivityIdError::UnknownPrefix { key, .. }))
+                if key == "zz_00"
+        ));
+        let mut yesterday = entry(&id, "settled", None, &receive(&h("ee")));
+        yesterday["created_at"] = json!("yesterday");
+        assert!(matches!(
+            one_entry(&yesterday),
+            Err(InvalidResponse::Time {
+                field: "created_at",
+                ..
+            })
+        ));
+        for (closing_type, state, balance, loss, field) in [
+            (
+                "revoked",
+                "settled",
+                Some("5"),
+                None,
+                "channel_balance_msat",
+            ),
+            ("local_force", "settled", None, Some("1"), "close_loss_msat"),
+            (
+                "cooperative",
+                "closing",
+                Some("5"),
+                Some("1"),
+                "close_loss_msat",
+            ),
+        ] {
+            assert_eq!(
+                one_entry(&entry(
+                    &id,
+                    "settled",
+                    None,
+                    &close(closing_type, state, balance, loss)
+                )),
+                Err(InvalidResponse::CloseFieldRuledOut { id: parsed, field })
+            );
+        }
+        let mut half = close("revoked", "settled", None, None);
+        half["funding_vout"] = Value::Null;
+        assert_eq!(
+            one_entry(&entry(&id, "settled", None, &half)),
+            Err(InvalidResponse::HalfAFunding {
+                channel_id: h("cc")
+            })
+        );
+        let pending = json!({"kind": "ln_send", "amount_msat": "1",
+            "failure": {"reason": "route_not_found"}, "fee_msat": null, "payment_hash": h("ee")});
+        assert_eq!(
+            one_entry(&entry(&id, "pending", None, &pending)),
+            Err(InvalidResponse::ActivityFailureNotFailed { id: parsed })
+        );
+        assert_eq!(
+            activity(json!({"entries": [], "checkpoint": null, "next": ""})),
+            Err(InvalidResponse::EmptyField { field: "next" })
+        );
+        let mut untyped = problem();
+        untyped["type"] = json!("");
+        assert_eq!(
+            one_entry(&json!({ "problem": untyped })),
+            Err(InvalidResponse::EmptyField {
+                field: "problem type"
+            })
+        );
+    }
+
+    fn invoice(state: &str, extra: &Value) -> Value {
+        let mut invoice = json!({"payment_hash": h("ab"), "bolt11": "lnbcrt1",
+            "qr": "bitcoin:?lightning=LNBCRT1", "amount_msat": "1000",
+            "description": "coffee", "expires_at": "2026-12-25T15:00:00Z", "state": state});
+        invoice
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        json!({"path": format!("/invoices/{}", h("ab")),
+               "created_at": "2026-12-25T14:00:00Z", "invoice": invoice})
+    }
+
+    fn invoices(value: Value) -> Result<InvoicePage, InvalidResponse> {
+        InvoicePage::try_from(serde_json::from_value::<wire::Invoices>(value).unwrap())
+    }
+
+    #[test]
+    fn every_invoice_entry_converts_to_its_domain_type() {
+        let page = invoices(json!({"entries": [
+            invoice("open", &json!({})),
+            invoice("open", &json!({"failure":
+                {"reason": "fee", "withheld_msat": "2", "quoted_msat": "1"}})),
+            invoice("expired", &json!({})),
+            invoice("paid", &json!({"received_msat": "999", "withheld_msat": "1"})),
+            {"path": format!("/invoices/{}", h("cd")), "created_at": null, "problem": problem()},
+            {"created_at": "2026-12-25T14:00:00Z", "problem": problem()},
+        ], "next": "invoices.31"}))
+        .unwrap();
+        let listed = |state| {
+            InvoiceItem::Invoice(Box::new(ListedInvoice {
+                created_at: parse_rfc3339("2026-12-25T14:00:00Z").unwrap(),
+                payment_hash: h("ab").parse().unwrap(),
+                amount: Some(Msat(1_000)),
+                description: "coffee".to_string(),
+                expires_at: Some(parse_rfc3339("2026-12-25T15:00:00Z").unwrap()),
+                invoice: Invoice {
+                    bolt11: "lnbcrt1".to_string(),
+                    state,
+                },
+            }))
+        };
+        let unreadable = |payment_hash, created_at| InvoiceItem::Problem {
+            payment_hash,
+            created_at,
+            problem: Box::new(
+                ItemProblem::try_from(
+                    serde_json::from_value::<wire::ProblemDetails>(problem()).unwrap(),
+                )
+                .unwrap(),
+            ),
+        };
+        assert_eq!(
+            page,
+            InvoicePage {
+                entries: vec![
+                    listed(InvoiceState::Open { failure: None }),
+                    listed(InvoiceState::Open {
+                        failure: Some(Failure {
+                            reason: "fee".to_string(),
+                            lsp_fee: Some(LspFee::Overcharged {
+                                withheld: Msat(2),
+                                quoted: Msat(1)
+                            }),
+                        })
+                    }),
+                    listed(InvoiceState::Expired),
+                    listed(InvoiceState::Paid(Paid {
+                        received: Msat(999),
+                        withheld: Msat(1)
+                    })),
+                    unreadable(Some(h("cd").parse().unwrap()), None),
+                    unreadable(None, Some(parse_rfc3339("2026-12-25T14:00:00Z").unwrap())),
+                ],
+                next: Some("invoices.31".parse().unwrap()),
+            }
+        );
+    }
+
+    #[test]
+    fn invalid_invoice_entries_are_refused_naming_what_is_wrong() {
+        let one = |entry: Value| invoices(json!({"entries": [entry], "next": null}));
+        let mut elsewhere = invoice("open", &json!({}));
+        elsewhere["path"] = json!("/invoices/other");
+        assert_eq!(
+            one(elsewhere),
+            Err(InvalidResponse::InvoicePath {
+                path: "/invoices/other".to_string(),
+                payment_hash: Some(h("ab"))
+            })
+        );
+        assert_eq!(
+            one(json!({"path": "/payments/1", "created_at": null, "problem": problem()})),
+            Err(InvalidResponse::InvoicePath {
+                path: "/payments/1".to_string(),
+                payment_hash: None
+            })
+        );
+        assert_eq!(
+            one(invoice("paid", &json!({}))),
+            Err(InvalidResponse::PaidMissingAmounts {
+                payment_hash: h("ab")
+            })
+        );
+        assert!(matches!(
+            one(invoice("open", &json!({"expires_at": "soon"}))),
+            Err(InvalidResponse::Time {
+                field: "expires_at",
+                ..
+            })
+        ));
     }
 }

@@ -2,7 +2,7 @@
 //! `tender_api` are constructed and converted at this boundary alone.
 
 use std::collections::VecDeque;
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::io;
 use std::path::PathBuf;
 
@@ -24,9 +24,9 @@ use tender_api::{
 use tokio::net::UnixStream;
 
 use crate::domain::{
-    Address, Balance, Channel, EventError, InvalidResponse, Invoice, InvoiceRequest, Made, Node,
-    OnchainAmount, OnchainPayment, OnchainPaymentRequest, OnchainSendId, Payment, PaymentHash,
-    PaymentRequest, StreamEvent, parse_event,
+    ActivityPage, Address, Balance, Channel, Cursor, EventError, InvalidResponse, Invoice,
+    InvoicePage, InvoiceRequest, Made, Node, OnchainAmount, OnchainPayment, OnchainPaymentRequest,
+    OnchainSendId, Payment, PaymentHash, PaymentRequest, StreamEvent, parse_event,
 };
 
 /// RFC 9457 Problem Details as the CLI formats one, with the answer's `Location`.
@@ -473,6 +473,18 @@ impl Client {
             .map_err(|source| invalid(Method::GET, path, source))
     }
 
+    pub async fn activity(&self, cursor: Option<&Cursor>) -> Result<ActivityPage, ClientError> {
+        let path = listing("/activity", cursor);
+        let raw: wire::ActivityPage = self.get_wire(&path).await?;
+        ActivityPage::try_from(raw).map_err(|source| invalid(Method::GET, &path, source))
+    }
+
+    pub async fn invoices(&self, cursor: Option<&Cursor>) -> Result<InvoicePage, ClientError> {
+        let path = listing("/invoices", cursor);
+        let raw: wire::Invoices = self.get_wire(&path).await?;
+        InvoicePage::try_from(raw).map_err(|source| invalid(Method::GET, &path, source))
+    }
+
     pub async fn create_invoice(
         &self,
         request: &InvoiceRequest,
@@ -589,6 +601,26 @@ impl Client {
             ready: VecDeque::new(),
         })
     }
+}
+
+/// `path`, asking for the page at `cursor`, percent-encoded so it stays one query value.
+fn listing(path: &str, cursor: Option<&Cursor>) -> String {
+    cursor.map_or_else(
+        || path.to_string(),
+        |cursor| {
+            cursor
+                .to_string()
+                .bytes()
+                .fold(format!("{path}?cursor="), |mut query, byte| {
+                    if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+                        query.push(char::from(byte));
+                    } else {
+                        let _ = write!(query, "%{byte:02X}");
+                    }
+                    query
+                })
+        },
+    )
 }
 
 fn invalid(method: Method, path: &str, source: InvalidResponse) -> ClientError {
@@ -988,6 +1020,17 @@ mod tests {
                 "{expected}: {found:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_cursor_stays_one_query_value() {
+        let at = |cursor: &str| listing("/activity", Some(&cursor.parse().unwrap()));
+        assert_eq!(listing("/invoices", None), "/invoices");
+        assert_eq!(at("activity.0a1f"), "/activity?cursor=activity.0a1f");
+        assert_eq!(
+            at("a b&cursor=c#%é"),
+            "/activity?cursor=a%20b%26cursor%3Dc%23%25%C3%A9"
+        );
     }
 
     #[tokio::test]

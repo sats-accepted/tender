@@ -18,9 +18,11 @@ use std::time::{Duration, SystemTime, SystemTimeError, UNIX_EPOCH};
 use clap::{Parser, Subcommand};
 use client::{Answer, Client, ClientError, EarlierOnchainSend, EarlierSend, Events};
 use domain::{
-    Channel, ChannelState, Commitments, Failure, Funding, Invoice, InvoiceRequest, InvoiceState,
-    OnchainAmount, OnchainFeeRate, OnchainPayment, OnchainPaymentRequest, OnchainPaymentState,
-    OnchainSendId, Payment, PaymentHash, PaymentRequest, PaymentState, StreamEvent,
+    ActivityEntry, ActivityItem, ActivityKind, ActivityPage, Channel, ChannelState, Checkpoint,
+    Close, Commitments, CooperativeStage, Cursor, Failure, Forced, Funding, Invoice, InvoiceItem,
+    InvoicePage, InvoiceRequest, InvoiceState, ListedInvoice, OnchainAmount, OnchainFeeRate,
+    OnchainPayment, OnchainPaymentRequest, OnchainPaymentState, OnchainSendId, Payment,
+    PaymentHash, PaymentRequest, PaymentState, StreamEvent,
 };
 use tender_api::default_socket;
 use tender_api::time::rfc3339;
@@ -100,6 +102,12 @@ impl FromStr for PayAmount {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Print one page of the activity feed, every change to the balance, newest first
+    Activity {
+        /// The `next cursor` of the page before the one to print
+        #[arg(long, value_name = "TOKEN")]
+        cursor: Option<Cursor>,
+    },
     /// Print a new on-chain address
     Address,
     /// Print what the wallet can spend, and what is pending beside it
@@ -124,6 +132,12 @@ enum Command {
     Channels,
     /// Print the node's ID
     Info,
+    /// Print one page of invoices, newest first
+    Invoices {
+        /// The `next cursor` of the page before the one to print
+        #[arg(long, value_name = "TOKEN")]
+        cursor: Option<Cursor>,
+    },
     /// Pay a BOLT11 invoice or an on-chain address, then follow the payment until it settles
     Pay {
         /// The invoice or address as scanned or pasted: bare, behind `lightning:`, or in a BIP 321
@@ -1577,6 +1591,233 @@ fn described_pending(part: &PendingPart<String>) -> String {
     }
 }
 
+fn or_unknown(value: Option<impl Display>) -> String {
+    value.map_or_else(|| "unknown".to_string(), |value| value.to_string())
+}
+
+#[expect(clippy::too_many_lines, reason = "one arm per kind of entry")]
+fn described_kind(kind: &ActivityKind) -> String {
+    match kind {
+        ActivityKind::AnchorBump {
+            channel_id,
+            confirmations,
+            fee,
+            state,
+            txid,
+        } => format!(
+            "anchor_bump {txid} {state}, confirmations {confirmations}, fee {}, channel {}",
+            or_unknown(*fee),
+            or_unknown(channel_id.as_ref())
+        ),
+        ActivityKind::ChannelClose {
+            channel_id,
+            claimed,
+            close,
+            fee,
+            funding,
+            unlock_height,
+        } => {
+            let how = match close {
+                Close::Cooperative { balance, stage } => match stage {
+                    CooperativeStage::Closing => {
+                        format!("cooperative, balance before {}", or_unknown(*balance))
+                    }
+                    CooperativeStage::Settled { loss } => format!(
+                        "cooperative, balance before {}, loss {}",
+                        or_unknown(*balance),
+                        or_unknown(*loss)
+                    ),
+                },
+                Close::Forced { how, .. } => match how {
+                    Forced::LocalForce => "local_force",
+                    Forced::Other => "other",
+                    Forced::RemoteForce => "remote_force",
+                    Forced::Revoked => "revoked",
+                }
+                .to_string(),
+            };
+            let funding = funding.as_ref().map_or_else(
+                || "unknown".to_string(),
+                |outpoint| format!("{}:{}", outpoint.txid, outpoint.vout),
+            );
+            let unlock = unlock_height
+                .map_or_else(String::new, |height| format!(", unlocks at block {height}"));
+            format!(
+                "channel_close {channel_id} {}, {how}, claimed {claimed}, fee {}, funding \
+                 {funding}{unlock}",
+                close.state(),
+                or_unknown(*fee)
+            )
+        }
+        ActivityKind::LnReceive {
+            amount,
+            fee,
+            payment_hash,
+        } => format!("ln_receive {amount}, fee {fee}, payment {payment_hash}"),
+        ActivityKind::LnSend {
+            amount,
+            failure,
+            fee,
+            payment_hash,
+        } => {
+            let failure = failure
+                .as_ref()
+                .map_or_else(String::new, |failure| format!(", failure {failure}"));
+            format!(
+                "ln_send {amount}, fee {}, payment {payment_hash}{failure}",
+                or_unknown(*fee)
+            )
+        }
+        ActivityKind::OnchainDeposit {
+            amount,
+            confirmations,
+            state,
+            txid,
+        } => format!("onchain_deposit {amount}, {txid} {state}, confirmations {confirmations}"),
+        ActivityKind::OnchainSend {
+            address,
+            amount,
+            confirmations,
+            fee,
+            id,
+            returned,
+            state,
+            txid,
+        } => format!(
+            "onchain_send {} to {address}, fee {}, returned {returned}, {state}, txid {}, \
+             confirmations {confirmations}, id {id}",
+            or_unknown(*amount),
+            or_unknown(*fee),
+            or_unknown(txid.as_ref())
+        ),
+        ActivityKind::SpliceIn {
+            added,
+            confirmations,
+            fee,
+            state,
+            txid,
+        } => format!(
+            "splice_in {added}, fee {fee}, {state}, txid {}, confirmations {confirmations}",
+            or_unknown(txid.as_ref())
+        ),
+        ActivityKind::Unattributed => "unattributed".to_string(),
+    }
+}
+
+fn described_entry(entry: &ActivityEntry) -> String {
+    let finality = if entry.finalized {
+        "final"
+    } else {
+        "not final"
+    };
+    format!(
+        "{} {} {} ({finality}): {} [{}]",
+        rfc3339(entry.created_at),
+        entry.status,
+        or_unknown(entry.delta),
+        described_kind(&entry.kind),
+        entry.id
+    )
+}
+
+fn described_checkpoint(checkpoint: Checkpoint) -> String {
+    format!(
+        "checkpoint: {} folded entries summing to {}, opening balance {}, updated {}",
+        checkpoint.count,
+        checkpoint.balance,
+        or_unknown(checkpoint.opening_balance),
+        rfc3339(checkpoint.updated_at)
+    )
+}
+
+/// The lines every page ends with, and the one an empty page is.
+fn paged(mut lines: Vec<String>, footer: Option<String>, next: Option<&Cursor>) -> Vec<String> {
+    if lines.is_empty() {
+        lines.push("no entries on this page".to_string());
+    }
+    lines.extend(footer);
+    lines.extend(next.map(|next| format!("next cursor: {next}")));
+    lines
+}
+
+/// What `tender activity` prints.
+fn listed_activity(page: &ActivityPage) -> Vec<String> {
+    let entries = page
+        .entries
+        .iter()
+        .map(|item| match item {
+            ActivityItem::Entry(entry) => described_entry(entry),
+            ActivityItem::Problem { id, problem } => {
+                format!("unreadable entry {}: {problem}", or_unknown(*id))
+            }
+        })
+        .collect();
+    paged(
+        entries,
+        page.checkpoint.map(described_checkpoint),
+        page.next.as_ref(),
+    )
+}
+
+fn described_invoice(listed: &ListedInvoice) -> String {
+    let state = match &listed.invoice.state {
+        InvoiceState::Expired => "expired".to_string(),
+        InvoiceState::Open { failure: None } => "open".to_string(),
+        InvoiceState::Open {
+            failure: Some(failure),
+        } => format!("open (last payment failed: {failure})"),
+        InvoiceState::Paid(paid) => format!(
+            "paid (received {}, the LSP withheld {})",
+            paid.received, paid.withheld
+        ),
+    };
+    format!(
+        "{} {state} {}, payment {}, expires {}, description {:?}",
+        rfc3339(listed.created_at),
+        or_unknown(listed.amount),
+        listed.payment_hash,
+        or_unknown(listed.expires_at.map(rfc3339)),
+        listed.description
+    )
+}
+
+/// What `tender invoices` prints.
+fn listed_invoices(page: &InvoicePage) -> Vec<String> {
+    let entries = page
+        .entries
+        .iter()
+        .map(|item| match item {
+            InvoiceItem::Invoice(listed) => described_invoice(listed),
+            InvoiceItem::Problem {
+                payment_hash,
+                created_at,
+                problem,
+            } => format!(
+                "unreadable invoice {}, created {}: {problem}",
+                or_unknown(payment_hash.as_ref()),
+                or_unknown(created_at.map(rfc3339))
+            ),
+        })
+        .collect();
+    paged(entries, None, page.next.as_ref())
+}
+
+async fn activity(client: &Client, cursor: Option<Cursor>) -> Result<(), Box<dyn Error>> {
+    let page = client.activity(cursor.as_ref()).await?;
+    listed_activity(&page)
+        .into_iter()
+        .try_for_each(|line| print("the activity", line))?;
+    Ok(())
+}
+
+async fn invoices(client: &Client, cursor: Option<Cursor>) -> Result<(), Box<dyn Error>> {
+    let page = client.invoices(cursor.as_ref()).await?;
+    listed_invoices(&page)
+        .into_iter()
+        .try_for_each(|line| print("the invoices", line))?;
+    Ok(())
+}
+
 /// Prints the balance, warning of funds it leaves out and of a chain view older than `max_age`.
 async fn balance(client: &Client, max_age: MaxAge) -> Result<(), Box<dyn Error>> {
     // Read first, so a clock that fails prints no balance.
@@ -1628,6 +1869,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
     )?;
     let client = Client::new(socket.clone());
     match cli.command {
+        Command::Activity { cursor } => activity(&client, cursor).await?,
         Command::Address => {
             let address = client.create_address().await?;
             print("the address", address)?;
@@ -1649,6 +1891,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
             let node = client.node().await?;
             print("the node ID", node.id())?;
         }
+        Command::Invoices { cursor } => invoices(&client, cursor).await?,
         Command::Pay {
             destination,
             amount,
@@ -2919,5 +3162,233 @@ mod tests {
             Some(CliError::BumpOutcomeUnread { path: p, .. }) if p == &path
         ));
         assert!(outcome_unread.source().is_some());
+    }
+
+    fn activity_page(value: Value) -> ActivityPage {
+        ActivityPage::try_from(serde_json::from_value::<tender_api::ActivityPage>(value).unwrap())
+            .unwrap()
+    }
+
+    fn invoice_page(value: Value) -> InvoicePage {
+        InvoicePage::try_from(serde_json::from_value::<tender_api::Invoices>(value).unwrap())
+            .unwrap()
+    }
+
+    fn unreadable() -> Value {
+        json!({"type": "/problems/x", "title": "Unreadable", "status": 500, "detail": "Check.",
+               "causes": ["corrupt"]})
+    }
+
+    #[test]
+    fn an_activity_page_prints_a_line_per_entry_then_the_checkpoint_and_cursor() {
+        let hash = "ee".repeat(32);
+        let id = format!("ls_{hash}");
+        let page = activity_page(json!({
+            "entries": [
+                {"id": id, "created_at": "2026-12-25T14:00:00Z", "status": "failed",
+                 "delta_msat": null, "finalized": false, "kind": "ln_send",
+                 "amount_msat": "1000", "failure": {"reason": "route_not_found"},
+                 "fee_msat": null, "payment_hash": hash},
+                {"id": id, "problem": unreadable()},
+            ],
+            "checkpoint": {"opening_balance_msat": "5", "checkpoint_balance_msat": "-7",
+                "checkpoint_count": 50, "updated_at": "2026-12-25T15:00:00Z"},
+            "next": "activity.31",
+        }));
+        assert_eq!(
+            listed_activity(&page),
+            [
+                format!(
+                    "2026-12-25T14:00:00Z failed unknown (not final): ln_send 1000 msat, fee \
+                     unknown, payment {hash}, failure route_not_found [{id}]"
+                ),
+                format!(
+                    "unreadable entry {id}: Unreadable (/problems/x). Check.\n  because: corrupt"
+                ),
+                "checkpoint: 50 folded entries summing to -7 msat, opening balance 5 msat, \
+                 updated 2026-12-25T15:00:00Z"
+                    .to_string(),
+                "next cursor: activity.31".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_invoice_page_prints_a_line_per_entry_and_the_cursor() {
+        let hash = "ab".repeat(32);
+        let page = invoice_page(json!({
+            "entries": [
+                {"path": format!("/invoices/{hash}"), "created_at": "2026-12-25T14:00:00Z",
+                 "invoice": {"payment_hash": hash, "bolt11": "lnbcrt1", "qr": "q",
+                    "amount_msat": "1000", "description": "a\nb", "expires_at": null,
+                    "state": "paid", "received_msat": "999", "withheld_msat": "1"}},
+                {"created_at": null, "problem": unreadable()},
+            ],
+            "next": "invoices.31",
+        }));
+        assert_eq!(
+            listed_invoices(&page),
+            [
+                format!(
+                    "2026-12-25T14:00:00Z paid (received 999 msat, the LSP withheld 1 msat) \
+                     1000 msat, payment {hash}, expires unknown, description \"a\\nb\""
+                ),
+                "unreadable invoice unknown, created unknown: Unreadable (/problems/x). \
+                 Check.\n  because: corrupt"
+                    .to_string(),
+                "next cursor: invoices.31".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_empty_last_page_says_so_and_names_no_cursor() {
+        let activity = activity_page(json!({"entries": [], "checkpoint": null, "next": null}));
+        assert_eq!(listed_activity(&activity), ["no entries on this page"]);
+        let invoices = invoice_page(json!({"entries": [], "next": null}));
+        assert_eq!(listed_invoices(&invoices), ["no entries on this page"]);
+    }
+
+    #[test]
+    fn every_activity_kind_prints_its_fields() {
+        let h = |byte: &str| byte.repeat(32);
+        let line = |kind: Value| {
+            let mut entry = json!({"id": format!("lr_{}", h("01")),
+                "created_at": "2026-12-25T14:00:00Z", "status": "settled",
+                "delta_msat": "-4", "finalized": true});
+            entry
+                .as_object_mut()
+                .unwrap()
+                .extend(kind.as_object().unwrap().clone());
+            let page = activity_page(json!({"entries": [entry], "checkpoint": null, "next": null}));
+            let lines = listed_activity(&page);
+            let [only] = lines.as_slice() else {
+                panic!("{lines:?}");
+            };
+            only.strip_prefix("2026-12-25T14:00:00Z settled -4 msat (final): ")
+                .and_then(|rest| rest.strip_suffix(&format!(" [lr_{}]", h("01"))))
+                .unwrap()
+                .to_string()
+        };
+        let (aa, cc, ee, ff) = (h("aa"), h("cc"), h("ee"), h("ff"));
+        assert_eq!(
+            line(
+                json!({"kind": "anchor_bump", "channel_id": null, "confirmations": 0,
+                "fee_msat": null, "state": "unconfirmed", "txid": aa})
+            ),
+            format!("anchor_bump {aa} unconfirmed, confirmations 0, fee unknown, channel unknown")
+        );
+        assert_eq!(
+            line(json!({"kind": "channel_close", "channel_id": cc,
+                "closing_type": "cooperative", "channel_balance_msat": "5", "claimed_msat": "3",
+                "fee_msat": "0", "close_loss_msat": "2", "funding_txid": ff, "funding_vout": 1,
+                "state": "settled", "unlock_height": null})),
+            format!(
+                "channel_close {cc} settled, cooperative, balance before 5 msat, loss 2 msat, \
+                 claimed 3 msat, fee 0 msat, funding {ff}:1"
+            )
+        );
+        assert_eq!(
+            line(json!({"kind": "channel_close", "channel_id": cc,
+                "closing_type": "local_force", "channel_balance_msat": null,
+                "claimed_msat": "0", "fee_msat": null, "close_loss_msat": null,
+                "funding_txid": null, "funding_vout": null, "state": "closing",
+                "unlock_height": 144})),
+            format!(
+                "channel_close {cc} closing, local_force, claimed 0 msat, fee unknown, funding \
+                 unknown, unlocks at block 144"
+            )
+        );
+        assert_eq!(
+            line(
+                json!({"kind": "ln_receive", "amount_msat": "7", "fee_msat": "1",
+                "payment_hash": ee})
+            ),
+            format!("ln_receive 7 msat, fee 1 msat, payment {ee}")
+        );
+        assert_eq!(
+            line(
+                json!({"kind": "onchain_deposit", "amount_msat": "7", "confirmations": 6,
+                "state": "confirmed", "txid": aa})
+            ),
+            format!("onchain_deposit 7 msat, {aa} confirmed, confirmations 6")
+        );
+        assert_eq!(
+            line(
+                json!({"kind": "onchain_send", "onchain_payment_id": ee, "address": "bcrt1q",
+                "amount_msat": "7", "fee_msat": "1", "returned_msat": "0",
+                "confirmations": 0, "state": "confirming", "txid": aa})
+            ),
+            format!(
+                "onchain_send 7 msat to bcrt1q, fee 1 msat, returned 0 msat, confirming, txid \
+                 {aa}, confirmations 0, id {ee}"
+            )
+        );
+        assert_eq!(
+            line(
+                json!({"kind": "splice_in", "added_msat": "5", "confirmations": 0,
+                "fee_msat": "3", "state": "failed", "txid": null})
+            ),
+            "splice_in 5 msat, fee 3 msat, failed, txid unknown, confirmations 0"
+        );
+        assert_eq!(line(json!({"kind": "unattributed"})), "unattributed");
+    }
+
+    #[test]
+    fn an_unpaid_invoice_prints_its_state_and_last_failure() {
+        let hash = "ab".repeat(32);
+        let line = |state: &str, failure: Value| {
+            let page = invoice_page(json!({"entries": [
+                {"path": format!("/invoices/{hash}"), "created_at": "2026-12-25T14:00:00Z",
+                 "invoice": {"payment_hash": hash, "bolt11": "lnbcrt1", "qr": "q",
+                    "amount_msat": null, "description": "", "state": state,
+                    "expires_at": "2026-12-25T15:00:00Z", "failure": failure}}
+            ], "next": null}));
+            listed_invoices(&page)
+        };
+        for (state, failure, shown) in [
+            ("expired", Value::Null, "expired"),
+            ("open", Value::Null, "open"),
+            (
+                "open",
+                json!({"reason": "route_not_found"}),
+                "open (last payment failed: route_not_found)",
+            ),
+        ] {
+            assert_eq!(
+                line(state, failure),
+                [format!(
+                    "2026-12-25T14:00:00Z {shown} unknown, payment {hash}, expires \
+                     2026-12-25T15:00:00Z, description \"\""
+                )]
+            );
+        }
+    }
+
+    #[test]
+    fn the_lists_take_a_cursor() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(["tender"].iter().chain(args)).map(|cli| match cli.command {
+                Command::Activity { cursor } => ("activity", cursor),
+                Command::Invoices { cursor } => ("invoices", cursor),
+                _ => panic!("another command"),
+            })
+        };
+        for name in ["activity", "invoices"] {
+            assert_eq!(parse(&[name]).unwrap(), (name, None));
+            assert_eq!(
+                parse(&[name, "--cursor", "x.31"]).unwrap(),
+                (name, Some("x.31".parse().unwrap()))
+            );
+            for (refused, kind) in [
+                (
+                    &[name, "--cursor", ""][..],
+                    clap::error::ErrorKind::ValueValidation,
+                ),
+                (&[name, "--cursor"], clap::error::ErrorKind::InvalidValue),
+            ] {
+                assert_eq!(parse(refused).unwrap_err().kind(), kind, "{refused:?}");
+            }
+        }
     }
 }

@@ -1658,6 +1658,60 @@ whose line numbers are given; bolts master `191462825`, and `bdk_wallet`
     (otherwise it skips writing payment records and broadcasting while still
     returning `Ok(txid)`). Both `send_to_address` and `bump_fee_rbf` re-check
     `fail_stop.admit()` under the `persister` lock.
+- Read on 2026-12-25 at LDK Node `a56fe9d`:
+  - `DirectBumpOutcome` (`src/payment/onchain.rs:52-65`),
+    `PreparedBroadcastOutcome` (`src/payment/onchain.rs:70-82`), and
+    `SpliceBumpOutcome` (`src/payment/onchain.rs:89-101`), re-exported at
+    `src/payment/mod.rs:42-43` and `src/lib.rs:202-203`.
+  - `OnchainPayment::prepare_bump_fee_rbf` (`src/payment/onchain.rs:288-307`;
+    `Wallet::prepare_bump_fee_rbf` at `src/wallet/mod.rs:3816-4159`): persists
+    `PreparedSendKind::BumpRbf { replaces_txids }` at fork-private enum tag
+    `255` (`src/wallet/prepared_tx.rs:54, 63-65`; empty `replaces_txids`
+    rejected at `:131-136`) in the existing `prepared_onchain_txs` KV namespace
+    under `FailStopOperation::PreparedOnchainTxWrite`
+    (`src/wallet/mod.rs:4141-4154`) before calling `ensure_prepared_tx_applied`
+    (`src/wallet/mod.rs:4156-4157`) without broadcasting. Repeating a call with
+    the same `op_id` and matching parameters re-applies the stored record and
+    returns its summary, while mismatched parameters fail with
+    `Error::PreparedOnchainTxMismatch` (`src/wallet/mod.rs:3846-3857`).
+    Validates ownership,
+    channel safety, no confirmed replaced transaction, no in-view descendant or
+    locked output, and that every `replaces_txids` entry in the graph conflicts
+    with the target (`src/wallet/mod.rs:3861-3928, 3948-3998`); checks
+    `FEERATE_FLOOR_SATS_PER_KW` (`:3828-3831`), `u32` sat/kWu bounds
+    (`:3832-3834`), `old_fee_rate + FeeRate::BROADCAST_MIN` (`:4000-4009`),
+    anchor reserve (`:4055-4071`), and BIP 125 Rules 3 & 4 absolute fee
+    increase on the signed replacement weight (`:4114-4124`); maps
+    `CreateTxError::CoinSelection` to `Error::InsufficientFunds` (`:4040-4042`,
+    and in `Wallet::bump_fee_rbf` at `src/wallet/mod.rs:5827, 5832`) and
+    `ExtractTxError::AbsurdFeeRate` to `Error::InvalidFeeRate` (`:4107`).
+  - `OnchainPayment::broadcast_prepared_onchain_tx`
+    (`src/payment/onchain.rs:324-329`; `Wallet::broadcast_prepared_onchain_tx`
+    at `src/wallet/mod.rs:4168-4191`): returns
+    `Result<PreparedBroadcastOutcome, Error>` (`Broadcast { txid }` when
+    `ensure_prepared_tx_applied` returns `Ok(true)`, else `Skipped { txid }`).
+    In `ensure_prepared_tx_applied` (`src/wallet/mod.rs:3378-3614`), `BumpRbf`
+    allows displacing only unconfirmed txids in `replaces_txids` with no
+    in-view descendant or locked output when no replaced txid has confirmed
+    (`:3393-3433`), and on both `ApplyUnconfirmed` and
+    `EnsurePaymentRecordsOnly` preserves the original `PaymentId`, extends
+    `conflicting_txids` with every replaced txid, and drops any stray
+    `PaymentId(txid)` payment and tracker entry (`:3537-3611`).
+  - `Node::bump_splice_out_fee` (`src/lib.rs:3130-3263`, with error mappers
+    `map_splice_channel_api_error` at `src/lib.rs:3824-3833` and
+    `map_splice_bump_contribution_error` at `src/lib.rs:3835-3862`): checks
+    fail-stop, running state, `u32` sat/kWu bounds, active splice candidates
+    (`NegotiationInProgress`), no confirmed candidate, pure splice-out prior
+    contribution (`inputs().is_empty() && !outputs().is_empty()`), and
+    `expected_prior_ids`; builds a channel-only contribution via
+    `FundingTemplate::with_prior_contribution(feerate, feerate).build()` with no
+    coin selection source (mapping
+    `MissingCoinSelectionSource | InvalidSpliceValue` to
+    `Error::InsufficientFunds`, `:3222-3235`); hands off via
+    `contribute_splice_typed` under `user_splice_id` (`:3242-3262`), mapping
+    typed `SpliceContributionError` into
+    `SpliceBumpOutcome::{Bumped, FeeRateTooLow, NegotiationInProgress,
+    NotBumpable}` or `Error::ChannelSplicingFailed`.
 - Read on 2026-12-24 at rust-lightning `b050555cf` and LDK Node `5bad9b7`,
   on a round the LSP starts over the wallet's splice-out:
   - On `tx_init_rbf` the receiver puts its own contribution in the new round:

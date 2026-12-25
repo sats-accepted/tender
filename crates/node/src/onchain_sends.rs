@@ -19,9 +19,9 @@ use ldk_node::lightning::util::persist::PageToken;
 use ldk_node::lightning_types::payment::PaymentHash;
 use ldk_node::payment::OnchainTxStatus;
 use ldk_node::{
-    ChannelDetails, Event, Node, NodeError, OnchainOperationId, PreparedOnchainTx,
-    SpliceContribution, SpliceFailureReason, SpliceOutRound, SpliceOutRoundState, SpliceParameters,
-    SpliceTxStatus, UserSpliceId,
+    ChannelDetails, Event, Node, NodeError, OnchainOperationId, PreparedBroadcastOutcome,
+    PreparedOnchainTx, SpliceContribution, SpliceFailureReason, SpliceOutRound,
+    SpliceOutRoundState, SpliceParameters, SpliceTxStatus, UserSpliceId,
 };
 use tender_core::amount::{Msat, Sat};
 use tender_core::fee_rate::{FeeRate, MaxOnchainFeeRate, ResolvedRate, SatPerVb};
@@ -2780,10 +2780,18 @@ pub(crate) fn send_view_on_node(
 fn classify_startup_broadcast(
     id: OnchainSendId,
     op_id: OnchainOperationId,
-    result: Result<Txid, NodeError>,
+    result: Result<PreparedBroadcastOutcome, NodeError>,
 ) -> Result<(), SettleError> {
     match result {
-        Ok(_) => Ok(()),
+        Ok(PreparedBroadcastOutcome::Broadcast { .. }) => Ok(()),
+        Ok(PreparedBroadcastOutcome::Skipped { txid }) => {
+            log::info!(
+                "skipped startup rebroadcast of direct send {id} (version {}, txid {txid}): \
+                 already resolved or blocked",
+                op_id.version
+            );
+            Ok(())
+        }
         Err(source @ (NodeError::CorruptPreparedOnchainTx | NodeError::InvalidPaymentId)) => {
             log::warn!(
                 "passing over startup rebroadcast of direct send {id} (version {}): {source}",
@@ -2819,11 +2827,21 @@ pub(crate) fn broadcast_prepared_best_effort(
     id: OnchainSendId,
     op_id: OnchainOperationId,
 ) {
-    if let Err(source) = node.onchain_payment().broadcast_prepared_onchain_tx(op_id) {
-        log::warn!(
-            "rebroadcasting prepared direct send {id} (version {}): {source}",
-            op_id.version
-        );
+    match node.onchain_payment().broadcast_prepared_onchain_tx(op_id) {
+        Ok(PreparedBroadcastOutcome::Broadcast { .. }) => {}
+        Ok(PreparedBroadcastOutcome::Skipped { txid }) => {
+            log::info!(
+                "skipped rebroadcast of prepared direct send {id} (version {}, txid {txid}): \
+                 already resolved or blocked",
+                op_id.version
+            );
+        }
+        Err(source) => {
+            log::warn!(
+                "rebroadcasting prepared direct send {id} (version {}): {source}",
+                op_id.version
+            );
+        }
     }
 }
 
@@ -7542,7 +7560,22 @@ pub(crate) mod tests {
     #[test]
     fn classify_startup_broadcast_passes_over_corrupt_or_missing_and_fails_on_store_errors() {
         let op = direct_op(ID, 3);
-        assert!(classify_startup_broadcast(ID, op, Ok(txid(7))).is_ok());
+        assert!(
+            classify_startup_broadcast(
+                ID,
+                op,
+                Ok(PreparedBroadcastOutcome::Broadcast { txid: txid(7) }),
+            )
+            .is_ok()
+        );
+        assert!(
+            classify_startup_broadcast(
+                ID,
+                op,
+                Ok(PreparedBroadcastOutcome::Skipped { txid: txid(7) }),
+            )
+            .is_ok()
+        );
         assert!(
             classify_startup_broadcast(ID, op, Err(NodeError::CorruptPreparedOnchainTx)).is_ok()
         );

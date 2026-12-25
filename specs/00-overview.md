@@ -1510,6 +1510,19 @@ read on 2026-11-22 or later say so.
   `CorruptPreparedOnchainTx` and `PreparedOnchainTxMismatch`, and direct sends
   and RBF bumps re-check the fail-stop under the wallet persister lock. The
   LSP's LDK Server stays on `8902f23` on rust-lightning `8653ce2e1`.
+- Later on 2026-12-25 the wallet moved to LDK Node `a56fe9d`, on the same branch
+  (`wallet-0.3`) and rust-lightning `b050555cf`: `815c1c3` plus one commit
+  (`a56fe9d`; spec 03, Evidence). `OnchainPayment` gains `prepare_bump_fee_rbf`
+  returning `DirectBumpOutcome` (`Prepared` or `FeeRateTooLow`), storing each
+  prepared replacement record under `PreparedSendKind::BumpRbf` (fork-private
+  enum tag `255`) in the existing `prepared_onchain_txs` KV namespace;
+  `OnchainPayment::broadcast_prepared_onchain_tx` returns
+  `PreparedBroadcastOutcome` (`Broadcast` or `Skipped`); `bump_fee_rbf` and
+  `prepare_bump_fee_rbf` map `CreateTxError::CoinSelection` to
+  `Error::InsufficientFunds`; and `Node` gains `bump_splice_out_fee` returning
+  `SpliceBumpOutcome` (`Bumped`, `FeeRateTooLow`, `NegotiationInProgress`, or
+  `NotBumpable`). The LSP's LDK Server stays on `8902f23` on rust-lightning
+  `8653ce2e1`.
 - RUSTSEC-2026-0543 (2026-09-14, informational "unmaintained", no patched
   version; chronotope/chrono#1768) marks every chrono release unmaintained,
   with jiff and time as alternatives. The wallet does not depend on chrono:
@@ -1912,7 +1925,7 @@ read on 2026-11-22 or later say so.
   feerate would bring back the disagreement this spec rejects. Settled by an
   LDK Node hook that refuses an inbound channel by type, or a check once the
   channel exists and what the wallet does on a mismatch.
-- **Leaving the forks.** The wallet runs the fork's LDK Node `815c1c3` on
+- **Leaving the forks.** The wallet runs the fork's LDK Node `a56fe9d` on
   rust-lightning `b050555cf` and the LSP its `8902f23` on rust-lightning
   `8653ce2e1` (both on branch `wallet-0.3`), through LDK Server `3c4a656`; the
   wallet also takes esplora-client and bdk_esplora from forks (Evidence).
@@ -1963,9 +1976,12 @@ read on 2026-11-22 or later say so.
   the request on record,
   `Node::inbound_payment_by_hash` and its pre-`claim_funds` barrier,
   `OnchainPayment::{list_unspent, tx_status, max_send_amount, best_block_height,
-  prepare_send_to_address, prepare_send_all_to_address, prepared_onchain_tx,
-  broadcast_prepared_onchain_tx}`, the `prepared_onchain_txs` KV namespace
-  (fork TLVs `1_000_002` up and amount variants `253` and `254`) with
+  prepare_send_to_address, prepare_send_all_to_address, prepare_bump_fee_rbf,
+  prepared_onchain_tx, broadcast_prepared_onchain_tx}`, `DirectBumpOutcome`,
+  `PreparedBroadcastOutcome`, `Node::bump_splice_out_fee`, `SpliceBumpOutcome`,
+  `bump_fee_rbf`'s `CreateTxError::CoinSelection` to `InsufficientFunds` fix,
+  the `prepared_onchain_txs` KV namespace
+  (fork TLVs `1_000_002` up and kind variants `253` to `255`) with
   `FailStopOperation::{PreparedOnchainTxWrite, PreparedOnchainTxPersist}`,
   `UnspentOutput::is_internal`, `Event::OnchainWalletSynced` (`txs` at odd
   TLV 5), broadcast-time `self_role` provenance facts, and

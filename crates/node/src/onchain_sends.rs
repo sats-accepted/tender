@@ -1070,11 +1070,16 @@ impl OnchainSend {
             }
     }
 
-    pub(crate) fn current_user_splice_id(&self) -> Option<UserSpliceId> {
+    fn current_user_splice_id(&self) -> Option<UserSpliceId> {
         match self.attempt.kind {
             AttemptKind::Direct { .. } => None,
             AttemptKind::SpliceOut(id) => Some(id),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn current_user_splice_id_for_test(&self) -> Option<UserSpliceId> {
+        self.current_user_splice_id()
     }
 
     pub(crate) fn bump_splices(&self) -> &[UserSpliceId] {
@@ -1091,11 +1096,16 @@ impl OnchainSend {
         }
     }
 
-    pub(crate) fn latest_direct_bump(&self) -> Option<u32> {
+    fn latest_direct_bump(&self) -> Option<u32> {
         match &self.recorded {
             Recorded::Failed(_) | Recorded::Negotiating => None,
             Recorded::Signed(signed) => signed.latest_direct_bump,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn latest_direct_bump_for_test(&self) -> Option<u32> {
+        self.latest_direct_bump()
     }
 
     /// The in-flight direct operation id: an unbuilt initial direct attempt or a pending direct bump.
@@ -3741,7 +3751,7 @@ pub(crate) mod tests {
 
     /// Longer than any test runs.
     pub(crate) fn patience() -> Patience {
-        Patience::from_now(std::time::Duration::from_secs(600))
+        Patience::from_now_for_test(std::time::Duration::from_secs(600))
     }
 
     /// Records an attempt at `request` that LDK is never asked for, if by `ldk` one may begin.
@@ -6485,7 +6495,7 @@ pub(crate) mod tests {
         let wait = std::time::Duration::from_millis(1);
         block_on(async {
             let clear = |starting| {
-                let patience = Patience::from_now(wait);
+                let patience = Patience::from_now_for_test(wait);
                 kv.clear_onchain_send(
                     ActivityStore::new(kv.clone()),
                     starting,
@@ -6506,7 +6516,7 @@ pub(crate) mod tests {
             ));
             drop(held);
             // A free lock is taken though the time is up.
-            let patience = Patience::from_now(std::time::Duration::ZERO);
+            let patience = Patience::from_now_for_test(std::time::Duration::ZERO);
             tokio::time::sleep(wait).await;
             let request = request();
             let activity = ActivityStore::new(kv.clone());

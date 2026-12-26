@@ -865,10 +865,10 @@ fn warn_entry_problem(error: &InvoiceEntryError) {
 async fn invoices_page_with<F, Fut>(
     kv: &KvStore,
     cursor: Option<InvoiceCursor>,
-    mut lookup_state: F,
+    lookup_state: F,
 ) -> Result<InvoicePage, InvoicesError>
 where
-    F: FnMut(Bolt11Invoice) -> Fut,
+    F: Fn(Bolt11Invoice) -> Fut,
     Fut: Future<Output = Result<CoreState, InvoiceError>>,
 {
     let page_token = match cursor.as_ref() {
@@ -934,7 +934,7 @@ where
             });
             continue;
         };
-        match read_invoice_with(kv, payment_hash, &mut lookup_state).await {
+        match read_invoice_with(kv, payment_hash, &lookup_state).await {
             Ok(Some(invoice)) => {
                 let created_at = invoice.bolt11().duration_since_epoch();
                 entries.push(InvoiceEntry::Invoice {
@@ -2363,7 +2363,7 @@ mod tests {
                 "shutdown",
             ),
         ] {
-            let mut slot = Some(lookup_err);
+            let slot = std::cell::Cell::new(Some(lookup_err));
             let err = block_on(invoices_page_with(&kv, None, |bolt11| {
                 let err = if bolt11.payment_hash() == h_ok {
                     slot.take()

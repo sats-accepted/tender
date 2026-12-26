@@ -194,7 +194,7 @@ impl Wallet {
 async fn follow<A, T: Copy, R>(
     mut events: Subscription,
     payment_hash: PaymentHash,
-    mut read: impl FnMut() -> R,
+    read: impl Fn() -> R,
     seen: impl Fn(WalletEvent, PaymentHash) -> Seen<A, T>,
     mut aside: impl FnMut(A),
     ended: impl Fn() -> Option<EventsEnded>,
@@ -462,10 +462,10 @@ mod tests {
             sender.send(event).unwrap();
         }
         drop(sender);
-        let mut count = 0;
+        let count = std::cell::Cell::new(0);
         let read = || {
-            let read = reads.get(count).copied().flatten();
-            count += 1;
+            let read = reads.get(count.get()).copied().flatten();
+            count.set(count.get() + 1);
             std::future::ready(Ok(read))
         };
         let mut asides = Vec::new();
@@ -485,7 +485,7 @@ mod tests {
             |aside| asides.push(aside),
             ended,
         ));
-        (followed, count, asides)
+        (followed, count.get(), asides)
     }
 
     #[test]

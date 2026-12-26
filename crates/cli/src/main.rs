@@ -397,7 +397,7 @@ async fn unless_interrupted<T>(
 }
 
 /// Makes `call` until the daemon answers it, waiting out a daemon that is away.
-async fn waiting_out<T, F>(mut call: impl FnMut() -> F) -> Result<T, ClientError>
+async fn waiting_out<T, F>(call: impl Fn() -> F) -> Result<T, ClientError>
 where
     F: Future<Output = Result<T, ClientError>>,
 {
@@ -588,7 +588,7 @@ impl Stream for Subscribed<'_> {
 async fn follow<A, T, End, F>(
     mut events: impl Stream,
     classify: impl Fn(StreamEvent) -> Seen<A, End>,
-    mut read: impl FnMut() -> F,
+    read: impl Fn() -> F,
     ended: impl Fn(T) -> Option<End>,
     mut aside: impl FnMut(A),
 ) -> Result<End, Box<dyn Error>>
@@ -613,7 +613,7 @@ where
             }
             Step::Wait => continue,
         };
-        let resource = waiting_out(&mut read).await?;
+        let resource = waiting_out(&read).await?;
         if let Some(done) = ended(resource).or(named) {
             return Ok(done);
         }
@@ -1124,7 +1124,7 @@ async fn wait_for_bump<F>(
     mut events: impl Stream,
     path: &str,
     old_txid: &str,
-    mut read: impl FnMut() -> F,
+    read: impl Fn() -> F,
 ) -> Result<BumpOutcome, Box<dyn Error>>
 where
     F: Future<Output = Result<OnchainPayment, ClientError>>,
@@ -1139,7 +1139,7 @@ where
         match next {
             BumpEvent::BumpFailed(failure) => {
                 let current =
-                    waiting_out(&mut read)
+                    waiting_out(&read)
                         .await
                         .map_err(|source| CliError::BumpFailedUnread {
                             path: path.to_string(),
@@ -1156,13 +1156,13 @@ where
                 .into());
             }
             BumpEvent::Changed => {
-                let current = waiting_out(&mut read).await?;
+                let current = waiting_out(&read).await?;
                 if let Some(outcome) = bump_settled_outcome(current, old_txid) {
                     return Ok(outcome);
                 }
             }
             BumpEvent::Ended(Some(stream_error)) => {
-                let current = match waiting_out(&mut read).await {
+                let current = match waiting_out(&read).await {
                     Ok(current) => current,
                     Err(source) => {
                         return Err(CliError::BumpStreamUnread {
@@ -1183,7 +1183,7 @@ where
                 .into());
             }
             BumpEvent::Ended(None) | BumpEvent::Lagged => {
-                let current = waiting_out(&mut read).await?;
+                let current = waiting_out(&read).await?;
                 if let Some(outcome) = bump_settled_outcome(current, old_txid) {
                     return Ok(outcome);
                 }
@@ -1201,12 +1201,12 @@ async fn resolve_ambiguous_bump<F>(
     path: String,
     prior_txid: Option<&str>,
     error: ClientError,
-    mut read: impl FnMut() -> F,
+    read: impl Fn() -> F,
 ) -> Result<BumpOutcome, Box<dyn Error>>
 where
     F: Future<Output = Result<OnchainPayment, ClientError>>,
 {
-    let current = match waiting_out(&mut read).await {
+    let current = match waiting_out(&read).await {
         Ok(current) => current,
         Err(source) => {
             return Err(CliError::BumpOutcomeUnread {
@@ -1977,6 +1977,8 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+
     use client::conflict;
     use domain::{EventError, parse_event};
     use serde_json::{Value, json};
@@ -2483,7 +2485,7 @@ mod tests {
     ) -> Result<InvoiceEnd, Box<dyn Error>> {
         let data = format!(r#"{{"path":"{path}"}}"#);
         let event = parse_event("invoice_expired", &data).unwrap();
-        let mut read = Some(read);
+        let read = std::cell::Cell::new(Some(read));
         follow(
             Sent(vec![event].into_iter()),
             |event| seen_invoice(event, "/invoices/07"),
@@ -2970,12 +2972,12 @@ mod tests {
         .unwrap();
         let lagged_event = parse_event("lagged", &json!({ "missed": 1 }).to_string()).unwrap();
 
-        let mut reads = vec![confirming(&old, 4), confirming(&new, 10)].into_iter();
+        let reads = RefCell::new([confirming(&old, 4), confirming(&new, 10)].into_iter());
         let outcome = wait_for_bump(
             Sent(vec![confirming_event.clone(), confirming_event].into_iter()),
             &path,
             &old,
-            || std::future::ready(Ok(reads.next().unwrap())),
+            || std::future::ready(Ok(reads.borrow_mut().next().unwrap())),
         )
         .await
         .unwrap();

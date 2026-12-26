@@ -854,11 +854,16 @@ pub(crate) struct Patience {
 }
 
 impl Patience {
-    pub(crate) fn from_now(wait: Duration) -> Self {
+    fn from_now(wait: Duration) -> Self {
         Self {
             until: Instant::now() + wait,
             wait,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_now_for_test(wait: Duration) -> Self {
+        Self::from_now(wait)
     }
 }
 
@@ -2444,7 +2449,10 @@ pub(crate) mod tests {
         );
         assert_eq!(payment.amount, Amount::All);
         assert_eq!(payment.built_amount, Some(Sat(50_000)));
-        assert_eq!(read(&kv, ID).current_user_splice_id(), Some(user_splice_id));
+        assert_eq!(
+            read(&kv, ID).current_user_splice_id_for_test(),
+            Some(user_splice_id)
+        );
         let shown = block_on(kv.onchain_payment(ID, &oracle(&node))).unwrap();
         assert_eq!(shown, Some(payment));
 
@@ -2638,7 +2646,7 @@ pub(crate) mod tests {
         let ids: Vec<_> = node.asked().into_iter().map(|(_, id)| id).collect();
         let retried = read(&kv, ID);
         assert_eq!(retried.replaced, ids[..2]);
-        assert_eq!(retried.current_user_splice_id(), Some(ids[2]));
+        assert_eq!(retried.current_user_splice_id_for_test(), Some(ids[2]));
     }
 
     #[test]
@@ -2829,7 +2837,7 @@ pub(crate) mod tests {
             let asked = node.asked();
             assert_eq!(asked.len(), usize::from(recorded.is_some()));
             if let Some(send) = recorded {
-                assert_eq!(send.current_user_splice_id(), Some(asked[0].1));
+                assert_eq!(send.current_user_splice_id_for_test(), Some(asked[0].1));
                 assert!(send.attempt.built.is_some());
             }
             went[asked.len()] += 1;
@@ -2900,7 +2908,7 @@ pub(crate) mod tests {
             let known = block_on(kv.onchain_send(ID)).unwrap();
             if let Some((_, asked)) = node.asked().last() {
                 assert_eq!(
-                    known.as_ref().unwrap().current_user_splice_id(),
+                    known.as_ref().unwrap().current_user_splice_id_for_test(),
                     Some(*asked),
                     "{case}"
                 );
@@ -4365,7 +4373,7 @@ pub(crate) mod tests {
         );
         let stored = read(&kv, ID);
         assert_eq!(stored.pending_direct_bump(), None);
-        assert_eq!(stored.latest_direct_bump(), Some(1));
+        assert_eq!(stored.latest_direct_bump_for_test(), Some(1));
         assert_eq!(stored.next_direct_version, 2);
 
         let (_, kv) = store();
@@ -4845,7 +4853,7 @@ pub(crate) mod tests {
         ));
         assert_eq!(node.fake().direct_broadcasts, vec![op_id(ID, 1)]);
         assert_eq!(read(&healthy_kv, ID).pending_direct_bump(), None);
-        assert_eq!(read(&healthy_kv, ID).latest_direct_bump(), Some(1));
+        assert_eq!(read(&healthy_kv, ID).latest_direct_bump_for_test(), Some(1));
         assert_eq!(
             events.try_recv(),
             Ok(OnchainSendEvent::Confirming {

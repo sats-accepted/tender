@@ -1302,8 +1302,13 @@ pub(crate) struct ChannelCloseTxs {
     pub(crate) txs: BTreeMap<Txid, AttachedCloseTx>,
 }
 
-pub(crate) fn close_txs_key(channel_id: ChannelId) -> String {
+fn close_txs_key(channel_id: ChannelId) -> String {
     format!("close_txs_{}", payment_hash_key(PaymentHash(channel_id.0)))
+}
+
+#[cfg(test)]
+pub(crate) fn close_txs_key_for_test(channel_id: ChannelId) -> String {
+    close_txs_key(channel_id)
 }
 
 fn encode_channel_close_txs(close_txs: &ChannelCloseTxs) -> Vec<u8> {

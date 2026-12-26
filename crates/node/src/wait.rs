@@ -676,9 +676,9 @@ fn replay_queued_events_with(
     channels: &[ChannelDetails],
     runtime: &Handle,
     source: &impl ActivitySource,
-    mut next_event: impl FnMut() -> Option<Event>,
-    mut event_handled: impl FnMut() -> Result<(), NodeError>,
-    mut failure: impl FnMut(PaymentHash) -> Result<Option<FailureProvenance>, NodeError>,
+    next_event: impl Fn() -> Option<Event>,
+    event_handled: impl Fn() -> Result<(), NodeError>,
+    failure: impl Fn(PaymentHash) -> Result<Option<FailureProvenance>, NodeError>,
     ask: impl Fn(OnchainSendId, SendQuery) -> Result<SendView, SettleError>,
 ) -> Result<(), RepairError> {
     while let Some(event) = next_event() {
@@ -856,7 +856,7 @@ fn is_external_deposit(synced: &OnchainSyncedTx) -> bool {
 }
 
 /// Spec 03, Events (`onchain_received`): emits newly seen or confirmed external deposits.
-pub(crate) fn detect_onchain_received(
+fn detect_onchain_received(
     seen: &mut HashMap<Txid, DepositConfirmation>,
     synced_txs: &[OnchainSyncedTx],
     unspent: &[UnspentOutput],
@@ -881,6 +881,15 @@ pub(crate) fn detect_onchain_received(
         .collect();
     seen.retain(|txid, _| current.contains_key(txid));
     emitted
+}
+
+#[cfg(test)]
+pub(crate) fn detect_onchain_received_for_test(
+    seen: &mut HashMap<Txid, DepositConfirmation>,
+    synced_txs: &[OnchainSyncedTx],
+    unspent: &[UnspentOutput],
+) -> Vec<(Txid, DepositConfirmation)> {
+    detect_onchain_received(seen, synced_txs, unspent)
 }
 
 /// What the loop keeps from one event to the next.
@@ -1657,7 +1666,7 @@ mod tests {
                 reason: None,
             },
         ]));
-        let mut acks = 0usize;
+        let acks = std::cell::Cell::new(0usize);
         let activity = ActivityStore::new(kv.clone());
         replay_queued_events_with(
             &kv,
@@ -1667,8 +1676,8 @@ mod tests {
             &NoopSource,
             || queued.borrow().front().cloned(),
             || {
-                acks += 1;
-                match acks {
+                acks.set(acks.get() + 1);
+                match acks.get() {
                     1 => assert!(
                         handle
                             .block_on(kv.invoice(inv_hash))
@@ -1704,7 +1713,7 @@ mod tests {
             no_splices,
         )
         .unwrap();
-        assert_eq!(acks, 4);
+        assert_eq!(acks.get(), 4);
     }
 
     struct NoopSource;
@@ -1771,7 +1780,7 @@ mod tests {
             payment_hash: Some(corrupt_hash),
             reason: Some(PaymentFailureReason::RouteNotFound),
         }]));
-        let mut acks = 0usize;
+        let acks = std::cell::Cell::new(0usize);
         let activity = ActivityStore::new(kv.clone());
         replay_queued_events_with(
             &kv,
@@ -1781,7 +1790,7 @@ mod tests {
             &NoopSource,
             || queued.borrow().front().cloned(),
             || {
-                acks += 1;
+                acks.set(acks.get() + 1);
                 queued.borrow_mut().pop_front();
                 Ok(())
             },
@@ -1789,7 +1798,7 @@ mod tests {
             no_splices,
         )
         .unwrap();
-        assert_eq!(acks, 1);
+        assert_eq!(acks.get(), 1);
         assert_eq!(
             handle
                 .block_on(kv.read_optional(kv::PRIMARY, kv::SENDS_SECONDARY, &corrupt_key))
@@ -2071,7 +2080,7 @@ mod tests {
             payment_hash: Some(HASH),
             reason: Some(PaymentFailureReason::RouteNotFound),
         }]));
-        let mut acked = false;
+        let acked = std::cell::Cell::new(false);
         let err = replay_queued_events_with(
             &kv,
             &ActivityStore::new(kv.clone()),
@@ -2080,7 +2089,7 @@ mod tests {
             &NoopSource,
             || failing_kv.borrow().front().cloned(),
             || {
-                acked = true;
+                acked.set(true);
                 failing_kv.borrow_mut().pop_front();
                 Ok(())
             },
@@ -2088,7 +2097,7 @@ mod tests {
             no_splices,
         )
         .unwrap_err();
-        assert!(!acked);
+        assert!(!acked.get());
         assert!(matches!(err, RepairError::Kv(KvError::Io { .. })));
 
         let failing_ack = VecDeque::from([Event::PaymentFailed {
@@ -2132,7 +2141,7 @@ mod tests {
                 payment_hash: Some(HASH),
                 reason: route,
             }]));
-            let mut read = Vec::new();
+            let read = RefCell::new(Vec::new());
             replay_queued_events_with(
                 &kv,
                 &ActivityStore::new(kv.clone()),
@@ -2145,13 +2154,13 @@ mod tests {
                     Ok(())
                 },
                 |payment_hash| {
-                    read.push(payment_hash);
+                    read.borrow_mut().push(payment_hash);
                     Ok(failure)
                 },
                 no_splices,
             )
             .unwrap();
-            assert_eq!(read, [HASH]);
+            assert_eq!(read.into_inner(), [HASH]);
             assert_eq!(handle.block_on(kv.send_failure(HASH)).unwrap(), None);
         }
     }
@@ -2162,7 +2171,7 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
-        let mut acked = false;
+        let acked = std::cell::Cell::new(false);
         let err = replay_queued_events_with(
             &kv,
             &ActivityStore::new(kv.clone()),
@@ -2177,14 +2186,14 @@ mod tests {
                 })
             },
             || {
-                acked = true;
+                acked.set(true);
                 Ok(())
             },
             |_| Err(NodeError::PersistenceFailed),
             no_splices,
         )
         .unwrap_err();
-        assert!(!acked);
+        assert!(!acked.get());
         assert!(matches!(
             err,
             RepairError::Send {
@@ -2204,7 +2213,7 @@ mod tests {
         use std::collections::VecDeque;
 
         let queued = RefCell::new(VecDeque::from(events));
-        let mut acks = 0usize;
+        let acks = std::cell::Cell::new(0usize);
         replay_queued_events_with(
             kv,
             &ActivityStore::new(kv.clone()),
@@ -2213,7 +2222,7 @@ mod tests {
             &NoopSource,
             || queued.borrow().front().cloned(),
             || {
-                acks += 1;
+                acks.set(acks.get() + 1);
                 queued.borrow_mut().pop_front();
                 Ok(())
             },
@@ -2221,7 +2230,7 @@ mod tests {
             no_splices,
         )
         .unwrap();
-        acks
+        acks.get()
     }
 
     #[test]
@@ -2618,7 +2627,7 @@ mod tests {
             custom_records: Vec::new(),
         };
 
-        let mut replay_acked = false;
+        let replay_acked = std::cell::Cell::new(false);
         let replay_err = replay_queued_events_with(
             &kv,
             &activity,
@@ -2627,14 +2636,14 @@ mod tests {
             &NoopSource,
             || Some(recv.clone()),
             || {
-                replay_acked = true;
+                replay_acked.set(true);
                 Ok(())
             },
             legacy,
             no_splices,
         )
         .unwrap_err();
-        assert!(!replay_acked);
+        assert!(!replay_acked.get());
         assert!(matches!(
             replay_err,
             RepairError::Activity(ActivityStoreError::Kv(KvError::Io { .. }))

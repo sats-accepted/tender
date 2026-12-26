@@ -1641,7 +1641,7 @@ pub(crate) mod tests {
         use ldk_node::OnchainSyncedTx;
         use ldk_node::payment::PaymentDirection;
 
-        use crate::wait::{DepositConfirmation, detect_onchain_received};
+        use crate::wait::{DepositConfirmation, detect_onchain_received_for_test};
 
         let kv = KvStore::in_memory();
         let mut last_hold = LastHold::default();
@@ -1655,7 +1655,10 @@ pub(crate) mod tests {
                 drive_held(&kv, config(), snapshot, &mut last_hold).await,
                 Some(over_share(600_000, 221_000))
             );
-            assert_eq!(detect_onchain_received(&mut seen, &[], &deposit()), vec![]);
+            assert_eq!(
+                detect_onchain_received_for_test(&mut seen, &[], &deposit()),
+                vec![]
+            );
 
             let synced = OnchainSyncedTx {
                 txid,
@@ -1664,7 +1667,7 @@ pub(crate) mod tests {
                 payment_id: None,
             };
             assert_eq!(
-                detect_onchain_received(&mut seen, &[synced], &deposit()),
+                detect_onchain_received_for_test(&mut seen, &[synced], &deposit()),
                 vec![(txid, DepositConfirmation::Confirmed)]
             );
             let snapshot = held_snapshot(vec![usable_channel()], deposit(), 253);

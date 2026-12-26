@@ -234,7 +234,7 @@ fn quote(offer: &LSPS2Offer, delay: ToSelfDelay) -> Option<Quote> {
 
 /// Runs `buy` until it ends other than in a failed liquidity request, `BUY_ATTEMPTS` times at
 /// most.
-fn retried<T>(mut buy: impl FnMut() -> Result<T, ReceiveError>) -> Result<T, ReceiveError> {
+fn retried<T>(buy: impl Fn() -> Result<T, ReceiveError>) -> Result<T, ReceiveError> {
     (1..BUY_ATTEMPTS).fold(buy(), |last, _| match last {
         Err(ReceiveError::Liquidity { .. }) => buy(),
         ended => ended,
@@ -795,9 +795,9 @@ mod tests {
     /// How a buy whose attempts end as `attempts` say ends, and how many it took.
     fn buy(attempts: Vec<Result<(), ReceiveError>>) -> (Result<(), ReceiveError>, usize) {
         let total = attempts.len();
-        let mut attempts = attempts.into_iter();
-        let ended = retried(|| attempts.next().unwrap());
-        (ended, total - attempts.len())
+        let attempts = std::cell::RefCell::new(attempts.into_iter());
+        let ended = retried(|| attempts.borrow_mut().next().unwrap());
+        (ended, total - attempts.borrow().len())
     }
 
     fn unanswered() -> Result<(), ReceiveError> {

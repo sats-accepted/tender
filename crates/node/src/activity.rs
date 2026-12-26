@@ -4932,7 +4932,7 @@ mod tests {
         let ch = ChannelId([93; 32]);
         let close_tx = txid(71);
         let late_sweep_tx = txid(72);
-        let meta_key = crate::activity_store::close_txs_key(ch);
+        let meta_key = crate::activity_store::close_txs_key_for_test(ch);
 
         block_on(async {
             wait_scan(&activity).await;
@@ -5107,7 +5107,7 @@ mod tests {
     fn corrupt_close_txs_metadata_passed_over_untouched_and_suspends_reconcile() {
         let (memory, _, activity) = make_store();
         let ch = ChannelId([95; 32]);
-        let meta_key = crate::activity_store::close_txs_key(ch);
+        let meta_key = crate::activity_store::close_txs_key_for_test(ch);
         let raw_bad = vec![0xff, 0x00, 0xab];
         memory
             .write(PRIMARY, ACTIVITY_META_SECONDARY, &meta_key, raw_bad.clone())

@@ -186,6 +186,13 @@ let
           # Not the workspace's version, which would rebuild every dependency on a bump.
           version = "0";
         }
+        # Clippy's wrapper covers every member, so cargo check's unit of the workspace-hack is
+        # not the one the lints need. Its arguments must be the lints', which clippy-driver tracks.
+        // lib.optionalAttrs (profile == "dev") {
+          postBuild = ''
+            cargoWithProfile clippy --locked -p ${pnameOf hack} -- --deny warnings
+          '';
+        }
       );
       artifacts = lib.genAttrs members (
         dir:

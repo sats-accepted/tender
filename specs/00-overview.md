@@ -1550,6 +1550,16 @@ read on 2026-11-22 or later say so.
   output and before a sweep broadcast for those it spends
   (`src/wallet/mod.rs:419-509`). The LSP's LDK Server stays on `8902f23` on
   rust-lightning `8653ce2e1`.
+- On 2026-12-26 the wallet moved to LDK Node `24ebaacc`, on the same branch
+  (`wallet-0.3`) and rust-lightning `b050555cf`: `e429267` plus one commit
+  (`24ebaacc`). `Bolt11Payment::estimate_routing_fee` and
+  `estimate_routing_fee_using_amount` (`src/payment/bolt11.rs:937,948`) run
+  the node's router over the local graph, the invoice's route hints and the
+  usable channels, and return the route's total fee in msat. They send,
+  reserve and record nothing, apply `RouteParametersConfig` as a send does,
+  answer `RouteNotFound` when the router finds no route, and do not reject an
+  expired invoice. The LSP's LDK Server stays on `8902f23` on rust-lightning
+  `8653ce2e1`.
 - RUSTSEC-2026-0543 (2026-09-14, informational "unmaintained", no patched
   version; chronotope/chrono#1768) marks every chrono release unmaintained,
   with jiff and time as alternatives. The wallet does not depend on chrono:
@@ -1952,7 +1962,7 @@ read on 2026-11-22 or later say so.
   feerate would bring back the disagreement this spec rejects. Settled by an
   LDK Node hook that refuses an inbound channel by type, or a check once the
   channel exists and what the wallet does on a mismatch.
-- **Leaving the forks.** The wallet runs the fork's LDK Node `e429267` on
+- **Leaving the forks.** The wallet runs the fork's LDK Node `24ebaacc` on
   rust-lightning `b050555cf` and the LSP its `8902f23` on rust-lightning
   `8653ce2e1` (both on branch `wallet-0.3`), through LDK Server `3c4a656`; the
   wallet also takes esplora-client and bdk_esplora from forks (Evidence).
@@ -2007,6 +2017,7 @@ read on 2026-11-22 or later say so.
   `Event::ChannelClosed`'s `last_local_balance_msat` and
   `channel_funding_txo`, `OnchainSyncedTx::payment_id`,
   `OnchainPayment::tx_wallet_delta`, sweeper prevouts in the wallet graph,
+  `Bolt11Payment::{estimate_routing_fee, estimate_routing_fee_using_amount}`,
   `OnchainPayment::{list_unspent, tx_status, max_send_amount, best_block_height,
   prepare_send_to_address, prepare_send_all_to_address, prepare_bump_fee_rbf,
   prepared_onchain_tx, broadcast_prepared_onchain_tx}`, `DirectBumpOutcome`,

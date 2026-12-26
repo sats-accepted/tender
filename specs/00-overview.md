@@ -1560,6 +1560,15 @@ read on 2026-11-22 or later say so.
   answer `RouteNotFound` when the router finds no route, and do not reject an
   expired invoice. The LSP's LDK Server stays on `8902f23` on rust-lightning
   `8653ce2e1`.
+- On 2026-12-26 the wallet moved to LDK Node `a68c67c`, on the same branch
+  (`wallet-0.3`) and rust-lightning `b050555cf`: `24ebaacc` plus one commit
+  (`a68c67c`). `Node::inbound_payments_by_hash` (`src/lib.rs:3557`) looks up
+  a batch of payment hashes and returns one `payment::InboundPaymentBatchItem`
+  per hash, in order. It is read-only: unlike `inbound_payment_by_hash`, it
+  leaves a stale pre-claim barrier in place. A corrupt entry is that item's
+  `CorruptRecord`, a store failure fails the batch with
+  `Error::PersistenceFailed`, and the items are not a point-in-time snapshot.
+  The LSP's LDK Server stays on `8902f23` on rust-lightning `8653ce2e1`.
 - RUSTSEC-2026-0543 (2026-09-14, informational "unmaintained", no patched
   version; chronotope/chrono#1768) marks every chrono release unmaintained,
   with jiff and time as alternatives. The wallet does not depend on chrono:
@@ -1962,7 +1971,7 @@ read on 2026-11-22 or later say so.
   feerate would bring back the disagreement this spec rejects. Settled by an
   LDK Node hook that refuses an inbound channel by type, or a check once the
   channel exists and what the wallet does on a mismatch.
-- **Leaving the forks.** The wallet runs the fork's LDK Node `24ebaacc` on
+- **Leaving the forks.** The wallet runs the fork's LDK Node `a68c67c` on
   rust-lightning `b050555cf` and the LSP its `8902f23` on rust-lightning
   `8653ce2e1` (both on branch `wallet-0.3`), through LDK Server `3c4a656`; the
   wallet also takes esplora-client and bdk_esplora from forks (Evidence).
@@ -2012,6 +2021,7 @@ read on 2026-11-22 or later say so.
   reported once it is saved, one request per splice-out round, signed only for
   the request on record,
   `Node::inbound_payment_by_hash` and its pre-`claim_funds` barrier,
+  `Node::inbound_payments_by_hash` and `InboundPaymentBatchItem`,
   `Error::CorruptPaymentRecord` on `Node::payment_record` and
   `Node::inbound_payment_by_hash`,
   `Event::ChannelClosed`'s `last_local_balance_msat` and

@@ -4889,6 +4889,24 @@ fn activity_feed(
     }
 }
 
+/// The feed's opening balance, mining until it is recorded. No entry may precede it.
+fn opening_balance(project: &Project, wallet: &Wallet) -> Result<i128, Box<dyn Error>> {
+    let deadline = Instant::now() + 4 * WAIT;
+    loop {
+        let (entries, checkpoint) = activity_feed(wallet)?;
+        assert!(entries.is_empty(), "{entries:?}");
+        if let Some(opening) = checkpoint.and_then(|c| c.opening_balance_msat) {
+            return Ok(opening.0.0);
+        }
+        if Instant::now() >= deadline {
+            return Err("the feed never recorded an opening balance".into());
+        }
+        project.mine(1)?;
+        lsp_at_tip(project)?;
+        thread::sleep(Duration::from_secs(11));
+    }
+}
+
 /// Mines until both wallets have synced three more times. The node reconciles the feed only on
 /// an event, and books a difference only once two syncs agree on it (spec 03, The activity feed).
 fn mine_past_reconciliation(project: &Project, wallet: &Wallet) -> Result<(), Box<dyn Error>> {
@@ -4921,6 +4939,20 @@ fn assert_feed_adds_up(
     checkpoint: Option<&tender_api::ActivityCheckpoint>,
     balance: &tender_api::Balance,
 ) -> Result<(), Box<dyn Error>> {
+    assert!(balance.pending.is_empty(), "{balance:?}");
+    assert_eq!(
+        feed_total(entries, checkpoint)?,
+        i128::from(balance.spendable_msat.0.0),
+        "{checkpoint:?} {entries:#?}"
+    );
+    Ok(())
+}
+
+/// The opening balance, what was folded and every entry's change.
+fn feed_total(
+    entries: &[tender_api::ActivityEntry],
+    checkpoint: Option<&tender_api::ActivityCheckpoint>,
+) -> Result<i128, Box<dyn Error>> {
     let checkpoint = checkpoint.ok_or("the feed has no checkpoint")?;
     let opening = checkpoint
         .opening_balance_msat
@@ -4933,13 +4965,7 @@ fn assert_feed_adds_up(
             .0
             .0;
     }
-    assert!(balance.pending.is_empty(), "{balance:?}");
-    assert_eq!(
-        sum,
-        i128::from(balance.spendable_msat.0.0),
-        "{checkpoint:?} {entries:#?}"
-    );
-    Ok(())
+    Ok(sum)
 }
 
 #[test]
@@ -4949,21 +4975,7 @@ fn activity_feed_reconciles_to_balance_across_flows_and_restart() -> Result<(), 
     let (project, mut wallet) = fresh()?;
 
     // Recorded before any money moves, so it can absorb no error in what follows.
-    let deadline = Instant::now() + 4 * WAIT;
-    let opening = loop {
-        let (entries, checkpoint) = activity_feed(&wallet)?;
-        assert!(entries.is_empty(), "{entries:?}");
-        if let Some(opening) = checkpoint.and_then(|c| c.opening_balance_msat) {
-            break opening.0.0;
-        }
-        if Instant::now() >= deadline {
-            return Err("the feed never recorded an opening balance".into());
-        }
-        project.mine(1)?;
-        lsp_at_tip(&project)?;
-        thread::sleep(Duration::from_secs(11));
-    };
-    assert_eq!(opening, 0);
+    assert_eq!(opening_balance(&project, &wallet)?, 0);
 
     assert_eq!(receive(&wallet, &project, FIRST_MSAT)?, FIRST_RECEIVED);
     let invoice = project.node("payer", &["bolt11-receive", "10000sat", "-d", "e2e"])?;
@@ -5107,5 +5119,235 @@ fn activity_feed_reconciles_to_balance_across_flows_and_restart() -> Result<(), 
             "{path}: {problem:?}"
         );
     }
+    Ok(())
+}
+
+/// Waits out two Lightning syncs, so that one of them began after the last block.
+fn wait_for_lightning_sync(wallet: &Wallet) -> Result<(), Box<dyn Error>> {
+    let synced = || -> Result<_, Box<dyn Error>> {
+        let balance: tender_api::Balance = wallet.api_get("/balance")?;
+        Ok(balance.lightning_synced_at)
+    };
+    let mut last = synced()?;
+    let mut syncs = 0;
+    let deadline = Instant::now() + 4 * WAIT;
+    while syncs < 2 {
+        if Instant::now() >= deadline {
+            return Err(format!("the Lightning wallet stopped syncing at {last:?}").into());
+        }
+        thread::sleep(Duration::from_millis(100));
+        let now = synced()?;
+        syncs += u32::from(now != last);
+        last = now;
+    }
+    Ok(())
+}
+
+fn raw_transaction(project: &Project, txid: &str) -> Result<serde_json::Value, Box<dyn Error>> {
+    let printed = project.bitcoin_cli(&["getrawtransaction", txid, "true"])?;
+    Ok(serde_json::from_str(&printed)?)
+}
+
+/// The fee in BTC that bitcoind's mempool holds `txid` at.
+fn mempool_fee(project: &Project, txid: &str) -> Result<f64, Box<dyn Error>> {
+    let printed = project.bitcoin_cli(&["getmempoolentry", txid])?;
+    let entry: serde_json::Value = serde_json::from_str(&printed)?;
+    Ok(entry
+        .pointer("/fees/base")
+        .and_then(serde_json::Value::as_f64)
+        .ok_or_else(|| format!("no fee: {entry}"))?)
+}
+
+fn spends(transaction: &serde_json::Value) -> impl Iterator<Item = (&str, u64)> {
+    transaction["vin"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|input| Some((input["txid"].as_str()?, input["vout"].as_u64()?)))
+}
+
+/// Asserts that the mempool holds just a zero-fee version 3 commitment spending `funding` and a
+/// child that pays a fee from the commitment's anchor, and returns their txids.
+fn assert_close_package(
+    project: &Project,
+    funding: (&str, u64),
+) -> Result<[String; 2], Box<dyn Error>> {
+    /// `OP_1 <0x4e73>`, the pay-to-anchor script (BIP 433).
+    const P2A: &str = "51024e73";
+    let mempool = raw_mempool(project)?
+        .into_iter()
+        .map(|txid| Ok((raw_transaction(project, &txid)?, txid)))
+        .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+    let [first, second] = mempool.as_slice() else {
+        return Err(format!("the mempool holds {mempool:?}").into());
+    };
+    let (commitment, child) = if spends(&first.0).any(|spent| spent == funding) {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    assert_eq!(
+        spends(&commitment.0).collect::<Vec<_>>(),
+        [funding],
+        "{commitment:?}"
+    );
+    assert_eq!(
+        commitment
+            .0
+            .get("version")
+            .and_then(serde_json::Value::as_u64),
+        Some(3),
+        "{commitment:?}"
+    );
+    assert_eq!(mempool_fee(project, &commitment.1)?, 0.0, "{commitment:?}");
+    let anchor = spends(&child.0)
+        .find(|(txid, _)| *txid == commitment.1)
+        .ok_or_else(|| format!("{child:?} spends nothing of {commitment:?}"))?;
+    let anchor = usize::try_from(anchor.1)?;
+    assert_eq!(
+        commitment
+            .0
+            .pointer(&format!("/vout/{anchor}/scriptPubKey/hex"))
+            .and_then(serde_json::Value::as_str),
+        Some(P2A),
+        "{commitment:?}"
+    );
+    assert!(mempool_fee(project, &child.1)? > 0.0, "{child:?}");
+    Ok([commitment.1.clone(), child.1.clone()])
+}
+
+#[test]
+#[ignore = "needs Docker and just images; run with just e2e"]
+#[expect(clippy::too_many_lines, reason = "one channel's close, stage by stage")]
+fn an_lsp_force_close_confirms_as_a_v3_package_sweeps_and_reconciles_in_activity()
+-> Result<(), Box<dyn Error>> {
+    const OWNED_MSAT: u64 = 49_500_000;
+    /// More than the sweep of one output pays at the harness's fee rates.
+    const MAX_SWEEP_FEE_MSAT: u64 = 2_000_000;
+    let (project, wallet) = fresh()?;
+    assert_eq!(opening_balance(&project, &wallet)?, 0);
+    assert_eq!(receive(&wallet, &project, FIRST_MSAT)?, FIRST_RECEIVED);
+
+    // The commitment relays only once the open it spends has confirmed (BIP 431).
+    project.mine(1)?;
+    lsp_at_tip(&project)?;
+    let channel = the_channel(&project)?;
+    let funding = (funding_txid(&channel)?, funding_vout(&channel)?);
+    let field = |name: &str| {
+        channel[name]
+            .as_str()
+            .ok_or(format!("no {name}: {channel}"))
+    };
+    project.node(
+        "lsp",
+        &[
+            "force-close-channel",
+            field("user_channel_id")?,
+            field("counterparty_node_id")?,
+        ],
+    )?;
+    let assert_unresolved = |balance: &tender_api::Balance| {
+        assert_eq!(balance.spendable_msat.0.0, 0, "{balance:?}");
+        assert_eq!(balance.pending, [], "{balance:?}");
+        assert!(balance.uncounted, "{balance:?}");
+    };
+    let closed = balance_once(&wallet, OWNED_MSAT, "the channel closed", |balance| {
+        balance.spendable_msat.0.0 == 0
+    })?;
+    assert_unresolved(&closed);
+
+    until("the close package to reach the mempool", WAIT, || {
+        Ok(project
+            .bitcoin_cli(&["getmempoolinfo"])?
+            .contains("\"size\": 2"))
+    })?;
+    let package = assert_close_package(&project, funding)?;
+    project.mine(1)?;
+    let block = project.bitcoin_cli(&["getbestblockhash"])?;
+    for txid in &package {
+        let confirmed = raw_transaction(&project, txid)?;
+        assert_eq!(
+            confirmed
+                .get("blockhash")
+                .and_then(serde_json::Value::as_str),
+            Some(block.as_str()),
+            "{confirmed}"
+        );
+    }
+
+    wait_for_lightning_sync(&wallet)?;
+    assert_unresolved(&wallet.api_get("/balance")?);
+    project.mine(4)?;
+    wait_for_lightning_sync(&wallet)?;
+    assert_unresolved(&wallet.api_get("/balance")?);
+
+    // Six blocks deep, LDK releases the wallet's output to its sweeper.
+    project.mine(1)?;
+    balance_once(&wallet, OWNED_MSAT, "the sweep", |balance| {
+        for part in &balance.pending {
+            if let tender_api::PendingPart::Closing { unlock_height, .. } = part {
+                assert_eq!(*unlock_height, None, "{balance:?}");
+            }
+        }
+        balance
+            .pending
+            .iter()
+            .any(|part| matches!(part, tender_api::PendingPart::Unconfirmed { .. }))
+    })?;
+    project.mine(1)?;
+    let coins_alone = |balance: &tender_api::Balance| {
+        matches!(
+            balance.pending.as_slice(),
+            [tender_api::PendingPart::NoChannel { .. }]
+        ) && !balance.uncounted
+    };
+    let coins = balance_once(&wallet, OWNED_MSAT, "the sweep's coins alone", coins_alone)?;
+    assert_eq!(coins.spendable_msat.0.0, 0);
+    let swept_msat = coins.pending_msat.0.0;
+    assert!(
+        (OWNED_MSAT - MAX_SWEEP_FEE_MSAT..OWNED_MSAT).contains(&swept_msat),
+        "{coins:?}"
+    );
+
+    // Six deep, the sweep's entry finalizes.
+    project.mine(6)?;
+    lsp_at_tip(&project)?;
+    mine_past_reconciliation(&project, &wallet)?;
+    let balance = balance_once(&wallet, OWNED_MSAT, "the sweep settled", coins_alone)?;
+    assert_eq!(balance.pending_msat.0.0, swept_msat);
+    let (entries, checkpoint) = activity_feed(&wallet)?;
+    let [close, received] = entries.as_slice() else {
+        return Err(format!("expected a close and a receive: {entries:#?}").into());
+    };
+    assert!(
+        matches!(received.kind, tender_api::ActivityKind::LnReceive { .. }),
+        "{received:?}"
+    );
+    let tender_api::ActivityKind::ChannelClose {
+        closing_type,
+        claimed_msat,
+        close_loss_msat,
+        state,
+        ..
+    } = &close.kind
+    else {
+        return Err(format!("expected a channel close: {close:?}").into());
+    };
+    assert_eq!(*closing_type, tender_api::ActivityClosingType::RemoteForce);
+    assert_eq!(claimed_msat.0.0, i128::from(swept_msat), "{close:?}");
+    assert_eq!(*close_loss_msat, None, "{close:?}");
+    assert_eq!(*state, tender_api::ActivityCloseState::Settled, "{close:?}");
+    assert_eq!(
+        close.delta_msat.map(|delta| delta.0.0),
+        Some(i128::from(swept_msat) - i128::from(OWNED_MSAT)),
+        "{close:?}"
+    );
+    assert_eq!(close.status, tender_api::ActivityStatus::Settled);
+    assert!(close.finalized, "{close:?}");
+    assert_eq!(
+        feed_total(&entries, checkpoint.as_ref())?,
+        i128::from(balance.spendable_msat.0.0 + balance.pending_msat.0.0),
+        "{checkpoint:?} {entries:#?}"
+    );
     Ok(())
 }

@@ -65,6 +65,7 @@ fn match_invoices_error(error: &InvoicesError) -> Option<PageNext<'_>> {
         InvoicesError::Clock { .. }
         | InvoicesError::Kv { .. }
         | InvoicesError::List { .. }
+        | InvoicesError::LookupMismatch { .. }
         | InvoicesError::NotRunning { .. }
         | InvoicesError::Payments { .. }
         | InvoicesError::Shutdown { .. } => {}

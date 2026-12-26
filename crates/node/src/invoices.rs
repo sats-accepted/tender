@@ -1,6 +1,7 @@
 //! Spec 01, Invoices and sends; spec 04, Key layout, startup repair and three-phase expiry:
 //! the wallet's `tender/invoices` and `tender/open_invoices` records in LDK Node's store.
 
+use std::cell::LazyCell;
 use std::future::Future;
 use std::time::{Duration, SystemTime, SystemTimeError, UNIX_EPOCH};
 
@@ -8,7 +9,7 @@ use ldk_node::lightning::io;
 use ldk_node::lightning::util::persist::PageToken;
 use ldk_node::lightning_invoice::{Bolt11Invoice, Bolt11InvoiceDescriptionRef};
 use ldk_node::lightning_types::payment::PaymentHash;
-use ldk_node::payment::InboundPaymentLookup;
+use ldk_node::payment::{InboundPaymentBatchItem, InboundPaymentLookup};
 use ldk_node::{Node, NodeError};
 use tender_core::cursor::InvoiceCursor;
 use tender_core::error::ErrorKind;
@@ -142,10 +143,9 @@ pub struct InvoicePage {
 /// Why listing a page of invoices failed.
 #[derive(Debug, thiserror::Error)]
 pub enum InvoicesError {
-    #[error("reading invoice {payment_hash}: the clock is before the Unix epoch")]
+    #[error("reading a page of invoices: the clock is before the Unix epoch")]
     Clock {
         next: Option<InvoiceCursor>,
-        payment_hash: PaymentHash,
         #[source]
         source: SystemTimeError,
     },
@@ -166,24 +166,30 @@ pub enum InvoicesError {
         #[source]
         source: KvError,
     },
-    #[error("reading the node's payments for invoice {payment_hash}: the node is not running")]
+    #[error(
+        "reading the node's payments for a page of invoices: asked for {asked} hashes, got \
+         {answered} answers that do not match them in order"
+    )]
+    LookupMismatch {
+        next: Option<InvoiceCursor>,
+        asked: usize,
+        answered: usize,
+    },
+    #[error("reading the node's payments for a page of invoices: the node is not running")]
     NotRunning {
         next: Option<InvoiceCursor>,
-        payment_hash: PaymentHash,
         #[source]
         source: NodeError,
     },
-    #[error("reading the node's payments for invoice {payment_hash}")]
+    #[error("reading the node's payments for a page of invoices")]
     Payments {
         next: Option<InvoiceCursor>,
-        payment_hash: PaymentHash,
         #[source]
         source: NodeError,
     },
-    #[error("reading invoice {payment_hash}: the runtime shut down")]
+    #[error("reading a page of invoices: the runtime shut down")]
     Shutdown {
         next: Option<InvoiceCursor>,
-        payment_hash: PaymentHash,
         #[source]
         source: JoinError,
     },
@@ -201,9 +207,11 @@ impl InvoicesError {
         match self {
             Self::InvalidCursor { .. } => ErrorKind::Rule,
             Self::NotRunning { .. } | Self::Shutdown { .. } => ErrorKind::Transient,
-            Self::Clock { .. } | Self::Kv { .. } | Self::List { .. } | Self::Payments { .. } => {
-                ErrorKind::Internal
-            }
+            Self::Clock { .. }
+            | Self::Kv { .. }
+            | Self::List { .. }
+            | Self::LookupMismatch { .. }
+            | Self::Payments { .. } => ErrorKind::Internal,
         }
     }
 
@@ -214,6 +222,7 @@ impl InvoicesError {
             Self::InvalidCursor { .. } | Self::List { .. } => None,
             Self::Clock { next, .. }
             | Self::Kv { next, .. }
+            | Self::LookupMismatch { next, .. }
             | Self::NotRunning { next, .. }
             | Self::Payments { next, .. }
             | Self::Shutdown { next, .. } => {
@@ -329,6 +338,29 @@ pub(crate) async fn bought_open(kv: &KvStore, now: Duration) -> Result<bool, KvE
     Ok(false)
 }
 
+/// Why a node lookup gives an invoice no state.
+#[derive(Debug)]
+enum LookupStateError {
+    ClaimInProgress,
+    Unrecorded,
+}
+
+/// The state of `bolt11` given `lookup`. `now` is read only if the lookup yields a state, and its
+/// failure is the inner error.
+fn state_from_lookup<E>(
+    bolt11: &Bolt11Invoice,
+    now: impl FnOnce() -> Result<Duration, E>,
+    lookup: InboundPaymentLookup,
+) -> Result<Result<CoreState, E>, LookupStateError> {
+    let paid = match arrival_from_lookup(lookup, bolt11.payment_hash()) {
+        LookupArrival::ClaimInProgress => return Err(LookupStateError::ClaimInProgress),
+        LookupArrival::Claimed(paid) => Some(paid),
+        LookupArrival::None => None,
+        LookupArrival::Unrecorded => return Err(LookupStateError::Unrecorded),
+    };
+    Ok(now().map(|now| state(bolt11.expires_at(), now, paid)))
+}
+
 /// The state now of the recorded invoice `bolt11`.
 fn state_of_with(
     bolt11: &Bolt11Invoice,
@@ -346,28 +378,24 @@ fn state_of_with(
             source,
         },
     })?;
-    let paid = match arrival_from_lookup(arrived, payment_hash) {
-        LookupArrival::ClaimInProgress => {
-            return Err(InvoiceError::ClaimInProgress { payment_hash });
-        }
-        LookupArrival::Claimed(paid) => Some(paid),
-        LookupArrival::None => None,
-        LookupArrival::Unrecorded => return Err(InvoiceError::Unrecorded { payment_hash }),
-    };
-    let now = now().map_err(|source| InvoiceError::Clock {
-        payment_hash,
-        source,
-    })?;
-    Ok(state(bolt11.expires_at(), now, paid))
+    state_from_lookup(bolt11, now, arrived)
+        .map_err(|error| match error {
+            LookupStateError::ClaimInProgress => InvoiceError::ClaimInProgress { payment_hash },
+            LookupStateError::Unrecorded => InvoiceError::Unrecorded { payment_hash },
+        })?
+        .map_err(|source| InvoiceError::Clock {
+            payment_hash,
+            source,
+        })
+}
+
+fn unix_now() -> Result<Duration, SystemTimeError> {
+    SystemTime::now().duration_since(UNIX_EPOCH)
 }
 
 /// The state now of the recorded invoice `bolt11`; blocking.
 fn state_of(node: &Node, bolt11: &Bolt11Invoice) -> Result<CoreState, InvoiceError> {
-    state_of_with(
-        bolt11,
-        || SystemTime::now().duration_since(UNIX_EPOCH),
-        |hash| node.inbound_payment_by_hash(hash),
-    )
+    state_of_with(bolt11, unix_now, |hash| node.inbound_payment_by_hash(hash))
 }
 
 #[cfg(test)]
@@ -735,124 +763,174 @@ where
     Ok(outcomes)
 }
 
-async fn read_invoice_with<F, Fut>(
-    kv: &KvStore,
+/// A store failure reading one listed invoice: a problem with that entry, or with the page.
+fn classify_kv_error(
     payment_hash: PaymentHash,
-    lookup_state: F,
-) -> Result<Option<Invoice>, (Option<Duration>, InvoiceError)>
-where
-    F: FnOnce(Bolt11Invoice) -> Fut,
-    Fut: Future<Output = Result<CoreState, InvoiceError>>,
-{
-    let Some(InvoiceRecord {
+    error: KvError,
+    next: Option<&InvoiceCursor>,
+) -> Result<InvoiceEntry, InvoicesError> {
+    let problem = |error| InvoiceEntry::Problem {
+        created_at: None,
+        error,
+        payment_hash: Some(payment_hash),
+    };
+    match error {
+        kv @ KvError::CorruptRecord { .. } => Ok(problem(InvoiceEntryError::CorruptRecord(kv))),
+        KvError::Io { operation, source } => {
+            let kind = source.kind();
+            let kv = KvError::Io { operation, source };
+            if kind == std::io::ErrorKind::InvalidData {
+                Ok(problem(InvoiceEntryError::UnreadableValue(kv)))
+            } else {
+                Err(InvoicesError::Kv {
+                    next: next.cloned(),
+                    source: kv,
+                })
+            }
+        }
+        kv @ (KvError::NewerMigration { .. }
+        | KvError::NewerSchema { .. }
+        | KvError::OrphanData { .. }
+        | KvError::TenderNamespaceMissing { .. }
+        | KvError::UnexpectedMigration { .. }
+        | KvError::WrongNetwork { .. }) => Err(InvoicesError::Kv {
+            next: next.cloned(),
+            source: kv,
+        }),
+    }
+}
+
+/// Why the one node lookup for a page of invoices failed.
+#[derive(Debug)]
+enum PageLookupError {
+    Mismatched { asked: usize, answered: usize },
+    NotRunning(NodeError),
+    Payments(NodeError),
+    Shutdown(JoinError),
+}
+
+impl PageLookupError {
+    fn node(source: NodeError) -> Self {
+        match source {
+            NodeError::NotRunning => Self::NotRunning(source),
+            source => Self::Payments(source),
+        }
+    }
+
+    fn into_page_error(self, next: Option<InvoiceCursor>) -> InvoicesError {
+        match self {
+            Self::Mismatched { asked, answered } => InvoicesError::LookupMismatch {
+                next,
+                asked,
+                answered,
+            },
+            Self::NotRunning(source) => InvoicesError::NotRunning { next, source },
+            Self::Payments(source) => InvoicesError::Payments { next, source },
+            Self::Shutdown(source) => InvoicesError::Shutdown { next, source },
+        }
+    }
+}
+
+/// Pairs each hash with the node's answer for it, refusing a count other than one each.
+fn pair_answers(
+    hashes: Vec<PaymentHash>,
+    items: Vec<InboundPaymentBatchItem>,
+) -> Result<Vec<(PaymentHash, InboundPaymentBatchItem)>, PageLookupError> {
+    if hashes.len() != items.len() {
+        return Err(PageLookupError::Mismatched {
+            asked: hashes.len(),
+            answered: items.len(),
+        });
+    }
+    Ok(hashes.into_iter().zip(items).collect())
+}
+
+/// One listed key, in page order: already an entry, or a record that needs the node's answer.
+enum PageSlot<A> {
+    Entry(InvoiceEntry),
+    Record(PaymentHash, InvoiceRecord, A),
+}
+
+async fn read_page_slot(
+    kv: &KvStore,
+    key: String,
+    next: Option<&InvoiceCursor>,
+) -> Result<PageSlot<()>, InvoicesError> {
+    let Some(payment_hash) = parse_payment_hash_key(&key) else {
+        return Ok(PageSlot::Entry(InvoiceEntry::Problem {
+            created_at: None,
+            error: InvoiceEntryError::InvalidKey { key },
+            payment_hash: None,
+        }));
+    };
+    Ok(match kv.invoice(payment_hash).await {
+        Ok(Some(record)) => PageSlot::Record(payment_hash, record, ()),
+        Ok(None) => PageSlot::Entry(InvoiceEntry::Problem {
+            created_at: None,
+            error: InvoiceEntryError::MissingRecord { payment_hash },
+            payment_hash: Some(payment_hash),
+        }),
+        Err(error) => PageSlot::Entry(classify_kv_error(payment_hash, error, next)?),
+    })
+}
+
+/// Gives every record its answer, if `answers` holds exactly one per record, in order.
+fn answer_slots(
+    slots: Vec<PageSlot<()>>,
+    answers: Vec<(PaymentHash, InboundPaymentBatchItem)>,
+) -> Option<Vec<PageSlot<InboundPaymentBatchItem>>> {
+    let mut answers = answers.into_iter();
+    let answered = slots
+        .into_iter()
+        .map(|slot| match slot {
+            PageSlot::Entry(entry) => Some(PageSlot::Entry(entry)),
+            PageSlot::Record(payment_hash, record, ()) => answers
+                .next()
+                .filter(|(hash, _)| *hash == payment_hash)
+                .map(|(_, item)| PageSlot::Record(payment_hash, record, item)),
+        })
+        .collect::<Option<Vec<_>>>()?;
+    answers.next().is_none().then_some(answered)
+}
+
+/// The entry for a record the node answered with `item`; fails only if `now` is needed and does.
+fn answered_entry(
+    payment_hash: PaymentHash,
+    InvoiceRecord {
         bolt11,
         raw,
         failure,
-    }) = kv
-        .invoice(payment_hash)
-        .await
-        .map_err(|error| (None, InvoiceError::Kv(error)))?
-    else {
-        return Ok(None);
-    };
+    }: InvoiceRecord,
+    item: InboundPaymentBatchItem,
+    now: impl FnOnce() -> Result<Duration, SystemTimeError>,
+) -> Result<InvoiceEntry, SystemTimeError> {
     let created_at = bolt11.duration_since_epoch();
-    let core_state = lookup_state(bolt11.clone())
-        .await
-        .map_err(|error| (Some(created_at), error))?;
-    Ok(Some(Invoice::from_raw(
-        bolt11,
-        raw,
-        InvoiceState::new(core_state, failure),
-    )))
-}
-
-fn classify_invoice_error(
-    payment_hash: PaymentHash,
-    created_at: Option<Duration>,
-    error: InvoiceError,
-    next: Option<InvoiceCursor>,
-) -> Result<InvoiceEntry, InvoicesError> {
-    match error {
-        InvoiceError::ClaimInProgress { payment_hash } => Ok(InvoiceEntry::Problem {
-            created_at,
-            error: InvoiceEntryError::ClaimInProgress { payment_hash },
-            payment_hash: Some(payment_hash),
-        }),
-        InvoiceError::Clock {
-            payment_hash,
-            source,
-        } => Err(InvoicesError::Clock {
-            next,
-            payment_hash,
-            source,
-        }),
-        InvoiceError::Kv(kv_error) => match kv_error {
-            kv @ KvError::CorruptRecord { .. } => Ok(InvoiceEntry::Problem {
-                created_at: None,
-                error: InvoiceEntryError::CorruptRecord(kv),
-                payment_hash: Some(payment_hash),
-            }),
-            KvError::Io { operation, source } => {
-                let kind = source.kind();
-                let kv = KvError::Io { operation, source };
-                if kind == std::io::ErrorKind::InvalidData {
-                    Ok(InvoiceEntry::Problem {
-                        created_at: None,
-                        error: InvoiceEntryError::UnreadableValue(kv),
-                        payment_hash: Some(payment_hash),
-                    })
-                } else {
-                    Err(InvoicesError::Kv { next, source: kv })
-                }
-            }
-            kv @ (KvError::NewerMigration { .. }
-            | KvError::NewerSchema { .. }
-            | KvError::OrphanData { .. }
-            | KvError::TenderNamespaceMissing { .. }
-            | KvError::UnexpectedMigration { .. }
-            | KvError::WrongNetwork { .. }) => Err(InvoicesError::Kv { next, source: kv }),
-        },
-        InvoiceError::NotRunning {
-            payment_hash,
-            source,
-        } => Err(InvoicesError::NotRunning {
-            next,
-            payment_hash,
-            source,
-        }),
-        InvoiceError::Payments {
-            payment_hash,
-            source: source @ NodeError::CorruptPaymentRecord,
-        } => Ok(InvoiceEntry::Problem {
-            created_at,
-            error: InvoiceEntryError::CorruptPaymentRecord {
+    let problem = |error| InvoiceEntry::Problem {
+        created_at: Some(created_at),
+        error,
+        payment_hash: Some(payment_hash),
+    };
+    let lookup = match item {
+        InboundPaymentBatchItem::CorruptRecord => {
+            return Ok(problem(InvoiceEntryError::CorruptPaymentRecord {
                 payment_hash,
-                source,
-            },
-            payment_hash: Some(payment_hash),
-        }),
-        InvoiceError::Payments {
-            payment_hash,
-            source,
-        } => Err(InvoicesError::Payments {
-            next,
-            payment_hash,
-            source,
-        }),
-        InvoiceError::Shutdown {
-            payment_hash,
-            source,
-        } => Err(InvoicesError::Shutdown {
-            next,
-            payment_hash,
-            source,
-        }),
-        InvoiceError::Unrecorded { payment_hash } => Ok(InvoiceEntry::Problem {
+                source: NodeError::CorruptPaymentRecord,
+            }));
+        }
+        InboundPaymentBatchItem::Lookup(lookup) => lookup,
+    };
+    Ok(match state_from_lookup(&bolt11, now, lookup) {
+        Err(LookupStateError::ClaimInProgress) => {
+            problem(InvoiceEntryError::ClaimInProgress { payment_hash })
+        }
+        Err(LookupStateError::Unrecorded) => {
+            problem(InvoiceEntryError::Unrecorded { payment_hash })
+        }
+        Ok(core_state) => InvoiceEntry::Invoice {
             created_at,
-            error: InvoiceEntryError::Unrecorded { payment_hash },
-            payment_hash: Some(payment_hash),
-        }),
-    }
+            invoice: Invoice::from_raw(bolt11, raw, InvoiceState::new(core_state?, failure)),
+        },
+    })
 }
 
 fn warn_entry_problem(error: &InvoiceEntryError) {
@@ -862,14 +940,14 @@ fn warn_entry_problem(error: &InvoiceEntryError) {
     );
 }
 
-async fn invoices_page_with<F, Fut>(
+async fn invoices_page_with<F>(
     kv: &KvStore,
     cursor: Option<InvoiceCursor>,
-    lookup_state: F,
+    now: impl FnOnce() -> Result<Duration, SystemTimeError>,
+    lookup_batch: impl FnOnce(Vec<PaymentHash>) -> F,
 ) -> Result<InvoicePage, InvoicesError>
 where
-    F: Fn(Bolt11Invoice) -> Fut,
-    Fut: Future<Output = Result<CoreState, InvoiceError>>,
+    F: Future<Output = Result<Vec<(PaymentHash, InboundPaymentBatchItem)>, PageLookupError>>,
 {
     let page_token = match cursor.as_ref() {
         None => None,
@@ -922,44 +1000,49 @@ where
             }
         }
     });
-    let mut entries = Vec::with_capacity(response.keys.len());
+    let mut slots = Vec::with_capacity(response.keys.len());
     for key in response.keys {
-        let Some(payment_hash) = parse_payment_hash_key(&key) else {
-            let error = InvoiceEntryError::InvalidKey { key };
-            warn_entry_problem(&error);
-            entries.push(InvoiceEntry::Problem {
-                created_at: None,
-                error,
-                payment_hash: None,
-            });
-            continue;
-        };
-        match read_invoice_with(kv, payment_hash, &lookup_state).await {
-            Ok(Some(invoice)) => {
-                let created_at = invoice.bolt11().duration_since_epoch();
-                entries.push(InvoiceEntry::Invoice {
-                    created_at,
-                    invoice,
-                });
-            }
-            Ok(None) => {
-                let error = InvoiceEntryError::MissingRecord { payment_hash };
-                warn_entry_problem(&error);
-                entries.push(InvoiceEntry::Problem {
-                    created_at: None,
-                    error,
-                    payment_hash: Some(payment_hash),
-                });
-            }
-            Err((created_at, error)) => {
-                let entry = classify_invoice_error(payment_hash, created_at, error, next.clone())?;
-                if let InvoiceEntry::Problem { ref error, .. } = entry {
-                    warn_entry_problem(error);
-                }
-                entries.push(entry);
-            }
-        }
+        slots.push(read_page_slot(kv, key, next.as_ref()).await?);
     }
+    let hashes: Vec<PaymentHash> = slots
+        .iter()
+        .filter_map(|slot| match slot {
+            PageSlot::Entry(_) => None,
+            PageSlot::Record(payment_hash, ..) => Some(*payment_hash),
+        })
+        .collect();
+    let asked = hashes.len();
+    let answers = if hashes.is_empty() {
+        Vec::new()
+    } else {
+        lookup_batch(hashes)
+            .await
+            .map_err(|error| error.into_page_error(next.clone()))?
+    };
+    let answered = answers.len();
+    let slots = answer_slots(slots, answers).ok_or_else(|| {
+        PageLookupError::Mismatched { asked, answered }.into_page_error(next.clone())
+    })?;
+    let now = LazyCell::new(now);
+    let entries = slots
+        .into_iter()
+        .map(|slot| {
+            let entry = match slot {
+                PageSlot::Entry(entry) => entry,
+                PageSlot::Record(payment_hash, record, item) => {
+                    answered_entry(payment_hash, record, item, || now.clone())?
+                }
+            };
+            if let InvoiceEntry::Problem { ref error, .. } = entry {
+                warn_entry_problem(error);
+            }
+            Ok(entry)
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|source| InvoicesError::Clock {
+            next: next.clone(),
+            source,
+        })?;
     Ok(InvoicePage { entries, next })
 }
 
@@ -974,16 +1057,33 @@ impl Wallet {
         &self,
         payment_hash: PaymentHash,
     ) -> Result<Option<Invoice>, InvoiceError> {
-        read_invoice_with(&self.kv, payment_hash, |bolt11| async move {
-            self.blocking(move |node| state_of(node, &bolt11))
-                .await
-                .map_err(|source| InvoiceError::Shutdown {
-                    payment_hash,
-                    source,
-                })?
-        })
-        .await
-        .map_err(|(_, error)| error)
+        let Some(InvoiceRecord {
+            bolt11,
+            raw,
+            failure,
+        }) = self
+            .kv
+            .invoice(payment_hash)
+            .await
+            .map_err(InvoiceError::Kv)?
+        else {
+            return Ok(None);
+        };
+        let (bolt11, core_state) = self
+            .blocking(move |node| {
+                let core_state = state_of(node, &bolt11);
+                (bolt11, core_state)
+            })
+            .await
+            .map_err(|source| InvoiceError::Shutdown {
+                payment_hash,
+                source,
+            })?;
+        Ok(Some(Invoice::from_raw(
+            bolt11,
+            raw,
+            InvoiceState::new(core_state?, failure),
+        )))
     }
 
     /// One page of invoices the wallet made, newest first by creation order.
@@ -996,14 +1096,15 @@ impl Wallet {
         &self,
         cursor: Option<InvoiceCursor>,
     ) -> Result<InvoicePage, InvoicesError> {
-        invoices_page_with(&self.kv, cursor, |bolt11| async move {
-            let payment_hash = bolt11.payment_hash();
-            self.blocking(move |node| state_of(node, &bolt11))
-                .await
-                .map_err(|source| InvoiceError::Shutdown {
-                    payment_hash,
-                    source,
-                })?
+        invoices_page_with(&self.kv, cursor, unix_now, |hashes| async move {
+            self.blocking(move |node| {
+                let items = node
+                    .inbound_payments_by_hash(&hashes)
+                    .map_err(PageLookupError::node)?;
+                pair_answers(hashes, items)
+            })
+            .await
+            .map_err(PageLookupError::Shutdown)?
         })
         .await
     }
@@ -2193,6 +2294,28 @@ mod tests {
         PaymentHash([b; 32])
     }
 
+    #[expect(clippy::unnecessary_wraps, reason = "stands in for the clock")]
+    fn fixed_now() -> Result<Duration, SystemTimeError> {
+        Ok(Duration::from_secs(1_795_000_000))
+    }
+
+    fn clock_before_epoch() -> Result<Duration, SystemTimeError> {
+        Err(UNIX_EPOCH
+            .duration_since(UNIX_EPOCH + Duration::from_secs(1))
+            .unwrap_err())
+    }
+
+    fn unpaid() -> InboundPaymentBatchItem {
+        InboundPaymentBatchItem::Lookup(InboundPaymentLookup::None)
+    }
+
+    fn answer(
+        hashes: Vec<PaymentHash>,
+        item: impl Fn(PaymentHash) -> InboundPaymentBatchItem,
+    ) -> Vec<(PaymentHash, InboundPaymentBatchItem)> {
+        hashes.into_iter().map(|hash| (hash, item(hash))).collect()
+    }
+
     #[test]
     #[expect(clippy::too_many_lines, reason = "one assertion per entry error row")]
     fn invoices_page_classifies_every_entry_error_row() {
@@ -2229,21 +2352,34 @@ mod tests {
         *store.fail_read.lock().unwrap() =
             Some((payment_hash_key(h_inv), io::ErrorKind::InvalidData));
 
-        let page = block_on(invoices_page_with(&kv, None, |bolt11| {
-            let h = bolt11.payment_hash();
+        let calls = std::cell::Cell::new(0);
+        let clock_reads = std::cell::Cell::new(0);
+        let now = || {
+            clock_reads.set(clock_reads.get() + 1);
+            fixed_now()
+        };
+        let page = block_on(invoices_page_with(&kv, None, now, |hashes| {
+            calls.set(calls.get() + 1);
             async move {
-                match h {
-                    x if x == h_claim => Err(InvoiceError::ClaimInProgress { payment_hash: h }),
-                    x if x == h_unrec => Err(InvoiceError::Unrecorded { payment_hash: h }),
-                    x if x == h_cpay => Err(InvoiceError::Payments {
-                        payment_hash: h,
-                        source: NodeError::CorruptPaymentRecord,
-                    }),
-                    _ => Ok(CoreState::Open),
-                }
+                Ok(answer(hashes, |h| match h {
+                    x if x == h_claim => {
+                        InboundPaymentBatchItem::Lookup(InboundPaymentLookup::ClaimInProgress {
+                            payment_id: None,
+                        })
+                    }
+                    x if x == h_unrec => {
+                        let mut details = claimed_detail(PaymentId(h.0), h);
+                        details.amount_msat = None;
+                        InboundPaymentBatchItem::Lookup(InboundPaymentLookup::Claimed { details })
+                    }
+                    x if x == h_cpay => InboundPaymentBatchItem::CorruptRecord,
+                    _ => unpaid(),
+                }))
             }
         }))
         .unwrap();
+        assert_eq!(calls.get(), 1);
+        assert_eq!(clock_reads.get(), 1);
         assert_eq!(page.next, None);
         assert_eq!(page.entries.len(), 8);
         let by_hash = |h: PaymentHash| {
@@ -2324,64 +2460,163 @@ mod tests {
 
     #[test]
     fn invoices_page_lookup_errors_fail_the_page_with_next() {
-        let store = Arc::new(PagedTestStore::with_page_size(10));
+        let store = Arc::new(PagedTestStore::with_page_size(1));
         let kv = paged_kv(Arc::clone(&store));
         let ts = UNIX_EPOCH + Duration::from_secs(1_795_000_000);
-        let h_ok = hash_byte(1);
-        block_on(record(&kv, &invoice_at(h_ok, ts), Capacity::Existing)).unwrap();
+        block_on(record(
+            &kv,
+            &invoice_at(hash_byte(1), ts),
+            Capacity::Existing,
+        ))
+        .unwrap();
 
-        let before_epoch = UNIX_EPOCH
-            .duration_since(UNIX_EPOCH + Duration::from_secs(1))
-            .unwrap_err();
-        for (lookup_err, check) in [
-            (
-                InvoiceError::Payments {
-                    payment_hash: h_ok,
-                    source: NodeError::PersistenceFailed,
-                },
-                "payments",
-            ),
-            (
-                InvoiceError::Clock {
-                    payment_hash: h_ok,
-                    source: before_epoch,
-                },
-                "clock",
-            ),
-            (
-                InvoiceError::NotRunning {
-                    payment_hash: h_ok,
-                    source: NodeError::NotRunning,
-                },
-                "not_running",
-            ),
-            (
-                InvoiceError::Shutdown {
-                    payment_hash: h_ok,
-                    source: crate::cancelled(),
-                },
-                "shutdown",
-            ),
+        let fail = |error| {
+            block_on(invoices_page_with(
+                &kv,
+                None,
+                clock_before_epoch,
+                |_| async { Err(error) },
+            ))
+            .unwrap_err()
+        };
+        for two_pages in [false, true] {
+            if two_pages {
+                block_on(record(
+                    &kv,
+                    &invoice_at(hash_byte(2), ts),
+                    Capacity::Existing,
+                ))
+                .unwrap();
+            }
+            let errors = [
+                fail(PageLookupError::node(NodeError::PersistenceFailed)),
+                fail(PageLookupError::node(NodeError::NotRunning)),
+                fail(PageLookupError::Shutdown(crate::cancelled())),
+                block_on(invoices_page_with(
+                    &kv,
+                    None,
+                    clock_before_epoch,
+                    |hashes| async { Ok(answer(hashes, |_| unpaid())) },
+                ))
+                .unwrap_err(),
+            ];
+            assert!(
+                matches!(
+                    errors,
+                    [
+                        InvoicesError::Payments {
+                            source: NodeError::PersistenceFailed,
+                            ..
+                        },
+                        InvoicesError::NotRunning {
+                            source: NodeError::NotRunning,
+                            ..
+                        },
+                        InvoicesError::Shutdown { .. },
+                        InvoicesError::Clock { .. },
+                    ]
+                ),
+                "{errors:?}"
+            );
+            for error in errors {
+                assert_eq!(
+                    matches!(error.next(), Some(PageNext::Cursor(_))),
+                    two_pages,
+                    "{error:?}"
+                );
+                assert!(error.next().is_some(), "{error:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn invoices_page_refuses_answers_that_do_not_match_the_hashes_asked_for() {
+        let kv = paged_kv(Arc::new(PagedTestStore::with_page_size(10)));
+        let ts = UNIX_EPOCH + Duration::from_secs(1_795_000_000);
+        for b in 1..=2_u8 {
+            block_on(record(
+                &kv,
+                &invoice_at(hash_byte(b), ts),
+                Capacity::Existing,
+            ))
+            .unwrap();
+        }
+        let (a, b) = (hash_byte(1), hash_byte(2));
+        for (hashes, count) in [
+            (vec![b], 1),
+            (vec![b, a, a], 3),
+            (vec![a, b], 2),
+            (Vec::new(), 0),
         ] {
-            let slot = std::cell::Cell::new(Some(lookup_err));
-            let err = block_on(invoices_page_with(&kv, None, |bolt11| {
-                let err = if bolt11.payment_hash() == h_ok {
-                    slot.take()
-                } else {
-                    None
-                };
-                async move { err.map_or(Ok(CoreState::Open), Err) }
+            let err = block_on(invoices_page_with(&kv, None, fixed_now, |_| async move {
+                Ok(answer(hashes, |_| unpaid()))
             }))
             .unwrap_err();
-            match (check, &err) {
-                ("payments", InvoicesError::Payments { next: None, .. })
-                | ("clock", InvoicesError::Clock { next: None, .. })
-                | ("not_running", InvoicesError::NotRunning { next: None, .. })
-                | ("shutdown", InvoicesError::Shutdown { next: None, .. }) => {}
-                other => panic!("unexpected {other:?}"),
-            }
+            assert!(
+                matches!(
+                    err,
+                    InvoicesError::LookupMismatch {
+                        asked: 2,
+                        answered,
+                        ..
+                    } if answered == count
+                ),
+                "{err:?}"
+            );
+            assert_eq!(err.kind(), ErrorKind::Internal);
             assert_eq!(err.next(), Some(PageNext::LastPage));
         }
+    }
+
+    #[test]
+    fn a_node_answer_of_the_wrong_length_is_not_paired() {
+        for items in [Vec::new(), vec![unpaid(), unpaid()]] {
+            let count = items.len();
+            assert!(matches!(
+                pair_answers(vec![hash_byte(1)], items),
+                Err(PageLookupError::Mismatched { asked: 1, answered }) if answered == count
+            ));
+        }
+    }
+
+    #[test]
+    fn a_page_with_no_valid_record_makes_no_lookup_and_reads_no_clock() {
+        let store = Arc::new(PagedTestStore::with_page_size(10));
+        let kv = paged_kv(Arc::clone(&store));
+        store.ghost_keys.lock().unwrap().extend([
+            "not-a-payment-hash".to_string(),
+            payment_hash_key(hash_byte(1)),
+        ]);
+        let page = block_on(invoices_page_with(
+            &kv,
+            None,
+            || panic!("clock read"),
+            |_| async { panic!("lookup made") },
+        ))
+        .unwrap();
+        assert_eq!(page.entries.len(), 2);
+    }
+
+    #[test]
+    fn a_page_whose_answers_give_no_state_reads_no_clock() {
+        let kv = paged_kv(Arc::new(PagedTestStore::with_page_size(10)));
+        let ts = UNIX_EPOCH + Duration::from_secs(1_795_000_000);
+        for b in 1..=2_u8 {
+            block_on(record(
+                &kv,
+                &invoice_at(hash_byte(b), ts),
+                Capacity::Existing,
+            ))
+            .unwrap();
+        }
+        let page = block_on(invoices_page_with(
+            &kv,
+            None,
+            || panic!("clock read"),
+            |hashes| async { Ok(answer(hashes, |_| InboundPaymentBatchItem::CorruptRecord)) },
+        ))
+        .unwrap();
+        assert_eq!(page.entries.len(), 2);
     }
 
     #[test]
@@ -2403,8 +2638,8 @@ mod tests {
         )
         .unwrap();
 
-        let first = block_on(invoices_page_with(&kv, None, |_| async {
-            Ok(CoreState::Open)
+        let first = block_on(invoices_page_with(&kv, None, fixed_now, |hashes| async {
+            Ok(answer(hashes, |_| unpaid()))
         }))
         .unwrap();
         assert_eq!(first.entries.len(), 3);
@@ -2420,9 +2655,12 @@ mod tests {
         assert!(matches!(first.entries[2], InvoiceEntry::Invoice { .. }));
         let next = first.next.expect("second page cursor");
 
-        let second = block_on(invoices_page_with(&kv, Some(next), |_| async {
-            Ok(CoreState::Open)
-        }))
+        let second = block_on(invoices_page_with(
+            &kv,
+            Some(next),
+            fixed_now,
+            |hashes| async { Ok(answer(hashes, |_| unpaid())) },
+        ))
         .unwrap();
         assert_eq!(second.entries.len(), 2);
         assert!(second.next.is_none());
@@ -2454,8 +2692,8 @@ mod tests {
 
         *store.fail_read.lock().unwrap() =
             Some((payment_hash_key(hash_byte(3)), io::ErrorKind::Other));
-        let value_err = block_on(invoices_page_with(&kv, None, |_| async {
-            Ok(CoreState::Open)
+        let value_err = block_on(invoices_page_with(&kv, None, fixed_now, |hashes| async {
+            Ok(answer(hashes, |_| unpaid()))
         }))
         .unwrap_err();
         assert!(matches!(value_err, InvoicesError::Kv { next: Some(_), .. }));
@@ -2463,8 +2701,8 @@ mod tests {
         *store.fail_read.lock().unwrap() = None;
 
         *store.fail_list.lock().unwrap() = Some(io::ErrorKind::Other);
-        let list_err = block_on(invoices_page_with(&kv, None, |_| async {
-            Ok(CoreState::Open)
+        let list_err = block_on(invoices_page_with(&kv, None, fixed_now, |hashes| async {
+            Ok(answer(hashes, |_| unpaid()))
         }))
         .unwrap_err();
         assert!(matches!(list_err, InvoicesError::List { .. }));
@@ -2472,9 +2710,12 @@ mod tests {
         *store.fail_list.lock().unwrap() = None;
 
         let bad_cursor = InvoiceCursor::new(b"not-a-number".to_vec()).unwrap();
-        let rejected = block_on(invoices_page_with(&kv, Some(bad_cursor), |_| async {
-            Ok(CoreState::Open)
-        }))
+        let rejected = block_on(invoices_page_with(
+            &kv,
+            Some(bad_cursor),
+            fixed_now,
+            |hashes| async { Ok(answer(hashes, |_| unpaid())) },
+        ))
         .unwrap_err();
         assert!(matches!(
             rejected,
@@ -2486,9 +2727,12 @@ mod tests {
         assert_eq!(rejected.next(), None);
 
         let bad_utf8 = InvoiceCursor::new(vec![0xff]).unwrap();
-        let non_utf8 = block_on(invoices_page_with(&kv, Some(bad_utf8), |_| async {
-            Ok(CoreState::Open)
-        }))
+        let non_utf8 = block_on(invoices_page_with(
+            &kv,
+            Some(bad_utf8),
+            fixed_now,
+            |hashes| async { Ok(answer(hashes, |_| unpaid())) },
+        ))
         .unwrap_err();
         assert!(matches!(
             non_utf8,
@@ -2560,9 +2804,7 @@ mod tests {
             let mut reopened = false;
             let mut active = kv;
             loop {
-                let page = block_on(invoices_page_with(&active, cursor.clone(), |_| async {
-                    Ok(CoreState::Open)
-                }))
+                let page = block_on(invoices_page_with(&active, cursor.clone(), fixed_now, |hashes| async { Ok(answer(hashes, |_| unpaid())) }))
                 .unwrap();
                 for entry in page.entries {
                     match entry {
@@ -2602,9 +2844,7 @@ mod tests {
 
             proptest::prop_assert_eq!(seen, expected);
             let bad = InvoiceCursor::new(b"bogus".to_vec()).unwrap();
-            let err = block_on(invoices_page_with(&active, Some(bad), |_| async {
-                Ok(CoreState::Open)
-            }))
+            let err = block_on(invoices_page_with(&active, Some(bad), fixed_now, |hashes| async { Ok(answer(hashes, |_| unpaid())) }))
             .unwrap_err();
             proptest::prop_assert!(
                 matches!(err, InvoicesError::InvalidCursor { .. }),

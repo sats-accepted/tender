@@ -1184,11 +1184,11 @@ impl From<InvoicesError> for Problem {
             InvoicesError::Kv { .. } | InvoicesError::List { .. } => {
                 Self::wallet(WalletProblem::InvoiceUnreadable, kind, &error)
             }
+            InvoicesError::LookupMismatch { .. } | InvoicesError::Payments { .. } => {
+                Self::wallet(WalletProblem::PaymentsUnreadable, kind, &error)
+            }
             InvoicesError::NotRunning { .. } | InvoicesError::Shutdown { .. } => {
                 Self::wallet(WalletProblem::Stopping, kind, &error)
-            }
-            InvoicesError::Payments { .. } => {
-                Self::wallet(WalletProblem::PaymentsUnreadable, kind, &error)
             }
         };
         match error.next() {
@@ -2077,7 +2077,6 @@ mod tests {
                 (
                     InvoicesError::Clock {
                         next: next.clone(),
-                        payment_hash: HASH,
                         source: clock_err.clone(),
                     },
                     500,
@@ -2092,9 +2091,17 @@ mod tests {
                     "/problems/invoice-unreadable",
                 ),
                 (
+                    InvoicesError::LookupMismatch {
+                        next: next.clone(),
+                        asked: 2,
+                        answered: 1,
+                    },
+                    500,
+                    "/problems/payments-unreadable",
+                ),
+                (
                     InvoicesError::NotRunning {
                         next: next.clone(),
-                        payment_hash: HASH,
                         source: NodeError::NotRunning,
                     },
                     503,
@@ -2103,7 +2110,6 @@ mod tests {
                 (
                     InvoicesError::Payments {
                         next: next.clone(),
-                        payment_hash: HASH,
                         source: NodeError::PersistenceFailed,
                     },
                     500,
@@ -2112,7 +2118,6 @@ mod tests {
                 (
                     InvoicesError::Shutdown {
                         next: next.clone(),
-                        payment_hash: HASH,
                         source: cancelled(),
                     },
                     503,

@@ -428,6 +428,17 @@ existing state (which would trigger an LSP force-close, spec 02).
       `payments / <payment_id>` is not `Succeeded`);
     - `None`: no barrier, no pending LDK claim, and legacy probe absent or
       non-qualifying -> authoritative unclaimed miss.
+  - **`GET /invoices` (`Wallet::invoices`)** asks for a page's hashes in one
+    `Node::inbound_payments_by_hash` call, made only if the page holds a
+    readable invoice record. The same outcomes apply per entry, except:
+    - it is read-only: a barrier with no pending claim behind it is left in
+      place, for a single lookup or startup repair to remove;
+    - a payment record or index entry it cannot decrypt or decode
+      (`CorruptPaymentRecord`) is that entry's problem only, and the other
+      entries are served;
+    - a store failure fails the whole page, as does an answer that is not one
+      item for each hash asked, in order;
+    - the entries are not a point-in-time snapshot.
   - Pre-index stores run a one-time version-guarded backfill indexing only
     qualifying `Claimed` records; ordinary startups never scan `list_payments`.
 - **Point lookups**:
@@ -582,10 +593,11 @@ LDK Node fork patches required by this spec (each offered upstream):
   pre-`claim_funds` barrier in `KVStore` (written immediately before
   `claim_funds` on accepted `PaymentClaimable`, never on rejected payments, and
   ensured in `PaymentClaimed`), restored before startup reads/repair, exposed
-  via `Node::inbound_payment_by_hash` serialized with claim processing and
-  returning `Claimed` (qualifying inbound Bolt11 `Succeeded` only) /
-  `ClaimInProgress` / `None`, with one-time version-guarded backfill for
-  pre-index stores.
+  via `Node::inbound_payment_by_hash` (single lookup serialized with claim
+  processing) and `Node::inbound_payments_by_hash` (read-only batched lookup
+  with per-entry corruption isolation), returning `Claimed` (qualifying
+  inbound Bolt11 `Succeeded` only) / `ClaimInProgress` / `None`, with one-time
+  version-guarded backfill for pre-index stores.
 
 ## Failure Modes
 

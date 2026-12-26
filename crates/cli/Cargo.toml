@@ -36,4 +36,6 @@ bitcoin_hashes = "0.14"
 # The same LDK Node as tender-node's, to damage a stopped wallet's store in an e2e scenario.
 ldk-node = { git = "https://github.com/amackillop/ldk-node", rev = "24ebaacc492813787dc6bb9a74aedb00d76805a1", default-features = false, features = ["aws-lc-rs", "chain-esplora", "storage-sqlite-bundled"] }
 rustix = { version = "1", default-features = false, features = ["process", "std"] }
+# Embedded in the e2e scenarios for what no tenderd route serves yet.
+tender-node = { path = "../node" }
 tender-regtest = { path = "../regtest" }

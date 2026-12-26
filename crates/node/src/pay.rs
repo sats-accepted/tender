@@ -1,6 +1,7 @@
 //! Spec 00, Fee limits: a send whose routing fee is held to its limit. Spec 01,
 //! Invoices and sends: a send returns once the node has it, is read back by its invoice, and
-//! the wallet records why its latest attempt failed.
+//! the wallet records why its latest attempt failed, and a send can be checked and its fee
+//! estimated before it is made.
 
 use std::fmt;
 use std::str::FromStr;
@@ -332,6 +333,126 @@ pub enum Attempt {
     First,
 }
 
+/// How a preflighted send fits the most one payment can carry; one over it alone is refused.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PreflightFit {
+    Fits,
+    /// The amount fits, but not with its whole routing-fee limit.
+    OverWithFee,
+}
+
+/// The most one payment can carry now, and how the send fits within it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PreflightHeadroom {
+    pub fit: PreflightFit,
+    pub limit: Msat,
+}
+
+/// What [`Wallet::preflight_send`] found about the send's amount; a `None` limit or headroom
+/// means no channel is usable now.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PreflightDetail {
+    /// Neither the invoice nor the caller named an amount.
+    Amountless { limit: Option<Msat> },
+    Sized {
+        amount: Msat,
+        headroom: Option<PreflightHeadroom>,
+        max_fee: MaxRoutingFee,
+    },
+}
+
+/// A send that passed [`Wallet::preflight_send`]'s checks.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SendPreflight {
+    pub attempt: Attempt,
+    pub detail: PreflightDetail,
+}
+
+/// What a dry run of the router found for a send.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RoutingFeeEstimate {
+    /// A route within `max_fee`, and its total routing fee.
+    Estimated { fee: Msat, max_fee: MaxRoutingFee },
+    /// No route on the invoice's route hints alone, with no snapshot of the network applied.
+    NoSnapshot { max_fee: MaxRoutingFee },
+    /// No channel is usable now.
+    NoUsableChannel { max_fee: MaxRoutingFee },
+    /// No route within `max_fee`; `limit` is the most one payment can carry, if any channel is
+    /// still usable.
+    RouteNotFound {
+        limit: Option<Msat>,
+        max_fee: MaxRoutingFee,
+    },
+}
+
+/// Why a routing fee could not be estimated.
+#[derive(Debug, thiserror::Error)]
+pub enum RoutingFeeError {
+    #[error(
+        "the invoice for payment {payment_hash} names {invoice}, so an estimate for it names no \
+         amount; {given} was named"
+    )]
+    AmountGiven {
+        payment_hash: PaymentHash,
+        invoice: Msat,
+        given: Msat,
+    },
+    #[error("the invoice for payment {payment_hash} names no amount, and the estimate named none")]
+    AmountMissing { payment_hash: PaymentHash },
+    #[error("the invoice for payment {payment_hash} names no amount, and the estimate named zero")]
+    AmountZero { payment_hash: PaymentHash },
+    #[error("estimating the routing fee for payment {payment_hash}")]
+    FailStopped {
+        payment_hash: PaymentHash,
+        #[source]
+        stop: Box<FailStop>,
+    },
+    #[error("estimating the routing fee for payment {payment_hash}: the node is not running")]
+    NotRunning {
+        payment_hash: PaymentHash,
+        #[source]
+        source: NodeError,
+    },
+    #[error(
+        "the invoice for payment {payment_hash} is of BOLT 11 currency {currency}, not of \
+         {network}, the wallet's network"
+    )]
+    OtherNetwork {
+        payment_hash: PaymentHash,
+        currency: InvoiceCurrency,
+        network: Network,
+    },
+    #[error("estimating the routing fee for payment {payment_hash}: the runtime shut down")]
+    Shutdown {
+        payment_hash: PaymentHash,
+        #[source]
+        source: JoinError,
+    },
+    #[error("estimating the routing fee for {amount} of payment {payment_hash} within {max_fee}")]
+    Unexpected {
+        amount: Msat,
+        max_fee: MaxRoutingFee,
+        payment_hash: PaymentHash,
+        #[source]
+        source: NodeError,
+    },
+}
+
+impl RoutingFeeError {
+    pub fn kind(&self) -> ErrorKind {
+        match self {
+            Self::AmountGiven { .. }
+            | Self::AmountMissing { .. }
+            | Self::AmountZero { .. }
+            | Self::OtherNetwork { .. } => ErrorKind::Rule,
+            Self::FailStopped { .. } | Self::NotRunning { .. } | Self::Shutdown { .. } => {
+                ErrorKind::Transient
+            }
+            Self::Unexpected { .. } => ErrorKind::Internal,
+        }
+    }
+}
+
 /// Where a send is in its life: pending, then succeeded or failed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SendState {
@@ -406,16 +527,20 @@ fn on_network(
     network: Network,
     invoice_currency: Currency,
 ) -> Result<(), PayError> {
-    let invoice_currency = InvoiceCurrency::from(invoice_currency);
-    if invoice_currency == InvoiceCurrency::from(network) {
-        Ok(())
-    } else {
-        Err(PayError::OtherNetwork {
+    match other_network(network, invoice_currency) {
+        None => Ok(()),
+        Some(currency) => Err(PayError::OtherNetwork {
             payment_hash,
-            currency: invoice_currency,
+            currency,
             network,
-        })
+        }),
     }
+}
+
+/// The currency of an invoice that is not `network`'s.
+fn other_network(network: Network, invoice_currency: Currency) -> Option<InvoiceCurrency> {
+    Some(InvoiceCurrency::from(invoice_currency))
+        .filter(|currency| *currency != InvoiceCurrency::from(network))
 }
 
 /// What the store holds for each hash of a text's [`RetrySet`].
@@ -503,6 +628,26 @@ fn amount_refused(payment_hash: PaymentHash, error: AmountError) -> PayError {
     }
 }
 
+fn estimate_amount_refused(payment_hash: PaymentHash, error: AmountError) -> RoutingFeeError {
+    match error {
+        AmountError::Given { invoice, given } => RoutingFeeError::AmountGiven {
+            payment_hash,
+            invoice,
+            given,
+        },
+        AmountError::Missing => RoutingFeeError::AmountMissing { payment_hash },
+        AmountError::Zero => RoutingFeeError::AmountZero { payment_hash },
+    }
+}
+
+/// The routing parameters of a send and of its estimate, which must not differ.
+fn route_parameters_config(max_fee: MaxRoutingFee) -> RouteParametersConfig {
+    RouteParametersConfig {
+        max_total_routing_fee_msat: Some(max_fee.0.0),
+        ..RouteParametersConfig::default()
+    }
+}
+
 /// What the node is asked to send.
 #[derive(Clone, Copy, Debug)]
 struct Asked {
@@ -539,6 +684,83 @@ where
             })
         }
         None | Some(_) => Ok(()),
+    }
+}
+
+/// The preflight's detail for a send of `sized`'s amount and fee limit, or of no named amount.
+fn preflight_detail(
+    payment_hash: PaymentHash,
+    sized: Option<(Msat, MaxRoutingFee)>,
+    limit: Option<Msat>,
+) -> Result<PreflightDetail, PayError> {
+    let Some((amount, max_fee)) = sized else {
+        return Ok(PreflightDetail::Amountless { limit });
+    };
+    let headroom = limit
+        .map(|limit| {
+            let fit = match send::fit(amount, max_fee, limit) {
+                Fit::Fits => PreflightFit::Fits,
+                Fit::Over => {
+                    return Err(PayError::AmountOverLimit {
+                        payment_hash,
+                        amount,
+                        limit,
+                    });
+                }
+                Fit::OverWithFee => PreflightFit::OverWithFee,
+            };
+            Ok(PreflightHeadroom { fit, limit })
+        })
+        .transpose()?;
+    Ok(PreflightDetail::Sized {
+        amount,
+        headroom,
+        max_fee,
+    })
+}
+
+/// The estimate the node's dry run `outcome` answers; `had_snapshot` is read before it, and
+/// `limit_after` and `fail_stop` after it.
+fn classify_fee_estimate(
+    asked: Asked,
+    outcome: Result<u64, NodeError>,
+    had_snapshot: bool,
+    limit_after: Option<Msat>,
+    fail_stop: Option<FailStop>,
+) -> Result<RoutingFeeEstimate, RoutingFeeError> {
+    let Asked {
+        payment_hash,
+        amount,
+        max_fee,
+    } = asked;
+    match (outcome, fail_stop) {
+        (Err(NodeError::FailStopped | NodeError::NotRunning), Some(stop)) => {
+            Err(RoutingFeeError::FailStopped {
+                payment_hash,
+                stop: Box::new(stop),
+            })
+        }
+        (Err(source @ NodeError::NotRunning), None) => Err(RoutingFeeError::NotRunning {
+            payment_hash,
+            source,
+        }),
+        (Err(NodeError::RouteNotFound), _) if had_snapshot => {
+            Ok(RoutingFeeEstimate::RouteNotFound {
+                limit: limit_after,
+                max_fee,
+            })
+        }
+        (Err(NodeError::RouteNotFound), _) => Ok(RoutingFeeEstimate::NoSnapshot { max_fee }),
+        (Err(source), _) => Err(RoutingFeeError::Unexpected {
+            amount,
+            max_fee,
+            payment_hash,
+            source,
+        }),
+        (Ok(fee), _) => Ok(RoutingFeeEstimate::Estimated {
+            fee: Msat(fee),
+            max_fee,
+        }),
     }
 }
 
@@ -785,6 +1007,124 @@ impl Wallet {
         }
     }
 
+    /// What [`Wallet::send`] would answer now, without waiting, syncing or recording anything.
+    /// It is advisory: `send` checks again. An amountless invoice may be preflighted with no
+    /// `amount`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Wallet::send`], for what it refuses before it asks the node; a channel that is not
+    /// usable yet is no error.
+    pub async fn preflight_send(
+        &self,
+        payable: &Payable,
+        amount: Option<Msat>,
+        max_fee: Option<MaxRoutingFee>,
+    ) -> Result<SendPreflight, PayError> {
+        let invoice = payable.invoice();
+        let payment_hash = invoice.payment_hash();
+        on_network(payment_hash, self.network, invoice.currency())?;
+        let attempt = attempt(payable.input(), &self.records(payable.retry_set()).await?)?;
+        let sized = match (invoice.amount_milli_satoshis().map(Msat), amount) {
+            (None, None) => None,
+            (invoiced, given) => {
+                let amount = send::amount(invoiced, given)
+                    .map_err(|error| amount_refused(payment_hash, error))?
+                    .into();
+                let max_fee = MaxRoutingFee::resolve(max_fee, self.max_routing_fee, amount);
+                Some((amount, max_fee))
+            }
+        };
+        if invoice.is_expired() {
+            return Err(PayError::Expired { payment_hash });
+        }
+        if self.lsp_channels().is_empty() {
+            return Err(PayError::NoChannel { payment_hash });
+        }
+        let limit = payment_limit(&self.node.list_channels());
+        if let Some((amount, max_fee)) = sized {
+            let asked = Asked {
+                payment_hash,
+                amount,
+                max_fee,
+            };
+            within_limit(payable.input(), asked, limit, || {
+                self.records(payable.retry_set())
+            })
+            .await?;
+        }
+        let detail = preflight_detail(payment_hash, sized, limit)?;
+        Ok(SendPreflight { attempt, detail })
+    }
+
+    /// The routing fee a send would pay now, from a dry run of the router that sends, syncs and
+    /// records nothing. It checks neither expiry nor earlier sends, as
+    /// [`Wallet::preflight_send`] does.
+    ///
+    /// # Errors
+    ///
+    /// The node has fail-stopped or is not running, the invoice is of another network, the
+    /// amount is named where the invoice names its own or missing or zero where it names none,
+    /// the node answers unexpectedly, or the runtime shuts down.
+    pub async fn estimate_routing_fee(
+        &self,
+        payable: &Payable,
+        amount: Option<Msat>,
+        max_fee: Option<MaxRoutingFee>,
+    ) -> Result<RoutingFeeEstimate, RoutingFeeError> {
+        let invoice = payable.invoice();
+        let payment_hash = invoice.payment_hash();
+        if let Some(stop) = self.node.fail_stop() {
+            return Err(RoutingFeeError::FailStopped {
+                payment_hash,
+                stop: Box::new(stop),
+            });
+        }
+        if let Some(currency) = other_network(self.network, invoice.currency()) {
+            return Err(RoutingFeeError::OtherNetwork {
+                payment_hash,
+                currency,
+                network: self.network,
+            });
+        }
+        let amount = send::amount(invoice.amount_milli_satoshis().map(Msat), amount)
+            .map_err(|error| estimate_amount_refused(payment_hash, error))?;
+        let max_fee = MaxRoutingFee::resolve(max_fee, self.max_routing_fee, amount.into());
+        if payment_limit(&self.node.list_channels()).is_none() {
+            return Ok(RoutingFeeEstimate::NoUsableChannel { max_fee });
+        }
+        let asked = Asked {
+            payment_hash,
+            amount: amount.into(),
+            max_fee,
+        };
+        let invoice = invoice.clone();
+        self.blocking(move |node| {
+            // Read first: a snapshot landing during the dry run must not hide that it had none.
+            let had_snapshot = snapshot_applied(node);
+            let payments = node.bolt11_payment();
+            let route = Some(route_parameters_config(max_fee));
+            let outcome = match amount {
+                Amount::Given(msat) => {
+                    payments.estimate_routing_fee_using_amount(&invoice, msat.0, route)
+                }
+                Amount::Invoice(_) => payments.estimate_routing_fee(&invoice, route),
+            };
+            classify_fee_estimate(
+                asked,
+                outcome,
+                had_snapshot,
+                payment_limit(&node.list_channels()),
+                node.fail_stop(),
+            )
+        })
+        .await
+        .map_err(|source| RoutingFeeError::Shutdown {
+            payment_hash,
+            source,
+        })?
+    }
+
     /// Gives the node the send, with the clock its age is read from (spec 03, The balance).
     async fn hand_over(
         &self,
@@ -893,10 +1233,7 @@ impl Wallet {
         })
         .await?;
         let invoice = payable.into_invoice();
-        let route = RouteParametersConfig {
-            max_total_routing_fee_msat: Some(max_fee.0.0),
-            ..RouteParametersConfig::default()
-        };
+        let route = route_parameters_config(max_fee);
         if attempt == Attempt::Again {
             // Gone before LDK can fail this attempt, so no reason outlives the attempt it was for.
             let kv = self.kv.clone();
@@ -1936,6 +2273,219 @@ mod tests {
         assert_eq!(
             decided(Waits::NoWait, Attempt::Again, true, pending),
             ("Ok(Again)".to_string(), 0, 0)
+        );
+    }
+
+    fn asked() -> Asked {
+        Asked {
+            payment_hash: HASH,
+            amount: Msat(1_000),
+            max_fee: MaxRoutingFee(Msat(10)),
+        }
+    }
+
+    #[test]
+    fn a_preflight_with_no_amount_answers_the_limit_alone() {
+        for limit in [None, Some(Msat(5))] {
+            assert_eq!(
+                preflight_detail(HASH, None, limit).unwrap(),
+                PreflightDetail::Amountless { limit }
+            );
+        }
+    }
+
+    #[test]
+    fn a_preflight_says_how_the_amount_fits_the_limit() {
+        let max_fee = MaxRoutingFee(Msat(10));
+        let detail = |limit: Option<u64>| {
+            preflight_detail(HASH, Some((Msat(1_000), max_fee)), limit.map(Msat))
+        };
+        let sized = |headroom| PreflightDetail::Sized {
+            amount: Msat(1_000),
+            headroom,
+            max_fee,
+        };
+        assert_eq!(detail(None).unwrap(), sized(None));
+        for (limit, fit) in [
+            (1_010, PreflightFit::Fits),
+            (1_009, PreflightFit::OverWithFee),
+            (1_000, PreflightFit::OverWithFee),
+        ] {
+            let headroom = PreflightHeadroom {
+                fit,
+                limit: Msat(limit),
+            };
+            assert_eq!(detail(Some(limit)).unwrap(), sized(Some(headroom)));
+        }
+        assert!(matches!(
+            detail(Some(999)),
+            Err(PayError::AmountOverLimit {
+                payment_hash: HASH,
+                amount: Msat(1_000),
+                limit: Msat(999),
+            })
+        ));
+    }
+
+    #[test]
+    fn a_dry_runs_route_is_an_estimate_with_or_without_a_snapshot() {
+        for had_snapshot in [false, true] {
+            assert_eq!(
+                classify_fee_estimate(asked(), Ok(7), had_snapshot, None, None).unwrap(),
+                RoutingFeeEstimate::Estimated {
+                    fee: Msat(7),
+                    max_fee: asked().max_fee,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_dry_run_with_no_route_says_whether_it_had_a_snapshot() {
+        let classify = |had_snapshot, limit_after| {
+            classify_fee_estimate(
+                asked(),
+                Err(NodeError::RouteNotFound),
+                had_snapshot,
+                limit_after,
+                None,
+            )
+            .unwrap()
+        };
+        let max_fee = asked().max_fee;
+        assert_eq!(
+            classify(false, Some(Msat(5))),
+            RoutingFeeEstimate::NoSnapshot { max_fee }
+        );
+        for limit in [None, Some(Msat(5))] {
+            assert_eq!(
+                classify(true, limit),
+                RoutingFeeEstimate::RouteNotFound { limit, max_fee }
+            );
+        }
+    }
+
+    #[test]
+    fn a_dry_run_refused_by_a_stopped_node_names_a_fail_stop_if_it_had_one() {
+        let classify = |source, stop| classify_fee_estimate(asked(), Err(source), true, None, stop);
+        for source in [NodeError::FailStopped, NodeError::NotRunning] {
+            assert!(matches!(
+                classify(source, Some(fail_stop())),
+                Err(RoutingFeeError::FailStopped { payment_hash: HASH, stop })
+                    if *stop == fail_stop()
+            ));
+        }
+        assert!(matches!(
+            classify(NodeError::NotRunning, None),
+            Err(RoutingFeeError::NotRunning {
+                payment_hash: HASH,
+                source: NodeError::NotRunning,
+            })
+        ));
+    }
+
+    #[test]
+    fn any_other_refusal_of_a_dry_run_keeps_its_cause() {
+        for source in [NodeError::InvalidInvoice, NodeError::FailStopped] {
+            let answer = classify_fee_estimate(asked(), Err(source), true, None, None);
+            assert!(matches!(
+                answer,
+                Err(RoutingFeeError::Unexpected {
+                    amount: Msat(1_000),
+                    max_fee: MaxRoutingFee(Msat(10)),
+                    payment_hash: HASH,
+                    source: kept,
+                }) if kept == source
+            ));
+        }
+    }
+
+    #[test]
+    fn an_estimate_refuses_an_amount_as_a_send_does() {
+        let refused = |error| estimate_amount_refused(HASH, error);
+        assert!(matches!(
+            refused(AmountError::Given {
+                invoice: Msat(1),
+                given: Msat(2),
+            }),
+            RoutingFeeError::AmountGiven {
+                payment_hash: HASH,
+                invoice: Msat(1),
+                given: Msat(2),
+            }
+        ));
+        assert!(matches!(
+            refused(AmountError::Missing),
+            RoutingFeeError::AmountMissing { payment_hash: HASH }
+        ));
+        assert!(matches!(
+            refused(AmountError::Zero),
+            RoutingFeeError::AmountZero { payment_hash: HASH }
+        ));
+    }
+
+    #[test]
+    fn each_routing_fee_error_reports_its_kind() {
+        let payment_hash = HASH;
+        let rule = [
+            RoutingFeeError::AmountGiven {
+                payment_hash,
+                invoice: Msat(1),
+                given: Msat(2),
+            },
+            RoutingFeeError::AmountMissing { payment_hash },
+            RoutingFeeError::AmountZero { payment_hash },
+            RoutingFeeError::OtherNetwork {
+                payment_hash,
+                currency: InvoiceCurrency::from(Currency::Signet),
+                network: Network::Regtest,
+            },
+        ];
+        for error in rule {
+            assert_eq!(error.kind(), ErrorKind::Rule, "{error}");
+        }
+        let transient = [
+            RoutingFeeError::FailStopped {
+                payment_hash,
+                stop: Box::new(fail_stop()),
+            },
+            RoutingFeeError::NotRunning {
+                payment_hash,
+                source: NodeError::NotRunning,
+            },
+            RoutingFeeError::Shutdown {
+                payment_hash,
+                source: crate::cancelled(),
+            },
+        ];
+        for error in transient {
+            assert_eq!(error.kind(), ErrorKind::Transient, "{error}");
+        }
+        let unexpected = RoutingFeeError::Unexpected {
+            amount: Msat(1),
+            max_fee: MaxRoutingFee(Msat(1)),
+            payment_hash,
+            source: NodeError::InvalidInvoice,
+        };
+        assert_eq!(unexpected.kind(), ErrorKind::Internal);
+    }
+
+    #[test]
+    fn a_route_is_held_to_the_fee_limit_and_otherwise_ldks_defaults() {
+        let config = route_parameters_config(MaxRoutingFee(Msat(10)));
+        let default = RouteParametersConfig::default();
+        assert_eq!(config.max_total_routing_fee_msat, Some(10));
+        assert_eq!(
+            (
+                config.max_total_cltv_expiry_delta,
+                config.max_path_count,
+                config.max_channel_saturation_power_of_half,
+            ),
+            (
+                default.max_total_cltv_expiry_delta,
+                default.max_path_count,
+                default.max_channel_saturation_power_of_half,
+            )
         );
     }
 }

@@ -83,7 +83,10 @@ pub use onchain_sends::{
     NotOnchainSendFailure, OnchainPayment, OnchainSendFailure, OnchainSendId, OnchainSendState,
     OnchainSendTag, SettleError,
 };
-pub use pay::{Attempt, NotReason, ParseInvoiceError, PayError, Payment, Reason, SendState};
+pub use pay::{
+    Attempt, NotReason, ParseInvoiceError, PayError, Payment, PreflightDetail, PreflightFit,
+    PreflightHeadroom, Reason, RoutingFeeError, RoutingFeeEstimate, SendPreflight, SendState,
+};
 pub use receive::{Receivable, ReceiveError};
 pub use settings::{
     DataDir, EsploraLimits, EsploraSyncConcurrency, EsploraUrl, LogFilePath, LogSink, Lsp,

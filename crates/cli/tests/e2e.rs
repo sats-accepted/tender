@@ -1712,6 +1712,144 @@ fn with_the_rgs_server_down_a_cold_start_receives_and_a_send_no_hint_reaches_nam
     Ok(())
 }
 
+/// The settings of a wallet on `project` run in this process, logging beside `data_dir`, which
+/// its test removes, so the log outlives the run.
+fn embedded_settings(
+    project: &Project,
+    lsp_id: &str,
+    data_dir: &Path,
+) -> Result<tender_node::Settings, Box<dyn Error>> {
+    use tender_node::{
+        EsploraLimits, LogSink, MaxActivityEntries, MaxLiquidityFee, MaxOnchainFeeRate,
+        MaxSpliceInFeeShare, Settings, StuckSendAfter, ToSelfDelay,
+    };
+
+    Ok(Settings {
+        network: tender_node::Network::Regtest,
+        esplora_url: format!("http://{}", project.port("esplora", 3002)?).parse()?,
+        esplora_limits: EsploraLimits::default(),
+        onchain_sync_interval: None,
+        log: LogSink::File {
+            path: Some(format!("{}.node.log", data_dir.display()).parse()?),
+            max_level: None,
+        },
+        lsp: tender_node::Lsp {
+            address: project.port("lsp", 9735)?.to_string().parse()?,
+            node_id: lsp_id.parse()?,
+        },
+        rgs_url: format!("http://{}", project.port("rgs", 8080)?).parse()?,
+        rgs_timeout: None,
+        network_graph_capacity: None,
+        our_to_self_delay: ToSelfDelay::default(),
+        max_liquidity_fee: MaxLiquidityFee::default(),
+        max_routing_fee: None,
+        max_onchain_fee_rate: MaxOnchainFeeRate::default(),
+        max_splice_in_fee_share: MaxSpliceInFeeShare::default(),
+        max_activity_entries: MaxActivityEntries::default(),
+        stuck_send_after: StuckSendAfter::default(),
+    })
+}
+
+/// Spec 01, Invoices and sends: an app embedding the library checks a send and sees its fee
+/// before making it. No `tenderd` route serves either yet, so the wallet runs in this process.
+#[test]
+#[ignore = "needs Docker and just images; run with just e2e"]
+fn an_embedded_wallets_preflight_and_fee_estimate_match_the_send_it_makes()
+-> Result<(), Box<dyn Error>> {
+    use tender_node::{
+        Attempt, DataDir, InvoiceEnd, Mnemonic, Msat, PayError, PreflightDetail, PreflightFit,
+        RoutingFeeEstimate, SendEnd, SendState,
+    };
+
+    let (project, lsp_id) = connected()?;
+    project.serve_gossip(&lsp_id)?;
+    let data_dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(project.name());
+    let settings = embedded_settings(&project, &lsp_id, &data_dir)?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let wallet = runtime.block_on(tender_node::Wallet::start(
+        &settings,
+        &data_dir
+            .to_str()
+            .ok_or("a data dir not in UTF-8")?
+            .parse::<DataDir>()?,
+        Mnemonic::from_entropy(&[0x5e; 16])?,
+        runtime.handle().clone(),
+        |stop| eprintln!("fail-stopped: {stop}"),
+    ))?;
+
+    let receivable = runtime.block_on(wallet.receive(Msat(50_000_000), "e2e", 3600))?;
+    assert_eq!(
+        project.pay(&receivable.invoice.to_string())?,
+        tender_regtest::Payment::Succeeded
+    );
+    let received = runtime.block_on(async {
+        tokio::time::timeout(
+            WAIT,
+            wallet.follow_invoice(receivable.invoice.payment_hash(), |_| {}),
+        )
+        .await
+    })??;
+    assert!(matches!(received, InvoiceEnd::Paid(_)), "{received:?}");
+
+    // The invoice has no route hint, so the estimate routes on the snapshot, as the send does.
+    let (invoice, _) = payer_invoice(&project, "10000sat")?;
+    let payable = runtime.block_on(wallet.parse_invoice(invoice))?;
+    let payment_hash = payable.invoice().payment_hash();
+    let mut estimate = None;
+    until(
+        "the channel and the snapshot to carry a route",
+        WAIT,
+        || {
+            estimate = Some(runtime.block_on(wallet.estimate_routing_fee(&payable, None, None)));
+            Ok(matches!(
+                estimate,
+                Some(Ok(RoutingFeeEstimate::Estimated { .. }) | Err(_))
+            ))
+        },
+    )
+    .map_err(|error| format!("{error}; the last estimate was {estimate:?}"))?;
+    let Some(Ok(RoutingFeeEstimate::Estimated { fee, max_fee })) = estimate else {
+        return Err(format!("no estimate: {estimate:?}").into());
+    };
+    let preflight = runtime.block_on(wallet.preflight_send(&payable, None, None))?;
+    assert_eq!(preflight.attempt, Attempt::First);
+    assert!(
+        matches!(
+            preflight.detail,
+            PreflightDetail::Sized {
+                amount: Msat(10_000_000),
+                headroom: Some(headroom),
+                max_fee: limit,
+            } if headroom.fit == PreflightFit::Fits && limit == max_fee
+        ),
+        "{preflight:?}"
+    );
+    assert_eq!(runtime.block_on(wallet.payment(payment_hash))?, None);
+
+    let attempt = runtime.block_on(wallet.send(payable.clone(), None, None))?;
+    assert_eq!(attempt, Attempt::First);
+    let end = runtime
+        .block_on(async { tokio::time::timeout(WAIT, wallet.follow_send(payment_hash)).await })??;
+    assert_eq!(end, SendEnd::Succeeded { fee: Some(fee) });
+    let repeated = runtime.block_on(wallet.preflight_send(&payable, None, None));
+    assert!(
+        matches!(
+            repeated,
+            Err(PayError::Duplicate {
+                state: SendState::Succeeded { fee: Some(paid) },
+                ..
+            }) if paid == fee
+        ),
+        "{repeated:?}"
+    );
+
+    runtime.block_on(wallet.stop())?;
+    fs::remove_dir_all(&data_dir)?;
+    Ok(())
+}
+
 #[test]
 #[ignore = "needs Docker and just images; run with just e2e"]
 fn a_default_tenderd_serves_no_fault_route() -> Result<(), Box<dyn Error>> {

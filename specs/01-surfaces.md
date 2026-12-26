@@ -512,6 +512,24 @@ are in spec 06.
   send whose store failed before LDK had it answers `500 record-failed`,
   with nothing in flight. Before a text's sends are looked up, a fail-stopped
   node answers `503`, so a text repeating a pending send gets no `409`.
+- A surface that embeds the library can check a send before the payer
+  confirms it. `Wallet::preflight_send` answers without waiting for the
+  channel, syncing a snapshot or recording anything. It makes a send's checks
+  of the network, earlier sends, the amount, expiry, the channel and the most
+  one payment can carry, in the send's order, so a repeated send is named
+  before its expiry or amount; a channel that is not usable yet is no
+  refusal. An invoice with no amount can be preflighted before the payer
+  types one. With an amount and a usable channel, it says whether the amount
+  fits that most with its whole routing-fee limit, or only without it. The
+  answer is advisory: the send checks everything again.
+- `Wallet::estimate_routing_fee` runs the router once, as the send's first
+  route would be found, over the snapshot applied, the invoice's route hints
+  and the usable channels, under the routing-fee limit the send would have.
+  It sends no probe, and it reserves, records and syncs nothing. It answers
+  the route's fee, or that no channel is usable, or that no route was found,
+  saying so apart when no snapshot was applied. It checks neither expiry nor
+  earlier sends, which the preflight does. The send may pay another fee, or
+  find no route, as the graph, the scorer and liquidity change.
 - CLI `receive` prints the invoice and the most the LSP may withhold
   from its payment, then follows the stream until the invoice is paid or
   expires, printing each failed payment; like the library (below), it

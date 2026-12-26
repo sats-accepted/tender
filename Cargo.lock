@@ -2110,6 +2110,7 @@ dependencies = [
  "serde_json",
  "tender-api",
  "tender-core",
+ "tender-node",
  "tender-regtest",
  "tender-web",
  "tender-workspace-hack",

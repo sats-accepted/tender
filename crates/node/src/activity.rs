@@ -58,8 +58,6 @@ pub(crate) trait ActivitySource {
     fn list_channels(&self) -> Vec<ChannelDetails>;
     fn list_unspent(&self) -> Vec<UnspentOutput>;
     fn payment_record(&self, payment_id: &PaymentId) -> Result<Option<PaymentRecord>, NodeError>;
-    #[cfg(test)]
-    fn send_view(&self, id: OnchainSendId, query: SendQuery) -> Result<SendView, SettleError>;
     fn tx_status(&self, txid: &Txid) -> Option<OnchainTxStatus>;
     fn tx_status_fetch(&self, txid: &Txid) -> TxStatusFetch {
         TxStatusFetch::Known(self.tx_status(txid))
@@ -86,11 +84,6 @@ impl ActivitySource for Node {
 
     fn payment_record(&self, payment_id: &PaymentId) -> Result<Option<PaymentRecord>, NodeError> {
         self.payment_record(payment_id)
-    }
-
-    #[cfg(test)]
-    fn send_view(&self, id: OnchainSendId, query: SendQuery) -> Result<SendView, SettleError> {
-        send_view_on_node(self, id, query)
     }
 
     fn tx_status(&self, txid: &Txid) -> Option<OnchainTxStatus> {
@@ -539,24 +532,11 @@ pub(crate) async fn record_ln_send_pending(
     Ok(())
 }
 
-#[cfg(test)]
-pub(crate) async fn record_ln_send_pending_if_active(
-    activity: &ActivityStore,
-    source: &impl ActivitySource,
-    payment_hash: PaymentHash,
-    amount: Msat,
-    mode: LnSendPendingMode,
-    now_secs: u64,
-) -> Result<(), ActivityStoreError> {
-    if let Ok(Some(record)) = source.payment_record(&PaymentId(payment_hash.0))
-        && matches!(
-            record.details.status,
-            PaymentStatus::Failed | PaymentStatus::Succeeded
-        )
-    {
-        return Ok(());
-    }
-    record_ln_send_pending(activity, payment_hash, amount, mode, now_secs).await
+pub(crate) fn is_terminal(record: &PaymentRecord) -> bool {
+    matches!(
+        record.details.status,
+        PaymentStatus::Failed | PaymentStatus::Succeeded
+    )
 }
 
 pub(crate) async fn record_ln_send_successful(
@@ -1762,11 +1742,6 @@ impl ActivitySource for SnapshotSource {
         }
     }
 
-    #[cfg(test)]
-    fn send_view(&self, _id: OnchainSendId, _query: SendQuery) -> Result<SendView, SettleError> {
-        Ok(SendView::default())
-    }
-
     fn tx_status(&self, txid: &Txid) -> Option<OnchainTxStatus> {
         match &self.0 {
             NodeEventSnapshot::ChannelClosed { tx_statuses, .. }
@@ -2063,11 +2038,6 @@ impl ActivitySource for OnchainSeedSnapshot {
             .get(payment_id)
             .cloned()
             .unwrap_or(Ok(None))
-    }
-
-    #[cfg(test)]
-    fn send_view(&self, _id: OnchainSendId, _query: SendQuery) -> Result<SendView, SettleError> {
-        Ok(SendView::default())
     }
 
     fn tx_status(&self, txid: &Txid) -> Option<OnchainTxStatus> {
@@ -2575,35 +2545,126 @@ pub(crate) fn join_live_entries(
     }
 }
 
+/// Every node fact the live joins of `entries` read, taken in one pass.
+fn snapshot_for_page(source: &impl ActivitySource, entries: &[ActivityEntry]) -> NodeEventSnapshot {
+    let best_height = source.best_block_height();
+    let unspent = source.list_unspent();
+    let channels = source.list_channels();
+    let balances = source.list_balances();
+    let mut payment_records = HashMap::new();
+    let mut tx_deltas = BTreeMap::new();
+    let mut tx_statuses = BTreeMap::new();
+    let mut fetch_tx = |txid: Txid| {
+        tx_statuses
+            .entry(txid)
+            .or_insert_with(|| source.tx_status(&txid));
+        tx_deltas
+            .entry(txid)
+            .or_insert_with(|| source.tx_wallet_delta(&txid));
+    };
+    for entry in entries {
+        match entry.kind {
+            ActivityKind::AnchorBump { txid, .. }
+            | ActivityKind::SpliceIn {
+                txid: Some(txid), ..
+            } => fetch_tx(txid),
+            ActivityKind::LnSend {
+                payment_hash,
+                status: LnSendActivityStatus::Pending,
+                ..
+            } => {
+                let pid = PaymentId(payment_hash.0);
+                payment_records.insert(pid, source.payment_record(&pid));
+            }
+            ActivityKind::OnchainDeposit {
+                payment_id, txid, ..
+            } => {
+                fetch_tx(txid);
+                let rec = source.payment_record(&payment_id);
+                if let Ok(Some(ref r)) = rec
+                    && let PaymentKind::Onchain {
+                        txid: auth_txid, ..
+                    } = r.details.kind
+                {
+                    fetch_tx(auth_txid);
+                }
+                payment_records.insert(payment_id, rec);
+            }
+            _ => {}
+        }
+    }
+    for sweep in &balances.pending_balances_from_channel_closures {
+        if let Some((txid, _)) = sweep_txid_and_amount(sweep) {
+            fetch_tx(txid);
+        }
+    }
+    NodeEventSnapshot::OnchainWalletSynced {
+        balances,
+        best_height,
+        channels,
+        payment_records,
+        tx_deltas,
+        tx_statuses,
+        unspent,
+    }
+}
+
 /// Reads one activity page from KV and applies read-only live joins to unfinalized entries.
-#[cfg(test)]
-pub(crate) async fn read_activity_page_with(
+///
+/// `fetch` is not called for a page with none.
+async fn read_activity_page<F, Fut>(
     activity: &ActivityStore,
     kv: &KvStore,
     cursor: Option<ActivityCursor>,
-    source: &impl ActivitySource,
-) -> Result<ActivityPage<ActivityPageEntry>, ActivityPageError> {
+    fetch: F,
+) -> Result<ActivityPage<ActivityPageEntry>, ActivityPageError>
+where
+    F: FnOnce(Vec<ActivityEntry>, Vec<(OnchainSendId, SendQuery)>) -> Fut,
+    Fut: Future<Output = Result<(NodeEventSnapshot, BTreeMap<OnchainSendId, SendView>), JoinError>>,
+{
     let mut page = activity.read_page(cursor).await?;
-    let onchain_send_ids: Vec<OnchainSendId> = page
+    let any_live = page.entries.iter().any(|item| match item {
+        ActivityPageEntry::Entry(entry) => !entry.finalized,
+        ActivityPageEntry::Problem { .. } => false,
+    });
+    if !any_live {
+        return Ok(page);
+    }
+    let next = page.next.clone();
+    let mut send_queries = Vec::new();
+    let mut sends_by_id = BTreeMap::new();
+    for item in &page.entries {
+        if let ActivityPageEntry::Entry(entry) = item
+            && !entry.finalized
+            && let ActivityKind::OnchainSend { id, .. } = entry.kind
+            && let Ok(Some(send)) = kv.onchain_send(id).await
+        {
+            send_queries.push((id, send.query(id)));
+            sends_by_id.insert(id, send);
+        }
+    }
+    let entries_for_snapshot: Vec<ActivityEntry> = page
         .entries
         .iter()
         .filter_map(|item| match item {
-            ActivityPageEntry::Entry(entry) if !entry.finalized => match entry.kind {
-                ActivityKind::OnchainSend { id, .. } => Some(id),
-                _ => None,
-            },
+            ActivityPageEntry::Entry(entry) if !entry.finalized => Some(entry.clone()),
             _ => None,
         })
         .collect();
-    let mut onchain_sends = BTreeMap::new();
-    for id in onchain_send_ids {
-        if let Ok(Some(send)) = kv.onchain_send(id).await
-            && let Ok(view) = source.send_view(id, send.query(id))
-        {
-            onchain_sends.insert(id, (send, view));
+    let (node_snapshot, send_views) = fetch(entries_for_snapshot, send_queries)
+        .await
+        .map_err(|source| ActivityPageError::Shutdown { next, source })?;
+    let mut joined_sends = BTreeMap::new();
+    for (id, send) in sends_by_id {
+        if let Some(view) = send_views.get(&id) {
+            joined_sends.insert(id, (send, view.clone()));
         }
     }
-    join_live_entries(&mut page.entries, source, &onchain_sends);
+    join_live_entries(
+        &mut page.entries,
+        &SnapshotSource(node_snapshot),
+        &joined_sends,
+    );
     Ok(page)
 }
 
@@ -2617,130 +2678,24 @@ impl Wallet {
     ///
     /// The cursor is invalid or rejected by the store, key listing fails, checkpoint metadata is
     /// corrupt, a store I/O error occurs, or the runtime shuts down.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "reads page and applies one batched blocking live join snapshot"
-    )]
     pub async fn activity(
         &self,
         cursor: Option<ActivityCursor>,
     ) -> Result<ActivityPage<ActivityPageEntry>, ActivityPageError> {
-        let mut page = self.activity.read_page(cursor).await?;
-        let any_live = page.entries.iter().any(|item| match item {
-            ActivityPageEntry::Entry(entry) => !entry.finalized,
-            ActivityPageEntry::Problem { .. } => false,
-        });
-        if !any_live {
-            return Ok(page);
-        }
-        let next = page.next.clone();
-        let mut send_queries = Vec::new();
-        let mut sends_by_id = BTreeMap::new();
-        for item in &page.entries {
-            if let ActivityPageEntry::Entry(entry) = item
-                && !entry.finalized
-                && let ActivityKind::OnchainSend { id, .. } = entry.kind
-                && let Ok(Some(send)) = self.kv.onchain_send(id).await
-            {
-                send_queries.push((id, send.query(id)));
-                sends_by_id.insert(id, send);
-            }
-        }
-        let entries_for_snapshot: Vec<ActivityEntry> = page
-            .entries
-            .iter()
-            .filter_map(|item| match item {
-                ActivityPageEntry::Entry(entry) if !entry.finalized => Some(entry.clone()),
-                _ => None,
+        read_activity_page(&self.activity, &self.kv, cursor, |entries, queries| {
+            self.blocking(move |node| {
+                let snapshot = snapshot_for_page(node, &entries);
+                let send_views = queries
+                    .into_iter()
+                    .filter_map(|(id, query)| {
+                        let view = send_view_on_node(node, id, query).ok()?;
+                        Some((id, view))
+                    })
+                    .collect();
+                (snapshot, send_views)
             })
-            .collect();
-        let (node_snapshot, send_views) = self
-            .blocking(move |node| {
-                let onchain = node.onchain_payment();
-                let best_height = onchain.best_block_height();
-                let unspent = onchain.list_unspent();
-                let channels = node.list_channels();
-                let balances = node.list_balances();
-                let mut payment_records = HashMap::new();
-                let mut tx_deltas = BTreeMap::new();
-                let mut tx_statuses = BTreeMap::new();
-                let mut fetch_tx = |txid: Txid| {
-                    tx_statuses
-                        .entry(txid)
-                        .or_insert_with(|| onchain.tx_status(&txid));
-                    tx_deltas
-                        .entry(txid)
-                        .or_insert_with(|| onchain.tx_wallet_delta(&txid));
-                };
-                for entry in &entries_for_snapshot {
-                    match entry.kind {
-                        ActivityKind::AnchorBump { txid, .. }
-                        | ActivityKind::SpliceIn {
-                            txid: Some(txid), ..
-                        } => fetch_tx(txid),
-                        ActivityKind::LnSend {
-                            payment_hash,
-                            status: LnSendActivityStatus::Pending,
-                            ..
-                        } => {
-                            let pid = PaymentId(payment_hash.0);
-                            payment_records.insert(pid, node.payment_record(&pid));
-                        }
-                        ActivityKind::OnchainDeposit {
-                            payment_id, txid, ..
-                        } => {
-                            fetch_tx(txid);
-                            let rec = node.payment_record(&payment_id);
-                            if let Ok(Some(ref r)) = rec
-                                && let PaymentKind::Onchain {
-                                    txid: auth_txid, ..
-                                } = r.details.kind
-                            {
-                                fetch_tx(auth_txid);
-                            }
-                            payment_records.insert(payment_id, rec);
-                        }
-                        _ => {}
-                    }
-                }
-                for sweep in &balances.pending_balances_from_channel_closures {
-                    if let Some((txid, _)) = sweep_txid_and_amount(sweep) {
-                        fetch_tx(txid);
-                    }
-                }
-                let mut send_views = BTreeMap::new();
-                for (id, query) in send_queries {
-                    if let Ok(view) = send_view_on_node(node, id, query) {
-                        send_views.insert(id, view);
-                    }
-                }
-                (
-                    NodeEventSnapshot::OnchainWalletSynced {
-                        balances,
-                        best_height,
-                        channels,
-                        payment_records,
-                        tx_deltas,
-                        tx_statuses,
-                        unspent,
-                    },
-                    send_views,
-                )
-            })
-            .await
-            .map_err(|source| ActivityPageError::Shutdown { next, source })?;
-        let mut joined_sends = BTreeMap::new();
-        for (id, send) in sends_by_id {
-            if let Some(view) = send_views.get(&id) {
-                joined_sends.insert(id, (send, view.clone()));
-            }
-        }
-        join_live_entries(
-            &mut page.entries,
-            &SnapshotSource(node_snapshot),
-            &joined_sends,
-        );
-        Ok(page)
+        })
+        .await
     }
 }
 
@@ -2847,7 +2802,6 @@ mod tests {
         channels: Vec<ChannelDetails>,
         payment_records: HashMap<PaymentId, Result<Option<PaymentRecord>, NodeError>>,
         payment_record_calls: Cell<usize>,
-        send_views: BTreeMap<OnchainSendId, SendView>,
         tx_deltas: BTreeMap<Txid, WalletTxDelta>,
         tx_status_calls: Cell<usize>,
         tx_statuses: BTreeMap<Txid, OnchainTxStatus>,
@@ -2881,10 +2835,6 @@ mod tests {
                 .get(payment_id)
                 .cloned()
                 .unwrap_or(Ok(None))
-        }
-
-        fn send_view(&self, id: OnchainSendId, _query: SendQuery) -> Result<SendView, SettleError> {
-            Ok(self.send_views.get(&id).cloned().unwrap_or_default())
         }
 
         fn tx_status(&self, txid: &Txid) -> Option<OnchainTxStatus> {
@@ -3088,63 +3038,8 @@ mod tests {
                 .unwrap();
             assert_eq!(still_failed.status(), ActivityStatus::Failed);
 
-            let mut failed_source = MockSource::default();
-            failed_source.payment_records.insert(
-                pid,
-                Ok(Some(payment_record(
-                    pid,
-                    PaymentKind::Bolt11 {
-                        hash,
-                        preimage: None,
-                        secret: None,
-                        counterparty_skimmed_fee_msat: None,
-                    },
-                    Some(20_000),
-                    None,
-                    PaymentDirection::Outbound,
-                    PaymentStatus::Failed,
-                ))),
-            );
-            record_ln_send_pending_if_active(
+            record_ln_send_pending(
                 &activity,
-                &failed_source,
-                hash,
-                Msat(20_000),
-                LnSendPendingMode::AllowRetryOfFailed,
-                12,
-            )
-            .await
-            .unwrap();
-            assert_eq!(
-                activity
-                    .read_entry(ActivityId::LnSend(hash))
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .status(),
-                ActivityStatus::Failed
-            );
-
-            let mut pending_source = MockSource::default();
-            pending_source.payment_records.insert(
-                pid,
-                Ok(Some(payment_record(
-                    pid,
-                    PaymentKind::Bolt11 {
-                        hash,
-                        preimage: None,
-                        secret: None,
-                        counterparty_skimmed_fee_msat: None,
-                    },
-                    Some(20_000),
-                    None,
-                    PaymentDirection::Outbound,
-                    PaymentStatus::Pending,
-                ))),
-            );
-            record_ln_send_pending_if_active(
-                &activity,
-                &pending_source,
                 hash,
                 Msat(20_000),
                 LnSendPendingMode::AllowRetryOfFailed,
@@ -4044,6 +3939,32 @@ mod tests {
     }
 
     #[test]
+    fn only_failed_and_succeeded_payment_records_are_terminal() {
+        let id = PaymentId([63; 32]);
+        let terminal = [
+            PaymentStatus::Failed,
+            PaymentStatus::Pending,
+            PaymentStatus::Succeeded,
+        ]
+        .map(|status| {
+            is_terminal(&payment_record(
+                id,
+                PaymentKind::Bolt11 {
+                    hash: PaymentHash([63; 32]),
+                    preimage: None,
+                    secret: None,
+                    counterparty_skimmed_fee_msat: None,
+                },
+                Some(20_000),
+                None,
+                PaymentDirection::Outbound,
+                status,
+            ))
+        });
+        assert_eq!(terminal, [true, false, true]);
+    }
+
+    #[test]
     fn read_activity_page_joins_only_live_entries_without_mutating_kv() {
         let (_, kv, activity) = make_store();
         let pid_final = PaymentId([61; 32]);
@@ -4105,9 +4026,11 @@ mod tests {
             assert_eq!(source.tx_status_calls.get(), 0);
             assert_eq!(source.payment_record_calls.get(), 0);
 
-            let page = read_activity_page_with(&activity, &kv, None, &source)
-                .await
-                .unwrap();
+            let page = read_activity_page(&activity, &kv, None, |entries, _| {
+                std::future::ready(Ok((snapshot_for_page(&source, &entries), BTreeMap::new())))
+            })
+            .await
+            .unwrap();
             assert_eq!(page.entries.len(), 2);
             let live_on_page = page
                 .entries

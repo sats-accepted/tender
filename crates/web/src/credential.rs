@@ -96,8 +96,13 @@ macro_rules! expose_hex {
     ($($name:ident),*) => {$(
         impl $name {
             /// The secret as 64 lowercase hex digits, for the one place it goes on the wire.
-            pub(crate) fn expose_hex(&self) -> String {
+            fn expose_hex(&self) -> String {
                 hex::encode(&self.0)
+            }
+
+            #[cfg(test)]
+            pub(crate) fn expose_hex_for_test(&self) -> String {
+                self.expose_hex()
             }
         }
     )*};

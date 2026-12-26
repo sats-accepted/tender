@@ -1267,11 +1267,7 @@ impl Wallet {
         let already_terminal = matches!(
             self.blocking(move |node| node.payment_record(&payment_id))
                 .await,
-            Ok(Ok(Some(ref record)))
-                if matches!(
-                    record.details.status,
-                    PaymentStatus::Failed | PaymentStatus::Succeeded
-                )
+            Ok(Ok(Some(ref record))) if activity::is_terminal(record)
         );
         if !already_terminal {
             let mode = match attempt {

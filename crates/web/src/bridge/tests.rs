@@ -307,7 +307,10 @@ fn request_to(host: &str, method: Method, target: &str) -> http::request::Builde
 
 fn api(method: Method, target: &str) -> http::request::Builder {
     request(method, target)
-        .header("authorization", format!("Bearer {}", token().expose_hex()))
+        .header(
+            "authorization",
+            format!("Bearer {}", token().expose_hex_for_test()),
+        )
         .header("tender-nonce", NONCE_HEX)
 }
 
@@ -390,7 +393,10 @@ async fn every_refusal_is_its_problem_with_its_headers_and_reaches_no_daemon() {
         (
             empty_body(
                 request(Method::GET, "/api/node")
-                    .header("authorization", format!("Bearer {}", token().expose_hex()))
+                    .header(
+                        "authorization",
+                        format!("Bearer {}", token().expose_hex_for_test()),
+                    )
                     .header("tender-nonce", NONCE_HEX.to_uppercase()),
             ),
             StatusCode::BAD_REQUEST,
@@ -910,9 +916,9 @@ async fn no_line_on_stderr_holds_a_credential_of_the_request() {
     assert!(text.contains("GET /api/node"), "{text}");
     assert!(text.contains("GET /api/events:"), "{text}");
     for secret in [
-        token().expose_hex(),
-        key().expose_hex(),
-        code().expose_hex(),
+        token().expose_hex_for_test(),
+        key().expose_hex_for_test(),
+        code().expose_hex_for_test(),
         ticket,
         id_hex([1; 32]),
         NONCE_HEX.to_string(),

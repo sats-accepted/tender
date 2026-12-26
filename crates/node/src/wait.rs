@@ -1740,14 +1740,6 @@ mod tests {
             Ok(None)
         }
 
-        fn send_view(
-            &self,
-            _id: OnchainSendId,
-            _query: SendQuery,
-        ) -> Result<SendView, SettleError> {
-            Ok(SendView::default())
-        }
-
         fn tx_status(&self, _txid: &Txid) -> Option<ldk_node::payment::OnchainTxStatus> {
             None
         }

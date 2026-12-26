@@ -121,7 +121,7 @@ impl Req {
 }
 
 fn bearer_of(token: &Token) -> String {
-    format!("Bearer {}", token.expose_hex())
+    format!("Bearer {}", token.expose_hex_for_test())
 }
 
 fn api_get(run: &Run, target: &str) -> Req {
@@ -151,7 +151,7 @@ fn exchange() -> Req {
 fn events(run: &Run) -> Req {
     Req::new(
         Method::GET,
-        &format!("/api/events?ticket={}", run.ticket.expose_hex()),
+        &format!("/api/events?ticket={}", run.ticket.expose_hex_for_test()),
     )
 }
 
@@ -514,7 +514,10 @@ fn row_6_refuses_a_query_on_any_route_but_the_event_streams_ticket() {
     }
     let extra = Req::new(
         Method::GET,
-        &format!("/api/events?ticket={}&x=1", run.ticket.expose_hex()),
+        &format!(
+            "/api/events?ticket={}&x=1",
+            run.ticket.expose_hex_for_test()
+        ),
     );
     assert_eq!(refused(&mut run, &extra), (Refusal::NotFound, false));
 }
@@ -594,10 +597,10 @@ fn row_7_refuses_a_missing_wrong_closed_or_repeated_credential_with_its_challeng
         api_get(&run, "/api/node").set("authorization", &bearer_of(&Token::new([0xee; 32]))),
         api_get(&run, "/api/node").set("authorization", &bearer_of(&run.closed)),
         api_get(&run, "/api/node").with("authorization", &bearer_of(&run.token)),
-        api_get(&run, "/api/node").set("authorization", &run.token.expose_hex()),
+        api_get(&run, "/api/node").set("authorization", &run.token.expose_hex_for_test()),
         api_get(&run, "/api/node").set(
             "authorization",
-            &format!("Basic {}", run.token.expose_hex()),
+            &format!("Basic {}", run.token.expose_hex_for_test()),
         ),
         api_get(&run, "/api/node").set(
             "authorization",
@@ -620,7 +623,7 @@ fn row_7_refuses_a_missing_wrong_closed_or_repeated_credential_with_its_challeng
     assert_eq!(refused(&mut run, &unknown), (Refusal::Unauthorized, false));
     let lower = api_get(&run, "/api/node").set(
         "authorization",
-        &format!("bearer {}", run.token.expose_hex()),
+        &format!("bearer {}", run.token.expose_hex_for_test()),
     );
     assert!(matches!(
         admitted(&mut run, &lower),
@@ -974,7 +977,7 @@ impl Kind {
             Self::Asset => "/app.js".to_string(),
             Self::Balance => "/api/balance".to_string(),
             Self::Channels => "/api/channels".to_string(),
-            Self::Events => format!("/api/events?ticket={}", run.ticket.expose_hex()),
+            Self::Events => format!("/api/events?ticket={}", run.ticket.expose_hex_for_test()),
             Self::Exchange => "/session".to_string(),
             Self::Invoice => format!("/api/invoices/{parameter}"),
             Self::Invoices => "/api/invoices".to_string(),

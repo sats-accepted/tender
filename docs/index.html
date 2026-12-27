@@ -93,7 +93,7 @@ footer { margin-top: 3rem; font-size: .9rem; color: var(--muted); }
 <h1>Tender, explained</h1>
 <p class="lede">How self-custodial Lightning for merchants, with one channel and one balance, is
 put together, why it is built this way, and where it sits among Lightning wallets.</p>
-<p class="stamp">Checked against the code at <code class="commit" id="checked-against">e9c1c47</code>. The
+<p class="stamp">Checked against the code at <code class="commit" id="checked-against">6f42e36</code>. The
 <a href="../specs/00-overview.md">specs</a> hold the rules and their Evidence; this page is
 the map.</p>
 </header>
@@ -264,8 +264,8 @@ the calls a test names (<code class="commit">6607b72</code>).</li>
 binary, a client of that API, which prints what comes back and decides nothing.</li>
 <li><a href="../crates/web/src/lib.rs"><code>tender-web</code></a>, the bridge behind
 <code>tender web</code>: a pure core that decides which requests it admits, holds the run's
-links, sessions and tickets, and signs answers, and a shell that listens, forwards to the
-daemon's socket and prints the links. It also serves the page, TypeScript in
+codes, sessions and tickets, and signs answers, and a shell that listens, forwards to the
+daemon's socket and prints the address and codes. It also serves the page, TypeScript in
 <code>crates/web/page</code> that its <code>build.rs</code> compiles with <code>tsc</code>, with
 no bundler and no npm, into the binary (<code class="commit">9fe1ed7</code>;
 <a href="../specs/01-surfaces.md#the-web-bridge">spec 01</a>).</li>
@@ -399,14 +399,17 @@ which no code implements.</figcaption>
 </figure>
 <p><strong>The library.</strong> <code>Wallet::start</code> (behind default feature
 <code>storage-sqlite</code>) takes the settings, the data dir, the mnemonic
-and the host's tokio runtime, which must be multi-threaded because LDK Node runs on it; it locks
+and the host's tokio runtime, which must be multi-threaded because LDK Node runs on it
+(<code>Wallet::start_from_data_dir</code> takes no mnemonic and reads the data dir's own, again
+under the lock and through the locked path, so a link moved in between cannot put one
+directory's seed over another's store; <code class="commit">b810df6</code>); it locks
 the network's directory, binds it to SQLite via <code>store.mode</code>, opens LDK Node's bundled
 SQLite store in verified <code>WAL</code> + <code>FULL</code> mode, checks or initializes the
 <code>tender</code> namespace (refusing a wiped namespace on an initialized store), and runs
 exclusive startup repair before starting the node (<code class="commit">292823c</code>). It
 resolves the data dir once and canonicalizes it once, before the lock, and opens every store
 through that one path, so neither a changed working directory nor a retargeted link puts another
-directory's store under this lock (<code class="commit">af3f265</code>). Both starts take the
+directory's store under this lock (<code class="commit">af3f265</code>). Every start takes the
 host's fail-stop handler, which the node calls once if a store call on a send's path, a
 lock-owner write or a prepared on-chain transaction write has an unknown outcome
 (<a href="#s-fail-stop">below</a>): the host decides what happens, and the library never exits on
@@ -540,7 +543,10 @@ whether a usable channel's inbound capacity covers the whole amount
 (<a href="../crates/core/src/receive.rs"><code>receive::route</code></a>). If one does, the
 invoice is a plain one and the LSP takes only its routing fee. Each channel is judged alone:
 two that are each too small do not add up, since nothing makes a payer split a payment
-between them (<code class="commit">d9a6600</code>). Otherwise the wallet buys inbound capacity
+between them (<code class="commit">d9a6600</code>). The channels are listed after any wait for
+the channel or a deadline permit, and again once a buy holds the splice slot, so one that went
+offline or filled up meanwhile does not take the channel route, and a non-empty list with no
+usable channel is refused (<code class="commit">27febfc</code>). Otherwise the wallet buys inbound capacity
 under LSPS2 (bLIP-52): the invoice routes through a short channel ID the LSP hands out, and
 when the payment reaches the LSP it opens a channel to the wallet at zero confirmations, or
 splices that capacity into the existing channel at zero confirmations, and forwards at least
@@ -635,7 +641,10 @@ claim in progress (answering <code>503</code>, never <code>expired</code>, while
 flight; <a href="../specs/04-store.md">spec 04</a>, reversing
 <code class="commit">7740303</code>, <a href="#d-store">Decisions</a>). <code>GET /invoices</code> pages over the
 same records, newest first, and one that cannot be read, or whose payment's claim is in flight,
-is that entry's problem while the rest of the page is served (<code class="commit">4080013</code>).</p>
+is that entry's problem while the rest of the page is served (<code class="commit">4080013</code>).
+A page asks the node about its payments in one read-only batch,
+<code>Node::inbound_payments_by_hash</code>; a store failure, or an answer that does not match
+the hashes asked, fails the whole page (<code class="commit">d859ff4</code>).</p>
 <p><strong>On the harness</strong> the LSP charges 1% and opens twice the
 capacity the payment needs. A first receive of 50,000
 sat arrives as 49,500 with 500 withheld, over one zero-conf channel with zero-fee
@@ -653,7 +662,10 @@ counted from a block-header time that Bitcoin Core lets run two hours ahead of t
 wallet calls an invoice expired only once no payment to it can be claimed, so
 <code>paid</code> and <code>expired</code> are both final
 (<a href="../crates/core/src/invoice.rs"><code>LATE_CLAIM</code></a>,
-<code class="commit">5a50a3c</code>). <code>expires_at</code> stays the expiry a payer keeps to.</dd>
+<code class="commit">5a50a3c</code>). <code>expires_at</code> stays the expiry a payer keeps to.
+The bound assumes that the host's clock does not jump forward, and that the header time's lead
+over it plus chain sync's lag come to at most two hours
+(<a href="../specs/01-surfaces.md#evidence">spec 01, Evidence</a>).</dd>
 <dt id="s-failed-back">A payment that fails does not fail its invoice.</dt>
 <dd>A payment failed back, an overcharge included, is an <code>invoice_payment_failed</code>
 event, and the invoice stays open for the payer to retry.</dd>
@@ -764,6 +776,15 @@ loop still records the one the event gives, and a retry clears it before it begi
 1,000 msat hop fee, on a route found in the RGS snapshot: the payer's channel is announced, so
 its invoice carries no route hint (<code class="commit">c663853</code>,
 <code class="commit">823e400</code>).</p>
+<p><strong>Before the payer confirms.</strong> An app that embeds the library can ask two things
+without sending. <code>Wallet::preflight_send</code> makes a send's checks without waiting,
+syncing or recording anything, accepts an amountless invoice before an amount is typed, and says
+whether the amount fits the most one payment can carry with its whole fee limit or only without
+it. <code>Wallet::estimate_routing_fee</code> runs the router once, with the route parameters a
+send uses, and sends no probe; it checks neither expiry nor earlier sends. Both are advisory:
+the send checks everything again and may pay another fee. No <code>tenderd</code> route serves
+either (<code class="commit">f94d383</code>, <code class="commit">b3d78b4</code>;
+<a href="../specs/01-surfaces.md#invoices-and-sends">spec 01, Invoices and sends</a>).</p>
 <p><strong>Sending on chain.</strong> <code>POST /onchain-payments</code> sends an amount or
 <code>all</code> to an address of the wallet's network under a client-chosen 64-hex
 <code>id</code>, with an optional whole sat/vB fee rate (requiring <code>below_estimate</code>
@@ -1188,13 +1209,19 @@ is a client of the daemon's socket that serves a page of the wallet, and the par
 page uses, on <code>127.0.0.1</code> while the command runs; the daemon serves nothing more and
 holds no credential. It forwards no send, so the page cannot pay. Any local user can reach its
 port, so every API request needs a credential of the run, starting from a code it prints, which the user enters on the page
-(<a href="#s-link">below</a>), and a request whose <code>Host</code> or <code>Origin</code> is
+(<a href="#s-link">below</a>). It prints the page's address and the code on separate lines,
+never a code in a URL, since a URL a user opens shows in the browser's command line and history,
+and what the page sends for a code is bound to its own origin, so a tab left on an old port cannot
+have a code relayed to a new run (<code class="commit">6f42e36</code>). A request whose <code>Host</code> or <code>Origin</code> is
 not its own is refused first. Answers to requests that pass the credential checks are signed
 with the session's key, so an open page acts on nothing from a process that takes the port
 once the command ends; the page's files, the event stream and the early refusals are unsigned,
 and a tab reloaded on a port another user's process then holds loads that process's page, whose
 addresses and invoices are its own (<a href="../specs/01-surfaces.md#failure-modes">spec 01,
-Failure Modes</a>, the row for a stopped <code>tender web</code>'s tab). The page builds no
+Failure Modes</a>, the row for a stopped <code>tender web</code>'s tab). The page lists
+the activity feed from <code>GET /api/activity</code> a page at a time, with older pages on
+request; any event, a focus or Refresh reads it again from the first page, and expanded entries
+stay expanded (<code class="commit">00e0591</code>, <code class="commit">1691b49</code>). The page builds no
 markup from the API's text and draws an invoice's and a new address's <code>qr</code> as a QR code
 (<a href="../crates/web/src/bridge.rs"><code>bridge.rs</code></a>,
 <a href="../crates/web/src/admit.rs"><code>admit.rs</code></a>,
@@ -1279,7 +1306,7 @@ LDK Server, electrs and the RGS server at the commits the specs pin (<a href="..
 The RGS server snapshots once gossip settles and then every three hours, so the harness starts
 it once the payer's channel is in the LSP's graph (<code class="commit">c663853</code>).
 <code>tenderd</code> runs on the host, on regtest, and the test drives it through the CLI
-(<a href="../crates/cli/tests/e2e.rs"><code>e2e.rs</code></a>). Thirty-four scenarios run:
+(<a href="../crates/cli/tests/e2e.rs"><code>e2e.rs</code></a>). Thirty-eight scenarios run:
 two receives (the second fitting the first's channel), a send across the LSP routed on the
 snapshot and given as <code>LIGHTNING:</code> and the invoice in uppercase, a balance of
 51,500 sat received less 10,001 sent, a check via <code>tender channels</code> and the
@@ -1290,7 +1317,11 @@ paid invoice beside another, answered with the send already made
 settled and one the payer still holds, each answered with its send
 (<code class="commit">50795e5</code>, <code class="commit">42085c7</code>); wallet and LSP
 force-closes with <code>closing</code> sweeps and a deposit confirming after a restart
-(<code class="commit">f0b838e</code>, <code class="commit">7c73637</code>); a stuck send showing as <code>outgoing</code> across a
+(<code class="commit">f0b838e</code>, <code class="commit">7c73637</code>); an LSP force-close
+followed from its version-3 commitment and pay-to-anchor child, through the sweep, to an activity
+feed that adds up to the balance to the millisatoshi (<code class="commit">07065c6</code>); an
+embedded wallet whose preflight and fee estimate match the send it then makes
+(<code class="commit">f94d383</code>); a stuck send showing as <code>outgoing</code> across a
 restart until it fails back (<code class="commit">482f889</code>); a send refused for
 the balance, heard and read failed with its reason, then a held send the payer fails and a
 retry, which a follower woken by the failure reads pending (<code class="commit">92323ae</code>);
@@ -1320,7 +1351,7 @@ small for its fee, held until a second makes a splice of both worth it
 (<code class="commit">6b55ba6</code>); one held while the fee estimate is over the wallet's
 limit, for which the harness first builds a fee history that settles bitcoind's estimate at 5
 sat/vB (<code class="commit">74e8dae</code>); a session through <code>tender web</code>, driven
-as a page drives it and checking each answer's signature on its own: a link used twice closes
+as a page drives it and checking each answer's signature on its own: a code used twice closes
 its session, a receive is paid through the bridge and its event comes through, a send and
 another origin are refused, and SIGTERM stops the bridge with a stream open while the daemon
 goes on (<code class="commit">90707cc</code>); and on-chain sends: splice-out,
@@ -1345,7 +1376,9 @@ pays once (<code class="commit">dee368b</code>, <code class="commit">9489adc</co
 <p>Any session may run <code>just e2e</code> at any time. <code>just net-up</code> gives a
 checkout its own long-running network to drive by hand with <code>just tender</code> and
 <code>just tenderd</code>, once <code>just tenderd init</code> has created its wallet, and
-<code>just web</code> serves the page on it. Off the
+<code>just web</code> serves the page on it. <code>just net-stop lsp</code> stops that network's
+LSP on purpose, which <code>net-up</code> then leaves stopped, keeping the network, until
+<code>just net-start lsp</code> (<code class="commit">0d1ec8e</code>). Off the
 harness, <code>just binaries</code> builds both binaries to run on a signet, as the
 <a href="../README.md">README</a> shows (<code class="commit">5afa91d</code>).</p>
 
@@ -1484,7 +1517,9 @@ the most a direct send can pay (<code class="commit">7e5773b</code>), and
 <code>SqliteStore</code> durability, public graph counts and an LSPS2 delay check
 (<code class="commit">b5fe1f1</code>), serialized <code>EventQueue</code>
 (<code class="commit">fd6513c</code>), and the <code>inbound_payments_by_hash</code> index with
-read-only in-flight claim detection in rust-lightning (<code class="commit">c793686</code>).
+read-only in-flight claim detection in rust-lightning (<code class="commit">c793686</code>), and a
+routing-fee estimate and a batched inbound payment lookup
+(<code class="commit">b3d78b4</code>, <code class="commit">7e0f479</code>).
 Our three forks of LDK (all on branch <code>wallet-0.3</code>, to be offered upstream) carry the
 pieces upstream lacks: rust-lightning adds the hardened LSPS2 splice-in state machine,
 per-attempt splice IDs, caller-chosen HTLC failure reasons, persisted
@@ -1577,7 +1612,8 @@ splice-ins in flight (<code class="commit">fed290c</code>), <code>onchain_paymen
 (added in <code>schema_version</code> 2, moved to record version 3 in schema 4 for direct sends
 and fee bumps; <code class="commit">0a48617</code>, <code class="commit">848d8bc</code>), <code>activity</code> and
 <code>activity_meta</code> for the feed and its checkpoint (schema 5; <code class="commit">1458533</code>), a durable authoritative O(1)
-<code>inbound_payments_by_hash</code> index in LDK Node for invoice reads and expiry checks, and
+<code>inbound_payments_by_hash</code> index in LDK Node for invoice reads and expiry checks
+(a page of invoices reads it in one batch, <code class="commit">d859ff4</code>), and
 <code>PaginatedKVStore::list_paginated</code> for newest-first paging, which puts
 <a href="../specs/04-store.md#contract-for-a-hosts-own-kvstore">rules</a> on a host's own store
 for its page size, tokens and errors. Embedders wanting a

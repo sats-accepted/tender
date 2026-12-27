@@ -18,7 +18,8 @@ use std::{fs, io};
 use serde_json::Value;
 pub use slot::CAP;
 use slot::Slot;
-use status::{Recorded, Seen, Status, status};
+pub use status::Service;
+use status::{Needs, Recorded, Seen, Status, status};
 
 mod slot;
 mod status;
@@ -30,6 +31,9 @@ const IMAGES: &str = concat!(
     "/../../.regtest-images/images.env"
 );
 const POLL: Duration = Duration::from_millis(250);
+const LSP_ADDRESS: &str = "TENDER_REGTEST_LSP_ADDRESS";
+const LSP_ID: &str = "TENDER_REGTEST_LSP_ID";
+const LSP_STOPPED: &str = "TENDER_REGTEST_LSP_STOPPED";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -78,6 +82,8 @@ pub enum Error {
     },
     #[error("another net-up or net-down holds {path}")]
     Locked { path: PathBuf },
+    #[error("the LSP is stopped on purpose ({path}); just net-start lsp starts it")]
+    LspStopped { path: PathBuf },
     #[error("no slot was free in {waited:?} of {cap}; docker last said: {refused}")]
     NoSlot {
         cap: usize,
@@ -139,6 +145,23 @@ pub enum Payment {
     Succeeded,
 }
 
+/// Where a wallet finds the LSP.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Lsp {
+    pub address: SocketAddr,
+    pub node_id: String,
+}
+
+/// What a net-up found.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Up {
+    /// Just started, for the caller to set up and then call `ready`.
+    Fresh,
+    Kept,
+    /// Kept, with its LSP left stopped.
+    LspStopped,
+}
+
 /// The compose files for a project of `kind`: tests overlay bounded tmpfs mounts over `/data`.
 fn compose_files(kind: Kind) -> &'static [&'static str] {
     match kind {
@@ -196,18 +219,27 @@ impl Project {
     /// A person's network, which `state` follows across processes: its name and Docker first,
     /// created exclusively so two net-ups cannot both start one, then its slot and start time,
     /// then a mark once it is ready. A running one is left as it is, with the same labels, so
-    /// compose recreates only what changed images replace. Also says whether it is fresh, for
-    /// the caller to set it up and then call `ready`.
+    /// compose recreates only what changed images replace; an LSP stopped on purpose stays so.
     ///
     /// # Errors
     ///
-    /// `state` exists but its network is not running, it or images.env cannot be read or
+    /// `state` exists but its network is not intact, it or images.env cannot be read or
     /// written, no slot comes free, or a service does not come up healthy.
-    pub fn person(state: &Path) -> Result<(Self, bool), Error> {
+    pub fn person(state: &Path) -> Result<(Self, Up), Error> {
         if state.exists() {
-            let project = Self::open(state)?;
-            project.start(&[], &[], 3)?;
-            return Ok((project, false));
+            let saved = Saved::read(state)?;
+            let project = saved.open(Needs::Intact)?;
+            let (services, up): (&[Service], _) = if saved.lsp_stopped {
+                (
+                    &[Service::Bitcoind, Service::Esplora, Service::Payer],
+                    Up::LspStopped,
+                )
+            } else {
+                (&[], Up::Kept)
+            };
+            let services: Vec<&str> = services.iter().map(|service| service.name()).collect();
+            project.start(&[], &services, 3)?;
+            return Ok((project, up));
         }
         let name = random_name();
         let daemon = daemon_id()?;
@@ -250,7 +282,7 @@ impl Project {
             slot: None,
         };
         project.start(&[], &[], 3)?;
-        Ok((project, true))
+        Ok((project, Up::Fresh))
     }
 
     /// Marks the person's network `state` follows as set up.
@@ -271,21 +303,89 @@ impl Project {
         writeln!(file, "TENDER_REGTEST_READY=1").map_err(fail)
     }
 
-    /// The person's running network that `state` names.
+    /// The person's network that `state` names, with `needs` running.
     ///
     /// # Errors
     ///
     /// `state` is missing, unreadable or incomplete, its network was made with another Docker,
-    /// is not set up or has stopped, or images.env is unreadable.
-    pub fn open(state: &Path) -> Result<Self, Error> {
-        let saved = Saved::read(state)?;
-        let path = state.to_path_buf();
-        match saved.status()? {
-            Status::Elsewhere => Err(Error::Elsewhere { path }),
-            Status::Running => saved.project(),
-            Status::Stopped => Err(Error::Stopped { path }),
-            Status::Unfinished => Err(Error::NotReady { path }),
+    /// is not set up, has stopped or has a needed LSP stopped on purpose, or images.env is
+    /// unreadable.
+    pub fn open(state: &Path, needs: &[Service]) -> Result<Self, Error> {
+        Saved::read(state)?.open(Needs::Services(needs))
+    }
+
+    /// The person's network that `state` names, open for a wallet, and its LSP: asked if it
+    /// runs, as last recorded if it was stopped on purpose.
+    ///
+    /// # Errors
+    ///
+    /// As `open` with bitcoind and Esplora needed; or the running LSP does not answer, or the
+    /// stopped one was never recorded.
+    pub fn open_for_wallet(state: &Path) -> Result<(Self, Lsp), Error> {
+        let needs = [Service::Bitcoind, Service::Esplora, Service::Lsp];
+        match Self::open(state, &needs) {
+            Err(Error::LspStopped { .. }) => {
+                let saved = Saved::read(state)?;
+                let project =
+                    saved.open(Needs::Services(&[Service::Bitcoind, Service::Esplora]))?;
+                Ok((project, saved.lsp()?))
+            }
+            opened => {
+                let project = opened?;
+                let lsp = project.lsp()?;
+                Ok((project, lsp))
+            }
         }
+    }
+
+    /// Records the running LSP in `state`, for while it is stopped. Call it holding `lock`.
+    ///
+    /// # Errors
+    ///
+    /// The LSP does not answer, or `state` cannot be written.
+    pub fn record_lsp(&self, state: &Path) -> Result<Lsp, Error> {
+        let lsp = self.lsp()?;
+        record(
+            state,
+            &[
+                (LSP_ADDRESS, Some(&lsp.address.to_string())),
+                (LSP_ID, Some(&lsp.node_id)),
+            ],
+        )?;
+        Ok(lsp)
+    }
+
+    fn lsp(&self) -> Result<Lsp, Error> {
+        Ok(Lsp {
+            address: self.port(Service::Lsp.name(), 9735)?,
+            node_id: self.lsp_id()?,
+        })
+    }
+
+    /// Kills the LSP of the person's network `state` follows, recording first that it was
+    /// meant, so that no net-up takes the network for a stopped one. Call it holding `lock`.
+    ///
+    /// # Errors
+    ///
+    /// The network is not open to bitcoind commands, `state` cannot be written, or Docker fails.
+    pub fn stop_lsp(state: &Path) -> Result<(), Error> {
+        let project = Self::open(state, &[Service::Bitcoind])?;
+        record(state, &[(LSP_STOPPED, Some("1"))])?;
+        project.stop(Service::Lsp.name())
+    }
+
+    /// Starts the LSP of the person's network `state` follows and clears the record of its
+    /// stop. Call it holding `lock`.
+    ///
+    /// # Errors
+    ///
+    /// The network is not open to bitcoind commands, the LSP does not come up healthy, or
+    /// `state` cannot be written.
+    pub fn start_lsp(state: &Path) -> Result<Self, Error> {
+        let project = Self::open(state, &[Service::Bitcoind])?;
+        project.start(&[], &["--no-deps", Service::Lsp.name()], 3)?;
+        record(state, &[(LSP_STOPPED, None)])?;
+        Ok(project)
     }
 
     /// Held by a net-up or net-down of the network `state` follows until dropped, so that
@@ -323,11 +423,11 @@ impl Project {
         if !state.exists() {
             return Ok(false);
         }
-        match Saved::read(state)?.status()? {
+        match Saved::read(state)?.status(Needs::Intact)? {
             Status::Elsewhere => Err(Error::Elsewhere {
                 path: state.to_path_buf(),
             }),
-            Status::Running | Status::Unfinished => Ok(false),
+            Status::LspStopped | Status::Running | Status::Unfinished => Ok(false),
             Status::Stopped => Self::take_down(state, data).map(|()| true),
         }
     }
@@ -351,7 +451,7 @@ impl Project {
         };
         let saved = state.exists().then(|| Saved::read(state)).transpose()?;
         if let Some(saved) = &saved {
-            if saved.status()? == Status::Elsewhere {
+            if saved.status(Needs::Intact)? == Status::Elsewhere {
                 return Err(Error::Elsewhere {
                     path: state.to_path_buf(),
                 });
@@ -875,6 +975,9 @@ struct Saved {
     network: Option<String>,
     network_id: Option<String>,
     started: Option<u64>,
+    lsp_address: Option<SocketAddr>,
+    lsp_id: Option<String>,
+    lsp_stopped: bool,
     ready: bool,
 }
 
@@ -890,23 +993,54 @@ impl Saved {
             path: path.to_path_buf(),
             source,
         })?;
-        let lines: Vec<_> = env_lines(&text).collect();
+        Ok(Self::parse(path, &text))
+    }
+
+    fn parse(path: &Path, text: &str) -> Self {
+        let lines: Vec<_> = env_lines(text).collect();
         let get = |key: &str| lines.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
-        Ok(Self {
+        Self {
             path: path.to_path_buf(),
             name: get("TENDER_REGTEST_PROJECT"),
             daemon: get("TENDER_REGTEST_DAEMON"),
             network: get("TENDER_REGTEST_NETWORK"),
             network_id: get("TENDER_REGTEST_NETWORK_ID"),
             started: get("TENDER_REGTEST_STARTED").and_then(|v| v.parse().ok()),
+            lsp_address: get(LSP_ADDRESS).and_then(|v| v.parse().ok()),
+            lsp_id: get(LSP_ID),
+            lsp_stopped: get(LSP_STOPPED).is_some(),
             ready: get("TENDER_REGTEST_READY").is_some(),
+        }
+    }
+
+    /// The LSP as last recorded.
+    fn lsp(&self) -> Result<Lsp, Error> {
+        let missing = |field| Error::StateField {
+            path: self.path.clone(),
+            field,
+        };
+        Ok(Lsp {
+            address: self.lsp_address.ok_or_else(|| missing(LSP_ADDRESS))?,
+            node_id: self.lsp_id.clone().ok_or_else(|| missing(LSP_ID))?,
         })
     }
 
+    fn open(&self, needs: Needs) -> Result<Project, Error> {
+        let path = self.path.clone();
+        match self.status(needs)? {
+            Status::Elsewhere => Err(Error::Elsewhere { path }),
+            Status::LspStopped => Err(Error::LspStopped { path }),
+            Status::Running => self.project(),
+            Status::Stopped => Err(Error::Stopped { path }),
+            Status::Unfinished => Err(Error::NotReady { path }),
+        }
+    }
+
     /// Asks Docker about the network, and only if it is the Docker that made it.
-    fn status(&self) -> Result<Status, Error> {
+    fn status(&self, needs: Needs) -> Result<Status, Error> {
         let recorded = Recorded {
             daemon: self.daemon.as_deref(),
+            lsp_stopped: self.lsp_stopped,
             network: self.network_id.as_deref(),
             ready: self.ready,
         };
@@ -927,6 +1061,7 @@ impl Saved {
                 network,
                 running,
             },
+            needs,
         ))
     }
 
@@ -953,6 +1088,36 @@ impl Saved {
             slot: None,
         })
     }
+}
+
+/// `state`'s text with each of `entries` set to its value, or removed.
+fn with_entries(state: &str, entries: &[(&str, Option<&str>)]) -> String {
+    let kept = state.lines().filter(|line| {
+        line.split_once('=')
+            .is_none_or(|(key, _)| entries.iter().all(|&(set, _)| set != key))
+    });
+    let set = entries
+        .iter()
+        .filter_map(|&(key, value)| value.map(|value| format!("{key}={value}")));
+    kept.map(str::to_string)
+        .chain(set)
+        .map(|line| line + "\n")
+        .collect()
+}
+
+fn record(state: &Path, entries: &[(&str, Option<&str>)]) -> Result<(), Error> {
+    let fail = |action| {
+        move |source| Error::State {
+            action,
+            path: state.to_path_buf(),
+            source,
+        }
+    };
+    let text = fs::read_to_string(state).map_err(fail("reading"))?;
+    // Renamed over `state`: a write cut short in place would lose the network's name.
+    let next = state.with_extension("next");
+    fs::write(&next, with_entries(&text, entries)).map_err(fail("writing"))?;
+    fs::rename(&next, state).map_err(fail("replacing"))
 }
 
 /// The compose file's variables for a project of `kind` in `network`, started at `started`.
@@ -1312,6 +1477,41 @@ mod tests {
         assert!(matches!(
             spent_outpoints("error: TX decode failed"),
             Err(Error::Json { .. })
+        ));
+    }
+
+    #[test]
+    fn a_recorded_lsp_stop_is_read_back_and_cleared_by_a_start() {
+        let state = "TENDER_REGTEST_PROJECT=p\nTENDER_REGTEST_READY=1\n";
+        let stopped = with_entries(state, &[(LSP_STOPPED, Some("1"))]);
+        assert!(Saved::parse(Path::new("net.env"), &stopped).lsp_stopped);
+        assert_eq!(with_entries(&stopped, &[(LSP_STOPPED, Some("1"))]), stopped);
+        let started = with_entries(&stopped, &[(LSP_STOPPED, None)]);
+        assert_eq!(started, state);
+        assert!(!Saved::parse(Path::new("net.env"), &started).lsp_stopped);
+    }
+
+    #[test]
+    fn the_last_recorded_lsp_is_read_back() {
+        let record = |state: &str, address, id| {
+            with_entries(state, &[(LSP_ADDRESS, Some(address)), (LSP_ID, Some(id))])
+        };
+        let first = record("TENDER_REGTEST_READY=1\n", "127.0.0.1:1", "aa");
+        let second = record(&first, "127.0.0.1:2", "bb");
+        let lsp = |state| Saved::parse(Path::new("net.env"), state).lsp().ok();
+        assert_eq!(
+            lsp(&second),
+            "127.0.0.1:2".parse().ok().map(|address| Lsp {
+                address,
+                node_id: "bb".to_string()
+            })
+        );
+        assert!(matches!(
+            Saved::parse(Path::new("net.env"), "").lsp(),
+            Err(Error::StateField {
+                field: LSP_ADDRESS,
+                ..
+            })
         ));
     }
 

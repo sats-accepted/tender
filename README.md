@@ -133,7 +133,10 @@ just net-down
 `net-up 30` mines a block every 30 seconds. `just net-up` alone runs no miner,
 and removes one already running; `just net-mine` mines by hand. A network
 whose containers have stopped is replaced, wallet and all, by the next
-`net-up`. Keep the text for `net-pay` in single quotes: a `?` in it is a glob
+`net-up`, except for an LSP stopped with `just net-stop lsp`: `net-up` leaves it
+stopped until `just net-start lsp`. Meanwhile `net-mine`, `net-bitcoin-cli`,
+`net-pay` to an address, `just tender`, `tenderd` and `web` still work. A start
+may move the LSP's port, so restart `tenderd` after it. Keep the text for `net-pay` in single quotes: a `?` in it is a glob
 to the shell.
 
 The recipes set `TENDER_NETWORK=regtest`. Outside them, `tenderd` and its

@@ -438,6 +438,14 @@ net-up *seconds: images
 net-down:
     cargo run -q -p tender-regtest -- down
 
+# Stop this checkout's LSP on purpose: net-up keeps the network and leaves it stopped
+net-stop service:
+    cargo run -q -p tender-regtest -- stop {{quote(service)}}
+
+# Start this checkout's stopped LSP; its published ports may change, so restart what was using them
+net-start service: images
+    cargo run -q -p tender-regtest -- start {{quote(service)}}
+
 # Mine blocks on this checkout's network
 net-mine blocks="1":
     cargo run -q -p tender-regtest -- mine {{quote(blocks)}}

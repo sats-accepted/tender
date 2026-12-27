@@ -135,7 +135,10 @@ mod tests {
     fn a_links_id_is_the_sha256_of_the_prefix_the_origin_and_the_codes_bytes() {
         // Python: hashlib.sha256(b"tender-web/id\0http://127.0.0.1:8080\0" + bytes([0x42] * 32)).
         assert_eq!(
-            link_id(&Config::new(8080, &[]).unwrap(), &Code::new([0x42; 32])),
+            link_id(
+                &Config::new(8080, false, &[]).unwrap(),
+                &Code::new([0x42; 32])
+            ),
             LinkId::new(bytes::<32>(
                 "f1dfa5e09e5c1089be927973f2336d3eb19ef6274020e664431d2ba9b2175e06"
             ))

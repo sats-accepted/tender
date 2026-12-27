@@ -79,22 +79,25 @@ pub struct Asset {
 pub struct Config {
     host: String,
     origin: String,
+    allow_send: bool,
     assets: &'static [Asset],
 }
 
 impl Config {
-    /// The config of a bridge listening on `port`, serving the files at `assets`.
+    /// The config of a bridge listening on `port`, serving the files at `assets`, with the
+    /// routes of a send only if `allow_send`.
     ///
     /// # Errors
     ///
     /// `port` is 0, which no listener is bound to, or 80.
-    pub fn new(port: u16, assets: &'static [Asset]) -> Result<Self, PortError> {
+    pub fn new(port: u16, allow_send: bool, assets: &'static [Asset]) -> Result<Self, PortError> {
         match port {
             0 => Err(PortError::Unbound),
             80 => Err(PortError::Default),
             port => Ok(Self {
                 host: format!("127.0.0.1:{port}"),
                 origin: format!("http://127.0.0.1:{port}"),
+                allow_send,
                 assets,
             }),
         }
@@ -102,6 +105,10 @@ impl Config {
 
     pub(crate) fn origin(&self) -> &str {
         &self.origin
+    }
+
+    pub(crate) fn allow_send(&self) -> bool {
+        self.allow_send
     }
 }
 
@@ -122,11 +129,14 @@ pub enum Route {
     Activity(Option<String>),
     Balance,
     Channels,
+    EstimateRoutingFee,
     Invoice(PaymentHash),
     NewAddress,
     NewInvoice,
+    NewPayment,
     Node,
     Payment(PaymentHash),
+    PreflightSend,
 }
 
 impl Route {
@@ -138,7 +148,11 @@ impl Route {
             | Self::Invoice(_)
             | Self::Node
             | Self::Payment(_) => Method::GET,
-            Self::NewAddress | Self::NewInvoice => Method::POST,
+            Self::EstimateRoutingFee
+            | Self::NewAddress
+            | Self::NewInvoice
+            | Self::NewPayment
+            | Self::PreflightSend => Method::POST,
         }
     }
 
@@ -149,17 +163,23 @@ impl Route {
             Self::Activity(Some(cursor)) => format!("/activity?cursor={cursor}"),
             Self::Balance => "/balance".to_string(),
             Self::Channels => "/channels".to_string(),
+            Self::EstimateRoutingFee => "/payments/estimate-fee".to_string(),
             Self::Invoice(hash) => format!("/invoices/{hash}"),
             Self::NewAddress => "/addresses".to_string(),
             Self::NewInvoice => "/invoices".to_string(),
+            Self::NewPayment => "/payments".to_string(),
             Self::Node => "/node".to_string(),
             Self::Payment(hash) => format!("/payments/{hash}"),
+            Self::PreflightSend => "/payments/preflight".to_string(),
         }
     }
 
     /// Whether the bridge forwards the request's body and its `Content-Type`.
     pub fn takes_body(&self) -> bool {
-        matches!(self, Self::NewInvoice)
+        matches!(
+            self,
+            Self::EstimateRoutingFee | Self::NewInvoice | Self::NewPayment | Self::PreflightSend
+        )
     }
 }
 
@@ -353,18 +373,22 @@ enum Resource<'a> {
     Asset(&'static Asset),
     Balance,
     Channels,
+    EstimateRoutingFee,
     Events,
     Invoice(&'a str),
     Invoices,
     Node,
     Payment(&'a str),
+    Payments,
+    PreflightSend,
     Session,
     Ticket,
 }
 
 impl<'a> Resource<'a> {
-    /// What `path` names; the bridge's routes before the page's files.
-    fn of(path: &'a str, assets: &'static [Asset]) -> Option<Self> {
+    /// What `path` names; the bridge's routes before the page's files. Without `allow_send` the
+    /// routes of a send name nothing.
+    fn of(path: &'a str, allow_send: bool, assets: &'static [Asset]) -> Option<Self> {
         match path {
             "/api/activity" => Some(Self::Activity),
             "/api/addresses" => Some(Self::Addresses),
@@ -374,6 +398,10 @@ impl<'a> Resource<'a> {
             "/api/events/ticket" => Some(Self::Ticket),
             "/api/invoices" => Some(Self::Invoices),
             "/api/node" => Some(Self::Node),
+            // Not left to the `/api/payments/` segment below, which would answer them 405 or 400.
+            "/api/payments" => allow_send.then_some(Self::Payments),
+            "/api/payments/estimate-fee" => allow_send.then_some(Self::EstimateRoutingFee),
+            "/api/payments/preflight" => allow_send.then_some(Self::PreflightSend),
             "/session" => Some(Self::Session),
             _ => {
                 let segment = |prefix| {
@@ -402,7 +430,13 @@ impl<'a> Resource<'a> {
             | Self::Invoice(_)
             | Self::Node
             | Self::Payment(_) => "GET",
-            Self::Addresses | Self::Invoices | Self::Session | Self::Ticket => "POST",
+            Self::Addresses
+            | Self::EstimateRoutingFee
+            | Self::Invoices
+            | Self::Payments
+            | Self::PreflightSend
+            | Self::Session
+            | Self::Ticket => "POST",
             Self::Asset(_) => "GET, HEAD",
         }
     }
@@ -416,16 +450,27 @@ impl<'a> Resource<'a> {
             | Self::Invoice(_)
             | Self::Node
             | Self::Payment(_) => method == Method::GET,
-            Self::Addresses | Self::Invoices | Self::Session | Self::Ticket => {
-                method == Method::POST
-            }
+            Self::Addresses
+            | Self::EstimateRoutingFee
+            | Self::Invoices
+            | Self::Payments
+            | Self::PreflightSend
+            | Self::Session
+            | Self::Ticket => method == Method::POST,
             Self::Asset(_) => method == Method::GET || method == Method::HEAD,
         }
     }
 
     /// Whether it takes a body, which is JSON.
     fn body(self) -> bool {
-        matches!(self, Self::Invoices | Self::Session)
+        matches!(
+            self,
+            Self::EstimateRoutingFee
+                | Self::Invoices
+                | Self::Payments
+                | Self::PreflightSend
+                | Self::Session
+        )
     }
 
     /// Whether it needs a session's bearer token.
@@ -516,7 +561,7 @@ fn check(head: &Parts, credentials: &Credentials, config: &Config) -> Result<Adm
         Some(_) => return Err(unsigned(Refusal::CrossSite)),
     }
 
-    let resource = Resource::of(path, config.assets);
+    let resource = Resource::of(path, config.allow_send, config.assets);
     if method == Method::OPTIONS {
         return Err(unsigned(Refusal::Preflight {
             allow: resource.map_or("", Resource::allow),
@@ -622,6 +667,7 @@ fn check(head: &Parts, credentials: &Credentials, config: &Config) -> Result<Adm
         Resource::Asset(asset) => return Ok(Admitted::Asset(asset)),
         Resource::Balance => Route::Balance,
         Resource::Channels => Route::Channels,
+        Resource::EstimateRoutingFee => Route::EstimateRoutingFee,
         Resource::Events => {
             return ticket
                 .map(Admitted::Stream)
@@ -631,6 +677,8 @@ fn check(head: &Parts, credentials: &Credentials, config: &Config) -> Result<Adm
         Resource::Invoices => Route::NewInvoice,
         Resource::Node => Route::Node,
         Resource::Payment(segment) => Route::Payment(hash(segment)?),
+        Resource::Payments => Route::NewPayment,
+        Resource::PreflightSend => Route::PreflightSend,
         Resource::Session => {
             return nonce
                 .map(Admitted::Exchange)
@@ -676,12 +724,15 @@ pub fn admit(
 /// names a read the bridge forwards.
 pub fn bridge_location(daemon: &str) -> Option<String> {
     let path = format!("/api{daemon}");
-    let forwarded = match Resource::of(&path, &[])? {
+    let forwarded = match Resource::of(&path, false, &[])? {
         Resource::Activity | Resource::Balance | Resource::Channels | Resource::Node => true,
         Resource::Addresses
         | Resource::Asset(_)
+        | Resource::EstimateRoutingFee
         | Resource::Events
         | Resource::Invoices
+        | Resource::Payments
+        | Resource::PreflightSend
         | Resource::Session
         | Resource::Ticket => false,
         Resource::Invoice(hash) | Resource::Payment(hash) => {

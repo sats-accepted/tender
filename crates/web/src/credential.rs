@@ -233,7 +233,7 @@ impl TooManyLinks {
 /// The answer to an exchange.
 #[derive(Debug)]
 pub enum Exchanged {
-    /// A `200` with `{"token","key"}`, signed under `code`.
+    /// A `200` with `{"token","key","can_send"}`, signed under `code`.
     Opened {
         code: Code,
         body: SecretBody,
@@ -386,6 +386,7 @@ impl Credentials {
     /// Exchanges the link `id` names for a session of `token` and `key`; a used one closes it.
     pub fn exchange(
         &mut self,
+        config: &Config,
         id: &LinkId,
         now: Instant,
         Fresh(token): Fresh,
@@ -410,9 +411,10 @@ impl Credentials {
                 let (token, key) = (Token::new(token), ResponseKey::new(key));
                 let body = SecretBody(
                     format!(
-                        r#"{{"token":"{}","key":"{}"}}"#,
+                        r#"{{"token":"{}","key":"{}","can_send":{}}}"#,
                         token.expose_hex(),
-                        key.expose_hex()
+                        key.expose_hex(),
+                        config.allow_send()
                     )
                     .into_bytes(),
                 );
@@ -517,7 +519,7 @@ mod tests {
     }
 
     fn config() -> Config {
-        Config::new(8080, &[]).unwrap()
+        Config::new(8080, false, &[]).unwrap()
     }
 
     /// A run with one printed link of code `[1; 32]`, at `start`.
@@ -549,15 +551,15 @@ mod tests {
     fn an_id_computed_for_another_origin_is_unknown_and_leaves_the_code_unused() {
         let start = Instant::now();
         let (mut credentials, id) = printed(start);
-        let elsewhere = link_id(&Config::new(8081, &[]).unwrap(), &Code::new([1; 32]));
+        let elsewhere = link_id(&Config::new(8081, false, &[]).unwrap(), &Code::new([1; 32]));
         let Exchanged::Refused(refused) =
-            credentials.exchange(&elsewhere, start, fresh(3), fresh(4))
+            credentials.exchange(&config(), &elsewhere, start, fresh(3), fresh(4))
         else {
             panic!("opened");
         };
         assert!(matches!(refused, NotOpened::Unknown));
         assert!(matches!(
-            credentials.exchange(&id, start, fresh(5), fresh(6)),
+            credentials.exchange(&config(), &id, start, fresh(5), fresh(6)),
             Exchanged::Opened { .. }
         ));
     }
@@ -567,7 +569,8 @@ mod tests {
         let start = Instant::now();
         let (mut credentials, _) = printed(start);
         let other = link_id(&config(), &Code::new([2; 32]));
-        let Exchanged::Refused(unknown) = credentials.exchange(&other, start, fresh(3), fresh(4))
+        let Exchanged::Refused(unknown) =
+            credentials.exchange(&config(), &other, start, fresh(3), fresh(4))
         else {
             panic!("opened");
         };
@@ -580,7 +583,7 @@ mod tests {
         let start = Instant::now();
         let (mut credentials, id) = printed(start);
         let Exchanged::Opened { code, body, notice } =
-            credentials.exchange(&id, secs(start, 59), fresh(3), fresh(4))
+            credentials.exchange(&config(), &id, secs(start, 59), fresh(3), fresh(4))
         else {
             panic!("not opened");
         };
@@ -588,7 +591,7 @@ mod tests {
         assert_eq!(
             body.as_bytes(),
             format!(
-                r#"{{"token":"{}","key":"{}"}}"#,
+                r#"{{"token":"{}","key":"{}","can_send":false}}"#,
                 "03".repeat(32),
                 "04".repeat(32)
             )
@@ -601,7 +604,7 @@ mod tests {
 
         let (mut credentials, id) = printed(start);
         assert!(matches!(
-            credentials.exchange(&id, secs(start, 60), fresh(3), fresh(4)),
+            credentials.exchange(&config(), &id, secs(start, 60), fresh(3), fresh(4)),
             Exchanged::Refused(NotOpened::Unknown)
         ));
     }
@@ -610,11 +613,11 @@ mod tests {
     fn a_code_used_at_59_s_and_presented_at_61_s_is_used_and_closes_its_session() {
         let start = Instant::now();
         let (mut credentials, id) = printed(start);
-        credentials.exchange(&id, secs(start, 59), fresh(3), fresh(4));
+        credentials.exchange(&config(), &id, secs(start, 59), fresh(3), fresh(4));
         let token = Token::new([3; 32]);
         credentials.ticket(SessionNumber(1), secs(start, 60), fresh(5));
         let Exchanged::Refused(used) =
-            credentials.exchange(&id, secs(start, 61), fresh(6), fresh(7))
+            credentials.exchange(&config(), &id, secs(start, 61), fresh(6), fresh(7))
         else {
             panic!("opened");
         };
@@ -637,10 +640,10 @@ mod tests {
     fn a_used_code_whose_session_is_closed_is_used_and_closes_nothing() {
         let start = Instant::now();
         let (mut credentials, id) = printed(start);
-        credentials.exchange(&id, start, fresh(3), fresh(4));
-        credentials.exchange(&id, start, fresh(5), fresh(6));
+        credentials.exchange(&config(), &id, start, fresh(3), fresh(4));
+        credentials.exchange(&config(), &id, start, fresh(5), fresh(6));
         assert!(matches!(
-            credentials.exchange(&id, secs(start, 3_600), fresh(7), fresh(8)),
+            credentials.exchange(&config(), &id, secs(start, 3_600), fresh(7), fresh(8)),
             Exchanged::Refused(NotOpened::Used { closed: None, .. })
         ));
     }
@@ -667,7 +670,7 @@ mod tests {
             refused.notice().to_string(),
             "too many unused codes; wait for one to expire"
         );
-        credentials.exchange(&ids[0], start, fresh(100), fresh(101));
+        credentials.exchange(&config(), &ids[0], start, fresh(100), fresh(101));
         assert!(credentials.print_link(&config(), start, fresh(17)).is_ok());
         assert_eq!(
             credentials
@@ -686,7 +689,7 @@ mod tests {
     fn a_ticket_expires_at_30_s_and_a_spent_one_is_gone() {
         let start = Instant::now();
         let (mut credentials, id) = printed(start);
-        credentials.exchange(&id, start, fresh(3), fresh(4));
+        credentials.exchange(&config(), &id, start, fresh(3), fresh(4));
         let body = credentials
             .ticket(SessionNumber(1), start, fresh(5))
             .unwrap();
@@ -724,8 +727,8 @@ mod tests {
         let start = Instant::now();
         let (mut first, first_id) = printed(start);
         let (mut second, second_id) = printed(start);
-        first.exchange(&first_id, start, fresh(3), fresh(4));
-        second.exchange(&second_id, start, fresh(5), fresh(6));
+        first.exchange(&config(), &first_id, start, fresh(3), fresh(4));
+        second.exchange(&config(), &second_id, start, fresh(5), fresh(6));
         assert!(second.session(&Token::new([3; 32])).is_none());
         assert!(first.session(&Token::new([3; 32])).is_some());
     }
@@ -744,7 +747,7 @@ mod tests {
     fn no_credential_prints_itself_in_debug() {
         let start = Instant::now();
         let (mut credentials, id) = printed(start);
-        let opened = credentials.exchange(&id, start, fresh(0xee), fresh(0xdd));
+        let opened = credentials.exchange(&config(), &id, start, fresh(0xee), fresh(0xdd));
         let ticket = credentials.ticket(SessionNumber(1), start, fresh(0xcc));
         let debug = format!(
             "{credentials:?} {id:?} {:?} {opened:?} {ticket:?}",

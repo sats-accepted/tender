@@ -249,7 +249,7 @@ async function take(entered: string): Promise<void> {
       say(NOT_LIVE);
       break;
     case "opened":
-      keep(sessionStorage, exchanged.session.token, exchanged.keyHex);
+      keep(sessionStorage, exchanged.session.token, exchanged.keyHex, exchanged.session.canSend);
       begin(new Client(deps, sessionStorage, exchanged.session));
       break;
     case "unreachable":

@@ -1,0 +1,30 @@
+[
+  {
+    "status": "estimated",
+    "fee_msat": "0",
+    "max_fee_msat": "50500"
+  },
+  {
+    "status": "estimated",
+    "fee_msat": "1000",
+    "max_fee_msat": "50500"
+  },
+  {
+    "status": "no_snapshot",
+    "max_fee_msat": "50500"
+  },
+  {
+    "status": "no_usable_channel",
+    "max_fee_msat": "50500"
+  },
+  {
+    "status": "route_not_found",
+    "limit_msat": "60000",
+    "max_fee_msat": "50500"
+  },
+  {
+    "status": "route_not_found",
+    "limit_msat": null,
+    "max_fee_msat": "50500"
+  }
+]

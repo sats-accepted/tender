@@ -50,7 +50,7 @@ async function run(node: (request: Sent, count: number) => Reply, ticketed: () =
   let nodeReads = 0;
   const bridge = new FakeBridge((request) => (request.url === "/api/events/ticket" ? ticketed() : node(request, nodeReads++)));
   const store = new MemoryStore();
-  keep(store, TOKEN, KEY);
+  keep(store, TOKEN, KEY, false);
   const client = new Client(bridge.deps(), store, await session());
   const sources: FakeSource[] = [];
   const seen: StreamEvent[] = [];

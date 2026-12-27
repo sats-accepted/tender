@@ -1209,7 +1209,8 @@ text names stops there, naming both (<code class="commit">42085c7</code>).</p>
 <p id="web"><strong>A web page, through <code>tender web</code>.</strong> <code>tender web</code>
 is a client of the daemon's socket that serves a page of the wallet, and the part of the API the
 page uses, on <code>127.0.0.1</code> while the command runs; the daemon serves nothing more and
-holds no credential. It forwards no send, so the page cannot pay. Any local user can reach its
+holds no credential. It forwards a send, its preflight and its fee estimate only with
+<code>--allow-send</code>; bare, it reads and receives. Any local user can reach its
 port, so every API request needs a credential of the run, starting from a code it prints, which the user enters on the page
 (<a href="#s-link">below</a>). It prints the page's address and the code on separate lines,
 never a code in a URL, since a URL a user opens shows in the browser's command line and history,

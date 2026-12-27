@@ -18,8 +18,9 @@ use tender_api::{
     EVENT_ONCHAIN_PAYMENT_FAILED, EVENT_ONCHAIN_RECEIVED, EVENT_PAYMENT_FAILED,
     EVENT_PAYMENT_SUCCEEDED, EVENT_SPLICE_IN_CONFIRMED, EVENT_SPLICE_IN_FAILED,
     EVENT_SPLICE_IN_HELD, EVENT_SPLICE_IN_STARTED, Failure, Fee, HeldPart, Invoice, InvoiceState,
-    Lagged, MsatString, Node, OnchainPaymentState, Payment, PaymentState, PendingPart,
-    ProblemDetails, SignedMsatString,
+    Lagged, MsatString, Node, OnchainPaymentState, Payment, PaymentPreflight, PaymentState,
+    PendingPart, PreflightAttempt, PreflightFit, ProblemDetails, RoutingFeeEstimate,
+    SignedMsatString,
 };
 use tender_core::activity::SignedMsat;
 use tender_core::amount::Msat;
@@ -366,6 +367,94 @@ fn payments() -> Vec<Payment> {
         3,
     );
     payments
+}
+
+fn preflights() -> Vec<PaymentPreflight> {
+    let fits = PaymentPreflight {
+        payment_hash: hash("22"),
+        description: "coffee".to_string(),
+        expires_at: Some("2026-12-28T12:00:00Z".to_string()),
+        attempt: PreflightAttempt::First,
+        amount_msat: Some(msat(50_000)),
+        limit_msat: Some(msat(1_000_000)),
+        fit: Some(PreflightFit::Fits),
+        max_fee_msat: Some(msat(50_500)),
+    };
+    let preflights = vec![
+        fits.clone(),
+        PaymentPreflight {
+            attempt: PreflightAttempt::Again,
+            limit_msat: Some(msat(60_000)),
+            fit: Some(PreflightFit::OverWithFee),
+            ..fits.clone()
+        },
+        PaymentPreflight {
+            description: String::new(),
+            expires_at: None,
+            amount_msat: None,
+            fit: None,
+            max_fee_msat: None,
+            ..fits.clone()
+        },
+        PaymentPreflight {
+            limit_msat: None,
+            fit: None,
+            ..fits
+        },
+    ];
+    covers(
+        &preflights,
+        |preflight| match preflight.attempt {
+            PreflightAttempt::Again => 0,
+            PreflightAttempt::First => 1,
+        },
+        2,
+    );
+    covers(
+        &preflights,
+        |preflight| match preflight.fit {
+            None => 0,
+            Some(PreflightFit::Fits) => 1,
+            Some(PreflightFit::OverWithFee) => 2,
+        },
+        3,
+    );
+    preflights
+}
+
+fn estimates() -> Vec<RoutingFeeEstimate> {
+    let max_fee_msat = msat(50_500);
+    let estimates = vec![
+        RoutingFeeEstimate::Estimated {
+            fee_msat: msat(0),
+            max_fee_msat,
+        },
+        RoutingFeeEstimate::Estimated {
+            fee_msat: msat(1_000),
+            max_fee_msat,
+        },
+        RoutingFeeEstimate::NoSnapshot { max_fee_msat },
+        RoutingFeeEstimate::NoUsableChannel { max_fee_msat },
+        RoutingFeeEstimate::RouteNotFound {
+            limit_msat: Some(msat(60_000)),
+            max_fee_msat,
+        },
+        RoutingFeeEstimate::RouteNotFound {
+            limit_msat: None,
+            max_fee_msat,
+        },
+    ];
+    covers(
+        &estimates,
+        |estimate| match estimate {
+            RoutingFeeEstimate::Estimated { .. } => 0,
+            RoutingFeeEstimate::NoSnapshot { .. } => 1,
+            RoutingFeeEstimate::NoUsableChannel { .. } => 2,
+            RoutingFeeEstimate::RouteNotFound { .. } => 3,
+        },
+        4,
+    );
+    estimates
 }
 
 fn signed(amount: i128) -> SignedMsatString {
@@ -1222,7 +1311,7 @@ fn vectors() -> Value {
         body.as_bytes(),
     );
     let code = [0x42; 32];
-    let config = Config::new(8080, &[]).unwrap();
+    let config = Config::new(8080, false, &[]).unwrap();
     // The id `mac`'s own test pins.
     let id = "f1dfa5e09e5c1089be927973f2336d3eb19ef6274020e664431d2ba9b2175e06";
     assert_eq!(
@@ -1251,6 +1340,7 @@ fn the_pages_fixtures_are_what_tender_api_serializes() {
     json_fixture("address", &address());
     json_fixture("balance", &balances());
     json_fixture("channels", &channels());
+    json_fixture("estimate", &estimates());
     json_fixture("events", &events());
     json_fixture("invalid", &invalids());
     json_fixture("invoices", &invoices());
@@ -1262,6 +1352,7 @@ fn the_pages_fixtures_are_what_tender_api_serializes() {
         },
     );
     json_fixture("payments", &payments());
+    json_fixture("preflight", &preflights());
     json_fixture("vectors", &vectors());
     let names = EVENT_NAMES
         .iter()

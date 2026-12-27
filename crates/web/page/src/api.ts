@@ -17,8 +17,9 @@ export interface Deps {
   readonly sleep: (millis: number) => Promise<void>;
 }
 
-/** A session the exchange opened: its bearer token, and the key its answers are signed under. */
+/** A session the exchange opened: its bearer token, the key its answers are signed under, and whether the bridge forwards its sends. */
 export interface Session {
+  readonly canSend: boolean;
   readonly token: string;
   readonly key: CryptoKey;
 }
@@ -149,25 +150,31 @@ function daemonFailure(answer: Answer): Problem | null {
     : null;
 }
 
+const CAN_SEND = "tender-web.can-send";
 const TOKEN = "tender-web.token";
 const KEY = "tender-web.key";
 
-/** Keeps `token` and the response key's hex in `store`, for a reload of the tab. */
-export function keep(store: Store, token: string, key: string): void {
+/** Keeps `token`, the response key's hex and `canSend` in `store`, for a reload of the tab. */
+export function keep(store: Store, token: string, key: string, canSend: boolean): void {
+  store.setItem(CAN_SEND, String(canSend));
   store.setItem(TOKEN, token);
   store.setItem(KEY, key);
 }
 
 export function forget(store: Store): void {
+  store.removeItem(CAN_SEND);
   store.removeItem(TOKEN);
   store.removeItem(KEY);
 }
 
 /** The session `store` holds, if it holds a whole one. */
 export async function kept(store: Store, subtle: SubtleCrypto): Promise<Session | null> {
+  const canSend = store.getItem(CAN_SEND);
   const token = store.getItem(TOKEN);
   const key = unhex(store.getItem(KEY) ?? "", 32);
-  return token === null || unhex(token, 32) === null || key === null ? null : { token, key: await hmacKey(subtle, key) };
+  return (canSend !== "false" && canSend !== "true") || token === null || unhex(token, 32) === null || key === null
+    ? null
+    : { canSend: canSend === "true", token, key: await hmacKey(subtle, key) };
 }
 
 /**

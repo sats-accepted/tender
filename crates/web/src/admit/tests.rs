@@ -29,7 +29,11 @@ const ISSUED: [u8; 32] = [0x77; 32];
 const HASH: &str = "abababababababababababababababababababababababababababababababab";
 
 fn config() -> Config {
-    Config::new(PORT, ASSETS).unwrap()
+    config_allowing(false)
+}
+
+fn config_allowing(allow_send: bool) -> Config {
+    Config::new(PORT, allow_send, ASSETS).unwrap()
 }
 
 fn hash() -> String {
@@ -63,10 +67,10 @@ fn run() -> Run {
             .unwrap()
             .code,
     );
-    credentials.exchange(&first, now, Fresh([3; 32]), Fresh([4; 32]));
-    credentials.exchange(&first, now, Fresh([5; 32]), Fresh([6; 32]));
+    credentials.exchange(&config(), &first, now, Fresh([3; 32]), Fresh([4; 32]));
+    credentials.exchange(&config(), &first, now, Fresh([5; 32]), Fresh([6; 32]));
     let Exchanged::Opened { .. } =
-        credentials.exchange(&second, now, Fresh([0xab; 32]), Fresh([8; 32]))
+        credentials.exchange(&config(), &second, now, Fresh([0xab; 32]), Fresh([8; 32]))
     else {
         panic!("not opened");
     };
@@ -197,8 +201,14 @@ fn port_80_is_refused_and_0_lets_the_system_pick() {
         "eighty".parse::<Port>(),
         Err(PortError::NotAPort { .. })
     ));
-    assert!(matches!(Config::new(80, ASSETS), Err(PortError::Default)));
-    assert!(matches!(Config::new(0, ASSETS), Err(PortError::Unbound)));
+    assert!(matches!(
+        Config::new(80, false, ASSETS),
+        Err(PortError::Default)
+    ));
+    assert!(matches!(
+        Config::new(0, false, ASSETS),
+        Err(PortError::Unbound)
+    ));
 }
 
 #[test]
@@ -389,8 +399,13 @@ fn a_stream_admitted_before_its_session_closes_can_tell_it_closed() {
     };
     assert!(run.credentials.is_open(session));
     let second = link_id(&config(), &Code::new([2; 32]));
-    run.credentials
-        .exchange(&second, run.now, Fresh([10; 32]), Fresh([11; 32]));
+    run.credentials.exchange(
+        &config(),
+        &second,
+        run.now,
+        Fresh([10; 32]),
+        Fresh([11; 32]),
+    );
     assert!(!run.credentials.is_open(session));
 }
 
@@ -646,7 +661,7 @@ fn row_6_matches_the_bridges_routes_before_the_pages_files() {
         },
     ];
     let mut run = run();
-    let config = Config::new(PORT, SHADOWING).unwrap();
+    let config = Config::new(PORT, false, SHADOWING).unwrap();
     let mut admit_with = |req: Req| admit(&req.parts(), &mut run.credentials, &config, run.now);
     assert!(matches!(
         admit_with(Req::new(Method::GET, "/api/node")),
@@ -735,6 +750,90 @@ fn a_ticket_past_30_s_is_refused() {
     let req = events(&run);
     run.now += Duration::from_secs(30);
     assert_eq!(refused(&mut run, &req), (Refusal::Unauthorized, false));
+}
+
+const SENDS: [(&str, &str); 3] = [
+    ("/api/payments", "/payments"),
+    ("/api/payments/estimate-fee", "/payments/estimate-fee"),
+    ("/api/payments/preflight", "/payments/preflight"),
+];
+
+fn send_request(run: &Run, target: &str) -> Req {
+    api_post(run, target).with("content-type", "application/json")
+}
+
+#[test]
+fn without_allow_send_no_route_of_a_send_exists_for_any_method() {
+    let mut run = run();
+    for (target, _) in SENDS {
+        for req in [
+            send_request(&run, target),
+            api_get(&run, target),
+            send_request(&run, target).without("authorization"),
+        ] {
+            assert_eq!(
+                refused(&mut run, &req),
+                (Refusal::NotFound, false),
+                "{req:?}"
+            );
+        }
+        let preflight = Req::new(Method::OPTIONS, target).with("origin", ORIGIN_VALUE);
+        assert_eq!(
+            refused(&mut run, &preflight),
+            (Refusal::Preflight { allow: "" }, false),
+            "{target}"
+        );
+    }
+}
+
+#[test]
+fn with_allow_send_a_route_of_a_send_takes_a_sessions_json_post_alone() {
+    let mut run = run();
+    let config = config_allowing(true);
+    let mut admit_with = |req: &Req| admit(&req.parts(), &mut run.credentials, &config, run.now);
+    let token = bearer_of(&run.token);
+    let post = |target: &str| {
+        Req::new(Method::POST, target)
+            .with("origin", ORIGIN_VALUE)
+            .with("authorization", &token)
+            .with("tender-nonce", NONCE_HEX)
+            .with("content-type", "application/json")
+    };
+    for (target, daemon) in SENDS {
+        let Admission::Forward { route, .. } = admit_with(&post(target)) else {
+            panic!("{target} was not forwarded");
+        };
+        assert_eq!(
+            (route.method(), route.daemon_path(), route.takes_body()),
+            (Method::POST, daemon.to_string(), true)
+        );
+        for (req, want) in [
+            (post(target).without("authorization"), Refusal::Unauthorized),
+            (
+                post(target).set("authorization", &bearer_of(&Token::new([0xee; 32]))),
+                Refusal::Unauthorized,
+            ),
+            (
+                post(target).set("origin", "http://127.0.0.1:1"),
+                Refusal::WrongOrigin,
+            ),
+            (post(target).without("origin"), Refusal::NoOrigin),
+            (
+                post(target).set("content-type", "text/plain"),
+                Refusal::NotJson,
+            ),
+            (post(&format!("{target}?x=1")), Refusal::NotFound),
+            (
+                Req::new(Method::GET, target).with("authorization", &token),
+                Refusal::MethodNotAllowed { allow: "POST" },
+            ),
+        ] {
+            let Admission::Refuse { refusal, .. } = admit_with(&req) else {
+                panic!("admitted: {req:?}");
+            };
+            assert_eq!(refusal, want, "{req:?}");
+        }
+    }
 }
 
 #[test]
@@ -996,38 +1095,53 @@ enum Kind {
     Asset,
     Balance,
     Channels,
+    EstimateRoutingFee,
     Events,
     Exchange,
     Invoice,
     Invoices,
+    NewPayment,
     Node,
     Page,
     Payment,
+    PreflightSend,
     Ticket,
 }
 
 impl Kind {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 16] = [
         Self::Activity,
         Self::Addresses,
         Self::Asset,
         Self::Balance,
         Self::Channels,
+        Self::EstimateRoutingFee,
         Self::Events,
         Self::Exchange,
         Self::Invoice,
         Self::Invoices,
+        Self::NewPayment,
         Self::Node,
         Self::Page,
         Self::Payment,
+        Self::PreflightSend,
         Self::Ticket,
     ];
 
-    fn post(self) -> bool {
+    /// Whether it exists only with `--allow-send`.
+    fn sends(self) -> bool {
         matches!(
             self,
-            Self::Addresses | Self::Exchange | Self::Invoices | Self::Ticket
+            Self::EstimateRoutingFee | Self::NewPayment | Self::PreflightSend
         )
+    }
+
+    fn post(self) -> bool {
+        self.sends()
+            || matches!(
+                self,
+                Self::Addresses | Self::Exchange | Self::Invoices | Self::Ticket
+            )
     }
 
     fn bearer(self) -> bool {
@@ -1042,7 +1156,7 @@ impl Kind {
     }
 
     fn json(self) -> bool {
-        matches!(self, Self::Exchange | Self::Invoices)
+        self.sends() || matches!(self, Self::Exchange | Self::Invoices)
     }
 
     fn allow(self) -> &'static str {
@@ -1061,10 +1175,13 @@ impl Kind {
             Self::Asset | Self::Events | Self::Exchange | Self::Page | Self::Ticket => None,
             Self::Balance => Some("/balance".to_string()),
             Self::Channels => Some("/channels".to_string()),
+            Self::EstimateRoutingFee => Some("/payments/estimate-fee".to_string()),
             Self::Invoice => Some(format!("/invoices/{}", hash())),
             Self::Invoices => Some("/invoices".to_string()),
+            Self::NewPayment => Some("/payments".to_string()),
             Self::Node => Some("/node".to_string()),
             Self::Payment => Some(format!("/payments/{}", hash())),
+            Self::PreflightSend => Some("/payments/preflight".to_string()),
         }
     }
 
@@ -1080,13 +1197,16 @@ impl Kind {
             Self::Asset => "/app.js".to_string(),
             Self::Balance => "/api/balance".to_string(),
             Self::Channels => "/api/channels".to_string(),
+            Self::EstimateRoutingFee => "/api/payments/estimate-fee".to_string(),
             Self::Events => format!("/api/events?ticket={}", run.ticket.expose_hex_for_test()),
             Self::Exchange => "/session".to_string(),
             Self::Invoice => format!("/api/invoices/{parameter}"),
             Self::Invoices => "/api/invoices".to_string(),
+            Self::NewPayment => "/api/payments".to_string(),
             Self::Node => "/api/node".to_string(),
             Self::Page => "/".to_string(),
             Self::Payment => format!("/api/payments/{parameter}"),
+            Self::PreflightSend => "/api/payments/preflight".to_string(),
             Self::Ticket => "/api/events/ticket".to_string(),
         }
     }
@@ -1101,6 +1221,7 @@ const ROWS: usize = 12;
 )]
 struct Case {
     kind: Kind,
+    allow_send: bool,
     broken: [bool; ROWS],
     origin_on_get: bool,
     /// 0: no `Sec-Fetch-Site`; 1: `same-origin`; 2: `none` with `navigate`.
@@ -1122,7 +1243,7 @@ fn case() -> impl Strategy<Value = Case> {
         prop::array::uniform12(prop::bool::weighted(0.15)),
         any::<bool>(),
         0_u8..3,
-        any::<[bool; 4]>(),
+        any::<[bool; 5]>(),
         prop::collection::vec((0_u8..4, 0_u8..4), 0..3),
     )
         .prop_map(
@@ -1131,11 +1252,12 @@ fn case() -> impl Strategy<Value = Case> {
                 broken,
                 origin_on_get,
                 site,
-                [closed_token, wrong_method, head, chunked],
+                [closed_token, wrong_method, head, chunked, allow_send],
                 extra,
             )| {
                 Case {
                     kind,
+                    allow_send,
                     broken,
                     origin_on_get,
                     site,
@@ -1176,6 +1298,11 @@ impl Case {
     /// Whether row 6 is broken by a path the bridge does not serve.
     fn unknown_path(&self) -> bool {
         self.broken(6) && !self.wrong_method
+    }
+
+    /// Whether its path is one the bridge does not serve without `--allow-send`.
+    fn gated(&self) -> bool {
+        self.kind.sends() && !self.allow_send && !self.unknown_path()
     }
 
     fn safe(&self) -> bool {
@@ -1263,6 +1390,7 @@ fn expected(case: &Case) -> Option<Refusal> {
     let kind = case.kind;
     let broken = |row: usize| case.broken(row);
     let page = !case.unknown_path() && matches!(kind, Kind::Page);
+    let unserved = case.unknown_path() || case.gated();
     let origin = broken(2) || (!broken(3) && (!case.safe() || case.origin_on_get));
     let none = !broken(4) && case.site == 2 && matches!(kind, Kind::Page);
     let body = broken(9) || broken(10);
@@ -1278,16 +1406,12 @@ fn expected(case: &Case) -> Option<Refusal> {
         (
             broken(5),
             Refusal::Preflight {
-                allow: if case.unknown_path() {
-                    ""
-                } else {
-                    kind.allow()
-                },
+                allow: if unserved { "" } else { kind.allow() },
             },
         ),
         (
-            broken(6),
-            if case.wrong_method {
+            broken(6) || case.gated(),
+            if case.wrong_method && !case.gated() {
                 Refusal::MethodNotAllowed {
                     allow: kind.allow(),
                 }
@@ -1328,7 +1452,8 @@ proptest! {
     ) {
         let mut run = run();
         let req = build(&case, &run);
-        let admission = admitted(&mut run, &req);
+        let config = config_allowing(case.allow_send);
+        let admission = admit(&req.parts(), &mut run.credentials, &config, run.now);
         match (expected(&case), admission) {
             (Some(want), Admission::Refuse { refusal, signing }) => {
                 prop_assert_eq!(refusal, want);

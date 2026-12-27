@@ -22,7 +22,7 @@ test("a Tender-Mac verifies against the bridge's own vector, and not once any pa
 
 async function client(bridge: FakeBridge): Promise<{ client: Client; store: MemoryStore; ends: string[] }> {
   const store = new MemoryStore();
-  keep(store, TOKEN, KEY);
+  keep(store, TOKEN, KEY, false);
   const made = new Client(bridge.deps(), store, await session());
   const ends: string[] = [];
   made.onEnd(() => ends.push("ended"));
@@ -62,7 +62,7 @@ test("the page's own abort does not end the session", async () => {
   const bridge = new FakeBridge(() => new DOMException("aborted", "AbortError"));
   const { client: made, store, ends } = await client(bridge);
   assert.deepEqual(await made.send("GET", "/api/balance"), { kind: "aborted" });
-  assert.equal(store.items.size, 2);
+  assert.equal(store.items.size, 3);
   assert.deepEqual(ends, []);
 });
 
@@ -110,7 +110,7 @@ test("a retired client's 401 forgets nothing and tells no one, as a newer sessio
   const { client: made, store, ends } = await client(bridge);
   const sent = made.send("GET", "/api/node");
   made.retire();
-  keep(store, "66".repeat(32), "77".repeat(32));
+  keep(store, "66".repeat(32), "77".repeat(32), false);
   assert.deepEqual(await sent, { kind: "ended" });
   assert.equal(store.getItem("tender-web.token"), "66".repeat(32));
   assert.deepEqual(ends, []);
@@ -139,7 +139,7 @@ test("a read that joins a retry while it sleeps is answered by the next request,
     },
   };
   const store = new MemoryStore();
-  keep(store, TOKEN, KEY);
+  keep(store, TOKEN, KEY, false);
   const made = new Client(deps, store, await session());
   const told: string[] = [];
   const first = made.read("/api/node", () => told.push("first"));
@@ -239,7 +239,7 @@ test("after a daemon restart, two paths retrying settle into one sleep each, and
     },
   };
   const store = new MemoryStore();
-  keep(store, TOKEN, KEY);
+  keep(store, TOKEN, KEY, false);
   const made = new Client(deps, store, await session());
   const paths = ["/api/node", "/api/balance"];
   let rereads = 0;

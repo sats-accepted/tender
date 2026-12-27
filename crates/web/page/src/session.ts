@@ -30,7 +30,9 @@ export type Exchanged =
   | { readonly kind: "unreachable" }
   | { readonly kind: "used" };
 
-function secrets(body: Uint8Array): { token: string; key: Uint8Array<ArrayBuffer>; keyHex: string } | null {
+function secrets(
+  body: Uint8Array,
+): { canSend: boolean; token: string; key: Uint8Array<ArrayBuffer>; keyHex: string } | null {
   let value: unknown;
   try {
     value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body));
@@ -40,10 +42,14 @@ function secrets(body: Uint8Array): { token: string; key: Uint8Array<ArrayBuffer
   if (typeof value !== "object" || value === null) {
     return null;
   }
-  const { token, key } = value as Readonly<Record<string, unknown>>;
+  const { can_send: canSend, token, key } = value as Readonly<Record<string, unknown>>;
   const keyBytes = typeof key === "string" ? unhex(key, 32) : null;
-  return typeof token === "string" && unhex(token, 32) !== null && typeof key === "string" && keyBytes !== null
-    ? { token, key: keyBytes, keyHex: key }
+  return typeof canSend === "boolean" &&
+    typeof token === "string" &&
+    unhex(token, 32) !== null &&
+    typeof key === "string" &&
+    keyBytes !== null
+    ? { canSend, token, key: keyBytes, keyHex: key }
     : null;
 }
 
@@ -97,7 +103,7 @@ export async function exchange(
   }
   return {
     kind: "opened",
-    session: { token: opened.token, key: await hmacKey(deps.subtle, opened.key) },
+    session: { canSend: opened.canSend, token: opened.token, key: await hmacKey(deps.subtle, opened.key) },
     keyHex: opened.keyHex,
   };
 }

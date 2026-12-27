@@ -579,7 +579,10 @@ are in spec 06.
 ### The web bridge
 
 - `tender web` serves a web page of the wallet, and the part of the API
-  the page uses, for the life of the command. It is a client of the
+  the page uses, for the life of the command. Bare, it reads and receives;
+  with `--allow-send` it also forwards a send, its preflight and its fee
+  estimate, and says on stderr at the start that its codes open sessions
+  that can send. It is a client of the
   daemon's socket, as every CLI command is; the daemon serves nothing else
   and holds no credential (Motivation). It starts whether or not the
   daemon runs.
@@ -608,8 +611,8 @@ are in spec 06.
     code's 32 bytes, as 64 lowercase hex digits, never the code itself.
     The bridge holds the id of its own origin alone, so an id a page at
     another port sends opens nothing, there or relayed. The bridge
-    answers with a session token and a response key, signed under the
-    code (below). The page takes a session only from an answer that
+    answers with a session token, a response key and `can_send`, whether
+    the run was given `--allow-send`, signed under the code (below). The page takes a session only from an answer that
     verifies, so a process that holds the port without the code or a
     live bridge's answer cannot give it one.
   - A code opens one session, once, within 60 s of being printed; one not
@@ -697,8 +700,12 @@ are in spec 06.
   `/api`: `GET /api/activity`, `/api/node`, `/api/balance`,
   `/api/channels`, `/api/invoices/{payment_hash}`,
   `/api/payments/{payment_hash}` and `/api/events`; `POST /api/invoices`
-  and `/api/addresses`. It never forwards a send, `/onchain-payments` or
-  `/openapi.json`; letting it send is a change to this section.
+  and `/api/addresses`; and, only with `--allow-send`, `POST /api/payments`,
+  `/api/payments/preflight` and `/api/payments/estimate-fee`, each a JSON
+  body under a session's token and a nonce. Without it those three paths
+  are answered as unserved paths (`404`, and `OPTIONS` gets `405` with an
+  empty `Allow`), never a `405` naming `POST`. It never forwards
+  `/onchain-payments` or `/openapi.json`.
   - It sends the method, the path, the `cursor` of `/api/activity` as it
     came, `Host: tenderd`, an `Accept` of its own
     for the route, and the body with its `Content-Type` where the route
@@ -742,7 +749,8 @@ are in spec 06.
     expanded stay expanded.
   - It holds its event stream only while it is visible, as a browser
     limits its connections to one server (Evidence).
-  - It pays nothing: no route of the bridge spends.
+  - It keeps `can_send` with its session, and offers no send where it is
+    false. What the bridge refuses, not what the page offers, is the limit.
 
   It knows the event names of the `tender` it was built with, so another
   event of a newer daemon reaches it only through those reads.
@@ -790,9 +798,9 @@ are in spec 06.
 - Runs are independent, each with its own port and credentials. Each tab
   takes a code. A tab the browser copies session storage into shares that
   session (Evidence).
-- stdout holds only the address and codes. stderr holds the codes' numbers, the sessions
-  opened and closed, and errors, which name the operation, the method, the
-  path without its query, and the cause. Nothing the bridge prints, or
+- stdout holds only the address and codes. stderr holds the `--allow-send`
+  startup warning when set, the codes' numbers, the sessions opened and
+  closed, and errors, which name the operation, the method, the path without its query, and the cause. Nothing the bridge prints, or
   errs with, holds a credential but the code's own line. A refusal prints
   nothing. What a client without a credential can make happen at will, a
   connection or a stream past its limit or an exchange whose body fails,
@@ -884,7 +892,7 @@ refuses to start (Evidence). The CLI needs only the socket's path: the one
 it is given, or else the network's default under `XDG_RUNTIME_DIR`, so a
 CLI given no path refuses the command unless it has both a network and
 that variable. `tender web` also takes the port it listens on, by default
-one the system picks.
+one the system picks, and `--allow-send` (off by default).
 
 The API can spend the wallet's funds. A client that can open the socket is
 trusted with everything the API does, as the user. The API never returns
@@ -921,22 +929,25 @@ failures in spec 06, Failure Modes.
 | A page of another origin sends a request to `tender web` | Refused (`403`, `401` or `405`) before the daemon sees it | Unaffected; nothing moved |
 | Another local user connects to `tender web`'s port | It is served the page's files; every API request is refused, as it holds no code | Unaffected; nothing moved |
 | Another local user reads the command lines of the user's processes | They hold the page's address at most, never a code | Unaffected; nothing moved |
-| Another local user reads a code from the user's terminal or a captured stdout, and uses it first | Its session reads the balance, channels and events and makes invoices and addresses, all of them the wallet's, until the user's page presents the code or the command ends; it cannot send. The terminal names the session it opened; the user's page says the code was already used, and presenting it closes that session | Unaffected; it cannot send |
+| Another local user reads a code from the user's terminal or a captured stdout, and uses it first | Its session reads the balance, channels and events and makes invoices and addresses, all of them the wallet's (and, with `--allow-send`, can send), until the user's page presents the code or the command ends. The terminal names the session it opened; the user's page says the code was already used, and presenting it closes that session | Unaffected without `--allow-send`; with `--allow-send`, that user can send all the wallet can send until the session closes |
 | A spent code is presented again: entered in a second tab, or by anyone who read it from scrollback or a captured stdout | The session it opened is closed and its page cleared; the terminal names it; Enter prints a new code. Whoever saw a spent code can do this for as long as the command runs | Unaffected; nothing moved |
 | A code is entered 60 s or more after it was printed, unused | The page says the code is not live; Enter in `tender web` prints another | Unaffected; nothing moved |
 | `tender web` stops while a page is open | The page ends its session, clears what it showed and says to run `tender web` again; the daemon goes on | Unaffected |
-| A tab of a `tender web` that has stopped is reloaded, or its address opened in a new tab, while another local user's process holds its port | That process serves the page and receives any code entered there, so a live run's code gives it that run's session; any address or invoice that page, or a tab sharing its session, shows is that process's. Only the page at an address a running `tender web` printed is the wallet's | A payment to what those pages showed is that user's |
+| A tab of a `tender web` that has stopped is reloaded, or its address opened in a new tab, while another local user's process holds its port | That process serves the page and receives any code entered there, so a live run's code gives it that run's session; any address or invoice that page, or a tab sharing its session, shows is that process's. Only the page at an address a running `tender web` printed is the wallet's | A payment to what those pages showed is that user's. Where the live run was given `--allow-send`, that user can send all the wallet can send |
 | A code of a new run is entered in a tab left open from a stopped one, whose port another local user's process holds | The tab binds its id to its own origin, so the new run refuses the id that process receives and relays, and it gets no session. The page says the code is not live, or `tender web` does not answer. A page that process served itself, as in the row above, is not the wallet's and takes the code itself | Unaffected; nothing moved |
 | The daemon restarts while a page is open | A read gets `502` and is retried every second, then the page reads everything again; a `POST` in flight is not retried, and the page says it may have been made; events in between are not replayed | Unaffected |
 | The daemon is not running while `tender web` is | The page shows `502` naming the socket, and retries its reads | Unaffected; nothing moved |
+| A send, preflight or estimate reaches `tender web` run without `--allow-send` | `404`; the daemon sees nothing | Unaffected; nothing moved |
+| The daemon's answer to a forwarded send is lost or not whole | `502` of type `/problems/web-daemon-failed`, signed: the send may have been made. Posting the invoice again answers `409` with its path if it is pending or succeeded | With the user, or with the payee once the send succeeds |
 | The port given to `tender web` is taken | `tender web` refuses to start, naming the port | Unaffected; nothing moved |
 
 ## Constraints
 
 - No client polls: a client waits on the event stream.
 - Only the daemon's own user reaches the API; through `tender web`, only a
-  holder of a code it printed, used within 60 s of printing, and never
-  to send.
+  holder of a code it printed, used within 60 s of printing, and to send
+  only where it was given `--allow-send`. A session that can send is bounded
+  by the wallet's balance and no smaller amount.
 - Amounts on the API are integer millisatoshis, never floats (AGENTS.md).
 
 ## Evidence

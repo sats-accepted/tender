@@ -67,9 +67,11 @@ const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 type Answer = Response<UnsyncBoxBody<Bytes, hyper::Error>>;
 type BoxError = Box<dyn Error + Send + Sync>;
 
-/// What `tender web` serves: its port, the daemon's socket and the page's files.
+/// What `tender web` serves: its port, the daemon's socket, the page's files, and whether a
+/// session may send.
 #[derive(Debug)]
 pub struct Options {
+    pub allow_send: bool,
     pub port: Port,
     pub socket: PathBuf,
     pub assets: &'static [Asset],
@@ -693,7 +695,8 @@ where
             return problem(&Problem::Internal, None);
         }
     };
-    let exchanged = locked(&state.credentials).exchange(&id, Instant::now(), token, key);
+    let exchanged =
+        locked(&state.credentials).exchange(&state.config, &id, Instant::now(), token, key);
     match exchanged {
         Exchanged::Opened { code, body, notice } => {
             state.note(notice);
@@ -1011,7 +1014,8 @@ where
         .await
         .map_err(|source| StartError::Bind { port, source })?;
     let address = listener.local_addr().map_err(StartError::LocalAddr)?;
-    let config = Config::new(address.port(), options.assets).map_err(StartError::Port)?;
+    let config = Config::new(address.port(), options.allow_send, options.assets)
+        .map_err(StartError::Port)?;
     let state = Arc::new(State {
         config,
         socket: options.socket,
@@ -1025,6 +1029,11 @@ where
     let refusal = too_many_connections();
     let mut stdout = terminal.stdout;
     let mut presses = presses(terminal.stdin);
+    if options.allow_send {
+        state.note(
+            "--allow-send: a code printed here opens a session that can send from the wallet",
+        );
+    }
     let mut reading = print_link(&state, &mut stdout);
     let mut accept_failing = false;
     let mut connections = JoinSet::new();

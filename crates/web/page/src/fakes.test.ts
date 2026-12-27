@@ -104,7 +104,7 @@ export const KEY = "11".repeat(32);
 export const TOKEN = "22".repeat(32);
 
 export async function session(): Promise<Session> {
-  return { token: TOKEN, key: await hmacKey(subtle, bytes(KEY)) };
+  return { canSend: false, token: TOKEN, key: await hmacKey(subtle, bytes(KEY)) };
 }
 
 /** Resolves once `ready` holds, polling, as the page's crypto settles off the microtask queue. */

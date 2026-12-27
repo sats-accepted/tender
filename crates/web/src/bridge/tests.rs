@@ -253,6 +253,10 @@ const PORT: u16 = 4321;
 /// A bridge's state with one open session, of token `[3; 32]` and key `[4; 32]`, from link 1
 /// of code `[1; 32]`.
 fn state(socket: PathBuf) -> (Arc<State<Captured>>, Captured) {
+    state_allowing(socket, false)
+}
+
+fn state_allowing(socket: PathBuf, allow_send: bool) -> (Arc<State<Captured>>, Captured) {
     let mut credentials = Credentials::new();
     let now = Instant::now();
     let printed = credentials
@@ -260,10 +264,10 @@ fn state(socket: PathBuf) -> (Arc<State<Captured>>, Captured) {
         .unwrap();
     let id = crate::credential::LinkId::from_hex(id_hex(PORT, [1; 32]).as_bytes()).unwrap();
     assert_eq!(printed.code, code());
-    credentials.exchange(&id, now, Fresh([3; 32]), Fresh([4; 32]));
+    credentials.exchange(&config(), &id, now, Fresh([3; 32]), Fresh([4; 32]));
     let stderr = Captured::default();
     let state = Arc::new(State {
-        config: config(),
+        config: Config::new(PORT, allow_send, ASSETS).unwrap(),
         socket,
         credentials: Mutex::new(credentials),
         streams: Mutex::new(Streams::default()),
@@ -275,7 +279,7 @@ fn state(socket: PathBuf) -> (Arc<State<Captured>>, Captured) {
 }
 
 fn config() -> Config {
-    Config::new(PORT, ASSETS).unwrap()
+    Config::new(PORT, false, ASSETS).unwrap()
 }
 
 fn token() -> Token {
@@ -1062,6 +1066,7 @@ async fn over_a_real_socket_it_prints_a_link_per_enter_and_serves_until_stopped(
     let (stdout, stderr) = (Captured::default(), Captured::default());
     let (stop, stopped) = oneshot::channel::<()>();
     let options = Options {
+        allow_send: false,
         port: "0".parse().unwrap(),
         socket: dir.socket(),
         assets: ASSETS,
@@ -1184,6 +1189,7 @@ async fn a_taken_port_refuses_the_start_naming_it() {
         stderr: Captured::default(),
     };
     let options = Options {
+        allow_send: false,
         port: port.to_string().parse().unwrap(),
         socket: dir.socket(),
         assets: ASSETS,
@@ -1217,6 +1223,7 @@ async fn stopping_with_a_stream_open_over_a_real_socket_returns_and_ends_it() {
     let stdout = Captured::default();
     let (stop, stopped) = oneshot::channel::<()>();
     let options = Options {
+        allow_send: false,
         port: "0".parse().unwrap(),
         socket: dir.socket(),
         assets: ASSETS,
@@ -1300,6 +1307,7 @@ async fn a_connection_that_sends_no_request_head_in_time_is_closed() {
     let dir = Dir::new("idle");
     let stdout = Captured::default();
     let options = Options {
+        allow_send: false,
         port: "0".parse().unwrap(),
         socket: dir.socket(),
         assets: ASSETS,
@@ -1334,6 +1342,7 @@ where
 {
     let (stop, stopped) = oneshot::channel::<()>();
     let options = Options {
+        allow_send: false,
         port: "0".parse().unwrap(),
         socket: dir.socket(),
         assets: ASSETS,
@@ -1683,4 +1692,109 @@ async fn past_the_stream_limit_a_stream_is_answered_503_unsigned_and_it_is_said_
     relayed.pop();
     let again = open_stream_with(&state, 0xf2).await.unwrap();
     assert_eq!(again.status(), StatusCode::OK);
+}
+
+const SENDS: [&str; 3] = [
+    "/api/payments",
+    "/api/payments/estimate-fee",
+    "/api/payments/preflight",
+];
+
+fn send_to(target: &str) -> Request<Full<Bytes>> {
+    api(Method::POST, target)
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from_static(br#"{"bolt11":"lnbcrt1"}"#)))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn without_allow_send_a_send_is_a_404_that_never_reaches_the_daemon() {
+    let dir = Dir::new("receive-only");
+    let daemon = Daemon::start(&dir.socket(), |_| json(StatusCode::OK, "{}"));
+    let (state, _) = state(dir.socket());
+    for target in SENDS {
+        let (answer, body) = handled(&state, send_to(target)).await;
+        assert_eq!(answer.status(), StatusCode::NOT_FOUND, "{target}");
+        assert_eq!(problem_type(&body), "/problems/web-not-found");
+        assert_eq!(header(&answer, "allow"), None);
+    }
+    assert!(daemon.seen().is_empty());
+}
+
+#[tokio::test]
+async fn with_allow_send_a_send_is_forwarded_and_its_409_signed_and_moved_under_api() {
+    let dir = Dir::new("send");
+    let daemon = Daemon::start(&dir.socket(), |_| Reply::Json {
+        status: StatusCode::CONFLICT,
+        location: Some(format!("/payments/{HASH}")),
+        body: br#"{"type":"/problems/payment-exists"}"#.to_vec(),
+    });
+    let (state, _) = state_allowing(dir.socket(), true);
+    for target in SENDS {
+        let (answer, body) = handled(&state, send_to(target)).await;
+        assert_eq!(answer.status(), StatusCode::CONFLICT, "{target}");
+        assert_eq!(
+            header(&answer, "location"),
+            Some(format!("/api/payments/{HASH}").as_str())
+        );
+        assert!(verifies(&answer, &body, SignedBy::Session(&session())));
+    }
+    let seen: Vec<(Method, String)> = daemon
+        .seen()
+        .iter()
+        .map(|seen| (seen.method.clone(), seen.target.clone()))
+        .collect();
+    assert_eq!(
+        seen,
+        ["/payments", "/payments/estimate-fee", "/payments/preflight"]
+            .map(|target| (Method::POST, target.to_string()))
+    );
+}
+
+#[tokio::test]
+async fn an_exchange_says_in_its_signed_answer_whether_the_session_may_send() {
+    for allow_send in [false, true] {
+        let dir = Dir::new(if allow_send { "can-send" } else { "cannot" });
+        let (state, _) = state_allowing(dir.socket(), allow_send);
+        locked(&state.credentials)
+            .print_link(&state.config, Instant::now(), Fresh([2; 32]))
+            .unwrap();
+        let (answer, body) = handled(&state, exchange_of([2; 32])).await;
+        assert_eq!(answer.status(), StatusCode::OK);
+        assert!(verifies(
+            &answer,
+            &body,
+            SignedBy::Code(&Code::new([2; 32]), &nonce())
+        ));
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["can_send"], allow_send);
+    }
+}
+
+#[tokio::test]
+async fn with_allow_send_the_start_says_the_bridge_can_send() {
+    let dir = Dir::new("warns");
+    let (stdout, stderr) = (Captured::default(), Captured::default());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let options = Options {
+        allow_send: true,
+        port: "0".parse().unwrap(),
+        socket: dir.socket(),
+        assets: ASSETS,
+    };
+    let terminal = Terminal {
+        stdin: io::empty(),
+        stdout: stdout.clone(),
+        stderr: stderr.clone(),
+    };
+    let served = tokio::spawn(serve(options, terminal, async {
+        let _ = stopped.await;
+    }));
+    lines(&stdout, 2).await;
+    assert_eq!(
+        stderr.text().lines().next(),
+        Some("--allow-send: a code printed here opens a session that can send from the wallet")
+    );
+    stop.send(()).unwrap();
+    served.await.unwrap().unwrap();
 }

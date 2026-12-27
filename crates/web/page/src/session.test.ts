@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { keep } from "./api.js";
+import { keep, kept } from "./api.js";
 import { FakeBridge, MemoryStore, bytes, fixture, problem } from "./fakes.test.js";
 import { codeOf, exchange, linkId } from "./session.js";
 
@@ -11,7 +11,7 @@ const subtle = globalThis.crypto.subtle;
 const { link } = fixture("vectors") as { link: { code: string; id: string; origin: string } };
 const NEW_TOKEN = "44".repeat(32);
 const NEW_KEY = "55".repeat(32);
-const OPENED = JSON.stringify({ token: NEW_TOKEN, key: NEW_KEY });
+const OPENED = JSON.stringify({ token: NEW_TOKEN, key: NEW_KEY, can_send: false });
 
 test("an entry is a code only as 64 lowercase hex digits, surrounding whitespace aside", () => {
   const code = "ab".repeat(32);
@@ -50,12 +50,34 @@ test("the exchange sends the id and never the code, and gives the session its si
   assert.equal(store.items.size, 0);
 });
 
+test("whether a session may send is what the signed exchange says, kept for a reload", async () => {
+  for (const canSend of [false, true]) {
+    const body = JSON.stringify({ token: NEW_TOKEN, key: NEW_KEY, can_send: canSend });
+    const store = new MemoryStore();
+    const exchanged = await exchange(new FakeBridge(() => ({ status: 200, body, signedBy: link.code })).deps(), store, link.origin, bytes(link.code));
+    assert.ok(exchanged.kind === "opened");
+    assert.equal(exchanged.session.canSend, canSend);
+    keep(store, exchanged.session.token, exchanged.keyHex, exchanged.session.canSend);
+    assert.equal((await kept(store, subtle))?.canSend, canSend);
+  }
+  for (const bad of [null, "1", "TRUE", ""]) {
+    const store = new MemoryStore();
+    keep(store, NEW_TOKEN, NEW_KEY, true);
+    if (bad === null) {
+      store.removeItem("tender-web.can-send");
+    } else {
+      store.setItem("tender-web.can-send", bad);
+    }
+    assert.equal(await kept(store, subtle), null);
+  }
+});
+
 test("a new code forgets the session a tab holds, and the exchange keeps none, opened or not", async () => {
   const store = new MemoryStore();
-  keep(store, "66".repeat(32), "77".repeat(32));
+  keep(store, "66".repeat(32), "77".repeat(32), true);
   await exchange(new FakeBridge(() => ({ status: 200, body: OPENED, signedBy: link.code })).deps(), store, link.origin, bytes(link.code));
   assert.equal(store.items.size, 0);
-  keep(store, "66".repeat(32), "77".repeat(32));
+  keep(store, "66".repeat(32), "77".repeat(32), true);
   await exchange(new FakeBridge(() => ({ status: 401, body: problem("/problems/web-link-unknown", 401) })).deps(), store, link.origin, bytes(link.code));
   assert.equal(store.items.size, 0);
 });
@@ -67,6 +89,8 @@ test("an answer that does not verify under the code opens nothing and says only 
     { status: 401, body: problem("/problems/web-link-unknown", 401) },
     { status: 401, body: problem("/problems/web-link-used", 401) },
     { status: 200, body: '{"token":"44"}', signedBy: link.code },
+    { status: 200, body: JSON.stringify({ token: NEW_TOKEN, key: NEW_KEY }), signedBy: link.code },
+    { status: 200, body: JSON.stringify({ token: NEW_TOKEN, key: NEW_KEY, can_send: "true" }), signedBy: link.code },
   ]) {
     const store = new MemoryStore();
     assert.deepEqual(await exchange(new FakeBridge(() => reply).deps(), store, link.origin, bytes(link.code)), { kind: "notLive" });

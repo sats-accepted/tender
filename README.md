@@ -38,8 +38,9 @@ it with mainnet funds.
 - `tender-cli`: `tender`, a command-line client of that API.
 - `tender-web`: `tender web`, a bridge on `127.0.0.1` that serves a web page
   of the wallet and admits its requests to the API. The page shows the
-  balance, channels and activity feed and makes invoices and addresses; it
-  has no send yet. The bridge forwards a send only with `--allow-send`. It is
+  balance, channels and activity feed and makes invoices and addresses. With
+  `--allow-send`, which alone makes the bridge forward a send, it also pays a
+  BOLT 11 invoice. It is
   TypeScript, in `crates/web/page`, compiled by `tsc` with no bundler and no npm.
 - `tender-api`: the API's wire types, shared by the daemon and the CLI.
 - `tender-regtest`: a regtest network in Docker, with an LSP, a payer and an RGS server.

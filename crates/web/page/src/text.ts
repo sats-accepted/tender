@@ -13,8 +13,10 @@ import type {
   Failure,
   InvoiceState,
   Msat,
+  PaymentPreflight,
   PaymentState,
   PendingPart,
+  RoutingFeeEstimate,
   SignedSplice,
   Timestamp,
 } from "./domain.js";
@@ -118,6 +120,36 @@ export function channel(open: Channel): readonly string[] {
     funding,
     ...(kind.length === 0 ? [] : [`${kind.join(", ")}.`]),
   ];
+}
+
+/** What the payer confirms of a checked send, a line each. */
+export function preflight(read: PaymentPreflight): readonly string[] {
+  const { quote } = read;
+  return [
+    quote === null ? "The invoice names no amount." : `Amount ${formatted(quote.amount)}.`,
+    ...(read.description === "" ? [] : [read.description]),
+    ...(read.expiresAt === null ? [] : [`Payable until ${time(read.expiresAt)}.`]),
+    ...(read.attempt === "again" ? ["An earlier send to this invoice failed; paying tries again."] : []),
+    ...(quote === null ? [] : [`Max fee ${formatted(quote.maxFee)}.`]),
+    ...(quote?.fit === "over_with_fee"
+      ? ["The amount fits what can be sent now only without the full routing-fee limit, so the payment may fail."]
+      : []),
+  ];
+}
+
+export function estimate(read: RoutingFeeEstimate): string {
+  switch (read.status) {
+    case "estimated":
+      return `Est. fee ${formatted(read.fee)}.`;
+    case "no_snapshot":
+      return "Est. fee not known: no gossip snapshot is applied yet.";
+    case "no_usable_channel":
+      return "Est. fee not known: no channel is usable.";
+    case "route_not_found":
+      return read.limit === null
+        ? "Est. fee not known: no route was found."
+        : `Est. fee not known: no route was found. One payment can carry at most ${formatted(read.limit)} now.`;
+  }
 }
 
 const KINDS: Record<ActivityKind["kind"], string> = {

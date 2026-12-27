@@ -37,7 +37,13 @@ export type Answer =
   | { readonly kind: "broken"; readonly error: DecodeError }
   | { readonly kind: "ended" }
   | { readonly kind: "ok"; readonly status: number; readonly body: unknown }
-  | { readonly kind: "problem"; readonly status: number; readonly problem: Problem };
+  | {
+      readonly kind: "problem";
+      readonly status: number;
+      readonly problem: Problem;
+      /** The payment hash the answer's `Location` names. */
+      readonly payment: string | null;
+    };
 
 /** The daemon could not be reached, and nothing was sent. */
 export const DAEMON_UNREACHABLE = "/problems/web-daemon-unreachable";
@@ -47,6 +53,7 @@ export const DAEMON_FAILED = "/problems/web-daemon-failed";
 export const RETRY_MILLIS = 1_000;
 
 const HEX = /^[0-9a-f]*$/;
+const PAYMENT_LOCATION = /^\/api\/payments\/([0-9a-f]{64})$/;
 
 export function hex(bytes: Uint8Array): string {
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
@@ -103,7 +110,7 @@ export function problem(value: unknown): Problem | null {
 }
 
 /** What a body that verified reads as: JSON, or a break of the contract. */
-export function parsed(status: number, body: Uint8Array): Answer {
+export function parsed(status: number, body: Uint8Array, location: string | null): Answer {
   let value: unknown;
   try {
     value = body.length === 0 ? null : JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body));
@@ -116,7 +123,7 @@ export function parsed(status: number, body: Uint8Array): Answer {
   const read = problem(value);
   return read === null
     ? { kind: "broken", error: new DecodeError("Malformed", `the body of a ${status} is not a problem`) }
-    : { kind: "problem", status, problem: read };
+    : { kind: "problem", status, problem: read, payment: PAYMENT_LOCATION.exec(location ?? "")?.[1] ?? null };
 }
 
 /** Whether a `POST` answered so may have been made: the daemon failed after it was sent. */
@@ -238,10 +245,13 @@ export class Client {
     let status: number;
     let mac: string | null;
     let bytes: Uint8Array;
+    // Tender-Mac does not cover Location: only the shape of a payment's path is taken from it.
+    let location: string | null;
     try {
       const response = await this.deps.fetch(path, init);
       status = response.status;
       mac = response.headers.get("tender-mac");
+      location = response.headers.get("location");
       bytes = new Uint8Array(await response.arrayBuffer());
     } catch (error) {
       if (error instanceof DOMException && error.name === "AbortError") {
@@ -254,7 +264,7 @@ export class Client {
       this.end();
       return { kind: "ended" };
     }
-    return parsed(status, bytes);
+    return parsed(status, bytes, location);
   }
 
   /**

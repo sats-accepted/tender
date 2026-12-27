@@ -42,6 +42,7 @@ export interface Reply {
   /** The key to sign under, as hex; none sends the answer unsigned. */
   readonly signedBy?: string;
   readonly mac?: string;
+  readonly location?: string;
 }
 
 const subtle = globalThis.crypto.subtle;
@@ -87,6 +88,9 @@ export class FakeBridge {
         const answered: Record<string, string> = { "content-type": "application/json" };
         if (signature !== null) {
           answered["tender-mac"] = signature;
+        }
+        if (reply.location !== undefined) {
+          answered["location"] = reply.location;
         }
         return new Response(reply.body === "" ? null : reply.body, { status: reply.status, headers: answered });
       },

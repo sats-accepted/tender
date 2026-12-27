@@ -86,6 +86,23 @@ test("every fixture tender-api serializes decodes", () => {
       { kind: "succeeded", fee: null },
     ],
   );
+  assert.deepEqual(
+    (fixture("preflight") as unknown[]).map(decode.preflight).map((read) => [read.attempt, read.limit, read.quote]),
+    [
+      ["first", 1_000_000n, { amount: 50_000n, maxFee: 50_500n, fit: "fits" }],
+      ["again", 60_000n, { amount: 50_000n, maxFee: 50_500n, fit: "over_with_fee" }],
+      ["first", 1_000_000n, null],
+      ["first", null, { amount: 50_000n, maxFee: 50_500n, fit: null }],
+    ],
+  );
+  assert.deepEqual((fixture("estimate") as unknown[]).map(decode.estimate), [
+    { status: "estimated", fee: 0n, maxFee: 50_500n },
+    { status: "estimated", fee: 1_000n, maxFee: 50_500n },
+    { status: "no_snapshot", maxFee: 50_500n },
+    { status: "no_usable_channel", maxFee: 50_500n },
+    { status: "route_not_found", limit: 60_000n, maxFee: 50_500n },
+    { status: "route_not_found", limit: null, maxFee: 50_500n },
+  ]);
   const events = (fixture("events") as { event: string; data: string }[]).map(({ event, data }) =>
     decode.streamEvent(event, data),
   );
@@ -127,6 +144,8 @@ const EVERY_KIND: Record<decode.DecodeKind, true> = {
   NotHex32: true,
   PaidMissingAmounts: true,
   PendingSumMismatch: true,
+  PreflightFitMismatch: true,
+  PreflightHalfQuote: true,
   QuotedWithoutWithheld: true,
   SucceededMissingFee: true,
   SyncedAt: true,
@@ -140,6 +159,7 @@ test("each invariant's fixture is refused with its own error", () => {
     address: decode.address,
     balance: decode.balance,
     channels: decode.channels,
+    estimate: decode.estimate,
     event: (value) => {
       const { event, data } = value as { event: string; data: string };
       return decode.streamEvent(event, data);
@@ -148,9 +168,10 @@ test("each invariant's fixture is refused with its own error", () => {
     made: decode.made,
     node: decode.node,
     payment: decode.payment,
+    preflight: decode.preflight,
   };
   const invalid = fixture("invalid") as { kind: decode.DecodeKind; decoder: string; value: unknown; field?: string }[];
-  assert.equal(invalid.length, 49);
+  assert.equal(invalid.length, 56);
   assert.deepEqual([...new Set(invalid.map(({ kind }) => kind))].sort(), Object.keys(EVERY_KIND).sort());
   for (const { kind, decoder, value, field } of invalid) {
     const run = decoders[decoder];

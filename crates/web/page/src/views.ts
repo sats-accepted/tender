@@ -5,6 +5,7 @@ import type { View } from "./activity.js";
 import { formatted } from "./amount.js";
 import type { ActivityEntry, Balance, Channel, Invoice, Msat, Payment } from "./domain.js";
 import { bars, encode } from "./qr.js";
+import type { Fields, Note, SendView } from "./send.js";
 import * as text from "./text.js";
 
 const SVG = "http://www.w3.org/2000/svg";
@@ -170,4 +171,112 @@ export function activity(view: View, nowMs: number, actions: ActivityActions): N
     ...(feed.next === null ? [] : [more]),
     ...(folded === null || folded.count === 0 ? [] : [el("p", text.checkpoint(folded))]),
   ];
+}
+
+export interface SendActions {
+  check(fields: Fields): void;
+  amount(typed: string): void;
+  back(): void;
+  pay(): void;
+}
+
+function input(name: string, numeric: boolean): HTMLInputElement {
+  const made = el("input");
+  made.name = name;
+  made.autocomplete = "off";
+  made.spellcheck = false;
+  if (numeric) {
+    made.inputMode = "numeric";
+  }
+  return made;
+}
+
+function button(label: string, type: "button" | "submit", press?: () => void): HTMLButtonElement {
+  const made = el("button", label);
+  made.type = type;
+  if (press !== undefined) {
+    made.addEventListener("click", press);
+  }
+  return made;
+}
+
+function submitted(made: HTMLFormElement, run: () => void): HTMLFormElement {
+  made.addEventListener("submit", (event) => {
+    event.preventDefault();
+    run();
+  });
+  return made;
+}
+
+function noted(note: Note | null): Child[] {
+  if (note === null) {
+    return [];
+  }
+  return note.payment === null
+    ? [note.message]
+    : [note.message, " ", link(`#/payments/${note.payment}`, "Show the payment")];
+}
+
+/**
+ * The send's steps. Each step's elements are made once and updated in place, so what was typed
+ * stays and an estimate that arrives never replaces the button under a press.
+ */
+export function sendForm(actions: SendActions): { readonly root: HTMLElement; show(view: SendView): void } {
+  const invoice = input("invoice", false);
+  const maxFee = input("max-fee", true);
+  const amount = input("amount", true);
+  const check = button("Check invoice", "submit");
+  const proceed = button("Continue", "submit");
+  const pay = button("Pay", "button", () => actions.pay());
+  const backFromAmount = button("Back", "button", () => actions.back());
+  const backFromConfirm = button("Back", "button", () => actions.back());
+  const enter = submitted(
+    el(
+      "form",
+      el("label", "BOLT 11 invoice ", invoice),
+      el("label", "Max routing fee, in sats (empty for the daemon's default) ", maxFee),
+      check,
+    ),
+    () => actions.check({ invoice: invoice.value, maxFee: maxFee.value }),
+  );
+  const quoted = el("section");
+  const amountForm = submitted(
+    el("form", el("label", "Amount, in sats ", amount), proceed, " ", backFromAmount),
+    () => actions.amount(amount.value),
+  );
+  const estimateLine = el("p");
+  const confirm = el("section", estimateLine, pay, " ", backFromConfirm);
+  const note = el("p");
+  note.setAttribute("role", "alert");
+  const steps = el("div");
+  let step: SendView["step"] | null = null;
+  return {
+    root: el("div", steps, note),
+    show: (view) => {
+      if (view.step !== step) {
+        step = view.step;
+        if (view.step === "enter") {
+          amount.value = "";
+          steps.replaceChildren(enter);
+        } else {
+          quoted.replaceChildren(...text.preflight(view.preflight).map((line) => el("p", line)));
+          steps.replaceChildren(quoted, view.step === "amount" ? amountForm : confirm);
+        }
+      }
+      note.replaceChildren(...noted(view.note));
+      switch (view.step) {
+        case "amount":
+          proceed.disabled = view.busy;
+          break;
+        case "confirm":
+          estimateLine.textContent = view.estimate;
+          pay.disabled = view.busy || view.unsure;
+          backFromConfirm.disabled = view.busy;
+          break;
+        case "enter":
+          check.disabled = view.busy;
+          break;
+      }
+    },
+  };
 }

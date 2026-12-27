@@ -44,6 +44,7 @@ const nodeLine = element("node");
 const statusLine = element("status");
 const banner = element("banner");
 const refresh = element("refresh");
+const sendLink = element("send");
 const content = element("content");
 
 interface Current {
@@ -87,6 +88,7 @@ function clear(): void {
   current?.client.retire();
   current?.page.leave();
   current = null;
+  sendLink.hidden = true;
   nodeLine.textContent = "";
   banner.textContent = "";
   content.replaceChildren();
@@ -145,8 +147,10 @@ function show(fragment: string): void {
   current.page.refresh();
 }
 
-function begin(client: Client): void {
+function begin(client: Client, canSend: boolean): void {
+  sendLink.hidden = !canSend;
   const shell: Shell = {
+    canSend,
     client,
     problem: (source, message) => {
       if (current?.client === client) {
@@ -250,7 +254,7 @@ async function take(entered: string): Promise<void> {
       break;
     case "opened":
       keep(sessionStorage, exchanged.session.token, exchanged.keyHex, exchanged.session.canSend);
-      begin(new Client(deps, sessionStorage, exchanged.session));
+      begin(new Client(deps, sessionStorage, exchanged.session), exchanged.session.canSend);
       break;
     case "unreachable":
       say(UNREACHABLE);
@@ -274,7 +278,7 @@ async function boot(): Promise<void> {
     say(NO_SESSION);
     ask();
   } else {
-    begin(new Client(deps, sessionStorage, session));
+    begin(new Client(deps, sessionStorage, session), session.canSend);
   }
 }
 

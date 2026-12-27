@@ -23,6 +23,12 @@ label {
   margin-bottom: 0.5rem;
 }
 
+input[name="invoice"] {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+}
+
 .copy {
   display: block;
   font-family: ui-monospace, monospace;

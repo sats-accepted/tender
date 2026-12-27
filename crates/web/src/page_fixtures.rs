@@ -1172,6 +1172,31 @@ fn invalid_payments() -> Vec<Value> {
     ]
 }
 
+fn invalid_sends() -> Vec<Value> {
+    let fits = json!(preflights().into_iter().next());
+    let preflight = |kind: &str, field: &str, value: Value| {
+        invalid(kind, "preflight", with(fits.clone(), |p| p[field] = value))
+    };
+    let estimated = json!(estimates().into_iter().next());
+    vec![
+        preflight("Malformed", "attempt", json!("third")),
+        preflight("NotHex32", "payment_hash", json!("ab")),
+        preflight("PreflightFitMismatch", "fit", Value::Null),
+        preflight("PreflightHalfQuote", "max_fee_msat", Value::Null),
+        invalid(
+            "Malformed",
+            "estimate",
+            with(estimated.clone(), |e| e["status"] = json!("guessed")),
+        ),
+        invalid(
+            "Malformed",
+            "estimate",
+            without(estimated.clone(), "fee_msat"),
+        ),
+        invalid("Malformed", "estimate", without(estimated, "max_fee_msat")),
+    ]
+}
+
 fn invalid_events() -> Vec<Value> {
     let removed = |field: &'static str| {
         move |data: &mut Value| {
@@ -1294,6 +1319,7 @@ fn invalids() -> Vec<Value> {
         invalid_invoices(),
         invalid_others(),
         invalid_payments(),
+        invalid_sends(),
     ]
     .concat()
 }

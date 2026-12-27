@@ -1,17 +1,21 @@
 // Spec 01, The web bridge: each route's page: what it reads, what makes it read again, and what
 // it shows. A page shows only what a signed read or request gave it.
 
-import { type Answer, type Client, type Problem, mayHaveBeenMade } from "./api.js";
+import type { Client } from "./api.js";
 import { MAX_SATS, type SatsRefusal, formatted } from "./amount.js";
 import { Feed } from "./activity.js";
 import * as decode from "./decode.js";
+import { outcome, said } from "./outcome.js";
 import type { Msat } from "./domain.js";
 import { type Refusal, invoiceRequest } from "./receive.js";
 import type { Route } from "./routes.js";
+import { SendFlow } from "./send.js";
 import * as text from "./text.js";
 import * as views from "./views.js";
 
 export interface Shell {
+  /** Whether the bridge forwards this session's sends. */
+  readonly canSend: boolean;
   readonly client: Client;
   /** Says what the last read of `source` came to while it is a failure; null once one succeeds. */
   problem(source: string, message: string | null): void;
@@ -26,44 +30,6 @@ export interface Page {
   named(path: string): void;
   /** Leaves the page: what its reads still in flight give is dropped. */
   leave(): void;
-}
-
-function said(problem: Problem): string {
-  return `${problem.title}: ${problem.detail}`;
-}
-
-/** What an answer came to: a value, something to say, or nothing, as a session's end says it. */
-type Outcome<T> =
-  | { readonly kind: "said"; readonly message: string }
-  | { readonly kind: "silent" }
-  | { readonly kind: "value"; readonly value: T };
-
-/** What `answer` gives through `decoder`; after a `POST`, a daemon failure may have made it. */
-function outcome<T>(answer: Answer, decoder: (value: unknown) => T, posted: boolean): Outcome<T> {
-  switch (answer.kind) {
-    case "aborted":
-    case "ended":
-      return { kind: "silent" };
-    case "broken":
-      return { kind: "said", message: answer.error.message };
-    case "ok":
-      try {
-        return { kind: "value", value: decoder(answer.body) };
-      } catch (error) {
-        if (!(error instanceof decode.DecodeError)) {
-          throw error;
-        }
-        return { kind: "said", message: error.message };
-      }
-    case "problem":
-      return {
-        kind: "said",
-        message:
-          posted && mayHaveBeenMade(answer.problem)
-            ? `${said(answer.problem)} The request may have been made.`
-            : said(answer.problem),
-      };
-  }
 }
 
 /** A read of `path`, its failure said as `source`'s. */
@@ -293,6 +259,34 @@ function address(container: HTMLElement, shell: Shell): Page {
   };
 }
 
+function send(container: HTMLElement, shell: Shell): Page {
+  const idle: Page = { refresh: () => undefined, named: () => undefined, leave: () => undefined };
+  if (!shell.canSend) {
+    container.replaceChildren(
+      views.el("h2", "Send"),
+      views.el("p", "Sending is disabled: run `tender web --allow-send` to enable it."),
+    );
+    return idle;
+  }
+  const form = views.sendForm({
+    check: (fields) => flow.check(fields),
+    amount: (typed) => flow.amount(typed),
+    back: () => flow.back(),
+    pay: () => void flow.pay(),
+  });
+  const flow: SendFlow = new SendFlow({
+    post: (path, body) => shell.client.send("POST", path, body),
+    show: (view) => form.show(view),
+    paid: (hash) => {
+      location.hash = `#/payments/${hash}`;
+    },
+    failed: (error) => failed(shell, error),
+  });
+  container.replaceChildren(views.el("h2", "Send"), form.root);
+  flow.back();
+  return { ...idle, leave: () => flow.leave() };
+}
+
 export async function node(shell: Shell): Promise<string | null> {
   const read = await get(shell, "/api/node", decode.node);
   return read === null ? null : `Node ${read.id}`;
@@ -353,6 +347,8 @@ export function page(route: Route, container: HTMLElement, shell: Shell): Page {
       );
     case "receive":
       return receive(container, shell);
+    case "send":
+      return send(container, shell);
     case "unknown":
       container.replaceChildren(views.el("h2", "No such page"), views.el("p", "The page has nothing at this address."));
       return { refresh: () => undefined, named: () => undefined, leave: () => undefined };

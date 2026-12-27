@@ -10,6 +10,7 @@ export type Route =
   | { readonly kind: "invoice"; readonly hash: string }
   | { readonly kind: "payment"; readonly hash: string }
   | { readonly kind: "receive" }
+  | { readonly kind: "send" }
   | { readonly kind: "unknown"; readonly fragment: string };
 
 const PLAIN = new Map<string, Route>([
@@ -21,6 +22,7 @@ const PLAIN = new Map<string, Route>([
   ["#/balance", { kind: "balance" }],
   ["#/channels", { kind: "channels" }],
   ["#/receive", { kind: "receive" }],
+  ["#/send", { kind: "send" }],
 ]);
 
 /** The route a fragment names. */

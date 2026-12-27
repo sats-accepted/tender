@@ -141,6 +141,33 @@ export interface Payment {
   readonly state: PaymentState;
 }
 
+export type PreflightAttempt = "again" | "first";
+export type PreflightFit = "fits" | "over_with_fee";
+
+/** What a checked send would pay; `fit` is null while no channel is usable. */
+export interface PreflightQuote {
+  readonly amount: Msat;
+  readonly maxFee: Msat;
+  readonly fit: PreflightFit | null;
+}
+
+export interface PaymentPreflight {
+  readonly paymentHash: string;
+  readonly description: string;
+  readonly expiresAt: Timestamp | null;
+  readonly attempt: PreflightAttempt;
+  /** The most one payment can carry now, routing fees included; null while no channel is usable. */
+  readonly limit: Msat | null;
+  /** Null for an invoice that names no amount, checked without one. */
+  readonly quote: PreflightQuote | null;
+}
+
+export type RoutingFeeEstimate =
+  | { readonly status: "estimated"; readonly fee: Msat; readonly maxFee: Msat }
+  | { readonly status: "no_snapshot"; readonly maxFee: Msat }
+  | { readonly status: "no_usable_channel"; readonly maxFee: Msat }
+  | { readonly status: "route_not_found"; readonly limit: Msat | null; readonly maxFee: Msat };
+
 export type HeldPart =
   | {
       readonly reason: "fee_over_limit";

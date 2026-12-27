@@ -30,8 +30,13 @@ import type {
   OnchainPaymentState,
   Outpoint,
   Payment,
+  PaymentPreflight,
   PaymentState,
   PendingPart,
+  PreflightAttempt,
+  PreflightFit,
+  PreflightQuote,
+  RoutingFeeEstimate,
   SatPerVb,
   SharePercent,
   SignedMsat,
@@ -70,6 +75,8 @@ export type DecodeKind =
   | "NotHex32"
   | "PaidMissingAmounts"
   | "PendingSumMismatch"
+  | "PreflightFitMismatch"
+  | "PreflightHalfQuote"
   | "QuotedWithoutWithheld"
   | "SucceededMissingFee"
   | "SyncedAt"
@@ -564,6 +571,62 @@ export function payment(value: unknown): Payment {
       throw malformed(`${at}.state`, "a payment state");
   }
   return { paymentHash: hash, amount: optional(fields, "amount_msat", msat, at), state };
+}
+
+const preflightAttempt = (value: unknown, at: string): PreflightAttempt =>
+  oneOf<PreflightAttempt>(["again", "first"], "a preflight attempt")(value, at);
+const preflightFit = (value: unknown, at: string): PreflightFit =>
+  oneOf<PreflightFit>(["fits", "over_with_fee"], "a preflight fit")(value, at);
+
+export function preflight(value: unknown): PaymentPreflight {
+  const at = "preflight";
+  const fields = object(value, at);
+  const paymentHash = hex32(present(fields, "payment_hash", at), `${at}.payment_hash`);
+  const amount = optional(fields, "amount_msat", msat, at);
+  const maxFee = optional(fields, "max_fee_msat", msat, at);
+  const limit = optional(fields, "limit_msat", msat, at);
+  const fit = optional(fields, "fit", preflightFit, at);
+  if ((fit !== null) !== (amount !== null && limit !== null)) {
+    throw new DecodeError(
+      "PreflightFitMismatch",
+      `preflight of ${paymentHash} must name a fit exactly when it names an amount and a limit`,
+    );
+  }
+  let quote: PreflightQuote | null = null;
+  if (amount !== null && maxFee !== null) {
+    quote = { amount, maxFee, fit };
+  } else if (amount !== null || maxFee !== null) {
+    throw new DecodeError(
+      "PreflightHalfQuote",
+      `preflight of ${paymentHash} names amount_msat or max_fee_msat without the other`,
+    );
+  }
+  return {
+    paymentHash,
+    description: string(present(fields, "description", at), `${at}.description`),
+    expiresAt: optional(fields, "expires_at", time, at),
+    attempt: preflightAttempt(present(fields, "attempt", at), `${at}.attempt`),
+    limit,
+    quote,
+  };
+}
+
+export function estimate(value: unknown): RoutingFeeEstimate {
+  const at = "estimate";
+  const fields = object(value, at);
+  const maxFee = msat(present(fields, "max_fee_msat", at), `${at}.max_fee_msat`);
+  const status = string(present(fields, "status", at), `${at}.status`);
+  switch (status) {
+    case "estimated":
+      return { status, fee: msat(present(fields, "fee_msat", at), `${at}.fee_msat`), maxFee };
+    case "no_snapshot":
+    case "no_usable_channel":
+      return { status, maxFee };
+    case "route_not_found":
+      return { status, limit: optional(fields, "limit_msat", msat, at), maxFee };
+    default:
+      throw malformed(`${at}.status`, "a status of a fee estimate");
+  }
 }
 
 function heldPart(value: unknown, at: string): HeldPart {

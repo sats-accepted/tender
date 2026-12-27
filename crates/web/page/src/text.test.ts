@@ -279,3 +279,32 @@ test("a checkpoint says how many entries it folded, their sum and where the feed
     "50 older entries folded, -7 sat in all. The feed began from 2 sat.",
   );
 });
+
+test("a preflight's lines name the retry, the fee limit and an amount that fits only without it", () => {
+  const [fits, over, amountless, unusable] = (fixture("preflight") as unknown[]).map(decode.preflight);
+  assert.ok(fits && over && amountless && unusable);
+  assert.deepEqual(text.preflight(fits), [
+    "Amount 50 sat.",
+    "coffee",
+    "Payable until 2026-12-28T12:00:00Z.",
+    "Max fee 50.5 sat.",
+  ]);
+  assert.deepEqual(text.preflight(over).slice(3), [
+    "An earlier send to this invoice failed; paying tries again.",
+    "Max fee 50.5 sat.",
+    "The amount fits what can be sent now only without the full routing-fee limit, so the payment may fail.",
+  ]);
+  assert.deepEqual(text.preflight(amountless), ["The invoice names no amount."]);
+  assert.equal(text.preflight(unusable).at(-1), "Max fee 50.5 sat.");
+});
+
+test("every estimate has its line, a free route's included", () => {
+  assert.deepEqual((fixture("estimate") as unknown[]).map(decode.estimate).map(text.estimate), [
+    "Est. fee 0 sat.",
+    "Est. fee 1 sat.",
+    "Est. fee not known: no gossip snapshot is applied yet.",
+    "Est. fee not known: no channel is usable.",
+    "Est. fee not known: no route was found. One payment can carry at most 60 sat now.",
+    "Est. fee not known: no route was found.",
+  ]);
+});

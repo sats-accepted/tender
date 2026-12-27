@@ -9,8 +9,8 @@ const HASH = "ab".repeat(32);
 
 test("each route's fragment names it, and no fragment is the balance", () => {
   assert.deepEqual(
-    ["", "#", "#/", "#/balance", "#/receive", "#/address", "#/channels", "#/activity"].map((fragment) => route(fragment).kind),
-    ["balance", "balance", "balance", "balance", "receive", "address", "channels", "activity"],
+    ["", "#", "#/", "#/balance", "#/receive", "#/address", "#/channels", "#/activity", "#/send"].map((fragment) => route(fragment).kind),
+    ["balance", "balance", "balance", "balance", "receive", "address", "channels", "activity", "send"],
   );
   assert.deepEqual(route(`#/invoices/${HASH}`), { kind: "invoice", hash: HASH });
   assert.deepEqual(route(`#/payments/${HASH}`), { kind: "payment", hash: HASH });

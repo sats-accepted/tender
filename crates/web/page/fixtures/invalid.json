@@ -2166,5 +2166,86 @@
       "payment_hash": "2222222222222222222222222222222222222222222222222222222222222222",
       "state": "pending"
     }
+  },
+  {
+    "decoder": "preflight",
+    "kind": "Malformed",
+    "value": {
+      "amount_msat": "50000",
+      "attempt": "third",
+      "description": "coffee",
+      "expires_at": "2026-12-28T12:00:00Z",
+      "fit": "fits",
+      "limit_msat": "1000000",
+      "max_fee_msat": "50500",
+      "payment_hash": "2222222222222222222222222222222222222222222222222222222222222222"
+    }
+  },
+  {
+    "decoder": "preflight",
+    "kind": "NotHex32",
+    "value": {
+      "amount_msat": "50000",
+      "attempt": "first",
+      "description": "coffee",
+      "expires_at": "2026-12-28T12:00:00Z",
+      "fit": "fits",
+      "limit_msat": "1000000",
+      "max_fee_msat": "50500",
+      "payment_hash": "ab"
+    }
+  },
+  {
+    "decoder": "preflight",
+    "kind": "PreflightFitMismatch",
+    "value": {
+      "amount_msat": "50000",
+      "attempt": "first",
+      "description": "coffee",
+      "expires_at": "2026-12-28T12:00:00Z",
+      "fit": null,
+      "limit_msat": "1000000",
+      "max_fee_msat": "50500",
+      "payment_hash": "2222222222222222222222222222222222222222222222222222222222222222"
+    }
+  },
+  {
+    "decoder": "preflight",
+    "kind": "PreflightHalfQuote",
+    "value": {
+      "amount_msat": "50000",
+      "attempt": "first",
+      "description": "coffee",
+      "expires_at": "2026-12-28T12:00:00Z",
+      "fit": "fits",
+      "limit_msat": "1000000",
+      "max_fee_msat": null,
+      "payment_hash": "2222222222222222222222222222222222222222222222222222222222222222"
+    }
+  },
+  {
+    "decoder": "estimate",
+    "kind": "Malformed",
+    "value": {
+      "fee_msat": "0",
+      "max_fee_msat": "50500",
+      "status": "guessed"
+    }
+  },
+  {
+    "decoder": "estimate",
+    "kind": "Malformed",
+    "value": {
+      "max_fee_msat": "50500",
+      "status": "estimated"
+    }
+  },
+  {
+    "decoder": "estimate",
+    "kind": "Malformed",
+    "value": {
+      "fee_msat": "0",
+      "status": "estimated"
+    }
   }
 ]

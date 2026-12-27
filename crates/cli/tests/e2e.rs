@@ -15,7 +15,8 @@
 //! with the estimate and the limit. With the LSP gone and a payment past its expiry, the wallet's
 //! own close reaches the chain, paid for by the coins it has or by a deposit made after a restart.
 //! An LSP withholding more than it quoted is not driven. Through `tender web`, a page's session
-//! receives, and its code presented again closes it; no route of the bridge sends.
+//! receives, and its code presented again closes it; no route of its bridge sends unless it was
+//! started with `--allow-send`, where a session checks, estimates and makes a send once.
 
 use std::cell::Cell;
 use std::collections::{BTreeSet, VecDeque};
@@ -2528,6 +2529,7 @@ struct Code([u8; 32]);
 
 /// A session the bridge opened: its token, as hex, and its response key.
 struct Session {
+    can_send: bool,
     key: [u8; 32],
     token: String,
 }
@@ -2568,6 +2570,7 @@ impl<'a> Asked<'a> {
 /// The bridge's answer to a request, with the nonce the request carried.
 struct Answered {
     body: Bytes,
+    location: Option<String>,
     mac: Option<String>,
     nonce: [u8; 16],
     status: StatusCode,
@@ -2601,12 +2604,13 @@ impl Answered {
 }
 
 impl Web {
-    /// Starts `tender web --port 0` on `wallet`'s daemon, logging to `log`, and reads the code
-    /// it prints first.
-    fn start(wallet: &Wallet, log: &Path) -> Result<(Self, Code), Box<dyn Error>> {
+    /// Starts `tender web --port 0`, with `flags`, on `wallet`'s daemon, logging to `log`, and
+    /// reads the code it prints first.
+    fn start(wallet: &Wallet, log: &Path, flags: &[&str]) -> Result<(Self, Code), Box<dyn Error>> {
         let mut running = Running(
             wallet
                 .command(&["web", "--port", "0"])
+                .args(flags)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(fs::File::create(log)?)
@@ -2707,6 +2711,11 @@ impl Web {
             tokio::spawn(connection);
             let response = sender.send_request(request).await?;
             let status = response.status();
+            let location = response
+                .headers()
+                .get(LOCATION)
+                .map(|value| value.to_str().map(str::to_string))
+                .transpose()?;
             let mac = response
                 .headers()
                 .get("tender-mac")
@@ -2715,6 +2724,7 @@ impl Web {
             let body = response.into_body().collect().await?.to_bytes();
             Ok(Answered {
                 body,
+                location,
                 mac,
                 nonce,
                 status,
@@ -2752,8 +2762,16 @@ impl Web {
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_string)
         };
+        let can_send = opened
+            .get("can_send")
+            .and_then(serde_json::Value::as_bool)
+            .ok_or("a session without can_send")?;
         match (field("token"), field("key").as_deref().and_then(unhex)) {
-            (Some(token), Some(key)) if unhex::<32>(&token).is_some() => Ok(Session { key, token }),
+            (Some(token), Some(key)) if unhex::<32>(&token).is_some() => Ok(Session {
+                can_send,
+                key,
+                token,
+            }),
             _ => Err("a session's token or key is not 64 lowercase hex digits".into()),
         }
     }
@@ -2848,16 +2866,18 @@ fn unhex<const N: usize>(text: &str) -> Option<[u8; N]> {
 
 #[test]
 #[ignore = "needs Docker and just images; run with just e2e"]
-fn a_session_through_the_web_bridge_receives_and_cannot_send() -> Result<(), Box<dyn Error>> {
+fn a_session_through_the_web_bridge_receives_and_sends_only_when_allowed()
+-> Result<(), Box<dyn Error>> {
     let (project, wallet) = fresh()?;
     let log = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("{}.tender-web.log", project.name()));
-    let (mut web, first) = Web::start(&wallet, &log)?;
+    let (mut web, first) = Web::start(&wallet, &log, &[])?;
     a_link_presented_again_closes_its_session(&web, &wallet, &first)?;
 
     // Spec 01: Enter prints a new code, and stdin closing ends only the bridge's reading of Enter.
     let second = web.press_enter()?;
     let session = web.open(&wallet, &second)?;
+    assert!(!session.can_send);
     drop(web.running.0.stdin.take());
     let balance: tender_api::Balance = web.read(&wallet, &session, "/api/balance")?;
     synced_as_on_a_first_start(&balance)?;
@@ -2896,28 +2916,8 @@ fn a_session_through_the_web_bridge_receives_and_cannot_send() -> Result<(), Box
         )
     );
 
-    // Spec 01: no route of the bridge spends, so the daemon never sees the send.
-    let invoice = project.node("payer", &["bolt11-receive", "1000sat"])?;
-    let invoice = invoice["invoice"]
-        .as_str()
-        .ok_or("the payer gave no invoice")?;
-    let mut asked = Asked::new(Method::POST, "/api/payments", Some(&session.token));
-    asked.body = Some(serde_json::json!({ "bolt11": invoice }));
-    let send = web.send(&wallet, asked)?;
-    assert_eq!(
-        (send.problem()?, send.mac),
-        (
-            (StatusCode::NOT_FOUND, "/problems/web-not-found".to_string()),
-            None
-        )
-    );
-    let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
-    let hash = scan(invoice, Network::Regtest, now)?
-        .invoice()
-        .payment_hash()
-        .to_string();
-    let (status, _, _) = wallet.api(Method::GET, &format!("/payments/{hash}"), Bytes::new())?;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (invoice, hash) = payer_invoice(&project, "10000sat")?;
+    a_bridge_without_allow_send_forwards_no_send(&web, &wallet, &session, &invoice, &hash)?;
 
     a_request_of_another_origin_is_refused(&web, &wallet, &session)?;
 
@@ -2930,6 +2930,190 @@ fn a_session_through_the_web_bridge_receives_and_cannot_send() -> Result<(), Box
     assert_eq!(
         wallet.run(&["balance"])?,
         "49500000 msat spendable, 0 msat pending"
+    );
+
+    let log = log.with_extension("allow-send.log");
+    let (web, code) = Web::start(&wallet, &log, &["--allow-send"])?;
+    let session = web.open(&wallet, &code)?;
+    assert!(session.can_send);
+    a_session_allowed_to_send_pays_once(&web, &wallet, &session, &invoice, &hash)
+}
+
+/// Spec 01: without `--allow-send` the three routes of a send are unserved, so the daemon never
+/// sees one.
+fn a_bridge_without_allow_send_forwards_no_send(
+    web: &Web,
+    wallet: &Wallet,
+    session: &Session,
+    invoice: &str,
+    hash: &str,
+) -> Result<(), Box<dyn Error>> {
+    for path in [
+        "/api/payments",
+        "/api/payments/preflight",
+        "/api/payments/estimate-fee",
+    ] {
+        let mut asked = Asked::new(Method::POST, path, Some(&session.token));
+        asked.body = Some(serde_json::json!({ "bolt11": invoice }));
+        let refused = web.send(wallet, asked)?;
+        assert_eq!(
+            (refused.problem()?, refused.mac),
+            (
+                (StatusCode::NOT_FOUND, "/problems/web-not-found".to_string()),
+                None
+            ),
+            "{path}"
+        );
+    }
+    let (status, _, _) = wallet.api(Method::GET, &format!("/payments/{hash}"), Bytes::new())?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    Ok(())
+}
+
+/// A `POST` of the send of `invoice` to `path` under `session`, its answer signed.
+fn post_send(
+    web: &Web,
+    wallet: &Wallet,
+    session: &Session,
+    path: &str,
+    invoice: &str,
+) -> Result<Answered, Box<dyn Error>> {
+    let mut asked = Asked::new(Method::POST, path, Some(&session.token));
+    asked.body = Some(serde_json::json!({ "bolt11": invoice }));
+    let answered = web.send(wallet, asked)?;
+    if !answered.signed_by(&session.key) {
+        return Err(format!("POST {path} answered {}, unsigned", answered.status).into());
+    }
+    Ok(answered)
+}
+
+/// Spec 01: the preflight and the estimate of the send of `invoice`, answering the routing fee
+/// estimated.
+fn a_send_is_checked_and_estimated(
+    web: &Web,
+    wallet: &Wallet,
+    session: &Session,
+    invoice: &str,
+    hash: &str,
+) -> Result<tender_api::MsatString, Box<dyn Error>> {
+    let ok = |path: &str| -> Result<Answered, Box<dyn Error>> {
+        let answered = post_send(web, wallet, session, path, invoice)?;
+        if answered.status != StatusCode::OK {
+            return Err(format!(
+                "POST {path} answered {}: {}",
+                answered.status,
+                String::from_utf8_lossy(&answered.body)
+            )
+            .into());
+        }
+        Ok(answered)
+    };
+
+    let preflight: tender_api::PaymentPreflight = ok("/api/payments/preflight")?.json()?;
+    // The default limit: 1% of the amount plus 50 sat.
+    assert_eq!(
+        (
+            preflight.payment_hash.as_str(),
+            preflight.attempt,
+            preflight.amount_msat.map(|msat| msat.0.0),
+            preflight.fit,
+            preflight.max_fee_msat.map(|msat| msat.0.0),
+        ),
+        (
+            hash,
+            tender_api::PreflightAttempt::First,
+            Some(10_000_000),
+            Some(tender_api::PreflightFit::Fits),
+            Some(150_000),
+        ),
+        "{preflight:?}"
+    );
+
+    // The invoice has no route hint, so there is no route until the snapshot is applied.
+    let mut estimate = None;
+    until("an estimate of the send's routing fee", WAIT, || {
+        estimate = Some(
+            ok("/api/payments/estimate-fee")
+                .and_then(|answered| answered.json::<tender_api::RoutingFeeEstimate>()),
+        );
+        Ok(matches!(
+            estimate,
+            Some(Ok(tender_api::RoutingFeeEstimate::Estimated { .. }) | Err(_))
+        ))
+    })
+    .map_err(|error| format!("{error}; the last estimate was {estimate:?}"))?;
+    let Some(Ok(tender_api::RoutingFeeEstimate::Estimated { fee_msat, .. })) = estimate else {
+        return Err(format!("no estimate: {estimate:?}").into());
+    };
+
+    Ok(fee_msat)
+}
+
+/// Spec 01: with `--allow-send` a session checks a send, estimates its fee and makes it, and a
+/// repeat is answered with the send already made.
+fn a_session_allowed_to_send_pays_once(
+    web: &Web,
+    wallet: &Wallet,
+    session: &Session,
+    invoice: &str,
+    hash: &str,
+) -> Result<(), Box<dyn Error>> {
+    let fee_msat = a_send_is_checked_and_estimated(web, wallet, session, invoice, hash)?;
+    let post = || post_send(web, wallet, session, "/api/payments", invoice);
+
+    let mut events = web.subscribe(wallet, session)?;
+    let made = post()?;
+    assert_eq!(
+        (made.status, made.location.as_deref()),
+        (
+            StatusCode::CREATED,
+            Some(format!("/api/payments/{hash}").as_str())
+        ),
+        "{}",
+        String::from_utf8_lossy(&made.body)
+    );
+    let path = format!("/payments/{hash}");
+    assert_eq!(
+        events
+            .wait_for(wallet, tender_api::EVENT_PAYMENT_SUCCEEDED)?
+            .path,
+        path
+    );
+    let paid: tender_api::Payment = web.read(wallet, session, &format!("/api{path}"))?;
+    assert_eq!(
+        (paid.state, paid.fee_msat),
+        (
+            tender_api::PaymentState::Succeeded,
+            tender_api::Fee::Known(fee_msat)
+        )
+    );
+
+    let repeated = post()?;
+    assert_eq!(
+        (repeated.problem()?, repeated.location.as_deref()),
+        (
+            (StatusCode::CONFLICT, "/problems/payment-exists".to_string()),
+            Some(format!("/api/payments/{hash}").as_str())
+        )
+    );
+
+    let activity: tender_api::ActivityPage = web.read(wallet, session, "/api/activity")?;
+    assert!(
+        activity.entries.iter().any(|item| matches!(
+            item,
+            tender_api::ActivityPageItem::Entry(entry) if matches!(
+                &entry.kind,
+                tender_api::ActivityKind::LnSend { payment_hash, .. } if payment_hash == hash
+            )
+        )),
+        "{activity:?}"
+    );
+    assert_eq!(
+        wallet.run(&["balance"])?,
+        format!(
+            "{} msat spendable, 0 msat pending",
+            49_500_000 - 10_000_000 - fee_msat.0.0
+        )
     );
     Ok(())
 }

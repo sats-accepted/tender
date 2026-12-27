@@ -40,8 +40,9 @@ it with mainnet funds.
   of the wallet and admits its requests to the API. The page shows the
   balance, channels and activity feed and makes invoices and addresses. With
   `--allow-send`, which alone makes the bridge forward a send, it also pays a
-  BOLT 11 invoice. It is
-  TypeScript, in `crates/web/page`, compiled by `tsc` with no bundler and no npm.
+  BOLT 11 invoice. A session that can send is bounded only by the wallet's
+  balance. The page is TypeScript, in `crates/web/page`, compiled by `tsc` with
+  no bundler and no npm.
 - `tender-api`: the API's wire types, shared by the daemon and the CLI.
 - `tender-regtest`: a regtest network in Docker, with an LSP, a payer and an RGS server.
 
@@ -128,6 +129,7 @@ just tender bump <id> <sat/vB>  # fee-bump a confirming on-chain send
 just tender invoices [--cursor <token>]  # a page of invoices, newest first
 just tender activity [--cursor <token>]  # a page of every change to the balance
 just web               # serve the web page; enter the code it prints
+just web --allow-send  # the same, and let the page send
 just net-pay '<text>'  # pay an invoice, as its QR code or the page gives it
 just net-pay '<address>' 50000  # pay an on-chain address, in sats
 just net-down

@@ -93,7 +93,7 @@ footer { margin-top: 3rem; font-size: .9rem; color: var(--muted); }
 <h1>Tender, explained</h1>
 <p class="lede">How self-custodial Lightning for merchants, with one channel and one balance, is
 put together, why it is built this way, and where it sits among Lightning wallets.</p>
-<p class="stamp">Checked against the code at <code class="commit" id="checked-against">6f42e36</code>. The
+<p class="stamp">Checked against the code at <code class="commit" id="checked-against">011b990</code>. The
 <a href="../specs/00-overview.md">specs</a> hold the rules and their Evidence; this page is
 the map.</p>
 </header>
@@ -267,7 +267,8 @@ binary, a client of that API, which prints what comes back and decides nothing.<
 codes, sessions and tickets, and signs answers, and a shell that listens, forwards to the
 daemon's socket and prints the address and codes. It also serves the page, TypeScript in
 <code>crates/web/page</code> that its <code>build.rs</code> compiles with <code>tsc</code>, with
-no bundler and no npm, into the binary (<code class="commit">9fe1ed7</code>;
+no bundler and no npm, into the binary (<code class="commit">9fe1ed7</code>). The page sends only
+where <code>tender web</code> was given <code>--allow-send</code> (<a href="#web">the API</a>;
 <a href="../specs/01-surfaces.md#the-web-bridge">spec 01</a>).</li>
 <li><a href="../crates/regtest/src/lib.rs"><code>tender-regtest</code></a>, the Docker harness
 the end-to-end test runs on.</li>
@@ -1210,7 +1211,7 @@ text names stops there, naming both (<code class="commit">42085c7</code>).</p>
 is a client of the daemon's socket that serves a page of the wallet, and the part of the API the
 page uses, on <code>127.0.0.1</code> while the command runs; the daemon serves nothing more and
 holds no credential. It forwards a send, its preflight and its fee estimate only with
-<code>--allow-send</code>; bare, it reads and receives. Any local user can reach its
+<code>--allow-send</code>; bare, it reads and receives (<code class="commit">ce8642e</code>). Any local user can reach its
 port, so every API request needs a credential of the run, starting from a code it prints, which the user enters on the page
 (<a href="#s-link">below</a>). It prints the page's address and the code on separate lines,
 never a code in a URL, since a URL a user opens shows in the browser's command line and history,
@@ -1232,6 +1233,17 @@ markup from the API's text and draws an invoice's and a new address's <code>qr</
 <code class="commit">9fe1ed7</code>, <code class="commit">77bb33d</code>;
 <a href="../specs/01-surfaces.md#the-web-bridge">spec 01, The web bridge</a>, for the
 credentials and the checks in order).</p>
+<p><strong>Sending from the page.</strong> The exchange's answer says <code>can_send</code>, and
+the page offers no send where it is false; what the bridge refuses, not what the page offers, is
+the limit. Where it is true, <code>#/send</code> checks a BOLT 11 invoice through the preflight,
+asks for an amount if the invoice names none, and shows the amount and fee limit to confirm. The
+fee estimate arrives beside them and <code>Pay</code> does not wait for it. The page posts the
+send once a press and never retries it by itself: where the send may have been made, it says so,
+links the payment and offers no second press on that confirmation
+(<a href="../crates/web/page/src/send.ts"><code>send.ts</code></a>,
+<code class="commit">011b990</code>). A session that can send is bounded by the wallet's balance
+and no smaller amount, so whoever reads a live code first can send all of it
+(<a href="../specs/01-surfaces.md#failure-modes">spec 01, Failure Modes</a>).</p>
 <figure>
 <svg viewBox="0 0 680 330" role="img" aria-label="tender receive: the CLI subscribes to the event stream, posts the invoice and prints it, then follows the stream. A failed payment is printed and it keeps following. On invoice_paid or invoice_expired it reads the invoice; only a read decides that it ended, except that an open read after invoice_expired still ends as expired. On lagged it subscribes again and reads.">
 <defs><marker id="a9" viewBox="0 0 8 8" refX="7" refY="4" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" orient="auto"><path d="M0,0 L8,4 L0,8 z" class="head"/></marker><marker id="a9h" viewBox="0 0 8 8" refX="7" refY="4" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" orient="auto"><path d="M0,0 L8,4 L0,8 z" class="head fill-accent"/></marker></defs>
@@ -1355,9 +1367,12 @@ small for its fee, held until a second makes a splice of both worth it
 limit, for which the harness first builds a fee history that settles bitcoind's estimate at 5
 sat/vB (<code class="commit">74e8dae</code>); a session through <code>tender web</code>, driven
 as a page drives it and checking each answer's signature on its own: a code used twice closes
-its session, a receive is paid through the bridge and its event comes through, a send and
-another origin are refused, and SIGTERM stops the bridge with a stream open while the daemon
-goes on (<code class="commit">90707cc</code>); and on-chain sends: splice-out,
+its session, a receive is paid through the bridge and its event comes through, a send, its
+preflight, its estimate and another origin are refused, and SIGTERM stops the bridge with a
+stream open while the daemon goes on (<code class="commit">90707cc</code>); then, through a
+second bridge given <code>--allow-send</code>, a send to the payer is checked, estimated and made
+once, settles for the fee estimated, shows in the activity feed, and a repeat is answered
+<code>409</code> with its path; and on-chain sends: splice-out,
 <code>all</code>, direct send with no channel, LSP RBF bump, wallet <code>bump</code> of a low-bid
 send, refusals (including an unresolved force-close and an active splice), and idempotent retries
 across restarts (<code class="commit">dee368b</code>, <code class="commit">00b9cb7</code>,

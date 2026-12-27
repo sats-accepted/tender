@@ -2,10 +2,21 @@
 // Each invariant is a DecodeError named after the CLI's `InvalidResponse` variant it shares.
 
 import type {
+  ActivityCheckpoint,
+  ActivityClosingType,
+  ActivityCloseState,
+  ActivityEntry,
+  ActivityKind,
+  ActivityPage,
+  ActivityPageItem,
+  ActivitySpliceState,
+  ActivityStatus,
+  ActivityTxState,
   Address,
   Balance,
   Channel,
   ChannelState,
+  Close,
   Commitments,
   Failure,
   Funding,
@@ -16,20 +27,27 @@ import type {
   Made,
   Msat,
   Node,
+  OnchainPaymentState,
+  Outpoint,
   Payment,
   PaymentState,
   PendingPart,
   SatPerVb,
   SharePercent,
+  SignedMsat,
   StreamEvent,
   Timestamp,
 } from "./domain.js";
 
 export type DecodeKind =
+  | "ActivityFailureNotFailed"
+  | "ActivityId"
+  | "CloseFieldRuledOut"
   | "ConfirmationsWithoutFunding"
   | "EmptyAddress"
   | "EmptyAddressQr"
   | "EmptyFailureReason"
+  | "EmptyField"
   | "EmptyNodeId"
   | "EmptyPendingChannelId"
   | "EmptyPendingPaymentHash"
@@ -49,6 +67,7 @@ export type DecodeKind =
   | "Malformed"
   | "NoLspFee"
   | "NonFailedPaymentWithFailure"
+  | "NotHex32"
   | "PaidMissingAmounts"
   | "PendingSumMismatch"
   | "QuotedWithoutWithheld"
@@ -70,6 +89,7 @@ export class DecodeError extends Error {
 }
 
 const U64_MAX = 18_446_744_073_709_551_615n;
+const I128_MAX = 170_141_183_460_469_231_731_687_303_715_884_105_727n;
 
 function malformed(at: string, expected: string): DecodeError {
   return new DecodeError("Malformed", `${at} is not ${expected}`);
@@ -135,6 +155,17 @@ export function msat(value: unknown, at: string): Msat {
     throw malformed(at, "millisatoshis as decimal digits up to u64::MAX");
   }
   return BigInt(value) as Msat;
+}
+
+/** A signed change from a string as tender-api writes it: no `+`, no leading zero, no `-0`. */
+export function signedMsat(value: unknown, at: string): SignedMsat {
+  if (typeof value === "string" && /^(0|-?[1-9][0-9]*)$/.test(value)) {
+    const read = BigInt(value);
+    if (read >= -I128_MAX - 1n && read <= I128_MAX) {
+      return read as SignedMsat;
+    }
+  }
+  throw malformed(at, "signed millisatoshis as decimal digits within i128");
 }
 
 /** A time as `YYYY-MM-DDTHH:MM:SSZ` in or after 1970 that names a real date and time, as tender-api's `parse_rfc3339`. */
@@ -547,6 +578,221 @@ function heldPart(value: unknown, at: string): HeldPart {
     default:
       throw malformed(`${at}.reason`, "a reason of a held part");
   }
+}
+
+function oneOf<T extends string>(values: readonly T[], what: string): (value: unknown, at: string) => T {
+  return (value, at) => {
+    const found = values.find((each) => each === value);
+    if (found === undefined) {
+      throw malformed(at, what);
+    }
+    return found;
+  };
+}
+
+const activityStatus = oneOf<ActivityStatus>(["failed", "pending", "settled"], "an activity status");
+const closingType = oneOf<ActivityClosingType>(
+  ["cooperative", "local_force", "other", "remote_force", "revoked"],
+  "a closing type",
+);
+const closeState = oneOf<ActivityCloseState>(["closing", "settled"], "a close state");
+const txState = oneOf<ActivityTxState>(["confirmed", "conflicted", "unconfirmed"], "a transaction state");
+const spliceState = oneOf<ActivitySpliceState>(
+  ["confirmed", "conflicted", "failed", "unconfirmed"],
+  "a splice state",
+);
+const onchainState = oneOf<OnchainPaymentState>(
+  ["confirmed", "confirming", "conflicted", "failed", "negotiating"],
+  "a state of an on-chain payment",
+);
+
+function hex32(value: unknown, at: string): string {
+  const read = string(value, at);
+  if (!/^[0-9a-f]{64}$/.test(read)) {
+    throw new DecodeError("NotHex32", `${at} is not 64 lowercase hex digits`);
+  }
+  return read;
+}
+
+function nonEmpty(value: unknown, at: string): string {
+  const read = string(value, at);
+  if (read === "") {
+    throw new DecodeError("EmptyField", `${at} is empty`);
+  }
+  return read;
+}
+
+function activityId(value: unknown, at: string): string {
+  const read = string(value, at);
+  if (read === "") {
+    throw new DecodeError("ActivityId", `${at} is not an activity id`);
+  }
+  return read;
+}
+
+function close(fields: Fields, id: string, at: string): Close {
+  const type = closingType(present(fields, "closing_type", at), `${at}.closing_type`);
+  const state = closeState(present(fields, "state", at), `${at}.state`);
+  const balance = optional(fields, "channel_balance_msat", msat, at);
+  const loss = optional(fields, "close_loss_msat", signedMsat, at);
+  const ruledOut = (field: string): DecodeError =>
+    new DecodeError("CloseFieldRuledOut", `channel close ${id} carries ${field}, which its closing type and state rule out`);
+  if (type === "cooperative") {
+    if (state === "settled") {
+      return { type, state, balance, loss };
+    }
+    if (loss !== null) {
+      throw ruledOut("close_loss_msat");
+    }
+    return { type, state, balance };
+  }
+  if (balance !== null) {
+    throw ruledOut("channel_balance_msat");
+  }
+  if (loss !== null) {
+    throw ruledOut("close_loss_msat");
+  }
+  return { type, state };
+}
+
+function activityKind(fields: Fields, id: string, status: ActivityStatus, at: string): ActivityKind {
+  const read = <T>(name: string, decoder: (value: unknown, at: string) => T): T =>
+    decoder(present(fields, name, at), `${at}.${name}`);
+  const kind = read("kind", string);
+  switch (kind) {
+    case "anchor_bump":
+      return {
+        kind,
+        channel: optional(fields, "channel_id", hex32, at),
+        confirmations: read("confirmations", u32),
+        fee: optional(fields, "fee_msat", msat, at),
+        state: read("state", txState),
+        txid: read("txid", hex32),
+      };
+    case "channel_close": {
+      const channel = read("channel_id", hex32);
+      const txid = optional(fields, "funding_txid", hex32, at);
+      const vout = optional(fields, "funding_vout", u32, at);
+      let funding: Outpoint | null = null;
+      if (txid !== null && vout !== null) {
+        funding = { txid, vout };
+      } else if (txid !== null || vout !== null) {
+        throw new DecodeError("HalfAFunding", `channel ${channel} names a funding txid or vout without the other`);
+      }
+      return {
+        kind,
+        channel,
+        close: close(fields, id, at),
+        claimed: read("claimed_msat", signedMsat),
+        fee: optional(fields, "fee_msat", msat, at),
+        funding,
+        unlockHeight: optional(fields, "unlock_height", u32, at),
+      };
+    }
+    case "ln_receive":
+      return {
+        kind,
+        amount: read("amount_msat", msat),
+        fee: read("fee_msat", msat),
+        paymentHash: read("payment_hash", hex32),
+      };
+    case "ln_send": {
+      const failed = optional(fields, "failure", failure, at);
+      if (failed !== null && status !== "failed") {
+        throw new DecodeError("ActivityFailureNotFailed", `activity entry ${id} carries a failure but is not a failed send`);
+      }
+      return {
+        kind,
+        amount: read("amount_msat", msat),
+        failure: failed,
+        fee: optional(fields, "fee_msat", msat, at),
+        paymentHash: read("payment_hash", hex32),
+      };
+    }
+    case "onchain_deposit":
+      return {
+        kind,
+        amount: read("amount_msat", msat),
+        confirmations: read("confirmations", u32),
+        state: read("state", txState),
+        txid: read("txid", hex32),
+      };
+    case "onchain_send":
+      return {
+        kind,
+        paymentId: read("onchain_payment_id", hex32),
+        address: read("address", nonEmpty),
+        amount: optional(fields, "amount_msat", msat, at),
+        fee: optional(fields, "fee_msat", msat, at),
+        returned: read("returned_msat", msat),
+        confirmations: read("confirmations", u32),
+        state: read("state", onchainState),
+        txid: optional(fields, "txid", hex32, at),
+      };
+    case "splice_in":
+      return {
+        kind,
+        added: read("added_msat", msat),
+        confirmations: read("confirmations", u32),
+        fee: read("fee_msat", msat),
+        state: read("state", spliceState),
+        txid: optional(fields, "txid", hex32, at),
+      };
+    case "unattributed":
+      return { kind };
+    default:
+      throw malformed(`${at}.kind`, "a kind of activity");
+  }
+}
+
+function activityEntry(fields: Fields, at: string): ActivityEntry {
+  const id = activityId(present(fields, "id", at), `${at}.id`);
+  const status = activityStatus(present(fields, "status", at), `${at}.status`);
+  return {
+    id,
+    createdAt: time(present(fields, "created_at", at), `${at}.created_at`),
+    status,
+    delta: optional(fields, "delta_msat", signedMsat, at),
+    finalized: boolean(present(fields, "finalized", at), `${at}.finalized`),
+    kind: activityKind(fields, id, status, at),
+  };
+}
+
+function activityItem(value: unknown, at: string): ActivityPageItem {
+  const fields = object(value, at);
+  if (!("problem" in fields)) {
+    return { kind: "entry", entry: activityEntry(fields, at) };
+  }
+  const problem = object(fields["problem"], `${at}.problem`);
+  nonEmpty(present(problem, "type", `${at}.problem`), `${at}.problem.type`);
+  return {
+    kind: "problem",
+    id: optional(fields, "id", activityId, at),
+    title: string(present(problem, "title", `${at}.problem`), `${at}.problem.title`),
+    detail: string(present(problem, "detail", `${at}.problem`), `${at}.problem.detail`),
+  };
+}
+
+function checkpoint(value: unknown, at: string): ActivityCheckpoint {
+  const fields = object(value, at);
+  return {
+    openingBalance: optional(fields, "opening_balance_msat", signedMsat, at),
+    balance: signedMsat(present(fields, "checkpoint_balance_msat", at), `${at}.checkpoint_balance_msat`),
+    count: u64(present(fields, "checkpoint_count", at), `${at}.checkpoint_count`),
+    updatedAt: time(present(fields, "updated_at", at), `${at}.updated_at`),
+  };
+}
+
+export function activityPage(value: unknown): ActivityPage {
+  const at = "activity";
+  const fields = object(value, at);
+  return {
+    entries: array(present(fields, "entries", at), `${at}.entries`).map((item, index) =>
+      activityItem(item, `${at}.entries[${index}]`),
+    ),
+    checkpoint: optional(fields, "checkpoint", checkpoint, at),
+    next: optional(fields, "next", nonEmpty, at),
+  };
 }
 
 /** The events whose data names why something failed, and the one that names a held part. */

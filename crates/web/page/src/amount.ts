@@ -1,6 +1,6 @@
 // Spec 01, The web bridge: amounts as the page shows them, and as its receive form takes them.
 
-import type { Msat } from "./domain.js";
+import type { Msat, SignedMsat } from "./domain.js";
 
 const U64_MAX = 18_446_744_073_709_551_615n;
 /** The most whole sats whose millisatoshis a `u64` holds. */
@@ -26,7 +26,21 @@ export function sats(text: string): Sats {
 
 /** Sats, with any millisatoshis after the point and no trailing zeros: `1.5 sat`, `0.001 sat`. */
 export function formatted(amount: Msat): string {
+  return magnitude(amount);
+}
+
+function magnitude(amount: bigint): string {
   const whole = amount / 1000n;
   const rest = amount % 1000n;
   return rest === 0n ? `${whole} sat` : `${whole}.${rest.toString().padStart(3, "0").replace(/0+$/, "")} sat`;
+}
+
+/** As `formatted`, with `-` before a negative amount and nothing before another. */
+export function balanceFormatted(amount: SignedMsat): string {
+  return amount < 0n ? `-${magnitude(-amount)}` : magnitude(amount);
+}
+
+/** A change: `+100 sat`, `-100 sat`, `0 sat`. */
+export function signedFormatted(amount: SignedMsat): string {
+  return amount > 0n ? `+${magnitude(amount)}` : balanceFormatted(amount);
 }

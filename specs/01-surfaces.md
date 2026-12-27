@@ -716,6 +716,10 @@ are in spec 06.
     segments chosen by bit cost.
   - It reads again what an event names, and reads everything each time
     its stream opens, its window regains focus or Refresh is pressed.
+  - It lists the activity feed a page at a time, older pages on request.
+    Any event, and each of those, reads the feed again from its first page,
+    as an event does not name the entries it changes; entries the user
+    expanded stay expanded.
   - It holds its event stream only while it is visible, as a browser
     limits its connections to one server (Evidence).
   - It pays nothing: no route of the bridge spends.

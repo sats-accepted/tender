@@ -3,8 +3,19 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import type { Channel, Msat, PendingPart, SatPerVb, SharePercent, Timestamp } from "./domain.js";
-import { EVENT_NAMES } from "./event-names.js";
+import * as decode from "./decode.js";
+import type {
+  ActivityEntry,
+  ActivityKind,
+  Channel,
+  Msat,
+  PendingPart,
+  SatPerVb,
+  SharePercent,
+  SignedMsat,
+  Timestamp,
+} from "./domain.js";
+import { fixture } from "./fakes.test.js";
 import * as text from "./text.js";
 
 const sat = (whole: number): Msat => (BigInt(whole) * 1000n) as Msat;
@@ -112,26 +123,159 @@ test("a channel reads as its state, amounts, funding and kind, leaving out what 
   );
 });
 
-test("every event but lagged has its own label, and a name without one shows as itself", () => {
-  const labels: Record<Exclude<(typeof EVENT_NAMES)[number], "lagged">, string> = {
-    invoice_expired: "Invoice expired",
-    invoice_paid: "Invoice paid",
-    invoice_payment_failed: "A payment to an invoice failed",
-    onchain_payment_bump_failed: "On-chain payment bump failed",
-    onchain_payment_confirmed: "On-chain payment confirmed",
-    onchain_payment_confirming: "On-chain payment confirming",
-    onchain_payment_conflicted: "On-chain payment conflicted",
-    onchain_payment_failed: "On-chain payment failed",
-    onchain_received: "Received on chain",
-    payment_failed: "Payment failed",
-    payment_succeeded: "Payment succeeded",
-    splice_in_confirmed: "Splice-in confirmed",
-    splice_in_failed: "Splice-in failed",
-    splice_in_held: "Splice-in held",
-    splice_in_started: "Splice-in started",
-  };
-  for (const [name, label] of Object.entries(labels)) {
-    assert.equal(text.event(name), label, name);
-  }
-  assert.equal(text.event("unknown_event"), "unknown_event");
+const items = (fixture("activity") as unknown[]).flatMap((page) => decode.activityPage(page).entries);
+const entries = items.flatMap((item) => (item.kind === "entry" ? [item.entry] : []));
+
+function entry(id: string): ActivityEntry {
+  const found = entries.find((each) => each.id === id);
+  assert.ok(found, id);
+  return found;
+}
+
+/** An entry's detail as `label: value`, a value to copy marked. */
+function lines(id: string): string[] {
+  return text.activityLines(entry(id)).map((line) => `${line.label}: ${line.value}${line.copy ? " [copy]" : ""}`);
+}
+
+test("a send's and a close's fee is always said, a zero one as 0 sat, and others' only above zero", () => {
+  const said = (id: string): string | null => text.summaryFee(entry(id).kind);
+  assert.equal(said("ls_03"), "fee 0 sat");
+  assert.equal(said("ls_02"), "fee 0.012 sat");
+  assert.equal(said("ls_01"), "fee not known");
+  assert.equal(said("os_01"), "fee not known");
+  assert.equal(said("os_02"), "fee 100 sat");
+  assert.equal(said("cc_02"), "fee not known");
+  const zero = (kind: ActivityKind): string | null => text.summaryFee({ ...kind, fee: 0n as Msat } as ActivityKind);
+  assert.equal(zero(entry("os_02").kind), "fee 0 sat");
+  assert.equal(zero(entry("cc_01").kind), "fee 0 sat");
+  assert.equal(zero(entry("si_01").kind), null);
+  assert.equal(zero(entry("ab_02").kind), null);
+  assert.equal(said("lr_01"), null);
+  assert.equal(said("lr_02"), "fee 10 sat");
+  assert.equal(said("ab_01"), null);
+  assert.equal(said("od_01"), null);
+  assert.equal(said("un_01"), null);
+  assert.ok(lines("ls_03").includes("Fee: 0 sat"));
+  assert.ok(lines("ls_01").includes("Fee: not known"));
+});
+
+test("a change not yet known says so, and a known one its sign", () => {
+  assert.equal(text.delta(entry("os_01")), "Amount not yet known");
+  assert.equal(text.delta(entry("os_02")), "-1100 sat");
+  assert.equal(text.delta(entry("lr_01")), "+1000 sat");
+  assert.equal(text.delta({ ...entry("un_01"), delta: 0n as SignedMsat }), "0 sat");
+});
+
+test("each kind and status has its label", () => {
+  assert.deepEqual([...new Set(entries.map((each) => text.activityKind(each.kind.kind)))], [
+    "Anchor fee bump",
+    "Channel close",
+    "Lightning receive",
+    "Lightning send",
+    "On-chain deposit",
+    "On-chain send",
+    "Splice-in",
+    "Unattributed change",
+  ]);
+  assert.deepEqual((["failed", "pending", "settled"] as const).map(text.activityStatus), ["Failed", "Pending", "Settled"]);
+});
+
+test("a time reads as how long ago it was, and one ahead of this clock as just now", () => {
+  const at = 1_000_000 as Timestamp;
+  const after = (seconds: number): string => text.relativeTime(at, (at + seconds) * 1000);
+  assert.deepEqual(
+    [-86_400, 0, 59, 60, 3599, 3600, 86_399, 86_400, 3 * 86_400].map(after),
+    ["just now", "just now", "just now", "1m ago", "59m ago", "1h ago", "23h ago", "1d ago", "3d ago"],
+  );
+});
+
+test("each kind's detail names what it records, with its ids to copy", () => {
+  const hex = (pair: string): string => pair.repeat(32);
+  const common = (status: string, final: string): string[] => [
+    "Recorded: 2026-12-22T10:00:00Z",
+    `Status: ${status}`,
+    `Final: ${final}`,
+  ];
+  assert.deepEqual(lines("ab_02"), [
+    ...common("Settled", "yes"),
+    "Fee: 500 sat",
+    "State: confirmed",
+    "Confirmations: 6",
+    `Transaction: ${hex("a2")} [copy]`,
+    `Channel: ${hex("cc")} [copy]`,
+    "Entry: ab_02 [copy]",
+  ]);
+  assert.deepEqual(lines("cc_01"), [
+    ...common("Settled", "yes"),
+    "Fee: 150 sat",
+    "Closing type: cooperative",
+    "State: settled",
+    "Claimed: +900 sat",
+    "Balance before close: 1100 sat",
+    "Close loss: 50 sat",
+    `Channel: ${hex("cc")} [copy]`,
+    `Funding transaction: ${hex("ee")} [copy]`,
+    "Funding output: 1",
+    "Entry: cc_01 [copy]",
+  ]);
+  assert.deepEqual(lines("cc_02"), [
+    ...common("Pending", "no"),
+    "Fee: not known",
+    "Closing type: forced by this wallet",
+    "State: closing",
+    "Unlocks at block: 344",
+    "Claimed: 0 sat",
+    `Channel: ${hex("dd")} [copy]`,
+    "Entry: cc_02 [copy]",
+  ]);
+  assert.deepEqual(lines("lr_02").slice(3, -1), ["Amount: 990 sat", "Fee: 10 sat", `Payment hash: ${hex("11")} [copy]`]);
+  assert.deepEqual(lines("ls_04").slice(3, -1), [
+    "Amount: 50 sat",
+    "Fee: not known",
+    "Failure: route_not_found",
+    `Payment hash: ${hex("22")} [copy]`,
+  ]);
+  assert.deepEqual(lines("od_02").slice(3, -1), [
+    "Amount: 2000 sat",
+    "State: confirmed",
+    "Confirmations: 6",
+    `Transaction: ${hex("bb")} [copy]`,
+  ]);
+  assert.deepEqual(lines("os_03").slice(3, -1), [
+    "Amount: 2000 sat",
+    "Fee: 100 sat",
+    "Returned to this wallet: 1000 sat",
+    "State: confirmed",
+    "Confirmations: 1",
+    "Address: bcrt1qfixtureaddress [copy]",
+    `Transaction: ${hex("dd")} [copy]`,
+    `On-chain payment: ${hex("33")} [copy]`,
+  ]);
+  assert.deepEqual(lines("si_04").slice(3, -1), [
+    "Added: 5000 sat",
+    "Fee: 300 sat",
+    "State: failed",
+    "Confirmations: 0",
+    "Transaction: not known",
+  ]);
+  assert.deepEqual(lines("un_01").slice(3, -1), ["Cause: a change of the balance that no other entry accounts for"]);
+});
+
+test("an unreadable row says so, with its id where it has one", () => {
+  assert.deepEqual(
+    items.flatMap((item) => (item.kind === "problem" ? [text.activityProblem(item)] : [])),
+    [
+      "Unreadable entry lr_00: The activity feed cannot be read: Check the store.",
+      "Unreadable entry: The activity feed cannot be read: Check the store.",
+    ],
+  );
+});
+
+test("a checkpoint says how many entries it folded, their sum and where the feed began", () => {
+  const folded = { openingBalance: null, balance: -7_000n as SignedMsat, count: 1, updatedAt: 0 as Timestamp };
+  assert.equal(text.checkpoint(folded), "1 older entry folded, -7 sat in all.");
+  assert.equal(
+    text.checkpoint({ ...folded, openingBalance: 2_000n as SignedMsat, count: 50 }),
+    "50 older entries folded, -7 sat in all. The feed began from 2 sat.",
+  );
 });

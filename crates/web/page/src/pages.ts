@@ -3,11 +3,11 @@
 
 import { type Answer, type Client, type Problem, mayHaveBeenMade } from "./api.js";
 import { MAX_SATS, type SatsRefusal, formatted } from "./amount.js";
-import type { Entry } from "./activity.js";
+import { Feed } from "./activity.js";
 import * as decode from "./decode.js";
 import type { Msat } from "./domain.js";
 import { type Refusal, invoiceRequest } from "./receive.js";
-import { type Route, fragmentOf, resource } from "./routes.js";
+import type { Route } from "./routes.js";
 import * as text from "./text.js";
 import * as views from "./views.js";
 
@@ -17,8 +17,6 @@ export interface Shell {
   problem(source: string, message: string | null): void;
   /** Reads everything again, as events are not replayed. */
   everything(): void;
-  /** The resources events have named since the page opened, newest first. */
-  activity(): readonly Entry[];
 }
 
 export interface Page {
@@ -68,14 +66,20 @@ function outcome<T>(answer: Answer, decoder: (value: unknown) => T, posted: bool
   }
 }
 
-async function get<T>(shell: Shell, path: string, decoder: (value: unknown) => T): Promise<T | null> {
-  const { answer, retried } = await shell.client.read(path, (problem) => shell.problem(path, said(problem)));
+/** A read of `path`, its failure said as `source`'s. */
+async function get<T>(
+  shell: Shell,
+  path: string,
+  decoder: (value: unknown) => T,
+  source: string = path,
+): Promise<T | null> {
+  const { answer, retried } = await shell.client.read(path, (problem) => shell.problem(source, said(problem)));
   if (retried) {
     shell.everything();
   }
   const read = outcome(answer, decoder, false);
   if (read.kind !== "silent") {
-    shell.problem(path, read.kind === "said" ? read.message : null);
+    shell.problem(source, read.kind === "said" ? read.message : null);
   }
   return read.kind === "value" ? read.value : null;
 }
@@ -122,68 +126,24 @@ function reading(
   };
 }
 
-async function state(shell: Shell, path: string): Promise<string> {
-  const named = resource(path);
-  switch (named?.kind) {
-    case "balance": {
-      const read = await get(shell, "/api/balance", decode.balance);
-      return read === null ? "Not read." : `${formatted(read.spendable)} spendable, ${formatted(read.pending)} pending.`;
-    }
-    case "invoice": {
-      const read = await get(shell, `/api/invoices/${named.hash}`, decode.invoice);
-      return read === null ? "Not read." : text.invoiceState(read.state);
-    }
-    case "payment": {
-      const read = await get(shell, `/api/payments/${named.hash}`, decode.payment);
-      return read === null ? "Not read." : text.paymentState(read.state);
-    }
-    case undefined:
-      return "Not a resource this page reads.";
-  }
-}
-
-/** The activity: every entry read on a refresh, and only the one an event names after it. */
 function activity(container: HTMLElement, shell: Shell): Page {
-  const states = new Map<string, string>();
-  const latest = new Map<string, number>();
-  let left = false;
-  const render = (): void => {
-    const items = shell.activity().map((entry) => {
-      const fragment = fragmentOf(entry.path);
-      const label = text.event(entry.name);
-      return views.el("li", fragment === null ? label : views.link(fragment, label), ": ", states.get(entry.path) ?? "Reading.");
-    });
-    container.replaceChildren(
-      views.el("h2", "Activity since this page opened"),
-      items.length === 0 ? views.el("p", "Nothing has happened since this page opened.") : views.el("ul", ...items),
-    );
+  const feed: Feed = new Feed({
+    read: (path) => get(shell, path, decode.activityPage, "/api/activity"),
+    show: (view) => {
+      container.replaceChildren(...views.activity(view, Date.now(), actions));
+      shell.problem("page", null);
+    },
+    failed: (error) => failed(shell, error),
+  });
+  const actions: views.ActivityActions = {
+    more: () => feed.more(),
+    toggle: (id, open) => feed.toggle(id, open),
   };
-  const readOne = (path: string): void => {
-    const generation = (latest.get(path) ?? 0) + 1;
-    latest.set(path, generation);
-    state(shell, path).then(
-      (read) => {
-        if (!left && latest.get(path) === generation) {
-          states.set(path, read);
-          render();
-          shell.problem("page", null);
-        }
-      },
-      (error: unknown) => failed(shell, error),
-    );
-  };
+  container.replaceChildren(views.el("h2", "Activity"));
   return {
-    refresh: () => {
-      render();
-      shell.activity().forEach((entry) => readOne(entry.path));
-    },
-    named: (path) => {
-      render();
-      readOne(path);
-    },
-    leave: () => {
-      left = true;
-    },
+    refresh: () => feed.refresh(),
+    named: () => feed.refresh(),
+    leave: () => feed.leave(),
   };
 }
 

@@ -1,8 +1,9 @@
 // Spec 01, The web bridge: the page's DOM, built from text nodes and elements only, so no text
 // of the API's becomes markup.
 
+import type { View } from "./activity.js";
 import { formatted } from "./amount.js";
-import type { Balance, Channel, Invoice, Msat, Payment } from "./domain.js";
+import type { ActivityEntry, Balance, Channel, Invoice, Msat, Payment } from "./domain.js";
 import { bars, encode } from "./qr.js";
 import * as text from "./text.js";
 
@@ -111,4 +112,62 @@ export function link(fragment: string, label: string): HTMLAnchorElement {
   const made = el("a", label);
   made.href = fragment;
   return made;
+}
+
+export interface ActivityActions {
+  more(): void;
+  toggle(id: string, open: boolean): void;
+}
+
+function activityEntry(entry: ActivityEntry, open: boolean, nowMs: number, actions: ActivityActions): HTMLDetailsElement {
+  const when = el("time", text.relativeTime(entry.createdAt, nowMs));
+  when.dateTime = text.time(entry.createdAt);
+  when.title = text.time(entry.createdAt);
+  const fee = text.summaryFee(entry.kind);
+  const summary = el(
+    "summary",
+    el("strong", text.delta(entry)),
+    ` · ${text.activityKind(entry.kind.kind)}${fee === null ? "" : ` · ${fee}`} · ${text.activityStatus(entry.status)} · `,
+    when,
+  );
+  const lines = text.activityLines(entry).flatMap((line) => [
+    el("dt", line.label),
+    el("dd", line.copy ? copyable(line.value) : line.value),
+  ]);
+  const { kind } = entry;
+  const related =
+    kind.kind === "ln_receive"
+      ? link(`#/invoices/${kind.paymentHash}`, "Show the invoice")
+      : kind.kind === "ln_send"
+        ? link(`#/payments/${kind.paymentHash}`, "Show the payment")
+        : null;
+  const made = el("details", summary, el("dl", ...lines), ...(related === null ? [] : [el("p", related)]));
+  made.open = open;
+  made.addEventListener("toggle", () => actions.toggle(entry.id, made.open));
+  return made;
+}
+
+export function activity(view: View, nowMs: number, actions: ActivityActions): Node[] {
+  const { feed, busy, expanded } = view;
+  const items = feed.entries.map((item) => {
+    if (item.kind === "problem") {
+      const row = el("li", text.activityProblem(item));
+      row.className = "problem";
+      return row;
+    }
+    return el("li", activityEntry(item.entry, expanded.has(item.entry.id), nowMs, actions));
+  });
+  const list = el("ul", ...items);
+  list.className = "activity";
+  const more = el("button", "Load more");
+  more.type = "button";
+  more.disabled = busy;
+  more.addEventListener("click", () => actions.more());
+  const folded = feed.checkpoint;
+  return [
+    el("h2", "Activity"),
+    ...(items.length > 0 ? [list] : feed.next === null ? [el("p", "No activity to list.")] : []),
+    ...(feed.next === null ? [] : [more]),
+    ...(folded === null || folded.count === 0 ? [] : [el("p", text.checkpoint(folded))]),
+  ];
 }

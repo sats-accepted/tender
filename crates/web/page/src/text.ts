@@ -1,11 +1,18 @@
 // Spec 01, The web bridge: what the page says of each value, in words: rendering for one medium,
 // as the CLI's output is for a terminal.
 
-import { formatted } from "./amount.js";
+import { balanceFormatted, formatted, signedFormatted } from "./amount.js";
 import type {
+  ActivityCheckpoint,
+  ActivityClosingType,
+  ActivityEntry,
+  ActivityKind,
+  ActivityPageItem,
+  ActivityStatus,
   Channel,
   Failure,
   InvoiceState,
+  Msat,
   PaymentState,
   PendingPart,
   SignedSplice,
@@ -113,25 +120,173 @@ export function channel(open: Channel): readonly string[] {
   ];
 }
 
-const EVENTS = new Map<string, string>([
-  ["invoice_expired", "Invoice expired"],
-  ["invoice_paid", "Invoice paid"],
-  ["invoice_payment_failed", "A payment to an invoice failed"],
-  ["onchain_payment_bump_failed", "On-chain payment bump failed"],
-  ["onchain_payment_confirmed", "On-chain payment confirmed"],
-  ["onchain_payment_confirming", "On-chain payment confirming"],
-  ["onchain_payment_conflicted", "On-chain payment conflicted"],
-  ["onchain_payment_failed", "On-chain payment failed"],
-  ["onchain_received", "Received on chain"],
-  ["payment_failed", "Payment failed"],
-  ["payment_succeeded", "Payment succeeded"],
-  ["splice_in_confirmed", "Splice-in confirmed"],
-  ["splice_in_failed", "Splice-in failed"],
-  ["splice_in_held", "Splice-in held"],
-  ["splice_in_started", "Splice-in started"],
-]);
+const KINDS: Record<ActivityKind["kind"], string> = {
+  anchor_bump: "Anchor fee bump",
+  channel_close: "Channel close",
+  ln_receive: "Lightning receive",
+  ln_send: "Lightning send",
+  onchain_deposit: "On-chain deposit",
+  onchain_send: "On-chain send",
+  splice_in: "Splice-in",
+  unattributed: "Unattributed change",
+};
 
-/** An event's label, or its name when the page has none for it. */
-export function event(name: string): string {
-  return EVENTS.get(name) ?? name;
+export function activityKind(kind: ActivityKind["kind"]): string {
+  return KINDS[kind];
+}
+
+const STATUSES: Record<ActivityStatus, string> = { failed: "Failed", pending: "Pending", settled: "Settled" };
+
+export function activityStatus(status: ActivityStatus): string {
+  return STATUSES[status];
+}
+
+export function delta(entry: ActivityEntry): string {
+  return entry.delta === null ? "Amount not yet known" : signedFormatted(entry.delta);
+}
+
+/** The fee a row's summary names: always on a send or a close, elsewhere only one above zero. */
+export function summaryFee(kind: ActivityKind): string | null {
+  switch (kind.kind) {
+    case "channel_close":
+    case "ln_send":
+    case "onchain_send":
+      return kind.fee === null ? "fee not known" : `fee ${formatted(kind.fee)}`;
+    case "anchor_bump":
+    case "ln_receive":
+    case "splice_in":
+      return kind.fee === null || kind.fee === 0n ? null : `fee ${formatted(kind.fee)}`;
+    case "onchain_deposit":
+    case "unattributed":
+      return null;
+  }
+}
+
+/** How long before `nowMs` `at` was; a time ahead of this clock reads as just now. */
+export function relativeTime(at: Timestamp, nowMs: number): string {
+  const seconds = Math.floor(nowMs / 1000) - at;
+  if (seconds < 60) {
+    return "just now";
+  }
+  if (seconds < 3600) {
+    return `${Math.floor(seconds / 60)}m ago`;
+  }
+  return seconds < 86_400 ? `${Math.floor(seconds / 3600)}h ago` : `${Math.floor(seconds / 86_400)}d ago`;
+}
+
+/** One line of an entry's detail; `copy` marks a value to take whole. */
+export interface Line {
+  readonly label: string;
+  readonly value: string;
+  readonly copy: boolean;
+}
+
+function line(label: string, value: string): Line {
+  return { label, value, copy: false };
+}
+
+function copied(label: string, value: string | null): Line[] {
+  return value === null ? [line(label, "not known")] : [{ label, value, copy: true }];
+}
+
+function amountLine(label: string, amount: Msat | null): Line {
+  return line(label, amount === null ? "not known" : formatted(amount));
+}
+
+const CLOSING: Record<ActivityClosingType, string> = {
+  cooperative: "cooperative",
+  local_force: "forced by this wallet",
+  other: "other",
+  remote_force: "forced by the peer",
+  revoked: "revoked commitment",
+};
+
+function kindLines(kind: ActivityKind): Line[] {
+  switch (kind.kind) {
+    case "anchor_bump":
+      return [
+        amountLine("Fee", kind.fee),
+        line("State", kind.state),
+        line("Confirmations", String(kind.confirmations)),
+        ...copied("Transaction", kind.txid),
+        ...copied("Channel", kind.channel),
+      ];
+    case "channel_close": {
+      const { close } = kind;
+      return [
+        amountLine("Fee", kind.fee),
+        line("Closing type", CLOSING[close.type]),
+        line("State", close.state),
+        ...(kind.unlockHeight === null ? [] : [line("Unlocks at block", String(kind.unlockHeight))]),
+        line("Claimed", signedFormatted(kind.claimed)),
+        ...(close.type === "cooperative" ? [amountLine("Balance before close", close.balance)] : []),
+        ...(close.type === "cooperative" && close.state === "settled"
+          ? [line("Close loss", close.loss === null ? "not known" : balanceFormatted(close.loss))]
+          : []),
+        ...copied("Channel", kind.channel),
+        ...(kind.funding === null
+          ? []
+          : [...copied("Funding transaction", kind.funding.txid), line("Funding output", String(kind.funding.vout))]),
+      ];
+    }
+    case "ln_receive":
+      return [amountLine("Amount", kind.amount), amountLine("Fee", kind.fee), ...copied("Payment hash", kind.paymentHash)];
+    case "ln_send":
+      return [
+        amountLine("Amount", kind.amount),
+        amountLine("Fee", kind.fee),
+        ...(kind.failure === null ? [] : [line("Failure", failure(kind.failure))]),
+        ...copied("Payment hash", kind.paymentHash),
+      ];
+    case "onchain_deposit":
+      return [
+        amountLine("Amount", kind.amount),
+        line("State", kind.state),
+        line("Confirmations", String(kind.confirmations)),
+        ...copied("Transaction", kind.txid),
+      ];
+    case "onchain_send":
+      return [
+        amountLine("Amount", kind.amount),
+        amountLine("Fee", kind.fee),
+        amountLine("Returned to this wallet", kind.returned),
+        line("State", kind.state),
+        line("Confirmations", String(kind.confirmations)),
+        ...copied("Address", kind.address),
+        ...copied("Transaction", kind.txid),
+        ...copied("On-chain payment", kind.paymentId),
+      ];
+    case "splice_in":
+      return [
+        amountLine("Added", kind.added),
+        amountLine("Fee", kind.fee),
+        line("State", kind.state),
+        line("Confirmations", String(kind.confirmations)),
+        ...copied("Transaction", kind.txid),
+      ];
+    case "unattributed":
+      return [line("Cause", "a change of the balance that no other entry accounts for")];
+  }
+}
+
+export function activityLines(entry: ActivityEntry): readonly Line[] {
+  return [
+    line("Recorded", time(entry.createdAt)),
+    line("Status", activityStatus(entry.status)),
+    line("Final", entry.finalized ? "yes" : "no"),
+    ...kindLines(entry.kind),
+    ...copied("Entry", entry.id),
+  ];
+}
+
+export function activityProblem(item: Extract<ActivityPageItem, { kind: "problem" }>): string {
+  const which = item.id === null ? "" : ` ${item.id}`;
+  return `Unreadable entry${which}: ${item.title}: ${item.detail}`;
+}
+
+export function checkpoint(folded: ActivityCheckpoint): string {
+  const entries = folded.count === 1 ? "1 older entry" : `${folded.count} older entries`;
+  const opening =
+    folded.openingBalance === null ? "" : ` The feed began from ${balanceFormatted(folded.openingBalance)}.`;
+  return `${entries} folded, ${signedFormatted(folded.balance)} in all.${opening}`;
 }

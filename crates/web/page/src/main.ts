@@ -1,7 +1,6 @@
 // Spec 01, The web bridge: the page's shell. It takes a link from the fragment, holds the
 // session it opens, routes to a page, and reads again on events, focus and Refresh.
 
-import { type Entry, noted } from "./activity.js";
 import { Client, type Deps, keep, kept } from "./api.js";
 import { EVENT_NAMES } from "./event-names.js";
 import { Events } from "./events.js";
@@ -51,7 +50,6 @@ interface Current {
   /** The shell of the session's own read, the node's; each page gets a shell of its own. */
   readonly shell: Shell;
   page: Page;
-  entries: readonly Entry[];
   lagged: boolean;
 }
 
@@ -158,7 +156,6 @@ function begin(client: Client): void {
         everythingSoon();
       }
     },
-    activity: () => (current?.client === client ? current.entries : []),
   };
   const events = new Events({
     client,
@@ -188,7 +185,6 @@ function begin(client: Client): void {
           banner.textContent = LAGGING;
           return;
         }
-        current.entries = noted(current.entries, event.path, event.name);
         current.page.named(event.path);
       },
       broken: (error) => shell.problem(STREAM, error.message),
@@ -206,7 +202,7 @@ function begin(client: Client): void {
       say(ENDED);
     }
   });
-  current = { client, events, shell, page: NOTHING, entries: [], lagged: false };
+  current = { client, events, shell, page: NOTHING, lagged: false };
   say("Connecting.");
   show(location.hash);
   readNode(shell);

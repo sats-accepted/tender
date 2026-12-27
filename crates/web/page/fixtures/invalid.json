@@ -1,5 +1,666 @@
 [
   {
+    "decoder": "activity",
+    "kind": "ActivityFailureNotFailed",
+    "value": {
+      "checkpoint": null,
+      "entries": [
+        {
+          "amount_msat": "50000",
+          "created_at": "2026-12-22T10:00:00Z",
+          "delta_msat": "0",
+          "failure": {
+            "reason": "route_not_found"
+          },
+          "fee_msat": null,
+          "finalized": true,
+          "id": "ls_04",
+          "kind": "ln_send",
+          "payment_hash": "2222222222222222222222222222222222222222222222222222222222222222",
+          "status": "settled"
+        }
+      ],
+      "next": null
+    }
+  },
+  {
+    "decoder": "activity",
+    "kind": "ActivityId",
+    "value": {
+      "checkpoint": null,
+      "entries": [
+        {
+          "created_at": "2026-12-22T10:00:00Z",
+          "delta_msat": "-1",
+          "finalized": true,
+          "id": "",
+          "kind": "unattributed",
+          "status": "settled"
+        }
+      ],
+      "next": null
+    }
+  },
+  {
+    "decoder": "activity",
+    "kind": "CloseFieldRuledOut",
+    "value": {
+      "checkpoint": null,
+      "entries": [
+        {
+          "channel_balance_msat": "1100000",
+          "channel_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "claimed_msat": "900000",
+          "close_loss_msat": "50000",
+          "closing_type": "cooperative",
+          "created_at": "2026-12-22T10:00:00Z",
+          "delta_msat": "-200000",
+          "fee_msat": "150000",
+          "finalized": true,
+          "funding_txid": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "funding_vout": 1,
+          "id": "cc_01",
+          "kind": "channel_close",
+          "state": "closing",
+          "status": "settled",
+          "unlock_height": null
+        }
+      ],
+      "next": null
+    }
+  },
+  {
+    "decoder": "activity",
+    "kind": "CloseFieldRuledOut",
+    "value": {
+      "checkpoint": null,
+      "entries": [
+        {
+          "channel_balance_msat": "1",
+          "channel_id": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "claimed_msat": "0",
+          "close_loss_msat": null,
+          "closing_type": "local_force",
+          "created_at": "2026-12-22T10:00:00Z",
+          "delta_msat": null,
+          "fee_msat": null,
+          "finalized": false,
+          "funding_txid": null,
+          "funding_vout": null,
+          "id": "cc_02",
+          "kind": "channel_close",
+          "state": "closing",
+          "status": "pending",
+          "unlock_height": 344
+        }
+      ],
+      "next": null
+    }
+  },
+  {
+    "decoder": "activity",
+    "kind": "CloseFieldRuledOut",
+    "value": {
+      "checkpoint": null,
+      "entries": [
+        {
+          "channel_balance_msat": null,
+          "channel_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "claimed_msat": "900000",
+          "close_loss_msat": "1",
+          "closing_type": "revoked",
+          "created_at": "2026-12-22T10:00:00Z",
+          "delta_msat": "-100000",
+          "fee_msat": null,
+          "finalized": true,
+          "funding_txid": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "funding_vout": 1,
+          "id": "cc_05",
+          "kind": "channel_close",
+          "state": "settled",
+          "status": "settled",
+          "unlock_height": null
+        }
+      ],
+      "next": null
+    }
+  },
+  {
+    "decoder": "activity",
+    "kind": "HalfAFunding",
+    "value": {
+      "checkpoint": null,
+      "entries": [
+        {
+          "channel_balance_msat": "1100000",
+          "channel_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "claimed_msat": "900000",
+          "close_loss_msat": "50000",
+          "closing_type": "cooperative",
+          "created_at": "2026-12-22T10:00:00Z",
+          "delta_msat": "-200000",
+          "fee_msat": "150000",
+          "finalized": true,
+          "funding_txid": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "funding_vout": null,
+          "id": "cc_01",
+          "kind": "channel_close",
+          "state": "settled",
+          "status": "settled",
+          "unlock_height": null
+        }
+      ],
+      "next": null
+    }
+  },
+  {
+    "decoder": "activity",
+    "kind": "NotHex32",
+    "value": {
+      "checkpoint": null,
+      "entries": [
+        {
+          "amount_msat": "1000000",
+          "created_at": "2026-12-22T10:00:00Z",
+          "delta_msat": "1000000",
+          "fee_msat": "0",
+          "finalized": true,
+          "id": "lr_01",
+          "kind": "ln_receive",
+          "payment_hash": "ab",
+          "status": "settled"
+        }
+      ],
+      "next": null
+    }
+  },
+  {
+    "decoder": "activity",
+    "kind": "EmptyField",
+    "value": {
+      "checkpoint": null,
+      "entries": [
+        {
+          "address": "",
+          "amount_msat": "2000000",
+          "confirmations": 0,
+          "created_at": "2026-12-22T10:00:00Z",
+          "delta_msat": "-1100000",
+          "fee_msat": "100000",
+          "finalized": false,
+          "id": "os_02",
+          "kind": "onchain_send",
+          "onchain_payment_id": "3333333333333333333333333333333333333333333333333333333333333333",
+          "returned_msat": "1000000",
+          "state": "confirming",
+          "status": "pending",
+          "txid": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        }
+      ],
+      "next": null
+    }
+  },
+  {
+    "decoder": "activity",
+    "kind": "EmptyField",
+    "value": {
+      "checkpoint": null,
+      "entries": [
+        {
+          "channel_id": null,
+          "confirmations": 0,
+          "created_at": "2026-12-22T10:00:00Z",
+          "delta_msat": null,
+          "fee_msat": null,
+          "finalized": false,
+          "id": "ab_01",
+          "kind": "anchor_bump",
+          "state": "unconfirmed",
+          "status": "pending",
+          "txid": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        },
+        {
+          "channel_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "confirmations": 6,
+          "created_at": "2026-12-22T10:00:00Z",
+          "delta_msat": "-500000",
+          "fee_msat": "500000",
+          "finalized": true,
+          "id": "ab_02",
+          "kind": "anchor_bump",
+          "state": "confirmed",
+          "status": "settled",
+          "txid": "a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2"
+        },
+        {
+          "channel_balance_msat": "1100000",
+          "channel_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "claimed_msat": "900000",
+          "close_loss_msat": "50000",
+          "closing_type": "cooperative",
+          "created_at": "2026-12-22T10:00:00Z",
+          "delta_msat": "-200000",
+          "fee_msat": "150000",
+          "finalized": true,
+          "funding_txid": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "funding_vout": 1,
+          "id": "cc_01",
+          "kind": "channel_close",
+          "state": "settled",
+          "status": "settled",
+          "unlock_height": null
+        },
+        {
+          "channel_balance_msat": null,
+          "channel_id": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "claimed_msat": "0",
+          "close_loss_msat": null,
+          "closing_type": "local_force",
+          "created_at": "2026-12-22T10:00:00Z",
+          "delta_msat": null,
+          "fee_msat": null,
+          "finalized": false,
+          "funding_txid": null,
+          "funding_vout": null,
+          "id": "cc_02",
+          "kind": "channel_close",
+          "state": "closing",
+          "status": "pending",
+          "unlock_height": 344
+        },
+        {
+          "channel_balance_msat": null,
+          "channel_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "claimed_msat": "900000",
+          "close_loss_msat": null,
+          "closing_type": "other",
+          "created_at": "2026-12-22T10:00:00Z",
+          "delta_msat": "0",
+          "fee_msat": null,
+          "finalized": true,
+          "funding_txid": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "funding_vout": 1,
+          "id": "cc_03",
+          "kind": "channel_close",
+          "state": "settled",
+          "status": "settled",
+          "unlock_height": null
+        },
+        {
+          "channel_balance_msat": null,
+          "channel_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "claimed_msat": "900000",
+          "close_loss_msat": null,
+          "closing_type": "remote_force",
+          "created_at": "2026-12-22T10:00:00Z",
+          "delta_msat": null,
+          "fee_msat": null,
+          "finalized": false,
+          "funding_txid": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "funding_vout": 1,
+          "id": "cc_04",
+          "kind": "channel_close",
+          "state": "closing",
+          "status": "pending",
+          "unlock_height": null
+        },
+        {
+          "channel_balance_msat": null,
+          "channel_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "claimed_msat": "900000",
+          "close_loss_msat": null,
+          "closing_type": "revoked",
+          "created_at": "2026-12-22T10:00:00Z",
+          "delta_msat": "-100000",
+          "fee_msat": null,
+          "finalized": true,
+          "funding_txid": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "funding_vout": 1,
+          "id": "cc_05",
+          "kind": "channel_close",
+          "state": "settled",
+          "status": "settled",
+          "unlock_height": null
+        },
+        {
+          "amount_msat": "1000000",
+          "created_at": "2026-12-22T10:00:00Z",
+          "delta_msat": "1000000",
+          "fee_msat": "0",
+          "finalized": true,
+          "id": "lr_01",
+          "kind": "ln_receive",
+          "payment_hash": "1111111111111111111111111111111111111111111111111111111111111111",
+          "status": "settled"
+        },
+        {
+          "amount_msat": "990000",
+          "created_at": "2026-12-22T10:00:00Z",
+          "delta_msat": "990000",
+          "fee_msat": "10000",
+          "finalized": true,
+          "id": "lr_02",
+          "kind": "ln_receive",
+          "payment_hash": "1111111111111111111111111111111111111111111111111111111111111111",
+          "status": "settled"
+        },
+        {
+          "amount_msat": "50000",
+          "created_at": "2026-12-22T10:00:00Z",
+          "delta_msat": "-50000",
+          "failure": null,
+          "fee_msat": null,
+          "finalized": false,
+          "id": "ls_01",
+          "kind": "ln_send",
+          "payment_hash": "2222222222222222222222222222222222222222222222222222222222222222",
+          "status": "pending"
+        },
+        {
+          "amount_msat": "50000",
+          "created_at": "2026-12-22T10:00:00Z",
+          "delta_msat": "-50012",
+          "failure": null,
+          "fee_msat": "12",
+          "finalized": true,
+          "id": "ls_02",
+          "kind": "ln_send",
+          "payment_hash": "2222222222222222222222222222222222222222222222222222222222222222",
+          "status": "settled"
+        },
+        {
+          "amount_msat": "50000",
+          "created_at": "2026-12-22T10:00:00Z",
+          "delta_msat": "-50000",
+          "failure": null,
+          "fee_msat": "0",
+          "finalized": true,
+          "id": "ls_03",
+          "kind": "ln_send",
+          "payment_hash": "2222222222222222222222222222222222222222222222222222222222222222",
+          "status": "settled"
+        },
+        {
+          "amount_msat": "50000",
+          "created_at": "2026-12-22T10:00:00Z",
+          "delta_msat": "0",
+          "failure": {
+            "reason": "route_not_found"
+          },
+          "fee_msat": null,
+          "finalized": true,
+          "id": "ls_04",
+          "kind": "ln_send",
+          "payment_hash": "2222222222222222222222222222222222222222222222222222222222222222",
+          "status": "failed"
+        },
+        {
+          "amount_msat": "2000000",
+          "confirmations": 0,
+          "created_at": "2026-12-22T10:00:00Z",
+          "delta_msat": "2000000",
+          "finalized": false,
+          "id": "od_01",
+          "kind": "onchain_deposit",
+          "state": "unconfirmed",
+          "status": "pending",
+          "txid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
+        {
+          "amount_msat": "2000000",
+          "confirmations": 6,
+          "created_at": "2026-12-22T10:00:00Z",
+          "delta_msat": "2000000",
+          "finalized": true,
+          "id": "od_02",
+          "kind": "onchain_deposit",
+          "state": "confirmed",
+          "status": "settled",
+          "txid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
+        {
+          "amount_msat": "2000000",
+          "confirmations": 0,
+          "created_at": "2026-12-22T10:00:00Z",
+          "delta_msat": "0",
+          "finalized": true,
+          "id": "od_03",
+          "kind": "onchain_deposit",
+          "state": "conflicted",
+          "status": "failed",
+          "txid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
+        {
+          "address": "bcrt1qfixtureaddress",
+          "amount_msat": null,
+          "confirmations": 0,
+          "created_at": "2026-12-22T10:00:00Z",
+          "delta_msat": null,
+          "fee_msat": null,
+          "finalized": false,
+          "id": "os_01",
+          "kind": "onchain_send",
+          "onchain_payment_id": "3333333333333333333333333333333333333333333333333333333333333333",
+          "returned_msat": "0",
+          "state": "negotiating",
+          "status": "pending",
+          "txid": null
+        },
+        {
+          "address": "bcrt1qfixtureaddress",
+          "amount_msat": "2000000",
+          "confirmations": 0,
+          "created_at": "2026-12-22T10:00:00Z",
+          "delta_msat": "-1100000",
+          "fee_msat": "100000",
+          "finalized": false,
+          "id": "os_02",
+          "kind": "onchain_send",
+          "onchain_payment_id": "3333333333333333333333333333333333333333333333333333333333333333",
+          "returned_msat": "1000000",
+          "state": "confirming",
+          "status": "pending",
+          "txid": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        },
+        {
+          "address": "bcrt1qfixtureaddress",
+          "amount_msat": "2000000",
+          "confirmations": 1,
+          "created_at": "2026-12-22T10:00:00Z",
+          "delta_msat": "-1100000",
+          "fee_msat": "100000",
+          "finalized": true,
+          "id": "os_03",
+          "kind": "onchain_send",
+          "onchain_payment_id": "3333333333333333333333333333333333333333333333333333333333333333",
+          "returned_msat": "1000000",
+          "state": "confirmed",
+          "status": "settled",
+          "txid": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        },
+        {
+          "address": "bcrt1qfixtureaddress",
+          "amount_msat": "2000000",
+          "confirmations": 0,
+          "created_at": "2026-12-22T10:00:00Z",
+          "delta_msat": "0",
+          "fee_msat": "100000",
+          "finalized": true,
+          "id": "os_04",
+          "kind": "onchain_send",
+          "onchain_payment_id": "3333333333333333333333333333333333333333333333333333333333333333",
+          "returned_msat": "1000000",
+          "state": "conflicted",
+          "status": "failed",
+          "txid": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        },
+        {
+          "address": "bcrt1qfixtureaddress",
+          "amount_msat": null,
+          "confirmations": 0,
+          "created_at": "2026-12-22T10:00:00Z",
+          "delta_msat": "0",
+          "fee_msat": null,
+          "finalized": true,
+          "id": "os_05",
+          "kind": "onchain_send",
+          "onchain_payment_id": "3333333333333333333333333333333333333333333333333333333333333333",
+          "returned_msat": "0",
+          "state": "failed",
+          "status": "failed",
+          "txid": null
+        },
+        {
+          "added_msat": "5000000",
+          "confirmations": 0,
+          "created_at": "2026-12-22T10:00:00Z",
+          "delta_msat": "-300000",
+          "fee_msat": "300000",
+          "finalized": false,
+          "id": "si_01",
+          "kind": "splice_in",
+          "state": "unconfirmed",
+          "status": "pending",
+          "txid": "9999999999999999999999999999999999999999999999999999999999999999"
+        },
+        {
+          "added_msat": "5000000",
+          "confirmations": 1,
+          "created_at": "2026-12-22T10:00:00Z",
+          "delta_msat": "-300000",
+          "fee_msat": "300000",
+          "finalized": true,
+          "id": "si_02",
+          "kind": "splice_in",
+          "state": "confirmed",
+          "status": "settled",
+          "txid": "9999999999999999999999999999999999999999999999999999999999999999"
+        },
+        {
+          "added_msat": "5000000",
+          "confirmations": 0,
+          "created_at": "2026-12-22T10:00:00Z",
+          "delta_msat": "0",
+          "fee_msat": "300000",
+          "finalized": true,
+          "id": "si_03",
+          "kind": "splice_in",
+          "state": "conflicted",
+          "status": "failed",
+          "txid": "9999999999999999999999999999999999999999999999999999999999999999"
+        },
+        {
+          "added_msat": "5000000",
+          "confirmations": 0,
+          "created_at": "2026-12-22T10:00:00Z",
+          "delta_msat": "0",
+          "fee_msat": "300000",
+          "finalized": true,
+          "id": "si_04",
+          "kind": "splice_in",
+          "state": "failed",
+          "status": "failed",
+          "txid": null
+        },
+        {
+          "created_at": "2026-12-22T10:00:00Z",
+          "delta_msat": "-1",
+          "finalized": true,
+          "id": "un_01",
+          "kind": "unattributed",
+          "status": "settled"
+        },
+        {
+          "id": "lr_00",
+          "problem": {
+            "causes": [
+              "corrupt"
+            ],
+            "detail": "Check the store.",
+            "status": 500,
+            "title": "The activity feed cannot be read",
+            "type": "/problems/activity-unreadable"
+          }
+        }
+      ],
+      "next": ""
+    }
+  },
+  {
+    "decoder": "activity",
+    "kind": "Malformed",
+    "value": {
+      "checkpoint": null,
+      "entries": [
+        {
+          "created_at": "2026-12-22T10:00:00Z",
+          "delta_msat": "-1",
+          "finalized": true,
+          "id": "un_01",
+          "kind": "unattributed",
+          "status": "done"
+        }
+      ],
+      "next": null
+    }
+  },
+  {
+    "decoder": "activity",
+    "kind": "Malformed",
+    "value": {
+      "checkpoint": null,
+      "entries": [
+        {
+          "created_at": "2026-12-22T10:00:00Z",
+          "delta_msat": "+1",
+          "finalized": true,
+          "id": "un_01",
+          "kind": "unattributed",
+          "status": "settled"
+        }
+      ],
+      "next": null
+    }
+  },
+  {
+    "decoder": "activity",
+    "kind": "Malformed",
+    "value": {
+      "checkpoint": null,
+      "entries": [
+        {
+          "created_at": "2026-12-22T10:00:00Z",
+          "delta_msat": "-1",
+          "finalized": true,
+          "id": "un_01",
+          "kind": "airdrop",
+          "status": "settled"
+        }
+      ],
+      "next": null
+    }
+  },
+  {
+    "decoder": "activity",
+    "kind": "Malformed",
+    "value": {
+      "checkpoint": null,
+      "entries": [
+        {
+          "amount_msat": "1000000",
+          "created_at": "2026-12-22T10:00:00Z",
+          "delta_msat": "1000000",
+          "finalized": true,
+          "id": "lr_01",
+          "kind": "ln_receive",
+          "payment_hash": "1111111111111111111111111111111111111111111111111111111111111111",
+          "status": "settled"
+        }
+      ],
+      "next": null
+    }
+  },
+  {
     "decoder": "balance",
     "kind": "EmptyPendingChannelId",
     "value": {

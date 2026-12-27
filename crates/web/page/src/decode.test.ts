@@ -97,10 +97,14 @@ test("every fixture tender-api serializes decodes", () => {
 });
 
 const EVERY_KIND: Record<decode.DecodeKind, true> = {
+  ActivityFailureNotFailed: true,
+  ActivityId: true,
+  CloseFieldRuledOut: true,
   ConfirmationsWithoutFunding: true,
   EmptyAddress: true,
   EmptyAddressQr: true,
   EmptyFailureReason: true,
+  EmptyField: true,
   EmptyNodeId: true,
   EmptyPendingChannelId: true,
   EmptyPendingPaymentHash: true,
@@ -120,6 +124,7 @@ const EVERY_KIND: Record<decode.DecodeKind, true> = {
   Malformed: true,
   NoLspFee: true,
   NonFailedPaymentWithFailure: true,
+  NotHex32: true,
   PaidMissingAmounts: true,
   PendingSumMismatch: true,
   QuotedWithoutWithheld: true,
@@ -131,6 +136,7 @@ const EVERY_KIND: Record<decode.DecodeKind, true> = {
 
 test("each invariant's fixture is refused with its own error", () => {
   const decoders: Record<string, (value: unknown) => unknown> = {
+    activity: decode.activityPage,
     address: decode.address,
     balance: decode.balance,
     channels: decode.channels,
@@ -144,7 +150,7 @@ test("each invariant's fixture is refused with its own error", () => {
     payment: decode.payment,
   };
   const invalid = fixture("invalid") as { kind: decode.DecodeKind; decoder: string; value: unknown; field?: string }[];
-  assert.equal(invalid.length, 36);
+  assert.equal(invalid.length, 49);
   assert.deepEqual([...new Set(invalid.map(({ kind }) => kind))].sort(), Object.keys(EVERY_KIND).sort());
   for (const { kind, decoder, value, field } of invalid) {
     const run = decoders[decoder];
@@ -158,4 +164,48 @@ test("a balance without its sync times has none, as the CLI reads an older daemo
   const { synced_at: _a, lightning_synced_at: _l, onchain_synced_at: _o, ...older } = full ?? {};
   const read = decode.balance(older);
   assert.deepEqual([read.syncedAt, read.lightningSyncedAt, read.onchainSyncedAt], [null, null, null]);
+});
+
+test("a signed amount is digits with an optional minus, within i128", () => {
+  assert.equal(decode.signedMsat("-170141183460469231731687303715884105728", "a"), -(2n ** 127n));
+  assert.equal(decode.signedMsat("170141183460469231731687303715884105727", "a"), 2n ** 127n - 1n);
+  assert.equal(decode.signedMsat("0", "a"), 0n);
+  for (const text of ["", "-", "+1", "-0", "01", "1.5", "170141183460469231731687303715884105728"]) {
+    refused(() => decode.signedMsat(text, "a"), "Malformed");
+  }
+  refused(() => decode.signedMsat(-1, "a"), "Malformed");
+});
+
+test("the activity fixtures decode to every kind, the problem rows and the checkpoint", () => {
+  const [first, last] = (fixture("activity") as unknown[]).map(decode.activityPage);
+  const items = [...(first?.entries ?? []), ...(last?.entries ?? [])];
+  const entries = items.flatMap((item) => (item.kind === "entry" ? [item.entry] : []));
+  assert.deepEqual([...new Set(entries.map((entry) => entry.kind.kind))].sort(), [
+    "anchor_bump",
+    "channel_close",
+    "ln_receive",
+    "ln_send",
+    "onchain_deposit",
+    "onchain_send",
+    "splice_in",
+    "unattributed",
+  ]);
+  assert.equal(entries.length, items.length - 2);
+  assert.deepEqual(
+    items.flatMap((item) => (item.kind === "problem" ? [[item.id, item.title]] : [])),
+    [
+      ["lr_00", "The activity feed cannot be read"],
+      [null, "The activity feed cannot be read"],
+    ],
+  );
+  assert.deepEqual([first?.next, first?.checkpoint, last?.next], ["activity.3132", null, null]);
+  assert.deepEqual(last?.checkpoint, {
+    openingBalance: 0n,
+    balance: -7n,
+    count: 50,
+    updatedAt: decode.timestamp("2026-12-22T10:00:00Z"),
+  });
+  const closes = entries.flatMap((entry) => (entry.kind.kind === "channel_close" ? [entry.kind.close] : []));
+  assert.deepEqual(closes[0], { type: "cooperative", state: "settled", balance: 1_100_000n, loss: 50_000n });
+  assert.deepEqual(closes[1], { type: "local_force", state: "closing" });
 });

@@ -1148,10 +1148,57 @@ fn invalid_others() -> Vec<Value> {
     ]
 }
 
+fn invalid_activity() -> Vec<Value> {
+    let pages = activity();
+    let first = json!(pages.first());
+    let entries: Vec<ActivityEntry> = activity_entries();
+    let of = |id: &str| json!(entries.iter().find(|entry| entry.id == id));
+    let page = |kind: &str, item: Value| {
+        invalid(
+            kind,
+            "activity",
+            json!({ "entries": [item], "checkpoint": null, "next": null }),
+        )
+    };
+    let edited = |kind: &str, id: &str, field: &str, value: Value| {
+        page(kind, with(of(id), |entry| entry[field] = value))
+    };
+    vec![
+        edited(
+            "ActivityFailureNotFailed",
+            "ls_04",
+            "status",
+            json!("settled"),
+        ),
+        edited("ActivityId", "un_01", "id", json!("")),
+        edited("CloseFieldRuledOut", "cc_01", "state", json!("closing")),
+        edited(
+            "CloseFieldRuledOut",
+            "cc_02",
+            "channel_balance_msat",
+            json!("1"),
+        ),
+        edited("CloseFieldRuledOut", "cc_05", "close_loss_msat", json!("1")),
+        edited("HalfAFunding", "cc_01", "funding_vout", Value::Null),
+        edited("NotHex32", "lr_01", "payment_hash", json!("ab")),
+        edited("EmptyField", "os_02", "address", json!("")),
+        invalid(
+            "EmptyField",
+            "activity",
+            with(first, |page| page["next"] = json!("")),
+        ),
+        edited("Malformed", "un_01", "status", json!("done")),
+        edited("Malformed", "un_01", "delta_msat", json!("+1")),
+        edited("Malformed", "un_01", "kind", json!("airdrop")),
+        page("Malformed", without(of("lr_01"), "fee_msat")),
+    ]
+}
+
 /// One fixture per invariant the page's decoders hold, named after the CLI's `InvalidResponse`
 /// variant it shares, and the shapes no `tender-api` value has.
 fn invalids() -> Vec<Value> {
     [
+        invalid_activity(),
         invalid_balances(),
         invalid_events(),
         invalid_invoices(),

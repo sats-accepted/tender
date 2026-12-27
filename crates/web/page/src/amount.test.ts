@@ -3,8 +3,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { MAX_SATS, formatted, sats } from "./amount.js";
-import type { Msat } from "./domain.js";
+import { MAX_SATS, balanceFormatted, formatted, sats, signedFormatted } from "./amount.js";
+import type { Msat, SignedMsat } from "./domain.js";
 
 test("whole sats are millisatoshis a thousand times over, from 0 up to u64::MAX / 1000", () => {
   assert.deepEqual(sats("0"), { kind: "ok", amount: 0n });
@@ -28,4 +28,15 @@ test("an amount shows as sats, with its millisatoshis after the point and no tra
   assert.equal(shown(1500n), "1.5 sat");
   assert.equal(shown(1010n), "1.01 sat");
   assert.equal(shown(18_446_744_073_709_551_615n), "18446744073709551.615 sat");
+});
+
+test("a change shows its sign, to the millisatoshi, and zero shows none", () => {
+  const signed = (amount: bigint): string => signedFormatted(amount as SignedMsat);
+  assert.equal(signed(100_000n), "+100 sat");
+  assert.equal(signed(-100_000n), "-100 sat");
+  assert.equal(signed(0n), "0 sat");
+  assert.equal(signed(1n), "+0.001 sat");
+  assert.equal(signed(-1_500n), "-1.5 sat");
+  assert.equal(balanceFormatted(5_000n as SignedMsat), "5 sat");
+  assert.equal(balanceFormatted(-5_000n as SignedMsat), "-5 sat");
 });

@@ -155,6 +155,116 @@ export type HeldPart =
       readonly maxShare: SharePercent;
     };
 
+declare const signedBrand: unique symbol;
+/** A change in millisatoshis, within `i128`. */
+export type SignedMsat = bigint & { readonly [signedBrand]: true };
+
+export type ActivityStatus = "failed" | "pending" | "settled";
+export type ActivityClosingType = "cooperative" | "local_force" | "other" | "remote_force" | "revoked";
+export type ActivityCloseState = "closing" | "settled";
+export type ActivityTxState = "confirmed" | "conflicted" | "unconfirmed";
+export type ActivitySpliceState = "confirmed" | "conflicted" | "failed" | "unconfirmed";
+export type OnchainPaymentState = "confirmed" | "confirming" | "conflicted" | "failed" | "negotiating";
+
+/** How a channel was closed; only a cooperative close has a balance from before it, and a loss once settled. */
+export type Close =
+  | { readonly type: "cooperative"; readonly state: "closing"; readonly balance: Msat | null }
+  | {
+      readonly type: "cooperative";
+      readonly state: "settled";
+      readonly balance: Msat | null;
+      readonly loss: SignedMsat | null;
+    }
+  | { readonly type: Exclude<ActivityClosingType, "cooperative">; readonly state: ActivityCloseState };
+
+export interface Outpoint {
+  readonly txid: string;
+  readonly vout: number;
+}
+
+export type ActivityKind =
+  | {
+      readonly kind: "anchor_bump";
+      readonly channel: string | null;
+      readonly confirmations: number;
+      readonly fee: Msat | null;
+      readonly state: ActivityTxState;
+      readonly txid: string;
+    }
+  | {
+      readonly kind: "channel_close";
+      readonly channel: string;
+      readonly close: Close;
+      readonly claimed: SignedMsat;
+      readonly fee: Msat | null;
+      readonly funding: Outpoint | null;
+      readonly unlockHeight: number | null;
+    }
+  | { readonly kind: "ln_receive"; readonly amount: Msat; readonly fee: Msat; readonly paymentHash: string }
+  | {
+      readonly kind: "ln_send";
+      readonly amount: Msat;
+      /** Only on an entry whose status is `failed`. */
+      readonly failure: Failure | null;
+      readonly fee: Msat | null;
+      readonly paymentHash: string;
+    }
+  | {
+      readonly kind: "onchain_deposit";
+      readonly amount: Msat;
+      readonly confirmations: number;
+      readonly state: ActivityTxState;
+      readonly txid: string;
+    }
+  | {
+      readonly kind: "onchain_send";
+      readonly paymentId: string;
+      readonly address: string;
+      readonly amount: Msat | null;
+      readonly fee: Msat | null;
+      /** What of the amount and fee came back to the wallet's own addresses. */
+      readonly returned: Msat;
+      readonly confirmations: number;
+      readonly state: OnchainPaymentState;
+      readonly txid: string | null;
+    }
+  | {
+      readonly kind: "splice_in";
+      readonly added: Msat;
+      readonly confirmations: number;
+      readonly fee: Msat;
+      readonly state: ActivitySpliceState;
+      readonly txid: string | null;
+    }
+  | { readonly kind: "unattributed" };
+
+export interface ActivityEntry {
+  readonly id: string;
+  readonly createdAt: Timestamp;
+  readonly status: ActivityStatus;
+  /** The change to the balance; null while it is not yet known. */
+  readonly delta: SignedMsat | null;
+  readonly finalized: boolean;
+  readonly kind: ActivityKind;
+}
+
+export type ActivityPageItem =
+  | { readonly kind: "entry"; readonly entry: ActivityEntry }
+  | { readonly kind: "problem"; readonly id: string | null; readonly title: string; readonly detail: string };
+
+export interface ActivityCheckpoint {
+  readonly openingBalance: SignedMsat | null;
+  readonly balance: SignedMsat;
+  readonly count: number;
+  readonly updatedAt: Timestamp;
+}
+
+export interface ActivityPage {
+  readonly entries: readonly ActivityPageItem[];
+  readonly checkpoint: ActivityCheckpoint | null;
+  readonly next: string | null;
+}
+
 /** An event of the stream: a cue to read `path` again, never money (spec 01, The API). */
 export type StreamEvent =
   | {

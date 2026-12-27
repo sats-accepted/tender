@@ -556,6 +556,49 @@ async fn a_forwarded_answer_keeps_its_status_type_and_body_signed_and_moves_its_
 }
 
 #[tokio::test]
+async fn activity_forwards_its_cursor_and_signs_the_daemons_answer() {
+    let dir = Dir::new("activity");
+    let daemon = Daemon::start(&dir.socket(), |seen| match seen.target.as_str() {
+        "/activity?cursor=bad" => json(
+            StatusCode::BAD_REQUEST,
+            r#"{"type":"/problems/invalid-cursor"}"#,
+        ),
+        _ => json(StatusCode::OK, r#"{"entries":[]}"#),
+    });
+    let (state, _) = state(dir.socket());
+    for (target, status, expected) in [
+        ("/api/activity", StatusCode::OK, r#"{"entries":[]}"#),
+        (
+            "/api/activity?cursor=activity.3132",
+            StatusCode::OK,
+            r#"{"entries":[]}"#,
+        ),
+        (
+            "/api/activity?cursor=bad",
+            StatusCode::BAD_REQUEST,
+            r#"{"type":"/problems/invalid-cursor"}"#,
+        ),
+    ] {
+        let (answer, body) = handled(&state, empty_body(api(Method::GET, target))).await;
+        assert_eq!(answer.status(), status, "{target}");
+        assert_eq!(&body[..], expected.as_bytes(), "{target}");
+        assert!(
+            verifies(&answer, &body, SignedBy::Session(&session())),
+            "{target}"
+        );
+    }
+    let targets: Vec<String> = daemon.seen().into_iter().map(|seen| seen.target).collect();
+    assert_eq!(
+        targets,
+        [
+            "/activity",
+            "/activity?cursor=activity.3132",
+            "/activity?cursor=bad",
+        ]
+    );
+}
+
+#[tokio::test]
 async fn a_body_over_64_kib_counted_while_reading_is_refused_signed_and_never_sent() {
     let dir = Dir::new("long-body");
     let daemon = Daemon::start(&dir.socket(), |_| json(StatusCode::OK, "{}"));

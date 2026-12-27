@@ -9,15 +9,19 @@ use http::StatusCode;
 use serde::Serialize;
 use serde_json::{Value, json};
 use tender_api::{
-    Address, Balance, Changed, Channel, ChannelState, Channels, Commitments, EVENT_INVOICE_EXPIRED,
+    ActivityCheckpoint, ActivityCloseState, ActivityClosingType, ActivityEntry, ActivityKind,
+    ActivityPage, ActivityPageItem, ActivitySpliceState, ActivityStatus, ActivityTxState, Address,
+    Balance, Changed, Channel, ChannelState, Channels, Commitments, EVENT_INVOICE_EXPIRED,
     EVENT_INVOICE_PAID, EVENT_INVOICE_PAYMENT_FAILED, EVENT_LAGGED, EVENT_NAMES,
     EVENT_ONCHAIN_PAYMENT_BUMP_FAILED, EVENT_ONCHAIN_PAYMENT_CONFIRMED,
     EVENT_ONCHAIN_PAYMENT_CONFIRMING, EVENT_ONCHAIN_PAYMENT_CONFLICTED,
     EVENT_ONCHAIN_PAYMENT_FAILED, EVENT_ONCHAIN_RECEIVED, EVENT_PAYMENT_FAILED,
     EVENT_PAYMENT_SUCCEEDED, EVENT_SPLICE_IN_CONFIRMED, EVENT_SPLICE_IN_FAILED,
     EVENT_SPLICE_IN_HELD, EVENT_SPLICE_IN_STARTED, Failure, Fee, HeldPart, Invoice, InvoiceState,
-    Lagged, MsatString, Node, Payment, PaymentState, PendingPart,
+    Lagged, MsatString, Node, OnchainPaymentState, Payment, PaymentState, PendingPart,
+    ProblemDetails, SignedMsatString,
 };
+use tender_core::activity::SignedMsat;
 use tender_core::amount::Msat;
 
 use crate::credential::{Code, LinkId};
@@ -363,6 +367,496 @@ fn payments() -> Vec<Payment> {
     payments
 }
 
+fn signed(amount: i128) -> SignedMsatString {
+    SignedMsatString(SignedMsat(amount))
+}
+
+fn entry(
+    id: &str,
+    status: ActivityStatus,
+    delta: Option<i128>,
+    kind: ActivityKind,
+) -> ActivityEntry {
+    ActivityEntry {
+        id: id.to_string(),
+        created_at: "2026-12-22T10:00:00Z".to_string(),
+        status,
+        delta_msat: delta.map(signed),
+        finalized: status != ActivityStatus::Pending,
+        kind,
+    }
+}
+
+fn anchor_bumps() -> Vec<ActivityEntry> {
+    vec![
+        entry(
+            "ab_01",
+            ActivityStatus::Pending,
+            None,
+            ActivityKind::AnchorBump {
+                channel_id: None,
+                confirmations: 0,
+                fee_msat: None,
+                state: ActivityTxState::Unconfirmed,
+                txid: hash("a1"),
+            },
+        ),
+        entry(
+            "ab_02",
+            ActivityStatus::Settled,
+            Some(-500_000),
+            ActivityKind::AnchorBump {
+                channel_id: Some(hash("cc")),
+                confirmations: 6,
+                fee_msat: Some(msat(500_000)),
+                state: ActivityTxState::Confirmed,
+                txid: hash("a2"),
+            },
+        ),
+    ]
+}
+
+fn channel_close(closing_type: ActivityClosingType, state: ActivityCloseState) -> ActivityKind {
+    ActivityKind::ChannelClose {
+        channel_id: hash("cc"),
+        closing_type,
+        channel_balance_msat: None,
+        claimed_msat: signed(900_000),
+        fee_msat: None,
+        close_loss_msat: None,
+        funding_txid: Some(hash("ee")),
+        funding_vout: Some(1),
+        state,
+        unlock_height: None,
+    }
+}
+
+fn channel_closes() -> Vec<ActivityEntry> {
+    vec![
+        entry(
+            "cc_01",
+            ActivityStatus::Settled,
+            Some(-200_000),
+            ActivityKind::ChannelClose {
+                channel_id: hash("cc"),
+                closing_type: ActivityClosingType::Cooperative,
+                channel_balance_msat: Some(msat(1_100_000)),
+                claimed_msat: signed(900_000),
+                fee_msat: Some(msat(150_000)),
+                close_loss_msat: Some(signed(50_000)),
+                funding_txid: Some(hash("ee")),
+                funding_vout: Some(1),
+                state: ActivityCloseState::Settled,
+                unlock_height: None,
+            },
+        ),
+        entry(
+            "cc_02",
+            ActivityStatus::Pending,
+            None,
+            ActivityKind::ChannelClose {
+                channel_id: hash("dd"),
+                closing_type: ActivityClosingType::LocalForce,
+                channel_balance_msat: None,
+                claimed_msat: signed(0),
+                fee_msat: None,
+                close_loss_msat: None,
+                funding_txid: None,
+                funding_vout: None,
+                state: ActivityCloseState::Closing,
+                unlock_height: Some(344),
+            },
+        ),
+        entry(
+            "cc_03",
+            ActivityStatus::Settled,
+            Some(0),
+            channel_close(ActivityClosingType::Other, ActivityCloseState::Settled),
+        ),
+        entry(
+            "cc_04",
+            ActivityStatus::Pending,
+            None,
+            channel_close(
+                ActivityClosingType::RemoteForce,
+                ActivityCloseState::Closing,
+            ),
+        ),
+        entry(
+            "cc_05",
+            ActivityStatus::Settled,
+            Some(-100_000),
+            channel_close(ActivityClosingType::Revoked, ActivityCloseState::Settled),
+        ),
+    ]
+}
+
+fn ln_receives() -> Vec<ActivityEntry> {
+    [("lr_01", 0, 1_000_000), ("lr_02", 10_000, 990_000)]
+        .map(|(id, fee, amount)| {
+            entry(
+                id,
+                ActivityStatus::Settled,
+                Some(i128::from(amount)),
+                ActivityKind::LnReceive {
+                    amount_msat: msat(amount),
+                    fee_msat: msat(fee),
+                    payment_hash: hash("11"),
+                },
+            )
+        })
+        .into()
+}
+
+fn ln_send(
+    id: &str,
+    status: ActivityStatus,
+    delta: i128,
+    fee: Option<u64>,
+    failure: Option<Failure>,
+) -> ActivityEntry {
+    entry(
+        id,
+        status,
+        Some(delta),
+        ActivityKind::LnSend {
+            amount_msat: msat(50_000),
+            failure,
+            fee_msat: fee.map(msat),
+            payment_hash: hash("22"),
+        },
+    )
+}
+
+fn ln_sends() -> Vec<ActivityEntry> {
+    vec![
+        ln_send("ls_01", ActivityStatus::Pending, -50_000, None, None),
+        ln_send("ls_02", ActivityStatus::Settled, -50_012, Some(12), None),
+        ln_send("ls_03", ActivityStatus::Settled, -50_000, Some(0), None),
+        ln_send(
+            "ls_04",
+            ActivityStatus::Failed,
+            0,
+            None,
+            Some(plain("route_not_found")),
+        ),
+    ]
+}
+
+fn onchain_deposits() -> Vec<ActivityEntry> {
+    [
+        (
+            "od_01",
+            ActivityStatus::Pending,
+            0,
+            ActivityTxState::Unconfirmed,
+        ),
+        (
+            "od_02",
+            ActivityStatus::Settled,
+            6,
+            ActivityTxState::Confirmed,
+        ),
+        (
+            "od_03",
+            ActivityStatus::Failed,
+            0,
+            ActivityTxState::Conflicted,
+        ),
+    ]
+    .map(|(id, status, confirmations, state)| {
+        entry(
+            id,
+            status,
+            Some(if status == ActivityStatus::Failed {
+                0
+            } else {
+                2_000_000
+            }),
+            ActivityKind::OnchainDeposit {
+                amount_msat: msat(2_000_000),
+                confirmations,
+                state,
+                txid: hash("bb"),
+            },
+        )
+    })
+    .into()
+}
+
+fn onchain_sends() -> Vec<ActivityEntry> {
+    [
+        (
+            "os_01",
+            ActivityStatus::Pending,
+            OnchainPaymentState::Negotiating,
+        ),
+        (
+            "os_02",
+            ActivityStatus::Pending,
+            OnchainPaymentState::Confirming,
+        ),
+        (
+            "os_03",
+            ActivityStatus::Settled,
+            OnchainPaymentState::Confirmed,
+        ),
+        (
+            "os_04",
+            ActivityStatus::Failed,
+            OnchainPaymentState::Conflicted,
+        ),
+        ("os_05", ActivityStatus::Failed, OnchainPaymentState::Failed),
+    ]
+    .map(|(id, status, state)| {
+        let signed_tx = !matches!(
+            state,
+            OnchainPaymentState::Failed | OnchainPaymentState::Negotiating
+        );
+        let delta = match state {
+            OnchainPaymentState::Confirmed | OnchainPaymentState::Confirming => Some(-1_100_000),
+            OnchainPaymentState::Conflicted | OnchainPaymentState::Failed => Some(0),
+            OnchainPaymentState::Negotiating => None,
+        };
+        entry(
+            id,
+            status,
+            delta,
+            ActivityKind::OnchainSend {
+                onchain_payment_id: hash("33"),
+                address: "bcrt1qfixtureaddress".to_string(),
+                amount_msat: signed_tx.then(|| msat(2_000_000)),
+                fee_msat: signed_tx.then(|| msat(100_000)),
+                returned_msat: msat(if signed_tx { 1_000_000 } else { 0 }),
+                confirmations: u32::from(state == OnchainPaymentState::Confirmed),
+                state,
+                txid: signed_tx.then(|| hash("dd")),
+            },
+        )
+    })
+    .into()
+}
+
+fn splice_ins() -> Vec<ActivityEntry> {
+    [
+        (
+            "si_01",
+            ActivityStatus::Pending,
+            ActivitySpliceState::Unconfirmed,
+        ),
+        (
+            "si_02",
+            ActivityStatus::Settled,
+            ActivitySpliceState::Confirmed,
+        ),
+        (
+            "si_03",
+            ActivityStatus::Failed,
+            ActivitySpliceState::Conflicted,
+        ),
+        ("si_04", ActivityStatus::Failed, ActivitySpliceState::Failed),
+    ]
+    .map(|(id, status, state)| {
+        entry(
+            id,
+            status,
+            Some(if status == ActivityStatus::Failed {
+                0
+            } else {
+                -300_000
+            }),
+            ActivityKind::SpliceIn {
+                added_msat: msat(5_000_000),
+                confirmations: u32::from(state == ActivitySpliceState::Confirmed),
+                fee_msat: msat(300_000),
+                state,
+                txid: (state != ActivitySpliceState::Failed).then(|| hash("99")),
+            },
+        )
+    })
+    .into()
+}
+
+fn activity_entries() -> Vec<ActivityEntry> {
+    let entries = [
+        anchor_bumps(),
+        channel_closes(),
+        ln_receives(),
+        ln_sends(),
+        onchain_deposits(),
+        onchain_sends(),
+        splice_ins(),
+        vec![entry(
+            "un_01",
+            ActivityStatus::Settled,
+            Some(-1),
+            ActivityKind::Unattributed {},
+        )],
+    ]
+    .concat();
+    covers(
+        &entries,
+        |entry| match entry.kind {
+            ActivityKind::AnchorBump { .. } => 0,
+            ActivityKind::ChannelClose { .. } => 1,
+            ActivityKind::LnReceive { .. } => 2,
+            ActivityKind::LnSend { .. } => 3,
+            ActivityKind::OnchainDeposit { .. } => 4,
+            ActivityKind::OnchainSend { .. } => 5,
+            ActivityKind::SpliceIn { .. } => 6,
+            ActivityKind::Unattributed {} => 7,
+        },
+        8,
+    );
+    covers(
+        &entries,
+        |entry| match entry.status {
+            ActivityStatus::Failed => 0,
+            ActivityStatus::Pending => 1,
+            ActivityStatus::Settled => 2,
+        },
+        3,
+    );
+    activity_states_are_covered(&entries);
+    entries
+}
+
+/// Asserts that `entries` reach every variant of each kind's own enums.
+fn activity_states_are_covered(entries: &[ActivityEntry]) {
+    let closes: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| match entry.kind {
+            ActivityKind::ChannelClose {
+                closing_type,
+                state,
+                ..
+            } => Some((closing_type, state)),
+            _ => None,
+        })
+        .collect();
+    covers(
+        &closes,
+        |(closing_type, _)| match closing_type {
+            ActivityClosingType::Cooperative => 0,
+            ActivityClosingType::LocalForce => 1,
+            ActivityClosingType::Other => 2,
+            ActivityClosingType::RemoteForce => 3,
+            ActivityClosingType::Revoked => 4,
+        },
+        5,
+    );
+    covers(
+        &closes,
+        |(_, state)| match state {
+            ActivityCloseState::Closing => 0,
+            ActivityCloseState::Settled => 1,
+        },
+        2,
+    );
+    let deposits: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| match entry.kind {
+            ActivityKind::OnchainDeposit { state, .. } => Some(state),
+            _ => None,
+        })
+        .collect();
+    covers(
+        &deposits,
+        |state| match state {
+            ActivityTxState::Confirmed => 0,
+            ActivityTxState::Conflicted => 1,
+            ActivityTxState::Unconfirmed => 2,
+        },
+        3,
+    );
+    let sends: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| match entry.kind {
+            ActivityKind::OnchainSend { state, .. } => Some(state),
+            _ => None,
+        })
+        .collect();
+    covers(
+        &sends,
+        |state| match state {
+            OnchainPaymentState::Confirmed => 0,
+            OnchainPaymentState::Confirming => 1,
+            OnchainPaymentState::Conflicted => 2,
+            OnchainPaymentState::Failed => 3,
+            OnchainPaymentState::Negotiating => 4,
+        },
+        5,
+    );
+    let splices: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| match entry.kind {
+            ActivityKind::SpliceIn { state, .. } => Some(state),
+            _ => None,
+        })
+        .collect();
+    covers(
+        &splices,
+        |state| match state {
+            ActivitySpliceState::Confirmed => 0,
+            ActivitySpliceState::Conflicted => 1,
+            ActivitySpliceState::Failed => 2,
+            ActivitySpliceState::Unconfirmed => 3,
+        },
+        4,
+    );
+}
+
+fn activity_problem(id: Option<&str>) -> ActivityPageItem {
+    ActivityPageItem::Problem {
+        id: id.map(str::to_string),
+        problem: Box::new(ProblemDetails {
+            kind: "/problems/activity-unreadable".to_string(),
+            title: "The activity feed cannot be read".to_string(),
+            status: 500,
+            detail: "Check the store.".to_string(),
+            causes: vec!["corrupt".to_string()],
+            fields: serde_json::Map::new(),
+        }),
+    }
+}
+
+/// A first page, then the last, which alone has the checkpoint.
+fn activity() -> Vec<ActivityPage> {
+    let mut items: Vec<ActivityPageItem> = activity_entries()
+        .into_iter()
+        .map(|entry| ActivityPageItem::Entry(Box::new(entry)))
+        .collect();
+    items.push(activity_problem(Some("lr_00")));
+    let last = vec![activity_problem(None)];
+    let all: Vec<&ActivityPageItem> = items.iter().chain(&last).collect();
+    covers(
+        &all,
+        |item| match item {
+            ActivityPageItem::Entry(_) => 0,
+            ActivityPageItem::Problem { id: Some(_), .. } => 1,
+            ActivityPageItem::Problem { id: None, .. } => 2,
+        },
+        3,
+    );
+    vec![
+        ActivityPage {
+            entries: items,
+            checkpoint: None,
+            next: Some("activity.3132".to_string()),
+        },
+        ActivityPage {
+            entries: last,
+            checkpoint: Some(ActivityCheckpoint {
+                opening_balance_msat: Some(signed(0)),
+                checkpoint_balance_msat: signed(-7),
+                checkpoint_count: 50,
+                updated_at: "2026-12-22T10:00:00Z".to_string(),
+            }),
+            next: None,
+        },
+    ]
+}
+
 fn address() -> Address {
     Address {
         address: "bcrt1qfixtureaddress".to_string(),
@@ -703,6 +1197,7 @@ fn vectors() -> Value {
 
 #[test]
 fn the_pages_fixtures_are_what_tender_api_serializes() {
+    json_fixture("activity", &activity());
     json_fixture("address", &address());
     json_fixture("balance", &balances());
     json_fixture("channels", &channels());

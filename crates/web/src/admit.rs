@@ -116,8 +116,10 @@ impl fmt::Display for PaymentHash {
 }
 
 /// A daemon route the bridge forwards to; the event stream is [`Admission::Stream`].
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Route {
+    /// A page of the feed, after the daemon's cursor if it has one.
+    Activity(Option<String>),
     Balance,
     Channels,
     Invoice(PaymentHash),
@@ -128,18 +130,23 @@ pub enum Route {
 }
 
 impl Route {
-    pub fn method(self) -> Method {
+    pub fn method(&self) -> Method {
         match self {
-            Self::Balance | Self::Channels | Self::Invoice(_) | Self::Node | Self::Payment(_) => {
-                Method::GET
-            }
+            Self::Activity(_)
+            | Self::Balance
+            | Self::Channels
+            | Self::Invoice(_)
+            | Self::Node
+            | Self::Payment(_) => Method::GET,
             Self::NewAddress | Self::NewInvoice => Method::POST,
         }
     }
 
     /// The daemon's path, which is the bridge's without `/api`.
-    pub fn daemon_path(self) -> String {
+    pub fn daemon_path(&self) -> String {
         match self {
+            Self::Activity(None) => "/activity".to_string(),
+            Self::Activity(Some(cursor)) => format!("/activity?cursor={cursor}"),
             Self::Balance => "/balance".to_string(),
             Self::Channels => "/channels".to_string(),
             Self::Invoice(hash) => format!("/invoices/{hash}"),
@@ -151,7 +158,7 @@ impl Route {
     }
 
     /// Whether the bridge forwards the request's body and its `Content-Type`.
-    pub fn takes_body(self) -> bool {
+    pub fn takes_body(&self) -> bool {
         matches!(self, Self::NewInvoice)
     }
 }
@@ -341,6 +348,7 @@ impl Refusal {
 
 #[derive(Clone, Copy, Debug)]
 enum Resource<'a> {
+    Activity,
     Addresses,
     Asset(&'static Asset),
     Balance,
@@ -358,6 +366,7 @@ impl<'a> Resource<'a> {
     /// What `path` names; the bridge's routes before the page's files.
     fn of(path: &'a str, assets: &'static [Asset]) -> Option<Self> {
         match path {
+            "/api/activity" => Some(Self::Activity),
             "/api/addresses" => Some(Self::Addresses),
             "/api/balance" => Some(Self::Balance),
             "/api/channels" => Some(Self::Channels),
@@ -386,29 +395,31 @@ impl<'a> Resource<'a> {
 
     fn allow(self) -> &'static str {
         match self {
-            Self::Addresses | Self::Invoices | Self::Session | Self::Ticket => "POST",
-            Self::Asset(_) => "GET, HEAD",
-            Self::Balance
+            Self::Activity
+            | Self::Balance
             | Self::Channels
             | Self::Events
             | Self::Invoice(_)
             | Self::Node
             | Self::Payment(_) => "GET",
+            Self::Addresses | Self::Invoices | Self::Session | Self::Ticket => "POST",
+            Self::Asset(_) => "GET, HEAD",
         }
     }
 
     fn takes(self, method: &Method) -> bool {
         match self {
-            Self::Addresses | Self::Invoices | Self::Session | Self::Ticket => {
-                method == Method::POST
-            }
-            Self::Asset(_) => method == Method::GET || method == Method::HEAD,
-            Self::Balance
+            Self::Activity
+            | Self::Balance
             | Self::Channels
             | Self::Events
             | Self::Invoice(_)
             | Self::Node
             | Self::Payment(_) => method == Method::GET,
+            Self::Addresses | Self::Invoices | Self::Session | Self::Ticket => {
+                method == Method::POST
+            }
+            Self::Asset(_) => method == Method::GET || method == Method::HEAD,
         }
     }
 
@@ -518,7 +529,13 @@ fn check(head: &Parts, credentials: &Credentials, config: &Config) -> Result<Adm
             allow: resource.allow(),
         }));
     }
-    let ticket = match (resource, uri.query()) {
+    let parameter = match (resource, uri.query()) {
+        (Resource::Activity, Some(query)) => Some(
+            query
+                .strip_prefix("cursor=")
+                .filter(|cursor| !cursor.is_empty() && !cursor.contains('&'))
+                .ok_or(unsigned(Refusal::NotFound))?,
+        ),
         (Resource::Events, Some(query)) => Some(
             query
                 .strip_prefix("ticket=")
@@ -545,7 +562,7 @@ fn check(head: &Parts, credentials: &Credentials, config: &Config) -> Result<Adm
     };
     let ticket = match resource {
         Resource::Events => Some(
-            ticket
+            parameter
                 .and_then(|ticket| Ticket::from_hex(ticket.as_bytes()))
                 .and_then(|ticket| credentials.ticket_index(&ticket))
                 .ok_or(unsigned(Refusal::Unauthorized))?,
@@ -600,6 +617,7 @@ fn check(head: &Parts, credentials: &Credentials, config: &Config) -> Result<Adm
             .ok_or(refuse(Refusal::BadPath))
     };
     let route = match resource {
+        Resource::Activity => Route::Activity(parameter.map(str::to_owned)),
         Resource::Addresses => Route::NewAddress,
         Resource::Asset(asset) => return Ok(Admitted::Asset(asset)),
         Resource::Balance => Route::Balance,
@@ -659,13 +677,13 @@ pub fn admit(
 pub fn bridge_location(daemon: &str) -> Option<String> {
     let path = format!("/api{daemon}");
     let forwarded = match Resource::of(&path, &[])? {
+        Resource::Activity | Resource::Balance | Resource::Channels | Resource::Node => true,
         Resource::Addresses
         | Resource::Asset(_)
         | Resource::Events
         | Resource::Invoices
         | Resource::Session
         | Resource::Ticket => false,
-        Resource::Balance | Resource::Channels | Resource::Node => true,
         Resource::Invoice(hash) | Resource::Payment(hash) => {
             hex::decode::<32>(hash.as_bytes()).is_some()
         }

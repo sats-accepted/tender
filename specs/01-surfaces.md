@@ -641,8 +641,9 @@ are in spec 06.
   - `OPTIONS`, so no preflight passes (`405`);
   - a route it does not serve (`404`, or `405` for a method): it serves the
     page's files, `POST /session`, `POST /api/events/ticket` and the routes
-    it forwards (below), with a query only on `/api/events` and only its
-    one `ticket` parameter;
+    it forwards (below), with a query only on `/api/events`, which takes
+    only its one `ticket` parameter, and on `/api/activity`, which takes
+    only one non-empty `cursor` parameter;
   - an API request with no live credential, which on the event stream is a
     ticket that is missing, malformed or not live (`401`);
   - on the exchange or an API request other than the event stream, a
@@ -673,12 +674,13 @@ are in spec 06.
   the parser's bare `400`, `414` or `431`, without the headers below, or
   for an HTTP/2 preface no answer, and its connection closes (Evidence).
 - It forwards only these, to the daemon's routes of the same path without
-  `/api`: `GET /api/node`, `/api/balance`, `/api/channels`,
-  `/api/invoices/{payment_hash}`, `/api/payments/{payment_hash}` and
-  `/api/events`; `POST /api/invoices` and `/api/addresses`. It never
-  forwards a send, `/onchain-payments` or `/openapi.json`; letting it send
-  is a change to this section.
-  - It sends the method, the path, `Host: tenderd`, an `Accept` of its own
+  `/api`: `GET /api/activity`, `/api/node`, `/api/balance`,
+  `/api/channels`, `/api/invoices/{payment_hash}`,
+  `/api/payments/{payment_hash}` and `/api/events`; `POST /api/invoices`
+  and `/api/addresses`. It never forwards a send, `/onchain-payments` or
+  `/openapi.json`; letting it send is a change to this section.
+  - It sends the method, the path, the `cursor` of `/api/activity` as it
+    came, `Host: tenderd`, an `Accept` of its own
     for the route, and the body with its `Content-Type` where the route
     takes one, and no other header.
   - It returns the status, `Content-Type` and body. A `Location` is moved

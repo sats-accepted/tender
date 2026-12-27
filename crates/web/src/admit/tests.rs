@@ -223,13 +223,89 @@ fn a_request_that_passes_every_check_reaches_its_route_signed_under_its_session(
     let Admission::Forward { route, .. } = admitted_with(&mut run, new_invoice) else {
         panic!("not forwarded");
     };
-    assert_eq!((route, route.takes_body()), (Route::NewInvoice, true));
+    assert_eq!(
+        (route.clone(), route.takes_body()),
+        (Route::NewInvoice, true)
+    );
     let Admission::Forward { route, .. } =
         admitted_with(&mut run, |run| api_post(run, "/api/addresses"))
     else {
         panic!("not forwarded");
     };
-    assert_eq!((route, route.takes_body()), (Route::NewAddress, false));
+    assert_eq!(
+        (route.clone(), route.takes_body()),
+        (Route::NewAddress, false)
+    );
+}
+
+#[test]
+fn activity_is_forwarded_with_its_cursor_or_none() {
+    let mut run = run();
+    for (target, cursor, path) in [
+        ("/api/activity", None, "/activity"),
+        (
+            "/api/activity?cursor=abc",
+            Some("abc"),
+            "/activity?cursor=abc",
+        ),
+    ] {
+        let Admission::Forward { route, signing } =
+            admitted_with(&mut run, |run| api_get(run, target))
+        else {
+            panic!("{target} not forwarded");
+        };
+        assert_eq!(route, Route::Activity(cursor.map(str::to_string)));
+        assert_eq!(route.daemon_path(), path);
+        assert_eq!((route.method(), route.takes_body()), (Method::GET, false));
+        assert_eq!(signing.key, run.key);
+        assert_eq!(signing.nonce, nonce());
+    }
+}
+
+#[test]
+fn activity_takes_no_query_but_one_cursor() {
+    let mut run = run();
+    for query in [
+        "?",
+        "?cursor=",
+        "?cursor=a&b=1",
+        "?cursor=a&cursor=b",
+        "?cursor=a&",
+        "?other=1",
+        "?b=1&cursor=a",
+    ] {
+        let req = api_get(&run, &format!("/api/activity{query}"));
+        assert_eq!(
+            refused(&mut run, &req),
+            (Refusal::NotFound, false),
+            "{query}"
+        );
+    }
+}
+
+#[test]
+fn activity_takes_only_get_from_a_session_of_the_bridges_origin_with_a_nonce() {
+    let mut run = run();
+    let post = api_post(&run, "/api/activity");
+    assert_eq!(
+        refused(&mut run, &post),
+        (Refusal::MethodNotAllowed { allow: "GET" }, false)
+    );
+    let get = api_get(&run, "/api/activity");
+    for (req, refusal) in [
+        (get.clone().without("authorization"), Refusal::Unauthorized),
+        (
+            get.clone().set("authorization", &bearer_of(&run.closed)),
+            Refusal::Unauthorized,
+        ),
+        (get.clone().without("tender-nonce"), Refusal::BadNonce),
+        (
+            get.clone().with("origin", "http://127.0.0.1:1"),
+            Refusal::WrongOrigin,
+        ),
+    ] {
+        assert_eq!(refused(&mut run, &req), (refusal, false), "{refusal:?}");
+    }
 }
 
 #[test]
@@ -494,9 +570,15 @@ fn row_6_refuses_a_path_it_does_not_serve_and_a_method_its_path_does_not_take() 
 }
 
 #[test]
-fn row_6_refuses_a_query_on_any_route_but_the_event_streams_ticket() {
+fn row_6_refuses_a_query_but_the_event_streams_ticket_and_activitys_cursor() {
     let mut run = run();
-    for target in ["/?x=1", "/?", "/app.js?v=2", "/api/node?a"] {
+    for target in [
+        "/?x=1",
+        "/?",
+        "/app.js?v=2",
+        "/api/node?a",
+        "/api/activity?ticket=a",
+    ] {
         let req = Req::new(Method::GET, target);
         assert_eq!(
             refused(&mut run, &req),
@@ -803,6 +885,10 @@ fn a_daemons_location_moves_under_api_only_when_it_names_a_forwarded_read() {
         Some(format!("/api/payments/{hash}"))
     );
     assert_eq!(bridge_location("/node"), Some("/api/node".to_string()));
+    assert_eq!(
+        bridge_location("/activity"),
+        Some("/api/activity".to_string())
+    );
     for location in [
         format!("/onchain-payments/{hash}"),
         format!("/invoices/{}", hash.to_uppercase()),
@@ -810,6 +896,7 @@ fn a_daemons_location_moves_under_api_only_when_it_names_a_forwarded_read() {
         "/invoices".to_string(),
         "/events".to_string(),
         "/addresses".to_string(),
+        "/activity?cursor=abc".to_string(),
         "https://example.com/node".to_string(),
         "node".to_string(),
         String::new(),
@@ -892,6 +979,7 @@ fn each_refusal_has_its_status_and_a_problem_type_of_its_own() {
 /// The requests the property draws from, one per resource.
 #[derive(Clone, Copy, Debug)]
 enum Kind {
+    Activity,
     Addresses,
     Asset,
     Balance,
@@ -907,7 +995,8 @@ enum Kind {
 }
 
 impl Kind {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
+        Self::Activity,
         Self::Addresses,
         Self::Asset,
         Self::Balance,
@@ -955,6 +1044,7 @@ impl Kind {
     /// The daemon's path it is forwarded to, by spec 01's allowlist.
     fn daemon_path(self) -> Option<String> {
         match self {
+            Self::Activity => Some("/activity?cursor=abc".to_string()),
             Self::Addresses => Some("/addresses".to_string()),
             Self::Asset | Self::Events | Self::Exchange | Self::Page | Self::Ticket => None,
             Self::Balance => Some("/balance".to_string()),
@@ -973,6 +1063,7 @@ impl Kind {
             hash()
         };
         match self {
+            Self::Activity => "/api/activity?cursor=abc".to_string(),
             Self::Addresses => "/api/addresses".to_string(),
             Self::Asset => "/app.js".to_string(),
             Self::Balance => "/api/balance".to_string(),

@@ -19,7 +19,7 @@ use rustix::fs::Mode;
 use socket::{SocketError, SocketPath};
 use tender_core::report::causes;
 use tender_node::{
-    DataDir, FailStop, LockReport, Mnemonic, NetworkDir, PhraseError, ReadMnemonicError, Settings,
+    DataDir, FailStop, LockReport, NetworkDir, PhraseError, ReadMnemonicError, Settings,
     StartError, StopError, Wallet, WriteMnemonicError,
 };
 use tokio::runtime::Handle;
@@ -225,15 +225,9 @@ async fn start(
     signalled: &mut Signalled,
     settings: &Settings,
     data_dir: &DataDir,
-    mnemonic: Mnemonic,
 ) -> Result<Wallet, DaemonError> {
-    let starting = Wallet::start(
-        settings,
-        data_dir,
-        mnemonic,
-        Handle::current(),
-        exit_fail_stopped,
-    );
+    let starting =
+        Wallet::start_from_data_dir(settings, data_dir, Handle::current(), exit_fail_stopped);
     let stopping = || eprintln!("tenderd: stopping once started");
     let data_dir = data_dir.network_dir(settings.network);
     until_quit(signals, signalled, starting, stopping)
@@ -241,9 +235,12 @@ async fn start(
         .ok_or_else(|| DaemonError::QuitStarting {
             data_dir: data_dir.clone(),
         })?
-        .map_err(|source| DaemonError::Start {
-            data_dir,
-            source: Box::new(source),
+        .map_err(|source| match source {
+            StartError::Mnemonic(source) => DaemonError::Read(source),
+            source => DaemonError::Start {
+                data_dir,
+                source: Box::new(source),
+            },
         })
 }
 
@@ -375,13 +372,9 @@ async fn run(daemon: Daemon) -> Result<(), DaemonError> {
         settings,
         socket,
     } = daemon;
-    // Spec 02, The mnemonic: read before anything touches the data dir, so a refused start
-    // leaves it as it was. Blocking, but nothing else runs on the runtime yet.
-    let mnemonic = Mnemonic::read(&dir).map_err(DaemonError::Read)?;
     let mut signals = Signals::listen()?;
     let mut at_start = Signalled::Never;
-    let wallet =
-        Arc::new(start(&mut signals, &mut at_start, &settings, &data_dir, mnemonic).await?);
+    let wallet = Arc::new(start(&mut signals, &mut at_start, &settings, &data_dir).await?);
     warn_of_locks(&wallet).await;
     let served = match at_start {
         Signalled::Never => {
@@ -485,7 +478,7 @@ fn reported(result: Result<(), DaemonError>) -> ExitCode {
 mod tests {
     use std::cell::Cell;
 
-    use tender_node::{HeldCoin, LostLockRecord, Sat, bitcoin::OutPoint};
+    use tender_node::{HeldCoin, LostLockRecord, Mnemonic, Sat, bitcoin::OutPoint};
 
     use super::*;
 

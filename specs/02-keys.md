@@ -87,13 +87,17 @@ channel open, for what that API gives from the seed alone.
   0400, in a directory that init and restore leave 0700. Each network has
   its own. Below, "the data dir" is the network's directory,
   `<data_dir>/<network>/`.
-- The library's start takes the mnemonic as a value and reads no file for
-  it. A host builds one from a phrase or directly from raw BIP39 entropy
-  (16, 20, 24, 28 or 32 bytes) without passing through a phrase string, and
-  the mnemonic and temporary phrase buffers are zeroized on drop. The daemon
-  reads `mnemonic` as it starts, before the wallet takes the
-  store's lock (spec 04) or remote lease (spec 05) or opens its records, so a start it refuses
-  leaves the data dir as it was. A
+- The library's start takes the mnemonic as a value, or reads `mnemonic`
+  in the data dir itself for a host that keeps it there. A host builds one
+  from a phrase or directly from raw BIP39 entropy (16, 20, 24, 28 or 32
+  bytes) without passing through a phrase string, and the mnemonic and
+  temporary phrase buffers are zeroized on drop. The daemon uses the second.
+  It reads `mnemonic` before the wallet takes the store's lock (spec 04) or
+  remote lease (spec 05) or opens its records, so a file that read refuses
+  leaves the data dir as it was. Under the local lock it reads it again,
+  through the locked canonical path (spec 04, Local single-instance lock),
+  and builds the node from that read, so a link or working directory moved
+  in between cannot put one directory's mnemonic over another's store. A
   file whose mode lets other users read or write it, any group or other bit
   set, refuses the start before its phrase is read, naming the file and its
   mode. The mode is that of the file opened, so the check and the read are
@@ -238,8 +242,8 @@ Init, restore and show-seed are commands of the daemon's binary, not of
 the CLI: they read and write the data dir, which only the daemon's binary
 is given, and the CLI is a client of the API alone (spec 01). None talks to
 a running daemon. The library generates, writes, parses and reads the
-mnemonic and checks the data dir; the daemon's binary passes what it reads
-to the library's start and adds only the terminal: the echo, the terminal
+mnemonic and checks the data dir, and its start reads the mnemonic for the
+daemon; the daemon's binary adds only the terminal: the echo, the terminal
 check and the numbered words. A mobile surface keeps the mnemonic in its
 platform's keystore and passes it to the library; its spec says how.
 

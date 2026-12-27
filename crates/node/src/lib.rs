@@ -171,6 +171,8 @@ pub enum StartError {
     LegacyStore { path: String, sqlite_path: String },
     #[error(transparent)]
     Lock(LockError),
+    #[error("reading the mnemonic")]
+    Mnemonic(#[source] ReadMnemonicError),
     #[error("checking LDK Node's store at {path}")]
     NodeStoreCheck {
         path: String,
@@ -716,6 +718,17 @@ async fn joined<T>(task: JoinHandle<T>) -> Result<T, JoinError> {
     })
 }
 
+#[cfg(feature = "storage-sqlite")]
+enum MnemonicSource {
+    DataDir,
+    Given(Mnemonic),
+}
+
+/// Run by a start between its pre-lock mnemonic check and its lock, so a test can move a path.
+#[cfg(test)]
+static BEFORE_LOCK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+    std::sync::Mutex::new(None);
+
 /// Run by a start between its lock and its first open, so a test can move what a path names.
 #[cfg(test)]
 static AFTER_LOCK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> = std::sync::Mutex::new(None);
@@ -766,13 +779,55 @@ impl Wallet {
         runtime: Handle,
         fail_stop: impl Fn(&FailStop) + Send + Sync + 'static,
     ) -> Result<Self, StartError> {
+        let source = MnemonicSource::Given(mnemonic);
+        Self::start_local(settings, data_dir, source, runtime, fail_stop).await
+    }
+
+    /// [`Self::start`] with the `mnemonic` file in `<data_dir>/<network>/`, read through the
+    /// locked path. A file [`Mnemonic::read`] refuses before the lock leaves the data dir as it was.
+    ///
+    /// # Errors
+    ///
+    /// [`StartError::Mnemonic`], or any error of [`Self::start`].
+    #[cfg(feature = "storage-sqlite")]
+    pub async fn start_from_data_dir(
+        settings: &Settings,
+        data_dir: &DataDir,
+        runtime: Handle,
+        fail_stop: impl Fn(&FailStop) + Send + Sync + 'static,
+    ) -> Result<Self, StartError> {
+        let source = MnemonicSource::DataDir;
+        Self::start_local(settings, data_dir, source, runtime, fail_stop).await
+    }
+
+    #[cfg(feature = "storage-sqlite")]
+    async fn start_local(
+        settings: &Settings,
+        data_dir: &DataDir,
+        source: MnemonicSource,
+        runtime: Handle,
+        fail_stop: impl Fn(&FailStop) + Send + Sync + 'static,
+    ) -> Result<Self, StartError> {
         let dir = data_dir.network_dir(settings.network);
         Self::launched(settings, runtime, move |settings, handle| {
+            // Spec 02, The mnemonic: the lock creates the dir, so a refusal must come first.
+            if matches!(source, MnemonicSource::DataDir) {
+                Mnemonic::read(&dir).map_err(StartError::Mnemonic)?;
+            }
+            #[cfg(test)]
+            if let Some(hook) = BEFORE_LOCK.lock().ok().and_then(|mut slot| slot.take()) {
+                hook();
+            }
             let lock::Locked { dir, file: lock } = lock::locked(&dir).map_err(StartError::Lock)?;
             #[cfg(test)]
             if let Some(hook) = AFTER_LOCK.lock().ok().and_then(|mut slot| slot.take()) {
                 hook();
             }
+            // Read through the locked path: the path as given may name another dir by now.
+            let mnemonic = match source {
+                MnemonicSource::DataDir => Mnemonic::read(&dir).map_err(StartError::Mnemonic)?,
+                MnemonicSource::Given(mnemonic) => mnemonic,
+            };
             let mode_state = prepare_sqlite_dir(&dir)?;
             restrict_node_sqlite(&dir)?;
             let sqlite = open_sqlite_store(&dir)?;
@@ -1849,6 +1904,121 @@ mod tests {
         assert!(holds_store(&x.join("w")));
         assert!(!holds_store(&y.join("w")));
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The node id a start from data dir `data_dir` builds, with no chain source answering.
+    fn built_from_data_dir(
+        data_dir: &str,
+        after_lock: impl FnOnce() + Send + 'static,
+    ) -> PublicKey {
+        let (built, node_id) = std::sync::mpsc::channel();
+        *AFTER_LOCK.lock().unwrap() = Some(Box::new(after_lock));
+        *BEFORE_REPLAY.lock().unwrap() = Some(Box::new(move |node: &Node| {
+            built.send(node.node_id()).unwrap();
+        }));
+        let settings = Settings {
+            esplora_url: "http://127.0.0.1:1".parse().unwrap(),
+            ..settings()
+        };
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let started = runtime.block_on(Wallet::start_from_data_dir(
+            &settings,
+            &data_dir.parse().unwrap(),
+            runtime.handle().clone(),
+            unexpected_fail_stop,
+        ));
+        assert!(refused_with_no_chain_source(&started));
+        node_id.try_recv().unwrap()
+    }
+
+    #[test]
+    fn a_link_retargeted_after_the_lock_reads_the_locked_dirs_mnemonic() {
+        if !in_child("tests::a_link_retargeted_after_the_lock_reads_the_locked_dirs_mnemonic") {
+            return;
+        }
+        let root = child_root("link-moved-mnemonic");
+        let (x, y, link) = (root.join("x"), root.join("y"), root.join("link"));
+        let network_dir = |under: &std::path::Path| {
+            let data_dir: DataDir = under.join("w").display().to_string().parse().unwrap();
+            data_dir.network_dir(Network::Regtest)
+        };
+        let locked = Mnemonic::create(&network_dir(&x)).unwrap();
+        let other = Mnemonic::create(&network_dir(&y)).unwrap();
+        let control = root.join("control");
+        locked.write(&network_dir(&control)).unwrap();
+        assert!(!locked.words().eq(other.words()));
+        std::os::unix::fs::symlink(&x, &link).unwrap();
+        let (moved, target) = (link.clone(), y.clone());
+        let node_id = built_from_data_dir(&link.join("w").display().to_string(), move || {
+            std::fs::remove_file(&moved).unwrap();
+            std::os::unix::fs::symlink(target, moved).unwrap();
+        });
+        let expected = built_from_data_dir(&control.join("w").display().to_string(), || {});
+        assert_eq!(node_id, expected);
+        assert!(!holds_store(&y.join("w")));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_link_retargeted_before_the_lock_reads_the_locked_dirs_mnemonic() {
+        if !in_child("tests::a_link_retargeted_before_the_lock_reads_the_locked_dirs_mnemonic") {
+            return;
+        }
+        let root = child_root("link-moved-before-lock");
+        let (x, y, link) = (root.join("x"), root.join("y"), root.join("link"));
+        let network_dir = |under: &std::path::Path| {
+            let data_dir: DataDir = under.join("w").display().to_string().parse().unwrap();
+            data_dir.network_dir(Network::Regtest)
+        };
+        let first = Mnemonic::create(&network_dir(&x)).unwrap();
+        let second = Mnemonic::create(&network_dir(&y)).unwrap();
+        let control_y = root.join("control-y");
+        second.write(&network_dir(&control_y)).unwrap();
+        assert!(!first.words().eq(second.words()));
+        std::os::unix::fs::symlink(&x, &link).unwrap();
+        let (moved, target) = (link.clone(), y.clone());
+        *BEFORE_LOCK.lock().unwrap() = Some(Box::new(move || {
+            std::fs::remove_file(&moved).unwrap();
+            std::os::unix::fs::symlink(target, moved).unwrap();
+        }));
+        let node_id = built_from_data_dir(&link.join("w").display().to_string(), || {});
+        let expected = built_from_data_dir(&control_y.join("w").display().to_string(), || {});
+        assert_eq!(node_id, expected);
+        assert!(holds_store(&y.join("w")));
+        assert!(!holds_store(&x.join("w")));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_start_from_an_uninitialized_data_dir_leaves_it_untouched() {
+        let dir = TempDataDir::new("uninitialized-start");
+        let network_dir: &std::path::Path = dir.0.as_ref();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let start = || {
+            runtime.block_on(Wallet::start_from_data_dir(
+                &settings(),
+                &dir.data_dir(),
+                runtime.handle().clone(),
+                unexpected_fail_stop,
+            ))
+        };
+        let missing = |started: Result<Wallet, StartError>| {
+            matches!(
+                started,
+                Err(StartError::Mnemonic(ReadMnemonicError::Missing { .. }))
+            )
+        };
+        assert!(missing(start()));
+        assert!(!network_dir.parent().unwrap().exists());
+        std::fs::create_dir_all(network_dir).unwrap();
+        assert!(missing(start()));
+        assert_eq!(std::fs::read_dir(network_dir).unwrap().count(), 0);
     }
 
     /// A directory whose name is not UTF-8, and its sibling named as a lossy display shows it.

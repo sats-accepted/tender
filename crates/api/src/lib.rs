@@ -641,6 +641,71 @@ pub struct Payment {
     pub failure: Option<Failure>,
 }
 
+/// Whether a send would be the first to its invoice or try a failed one again.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum PreflightAttempt {
+    Again,
+    First,
+}
+
+/// How a send's amount fits the most one payment can carry.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum PreflightFit {
+    Fits,
+    /// The amount fits, but not with its whole routing-fee limit.
+    OverWithFee,
+}
+
+/// A send that passed its checks, none of it made (spec 01, The API).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct PaymentPreflight {
+    /// The invoice's payment hash, as lowercase hex.
+    pub payment_hash: String,
+    /// Empty where the invoice holds only a description's hash.
+    pub description: String,
+    /// When the invoice expires, as RFC 3339 in UTC.
+    pub expires_at: Option<String>,
+    pub attempt: PreflightAttempt,
+    /// Null for an invoice that names no amount, when the request named none.
+    pub amount_msat: Option<MsatString>,
+    /// The most one payment can carry now, routing fees included; null while no channel is
+    /// usable.
+    pub limit_msat: Option<MsatString>,
+    /// Null unless there is an amount and a `limit_msat` to compare it with.
+    pub fit: Option<PreflightFit>,
+    /// The routing-fee limit the send would have; null without an amount.
+    pub max_fee_msat: Option<MsatString>,
+}
+
+/// What a dry run of the router found for a send, `max_fee_msat` being the routing-fee limit it
+/// ran under (spec 01, The API).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum RoutingFeeEstimate {
+    Estimated {
+        fee_msat: MsatString,
+        max_fee_msat: MsatString,
+    },
+    /// No route on the invoice's route hints alone, with no snapshot of the network applied.
+    NoSnapshot {
+        max_fee_msat: MsatString,
+    },
+    NoUsableChannel {
+        max_fee_msat: MsatString,
+    },
+    RouteNotFound {
+        /// The most one payment can carry now; null while no channel is usable.
+        limit_msat: Option<MsatString>,
+        max_fee_msat: MsatString,
+    },
+}
+
 /// Why a payment failed: `reason` names it, with what the LSP withheld and quoted where that is
 /// why.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1178,6 +1243,79 @@ mod tests {
             ActivityKind::Unattributed {},
             Some(-1),
             serde_json::json!({"kind": "unattributed"}),
+        );
+    }
+
+    fn check_round_trip<T>(value: &T, expected: &Value)
+    where
+        T: Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
+    {
+        assert_eq!(&serde_json::to_value(value).unwrap(), expected);
+        assert_eq!(
+            &serde_json::from_value::<T>(expected.clone()).unwrap(),
+            value
+        );
+    }
+
+    #[test]
+    fn a_payment_preflight_round_trips_with_and_without_an_amount() {
+        let msat = |v| Some(MsatString(Msat(v)));
+        check_round_trip(
+            &PaymentPreflight {
+                payment_hash: "ee".to_string(),
+                description: "coffee".to_string(),
+                expires_at: Some("2026-12-28T00:00:00Z".to_string()),
+                attempt: PreflightAttempt::Again,
+                amount_msat: msat(1_000),
+                limit_msat: msat(5_000),
+                fit: Some(PreflightFit::OverWithFee),
+                max_fee_msat: msat(50_010),
+            },
+            &serde_json::json!({"payment_hash": "ee", "description": "coffee", "expires_at": "2026-12-28T00:00:00Z", "attempt": "again", "amount_msat": "1000", "limit_msat": "5000", "fit": "over_with_fee", "max_fee_msat": "50010"}),
+        );
+        check_round_trip(
+            &PaymentPreflight {
+                payment_hash: "ee".to_string(),
+                description: String::new(),
+                expires_at: None,
+                attempt: PreflightAttempt::First,
+                amount_msat: None,
+                limit_msat: None,
+                fit: None,
+                max_fee_msat: None,
+            },
+            &serde_json::json!({"payment_hash": "ee", "description": "", "expires_at": null, "attempt": "first", "amount_msat": null, "limit_msat": null, "fit": null, "max_fee_msat": null}),
+        );
+    }
+
+    #[test]
+    fn every_routing_fee_estimate_round_trips_tagged_by_status() {
+        let msat = |v| MsatString(Msat(v));
+        check_round_trip(
+            &RoutingFeeEstimate::Estimated {
+                fee_msat: msat(1_000),
+                max_fee_msat: msat(50_010),
+            },
+            &serde_json::json!({"status": "estimated", "fee_msat": "1000", "max_fee_msat": "50010"}),
+        );
+        check_round_trip(
+            &RoutingFeeEstimate::NoSnapshot {
+                max_fee_msat: msat(50_010),
+            },
+            &serde_json::json!({"status": "no_snapshot", "max_fee_msat": "50010"}),
+        );
+        check_round_trip(
+            &RoutingFeeEstimate::NoUsableChannel {
+                max_fee_msat: msat(50_010),
+            },
+            &serde_json::json!({"status": "no_usable_channel", "max_fee_msat": "50010"}),
+        );
+        check_round_trip(
+            &RoutingFeeEstimate::RouteNotFound {
+                limit_msat: None,
+                max_fee_msat: msat(50_010),
+            },
+            &serde_json::json!({"status": "route_not_found", "limit_msat": null, "max_fee_msat": "50010"}),
         );
     }
 

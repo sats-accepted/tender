@@ -4,12 +4,19 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::header::LOCATION;
 use axum::http::{HeaderName, StatusCode};
+use tender_api::time::rfc3339;
 use tender_api::{
-    Fee, MsatString, NewPayment, Payment as PaymentResource, PaymentState, ProblemDetails,
+    Fee, MsatString, NewPayment, Payment as PaymentResource, PaymentPreflight, PaymentState,
+    PreflightAttempt, PreflightFit as WirePreflightFit, ProblemDetails,
+    RoutingFeeEstimate as WireRoutingFeeEstimate,
 };
 use tender_core::amount::Msat;
 use tender_core::fee_limit::MaxRoutingFee;
-use tender_node::{Attempt, Payment, PaymentHash, SendState};
+use tender_core::scan::description_of;
+use tender_node::{
+    Attempt, Bolt11Invoice, Payment, PaymentHash, PreflightDetail, PreflightFit,
+    RoutingFeeEstimate, SendPreflight, SendState,
+};
 
 use super::Served;
 use super::body::Body;
@@ -37,6 +44,69 @@ fn payment_wire(payment: Payment) -> PaymentResource {
     }
 }
 
+fn named(request: &NewPayment) -> (Option<Msat>, Option<MaxRoutingFee>) {
+    (
+        request.amount_msat.map(|amount| amount.0),
+        request.max_routing_fee_msat.map(|fee| MaxRoutingFee(fee.0)),
+    )
+}
+
+fn preflight_wire(invoice: &Bolt11Invoice, preflight: SendPreflight) -> PaymentPreflight {
+    let (amount, limit, fit, max_fee) = match preflight.detail {
+        PreflightDetail::Amountless { limit } => (None, limit, None, None),
+        PreflightDetail::Sized {
+            amount,
+            headroom,
+            max_fee,
+        } => (
+            Some(amount),
+            headroom.map(|headroom| headroom.limit),
+            headroom.map(|headroom| match headroom.fit {
+                PreflightFit::Fits => WirePreflightFit::Fits,
+                PreflightFit::OverWithFee => WirePreflightFit::OverWithFee,
+            }),
+            Some(max_fee.0),
+        ),
+    };
+    PaymentPreflight {
+        payment_hash: invoice.payment_hash().to_string(),
+        description: description_of(invoice),
+        expires_at: invoice.expires_at().map(rfc3339),
+        attempt: match preflight.attempt {
+            Attempt::Again => PreflightAttempt::Again,
+            Attempt::First => PreflightAttempt::First,
+        },
+        amount_msat: amount.map(MsatString),
+        limit_msat: limit.map(MsatString),
+        fit,
+        max_fee_msat: max_fee.map(MsatString),
+    }
+}
+
+fn estimate_wire(estimate: RoutingFeeEstimate) -> WireRoutingFeeEstimate {
+    let limit_wire = |max_fee: MaxRoutingFee| MsatString(max_fee.0);
+    match estimate {
+        RoutingFeeEstimate::Estimated { fee, max_fee } => WireRoutingFeeEstimate::Estimated {
+            fee_msat: MsatString(fee),
+            max_fee_msat: limit_wire(max_fee),
+        },
+        RoutingFeeEstimate::NoSnapshot { max_fee } => WireRoutingFeeEstimate::NoSnapshot {
+            max_fee_msat: limit_wire(max_fee),
+        },
+        RoutingFeeEstimate::NoUsableChannel { max_fee } => {
+            WireRoutingFeeEstimate::NoUsableChannel {
+                max_fee_msat: limit_wire(max_fee),
+            }
+        }
+        RoutingFeeEstimate::RouteNotFound { limit, max_fee } => {
+            WireRoutingFeeEstimate::RouteNotFound {
+                limit_msat: limit.map(MsatString),
+                max_fee_msat: limit_wire(max_fee),
+            }
+        }
+    }
+}
+
 pub(super) fn path_of(payment_hash: PaymentHash) -> String {
     format!("/payments/{payment_hash}")
 }
@@ -61,12 +131,8 @@ pub(super) async fn create(
     State(served): State<Served>,
     Body(request): Body<NewPayment>,
 ) -> Result<(StatusCode, [(HeaderName, String); 1], Json<PaymentResource>), Problem> {
+    let (amount, max_fee) = named(&request);
     let payable = served.wallet.parse_invoice(request.bolt11).await?;
-    let max_fee = request
-        .max_routing_fee_msat
-        .as_ref()
-        .map(|fee| MaxRoutingFee(fee.0));
-    let amount = request.amount_msat.as_ref().map(|amount| amount.0);
     let payment_hash = payable.invoice().payment_hash();
     let payment_amount = payable
         .invoice()
@@ -89,6 +155,62 @@ pub(super) async fn create(
         [(LOCATION, path_of(payment_hash))],
         Json(payment_wire(payment)),
     ))
+}
+
+#[utoipa::path(
+    post,
+    path = "/payments/estimate-fee",
+    request_body = NewPayment,
+    responses(
+        (status = OK, description = "What a dry run of the router found; nothing is sent", body = WireRoutingFeeEstimate),
+        (status = BAD_REQUEST, body = ProblemDetails, content_type = "application/problem+json"),
+        (status = CONFLICT, body = ProblemDetails, content_type = "application/problem+json"),
+        (status = PAYLOAD_TOO_LARGE, body = ProblemDetails, content_type = "application/problem+json"),
+        (status = UNSUPPORTED_MEDIA_TYPE, body = ProblemDetails, content_type = "application/problem+json"),
+        (status = UNPROCESSABLE_ENTITY, body = ProblemDetails, content_type = "application/problem+json"),
+        (status = INTERNAL_SERVER_ERROR, body = ProblemDetails, content_type = "application/problem+json"),
+        (status = SERVICE_UNAVAILABLE, body = ProblemDetails, content_type = "application/problem+json"),
+    )
+)]
+pub(super) async fn estimate_fee(
+    State(served): State<Served>,
+    Body(request): Body<NewPayment>,
+) -> Result<Json<WireRoutingFeeEstimate>, Problem> {
+    let (amount, max_fee) = named(&request);
+    let payable = served.wallet.parse_invoice(request.bolt11).await?;
+    let estimate = served
+        .wallet
+        .estimate_routing_fee(&payable, amount, max_fee)
+        .await?;
+    Ok(Json(estimate_wire(estimate)))
+}
+
+#[utoipa::path(
+    post,
+    path = "/payments/preflight",
+    request_body = NewPayment,
+    responses(
+        (status = OK, description = "The send would be accepted now; nothing is sent", body = PaymentPreflight),
+        (status = BAD_REQUEST, body = ProblemDetails, content_type = "application/problem+json"),
+        (status = CONFLICT, body = ProblemDetails, content_type = "application/problem+json"),
+        (status = PAYLOAD_TOO_LARGE, body = ProblemDetails, content_type = "application/problem+json"),
+        (status = UNSUPPORTED_MEDIA_TYPE, body = ProblemDetails, content_type = "application/problem+json"),
+        (status = UNPROCESSABLE_ENTITY, body = ProblemDetails, content_type = "application/problem+json"),
+        (status = INTERNAL_SERVER_ERROR, body = ProblemDetails, content_type = "application/problem+json"),
+        (status = SERVICE_UNAVAILABLE, body = ProblemDetails, content_type = "application/problem+json"),
+    )
+)]
+pub(super) async fn preflight(
+    State(served): State<Served>,
+    Body(request): Body<NewPayment>,
+) -> Result<Json<PaymentPreflight>, Problem> {
+    let (amount, max_fee) = named(&request);
+    let payable = served.wallet.parse_invoice(request.bolt11).await?;
+    let preflight = served
+        .wallet
+        .preflight_send(&payable, amount, max_fee)
+        .await?;
+    Ok(Json(preflight_wire(payable.invoice(), preflight)))
 }
 
 #[utoipa::path(
@@ -121,6 +243,129 @@ mod tests {
     use std::str::FromStr;
 
     use super::*;
+
+    fn invoice() -> Bolt11Invoice {
+        use ldk_node::bitcoin::secp256k1::{Secp256k1, SecretKey};
+        use ldk_node::lightning_invoice::{Currency, InvoiceBuilder};
+        use ldk_node::lightning_types::payment::PaymentSecret;
+
+        let key = SecretKey::from_slice(&[0x42; 32]).unwrap();
+        InvoiceBuilder::new(Currency::Regtest)
+            .description("rent\nMay".to_string())
+            .payment_hash(PaymentHash([7; 32]))
+            .payment_secret(PaymentSecret([8; 32]))
+            .duration_since_epoch(std::time::Duration::from_secs(30))
+            .expiry_time(std::time::Duration::from_secs(60))
+            .min_final_cltv_expiry_delta(144)
+            .build_signed(|digest| Secp256k1::new().sign_ecdsa_recoverable(digest, &key))
+            .unwrap()
+    }
+
+    fn preflighted(attempt: Attempt, detail: PreflightDetail) -> PaymentPreflight {
+        preflight_wire(&invoice(), SendPreflight { attempt, detail })
+    }
+
+    #[test]
+    fn a_preflight_names_its_invoice_and_keeps_every_part_of_the_answer() {
+        let sized = |headroom| PreflightDetail::Sized {
+            amount: Msat(1_000),
+            headroom,
+            max_fee: MaxRoutingFee(Msat(50_010)),
+        };
+        let expected = PaymentPreflight {
+            payment_hash: "07".repeat(32),
+            description: "rent\nMay".to_string(),
+            expires_at: Some("1970-01-01T00:01:30Z".to_string()),
+            attempt: PreflightAttempt::Again,
+            amount_msat: Some(MsatString(Msat(1_000))),
+            limit_msat: Some(MsatString(Msat(5_000))),
+            fit: Some(WirePreflightFit::OverWithFee),
+            max_fee_msat: Some(MsatString(Msat(50_010))),
+        };
+        let headroom = tender_node::PreflightHeadroom {
+            fit: PreflightFit::OverWithFee,
+            limit: Msat(5_000),
+        };
+        assert_eq!(preflighted(Attempt::Again, sized(Some(headroom))), expected);
+        assert_eq!(
+            preflighted(Attempt::First, sized(None)),
+            PaymentPreflight {
+                attempt: PreflightAttempt::First,
+                limit_msat: None,
+                fit: None,
+                ..expected.clone()
+            }
+        );
+        assert_eq!(
+            preflighted(
+                Attempt::Again,
+                PreflightDetail::Amountless {
+                    limit: Some(Msat(5_000))
+                }
+            ),
+            PaymentPreflight {
+                amount_msat: None,
+                fit: None,
+                max_fee_msat: None,
+                ..expected
+            }
+        );
+    }
+
+    #[test]
+    fn every_routing_fee_estimate_keeps_its_fields_on_the_wire() {
+        let max_fee = MaxRoutingFee(Msat(50_010));
+        let wire = MsatString(Msat(50_010));
+        for (estimate, expected) in [
+            (
+                RoutingFeeEstimate::Estimated {
+                    fee: Msat(1_000),
+                    max_fee,
+                },
+                WireRoutingFeeEstimate::Estimated {
+                    fee_msat: MsatString(Msat(1_000)),
+                    max_fee_msat: wire,
+                },
+            ),
+            (
+                RoutingFeeEstimate::NoSnapshot { max_fee },
+                WireRoutingFeeEstimate::NoSnapshot { max_fee_msat: wire },
+            ),
+            (
+                RoutingFeeEstimate::NoUsableChannel { max_fee },
+                WireRoutingFeeEstimate::NoUsableChannel { max_fee_msat: wire },
+            ),
+            (
+                RoutingFeeEstimate::RouteNotFound {
+                    limit: Some(Msat(5_000)),
+                    max_fee,
+                },
+                WireRoutingFeeEstimate::RouteNotFound {
+                    limit_msat: Some(MsatString(Msat(5_000))),
+                    max_fee_msat: wire,
+                },
+            ),
+        ] {
+            assert_eq!(estimate_wire(estimate), expected);
+        }
+    }
+
+    #[test]
+    fn a_request_names_its_amount_and_fee_limit_or_neither() {
+        let request = |amount_msat, max_routing_fee_msat| NewPayment {
+            bolt11: String::new(),
+            amount_msat,
+            max_routing_fee_msat,
+        };
+        assert_eq!(named(&request(None, None)), (None, None));
+        assert_eq!(
+            named(&request(
+                Some(MsatString(Msat(1_000))),
+                Some(MsatString(Msat(2)))
+            )),
+            (Some(Msat(1_000)), Some(MaxRoutingFee(Msat(2))))
+        );
+    }
 
     fn read(state: SendState) -> serde_json::Value {
         serde_json::to_value(payment_wire(Payment {

@@ -159,6 +159,8 @@ are in spec 06.
   | `/invoices` | `POST` | Makes an invoice from `amount_msat`, `description` and `expiry_secs`, within the daemon's liquidity-fee limit; the response also holds `lsp_fee_msat`, the most the LSP may withhold from its payment: the LSP's opening fee; bLIP-52 has the LSP forward at least the payment less it. It is the opening fee of the quote bought, 0 over a channel (spec 00, Liquidity) |
   | `/invoices/{payment_hash}` | `GET` | An invoice: `payment_hash`, `bolt11`, `qr`, the text of its QR code (Invoices and sends), `amount_msat`, `description`, `expires_at` and `state`, one of `open`, `paid` or `expired`; once paid, `received_msat` and `withheld_msat`; while open, `failure`, why its latest payment was failed back, as an event gives it |
   | `/payments` | `POST` | Sends to the BOLT11 invoice in `bolt11`, bare, behind `lightning:` or in a BIP 321 `bitcoin:` URI (Invoices and sends), within the routing-fee limit, and `amount_msat` for an invoice that names no amount |
+  | `/payments/estimate-fee` | `POST` | Estimates the routing fee of the send the body of `POST /payments` would make, and sends nothing: `status`, one of `estimated` (with `fee_msat`), `no_snapshot`, `no_usable_channel` or `route_not_found` (with `limit_msat`, the most one payment can carry now, null while no channel is usable), each with `max_fee_msat`, the routing-fee limit it ran under (Invoices and sends) |
+  | `/payments/preflight` | `POST` | Checks the send the body of `POST /payments` would make, and sends nothing: `payment_hash`, `description` (empty where the invoice holds only its hash), `expires_at`, `attempt`, `first` or `again`, `amount_msat`, `limit_msat`, the most one payment can carry now, `fit`, `fits` or `over_with_fee`, and `max_fee_msat`, the routing-fee limit. `amount_msat`, `fit` and `max_fee_msat` are null for an invoice that names no amount when the request names none; `limit_msat` and `fit` are null while no channel is usable (Invoices and sends) |
   | `/payments/{payment_hash}` | `GET` | The send to an invoice, every attempt at it one resource: `payment_hash`, `amount_msat` and `state`, one of `pending`, `succeeded` or `failed`; once succeeded, `fee_msat`, null where LDK does not know it; once failed, `failure`, why the latest attempt did, where the wallet recorded it |
   | `/onchain-payments` | `POST` | Sends to `address` its `amount_msat`, a whole number of satoshis, or everything when `all` is true, exactly one of the two, at `fee_rate_sat_per_vb` if given and otherwise at the estimate within the on-chain fee-rate limit; `below_estimate`, true to allow a given rate under the estimate; `send_anyway`, true to send under a new `id` while another send to the same address and amount may still confirm; `id`, 32 bytes as hex, is the client's (spec 03) |
   | `/onchain-payments/{id}` | `GET` | A send on chain: `id`, `address`, `amount_msat` (what the request asked, or for `all` what the send pays once recorded or listed, null before then or if lost before signing), `fee_rate_sat_per_vb`, `estimate_sat_per_vb`, the estimate it was made against, and `state`, one of `negotiating`, `confirming`, `confirmed`, `conflicted` or `failed`; once signed, `txid`, `fee_msat` and `confirmations`; once failed, `failure` |
@@ -233,6 +235,15 @@ are in spec 06.
   shows is `/balance` alone: a channel's `spendable_msat` and
   `receivable_msat` are details of it, never shown as a second balance
   (spec 00, One balance).
+- `POST /payments/preflight` and `/payments/estimate-fee` create nothing
+  and answer `200 OK`. They are a `POST` with a JSON body so that they take
+  the request `POST /payments` takes, and so that the text to pay is never
+  fitted into a URL, with its length limits and escaping. Both read that
+  text as a send does, so text refused as it is read, expiry and the send it
+  repeats included, is answered as `POST /payments` answers it. A refusal of
+  the check or the estimate has the type and status the same refusal of a
+  send has; an estimate the node fails unexpectedly is `500`
+  `/problems/fee-estimate-failed`.
 - A `POST` returns without waiting for a payment to settle: `201 Created`
   and the resource, with the new resource's path in `Location` when the API
   gives it a path to read back (`/invoices/{payment_hash}`,
@@ -512,9 +523,10 @@ are in spec 06.
   send whose store failed before LDK had it answers `500 record-failed`,
   with nothing in flight. Before a text's sends are looked up, a fail-stopped
   node answers `503`, so a text repeating a pending send gets no `409`.
-- A surface that embeds the library can check a send before the payer
-  confirms it. `Wallet::preflight_send` answers without waiting for the
-  channel, syncing a snapshot or recording anything. It makes a send's checks
+- A surface can check a send before the payer confirms it, by the library
+  or by `/payments/preflight` and `/payments/estimate-fee` (The API).
+  `Wallet::preflight_send` answers without waiting for the channel, syncing a
+  snapshot or recording anything. It makes a send's checks
   of the network, earlier sends, the amount, expiry, the channel and the most
   one payment can carry, in the send's order, so a repeated send is named
   before its expiry or amount; a channel that is not usable yet is no
@@ -528,7 +540,8 @@ are in spec 06.
   It sends no probe, and it reserves, records and syncs nothing. It answers
   the route's fee, or that no channel is usable, or that no route was found,
   saying so apart when no snapshot was applied. It checks neither expiry nor
-  earlier sends, which the preflight does. The send may pay another fee, or
+  earlier sends, which the preflight does (the parse of an expired text
+  aside, The API). The send may pay another fee, or
   find no route, as the graph, the scorer and liquidity change.
 - CLI `receive` prints the invoice and the most the LSP may withhold
   from its payment, then follows the stream until the invoice is paid or

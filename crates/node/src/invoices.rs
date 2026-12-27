@@ -7,13 +7,14 @@ use std::time::{Duration, SystemTime, SystemTimeError, UNIX_EPOCH};
 
 use ldk_node::lightning::io;
 use ldk_node::lightning::util::persist::PageToken;
-use ldk_node::lightning_invoice::{Bolt11Invoice, Bolt11InvoiceDescriptionRef};
+use ldk_node::lightning_invoice::Bolt11Invoice;
 use ldk_node::lightning_types::payment::PaymentHash;
 use ldk_node::payment::{InboundPaymentBatchItem, InboundPaymentLookup};
 use ldk_node::{Node, NodeError};
 use tender_core::cursor::InvoiceCursor;
 use tender_core::error::ErrorKind;
 use tender_core::invoice::{InvoiceState as CoreState, Paid, WAKE_CAP, deadline, state, unexpired};
+use tender_core::scan::description_of;
 use tokio::task::JoinError;
 
 use crate::Wallet;
@@ -285,13 +286,9 @@ impl Invoice {
         self.state
     }
 
-    /// The description as its maker gave it, which the description's `Display` would alter.
+    /// As [`description_of`] gives it.
     pub fn description(&self) -> String {
-        match self.bolt11.description() {
-            Bolt11InvoiceDescriptionRef::Direct(description) => description.as_inner().0.clone(),
-            // The wallet makes none; a hash describes nothing to show.
-            Bolt11InvoiceDescriptionRef::Hash(_) => String::new(),
-        }
+        description_of(&self.bolt11)
     }
 }
 

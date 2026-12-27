@@ -27,7 +27,8 @@ use tender_node::{
     BalanceError, BumpOnchainError, BumpOnchainReason, ChannelsError, Found, InvoiceEntryError,
     InvoiceError, InvoicesError, Method, OnchainRefused, OnchainSendError, OnchainSendId,
     OnchainSendReason, OnchainSendState, PageNext, ParseInvoiceError, PayError, PaymentHash,
-    RateRefused, ReceiveError, ScanError, SettleError, SignedSplice, UnlockedSplice,
+    RateRefused, ReceiveError, RoutingFeeError, ScanError, SettleError, SignedSplice,
+    UnlockedSplice,
 };
 
 /// Maps the library's failure kind to its HTTP status.
@@ -184,6 +185,7 @@ pub(super) enum WalletProblem {
         longest_expiry: Duration,
     },
     FailStopped,
+    FeeEstimateFailed,
     FeeRateBelowEstimate {
         estimate: FeeRate,
         named: SatPerVb,
@@ -300,6 +302,7 @@ impl WalletProblem {
             Self::EventsEnded => "events-ended",
             Self::ExpiryTooLong { .. } => "expiry-too-long",
             Self::FailStopped => "fail-stopped",
+            Self::FeeEstimateFailed => "fee-estimate-failed",
             Self::FeeRateBelowEstimate { .. } => "fee-rate-below-estimate",
             Self::FeeRateOverLimit { .. } => "fee-rate-over-limit",
             Self::FeeRateTooLow => "fee-rate-too-low",
@@ -372,6 +375,7 @@ impl WalletProblem {
             Self::EventsEnded => "The wallet's events have ended",
             Self::ExpiryTooLong { .. } => "The invoice would outlast the LSP's quotes",
             Self::FailStopped => "The node stopped after a write it cannot confirm",
+            Self::FeeEstimateFailed => "Estimating the routing fee failed",
             Self::FeeRateBelowEstimate { .. } => "The fee rate is below the estimate",
             Self::FeeRateOverLimit { .. } => "The on-chain fee rate is over the limit",
             Self::FeeRateTooLow => "The fee rate is below 1 sat/vB",
@@ -502,6 +506,9 @@ impl WalletProblem {
                  lock records has an unknown outcome, so the node refuses every send until the \
                  daemon restarts; its causes say which write. Ask again once the daemon has \
                  restarted."
+            }
+            Self::FeeEstimateFailed => {
+                "The node could not estimate the routing fee; its causes say why."
             }
             Self::FeeRateBelowEstimate { .. } => {
                 "`fee_rate_sat_per_vb` is below `estimate_sat_per_vb`; raise the rate or set \
@@ -704,6 +711,7 @@ impl WalletProblem {
             | Self::DirectSendRefused
             | Self::EventsEnded
             | Self::FailStopped
+            | Self::FeeEstimateFailed
             | Self::FeeRateTooLow
             | Self::InvoiceExpired
             | Self::InvoiceFailed
@@ -848,6 +856,7 @@ impl WalletProblem {
             | Self::EventsEnded
             | Self::ExpiryTooLong { .. }
             | Self::FailStopped
+            | Self::FeeEstimateFailed
             | Self::FeeRateBelowEstimate { .. }
             | Self::FeeRateOverLimit { .. }
             | Self::FeeRateTooLow
@@ -1343,6 +1352,31 @@ fn pay_problem(error: &PayError) -> WalletProblem {
             sent_payment_hash: *sent,
         },
         PayError::Unusable { .. } => WalletProblem::ChannelUnusable { waited: true },
+    }
+}
+
+impl From<RoutingFeeError> for Problem {
+    fn from(error: RoutingFeeError) -> Self {
+        Self::wallet(routing_fee_problem(&error), error.kind(), &error)
+    }
+}
+
+fn routing_fee_problem(error: &RoutingFeeError) -> WalletProblem {
+    match error {
+        RoutingFeeError::AmountGiven { .. } => WalletProblem::AmountGiven,
+        RoutingFeeError::AmountMissing { .. } => WalletProblem::AmountMissing,
+        RoutingFeeError::AmountZero { .. } => WalletProblem::ZeroAmount,
+        RoutingFeeError::FailStopped { .. } => WalletProblem::FailStopped,
+        RoutingFeeError::NotRunning { .. } | RoutingFeeError::Shutdown { .. } => {
+            WalletProblem::Stopping
+        }
+        RoutingFeeError::OtherNetwork {
+            currency, network, ..
+        } => WalletProblem::OtherNetwork {
+            found: Found::Bolt11(*currency),
+            network: *network,
+        },
+        RoutingFeeError::Unexpected { .. } => WalletProblem::FeeEstimateFailed,
     }
 }
 
@@ -1938,6 +1972,85 @@ mod tests {
             (details.status, details.kind.as_str()),
             (503, "/problems/fail-stopped")
         );
+    }
+
+    #[test]
+    fn every_routing_fee_error_maps_to_its_status_and_type() {
+        let amount = Msat(1_000);
+        let max_fee = MaxRoutingFee(Msat(50_010));
+        let PayError::FailStopped { stop, .. } = fail_stopped() else {
+            unreachable!("fail_stopped builds that variant")
+        };
+        for (error, status, slug) in [
+            (
+                RoutingFeeError::AmountGiven {
+                    payment_hash: HASH,
+                    invoice: amount,
+                    given: amount,
+                },
+                422,
+                "amount-given",
+            ),
+            (
+                RoutingFeeError::AmountMissing { payment_hash: HASH },
+                422,
+                "amount-missing",
+            ),
+            (
+                RoutingFeeError::AmountZero { payment_hash: HASH },
+                422,
+                "zero-amount",
+            ),
+            (
+                RoutingFeeError::FailStopped {
+                    payment_hash: HASH,
+                    stop,
+                },
+                503,
+                "fail-stopped",
+            ),
+            (
+                RoutingFeeError::NotRunning {
+                    payment_hash: HASH,
+                    source: NodeError::NotRunning,
+                },
+                503,
+                "stopping",
+            ),
+            (
+                RoutingFeeError::OtherNetwork {
+                    payment_hash: HASH,
+                    currency: InvoiceCurrency::Bitcoin,
+                    network: Network::Regtest,
+                },
+                422,
+                "other-network",
+            ),
+            (
+                RoutingFeeError::Shutdown {
+                    payment_hash: HASH,
+                    source: cancelled(),
+                },
+                503,
+                "stopping",
+            ),
+            (
+                RoutingFeeError::Unexpected {
+                    amount,
+                    max_fee,
+                    payment_hash: HASH,
+                    source: NodeError::PaymentSendingFailed,
+                },
+                500,
+                "fee-estimate-failed",
+            ),
+        ] {
+            let details = Problem::from(error).details();
+            assert_eq!(
+                (details.status, details.kind),
+                (status, format!("/problems/{slug}"))
+            );
+        }
     }
 
     #[test]

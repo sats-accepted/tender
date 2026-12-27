@@ -199,6 +199,8 @@ fn routes() -> OpenApiRouter<Served> {
         .routes(routes!(onchain_payments::create))
         .routes(routes!(onchain_payments::read))
         .routes(routes!(payments::create))
+        .routes(routes!(payments::estimate_fee))
+        .routes(routes!(payments::preflight))
         .routes(routes!(payments::read))
 }
 
@@ -295,9 +297,28 @@ mod tests {
                 "/onchain-payments/{id}",
                 "/onchain-payments/{id}/bump",
                 "/payments",
+                "/payments/estimate-fee",
+                "/payments/preflight",
                 "/payments/{payment_hash}"
             ]
         );
+    }
+
+    #[test]
+    fn a_send_its_preflight_and_its_estimate_take_one_request_schema() {
+        let (_, document) = routes().split_for_parts();
+        let document: serde_json::Value =
+            serde_json::from_str(&document.to_json().unwrap()).unwrap();
+        for path in ["/payments", "/payments/estimate-fee", "/payments/preflight"] {
+            assert_eq!(
+                document["paths"][path]["post"]["requestBody"]["content"]["application/json"]["schema"]
+                    ["$ref"],
+                "#/components/schemas/NewPayment",
+                "{path}"
+            );
+        }
+        assert!(document["components"]["schemas"]["PaymentPreflight"].is_object());
+        assert!(document["components"]["schemas"]["RoutingFeeEstimate"].is_object());
     }
 
     #[test]

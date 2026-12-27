@@ -776,14 +776,15 @@ loop still records the one the event gives, and a retry clears it before it begi
 1,000 msat hop fee, on a route found in the RGS snapshot: the payer's channel is announced, so
 its invoice carries no route hint (<code class="commit">c663853</code>,
 <code class="commit">823e400</code>).</p>
-<p><strong>Before the payer confirms.</strong> An app that embeds the library can ask two things
+<p><strong>Before the payer confirms.</strong> A surface can ask two things
 without sending. <code>Wallet::preflight_send</code> makes a send's checks without waiting,
 syncing or recording anything, accepts an amountless invoice before an amount is typed, and says
 whether the amount fits the most one payment can carry with its whole fee limit or only without
 it. <code>Wallet::estimate_routing_fee</code> runs the router once, with the route parameters a
 send uses, and sends no probe; it checks neither expiry nor earlier sends. Both are advisory:
-the send checks everything again and may pay another fee. No <code>tenderd</code> route serves
-either (<code class="commit">f94d383</code>, <code class="commit">b3d78b4</code>;
+the send checks everything again and may pay another fee. <code>tenderd</code> serves them as
+<code>POST /payments/preflight</code> and <code>POST /payments/estimate-fee</code>, with the body
+of <code>POST /payments</code> (<code class="commit">f94d383</code>, <code class="commit">b3d78b4</code>;
 <a href="../specs/01-surfaces.md#invoices-and-sends">spec 01, Invoices and sends</a>).</p>
 <p><strong>Sending on chain.</strong> <code>POST /onchain-payments</code> sends an amount or
 <code>all</code> to an address of the wallet's network under a client-chosen 64-hex
@@ -1131,6 +1132,7 @@ Invoices and the activity feed are also lists, paged newest first by an opaque
 <tr><td><code>POST /invoices</code>, <code>GET /invoices/{payment_hash}</code></td><td>Make an invoice, with the most the LSP may withhold from its payment and, there and on every read, the text of its QR code; read it, open (with why its latest payment failed), paid or expired</td></tr>
 <tr><td><code>GET /invoices</code></td><td>A page of invoices, newest first by creation (<code class="commit">4080013</code>)</td></tr>
 <tr><td><code>POST /payments</code>, <code>GET /payments/{payment_hash}</code></td><td>Send to the BOLT11 in a scanned text; read the send, pending, succeeded or failed (with why)</td></tr>
+<tr><td><code>POST /payments/preflight</code>, <code>POST /payments/estimate-fee</code></td><td>Check a send and estimate its routing fee, sending nothing</td></tr>
 <tr><td><code>POST /onchain-payments</code>, <code>GET /onchain-payments/{id}</code>, <code>POST /onchain-payments/{id}/bump</code></td><td>Send an amount or <code>all</code> to an on-chain address (splice-out, or direct send when no channel exists) under a client <code>id</code>, with optional fee rate and <code>below_estimate</code>; read the send (<code>negotiating</code>, <code>confirming</code>, <code>confirmed</code>, <code>conflicted</code>, <code>failed</code>); fee-bump a <code>confirming</code> send (<code class="commit">0232c1c</code>, <code class="commit">e3656b6</code>)</td></tr>
 <tr><td><code>GET /events</code></td><td>Server-Sent Events: <code>invoice_paid</code>, <code>invoice_expired</code>, <code>invoice_payment_failed</code>, <code>payment_succeeded</code>, <code>payment_failed</code>, <code>onchain_received</code>, <code>onchain_payment_confirming</code>, <code>onchain_payment_confirmed</code>, <code>onchain_payment_conflicted</code>, <code>onchain_payment_failed</code>, <code>onchain_payment_bump_failed</code>, <code>splice_in_started</code>, <code>splice_in_held</code>, <code>splice_in_confirmed</code>, <code>splice_in_failed</code>, <code>lagged</code></td></tr>
 </tbody>

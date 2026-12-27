@@ -23,7 +23,9 @@ use bitcoin_payment_instructions::{
 };
 use lightning::offers::parse::Bolt12ParseError;
 use lightning::types::payment::PaymentHash;
-use lightning_invoice::{Bolt11Invoice, Currency, ParseOrSemanticError};
+use lightning_invoice::{
+    Bolt11Invoice, Bolt11InvoiceDescriptionRef, Currency, ParseOrSemanticError,
+};
 
 use crate::amount::Sat;
 use crate::error::ErrorKind;
@@ -415,6 +417,15 @@ impl OnchainPayee {
 pub enum Destination {
     Bolt11(Payable),
     OnChain(OnchainPayee),
+}
+
+/// The description as its maker gave it, which the description's `Display` would alter; empty
+/// where the invoice holds only its hash.
+pub fn description_of(invoice: &Bolt11Invoice) -> String {
+    match invoice.description() {
+        Bolt11InvoiceDescriptionRef::Direct(description) => description.as_inner().0.clone(),
+        Bolt11InvoiceDescriptionRef::Hash(_) => String::new(),
+    }
 }
 
 /// A resolver that resolves nothing, recording what it was asked to resolve.

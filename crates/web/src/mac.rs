@@ -5,12 +5,13 @@ use std::fmt;
 use bitcoin_hashes::{Hash, HashEngine, Hmac, HmacEngine, sha256};
 use http::StatusCode;
 
+use crate::admit::Config;
 use crate::credential::{Code, LinkId};
 use crate::hex;
 use sealed::KeyBytes;
 
-/// The bytes a link's id is the SHA-256 of, before the code.
-const LINK_ID_PREFIX: &[u8] = b"tender-web/id";
+/// The bytes a link's id is the SHA-256 of, before the origin, a zero byte and the code.
+const LINK_ID_PREFIX: &[u8] = b"tender-web/id\0";
 
 /// A credential that keys an HMAC with its 32 raw bytes, never its hex; sealed, so no caller
 /// outside the crate reads them.
@@ -50,10 +51,13 @@ impl fmt::Display for Mac {
     }
 }
 
-/// The SHA-256 of `tender-web/id` and the code's 32 bytes: what a page presents for a link.
-pub fn link_id(code: &Code) -> LinkId {
+/// The SHA-256 of `tender-web/id`, a zero byte, the origin, a zero byte and the code's 32
+/// bytes: what a page presents for a link.
+pub fn link_id(config: &Config, code: &Code) -> LinkId {
     let mut engine = sha256::Hash::engine();
     engine.input(LINK_ID_PREFIX);
+    engine.input(config.origin().as_bytes());
+    engine.input(&[0]);
     engine.input(code.key_bytes());
     LinkId::new(sha256::Hash::from_engine(engine).to_byte_array())
 }
@@ -128,12 +132,12 @@ mod tests {
     }
 
     #[test]
-    fn a_links_id_is_the_sha256_of_the_prefix_and_the_codes_bytes() {
-        // Python: hashlib.sha256(b"tender-web/id" + bytes([0x42] * 32)).
+    fn a_links_id_is_the_sha256_of_the_prefix_the_origin_and_the_codes_bytes() {
+        // Python: hashlib.sha256(b"tender-web/id\0http://127.0.0.1:8080\0" + bytes([0x42] * 32)).
         assert_eq!(
-            link_id(&Code::new([0x42; 32])),
+            link_id(&Config::new(8080, &[]).unwrap(), &Code::new([0x42; 32])),
             LinkId::new(bytes::<32>(
-                "44325f52d4a244e2bd6eb03862089cbe81e4a10aaa8c5bc8357213ac88db1a9d"
+                "f1dfa5e09e5c1089be927973f2336d3eb19ef6274020e664431d2ba9b2175e06"
             ))
         );
     }

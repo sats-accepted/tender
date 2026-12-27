@@ -23,7 +23,7 @@ const PLAIN = new Map<string, Route>([
   ["#/receive", { kind: "receive" }],
 ]);
 
-/** The route a fragment names; a `#code=` fragment is taken before routing and names none. */
+/** The route a fragment names. */
 export function route(fragment: string): Route {
   const plain = PLAIN.get(fragment);
   if (plain !== undefined) {

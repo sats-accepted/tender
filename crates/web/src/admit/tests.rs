@@ -49,8 +49,20 @@ struct Run {
 fn run() -> Run {
     let now = Instant::now();
     let mut credentials = Credentials::new();
-    let first = link_id(&credentials.print_link(now, Fresh([1; 32])).unwrap().code);
-    let second = link_id(&credentials.print_link(now, Fresh([2; 32])).unwrap().code);
+    let first = link_id(
+        &config(),
+        &credentials
+            .print_link(&config(), now, Fresh([1; 32]))
+            .unwrap()
+            .code,
+    );
+    let second = link_id(
+        &config(),
+        &credentials
+            .print_link(&config(), now, Fresh([2; 32]))
+            .unwrap()
+            .code,
+    );
     credentials.exchange(&first, now, Fresh([3; 32]), Fresh([4; 32]));
     credentials.exchange(&first, now, Fresh([5; 32]), Fresh([6; 32]));
     let Exchanged::Opened { .. } =
@@ -376,7 +388,7 @@ fn a_stream_admitted_before_its_session_closes_can_tell_it_closed() {
         panic!("no stream");
     };
     assert!(run.credentials.is_open(session));
-    let second = link_id(&Code::new([2; 32]));
+    let second = link_id(&config(), &Code::new([2; 32]));
     run.credentials
         .exchange(&second, run.now, Fresh([10; 32]), Fresh([11; 32]));
     assert!(!run.credentials.is_open(session));

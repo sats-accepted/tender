@@ -580,25 +580,32 @@ are in spec 06.
   digits, held only in the bridge's memory, and compared in constant time
   with every one of its kind. Where a credential keys an HMAC, the key is
   its 32 bytes, not its hex.
-  - **A link code.** The bridge prints
-    `http://127.0.0.1:<port>/#code=<hex>` on stdout, numbered on stderr, at
-    the start and each time Enter is pressed in its terminal. With 16
-    unused codes live, Enter prints no link, and stderr says to wait for
-    one to expire. The code is in the fragment, which a browser puts in no
-    request and no referrer (Evidence). The page drops it from its address
-    and posts to `POST /session` the SHA-256 of the ASCII bytes
-    `tender-web/id` followed by the code's 32 bytes, as 64 lowercase hex
-    digits, never the code itself. The bridge answers with a session token
-    and a response key, signed under the code (below). The page takes a
-    session only from an answer that verifies, so a process that holds the
-    port without the code cannot give it one.
+  - **A code.** The bridge prints two lines on stdout, the address
+    `http://127.0.0.1:<port>/` and `Code: <hex>`, with the code's number
+    on stderr, at the start and each time Enter is pressed in its
+    terminal. With 16 unused codes live, Enter prints neither, and
+    stderr says to wait for one to expire. The code is entered in a form
+    on the page, which a page without a session shows, and is never part
+    of a URL: a URL a user opens is an argument of the opener and the
+    browser, which other local users can read in `/proc/<pid>/cmdline`,
+    and stays in the browser's history. The page takes the entry without
+    its surrounding whitespace, clears the field, and posts to `POST
+    /session` the SHA-256 of the ASCII bytes `tender-web/id`, a zero
+    byte, its own origin, `http://127.0.0.1:<port>`, a zero byte and the
+    code's 32 bytes, as 64 lowercase hex digits, never the code itself.
+    The bridge holds the id of its own origin alone, so an id a page at
+    another port sends opens nothing, there or relayed. The bridge
+    answers with a session token and a response key, signed under the
+    code (below). The page takes a session only from an answer that
+    verifies, so a process that holds the port without the code or a
+    live bridge's answer cannot give it one.
   - A code opens one session, once, within 60 s of being printed; one not
     used by then is forgotten. The bridge prints each session it opens,
-    naming the link. A code presented again, at any age, closes the session
-    it opened, and the bridge says so, as OAuth revokes what a code used
-    twice issued (Evidence). The page says a link was already used only
-    when that answer verifies under the code; any other answer but a
-    session it shows as a link that is not live.
+    naming the code's number. A code presented again, at any age, closes
+    the session it opened, and the bridge says so, as OAuth revokes what a
+    code used twice issued (Evidence). The page says a code was already
+    used only when that answer verifies under the code; any other answer
+    but a session it shows as a code that is not live.
   - **A session token**, kept in the page's session storage, which is per
     origin (Evidence), and sent as `Authorization: Bearer` on each request,
     until the command ends or its code is presented again. It is not a
@@ -734,8 +741,8 @@ are in spec 06.
   - drops its token and key;
   - closes its stream;
   - removes every address, invoice and QR code it showed;
-  - says to press Enter in `tender web` for a new link, or to run it
-    again;
+  - says to press Enter in `tender web` for a new code, or to run it
+    again and open the address it prints, and shows the code form;
   - and makes no further request.
 
   A read answered with either `502` for the daemon is retried every second,
@@ -758,7 +765,7 @@ are in spec 06.
     it. A browser limits its connections to one server (Evidence), so 64
     leaves room for several browsers. A page answered so has its answer
     unsigned, or gets none, and ends its session (below), so a process
-    that holds the 64 costs the page its session; a new link opens another
+    that holds the 64 costs the page its session; a new code opens another
     once a connection frees.
   - It relays at most 16 event streams at once, and answers another
     `503`, of a type of its own. A page holds one while it is visible.
@@ -768,15 +775,15 @@ are in spec 06.
   is stopped on its first read of the terminal, and the page's requests
   hang; run it in the foreground or with stdin from `/dev/null`.
 - Runs are independent, each with its own port and credentials. Each tab
-  takes a link. A tab the browser copies session storage into shares that
+  takes a code. A tab the browser copies session storage into shares that
   session (Evidence).
-- stdout holds only links. stderr holds the links' numbers, the sessions
+- stdout holds only the address and codes. stderr holds the codes' numbers, the sessions
   opened and closed, and errors, which name the operation, the method, the
   path without its query, and the cause. Nothing the bridge prints, or
-  errs with, holds a credential but the link itself. A refusal prints
+  errs with, holds a credential but the code's own line. A refusal prints
   nothing. What a client without a credential can make happen at will, a
   connection or a stream past its limit or an exchange whose body fails,
-  is said once a run, so no process can scroll the links away.
+  is said once a run, so no process can scroll the codes away.
 
 ### Start
 
@@ -899,12 +906,14 @@ failures in spec 06, Failure Modes.
 | A follower read a send pending just before its rollback's event publish failed | It misses the change until its next event or resubscription; one reading after a later attempt began sees that attempt | Unaffected |
 | A restart releases an attempt whose failure LDK had queued but not delivered | Its failure is applied at startup, before any client subscribes, with no reason; LDK may deliver its own failure after the start, with its reason, which a read then shows. Neither is promised | The wallet's; nothing settled |
 | A page of another origin sends a request to `tender web` | Refused (`403`, `401` or `405`) before the daemon sees it | Unaffected; nothing moved |
-| Another local user connects to `tender web`'s port | It is served the page's files; every API request is refused, as it holds no link | Unaffected; nothing moved |
-| Another local user reads a link from the browser's command line as the user opens it, and uses it first | Its session reads the balance, channels and events and makes invoices and addresses, all of them the wallet's, until the user's page presents the link or the command ends; it cannot send. The terminal names the session it opened; the user's page says the link was already used, and presenting it closes that session | Unaffected; it cannot send |
-| A spent link is presented again: opened in a second tab, or by anyone who read it from scrollback, a captured stdout or a browser's command line | The session it opened is closed and its page cleared; the terminal names it; Enter prints a new link. Whoever saw a spent link can do this for as long as the command runs | Unaffected; nothing moved |
-| A link is opened 60 s or more after it was printed, unused | The page says the link is not live; Enter in `tender web` prints another | Unaffected; nothing moved |
+| Another local user connects to `tender web`'s port | It is served the page's files; every API request is refused, as it holds no code | Unaffected; nothing moved |
+| Another local user reads the command lines of the user's processes | They hold the page's address at most, never a code | Unaffected; nothing moved |
+| Another local user reads a code from the user's terminal or a captured stdout, and uses it first | Its session reads the balance, channels and events and makes invoices and addresses, all of them the wallet's, until the user's page presents the code or the command ends; it cannot send. The terminal names the session it opened; the user's page says the code was already used, and presenting it closes that session | Unaffected; it cannot send |
+| A spent code is presented again: entered in a second tab, or by anyone who read it from scrollback or a captured stdout | The session it opened is closed and its page cleared; the terminal names it; Enter prints a new code. Whoever saw a spent code can do this for as long as the command runs | Unaffected; nothing moved |
+| A code is entered 60 s or more after it was printed, unused | The page says the code is not live; Enter in `tender web` prints another | Unaffected; nothing moved |
 | `tender web` stops while a page is open | The page ends its session, clears what it showed and says to run `tender web` again; the daemon goes on | Unaffected |
-| A tab of a `tender web` that has stopped is reloaded, or one of its links opened in a new tab, while another local user's process holds its port | That process serves the page and reads the session's key from it; any address or invoice that page, or a tab sharing its session, shows is that process's. Only a link `tender web` has just printed is the wallet's | A payment to what those pages showed is that user's |
+| A tab of a `tender web` that has stopped is reloaded, or its address opened in a new tab, while another local user's process holds its port | That process serves the page and receives any code entered there, so a live run's code gives it that run's session; any address or invoice that page, or a tab sharing its session, shows is that process's. Only the page at an address a running `tender web` printed is the wallet's | A payment to what those pages showed is that user's |
+| A code of a new run is entered in a tab left open from a stopped one, whose port another local user's process holds | The tab binds its id to its own origin, so the new run refuses the id that process receives and relays, and it gets no session. The page says the code is not live, or `tender web` does not answer. A page that process served itself, as in the row above, is not the wallet's and takes the code itself | Unaffected; nothing moved |
 | The daemon restarts while a page is open | A read gets `502` and is retried every second, then the page reads everything again; a `POST` in flight is not retried, and the page says it may have been made; events in between are not replayed | Unaffected |
 | The daemon is not running while `tender web` is | The page shows `502` naming the socket, and retries its reads | Unaffected; nothing moved |
 | The port given to `tender web` is taken | `tender web` refuses to start, naming the port | Unaffected; nothing moved |
@@ -913,7 +922,7 @@ failures in spec 06, Failure Modes.
 
 - No client polls: a client waits on the event stream.
 - Only the daemon's own user reaches the API; through `tender web`, only a
-  holder of a link it printed, opened within 60 s of printing, and never
+  holder of a code it printed, used within 60 s of printing, and never
   to send.
 - Amounts on the API are integer millisatoshis, never floats (AGENTS.md).
 
@@ -1338,8 +1347,7 @@ spec 06, Evidence.
   with it (§5.6, step 2). Inference: the page's `fetch` of a path is in
   `cors` mode, so its `POST` carries its own `Origin` under
   `Referrer-Policy: no-referrer` too.
-- Read 2026-12-22. Referrer Policy, §8.4 "Strip url for use as a
-  referrer", step 5: "Set url's fragment to null." Fetch Metadata, §3,
+- Read 2026-12-22. Fetch Metadata, §3,
   "append the Fetch metadata headers for a request", step 1: "If r's
   current URL is not an potentially trustworthy URL, return." (sic); §2.3,
   step 4: `Sec-Fetch-Site` is `none` for "a navigation request that was

@@ -1,4 +1,4 @@
-// Spec 01, The web bridge: the page's shell. It takes a link from the fragment, holds the
+// Spec 01, The web bridge: the page's shell. It takes a code from its form, holds the
 // session it opens, routes to a page, and reads again on events, focus and Refresh.
 
 import { Client, type Deps, keep, kept } from "./api.js";
@@ -7,21 +7,23 @@ import { Events } from "./events.js";
 import { type Page, type Shell, node, page } from "./pages.js";
 import { route } from "./routes.js";
 import { codeOf, exchange } from "./session.js";
+import { el } from "./views.js";
 
 const ENDED =
-  "This session has ended. If tender web still runs, press Enter there for a new link; " +
-  "otherwise run tender web again and open the link it prints.";
+  "This session has ended. If tender web still runs, press Enter there for a new code; " +
+  "otherwise run tender web again, open the address it prints and enter the code there.";
 const LAGGED = "Some updates were missed, so the page read everything again.";
 const LAGGING = "Some updates were missed; reading everything again.";
 const LIVE = "Live.";
-const MALFORMED = "This link is malformed: open the link tender web prints, whole.";
-const NO_SESSION = "Open a link tender web prints to start a session.";
+const MALFORMED = "That is not a code: enter the 64 characters tender web prints after \"Code:\".";
+const NO_SESSION = "Enter a code tender web prints to start a session.";
 const NOT_LIVE =
-  "This link is not live: links open one session within 60 s of being printed. " +
+  "This code is not live: a code opens one session within 60 s of being printed. " +
   "Press Enter in tender web for a new one.";
+const OPENING = "Opening the session.";
 const UNAVAILABLE = "Live updates unavailable; trying again.";
-const UNREACHABLE = "tender web does not answer. Run it, and open the link it prints.";
-const USED = "This link was already used, and the session it opened is now closed. Press Enter in tender web for a new link.";
+const UNREACHABLE = "tender web does not answer. Run it, and open the address it prints.";
+const USED = "This code was already used, and the session it opened is now closed. Press Enter in tender web for a new code.";
 
 const deps: Deps = {
   fetch: (input, init) => fetch(input, init),
@@ -200,6 +202,7 @@ function begin(client: Client): void {
     if (current?.client === client) {
       clear();
       say(ENDED);
+      ask();
     }
   });
   current = { client, events, shell, page: NOTHING, lagged: false };
@@ -209,25 +212,37 @@ function begin(client: Client): void {
   events.start();
 }
 
-/**
- * Opens a session from a `#code=` fragment, which replaces any session the tab holds. A
- * fragment that is no code changes no session. Only the newest take keeps what it opens.
- */
-async function take(fragment: string): Promise<boolean> {
-  if (!fragment.startsWith("#code=")) {
-    return false;
-  }
-  history.replaceState(null, "", location.pathname + location.search);
-  const code = codeOf(fragment);
+/** Shows the form a code is entered in, which a page without a session has. */
+function ask(): void {
+  const input = el("input");
+  input.type = "text";
+  input.autocomplete = "off";
+  // Some browsers' spell checkers send a field's text to a server.
+  input.spellcheck = false;
+  const submit = el("button", "Open session");
+  submit.type = "submit";
+  const form = el("form", el("label", "Code ", input), submit);
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const entered = input.value;
+    input.value = "";
+    void take(entered);
+  });
+  content.replaceChildren(form);
+}
+
+/** Opens a session from the code entered. Only the newest take keeps what it opens. */
+async function take(entered: string): Promise<void> {
+  const code = codeOf(entered);
   if (code === null) {
     say(MALFORMED);
-    return true;
+    return;
   }
   const take = ++takes;
-  clear();
-  const exchanged = await exchange(deps, sessionStorage, code);
+  say(OPENING);
+  const exchanged = await exchange(deps, sessionStorage, location.origin, code);
   if (take !== takes) {
-    return true;
+    return;
   }
   switch (exchanged.kind) {
     case "notLive":
@@ -244,32 +259,20 @@ async function take(fragment: string): Promise<boolean> {
       say(USED);
       break;
   }
-  return true;
 }
 
 async function boot(): Promise<void> {
-  window.addEventListener("hashchange", () => {
-    if (location.hash.startsWith("#code=")) {
-      void take(location.hash);
-    } else {
-      show(location.hash);
-    }
-  });
+  window.addEventListener("hashchange", () => show(location.hash));
   document.addEventListener("visibilitychange", () => current?.events.visibility());
   window.addEventListener("focus", everything);
   refresh.addEventListener("click", () => {
     banner.textContent = "";
     everything();
   });
-  if (await take(location.hash)) {
-    return;
-  }
   const session = await kept(sessionStorage, deps.subtle);
-  if (takes !== 0) {
-    return;
-  }
   if (session === null) {
     say(NO_SESSION);
+    ask();
   } else {
     begin(new Client(deps, sessionStorage, session));
   }

@@ -15,7 +15,7 @@
 //! with the estimate and the limit. With the LSP gone and a payment past its expiry, the wallet's
 //! own close reaches the chain, paid for by the coins it has or by a deposit made after a restart.
 //! An LSP withholding more than it quoted is not driven. Through `tender web`, a page's session
-//! receives, and its link presented again closes it; no route of the bridge sends.
+//! receives, and its code presented again closes it; no route of the bridge sends.
 
 use std::cell::Cell;
 use std::collections::{BTreeSet, VecDeque};
@@ -2514,7 +2514,7 @@ fn a_deposit_over_the_fee_limit_waits_and_is_reported() -> Result<(), Box<dyn Er
     Ok(())
 }
 
-/// A `tender web` on a wallet's daemon, with its stdin a pipe and its links read as they come.
+/// A `tender web` on a wallet's daemon, with its stdin a pipe and its codes read as they come.
 struct Web {
     /// The next request's `Tender-Nonce`; the bridge checks only its form.
     nonce: Cell<u128>,
@@ -2523,7 +2523,7 @@ struct Web {
     running: Running,
 }
 
-/// A link's code, the 32 bytes its fragment names.
+/// A code `tender web` printed, as its 32 bytes.
 struct Code([u8; 32]);
 
 /// A session the bridge opened: its token, as hex, and its response key.
@@ -2601,7 +2601,7 @@ impl Answered {
 }
 
 impl Web {
-    /// Starts `tender web --port 0` on `wallet`'s daemon, logging to `log`, and reads the link
+    /// Starts `tender web --port 0` on `wallet`'s daemon, logging to `log`, and reads the code
     /// it prints first.
     fn start(wallet: &Wallet, log: &Path) -> Result<(Self, Code), Box<dyn Error>> {
         let mut running = Running(
@@ -2624,20 +2624,29 @@ impl Web {
         Ok((web, code))
     }
 
-    /// The next link it prints: its port and code. No error names the link, which is a
-    /// credential.
+    /// The next address and code it prints: the port and the code. No error names the code's
+    /// line, which holds a credential.
     fn link(&self) -> Result<(u16, Code), Box<dyn Error>> {
-        let line = match self.printed.recv_timeout(WAIT) {
-            Ok(line) => line?,
-            Err(_) => return Err(format!("tender web printed no link within {WAIT:?}").into()),
+        let line = || -> Result<String, Box<dyn Error>> {
+            match self.printed.recv_timeout(WAIT) {
+                Ok(line) => Ok(line?),
+                Err(_) => Err(format!("tender web printed no line within {WAIT:?}").into()),
+            }
         };
-        line.strip_prefix("http://127.0.0.1:")
-            .and_then(|rest| rest.split_once("/#code="))
-            .and_then(|(port, code)| Some((port.parse().ok()?, Code(unhex(code)?))))
-            .ok_or_else(|| "tender web printed a line that is not a link".into())
+        let port = line()?
+            .strip_prefix("http://127.0.0.1:")
+            .and_then(|rest| rest.strip_suffix('/'))
+            .and_then(|port| port.parse().ok())
+            .ok_or("tender web printed a line that is not its bare address")?;
+        let code = line()?
+            .strip_prefix("Code: ")
+            .and_then(unhex)
+            .map(Code)
+            .ok_or("tender web printed a line that is not a code")?;
+        Ok((port, code))
     }
 
-    /// Presses Enter in its terminal and reads the link it prints.
+    /// Presses Enter in its terminal and reads the code it prints.
     fn press_enter(&mut self) -> Result<Code, Box<dyn Error>> {
         use std::io::Write as _;
         let stdin = self.running.0.stdin.as_mut().ok_or("no stdin")?;
@@ -2716,7 +2725,7 @@ impl Web {
     /// Posts to `/session` the id of `code`'s link.
     fn present(&self, wallet: &Wallet, code: &Code) -> Result<Answered, Box<dyn Error>> {
         let mut engine = sha256::Hash::engine();
-        engine.input(b"tender-web/id");
+        engine.input(format!("tender-web/id\0{}\0", self.origin()).as_bytes());
         engine.input(&code.0);
         let id = sha256::Hash::from_engine(engine).to_byte_array();
         let mut asked = Asked::new(Method::POST, "/session", None);
@@ -2846,7 +2855,7 @@ fn a_session_through_the_web_bridge_receives_and_cannot_send() -> Result<(), Box
     let (mut web, first) = Web::start(&wallet, &log)?;
     a_link_presented_again_closes_its_session(&web, &wallet, &first)?;
 
-    // Spec 01: Enter prints a new link, and stdin closing ends only the bridge's reading of Enter.
+    // Spec 01: Enter prints a new code, and stdin closing ends only the bridge's reading of Enter.
     let second = web.press_enter()?;
     let session = web.open(&wallet, &second)?;
     drop(web.running.0.stdin.take());

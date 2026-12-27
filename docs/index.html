@@ -136,7 +136,7 @@ the map.</p>
 <li><a href="#s-strings">Amounts in the JSON are strings.</a></li>
 <li><a href="#s-lagged">A slow client is disconnected, not just told.</a></li>
 <li><a href="#s-ctrl-c">The CLI's Ctrl-C cancels nothing.</a></li>
-<li><a href="#s-link">A <code>tender web</code> link opens one session, once.</a></li>
+<li><a href="#s-link">A <code>tender web</code> code opens one session, once.</a></li>
 <li><a href="#s-slots">Docker, not a lock file, caps the test networks.</a></li>
 </ul>
 </section>
@@ -1187,7 +1187,7 @@ text names stops there, naming both (<code class="commit">42085c7</code>).</p>
 is a client of the daemon's socket that serves a page of the wallet, and the part of the API the
 page uses, on <code>127.0.0.1</code> while the command runs; the daemon serves nothing more and
 holds no credential. It forwards no send, so the page cannot pay. Any local user can reach its
-port, so every API request needs a credential of the run, starting from a link it prints
+port, so every API request needs a credential of the run, starting from a code it prints, which the user enters on the page
 (<a href="#s-link">below</a>), and a request whose <code>Host</code> or <code>Origin</code> is
 not its own is refused first. Answers to requests that pass the credential checks are signed
 with the session's key, so an open page acts on nothing from a process that takes the port
@@ -1248,11 +1248,11 @@ makes every client do that (<code class="commit">d09ac43</code>).</dd>
 <dt id="s-ctrl-c">The CLI's Ctrl-C cancels nothing.</dt>
 <dd>It stops the CLI following. The invoice stays open and the send goes on in the daemon; the
 CLI only says so (<code class="commit">c7d78f4</code>).</dd>
-<dt id="s-link">A <code>tender web</code> link opens one session, once.</dt>
-<dd>The first page to present a link's code within 60 seconds gets the session. Presented
+<dt id="s-link">A <code>tender web</code> code opens one session, once.</dt>
+<dd>The first page to present a code within 60 seconds gets the session. Presented
 again, by a second tab or by anyone who read it from scrollback, the code closes the session it
 opened, as OAuth revokes what a code used twice issued. The page that presented it says the
-link was already used, and Enter in <code>tender web</code> prints a new one. Each tab takes a link of its own
+code was already used, and Enter in <code>tender web</code> prints a new one. Each tab takes a code of its own
 (<a href="../specs/01-surfaces.md#the-web-bridge">spec 01, The web bridge</a>).</dd>
 </dl>
 </div>

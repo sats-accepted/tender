@@ -1,4 +1,4 @@
-//! Spec 01, The web bridge: the shell of `tender web`. It listens on 127.0.0.1, prints links,
+//! Spec 01, The web bridge: the shell of `tender web`. It listens on 127.0.0.1, prints codes,
 //! admits each request through the pure core, forwards what it admits to the daemon's socket,
 //! and signs what the core says to sign.
 
@@ -75,7 +75,7 @@ pub struct Options {
     pub assets: &'static [Asset],
 }
 
-/// The terminal `tender web` runs in: Enter on `stdin` prints a new link on `stdout`, and
+/// The terminal `tender web` runs in: Enter on `stdin` prints a new code on `stdout`, and
 /// `stderr` takes every other line.
 pub struct Terminal<I, O, E> {
     pub stdin: I,
@@ -162,9 +162,9 @@ enum RunError {
     Accept(#[source] io::Error),
     #[error("serving a connection: its task panicked")]
     Panicked,
-    #[error("reading Enter from stdin; Enter prints no more links")]
+    #[error("reading Enter from stdin; Enter prints no more codes")]
     Read(#[source] io::Error),
-    #[error("writing a link to stdout; Enter prints no more links")]
+    #[error("writing a code to stdout; Enter prints no more codes")]
     Write(#[source] io::Error),
 }
 
@@ -937,7 +937,7 @@ async fn stream<E: Write + Send + 'static>(
     response
 }
 
-/// Prints a new link, or says why none was printed; whether stdout took it.
+/// Prints a new code under the page's address, or says why none was printed; whether stdout took it.
 fn print_link<E: Write>(state: &State<E>, stdout: &mut impl Write) -> bool {
     let code = match fresh("a link code") {
         Ok(code) => code,
@@ -946,7 +946,7 @@ fn print_link<E: Write>(state: &State<E>, stdout: &mut impl Write) -> bool {
             return true;
         }
     };
-    let printed = locked(&state.credentials).print_link(Instant::now(), code);
+    let printed = locked(&state.credentials).print_link(&state.config, Instant::now(), code);
     match printed {
         Err(too_many) => {
             state.note(too_many.notice());
@@ -954,7 +954,10 @@ fn print_link<E: Write>(state: &State<E>, stdout: &mut impl Write) -> bool {
         }
         Ok(printed) => {
             state.note(printed.notice);
-            match writeln!(stdout, "{}", printed.link(&state.config)).and_then(|()| stdout.flush())
+            let lines = printed.lines(&state.config);
+            match stdout
+                .write_all(lines.as_bytes())
+                .and_then(|()| stdout.flush())
             {
                 Ok(()) => true,
                 Err(error) => {

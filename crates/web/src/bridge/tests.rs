@@ -255,13 +255,15 @@ const PORT: u16 = 4321;
 fn state(socket: PathBuf) -> (Arc<State<Captured>>, Captured) {
     let mut credentials = Credentials::new();
     let now = Instant::now();
-    let printed = credentials.print_link(now, Fresh([1; 32])).unwrap();
-    let id = crate::credential::LinkId::from_hex(id_hex([1; 32]).as_bytes()).unwrap();
+    let printed = credentials
+        .print_link(&config(), now, Fresh([1; 32]))
+        .unwrap();
+    let id = crate::credential::LinkId::from_hex(id_hex(PORT, [1; 32]).as_bytes()).unwrap();
     assert_eq!(printed.code, code());
     credentials.exchange(&id, now, Fresh([3; 32]), Fresh([4; 32]));
     let stderr = Captured::default();
     let state = Arc::new(State {
-        config: Config::new(PORT, ASSETS).unwrap(),
+        config: config(),
         socket,
         credentials: Mutex::new(credentials),
         streams: Mutex::new(Streams::default()),
@@ -270,6 +272,10 @@ fn state(socket: PathBuf) -> (Arc<State<Captured>>, Captured) {
         stderr: Mutex::new(stderr.clone()),
     });
     (state, stderr)
+}
+
+fn config() -> Config {
+    Config::new(PORT, ASSETS).unwrap()
 }
 
 fn token() -> Token {
@@ -677,10 +683,10 @@ async fn a_daemon_that_is_not_there_is_a_signed_502_naming_its_socket() {
 }
 
 /// The id a page presents for the code of `bytes`, as spec 01 derives it.
-fn id_hex(bytes: [u8; 32]) -> String {
+fn id_hex(port: u16, bytes: [u8; 32]) -> String {
     use bitcoin_hashes::{Hash, HashEngine, sha256};
     let mut engine = sha256::Hash::engine();
-    engine.input(b"tender-web/id");
+    engine.input(format!("tender-web/id\0http://127.0.0.1:{port}\0").as_bytes());
     engine.input(&bytes);
     crate::hex::encode(&sha256::Hash::from_engine(engine).to_byte_array())
 }
@@ -692,7 +698,7 @@ fn exchange_of(bytes: [u8; 32]) -> Request<Full<Bytes>> {
         .header("content-type", "application/json")
         .body(Full::new(Bytes::from(format!(
             r#"{{"id":"{}"}}"#,
-            id_hex(bytes)
+            id_hex(PORT, bytes)
         ))))
         .unwrap()
 }
@@ -707,7 +713,7 @@ async fn an_exchange_answers_a_session_signed_under_the_code_and_a_reuse_used_an
     let dir = Dir::new("exchange");
     let (state, stderr) = state(dir.socket());
     let printed = locked(&state.credentials)
-        .print_link(Instant::now(), Fresh([9; 32]))
+        .print_link(&state.config, Instant::now(), Fresh([9; 32]))
         .unwrap();
     let presented = || exchange_of([9; 32]);
     let (opened, body) = handled(&state, presented()).await;
@@ -743,7 +749,7 @@ async fn an_exchange_answers_a_session_signed_under_the_code_and_a_reuse_used_an
     assert_eq!(again.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(
         stderr.text(),
-        "link 2 opened session 2\nlink 2 used again; session 2 closed\n"
+        "code 2 opened session 2\ncode 2 used again; session 2 closed\n"
     );
 }
 
@@ -963,7 +969,7 @@ async fn no_line_on_stderr_holds_a_credential_of_the_request() {
         key().expose_hex_for_test(),
         code().expose_hex_for_test(),
         ticket,
-        id_hex([1; 32]),
+        id_hex(PORT, [1; 32]),
         NONCE_HEX.to_string(),
     ] {
         assert!(!text.contains(&secret), "{text}");
@@ -992,7 +998,7 @@ impl Read for Keys {
     }
 }
 
-/// A stdout that takes one line, then refuses every write.
+/// A stdout that takes one write, then refuses every write.
 struct OneLine(Captured);
 
 impl Write for OneLine {
@@ -1068,21 +1074,20 @@ async fn over_a_real_socket_it_prints_a_link_per_enter_and_serves_until_stopped(
     let served = tokio::spawn(serve(options, terminal, async {
         let _ = stopped.await;
     }));
-    let first = lines(&stdout, 1).await;
+    let first = lines(&stdout, 2).await;
     let port = port_of(&first[0]);
-    assert!(first[0].starts_with(&format!("http://127.0.0.1:{port}/#code=")));
-    assert_eq!(
-        first[0].len(),
-        format!("http://127.0.0.1:{port}/#code=").len() + 64
-    );
+    assert_eq!(first[0], format!("http://127.0.0.1:{port}/"));
+    let code = first[1].strip_prefix("Code: ").unwrap();
+    assert!(crate::hex::decode::<32>(code.as_bytes()).is_some());
 
     keys.send(b"\xff\xfe\n").unwrap();
-    let both = lines(&stdout, 2).await;
-    assert_eq!(both.len(), 2);
-    assert_ne!(both[0], both[1]);
+    let both = lines(&stdout, 4).await;
+    assert_eq!(both.len(), 4);
+    assert_eq!(both[2], first[0]);
+    assert_ne!(both[1], both[3]);
     assert_eq!(
         stderr.text(),
-        "link 1, single use, valid 60 s:\nlink 2, single use, valid 60 s:\n"
+        "code 1, single use, valid 60 s:\ncode 2, single use, valid 60 s:\n"
     );
 
     let fragment = raw(port, get(port, "/app.js#x")).await;
@@ -1105,7 +1110,7 @@ async fn over_a_real_socket_it_prints_a_link_per_enter_and_serves_until_stopped(
     tokio::time::sleep(Duration::from_millis(50)).await;
     let after_eof = raw(port, get(port, "/")).await;
     assert!(after_eof.starts_with("HTTP/1.1 200 OK\r\n"), "{after_eof}");
-    assert_eq!(stdout.text().lines().count(), 2);
+    assert_eq!(stdout.text().lines().count(), 4);
 
     let _idle = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
         .await
@@ -1136,8 +1141,8 @@ async fn a_stdout_that_fails_is_said_and_stops_only_the_reading_of_enter() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(
         stderr.text(),
-        "link 1, single use, valid 60 s:\nlink 2, single use, valid 60 s:\nerror: writing a \
-         link to stdout; Enter prints no more links: broken pipe\n"
+        "code 1, single use, valid 60 s:\ncode 2, single use, valid 60 s:\nerror: writing a \
+         code to stdout; Enter prints no more codes: broken pipe\n"
     );
     let page = raw(port, get(port, "/")).await;
     assert!(page.starts_with("HTTP/1.1 200 OK\r\n"), "{page}");
@@ -1159,8 +1164,8 @@ async fn a_stdin_that_fails_is_said_and_stops_only_the_reading_of_enter() {
     lines(&stderr, 2).await;
     assert_eq!(
         stderr.text(),
-        "link 1, single use, valid 60 s:\nerror: reading Enter from stdin; Enter prints no more \
-         links: the terminal is gone\n"
+        "code 1, single use, valid 60 s:\nerror: reading Enter from stdin; Enter prints no more \
+         codes: the terminal is gone\n"
     );
     let page = raw(port, get(port, "/")).await;
     assert!(page.starts_with("HTTP/1.1 200 OK\r\n"), "{page}");
@@ -1224,10 +1229,10 @@ async fn stopping_with_a_stream_open_over_a_real_socket_returns_and_ends_it() {
     let served = tokio::spawn(serve(options, terminal, async {
         let _ = stopped.await;
     }));
-    let link = lines(&stdout, 1).await.remove(0);
-    let port = port_of(&link);
+    let printed = lines(&stdout, 2).await;
+    let port = port_of(&printed[0]);
     let code: [u8; 32] =
-        crate::hex::decode(link.rsplit_once("#code=").unwrap().1.as_bytes()).unwrap();
+        crate::hex::decode(printed[1].strip_prefix("Code: ").unwrap().as_bytes()).unwrap();
     let host = format!("127.0.0.1:{port}");
     let session = json_of(
         send(
@@ -1237,7 +1242,7 @@ async fn stopping_with_a_stream_open_over_a_real_socket_returns_and_ends_it() {
                 .header("content-type", "application/json")
                 .body(Full::new(Bytes::from(format!(
                     r#"{{"id":"{}"}}"#,
-                    id_hex(code)
+                    id_hex(port, code)
                 ))))
                 .unwrap(),
         )
@@ -1636,7 +1641,7 @@ async fn past_the_connection_limit_a_connection_is_answered_503_and_it_is_said_o
     }
     assert_eq!(
         stderr.text(),
-        "link 1, single use, valid 60 s:\nerror: 64 connections are open; later ones are \
+        "code 1, single use, valid 60 s:\nerror: 64 connections are open; later ones are \
          refused, and not said\n"
     );
     drop(held);

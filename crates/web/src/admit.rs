@@ -287,8 +287,8 @@ impl Refusal {
             Self::BadRequestLine => "Bad request line",
             Self::BadSession => "Bad session request",
             Self::CrossSite => "Cross-site request",
-            Self::LinkUnknown => "Link not live",
-            Self::LinkUsed => "Link already used",
+            Self::LinkUnknown => "Code not live",
+            Self::LinkUsed => "Code already used",
             Self::MethodNotAllowed { .. } => "Method not allowed",
             Self::NoOrigin => "No origin",
             Self::NotFound => "Not found",
@@ -313,10 +313,10 @@ impl Refusal {
                 "Only the page the bridge serves may send this request."
             }
             Self::LinkUnknown => {
-                "The link was never printed or has expired; press Enter in tender web for a new one."
+                "The code was never printed or has expired; press Enter in tender web for a new one."
             }
             Self::LinkUsed => {
-                "The link was used already, and its session is closed; press Enter in tender web \
+                "The code was used already, and its session is closed; press Enter in tender web \
                  for a new one."
             }
             Self::MethodNotAllowed { .. } => "The path takes only the methods in Allow.",
@@ -325,7 +325,7 @@ impl Refusal {
             Self::NotJson => "Send the body as application/json.",
             Self::Preflight { .. } => "The bridge answers no request of another origin.",
             Self::TooLarge => "A request body is at most 64 KiB.",
-            Self::Unauthorized => "Open a link tender web printed for a session.",
+            Self::Unauthorized => "Enter a code tender web printed to open a session.",
             Self::UnexpectedBody => "The route takes no body.",
             Self::WrongHost => "Address the bridge as 127.0.0.1 with its port.",
         }

@@ -176,9 +176,9 @@ enum Command {
         #[arg(long)]
         expiry_secs: Option<u32>,
     },
-    /// Serve a web page of the wallet on 127.0.0.1, printing a link to open it
+    /// Serve a web page of the wallet on 127.0.0.1, printing its address and a code to enter there
     ///
-    /// It serves until SIGINT or SIGTERM. Each link opens one session, once, within 60 s;
+    /// It serves until SIGINT or SIGTERM. Each code opens one session, once, within 60 s;
     /// Enter prints a new one. Run it in the foreground, or with stdin from /dev/null: in the
     /// background of an interactive shell it stops on its first read of the terminal.
     Web {

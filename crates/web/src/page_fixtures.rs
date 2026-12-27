@@ -24,6 +24,7 @@ use tender_api::{
 use tender_core::activity::SignedMsat;
 use tender_core::amount::Msat;
 
+use crate::admit::Config;
 use crate::credential::{Code, LinkId};
 use crate::mac::{self, Nonce};
 
@@ -1221,10 +1222,11 @@ fn vectors() -> Value {
         body.as_bytes(),
     );
     let code = [0x42; 32];
+    let config = Config::new(8080, &[]).unwrap();
     // The id `mac`'s own test pins.
-    let id = "44325f52d4a244e2bd6eb03862089cbe81e4a10aaa8c5bc8357213ac88db1a9d";
+    let id = "f1dfa5e09e5c1089be927973f2336d3eb19ef6274020e664431d2ba9b2175e06";
     assert_eq!(
-        mac::link_id(&Code::new(code)),
+        mac::link_id(&config, &Code::new(code)),
         LinkId::new(crate::hex::decode(id.as_bytes()).unwrap())
     );
     json!({
@@ -1238,6 +1240,7 @@ fn vectors() -> Value {
         "link": {
             "code": crate::hex::encode(&code),
             "id": id,
+            "origin": "http://127.0.0.1:8080",
         },
     })
 }

@@ -61,11 +61,11 @@ macro_rules! secret {
 }
 
 secret!(
-    /// A link's code: in the link's fragment, it keys the HMAC of the exchange's answer.
+    /// A link's code: typed into the page, it keys the HMAC of the exchange's answer.
     Code
 );
 secret!(
-    /// What a page presents for a link: the SHA-256 of `tender-web/id` and the code.
+    /// What a page presents for a link: the SHA-256 that [`link_id`] takes of its origin and code.
     LinkId
 );
 secret!(
@@ -192,16 +192,16 @@ impl fmt::Display for Notice {
         match self {
             Self::LinkPrinted { link } => write!(
                 f,
-                "link {link}, single use, valid {} s:",
+                "code {link}, single use, valid {} s:",
                 LINK_LIFETIME.as_secs()
             ),
             Self::LinkReused { link, session } => {
-                write!(f, "link {link} used again; session {session} closed")
+                write!(f, "code {link} used again; session {session} closed")
             }
             Self::SessionOpened { link, session } => {
-                write!(f, "link {link} opened session {session}")
+                write!(f, "code {link} opened session {session}")
             }
-            Self::TooManyLinks => f.write_str("too many unused links; wait for one to expire"),
+            Self::TooManyLinks => f.write_str("too many unused codes; wait for one to expire"),
         }
     }
 }
@@ -214,9 +214,9 @@ pub struct Printed {
 }
 
 impl Printed {
-    /// The link's line on stdout: the page's address with the code in its fragment.
-    pub fn link(&self, config: &Config) -> String {
-        format!("{}/#code={}", config.origin(), self.code.expose_hex())
+    /// Its two lines on stdout, each ended: the page's address, then the code to enter there.
+    pub fn lines(&self, config: &Config) -> String {
+        format!("{}/\nCode: {}\n", config.origin(), self.code.expose_hex())
     }
 }
 
@@ -347,13 +347,14 @@ impl Credentials {
             .retain(|issued| now.saturating_duration_since(issued.at) < TICKET_LIFETIME);
     }
 
-    /// Prints a new link with `code`, unless [`MAX_UNUSED_LINKS`] unused ones are live.
+    /// Prints a new link with `code` for the page at `config`'s origin, unless [`MAX_UNUSED_LINKS`] unused ones are live.
     ///
     /// # Errors
     ///
     /// [`MAX_UNUSED_LINKS`] unused links are live.
     pub fn print_link(
         &mut self,
+        config: &Config,
         now: Instant,
         Fresh(code): Fresh,
     ) -> Result<Printed, TooManyLinks> {
@@ -371,7 +372,7 @@ impl Credentials {
         let code = Code::new(code);
         self.links.push(Link {
             number,
-            id: link_id(&code),
+            id: link_id(config, &code),
             code: code.clone(),
             printed: now,
             state: LinkState::Unused,
@@ -515,32 +516,57 @@ mod tests {
         start + Duration::from_secs(secs)
     }
 
+    fn config() -> Config {
+        Config::new(8080, &[]).unwrap()
+    }
+
     /// A run with one printed link of code `[1; 32]`, at `start`.
     fn printed(start: Instant) -> (Credentials, LinkId) {
         let mut credentials = Credentials::new();
-        let printed = credentials.print_link(start, fresh(1)).unwrap();
-        (credentials, link_id(&printed.code))
+        let printed = credentials.print_link(&config(), start, fresh(1)).unwrap();
+        (credentials, link_id(&config(), &printed.code))
     }
 
     #[test]
-    fn a_printed_link_numbers_itself_and_puts_its_code_in_the_fragment() {
+    fn a_printed_link_numbers_itself_and_keeps_its_code_off_the_address() {
         let mut credentials = Credentials::new();
         let start = Instant::now();
-        let first = credentials.print_link(start, fresh(0xab)).unwrap();
-        let second = credentials.print_link(start, fresh(0xcd)).unwrap();
-        assert_eq!(first.notice.to_string(), "link 1, single use, valid 60 s:");
-        assert_eq!(second.notice.to_string(), "link 2, single use, valid 60 s:");
+        let first = credentials
+            .print_link(&config(), start, fresh(0xab))
+            .unwrap();
+        let second = credentials
+            .print_link(&config(), start, fresh(0xcd))
+            .unwrap();
+        assert_eq!(first.notice.to_string(), "code 1, single use, valid 60 s:");
+        assert_eq!(second.notice.to_string(), "code 2, single use, valid 60 s:");
         assert_eq!(
-            first.link(&Config::new(8080, &[]).unwrap()),
-            format!("http://127.0.0.1:8080/#code={}", "ab".repeat(32))
+            first.lines(&config()),
+            format!("http://127.0.0.1:8080/\nCode: {}\n", "ab".repeat(32))
         );
+    }
+
+    #[test]
+    fn an_id_computed_for_another_origin_is_unknown_and_leaves_the_code_unused() {
+        let start = Instant::now();
+        let (mut credentials, id) = printed(start);
+        let elsewhere = link_id(&Config::new(8081, &[]).unwrap(), &Code::new([1; 32]));
+        let Exchanged::Refused(refused) =
+            credentials.exchange(&elsewhere, start, fresh(3), fresh(4))
+        else {
+            panic!("opened");
+        };
+        assert!(matches!(refused, NotOpened::Unknown));
+        assert!(matches!(
+            credentials.exchange(&id, start, fresh(5), fresh(6)),
+            Exchanged::Opened { .. }
+        ));
     }
 
     #[test]
     fn an_id_that_matches_no_code_is_unknown() {
         let start = Instant::now();
         let (mut credentials, _) = printed(start);
-        let other = link_id(&Code::new([2; 32]));
+        let other = link_id(&config(), &Code::new([2; 32]));
         let Exchanged::Refused(unknown) = credentials.exchange(&other, start, fresh(3), fresh(4))
         else {
             panic!("opened");
@@ -568,7 +594,7 @@ mod tests {
             )
             .as_bytes()
         );
-        assert_eq!(notice.to_string(), "link 1 opened session 1");
+        assert_eq!(notice.to_string(), "code 1 opened session 1");
         let found = credentials.session(&Token::new([3; 32])).unwrap();
         assert_eq!(found.key, ResponseKey::new([4; 32]));
         assert!(credentials.is_open(found.session));
@@ -602,7 +628,7 @@ mod tests {
         };
         assert_eq!(code, Code::new([1; 32]));
         assert_eq!(session, SessionNumber(1));
-        assert_eq!(notice.to_string(), "link 1 used again; session 1 closed");
+        assert_eq!(notice.to_string(), "code 1 used again; session 1 closed");
         assert!(credentials.session(&token).is_none());
         assert_eq!(credentials.ticket_index(&Ticket::new([5; 32])), None);
     }
@@ -624,20 +650,36 @@ mod tests {
         let start = Instant::now();
         let mut credentials = Credentials::new();
         let ids: Vec<LinkId> = (0..16)
-            .map(|byte| link_id(&credentials.print_link(start, fresh(byte)).unwrap().code))
+            .map(|byte| {
+                link_id(
+                    &config(),
+                    &credentials
+                        .print_link(&config(), start, fresh(byte))
+                        .unwrap()
+                        .code,
+                )
+            })
             .collect();
-        let refused = credentials.print_link(start, fresh(16)).unwrap_err();
+        let refused = credentials
+            .print_link(&config(), start, fresh(16))
+            .unwrap_err();
         assert_eq!(
             refused.notice().to_string(),
-            "too many unused links; wait for one to expire"
+            "too many unused codes; wait for one to expire"
         );
         credentials.exchange(&ids[0], start, fresh(100), fresh(101));
-        assert!(credentials.print_link(start, fresh(17)).is_ok());
+        assert!(credentials.print_link(&config(), start, fresh(17)).is_ok());
         assert_eq!(
-            credentials.print_link(start, fresh(18)).unwrap_err(),
+            credentials
+                .print_link(&config(), start, fresh(18))
+                .unwrap_err(),
             TooManyLinks
         );
-        assert!(credentials.print_link(secs(start, 60), fresh(19)).is_ok());
+        assert!(
+            credentials
+                .print_link(&config(), secs(start, 60), fresh(19))
+                .is_ok()
+        );
     }
 
     #[test]

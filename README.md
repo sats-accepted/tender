@@ -124,7 +124,7 @@ just tender pay '<text>' [<msat>|all] [--fee-rate <sat/vB> [--below-estimate]]  
 just tender bump <id> <sat/vB>  # fee-bump a confirming on-chain send
 just tender invoices [--cursor <token>]  # a page of invoices, newest first
 just tender activity [--cursor <token>]  # a page of every change to the balance
-just web               # serve the web page; open the link it prints
+just web               # serve the web page; enter the code it prints
 just net-pay '<text>'  # pay an invoice, as its QR code or the page gives it
 just net-pay '<address>' 50000  # pay an on-chain address, in sats
 just net-down

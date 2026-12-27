@@ -1,21 +1,26 @@
-// Spec 01, The web bridge: a link's code, taken from the fragment and exchanged by its id for
+// Spec 01, The web bridge: a code entered on the page, exchanged by its id for
 // a session, which the page takes only from an answer signed under the code.
 
 import { type Deps, type Session, type Store, forget, hex, hmacKey, nonce, unhex, verifies } from "./api.js";
 
-const LINK_ID_PREFIX = new TextEncoder().encode("tender-web/id");
+const LINK_ID_PREFIX = new TextEncoder().encode("tender-web/id\0");
 const LINK_USED = "/problems/web-link-used";
 
-/** The code a `#code=` fragment names: 32 bytes as 64 lowercase hex digits. */
-export function codeOf(fragment: string): Uint8Array<ArrayBuffer> | null {
-  return fragment.startsWith("#code=") ? unhex(fragment.slice("#code=".length), 32) : null;
+/** The code entered: 32 bytes as 64 lowercase hex digits, surrounding whitespace aside. */
+export function codeOf(entered: string): Uint8Array<ArrayBuffer> | null {
+  return unhex(entered.trim(), 32);
 }
 
-/** The SHA-256 of `tender-web/id` and the code's 32 bytes, as hex: what the page presents. */
-export async function linkId(subtle: SubtleCrypto, code: Uint8Array): Promise<string> {
-  const input = new Uint8Array(LINK_ID_PREFIX.length + code.length);
+/**
+ * The SHA-256 of `tender-web/id`, a zero byte, `origin`, a zero byte and the code's 32 bytes, as
+ * hex: what the page presents. `origin` is the page's own, so another port's bridge refuses it.
+ */
+export async function linkId(subtle: SubtleCrypto, origin: string, code: Uint8Array): Promise<string> {
+  const bound = new TextEncoder().encode(`${origin}\0`);
+  const input = new Uint8Array(LINK_ID_PREFIX.length + bound.length + code.length);
   input.set(LINK_ID_PREFIX, 0);
-  input.set(code, LINK_ID_PREFIX.length);
+  input.set(bound, LINK_ID_PREFIX.length);
+  input.set(code, LINK_ID_PREFIX.length + bound.length);
   return hex(new Uint8Array(await subtle.digest("SHA-256", input)));
 }
 
@@ -55,7 +60,12 @@ function linkUsed(body: Uint8Array): boolean {
  * Exchanges `code` for a session at `POST /session`, sending only its id. `store` is left
  * holding no session: the caller keeps the one opened, if it is still the tab's newest.
  */
-export async function exchange(deps: Deps, store: Store, code: Uint8Array<ArrayBuffer>): Promise<Exchanged> {
+export async function exchange(
+  deps: Deps,
+  store: Store,
+  origin: string,
+  code: Uint8Array<ArrayBuffer>,
+): Promise<Exchanged> {
   forget(store);
   const sent = nonce(deps);
   let status: number;
@@ -65,7 +75,7 @@ export async function exchange(deps: Deps, store: Store, code: Uint8Array<ArrayB
     const response = await deps.fetch("/session", {
       method: "POST",
       headers: { "content-type": "application/json", "tender-nonce": hex(sent) },
-      body: JSON.stringify({ id: await linkId(deps.subtle, code) }),
+      body: JSON.stringify({ id: await linkId(deps.subtle, origin, code) }),
       cache: "no-store",
       redirect: "error",
     });

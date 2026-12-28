@@ -470,6 +470,7 @@ fn onchain_payment(state: OnchainPaymentState) -> OnchainPayment {
         fee_msat: Fee::NotYet,
         confirmations: None,
         failure: None,
+        bump_id: None,
     };
     let signed = |fee_msat, confirmations| OnchainPayment {
         txid: Some(hash("dd")),
@@ -478,7 +479,10 @@ fn onchain_payment(state: OnchainPaymentState) -> OnchainPayment {
         ..base.clone()
     };
     match state {
-        OnchainPaymentState::Confirmed => signed(Fee::Known(msat(0)), 3),
+        OnchainPaymentState::Confirmed => OnchainPayment {
+            bump_id: Some("44".repeat(16)),
+            ..signed(Fee::Known(msat(0)), 3)
+        },
         OnchainPaymentState::Confirming => signed(Fee::Unknown, 0),
         OnchainPaymentState::Conflicted => signed(Fee::Known(msat(1_410_000)), 0),
         OnchainPaymentState::Failed => OnchainPayment {
@@ -1091,6 +1095,7 @@ fn changed(path: String) -> Changed {
         path,
         failure: None,
         held: None,
+        bump_id: None,
     }
 }
 
@@ -1116,7 +1121,10 @@ fn event_data(name: &str) -> Value {
         EVENT_INVOICE_PAYMENT_FAILED => json!(with_failure(invoice, overcharged())),
         EVENT_LAGGED => json!(Lagged { missed: 3 }),
         EVENT_ONCHAIN_PAYMENT_BUMP_FAILED => {
-            json!(with_failure(onchain_payment, plain("fee_rate_too_low")))
+            json!(Changed {
+                bump_id: Some("44".repeat(16)),
+                ..with_failure(onchain_payment, plain("fee_rate_too_low"))
+            })
         }
         EVENT_ONCHAIN_PAYMENT_CONFIRMED
         | EVENT_ONCHAIN_PAYMENT_CONFIRMING
@@ -1383,6 +1391,25 @@ fn invalid_onchain_payments() -> Vec<Value> {
             "txid",
             json!(hash("dd")),
         ),
+        set("InvalidBumpId", &confirmed, "bump_id", json!("")),
+        set(
+            "InvalidBumpId",
+            &confirmed,
+            "bump_id",
+            json!("g".repeat(32)),
+        ),
+        set(
+            "OnchainUnsignedWithBumpId",
+            &negotiating,
+            "bump_id",
+            json!("44".repeat(16)),
+        ),
+        set(
+            "OnchainUnsignedWithBumpId",
+            &failed,
+            "bump_id",
+            json!("44".repeat(16)),
+        ),
         set("Malformed", &negotiating, "state", json!("broadcast")),
     ]
 }
@@ -1459,6 +1486,20 @@ fn invalid_events() -> Vec<Value> {
             "EventMissingHeld",
             "event",
             event(EVENT_SPLICE_IN_HELD, removed("held")),
+        ),
+        invalid(
+            "EventWithUnexpectedBumpId",
+            "event",
+            event(EVENT_INVOICE_PAID, |d| {
+                d["bump_id"] = json!("44".repeat(16));
+            }),
+        ),
+        invalid(
+            "InvalidBumpId",
+            "event",
+            event(EVENT_ONCHAIN_PAYMENT_BUMP_FAILED, |d| {
+                d["bump_id"] = json!("44");
+            }),
         ),
         invalid(
             "EventWithUnexpectedFailure",

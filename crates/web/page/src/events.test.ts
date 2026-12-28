@@ -173,7 +173,7 @@ test("an event is passed on decoded, and lagged takes a new stream", async () =>
   streaming.sources[0]?.emit("lagged", JSON.stringify({ missed: 2 }));
   await until(() => streaming.sources.length === 2);
   assert.deepEqual(streaming.seen, [
-    { kind: "changed", name: "invoice_paid", path: `/invoices/${"11".repeat(32)}`, failure: null, held: null },
+    { kind: "changed", name: "invoice_paid", path: `/invoices/${"11".repeat(32)}`, failure: null, held: null, bumpId: null },
     { kind: "lagged", missed: 2 },
   ]);
   assert.equal(streaming.sources[0]?.closed, true);

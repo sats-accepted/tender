@@ -13,6 +13,7 @@ interface Wire {
   readonly id: string;
   readonly state: string;
   readonly txid?: string;
+  readonly bump_id?: string;
 }
 
 const payments = fixture("onchain-payments") as Wire[];
@@ -49,6 +50,7 @@ const bumpFailed: StreamEvent = {
   path: `/onchain-payments/${ID}`,
   failure: { reason: "peer_disconnected", lspFee: null },
   held: null,
+  bumpId: null,
 };
 const lagged: StreamEvent = { kind: "lagged", missed: 1 };
 
@@ -432,6 +434,7 @@ test("a bump-failed event for another send is ignored, and 422 min_fee_rate_sat_
     path: `/onchain-payments/${"99".repeat(32)}`,
     failure: { reason: "peer_disconnected", lspFee: null },
     held: null,
+    bumpId: null,
   });
   assert.deepEqual([last().phase, reads.length], ["negotiating", beforeReads]);
 
@@ -510,4 +513,148 @@ test("a failure reported during a retry that starts no bump is said", async () =
   await post(refusal(DAEMON_UNREACHABLE, 502));
   assert.equal(last().phase, "idle");
   assert.ok(last().note?.endsWith(FAILED), last().note ?? "missing note");
+});
+
+const OLDER = "a".repeat(32);
+const OURS = "b".repeat(32);
+const showing = (bumpId: string): Answer => ok({ ...CONFIRMING, bump_id: bumpId });
+const failureOf = (bumpId: string): StreamEvent => ({ ...bumpFailed, bumpId });
+
+/** A harness whose bump is posted and unanswered, on a send showing an older bump's id. */
+async function postedOverOlder() {
+  const made = harness();
+  made.flow.refresh();
+  await made.read({ ...CONFIRMING, bump_id: OLDER });
+  void made.flow.bump("7");
+  await made.get(showing(OLDER));
+  return made;
+}
+
+test("a negotiating bump ignores another bump's failure and ends on its own", async () => {
+  const { flow, gets, last, get, post } = await postedOverOlder();
+  await post(showing(OURS));
+  await get(showing(OURS));
+  const read = gets.length;
+  flow.event(failureOf(OLDER));
+  assert.deepEqual([last().phase, gets.length], ["negotiating", read]);
+  flow.event(failureOf(OURS));
+  assert.deepEqual([last().phase, last().note], ["idle", FAILED]);
+});
+
+test("a failure reported before the post's answer is judged by the id the answer names", async () => {
+  for (const [reported, phase] of [[OLDER, "negotiating"], [OURS, "idle"]] as const) {
+    const { flow, last, get, post } = await postedOverOlder();
+    flow.event(failureOf(reported));
+    await post(showing(OURS));
+    await get(showing(OURS));
+    assert.equal(last().phase, phase);
+  }
+});
+
+test("after an unknown POST outcome the send is re-read for the bump's id before a failure counts", async () => {
+  const { flow, gets, last, get, post } = await postedOverOlder();
+  await post(unreadable);
+  const read = gets.length;
+  flow.event(failureOf(OLDER));
+  assert.deepEqual([last().phase, gets.length], ["unknown", read]);
+
+  flow.event(failureOf(OURS));
+  assert.equal(gets.length, read + 1);
+  await get(showing(OLDER));
+  assert.equal(last().phase, "unknown");
+
+  flow.event(failureOf(OURS));
+  await get(showing(OURS));
+  assert.deepEqual([last().phase, last().note], ["idle", FAILED]);
+});
+
+test("a failure reported during a post with an unknown outcome is judged after a re-read", async () => {
+  const { flow, gets, last, get, post } = await postedOverOlder();
+  flow.event(failureOf(OURS));
+  const read = gets.length;
+  await post(unreadable);
+  assert.deepEqual([last().phase, gets.length], ["unknown", read + 1]);
+  await get(showing(OURS));
+  assert.deepEqual([last().phase, last().note], ["idle", FAILED]);
+});
+
+test("a bump refused as in progress ends on the running bump's failure", async () => {
+  const { flow, last, get, post } = await postedOverOlder();
+  await post(refusal(IN_PROGRESS, 409));
+  flow.event(failureOf(OLDER));
+  await get(showing(OLDER));
+  assert.deepEqual([last().phase, last().note], ["idle", FAILED]);
+});
+
+test("a read made for an earlier press's failure never ends a later press's bump", async () => {
+  const newer = "c".repeat(32);
+  for (const [before, after, late] of [
+    [ok(), ok(), ok()],
+    [showing(OLDER), showing(newer), showing(OURS)],
+  ] as const) {
+    const { flow, gets, last, get, post } = await posted();
+    await post(unreadable);
+    flow.event(failureOf(OURS));
+    const learning = gets.at(-1);
+    void flow.bump("8");
+    await get(before);
+    await post(after);
+    await get(after);
+    learning?.answer(late);
+    await settle();
+    assert.deepEqual([last().phase, last().note], ["negotiating", NEGOTIATING]);
+  }
+});
+
+test("a send that names no bump takes a named failure as its own", async () => {
+  const { flow, last, get, post } = await posted();
+  await post(unreadable);
+  flow.event(failureOf(OURS));
+  await get(ok());
+  assert.deepEqual([last().phase, last().note], ["idle", FAILED]);
+});
+
+test("no read is made for a buffered failure once the send shows the bump over", async () => {
+  const { flow, gets, last, read, post } = await postedOverOlder();
+  flow.event(failureOf(OURS));
+  flow.refresh();
+  await read(REPLACED);
+  const made = gets.length;
+  await post(unreadable);
+  assert.deepEqual([last().phase, gets.length], ["idle", made]);
+});
+
+/** A harness pressing again after a bump whose id no answer or read has given. */
+async function retryingOverOlder() {
+  const made = await postedOverOlder();
+  await made.post(unreadable);
+  void made.flow.bump("8");
+  return made;
+}
+
+test("a retry that finds the send over still says the earlier bump's failure", async () => {
+  const { flow, posts, last, get } = await retryingOverOlder();
+  flow.event(failureOf(OURS));
+  await get(ok({ ...wire("confirmed"), bump_id: OURS }));
+  assert.deepEqual([last().note, posts.length], [`Nothing was posted: the send is confirmed. ${FAILED}`, 1]);
+});
+
+test("a refused retry knows the earlier bump by the id its read showed", async () => {
+  for (const early of [true, false]) {
+    const { flow, gets, last, get, post } = await retryingOverOlder();
+    await get(showing(OURS));
+    if (early) {
+      flow.event(failureOf(OURS));
+    }
+    await post(refusal("/problems/bump-fee-rate-too-low", 422));
+    if (!early) {
+      const read = gets.length;
+      flow.event(failureOf(OLDER));
+      assert.deepEqual([last().phase, gets.length], ["unknown", read]);
+      flow.event(failureOf(OURS));
+      assert.deepEqual([last().phase, last().note, gets.length], ["idle", FAILED, read]);
+    } else {
+      assert.deepEqual([last().phase, last().note], ["idle", `t: d ${FAILED}`]);
+    }
+  }
 });

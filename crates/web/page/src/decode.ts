@@ -65,10 +65,12 @@ export type DecodeKind =
   | "EndedInvoiceWithFailure"
   | "EventMissingFailure"
   | "EventMissingHeld"
+  | "EventWithUnexpectedBumpId"
   | "EventWithUnexpectedFailure"
   | "EventWithUnexpectedHeld"
   | "HalfAFunding"
   | "HalfSignedSplice"
+  | "InvalidBumpId"
   | "InvalidFeeRate"
   | "InvalidFeeShare"
   | "LspFeeNotBelowAmount"
@@ -88,6 +90,7 @@ export type DecodeKind =
   | "OnchainSignedMissingConfirmations"
   | "OnchainSignedMissingFee"
   | "OnchainSignedMissingTxid"
+  | "OnchainUnsignedWithBumpId"
   | "OnchainUnsignedWithSignedFields"
   | "PaidMissingAmounts"
   | "PendingSumMismatch"
@@ -938,6 +941,14 @@ function onchainSendState(fields: Fields, id: string, at: string): OnchainSendSt
   }
 }
 
+function bumpIdText(value: unknown, at: string): string {
+  const read = string(value, at);
+  if (!/^[0-9a-f]{32}$/.test(read)) {
+    throw new DecodeError("InvalidBumpId", `${at} ${JSON.stringify(read)} is not 32 lowercase hex digits`);
+  }
+  return read;
+}
+
 export function onchainPayment(value: unknown): OnchainPayment {
   const at = "onchain_payment";
   const fields = object(value, at);
@@ -956,14 +967,20 @@ export function onchainPayment(value: unknown): OnchainPayment {
     }
     return read as SatPerVb;
   };
-  return {
+  const read = {
     id,
     address,
     amount: optional(fields, "amount_msat", msat, at),
     feeRate: feeRate("fee_rate_sat_per_vb"),
     estimate: feeRate("estimate_sat_per_vb"),
     state: onchainSendState(fields, id, at),
+    bumpId: optional(fields, "bump_id", bumpIdText, at),
   };
+  const { kind } = read.state;
+  if (read.bumpId !== null && (kind === "failed" || kind === "negotiating")) {
+    throw new DecodeError("OnchainUnsignedWithBumpId", `on-chain payment ${id} is ${kind} yet carries a bump_id`);
+  }
+  return read;
 }
 
 const onchainSource = oneOf<OnchainPaymentSource>(["direct", "splice_out"], "an on-chain payment source");
@@ -1040,5 +1057,9 @@ export function streamEvent(name: string, data: string): StreamEvent {
   if (name !== HOLDING && held !== null) {
     throw new DecodeError("EventWithUnexpectedHeld", `event ${name} for ${path} carries an unexpected held part`);
   }
-  return { kind: "changed", name, path, failure: failed, held };
+  const bumpId = optional(fields, "bump_id", bumpIdText, name);
+  if (name !== "onchain_payment_bump_failed" && bumpId !== null) {
+    throw new DecodeError("EventWithUnexpectedBumpId", `event ${name} for ${path} carries an unexpected bump_id`);
+  }
+  return { kind: "changed", name, path, failure: failed, held, bumpId };
 }

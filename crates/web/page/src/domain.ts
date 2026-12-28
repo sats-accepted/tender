@@ -214,6 +214,8 @@ export interface OnchainPayment {
   readonly feeRate: SatPerVb;
   readonly estimate: SatPerVb;
   readonly state: OnchainSendState;
+  /** The latest splice fee bump recorded at a signed send; null without one, or from a daemon that names none. */
+  readonly bumpId: string | null;
 }
 
 export type OnchainPaymentSource = "direct" | "splice_out";
@@ -342,5 +344,6 @@ export type StreamEvent =
       readonly path: string;
       readonly failure: Failure | null;
       readonly held: HeldPart | null;
+      readonly bumpId: string | null;
     }
   | { readonly kind: "lagged"; readonly missed: number };

@@ -687,6 +687,9 @@ pub struct OnchainPayment {
     /// Once failed: why the send failed before any version was signed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<Failure>,
+    /// The latest splice fee bump recorded at the send: 32 lowercase hex digits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bump_id: Option<String>,
 }
 
 /// A send to an invoice, every attempt at it one.
@@ -793,6 +796,9 @@ pub struct Changed {
     pub failure: Option<Failure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held: Option<HeldPart>,
+    /// On `onchain_payment_bump_failed`: the bump that failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bump_id: Option<String>,
 }
 
 /// The `pending` part of coins held over the fee-rate limit or the splice-in fee share as it was
@@ -882,6 +888,7 @@ mod tests {
             fee_msat: Fee::NotYet,
             confirmations: None,
             failure: None,
+            bump_id: None,
         };
         let value = serde_json::to_value(&negotiating).unwrap();
         assert_eq!(value["state"], "negotiating");
@@ -1058,6 +1065,7 @@ mod tests {
                 path: "/balance".to_string(),
                 failure: None,
                 held: Some(held),
+                bump_id: None,
             };
             let encoded = serde_json::to_value(&changed).unwrap();
             assert_eq!(

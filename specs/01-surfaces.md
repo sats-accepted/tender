@@ -383,8 +383,10 @@ detection.
   which event arrived. `onchain_payment_bump_failed` is emitted only live
   (never on startup replay), only for a bump id recorded in `bump_splices`
   whose round is unsigned or dead, and only while the send still reads as
-  `confirming`. A client re-reads the resource an event names, and never counts
-  an event as money.
+  `confirming`. It carries the `bump_id` it is about, and an on-chain payment's
+  `bump_id` is the latest splice fee bump recorded at the send, so a client
+  waiting for one bump ignores another's failure. A client re-reads the
+  resource an event names, and never counts an event as money.
 - A client too slow to keep up with the stream is told it fell behind, by
   an event of type `lagged`, and disconnected. It reconnects and reads
   again.
@@ -532,7 +534,9 @@ detection.
   reads the send before posting `/onchain-payments/{id}/bump`. On a direct bump
   or fast splice bump, it prints the replacement and exits `0`. On an
   asynchronous splice bump, it waits on `/events` for a new `txid`, a terminal
-  state, or `onchain_payment_bump_failed`. It re-reads on `lagged` or stream
+  state, or `onchain_payment_bump_failed` naming the `bump_id` the `POST`
+  answered with; where either lacks one (an older daemon), the send's path
+  decides. It re-reads on `lagged` or stream
   end and exits non-zero if nothing changed, so it does not keep waiting on an
   ended or lagged stream. It still waits on an open stream until the bump
   settles or the user presses Ctrl-C. On an ambiguous transport error after it
@@ -770,9 +774,10 @@ detection.
     again after a `200`.
   - The bump is over once a read shows another `txid`, or a send that is
     `confirmed`, `conflicted` or `failed`. An
-    `onchain_payment_bump_failed` event for the send also ends it, including
-    one that arrives before the read after a `200` finishes. Until then a `200`
-    leaves the bump negotiating, and the button disabled.
+    `onchain_payment_bump_failed` event for the send with the `bump_id` of the
+    `200` also ends it, including one that arrives before the read after the
+    `200` finishes. Until then a `200` leaves the bump negotiating, and the
+    button disabled.
   - The outcome is unknown if the read after a `200` fails, or if events may
     have been missed since the press (`lagged`, or the stream opening again)
     and a read does not show the bump over. A refresh the user asks for, or
@@ -788,6 +793,12 @@ detection.
   - While the outcome is unknown the button is enabled. A bump replaces the
     send's own transaction, so another press cannot pay twice, and a splice
     bump still running refuses a second one (spec 03, Sends on chain).
+  - While the `POST` has not named the bump, the page reads the send again
+    before it judges a failure event: the event ends the wait if its `bump_id`
+    is the one the send now shows. The `bump_id` the send showed before the
+    press never does, except after a bump refused as already in progress. An
+    event or send without a `bump_id` comes from an older daemon, and the
+    send's path decides.
   - A press while the outcome is unknown may post nothing, or be refused.
     Neither shows that the earlier bump is over, so its outcome stays unknown
     until a read or an `onchain_payment_bump_failed` event ends it. Such an

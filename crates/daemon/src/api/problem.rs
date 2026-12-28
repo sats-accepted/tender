@@ -2756,6 +2756,7 @@ mod tests {
             estimate: FeeRate::from_sat_per_kwu(500),
             rate: ResolvedRate::Estimate(FeeRate::from_sat_per_kwu(500)),
             state: OnchainSendState::Negotiating,
+            bump_id: None,
         };
         let check = |reason: OnchainSendReason, expected_kind: &str, expected_loc: &str| {
             let details = onchain_problem(&reason, ErrorKind::State).details();
@@ -3016,6 +3017,7 @@ mod tests {
             estimate: FeeRate::from_sat_per_kwu(500),
             rate: tender_core::fee_rate::ResolvedRate::Estimate(FeeRate::from_sat_per_kwu(500)),
             state,
+            bump_id: None,
         }
     }
 

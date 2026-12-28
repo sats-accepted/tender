@@ -2392,6 +2392,7 @@ fn a_deposit_too_small_for_its_fee_waits_until_more_arrives() -> Result<(), Box<
             path: "/balance".to_string(),
             failure: None,
             held: Some(part),
+            bump_id: None,
         }
     );
     let waiting: tender_api::Balance = wallet.api_get("/balance")?;
@@ -2490,6 +2491,7 @@ fn a_deposit_over_the_fee_limit_waits_and_is_reported() -> Result<(), Box<dyn Er
                 estimate_sat_per_vb: 5,
                 limit_sat_per_vb: 4,
             }),
+            bump_id: None,
         }
     );
     let waiting: tender_api::Balance = wallet.api_get("/balance")?;

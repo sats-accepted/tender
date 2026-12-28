@@ -264,6 +264,7 @@ fn onchain_payment_wire(payment: &OnchainPayment) -> OnchainPaymentResource {
         fee_msat,
         confirmations,
         failure,
+        bump_id: payment.bump_id.map(|id| id.to_string()),
     }
 }
 
@@ -568,6 +569,7 @@ mod tests {
             estimate: FeeRate::from_sat_per_kwu(500),
             rate,
             state,
+            bump_id: None,
         }))
         .unwrap()
     }
@@ -662,6 +664,7 @@ mod tests {
             estimate: FeeRate::from_sat_per_kwu(500),
             rate: ResolvedRate::Estimate(FeeRate::from_sat_per_kwu(500)),
             state: OnchainSendState::Negotiating,
+            bump_id: None,
         };
         let (first_status, first_headers, _) = created(id, Attempt::First, &domain);
         assert_eq!(first_status, StatusCode::CREATED);
@@ -692,6 +695,7 @@ mod tests {
                 estimate: FeeRate::from_sat_per_kwu(500),
                 rate: ResolvedRate::Estimate(FeeRate::from_sat_per_kwu(500)),
                 state: OnchainSendState::Negotiating,
+                bump_id: None,
             }))
             .unwrap()
         };
@@ -758,6 +762,7 @@ mod tests {
                 estimate: FeeRate::from_sat_per_kwu(500),
                 rate: ResolvedRate::Estimate(FeeRate::from_sat_per_kwu(500)),
                 state: OnchainSendState::Negotiating,
+                bump_id: None,
             }),
         };
         let details = Problem::from(reason()).details();

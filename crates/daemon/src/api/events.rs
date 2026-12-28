@@ -91,6 +91,7 @@ fn named(event: WalletEvent) -> (&'static str, Changed) {
         path,
         failure,
         held: None,
+        bump_id: None,
     };
     match event {
         WalletEvent::FailedBack {
@@ -107,12 +108,19 @@ fn named(event: WalletEvent) -> (&'static str, Changed) {
             EVENT_INVOICE_EXPIRED,
             changed(invoices::path_of(payment_hash), None),
         ),
-        WalletEvent::OnchainPaymentBumpFailed { id, reason } => (
+        WalletEvent::OnchainPaymentBumpFailed {
+            id,
+            bump_id,
+            reason,
+        } => (
             EVENT_ONCHAIN_PAYMENT_BUMP_FAILED,
-            changed(
-                onchain_payments::path_of(id),
-                Some(onchain_send_failure_wire(reason)),
-            ),
+            Changed {
+                bump_id: Some(bump_id.to_string()),
+                ..changed(
+                    onchain_payments::path_of(id),
+                    Some(onchain_send_failure_wire(reason)),
+                )
+            },
         ),
         WalletEvent::OnchainPaymentConfirmed { id, .. } => (
             EVENT_ONCHAIN_PAYMENT_CONFIRMED,
@@ -166,6 +174,7 @@ fn named(event: WalletEvent) -> (&'static str, Changed) {
                 path: "/balance".to_string(),
                 failure: None,
                 held: Some(held_part_wire(held)),
+                bump_id: None,
             },
         ),
         WalletEvent::SpliceInStarted { .. } => (
@@ -263,7 +272,7 @@ mod tests {
 
     use futures_util::StreamExt;
     use tender_core::amount::Msat;
-    use tender_node::{OnchainSendId, PaymentHash, Refusal};
+    use tender_node::{OnchainSendId, PaymentHash, Refusal, UserSpliceId};
 
     use super::*;
 
@@ -376,6 +385,7 @@ mod tests {
         );
         let (name, data) = json(WalletEvent::OnchainPaymentBumpFailed {
             id,
+            bump_id: UserSpliceId(0xab),
             reason: OnchainSendFailure::FeeRateTooLow,
         });
         assert_eq!(name, "onchain_payment_bump_failed");
@@ -383,7 +393,8 @@ mod tests {
             data,
             serde_json::json!({
                 "path": path,
-                "failure": {"reason": "fee_rate_too_low"}
+                "failure": {"reason": "fee_rate_too_low"},
+                "bump_id": "000000000000000000000000000000ab"
             })
         );
     }

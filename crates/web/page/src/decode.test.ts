@@ -129,10 +129,12 @@ const EVERY_KIND: Record<decode.DecodeKind, true> = {
   EndedInvoiceWithFailure: true,
   EventMissingFailure: true,
   EventMissingHeld: true,
+  EventWithUnexpectedBumpId: true,
   EventWithUnexpectedFailure: true,
   EventWithUnexpectedHeld: true,
   HalfAFunding: true,
   HalfSignedSplice: true,
+  InvalidBumpId: true,
   InvalidFeeRate: true,
   InvalidFeeShare: true,
   LspFeeNotBelowAmount: true,
@@ -152,6 +154,7 @@ const EVERY_KIND: Record<decode.DecodeKind, true> = {
   OnchainSignedMissingConfirmations: true,
   OnchainSignedMissingFee: true,
   OnchainSignedMissingTxid: true,
+  OnchainUnsignedWithBumpId: true,
   OnchainUnsignedWithSignedFields: true,
   PaidMissingAmounts: true,
   PendingSumMismatch: true,
@@ -184,7 +187,7 @@ test("each invariant's fixture is refused with its own error", () => {
     preflight: decode.preflight,
   };
   const invalid = fixture("invalid") as { kind: decode.DecodeKind; decoder: string; value: unknown; field?: string }[];
-  assert.equal(invalid.length, 81);
+  assert.equal(invalid.length, 87);
   assert.deepEqual([...new Set(invalid.map(({ kind }) => kind))].sort(), Object.keys(EVERY_KIND).sort());
   for (const { kind, decoder, value, field } of invalid) {
     const run = decoders[decoder];
@@ -216,6 +219,10 @@ test("an on-chain payment's fixtures decode to each state, its amount and its fe
     ],
   );
   assert.deepEqual([read[0]?.id, read[0]?.feeRate, read[0]?.estimate], ["33".repeat(32), 12, 10]);
+  assert.deepEqual(
+    read.map((each) => each.bumpId),
+    [null, null, "44".repeat(16), null, null],
+  );
 });
 
 test("a balance without its sync times has none, as the CLI reads an older daemon's", () => {

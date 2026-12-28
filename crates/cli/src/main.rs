@@ -18,11 +18,11 @@ use std::time::{Duration, SystemTime, SystemTimeError, UNIX_EPOCH};
 use clap::{Parser, Subcommand};
 use client::{Answer, Client, ClientError, EarlierOnchainSend, EarlierSend, Events};
 use domain::{
-    ActivityEntry, ActivityItem, ActivityKind, ActivityPage, Channel, ChannelState, Checkpoint,
-    Close, Commitments, CooperativeStage, Cursor, Failure, Forced, Funding, Invoice, InvoiceItem,
-    InvoicePage, InvoiceRequest, InvoiceState, ListedInvoice, OnchainAmount, OnchainFeeRate,
-    OnchainPayment, OnchainPaymentRequest, OnchainPaymentState, OnchainSendId, Payment,
-    PaymentHash, PaymentRequest, PaymentState, StreamEvent,
+    ActivityEntry, ActivityItem, ActivityKind, ActivityPage, BumpId, Channel, ChannelState,
+    Checkpoint, Close, Commitments, CooperativeStage, Cursor, Failure, Forced, Funding, Invoice,
+    InvoiceItem, InvoicePage, InvoiceRequest, InvoiceState, ListedInvoice, OnchainAmount,
+    OnchainFeeRate, OnchainPayment, OnchainPaymentRequest, OnchainPaymentState, OnchainSendId,
+    Payment, PaymentHash, PaymentRequest, PaymentState, StreamEvent,
 };
 use tender_api::default_socket;
 use tender_api::time::rfc3339;
@@ -1095,13 +1095,21 @@ fn bump_settled_outcome(current: OnchainPayment, old_txid: &str) -> Option<BumpO
     }
 }
 
-fn seen_bump(event: StreamEvent, path: &str) -> BumpEvent {
+/// An id missing on either side comes from an older daemon, and the path alone decides.
+fn seen_bump(event: StreamEvent, path: &str, expected: Option<&BumpId>) -> BumpEvent {
     match event {
         StreamEvent::Lagged => BumpEvent::Lagged,
         StreamEvent::OnchainPaymentBumpFailed {
             path: event_path,
+            bump_id,
             failure,
-        } if event_path == path => BumpEvent::BumpFailed(failure),
+        } if event_path == path
+            && expected
+                .zip(bump_id.as_ref())
+                .is_none_or(|(expected, named)| expected == named) =>
+        {
+            BumpEvent::BumpFailed(failure)
+        }
         StreamEvent::OnchainPaymentConfirmed { path: event_path }
         | StreamEvent::OnchainPaymentConfirming { path: event_path }
         | StreamEvent::OnchainPaymentConflicted { path: event_path }
@@ -1127,6 +1135,7 @@ async fn wait_for_bump<F>(
     mut events: impl Stream,
     path: &str,
     old_txid: &str,
+    expected: Option<&BumpId>,
     read: impl Fn() -> F,
 ) -> Result<BumpOutcome, Box<dyn Error>>
 where
@@ -1134,7 +1143,7 @@ where
 {
     loop {
         let next = match events.next().await {
-            Ok(Some(event)) => seen_bump(event, path),
+            Ok(Some(event)) => seen_bump(event, path, expected),
             Ok(None) => BumpEvent::Ended(None),
             Err(error) if error.unavailable() => BumpEvent::Ended(Some(error)),
             Err(error) => return Err(error.into()),
@@ -1286,6 +1295,7 @@ async fn bump_onchain(
         }
         Err(error) => return Err(error.into()),
     };
+    let expected = after.bump_id.clone();
     match bump_immediate_outcome(after, prior_txid.as_deref()) {
         BumpDecision::Done(outcome) => Ok(outcome),
         BumpDecision::Wait { old_txid } => {
@@ -1294,9 +1304,13 @@ async fn bump_onchain(
             unless_interrupted(
                 &mut interrupts,
                 stopped,
-                wait_for_bump(Subscribed { client, events }, &path, &old_txid, || {
-                    client.onchain_payment(&path)
-                }),
+                wait_for_bump(
+                    Subscribed { client, events },
+                    &path,
+                    &old_txid,
+                    expected.as_ref(),
+                    || client.onchain_payment(&path),
+                ),
             )
             .await
         }
@@ -2829,6 +2843,7 @@ mod tests {
             fee_rate: SatPerVb::new(rate).unwrap(),
             estimate: SatPerVb::new(4).unwrap(),
             state,
+            bump_id: None,
         }
     }
 
@@ -2931,6 +2946,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wait_for_bump_ignores_another_bumps_failure_and_falls_back_to_the_path() {
+        let path = format!("/onchain-payments/{}", "ab".repeat(32));
+        let old = "11".repeat(32);
+        let failed = |bump_id: Option<&str>| {
+            let mut data = json!({ "path": path, "failure": { "reason": "peer_disconnected" } });
+            if let Some(bump_id) = bump_id {
+                data["bump_id"] = json!(bump_id);
+            }
+            parse_event("onchain_payment_bump_failed", &data.to_string()).unwrap()
+        };
+        let unchanged = || {
+            std::future::ready(Ok(bump_sample(
+                4,
+                OnchainPaymentState::Confirming {
+                    txid: old.clone(),
+                    fee: None,
+                },
+            )))
+        };
+        let (a, b) = ("aa".repeat(16), "bb".repeat(16));
+        let Some(StreamEvent::OnchainPaymentBumpFailed { bump_id, .. }) = Some(failed(Some(&b)))
+        else {
+            panic!("expected a bump failure");
+        };
+        for (events, expected, ends_on_a_failure) in [
+            (vec![failed(Some(&a))], bump_id.as_ref(), false),
+            (
+                vec![failed(Some(&a)), failed(Some(&b))],
+                bump_id.as_ref(),
+                true,
+            ),
+            (vec![failed(None)], bump_id.as_ref(), true),
+            (vec![failed(Some(&a))], None, true),
+        ] {
+            let err = wait_for_bump(Sent(events.into_iter()), &path, &old, expected, unchanged)
+                .await
+                .unwrap_err();
+            // `Sent` answers a stream run dry, its failure ignored, with `ClientError::Connect`.
+            if ends_on_a_failure {
+                assert!(matches!(
+                    err.downcast_ref(),
+                    Some(CliError::BumpFailed { .. })
+                ));
+            } else {
+                assert!(matches!(
+                    err.downcast_ref(),
+                    Some(ClientError::Connect { .. })
+                ));
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines, reason = "one scenario per bump outcome")]
     async fn wait_for_bump_handles_new_txid_failure_terminal_win_lag_and_stream_end() {
         struct EndedStream;
         impl Stream for EndedStream {
@@ -2981,6 +3050,7 @@ mod tests {
             Sent(vec![confirming_event.clone(), confirming_event].into_iter()),
             &path,
             &old,
+            None,
             || std::future::ready(Ok(reads.borrow_mut().next().unwrap())),
         )
         .await
@@ -2991,6 +3061,7 @@ mod tests {
             Sent(vec![bump_failed_event.clone()].into_iter()),
             &path,
             &old,
+            None,
             || std::future::ready(Ok(confirming(&old, 4))),
         )
         .await
@@ -3005,6 +3076,7 @@ mod tests {
             Sent(vec![bump_failed_event].into_iter()),
             &path,
             &old,
+            None,
             || std::future::ready(Ok(confirmed.clone())),
         )
         .await
@@ -3015,15 +3087,20 @@ mod tests {
             Sent(vec![lagged_event.clone()].into_iter()),
             &path,
             &old,
+            None,
             || std::future::ready(Ok(confirming(&new, 10))),
         )
         .await
         .unwrap();
         assert!(matches!(lagged_ok, BumpOutcome::Bumped(sent) if sent.txid == new));
 
-        let lagged_err = wait_for_bump(Sent(vec![lagged_event].into_iter()), &path, &old, || {
-            std::future::ready(Ok(confirming(&old, 4)))
-        })
+        let lagged_err = wait_for_bump(
+            Sent(vec![lagged_event].into_iter()),
+            &path,
+            &old,
+            None,
+            || std::future::ready(Ok(confirming(&old, 4))),
+        )
         .await
         .unwrap_err();
         assert!(matches!(
@@ -3031,7 +3108,7 @@ mod tests {
             Some(CliError::BumpStreamInterrupted { path: p }) if p == &path
         ));
 
-        let ended_err = wait_for_bump(EndedStream, &path, &old, || {
+        let ended_err = wait_for_bump(EndedStream, &path, &old, None, || {
             std::future::ready(Ok(confirming(&old, 4)))
         })
         .await
@@ -3116,6 +3193,7 @@ mod tests {
             Sent(vec![bump_failed_event].into_iter()),
             &path,
             &old,
+            None,
             || std::future::ready(Err(read_err())),
         )
         .await
@@ -3131,6 +3209,7 @@ mod tests {
             ErrorStream(Some(connect(io::ErrorKind::ConnectionRefused))),
             &path,
             &old,
+            None,
             || std::future::ready(Ok(confirming.clone())),
         )
         .await
@@ -3145,6 +3224,7 @@ mod tests {
             ErrorStream(Some(connect(io::ErrorKind::ConnectionRefused))),
             &path,
             &old,
+            None,
             || std::future::ready(Err(read_err())),
         )
         .await

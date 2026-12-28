@@ -57,6 +57,8 @@ pub enum InvalidResponse {
     },
     #[error("event {kind} for {path} is missing its failure object")]
     EventMissingFailure { kind: &'static str, path: String },
+    #[error("event {kind} for {path} carries an unexpected bump_id")]
+    EventWithUnexpectedBumpId { kind: &'static str, path: String },
     #[error("event {kind} for {path} carries an unexpected failure")]
     EventWithUnexpectedFailure { kind: &'static str, path: String },
     #[error("event {kind} for {path} carries an unexpected held part")]
@@ -65,6 +67,8 @@ pub enum InvalidResponse {
     HalfAFunding { channel_id: String },
     #[error("pending splicing part names a txid or confirmations without the other")]
     HalfSignedSplice,
+    #[error("bump_id {value:?} is not 32 lowercase hex digits")]
+    InvalidBumpId { value: String },
     #[error("pending {reason} part has zero {field}")]
     InvalidFeeRate {
         field: &'static str,
@@ -123,6 +127,8 @@ pub enum InvalidResponse {
     OnchainSignedMissingFee { id: String, state: &'static str },
     #[error("on-chain payment {id} is {state} without a non-empty txid")]
     OnchainSignedMissingTxid { id: String, state: &'static str },
+    #[error("on-chain payment {id} is {state} yet carries a bump_id")]
+    OnchainUnsignedWithBumpId { id: String, state: &'static str },
     #[error("on-chain payment {id} is {state} yet carries signed fields")]
     OnchainUnsignedWithSignedFields { id: String, state: &'static str },
     #[error("invoice {payment_hash} is paid without received_msat and withheld_msat")]
@@ -217,6 +223,21 @@ impl FromStr for OnchainSendId {
 impl fmt::Display for OnchainSendId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
+    }
+}
+
+/// A splice fee bump's id as the API writes it: 32 lowercase hex digits.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BumpId(String);
+
+impl BumpId {
+    fn read(value: String) -> Result<Self, InvalidResponse> {
+        let hex = |byte: u8| matches!(byte, b'0'..=b'9' | b'a'..=b'f');
+        if value.len() == 32 && value.bytes().all(hex) {
+            Ok(Self(value))
+        } else {
+            Err(InvalidResponse::InvalidBumpId { value })
+        }
     }
 }
 
@@ -880,6 +901,8 @@ pub struct OnchainPayment {
     pub fee_rate: SatPerVb,
     pub estimate: SatPerVb,
     pub state: OnchainPaymentState,
+    /// `None` from a daemon that does not name bumps, or before any splice bump.
+    pub bump_id: Option<BumpId>,
 }
 
 fn signed_onchain_fields(
@@ -1039,13 +1062,27 @@ impl TryFrom<wire::OnchainPayment> for OnchainPayment {
             }
         })?;
         let state = onchain_state_from_wire(
-            payment.id,
+            payment.id.clone(),
             payment.state,
             payment.txid,
             payment.fee_msat,
             payment.confirmations,
             payment.failure,
         )?;
+        let bump_id = payment.bump_id.map(BumpId::read).transpose()?;
+        let unsigned = match state {
+            OnchainPaymentState::Confirmed { .. }
+            | OnchainPaymentState::Confirming { .. }
+            | OnchainPaymentState::Conflicted { .. } => None,
+            OnchainPaymentState::Failed { .. } => Some("failed"),
+            OnchainPaymentState::Negotiating => Some("negotiating"),
+        };
+        if let Some(state) = unsigned.filter(|_| bump_id.is_some()) {
+            return Err(InvalidResponse::OnchainUnsignedWithBumpId {
+                id: payment.id,
+                state,
+            });
+        }
         Ok(Self {
             id,
             address: payment.address,
@@ -1053,6 +1090,7 @@ impl TryFrom<wire::OnchainPayment> for OnchainPayment {
             fee_rate,
             estimate,
             state,
+            bump_id,
         })
     }
 }
@@ -1073,6 +1111,7 @@ pub enum StreamEvent {
     Lagged,
     OnchainPaymentBumpFailed {
         path: String,
+        bump_id: Option<BumpId>,
         failure: Failure,
     },
     OnchainPaymentConfirmed {
@@ -1133,6 +1172,26 @@ fn is_known_event(kind: &str) -> bool {
     )
 }
 
+/// Refuses the fields that belong to one event kind each, where `name` is not it.
+fn only_failure(
+    name: &'static str,
+    changed: wire::Changed,
+) -> Result<wire::Changed, InvalidResponse> {
+    if changed.bump_id.is_some() {
+        Err(InvalidResponse::EventWithUnexpectedBumpId {
+            kind: name,
+            path: changed.path,
+        })
+    } else if changed.held.is_some() {
+        Err(InvalidResponse::EventWithUnexpectedHeld {
+            kind: name,
+            path: changed.path,
+        })
+    } else {
+        Ok(changed)
+    }
+}
+
 /// Parses and validates one SSE event into a domain [`StreamEvent`].
 pub fn parse_event(kind: &str, data: &str) -> Result<StreamEvent, EventError> {
     if kind == EVENT_LAGGED {
@@ -1156,18 +1215,8 @@ pub fn parse_event(kind: &str, data: &str) -> Result<StreamEvent, EventError> {
         data: data.to_string(),
         source,
     };
-    let no_held = |name: &'static str, changed: wire::Changed| {
-        if changed.held.is_some() {
-            Err(invalid(InvalidResponse::EventWithUnexpectedHeld {
-                kind: name,
-                path: changed.path,
-            }))
-        } else {
-            Ok(changed)
-        }
-    };
     let no_failure = |name: &'static str, changed: wire::Changed| {
-        let changed = no_held(name, changed)?;
+        let changed = only_failure(name, changed).map_err(invalid)?;
         if changed.failure.is_some() {
             Err(invalid(InvalidResponse::EventWithUnexpectedFailure {
                 kind: name,
@@ -1178,7 +1227,7 @@ pub fn parse_event(kind: &str, data: &str) -> Result<StreamEvent, EventError> {
         }
     };
     let with_failure = |name: &'static str, changed: wire::Changed| {
-        let changed = no_held(name, changed)?;
+        let changed = only_failure(name, changed).map_err(invalid)?;
         let failure = changed.failure.ok_or_else(|| {
             invalid(InvalidResponse::EventMissingFailure {
                 kind: name,
@@ -1199,8 +1248,19 @@ pub fn parse_event(kind: &str, data: &str) -> Result<StreamEvent, EventError> {
             Ok(StreamEvent::InvoicePaymentFailed { path, failure })
         }
         EVENT_ONCHAIN_PAYMENT_BUMP_FAILED => {
+            let mut changed = changed;
+            let bump_id = changed
+                .bump_id
+                .take()
+                .map(BumpId::read)
+                .transpose()
+                .map_err(invalid)?;
             let (path, failure) = with_failure(EVENT_ONCHAIN_PAYMENT_BUMP_FAILED, changed)?;
-            Ok(StreamEvent::OnchainPaymentBumpFailed { path, failure })
+            Ok(StreamEvent::OnchainPaymentBumpFailed {
+                path,
+                bump_id,
+                failure,
+            })
         }
         EVENT_ONCHAIN_PAYMENT_CONFIRMED => Ok(StreamEvent::OnchainPaymentConfirmed {
             path: no_failure(EVENT_ONCHAIN_PAYMENT_CONFIRMED, changed)?,
@@ -2541,6 +2601,64 @@ mod tests {
             ),
             Err(EventError::Invalid {
                 source: InvalidResponse::EventMissingFailure { .. },
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_bump_id_is_32_lowercase_hex_digits_on_a_signed_send_or_its_bump_failure() {
+        let id = "ab".repeat(32);
+        let bump = "4f".repeat(16);
+        let signed = r#""state":"confirming","txid":"cd","fee_msat":null,"confirmations":0"#;
+        assert_eq!(
+            parse_onchain(&format!(r#"{signed},"bump_id":"{bump}""#))
+                .unwrap()
+                .bump_id,
+            Some(BumpId(bump.clone()))
+        );
+        for bad in [
+            String::new(),
+            "4F".repeat(16),
+            "g".repeat(32),
+            "4f".repeat(15),
+        ] {
+            assert_eq!(
+                parse_onchain(&format!(r#"{signed},"bump_id":"{bad}""#)),
+                Err(InvalidResponse::InvalidBumpId { value: bad.clone() })
+            );
+            assert!(matches!(
+                parse_event(
+                    EVENT_ONCHAIN_PAYMENT_BUMP_FAILED,
+                    &format!(
+                        r#"{{"path":"/p","bump_id":"{bad}","failure":{{"reason":"other"}}}}"#
+                    )
+                ),
+                Err(EventError::Invalid {
+                    source: InvalidResponse::InvalidBumpId { value },
+                    ..
+                }) if value == bad
+            ));
+        }
+        for (fields, state) in [
+            (r#""state":"negotiating""#, "negotiating"),
+            (r#""state":"failed","failure":{"reason":"other"}"#, "failed"),
+        ] {
+            assert_eq!(
+                parse_onchain(&format!(r#"{fields},"bump_id":"{bump}""#)),
+                Err(InvalidResponse::OnchainUnsignedWithBumpId {
+                    id: id.clone(),
+                    state,
+                })
+            );
+        }
+        assert!(matches!(
+            parse_event(
+                EVENT_ONCHAIN_PAYMENT_CONFIRMING,
+                &format!(r#"{{"path":"/p","bump_id":"{bump}"}}"#)
+            ),
+            Err(EventError::Invalid {
+                source: InvalidResponse::EventWithUnexpectedBumpId { .. },
                 ..
             })
         ));

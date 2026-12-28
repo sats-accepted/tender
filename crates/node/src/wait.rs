@@ -17,7 +17,7 @@ use ldk_node::payment::{ConfirmationStatus, FailureProvenance, PaymentDirection,
 use ldk_node::{
     ChannelDetails, Event, Node, NodeError, OnchainSyncedTx, PaymentReceiveFailureReason,
 };
-use tender_core::activity::{MaxActivityEntries, PendingCandidate};
+use tender_core::activity::{MaxActivityEntries, PendingCandidate, UserSpliceId};
 use tender_core::amount::{Msat, NotMsat};
 use tender_core::error::ErrorKind;
 use tender_core::invoice::Deadlines;
@@ -298,6 +298,7 @@ pub enum WalletEvent {
     /// A fee bump of an on-chain send failed before signing, or its round died.
     OnchainPaymentBumpFailed {
         id: OnchainSendId,
+        bump_id: UserSpliceId,
         reason: OnchainSendFailure,
     },
     /// An on-chain send confirmed on chain.
@@ -340,9 +341,15 @@ pub enum WalletEvent {
 impl From<OnchainSendEvent> for WalletEvent {
     fn from(event: OnchainSendEvent) -> Self {
         match event {
-            OnchainSendEvent::BumpFailed { id, reason } => {
-                Self::OnchainPaymentBumpFailed { id, reason }
-            }
+            OnchainSendEvent::BumpFailed {
+                id,
+                bump_id,
+                reason,
+            } => Self::OnchainPaymentBumpFailed {
+                id,
+                bump_id,
+                reason,
+            },
             OnchainSendEvent::Confirmed { id, txid } => Self::OnchainPaymentConfirmed { id, txid },
             OnchainSendEvent::Confirming { id, txid } => {
                 Self::OnchainPaymentConfirming { id, txid }

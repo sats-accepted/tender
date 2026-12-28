@@ -38,7 +38,7 @@ use crate::onchain_sends::{
     AttemptKind, Observe, OnchainPayment, OnchainSend, OnchainSendEvent, OnchainSendId,
     OnchainSendState, OtherSends, PreparedState, Queued, Recorded, Request, Seen, SeenSigned,
     SendOracle, SendQuery, SendView, SettleError, SignedPhase, broadcast_prepared_best_effort,
-    has_unrounded_send, is_active_candidate, send_view_on_node,
+    has_unrounded_send, is_active_candidate, public_bump_id, send_view_on_node,
 };
 use crate::pay::Attempt;
 use crate::receive::SLOT_WAIT;
@@ -1636,7 +1636,10 @@ async fn pop_bump_splice_id<N: SpliceOutNode>(
         }
     };
     if in_ldk {
-        return Ok(payment);
+        return Ok(OnchainPayment {
+            bump_id: Some(public_bump_id(bump_id)),
+            ..payment
+        });
     }
     if let Recorded::Signed(signed) = &mut send.recorded
         && signed.bump_splices.last() == Some(&bump_id)
@@ -1774,7 +1777,12 @@ async fn bump_splice<N: SpliceOutNode>(
     .await;
     let why = match answer {
         Err(source) => return Err(BumpOnchainError::new(id, BumpOnchainReason::Lost(source))),
-        Ok(Ok(SpliceBumpOutcome::Bumped(_))) => return Ok(payment),
+        Ok(Ok(SpliceBumpOutcome::Bumped(_))) => {
+            return Ok(OnchainPayment {
+                bump_id: Some(public_bump_id(bump_id)),
+                ..payment
+            });
+        }
         Ok(Ok(SpliceBumpOutcome::FeeRateTooLow {
             min_fee_rate_sat_per_kwu,
         })) => BumpOnchainReason::FeeRateBelowMinimum {
@@ -4987,6 +4995,10 @@ pub(crate) mod tests {
         assert_eq!(node.fake().bump_asked.len(), 1);
         assert_eq!(node.fake().bump_asked[0].1, vec![uid]);
         assert_eq!(node.fake().bump_asked[0].3, stored.bump_splices()[0]);
+        assert_eq!(
+            after.bump_id,
+            Some(public_bump_id(stored.bump_splices()[0]))
+        );
 
         for (answer, kind) in [
             (SpliceBumpAnswer::FeeRateTooLow(3_000), "too_low"),
@@ -5037,6 +5049,7 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines, reason = "one scenario per bump outcome")]
     fn bump_onchain_splice_keeps_id_on_unknown_and_enforces_channel_and_cap_guards() {
         let uid = UserSpliceId(1);
         let ready_ldk = || Ldk {
@@ -5049,8 +5062,13 @@ pub(crate) mod tests {
         seed_splice_confirming(&kv, uid, Recorded::Negotiating);
         let node = FakeNode::over(ready_ldk());
         node.set(|fake| fake.bump_answer = SpliceBumpAnswer::TakesAndRefuses);
-        assert!(bump(&kv, &node, ID, 10).is_ok());
-        assert_eq!(read(&kv, ID).bump_splices().len(), 1);
+        let taken = bump(&kv, &node, ID, 10).unwrap();
+        let stored = read(&kv, ID);
+        assert_eq!(stored.bump_splices().len(), 1);
+        assert_eq!(
+            taken.bump_id,
+            Some(public_bump_id(stored.bump_splices()[0]))
+        );
 
         let (_, kv) = store();
         seed_splice_confirming(&kv, uid, Recorded::Negotiating);

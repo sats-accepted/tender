@@ -23,6 +23,7 @@ use ldk_node::{
     PreparedOnchainTx, SpliceContribution, SpliceFailureReason, SpliceOutRound,
     SpliceOutRoundState, SpliceParameters, SpliceTxStatus, UserSpliceId, WalletTxDelta,
 };
+use tender_core::activity::UserSpliceId as BumpId;
 use tender_core::amount::{Msat, Sat};
 use tender_core::fee_rate::{FeeRate, MaxOnchainSendFeeRate, ResolvedRate, SatPerVb};
 use tender_core::onchain_send::{
@@ -997,6 +998,12 @@ pub struct OnchainPayment {
     /// What the latest attempt bid.
     pub rate: ResolvedRate,
     pub state: OnchainSendState,
+    /// The latest splice fee bump recorded at the send, which its `BumpFailed` names.
+    pub bump_id: Option<BumpId>,
+}
+
+pub(crate) fn public_bump_id(id: UserSpliceId) -> BumpId {
+    BumpId(id.0)
 }
 
 fn observation(status: &SpliceTxStatus) -> Observation<Txid> {
@@ -1218,6 +1225,7 @@ impl OnchainSend {
             estimate: self.attempt.estimate,
             rate: self.rate(),
             state,
+            bump_id: self.bump_splices().last().copied().map(public_bump_id),
         }
     }
 
@@ -1967,6 +1975,7 @@ fn decode(bytes: &[u8]) -> Result<OnchainSend, RecordDecodeError> {
 pub(crate) enum OnchainSendEvent {
     BumpFailed {
         id: OnchainSendId,
+        bump_id: BumpId,
         reason: OnchainSendFailure,
     },
     Confirmed {
@@ -3523,6 +3532,7 @@ async fn record_event<O: SendOracle<Error = SettleError>>(
                         {
                             events.push(OnchainSendEvent::BumpFailed {
                                 id,
+                                bump_id: public_bump_id(*user_splice_id),
                                 reason: ended.why,
                             });
                         }
@@ -9019,6 +9029,7 @@ pub(crate) mod tests {
         .unwrap();
         assert!(events.contains(&OnchainSendEvent::BumpFailed {
             id: ID,
+            bump_id: public_bump_id(bump_id),
             reason: OnchainSendFailure::PeerDisconnected,
         }));
 
@@ -9035,6 +9046,7 @@ pub(crate) mod tests {
         .unwrap();
         assert!(events.contains(&OnchainSendEvent::BumpFailed {
             id: ID,
+            bump_id: public_bump_id(bump_id),
             reason: OnchainSendFailure::PeerDisconnected,
         }));
 

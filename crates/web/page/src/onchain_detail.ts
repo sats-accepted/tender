@@ -25,19 +25,38 @@ export interface Source {
   failed(error: unknown): void;
 }
 
+/** Which `onchain_payment_bump_failed` events are about the bump being waited for. */
+interface Bump {
+  /** Its id, once an answer or a read has given it. */
+  active: string | null;
+  /** The id the send showed before the press, which is not this bump's. */
+  readonly stale: string | null;
+}
+
+interface Report {
+  readonly failure: Failure;
+  readonly bumpId: string | null;
+}
+
+/** `before` is the txid the bump set out to replace. */
+interface Waited {
+  readonly before: string;
+  readonly bump: Bump;
+}
+
 type Phase =
   | { readonly kind: "idle" }
-  /** `before` is the txid the bump set out to replace. */
-  | { readonly kind: "negotiating"; readonly before: string }
+  | ({ readonly kind: "negotiating" } & Waited)
   /** What the stream said since the press, which the post's answer does not repeat. */
   | {
       readonly kind: "submitting";
-      readonly failed: Failure | null;
+      readonly reports: readonly Report[];
       readonly interrupted: boolean;
-      /** The `before` of the unknown bump this press retries. */
-      readonly prior: string | null;
+      /** The unknown bump this press retries. */
+      readonly prior: Waited | null;
+      readonly stale: string | null;
     }
-  | { readonly kind: "unknown"; readonly before: string };
+  | ({ readonly kind: "unknown" } & Waited);
 
 const ACCEPTED = "The bump request was accepted, but reading the send failed; outcome unknown.";
 const EARLIER = "Earlier bump outcome is still unknown.";
@@ -97,6 +116,18 @@ function bumpFailed(failed: Failure): string {
   return `Bump failed: ${text.failure(failed)}.`;
 }
 
+/** Whether `report` is about `bump`; null where only a read of the send can tell. */
+function about(bump: Bump, report: Report): boolean | null {
+  // An older daemon names no bump.
+  if (report.bumpId === null) {
+    return true;
+  }
+  if (bump.active !== null) {
+    return report.bumpId === bump.active;
+  }
+  return report.bumpId === bump.stale ? false : null;
+}
+
 /** The page's state. An answer that arrives after `leave` is dropped. */
 export class OnchainDetailFlow {
   #phase: Phase = { kind: "idle" };
@@ -137,7 +168,7 @@ export class OnchainDetailFlow {
       return;
     }
     if (event.name === "onchain_payment_bump_failed" && event.failure !== null) {
-      this.#failedEvent(event.failure);
+      this.#failedEvent({ failure: event.failure, bumpId: event.bumpId });
     }
     this.refresh();
   }
@@ -163,8 +194,9 @@ export class OnchainDetailFlow {
       this.#show();
       return;
     }
-    const prior = this.#phase.kind === "unknown" ? this.#phase.before : null;
-    this.#phase = { kind: "submitting", failed: null, interrupted: false, prior };
+    const prior = this.#phase.kind === "unknown" ? this.#phase : null;
+    const stale = this.#payment.bumpId;
+    this.#phase = { kind: "submitting", reports: [], interrupted: false, prior, stale };
     this.#note = null;
     this.#show();
     let before: string | null = null;
@@ -177,10 +209,14 @@ export class OnchainDetailFlow {
         this.#stopOrUnknown(first.kind === "said" ? `Nothing was posted: ${first.message}` : null);
         return;
       }
-      const { state } = this.#payment ?? first.value;
+      const { state, bumpId } = this.#payment ?? first.value;
+      this.#restale(bumpId);
       if (state.kind !== "confirming") {
-        this.#idle(this.#withFailure(`Nothing was posted: the send is ${state.kind}.`));
+        this.#idle(this.#withFailure(`Nothing was posted: the send is ${state.kind}.`, prior?.bump ?? this.#posted()));
         return;
+      }
+      if (prior !== null && bumpId !== prior.bump.stale) {
+        prior.bump.active ??= bumpId;
       }
       before = state.txid;
       const answer = await this.source.post(`/api/onchain-payments/${this.source.id}/bump`, {
@@ -196,7 +232,7 @@ export class OnchainDetailFlow {
       if (before === null) {
         this.#stopOrUnknown("Nothing was posted.");
       } else {
-        this.#unknown(before, UNSURE);
+        this.#unknown(before, UNSURE, this.#posted());
       }
       this.source.failed(error);
     }
@@ -212,42 +248,46 @@ export class OnchainDetailFlow {
       case "silent":
         // The session's end replaces the page; an aborted request may still have arrived.
         if (answer.kind === "aborted") {
-          this.#unknown(before, UNSURE);
+          this.#unknown(before, UNSURE, this.#posted());
         }
         return;
       case "said":
         if (refusedBump(answer)) {
           this.#stopOrUnknown(posted.message);
         } else if (answer.kind === "problem" && answer.status === 409) {
-          this.#unknown(before, posted.message);
+          // The bump that refused this one may be the one the send showed before the press.
+          this.#unknown(before, posted.message, { active: null, stale: null });
         } else {
-          this.#unknown(before, `${posted.message} ${UNSURE}`);
+          this.#unknown(before, `${posted.message} ${UNSURE}`, this.#posted());
         }
         return;
       case "value":
-        await this.#accepted(before);
+        await this.#accepted(before, posted.value.bumpId);
     }
   }
 
-  async #accepted(before: string): Promise<void> {
+  async #accepted(before: string, named: string | null): Promise<void> {
     const after = await this.#get();
     if (this.#left || this.#phase.kind !== "submitting") {
       return;
     }
-    const { failed, interrupted } = this.#phase;
+    const { reports, interrupted, stale } = this.#phase;
+    // An answer repeating the id shown before the press names an earlier bump, not this one.
+    const bump: Bump = { active: named === stale ? null : named, stale };
     if (after.kind !== "value") {
-      this.#unknown(before, after.kind === "said" ? `${ACCEPTED} ${after.message}` : ACCEPTED);
+      this.#unknown(before, after.kind === "said" ? `${ACCEPTED} ${after.message}` : ACCEPTED, bump);
       return;
     }
+    const failed = reports.find((report) => about(bump, report) !== false);
     const done = over(this.#payment ?? after.value, before);
     if (done !== null) {
       this.#idle(done);
-    } else if (failed !== null) {
-      this.#idle(bumpFailed(failed));
+    } else if (failed !== undefined) {
+      this.#idle(bumpFailed(failed.failure));
     } else if (interrupted) {
-      this.#unknown(before, INTERRUPTED);
+      this.#unknown(before, INTERRUPTED, bump);
     } else {
-      this.#phase = { kind: "negotiating", before };
+      this.#phase = { kind: "negotiating", before, bump };
       this.#note = NEGOTIATING;
       this.#show();
     }
@@ -259,25 +299,58 @@ export class OnchainDetailFlow {
       if (this.#left || this.#phase !== waiting || waiting.kind !== "negotiating") {
         return;
       }
-      this.#unknown(waiting.before, read.kind === "said" ? `${INTERRUPTED} ${read.message}` : INTERRUPTED);
+      const note = read.kind === "said" ? `${INTERRUPTED} ${read.message}` : INTERRUPTED;
+      this.#unknown(waiting.before, note, waiting.bump);
     } catch (error) {
       if (!this.#left && this.#phase === waiting && waiting.kind === "negotiating") {
-        this.#unknown(waiting.before, INTERRUPTED);
+        this.#unknown(waiting.before, INTERRUPTED, waiting.bump);
         this.source.failed(error);
       }
     }
   }
 
-  #failedEvent(failed: Failure): void {
+  #failedEvent(report: Report): void {
     switch (this.#phase.kind) {
       case "idle":
         return;
       case "negotiating":
-      case "unknown":
-        this.#idle(bumpFailed(failed));
+      case "unknown": {
+        const verdict = about(this.#phase.bump, report);
+        if (verdict === true) {
+          this.#idle(bumpFailed(report.failure));
+        } else if (verdict === null) {
+          void this.#learn(this.#phase, [report]);
+        }
         return;
+      }
       case "submitting":
-        this.#phase = { ...this.#phase, failed };
+        this.#phase = { ...this.#phase, reports: [...this.#phase.reports, report] };
+    }
+  }
+
+  /** Reads the send for the id of `waiting`'s bump, then ends that wait if one of `reports` is about it. */
+  async #learn(waiting: Waited, reports: readonly Report[]): Promise<void> {
+    try {
+      const read = await this.#get();
+      if (this.#left || read.kind !== "value" || this.#phase !== waiting) {
+        return;
+      }
+      const { bumpId } = this.#payment ?? read.value;
+      // A daemon whose send names no bump leaves only the path to match on (spec 01).
+      if (bumpId !== null) {
+        if (bumpId === waiting.bump.stale) {
+          return;
+        }
+        waiting.bump.active = bumpId;
+      }
+      const ours = reports.find((report) => bumpId === null || report.bumpId === bumpId);
+      if (ours !== undefined) {
+        this.#idle(bumpFailed(ours.failure));
+      }
+    } catch (error) {
+      if (!this.#left) {
+        this.source.failed(error);
+      }
     }
   }
 
@@ -310,20 +383,40 @@ export class OnchainDetailFlow {
     }
   }
 
-  /** `message`, with a failure the stream reported meanwhile. */
-  #withFailure(message: string): string {
-    return this.#phase.kind === "submitting" && this.#phase.failed !== null
-      ? `${message} ${bumpFailed(this.#phase.failed)}`
-      : message;
+  /** What the stream reported during this press, if it is or may be about `bump`. */
+  #reports(bump: Bump): readonly Report[] {
+    return this.#phase.kind === "submitting"
+      ? this.#phase.reports.filter((report) => about(bump, report) !== false)
+      : [];
+  }
+
+  /** `message`, with a failure the stream reported meanwhile that may be about `bump`. */
+  #withFailure(message: string, bump: Bump): string {
+    const [report] = this.#reports(bump);
+    return report === undefined ? message : `${message} ${bumpFailed(report.failure)}`;
+  }
+
+  /** This press's bump while its answer has not named it. */
+  #posted(): Bump {
+    return { active: null, stale: this.#phase.kind === "submitting" ? this.#phase.stale : null };
+  }
+
+  #restale(stale: string | null): void {
+    if (this.#phase.kind === "submitting") {
+      this.#phase = { ...this.#phase, stale };
+    }
   }
 
   /** Ends a press that started no bump; one that was retrying an unknown bump leaves it unknown. */
   #stopOrUnknown(note: string | null): void {
-    const failed = this.#phase.kind === "submitting" ? this.#phase.failed : null;
-    if (failed !== null) {
-      this.#idle(note === null ? bumpFailed(failed) : this.#withFailure(note));
-    } else if (this.#phase.kind === "submitting" && this.#phase.prior !== null) {
-      this.#unknown(this.#phase.prior, note === null ? UNSURE : `${note} ${EARLIER}`);
+    const prior = this.#phase.kind === "submitting" ? this.#phase.prior : null;
+    const bump = prior?.bump ?? this.#posted();
+    const failed = this.#reports(bump).find((report) => prior === null || about(bump, report) === true);
+    if (failed !== undefined) {
+      const said = bumpFailed(failed.failure);
+      this.#idle(note === null ? said : `${note} ${said}`);
+    } else if (prior !== null) {
+      this.#unknown(prior.before, note === null ? UNSURE : `${note} ${EARLIER}`, prior.bump);
     } else {
       this.#idle(note);
     }
@@ -335,11 +428,16 @@ export class OnchainDetailFlow {
     this.#show();
   }
 
-  #unknown(before: string, note: string): void {
-    this.#note = this.#withFailure(note);
-    this.#phase = { kind: "unknown", before };
+  #unknown(before: string, note: string, bump: Bump): void {
+    const reports = this.#reports(bump);
+    const ours = reports.find((report) => about(bump, report) === true);
+    this.#note = ours === undefined ? note : `${note} ${bumpFailed(ours.failure)}`;
+    this.#phase = { kind: "unknown", before, bump };
     this.#settle();
     this.#show();
+    if (ours === undefined && reports.length > 0 && this.#phase.kind === "unknown") {
+      void this.#learn(this.#phase, reports);
+    }
   }
 
   #show(): void {

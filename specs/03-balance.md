@@ -710,7 +710,8 @@ The stream (`Changed` and `HeldPart` in `crates/api`) gains these events:
   is raised when a send is recorded as `failed` (Records and restarts), which
   can be long after LDK reports the failure. A failed bump leaves an
   already-signed send in `confirming` and raises `onchain_payment_bump_failed`
-  (carrying the failure reason) when LDK reports `SpliceNegotiationFailed`
+  (carrying the failure reason and the failed id as `bump_id`) when LDK
+  reports `SpliceNegotiationFailed`
   since start for one of the send's `bump_splices` ids that has no `Signed`
   round while the send still shows `confirming`. For signed sends, the first
   evaluation at start records each send's `(state, txid)` in memory without
@@ -802,7 +803,8 @@ earlier can already read the deposit and raise its `splice_in_held` or
   round to its send by `user_splice_id` alone. An attempt keeps one id across
   LSP replacements, while each fee bump requested by the wallet allocates a
   fresh `user_splice_id` stored in `bump_splices` (capped at 64) alongside the
-  initial and replaced ids.
+  initial and replaced ids. The latest of them is the send's `bump_id`, which
+  the answer to the bump's `POST` names.
 - A signature overrides a failure recorded for the same attempt, since the
   transaction may be broadcast. A failure never overrides a signature.
 - The record keeps the `user_splice_id` of every attempt a retry has replaced.
@@ -1019,7 +1021,9 @@ earlier can already read the deposit and raise its `splice_in_held` or
 - `tender bump <id> <sat/vB>` subscribes to `/events`, reads the send, and
   posts `/onchain-payments/{id}/bump`. It prints the replacement when returned
   immediately, otherwise waits on `/events` for a new `txid`, a terminal
-  state, or `onchain_payment_bump_failed`. It re-reads on `lagged` or stream
+  state, or `onchain_payment_bump_failed` with the `bump_id` the `POST`
+  answered with (by the send's path where an older daemon names none). It
+  re-reads on `lagged` or stream
   end and exits non-zero if unchanged, so it does not keep waiting on an ended
   or lagged stream, while still waiting on an open stream until the bump
   settles or Ctrl-C. On an ambiguous transport error after sending it reads

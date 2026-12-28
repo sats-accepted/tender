@@ -94,7 +94,7 @@ footer { margin-top: 3rem; font-size: .9rem; color: var(--muted); }
 <p class="lede">This page explains how Tender provides self-custodial Lightning for merchants with
 one channel and one balance. It covers the design, the reasons for it, and where Tender sits among
 Lightning wallets.</p>
-<p class="stamp">Checked against the code at <code class="commit" id="checked-against">1ad275c</code>. The
+<p class="stamp">Checked against the code at <code class="commit" id="checked-against">c63f221</code>. The
 <a href="../specs/00-overview.md">specs</a> hold the rules and their external evidence. This page is the map.</p>
 </header>
 
@@ -433,8 +433,9 @@ once spec 05's lease fences its other clients. Until then, a host runs one insta
 choose where LDK Node logs (a file or the <code>log</code> facade), how much the Esplora sync may
 hold in memory and, if the host asks, the largest other response
 it reads (<code class="commit">189bde3</code>, <code class="commit">28da686</code>,
-<code class="commit">a014bef</code>), and the limits a splice-in is held to: the on-chain fee
-rate and the share of the coins its fee may take (<code class="commit">3aa00c1</code>), and how many activity entries
+<code class="commit">a014bef</code>), the separate fee-rate limits for automatic splice-ins
+(25 sat/vB) and on-chain sends that do not name a fee rate (15 sat/vB) plus the share of the coins
+a splice-in's fee may take (<code class="commit">3aa00c1</code>, <code class="commit">cc4d598</code>), and how many activity entries
 to keep before the oldest are folded into totals, 10,000 by default. A host
 that builds its own VSS store gets the store's ID from <code>Mnemonic::vss_store_id</code> and LDK
 Node's entropy from <code>Mnemonic::entropy</code>, from one seed derived once
@@ -943,8 +944,8 @@ Failure modes</a>).</p>
 changes the wallet's transactions or its tip, when a channel or splice becomes ready, and when a
 splice of the wallet's fails, the event loop asks the core whether to
 splice the confirmed coins in (<a href="../crates/core/src/splice_in.rs"><code>splice_in::decide</code></a>):
-all of them in one splice, at the fee estimate if it is within the on-chain fee-rate limit, 25
-sat/vB by default, and only if the fee is at most the splice-in fee share, 30% by default. A coin
+all of them in one splice, at the fee estimate if it is within the splice-in fee-rate limit, 25
+sat/vB by default (<code class="commit">cc4d598</code>), and only if the fee is at most the splice-in fee share, 30% by default. A coin
 worth no more than its own input fee is left out. If a limit is exceeded, the coins wait as a
 pending
 part naming the estimate and the limit, or the fee and the share, and
@@ -995,7 +996,7 @@ set the LSP, a revoked commitment could go unpunished
 (<a href="../specs/01-surfaces.md#failure-modes">spec 01, Failure modes</a>).</dd>
 <dt id="s-held">A deposit can stay on chain, held, while fees are high or it is small.</dt>
 <dd>A splice-in pays an on-chain fee, and the wallet waits if the fee is over its limits. It waits
-while the estimate is over the fee-rate limit, or while the fee would take more than the
+while the estimate is over the splice-in fee-rate limit, or while the fee would take more than the
 fee share, until fees fall or another deposit makes a splice of both worth it. A splice that
 would add less than LDK Node's 546 sat dust limit waits too (<code class="commit">97f2a01</code>).
 <code>/balance</code> shows each as pending with its reason

@@ -1511,6 +1511,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::collections::btree_map::Entry;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use ldk_node::lightning::util::persist::{
         KVStoreSync, PageToken, PaginatedKVStoreSync, PaginatedKVStoreSyncWrapper,
@@ -1528,7 +1529,7 @@ mod tests {
     type Entries = BTreeMap<[String; 3], (usize, Vec<u8>)>;
 
     #[derive(Default)]
-    pub(crate) struct Memory(Mutex<(usize, Entries, Vec<bool>)>);
+    pub(crate) struct Memory(Mutex<(usize, Entries, Vec<bool>)>, AtomicUsize, AtomicBool);
 
     impl Memory {
         /// Keys in a page: few, so that a test with three records reads a second page.
@@ -1545,6 +1546,15 @@ mod tests {
                 .collect()
         }
 
+        /// How many writes and removes it has taken.
+        pub(crate) fn mutations(&self) -> usize {
+            self.1.load(Ordering::SeqCst)
+        }
+
+        pub(crate) fn fail_reads(&self) {
+            self.2.store(true, Ordering::SeqCst);
+        }
+
         fn remove_lazy_flags(&self) -> Vec<bool> {
             self.0.lock().unwrap().2.clone()
         }
@@ -1552,6 +1562,9 @@ mod tests {
 
     impl KVStoreSync for Memory {
         fn read(&self, primary: &str, secondary: &str, key: &str) -> io::Result<Vec<u8>> {
+            if self.2.load(Ordering::SeqCst) {
+                return Err(io::Error::new(io::ErrorKind::Other, "the disk"));
+            }
             self.0
                 .lock()
                 .unwrap()
@@ -1568,6 +1581,7 @@ mod tests {
             key: &str,
             value: Vec<u8>,
         ) -> io::Result<()> {
+            self.1.fetch_add(1, Ordering::SeqCst);
             let mut store = self.0.lock().unwrap();
             let (created, entries, _) = &mut *store;
             match entries.entry([primary.into(), secondary.into(), key.into()]) {
@@ -1581,6 +1595,7 @@ mod tests {
         }
 
         fn remove(&self, primary: &str, secondary: &str, key: &str, lazy: bool) -> io::Result<()> {
+            self.1.fetch_add(1, Ordering::SeqCst);
             let mut store = self.0.lock().unwrap();
             store.2.push(lazy);
             store

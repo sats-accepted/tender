@@ -2118,8 +2118,18 @@ impl Sends {
     }
 
     fn reported(&self, held: &SendLock) -> Vec<Ended> {
+        self.reported_of(held.id)
+    }
+
+    fn reported_of(&self, id: OnchainSendId) -> Vec<Ended> {
         let reported = self.reported.lock().unwrap_or_else(PoisonError::into_inner);
-        reported.get(&held.id).cloned().unwrap_or_default()
+        reported.get(&id).cloned().unwrap_or_default()
+    }
+
+    /// Whether a task holds or waits for the lock of `id`.
+    fn is_locked(&self, id: OnchainSendId) -> bool {
+        let locks = self.locks.lock().unwrap_or_else(PoisonError::into_inner);
+        locks.get(&id).is_some_and(|lock| lock.strong_count() > 0)
     }
 
     fn report(&self, held: &SendLock, ended: Ended) {
@@ -2306,12 +2316,15 @@ impl KvStore {
 
     /// The record of `held`'s send, passing over an undecodable one (spec 04).
     async fn stored_onchain_send(&self, held: &SendLock) -> Result<Stored, KvError> {
-        match self.onchain_send(held.id).await {
+        self.stored_record(held.id).await
+    }
+
+    async fn stored_record(&self, id: OnchainSendId) -> Result<Stored, KvError> {
+        match self.onchain_send(id).await {
             Err(KvError::CorruptRecord { source, .. }) => {
                 log::warn!(
                     "passing over undecodable record \
-                     {PRIMARY}/{ONCHAIN_PAYMENTS_SECONDARY}/{}: {source}",
-                    held.id
+                     {PRIMARY}/{ONCHAIN_PAYMENTS_SECONDARY}/{id}: {source}"
                 );
                 Ok(Stored::Unreadable)
             }
@@ -2701,6 +2714,65 @@ impl KvStore {
                 // Fail open: the duplicate scan is best-effort on top of the `id` guarantee
                 // (spec 03, Failure modes).
                 Stored::Unreadable => {}
+            }
+        }
+        Ok(OtherSends {
+            duplicate,
+            negotiating,
+        })
+    }
+
+    /// What [`Self::settle_and_check_other_onchain_sends`] would return for every open send, taking
+    /// no send's lock and changing nothing. A send whose lock is in use is taken as its record
+    /// reads: LDK may not have it yet, so settling it could fail it.
+    pub(crate) async fn inspect_other_onchain_sends_readonly<O: SendOracle<Error = SettleError>>(
+        &self,
+        match_request: Option<&Request>,
+        oracle: &O,
+    ) -> Result<OtherSends, SettleError> {
+        let mut negotiating = Vec::new();
+        let mut duplicate = None;
+        for id in self.onchain_sends.open() {
+            let Stored::Send(send) = self.stored_record(id).await? else {
+                continue;
+            };
+            let matches_target = duplicate.is_none()
+                && match_request.is_some_and(|target| {
+                    send.request.address == target.address && send.request.amount == target.amount
+                });
+            let was_negotiating = send.recorded == Recorded::Negotiating;
+            if !was_negotiating && !matches_target {
+                continue;
+            }
+            let accepted = self.onchain_sends.accepted_of(&send);
+            // Checked before and after `oracle.ask`: a send unlocked before `ask` already finished
+            // calling LDK, and one locked during `ask` could have written `Negotiating` before it.
+            let was_locked = self.onchain_sends.is_locked(id);
+            let view = oracle.ask(id, send.query(id)).await?;
+            if view.direct.prepared == PreparedState::Corrupt {
+                log::warn!("passing over send {id} with corrupt prepared transaction record");
+                continue;
+            }
+            let send = if was_negotiating && !was_locked && !self.onchain_sends.is_locked(id) {
+                let reported = self.onchain_sends.reported_of(id);
+                let mode = Settle::Live {
+                    accepted: &accepted,
+                    reported: &reported,
+                };
+                (*send).clone().settled(&view, None, mode).unwrap_or(*send)
+            } else {
+                *send
+            };
+            if send.recorded == Recorded::Negotiating
+                && let Some(user_splice_id) = send.current_user_splice_id()
+            {
+                negotiating.push(user_splice_id);
+            }
+            if matches_target {
+                let payment = send.payment(id, &view);
+                if may_still_confirm(&payment.state, &send, &view) {
+                    duplicate = Some(Box::new(payment));
+                }
             }
         }
         Ok(OtherSends {

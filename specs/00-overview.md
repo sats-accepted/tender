@@ -717,7 +717,7 @@ checked on the date in External evidence.
   and disconnects as acceptor on `splice_init` while a splice is pending. LDK
   defaults `reject_inbound_splices` to true
   (`lightning/src/util/config.rs:1152` at `d7a9806`), and LDK Node sets it to
-  false (`src/config.rs:669` at `a68c67c`). Both open and splice funding
+  false (`src/config.rs:669` at `13eb438`). Both open and splice funding
   transactions are version 2 (`lightning/src/ln/interactivetxs.rs:323` at
   `d7a9806`; LDK Node `create_funding_transaction`, `src/wallet/mod.rs:1919`
   at `0fc5565`, using `bdk_wallet` 3.2.0 default), whereas zero-fee
@@ -840,8 +840,8 @@ checked on the date in External evidence.
 
 - **Current fork pins** (`github.com/amackillop/ldk-node` and
   `github.com/amackillop/ldk-server`, both branch `wallet-0.3`; checked
-  2026-12-26):
-  - **Wallet LDK Node (`a68c67c`, on rust-lightning `b050555cf`)**: based on
+  2026-12-28):
+  - **Wallet LDK Node (`13eb438`, on rust-lightning `b050555cf`)**: based on
     upstream main past `09dc294` plus `ldk-node#1231` (v0.3.0-rc5),
     `ldk-node#1050` (serialised `EventQueue`), and optional `aws-lc-rs` rustls
     provider (`23d1c3b`, spec 01). Carries wallet-only patches
@@ -871,7 +871,8 @@ checked on the date in External evidence.
     broadcast-time splice application and `self_role` provenance,
     `prepared_onchain_txs` namespace and prepare/broadcast/RBF APIs,
     `ChannelClosed` extra fields, `tx_wallet_delta`, sweeper prevouts in
-    wallet graph, spec 03), and a `bdk_wallet = "=3.2.0"` pin (avoiding a
+    wallet graph, read-only send and splice-out estimates, spec 03), and a
+    `bdk_wallet = "=3.2.0"` pin (avoiding a
     3.2.1 regression that breaks 8 upstream wallet unit tests).
   - **LSP LDK Server (`3c4a656`, pinning LDK Node `8902f23` on rust-lightning
     `8653ce2e1`)**: built with `experimental-lsps2-support`; exposes
@@ -1149,7 +1150,7 @@ checked on the date in External evidence.
   commitment feerate would bring back the disagreement this spec rejects.
   Settled by an LDK Node hook that refuses an inbound channel by type, or a
   check once the channel exists and what the wallet does on a mismatch.
-- **Leaving the forks.** The wallet runs the fork's LDK Node `a68c67c` on
+- **Leaving the forks.** The wallet runs the fork's LDK Node `13eb438` on
   rust-lightning `b050555cf` and the LSP its `8902f23` on rust-lightning
   `8653ce2e1` (both on branch `wallet-0.3`), through LDK Server `3c4a656`. The
   wallet also takes esplora-client, bdk_esplora and

@@ -97,7 +97,8 @@ use slot::SpliceSlot;
 use splice_in::{SpliceInConfig, SpliceInEvent, SpliceInStoreError};
 pub use splice_in::{SpliceInError, SpliceInFailure};
 pub use splice_out::{
-    BumpOnchainError, BumpOnchainReason, DuplicateSend, OnchainSendError, OnchainSendReason,
+    BumpOnchainError, BumpOnchainReason, DuplicateSend, OnchainPreflight, OnchainSendError,
+    OnchainSendReason, OnchainSendSource,
 };
 pub use status::{GraphSize, StatusError, SyncTimes, WalletStatus};
 pub use store_mode::{StoreBackend, StoreModeError, StoreModeParseError, StoreModeState};

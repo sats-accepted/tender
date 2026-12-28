@@ -279,6 +279,19 @@ fn total(unspent: &[Unspent], counted: impl Fn(&Unspent) -> bool) -> Sat {
         .fold(Sat(0), |sum, coin| Sat(sum.0.saturating_add(coin.value.0)))
 }
 
+/// What a direct send cannot spend of `unspent`.
+pub fn left_out(unspent: &[Unspent]) -> LeftOut {
+    LeftOut {
+        locked: total(unspent, |coin| coin.locked),
+        unconfirmed: total(unspent, |coin| !coin.confirmed && !coin.locked),
+    }
+}
+
+/// What a direct send can spend of `unspent`: the confirmed, unlocked coins.
+pub fn spendable(unspent: &[Unspent]) -> Sat {
+    total(unspent, |coin| coin.confirmed && !coin.locked)
+}
+
 /// Refuses an exact amount that no output to `to` can carry; returns the least one can.
 fn above_dust<Tx>(to: &Address, amount: Amount) -> Result<Sat, Refused<Tx>> {
     let limit = Sat(to.script_pubkey().minimal_non_dust().to_sat());
@@ -345,11 +358,8 @@ pub fn direct<Tx>(
     rate: ResolvedRate,
 ) -> Result<Direct, Refused<Tx>> {
     let dust = above_dust(to, amount)?;
-    let left_out = LeftOut {
-        locked: total(unspent, |coin| coin.locked),
-        unconfirmed: total(unspent, |coin| !coin.confirmed && !coin.locked),
-    };
-    let spendable = total(unspent, |coin| coin.confirmed && !coin.locked);
+    let left_out = left_out(unspent);
+    let spendable = spendable(unspent);
     if amount == Amount::All && spendable == Sat(0) {
         return Err(Refused::NoSpendableCoin { left_out });
     }

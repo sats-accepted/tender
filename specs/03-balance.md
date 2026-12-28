@@ -192,6 +192,22 @@ state transitions and error semantics.
   the earlier send's path in `Location`, unless `send_anyway` is true, so a
   client that lost an earlier response and retries under a new `id` does not
   pay twice.
+- A send can be previewed (`Wallet::preflight_onchain`). The preview says what
+  would arrive, the on-chain fee on top of it, the rate and the estimate, and
+  whether the channel or the on-chain coins would pay, with what the coins leave
+  out. It takes no `id`, and it is refused for whatever a send would be refused
+  for that can be known without sending: everything above but what depends on
+  the `id` or the splice slot, a duplicate included unless allowed.
+  - It only reads. It writes nothing, adds nothing to the feed, and takes
+    neither the splice slot nor a send's lock, so it never waits for them. It
+    judges an earlier send as a send would, without recording that judgement. An
+    earlier send whose record is in use is taken as that record reads.
+  - For a splice-out and for `all` of the on-chain coins, the amount and its fee
+    are read together. For an exact amount from on-chain coins the fee is an
+    estimate, as coin selection can be random (External evidence).
+  - It reserves nothing. The send decides again from the balance, the coins and
+    the estimate it finds, and can pay a different fee, move a different `all`
+    or be refused. With no rate named it stays within the limit.
 - A send is in one of five states (`OnchainPaymentState` in `crates/api`):
   - `negotiating`: being negotiated with the LSP, or waiting for a round that
     nothing shows was sent and nothing rules out;
@@ -1136,6 +1152,9 @@ earlier can already read the deposit and raise its `splice_in_held` or
       reorgs included;
     - the most a direct on-chain send can pay at a rate, and confirmed-only
       coin selection on direct sends;
+    - read-only estimates of a direct send's fee, and of the amount and fee of
+      a send of every coin or a splice-out of the most the channel allows, each
+      pair read together;
     - a caller-supplied durable operation ID on direct on-chain sends and RBF
       bumps, persisting the operation-ID-to-transaction mapping before
       broadcasting (with lookup by operation ID and idempotent broadcast) so
@@ -1378,6 +1397,18 @@ Checked 2026-12-25 at pinned fork `a56fe9d` (paths under `src/`).
   `ChannelManager::list_channels` returns open channels only (rust-lightning
   `ln/channelmanager.rs:4369-4371`, wrapped by `Node::list_channels` at
   `lib.rs:1516-1522`).
+- **Send and splice-out estimates** (checked 2026-12-28 at `13eb438`).
+  `Node::estimate_splice_out` (`lib.rs:2958`) builds the max splice-out from one
+  `ChannelDetails` snapshot and returns its amount and fee.
+  `OnchainPayment::{estimate_send_fee, estimate_send_all}`
+  (`payment/onchain.rs:498, 526`; `wallet/mod.rs:2993, 3055`) each build a
+  temporary PSBT under one wallet lock, draining to a peeked change script so
+  that no address is revealed. `estimate_send_fee` with `retain_reserves`
+  refuses as `send_to_address` does when the spendable balance cannot cover the
+  amount, fee and anchor reserve. `bdk_wallet` 3.2.0 selects coins by branch and
+  bound, falling back to `SingleRandomDraw`
+  (`src/wallet/coin_selection.rs:121, 404`), so a later build of the same send
+  can select other coins and pay another fee.
 - **External splice-out tracking and channel-only splice bumps.** Upstream
   `interactive_funding_figures` (`wallet/mod.rs:4626-4642`; ldk-node#930)
   skips external splice-outs moving zero wallet funds, and incremental BDK sync

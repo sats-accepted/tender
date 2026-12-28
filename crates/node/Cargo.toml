@@ -34,7 +34,7 @@ getrandom = { version = "0.3", default-features = false, features = ["std"] }
 # Spec 00, Boundaries & constraints and External evidence: our fork of upstream main and
 # ldk-node#1231 (LDK 0.3-rc5), with the patches External evidence lists, on our rust-lightning 0.3
 # fork; Leaving the forks says which go upstream.
-ldk-node = { git = "https://github.com/amackillop/ldk-node", rev = "a68c67c41dbe22a0a862aefd59fdd740ad45fd74", default-features = false, features = ["chain-esplora"] }
+ldk-node = { git = "https://github.com/amackillop/ldk-node", rev = "13eb438b72cc091b0b3b6d438ef4860becee5411", default-features = false, features = ["chain-esplora"] }
 lightning = { version = "0.3.0-rc5", default-features = false, optional = true }
 log = { version = "0.4", default-features = false }
 thiserror = "2"

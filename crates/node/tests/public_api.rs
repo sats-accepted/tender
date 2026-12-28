@@ -15,23 +15,23 @@ use tender_node::{
     FailStopCause, FailStopOperation, FailStopRecord, FailedBack, FeeRate, Found, HeldCoin,
     HeldPart, InvalidCursorCause, Invoice, InvoiceCurrency, InvoiceCursor, InvoiceEnd,
     InvoiceEntry, InvoiceEntryError, InvoiceError, InvoicePage, InvoiceState, InvoicesError,
-    LnSendActivityStatus, LockReport, LockReportError, LogFilePath, LogLevel, LogSink,
+    LeftOut, LnSendActivityStatus, LockReport, LockReportError, LogFilePath, LogLevel, LogSink,
     LostLockRecord, Lsp, MAX_UNATTRIBUTED_ENTRIES, Malformed, MaxActivityEntries,
     MaxActivityEntriesTooLow, MaxLiquidityFee, MaxOnchainSendFeeRate, MaxRoutingFee,
     MaxSpliceInFeeRate, MaxSpliceInFeeShare, Method, Mnemonic, Msat, NamedRate, Network,
     NetworkGraphCapacity, NodeEntropy, NodeError, NotExactAmount, NotFailedBack, NotMsat,
     NotNetwork, NotSendFailure, OnchainActivityStatus, OnchainAmount, OnchainPayment,
-    OnchainRefused, OnchainSendActivityStatus, OnchainSendError, OnchainSendFailure, OnchainSendId,
-    OnchainSendReason, OnchainSendState, OnchainSyncInterval, PRUNE_BATCH, PageNext, Paid,
-    ParseInvoiceError, ParseOrSemanticError, ParserContract, PayError, Payable, Payment,
-    PaymentHash, PaymentId, PaymentSizes, PendingPart, Ppm, Priced, PublicKey, QuoteRefusal,
-    RateRefused, Receivable, ReceiveError, RecordDecodeError, Refusal, ResolvedRate, RetrySet,
-    RgsTimeout, RgsUrl, Sat, SatPerVb, ScanError, SendEnd, SendFailure, SendState, Settings,
-    SignedMsat, SignedSend, SignedSplice, SocketAddress, SocketAddressParseError,
-    SpliceInActivityStatus, SpliceInError, SpliceInFailure, StartError, StuckSendAfter,
-    ToSelfDelay, TxPrevoutBudget, UnattributedId, Unlocks, UserSpliceId, VssStoreId,
-    VssStoreIdError, Wallet, WalletEvent, WalletSyncTimes, address_qr, bip39, bitcoin, ldk_network,
-    receive_qr,
+    OnchainPreflight, OnchainRefused, OnchainSendActivityStatus, OnchainSendError,
+    OnchainSendFailure, OnchainSendId, OnchainSendReason, OnchainSendSource, OnchainSendState,
+    OnchainSyncInterval, PRUNE_BATCH, PageNext, Paid, ParseInvoiceError, ParseOrSemanticError,
+    ParserContract, PayError, Payable, Payment, PaymentHash, PaymentId, PaymentSizes, PendingPart,
+    Ppm, Priced, PublicKey, QuoteRefusal, RateRefused, Receivable, ReceiveError, RecordDecodeError,
+    Refusal, ResolvedRate, RetrySet, RgsTimeout, RgsUrl, Sat, SatPerVb, ScanError, SendEnd,
+    SendFailure, SendState, Settings, SignedMsat, SignedSend, SignedSplice, SocketAddress,
+    SocketAddressParseError, SpliceInActivityStatus, SpliceInError, SpliceInFailure, StartError,
+    StuckSendAfter, ToSelfDelay, TxPrevoutBudget, UnattributedId, Unlocks, UserSpliceId,
+    VssStoreId, VssStoreIdError, Wallet, WalletEvent, WalletSyncTimes, address_qr, bip39, bitcoin,
+    ldk_network, receive_qr,
 };
 
 async fn list_invoices(
@@ -150,6 +150,29 @@ fn onchain_refusal(error: &OnchainSendError) -> (ErrorKind, Option<(Sat, Option<
         _ => None,
     };
     (error.kind(), limits)
+}
+
+async fn preflight_on_chain(
+    wallet: &Wallet,
+    to: bitcoin::Address<bitcoin::address::NetworkUnchecked>,
+    amount: OnchainAmount,
+    named: Option<NamedRate>,
+) -> Result<(Sat, Sat, FeeRate, ResolvedRate, Option<LeftOut>), ErrorKind> {
+    let preflight: OnchainPreflight = wallet
+        .preflight_onchain(to, amount, named, DuplicateSend::Refuse)
+        .await
+        .map_err(|reason: OnchainSendReason| reason.kind())?;
+    let left_out = match preflight.source {
+        OnchainSendSource::Direct { left_out } => Some(left_out),
+        OnchainSendSource::SpliceOut => None,
+    };
+    Ok((
+        preflight.amount,
+        preflight.fee,
+        preflight.estimate,
+        preflight.rate,
+        left_out,
+    ))
 }
 
 fn payable_parts(payable: &Payable) -> (&str, &Bolt11Invoice, PaymentHash, Vec<PaymentHash>) {
@@ -441,7 +464,7 @@ fn settings_and_public_api_types_are_accessible_from_tender_node_alone() {
         match_invoice_entry_error,
     );
     let _ = "invoices.".parse::<InvoiceCursor>().unwrap_err() as CursorError;
-    let _ = (send_on_chain, onchain_refusal);
+    let _ = (send_on_chain, preflight_on_chain, onchain_refusal);
     let _ = Wallet::onchain_fee_estimate as fn(&Wallet) -> SatPerVb;
     assert_eq!(ExactAmount::try_from(Msat(0)), Err(NotExactAmount::Zero));
     let _ = payable_parts as fn(&Payable) -> (&str, &Bolt11Invoice, PaymentHash, Vec<PaymentHash>);

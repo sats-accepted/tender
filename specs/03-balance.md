@@ -585,8 +585,15 @@ There are eight activity kinds, keyed by fixed-width lowercase hex identifiers:
 - **Multi-channel batch sweeps and late sweeps.** When a confirmed `Sweep`
   transaction spends outputs from multiple channels, input amounts from
   `PendingSweepBalance` split `fee_sats` pro rata using largest-remainder
-  rounding. Only confirmed `CooperativeClose`, `UnilateralClose`, `Claim`, and
-  `Sweep` transactions attach to `cc_<channel_id>`. A close with
+  rounding. The split is attached only if the entries used cover every channel
+  of the sweep and their amounts less `fee_sats` equal what the wallet
+  received. Those are the entries naming the sweep or, where they do not add
+  up, every entry of its channels, which takes in one naming another spend,
+  such as a lost fee bump. Otherwise, or with `fee_sats` unknown, nothing is
+  attached, and settled reconciliation books the payout. A replay does not
+  overwrite an attached transaction, and only fills in a fee it was missing.
+  Only confirmed `CooperativeClose`, `UnilateralClose`, `Claim`, and `Sweep`
+  transactions attach to `cc_<channel_id>`. A close with
   `last_local_balance_msat == Some(0)` (or both `channel_funding_txo` and
   `last_local_balance_msat` absent) and no attached or pending balances is
   skipped. If a late confirmed sweep or claim attaches after finalisation, the

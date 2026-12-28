@@ -290,6 +290,45 @@ fn sweep_txid_and_amount(sweep: &PendingSweepBalance) -> Option<(Txid, u64)> {
     }
 }
 
+/// The sweeper's inputs to batch sweep `txid`: those naming it, else all of `channels`' inputs,
+/// only if they cover every channel and total `fee` plus `received`.
+fn batch_sweep_inputs(
+    sweeps: &[PendingSweepBalance],
+    txid: Txid,
+    channels: &[ChannelId],
+    fee: Sat,
+    received: Sat,
+) -> Option<Vec<BatchSweepInput>> {
+    let inputs: Vec<(Txid, BatchSweepInput)> = sweeps
+        .iter()
+        .filter_map(|sweep| {
+            let channel_id = sweep_channel_id(sweep).filter(|id| channels.contains(id))?;
+            let (spending_txid, amount_sats) = sweep_txid_and_amount(sweep)?;
+            let amount = Sat(amount_sats);
+            Some((spending_txid, BatchSweepInput { channel_id, amount }))
+        })
+        .collect();
+    let accounts = |matched: &[BatchSweepInput]| {
+        let total = matched
+            .iter()
+            .try_fold(0_u64, |sum, input| sum.checked_add(input.amount.0));
+        total.and_then(|total| total.checked_sub(fee.0)) == Some(received.0)
+            && channels
+                .iter()
+                .all(|channel| matched.iter().any(|input| input.channel_id == *channel))
+    };
+    let by_txid: Vec<BatchSweepInput> = inputs
+        .iter()
+        .filter(|(spending, _)| *spending == txid)
+        .map(|(_, input)| *input)
+        .collect();
+    if accounts(&by_txid) {
+        return Some(by_txid);
+    }
+    let all: Vec<BatchSweepInput> = inputs.iter().map(|(_, input)| *input).collect();
+    accounts(&all).then_some(all)
+}
+
 fn channel_has_pending_balance(balances: &BalanceDetails, channel_id: ChannelId) -> bool {
     balances
         .lightning_balances
@@ -1095,8 +1134,17 @@ async fn attach_confirmed_tx_to_close(
             if !was_finalized {
                 retain_confirmed_close_txs(&mut close_txs, |id| source.tx_status_fetch(id));
             }
+            // A replay sees fewer sweeper entries, so it must not replace what is attached.
             if let Some(tx) = attachment {
-                close_txs.txs.insert(txid, tx);
+                close_txs
+                    .txs
+                    .entry(txid)
+                    .and_modify(|attached| {
+                        if attached.fee.is_none() {
+                            attached.fee = tx.fee;
+                        }
+                    })
+                    .or_insert(tx);
             }
             if is_close_tx {
                 close_txs.close_txid = Some(txid);
@@ -1397,46 +1445,28 @@ async fn apply_onchain_wallet_synced(
                     .await?;
                     touched_closes.insert(channel_id);
                 } else if sweep_chs.len() > 1 {
-                    let inputs: Vec<BatchSweepInput> = balances
-                        .pending_balances_from_channel_closures
-                        .iter()
-                        .filter_map(|sweep| {
-                            let channel_id = sweep_channel_id(sweep)?;
-                            let (spending_txid, amount_sats) = sweep_txid_and_amount(sweep)?;
-                            (spending_txid == synced.txid).then_some(BatchSweepInput {
-                                channel_id,
-                                amount: Sat(amount_sats),
-                            })
-                        })
-                        .collect();
-                    let Some(total_fee) = delta.fee_sats.map(Sat) else {
-                        for ch in sweep_chs {
-                            attach_confirmed_tx_to_close(
-                                activity,
-                                source,
-                                ch.channel_id,
-                                synced.txid,
-                                Some(AttachedCloseTx {
-                                    claimed: SignedMsat::ZERO,
-                                    fee: None,
-                                    is_coop_close: false,
-                                }),
-                                false,
-                                now_secs,
-                            )
-                            .await?;
-                            touched_closes.insert(ch.channel_id);
-                        }
-                        continue;
-                    };
-                    if inputs.is_empty() {
-                        log::warn!(
-                            "batch sweep {} had {} channels but no matching PendingSweepBalance entries",
+                    let channel_ids: Vec<ChannelId> =
+                        sweep_chs.iter().map(|ch| ch.channel_id).collect();
+                    let matched = delta.fee_sats.map(Sat).and_then(|total_fee| {
+                        let inputs = batch_sweep_inputs(
+                            &balances.pending_balances_from_channel_closures,
                             synced.txid,
-                            sweep_chs.len()
+                            &channel_ids,
+                            total_fee,
+                            Sat(delta.received_sats),
+                        )?;
+                        Some((inputs, total_fee))
+                    });
+                    let Some((inputs, total_fee)) = matched else {
+                        log::warn!(
+                            "batch sweep {} of {} channels left unattached: fee {:?} sats, \
+                             or their PendingSweepBalance entries do not account for it",
+                            synced.txid,
+                            sweep_chs.len(),
+                            delta.fee_sats
                         );
                         continue;
-                    }
+                    };
                     let allocations = split_batch_sweep_fee(&inputs, total_fee);
                     for alloc in allocations {
                         attach_confirmed_tx_to_close(
@@ -3238,6 +3268,168 @@ mod tests {
         }
     }
 
+    fn swept(channel: u8, spending: u8, amount_satoshis: u64) -> PendingSweepBalance {
+        PendingSweepBalance::AwaitingThresholdConfirmations {
+            channel_id: Some(ChannelId([channel; 32])),
+            latest_spending_txid: txid(spending),
+            confirmation_hash: BlockHash::all_zeros(),
+            confirmation_height: 100,
+            amount_satoshis,
+        }
+    }
+
+    #[test]
+    fn a_batch_sweep_matches_a_replaced_spend_only_when_the_amounts_add_up() {
+        let channels = [ChannelId([1; 32]), ChannelId([2; 32])];
+        let inputs = |sweeps: &[PendingSweepBalance]| {
+            batch_sweep_inputs(sweeps, txid(70), &channels, Sat(1_000), Sat(9_000))
+        };
+        let input = |channel: u8, amount| BatchSweepInput {
+            channel_id: ChannelId([channel; 32]),
+            amount: Sat(amount),
+        };
+        // The sweeper names a fee bump that lost as channel 2's latest spend.
+        assert_eq!(
+            inputs(&[swept(1, 70, 4_000), swept(2, 71, 6_000)]),
+            Some(vec![input(1, 4_000), input(2, 6_000)])
+        );
+        // Channel 2's entry is some other sweep's.
+        assert_eq!(inputs(&[swept(1, 70, 4_000), swept(2, 71, 6_001)]), None);
+        // Only channel 1 is listed.
+        assert_eq!(inputs(&[swept(1, 70, 10_000)]), None);
+        // One of channel 1's two outputs names a lost bump, so those naming the sweep cover both
+        // channels but not the amounts.
+        assert_eq!(
+            inputs(&[
+                swept(1, 70, 1_000),
+                swept(1, 71, 3_000),
+                swept(2, 70, 6_000)
+            ]),
+            Some(vec![input(1, 1_000), input(1, 3_000), input(2, 6_000)])
+        );
+    }
+
+    #[test]
+    fn a_batch_sweep_is_attached_whole_or_not_at_all_and_once() {
+        let (_, _, activity) = make_store();
+        let tx = txid(70);
+        let (a, b) = (ChannelId([1; 32]), ChannelId([2; 32]));
+        let event = Event::OnchainWalletSynced {
+            txids: vec![tx],
+            tip_height: 110,
+            txs: vec![OnchainSyncedTx {
+                txid: tx,
+                direction: PaymentDirection::Inbound,
+                tx_type: Some(TransactionType::Sweep {
+                    channels: [a, b]
+                        .map(|channel_id| LdkChannel {
+                            counterparty_node_id: peer(),
+                            channel_id,
+                        })
+                        .to_vec(),
+                }),
+                payment_id: None,
+            }],
+        };
+        let source = |sweeps: Vec<PendingSweepBalance>, fee_sats| {
+            let mut source = MockSource {
+                best_height: 110,
+                balances: Some(BalanceDetails {
+                    pending_balances_from_channel_closures: sweeps,
+                    ..empty_balances()
+                }),
+                ..MockSource::default()
+            };
+            source
+                .tx_statuses
+                .insert(tx, confirmed_status(FINALIZATION_DEPTH));
+            source.tx_deltas.insert(tx, delta(0, 9_000, fee_sats, true));
+            source
+        };
+        let claimed = |channel_id| {
+            let entry = block_on(activity.read_entry(ActivityId::ChannelClose(channel_id)));
+            entry.unwrap().map(|entry| match entry.kind {
+                ActivityKind::ChannelClose { claimed, fee, .. } => (claimed, fee),
+                other => panic!("not a close: {other:?}"),
+            })
+        };
+        let hear = |source: &MockSource| {
+            block_on(handle_node_event_with(&activity, source, &event, 100)).unwrap();
+        };
+        block_on(wait_scan(&activity));
+
+        hear(&source(vec![swept(1, 70, 10_000)], Some(1_000)));
+        hear(&source(
+            vec![swept(1, 70, 4_000), swept(2, 70, 6_000)],
+            None,
+        ));
+        assert_eq!((claimed(a), claimed(b)), (None, None));
+
+        hear(&source(
+            vec![swept(1, 70, 4_000), swept(2, 70, 6_000)],
+            Some(1_000),
+        ));
+        let attached = (claimed(a), claimed(b));
+        assert_eq!(
+            attached,
+            (
+                Some((SignedMsat(3_600_000), Some(Msat(400_000)))),
+                Some((SignedMsat(5_400_000), Some(Msat(600_000)))),
+            )
+        );
+
+        hear(&source(
+            vec![swept(1, 70, 1_000), swept(2, 70, 9_000)],
+            Some(1_000),
+        ));
+        assert_eq!((claimed(a), claimed(b)), attached);
+    }
+
+    #[test]
+    fn a_replay_fills_in_a_sweeps_missing_fee_and_keeps_a_known_one() {
+        let (_, _, activity) = make_store();
+        let tx = txid(71);
+        let channel_id = ChannelId([1; 32]);
+        let event = Event::OnchainWalletSynced {
+            txids: vec![tx],
+            tip_height: 110,
+            txs: vec![OnchainSyncedTx {
+                txid: tx,
+                direction: PaymentDirection::Inbound,
+                tx_type: Some(TransactionType::Sweep {
+                    channels: vec![LdkChannel {
+                        counterparty_node_id: peer(),
+                        channel_id,
+                    }],
+                }),
+                payment_id: None,
+            }],
+        };
+        block_on(wait_scan(&activity));
+
+        for (fee_sats, attached) in [
+            (None, None),
+            (Some(1_000), Some(Msat(1_000_000))),
+            (Some(2_000), Some(Msat(1_000_000))),
+        ] {
+            let mut source = MockSource {
+                best_height: 110,
+                ..MockSource::default()
+            };
+            source
+                .tx_statuses
+                .insert(tx, confirmed_status(FINALIZATION_DEPTH));
+            source.tx_deltas.insert(tx, delta(0, 9_000, fee_sats, true));
+            block_on(handle_node_event_with(&activity, &source, &event, 100)).unwrap();
+            let entry = block_on(activity.read_entry(ActivityId::ChannelClose(channel_id)));
+            let kind = entry.unwrap().unwrap().kind;
+            assert!(
+                matches!(kind, ActivityKind::ChannelClose { fee, .. } if fee == attached),
+                "{fee_sats:?}: {kind:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_splice_in_keeps_the_wallets_own_fee_over_the_transactions() {
         let (_, _, activity) = make_store();
@@ -3567,7 +3759,7 @@ mod tests {
             .insert(batch_tx, confirmed_status(FINALIZATION_DEPTH));
         source
             .tx_deltas
-            .insert(batch_tx, delta(0, 9_000, Some(1_001), true));
+            .insert(batch_tx, delta(0, 8_999, Some(1_001), true));
 
         block_on(async {
             wait_scan(&activity).await;
@@ -3803,7 +3995,7 @@ mod tests {
                 .insert(batch_tx, confirmed_status(FINALIZATION_DEPTH));
             batch_source
                 .tx_deltas
-                .insert(batch_tx, delta(0, 9_000, Some(1_001), true));
+                .insert(batch_tx, delta(0, 8_999, Some(1_001), true));
             handle_node_event_with(
                 &activity,
                 &batch_source,

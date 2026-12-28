@@ -1125,6 +1125,40 @@ impl Wallet {
         })?
     }
 
+    /// LDK can fail a retry and the event loop record it before the pending entry is written.
+    async fn reconcile_retry(
+        &self,
+        payment_id: PaymentId,
+        payment_hash: PaymentHash,
+        amount: Msat,
+    ) {
+        let record = match self
+            .blocking(move |node| node.payment_record(&payment_id))
+            .await
+        {
+            Ok(Ok(record)) => record,
+            Ok(Err(err)) => {
+                log::warn!("reading the record of retried send {payment_hash}: {err}");
+                return;
+            }
+            Err(err) => {
+                log::warn!("reading the record of retried send {payment_hash}: {err}");
+                return;
+            }
+        };
+        if let Err(err) = activity::reconcile_ln_send_retry(
+            &self.activity,
+            payment_hash,
+            amount,
+            record.as_ref(),
+            activity::unix_now_secs(),
+        )
+        .await
+        {
+            log::warn!("recording failed ln_send {payment_hash} in activity feed: {err}");
+        }
+    }
+
     /// Gives the node the send, with the clock its age is read from (spec 03, The balance).
     async fn hand_over(
         &self,
@@ -1284,6 +1318,10 @@ impl Wallet {
             .await
             {
                 log::warn!("recording pending ln_send {payment_hash} in activity feed: {err}");
+            }
+            if attempt == Attempt::Again {
+                self.reconcile_retry(payment_id, payment_hash, amount.into())
+                    .await;
             }
         }
         Ok(attempt)

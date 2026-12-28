@@ -13,8 +13,8 @@ use ldk_node::lightning::ln::channelmanager::PaymentId;
 use ldk_node::lightning::ln::types::ChannelId;
 use ldk_node::lightning_types::payment::PaymentHash;
 use ldk_node::payment::{
-    ConfirmationStatus, OnchainTxStatus, PaymentDirection, PaymentKind, PaymentRecord,
-    PaymentStatus, TransactionType, UnspentOutput,
+    ConfirmationStatus, FailureProvenance, OnchainTxStatus, PaymentDirection, PaymentKind,
+    PaymentRecord, PaymentStatus, TransactionType, UnspentOutput,
 };
 use ldk_node::{
     BalanceDetails, ChannelDetails, Event, LightningBalance, Node, NodeError, OnchainSyncedTx,
@@ -530,6 +530,26 @@ pub(crate) async fn record_ln_send_pending(
         })
         .await?;
     Ok(())
+}
+
+/// Writes the failure of a retry that failed before its pending entry was written; `record` is
+/// read after that write.
+pub(crate) async fn reconcile_ln_send_retry(
+    activity: &ActivityStore,
+    payment_hash: PaymentHash,
+    amount: Msat,
+    record: Option<&PaymentRecord>,
+    now_secs: u64,
+) -> Result<(), ActivityStoreError> {
+    let Some(record) = record.filter(|record| record.details.status == PaymentStatus::Failed)
+    else {
+        return Ok(());
+    };
+    let reason = match record.failure {
+        Some(FailureProvenance::Recorded(reason)) => reason,
+        Some(FailureProvenance::Legacy) | None => None,
+    };
+    record_ln_send_failed(activity, payment_hash, Some(amount), reason, now_secs).await
 }
 
 pub(crate) fn is_terminal(record: &PaymentRecord) -> bool {
@@ -1605,7 +1625,8 @@ async fn handle_node_event_with_live(
                 .map_err(ActivityHookError::Node)?
             {
                 PaymentRecordLookup::Found(record) => {
-                    if record.details.status == PaymentStatus::Succeeded {
+                    // A retry that is in flight or settled makes this failure stale.
+                    if record.details.status != PaymentStatus::Failed {
                         return Ok(());
                     }
                     record.details.amount_msat.map(Msat)
@@ -2466,10 +2487,10 @@ pub(crate) fn join_live_entries(
                         PaymentStatus::Failed => {
                             *status = LnSendActivityStatus::Failed;
                             *failure = match record.failure {
-                                Some(ldk_node::payment::FailureProvenance::Recorded(reason)) => {
+                                Some(FailureProvenance::Recorded(reason)) => {
                                     Some(SendFailure::from(reason))
                                 }
-                                Some(ldk_node::payment::FailureProvenance::Legacy) | None => {
+                                Some(FailureProvenance::Legacy) | None => {
                                     Some(SendFailure::Unknown)
                                 }
                             };
@@ -3096,6 +3117,119 @@ mod tests {
                 Priced::Known(SignedMsat(-20_500))
             );
         });
+    }
+
+    #[test]
+    fn a_stale_payment_failure_leaves_an_in_flight_retry_pending() {
+        let (_, _, activity) = make_store();
+        let hash = PaymentHash([61; 32]);
+        let pid = PaymentId(hash.0);
+        let mut source = MockSource::default();
+        source.payment_records.insert(
+            pid,
+            Ok(Some(payment_record(
+                pid,
+                ln_send_kind(hash),
+                Some(20_000),
+                None,
+                PaymentDirection::Outbound,
+                PaymentStatus::Pending,
+            ))),
+        );
+        block_on(async {
+            wait_scan(&activity).await;
+            record_ln_send_pending(
+                &activity,
+                hash,
+                Msat(20_000),
+                LnSendPendingMode::Initial,
+                10,
+            )
+            .await
+            .unwrap();
+            handle_node_event_with(&activity, &source, &ln_send_failed_event(hash), 11)
+                .await
+                .unwrap();
+            let entry = activity
+                .read_entry(ActivityId::LnSend(hash))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(entry.status(), ActivityStatus::Pending);
+            assert!(!entry.finalized);
+            let live = activity.index_snapshot().await.live_count;
+            assert_eq!(live, 1);
+        });
+    }
+
+    #[test]
+    fn a_retry_that_failed_before_its_pending_write_is_reconciled_to_failed() {
+        let (_, _, activity) = make_store();
+        let hash = PaymentHash([62; 32]);
+        let pid = PaymentId(hash.0);
+        let mut failed = payment_record(
+            pid,
+            ln_send_kind(hash),
+            Some(20_000),
+            None,
+            PaymentDirection::Outbound,
+            PaymentStatus::Failed,
+        );
+        failed.failure = Some(FailureProvenance::Recorded(Some(
+            PaymentFailureReason::RouteNotFound,
+        )));
+        let mut source = MockSource::default();
+        source.payment_records.insert(pid, Ok(Some(failed.clone())));
+        block_on(async {
+            wait_scan(&activity).await;
+            handle_node_event_with(&activity, &source, &ln_send_failed_event(hash), 10)
+                .await
+                .unwrap();
+            record_ln_send_pending(
+                &activity,
+                hash,
+                Msat(20_000),
+                LnSendPendingMode::AllowRetryOfFailed,
+                11,
+            )
+            .await
+            .unwrap();
+            reconcile_ln_send_retry(&activity, hash, Msat(20_000), Some(&failed), 12)
+                .await
+                .unwrap();
+            let entry = activity
+                .read_entry(ActivityId::LnSend(hash))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                entry.kind,
+                ActivityKind::LnSend {
+                    amount: Msat(20_000),
+                    failure: Some(SendFailure::from(Some(PaymentFailureReason::RouteNotFound))),
+                    fee: None,
+                    payment_hash: hash,
+                    status: LnSendActivityStatus::Failed,
+                }
+            );
+        });
+    }
+
+    fn ln_send_kind(hash: PaymentHash) -> PaymentKind {
+        PaymentKind::Bolt11 {
+            hash,
+            preimage: None,
+            secret: None,
+            counterparty_skimmed_fee_msat: None,
+        }
+    }
+
+    fn ln_send_failed_event(hash: PaymentHash) -> Event {
+        Event::PaymentFailed {
+            payment_id: PaymentId(hash.0),
+            payment_hash: Some(hash),
+            reason: Some(PaymentFailureReason::RouteNotFound),
+        }
     }
 
     #[test]

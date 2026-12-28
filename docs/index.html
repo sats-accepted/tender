@@ -1727,7 +1727,7 @@ thawed or concurrent old instance can broadcast a revoked commitment before hitt
 or renewal (and even a takeover that later fails schema or freshness verification has already fenced
 the old node). SQLite durability (<code class="commit">b5fe1f1</code>),
 <code>inbound_payments_by_hash</code>, VSS server-epoch leasing, conditional per-key versions and
-rollback detection, and direct-send operation IDs (<a href="../specs/03-balance.md#boundaries">spec 03</a>)
+rollback detection, and direct-send operation IDs (<a href="../specs/03-balance.md#boundaries--constraints">spec 03</a>)
 require fork patches in LDK Node, <code>vss-client-ng</code> and <code>vss-server</code>.
 <strong>Rejected:</strong> offering a local filesystem store in the daemon (originally forced by
 <code>RUSTSEC-2026-0459</code> in <code class="commit">796c7dd</code>, which LDK Node's move to

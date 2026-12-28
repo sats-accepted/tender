@@ -239,10 +239,10 @@ state transitions and error semantics.
     negotiates. The replacement transaction or failure arrives on `/events`
     (`onchain_payment_confirming` with the new `txid`, or
     `onchain_payment_bump_failed`);
-  - a direct send by RBF of the transaction without shrinking recipient
-    outputs, persisting the prepared replacement before best-effort broadcast
-    and returning the updated payment (or the refreshed state if broadcast was
-    skipped because the send already resolved).
+  - a direct send by RBF of the transaction, keeping an output of exactly the
+    send's amount to its address, persisting the prepared replacement before
+    best-effort broadcast and returning the updated payment (or the refreshed
+    state if broadcast was skipped because the send already resolved).
 
   The rate must be one the replacement can carry: above the transaction's own
   rate and enough for the replacement rules (External evidence). Anything less
@@ -556,7 +556,7 @@ There are eight activity kinds, keyed by fixed-width lowercase hex identifiers:
 
 | Prefix | Kind | Source | Net delta (`msat`) |
 |---|---|---|---|
-| `lr_` | Lightning receive (`PaymentId`) | `PaymentReceived` | `+amount` |
+| `lr_` | Lightning receive (the claim's `claim_id`, or the `PaymentId` of an event queued without one) | `PaymentReceived` | `+amount` |
 | `ls_` | Lightning send (`PaymentHash`) | `Wallet::send` (pending, never downgrades `Settled`), `PaymentSuccessful`, `PaymentFailed` | `-(amount + fee)` when `Settled` with known fee. `0` when `Pending` or `Failed`. `Unknown` while `Settled` without fee until finalised, then `0` |
 | `od_` | On-chain deposit (`PaymentId`) | `OnchainWalletSynced` (`tx_type: None`, inbound). The authoritative `txid` always comes from `Node::payment_record(payment_id)`, never from `OnchainSyncedTx.txid` (a replaced transaction can emit an older txid under the same `PaymentId`) | `+amount` when `Confirmed` or `Unconfirmed` and still in `list_unspent()`. `0` when evicted or `Conflicted` |
 | `os_` | On-chain send (`OnchainSendId`) | `onchain_sends` creation, signing, RBF bump, and settlement | `-(amount + fee) + returned_to_wallet` when `Confirmed`, or `Confirming` while `is_canonical`. `0` when evicted (`!is_canonical`), `Negotiating`, `Failed`, or `Conflicted`. `Unknown` while `Confirmed` without amount/fee until finalised, then `0` |
@@ -1055,9 +1055,10 @@ earlier can already read the deposit and raise its `splice_in_held` or
 | The chain backend refuses LDK's fee bump of a closed channel's sweep: its relay policy asks for more than LDK's 253 sat/kW on top of the old fee, a fee spike raised its mempool minimum, or it counts the fee of an unconfirmed spend of the sweep's own output | Nothing changes in the balance: the closed channel's funds stay behind `uncounted` until a sweep confirms, as for any sweep. LDK records the replacement before broadcasting it and is never told of the refusal, so it rebroadcasts the replacement, not the original, at each new block, and bumps from the replacement's fee. LDK Node's own report names a refused replacement as the latest spend meanwhile (External evidence; Open questions) | The wallet's. The original or a replacement confirms and pays the wallet, and the sweeper then records that transaction as the spend |
 | Fees are high for what a closed channel's outputs are worth: an output, new or left behind when only part of its sweep confirmed, is worth no more than its own input fee, or a new batch of outputs cannot pay its fee and a non-dust output (known limitation) | The sweep waits for fees to fall, with no event and no log line, however long that takes. A new output is `closing` with no `unlock_height` meanwhile, and one left behind stays behind `uncounted`. While the wait is for a batch or an output left behind, LDK also rewrites its whole sweeper state every 30 s and tries one waiting output or batch per run, which can delay other sweeps by a run each (External evidence) | The wallet's, on chain in outputs only it can spend |
 | Fees rise while a sweep of several outputs is unconfirmed, past what some of them are worth (known limitation) | LDK bumps the whole batch, so the larger outputs pay for the smaller ones. Compared with sweeping the larger ones alone, the wallet loses the sum, over the smaller ones, of each one's input fee minus its value. Two things bound that: the sweep must still pay a non-dust output, and LDK Node caps every fee estimate at 2,000 sat/vB, a rate it does not expect to reach. None of the wallet's own fee limits covers a sweep (Open questions). The alternative, leaving the sweep at its old fee, would hold back the larger outputs' full value until fees fall (External evidence) | The wallet's, less the fee |
+| A prepared direct send or bump is replayed while one of its inputs is locked, as by a splice that has since taken the coin | LDK Node restores any missing payment record and reports the broadcast as skipped. The replay is retried at the next startup if the lock has cleared by then (known limitation: nothing retries it sooner) | The wallet's |
 | The daemon crashes during a direct send or direct bump after LDK Node signs and persists it, before Tender records `txid` (including between BDK changeset persist and `payments/` / `pending_payments/` write) | Reconciled at start through the durable operation ID. `txid` is appended, `broadcast_prepared_onchain_tx` re-applies any missing BDK/payment/tracker records and queues broadcast (restoring evicted-send protection and tip-change rebroadcast), and the send resumes in `confirming`. It is never marked `interrupted` or retried as a duplicate | The amount is the recipient's once the transaction confirms. The rest stays the wallet's |
 | LDK Node's `prepared_onchain_txs` record for an unrecorded direct send is corrupt | Startup repair, event loop and other-`id` duplicate scans log a warning and pass over it (leaving the send untouched and never marking it `failed`). `GET /onchain-payments/{id}` and same-`id` `POST` answer `500`. LDK Node may still rebroadcast the transaction if it had already been applied to BDK, and because the duplicate scan skips it, a new `id` to the same address and amount is not flagged | Custody unaffected. Sending under a new `id` while the corrupt record's transaction may confirm can pay twice |
-| A direct send is requested after any close while the closed channel is still unresolved (known limitation) | Refused with `503` (`channel-unusable`) while no channel is listed and `lightning_balances` is non-empty: through `to_self_delay` after a holder force-close, while any HTLC remains unresolved on the closed channel's monitor, or until 6 confirmations after a cooperative or counterparty close. Once outputs release to `OutputSweeper`, direct sends succeed even while `OutputSweeper` tracks confirmed sweeps for 4,038 blocks. If a used zero-conf channel closes and its funding never confirms, `ClaimableOnChannelClose` never clears, so direct sends stay refused until a new channel opens | The wallet's. Confirmed coins stay available to pay force-close anchor and HTLC claim fees |
+| A direct send or direct bump is requested after any close while the closed channel is still unresolved (known limitation) | Refused with `503` (`channel-unusable`) while no channel is listed and `lightning_balances` is non-empty. LDK Node checks its monitors again before it signs, which catches a close since the daemon looked (not one that lands after that check). The refusal lasts: through `to_self_delay` after a holder force-close, while any HTLC remains unresolved on the closed channel's monitor, or until 6 confirmations after a cooperative or counterparty close. Once outputs release to `OutputSweeper`, direct sends succeed even while `OutputSweeper` tracks confirmed sweeps for 4,038 blocks. If a used zero-conf channel closes and its funding never confirms, `ClaimableOnChannelClose` never clears, so direct sends stay refused until a new channel opens | The wallet's. Confirmed coins stay available to pay force-close anchor and HTLC claim fees |
 | Coins held over the fee limit | `fee_over_limit` in `pending` with the estimate and the limit, `splice_in_held` once per hold, and again after a restart, reaching a client only if it is subscribed when the first decision that holds the coins sends the event | The wallet's, on chain |
 | A send's resolved fee rate is over the limit, or its amount over the maximum | `422`, naming the estimate and limit, or the maximum. Nothing is recorded | Nothing moved |
 | A Lightning send over the limit LDK reports for the next HTLC | Its amount alone over the limit: `422` before it is tried, naming that limit. Its amount within it, but not with its routing-fee limit, and the node finding no route as it begins: `422` naming both limits, or `503` with no snapshot of the network | Nothing moved |
@@ -1397,11 +1398,11 @@ Checked 2026-12-25 at pinned fork `a56fe9d` (paths under `src/`).
   `ChannelManager::list_channels` returns open channels only (rust-lightning
   `ln/channelmanager.rs:4369-4371`, wrapped by `Node::list_channels` at
   `lib.rs:1516-1522`).
-- **Send and splice-out estimates** (checked 2026-12-28 at `13eb438`).
+- **Send and splice-out estimates** (checked 2026-12-29 at `95ef0a5`).
   `Node::estimate_splice_out` (`lib.rs:2958`) builds the max splice-out from one
   `ChannelDetails` snapshot and returns its amount and fee.
   `OnchainPayment::{estimate_send_fee, estimate_send_all}`
-  (`payment/onchain.rs:498, 526`; `wallet/mod.rs:2993, 3055`) each build a
+  (`payment/onchain.rs:502, 530`; `wallet/mod.rs:3061, 3076`) each build a
   temporary PSBT under one wallet lock, draining to a peeked change script so
   that no address is revealed. `estimate_send_fee` with `retain_reserves`
   refuses as `send_to_address` does when the spendable balance cannot cover the
@@ -1483,7 +1484,14 @@ Checked 2026-12-25 at pinned fork `a56fe9d` (paths under `src/`).
   after a fail-stop; `ensure_prepared_tx_applied` (`wallet/mod.rs:3378-3614`)
   restores missing/evicted sends, checks conflicts and missing parents,
   preserves original `PaymentId` on `BumpRbf`, and extends `conflicting_txids`.
-  `prepare_bump_fee_rbf` (`wallet/mod.rs:3816-4159`) enforces ownership,
+  At `95ef0a5` (checked 2026-12-29), `ensure_prepared_tx_applied`
+  (`wallet/mod.rs:3621`) does not broadcast a transaction with a locked input;
+  `prepare_send_to_address` and `prepare_bump_fee_rbf` (`:3904, 4094`) refuse
+  with `ChannelCloseUnresolved` when `ChannelLiveness::has_unresolved_close`
+  (`wallet/provenance.rs:565`, no open channel and a monitor with a claimable
+  balance) holds; and `prepare_bump_fee_rbf` takes the recipient's address and
+  amount, which the replaced transaction must already pay.
+  `prepare_bump_fee_rbf` enforces ownership,
   channel safety, no confirmed replaced tx, no in-view descendant or locked
   output, conflict with target, `FEERATE_FLOOR_SATS_PER_KW`, `u32` bounds,
   `old_fee_rate + FeeRate::BROADCAST_MIN`, anchor reserve, and BIP 125 Rules 3

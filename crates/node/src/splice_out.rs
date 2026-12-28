@@ -542,6 +542,8 @@ pub(crate) trait SpliceOutNode: Clone + Send + Sync + 'static {
         &self,
         op_id: OnchainOperationId,
         replaces_txids: Vec<Txid>,
+        recipient: &Address,
+        recipient_amount: Sat,
         fee_rate: FeeRate,
         min_confirmations: Option<u32>,
     ) -> Result<DirectBumpOutcome, NodeError>;
@@ -690,12 +692,16 @@ impl SpliceOutNode for LspNode {
         &self,
         op_id: OnchainOperationId,
         replaces_txids: Vec<Txid>,
+        recipient: &Address,
+        recipient_amount: Sat,
         fee_rate: FeeRate,
         min_confirmations: Option<u32>,
     ) -> Result<DirectBumpOutcome, NodeError> {
         self.node.onchain_payment().prepare_bump_fee_rbf(
             op_id,
             replaces_txids,
+            recipient,
+            recipient_amount.0,
             ldk_rate(fee_rate),
             min_confirmations,
         )
@@ -1478,6 +1484,19 @@ async fn finish_direct_bump_broadcast<N: SpliceOutNode>(
     signed.payment(id, view)
 }
 
+/// The txids of `send` that no splice round made, oldest first.
+fn direct_txids(send: &OnchainSend, view: &SendView) -> Vec<Txid> {
+    match &send.recorded {
+        Recorded::Signed(signed) => signed
+            .versions
+            .iter()
+            .map(|version| version.txid)
+            .filter(|txid| !view.splices.rounds.iter().any(|round| round.txid == *txid))
+            .collect(),
+        Recorded::Failed(_) | Recorded::Negotiating => Vec::new(),
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "holds the locked direct bump context across prepare, persist, and broadcast"
@@ -1505,23 +1524,15 @@ async fn bump_direct<N: SpliceOutNode>(
             BumpOnchainReason::CloseUnresolved,
         ));
     }
-    let replaces_txids: Vec<Txid> = match &send.recorded {
-        Recorded::Signed(signed) => signed
-            .versions
-            .iter()
-            .map(|version| version.txid)
-            .filter(|txid| !view.splices.rounds.iter().any(|round| round.txid == *txid))
-            .collect(),
-        Recorded::Failed(_) | Recorded::Negotiating => Vec::new(),
-    };
-    if replaces_txids.is_empty() {
+    let replaces_txids = direct_txids(&send, &view);
+    let Some(built) = send.attempt.built.filter(|_| !replaces_txids.is_empty()) else {
         return Err(BumpOnchainError::new(
             id,
             BumpOnchainReason::NotBumpable {
                 existing: Box::new(payment),
             },
         ));
-    }
+    };
     let version = send.next_direct_version;
     let next = version
         .checked_add(1)
@@ -1537,9 +1548,17 @@ async fn bump_direct<N: SpliceOutNode>(
         payment_id: PaymentId(id.0),
         version,
     };
+    let recipient = send.request.address.clone();
     let answer = blocking(&node, move |node| {
-        node.prepare_bump_direct(op_id, replaces_txids, checked_rate, Some(1))
-            .map_err(|source| (stopped(node, source), source))
+        node.prepare_bump_direct(
+            op_id,
+            replaces_txids,
+            &recipient,
+            built.amount,
+            checked_rate,
+            Some(1),
+        )
+        .map_err(|source| (stopped(node, source), source))
     })
     .await;
     let why = match answer {
@@ -1581,6 +1600,7 @@ async fn bump_direct<N: SpliceOutNode>(
                 BumpOnchainReason::FailStopped(stop),
             ));
         }
+        Ok(Err((None, NodeError::ChannelCloseUnresolved))) => BumpOnchainReason::CloseUnresolved,
         Ok(Err((None, NodeError::InsufficientFunds | NodeError::InvalidFeeRate))) => {
             BumpOnchainReason::InsufficientFunds { rate: fee_rate }
         }
@@ -2050,6 +2070,7 @@ pub(crate) mod tests {
         direct_broadcast_outcome: Option<PreparedBroadcastOutcome>,
         direct_bump_answer: DirectBumpAnswer,
         direct_bump_asked: Vec<(OnchainOperationId, Vec<Txid>, FeeRate, Option<u32>)>,
+        direct_bump_recipients: Vec<(Address, Sat)>,
         direct_confirm_on_broadcast: Option<Txid>,
         estimate: FeeRate,
         /// Told of a splice LDK is asked for, and waited for before it answers.
@@ -2103,6 +2124,7 @@ pub(crate) mod tests {
                     9, 50_000, 1_400, ESTIMATE,
                 )),
                 direct_bump_asked: Vec::new(),
+                direct_bump_recipients: Vec::new(),
                 direct_confirm_on_broadcast: None,
                 estimate: ESTIMATE,
                 gate: None,
@@ -2281,10 +2303,14 @@ pub(crate) mod tests {
             &self,
             op_id: OnchainOperationId,
             replaces_txids: Vec<Txid>,
+            recipient: &Address,
+            recipient_amount: Sat,
             fee_rate: FeeRate,
             min_confirmations: Option<u32>,
         ) -> Result<DirectBumpOutcome, NodeError> {
             let mut fake = self.fake();
+            fake.direct_bump_recipients
+                .push((recipient.clone(), recipient_amount));
             fake.direct_bump_asked
                 .push((op_id, replaces_txids, fee_rate, min_confirmations));
             match fake.direct_bump_answer {
@@ -4091,6 +4117,57 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn direct_send_the_node_refuses_for_an_unresolved_close_fails_and_can_be_repeated() {
+        let (_, kv) = store();
+        let node = FakeNode::direct(vec![coin(80_000, true, false)], 79_300);
+        node.set(|fake| {
+            fake.direct_answer = DirectAnswer::Refuses(NodeError::ChannelCloseUnresolved);
+        });
+
+        let err = block_on(make(&kv, &node, ID, request())).unwrap_err();
+        assert!(matches!(
+            err.reason(),
+            OnchainSendReason::Refused(Refused::CloseUnresolved)
+        ));
+        assert_eq!(err.kind(), ErrorKind::Transient);
+        assert_eq!(
+            read(&kv, ID).recorded,
+            Recorded::Failed(OnchainSendFailure::Refused)
+        );
+        assert_eq!(
+            node.fake().direct_broadcasts,
+            Vec::<OnchainOperationId>::new()
+        );
+
+        node.set(|fake| {
+            fake.direct_answer = DirectAnswer::Prepares(direct_prepared(13, 50_000, 700, ESTIMATE));
+        });
+        let payment = block_on(make(&kv, &node, ID, request())).unwrap();
+        assert!(matches!(payment.state, OnchainSendState::Signed(_)));
+    }
+
+    #[test]
+    fn bump_onchain_direct_the_node_refuses_for_an_unresolved_close_clears_pending() {
+        let (_, kv) = store();
+        let node = FakeNode::over(Ldk::default());
+        let seeded = seed_direct_confirming(&kv, 0, 1, 7);
+        node.set(|fake| {
+            fake.direct_bump_answer = DirectBumpAnswer::Refuses(NodeError::ChannelCloseUnresolved);
+        });
+
+        let err = bump(&kv, &node, ID, 10).unwrap_err();
+        assert!(matches!(err.reason(), BumpOnchainReason::CloseUnresolved));
+        assert_eq!(err.kind(), ErrorKind::Transient);
+        let stored = read(&kv, ID);
+        assert_eq!(stored.pending_direct_bump(), None);
+        assert_eq!(stored.recorded, seeded.recorded);
+        assert_eq!(
+            node.fake().direct_bump_recipients,
+            vec![(seeded.request.address, Sat(50_000))]
+        );
+    }
+
+    #[test]
     fn signed_unrecorded_direct_send_shows_confirming_and_reconciles_with_broadcast() {
         let memory = Arc::new(Memory::default());
         let kv = interleaved(&memory, 1);
@@ -4658,15 +4735,38 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn bump_onchain_direct_without_a_built_amount_is_not_bumpable() {
+        let (_, kv) = store();
+        let node = FakeNode::over(Ldk::default());
+        let mut unbuilt = seed_direct_confirming(&kv, 0, 1, 7);
+        unbuilt.attempt.built = None;
+        let held = block_on(kv.lock_onchain_send(ID, patience())).unwrap();
+        block_on(kv.write_onchain_send(&held, &unbuilt)).unwrap();
+        drop(held);
+
+        let err = bump(&kv, &node, ID, 10).unwrap_err();
+        assert!(matches!(
+            err.reason(),
+            BumpOnchainReason::NotBumpable { .. }
+        ));
+        assert_eq!(node.fake().direct_bump_asked, []);
+        assert_eq!(read(&kv, ID), unbuilt);
+    }
+
+    #[test]
     fn bump_onchain_direct_prepares_persists_broadcasts_and_handles_skip() {
         let (_, kv) = store();
         let mut events = kv.onchain_sends.attach_events();
         let node = FakeNode::over(Ldk::default());
-        seed_direct_confirming(&kv, 0, 1, 7);
+        let seeded = seed_direct_confirming(&kv, 0, 1, 7);
         let prepared = direct_prepared(9, 50_000, 1_400, FeeRate::from_sat_per_kwu(2_500));
         node.set(|fake| fake.direct_bump_answer = DirectBumpAnswer::Prepared(prepared));
 
         let after = bump(&kv, &node, ID, 10).unwrap();
+        assert_eq!(
+            node.fake().direct_bump_recipients,
+            vec![(seeded.request.address, Sat(50_000))]
+        );
         assert_eq!(
             after.state,
             OnchainSendState::Signed(SignedSend {

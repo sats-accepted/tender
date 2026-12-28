@@ -1622,6 +1622,7 @@ async fn handle_node_event_with_live(
             payment_id,
             payment_hash,
             amount_msat,
+            claim_id,
             ..
         } => {
             let fee = match read_payment_record_lenient(source, payment_id)
@@ -1636,7 +1637,7 @@ async fn handle_node_event_with_live(
             };
             record_ln_receive(
                 activity,
-                *payment_id,
+                claim_id.unwrap_or(*payment_id),
                 *payment_hash,
                 *amount_msat,
                 fee,
@@ -3673,6 +3674,7 @@ mod tests {
             payment_hash: hash,
             amount_msat: 25_000,
             custom_records: Vec::new(),
+            claim_id: None,
         };
         let corrupt_id = ActivityId::LnReceive(PaymentId([99; 32]));
         let raw_bad = vec![9, 9, 9];
@@ -4116,6 +4118,7 @@ mod tests {
             payment_hash: PaymentHash([71; 32]),
             amount_msat: 5_000,
             custom_records: Vec::new(),
+            claim_id: None,
         };
         let err = block_on(handle_node_event_with(
             &activity,
@@ -4128,6 +4131,34 @@ mod tests {
             err,
             ActivityHookError::Store(ActivityStoreError::Kv(KvError::Io { .. }))
         ));
+    }
+
+    #[test]
+    fn repeat_receives_sharing_a_payment_id_make_a_row_per_claim() {
+        let (memory, _, activity) = make_store();
+        let claims = [PaymentId([80; 32]), PaymentId([81; 32])];
+        block_on(async {
+            wait_scan(&activity).await;
+            for claim_id in claims {
+                let event = Event::PaymentReceived {
+                    payment_id: PaymentId([70; 32]),
+                    payment_hash: PaymentHash([71; 32]),
+                    amount_msat: 5_000,
+                    custom_records: Vec::new(),
+                    claim_id: Some(claim_id),
+                };
+                handle_node_event_with(&activity, &MockSource::default(), &event, 100)
+                    .await
+                    .unwrap();
+            }
+            let mut rows = memory.list(PRIMARY, ACTIVITY_SECONDARY).unwrap();
+            rows.retain(|key| key.starts_with("lr_"));
+            rows.sort_unstable();
+            assert_eq!(
+                rows,
+                claims.map(|claim| ActivityId::LnReceive(claim).to_string())
+            );
+        });
     }
 
     #[test]

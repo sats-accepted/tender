@@ -1654,6 +1654,7 @@ mod tests {
                 payment_hash: inv_hash,
                 amount_msat: 50_000_000,
                 custom_records: Vec::new(),
+                claim_id: None,
             },
             Event::PaymentFailed {
                 payment_id: PaymentId([3; 32]),
@@ -2625,6 +2626,7 @@ mod tests {
             payment_hash: PaymentHash([0xbb; 32]),
             amount_msat: 5_000,
             custom_records: Vec::new(),
+            claim_id: None,
         };
 
         let replay_acked = std::cell::Cell::new(false);

@@ -717,7 +717,7 @@ checked on the date in External evidence.
   and disconnects as acceptor on `splice_init` while a splice is pending. LDK
   defaults `reject_inbound_splices` to true
   (`lightning/src/util/config.rs:1152` at `d7a9806`), and LDK Node sets it to
-  false (`src/config.rs:669` at `13eb438`). Both open and splice funding
+  false (`src/config.rs:669` at `95ef0a5`). Both open and splice funding
   transactions are version 2 (`lightning/src/ln/interactivetxs.rs:323` at
   `d7a9806`; LDK Node `create_funding_transaction`, `src/wallet/mod.rs:1919`
   at `0fc5565`, using `bdk_wallet` 3.2.0 default), whereas zero-fee
@@ -840,8 +840,8 @@ checked on the date in External evidence.
 
 - **Current fork pins** (`github.com/amackillop/ldk-node` and
   `github.com/amackillop/ldk-server`, both branch `wallet-0.3`; checked
-  2026-12-28):
-  - **Wallet LDK Node (`13eb438`, on rust-lightning `b050555cf`)**: based on
+  2026-12-29):
+  - **Wallet LDK Node (`95ef0a5`, on rust-lightning `b050555cf`)**: based on
     upstream main past `09dc294` plus `ldk-node#1231` (v0.3.0-rc5),
     `ldk-node#1050` (serialised `EventQueue`), and optional `aws-lc-rs` rustls
     provider (`23d1c3b`, spec 01). Carries wallet-only patches
@@ -868,6 +868,10 @@ checked on the date in External evidence.
     and splice/on-chain APIs (`splice_in_with_inputs`, `Event::SpliceDiscarded`
     variant 249, `splice_request_pending`, `splice_out_rounds`,
     `bump_splice_out_fee`, `input_owners` lock accounting and rebuild,
+    prepared-replay refusal of locked inputs, ordered completion of
+    interrupted on-chain syncs, `ChannelCloseUnresolved` on prepared sends and
+    bumps, a pinned bump recipient, amount and fee-rate bounds,
+    `Event::PaymentReceived`'s `claim_id` (fork TLV `1_000_001`),
     broadcast-time splice application and `self_role` provenance,
     `prepared_onchain_txs` namespace and prepare/broadcast/RBF APIs,
     `ChannelClosed` extra fields, `tx_wallet_delta`, sweeper prevouts in
@@ -1150,7 +1154,7 @@ checked on the date in External evidence.
   commitment feerate would bring back the disagreement this spec rejects.
   Settled by an LDK Node hook that refuses an inbound channel by type, or a
   check once the channel exists and what the wallet does on a mismatch.
-- **Leaving the forks.** The wallet runs the fork's LDK Node `13eb438` on
+- **Leaving the forks.** The wallet runs the fork's LDK Node `95ef0a5` on
   rust-lightning `b050555cf` and the LSP its `8902f23` on rust-lightning
   `8653ce2e1` (both on branch `wallet-0.3`), through LDK Server `3c4a656`. The
   wallet also takes esplora-client, bdk_esplora and
@@ -1196,7 +1200,12 @@ checked on the date in External evidence.
     `SqliteStore` lazy removals, reporting failed splices only after save,
     single-request splice-out round signing, `Node::inbound_payment_by_hash`
     and its pre-`claim_funds` barrier, `Node::inbound_payments_by_hash` and
-    `InboundPaymentBatchItem`, `Error::CorruptPaymentRecord` on
+    `InboundPaymentBatchItem`, `Event::PaymentReceived`'s `claim_id`, refusing
+    locked inputs on prepared replay, ordered and abort-safe completion of
+    on-chain syncs (with settled entries removed only once persisted and
+    unreadable pending sends never evicted), `Error::ChannelCloseUnresolved`,
+    the pinned recipient on `prepare_bump_fee_rbf`, the send amount and
+    fee-rate bounds, `Error::CorruptPaymentRecord` on
     `payment_record` and `inbound_payment_by_hash`, `Event::ChannelClosed`'s
     `last_local_balance_msat` and `channel_funding_txo`,
     `OnchainSyncedTx::payment_id`, `OnchainPayment::tx_wallet_delta`, sweeper

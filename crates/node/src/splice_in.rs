@@ -2511,6 +2511,7 @@ pub(crate) mod tests {
                 payment_hash: PaymentHash([4; 32]),
                 amount_msat: 1_000,
                 custom_records: Vec::new(),
+                claim_id: None,
             },
             Event::SpliceDiscarded {
                 channel_id,

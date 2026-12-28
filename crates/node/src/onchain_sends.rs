@@ -514,6 +514,10 @@ async fn make_direct<N: SpliceOutNode>(
                 OnchainSendReason::FailStopped(stop),
             ));
         }
+        Ok(Err((None, NodeError::ChannelCloseUnresolved))) => (
+            Some(EndedAttempt::Direct(OnchainSendFailure::Refused)),
+            OnchainSendReason::Refused(onchain_send::Refused::CloseUnresolved),
+        ),
         Ok(Err((None, source))) => (
             Some(EndedAttempt::Direct(OnchainSendFailure::Refused)),
             OnchainSendReason::DirectRefused {

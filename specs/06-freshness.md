@@ -3,87 +3,71 @@
 ## Motivation
 
 Snapshot consistency and freshness are separate properties. A consistent
-snapshot guarantees that the keys inside it agree with each other. It does not
-guarantee that it is the latest state the node persisted. A Lightning node that
-starts on a stale snapshot (from a rolled-back remote VSS database or an older
-local backup) risks broadcasting a revoked commitment and losing the channel
-balance under BOLT 5.
+snapshot guarantees that the keys inside it agree with each other, not that it
+is the latest state the node persisted. A Lightning node that starts on a stale
+snapshot (from a rolled-back remote VSS database or an older local backup)
+risks broadcasting a revoked commitment and losing the channel balance under
+BOLT 5.
 
 At `cc477bc`, LDK Node's `VssStore` seals `-1` as the version into every
 encrypted blob (`vss_schema_version` included), sends `version = -1` and
 `global_version = None`, resets its in-process counter `next_version = 1` on
 every boot, and discards the authenticated `PlaintextBlob.version` on read
-(Evidence). The authenticated blob carries no freshness signal at all.
+(External evidence). The authenticated blob carries no freshness signal at all.
 
 Running VSS with no local storage (a serverless host or stateless
 microcontroller) is a first-class default. It trusts the VSS server for
 freshness as well as availability (spec 00, What the defaults trust). Under
 "Trust is a setting", the library fixes `VssStore` to use real conditional
-per-key versions, sealed blob versions, and an authenticated manifest.
-`VssStore` omits `global_version` so unrelated non-money writes stay
-concurrent. The library also offers an opt-in durable, failure-atomic `FreshnessCell` trait for hosts with small
-local non-volatile storage (non-volatile key-value storage on a
-microcontroller, app storage on mobile, or a file on disk) to detect server
-rollback locally.
+per-key versions, sealed blob versions, and an authenticated manifest, omitting
+`global_version` so unrelated non-money writes stay concurrent. It also offers
+an opt-in durable, failure-atomic `FreshnessCell` trait for hosts with small
+local non-volatile storage (microcontroller NVS, mobile app storage, or a file
+on disk) to detect server rollback locally.
 
-### Choices and rejected alternatives
-
-**Cell-less stateless VSS as default, opt-in `FreshnessCell` with 50-byte
-lineage-bound state + bounded authenticated `vss_freshness_manifest`, omitting
-`PutObjectRequest.global_version`.** These are the rejected alternatives for
-versioning, cell contents, write order and scope:
+Rejected:
 
 - **Sending `PutObjectRequest.global_version` on every write (or on money-state
-  writes alone)**: sending `global_version` on every `PutObjectRequest` forces
-  a single client-side global write lock across all keys. That lock serializes
-  channel updates behind periodic non-money writes such as `bdk_wallet` and
-  `network_graph`. Upstream `vss-server` only updates `GLOBAL_VERSION_KEY` when
-  `request.global_version` is `Some(g)` (Evidence), so `None` writes do not
-  touch `GLOBAL_VERSION_KEY` or conflict with money-only `Some(g)` writes.
-  However, sending `global_version` on money-state writes alone is redundant.
-  `vss_freshness_manifest`'s conditional per-key `KeyValue.version` (co-written
-  atomically in the same `PutObjectRequest` under the money-state freshness
-  lock) already serializes every money-state write and advances a sealed
-  monotonic `freshness_seq`. `GLOBAL_VERSION_KEY` is an unauthenticated server
-  integer that adds an extra `vss_db` row write with no extra security.
-  Omitting `global_version` (`None`) preserves all rollback, substitution,
-  lineage, and fencing guarantees while keeping unrelated non-money writes
-  concurrent. Those guarantees come from `lease_epoch` + `vss_key_fences`
-  (spec 05), conditional per-key `KeyValue.version` sealed into
-  `PlaintextBlob.version`, and the atomic lineage-chained
-  `vss_freshness_manifest`.
-
+  writes alone)**: on every write, it forces a single client-side global write
+  lock that serialises channel updates behind periodic non-money writes
+  (`bdk_wallet`, `network_graph`). Upstream `vss-server` updates
+  `GLOBAL_VERSION_KEY` only when `request.global_version` is `Some(g)`
+  (External evidence), so `None` writes do not conflict with `Some(g)` writes.
+  On money-state writes alone, it is redundant: `vss_freshness_manifest`'s
+  conditional per-key `KeyValue.version` (co-written atomically under the
+  money-state freshness lock) already serialises money-state writes and
+  advances a sealed monotonic `freshness_seq`, whereas `GLOBAL_VERSION_KEY` is
+  an unauthenticated server integer that adds an extra `vss_db` row write with
+  no extra security.
 - **Bare `lease_epoch` in the cell**: stays constant throughout a session, so
   it misses every same-session rollback.
 - **Bare `global_version` in the cell (without an authenticated manifest)**:
   `ListKeyVersionsResponse.global_version` is an unauthenticated server integer
-  (Evidence) that a rolling-back server can forge. Real per-key versions sealed
-  into each blob do not stop that forgery. The server can keep any single recent
-  non-channel key (`network_graph`, `scorer`, `bdk_wallet`, or
-  `tender/invoices/<h>`) at the latest `global_version` while it rolls back
-  `{ChannelManager, ChannelMonitor, ChannelMonitorUpdate}` together to an
-  earlier consistent pair. That rollback passes `global_version >= cell`, every
-  per-key `PlaintextBlob.version == GetObjectResponse.value.version`, and LDK's
-  `ChannelManager`-vs-`ChannelMonitor` check (Evidence). Sending
-  `global_version` on all writes also causes non-money writes to advance
-  `global_version` between money-state writes, which breaks single-step lineage
-  checks.
+  (External evidence) that a rolling-back server can forge. Even with sealed
+  per-key versions, the server can keep any single recent non-channel key
+  (`network_graph`, `scorer`, `bdk_wallet`, or `tender/invoices/<h>`) at the
+  latest `global_version` while rolling back `{ChannelManager, ChannelMonitor,
+  ChannelMonitorUpdate}` together to an earlier consistent pair, passing
+  `global_version >= cell`, per-key `PlaintextBlob.version ==
+  GetObjectResponse.value.version`, and LDK's `ChannelManager`-vs-`ChannelMonitor`
+  check (External evidence). Non-money writes advancing `global_version` also
+  break single-step lineage checks.
 - **Bare counters `(lease_epoch, freshness_seq)` without lineage binding**:
-  cannot distinguish divergent authenticated histories that share a counter
-  after a fork or reset, and silently accepts an unseen intermediate snapshot
-  from another device's session.
-- **Bare `ChannelManager` hash in the cell**: a hash is unordered, so a crash
-  between VSS ack and cell write leaves the store ahead with a different hash.
-  That bricks start as a false rollback. It also misses rolled-back
-  `ChannelMonitor`s and `tender` records.
+  cannot distinguish divergent authenticated histories sharing a counter after
+  a fork or reset, and silently accepts an unseen intermediate snapshot from
+  another device's session.
+- **Bare `ChannelManager` hash in the cell**: unordered, so a crash between VSS
+  ack and cell write leaves the store ahead with a different hash, bricking
+  start as a false rollback; also misses rolled-back `ChannelMonitor`s and
+  `tender` records.
 - **Per-monitor `update_id` map in the cell**: grows with channel count, misses
   `ChannelManager` and `tender` rollbacks, and misses rollback of a full
   `ChannelMonitor` rewrite at the same `update_id` (chain-sync rewrites).
 - **Monotonic counter in the cell without an authenticated manifest**: checks
-  only `max(key_version) >= cell`. A server can keep one recent key high while
-  it rolls back a `ChannelMonitor` or deletes a `ChannelMonitorUpdate`.
+  only `max(key_version) >= cell`, letting a server keep one recent key high
+  while rolling back a `ChannelMonitor` or deleting a `ChannelMonitorUpdate`.
 - **Writing the cell before VSS acknowledges**: a crash or reset between the
-  two leaves the cell ahead of the server. That creates a false rollback that
+  two leaves the cell ahead of the server, creating a false rollback that
   blocks start. Writing after VSS acknowledges and before returning `Ok(())` to
   LDK avoids false rollbacks and leaves at most one unacknowledged write
   unrecorded.
@@ -91,47 +75,46 @@ versioning, cell contents, write order and scope:
   and `scorer` periodically even though RGS rebuilds them. Counting non-money
   writes adds flash wear and page-erase stalls on a microcontroller.
 
-## Behavior
+## Behaviour
 
 ### Default stateless mode and its hard limit
 
 - Running VSS without a `FreshnessCell` is the default, first-class VSS mode.
-  With real conditional versions and `vss_freshness_manifest` (below), a
-  cell-less client catches a server pairing an older ciphertext with a newer
-  key version and detects inconsistent channel snapshots. It **cannot** detect
-  a consistent whole-store rollback by the VSS server (or an operator restoring
-  an older backup). It trusts the VSS server for freshness as well as
-  availability (spec 00, What the defaults trust).
-- **Hard limit without a cell**: suppose the node reconnects to an honest LSP
-  that still has the channel. BOLT 2 `channel_reestablish` with
+  With real conditional versions and `vss_freshness_manifest`, a cell-less
+  client catches a server pairing an older ciphertext with a newer key version
+  and detects inconsistent channel snapshots. It **cannot** detect a consistent
+  whole-store rollback by the VSS server (or an operator restoring an older
+  backup). It trusts the VSS server for freshness as well as availability
+  (spec 00, What the defaults trust).
+- **Hard limit without a cell**: when reconnecting to an honest LSP that still
+  has the channel, BOLT 2 `channel_reestablish` with
   `next_remote_commitment_number` above ours and valid
   `your_last_per_commitment_secret` makes LDK halt via `panic_on_stale_state`
-  before broadcasting a revoked commitment. That halt leaves the honest LSP to
-  force-close to static `to_remote` (Evidence). Funds remain at stake in three
-  cases:
+  before broadcasting a revoked commitment, leaving the honest LSP to
+  force-close to static `to_remote` (External evidence). Funds remain at stake
+  in three cases:
   1. `Node::start` runs `initialize_wallets` chain sync *before* peers connect
-     (Evidence), so a stale `ChannelMonitor` can queue a revoked holder
-     commitment before `channel_reestablish` arrives, for a sent HTLC past its
-     expiry or a claimed received one near it (spec 00, Failure Modes).
-     Confirmed coins send it at once. Without any confirmed coins, it is saved
-     with the monitor, across restarts, and a later deposit sends it if the
-     channel's funding is still unspent by then. An honest LSP that the node
-     reaches closes on the latest state first. The later-deposit case therefore
-     takes an LSP that is unreachable, holds its close back or cannot get it
-     confirmed. The channel balance is lost once the revoked commitment
-     confirms.
+     (External evidence), so a stale `ChannelMonitor` can queue a revoked
+     holder commitment before `channel_reestablish` arrives, for a sent HTLC
+     past its expiry or a claimed received one near it (spec 00, Failure
+     modes). Confirmed coins send it at once. Without confirmed coins, it is
+     saved with the monitor across restarts, and a later deposit sends it if
+     the funding is still unspent. An honest LSP that the node reaches closes
+     on the latest state first, so the later-deposit case takes an LSP that is
+     unreachable, holds its close back, or cannot get it confirmed. The channel
+     balance is lost once the revoked commitment confirms.
   2. An LSP colluding with the VSS operator can withhold honest
      `channel_reestablish`, induce a revoked broadcast, and sweep the channel
      balance under BOLT 5.
-  3. An honest LSP that has already closed the channel no longer knows it, and
-     answers the wallet's `channel_reestablish` with an invalid one (Evidence).
-     The wallet closes on that. Unless it has seen a spend of the funding
-     confirm, it queues its own commitment, which is revoked if the store is
-     stale, with no payment near its expiry. Confirmed coins send it at once,
-     and without any it waits as in 1. A wallet restarted after halting on the
-     LSP's proof comes here if the LSP has closed in between. So a host never
-     starts from an old copy, and after such a halt does not start a wallet
-     with coins on chain until the LSP's close has confirmed.
+  3. An honest LSP that has already closed the channel no longer knows it and
+     answers `channel_reestablish` with an invalid one (External evidence). The
+     wallet closes on that. Unless it has seen a spend of the funding confirm,
+     it queues its own commitment, which is revoked if the store is stale, with
+     no payment near expiry. Confirmed coins send it at once; without any it
+     waits as in 1. A wallet restarted after halting on the LSP's proof hits
+     this if the LSP closed in between. A host must therefore never start from
+     an old copy, and after such a halt must not start a wallet with coins on
+     chain until the LSP's close has confirmed.
 - Restoring any historical backup (local or remote) to resume an active channel
   is forbidden unless verified to be the exact latest persisted state.
 
@@ -139,41 +122,39 @@ versioning, cell contents, write order and scope:
 
 - In the same LDK Node fork step as the lease-epoch client (spec 05),
   `VssStore` replaces per-key `version = -1` with real conditional per-key
-  versions. It keeps `global_version = None` so unrelated non-money writes run
-  concurrently:
+  versions while keeping `global_version = None` so unrelated non-money writes
+  run concurrently:
   - on open, `VssStore` caches per-key versions from startup reads and manifest
     lookups. For any other key mutated later with no cached version, `VssStore`
     queries `ListKeyVersions(key_prefix = obfuscated_key, page_size = 1)` once
     (zero value bytes; `0` if absent, else `v`) instead of scanning the store
     at startup;
   - every `PutObjectRequest` sends `global_version: None` and conditional
-    per-key `KeyValue.version` (`0` for create, `v` for update/delete). It omits
-    already-absent keys from `delete_items` because VSS conditional
-    `delete_items` returns `CONFLICT_EXCEPTION` on missing keys (Evidence).
-    Every `DeleteObjectRequest` sends conditional per-key `version`;
+    per-key `KeyValue.version` (`0` for create, `v` for update/delete),
+    omitting already-absent keys from `delete_items` because VSS conditional
+    `delete_items` returns `CONFLICT_EXCEPTION` on missing keys (External
+    evidence). Every `DeleteObjectRequest` sends conditional per-key `version`;
   - after a successful write, `VssStore` increments that key's cached version
     (`v + 1`). After any successful delete (`DeleteObjectRequest` or
     `PutObjectRequest.delete_items`), `VssStore` invalidates the cached per-key
-    version to **absent**. It never increments the version after a delete, so
-    the next create sends `version = 0`;
+    version to **absent** (never incrementing), so the next create sends
+    `version = 0`;
   - every write seals the written per-key version (`expected_version + 1 >= 1`)
     into `StorableBuilder::build` (`PlaintextBlob.version`, authenticated under
     `data_encryption_key` and `V1` AAD). Every read checks
     `deconstruct(...).1 == GetObjectResponse.value.version` (`>= 1`), failing
     closed on mismatch.
-- **Why rollback and substitution guarantees hold without `global_version`**:
+- **Guarantees held without `global_version`**:
   1. old-blob / current-version substitution on a key is caught by
      `PlaintextBlob.version == GetObjectResponse.value.version` (`>= 1`),
-     subject to the untracked-key recreate-to-version-1 limit below
-     (manifest-tracked keys are immune via `content_sha256`);
+     subject to the untracked-key recreate limit below (manifest-tracked keys
+     are immune via `content_sha256`);
   2. cross-key / selective channel-state rollback is caught by
-     `vss_freshness_manifest`'s per-key `(version: u64, content_sha256)` (for
-     manifest-tracked keys; unbounded historical `tender` and prepared
-     direct-send records carry the residual noted under Coverage vs residual);
+     `vss_freshness_manifest`'s per-key `(version: u64, content_sha256)`
+     (subject to the unbounded-record residual under Coverage vs residual);
   3. whole-store rollback and divergent lineage (with `FreshnessCell`) are
      caught by `FreshnessMark(lease_epoch, freshness_seq, lineage_hash)`
-     against `vss_freshness_manifest` (`global_version`, by contrast, was an
-     unauthenticated server integer);
+     against `vss_freshness_manifest`;
   4. stale-writer fencing is enforced server-side by `lease_epoch` and
      `vss_key_fences` (spec 05) plus conditional per-key `KeyValue.version`.
 - **Unconditional rejection of `-1` and untracked-key recreate limit**:
@@ -181,17 +162,17 @@ versioning, cell contents, write order and scope:
     rejected unconditionally on every key of every store. Pre-manifest `V1`
     stores written by unpatched LDK Node are never adopted in-place (below).
   - Deleting and recreating an untracked (non-manifest) key resets its VSS
-    `vss_db.version` to `1` (Evidence), so an older `version = 1` ciphertext
-    from an earlier incarnation of that same untracked key still authenticates
-    `1`. Manifest-tracked keys are immune via `content_sha256`.
+    `vss_db.version` to `1` (External evidence), so an older `version = 1`
+    ciphertext from an earlier incarnation of that untracked key still
+    authenticates `1`. Manifest-tracked keys are immune via `content_sha256`.
 
 ### Authenticated manifest and money-state scope
 
 - `VssStore` maintains internal key `"" / "" / vss_freshness_manifest` on both
   cell-less and cell-equipped hosts. The key is obfuscated with `V1` AAD like
   `vss_schema_version`, written with its own conditional `KeyValue.version`
-  sealed into `PlaintextBlob.version`, and excluded from `KVStore::list`,
-  `MigratableKVStore::list_all_keys` and empty/V0 detection. It costs zero
+  sealed into `PlaintextBlob.version`, excluded from `KVStore::list`,
+  `MigratableKVStore::list_all_keys` and empty/V0 detection, and costs zero
   extra HTTP round-trips (one extra item in the same `PutObjectRequest`). It
   holds:
   - `format_version: u8` (`1`), `lease_epoch: u64`, `freshness_seq: u64`
@@ -205,12 +186,12 @@ versioning, cell contents, write order and scope:
     `(version: u64, monitor_sha256: [u8; 32], superseded_through: u64,
     pending_updates: [(update_id: u64, version: u64, content_sha256: [u8;
     32])])` (all `version >= 1`), bounded by live channels times
-    `PERSISTER_MAX_PENDING_UPDATES` (`100` in LDK Node, Evidence);
+    `PERSISTER_MAX_PENDING_UPDATES` (`100` in LDK Node, External evidence);
   - `tender_schema` and `tender_migration`, each `Option<(version: u64,
     content_sha256: [u8; 32])>` (`version >= 1`) for `tender / "" /
     {schema_version, migration}`.
 - **Money-state scope**: only three write classes (and non-lazy removals of
-  existing keys within those classes) advance `freshness_seq`, co-write
+  existing keys within them) advance `freshness_seq`, co-write
   `vss_freshness_manifest` atomically inside the same fenced `PutObjectRequest`
   (using `delete_items` for non-lazy removals of existing money-state keys),
   and update `FreshnessCell`:
@@ -223,33 +204,34 @@ versioning, cell contents, write order and scope:
      (spec 03, Records and restarts).
 - **Superseded monitor updates**:
   `MonitorUpdatingPersisterAsync::update_persisted_channel` invokes incremental
-  `monitor_updates` writes inside `async move` on poll, while it invokes full
-  `monitors` writes synchronously (Evidence). A late-polled incremental update
-  can therefore arrive after a full monitor write. On every full
+  `monitor_updates` writes inside `async move` on poll, while invoking full
+  `monitors` writes synchronously (External evidence), so a late-polled
+  incremental update can arrive after a full monitor write. On every full
   `monitors / "" / <m>` write, `VssStore` extracts the monitor's actual
-  `latest_update_id` high-water mark (Evidence), sets `<m>.superseded_through =
-  max(<m>.superseded_through, latest_update_id)`, and prunes `<m>.pending_updates`
-  with `update_id <= superseded_through`. Any incremental `monitor_updates /
-  <m> / <u_i>` that arrives under the write lock with `u_i <= superseded_through`
-  is excluded from `pending_updates`, so LDK's `lazy: true` cleanup never
-  leaves a dangling entry that blocks restart. At the next build, LDK
-  non-lazily removes what a lost lazy removal left under an archived monitor
-  (spec 05, Evidence). Those removals bypass the manifest and `FreshnessCell`.
+  `latest_update_id` high-water mark (External evidence), sets
+  `<m>.superseded_through = max(<m>.superseded_through, latest_update_id)`, and
+  prunes `<m>.pending_updates` with `update_id <= superseded_through`. Any
+  incremental `monitor_updates / <m> / <u_i>` arriving under the write lock
+  with `u_i <= superseded_through` is excluded from `pending_updates`, so LDK's
+  `lazy: true` cleanup never leaves a dangling entry that blocks restart. At
+  the next build, LDK non-lazily removes what a lost lazy removal left under an
+  archived monitor (spec 05, External evidence); those removals bypass the
+  manifest and `FreshnessCell`.
 - Non-money periodic or rebuildable keys (`network_graph`, `scorer`,
   `node_metrics`, `external_pathfinding_scores_cache`, `peers`, `events`,
   `payments`, `pending_payments`, `bdk_wallet`, archived monitors) and their
-  removals (both `lazy: true` and `lazy: false`) bypass
-  `vss_freshness_manifest` and `FreshnessCell`.
+  removals (`lazy: true` and `lazy: false`) bypass `vss_freshness_manifest` and
+  `FreshnessCell`.
 - **Coverage vs residual**: `FreshnessCell` catches whole-store rollback after
   any money-state write. The manifest's per-key `(version: u64,
   content_sha256)` catches selective rollback, substitution or deletion of
   `"" / manager`, any live `monitors / "" / <m>`, any non-superseded
   `monitor_updates / <m> / <u_i>`, or `tender / "" / {schema_version,
-  migration}`. One residual limitation remains (spec 03 and spec 04, Failure
-  Modes): selective rollback or deletion of an individual unbounded historical
-  `tender` record (`onchain_payments/<id>`, `invoices/<h>`,
-  `open_invoices/<h>`, `sends/<h>`, `splice_ins/<id>`) or prepared direct-send
-  record while `vss_freshness_manifest` stays intact.
+  migration}`. Residual (spec 03 and spec 04, Failure modes): selective
+  rollback or deletion of an individual unbounded historical `tender` record
+  (`onchain_payments/<id>`, `invoices/<h>`, `open_invoices/<h>`, `sends/<h>`,
+  `splice_ins/<id>`) or prepared direct-send record while
+  `vss_freshness_manifest` stays intact.
 
 ### Opt-in `FreshnessCell`, write order and write classes
 
@@ -257,22 +239,21 @@ versioning, cell contents, write order and scope:
   - `read(&self, key: StoreIdentity) -> Result<Option<FreshnessCellState>, FreshnessCellError>`
   - `write(&self, key: StoreIdentity, state: FreshnessCellState) -> Result<(), FreshnessCellError>`
 - **Failure-atomicity and durability contract**: `write` must be both
-  **failure-atomic** (a crash, reset or power loss during `write` leaves either
-  the complete previous `FreshnessCellState` or the complete new
-  `FreshnessCellState`, never torn/corrupt bytes) and **durable on return**
-  (survives crash, reset or power loss once `Ok(())` returns). Examples: a
-  CRC-checked / wear-leveled non-volatile key-value partition on a
-  microcontroller, durable app storage on mobile, or
+  **failure-atomic** (crash, reset or power loss during `write` leaves either
+  the complete previous or complete new `FreshnessCellState`, never torn or
+  corrupt bytes) and **durable on return** (survives crash, reset or power loss
+  once `Ok(())` returns). Examples: a CRC-checked / wear-levelled non-volatile
+  key-value partition on a microcontroller, durable app storage on mobile, or
   `<data_dir>/<network>/freshness.cell` (mode `0600`, temp file + `sync_all` +
   atomic `rename` + parent-dir `sync_all`) on the daemon.
 - **Keying (`StoreIdentity`)**: `SHA-256("tender-vss-store-identity-v1" ||
-  canonical_vss_url || "\0" || store_id)` (normalizing scheme, host, port and
+  canonical_vss_url || "\0" || store_id)` (normalising scheme, host, port and
   path, trimming trailing slashes; `store_id` from spec 05), so a new server
   URL, network or mnemonic gets a fresh cell key and never reads as a rollback.
 - **Contents (`FreshnessCellState`, fixed 50 bytes)**: `format_version: u8`
   (`1`), `handoff_state: u8` (`Active` or `HandedOff`), and `FreshnessMark {
   lease_epoch: u64, freshness_seq: u64, lineage_hash: [u8; 32] }`.
-- **Write order and serialization**: `VssStore` preserves synchronous call
+- **Write order and serialisation**: `VssStore` preserves synchronous call
   order per target key across both `PutObjectRequest` and `DeleteObjectRequest`
   (including `lazy: true`, spec 04, Contract #4; spec 05).
   - Unrelated non-money `PutObjectRequest`s (`network_graph`, `scorer`,
@@ -283,7 +264,7 @@ versioning, cell contents, write order and scope:
     `RenewLease`.
   - `lazy: true` removals, money-state cleanups among them, run one at a time
     on a client of their own (spec 05).
-  - Only money-state writes and money-state non-lazy removes serialize under
+  - Only money-state writes and money-state non-lazy removes serialise under
     the **money-state freshness lock**, so `vss_freshness_manifest`'s
     `key_seq`, `freshness_seq`, and conditional per-key `version`s advance in
     strict commit order while preserving synchronous per-key call order. On
@@ -308,93 +289,90 @@ versioning, cell contents, write order and scope:
       `Err(io::Error)` without acknowledging the write (halting LDK on
       monitor/manager failure and failing the API call on `tender/*`);
     - because `cell.write` is failure-atomic, recovery re-reads the cell and
-      handles either complete state cleanly. If the cell stayed at `cur_seq`,
+      handles either complete state cleanly: if the cell stayed at `cur_seq`,
       startup accepts either uncommitted VSS (`cur_seq`, exact `lineage_hash`
       match) or committed VSS (`new_seq`, direct descendant `prev_lineage_hash
-      == cell.lineage_hash`). If the cell landed at `new_seq`, startup sees an
+      == cell.lineage_hash`); if the cell landed at `new_seq`, startup sees an
       exact `lineage_hash` match against committed VSS at `new_seq`.
 - **Crash between VSS ack and `cell.write` completion** (impact by write
   class): if the server kept `new_seq`, startup catches the cell up to
   `new_seq` and resumes. An adversarial server can instead roll back *only*
   that single unacknowledged write to `cur_seq` (exact match on
-  `cell.lineage_hash`). The impact then is:
+  `cell.lineage_hash`). Impact by class:
   1. **`ChannelMonitor` / `ChannelMonitorUpdate`**: LDK withholds dependent
      messages (`revoke_and_ack`, preimage release, funding broadcast) until
      `ChainMonitor::channel_monitor_updated` runs after `KVStore::write`
-     returns `Ok(())` (Evidence). Rolling back that unacknowledged update is
-     harmless. Once `Ok(())` returns, the cell already holds `new_seq`.
+     returns `Ok(())` (External evidence). Rolling back that unacknowledged
+     update is harmless; once `Ok(())` returns, the cell already holds
+     `new_seq`.
   2. **`ChannelManager`**: LDK does not gate peer messages on manager
      persistence, and `lightning-background-processor` flushes deferred
      `ChainMonitor` updates only *after* `kv_store.write("manager")` returns
-     `Ok(())` (Evidence). No queued monitor update from that cycle was flushed.
-     If an earlier monitor update is ahead of the rolled-back manager,
+     `Ok(())` (External evidence). No queued monitor update from that cycle was
+     flushed. If an earlier monitor update is ahead of the rolled-back manager,
      `ChannelManager::read` force-closes using the latest `ChannelMonitor`
-     (`ClosureReason::OutdatedChannelManager`, Evidence), which costs
+     (`ClosureReason::OutdatedChannelManager`, External evidence), costing
      force-close fees rather than a revoked commitment.
   3. **Wallet records (`tender/*`) and prepared direct-send records**: for
      unsigned intents, invoice creation and failure records, Tender awaits
      `KVStore::write` before signing or replying, so rolling back an
      unacknowledged write loses at most an unreturned invoice/failure record or
      unsigned intent. Appending `(txid, fee, rate)` to `onchain_payments/<id>`
-     is different: it happens after LDK Node already signed a direct send,
-     direct bump or splice-out (spec 03, Records and restarts), so the signed
-     tx already exists before Tender's append. Recovering that unacknowledged
+     happens after LDK Node already signed a direct send, direct bump or
+     splice-out (spec 03, Records and restarts), so recovering an unacknowledged
      append relies on startup reconciliation from LDK Node's durable
      prepared-transaction record or pending splice, depending on that record's
      freshness. Whole-store rollback of prepared records is caught via
-     `freshness_seq`. Selective-key loss of an individual
+     `freshness_seq`; selective-key loss of an individual
      `onchain_payments/<id>` or prepared record remains a payment-safety risk
-     (spec 03 Failure Modes).
+     (spec 03, Failure modes).
 
 ### Pre-build verification, pinned consumption, handoff and migration
 
 - **Pre-build verification and pinned snapshot (no TOCTOU)**:
   `Builder::build_with_store` reads `ChannelMonitor`s, `ChannelMonitorUpdate`s
-  and `ChannelManager` during build, before `Node::start` (Evidence). Freshness
-  verification therefore runs inside `VssStore` setup **before
-  `Builder::build_with_store`**. During verification, `VssStore` reads
-  `vss_freshness_manifest` and every manifest-tracked key and namespace
-  (`"" / manager`, `list("monitors", "")`, each live `monitors / "" / <m>`,
-  each `list("monitor_updates", <m>)` and required `monitor_updates / <m> /
-  <u_i>`, `tender / "" / {schema_version, migration}`), checks every
-  authenticated `(PlaintextBlob.version, SHA-256(plaintext))` and exact
-  presence/absence and key sets, and **pins the verified snapshot (plaintexts,
-  absences and listed key sets) in memory**. A lost lazy removal leaves its
-  key behind (spec 05), so a listed `monitor_updates / <m>` key at or below
-  `<m>.superseded_through` is no mismatch: LDK does not apply it.
-  `Builder::build_with_store` and Tender's schema check consume their `read`
-  and `list` results directly from that pinned snapshot. Any subsequent live
-  read of a tracked key checks `(PlaintextBlob.version, SHA-256(plaintext))`
-  and presence/absence against the live in-memory manifest, failing closed on
-  contradiction.
+  and `ChannelManager` during build, before `Node::start` (External evidence).
+  Freshness verification therefore runs inside `VssStore` setup **before
+  `Builder::build_with_store`**. `VssStore` reads `vss_freshness_manifest` and
+  every manifest-tracked key and namespace (`"" / manager`,
+  `list("monitors", "")`, each live `monitors / "" / <m>`, each
+  `list("monitor_updates", <m>)` and required `monitor_updates / <m> / <u_i>`,
+  `tender / "" / {schema_version, migration}`), checks every authenticated
+  `(PlaintextBlob.version, SHA-256(plaintext))` and exact presence/absence and
+  key sets, and **pins the verified snapshot (plaintexts, absences and listed
+  key sets) in memory**. A lost lazy removal leaves its key behind (spec 05),
+  so a listed `monitor_updates / <m>` key at or below `<m>.superseded_through`
+  is no mismatch: LDK does not apply it. `Builder::build_with_store` and
+  Tender's schema check consume `read` and `list` directly from that pinned
+  snapshot. Any subsequent live read of a tracked key checks
+  `(PlaintextBlob.version, SHA-256(plaintext))` and presence/absence against
+  the live in-memory manifest, failing closed on contradiction.
 - **Empty-store bootstrap (`initialized == false`, spec 05)**: in one fenced
   `PutObjectRequest` with `global_version = None` and `key_seq = 1` on both
   keys, `VssStore` writes `vss_schema_version = V1` (`KeyValue.version = 0`,
-  sealing `1`) and the initial `vss_freshness_manifest`. The manifest has
-  `lease_epoch = E_new` (the acquired `E_new`, not a literal `1`),
-  `freshness_seq = 1`, `prev_lineage_hash = [0; 32]`, and
-  `KeyValue.version = 0`, sealing `1`. `VssStore` then pins the empty snapshot
-  and writes `Active(FreshnessMark(E_new, 1, lineage_hash))` to
-  `FreshnessCell` if one is attached.
-- **Missing manifest refusal (`StartError::MissingFreshnessManifest`)**: this
-  applies to any non-empty `V1` store (`vss_schema_version == V1` present)
-  where `vss_freshness_manifest` is absent, such as a store written by an
-  unpatched LDK Node, or a store whose manifest was deleted. `VssStore` cleanly
-  releases the VSS lease (quiescent, spec 05), leaves any `FreshnessCell`
-  untouched, and refuses startup with `StartError::MissingFreshnessManifest`.
-  It never adopts pre-manifest `V1` stores in-place, and
-  `FreshnessStartMode::ResetCell` never bypasses the refusal. `store_id`
-  derives deterministically from the seed and network (spec 05), so
-  `--init-vss` cannot pick a new `store_id` on the same server. Recovery is
-  seed-only (spec 02): stop any running instance, wipe that
+  sealing `1`) and the initial `vss_freshness_manifest` (`lease_epoch = E_new`,
+  the acquired epoch rather than literal `1`; `freshness_seq = 1`;
+  `prev_lineage_hash = [0; 32]`; `KeyValue.version = 0`, sealing `1`), pins the
+  empty snapshot, and writes `Active(FreshnessMark(E_new, 1, lineage_hash))` to
+  `FreshnessCell` if attached.
+- **Missing manifest refusal (`StartError::MissingFreshnessManifest`)**: for
+  any non-empty `V1` store (`vss_schema_version == V1` present) where
+  `vss_freshness_manifest` is absent (e.g. written by unpatched LDK Node or
+  deleted manifest), `VssStore` cleanly releases the VSS lease (quiescent,
+  spec 05), leaves any `FreshnessCell` untouched, and refuses startup with
+  `StartError::MissingFreshnessManifest`. Pre-manifest `V1` stores are never
+  adopted in-place, and `FreshnessStartMode::ResetCell` never bypasses this
+  refusal. Because `store_id` derives deterministically from seed and network
+  (spec 05), `--init-vss` cannot pick a new `store_id` on the same server.
+  Recovery is seed-only (spec 02): stop any running instance, wipe that
   `(user_token, store_id)`'s rows server-side (`vss_db`, `vss_store_leases`,
   `vss_key_fences`), and start with `--init-vss` /
   `VssStartMode::InitializeEmpty` (plus confirmed `--reset-freshness-cell` /
   `FreshnessStartMode::ResetCell` if a populated `FreshnessCell` is attached
   for that `(vss_url, store_id)`).
-- **Startup check with a populated `FreshnessCell`**: when a `FreshnessCell` is
-  attached, startup reads `cell.read(id)` **before any VSS network contact
-  (including `GetLease`)**. Any read or decode error refuses immediately with
+- **Startup check with a populated `FreshnessCell`**: when attached, startup
+  reads `cell.read(id)` **before any VSS network contact (including
+  `GetLease`)**. Any read or decode error refuses immediately with
   `StartError::FreshnessCellFailed`, never falling back to unchecked start:
   1. before `AcquireLease` (spec 05), refuse immediately with
      `StartError::FreshnessMismatch` without acquiring a lease if cell state is
@@ -441,22 +419,19 @@ versioning, cell contents, write order and scope:
        manifest.lineage_hash)` to VSS (`global_version = None`), and durably
        write `Active(E_new, manifest.freshness_seq + 1, new_lineage)` to
        `FreshnessCell` before `Builder::build_with_store`.
-- **Startup manifest advance without a cell (existing `V1` store)**: this
-  applies to a stateless start with no `FreshnessCell` against an existing `V1`
-  store. After `AcquireLease` yields `E_new` and `vss_schema_version == V1`
-  passes (before `Builder::build_with_store`), `VssStore` does the following:
-  - reads `vss_freshness_manifest` (refusing with `MissingFreshnessManifest` if
-    absent, releasing the lease cleanly);
-  - verifies internal manifest-to-key consistency by recomputing
-    `lineage_hash` and verifying every manifest-tracked key's `(version: u64,
-    content_sha256)` (`>= 1`, matching `GetObjectResponse.value.version`) or
-    pinned absence. It refuses with `FreshnessMismatch` and releases the lease
-    cleanly on corruption or substitution;
-  - pins the verified snapshot and seeds cached per-key versions;
-  - conditionally commits the advanced manifest `(E_new,
-    manifest.freshness_seq + 1, prev = manifest.lineage_hash)` to VSS
-    (`global_version = None`) so `freshness_seq` and `lineage_hash` remain
-    continuous across cell-less and cell-equipped sessions.
+- **Startup manifest advance without a cell (existing `V1` store)**: after
+  `AcquireLease` yields `E_new` and `vss_schema_version == V1` passes (before
+  `Builder::build_with_store`), `VssStore` reads `vss_freshness_manifest`
+  (refusing with `MissingFreshnessManifest` and releasing the lease cleanly if
+  absent), verifies internal manifest-to-key consistency by recomputing
+  `lineage_hash` and checking every tracked key's `(version: u64,
+  content_sha256)` (`>= 1`, matching `GetObjectResponse.value.version`) or
+  pinned absence (refusing with `FreshnessMismatch` and releasing the lease
+  cleanly on corruption or substitution), pins the verified snapshot, seeds
+  cached per-key versions, and conditionally commits `(E_new,
+  manifest.freshness_seq + 1, prev = manifest.lineage_hash)` to VSS
+  (`global_version = None`) so `freshness_seq` and `lineage_hash` stay
+  continuous across cell-less and cell-equipped sessions.
 - **Multi-device handoff scope**: a `FreshnessCell` protects only its own
   observed lineage:
   - **Deliberate handoff from A to B**: before starting B, A durably marks its
@@ -465,26 +440,26 @@ versioning, cell contents, write order and scope:
     either B's latest `FreshnessMark` is imported into A's cell over a trusted
     channel (**protected handoff**, zero freshness trust across devices) or
     gated `FreshnessStartMode::ResetCell` is confirmed.
-  - **Unmarked superseded device**: suppose A stopped without marking
-    `HandedOff` and B later took over (e.g., `--force-takeover`). A has no
-    independent record of B's session. A dishonest VSS server can replay A's
-    exact last checkpoint `(E_A, seq_A, H_A)` or B's first startup advance
-    `(E_B, seq_A + 1, H_{A+1})` with a matching `GetLease` response, and **A
-    will pass silently without warning**. A then boots stale channel state with
-    the channel balance at risk under BOLT 5. Never power an unmarked
-    superseded device back on without transferring the current device's
-    `FreshnessMark` or wiping the old device.
+  - **Unmarked superseded device**: if A stopped without marking `HandedOff`
+    and B later took over (e.g. `--force-takeover`), A has no independent
+    record of B's session. A dishonest VSS server can replay A's exact last
+    checkpoint `(E_A, seq_A, H_A)` or B's first startup advance `(E_B,
+    seq_A + 1, H_{A+1})` with a matching `GetLease` response, and **A will pass
+    silently without warning**, booting stale channel state with the channel
+    balance at risk under BOLT 5. Never power an unmarked superseded device
+    back on without transferring the current device's `FreshnessMark` or wiping
+    the old device.
 - **Fresh device, mnemonic restore, or erased cell**: when `cell.read(id)`
-  returns `Ok(None)`, the device **trusts the VSS server once** on that start.
-  It reads `vss_freshness_manifest` (refusing with `MissingFreshnessManifest`
+  returns `Ok(None)`, the device **trusts the VSS server once** on that start:
+  it reads `vss_freshness_manifest` (refusing with `MissingFreshnessManifest`
   if absent), verifies manifest-to-key consistency, pins the verified snapshot,
   advances the manifest to `(E_new, seq + 1)`, and seeds the cell before
   `Builder::build_with_store`.
 - **Server migration and gated override (`FreshnessStartMode::ResetCell`)**:
-  startup refuses with `StartError::FreshnessMismatch` in these cases: a
-  same-URL server migration that resets `lease_epoch` or `freshness_seq`, a
-  `HandedOff` cell without checkpoint transfer, or deliberate `--init-vss` onto
-  the same `(vss_url, store_id)` with a populated cell. Bypassing requires
+  startup refuses with `StartError::FreshnessMismatch` on a same-URL server
+  migration that resets `lease_epoch` or `freshness_seq`, a `HandedOff` cell
+  without checkpoint transfer, or deliberate `--init-vss` onto the same
+  `(vss_url, store_id)` with a populated cell. Bypassing requires
   `FreshnessStartMode::ResetCell` (`--reset-freshness-cell` on the daemon)
   **gated on explicit interactive/physical user confirmation** (on a dedicated
   device, confirmation on its own screen; never an automatic retry, sticky
@@ -495,16 +470,24 @@ versioning, cell contents, write order and scope:
     manifest-bearing `V1` store (still refusing a missing manifest with
     `MissingFreshnessManifest`, or running empty-store bootstrap when combined
     with `--init-vss` on an empty store);
-  - pins the verified snapshot;
-  - advances or initializes the manifest in VSS;
-  - durably reseeds `FreshnessCell` to `Active(FreshnessMark(E_new, new_seq,
-    new_lineage))` before `Builder::build_with_store`.
+  - pins the verified snapshot, advances or initialises the manifest in VSS,
+    and durably reseeds `FreshnessCell` to `Active(FreshnessMark(E_new,
+    new_seq, new_lineage))` before `Builder::build_with_store`.
 
   Never override a cell onto stale channel state. On genuine rollback, restore
   the true latest VSS state or wipe the store server-side and run `--init-vss`
   for seed-only recovery (spec 02).
 
-## Boundaries
+## Failure modes
+
+| Failure | What the user sees | Who holds the funds |
+|---|---|---|
+| Existing non-empty `V1` VSS store has no `vss_freshness_manifest` (e.g. written by unpatched LDK Node, or manifest deleted) | Refused at start (`StartError::MissingFreshnessManifest`) before `Builder::build_with_store` and `Node::start`, releasing the VSS lease cleanly and leaving any `FreshnessCell` untouched. Never adopted in-place and never bypassed by `ResetCell`. Because `store_id` derives from the seed and network (spec 05), recovery is seed-only: stop any running instance, wipe the store's rows server-side for `(user_token, store_id)`, then start with `--init-vss` (plus confirmed `--reset-freshness-cell` if a populated cell is attached) | Unaffected while refused (nothing moved). Once wiped for seed-only recovery (spec 02): on-chain funds are the wallet's. Channel balance becomes the wallet's once an honest LSP answers zero-commitment `channel_reestablish` by force-closing to static `to_remote` (unswept until static-output scanning lands, spec 02, Open questions). Pending HTLCs at the loss are not recovered, and spec 02's LSP trust applies |
+| VSS server rolls back store (whole-store or selective channel-key rollback), serves divergent lineage, or a server migration / `HandedOff` cell / unseen multi-device session diverges from a populated `FreshnessCell` | Refused (`StartError::FreshnessMismatch`, naming cell state/checkpoint, store checkpoint, and any mismatched key) before `Builder::build_with_store` and `Node::start`, releasing VSS lease cleanly and leaving cell untouched. Genuine rollback: restore true latest VSS state or wipe the store server-side and run `--init-vss` for seed-only recovery (spec 02), never override onto stale state. Deliberate handoff (`HandedOff`): import current device's `FreshnessMark` over a trusted channel, or confirm gated `FreshnessStartMode::ResetCell` / `--reset-freshness-cell` (retaining VSS freshness trust for unseen session). **Unmarked superseded device**: if old device stopped without `HandedOff`, a dishonest VSS server can replay its exact checkpoint or successor's startup `seq + 1` with matching `GetLease`, passing silently without warning. Verified server migration / deliberate `--init-vss` reset: gated `ResetCell`. Residuals: selective rollback of an individual unbounded `tender/*` or prepared direct-send record while manifest stays intact, and deleted-and-recreated `version = 1` substitution on untracked keys | Unaffected for channel state within cell's observed lineage. If an unmarked superseded device restarts against a dishonest replay, or if `ResetCell` is confirmed onto stale state or an intermediate unseen snapshot, broadcasting a revoked commitment lets the LSP claim the channel balance under BOLT 5. Selective loss of `onchain_payments/<id>` or a prepared record risks duplicate on-chain sends (spec 03) |
+| VSS server rolls back store on a stateless host (no `FreshnessCell`, or fresh/erased cell on first start), or user restores a stale local backup over an active channel | Node loads stale channel state silently. On reconnect to an honest LSP that still has the channel, `channel_reestablish` triggers `panic_on_stale_state` unless `initialize_wallets` queues a revoked holder commitment first (spec 00, Failure modes). An LSP that has closed the channel sends an invalid `channel_reestablish`, on which the wallet queues a revoked holder commitment. Confirmed coins send that one at once; with none it stays queued across restarts until a deposit pays for it or the LSP's own close confirms. A colluding LSP can withhold `channel_reestablish` and induce a revoked broadcast | At risk: if a revoked commitment is broadcast (offline/startup HTLC timeout before reconnect, a deposit that pays for one queued then before the LSP's close confirms, a reconnect after the LSP closed and before that close confirms, or colluding LSP + VSS operator), LSP claims the entire channel balance under BOLT 5. If honest LSP triggers `panic_on_stale_state` first, awaits LSP force-close to static `to_remote` (spec 02) |
+| `FreshnessCell` fails to read, decode, or write failure-atomically and durably, or a money-state `PutObjectRequest` commit is ambiguous/cancelled | On start: refused (`StartError::FreshnessCellFailed`), never falling back to unchecked start. At runtime: `VssStore` never reuses `freshness_seq` or `key_seq` for different content, freezes the money-state freshness gate, and returns `Err(io::Error)` without acknowledging (halting LDK on monitor/manager failure and failing API call on `tender/*`). On recovery, re-reading the failure-atomic cell handles both complete states: with old state (`cur_seq`), VSS is either an exact match or the `new_seq` direct descendant and the cell catches up to `new_seq` before any `new_seq + 1` remote advance; with new state (`new_seq`), VSS is an exact match | Unaffected while stopped, within `to_self_delay`. If cell is erased and recreated empty, next start trusts VSS server once |
+
+## Boundaries & constraints
 
 This spec owns VSS rollback detection, conditional per-key `KeyValue.version`,
 sealed `PlaintextBlob.version` verification, `vss_freshness_manifest`,
@@ -521,38 +504,14 @@ It does not own:
 - Seed-only recovery when a store is genuinely lost or stale (spec 02).
 - Prepared direct-send reconciliation semantics (spec 03).
 
-This spec requires the following LDK Node fork patch, delivered in the same
-fork step as spec 05's lease-epoch client and offered upstream:
-- **`VssStore`**:
-  - conditional per-key `KeyValue.version` (lazy per-key `ListKeyVersions`
-    lookup on first uncached mutation, cache invalidation to absent on delete,
-    `global_version = None` so unrelated non-money writes run concurrently
-    under per-key locks outside `RenewLease`);
-  - sealing the written per-key version into `StorableBuilder::build` and
-    verifying `deconstruct(...).1 == GetObjectResponse.value.version` (`>= 1`,
-    rejecting `<= 0` unconditionally) on read;
-  - atomic lineage-chained `vss_freshness_manifest` with `(version: u64,
-    content_sha256)`, serialized under a money-state freshness lock (including
-    actual `latest_update_id` high-water marks that exclude late superseded
-    `monitor_updates`, and LDK Node's prepared direct-send records);
-  - money-state freshness-gate freezing on ambiguous commit or cancellation;
-  - pre-build verification that refuses missing manifests with
-    `MissingFreshnessManifest` and pins snapshot consumption (no TOCTOU);
-  - `n + 1` cell catch-up before `n + 2`;
-  - optional failure-atomic `FreshnessCell` integration with `HandedOff`
-    marking.
+This spec requires an LDK Node fork patch implementing the `VssStore` rules
+under Behaviour (conditional per-key versions, sealed blob versions, atomic
+`vss_freshness_manifest`, money-state freshness-gate freezing, pre-build
+verification with pinned snapshot consumption, `n + 1` cell catch-up, and
+optional `FreshnessCell` / `HandedOff` integration), delivered in the same fork
+step as spec 05's lease-epoch client and offered upstream.
 
-## Failure Modes
-
-| Failure | What the user sees | Who holds the funds |
-|---|---|---|
-| Existing non-empty `V1` VSS store has no `vss_freshness_manifest` (e.g., written by an unpatched LDK Node, or manifest deleted) | Refused at start (`StartError::MissingFreshnessManifest`) before `Builder::build_with_store` and `Node::start`, releasing the VSS lease cleanly and leaving any `FreshnessCell` untouched. Never adopted in-place and never bypassed by `ResetCell`. Because `store_id` derives from the seed and network (spec 05), recovery is seed-only: stop any running instance, wipe the store's rows server-side for `(user_token, store_id)`, then start with `--init-vss` (plus confirmed `--reset-freshness-cell` if a populated cell is attached) | Unaffected while refused (nothing moved). Once wiped for seed-only recovery (spec 02): on-chain funds are the wallet's. Channel balance becomes the wallet's once an honest LSP answers zero-commitment `channel_reestablish` by force-closing to static `to_remote` (unswept until static-output scanning lands, spec 02 Open Questions). Pending HTLCs at the loss are not recovered, and spec 02's LSP trust applies |
-| VSS server rolls back store (whole-store or selective channel-key rollback), serves divergent lineage, or a server migration / `HandedOff` cell / unseen multi-device session diverges from a populated `FreshnessCell` | Refused (`StartError::FreshnessMismatch`, naming cell state/checkpoint, store checkpoint, and any mismatched key) before `Builder::build_with_store` and `Node::start`, releasing VSS lease cleanly and leaving cell untouched. Genuine rollback: restore true latest VSS state or wipe the store server-side and run `--init-vss` for seed-only recovery (spec 02), never override onto stale state. Deliberate handoff (marked `HandedOff`): import current device's `FreshnessMark` over a trusted channel, or confirm gated `FreshnessStartMode::ResetCell` / `--reset-freshness-cell` (retaining VSS freshness trust for unseen session). **Unmarked superseded device**: if old device stopped without `HandedOff`, a dishonest VSS server can replay its exact checkpoint or successor's startup `seq + 1` with matching `GetLease`, passing silently without warning. Verified server migration / deliberate `--init-vss` reset: gated `ResetCell`. Residuals: selective rollback of an individual unbounded `tender/*` or prepared direct-send record while manifest stays intact, and deleted-and-recreated `version = 1` substitution on untracked keys | Unaffected for channel state within cell's observed lineage. If an unmarked superseded device restarts against a dishonest replay, or if `ResetCell` is confirmed onto stale state or an intermediate unseen snapshot, broadcasting a revoked commitment lets the LSP claim the channel balance under BOLT 5. Selective loss of `onchain_payments/<id>` or a prepared record risks duplicate on-chain sends (spec 03) |
-| VSS server rolls back store on a stateless host (no `FreshnessCell`, or fresh/erased cell on first start), or user restores a stale local backup over an active channel | Node loads stale channel state silently. On reconnect to an honest LSP that still has the channel, `channel_reestablish` triggers `panic_on_stale_state` unless `initialize_wallets` queues a revoked holder commitment first (spec 00, Failure Modes). An LSP that has closed the channel sends an invalid `channel_reestablish`, on which the wallet queues a revoked holder commitment. Confirmed coins send that one at once. With none it stays queued, across restarts, until a deposit pays for it or the LSP's own close confirms. A colluding LSP can withhold `channel_reestablish` and induce a revoked broadcast | At risk: if a revoked commitment is broadcast (offline/startup HTLC timeout before reconnect, a deposit that pays for one queued then before the LSP's close confirms, a reconnect after the LSP closed and before that close confirms, or colluding LSP + VSS operator), LSP claims the entire channel balance under BOLT 5. If honest LSP triggers `panic_on_stale_state` first, awaits LSP force-close to static `to_remote` (spec 02) |
-| `FreshnessCell` fails to read, decode, or write failure-atomically and durably, or a money-state `PutObjectRequest` commit is ambiguous/cancelled | On start: refused (`StartError::FreshnessCellFailed`), never falling back to unchecked start. At runtime: `VssStore` never reuses `freshness_seq` or `key_seq` for different content, freezes the money-state freshness gate, and returns `Err(io::Error)` without acknowledging (halting LDK on monitor/manager failure and failing API call on `tender/*`). On recovery, re-reading the failure-atomic cell cleanly handles both possible states. With the complete old state (`cur_seq`), VSS is either an exact match or the `new_seq` direct descendant, and the cell catches up to `new_seq` before any `new_seq + 1` remote advance. With the complete new state (`new_seq`), VSS is an exact match | Unaffected while stopped, within `to_self_delay`. If cell is erased and recreated empty, next start trusts VSS server once |
-
-## Constraints
-
+Constraints:
 - Running VSS without a `FreshnessCell` is the default stateless VSS mode. It
   trusts the VSS server for freshness (no rollback) as well as availability.
   The channel balance is at stake if a rolled-back state broadcasts a revoked
@@ -568,89 +527,88 @@ fork step as spec 05's lease-epoch client and offered upstream:
 - Restoring a historical backup to resume an active channel is forbidden unless
   verified latest.
 
-## Evidence
+## External evidence
 
-Read on 2026-12-18: LDK Node fork `cc477bc` (branch `wallet-0.3`),
-rust-lightning fork `8653ce2e1` (pinned by `cc477bc`), `vss-server`
-`406370659b56dda44cf7c69faf6a0fb7582a731b`, and `vss-client-ng` 0.6.0 (git
-`b8dc43ef`).
+### LDK Node
 
-- **LDK Node `VssStore` blob versioning and `vss-client-ng` protos**:
-  - `cc477bc` `src/io/vss_store.rs`: `next_version` (`:94-97, 108, 187-206`)
-    resets to `1` on boot and only serializes in-process per-key locks
+- Checked 2026-12-18 at fork `cc477bc` (branch `wallet-0.3`):
+  - `src/io/vss_store.rs`: `next_version` (`:94-97, 108, 187-206`) resets to
+    `1` on boot and only serialises in-process per-key locks
     (`execute_locked_write`, `:752-779`), never reaching the server or blob.
     `write_internal` (`:584, 589`) and `determine_and_write_schema_version`
     (`:911-914`) pass `vss_version = -1` into `StorableBuilder::build`.
-    `read_internal` (`:567`) keeps `deconstruct(...).0`, discarding the
-    authenticated `PlaintextBlob.version`.
-  - `vss-client-ng` 0.6.0 `src/util/storable_builder.rs:46-98` authenticates
-    `PlaintextBlob { value, version }` under ChaCha20-Poly1305 with `aad`.
-    In `src/types.rs:48-169, 236-250, 326-333`:
-    `PutObjectRequest.global_version` enforces store-wide conditional writes.
-    `KeyValue.version` enforces per-key conditional writes/deletes
-    (`delete_items` fails with `CONFLICT_EXCEPTION` on absent keys,
-    `:123-126`). `DeleteObjectRequest` has no `global_version`.
-    `ListKeyVersionsResponse` returns `global_version` on page 1 read before
-    key-versions (`:238-239`). `PlaintextBlob.version` is for client version
-    integrity (`:330-332`).
-  - `vss-server` `406370659b56dda44cf7c69faf6a0fb7582a731b`
-    `impls/src/postgres_store.rs:391-437, 489-520, 567-616`: `version = -1`
-    resets `vss_db.version` to `1`, deleting and recreating a key (`version =
-    0`) also starts at `version = 1`, and `PutObject` appends
-    `GLOBAL_VERSION_KEY` only when `request.global_version` is `Some(g)`
-    (`:577-588`), so `global_version = None` writes neither increment nor
-    conflict on `GLOBAL_VERSION_KEY`.
-- **Stale-state detection, startup chain sync and LDK persistence classes**:
-  - `rust-lightning` `8653ce2e1` `lightning/src/ln/channel.rs:11097-11111,
-    11146-11160`: `channel_reestablish` with `msg.next_remote_commitment_number
-    > our_commitment_transaction` and valid `your_last_per_commitment_secret`
-    calls `panic_on_stale_state`. LDK Node `cc477bc` `src/lib.rs:468-480` runs
-    `chain_source.initialize_wallets` *before* peers connect, so a stale
-    `ChannelMonitor` with an expired HTLC can broadcast via
-    `should_broadcast_holder_commitment_txn` (`channelmonitor.rs:6039-6052,
-    6481-6544`) before `channel_reestablish` arrives, and a colluding LSP can
-    withhold honest `channel_reestablish`.
-  - `ChannelMonitor` / `ChannelMonitorUpdate` gating:
-    `lightning/src/ln/channelmanager.rs:2840-2843, 11388-11395, 13521, 14735`
-    and `lightning/src/chain/chainmonitor.rs:106-120, 144-197, 807-848`
-    withhold dependent messages (`revoke_and_ack`, preimage release, funding
-    broadcast) until `ChainMonitor::channel_monitor_updated` completes after
+    `read_internal` (`:567`) keeps `deconstruct(...).0`, discarding
+    `PlaintextBlob.version`.
+  - `src/lib.rs:468-480`: `Node::start` runs `chain_source.initialize_wallets`
+    before peers connect.
+  - `src/builder.rs:124, 2125-2144, 2218-2223`:
+    `PERSISTER_MAX_PENDING_UPDATES = 100`; `Builder::build` loads
+    `ChannelMonitor`s, `ChannelMonitorUpdate`s and `ChannelManager` before
+    `Node::start`.
+
+### rust-lightning
+
+- Checked 2026-12-18 at fork `8653ce2e1` (pinned by LDK Node `cc477bc`):
+  - `lightning/src/ln/channel.rs:11097-11111, 11146-11160`:
+    `channel_reestablish` with `msg.next_remote_commitment_number >
+    our_commitment_transaction` and valid `your_last_per_commitment_secret`
+    calls `panic_on_stale_state`. A stale `ChannelMonitor` with an expired HTLC
+    can broadcast via `should_broadcast_holder_commitment_txn`
+    (`lightning/src/chain/channelmonitor.rs:6039-6052, 6481-6544`) before
+    `channel_reestablish` arrives, and a colluding LSP can withhold honest
+    `channel_reestablish`.
+  - `lightning/src/ln/channelmanager.rs:2840-2843, 11388-11395, 13521, 14735`
+    and `lightning/src/chain/chainmonitor.rs:106-120, 144-197, 807-848`:
+    dependent messages (`revoke_and_ack`, preimage release, funding broadcast)
+    are withheld until `ChainMonitor::channel_monitor_updated` completes after
     persistence succeeds.
-  - `ChannelManager` persistence and stale-manager load:
-    `lightning/src/ln/channelmanager.rs:2840-2848, 20292-20332, 20717-20734`
-    and `lightning-background-processor/src/lib.rs:1133-1150` persist
-    `ChannelManager` out-of-band before flushing deferred `ChainMonitor`
-    updates. A stale `ChannelManager` behind `ChannelMonitor` triggers
+  - `lightning/src/ln/channelmanager.rs:2840-2848, 20292-20332, 20717-20734`
+    and `lightning-background-processor/src/lib.rs:1133-1150`: `ChannelManager`
+    is persisted out-of-band before flushing deferred `ChainMonitor` updates. A
+    stale `ChannelManager` behind `ChannelMonitor` triggers
     `ClosureReason::OutdatedChannelManager` (force-closing with latest
-    `ChannelMonitor`), whereas a stale `ChannelMonitor` behind `ChannelManager`
-    returns `DecodeError::DangerousValue`.
-  - `MonitorUpdatingPersisterAsync` compaction, async polling and builder load:
-    LDK Node `cc477bc` `src/builder.rs:124, 2125-2144, 2218-2223`
-    (`PERSISTER_MAX_PENDING_UPDATES = 100`) loads `ChannelMonitor`s,
-    `ChannelMonitorUpdate`s and `ChannelManager` during `Builder::build`,
-    before `Node::start`. `lightning/src/util/persist.rs:1423-1436, 1595-1600,
-    1683-1747, 1776-1852, 1884-1924` and
-    `lightning/src/chain/channelmonitor.rs:1577-1579` serialize full monitors
-    with optional sentinel + 2-byte version prefix + `latest_update_id: u64`,
-    queue full-monitor writes synchronously (`:1821, 1851`) while invoking
+    `ChannelMonitor`); a stale `ChannelMonitor` behind `ChannelManager` returns
+    `DecodeError::DangerousValue`.
+  - `lightning/src/util/persist.rs:1423-1436, 1595-1600, 1683-1747, 1776-1852,
+    1884-1924` and `lightning/src/chain/channelmonitor.rs:1577-1579`: full
+    monitors serialise with optional sentinel + 2-byte version prefix +
+    `latest_update_id: u64`; `MonitorUpdatingPersisterAsync` queues
+    full-monitor writes synchronously (`:1821, 1851`) while invoking
     incremental `monitor_updates` writes inside `async move` on poll
-    (`:1811-1813`), remove live monitors on archive (`:1888`) and gapped
-    updates (`:1599`) with `lazy = false`, and clean up superseded or archived
+    (`:1811-1813`), removes live monitors on archive (`:1888`) and gapped
+    updates (`:1599`) with `lazy = false`, and cleans up superseded or archived
     `monitor_updates` with `lazy = true` (`:1735-1740, 1905, 1919-1922`).
+- Checked 2026-12-23 at fork `b050555cf`:
+  - `lightning/src/ln/channelmanager.rs:14241-14271`: a `channel_reestablish`
+    for a channel the manager does not hold is answered with one whose
+    commitment numbers are zero, then an error ("If the closing transaction
+    from our point of view remains unconfirmed, it'll enter a race with the
+    counterparty's to-be-broadcast latest commitment transaction.").
+  - `lightning/src/ln/channel.rs:11164-11169`: a funded channel that receives
+    a `next_commitment_number` of zero closes.
+  - `lightning/src/chain/channelmonitor.rs:4445-4460`: the monitor then queues
+    its latest holder commitment for broadcast unless it has seen a spend of
+    the funding confirm.
 
-Read 2026-12-23, at rust-lightning `b050555cf`, under `lightning/src/`:
+### vss-client-ng
 
-- A `channel_reestablish` for a channel the manager does not hold is answered
-  with one whose commitment numbers are zero, then an error
-  (`ln/channelmanager.rs:14241-14271`). The comment there: "If the closing
-  transaction from our point of view remains unconfirmed, it'll enter a race
-  with the counterparty's to-be-broadcast latest commitment transaction."
-- A funded channel that receives a `next_commitment_number` of zero closes
-  (`ln/channel.rs:11164-11169`).
-- The monitor then queues its latest holder commitment for broadcast unless it
-  has seen a spend of the funding confirm
-  (`chain/channelmonitor.rs:4445-4460`).
+- Checked 2026-12-18 at `0.6.0` (git `b8dc43ef`):
+  - `src/util/storable_builder.rs:46-98`: authenticates `PlaintextBlob { value,
+    version }` under ChaCha20-Poly1305 with `aad`.
+  - `src/types.rs:48-169, 236-250, 326-333`: `PutObjectRequest.global_version`
+    enforces store-wide conditional writes; `KeyValue.version` enforces per-key
+    conditional writes/deletes (`delete_items` fails with `CONFLICT_EXCEPTION`
+    on absent keys, `:123-126`); `DeleteObjectRequest` has no `global_version`;
+    `ListKeyVersionsResponse` returns `global_version` on page 1 read before
+    key-versions (`:238-239`); `PlaintextBlob.version` is for client version
+    integrity (`:330-332`).
 
-## Open Questions
+### vss-server
 
-None.
+- Checked 2026-12-18 at `406370659b56dda44cf7c69faf6a0fb7582a731b`:
+  - `impls/src/postgres_store.rs:391-437, 489-520, 567-616`: `version = -1`
+    resets `vss_db.version` to `1`; deleting and recreating a key (`version =
+    0`) starts at `version = 1`; `PutObject` appends `GLOBAL_VERSION_KEY` only
+    when `request.global_version` is `Some(g)` (`:577-588`), so
+    `global_version = None` writes neither increment nor conflict on
+    `GLOBAL_VERSION_KEY`.

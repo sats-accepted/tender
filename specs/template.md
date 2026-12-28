@@ -39,12 +39,23 @@ components.
 
 ## Evidence
 
-External facts this spec depends on, and how they were established. One line
-each: the claim, the date it was checked, and the source -- an API response, a
-rendered page, a vendor document. Facts about third parties decay; an
-unattributed number is indistinguishable from a guess six months later.
+External and third-party facts this spec depends on that the code cannot show
+(pinned upstream or fork internals, protocol quotes, SDK APIs, LSP fee
+schedules, hardware datasheets, crate license or maturity audits). Keep one
+flat list and overwrite entries in place when a pin bumps. Do not add
+date-grouped diary headings. Each entry names the claim, the date checked, and
+the source. Mark anything inferred rather than measured. Facts about third
+parties decay, and an unattributed number cannot be told from a guess.
 
-Mark anything inferred rather than measured as such.
+Keep other kinds of evidence where they belong:
+
+- Line-specific hazards go in a one-line code comment beside the constant or
+  call.
+- Dated verification runs, live measurements, and rationale for changing
+  existing behavior go in commit messages (`git log -L` or `-S`).
+- Do not summarize our own tests, flake checks, or internal modules here. Code
+  and tests own those. Move genuine untested gaps to `Open Questions` or
+  `Failure Modes`.
 
 ## Open Questions
 

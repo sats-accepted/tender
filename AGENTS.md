@@ -176,9 +176,18 @@ checkout a network of its own to drive by hand with `just tender`, once
 - **Specs describe behaviour, never progress.** No spec carries an
   implementation status. Every module names the spec it implements in its
   `//!` doc comment; whether a rule holds is answered by a test named after it.
-- **Spec Evidence is dated.** Record SDK APIs, LSP fee schedules, and crate
-  maturity in the owning spec's Evidence with the date checked and source.
+- **Put each kind of evidence in one place.** Spec `Evidence` holds external
+  and third-party facts the code cannot show (SDK APIs, LSP fee schedules,
+  pinned upstream or fork internals, protocol quotes, hardware datasheets,
+  crate license or maturity audits), with the date checked and source, in one flat list
+  overwritten in place when a pin bumps (never date-grouped diary headings).
   Pin pre-release dependencies to the commit their Evidence was read at.
+  Line-specific hazards belong in one-line code comments beside the constant
+  or call. Dated verification runs, live measurements, and rationale for
+  changing existing behavior belong in commit messages (`git log -L` / `-S`).
+  Do not summarize our own tests, flake checks, or internal modules in
+  `Evidence`. Move genuine untested gaps to `Open Questions` or
+  `Failure Modes`.
 - **Verify protocol facts with bkb**, the Bitcoin Knowledge Base
   (https://github.com/tnull/bitcoin-knowledge-base): BIPs, BOLTs, bLIPs and
   LSPS specs in full text. Its MCP server, `bkb-mcp`, is in the dev shell and

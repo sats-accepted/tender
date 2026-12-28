@@ -1,66 +1,68 @@
 # Tender
 
-Self-custodial Lightning for merchants, in the tools they already use: a
-point of sale, a shop, a platform's plugin, each built by an integrator on
-Tender's library. Neither Tender nor the LSP ever holds the user's funds or
-keys; what the defaults trust the LSP with, and when funds are at stake, is
-in [spec 00](specs/00-overview.md#what-the-defaults-trust).
+Tender is self-custodial Lightning for merchants, in the tools they already
+use: a point of sale, a shop, or a platform's plugin. An integrator builds
+each one on Tender's library. Tender and the LSP never hold the user's funds
+or keys. [Spec 00](specs/00-overview.md#what-the-defaults-trust) says what the
+defaults trust the LSP with, and when funds are at stake.
 
-Getting paid should just work. One channel to an LSP, opened at zero
-confirmations on the first receive and grown by splicing from then on.
-On-chain funds splice into it and on-chain sends splice out of it, so the
-user sees one balance and never manages a channel. Lightning
-comes from [LDK Node](https://github.com/lightningdevkit/ldk-node), and
-inbound liquidity from an LSP running
-[LDK Server](https://github.com/lightningdevkit/ldk-server), bought over
-LSPS2 (bLIP-52).
+The goal is that getting paid just works. The wallet opens one channel to an
+LSP, at zero confirmations, on the first receive. After that, splicing grows
+the channel. On-chain funds splice into it and on-chain sends splice out of
+it, so the user sees one balance and never manages a channel. Lightning comes
+from [LDK Node](https://github.com/lightningdevkit/ldk-node). Inbound
+liquidity comes from an LSP that runs
+[LDK Server](https://github.com/lightningdevkit/ldk-server), and the wallet
+buys it over LSPS2 (bLIP-52).
 
-**Status: in development, on regtest; it has run on a signet.** Do not use
+**Status: in development, on regtest. It has run on a signet.** Do not use
 it with mainnet funds.
 
 ## Reading
 
-- [`docs/index.html`](docs/index.html), opened in a browser from a checkout,
-  explains how it is put together and why, and links the specs and the
-  code.
-- [`specs/`](specs/) holds the rules, one spec per mechanism, starting at
+- [`docs/index.html`](docs/index.html) explains how Tender is put together and
+  why, and links the specs and the code. Open it in a browser from a checkout.
+- [`specs/`](specs/) holds the rules, one spec per mechanism. Start at
   [`specs/00-overview.md`](specs/00-overview.md).
-- [`AGENTS.md`](AGENTS.md) holds the priorities and the conventions every
+- [`AGENTS.md`](AGENTS.md) holds the priorities and the conventions that every
   change follows.
 
 ## Layout
 
-- `tender-core`: the pure core, amounts, limits and rules, with no I/O.
-- `tender-node`: the library, wrapping LDK Node; the daemon embeds it, as an
-  app would.
+- `tender-core`: the pure core, with amounts, limits, and rules. It does not
+  do I/O.
+- `tender-node`: the library, which wraps LDK Node. The daemon embeds it, as
+  an app would.
 - `tender-daemon`: `tenderd`, which runs the library and serves an HTTP API
   on a Unix socket.
 - `tender-cli`: `tender`, a command-line client of that API.
 - `tender-web`: `tender web`, a bridge on `127.0.0.1` that serves a web page
-  of the wallet and admits its requests to the API. The page shows the
-  balance, channels and activity feed and makes invoices and addresses. With
-  `--allow-send`, which alone makes the bridge forward a send, it also pays a
-  BOLT 11 invoice. A session that can send is bounded only by the wallet's
-  balance. The page is TypeScript, in `crates/web/page`, compiled by `tsc` with
-  no bundler and no npm.
-- `tender-api`: the API's wire types, shared by the daemon and the CLI.
-- `tender-regtest`: a regtest network in Docker, with an LSP, a payer and an RGS server.
+  of the wallet and lets the page's requests into the API. The page shows the
+  balance, channels, and activity feed, and it makes invoices and addresses.
+  The bridge forwards a send only if you pass `--allow-send`. With that flag,
+  the page also pays a BOLT 11 invoice. The wallet's balance is the only limit
+  on a session that can send. The page is TypeScript, in `crates/web/page`.
+  `tsc` compiles it without a bundler or npm.
+- `tender-api`: the API's wire types, which the daemon and the CLI share.
+- `tender-regtest`: a regtest network in Docker, with an LSP, a payer, and an
+  RGS server.
 
 ## Embedding the library
 
-An app depends on `tender-node` from git and picks LDK Node's stores
-([spec 04](specs/04-store.md), [spec 05](specs/05-vss-lease.md),
-[spec 06](specs/06-freshness.md)) and TLS provider by its features:
-`storage-sqlite` and `aws-lc-rs` by default, `storage-vss` on request. Without
+An app depends on `tender-node` from git. `tender-node`'s features pick LDK
+Node's stores ([spec 04](specs/04-store.md), [spec 05](specs/05-vss-lease.md),
+[spec 06](specs/06-freshness.md)) and TLS provider. `storage-sqlite` and
+`aws-lc-rs` are on by default, and `storage-vss` is on request. Without
 `aws-lc-rs`, the app installs a rustls provider before the start
-([spec 01, Start](specs/01-surfaces.md#start)). `compact-graph`, off by
-default, is for a device with little RAM: it lays LDK's network graph out
-for size rather than cache lines and changes nothing else. Cargo unifies
-features across the app, so it applies to the one `lightning` every crate
-in the app uses ([spec 00, Evidence](specs/00-overview.md#evidence)).
+([spec 01, Start](specs/01-surfaces.md#start)). `compact-graph` is off by
+default and is for a device with little RAM. It lays out LDK's network graph
+for small size instead of for cache lines, and it has no other effect. Cargo
+unifies features across the app, so the feature applies to the one `lightning`
+that every crate in the app uses
+([spec 00, Evidence](specs/00-overview.md#evidence)).
 
-An app with its own TLS provider that keeps LDK Node's state in VSS, and
-so starts with `Wallet::start_with_store`:
+An app that has its own TLS provider and keeps LDK Node's state in VSS starts
+with `Wallet::start_with_store`:
 
 ```toml
 [dependencies]
@@ -70,41 +72,42 @@ tender-node = { git = "https://github.com/sats-accepted/tender", rev = "<commit>
 Such an app builds its `VssStoreBuilder` with the `store_id` that
 `Mnemonic::vss_store_id` gives.
 
-A store passed to `Wallet::start_with_store` must keep [spec 04's
-contract](specs/04-store.md#contract-for-a-hosts-own-kvstore) for a host's
-own store, item 1 first: one exclusive writer session, so that no earlier
+A store that you pass to `Wallet::start_with_store` must keep [spec 04's
+contract](specs/04-store.md#contract-for-a-hosts-own-kvstore) for a host's own
+store. Item 1 comes first: one exclusive writer session, so that no earlier
 instance's write or delete can still commit once the wallet starts. A
-`VssStore` meets that only once [spec 05](specs/05-vss-lease.md)'s lease
-fences other clients of its store ID, which it does not yet: until then,
-run one instance per store ID.
+`VssStore` meets that item only once [spec 05](specs/05-vss-lease.md)'s lease
+fences other clients of its store ID. The lease does not do that yet. Until it
+does, run one instance per store ID.
 
-Cargo reads `[patch]` only from the root of the workspace it builds, so
-the app's root `Cargo.toml` needs every `[patch.crates-io]` entry in this
-repository's root `Cargo.toml` but `tender-workspace-hack`'s: LDK Node's
-fork needs those forks to build, and `tender-core`'s
-bitcoin-payment-instructions needs `lightning` and `lightning-invoice` at
-LDK Node's revision so that `Bolt11Invoice` is one type. `just
-check-embedder-graph` inspects the dependency graphs of such an app, with
-and without `compact-graph`, and fails if any lightning crate resolves
-twice or if `lightning` has `compact-graph` other than when the app asks
-for it.
+Cargo reads `[patch]` only from the root of the workspace that it builds. The
+app's root `Cargo.toml` therefore needs every `[patch.crates-io]` entry in this
+repository's root `Cargo.toml` except the one for `tender-workspace-hack`. LDK
+Node's fork needs those forks to build. `tender-core`'s
+bitcoin-payment-instructions needs `lightning` and `lightning-invoice` at LDK
+Node's revision so that `Bolt11Invoice` is one type. `just
+check-embedder-graph` inspects the dependency graphs of such an app, with and
+without `compact-graph`. It fails if any lightning crate resolves twice. It
+also fails if `lightning` has `compact-graph` when the app does not ask for it,
+or lacks it when the app does.
 
-The app must not turn on bitcoin-payment-instructions' `std` feature.
+The app must not turn on the `std` feature of bitcoin-payment-instructions.
 `check-embedder-graph` checks that the app above, with only `tender-node` as
-its dependency, leaves it off; a dependency the app adds could still turn it
-on. With it on, the parser refuses an expired invoice by its own clock and
-names none, so a send retried after its invoice expired is refused as expired
-instead of answered with the send it repeats
+its dependency, leaves the feature off. A dependency that the app adds could
+still turn it on. With the feature on, the parser uses its own clock to refuse
+an expired invoice, and it does not identify the invoice. A send that you retry
+after its invoice expired is then refused as expired. Without the feature, the
+retry gets the send that it repeats as its answer
 ([spec 01, The API](specs/01-surfaces.md#the-api)).
 
-`tender-workspace-hack` needs no patch: outside this workspace Cargo takes
-its empty stub from crates.io, so the features this workspace turns on for
-its own builds (both stores, `aws-lc-rs`, and the binaries' tokio, rustix
-and hyper features) stay out of the app.
+`tender-workspace-hack` does not need a patch. Outside this workspace, Cargo
+takes its empty stub from crates.io. As a result, the features that this
+workspace turns on for its own builds stay out of the app. These are both
+stores, `aws-lc-rs`, and the binaries' tokio, rustix, and hyper features.
 
 ## Development
 
-Everything runs in the Nix dev shell (`nix develop`), through `just`:
+Run everything through `just` in the Nix dev shell (`nix develop`):
 
 ```sh
 just pre-commit # fast local commit gate (run by the pre-commit hook)
@@ -113,9 +116,10 @@ just e2e        # end-to-end scenarios, each on a regtest network in Docker
 just e2e-faults # scenarios that fail or hold store calls, against a tenderd built with fault-injection
 ```
 
-Upstream fork test suites (`ldk-node`, `ldk-server`, `rust-lightning`, `bdk`)
-run in `nix develop <path-to-this-repo>#fork` (`devShells.fork`), which
-exports pinned `bitcoind` and `electrs` binaries.
+Run the test suites of the upstream forks (`ldk-node`, `ldk-server`,
+`rust-lightning`, `bdk`) in `nix develop <path-to-this-repo>#fork`
+(`devShells.fork`). That shell exports pinned `bitcoind` and `electrs`
+binaries.
 
 To drive a wallet by hand on a regtest network of its own:
 
@@ -135,23 +139,24 @@ just net-pay '<address>' 50000  # pay an on-chain address, in sats
 just net-down
 ```
 
-`net-up 30` mines a block every 30 seconds. `just net-up` alone runs no miner,
-and removes one already running; `just net-mine` mines by hand. A network
-whose containers have stopped is replaced, wallet and all, by the next
-`net-up`, except for an LSP stopped with `just net-stop lsp`: `net-up` leaves it
-stopped until `just net-start lsp`. Meanwhile `net-mine`, `net-bitcoin-cli`,
-`net-pay` to an address, `just tender`, `tenderd` and `web` still work. A start
-may move the LSP's port, so restart `tenderd` after it. Keep the text for `net-pay` in single quotes: a `?` in it is a glob
-to the shell.
+`net-up 30` mines a block every 30 seconds. `just net-up` without an argument
+does not run a miner, and it removes a miner that is already running.
+`just net-mine` mines by hand. If a network's containers have stopped, the next
+`net-up` replaces the network, including its wallet. The exception is an LSP
+that you stopped with `just net-stop lsp`. `net-up` leaves it stopped until
+you run `just net-start lsp`. Meanwhile, `net-mine`, `net-bitcoin-cli`,
+`net-pay` to an address, `just tender`, `tenderd`, and `web` still work. A
+start may move the LSP's port, so restart `tenderd` after it. Keep the text for
+`net-pay` in single quotes, because the shell treats a `?` in it as a glob.
 
-The recipes set `TENDER_NETWORK=regtest`. Outside them, `tenderd` and its
-`init`, `restore` and `show-seed` take the network as `--network` (or
-`TENDER_NETWORK`), `regtest` or `signet`, with no default; each network's
-wallet lives in its own directory under `--data-dir`.
+The recipes set `TENDER_NETWORK=regtest`. Outside the recipes, `tenderd` and
+its `init`, `restore`, and `show-seed` commands take the network as `--network`
+(or `TENDER_NETWORK`). The network is `regtest` or `signet`, and there is no
+default. Each network's wallet lives in its own directory under `--data-dir`.
 
-To run a wallet on a signet, `just binaries` builds both binaries into
-`.bin/`. Give the daemon that signet's Esplora server, RGS server and
-LSP, as flags or their `TENDER_` variables (`tenderd --help`):
+To run a wallet on a signet, run `just binaries`, which builds both binaries
+into `.bin/`. Give the daemon that signet's Esplora server, RGS server, and
+LSP, as flags or as their `TENDER_` variables (`tenderd --help`):
 
 ```sh
 just binaries

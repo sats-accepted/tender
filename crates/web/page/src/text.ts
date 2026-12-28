@@ -22,6 +22,7 @@ import type {
   SignedSplice,
   Timestamp,
 } from "./domain.js";
+import type { Pending } from "./onchain_send.js";
 
 /** A time as `YYYY-MM-DDTHH:MM:SSZ`, as the API wrote it. */
 export function time(at: Timestamp): string {
@@ -121,6 +122,25 @@ export function channel(open: Channel): readonly string[] {
     `Capacity ${formatted(open.capacity)}: ${formatted(open.spendable)} spendable, ${formatted(open.receivable)} receivable.`,
     funding,
     ...(kind.length === 0 ? [] : [`${kind.join(", ")}.`]),
+  ];
+}
+
+/** What the payer confirms of an on-chain send, a line each. */
+export function onchainConfirmation(pending: Pending): readonly string[] {
+  const { base } = pending;
+  return [
+    `To ${base.address}.`,
+    ...(base.all === true
+      ? [
+          "Send all: with a channel, this sends the most the channel can and keeps it open. " +
+            "Without a channel, it sends all confirmed coins.",
+        ]
+      : [`Amount ${formatted(BigInt(base.amount_msat) as Msat)}, and the fee on top.`]),
+    base.fee_rate_sat_per_vb === undefined
+      ? "Fee rate: the wallet's estimate, within its limit."
+      : `Fee rate ${base.fee_rate_sat_per_vb} sat/vB.`,
+    ...(pending.belowEstimate ? ["Below the estimate, so it may take long to confirm."] : []),
+    ...(pending.sendAnyway ? ["Sent although an earlier send to this address and amount may still confirm."] : []),
   ];
 }
 

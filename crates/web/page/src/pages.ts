@@ -5,6 +5,7 @@ import type { Client, Deps } from "./api.js";
 import { MAX_SATS, type SatsRefusal, formatted } from "./amount.js";
 import { Feed } from "./activity.js";
 import * as decode from "./decode.js";
+import { OnchainSendFlow } from "./onchain_send.js";
 import { outcome, said } from "./outcome.js";
 import type { Msat } from "./domain.js";
 import { type Refusal, invoiceRequest } from "./receive.js";
@@ -276,17 +277,55 @@ function send(container: HTMLElement, shell: Shell): Page {
     back: () => flow.back(),
     pay: () => void flow.pay(),
   });
+  let lightningLocked = false;
+  let onchainLocked = false;
+  const syncModeLock = (): void => modes.lock(lightningLocked || onchainLocked);
   const flow: SendFlow = new SendFlow({
     post: (path, body) => shell.client.send("POST", path, body),
-    show: (view) => form.show(view),
+    show: (view) => {
+      form.show(view);
+      lightningLocked = view.step === "confirm" && view.busy;
+      syncModeLock();
+    },
     paid: (hash) => {
       location.hash = `#/payments/${hash}`;
     },
     failed: (error) => failed(shell, error),
   });
-  container.replaceChildren(views.el("h2", "Send"), form.root);
+  const onchainForm = views.onchainForm({
+    review: (fields) => onchain.review(fields),
+    back: () => onchain.back(),
+    send: () => void onchain.send(),
+    sendAnyway: () => void onchain.sendAnyway(),
+    sendBelowEstimate: () => void onchain.sendBelowEstimate(),
+    sendUnderNewId: () => void onchain.sendUnderNewId(),
+    check: () => void onchain.check(),
+  });
+  const modes = views.modeSwitch({ lightning: form.root, onchain: onchainForm.root });
+  const onchain: OnchainSendFlow = new OnchainSendFlow({
+    post: (path, body) => shell.client.send("POST", path, body),
+    get: (path) => shell.client.send("GET", path),
+    random: shell.random,
+    show: (view, locked) => {
+      onchainForm.show(view);
+      onchainLocked = locked;
+      syncModeLock();
+    },
+    sent: (id) => {
+      location.hash = `#/onchain-payments/${id}`;
+    },
+    failed: (error) => failed(shell, error),
+  });
+  container.replaceChildren(views.el("h2", "Send"), modes.root);
   flow.back();
-  return { ...idle, leave: () => flow.leave() };
+  onchain.back();
+  return {
+    ...idle,
+    leave: () => {
+      flow.leave();
+      onchain.leave();
+    },
+  };
 }
 
 export async function node(shell: Shell): Promise<string | null> {

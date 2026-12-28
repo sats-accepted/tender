@@ -326,3 +326,37 @@ test("an on-chain send says pending only while negotiating, and an unknown or ze
   assert.equal(shown[1]?.get("Transaction"), "dd".repeat(32));
   assert.equal(shown[4]?.get("Failure"), "peer_disconnected");
 });
+
+test("on-chain confirmation lines cover exact amounts, send-all warning, fee rate, and overrides", () => {
+  const id = "aa".repeat(32);
+  assert.deepEqual(
+    text.onchainConfirmation({
+      id,
+      base: { address: "bcrt1qtest", all: true },
+      belowEstimate: false,
+      sendAnyway: false,
+      mayExist: false,
+    }),
+    [
+      "To bcrt1qtest.",
+      "Send all: with a channel, this sends the most the channel can and keeps it open. Without a channel, it sends all confirmed coins.",
+      "Fee rate: the wallet's estimate, within its limit.",
+    ],
+  );
+  assert.deepEqual(
+    text.onchainConfirmation({
+      id,
+      base: { address: "bcrt1qtest", amount_msat: "50000000", fee_rate_sat_per_vb: 3 },
+      belowEstimate: true,
+      sendAnyway: true,
+      mayExist: false,
+    }),
+    [
+      "To bcrt1qtest.",
+      "Amount 50000 sat, and the fee on top.",
+      "Fee rate 3 sat/vB.",
+      "Below the estimate, so it may take long to confirm.",
+      "Sent although an earlier send to this address and amount may still confirm.",
+    ],
+  );
+});

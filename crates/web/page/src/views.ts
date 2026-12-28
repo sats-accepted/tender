@@ -4,6 +4,7 @@
 import type { View } from "./activity.js";
 import { formatted } from "./amount.js";
 import type { ActivityEntry, Balance, Channel, Invoice, Msat, OnchainPayment, Payment } from "./domain.js";
+import type { Fields as OnchainFields, View as OnchainView } from "./onchain_send.js";
 import { bars, encode } from "./qr.js";
 import type { Fields, Note, SendView } from "./send.js";
 import * as text from "./text.js";
@@ -288,6 +289,105 @@ export function sendForm(actions: SendActions): { readonly root: HTMLElement; sh
           check.disabled = view.busy;
           break;
       }
+    },
+  };
+}
+
+export interface OnchainActions {
+  review(fields: OnchainFields): void;
+  back(): void;
+  send(): void;
+  sendAnyway(): void;
+  sendBelowEstimate(): void;
+  sendUnderNewId(): void;
+  check(): void;
+}
+
+/** The on-chain send's steps, made once and updated in place as `sendForm`'s are. */
+export function onchainForm(actions: OnchainActions): { readonly root: HTMLElement; show(view: OnchainView): void } {
+  const address = input("address", false);
+  const amount = input("amount", true);
+  const all = el("input");
+  all.type = "checkbox";
+  all.addEventListener("change", () => {
+    amount.disabled = all.checked;
+  });
+  const feeRate = input("fee-rate", true);
+  const enter = submitted(
+    el(
+      "form",
+      el("label", "Address ", address),
+      el("label", "Amount, in sats ", amount),
+      el("label", all, " Send all"),
+      el("label", "Fee rate, in sat/vB (empty for the wallet's estimate) ", feeRate),
+      button("Review", "submit"),
+    ),
+    () => actions.review({ address: address.value, amount: amount.value, all: all.checked, feeRate: feeRate.value }),
+  );
+  const lines = el("section");
+  const send = button("Send", "button", () => actions.send());
+  const anyway = button("Send again anyway", "button", () => actions.sendAnyway());
+  const below = button("", "button", () => actions.sendBelowEstimate());
+  const renewed = button("Send under a new id", "button", () => actions.sendUnderNewId());
+  const check = button("Check the send", "button", () => actions.check());
+  const back = button("Back", "button", () => actions.back());
+  const confirm = el("div", lines, send, anyway, below, renewed, " ", check, " ", back);
+  const note = el("p");
+  note.setAttribute("role", "alert");
+  const steps = el("div");
+  let step: OnchainView["step"] | null = null;
+  return {
+    root: el("div", steps, note),
+    show: (view) => {
+      if (view.step !== step) {
+        step = view.step;
+        steps.replaceChildren(view.step === "enter" ? enter : confirm);
+      }
+      if (view.step === "enter") {
+        note.replaceChildren(...(view.note === null ? [] : [view.note]));
+        return;
+      }
+      const { offer, pending, busy, link: named } = view;
+      lines.replaceChildren(...text.onchainConfirmation(pending).map((line) => el("p", line)));
+      note.replaceChildren(
+        ...(view.note === null ? [] : [view.note, " "]),
+        ...(named === null ? [] : [link(`#/onchain-payments/${named}`, "Show the on-chain payment")]),
+      );
+      send.hidden = offer.kind !== "none";
+      send.textContent = pending.mayExist ? "Try again" : "Send";
+      anyway.hidden = offer.kind !== "sendAnyway";
+      below.hidden = offer.kind !== "belowEstimate";
+      below.textContent = offer.kind === "belowEstimate" ? `Send at ${offer.rate} sat/vB anyway` : "";
+      renewed.hidden = !(offer.kind === "idConflict" && offer.failed);
+      check.hidden = !(pending.mayExist || offer.kind === "idConflict");
+      [send, anyway, below, renewed, check].forEach((each) => (each.disabled = busy));
+      back.disabled = busy || pending.mayExist;
+    },
+  };
+}
+
+export type SendMode = "lightning" | "onchain";
+
+/** The `Lightning | On-chain` switch: both forms stay made, so a switch loses nothing typed. */
+export function modeSwitch(
+  forms: Record<SendMode, HTMLElement>,
+): { readonly root: HTMLElement; lock(locked: boolean): void } {
+  const body = el("div");
+  const choose = (mode: SendMode): void => {
+    body.replaceChildren(forms[mode]);
+    lightning.ariaPressed = String(mode === "lightning");
+    onchain.ariaPressed = String(mode === "onchain");
+  };
+  const lightning = button("Lightning", "button", () => choose("lightning"));
+  const onchain = button("On-chain", "button", () => choose("onchain"));
+  const tabs = el("p", lightning, " ", onchain);
+  tabs.className = "modes";
+  choose("lightning");
+  return {
+    root: el("div", tabs, body),
+    lock: (locked) => {
+      lightning.disabled = locked;
+      onchain.disabled = locked;
     },
   };
 }

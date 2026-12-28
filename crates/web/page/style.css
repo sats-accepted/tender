@@ -23,10 +23,15 @@ label {
   margin-bottom: 0.5rem;
 }
 
+input[name="address"],
 input[name="invoice"] {
   display: block;
   box-sizing: border-box;
   width: 100%;
+}
+
+.modes button[aria-pressed="true"] {
+  font-weight: 600;
 }
 
 .copy {

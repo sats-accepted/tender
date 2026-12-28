@@ -722,6 +722,30 @@ detection.
 
   It knows the event names of the `tender` it was built with, so another
   event of a newer daemon reaches it only through those reads.
+- The page sends on chain from a form apart from its Lightning send: an
+  address, an amount in whole sats or everything, and an optional fee rate.
+  It posts only from a confirmation, which for everything says what that
+  means with a channel and without one (spec 03, Sends on chain). It mints
+  the send's `id` once for that confirmation and never posts again by itself.
+  - `send_anyway` and `below_estimate` are not on the form. The page offers
+    each only after the refusal it answers, a
+    `/problems/onchain-payment-duplicate` or a
+    `/problems/fee-rate-below-estimate`, and keeps both once chosen.
+    `send_anyway` takes one new `id`, which every later retry reuses.
+  - On `/problems/onchain-payment-id-conflict` the page takes a new `id` only
+    after a read shows that the send under the old one has `failed`.
+  - The send may exist after any answer to the `POST` that is neither a
+    success it can read nor one of the refusals named here. The page then
+    links the send, retries only under the same `id`, and disables Back and
+    the switch to the Lightning send. A `409` of
+    `/problems/onchain-payment-duplicate` or `/problems/splice-unlocked`, a
+    `422`, a `503` of `/problems/channel-unusable`, or a read that shows the
+    send `failed` ends that. A `400`, a `409` of
+    `/problems/onchain-payment-exists` or
+    `/problems/onchain-payment-id-conflict`, a `502` that sent nothing and a
+    `503` of `/problems/splice-starting` leave it as it was, because none of
+    them proves that an earlier attempt did not make the send.
+  - Back and the switch are also disabled while a `POST` is in flight.
 - A page whose bridge is gone ends its session for good. When a request
   cannot reach the bridge, its answer is unsigned or fails the key, it is
   answered `401`, the event ticket's request included, or its read of

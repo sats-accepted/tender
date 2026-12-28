@@ -120,6 +120,25 @@
           };
 
         checks = workspace.checks // {
+          # The git hooks: shellcheck, and the commit-msg tests.
+          hooks =
+            pkgs.runCommand "tender-hooks"
+              {
+                nativeBuildInputs = [ pkgs.shellcheck ];
+                src = pkgs.lib.fileset.toSource {
+                  root = ./.;
+                  fileset = pkgs.lib.fileset.unions [
+                    ./.githooks
+                    ./nix/commit-msg-test.sh
+                  ];
+                };
+              }
+              ''
+                cd $src
+                shellcheck .githooks/* nix/commit-msg-test.sh
+                bash nix/commit-msg-test.sh
+                touch $out
+              '';
           # The flake's Nix code: formatting and lints.
           nix =
             pkgs.runCommand "tender-nix-lint"
@@ -160,6 +179,8 @@
             deadnix
             nixfmt
             statix
+            # The git hooks
+            shellcheck
             # The web page: tsc builds it, and Node runs its tests
             nodejs
             typescript

@@ -15,6 +15,7 @@ check:
 pre-commit:
     @just check-headers
     @just check-hygiene
+    @just check-hooks
     @just check-core-graph
     @just check-embedder-graph
     @just check-lightning-features
@@ -38,6 +39,11 @@ check-nix:
     nixfmt --check "${files[@]}"
     for f in "${files[@]}"; do statix check "$f"; done
     deadnix --fail "${files[@]}"
+
+# Lint the git hooks and test commit-msg, matching flake checks.hooks
+check-hooks:
+    shellcheck .githooks/* nix/commit-msg-test.sh
+    nix/commit-msg-test.sh
 
 # Fast inner loop on the working tree, untracked files included: rustfmt, clippy and the tests
 rust-check:

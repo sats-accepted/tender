@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# Rejects a commit message that breaks the repository's message rules, naming every broken rule.
+set -euo pipefail
+# Byte semantics whatever the host locale: subject length is counted from UTF-8 bytes below.
+export LC_ALL=C
+
+if [[ $# -lt 1 ]]; then
+  echo "commit-msg: usage: commit-msg <message-file>" >&2
+  exit 1
+fi
+file=$1
+if [[ ! -f $file || ! -r $file ]]; then
+  echo "commit-msg: cannot read message file: $file" >&2
+  exit 1
+fi
+
+scissors='# ------------------------ >8 ------------------------'
+lines=()
+while IFS= read -r line || [[ -n $line ]]; do
+  line=${line%"${line##*[![:space:]]}"}
+  [[ $line != "$scissors" ]] || break
+  [[ $line != '#'* ]] || continue
+  # git's cleanup drops leading blank lines, so the subject is the first non-blank one.
+  [[ -n $line || ${#lines[@]} -gt 0 ]] || continue
+  lines+=("$line")
+done <"$file"
+
+subject=${lines[0]-}
+message=$(printf '%s\n' "${lines[@]}")
+violations=()
+
+if [[ -z $subject ]]; then
+  violations+=("subject line is empty")
+fi
+
+case $subject in
+  'fixup! '* | 'squash! '* | 'Merge '* | 'Revert "'*) ;;
+  *)
+    # Dropping UTF-8 continuation bytes leaves one byte per code point.
+    length=$(printf '%s' "$subject" | tr -d '\200-\277' | wc -c)
+    if ((length > 72)); then
+      violations+=("subject line is $length characters, over 72")
+    fi
+    if [[ $subject == *. ]]; then
+      violations+=("subject line ends with a period")
+    fi
+    ;;
+esac
+
+if [[ -n ${lines[1]-} ]]; then
+  violations+=("line 2 is not blank")
+fi
+
+if [[ $message == *$'\xe2\x80\x94'* ]]; then
+  violations+=("message contains an em dash (U+2014)")
+fi
+
+if grep -qiE 'co-authored-by:.*(claude|anthropic|gemini|google|openai|codex|cursor)' <<<"$message"; then
+  violations+=("message has an AI Co-Authored-By trailer")
+fi
+
+if grep -qiF 'generated with' <<<"$message"; then
+  violations+=("message contains 'Generated with'")
+fi
+
+if ((${#violations[@]} > 0)); then
+  printf 'commit-msg: %s\n' "${violations[@]}" >&2
+  exit 1
+fi

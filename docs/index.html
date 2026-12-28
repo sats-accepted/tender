@@ -539,7 +539,7 @@ would close the channel, the LSP wants liquidity back, or onion messages wait. T
 this yet, and the desktop daemon does not register a webhook.</p>
 </div>
 <p class="refs">Rules: <a href="../specs/01-surfaces.md#processes">spec 01, Processes</a>,
-<a href="../specs/01-surfaces.md#boundaries">Boundaries</a>,
+<a href="../specs/01-surfaces.md#boundaries--constraints">Boundaries</a>,
 <a href="../specs/00-overview.md#waking-a-mobile-surface">spec 00, Waking a mobile surface</a>.</p>
 </section>
 
@@ -680,7 +680,7 @@ calls an invoice expired only once LDK can no longer claim a payment to it, so
 <code class="commit">5a50a3c</code>). <code>expires_at</code> stays the expiry a payer keeps to.
 The bound assumes that the host's clock does not jump forward, and that the header time's lead
 over it plus chain sync's lag come to at most two hours
-(<a href="../specs/01-surfaces.md#evidence">spec 01, Evidence</a>).</dd>
+(<a href="../specs/01-surfaces.md#external-evidence">spec 01, Evidence</a>).</dd>
 <dt id="s-failed-back">A payment that fails does not fail its invoice.</dt>
 <dd>A payment failed back, an overcharge included, is an <code>invoice_payment_failed</code>
 event, and the invoice stays open for the payer to retry.</dd>
@@ -860,7 +860,7 @@ invoice's own currency with its network as it reads the text, and the API answer
 <code>422</code> <code>/problems/other-network</code> with <code>invoice_currency</code>, as
 BOLT 11's prefix gives it (<code>tbs</code>, <code>sb</code>), and <code>wallet_network</code>
 (<code class="commit">308cec3</code>, <code class="commit">ddd9026</code>,
-<code class="commit">7fdd484</code>; <a href="../specs/01-surfaces.md#evidence">spec 01,
+<code class="commit">7fdd484</code>; <a href="../specs/01-surfaces.md#external-evidence">spec 01,
 Evidence</a>).</dd>
 <dt id="s-retry">A pay retried after its invoice expired is answered with the send it made.</dt>
 <dd>A client that lost the answer to a <code>POST /payments</code> sends the same text again. If
@@ -1362,7 +1362,7 @@ remote client. How such a client would authenticate is an open question. The can
 over TCP.</p>
 </div>
 <p class="refs">Rules: <a href="../specs/01-surfaces.md#the-api">spec 01, The API</a>, and its
-<a href="../specs/01-surfaces.md#evidence">Evidence</a> for RFCs 9110, 9457 and 7493.</p>
+<a href="../specs/01-surfaces.md#external-evidence">Evidence</a> for RFCs 9110, 9457 and 7493.</p>
 
 <h3 id="harness">The regtest harness</h3>
 <p>The end-to-end test runs the real wallet against a real LSP. Each test gets a Docker Compose

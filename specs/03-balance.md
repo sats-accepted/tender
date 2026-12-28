@@ -696,10 +696,11 @@ The stream (`Changed` and `HeldPart` in `crates/api`) gains these events:
   and for a signed round once LDK Node retires its owner, which can take 6
   blocks (Failure modes). Beyond LDK's negotiation failure reasons, the wallet
   raises `abandoned` (a signed round LDK dropped before broadcast),
-  `conflicted` (a channel close or confirmed conflict invalidated a signed
-  round), `contribution_mismatch` (the built contribution did not match what
-  the wallet decided, refused before locking inputs or committing to LDK),
-  `interrupted` (an unsigned record orphaned across a restart), and
+  `conflicted` (a channel close, or a conflicting spend confirmed 6 blocks
+  deep, invalidated a signed round), `contribution_mismatch` (the built
+  contribution did not match what the wallet decided, refused before locking
+  inputs or committing to LDK), `interrupted` (an unsigned record orphaned
+  across a restart), and
   `superseded` (a sibling splice round locked and superseded an unconfirmed
   round). A negotiation failure is raised once LDK has saved it, so a crash
   cannot bring the round back (External evidence).
@@ -1087,9 +1088,9 @@ earlier can already read the deposit and raise its `splice_in_held` or
 | An `all` splice-out sent below estimate is later bumped (channel-only RBF) | Refused with `422` (`bump-insufficient-funds`), with no on-chain coins spent and the bump id popped from the record | The wallet's: the original splice stays `confirming` |
 | Peer disconnects while a splice bump is queued in `quiescent_action` | LDK keeps the bump queued until reconnect. Another bump attempt answers `409` (`onchain-payment-bump-in-progress`), and `tender bump` waits (Ctrl-C stops waiting) | The wallet's: the original splice stays `confirming` until the bump negotiates and signs |
 | LDK Node's `prepared_onchain_txs` record for a pending direct bump is corrupt | Startup repair, event loop and duplicate scans log a warning and pass over it (keeping `pending_direct_bump`). `GET`, `POST` and `bump` on that `id` answer `500` (`record-failed`) | Custody unaffected. Either the original or the prepared bump transaction may confirm |
-| A splice the wallet signed never confirms | Its coins and the channel's new funding stay pending. The old funding is still unspent and both commitments are valid, so either side can close on the old funding (inference from BOLT 2, "payments must be valid for all splice transactions"). Once a close on the old funding confirms, a splice-out send moves to `conflicted` (`onchain_payment_conflicted`) and can no longer be bumped, and a splice-in raises `splice_in_failed` (`conflicted`) while its freed coins wait as `no_channel` for the next channel | The wallet's, as of the old funding |
+| A splice the wallet signed never confirms | Its coins and the channel's new funding stay pending. The old funding is still unspent and both commitments are valid, so either side can close on the old funding (inference from BOLT 2, "payments must be valid for all splice transactions"). Once a close on the old funding confirms, a splice-out send moves to `conflicted` (`onchain_payment_conflicted`) and can no longer be bumped, and a splice-in raises `splice_in_failed` (`conflicted`) once the close is 6 blocks deep, while its freed coins wait as `no_channel` for the next channel | The wallet's, as of the old funding |
 | The LSP is unreachable when a send needs a splice | `503`. Nothing is recorded | Nothing moved |
-| A deposit is reorged out and its sender double-spends it, before the splice reaches the LSP's depth | The splice never confirms. Once the double-spend confirms, the wallet raises `splice_in_failed` (`conflicted`) and the splice's part leaves `pending` | Nothing of the wallet's: the deposit was never confirmed for it |
+| A deposit is reorged out and its sender double-spends it, before the splice reaches the LSP's depth | The splice never confirms. Once the double-spend is 6 blocks deep, the wallet raises `splice_in_failed` (`conflicted`) and the splice's part leaves `pending` | Nothing of the wallet's: the deposit was never confirmed for it |
 | The same, after the LSP has locked at its depth | The channel rests on a funding that will not confirm (inference, as spec 00's double-spend row) | At risk: the LSP's, for what the wallet spent of the deposit over Lightning. The LSP's depth bounds how deep a reorg this needs |
 | The LSP and the wallet start a splice at once (quiescence tie) | Nothing. The LSP's goes first, and the wallet's waits for it | Unaffected |
 | The wallet's records (`tender` namespace) are wiped, LDK Node's store kept | Detected at start: missing `tender / "" / schema_version` beside existing LDK state refuses startup (`TenderNamespaceMissing`, spec 04), blocking on-chain send retries until an explicit recovery action acknowledges ledger loss. Residual undetectable loss: selective deletion of individual `onchain_payments/<id>` keys while `schema_version` remains, or a full store wipe followed by seed-only restore | Custody of existing balances is unaffected, **but** losing `onchain_payments` is a payment-safety failure: reusing a prior `id` after ledger loss can trigger a duplicate on-chain payment, and absence of a transaction on chain cannot exclude a previously signed or in-flight payment (clients must never reuse prior `id`s after ledger loss without independent confirmation) |

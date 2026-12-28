@@ -15,7 +15,7 @@ use ldk_node::{
     SpliceContribution, SpliceDiscardReason, SpliceFailureReason, SpliceParameters, UserChannelId,
     UserSpliceId, WalletTxDelta,
 };
-use tender_core::activity::SpliceInActivityStatus;
+use tender_core::activity::{FINALIZATION_DEPTH, SpliceInActivityStatus};
 use tender_core::amount::Sat;
 use tender_core::balance::SignedSplice;
 use tender_core::fee_rate::{Bid, FeeRate, MaxSpliceInFeeRate};
@@ -823,6 +823,13 @@ async fn on_splice_discarded_with(
             SpliceInRecordState::Negotiating => None,
             SpliceInRecordState::Signed { txid } => Some(txid),
         };
+        // A round that a fee bump replaced is discarded while its replacement is still live.
+        if txid
+            .zip(signed_txid)
+            .is_some_and(|(discarded, current)| discarded != current)
+        {
+            return Ok(Vec::new());
+        }
         activity::record_splice_in_failed(
             activity,
             id,
@@ -977,6 +984,31 @@ async fn reconcile_signed_records(
     Ok(events)
 }
 
+/// A conflict counts only [`FINALIZATION_DEPTH`] blocks deep: a reorg can still undo a
+/// shallower one, and the splice then confirms.
+fn classify_signed_status(
+    status: Option<&OnchainTxStatus>,
+    best_height: u32,
+    locked: bool,
+) -> SignedOutcome {
+    if locked {
+        return SignedOutcome::Locked;
+    }
+    match status {
+        Some(OnchainTxStatus::Conflicted { height, .. })
+            if best_height.saturating_add(1).saturating_sub(*height) >= FINALIZATION_DEPTH =>
+        {
+            SignedOutcome::Conflicted
+        }
+        Some(
+            OnchainTxStatus::Confirmed { .. }
+            | OnchainTxStatus::Conflicted { .. }
+            | OnchainTxStatus::Unconfirmed,
+        )
+        | None => SignedOutcome::Pending,
+    }
+}
+
 fn classify_signed_on_node(
     node: &Node,
     lsp: PublicKey,
@@ -995,13 +1027,8 @@ fn classify_signed_on_node(
         .map(|&txid| {
             let status = onchain.tx_status(&txid);
             let delta = onchain.tx_wallet_delta(&txid);
-            let outcome = if locked_txids.contains(&txid) {
-                SignedOutcome::Locked
-            } else if matches!(status, Some(OnchainTxStatus::Conflicted { .. })) {
-                SignedOutcome::Conflicted
-            } else {
-                SignedOutcome::Pending
-            };
+            let outcome =
+                classify_signed_status(status.as_ref(), best_height, locked_txids.contains(&txid));
             (
                 txid,
                 SignedTxView {
@@ -2645,6 +2672,75 @@ pub(crate) mod tests {
             .await
             .unwrap();
             assert_eq!(unknown, Vec::new());
+        });
+    }
+
+    #[test]
+    fn a_conflict_fails_a_signed_splice_in_only_once_it_is_6_blocks_deep() {
+        let conflicted = OnchainTxStatus::Conflicted {
+            by: Txid::from_byte_array([9; 32]),
+            height: 100,
+        };
+        let confirmed = OnchainTxStatus::Confirmed {
+            block_hash: BlockHash::all_zeros(),
+            confirmations: 1,
+            height: 101,
+        };
+        for tip in 100..105 {
+            assert_eq!(
+                classify_signed_status(Some(&conflicted), tip, false),
+                SignedOutcome::Pending,
+                "tip {tip}"
+            );
+        }
+        // The conflict was reorged out and the splice confirmed instead.
+        assert_eq!(
+            classify_signed_status(Some(&confirmed), 101, false),
+            SignedOutcome::Pending
+        );
+        assert_eq!(
+            classify_signed_status(Some(&conflicted), 105, false),
+            SignedOutcome::Conflicted
+        );
+        assert_eq!(
+            classify_signed_status(Some(&conflicted), 105, true),
+            SignedOutcome::Locked
+        );
+    }
+
+    #[test]
+    fn the_discard_of_a_replaced_round_leaves_the_splice_in_alone() {
+        let kv = KvStore::in_memory();
+        let id = UserSpliceId(15);
+        let replaced = Txid::from_byte_array([0x0a; 32]);
+        let current = Txid::from_byte_array([0x0b; 32]);
+        let record = SpliceInRecord {
+            user_splice_id: id,
+            rate: FeeRate::from_sat_per_kwu(500),
+            contribution: None,
+            state: SpliceInRecordState::Signed { txid: current },
+        };
+
+        block_on(async {
+            let activity = ActivityStore::new(kv.clone());
+            kv.write_splice_in(&record).await.unwrap();
+            let discard = |txid| {
+                on_splice_discarded_with(
+                    &kv,
+                    &activity,
+                    Some(id),
+                    Some(txid),
+                    SpliceDiscardReason::Abandoned,
+                )
+            };
+            assert_eq!(discard(replaced).await.unwrap(), Vec::new());
+            assert_eq!(kv.read_splice_in(id).await.unwrap(), Some(record));
+            assert_eq!(
+                discard(current).await.unwrap(),
+                vec![SpliceInEvent::Failed {
+                    reason: SpliceInFailure::from(SpliceDiscardReason::Abandoned),
+                }]
+            );
         });
     }
 

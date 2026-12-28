@@ -835,10 +835,11 @@ pub(crate) async fn record_splice_in_signed(
                 .map(|c| Msat::from(c.added))
                 .or(prev_added)
                 .unwrap_or(Msat(0));
-            let fee = tx_delta
-                .and_then(|d| d.fee_sats.map(|s| Msat::from(Sat(s))))
-                .or_else(|| contribution.map(|c| Msat::from(c.fee)))
-                .or(prev_fee)
+            // The transaction's fee includes the LSP's share; the contribution's is the wallet's.
+            let fee = contribution
+                .map(|c| Msat::from(c.fee))
+                .or_else(|| prev_fee.filter(|fee| *fee != Msat(0)))
+                .or_else(|| tx_delta.and_then(|d| d.fee_sats.map(|s| Msat::from(Sat(s)))))
                 .unwrap_or(Msat(0));
             Some(ActivityEntry {
                 created_at_secs,
@@ -1528,9 +1529,13 @@ async fn apply_onchain_wallet_synced(
                             (SpliceInActivityStatus::Unconfirmed, 0, false)
                         }
                     };
-                let next_fee = delta
-                    .and_then(|d| d.fee_sats.map(|s| Msat::from(Sat(s))))
-                    .unwrap_or(fee);
+                let next_fee = if fee == Msat(0) {
+                    delta
+                        .and_then(|d| d.fee_sats.map(|s| Msat::from(Sat(s))))
+                        .unwrap_or(fee)
+                } else {
+                    fee
+                };
                 let updated = ActivityEntry {
                     created_at_secs: entry.created_at_secs,
                     finalized,
@@ -2545,7 +2550,8 @@ pub(crate) fn join_live_entries(
                 txid: Some(txid),
                 ..
             } => {
-                if let Some(delta) = source.tx_wallet_delta(txid)
+                if *fee == Msat(0)
+                    && let Some(delta) = source.tx_wallet_delta(txid)
                     && let Some(fee_sats) = delta.fee_sats
                 {
                     *fee = Msat::from(Sat(fee_sats));
@@ -3233,6 +3239,63 @@ mod tests {
     }
 
     #[test]
+    fn a_splice_in_keeps_the_wallets_own_fee_over_the_transactions() {
+        let (_, _, activity) = make_store();
+        let tx = txid(63);
+        let id = ActivityId::SpliceIn(UserSpliceId(63));
+        let whole_tx = delta(0, 0, Some(900), true);
+        let mut source = MockSource {
+            best_height: 100,
+            ..MockSource::default()
+        };
+        source.tx_deltas.insert(tx, whole_tx);
+        source.tx_statuses.insert(tx, OnchainTxStatus::Unconfirmed);
+        let fee_of = |entry: &ActivityEntry| match entry.kind {
+            ActivityKind::SpliceIn { fee, .. } => fee,
+            ref other => panic!("not a splice-in: {other:?}"),
+        };
+
+        block_on(async {
+            wait_scan(&activity).await;
+            record_splice_in_signed(
+                &activity,
+                LdkUserSpliceId(63),
+                Some(RecordedContribution {
+                    added: Sat(49_565),
+                    fee: Sat(435),
+                }),
+                tx,
+                Some(OnchainTxStatus::Unconfirmed),
+                Some(whole_tx),
+                100,
+                10,
+            )
+            .await
+            .unwrap();
+            let signed = activity.read_entry(id).await.unwrap().unwrap();
+            assert_eq!(fee_of(&signed), Msat::from(Sat(435)));
+
+            let synced = Event::OnchainWalletSynced {
+                txids: vec![tx],
+                tip_height: 100,
+                txs: Vec::new(),
+            };
+            handle_node_event_with(&activity, &source, &synced, 11)
+                .await
+                .unwrap();
+            let after_sync = activity.read_entry(id).await.unwrap().unwrap();
+            assert_eq!(fee_of(&after_sync), Msat::from(Sat(435)));
+
+            let mut page = [ActivityPageEntry::Entry(after_sync)];
+            join_live_entries(&mut page, &source, &BTreeMap::new());
+            let [ActivityPageEntry::Entry(joined)] = &page else {
+                panic!("the page holds the entry");
+            };
+            assert_eq!(fee_of(joined), Msat::from(Sat(435)));
+        });
+    }
+
+    #[test]
     fn onchain_send_tracks_self_send_splice_out_eviction_and_rbf_bump() {
         let addr = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
         let id = OnchainSendId([33; 32]);
@@ -3384,7 +3447,7 @@ mod tests {
             assert!(!si.finalized);
             assert_eq!(
                 si.net_delta().unwrap(),
-                Priced::Known(SignedMsat(-1_100_000))
+                Priced::Known(SignedMsat(-1_200_000))
             );
 
             let uid_fail = ldk_node::UserSpliceId(89);

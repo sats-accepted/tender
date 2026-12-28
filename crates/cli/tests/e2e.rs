@@ -1723,8 +1723,8 @@ fn embedded_settings(
     data_dir: &Path,
 ) -> Result<tender_node::Settings, Box<dyn Error>> {
     use tender_node::{
-        EsploraLimits, LogSink, MaxActivityEntries, MaxLiquidityFee, MaxOnchainFeeRate,
-        MaxSpliceInFeeShare, Settings, StuckSendAfter, ToSelfDelay,
+        EsploraLimits, LogSink, MaxActivityEntries, MaxLiquidityFee, MaxOnchainSendFeeRate,
+        MaxSpliceInFeeRate, MaxSpliceInFeeShare, Settings, StuckSendAfter, ToSelfDelay,
     };
 
     Ok(Settings {
@@ -1746,7 +1746,8 @@ fn embedded_settings(
         our_to_self_delay: ToSelfDelay::default(),
         max_liquidity_fee: MaxLiquidityFee::default(),
         max_routing_fee: None,
-        max_onchain_fee_rate: MaxOnchainFeeRate::default(),
+        max_splice_in_fee_rate: MaxSpliceInFeeRate::default(),
+        max_onchain_send_fee_rate: MaxOnchainSendFeeRate::default(),
         max_splice_in_fee_share: MaxSpliceInFeeShare::default(),
         max_activity_entries: MaxActivityEntries::default(),
         stuck_send_after: StuckSendAfter::default(),
@@ -2460,7 +2461,7 @@ fn a_deposit_over_the_fee_limit_waits_and_is_reported() -> Result<(), Box<dyn Er
         &project,
         &lsp_id,
         &rgs_url,
-        &[("TENDER_MAX_ONCHAIN_FEE_RATE_SAT_PER_VB", "4")],
+        &[("TENDER_MAX_SPLICE_IN_FEE_RATE_SAT_PER_VB", "4")],
     )?;
     assert_eq!(receive(&wallet, &project, FIRST_MSAT)?, FIRST_RECEIVED);
     let mut events = wallet.subscribe()?;
@@ -4581,7 +4582,7 @@ fn a_send_while_a_splice_confirms_is_refused() -> Result<(), Box<dyn Error>> {
         &project,
         &lsp_id,
         &rgs_url,
-        &[("TENDER_MAX_ONCHAIN_FEE_RATE_SAT_PER_VB", "4")],
+        &[("TENDER_MAX_ONCHAIN_SEND_FEE_RATE_SAT_PER_VB", "4")],
     )?;
     assert_eq!(receive(&wallet, &project, FIRST_MSAT)?, FIRST_RECEIVED);
     project.mine(1)?;

@@ -2159,7 +2159,7 @@ mod tests {
     #[test]
     #[expect(clippy::too_many_lines, reason = "one case per kind of part")]
     fn every_pending_part_renders_its_amount_reason_and_fields() {
-        use tender_core::fee_rate::{MaxOnchainFeeRate, SatPerVb};
+        use tender_core::fee_rate::{MaxSpliceInFeeRate, SatPerVb};
         use tender_core::splice_in::MaxSpliceInFeeShare;
 
         assert_eq!(
@@ -2194,7 +2194,7 @@ mod tests {
             described_pending(&PendingPart::FeeOverLimit {
                 amount: Msat(100_000_000),
                 estimate: SatPerVb::new(26).unwrap(),
-                limit: MaxOnchainFeeRate::default(),
+                limit: MaxSpliceInFeeRate::default(),
             }),
             "100000000 msat fee_over_limit (estimate 26 sat/vB, limit 25 sat/vB)"
         );

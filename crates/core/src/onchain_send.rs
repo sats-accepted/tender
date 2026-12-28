@@ -7,7 +7,7 @@ use std::num::NonZeroU32;
 use bitcoin::Address;
 
 use crate::amount::{Msat, Sat};
-use crate::fee_rate::{Bid, FeeRate, MaxOnchainFeeRate, ResolvedRate, SatPerVb};
+use crate::fee_rate::{Bid, FeeRate, MaxOnchainSendFeeRate, ResolvedRate, SatPerVb};
 use crate::receive::UnlockedSplice;
 
 /// A send on chain, by the 32 bytes its client chose.
@@ -39,7 +39,7 @@ pub enum RateRefused {
     #[error("the estimate of {} is over the limit of {limit}", .estimate.sat_per_vb_ceil())]
     OverLimit {
         estimate: FeeRate,
-        limit: MaxOnchainFeeRate,
+        limit: MaxOnchainSendFeeRate,
     },
 }
 
@@ -52,7 +52,7 @@ pub enum RateRefused {
 pub fn rate(
     named: Option<NamedRate>,
     estimate: FeeRate,
-    limit: MaxOnchainFeeRate,
+    limit: MaxOnchainSendFeeRate,
 ) -> Result<ResolvedRate, RateRefused> {
     if let Some(NamedRate {
         rate: named,
@@ -621,7 +621,7 @@ mod tests {
 
     #[test]
     fn a_named_rate_at_or_over_the_estimate_is_bid_with_no_limit_check() {
-        let limit = MaxOnchainFeeRate(sat_vb(1));
+        let limit = MaxOnchainSendFeeRate(sat_vb(1));
         let estimate = FeeRate::from_sat_per_kwu(500);
         for named in [2, 3, 1_000] {
             let named = NamedRate {
@@ -648,7 +648,7 @@ mod tests {
             named: sat_vb(2),
             estimate,
         };
-        let limit = MaxOnchainFeeRate::default();
+        let limit = MaxOnchainSendFeeRate::default();
         assert_eq!(rate(named(false), estimate, limit), Err(refused));
         assert_eq!(
             refused.to_string(),
@@ -659,18 +659,18 @@ mod tests {
 
     #[test]
     fn a_send_that_names_no_rate_is_refused_once_the_estimate_is_over_the_limit() {
-        let limit = MaxOnchainFeeRate::default();
-        let within = FeeRate::from_sat_per_kwu(6_250);
+        let limit = MaxOnchainSendFeeRate::default();
+        let within = FeeRate::from_sat_per_kwu(3_750);
         assert_eq!(
             rate(None, within, limit),
             Ok(ResolvedRate::Estimate(within))
         );
-        let estimate = FeeRate::from_sat_per_kwu(6_251);
+        let estimate = FeeRate::from_sat_per_kwu(3_751);
         let refused = RateRefused::OverLimit { estimate, limit };
         assert_eq!(rate(None, estimate, limit), Err(refused));
         assert_eq!(
             refused.to_string(),
-            "the estimate of 26 sat/vB is over the limit of 25 sat/vB"
+            "the estimate of 16 sat/vB is over the limit of 15 sat/vB"
         );
     }
 
@@ -1038,7 +1038,7 @@ mod tests {
         #[test]
         fn a_rate_the_wallet_chooses_is_never_over_the_limit(
             estimate in any_estimate(),
-            limit in any_sat_per_vb().prop_map(MaxOnchainFeeRate),
+            limit in any_sat_per_vb().prop_map(MaxOnchainSendFeeRate),
         ) {
             match rate(None, estimate, limit) {
                 Ok(chosen) => {
@@ -1057,7 +1057,7 @@ mod tests {
             named in any_sat_per_vb(),
             below_estimate: bool,
             estimate in any_estimate(),
-            limit in any_sat_per_vb().prop_map(MaxOnchainFeeRate),
+            limit in any_sat_per_vb().prop_map(MaxOnchainSendFeeRate),
         ) {
             let naming = |rate| Some(NamedRate { rate, below_estimate });
             let expected = if !below_estimate && FeeRate::from(named) < estimate {

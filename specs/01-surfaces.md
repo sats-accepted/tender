@@ -277,10 +277,10 @@ detection.
   library's default if none is configured. An invoice request does not carry a
   liquidity-fee limit: the daemon's configured limit, or the library's default,
   applies to every receive. A send on chain may carry its own fee rate. Without
-  one, the on-chain fee-rate limit applies, either the daemon's or the
-  library's default. The same limit applies to a splice-in, which has no
-  request to carry a rate (spec 03, Fee rate). The daemon can start without any
-  fee limit configured.
+  one, the on-chain send fee-rate limit applies, either the daemon's or the
+  library's default. A splice-in, which has no request to carry a rate, has a
+  limit of its own, likewise the daemon's or the library's (spec 03, Fee
+  rate). The daemon can start without any fee limit configured.
 - An error is a Problem Details object (RFC 9457), `application/problem+json`.
   `type` is a path under `/problems/`, one per failure mode (External
   evidence). `title` summarises it. `detail` says what happened and what would

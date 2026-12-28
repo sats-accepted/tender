@@ -613,7 +613,7 @@ fn report(
         &splice_records.records,
         has_negotiating_send,
     );
-    let bid = Bid::resolve(None, funding_fee_rate, config.max_onchain_fee_rate);
+    let bid = Bid::resolve(None, funding_fee_rate, config.max_splice_in_fee_rate);
 
     let computed = compute_balance(BalanceSnapshot {
         spendable,
@@ -750,7 +750,7 @@ impl Wallet {
         let splice_records = self.kv.list_splice_ins().await?;
         let config = SpliceInConfig {
             lsp: self.lsp,
-            max_onchain_fee_rate: self.max_onchain_fee_rate,
+            max_splice_in_fee_rate: self.max_splice_in_fee_rate,
             max_splice_in_fee_share: self.max_splice_in_fee_share,
         };
         Ok(BalanceReport {
@@ -787,7 +787,7 @@ mod tests {
     use proptest::prelude::*;
     use tender_core::balance::SignedSplice;
     use tender_core::closing::Unlocks;
-    use tender_core::fee_rate::MaxOnchainFeeRate;
+    use tender_core::fee_rate::MaxSpliceInFeeRate;
     use tender_core::splice_in::MaxSpliceInFeeShare;
 
     use super::*;
@@ -802,7 +802,7 @@ mod tests {
     fn config() -> SpliceInConfig {
         SpliceInConfig {
             lsp: lsp(),
-            max_onchain_fee_rate: MaxOnchainFeeRate::default(),
+            max_splice_in_fee_rate: MaxSpliceInFeeRate::default(),
             max_splice_in_fee_share: MaxSpliceInFeeShare::default(),
         }
     }

@@ -24,7 +24,7 @@ use ldk_node::{
     SpliceOutRoundState, SpliceParameters, SpliceTxStatus, UserSpliceId, WalletTxDelta,
 };
 use tender_core::amount::{Msat, Sat};
-use tender_core::fee_rate::{FeeRate, MaxOnchainFeeRate, ResolvedRate, SatPerVb};
+use tender_core::fee_rate::{FeeRate, MaxOnchainSendFeeRate, ResolvedRate, SatPerVb};
 use tender_core::onchain_send::{
     self, Amount, Cost, NamedRate, Observation, SignedSend, SignedState, Version,
 };
@@ -311,7 +311,7 @@ impl<N: SpliceOutNode> Cleared<N> {
     /// Decides how the request is sent, from the channel and coins as they are now.
     pub(crate) async fn decide(
         self,
-        limit: MaxOnchainFeeRate,
+        limit: MaxOnchainSendFeeRate,
         negotiating: Negotiating,
     ) -> Result<Decided<N>, OnchainSendError> {
         let id = self.held.id;

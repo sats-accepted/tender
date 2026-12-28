@@ -116,7 +116,8 @@ pub use tender_core::cursor::{ActivityCursor, CursorError, InvoiceCursor};
 pub use tender_core::error::ErrorKind;
 pub use tender_core::fee_limit::{MaxLiquidityFee, MaxRoutingFee};
 pub use tender_core::fee_rate::{
-    FeeRate, MaxOnchainFeeRate, NotSatPerVb, ResolvedRate, SatPerVb, SatPerVbZero,
+    FeeRate, MaxOnchainSendFeeRate, MaxSpliceInFeeRate, NotSatPerVb, ResolvedRate, SatPerVb,
+    SatPerVbZero,
 };
 pub use tender_core::invoice::{DEFAULT_EXPIRY_SECS, Paid, address_qr, receive_qr};
 pub use tender_core::network::{Network, NotNetwork};
@@ -351,7 +352,8 @@ pub struct Wallet {
     our_to_self_delay: ToSelfDelay,
     max_liquidity_fee: MaxLiquidityFee,
     max_routing_fee: Option<MaxRoutingFee>,
-    max_onchain_fee_rate: MaxOnchainFeeRate,
+    max_splice_in_fee_rate: MaxSpliceInFeeRate,
+    max_onchain_send_fee_rate: MaxOnchainSendFeeRate,
     max_splice_in_fee_share: MaxSpliceInFeeShare,
     hand_offs: HandOffs,
     rgs_url: RgsUrl,
@@ -934,7 +936,7 @@ impl Wallet {
         let hand_offs = HandOffs::new(settings.stuck_send_after);
         let splice_in_config = SpliceInConfig {
             lsp: settings.lsp.node_id,
-            max_onchain_fee_rate: settings.max_onchain_fee_rate,
+            max_splice_in_fee_rate: settings.max_splice_in_fee_rate,
             max_splice_in_fee_share: settings.max_splice_in_fee_share,
         };
         let splice_slot = SpliceSlot::default();
@@ -972,7 +974,8 @@ impl Wallet {
             our_to_self_delay: settings.our_to_self_delay,
             max_liquidity_fee: settings.max_liquidity_fee,
             max_routing_fee: settings.max_routing_fee,
-            max_onchain_fee_rate: settings.max_onchain_fee_rate,
+            max_splice_in_fee_rate: settings.max_splice_in_fee_rate,
+            max_onchain_send_fee_rate: settings.max_onchain_send_fee_rate,
             max_splice_in_fee_share: settings.max_splice_in_fee_share,
             hand_offs,
             rgs_url: settings.rgs_url.clone(),
@@ -1137,7 +1140,8 @@ mod tests {
             our_to_self_delay: ToSelfDelay::default(),
             max_liquidity_fee: MaxLiquidityFee::default(),
             max_routing_fee: None,
-            max_onchain_fee_rate: MaxOnchainFeeRate::default(),
+            max_splice_in_fee_rate: MaxSpliceInFeeRate::default(),
+            max_onchain_send_fee_rate: MaxOnchainSendFeeRate::default(),
             max_splice_in_fee_share: MaxSpliceInFeeShare::default(),
             max_activity_entries: MaxActivityEntries::default(),
             stuck_send_after: StuckSendAfter::default(),

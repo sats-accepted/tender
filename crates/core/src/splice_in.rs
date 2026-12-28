@@ -6,7 +6,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use crate::amount::{Msat, Sat};
-use crate::fee_rate::{Bid, FeeRate, MaxOnchainFeeRate, ResolvedRate, SatPerVb};
+use crate::fee_rate::{Bid, FeeRate, MaxSpliceInFeeRate, ResolvedRate, SatPerVb};
 
 // rust-lightning 8653ce2e1: 42 common (interactivetxs.rs:58) + 172 P2WSH out + 384 old funding in (chan_utils.rs:134-150).
 const BASE_WEIGHT_WU: u64 = 598;
@@ -147,7 +147,7 @@ pub enum Hold {
     /// The fee-rate estimate is over the wallet's limit.
     FeeOverLimit {
         estimate: FeeRate,
-        limit: MaxOnchainFeeRate,
+        limit: MaxSpliceInFeeRate,
     },
     /// The splice's estimated fee is over `share` of the kept coins' total value.
     FeeOverShare {
@@ -237,7 +237,7 @@ fn kept<T>(coins: impl IntoIterator<Item = Coin<T>>, rate: FeeRate) -> Vec<Coin<
 pub fn decide<T>(
     channel: Channel,
     coins: impl IntoIterator<Item = Coin<T>>,
-    bid: Bid,
+    bid: Bid<MaxSpliceInFeeRate>,
     max_share: MaxSpliceInFeeShare,
 ) -> Decision<T> {
     let coins: Vec<Coin<T>> = coins.into_iter().collect();
@@ -319,7 +319,7 @@ pub enum HeldPart {
     FeeOverLimit {
         amount: Msat,
         estimate: SatPerVb,
-        limit: MaxOnchainFeeRate,
+        limit: MaxSpliceInFeeRate,
     },
     FeeOverShare {
         amount: Msat,
@@ -379,7 +379,7 @@ impl<T: Copy + Ord> FeeHold<T> {
 pub fn fee_hold<T: Copy + Ord>(
     decision: &Decision<T>,
     coins: &[Coin<T>],
-    bid: Bid,
+    bid: Bid<MaxSpliceInFeeRate>,
 ) -> Option<FeeHold<T>> {
     match *decision {
         Decision::Hold(Hold::FeeOverLimit { estimate, limit }) => {
@@ -447,11 +447,11 @@ mod tests {
         }
     }
 
-    fn estimate_bid(kwu: u64) -> Bid {
+    fn estimate_bid(kwu: u64) -> Bid<MaxSpliceInFeeRate> {
         Bid::resolve(
             None,
             FeeRate::from_sat_per_kwu(kwu),
-            MaxOnchainFeeRate::default(),
+            MaxSpliceInFeeRate::default(),
         )
     }
 
@@ -510,7 +510,7 @@ mod tests {
     fn no_confirmed_coins_holds_with_nothing() {
         let over_limit = Bid::OverLimit {
             estimate: FeeRate::from_sat_per_kwu(10_000),
-            limit: MaxOnchainFeeRate::default(),
+            limit: MaxSpliceInFeeRate::default(),
         };
         for channel in [Channel::Busy, Channel::Ready, Channel::Unavailable] {
             assert_eq!(
@@ -548,7 +548,7 @@ mod tests {
 
     #[test]
     fn confirmed_coins_when_the_estimate_is_over_the_limit_hold_with_fee_over_limit() {
-        let limit = MaxOnchainFeeRate::default();
+        let limit = MaxSpliceInFeeRate::default();
         let estimate = FeeRate::from_sat_per_kwu(6_251);
         let bid = Bid::resolve(None, estimate, limit);
         let held = Hold::FeeOverLimit { estimate, limit };
@@ -569,7 +569,7 @@ mod tests {
 
     #[test]
     fn an_estimate_exactly_at_the_limit_starts_a_splice() {
-        let limit = MaxOnchainFeeRate::default();
+        let limit = MaxSpliceInFeeRate::default();
         let estimate = FeeRate::from_sat_per_kwu(6_250);
         let bid = Bid::resolve(None, estimate, limit);
         assert_eq!(
@@ -786,7 +786,7 @@ mod tests {
 
     #[test]
     fn hold_reasons_follow_spec_precedence() {
-        let limit = MaxOnchainFeeRate(SatPerVb::new(1).unwrap());
+        let limit = MaxSpliceInFeeRate(SatPerVb::new(1).unwrap());
         let estimate = FeeRate::from_sat_per_kwu(1_000);
         let over_limit = Bid::resolve(None, estimate, limit);
         let share = MaxSpliceInFeeShare::default();
@@ -827,12 +827,12 @@ mod tests {
         ]
     }
 
-    fn any_bid() -> impl Strategy<Value = Bid> {
+    fn any_bid() -> impl Strategy<Value = Bid<MaxSpliceInFeeRate>> {
         let rate = prop_oneof![3 => 253..=25_000_u64, 1 => any::<u64>()]
             .prop_map(FeeRate::from_sat_per_kwu);
         let sat_vb = prop_oneof![3 => 1..=100_u64, 1 => 1..=u64::MAX]
             .prop_map(|v| SatPerVb::new(v).unwrap());
-        let limit = sat_vb.clone().prop_map(MaxOnchainFeeRate);
+        let limit = sat_vb.clone().prop_map(MaxSpliceInFeeRate);
         (proptest::option::of(sat_vb), rate, limit)
             .prop_map(|(named, estimate, limit)| Bid::resolve(named, estimate, limit))
     }
@@ -842,7 +842,7 @@ mod tests {
             .prop_map(|percent| MaxSpliceInFeeShare::new(percent).unwrap())
     }
 
-    fn estimate(sat_per_kwu: u64) -> Bid {
+    fn estimate(sat_per_kwu: u64) -> Bid<MaxSpliceInFeeRate> {
         Bid::Estimate(FeeRate::from_sat_per_kwu(sat_per_kwu))
     }
 
@@ -1011,7 +1011,11 @@ mod tests {
         }
     }
 
-    fn held(channel: Channel, coins: &[Coin<u32>], bid: Bid) -> Option<FeeHold<u32>> {
+    fn held(
+        channel: Channel,
+        coins: &[Coin<u32>],
+        bid: Bid<MaxSpliceInFeeRate>,
+    ) -> Option<FeeHold<u32>> {
         let decision = decide(
             channel,
             coins.iter().copied(),
@@ -1029,11 +1033,11 @@ mod tests {
         }
     }
 
-    fn over_limit_bid(kwu: u64) -> Bid {
+    fn over_limit_bid(kwu: u64) -> Bid<MaxSpliceInFeeRate> {
         Bid::resolve(
             None,
             FeeRate::from_sat_per_kwu(kwu),
-            MaxOnchainFeeRate::default(),
+            MaxSpliceInFeeRate::default(),
         )
     }
 
@@ -1064,7 +1068,7 @@ mod tests {
             Some(HeldPart::FeeOverLimit {
                 amount: Msat(600_000),
                 estimate: SatPerVb::new(26).unwrap(),
-                limit: MaxOnchainFeeRate::default(),
+                limit: MaxSpliceInFeeRate::default(),
             })
         );
         assert_eq!(
@@ -1110,7 +1114,7 @@ mod tests {
             Some(HeldPart::FeeOverLimit {
                 amount: Msat(600_000),
                 estimate: SatPerVb::new(26).unwrap(),
-                limit: MaxOnchainFeeRate::default(),
+                limit: MaxSpliceInFeeRate::default(),
             })
         );
         assert_eq!(
@@ -1180,7 +1184,7 @@ mod tests {
     #[test]
     fn a_hold_still_in_place_at_a_restart_is_raised_again_with_a_fresh_snapshot() {
         let coins = [coin(1, 50_000)];
-        let limit = MaxOnchainFeeRate(SatPerVb::new(4).unwrap());
+        let limit = MaxSpliceInFeeRate(SatPerVb::new(4).unwrap());
         let at = |kwu| {
             held(
                 Channel::Ready,

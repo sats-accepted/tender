@@ -259,15 +259,29 @@ state transitions and error semantics.
   - a send over the limit is refused, naming the estimate and the limit;
   - a splice-in over the limit is held and reported, naming both, and decided
     again on the next trigger.
-- The limit defaults to 25 sat/vB, and the daemon's
-  `--max-onchain-fee-rate-sat-per-vb` overrides it (spec 00, Fee limits). In
-  the year to 2026-12-04 the blocks' median fee rate, averaged over each
-  eight-hour window, never passed 7 sat/vB. Over three years, averaged over
+- There are two limits, one for each kind of rate the wallet chooses (spec 00,
+  Fee limits):
+  - a splice-in's defaults to 25 sat/vB, and the daemon's
+    `--max-splice-in-fee-rate-sat-per-vb` overrides it;
+  - a send's, when it names no rate, defaults to 15 sat/vB, and the daemon's
+    `--max-onchain-send-fee-rate-sat-per-vb` overrides it.
+
+  They are split because the two differ in who is waiting. A splice-in runs
+  without anyone asking for it, so a tight limit would leave deposits unspliced
+  through ordinary rises in fees. A send has a user present who can name a rate
+  in one step, so its limit is lower and catches a moderate spike before the
+  wallet pays for it unasked. In the year to 2026-12-04 the blocks' median fee
+  rate, averaged over each eight-hour window, never passed 7 sat/vB, so 15
+  sat/vB lets ordinary traffic through. Over three years, averaged over
   twelve-hour windows, it was above 25 sat/vB in about one window in nine. All
   of those windows were fee spikes (External evidence). A splice-in held by
-  the limit only waits, and at 25 sat/vB a single-coin splice-in costs about
-  5,500 sat. The limit is also the splice-in's absolute bound, in place of
+  its limit only waits, and at 25 sat/vB a single-coin splice-in costs about
+  5,500 sat. That limit is also the splice-in's absolute bound, in place of
   lightning-kmp's 2,000 sat cap.
+- The daemon refuses to start when the removed
+  `--max-onchain-fee-rate-sat-per-vb` or
+  `TENDER_MAX_ONCHAIN_FEE_RATE_SAT_PER_VB` is set, naming both replacements.
+  Ignoring it would raise a tighter limit to the defaults without a word.
 - A rate on a surface is whole sat/vB. The core holds it as sat/kWu
   (1 sat/vB = 250 sat/kWu), and raises it to LDK's floor of 253 sat/kWu
   (External evidence). When displayed on a surface, a rate the user named and
@@ -633,17 +647,18 @@ The stream (`Changed` and `HeldPart` in `crates/api`) gains these events:
   `/balance` but do not raise `onchain_received`, so the wallet's own channel
   or send activity does not wake subscribers watching for external deposits.
 - `splice_in_started`: a splice-in is negotiated and signed.
-- `splice_in_held`: coins are held over the fee-rate limit or the splice-in
-  fee share, carrying the held part as a snapshot when the hold began. Raised
-  once per hold, not once per block. A hold is its reason and the coins it
-  holds (for `fee_over_share`, those worth more than their input fee). A new
-  hold begins when either changes, or when the same coins are held again after
-  any other decision on them, such as a moment with no usable channel or a
-  splice-in that failed. A `fee_over_limit` hold holds every coin decided on,
-  so a fee change that leaves the estimate over the limit begins no new hold.
-  Under `fee_over_share`, a fee change that moves a coin across its input fee
-  changes the held set, so it begins a new hold if the new decision is still
-  `fee_over_share`. The wallet's estimate changes only when LDK Node refreshes
+- `splice_in_held`: coins are held over the splice-in fee-rate limit or the
+  splice-in fee share, carrying the held part as a snapshot when the hold
+  began. Raised once per hold, not once per block. A hold is its reason and
+  the coins it holds (for `fee_over_share`, those worth more than their input
+  fee). A new hold begins when either changes, or when the same coins are held
+  again after any other decision on them, such as a moment with no usable
+  channel or a splice-in that failed. A `fee_over_limit` hold holds every coin
+  decided on, so a fee change that leaves the estimate over the limit begins
+  no new hold. Under `fee_over_share`, a fee change that moves a coin across
+  its input fee changes the held set, so it begins a new hold if the new
+  decision is still `fee_over_share`. The wallet's estimate changes only when
+  LDK Node refreshes
   it, every 600 s (External evidence), so a refresh adds at most one event.
   The event's fields are a snapshot of the part when the hold began, not a
   live value. A later estimate or fee shows in `/balance`, the one live

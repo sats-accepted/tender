@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use crate::amount::{Msat, Sat};
 use crate::closing::{ChannelClaim, Unlocks, closing};
-use crate::fee_rate::{Bid, MaxOnchainFeeRate, SatPerVb};
+use crate::fee_rate::{Bid, MaxSpliceInFeeRate, SatPerVb};
 use crate::outgoing::{SendInFlight, Stuck, StuckSendAfter, outgoing};
 use crate::splice_in::{self, Coin, Decision, Hold, MaxSpliceInFeeShare, decide, input_fee};
 
@@ -107,7 +107,7 @@ pub enum PendingPart<Tx, Ch = Tx, Ph = Tx> {
     FeeOverLimit {
         amount: Msat,
         estimate: SatPerVb,
-        limit: MaxOnchainFeeRate,
+        limit: MaxSpliceInFeeRate,
     },
     FeeOverShare {
         amount: Msat,
@@ -183,7 +183,7 @@ pub struct BalanceSnapshot<Tx, Ch = Tx, Ph = Tx> {
     pub confirmed: Vec<Sat>,
     pub live_splice_ins: Vec<LiveSpliceIn<Tx>>,
     pub channel: splice_in::Channel,
-    pub bid: Bid,
+    pub bid: Bid<MaxSpliceInFeeRate>,
     pub max_splice_in_fee_share: MaxSpliceInFeeShare,
     /// What a closed channel owes the wallet, and what an open one would if it closed now.
     pub claims: Vec<ChannelClaim<Ch>>,
@@ -210,7 +210,7 @@ fn sum_sats(coins: &[Sat]) -> Msat {
 
 fn push_below_fee_partition<Tx, Ch, Ph>(
     confirmed: &[Sat],
-    bid: Bid,
+    bid: Bid<MaxSpliceInFeeRate>,
     pending: &mut Vec<PendingPart<Tx, Ch, Ph>>,
 ) -> Vec<Sat> {
     let Some(resolved) = bid.resolved() else {
@@ -233,7 +233,7 @@ fn push_below_fee_partition<Tx, Ch, Ph>(
 fn push_confirmed_parts<Tx, Ch, Ph>(
     confirmed: &[Sat],
     channel: splice_in::Channel,
-    bid: Bid,
+    bid: Bid<MaxSpliceInFeeRate>,
     max_share: MaxSpliceInFeeShare,
     pending: &mut Vec<PendingPart<Tx, Ch, Ph>>,
 ) {
@@ -559,7 +559,7 @@ mod tests {
 
     #[test]
     fn confirmed_coins_over_the_fee_limit_show_ceiled_estimate_above_limit() {
-        let limit = MaxOnchainFeeRate(SatPerVb::new(1).unwrap());
+        let limit = MaxSpliceInFeeRate(SatPerVb::new(1).unwrap());
         let estimate = FeeRate::from_sat_per_kwu(254);
         let computed = compute_balance(BalanceSnapshot {
             confirmed: vec![Sat(100_000)],
@@ -985,7 +985,7 @@ mod tests {
             limit_vb in 1..=30_u64,
             share_pct in MaxSpliceInFeeShare::MIN..=MaxSpliceInFeeShare::MAX,
         ) {
-            let limit = MaxOnchainFeeRate(SatPerVb::new(limit_vb).unwrap());
+            let limit = MaxSpliceInFeeRate(SatPerVb::new(limit_vb).unwrap());
             let bid = Bid::resolve(None, FeeRate::from_sat_per_kwu(estimate_kwu), limit);
             let confirmed_sats: Vec<Sat> = confirmed.iter().copied().map(Sat).collect();
             let computed = compute_balance(BalanceSnapshot::<u8> {

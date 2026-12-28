@@ -1,5 +1,5 @@
 //! Spec 03, Fee rate: whole sat/vB rates on surfaces, sat/kWu rates in the core with LDK's floor,
-//! the on-chain fee-rate limit, and bid resolution.
+//! the splice-in and on-chain send fee-rate limits, and bid resolution.
 
 use std::fmt;
 use std::str::FromStr;
@@ -130,46 +130,60 @@ impl From<SatPerVb> for FeeRate {
     }
 }
 
-impl From<MaxOnchainFeeRate> for FeeRate {
-    fn from(limit: MaxOnchainFeeRate) -> Self {
-        Self::from(limit.0)
-    }
-}
-
 impl fmt::Display for FeeRate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} sat/kWu", self.0)
     }
 }
 
-/// The highest on-chain fee rate the wallet chooses on its own; defaults to 25 sat/vB.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct MaxOnchainFeeRate(pub SatPerVb);
+macro_rules! fee_rate_limit {
+    ($(#[$doc:meta])* $name:ident = $default:literal) => {
+        $(#[$doc])*
+        #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+        pub struct $name(pub SatPerVb);
 
-impl MaxOnchainFeeRate {
-    /// 25 sat/vB (spec 03, Fee rate).
-    pub const DEFAULT: Self = Self(SatPerVb(25));
+        impl $name {
+            /// Spec 03, Fee rate.
+            pub const DEFAULT: Self = Self(SatPerVb($default));
+        }
+
+        impl Default for $name {
+            fn default() -> Self {
+                Self::DEFAULT
+            }
+        }
+
+        impl FromStr for $name {
+            type Err = NotSatPerVb;
+
+            fn from_str(digits: &str) -> Result<Self, NotSatPerVb> {
+                digits.parse().map(Self)
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                self.0.fmt(f)
+            }
+        }
+
+        impl From<$name> for FeeRate {
+            fn from(limit: $name) -> Self {
+                Self::from(limit.0)
+            }
+        }
+    };
 }
 
-impl Default for MaxOnchainFeeRate {
-    fn default() -> Self {
-        Self::DEFAULT
-    }
-}
+fee_rate_limit!(
+    /// The highest on-chain fee rate an automatic splice-in bids; defaults to 25 sat/vB.
+    MaxSpliceInFeeRate = 25
+);
 
-impl FromStr for MaxOnchainFeeRate {
-    type Err = NotSatPerVb;
-
-    fn from_str(digits: &str) -> Result<Self, NotSatPerVb> {
-        digits.parse().map(Self)
-    }
-}
-
-impl fmt::Display for MaxOnchainFeeRate {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
+fee_rate_limit!(
+    /// The highest on-chain fee rate a send that names none bids; defaults to 15 sat/vB.
+    MaxOnchainSendFeeRate = 15
+);
 
 /// A resolved on-chain fee rate carrying its origin (spec 03, Fee rate).
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -202,26 +216,26 @@ impl fmt::Display for ResolvedRate {
 
 /// The resolved on-chain fee-rate bid for a splice or send.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Bid {
+pub enum Bid<L> {
     /// No rate was named, and LDK's estimate is within the limit.
     Estimate(FeeRate),
     /// A rate named by the caller, with no limit check; keeps the given whole sat/vB.
     Named(SatPerVb),
     /// No rate was named, and LDK's estimate is over the limit.
-    OverLimit {
-        estimate: FeeRate,
-        limit: MaxOnchainFeeRate,
-    },
+    OverLimit { estimate: FeeRate, limit: L },
 }
 
-impl Bid {
+impl<L: Copy> Bid<L> {
     /// Resolves `named` without a limit check when given, else `estimate` if at most `limit`,
     /// else [`Self::OverLimit`].
-    pub fn resolve(named: Option<SatPerVb>, estimate: FeeRate, limit: MaxOnchainFeeRate) -> Self {
+    pub fn resolve(named: Option<SatPerVb>, estimate: FeeRate, limit: L) -> Self
+    where
+        L: Into<FeeRate>,
+    {
         if let Some(named) = named {
             return Self::Named(named);
         }
-        if estimate > FeeRate::from(limit) {
+        if estimate > limit.into() {
             Self::OverLimit { estimate, limit }
         } else {
             Self::Estimate(estimate)
@@ -293,8 +307,8 @@ mod tests {
     }
 
     #[test]
-    fn the_onchain_fee_rate_limit_defaults_to_25_sat_per_vb() {
-        let default = MaxOnchainFeeRate::default();
+    fn the_splice_in_fee_rate_limit_defaults_to_25_sat_per_vb() {
+        let default = MaxSpliceInFeeRate::default();
         assert_eq!(default.0.get(), 25);
         assert_eq!(FeeRate::from(default).sat_per_kwu(), 6_250);
         assert_eq!(default.to_string(), "25 sat/vB");
@@ -302,8 +316,17 @@ mod tests {
     }
 
     #[test]
+    fn the_onchain_send_fee_rate_limit_defaults_to_15_sat_per_vb() {
+        let default = MaxOnchainSendFeeRate::default();
+        assert_eq!(default.0.get(), 15);
+        assert_eq!(FeeRate::from(default).sat_per_kwu(), 3_750);
+        assert_eq!(default.to_string(), "15 sat/vB");
+        assert_eq!("15".parse(), Ok(default));
+    }
+
+    #[test]
     fn a_named_rate_is_used_as_given_with_no_limit_check() {
-        let limit = MaxOnchainFeeRate::default();
+        let limit = MaxSpliceInFeeRate::default();
         let estimate = FeeRate::from_sat_per_kwu(1_000);
         let high = Bid::resolve(Some(sat_vb(100)), estimate, limit);
         assert_eq!(high, Bid::Named(sat_vb(100)));
@@ -328,7 +351,7 @@ mod tests {
         assert_eq!(FeeRate::from_sat_per_kwu(500).sat_per_vb_ceil(), sat_vb(2));
         assert_eq!(FeeRate::from_sat_per_kwu(501).sat_per_vb_ceil(), sat_vb(3));
 
-        let limit = MaxOnchainFeeRate::default();
+        let limit = MaxSpliceInFeeRate::default();
         let floor_estimate = Bid::resolve(None, FeeRate::from_sat_per_kwu(253), limit);
         let floor_resolved = floor_estimate.resolved().unwrap();
         assert_eq!(floor_resolved.sat_per_vb(), sat_vb(2));
@@ -343,7 +366,7 @@ mod tests {
 
     #[test]
     fn an_estimate_at_the_limit_is_accepted_and_one_over_it_is_over_limit() {
-        let limit = MaxOnchainFeeRate::default();
+        let limit = MaxSpliceInFeeRate::default();
         let at_limit = FeeRate::from_sat_per_kwu(6_250);
         let over_limit = FeeRate::from_sat_per_kwu(6_251);
         assert_eq!(Bid::resolve(None, at_limit, limit), Bid::Estimate(at_limit));
@@ -355,7 +378,7 @@ mod tests {
             }
         );
 
-        let one = MaxOnchainFeeRate(sat_vb(1));
+        let one = MaxSpliceInFeeRate(sat_vb(1));
         let floor = FeeRate::from_sat_per_kwu(253);
         let above_floor = FeeRate::from_sat_per_kwu(254);
         assert_eq!(Bid::resolve(None, floor, one), Bid::Estimate(floor));
@@ -411,7 +434,7 @@ mod tests {
         fn bid_resolution_uses_named_else_checks_estimate_against_limit(
             named in proptest::option::of(any_sat_per_vb()),
             estimate in any_fee_rate(),
-            limit in any_sat_per_vb().prop_map(MaxOnchainFeeRate),
+            limit in any_sat_per_vb().prop_map(MaxSpliceInFeeRate),
         ) {
             let bid = Bid::resolve(named, estimate, limit);
             match named {

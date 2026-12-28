@@ -10,7 +10,7 @@ use ldk_node::lightning::ln::msgs::SocketAddress;
 use ldk_node::logger::LogLevel;
 use tender_core::activity::MaxActivityEntries;
 use tender_core::fee_limit::{MaxLiquidityFee, MaxRoutingFee};
-use tender_core::fee_rate::MaxOnchainFeeRate;
+use tender_core::fee_rate::{MaxOnchainSendFeeRate, MaxSpliceInFeeRate};
 use tender_core::network::Network;
 use tender_core::outgoing::StuckSendAfter;
 use tender_core::splice_in::MaxSpliceInFeeShare;
@@ -548,7 +548,8 @@ pub struct Settings {
     pub our_to_self_delay: ToSelfDelay,
     pub max_liquidity_fee: MaxLiquidityFee,
     pub max_routing_fee: Option<MaxRoutingFee>,
-    pub max_onchain_fee_rate: MaxOnchainFeeRate,
+    pub max_splice_in_fee_rate: MaxSpliceInFeeRate,
+    pub max_onchain_send_fee_rate: MaxOnchainSendFeeRate,
     pub max_splice_in_fee_share: MaxSpliceInFeeShare,
     pub max_activity_entries: MaxActivityEntries,
     pub stuck_send_after: StuckSendAfter,
@@ -580,8 +581,19 @@ impl fmt::Display for Settings {
         write!(f, ", at most {}", self.max_liquidity_fee)?;
         self.max_routing_fee
             .map_or(Ok(()), |fee| write!(f, " and {fee} by default"))?;
-        if self.max_onchain_fee_rate != MaxOnchainFeeRate::default() {
-            write!(f, ", max on-chain fee rate {}", self.max_onchain_fee_rate)?;
+        if self.max_splice_in_fee_rate != MaxSpliceInFeeRate::default() {
+            write!(
+                f,
+                ", max splice-in fee rate {}",
+                self.max_splice_in_fee_rate
+            )?;
+        }
+        if self.max_onchain_send_fee_rate != MaxOnchainSendFeeRate::default() {
+            write!(
+                f,
+                ", max on-chain send fee rate {}",
+                self.max_onchain_send_fee_rate
+            )?;
         }
         if self.max_splice_in_fee_share != MaxSpliceInFeeShare::default() {
             write!(
@@ -790,7 +802,8 @@ mod tests {
             our_to_self_delay: ToSelfDelay::default(),
             max_liquidity_fee: MaxLiquidityFee::default(),
             max_routing_fee: None,
-            max_onchain_fee_rate: MaxOnchainFeeRate::default(),
+            max_splice_in_fee_rate: MaxSpliceInFeeRate::default(),
+            max_onchain_send_fee_rate: MaxOnchainSendFeeRate::default(),
             max_splice_in_fee_share: MaxSpliceInFeeShare::default(),
             max_activity_entries: MaxActivityEntries::default(),
             stuck_send_after: StuckSendAfter::default(),
@@ -805,7 +818,8 @@ mod tests {
         assert!(!shown.contains("logs to"), "{shown}");
         assert!(!shown.contains("on-chain sync"), "{shown}");
         assert!(!shown.contains("to_self_delay"), "{shown}");
-        assert!(!shown.contains("max on-chain fee rate"), "{shown}");
+        assert!(!shown.contains("max splice-in fee rate"), "{shown}");
+        assert!(!shown.contains("max on-chain send fee rate"), "{shown}");
         assert!(!shown.contains("max splice-in fee share"), "{shown}");
         assert!(!shown.contains("max activity entries"), "{shown}");
         assert!(!shown.contains("sends stuck"), "{shown}");
@@ -813,7 +827,8 @@ mod tests {
             onchain_sync_interval: Some(OnchainSyncInterval::new(10).unwrap()),
             log: LogSink::Facade,
             our_to_self_delay: ToSelfDelay::new(288).unwrap(),
-            max_onchain_fee_rate: "10".parse().unwrap(),
+            max_splice_in_fee_rate: "10".parse().unwrap(),
+            max_onchain_send_fee_rate: "8".parse().unwrap(),
             max_splice_in_fee_share: "20".parse().unwrap(),
             max_activity_entries: MaxActivityEntries::new(500).unwrap(),
             stuck_send_after: StuckSendAfter(Duration::from_secs(90)),
@@ -827,8 +842,9 @@ mod tests {
         );
         assert!(
             with_facade.to_string().ends_with(
-                ", max on-chain fee rate 10 sat/vB, max splice-in fee share 20%, max activity \
-                 entries 500 entries, sends stuck after 90 s"
+                ", max splice-in fee rate 10 sat/vB, max on-chain send fee rate 8 sat/vB, max \
+                 splice-in fee share 20%, max activity entries 500 entries, sends stuck \
+                 after 90 s"
             ),
             "{with_facade}"
         );

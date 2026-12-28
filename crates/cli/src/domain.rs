@@ -18,7 +18,7 @@ use tender_core::amount::Msat;
 use tender_core::balance::{PendingPart, SignedSplice};
 use tender_core::closing::Unlocks;
 use tender_core::fee_limit::MaxRoutingFee;
-use tender_core::fee_rate::{MaxOnchainFeeRate, SatPerVb};
+use tender_core::fee_rate::{MaxSpliceInFeeRate, SatPerVb};
 use tender_core::invoice::Paid;
 use tender_core::splice_in::MaxSpliceInFeeShare;
 
@@ -394,7 +394,7 @@ fn pending_part_from_wire(part: wire::PendingPart) -> Result<PendingPart<String>
         } => Ok(PendingPart::FeeOverLimit {
             amount: amount_msat.0,
             estimate: rate(estimate_sat_per_vb, "fee_over_limit", "estimate_sat_per_vb")?,
-            limit: MaxOnchainFeeRate(rate(
+            limit: MaxSpliceInFeeRate(rate(
                 limit_sat_per_vb,
                 "fee_over_limit",
                 "limit_sat_per_vb",

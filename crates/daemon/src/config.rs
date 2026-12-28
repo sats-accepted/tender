@@ -10,9 +10,9 @@ use tender_core::amount::{Msat, Ppm};
 use tender_core::fee_limit::{MaxLiquidityFee, MaxRoutingFee};
 use tender_core::network::Network;
 use tender_node::{
-    DataDir, EsploraLimits, EsploraUrl, LogSink, Lsp, MaxOnchainFeeRate, MaxSpliceInFeeShare,
-    NetworkDir, NetworkGraphCapacity, OnchainSyncInterval, PublicKey, RgsUrl, Settings,
-    SocketAddress, StuckSendAfter, ToSelfDelay,
+    DataDir, EsploraLimits, EsploraUrl, LogSink, Lsp, MaxOnchainSendFeeRate, MaxSpliceInFeeRate,
+    MaxSpliceInFeeShare, NetworkDir, NetworkGraphCapacity, OnchainSyncInterval, PublicKey, RgsUrl,
+    Settings, SocketAddress, StuckSendAfter, ToSelfDelay,
 };
 
 use crate::socket::{SocketPath, SocketPathError};
@@ -141,9 +141,19 @@ pub struct Config {
     /// limit [default: 1% of the amount plus 50 sat]
     #[arg(long, env = "TENDER_MAX_ROUTING_FEE_MSAT")]
     max_routing_fee_msat: Option<u64>,
-    /// The highest on-chain fee rate the wallet bids on its own, in whole sat/vB [default: 25]
-    #[arg(long, env = "TENDER_MAX_ONCHAIN_FEE_RATE_SAT_PER_VB")]
-    max_onchain_fee_rate_sat_per_vb: Option<MaxOnchainFeeRate>,
+    /// The highest on-chain fee rate an automatic splice-in bids, in whole sat/vB [default: 25]
+    #[arg(long, env = "TENDER_MAX_SPLICE_IN_FEE_RATE_SAT_PER_VB")]
+    max_splice_in_fee_rate_sat_per_vb: Option<MaxSpliceInFeeRate>,
+    /// The highest on-chain fee rate a send that names none bids, in whole sat/vB [default: 15]
+    #[arg(long, env = "TENDER_MAX_ONCHAIN_SEND_FEE_RATE_SAT_PER_VB")]
+    max_onchain_send_fee_rate_sat_per_vb: Option<MaxOnchainSendFeeRate>,
+    // Replaced by the two limits above; still parsed so that setting it is refused, not ignored.
+    #[arg(
+        long = "max-onchain-fee-rate-sat-per-vb",
+        env = "TENDER_MAX_ONCHAIN_FEE_RATE_SAT_PER_VB",
+        hide = true
+    )]
+    removed_max_onchain_fee_rate: Option<OsString>,
     /// The largest share of a splice-in's coins its fee may take, in whole percent (1..=99)
     /// [default: 30]
     #[arg(long, env = "TENDER_MAX_SPLICE_IN_FEE_PERCENT")]
@@ -180,12 +190,23 @@ pub enum ConfigError {
     DefaultSocket(#[source] SocketPathError),
     #[error("no --socket is given and XDG_RUNTIME_DIR, under which it defaults, is unset")]
     NoSocket,
+    #[error(
+        "--max-onchain-fee-rate-sat-per-vb and TENDER_MAX_ONCHAIN_FEE_RATE_SAT_PER_VB are \
+         removed; set --max-splice-in-fee-rate-sat-per-vb \
+         (TENDER_MAX_SPLICE_IN_FEE_RATE_SAT_PER_VB) and \
+         --max-onchain-send-fee-rate-sat-per-vb \
+         (TENDER_MAX_ONCHAIN_SEND_FEE_RATE_SAT_PER_VB) instead"
+    )]
+    RemovedOnchainFeeRateLimit,
 }
 
 impl Config {
     /// The daemon `config` describes, its socket defaulting under `runtime_dir`, the value of
     /// `XDG_RUNTIME_DIR`.
     pub fn daemon(self, runtime_dir: Option<PathBuf>) -> Result<Daemon, ConfigError> {
+        if self.removed_max_onchain_fee_rate.is_some() {
+            return Err(ConfigError::RemovedOnchainFeeRateLimit);
+        }
         let socket = match (self.socket, runtime_dir) {
             (Some(socket), _) => socket,
             (None, Some(dir)) => dir
@@ -222,7 +243,10 @@ impl Config {
                 max_routing_fee: self
                     .max_routing_fee_msat
                     .map(|msat| MaxRoutingFee(Msat(msat))),
-                max_onchain_fee_rate: self.max_onchain_fee_rate_sat_per_vb.unwrap_or_default(),
+                max_splice_in_fee_rate: self.max_splice_in_fee_rate_sat_per_vb.unwrap_or_default(),
+                max_onchain_send_fee_rate: self
+                    .max_onchain_send_fee_rate_sat_per_vb
+                    .unwrap_or_default(),
                 max_splice_in_fee_share: self.max_splice_in_fee_percent.unwrap_or_default(),
                 max_activity_entries: tender_node::MaxActivityEntries::default(),
                 stuck_send_after: self
@@ -290,7 +314,8 @@ mod tests {
             "--max-liquidity-fee-msat=1000000",
             "--max-liquidity-fee-ppm=50000",
             "--max-routing-fee-msat=5000",
-            "--max-onchain-fee-rate-sat-per-vb=12",
+            "--max-splice-in-fee-rate-sat-per-vb=12",
+            "--max-onchain-send-fee-rate-sat-per-vb=9",
             "--max-splice-in-fee-percent=15",
             "--stuck-send-after-secs=90",
             "--graph-capacity-nodes=1000",
@@ -324,7 +349,8 @@ mod tests {
                     total: Some(Msat(1_000_000)),
                 },
                 max_routing_fee: Some(MaxRoutingFee(Msat(5_000))),
-                max_onchain_fee_rate: "12".parse().unwrap(),
+                max_splice_in_fee_rate: "12".parse().unwrap(),
+                max_onchain_send_fee_rate: "9".parse().unwrap(),
                 max_splice_in_fee_share: "15".parse().unwrap(),
                 max_activity_entries: tender_node::MaxActivityEntries::default(),
                 stuck_send_after: StuckSendAfter(Duration::from_secs(90)),
@@ -586,8 +612,12 @@ mod tests {
     fn onchain_fee_rate_splice_in_share_and_stuck_sends_default_and_refuse_invalid_overrides() {
         let defaults = with(&[]).daemon(Some("/run/user/1000".into())).unwrap();
         assert_eq!(
-            defaults.settings.max_onchain_fee_rate,
-            MaxOnchainFeeRate::default()
+            defaults.settings.max_splice_in_fee_rate,
+            MaxSpliceInFeeRate::default()
+        );
+        assert_eq!(
+            defaults.settings.max_onchain_send_fee_rate,
+            MaxOnchainSendFeeRate::default()
         );
         assert_eq!(
             defaults.settings.max_splice_in_fee_share,
@@ -599,8 +629,10 @@ mod tests {
         );
 
         for flag in [
-            "--max-onchain-fee-rate-sat-per-vb=0",
-            "--max-onchain-fee-rate-sat-per-vb=1.5",
+            "--max-splice-in-fee-rate-sat-per-vb=0",
+            "--max-splice-in-fee-rate-sat-per-vb=1.5",
+            "--max-onchain-send-fee-rate-sat-per-vb=0",
+            "--max-onchain-send-fee-rate-sat-per-vb=1.5",
             "--max-splice-in-fee-percent=0",
             "--max-splice-in-fee-percent=100",
             "--max-splice-in-fee-percent=30%",
@@ -615,5 +647,30 @@ mod tests {
                 "{flag}"
             );
         }
+    }
+
+    #[test]
+    fn the_removed_onchain_fee_rate_flag_is_refused() {
+        for value in ["4", ""] {
+            let flag = format!("--max-onchain-fee-rate-sat-per-vb={value}");
+            assert_eq!(
+                with(&[&flag]).daemon(Some("/run/user/1000".into())),
+                Err(ConfigError::RemovedOnchainFeeRateLimit),
+                "{flag}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_removed_onchain_fee_rate_environment_variable_is_still_read() {
+        let command = Config::augment_args(clap::Command::new("tenderd"));
+        let removed = command
+            .get_arguments()
+            .find(|arg| arg.get_long() == Some("max-onchain-fee-rate-sat-per-vb"))
+            .unwrap();
+        assert_eq!(
+            removed.get_env(),
+            Some("TENDER_MAX_ONCHAIN_FEE_RATE_SAT_PER_VB".as_ref())
+        );
     }
 }

@@ -18,7 +18,7 @@ use ldk_node::{
 use tender_core::activity::SpliceInActivityStatus;
 use tender_core::amount::Sat;
 use tender_core::balance::SignedSplice;
-use tender_core::fee_rate::{Bid, FeeRate, MaxOnchainFeeRate};
+use tender_core::fee_rate::{Bid, FeeRate, MaxSpliceInFeeRate};
 use tender_core::receive::UnlockedSplice;
 use tender_core::splice_in::{
     Channel as CoreChannel, Coin, Decision, HeldPart, LastHold, MaxSpliceInFeeShare, behind_bought,
@@ -122,7 +122,7 @@ pub(crate) enum SpliceInEvent {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct SpliceInConfig {
     pub(crate) lsp: PublicKey,
-    pub(crate) max_onchain_fee_rate: MaxOnchainFeeRate,
+    pub(crate) max_splice_in_fee_rate: MaxSpliceInFeeRate,
     pub(crate) max_splice_in_fee_share: MaxSpliceInFeeShare,
 }
 
@@ -487,7 +487,11 @@ async fn decide_on(
         snapshot.has_negotiating_send,
     );
     let coins = confirmed_unreserved_coins(&snapshot.unspent);
-    let bid = Bid::resolve(None, snapshot.funding_fee_rate, config.max_onchain_fee_rate);
+    let bid = Bid::resolve(
+        None,
+        snapshot.funding_fee_rate,
+        config.max_splice_in_fee_rate,
+    );
     let decision = decide(
         channel,
         coins.iter().copied(),
@@ -1303,7 +1307,7 @@ pub(crate) mod tests {
     fn config() -> SpliceInConfig {
         SpliceInConfig {
             lsp: lsp(),
-            max_onchain_fee_rate: MaxOnchainFeeRate::default(),
+            max_splice_in_fee_rate: MaxSpliceInFeeRate::default(),
             max_splice_in_fee_share: MaxSpliceInFeeShare::default(),
         }
     }
@@ -1682,9 +1686,9 @@ pub(crate) mod tests {
     fn driver_raises_splice_in_held_over_the_limit_with_the_estimate_and_the_limit() {
         let kv = KvStore::in_memory();
         let mut last_hold = LastHold::default();
-        let limit = MaxOnchainFeeRate(SatPerVb::new(4).unwrap());
+        let limit = MaxSpliceInFeeRate(SatPerVb::new(4).unwrap());
         let config = SpliceInConfig {
-            max_onchain_fee_rate: limit,
+            max_splice_in_fee_rate: limit,
             ..config()
         };
         let unspent = || vec![confirmed_utxo(0, 50_000, false)];
@@ -1739,9 +1743,9 @@ pub(crate) mod tests {
     fn driver_raises_splice_in_held_again_once_a_failed_splice_frees_the_same_coins() {
         let kv = KvStore::in_memory();
         let mut last_hold = LastHold::default();
-        let limit = MaxOnchainFeeRate(SatPerVb::new(4).unwrap());
+        let limit = MaxSpliceInFeeRate(SatPerVb::new(4).unwrap());
         let config = SpliceInConfig {
-            max_onchain_fee_rate: limit,
+            max_splice_in_fee_rate: limit,
             ..config()
         };
         let id = UserSpliceId(400);

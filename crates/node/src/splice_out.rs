@@ -19,7 +19,7 @@ use ldk_node::{
 };
 use tender_core::amount::Sat;
 use tender_core::error::ErrorKind;
-use tender_core::fee_rate::{FeeRate, MaxOnchainFeeRate, ResolvedRate, SatPerVb};
+use tender_core::fee_rate::{FeeRate, MaxOnchainSendFeeRate, ResolvedRate, SatPerVb};
 use tender_core::network::Network;
 use tender_core::onchain_send::{
     self, Amount, BumpChannel, BumpChannelState, BumpChannelView, NamedRate, RateRefused, Refused,
@@ -774,7 +774,7 @@ fn most_direct<N: SpliceOutNode>(node: &N, to: &Address, rate: FeeRate) -> Resul
 pub(crate) fn decide<N: SpliceOutNode>(
     node: &N,
     request: &Request,
-    limit: MaxOnchainFeeRate,
+    limit: MaxOnchainSendFeeRate,
     negotiating: &Negotiating,
 ) -> Result<(FeeRate, Plan), OnchainSendReason> {
     if let Some(stop) = node.fail_stop() {
@@ -872,7 +872,7 @@ impl Patience {
 struct Sender<N> {
     activity: ActivityStore,
     kv: KvStore,
-    limit: MaxOnchainFeeRate,
+    limit: MaxOnchainSendFeeRate,
     node: N,
 }
 
@@ -1686,7 +1686,7 @@ impl Wallet {
         Sender {
             activity: self.activity.clone(),
             kv: self.kv.clone(),
-            limit: self.max_onchain_fee_rate,
+            limit: self.max_onchain_send_fee_rate,
             node: LspNode {
                 node: Arc::clone(&self.node),
                 lsp: self.lsp,
@@ -2126,7 +2126,7 @@ pub(crate) mod tests {
         Sender {
             activity: ActivityStore::new(kv.clone()),
             kv: kv.clone(),
-            limit: MaxOnchainFeeRate::default(),
+            limit: MaxOnchainSendFeeRate::default(),
             node: node.clone(),
         }
     }
@@ -2392,7 +2392,7 @@ pub(crate) mod tests {
     #[test]
     fn a_send_whose_rate_or_amount_is_refused_records_nothing() {
         let dear = FakeNode::usable();
-        dear.set(|fake| fake.estimate = FeeRate::from_sat_per_kwu(6_251));
+        dear.set(|fake| fake.estimate = FeeRate::from_sat_per_kwu(3_751));
         let over = refused(&dear, request());
         assert!(matches!(
             over.reason(),

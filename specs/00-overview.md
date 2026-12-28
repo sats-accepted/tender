@@ -254,7 +254,13 @@ questions).
   limit has to be set. A default lets ordinary payments through and refuses a
   quote far above what the market charges. Each value below names its source,
   and a limit that another spec owns gives its default there. The defaults for
-  the on-chain fee rate and the splice-in fee share are in spec 03.
+  the two on-chain fee rates and the splice-in fee share are in spec 03.
+- The on-chain fee rate has two limits, because only one of the two has a user
+  waiting. An automatic splice-in is bounded at 25 sat/vB
+  (`--max-splice-in-fee-rate-sat-per-vb`), so that deposits are not held up by
+  ordinary rises in fees. A send that names no rate is bounded at 15 sat/vB
+  (`--max-onchain-send-fee-rate-sat-per-vb`), since its user can name a higher
+  one (spec 03, Fee rate).
 - The routing-fee limit defaults to 1% of the amount plus 50 sat, the limit
   LDK applies to a send that names none (External evidence).
 - The wallet chooses among the LSP's quotes itself: the cheapest
@@ -336,7 +342,7 @@ daemon does not register a webhook.
 | LSP offline, no payments pending | Cannot send or receive. The balance is still shown | The wallet's. Nothing is at risk while it waits, and nothing closes the channel |
 | LSP goes silent after the wallet revealed the preimage of a payment it received | The payment shows as received but the channel stops updating | At risk: the LSP can wait for the payment's expiry and claim it on chain. To claim it first the wallet has to be running, with confirmed coins it has synced that cover both its commitment and its claim at LDK's target rate (Open questions) |
 | The wallet closes the channel with too few confirmed coins for the child at LDK's target rate | The close waits, though the coins might pay a lower rate. A large enough deposit gets it out once it confirms | The wallet's, but for a payment it has claimed that expires first, as in the row above |
-| The wallet closes the channel while fees are high, or its close stays unconfirmed for many blocks | The close and its claims confirm at LDK's target rate, up to 5 times the estimate and over the on-chain fee-rate limit | The wallet's, less a fee that can take every coin it has on chain. The channel's balance does not pay any of it |
+| The wallet closes the channel while fees are high, or its close stays unconfirmed for many blocks | The close and its claims confirm at LDK's target rate, up to 5 times the estimate, whatever the on-chain fee-rate limits | The wallet's, less a fee that can take every coin it has on chain. The channel's balance does not pay any of it |
 | The LSP goes silent and so does the chain source its operator runs: it drops the wallet's close, hides new blocks or inflates the fee estimates | The close stays unconfirmed however many coins the wallet has, or pays far more than it needs to | The wallet's, but for a payment it has claimed that expires first, which the LSP can then claim. A chain source of the user's own avoids it (What the defaults trust) |
 | The wallet starts on a stale store (a rolled-back server or a restored backup, spec 06) that holds a sent payment at least 3 blocks past its expiry, or a received one it has claimed that expires within 36 blocks or has expired | The wallet closes the channel on a revoked commitment, and broadcasts it at once if it has confirmed coins. With none, the close is saved, across restarts, and goes out if a deposit confirms while the channel's funding is still unspent. An honest LSP the wallet reaches closes on its latest state, and once that confirms a deposit sends nothing, so with no coins at the start the loss takes an LSP that is unreachable, holds its close back or cannot get it confirmed (External evidence) | The LSP can claim the whole channel balance once the revoked commitment confirms. If the LSP's close confirms instead, the wallet is paid its balance |
 | The wallet starts on a stale store, such as when it restarts after halting on the LSP's proof that it is stale (spec 06), after the LSP has closed the channel and before the wallet has seen that close confirm | The LSP no longer knows the channel and answers the wallet's `channel_reestablish` with an invalid one, on which the wallet closes on its own revoked commitment, sent or saved as in the row above. No payment need be near its expiry. A host never starts from an old copy, and after such a halt does not start a wallet with coins on chain until the LSP's close has confirmed (spec 06, External evidence) | The LSP can claim the whole channel balance once the revoked commitment confirms. If the LSP's close confirms instead, the wallet is paid its balance |
@@ -1109,10 +1115,10 @@ checked on the date in External evidence.
   proportional cap in LDK Node beside the total, as jkczyz proposed in
   ldk-node#999.
 - **A limit on what the wallet's own close pays.** Holding the close back
-  over the on-chain fee-rate limit would leave the balance in the channel,
-  so the limit should cap the rate and the close go out at it. Settled by an
+  over an on-chain fee-rate limit would leave the balance in the channel,
+  so a limit should cap the rate and the close go out at it. Settled by an
   LDK Node setting that caps the rate of the close and its claims, and by
-  whether a claimed payment about to expire may cost more than the limit.
+  whether a claimed payment about to expire may cost more than that limit.
 - **A close with too few coins for LDK's target rate.** LDK broadcasts
   nothing, though the coins might pay a rate that confirms. Settled by a
   rust-lightning change that pays the highest rate the coins allow, less what

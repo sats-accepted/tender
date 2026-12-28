@@ -456,7 +456,7 @@ mod tests {
 
     #[test]
     fn balance_wire_maps_held_pending_parts() {
-        use tender_node::{MaxOnchainFeeRate, MaxSpliceInFeeShare, Msat, SatPerVb};
+        use tender_node::{MaxSpliceInFeeRate, MaxSpliceInFeeShare, Msat, SatPerVb};
 
         let msat = |v| MsatString(Msat(v));
         check_pending_part_wire(
@@ -485,7 +485,7 @@ mod tests {
             PendingPart::FeeOverLimit {
                 amount: Msat(10_000),
                 estimate: SatPerVb::new(26).unwrap(),
-                limit: MaxOnchainFeeRate::default(),
+                limit: MaxSpliceInFeeRate::default(),
             },
             WirePendingPart::FeeOverLimit {
                 amount_msat: msat(10_000),

@@ -1143,7 +1143,7 @@ mod tests {
         KVStoreSync, PageToken, PaginatedKVStoreSync, PaginatedKVStoreSyncWrapper,
         PaginatedListResponse,
     };
-    use tender_core::fee_rate::{FeeRate, MaxOnchainFeeRate};
+    use tender_core::fee_rate::{FeeRate, MaxSpliceInFeeRate};
     use tender_core::onchain_send::Amount;
     use tender_core::splice_in::MaxSpliceInFeeShare;
 
@@ -1901,7 +1901,7 @@ mod tests {
         );
         let config = SpliceInConfig {
             lsp: usable_channel().counterparty.node_id,
-            max_onchain_fee_rate: MaxOnchainFeeRate::default(),
+            max_splice_in_fee_rate: MaxSpliceInFeeRate::default(),
             max_splice_in_fee_share: MaxSpliceInFeeShare::default(),
         };
         let mut state = LoopState {
@@ -2665,7 +2665,7 @@ mod tests {
         );
         let config = SpliceInConfig {
             lsp: usable_channel().counterparty.node_id,
-            max_onchain_fee_rate: MaxOnchainFeeRate::default(),
+            max_splice_in_fee_rate: MaxSpliceInFeeRate::default(),
             max_splice_in_fee_share: MaxSpliceInFeeShare::default(),
         };
         let mut state = LoopState {

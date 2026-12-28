@@ -15,7 +15,7 @@ use tender_api::{OnchainPaymentState, PROBLEM_PREFIX, ProblemDetails};
 use tender_core::amount::{Msat, Sat};
 use tender_core::error::ErrorKind;
 use tender_core::fee_limit::MaxRoutingFee;
-use tender_core::fee_rate::{FeeRate, MaxOnchainFeeRate, SatPerVb};
+use tender_core::fee_rate::{FeeRate, MaxOnchainSendFeeRate, SatPerVb};
 use tender_core::network::Network;
 use tender_core::onchain_send::SignedState;
 use tender_core::quote::{PaymentSizes, Refusal};
@@ -192,7 +192,7 @@ pub(super) enum WalletProblem {
     },
     FeeRateOverLimit {
         estimate: FeeRate,
-        limit: MaxOnchainFeeRate,
+        limit: MaxOnchainSendFeeRate,
     },
     FeeRateTooLow,
     InvoiceExpired,
@@ -516,7 +516,7 @@ impl WalletProblem {
             }
             Self::FeeRateOverLimit { .. } => {
                 "The estimate `estimate_sat_per_vb` is over `limit_sat_per_vb`; wait for fees to \
-                 fall, raise --max-onchain-fee-rate-sat-per-vb, or name `fee_rate_sat_per_vb`."
+                 fall, raise --max-onchain-send-fee-rate-sat-per-vb, or name `fee_rate_sat_per_vb`."
             }
             Self::FeeRateTooLow => "Name a `fee_rate_sat_per_vb` of at least 1 sat/vB.",
             Self::InvoiceExpired => "Ask the payee for a new invoice.",
@@ -2840,7 +2840,7 @@ mod tests {
         let over = onchain_problem(
             &OnchainSendReason::Rate(RateRefused::OverLimit {
                 estimate: FeeRate::from_sat_per_kwu(7_500),
-                limit: MaxOnchainFeeRate::default(),
+                limit: MaxOnchainSendFeeRate::default(),
             }),
             ErrorKind::Rule,
         )
@@ -2848,7 +2848,7 @@ mod tests {
         assert_eq!(over.status, 422);
         assert_eq!(over.kind, "/problems/fee-rate-over-limit");
         assert_eq!(over.fields["estimate_sat_per_vb"], 30);
-        assert_eq!(over.fields["limit_sat_per_vb"], 25);
+        assert_eq!(over.fields["limit_sat_per_vb"], 15);
 
         let nothing = onchain_problem(
             &OnchainSendReason::Refused(OnchainRefused::NothingToSend {

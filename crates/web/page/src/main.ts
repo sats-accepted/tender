@@ -4,7 +4,7 @@
 import { Client, type Deps, keep, kept } from "./api.js";
 import { EVENT_NAMES } from "./event-names.js";
 import { Events } from "./events.js";
-import { type Page, type Shell, node, page } from "./pages.js";
+import { IDLE, type Page, type Shell, node, page } from "./pages.js";
 import { route } from "./routes.js";
 import { codeOf, exchange } from "./session.js";
 import { el } from "./views.js";
@@ -94,8 +94,6 @@ function clear(): void {
   content.replaceChildren();
 }
 
-const NOTHING: Page = { refresh: () => undefined, named: () => undefined, leave: () => undefined };
-
 function readNode(shell: Shell): void {
   void node(shell).then((line) => {
     if (line !== null && current?.shell === shell) {
@@ -181,6 +179,7 @@ function begin(client: Client, canSend: boolean): void {
           current.lagged = false;
           banner.textContent = LAGGED;
         }
+        current.page.streamOpened();
         everything();
       },
       event: (event) => {
@@ -190,9 +189,8 @@ function begin(client: Client, canSend: boolean): void {
         if (event.kind === "lagged") {
           current.lagged = true;
           banner.textContent = LAGGING;
-          return;
         }
-        current.page.named(event.path);
+        current.page.event(event);
       },
       broken: (error) => shell.problem(STREAM, error.message),
       unavailable: (refusal) => {
@@ -210,7 +208,7 @@ function begin(client: Client, canSend: boolean): void {
       ask();
     }
   });
-  current = { client, events, shell, page: NOTHING, lagged: false };
+  current = { client, events, shell, page: IDLE, lagged: false };
   say("Connecting.");
   show(location.hash);
   readNode(shell);

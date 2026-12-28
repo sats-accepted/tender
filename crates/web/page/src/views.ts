@@ -4,6 +4,7 @@
 import type { View } from "./activity.js";
 import { formatted } from "./amount.js";
 import type { ActivityEntry, Balance, Channel, Invoice, Msat, OnchainPayment, Payment } from "./domain.js";
+import type { View as DetailView } from "./onchain_detail.js";
 import type { Fields as OnchainFields, View as OnchainView } from "./onchain_send.js";
 import { bars, encode } from "./qr.js";
 import type { Fields, Note, SendView } from "./send.js";
@@ -119,6 +120,38 @@ function definitions(lines: readonly text.Line[]): HTMLDListElement {
 
 export function onchainPayment(read: OnchainPayment): Node[] {
   return [el("h2", "On-chain payment"), definitions(text.onchainLines(read))];
+}
+
+export interface DetailActions {
+  bump(rate: string): void;
+  check(): void;
+}
+
+/** An on-chain send with its fee bump; the form is made once, so a read keeps what was typed. */
+export function onchainDetail(
+  actions: DetailActions,
+): { readonly root: HTMLElement; show(view: DetailView, canSend: boolean): void } {
+  const read = el("section", el("h2", "On-chain payment"));
+  const rate = input("fee-rate", true);
+  const bump = button("Bump fee", "submit");
+  const form = submitted(el("form", el("label", "New fee rate, in sat/vB ", rate), bump), () => actions.bump(rate.value));
+  form.hidden = true;
+  const note = el("p");
+  note.setAttribute("role", "alert");
+  const check = button("Check again", "button", () => actions.check());
+  check.hidden = true;
+  return {
+    root: el("div", read, form, note, check),
+    show: (view, canSend) => {
+      if (view.payment !== null) {
+        read.replaceChildren(...onchainPayment(view.payment));
+      }
+      form.hidden = !(canSend && view.payment?.state.kind === "confirming");
+      bump.disabled = view.phase === "negotiating" || view.phase === "submitting";
+      note.textContent = view.note;
+      check.hidden = view.phase !== "unknown";
+    },
+  };
 }
 
 export function link(fragment: string, label: string): HTMLAnchorElement {

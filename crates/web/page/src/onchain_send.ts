@@ -1,7 +1,7 @@
 // Spec 01, The web bridge: an on-chain send from the page: checked, confirmed, and retried under
 // one id for as long as it may exist.
 
-import { type SatsRefusal, sats } from "./amount.js";
+import { type SatsRefusal, sats, wholeRate } from "./amount.js";
 import { type Answer, DAEMON_UNREACHABLE, hex } from "./api.js";
 import * as decode from "./decode.js";
 import type { OnchainPayment } from "./domain.js";
@@ -42,11 +42,11 @@ export function onchainRequest(fields: Fields): Request {
     return { kind: "refused", field: "address", reason: "empty" };
   }
   const typedRate = fields.feeRate.trim();
-  const rate = Number(typedRate);
-  if (typedRate !== "" && !(/^[0-9]+$/.test(typedRate) && Number.isSafeInteger(rate) && rate >= 1)) {
+  const rate = typedRate === "" ? null : wholeRate(typedRate);
+  if (typedRate !== "" && rate === null) {
     return { kind: "refused", field: "feeRate", reason: "notWholeRate" };
   }
-  const named = typedRate === "" ? {} : { fee_rate_sat_per_vb: rate };
+  const named = rate === null ? {} : { fee_rate_sat_per_vb: rate };
   if (fields.all) {
     return { kind: "ok", body: { address, all: true, ...named } };
   }

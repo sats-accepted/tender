@@ -5,9 +5,10 @@ import type { Client, Deps } from "./api.js";
 import { MAX_SATS, type SatsRefusal, formatted } from "./amount.js";
 import { Feed } from "./activity.js";
 import * as decode from "./decode.js";
+import { OnchainDetailFlow } from "./onchain_detail.js";
 import { OnchainSendFlow } from "./onchain_send.js";
 import { outcome, said } from "./outcome.js";
-import type { Msat } from "./domain.js";
+import type { Msat, StreamEvent } from "./domain.js";
 import { type Refusal, invoiceRequest } from "./receive.js";
 import type { Route } from "./routes.js";
 import { SendFlow } from "./send.js";
@@ -29,11 +30,17 @@ export interface Shell {
 export interface Page {
   /** Reads again all it shows. */
   refresh(): void;
-  /** Reads again what it shows of `path`, a resource an event names. */
-  named(path: string): void;
+  /** An event of the stream: a cue to read again what it names. */
+  event(event: StreamEvent): void;
+  /** The stream opened, so events may have been missed; `refresh` follows. */
+  streamOpened(): void;
   /** Leaves the page: what its reads still in flight give is dropped. */
   leave(): void;
 }
+
+const nothing = (): void => undefined;
+/** A page with nothing to read. */
+export const IDLE: Page = { refresh: nothing, event: nothing, streamOpened: nothing, leave: nothing };
 
 /** A read of `path`, its failure said as `source`'s. */
 async function get<T>(
@@ -84,11 +91,12 @@ function reading(
   };
   return {
     refresh,
-    named: (path) => {
-      if (names(path)) {
+    event: (event) => {
+      if (event.kind === "changed" && names(event.path)) {
         refresh();
       }
     },
+    streamOpened: nothing,
     leave: () => {
       left = true;
     },
@@ -111,7 +119,12 @@ function activity(container: HTMLElement, shell: Shell): Page {
   container.replaceChildren(views.el("h2", "Activity"));
   return {
     refresh: () => feed.refresh(),
-    named: () => feed.refresh(),
+    event: (event) => {
+      if (event.kind === "changed") {
+        feed.refresh();
+      }
+    },
+    streamOpened: nothing,
     leave: () => feed.leave(),
   };
 }
@@ -209,7 +222,8 @@ function receive(container: HTMLElement, shell: Shell): Page {
   container.replaceChildren(views.el("h2", "Receive"), form, note, result);
   return {
     refresh: shown.refresh,
-    named: shown.named,
+    event: shown.event,
+    streamOpened: shown.streamOpened,
     leave: () => {
       left = true;
       shown.leave();
@@ -254,8 +268,7 @@ function address(container: HTMLElement, shell: Shell): Page {
     result,
   );
   return {
-    refresh: () => undefined,
-    named: () => undefined,
+    ...IDLE,
     leave: () => {
       left = true;
     },
@@ -263,13 +276,12 @@ function address(container: HTMLElement, shell: Shell): Page {
 }
 
 function send(container: HTMLElement, shell: Shell): Page {
-  const idle: Page = { refresh: () => undefined, named: () => undefined, leave: () => undefined };
   if (!shell.canSend) {
     container.replaceChildren(
       views.el("h2", "Send"),
       views.el("p", "Sending is disabled: run `tender web --allow-send` to enable it."),
     );
-    return idle;
+    return IDLE;
   }
   const form = views.sendForm({
     check: (fields) => flow.check(fields),
@@ -320,11 +332,34 @@ function send(container: HTMLElement, shell: Shell): Page {
   flow.back();
   onchain.back();
   return {
-    ...idle,
+    ...IDLE,
     leave: () => {
       flow.leave();
       onchain.leave();
     },
+  };
+}
+
+function onchainDetail(container: HTMLElement, shell: Shell, id: string): Page {
+  const shown = views.onchainDetail({ bump: (rate) => void flow.bump(rate), check: () => flow.refresh() });
+  const flow: OnchainDetailFlow = new OnchainDetailFlow({
+    id,
+    canSend: shell.canSend,
+    read: () => get(shell, `/api/onchain-payments/${id}`, decode.onchainPayment),
+    get: (path) => shell.client.send("GET", path),
+    post: (path, body) => shell.client.send("POST", path, body),
+    show: (view) => {
+      shown.show(view, shell.canSend);
+      shell.problem("page", null);
+    },
+    failed: (error) => failed(shell, error),
+  });
+  container.replaceChildren(shown.root);
+  return {
+    refresh: () => flow.refresh(),
+    event: (event) => flow.event(event),
+    streamOpened: () => flow.streamOpened(),
+    leave: () => flow.leave(),
   };
 }
 
@@ -377,15 +412,7 @@ export function page(route: Route, container: HTMLElement, shell: Shell): Page {
         (path) => path === `/invoices/${route.hash}`,
       );
     case "onchainPayment":
-      return reading(
-        container,
-        shell,
-        async () => {
-          const read = await get(shell, `/api/onchain-payments/${route.id}`, decode.onchainPayment);
-          return read === null ? null : views.onchainPayment(read);
-        },
-        (path) => path === `/onchain-payments/${route.id}`,
-      );
+      return onchainDetail(container, shell, route.id);
     case "payment":
       return reading(
         container,
@@ -402,6 +429,6 @@ export function page(route: Route, container: HTMLElement, shell: Shell): Page {
       return send(container, shell);
     case "unknown":
       container.replaceChildren(views.el("h2", "No such page"), views.el("p", "The page has nothing at this address."));
-      return { refresh: () => undefined, named: () => undefined, leave: () => undefined };
+      return IDLE;
   }
 }

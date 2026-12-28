@@ -1,0 +1,450 @@
+// Spec 01, The web bridge: an on-chain send's page and its fee bump.
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import { type Answer, DAEMON_FAILED, DAEMON_UNREACHABLE, parsed } from "./api.js";
+import * as decode from "./decode.js";
+import type { OnchainPayment, StreamEvent } from "./domain.js";
+import { fixture, settle } from "./fakes.test.js";
+import { OnchainDetailFlow, type View, refusedBump } from "./onchain_detail.js";
+
+interface Wire {
+  readonly id: string;
+  readonly state: string;
+  readonly txid?: string;
+}
+
+const payments = fixture("onchain-payments") as Wire[];
+function wire(state: string): Wire {
+  const found = payments.find((payment) => payment.state === state);
+  assert.ok(found);
+  return found;
+}
+
+const CONFIRMING = wire("confirming");
+const ID = CONFIRMING.id;
+const REPLACED = { ...CONFIRMING, txid: "e".repeat(64) };
+const IN_PROGRESS = "/problems/onchain-payment-bump-in-progress";
+const UNSURE = "The bump request may have been made; outcome unknown. Check again or retry.";
+const ACCEPTED = "The bump request was accepted, but reading the send failed; outcome unknown.";
+const INTERRUPTED = "Stream interrupted while waiting for bump; outcome unknown. You can check again or retry.";
+const NEGOTIATING = "Fee bump negotiating…";
+const FAILED = "Bump failed: peer_disconnected.";
+
+function ok(body: unknown = CONFIRMING): Answer {
+  return { kind: "ok", status: 200, body };
+}
+
+function refusal(type: string, status: number): Answer {
+  return parsed(status, new TextEncoder().encode(JSON.stringify({ type, title: "t", status, detail: "d" })), null);
+}
+
+const unreadable = refusal("/problems/record-failed", 500);
+
+const bumpFailed: StreamEvent = {
+  kind: "changed",
+  name: "onchain_payment_bump_failed",
+  path: `/onchain-payments/${ID}`,
+  failure: { reason: "peer_disconnected", lspFee: null },
+  held: null,
+};
+const lagged: StreamEvent = { kind: "lagged", missed: 1 };
+
+interface Call {
+  readonly path: string;
+  readonly answer: (answer: Answer) => void;
+  readonly fail: (error: unknown) => void;
+}
+
+function harness(canSend = true) {
+  const reads: ((payment: OnchainPayment | null) => void)[] = [];
+  const gets: Call[] = [];
+  const posts: (Call & { body: unknown })[] = [];
+  const views: View[] = [];
+  const failures: unknown[] = [];
+  const flow = new OnchainDetailFlow({
+    id: ID,
+    canSend,
+    read: () => new Promise((resolve) => reads.push(resolve)),
+    get: (path) => new Promise((answer, fail) => gets.push({ path, answer, fail })),
+    post: (path, body) => new Promise((answer, fail) => posts.push({ path, body, answer, fail })),
+    show: (view) => views.push(view),
+    failed: (error) => failures.push(error),
+  });
+  const last = (): View => {
+    const view = views.at(-1);
+    assert.ok(view);
+    return view;
+  };
+  const read = async (body: Wire | null, index = reads.length - 1): Promise<void> => {
+    reads[index]?.(body === null ? null : decode.onchainPayment(body));
+    await settle();
+  };
+  const answer = async (calls: Call[], given: Answer): Promise<void> => {
+    calls.at(-1)?.answer(given);
+    await settle();
+  };
+  const get = (given: Answer) => answer(gets, given);
+  const post = (given: Answer) => answer(posts, given);
+  return { flow, reads, gets, posts, views, failures, last, read, get, post };
+}
+
+/** A harness showing a confirming send. */
+async function shown() {
+  const made = harness();
+  made.flow.refresh();
+  await made.read(CONFIRMING);
+  return made;
+}
+
+/** A harness whose bump is posted and unanswered. */
+async function posted() {
+  const made = await shown();
+  void made.flow.bump("7");
+  await made.get(ok());
+  return made;
+}
+
+/** A harness waiting on a negotiating bump. */
+async function negotiating() {
+  const made = await posted();
+  await made.post(ok());
+  await made.get(ok());
+  assert.deepEqual([made.last().phase, made.last().note], ["negotiating", NEGOTIATING]);
+  return made;
+}
+
+test("a bump reads the send, posts once, and reads it again", async () => {
+  const { flow, gets, posts, last, get, post } = await shown();
+  void flow.bump(" 7 ");
+  void flow.bump("8");
+  assert.equal(last().phase, "submitting");
+  assert.equal(posts.length, 0);
+  assert.equal(gets[0]?.path, `/api/onchain-payments/${ID}`);
+  await get(ok());
+  assert.equal(posts[0]?.path, `/api/onchain-payments/${ID}/bump`);
+  assert.deepEqual(posts[0]?.body, { fee_rate_sat_per_vb: 7 });
+  await post(ok());
+  await get(ok(REPLACED));
+  assert.deepEqual([last().phase, last().note], ["idle", `Replaced with txid ${REPLACED.txid}.`]);
+  assert.deepEqual([gets.length, posts.length], [2, 1]);
+});
+
+test("a rate that is not a whole positive sat/vB reads and posts nothing", async () => {
+  const { flow, gets, last } = await shown();
+  for (const rate of ["", "0", "1.5", "-1", "1e3", "9007199254740992"]) {
+    void flow.bump(rate);
+    assert.deepEqual([last().phase, last().note], ["idle", "The fee rate is a whole number of sat/vB, at least 1."]);
+  }
+  assert.equal(gets.length, 0);
+});
+
+test("no bump without the right to send or before a confirming send is shown", async () => {
+  const forbidden = harness(false);
+  forbidden.flow.refresh();
+  await forbidden.read(CONFIRMING);
+  void forbidden.flow.bump("7");
+  const unread = harness();
+  void unread.flow.bump("7");
+  const confirmed = harness();
+  confirmed.flow.refresh();
+  await confirmed.read(wire("confirmed"));
+  void confirmed.flow.bump("7");
+  assert.deepEqual([forbidden.gets.length, unread.gets.length, confirmed.gets.length], [0, 0, 0]);
+});
+
+test("a failed pre-bump read posts nothing", async () => {
+  for (const given of [refusal(DAEMON_FAILED, 502), ok({ nonsense: true }), parsed(200, new Uint8Array([123]), null)]) {
+    const { flow, posts, last, get } = await shown();
+    void flow.bump("7");
+    await get(given);
+    assert.equal(last().phase, "idle");
+    assert.ok(last().note?.startsWith("Nothing was posted: "));
+    assert.equal(posts.length, 0);
+  }
+});
+
+test("a send no longer confirming is shown, and nothing is posted", async () => {
+  const { flow, posts, last, get } = await shown();
+  void flow.bump("7");
+  await get(ok(wire("confirmed")));
+  assert.equal(last().payment?.state.kind, "confirmed");
+  assert.deepEqual([last().phase, posts.length], ["idle", 0]);
+});
+
+test("a failure reported before the 200 or during the read after it is said", async () => {
+  for (const early of [true, false]) {
+    const { flow, last, get, post } = await posted();
+    if (early) {
+      flow.event(bumpFailed);
+    }
+    await post(ok());
+    if (!early) {
+      flow.event(bumpFailed);
+    }
+    await get(ok());
+    assert.deepEqual([last().phase, last().note], ["idle", FAILED], String(early));
+  }
+});
+
+test("a replacement outranks a buffered failure and an interruption", async () => {
+  const { flow, last, get, post } = await posted();
+  flow.event(bumpFailed);
+  flow.streamOpened();
+  await post(ok());
+  await get(ok(REPLACED));
+  assert.equal(last().note, `Replaced with txid ${REPLACED.txid}.`);
+});
+
+test("a terminal state after the 200 ends the bump", async () => {
+  for (const state of ["confirmed", "conflicted", "failed"]) {
+    const { last, get, post } = await posted();
+    await post(ok());
+    await get(ok(wire(state)));
+    assert.equal(last().phase, "idle", state);
+    assert.ok(last().note !== null);
+  }
+});
+
+test("an interruption during the post or the read after it leaves the outcome unknown", async () => {
+  for (const early of [true, false]) {
+    for (const interrupt of [(flow: OnchainDetailFlow) => flow.streamOpened(), (flow: OnchainDetailFlow) => flow.event(lagged)]) {
+      const { flow, last, get, post } = await posted();
+      if (early) {
+        interrupt(flow);
+      }
+      await post(ok());
+      if (!early) {
+        interrupt(flow);
+      }
+      await get(ok());
+      assert.deepEqual([last().phase, last().note], ["unknown", INTERRUPTED]);
+    }
+  }
+});
+
+test("an interruption while negotiating reads once, and is unknown unless that read shows an end", async () => {
+  for (const [given, phase] of [
+    [ok(), "unknown"],
+    [refusal(DAEMON_FAILED, 502), "unknown"],
+    [ok(REPLACED), "idle"],
+  ] as const) {
+    for (const interrupt of [(flow: OnchainDetailFlow) => flow.streamOpened(), (flow: OnchainDetailFlow) => flow.event(lagged)]) {
+      const { flow, gets, last, get } = await negotiating();
+      interrupt(flow);
+      assert.equal(gets.length, 3);
+      await get(given);
+      assert.equal(last().phase, phase);
+      if (phase === "unknown") {
+        assert.ok(last().note?.startsWith(INTERRUPTED));
+      }
+    }
+  }
+});
+
+test("a healthy refresh leaves a negotiating bump negotiating", async () => {
+  const { flow, posts, last, read } = await negotiating();
+  flow.refresh();
+  await read(CONFIRMING);
+  flow.refresh();
+  await read(null);
+  void flow.bump("9");
+  assert.deepEqual([last().phase, last().note, posts.length], ["negotiating", NEGOTIATING, 1]);
+});
+
+test("a refresh showing the end clears negotiating and unknown", async () => {
+  const waiting = await negotiating();
+  const unsure = await posted();
+  await unsure.post(unreadable);
+  for (const { flow, last, read } of [waiting, unsure]) {
+    flow.refresh();
+    await read(REPLACED);
+    assert.deepEqual([last().phase, last().note], ["idle", `Replaced with txid ${REPLACED.txid}.`]);
+  }
+});
+
+test("a failure event ends negotiating and unknown, and reads again", async () => {
+  const waiting = await negotiating();
+  const unsure = await posted();
+  await unsure.post(refusal(IN_PROGRESS, 409));
+  for (const { flow, reads, last } of [waiting, unsure]) {
+    const before = reads.length;
+    flow.event(bumpFailed);
+    assert.deepEqual([last().phase, last().note], ["idle", FAILED]);
+    assert.equal(reads.length, before + 1);
+  }
+});
+
+test("a bump already in progress stays unknown", async () => {
+  const { last, post, gets } = await posted();
+  await post(refusal(IN_PROGRESS, 409));
+  assert.deepEqual([last().phase, last().note, gets.length], ["unknown", "t: d", 1]);
+});
+
+test("a failed read after the 200 leaves the outcome unknown", async () => {
+  for (const given of [refusal(DAEMON_FAILED, 502), ok({ nonsense: true })]) {
+    const { last, get, post } = await posted();
+    await post(ok());
+    await get(given);
+    assert.equal(last().phase, "unknown");
+    assert.ok(last().note?.startsWith(ACCEPTED));
+  }
+});
+
+const REFUSALS: [string, number, boolean][] = [
+  ["/problems/malformed-body", 400, true],
+  ["/problems/onchain-payment-not-confirming", 409, true],
+  ["/problems/onchain-payment-not-bumpable", 409, true],
+  [IN_PROGRESS, 409, false],
+  ["/problems/bump-fee-rate-too-low", 422, true],
+  [DAEMON_UNREACHABLE, 502, true],
+  [DAEMON_FAILED, 502, false],
+  ["/problems/bump-refused", 503, true],
+  ["/problems/channel-unusable", 503, true],
+  ["/problems/lsp-unavailable", 503, true],
+  ["/problems/splice-starting", 503, true],
+  ["/problems/onchain-payment-busy", 503, true],
+  ["/problems/unfinished", 503, false],
+  ["/problems/lost", 503, false],
+  ["/problems/unsettled", 503, false],
+  ["/problems/record-failed", 500, false],
+  ["/problems/not-found", 404, false],
+];
+
+test("only the listed refusals prove that no bump started", () => {
+  for (const [type, status, refused] of REFUSALS) {
+    assert.equal(refusedBump(refusal(type, status)), refused, `${status} ${type}`);
+  }
+});
+
+test("a refusal is idle, anything else unknown, and both can be pressed again", async () => {
+  const cases: [Answer, string][] = [
+    ...REFUSALS.filter(([type]) => type !== IN_PROGRESS).map(
+      ([type, status, refused]): [Answer, string] => [refusal(type, status), refused ? "idle" : "unknown"],
+    ),
+    [ok({ nonsense: true }), "unknown"],
+    [parsed(200, new Uint8Array([123]), null), "unknown"],
+    [{ kind: "aborted" }, "unknown"],
+  ];
+  for (const [given, phase] of cases) {
+    const { flow, gets, last, post } = await posted();
+    await post(given);
+    assert.equal(last().phase, phase);
+    if (phase === "unknown") {
+      assert.ok(last().note?.endsWith(UNSURE));
+    }
+    void flow.bump("8");
+    assert.deepEqual([last().phase, gets.length], ["submitting", 2]);
+  }
+});
+
+test("a post that throws is unknown and reported", async () => {
+  const { posts, failures, last } = await posted();
+  posts[0]?.fail(new Error("broke"));
+  await settle();
+  assert.deepEqual([last().phase, last().note, failures.length], ["unknown", UNSURE, 1]);
+});
+
+test("a slow read after the 200 does not undo a newer read's replacement", async () => {
+  const { flow, last, read, get, post } = await posted();
+  await post(ok());
+  flow.refresh();
+  await read(REPLACED);
+  await get(ok(CONFIRMING));
+  assert.deepEqual([last().phase, last().note], ["idle", `Replaced with txid ${REPLACED.txid}.`]);
+  assert.deepEqual(last().payment, decode.onchainPayment(REPLACED));
+});
+
+test("an older refresh never replaces a newer one's", async () => {
+  const { flow, last, read } = harness();
+  flow.refresh();
+  flow.refresh();
+  await read(wire("confirmed"), 1);
+  await read(CONFIRMING, 0);
+  assert.equal(last().payment?.state.kind, "confirmed");
+});
+
+test("answers after leave are dropped", async () => {
+  const before = await shown();
+  void before.flow.bump("7");
+  const during = await posted();
+  const after = await posted();
+  await after.post(ok());
+  const interrupted = await negotiating();
+  interrupted.flow.streamOpened();
+  for (const [made, finish] of [
+    [before, () => before.get(ok())],
+    [during, () => during.post(ok())],
+    [after, () => after.get(ok(REPLACED))],
+    [interrupted, () => interrupted.get(ok())],
+  ] as const) {
+    made.flow.leave();
+    const seen = [made.views.length, made.gets.length, made.posts.length];
+    await finish();
+    assert.deepEqual([made.views.length, made.gets.length, made.posts.length], seen);
+  }
+  const lateFailures: unknown[] = [];
+  let rejectRead: ((error: unknown) => void) | null = null;
+  const rejected = new OnchainDetailFlow({
+    id: ID,
+    canSend: true,
+    read: () => new Promise((_, reject) => { rejectRead = reject; }),
+    get: () => Promise.resolve(ok()),
+    post: () => Promise.resolve(ok()),
+    show: () => {},
+    failed: (error) => lateFailures.push(error),
+  });
+  rejected.refresh();
+  rejected.leave();
+  (rejectRead as ((error: unknown) => void) | null)?.(new Error("late"));
+  await settle();
+  assert.equal(lateFailures.length, 0);
+});
+
+test("a newer refresh overtaking the pre-bump read prevents stale posts and stale pre-bump txids", async () => {
+  const confirmed = await shown();
+  void confirmed.flow.bump("7");
+  confirmed.flow.refresh();
+  await confirmed.read(wire("confirmed"));
+  await confirmed.get(ok(CONFIRMING));
+  assert.deepEqual([confirmed.posts.length, confirmed.last().phase], [0, "idle"]);
+  assert.equal(confirmed.last().note, "Nothing was posted: the send is confirmed.");
+
+  const replaced = await shown();
+  void replaced.flow.bump("7");
+  replaced.flow.refresh();
+  await replaced.read(REPLACED);
+  await replaced.get(ok(CONFIRMING));
+  assert.equal(replaced.posts.length, 1);
+  await replaced.post(ok(REPLACED));
+  await replaced.get(ok(REPLACED));
+  assert.equal(replaced.last().phase, "negotiating");
+});
+
+test("a bump-failed event for another send is ignored, and 422 min_fee_rate_sat_per_vb is surfaced", async () => {
+  const { flow, last, reads } = await negotiating();
+  const beforeReads = reads.length;
+  flow.event({
+    kind: "changed",
+    name: "onchain_payment_bump_failed",
+    path: `/onchain-payments/${"99".repeat(32)}`,
+    failure: { reason: "peer_disconnected", lspFee: null },
+    held: null,
+  });
+  assert.deepEqual([last().phase, reads.length], ["negotiating", beforeReads]);
+
+  const { last: tooLow, post } = await posted();
+  const body = new TextEncoder().encode(
+    JSON.stringify({
+      type: "/problems/bump-fee-rate-too-low",
+      title: "The bump fee rate is below the replacement minimum",
+      status: 422,
+      detail: "Raise fee_rate_sat_per_vb to at least min_fee_rate_sat_per_vb.",
+      min_fee_rate_sat_per_vb: 14,
+    }),
+  );
+  await post(parsed(422, body, null));
+  assert.equal(tooLow().phase, "idle");
+  assert.ok(tooLow().note?.includes("14 sat/vB"), tooLow().note ?? "missing note");
+});

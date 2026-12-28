@@ -746,6 +746,33 @@ detection.
     `503` of `/problems/splice-starting` leave it as it was, because none of
     them proves that an earlier attempt did not make the send.
   - Back and the switch are also disabled while a `POST` is in flight.
+- The page of a send on chain offers a fee bump while the send is
+  `confirming`, where the session can send. It takes a whole rate of at least
+  1 sat/vB and leaves the minimum for a replacement to the daemon.
+  - On a press the page reads the send, to learn the `txid` the bump sets out
+    to replace. It posts nothing if that read fails or the send is no longer
+    `confirming`. It posts once, never again by itself, and reads the send
+    again after a `200`.
+  - The bump is over once a read shows another `txid`, or a send that is
+    `confirmed`, `conflicted` or `failed`. An
+    `onchain_payment_bump_failed` event for the send also ends it, including
+    one that arrives before the read after a `200` finishes. Until then a `200`
+    leaves the bump negotiating, and the button disabled.
+  - The outcome is unknown if the read after a `200` fails, or if events may
+    have been missed since the press (`lagged`, or the stream opening again)
+    and a read does not show the bump over. A refresh the user asks for, or
+    one on window focus, does not make it unknown.
+  - The outcome of the `POST` itself is unknown unless its answer is a `200`
+    or a refusal that proves no bump started: a `400`, a `409` other than
+    `/problems/onchain-payment-bump-in-progress`, a `422`, a `502` that sent
+    nothing, or a `503` of `/problems/bump-refused`,
+    `/problems/channel-unusable`, `/problems/lsp-unavailable`,
+    `/problems/onchain-payment-busy` or `/problems/splice-starting`. A bump
+    already in progress stays unknown so that the page still shows its
+    failure.
+  - While the outcome is unknown the button is enabled. A bump replaces the
+    send's own transaction, so another press cannot pay twice, and a splice
+    bump still running refuses a second one (spec 03, Sends on chain).
 - A page whose bridge is gone ends its session for good. When a request
   cannot reach the bridge, its answer is unsigned or fails the key, it is
   answered `401`, the event ticket's request included, or its read of

@@ -24,6 +24,12 @@ export function sats(text: string): Sats {
     : { kind: "ok", amount: (whole * 1000n) as Msat };
 }
 
+/** A named on-chain fee rate: whole sat/vB, at least 1, as decimal digits; null for anything else. */
+export function wholeRate(text: string): number | null {
+  const rate = Number(text);
+  return /^[0-9]+$/.test(text) && Number.isSafeInteger(rate) && rate >= 1 ? rate : null;
+}
+
 /** Sats, with any millisatoshis after the point and no trailing zeros: `1.5 sat`, `0.001 sat`. */
 export function formatted(amount: Msat): string {
   return magnitude(amount);

@@ -18,8 +18,9 @@ use tender_api::{
     EVENT_ONCHAIN_PAYMENT_FAILED, EVENT_ONCHAIN_RECEIVED, EVENT_PAYMENT_FAILED,
     EVENT_PAYMENT_SUCCEEDED, EVENT_SPLICE_IN_CONFIRMED, EVENT_SPLICE_IN_FAILED,
     EVENT_SPLICE_IN_HELD, EVENT_SPLICE_IN_STARTED, Failure, Fee, HeldPart, Invoice, InvoiceState,
-    Lagged, MsatString, Node, OnchainPayment, OnchainPaymentState, Payment, PaymentPreflight,
-    PaymentState, PendingPart, PreflightAttempt, PreflightFit, ProblemDetails, RoutingFeeEstimate,
+    Lagged, LeftOutCoins, MsatString, Node, OnchainPayment, OnchainPaymentPreflight,
+    OnchainPaymentSource, OnchainPaymentState, Payment, PaymentPreflight, PaymentState,
+    PendingPart, PreflightAttempt, PreflightFit, ProblemDetails, RoutingFeeEstimate,
     SignedMsatString,
 };
 use tender_core::activity::SignedMsat;
@@ -515,6 +516,41 @@ fn onchain_payments() -> Vec<OnchainPayment> {
         5,
     );
     payments
+}
+
+fn onchain_preflights() -> Vec<OnchainPaymentPreflight> {
+    let splice_out = OnchainPaymentPreflight {
+        source: OnchainPaymentSource::SpliceOut,
+        amount_msat: msat(50_000_000),
+        fee_msat: msat(321_000),
+        fee_rate_sat_per_vb: 12,
+        estimate_sat_per_vb: 10,
+        left_out: None,
+    };
+    let direct = OnchainPaymentPreflight {
+        source: OnchainPaymentSource::Direct,
+        ..splice_out.clone()
+    };
+    let preflights = vec![
+        splice_out,
+        direct.clone(),
+        OnchainPaymentPreflight {
+            left_out: Some(LeftOutCoins {
+                locked_msat: msat(5_000_000),
+                unconfirmed_msat: msat(0),
+            }),
+            ..direct
+        },
+    ];
+    covers(
+        &preflights,
+        |preflight| match preflight.source {
+            OnchainPaymentSource::Direct => 0,
+            OnchainPaymentSource::SpliceOut => 1,
+        },
+        2,
+    );
+    preflights
 }
 
 /// Problems with the numbers the page reads, under the fields the daemon writes them in.
@@ -1558,6 +1594,7 @@ fn the_pages_fixtures_are_what_tender_api_serializes() {
         },
     );
     json_fixture("onchain-payments", &onchain_payments());
+    json_fixture("onchain-preflight", &onchain_preflights());
     json_fixture("payments", &payments());
     json_fixture("preflight", &preflights());
     json_fixture("problems", &problems());

@@ -164,6 +164,7 @@ detection.
   | `/payments/preflight` | `POST` | Checks a `POST /payments` request without sending (Invoices and sends) |
   | `/payments/{payment_hash}` | `GET` | The send to an invoice, every attempt one resource (`pending`, `succeeded`, `failed`) |
   | `/onchain-payments` | `POST` | Sends on chain to `address` for `amount_msat` (whole satoshis) or `all: true` (mutually exclusive), keyed by client `id` (32 bytes hex), with optional fee rate, `below_estimate`, and `send_anyway` (spec 03) |
+  | `/onchain-payments/preflight` | `POST` | Checks a `POST /onchain-payments` request without an `id` and without sending: what would arrive, its fee and what would pay it (`OnchainPaymentPreflight` in `crates/api`; spec 03) |
   | `/onchain-payments/{id}` | `GET` | An on-chain send's state (`negotiating`, `confirming`, `confirmed`, `conflicted`, `failed`), fee estimate, and tx details once signed |
   | `/onchain-payments/{id}/bump` | `POST` | Replaces a `confirming` send at `fee_rate_sat_per_vb` (spec 03), returning `200 OK` (for a direct send, after recording and best-effort broadcast; for a splice-out, the pre-bump payment while negotiating) |
   | `/events` | `GET` | The Server-Sent Events stream |
@@ -227,6 +228,14 @@ detection.
   or the estimate has the type and status the same refusal of a send has. An
   estimate that the node fails unexpectedly is `500`
   `/problems/fee-estimate-failed`.
+- `POST /onchain-payments/preflight` creates nothing and answers `200 OK`. It
+  is a `POST` for the same reasons, and takes the fields of
+  `POST /onchain-payments` except `id` (`PreflightOnchainPayment` in
+  `crates/api`). It reflects the wallet as it is when asked, and the send
+  decides again when it is posted (spec 03, Sends on chain). A refusal has the
+  type, status and `Location` that the same refusal of a send has, among them
+  `409` `/problems/onchain-payment-duplicate` with the earlier send's path
+  unless `send_anyway` is true.
 - A `POST` returns without waiting for a payment to settle: `201 Created` and
   the resource, with the new resource's path in `Location` when the API gives
   it a path to read back (`/invoices/{payment_hash}`,
@@ -547,7 +556,8 @@ detection.
 - `tender web` serves a web page of the wallet, and the part of the API the
   page uses, for the life of the command. Bare, it reads and receives; with
   `--allow-send` it also forwards a send (over Lightning or on chain), a
-  Lightning send's preflight and fee estimate, and an on-chain send's bump,
+  Lightning send's preflight and fee estimate, and an on-chain send's preflight
+  and bump,
   and says on stderr at the start that its codes open sessions that can send.
   It is a client of the daemon's socket, as every CLI command is. The daemon
   does not serve anything else and does not hold a credential (Motivation). It
@@ -668,9 +678,9 @@ detection.
   `/api/onchain-payments/{id}`, `/api/payments/{payment_hash}` and
   `/api/events`; `POST /api/invoices` and `/api/addresses`; and, only with
   `--allow-send`, `POST /api/onchain-payments`,
-  `/api/onchain-payments/{id}/bump`, `/api/payments`,
-  `/api/payments/preflight` and `/api/payments/estimate-fee`. Each of these
-  five takes a JSON body under a session's token and a nonce. Without
+  `/api/onchain-payments/preflight`, `/api/onchain-payments/{id}/bump`,
+  `/api/payments`, `/api/payments/preflight` and `/api/payments/estimate-fee`.
+  Each of these six takes a JSON body under a session's token and a nonce. Without
   `--allow-send` the bridge answers their paths as paths it does not serve
   (`404`, and `OPTIONS` gets `405` with an empty `Allow`), never with a
   `405` that names `POST`. It never forwards `/openapi.json`.

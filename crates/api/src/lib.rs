@@ -583,6 +583,70 @@ pub struct NewOnchainPayment {
     pub send_anyway: bool,
 }
 
+/// A send on chain to check without making it (spec 01, The API; spec 03, Sends on chain):
+/// [`NewOnchainPayment`] without its `id`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct PreflightOnchainPayment {
+    /// The destination Bitcoin address of the wallet's network.
+    pub address: String,
+    /// What to send, a whole number of satoshis; omit when `all` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amount_msat: Option<MsatString>,
+    /// Send everything the wallet can; omit or false when `amount_msat` is set.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all: bool,
+    /// Explicit fee rate in whole sat/vB; omitted, the wallet uses LDK's estimate within its limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fee_rate_sat_per_vb: Option<u64>,
+    /// True to allow a named `fee_rate_sat_per_vb` below LDK's estimate.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub below_estimate: bool,
+    /// True to pass an earlier send to the same address and amount that may still confirm.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub send_anyway: bool,
+}
+
+/// What a send on chain would be paid from.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum OnchainPaymentSource {
+    /// The on-chain wallet's confirmed, unlocked coins.
+    Direct,
+    /// The channel with the LSP.
+    SpliceOut,
+}
+
+/// What the on-chain coins a direct send cannot spend are worth.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct LeftOutCoins {
+    /// Coins reserved for a splice or whose owner is unknown, confirmed or not.
+    pub locked_msat: MsatString,
+    /// Unconfirmed coins that are not locked.
+    pub unconfirmed_msat: MsatString,
+}
+
+/// A send on chain that passed its checks, none of it made (spec 01, The API).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct OnchainPaymentPreflight {
+    pub source: OnchainPaymentSource,
+    /// What would arrive at the address.
+    pub amount_msat: MsatString,
+    /// The on-chain fee, paid on top of `amount_msat`.
+    pub fee_msat: MsatString,
+    /// The rate the send would bid, in whole sat/vB.
+    pub fee_rate_sat_per_vb: u64,
+    /// LDK's funding-fee estimate, in whole sat/vB.
+    pub estimate_sat_per_vb: u64,
+    /// For a direct send that cannot spend some coins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_out: Option<LeftOutCoins>,
+}
+
 /// Where a send on chain is in its life (spec 03, Sends on chain).
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -1286,6 +1350,69 @@ mod tests {
                 max_fee_msat: None,
             },
             &serde_json::json!({"payment_hash": "ee", "description": "", "expires_at": null, "attempt": "first", "amount_msat": null, "limit_msat": null, "fit": null, "max_fee_msat": null}),
+        );
+    }
+
+    #[test]
+    fn an_onchain_preflight_request_round_trips_and_takes_no_unknown_field() {
+        check_round_trip(
+            &PreflightOnchainPayment {
+                address: "bcrt1q".to_string(),
+                amount_msat: Some(MsatString(Msat(1_000))),
+                all: false,
+                fee_rate_sat_per_vb: Some(2),
+                below_estimate: true,
+                send_anyway: true,
+            },
+            &serde_json::json!({"address": "bcrt1q", "amount_msat": "1000", "fee_rate_sat_per_vb": 2, "below_estimate": true, "send_anyway": true}),
+        );
+        check_round_trip(
+            &PreflightOnchainPayment {
+                address: "bcrt1q".to_string(),
+                amount_msat: None,
+                all: true,
+                fee_rate_sat_per_vb: None,
+                below_estimate: false,
+                send_anyway: false,
+            },
+            &serde_json::json!({"address": "bcrt1q", "all": true}),
+        );
+        let refused = serde_json::from_value::<PreflightOnchainPayment>(
+            serde_json::json!({"address": "bcrt1q", "all": true, "id": "ab"}),
+        );
+        assert!(
+            refused
+                .unwrap_err()
+                .to_string()
+                .contains("unknown field `id`"),
+        );
+    }
+
+    #[test]
+    fn an_onchain_preflight_round_trips_with_and_without_coins_left_out() {
+        let msat = |v| MsatString(Msat(v));
+        let splice_out = OnchainPaymentPreflight {
+            source: OnchainPaymentSource::SpliceOut,
+            amount_msat: msat(50_000_000),
+            fee_msat: msat(321_000),
+            fee_rate_sat_per_vb: 2,
+            estimate_sat_per_vb: 2,
+            left_out: None,
+        };
+        check_round_trip(
+            &splice_out,
+            &serde_json::json!({"source": "splice_out", "amount_msat": "50000000", "fee_msat": "321000", "fee_rate_sat_per_vb": 2, "estimate_sat_per_vb": 2}),
+        );
+        check_round_trip(
+            &OnchainPaymentPreflight {
+                source: OnchainPaymentSource::Direct,
+                left_out: Some(LeftOutCoins {
+                    locked_msat: msat(5_000_000),
+                    unconfirmed_msat: msat(0),
+                }),
+                ..splice_out
+            },
+            &serde_json::json!({"source": "direct", "amount_msat": "50000000", "fee_msat": "321000", "fee_rate_sat_per_vb": 2, "estimate_sat_per_vb": 2, "left_out": {"locked_msat": "5000000", "unconfirmed_msat": "0"}}),
         );
     }
 

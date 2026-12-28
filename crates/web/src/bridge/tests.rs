@@ -566,6 +566,47 @@ async fn a_forwarded_answer_keeps_its_status_type_and_body_signed_and_moves_its_
 }
 
 #[tokio::test]
+async fn an_onchain_preflight_is_forwarded_and_a_duplicates_location_is_moved_under_api() {
+    let dir = Dir::new("onchain-preflight");
+    let daemon = Daemon::start(&dir.socket(), |seen| {
+        if seen.body.starts_with(br#"{"send_anyway":true"#) {
+            json(StatusCode::OK, r#"{"source":"splice_out"}"#)
+        } else {
+            Reply::Json {
+                status: StatusCode::CONFLICT,
+                location: Some(format!("/onchain-payments/{HASH}")),
+                body: br#"{"type":"/problems/onchain-payment-duplicate"}"#.to_vec(),
+            }
+        }
+    });
+    let (state, _) = state_allowing(dir.socket(), true);
+    let preflight = async |body: &'static [u8]| {
+        handled(
+            &state,
+            api(Method::POST, "/api/onchain-payments/preflight")
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from_static(body)))
+                .unwrap(),
+        )
+        .await
+    };
+    let (quoted, body) = preflight(br#"{"send_anyway":true}"#).await;
+    assert_eq!(quoted.status(), StatusCode::OK);
+    assert_eq!(&body[..], br#"{"source":"splice_out"}"#);
+    assert!(verifies(&quoted, &body, SignedBy::Session(&session())));
+
+    let (duplicate, body) = preflight(b"{}").await;
+    assert_eq!(duplicate.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        header(&duplicate, "location"),
+        Some(format!("/api/onchain-payments/{HASH}").as_str())
+    );
+    assert!(verifies(&duplicate, &body, SignedBy::Session(&session())));
+    let targets: Vec<_> = daemon.seen().into_iter().map(|seen| seen.target).collect();
+    assert_eq!(targets, ["/onchain-payments/preflight"; 2]);
+}
+
+#[tokio::test]
 async fn activity_forwards_its_cursor_and_signs_the_daemons_answer() {
     let dir = Dir::new("activity");
     let daemon = Daemon::start(&dir.socket(), |seen| match seen.target.as_str() {

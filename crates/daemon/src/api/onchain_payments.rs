@@ -7,16 +7,20 @@ use axum::http::header::LOCATION;
 use axum::http::{HeaderName, StatusCode};
 use tender_api::hex::bytes32;
 use tender_api::{
-    BumpOnchainPayment, Fee, MsatString, NewOnchainPayment,
-    OnchainPayment as OnchainPaymentResource, OnchainPaymentState, ProblemDetails,
+    BumpOnchainPayment, Fee, LeftOutCoins, MsatString, NewOnchainPayment,
+    OnchainPayment as OnchainPaymentResource, OnchainPaymentPreflight, OnchainPaymentSource,
+    OnchainPaymentState, PreflightOnchainPayment, ProblemDetails,
 };
-use tender_core::amount::Msat;
+use tender_core::amount::{Msat, Sat};
 use tender_core::error::ErrorKind;
 use tender_core::fee_rate::SatPerVb;
 use tender_core::onchain_send::{Amount, ExactAmount, NamedRate, NotExactAmount, SignedState};
 use tender_node::bitcoin::Address;
 use tender_node::bitcoin::address::NetworkUnchecked;
-use tender_node::{Attempt, DuplicateSend, OnchainPayment, OnchainSendId, OnchainSendState};
+use tender_node::{
+    Attempt, DuplicateSend, OnchainPayment, OnchainPreflight, OnchainSendId, OnchainSendSource,
+    OnchainSendState,
+};
 
 use super::Served;
 use super::body::Body;
@@ -34,11 +38,52 @@ pub(super) fn path_of(id: OnchainSendId) -> String {
 
 /// A validated request to send on chain, converted to domain types at the HTTP boundary.
 struct ParsedRequest {
+    id: OnchainSendId,
+    send: ParsedSend,
+}
+
+/// What a send and its preflight both ask for.
+struct ParsedSend {
     address: Address<NetworkUnchecked>,
     amount: Amount,
     duplicate: DuplicateSend,
     fee_rate: Option<NamedRate>,
-    id: OnchainSendId,
+}
+
+/// The fields a send's body and its preflight's share.
+struct SendFields<'a> {
+    address: &'a str,
+    all: bool,
+    amount_msat: Option<MsatString>,
+    below_estimate: bool,
+    fee_rate_sat_per_vb: Option<u64>,
+    send_anyway: bool,
+}
+
+impl<'a> From<&'a NewOnchainPayment> for SendFields<'a> {
+    fn from(request: &'a NewOnchainPayment) -> Self {
+        Self {
+            address: &request.address,
+            all: request.all,
+            amount_msat: request.amount_msat,
+            below_estimate: request.below_estimate,
+            fee_rate_sat_per_vb: request.fee_rate_sat_per_vb,
+            send_anyway: request.send_anyway,
+        }
+    }
+}
+
+impl<'a> From<&'a PreflightOnchainPayment> for SendFields<'a> {
+    fn from(request: &'a PreflightOnchainPayment) -> Self {
+        Self {
+            address: &request.address,
+            all: request.all,
+            amount_msat: request.amount_msat,
+            below_estimate: request.below_estimate,
+            fee_rate_sat_per_vb: request.fee_rate_sat_per_vb,
+            send_anyway: request.send_anyway,
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -60,6 +105,11 @@ fn parse_request(request: &NewOnchainPayment) -> Result<ParsedRequest, Problem> 
             &MalformedOnchainPayment::InvalidId,
         )
     })?;
+    let send = parse_send(&request.into())?;
+    Ok(ParsedRequest { id, send })
+}
+
+fn parse_send(request: &SendFields<'_>) -> Result<ParsedSend, Problem> {
     let address = request
         .address
         .parse::<Address<NetworkUnchecked>>()
@@ -119,13 +169,34 @@ fn parse_request(request: &NewOnchainPayment) -> Result<ParsedRequest, Problem> 
     } else {
         DuplicateSend::Refuse
     };
-    Ok(ParsedRequest {
+    Ok(ParsedSend {
         address,
         amount,
         duplicate,
         fee_rate,
-        id,
     })
+}
+
+fn onchain_preflight_wire(preflight: &OnchainPreflight) -> OnchainPaymentPreflight {
+    let msat = |sat| MsatString(Msat::from(sat));
+    let (source, left_out) = match preflight.source {
+        OnchainSendSource::Direct { left_out } => (
+            OnchainPaymentSource::Direct,
+            (left_out.locked, left_out.unconfirmed),
+        ),
+        OnchainSendSource::SpliceOut => (OnchainPaymentSource::SpliceOut, (Sat(0), Sat(0))),
+    };
+    OnchainPaymentPreflight {
+        source,
+        amount_msat: msat(preflight.amount),
+        fee_msat: msat(preflight.fee),
+        fee_rate_sat_per_vb: preflight.rate.sat_per_vb().get(),
+        estimate_sat_per_vb: preflight.estimate.sat_per_vb_ceil().get(),
+        left_out: (left_out != (Sat(0), Sat(0))).then(|| LeftOutCoins {
+            locked_msat: msat(left_out.0),
+            unconfirmed_msat: msat(left_out.1),
+        }),
+    }
 }
 
 fn onchain_payment_wire(payment: &OnchainPayment) -> OnchainPaymentResource {
@@ -244,17 +315,52 @@ pub(super) async fn create(
     Problem,
 > {
     let ParsedRequest {
-        address,
-        amount,
-        duplicate,
-        fee_rate,
         id,
+        send:
+            ParsedSend {
+                address,
+                amount,
+                duplicate,
+                fee_rate,
+            },
     } = parse_request(&request)?;
     let (attempt, payment) = served
         .wallet
         .send_onchain(id, address, amount, fee_rate, duplicate)
         .await?;
     Ok(created(id, attempt, &payment))
+}
+
+#[utoipa::path(
+    post,
+    path = "/onchain-payments/preflight",
+    request_body = PreflightOnchainPayment,
+    responses(
+        (status = OK, description = "What the send would do now; nothing is sent", body = OnchainPaymentPreflight),
+        (status = BAD_REQUEST, body = ProblemDetails, content_type = "application/problem+json"),
+        (status = CONFLICT, body = ProblemDetails, content_type = "application/problem+json"),
+        (status = PAYLOAD_TOO_LARGE, body = ProblemDetails, content_type = "application/problem+json"),
+        (status = UNSUPPORTED_MEDIA_TYPE, body = ProblemDetails, content_type = "application/problem+json"),
+        (status = UNPROCESSABLE_ENTITY, body = ProblemDetails, content_type = "application/problem+json"),
+        (status = INTERNAL_SERVER_ERROR, body = ProblemDetails, content_type = "application/problem+json"),
+        (status = SERVICE_UNAVAILABLE, body = ProblemDetails, content_type = "application/problem+json"),
+    )
+)]
+pub(super) async fn preflight(
+    State(served): State<Served>,
+    Body(request): Body<PreflightOnchainPayment>,
+) -> Result<Json<OnchainPaymentPreflight>, Problem> {
+    let ParsedSend {
+        address,
+        amount,
+        duplicate,
+        fee_rate,
+    } = parse_send(&(&request).into())?;
+    let preflight = served
+        .wallet
+        .preflight_onchain(address, amount, fee_rate, duplicate)
+        .await?;
+    Ok(Json(onchain_preflight_wire(&preflight)))
 }
 
 fn parse_bump_request(request: BumpOnchainPayment) -> Result<SatPerVb, Problem> {
@@ -319,14 +425,18 @@ pub(super) async fn read(
 mod tests {
     use std::num::NonZeroU32;
 
-    use tender_core::amount::Sat;
+    use axum::body::to_bytes;
+    use axum::http::{Method, Request};
+    use axum::response::IntoResponse as _;
     use tender_core::fee_rate::{FeeRate, ResolvedRate};
-    use tender_core::onchain_send::{Cost, SignedSend, Version};
-    use tender_node::OnchainSendFailure;
+    use tender_core::onchain_send::{Cost, LeftOut, SignedSend, Version};
     use tender_node::bitcoin::Txid;
     use tender_node::bitcoin::hashes::Hash as _;
+    use tender_node::{OnchainSendFailure, OnchainSendReason};
+    use tower::ServiceExt as _;
 
     use super::*;
+    use crate::api::test_router::with_router;
 
     const ADDRESS: &str = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
 
@@ -428,9 +538,9 @@ mod tests {
         })
         .ok()
         .unwrap();
-        assert_eq!(parsed.duplicate, DuplicateSend::Allow);
+        assert_eq!(parsed.send.duplicate, DuplicateSend::Allow);
         assert_eq!(
-            parsed.fee_rate,
+            parsed.send.fee_rate,
             Some(NamedRate {
                 rate: SatPerVb::new(1).unwrap(),
                 below_estimate: true,
@@ -443,7 +553,7 @@ mod tests {
         })
         .ok()
         .unwrap();
-        assert_eq!(all_parsed.amount, Amount::All);
+        assert_eq!(all_parsed.send.amount, Amount::All);
     }
 
     fn payment(rate: ResolvedRate, state: OnchainSendState) -> serde_json::Value {
@@ -590,6 +700,134 @@ mod tests {
 
         let built = payment(Some(Sat(48_500)));
         assert_eq!(built["amount_msat"], "48500000");
+    }
+
+    #[test]
+    fn onchain_preflight_wire_names_coins_left_out_only_where_there_are_any() {
+        let preflight = |source| {
+            serde_json::to_value(onchain_preflight_wire(&OnchainPreflight {
+                amount: Sat(50_000),
+                estimate: FeeRate::from_sat_per_kwu(501),
+                fee: Sat(321),
+                rate: ResolvedRate::Named(SatPerVb::new(5).unwrap()),
+                source,
+            }))
+            .unwrap()
+        };
+        let direct = |locked, unconfirmed| {
+            preflight(OnchainSendSource::Direct {
+                left_out: LeftOut {
+                    locked: Sat(locked),
+                    unconfirmed: Sat(unconfirmed),
+                },
+            })
+        };
+        let splice_out = serde_json::json!({
+            "source": "splice_out",
+            "amount_msat": "50000000",
+            "fee_msat": "321000",
+            "fee_rate_sat_per_vb": 5,
+            "estimate_sat_per_vb": 3,
+        });
+        assert_eq!(preflight(OnchainSendSource::SpliceOut), splice_out);
+        let mut nothing_left_out = splice_out;
+        nothing_left_out["source"] = "direct".into();
+        assert_eq!(direct(0, 0), nothing_left_out);
+        assert_eq!(
+            direct(7, 0)["left_out"],
+            serde_json::json!({"locked_msat": "7000", "unconfirmed_msat": "0"})
+        );
+        assert_eq!(
+            direct(0, 9)["left_out"],
+            serde_json::json!({"locked_msat": "0", "unconfirmed_msat": "9000"})
+        );
+    }
+
+    #[test]
+    fn a_preflight_of_a_duplicate_is_a_conflict_pointing_at_the_earlier_send() {
+        let existing = OnchainSendId([0xbb; 32]);
+        let reason = || OnchainSendReason::DuplicateInFlight {
+            existing: Box::new(OnchainPayment {
+                id: existing,
+                address: ADDRESS
+                    .parse::<Address<NetworkUnchecked>>()
+                    .unwrap()
+                    .assume_checked(),
+                amount: Amount::All,
+                built_amount: None,
+                estimate: FeeRate::from_sat_per_kwu(500),
+                rate: ResolvedRate::Estimate(FeeRate::from_sat_per_kwu(500)),
+                state: OnchainSendState::Negotiating,
+            }),
+        };
+        let details = Problem::from(reason()).details();
+        assert_eq!(details.status, 409);
+        assert_eq!(details.kind, "/problems/onchain-payment-duplicate");
+        assert_eq!(details.fields["existing_id"], existing.to_string());
+        let response = Problem::from(reason()).into_response();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(response.headers()[LOCATION], path_of(existing));
+    }
+
+    #[test]
+    fn the_served_preflight_refuses_what_it_cannot_send_and_is_no_sends_id() {
+        with_router("preflight", async |app| {
+            let call = async |method: Method, uri: &str, body: serde_json::Value| {
+                let request = Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(body.to_string()))
+                    .unwrap();
+                let response = app.clone().oneshot(request).await.unwrap();
+                let status = response.status().as_u16();
+                let allow = response.headers().get("allow").cloned();
+                let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                (status, body["type"].as_str().unwrap().to_owned(), allow)
+            };
+            let preflight = async |body| {
+                let (status, kind, _) =
+                    call(Method::POST, "/onchain-payments/preflight", body).await;
+                (status, kind)
+            };
+            let is = |status, kind: &str| (status, kind.to_owned());
+
+            assert_eq!(
+                preflight(serde_json::json!({"address": ADDRESS, "amount_msat": "50000000"})).await,
+                is(422, "/problems/amount-over-maximum")
+            );
+            assert_eq!(
+                preflight(serde_json::json!({"address": ADDRESS, "all": true})).await,
+                is(422, "/problems/nothing-to-send")
+            );
+            let testnet = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx";
+            assert_eq!(
+                preflight(serde_json::json!({"address": testnet, "all": true})).await,
+                is(422, "/problems/other-network")
+            );
+            for body in [
+                serde_json::json!({"address": ADDRESS}),
+                serde_json::json!({"address": ADDRESS, "all": true, "id": "ab".repeat(32)}),
+            ] {
+                assert_eq!(preflight(body).await, is(400, "/problems/malformed-body"));
+            }
+
+            let (status, _, allow) = call(
+                Method::GET,
+                "/onchain-payments/preflight",
+                serde_json::Value::Null,
+            )
+            .await;
+            assert_eq!((status, allow.unwrap().to_str().unwrap()), (405, "POST"));
+            let (status, kind, _) = call(
+                Method::GET,
+                &path_of(OnchainSendId([0xab; 32])),
+                serde_json::Value::Null,
+            )
+            .await;
+            assert_eq!((status, kind), is(404, "/problems/not-found"));
+        });
     }
 
     #[test]

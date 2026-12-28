@@ -11,6 +11,8 @@ mod onchain_payments;
 mod payments;
 mod problem;
 mod query;
+#[cfg(test)]
+mod test_router;
 
 use std::sync::Arc;
 
@@ -197,6 +199,7 @@ fn routes() -> OpenApiRouter<Served> {
         .routes(routes!(node))
         .routes(routes!(onchain_payments::bump))
         .routes(routes!(onchain_payments::create))
+        .routes(routes!(onchain_payments::preflight))
         .routes(routes!(onchain_payments::read))
         .routes(routes!(payments::create))
         .routes(routes!(payments::estimate_fee))
@@ -294,6 +297,7 @@ mod tests {
                 "/invoices/{payment_hash}",
                 "/node",
                 "/onchain-payments",
+                "/onchain-payments/preflight",
                 "/onchain-payments/{id}",
                 "/onchain-payments/{id}/bump",
                 "/payments",
@@ -319,6 +323,12 @@ mod tests {
         }
         assert!(document["components"]["schemas"]["PaymentPreflight"].is_object());
         assert!(document["components"]["schemas"]["RoutingFeeEstimate"].is_object());
+        assert_eq!(
+            document["paths"]["/onchain-payments/preflight"]["post"]["requestBody"]["content"]["application/json"]
+                ["schema"]["$ref"],
+            "#/components/schemas/PreflightOnchainPayment"
+        );
+        assert!(document["components"]["schemas"]["OnchainPaymentPreflight"].is_object());
     }
 
     #[test]

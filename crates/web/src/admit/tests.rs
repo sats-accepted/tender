@@ -752,8 +752,12 @@ fn a_ticket_past_30_s_is_refused() {
     assert_eq!(refused(&mut run, &req), (Refusal::Unauthorized, false));
 }
 
-const SENDS: [(&str, &str); 5] = [
+const SENDS: [(&str, &str); 6] = [
     ("/api/onchain-payments", "/onchain-payments"),
+    (
+        "/api/onchain-payments/preflight",
+        "/onchain-payments/preflight",
+    ),
     (
         "/api/onchain-payments/abababababababababababababababababababababababababababababababab/bump",
         "/onchain-payments/abababababababababababababababababababababababababababababababab/bump",

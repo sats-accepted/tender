@@ -1482,6 +1482,13 @@ impl From<OnchainSendError> for Problem {
     }
 }
 
+/// A preflight's refusal, which has no send id.
+impl From<OnchainSendReason> for Problem {
+    fn from(reason: OnchainSendReason) -> Self {
+        Self::wallet(onchain_send_problem(&reason), reason.kind(), &reason)
+    }
+}
+
 fn onchain_send_problem(reason: &OnchainSendReason) -> WalletProblem {
     match reason {
         OnchainSendReason::BuiltUnrecorded(_)

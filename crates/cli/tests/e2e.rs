@@ -18,7 +18,9 @@
 //! receives, and its code presented again closes it; no route of its bridge sends unless it was
 //! started with `--allow-send`, where a session checks, estimates and makes a send once. On chain,
 //! a page reads a send either way, and with `--allow-send` alone makes one, bumps its fee and
-//! sends everything, naming each refusal it can override.
+//! sends everything, naming each refusal it can override. Only that session checks a send on
+//! chain first, and the check names the amount and fee the send then records, whether the
+//! on-chain coins or the channel pay it.
 
 use std::cell::Cell;
 use std::collections::{BTreeSet, VecDeque};
@@ -3005,6 +3007,13 @@ fn a_bridge_without_allow_send_only_reads_on_chain(
     let new_id = "71".repeat(32);
     let refused_posts = [
         (
+            "/api/onchain-payments/preflight".to_string(),
+            serde_json::json!({
+                "address": new_harness_address(project)?,
+                "amount_msat": "10000000",
+            }),
+        ),
+        (
             "/api/onchain-payments".to_string(),
             serde_json::json!({
                 "id": new_id,
@@ -3153,7 +3162,27 @@ fn a_send_bid_below_the_estimate_is_bumped(
     );
     let (status, _, _) = wallet.api(Method::GET, &path, Bytes::new())?;
     assert_eq!(status, StatusCode::NOT_FOUND);
+    let checked = checked_through_the_bridge(
+        web,
+        wallet,
+        session,
+        serde_json::json!({
+            "address": recipient,
+            "amount_msat": amount_msat.to_string(),
+            "fee_rate_sat_per_vb": 1,
+            "below_estimate": true,
+        }),
+    )?;
     let txid = sent_through_the_bridge(web, wallet, session, events, id, body(true))?;
+    let sent: tender_api::OnchainPayment = web.read(wallet, session, &format!("/api{path}"))?;
+    assert_eq!(
+        quoted(&checked),
+        (
+            tender_api::OnchainPaymentSource::Direct,
+            amount_msat,
+            known_fee_msat(&sent)?
+        )
+    );
 
     let bumped = post_signed(
         web,
@@ -3216,8 +3245,44 @@ fn a_duplicate_is_sent_only_when_asked(
             Some(format!("/api{path}").as_str())
         )
     );
+    let check = |send_anyway: bool| {
+        serde_json::json!({
+            "address": recipient,
+            "amount_msat": amount_msat.to_string(),
+            "send_anyway": send_anyway,
+        })
+    };
+    let refused = post_signed(
+        web,
+        wallet,
+        session,
+        "/api/onchain-payments/preflight",
+        check(false),
+    )?;
+    assert_eq!(
+        (refused.problem()?, refused.location.as_deref()),
+        (
+            (
+                StatusCode::CONFLICT,
+                tender_api::PROBLEM_ONCHAIN_PAYMENT_DUPLICATE.to_string()
+            ),
+            Some(format!("/api{path}").as_str())
+        )
+    );
+    let checked = checked_through_the_bridge(web, wallet, session, check(true))?;
     let id = "74".repeat(32);
-    sent_through_the_bridge(web, wallet, session, events, &id, body(&id, true))
+    let txid = sent_through_the_bridge(web, wallet, session, events, &id, body(&id, true))?;
+    let sent: tender_api::OnchainPayment =
+        web.read(wallet, session, &format!("/api/onchain-payments/{id}"))?;
+    assert_eq!(
+        quoted(&checked),
+        (
+            tender_api::OnchainPaymentSource::Direct,
+            amount_msat,
+            known_fee_msat(&sent)?
+        )
+    );
+    Ok(txid)
 }
 
 /// `all: true` leaves the wallet empty and the address with what the send says it paid.
@@ -3231,6 +3296,12 @@ fn a_session_sends_everything(
     let recipient = new_harness_address(project)?;
     let id = "75".repeat(32);
     let path = format!("/onchain-payments/{id}");
+    let checked = checked_through_the_bridge(
+        web,
+        wallet,
+        session,
+        serde_json::json!({ "address": recipient, "all": true }),
+    )?;
     sent_through_the_bridge(
         web,
         wallet,
@@ -3251,6 +3322,14 @@ fn a_session_sends_everything(
     assert_eq!(swept.state, tender_api::OnchainPaymentState::Confirmed);
     let amount_msat = swept.amount_msat.ok_or("send all without an amount")?.0.0;
     assert_eq!(
+        quoted(&checked),
+        (
+            tender_api::OnchainPaymentSource::Direct,
+            amount_msat,
+            known_fee_msat(&swept)?
+        )
+    );
+    assert_eq!(
         received_confirmed_btc(project, &recipient)?,
         msat_to_btc(amount_msat)?
     );
@@ -3258,6 +3337,50 @@ fn a_session_sends_everything(
         b.spendable_msat.0.0 == 0 && b.pending.is_empty() && !b.uncounted
     })?;
     Ok(())
+}
+
+/// The `200` answer to the check of the send `body` asks for, through the bridge.
+fn checked_through_the_bridge(
+    web: &Web,
+    wallet: &Wallet,
+    session: &Session,
+    body: serde_json::Value,
+) -> Result<tender_api::OnchainPaymentPreflight, Box<dyn Error>> {
+    let checked = post_signed(
+        web,
+        wallet,
+        session,
+        "/api/onchain-payments/preflight",
+        body,
+    )?;
+    assert_eq!(
+        checked.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&checked.body)
+    );
+    checked.json()
+}
+
+/// The `200` answer to the daemon's check of the send `body` asks for.
+fn checked_by_the_daemon(
+    wallet: &Wallet,
+    body: &serde_json::Value,
+) -> Result<tender_api::OnchainPaymentPreflight, Box<dyn Error>> {
+    let (status, _, checked) = wallet.api_post("/onchain-payments/preflight", body)?;
+    assert_eq!(status, StatusCode::OK, "{checked}");
+    Ok(serde_json::from_value(checked)?)
+}
+
+/// What a check says would pay the send, what would arrive and the fee, in millisatoshis.
+fn quoted(
+    checked: &tender_api::OnchainPaymentPreflight,
+) -> (tender_api::OnchainPaymentSource, u64, u64) {
+    (
+        checked.source,
+        checked.amount_msat.0.0,
+        checked.fee_msat.0.0,
+    )
 }
 
 /// Makes the send `id` that `body` asks for through the bridge, answered `201` naming it, and
@@ -3655,6 +3778,10 @@ fn an_onchain_send_splices_out_and_the_address_receives_it() -> Result<(), Box<d
     let recipient = new_harness_address(&project)?;
     let mut events = wallet.subscribe()?;
 
+    let checked = checked_by_the_daemon(
+        &wallet,
+        &serde_json::json!({ "address": recipient, "amount_msat": SEND_MSAT }),
+    )?;
     let output = wallet.run(&["pay", &recipient, SEND_MSAT])?;
     let (id, txid) = parse_onchain_pay_output(&output)?;
     let path = format!("/onchain-payments/{id}");
@@ -3679,6 +3806,14 @@ fn an_onchain_send_splices_out_and_the_address_receives_it() -> Result<(), Box<d
         panic!("expected known fee_msat, got: {confirming:?}");
     };
     assert!(fee.0.0 > 0, "{confirming:?}");
+    assert_eq!(
+        quoted(&checked),
+        (
+            tender_api::OnchainPaymentSource::SpliceOut,
+            20_000_000,
+            fee.0.0
+        )
+    );
 
     let dup_problem = assert_onchain_conflict(
         &wallet,
@@ -4027,6 +4162,10 @@ fn sending_all_leaves_the_channel_open_with_nothing_on_the_wallets_side()
     let recipient = new_harness_address(&project)?;
     let mut events = wallet.subscribe()?;
 
+    let checked = checked_by_the_daemon(
+        &wallet,
+        &serde_json::json!({ "address": recipient, "all": true }),
+    )?;
     let output = wallet.run(&["pay", &recipient, "all"])?;
     let (id, send_txid) = parse_onchain_pay_output(&output)?;
     let path = format!("/onchain-payments/{id}");
@@ -4053,6 +4192,14 @@ fn sending_all_leaves_the_channel_open_with_nothing_on_the_wallets_side()
     };
     assert!(fee.0.0 > 0, "{confirming:?}");
     assert_eq!(sent_msat + fee.0.0, 49_500_000, "{confirming:?}");
+    assert_eq!(
+        quoted(&checked),
+        (
+            tender_api::OnchainPaymentSource::SpliceOut,
+            sent_msat,
+            fee.0.0
+        )
+    );
 
     project.mine(1)?;
     lsp_at_tip(&project)?;

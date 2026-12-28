@@ -2,77 +2,76 @@
 
 ## Motivation
 
-The wallet is a library: the pure core and the node shell around LDK Node
-(spec 00). A surface wraps it and decides nothing. On a desktop, a daemon
-hosts the library and keeps its node running, and the CLI is a client of the
-daemon's API. A mobile app embeds the library in its own process and starts
-it on launch or when an LSPS5 notification wakes it (spec 00, Waking a
-mobile surface).
+The wallet is a library: the pure core and the node shell around LDK Node (spec
+00). A surface wraps it and makes no decisions of its own. On a desktop, a
+daemon hosts the library and keeps its node running, and the CLI is a client of
+the daemon's API. A mobile app embeds the library in its own process and starts
+it on launch or when an LSPS5 notification wakes it (spec 00, Waking a mobile
+surface).
 
-Lightning's speed is part of the product, and so is a wallet that is there
-when a payment arrives. A node that runs only while a command does fails
-both:
+Lightning's speed is part of the product, and so is a wallet that is there when
+a payment arrives. A node that runs only while a command runs fails at both:
 
 - every send or receive first pays for a node start and the channel's
   reestablishment with the LSP;
-- the node stops before what the command began has settled, so the outcome
-  must arrive within the command or not at all;
+- the node stops before the work the command began has settled, so the outcome
+  must arrive while the command runs, or it never arrives;
 - payments arriving, an LSP that withheld more than it quoted, and later
   LSPS5 requests happen when they happen, not while a command runs.
 
-**Rejected: a node per CLI command.** For the reasons above. A command that
-started the node itself when no daemon runs would bring all of them back as
-a second path, and is rejected with it.
+**Rejected: a node per CLI command.** The reasons above apply. A command that
+started the node itself when no daemon runs would bring all of those problems
+back as a second path, so that is rejected too.
 
-**Why a send failed, kept in LDK Node's payment store; why an invoice's
-payment failed, in the wallet's.** LDK Node writes why a send's latest
-attempt failed in the write that marks the attempt failed, and a new attempt
-starts with none (Evidence). The wallet cannot do that itself: a failure's
-event names the invoice and the reason but not the attempt, so one applied
-late can lay an earlier attempt's reason over a later one's. An invoice is
-the other way round: LDK Node's store has no record for one until a payment
-to it is claimable, nor for a first payment refused for its fee (Evidence),
-so the wallet keeps an invoice's reason in its own records. A send that
-older code failed has no reason in its record, and the wallet keeps the
-reason its event gave.
+**LDK Node's payment store keeps why a send failed. The wallet's keeps why an
+invoice's payment failed.** LDK Node writes why a send's latest attempt failed
+in the write that marks the attempt failed, and a new attempt starts with none
+(Evidence). The wallet cannot do that itself: a failure's event names the
+invoice and the reason but not the attempt, so one applied late can lay an
+earlier attempt's reason over a later one's. An invoice is the other way round.
+LDK Node's store has no record for an invoice until a payment to it is
+claimable, and none for a first payment refused for its fee (Evidence). The
+wallet therefore keeps an invoice's reason in its own records. A send that
+older code failed has no reason in its record, and the wallet keeps the reason
+its event gave.
 
-**Rejected, until a remote client exists: TCP with a credential.** Every
-client the design has runs as the user on the daemon's machine; the mobile
-app embeds the library instead. A TCP port is reachable by every local
-user, so it needs a credential the daemon stores and checks, a bearer token
-or a macaroon. A Unix socket only the user can open needs none. A macaroon,
-which can be narrowed (receive only, a spending cap), is the candidate once
-a remote client is designed (Open Questions).
+**Rejected, until a remote client exists: TCP with a credential.** Every client
+in the design runs as the user on the daemon's machine. The mobile app is not a
+client: it embeds the library. A TCP port is reachable by every local user, so
+it needs a credential the daemon stores and checks, a bearer token or a
+macaroon. A Unix socket only the user can open needs none. A macaroon, which
+can be narrowed (receive only, a spending cap), is the candidate once a remote
+client is designed (Open Questions).
 
-**Rejected: the daemon serving a browser.** A page can fetch no scheme
-that reaches a Unix socket (Evidence), so a page needs TCP. A port on the
-daemon would need a credential the daemon stores, and so its TCP
-rejection stands. `tender web` is a client of the socket that serves the
-page on loopback for the life of the command, with credentials that live
-and die with that run (The web bridge). It is not the remote client of
-Open Questions, and it listens on no address but `127.0.0.1`.
+**Rejected: the daemon serving a browser.** A page cannot fetch any scheme that
+reaches a Unix socket (Evidence), so a page needs TCP. A port on the daemon
+would need a credential that the daemon stores, so the rejection of TCP above
+applies. `tender web` is a client of the socket that serves the page on
+loopback for the life of the command, with credentials that live and die with
+that run (The web bridge). It is not the remote client of Open Questions, and
+it listens on no address but `127.0.0.1`.
 
 **Rejected: an endpoint per command (`receive`, `pay`).** An invoice and a
 send each live past the request that made them and are read back later. As
 resources each has a path, the request that makes one is a `POST` to its
 collection, and its state is a `GET` of that path.
 
-**Rejected: gRPC.** It needs a schema compiler and generated clients for
-every surface. HTTP with JSON bodies needs neither, and Server-Sent Events
-carry the event stream over plain HTTP; a client needs only an HTTP client
-that can dial a Unix socket.
+**Rejected: gRPC.** It needs a schema compiler and generated clients for every
+surface. HTTP with JSON bodies needs neither, and Server-Sent Events carry the
+event stream over plain HTTP. A client needs only an HTTP client that can dial
+a Unix socket.
 
-**Rejected: LDK Node's `UnifiedPayment` for scanned text.** It sends
-rather than parses, so a send through it bypasses the wallet's own checks
-and records (Invoices and sends), and its feature needs a DNS resolver and
-another revision of the parser below. **Rejected: a parser of the wallet's
-own.** BIP 321 names bitcoin-payment-instructions as its reference
-implementation (Evidence); the wallet carries fixes to it in a fork and
-offers them upstream instead.
+**Rejected: LDK Node's `UnifiedPayment` for scanned text.** It sends the
+payment and does not expose a parse step, so a send through it bypasses the
+wallet's own checks and records (Invoices and sends), and its feature needs a
+DNS resolver and another revision of the parser below. **Rejected: a parser of
+the wallet's own.** BIP 321 names bitcoin-payment-instructions as its reference
+implementation (Evidence). The wallet uses it, carries fixes to it in a fork,
+and offers those fixes upstream.
 
-Storage choices and local locking are specified in spec 04; remote VSS
-single-instance leasing is in spec 05; VSS freshness and rollback detection
-are in spec 06.
+Spec 04 specifies storage choices and local locking. Spec 05 specifies remote
+VSS single-instance leasing, and spec 06 specifies VSS freshness and rollback
+detection.
 
 ## Behavior
 
@@ -81,69 +80,69 @@ are in spec 06.
 - One daemon runs the node for a network's directory of a data dir, from
   its start until it is stopped. No CLI command runs a node.
 - On SIGINT or SIGTERM the daemon ends its event loop, stops the node and
-  exits. A signal while it starts stops the node once it has started. A
-  second signal while it starts or stops exits at once, as a kill (spec 04,
-  Failure Modes).
-- `Wallet::stop` reports how the event loop ended along with its own
-  result, as a stop ends the only handle that could read it. It succeeds
-  only if the loop stopped as told and the node stopped. A loop that ended
-  on an error, before the stop or on the event it was handling when told to
-  stop, fails it with that error, and a failure of the node's own stop
-  carries it too, so neither hides the other. An event of the node's that
-  the loop left unhandled replays at the next start, and that start's repair
-  takes up an expiry the loop left. The daemon writes the failure to stderr
-  and exits 1.
+  exits. A signal while it starts stops the node once it has started. A second
+  signal while it starts or stops exits at once, which counts as a kill (spec
+  04, Failure Modes).
+- `Wallet::stop` reports how the event loop ended along with its own result,
+  because a stop ends the only handle that could read it. It succeeds only if
+  the loop stopped as told and the node stopped. If the loop ended on an error,
+  either before the stop or on the event it was handling when told to stop,
+  `Wallet::stop` fails with that error. A failure of the node's own stop
+  carries the loop's error too, so neither error hides the other. An event of
+  the node's that the loop left unhandled replays at the next start, and that
+  start's repair takes up an expiry the loop left. The daemon writes the
+  failure to stderr and exits 1.
 - A daemon that cannot serve, as when another already answers on its
   socket, still stops the wallet it started, then exits 1. If the stop fails
   too, or a second signal quits it, stderr names both errors.
 - When the node fail-stops (Failure Modes), the daemon writes the cause to
   stderr in one write and exits with code 74, sysexits' `EX_IOERR`, which
-  neither an ordinary error (1) nor a panic (101) uses. It drains nothing:
-  every open connection drops without a response, event streams included,
-  and a request admitted just before may answer `503 fail-stopped` or
-  `500 record-failed` first. The deployment restarts it (spec 04, Failure
-  Modes).
-- A mobile surface embeds the library and runs its node in the app's
-  process; its own spec covers when it starts and stops.
+  neither an ordinary error (1) nor a panic (101) uses. It does not drain:
+  every open connection drops without a response, event streams included, and a
+  request admitted just before may answer `503 fail-stopped` or `500
+  record-failed` first. The deployment restarts it (spec 04, Failure Modes).
+- A mobile surface embeds the library and runs its node in the app's process.
+  Its own spec covers when it starts and stops.
 
 ### The data dir
 
-- The wallet runs on one network, which its configuration names: `regtest`
-  or `signet` (spec 00, Boundaries); any other name is refused as the
-  configuration is parsed, naming it. When a surface uses a local data dir,
+- The wallet runs on one network, which its configuration names: `regtest` or
+  `signet` (spec 00, Boundaries). Parsing the configuration refuses any other
+  name, and the error includes that name. When a surface uses a local data dir,
   the data dir holds a directory for each network a wallet has run on, named
-  for it, `<data_dir>/<network>/`, holding `mnemonic` (spec 02), LDK Node's
-  log (unless configured otherwise), `wallet.lock` and `store.mode` (which
+  for it, `<data_dir>/<network>/`, holding `mnemonic` (spec 02), LDK Node's log
+  (unless configured otherwise), `wallet.lock` and `store.mode` (which
   serialize daemon starts across backends), and, for local SQLite, the node's
-  database (spec 04). An embedder passing a mnemonic value, a `LogSink` and
-  a remote store needs no data dir or lock file (spec 04, Choosing a store).
-  A wallet never opens another network's directory, so a node's state is
-  never read on a network it was not made for. LDK Server lays its storage
-  dir out the same way; LDK Node takes the directory it is given (Evidence).
-- Where the node's state and the wallet's own records live, schema
-  versioning, and the local lock file are specified in spec 04; the remote
-  store lease is in spec 05; VSS freshness is in spec 06.
+  database (spec 04). An embedder passing a mnemonic value, a `LogSink` and a
+  remote store needs no data dir or lock file (spec 04, Choosing a store). A
+  wallet never opens another network's directory, so a node's state is never
+  read on a network it was not made for. LDK Server lays its storage dir out
+  the same way. LDK Node takes the directory it is given (Evidence).
+- Spec 04 specifies where the node's state and the wallet's own records live,
+  schema versioning, and the local lock file. Spec 05 specifies the remote
+  store lease, and spec 06 specifies VSS freshness.
 
 ### The API
 
 - The daemon serves HTTP with JSON bodies on a Unix socket, at the path its
-  configuration names, and on nothing else.
-- The socket is only the daemon's user's. Its directory must be owned by
-  that user and open to no one else: the daemon creates it so when it is
-  missing, and refuses to start, naming it, when it is not. The socket is
-  created with no permission for group or others, and the daemon refuses
-  a connection whose peer, by the credentials the system reports, is
-  another user. On Linux the directory alone keeps other users out; the
-  socket's mode and the peer check hold where the directory's does not
+  configuration names, and does not listen anywhere else.
+- The socket belongs to the daemon's user alone. That user must own its
+  directory, and no one else may have access to it. The daemon creates the
+  directory that way when it is missing. When an existing directory does not
+  meet these rules, the daemon refuses to start and names it. The socket is created
+  with no permission for group or others, and the daemon refuses a connection
+  whose peer, by the credentials the system reports, is another user. On Linux
+  the directory alone keeps other users out. The socket's mode and the peer
+  check still protect the socket on systems where the directory's mode does not
   (Evidence).
-- At start the daemon tries its socket's path. If a daemon answers, it
-  refuses to start, naming the path. A socket file nothing answers on is
-  removed; anything else at the path refuses the start, so a mistyped path
+- At start the daemon tries its socket's path. If a daemon answers, it refuses
+  to start, naming the path. The daemon removes a socket file that nothing
+  answers on. Anything else at the path refuses the start, so a mistyped path
   never deletes a file. The daemon does this only once it holds the store's
-  single-instance lock (spec 04) or remote lease (spec 05), so a second daemon on the same
-  store is refused before it reaches the socket. Daemons of different data
-  dirs, stores or networks given one path can both pass it when they start
-  together (Failure Modes).
+  single-instance lock (spec 04) or remote lease (spec 05), so a second daemon
+  on the same store is refused before it reaches the socket. Daemons of
+  different data dirs, stores or networks given one path can both pass it when
+  they start together (Failure Modes).
 - On stopping, the daemon removes its socket file.
 - The API is resources, each at its own path, read with `GET` and created
   with `POST` to its collection:
@@ -153,10 +152,10 @@ are in spec 06.
   | `/node` | `GET` | The node: `id`, its public key |
   | `/addresses` | `POST` | A new address of the node's on-chain wallet: `address` (spec 03) and `qr`, the text of its QR code (Invoices and sends) |
   | `/activity` | `GET` | One page of the activity feed, every change to the wallet's balance (spec 03, The activity feed; see below) |
-  | `/balance` | `GET` | `spendable_msat`, `pending_msat` (spec 00, One balance), `pending`, the parts of `pending_msat`, each with `amount_msat` and `reason` plus its reason's fields (`below_dust`: `added_msat`, `limit_msat`; `below_fee`: `fee_rate_sat_per_vb`; `closing`: `channel_id` and `unlock_height`, null once the funds are released; `fee_over_limit`: `estimate_sat_per_vb`, `limit_sat_per_vb`; `fee_over_share`: `fee_msat`, `max_share_percent`; `outgoing`: `payment_hash` and `timeout_height`; `splicing`: `txid` and `confirmations`, both null until signed; `unconfirmed`: `txid`; `incoming_payment`, `no_channel` and `waiting`: none; spec 03, The balance), `uncounted`, whether funds may be left out of both numbers (spec 03), `synced_at`, when its chain view last synced, and `lightning_synced_at` and `onchain_synced_at`, when each wallet last did |
-  | `/channels` | `GET` | The node's channels, the one with the LSP among them: `channel_id`, `counterparty`, the peer's node ID, `state`, one of `opening`, `usable`, `offline` (ready but not live: its peer not connected or the channel not yet reestablished) or `closing` (a cooperative close begun and not yet signed; a channel whose close is signed or forced is not listed), `capacity_msat`, `spendable_msat` and `receivable_msat`, `funding_txid`, `funding_vout` and `confirmations`, the splice's once a splice locks and null until the funding is negotiated (`confirmations` also where LDK Node does not report it), `zero_conf`, whether its current funding locks unconfirmed, and `commitments`, one of `zero_fee`, `anchors` or `other`, these two null until the node knows them |
+  | `/balance` | `GET` | `spendable_msat`, `pending_msat` (spec 00, One balance), `pending`, the parts of `pending_msat`, each with `amount_msat` and `reason` plus its reason's fields (`below_dust`: `added_msat`, `limit_msat`; `below_fee`: `fee_rate_sat_per_vb`; `closing`: `channel_id` and `unlock_height`, null once the funds are released; `fee_over_limit`: `estimate_sat_per_vb`, `limit_sat_per_vb`; `fee_over_share`: `fee_msat`, `max_share_percent`; `outgoing`: `payment_hash` and `timeout_height`; `splicing`: `txid` and `confirmations`, both null until signed; `unconfirmed`: `txid`; `incoming_payment`, `no_channel` and `waiting`: none. See spec 03, The balance), `uncounted`, whether funds may be left out of both numbers (spec 03), `synced_at`, when its chain view last synced, and `lightning_synced_at` and `onchain_synced_at`, when each wallet last did |
+  | `/channels` | `GET` | The node's channels, the one with the LSP among them: `channel_id`, `counterparty`, the peer's node ID, `state`, one of `opening`, `usable`, `offline` (ready but not live: its peer is not connected or the channel is not yet reestablished) or `closing` (a cooperative close has begun and is not yet signed. A channel whose close is signed or forced is not listed), `capacity_msat`, `spendable_msat` and `receivable_msat`, `funding_txid`, `funding_vout` and `confirmations`, the splice's once a splice locks and null until the funding is negotiated (`confirmations` also where LDK Node does not report it), `zero_conf`, whether its current funding locks unconfirmed, and `commitments`, one of `zero_fee`, `anchors` or `other`, these two null until the node knows them |
   | `/invoices` | `GET` | One page of invoices, newest first by creation order (`?cursor=` opaque token): `entries`, each with `path` (omitted for a key that is not a payment hash), `created_at` (RFC 3339 from the invoice, null when unreadable), and either `invoice` (as `GET /invoices/{payment_hash}` answers it) or `problem` (Problem Details for that entry); and `next`, the cursor for the next page or `null` on the last |
-  | `/invoices` | `POST` | Makes an invoice from `amount_msat`, `description` and `expiry_secs`, within the daemon's liquidity-fee limit; the response also holds `lsp_fee_msat`, the most the LSP may withhold from its payment: the LSP's opening fee; bLIP-52 has the LSP forward at least the payment less it. It is the opening fee of the quote bought, 0 over a channel (spec 00, Liquidity) |
+  | `/invoices` | `POST` | Makes an invoice from `amount_msat`, `description` and `expiry_secs`, within the daemon's liquidity-fee limit; the response also holds `lsp_fee_msat`, the most the LSP may withhold from its payment. That is the LSP's opening fee, and bLIP-52 has the LSP forward at least the payment less it. It is the opening fee of the quote bought, 0 over a channel (spec 00, Liquidity) |
   | `/invoices/{payment_hash}` | `GET` | An invoice: `payment_hash`, `bolt11`, `qr`, the text of its QR code (Invoices and sends), `amount_msat`, `description`, `expires_at` and `state`, one of `open`, `paid` or `expired`; once paid, `received_msat` and `withheld_msat`; while open, `failure`, why its latest payment was failed back, as an event gives it |
   | `/payments` | `POST` | Sends to the BOLT11 invoice in `bolt11`, bare, behind `lightning:` or in a BIP 321 `bitcoin:` URI (Invoices and sends), within the routing-fee limit, and `amount_msat` for an invoice that names no amount |
   | `/payments/estimate-fee` | `POST` | Estimates the routing fee of the send the body of `POST /payments` would make, and sends nothing: `status`, one of `estimated` (with `fee_msat`), `no_snapshot`, `no_usable_channel` or `route_not_found` (with `limit_msat`, the most one payment can carry now, null while no channel is usable), each with `max_fee_msat`, the routing-fee limit it ran under (Invoices and sends) |
@@ -168,33 +167,33 @@ are in spec 06.
   | `/events` | `GET` | The event stream |
   | `/openapi.json` | `GET` | An OpenAPI document of the API, generated from the routes it serves |
 
-- `GET /invoices` orders entries by store creation order, newest first; a
-  state change or failure update never moves an entry. Every invoice whose
-  write had returned before the client read the first page appears exactly once
-  in a full pass; states are read page by page, so two pages can observe
-  different moments (a client keeping up subscribes to `/events` first). Clients
-  must not sort or deduplicate by `created_at`, which comes from the BOLT11
-  timestamp and disagrees with creation order after a clock step back. Each
-  page holds at most 50 entries and may be short or empty while still carrying
-  a non-null `next`; stop when `next` is `null`. `cursor` is opaque
+- `GET /invoices` orders entries by store creation order, newest first. A state
+  change or failure update never moves an entry. Every invoice whose write had
+  returned before the client read the first page appears exactly once in a full
+  pass. States are read page by page, so two pages can observe different
+  moments (a client keeping up subscribes to `/events` first). Clients must not
+  sort or deduplicate by `created_at`, which comes from the BOLT11 timestamp
+  and disagrees with creation order after a clock step back. Each page holds at
+  most 50 entries and may be short or empty while still carrying a non-null
+  `next`. Stop when `next` is `null`. `cursor` is opaque
   (`invoices.<lowercase_hex>`); any wrong-prefix, malformed, or store-rejected
   cursor answers `400 /problems/invalid-cursor` (restart from the first page),
-  and any unknown, duplicate, or malformed query parameter answers
-  `400 /problems/malformed-query`. A problem belonging to a single record
-  (corrupt invoice record, `InvalidData` value read, `CorruptPaymentRecord`,
-  unrecorded claim, non-hash key, listed key reading absent, or
-  `503 /problems/claim-in-progress`) appears in that entry's `problem` and is
-  logged at `warn`, while the rest of the page is served. A page-level failure
+  and any unknown, duplicate, or malformed query parameter answers `400
+  /problems/malformed-query`. A problem belonging to a single record (corrupt
+  invoice record, `InvalidData` value read, `CorruptPaymentRecord`, unrecorded
+  claim, non-hash key, listed key reading absent, or `503
+  /problems/claim-in-progress`) appears in that entry's `problem` and is logged
+  at `warn`, while the rest of the page is served. A page-level failure
   (non-`InvalidData` I/O, store/node outage, clock error, stopping) carries
-  `next` once key listing succeeded (`null` on the last page) and omits `next`
-  when listing failed or the cursor was invalid: retry the same cursor first,
-  and move to `next` only if it keeps failing, as moving on skips up to 50
+  `next` once key listing succeeded (`null` on the last page). It omits `next`
+  when listing failed or the cursor was invalid. Retry the same cursor first,
+  and move to `next` only if it keeps failing, because moving on skips up to 50
   entries.
-- `GET /activity` orders `entries` by store creation order, newest first,
-  and an update never moves one. It takes one optional `?cursor=`, the opaque
-  `next` of a previous page (`activity.<lowercase_hex>`); pages hold at most
-  50 entries, may be short or empty with a non-null `next`, and end where
-  `next` is `null`. Cursor and query errors answer as for `/invoices`. It
+- `GET /activity` orders `entries` by store creation order, newest first, and
+  an update never moves one. It takes one optional `?cursor=`, the opaque
+  `next` of a previous page (`activity.<lowercase_hex>`); pages hold at most 50
+  entries, may be short or empty with a non-null `next`, and end where `next`
+  is `null`. Cursor and query errors are answered as for `/invoices`. The feed
   never repeats what `/balance` answers.
 - Each activity entry has `id`, `created_at`, when it was first recorded,
   `status`, one of `pending`, `settled` or `failed`, `delta_msat`, its signed
@@ -216,8 +215,8 @@ are in spec 06.
   | `splice_in` | `txid`, null until signed, `added_msat`, `fee_msat`, `confirmations`, `state`: `unconfirmed`, `confirmed`, `conflicted` or `failed` |
   | `unattributed` | none: a change of the balance that no other entry accounts for, all of it in `delta_msat` |
 
-  A send the node refused as it began moved nothing and has no entry; it
-  reads failed at `/payments/{payment_hash}`.
+  A send the node refused as it began moved nothing and has no entry. It reads
+  failed at `/payments/{payment_hash}`.
 - The last page's `checkpoint` holds `opening_balance_msat`, the balance from
   before the feed's first entry, null until the wallet records it,
   `checkpoint_balance_msat` and `checkpoint_count`, the sum and number of
@@ -225,137 +224,132 @@ are in spec 06.
   every other page, and on the last while there is neither an opening balance
   nor a folded entry.
 - An activity record that is corrupt, unreadable as `InvalidData`, keyed by
-  no activity id, or too large to price is that item's `problem`, a `500`
-  `/problems/activity-unreadable`, with its `id` where the key is one, and the
-  rest of the page is served. A page-level failure carries `next` as for
-  `/invoices`: a store failure or a corrupt checkpoint is `500`, the wallet
-  stopping `503`.
-- `/channels` gives a channel's details, for a client to show on request
-  and to check spec 00's One channel rules against. The balance a client
-  shows is `/balance` alone: a channel's `spendable_msat` and
-  `receivable_msat` are details of it, never shown as a second balance
-  (spec 00, One balance).
-- `POST /payments/preflight` and `/payments/estimate-fee` create nothing
-  and answer `200 OK`. They are a `POST` with a JSON body so that they take
-  the request `POST /payments` takes, and so that the text to pay is never
-  fitted into a URL, with its length limits and escaping. Both read that
-  text as a send does, so text refused as it is read, expiry and the send it
-  repeats included, is answered as `POST /payments` answers it. A refusal of
-  the check or the estimate has the type and status the same refusal of a
-  send has; an estimate the node fails unexpectedly is `500`
+  something that is not an activity id, or too large to price is that item's
+  `problem`, a `500` `/problems/activity-unreadable`, with its `id` where the
+  key is one, and the rest of the page is served. A page-level failure carries
+  `next` as for `/invoices`: a store failure or a corrupt checkpoint is `500`,
+  and the wallet stopping is `503`.
+- `/channels` gives a channel's details, for a client to show on request and to
+  check spec 00's One channel rules against. A client shows only `/balance` as
+  the balance. A channel's `spendable_msat` and `receivable_msat` are details
+  of that channel, and a client never shows them as a second balance (spec 00,
+  One balance).
+- `POST /payments/preflight` and `/payments/estimate-fee` create nothing and
+  answer `200 OK`. They are a `POST` with a JSON body for two reasons: they
+  take the same request `POST /payments` takes, and the text to pay never has
+  to fit into a URL, with its length limits and escaping. Both read that text
+  as a send does, so text refused as it is read, expiry and the send it repeats
+  included, is answered as `POST /payments` answers it. A refusal of the check
+  or the estimate has the type and status the same refusal of a send has. An
+  estimate that the node fails unexpectedly is `500`
   `/problems/fee-estimate-failed`.
-- A `POST` returns without waiting for a payment to settle: `201 Created`
-  and the resource, with the new resource's path in `Location` when the API
-  gives it a path to read back (`/invoices/{payment_hash}`,
-  `/payments/{payment_hash}` and `/onchain-payments/{id}`). `POST
-  /addresses` returns `201 Created` and the address with no `Location`, as
-  an address has no path to read back. An invoice is
-  returned once it exists, open; a send once the node has accepted it,
-  pending. A send the wallet refuses, for an expired invoice, no usable
-  channel or a rule of its own, creates nothing and is the request's
-  error. A send the node refuses as it begins, for no route within the
-  limit among others, is the request's error too, but the node records it
-  failed, so it reads as a failed send that a later `POST` tries again
-  (Evidence). A `POST` to `/payments` for an invoice whose send has
-  failed tries it again: `200 OK`, the same path, the send pending again.
-  One for an invoice whose send is pending or succeeded is `409 Conflict`,
-  with the send's path in `Location`, even once that invoice, or another
-  BOLT11 in the text, has expired: a client that retries after a lost
+- A `POST` returns without waiting for a payment to settle: `201 Created` and
+  the resource, with the new resource's path in `Location` when the API gives
+  it a path to read back (`/invoices/{payment_hash}`,
+  `/payments/{payment_hash}` and `/onchain-payments/{id}`). `POST /addresses`
+  returns `201 Created` and the address with no `Location`, as an address has
+  no path to read back. An invoice is returned, open, once it exists. A send is
+  returned, pending, once the node has accepted it. A send the wallet refuses,
+  because of an expired invoice, no usable channel, or a rule of its own,
+  creates nothing and is the request's error. A send the node refuses as it
+  begins, for no route within the limit among others, is the request's error
+  too, but the node records it failed, so it reads as a failed send that a
+  later `POST` tries again (Evidence). A `POST` to `/payments` for an invoice
+  whose send has failed tries it again: `200 OK`, the same path, the send
+  pending again. One for an invoice whose send is pending or succeeded is `409
+  Conflict`, with the send's path in `Location`, even once that invoice, or
+  another BOLT11 in the text, has expired: a client that retries after a lost
   response learns the send it made. The text decides which earlier sends a
-  request is answered with: every BOLT11 that decodes from it, in a key, a
-  value or the fragment and of any network, not only the one the parser
-  picks, so a retry still finds its send after an upgrade changes which
-  invoice the parser reads first. Text naming another invoice whose send is
-  pending or succeeded is refused, even when the invoice it pays has no send
-  or a failed one: `409` of type `/problems/other-invoice-sent`, with that
-  send's path in `Location`, the invoice the request would pay in
-  `payment_hash` and the one sent to in `sent_payment_hash`. Only the
-  invoice the text pays is refused for being the wallet's own. Text refused
-  as it is read, for anything but expiry, is refused before any send is
-  looked up, with no `Location`: a retry of text an earlier version of the
-  wallet paid and this one refuses, such as text whose only invoice is in
-  its fragment, gets that refusal, and the send stays readable at
+  request is answered with. Every BOLT11 that decodes from it counts, whether
+  it is in a key, a value, or the fragment, and of any network, not only the
+  one the parser picks. A retry therefore still finds its send after an upgrade
+  changes which invoice the parser reads first. Text naming another invoice
+  whose send is pending or succeeded is refused, even when the invoice it pays
+  has no send or a failed one: `409` of type `/problems/other-invoice-sent`,
+  with that send's path in `Location`, the invoice the request would pay in
+  `payment_hash` and the one sent to in `sent_payment_hash`. Only the invoice
+  the text pays is refused for being the wallet's own. Text refused as it is
+  read, for anything but expiry, is refused before any send is looked up, with
+  no `Location`. Suppose an earlier version of the wallet paid some text that
+  this version refuses, such as text whose only invoice is in its fragment. A
+  retry of that text gets the refusal, and the send stays readable at
   `/payments/{payment_hash}`, by the hash of the invoice it paid. A send on
-  chain is keyed by the client's
-  `id` instead, the same way, except that one reusing an `id` with a
-  different request is `409` too, and one under another `id` with the same
-  address and amount as an open send that may still confirm is `409` with the
-  earlier send's path in `Location` unless `send_anyway` is true (spec 03,
-  Sends on chain).
-- Fields are `snake_case`, and the values of a field with a fixed set of
-  them are lowercase strings. Hashes are lowercase hex, as Lightning and
-  Bitcoin tools write them. Amounts
-  are integer millisatoshis in fields ending `_msat`, written as decimal
-  strings, since a JSON number is exact only to 2^53 and an amount in
-  millisatoshis can exceed it (Evidence). An on-chain fee rate is a whole
-  number of sat/vB, in a field ending `_sat_per_vb`. Times are RFC 3339
-  strings in UTC
-  (Evidence); a duration is whole seconds, in a field ending `_secs`.
-- A send may carry its routing-fee limit (spec 00, Fee limits). One the
-  request leaves out is the daemon's configured one, and with none
-  configured, the library's default. An invoice carries no liquidity-fee
-  limit: the daemon's configured one, or the library's default, applies to
-  every receive. A send on chain may carry its own fee rate; without one, the
-  on-chain fee-rate limit applies, the daemon's or the library's default,
-  as it does to a splice-in, which has no request to carry one (spec 03,
-  Fee rate). The daemon needs no fee limit to start.
-- An error is a Problem Details object (RFC 9457),
-  `application/problem+json`: `type` is a path under `/problems/`, one per
-  failure mode (Evidence); `title` summarizes it; `detail` says what
-  happened and what would let the request through; `causes` is the error
-  with every cause it carries, outermost first; and further members carry
-  its structured fields, such as the limit that refused it. A request the
-  router refuses before any route runs, for a path with no resource, a
-  method the resource does not take, or a body that is not JSON or does
-  not fit the route, is a Problem Details object too.
+  chain works the same way but is keyed by the client's `id`. Two more cases
+  are `409`. One is a send that reuses an `id` with a different request. The
+  other is a send under another `id` with the same address and amount as an
+  open send that may still confirm: it has the earlier send's path in
+  `Location`, and is not refused if `send_anyway` is true (spec 03, Sends on
+  chain).
+- Fields are `snake_case`, and the values of a field with a fixed set of them
+  are lowercase strings. Hashes are lowercase hex, as Lightning and Bitcoin
+  tools write them. Amounts are integer millisatoshis in fields ending `_msat`,
+  written as decimal strings, because a JSON number is exact only to 2^53 and
+  an amount in millisatoshis can exceed it (Evidence). An on-chain fee rate is
+  a whole number of sat/vB, in a field ending `_sat_per_vb`. Times are RFC 3339
+  strings in UTC (Evidence). A duration is whole seconds, in a field ending
+  `_secs`.
+- A send may carry its routing-fee limit (spec 00, Fee limits). When the
+  request leaves it out, the daemon's configured limit applies, or the
+  library's default if none is configured. An invoice request does not carry a
+  liquidity-fee limit: the daemon's configured limit, or the library's default,
+  applies to every receive. A send on chain may carry its own fee rate. Without
+  one, the on-chain fee-rate limit applies, either the daemon's or the
+  library's default. The same limit applies to a splice-in, which has no
+  request to carry a rate (spec 03, Fee rate). The daemon can start without any
+  fee limit configured.
+- An error is a Problem Details object (RFC 9457), `application/problem+json`.
+  `type` is a path under `/problems/`, one per failure mode (Evidence). `title`
+  summarizes it. `detail` says what happened and what would let the request
+  through. `causes` is the error with every cause it carries, outermost first.
+  Further members carry its structured fields, such as the limit that refused
+  it. A request the router refuses before any route runs, for a path with no
+  resource, a method the resource does not take, or a body that is not JSON or
+  does not fit the route, is a Problem Details object too.
 - The status says who can fix it: `400` for a request that does not parse or
-  whose body or query has the wrong shape (a `bolt11` that does not parse, or
+  whose body or query has the wrong shape (a `bolt11` that does not parse or
   whose payment methods disagree, an invalid list cursor
   `/problems/invalid-cursor`, or an unknown, duplicate, or malformed query
   parameter `/problems/malformed-query`), `413` for a body too large, `415` for
   a body that is not JSON, `404` for a resource that does not exist, `405` for
-  a method its resource does not take, `409` for a request the wallet's
-  state refuses (no channel with the LSP yet for a Lightning send, a send
-  already pending or succeeded, to the invoice or to another the text names,
-  a send on chain's `id` reused for a
-  different request, another open send on chain to the same address and amount
-  that may still confirm (unless `send_anyway` is true), a bump of a send on
-  chain that is not `confirming` (`/problems/onchain-payment-not-confirming`),
-  cannot be bumped (`/problems/onchain-payment-not-bumpable`), or already has
-  a splice or bump in progress (`/problems/onchain-payment-bump-in-progress`),
-  a send on chain or a receive needing inbound while a splice
-  of the wallet's is unlocked), `422` for one a rule refuses (an
-  amount of zero, an amount over the most a send on chain can carry, an
-  on-chain amount that is not whole satoshis, an address of another network,
-  an invoice of another network (Evidence), or an offer, address or Bark
-  address of one, text to pay holding no BOLT11 invoice (a BOLT 12 offer,
-  an address alone, or a method the wallet does not support) or a BIP 321
-  `req-` parameter it does not implement, a fee rate below 1 sat/vB, too
-  low to replace (`/problems/bump-fee-rate-too-low`, with
+  a method its resource does not take, `409` for a request the wallet's state
+  refuses (no channel with the LSP yet for a Lightning send, a send already
+  pending or succeeded, to the invoice or to another the text names, a send on
+  chain's `id` reused for a different request, another open send on chain to
+  the same address and amount that may still confirm (unless `send_anyway` is
+  true), a bump of a send on chain that is not `confirming`
+  (`/problems/onchain-payment-not-confirming`), cannot be bumped
+  (`/problems/onchain-payment-not-bumpable`), or already has a splice or bump
+  in progress (`/problems/onchain-payment-bump-in-progress`), a send on chain
+  or a receive needing inbound while a splice of the wallet's is unlocked),
+  `422` for one a rule refuses (an amount of zero, an amount over the most a
+  send on chain can carry, an on-chain amount that is not whole satoshis, an
+  address of another network, an invoice of another network (Evidence), or an
+  offer, address or Bark address of one, text to pay holding no BOLT11 invoice
+  (a BOLT 12 offer, an address alone, or a method the wallet does not support)
+  or a BIP 321 `req-` parameter it does not implement, a fee rate below 1
+  sat/vB, too low to replace (`/problems/bump-fee-rate-too-low`, with
   `fee_rate_sat_per_vb` and `min_fee_rate_sat_per_vb`), insufficient funds for
   a bump (`/problems/bump-insufficient-funds`, with `fee_rate_sat_per_vb`), or
-  under the estimate without `below_estimate`, an
-  amount named for an invoice that names its own or missing for one that
-  names none, a send to an invoice the wallet made, a fee over its limit,
-  a receive needing inbound whose `our_to_self_delay`, amount or expiry no quote of the LSP's
-  allows or serves (spec 00, Failure Modes), a
-  Lightning send whose amount is over the most its next HTLC can carry, an
-  expired invoice, the
-  node's own refusal of a send), `503` while the wallet cannot answer for
-  now (no channel with the LSP usable after the wait for it, or none left
-  usable once a receive had waited for a splice-in to start, a splice-in
-  still starting after a receive waited 10 s for it (spec 03, Receives and
-  the splice slot), the LSP out
-  of reach, quoting nothing or failing a liquidity request, the node refusing
-  a bump (`/problems/bump-refused`), a direct bump while a closed channel has
+  under the estimate without `below_estimate`, an amount named for an invoice
+  that names its own or missing for one that names none, a send to an invoice
+  the wallet made, a fee over its limit, a receive needing inbound whose
+  `our_to_self_delay`, amount or expiry no quote of the LSP's allows or serves
+  (spec 00, Failure Modes), a Lightning send whose amount is over the most its
+  next HTLC can carry, an expired invoice, the node's own refusal of a send),
+  `503` while the wallet cannot answer for now (no channel with the LSP usable
+  after the wait for it, or none left usable once a receive had waited for a
+  splice-in to start, a splice-in still starting after a receive waited 10 s
+  for it (spec 03, Receives and the splice slot), the LSP out of reach, giving
+  no quote, or failing a liquidity request, the node refusing a bump
+  (`/problems/bump-refused`), a direct bump while a closed channel has
   unresolved funds (`/problems/channel-unusable`), a send the node refused with
-  no snapshot of the network after the RGS server failed to give one
-  (spec 00, Routing), the wallet stopping, its node fail-stopped), and `500`
-  for a failure of the wallet's own, such as its node's payment store
-  failing to read, or failing as a send begins, before LDK has it, or its
-  parser of text to pay breaking what the wallet relies on. LDK Node
-  answers an LSPS2 request that timed out and one the LSP refused with one
-  error, so both are `503` (Evidence).
+  no snapshot of the network after the RGS server failed to give one (spec 00,
+  Routing), the wallet stopping, its node fail-stopped), and `500` for a
+  failure of the wallet's own, such as its node's payment store failing to
+  read, or failing as a send begins, before LDK has it, or its parser of text
+  to pay breaking what the wallet relies on. LDK Node returns the same error
+  for an LSPS2 request that timed out and for one the LSP refused, so both are
+  `503` (Evidence).
 - Why a payment failed, on an invoice, a send or an event, is an object
   whose `reason` names it, with its own fields. An LSP that withheld more
   than it quoted is its own `reason`, with the fee withheld and the fee
@@ -373,40 +367,38 @@ are in spec 06.
   data also carries `held`: the `pending` part it reports, tagged by its
   `reason` with that part's fields, as it was when the hold began or,
   after a restart, at the first decision that holds it (spec 03, Events).
-- An event says that something changed; what a payment or invoice now is
-  comes from the API's reads. A client subscribes before it reads, so a
-  change between the two still reaches it. Events are not replayed to a
-  client that connects later.
-- An event can reach a client more than once across four cases: crash
-  windows, a failing `payment_store` write, a one-time upgrade or
-  post-downgrade migration, and a `splice_in_held` raised again after a
-  restart for coins still held. That repeat reaches only a client subscribed
-  when it is sent, such as when the LSP reconnects late and the first
-  decision after the reconnect holds the coins; that decision waits for the
-  next trigger, such as a new block or a deposit, since a reconnect is not
-  one. A client that subscribes after the send reads the hold from
-  `/balance` (spec 03, Events). On a clean
-  restart LDK Node does not re-queue `PaymentReceived` once `claim_id` is
-  persisted in `emitted_claim_ids` on the payment record (Evidence), and the
-  wallet drains LDK Node's unacknowledged event queue before `Node::start()`
-  with no client subscribed (spec 04, Atomicity, startup repair and
-  crash recovery). Delivery remains at-least-once: a crash between
-  persisting a claim's event and updating `payment_store` with
-  `emitted_claim_ids`, or between handling an event and acknowledging it
-  with `event_handled()`, replays it on the next start, and an event LDK
-  re-emits after a crash before `ChannelManager` persists can reach a
-  subscribed client again; during a sustained `payment_store` write
-  failure LDK Node emits at most one copy per process even if the host
-  keeps calling `event_handled()`; and upgrading from a
-  pre-`emitted_claim_ids` binary (or returning from a downgrade that
-  dropped the odd TLV) emits one migration copy on first load while a
-  monitor still holds the preimage. The wallet does not drop a repeat:
-  with no acknowledgement from the client it cannot know which event
-  arrived. `onchain_payment_bump_failed` is emitted only live (never on
-  startup replay), only for a bump id recorded in `bump_splices` whose round
-  is unsigned or dead, and only while the send still reads as `confirming`. A
-  client re-reads the resource an event names, and never counts an event as
-  money.
+- An event says that something changed. The API's reads say what a payment or
+  invoice is now. A client subscribes before it reads, so a change between the
+  two still reaches it. Events are not replayed to a client that connects
+  later.
+- An event can reach a client more than once in four cases: crash windows, a
+  failing `payment_store` write, a one-time upgrade or post-downgrade
+  migration, and a `splice_in_held` raised again after a restart for coins
+  still held. That repeat reaches only a client that is subscribed when it is
+  sent. This can happen when the LSP reconnects late and the first decision
+  after the reconnect holds the coins. That decision waits for the next
+  trigger, such as a new block or a deposit, because a reconnect is not a
+  trigger. A client that subscribes after the send reads the hold from
+  `/balance` (spec 03, Events). On a clean restart LDK Node does not re-queue
+  `PaymentReceived` once `claim_id` is persisted in `emitted_claim_ids` on the
+  payment record (Evidence), and the wallet drains LDK Node's unacknowledged
+  event queue before `Node::start()` with no client subscribed (spec 04,
+  Atomicity, startup repair and crash recovery). Delivery remains
+  at-least-once. A crash between persisting a claim's event and updating
+  `payment_store` with `emitted_claim_ids`, or between handling an event and
+  acknowledging it with `event_handled()`, replays the event on the next start.
+  An event that LDK re-emits after a crash before `ChannelManager` persists can
+  reach a subscribed client again. During a sustained `payment_store` write
+  failure, LDK Node emits at most one copy per process, even if the host keeps
+  calling `event_handled()`. Upgrading from a pre-`emitted_claim_ids` binary
+  (or returning from a downgrade that dropped the odd TLV) emits one migration
+  copy on first load while a monitor still holds the preimage. The wallet does
+  not drop a repeat: without an acknowledgement from the client it cannot know
+  which event arrived. `onchain_payment_bump_failed` is emitted only live
+  (never on startup replay), only for a bump id recorded in `bump_splices`
+  whose round is unsigned or dead, and only while the send still reads as
+  `confirming`. A client re-reads the resource an event names, and never counts
+  an event as money.
 - A client too slow to keep up with the stream is told it fell behind, by
   an event of type `lagged`, and disconnected. It reconnects and reads
   again.
@@ -414,178 +406,174 @@ are in spec 06.
 ### Invoices and sends
 
 - An invoice is open from when the wallet makes it until it is paid or it
-  expires; those are its only ends. It expires once LDK can no longer
-  claim a payment to it, four hours past the expiry the invoice states
-  (Evidence), so neither end gives way to the other. `expires_at` is the
-  invoice's own expiry, the one a payer's wallet keeps to.
+  expires. Those are the only two ways it ends. It expires once LDK can no
+  longer claim a payment to it, four hours past the expiry the invoice states
+  (Evidence), so neither end state can later change to the other. `expires_at`
+  is the invoice's own expiry, the one a payer's wallet keeps to.
 - A payment to an open invoice that is failed back leaves the invoice open,
-  since the payer can retry. Each one is an event naming why, as LDK Node
-  reports it: one of its own refusals, or LDK's (spec 00, Evidence on the
-  fork, which also says where it reports `Other` instead). An LSP that
-  withheld more than it quoted is that event with the fee withheld and the
-  fee quoted, the counterparty check of spec 00.
-- When an open invoice expires, the wallet raises an event for it, from
-  its own clock; LDK raises none. It sleeps to the next deadline, at most
-  60 s at a time, reading its wall clock on each wake: a monotonic timer
-  does not run while the machine is suspended, so an event is late by at
-  most that after a suspend. An invoice that expired while the daemon was
-  down raises no event; a read of it says it expired.
-- The wallet reports, with each invoice it makes, the most the LSP may
-  withhold from its payment: the LSP's opening fee; bLIP-52 has the LSP
-  forward at least the payment less it. It is the fee the
-  wallet checked against the liquidity-fee limit when it bought the quote,
-  or zero over a channel. A payment from which the LSP withheld more is
-  failed back, as above. Only the response that makes the invoice carries
-  it.
-- The wallet records each invoice it makes, with the reason its latest
-  payment was failed back, which a read shows only while the invoice is
-  open; a payment received drops it. A failure for a payment hash the
-  wallet made no invoice for is not recorded, and a record holds one reason
-  at most, so a payer cannot grow what the wallet keeps.
-- An invoice's QR text is the BIP 321 URI `bitcoin:?lightning=` followed
-  by its `bolt11`, the text the API serves, in uppercase (Evidence), which
-  a send of this library reads back. BOLT 11 and BIP 173 ask for uppercase
-  in a QR code, as only uppercase fits its alphanumeric mode. The scheme
-  and the key stay lowercase. BIP 321 has a reader take either in any
-  case, but Android matches a scheme case-sensitively (Evidence), so a
-  wallet the system opens for `bitcoin` would not open on `BITCOIN:`
-  (inference). The key sits in a byte segment with `bitcoin:?` and `=`,
-  where uppercasing it saves nothing (inference: as a segment of its own
-  its 9 characters cost 50 bits and a header against 72 bits as bytes,
-  and splitting the bytes adds a second header).
-- An on-chain address's QR text is the BIP 321 URI `bitcoin:` followed by
-  the address, in uppercase if it is segwit (bech32 or bech32m) and
-  unchanged if it is base58, whose letters mean different digits in either
-  case (Evidence). The scheme stays lowercase, as an invoice's does.
-- A send takes the text a payer scanned or pasted, and the library parses
-  it to the BOLT11 invoice it pays: the invoice bare, behind `lightning:`,
-  or as `lightning=` in a BIP 321 `bitcoin:` URI, with or without an on-chain
-  address beside it (Evidence). Surrounding whitespace is trimmed, and case
-  is ignored wherever BIP 321 and bech32 allow it, as a QR code's
-  alphanumeric mode writes it all in uppercase. A `bitcoin:` URI ends at its
-  first `#`, as RFC 3986 ends a query there, so nothing in its fragment is a
-  method. A parameter's key is read with its percent-escaped unreserved
-  characters decoded, so `%61mount` is `amount`, and a key holding a
-  character BIP 321's grammar does not allow there, such as whitespace, a
-  control character or one outside ASCII, refuses the whole text. Every
-  method in the text is validated: one that does not parse or is of another
-  network refuses the whole text, as does a `req-` parameter the wallet does
-  not implement, `req-label`, `req-message` and `req-pop` among them. So
-  do methods that disagree on the amount. Lightning amounts (BOLT11 and
-  BOLT 12) must be equal to the millisatoshi, as must two Cashu requests'
-  in `sat` or `msat`.
-  Any two amounts in the text may differ by at most 100 sat, the parser's
-  `MAX_AMOUNT_DIFFERENCE` (Evidence): `amount=`, with or without an address,
-  and each method's, where an address with no `amount=` takes the invoice's.
-  The exception is `amount=` beside an invoice with its own on-chain
-  fallbacks, which must equal the invoice's amount rounded up to whole
-  satoshis. A method with no amount beside one with an amount, or beside
-  `amount=`, refuses the text too. So does a Cashu request with an amount in
-  another unit, which the parser cannot compare, beside a method with an
-  amount or none, or beside `amount=`. So does any BOLT11 in it that has
-  expired, which the wallet checks itself. Only then is the first BOLT11
-  taken. Text with no BOLT11 is refused, naming why in this order: a BOLT 12
-  offer, then an on-chain address, then another method (Bark, Cashu, LNURL,
-  or a BIP 353 or Lightning Address name). The wallet resolves no names and
-  no LNURL, so no parse reaches the network. In a `bitcoin:` URI an LNURL is
-  never a method: `lightning=` holds a BOLT11 (BIP 321), so an LNURL there
-  is a malformed invoice, with or without an address beside it, and one in
-  an optional parameter that holds no method, such as `label`, `message` or
-  `lnurl`, is ignored. The wallet opens no proof-of-payment callback, so it
-  ignores a single optional `pop` with a valid value too. Each refusal
-  names the text it acted on, and one of another network also names what
-  it found.
-- A send is pending until it succeeds or fails, and pending again when a
-  failed send is tried again. LDK Node records why its latest attempt
-  failed with the failure, as LDK gave it, or none where LDK gave none, as
-  for an attempt the node released at a restart. A read takes the send's
-  amount and its reason from that one record, so it never pairs one
-  attempt's amount with another's reason, and an event that lands after a
-  retry changes nothing a read shows. For a send older code failed, whose
-  record has no reason, the wallet records the one its failure's event
-  gives, as it handles that event: a read before then finds the send failed
-  with no reason. A retry removes that record before it begins, and one the
-  node refuses as it stops loses it. A send the wallet refuses before the
-  node has it is the request's error and leaves no record. One the node
-  refuses as LDK takes it is the request's error too, and LDK Node also
-  records it failed, with the reason LDK gives the same condition later (no
-  route, an expired invoice) or none, and raises `payment_failed`.
-- LDK Node records each attempt at a send before LDK sees it, so a send to
-  an invoice whose send is pending or succeeded is refused, across restarts
-  and while LDK still tracks it, and a failed send is tried again as a new
-  attempt (spec 00, Evidence). A send that settles twice is with the payee,
-  which alone can return it (Evidence); what can still make one is in
-  Failure Modes.
-- A payment-store call on a send's path whose outcome is unknown, a write
-  that returned an error or one abandoned before it completed, fail-stops
-  the node: it refuses every send with `503 fail-stopped`, naming the call,
-  then stops itself, receiving included, and only a new start recovers. A
-  send whose store failed before LDK had it answers `500 record-failed`,
-  with nothing in flight. Before a text's sends are looked up, a fail-stopped
-  node answers `503`, so a text repeating a pending send gets no `409`.
-- A surface can check a send before the payer confirms it, by the library
-  or by `/payments/preflight` and `/payments/estimate-fee` (The API).
+  because the payer can retry. Each such failure is an event naming why, as LDK
+  Node reports it: one of its own refusals, or LDK's (spec 00, Evidence on the
+  fork, which also says where it reports `Other` instead). An LSP that withheld
+  more than it quoted is that event with the fee withheld and the fee quoted,
+  the counterparty check of spec 00.
+- When an open invoice expires, the wallet raises an event for it, from its own
+  clock. LDK does not raise one. The wallet sleeps to the next deadline, at
+  most 60 s at a time, reading its wall clock on each wake: a monotonic timer
+  does not run while the machine is suspended, so an event is late by at most
+  that after a suspend. An invoice that expired while the daemon was down does
+  not raise an event. A read of it says it expired.
+- The wallet reports, with each invoice it makes, the most the LSP may withhold
+  from its payment. That is the LSP's opening fee, and bLIP-52 has the LSP
+  forward at least the payment less it. It is the fee the wallet checked
+  against the liquidity-fee limit when it bought the quote, or zero over a
+  channel. A payment from which the LSP withheld more is failed back, as above.
+  Only the response that makes the invoice carries it.
+- The wallet records each invoice it makes, with the reason its latest payment
+  was failed back, which a read shows only while the invoice is open; a payment
+  received drops it. The wallet does not record a failure for a payment hash it
+  did not make an invoice for, and a record holds one reason at most, so a
+  payer cannot grow what the wallet keeps.
+- An invoice's QR text is the BIP 321 URI `bitcoin:?lightning=` followed by its
+  `bolt11`, the text the API serves, in uppercase (Evidence), which a send of
+  this library reads back. BOLT 11 and BIP 173 ask for uppercase in a QR code,
+  because only uppercase fits its alphanumeric mode. The scheme and the key
+  stay lowercase. BIP 321 has a reader accept either in any case, but Android
+  matches a scheme case-sensitively (Evidence), so a wallet the system opens
+  for `bitcoin` would not open on `BITCOIN:` (inference). The key sits in a
+  byte segment with `bitcoin:?` and `=`, where uppercasing it saves nothing
+  (inference: as a segment of its own its 9 characters cost 50 bits and a
+  header against 72 bits as bytes, and splitting the bytes adds a second
+  header).
+- An on-chain address's QR text is the BIP 321 URI `bitcoin:` followed by the
+  address, in uppercase if it is segwit (bech32 or bech32m) and unchanged if it
+  is base58, whose letters mean different digits in either case (Evidence). The
+  scheme stays lowercase, as in an invoice's URI.
+- A send takes the text a payer scanned or pasted, and the library parses it to
+  the BOLT11 invoice it pays: the invoice bare, behind `lightning:`, or as
+  `lightning=` in a BIP 321 `bitcoin:` URI, with or without an on-chain address
+  beside it (Evidence). Surrounding whitespace is trimmed, and case is ignored
+  wherever BIP 321 and bech32 allow it, because a QR code's alphanumeric mode
+  writes it all in uppercase. A `bitcoin:` URI ends at its first `#`, because
+  RFC 3986 ends a query there, so nothing in its fragment is a method. A
+  parameter's key is read with its percent-escaped unreserved characters
+  decoded, so `%61mount` is `amount`, and a key holding a character BIP 321's
+  grammar does not allow there, such as whitespace, a control character or one
+  outside ASCII, refuses the whole text. Every method in the text is validated:
+  one that does not parse or is of another network refuses the whole text. So
+  does a `req-` parameter the wallet does not implement, including `req-label`,
+  `req-message`, and `req-pop`. So do methods that disagree on the amount.
+  Lightning amounts (BOLT11 and BOLT 12) must be equal to the millisatoshi, as
+  must two Cashu requests' in `sat` or `msat`. Any two amounts in the text may
+  differ by at most 100 sat, the parser's `MAX_AMOUNT_DIFFERENCE` (Evidence):
+  this covers `amount=`, with or without an address, and each method's amount.
+  An address with no `amount=` takes the invoice's amount. The exception is
+  `amount=` beside an invoice with its own on-chain fallbacks, which must equal
+  the invoice's amount rounded up to whole satoshis. A method with no amount
+  beside one with an amount, or beside `amount=`, refuses the text too. So does
+  a Cashu request with an amount in another unit, which the parser cannot
+  compare, beside a method with an amount or none, or beside `amount=`. So does
+  any BOLT11 in it that has expired, which the wallet checks itself. Only then
+  is the first BOLT11 taken. Text with no BOLT11 is refused, naming why in this
+  order: a BOLT 12 offer, then an on-chain address, then another method (Bark,
+  Cashu, LNURL, or a BIP 353 or Lightning Address name). The wallet does not
+  resolve names or LNURL, so parsing never reaches the network. In a `bitcoin:`
+  URI an LNURL is never a method. `lightning=` holds a BOLT11 (BIP 321), so an
+  LNURL there is a malformed invoice, with or without an address beside it. An
+  LNURL in an optional parameter that does not hold a method, such as `label`,
+  `message` or `lnurl`, is ignored. The wallet does not open proof-of-payment
+  callbacks, so it also ignores a single optional `pop` with a valid value.
+  Each refusal names the text it acted on, and one of another network also
+  names what it found.
+- A send is pending until it succeeds or fails, and pending again when a failed
+  send is tried again. LDK Node records why its latest attempt failed with the
+  failure, as LDK gave it. It records no reason where LDK gave none, as for an
+  attempt the node released at a restart. A read takes the send's amount and
+  its reason from that one record, so it never pairs one attempt's amount with
+  another's reason, and an event that lands after a retry changes nothing a
+  read shows. For a send older code failed, whose record has no reason, the
+  wallet records the one its failure's event gives, when it handles that event.
+  A read before then finds the send failed with no reason. A retry removes that
+  record before it begins, and one the node refuses as it stops loses it. A
+  send the wallet refuses before the node has it is the request's error and
+  leaves no record. A send the node refuses as LDK takes it is the request's
+  error too, and LDK Node also records it failed, with the reason LDK gives the
+  same condition later (no route, an expired invoice) or none, and raises
+  `payment_failed`.
+- LDK Node records each attempt at a send before LDK sees it, so a send to an
+  invoice whose send is pending or succeeded is refused, across restarts and
+  while LDK still tracks it, and a failed send is tried again as a new attempt
+  (spec 00, Evidence). If a send settles twice, the payee holds both payments,
+  and only the payee can return one (Evidence). Failure Modes lists what can
+  still cause this.
+- A payment-store call on a send's path whose outcome is unknown, a write that
+  returned an error or one abandoned before it completed, fail-stops the node.
+  It refuses every send with `503 fail-stopped`, naming the call, then stops
+  itself, receiving included. Only a new start recovers. A send whose store
+  failed before LDK had it answers `500 record-failed`, with nothing in flight.
+  A fail-stopped node answers `503` before it looks up a text's sends, so a
+  text repeating a pending send does not get a `409`.
+- A surface can check a send before the payer confirms it, by the library or by
+  `/payments/preflight` and `/payments/estimate-fee` (The API).
   `Wallet::preflight_send` answers without waiting for the channel, syncing a
-  snapshot or recording anything. It makes a send's checks
-  of the network, earlier sends, the amount, expiry, the channel and the most
-  one payment can carry, in the send's order, so a repeated send is named
-  before its expiry or amount; a channel that is not usable yet is no
-  refusal. An invoice with no amount can be preflighted before the payer
-  types one. With an amount and a usable channel, it says whether the amount
-  fits that most with its whole routing-fee limit, or only without it. The
-  answer is advisory: the send checks everything again.
+  snapshot or recording anything. It makes a send's checks of the network,
+  earlier sends, the amount, expiry, the channel and the most one payment can
+  carry, in the send's order, so a repeated send is named before its expiry or
+  amount. A channel that is not usable yet does not cause a refusal. An invoice
+  with no amount can be preflighted before the payer types one. With an amount
+  and a usable channel, it says whether the amount fits that most with its
+  whole routing-fee limit, or only without it. The answer is advisory: the send
+  checks everything again.
 - `Wallet::estimate_routing_fee` runs the router once, as the send's first
   route would be found, over the snapshot applied, the invoice's route hints
-  and the usable channels, under the routing-fee limit the send would have.
-  It sends no probe, and it reserves, records and syncs nothing. It answers
-  the route's fee, or that no channel is usable, or that no route was found,
-  saying so apart when no snapshot was applied. It checks neither expiry nor
-  earlier sends, which the preflight does (the parse of an expired text
-  aside, The API). The send may pay another fee, or
-  find no route, as the graph, the scorer and liquidity change.
-- CLI `receive` prints the invoice and the most the LSP may withhold
-  from its payment, then follows the stream until the invoice is paid or
-  expires, printing each failed payment; like the library (below), it
-  ends as expired on `invoice_expired` if its read still says open. CLI
-  `pay` follows its send until it settles; to an address, until its
-  transaction is broadcast or it fails (spec 03, The CLI). A `pay`
-  answered with the send the wallet already made to the invoice reads it
-  at once, as no event is replayed for one that has ended, and follows
-  it while it is pending; one answered with a send to another invoice
-  its text names stops there, naming both. CLI `bump <id> <sat/vB>`
-  subscribes to `/events` and reads the send before posting
-  `/onchain-payments/{id}/bump`; on a direct bump or fast splice bump it
-  prints the replacement and exits `0`, on an asynchronous splice bump it
-  waits on `/events` for a new `txid`, terminal state, or
-  `onchain_payment_bump_failed` (re-reading on `lagged` or stream end and
-  exiting non-zero if unchanged, so it does not keep waiting on an ended or
-  lagged stream; it still waits on an open stream until the bump settles or
-  Ctrl-C), and on an ambiguous transport error after sending it reads the send
-  instead of re-posting. Ctrl-C stops the
-  CLI following; the invoice stays open and the send or bump goes on.
-- The library follows an invoice or a send to its end for a surface that
-  embeds it, as the CLI does over the event stream. It subscribes before
-  its first read, and reads again after each event that may have ended it,
-  after missing events and once the event loop ends, so a read decides
-  the end; a payment still not ended then fails, naming why the loop
-  ended. The one end an event decides is an invoice's expiry: after
-  `invoice_expired` it reads once more, and if that read still says open,
-  as after the clock has stepped back, it ends as expired, since the
-  wallet watches that deadline no longer. A payment
-  failed back to the invoice while it follows is passed to the caller, and
-  the invoice stays open. A send older code failed, first read between LDK
-  Node marking it failed and the wallet recording why, ends with no reason.
+  and the usable channels, under the routing-fee limit the send would have. It
+  does not send a probe, reserve funds, record anything, or sync. It answers
+  the route's fee, or that no channel is usable, or that no route was found. It
+  reports the case where no snapshot was applied separately. It does not check
+  expiry or earlier sends. The preflight does those checks (except that reading
+  the text already refuses an expired one, The API). The send may pay a
+  different fee, or find no route, because the graph, the scorer, and liquidity
+  change.
+- CLI `receive` prints the invoice and the most the LSP may withhold from its
+  payment, then follows the stream until the invoice is paid or expires,
+  printing each failed payment. Like the library (below), it ends as expired on
+  `invoice_expired` if its read still says open. CLI `pay` follows its send
+  until it settles. For a send to an address, it follows until the transaction
+  is broadcast or the send fails (spec 03, The CLI). A `pay` answered with the
+  send the wallet already made to the invoice reads it at once, because no
+  event is replayed for a send that has ended, and follows it while it is
+  pending. A `pay` answered with a send to another invoice its text names stops
+  there, naming both. CLI `bump <id> <sat/vB>` subscribes to `/events` and
+  reads the send before posting `/onchain-payments/{id}/bump`. On a direct bump
+  or fast splice bump, it prints the replacement and exits `0`. On an
+  asynchronous splice bump, it waits on `/events` for a new `txid`, a terminal
+  state, or `onchain_payment_bump_failed`. It re-reads on `lagged` or stream
+  end and exits non-zero if nothing changed, so it does not keep waiting on an
+  ended or lagged stream. It still waits on an open stream until the bump
+  settles or the user presses Ctrl-C. On an ambiguous transport error after it
+  sends the request, it reads the send and does not re-post. Ctrl-C stops the
+  CLI following. The invoice stays open and the send or bump goes on.
+- The library follows an invoice or a send to its end for a surface that embeds
+  it, as the CLI does over the event stream. It subscribes before its first
+  read, and reads again after each event that may have ended it, after missing
+  events and once the event loop ends, so a read decides the end. A payment
+  that has still not ended then fails, naming why the loop ended. The one end
+  an event decides is an invoice's expiry: after `invoice_expired` it reads
+  once more, and if that read still says open, which happens after the clock
+  has stepped back, it ends as expired, because the wallet no longer watches
+  that deadline. A payment failed back to the invoice while it follows is
+  passed to the caller, and the invoice stays open. A send older code failed,
+  first read between LDK Node marking it failed and the wallet recording why,
+  ends with no reason.
 
 ### The web bridge
 
-- `tender web` serves a web page of the wallet, and the part of the API
-  the page uses, for the life of the command. Bare, it reads and receives;
-  with `--allow-send` it also forwards a send, its preflight and its fee
-  estimate, and says on stderr at the start that its codes open sessions
-  that can send. It is a client of the
-  daemon's socket, as every CLI command is; the daemon serves nothing else
-  and holds no credential (Motivation). It starts whether or not the
-  daemon runs.
+- `tender web` serves a web page of the wallet, and the part of the API the
+  page uses, for the life of the command. Bare, it reads and receives; with
+  `--allow-send` it also forwards a send, its preflight and its fee estimate,
+  and says on stderr at the start that its codes open sessions that can send.
+  It is a client of the daemon's socket, as every CLI command is. The daemon
+  does not serve anything else and does not hold a credential (Motivation). It
+  starts whether or not the daemon runs.
 - It listens on `127.0.0.1` alone, at the port it is given or one the
   system picks, and speaks HTTP/1.1 only. A port that is taken refuses the
   start, naming it. Port 80 is refused: a browser leaves the default port
@@ -597,31 +585,30 @@ are in spec 06.
   with every one of its kind. Where a credential keys an HMAC, the key is
   its 32 bytes, not its hex.
   - **A code.** The bridge prints two lines on stdout, the address
-    `http://127.0.0.1:<port>/` and `Code: <hex>`, with the code's number
-    on stderr, at the start and each time Enter is pressed in its
-    terminal. With 16 unused codes live, Enter prints neither, and
-    stderr says to wait for one to expire. The code is entered in a form
-    on the page, which a page without a session shows, and is never part
-    of a URL: a URL a user opens is an argument of the opener and the
-    browser, which other local users can read in `/proc/<pid>/cmdline`,
-    and stays in the browser's history. The page takes the entry without
-    its surrounding whitespace, clears the field, and posts to `POST
-    /session` the SHA-256 of the ASCII bytes `tender-web/id`, a zero
-    byte, its own origin, `http://127.0.0.1:<port>`, a zero byte and the
-    code's 32 bytes, as 64 lowercase hex digits, never the code itself.
-    The bridge holds the id of its own origin alone, so an id a page at
-    another port sends opens nothing, there or relayed. The bridge
-    answers with a session token, a response key and `can_send`, whether
-    the run was given `--allow-send`, signed under the code (below). The page takes a session only from an answer that
-    verifies, so a process that holds the port without the code or a
-    live bridge's answer cannot give it one.
-  - A code opens one session, once, within 60 s of being printed; one not
-    used by then is forgotten. The bridge prints each session it opens,
-    naming the code's number. A code presented again, at any age, closes
-    the session it opened, and the bridge says so, as OAuth revokes what a
-    code used twice issued (Evidence). The page says a code was already
-    used only when that answer verifies under the code; any other answer
-    but a session it shows as a code that is not live.
+    `http://127.0.0.1:<port>/` and `Code: <hex>`, with the code's number on
+    stderr, at the start and each time Enter is pressed in its terminal. With
+    16 unused codes live, Enter prints neither, and stderr says to wait for one
+    to expire. The code is entered in a form on the page, which a page without
+    a session shows, and is never part of a URL: a URL a user opens is an
+    argument of the opener and the browser, which other local users can read in
+    `/proc/<pid>/cmdline`, and stays in the browser's history. The page takes
+    the entry without its surrounding whitespace, clears the field, and posts
+    to `POST /session` the SHA-256 of the ASCII bytes `tender-web/id`, a zero
+    byte, its own origin, `http://127.0.0.1:<port>`, a zero byte and the code's
+    32 bytes, as 64 lowercase hex digits, never the code itself. The bridge
+    holds only the id of its own origin, so an id sent by a page at another
+    port does not open a session, whether it is sent there or relayed. The
+    bridge answers with a session token, a response key and `can_send`, whether
+    the run was given `--allow-send`, signed under the code (below). The page
+    takes a session only from an answer that verifies, so a process that holds
+    the port without the code or a live bridge's answer cannot give it one.
+  - A code opens one session, once, within 60 s of being printed. The bridge
+    forgets a code not used by then. The bridge prints each session it opens,
+    naming the code's number. A code presented again, at any age, closes the
+    session it opened, and the bridge says so, as OAuth revokes what a code
+    used twice issued (Evidence). The page says a code was already used only
+    when that answer verifies under the code. It shows any other answer, apart
+    from a session, as a code that is not live.
   - **A session token**, kept in the page's session storage, which is per
     origin (Evidence), and sent as `Authorization: Bearer` on each request,
     until the command ends or its code is presented again. It is not a
@@ -645,10 +632,10 @@ are in spec 06.
     including the nonce check, every other `401`, every other refusal of an
     exchange, the page's files and the event stream.
 
-  The page reads a whole body and verifies it before it parses anything,
-  and acts on no response that does not verify, except by ending its
-  session (below). An event is only a cue to read again, and what it
-  names is read through a signed response.
+  The page reads a whole body and verifies it before it parses anything, and
+  does not act on a response that fails to verify, except by ending its session
+  (below). An event is only a cue to read again, and the page reads what it
+  names through a signed response.
 - Before anything reaches the daemon, the bridge checks a request in this
   order and refuses it at the first check it fails, each refusal with its
   own type under `/problems/web-`:
@@ -679,9 +666,9 @@ are in spec 06.
     `id` is not 64 lowercase hex digits (`400`), before any code is looked
     up.
 
-  The HTTP parser drops a fragment from the target before these checks,
-  so `/api/node#x` is checked as `/api/node`: a target names no fragment
-  in HTTP/1.1, and a browser sends none (Evidence).
+  The HTTP parser drops a fragment from the target before these checks, so
+  `/api/node#x` is checked as `/api/node`. An HTTP/1.1 target cannot include a
+  fragment, and a browser does not send one (Evidence).
 
   `Host`, `Origin`, `Sec-Fetch-Site`, `Authorization`, `Tender-Nonce` and
   `Content-Type` each appear at most once; a second one is refused at its
@@ -693,9 +680,10 @@ are in spec 06.
   from the operating system, a `500`, each of a type of its own and signed
   when the request passed the credential and nonce checks.
 
-  These hold for a request the HTTP parser reads. One it cannot read gets
-  the parser's bare `400`, `414` or `431`, without the headers below, or
-  for an HTTP/2 preface no answer, and its connection closes (Evidence).
+  These rules hold for a request the HTTP parser reads. A request it cannot
+  read gets the parser's bare `400`, `414` or `431`, without the headers below.
+  An HTTP/2 preface gets no answer. In both cases the connection closes
+  (Evidence).
 - It forwards only these, to the daemon's routes of the same path without
   `/api`: `GET /api/activity`, `/api/node`, `/api/balance`,
   `/api/channels`, `/api/invoices/{payment_hash}`,
@@ -706,51 +694,49 @@ are in spec 06.
   are answered as unserved paths (`404`, and `OPTIONS` gets `405` with an
   empty `Allow`), never a `405` naming `POST`. It never forwards
   `/onchain-payments` or `/openapi.json`.
-  - It sends the method, the path, the `cursor` of `/api/activity` as it
-    came, `Host: tenderd`, an `Accept` of its own
-    for the route, and the body with its `Content-Type` where the route
-    takes one, and no other header.
-  - It returns the status, `Content-Type` and body. A `Location` is moved
-    under `/api`, or dropped where it names no route the bridge forwards. A
-    body over 1 MiB is not returned: `502`, of a type of its own. An
-    informational status, which ends no request, is answered as a failure
-    once the request was sent (below).
+  - It sends the method, the path, the `cursor` of `/api/activity` as it came,
+    `Host: tenderd`, an `Accept` of its own for the route, and the body with
+    its `Content-Type` where the route takes one. It sends no other header.
+  - It returns the status, `Content-Type` and body. A `Location` is moved under
+    `/api`, or dropped where it names no route the bridge forwards. A body over
+    1 MiB is not returned: `502`, of a type of its own. An informational
+    status, which does not end a request, is answered as a failure once the
+    request was sent (below).
   - It answers the event stream once the daemon has, so a page that reads
     after its stream opens has subscribed first (The API).
-  - It answers a failure to reach the daemon with a `502` and never drops
-    the page's connection for one: one type, naming the socket, when it
-    could not connect and sent nothing; another once the request was sent,
-    as the daemon may have acted on it. On the event stream that `502` is
-    unsigned, as every answer there is, and the page learns why from its
-    next read.
+  - It answers a failure to reach the daemon with a `502` and never drops the
+    page's connection for one. There are two types. One, naming the socket, is
+    for when it could not connect and sent nothing. The other is for when the
+    request was sent, because the daemon may have acted on it. On the event
+    stream that `502` is unsigned, like every answer there, and the page learns
+    why from its next read.
 - Every response the bridge writes carries a content security policy that
-  allows only the bridge's own scripts, styles, images and connections, no
-  base, no form target and no framing, naming `frame-ancestors`, which does
-  not fall back to `default-src` (Evidence). It also carries
-  `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`,
-  `Referrer-Policy: no-referrer`, `Cache-Control: no-store` and
-  same-origin opener and resource policies. No response lets another
-  origin read it.
+  allows only the bridge's own scripts, styles, images and connections, and
+  allows no base, no form target and no framing. It names `frame-ancestors`,
+  because that directive does not fall back to `default-src` (Evidence). It
+  also carries `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`,
+  `Referrer-Policy: no-referrer`, `Cache-Control: no-store` and same-origin
+  opener and resource policies. No response lets another origin read it.
 - The page is a client of the API, as the CLI is:
   - It converts every body into types that cannot hold an invalid value,
     and says when one breaks the API's contract.
   - It builds no markup from the API's text.
   - It draws an invoice's `qr` as a QR code of two segments, bytes for
-    `bitcoin:?lightning=` and alphanumeric for the invoice, as the
-    alphanumeric set holds the uppercase invoice but not `?` or `=`
-    (Evidence).
+    `bitcoin:?lightning=` and alphanumeric for the invoice, because the
+    alphanumeric set holds the uppercase invoice but not `?` or `=` (Evidence).
   - It draws a new address's `qr` as a QR code beside the address, its
     segments chosen by bit cost.
   - It reads again what an event names, and reads everything each time
     its stream opens, its window regains focus or Refresh is pressed.
-  - It lists the activity feed a page at a time, older pages on request.
-    Any event, and each of those, reads the feed again from its first page,
-    as an event does not name the entries it changes; entries the user
-    expanded stay expanded.
+  - It lists the activity feed a page at a time, older pages on request. Any
+    event, and each of those, reads the feed again from its first page, because
+    an event does not name the entries it changes. Entries the user expanded
+    stay expanded.
   - It holds its event stream only while it is visible, as a browser
     limits its connections to one server (Evidence).
-  - It keeps `can_send` with its session, and offers no send where it is
-    false. What the bridge refuses, not what the page offers, is the limit.
+  - It keeps `can_send` with its session, and does not offer a send where it is
+    false. The bridge's refusals enforce the limit. What the page offers does
+    not.
 
   It knows the event names of the `tender` it was built with, so another
   event of a newer daemon reaches it only through those reads.
@@ -766,16 +752,16 @@ are in spec 06.
     again and open the address it prints, and shows the code form;
   - and makes no further request.
 
-  A read answered with either `502` for the daemon is retried every second,
-  and once it succeeds the page reads everything again, as events are not
-  replayed. A read of a path already being retried joins that read, so a
-  daemon that is down costs one request a second, and the bridge one line on
-  stderr. Every other `502`, and either one on a `POST`, is shown and not
-  retried; after the "sent" type on a `POST` the page says the request may
-  have been made. After its stream fails, the page reads `/api/node` before
-  it takes a ticket: on a `200` it takes one, waiting a second first when
-  the stream never opened; on a `502` for the daemon it waits a second and
-  reads again; any other answer ends its session.
+  A read answered with either `502` for the daemon is retried every second, and
+  once it succeeds the page reads everything again, as events are not replayed.
+  A read of a path already being retried joins that read, so a daemon that is
+  down costs one request a second, and the bridge one line on stderr. Every
+  other `502`, and either one on a `POST`, is shown and not retried. After the
+  "sent" type on a `POST`, the page says the request may have been made. After
+  its stream fails, the page reads `/api/node` before it takes a ticket. On a
+  `200` it takes one, waiting a second first when the stream never opened. On a
+  `502` for the daemon it waits a second and reads again. Any other answer ends
+  its session.
 - Every local user can also hold the bridge's connections, so it bounds
   them:
   - A request's head must arrive within 30 s, or its connection closes,
@@ -790,40 +776,41 @@ are in spec 06.
     once a connection frees.
   - It relays at most 16 event streams at once, and answers another
     `503`, of a type of its own. A page holds one while it is visible.
-- On SIGINT or SIGTERM the bridge ends every event stream and exits
-  without waiting on a client. stdin closing, or stdout failing, ends only
-  its reading of Enter. Run in the background of an interactive shell, it
-  is stopped on its first read of the terminal, and the page's requests
-  hang; run it in the foreground or with stdin from `/dev/null`.
+- On SIGINT or SIGTERM the bridge ends every event stream and exits without
+  waiting on a client. stdin closing, or stdout failing, ends only its reading
+  of Enter. If you run it in the background of an interactive shell, it is
+  stopped on its first read of the terminal, and the page's requests hang. Run
+  it in the foreground or with stdin from `/dev/null`.
 - Runs are independent, each with its own port and credentials. Each tab
   takes a code. A tab the browser copies session storage into shares that
   session (Evidence).
 - stdout holds only the address and codes. stderr holds the `--allow-send`
-  startup warning when set, the codes' numbers, the sessions opened and
-  closed, and errors, which name the operation, the method, the path without its query, and the cause. Nothing the bridge prints, or
-  errs with, holds a credential but the code's own line. A refusal prints
-  nothing. What a client without a credential can make happen at will, a
-  connection or a stream past its limit or an exchange whose body fails,
-  is said once a run, so no process can scroll the codes away.
+  startup warning when set, the codes' numbers, the sessions opened and closed,
+  and errors, which name the operation, the method, the path without its query,
+  and the cause. Apart from the code's own line, nothing the bridge prints or
+  reports as an error holds a credential. A refusal does not print anything. A
+  client without a credential can cause some events at will: a connection or a
+  stream past its limit, or an exchange whose body fails. The bridge reports
+  each of these once a run, so no process can scroll the codes away.
 
 ### Start
 
-- Store selection, store features, `LogSink` and local locking are specified
-  in spec 04 (remote VSS leasing in spec 05, freshness in spec 06). The daemon
-  offers SQLite (default) or VSS; an embedder passes an owned single-session
-  `PaginatedKVStore` and an explicit `LogSink` through
+- Spec 04 specifies store selection, store features, `LogSink` and local
+  locking (spec 05 covers remote VSS leasing, and spec 06 covers freshness).
+  The daemon offers SQLite (default) or VSS; an embedder passes an owned
+  single-session `PaginatedKVStore` and an explicit `LogSink` through
   `Wallet::start_with_store`.
-- Both starts take the host's fail-stop handler, armed from the build. The
-  node calls it once, in the thread whose payment-store call or write of
-  the wallet's lock records (spec 03, Failure Modes) had an unknown outcome,
-  before that thread logs, possibly holding a payment lock or the lock on
-  the wallet's lock records, or in a `Drop`. It must return or exit the process, and must not call into the
-  wallet; one that blocks keeps the node from stopping. A panic in it is
-  caught, and the node stops itself as if it had returned, unless that
-  thread is already unwinding, when the process aborts. The library never
-  exits on its own. Once the node has fail-stopped, `Wallet::stop` answers
-  `NotRunning` at once: the node's own stop runs on, detached, and nothing
-  reports when it ends, so an embedder has no signal that the old node's
+- Both starts take the host's fail-stop handler, armed from the build. The node
+  calls it once, in the thread whose payment-store call or write of the
+  wallet's lock records (spec 03, Failure Modes) had an unknown outcome, before
+  that thread logs, possibly holding a payment lock or the lock on the wallet's
+  lock records, or in a `Drop`. It must return or exit the process, and must
+  not call into the wallet. A handler that blocks keeps the node from stopping.
+  A panic in it is caught, and the node stops itself as if it had returned,
+  unless that thread is already unwinding, when the process aborts. The library
+  never exits on its own. Once the node has fail-stopped, `Wallet::stop`
+  answers `NotRunning` at once. The node's own stop runs on, detached, and does
+  not report when it ends, so an embedder has no signal that the old node's
   work is done before it builds again on the same store.
 - The library's `aws-lc-rs` feature, on by default, gives LDK Node its
   rustls provider. A host that turns it off installs a provider before
@@ -832,11 +819,11 @@ are in spec 06.
   `ldk_node.log` in `<data_dir>/<network>/` at `Debug` level (Evidence). The
   library's settings let a host route LDK Node's logs to the `log` facade, or
   to another file path and log level, instead; `Wallet::start_with_store`
-  requires an explicit `LogSink` and takes no data dir (spec 04, Choosing a
-  store).
-- The daemon serves the API once its node has started. A send or receive
-  made before the channel with the LSP is reestablished waits for it up to a
-  bound, then is refused (spec 00, Failure Modes).
+  requires an explicit `LogSink` and does not take a data dir (spec 04,
+  Choosing a store).
+- The daemon serves the API once its node has started. A send or receive made
+  before the channel with the LSP is reestablished waits for the channel up to
+  a bound, then is refused (spec 00, Failure Modes).
 - A balance is read from the running node. Its chain view is kept current by
   LDK Node's background sync, not by the read (Evidence). The library's
   settings let a host override the on-chain wallet's background sync interval
@@ -848,51 +835,51 @@ are in spec 06.
   on-chain wallets, and the generation timestamp of the last applied RGS
   snapshot (each null until synced or applied; Evidence).
 - A balance says how current it is: `synced_at` is the older of the node's
-  Lightning and on-chain wallets' last successful syncs, as a close or a
-  confirmation either has not seen is missing from it, and null until both
-  have synced. A failed background sync reaches no caller, event or status
-  of LDK Node's, only its log, and LDK Node keeps these times across
-  restarts (Evidence), so `synced_at` is how a client learns the view is
-  old. It says when the chain source last answered, not whether the chain
-  source is itself behind the chain's tip. A client with an age setting
-  warns when it is null or older than the age the user sets; the CLI's is
-  300 s unless set, past three missed on-chain syncs. The daemon and the
-  CLI share a host, so its age is read on the clock that timed the sync.
-  The balance also gives each wallet's own time, null until it has synced,
-  so a client can say which of the two is behind. The web page (The web
-  bridge) has no age setting: it shows the balance as of `synced_at`, with
+  Lightning and on-chain wallets' last successful syncs, because the balance is
+  missing any close or confirmation that either wallet has not seen. It is null
+  until both have synced. A failed background sync appears only in LDK Node's
+  log. It does not reach a caller, an event or a status. LDK Node also keeps
+  these times across restarts (Evidence), so `synced_at` is how a client learns
+  the view is old. It says when the chain source last answered, not whether the
+  chain source is itself behind the chain's tip. A client with an age setting
+  warns when `synced_at` is null or older than the age the user sets. The CLI's
+  age is 300 s unless set, which is longer than three missed on-chain syncs.
+  The daemon and the CLI share a host, so its age is read on the clock that
+  timed the sync. The balance also gives each wallet's own time, null until it
+  has synced, so a client can say which of the two is behind. The web page (The
+  web bridge) has no age setting: it shows the balance as of `synced_at`, with
   each wallet's time beside it, and a null time as not yet synced.
 
 ## Boundaries
 
 The library owns the node, the event loop and every payment decision. The
-daemon owns the process, its configuration, its signals and the API
-listener. The CLI owns parsing commands, calling the API and rendering what
-comes back, and `tender web` its loopback listener, its credentials and
-what it forwards (The web bridge); neither the bridge nor its page decides
-a payment.
+daemon owns the process, its configuration, its signals and the API listener.
+The CLI owns parsing commands, calling the API and rendering what comes back.
+`tender web` owns its loopback listener, its credentials, and what it forwards
+(The web bridge). Neither the bridge nor its page decides a payment.
 
-The wallet's records of invoices, failed sends, splice-ins and sends on
-chain live in the node's store under primary namespace `tender` (spec 04).
-A restore needs none of them (spec 02, Recovery from the mnemonic alone).
+The wallet's records of invoices, failed sends, splice-ins and sends on chain
+live in the node's store under primary namespace `tender` (spec 04). A restore
+does not need any of them (spec 02, Recovery from the mnemonic alone).
 
-The daemon's configuration names the network, the store backend (SQLite or
-VSS, spec 04), its data dir, and the VSS endpoint when using VSS, the chain source, the LSP,
-overrides of LDK's room for a new network graph, of the on-chain wallet's sync
-interval and of the defaults of the liquidity-fee, routing-fee and on-chain
-fee-rate limits and of the splice-in fee share, and the API socket's path. It comes from flags, each
-of which an environment variable can set instead, and from no file: a
-service manager sets either, and each value parses into the library's own
-type. The network has no default: a wallet runs on the network it is told
-to, and `init`, `restore` and `show-seed` take it too (spec 02). The
-socket's path defaults to `tender/<network>/tenderd.sock` under
-`XDG_RUNTIME_DIR`, a directory that is the user's alone, so daemons of two
-networks have two sockets; with neither a path nor that variable the daemon
-refuses to start (Evidence). The CLI needs only the socket's path: the one
-it is given, or else the network's default under `XDG_RUNTIME_DIR`, so a
-CLI given no path refuses the command unless it has both a network and
-that variable. `tender web` also takes the port it listens on, by default
-one the system picks, and `--allow-send` (off by default).
+The daemon's configuration names the network, the store backend (SQLite or VSS,
+spec 04), its data dir, and the VSS endpoint when using VSS, the chain source,
+the LSP, overrides of LDK's room for a new network graph, of the on-chain
+wallet's sync interval and of the defaults of the liquidity-fee, routing-fee
+and on-chain fee-rate limits and of the splice-in fee share, and the API
+socket's path. It comes from flags, and an environment variable can set each
+one instead. The daemon does not read a configuration file. A service manager
+can set flags or variables, and each value parses into the library's own type.
+The network has no default: a wallet runs on the network it is told to, and
+`init`, `restore` and `show-seed` take it too (spec 02). The socket's path
+defaults to `tender/<network>/tenderd.sock` under `XDG_RUNTIME_DIR`, a
+directory that is the user's alone, so daemons of two networks have two
+sockets. If neither a path nor that variable is set, the daemon refuses to start
+(Evidence). The CLI needs only the socket's path: the one it is given, or else
+the network's default under `XDG_RUNTIME_DIR`. A CLI that is not given a path
+therefore refuses the command unless it has both a network and that variable.
+`tender web` also takes the port it listens on, by default one the system
+picks, and `--allow-send` (off by default).
 
 The API can spend the wallet's funds. A client that can open the socket is
 trusted with everything the API does, as the user. The API never returns
@@ -900,9 +887,9 @@ the seed or other key material.
 
 ## Failure Modes
 
-Store, lock and crash-recovery failures are tabled in spec 04, Failure Modes;
-remote VSS lease failures in spec 05, Failure Modes; and rollback/freshness
-failures in spec 06, Failure Modes.
+The table in spec 04, Failure Modes, covers store, lock and crash-recovery
+failures. Spec 05, Failure Modes, covers remote VSS lease failures, and spec
+06, Failure Modes, covers rollback and freshness failures.
 
 | Failure | What the user sees | Who holds the funds |
 |---|---|---|
@@ -910,56 +897,55 @@ failures in spec 06, Failure Modes.
 | A process of another user connects to the socket | The daemon refuses the connection | Unaffected; nothing moved |
 | The socket's directory is open to other users | The daemon refuses to start, naming the directory | Unaffected; nothing moved |
 | The CLI stops following (Ctrl-C, a closed terminal) | Nothing in the daemon changes: the invoice stays open, the send goes on | Unaffected |
-| The daemon restarts | Events in between are not replayed; a clean restart does not re-emit `invoice_paid` once `emitted_claim_ids` is persisted, while an event unacknowledged or uncommitted before a crash or during a failing `payment_store` write (or a one-time upgrade/downgrade migration while a monitor still holds the preimage) can still replay on the next start; the CLI reads state again | Unaffected |
+| The daemon restarts | Events in between are not replayed. A clean restart does not re-emit `invoice_paid` once `emitted_claim_ids` is persisted. An event unacknowledged or uncommitted before a crash or during a failing `payment_store` write (or a one-time upgrade/downgrade migration while a monitor still holds the preimage) can still replay on the next start. The CLI reads state again | Unaffected |
 | The chain source is unreachable when the daemon starts | The daemon refuses to start, naming LDK Node's error: `Node::start` asks it for fee rates and syncs the Lightning wallet from it first (Evidence) | Unaffected; nothing moved |
-| The chain source stops answering a running daemon | The balance answers from the node's last chain view, `synced_at` saying when and each wallet's own time saying which sync stopped; the CLI warns once `synced_at` is older than the age the user sets. A close the LSP tells the node of over their connection is seen; one it does not, and every confirmation, is not seen until the chain source answers | The wallet's while the outage is shorter than the `to_self_delay` the wallet set the LSP. Past it, a revoked commitment the LSP broadcast can go unpunished, and what it took becomes the LSP's (Evidence) |
-| A balance is read just after the daemon starts | The Lightning wallet syncs as the node starts; until the on-chain wallet's first background sync ends, the balance is the on-chain view the node last persisted, and `synced_at` and `onchain_synced_at` are from the run before, or null on a node's first start; the CLI warns if `synced_at` is older than the age the user sets, or null | Unaffected |
-| Two daemons of different stores or networks, given one socket path, start together | One of them can replace the other's socket file; the CLI reaches only the daemon that bound last. When the other stops, it removes that socket file, and neither is reachable | Unaffected; each daemon has its own store |
+| The chain source stops answering a running daemon | The balance answers from the node's last chain view, `synced_at` says when that view is from, and each wallet's own time says which sync stopped. The CLI warns once `synced_at` is older than the age the user sets. The node sees a close that the LSP tells it about over their connection. It does not see any other close, or any confirmation, until the chain source answers | The wallet's while the outage is shorter than the `to_self_delay` the wallet set the LSP. Past it, a revoked commitment the LSP broadcast can go unpunished, and what it took becomes the LSP's (Evidence) |
+| A balance is read just after the daemon starts | The Lightning wallet syncs as the node starts; until the on-chain wallet's first background sync ends, the balance is the on-chain view the node last persisted, and `synced_at` and `onchain_synced_at` are from the run before, or null on a node's first start. The CLI warns if `synced_at` is older than the age the user sets, or null | Unaffected |
+| Two daemons of different stores or networks, given one socket path, start together | One of them can replace the other's socket file, and the CLI reaches only the daemon that bound last. When the other stops, it removes that socket file, and neither is reachable | Unaffected; each daemon has its own store |
 | A send to an invoice, offer or address of another network | Refused with `422` before the node sees it, naming what it found (an invoice's currency as BOLT 11's prefix gives it, `tbs` of `lntbs`; an offer's chains; the address; whether a Bark address is of mainnet) and the wallet's network | Unaffected; nothing moved |
-| A client falls behind the event stream | It is told so and disconnected; it reconnects and reads again | Unaffected |
-| A send whose record an older version lost, once LDK has pruned its payment | If it succeeded, the balance dropped and no send shows. A retry begins a new send; while LDK still tracks the payment, the retry is refused, or the send recorded succeeded if LDK lists it fulfilled. A send refused as a duplicate at its hand-off whose reservation then fails to clear can reach this case at a later start | If it succeeded, the payee's; a retry that settles pays the payee twice, and only the payee can return the second (Evidence) |
+| A client falls behind the event stream | It is told so and disconnected. It reconnects and reads again | Unaffected |
+| A send whose record an older version lost, once LDK has pruned its payment | If it succeeded, the balance dropped and no send shows. A retry begins a new send. While LDK still tracks the payment, the retry is refused, or the send recorded succeeded if LDK lists it fulfilled. A send refused as a duplicate at its hand-off whose reservation then fails to clear can reach this case at a later start | If it succeeded, the payee's. A retry that settles pays the payee twice, and only the payee can return the second (Evidence) |
 | A failed record an older version wrote over a succeeded send, once LDK has pruned its payment | A retry begins a new attempt | If it settles, the payee holds both payments (Evidence) |
 | A pending record an older version left, whose success it consumed | The send shows pending forever. A retry is a `409` to it and `tender pay` following it never ends. A new invoice, with a new hash, recovers | Unaffected by the record: the payee has what settled |
 | The event loop ends on an error (spec 04, Failure Modes) | `/events` answers `503` while the node runs on, and the daemon keeps serving until a signal stops it. It then names the loop's error on stderr and exits 1, even if the node stops cleanly. The next start takes up what the loop left (Processes) | Unaffected |
-| The node fail-stops (a payment-store call on a send's path, or a write of the wallet's lock records, had an unknown outcome; spec 03) | Every send answers `503 fail-stopped`, then the daemon exits 74 (Processes) and every connection drops without a response; a dropped `POST` does not say whether its send reached LDK, so the client reads it after the restart, and a retry finds its record. The restart recovers; a persistent fault crash-loops until the store is fixed (spec 04, Failure Modes) | A send LDK never received: the wallet's, with nothing sent. One that settled: the payee's, even if its success failed to record. One unresolved: in its HTLC until it resolves after the restart. A refund awaiting its invoice: the wallet's, until the restarted node fails it again |
-| A send's rollback write fails as LDK refuses it | The node fail-stops (row above); the restart releases the reservation, or finds the send failed, and a client reads it failed. A failed event publish after the write instead answers `500 record-failed` with the send recorded failed. After a panic in the send that the request catches instead, the node runs on, and a retry is a `409` to the stranded reservation until the next start | The wallet's; nothing was sent |
-| A store that breaks spec 04's host clause loses, after the restart, a write a fail-stop left visible | A lost failure write leaves a send pending forever with nothing in LDK, as for an older version's pending record; a lost success repair returns the send to failed, so a retry once LDK has pruned it pays again. On SQLite this is an assumption, not demonstrated (spec 04, Evidence) | A lost reservation: the wallet's, nothing sent. A second payment: the payee's |
-| A follower read a send pending just before its rollback's event publish failed | It misses the change until its next event or resubscription; one reading after a later attempt began sees that attempt | Unaffected |
-| A restart releases an attempt whose failure LDK had queued but not delivered | Its failure is applied at startup, before any client subscribes, with no reason; LDK may deliver its own failure after the start, with its reason, which a read then shows. Neither is promised | The wallet's; nothing settled |
+| The node fail-stops (a payment-store call on a send's path, or a write of the wallet's lock records, had an unknown outcome; spec 03) | Every send answers `503 fail-stopped`, then the daemon exits 74 (Processes) and every connection drops without a response. A dropped `POST` does not say whether its send reached LDK, so the client reads it after the restart, and a retry finds its record. The restart recovers. A persistent fault crash-loops until the store is fixed (spec 04, Failure Modes) | A send LDK never received: the wallet's, with nothing sent. One that settled: the payee's, even if its success failed to record. One unresolved: in its HTLC until it resolves after the restart. A refund awaiting its invoice: the wallet's, until the restarted node fails it again |
+| A send's rollback write fails as LDK refuses it | The node fail-stops (row above). The restart releases the reservation, or finds the send failed, and a client reads it failed. A failed event publish after the write instead answers `500 record-failed` with the send recorded failed. After a panic in the send that the request catches instead, the node runs on, and a retry is a `409` to the stranded reservation until the next start | The wallet's; nothing was sent |
+| A store that breaks spec 04's host clause loses, after the restart, a write a fail-stop left visible | A lost failure write leaves a send pending forever with nothing in LDK, as for an older version's pending record. A lost success repair returns the send to failed, so a retry once LDK has pruned it pays again. On SQLite this is an assumption, not demonstrated (spec 04, Evidence) | A lost reservation: the wallet's, nothing sent. A second payment: the payee's |
+| A follower read a send pending just before its rollback's event publish failed | It misses the change until its next event or resubscription. A follower that reads after a later attempt began sees that attempt | Unaffected |
+| A restart releases an attempt whose failure LDK had queued but not delivered | Its failure is applied at startup, before any client subscribes, with no reason. LDK may deliver its own failure after the start, with its reason, which a read then shows. Neither is promised | The wallet's; nothing settled |
 | A page of another origin sends a request to `tender web` | Refused (`403`, `401` or `405`) before the daemon sees it | Unaffected; nothing moved |
-| Another local user connects to `tender web`'s port | It is served the page's files; every API request is refused, as it holds no code | Unaffected; nothing moved |
+| Another local user connects to `tender web`'s port | It is served the page's files; every API request is refused, because it holds no code | Unaffected; nothing moved |
 | Another local user reads the command lines of the user's processes | They hold the page's address at most, never a code | Unaffected; nothing moved |
 | Another local user reads a code from the user's terminal or a captured stdout, and uses it first | Its session reads the balance, channels and events and makes invoices and addresses, all of them the wallet's (and, with `--allow-send`, can send), until the user's page presents the code or the command ends. The terminal names the session it opened; the user's page says the code was already used, and presenting it closes that session | Unaffected without `--allow-send`; with `--allow-send`, that user can send all the wallet can send until the session closes |
-| A spent code is presented again: entered in a second tab, or by anyone who read it from scrollback or a captured stdout | The session it opened is closed and its page cleared; the terminal names it; Enter prints a new code. Whoever saw a spent code can do this for as long as the command runs | Unaffected; nothing moved |
+| A spent code is presented again: entered in a second tab, or by anyone who read it from scrollback or a captured stdout | The session it opened is closed and its page cleared. The terminal names it, and Enter prints a new code. Whoever saw a spent code can do this for as long as the command runs | Unaffected; nothing moved |
 | A code is entered 60 s or more after it was printed, unused | The page says the code is not live; Enter in `tender web` prints another | Unaffected; nothing moved |
-| `tender web` stops while a page is open | The page ends its session, clears what it showed and says to run `tender web` again; the daemon goes on | Unaffected |
+| `tender web` stops while a page is open | The page ends its session, clears what it showed and says to run `tender web` again. The daemon goes on | Unaffected |
 | A tab of a `tender web` that has stopped is reloaded, or its address opened in a new tab, while another local user's process holds its port | That process serves the page and receives any code entered there, so a live run's code gives it that run's session; any address or invoice that page, or a tab sharing its session, shows is that process's. Only the page at an address a running `tender web` printed is the wallet's | A payment to what those pages showed is that user's. Where the live run was given `--allow-send`, that user can send all the wallet can send |
 | A code of a new run is entered in a tab left open from a stopped one, whose port another local user's process holds | The tab binds its id to its own origin, so the new run refuses the id that process receives and relays, and it gets no session. The page says the code is not live, or `tender web` does not answer. A page that process served itself, as in the row above, is not the wallet's and takes the code itself | Unaffected; nothing moved |
-| The daemon restarts while a page is open | A read gets `502` and is retried every second, then the page reads everything again; a `POST` in flight is not retried, and the page says it may have been made; events in between are not replayed | Unaffected |
+| The daemon restarts while a page is open | A read gets `502` and is retried every second, then the page reads everything again. A `POST` in flight is not retried, and the page says it may have been made. Events in between are not replayed | Unaffected |
 | The daemon is not running while `tender web` is | The page shows `502` naming the socket, and retries its reads | Unaffected; nothing moved |
-| A send, preflight or estimate reaches `tender web` run without `--allow-send` | `404`; the daemon sees nothing | Unaffected; nothing moved |
+| A send, preflight or estimate reaches `tender web` run without `--allow-send` | `404`, and the daemon sees nothing | Unaffected; nothing moved |
 | The daemon's answer to a forwarded send is lost or not whole | `502` of type `/problems/web-daemon-failed`, signed: the send may have been made. Posting the invoice again answers `409` with its path if it is pending or succeeded | With the user, or with the payee once the send succeeds |
 | The port given to `tender web` is taken | `tender web` refuses to start, naming the port | Unaffected; nothing moved |
 
 ## Constraints
 
-- No client polls: a client waits on the event stream.
-- Only the daemon's own user reaches the API; through `tender web`, only a
-  holder of a code it printed, used within 60 s of printing, and to send
-  only where it was given `--allow-send`. A session that can send is bounded
-  by the wallet's balance and no smaller amount.
+- Clients do not poll: a client waits on the event stream.
+- Only the daemon's own user reaches the API. Through `tender web`, only a
+  holder of a code it printed, used within 60 s of printing, reaches the API, and
+  can send only where `tender web` was given `--allow-send`. A session that can
+  send is bounded by the wallet's balance and no smaller amount.
 - Amounts on the API are integer millisatoshis, never floats (AGENTS.md).
 
 ## Evidence
 
-Read on 2026-11-17, except unix(7) on socket permissions, read on
-2026-11-18, and the entries on the XDG Base Directory Specification, unix(7)
-on a socket path's size, the HTTP crates, RFCs 9110, 9457 and 7493, LDK's
-claim window, LDK Node's LSPS2 errors and its BOLT11 send, read on
-2026-11-19, and the lines cited at LDK Node `5138502`, read on 2026-11-26.
-Evidence on LDK Node's stores, SQLite and the lock lives in spec 04, Evidence;
-on VSS leasing in spec 05, Evidence; and on VSS versioning and freshness in
-spec 06, Evidence.
+Read on 2026-11-17, except unix(7) on socket permissions, read on 2026-11-18,
+and the entries on the XDG Base Directory Specification, unix(7) on a socket
+path's size, the HTTP crates, RFCs 9110, 9457 and 7493, LDK's claim window, LDK
+Node's LSPS2 errors and its BOLT11 send, read on 2026-11-19, and the lines
+cited at LDK Node `5138502`, read on 2026-11-26. Evidence on LDK Node's stores,
+SQLite and the lock is in spec 04, Evidence. Evidence on VSS leasing is in spec
+05, Evidence, and on VSS versioning and freshness in spec 06, Evidence.
 
 - LDK claims a payment to an invoice it made until "highest_seen_timestamp
   + invoice_expiry_delta_secs as u64 + 7200", since it adds "two hours
@@ -1476,10 +1462,10 @@ spec 06, Evidence.
 
 ## Open Questions
 
-- **A remote client.** Nothing in the design has one. An integrator's
-  service on another machine than the daemon's (spec 00, Motivation) would
-  be one. Settled by a surface that needs one, with how it authenticates; a
-  macaroon over TCP is the candidate.
+- **A remote client.** The design does not have one. An integrator's service on
+  another machine than the daemon's (spec 00, Motivation) would be one. Settled
+  by a surface that needs one, with how it authenticates; a macaroon over TCP
+  is the candidate.
 - **Reasons LDK Node loses.** The fork reports `Other` for a payment
   replayed after a restart, and for the later parts of a refused multi-part
   payment (spec 00, Evidence on the fork). Settled by the fork's upstream
@@ -1498,14 +1484,14 @@ spec 06, Evidence.
   caller; BOLT12 covers payments without an invoice. Settled when an offers
   path is built.
 - **How long a receive may take.** One that needs inbound capacity can take
-  about 70 s: 30 s for the channel to come back, 10 s for a splice-in to
-  start, and 30 s for three attempts at a buy, plus 10 s if the node has
-  just started and is still learning which protocols the LSP speaks. A
-  client that gives up sooner learns nothing, and once the buy has begun,
-  the invoice is bought and recorded without it. The choice is a deadline
-  for the whole receive, set in the library, and with it what a caller that
-  leaves during the buy gets: nothing, as now, or a way to read the invoice
-  it paid for. Settled by the maintainer.
+  about 70 s: 30 s for the channel to come back, 10 s for a splice-in to start,
+  and 30 s for three attempts at a buy, plus 10 s if the node has just started
+  and is still learning which protocols the LSP speaks. A client that gives up
+  sooner does not learn anything, and once the buy has begun, the invoice is
+  bought and recorded without it. The choice is a deadline for the whole
+  receive, set in the library, and with it what a caller that leaves during the
+  buy gets: nothing, as now, or a way to read the invoice it paid for. Settled
+  by the maintainer.
 - **The channel becoming usable again.** LDK Node raises no event when the
   channel with the LSP is usable after a start, so the wait before a send
   or receive polls for it. Settled by an LDK Node event for it.

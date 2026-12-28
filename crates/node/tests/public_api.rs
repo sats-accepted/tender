@@ -2,6 +2,7 @@
 //! depending on `tender_core` or `ldk_node` directly.
 
 use std::num::NonZeroU64;
+use std::time::Duration;
 
 use tender_node::{
     ActivityArithmeticError, ActivityCursor, ActivityDecodeError, ActivityEntry,
@@ -10,17 +11,17 @@ use tender_node::{
     ArithmeticOp, Balance, BalanceReport, BarkAddress, Bolt11Invoice, BuildError, BumpOnchainError,
     BumpOnchainReason, CashuRequest, Channel, ChannelId, CheckpointSummary, CloseActivityStatus,
     ClosingType, CorruptMetaError, CorruptRowError, CreationError, Currency, CursorError,
-    DEFAULT_EXPIRY_SECS, DecodeError, DepositConfirmation, DuplicateSend, EntropyError, ErrorKind,
-    EsploraLimits, EsploraSyncConcurrency, EsploraUrl, ExactAmount, FINALIZATION_DEPTH, FailStop,
-    FailStopCause, FailStopOperation, FailStopRecord, FailedBack, FeeRate, Found, HeldCoin,
-    HeldPart, InvalidCursorCause, Invoice, InvoiceCurrency, InvoiceCursor, InvoiceEnd,
-    InvoiceEntry, InvoiceEntryError, InvoiceError, InvoicePage, InvoiceState, InvoicesError,
-    LeftOut, LnSendActivityStatus, LockReport, LockReportError, LogFilePath, LogLevel, LogSink,
-    LostLockRecord, Lsp, MAX_UNATTRIBUTED_ENTRIES, Malformed, MaxActivityEntries,
-    MaxActivityEntriesTooLow, MaxLiquidityFee, MaxOnchainSendFeeRate, MaxRoutingFee,
-    MaxSpliceInFeeRate, MaxSpliceInFeeShare, Method, Mnemonic, Msat, NamedRate, Network,
-    NetworkGraphCapacity, NodeEntropy, NodeError, NotExactAmount, NotFailedBack, NotMsat,
-    NotNetwork, NotSendFailure, OnchainActivityStatus, OnchainAmount, OnchainPayment,
+    DEFAULT_EXPIRY_SECS, DecodeError, DepositConfirmation, Destination, DuplicateSend,
+    EntropyError, ErrorKind, EsploraLimits, EsploraSyncConcurrency, EsploraUrl, ExactAmount,
+    FINALIZATION_DEPTH, FailStop, FailStopCause, FailStopOperation, FailStopRecord, FailedBack,
+    FeeRate, Found, HeldCoin, HeldPart, InvalidCursorCause, Invoice, InvoiceCurrency,
+    InvoiceCursor, InvoiceEnd, InvoiceEntry, InvoiceEntryError, InvoiceError, InvoicePage,
+    InvoiceState, InvoicesError, LeftOut, LnSendActivityStatus, LockReport, LockReportError,
+    LogFilePath, LogLevel, LogSink, LostLockRecord, Lsp, MAX_UNATTRIBUTED_ENTRIES, Malformed,
+    MaxActivityEntries, MaxActivityEntriesTooLow, MaxLiquidityFee, MaxOnchainSendFeeRate,
+    MaxRoutingFee, MaxSpliceInFeeRate, MaxSpliceInFeeShare, Method, Mnemonic, Msat, NamedRate,
+    Network, NetworkGraphCapacity, NodeEntropy, NodeError, NotExactAmount, NotFailedBack, NotMsat,
+    NotNetwork, NotSendFailure, OnchainActivityStatus, OnchainAmount, OnchainPayee, OnchainPayment,
     OnchainPreflight, OnchainRefused, OnchainSendActivityStatus, OnchainSendError,
     OnchainSendFailure, OnchainSendId, OnchainSendReason, OnchainSendSource, OnchainSendState,
     OnchainSyncInterval, PRUNE_BATCH, PageNext, Paid, ParseInvoiceError, ParseOrSemanticError,
@@ -31,7 +32,7 @@ use tender_node::{
     SocketAddressParseError, SpliceInActivityStatus, SpliceInError, SpliceInFailure, StartError,
     StuckSendAfter, ToSelfDelay, TxPrevoutBudget, UnattributedId, Unlocks, UserSpliceId,
     VssStoreId, VssStoreIdError, Wallet, WalletEvent, WalletSyncTimes, address_qr, bip39, bitcoin,
-    ldk_network, receive_qr,
+    destination, ldk_network, receive_qr,
 };
 
 async fn list_invoices(
@@ -173,6 +174,13 @@ async fn preflight_on_chain(
         preflight.rate,
         left_out,
     ))
+}
+
+fn destination_parts(parsed: &Destination) -> (Option<&Payable>, Option<&OnchainPayee>) {
+    match parsed {
+        Destination::Bolt11(payable) => (Some(payable), None),
+        Destination::OnChain(payee) => (None, Some(payee)),
+    }
 }
 
 fn payable_parts(payable: &Payable) -> (&str, &Bolt11Invoice, PaymentHash, Vec<PaymentHash>) {
@@ -467,6 +475,8 @@ fn settings_and_public_api_types_are_accessible_from_tender_node_alone() {
     let _ = (send_on_chain, preflight_on_chain, onchain_refusal);
     let _ = Wallet::onchain_fee_estimate as fn(&Wallet) -> SatPerVb;
     assert_eq!(ExactAmount::try_from(Msat(0)), Err(NotExactAmount::Zero));
+    let _ = destination as fn(&str, Network, Duration) -> Result<Destination, ScanError>;
+    let _ = destination_parts as fn(&Destination) -> (Option<&Payable>, Option<&OnchainPayee>);
     let _ = payable_parts as fn(&Payable) -> (&str, &Bolt11Invoice, PaymentHash, Vec<PaymentHash>);
     let _ = match_public_errors
         as fn(

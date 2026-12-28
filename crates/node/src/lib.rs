@@ -131,8 +131,8 @@ pub use tender_core::quote::{PaymentSizes, Refusal as QuoteRefusal};
 pub use tender_core::receive::UnlockedSplice;
 use tender_core::report;
 pub use tender_core::scan::{
-    BarkAddress, CashuRequest, Found, InvoiceCurrency, Malformed, Method, ParserContract, Payable,
-    RetrySet, ScanError,
+    BarkAddress, CashuRequest, Destination, Found, InvoiceCurrency, Malformed, Method,
+    OnchainPayee, ParserContract, Payable, RetrySet, ScanError, destination,
 };
 pub use tender_core::splice_in::{FeeShareOutOfRange, HeldPart, MaxSpliceInFeeShare, NotFeeShare};
 pub use tender_core::to_self_delay::{ToSelfDelay, ToSelfDelayTooLow};

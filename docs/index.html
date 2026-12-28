@@ -94,8 +94,8 @@ footer { margin-top: 3rem; font-size: .9rem; color: var(--muted); }
 <p class="lede">This page explains how Tender provides self-custodial Lightning for merchants with
 one channel and one balance. It covers the design, the reasons for it, and where Tender sits among
 Lightning wallets.</p>
-<p class="stamp">Checked against the code at <code class="commit" id="checked-against">011b990</code>. The
-<a href="../specs/00-overview.md">specs</a> hold the rules and their Evidence. This page is the map.</p>
+<p class="stamp">Checked against the code at <code class="commit" id="checked-against">1ad275c</code>. The
+<a href="../specs/00-overview.md">specs</a> hold the rules and their external evidence. This page is the map.</p>
 </header>
 
 <nav aria-label="Contents">
@@ -268,8 +268,8 @@ binary, a client of that API. It prints what comes back and does not make decisi
 codes, sessions and tickets, and signs answers, and a shell that listens, forwards to the
 daemon's socket and prints the address and codes. It also serves the page, TypeScript in
 <code>crates/web/page</code> that its <code>build.rs</code> compiles into the binary with
-<code>tsc</code>, without a bundler or npm (<code class="commit">9fe1ed7</code>). The page sends
-only
+<code>tsc</code>, without a bundler or npm (<code class="commit">9fe1ed7</code>). The page pays
+invoices, sends on chain and bumps a fee only
 where <code>tender web</code> was given <code>--allow-send</code> (<a href="#web">the API</a>;
 <a href="../specs/01-surfaces.md#the-web-bridge">spec 01</a>).</li>
 <li><a href="../crates/regtest/src/lib.rs"><code>tender-regtest</code></a>, the Docker harness
@@ -680,7 +680,7 @@ calls an invoice expired only once LDK can no longer claim a payment to it, so
 <code class="commit">5a50a3c</code>). <code>expires_at</code> stays the expiry a payer keeps to.
 The bound assumes that the host's clock does not jump forward, and that the header time's lead
 over it plus chain sync's lag come to at most two hours
-(<a href="../specs/01-surfaces.md#external-evidence">spec 01, Evidence</a>).</dd>
+(<a href="../specs/01-surfaces.md#external-evidence">spec 01, External evidence</a>).</dd>
 <dt id="s-failed-back">A payment that fails does not fail its invoice.</dt>
 <dd>A payment failed back, an overcharge included, is an <code>invoice_payment_failed</code>
 event, and the invoice stays open for the payer to retry.</dd>
@@ -689,14 +689,14 @@ event, and the invoice stays open for the payer to retry.</dd>
 it, polling every 100 ms because LDK Node raises no event when a channel becomes usable again,
 and refuses if it is not usable by then
 (<a href="../crates/node/src/lib.rs"><code>Wallet::channels</code></a>;
-<a href="../specs/01-surfaces.md#open-questions">spec 01, Open Questions</a>). A receive never buys
+<a href="../specs/01-surfaces.md#open-questions">spec 01, Open questions</a>). A receive never buys
 a second channel because the first is slow to come back
 (<code class="commit">d9a6600</code>).</dd>
 <dt id="s-quote">The LSP can fail back a payment its own quote allowed.</dt>
 <dd>LDK Node's LSPS2 service quotes a fixed range of payment sizes and checks its coins only when
 the payment arrives. The wallet sees an invoice that stays unpaid. The payer sees a failure that
 reads as permanent (<code class="commit">4e28fc2</code>;
-<a href="../specs/00-overview.md#open-questions">spec 00, Open Questions</a>).</dd>
+<a href="../specs/00-overview.md#open-questions">spec 00, Open questions</a>).</dd>
 </dl>
 </div>
 <h4>Today and the spec</h4>
@@ -844,14 +844,14 @@ returning the error, and raises
 <code class="commit">92323ae</code>).
 When the cause is no route within the limit, the refusal names the limit beside the node's
 "no route", which our LDK Node fork reports apart from other refusals
-(<a href="../specs/00-overview.md#failure-modes">spec 00, Failure Modes</a>).</dd>
+(<a href="../specs/00-overview.md#failure-modes">spec 00, Failure modes</a>).</dd>
 <dt id="s-no-reason">A failed send can read back with no reason.</dt>
 <dd>A restart that releases an attempt whose failure LDK had queued but not delivered records it as
 failed without a reason. LDK may deliver its own failure after the start, with its reason,
 which a read then shows. A send that older code failed has a reason only once the wallet handles
 its event. <code>tender pay</code> and <code>follow_send</code> report what a read says, never
 an event's reason (<code class="commit">ee9c28c</code>, <code class="commit">6fa80dc</code>;
-<a href="../specs/01-surfaces.md#failure-modes">spec 01, Failure Modes</a>).</dd>
+<a href="../specs/01-surfaces.md#failure-modes">spec 01, Failure modes</a>).</dd>
 <dt id="s-other-network">The wallet refuses a simnet invoice on regtest, which LDK would pay.</dt>
 <dd>LDK refuses an invoice of another network too, but only once LDK Node has read its store. Its
 refusal does not say what it found. LDK also takes a simnet invoice as regtest's. The wallet
@@ -861,7 +861,7 @@ invoice's own currency with its network as it reads the text, and the API answer
 BOLT 11's prefix gives it (<code>tbs</code>, <code>sb</code>), and <code>wallet_network</code>
 (<code class="commit">308cec3</code>, <code class="commit">ddd9026</code>,
 <code class="commit">7fdd484</code>; <a href="../specs/01-surfaces.md#external-evidence">spec 01,
-Evidence</a>).</dd>
+External evidence</a>).</dd>
 <dt id="s-retry">A pay retried after its invoice expired is answered with the send it made.</dt>
 <dd>A client that lost the answer to a <code>POST /payments</code> sends the same text again. If
 the invoice it pays has a send pending or succeeded, the answer is <code>409</code> with that
@@ -886,8 +886,8 @@ before LDK had it answers <code>500</code> <code>/problems/record-failed</code> 
 payment is in flight (<code class="commit">f340941</code>, <code class="commit">3149378</code>,
 <code class="commit">eb96f01</code>, <code class="commit">80e5ca4</code>,
 <code class="commit">fd5bbee</code>;
-<a href="../specs/01-surfaces.md#failure-modes">spec 01, Failure Modes</a>,
-<a href="../specs/04-store.md#failure-modes">spec 04, Failure Modes</a>).</dd>
+<a href="../specs/01-surfaces.md#failure-modes">spec 01, Failure modes</a>,
+<a href="../specs/04-store.md#failure-modes">spec 04, Failure modes</a>).</dd>
 </dl>
 </div>
 <h4>Today and the spec</h4>
@@ -938,7 +938,7 @@ backend that has not yet seen the splice, such as a load-balanced Esplora whose 
 lists them again, and <code>uncounted</code> reads true from the splice's lock until a sync
 reports it
 (<code class="commit">d4baa21</code>; <a href="../specs/03-balance.md#failure-modes">spec 03,
-Failure Modes</a>).</p>
+Failure modes</a>).</p>
 <p><strong>Coins on chain splice in on their own.</strong> At start, on each on-chain sync that
 changes the wallet's transactions or its tip, when a channel or splice becomes ready, and when a
 splice of the wallet's fails, the event loop asks the core whether to
@@ -992,14 +992,14 @@ commitment package, and syncs the Lightning wallet, so a start refuses with LDK 
 from the last chain view and <code>synced_at</code> grows old, while confirmations, and closes
 the LSP does not tell the node of, go unseen. Past the <code>to_self_delay</code> the wallet
 set the LSP, a revoked commitment could go unpunished
-(<a href="../specs/01-surfaces.md#failure-modes">spec 01, Failure Modes</a>).</dd>
+(<a href="../specs/01-surfaces.md#failure-modes">spec 01, Failure modes</a>).</dd>
 <dt id="s-held">A deposit can stay on chain, held, while fees are high or it is small.</dt>
 <dd>A splice-in pays an on-chain fee, and the wallet waits if the fee is over its limits. It waits
 while the estimate is over the fee-rate limit, or while the fee would take more than the
 fee share, until fees fall or another deposit makes a splice of both worth it. A splice that
 would add less than LDK Node's 546 sat dust limit waits too (<code class="commit">97f2a01</code>).
 <code>/balance</code> shows each as pending with its reason
-(<a href="../specs/03-balance.md#failure-modes">spec 03, Failure Modes</a>).</dd>
+(<a href="../specs/03-balance.md#failure-modes">spec 03, Failure modes</a>).</dd>
 </dl>
 </div>
 <h4>Today and the spec</h4>
@@ -1007,7 +1007,7 @@ would add less than LDK Node's 546 sat dust limit waits too (<code class="commit
 <p>The code splices deposits in, sends on chain by splice-out (or directly when there is no
 channel), and fee-bumps confirming sends. A splice-in still bids the estimate and cannot be bumped.
 Zero-conf splice-out and zero-conf on-chain receive remain open
-(<a href="../specs/03-balance.md#open-questions">spec 03, Open Questions</a>).</p>
+(<a href="../specs/03-balance.md#open-questions">spec 03, Open questions</a>).</p>
 </div>
 <p class="refs">Rules: <a href="../specs/00-overview.md#one-balance">spec 00, One balance</a>,
 <a href="../specs/01-surfaces.md#start">spec 01, Start</a>,
@@ -1124,9 +1124,9 @@ does not raise an event. A read of it says it expired
 <dd>The fork keeps LDK Node's reason in memory only until its event is queued, so a payment
 replayed after a restart reports <code>other</code>. By an inference not yet checked on the harness,
 the later parts of a refused multi-part payment may also report <code>other</code>, or carry an
-earlier attempt's reason (<a href="../specs/00-overview.md#external-evidence">spec 00, Evidence</a>). The
+earlier attempt's reason. The
 fork's upstream pull request is to settle it
-(<a href="../specs/01-surfaces.md#open-questions">spec 01, Open Questions</a>, "Reasons LDK
+(<a href="../specs/01-surfaces.md#open-questions">spec 01, Open questions</a>, "Reasons LDK
 Node loses").</dd>
 </dl>
 </div>
@@ -1138,8 +1138,8 @@ store-before-event ordering, serialized <code>EventQueue</code>,
 splice events, on-chain sync details, claimed-payment deduplication, send reservations and
 the reason on a send's record, lock-owner tracking, <code>splice_out_rounds</code>, and prepared
 direct sends and bumps. The evidence is in <a href="../specs/00-overview.md#external-evidence">spec 00,
-Evidence</a> and
-<a href="../specs/04-store.md#external-evidence">spec 04, Evidence</a>.</p>
+External evidence</a> and
+<a href="../specs/04-store.md#external-evidence">spec 04, External evidence</a>.</p>
 </div>
 
 <h3 id="api">The API and its event stream</h3>
@@ -1259,9 +1259,11 @@ another invoice that its text names stops there and names both
 <p id="web"><strong>A web page, through <code>tender web</code>.</strong> <code>tender web</code>
 is a client of the daemon's socket that serves a page of the wallet, and the part of the API the
 page uses, on <code>127.0.0.1</code> while the command runs. The daemon does not serve anything more
-or hold a credential. <code>tender web</code> forwards a send, its preflight and its fee estimate only with
-<code>--allow-send</code>. Without the flag, it reads and receives
-(<code class="commit">ce8642e</code>). Any local user can reach its
+or hold a credential. <code>tender web</code> forwards the calls for sending only with
+<code>--allow-send</code>: a Lightning send, with its preflight and fee estimate, an on-chain send
+and its fee bump. Without the flag, it reads and receives, and it still reads one on-chain send
+(<code>GET /api/onchain-payments/{id}</code>)
+(<code class="commit">ce8642e</code>, <code class="commit">4f67441</code>). Any local user can reach its
 port, so every API request needs a credential of the run, starting from a code it prints, which the user enters on the page
 (<a href="#s-link">below</a>). It prints the page's address and the code on separate lines. It never
 puts a code in a URL, because a URL a user opens shows in the browser's command line and history.
@@ -1272,10 +1274,12 @@ with the session's key, so an open page acts on nothing from a process that take
 once the command ends. The page's files, the event stream, and the early refusals are unsigned. A
 tab reloaded on a port that another user's process then holds loads that process's page, whose
 addresses and invoices are its own (<a href="../specs/01-surfaces.md#failure-modes">spec 01,
-Failure Modes</a>, the row for a stopped <code>tender web</code>'s tab). The page lists
+Failure modes</a>, the row for a stopped <code>tender web</code>'s tab). The page lists
 the activity feed from <code>GET /api/activity</code> a page at a time, with older pages on request.
 Any event, a focus, or Refresh reads it again from the first page, and expanded entries
-stay expanded (<code class="commit">00e0591</code>, <code class="commit">1691b49</code>). The page
+stay expanded (<code class="commit">00e0591</code>, <code class="commit">1691b49</code>). An on-chain
+send's row links to <code>#/onchain-payments/{id}</code>, which shows its state, its fee rate
+beside the estimate, and why it failed (<code class="commit">102e653</code>). The page
 does not build markup from the API's text. It draws an invoice's and a new address's <code>qr</code>
 as a QR code
 (<a href="../crates/web/src/bridge.rs"><code>bridge.rs</code></a>,
@@ -1286,16 +1290,42 @@ as a QR code
 credentials and the checks in order).</p>
 <p><strong>Sending from the page.</strong> The exchange's answer says <code>can_send</code>, and
 the page does not offer a send where it is false. The limit is enforced by what the bridge refuses,
-whatever the page offers. When <code>can_send</code> is true, <code>#/send</code> checks a BOLT 11 invoice through the
+whatever the page offers. When <code>can_send</code> is true, <code>#/send</code> switches between
+<code>Lightning</code> and <code>On-chain</code>. <code>Lightning</code> checks a BOLT 11 invoice through the
 preflight,
 asks for an amount if the invoice has no amount, and shows the amount and fee limit to confirm. The
 fee estimate arrives beside them and <code>Pay</code> does not wait for it. The page posts the
 send once a press and never retries it by itself. Where the send may have been made, it says so,
 links the payment, and does not offer a second press on that confirmation
 (<a href="../crates/web/page/src/send.ts"><code>send.ts</code></a>,
-<code class="commit">011b990</code>). The wallet's balance is the only limit on a session that can
+<code class="commit">011b990</code>).</p>
+<p><strong>Sending on chain from the page.</strong> The form takes an address, an amount in whole
+sats or <code>Send all</code>, and an optional fee rate. A confirm step comes before the
+<code>POST</code>. The page makes the send's <code>id</code> once for that confirmation and never
+posts again by itself. The form has no checkbox for <code>below_estimate</code> or
+<code>send_anyway</code>. The page offers each one only after the refusal it answers, and keeps
+both once chosen. <code>send_anyway</code> takes one new <code>id</code>, which every later retry
+reuses.</p>
+<p>The main risk is paying twice. After an answer that does not prove otherwise, the send may
+exist. The page then links it, retries only under the same <code>id</code>, and disables
+<code>Back</code> and the switch to <code>Lightning</code>. A later answer that says nothing about
+an earlier attempt, such as a bridge that could not reach the daemon, leaves that state as it is
+(<a href="../crates/web/page/src/onchain_send.ts"><code>onchain_send.ts</code></a>,
+<code class="commit">bbac865</code>;
+<a href="../specs/01-surfaces.md#the-web-bridge">spec 01, The web bridge</a>, lists the answers
+that prove it).</p>
+<p><strong>Bumping the fee from the page.</strong> The page of a <code>confirming</code> send has a
+<code>Bump fee</code> form where the session can send. A splice's bump answers before the
+replacement is signed, and events are not replayed. The page therefore reads the send before it
+posts, to learn which <code>txid</code> it is replacing, and listens from the press. If it may have
+missed the result, or cannot tell whether the bump started, it says that the outcome is unknown and
+enables the button again. A second
+press cannot pay twice, because a bump replaces the send's own transaction
+(<a href="../crates/web/page/src/onchain_detail.ts"><code>onchain_detail.ts</code></a>,
+<code class="commit">072cd3d</code>).</p>
+<p>The wallet's balance is the only limit on a session that can
 send, so whoever reads a live code first can send all of it
-(<a href="../specs/01-surfaces.md#failure-modes">spec 01, Failure Modes</a>).</p>
+(<a href="../specs/01-surfaces.md#failure-modes">spec 01, Failure modes</a>).</p>
 <figure>
 <svg viewBox="0 0 680 330" role="img" aria-label="tender receive: the CLI subscribes to the event stream, posts the invoice and prints it, then follows the stream. It prints a failed payment and keeps following. On invoice_paid or invoice_expired it reads the invoice. Only a read decides that it ended, except that an open read after invoice_expired still ends as expired. On lagged it subscribes again and reads.">
 <defs><marker id="a9" viewBox="0 0 8 8" refX="7" refY="4" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" orient="auto"><path d="M0,0 L8,4 L0,8 z" class="head"/></marker><marker id="a9h" viewBox="0 0 8 8" refX="7" refY="4" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" orient="auto"><path d="M0,0 L8,4 L0,8 z" class="head fill-accent"/></marker></defs>
@@ -1362,7 +1392,7 @@ remote client. How such a client would authenticate is an open question. The can
 over TCP.</p>
 </div>
 <p class="refs">Rules: <a href="../specs/01-surfaces.md#the-api">spec 01, The API</a>, and its
-<a href="../specs/01-surfaces.md#external-evidence">Evidence</a> for RFCs 9110, 9457 and 7493.</p>
+<a href="../specs/01-surfaces.md#external-evidence">External evidence</a> for RFCs 9110, 9457 and 7493.</p>
 
 <h3 id="harness">The regtest harness</h3>
 <p>The end-to-end test runs the real wallet against a real LSP. Each test gets a Docker Compose
@@ -1374,7 +1404,7 @@ LDK Server, electrs and the RGS server at the commits the specs pin (<a href="..
 The RGS server snapshots once gossip settles and then every three hours, so the harness starts
 it once the payer's channel is in the LSP's graph (<code class="commit">c663853</code>).
 <code>tenderd</code> runs on the host, on regtest, and the test drives it through the CLI
-(<a href="../crates/cli/tests/e2e.rs"><code>e2e.rs</code></a>). Thirty-eight scenarios run:
+(<a href="../crates/cli/tests/e2e.rs"><code>e2e.rs</code></a>). Thirty-nine scenarios run:
 two receives (the second fitting the first's channel), a send across the LSP routed on the
 snapshot and given as <code>LIGHTNING:</code> and the invoice in uppercase, a balance of
 51,500 sat received less 10,001 sent, a check via <code>tender channels</code> and the
@@ -1425,7 +1455,10 @@ preflight, its estimate and another origin are refused, and SIGTERM stops the br
 stream open while the daemon goes on (<code class="commit">90707cc</code>); then, through a
 second bridge given <code>--allow-send</code>, a send to the payer is checked, estimated and made
 once, settles for the fee estimated, shows in the activity feed, and a repeat is answered
-<code>409</code> with its path; and on-chain sends: splice-out,
+<code>409</code> with its path; a second web scenario, on a wallet without a channel, in which
+a bridge without the flag only reads an on-chain send, and one with it sends below the estimate
+once told to, bumps the fee, sends a duplicate once told to and sends everything
+(<code class="commit">1ad275c</code>); and on-chain sends: splice-out,
 <code>all</code>, direct send without a channel, LSP RBF bump, wallet <code>bump</code> of a low-bid
 send, refusals (including an unresolved force-close and an active splice), and idempotent retries
 across restarts (<code class="commit">dee368b</code>, <code class="commit">00b9cb7</code>,
@@ -1639,7 +1672,7 @@ on-chain sends and prepared direct RBF bumps in <code>prepared_onchain_txs</code
 so one unreadable record is told apart from a failing store (<code class="commit">bf68ce7</code>), and for the
 activity feed a closed channel's balance and funding output, a synced transaction's payment ID,
 a transaction's effect on the wallet and the sweeper's prevouts (<code class="commit">fdf1281</code>)
-(<a href="../specs/00-overview.md#external-evidence">spec 00, Evidence</a>,
+(<a href="../specs/00-overview.md#external-evidence">spec 00, External evidence</a>,
 <code class="commit">f922e6f</code>, <code class="commit">dc0b81e</code>,
 <code class="commit">2076ccc</code>,
 <code class="commit">fec6e02</code>, <code class="commit">c44705f</code>,
@@ -1657,7 +1690,7 @@ upstream
 bitcoin-payment-instructions), plus fork-only event variants 249, 251, 253 and 255 and
 odd TLV / state tags, the send reservation's <code>1_000_003</code> and <code>1_000_005</code>
 among them, that must drain before switching back to upstream
-(<a href="../specs/00-overview.md#open-questions">spec 00, Open Questions</a>).
+(<a href="../specs/00-overview.md#open-questions">spec 00, Open questions</a>).
 <strong>Rejected:</strong> polling LDK Node's store, which never learns of a payment failed back
 before it had a record, such as an overcharge (<code class="commit">fec6e02</code>). Also rejected are an
 invoice's failure reasons in LDK Node's payment store, which does not have a record for an invoice
@@ -1713,8 +1746,8 @@ old-blob/new-version substitution.
 <strong>Costs:</strong> on SQLite, it is an unproven assumption that a store serves only what
 survives a crash after a failed write. A store that breaks the assumption can leave a send pending
 forever or let a retry pay twice after a fail-stop
-(<a href="../specs/04-store.md#external-evidence">spec 04, Evidence</a>,
-<a href="../specs/01-surfaces.md#failure-modes">spec 01, Failure Modes</a>). Single-key atomicity
+(<a href="../specs/04-store.md#external-evidence">spec 04, External evidence</a>,
+<a href="../specs/01-surfaces.md#failure-modes">spec 01, Failure modes</a>). Single-key atomicity
 requires fixed write order and exclusive startup repair between <code>open_invoices</code> and
 <code>invoices</code>. A stateless VSS host without a
 <code>FreshnessCell</code> cannot detect a VSS server rolling back its own database (an opt-in
@@ -1774,7 +1807,7 @@ consensus code is its own and
 pre-1.0.</p>
 <p class="refs"><a href="../specs/00-overview.md#motivation">spec 00, Motivation</a>,
 <a href="../specs/00-overview.md#boundaries--constraints">Boundaries</a>,
-<a href="../specs/00-overview.md#external-evidence">Evidence</a></p>
+<a href="../specs/00-overview.md#external-evidence">External evidence</a></p>
 
 <h3 id="d-daemon">A daemon and an API</h3>
 <p><strong>Chosen:</strong> one long-running daemon per network's directory of a data dir, HTTP
@@ -1787,13 +1820,13 @@ reaches the API through <code>tender web</code>, a process of its own that holds
 credentials and forwards to the socket, so the daemon still serves only its socket
 (<a href="#web">the API</a>).
 <strong>Costs:</strong> the CLI does not work without <code>tenderd</code>. It refuses each command,
-naming the socket it tried (<a href="../specs/01-surfaces.md#failure-modes">spec 01, Failure Modes</a>). <strong>Rejected:</strong> TCP
+naming the socket it tried (<a href="../specs/01-surfaces.md#failure-modes">spec 01, Failure modes</a>). <strong>Rejected:</strong> TCP
 with a token or macaroon, until a remote client exists, and gRPC, which needs a schema compiler and
 generated clients for every surface.</p>
 <p class="refs"><a href="../specs/00-overview.md#motivation">spec 00, Motivation</a>,
 <a href="../specs/00-overview.md#channel-type-zero-fee-commitments">Channel type</a>,
 <a href="../specs/00-overview.md#zero-confirmations-and-whose-trust-it-is">Zero confirmations</a>,
-<a href="../specs/00-overview.md#failure-modes">Failure Modes</a> for who holds the funds in each
+<a href="../specs/00-overview.md#failure-modes">Failure modes</a> for who holds the funds in each
 case, <a href="../specs/00-overview.md#boundaries--constraints">Constraints</a>;
 <a href="../specs/01-surfaces.md#motivation">spec 01, Motivation</a>.</p>
 </section>
@@ -1804,7 +1837,7 @@ case, <a href="../specs/00-overview.md#boundaries--constraints">Constraints</a>;
 inbound capacity comes from. Every fact below about another project was read on 2026-11-20
 from the source beside it. Facts about third parties decay, so check the source before you rely on
 one. Each row goes by the system's own statement of what it trusts. Spec 00 calls Spark a trusted
-backend in its Motivation and a trust-minimized one in its Open Questions, and
+backend in its Motivation and a trust-minimized one in its Open questions, and
 orange-sdk's README calls its Spark backend custodial.</p>
 <div class="scroll">
 <table>
@@ -1860,7 +1893,7 @@ they last 28 days, or 1 to 3 from a Lightning receive
 (<a href="https://gitlab.com/ark-bitcoin/docs/-/blob/master/learn/payments-lightning.mdx">bark
 docs</a>, 2026-10-13); Ark Labs' arkd says "DO NOT ATTEMPT TO USE IN PRODUCTION"
 (<a href="https://github.com/arkade-os/arkd">arkd</a>, 2026-11-10). This wallet's funds do not
-expire. What an LSP can take from a wallet that stays offline is in the Failure Modes of
+expire. What an LSP can take from a wallet that stays offline is in the Failure modes of
 <a href="../specs/00-overview.md#failure-modes">spec 00</a> and
 <a href="../specs/01-surfaces.md#failure-modes">spec 01</a>.</li>
 <li><strong>Custodial wallets</strong> hold the bitcoin: "Strike holds your bitcoin in full
@@ -1887,7 +1920,7 @@ the end of 2024 (<a href="https://blog.mutinywallet.com/mutiny-wallet-is-shuttin
 
 <section id="open">
 <h2>What's open</h2>
-<p>These are design questions that no topic above covers. Each is in its spec's Open Questions with what
+<p>These are design questions that no topic above covers. Each is in its spec's Open questions with what
 would settle it.</p>
 <ul>
 <li><strong>Recovery from the seed alone, and remote-store safety.</strong> Channel state cannot

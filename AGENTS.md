@@ -33,7 +33,7 @@ purpose. It is not in git: ticking a step or rewriting the plan is an edit,
 never a commit, and it lives only in the main checkout: sessions start there
 and work in a worktree by path. A reason that must outlast the plan goes in
 the spec it changes, and what is undecided goes in the owning spec's Open
-Questions. Designs and review drafts go in `.drafts/` in the main checkout,
+questions. Designs and review drafts go in `.drafts/` in the main checkout,
 which `.gitignore`'s `.*` keeps out of git.
 Start at `specs/00-overview.md`, and read the owning spec before changing code
 it describes.
@@ -173,28 +173,35 @@ checkout a network of its own to drive by hand with `just tender`, once
   structure (a crate added or removed, a decision reversed), which
   `docs-stale` cannot see because it follows only the page's links.
   `just check-docs` catches a dead link, not a stale sentence.
-- **Specs describe behaviour, never progress.** No spec carries an
+- **Specs follow the five-section UK template.** Every spec uses UK spelling
+  with sentence-case headings: `Motivation` (including `Rejected:`),
+  `Behaviour` (observable rules, state transitions, invariants, and error
+  semantics; point to `crates/api` or OpenAPI instead of mirroring typed DTO
+  fields in prose), `Failure modes`, `Boundaries & constraints`, `External
+  evidence`, and optional `Open questions` (omitted when empty). No spec
+  carries an
   implementation status. Every module names the spec it implements in its
   `//!` doc comment; whether a rule holds is answered by a test named after it.
-- **Put each kind of evidence in one place.** Spec `Evidence` holds external
-  and third-party facts the code cannot show (SDK APIs, LSP fee schedules,
-  pinned upstream or fork internals, protocol quotes, hardware datasheets,
-  crate license or maturity audits), with the date checked and source, in one flat list
-  overwritten in place when a pin bumps (never date-grouped diary headings).
-  Pin pre-release dependencies to the commit their Evidence was read at.
+- **Put each kind of evidence in one place.** Spec `External evidence` holds
+  external and third-party facts the code cannot show (SDK APIs, LSP fee
+  schedules, pinned upstream or fork internals, protocol quotes, hardware
+  datasheets, crate licence or maturity audits), with the date checked and
+  source, grouped under `### <dependency>` headings and overwritten in place
+  when a pin bumps (never date-grouped diary headings). Pin pre-release
+  dependencies to the commit their `External evidence` was read at.
   Line-specific hazards belong in one-line code comments beside the constant
   or call. Dated verification runs, live measurements, and rationale for
-  changing existing behavior belong in commit messages (`git log -L` / `-S`).
+  changing existing behaviour belong in commit messages (`git log -L` / `-S`).
   Do not summarize our own tests, flake checks, or internal modules in
-  `Evidence`. Move genuine untested gaps to `Open Questions` or
-  `Failure Modes`.
+  `External evidence`. Move genuine untested gaps to `Open questions` or
+  `Failure modes`.
 - **Verify protocol facts with bkb**, the Bitcoin Knowledge Base
   (https://github.com/tnull/bitcoin-knowledge-base): BIPs, BOLTs, bLIPs and
   LSPS specs in full text. Its MCP server, `bkb-mcp`, is in the dev shell and
   queries the API `BKB_API_URL` names, such as https://bitcoinknowledge.dev
   (unset, a local server at 127.0.0.1:3000).
   Look up any Lightning or Bitcoin claim there before relying on it, and
-  quote the spec text with its section in Evidence.
+  quote the spec text with its section in `External evidence`.
 - **Money is integers.** Millisatoshis or satoshis, the unit in the type. No
   floats anywhere in the money path.
 - **Rust error conventions.** Keep rich causes as `#[source]`, use

@@ -59,7 +59,7 @@ default and is for a device with little RAM. It lays out LDK's network graph
 for small size instead of for cache lines, and it has no other effect. Cargo
 unifies features across the app, so the feature applies to the one `lightning`
 that every crate in the app uses
-([spec 00, Evidence](specs/00-overview.md#evidence)).
+([spec 00, External evidence](specs/00-overview.md#external-evidence)).
 
 An app that has its own TLS provider and keeps LDK Node's state in VSS starts
 with `Wallet::start_with_store`:

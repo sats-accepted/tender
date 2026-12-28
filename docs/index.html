@@ -200,7 +200,7 @@ own, and the two sides never argue over a commitment feerate.
 <p class="refs">Rules: <a href="../specs/00-overview.md#one-channel">spec 00, One channel</a>,
 <a href="../specs/00-overview.md#liquidity-lsps2-on-the-wire-a-splice-when-a-channel-exists">Liquidity</a>,
 <a href="../specs/00-overview.md#fee-limits">Fee limits</a>,
-<a href="../specs/00-overview.md#boundaries">Boundaries</a>.</p>
+<a href="../specs/00-overview.md#boundaries--constraints">Boundaries</a>.</p>
 </section>
 
 <section id="architecture">
@@ -518,7 +518,7 @@ wallet.</dd>
 chain source, the RGS server and the LSP on one signet is left to whoever configures them. That is
 an inference in spec 00. Every signet's invoices also share one BOLT11 prefix, so the wallet's
 refusal of <a href="#s-other-network">another network's invoice</a> cannot tell them apart
-either (<a href="../specs/00-overview.md#boundaries">spec 00, Boundaries</a>,
+either (<a href="../specs/00-overview.md#boundaries--constraints">spec 00, Boundaries</a>,
 <code class="commit">5730ca3</code>).</dd>
 <dt id="s-nfs">A data dir on a network filesystem is refused, or worse.</dt>
 <dd>LDK Node's <code>ldk_node_data.sqlite</code>
@@ -1124,7 +1124,7 @@ does not raise an event. A read of it says it expired
 <dd>The fork keeps LDK Node's reason in memory only until its event is queued, so a payment
 replayed after a restart reports <code>other</code>. By an inference not yet checked on the harness,
 the later parts of a refused multi-part payment may also report <code>other</code>, or carry an
-earlier attempt's reason (<a href="../specs/00-overview.md#evidence">spec 00, Evidence</a>). The
+earlier attempt's reason (<a href="../specs/00-overview.md#external-evidence">spec 00, Evidence</a>). The
 fork's upstream pull request is to settle it
 (<a href="../specs/01-surfaces.md#open-questions">spec 01, Open Questions</a>, "Reasons LDK
 Node loses").</dd>
@@ -1137,7 +1137,7 @@ store-before-event ordering, serialized <code>EventQueue</code>,
 <code>inbound_payments_by_hash</code> index, and the fork's <code>PaymentReceiveFailed</code>,
 splice events, on-chain sync details, claimed-payment deduplication, send reservations and
 the reason on a send's record, lock-owner tracking, <code>splice_out_rounds</code>, and prepared
-direct sends and bumps. The evidence is in <a href="../specs/00-overview.md#evidence">spec 00,
+direct sends and bumps. The evidence is in <a href="../specs/00-overview.md#external-evidence">spec 00,
 Evidence</a> and
 <a href="../specs/04-store.md#evidence">spec 04, Evidence</a>.</p>
 </div>
@@ -1639,7 +1639,7 @@ on-chain sends and prepared direct RBF bumps in <code>prepared_onchain_txs</code
 so one unreadable record is told apart from a failing store (<code class="commit">bf68ce7</code>), and for the
 activity feed a closed channel's balance and funding output, a synced transaction's payment ID,
 a transaction's effect on the wallet and the sweeper's prevouts (<code class="commit">fdf1281</code>)
-(<a href="../specs/00-overview.md#evidence">spec 00, Evidence</a>,
+(<a href="../specs/00-overview.md#external-evidence">spec 00, Evidence</a>,
 <code class="commit">f922e6f</code>, <code class="commit">dc0b81e</code>,
 <code class="commit">2076ccc</code>,
 <code class="commit">fec6e02</code>, <code class="commit">c44705f</code>,
@@ -1773,8 +1773,8 @@ longer syncs over Electrum. The rbitcoin release also refuses zero-fee commitmen
 consensus code is its own and
 pre-1.0.</p>
 <p class="refs"><a href="../specs/00-overview.md#motivation">spec 00, Motivation</a>,
-<a href="../specs/00-overview.md#boundaries">Boundaries</a>,
-<a href="../specs/00-overview.md#evidence">Evidence</a></p>
+<a href="../specs/00-overview.md#boundaries--constraints">Boundaries</a>,
+<a href="../specs/00-overview.md#external-evidence">Evidence</a></p>
 
 <h3 id="d-daemon">A daemon and an API</h3>
 <p><strong>Chosen:</strong> one long-running daemon per network's directory of a data dir, HTTP
@@ -1794,7 +1794,7 @@ generated clients for every surface.</p>
 <a href="../specs/00-overview.md#channel-type-zero-fee-commitments">Channel type</a>,
 <a href="../specs/00-overview.md#zero-confirmations-and-whose-trust-it-is">Zero confirmations</a>,
 <a href="../specs/00-overview.md#failure-modes">Failure Modes</a> for who holds the funds in each
-case, <a href="../specs/00-overview.md#constraints">Constraints</a>;
+case, <a href="../specs/00-overview.md#boundaries--constraints">Constraints</a>;
 <a href="../specs/01-surfaces.md#motivation">spec 01, Motivation</a>.</p>
 </section>
 

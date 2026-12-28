@@ -20,7 +20,7 @@ use tokio::task::JoinError;
 use crate::Wallet;
 use crate::activity_store::ActivityStoreError;
 use crate::kv::{
-    self, Capacity, InvoiceRecord, KvError, KvOperation, KvStore, OpenInvoice,
+    self, Capacity, InvoiceRecord, KvError, KvOperation, KvStore, OpenInvoice, RecordDecodeError,
     parse_payment_hash_key,
 };
 use crate::onchain_sends::SettleError;
@@ -772,20 +772,13 @@ fn classify_kv_error(
         payment_hash: Some(payment_hash),
     };
     match error {
+        kv @ KvError::CorruptRecord {
+            source: RecordDecodeError::UnreadableValue(_),
+            ..
+        } => Ok(problem(InvoiceEntryError::UnreadableValue(kv))),
         kv @ KvError::CorruptRecord { .. } => Ok(problem(InvoiceEntryError::CorruptRecord(kv))),
-        KvError::Io { operation, source } => {
-            let kind = source.kind();
-            let kv = KvError::Io { operation, source };
-            if kind == std::io::ErrorKind::InvalidData {
-                Ok(problem(InvoiceEntryError::UnreadableValue(kv)))
-            } else {
-                Err(InvoicesError::Kv {
-                    next: next.cloned(),
-                    source: kv,
-                })
-            }
-        }
-        kv @ (KvError::NewerMigration { .. }
+        kv @ (KvError::Io { .. }
+        | KvError::NewerMigration { .. }
         | KvError::NewerSchema { .. }
         | KvError::OrphanData { .. }
         | KvError::TenderNamespaceMissing { .. }
@@ -2098,6 +2091,57 @@ mod tests {
     }
 
     #[test]
+    fn expiry_and_repair_pass_over_an_undecryptable_record_and_stop_on_other_read_errors() {
+        let now = Duration::from_hours(500_000);
+        let past_ts = UNIX_EPOCH + now - Duration::from_hours(6);
+        let hash = PaymentHash([0x46; 32]);
+        for secondary in [INVOICES_SECONDARY, OPEN_INVOICES_SECONDARY] {
+            for kind in [io::ErrorKind::InvalidData, io::ErrorKind::Other] {
+                let (memory, healthy) = crate::onchain_sends::tests::store();
+                block_on(record(
+                    &healthy,
+                    &invoice_at(hash, past_ts),
+                    Capacity::Existing,
+                ))
+                .unwrap();
+                let kv = crate::kv::kv_failing_reads(memory, secondary, kind);
+
+                let repaired = block_on(repair_open_invoices_with(&kv, now, |_| {
+                    Ok(InboundPaymentLookup::None)
+                }));
+                if kind == io::ErrorKind::InvalidData {
+                    assert_eq!(repaired.unwrap(), vec![]);
+                } else {
+                    assert!(matches!(repaired, Err(RepairError::Kv(KvError::Io { .. }))));
+                }
+                assert!(block_on(healthy.read_open_invoice(hash)).unwrap().is_some());
+
+                // Expiry reads no open_invoices entry.
+                if secondary == INVOICES_SECONDARY {
+                    let expired = block_on(expire_due_with(
+                        &kv,
+                        &[hash],
+                        || Ok(now),
+                        |_| async { Ok(Vec::new()) },
+                    ));
+                    if kind == io::ErrorKind::InvalidData {
+                        assert_eq!(expired.unwrap(), vec![]);
+                    } else {
+                        assert!(matches!(
+                            expired,
+                            Err(ExpireBatchError::Failed {
+                                source: RecordError::Kv(KvError::Io { .. }),
+                                ..
+                            })
+                        ));
+                    }
+                    assert!(block_on(healthy.read_open_invoice(hash)).unwrap().is_some());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn startup_repair_fails_on_backend_or_lookup_error_without_dropping_index_entries() {
         let store = Arc::new(TracingStore::default());
         let kv = kv_with(Arc::clone(&store));
@@ -2430,7 +2474,7 @@ mod tests {
             by_hash(h_inv),
             InvoiceEntry::Problem {
                 created_at: None,
-                error: InvoiceEntryError::UnreadableValue(KvError::Io { .. }),
+                error: InvoiceEntryError::UnreadableValue(KvError::CorruptRecord { .. }),
                 ..
             }
         ));

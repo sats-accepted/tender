@@ -2726,8 +2726,9 @@ mod tests {
     use crate::activity_store::{CheckpointStepOutcome, EntriesSum};
     use crate::balance::{BalanceReport, WalletSyncTimes};
     use crate::kv::{
-        ACTIVITY_CHECKPOINT_KEY, ACTIVITY_META_SECONDARY, ACTIVITY_SECONDARY, Memory, PRIMARY,
-        SpliceInRecord,
+        ACTIVITY_CHECKPOINT_KEY, ACTIVITY_META_SECONDARY, ACTIVITY_SECONDARY, Memory,
+        ONCHAIN_PAYMENTS_SECONDARY, PRIMARY, SPLICE_INS_SECONDARY, SpliceInRecord,
+        kv_failing_reads,
     };
     use crate::onchain_sends::{
         Attempt, Built, DirectView, PreparedState, Recorded, Request, SignedRecord, SignedVersion,
@@ -4159,6 +4160,95 @@ mod tests {
                 claims.map(|claim| ActivityId::LnReceive(claim).to_string())
             );
         });
+    }
+
+    struct EmptyBaseline;
+
+    impl BaselineNodeSource for EmptyBaseline {
+        fn onchain_seed_snapshot(
+            &self,
+            _splice_txids: Vec<Txid>,
+        ) -> impl std::future::Future<Output = Result<OnchainSeedSnapshot, BaselineSeedError>>
+        {
+            std::future::ready(Ok(OnchainSeedSnapshot {
+                best_height: 110,
+                corrupt_payment_records: false,
+                deposit_payment_ids: BTreeSet::new(),
+                payment_records: HashMap::new(),
+                tx_deltas: BTreeMap::new(),
+                tx_statuses: BTreeMap::new(),
+                unspent: Vec::new(),
+            }))
+        }
+
+        fn send_view(
+            &self,
+            _id: OnchainSendId,
+            _query: SendQuery,
+        ) -> impl std::future::Future<Output = Result<SendView, BaselineSeedError>> {
+            std::future::ready(Ok(SendView::default()))
+        }
+    }
+
+    #[test]
+    fn baseline_seeding_passes_over_an_undecryptable_value_and_stops_on_other_read_errors() {
+        let send_id = OnchainSendId([90; 32]);
+        for secondary in [
+            ONCHAIN_PAYMENTS_SECONDARY,
+            SPLICE_INS_SECONDARY,
+            ACTIVITY_SECONDARY,
+        ] {
+            for kind in [io::ErrorKind::InvalidData, io::ErrorKind::Other] {
+                let (memory, healthy, _) = make_store();
+                let kv = kv_failing_reads(memory, secondary, kind);
+                let activity = ActivityStore::new(kv.clone());
+                block_on(async {
+                    wait_scan(&activity).await;
+                    if secondary == ONCHAIN_PAYMENTS_SECONDARY {
+                        let send = direct_send(
+                            "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080",
+                            txid(90),
+                            10_000,
+                            500,
+                        );
+                        let held = kv.onchain_sends.lock_for_test(send_id).await;
+                        healthy.write_onchain_send(&held, &send).await.unwrap();
+                        kv.onchain_sends.set_open(&held, true);
+                    } else {
+                        healthy
+                            .write_splice_in(&SpliceInRecord {
+                                user_splice_id: ldk_node::UserSpliceId(91),
+                                rate: FeeRate::from_sat_per_kwu(500),
+                                contribution: None,
+                                state: SpliceInRecordState::Signed { txid: txid(91) },
+                            })
+                            .await
+                            .unwrap();
+                    }
+
+                    let seeded =
+                        seed_unfinalized_for_baseline_with(&EmptyBaseline, &kv, &activity, 200)
+                            .await;
+
+                    if kind == io::ErrorKind::InvalidData {
+                        seeded.unwrap();
+                        assert!(activity.index_snapshot().await.corrupt_rows_present);
+                    } else if secondary == ACTIVITY_SECONDARY {
+                        assert!(matches!(
+                            seeded,
+                            Err(BaselineSeedError::Activity(ActivityStoreError::Kv(
+                                KvError::Io { .. }
+                            )))
+                        ));
+                    } else {
+                        assert!(matches!(
+                            seeded,
+                            Err(BaselineSeedError::Kv(KvError::Io { .. }))
+                        ));
+                    }
+                });
+            }
+        }
     }
 
     #[test]

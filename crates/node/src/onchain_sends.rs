@@ -36,7 +36,7 @@ use crate::activity::{self, OnchainSendWriteMode};
 use crate::activity_store::{ActivityStore, ActivityStoreError};
 use crate::kv::{
     KvError, KvOperation, KvStore, ONCHAIN_PAYMENTS_SECONDARY, PRIMARY, RecordDecodeError, kv_io,
-    parse_payment_hash_key,
+    parse_payment_hash_key, read_error,
 };
 use crate::pay::Attempt as SendAttempt;
 use crate::slot::Starting;
@@ -2281,16 +2281,7 @@ impl KvStore {
         let bytes = self
             .read_optional(PRIMARY, ONCHAIN_PAYMENTS_SECONDARY, &key)
             .await
-            .map_err(|source| {
-                kv_io(
-                    KvOperation::Read {
-                        primary: PRIMARY.to_string(),
-                        secondary: ONCHAIN_PAYMENTS_SECONDARY.to_string(),
-                        key: key.clone(),
-                    },
-                    source,
-                )
-            })?;
+            .map_err(|source| read_error(ONCHAIN_PAYMENTS_SECONDARY, &key, source))?;
         bytes
             .as_deref()
             .map(decode)
@@ -3689,7 +3680,7 @@ pub(crate) mod tests {
 
     use super::OnchainSendState as Shown;
     use super::*;
-    use crate::kv::{Memory, SharedStore};
+    use crate::kv::{Memory, SharedStore, kv_failing_reads};
     use crate::slot::SpliceSlot;
     use crate::splice_in::tests::usable_channel;
     use crate::splice_out::tests::{Answer, FakeNode, make};
@@ -4259,6 +4250,33 @@ pub(crate) mod tests {
             txid: txid(byte),
             cost: None,
         }
+    }
+
+    #[test]
+    fn the_repair_passes_over_an_undecryptable_send_and_stops_on_other_read_errors() {
+        let (memory, healthy) = store();
+        put(&memory, ID, encode(&send(Recorded::Negotiating)));
+
+        let kv = kv_failing_reads(
+            Arc::clone(&memory),
+            ONCHAIN_PAYMENTS_SECONDARY,
+            io::ErrorKind::InvalidData,
+        );
+        assert!(matches!(
+            block_on(kv.onchain_send(ID)),
+            Err(KvError::CorruptRecord {
+                source: RecordDecodeError::UnreadableValue(cause),
+                ..
+            }) if cause.contains("auth tag mismatch")
+        ));
+        repair_idle(&kv, &[]).unwrap();
+        assert_eq!(read(&healthy, ID).recorded, Recorded::Negotiating);
+
+        let kv = kv_failing_reads(memory, ONCHAIN_PAYMENTS_SECONDARY, io::ErrorKind::Other);
+        assert!(matches!(
+            repair_idle(&kv, &[]),
+            Err(SettleError::Kv(KvError::Io { .. }))
+        ));
     }
 
     #[test]

@@ -2101,13 +2101,10 @@ mod tests {
             key: HASH.to_string(),
             source: tender_node::RecordDecodeError::Empty,
         };
-        let kv_invalid = tender_node::KvError::Io {
-            operation: Box::new(tender_node::KvOperation::Read {
-                primary: "tender".to_string(),
-                secondary: "invoices".to_string(),
-                key: HASH.to_string(),
-            }),
-            source: std::io::Error::new(std::io::ErrorKind::InvalidData, "bad decrypt"),
+        let kv_invalid = tender_node::KvError::CorruptRecord {
+            secondary: "invoices".to_string(),
+            key: HASH.to_string(),
+            source: tender_node::RecordDecodeError::UnreadableValue("bad decrypt".to_string()),
         };
         for (error, status, kind) in [
             (

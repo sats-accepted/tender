@@ -235,7 +235,9 @@ Rejected:
   trailing bytes, or a version byte greater than known. Reading that resource
   answers `500` naming the record and version. A collection read carries that
   `500` in the entry's `problem` and serves the rest of the page. Startup repair
-  and event handling never overwrite or delete the record.
+  and event handling never overwrite or delete the record. A value the backend
+  cannot decrypt or decode (`InvalidData` from a read) is isolated the same
+  way. Any other read error is a store failure, which stops what was reading.
   - In `tender / activity`, passing over a corrupt row also marks
     `corrupt_rows_present`, so reconciliation suspends instead of booking
     spurious drift.

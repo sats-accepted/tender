@@ -271,7 +271,7 @@ pub enum ActivityStoreError {
     CorruptEntry {
         id: ActivityId,
         #[source]
-        source: Box<ActivityDecodeError>,
+        source: Box<CorruptRowError>,
     },
     #[error(
         "activity checkpoint {PRIMARY}/{ACTIVITY_META_SECONDARY}/{ACTIVITY_CHECKPOINT_KEY} is corrupt"
@@ -1510,29 +1510,37 @@ impl ActivityStore {
         id: ActivityId,
     ) -> Result<Option<ActivityEntry>, ActivityStoreError> {
         let key = id.to_string();
-        let Some(bytes) = self
+        let corrupt = |source| ActivityStoreError::CorruptEntry {
+            id,
+            source: Box::new(source),
+        };
+        let bytes = match self
             .kv
             .read_optional(PRIMARY, ACTIVITY_SECONDARY, &key)
             .await
-            .map_err(|source| {
-                ActivityStoreError::Kv(kv_io(
+        {
+            Ok(None) => return Ok(None),
+            Ok(Some(bytes)) => bytes,
+            Err(source) => {
+                let unreadable = source.kind() == io::ErrorKind::InvalidData;
+                let error = kv_io(
                     KvOperation::Read {
                         primary: PRIMARY.to_string(),
                         secondary: ACTIVITY_SECONDARY.to_string(),
-                        key: key.clone(),
+                        key,
                     },
                     source,
-                ))
-            })?
-        else {
-            return Ok(None);
+                );
+                return Err(if unreadable {
+                    corrupt(CorruptRowError::UnreadableValue(error))
+                } else {
+                    ActivityStoreError::Kv(error)
+                });
+            }
         };
         decode_activity_entry(id, &bytes)
             .map(Some)
-            .map_err(|source| ActivityStoreError::CorruptEntry {
-                id,
-                source: Box::new(source),
-            })
+            .map_err(|source| corrupt(CorruptRowError::Decode(source)))
     }
 
     pub(crate) async fn upsert_entry(
@@ -2926,6 +2934,22 @@ mod tests {
             .block_on(future)
     }
 
+    #[test]
+    fn reading_an_undecryptable_entry_is_a_corrupt_entry() {
+        let id = ActivityId::LnSend(payment_hash(1));
+        let kv = crate::kv::kv_failing_reads(
+            std::sync::Arc::new(crate::kv::Memory::default()),
+            ACTIVITY_SECONDARY,
+            io::ErrorKind::InvalidData,
+        );
+        let read = block_on(ActivityStore::new(kv).read_entry(id));
+        assert!(matches!(
+            read,
+            Err(ActivityStoreError::CorruptEntry { id: found, source })
+                if found == id && matches!(*source, CorruptRowError::UnreadableValue(_))
+        ));
+    }
+
     fn assert_round_trips(entries: Vec<ActivityEntry>) {
         for entry in entries {
             let encoded = encode_activity_entry(&entry);
@@ -4197,7 +4221,10 @@ mod tests {
                     store.read_entry(corrupt_entry.id()).await,
                     Err(ActivityStoreError::CorruptEntry { id, source })
                         if id == corrupt_entry.id()
-                            && *source == ActivityDecodeError::UnsupportedVersion { found: 9, known: 1 }
+                            && matches!(
+                                *source,
+                                CorruptRowError::Decode(ActivityDecodeError::UnsupportedVersion { found: 9, known: 1 })
+                            )
                 ));
                 assert!(matches!(
                     store.upsert_entry(corrupt_entry.clone()).await.unwrap(),

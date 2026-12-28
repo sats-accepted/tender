@@ -346,16 +346,7 @@ impl KvStore {
         let bytes = self
             .read_optional(PRIMARY, SENDS_SECONDARY, &key)
             .await
-            .map_err(|source| {
-                kv_io(
-                    KvOperation::Read {
-                        primary: PRIMARY.to_string(),
-                        secondary: SENDS_SECONDARY.to_string(),
-                        key: key.clone(),
-                    },
-                    source,
-                )
-            })?;
+            .map_err(|source| read_error(SENDS_SECONDARY, &key, source))?;
         bytes
             .as_deref()
             .map(decode_send_failure)
@@ -423,16 +414,7 @@ impl KvStore {
         let bytes = self
             .read_optional(PRIMARY, INVOICES_SECONDARY, &key)
             .await
-            .map_err(|source| {
-                kv_io(
-                    KvOperation::Read {
-                        primary: PRIMARY.to_string(),
-                        secondary: INVOICES_SECONDARY.to_string(),
-                        key: key.clone(),
-                    },
-                    source,
-                )
-            })?;
+            .map_err(|source| read_error(INVOICES_SECONDARY, &key, source))?;
         bytes
             .as_deref()
             .map(|raw| decode_invoice_record(payment_hash, raw))
@@ -480,16 +462,7 @@ impl KvStore {
         let bytes = self
             .read_optional(PRIMARY, OPEN_INVOICES_SECONDARY, &key)
             .await
-            .map_err(|source| {
-                kv_io(
-                    KvOperation::Read {
-                        primary: PRIMARY.to_string(),
-                        secondary: OPEN_INVOICES_SECONDARY.to_string(),
-                        key: key.clone(),
-                    },
-                    source,
-                )
-            })?;
+            .map_err(|source| read_error(OPEN_INVOICES_SECONDARY, &key, source))?;
         bytes
             .as_deref()
             .map(decode_open_invoice)
@@ -545,16 +518,7 @@ impl KvStore {
         let bytes = self
             .read_optional(PRIMARY, SPLICE_INS_SECONDARY, &key)
             .await
-            .map_err(|source| {
-                kv_io(
-                    KvOperation::Read {
-                        primary: PRIMARY.to_string(),
-                        secondary: SPLICE_INS_SECONDARY.to_string(),
-                        key: key.clone(),
-                    },
-                    source,
-                )
-            })?;
+            .map_err(|source| read_error(SPLICE_INS_SECONDARY, &key, source))?;
         bytes
             .as_deref()
             .map(|raw| decode_splice_in_record(id, raw))
@@ -634,21 +598,22 @@ impl KvStore {
                 undecodable += 1;
                 continue;
             };
-            let Some(bytes) = self
+            let bytes = match self
                 .read_optional(PRIMARY, SPLICE_INS_SECONDARY, &key)
                 .await
-                .map_err(|source| {
-                    kv_io(
-                        KvOperation::Read {
-                            primary: PRIMARY.to_string(),
-                            secondary: SPLICE_INS_SECONDARY.to_string(),
-                            key: key.clone(),
-                        },
-                        source,
-                    )
-                })?
-            else {
-                continue;
+                .map_err(|source| read_error(SPLICE_INS_SECONDARY, &key, source))
+            {
+                Err(KvError::CorruptRecord { source, .. }) => {
+                    log::warn!(
+                        "passing over unreadable record {PRIMARY}/{SPLICE_INS_SECONDARY}/{key}: \
+                         {source}"
+                    );
+                    undecodable += 1;
+                    continue;
+                }
+                Err(error) => return Err(error),
+                Ok(None) => continue,
+                Ok(Some(bytes)) => bytes,
             };
             match decode_splice_in_record(id, &bytes) {
                 Err(source) => {
@@ -1114,6 +1079,8 @@ pub enum RecordDecodeError {
     UnknownOnchainSendFailure(#[source] NotOnchainSendFailure),
     #[error("record names unknown send failure reason")]
     UnknownSendReason(#[source] NotReason),
+    #[error("the store cannot decrypt or decode the value: {0}")]
+    UnreadableValue(String),
     #[error("record format version {found} is unsupported (expected 1..={known})")]
     UnsupportedVersion { found: u8, known: u8 },
     #[error("schema_version integer is zero")]
@@ -1312,6 +1279,27 @@ pub enum KvError {
     WrongNetwork { expected: Network, found: Network },
 }
 
+/// A failed read of `tender / secondary / key`: a value the backend cannot decrypt or decode
+/// (`InvalidData`) is a corrupt record, not a store outage.
+pub(crate) fn read_error(secondary: &str, key: &str, source: io::Error) -> KvError {
+    if source.kind() == io::ErrorKind::InvalidData {
+        KvError::CorruptRecord {
+            key: key.to_string(),
+            secondary: secondary.to_string(),
+            source: RecordDecodeError::UnreadableValue(source.to_string()),
+        }
+    } else {
+        kv_io(
+            KvOperation::Read {
+                primary: PRIMARY.to_string(),
+                secondary: secondary.to_string(),
+                key: key.to_string(),
+            },
+            source,
+        )
+    }
+}
+
 pub(crate) fn kv_io(operation: KvOperation, source: io::Error) -> KvError {
     KvError::Io {
         operation: Box::new(operation),
@@ -1323,16 +1311,7 @@ async fn read_migration(store: &KvStore) -> Result<Option<MigrationMarker>, KvEr
     let bytes = store
         .read_optional(PRIMARY, META_SECONDARY, MIGRATION_KEY)
         .await
-        .map_err(|source| {
-            kv_io(
-                KvOperation::Read {
-                    primary: PRIMARY.to_string(),
-                    secondary: META_SECONDARY.to_string(),
-                    key: MIGRATION_KEY.to_string(),
-                },
-                source,
-            )
-        })?;
+        .map_err(|source| read_error(META_SECONDARY, MIGRATION_KEY, source))?;
     let Some(bytes) = bytes else {
         return Ok(None);
     };
@@ -1470,16 +1449,7 @@ pub(crate) async fn init_schema(
     let schema_bytes = store
         .read_optional(PRIMARY, META_SECONDARY, SCHEMA_VERSION_KEY)
         .await
-        .map_err(|source| {
-            kv_io(
-                KvOperation::Read {
-                    primary: PRIMARY.to_string(),
-                    secondary: META_SECONDARY.to_string(),
-                    key: SCHEMA_VERSION_KEY.to_string(),
-                },
-                source,
-            )
-        })?;
+        .map_err(|source| read_error(META_SECONDARY, SCHEMA_VERSION_KEY, source))?;
 
     match schema_bytes {
         None => {
@@ -1504,7 +1474,7 @@ pub(crate) async fn init_schema(
 }
 
 #[cfg(test)]
-pub(crate) use tests::Memory;
+pub(crate) use tests::{Memory, kv_failing_reads};
 
 #[cfg(test)]
 mod tests {
@@ -1634,6 +1604,63 @@ mod tests {
                 keys: keys.into_iter().map(|(_, key)| key).collect(),
             })
         }
+    }
+
+    /// `memory`, but failing every read under `tender / secondary` with `kind`.
+    pub(crate) fn kv_failing_reads(
+        memory: Arc<Memory>,
+        secondary: &'static str,
+        kind: io::ErrorKind,
+    ) -> KvStore {
+        kv_failing_key_reads(memory, secondary, None, kind)
+    }
+
+    /// As [`kv_failing_reads`], but only for `key` where one is given.
+    fn kv_failing_key_reads(
+        memory: Arc<Memory>,
+        secondary: &'static str,
+        key: Option<String>,
+        kind: io::ErrorKind,
+    ) -> KvStore {
+        struct FailReads {
+            memory: Arc<Memory>,
+            secondary: &'static str,
+            key: Option<String>,
+            kind: io::ErrorKind,
+        }
+        impl KVStoreSync for FailReads {
+            fn read(&self, p: &str, s: &str, k: &str) -> io::Result<Vec<u8>> {
+                if s == self.secondary && self.key.as_ref().is_none_or(|key| key == k) {
+                    return Err(io::Error::new(self.kind, "auth tag mismatch"));
+                }
+                self.memory.read(p, s, k)
+            }
+            fn write(&self, p: &str, s: &str, k: &str, buf: Vec<u8>) -> io::Result<()> {
+                self.memory.write(p, s, k, buf)
+            }
+            fn remove(&self, p: &str, s: &str, k: &str, lazy: bool) -> io::Result<()> {
+                self.memory.remove(p, s, k, lazy)
+            }
+            fn list(&self, p: &str, s: &str) -> io::Result<Vec<String>> {
+                self.memory.list(p, s)
+            }
+        }
+        impl PaginatedKVStoreSync for FailReads {
+            fn list_paginated(
+                &self,
+                p: &str,
+                s: &str,
+                token: Option<PageToken>,
+            ) -> io::Result<PaginatedListResponse> {
+                self.memory.list_paginated(p, s, token)
+            }
+        }
+        KvStore::from_store(PaginatedKVStoreSyncWrapper(Arc::new(FailReads {
+            memory,
+            secondary,
+            key,
+            kind,
+        })))
     }
 
     pub(super) fn kv_with(memory: Arc<Memory>) -> KvStore {
@@ -2563,6 +2590,38 @@ mod tests {
                 "cut {cut}"
             );
         }
+    }
+
+    #[test]
+    fn an_undecryptable_splice_in_record_is_counted_beside_its_readable_neighbour() {
+        let memory = Arc::new(Memory::default());
+        let healthy = kv_with(Arc::clone(&memory));
+        let good = SpliceInRecord {
+            user_splice_id: ldk_node::UserSpliceId(1),
+            rate: FeeRate::from_sat_per_kwu(500),
+            contribution: None,
+            state: SpliceInRecordState::Signed {
+                txid: ldk_node::bitcoin::Txid::from_byte_array([1; 32]),
+            },
+        };
+        let unreadable = SpliceInRecord {
+            user_splice_id: ldk_node::UserSpliceId(2),
+            ..good
+        };
+        block_on(async {
+            healthy.write_splice_in(&good).await.unwrap();
+            healthy.write_splice_in(&unreadable).await.unwrap();
+        });
+        let kv = kv_failing_key_reads(
+            memory,
+            SPLICE_INS_SECONDARY,
+            Some(user_splice_id_key(unreadable.user_splice_id)),
+            io::ErrorKind::InvalidData,
+        );
+
+        let listed = block_on(kv.list_splice_ins()).unwrap();
+        assert_eq!(listed.records, vec![good]);
+        assert_eq!(listed.undecodable, 1);
     }
 
     #[test]

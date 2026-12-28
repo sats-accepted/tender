@@ -442,6 +442,7 @@ fn settings_and_public_api_types_are_accessible_from_tender_node_alone() {
     );
     let _ = "invoices.".parse::<InvoiceCursor>().unwrap_err() as CursorError;
     let _ = (send_on_chain, onchain_refusal);
+    let _ = Wallet::onchain_fee_estimate as fn(&Wallet) -> SatPerVb;
     assert_eq!(ExactAmount::try_from(Msat(0)), Err(NotExactAmount::Zero));
     let _ = payable_parts as fn(&Payable) -> (&str, &Bolt11Invoice, PaymentHash, Vec<PaymentHash>);
     let _ = match_public_errors

@@ -36,6 +36,7 @@ use crate::kv::{
 };
 use crate::onchain_sends::{SettleError, has_unrounded_send, node_oracle};
 use crate::slot::{SpliceSlot, Starting, Starts};
+use crate::splice_out::funding_fee_rate;
 
 /// Why a splice-in failed.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -260,7 +261,7 @@ fn snapshot_node(
         channels: node.list_channels(),
         has_negotiating_send,
         unspent: node.onchain_payment().list_unspent(),
-        funding_fee_rate: FeeRate::from_sat_per_kwu(node.funding_fee_rate().to_sat_per_kwu()),
+        funding_fee_rate: funding_fee_rate(node),
         tip: node.status().current_best_block.height,
         now: SystemTime::now().duration_since(UNIX_EPOCH)?,
     })

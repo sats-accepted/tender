@@ -1762,10 +1762,12 @@ fn an_embedded_wallets_preflight_and_fee_estimate_match_the_send_it_makes()
 -> Result<(), Box<dyn Error>> {
     use tender_node::{
         Attempt, DataDir, InvoiceEnd, Mnemonic, Msat, PayError, PreflightDetail, PreflightFit,
-        RoutingFeeEstimate, SendEnd, SendState,
+        RoutingFeeEstimate, SatPerVb, SendEnd, SendState,
     };
 
     let (project, lsp_id) = connected()?;
+    // Before the wallet's first start reads the estimate, which the Esplora server then caches.
+    project.settle_fee_estimate(5)?;
     project.serve_gossip(&lsp_id)?;
     let data_dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(project.name());
     let settings = embedded_settings(&project, &lsp_id, &data_dir)?;
@@ -1782,6 +1784,8 @@ fn an_embedded_wallets_preflight_and_fee_estimate_match_the_send_it_makes()
         runtime.handle().clone(),
         |stop| eprintln!("fail-stopped: {stop}"),
     ))?;
+    // Not LDK Node's fallback, which is 4 sat/vB.
+    assert_eq!(wallet.onchain_fee_estimate(), SatPerVb::new(5)?);
 
     let receivable = runtime.block_on(wallet.receive(Msat(50_000_000), "e2e", 3600))?;
     assert_eq!(

@@ -35,6 +35,7 @@ use crate::kv::{KvError, SpliceInRecord, SpliceInRecordState, SpliceInRecords};
 use crate::locks::held_coins;
 use crate::onchain_sends::has_unrounded_send;
 use crate::splice_in::{self, SpliceInConfig, candidate_signed, reported_round};
+use crate::splice_out::funding_fee_rate;
 
 #[derive(Debug, thiserror::Error)]
 pub enum BalanceError {
@@ -711,7 +712,7 @@ fn read_node_balance_snapshot(
         |payment_hash| send_status(node, payment_hash),
         || hand_offs.ages(),
     );
-    let funding_fee_rate = FeeRate::from_sat_per_kwu(node.funding_fee_rate().to_sat_per_kwu());
+    let funding_fee_rate = funding_fee_rate(node);
     let status = node.status();
     NodeBalanceSnapshot {
         sample,

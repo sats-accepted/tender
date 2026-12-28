@@ -532,6 +532,11 @@ const fn ldk_rate(rate: FeeRate) -> bitcoin::FeeRate {
     bitcoin::FeeRate::from_sat_per_kwu(rate.sat_per_kwu())
 }
 
+/// LDK Node's cached funding estimate, raised to LDK's floor.
+pub(crate) fn funding_fee_rate(node: &ldk_node::Node) -> FeeRate {
+    FeeRate::from_sat_per_kwu(node.funding_fee_rate().to_sat_per_kwu())
+}
+
 impl SpliceOutNode for LspNode {
     fn channels(&self) -> Vec<ChannelDetails> {
         let mut channels = self.node.list_channels();
@@ -540,7 +545,7 @@ impl SpliceOutNode for LspNode {
     }
 
     fn estimate(&self) -> FeeRate {
-        FeeRate::from_sat_per_kwu(self.node.funding_fee_rate().to_sat_per_kwu())
+        funding_fee_rate(&self.node)
     }
 
     fn fail_stop(&self) -> Option<FailStop> {
@@ -1555,6 +1560,12 @@ async fn bump_splice<N: SpliceOutNode>(
 }
 
 impl Wallet {
+    /// LDK Node's cached funding fee estimate, rounded up to whole sat/vB. It does not block, and
+    /// still returns the cached value after a fail-stop.
+    pub fn onchain_fee_estimate(&self) -> SatPerVb {
+        funding_fee_rate(&self.node).sat_per_vb_ceil()
+    }
+
     /// Sends `amount` (an exact amount, fee on top, or [`Amount::All`] for the most the channel
     /// allows or every confirmed, unlocked on-chain coin when there is no channel) to `to`, at
     /// `fee_rate` if given and else at LDK's estimate within the configured limit. Returns once

@@ -16,7 +16,9 @@
 //! own close reaches the chain, paid for by the coins it has or by a deposit made after a restart.
 //! An LSP withholding more than it quoted is not driven. Through `tender web`, a page's session
 //! receives, and its code presented again closes it; no route of its bridge sends unless it was
-//! started with `--allow-send`, where a session checks, estimates and makes a send once.
+//! started with `--allow-send`, where a session checks, estimates and makes a send once. On chain,
+//! a page reads a send either way, and with `--allow-send` alone makes one, bumps its fee and
+//! sends everything, naming each refusal it can override.
 
 use std::cell::Cell;
 use std::collections::{BTreeSet, VecDeque};
@@ -33,7 +35,7 @@ use bitcoin_hashes::{Hash, HashEngine, Hmac, HmacEngine, sha256};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper::client::conn::http1;
-use hyper::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HOST, LOCATION, ORIGIN};
+use hyper::header::{ACCEPT, ALLOW, AUTHORIZATION, CONTENT_TYPE, HOST, LOCATION, ORIGIN};
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use rustix::process::{Pid, Signal, kill_process};
@@ -2569,6 +2571,7 @@ impl<'a> Asked<'a> {
 
 /// The bridge's answer to a request, with the nonce the request carried.
 struct Answered {
+    allow: Option<String>,
     body: Bytes,
     location: Option<String>,
     mac: Option<String>,
@@ -2711,6 +2714,11 @@ impl Web {
             tokio::spawn(connection);
             let response = sender.send_request(request).await?;
             let status = response.status();
+            let allow = response
+                .headers()
+                .get(ALLOW)
+                .map(|value| value.to_str().map(str::to_string))
+                .transpose()?;
             let location = response
                 .headers()
                 .get(LOCATION)
@@ -2723,6 +2731,7 @@ impl Web {
                 .transpose()?;
             let body = response.into_body().collect().await?.to_bytes();
             Ok(Answered {
+                allow,
                 body,
                 location,
                 mac,
@@ -2939,6 +2948,339 @@ fn a_session_through_the_web_bridge_receives_and_sends_only_when_allowed()
     a_session_allowed_to_send_pays_once(&web, &wallet, &session, &invoice, &hash)
 }
 
+#[test]
+#[ignore = "needs Docker and just images; run with just e2e"]
+fn a_session_through_the_web_bridge_sends_on_chain_only_when_allowed() -> Result<(), Box<dyn Error>>
+{
+    let (project, lsp_id) = connected()?;
+    // Before the wallet's first start reads the estimate, which the Esplora server then caches.
+    project.settle_fee_estimate(5)?;
+    project.serve_gossip(&lsp_id)?;
+    let rgs_url = format!("http://{}", project.port("rgs", 8080)?);
+    let wallet = Wallet::new(&project, &lsp_id, &rgs_url, &[])?;
+    // Three coins, so each send before the first block has a confirmed one of its own.
+    for _ in 0..3 {
+        project.send_to_address(&wallet.run(&["address"])?, 100_000)?;
+    }
+    project.mine(1)?;
+    lsp_at_tip(&project)?;
+    wait_for_no_channel_balance(&wallet, 300_000_000, "three confirmed deposits")?;
+
+    let mut events = wallet.subscribe()?;
+    let (earlier_id, earlier_txid, _) = start_direct_payment(
+        &wallet,
+        &mut events,
+        &["pay", &new_harness_address(&project)?, "10000000"],
+    )?;
+    a_bridge_without_allow_send_only_reads_on_chain(&project, &wallet, &earlier_id, &earlier_txid)?;
+
+    let log = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("{}.tender-web.allow-send.log", project.name()));
+    let (web, code) = Web::start(&wallet, &log, &["--allow-send"])?;
+    let session = web.open(&wallet, &code)?;
+    assert!(session.can_send);
+    a_session_allowed_to_send_sends_on_chain(&project, &web, &wallet, &session)
+}
+
+/// Spec 01: without `--allow-send` a send on chain is read, and neither made nor bumped.
+fn a_bridge_without_allow_send_only_reads_on_chain(
+    project: &Project,
+    wallet: &Wallet,
+    id: &str,
+    txid: &str,
+) -> Result<(), Box<dyn Error>> {
+    let log = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("{}.tender-web.log", project.name()));
+    let (web, code) = Web::start(wallet, &log, &[])?;
+    let session = web.open(wallet, &code)?;
+    assert!(!session.can_send);
+
+    let new_id = "71".repeat(32);
+    let refused_posts = [
+        (
+            "/api/onchain-payments".to_string(),
+            serde_json::json!({
+                "id": new_id,
+                "address": new_harness_address(project)?,
+                "amount_msat": "10000000",
+            }),
+        ),
+        (
+            format!("/api/onchain-payments/{id}/bump"),
+            serde_json::json!({ "fee_rate_sat_per_vb": 10 }),
+        ),
+    ];
+    for (path, body) in refused_posts {
+        let mut asked = Asked::new(Method::POST, &path, Some(&session.token));
+        asked.body = Some(body);
+        let refused = web.send(wallet, asked)?;
+        assert_eq!(
+            (refused.problem()?, refused.mac, refused.allow),
+            (
+                (StatusCode::NOT_FOUND, "/problems/web-not-found".to_string()),
+                None,
+                None
+            ),
+            "{path}"
+        );
+    }
+
+    let present: tender_api::OnchainPayment =
+        web.read(wallet, &session, &format!("/api/onchain-payments/{id}"))?;
+    assert_eq!(
+        (present.state, present.txid.as_deref()),
+        (tender_api::OnchainPaymentState::Confirming, Some(txid))
+    );
+    let path = format!("/api/onchain-payments/{new_id}");
+    let absent = web.send(wallet, Asked::new(Method::GET, &path, Some(&session.token)))?;
+    assert_eq!(
+        (absent.problem()?, absent.signed_by(&session.key)),
+        (
+            (StatusCode::NOT_FOUND, "/problems/not-found".to_string()),
+            true
+        )
+    );
+    Ok(())
+}
+
+/// Spec 01: with `--allow-send` a session sends on chain, overriding a refusal only by asking
+/// again, bumps the send's fee and sends everything.
+fn a_session_allowed_to_send_sends_on_chain(
+    project: &Project,
+    web: &Web,
+    wallet: &Wallet,
+    session: &Session,
+) -> Result<(), Box<dyn Error>> {
+    const AMOUNT_MSAT: u64 = 20_000_000;
+    let recipient = new_harness_address(project)?;
+    let mut events = web.subscribe(wallet, session)?;
+
+    let id = "72".repeat(32);
+    let path = format!("/onchain-payments/{id}");
+    let replacement = a_send_bid_below_the_estimate_is_bumped(
+        project,
+        web,
+        wallet,
+        session,
+        &mut events,
+        &id,
+        &recipient,
+        AMOUNT_MSAT,
+    )?;
+    let second_txid = a_duplicate_is_sent_only_when_asked(
+        web,
+        wallet,
+        session,
+        &mut events,
+        &path,
+        &recipient,
+        AMOUNT_MSAT,
+    )?;
+
+    project.mine(1)?;
+    lsp_at_tip(project)?;
+    wait_for_onchain_event(
+        &mut events,
+        wallet,
+        tender_api::EVENT_ONCHAIN_PAYMENT_CONFIRMED,
+        &path,
+    )?;
+    let confirmed: tender_api::OnchainPayment =
+        web.read(wallet, session, &format!("/api{path}"))?;
+    assert_eq!(
+        (confirmed.state, confirmed.txid.as_deref()),
+        (
+            tender_api::OnchainPaymentState::Confirmed,
+            Some(replacement.as_str())
+        )
+    );
+    assert!(!unconfirmed(project, &second_txid)?);
+    assert_eq!(
+        received_confirmed_btc(project, &recipient)?,
+        msat_to_btc(2 * AMOUNT_MSAT)?
+    );
+
+    a_session_sends_everything(project, web, wallet, session, &mut events)
+}
+
+/// Sends under `id` at 1 sat/vB, refused until it says `below_estimate`, then bumps it to
+/// 10 sat/vB and returns the replacement's txid.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one step of one scenario, over its fixtures"
+)]
+fn a_send_bid_below_the_estimate_is_bumped(
+    project: &Project,
+    web: &Web,
+    wallet: &Wallet,
+    session: &Session,
+    events: &mut EventStream,
+    id: &str,
+    recipient: &str,
+    amount_msat: u64,
+) -> Result<String, Box<dyn Error>> {
+    let path = format!("/onchain-payments/{id}");
+    let body = |below_estimate: bool| {
+        serde_json::json!({
+            "id": id,
+            "address": recipient,
+            "amount_msat": amount_msat.to_string(),
+            "fee_rate_sat_per_vb": 1,
+            "below_estimate": below_estimate,
+        })
+    };
+    let below = post_signed(web, wallet, session, "/api/onchain-payments", body(false))?;
+    assert_eq!(
+        below.problem()?,
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "/problems/fee-rate-below-estimate".to_string()
+        )
+    );
+    assert_eq!(
+        below
+            .json::<serde_json::Value>()?
+            .get("estimate_sat_per_vb")
+            .and_then(serde_json::Value::as_u64),
+        Some(5)
+    );
+    let (status, _, _) = wallet.api(Method::GET, &path, Bytes::new())?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let txid = sent_through_the_bridge(web, wallet, session, events, id, body(true))?;
+
+    let bumped = post_signed(
+        web,
+        wallet,
+        session,
+        &format!("/api{path}/bump"),
+        serde_json::json!({ "fee_rate_sat_per_vb": 10 }),
+    )?;
+    assert_eq!(
+        bumped.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bumped.body)
+    );
+    let replaced: tender_api::OnchainPayment = web.read(wallet, session, &format!("/api{path}"))?;
+    assert_eq!(
+        (replaced.state, replaced.fee_rate_sat_per_vb),
+        (tender_api::OnchainPaymentState::Confirming, 10)
+    );
+    let replacement = replaced.txid.ok_or("a bumped send without a txid")?;
+    assert_ne!(replacement, txid);
+    wait_for_tx_in_mempool(project, &replacement)?;
+    assert!(!raw_mempool(project)?.contains(&txid));
+    Ok(replacement)
+}
+
+/// A second send matching the open one at `path` is refused naming it, until a new id says
+/// `send_anyway`; returns that send's txid.
+fn a_duplicate_is_sent_only_when_asked(
+    web: &Web,
+    wallet: &Wallet,
+    session: &Session,
+    events: &mut EventStream,
+    path: &str,
+    recipient: &str,
+    amount_msat: u64,
+) -> Result<String, Box<dyn Error>> {
+    let body = |id: &str, send_anyway: bool| {
+        serde_json::json!({
+            "id": id,
+            "address": recipient,
+            "amount_msat": amount_msat.to_string(),
+            "send_anyway": send_anyway,
+        })
+    };
+    let refused = post_signed(
+        web,
+        wallet,
+        session,
+        "/api/onchain-payments",
+        body(&"73".repeat(32), false),
+    )?;
+    assert_eq!(
+        (refused.problem()?, refused.location.as_deref()),
+        (
+            (
+                StatusCode::CONFLICT,
+                tender_api::PROBLEM_ONCHAIN_PAYMENT_DUPLICATE.to_string()
+            ),
+            Some(format!("/api{path}").as_str())
+        )
+    );
+    let id = "74".repeat(32);
+    sent_through_the_bridge(web, wallet, session, events, &id, body(&id, true))
+}
+
+/// `all: true` leaves the wallet empty and the address with what the send says it paid.
+fn a_session_sends_everything(
+    project: &Project,
+    web: &Web,
+    wallet: &Wallet,
+    session: &Session,
+    events: &mut EventStream,
+) -> Result<(), Box<dyn Error>> {
+    let recipient = new_harness_address(project)?;
+    let id = "75".repeat(32);
+    let path = format!("/onchain-payments/{id}");
+    sent_through_the_bridge(
+        web,
+        wallet,
+        session,
+        events,
+        &id,
+        serde_json::json!({ "id": id, "address": recipient, "all": true }),
+    )?;
+    project.mine(1)?;
+    lsp_at_tip(project)?;
+    wait_for_onchain_event(
+        events,
+        wallet,
+        tender_api::EVENT_ONCHAIN_PAYMENT_CONFIRMED,
+        &path,
+    )?;
+    let swept: tender_api::OnchainPayment = web.read(wallet, session, &format!("/api{path}"))?;
+    assert_eq!(swept.state, tender_api::OnchainPaymentState::Confirmed);
+    let amount_msat = swept.amount_msat.ok_or("send all without an amount")?.0.0;
+    assert_eq!(
+        received_confirmed_btc(project, &recipient)?,
+        msat_to_btc(amount_msat)?
+    );
+    balance_once(wallet, 0, "everything sent", |b| {
+        b.spendable_msat.0.0 == 0 && b.pending.is_empty() && !b.uncounted
+    })?;
+    Ok(())
+}
+
+/// Makes the send `id` that `body` asks for through the bridge, answered `201` naming it, and
+/// returns its txid once `events` says it is confirming.
+fn sent_through_the_bridge(
+    web: &Web,
+    wallet: &Wallet,
+    session: &Session,
+    events: &mut EventStream,
+    id: &str,
+    body: serde_json::Value,
+) -> Result<String, Box<dyn Error>> {
+    let path = format!("/onchain-payments/{id}");
+    let made = post_signed(web, wallet, session, "/api/onchain-payments", body)?;
+    assert_eq!(
+        (made.status, made.location.as_deref()),
+        (StatusCode::CREATED, Some(format!("/api{path}").as_str())),
+        "{}",
+        String::from_utf8_lossy(&made.body)
+    );
+    wait_for_onchain_event(
+        events,
+        wallet,
+        tender_api::EVENT_ONCHAIN_PAYMENT_CONFIRMING,
+        &path,
+    )?;
+    let sent: tender_api::OnchainPayment = web.read(wallet, session, &format!("/api{path}"))?;
+    Ok(sent.txid.ok_or("a confirming send without a txid")?)
+}
+
 /// Spec 01: without `--allow-send` the three routes of a send are unserved, so the daemon never
 /// sees one.
 fn a_bridge_without_allow_send_forwards_no_send(
@@ -2978,8 +3320,25 @@ fn post_send(
     path: &str,
     invoice: &str,
 ) -> Result<Answered, Box<dyn Error>> {
+    post_signed(
+        web,
+        wallet,
+        session,
+        path,
+        serde_json::json!({ "bolt11": invoice }),
+    )
+}
+
+/// A `POST` of `body` to `path` under `session`, its answer signed.
+fn post_signed(
+    web: &Web,
+    wallet: &Wallet,
+    session: &Session,
+    path: &str,
+    body: serde_json::Value,
+) -> Result<Answered, Box<dyn Error>> {
     let mut asked = Asked::new(Method::POST, path, Some(&session.token));
-    asked.body = Some(serde_json::json!({ "bolt11": invoice }));
+    asked.body = Some(body);
     let answered = web.send(wallet, asked)?;
     if !answered.signed_by(&session.key) {
         return Err(format!("POST {path} answered {}, unsigned", answered.status).into());

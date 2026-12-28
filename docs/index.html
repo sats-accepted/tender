@@ -94,7 +94,7 @@ footer { margin-top: 3rem; font-size: .9rem; color: var(--muted); }
 <p class="lede">This page explains how Tender provides self-custodial Lightning for merchants with
 one channel and one balance. It covers the design, the reasons for it, and where Tender sits among
 Lightning wallets.</p>
-<p class="stamp">Checked against the code at <code class="commit" id="checked-against">c63f221</code>. The
+<p class="stamp">Checked against the code at <code class="commit" id="checked-against">c7c587e</code>. The
 <a href="../specs/00-overview.md">specs</a> hold the rules and their external evidence. This page is the map.</p>
 </header>
 
@@ -808,7 +808,13 @@ send uses, and does not send a probe. It does not check expiry or earlier sends.
 The send checks everything again and may pay another fee. <code>tenderd</code> serves them as
 <code>POST /payments/preflight</code> and <code>POST /payments/estimate-fee</code>, with the body
 of <code>POST /payments</code> (<code class="commit">f94d383</code>, <code class="commit">b3d78b4</code>;
-<a href="../specs/01-surfaces.md#invoices-and-sends">spec 01, Invoices and sends</a>).</p>
+<a href="../specs/01-surfaces.md#invoices-and-sends">spec 01, Invoices and sends</a>). For an
+on-chain send, <code>Wallet::preflight_onchain</code> (served as
+<code>POST /onchain-payments/preflight</code>, taking the body of <code>POST /onchain-payments</code>
+without <code>id</code>) runs the same checks read-only without taking the splice slot or writing
+state, and returns the source (<code>splice_out</code> or <code>direct</code>), resolved amount,
+estimated fee, fee rate, estimate, and any left-out coins (<code class="commit">72d1ef5</code>,
+<code class="commit">d92f89c</code>; <a href="../specs/03-balance.md#sends-on-chain">spec 03, Sends on chain</a>).</p>
 <p><strong>Sending on chain.</strong> <code>POST /onchain-payments</code> sends an amount or
 <code>all</code> to an address of the wallet's network under a client-chosen 64-hex
 <code>id</code>, with an optional whole sat/vB fee rate (requiring <code>below_estimate</code>
@@ -1173,6 +1179,9 @@ BOLT11 in a scanned text. Read the send, pending, succeeded or failed (with why)
 <tr><td><code>POST /payments/preflight</code>, <code>POST
 /payments/estimate-fee</code></td><td>Check a send and estimate its routing fee, without
 sending</td></tr>
+<tr><td><code>POST /onchain-payments/preflight</code></td><td>Check an on-chain send and return
+its source, resolved amount, estimated fee, and fee rate without sending
+(<code class="commit">d92f89c</code>)</td></tr>
 <tr><td><code>POST /onchain-payments</code>, <code>GET /onchain-payments/{id}</code>, <code>POST
 /onchain-payments/{id}/bump</code></td><td>Send an amount or <code>all</code> to an on-chain address
 (splice-out, or direct send when no channel exists) under a client <code>id</code>, with optional
@@ -1261,10 +1270,10 @@ another invoice that its text names stops there and names both
 is a client of the daemon's socket that serves a page of the wallet, and the part of the API the
 page uses, on <code>127.0.0.1</code> while the command runs. The daemon does not serve anything more
 or hold a credential. <code>tender web</code> forwards the calls for sending only with
-<code>--allow-send</code>: a Lightning send, with its preflight and fee estimate, an on-chain send
-and its fee bump. Without the flag, it reads and receives, and it still reads one on-chain send
-(<code>GET /api/onchain-payments/{id}</code>)
-(<code class="commit">ce8642e</code>, <code class="commit">4f67441</code>). Any local user can reach its
+<code>--allow-send</code>: a Lightning send, with its preflight and fee estimate, and an on-chain
+send, with its preflight and fee bump. Without the flag, it reads and receives, and it still reads
+one on-chain send (<code>GET /api/onchain-payments/{id}</code>)
+(<code class="commit">ce8642e</code>, <code class="commit">4f67441</code>, <code class="commit">d92f89c</code>). Any local user can reach its
 port, so every API request needs a credential of the run, starting from a code it prints, which the user enters on the page
 (<a href="#s-link">below</a>). It prints the page's address and the code on separate lines. It never
 puts a code in a URL, because a URL a user opens shows in the browser's command line and history.
@@ -1301,12 +1310,16 @@ links the payment, and does not offer a second press on that confirmation
 (<a href="../crates/web/page/src/send.ts"><code>send.ts</code></a>,
 <code class="commit">011b990</code>).</p>
 <p><strong>Sending on chain from the page.</strong> The form takes an address, an amount in whole
-sats or <code>Send all</code>, and an optional fee rate. A confirm step comes before the
-<code>POST</code>. The page makes the send's <code>id</code> once for that confirmation and never
-posts again by itself. The form has no checkbox for <code>below_estimate</code> or
-<code>send_anyway</code>. The page offers each one only after the refusal it answers, and keeps
-both once chosen. <code>send_anyway</code> takes one new <code>id</code>, which every later retry
-reuses.</p>
+sats or <code>Send all</code>, and an optional fee rate. Before Confirm, the page checks the form
+through <code>POST /api/onchain-payments/preflight</code> so Confirm shows the resolved amount,
+estimated fee, fee rate, and whether the channel or on-chain coins pay
+(<code class="commit">72d1ef5</code>, <code class="commit">d92f89c</code>, <code class="commit">475e324</code>).
+The page makes the send's <code>id</code> once for that confirmation and never posts again by
+itself. The form has no checkbox for <code>below_estimate</code> or <code>send_anyway</code>. The
+page offers each one only after the refusal it answers (on the form, bound to the checked request
+and cleared on edit, or on Confirm if state changed before <code>Send</code>), and keeps both once
+chosen. A <code>send_anyway</code> offered by the send itself, not the check, takes one new
+<code>id</code>, which every later retry reuses.</p>
 <p>The main risk is paying twice. After an answer that does not prove otherwise, the send may
 exist. The page then links it, retries only under the same <code>id</code>, and disables
 <code>Back</code> and the switch to <code>Lightning</code>. A later answer that says nothing about
@@ -1457,9 +1470,11 @@ stream open while the daemon goes on (<code class="commit">90707cc</code>); then
 second bridge given <code>--allow-send</code>, a send to the payer is checked, estimated and made
 once, settles for the fee estimated, shows in the activity feed, and a repeat is answered
 <code>409</code> with its path; a second web scenario, on a wallet without a channel, in which
-a bridge without the flag only reads an on-chain send, and one with it sends below the estimate
-once told to, bumps the fee, sends a duplicate once told to and sends everything
-(<code class="commit">1ad275c</code>); and on-chain sends: splice-out,
+a bridge without the flag only reads an on-chain send and refuses its preflight, and one with it
+preflights and sends below the estimate once told to, bumps the fee, sends a duplicate once told
+to, and sends everything, pinning preflight fees and resolved amounts to the recorded direct sends
+(<code class="commit">1ad275c</code>, <code class="commit">c7c587e</code>); and on-chain sends:
+splice-out (also pinning preflight fees and resolved amounts, <code class="commit">c7c587e</code>),
 <code>all</code>, direct send without a channel, LSP RBF bump, wallet <code>bump</code> of a low-bid
 send, refusals (including an unresolved force-close and an active splice), and idempotent retries
 across restarts (<code class="commit">dee368b</code>, <code class="commit">00b9cb7</code>,

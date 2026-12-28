@@ -2375,13 +2375,11 @@ impl KvStore {
             return Ok((send, view));
         }
         let strict = !matches!(observe, Observe::OutsideLoop);
-        let write_mode = match observe {
-            Observe::OutsideLoop | Observe::Seed if !view.is_open(&send) => {
-                OnchainSendWriteMode::UpdateExistingOnly
-            }
-            Observe::Collect(_) | Observe::OutsideLoop | Observe::Replay | Observe::Seed => {
-                OnchainSendWriteMode::Upsert
-            }
+        // A send that was already closed may have had its row folded into the checkpoint.
+        let write_mode = if was_negotiating || was_open || view.is_open(&send) {
+            OnchainSendWriteMode::Upsert
+        } else {
+            OnchainSendWriteMode::UpdateExistingOnly
         };
         record_send_activity(activity, held.id, &send, &view, write_mode, strict).await?;
         if let Some(op_id) = pending_direct_op
@@ -3687,9 +3685,14 @@ pub(crate) mod tests {
     use ldk_node::lightning_types::string::UntrustedString;
     use ldk_node::{NodeError, SpliceCandidate, SpliceDetails, SpliceOutput, UserChannelId};
     use proptest::prelude::*;
+    use tender_core::activity::{
+        ActivityId, ActivityKind, FINALIZATION_DEPTH, MaxActivityEntries, OnchainSendActivityStatus,
+    };
+    use tokio::runtime::Handle;
 
     use super::OnchainSendState as Shown;
     use super::*;
+    use crate::activity_store::{SettledReconcileResult, SettledReconcileSnapshot};
     use crate::kv::{Memory, SharedStore, kv_failing_reads};
     use crate::slot::SpliceSlot;
     use crate::splice_in::tests::usable_channel;
@@ -4760,6 +4763,119 @@ pub(crate) mod tests {
                     assert_eq!(read(&kv, ID), known);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_late_bump_failure_does_not_resurrect_a_folded_send() {
+        let (_, kv) = store();
+        let activity = ActivityStore::new(kv.clone());
+        let Recorded::Signed(mut signed) = versions(&[7]) else {
+            unreachable!("versions builds a signed record")
+        };
+        signed.bump_splices = vec![SECOND];
+        let sent = send_built(Recorded::Signed(signed));
+        let ldk = Ldk::with_rounds(&[confirmed(7, FINALIZATION_DEPTH)]);
+        let query = sent.query(ID);
+        let view = ldk.view(ID, &query, false).unwrap();
+        let snapshot = |secs: u64, balance: Msat| SettledReconcileSnapshot {
+            balance_uncounted: false,
+            has_blocking_pending_part: false,
+            has_negotiating_onchain_send: false,
+            has_pending_outbound_htlcs: false,
+            lightning_synced_secs: Some(secs),
+            now_secs: secs,
+            onchain_synced_secs: Some(secs),
+            settled_balance: balance,
+            wallet_started_at_secs: 50,
+        };
+        let row = ActivityId::OnchainSend(ID);
+        let balance = Msat(100_000_000);
+
+        block_on(async {
+            activity
+                .spawn_index_scan(&Handle::current())
+                .await
+                .unwrap()
+                .unwrap();
+            let held = kv.onchain_sends.lock(ID).await;
+            kv.write_onchain_send(&held, &sent).await.unwrap();
+            drop(held);
+            activity::record_onchain_send(
+                &activity,
+                ID,
+                &sent,
+                &view,
+                OnchainSendWriteMode::Upsert,
+                10,
+            )
+            .await
+            .unwrap();
+            for byte in 0..50_u8 {
+                activity::record_ln_receive(
+                    &activity,
+                    PaymentId([100 + byte; 32]),
+                    PaymentHash([150 + byte; 32]),
+                    1_000,
+                    Msat(0),
+                    20 + u64::from(byte),
+                )
+                .await
+                .unwrap();
+            }
+            activity
+                .run_checkpoint_step(MaxActivityEntries::new(50).unwrap(), 100)
+                .await
+                .unwrap();
+            assert_eq!(activity.read_entry(row).await.unwrap(), None);
+            let mut candidate = None;
+            for secs in [110, 111] {
+                activity
+                    .reconcile_settled_snapshot(snapshot(secs, balance), &mut candidate)
+                    .await
+                    .unwrap();
+            }
+
+            handle_event_with(&kv, &activity, &failed_event(SECOND), &ldk.oracle())
+                .await
+                .unwrap();
+
+            assert_eq!(activity.read_entry(row).await.unwrap(), None);
+            assert_eq!(
+                activity
+                    .reconcile_settled_snapshot(snapshot(112, balance), &mut candidate)
+                    .await
+                    .unwrap(),
+                SettledReconcileResult::Balanced
+            );
+        });
+    }
+
+    #[test]
+    fn a_send_whose_crash_lost_its_activity_row_gets_one_at_start() {
+        for (ldk, status) in [
+            (
+                Ldk::with_pending(&[FIRST]),
+                OnchainSendActivityStatus::Negotiating,
+            ),
+            (Ldk::default(), OnchainSendActivityStatus::Failed),
+        ] {
+            let (memory, kv) = store();
+            put(&memory, ID, encode(&send(Recorded::Negotiating)));
+
+            repair_by(&kv, &ldk).unwrap();
+
+            let activity = ActivityStore::new(kv.clone());
+            let entry = block_on(activity.read_entry(ActivityId::OnchainSend(ID)))
+                .unwrap()
+                .expect("the repair writes the missing row");
+            assert!(
+                matches!(
+                    entry.kind,
+                    ActivityKind::OnchainSend { status: found, .. } if found == status
+                ),
+                "{entry:?}"
+            );
         }
     }
 
@@ -6527,6 +6643,17 @@ pub(crate) mod tests {
 
         let memory = Arc::new(Memory::default());
         put(&memory, ID, encode(&send(Recorded::Negotiating)));
+        // The row `begin` writes, which a closed send is only ever updated in.
+        let healthy = KvStore::from_store(PaginatedKVStoreSyncWrapper(Arc::clone(&memory)));
+        block_on(activity::record_onchain_send(
+            &ActivityStore::new(healthy),
+            ID,
+            &send(Recorded::Negotiating),
+            &SendView::default(),
+            OnchainSendWriteMode::Upsert,
+            10,
+        ))
+        .unwrap();
         let kv = KvStore::from_store(PaginatedKVStoreSyncWrapper(Arc::new(FailActivity {
             memory,
         })));

@@ -1139,7 +1139,7 @@ splice events, on-chain sync details, claimed-payment deduplication, send reserv
 the reason on a send's record, lock-owner tracking, <code>splice_out_rounds</code>, and prepared
 direct sends and bumps. The evidence is in <a href="../specs/00-overview.md#external-evidence">spec 00,
 Evidence</a> and
-<a href="../specs/04-store.md#evidence">spec 04, Evidence</a>.</p>
+<a href="../specs/04-store.md#external-evidence">spec 04, Evidence</a>.</p>
 </div>
 
 <h3 id="api">The API and its event stream</h3>
@@ -1713,7 +1713,7 @@ old-blob/new-version substitution.
 <strong>Costs:</strong> on SQLite, it is an unproven assumption that a store serves only what
 survives a crash after a failed write. A store that breaks the assumption can leave a send pending
 forever or let a retry pay twice after a fail-stop
-(<a href="../specs/04-store.md#evidence">spec 04, Evidence</a>,
+(<a href="../specs/04-store.md#external-evidence">spec 04, Evidence</a>,
 <a href="../specs/01-surfaces.md#failure-modes">spec 01, Failure Modes</a>). Single-key atomicity
 requires fixed write order and exclusive startup repair between <code>open_invoices</code> and
 <code>invoices</code>. A stateless VSS host without a

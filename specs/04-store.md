@@ -2,20 +2,23 @@
 
 ## Motivation
 
-Tender's library runs on hosts with different storage environments: a daemon
-or desktop with a local disk, a mobile app with local storage and a remote
-backup, and an embedder on a microcontroller with no local filesystem and no
-SQLite build, keeping state only in a remote Versioned Storage Service (VSS).
+Tender's library runs on hosts with different storage environments:
+
+- a daemon or desktop with a local disk;
+- a mobile app with local storage and a remote backup;
+- an embedder on a microcontroller with no local filesystem and no SQLite build,
+  which keeps state only in a remote Versioned Storage Service (VSS).
+
 The library dictates no store. Each host chooses where its state lives and what
 that choice trades:
 
-- **Local (SQLite, or a host's own local store)**: no external server; losing
-  the disk loses channel state unless backed up (recovery from the mnemonic
-  alone is bounded by spec 02).
-- **VSS only (a stateless device, default VSS mode)**: state is encrypted
-  client-side and survives losing the device; every channel update waits on a
-  remote write, single-instance ownership is enforced server-side (spec 05),
-  and the VSS server is trusted for availability and freshness unless the host
+- **Local (SQLite, or a host's own local store).** No external server is needed.
+  Losing the disk loses channel state unless it is backed up. Recovery from the
+  mnemonic alone is bounded by spec 02.
+- **VSS only (a stateless device, default VSS mode).** The client encrypts
+  state, and the state survives the loss of the device. Every channel update
+  waits on a remote write. The server enforces single-instance ownership (spec
+  05). The VSS server is trusted for availability and freshness unless the host
   supplies an opt-in `FreshnessCell` (spec 06; spec 00, What the defaults
   trust).
 
@@ -24,59 +27,58 @@ The daemon offers SQLite (local, default) or VSS (remote).
 ### Choices and rejected alternatives
 
 **Wallet records in LDK Node's store, under primary namespace `tender`.** The
-wallet's own records (invoices, send failures, active splice-ins, sends on
-chain, activity entries and checkpoint metadata) live in the same
-`PaginatedKVStore` LDK Node uses, under primary namespace `tender`. One store
-covers the whole wallet: one backup boundary, one
-single-instance boundary, no `wallet.sqlite`, and no unconditional `rusqlite`
-in `tender-node`. This reverses two rejections from spec 01 (`7740303`):
+wallet's own records are invoices, send failures, active splice-ins, sends on
+chain, activity entries and checkpoint metadata. They live in the same
+`PaginatedKVStore` that LDK Node uses, under primary namespace `tender`. One
+store covers the whole wallet: one backup boundary, one single-instance
+boundary, no `wallet.sqlite`, and no unconditional `rusqlite` in `tender-node`.
+This reverses two rejections from spec 01 (`7740303`):
 
 - **Earlier rejection: wallet records in LDK Node's store.** Keeping
-  `wallet.sqlite` fails on hosts without a local filesystem or
-  `libsqlite3-sys` and splits backups and single-instance locking across two
-  backends.
+  `wallet.sqlite` fails on hosts without a local filesystem or `libsqlite3-sys`.
+  It also splits backups and single-instance locking across two backends.
 - **Earlier rejection: per-record files.** Every wallet record in spec 01 and
   spec 03 is small and keyed by one unique ID (`payment_hash`, `user_splice_id`
-  or client `id`), no domain change spans two records, and every API read is a
-  point lookup by ID. Single-key atomic writes on `KVStore`, a small active
-  `open_invoices` namespace, an authoritative O(1) `inbound_payments_by_hash`
-  index in LDK Node, and `PaginatedKVStore::list_paginated` replace SQLite
-  transactions and indexes.
+  or client `id`). No domain change spans two records, and every API read is a
+  point lookup by ID. SQLite transactions and indexes are replaced by four
+  things: single-key atomic writes on `KVStore`, a small active `open_invoices`
+  namespace, an authoritative O(1) `inbound_payments_by_hash` index in LDK Node,
+  and `PaginatedKVStore::list_paginated`.
 
 **Rejected: a local filesystem store (`FilesystemStoreV2`) in the daemon or
 library.**
-The daemon initially ran `FilesystemStoreV2` (`796c7dd`) only because LDK
-Node's SQLite store pinned `rusqlite <0.40` (under `RUSTSEC-2026-0459`, spec
-00, Evidence). LDK Node's move to `sqlite-thin` (`666399f`, Evidence) removed
-that constraint. `SqliteStore` is LDK Node's default (`Builder::build`), is
-exported publicly in `ldk_node::io`, keeps one database instead of one file per
-key, and serves `list_paginated` from a composite index in O(log N + page size)
-where `FilesystemStoreV2` walks the directory, `stat()`s every file and sorts
-in RAM per page (Evidence). LDK Node keeps `fs_store` `pub(crate)`, does not
-re-export `lightning_persister`, and exposes no `KVStore` handle from
-`Builder::build_with_fs_store` (Evidence), so `tender-node` carries no
-`storage-filesystem` feature or filesystem wrapper; an embedder wanting a
+The daemon initially ran `FilesystemStoreV2` (`796c7dd`) only because LDK Node's
+SQLite store pinned `rusqlite <0.40` (under `RUSTSEC-2026-0459`, spec 00,
+Evidence). LDK Node's move to `sqlite-thin` (`666399f`, Evidence) removed that
+constraint. `SqliteStore` is LDK Node's default (`Builder::build`) and is
+exported publicly in `ldk_node::io`. It keeps one database instead of one file
+per key. It serves `list_paginated` from a composite index in O(log N + page
+size), where `FilesystemStoreV2` walks the directory, `stat()`s every file and
+sorts in RAM for each page (Evidence). LDK Node keeps `fs_store` `pub(crate)`,
+does not re-export `lightning_persister`, and does not expose a `KVStore` handle
+from `Builder::build_with_fs_store` (Evidence). So `tender-node` has no
+`storage-filesystem` feature or filesystem wrapper. An embedder that wants a
 filesystem store passes its own `PaginatedKVStore` to
 `Wallet::start_with_store`.
 
 **Rejected: `DELETE` + `FULL` (default) or `DELETE` + `EXTRA` for SQLite.**
 LDK Node's `SqliteStore` at `cc477bc` inherits SQLite's `DELETE` + `FULL`
-defaults (Evidence). Under `DELETE` + `FULL`, SQLite skips syncing the parent
-directory after unlinking the rollback journal, so power loss after commit can
-roll back the last committed `ChannelMonitor` update (Evidence). `DELETE` +
-`EXTRA` syncs journal, database and directory on every commit (three syncs per
-write). `WAL` + `FULL` is ACID and durable across power loss with one WAL sync
-per commit (Evidence) and fails closed on network filesystems where WAL is
-unsupported.
+defaults (Evidence). Under `DELETE` + `FULL`, SQLite does not sync the parent
+directory after it unlinks the rollback journal. Power loss after a commit can
+therefore roll back the last committed `ChannelMonitor` update (Evidence).
+`DELETE` + `EXTRA` syncs journal, database and directory on every commit (three
+syncs per write). `WAL` + `FULL` is ACID and durable across power loss with one
+WAL sync per commit (Evidence). It also fails closed on network filesystems
+where WAL is unsupported.
 
-**Rejected: a wallet-owned store trait with SQLite and KV adapters.** Keeping a
-SQLite adapter beside LDK Node's `SqliteStore` or `VssStore` would keep
-`wallet.sqlite` and `rusqlite` in the daemon and duplicate migrations, backup
+**Rejected: a wallet-owned store trait with SQLite and KV adapters.** A SQLite
+adapter beside LDK Node's `SqliteStore` or `VssStore` would keep `wallet.sqlite`
+and `rusqlite` in the daemon. It would also duplicate migrations, backup
 boundaries and tests.
 
-**Rejected: the system's SQLite.** Carried from spec 01 (`7740303`). Host
-SQLite sits outside `Cargo.lock` and supply-chain audit; `storage-sqlite`
-bundles SQLite via LDK Node's `storage-sqlite-bundled` (Evidence).
+**Rejected: the system's SQLite.** Carried from spec 01 (`7740303`). Host SQLite
+sits outside `Cargo.lock` and supply-chain audit. `storage-sqlite` bundles
+SQLite via LDK Node's `storage-sqlite-bundled` (Evidence).
 
 **Rejected: requiring multi-key transactions in the `KVStore` contract.**
 Neither `KVStore` nor `FilesystemStoreV2` exposes multi-key transactions
@@ -85,86 +87,93 @@ transition (including `open_invoices` beside `invoices`) holds without backend
 batching.
 
 **Rejected: scanning every historical invoice on start, or every LDK payment on
-an invoice read.** Reading all `invoices` on start or scanning all pages of
-`Node::list_payments` on `GET /invoices/{payment_hash}` costs O(total history)
-reads. Keeping active deadlines in `open_invoices` and adding an authoritative
-O(1) `inbound_payments_by_hash` index in LDK Node keeps startup O(open
-invoices) and every invoice read and expiry check O(1).
+an invoice read.** Reading all `invoices` on start, or scanning all pages of
+`Node::list_payments` on `GET /invoices/{payment_hash}`, costs O(total history)
+reads. Tender keeps active deadlines in `open_invoices`, and LDK Node gets an
+authoritative O(1) `inbound_payments_by_hash` index. Together they keep startup
+O(open invoices), and every invoice read and expiry check O(1).
 
 **Rejected: manual claim (`manually_handle_unknown_bolt11_payments` +
-`claim_for_id`).** `claim_for_id` and `fail_for_id` look up `payment_id` in
-`payment_store` and then act on `ChannelManager` by `payment_hash` only, so a
-stale replay of a timed-out attempt can claim or fail a later retry on the same
-hash (Evidence). Resolving a stuck `Claiming` record (since `claim_funds`
-returns `()` and `HTLCHandlingFailed` leaves `payment_store` `Pending`) still
-requires the same authoritative LDK check anyway,
-`receive_via_jit_channel_with_offer` takes no caller `payment_hash`, and
-inbound claims (plus LSPS2 zero-conf funding transaction broadcast, Evidence)
-become gated on Tender's event loop running continuously.
+`claim_for_id`).** There are four reasons:
+
+- `claim_for_id` and `fail_for_id` look up `payment_id` in `payment_store` and
+  then act on `ChannelManager` by `payment_hash` only. A stale replay of a
+  timed-out attempt can therefore claim or fail a later retry on the same hash
+  (Evidence).
+- Resolving a stuck `Claiming` record still requires the same authoritative LDK
+  check anyway, because `claim_funds` returns `()` and `HTLCHandlingFailed`
+  leaves `payment_store` `Pending`.
+- `receive_via_jit_channel_with_offer` does not take a caller `payment_hash`.
+- Inbound claims (plus LSPS2 zero-conf funding transaction broadcast, Evidence)
+  become gated on Tender's event loop running continuously.
 
 **Rejected: multiple top-level primary namespaces, or the empty primary
 namespace.** One primary namespace, `tender`, follows `KVStore`'s guidance
-(Evidence), minimizes collision surface with upstream LDK, and groups wallet
+(Evidence), minimizes the collision surface with upstream LDK, and groups wallet
 keys cleanly in `MigratableKVStore::list_all_keys`.
 
 **Rejected: migrating existing `wallet.sqlite` or `fs_store/` data.** Only
-regtest and signet data dirs exist (spec 00), and carrying a migrator would
-keep `rusqlite` in `tender-node` only for test-network records. Existing
-`wallet.sqlite` files are ignored (following `7740303`'s no-migration
-precedent for earlier test-network records); `store.mode` binding and
-`StartError::LegacyStore` prevent silently opening an empty store beside
-existing state (which would trigger an LSP force-close, spec 02).
+regtest and signet data dirs exist (spec 00). A migrator would keep `rusqlite`
+in `tender-node` only for test-network records. Existing `wallet.sqlite` files
+are ignored, following the no-migration precedent that `7740303` set for earlier
+test-network records. `store.mode` binding and `StartError::LegacyStore` prevent
+silently opening an empty store beside existing state, which would trigger an
+LSP force-close (spec 02).
 
 ## Behavior
 
 ### Choosing a store
 
-- `tender-node` compiles no store unconditionally; Cargo features forward LDK
-  Node's store features: `storage-sqlite` (default, bundled via
+- `tender-node` does not compile any store unconditionally. Cargo features
+  forward LDK Node's store features: `storage-sqlite` (default, bundled via
   `storage-sqlite-bundled`) and `storage-vss`.
-- `Wallet::start_with_store` takes an owned, move-only `S: PaginatedKVStore +
-  Send + Sync + 'static` (one exclusive session, never a cloned `Arc` shared
-  across starts) and an explicit `LogSink` (`Facade`, `Custom(Arc<dyn
-  LogWriter>)`, or `File { path, max_level }`). It wraps `S` internally once
-  for LDK Node and `tender`, never falls back to
-  `<storage_dir_path>/ldk_node.log` (Evidence), and takes and opens no data dir,
-  lock file or SQLite database.
+- `Wallet::start_with_store` takes two arguments:
+  - an owned, move-only `S: PaginatedKVStore + Send + Sync + 'static`. It is one
+    exclusive session, never a cloned `Arc` shared across starts.
+  - an explicit `LogSink` (`Facade`, `Custom(Arc<dyn LogWriter>)`, or `File {
+    path, max_level }`).
+
+  It wraps `S` internally once for LDK Node and `tender`. It never falls back to
+  `<storage_dir_path>/ldk_node.log` (Evidence), and it does not take or open any
+  data dir, lock file or SQLite database.
 - `Wallet::start` (behind `storage-sqlite`, default) takes the `DataDir`
-  alongside `Settings` and opens `SqliteStore` in `<data_dir>/<network>/`
-  (spec 01, The data dir):
-  - enforces mode `0700` on `<data_dir>/<network>/`, acquires `wallet.lock`,
-    and checks `store.mode` before opening any store file;
-  - refuses with `StartError::LegacyStore` (naming both paths and telling the
+  alongside `Settings` and opens `SqliteStore` in `<data_dir>/<network>/` (spec
+  01, The data dir):
+  - it enforces mode `0700` on `<data_dir>/<network>/`, acquires `wallet.lock`,
+    and checks `store.mode` before it opens any store file;
+  - it refuses with `StartError::LegacyStore` (naming both paths and telling the
     user to move `fs_store/` aside) if `fs_store/` exists without
     `ldk_node_data.sqlite`;
-  - writes `store.mode` (`sqlite`, `initializing`) when absent, tightens
-    `ldk_node_data.sqlite` and any `-journal`, `-wal` or `-shm` sidecars to
-    mode `0600` (`StartError::NodeStoreMode`), opens `SqliteStore`, checks or
-    initializes `tender / "" / schema_version`, and promotes `store.mode` to
-    `ready`;
-  - defaults the log sink to `<data_dir>/<network>/ldk_node.log`.
-- **SQLite durability pragmas**: `SqliteStore` (LDK Node fork) sets `PRAGMA
-  journal_mode = WAL` and `PRAGMA synchronous = FULL` on open, reads back both
-  effective pragmas, and refuses to open if effective `journal_mode` is not
-  `wal` or effective `synchronous` is below `FULL` (`2`).
-- **Lazy removals on SQLite** (LDK Node fork): a `lazy: true` removal joins a
-  queue, and a background task deletes all that wait in one transaction. A
-  batch that fails is rolled back, logged and dropped. Removals still waiting
-  when the store is dropped or the process ends are lost, which leaves stale
-  keys behind and costs space (Evidence).
+  - it then does these steps in order:
+    1. writes `store.mode` (`sqlite`, `initializing`) when absent;
+    2. tightens `ldk_node_data.sqlite` and any `-journal`, `-wal` or `-shm`
+       sidecars to mode `0600` (`StartError::NodeStoreMode`);
+    3. opens `SqliteStore`;
+    4. checks or initializes `tender / "" / schema_version`;
+    5. promotes `store.mode` to `ready`;
+  - it defaults the log sink to `<data_dir>/<network>/ldk_node.log`.
+- **SQLite durability pragmas.** `SqliteStore` (LDK Node fork) sets `PRAGMA
+  journal_mode = WAL` and `PRAGMA synchronous = FULL` on open and reads back
+  both effective pragmas. It refuses to open if the effective `journal_mode` is
+  not `wal` or the effective `synchronous` is below `FULL` (`2`).
+- **Lazy removals on SQLite** (LDK Node fork). A `lazy: true` removal joins a
+  queue, and a background task deletes all waiting removals in one transaction.
+  A batch that fails is rolled back, logged and dropped. Removals still waiting
+  when the store is dropped or the process ends are lost. Losing them leaves
+  stale keys behind and costs space (Evidence).
 - **The data dir is on a local disk.** SQLite does not support `WAL` over a
   network filesystem, and its locking over NFS is unreliable (Failure Modes,
   Evidence).
-- **Daemon options**: `tenderd` selects SQLite (default) or VSS via flags /
+- **Daemon options.** `tenderd` selects SQLite (default) or VSS via flags or
   environment variables (`--vss-url`, `--init-vss`, `--vss-lease-policy`,
   `--force-takeover <epoch>` in spec 05; `--reset-freshness-cell` in spec 06).
-- **Local store binding (`store.mode`) and cross-backend serialization**:
-  every data-dir start (`Wallet::start` and `tenderd` with VSS) acquires
-  `<data_dir>/<network>/wallet.lock` first, serializing SQLite and VSS starts
-  on that directory. Under that lock, `store.mode` (mode `0600`, written
-  atomically via temp file, `sync_all`, rename and dir sync) holds state
-  (`initializing` or `ready`) and backend identity (`sqlite`, or `vss` with
-  canonical URL and derived `store_id`):
+- **Local store binding (`store.mode`) and cross-backend serialization.** Every
+  data-dir start (`Wallet::start`, and `tenderd` with VSS) first acquires
+  `<data_dir>/<network>/wallet.lock`, which serializes SQLite and VSS starts on
+  that directory. Under that lock, `store.mode` holds the state (`initializing`
+  or `ready`) and the backend identity (`sqlite`, or `vss` with canonical URL
+  and derived `store_id`). It has mode `0600` and is written atomically via temp
+  file, `sync_all`, rename and dir sync. These rules apply:
   - if `store.mode` disagrees with the configured backend, VSS URL or
     `store_id`, start is refused naming both;
   - if `store.mode` is `ready` for `sqlite` and `ldk_node_data.sqlite` or its
@@ -174,24 +183,26 @@ existing state (which would trigger an LSP force-close, spec 02).
     initialization and promotes `store.mode` to `ready` once
     `vss_schema_version` (on VSS) and `tender / "" / schema_version` are
     durable;
-  - if `store.mode` is absent and VSS is configured while
-    `ldk_node_data.sqlite` or `fs_store/` exists, start is refused naming the
-    existing local store;
+  - if `store.mode` is absent and VSS is configured while `ldk_node_data.sqlite`
+    or `fs_store/` exists, start is refused naming the existing local store;
   - on a first VSS start with `store.mode` absent, `store.mode` (`vss`,
-    `initializing`) is written only after `AcquireLease` succeeds (spec 05), so
-    a mistyped URL or refused lease leaves `store.mode` absent and releases
-    `wallet.lock`.
-- **Local backups**: for SQLite (`WAL` + `FULL`), a consistent backup copies
-  `ldk_node_data.sqlite` only after a clean stop with no `-wal` or `-journal`
-  file present, or uses SQLite's Online Backup API or `VACUUM INTO`. Never
-  copy `ldk_node_data.sqlite` while the node runs or a `-wal` file exists.
-  Restoring any historical backup over an active channel is forbidden unless
-  verified to be the exact latest persisted state (spec 06).
+    `initializing`) is written only after `AcquireLease` succeeds (spec 05). A
+    mistyped URL or refused lease therefore leaves `store.mode` absent and
+    releases `wallet.lock`.
+- **Local backups.** For SQLite (`WAL` + `FULL`), a consistent backup does one
+  of these:
+  - copies `ldk_node_data.sqlite`, only after a clean stop with no `-wal` or
+    `-journal` file present;
+  - uses SQLite's Online Backup API or `VACUUM INTO`.
+
+  Never copy `ldk_node_data.sqlite` while the node runs or while a `-wal` file
+  exists. Restoring any historical backup over an active channel is forbidden
+  unless it is verified to be the exact latest persisted state (spec 06).
 
 ### Key layout and schema versioning
 
-- Every wallet record lives under primary namespace `tender`, conforming to
-  `KVSTORE_NAMESPACE_KEY_ALPHABET` (max 120 bytes; Evidence), with a leading
+- Every wallet record lives under primary namespace `tender`, conforms to
+  `KVSTORE_NAMESPACE_KEY_ALPHABET` (max 120 bytes; Evidence), and has a leading
   1-byte format version. Each namespace has its own:
 
   | Secondary namespace | Key | Value | Lifetime |
@@ -209,280 +220,305 @@ existing state (which would trigger an LSP force-close, spec 02).
 
 - At start, under exclusive store ownership and before `Node::start`, startup
   reads `tender / "" / migration` and `tender / "" / schema_version`:
-  - undecodable `migration`, or `migration.to_version > KNOWN`: refuse start
-    naming marker and versions;
-  - present `schema_version`: refuse if undecodable, wrong network, or `found >
-    KNOWN`; otherwise finish any in-progress `migration(from, to)` (`to <=
-    KNOWN`) idempotently (checking each record's version byte), write
-    `schema_version(to, network)`, and remove `migration`, then advance
-    sequentially one version at a time (writing `migration(current, next)`
-    before mutating records, transforming idempotently, writing
-    `schema_version(next, network)`, and removing `migration`; adding an empty
-    secondary namespace writes only `schema_version`);
-  - missing `schema_version`:
+  - if `migration` is undecodable, or `migration.to_version > KNOWN`, refuse
+    start naming the marker and versions;
+  - if `schema_version` is present:
+    - refuse if it is undecodable, names the wrong network, or has `found >
+      KNOWN`;
+    - otherwise, finish any in-progress `migration(from, to)` (`to <= KNOWN`)
+      idempotently (checking each record's version byte), write
+      `schema_version(to, network)`, and remove `migration`;
+    - then advance sequentially one version at a time: write `migration(current,
+      next)` before mutating records, transform idempotently, write
+      `schema_version(next, network)`, and remove `migration`. Adding an empty
+      secondary namespace writes only `schema_version`;
+  - if `schema_version` is missing:
     - if `migration` or any known secondary namespace under `tender` is
-      non-empty: refuse start naming the unexpected data;
+      non-empty, refuse start naming the unexpected data;
     - **detectable `tender`-wipe guard**: if `store.mode` is `ready` or any LDK
       Node namespace (`manager`, `bdk_wallet`, `payments`, etc.) is non-empty,
-      refuse start (`TenderNamespaceMissing`) rather than creating an empty
-      `tender` namespace; resuming requires an explicit recovery action
-      acknowledging loss of the `onchain_payments` idempotency ledger (spec 03,
-      Failure Modes). (A crash after `vss_schema_version` on first init while
-      `store.mode` is `initializing` and no LDK state exists resumes cleanly;
-      wiped VSS keys on an initialized store are caught earlier by
-      `MissingInitializedState`, spec 05);
-    - otherwise (genuinely fresh store): write `tender / "" / schema_version`
-      (`5`, `network`).
-- Any wallet record with version byte `0`, malformed bytes, trailing bytes, or
-  version byte greater than known is undecodable: reading that resource answers
-  `500` naming record and version (and a collection read carries that `500` in
-  the entry's `problem` while serving the rest of the page); startup repair and
-  event handling never overwrite or delete it. In `tender / activity`, passing
-  over a corrupt row also marks `corrupt_rows_present` so reconciliation
-  suspends rather than booking spurious drift. A corrupt or `InvalidData`
-  `tender / activity_meta / checkpoint` is never overwritten: activity row
-  writes pass over checkpoint updates and mark `corrupt_rows_present` (keeping
-  reconciliation and checkpointing suspended while keeping the event loop alive
-  for payments), checkpoint and resume operations fail with `CorruptMeta`, and
-  paginated reads fail the page with `CorruptMeta`. Keys in `tender / invoices`
-  are never removed.
-- `schema_version` moves when an older build would act wrongly on the store.
-  A record's version byte covers the rest: a change an older build can pass
-  over, at a cost named in Failure Modes, raises that namespace's version
-  and leaves `schema_version`, so the older build still opens the store.
-- Schema 2 adds `onchain_payments`. A build on schema 1 would act wrongly on
-  a store that holds a send: it acknowledges the send's `SpliceNegotiated`
-  without recording it. Once that splice locks, LDK no longer lists it, so
-  the next newer build would mark a paid send `interrupted`, and a retry
-  would pay it again. The step from 1 to 2 changes no record, so it writes
-  only `schema_version`.
-- Schema 3 adds version `2` `onchain_payments` records carrying direct-send
-  attempts (`kind = 2`, 4-byte `version`) and `next_direct_version`. A build
-  on schema 2 cannot decode a version `2` record and passes over it,
-  acknowledging events without updating it. Existing version `1` records
-  remain readable as splice-out attempts with `next_direct_version = 0`, so
-  the step from 2 to 3 changes no record and writes only `schema_version`.
-- Schema 4 adds version `3` `onchain_payments` records carrying bump metadata
-  (`bump_splices`, `pending_direct_bump`, and `latest_direct_bump`) inside the
-  `signed` variant so `negotiating` and `failed` cannot represent bump state.
-  A build on schema 3 cannot decode a version `3` record and passes over it,
-  acknowledging events without updating it. Existing version `1` and `2`
-  records remain readable with empty bump metadata, so the step from 3 to 4
+      refuse start (`TenderNamespaceMissing`) rather than create an empty
+      `tender` namespace. Resuming requires an explicit recovery action that
+      acknowledges loss of the `onchain_payments` idempotency ledger (spec 03,
+      Failure Modes). A crash after `vss_schema_version` on first init, while
+      `store.mode` is `initializing` and no LDK state exists, resumes cleanly.
+      `MissingInitializedState` (spec 05) catches wiped VSS keys on an
+      initialized store earlier;
+    - otherwise the store is genuinely fresh: write `tender / "" /
+      schema_version` (`5`, `network`).
+- A wallet record is undecodable if it has version byte `0`, malformed bytes,
+  trailing bytes, or a version byte greater than known. Reading that resource
+  answers `500` naming the record and version. A collection read carries that
+  `500` in the entry's `problem` and serves the rest of the page. Startup repair
+  and event handling never overwrite or delete the record.
+  - In `tender / activity`, passing over a corrupt row also marks
+    `corrupt_rows_present`, so reconciliation suspends instead of booking
+    spurious drift.
+  - A corrupt or `InvalidData` `tender / activity_meta / checkpoint` is never
+    overwritten. Activity row writes pass over checkpoint updates and mark
+    `corrupt_rows_present`. That keeps reconciliation and checkpointing
+    suspended and keeps the event loop alive for payments. Checkpoint and resume
+    operations fail with `CorruptMeta`, and paginated reads fail the page with
+    `CorruptMeta`.
+  - Keys in `tender / invoices` are never removed.
+- `schema_version` moves when an older build would act wrongly on the store. A
+  record's version byte covers the other changes. A change that an older build
+  can pass over, at a cost named in Failure Modes, raises that namespace's
+  version and leaves `schema_version`, so the older build still opens the store.
+- Schema 2 adds `onchain_payments`. A build on schema 1 would act wrongly on a
+  store that holds a send: it acknowledges the send's `SpliceNegotiated` without
+  recording it. Once that splice locks, LDK no longer lists it, so the next
+  newer build would mark a paid send `interrupted`, and a retry would pay it
+  again. The step from 1 to 2 changes no record, so it writes only
+  `schema_version`.
+- Schema 3 adds version `2` `onchain_payments` records that carry direct-send
+  attempts (`kind = 2`, 4-byte `version`) and `next_direct_version`. A build on
+  schema 2 cannot decode a version `2` record and passes over it, acknowledging
+  events without updating it. Existing version `1` records remain readable as
+  splice-out attempts with `next_direct_version = 0`, so the step from 2 to 3
   changes no record and writes only `schema_version`.
-- Schema 5 adds `tender / activity` and `tender / activity_meta` for the
-  unified activity feed and its two-phase checkpoint state. A build on schema
-  4 would ignore activity writes and acknowledge events without updating the
-  feed or checkpoint, leaving history out of sync. Upgrading from 4 to 5
-  changes no existing record and writes only `schema_version`; both new
-  namespaces start empty with `opening_balance` unset so the first settled
-  snapshot records the baseline.
-- A change to the format of an `onchain_payments` record moves
-  `schema_version` too, for the same reason: an older build passes over a
-  record it cannot read, and acknowledges that send's events without
-  recording them. A new failure reason code is such a change, as an older
-  build cannot decode it.
+- Schema 4 adds version `3` `onchain_payments` records that carry bump metadata
+  (`bump_splices`, `pending_direct_bump`, and `latest_direct_bump`) inside the
+  `signed` variant, so `negotiating` and `failed` cannot represent bump state. A
+  build on schema 3 cannot decode a version `3` record and passes over it,
+  acknowledging events without updating it. Existing version `1` and `2` records
+  remain readable with empty bump metadata, so the step from 3 to 4 changes no
+  record and writes only `schema_version`.
+- Schema 5 adds `tender / activity` and `tender / activity_meta` for the unified
+  activity feed and its two-phase checkpoint state. A build on schema 4 would
+  ignore activity writes and acknowledge events without updating the feed or
+  checkpoint, which leaves history out of sync. Upgrading from 4 to 5 changes no
+  existing record and writes only `schema_version`. Both new namespaces start
+  empty with `opening_balance` unset, so the first settled snapshot records the
+  baseline.
+- A change to the format of an `onchain_payments` record moves `schema_version`
+  too, for the same reason: an older build passes over a record it cannot read,
+  and acknowledges that send's events without recording them. A new failure
+  reason code is such a change, because an older build cannot decode it.
 - Leftover `wallet.sqlite` files are neither read nor migrated.
 
 ### Atomicity, startup repair and crash recovery
 
 - Every mutation to `sends`, `splice_ins`, `onchain_payments`, or an invoice's
   failure reason is a single atomic `KVStore::write` or `KVStore::remove`.
-  Pre-LDK persistence, per-`id` serialization, and direct-send/splice-out state
-  transitions follow spec 03, Records and restarts.
-- **Creating an invoice**: write `open_invoices/<h>` first, then `invoices/<h>`;
-  return the invoice only after `invoices/<h>` succeeds. A crash between them
-  leaves an orphan `open_invoices/<h>` removed by startup repair on
-  authoritative `NotFound` from `invoices/<h>`; a crash after both leaves an
-  unseen open invoice that expires normally.
-- **Recording a received payment**: on `PaymentReceived`, update `invoices/<h>`
-  (clearing failure) first, then remove `open_invoices/<h>`. A crash between
-  them is healed by startup repair via `Node::inbound_payment_by_hash`.
-- **Expiring open invoices (three-phase batch)**: for `due` invoices past
+  Persistence before LDK calls, per-`id` serialization, and direct-send and
+  splice-out state transitions follow spec 03, Records and restarts.
+- **Creating an invoice.** Write `open_invoices/<h>` first, then `invoices/<h>`.
+  Return the invoice only after the `invoices/<h>` write succeeds. A crash
+  between them leaves an orphan `open_invoices/<h>`, which startup repair
+  removes on an authoritative `NotFound` from `invoices/<h>`. A crash after both
+  leaves an unseen open invoice that expires normally.
+- **Recording a received payment.** On `PaymentReceived`, update `invoices/<h>`
+  (clearing failure) first, then remove `open_invoices/<h>`. Startup repair
+  heals a crash between them via `Node::inbound_payment_by_hash`.
+- **Expiring open invoices (three-phase batch).** For `due` invoices past their
   deadline:
-  1. **Read-only evaluation**: for each `payment_hash` in `due`, read
-     `invoices/<h>` and query `Node::inbound_payment_by_hash(&payment_hash)`
-     (serialized with `PaymentClaimed`, no `list_payments` scan) plus wall
-     clock to classify:
-     - `Claimed` -> remove `open_invoices/<h>` in Phase 2, emit nothing;
-     - `Missing` (authoritative `NotFound` on `invoices/<h>`) -> remove
-       `open_invoices/<h>` in Phase 2, emit nothing;
-     - `Expired` (authoritative `None` and `now > deadline`) -> remove
-       `open_invoices/<h>` in Phase 2, emit `InvoiceExpired` in Phase 3;
-     - `Open(deadline)` (`None` and clock stepped back `now <= deadline`, or
-       `ClaimInProgress`, re-armed at `max(deadline, now + WAKE_CAP)`) ->
-       keep `open_invoices/<h>`, re-add `deadline` to memory in Phase 3 (so
-       every decodable `open_invoices` entry stays in the in-memory deadline
-       set while the node runs and still expires if a claim later fails back);
-     - `Skip` (undecodable `invoices/<h>`) -> keep `open_invoices/<h>`
-       untouched.
+  1. **Read-only evaluation.** For each `payment_hash` in `due`, read
+     `invoices/<h>`, query `Node::inbound_payment_by_hash(&payment_hash)`
+     (serialized with `PaymentClaimed`, with no `list_payments` scan), and use
+     the wall clock to classify the invoice:
+     - `Claimed`: remove `open_invoices/<h>` in Phase 2 and emit nothing.
+     - `Missing` (authoritative `NotFound` on `invoices/<h>`): remove
+       `open_invoices/<h>` in Phase 2 and emit nothing.
+     - `Expired` (authoritative `None` and `now > deadline`): remove
+       `open_invoices/<h>` in Phase 2 and emit `InvoiceExpired` in Phase 3.
+     - `Open(deadline)`: the lookup returned either `None` with the clock
+       stepped back (`now <= deadline`), or `ClaimInProgress`, which re-arms at
+       `max(deadline, now + WAKE_CAP)`. Keep `open_invoices/<h>` and re-add
+       `deadline` to memory in Phase 3. This way every decodable `open_invoices`
+       entry stays in the in-memory deadline set while the node runs, and it
+       still expires if a claim later fails back.
+     - `Skip` (undecodable `invoices/<h>`): keep `open_invoices/<h>` untouched.
+
      On any read or lookup error, remove zero keys, emit zero `InvoiceExpired`,
      and stop the event loop with `Unhandled::Expiry` naming the unresolved
-     `payment_hashes` (or `Unhandled::ExpiryUnfinished` naming the full `due`
-     slice on task join failure).
-  2. **Index removal**: remove `open_invoices/<h>` only for `Claimed`,
-     `Missing` and `Expired`. On mid-batch removal error, stop immediately with
-     `Unhandled::Expiry` naming the unresolved `payment_hashes` (`/events`
-     `503`) and emit zero `InvoiceExpired`.
-  3. **Event emission**: once all Phase 2 removals succeed, emit
+     `payment_hashes`. On a task join failure, stop it with
+     `Unhandled::ExpiryUnfinished` naming the full `due` slice.
+  2. **Index removal.** Remove `open_invoices/<h>` only for `Claimed`, `Missing`
+     and `Expired`. On a removal error in the middle of the batch, stop
+     immediately with `Unhandled::Expiry` naming the unresolved `payment_hashes`
+     (`/events` `503`) and emit zero `InvoiceExpired`.
+  3. **Event emission.** Once all Phase 2 removals succeed, emit
      `InvoiceExpired` for each `Expired` item and re-add `Open(deadline)` items
      to memory.
-  After a mid-Phase-2 error or crash, already-removed `Claimed`/`Expired` items
-  still read `paid`/`expired` from permanent `invoices/<h>` and
-  `inbound_payment_by_hash`, remaining entries are re-evaluated on the next
-  startup repair below, and live `/events` clients re-read state on stream end
-  (spec 01, Invoices and sends).
-- **Exclusive startup repair**: schema check/migration, replaying queued LDK
-  events, `open_invoices` repair and deadline load, and
-  `splice_ins`/`onchain_payments` reconciliation complete before `Wallet::start`
-  or `Wallet::start_with_store` returns a live `Wallet`. On every startup,
-  `open_invoices` repair lists only `tender / open_invoices`, reads only the
-  referenced `tender / invoices/<h>` keys (never scanning all historical
-  `invoices` or rebuilding a cache via `list_payments`), and queries
+
+  After an error or crash in the middle of Phase 2:
+  - `Claimed` and `Expired` items that were already removed still read `paid` or
+    `expired` from the permanent `invoices/<h>` and `inbound_payment_by_hash`;
+  - the next startup repair (below) re-evaluates the remaining entries;
+  - live `/events` clients re-read state when the stream ends (spec 01, Invoices
+    and sends).
+- **Exclusive startup repair.** These steps complete before `Wallet::start` or
+  `Wallet::start_with_store` returns a live `Wallet`: schema check and
+  migration, replay of queued LDK events, `open_invoices` repair and deadline
+  load, and `splice_ins` and `onchain_payments` reconciliation. On every
+  startup, `open_invoices` repair lists only `tender / open_invoices`, reads
+  only the referenced `tender / invoices/<h>` keys (it never scans all
+  historical `invoices` or rebuilds a cache via `list_payments`), and queries
   `Node::inbound_payment_by_hash`:
-  - remove `open_invoices/<h>` (with no event raised, spec 01) only on
-    authoritative `ErrorKind::NotFound` from `invoices/<h>`, `Claimed`, or
-    authoritative `None` with `now > deadline`;
-  - retain `open_invoices/<h>` untouched when `invoices/<h>` fails to decode
-    (passing over it so reads report `500`), when `inbound_payment_by_hash`
-    reports `ClaimInProgress` (requeuing its `deadline` into the in-memory
-    deadline set so expiry stays tracked if the claim fails back), or when
-    unclaimed with `now <= deadline` (requeuing its `deadline` into the
-    in-memory deadline set);
-  - on any backend or transport error, fail startup rather than dropping index
+  - remove `open_invoices/<h>` (with no event raised, spec 01) only on an
+    authoritative `ErrorKind::NotFound` from `invoices/<h>`, on `Claimed`, or on
+    an authoritative `None` with `now > deadline`;
+  - retain `open_invoices/<h>` untouched in these cases:
+    - `invoices/<h>` fails to decode (repair passes over it so reads report
+      `500`);
+    - `inbound_payment_by_hash` reports `ClaimInProgress` (repair requeues its
+      `deadline` into the in-memory deadline set, so expiry stays tracked if the
+      claim fails back);
+    - the invoice is unclaimed with `now <= deadline` (repair requeues its
+      `deadline` into the in-memory deadline set);
+  - on any backend or transport error, fail startup rather than drop index
     entries.
-- **Durable event acknowledgement**: `EventQueue` (LDK Node fork) serializes
+- **Durable event acknowledgement.** `EventQueue` (LDK Node fork) serializes
   `add_event` and `event_handled` under one async lock across `read/encode ->
   persist_queue -> publish to memory`. A failure before commit replays on
-  restart; a lost reply after remote commit may already be acknowledged. Tender
-  persists its own record before calling `event_handled` and keeps every event
-  handler idempotent on replay.
-- **Two-phase activity checkpointing**: pruning `tender / activity` runs only
-  after `event_handled` returns, serialized with upserts and reconciliation
-  under one writer lock, and never folds `Pending` entries or refuses writes:
-  1. **Phase 1**: write `tender / activity_meta / checkpoint` with updated
-     `checkpoint_balance`, `checkpoint_count`, and non-empty `pending_delete`
-     mapping each folded key to its signed delta. Immediately after Phase 1
+  restart. If a reply is lost after a remote commit, the event may already be
+  acknowledged. Tender persists its own record before it calls `event_handled`,
+  and keeps every event handler idempotent on replay.
+- **Two-phase activity checkpointing.** Pruning of `tender / activity` runs only
+  after `event_handled` returns. It is serialized with upserts and
+  reconciliation under one writer lock, and it never folds `Pending` entries or
+  refuses writes.
+  1. **Phase 1.** Write `tender / activity_meta / checkpoint` with the updated
+     `checkpoint_balance`, `checkpoint_count`, and a non-empty `pending_delete`
+     that maps each folded key to its signed delta. Immediately after Phase 1
      succeeds, subtract the batch's delta from the in-memory `settled_sum` and
-     remove those keys from the in-memory index so a failed Phase 2 delete never
-     double-counts in memory.
-  2. **Phase 2**: delete each key in `pending_delete` non-lazily from
-     `tender / activity`, then write `checkpoint` with an empty
-     `pending_delete`.
+     remove those keys from the in-memory index, so a failed Phase 2 delete
+     never double-counts in memory.
+  2. **Phase 2.** Delete each key in `pending_delete` non-lazily from `tender /
+     activity`, then write `checkpoint` with an empty `pending_delete`.
+
   If a crash or I/O failure interrupts Phase 2, the next startup or checkpoint
   step deletes any remaining keys in `pending_delete` and clears
-  `pending_delete` without re-adding `checkpoint_balance`. If a live upsert
-  reuses a key still listed in `pending_delete` (for example, a retried `ls_`
-  send or a late sweep updating a `cc_` close): if the old row is still present
-  on disk, it reverses that key's folded delta and count in `checkpoint` and
-  persists the updated `checkpoint` before writing the reused row; if Phase 2
-  already deleted the old row on disk, it removes the key from `pending_delete`
-  without reversing `checkpoint_balance` or `checkpoint_count` and persists the
-  updated `checkpoint` before writing the new row. In either case it then
-  inserts the new row's full delta into the in-memory index. Any error or
-  cancellation while writing `checkpoint` invalidates the cached `checkpoint`
-  and resets the in-memory index to rescan from the store.
-- **Background activity index build**: startup reads only
-  `tender / activity_meta / checkpoint` and does not block on scanning
-  `tender / activity`. A background task pages `tender / activity` with at most
-  8 concurrent reads to build the in-memory `ActivityIndex` while live
-  upserts buffer in `pending_updates` keyed by `ActivityId`. When the scan
-  completes, it merges `pending_updates` by key (replacing any scanned value
-  for that key rather than adding its delta twice), skips keys still in
-  `pending_delete`, propagates `corrupt_rows_present` if any row failed to
-  decode, and marks the index ready. On a transient KV I/O error the index
-  stays unready with buffered updates preserved so a later retry completes it.
+  `pending_delete` without re-adding `checkpoint_balance`.
+
+  A live upsert can reuse a key still listed in `pending_delete` (for example, a
+  retried `ls_` send or a late sweep updating a `cc_` close):
+  - If the old row is still present on disk, the upsert reverses that key's
+    folded delta and count in `checkpoint` and persists the updated `checkpoint`
+    before it writes the reused row.
+  - If Phase 2 already deleted the old row on disk, the upsert removes the key
+    from `pending_delete` without reversing `checkpoint_balance` or
+    `checkpoint_count`, and persists the updated `checkpoint` before it writes
+    the new row.
+
+  In either case it then inserts the new row's full delta into the in-memory
+  index. Any error or cancellation while writing `checkpoint` invalidates the
+  cached `checkpoint` and resets the in-memory index to rescan from the store.
+- **Background activity index build.** Startup reads only `tender /
+  activity_meta / checkpoint` and does not block on a scan of `tender /
+  activity`. A background task pages `tender / activity` with at most 8
+  concurrent reads to build the in-memory `ActivityIndex`, while live upserts
+  buffer in `pending_updates` keyed by `ActivityId`. When the scan completes,
+  the task:
+  - merges `pending_updates` by key (replacing any scanned value for that key
+    rather than adding its delta twice);
+  - skips keys still in `pending_delete`;
+  - propagates `corrupt_rows_present` if any row failed to decode;
+  - marks the index ready.
+
+  On a transient KV I/O error, the index stays unready and keeps its buffered
+  updates, so a later retry completes it.
 
 ### Queries and pagination
 
-- **Inbound payment-hash index and pre-`claim_funds` barrier** (LDK Node fork):
+- **Inbound payment-hash index and pre-`claim_funds` barrier** (LDK Node fork).
   LDK Node persists `inbound_payments_by_hash / <payment_hash_hex> -> 32-byte
-  PaymentId` in its `KVStore`, restored before startup reads/repair and
-  serialized with `Node::inbound_payment_by_hash` under a claim lock:
+  PaymentId` in its `KVStore`. The index is restored before startup reads and
+  repair, and is serialized with `Node::inbound_payment_by_hash` under a claim
+  lock:
   - inside `LdkEvent::PaymentClaimable`, rejected payments (invalid TLV,
     outbound collision, overcharge, unknown preimage) fail backwards without
-    writing the index (invoice stays `open` and retryable). Once checks pass
-    and immediately before `channel_manager.claim_funds(preimage)`, LDK Node
-    durably writes `inbound_payments_by_hash / <payment_hash_hex> ->
-    payment_id` (returning `Err(ReplayEvent())` without calling `claim_funds`
-    if that write fails). `LdkEvent::PaymentClaimed` also ensures the index key
-    exists before marking `payments / <payment_id>` as `Succeeded`.
+    writing the index, so the invoice stays `open` and retryable. Once checks
+    pass, and immediately before `channel_manager.claim_funds(preimage)`, LDK
+    Node durably writes `inbound_payments_by_hash / <payment_hash_hex> ->
+    payment_id`. If that write fails, it returns `Err(ReplayEvent())` without
+    calling `claim_funds`. `LdkEvent::PaymentClaimed` also ensures the index key
+    exists before it marks `payments / <payment_id>` as `Succeeded`.
   - **Qualifying `Claimed` predicate**: `PaymentKind::Bolt11 { hash, .. }` with
     `hash == payment_hash`, `PaymentDirection::Inbound`, and
     `PaymentStatus::Succeeded` (never `Outbound`, `Pending`, `Failed`, or
     non-Bolt11).
   - **`Node::inbound_payment_by_hash(&payment_hash)` outcomes** (fail closed on
-    uncertainty, zero `list_payments` fallback scan):
-    - `Claimed { details: PaymentDetails }`: index entry or legacy O(1)
-      `PaymentId(payment_hash.0)` probe matches the qualifying predicate ->
-      invoice reads `paid`;
-    - `ClaimInProgress { payment_id: Option<PaymentId> }`: durable barrier
-      exists (with `Some(payment_id)`) or a pending inbound HTLC/claim arrived
-      in `ChannelManager` before a barrier was written (`None`), before
-      `payments / <payment_id>` reaches qualifying `Succeeded` ->
-      `GET /invoices/{payment_hash}` answers `503` (never `expired`) and
-      expiry/repair defer until `PaymentClaimed` completes (or after a crash
+    uncertainty, with no `list_payments` fallback scan):
+    - `Claimed { details: PaymentDetails }`: an index entry or the legacy O(1)
+      `PaymentId(payment_hash.0)` probe matches the qualifying predicate. The
+      invoice reads `paid`.
+    - `ClaimInProgress { payment_id: Option<PaymentId> }`: `payments /
+      <payment_id>` has not yet reached qualifying `Succeeded`, and either the
+      durable barrier exists (with `Some(payment_id)`) or a pending inbound HTLC
+      or claim arrived in `ChannelManager` before a barrier was written
+      (`None`). `GET /invoices/{payment_hash}` answers `503` (never `expired`),
+      and expiry and repair defer until `PaymentClaimed` completes. A crash
       between the barrier write and `ChannelManager` progress, or an attempt-A
-      timeout followed by an attempt-B retry on the same hash, until
-      `ChannelManager` authoritatively reconciles current attempts and proves
-      no pending inbound HTLC or queued `PaymentClaimed` remains and
-      `payments / <payment_id>` is not `Succeeded`);
-    - `None`: no barrier, no pending LDK claim, and legacy probe absent or
-      non-qualifying -> authoritative unclaimed miss.
+      timeout followed by an attempt-B retry on the same hash, can leave the
+      barrier behind. In those cases, expiry and repair defer until
+      `ChannelManager`
+      authoritatively reconciles current attempts and proves that no pending
+      inbound HTLC or queued `PaymentClaimed` remains and that `payments /
+      <payment_id>` is not `Succeeded`.
+    - `None`: there is no barrier and no pending LDK claim, and the legacy probe
+      is absent or non-qualifying. This is an authoritative unclaimed miss.
   - **`GET /invoices` (`Wallet::invoices`)** asks for a page's hashes in one
     `Node::inbound_payments_by_hash` call, made only if the page holds a
-    readable invoice record. The same outcomes apply per entry, except:
-    - it is read-only: a barrier with no pending claim behind it is left in
-      place, for a single lookup or startup repair to remove;
-    - a payment record or index entry it cannot decrypt or decode
+    readable invoice record. The same outcomes apply to each entry, except:
+    - the call is read-only: a barrier with no pending claim behind it is left
+      in place, for a single lookup or startup repair to remove;
+    - a payment record or index entry that it cannot decrypt or decode
       (`CorruptPaymentRecord`) is that entry's problem only, and the other
       entries are served;
     - a store failure fails the whole page, as does an answer that is not one
       item for each hash asked, in order;
     - the entries are not a point-in-time snapshot.
-  - Pre-index stores run a one-time version-guarded backfill indexing only
-    qualifying `Claimed` records; ordinary startups never scan `list_payments`.
+  - Stores that predate the index run a one-time version-guarded backfill that
+    indexes only qualifying `Claimed` records. Ordinary startups never scan
+    `list_payments`.
 - **Point lookups**:
-  - `GET /invoices/{payment_hash}`: one `KVStore::read` of
-    `tender / invoices / <payment_hash_hex>` + one O(1)
+  - `GET /invoices/{payment_hash}`: one `KVStore::read` of `tender / invoices /
+    <payment_hash_hex>` and one O(1)
     `Node::inbound_payment_by_hash(&payment_hash)`;
   - `GET /payments/{payment_hash}`: one O(1)
-    `Node::payment_record(&PaymentId(payment_hash.0))`, which holds the
-    send's amount and why its latest attempt failed, + one `KVStore::read`
-    of `tender / sends / <payment_hash_hex>` only for a failed record older
-    code wrote;
-  - `GET /onchain-payments/{id}`: one `KVStore::read` of
-    `tender / onchain_payments / <id_hex>` + one local `splice_out_rounds`
-    for a single-attempt splice-out (N + 1 local calls when a send has N > 1
-    attempts after retries), or one `prepared_onchain_txs` read while a direct
-    attempt's `built` is unset plus O(versions) local BDK `tx_status` for a
-    direct send.
+    `Node::payment_record(&PaymentId(payment_hash.0))`, which holds the send's
+    amount and why its latest attempt failed. Only for a failed record that
+    older code wrote, it also does one `KVStore::read` of `tender / sends /
+    <payment_hash_hex>`;
+  - `GET /onchain-payments/{id}`: one `KVStore::read` of `tender /
+    onchain_payments / <id_hex>`, plus one of these:
+    - for a splice-out with a single attempt, one local `splice_out_rounds` call
+      (N + 1 local calls when a send has N > 1 attempts after retries);
+    - for a direct send, one `prepared_onchain_txs` read while a direct
+      attempt's `built` is unset, plus O(versions) local BDK `tx_status`.
 - **Startup scans and collection paging**:
-  - open-invoice deadlines list only `tender / open_invoices`, read only
+  - open-invoice deadlines list only `tender / open_invoices`, read only the
     referenced `tender / invoices/<h>` keys, and query O(1)
-    `Node::inbound_payment_by_hash` (no `all_invoices` bulk load, no
+    `Node::inbound_payment_by_hash` (with no `all_invoices` bulk load and no
     `list_payments` rebuild);
   - active splice-ins list `tender / splice_ins`;
   - sends on chain stream `tender / onchain_payments` page by page via
-    `PaginatedKVStore::list_paginated`. The start reads every record once and
-    asks LDK Node about the rounds of each. It keeps in memory only the ids of
-    the open sends, and of the attempts LDK reported ended and still calls
-    pending (spec 03, Records and restarts). A change in the status of
-    a splice-out's transaction reads each open send once (and queries its
-    local rounds: 1 call for a single attempt, N + 1 for N > 1 attempts), and
-    no other. It comes when LDK Node starts to follow the transaction, at most
-    once per block for its first 6 confirmations, and at a competing spend's
-    first and sixth. `SpliceNegotiated` and `SpliceNegotiationFailed` read
-    records newest first up to the send they belong to, and all of them if
-    they belong to none, as a splice-in's do. That and the start have no bound
-    but the number of sends. It is accepted because sends on chain are few,
-    and an index would be a second record to keep in step;
+    `PaginatedKVStore::list_paginated`:
+    - The start reads every record once and asks LDK Node about the rounds of
+      each. It keeps in memory only the ids of the open sends, and of the
+      attempts that LDK reported ended and still calls pending (spec 03, Records
+      and restarts).
+    - A change in the status of a splice-out's transaction reads each open send
+      once, and no other send. It queries the send's local rounds: 1 call for a
+      single attempt, N + 1 for N > 1 attempts. The change comes when LDK Node
+      starts to follow the transaction, at most once per block for its first 6
+      confirmations, and at a competing spend's first and sixth.
+    - `SpliceNegotiated` and `SpliceNegotiationFailed` read records newest first
+      up to the send they belong to, and all of them if they belong to none, as
+      a splice-in's do.
+
+    The start and these two events have no bound but the number of sends. This
+    is accepted because sends on chain are few, and an index would be a second
+    record to keep in step;
   - collection endpoints page newest-first directly over
     `PaginatedKVStore::list_paginated` using its opaque `PageToken` (creation
     order stays stable across updates, Evidence). `tender / activity` serves
-    pages immediately before the background index scan finishes, skips keys
-    listed in `pending_delete` or already removed by concurrent Phase 2
-    pruning, surfaces corrupt or unreadable rows as entry-level problems
-    without failing valid neighbors, and attaches `checkpoint` summary metadata
+    pages immediately, before the background index scan finishes. It skips keys
+    that are listed in `pending_delete` or already removed by concurrent Phase 2
+    pruning. It surfaces corrupt or unreadable rows as entry-level problems
+    without failing valid neighbors. It attaches `checkpoint` summary metadata
     on the final page only.
 
 ### Local single-instance lock
@@ -490,80 +526,78 @@ existing state (which would trigger an LSP force-close, spec 02).
 - Before opening a local store in `<data_dir>/<network>/`, the local store
   adapter takes a non-blocking exclusive OS file lock (`File::try_lock` /
   `flock(LOCK_EX | LOCK_NB)`) on `wallet.lock`.
-- The lock and every store under it go through one path: a relative data dir
-  is resolved against the working directory once and the network's directory
-  canonicalized once, before the lock, so neither a later change of working
-  directory nor a link retargeted on the path puts another directory's store
-  under this lock. A path that is not UTF-8 is refused, as the absolute path
-  before anything is created and as the canonical one before the lock: LDK
-  Node takes its storage dir as a string. Tender never removes `wallet.lock`;
-  while the wallet runs, the host neither unlinks nor replaces it, renames or
-  replaces no component of the canonical path, and opens the database only
-  under this lock.
+- The lock and every store under it go through one path. Before the lock, a
+  relative data dir is resolved against the working directory once, and the
+  network's directory is canonicalized once. So neither a later change of
+  working directory nor a link retargeted on the path puts another directory's
+  store under this lock. A path that is not UTF-8 is refused, because LDK Node
+  takes its storage dir as a string: the absolute path is refused before
+  anything is created, and the canonical path is refused before the lock.
+- Tender never removes `wallet.lock`. While the wallet runs, the host must not
+  unlink or replace it, must not rename or replace any component of the
+  canonical path, and must open the database only under this lock.
 - A locked directory refuses start before reading wallet records or node state,
-  naming `wallet.lock`. A start failing before opening the store releases the
-  lock; once opened, the lock stays held until process exit (because
-  `SqliteStore`'s `StoreRuntime::Drop` calls `shutdown_background` rather than
-  draining blocking writes, Evidence). A killed process releases the lock when
-  the OS closes descriptors.
+  naming `wallet.lock`. A start that fails before it opens the store releases
+  the lock. Once the store is opened, the lock stays held until process exit,
+  because `SqliteStore`'s `StoreRuntime::Drop` calls `shutdown_background`
+  rather than draining blocking writes (Evidence). A killed process releases the
+  lock when the OS closes its descriptors.
 - `Wallet::start_with_store` never touches `wallet.lock` or calls
   `File::try_lock` (which returns `Unsupported` on targets such as `espidf`,
-  Evidence). Remote VSS single-instance enforcement is specified in spec 05.
+  Evidence). Spec 05 specifies remote VSS single-instance enforcement.
 
 ### Contract for a host's own `KVStore`
 
-A host passing a custom `PaginatedKVStore` to `Wallet::start_with_store` must
-uphold:
+A host that passes a custom `PaginatedKVStore` to `Wallet::start_with_store`
+must uphold:
 
-1. **Exclusive writer session**: each owned handle is one exclusive session
-   (never cloned across two concurrent starts) enforcing at most one valid
-   writer at the store by fencing stale writes/deletes; refusing a second
-   process from taking over a running instance additionally requires every
-   client sharing the store to opt into `DeviceId` or `Strict` (spec 05 for
-   VSS).
-2. **Durability on return**: `KVStore::write` and non-lazy `KVStore::remove`
-   survive crash or power loss on `Ok(())` (`lazy: true` removals may finish
-   later or be lost).
-3. **Atomic single-key replacement**: crash during `write` leaves complete old
-   or complete new value, never torn bytes.
-4. **Per-key linear order and read-after-write consistency**: `write` and
-   `remove` on one key take effect in synchronous call order; once `write` or
-   `lazy: false` `remove` returns `Ok(())`, subsequent `read`/`list` observe
-   it; a later `write` cancels or overwrites a pending `lazy: true` removal
-   (Evidence).
+1. **Exclusive writer session.** Each owned handle is one exclusive session
+   (never cloned across two concurrent starts) that enforces at most one valid
+   writer at the store by fencing stale writes and deletes. To also stop a second
+   process from taking over a running instance, every client sharing the
+   store must opt into `DeviceId` or `Strict` (spec 05 for VSS).
+2. **Durability on return.** `KVStore::write` and non-lazy `KVStore::remove`
+   survive crash or power loss on `Ok(())`. `lazy: true` removals may finish
+   later or be lost.
+3. **Atomic single-key replacement.** A crash during `write` leaves the complete
+   old value or the complete new value, never torn bytes.
+4. **Per-key linear order and read-after-write consistency.** `write` and
+   `remove` on one key take effect in synchronous call order. Once `write` or
+   `lazy: false` `remove` returns `Ok(())`, subsequent `read` and `list` calls
+   observe it. A later `write` cancels or overwrites a pending `lazy: true`
+   removal (Evidence).
    After a `write` or `remove` reports an error or is abandoned, the store's
-   visible state equals its durable state before the next build reads it,
-   so a reader then sees only what survives a crash. A fail-stop's recovery
-   rests on this (spec 01, Failure Modes, which states what breaking it
-   costs). On SQLite it is an assumption, not a proof (Evidence).
-5. **Namespace isolation and valid alphabet**: keys scoped by
-   `(primary, secondary, key)` over `KVSTORE_NAMESPACE_KEY_ALPHABET` (max 120
-   bytes), empty `primary` implies empty `secondary`, `tender` isolated from
-   LDK, missing keys return `ErrorKind::NotFound`, unknown namespaces list
-   empty.
-6. **Stable pagination across updates**: `list_paginated` returns at most 50
-   keys per page, orders newest-first by creation order, and keeps position
-   unchanged across value updates. Returned tokens remain valid across restarts
-   and after any key is removed, including the key the token was made from. A
-   token the store cannot parse is refused with `ErrorKind::InvalidInput`, and
-   a stored value that cannot be decrypted or decoded returns
-   `ErrorKind::InvalidData` (distinct from outages). `tender / invoices` keys
-   are never removed.
-7. **Confidentiality and integrity at rest**: local files mode `0600` in a
-   `0700` dir; remote stores encrypt both keys and values client-side with
-   seed-derived authenticated encryption binding each ciphertext to its key as
-   AAD (as `VssStore` V1 does, refusing V0).
-8. **Freshness (no silent rollback)**: does not serve an older snapshot of
-   channel state than last persisted; on stateless remote storage without a
-   local `FreshnessCell`, this is a trust assumption on the server (spec 06;
-   spec 00, What the defaults trust).
+   visible state equals its durable state before the next build reads it, so a
+   reader then sees only what survives a crash. A fail-stop's recovery rests on
+   this (spec 01, Failure Modes, which states what breaking it costs). On SQLite
+   it is an assumption, not a proof (Evidence).
+5. **Namespace isolation and valid alphabet.** Keys are scoped by `(primary,
+   secondary, key)` over `KVSTORE_NAMESPACE_KEY_ALPHABET` (max 120 bytes). An
+   empty `primary` implies an empty `secondary`. `tender` is isolated from LDK.
+   Missing keys return `ErrorKind::NotFound`, and unknown namespaces list empty.
+6. **Stable pagination across updates.** `list_paginated` returns at most 50
+   keys per page, orders them newest-first by creation order, and keeps a key's
+   position unchanged across value updates. Returned tokens remain valid across
+   restarts and after any key is removed, including the key the token was made
+   from. A token that the store cannot parse is refused with
+   `ErrorKind::InvalidInput`. A stored value that cannot be decrypted or decoded
+   returns `ErrorKind::InvalidData` (distinct from outages). `tender / invoices`
+   keys are never removed.
+7. **Confidentiality and integrity at rest.** Local files have mode `0600` in a
+   `0700` dir. Remote stores encrypt both keys and values client-side with
+   seed-derived authenticated encryption that binds each ciphertext to its key
+   as AAD (as `VssStore` V1 does, refusing V0).
+8. **Freshness (no silent rollback).** The store does not serve a snapshot of
+   channel state older than the one last persisted. On stateless remote storage
+   without a local `FreshnessCell`, this is a trust assumption on the server
+   (spec 06; spec 00, What the defaults trust).
 
 ## Boundaries
 
 This spec owns store selection and features, local data-dir binding
 (`store.mode`), local single-instance locking (`wallet.lock`), SQLite
 durability, the `tender` namespace layout, schema versioning, startup repair,
-O(1) queries/pagination, and the custom `KVStore` contract.
+O(1) queries and pagination, and the custom `KVStore` contract.
 
 It does not own:
 - Remote VSS identity, authentication, server-side `lease_epoch` and handoff
@@ -577,27 +611,30 @@ It does not own:
 - Daemon directory layout `<data_dir>/<network>/` (spec 01, The data dir).
 
 LDK Node, `rust-lightning` and `lightning-liquidity` own their KV namespaces;
-Tender owns `tender`. Every pin update rechecks their primary namespaces
-(`src/io/mod.rs`, LDK Node's `src/payment/reservation.rs` and
-`src/payment/tombstone.rs`, `lightning/src/util/persist.rs`,
-`lightning-liquidity/src/persist.rs`) to confirm `tender` remains unused,
-and the wipe guard lists every one.
+Tender owns `tender`. Every pin update rechecks their primary namespaces to
+confirm that `tender` remains unused. The files to check are `src/io/mod.rs`,
+LDK Node's `src/payment/reservation.rs` and `src/payment/tombstone.rs`,
+`lightning/src/util/persist.rs`, and `lightning-liquidity/src/persist.rs`. The
+wipe guard lists every one of those namespaces.
 
 LDK Node fork patches required by this spec (each offered upstream):
-- **`SqliteStore`**: set `PRAGMA journal_mode = WAL` and `PRAGMA synchronous =
-  FULL`, verify effective pragmas on open, and refuse incompatible settings;
-  delete lazy removals in one background transaction.
+- **`SqliteStore`**:
+  - set `PRAGMA journal_mode = WAL` and `PRAGMA synchronous = FULL`, verify the
+    effective pragmas on open, and refuse incompatible settings;
+  - delete lazy removals in one background transaction.
 - **`EventQueue`**: serialize `add_event` and `event_handled` under one async
   lock across `read/encode -> persist_queue -> publish to memory`.
-- **`PaymentStore` / `Node`**: durable `inbound_payments_by_hash` index and
-  pre-`claim_funds` barrier in `KVStore` (written immediately before
-  `claim_funds` on accepted `PaymentClaimable`, never on rejected payments, and
-  ensured in `PaymentClaimed`), restored before startup reads/repair, exposed
-  via `Node::inbound_payment_by_hash` (single lookup serialized with claim
-  processing) and `Node::inbound_payments_by_hash` (read-only batched lookup
-  with per-entry corruption isolation), returning `Claimed` (qualifying
-  inbound Bolt11 `Succeeded` only) / `ClaimInProgress` / `None`, with one-time
-  version-guarded backfill for pre-index stores.
+- **`PaymentStore` / `Node`**: a durable `inbound_payments_by_hash` index and
+  pre-`claim_funds` barrier in `KVStore`, with these properties:
+  - written immediately before `claim_funds` on an accepted `PaymentClaimable`,
+    never on rejected payments, and ensured in `PaymentClaimed`;
+  - restored before startup reads and repair;
+  - exposed via `Node::inbound_payment_by_hash` (single lookup serialized with
+    claim processing) and `Node::inbound_payments_by_hash` (read-only batched
+    lookup with per-entry corruption isolation);
+  - returns `Claimed` (qualifying inbound Bolt11 `Succeeded` only),
+    `ClaimInProgress`, or `None`;
+  - has a one-time version-guarded backfill for stores that predate the index.
 
 ## Failure Modes
 
@@ -611,16 +648,16 @@ LDK Node fork patches required by this spec (each offered upstream):
 | Store holds newer `schema_version`, `migration` with `to_version > KNOWN`, cross-network `schema_version`, or orphan `tender` keys with no `schema_version` | Start refused naming versions, network or marker | Unaffected; nothing moved |
 | Second local daemon starts on the same data dir and network | Refused before opening store, naming `wallet.lock` | Unaffected; nothing moved |
 | Local data dir is on a network filesystem (NFS) | `WAL` fails closed where shared memory is unsupported; `flock` is emulated with `fcntl` locks, and SQLite locking over NFS is unreliable (Evidence) | At risk if a host bypasses WAL and runs two instances or corrupts SQLite on NFS |
-| Another program (not Tender) runs LDK Node on a local data dir while Tender does | Nothing refuses it before `SqliteStore` and `FilesystemStoreV2` take the lock upstream (Open Questions) | At risk: two nodes overwrite each other's channel state (inference) |
+| Another program (not Tender) runs LDK Node on a local data dir while Tender does | Nothing refuses it until `SqliteStore` and `FilesystemStoreV2` take the lock upstream (Open Questions) | At risk: two nodes overwrite each other's channel state (inference) |
 | Local disk lost with no backup, mnemonic kept | Restore starts a fresh store; seed-only recovery applies (spec 02, Failure Modes) | On-chain: wallet's. Channel balance: awaits LSP force-close and static `to_remote` sweep. Pending HTLCs: not wallet's |
 | Crash between writing `open_invoices/<h>` and `invoices/<h>`, or between updating `invoices/<h>` and removing `open_invoices/<h>` | Nothing visible; exclusive startup repair heals before requests are served | Unaffected |
 | Crash after both `open_invoices/<h>` and `invoices/<h>` succeed before create response reaches caller | Invoice sits open with no caller holding its string and expires normally | Unaffected; nothing moved |
 | Daemon is killed, or quit with a second signal while starting or stopping | Next start resumes from what LDK Node last persisted (`ChannelManager` written before the `ChannelMonitor`s it changed, Evidence); on VSS, follow spec 05 lease recovery | Unaffected |
 | `tender` namespace wiped while LDK state or a `ready` marker remains | Refused at start (`TenderNamespaceMissing`, releasing VSS lease cleanly per spec 05), blocking on-chain send retries until explicit recovery acknowledges ledger loss. Residual undetectable loss: selective deletion of individual `onchain_payments/<id>` keys while `schema_version` remains, or full store wipe + seed-only restore | Stopped while refused (subject to spec 01's `to_self_delay`). Once resumed, custody unaffected; **payment-safety failure**: reusing a prior `id` after `onchain_payments` loss risks duplicate on-chain sends (spec 03) |
 | Shared store backend fails while running (disk full, I/O error, VSS down) | Both Tender and LDK persistence fail; LDK panics on unrecoverable persistence failure (Evidence); on VSS, transient outages without unrecoverable persistence failure are ridden out (spec 05) | Unaffected while stopped, within `to_self_delay` |
-| A payment-store call on a send's path, or a write of the wallet's lock records (spec 03), has an unknown outcome (a write that returned an error or was abandoned) | The node fail-stops: every send answers `503 fail-stopped`, the node stops itself, receiving included, and `tenderd` exits 74 without draining, so every connection drops without a response (spec 01). A known limitation: one storage error stops the whole node until a restart, and there is no sends-only mode and no recovery but the restart, which the deployment runs. A persistent fault, such as a full disk or a read-only filesystem, crash-loops the node until the operator fixes the store; the first exit is 74, a later one can fail earlier with 1 on Tender's own writes or 101 on the file logger. A backend that hangs hangs the call; LDK Node adds no deadline | As spec 01's fail-stop row. While it is down the node is offline like any stopped node: an inbound HTLC left unresolved near its expiry can make the LSP close the channel on chain, and a revoked commitment broadcast then goes unpunished if the outage outlasts `to_self_delay` |
-| Event-loop write or `event_handled` persistence fails | Event loop stops and `/events` answers `503` naming record (spec 01). Serialized `EventQueue` replays pre-commit failures; lost remote reply after commit may already be acked; Tender is safe under both via persist-before-ack and idempotent handlers | Unaffected (shared-backend row applies if backend is down) |
-| Batch expiry check or `open_invoices/<h>` removal fails in event loop | Zero `InvoiceExpired` emitted and event loop stops (`/events` `503`): evaluation or removal errors report `Unhandled::Expiry` naming the unresolved `payment_hashes`; join failure reports `Unhandled::ExpiryUnfinished` naming the full `due` slice. Already-removed items still read `paid`/`expired`; remaining entries re-evaluate on next startup repair (retaining corrupt, `ClaimInProgress`, and clock-rolled-back `Open`); subscribers re-read on stream end (spec 01) | Unaffected (shared-backend row applies if backend is down) |
+| A payment-store call on a send's path, or a write of the wallet's lock records (spec 03), has an unknown outcome (a write that returned an error or was abandoned) | The node fail-stops: every send answers `503 fail-stopped`, the node stops itself, receiving included, and `tenderd` exits 74 without draining, so every connection drops without a response (spec 01). A known limitation: one storage error stops the whole node until a restart. There is no sends-only mode, and the only recovery is the restart, which the deployment runs. A persistent fault, such as a full disk or a read-only filesystem, crash-loops the node until the operator fixes the store; the first exit is 74, a later one can fail earlier with 1 on Tender's own writes or 101 on the file logger. A backend that hangs hangs the call; LDK Node adds no deadline | As spec 01's fail-stop row. While it is down the node is offline like any stopped node: an inbound HTLC left unresolved near its expiry can make the LSP close the channel on chain, and a revoked commitment broadcast then goes unpunished if the outage outlasts `to_self_delay` |
+| Event-loop write or `event_handled` persistence fails | Event loop stops and `/events` answers `503` naming record (spec 01). Serialized `EventQueue` replays pre-commit failures. After a lost remote reply following commit, the event may already be acked. Tender is safe under both via persist-before-ack and idempotent handlers | Unaffected (shared-backend row applies if backend is down) |
+| Batch expiry check or `open_invoices/<h>` removal fails in event loop | Zero `InvoiceExpired` emitted and event loop stops (`/events` `503`). Evaluation or removal errors report `Unhandled::Expiry` naming the unresolved `payment_hashes`. Join failure reports `Unhandled::ExpiryUnfinished` naming the full `due` slice. Already-removed items still read `paid`/`expired`. Remaining entries re-evaluate on next startup repair (retaining corrupt, `ClaimInProgress`, and clock-rolled-back `Open`). Subscribers re-read on stream end (spec 01) | Unaffected (shared-backend row applies if backend is down) |
 | Accepted inbound claim in flight (between pre-`claim_funds` barrier, `claim_funds`, `PaymentClaimed`/`ReplayEvent`, and `payments` update to `Succeeded`, including across restarts) | `Node::inbound_payment_by_hash` returns `ClaimInProgress`: `GET /invoices/{payment_hash}` answers `503` (never `expired`) and expiry/repair defer until `Succeeded` (or `ChannelManager` proves no HTLC/`PaymentClaimed` remains after a pre-`claim_funds` crash) | Unaffected; never flips `expired` to `paid` |
 | Single wallet record has version `0`, malformed bytes, or unknown future version | Reading that resource answers `500` naming record and version; collection reads carry that `500` in that entry's `problem` while serving the rest of the page; startup repair leaves it untouched; start, event loop and `/balance` pass over it; `onchain_payments/<id>` retry/bump answer `500` (spec 01, spec 03) | Custody unaffected; open-invoice payments still claim |
 | An older build opens a store holding `open_invoices` rows of version `2` | It passes them over: no `invoice_expired` for those invoices, and each row stays until its invoice is paid or a newer build expires it | Unaffected; payments to them still claim |
@@ -640,16 +677,17 @@ LDK Node fork patches required by this spec (each offered upstream):
   store adapters, never in `Wallet::start_with_store`, so targets without
   `flock` (such as `espidf`) compile and run cleanly.
 - `Wallet::start_with_store` requires an explicit `LogSink` and an owned
-  single-session handle; it never defaults to `<storage_dir_path>/ldk_node.log`.
-- LDK Node requires a multi-threaded Tokio runtime (`RuntimeFlavor::MultiThread`,
-  Evidence) on every store path, including custom `PaginatedKVStore` backends.
+  single-session handle. It never defaults to `<storage_dir_path>/ldk_node.log`.
+- LDK Node requires a multi-threaded Tokio runtime
+  (`RuntimeFlavor::MultiThread`, Evidence) on every store path, including custom
+  `PaginatedKVStore` backends.
 - Every key and namespace under `tender` conforms to
   `KVSTORE_NAMESPACE_KEY_ALPHABET` and `KVSTORE_NAMESPACE_KEY_MAX_LEN`, and
   every value starts with a 1-byte format version.
-- Primary namespace `tender` is rechecked against LDK Node, `rust-lightning`
-  and `lightning-liquidity` on every pin update.
-- The `inbound_payments_by_hash` pre-`claim_funds` barrier holds by tests
-  covering attempt-A timeout followed by attempt-B retry on the same payment
+- Primary namespace `tender` is rechecked against LDK Node, `rust-lightning` and
+  `lightning-liquidity` on every pin update.
+- Tests verify the `inbound_payments_by_hash` pre-`claim_funds` barrier. They
+  cover an attempt-A timeout followed by an attempt-B retry on the same payment
   hash, and a crash between writing the barrier and `ChannelManager` progress.
 
 ## Evidence
@@ -680,12 +718,12 @@ Rust `std` from `rustc 1.99.1` (`58cf8f9c3`, 2026-10-13).
     246-340, 609-625`; `src/builder.rs:782`) previously inherited SQLite's
     `DELETE` + `FULL` defaults; both `cc477bc` and `a85058b` create
     `ldk_node_data.sqlite` inside `create_dir_all_private`
-    (`src/io/utils.rs:56-62`, setting `0o700` only on newly created dirs),
-    take no OS file lock, hold one `Arc<Mutex<Connection>>`, dispatch I/O on
+    (`src/io/utils.rs:56-62`, setting `0o700` only on newly created dirs), do
+    not take an OS file lock, hold one `Arc<Mutex<Connection>>`, dispatch I/O on
     an internal `StoreRuntime` (`src/runtime.rs:363-376`, `Drop` calls
-    `shutdown_background`), index `list_paginated` via `idx_*_paginated`
-    (`ORDER BY sort_order DESC, key ASC LIMIT 51`, `PAGE_SIZE = 50`), and
-    inherit `sqlite-thin` 0.1.0's 5,000 ms busy timeout (`src/connection.rs:22`).
+    `shutdown_background`), index `list_paginated` via `idx_*_paginated` (`ORDER
+    BY sort_order DESC, key ASC LIMIT 51`, `PAGE_SIZE = 50`), and inherit
+    `sqlite-thin` 0.1.0's 5,000 ms busy timeout (`src/connection.rs:22`).
     `sqlite_store` and `vss_store` are `pub mod` (`src/io/mod.rs:15, 20`);
     `fs_store` is `pub(crate)` (`:11`) and `lightning_persister` is not
     re-exported (`src/lib.rs:90-210`).
@@ -709,13 +747,12 @@ Rust `std` from `rustc 1.99.1` (`58cf8f9c3`, 2026-10-13).
   - Builders (`src/builder.rs`): `build` (`storage-sqlite`, `:774-790`),
     `build_with_postgres_store` (`storage-postgres`, `:825-848`),
     `build_with_fs_store` (`storage-filesystem`, `:857-866`; constructs
-    `FilesystemStoreV2` internally and returns `Result<Node, BuildError>` with
-    no `KVStore` handle),
-    `build_with_vss_store*` (`storage-vss`, `:885-985`), and
-    `build_with_store<S: PaginatedKVStore + Send + Sync + 'static>` (`:988-994`).
-    Features (`Cargo.toml:50-53`): `storage-sqlite = ["dep:sqlite-thin"]`,
-    `storage-sqlite-bundled = ["storage-sqlite", "sqlite-thin/bundled"]`,
-    `storage-filesystem = ["dep:lightning-persister"]`,
+    `FilesystemStoreV2` internally and returns `Result<Node, BuildError>`
+    without a `KVStore` handle), `build_with_vss_store*` (`storage-vss`,
+    `:885-985`), and `build_with_store<S: PaginatedKVStore + Send + Sync +
+    'static>` (`:988-994`). Features (`Cargo.toml:50-53`): `storage-sqlite =
+    ["dep:sqlite-thin"]`, `storage-sqlite-bundled = ["storage-sqlite",
+    "sqlite-thin/bundled"]`, `storage-filesystem = ["dep:lightning-persister"]`,
     `storage-vss = ["dep:vss-client", "dep:prost"]`. `sqlite-thin` 0.1.0 (LDK
     Node `666399f`) requires `libsqlite3-sys >= 0.28.0`.
   - `Builder::build_with_store` (`src/builder.rs:988-994, 1017-1022`) calls
@@ -747,12 +784,12 @@ Rust `std` from `rustc 1.99.1` (`58cf8f9c3`, 2026-10-13).
     across computing the next snapshot, persisting it via `persist_queue`, and
     committing to `self.queue` (`src/event.rs:738-820`), with `FaultingStore`
     and tests for failed enqueue replay and failed ack retry
-    (`src/event.rs:4300-4698`, failed enqueue/ack at `:4524-4599`); `a7bb688`
+    (`src/event.rs:4300-4698`, failed enqueue/ack at `:4524-4599`). `a7bb688`
     adds a write gate to `FaultingStore` (`src/event.rs:4313-4314, 4323,
     4327-4333, 4433, 4450-4453`) and
-    `event_queue_stale_write_does_not_overwrite_newer` (`src/event.rs:4700-4739`)
-    verifying that an older held enqueue write cannot land after a newer
-    acknowledgement.
+    `event_queue_stale_write_does_not_overwrite_newer`
+    (`src/event.rs:4700-4739`) verifying that an older held enqueue write cannot
+    land after a newer acknowledgement.
   - At LDK Node `f6de704` (read 2026-12-20): `Config::storage_dir_path`
     (`src/config.rs:305, 444`, defaulting to `"/tmp/ldk_node"` at `:137`) is
     read only by `Builder::build` (`src/builder.rs:795-799`),
@@ -786,32 +823,31 @@ Rust `std` from `rustc 1.99.1` (`58cf8f9c3`, 2026-10-13).
     `Wallet::start` to `storage-sqlite`, exposed `Wallet::start_with_fs_store`,
     and added `StartError::LegacyStore`, `StartError::NodeStoreCheck`, and
     `StartError::NodeStoreMode` (`0600` on DB and sidecars via
-    `restrict_node_sqlite`); `7f6fc24` (`crates/node/src/invoices.rs:26-52,
+    `restrict_node_sqlite`). `7f6fc24` (`crates/node/src/invoices.rs:26-52,
     318-329, 416-447, 488-591`; `crates/node/src/receive.rs:176-242`;
-    `crates/node/src/wait.rs:233-247, 514-563` at `e9961b6`) added an
-    in-memory `PaymentIds` cache with legacy fallback and `list_payments` scan
-    on miss (`find_arrival`), plus `expired_batch` / `apply_expiry_batch`
-    returning `BatchExpiry { outcomes, error }` (applying resolved outcomes
-    before surfacing `Unhandled::Expiry { payment_hashes, .. }` for every
-    unresolved hash, with `Unhandled::ExpiryUnfinished` carrying the full
-    `due` slice); `5058b85` (`crates/node/src/invoices.rs:145-168, 389-423` at
-    `e9961b6`) bulk-loaded `store.all_invoices()` in `open_deadlines_with` and
-    kept raw BOLT11 text on `Invoice`. Outbound `GET /payments/{payment_hash}`
-    uses O(1) `Node::payment` (`crates/node/src/pay.rs:445-456` at `e9961b6`).
+    `crates/node/src/wait.rs:233-247, 514-563` at `e9961b6`) added an in-memory
+    `PaymentIds` cache with legacy fallback and `list_payments` scan on miss
+    (`find_arrival`), plus `expired_batch` / `apply_expiry_batch` returning
+    `BatchExpiry { outcomes, error }` (applying resolved outcomes before
+    surfacing `Unhandled::Expiry { payment_hashes, .. }` for every unresolved
+    hash, with `Unhandled::ExpiryUnfinished` carrying the full `due` slice).
+    `5058b85` (`crates/node/src/invoices.rs:145-168, 389-423` at `e9961b6`)
+    bulk-loaded `store.all_invoices()` in `open_deadlines_with` and kept raw
+    BOLT11 text on `Invoice`. Outbound `GET /payments/{payment_hash}` uses O(1)
+    `Node::payment` (`crates/node/src/pay.rs:445-456` at `e9961b6`).
 - **LDK Node and LDK KV namespaces**:
   - LDK Node `cc477bc` (re-verified at `c7cb3aa`, 2026-12-22;
     `src/io/mod.rs:23-137`, `src/payment/reservation.rs:40-41`,
-    `src/payment/tombstone.rs:25-26`): `""` (`events`, `peers`,
-    `node_metrics`, `vss_schema_version` at `src/io/vss_store.rs:81`,
+    `src/payment/tombstone.rs:25-26`): `""` (`events`, `peers`, `node_metrics`,
+    `vss_schema_version` at `src/io/vss_store.rs:81`,
     `external_pathfinding_scores_cache` at `src/io/utils.rs:54`), `payments`
-    (carrying `emitted_claim_ids` at odd TLV `1_000_001` with no extra
-    namespace), `inbound_payments_by_hash` (`""`, `meta`),
-    `pending_payments`, `outbound_reservations`, `outbound_tombstones`,
-    `channel_tx_facts`, `splice_watch` (`""`, `settled`),
-    `forwarded_payments` (`details`, `replay_markers`, `channel_stats`,
-    `channel_pair_stats`), `lsps2_leases`, `lsps2_cache_targets`,
-    `bdk_wallet`, `static_invoices`. Later fork revisions added
-    `input_owners` (`45974b5`, 2026-12-23) and `prepared_onchain_txs`
+    (carrying `emitted_claim_ids` at odd TLV `1_000_001` without an extra
+    namespace), `inbound_payments_by_hash` (`""`, `meta`), `pending_payments`,
+    `outbound_reservations`, `outbound_tombstones`, `channel_tx_facts`,
+    `splice_watch` (`""`, `settled`), `forwarded_payments` (`details`,
+    `replay_markers`, `channel_stats`, `channel_pair_stats`), `lsps2_leases`,
+    `lsps2_cache_targets`, `bdk_wallet`, `static_invoices`. Later fork revisions
+    added `input_owners` (`45974b5`, 2026-12-23) and `prepared_onchain_txs`
     (`815c1c3`, 2026-12-25; `src/io/mod.rs`).
   - rust-lightning `8653ce2e1` (re-verified at `9eddac4ff`, 2026-12-20;
     `lightning/src/util/persist.rs:58-121`;
@@ -835,9 +871,9 @@ Rust `std` from `rustc 1.99.1` (`58cf8f9c3`, 2026-10-13).
     `common.rs:266-325`) writes via temp file (`fs::File::create`, inheriting
     umask, `common.rs:295`), `sync_all`, `rename` and leaf-dir `sync_all`
     (ancestor dirs from `create_dir_all` at `:284` unsynced), preserves `mtime`,
-    takes no file lock, and implements `list_paginated` (`PAGE_SIZE = 50`) by
-    reading the full dir, `stat()`ing every file's millisecond `mtime` and
-    sorting in RAM per page.
+    does not take a file lock, and implements `list_paginated` (`PAGE_SIZE =
+    50`) by reading the full dir, `stat()`ing every file's millisecond `mtime`
+    and sorting in RAM per page.
 - **Rust `std` `File::try_lock`, crash ordering and `flock` semantics**:
   - `rustc 1.99.1` (`58cf8f9c3`, `library/std/src/sys/fs/unix.rs:1369-1402`):
     `File::try_lock` calls `libc::flock(fd, LOCK_EX | LOCK_NB)` on major Unix
@@ -852,8 +888,8 @@ Rust `std` from `rustc 1.99.1` (`58cf8f9c3`, 2026-10-13).
     `spawn_blocking` writes outlive stop on the store's blocking pool
     (`common.rs:663-689`; `SqliteStore`'s `StoreRuntime` at `cc477bc`).
   - `flock(2)` (Linux man-pages 6.20, 2026-02-08): released when all fds to the
-    open file description close; emulated with process-scoped `fcntl(2)` locks
-    over NFS (`fcntl_locking(2)`). SQLite over NFS has unreliable locking
+    open file description close. It is emulated with process-scoped `fcntl(2)`
+    locks over NFS (`fcntl_locking(2)`). SQLite over NFS has unreliable locking
     (`https://sqlite.org/howtocorrupt.html`, 2026-12-18) and unsupported WAL
     (`https://sqlite.org/wal.html`, 2026-11-20).
 - **Manual-claim path (`ldk-node` `a85058b` and `rust-lightning` `8653ce2e1`,
@@ -901,19 +937,19 @@ Rust `std` from `rustc 1.99.1` (`58cf8f9c3`, 2026-10-13).
     `#1073` `src/builder.rs:733, 1096-1108`); as proposed, `Builder` accepts
     only local SQLite as the backup tier, not `VssStore`.
   - **`#692` review**: `TheBlueMatt` (2026-02-26) recommended a remote primary
-    with a local backup requiring both writes in parallel (`spawn`s), noting
-    the reverse case: "a primary local store and a remote secondary store. In
-    that case, we indeed don't want to block primary persistence, but we also
+    with a local backup requiring both writes in parallel (`spawn`s), noting the
+    reverse case: "a primary local store and a remote secondary store. In that
+    case, we indeed don't want to block primary persistence, but we also
     probably can't really tolerate having no ability to recover from secondary
     failures." On 2026-04-28, `TheBlueMatt` noted: "If we have a remote backup
     and writing to it fails, it otherwise wouldn't be obvious that restoring
     from the 'live backup' is suddenly unsafe ... absent a way to actually use
     it safely in really not convinced it's a great idea to ship it." `tnull`
     (same day) proposed hardcoding backups to local SQLite short term and
-    treating backup write failures like primary failures; `TheBlueMatt` added
-    that parallel writes remain sound while async writes complete only once
-    both succeed. On 2026-06-19 and 2026-07-14, `tnull` (citing review) found
-    that without call-time per-key versioning in `TierStore`, an older unpolled
+    treating backup write failures like primary failures. `TheBlueMatt` added
+    that parallel writes remain sound while async writes complete only once both
+    succeed. On 2026-06-19 and 2026-07-14, `tnull` (citing review) found that
+    without call-time per-key versioning in `TierStore`, an older unpolled
     write/remove future awaited after a newer one overtakes newer state, and
     advancing the version only when both stores succeed lets a failed backup
     write allow an older future to overwrite newer primary state.
@@ -989,64 +1025,67 @@ Rust `std` from `rustc 1.99.1` (`58cf8f9c3`, 2026-10-13).
 
 ## Open Questions
 
-- **Upstream locks in `SqliteStore` and `FilesystemStoreV2`.** Carried from
-  spec 01: `wallet.lock` refuses a second Tender wallet, not another program
+- **Upstream locks in `SqliteStore` and `FilesystemStoreV2`.** Carried from spec
+  01: `wallet.lock` refuses a second Tender wallet, but not another program
   running LDK Node on the same directory. Settled by an exclusive lock inside
-  LDK Node's `SqliteStore` and `lightning-persister`'s `FilesystemStoreV2`
-  (once upstream MSRV reaches Rust 1.89's `File::try_lock`).
+  LDK Node's `SqliteStore` and `lightning-persister`'s `FilesystemStoreV2` (once
+  upstream MSRV reaches Rust 1.89's `File::try_lock`).
 - **Starting again in one process.** Carried from spec 01: `wallet.lock` stays
   held until process exit because `SqliteStore`'s `StoreRuntime::Drop` calls
-  `shutdown_background` (Evidence). Settled by adding an explicit executor
-  drain to `SqliteStore` and releasing the lock once in-flight writes finish
-  and inner state drops, when a surface needs it.
-- **Migrating between store backends.** Moving an existing wallet between
-  SQLite and VSS (or another `PaginatedKVStore`) is not specified.
-  `MigratableKVStore::list_all_keys` covers LDK's namespaces and `tender`, so
-  an offline migration command can copy every key once needed. Copying keys
-  replaces creation order with copy order and invalidates existing list
-  cursors.
+  `shutdown_background` (Evidence). Settled, when a surface needs it, by adding
+  an explicit executor drain to `SqliteStore` and releasing the lock once
+  in-flight writes finish and inner state drops.
+- **Migrating between store backends.** Moving an existing wallet between SQLite
+  and VSS (or another `PaginatedKVStore`) is not specified.
+  `MigratableKVStore::list_all_keys` covers LDK's namespaces and `tender`, so an
+  offline migration command can copy every key once needed. Copying keys
+  replaces creation order with copy order and invalidates existing list cursors.
 - **Whether to persist `network_graph` and `bdk_wallet` to the store.** An RGS
-  sync at start may be fast enough to skip persisting `network_graph`, while
-  persisting `bdk_wallet` likely avoids a long on-chain rescan at the cost of
+  sync at start may be fast enough to skip persisting `network_graph`.
+  Persisting `bdk_wallet` likely avoids a long on-chain rescan, at the cost of
   rewriting the whole `tx_graph` key on every non-empty sync (default 80 s
   interval, Evidence). Settled by measuring cold-start time and write volume
-  with and without persisting each before changing LDK Node's persistence path.
+  with and without persisting each, before changing LDK Node's persistence path.
 - **Local-primary storage with VSS replication.** The most likely VSS rollback
-  is an honest one (the VSS operator restores a backup after a disk failure,
-  possibly missing records); guarding against repeated rollbacks is not a goal
-  unless it costs nothing. Direction: keep the node's primary store locally and
-  use VSS as a replica so a host holding the latest local state can re-sync VSS
-  after a rollback or outage, with synchronous replication as the default
-  (issuing writes to the local primary and VSS in parallel and completing the
-  write only when both confirm) and a later degraded mode that runs without VSS
-  while warning the user that the replica is behind so the user can choose not
-  to update channel state until it catches up (accepting local disk loss during
-  replica lag as rare). Built upstream on LDK Node's `TierStore` stack
-  (Evidence), rather than a Tender-only store. Open design questions:
+  is an honest one: the VSS operator restores a backup after a disk failure,
+  possibly missing records. Guarding against repeated rollbacks is not a goal
+  unless it costs nothing. The direction is to keep the node's primary store
+  locally and use VSS as a replica, so a host that holds the latest local state
+  can re-sync VSS after a rollback or outage.
+  - Synchronous replication is the default: it issues writes to the local
+    primary and VSS in parallel and completes the write only when both confirm.
+  - A later degraded mode runs without VSS and warns the user that the replica
+    is behind. The user can then choose not to update channel state until it
+    catches up (accepting local disk loss during replica lag as rare).
+
+  It is built upstream on LDK Node's `TierStore` stack (Evidence), rather than
+  as a Tender-only store. Open design questions:
   - *Synchronous replication and specs 05/06*: how local-primary plus VSS
-    composes with spec 06 (`vss_freshness_manifest` and `FreshnessCell`,
-    turning rollback detection on a host with authoritative local state into a
-    re-sync of VSS from the local primary instead of refusing start) and spec
-    05 (server lease; the node already rides out transient VSS outages on
-    `RenewLease` without halting).
-  - *Re-sync after rollback or outage*: enforcing call-time per-key write
-    versions so older futures cannot overtake newer state (including after a
-    failed replica write, `#692` Evidence), writing a completion record last so
-    interrupted re-syncs retry cleanly (as in `#1073`, Evidence), and catching
-    VSS up while the node is running rather than only at startup.
-  - *Running without VSS*: how to surface the replica-lag warning, measure lag
-    exactly via `vss_freshness_manifest`'s `freshness_seq` (spec 06), and
-    define "not updating channel state" until the replica catches up when the
-    LSP can initiate updates (such as inbound HTLCs).
-  - *Restoring from a lagging replica after local disk loss*: loads stale
-    channel state with BOLT 5 penalty risk (spec 06, Failure Modes row 3). Open
-    is whether a start marked "possibly stale" must withhold holder commitment
+    composes with spec 06 and spec 05. With spec 06 (`vss_freshness_manifest`
+    and `FreshnessCell`), rollback detection on a host with authoritative local
+    state becomes a re-sync of VSS from the local primary instead of a refused
+    start. Spec 05 covers the server lease, and the node already rides out
+    transient VSS outages on `RenewLease` without halting.
+  - *Re-sync after rollback or outage*:
+    - enforcing per-key write versions at call time, so older futures cannot
+      overtake newer state (including after a failed replica write, `#692`
+      Evidence);
+    - writing a completion record last, so interrupted re-syncs retry cleanly
+      (as in `#1073`, Evidence);
+    - catching VSS up while the node is running rather than only at startup.
+  - *Running without VSS*: how to surface the replica-lag warning, how to
+    measure lag exactly via `vss_freshness_manifest`'s `freshness_seq` (spec
+    06), and how to define "not updating channel state" until the replica
+    catches up when the LSP can initiate updates (such as inbound HTLCs).
+  - *Restoring from a lagging replica after local disk loss*: this loads stale
+    channel state with BOLT 5 penalty risk (spec 06, Failure Modes row 3). It is
+    open whether a start marked "possibly stale" must withhold holder commitment
     broadcasts until `channel_reestablish` completes (since `initialize_wallets`
-    chain sync runs before peers connect, spec 06), and what that asks of the
-    LSP under BOLT 2 (*Message Retransmission*, Evidence: answering
-    `channel_reestablish` with `your_last_per_commitment_secret` and dropping
-    its current commitment transaction to the chain on `error`).
+    chain sync runs before peers connect, spec 06). It is also open what that
+    asks of the LSP under BOLT 2 (*Message Retransmission*, Evidence): answering
+    `channel_reestablish` with `your_last_per_commitment_secret`, and dropping
+    its current commitment transaction to the chain on `error`.
   - *Upstream `TierStore` gap*: extending `Builder` to accept `VssStore` (or
     another remote `PaginatedKVStore`) as the backup tier alongside live
-    re-sync, since `#1074`/`#1073` hardcode local SQLite on `Builder` and run
-    resilver at startup only (Evidence).
+    re-sync, since `#1074` and `#1073` hardcode local SQLite on `Builder` and
+    run resilver at startup only (Evidence).

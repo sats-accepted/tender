@@ -138,7 +138,7 @@ pub enum OnchainSendReason {
     DuplicateInFlight { existing: Box<OnchainPayment> },
     #[error("reading OS entropy for its splice")]
     Entropy(#[source] getrandom::Error),
-    /// The node refuses every send until a new start (spec 01, Failure Modes).
+    /// The node refuses every send until a new start (spec 01, Failure modes).
     #[error("the node has fail-stopped")]
     FailStopped(#[source] Box<FailStop>),
     /// Whether LDK took the attempt was not learned. LDK had nothing of it afterwards, so the send

@@ -82,7 +82,7 @@ libc = { version = "0.2" }
 
 ### END HAKARI SECTION
 
-# Spec 00, Evidence: hakari skips lightning, so this gives every member the dnssec that
+# Spec 00, External evidence: hakari skips lightning, so this gives every member the dnssec that
 # bitcoin-payment-instructions turns on; without it, tender-regtest compiles LDK Node a second time.
 [dependencies.lightning]
 version = "0.3.0-rc5"

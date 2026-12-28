@@ -849,7 +849,10 @@ checked on the date in External evidence.
     the forks): Esplora response limits and raw walk; `sqlite-thin` WAL +
     `FULL` durability (`BuildError::KVStoreDurabilityModeUnsupported`, spec
     04); single-step `VssStore` lazy removals (spec 05); `PaymentReceiveFailed`
-    (variant 255), `PaymentReceived` replay deduplication (`emitted_claim_ids`
+    (variant 255; checked 2026-12-28: the failure reason stays in memory until
+    the event is queued, `src/event.rs:1147`, so the event reports `Other`
+    after a restart and for later parts of a refused multi-part payment,
+    `src/event.rs:367`), `PaymentReceived` replay deduplication (`emitted_claim_ids`
     at fork TLV `1_000_001`), `inbound_payment_by_hash` /
     `inbound_payments_by_hash`, `Error::CorruptPaymentRecord`, outbound
     double-pay reservation with tombstones, attempt numbers/failure reasons

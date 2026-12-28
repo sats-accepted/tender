@@ -2333,7 +2333,8 @@ fn a_deposit_before_any_channel_is_spliced_in_after_the_first_receive() -> Resul
     );
     let splicing: tender_api::Balance = wallet.api_get("/balance")?;
     assert_eq!(splicing.spendable_msat, msat(49_500_000));
-    // 50,000 sat less the fee of a one-coin splice, 868 WU at 253 sat/kWu (spec 03, Evidence).
+    // 50,000 sat less the fee of a one-coin splice, 868 WU at 253 sat/kWu (spec 03, External
+    // evidence).
     assert_eq!(splicing.pending_msat, msat(49_780_000));
     assert_eq!(
         splicing.pending,
@@ -2376,7 +2377,7 @@ fn a_deposit_too_small_for_its_fee_waits_until_more_arrives() -> Result<(), Box<
     lsp_at_tip(&project)?;
 
     // Too little fee history for an estimate, so the bid is LDK's floor of 253 sat/kWu
-    // (spec 03, Evidence): a 221 sat fee on 600 sat.
+    // (spec 03, External evidence): a 221 sat fee on 600 sat.
     let held = events.wait_past_decision(&wallet, tender_api::EVENT_SPLICE_IN_HELD)?;
     let part = tender_api::HeldPart::FeeOverShare {
         amount_msat: msat(600_000),
@@ -2447,7 +2448,8 @@ fn a_deposit_too_small_for_its_fee_waits_until_more_arrives() -> Result<(), Box<
         panic!("expected one signed splicing part, got: {splicing:?}");
     };
     assert_eq!(pending_txid, &splice_txid);
-    // 1,200 sat less the fee of a two-coin splice, 1,142 WU at 253 sat/kWu (spec 03, Evidence).
+    // 1,200 sat less the fee of a two-coin splice, 1,142 WU at 253 sat/kWu (spec 03, External
+    // evidence).
     assert_eq!(amount_msat, &msat(911_000), "{splicing:?}");
     Ok(())
 }
@@ -3517,7 +3519,7 @@ fn a_link_presented_again_closes_its_session(
     Ok(())
 }
 
-/// Spec 01, Failure Modes: the Lightning wallet syncs as the node starts, so its time is set; until
+/// Spec 01, Failure modes: the Lightning wallet syncs as the node starts, so its time is set; until
 /// the on-chain wallet's first sync ends, its time and `synced_at` are null, and after it
 /// `synced_at` is the older of the two.
 fn synced_as_on_a_first_start(balance: &tender_api::Balance) -> Result<(), Box<dyn Error>> {

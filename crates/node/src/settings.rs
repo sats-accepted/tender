@@ -1,4 +1,4 @@
-//! Spec 00, Boundaries: what the wallet connects to, parsed before the node is built.
+//! Spec 00, Boundaries & constraints: what the wallet connects to, parsed before the node is built.
 
 use std::fmt;
 use std::num::{NonZeroU64, ParseIntError};
@@ -204,7 +204,7 @@ impl fmt::Display for RgsTimeout {
 }
 
 /// The room a new network graph reserves, in nodes and channels; a graph read back from LDK
-/// Node's store is sized from its contents (spec 00, Evidence).
+/// Node's store is sized from its contents (spec 00, External evidence).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NetworkGraphCapacity {
     pub nodes: usize,
@@ -272,12 +272,13 @@ impl fmt::Display for EsploraSyncConcurrency {
 }
 
 /// Prevout byte budget for one transaction on a history page: at least 640 KiB so no standard
-/// transaction can stop the sync (spec 00, Boundaries and Evidence).
+/// transaction can stop the sync (spec 00, Boundaries & constraints and External evidence).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TxPrevoutBudget(u32);
 
 impl TxPrevoutBudget {
-    /// 640 KiB: above the weight-only standard-transaction prevout ceiling (spec 00, Evidence).
+    /// 640 KiB: above the weight-only standard-transaction prevout ceiling (spec 00, External
+    /// evidence).
     pub const MIN_BYTES: u32 = 640 * 1024;
     pub const DEFAULT_BYTES: u32 = 4 * 1024 * 1024;
 
@@ -312,7 +313,7 @@ impl fmt::Display for TxPrevoutBudget {
     }
 }
 
-/// Bounds on the wallet's Esplora clients (spec 00, Boundaries).
+/// Bounds on the wallet's Esplora clients (spec 00, Boundaries & constraints).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct EsploraLimits {
     sync_concurrency: EsploraSyncConcurrency,
@@ -323,7 +324,8 @@ pub struct EsploraLimits {
 
 impl EsploraLimits {
     pub const DEFAULT_PAGE_PREVOUT_BYTES: u32 = 16 * 1024 * 1024;
-    /// 64 KiB: above `GET /blocks` (~4-6 KiB) with headroom for extra fields (spec 00, Boundaries).
+    /// 64 KiB: above `GET /blocks` (~4-6 KiB) with headroom for extra fields (spec 00, Boundaries &
+    /// constraints).
     pub const MIN_RESPONSE_BYTES: u32 = 64 * 1024;
 
     /// # Errors
@@ -351,7 +353,7 @@ impl EsploraLimits {
     }
 
     /// Bounds non-history GET JSON, text and hex bodies read by both Esplora clients (spec 00,
-    /// Boundaries); unset by default.
+    /// Boundaries & constraints); unset by default.
     ///
     /// # Errors
     ///
@@ -390,7 +392,7 @@ impl EsploraLimits {
 
 impl Default for EsploraLimits {
     /// 4 parallel requests, 4 MiB per transaction, 16 MiB per page, and no non-history response
-    /// cap (spec 00, Boundaries).
+    /// cap (spec 00, Boundaries & constraints).
     fn default() -> Self {
         Self {
             sync_concurrency: EsploraSyncConcurrency::default(),
@@ -543,7 +545,7 @@ pub struct Settings {
     /// LDK Node's 5 s when `None`.
     pub rgs_timeout: Option<RgsTimeout>,
     /// LDK's default when `None`: room for mainnet's public network there, none elsewhere (spec
-    /// 00, Evidence).
+    /// 00, External evidence).
     pub network_graph_capacity: Option<NetworkGraphCapacity>,
     pub our_to_self_delay: ToSelfDelay,
     pub max_liquidity_fee: MaxLiquidityFee,

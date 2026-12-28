@@ -1,4 +1,5 @@
-//! Spec 01, Boundaries: the daemon's configuration, from flags or their environment variables.
+//! Spec 01, Boundaries & constraints: the daemon's configuration, from flags or their environment
+//! variables.
 
 use std::ffi::OsString;
 use std::path::PathBuf;

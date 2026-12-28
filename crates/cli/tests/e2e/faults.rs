@@ -1,5 +1,5 @@
-//! Spec 01, Failure Modes: the node's fail-stop; spec 03, Receives and the splice slot: a buy
-//! held open; spec 03, Failure Modes: a lock record that no longer decodes; and spec 03, Records
+//! Spec 01, Failure modes: the node's fail-stop; spec 03, Receives and the splice slot: a buy
+//! held open; spec 03, Failure modes: a lock record that no longer decodes; and spec 03, Records
 //! and restarts: killing `tenderd` at each write of an on-chain send. All are driven by store
 //! calls the `fault-injection` build of `tenderd` fails or holds; `just e2e-faults` runs these
 //! against that build.

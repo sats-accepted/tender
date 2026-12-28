@@ -13,7 +13,7 @@ pub struct Inbound {
     /// What the channel can take now.
     pub room: Msat,
     /// The largest HTLC the channel takes now: the smaller of its in-flight cap, which follows
-    /// splices, and its value less both reserves (spec 00, Evidence).
+    /// splices, and its value less both reserves (spec 00, External evidence).
     pub htlc_maximum: Msat,
 }
 

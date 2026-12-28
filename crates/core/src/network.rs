@@ -1,11 +1,11 @@
 //! Spec 01, The data dir: the network the wallet runs on, and its directory in the data dir.
-//! Spec 00, Boundaries: any signet.
+//! Spec 00, Boundaries & constraints: any signet.
 
 use std::fmt;
 use std::str::FromStr;
 
 /// A network the wallet runs on. `Signet` is any BIP 325 signet: whichever one its chain
-/// source, RGS server and LSP serve (spec 00, Boundaries).
+/// source, RGS server and LSP serve (spec 00, Boundaries & constraints).
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Network {
     Regtest,

@@ -1,5 +1,6 @@
 //! Spec 01, The API: shared wire types, RFC 3339 timestamps, lowercase-hex hashes and the SSE
-//! stream parser for `tenderd`'s HTTP API. Spec 01, Boundaries: the socket's default path.
+//! stream parser for `tenderd`'s HTTP API. Spec 01, Boundaries & constraints: the socket's default
+//! path.
 
 mod amount;
 pub mod hex;

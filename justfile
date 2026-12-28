@@ -178,7 +178,7 @@ check-hygiene:
         justfile nix .githooks crates/regtest
     exit "$failed"
 
-# Fail when tender-core's normal dependency graph holds tokio or bitreq (spec 01, Evidence: bitcoin-payment-instructions' std and http features)
+# Fail when tender-core's normal dependency graph holds tokio or bitreq (spec 01, External evidence: bitcoin-payment-instructions' std and http features)
 check-core-graph:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -222,7 +222,7 @@ check-embedder-graph:
             || { printf 'check-embedder-graph: with [%s], the app turns on bitcoin-payment-instructions std, see README, Embedding\n' "$features" >&2; exit 1; }
     done
 
-# Fail unless every member builds lightning alike on every target, which hakari's verify skips (spec 00, Evidence)
+# Fail unless every member builds lightning alike on every target, which hakari's verify skips (spec 00, External evidence)
 check-lightning-features:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -403,7 +403,7 @@ e2e filter="": images
     cargo build -q -p tender-daemon
     cargo test -p tender-cli --test e2e -- --ignored --skip faults:: {{quote(filter)}}
 
-# Run the scenarios that fail or hold store calls (spec 01, Failure Modes) against a tenderd built with fault-injection
+# Run the scenarios that fail or hold store calls (spec 01, Failure modes) against a tenderd built with fault-injection
 e2e-faults filter="faults::": images
     cargo build -q -p tender-daemon --features fault-injection --target-dir target/faults
     TENDER_E2E_TENDERD={{quote(justfile_directory() / "target/faults/debug/tenderd")}} cargo test -p tender-cli --test e2e -- --ignored {{quote(filter)}}

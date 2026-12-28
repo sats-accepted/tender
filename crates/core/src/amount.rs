@@ -1,5 +1,5 @@
-//! Spec 00, Constraints: amounts and rates are integers, the unit in the type. Spec 01, The
-//! API: an amount on the wire is a string of decimal digits.
+//! Spec 00, Boundaries & constraints: amounts and rates are integers, the unit in the type. Spec
+//! 01, The API: an amount on the wire is a string of decimal digits.
 
 use std::fmt;
 use std::str::FromStr;

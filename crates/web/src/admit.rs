@@ -37,7 +37,7 @@ impl Port {
 
 #[derive(Debug, thiserror::Error)]
 pub enum PortError {
-    /// A browser leaves the default port out of `Host` and `Origin` (spec 01, Evidence).
+    /// A browser leaves the default port out of `Host` and `Origin` (spec 01, External evidence).
     #[error(
         "port 80 is refused: a browser leaves it out of Host and Origin, which tender web checks"
     )]

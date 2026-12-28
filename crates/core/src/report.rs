@@ -1,4 +1,5 @@
-//! Spec 01, Boundaries: an error as a surface renders it, with every cause it carries.
+//! Spec 01, Boundaries & constraints: an error as a surface renders it, with every cause it
+//! carries.
 
 use std::error::Error;
 

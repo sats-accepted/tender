@@ -1,4 +1,4 @@
-//! Spec 01 and spec 04, Failure Modes: a store that fails or holds chosen calls, wired into
+//! Spec 01 and spec 04, Failure modes: a store that fails or holds chosen calls, wired into
 //! `Wallet::start` only by the `fault-injection` feature, for the e2e scenarios that drive the
 //! node's fail-stop.
 

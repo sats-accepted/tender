@@ -350,7 +350,7 @@ impl Mnemonic {
 
     /// The node's entropy: the mnemonic's BIP39 seed, with no passphrase, derived lazily once and
     /// kept zeroized alongside the phrase. Its `Debug` and `Display` show none of it (spec 01,
-    /// Evidence; spec 02, Evidence).
+    /// External evidence; spec 02, External evidence).
     pub fn entropy(&self) -> NodeEntropy {
         // LDK Node `f6de704` (`src/entropy.rs:48-60`): `NodeEntropy` is `Copy` without `Zeroize`,
         // so cache the zeroized seed bytes and construct `NodeEntropy` via `from_seed_bytes`.

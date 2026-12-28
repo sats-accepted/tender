@@ -13,7 +13,8 @@ platforms = [
     "x86_64-unknown-linux-gnu",
 ]
 
-# Spec 00, Evidence: without this, hakari unifies tender-node's compact-graph into every build.
+# Spec 00, External evidence: without this, hakari unifies tender-node's compact-graph into every
+# build.
 # It moves with the root lightning patch (hakari fails on a stale one); `*` matches no prerelease.
 [traversal-excludes]
 third-party = [

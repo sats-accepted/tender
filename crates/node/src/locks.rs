@@ -1,4 +1,4 @@
-//! Spec 03, Failure Modes: the wallet's coins that stay locked for a reason that was lost.
+//! Spec 03, Failure modes: the wallet's coins that stay locked for a reason that was lost.
 
 use std::fmt;
 

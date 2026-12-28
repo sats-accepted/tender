@@ -61,7 +61,7 @@ const KNOWN_SECONDARIES: [&str; 7] = [
 ];
 
 /// LDK Node, `rust-lightning`, and `lightning-liquidity` `(primary, secondary)` namespaces
-/// checked by the `tender`-wipe guard (spec 04, Evidence).
+/// checked by the `tender`-wipe guard (spec 04, External evidence).
 const LDK_NAMESPACES: [(&str, &str); 26] = [
     ("", ""),
     ("archived_monitors", ""),

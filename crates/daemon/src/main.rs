@@ -244,7 +244,7 @@ async fn start(
         })
 }
 
-/// The warning each start prints while `report` applies (spec 03, Failure Modes).
+/// The warning each start prints while `report` applies (spec 03, Failure modes).
 fn lock_warning(report: &LockReport) -> Option<String> {
     let held = (!report.held.is_empty()).then(|| {
         format!(

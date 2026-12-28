@@ -191,7 +191,7 @@ pub enum PayError {
     },
     #[error("the invoice for payment {payment_hash} has expired")]
     Expired { payment_hash: PaymentHash },
-    /// The node refuses every send until a new start (spec 01, Failure Modes).
+    /// The node refuses every send until a new start (spec 01, Failure modes).
     #[error("sending payment {payment_hash}")]
     FailStopped {
         payment_hash: PaymentHash,
@@ -521,7 +521,7 @@ fn record(payment_hash: PaymentHash, stored: Option<&PaymentRecord>) -> Record {
 }
 
 /// Refuses an invoice of `invoice_currency` unless it is `network`'s; LDK takes a Simnet invoice
-/// as regtest's and refuses one only after the node reads its store (spec 01, Evidence).
+/// as regtest's and refuses one only after the node reads its store (spec 01, External evidence).
 fn on_network(
     payment_hash: PaymentHash,
     network: Network,

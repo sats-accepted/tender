@@ -41,11 +41,13 @@ allow_attributes = "deny"
 allow_attributes_without_reason = "deny"
 float_arithmetic = "deny"
 
-# Spec 00, Evidence: LDK Node's Esplora bounds call these forks, so they must match the patches in
-# LDK Node's Cargo.toml; bdk_chain and bdk_core share bdk_esplora's rev so BDK's types match.
-# Spec 01, Evidence: tender-core's bitcoin-payment-instructions asks crates.io for lightning and
-# lightning-invoice; their rev must be LDK Node's, or `Bolt11Invoice` is two types.
-# Spec 00, Evidence: tender-node's compact-graph asks crates.io for lightning, so it reaches LDK Node's.
+# Spec 00, External evidence: LDK Node's Esplora bounds call these forks, so they must match the
+# patches in LDK Node's Cargo.toml; bdk_chain and bdk_core share bdk_esplora's rev so BDK's types
+# match.
+# Spec 01, External evidence: tender-core's bitcoin-payment-instructions asks crates.io for
+# lightning and lightning-invoice; their rev must be LDK Node's, or `Bolt11Invoice` is two types.
+# Spec 00, External evidence: tender-node's compact-graph asks crates.io for lightning, so it
+# reaches LDK Node's.
 [patch.crates-io]
 bdk_chain = { git = "https://github.com/amackillop/bdk", rev = "1028b3fa89c6c5386065a56ca3c2ad7700a3d767" }
 bdk_core = { git = "https://github.com/amackillop/bdk", rev = "1028b3fa89c6c5386065a56ca3c2ad7700a3d767" }

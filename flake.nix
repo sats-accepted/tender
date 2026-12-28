@@ -9,7 +9,8 @@
     };
     crane.url = "github:ipetkov/crane";
     flake-utils.url = "github:numtide/flake-utils";
-    # Spec 00, Constraints: pre-release, pinned to the commit its Evidence was read at.
+    # Spec 00, Boundaries & constraints: pre-release, pinned to the commit its External evidence was
+    # read at.
     # Upstream d7e7a2e plus commits that build it against our LDK Node wallet-0.3 fork and
     # expose its LSPS2 existing_client_buys, contribute_only_to_own_splices and inbound splice
     # depth settings.
@@ -17,7 +18,8 @@
       url = "github:amackillop/ldk-server/3c4a6569dd5fb0504f607525ecb0805e08a4e168";
       flake = false;
     };
-    # Spec 00, Evidence: the harness's snapshot server, at the commit its Evidence was read at.
+    # Spec 00, External evidence: the harness's snapshot server, at the commit its External evidence
+    # was read at.
     rapid-gossip-sync-server = {
       url = "github:lightningdevkit/rapid-gossip-sync-server/3980d6e97a1e9de25f11b5acd2e6b6d073a1981a";
       flake = false;

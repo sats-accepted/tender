@@ -2699,7 +2699,7 @@ impl KvStore {
                     }
                 }
                 // Fail open: the duplicate scan is best-effort on top of the `id` guarantee
-                // (spec 03, Failure Modes).
+                // (spec 03, Failure modes).
                 Stored::Unreadable => {}
             }
         }

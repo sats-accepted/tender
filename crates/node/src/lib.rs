@@ -310,8 +310,8 @@ fn config(settings: &Settings, storage_dir_path: Option<&NetworkDir>) -> Config 
     }
 }
 
-/// Spec 00, Boundaries: what the wallet reads from the Esplora server is bounded wherever the
-/// bound gives a payer no way to stop the sync.
+/// Spec 00, Boundaries & constraints: what the wallet reads from the Esplora server is bounded
+/// wherever the bound gives a payer no way to stop the sync.
 fn esplora_sync_config(
     limits: EsploraLimits,
     onchain_sync_interval: Option<OnchainSyncInterval>,

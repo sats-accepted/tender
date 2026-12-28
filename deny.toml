@@ -16,7 +16,7 @@ ignore = [
 [bans]
 multiple-versions = "warn"
 deny = [
-    # RUSTSEC-2026-0543 is ignored only for these parents (spec 00, Evidence).
+    # RUSTSEC-2026-0543 is ignored only for these parents (spec 00, External evidence).
     { crate = "chrono", wrappers = ["ldk-node", "lightning-liquidity"] },
 ]
 
@@ -55,8 +55,8 @@ exceptions = [
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-# Spec 00, Constraints: LDK Node and LDK from our forks, carrying our patches; Boundaries:
-# esplora-client and bdk_esplora from forks for the Esplora bounds; spec 01, Evidence:
+# Spec 00, Boundaries & constraints: LDK Node and LDK from our forks, carrying our patches, and
+# esplora-client and bdk_esplora from forks for the Esplora bounds; spec 01, External evidence:
 # bitcoin-payment-instructions from our fork.
 allow-git = [
   "https://github.com/amackillop/bdk",

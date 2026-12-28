@@ -773,6 +773,11 @@ detection.
   - While the outcome is unknown the button is enabled. A bump replaces the
     send's own transaction, so another press cannot pay twice, and a splice
     bump still running refuses a second one (spec 03, Sends on chain).
+  - A press while the outcome is unknown may post nothing, or be refused.
+    Neither shows that the earlier bump is over, so its outcome stays unknown
+    until a read or an `onchain_payment_bump_failed` event ends it. Such an
+    event that arrives during the press ends it too, and the page says the
+    bump failed.
 - A page whose bridge is gone ends its session for good. When a request
   cannot reach the bridge, its answer is unsigned or fails the key, it is
   answered `401`, the event ticket's request included, or its read of

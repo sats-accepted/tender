@@ -31,6 +31,7 @@ const ACCEPTED = "The bump request was accepted, but reading the send failed; ou
 const INTERRUPTED = "Stream interrupted while waiting for bump; outcome unknown. You can check again or retry.";
 const NEGOTIATING = "Fee bump negotiating…";
 const FAILED = "Bump failed: peer_disconnected.";
+const EARLIER = "Earlier bump outcome is still unknown.";
 
 function ok(body: unknown = CONFIRMING): Answer {
   return { kind: "ok", status: 200, body };
@@ -447,4 +448,66 @@ test("a bump-failed event for another send is ignored, and 422 min_fee_rate_sat_
   await post(parsed(422, body, null));
   assert.equal(tooLow().phase, "idle");
   assert.ok(tooLow().note?.includes("14 sat/vB"), tooLow().note ?? "missing note");
+});
+
+/** A harness pressing again after a bump whose outcome is unknown. */
+async function retrying() {
+  const made = await posted();
+  await made.post(unreadable);
+  void made.flow.bump("8");
+  return made;
+}
+
+test("a retry whose pre-bump read fails stays unknown, and a late failure still ends it", async () => {
+  for (const given of [refusal(DAEMON_FAILED, 502), ok({ nonsense: true }), "throws"] as const) {
+    const { flow, gets, posts, last, get } = await retrying();
+    if (given === "throws") {
+      gets.at(-1)?.fail(new Error("broke"));
+      await settle();
+    } else {
+      await get(given);
+    }
+    assert.deepEqual([last().phase, posts.length], ["unknown", 1]);
+    assert.ok(last().note?.startsWith("Nothing was posted"), last().note ?? "missing note");
+    assert.ok(last().note?.endsWith(EARLIER), last().note ?? "missing note");
+    flow.event(bumpFailed);
+    assert.deepEqual([last().phase, last().note], ["idle", FAILED]);
+  }
+});
+
+test("a retry that is refused stays unknown, and a late failure still ends it", async () => {
+  for (const given of [refusal(DAEMON_UNREACHABLE, 502), refusal("/problems/bump-fee-rate-too-low", 422)]) {
+    const { flow, last, get, post } = await retrying();
+    await get(ok());
+    await post(given);
+    assert.equal(last().phase, "unknown");
+    assert.ok(last().note?.endsWith(EARLIER), last().note ?? "missing note");
+    flow.event(bumpFailed);
+    assert.deepEqual([last().phase, last().note], ["idle", FAILED]);
+  }
+});
+
+test("a refused retry is idle where a newer read shows the earlier bump over", async () => {
+  const { flow, last, read, get, post } = await retrying();
+  await get(ok());
+  flow.refresh();
+  await read(REPLACED);
+  await post(refusal(DAEMON_UNREACHABLE, 502));
+  assert.deepEqual([last().phase, last().note], ["idle", `Replaced with txid ${REPLACED.txid}.`]);
+});
+
+test("a failure reported during a retry that starts no bump is said", async () => {
+  for (const given of [refusal(DAEMON_FAILED, 502), ok(wire("confirmed")), { kind: "ended" } as const]) {
+    const { flow, posts, last, get } = await retrying();
+    flow.event(bumpFailed);
+    await get(given);
+    assert.deepEqual([last().phase, posts.length], ["idle", 1]);
+    assert.ok(last().note?.endsWith(FAILED), last().note ?? "missing note");
+  }
+  const { flow, last, get, post } = await retrying();
+  await get(ok());
+  flow.event(bumpFailed);
+  await post(refusal(DAEMON_UNREACHABLE, 502));
+  assert.equal(last().phase, "idle");
+  assert.ok(last().note?.endsWith(FAILED), last().note ?? "missing note");
 });

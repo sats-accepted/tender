@@ -30,10 +30,17 @@ type Phase =
   /** `before` is the txid the bump set out to replace. */
   | { readonly kind: "negotiating"; readonly before: string }
   /** What the stream said since the press, which the post's answer does not repeat. */
-  | { readonly kind: "submitting"; readonly failed: Failure | null; readonly interrupted: boolean }
+  | {
+      readonly kind: "submitting";
+      readonly failed: Failure | null;
+      readonly interrupted: boolean;
+      /** The `before` of the unknown bump this press retries. */
+      readonly prior: string | null;
+    }
   | { readonly kind: "unknown"; readonly before: string };
 
 const ACCEPTED = "The bump request was accepted, but reading the send failed; outcome unknown.";
+const EARLIER = "Earlier bump outcome is still unknown.";
 const INTERRUPTED = "Stream interrupted while waiting for bump; outcome unknown. You can check again or retry.";
 const NEGOTIATING = "Fee bump negotiating…";
 const UNSURE = "The bump request may have been made; outcome unknown. Check again or retry.";
@@ -156,7 +163,8 @@ export class OnchainDetailFlow {
       this.#show();
       return;
     }
-    this.#phase = { kind: "submitting", failed: null, interrupted: false };
+    const prior = this.#phase.kind === "unknown" ? this.#phase.before : null;
+    this.#phase = { kind: "submitting", failed: null, interrupted: false, prior };
     this.#note = null;
     this.#show();
     let before: string | null = null;
@@ -166,12 +174,12 @@ export class OnchainDetailFlow {
         return;
       }
       if (first.kind !== "value") {
-        this.#idle(first.kind === "said" ? `Nothing was posted: ${first.message}` : null);
+        this.#stopOrUnknown(first.kind === "said" ? `Nothing was posted: ${first.message}` : null);
         return;
       }
       const { state } = this.#payment ?? first.value;
       if (state.kind !== "confirming") {
-        this.#idle(`Nothing was posted: the send is ${state.kind}.`);
+        this.#idle(this.#withFailure(`Nothing was posted: the send is ${state.kind}.`));
         return;
       }
       before = state.txid;
@@ -186,7 +194,7 @@ export class OnchainDetailFlow {
         return;
       }
       if (before === null) {
-        this.#idle("Nothing was posted.");
+        this.#stopOrUnknown("Nothing was posted.");
       } else {
         this.#unknown(before, UNSURE);
       }
@@ -209,7 +217,7 @@ export class OnchainDetailFlow {
         return;
       case "said":
         if (refusedBump(answer)) {
-          this.#idle(this.#withFailure(posted.message));
+          this.#stopOrUnknown(posted.message);
         } else if (answer.kind === "problem" && answer.status === 409) {
           this.#unknown(before, posted.message);
         } else {
@@ -307,6 +315,18 @@ export class OnchainDetailFlow {
     return this.#phase.kind === "submitting" && this.#phase.failed !== null
       ? `${message} ${bumpFailed(this.#phase.failed)}`
       : message;
+  }
+
+  /** Ends a press that started no bump; one that was retrying an unknown bump leaves it unknown. */
+  #stopOrUnknown(note: string | null): void {
+    const failed = this.#phase.kind === "submitting" ? this.#phase.failed : null;
+    if (failed !== null) {
+      this.#idle(note === null ? bumpFailed(failed) : this.#withFailure(note));
+    } else if (this.#phase.kind === "submitting" && this.#phase.prior !== null) {
+      this.#unknown(this.#phase.prior, note === null ? UNSURE : `${note} ${EARLIER}`);
+    } else {
+      this.#idle(note);
+    }
   }
 
   #idle(note: string | null): void {

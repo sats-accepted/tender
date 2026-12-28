@@ -1063,7 +1063,7 @@ pub enum RecordDecodeError {
     InvalidAmount(#[source] NotExactAmount),
     #[error("record contribution flag {tag} is invalid (expected 0 or 1)")]
     InvalidContributionTag { tag: u8 },
-    #[error("record direct attempt version {version} is not below next_direct_version {next}")]
+    #[error("record direct attempt version {version} is invalid for next_direct_version {next}")]
     InvalidDirectVersion { next: u32, version: u32 },
     #[error("record failure flag {tag} is invalid (expected 0 or 1)")]
     InvalidFailureTag { tag: u8 },

@@ -1886,8 +1886,12 @@ fn decode(bytes: &[u8]) -> Result<OnchainSend, RecordDecodeError> {
     let request = decode_request(&mut reader)?;
     let attempt = decode_attempt(&mut reader, found)?;
     let next_direct_version = if found >= 2 { reader.u32()? } else { 0 };
+    // An unbuilt attempt is the latest to take a version; bumps take later ones once it is built.
     if let AttemptKind::Direct { version } = attempt.kind
-        && next_direct_version <= version
+        && match attempt.built {
+            None => version.checked_add(1) != Some(next_direct_version),
+            Some(_) => next_direct_version <= version,
+        }
     {
         return Err(RecordDecodeError::InvalidDirectVersion {
             next: next_direct_version,
@@ -1928,7 +1932,7 @@ fn decode(bytes: &[u8]) -> Result<OnchainSend, RecordDecodeError> {
             }
             if let Some(pending) = signed.pending_direct_bump
                 && (pending <= base
-                    || pending >= next_direct_version
+                    || pending.checked_add(1) != Some(next_direct_version)
                     || signed
                         .latest_direct_bump
                         .is_some_and(|latest| pending <= latest))
@@ -8792,6 +8796,41 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_direct_version_not_just_below_next_makes_the_record_unreadable() {
+        let negotiating = OnchainSend {
+            attempt: direct_attempt(0),
+            ..direct_send(0, 2, Recorded::Negotiating)
+        };
+        let stale_pending = built_direct_send(0, 3, &[7], Some(1), None);
+        for (bad, expected) in [
+            (
+                negotiating,
+                RecordDecodeError::InvalidDirectVersion {
+                    next: 2,
+                    version: 0,
+                },
+            ),
+            (
+                stale_pending,
+                RecordDecodeError::InvalidPendingDirectBump {
+                    base: 0,
+                    latest: None,
+                    next: 3,
+                    pending: 1,
+                },
+            ),
+        ] {
+            assert_eq!(decode(&encode(&bad)), Err(expected));
+            let (memory, kv) = store();
+            put(&memory, ID, encode(&bad));
+            assert!(matches!(
+                block_on(kv.stored_record(ID)),
+                Ok(Stored::Unreadable)
+            ));
+        }
+    }
+
+    #[test]
     fn record_v3_decodes_v1_and_v2_and_rejects_invalid_bump_invariants() {
         let splice_signed = send(versions(&[7]));
         assert_eq!(decode(&v1_bytes_of(&splice_signed)), Ok(splice_signed));
@@ -8843,7 +8882,7 @@ pub(crate) mod tests {
 
         let latest_on_unbuilt = OnchainSend {
             attempt: direct_attempt(0),
-            ..built_direct_send(0, 2, &[7, 9], None, Some(1))
+            ..built_direct_send(0, 1, &[7, 9], None, Some(1))
         };
         assert_eq!(
             decode(&encode(&latest_on_unbuilt)),

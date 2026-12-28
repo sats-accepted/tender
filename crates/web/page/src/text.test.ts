@@ -327,36 +327,35 @@ test("an on-chain send says pending only while negotiating, and an unknown or ze
   assert.equal(shown[4]?.get("Failure"), "peer_disconnected");
 });
 
-test("on-chain confirmation lines cover exact amounts, send-all warning, fee rate, and overrides", () => {
-  const id = "aa".repeat(32);
+test("on-chain confirmation lines name the amount, fee, source and what was overridden", () => {
+  const [splice, , direct] = (fixture("onchain-preflight") as unknown[]).map(decode.onchainPreflight);
+  assert.ok(splice && direct);
+  const pending = { id: "aa".repeat(32), belowEstimate: false, sendAnyway: false, mayExist: false };
+  const all = { ...pending, base: { address: "bcrt1qtest", all: true } as const };
+  assert.deepEqual(text.onchainConfirmation(all, direct), [
+    "To bcrt1qtest.",
+    "Amount: All (50000 sat).",
+    "Not included: 5000 sat locked.",
+    "Est. fee: ~321 sat (12 sat/vB).",
+    "Sent from on-chain coins.",
+  ]);
+  assert.deepEqual(text.onchainConfirmation(all, splice).slice(-1), ["Spliced out of the channel, which stays open."]);
+  const exact = { ...pending, base: { address: "bcrt1qtest", amount_msat: "50000000" } };
   assert.deepEqual(
-    text.onchainConfirmation({
-      id,
-      base: { address: "bcrt1qtest", all: true },
-      belowEstimate: false,
-      sendAnyway: false,
-      mayExist: false,
-    }),
-    [
-      "To bcrt1qtest.",
-      "Send all: with a channel, this sends the most the channel can and keeps it open. Without a channel, it sends all confirmed coins.",
-      "Fee rate: the wallet's estimate, within its limit.",
-    ],
-  );
-  assert.deepEqual(
-    text.onchainConfirmation({
-      id,
-      base: { address: "bcrt1qtest", amount_msat: "50000000", fee_rate_sat_per_vb: 3 },
-      belowEstimate: true,
-      sendAnyway: true,
-      mayExist: false,
-    }),
+    text.onchainConfirmation(
+      { ...exact, belowEstimate: true, sendAnyway: true },
+      { ...splice, estimate: 20 as typeof splice.estimate },
+    ),
     [
       "To bcrt1qtest.",
       "Amount 50000 sat, and the fee on top.",
-      "Fee rate 3 sat/vB.",
-      "Below the estimate, so it may take long to confirm.",
+      "Est. fee: ~321 sat (12 sat/vB).",
+      "Spliced out of the channel.",
+      "Below the estimate of 20 sat/vB, so it may take long to confirm.",
       "Sent although an earlier send to this address and amount may still confirm.",
     ],
   );
+  assert.deepEqual(text.onchainConfirmation({ ...exact, belowEstimate: true }, splice).slice(-1), [
+    "Below the estimate, so it may take long to confirm.",
+  ]);
 });

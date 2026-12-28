@@ -9,6 +9,7 @@ import {
   type Fields,
   type NewOnchainPayment,
   OnchainSendFlow,
+  type PreflightOnchainPayment,
   type View,
   onchainRequest,
   proof,
@@ -23,6 +24,7 @@ const BELOW = "/problems/fee-rate-below-estimate";
 const CONFLICT = "/problems/onchain-payment-id-conflict";
 const EXISTS = "/problems/onchain-payment-exists";
 
+const [QUOTE] = fixture("onchain-preflight") as unknown[];
 const payments = fixture("onchain-payments") as { id: string; state: string }[];
 const confirming = payments.find((payment) => payment.state === "confirming");
 const failedPayment = payments.find((payment) => payment.state === "failed");
@@ -44,13 +46,21 @@ interface Call {
 /** A flow whose requests wait until a test answers them, and whose ids count up. */
 function harness() {
   const posts: (Call & { path: string; body: NewOnchainPayment })[] = [];
+  const checks: (Call & { body: PreflightOnchainPayment })[] = [];
   const gets: (Call & { path: string })[] = [];
   const views: { view: View; locked: boolean }[] = [];
   const sent: string[] = [];
   const failures: unknown[] = [];
   let minted = 0;
   const flow = new OnchainSendFlow({
-    post: (path, body) => new Promise((answer, fail) => posts.push({ path, body, answer, fail })),
+    post: (path, body) =>
+      new Promise((answer, fail) => {
+        if (path === "/api/onchain-payments/preflight") {
+          checks.push({ body, answer, fail });
+        } else {
+          posts.push({ path, body: body as NewOnchainPayment, answer, fail });
+        }
+      }),
     get: (path) => new Promise((answer, fail) => gets.push({ path, answer, fail })),
     random: (bytes) => bytes.fill(++minted),
     show: (view, locked) => views.push({ view, locked }),
@@ -76,13 +86,24 @@ function harness() {
     gets.at(-1)?.answer(given);
     await settle();
   };
-  return { flow, posts, gets, views, sent, failures, confirm, press, check };
+  const entered = () => {
+    const view = views.at(-1)?.view;
+    assert.ok(view?.step === "enter");
+    return view;
+  };
+  /** Answers the latest preflight. */
+  const quote = async (given: Answer = ok(QUOTE)): Promise<void> => {
+    checks.at(-1)?.answer(given);
+    await settle();
+  };
+  return { flow, posts, checks, gets, views, sent, failures, confirm, entered, press, check, quote };
 }
 
 /** A harness at the confirmation of `fields`. */
-function reviewed(fields: Partial<Fields> = {}) {
+async function reviewed(fields: Partial<Fields> = {}) {
   const made = harness();
   made.flow.review({ ...FIELDS, ...fields });
+  await made.quote();
   return made;
 }
 
@@ -114,18 +135,21 @@ test("an empty address, a zero or partial amount and a bad rate are refused", ()
   }
 });
 
-test("a refused form posts nothing and mints nothing", () => {
-  const { flow, posts, views } = harness();
+test("a refused form posts nothing and mints nothing", async () => {
+  const { flow, posts, checks, views, quote } = harness();
   flow.review({ ...FIELDS, address: "" });
-  assert.deepEqual(views.at(-1), { view: { step: "enter", note: "Enter an address." }, locked: false });
+  const refusedForm = { step: "enter", note: "Enter an address.", link: null, override: null };
+  assert.deepEqual(views.at(-1), { view: refusedForm, locked: false });
+  assert.equal(checks.length, 0);
   flow.review(FIELDS);
+  await quote();
   const last = views.at(-1)?.view;
   assert.ok(last?.step === "confirm" && last.pending.id === FIRST);
   assert.equal(posts.length, 0);
 });
 
 test("a confirmation posts one id, once while in flight, and goes to the payment", async () => {
-  const { flow, posts, sent, confirm } = reviewed();
+  const { flow, posts, sent, confirm } = await reviewed();
   void flow.send();
   void flow.send();
   flow.back();
@@ -167,7 +191,7 @@ test("only the listed answers prove anything about the id", () => {
 
 test("a definitive refusal leaves Back open, and links what it names", async () => {
   for (const [type, status, proven] of PROOFS.filter(([, , proven]) => proven !== "unsure")) {
-    const { flow, views, press, confirm } = reviewed();
+    const { flow, views, press, confirm } = await reviewed();
     await press(flow.send, refusal(type, status, EXISTING));
     const view = confirm();
     assert.ok(!view.pending.mayExist && !view.locked && !view.busy, `${proven} ${type}`);
@@ -185,7 +209,7 @@ test("anything else locks the confirmation to the same id and body", async () =>
     parsed(500, new TextEncoder().encode("{"), null),
   ];
   for (const given of unsure) {
-    const { flow, views, press, confirm } = reviewed();
+    const { flow, views, press, confirm } = await reviewed();
     const first = await press(flow.send, given);
     const view = confirm();
     assert.ok(view.pending.mayExist && view.locked && !view.busy);
@@ -199,7 +223,7 @@ test("anything else locks the confirmation to the same id and body", async () =>
 });
 
 test("a post that throws is unsure and reported", async () => {
-  const { flow, posts, failures, confirm } = reviewed();
+  const { flow, posts, failures, confirm } = await reviewed();
   void flow.send();
   posts[0]?.fail(new Error("broke"));
   await settle();
@@ -214,7 +238,7 @@ test("a silent answer after a daemon failure keeps the send sticky", async () =>
     ["/problems/malformed-body", 400],
     [EXISTS, 409],
   ] as const) {
-    const { flow, views, press, confirm } = reviewed();
+    const { flow, views, press, confirm } = await reviewed();
     await press(flow.send, refusal(DAEMON_FAILED, 502));
     const retried = await press(flow.send, refusal(type, status));
     const view = confirm();
@@ -228,7 +252,7 @@ test("a silent answer after a daemon failure keeps the send sticky", async () =>
 });
 
 test("a 422 after a daemon failure clears it", async () => {
-  const { flow, views, press, confirm } = reviewed();
+  const { flow, views, press, confirm } = await reviewed();
   await press(flow.send, refusal(DAEMON_FAILED, 502));
   await press(flow.send, refusal("/problems/amount-over-maximum", 422));
   assert.ok(!confirm().pending.mayExist && !confirm().locked);
@@ -237,7 +261,7 @@ test("a 422 after a daemon failure clears it", async () => {
 });
 
 test("send anyway mints one id, however often it is pressed after a failure", async () => {
-  const { flow, press, confirm } = reviewed();
+  const { flow, press, confirm } = await reviewed();
   await press(flow.send, refusal(DUPLICATE, 409, EXISTING));
   assert.deepEqual(confirm().offer, { kind: "sendAnyway" });
   assert.equal(confirm().link, EXISTING);
@@ -248,7 +272,7 @@ test("send anyway mints one id, however often it is pressed after a failure", as
 });
 
 test("duplicate then below estimate keeps both overrides under one id", async () => {
-  const { flow, press, confirm } = reviewed({ feeRate: "2" });
+  const { flow, press, confirm } = await reviewed({ feeRate: "2" });
   await press(flow.send, refusal(DUPLICATE, 409, EXISTING));
   await press(flow.sendAnyway, refusal(BELOW, 422));
   assert.deepEqual(confirm().offer, { kind: "belowEstimate", rate: 2 });
@@ -264,8 +288,8 @@ test("duplicate then below estimate keeps both overrides under one id", async ()
   assert.deepEqual(await press(flow.sendBelowEstimate, refusal(DAEMON_FAILED, 502)), both);
 });
 
-test("an override not offered posts nothing", () => {
-  const { flow, posts } = reviewed();
+test("an override not offered posts nothing", async () => {
+  const { flow, posts } = await reviewed();
   void flow.sendAnyway();
   void flow.sendBelowEstimate();
   void flow.sendUnderNewId();
@@ -273,7 +297,7 @@ test("an override not offered posts nothing", () => {
 });
 
 test("below estimate is offered by its type, not by a problem naming an estimate", async () => {
-  const { flow, press, confirm } = reviewed({ feeRate: "2" });
+  const { flow, press, confirm } = await reviewed({ feeRate: "2" });
   const overLimit = parsed(
     422,
     new TextEncoder().encode(
@@ -286,7 +310,7 @@ test("below estimate is offered by its type, not by a problem naming an estimate
 });
 
 test("an id conflict allows a new id only once a read shows the send failed", async () => {
-  const { flow, posts, gets, press, check, confirm } = reviewed();
+  const { flow, posts, gets, press, check, confirm } = await reviewed();
   await press(flow.send, refusal(CONFLICT, 409, FIRST));
   assert.deepEqual(confirm().offer, { kind: "idConflict", failed: false });
   assert.equal(confirm().link, FIRST);
@@ -306,7 +330,7 @@ test("an id conflict allows a new id only once a read shows the send failed", as
 });
 
 test("a read showing the send failed clears a send that may have been made", async () => {
-  const { flow, press, check, confirm } = reviewed();
+  const { flow, press, check, confirm } = await reviewed();
   await press(flow.send, refusal(DAEMON_FAILED, 502));
   await check(ok(confirming));
   assert.ok(confirm().pending.mayExist && confirm().locked);
@@ -316,7 +340,7 @@ test("a read showing the send failed clears a send that may have been made", asy
 
 test("an answer or failure after leave is dropped", async () => {
   for (const settled of [(call: Call) => call.answer(ok(confirming, 201)), (call: Call) => call.fail(new Error("late"))]) {
-    const { flow, posts, views, sent, failures } = reviewed();
+    const { flow, posts, views, sent, failures } = await reviewed();
     void flow.send();
     flow.leave();
     const shown = views.length;
@@ -328,11 +352,87 @@ test("an answer or failure after leave is dropped", async () => {
 });
 
 test("a read answered after Back is dropped", async () => {
-  const { flow, gets, views } = reviewed();
+  const { flow, gets, views } = await reviewed();
   void flow.check();
   flow.back();
   const shown = views.length;
   gets[0]?.answer(ok(failedPayment));
   await settle();
   assert.equal(views.length, shown);
+});
+
+test("a check blocks a second one, mints nothing until answered, and is dropped after Back or leave", async () => {
+  for (const left of [(flow: OnchainSendFlow) => flow.back(), (flow: OnchainSendFlow) => flow.leave()]) {
+    const { flow, checks, views, quote } = harness();
+    flow.review(FIELDS);
+    flow.review(FIELDS);
+    flow.takeOverride();
+    assert.equal(checks.length, 1);
+    assert.deepEqual(checks[0]?.body, { address: "bcrt1qaddress", amount_msat: "500000" });
+    assert.deepEqual(views.at(-1), {
+      view: { step: "checking", base: { address: "bcrt1qaddress", amount_msat: "500000" } },
+      locked: false,
+    });
+    left(flow);
+    const shown = views.length;
+    await quote();
+    assert.equal(views.length, shown);
+  }
+});
+
+test("a check that is refused returns to the form with what the answer says", async () => {
+  for (const [type, status] of [
+    ["/problems/fee-rate-over-limit", 422],
+    ["/problems/amount-over-maximum", 422],
+    ["/problems/channel-unusable", 503],
+    [BELOW, 422],
+  ] as const) {
+    const { flow, posts, entered, quote } = harness();
+    flow.review(FIELDS);
+    await quote(refusal(type, status));
+    assert.deepEqual(entered(), { step: "enter", note: "t: d", link: null, override: null }, type);
+    assert.equal(posts.length, 0);
+  }
+});
+
+test("a check that throws returns to the form and is reported", async () => {
+  const { flow, checks, entered, failures } = harness();
+  flow.review(FIELDS);
+  checks[0]?.fail(new Error("broke"));
+  await settle();
+  assert.equal(entered().note, "The check failed.");
+  assert.equal(failures.length, 1);
+});
+
+test("overrides taken at the form accumulate and reach the confirmation and the send", async () => {
+  const orders = [
+    [refusal(DUPLICATE, 409, EXISTING), refusal(BELOW, 422)],
+    [refusal(BELOW, 422), refusal(DUPLICATE, 409, EXISTING)],
+  ];
+  for (const refusals of orders) {
+    const { flow, checks, entered, press, confirm, quote } = harness();
+    flow.review({ ...FIELDS, feeRate: "2" });
+    for (const given of refusals) {
+      await quote(given);
+      assert.ok(entered().override !== null);
+      flow.takeOverride();
+    }
+    await quote();
+    const overrides = { below_estimate: true, send_anyway: true };
+    const base = { address: "bcrt1qaddress", amount_msat: "500000", fee_rate_sat_per_vb: 2 };
+    assert.deepEqual(checks.at(-1)?.body, { ...base, ...overrides });
+    assert.equal(confirm().duplicateLink, EXISTING);
+    assert.deepEqual(await press(flow.send, refusal(DAEMON_FAILED, 502)), { id: FIRST, ...base, ...overrides });
+  }
+});
+
+test("an edit of the form drops the override, so it never applies to another request", async () => {
+  const { flow, checks, entered, quote } = harness();
+  flow.review(FIELDS);
+  await quote(refusal(DUPLICATE, 409, EXISTING));
+  assert.equal(entered().link, EXISTING);
+  flow.edited();
+  assert.equal(entered().override, null);
+  flow.takeOverride();
+  assert.equal(checks.length, 1);
 });

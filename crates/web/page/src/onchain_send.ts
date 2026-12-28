@@ -4,7 +4,7 @@
 import { type SatsRefusal, sats, wholeRate } from "./amount.js";
 import { type Answer, DAEMON_UNREACHABLE, hex } from "./api.js";
 import * as decode from "./decode.js";
-import type { OnchainPayment } from "./domain.js";
+import type { OnchainPayment, OnchainPaymentPreflight } from "./domain.js";
 import { outcome } from "./outcome.js";
 import * as text from "./text.js";
 
@@ -21,12 +21,14 @@ export type BaseRequest = {
   readonly fee_rate_sat_per_vb?: number;
 } & ({ readonly all: true; readonly amount_msat?: never } | { readonly all?: never; readonly amount_msat: string });
 
-/** The body of `POST /api/onchain-payments`. */
-export type NewOnchainPayment = BaseRequest & {
-  readonly id: string;
+/** The body of `POST /api/onchain-payments/preflight`. */
+export type PreflightOnchainPayment = BaseRequest & {
   readonly below_estimate?: true;
   readonly send_anyway?: true;
 };
+
+/** The body of `POST /api/onchain-payments`. */
+export type NewOnchainPayment = PreflightOnchainPayment & { readonly id: string };
 
 export type Refusal =
   | { readonly field: "address"; readonly reason: "empty" }
@@ -125,16 +127,22 @@ export interface Pending {
   readonly mayExist: boolean;
 }
 
-export function body(pending: Pending): NewOnchainPayment {
+/** A request and the overrides chosen for it. */
+type Chosen = Pick<Pending, "base" | "belowEstimate" | "sendAnyway">;
+
+function checked(chosen: Chosen): PreflightOnchainPayment {
   return {
-    id: pending.id,
-    ...pending.base,
-    ...(pending.belowEstimate ? { below_estimate: true as const } : {}),
-    ...(pending.sendAnyway ? { send_anyway: true as const } : {}),
+    ...chosen.base,
+    ...(chosen.belowEstimate ? { below_estimate: true as const } : {}),
+    ...(chosen.sendAnyway ? { send_anyway: true as const } : {}),
   };
 }
 
-function offered(pending: Pending, answer: Answer): Offer {
+export function body(pending: Pending): NewOnchainPayment {
+  return { id: pending.id, ...checked(pending) };
+}
+
+function offered(pending: Chosen, answer: Answer): Offer {
   if (answer.kind !== "problem") {
     return { kind: "none" };
   }
@@ -153,11 +161,33 @@ function offered(pending: Pending, answer: Answer): Offer {
   }
 }
 
+/** The overrides taken at the form, each after the refusal it answers. */
+export interface Approved {
+  readonly belowEstimate: boolean;
+  /** Set once `send_anyway` was chosen; `link` is the open send it passes, if the refusal named it. */
+  readonly duplicate: { readonly link: string | null } | null;
+}
+
+/** The override a refused check offers for `base`, which an edit of the form drops. */
+export type EnterOverride = { readonly base: BaseRequest; readonly approved: Approved } & (
+  | { readonly kind: "belowEstimate"; readonly rate: number }
+  | { readonly kind: "sendAnyway"; readonly link: string | null }
+);
+
 export type View =
-  | { readonly step: "enter"; readonly note: string | null }
+  | {
+      readonly step: "enter";
+      readonly note: string | null;
+      /** The send the refusal named. */
+      readonly link: string | null;
+      readonly override: EnterOverride | null;
+    }
+  | { readonly step: "checking"; readonly base: BaseRequest }
   | {
       readonly step: "confirm";
       readonly pending: Pending;
+      readonly preflight: OnchainPaymentPreflight;
+      readonly duplicateLink: string | null;
       readonly offer: Offer;
       readonly busy: boolean;
       readonly note: string | null;
@@ -165,13 +195,15 @@ export type View =
       readonly link: string | null;
     };
 
+type Confirm = Extract<View, { step: "confirm" }>;
+
 /** Whether leaving the confirmation, by Back or the mode switch, is refused. */
 export function locked(view: View, posting: boolean): boolean {
   return view.step === "confirm" && (posting || view.pending.mayExist);
 }
 
 export interface Source {
-  post(path: string, body: NewOnchainPayment): Promise<Answer>;
+  post(path: string, body: PreflightOnchainPayment | NewOnchainPayment): Promise<Answer>;
   get(path: string): Promise<Answer>;
   random(bytes: Uint8Array<ArrayBuffer>): Uint8Array<ArrayBuffer>;
   show(view: View, locked: boolean): void;
@@ -181,9 +213,26 @@ export interface Source {
 
 const UNSURE = "The request may have been made.";
 
+function entering(note: string | null): View {
+  return { step: "enter", note, link: null, override: null };
+}
+
+function override(base: BaseRequest, approved: Approved, answer: Answer): EnterOverride | null {
+  const chosen = { base, belowEstimate: approved.belowEstimate, sendAnyway: approved.duplicate !== null };
+  const offer = offered(chosen, answer);
+  switch (offer.kind) {
+    case "belowEstimate":
+      return { base, approved, kind: offer.kind, rate: offer.rate };
+    case "sendAnyway":
+      return { base, approved, kind: offer.kind, link: answer.kind === "problem" ? answer.onchainPayment : null };
+    default:
+      return null;
+  }
+}
+
 /** The send's steps. An answer to a step since left, by `back` or `leave`, is dropped. */
 export class OnchainSendFlow {
-  #view: View = { step: "enter", note: null };
+  #view: View = entering(null);
   #generation = 0;
   #posting = false;
 
@@ -195,7 +244,14 @@ export class OnchainSendFlow {
       return;
     }
     this.#generation += 1;
-    this.#show({ step: "enter", note: null });
+    this.#show(entering(null));
+  }
+
+  /** The form changed, so what a refusal offered is for a request it no longer describes. */
+  edited(): void {
+    if (this.#view.step === "enter" && this.#view.override !== null) {
+      this.#show({ ...this.#view, override: null });
+    }
   }
 
   review(fields: Fields): void {
@@ -204,11 +260,24 @@ export class OnchainSendFlow {
     }
     const request = onchainRequest(fields);
     if (request.kind === "refused") {
-      this.#show({ step: "enter", note: refused(request) });
+      this.#show(entering(refused(request)));
       return;
     }
-    const pending = { id: this.#mint(), base: request.body, belowEstimate: false, sendAnyway: false, mayExist: false };
-    this.#show({ step: "confirm", pending, offer: { kind: "none" }, busy: false, note: null, link: null });
+    void this.#preflight(request.body, { belowEstimate: false, duplicate: null });
+  }
+
+  /** Checks the refused request again with the override its refusal offered. */
+  takeOverride(): void {
+    if (this.#view.step !== "enter" || this.#view.override === null) {
+      return;
+    }
+    const taken = this.#view.override;
+    void this.#preflight(
+      taken.base,
+      taken.kind === "belowEstimate"
+        ? { ...taken.approved, belowEstimate: true }
+        : { ...taken.approved, duplicate: { link: taken.link } },
+    );
   }
 
   /** Posts the pending send under its id. It never posts again by itself. */
@@ -271,6 +340,59 @@ export class OnchainSendFlow {
     this.#generation += 1;
   }
 
+  async #preflight(base: BaseRequest, approved: Approved): Promise<void> {
+    const generation = this.#generation;
+    this.#show({ step: "checking", base });
+    try {
+      const chosen = { base, belowEstimate: approved.belowEstimate, sendAnyway: approved.duplicate !== null };
+      const answer = await this.source.post("/api/onchain-payments/preflight", checked(chosen));
+      if (generation === this.#generation) {
+        this.#checked(base, approved, answer);
+      }
+    } catch (error) {
+      if (generation === this.#generation) {
+        this.#show(entering("The check failed."));
+        this.source.failed(error);
+      }
+    }
+  }
+
+  #checked(base: BaseRequest, approved: Approved, answer: Answer): void {
+    const read = outcome(answer, decode.onchainPreflight, false);
+    switch (read.kind) {
+      case "said":
+        this.#show({
+          step: "enter",
+          note: read.message,
+          link: answer.kind === "problem" ? answer.onchainPayment : null,
+          override: override(base, approved, answer),
+        });
+        return;
+      case "silent":
+        this.#show(entering(null));
+        return;
+      case "value": {
+        const pending = {
+          id: this.#mint(),
+          base,
+          belowEstimate: approved.belowEstimate,
+          sendAnyway: approved.duplicate !== null,
+          mayExist: false,
+        };
+        this.#show({
+          step: "confirm",
+          pending,
+          preflight: read.value,
+          duplicateLink: approved.duplicate?.link ?? null,
+          offer: { kind: "none" },
+          busy: false,
+          note: null,
+          link: null,
+        });
+      }
+    }
+  }
+
   async #post(next: (pending: Pending, offer: Offer) => Pending | null): Promise<void> {
     const view = this.#view;
     if (view.step !== "confirm" || view.busy) {
@@ -281,25 +403,25 @@ export class OnchainSendFlow {
       return;
     }
     const generation = this.#generation;
-    const posting = { step: "confirm", pending, offer: { kind: "none" }, busy: true, note: null, link: null } as const;
+    const posting = { ...view, pending, offer: { kind: "none" }, busy: true, note: null, link: null } as const;
     this.#posting = true;
     this.#show(pending.mayExist ? { ...posting, link: pending.id } : posting);
     try {
       const answer = await this.source.post("/api/onchain-payments", body(pending));
       if (generation === this.#generation) {
         this.#posting = false;
-        this.#answered(pending, answer);
+        this.#answered(view, pending, answer);
       }
     } catch (error) {
       if (generation === this.#generation) {
         this.#posting = false;
-        this.#unsure(pending, UNSURE);
+        this.#unsure(view, pending, UNSURE);
         this.source.failed(error);
       }
     }
   }
 
-  #answered(pending: Pending, answer: Answer): void {
+  #answered(view: Confirm, pending: Pending, answer: Answer): void {
     const made = outcome(answer, decode.onchainPayment, false);
     if (made.kind === "value") {
       this.source.sent(made.value.id);
@@ -308,19 +430,19 @@ export class OnchainSendFlow {
     // The session's end replaces the page; an aborted request may still have arrived.
     if (made.kind === "silent") {
       if (answer.kind === "aborted") {
-        this.#unsure(pending, UNSURE);
+        this.#unsure(view, pending, UNSURE);
       }
       return;
     }
     const proven = proof(answer);
     if (proven === "unsure") {
-      this.#unsure(pending, `${made.message} ${UNSURE}`);
+      this.#unsure(view, pending, `${made.message} ${UNSURE}`);
       return;
     }
     const mayExist = proven === "silent" && pending.mayExist;
     const named = answer.kind === "problem" ? answer.onchainPayment : null;
     this.#show({
-      step: "confirm",
+      ...view,
       pending: { ...pending, mayExist },
       offer: offered(pending, answer),
       busy: false,
@@ -329,9 +451,9 @@ export class OnchainSendFlow {
     });
   }
 
-  #unsure(pending: Pending, note: string): void {
+  #unsure(view: Confirm, pending: Pending, note: string): void {
     this.#show({
-      step: "confirm",
+      ...view,
       pending: { ...pending, mayExist: true },
       offer: { kind: "none" },
       busy: false,
@@ -340,7 +462,7 @@ export class OnchainSendFlow {
     });
   }
 
-  #read(view: Extract<View, { step: "confirm" }>, read: ReturnType<typeof outcome<OnchainPayment>>): void {
+  #read(view: Confirm, read: ReturnType<typeof outcome<OnchainPayment>>): void {
     switch (read.kind) {
       case "said":
         this.#show({ ...view, busy: false, note: read.message });

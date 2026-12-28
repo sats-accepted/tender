@@ -328,6 +328,8 @@ export function sendForm(actions: SendActions): { readonly root: HTMLElement; sh
 
 export interface OnchainActions {
   review(fields: OnchainFields): void;
+  edited(): void;
+  takeOverride(): void;
   back(): void;
   send(): void;
   sendAnyway(): void;
@@ -346,6 +348,8 @@ export function onchainForm(actions: OnchainActions): { readonly root: HTMLEleme
     amount.disabled = all.checked;
   });
   const feeRate = input("fee-rate", true);
+  const review = button("Review", "submit");
+  const taken = button("", "button", () => actions.takeOverride());
   const enter = submitted(
     el(
       "form",
@@ -353,10 +357,14 @@ export function onchainForm(actions: OnchainActions): { readonly root: HTMLEleme
       el("label", "Amount, in sats ", amount),
       el("label", all, " Send all"),
       el("label", "Fee rate, in sat/vB (empty for the wallet's estimate) ", feeRate),
-      button("Review", "submit"),
+      review,
+      " ",
+      taken,
     ),
     () => actions.review({ address: address.value, amount: amount.value, all: all.checked, feeRate: feeRate.value }),
   );
+  [address, amount, feeRate].forEach((each) => each.addEventListener("input", () => actions.edited()));
+  all.addEventListener("change", () => actions.edited());
   const lines = el("section");
   const send = button("Send", "button", () => actions.send());
   const anyway = button("Send again anyway", "button", () => actions.sendAnyway());
@@ -368,24 +376,47 @@ export function onchainForm(actions: OnchainActions): { readonly root: HTMLEleme
   const note = el("p");
   note.setAttribute("role", "alert");
   const steps = el("div");
-  let step: OnchainView["step"] | null = null;
+  let shown: HTMLElement | null = null;
   return {
     root: el("div", steps, note),
     show: (view) => {
-      if (view.step !== step) {
-        step = view.step;
-        steps.replaceChildren(view.step === "enter" ? enter : confirm);
+      const form = view.step === "confirm" ? confirm : enter;
+      if (form !== shown) {
+        shown = form;
+        steps.replaceChildren(form);
       }
-      if (view.step === "enter") {
-        note.replaceChildren(...(view.note === null ? [] : [view.note]));
+      const checking = view.step === "checking";
+      [address, all, feeRate, review, taken].forEach((each) => (each.disabled = checking));
+      amount.disabled = checking || all.checked;
+      const named = (id: string | null, label: string): Node[] =>
+        id === null ? [] : [link(`#/onchain-payments/${id}`, label)];
+      if (view.step === "checking") {
+        taken.hidden = true;
+        note.replaceChildren("Checking the send.");
         return;
       }
-      const { offer, pending, busy, link: named } = view;
-      lines.replaceChildren(...text.onchainConfirmation(pending).map((line) => el("p", line)));
-      note.replaceChildren(
+      const said = [
         ...(view.note === null ? [] : [view.note, " "]),
-        ...(named === null ? [] : [link(`#/onchain-payments/${named}`, "Show the on-chain payment")]),
+        ...named(view.link, "Show the on-chain payment"),
+      ];
+      if (view.step === "enter") {
+        const { override } = view;
+        taken.hidden = override === null;
+        taken.textContent =
+          override === null
+            ? ""
+            : override.kind === "belowEstimate"
+              ? `Review at ${override.rate} sat/vB anyway`
+              : "Review anyway";
+        note.replaceChildren(...said);
+        return;
+      }
+      const { offer, pending, busy } = view;
+      lines.replaceChildren(
+        ...text.onchainConfirmation(pending, view.preflight).map((line) => el("p", line)),
+        ...named(view.duplicateLink, "Show the earlier send"),
       );
+      note.replaceChildren(...said);
       send.hidden = offer.kind !== "none";
       send.textContent = pending.mayExist ? "Try again" : "Send";
       anyway.hidden = offer.kind !== "sendAnyway";

@@ -179,17 +179,28 @@ test("each invariant's fixture is refused with its own error", () => {
     made: decode.made,
     node: decode.node,
     onchainPayment: decode.onchainPayment,
+    onchainPreflight: decode.onchainPreflight,
     payment: decode.payment,
     preflight: decode.preflight,
   };
   const invalid = fixture("invalid") as { kind: decode.DecodeKind; decoder: string; value: unknown; field?: string }[];
-  assert.equal(invalid.length, 73);
+  assert.equal(invalid.length, 81);
   assert.deepEqual([...new Set(invalid.map(({ kind }) => kind))].sort(), Object.keys(EVERY_KIND).sort());
   for (const { kind, decoder, value, field } of invalid) {
     const run = decoders[decoder];
     assert.ok(run, decoder);
     refused(() => run(value), kind, field ?? null);
   }
+});
+
+test("an on-chain preflight's fixtures decode its source, fee, rates and the coins left out", () => {
+  const read = (fixture("onchain-preflight") as unknown[]).map(decode.onchainPreflight);
+  const quoted = { amount: 50_000_000n, fee: 321_000n, feeRate: 12, estimate: 10 };
+  assert.deepEqual(read, [
+    { ...quoted, source: "splice_out", leftOut: null },
+    { ...quoted, source: "direct", leftOut: null },
+    { ...quoted, source: "direct", leftOut: { locked: 5_000_000n, unconfirmed: 0n } },
+  ]);
 });
 
 test("an on-chain payment's fixtures decode to each state, its amount and its fee", () => {

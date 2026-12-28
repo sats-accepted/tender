@@ -734,14 +734,19 @@ detection.
   event of a newer daemon reaches it only through those reads.
 - The page sends on chain from a form apart from its Lightning send: an
   address, an amount in whole sats or everything, and an optional fee rate.
-  It posts only from a confirmation, which for everything says what that
-  means with a channel and without one (spec 03, Sends on chain). It mints
-  the send's `id` once for that confirmation and never posts again by itself.
+  It checks the form with `POST /api/onchain-payments/preflight` and posts
+  only from a confirmation of that answer: what would arrive, the fee and its
+  rate, whether the channel or on-chain coins pay, and for everything, any
+  coins left out (spec 03, Sends on chain). The send decides again, so these
+  can differ from what is sent. The page mints the send's `id` once for that
+  confirmation and never posts the send again by itself.
   - `send_anyway` and `below_estimate` are not on the form. The page offers
     each only after the refusal it answers, a
     `/problems/onchain-payment-duplicate` or a
-    `/problems/fee-rate-below-estimate`, and keeps both once chosen.
-    `send_anyway` takes one new `id`, which every later retry reuses.
+    `/problems/fee-rate-below-estimate`, and keeps both once chosen. An edit
+    of the form withdraws an offer not yet taken. A `send_anyway` offered by
+    the send, not the check, takes one new `id`, which every later retry
+    reuses.
   - On `/problems/onchain-payment-id-conflict` the page takes a new `id` only
     after a read shows that the send under the old one has `failed`.
   - The send may exist after any answer to the `POST` that is neither a

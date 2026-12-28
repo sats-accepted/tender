@@ -2160,6 +2160,106 @@
     }
   },
   {
+    "decoder": "onchainPreflight",
+    "kind": "Malformed",
+    "value": {
+      "amount_msat": "50000000",
+      "estimate_sat_per_vb": 10,
+      "fee_msat": "321000",
+      "fee_rate_sat_per_vb": 12,
+      "source": "lightning"
+    }
+  },
+  {
+    "decoder": "onchainPreflight",
+    "kind": "Malformed",
+    "value": {
+      "amount_msat": "-1",
+      "estimate_sat_per_vb": 10,
+      "fee_msat": "321000",
+      "fee_rate_sat_per_vb": 12,
+      "source": "splice_out"
+    }
+  },
+  {
+    "decoder": "onchainPreflight",
+    "kind": "Malformed",
+    "value": {
+      "amount_msat": "50000000",
+      "estimate_sat_per_vb": 10,
+      "fee_msat": "-1",
+      "fee_rate_sat_per_vb": 12,
+      "source": "splice_out"
+    }
+  },
+  {
+    "decoder": "onchainPreflight",
+    "kind": "Malformed",
+    "value": {
+      "amount_msat": "50000000",
+      "estimate_sat_per_vb": 10,
+      "fee_msat": "321000",
+      "fee_rate_sat_per_vb": 12,
+      "left_out": {
+        "locked_msat": "1",
+        "unconfirmed_msat": "0"
+      },
+      "source": "splice_out"
+    }
+  },
+  {
+    "decoder": "onchainPreflight",
+    "kind": "OnchainInvalidRate",
+    "value": {
+      "amount_msat": "50000000",
+      "estimate_sat_per_vb": 10,
+      "fee_msat": "321000",
+      "fee_rate_sat_per_vb": 0,
+      "source": "splice_out"
+    }
+  },
+  {
+    "decoder": "onchainPreflight",
+    "kind": "OnchainInvalidRate",
+    "value": {
+      "amount_msat": "50000000",
+      "estimate_sat_per_vb": 0,
+      "fee_msat": "321000",
+      "fee_rate_sat_per_vb": 12,
+      "source": "splice_out"
+    }
+  },
+  {
+    "decoder": "onchainPreflight",
+    "kind": "Malformed",
+    "value": {
+      "amount_msat": "50000000",
+      "estimate_sat_per_vb": 10,
+      "fee_msat": "321000",
+      "fee_rate_sat_per_vb": 12,
+      "left_out": {
+        "locked_msat": "-1",
+        "unconfirmed_msat": "0"
+      },
+      "source": "direct"
+    }
+  },
+  {
+    "decoder": "onchainPreflight",
+    "kind": "Malformed",
+    "value": {
+      "amount_msat": "50000000",
+      "estimate_sat_per_vb": 10,
+      "fee_msat": "321000",
+      "fee_rate_sat_per_vb": 12,
+      "left_out": {
+        "locked_msat": "5000000",
+        "unconfirmed_msat": "-1"
+      },
+      "source": "direct"
+    }
+  },
+  {
     "decoder": "channels",
     "kind": "ConfirmationsWithoutFunding",
     "value": {

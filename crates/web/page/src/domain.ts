@@ -216,6 +216,25 @@ export interface OnchainPayment {
   readonly state: OnchainSendState;
 }
 
+export type OnchainPaymentSource = "direct" | "splice_out";
+
+/** The on-chain coins a direct send cannot spend. */
+export interface LeftOutCoins {
+  readonly locked: Msat;
+  readonly unconfirmed: Msat;
+}
+
+/** What a checked on-chain send would do now; nothing of it is made. */
+export type OnchainPaymentPreflight = {
+  readonly amount: Msat;
+  readonly fee: Msat;
+  readonly feeRate: SatPerVb;
+  readonly estimate: SatPerVb;
+} & (
+  | { readonly source: Extract<OnchainPaymentSource, "direct">; readonly leftOut: LeftOutCoins | null }
+  | { readonly source: Extract<OnchainPaymentSource, "splice_out">; readonly leftOut: null }
+);
+
 /** How a channel was closed; only a cooperative close has a balance from before it, and a loss once settled. */
 export type Close =
   | { readonly type: "cooperative"; readonly state: "closing"; readonly balance: Msat | null }

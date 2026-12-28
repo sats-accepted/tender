@@ -1412,6 +1412,37 @@ fn invalid_sends() -> Vec<Value> {
     ]
 }
 
+fn invalid_onchain_preflights() -> Vec<Value> {
+    let preflights = onchain_preflights();
+    let splice_out = json!(preflights.first());
+    let left_out = json!(preflights.last());
+    let refused = |kind: &str, value: &Value, edit: fn(&mut Value)| {
+        invalid(kind, "onchainPreflight", with(value.clone(), edit))
+    };
+    vec![
+        refused("Malformed", &splice_out, |p| {
+            p["source"] = json!("lightning");
+        }),
+        refused("Malformed", &splice_out, |p| p["amount_msat"] = json!("-1")),
+        refused("Malformed", &splice_out, |p| p["fee_msat"] = json!("-1")),
+        refused("Malformed", &splice_out, |p| {
+            p["left_out"] = json!({ "locked_msat": "1", "unconfirmed_msat": "0" });
+        }),
+        refused("OnchainInvalidRate", &splice_out, |p| {
+            p["fee_rate_sat_per_vb"] = json!(0);
+        }),
+        refused("OnchainInvalidRate", &splice_out, |p| {
+            p["estimate_sat_per_vb"] = json!(0);
+        }),
+        refused("Malformed", &left_out, |p| {
+            p["left_out"]["locked_msat"] = json!("-1");
+        }),
+        refused("Malformed", &left_out, |p| {
+            p["left_out"]["unconfirmed_msat"] = json!("-1");
+        }),
+    ]
+}
+
 fn invalid_events() -> Vec<Value> {
     let removed = |field: &'static str| {
         move |data: &mut Value| {
@@ -1533,6 +1564,7 @@ fn invalids() -> Vec<Value> {
         invalid_events(),
         invalid_invoices(),
         invalid_onchain_payments(),
+        invalid_onchain_preflights(),
         invalid_others(),
         invalid_payments(),
         invalid_sends(),

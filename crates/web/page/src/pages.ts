@@ -306,6 +306,8 @@ function send(container: HTMLElement, shell: Shell): Page {
   });
   const onchainForm = views.onchainForm({
     review: (fields) => onchain.review(fields),
+    edited: () => onchain.edited(),
+    takeOverride: () => onchain.takeOverride(),
     back: () => onchain.back(),
     send: () => void onchain.send(),
     sendAnyway: () => void onchain.sendAnyway(),

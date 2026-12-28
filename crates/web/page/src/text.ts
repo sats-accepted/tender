@@ -14,6 +14,7 @@ import type {
   InvoiceState,
   Msat,
   OnchainPayment,
+  OnchainPaymentPreflight,
   OnchainSendState,
   PaymentPreflight,
   PaymentState,
@@ -126,22 +127,41 @@ export function channel(open: Channel): readonly string[] {
 }
 
 /** What the payer confirms of an on-chain send, a line each. */
-export function onchainConfirmation(pending: Pending): readonly string[] {
+export function onchainConfirmation(pending: Pending, preflight: OnchainPaymentPreflight): readonly string[] {
   const { base } = pending;
   return [
     `To ${base.address}.`,
     ...(base.all === true
-      ? [
-          "Send all: with a channel, this sends the most the channel can and keeps it open. " +
-            "Without a channel, it sends all confirmed coins.",
-        ]
+      ? [`Amount: All (${formatted(preflight.amount)}).`, ...leftOut(preflight)]
       : [`Amount ${formatted(BigInt(base.amount_msat) as Msat)}, and the fee on top.`]),
-    base.fee_rate_sat_per_vb === undefined
-      ? "Fee rate: the wallet's estimate, within its limit."
-      : `Fee rate ${base.fee_rate_sat_per_vb} sat/vB.`,
-    ...(pending.belowEstimate ? ["Below the estimate, so it may take long to confirm."] : []),
+    `Est. fee: ~${formatted(preflight.fee)} (${preflight.feeRate} sat/vB).`,
+    preflight.source === "direct"
+      ? "Sent from on-chain coins."
+      : `Spliced out of the channel${base.all === true ? ", which stays open" : ""}.`,
+    ...belowEstimate(pending, preflight),
     ...(pending.sendAnyway ? ["Sent although an earlier send to this address and amount may still confirm."] : []),
   ];
+}
+
+function leftOut({ leftOut }: OnchainPaymentPreflight): readonly string[] {
+  const parts =
+    leftOut === null
+      ? []
+      : [
+          { amount: leftOut.locked, kind: "locked" },
+          { amount: leftOut.unconfirmed, kind: "unconfirmed" },
+        ].filter((part) => part.amount > 0n);
+  return parts.length === 0
+    ? []
+    : [`Not included: ${parts.map((part) => `${formatted(part.amount)} ${part.kind}`).join(", ")}.`];
+}
+
+// `belowEstimate` can be chosen after the check, on a refused send whose estimate has risen.
+function belowEstimate(pending: Pending, { feeRate, estimate }: OnchainPaymentPreflight): readonly string[] {
+  if (feeRate < estimate) {
+    return [`Below the estimate of ${estimate} sat/vB, so it may take long to confirm.`];
+  }
+  return pending.belowEstimate ? ["Below the estimate, so it may take long to confirm."] : [];
 }
 
 /** What the payer confirms of a checked send, a line each. */

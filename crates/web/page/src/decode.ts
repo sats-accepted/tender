@@ -23,11 +23,14 @@ import type {
   HeldPart,
   Invoice,
   InvoiceState,
+  LeftOutCoins,
   LspFee,
   Made,
   Msat,
   Node,
   OnchainPayment,
+  OnchainPaymentPreflight,
+  OnchainPaymentSource,
   OnchainPaymentState,
   OnchainSendState,
   Outpoint,
@@ -961,6 +964,43 @@ export function onchainPayment(value: unknown): OnchainPayment {
     estimate: feeRate("estimate_sat_per_vb"),
     state: onchainSendState(fields, id, at),
   };
+}
+
+const onchainSource = oneOf<OnchainPaymentSource>(["direct", "splice_out"], "an on-chain payment source");
+
+function leftOutCoins(value: unknown, at: string): LeftOutCoins {
+  const fields = object(value, at);
+  return {
+    locked: msat(present(fields, "locked_msat", at), `${at}.locked_msat`),
+    unconfirmed: msat(present(fields, "unconfirmed_msat", at), `${at}.unconfirmed_msat`),
+  };
+}
+
+export function onchainPreflight(value: unknown): OnchainPaymentPreflight {
+  const at = "onchain_preflight";
+  const fields = object(value, at);
+  const positive = (name: string): SatPerVb => {
+    const read = u64(present(fields, name, at), `${at}.${name}`);
+    if (read === 0) {
+      throw new DecodeError("OnchainInvalidRate", `on-chain preflight has zero ${name}`);
+    }
+    return read as SatPerVb;
+  };
+  const source = onchainSource(present(fields, "source", at), `${at}.source`);
+  const leftOut = optional(fields, "left_out", leftOutCoins, at);
+  const read = {
+    amount: msat(present(fields, "amount_msat", at), `${at}.amount_msat`),
+    fee: msat(present(fields, "fee_msat", at), `${at}.fee_msat`),
+    feeRate: positive("fee_rate_sat_per_vb"),
+    estimate: positive("estimate_sat_per_vb"),
+  };
+  if (source === "direct") {
+    return { ...read, source, leftOut };
+  }
+  if (leftOut !== null) {
+    throw malformed(`${at}.left_out`, "absent for a splice-out");
+  }
+  return { ...read, source, leftOut };
 }
 
 /** The events whose data names why something failed, and the one that names a held part. */

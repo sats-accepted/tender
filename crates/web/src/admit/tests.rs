@@ -752,7 +752,12 @@ fn a_ticket_past_30_s_is_refused() {
     assert_eq!(refused(&mut run, &req), (Refusal::Unauthorized, false));
 }
 
-const SENDS: [(&str, &str); 3] = [
+const SENDS: [(&str, &str); 5] = [
+    ("/api/onchain-payments", "/onchain-payments"),
+    (
+        "/api/onchain-payments/abababababababababababababababababababababababababababababababab/bump",
+        "/onchain-payments/abababababababababababababababababababababababababababababababab/bump",
+    ),
     ("/api/payments", "/payments"),
     ("/api/payments/estimate-fee", "/payments/estimate-fee"),
     ("/api/payments/preflight", "/payments/preflight"),
@@ -818,6 +823,7 @@ fn with_allow_send_a_route_of_a_send_takes_a_sessions_json_post_alone() {
                 Refusal::WrongOrigin,
             ),
             (post(target).without("origin"), Refusal::NoOrigin),
+            (post(target).without("tender-nonce"), Refusal::BadNonce),
             (
                 post(target).set("content-type", "text/plain"),
                 Refusal::NotJson,
@@ -833,6 +839,132 @@ fn with_allow_send_a_route_of_a_send_takes_a_sessions_json_post_alone() {
             };
             assert_eq!(refusal, want, "{req:?}");
         }
+    }
+}
+
+#[test]
+fn an_onchain_send_is_read_with_or_without_allow_send() {
+    let mut run = run();
+    let target = format!("/api/onchain-payments/{}", hash());
+    for allow_send in [false, true] {
+        let config = config_allowing(allow_send);
+        let req = api_get(&run, &target);
+        let Admission::Forward { route, signing } =
+            admit(&req.parts(), &mut run.credentials, &config, run.now)
+        else {
+            panic!("not forwarded with allow_send {allow_send}");
+        };
+        assert_eq!(
+            (route.method(), route.daemon_path(), route.takes_body()),
+            (Method::GET, format!("/onchain-payments/{}", hash()), false)
+        );
+        assert_eq!(signing.key, run.key);
+        let preflight = Req::new(Method::OPTIONS, &target).with("origin", ORIGIN_VALUE);
+        assert!(matches!(
+            admit(&preflight.parts(), &mut run.credentials, &config, run.now),
+            Admission::Refuse {
+                refusal: Refusal::Preflight { allow: "GET" },
+                signing: None,
+            }
+        ));
+        let post = send_request(&run, &target);
+        assert!(matches!(
+            admit(&post.parts(), &mut run.credentials, &config, run.now),
+            Admission::Refuse {
+                refusal: Refusal::MethodNotAllowed { allow: "GET" },
+                signing: None,
+            }
+        ));
+    }
+}
+
+#[test]
+fn without_allow_send_an_invalid_bump_id_is_unserved_and_unsigned() {
+    let mut run = run();
+    let config = config_allowing(false);
+    let upper = hash().to_ascii_uppercase();
+    for bad in ["not-hex", upper.as_str()] {
+        let target = format!("/api/onchain-payments/{bad}/bump");
+        let post = send_request(&run, &target);
+        assert!(
+            matches!(
+                admit(&post.parts(), &mut run.credentials, &config, run.now),
+                Admission::Refuse {
+                    refusal: Refusal::NotFound,
+                    signing: None,
+                }
+            ),
+            "POST {target}"
+        );
+        let get = api_get(&run, &target);
+        assert!(
+            matches!(
+                admit(&get.parts(), &mut run.credentials, &config, run.now),
+                Admission::Refuse {
+                    refusal: Refusal::NotFound,
+                    signing: None,
+                }
+            ),
+            "GET {target}"
+        );
+        let preflight = Req::new(Method::OPTIONS, &target).with("origin", ORIGIN_VALUE);
+        assert!(
+            matches!(
+                admit(&preflight.parts(), &mut run.credentials, &config, run.now),
+                Admission::Refuse {
+                    refusal: Refusal::Preflight { allow: "" },
+                    signing: None,
+                }
+            ),
+            "OPTIONS {target}"
+        );
+    }
+}
+
+#[test]
+fn an_onchain_path_of_the_wrong_shape_names_no_route() {
+    let mut run = run();
+    let hash = hash();
+    for allow_send in [false, true] {
+        let config = config_allowing(allow_send);
+        for target in [
+            "/api/onchain-payments/".to_string(),
+            "/api/onchain-payments//bump".to_string(),
+            format!("/api/onchain-payments/{hash}/"),
+            format!("/api/onchain-payments/{hash}/bump/"),
+            format!("/api/onchain-payments/{hash}/bump/extra"),
+            format!("/api/onchain-payments/{hash}/other"),
+            format!("/api/onchain-payments/{hash}/x/bump"),
+        ] {
+            let req = send_request(&run, &target);
+            assert!(
+                matches!(
+                    admit(&req.parts(), &mut run.credentials, &config, run.now),
+                    Admission::Refuse {
+                        refusal: Refusal::NotFound,
+                        signing: None,
+                    }
+                ),
+                "{target} with allow_send {allow_send}"
+            );
+        }
+        // `bump` with no id is a read of the send named `bump`, which is not an id.
+        let req = api_get(&run, "/api/onchain-payments/bump");
+        assert!(matches!(
+            admit(&req.parts(), &mut run.credentials, &config, run.now),
+            Admission::Refuse {
+                refusal: Refusal::BadPath,
+                signing: Some(_),
+            }
+        ));
+        let post = send_request(&run, "/api/onchain-payments/bump");
+        assert!(matches!(
+            admit(&post.parts(), &mut run.credentials, &config, run.now),
+            Admission::Refuse {
+                refusal: Refusal::MethodNotAllowed { allow: "GET" },
+                signing: None,
+            }
+        ));
     }
 }
 
@@ -977,10 +1109,22 @@ fn row_11_refuses_a_path_parameter_that_is_not_64_lowercase_hex_digits_without_d
         format!("%30{}", hash().get(1..).unwrap()),
         format!("{}%37", hash().get(..62).unwrap()),
     ] {
-        for prefix in ["/api/invoices/", "/api/payments/"] {
+        for prefix in ["/api/invoices/", "/api/onchain-payments/", "/api/payments/"] {
             let req = api_get(&run, &format!("{prefix}{parameter}"));
             assert_eq!(refused(&mut run, &req), (Refusal::BadPath, true), "{req:?}");
         }
+        let bump = send_request(&run, &format!("/api/onchain-payments/{parameter}/bump"));
+        let config = config_allowing(true);
+        assert!(
+            matches!(
+                admit(&bump.parts(), &mut run.credentials, &config, run.now),
+                Admission::Refuse {
+                    refusal: Refusal::BadPath,
+                    signing: Some(_),
+                }
+            ),
+            "{bump:?}"
+        );
     }
 }
 
@@ -1000,8 +1144,14 @@ fn a_daemons_location_moves_under_api_only_when_it_names_a_forwarded_read() {
         bridge_location("/activity"),
         Some("/api/activity".to_string())
     );
+    assert_eq!(
+        bridge_location(&format!("/onchain-payments/{hash}")),
+        Some(format!("/api/onchain-payments/{hash}"))
+    );
     for location in [
-        format!("/onchain-payments/{hash}"),
+        "/onchain-payments".to_string(),
+        format!("/onchain-payments/{}", hash.to_uppercase()),
+        format!("/onchain-payments/{hash}/bump"),
         format!("/invoices/{}", hash.to_uppercase()),
         format!("/invoices/{hash}?x=1"),
         "/invoices".to_string(),
@@ -1094,14 +1244,17 @@ enum Kind {
     Addresses,
     Asset,
     Balance,
+    BumpOnchainPayment,
     Channels,
     EstimateRoutingFee,
     Events,
     Exchange,
     Invoice,
     Invoices,
+    NewOnchainPayment,
     NewPayment,
     Node,
+    OnchainPayment,
     Page,
     Payment,
     PreflightSend,
@@ -1109,19 +1262,22 @@ enum Kind {
 }
 
 impl Kind {
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 19] = [
         Self::Activity,
         Self::Addresses,
         Self::Asset,
         Self::Balance,
+        Self::BumpOnchainPayment,
         Self::Channels,
         Self::EstimateRoutingFee,
         Self::Events,
         Self::Exchange,
         Self::Invoice,
         Self::Invoices,
+        Self::NewOnchainPayment,
         Self::NewPayment,
         Self::Node,
+        Self::OnchainPayment,
         Self::Page,
         Self::Payment,
         Self::PreflightSend,
@@ -1132,7 +1288,11 @@ impl Kind {
     fn sends(self) -> bool {
         matches!(
             self,
-            Self::EstimateRoutingFee | Self::NewPayment | Self::PreflightSend
+            Self::BumpOnchainPayment
+                | Self::EstimateRoutingFee
+                | Self::NewOnchainPayment
+                | Self::NewPayment
+                | Self::PreflightSend
         )
     }
 
@@ -1174,12 +1334,15 @@ impl Kind {
             Self::Addresses => Some("/addresses".to_string()),
             Self::Asset | Self::Events | Self::Exchange | Self::Page | Self::Ticket => None,
             Self::Balance => Some("/balance".to_string()),
+            Self::BumpOnchainPayment => Some(format!("/onchain-payments/{}/bump", hash())),
             Self::Channels => Some("/channels".to_string()),
             Self::EstimateRoutingFee => Some("/payments/estimate-fee".to_string()),
             Self::Invoice => Some(format!("/invoices/{}", hash())),
             Self::Invoices => Some("/invoices".to_string()),
+            Self::NewOnchainPayment => Some("/onchain-payments".to_string()),
             Self::NewPayment => Some("/payments".to_string()),
             Self::Node => Some("/node".to_string()),
+            Self::OnchainPayment => Some(format!("/onchain-payments/{}", hash())),
             Self::Payment => Some(format!("/payments/{}", hash())),
             Self::PreflightSend => Some("/payments/preflight".to_string()),
         }
@@ -1196,14 +1359,17 @@ impl Kind {
             Self::Addresses => "/api/addresses".to_string(),
             Self::Asset => "/app.js".to_string(),
             Self::Balance => "/api/balance".to_string(),
+            Self::BumpOnchainPayment => format!("/api/onchain-payments/{parameter}/bump"),
             Self::Channels => "/api/channels".to_string(),
             Self::EstimateRoutingFee => "/api/payments/estimate-fee".to_string(),
             Self::Events => format!("/api/events?ticket={}", run.ticket.expose_hex_for_test()),
             Self::Exchange => "/session".to_string(),
             Self::Invoice => format!("/api/invoices/{parameter}"),
             Self::Invoices => "/api/invoices".to_string(),
+            Self::NewOnchainPayment => "/api/onchain-payments".to_string(),
             Self::NewPayment => "/api/payments".to_string(),
             Self::Node => "/api/node".to_string(),
+            Self::OnchainPayment => format!("/api/onchain-payments/{parameter}"),
             Self::Page => "/".to_string(),
             Self::Payment => format!("/api/payments/{parameter}"),
             Self::PreflightSend => "/api/payments/preflight".to_string(),
@@ -1428,7 +1594,11 @@ fn expected(case: &Case) -> Option<Refusal> {
         (!kind.json() && body, Refusal::UnexpectedBody),
         (broken(10), Refusal::TooLarge),
         (
-            broken(11) && matches!(kind, Kind::Invoice | Kind::Payment),
+            broken(11)
+                && matches!(
+                    kind,
+                    Kind::BumpOnchainPayment | Kind::Invoice | Kind::OnchainPayment | Kind::Payment
+                ),
             Refusal::BadPath,
         ),
     ];

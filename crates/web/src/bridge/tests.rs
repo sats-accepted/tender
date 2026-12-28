@@ -1752,6 +1752,77 @@ async fn with_allow_send_a_send_is_forwarded_and_its_409_signed_and_moved_under_
 }
 
 #[tokio::test]
+async fn without_allow_send_an_onchain_send_is_read_but_neither_made_nor_bumped() {
+    let dir = Dir::new("onchain-read");
+    let daemon = Daemon::start(&dir.socket(), |_| json(StatusCode::OK, "{}"));
+    let (state, _) = state(dir.socket());
+    for target in [
+        "/api/onchain-payments".to_string(),
+        format!("/api/onchain-payments/{HASH}/bump"),
+    ] {
+        let (answer, body) = handled(&state, send_to(&target)).await;
+        assert_eq!(answer.status(), StatusCode::NOT_FOUND, "{target}");
+        assert_eq!(header(&answer, "allow"), None, "{target}");
+        assert_eq!(problem_type(&body), "/problems/web-not-found");
+    }
+    assert!(daemon.seen().is_empty());
+    let read = format!("/api/onchain-payments/{HASH}");
+    let (answer, body) = handled(&state, empty_body(api(Method::GET, &read))).await;
+    assert_eq!(answer.status(), StatusCode::OK);
+    assert!(verifies(&answer, &body, SignedBy::Session(&session())));
+    let seen: Vec<(Method, String)> = daemon
+        .seen()
+        .iter()
+        .map(|seen| (seen.method.clone(), seen.target.clone()))
+        .collect();
+    assert_eq!(seen, [(Method::GET, format!("/onchain-payments/{HASH}"))]);
+}
+
+#[tokio::test]
+async fn with_allow_send_an_onchain_send_and_its_bump_forward_their_json_and_move_location() {
+    let request: &[u8] = br#"{"fee_rate_sat_per_vb":5}"#;
+    for status in [StatusCode::CREATED, StatusCode::OK, StatusCode::CONFLICT] {
+        let dir = Dir::new(&format!("onchain-{}", status.as_u16()));
+        let daemon = Daemon::start(&dir.socket(), move |_| Reply::Json {
+            status,
+            location: Some(format!("/onchain-payments/{HASH}")),
+            body: b"{}".to_vec(),
+        });
+        let (state, _) = state_allowing(dir.socket(), true);
+        for target in [
+            "/api/onchain-payments".to_string(),
+            format!("/api/onchain-payments/{HASH}/bump"),
+        ] {
+            let sent = api(Method::POST, &target)
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from_static(request)))
+                .unwrap();
+            let (answer, body) = handled(&state, sent).await;
+            assert_eq!(answer.status(), status, "{target}");
+            assert_eq!(
+                header(&answer, "location"),
+                Some(format!("/api/onchain-payments/{HASH}").as_str()),
+                "{target}"
+            );
+            assert!(verifies(&answer, &body, SignedBy::Session(&session())));
+        }
+        let seen = daemon.seen();
+        assert_eq!(
+            seen.iter()
+                .map(|seen| (seen.method.clone(), seen.target.clone()))
+                .collect::<Vec<_>>(),
+            [
+                (Method::POST, "/onchain-payments".to_string()),
+                (Method::POST, format!("/onchain-payments/{HASH}/bump")),
+            ]
+        );
+        assert!(seen.iter().all(|seen| seen.body == request
+            && seen.headers.get(CONTENT_TYPE) == Some(&HeaderValue::from_static(JSON))
+            && seen.headers.get(ACCEPT) == Some(&HeaderValue::from_static(JSON))));
+    }
+}
+
+#[tokio::test]
 async fn an_exchange_says_in_its_signed_answer_whether_the_session_may_send() {
     for allow_send in [false, true] {
         let dir = Dir::new(if allow_send { "can-send" } else { "cannot" });

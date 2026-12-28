@@ -546,7 +546,8 @@ detection.
 
 - `tender web` serves a web page of the wallet, and the part of the API the
   page uses, for the life of the command. Bare, it reads and receives; with
-  `--allow-send` it also forwards a send, its preflight and its fee estimate,
+  `--allow-send` it also forwards a send (over Lightning or on chain), a
+  Lightning send's preflight and fee estimate, and an on-chain send's bump,
   and says on stderr at the start that its codes open sessions that can send.
   It is a client of the daemon's socket, as every CLI command is. The daemon
   does not serve anything else and does not hold a credential (Motivation). It
@@ -664,13 +665,15 @@ detection.
 - It forwards only these, to the daemon's routes of the same path without
   `/api`: `GET /api/activity`, `/api/node`, `/api/balance`,
   `/api/channels`, `/api/invoices/{payment_hash}`,
-  `/api/payments/{payment_hash}` and `/api/events`; `POST /api/invoices`
-  and `/api/addresses`; and, only with `--allow-send`, `POST /api/payments`,
-  `/api/payments/preflight` and `/api/payments/estimate-fee`, each a JSON
-  body under a session's token and a nonce. Without it those three paths
-  are answered as unserved paths (`404`, and `OPTIONS` gets `405` with an
-  empty `Allow`), never a `405` naming `POST`. It never forwards
-  `/onchain-payments` or `/openapi.json`.
+  `/api/onchain-payments/{id}`, `/api/payments/{payment_hash}` and
+  `/api/events`; `POST /api/invoices` and `/api/addresses`; and, only with
+  `--allow-send`, `POST /api/onchain-payments`,
+  `/api/onchain-payments/{id}/bump`, `/api/payments`,
+  `/api/payments/preflight` and `/api/payments/estimate-fee`. Each of these
+  five takes a JSON body under a session's token and a nonce. Without
+  `--allow-send` the bridge answers their paths as paths it does not serve
+  (`404`, and `OPTIONS` gets `405` with an empty `Allow`), never with a
+  `405` that names `POST`. It never forwards `/openapi.json`.
   - It sends the method, the path, the `cursor` of `/api/activity` as it came,
     `Host: tenderd`, an `Accept` of its own for the route, and the body with
     its `Content-Type` where the route takes one. It sends no other header.
@@ -870,7 +873,7 @@ failures. Spec 05, Failure modes, covers remote VSS lease failures, and spec
 | A code of a new run is entered in a tab left open from a stopped one, whose port another local user's process holds | The tab binds its id to its own origin, so the new run refuses the id that process receives and relays, and it gets no session. The page says the code is not live, or `tender web` does not answer. A page that process served itself, as in the row above, is not the wallet's and takes the code itself | Unaffected; nothing moved |
 | The daemon restarts while a page is open | A read gets `502` and is retried every second, then the page reads everything again. A `POST` in flight is not retried, and the page says it may have been made. Events in between are not replayed | Unaffected |
 | The daemon is not running while `tender web` is | The page shows `502` naming the socket, and retries its reads | Unaffected; nothing moved |
-| A send, preflight or estimate reaches `tender web` run without `--allow-send` | `404`, and the daemon sees nothing | Unaffected; nothing moved |
+| A send, preflight, estimate or bump reaches `tender web` run without `--allow-send` | `404`, and the daemon sees nothing | Unaffected; nothing moved |
 | The daemon's answer to a forwarded send is lost or not whole | `502` of type `/problems/web-daemon-failed`, signed: the send may have been made. Posting the invoice again answers `409` with its path if it is pending or succeeded | With the user, or with the payee once the send succeeds |
 | The port given to `tender web` is taken | `tender web` refuses to start, naming the port | Unaffected; nothing moved |
 

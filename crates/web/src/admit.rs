@@ -122,19 +122,32 @@ impl fmt::Display for PaymentHash {
     }
 }
 
+/// The id of an on-chain send a path names.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OnchainSendId([u8; 32]);
+
+impl fmt::Display for OnchainSendId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&hex::encode(&self.0))
+    }
+}
+
 /// A daemon route the bridge forwards to; the event stream is [`Admission::Stream`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Route {
     /// A page of the feed, after the daemon's cursor if it has one.
     Activity(Option<String>),
     Balance,
+    BumpOnchainPayment(OnchainSendId),
     Channels,
     EstimateRoutingFee,
     Invoice(PaymentHash),
     NewAddress,
     NewInvoice,
+    NewOnchainPayment,
     NewPayment,
     Node,
+    OnchainPayment(OnchainSendId),
     Payment(PaymentHash),
     PreflightSend,
 }
@@ -147,10 +160,13 @@ impl Route {
             | Self::Channels
             | Self::Invoice(_)
             | Self::Node
+            | Self::OnchainPayment(_)
             | Self::Payment(_) => Method::GET,
-            Self::EstimateRoutingFee
+            Self::BumpOnchainPayment(_)
+            | Self::EstimateRoutingFee
             | Self::NewAddress
             | Self::NewInvoice
+            | Self::NewOnchainPayment
             | Self::NewPayment
             | Self::PreflightSend => Method::POST,
         }
@@ -162,13 +178,16 @@ impl Route {
             Self::Activity(None) => "/activity".to_string(),
             Self::Activity(Some(cursor)) => format!("/activity?cursor={cursor}"),
             Self::Balance => "/balance".to_string(),
+            Self::BumpOnchainPayment(id) => format!("/onchain-payments/{id}/bump"),
             Self::Channels => "/channels".to_string(),
             Self::EstimateRoutingFee => "/payments/estimate-fee".to_string(),
             Self::Invoice(hash) => format!("/invoices/{hash}"),
             Self::NewAddress => "/addresses".to_string(),
             Self::NewInvoice => "/invoices".to_string(),
+            Self::NewOnchainPayment => "/onchain-payments".to_string(),
             Self::NewPayment => "/payments".to_string(),
             Self::Node => "/node".to_string(),
+            Self::OnchainPayment(id) => format!("/onchain-payments/{id}"),
             Self::Payment(hash) => format!("/payments/{hash}"),
             Self::PreflightSend => "/payments/preflight".to_string(),
         }
@@ -178,7 +197,12 @@ impl Route {
     pub fn takes_body(&self) -> bool {
         matches!(
             self,
-            Self::EstimateRoutingFee | Self::NewInvoice | Self::NewPayment | Self::PreflightSend
+            Self::BumpOnchainPayment(_)
+                | Self::EstimateRoutingFee
+                | Self::NewInvoice
+                | Self::NewOnchainPayment
+                | Self::NewPayment
+                | Self::PreflightSend
         )
     }
 }
@@ -326,7 +350,7 @@ impl Refusal {
     pub fn detail(self) -> &'static str {
         match self {
             Self::BadNonce => "Send one Tender-Nonce of 32 lowercase hex digits.",
-            Self::BadPath => "A payment hash in the path is 64 lowercase hex digits.",
+            Self::BadPath => "A path identifier must be 64 lowercase hex digits.",
             Self::BadRequestLine => "Send HTTP/1.1 with a path as the target.",
             Self::BadSession => "Post {\"id\"} with the link's id in 64 lowercase hex digits.",
             Self::CrossSite | Self::WrongOrigin => {
@@ -372,12 +396,15 @@ enum Resource<'a> {
     Addresses,
     Asset(&'static Asset),
     Balance,
+    BumpOnchainPayment(&'a str),
     Channels,
     EstimateRoutingFee,
     Events,
     Invoice(&'a str),
     Invoices,
     Node,
+    OnchainPayment(&'a str),
+    OnchainPayments,
     Payment(&'a str),
     Payments,
     PreflightSend,
@@ -398,6 +425,7 @@ impl<'a> Resource<'a> {
             "/api/events/ticket" => Some(Self::Ticket),
             "/api/invoices" => Some(Self::Invoices),
             "/api/node" => Some(Self::Node),
+            "/api/onchain-payments" => allow_send.then_some(Self::OnchainPayments),
             // Not left to the `/api/payments/` segment below, which would answer them 405 or 400.
             "/api/payments" => allow_send.then_some(Self::Payments),
             "/api/payments/estimate-fee" => allow_send.then_some(Self::EstimateRoutingFee),
@@ -408,8 +436,16 @@ impl<'a> Resource<'a> {
                     path.strip_prefix(prefix)
                         .filter(|rest: &&str| !rest.is_empty() && !rest.contains('/'))
                 };
+                let bumped = path
+                    .strip_prefix("/api/onchain-payments/")
+                    .and_then(|rest| rest.strip_suffix("/bump"))
+                    .filter(|id| !id.is_empty() && !id.contains('/'));
+                if let Some(id) = bumped {
+                    return allow_send.then_some(Self::BumpOnchainPayment(id));
+                }
                 segment("/api/invoices/")
                     .map(Self::Invoice)
+                    .or_else(|| segment("/api/onchain-payments/").map(Self::OnchainPayment))
                     .or_else(|| segment("/api/payments/").map(Self::Payment))
                     .or_else(|| {
                         assets
@@ -429,10 +465,13 @@ impl<'a> Resource<'a> {
             | Self::Events
             | Self::Invoice(_)
             | Self::Node
+            | Self::OnchainPayment(_)
             | Self::Payment(_) => "GET",
             Self::Addresses
+            | Self::BumpOnchainPayment(_)
             | Self::EstimateRoutingFee
             | Self::Invoices
+            | Self::OnchainPayments
             | Self::Payments
             | Self::PreflightSend
             | Self::Session
@@ -449,10 +488,13 @@ impl<'a> Resource<'a> {
             | Self::Events
             | Self::Invoice(_)
             | Self::Node
+            | Self::OnchainPayment(_)
             | Self::Payment(_) => method == Method::GET,
             Self::Addresses
+            | Self::BumpOnchainPayment(_)
             | Self::EstimateRoutingFee
             | Self::Invoices
+            | Self::OnchainPayments
             | Self::Payments
             | Self::PreflightSend
             | Self::Session
@@ -465,8 +507,10 @@ impl<'a> Resource<'a> {
     fn body(self) -> bool {
         matches!(
             self,
-            Self::EstimateRoutingFee
+            Self::BumpOnchainPayment(_)
+                | Self::EstimateRoutingFee
                 | Self::Invoices
+                | Self::OnchainPayments
                 | Self::Payments
                 | Self::PreflightSend
                 | Self::Session
@@ -656,16 +700,16 @@ fn check(head: &Parts, credentials: &Credentials, config: &Config) -> Result<Adm
         return Err(refuse(Refusal::TooLarge));
     }
 
-    let hash = |segment: &str| {
-        hex::decode(segment.as_bytes())
-            .map(PaymentHash)
-            .ok_or(refuse(Refusal::BadPath))
-    };
+    let hex32 =
+        |segment: &str| hex::decode(segment.as_bytes()).ok_or_else(|| refuse(Refusal::BadPath));
     let route = match resource {
         Resource::Activity => Route::Activity(parameter.map(str::to_owned)),
         Resource::Addresses => Route::NewAddress,
         Resource::Asset(asset) => return Ok(Admitted::Asset(asset)),
         Resource::Balance => Route::Balance,
+        Resource::BumpOnchainPayment(segment) => {
+            Route::BumpOnchainPayment(OnchainSendId(hex32(segment)?))
+        }
         Resource::Channels => Route::Channels,
         Resource::EstimateRoutingFee => Route::EstimateRoutingFee,
         Resource::Events => {
@@ -673,10 +717,12 @@ fn check(head: &Parts, credentials: &Credentials, config: &Config) -> Result<Adm
                 .map(Admitted::Stream)
                 .ok_or(unsigned(Refusal::Unauthorized));
         }
-        Resource::Invoice(segment) => Route::Invoice(hash(segment)?),
+        Resource::Invoice(segment) => Route::Invoice(PaymentHash(hex32(segment)?)),
         Resource::Invoices => Route::NewInvoice,
         Resource::Node => Route::Node,
-        Resource::Payment(segment) => Route::Payment(hash(segment)?),
+        Resource::OnchainPayment(segment) => Route::OnchainPayment(OnchainSendId(hex32(segment)?)),
+        Resource::OnchainPayments => Route::NewOnchainPayment,
+        Resource::Payment(segment) => Route::Payment(PaymentHash(hex32(segment)?)),
         Resource::Payments => Route::NewPayment,
         Resource::PreflightSend => Route::PreflightSend,
         Resource::Session => {
@@ -728,15 +774,17 @@ pub fn bridge_location(daemon: &str) -> Option<String> {
         Resource::Activity | Resource::Balance | Resource::Channels | Resource::Node => true,
         Resource::Addresses
         | Resource::Asset(_)
+        | Resource::BumpOnchainPayment(_)
         | Resource::EstimateRoutingFee
         | Resource::Events
         | Resource::Invoices
+        | Resource::OnchainPayments
         | Resource::Payments
         | Resource::PreflightSend
         | Resource::Session
         | Resource::Ticket => false,
-        Resource::Invoice(hash) | Resource::Payment(hash) => {
-            hex::decode::<32>(hash.as_bytes()).is_some()
+        Resource::Invoice(id) | Resource::OnchainPayment(id) | Resource::Payment(id) => {
+            hex::decode::<32>(id.as_bytes()).is_some()
         }
     };
     forwarded.then_some(path)

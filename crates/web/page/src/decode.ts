@@ -27,7 +27,9 @@ import type {
   Made,
   Msat,
   Node,
+  OnchainPayment,
   OnchainPaymentState,
+  OnchainSendState,
   Outpoint,
   Payment,
   PaymentPreflight,
@@ -73,6 +75,17 @@ export type DecodeKind =
   | "NoLspFee"
   | "NonFailedPaymentWithFailure"
   | "NotHex32"
+  | "OnchainConfirmationsNonZero"
+  | "OnchainConfirmedZeroConfirmations"
+  | "OnchainEmptyAddress"
+  | "OnchainFailedMissingFailure"
+  | "OnchainInvalidId"
+  | "OnchainInvalidRate"
+  | "OnchainNonFailedWithFailure"
+  | "OnchainSignedMissingConfirmations"
+  | "OnchainSignedMissingFee"
+  | "OnchainSignedMissingTxid"
+  | "OnchainUnsignedWithSignedFields"
   | "PaidMissingAmounts"
   | "PendingSumMismatch"
   | "PreflightFitMismatch"
@@ -855,6 +868,98 @@ export function activityPage(value: unknown): ActivityPage {
     ),
     checkpoint: optional(fields, "checkpoint", checkpoint, at),
     next: optional(fields, "next", nonEmpty, at),
+  };
+}
+
+function onchainSendState(fields: Fields, id: string, at: string): OnchainSendState {
+  const kind = onchainState(present(fields, "state", at), `${at}.state`);
+  const txid = optional(fields, "txid", string, at);
+  const confirmations = optional(fields, "confirmations", u32, at);
+  const failed = optional(fields, "failure", failure, at);
+  // As the CLI: an absent `fee_msat` is not yet signed, and a null one a fee LDK does not know.
+  const hasFee = "fee_msat" in fields;
+  const fee = optional(fields, "fee_msat", msat, at);
+  const what = `on-chain payment ${id} is ${kind}`;
+  const unsigned = (): void => {
+    if (txid !== null || hasFee || confirmations !== null) {
+      throw new DecodeError("OnchainUnsignedWithSignedFields", `${what} yet carries signed fields`);
+    }
+  };
+  const noFailure = (): void => {
+    if (failed !== null) {
+      throw new DecodeError("OnchainNonFailedWithFailure", `${what} yet carries a failure`);
+    }
+  };
+  const signed = (): { txid: string; fee: Msat | null; confirmations: number } => {
+    noFailure();
+    if (txid === null || txid === "") {
+      throw new DecodeError("OnchainSignedMissingTxid", `${what} without a non-empty txid`);
+    }
+    if (!hasFee) {
+      throw new DecodeError("OnchainSignedMissingFee", `${what} without a fee_msat field`);
+    }
+    if (confirmations === null) {
+      throw new DecodeError("OnchainSignedMissingConfirmations", `${what} without confirmations`);
+    }
+    return { txid, fee, confirmations };
+  };
+  switch (kind) {
+    case "confirmed": {
+      const read = signed();
+      if (read.confirmations === 0) {
+        throw new DecodeError("OnchainConfirmedZeroConfirmations", `${what} with zero confirmations`);
+      }
+      return { kind, ...read };
+    }
+    case "confirming":
+    case "conflicted": {
+      const read = signed();
+      if (read.confirmations !== 0) {
+        throw new DecodeError(
+          "OnchainConfirmationsNonZero",
+          `${what} with ${read.confirmations} confirmations, expected 0`,
+        );
+      }
+      return { kind, txid: read.txid, fee: read.fee, confirmations: 0 };
+    }
+    case "failed":
+      unsigned();
+      if (failed === null) {
+        throw new DecodeError("OnchainFailedMissingFailure", `${what} without a failure object`);
+      }
+      return { kind, failure: failed };
+    case "negotiating":
+      unsigned();
+      noFailure();
+      return { kind };
+  }
+}
+
+export function onchainPayment(value: unknown): OnchainPayment {
+  const at = "onchain_payment";
+  const fields = object(value, at);
+  const id = string(present(fields, "id", at), `${at}.id`);
+  if (!/^[0-9a-f]{64}$/.test(id)) {
+    throw new DecodeError("OnchainInvalidId", `on-chain payment has invalid id ${JSON.stringify(id)}`);
+  }
+  const address = string(present(fields, "address", at), `${at}.address`);
+  if (address === "") {
+    throw new DecodeError("OnchainEmptyAddress", `on-chain payment ${id} has an empty address`);
+  }
+  const feeRate = (name: string): SatPerVb => {
+    const read = u64(present(fields, name, at), `${at}.${name}`);
+    if (read === 0) {
+      throw new DecodeError("OnchainInvalidRate", `on-chain payment ${id} has zero ${name}`);
+    }
+    return read as SatPerVb;
+  };
+  return {
+    id,
+    address,
+    amount: optional(fields, "amount_msat", msat, at),
+    feeRate: feeRate("fee_rate_sat_per_vb"),
+    estimate: feeRate("estimate_sat_per_vb"),
+    state: onchainSendState(fields, id, at),
   };
 }
 

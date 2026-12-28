@@ -3,7 +3,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { Client, DAEMON_FAILED, DAEMON_UNREACHABLE, type Read, hmacKey, keep, mayHaveBeenMade, verifies } from "./api.js";
+import { Client, DAEMON_FAILED, DAEMON_UNREACHABLE, type Read, hmacKey, keep, mayHaveBeenMade, parsed, problem as readProblem, verifies } from "./api.js";
+import { said } from "./outcome.js";
 import { FakeBridge, KEY, MemoryStore, TOKEN, bytes, fixture, problem, session, settle, until } from "./fakes.test.js";
 
 const subtle = globalThis.crypto.subtle;
@@ -264,4 +265,57 @@ test("after a daemon restart, two paths retrying settle into one sleep each, and
   const fresh = made.read("/api/node", () => assert.ok(false, "not failing"));
   assert.deepEqual(await fresh, { answer: { kind: "ok", status: 200, body: { id: "02ab" } }, retried: false });
   assert.equal(bridge.sent.length, sent + 1);
+});
+
+test("a problem's numbers are read from the daemon's fields and said after its detail", () => {
+  const read = (fixture("problems") as unknown[]).map(readProblem);
+  assert.deepEqual(
+    read.map((each) => [each?.estimateSatPerVb, each?.minFeeRateSatPerVb, each?.limitSatPerVb, each?.limitMsat, each?.maxMsat]),
+    [
+      [10, null, null, null, null],
+      [60, null, 50, null, null],
+      [null, 11, null, null, null],
+      [null, null, null, 294_000n, null],
+      [null, null, null, null, 80_000_000n],
+    ],
+  );
+  assert.deepEqual(
+    read.map((each) => (each === null ? null : said(each).slice(`${each.title}: ${each.detail}`.length))),
+    [
+      " Estimate: 10 sat/vB.",
+      " Estimate: 60 sat/vB. Fee rate limit: 50 sat/vB.",
+      " Minimum fee rate: 11 sat/vB.",
+      " Limit: 294 sat.",
+      " Maximum: 80000 sat.",
+    ],
+  );
+});
+
+test("a number of a problem that does not read is absent, and the problem still reads", () => {
+  const body = { type: "t", title: "t", status: 422, detail: "d" };
+  for (const value of [0, -1, 1.5, "7", null, Number.MAX_SAFE_INTEGER + 1]) {
+    const read = readProblem({ ...body, estimate_sat_per_vb: value, min_fee_rate_sat_per_vb: value, limit_sat_per_vb: value });
+    assert.deepEqual([read?.estimateSatPerVb, read?.minFeeRateSatPerVb, read?.limitSatPerVb], [null, null, null], String(value));
+  }
+  for (const value of [1000, "-1", "1.5", "", "18446744073709551616", null]) {
+    const read = readProblem({ ...body, limit_msat: value, max_msat: value });
+    assert.deepEqual([read?.limitMsat, read?.maxMsat], [null, null], String(value));
+  }
+});
+
+test("a Location names a payment or an on-chain send only by its exact path", () => {
+  const body = new TextEncoder().encode(problem("/problems/t", 409));
+  const hash = "ab".repeat(32);
+  for (const [location, payment, onchain] of [
+    [`/api/payments/${hash}`, hash, null],
+    [`/api/onchain-payments/${hash}`, null, hash],
+    [`/api/onchain-payments/${hash}/bump`, null, null],
+    [`/api/onchain-payments/${hash.toUpperCase()}`, null, null],
+    [`https://example.com/api/onchain-payments/${hash}`, null, null],
+    [null, null, null],
+  ] as const) {
+    const answer = parsed(409, body, location);
+    assert.ok(answer.kind === "problem");
+    assert.deepEqual([answer.payment, answer.onchainPayment], [payment, onchain], String(location));
+  }
 });

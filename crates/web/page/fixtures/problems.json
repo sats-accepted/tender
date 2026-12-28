@@ -1,0 +1,46 @@
+[
+  {
+    "type": "/problems/fee-rate-below-estimate",
+    "title": "A title",
+    "status": 422,
+    "detail": "A detail.",
+    "causes": [],
+    "estimate_sat_per_vb": 10,
+    "fee_rate_sat_per_vb": 1
+  },
+  {
+    "type": "/problems/fee-rate-over-limit",
+    "title": "A title",
+    "status": 422,
+    "detail": "A detail.",
+    "causes": [],
+    "estimate_sat_per_vb": 60,
+    "limit_sat_per_vb": 50
+  },
+  {
+    "type": "/problems/bump-fee-rate-too-low",
+    "title": "A title",
+    "status": 422,
+    "detail": "A detail.",
+    "causes": [],
+    "fee_rate_sat_per_vb": 5,
+    "min_fee_rate_sat_per_vb": 11
+  },
+  {
+    "type": "/problems/amount-below-dust",
+    "title": "A title",
+    "status": 422,
+    "detail": "A detail.",
+    "causes": [],
+    "amount_msat": "1000",
+    "limit_msat": "294000"
+  },
+  {
+    "type": "/problems/amount-over-maximum",
+    "title": "A title",
+    "status": 422,
+    "detail": "A detail.",
+    "causes": [],
+    "max_msat": "80000000"
+  }
+]

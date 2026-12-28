@@ -13,6 +13,8 @@ import type {
   Failure,
   InvoiceState,
   Msat,
+  OnchainPayment,
+  OnchainSendState,
   PaymentPreflight,
   PaymentState,
   PendingPart,
@@ -223,6 +225,36 @@ function copied(label: string, value: string | null): Line[] {
 
 function amountLine(label: string, amount: Msat | null): Line {
   return line(label, amount === null ? "not known" : formatted(amount));
+}
+
+function signedLines(state: OnchainSendState): Line[] {
+  switch (state.kind) {
+    case "confirmed":
+    case "confirming":
+    case "conflicted":
+      return [
+        ...copied("Transaction", state.txid),
+        line("Fee", state.fee === null ? "unknown" : formatted(state.fee)),
+        line("Confirmations", String(state.confirmations)),
+      ];
+    case "failed":
+      return [line("Failure", failure(state.failure))];
+    case "negotiating":
+      return [];
+  }
+}
+
+/** An on-chain send's own resource; a failed one never says its amount is still to come. */
+export function onchainLines(read: OnchainPayment): readonly Line[] {
+  const amount = read.amount !== null ? formatted(read.amount) : read.state.kind === "negotiating" ? "Pending" : "Unknown";
+  return [
+    line("State", read.state.kind),
+    ...copied("Address", read.address),
+    line("Amount", amount),
+    line("Fee rate", `${read.feeRate} sat/vB (estimate ${read.estimate} sat/vB)`),
+    ...signedLines(read.state),
+    ...copied("On-chain payment", read.id),
+  ];
 }
 
 const CLOSING: Record<ActivityClosingType, string> = {

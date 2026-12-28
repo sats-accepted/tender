@@ -152,6 +152,7 @@ function begin(client: Client, canSend: boolean): void {
   const shell: Shell = {
     canSend,
     client,
+    random: deps.random,
     problem: (source, message) => {
       if (current?.client === client) {
         fail(source, message);

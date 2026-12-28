@@ -1,7 +1,7 @@
 // Spec 01, The web bridge: each route's page: what it reads, what makes it read again, and what
 // it shows. A page shows only what a signed read or request gave it.
 
-import type { Client } from "./api.js";
+import type { Client, Deps } from "./api.js";
 import { MAX_SATS, type SatsRefusal, formatted } from "./amount.js";
 import { Feed } from "./activity.js";
 import * as decode from "./decode.js";
@@ -17,6 +17,8 @@ export interface Shell {
   /** Whether the bridge forwards this session's sends. */
   readonly canSend: boolean;
   readonly client: Client;
+  /** The source of the ids the page mints. */
+  readonly random: Deps["random"];
   /** Says what the last read of `source` came to while it is a failure; null once one succeeds. */
   problem(source: string, message: string | null): void;
   /** Reads everything again, as events are not replayed. */
@@ -334,6 +336,16 @@ export function page(route: Route, container: HTMLElement, shell: Shell): Page {
           return read === null ? null : views.invoice(read, null);
         },
         (path) => path === `/invoices/${route.hash}`,
+      );
+    case "onchainPayment":
+      return reading(
+        container,
+        shell,
+        async () => {
+          const read = await get(shell, `/api/onchain-payments/${route.id}`, decode.onchainPayment);
+          return read === null ? null : views.onchainPayment(read);
+        },
+        (path) => path === `/onchain-payments/${route.id}`,
       );
     case "payment":
       return reading(

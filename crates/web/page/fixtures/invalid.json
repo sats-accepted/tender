@@ -1924,6 +1924,242 @@
     }
   },
   {
+    "decoder": "onchainPayment",
+    "kind": "OnchainConfirmationsNonZero",
+    "value": {
+      "address": "bcrt1qfixtureaddress",
+      "amount_msat": "50000000",
+      "confirmations": 1,
+      "estimate_sat_per_vb": 10,
+      "fee_msat": null,
+      "fee_rate_sat_per_vb": 12,
+      "id": "3333333333333333333333333333333333333333333333333333333333333333",
+      "state": "confirming",
+      "txid": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+    }
+  },
+  {
+    "decoder": "onchainPayment",
+    "kind": "OnchainConfirmationsNonZero",
+    "value": {
+      "address": "bcrt1qfixtureaddress",
+      "amount_msat": "50000000",
+      "confirmations": 1,
+      "estimate_sat_per_vb": 10,
+      "fee_msat": "1410000",
+      "fee_rate_sat_per_vb": 12,
+      "id": "3333333333333333333333333333333333333333333333333333333333333333",
+      "state": "conflicted",
+      "txid": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+    }
+  },
+  {
+    "decoder": "onchainPayment",
+    "kind": "OnchainConfirmedZeroConfirmations",
+    "value": {
+      "address": "bcrt1qfixtureaddress",
+      "amount_msat": "50000000",
+      "confirmations": 0,
+      "estimate_sat_per_vb": 10,
+      "fee_msat": "0",
+      "fee_rate_sat_per_vb": 12,
+      "id": "3333333333333333333333333333333333333333333333333333333333333333",
+      "state": "confirmed",
+      "txid": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+    }
+  },
+  {
+    "decoder": "onchainPayment",
+    "kind": "OnchainEmptyAddress",
+    "value": {
+      "address": "",
+      "amount_msat": null,
+      "estimate_sat_per_vb": 10,
+      "fee_rate_sat_per_vb": 12,
+      "id": "3333333333333333333333333333333333333333333333333333333333333333",
+      "state": "negotiating"
+    }
+  },
+  {
+    "decoder": "onchainPayment",
+    "kind": "OnchainFailedMissingFailure",
+    "value": {
+      "address": "bcrt1qfixtureaddress",
+      "amount_msat": null,
+      "estimate_sat_per_vb": 10,
+      "fee_rate_sat_per_vb": 12,
+      "id": "3333333333333333333333333333333333333333333333333333333333333333",
+      "state": "failed"
+    }
+  },
+  {
+    "decoder": "onchainPayment",
+    "kind": "OnchainInvalidId",
+    "value": {
+      "address": "bcrt1qfixtureaddress",
+      "amount_msat": null,
+      "estimate_sat_per_vb": 10,
+      "fee_rate_sat_per_vb": 12,
+      "id": "ab",
+      "state": "negotiating"
+    }
+  },
+  {
+    "decoder": "onchainPayment",
+    "kind": "OnchainInvalidRate",
+    "value": {
+      "address": "bcrt1qfixtureaddress",
+      "amount_msat": null,
+      "estimate_sat_per_vb": 10,
+      "fee_rate_sat_per_vb": 0,
+      "id": "3333333333333333333333333333333333333333333333333333333333333333",
+      "state": "negotiating"
+    }
+  },
+  {
+    "decoder": "onchainPayment",
+    "kind": "OnchainInvalidRate",
+    "value": {
+      "address": "bcrt1qfixtureaddress",
+      "amount_msat": null,
+      "estimate_sat_per_vb": 0,
+      "fee_rate_sat_per_vb": 12,
+      "id": "3333333333333333333333333333333333333333333333333333333333333333",
+      "state": "negotiating"
+    }
+  },
+  {
+    "decoder": "onchainPayment",
+    "kind": "OnchainNonFailedWithFailure",
+    "value": {
+      "address": "bcrt1qfixtureaddress",
+      "amount_msat": "50000000",
+      "confirmations": 0,
+      "estimate_sat_per_vb": 10,
+      "failure": {
+        "reason": "conflicted"
+      },
+      "fee_msat": null,
+      "fee_rate_sat_per_vb": 12,
+      "id": "3333333333333333333333333333333333333333333333333333333333333333",
+      "state": "confirming",
+      "txid": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+    }
+  },
+  {
+    "decoder": "onchainPayment",
+    "kind": "OnchainNonFailedWithFailure",
+    "value": {
+      "address": "bcrt1qfixtureaddress",
+      "amount_msat": null,
+      "estimate_sat_per_vb": 10,
+      "failure": {
+        "reason": "conflicted"
+      },
+      "fee_rate_sat_per_vb": 12,
+      "id": "3333333333333333333333333333333333333333333333333333333333333333",
+      "state": "negotiating"
+    }
+  },
+  {
+    "decoder": "onchainPayment",
+    "kind": "OnchainSignedMissingConfirmations",
+    "value": {
+      "address": "bcrt1qfixtureaddress",
+      "amount_msat": "50000000",
+      "estimate_sat_per_vb": 10,
+      "fee_msat": "0",
+      "fee_rate_sat_per_vb": 12,
+      "id": "3333333333333333333333333333333333333333333333333333333333333333",
+      "state": "confirmed",
+      "txid": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+    }
+  },
+  {
+    "decoder": "onchainPayment",
+    "kind": "OnchainSignedMissingFee",
+    "value": {
+      "address": "bcrt1qfixtureaddress",
+      "amount_msat": "50000000",
+      "confirmations": 0,
+      "estimate_sat_per_vb": 10,
+      "fee_rate_sat_per_vb": 12,
+      "id": "3333333333333333333333333333333333333333333333333333333333333333",
+      "state": "confirming",
+      "txid": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+    }
+  },
+  {
+    "decoder": "onchainPayment",
+    "kind": "OnchainSignedMissingTxid",
+    "value": {
+      "address": "bcrt1qfixtureaddress",
+      "amount_msat": "50000000",
+      "confirmations": 0,
+      "estimate_sat_per_vb": 10,
+      "fee_msat": "1410000",
+      "fee_rate_sat_per_vb": 12,
+      "id": "3333333333333333333333333333333333333333333333333333333333333333",
+      "state": "conflicted",
+      "txid": ""
+    }
+  },
+  {
+    "decoder": "onchainPayment",
+    "kind": "OnchainSignedMissingTxid",
+    "value": {
+      "address": "bcrt1qfixtureaddress",
+      "amount_msat": "50000000",
+      "confirmations": 3,
+      "estimate_sat_per_vb": 10,
+      "fee_msat": "0",
+      "fee_rate_sat_per_vb": 12,
+      "id": "3333333333333333333333333333333333333333333333333333333333333333",
+      "state": "confirmed"
+    }
+  },
+  {
+    "decoder": "onchainPayment",
+    "kind": "OnchainUnsignedWithSignedFields",
+    "value": {
+      "address": "bcrt1qfixtureaddress",
+      "amount_msat": null,
+      "estimate_sat_per_vb": 10,
+      "fee_msat": null,
+      "fee_rate_sat_per_vb": 12,
+      "id": "3333333333333333333333333333333333333333333333333333333333333333",
+      "state": "negotiating"
+    }
+  },
+  {
+    "decoder": "onchainPayment",
+    "kind": "OnchainUnsignedWithSignedFields",
+    "value": {
+      "address": "bcrt1qfixtureaddress",
+      "amount_msat": null,
+      "estimate_sat_per_vb": 10,
+      "failure": {
+        "reason": "peer_disconnected"
+      },
+      "fee_rate_sat_per_vb": 12,
+      "id": "3333333333333333333333333333333333333333333333333333333333333333",
+      "state": "failed",
+      "txid": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+    }
+  },
+  {
+    "decoder": "onchainPayment",
+    "kind": "Malformed",
+    "value": {
+      "address": "bcrt1qfixtureaddress",
+      "amount_msat": null,
+      "estimate_sat_per_vb": 10,
+      "fee_rate_sat_per_vb": 12,
+      "id": "3333333333333333333333333333333333333333333333333333333333333333",
+      "state": "broadcast"
+    }
+  },
+  {
     "decoder": "channels",
     "kind": "ConfirmationsWithoutFunding",
     "value": {

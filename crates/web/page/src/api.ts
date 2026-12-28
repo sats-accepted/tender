@@ -1,7 +1,8 @@
 // Spec 01, The web bridge: the page's requests, each answer's Tender-Mac verified before its
 // body is read, and the rule that ends a session for good.
 
-import { DecodeError } from "./decode.js";
+import { DecodeError, msat } from "./decode.js";
+import type { Msat, SatPerVb } from "./domain.js";
 
 /** The parts of Web Storage the page keeps a session in. */
 export interface Store {
@@ -30,6 +31,12 @@ export interface Problem {
   readonly title: string;
   readonly status: number;
   readonly detail: string;
+  /** The problem's own numbers, each null where it has none or one that does not read. */
+  readonly estimateSatPerVb: SatPerVb | null;
+  readonly minFeeRateSatPerVb: SatPerVb | null;
+  readonly limitSatPerVb: SatPerVb | null;
+  readonly limitMsat: Msat | null;
+  readonly maxMsat: Msat | null;
 }
 
 export type Answer =
@@ -43,6 +50,8 @@ export type Answer =
       readonly problem: Problem;
       /** The payment hash the answer's `Location` names. */
       readonly payment: string | null;
+      /** The on-chain send's id the answer's `Location` names. */
+      readonly onchainPayment: string | null;
     };
 
 /** The daemon could not be reached, and nothing was sent. */
@@ -54,6 +63,7 @@ export const RETRY_MILLIS = 1_000;
 
 const HEX = /^[0-9a-f]*$/;
 const PAYMENT_LOCATION = /^\/api\/payments\/([0-9a-f]{64})$/;
+const ONCHAIN_PAYMENT_LOCATION = /^\/api\/onchain-payments\/([0-9a-f]{64})$/;
 
 export function hex(bytes: Uint8Array): string {
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
@@ -95,6 +105,21 @@ export async function verifies(
   return subtle.verify("HMAC", key, signature, signed);
 }
 
+function rate(value: unknown): SatPerVb | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? (value as SatPerVb) : null;
+}
+
+function amount(value: unknown): Msat | null {
+  try {
+    return msat(value, "problem");
+  } catch (error) {
+    if (!(error instanceof DecodeError)) {
+      throw error;
+    }
+    return null;
+  }
+}
+
 export function problem(value: unknown): Problem | null {
   if (typeof value !== "object" || value === null) {
     return null;
@@ -105,7 +130,17 @@ export function problem(value: unknown): Problem | null {
     typeof title === "string" &&
     typeof status === "number" &&
     typeof detail === "string"
-    ? { type, title, status, detail }
+    ? {
+        type,
+        title,
+        status,
+        detail,
+        estimateSatPerVb: rate(fields["estimate_sat_per_vb"]),
+        minFeeRateSatPerVb: rate(fields["min_fee_rate_sat_per_vb"]),
+        limitSatPerVb: rate(fields["limit_sat_per_vb"]),
+        limitMsat: amount(fields["limit_msat"]),
+        maxMsat: amount(fields["max_msat"]),
+      }
     : null;
 }
 
@@ -123,7 +158,13 @@ export function parsed(status: number, body: Uint8Array, location: string | null
   const read = problem(value);
   return read === null
     ? { kind: "broken", error: new DecodeError("Malformed", `the body of a ${status} is not a problem`) }
-    : { kind: "problem", status, problem: read, payment: PAYMENT_LOCATION.exec(location ?? "")?.[1] ?? null };
+    : {
+        kind: "problem",
+        status,
+        problem: read,
+        payment: PAYMENT_LOCATION.exec(location ?? "")?.[1] ?? null,
+        onchainPayment: ONCHAIN_PAYMENT_LOCATION.exec(location ?? "")?.[1] ?? null,
+      };
 }
 
 /** Whether a `POST` answered so may have been made: the daemon failed after it was sent. */
@@ -245,7 +286,7 @@ export class Client {
     let status: number;
     let mac: string | null;
     let bytes: Uint8Array;
-    // Tender-Mac does not cover Location: only the shape of a payment's path is taken from it.
+    // Tender-Mac does not cover Location: only the shape of a payment's or send's path is taken from it.
     let location: string | null;
     try {
       const response = await this.deps.fetch(path, init);

@@ -308,3 +308,21 @@ test("every estimate has its line, a free route's included", () => {
     "Est. fee not known: no route was found.",
   ]);
 });
+
+test("an on-chain send says pending only while negotiating, and an unknown or zero fee as such", () => {
+  const read = (fixture("onchain-payments") as unknown[]).map(decode.onchainPayment);
+  const shown = read.map((each) => new Map(text.onchainLines(each).map((line) => [line.label, line.value])));
+  assert.deepEqual(
+    shown.map((lines) => [lines.get("State"), lines.get("Amount"), lines.get("Fee"), lines.get("Confirmations")]),
+    [
+      ["negotiating", "Pending", undefined, undefined],
+      ["confirming", "50000 sat", "unknown", "0"],
+      ["confirmed", "50000 sat", "0 sat", "3"],
+      ["conflicted", "50000 sat", "1410 sat", "0"],
+      ["failed", "Unknown", undefined, undefined],
+    ],
+  );
+  assert.equal(shown[0]?.get("Fee rate"), "12 sat/vB (estimate 10 sat/vB)");
+  assert.equal(shown[1]?.get("Transaction"), "dd".repeat(32));
+  assert.equal(shown[4]?.get("Failure"), "peer_disconnected");
+});

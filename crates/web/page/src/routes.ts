@@ -8,6 +8,7 @@ export type Route =
   | { readonly kind: "balance" }
   | { readonly kind: "channels" }
   | { readonly kind: "invoice"; readonly hash: string }
+  | { readonly kind: "onchainPayment"; readonly id: string }
   | { readonly kind: "payment"; readonly hash: string }
   | { readonly kind: "receive" }
   | { readonly kind: "send" }
@@ -31,9 +32,16 @@ export function route(fragment: string): Route {
   if (plain !== undefined) {
     return plain;
   }
-  const [, kind, hash] = /^#\/(invoices|payments)\/(.*)$/.exec(fragment) ?? [];
-  if (hash !== undefined && HASH.test(hash)) {
-    return kind === "invoices" ? { kind: "invoice", hash } : { kind: "payment", hash };
+  const [, kind, hash] = /^#\/(invoices|onchain-payments|payments)\/(.*)$/.exec(fragment) ?? [];
+  if (hash === undefined || !HASH.test(hash)) {
+    return { kind: "unknown", fragment };
   }
-  return { kind: "unknown", fragment };
+  switch (kind) {
+    case "invoices":
+      return { kind: "invoice", hash };
+    case "onchain-payments":
+      return { kind: "onchainPayment", id: hash };
+    default:
+      return { kind: "payment", hash };
+  }
 }

@@ -142,6 +142,17 @@ const EVERY_KIND: Record<decode.DecodeKind, true> = {
   NoLspFee: true,
   NonFailedPaymentWithFailure: true,
   NotHex32: true,
+  OnchainConfirmationsNonZero: true,
+  OnchainConfirmedZeroConfirmations: true,
+  OnchainEmptyAddress: true,
+  OnchainFailedMissingFailure: true,
+  OnchainInvalidId: true,
+  OnchainInvalidRate: true,
+  OnchainNonFailedWithFailure: true,
+  OnchainSignedMissingConfirmations: true,
+  OnchainSignedMissingFee: true,
+  OnchainSignedMissingTxid: true,
+  OnchainUnsignedWithSignedFields: true,
   PaidMissingAmounts: true,
   PendingSumMismatch: true,
   PreflightFitMismatch: true,
@@ -167,17 +178,33 @@ test("each invariant's fixture is refused with its own error", () => {
     invoice: decode.invoice,
     made: decode.made,
     node: decode.node,
+    onchainPayment: decode.onchainPayment,
     payment: decode.payment,
     preflight: decode.preflight,
   };
   const invalid = fixture("invalid") as { kind: decode.DecodeKind; decoder: string; value: unknown; field?: string }[];
-  assert.equal(invalid.length, 56);
+  assert.equal(invalid.length, 73);
   assert.deepEqual([...new Set(invalid.map(({ kind }) => kind))].sort(), Object.keys(EVERY_KIND).sort());
   for (const { kind, decoder, value, field } of invalid) {
     const run = decoders[decoder];
     assert.ok(run, decoder);
     refused(() => run(value), kind, field ?? null);
   }
+});
+
+test("an on-chain payment's fixtures decode to each state, its amount and its fee", () => {
+  const read = (fixture("onchain-payments") as unknown[]).map(decode.onchainPayment);
+  assert.deepEqual(
+    read.map((each) => [each.amount, each.state]),
+    [
+      [null, { kind: "negotiating" }],
+      [50_000_000n, { kind: "confirming", txid: "dd".repeat(32), fee: null, confirmations: 0 }],
+      [50_000_000n, { kind: "confirmed", txid: "dd".repeat(32), fee: 0n, confirmations: 3 }],
+      [50_000_000n, { kind: "conflicted", txid: "dd".repeat(32), fee: 1_410_000n, confirmations: 0 }],
+      [null, { kind: "failed", failure: { reason: "peer_disconnected", lspFee: null } }],
+    ],
+  );
+  assert.deepEqual([read[0]?.id, read[0]?.feeRate, read[0]?.estimate], ["33".repeat(32), 12, 10]);
 });
 
 test("a balance without its sync times has none, as the CLI reads an older daemon's", () => {

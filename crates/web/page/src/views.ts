@@ -3,7 +3,7 @@
 
 import type { View } from "./activity.js";
 import { formatted } from "./amount.js";
-import type { ActivityEntry, Balance, Channel, Invoice, Msat, Payment } from "./domain.js";
+import type { ActivityEntry, Balance, Channel, Invoice, Msat, OnchainPayment, Payment } from "./domain.js";
 import { bars, encode } from "./qr.js";
 import type { Fields, Note, SendView } from "./send.js";
 import * as text from "./text.js";
@@ -109,6 +109,17 @@ export function payment(read: Payment): Node[] {
   ];
 }
 
+function definitions(lines: readonly text.Line[]): HTMLDListElement {
+  return el(
+    "dl",
+    ...lines.flatMap((line) => [el("dt", line.label), el("dd", line.copy ? copyable(line.value) : line.value)]),
+  );
+}
+
+export function onchainPayment(read: OnchainPayment): Node[] {
+  return [el("h2", "On-chain payment"), definitions(text.onchainLines(read))];
+}
+
 export function link(fragment: string, label: string): HTMLAnchorElement {
   const made = el("a", label);
   made.href = fragment;
@@ -131,18 +142,18 @@ function activityEntry(entry: ActivityEntry, open: boolean, nowMs: number, actio
     ` · ${text.activityKind(entry.kind.kind)}${fee === null ? "" : ` · ${fee}`} · ${text.activityStatus(entry.status)} · `,
     when,
   );
-  const lines = text.activityLines(entry).flatMap((line) => [
-    el("dt", line.label),
-    el("dd", line.copy ? copyable(line.value) : line.value),
-  ]);
   const { kind } = entry;
+  // In the summary, so a send is one click away; a link's click does not toggle the row.
+  if (kind.kind === "onchain_send") {
+    summary.append(" · ", link(`#/onchain-payments/${kind.paymentId}`, "Show the on-chain payment"));
+  }
   const related =
     kind.kind === "ln_receive"
       ? link(`#/invoices/${kind.paymentHash}`, "Show the invoice")
       : kind.kind === "ln_send"
         ? link(`#/payments/${kind.paymentHash}`, "Show the payment")
         : null;
-  const made = el("details", summary, el("dl", ...lines), ...(related === null ? [] : [el("p", related)]));
+  const made = el("details", summary, definitions(text.activityLines(entry)), ...(related === null ? [] : [el("p", related)]));
   made.open = open;
   made.addEventListener("toggle", () => actions.toggle(entry.id, made.open));
   return made;

@@ -193,6 +193,29 @@ export type ActivityTxState = "confirmed" | "conflicted" | "unconfirmed";
 export type ActivitySpliceState = "confirmed" | "conflicted" | "failed" | "unconfirmed";
 export type OnchainPaymentState = "confirmed" | "confirming" | "conflicted" | "failed" | "negotiating";
 
+/** Where an on-chain send's own resource stands; only a signed version has a txid and a fee. */
+export type OnchainSendState =
+  | { readonly kind: "negotiating" }
+  | { readonly kind: "confirming"; readonly txid: string; readonly fee: Msat | null; readonly confirmations: 0 }
+  | {
+      readonly kind: "confirmed";
+      readonly txid: string;
+      readonly fee: Msat | null;
+      /** At least 1. */
+      readonly confirmations: number;
+    }
+  | { readonly kind: "conflicted"; readonly txid: string; readonly fee: Msat | null; readonly confirmations: 0 }
+  | { readonly kind: "failed"; readonly failure: Failure };
+
+export interface OnchainPayment {
+  readonly id: string;
+  readonly address: string;
+  readonly amount: Msat | null;
+  readonly feeRate: SatPerVb;
+  readonly estimate: SatPerVb;
+  readonly state: OnchainSendState;
+}
+
 /** How a channel was closed; only a cooperative close has a balance from before it, and a loss once settled. */
 export type Close =
   | { readonly type: "cooperative"; readonly state: "closing"; readonly balance: Msat | null }

@@ -1,10 +1,22 @@
 // Spec 01, The web bridge: what a signed answer came to for the page that asked.
 
+import { formatted } from "./amount.js";
 import { type Answer, type Problem, mayHaveBeenMade } from "./api.js";
 import * as decode from "./decode.js";
 
+/** The problem, then its numbers, which its detail only names. */
 export function said(problem: Problem): string {
-  return `${problem.title}: ${problem.detail}`;
+  const { estimateSatPerVb, minFeeRateSatPerVb, limitSatPerVb, limitMsat, maxMsat } = problem;
+  return [
+    `${problem.title}: ${problem.detail}`,
+    estimateSatPerVb === null ? null : `Estimate: ${estimateSatPerVb} sat/vB.`,
+    minFeeRateSatPerVb === null ? null : `Minimum fee rate: ${minFeeRateSatPerVb} sat/vB.`,
+    limitSatPerVb === null ? null : `Fee rate limit: ${limitSatPerVb} sat/vB.`,
+    limitMsat === null ? null : `Limit: ${formatted(limitMsat)}.`,
+    maxMsat === null ? null : `Maximum: ${formatted(maxMsat)}.`,
+  ]
+    .filter((part) => part !== null)
+    .join(" ");
 }
 
 /** A value, something to say, or nothing, as a session's end says it. */

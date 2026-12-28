@@ -18,8 +18,8 @@ use tender_api::{
     EVENT_ONCHAIN_PAYMENT_FAILED, EVENT_ONCHAIN_RECEIVED, EVENT_PAYMENT_FAILED,
     EVENT_PAYMENT_SUCCEEDED, EVENT_SPLICE_IN_CONFIRMED, EVENT_SPLICE_IN_FAILED,
     EVENT_SPLICE_IN_HELD, EVENT_SPLICE_IN_STARTED, Failure, Fee, HeldPart, Invoice, InvoiceState,
-    Lagged, MsatString, Node, OnchainPaymentState, Payment, PaymentPreflight, PaymentState,
-    PendingPart, PreflightAttempt, PreflightFit, ProblemDetails, RoutingFeeEstimate,
+    Lagged, MsatString, Node, OnchainPayment, OnchainPaymentState, Payment, PaymentPreflight,
+    PaymentState, PendingPart, PreflightAttempt, PreflightFit, ProblemDetails, RoutingFeeEstimate,
     SignedMsatString,
 };
 use tender_core::activity::SignedMsat;
@@ -455,6 +455,102 @@ fn estimates() -> Vec<RoutingFeeEstimate> {
         4,
     );
     estimates
+}
+
+fn onchain_payment(state: OnchainPaymentState) -> OnchainPayment {
+    let base = OnchainPayment {
+        id: hash("33"),
+        address: "bcrt1qfixtureaddress".to_string(),
+        amount_msat: Some(msat(50_000_000)),
+        fee_rate_sat_per_vb: 12,
+        estimate_sat_per_vb: 10,
+        state,
+        txid: None,
+        fee_msat: Fee::NotYet,
+        confirmations: None,
+        failure: None,
+    };
+    let signed = |fee_msat, confirmations| OnchainPayment {
+        txid: Some(hash("dd")),
+        fee_msat,
+        confirmations: Some(confirmations),
+        ..base.clone()
+    };
+    match state {
+        OnchainPaymentState::Confirmed => signed(Fee::Known(msat(0)), 3),
+        OnchainPaymentState::Confirming => signed(Fee::Unknown, 0),
+        OnchainPaymentState::Conflicted => signed(Fee::Known(msat(1_410_000)), 0),
+        OnchainPaymentState::Failed => OnchainPayment {
+            amount_msat: None,
+            failure: Some(plain("peer_disconnected")),
+            ..base
+        },
+        OnchainPaymentState::Negotiating => OnchainPayment {
+            amount_msat: None,
+            ..base
+        },
+    }
+}
+
+fn onchain_payments() -> Vec<OnchainPayment> {
+    let payments: Vec<OnchainPayment> = [
+        OnchainPaymentState::Negotiating,
+        OnchainPaymentState::Confirming,
+        OnchainPaymentState::Confirmed,
+        OnchainPaymentState::Conflicted,
+        OnchainPaymentState::Failed,
+    ]
+    .into_iter()
+    .map(onchain_payment)
+    .collect();
+    covers(
+        &payments,
+        |payment| match payment.state {
+            OnchainPaymentState::Confirmed => 0,
+            OnchainPaymentState::Confirming => 1,
+            OnchainPaymentState::Conflicted => 2,
+            OnchainPaymentState::Failed => 3,
+            OnchainPaymentState::Negotiating => 4,
+        },
+        5,
+    );
+    payments
+}
+
+/// Problems with the numbers the page reads, under the fields the daemon writes them in.
+fn problems() -> Vec<ProblemDetails> {
+    [
+        (
+            "fee-rate-below-estimate",
+            json!({ "fee_rate_sat_per_vb": 1, "estimate_sat_per_vb": 10 }),
+        ),
+        (
+            "fee-rate-over-limit",
+            json!({ "estimate_sat_per_vb": 60, "limit_sat_per_vb": 50 }),
+        ),
+        (
+            "bump-fee-rate-too-low",
+            json!({ "fee_rate_sat_per_vb": 5, "min_fee_rate_sat_per_vb": 11 }),
+        ),
+        (
+            "amount-below-dust",
+            json!({ "amount_msat": msat(1_000), "limit_msat": msat(294_000) }),
+        ),
+        (
+            "amount-over-maximum",
+            json!({ "max_msat": msat(80_000_000) }),
+        ),
+    ]
+    .into_iter()
+    .map(|(kind, fields)| ProblemDetails {
+        kind: format!("/problems/{kind}"),
+        title: "A title".to_string(),
+        status: 422,
+        detail: "A detail.".to_string(),
+        causes: Vec::new(),
+        fields: fields.as_object().cloned().unwrap_or_default(),
+    })
+    .collect()
 }
 
 fn signed(amount: i128) -> SignedMsatString {
@@ -1172,6 +1268,89 @@ fn invalid_payments() -> Vec<Value> {
     ]
 }
 
+fn invalid_onchain_payments() -> Vec<Value> {
+    let of = |state| json!(onchain_payment(state));
+    let negotiating = of(OnchainPaymentState::Negotiating);
+    let confirming = of(OnchainPaymentState::Confirming);
+    let confirmed = of(OnchainPaymentState::Confirmed);
+    let conflicted = of(OnchainPaymentState::Conflicted);
+    let failed = of(OnchainPaymentState::Failed);
+    let refused = |kind: &str, value: Value| invalid(kind, "onchainPayment", value);
+    let set = |kind: &str, base: &Value, field: &str, value: Value| {
+        refused(kind, with(base.clone(), |p| p[field] = value))
+    };
+    let removed =
+        |kind: &str, base: &Value, field: &str| refused(kind, without(base.clone(), field));
+    vec![
+        set(
+            "OnchainConfirmationsNonZero",
+            &confirming,
+            "confirmations",
+            json!(1),
+        ),
+        set(
+            "OnchainConfirmationsNonZero",
+            &conflicted,
+            "confirmations",
+            json!(1),
+        ),
+        set(
+            "OnchainConfirmedZeroConfirmations",
+            &confirmed,
+            "confirmations",
+            json!(0),
+        ),
+        set("OnchainEmptyAddress", &negotiating, "address", json!("")),
+        removed("OnchainFailedMissingFailure", &failed, "failure"),
+        set("OnchainInvalidId", &negotiating, "id", json!("ab")),
+        set(
+            "OnchainInvalidRate",
+            &negotiating,
+            "fee_rate_sat_per_vb",
+            json!(0),
+        ),
+        set(
+            "OnchainInvalidRate",
+            &negotiating,
+            "estimate_sat_per_vb",
+            json!(0),
+        ),
+        set(
+            "OnchainNonFailedWithFailure",
+            &confirming,
+            "failure",
+            json!(plain("conflicted")),
+        ),
+        set(
+            "OnchainNonFailedWithFailure",
+            &negotiating,
+            "failure",
+            json!(plain("conflicted")),
+        ),
+        removed(
+            "OnchainSignedMissingConfirmations",
+            &confirmed,
+            "confirmations",
+        ),
+        removed("OnchainSignedMissingFee", &confirming, "fee_msat"),
+        set("OnchainSignedMissingTxid", &conflicted, "txid", json!("")),
+        removed("OnchainSignedMissingTxid", &confirmed, "txid"),
+        set(
+            "OnchainUnsignedWithSignedFields",
+            &negotiating,
+            "fee_msat",
+            Value::Null,
+        ),
+        set(
+            "OnchainUnsignedWithSignedFields",
+            &failed,
+            "txid",
+            json!(hash("dd")),
+        ),
+        set("Malformed", &negotiating, "state", json!("broadcast")),
+    ]
+}
+
 fn invalid_sends() -> Vec<Value> {
     let fits = json!(preflights().into_iter().next());
     let preflight = |kind: &str, field: &str, value: Value| {
@@ -1317,6 +1496,7 @@ fn invalids() -> Vec<Value> {
         invalid_balances(),
         invalid_events(),
         invalid_invoices(),
+        invalid_onchain_payments(),
         invalid_others(),
         invalid_payments(),
         invalid_sends(),
@@ -1377,8 +1557,10 @@ fn the_pages_fixtures_are_what_tender_api_serializes() {
             id: format!("02{}", hash("ab")),
         },
     );
+    json_fixture("onchain-payments", &onchain_payments());
     json_fixture("payments", &payments());
     json_fixture("preflight", &preflights());
+    json_fixture("problems", &problems());
     json_fixture("vectors", &vectors());
     let names = EVENT_NAMES
         .iter()

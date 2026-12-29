@@ -44,6 +44,7 @@ use crate::onchain_sends::{
     AttemptKind, OnchainSend, OnchainSendState, Recorded, SendQuery, SendView, SettleError,
     send_view_on_node,
 };
+use crate::splice_in::reported_candidate;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum TxStatusFetch {
@@ -858,6 +859,26 @@ pub(crate) async fn record_onchain_send(
     Ok(())
 }
 
+/// Which outcomes six blocks deep an update of an existing `si_` row may finalise.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SpliceInFinalizePolicy {
+    /// Confirmed or conflicted: the splice-in's record is being removed.
+    AllowAll,
+    /// Confirmed only: the record remains, and a conflicted candidate may not be the winner.
+    ConfirmedOnly,
+    /// Neither.
+    Never,
+}
+
+/// Whether a write of an `si_` row may create a missing row or only update an existing one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SpliceInRowUpdate {
+    /// Update an existing unfinalised row; a missing row was folded or predates the feed.
+    UpdateExisting(SpliceInFinalizePolicy),
+    /// Create an unfinalised row if missing, or update an existing unfinalised one.
+    UpsertUnfinalized,
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "keeps splice-in event fields together without an extra wrapper struct"
@@ -870,11 +891,12 @@ pub(crate) async fn record_splice_in_signed(
     tx_status: Option<OnchainTxStatus>,
     tx_delta: Option<WalletTxDelta>,
     best_height: u32,
+    update: SpliceInRowUpdate,
     now_secs: u64,
 ) -> Result<(), ActivityStoreError> {
     let uid = UserSpliceId(user_splice_id.0);
     let id = ActivityId::SpliceIn(uid);
-    let (status, confirmations, finalized) =
+    let (status, confirmations, deep) =
         match onchain_status_and_depth(tx_status.as_ref(), best_height) {
             (OnchainActivityStatus::Confirmed, depth, fin) => {
                 (SpliceInActivityStatus::Confirmed, depth, fin)
@@ -886,6 +908,16 @@ pub(crate) async fn record_splice_in_signed(
                 (SpliceInActivityStatus::Unconfirmed, 0, false)
             }
         };
+    let finalized = deep
+        && match update {
+            SpliceInRowUpdate::UpdateExisting(SpliceInFinalizePolicy::AllowAll) => true,
+            SpliceInRowUpdate::UpdateExisting(SpliceInFinalizePolicy::ConfirmedOnly) => {
+                status == SpliceInActivityStatus::Confirmed
+            }
+            SpliceInRowUpdate::UpdateExisting(SpliceInFinalizePolicy::Never)
+            | SpliceInRowUpdate::UpsertUnfinalized => false,
+        };
+    let create_if_missing = matches!(update, SpliceInRowUpdate::UpsertUnfinalized);
     let _ = activity
         .modify_entry(id, |existing| {
             let (created_at_secs, prev_added, prev_fee) = match existing.as_ref() {
@@ -896,6 +928,7 @@ pub(crate) async fn record_splice_in_signed(
                     }
                     _ => (entry.created_at_secs, None, None),
                 },
+                None if !create_if_missing => return None,
                 None => (now_secs, None, None),
             };
             let added = contribution
@@ -1296,6 +1329,7 @@ async fn apply_onchain_wallet_synced(
     source: &impl ActivitySource,
     txs: &[OnchainSyncedTx],
     live: &[ActivityEntry],
+    active_splice_ins: &HashSet<UserSpliceId>,
     now_secs: u64,
 ) -> Result<(), ActivityHookError> {
     let best_height = source.best_block_height();
@@ -1566,6 +1600,9 @@ async fn apply_onchain_wallet_synced(
                     let _ = activity.upsert_entry(updated).await?;
                 }
             }
+            // Its splice-in's reconciliation writes the row, across every candidate.
+            ActivityKind::SpliceIn { user_splice_id, .. }
+                if active_splice_ins.contains(&user_splice_id) => {}
             ActivityKind::SpliceIn {
                 user_splice_id,
                 txid: Some(txid),
@@ -1637,6 +1674,7 @@ async fn apply_onchain_wallet_synced(
 
 /// Applies activity persistence hooks for one node event strictly before `event_handled()`.
 pub(crate) async fn handle_node_event_with(
+    kv: &KvStore,
     activity: &ActivityStore,
     source: &impl ActivitySource,
     event: &Event,
@@ -1647,7 +1685,28 @@ pub(crate) async fn handle_node_event_with(
     } else {
         Vec::new()
     };
-    handle_node_event_with_live(activity, source, event, &live, now_secs).await
+    let active = active_splice_ins(kv, event).await?;
+    handle_node_event_with_live(activity, source, event, &live, &active, now_secs).await
+}
+
+/// The splice-ins whose `tender / splice_ins` record owns their `si_` row (spec 03), for the one
+/// event that would otherwise update it.
+async fn active_splice_ins(
+    kv: &KvStore,
+    event: &Event,
+) -> Result<HashSet<UserSpliceId>, ActivityStoreError> {
+    if !matches!(event, Event::OnchainWalletSynced { .. }) {
+        return Ok(HashSet::new());
+    }
+    let records = kv
+        .list_splice_ins()
+        .await
+        .map_err(ActivityStoreError::Kv)?
+        .records;
+    Ok(records
+        .iter()
+        .map(|record| UserSpliceId(record.user_splice_id.0))
+        .collect())
 }
 
 async fn handle_node_event_with_live(
@@ -1655,6 +1714,7 @@ async fn handle_node_event_with_live(
     source: &impl ActivitySource,
     event: &Event,
     live: &[ActivityEntry],
+    active_splice_ins: &HashSet<UserSpliceId>,
     now_secs: u64,
 ) -> Result<(), ActivityHookError> {
     match event {
@@ -1677,7 +1737,8 @@ async fn handle_node_event_with_live(
             .await?;
         }
         Event::OnchainWalletSynced { txs, .. } => {
-            apply_onchain_wallet_synced(activity, source, txs, live, now_secs).await?;
+            apply_onchain_wallet_synced(activity, source, txs, live, active_splice_ins, now_secs)
+                .await?;
         }
         Event::PaymentFailed {
             payment_id,
@@ -1793,7 +1854,7 @@ where
 {
     let _guard = activity.lock_ln_send().await;
     let source = read_record().await?;
-    handle_node_event_with_live(activity, &source, event, &[], now_secs).await
+    handle_node_event_with_live(activity, &source, event, &[], &HashSet::new(), now_secs).await
 }
 
 /// Snapshot of blocking node reads for one event in the live event loop.
@@ -2038,6 +2099,7 @@ fn snapshot_for_event(
 
 pub(crate) async fn handle_node_event(
     node: &Arc<Node>,
+    kv: &KvStore,
     activity: &ActivityStore,
     event: &Event,
     now_secs: u64,
@@ -2122,7 +2184,16 @@ pub(crate) async fn handle_node_event(
         })
         .await
         .map_err(ActivityHookError::Shutdown)?;
-    handle_node_event_with_live(activity, &SnapshotSource(snapshot), event, &live, now_secs).await
+    let active = active_splice_ins(kv, event).await?;
+    handle_node_event_with_live(
+        activity,
+        &SnapshotSource(snapshot),
+        event,
+        &live,
+        &active,
+        now_secs,
+    )
+    .await
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -2403,10 +2474,14 @@ async fn seed_unfinalized_for_baseline_with(
     };
     let mut signed_to_seed = Vec::new();
     for record in splice_ins {
-        if let SpliceInRecordState::Signed { txid } = record.state {
+        if let SpliceInRecordState::Signed { ref candidates } = record.state {
             let uid = UserSpliceId(record.user_splice_id.0);
             match activity.read_entry(ActivityId::SpliceIn(uid)).await {
-                Ok(None) => signed_to_seed.push((record.user_splice_id, record.contribution, txid)),
+                Ok(None) => signed_to_seed.push((
+                    record.user_splice_id,
+                    record.contribution,
+                    candidates.clone(),
+                )),
                 Ok(Some(_)) => {}
                 Err(ActivityStoreError::CorruptEntry { .. }) => {
                     activity.mark_corrupt().await;
@@ -2415,22 +2490,30 @@ async fn seed_unfinalized_for_baseline_with(
             }
         }
     }
-    let splice_txids: Vec<Txid> = signed_to_seed.iter().map(|&(_, _, txid)| txid).collect();
+    let splice_txids: Vec<Txid> = signed_to_seed
+        .iter()
+        .flat_map(|(_, _, candidates)| candidates.iter().map(|candidate| candidate.txid))
+        .collect();
     let snapshot = source.onchain_seed_snapshot(splice_txids).await?;
     if snapshot.corrupt_payment_records {
         activity.mark_corrupt().await;
     }
-    for (ldk_uid, contribution, txid) in signed_to_seed {
-        let tx_status = snapshot.tx_status(&txid);
-        let tx_delta = snapshot.tx_wallet_delta(&txid);
+    for (ldk_uid, contribution, candidates) in signed_to_seed {
+        let Some(reported) = reported_candidate(&candidates, |txid| snapshot.tx_status(&txid))
+        else {
+            continue;
+        };
+        let tx_status = snapshot.tx_status(&reported.txid);
+        let tx_delta = snapshot.tx_wallet_delta(&reported.txid);
         record_splice_in_signed(
             activity,
             ldk_uid,
-            contribution,
-            txid,
+            reported.contribution.or(contribution),
+            reported.txid,
             tx_status,
             tx_delta,
             snapshot.best_height,
+            SpliceInRowUpdate::UpsertUnfinalized,
             now_secs,
         )
         .await?;
@@ -2859,6 +2942,7 @@ impl Wallet {
 
 #[cfg(test)]
 mod tests {
+    use crate::kv::signed;
     use std::cell::Cell;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -2882,6 +2966,7 @@ mod tests {
     use super::*;
     use crate::activity_store::{CheckpointStepOutcome, EntriesSum};
     use crate::balance::{BalanceReport, WalletSyncTimes};
+    use crate::kv::SpliceInCandidate;
     use crate::kv::{
         ACTIVITY_CHECKPOINT_KEY, ACTIVITY_META_SECONDARY, ACTIVITY_SECONDARY, Memory,
         ONCHAIN_PAYMENTS_SECONDARY, PRIMARY, SPLICE_INS_SECONDARY, SpliceInRecord,
@@ -3104,7 +3189,7 @@ mod tests {
         };
         block_on(async {
             wait_scan(&activity).await;
-            handle_node_event_with(&activity, &source, &event, 100)
+            handle_node_event_with(&KvStore::in_memory(), &activity, &source, &event, 100)
                 .await
                 .unwrap();
             let entry = activity
@@ -3220,7 +3305,7 @@ mod tests {
                 fee_paid_msat: Some(500),
                 bolt12_invoice: None,
             };
-            handle_node_event_with(&activity, &source, &ok_event, 13)
+            handle_node_event_with(&KvStore::in_memory(), &activity, &source, &ok_event, 13)
                 .await
                 .unwrap();
 
@@ -3283,9 +3368,15 @@ mod tests {
             )
             .await
             .unwrap();
-            handle_node_event_with(&activity, &source, &ln_send_failed_event(hash), 11)
-                .await
-                .unwrap();
+            handle_node_event_with(
+                &KvStore::in_memory(),
+                &activity,
+                &source,
+                &ln_send_failed_event(hash),
+                11,
+            )
+            .await
+            .unwrap();
             let entry = activity
                 .read_entry(ActivityId::LnSend(hash))
                 .await
@@ -3740,7 +3831,14 @@ mod tests {
             })
         };
         let hear = |source: &MockSource| {
-            block_on(handle_node_event_with(&activity, source, &event, 100)).unwrap();
+            block_on(handle_node_event_with(
+                &KvStore::in_memory(),
+                &activity,
+                source,
+                &event,
+                100,
+            ))
+            .unwrap();
         };
         block_on(wait_scan(&activity));
 
@@ -3806,7 +3904,14 @@ mod tests {
                 .tx_statuses
                 .insert(tx, confirmed_status(FINALIZATION_DEPTH));
             source.tx_deltas.insert(tx, delta(0, 9_000, fee_sats, true));
-            block_on(handle_node_event_with(&activity, &source, &event, 100)).unwrap();
+            block_on(handle_node_event_with(
+                &KvStore::in_memory(),
+                &activity,
+                &source,
+                &event,
+                100,
+            ))
+            .unwrap();
             let entry = block_on(activity.read_entry(ActivityId::ChannelClose(channel_id)));
             let kind = entry.unwrap().unwrap().kind;
             assert!(
@@ -3846,6 +3951,7 @@ mod tests {
                 Some(OnchainTxStatus::Unconfirmed),
                 Some(whole_tx),
                 100,
+                SpliceInRowUpdate::UpsertUnfinalized,
                 10,
             )
             .await
@@ -3858,7 +3964,7 @@ mod tests {
                 tip_height: 100,
                 txs: Vec::new(),
             };
-            handle_node_event_with(&activity, &source, &synced, 11)
+            handle_node_event_with(&KvStore::in_memory(), &activity, &source, &synced, 11)
                 .await
                 .unwrap();
             let after_sync = activity.read_entry(id).await.unwrap().unwrap();
@@ -4045,6 +4151,7 @@ mod tests {
                 Some(confirmed_status(1)),
                 Some(delta(41_200, 0, Some(1_100), true)),
                 105,
+                SpliceInRowUpdate::UpsertUnfinalized,
                 200,
             )
             .await
@@ -4101,7 +4208,7 @@ mod tests {
                     })
                     .collect(),
             };
-            handle_node_event_with(&activity, &source, &sync, 202)
+            handle_node_event_with(&KvStore::in_memory(), &activity, &source, &sync, 202)
                 .await
                 .unwrap();
 
@@ -4183,6 +4290,7 @@ mod tests {
             wait_scan(&activity).await;
 
             handle_node_event_with(
+                &KvStore::in_memory(),
                 &activity,
                 &source,
                 &Event::ChannelClosed {
@@ -4206,6 +4314,7 @@ mod tests {
             );
 
             handle_node_event_with(
+                &KvStore::in_memory(),
                 &activity,
                 &source,
                 &Event::ChannelClosed {
@@ -4221,6 +4330,7 @@ mod tests {
             .await
             .unwrap();
             handle_node_event_with(
+                &KvStore::in_memory(),
                 &activity,
                 &source,
                 &Event::OnchainWalletSynced {
@@ -4266,6 +4376,7 @@ mod tests {
             );
 
             handle_node_event_with(
+                &KvStore::in_memory(),
                 &activity,
                 &source,
                 &Event::ChannelClosed {
@@ -4298,6 +4409,7 @@ mod tests {
             ));
 
             handle_node_event_with(
+                &KvStore::in_memory(),
                 &activity,
                 &source,
                 &Event::ChannelClosed {
@@ -4313,6 +4425,7 @@ mod tests {
             .await
             .unwrap();
             handle_node_event_with(
+                &KvStore::in_memory(),
                 &activity,
                 &source,
                 &Event::OnchainWalletSynced {
@@ -4343,6 +4456,7 @@ mod tests {
                 .tx_statuses
                 .insert(dust_tx, confirmed_status(FINALIZATION_DEPTH));
             handle_node_event_with(
+                &KvStore::in_memory(),
                 &activity,
                 &source,
                 &Event::OnchainWalletSynced {
@@ -4363,6 +4477,7 @@ mod tests {
 
             let before_sum = activity.index_snapshot().await.settled_sum;
             handle_node_event_with(
+                &KvStore::in_memory(),
                 &activity,
                 &source,
                 &Event::OnchainWalletSynced {
@@ -4415,6 +4530,7 @@ mod tests {
                 .tx_deltas
                 .insert(batch_tx, delta(0, 8_999, Some(1_001), true));
             handle_node_event_with(
+                &KvStore::in_memory(),
                 &activity,
                 &batch_source,
                 &Event::OnchainWalletSynced {
@@ -4497,10 +4613,10 @@ mod tests {
 
         block_on(async {
             wait_scan(&activity).await;
-            handle_node_event_with(&activity, &source, &recv, 400)
+            handle_node_event_with(&KvStore::in_memory(), &activity, &source, &recv, 400)
                 .await
                 .unwrap();
-            handle_node_event_with(&activity, &source, &recv, 401)
+            handle_node_event_with(&KvStore::in_memory(), &activity, &source, &recv, 401)
                 .await
                 .unwrap();
             assert_eq!(
@@ -4903,6 +5019,7 @@ mod tests {
             claim_id: None,
         };
         let err = block_on(handle_node_event_with(
+            &KvStore::in_memory(),
             &activity,
             &MockSource::default(),
             &event,
@@ -4929,9 +5046,15 @@ mod tests {
                     custom_records: Vec::new(),
                     claim_id: Some(claim_id),
                 };
-                handle_node_event_with(&activity, &MockSource::default(), &event, 100)
-                    .await
-                    .unwrap();
+                handle_node_event_with(
+                    &KvStore::in_memory(),
+                    &activity,
+                    &MockSource::default(),
+                    &event,
+                    100,
+                )
+                .await
+                .unwrap();
             }
             let mut rows = memory.list(PRIMARY, ACTIVITY_SECONDARY).unwrap();
             rows.retain(|key| key.starts_with("lr_"));
@@ -4969,6 +5092,98 @@ mod tests {
         ) -> impl std::future::Future<Output = Result<SendView, BaselineSeedError>> {
             std::future::ready(Ok(SendView::default()))
         }
+    }
+
+    /// Reports the first splice-in candidate confirmed and any other unconfirmed.
+    struct FirstCandidateConfirmed(Txid);
+
+    impl BaselineNodeSource for FirstCandidateConfirmed {
+        fn onchain_seed_snapshot(
+            &self,
+            splice_txids: Vec<Txid>,
+        ) -> impl std::future::Future<Output = Result<OnchainSeedSnapshot, BaselineSeedError>>
+        {
+            let tx_statuses = splice_txids
+                .into_iter()
+                .map(|txid| {
+                    let status = if txid == self.0 {
+                        confirmed_status(FINALIZATION_DEPTH)
+                    } else {
+                        OnchainTxStatus::Unconfirmed
+                    };
+                    (txid, Some(status))
+                })
+                .collect();
+            std::future::ready(Ok(OnchainSeedSnapshot {
+                best_height: 110,
+                corrupt_payment_records: false,
+                deposit_payment_ids: BTreeSet::new(),
+                payment_records: HashMap::new(),
+                tx_deltas: BTreeMap::new(),
+                tx_statuses,
+                unspent: Vec::new(),
+            }))
+        }
+
+        fn send_view(
+            &self,
+            _id: OnchainSendId,
+            _query: SendQuery,
+        ) -> impl std::future::Future<Output = Result<SendView, BaselineSeedError>> {
+            std::future::ready(Ok(SendView::default()))
+        }
+    }
+
+    #[test]
+    fn a_baseline_seeds_a_splice_in_from_its_confirmed_candidate_without_finalising_it() {
+        let (_, kv, activity) = make_store();
+        let id = ldk_node::UserSpliceId(5);
+        let candidate = |byte, added| SpliceInCandidate {
+            txid: txid(byte),
+            contribution: Some(RecordedContribution {
+                added: Sat(added),
+                fee: Sat(100),
+            }),
+        };
+        block_on(async {
+            wait_scan(&activity).await;
+            kv.write_splice_in(&SpliceInRecord {
+                user_splice_id: id,
+                rate: FeeRate::from_sat_per_kwu(500),
+                contribution: None,
+                state: SpliceInRecordState::Signed {
+                    candidates: vec![candidate(1, 10_000), candidate(2, 9_000)],
+                },
+            })
+            .await
+            .unwrap();
+            seed_unfinalized_for_baseline_with(
+                &FirstCandidateConfirmed(txid(1)),
+                &kv,
+                &activity,
+                200,
+            )
+            .await
+            .unwrap();
+            let entry = activity
+                .read_entry(ActivityId::SpliceIn(UserSpliceId(id.0)))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!entry.finalized, "{entry:?}");
+            assert!(
+                matches!(
+                    entry.kind,
+                    ActivityKind::SpliceIn {
+                        added: Msat(10_000_000),
+                        status: SpliceInActivityStatus::Confirmed,
+                        txid: Some(seeded),
+                        ..
+                    } if seeded == txid(1)
+                ),
+                "{entry:?}"
+            );
+        });
     }
 
     struct ConfirmedDirect(Txid);
@@ -5074,7 +5289,7 @@ mod tests {
                                 user_splice_id: ldk_node::UserSpliceId(91),
                                 rate: FeeRate::from_sat_per_kwu(500),
                                 contribution: None,
-                                state: SpliceInRecordState::Signed { txid: txid(91) },
+                                state: signed(txid(91)),
                             })
                             .await
                             .unwrap();
@@ -5417,6 +5632,7 @@ mod tests {
                 &empty_snapshot,
                 &sync_event,
                 &live_before_scan,
+                &HashSet::new(),
                 101,
             )
             .await
@@ -5426,6 +5642,7 @@ mod tests {
                 &empty_snapshot,
                 &sync_event,
                 &live_after_scan,
+                &HashSet::new(),
                 102,
             )
             .await
@@ -5477,6 +5694,7 @@ mod tests {
         block_on(async {
             wait_scan(&activity).await;
             handle_node_event_with(
+                &KvStore::in_memory(),
                 &activity,
                 &source,
                 &Event::ChannelClosed {
@@ -5495,6 +5713,7 @@ mod tests {
             .await
             .unwrap();
             handle_node_event_with(
+                &KvStore::in_memory(),
                 &activity,
                 &source,
                 &Event::ChannelClosed {
@@ -5545,7 +5764,7 @@ mod tests {
             );
 
             source.best_height = 105;
-            handle_node_event_with(&activity, &source, &empty_sync, 105)
+            handle_node_event_with(&KvStore::in_memory(), &activity, &source, &empty_sync, 105)
                 .await
                 .unwrap();
             assert!(
@@ -5567,6 +5786,7 @@ mod tests {
 
             source.best_height = 106;
             handle_node_event_with(
+                &KvStore::in_memory(),
                 &activity,
                 &source,
                 &Event::OnchainWalletSynced {
@@ -5766,7 +5986,7 @@ mod tests {
                     added: Sat(19_000),
                     fee: Sat(1_000),
                 }),
-                state: SpliceInRecordState::Signed { txid: splice_tx },
+                state: signed(splice_tx),
             })
             .await
             .unwrap();
@@ -5840,6 +6060,7 @@ mod tests {
                 .tx_statuses
                 .insert(deposit_tx, confirmed_status(FINALIZATION_DEPTH));
             handle_node_event_with(
+                &KvStore::in_memory(),
                 &activity,
                 &confirmed_source,
                 &Event::OnchainWalletSynced {
@@ -6032,6 +6253,7 @@ mod tests {
                 .tx_deltas
                 .insert(late_sweep_tx, delta(0, 5_000, Some(300), true));
             handle_node_event_with(
+                &KvStore::in_memory(),
                 &activity,
                 &source,
                 &Event::OnchainWalletSynced {
@@ -6097,6 +6319,7 @@ mod tests {
         block_on(async {
             wait_scan(&activity).await;
             handle_node_event_with(
+                &KvStore::in_memory(),
                 &activity,
                 &MockSource {
                     best_height: 100,

@@ -337,8 +337,9 @@ fn collect_live_splice_ins(
                         };
                         records.iter().find(|record| {
                             matches!(
-                                record.state,
-                                SpliceInRecordState::Signed { txid: rec_txid } if rec_txid == txid
+                                &record.state,
+                                SpliceInRecordState::Signed { candidates }
+                                    if candidates.iter().any(|c| c.txid == txid)
                             )
                         })
                     })
@@ -783,6 +784,8 @@ impl Wallet {
 
 #[cfg(test)]
 mod tests {
+    use crate::kv::SpliceInCandidate;
+    use crate::kv::signed;
     use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
 
@@ -1816,7 +1819,7 @@ mod tests {
                     added: Sat(49_565),
                     fee: Sat(435),
                 }),
-                state: SpliceInRecordState::Signed { txid },
+                state: signed(txid),
             }],
             undecodable: 0,
         };
@@ -1927,7 +1930,7 @@ mod tests {
                     added: Sat(49_565),
                     fee: Sat(435),
                 }),
-                state: SpliceInRecordState::Signed { txid: first_txid },
+                state: signed(first_txid),
             }],
             undecodable: 0,
         };
@@ -1997,7 +2000,7 @@ mod tests {
                     added: Sat(49_565),
                     fee: Sat(435),
                 }),
-                state: SpliceInRecordState::Signed { txid: first_txid },
+                state: signed(first_txid),
             }],
             undecodable: 0,
         };
@@ -2035,6 +2038,63 @@ mod tests {
             &records,
             config(),
         );
+        assert_eq!(
+            reported.pending,
+            vec![PendingPart::Splicing {
+                amount: Msat(49_565_000),
+                signed: Some(SignedSplice {
+                    txid: first_txid,
+                    confirmations: 0,
+                }),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_splice_under_an_unknown_id_is_matched_by_any_candidate_on_record() {
+        let (first_txid, latest_txid) = (
+            Txid::from_byte_array([0xb5; 32]),
+            Txid::from_byte_array([0xb6; 32]),
+        );
+        let records = SpliceInRecords {
+            records: vec![SpliceInRecord {
+                user_splice_id: UserSpliceId(12),
+                rate: FeeRate::from_sat_per_kwu(500),
+                contribution: None,
+                state: SpliceInRecordState::Signed {
+                    candidates: [first_txid, latest_txid]
+                        .map(|txid| SpliceInCandidate {
+                            txid,
+                            contribution: None,
+                        })
+                        .to_vec(),
+                },
+            }],
+            undecodable: 0,
+        };
+        let channel = ChannelDetails {
+            splice_details: Some(SpliceDetails {
+                candidates: vec![negotiated_splice_in(
+                    UserSpliceId(99),
+                    first_txid,
+                    49_565,
+                    435,
+                    500,
+                )],
+                confirmed_candidate: None,
+                received_splice_locked_txid: None,
+            }),
+            ..open_channel(1, 49_500_000)
+        };
+        let reported = report(
+            &[channel],
+            &balances(Vec::new()),
+            &[confirmed_utxo(0x21, 50_000, true)],
+            FeeRate::from_sat_per_kwu(500),
+            &records,
+            config(),
+        );
+        assert!(!reported.uncounted, "{reported:?}");
         assert_eq!(
             reported.pending,
             vec![PendingPart::Splicing {

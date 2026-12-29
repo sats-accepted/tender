@@ -28,11 +28,13 @@ use tokio::runtime::Handle;
 use tokio::task::JoinError;
 
 use crate::activity;
+use crate::activity::{SpliceInFinalizePolicy, SpliceInRowUpdate};
 use crate::activity_store::{ActivityStore, ActivityStoreError};
 use crate::channels::ChannelState;
 use crate::invoices::bought_open;
 use crate::kv::{
-    self, KvError, KvStore, RecordedContribution, SpliceInRecord, SpliceInRecordState,
+    self, KvError, KvStore, RecordedContribution, SpliceInCandidate, SpliceInRecord,
+    SpliceInRecordState,
 };
 use crate::onchain_sends::{SettleError, has_unrounded_send, node_oracle};
 use crate::slot::{SpliceSlot, Starting, Starts};
@@ -392,17 +394,43 @@ fn contribution_from_splice(contribution: &SpliceContribution) -> Option<Recorde
     }
 }
 
+/// LDK's report of the wallet's contribution to `id`'s signed candidate `txid`.
 fn find_contribution_in_channels(
     channels: &[ChannelDetails],
     id: UserSpliceId,
+    txid: Txid,
 ) -> Option<RecordedContribution> {
     channels
         .iter()
         .filter_map(|channel| channel.splice_details.as_ref())
         .flat_map(|details| details.candidates.iter())
+        .filter(|candidate| {
+            matches!(
+                candidate.status,
+                SpliceCandidateStatus::AwaitingSignatures { txid: signed, .. }
+                | SpliceCandidateStatus::Negotiated { txid: signed, .. }
+                    if signed == txid
+            )
+        })
         .filter_map(|candidate| candidate.contribution.as_ref())
         .find(|contribution| contribution.user_splice_id == Some(id))
         .and_then(contribution_from_splice)
+}
+
+/// The one of a splice-in's candidates to report: the confirmed one, else the last signed.
+pub(crate) fn reported_candidate(
+    candidates: &[SpliceInCandidate],
+    status_of: impl Fn(Txid) -> Option<OnchainTxStatus>,
+) -> Option<&SpliceInCandidate> {
+    candidates
+        .iter()
+        .find(|candidate| {
+            matches!(
+                status_of(candidate.txid),
+                Some(OnchainTxStatus::Confirmed { .. })
+            )
+        })
+        .or_else(|| candidates.last())
 }
 
 enum RecordLookup {
@@ -743,18 +771,33 @@ async fn on_splice_negotiated_with(
     let RecordLookup::Found(mut record) = read_splice_in_lookup(kv, id).await? else {
         return Ok(None);
     };
-    if record.contribution.is_none() {
-        record.contribution = find_contribution(id);
-    }
-    record.state = SpliceInRecordState::Signed { txid };
+    let mut candidates = if let SpliceInRecordState::Signed { candidates } = record.state {
+        candidates
+    } else {
+        Vec::new()
+    };
+    let found = find_contribution(id);
+    let contribution = if let Some(known) = candidates.iter_mut().find(|known| known.txid == txid) {
+        // A replayed event can find the channel no longer listing what it once did.
+        known.contribution = found.or(known.contribution);
+        known.contribution
+    } else {
+        candidates.push(SpliceInCandidate {
+            txid,
+            contribution: found,
+        });
+        found
+    };
+    record.state = SpliceInRecordState::Signed { candidates };
     activity::record_splice_in_signed(
         activity,
         id,
-        record.contribution,
+        contribution.or(record.contribution),
         txid,
         tx_status,
         tx_delta,
         best_height,
+        SpliceInRowUpdate::UpsertUnfinalized,
         activity::unix_now_secs(),
     )
     .await
@@ -787,16 +830,17 @@ async fn on_splice_negotiation_failed_with(
         }
         _ => {}
     }
-    let signed_txid = match record.state {
-        SpliceInRecordState::Negotiating => None,
-        SpliceInRecordState::Signed { txid } => Some(txid),
-    };
-    if signed_txid.is_some() || record.contribution.is_some() {
+    // A fee bump that fails to negotiate leaves the signed candidates able to confirm.
+    if matches!(record.state, SpliceInRecordState::Signed { .. }) {
+        log::warn!("splice-in {id} keeps its signed candidates after a failed fee bump");
+        return Ok(None);
+    }
+    if record.contribution.is_some() {
         activity::record_splice_in_failed(
             activity,
             id,
             record.contribution,
-            signed_txid,
+            None,
             SpliceInActivityStatus::Failed,
             activity::unix_now_secs(),
         )
@@ -818,64 +862,79 @@ async fn on_splice_discarded_with(
     user_splice_id: Option<UserSpliceId>,
     txid: Option<Txid>,
     reason: SpliceDiscardReason,
+    best_height: u32,
+    view: impl Fn(Txid) -> SignedTxView,
 ) -> Result<Vec<SpliceInEvent>, SpliceInStoreError> {
-    let failure = SpliceInFailure::from(reason);
-    let activity_status = activity::splice_discard_status(reason);
+    let records = match user_splice_id {
+        Some(id) => match read_splice_in_lookup(kv, id).await? {
+            RecordLookup::Found(record) => vec![record],
+            RecordLookup::Corrupt | RecordLookup::Missing => Vec::new(),
+        },
+        None if txid.is_some() => kv.list_splice_ins().await?.records,
+        None => Vec::new(),
+    };
     let now_secs = activity::unix_now_secs();
-    if let Some(id) = user_splice_id {
-        let RecordLookup::Found(record) = read_splice_in_lookup(kv, id).await? else {
-            return Ok(Vec::new());
+    let mut events = Vec::new();
+    for mut record in records {
+        let id = record.user_splice_id;
+        let failed = |source| SpliceInStoreError::Activity {
+            source: Box::new(source),
+            user_splice_id: id,
         };
-        let signed_txid = match record.state {
-            SpliceInRecordState::Negotiating => None,
-            SpliceInRecordState::Signed { txid } => Some(txid),
+        let (contribution, discarded) = match &mut record.state {
+            SpliceInRecordState::Negotiating if user_splice_id.is_some() => {
+                (record.contribution, txid)
+            }
+            SpliceInRecordState::Negotiating => continue,
+            SpliceInRecordState::Signed { candidates } => {
+                let Some(discarded) = txid else {
+                    log::warn!("splice-in {id}: a discard that names no txid is passed over");
+                    continue;
+                };
+                let Some(position) = candidates.iter().position(|c| c.txid == discarded) else {
+                    continue;
+                };
+                let removed = candidates.remove(position);
+                if let Some(reported) = reported_candidate(candidates, |txid| view(txid).status) {
+                    let seen = view(reported.txid);
+                    // The row first: replaying after a crash in between removes the same
+                    // candidate again.
+                    activity::record_splice_in_signed(
+                        activity,
+                        id,
+                        reported.contribution.or(record.contribution),
+                        reported.txid,
+                        seen.status,
+                        seen.delta,
+                        best_height,
+                        SpliceInRowUpdate::UpdateExisting(SpliceInFinalizePolicy::Never),
+                        now_secs,
+                    )
+                    .await
+                    .map_err(failed)?;
+                    write_or_pass_over(kv, &record).await?;
+                    continue;
+                }
+                (
+                    removed.contribution.or(record.contribution),
+                    Some(discarded),
+                )
+            }
         };
-        // A round that a fee bump replaced is discarded while its replacement is still live.
-        if txid
-            .zip(signed_txid)
-            .is_some_and(|(discarded, current)| discarded != current)
-        {
-            return Ok(Vec::new());
-        }
         activity::record_splice_in_failed(
             activity,
             id,
-            record.contribution,
-            txid.or(signed_txid),
-            activity_status,
+            contribution,
+            discarded,
+            activity::splice_discard_status(reason),
             now_secs,
         )
         .await
-        .map_err(|source| SpliceInStoreError::Activity {
-            source: Box::new(source),
-            user_splice_id: id,
-        })?;
+        .map_err(failed)?;
         remove_or_pass_over(kv, id).await?;
-        return Ok(vec![SpliceInEvent::Failed { reason: failure }]);
-    }
-    let Some(discarded_txid) = txid else {
-        return Ok(Vec::new());
-    };
-    let records = kv.list_splice_ins().await?.records;
-    let mut events = Vec::new();
-    for record in records {
-        if matches!(record.state, SpliceInRecordState::Signed { txid } if txid == discarded_txid) {
-            activity::record_splice_in_failed(
-                activity,
-                record.user_splice_id,
-                record.contribution,
-                Some(discarded_txid),
-                activity_status,
-                now_secs,
-            )
-            .await
-            .map_err(|source| SpliceInStoreError::Activity {
-                source: Box::new(source),
-                user_splice_id: record.user_splice_id,
-            })?;
-            remove_or_pass_over(kv, record.user_splice_id).await?;
-            events.push(SpliceInEvent::Failed { reason: failure });
-        }
+        events.push(SpliceInEvent::Failed {
+            reason: SpliceInFailure::from(reason),
+        });
     }
     Ok(events)
 }
@@ -895,15 +954,19 @@ async fn on_channel_ready_with(
     let now_secs = activity::unix_now_secs();
     let mut events = Vec::new();
     for record in records {
-        if matches!(record.state, SpliceInRecordState::Signed { txid } if txid == funding_txid) {
+        let SpliceInRecordState::Signed { candidates } = &record.state else {
+            continue;
+        };
+        if let Some(locked) = candidates.iter().find(|c| c.txid == funding_txid) {
             activity::record_splice_in_signed(
                 activity,
                 record.user_splice_id,
-                record.contribution,
+                locked.contribution.or(record.contribution),
                 funding_txid,
                 tx_status.clone(),
                 tx_delta,
                 best_height,
+                SpliceInRowUpdate::UpdateExisting(SpliceInFinalizePolicy::AllowAll),
                 now_secs,
             )
             .await
@@ -932,6 +995,33 @@ struct SignedTxView {
     status: Option<OnchainTxStatus>,
 }
 
+impl SignedTxView {
+    /// A transaction the node was not asked about.
+    const fn unseen() -> Self {
+        Self {
+            delta: None,
+            outcome: SignedOutcome::Pending,
+            status: None,
+        }
+    }
+}
+
+/// What the node knows of every signed candidate on record.
+#[derive(Default)]
+struct SignedViews {
+    best_height: u32,
+    views: Vec<(Txid, SignedTxView)>,
+}
+
+impl SignedViews {
+    fn of(&self, txid: Txid) -> SignedTxView {
+        self.views
+            .iter()
+            .find_map(|(known, view)| (*known == txid).then(|| view.clone()))
+            .unwrap_or_else(SignedTxView::unseen)
+    }
+}
+
 async fn reconcile_signed_records(
     kv: &KvStore,
     activity: &ActivityStore,
@@ -942,50 +1032,80 @@ async fn reconcile_signed_records(
     let mut events = Vec::new();
     let now_secs = activity::unix_now_secs();
     for record in records {
-        let SpliceInRecordState::Signed { txid } = record.state else {
+        let SpliceInRecordState::Signed { candidates } = &record.state else {
             continue;
         };
-        let view = classify(txid);
-        match view.outcome {
-            SignedOutcome::Conflicted => {
-                activity::record_splice_in_failed(
-                    activity,
-                    record.user_splice_id,
-                    record.contribution,
-                    Some(txid),
-                    SpliceInActivityStatus::Conflicted,
-                    now_secs,
-                )
-                .await
-                .map_err(|source| SpliceInStoreError::Activity {
-                    source: Box::new(source),
-                    user_splice_id: record.user_splice_id,
-                })?;
-                remove_or_pass_over(kv, record.user_splice_id).await?;
-                events.push(SpliceInEvent::Failed {
-                    reason: SpliceInFailure::Conflicted,
-                });
-            }
-            SignedOutcome::Locked => {
-                activity::record_splice_in_signed(
-                    activity,
-                    record.user_splice_id,
-                    record.contribution,
-                    txid,
-                    view.status,
-                    view.delta,
-                    best_height,
-                    now_secs,
-                )
-                .await
-                .map_err(|source| SpliceInStoreError::Activity {
-                    source: Box::new(source),
-                    user_splice_id: record.user_splice_id,
-                })?;
-                remove_or_pass_over(kv, record.user_splice_id).await?;
-                events.push(SpliceInEvent::Confirmed { txid });
-            }
-            SignedOutcome::Pending => {}
+        let id = record.user_splice_id;
+        let failed = |source| SpliceInStoreError::Activity {
+            source: Box::new(source),
+            user_splice_id: id,
+        };
+        let views: Vec<(Txid, SignedTxView)> = candidates
+            .iter()
+            .map(|candidate| (candidate.txid, classify(candidate.txid)))
+            .collect();
+        let view_of = |txid| {
+            views
+                .iter()
+                .find_map(|(known, view)| (*known == txid).then(|| view.clone()))
+                .unwrap_or_else(SignedTxView::unseen)
+        };
+        let locked = candidates
+            .iter()
+            .find(|c| view_of(c.txid).outcome == SignedOutcome::Locked);
+        let all_conflicted = candidates
+            .iter()
+            .all(|c| view_of(c.txid).outcome == SignedOutcome::Conflicted);
+        if let Some(last) = candidates.last()
+            && all_conflicted
+        {
+            activity::record_splice_in_failed(
+                activity,
+                id,
+                last.contribution.or(record.contribution),
+                Some(last.txid),
+                SpliceInActivityStatus::Conflicted,
+                now_secs,
+            )
+            .await
+            .map_err(failed)?;
+            remove_or_pass_over(kv, id).await?;
+            events.push(SpliceInEvent::Failed {
+                reason: SpliceInFailure::Conflicted,
+            });
+            continue;
+        }
+        let Some(reported) =
+            locked.or_else(|| reported_candidate(candidates, |txid| view_of(txid).status))
+        else {
+            continue;
+        };
+        let view = view_of(reported.txid);
+        // A confirmed splice-in on a channel that closed before locking never becomes `Locked`,
+        // so it must finalise here; a conflicted candidate can still lose to another.
+        let update = SpliceInRowUpdate::UpdateExisting(if locked.is_some() {
+            SpliceInFinalizePolicy::AllowAll
+        } else {
+            SpliceInFinalizePolicy::ConfirmedOnly
+        });
+        activity::record_splice_in_signed(
+            activity,
+            id,
+            reported.contribution.or(record.contribution),
+            reported.txid,
+            view.status,
+            view.delta,
+            best_height,
+            update,
+            now_secs,
+        )
+        .await
+        .map_err(failed)?;
+        if locked.is_some() {
+            remove_or_pass_over(kv, id).await?;
+            events.push(SpliceInEvent::Confirmed {
+                txid: reported.txid,
+            });
         }
     }
     Ok(events)
@@ -1049,6 +1169,32 @@ fn classify_signed_on_node(
     (best_height, views)
 }
 
+async fn signed_views(
+    node: &Arc<Node>,
+    records: &[SpliceInRecord],
+    lsp: PublicKey,
+) -> Result<SignedViews, SpliceInError> {
+    let txids: Vec<Txid> = records
+        .iter()
+        .filter_map(|record| match &record.state {
+            SpliceInRecordState::Negotiating => None,
+            SpliceInRecordState::Signed { candidates } => Some(candidates),
+        })
+        .flatten()
+        .map(|candidate| candidate.txid)
+        .collect();
+    if txids.is_empty() {
+        return Ok(SignedViews::default());
+    }
+    let node = Arc::clone(node);
+    let txids_for_task = txids.clone();
+    let (best_height, views) = Handle::current()
+        .spawn_blocking(move || classify_signed_on_node(&node, lsp, &txids_for_task))
+        .await
+        .map_err(|source| SpliceInError::ReconcileSigned { lsp, txids, source })?;
+    Ok(SignedViews { best_height, views })
+}
+
 async fn reconcile_signed(
     node: &Arc<Node>,
     kv: &KvStore,
@@ -1056,36 +1202,10 @@ async fn reconcile_signed(
     lsp: PublicKey,
 ) -> Result<Vec<SpliceInEvent>, SpliceInError> {
     let records = kv.list_splice_ins().await?.records;
-    let signed_txids: Vec<Txid> = records
-        .iter()
-        .filter_map(|record| match record.state {
-            SpliceInRecordState::Negotiating => None,
-            SpliceInRecordState::Signed { txid } => Some(txid),
-        })
-        .collect();
-    if signed_txids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let node_ref = Arc::clone(node);
-    let txids_for_task = signed_txids.clone();
-    let (best_height, outcomes) = Handle::current()
-        .spawn_blocking(move || classify_signed_on_node(&node_ref, lsp, &txids_for_task))
-        .await
-        .map_err(|source| SpliceInError::ReconcileSigned {
-            lsp,
-            txids: signed_txids,
-            source,
-        })?;
+    let seen = signed_views(node, &records, lsp).await?;
     Ok(
-        reconcile_signed_records(kv, activity, &records, best_height, |txid| {
-            outcomes
-                .iter()
-                .find_map(|(id, view)| (*id == txid).then(|| view.clone()))
-                .unwrap_or(SignedTxView {
-                    delta: None,
-                    outcome: SignedOutcome::Pending,
-                    status: None,
-                })
+        reconcile_signed_records(kv, activity, &records, seen.best_height, |txid| {
+            seen.of(txid)
         })
         .await?,
     )
@@ -1204,7 +1324,20 @@ pub(crate) async fn handle_event(
             txid,
             user_splice_id,
             ..
-        } => on_splice_discarded_with(kv, activity, *user_splice_id, *txid, *reason).await?,
+        } => {
+            let records = kv.list_splice_ins().await?.records;
+            let seen = signed_views(node, &records, driver.config.lsp).await?;
+            on_splice_discarded_with(
+                kv,
+                activity,
+                *user_splice_id,
+                *txid,
+                *reason,
+                seen.best_height,
+                |txid| seen.of(txid),
+            )
+            .await?
+        }
         Event::SpliceNegotiated {
             new_funding_txo,
             user_splice_id,
@@ -1236,7 +1369,7 @@ pub(crate) async fn handle_event(
                 tx_status,
                 tx_delta,
                 best_height,
-                |id| find_contribution_in_channels(&channels, id),
+                |id| find_contribution_in_channels(&channels, id, txid),
             )
             .await?;
             started.into_iter().collect()
@@ -1276,7 +1409,13 @@ pub(crate) async fn replay_event(
             user_splice_id,
             ..
         } => {
-            let _ = on_splice_discarded_with(kv, activity, *user_splice_id, *txid, *reason).await?;
+            // No chain view is passed, so a candidate left over is written as unconfirmed until
+            // an on-chain sync reconciles it.
+            let _ =
+                on_splice_discarded_with(kv, activity, *user_splice_id, *txid, *reason, 0, |_| {
+                    SignedTxView::unseen()
+                })
+                .await?;
         }
         Event::SpliceNegotiated {
             new_funding_txo,
@@ -1291,7 +1430,7 @@ pub(crate) async fn replay_event(
                 None,
                 None,
                 0,
-                |id| find_contribution_in_channels(channels, id),
+                |id| find_contribution_in_channels(channels, id, new_funding_txo.txid),
             )
             .await?;
         }
@@ -1311,19 +1450,25 @@ pub(crate) async fn replay_event(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use crate::activity::{ActivitySource, handle_node_event_with};
+    use crate::kv::{ACTIVITY_SECONDARY, signed};
     use std::cell::RefCell;
     use std::time::Duration;
 
     use ldk_node::bitcoin::BlockHash;
     use ldk_node::bitcoin::hashes::Hash as _;
     use ldk_node::config::ChannelConfig;
+    use ldk_node::lightning::io;
     use ldk_node::lightning::ln::channel_state::ChannelShutdownState;
     use ldk_node::lightning::ln::channelmanager::PaymentId;
     use ldk_node::lightning::ln::types::ChannelId;
+    use ldk_node::lightning::util::persist::PaginatedKVStoreSyncWrapper;
     use ldk_node::lightning_types::features::{ChannelTypeFeatures, InitFeatures};
     use ldk_node::lightning_types::payment::PaymentHash;
     use ldk_node::lightning_types::string::UntrustedString;
-    use ldk_node::{ChannelCounterparty, ConfirmedSpliceCandidate, SpliceDetails};
+    use ldk_node::payment::PaymentRecord;
+    use ldk_node::{BalanceDetails, ChannelCounterparty, ConfirmedSpliceCandidate, SpliceDetails};
+    use tender_core::activity::{ActivityId, ActivityKind};
     use tender_core::amount::Msat;
     use tender_core::fee_rate::SatPerVb;
     use tender_core::invoice::deadline;
@@ -1915,9 +2060,7 @@ pub(crate) mod tests {
                 added: Sat(9_779),
                 fee: Sat(221),
             }),
-            state: SpliceInRecordState::Signed {
-                txid: Txid::from_byte_array([0x11; 32]),
-            },
+            state: signed(Txid::from_byte_array([0x11; 32])),
         };
         let snapshot = NodeSnapshot {
             tip: 100,
@@ -2008,9 +2151,7 @@ pub(crate) mod tests {
                 added: Sat(49_565),
                 fee: Sat(435),
             }),
-            state: SpliceInRecordState::Signed {
-                txid: Txid::from_byte_array([0xab; 32]),
-            },
+            state: signed(Txid::from_byte_array([0xab; 32])),
         };
         let channel_with_live = ChannelDetails {
             splice_details: Some(SpliceDetails {
@@ -2468,8 +2609,12 @@ pub(crate) mod tests {
             assert_eq!(
                 kv.read_splice_in(id).await.unwrap(),
                 Some(SpliceInRecord {
-                    contribution: Some(backfilled),
-                    state: SpliceInRecordState::Signed { txid },
+                    state: SpliceInRecordState::Signed {
+                        candidates: vec![SpliceInCandidate {
+                            txid,
+                            contribution: Some(backfilled),
+                        }],
+                    },
                     ..initial
                 })
             );
@@ -2629,14 +2774,22 @@ pub(crate) mod tests {
                     user_splice_id: id,
                     rate,
                     contribution: None,
-                    state: SpliceInRecordState::Signed { txid },
+                    state: signed(txid),
                 })
                 .await
                 .unwrap();
                 let activity = ActivityStore::new(kv.clone());
-                let events = on_splice_discarded_with(&kv, &activity, Some(id), Some(txid), reason)
-                    .await
-                    .unwrap();
+                let events = on_splice_discarded_with(
+                    &kv,
+                    &activity,
+                    Some(id),
+                    Some(txid),
+                    reason,
+                    0,
+                    |_| SignedTxView::unseen(),
+                )
+                .await
+                .unwrap();
                 assert_eq!(
                     events,
                     vec![SpliceInEvent::Failed {
@@ -2652,7 +2805,7 @@ pub(crate) mod tests {
                 user_splice_id: legacy_id,
                 rate,
                 contribution: None,
-                state: SpliceInRecordState::Signed { txid: legacy_txid },
+                state: signed(legacy_txid),
             })
             .await
             .unwrap();
@@ -2663,6 +2816,8 @@ pub(crate) mod tests {
                 None,
                 Some(legacy_txid),
                 SpliceDiscardReason::ChannelClosed,
+                0,
+                |_| SignedTxView::unseen(),
             )
             .await
             .unwrap();
@@ -2680,6 +2835,8 @@ pub(crate) mod tests {
                 Some(UserSpliceId(999)),
                 None,
                 SpliceDiscardReason::Abandoned,
+                0,
+                |_| SignedTxView::unseen(),
             )
             .await
             .unwrap();
@@ -2730,7 +2887,7 @@ pub(crate) mod tests {
             user_splice_id: id,
             rate: FeeRate::from_sat_per_kwu(500),
             contribution: None,
-            state: SpliceInRecordState::Signed { txid: current },
+            state: signed(current),
         };
 
         block_on(async {
@@ -2743,6 +2900,8 @@ pub(crate) mod tests {
                     Some(id),
                     Some(txid),
                     SpliceDiscardReason::Abandoned,
+                    0,
+                    |_| SignedTxView::unseen(),
                 )
             };
             assert_eq!(discard(replaced).await.unwrap(), Vec::new());
@@ -2768,7 +2927,7 @@ pub(crate) mod tests {
                 added: Sat(49_565),
                 fee: Sat(435),
             }),
-            state: SpliceInRecordState::Signed { txid },
+            state: signed(txid),
         };
 
         block_on(async {
@@ -2850,6 +3009,8 @@ pub(crate) mod tests {
                     Some(corrupt_id),
                     Some(txid),
                     SpliceDiscardReason::Abandoned,
+                    0,
+                    |_| SignedTxView::unseen(),
                 )
                 .await
                 .unwrap(),
@@ -2894,7 +3055,7 @@ pub(crate) mod tests {
                         feerate_sat_per_kwu: 500,
                         user_splice_id: Some(id),
                     }),
-                    status: SpliceCandidateStatus::WaitingOnQuiescence,
+                    status: negotiated(0x55),
                 }],
                 confirmed_candidate: None,
                 received_splice_locked_txid: None,
@@ -2928,9 +3089,7 @@ pub(crate) mod tests {
                 user_splice_id: discarded_id,
                 rate,
                 contribution: None,
-                state: SpliceInRecordState::Signed {
-                    txid: discarded_txid,
-                },
+                state: signed(discarded_txid),
             })
             .await
             .unwrap();
@@ -2948,11 +3107,16 @@ pub(crate) mod tests {
                 Some(SpliceInRecord {
                     user_splice_id: id,
                     rate,
-                    contribution: Some(RecordedContribution {
-                        added: Sat(49_565),
-                        fee: Sat(435),
-                    }),
-                    state: SpliceInRecordState::Signed { txid },
+                    contribution: None,
+                    state: SpliceInRecordState::Signed {
+                        candidates: vec![SpliceInCandidate {
+                            txid,
+                            contribution: Some(RecordedContribution {
+                                added: Sat(49_565),
+                                fee: Sat(435),
+                            }),
+                        }],
+                    },
                 })
             );
             assert_eq!(kv.read_splice_in(discarded_id).await.unwrap(), None);
@@ -3039,5 +3203,524 @@ pub(crate) mod tests {
                 assert_eq!(event.is_some(), raises);
             }
         });
+    }
+
+    /// The chain as the node would report it, one view per transaction.
+    #[derive(Default)]
+    struct Chain {
+        best_height: u32,
+        statuses: Vec<(Txid, OnchainTxStatus)>,
+    }
+
+    impl Chain {
+        fn status(&self, txid: Txid) -> Option<OnchainTxStatus> {
+            self.statuses
+                .iter()
+                .find_map(|(known, status)| (*known == txid).then(|| status.clone()))
+        }
+
+        fn view(&self, txid: Txid) -> SignedTxView {
+            let status = self.status(txid);
+            SignedTxView {
+                delta: None,
+                outcome: classify_signed_status(status.as_ref(), self.best_height, false),
+                status,
+            }
+        }
+    }
+
+    impl ActivitySource for Chain {
+        fn best_block_height(&self) -> u32 {
+            self.best_height
+        }
+
+        fn list_balances(&self) -> BalanceDetails {
+            BalanceDetails {
+                total_onchain_balance_sats: 0,
+                spendable_onchain_balance_sats: 0,
+                total_anchor_channels_reserve_sats: 0,
+                total_lightning_balance_sats: 0,
+                lightning_balances: Vec::new(),
+                pending_balances_from_channel_closures: Vec::new(),
+            }
+        }
+
+        fn list_channels(&self) -> Vec<ChannelDetails> {
+            Vec::new()
+        }
+
+        fn list_unspent(&self) -> Vec<UnspentOutput> {
+            Vec::new()
+        }
+
+        fn payment_record(&self, _: &PaymentId) -> Result<Option<PaymentRecord>, NodeError> {
+            Ok(None)
+        }
+
+        fn tx_status(&self, txid: &Txid) -> Option<OnchainTxStatus> {
+            self.status(*txid)
+        }
+
+        fn tx_wallet_delta(&self, _: &Txid) -> Option<WalletTxDelta> {
+            None
+        }
+    }
+
+    fn confirmed(confirmations: u32) -> OnchainTxStatus {
+        OnchainTxStatus::Confirmed {
+            block_hash: BlockHash::all_zeros(),
+            confirmations,
+            height: 100,
+        }
+    }
+
+    fn conflicted_at(height: u32) -> OnchainTxStatus {
+        OnchainTxStatus::Conflicted {
+            by: txid(0xff),
+            height,
+        }
+    }
+
+    const SPLICE_ID: UserSpliceId = UserSpliceId(77);
+
+    fn contribution(added: u64) -> RecordedContribution {
+        RecordedContribution {
+            added: Sat(added),
+            fee: Sat(100),
+        }
+    }
+
+    /// Signs `rounds` of one splice-in in order, as the event loop does.
+    async fn signed_rounds(kv: &KvStore, activity: &ActivityStore, rounds: &[(u8, u64)]) {
+        kv.write_splice_in(&SpliceInRecord {
+            user_splice_id: SPLICE_ID,
+            rate: FeeRate::from_sat_per_kwu(500),
+            contribution: None,
+            state: SpliceInRecordState::Negotiating,
+        })
+        .await
+        .unwrap();
+        for &(byte, added) in rounds {
+            on_splice_negotiated_with(
+                kv,
+                activity,
+                Some(SPLICE_ID),
+                txid(byte),
+                None,
+                None,
+                0,
+                |_| Some(contribution(added)),
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    /// One on-chain sync in the event loop's order: the activity hook, then reconciliation.
+    async fn sync(kv: &KvStore, activity: &ActivityStore, chain: &Chain) -> Vec<SpliceInEvent> {
+        let synced = Event::OnchainWalletSynced {
+            txids: Vec::new(),
+            tip_height: chain.best_height,
+            txs: Vec::new(),
+        };
+        handle_node_event_with(kv, activity, chain, &synced, 0)
+            .await
+            .unwrap();
+        let records = kv.list_splice_ins().await.unwrap().records;
+        reconcile_signed_records(kv, activity, &records, chain.best_height, |txid| {
+            chain.view(txid)
+        })
+        .await
+        .unwrap()
+    }
+
+    /// The `si_` row's txid, status, amount added and whether it is finalised.
+    async fn row(activity: &ActivityStore) -> (Txid, SpliceInActivityStatus, Msat, bool) {
+        let entry = activity
+            .read_entry(ActivityId::SpliceIn(tender_core::activity::UserSpliceId(
+                SPLICE_ID.0,
+            )))
+            .await
+            .unwrap()
+            .unwrap();
+        let ActivityKind::SpliceIn {
+            added,
+            status,
+            txid: Some(txid),
+            ..
+        } = entry.kind
+        else {
+            panic!("{entry:?}");
+        };
+        (txid, status, added, entry.finalized)
+    }
+
+    async fn candidate_txids(kv: &KvStore) -> Vec<Txid> {
+        match kv.read_splice_in(SPLICE_ID).await.unwrap().unwrap().state {
+            SpliceInRecordState::Negotiating => Vec::new(),
+            SpliceInRecordState::Signed { candidates } => {
+                candidates.iter().map(|candidate| candidate.txid).collect()
+            }
+        }
+    }
+
+    #[test]
+    fn an_original_that_beats_its_fee_bump_while_offline_is_the_one_recorded() {
+        let kv = KvStore::in_memory();
+        block_on(async {
+            let activity = ActivityStore::new(kv.clone());
+            signed_rounds(&kv, &activity, &[(1, 10_000), (2, 9_000)]).await;
+            let chain = Chain {
+                best_height: 105,
+                statuses: vec![(txid(1), confirmed(6)), (txid(2), conflicted_at(100))],
+            };
+            assert_eq!(sync(&kv, &activity, &chain).await, Vec::new());
+            assert_eq!(
+                row(&activity).await,
+                (
+                    txid(1),
+                    SpliceInActivityStatus::Confirmed,
+                    Msat(10_000_000),
+                    true
+                )
+            );
+        });
+    }
+
+    #[test]
+    fn a_splice_in_confirmed_on_a_channel_that_never_locks_it_finalises_6_blocks_deep() {
+        let kv = KvStore::in_memory();
+        block_on(async {
+            let activity = ActivityStore::new(kv.clone());
+            signed_rounds(&kv, &activity, &[(1, 10_000)]).await;
+            for (depth, finalized) in [(5, false), (6, true)] {
+                let chain = Chain {
+                    best_height: 99 + depth,
+                    statuses: vec![(txid(1), confirmed(depth))],
+                };
+                assert_eq!(sync(&kv, &activity, &chain).await, Vec::new());
+                assert_eq!(row(&activity).await.3, finalized, "{depth} deep");
+            }
+        });
+    }
+
+    #[test]
+    fn a_splice_in_fails_only_when_every_candidate_is_conflicted() {
+        let kv = KvStore::in_memory();
+        block_on(async {
+            let activity = ActivityStore::new(kv.clone());
+            signed_rounds(&kv, &activity, &[(1, 10_000), (2, 9_000)]).await;
+            let one = Chain {
+                best_height: 105,
+                statuses: vec![(txid(2), conflicted_at(100))],
+            };
+            assert_eq!(sync(&kv, &activity, &one).await, Vec::new());
+            assert!(!row(&activity).await.3);
+
+            let both = Chain {
+                best_height: 105,
+                statuses: vec![(txid(1), conflicted_at(100)), (txid(2), conflicted_at(100))],
+            };
+            assert_eq!(
+                sync(&kv, &activity, &both).await,
+                vec![SpliceInEvent::Failed {
+                    reason: SpliceInFailure::Conflicted,
+                }]
+            );
+            assert_eq!(
+                row(&activity).await,
+                (
+                    txid(2),
+                    SpliceInActivityStatus::Conflicted,
+                    Msat(9_000_000),
+                    true
+                )
+            );
+            assert_eq!(kv.read_splice_in(SPLICE_ID).await.unwrap(), None);
+        });
+    }
+
+    #[test]
+    fn a_fee_bump_that_locks_is_recorded_with_its_own_contribution() {
+        let kv = KvStore::in_memory();
+        block_on(async {
+            let activity = ActivityStore::new(kv.clone());
+            signed_rounds(&kv, &activity, &[(1, 10_000), (2, 9_000)]).await;
+            let events = on_channel_ready_with(&kv, &activity, Some(txid(2)), None, None, 0)
+                .await
+                .unwrap();
+            assert_eq!(events, vec![SpliceInEvent::Confirmed { txid: txid(2) }]);
+            assert_eq!(
+                row(&activity).await,
+                (
+                    txid(2),
+                    SpliceInActivityStatus::Unconfirmed,
+                    Msat(9_000_000),
+                    false
+                )
+            );
+        });
+    }
+
+    #[test]
+    fn an_original_that_locks_over_its_fee_bump_is_recorded_with_its_own_contribution() {
+        for by_channel_ready in [true, false] {
+            let kv = KvStore::in_memory();
+            block_on(async {
+                let activity = ActivityStore::new(kv.clone());
+                signed_rounds(&kv, &activity, &[(1, 10_000), (2, 9_000)]).await;
+                let events = if by_channel_ready {
+                    on_channel_ready_with(&kv, &activity, Some(txid(1)), None, None, 0)
+                        .await
+                        .unwrap()
+                } else {
+                    let records = kv.list_splice_ins().await.unwrap().records;
+                    reconcile_signed_records(&kv, &activity, &records, 100, |id| SignedTxView {
+                        outcome: if id == txid(1) {
+                            SignedOutcome::Locked
+                        } else {
+                            SignedOutcome::Pending
+                        },
+                        ..SignedTxView::unseen()
+                    })
+                    .await
+                    .unwrap()
+                };
+                assert_eq!(events, vec![SpliceInEvent::Confirmed { txid: txid(1) }]);
+                assert_eq!(
+                    row(&activity).await,
+                    (
+                        txid(1),
+                        SpliceInActivityStatus::Unconfirmed,
+                        Msat(10_000_000),
+                        false
+                    )
+                );
+                assert_eq!(kv.read_splice_in(SPLICE_ID).await.unwrap(), None);
+            });
+        }
+    }
+
+    #[test]
+    fn a_replayed_round_ldk_no_longer_lists_keeps_its_contribution() {
+        let kv = KvStore::in_memory();
+        block_on(async {
+            let activity = ActivityStore::new(kv.clone());
+            signed_rounds(&kv, &activity, &[(1, 10_000)]).await;
+            let before = kv.read_splice_in(SPLICE_ID).await.unwrap();
+            on_splice_negotiated_with(
+                &kv,
+                &activity,
+                Some(SPLICE_ID),
+                txid(1),
+                None,
+                None,
+                0,
+                |_| None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(kv.read_splice_in(SPLICE_ID).await.unwrap(), before);
+        });
+    }
+
+    #[test]
+    fn a_confirmation_lock_or_partial_discard_does_not_recreate_a_folded_row() {
+        #[derive(Clone, Copy, Debug)]
+        enum Mode {
+            ConfirmSync,
+            Lock,
+            PartialDiscard,
+        }
+        for mode in [Mode::ConfirmSync, Mode::Lock, Mode::PartialDiscard] {
+            let kv = KvStore::in_memory();
+            block_on(async {
+                let activity = ActivityStore::new(kv.clone());
+                let state = match mode {
+                    Mode::ConfirmSync | Mode::Lock => signed(txid(1)),
+                    Mode::PartialDiscard => SpliceInRecordState::Signed {
+                        candidates: vec![
+                            SpliceInCandidate {
+                                txid: txid(1),
+                                contribution: Some(contribution(10_000)),
+                            },
+                            SpliceInCandidate {
+                                txid: txid(2),
+                                contribution: Some(contribution(9_000)),
+                            },
+                        ],
+                    },
+                };
+                // A signed record with no row, as folding leaves it.
+                kv.write_splice_in(&SpliceInRecord {
+                    user_splice_id: SPLICE_ID,
+                    rate: FeeRate::from_sat_per_kwu(500),
+                    contribution: Some(contribution(10_000)),
+                    state,
+                })
+                .await
+                .unwrap();
+                match mode {
+                    Mode::ConfirmSync => {
+                        let chain = Chain {
+                            best_height: 105,
+                            statuses: vec![(txid(1), confirmed(6))],
+                        };
+                        assert_eq!(sync(&kv, &activity, &chain).await, Vec::new());
+                    }
+                    Mode::Lock => {
+                        assert_eq!(
+                            on_channel_ready_with(&kv, &activity, Some(txid(1)), None, None, 0)
+                                .await
+                                .unwrap(),
+                            vec![SpliceInEvent::Confirmed { txid: txid(1) }]
+                        );
+                        assert_eq!(kv.read_splice_in(SPLICE_ID).await.unwrap(), None);
+                    }
+                    Mode::PartialDiscard => {
+                        let chain = Chain {
+                            best_height: 105,
+                            statuses: vec![(txid(1), confirmed(6))],
+                        };
+                        let events = on_splice_discarded_with(
+                            &kv,
+                            &activity,
+                            Some(SPLICE_ID),
+                            Some(txid(2)),
+                            SpliceDiscardReason::Conflicted,
+                            chain.best_height,
+                            |txid| chain.view(txid),
+                        )
+                        .await
+                        .unwrap();
+                        assert_eq!(events, Vec::new());
+                        assert_eq!(candidate_txids(&kv).await, vec![txid(1)]);
+                    }
+                }
+                let id = ActivityId::SpliceIn(tender_core::activity::UserSpliceId(SPLICE_ID.0));
+                assert_eq!(
+                    activity.read_entry(id).await.unwrap(),
+                    None,
+                    "mode {mode:?}"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn a_failed_fee_bump_and_a_discard_naming_no_txid_keep_the_signed_candidates() {
+        let kv = KvStore::in_memory();
+        block_on(async {
+            let activity = ActivityStore::new(kv.clone());
+            signed_rounds(&kv, &activity, &[(1, 10_000)]).await;
+            let before = row(&activity).await;
+            let failed = on_splice_negotiation_failed_with(
+                &kv,
+                &activity,
+                Some(SPLICE_ID),
+                Some(&SpliceFailureReason::PeerDisconnected),
+            )
+            .await
+            .unwrap();
+            assert_eq!(failed, None);
+            let discarded = on_splice_discarded_with(
+                &kv,
+                &activity,
+                Some(SPLICE_ID),
+                None,
+                SpliceDiscardReason::Abandoned,
+                0,
+                |_| SignedTxView::unseen(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(discarded, Vec::new());
+            assert_eq!(candidate_txids(&kv).await, vec![txid(1)]);
+            assert_eq!(row(&activity).await, before);
+        });
+    }
+
+    #[test]
+    fn a_partial_discard_writes_the_remaining_candidates_status_before_the_record() {
+        let memory = Arc::new(crate::kv::Memory::default());
+        let kv = KvStore::from_store(PaginatedKVStoreSyncWrapper(Arc::clone(&memory)));
+        let unreadable_rows =
+            crate::kv::kv_failing_reads(memory, ACTIVITY_SECONDARY, io::ErrorKind::Other);
+        let chain = Chain {
+            best_height: 102,
+            statuses: vec![(txid(1), confirmed(3))],
+        };
+        block_on(async {
+            let activity = ActivityStore::new(kv.clone());
+            signed_rounds(&kv, &activity, &[(1, 10_000), (2, 9_000)]).await;
+            let discard = async |kv: &KvStore, activity: &ActivityStore| {
+                on_splice_discarded_with(
+                    kv,
+                    activity,
+                    None,
+                    Some(txid(2)),
+                    SpliceDiscardReason::Superseded,
+                    chain.best_height,
+                    |txid| chain.view(txid),
+                )
+                .await
+            };
+
+            let broken = ActivityStore::new(unreadable_rows.clone());
+            assert!(matches!(
+                discard(&unreadable_rows, &broken).await,
+                Err(SpliceInStoreError::Activity { .. })
+            ));
+            assert_eq!(candidate_txids(&kv).await, vec![txid(1), txid(2)]);
+
+            assert_eq!(discard(&kv, &activity).await.unwrap(), Vec::new());
+            assert_eq!(candidate_txids(&kv).await, vec![txid(1)]);
+            assert_eq!(
+                row(&activity).await,
+                (
+                    txid(1),
+                    SpliceInActivityStatus::Confirmed,
+                    Msat(10_000_000),
+                    false
+                )
+            );
+        });
+    }
+
+    #[test]
+    fn a_contribution_is_taken_only_from_the_signed_candidate_it_names() {
+        let ours = |status, id| SpliceCandidate {
+            contribution: Some(SpliceContribution {
+                parameters: SpliceParameters::In { amount_sats: 9_000 },
+                estimated_fee_sats: 100,
+                feerate_sat_per_kwu: 500,
+                user_splice_id: Some(id),
+            }),
+            status,
+        };
+        let find = |candidate| {
+            find_contribution_in_channels(
+                &[ChannelDetails {
+                    splice_details: Some(SpliceDetails {
+                        candidates: vec![candidate],
+                        confirmed_candidate: None,
+                        received_splice_locked_txid: None,
+                    }),
+                    ..usable_channel()
+                }],
+                SPLICE_ID,
+                txid(1),
+            )
+        };
+        assert_eq!(
+            find(ours(negotiated(1), SPLICE_ID)),
+            Some(contribution(9_000))
+        );
+        assert_eq!(find(ours(negotiated(2), SPLICE_ID)), None);
+        assert_eq!(find(ours(negotiated(1), UserSpliceId(1))), None);
+        assert_eq!(
+            find(ours(SpliceCandidateStatus::WaitingOnQuiescence, SPLICE_ID)),
+            None
+        );
     }
 }

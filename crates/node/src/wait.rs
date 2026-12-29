@@ -705,6 +705,7 @@ fn replay_queued_events_with(
         }
         runtime
             .block_on(activity::handle_node_event_with(
+                kv,
                 activity,
                 source,
                 &event,
@@ -1032,7 +1033,7 @@ async fn on_event(
             let _ = sender.send(WalletEvent::OnchainReceived { txid, status });
         }
     }
-    activity::handle_node_event(node, &state.activity, event, activity::unix_now_secs())
+    activity::handle_node_event(node, kv, &state.activity, event, activity::unix_now_secs())
         .await
         .map_err(|err| match err {
             ActivityHookError::Node(source) => Unhandled::ActivityNode(source),
@@ -2294,7 +2295,7 @@ mod tests {
         use ldk_node::{SpliceDiscardReason, SpliceFailureReason, UserChannelId, UserSpliceId};
         use tender_core::fee_rate::FeeRate;
 
-        use crate::kv::{SpliceInRecord, SpliceInRecordState};
+        use crate::kv::{SpliceInRecord, SpliceInRecordState, signed};
 
         let kv = KvStore::in_memory();
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -2326,7 +2327,7 @@ mod tests {
             for r in [
                 record(signed_id, SpliceInRecordState::Negotiating),
                 record(failed_id, SpliceInRecordState::Negotiating),
-                record(locked_id, SpliceInRecordState::Signed { txid: locked_txid }),
+                record(locked_id, signed(locked_txid)),
             ] {
                 kv.write_splice_in(&r).await.unwrap();
             }
@@ -2334,7 +2335,7 @@ mod tests {
                 kv::PRIMARY,
                 kv::SPLICE_INS_SECONDARY,
                 &kv::user_splice_id_key(corrupt_id),
-                vec![2, 0],
+                vec![kv::SPLICE_IN_RECORD_VERSION + 1, 0],
             )
             .await
             .unwrap();
@@ -2389,7 +2390,7 @@ mod tests {
                     &kv::user_splice_id_key(corrupt_id),
                 ))
                 .unwrap(),
-            Some(vec![2, 0])
+            Some(vec![kv::SPLICE_IN_RECORD_VERSION + 1, 0])
         );
     }
 

@@ -3475,7 +3475,7 @@ mod tests {
             )
             .unwrap();
         let unreadable_key = kv::user_splice_id_key(UserSpliceId(1));
-        let unreadable = vec![kv::RECORD_VERSION + 1, 0];
+        let unreadable = vec![kv::SPLICE_IN_RECORD_VERSION + 1, 0];
         memory
             .write(
                 kv::PRIMARY,

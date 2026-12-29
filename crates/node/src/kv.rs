@@ -47,6 +47,8 @@ pub(crate) const RECORD_VERSION: u8 = 1;
 pub(crate) const SCHEMA_VERSION: u32 = 5;
 /// The version of an `open_invoices` record whose invoice the wallet bought capacity for.
 pub(crate) const BOUGHT_OPEN_INVOICE_VERSION: u8 = 2;
+/// The version of a `splice_ins` record that this wallet writes; 1 is still read.
+pub(crate) const SPLICE_IN_RECORD_VERSION: u8 = 2;
 
 /// Known secondary namespaces under `tender` checked for unexpected orphan keys when
 /// `schema_version` is absent.
@@ -660,12 +662,21 @@ pub(crate) struct RecordedContribution {
 }
 
 /// Lifecycle stage of an active `tender / splice_ins` record.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum SpliceInRecordState {
     /// Written before `Node::splice_in_with_inputs`; no signed transaction yet.
     Negotiating,
-    /// Negotiated and signed; awaiting confirmation and lock.
-    Signed { txid: Txid },
+    /// Negotiated and signed; awaiting confirmation and lock. The candidates are non-empty,
+    /// oldest first and unique by txid: any one of them can confirm.
+    Signed { candidates: Vec<SpliceInCandidate> },
+}
+
+/// One signed transaction of a splice-in: its first, or a fee bump of it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct SpliceInCandidate {
+    pub(crate) txid: Txid,
+    /// What LDK reported for this transaction, if it did.
+    pub(crate) contribution: Option<RecordedContribution>,
 }
 
 /// Decoded `tender / splice_ins` entries plus the count of undecodable keys or values (spec 04).
@@ -676,10 +687,11 @@ pub(crate) struct SpliceInRecords {
 }
 
 /// Decoded `tender / splice_ins / <user_splice_id_hex>` record (spec 03, spec 04).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct SpliceInRecord {
     pub(crate) user_splice_id: UserSpliceId,
     pub(crate) rate: FeeRate,
+    /// What `Node::splice_in_with_inputs` returned; a candidate's own contribution overrides it.
     pub(crate) contribution: Option<RecordedContribution>,
     pub(crate) state: SpliceInRecordState,
 }
@@ -702,10 +714,29 @@ pub(crate) fn parse_user_splice_id_key(key: &str) -> Option<UserSpliceId> {
 }
 
 pub(crate) fn encode_splice_in_record(record: &SpliceInRecord) -> Vec<u8> {
-    let mut out = Vec::with_capacity(59);
-    out.push(RECORD_VERSION);
+    let mut out = Vec::with_capacity(62);
+    out.push(SPLICE_IN_RECORD_VERSION);
     out.extend_from_slice(&record.rate.sat_per_kwu().to_be_bytes());
-    match record.contribution {
+    push_contribution(&mut out, record.contribution);
+    match &record.state {
+        SpliceInRecordState::Negotiating => out.push(0),
+        SpliceInRecordState::Signed { candidates } => {
+            out.push(1);
+            let count = u16::try_from(candidates.len()).unwrap_or(u16::MAX);
+            out.extend_from_slice(&count.to_be_bytes());
+            // Past the count's range the newest are kept.
+            let skipped = candidates.len().saturating_sub(usize::from(count));
+            for candidate in candidates.iter().skip(skipped) {
+                out.extend_from_slice(&candidate.txid.to_byte_array());
+                push_contribution(&mut out, candidate.contribution);
+            }
+        }
+    }
+    out
+}
+
+fn push_contribution(out: &mut Vec<u8>, contribution: Option<RecordedContribution>) {
+    match contribution {
         None => out.push(0),
         Some(contribution) => {
             out.push(1);
@@ -713,88 +744,84 @@ pub(crate) fn encode_splice_in_record(record: &SpliceInRecord) -> Vec<u8> {
             out.extend_from_slice(&contribution.fee.0.to_be_bytes());
         }
     }
-    match record.state {
-        SpliceInRecordState::Negotiating => out.push(0),
-        SpliceInRecordState::Signed { txid } => {
-            out.push(1);
-            out.extend_from_slice(&txid.to_byte_array());
-        }
+}
+
+/// The next `N` bytes of `rest`, which is advanced past them; `len` is the whole record's.
+fn take<const N: usize>(rest: &mut &[u8], len: usize) -> Result<[u8; N], RecordDecodeError> {
+    let (&chunk, tail) = rest
+        .split_first_chunk::<N>()
+        .ok_or(RecordDecodeError::Truncated {
+            len,
+            min_len: len.saturating_add(N.saturating_sub(rest.len())),
+        })?;
+    *rest = tail;
+    Ok(chunk)
+}
+
+fn take_contribution(
+    rest: &mut &[u8],
+    len: usize,
+) -> Result<Option<RecordedContribution>, RecordDecodeError> {
+    match take::<1>(rest, len)? {
+        [0] => Ok(None),
+        [1] => Ok(Some(RecordedContribution {
+            added: Sat(u64::from_be_bytes(take(rest, len)?)),
+            fee: Sat(u64::from_be_bytes(take(rest, len)?)),
+        })),
+        [tag] => Err(RecordDecodeError::InvalidContributionTag { tag }),
     }
-    out
+}
+
+fn take_candidates(
+    rest: &mut &[u8],
+    len: usize,
+) -> Result<Vec<SpliceInCandidate>, RecordDecodeError> {
+    let count = u16::from_be_bytes(take(rest, len)?);
+    if count == 0 {
+        return Err(RecordDecodeError::NoSpliceCandidate);
+    }
+    (0..count).try_fold(Vec::new(), |mut candidates: Vec<SpliceInCandidate>, _| {
+        let txid = Txid::from_byte_array(take(rest, len)?);
+        if candidates.iter().any(|candidate| candidate.txid == txid) {
+            return Err(RecordDecodeError::DuplicateSpliceCandidate { txid });
+        }
+        let contribution = take_contribution(rest, len)?;
+        candidates.push(SpliceInCandidate { txid, contribution });
+        Ok(candidates)
+    })
 }
 
 pub(crate) fn decode_splice_in_record(
     user_splice_id: UserSpliceId,
     bytes: &[u8],
 ) -> Result<SpliceInRecord, RecordDecodeError> {
-    let (&format_version, rest) = bytes.split_first().ok_or(RecordDecodeError::Empty)?;
-    if format_version == 0 || format_version > RECORD_VERSION {
+    let (&format_version, mut rest) = bytes.split_first().ok_or(RecordDecodeError::Empty)?;
+    if format_version == 0 || format_version > SPLICE_IN_RECORD_VERSION {
         return Err(RecordDecodeError::UnsupportedVersion {
             found: format_version,
-            known: RECORD_VERSION,
+            known: SPLICE_IN_RECORD_VERSION,
         });
     }
-    let (&rate_bytes, rest) =
-        rest.split_first_chunk::<8>()
-            .ok_or(RecordDecodeError::Truncated {
-                len: bytes.len(),
-                min_len: 11,
-            })?;
-    let sat_per_kwu = u64::from_be_bytes(rate_bytes);
+    let len = bytes.len();
+    let sat_per_kwu = u64::from_be_bytes(take(&mut rest, len)?);
     if sat_per_kwu < FeeRate::LDK_FLOOR_SAT_PER_KWU {
         return Err(RecordDecodeError::FeeRateBelowFloor { sat_per_kwu });
     }
     let rate = FeeRate::from_sat_per_kwu(sat_per_kwu);
-    let (&contribution_tag, rest) = rest.split_first().ok_or(RecordDecodeError::Truncated {
-        len: bytes.len(),
-        min_len: 11,
-    })?;
-    let (contribution, rest) = match contribution_tag {
-        0 => (None, rest),
-        1 => {
-            let (&added_bytes, rest) =
-                rest.split_first_chunk::<8>()
-                    .ok_or(RecordDecodeError::Truncated {
-                        len: bytes.len(),
-                        min_len: 27,
-                    })?;
-            let (&fee_bytes, rest) =
-                rest.split_first_chunk::<8>()
-                    .ok_or(RecordDecodeError::Truncated {
-                        len: bytes.len(),
-                        min_len: 27,
-                    })?;
-            (
-                Some(RecordedContribution {
-                    added: Sat(u64::from_be_bytes(added_bytes)),
-                    fee: Sat(u64::from_be_bytes(fee_bytes)),
-                }),
-                rest,
-            )
-        }
-        tag => return Err(RecordDecodeError::InvalidContributionTag { tag }),
-    };
-    let (&state_tag, rest) = rest.split_first().ok_or(RecordDecodeError::Truncated {
-        len: bytes.len(),
-        min_len: bytes.len().saturating_add(1),
-    })?;
-    let (state, rest) = match state_tag {
-        0 => (SpliceInRecordState::Negotiating, rest),
-        1 => {
-            let (&txid_bytes, rest) =
-                rest.split_first_chunk::<32>()
-                    .ok_or(RecordDecodeError::Truncated {
-                        len: bytes.len(),
-                        min_len: bytes.len().saturating_add(32 - rest.len()),
-                    })?;
-            (
-                SpliceInRecordState::Signed {
-                    txid: Txid::from_byte_array(txid_bytes),
-                },
-                rest,
-            )
-        }
-        tag => return Err(RecordDecodeError::InvalidSpliceStateTag { tag }),
+    let contribution = take_contribution(&mut rest, len)?;
+    let state = match take::<1>(&mut rest, len)? {
+        [0] => SpliceInRecordState::Negotiating,
+        [1] => SpliceInRecordState::Signed {
+            candidates: if format_version == 1 {
+                vec![SpliceInCandidate {
+                    txid: Txid::from_byte_array(take(&mut rest, len)?),
+                    contribution: None,
+                }]
+            } else {
+                take_candidates(&mut rest, len)?
+            },
+        },
+        [tag] => return Err(RecordDecodeError::InvalidSpliceStateTag { tag }),
     };
     if !rest.is_empty() {
         return Err(RecordDecodeError::TrailingBytes { count: rest.len() });
@@ -1018,6 +1045,8 @@ pub enum RecordDecodeError {
     DirectBumpWithoutBuiltDirect,
     #[error("record holds a built direct attempt that is not signed")]
     DirectBuiltWithoutSigned,
+    #[error("record names splice candidate {txid} twice")]
+    DuplicateSpliceCandidate { txid: Txid },
     #[error("record is empty")]
     Empty,
     #[error("record fee rate {sat_per_kwu} sat/kWu is below LDK's 253 sat/kWu floor")]
@@ -1065,6 +1094,8 @@ pub enum RecordDecodeError {
     },
     #[error("record of a signed send holds no signed version")]
     NoSignedVersion,
+    #[error("record of a signed splice-in holds no candidate")]
+    NoSpliceCandidate,
     #[error("record text is not valid UTF-8")]
     NotUtf8,
     #[error("record has {count} unexpected trailing bytes")]
@@ -1474,7 +1505,7 @@ pub(crate) async fn init_schema(
 }
 
 #[cfg(test)]
-pub(crate) use tests::{Memory, kv_failing_reads};
+pub(crate) use tests::{Memory, kv_failing_reads, signed};
 
 #[cfg(test)]
 mod tests {
@@ -1494,6 +1525,16 @@ mod tests {
     fn only_an_invoice_the_lsp_sold_capacity_for_is_recorded_as_bought() {
         assert_eq!(Capacity::from(Route::Channel), Capacity::Existing);
         assert_eq!(Capacity::from(Route::Lsps2), Capacity::Bought);
+    }
+
+    /// A signed splice-in with one candidate LDK reported no contribution for.
+    pub(crate) fn signed(txid: Txid) -> SpliceInRecordState {
+        SpliceInRecordState::Signed {
+            candidates: vec![SpliceInCandidate {
+                txid,
+                contribution: None,
+            }],
+        }
     }
 
     type Entries = BTreeMap<[String; 3], (usize, Vec<u8>)>;
@@ -2488,13 +2529,13 @@ mod tests {
                 user_splice_id: id,
                 rate,
                 contribution: None,
-                state: SpliceInRecordState::Signed { txid },
+                state: signed(txid),
             },
             SpliceInRecord {
                 user_splice_id: id,
                 rate,
                 contribution: Some(contribution),
-                state: SpliceInRecordState::Signed { txid },
+                state: signed(txid),
             },
         ];
 
@@ -2527,23 +2568,23 @@ mod tests {
                 added: Sat(10_000),
                 fee: Sat(435),
             }),
-            state: SpliceInRecordState::Signed { txid },
+            state: signed(txid),
         });
         assert_eq!(valid_negotiating.len(), 11);
-        assert_eq!(valid_signed.len(), 59);
+        assert_eq!(valid_signed.len(), 62);
 
         assert_eq!(
             decode_splice_in_record(id, &[]),
             Err(RecordDecodeError::Empty)
         );
-        for version in [0_u8, 2, 255] {
+        for version in [0_u8, SPLICE_IN_RECORD_VERSION + 1, 255] {
             let mut bad = valid_negotiating.clone();
             bad[0] = version;
             assert_eq!(
                 decode_splice_in_record(id, &bad),
                 Err(RecordDecodeError::UnsupportedVersion {
                     found: version,
-                    known: RECORD_VERSION,
+                    known: SPLICE_IN_RECORD_VERSION,
                 })
             );
         }
@@ -2576,20 +2617,93 @@ mod tests {
             Err(RecordDecodeError::TrailingBytes { count: 1 })
         );
 
-        for (cut, min_len) in [(1, 11), (5, 11), (9, 11), (10, 11)] {
+        for (cut, min_len) in [(1, 9), (5, 9), (9, 10), (10, 11)] {
             assert_eq!(
                 decode_splice_in_record(id, &valid_negotiating[..cut]),
                 Err(RecordDecodeError::Truncated { len: cut, min_len }),
                 "cut {cut}"
             );
         }
-        for (cut, min_len) in [(15, 27), (20, 27), (26, 27), (40, 59), (58, 59)] {
+        for (cut, min_len) in [(15, 18), (20, 26), (26, 27), (28, 29), (40, 61), (61, 62)] {
             assert_eq!(
                 decode_splice_in_record(id, &valid_signed[..cut]),
                 Err(RecordDecodeError::Truncated { len: cut, min_len }),
                 "cut {cut}"
             );
         }
+    }
+
+    #[test]
+    fn a_version_1_signed_splice_in_reads_as_one_candidate_with_no_contribution() {
+        let mut v1 = vec![1];
+        v1.extend_from_slice(&500_u64.to_be_bytes());
+        v1.push(1);
+        v1.extend_from_slice(&10_000_u64.to_be_bytes());
+        v1.extend_from_slice(&435_u64.to_be_bytes());
+        v1.push(1);
+        v1.extend_from_slice(&[0x11; 32]);
+        let id = UserSpliceId(7);
+        let decoded = decode_splice_in_record(id, &v1).unwrap();
+        assert_eq!(
+            decoded,
+            SpliceInRecord {
+                user_splice_id: id,
+                rate: FeeRate::from_sat_per_kwu(500),
+                contribution: Some(RecordedContribution {
+                    added: Sat(10_000),
+                    fee: Sat(435),
+                }),
+                state: signed(Txid::from_byte_array([0x11; 32])),
+            }
+        );
+        assert_eq!(
+            encode_splice_in_record(&decoded)[0],
+            SPLICE_IN_RECORD_VERSION
+        );
+    }
+
+    #[test]
+    fn a_splice_ins_candidates_round_trip_and_must_be_present_and_distinct() {
+        let id = UserSpliceId(7);
+        let record = SpliceInRecord {
+            user_splice_id: id,
+            rate: FeeRate::from_sat_per_kwu(500),
+            contribution: None,
+            state: SpliceInRecordState::Signed {
+                candidates: vec![
+                    SpliceInCandidate {
+                        txid: Txid::from_byte_array([0x11; 32]),
+                        contribution: None,
+                    },
+                    SpliceInCandidate {
+                        txid: Txid::from_byte_array([0x22; 32]),
+                        contribution: Some(RecordedContribution {
+                            added: Sat(9_000),
+                            fee: Sat(900),
+                        }),
+                    },
+                ],
+            },
+        };
+        let encoded = encode_splice_in_record(&record);
+        assert_eq!(decode_splice_in_record(id, &encoded), Ok(record));
+
+        // version, rate, absent contribution, state tag, then the count at 11..13.
+        let mut none = encoded[..13].to_vec();
+        none[11..13].copy_from_slice(&0_u16.to_be_bytes());
+        assert_eq!(
+            decode_splice_in_record(id, &none),
+            Err(RecordDecodeError::NoSpliceCandidate)
+        );
+
+        let mut twice = encoded;
+        twice[46..78].copy_from_slice(&[0x11; 32]);
+        assert_eq!(
+            decode_splice_in_record(id, &twice),
+            Err(RecordDecodeError::DuplicateSpliceCandidate {
+                txid: Txid::from_byte_array([0x11; 32]),
+            })
+        );
     }
 
     #[test]
@@ -2600,13 +2714,11 @@ mod tests {
             user_splice_id: ldk_node::UserSpliceId(1),
             rate: FeeRate::from_sat_per_kwu(500),
             contribution: None,
-            state: SpliceInRecordState::Signed {
-                txid: ldk_node::bitcoin::Txid::from_byte_array([1; 32]),
-            },
+            state: signed(ldk_node::bitcoin::Txid::from_byte_array([1; 32])),
         };
         let unreadable = SpliceInRecord {
             user_splice_id: ldk_node::UserSpliceId(2),
-            ..good
+            ..good.clone()
         };
         block_on(async {
             healthy.write_splice_in(&good).await.unwrap();
@@ -2620,7 +2732,7 @@ mod tests {
         );
 
         let listed = block_on(kv.list_splice_ins()).unwrap();
-        assert_eq!(listed.records, vec![good]);
+        assert_eq!(listed.records, vec![good.clone()]);
         assert_eq!(listed.undecodable, 1);
     }
 
@@ -2654,7 +2766,7 @@ mod tests {
                     PRIMARY,
                     SPLICE_INS_SECONDARY,
                     &user_splice_id_key(future_id),
-                    vec![RECORD_VERSION + 1, 1, 2, 3],
+                    vec![SPLICE_IN_RECORD_VERSION + 1, 1, 2, 3],
                 )
                 .await
                 .unwrap();
@@ -2664,18 +2776,18 @@ mod tests {
                 .unwrap();
 
             let listed = store.list_splice_ins().await.unwrap();
-            assert_eq!(listed.records, vec![good]);
+            assert_eq!(listed.records, vec![good.clone()]);
             assert_eq!(listed.undecodable, 3);
 
             let overwrite = SpliceInRecord {
                 user_splice_id: corrupt_id,
-                ..good
+                ..good.clone()
             };
             assert!(matches!(
                 store.write_splice_in(&overwrite).await,
                 Err(KvError::CorruptRecord {
                     secondary,
-                    source: RecordDecodeError::UnsupportedVersion { found: 0, known: 1 },
+                    source: RecordDecodeError::UnsupportedVersion { found: 0, known: 2 },
                     ..
                 }) if secondary == SPLICE_INS_SECONDARY
             ));
@@ -2683,7 +2795,7 @@ mod tests {
                 store.remove_splice_in(future_id).await,
                 Err(KvError::CorruptRecord {
                     secondary,
-                    source: RecordDecodeError::UnsupportedVersion { found: 2, known: 1 },
+                    source: RecordDecodeError::UnsupportedVersion { found: 3, known: 2 },
                     ..
                 }) if secondary == SPLICE_INS_SECONDARY
             ));
@@ -2708,7 +2820,7 @@ mod tests {
                     )
                     .await
                     .unwrap(),
-                Some(vec![RECORD_VERSION + 1, 1, 2, 3])
+                Some(vec![SPLICE_IN_RECORD_VERSION + 1, 1, 2, 3])
             );
         });
     }

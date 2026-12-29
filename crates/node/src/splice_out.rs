@@ -1995,6 +1995,7 @@ impl Wallet {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use crate::kv::signed;
     use std::future::poll_fn;
     use std::pin::pin;
     use std::sync::{Mutex, MutexGuard, PoisonError, mpsc};
@@ -3933,13 +3934,13 @@ pub(crate) mod tests {
         ));
         assert_eq!(block_on(kv.onchain_send(ID)).unwrap(), None);
 
-        let signed = crate::kv::SpliceInRecord {
-            state: SpliceInRecordState::Signed {
-                txid: <Txid as ldk_node::bitcoin::hashes::Hash>::from_byte_array([0x11; 32]),
-            },
+        let with_signed = crate::kv::SpliceInRecord {
+            state: signed(<Txid as ldk_node::bitcoin::hashes::Hash>::from_byte_array(
+                [0x11; 32],
+            )),
             ..splice_in
         };
-        block_on(kv.write_splice_in(&signed)).unwrap();
+        block_on(kv.write_splice_in(&with_signed)).unwrap();
         block_on(make(&kv, &node, ID, request())).unwrap();
 
         block_on(kv.write_splice_in(&splice_in)).unwrap();

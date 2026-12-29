@@ -34,7 +34,7 @@ tender-workspace-hack.workspace = true
 [dev-dependencies]
 bitcoin_hashes = "0.14"
 # The same LDK Node as tender-node's, to damage a stopped wallet's store in an e2e scenario.
-ldk-node = { git = "https://github.com/amackillop/ldk-node", rev = "95ef0a563e2d675dd36d377c365c0978bb0ee4f9", default-features = false, features = ["aws-lc-rs", "chain-esplora", "storage-sqlite-bundled"] }
+ldk-node = { git = "https://github.com/amackillop/ldk-node", rev = "333f05c0b671770674fa19d01933b55dab2a7dd6", default-features = false, features = ["aws-lc-rs", "chain-esplora", "storage-sqlite-bundled"] }
 rustix = { version = "1", default-features = false, features = ["process", "std"] }
 # Embedded in the e2e scenarios for what no tenderd route serves yet.
 tender-node = { path = "../node" }

@@ -717,7 +717,7 @@ checked on the date in External evidence.
   and disconnects as acceptor on `splice_init` while a splice is pending. LDK
   defaults `reject_inbound_splices` to true
   (`lightning/src/util/config.rs:1152` at `d7a9806`), and LDK Node sets it to
-  false (`src/config.rs:669` at `95ef0a5`). Both open and splice funding
+  false (`src/config.rs:669` at `333f05c`). Both open and splice funding
   transactions are version 2 (`lightning/src/ln/interactivetxs.rs:323` at
   `d7a9806`; LDK Node `create_funding_transaction`, `src/wallet/mod.rs:1919`
   at `0fc5565`, using `bdk_wallet` 3.2.0 default), whereas zero-fee
@@ -841,7 +841,7 @@ checked on the date in External evidence.
 - **Current fork pins** (`github.com/amackillop/ldk-node` and
   `github.com/amackillop/ldk-server`, both branch `wallet-0.3`; checked
   2026-12-29):
-  - **Wallet LDK Node (`95ef0a5`, on rust-lightning `b050555cf`)**: based on
+  - **Wallet LDK Node (`333f05c`, on rust-lightning `b050555cf`)**: based on
     upstream main past `09dc294` plus `ldk-node#1231` (v0.3.0-rc5),
     `ldk-node#1050` (serialised `EventQueue`), and optional `aws-lc-rs` rustls
     provider (`23d1c3b`, spec 01). Carries wallet-only patches
@@ -1154,7 +1154,7 @@ checked on the date in External evidence.
   commitment feerate would bring back the disagreement this spec rejects.
   Settled by an LDK Node hook that refuses an inbound channel by type, or a
   check once the channel exists and what the wallet does on a mismatch.
-- **Leaving the forks.** The wallet runs the fork's LDK Node `95ef0a5` on
+- **Leaving the forks.** The wallet runs the fork's LDK Node `333f05c` on
   rust-lightning `b050555cf` and the LSP its `8902f23` on rust-lightning
   `8653ce2e1` (both on branch `wallet-0.3`), through LDK Server `3c4a656`. The
   wallet also takes esplora-client, bdk_esplora and

@@ -219,10 +219,12 @@ questions).
 - When the wallet closes the channel itself, its confirmed coins pay for the
   child, and it broadcasts the commitment and the child together. With too few
   coins for the target rate, it pays the highest rate they allow, down to 253
-  sat/kWu (Fee limits). With too few for that rate, it broadcasts neither, so
-  nobody else can see the commitment and pay for it. It keeps trying while it
-  runs, across restarts too, so a deposit made later gets the close out once it
-  has confirmed and the wallet has synced it (External evidence).
+  sat/kWu (Fee limits). With too few for that rate, it broadcasts neither
+  (unless the commitment's actual fee already meets the relay and replacement
+  floors), so nobody else can see the commitment and pay for it. It keeps trying
+  while it runs, across restarts too, so a deposit made later gets the close
+  out once it has confirmed, meets the replacement floor under the fee ceiling,
+  and the wallet has synced it (External evidence).
 
 ### One balance
 
@@ -364,14 +366,14 @@ daemon does not register a webhook.
 |---|---|---|
 | LSP offline, no payments pending | Cannot send or receive. The balance is still shown | The wallet's. Nothing is at risk while it waits, and nothing closes the channel |
 | LSP goes silent after the wallet revealed the preimage of a payment it received | The payment shows as received but the channel stops updating | At risk: the LSP can wait for the payment's expiry and claim it on chain. To claim it first the wallet has to be running, with confirmed coins it has synced that cover both its commitment and its claim (Open questions) |
-| The wallet closes the channel with too few confirmed coins for the target rate | The close goes out at the highest rate the coins allow. With too few for 253 sat/kWu it waits, and a deposit gets it out once it confirms | The wallet's, but for a payment it has claimed that expires first, as in the row above |
+| The wallet closes the channel with too few confirmed coins for the target rate | The close goes out at the highest rate the coins allow, lowering the rate to return change or waiting when a no-change burn would exceed the fee ceiling. With too few for 253 sat/kWu it waits unless the commitment's actual fee already meets the relay and replacement floors, and a deposit gets it out once it confirms and meets the replacement floor under the fee ceiling | The wallet's, but for a payment it has claimed that expires first, as in the row above |
 | The wallet closes the channel while fees are high, or its close stays unconfirmed for many blocks | The close and its claims raise their rate up to the limits of Fee limits, then wait | The wallet's, less the fees. The channel's balance does not pay the close's fee |
 | The mempool minimum is above what Fee limits allows for the close | The chain source refuses the close (inference), which the wallet broadcasts again until the minimum falls or the user raises the limit and restarts | The wallet's, but for a payment it has claimed that expires first |
 | Another transaction that spends the same output pays a higher total fee, such as the LSP's commitment with a child of its own | The chain source refuses the wallet's package (inference from BIP 125 rules 3 and 4). The other transaction confirms, or the wallet's does once the other leaves the mempool | The wallet's. It claims its payments from whichever commitment confirms |
 | A force-close holds claimed payments to the wallet, fees are above the limit, and `allow_close_fee_above_limit` is on | The close and the claims pay above the limit, within the bounds of Fee limits | The wallet's, less the fees |
 | As above, with `allow_close_fee_above_limit` off | The close and the claims stay at the limit and may not confirm before the payments expire | The wallet's, but for the payments that expire first, which the LSP can then claim |
 | The LSP goes silent and so does the chain source its operator runs: it drops the wallet's close, hides new blocks or inflates the fee estimates | The close stays unconfirmed however many coins the wallet has, or pays far more than it needs to | The wallet's, but for a payment it has claimed that expires first, which the LSP can then claim. A chain source of the user's own avoids it (What the defaults trust) |
-| The wallet starts on a stale store (a rolled-back server or a restored backup, spec 06) that holds a sent payment at least 3 blocks past its expiry, or a received one it has claimed that expires within 36 blocks or has expired | The wallet closes the channel on a revoked commitment, and broadcasts it at once if it has confirmed coins. With none, the close is saved, across restarts, and goes out if a deposit confirms while the channel's funding is still unspent. An honest LSP the wallet reaches closes on its latest state, and once that confirms a deposit sends nothing, so with no coins at the start the loss takes an LSP that is unreachable, holds its close back or cannot get it confirmed (External evidence) | The LSP can claim the whole channel balance once the revoked commitment confirms. If the LSP's close confirms instead, the wallet is paid its balance |
+| The wallet starts on a stale store (a rolled-back server or a restored backup, spec 06) that holds a sent payment at least 3 blocks past its expiry, or a received one it has claimed that expires within 36 blocks or has expired | The wallet closes the channel on a revoked commitment, and broadcasts it at once if it has confirmed coins that meet the replacement floor under the fee ceiling (or if the commitment's actual fee already meets the relay and replacement floors). Otherwise the close is saved, across restarts, and goes out if a deposit confirms, meets the replacement floor under the fee ceiling, and arrives while the channel's funding is still unspent. An honest LSP the wallet reaches closes on its latest state, and once that confirms a deposit sends nothing, so for a queued close with no coins at the start the loss takes an LSP that is unreachable, holds its close back or cannot get it confirmed (External evidence) | The LSP can claim the whole channel balance once the revoked commitment confirms. If the LSP's close confirms instead, the wallet is paid its balance |
 | The wallet starts on a stale store, such as when it restarts after halting on the LSP's proof that it is stale (spec 06), after the LSP has closed the channel and before the wallet has seen that close confirm | The LSP no longer knows the channel and answers the wallet's `channel_reestablish` with an invalid one, on which the wallet closes on its own revoked commitment, sent or saved as in the row above. No payment need be near its expiry. A host never starts from an old copy, and after such a halt does not start a wallet with coins on chain until the LSP's close has confirmed (spec 06, External evidence) | The LSP can claim the whole channel balance once the revoked commitment confirms. If the LSP's close confirms instead, the wallet is paid its balance |
 | LSP quotes over the liquidity-fee limit | The receive is refused before an invoice exists, with the cheapest quote's fee for the amount, the limit, and the payment sizes the LSP serves | Nothing moved |
 | The amount is outside every quote's payment-size range | The receive is refused before an invoice exists, with the payment sizes the LSP serves. No quote has a fee for the amount | Nothing moved |
@@ -873,8 +875,8 @@ checked on the date in External evidence.
 
 - **Current fork pins** (`github.com/amackillop/ldk-node` and
   `github.com/amackillop/ldk-server`, both branch `wallet-0.3`; checked
-  2026-12-29):
-  - **Wallet LDK Node (`b108638`, on rust-lightning `750a731ba`)**: based on
+  2026-12-30):
+  - **Wallet LDK Node (`b89878f`, on rust-lightning `750a731ba`)**: based on
     upstream main past `09dc294` plus `ldk-node#1231` (v0.3.0-rc5),
     `ldk-node#1050` (serialised `EventQueue`), and optional `aws-lc-rs` rustls
     provider (`23d1c3b`, spec 01). Carries wallet-only patches
@@ -882,10 +884,10 @@ checked on the date in External evidence.
     the forks): Esplora response limits and raw walk; `sqlite-thin` WAL +
     `FULL` durability (`BuildError::KVStoreDurabilityModeUnsupported`, spec
     04); single-step `VssStore` lazy removals (spec 05); `PaymentReceiveFailed`
-    (variant 255; checked 2026-12-28: the failure reason stays in memory until
-    the event is queued, `src/event.rs:1147`, so the event reports `Other`
-    after a restart and for later parts of a refused multi-part payment,
-    `src/event.rs:367`), `PaymentReceived` replay deduplication (`emitted_claim_ids`
+    (variant 255; checked 2026-12-30: the failure reason stays in memory until
+    the event is queued, `src/event.rs:1165-1166, 2984-3006`, so the event reports
+    `Other` after a restart and for later parts of a refused multi-part payment,
+    `src/event.rs:371-372`), `PaymentReceived` replay deduplication (`emitted_claim_ids`
     at fork TLV `1_000_001`), `inbound_payment_by_hash` /
     `inbound_payments_by_hash`, `Error::CorruptPaymentRecord`, outbound
     double-pay reservation with tombstones, attempt numbers/failure reasons
@@ -901,7 +903,8 @@ checked on the date in External evidence.
     and splice/on-chain APIs (`splice_in_with_inputs`, `Event::SpliceDiscarded`
     variant 249, `splice_request_pending`, `splice_out_rounds`,
     `bump_splice_out_fee`, `input_owners` lock accounting and rebuild,
-    prepared-replay refusal of locked inputs, ordered completion of
+    prepared-replay refusal of locked inputs and open bump-claim inputs,
+    early classification of pending bump records, ordered completion of
     interrupted on-chain syncs, `ChannelCloseUnresolved` on prepared sends and
     bumps, a pinned bump recipient, amount and fee-rate bounds,
     `Event::PaymentReceived`'s `claim_id` (fork TLV `1_000_001`),
@@ -909,9 +912,15 @@ checked on the date in External evidence.
     `prepared_onchain_txs` namespace and prepare/broadcast/RBF APIs,
     `ChannelClosed` extra fields, `tx_wallet_delta`, sweeper prevouts in
     wallet graph, read-only send and splice-out estimates, spec 03),
-    `Node::event_handled_async`, `Node::has_open_bump_claims`, recording and
-    input reservation for wallet-funded bump transactions, a close and HTLC
-    claim fee planner (`CloseBumpConfig`), and a
+    `Node::event_handled_async`, `Node::has_open_bump_claims`,
+    `Node::close_bump_status` (`CloseBumpFundingNeeded`),
+    `CloseChannelError` and
+    `Node::{close_channel_detailed, force_close_channel_detailed}`
+    (`src/lib.rs`, `src/close_channel.rs`), recording and input reservation for
+    wallet-funded bump transactions, a close and HTLC claim fee planner
+    (`CloseBumpConfig`, with no-change burn ceilings and unpromoted
+    splice-round pre-emption), a `lib`-only `crate-type` build (`3f12d31`,
+    avoiding unused `staticlib`/`cdylib` artefacts), and a
     `bdk_wallet = "=3.2.0"` pin (avoiding a
     3.2.1 regression that breaks 8 upstream wallet unit tests).
   - **LSP LDK Server (`3c4a656`, pinning LDK Node `8902f23` on rust-lightning
@@ -927,7 +936,7 @@ checked on the date in External evidence.
     contributes to, while non-client channels keep LDK's default 6
     (`docs/configuration.md:274-278`). Drops `[electrum]` and refuses it at
     load (`config.rs:766, 1080-1230`).
-- **Close and claim fee planner** (checked 2026-12-29 at `b108638`):
+- **Close and claim fee planner** (checked 2026-12-30 at `b89878f`):
   - `Builder::set_close_bump_config` takes `CloseBumpConfig
     { max_fee_rate_sat_per_kwu: Option<u32>,
     allow_above_limit_for_claimed_htlcs: bool }`, by default `None` and `true`
@@ -942,11 +951,22 @@ checked on the date in External evidence.
     claim needs. A later preimage claim waits for an earlier one in the same
     way until it is 12 blocks from expiry (`planner.rs`).
   - A keyed-anchor close with no affordable coin broadcasts the commitment
-    alone. A zero-fee commitment waits (`planner.rs`).
+    alone. A zero-fee commitment waits unless its actual fee already meets
+    the relay and replacement floors (`planner.rs`).
   - Coin selection excludes the locks of opens, of unknown owners, of locked
     rounds and of rounds on another funding output, and allows unsigned
     reservations (`signed_or_unattributed_locked_outpoints`,
-    `src/wallet/input_owners.rs`).
+    `src/wallet/input_owners.rs`). Unpromoted splice rounds on the closing
+    channel are exempted from canonical-spender rejection
+    (`eligible_bump_utxos`, `src/wallet/close_bump/mod.rs`) and their
+    unconfirmed fees enter the replacement floor (`compute_conflicting_rounds`,
+    `src/wallet/close_bump/mod.rs`; `replacement_floors_combined`,
+    `src/wallet/close_bump/planner.rs`).
+  - `Node::close_bump_status` returns `Option<CloseBumpFundingNeeded>`
+    (`min_sat`, `recommended_sat`, `unconfirmed_coins_sat`) read-only from
+    cached `BumpTransactionEvent` inputs, monitor state, and the planner
+    without mutating wallet state or pruning cached inputs
+    (`src/lib.rs`, `src/wallet/close_bump/{mod,planner}.rs`).
 - **Why pinned past LDK Node 0.7.x** (checked 2026-11-16 and 2026-11-22):
   LDK Node 0.7.1 lacks zero-fee commitments (`ldk-node#987`), classified splice
   records (`ldk-node#930`), per-contribution splice depths (`ldk-node#1231`),
@@ -1195,7 +1215,7 @@ checked on the date in External evidence.
   commitment feerate would bring back the disagreement this spec rejects.
   Settled by an LDK Node hook that refuses an inbound channel by type, or a
   check once the channel exists and what the wallet does on a mismatch.
-- **Leaving the forks.** The wallet runs the fork's LDK Node `b108638` on
+- **Leaving the forks.** The wallet runs the fork's LDK Node `b89878f` on
   rust-lightning `750a731ba` and the LSP its `8902f23` on rust-lightning
   `8653ce2e1` (both on branch `wallet-0.3`), through LDK Server `3c4a656`. The
   wallet also takes esplora-client, bdk_esplora and
@@ -1217,7 +1237,9 @@ checked on the date in External evidence.
   - Upstream LDK Node takes `ldk-node#1231`, `PaymentReceiveFailed`,
     `event_handled_async`, the open-claim query, bump transaction recording
     and reservation, the close and claim fee planner,
-    `Event::SpliceDiscarded` (variant 249, `FundingTxCandidate.user_splice_id`
+    `Node::close_bump_status` with `CloseBumpFundingNeeded`,
+    `CloseChannelError` with `Node::{close_channel_detailed,
+    force_close_channel_detailed}`, `Event::SpliceDiscarded` (variant 249, `FundingTxCandidate.user_splice_id`
     at fork TLV `1_000_001`), `Node::splice_in_with_inputs`,
     `Node::splice_request_pending`, the splice min-depth knobs, the LSPS2
     splice-in service with its advertised-cap planner,
@@ -1245,7 +1267,8 @@ checked on the date in External evidence.
     single-request splice-out round signing, `Node::inbound_payment_by_hash`
     and its pre-`claim_funds` barrier, `Node::inbound_payments_by_hash` and
     `InboundPaymentBatchItem`, `Event::PaymentReceived`'s `claim_id`, refusing
-    locked inputs on prepared replay, ordered and abort-safe completion of
+    locked inputs and open bump-claim inputs on prepared replay, early
+    classification of pending bump records, ordered and abort-safe completion of
     on-chain syncs (with settled entries removed only once persisted and
     unreadable pending sends never evicted), `Error::ChannelCloseUnresolved`,
     the pinned recipient on `prepare_bump_fee_rbf`, the send amount and

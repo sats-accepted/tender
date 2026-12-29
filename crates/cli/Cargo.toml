@@ -33,4 +33,4 @@ tender-workspace-hack.workspace = true
 
 [dev-dependencies]
 # The same LDK Node as tender-node's, for the BOLT 11 invoices of the unit tests.
-ldk-node = { git = "https://github.com/amackillop/ldk-node", rev = "b108638857276ef4688036ab51d0e8ca254156bb", default-features = false, features = ["aws-lc-rs", "chain-esplora", "storage-sqlite-bundled"] }
+ldk-node = { git = "https://github.com/amackillop/ldk-node", rev = "b89878f084a0acc12fb0edc0cf0bae8173e56283", default-features = false, features = ["aws-lc-rs", "chain-esplora", "storage-sqlite-bundled"] }

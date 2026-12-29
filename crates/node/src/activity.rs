@@ -36,7 +36,7 @@ use tokio::task::JoinError;
 use crate::Wallet;
 use crate::activity_store::{
     ActivityPageEntry, ActivityPageError, ActivityStore, ActivityStoreError, AttachedCloseTx,
-    ChannelCloseTxs, SettledReconcileResult, SettledReconcileSnapshot,
+    ChannelCloseTxs, ModifyOutcome, SettledReconcileResult, SettledReconcileSnapshot,
 };
 use crate::balance::ReconcileBalanceSnapshot;
 use crate::kv::{KvError, KvStore, RecordedContribution, SpliceInRecordState};
@@ -173,10 +173,7 @@ enum PaymentRecordLookup {
     Missing,
 }
 
-fn classify_closure(reason: Option<&ClosureReason>, has_revoked_output: bool) -> ClosingType {
-    if has_revoked_output {
-        return ClosingType::Revoked;
-    }
+fn classify_closure(reason: Option<&ClosureReason>, is_funded: bool) -> ClosingType {
     match reason {
         Some(
             ClosureReason::CommitmentTxConfirmed | ClosureReason::CounterpartyForceClosed { .. },
@@ -187,8 +184,7 @@ fn classify_closure(reason: Option<&ClosureReason>, has_revoked_output: bool) ->
             | ClosureReason::FundingBatchClosure
             | ClosureReason::FundingTimedOut
             | ClosureReason::LocallyCoopClosedUnfundedChannel
-            | ClosureReason::OutdatedChannelManager
-            | ClosureReason::ProcessingError { .. },
+            | ClosureReason::OutdatedChannelManager,
         )
         | None => ClosingType::Other,
         Some(
@@ -203,14 +199,25 @@ fn classify_closure(reason: Option<&ClosureReason>, has_revoked_output: bool) ->
             | ClosureReason::HolderForceClosed { .. }
             | ClosureReason::PeerFeerateTooLow { .. },
         ) => ClosingType::LocalForce,
+        Some(ClosureReason::ProcessingError { .. }) => {
+            if is_funded {
+                ClosingType::LocalForce
+            } else {
+                ClosingType::Other
+            }
+        }
     }
 }
 
 fn closure_type_with_balance(
     reason: Option<&ClosureReason>,
     last_local_balance_msat: Option<u64>,
+    is_funded: bool,
     has_revoked_output: bool,
 ) -> ClosingType {
+    if has_revoked_output {
+        return ClosingType::Revoked;
+    }
     match reason {
         Some(
             ClosureReason::CounterpartyInitiatedCooperativeClosure
@@ -218,7 +225,7 @@ fn closure_type_with_balance(
         ) => ClosingType::Cooperative {
             channel_balance: last_local_balance_msat.map(Msat),
         },
-        _ => classify_closure(reason, has_revoked_output),
+        _ => classify_closure(reason, is_funded),
     }
 }
 
@@ -1099,18 +1106,24 @@ async fn apply_channel_close_event(
     last_local_balance_msat: Option<u64>,
     channel_funding_txo: Option<OutPoint>,
     now_secs: u64,
-) -> Result<(), ActivityStoreError> {
+) -> Result<ClosingType, ActivityStoreError> {
     let best_height = source.best_block_height();
     let channels = source.list_channels();
     let balances = source.list_balances();
     let revoked = has_revoked_balance(&balances, channel_id);
-    let incoming_type = closure_type_with_balance(reason, last_local_balance_msat, revoked);
+    let incoming_type = closure_type_with_balance(
+        reason,
+        last_local_balance_msat,
+        channel_funding_txo.is_some(),
+        revoked,
+    );
     let settled = channel_close_is_settled(channel_id, &channels, &balances, |txid| {
         source.tx_status(txid)
     });
     let unlock_height = channel_close_unlock_height(&balances, channel_id);
     let has_pending = channel_has_pending_balance(&balances, channel_id);
-    let _ = activity
+    let mut resolved = None;
+    let outcome = activity
         .update_channel_close(channel_id, |existing, mut close_txs, _| {
             let zero_balance_skip = existing.is_none()
                 && close_txs.txs.is_empty()
@@ -1137,6 +1150,7 @@ async fn apply_channel_close_event(
                 None => (now_secs, None, None),
             };
             let closing_type = merge_closing_type(existing_type, incoming_type, revoked);
+            resolved = Some(closing_type);
             let funding_txo = channel_funding_txo.or(existing_txo);
             let (claimed, fee) = recompute_close_totals(&close_txs);
             let status = if settled {
@@ -1166,7 +1180,25 @@ async fn apply_channel_close_event(
             ))
         })
         .await?;
-    Ok(())
+    if let Some(closing_type) = resolved {
+        return Ok(closing_type);
+    }
+    if let ModifyOutcome::PassedOverCorrupt { .. } = outcome {
+        // Corrupt close_txs_ metadata skips updating cc_, so any readable row remains authoritative.
+        match activity
+            .read_entry(ActivityId::ChannelClose(channel_id))
+            .await
+        {
+            Err(ActivityStoreError::CorruptEntry { .. }) => {}
+            Err(err) => return Err(err),
+            Ok(Some(ActivityEntry {
+                kind: ActivityKind::ChannelClose { closing_type, .. },
+                ..
+            })) => return Ok(closing_type),
+            Ok(_) => {}
+        }
+    }
+    Ok(merge_closing_type(None, incoming_type, revoked))
 }
 
 async fn attach_confirmed_tx_to_close(
@@ -1673,13 +1705,14 @@ async fn apply_onchain_wallet_synced(
 }
 
 /// Applies activity persistence hooks for one node event strictly before `event_handled()`.
+/// Returns the merged [`ClosingType`] for `Event::ChannelClosed` so emitted events match `cc_`.
 pub(crate) async fn handle_node_event_with(
     kv: &KvStore,
     activity: &ActivityStore,
     source: &impl ActivitySource,
     event: &Event,
     now_secs: u64,
-) -> Result<(), ActivityHookError> {
+) -> Result<Option<ClosingType>, ActivityHookError> {
     let live = if matches!(event, Event::OnchainWalletSynced { .. }) {
         activity.live_entries().await
     } else {
@@ -1716,7 +1749,7 @@ async fn handle_node_event_with_live(
     live: &[ActivityEntry],
     active_splice_ins: &HashSet<UserSpliceId>,
     now_secs: u64,
-) -> Result<(), ActivityHookError> {
+) -> Result<Option<ClosingType>, ActivityHookError> {
     match event {
         Event::ChannelClosed {
             channel_id,
@@ -1725,7 +1758,7 @@ async fn handle_node_event_with_live(
             channel_funding_txo,
             ..
         } => {
-            apply_channel_close_event(
+            let closing_type = apply_channel_close_event(
                 activity,
                 source,
                 *channel_id,
@@ -1735,6 +1768,7 @@ async fn handle_node_event_with_live(
                 now_secs,
             )
             .await?;
+            return Ok(Some(closing_type));
         }
         Event::OnchainWalletSynced { txs, .. } => {
             apply_onchain_wallet_synced(activity, source, txs, live, active_splice_ins, now_secs)
@@ -1806,7 +1840,7 @@ async fn handle_node_event_with_live(
         }
         _ => {}
     }
-    Ok(())
+    Ok(None)
 }
 
 async fn handle_payment_failed(
@@ -1854,7 +1888,9 @@ where
 {
     let _guard = activity.lock_ln_send().await;
     let source = read_record().await?;
-    handle_node_event_with_live(activity, &source, event, &[], &HashSet::new(), now_secs).await
+    let _ = handle_node_event_with_live(activity, &source, event, &[], &HashSet::new(), now_secs)
+        .await?;
+    Ok(())
 }
 
 /// Snapshot of blocking node reads for one event in the live event loop.
@@ -2103,7 +2139,7 @@ pub(crate) async fn handle_node_event(
     activity: &ActivityStore,
     event: &Event,
     now_secs: u64,
-) -> Result<(), ActivityHookError> {
+) -> Result<Option<ClosingType>, ActivityHookError> {
     let needs_node = matches!(
         event,
         Event::ChannelClosed { .. }
@@ -2116,7 +2152,7 @@ pub(crate) async fn handle_node_event(
             | Event::PaymentSuccessful { .. }
     );
     if !needs_node {
-        return Ok(());
+        return Ok(None);
     }
     if matches!(
         event,
@@ -2124,7 +2160,7 @@ pub(crate) async fn handle_node_event(
     ) {
         let node = Arc::clone(node);
         let event_clone = event.clone();
-        return handle_ln_send_event_locked(activity, event, now_secs, || async move {
+        handle_ln_send_event_locked(activity, event, now_secs, || async move {
             Handle::current()
                 .spawn_blocking(move || {
                     SnapshotSource(snapshot_for_event(&node, &event_clone, &[], &[]))
@@ -2132,7 +2168,8 @@ pub(crate) async fn handle_node_event(
                 .await
                 .map_err(ActivityHookError::Shutdown)
         })
-        .await;
+        .await?;
+        return Ok(None);
     }
     let live = if matches!(event, Event::OnchainWalletSynced { .. }) {
         activity.live_entries().await
@@ -5907,6 +5944,7 @@ mod tests {
                         spendable: Msat(spendable),
                         pending: Msat(pending),
                     },
+                    close_needs_coins: None,
                     pending: Vec::new(),
                     uncounted: false,
                     synced: WalletSyncTimes {
@@ -6372,6 +6410,358 @@ mod tests {
                 SettledReconcileResult::Suspended(ReconcileSuspendReason::CorruptRows)
             );
             assert!(candidate.is_none());
+        });
+    }
+
+    fn close_event(
+        channel_id: ChannelId,
+        reason: Option<ClosureReason>,
+        last_local_balance_msat: Option<u64>,
+        channel_funding_txo: Option<OutPoint>,
+    ) -> Event {
+        Event::ChannelClosed {
+            channel_id,
+            user_channel_id: UserChannelId(1),
+            counterparty_node_id: peer(),
+            reason,
+            last_local_balance_msat,
+            channel_funding_txo,
+        }
+    }
+
+    fn balances_with_revoked(channel_id: ChannelId) -> BalanceDetails {
+        BalanceDetails {
+            total_onchain_balance_sats: 0,
+            spendable_onchain_balance_sats: 0,
+            total_anchor_channels_reserve_sats: 0,
+            total_lightning_balance_sats: 0,
+            lightning_balances: vec![LightningBalance::CounterpartyRevokedOutputClaimable {
+                channel_id,
+                counterparty_node_id: peer(),
+                amount_satoshis: 10_000,
+            }],
+            pending_balances_from_channel_closures: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn channel_closed_processing_error_depends_on_funding() {
+        let (_, kv, activity) = make_store();
+        let source = MockSource {
+            best_height: 100,
+            ..MockSource::default()
+        };
+        let funded = ChannelId([0x11; 32]);
+        let unfunded = ChannelId([0x12; 32]);
+        let unfunded_zero = ChannelId([0x13; 32]);
+        let err = |msg: &str| {
+            Some(ClosureReason::ProcessingError {
+                err: String::from(msg),
+            })
+        };
+
+        block_on(async {
+            wait_scan(&activity).await;
+            let got = handle_node_event_with(
+                &kv,
+                &activity,
+                &source,
+                &close_event(
+                    funded,
+                    err("closing_signed stalled"),
+                    Some(50_000_000),
+                    Some(OutPoint::new(txid(11), 0)),
+                ),
+                100,
+            )
+            .await
+            .unwrap();
+            assert_eq!(got, Some(ClosingType::LocalForce));
+            assert!(matches!(
+                activity
+                    .read_entry(ActivityId::ChannelClose(funded))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .kind,
+                ActivityKind::ChannelClose {
+                    closing_type: ClosingType::LocalForce,
+                    ..
+                }
+            ));
+
+            let got = handle_node_event_with(
+                &kv,
+                &activity,
+                &source,
+                &close_event(unfunded, err("open failed"), Some(10_000), None),
+                101,
+            )
+            .await
+            .unwrap();
+            assert_eq!(got, Some(ClosingType::Other));
+            assert!(matches!(
+                activity
+                    .read_entry(ActivityId::ChannelClose(unfunded))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .kind,
+                ActivityKind::ChannelClose {
+                    closing_type: ClosingType::Other,
+                    ..
+                }
+            ));
+
+            let got = handle_node_event_with(
+                &kv,
+                &activity,
+                &source,
+                &close_event(unfunded_zero, err("never funded"), None, None),
+                102,
+            )
+            .await
+            .unwrap();
+            assert_eq!(got, Some(ClosingType::Other));
+            assert_eq!(
+                activity
+                    .read_entry(ActivityId::ChannelClose(unfunded_zero))
+                    .await
+                    .unwrap(),
+                None
+            );
+        });
+    }
+
+    #[test]
+    fn channel_closed_revoked_and_corrupt_match_returned_closing_type() {
+        let (memory, kv, activity) = make_store();
+        let revoked_ch = ChannelId([0x14; 32]);
+        let corrupt_ch = ChannelId([0x18; 32]);
+        let source = MockSource {
+            best_height: 100,
+            balances: Some(balances_with_revoked(revoked_ch)),
+            ..MockSource::default()
+        };
+
+        block_on(async {
+            wait_scan(&activity).await;
+            let got = handle_node_event_with(
+                &kv,
+                &activity,
+                &source,
+                &close_event(
+                    revoked_ch,
+                    Some(ClosureReason::LocallyInitiatedCooperativeClosure),
+                    Some(50_000_000),
+                    Some(OutPoint::new(txid(14), 0)),
+                ),
+                103,
+            )
+            .await
+            .unwrap();
+            assert_eq!(got, Some(ClosingType::Revoked));
+            assert!(matches!(
+                activity
+                    .read_entry(ActivityId::ChannelClose(revoked_ch))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .kind,
+                ActivityKind::ChannelClose {
+                    closing_type: ClosingType::Revoked,
+                    ..
+                }
+            ));
+
+            let bad_key = ActivityId::ChannelClose(corrupt_ch).to_string();
+            memory
+                .write(
+                    PRIMARY,
+                    crate::kv::ACTIVITY_SECONDARY,
+                    &bad_key,
+                    vec![0xff, 0x01],
+                )
+                .unwrap();
+            let corrupt_got = handle_node_event_with(
+                &kv,
+                &activity,
+                &source,
+                &close_event(
+                    corrupt_ch,
+                    Some(ClosureReason::ProcessingError {
+                        err: String::from("stall"),
+                    }),
+                    Some(25_000_000),
+                    Some(OutPoint::new(txid(18), 0)),
+                ),
+                109,
+            )
+            .await
+            .unwrap();
+            assert_eq!(corrupt_got, Some(ClosingType::LocalForce));
+            assert_eq!(
+                memory
+                    .read(PRIMARY, crate::kv::ACTIVITY_SECONDARY, &bad_key)
+                    .unwrap(),
+                vec![0xff, 0x01]
+            );
+        });
+    }
+
+    #[test]
+    fn corrupt_close_txs_preserves_existing_readable_row_closing_type() {
+        let (memory, kv, activity) = make_store();
+        let coop_ch = ChannelId([0x19; 32]);
+        let other_ch = ChannelId([0x1a; 32]);
+        let raw_bad = vec![0xff, 0x00, 0xab];
+        let source = MockSource {
+            best_height: 100,
+            ..MockSource::default()
+        };
+        let revoked_source = MockSource {
+            best_height: 100,
+            balances: Some(balances_with_revoked(other_ch)),
+            ..MockSource::default()
+        };
+        let coop_expected = ClosingType::Cooperative {
+            channel_balance: Some(Msat(40_000_000)),
+        };
+        let cases = [
+            (
+                coop_ch,
+                close_event(
+                    coop_ch,
+                    Some(ClosureReason::LocallyInitiatedCooperativeClosure),
+                    Some(40_000_000),
+                    Some(OutPoint::new(txid(19), 0)),
+                ),
+                &source,
+                close_event(coop_ch, None, None, None),
+                coop_expected,
+            ),
+            (
+                other_ch,
+                close_event(other_ch, None, Some(10_000), None),
+                &revoked_source,
+                close_event(
+                    other_ch,
+                    Some(ClosureReason::ProcessingError {
+                        err: String::from("stall"),
+                    }),
+                    Some(50_000_000),
+                    Some(OutPoint::new(txid(20), 0)),
+                ),
+                ClosingType::Other,
+            ),
+        ];
+
+        block_on(async {
+            wait_scan(&activity).await;
+            for (ch, initial, next_source, incoming, expected) in cases {
+                let meta_key = crate::activity_store::close_txs_key_for_test(ch);
+                let got = handle_node_event_with(&kv, &activity, &source, &initial, 110)
+                    .await
+                    .unwrap();
+                assert_eq!(got, Some(expected));
+                memory
+                    .write(PRIMARY, ACTIVITY_META_SECONDARY, &meta_key, raw_bad.clone())
+                    .unwrap();
+                let got = handle_node_event_with(&kv, &activity, next_source, &incoming, 111)
+                    .await
+                    .unwrap();
+                assert_eq!(got, Some(expected));
+                assert_eq!(
+                    memory
+                        .read(PRIMARY, ACTIVITY_META_SECONDARY, &meta_key)
+                        .unwrap(),
+                    raw_bad
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn channel_closed_existing_rows_retain_type_on_other() {
+        let (_, kv, activity) = make_store();
+        let existing_coop = ChannelId([0x16; 32]);
+        let existing_force = ChannelId([0x17; 32]);
+        let source = MockSource {
+            best_height: 100,
+            ..MockSource::default()
+        };
+
+        block_on(async {
+            wait_scan(&activity).await;
+            let expected_coop = Some(ClosingType::Cooperative {
+                channel_balance: Some(Msat(40_000_000)),
+            });
+            assert_eq!(
+                handle_node_event_with(
+                    &kv,
+                    &activity,
+                    &source,
+                    &close_event(
+                        existing_coop,
+                        Some(ClosureReason::LocallyInitiatedCooperativeClosure),
+                        Some(40_000_000),
+                        Some(OutPoint::new(txid(16), 0)),
+                    ),
+                    105,
+                )
+                .await
+                .unwrap(),
+                expected_coop
+            );
+            assert_eq!(
+                handle_node_event_with(
+                    &kv,
+                    &activity,
+                    &source,
+                    &close_event(existing_coop, None, None, None),
+                    106,
+                )
+                .await
+                .unwrap(),
+                expected_coop
+            );
+            assert_eq!(
+                handle_node_event_with(
+                    &kv,
+                    &activity,
+                    &source,
+                    &close_event(
+                        existing_force,
+                        Some(ClosureReason::HolderForceClosed {
+                            broadcasted_latest_txn: Some(true),
+                            message: String::from("user"),
+                        }),
+                        Some(30_000_000),
+                        Some(OutPoint::new(txid(17), 0)),
+                    ),
+                    107,
+                )
+                .await
+                .unwrap(),
+                Some(ClosingType::LocalForce)
+            );
+            assert_eq!(
+                handle_node_event_with(
+                    &kv,
+                    &activity,
+                    &source,
+                    &close_event(
+                        existing_force,
+                        Some(ClosureReason::DisconnectedPeer),
+                        None,
+                        None,
+                    ),
+                    108,
+                )
+                .await
+                .unwrap(),
+                Some(ClosingType::LocalForce)
+            );
         });
     }
 }

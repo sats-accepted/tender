@@ -12,12 +12,13 @@ use std::time::{Duration, SystemTime, SystemTimeError, UNIX_EPOCH};
 
 use ldk_node::bitcoin::Txid;
 use ldk_node::lightning::ln::channelmanager::PaymentId;
+use ldk_node::lightning::ln::types::ChannelId;
 use ldk_node::lightning_types::payment::PaymentHash;
 use ldk_node::payment::{ConfirmationStatus, FailureProvenance, PaymentDirection, UnspentOutput};
 use ldk_node::{
     ChannelDetails, Event, Node, NodeError, OnchainSyncedTx, PaymentReceiveFailureReason,
 };
-use tender_core::activity::{MaxActivityEntries, PendingCandidate, UserSpliceId};
+use tender_core::activity::{ClosingType, MaxActivityEntries, PendingCandidate, UserSpliceId};
 use tender_core::amount::{Msat, NotMsat};
 use tender_core::error::ErrorKind;
 use tender_core::invoice::Deadlines;
@@ -288,6 +289,11 @@ pub enum DepositConfirmation {
 /// Something that changed in the wallet; what it now is, its reads say.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WalletEvent {
+    /// A channel closed; `closing_type` matches the activity row's resolved type.
+    ChannelClosed {
+        channel_id: ChannelId,
+        closing_type: ClosingType,
+    },
     /// A payment to the wallet was failed back; the payer may try again.
     FailedBack {
         payment_hash: PaymentHash,
@@ -587,11 +593,8 @@ async fn apply_record(
     failure: Option<FailureProvenance>,
 ) -> Result<(), KvError> {
     let (payment_hash, change) = match event {
-        WalletEvent::FailedBack {
-            payment_hash,
-            reason,
-        } => (payment_hash, Change::FailedBack(reason)),
-        WalletEvent::InvoiceExpired { .. }
+        WalletEvent::ChannelClosed { .. }
+        | WalletEvent::InvoiceExpired { .. }
         | WalletEvent::OnchainPaymentBumpFailed { .. }
         | WalletEvent::OnchainPaymentConfirmed { .. }
         | WalletEvent::OnchainPaymentConfirming { .. }
@@ -603,6 +606,10 @@ async fn apply_record(
         | WalletEvent::SpliceInFailed { .. }
         | WalletEvent::SpliceInHeld { .. }
         | WalletEvent::SpliceInStarted { .. } => return Ok(()),
+        WalletEvent::FailedBack {
+            payment_hash,
+            reason,
+        } => (payment_hash, Change::FailedBack(reason)),
         WalletEvent::PaymentFailed {
             payment_hash,
             reason,
@@ -635,10 +642,8 @@ async fn apply_record(
 /// Writes what `event` changes in the wallet's own records.
 async fn record(node: &Arc<Node>, kv: &KvStore, event: WalletEvent) -> Result<(), Unhandled> {
     let payment_hash = match event {
-        WalletEvent::FailedBack { payment_hash, .. }
-        | WalletEvent::PaymentFailed { payment_hash, .. }
-        | WalletEvent::PaymentReceived { payment_hash } => payment_hash,
-        WalletEvent::InvoiceExpired { .. }
+        WalletEvent::ChannelClosed { .. }
+        | WalletEvent::InvoiceExpired { .. }
         | WalletEvent::OnchainPaymentBumpFailed { .. }
         | WalletEvent::OnchainPaymentConfirmed { .. }
         | WalletEvent::OnchainPaymentConfirming { .. }
@@ -652,6 +657,9 @@ async fn record(node: &Arc<Node>, kv: &KvStore, event: WalletEvent) -> Result<()
         | WalletEvent::SpliceInStarted { .. } => {
             return Ok(());
         }
+        WalletEvent::FailedBack { payment_hash, .. }
+        | WalletEvent::PaymentFailed { payment_hash, .. }
+        | WalletEvent::PaymentReceived { payment_hash } => payment_hash,
     };
     let failed = |source| Unhandled::Record {
         payment_hash,
@@ -1033,13 +1041,14 @@ async fn on_event(
             let _ = sender.send(WalletEvent::OnchainReceived { txid, status });
         }
     }
-    activity::handle_node_event(node, kv, &state.activity, event, activity::unix_now_secs())
-        .await
-        .map_err(|err| match err {
-            ActivityHookError::Node(source) => Unhandled::ActivityNode(source),
-            ActivityHookError::Shutdown(source) => Unhandled::ActivityUnfinished(source),
-            ActivityHookError::Store(source) => Unhandled::Activity(source),
-        })?;
+    let closed_type =
+        activity::handle_node_event(node, kv, &state.activity, event, activity::unix_now_secs())
+            .await
+            .map_err(|err| match err {
+                ActivityHookError::Node(source) => Unhandled::ActivityNode(source),
+                ActivityHookError::Shutdown(source) => Unhandled::ActivityUnfinished(source),
+                ActivityHookError::Store(source) => Unhandled::Activity(source),
+            })?;
     let onchain_send_events = onchain_sends::handle_event(node, kv, &state.activity, event)
         .await
         .map_err(Unhandled::OnchainSend)?;
@@ -1052,6 +1061,12 @@ async fn on_event(
     // An event not yet marked handled replays on the next start, which subscribers
     // reading the store take in their stride.
     acknowledge().await.map_err(Unhandled::EventHandled)?;
+    if let (Event::ChannelClosed { channel_id, .. }, Some(closing_type)) = (event, closed_type) {
+        let _ = sender.send(WalletEvent::ChannelClosed {
+            channel_id: *channel_id,
+            closing_type,
+        });
+    }
     // After `acknowledge`: `SpliceNegotiationFailed` stays pending in LDK until handled, so a
     // subscriber reading on `onchain_payment_failed` would otherwise still see `negotiating`.
     while let Ok(send_event) = state.queued_onchain_send_events.try_recv() {
@@ -2798,5 +2813,155 @@ mod tests {
         assert_eq!(ack_saw_checkpoint.get(), Some(io::ErrorKind::NotFound));
         let meta_after = handle.block_on(activity.read_meta()).unwrap();
         assert_eq!(meta_after.checkpoint_count, PRUNE_BATCH as u64);
+    }
+
+    fn channel_closed_event(
+        channel_id: ChannelId,
+        reason: ldk_node::lightning::events::ClosureReason,
+        last_local_balance_msat: u64,
+    ) -> Event {
+        Event::ChannelClosed {
+            channel_id,
+            user_channel_id: UserChannelId(1),
+            counterparty_node_id:
+                "02eec7245d6b7d2ccb30380bfbe2a3648cd7a942653f5aa340edcea1f283686619"
+                    .parse()
+                    .unwrap(),
+            reason: Some(reason),
+            last_local_balance_msat: Some(last_local_balance_msat),
+            channel_funding_txo: Some(OutPoint::new(Txid::from_byte_array(channel_id.0), 0)),
+        }
+    }
+
+    #[test]
+    fn channel_closed_persists_before_ack_and_emits_matching_type_after_ack() {
+        use ldk_node::lightning::events::ClosureReason;
+        use tender_core::activity::{ActivityId, ActivityKind};
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = runtime.handle();
+        let kv = KvStore::in_memory();
+        let node = offline_node();
+        let mut state = loop_state(&kv);
+        let (sender, mut receiver) = broadcast::channel(BACKLOG);
+
+        let err_ch = ChannelId([0x41; 32]);
+        let err_close = channel_closed_event(
+            err_ch,
+            ClosureReason::ProcessingError {
+                err: String::from("closing_signed stalled"),
+            },
+            50_000_000,
+        );
+        assert_eq!(translate(&err_close), None);
+
+        let activity_for_ack = state.activity.clone();
+        let mut acknowledged = false;
+        handle
+            .block_on(on_event(
+                &node,
+                &kv,
+                &mut state,
+                &sender,
+                &err_close,
+                async || {
+                    assert_eq!(
+                        receiver.try_recv(),
+                        Err(broadcast::error::TryRecvError::Empty)
+                    );
+                    let stored = activity_for_ack
+                        .read_entry(ActivityId::ChannelClose(err_ch))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert!(matches!(
+                        stored.kind,
+                        ActivityKind::ChannelClose {
+                            closing_type: ClosingType::LocalForce,
+                            ..
+                        }
+                    ));
+                    acknowledged = true;
+                    Ok(())
+                },
+            ))
+            .unwrap();
+        assert!(acknowledged);
+        assert_eq!(
+            receiver.try_recv(),
+            Ok(WalletEvent::ChannelClosed {
+                channel_id: err_ch,
+                closing_type: ClosingType::LocalForce,
+            })
+        );
+    }
+
+    #[test]
+    fn channel_closed_emits_nothing_when_ack_fails_and_emits_on_retry() {
+        use ldk_node::lightning::events::ClosureReason;
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = runtime.handle();
+        let kv = KvStore::in_memory();
+        let node = offline_node();
+        let mut state = loop_state(&kv);
+        let (sender, mut receiver) = broadcast::channel(BACKLOG);
+
+        let coop_ch = ChannelId([0x42; 32]);
+        let coop_close = channel_closed_event(
+            coop_ch,
+            ClosureReason::LocallyInitiatedCooperativeClosure,
+            60_000_000,
+        );
+        let failed = handle.block_on(on_event(
+            &node,
+            &kv,
+            &mut state,
+            &sender,
+            &coop_close,
+            async || Err(NodeError::PersistenceFailed),
+        ));
+        assert!(matches!(
+            failed,
+            Err(Unhandled::EventHandled(NodeError::PersistenceFailed))
+        ));
+        assert_eq!(
+            receiver.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        );
+
+        handle
+            .block_on(on_event(
+                &node,
+                &kv,
+                &mut state,
+                &sender,
+                &coop_close,
+                async || {
+                    assert_eq!(
+                        receiver.try_recv(),
+                        Err(broadcast::error::TryRecvError::Empty)
+                    );
+                    Ok(())
+                },
+            ))
+            .unwrap();
+        assert_eq!(
+            receiver.try_recv(),
+            Ok(WalletEvent::ChannelClosed {
+                channel_id: coop_ch,
+                closing_type: ClosingType::Cooperative {
+                    channel_balance: Some(Msat(60_000_000)),
+                },
+            })
+        );
     }
 }

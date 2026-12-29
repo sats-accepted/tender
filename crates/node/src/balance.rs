@@ -19,8 +19,8 @@ use ldk_node::{
 };
 use tender_core::amount::{Msat, Sat};
 use tender_core::balance::{
-    Balance, BalanceSnapshot, LiveSpliceIn, PendingPart, UnconfirmedCoin, compute_balance,
-    synced_at,
+    Balance, BalanceSnapshot, CloseFundingNeeded, LiveSpliceIn, PendingPart, UnconfirmedCoin,
+    compute_balance, synced_at,
 };
 use tender_core::closing::{ChannelClaim, Claim, Listing};
 use tender_core::error::ErrorKind;
@@ -58,6 +58,7 @@ impl BalanceError {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BalanceReport {
     pub balance: Balance,
+    pub close_needs_coins: Option<CloseFundingNeeded>,
     pub pending: Vec<PendingPart<Txid, ChannelId, PaymentHash>>,
     /// Whether funds may exist that neither spendable nor pending includes (spec 03, The balance).
     pub uncounted: bool,
@@ -361,6 +362,8 @@ trait Reads {
     fn channels(&self) -> Vec<ChannelDetails>;
     /// Whether a closed channel has claims that still need the wallet's coins.
     fn bump_claims_open(&self) -> bool;
+    /// Confirmed coins a waiting close or HTLC claim needs before it can broadcast.
+    fn close_bump_status(&self) -> Option<CloseFundingNeeded>;
     /// The sweeps that the on-chain wallet has confirmed.
     fn settled(&self) -> BTreeSet<Txid>;
     fn unspent(&self) -> Vec<UnspentOutput>;
@@ -377,6 +380,17 @@ impl Reads for Node {
 
     fn bump_claims_open(&self) -> bool {
         self.has_open_bump_claims()
+    }
+
+    fn close_bump_status(&self) -> Option<CloseFundingNeeded> {
+        if self.fail_stop().is_some() {
+            return None;
+        }
+        Node::close_bump_status(self).map(|need| CloseFundingNeeded {
+            min: Sat(need.min_sat),
+            recommended: Sat(need.recommended_sat),
+            unconfirmed: Sat(need.unconfirmed_coins_sat),
+        })
     }
 
     fn settled(&self) -> BTreeSet<Txid> {
@@ -417,6 +431,7 @@ struct Sample {
     /// Those listed alike at the start and the end of the reads.
     channels: Vec<ChannelDetails>,
     changed: BTreeSet<ChannelId>,
+    close_needs_coins: Option<CloseFundingNeeded>,
     has_open_bump_claims: bool,
     settled: BTreeSet<Txid>,
     unspent: Vec<UnspentOutput>,
@@ -475,6 +490,7 @@ fn sample(node: &impl Reads) -> Sample {
     let mut channels = node.channels();
     // After the channels: LDK's monitor creates a force-close's claims before it is delisted.
     let has_open_bump_claims = node.bump_claims_open();
+    let close_needs_coins = node.close_bump_status();
     // Before the coins: a sweep that confirms after they are read is not among them.
     let settled = node.settled();
     // After the channels: a starting splice-in locks its coins, then adds its candidate.
@@ -487,6 +503,7 @@ fn sample(node: &impl Reads) -> Sample {
     Sample {
         channels,
         changed,
+        close_needs_coins,
         has_open_bump_claims,
         settled,
         unspent,
@@ -575,6 +592,7 @@ fn report(
     let Sample {
         channels,
         changed,
+        close_needs_coins,
         has_open_bump_claims,
         settled: _,
         unspent,
@@ -649,6 +667,7 @@ fn report(
     });
     BalanceReport {
         balance: computed.balance,
+        close_needs_coins: *close_needs_coins,
         pending: computed.pending,
         uncounted: computed.uncounted,
         synced: WalletSyncTimes::default(),
@@ -837,6 +856,7 @@ mod tests {
         let sample = Sample {
             channels: channels.to_vec(),
             changed: BTreeSet::new(),
+            close_needs_coins: None,
             has_open_bump_claims: false,
             settled: BTreeSet::new(),
             unspent: unspent.to_vec(),
@@ -991,6 +1011,7 @@ mod tests {
             reported,
             BalanceReport {
                 balance: Balance::new([Msat(48_000_000)], [Msat(5_250)]),
+                close_needs_coins: None,
                 pending: vec![PendingPart::IncomingPayment {
                     amount: Msat(5_250),
                 }],
@@ -1246,6 +1267,7 @@ mod tests {
             reported,
             BalanceReport {
                 balance: Balance::new([], []),
+                close_needs_coins: None,
                 pending: Vec::new(),
                 uncounted: true,
                 synced: WalletSyncTimes::default(),
@@ -1267,6 +1289,7 @@ mod tests {
             reported,
             BalanceReport {
                 balance: Balance::new([], []),
+                close_needs_coins: None,
                 pending: Vec::new(),
                 uncounted: true,
                 synced: WalletSyncTimes::default(),
@@ -1498,6 +1521,10 @@ mod tests {
             false
         }
 
+        fn close_bump_status(&self) -> Option<CloseFundingNeeded> {
+            None
+        }
+
         fn channels(&self) -> Vec<ChannelDetails> {
             let listed = self.read().1.listed.map(|state| ChannelDetails {
                 channel_shutdown_state: Some(state),
@@ -1711,6 +1738,7 @@ mod tests {
             moving.reported(),
             BalanceReport {
                 balance: Balance::new([Msat(OTHER)], []),
+                close_needs_coins: None,
                 pending: Vec::new(),
                 uncounted: true,
                 synced: WalletSyncTimes::default(),
@@ -2117,6 +2145,7 @@ mod tests {
         let sample = Sample {
             channels: vec![channel],
             changed: BTreeSet::new(),
+            close_needs_coins: None,
             has_open_bump_claims: false,
             settled: BTreeSet::new(),
             unspent: unspent.to_vec(),
@@ -2305,6 +2334,10 @@ mod tests {
             self.closes && self.listed.get()
         }
 
+        fn close_bump_status(&self) -> Option<CloseFundingNeeded> {
+            None
+        }
+
         fn settled(&self) -> BTreeSet<Txid> {
             BTreeSet::new()
         }
@@ -2371,6 +2404,10 @@ mod tests {
     impl Reads for SpliceInStarts {
         fn bump_claims_open(&self) -> bool {
             false
+        }
+
+        fn close_bump_status(&self) -> Option<CloseFundingNeeded> {
+            None
         }
 
         fn channels(&self) -> Vec<ChannelDetails> {
@@ -2484,6 +2521,7 @@ mod tests {
         let sample = Sample {
             channels: vec![open_channel(1, 100_000_000)],
             changed: BTreeSet::new(),
+            close_needs_coins: None,
             has_open_bump_claims: false,
             settled: BTreeSet::new(),
             unspent: vec![coin.clone()],
@@ -2543,5 +2581,90 @@ mod tests {
             }]
         );
         assert!(!from_ldk.uncounted);
+    }
+
+    #[test]
+    fn close_needs_coins_is_read_after_bump_claims_and_before_settled_and_propagated() {
+        struct Recording {
+            calls: RefCell<Vec<&'static str>>,
+            need: Option<CloseFundingNeeded>,
+        }
+
+        impl Reads for Recording {
+            fn channels(&self) -> Vec<ChannelDetails> {
+                self.calls.borrow_mut().push("channels");
+                Vec::new()
+            }
+
+            fn bump_claims_open(&self) -> bool {
+                self.calls.borrow_mut().push("bump_claims_open");
+                self.need.is_some()
+            }
+
+            fn close_bump_status(&self) -> Option<CloseFundingNeeded> {
+                self.calls.borrow_mut().push("close_bump_status");
+                self.need
+            }
+
+            fn settled(&self) -> BTreeSet<Txid> {
+                self.calls.borrow_mut().push("settled");
+                BTreeSet::new()
+            }
+
+            fn unspent(&self) -> Vec<UnspentOutput> {
+                self.calls.borrow_mut().push("unspent");
+                Vec::new()
+            }
+
+            fn held(&self) -> Vec<OutPoint> {
+                self.calls.borrow_mut().push("held");
+                Vec::new()
+            }
+
+            fn balances(&self) -> BalanceDetails {
+                self.calls.borrow_mut().push("balances");
+                balances(Vec::new())
+            }
+
+            fn tip(&self) -> u32 {
+                self.calls.borrow_mut().push("tip");
+                TIP
+            }
+        }
+
+        let need = CloseFundingNeeded {
+            min: Sat(546),
+            recommended: Sat(1_200),
+            unconfirmed: Sat(300),
+        };
+        let node = Recording {
+            calls: RefCell::new(Vec::new()),
+            need: Some(need),
+        };
+        let sample = settled_sample(&node);
+        assert_eq!(
+            *node.calls.borrow(),
+            vec![
+                "channels",
+                "bump_claims_open",
+                "close_bump_status",
+                "settled",
+                "unspent",
+                "held",
+                "balances",
+                "tip",
+                "channels",
+            ]
+        );
+        let reported = super::report(
+            &sample,
+            Vec::new(),
+            StuckSendAfter::default(),
+            FeeRate::from_sat_per_kwu(500),
+            &SpliceInRecords::default(),
+            false,
+            config(),
+        );
+        assert_eq!(reported.close_needs_coins, Some(need));
     }
 }

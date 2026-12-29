@@ -45,7 +45,10 @@ pub use activity_store::{
 };
 pub use address::AddressError;
 pub use balance::{BalanceError, BalanceReport, WalletSyncTimes};
-pub use channels::{Channel, ChannelState, ChannelsError, Commitments, Funding};
+pub use channels::{
+    Channel, ChannelState, ChannelsError, CloseAccepted, CloseError, CloseMode, Commitments,
+    Funding,
+};
 use detached::{DETACHED_STOP_WAIT, DetachedTasks};
 pub use follow::{FollowError, InvoiceEnd, SendEnd};
 use hand_off::HandOffs;
@@ -71,8 +74,8 @@ pub use ldk_node::lightning_invoice::{
 pub use ldk_node::lightning_types::payment::PaymentHash;
 pub use ldk_node::logger::LogLevel;
 pub use ldk_node::{
-    BuildError, FailStop, FailStopCause, FailStopOperation, FailStopRecord, NodeError, bip39,
-    bitcoin, io,
+    BuildError, CloseChannelError, FailStop, FailStopCause, FailStopOperation, FailStopRecord,
+    NodeError, bip39, bitcoin, io,
 };
 use ldk_node::{Builder, ChannelDetails, CloseBumpConfig, Node};
 pub use lock::LockError;
@@ -113,7 +116,7 @@ pub use tender_core::activity::{
     SpliceInActivityStatus, UnattributedId, UserSpliceId,
 };
 pub use tender_core::amount::{Msat, NotMsat, Ppm, Sat};
-pub use tender_core::balance::{Balance, PendingPart, SignedSplice};
+pub use tender_core::balance::{Balance, CloseFundingNeeded, PendingPart, SignedSplice};
 pub use tender_core::closing::Unlocks;
 pub use tender_core::cursor::{ActivityCursor, CursorError, InvoiceCursor};
 pub use tender_core::error::ErrorKind;
@@ -381,6 +384,26 @@ fn esplora_sync_config(
     }
 }
 
+/// Whether the backing store is trusted against rollback for holder force-closes.
+/// Local SQLite is trusted (not cryptographically proven; a restored stale backup can still lose
+/// the channel balance on force-close); host-supplied stores are unproven.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum StoreFreshness {
+    HostStoreUnproven,
+    #[cfg(feature = "storage-sqlite")]
+    LocalSqlite,
+}
+
+impl StoreFreshness {
+    pub(crate) const fn allows_force_close(self) -> bool {
+        match self {
+            Self::HostStoreUnproven => false,
+            #[cfg(feature = "storage-sqlite")]
+            Self::LocalSqlite => true,
+        }
+    }
+}
+
 /// A running node. Its methods run LDK Node's blocking calls on the runtime it started on, so
 /// they may be awaited from any runtime. `stop` it before that runtime shuts down: a drop only
 /// begins the shutdown.
@@ -402,6 +425,7 @@ pub struct Wallet {
     events: Events,
     splice_slot: SpliceSlot,
     detached: DetachedTasks,
+    store_freshness: StoreFreshness,
 }
 
 /// How long a started node may take to reestablish its channel with the LSP.
@@ -853,43 +877,51 @@ impl Wallet {
         fail_stop: impl Fn(&FailStop) + Send + Sync + 'static,
     ) -> Result<Self, StartError> {
         let dir = data_dir.network_dir(settings.network);
-        Self::launched(settings, runtime, move |settings, handle| {
-            // Spec 02, The mnemonic: the lock creates the dir, so a refusal must come first.
-            if matches!(source, MnemonicSource::DataDir) {
-                Mnemonic::read(&dir).map_err(StartError::Mnemonic)?;
-            }
-            #[cfg(test)]
-            if let Some(hook) = BEFORE_LOCK.lock().ok().and_then(|mut slot| slot.take()) {
-                hook();
-            }
-            let lock::Locked { dir, file: lock } = lock::locked(&dir).map_err(StartError::Lock)?;
-            #[cfg(test)]
-            if let Some(hook) = AFTER_LOCK.lock().ok().and_then(|mut slot| slot.take()) {
-                hook();
-            }
-            // Read through the locked path: the path as given may name another dir by now.
-            let mnemonic = match source {
-                MnemonicSource::DataDir => Mnemonic::read(&dir).map_err(StartError::Mnemonic)?,
-                MnemonicSource::Given(mnemonic) => mnemonic,
-            };
-            let mode_state = prepare_sqlite_dir(&dir)?;
-            restrict_node_sqlite(&dir)?;
-            let sqlite = open_sqlite_store(&dir)?;
-            #[cfg(feature = "fault-injection")]
-            let sqlite = faults::FaultyStore::from_env(sqlite).map_err(StartError::Faults)?;
-            // Held until the process ends: SqliteStore's StoreRuntime::Drop does not drain writes.
-            mem::forget(lock);
-            build_and_start(
-                settings,
-                Some(&dir),
-                &mnemonic,
-                &handle,
-                sqlite,
-                mode_state == StoreModeState::Ready,
-                || promote_sqlite_ready(&dir, mode_state),
-                fail_stop,
-            )
-        })
+        Self::launched(
+            settings,
+            runtime,
+            StoreFreshness::LocalSqlite,
+            move |settings, handle| {
+                // Spec 02, The mnemonic: the lock creates the dir, so a refusal must come first.
+                if matches!(source, MnemonicSource::DataDir) {
+                    Mnemonic::read(&dir).map_err(StartError::Mnemonic)?;
+                }
+                #[cfg(test)]
+                if let Some(hook) = BEFORE_LOCK.lock().ok().and_then(|mut slot| slot.take()) {
+                    hook();
+                }
+                let lock::Locked { dir, file: lock } =
+                    lock::locked(&dir).map_err(StartError::Lock)?;
+                #[cfg(test)]
+                if let Some(hook) = AFTER_LOCK.lock().ok().and_then(|mut slot| slot.take()) {
+                    hook();
+                }
+                // Read through the locked path: the path as given may name another dir by now.
+                let mnemonic = match source {
+                    MnemonicSource::DataDir => {
+                        Mnemonic::read(&dir).map_err(StartError::Mnemonic)?
+                    }
+                    MnemonicSource::Given(mnemonic) => mnemonic,
+                };
+                let mode_state = prepare_sqlite_dir(&dir)?;
+                restrict_node_sqlite(&dir)?;
+                let sqlite = open_sqlite_store(&dir)?;
+                #[cfg(feature = "fault-injection")]
+                let sqlite = faults::FaultyStore::from_env(sqlite).map_err(StartError::Faults)?;
+                // Held until the process ends: SqliteStore's StoreRuntime::Drop does not drain writes.
+                mem::forget(lock);
+                build_and_start(
+                    settings,
+                    Some(&dir),
+                    &mnemonic,
+                    &handle,
+                    sqlite,
+                    mode_state == StoreModeState::Ready,
+                    || promote_sqlite_ready(&dir, mode_state),
+                    fail_stop,
+                )
+            },
+        )
         .await
     }
 
@@ -932,24 +964,30 @@ impl Wallet {
         if matches!(settings.log, LogSink::File { path: None, .. }) {
             return Err(StartError::DefaultLogSinkWithStore);
         }
-        Self::launched(settings, runtime, move |settings, handle| {
-            build_and_start(
-                settings,
-                None,
-                &mnemonic,
-                &handle,
-                store,
-                false,
-                || Ok(()),
-                fail_stop,
-            )
-        })
+        Self::launched(
+            settings,
+            runtime,
+            StoreFreshness::HostStoreUnproven,
+            move |settings, handle| {
+                build_and_start(
+                    settings,
+                    None,
+                    &mnemonic,
+                    &handle,
+                    store,
+                    false,
+                    || Ok(()),
+                    fail_stop,
+                )
+            },
+        )
         .await
     }
 
     async fn launched(
         settings: &Settings,
         runtime: Handle,
+        store_freshness: StoreFreshness,
         start: impl FnOnce(&Settings, Handle) -> Result<Started, StartError> + Send + 'static,
     ) -> Result<Self, StartError> {
         let flavor = runtime.runtime_flavor();
@@ -1026,6 +1064,7 @@ impl Wallet {
             events,
             splice_slot,
             detached: DetachedTasks::default(),
+            store_freshness,
         })
     }
 
@@ -4011,5 +4050,88 @@ mod tests {
         } else {
             assert_eq!(alignments, (128, 32));
         }
+    }
+
+    #[test]
+    fn host_store_refuses_force_close_but_allows_cooperative_close() {
+        let esplora = StubEsplora::start();
+        let settings = Settings {
+            esplora_url: esplora.url().parse().unwrap(),
+            log: LogSink::Facade,
+            rgs_url: "http://127.0.0.1:1".parse().unwrap(),
+            ..settings()
+        };
+        let memory = Arc::new(Memory::default());
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+        runtime.block_on(async move {
+            let wallet = Wallet::start_with_store(
+                &settings,
+                vector(),
+                PaginatedKVStoreSyncWrapper(Arc::clone(&memory)),
+                handle,
+                unexpected_fail_stop,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                wallet.force_close_channel(None).await,
+                Err(CloseError::StoreFreshnessUnproven)
+            ));
+            assert!(matches!(
+                wallet.force_close_channel(Some(ChannelId([1; 32]))).await,
+                Err(CloseError::StoreFreshnessUnproven)
+            ));
+            assert!(matches!(
+                wallet.close_channel(None).await,
+                Err(CloseError::NoChannel)
+            ));
+            wallet.stop().await.unwrap();
+        });
+    }
+
+    #[cfg(feature = "storage-sqlite")]
+    #[test]
+    fn local_sqlite_store_allows_force_close_past_freshness_guard() {
+        let esplora = StubEsplora::start();
+        let dir = TempDataDir::new("sqlite-force-close");
+        let regtest = dir.data_dir().network_dir(Network::Regtest);
+        let settings = Settings {
+            esplora_url: esplora.url().parse().unwrap(),
+            log: LogSink::Facade,
+            rgs_url: "http://127.0.0.1:1".parse().unwrap(),
+            ..settings()
+        };
+        let created = Mnemonic::create(&regtest).unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+        runtime.block_on(async move {
+            let wallet = Wallet::start(
+                &settings,
+                &dir.data_dir(),
+                created,
+                handle,
+                unexpected_fail_stop,
+            )
+            .await
+            .unwrap();
+            let slot_held = wallet.splice_slot.start().await;
+            let started = std::time::Instant::now();
+            assert!(matches!(
+                wallet.force_close_channel(None).await,
+                Err(CloseError::NoChannel)
+            ));
+            assert!(started.elapsed() < Duration::from_secs(1));
+            drop(slot_held);
+            wallet.stop().await.unwrap();
+        });
     }
 }

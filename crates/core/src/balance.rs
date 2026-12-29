@@ -11,6 +11,24 @@ use crate::fee_rate::{Bid, MaxSpliceInFeeRate, SatPerVb};
 use crate::outgoing::{SendInFlight, Stuck, StuckSendAfter, outgoing};
 use crate::splice_in::{self, Coin, Decision, Hold, MaxSpliceInFeeShare, decide, input_fee};
 
+/// Confirmed on-chain coins a waiting force-close or HTLC claim needs before it can broadcast.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct CloseFundingNeeded {
+    /// Minimum confirmed deposit to broadcast (at least 546 sat).
+    pub min: Sat,
+    /// Estimated confirmed deposit to broadcast at the current capped target fee rate.
+    pub recommended: Sat,
+    /// Unlocked unconfirmed wallet coins already arriving that can fund the close once confirmed.
+    pub unconfirmed: Sat,
+}
+
+impl CloseFundingNeeded {
+    /// Whether unconfirmed wallet coins already cover the minimum needed to broadcast.
+    pub const fn covered_by_unconfirmed(self) -> bool {
+        self.unconfirmed.0 >= self.min.0
+    }
+}
+
 /// The one balance the user sees.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Balance {
@@ -1039,5 +1057,19 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn close_funding_needed_reports_whether_unconfirmed_coins_cover_the_minimum() {
+        let needed = |min, unconfirmed| CloseFundingNeeded {
+            min: Sat(min),
+            recommended: Sat(min.saturating_add(500)),
+            unconfirmed: Sat(unconfirmed),
+        };
+        assert!(!needed(546, 0).covered_by_unconfirmed());
+        assert!(!needed(546, 545).covered_by_unconfirmed());
+        assert!(needed(546, 546).covered_by_unconfirmed());
+        assert!(needed(546, 1_000).covered_by_unconfirmed());
+        assert!(needed(0, 0).covered_by_unconfirmed());
     }
 }

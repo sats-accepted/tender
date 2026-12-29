@@ -30,7 +30,7 @@ pub enum Route {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AmountZero;
 
-/// A splice the wallet contributes to that has not locked.
+/// A splice that has not locked.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum UnlockedSplice<Tx> {
     /// Queued, being negotiated or being signed, so with no transaction to name yet.

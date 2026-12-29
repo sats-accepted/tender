@@ -9,31 +9,31 @@ use tender_node::{
     ActivityEntryError, ActivityId, ActivityIdError, ActivityKind, ActivityPage, ActivityPageEntry,
     ActivityPageError, ActivityPageNext, ActivityStatus, ActivityStoreError, ActivityTagField,
     ArithmeticOp, Balance, BalanceReport, BarkAddress, Bolt11Invoice, BuildError, BumpOnchainError,
-    BumpOnchainReason, CashuRequest, Channel, ChannelId, CheckpointSummary, CloseActivityStatus,
-    ClosingType, CorruptMetaError, CorruptRowError, CreationError, Currency, CursorError,
-    DEFAULT_EXPIRY_SECS, DecodeError, DepositConfirmation, Destination, DuplicateSend,
-    EntropyError, ErrorKind, EsploraLimits, EsploraSyncConcurrency, EsploraUrl, ExactAmount,
-    FINALIZATION_DEPTH, FailStop, FailStopCause, FailStopOperation, FailStopRecord, FailedBack,
-    FeeRate, Found, HeldCoin, HeldPart, InvalidCursorCause, Invoice, InvoiceCurrency,
-    InvoiceCursor, InvoiceEnd, InvoiceEntry, InvoiceEntryError, InvoiceError, InvoicePage,
-    InvoiceState, InvoicesError, LeftOut, LnSendActivityStatus, LockReport, LockReportError,
-    LogFilePath, LogLevel, LogSink, LostLockRecord, Lsp, MAX_UNATTRIBUTED_ENTRIES, Malformed,
-    MaxActivityEntries, MaxActivityEntriesTooLow, MaxCloseFeeRate, MaxLiquidityFee,
-    MaxOnchainSendFeeRate, MaxRoutingFee, MaxSpliceInFeeRate, MaxSpliceInFeeShare, Method,
-    Mnemonic, Msat, NamedRate, Network, NetworkGraphCapacity, NodeEntropy, NodeError,
-    NotExactAmount, NotFailedBack, NotMsat, NotNetwork, NotSendFailure, OnchainActivityStatus,
-    OnchainAmount, OnchainPayee, OnchainPayment, OnchainPreflight, OnchainRefused,
-    OnchainSendActivityStatus, OnchainSendError, OnchainSendFailure, OnchainSendId,
-    OnchainSendReason, OnchainSendSource, OnchainSendState, OnchainSyncInterval, PRUNE_BATCH,
-    PageNext, Paid, ParseInvoiceError, ParseOrSemanticError, ParserContract, PayError, Payable,
-    Payment, PaymentHash, PaymentId, PaymentSizes, PendingPart, Ppm, Priced, PublicKey,
-    QuoteRefusal, RateRefused, Receivable, ReceiveError, RecordDecodeError, Refusal, ResolvedRate,
-    RetrySet, RgsTimeout, RgsUrl, Sat, SatPerVb, ScanError, SendEnd, SendFailure, SendState,
-    Settings, SignedMsat, SignedSend, SignedSplice, SocketAddress, SocketAddressParseError,
-    SpliceInActivityStatus, SpliceInError, SpliceInFailure, StartError, StuckSendAfter,
-    ToSelfDelay, TxPrevoutBudget, UnattributedId, Unlocks, UserSpliceId, VssStoreId,
-    VssStoreIdError, Wallet, WalletEvent, WalletSyncTimes, address_qr, bip39, bitcoin, destination,
-    ldk_network, receive_qr,
+    BumpOnchainReason, CashuRequest, Channel, ChannelId, CheckpointSummary, CloseAccepted,
+    CloseActivityStatus, CloseChannelError, CloseError, CloseFundingNeeded, CloseMode, ClosingType,
+    CorruptMetaError, CorruptRowError, CreationError, Currency, CursorError, DEFAULT_EXPIRY_SECS,
+    DecodeError, DepositConfirmation, Destination, DuplicateSend, EntropyError, ErrorKind,
+    EsploraLimits, EsploraSyncConcurrency, EsploraUrl, ExactAmount, FINALIZATION_DEPTH, FailStop,
+    FailStopCause, FailStopOperation, FailStopRecord, FailedBack, FeeRate, Found, HeldCoin,
+    HeldPart, InvalidCursorCause, Invoice, InvoiceCurrency, InvoiceCursor, InvoiceEnd,
+    InvoiceEntry, InvoiceEntryError, InvoiceError, InvoicePage, InvoiceState, InvoicesError,
+    LeftOut, LnSendActivityStatus, LockReport, LockReportError, LogFilePath, LogLevel, LogSink,
+    LostLockRecord, Lsp, MAX_UNATTRIBUTED_ENTRIES, Malformed, MaxActivityEntries,
+    MaxActivityEntriesTooLow, MaxCloseFeeRate, MaxLiquidityFee, MaxOnchainSendFeeRate,
+    MaxRoutingFee, MaxSpliceInFeeRate, MaxSpliceInFeeShare, Method, Mnemonic, Msat, NamedRate,
+    Network, NetworkGraphCapacity, NodeEntropy, NodeError, NotExactAmount, NotFailedBack, NotMsat,
+    NotNetwork, NotSendFailure, OnchainActivityStatus, OnchainAmount, OnchainPayee, OnchainPayment,
+    OnchainPreflight, OnchainRefused, OnchainSendActivityStatus, OnchainSendError,
+    OnchainSendFailure, OnchainSendId, OnchainSendReason, OnchainSendSource, OnchainSendState,
+    OnchainSyncInterval, PRUNE_BATCH, PageNext, Paid, ParseInvoiceError, ParseOrSemanticError,
+    ParserContract, PayError, Payable, Payment, PaymentHash, PaymentId, PaymentSizes, PendingPart,
+    Ppm, Priced, PublicKey, QuoteRefusal, RateRefused, Receivable, ReceiveError, RecordDecodeError,
+    Refusal, ResolvedRate, RetrySet, RgsTimeout, RgsUrl, Sat, SatPerVb, ScanError, SendEnd,
+    SendFailure, SendState, Settings, SignedMsat, SignedSend, SignedSplice, SocketAddress,
+    SocketAddressParseError, SpliceInActivityStatus, SpliceInError, SpliceInFailure, StartError,
+    StuckSendAfter, ToSelfDelay, TxPrevoutBudget, UnattributedId, Unlocks, UserSpliceId,
+    VssStoreId, VssStoreIdError, Wallet, WalletEvent, WalletSyncTimes, address_qr, bip39, bitcoin,
+    destination, ldk_network, receive_qr,
 };
 
 async fn list_invoices(
@@ -452,6 +452,7 @@ fn settings_and_public_api_types_are_accessible_from_tender_node_alone() {
     };
     let report = BalanceReport {
         balance,
+        close_needs_coins: None,
         pending: Vec::new(),
         uncounted: false,
         synced: WalletSyncTimes::default(),
@@ -490,6 +491,68 @@ fn settings_and_public_api_types_are_accessible_from_tender_node_alone() {
             &RecordDecodeError,
             &EntropyError,
         ) -> (ChannelId, ErrorKind);
+}
+
+fn close_channel_api<'a>(
+    accepted: &CloseAccepted,
+    error: &'a CloseError,
+) -> (
+    ChannelId,
+    CloseMode,
+    ErrorKind,
+    Option<&'a CloseChannelError>,
+) {
+    let source = match error {
+        CloseError::AlreadyClosing { .. }
+        | CloseError::ChannelNotFound { .. }
+        | CloseError::FailStopped(_)
+        | CloseError::MonitorUpdatePending { .. }
+        | CloseError::MultipleChannels { .. }
+        | CloseError::NoChannel
+        | CloseError::PeerDisconnected { .. }
+        | CloseError::PendingHtlcEvents { .. }
+        | CloseError::Shutdown(_)
+        | CloseError::SpliceInProgress { .. }
+        | CloseError::SpliceStarting { .. }
+        | CloseError::SpliceUnlocked { .. }
+        | CloseError::StoreFreshnessUnproven => None,
+        CloseError::Failed { source, .. } => Some(source),
+    };
+    let _ = (Wallet::close_channel, Wallet::force_close_channel);
+    (
+        accepted.channel_id,
+        accepted.requested_mode,
+        error.kind(),
+        source,
+    )
+}
+
+#[test]
+fn close_channel_api_is_usable_from_tender_node_alone() {
+    let report = BalanceReport {
+        balance: Balance {
+            spendable: Msat(0),
+            pending: Msat(0),
+        },
+        close_needs_coins: Some(CloseFundingNeeded {
+            min: Sat(546),
+            recommended: Sat(1_000),
+            unconfirmed: Sat(0),
+        }),
+        pending: Vec::new(),
+        uncounted: false,
+        synced: WalletSyncTimes::default(),
+    };
+    assert!(
+        report
+            .close_needs_coins
+            .is_some_and(|need| !need.covered_by_unconfirmed())
+    );
+    let _ = close_channel_api;
+    let _ = WalletEvent::ChannelClosed {
+        channel_id: ChannelId([0; 32]),
+        closing_type: ClosingType::LocalForce,
+    };
 }
 
 fn fail_stop_parts(

@@ -34,7 +34,8 @@ fn seen_invoice(event: WalletEvent, payment_hash: PaymentHash) -> Seen<FailedBac
             Seen::Final(InvoiceEnd::Expired)
         }
         WalletEvent::PaymentReceived { payment_hash: hash } if hash == payment_hash => Seen::Ending,
-        WalletEvent::FailedBack { .. }
+        WalletEvent::ChannelClosed { .. }
+        | WalletEvent::FailedBack { .. }
         | WalletEvent::InvoiceExpired { .. }
         | WalletEvent::OnchainPaymentBumpFailed { .. }
         | WalletEvent::OnchainPaymentConfirmed { .. }
@@ -62,7 +63,8 @@ fn seen_send(event: WalletEvent, payment_hash: PaymentHash) -> Seen<Infallible, 
         {
             Seen::Ending
         }
-        WalletEvent::FailedBack { .. }
+        WalletEvent::ChannelClosed { .. }
+        | WalletEvent::FailedBack { .. }
         | WalletEvent::InvoiceExpired { .. }
         | WalletEvent::OnchainPaymentBumpFailed { .. }
         | WalletEvent::OnchainPaymentConfirmed { .. }
@@ -272,13 +274,17 @@ mod tests {
     const HASH: PaymentHash = PaymentHash([1; 32]);
     const OTHER: PaymentHash = PaymentHash([2; 32]);
 
-    fn every_event(payment_hash: PaymentHash) -> [WalletEvent; 14] {
+    fn every_event(payment_hash: PaymentHash) -> [WalletEvent; 15] {
         use ldk_node::bitcoin::Txid;
         use ldk_node::bitcoin::hashes::Hash as _;
 
         let txid = Txid::from_byte_array([0x11; 32]);
         let id = crate::OnchainSendId(payment_hash.0);
         [
+            WalletEvent::ChannelClosed {
+                channel_id: crate::ChannelId([0x22; 32]),
+                closing_type: crate::ClosingType::LocalForce,
+            },
             WalletEvent::FailedBack {
                 payment_hash,
                 reason: FailedBack::Refused(Refusal::Duplicate),
@@ -319,6 +325,7 @@ mod tests {
     #[test]
     fn an_invoice_is_read_again_only_on_its_own_end_events() {
         let [
+            channel_closed,
             failed_back,
             expired,
             onchain_confirmed,
@@ -334,6 +341,7 @@ mod tests {
             splice_held,
             splice_started,
         ] = every_event(HASH);
+        assert_eq!(seen_invoice(channel_closed, HASH), Seen::Other);
         assert_eq!(
             seen_invoice(expired, HASH),
             Seen::Final(InvoiceEnd::Expired)
@@ -364,6 +372,7 @@ mod tests {
     #[test]
     fn a_send_is_read_again_only_on_its_own_end_events() {
         let [
+            channel_closed,
             failed_back,
             expired,
             onchain_confirmed,
@@ -379,6 +388,7 @@ mod tests {
             splice_held,
             splice_started,
         ] = every_event(HASH);
+        assert_eq!(seen_send(channel_closed, HASH), Seen::Other);
         assert_eq!(seen_send(failed, HASH), Seen::Ending);
         assert_eq!(seen_send(succeeded, HASH), Seen::Ending);
         assert_eq!(seen_send(failed_back, HASH), Seen::Other);

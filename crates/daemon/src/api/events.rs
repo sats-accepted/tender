@@ -85,15 +85,16 @@ fn held_part_wire(held: HeldPart) -> WireHeldPart {
     }
 }
 
-/// An event's type and data.
-fn named(event: WalletEvent) -> (&'static str, Changed) {
+/// An event's type and data, or `None` for events not yet exposed over SSE.
+fn named(event: WalletEvent) -> Option<(&'static str, Changed)> {
     let changed = |path, failure| Changed {
         path,
         failure,
         held: None,
         bump_id: None,
     };
-    match event {
+    Some(match event {
+        WalletEvent::ChannelClosed { .. } => return None,
         WalletEvent::FailedBack {
             payment_hash,
             reason,
@@ -181,7 +182,7 @@ fn named(event: WalletEvent) -> (&'static str, Changed) {
             EVENT_SPLICE_IN_STARTED,
             changed("/balance".to_string(), None),
         ),
-    }
+    })
 }
 
 /// Where a stream's events come from.
@@ -218,18 +219,23 @@ fn streamed<S: Source + Send + 'static>(
     // `None` after `lagged`: the subscription must not outlive it.
     stream::unfold(Some(streaming), |streaming| async move {
         let mut streaming = streaming?;
-        let next = tokio::select! {
-            biased;
-            _ = streaming.stopping.wait_for(|stopping| *stopping) => return None,
-            next = streaming.events.next() => next,
-        };
-        match next {
-            Next::Ended => None,
-            Next::Event(event) => {
-                let (name, changed) = named(event);
-                Some((Ok(sse(name, &changed)), Some(streaming)))
+        loop {
+            let next = tokio::select! {
+                biased;
+                _ = streaming.stopping.wait_for(|stopping| *stopping) => return None,
+                next = streaming.events.next() => next,
+            };
+            match next {
+                Next::Ended => return None,
+                Next::Event(event) => {
+                    if let Some((name, changed)) = named(event) {
+                        return Some((Ok(sse(name, &changed)), Some(streaming)));
+                    }
+                }
+                Next::Lagged(missed) => {
+                    return Some((Ok(sse(EVENT_LAGGED, &Lagged { missed })), None));
+                }
             }
-            Next::Lagged(missed) => Some((Ok(sse(EVENT_LAGGED, &Lagged { missed })), None)),
         }
     })
 }
@@ -279,7 +285,7 @@ mod tests {
     const HASH: PaymentHash = PaymentHash([7; 32]);
 
     fn json(event: WalletEvent) -> (&'static str, serde_json::Value) {
-        let (name, changed) = named(event);
+        let (name, changed) = named(event).unwrap();
         (name, serde_json::to_value(changed).unwrap())
     }
 
@@ -534,6 +540,17 @@ mod tests {
     #[test]
     fn a_stream_ends_with_the_wallets_loop() {
         assert_eq!(names(vec![PAID, Next::Ended, PAID], false).len(), 1);
+    }
+
+    #[test]
+    fn channel_closed_is_skipped_without_ending_the_stream() {
+        let closed = Next::Event(WalletEvent::ChannelClosed {
+            channel_id: tender_node::ChannelId([1; 32]),
+            closing_type: tender_node::ClosingType::LocalForce,
+        });
+        let streamed = names(vec![closed, PAID], false);
+        assert_eq!(streamed.len(), 1);
+        assert!(streamed[0].contains("invoice_paid"), "{streamed:?}");
     }
 
     #[test]

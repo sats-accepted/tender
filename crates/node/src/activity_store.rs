@@ -1411,9 +1411,10 @@ pub(crate) enum SettledReconcileResult {
 
 #[derive(Debug)]
 pub(crate) enum ModifyOutcome {
-    #[cfg_attr(not(test), expect(dead_code, reason = "inspected by store tests"))]
     PassedOverCorrupt {
+        #[cfg_attr(not(test), expect(dead_code, reason = "inspected by store tests"))]
         id: ActivityId,
+        #[cfg_attr(not(test), expect(dead_code, reason = "inspected by store tests"))]
         source: CorruptRowError,
     },
     Unchanged,

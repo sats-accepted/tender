@@ -421,6 +421,7 @@ mod tests {
                 spendable: tender_node::Msat(10_000),
                 pending: part.amount(),
             },
+            close_needs_coins: None,
             pending: vec![part],
             uncounted: false,
             synced: tender_node::WalletSyncTimes::default(),
@@ -435,6 +436,7 @@ mod tests {
                 spendable: tender_node::Msat(0),
                 pending: tender_node::Msat(0),
             },
+            close_needs_coins: None,
             pending: Vec::new(),
             uncounted: false,
             synced: tender_node::WalletSyncTimes {

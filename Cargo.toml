@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/api", "crates/cli", "crates/core", "crates/daemon", "crates/node", "crates/regtest", "crates/web", "crates/workspace-hack"]
+members = ["crates/api", "crates/cli", "crates/core", "crates/daemon", "crates/e2e", "crates/node", "crates/regtest", "crates/web", "crates/workspace-hack"]
 resolver = "3"
 
 [workspace.package]
@@ -58,3 +58,6 @@ lightning = { git = "https://github.com/amackillop/rust-lightning", rev = "750a7
 lightning-invoice = { git = "https://github.com/amackillop/rust-lightning", rev = "750a731ba5d7806fe85ace8ec41d229d639a535e" }
 # The workspace-hack; outside this workspace cargo looks for it on crates.io (README).
 tender-workspace-hack = { path = "crates/workspace-hack" }
+
+[profile.test.package."*"]
+opt-level = 2

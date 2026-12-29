@@ -210,7 +210,7 @@ impl Wallet {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_tender"));
+        let mut command = Command::new(tender());
         command.env("TENDER_SOCKET", &self.dirs.socket).args(args);
         command
     }
@@ -444,13 +444,26 @@ impl EventStream {
     }
 }
 
-/// The `tenderd` [`TENDERD_VAR`] names, else the one `just e2e` builds beside the CLI.
-fn tenderd() -> PathBuf {
-    std::env::var_os(TENDERD_VAR).map_or_else(
-        || PathBuf::from(env!("CARGO_BIN_EXE_tender")).with_file_name("tenderd"),
-        PathBuf::from,
-    )
+/// The `tender` [`TENDER_VAR`] names, else the one `just e2e` builds.
+fn tender() -> PathBuf {
+    std::env::var_os(TENDER_VAR).map_or_else(|| built("tender"), PathBuf::from)
 }
+
+/// The `tenderd` [`TENDERD_VAR`] names, else the one `just e2e` builds.
+fn tenderd() -> PathBuf {
+    std::env::var_os(TENDERD_VAR).map_or_else(|| built("tenderd"), PathBuf::from)
+}
+
+/// The binary `name` in the target dir's `debug`, beside the `tmp` cargo names to this test:
+/// cargo names no other package's binary to it.
+fn built(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .with_file_name("debug")
+        .join(name)
+}
+
+/// Names the `tender` to run.
+const TENDER_VAR: &str = "TENDER_E2E_TENDER";
 
 /// Names the `tenderd` to run: `just e2e-faults` sets it to its `fault-injection` build.
 const TENDERD_VAR: &str = "TENDER_E2E_TENDERD";

@@ -424,13 +424,14 @@ images:
 
 # The e2e scenarios, each on a regtest network of its own in Docker, `threads` at once; a filter picks some
 e2e filter="" threads="4": images
-    cargo build -q -p tender-daemon
-    cargo test -p tender-cli --test e2e -- --ignored --skip faults:: --test-threads={{quote(threads)}} {{quote(filter)}}
+    cargo build -q -p tender-cli -p tender-daemon
+    cargo test -p tender-e2e --test e2e -- --ignored --skip faults:: --test-threads={{quote(threads)}} {{quote(filter)}}
 
 # Run the scenarios that fail or hold store calls (spec 01, Failure modes) against a tenderd built with fault-injection
 e2e-faults filter="faults::" threads="4": images
+    cargo build -q -p tender-cli
     cargo build -q -p tender-daemon --features fault-injection --target-dir target/faults
-    TENDER_E2E_TENDERD={{quote(justfile_directory() / "target/faults/debug/tenderd")}} cargo test -p tender-cli --test e2e -- --ignored --test-threads={{quote(threads)}} {{quote(filter)}}
+    TENDER_E2E_TENDERD={{quote(justfile_directory() / "target/faults/debug/tenderd")}} cargo test -p tender-e2e --test e2e -- --ignored --test-threads={{quote(threads)}} {{quote(filter)}}
 
 # Remove test networks over 30 minutes old (all of them with `all`) and slots nothing holds
 e2e-clean which="":

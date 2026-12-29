@@ -47,6 +47,8 @@ it with mainnet funds.
 - `tender-api`: the API's wire types, which the daemon and the CLI share.
 - `tender-regtest`: a regtest network in Docker, with an LSP, a payer, and an
   RGS server.
+- `tender-e2e`: the end-to-end scenarios, which run `tender` and `tenderd` on
+  that network.
 
 ## Embedding the library
 

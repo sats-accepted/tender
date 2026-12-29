@@ -2098,20 +2098,16 @@ dependencies = [
 name = "tender-cli"
 version = "0.0.1"
 dependencies = [
- "bitcoin_hashes",
  "clap",
  "getrandom 0.3.4",
  "http-body-util",
  "hyper",
  "hyper-util",
  "ldk-node",
- "rustix 1.1.6",
  "serde",
  "serde_json",
  "tender-api",
  "tender-core",
- "tender-node",
- "tender-regtest",
  "tender-web",
  "tender-workspace-hack",
  "thiserror",
@@ -2152,6 +2148,27 @@ dependencies = [
  "utoipa",
  "utoipa-axum",
  "zeroize",
+]
+
+[[package]]
+name = "tender-e2e"
+version = "0.0.1"
+dependencies = [
+ "bitcoin_hashes",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "ldk-node",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "tender-api",
+ "tender-core",
+ "tender-node",
+ "tender-regtest",
+ "tender-workspace-hack",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]

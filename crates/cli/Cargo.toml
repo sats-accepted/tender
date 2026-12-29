@@ -32,10 +32,5 @@ tender-web = { path = "../web" }
 tender-workspace-hack.workspace = true
 
 [dev-dependencies]
-bitcoin_hashes = "0.14"
-# The same LDK Node as tender-node's, to damage a stopped wallet's store in an e2e scenario.
+# The same LDK Node as tender-node's, for the BOLT 11 invoices of the unit tests.
 ldk-node = { git = "https://github.com/amackillop/ldk-node", rev = "b108638857276ef4688036ab51d0e8ca254156bb", default-features = false, features = ["aws-lc-rs", "chain-esplora", "storage-sqlite-bundled"] }
-rustix = { version = "1", default-features = false, features = ["process", "std"] }
-# Embedded in the e2e scenarios for what no tenderd route serves yet.
-tender-node = { path = "../node" }
-tender-regtest = { path = "../regtest" }

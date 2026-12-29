@@ -251,7 +251,7 @@ footer {
 <header>
 <h1>Tender, explained</h1>
 <p class="lede">Self-custodial Lightning for merchants with one channel to the LSP, one spendable balance, and zero channel management. This page is a visual map; the <a href="../specs/00-overview.md">specs</a> hold the full rules and external evidence.</p>
-<p class="stamp">Checked against the code at <code class="commit" id="checked-against">1a80607</code>. See <a href="../README.md">README.md</a> to build and run the local regtest stack.</p>
+<p class="stamp">Checked against the code at <code class="commit" id="checked-against">3001465</code>. See <a href="../README.md">README.md</a> to build and run the local regtest stack.</p>
 </header>
 
 <nav aria-label="Contents">
@@ -914,7 +914,7 @@ footer {
 <tr><td><a href="../crates/daemon/src/main.rs"><code>crates/daemon</code></a></td><td><code>tenderd</code> Unix-socket HTTP + SSE daemon and CLI configuration</td></tr>
 <tr><td><a href="../crates/cli/src/main.rs"><code>crates/cli</code></a></td><td><code>tender</code> command-line client and <code>tender web</code> launcher</td></tr>
 <tr><td><a href="../crates/web/src/bridge.rs"><code>crates/web</code></a></td><td><code>127.0.0.1</code> signed HTTP bridge and TypeScript web page (<code>crates/web/page/</code>)</td></tr>
-<tr><td><a href="../crates/cli/tests/e2e.rs"><code>crates/cli/tests/e2e.rs</code></a></td><td>End-to-end regtest scenarios (<code>just e2e</code>) and fault-injection recovery (<code>just e2e-faults</code>)</td></tr>
+<tr><td><a href="../crates/e2e/tests/e2e.rs"><code>crates/e2e</code></a></td><td>End-to-end regtest scenarios (<code>just e2e</code>) and fault-injection recovery (<code>just e2e-faults</code>)</td></tr>
 <tr><td><a href="../crates/regtest/src/lib.rs"><code>crates/regtest</code></a></td><td>Docker regtest network harness (<code>bitcoind</code>, <code>esplora</code>, LSP, payer, RGS)</td></tr>
 </tbody>
 </table>

@@ -10,7 +10,7 @@ use ldk_node::lightning::ln::msgs::SocketAddress;
 use ldk_node::logger::LogLevel;
 use tender_core::activity::MaxActivityEntries;
 use tender_core::fee_limit::{MaxLiquidityFee, MaxRoutingFee};
-use tender_core::fee_rate::{MaxOnchainSendFeeRate, MaxSpliceInFeeRate};
+use tender_core::fee_rate::{MaxCloseFeeRate, MaxOnchainSendFeeRate, MaxSpliceInFeeRate};
 use tender_core::network::Network;
 use tender_core::outgoing::StuckSendAfter;
 use tender_core::splice_in::MaxSpliceInFeeShare;
@@ -553,6 +553,10 @@ pub struct Settings {
     pub max_splice_in_fee_rate: MaxSpliceInFeeRate,
     pub max_onchain_send_fee_rate: MaxOnchainSendFeeRate,
     pub max_splice_in_fee_share: MaxSpliceInFeeShare,
+    pub max_close_fee_rate: MaxCloseFeeRate,
+    /// Whether a force-close and its preimage claims may pay over `max_close_fee_rate`
+    /// (defaults to `true`; spec 00, Fee limits).
+    pub allow_close_fee_above_limit: bool,
     pub max_activity_entries: MaxActivityEntries,
     pub stuck_send_after: StuckSendAfter,
 }
@@ -603,6 +607,12 @@ impl fmt::Display for Settings {
                 ", max splice-in fee share {}",
                 self.max_splice_in_fee_share
             )?;
+        }
+        if self.max_close_fee_rate != MaxCloseFeeRate::default() {
+            write!(f, ", max close fee rate {}", self.max_close_fee_rate)?;
+        }
+        if !self.allow_close_fee_above_limit {
+            f.write_str(", no close fee above the limit")?;
         }
         if self.max_activity_entries != MaxActivityEntries::default() {
             write!(f, ", max activity entries {}", self.max_activity_entries)?;
@@ -807,6 +817,8 @@ mod tests {
             max_splice_in_fee_rate: MaxSpliceInFeeRate::default(),
             max_onchain_send_fee_rate: MaxOnchainSendFeeRate::default(),
             max_splice_in_fee_share: MaxSpliceInFeeShare::default(),
+            max_close_fee_rate: MaxCloseFeeRate::default(),
+            allow_close_fee_above_limit: true,
             max_activity_entries: MaxActivityEntries::default(),
             stuck_send_after: StuckSendAfter::default(),
         };
@@ -823,6 +835,7 @@ mod tests {
         assert!(!shown.contains("max splice-in fee rate"), "{shown}");
         assert!(!shown.contains("max on-chain send fee rate"), "{shown}");
         assert!(!shown.contains("max splice-in fee share"), "{shown}");
+        assert!(!shown.contains("close fee"), "{shown}");
         assert!(!shown.contains("max activity entries"), "{shown}");
         assert!(!shown.contains("sends stuck"), "{shown}");
         let with_facade = Settings {
@@ -832,6 +845,8 @@ mod tests {
             max_splice_in_fee_rate: "10".parse().unwrap(),
             max_onchain_send_fee_rate: "8".parse().unwrap(),
             max_splice_in_fee_share: "20".parse().unwrap(),
+            max_close_fee_rate: "40".parse().unwrap(),
+            allow_close_fee_above_limit: false,
             max_activity_entries: MaxActivityEntries::new(500).unwrap(),
             stuck_send_after: StuckSendAfter(Duration::from_secs(90)),
             ..settings
@@ -845,7 +860,8 @@ mod tests {
         assert!(
             with_facade.to_string().ends_with(
                 ", max splice-in fee rate 10 sat/vB, max on-chain send fee rate 8 sat/vB, max \
-                 splice-in fee share 20%, max activity entries 500 entries, sends stuck \
+                 splice-in fee share 20%, max close fee rate 40 sat/vB, no close fee above the \
+                 limit, max activity entries 500 entries, sends stuck \
                  after 90 s"
             ),
             "{with_facade}"

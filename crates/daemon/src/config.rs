@@ -5,15 +5,15 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use clap::{Args, FromArgMatches, Subcommand};
+use clap::{ArgAction, Args, FromArgMatches, Subcommand};
 use tender_api::default_socket;
 use tender_core::amount::{Msat, Ppm};
 use tender_core::fee_limit::{MaxLiquidityFee, MaxRoutingFee};
 use tender_core::network::Network;
 use tender_node::{
-    DataDir, EsploraLimits, EsploraUrl, LogSink, Lsp, MaxOnchainSendFeeRate, MaxSpliceInFeeRate,
-    MaxSpliceInFeeShare, NetworkDir, NetworkGraphCapacity, OnchainSyncInterval, PublicKey, RgsUrl,
-    Settings, SocketAddress, StuckSendAfter, ToSelfDelay,
+    DataDir, EsploraLimits, EsploraUrl, LogSink, Lsp, MaxCloseFeeRate, MaxOnchainSendFeeRate,
+    MaxSpliceInFeeRate, MaxSpliceInFeeShare, NetworkDir, NetworkGraphCapacity, OnchainSyncInterval,
+    PublicKey, RgsUrl, Settings, SocketAddress, StuckSendAfter, ToSelfDelay,
 };
 
 use crate::socket::{SocketPath, SocketPathError};
@@ -159,6 +159,18 @@ pub struct Config {
     /// [default: 30]
     #[arg(long, env = "TENDER_MAX_SPLICE_IN_FEE_PERCENT")]
     max_splice_in_fee_percent: Option<MaxSpliceInFeeShare>,
+    /// The highest fee rate the wallet's own force-close and its claims pay, in whole sat/vB
+    /// [default: 25]
+    #[arg(long, env = "TENDER_MAX_CLOSE_FEE_RATE_SAT_PER_VB")]
+    max_close_fee_rate_sat_per_vb: Option<MaxCloseFeeRate>,
+    /// Hold a force-close and its claims to --max-close-fee-rate-sat-per-vb even when HTLCs to the
+    /// wallet are at stake; the variable takes true or false
+    #[arg(
+        long = "no-close-fee-above-limit",
+        env = "TENDER_ALLOW_CLOSE_FEE_ABOVE_LIMIT",
+        action = ArgAction::SetFalse
+    )]
+    allow_close_fee_above_limit: bool,
     /// Seconds a send may be in flight before the balance shows it as `outgoing` [default: 60]
     #[arg(long, env = "TENDER_STUCK_SEND_AFTER_SECS")]
     stuck_send_after_secs: Option<u64>,
@@ -249,6 +261,8 @@ impl Config {
                     .max_onchain_send_fee_rate_sat_per_vb
                     .unwrap_or_default(),
                 max_splice_in_fee_share: self.max_splice_in_fee_percent.unwrap_or_default(),
+                max_close_fee_rate: self.max_close_fee_rate_sat_per_vb.unwrap_or_default(),
+                allow_close_fee_above_limit: self.allow_close_fee_above_limit,
                 max_activity_entries: tender_node::MaxActivityEntries::default(),
                 stuck_send_after: self
                     .stuck_send_after_secs
@@ -318,6 +332,8 @@ mod tests {
             "--max-splice-in-fee-rate-sat-per-vb=12",
             "--max-onchain-send-fee-rate-sat-per-vb=9",
             "--max-splice-in-fee-percent=15",
+            "--max-close-fee-rate-sat-per-vb=40",
+            "--no-close-fee-above-limit",
             "--stuck-send-after-secs=90",
             "--graph-capacity-nodes=1000",
             "--graph-capacity-channels=4000",
@@ -353,6 +369,8 @@ mod tests {
                 max_splice_in_fee_rate: "12".parse().unwrap(),
                 max_onchain_send_fee_rate: "9".parse().unwrap(),
                 max_splice_in_fee_share: "15".parse().unwrap(),
+                max_close_fee_rate: "40".parse().unwrap(),
+                allow_close_fee_above_limit: false,
                 max_activity_entries: tender_node::MaxActivityEntries::default(),
                 stuck_send_after: StuckSendAfter(Duration::from_secs(90)),
             }
@@ -648,6 +666,122 @@ mod tests {
                 "{flag}"
             );
         }
+    }
+
+    const LIMIT_VAR: &str = "TENDER_MAX_CLOSE_FEE_RATE_SAT_PER_VB";
+    const ALLOW_VAR: &str = "TENDER_ALLOW_CLOSE_FEE_ABOVE_LIMIT";
+    const CHILD_FLAGS: &str = "TENDERD_TEST_FLAGS";
+
+    fn close_fee_settings(flags: &[&str]) -> Result<(String, bool), ErrorKind> {
+        let mut args = required();
+        args.extend(flags.iter().map(ToString::to_string));
+        args.push("--socket=/run/tenderd.sock".to_string());
+        let config = parsed(&args.iter().map(String::as_str).collect::<Vec<_>>())
+            .map_err(|error| error.kind())?;
+        let settings = config.daemon(None).unwrap().settings;
+        Ok((
+            settings.max_close_fee_rate.to_string(),
+            settings.allow_close_fee_above_limit,
+        ))
+    }
+
+    #[test]
+    #[ignore = "run by close_fee_settings_under in a process of its own"]
+    fn print_close_fee_settings() {
+        use std::io::Write;
+
+        let flags = std::env::var(CHILD_FLAGS).unwrap_or_default();
+        let flags: Vec<&str> = flags.split_whitespace().collect();
+        let settings = close_fee_settings(&flags);
+        writeln!(std::io::stdout(), "close fee: {settings:?}").unwrap();
+    }
+
+    /// `close_fee_settings` as a process with `vars` set reads it, since setting a variable in this
+    /// one needs `unsafe`.
+    fn close_fee_settings_under(vars: &[(&str, &str)], flags: &str) -> String {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "config::tests::print_close_fee_settings"])
+            .args(["--ignored", "--nocapture"])
+            .env_remove(LIMIT_VAR)
+            .env_remove(ALLOW_VAR)
+            .envs(vars.iter().copied())
+            .env(CHILD_FLAGS, flags)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            output.status.success(),
+            "child failed: stdout={stdout:?} stderr={stderr:?}"
+        );
+        let (_, shown) = stdout.split_once("close fee: ").expect(&stdout);
+        shown.lines().next().unwrap().to_string()
+    }
+
+    #[test]
+    fn close_fee_flags_default_to_25_sat_per_vb_and_the_exception_on() {
+        assert_eq!(close_fee_settings(&[]), Ok(("25 sat/vB".to_string(), true)));
+        assert_eq!(
+            close_fee_settings(&[
+                "--max-close-fee-rate-sat-per-vb=40",
+                "--no-close-fee-above-limit"
+            ]),
+            Ok(("40 sat/vB".to_string(), false))
+        );
+        for flag in [
+            "--max-close-fee-rate-sat-per-vb=0",
+            "--max-close-fee-rate-sat-per-vb=1.5",
+        ] {
+            assert_eq!(
+                close_fee_settings(&[flag]),
+                Err(ErrorKind::ValueValidation),
+                "{flag}"
+            );
+        }
+        assert_eq!(
+            close_fee_settings(&["--no-close-fee-above-limit=true"]),
+            Err(ErrorKind::TooManyValues)
+        );
+    }
+
+    #[test]
+    fn close_fee_variables_set_the_limit_and_the_exception() {
+        assert_eq!(
+            close_fee_settings_under(&[(LIMIT_VAR, "40"), (ALLOW_VAR, "false")], ""),
+            r#"Ok(("40 sat/vB", false))"#
+        );
+        assert_eq!(
+            close_fee_settings_under(&[(ALLOW_VAR, "true")], ""),
+            r#"Ok(("25 sat/vB", true))"#
+        );
+    }
+
+    #[test]
+    fn an_invalid_close_fee_variable_is_refused() {
+        for (vars, kind) in [
+            ((LIMIT_VAR, "0"), "ValueValidation"),
+            ((LIMIT_VAR, "1.5"), "ValueValidation"),
+            ((ALLOW_VAR, ""), "InvalidValue"),
+            ((ALLOW_VAR, "0"), "InvalidValue"),
+            ((ALLOW_VAR, "no"), "InvalidValue"),
+        ] {
+            assert_eq!(
+                close_fee_settings_under(&[vars], ""),
+                format!("Err({kind})"),
+                "{vars:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_close_fee_flag_overrides_its_variable() {
+        assert_eq!(
+            close_fee_settings_under(
+                &[(LIMIT_VAR, "40"), (ALLOW_VAR, "true")],
+                "--max-close-fee-rate-sat-per-vb=50 --no-close-fee-above-limit",
+            ),
+            r#"Ok(("50 sat/vB", false))"#
+        );
     }
 
     #[test]

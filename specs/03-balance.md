@@ -284,8 +284,8 @@ state transitions and error semantics.
   - a send over the limit is refused, naming the estimate and the limit;
   - a splice-in over the limit is held and reported, naming both, and decided
     again on the next trigger.
-- There are two limits, one for each kind of rate the wallet chooses (spec 00,
-  Fee limits):
+- A splice and a send each have a limit on the rate the wallet chooses (spec
+  00, Fee limits):
   - a splice-in's defaults to 25 sat/vB, and the daemon's
     `--max-splice-in-fee-rate-sat-per-vb` overrides it;
   - a send's, when it names no rate, defaults to 15 sat/vB, and the daemon's
@@ -303,6 +303,10 @@ state transitions and error semantics.
   its limit only waits, and at 25 sat/vB a single-coin splice-in costs about
   5,500 sat. That limit is also the splice-in's absolute bound, in place of
   lightning-kmp's 2,000 sat cap.
+- The wallet's force-close and its claims have a third limit,
+  `MaxCloseFeeRate`, 25 sat/vB by default, with `allow_close_fee_above_limit`,
+  on by default. A fee over it is not refused or held. Spec 00, Fee limits,
+  says what the wallet pays instead.
 - The daemon refuses to start when the removed
   `--max-onchain-fee-rate-sat-per-vb` or
   `TENDER_MAX_ONCHAIN_FEE_RATE_SAT_PER_VB` is set, naming both replacements.
@@ -1070,7 +1074,7 @@ earlier can already read the deposit and raise its `splice_in_held` or
 | The daemon restarts while a locked splice is evicted that way | The coins stay locked across the restart, because the splice's round is on record as their owner until it is 6 blocks deep (External evidence). `uncounted` stays falsely true as above. After a lost record `tenderd` also warns, falsely, that the coins are held | The wallet's, in the channel |
 | A store write of the wallet's lock owners, of the locks an owner change moved, or of the wallet's pending changes before a retirement fails or is abandoned (known limitation) | LDK Node stops itself, as it does for a payment write whose outcome is unknown: after it no lock moves, no coin selection starts, and a selection that was running keeps its locks, since the write may have landed. The next start reads the owners again. A store fault that persists stops every start | The wallet's. Each coin keeps the lock the last completed write gave it |
 | A store read of the lock-owner record or of its marker fails at start | The node does not start. The build fails with `BuildError::ReadFailed`, nothing is written and every lock stays. A supervisor's restart tries again, and a store fault that persists stops every start (External evidence) | The wallet's, on chain, and in the channel |
-| The lock-owner record is lost: deleted beside its marker, damaged, or holding an `Owner` variant the running revision does not know, as after a rollback (known limitation) | LDK Node rebuilds it from the locks, each locked coin held for a reason unknown, and splices work again from that start. The rounds LDK lists get their coins back and can be signed, as can their fee bumps. `tenderd` warns at each start while this applies, saying at the rebuild why the record was lost, and `uncounted` is true while a held coin is unspent. A held coin is unlocked only once a transaction spending it is 6 blocks deep, which for some never happens: a reservation or negotiation the restart dropped (the likeliest), a round signed and then abandoned, a live round abandoned after the rebuild, a coin of a replaced round that the promoted one does not spend, a round of a closed channel that never confirms, a promoted round that never confirms, a failed channel open, or a lock whose owner was never written. A coin held for good stays held through later rollbacks. A force-close that needs fees can still spend a held coin (External evidence) | The wallet's, on chain. For a coin a promoted splice spends, the funds are in the channel. Spending a held coin from the seed while a signed round can still confirm can invalidate the channel's funding |
+| The lock-owner record is lost: deleted beside its marker, damaged, or holding an `Owner` variant the running revision does not know, as after a rollback (known limitation) | LDK Node rebuilds it from the locks, each locked coin held for a reason unknown, and splices work again from that start. The rounds LDK lists get their coins back and can be signed, as can their fee bumps. `tenderd` warns at each start while this applies, saying at the rebuild why the record was lost, and `uncounted` is true while a held coin is unspent. A held coin is unlocked only once a transaction spending it is 6 blocks deep, which for some never happens: a reservation or negotiation the restart dropped (the likeliest), a round signed and then abandoned, a live round abandoned after the rebuild, a coin of a replaced round that the promoted one does not spend, a round of a closed channel that never confirms, a promoted round that never confirms, a failed channel open, or a lock whose owner was never written. A coin held for good stays held through later rollbacks. A force-close does not spend a held coin to pay its fees (spec 00, Zero confirmations, and whose trust it is) | The wallet's, on chain. For a coin a promoted splice spends, the funds are in the channel. Spending a held coin from the seed while a signed round can still confirm can invalidate the channel's funding |
 | The lock-owner record and its marker are both gone, or the record decodes but does not cover the locks: an older version that keeps no record ran on the store and locked coins in between, or damage changed an outpoint and nothing else (known limitation) | Nothing detects either. The start can free the coin of a promoted splice that has yet to confirm, so that another spend of it can invalidate the channel's funding (External evidence) | The channel's funds, both sides' balances, are at risk if the coin is spent again |
 | The LSP's LDK Node, on a revision with the lock-owner record, stops cleanly while its LSPS2 buy loop or its broadcast loop is inside any armed write: the lock owners or the locks an owner change moved, for a splice it serves or a channel open it broadcasts (LSP-side, and unreachable for the wallet, which does not serve buys or open channels) | The stop drops the write mid-flight, so the node records an unknown outcome and fail-stops. That `Node` object cannot start again (External evidence). The store is left as a crash at that point leaves it, and a rebuild, which every process start is, recovers. The wallet's own node reaches the same end only through a write slower than its stop waits (5 s for owner retirement, 30 s for the event handler; External evidence), so `tenderd` exits 74 instead of 0 and the restart recovers | The LSP's, on chain, locked as the last completed write left them |
 | A sync drops the parent of a coin the wallet signed into a splice from its view between the signing and its record, or before a start adopts the splice | The record takes every coin LDK Node signed, whatever the view says, so the coin stays locked until the splice or a conflicting spend is 6 blocks deep (External evidence) | The wallet's, in the channel once the splice locks |
@@ -1164,6 +1168,9 @@ earlier can already read the deposit and raise its `splice_in_held` or
     - pending splices on `ChannelDetails`;
     - a query (`has_open_bump_claims`) for whether any closed channel has an
       open anchor or HTLC claim worth funding from the on-chain wallet;
+    - a setting (`Builder::set_close_bump_config` with `CloseBumpConfig`) that
+      limits the rate of the wallet's force-close and claims, with the
+      exception for payments to the wallet (spec 00, Fee limits);
     - tracking external splice-outs' confirmation status, conflicts and reorgs
       across later splices and channel closes;
     - a query for the rounds of the splice-outs made under given
@@ -1588,8 +1595,10 @@ Checked 2026-12-25 at pinned fork `a56fe9d` (paths under `src/`).
   (`resolve_read`, `:885`; `Node::input_owners_report`, `lib.rs:1124`,
   `InputOwners::held`, `input_owners.rs:189`); both record and marker missing
   falls back to `plan_sweep` (`:675`), which can unlock an unconfirmed promoted
-  splice's coin (inference). Force-close fee coin selection may spend locked
-  confirmed coins (`wallet/mod.rs:4381-4393`).
+  splice's coin (inference). Force-close and HTLC bump coin selection excludes
+  `Open`, `Unattributed`, promoted `Round`, and other-channel `Round` locks via
+  `InputOwners::signed_or_unattributed_locked_outpoints` (`input_owners.rs:185-199`,
+  `wallet/close_bump/mod.rs:570-572, 900`; spec 00, External evidence).
 - **Monitors, sweeper, and Lightning payment retries.**
   `ChainMonitor::new_async_beta` runs deferred (`builder.rs:2356`).
   `SpendableOutputs` forwards outputs to the sweeper except those already

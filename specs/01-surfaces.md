@@ -290,6 +290,13 @@ detection.
   library's default. A splice-in, which has no request to carry a rate, has a
   limit of its own, likewise the daemon's or the library's (spec 03, Fee
   rate). The daemon can start without any fee limit configured.
+- A force-close has no request either. Its fee-rate limit is
+  `--max-close-fee-rate-sat-per-vb` or
+  `TENDER_MAX_CLOSE_FEE_RATE_SAT_PER_VB`, 25 sat/vB by default.
+  `--no-close-fee-above-limit` or `TENDER_ALLOW_CLOSE_FEE_ABOVE_LIMIT=false`
+  keeps a close within that limit even when payments to the wallet are at
+  stake (spec 00, Fee limits). The variable takes `true` or `false`, and the
+  flag wins over it.
 - An error is a Problem Details object (RFC 9457), `application/problem+json`.
   `type` is a path under `/problems/`, one per failure mode (External
   evidence). `title` summarises it. `detail` says what happened and what would
@@ -975,10 +982,11 @@ The daemon's configuration names the network, the store backend (SQLite or VSS,
 spec 04), its data dir, and the VSS endpoint when using VSS, the chain source,
 the LSP, overrides of LDK's room for a new network graph, of the on-chain
 wallet's sync interval and of the defaults of the liquidity-fee, routing-fee
-and on-chain fee-rate limits and of the splice-in fee share, and the API
-socket's path. It comes from flags, and an environment variable can set each
-one instead. The daemon does not read a configuration file. A service manager
-can set flags or variables, and each value parses into the library's own type.
+and on-chain fee-rate limits, of the close fee-rate limit and its exception,
+and of the splice-in fee share, and the API socket's path. It comes from flags,
+and an environment variable can set each one instead. The daemon does not read
+a configuration file. A service manager can set flags or variables, and each
+value parses into the library's own type.
 The network has no default: a wallet runs on the network it is told to, and
 `init`, `restore` and `show-seed` take it too (spec 02). The socket's path
 defaults to `tender/<network>/tenderd.sock` under `XDG_RUNTIME_DIR`, a

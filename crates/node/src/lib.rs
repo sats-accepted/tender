@@ -72,7 +72,7 @@ pub use ldk_node::{
     BuildError, FailStop, FailStopCause, FailStopOperation, FailStopRecord, NodeError, bip39,
     bitcoin, io,
 };
-use ldk_node::{Builder, ChannelDetails, Node};
+use ldk_node::{Builder, ChannelDetails, CloseBumpConfig, Node};
 pub use lock::LockError;
 pub use locks::{HeldCoin, LockReport, LockReportError, LostLockRecord};
 pub use mnemonic::{
@@ -117,8 +117,8 @@ pub use tender_core::cursor::{ActivityCursor, CursorError, InvoiceCursor};
 pub use tender_core::error::ErrorKind;
 pub use tender_core::fee_limit::{MaxLiquidityFee, MaxRoutingFee};
 pub use tender_core::fee_rate::{
-    FeeRate, MaxOnchainSendFeeRate, MaxSpliceInFeeRate, NotSatPerVb, ResolvedRate, SatPerVb,
-    SatPerVbZero,
+    FeeRate, MaxCloseFeeRate, MaxOnchainSendFeeRate, MaxSpliceInFeeRate, NotSatPerVb, ResolvedRate,
+    SatPerVb, SatPerVbZero,
 };
 pub use tender_core::invoice::{DEFAULT_EXPIRY_SECS, Paid, address_qr, receive_qr};
 pub use tender_core::network::{Network, NotNetwork};
@@ -308,6 +308,15 @@ fn config(settings: &Settings, storage_dir_path: Option<&NetworkDir>) -> Config 
             enable_zero_fee_commitments: true,
         },
         ..Config::default()
+    }
+}
+
+/// Spec 00, Fee limits: the limit on what the wallet's force-close and its claims pay.
+fn close_bump_config(settings: &Settings) -> CloseBumpConfig {
+    let limit = FeeRate::from(settings.max_close_fee_rate).sat_per_kwu();
+    CloseBumpConfig {
+        max_fee_rate_sat_per_kwu: Some(u32::try_from(limit).unwrap_or(u32::MAX)),
+        allow_above_limit_for_claimed_htlcs: settings.allow_close_fee_above_limit,
     }
 }
 
@@ -610,6 +619,7 @@ fn build_and_start<S: PaginatedKVStore + Send + Sync + 'static>(
     let mut builder = Builder::from_config(config(settings, storage_dir_path));
     builder.set_runtime(runtime.clone()).map_err(refused)?;
     builder.set_fail_stop_handler(fail_stop);
+    builder.set_close_bump_config(close_bump_config(settings));
     match &settings.log {
         LogSink::Facade => {
             builder.set_log_facade_logger();
@@ -1144,6 +1154,8 @@ mod tests {
             max_splice_in_fee_rate: MaxSpliceInFeeRate::default(),
             max_onchain_send_fee_rate: MaxOnchainSendFeeRate::default(),
             max_splice_in_fee_share: MaxSpliceInFeeShare::default(),
+            max_close_fee_rate: MaxCloseFeeRate::default(),
+            allow_close_fee_above_limit: true,
             max_activity_entries: MaxActivityEntries::default(),
             stuck_send_after: StuckSendAfter::default(),
         }
@@ -1157,6 +1169,42 @@ mod tests {
             ..settings()
         };
         assert_eq!(config(&custom, None).our_to_self_delay, Some(288));
+    }
+
+    #[test]
+    fn a_close_is_limited_to_25_sat_per_vb_with_the_claimed_htlc_exception_on_by_default() {
+        assert_eq!(
+            close_bump_config(&settings()),
+            CloseBumpConfig {
+                max_fee_rate_sat_per_kwu: Some(6_250),
+                allow_above_limit_for_claimed_htlcs: true,
+            }
+        );
+    }
+
+    #[test]
+    fn the_close_fee_limit_reaches_ldk_node_in_sat_per_kwu_saturated_to_32_bits() {
+        for (sat_per_vb, sat_per_kwu) in [
+            ("1", 253),
+            ("40", 10_000),
+            ("17179869", 4_294_967_250),
+            ("17179870", u32::MAX),
+            ("18446744073709551615", u32::MAX),
+        ] {
+            let custom = Settings {
+                max_close_fee_rate: sat_per_vb.parse().unwrap(),
+                allow_close_fee_above_limit: false,
+                ..settings()
+            };
+            assert_eq!(
+                close_bump_config(&custom),
+                CloseBumpConfig {
+                    max_fee_rate_sat_per_kwu: Some(sat_per_kwu),
+                    allow_above_limit_for_claimed_htlcs: false,
+                },
+                "{sat_per_vb} sat/vB"
+            );
+        }
     }
 
     #[test]

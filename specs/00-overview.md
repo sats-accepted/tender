@@ -159,10 +159,13 @@ LSP's node, it is reopened by rbitcoin 1.0.
   selects them until the splice confirms or is abandoned. No other open,
   splice or on-chain send may spend a reserved coin, and the reservation
   survives a restart. A coin spent twice by accident does the same damage as
-  one spent twice on purpose (Failure modes). The one exception is the
-  wallet's own force-close. It may spend a coin reserved for its splice until
-  that splice's transaction is broadcast, because a close does not wait for a
-  splice still being negotiated (External evidence).
+  one spent twice on purpose (Failure modes). The exception is the wallet's
+  own force-close. To pay its fee, it may spend a coin reserved for a splice
+  that is not yet signed. It may also spend a coin of a signed splice round
+  that has not locked and that spends the closing channel's funding output,
+  because the close's commitment already conflicts with that round. It may not
+  spend a coin of an open, of a locked round, of a round on another channel,
+  or a coin held for a reason unknown (External evidence).
 
 ### What the defaults trust
 
@@ -213,13 +216,13 @@ questions).
   (spec 03), and does not keep any as a fee reserve. Without them, it relies
   on the LSP to get a force-close confirmed, the same trust Phoenix users
   place in their LSP.
-- When the wallet closes the channel itself, any confirmed coins it has pay
-  for the child, and it broadcasts the commitment and the child together. With
-  too few, it broadcasts neither, so nobody else can see the commitment and
-  pay for it. It keeps trying while it runs, across restarts too, so a deposit
-  made later gets the close out once it has confirmed, the wallet has synced
-  it, and it covers LDK's target rate as it has risen by then (External
-  evidence).
+- When the wallet closes the channel itself, its confirmed coins pay for the
+  child, and it broadcasts the commitment and the child together. With too few
+  coins for the target rate, it pays the highest rate they allow, down to 253
+  sat/kWu (Fee limits). With too few for that rate, it broadcasts neither, so
+  nobody else can see the commitment and pay for it. It keeps trying while it
+  runs, across restarts too, so a deposit made later gets the close out once it
+  has confirmed and the wallet has synced it (External evidence).
 
 ### One balance
 
@@ -244,19 +247,39 @@ questions).
   or an on-chain send. A fee over its limit is refused, never paid silently.
   The refusal names the limit, and also the quote if there is one. An on-chain
   send may name its own fee rate instead (spec 03, Fee rate).
-- The fees of the wallet's own force-close and of its claims on that close's
-  payments are the exception. They are bounded only by the coins the wallet
-  has on chain and by LDK's target rate. The target starts at the fee
-  estimate, rises while the close is unconfirmed until it is 5 times the
-  estimate, and never falls when the estimate does (External evidence, Open
-  questions).
+- The wallet's own force-close and its claims on that close's payments have a
+  limit of their own, 25 sat/vB by default
+  (`--max-close-fee-rate-sat-per-vb`). Nobody can refuse these fees and try
+  later, so a fee over the limit is not refused. The wallet pays the limit
+  instead. These fees are bounded as follows (External evidence):
+  - The target is LDK Node's 6-block estimate for a close with pending HTLCs
+    and for a claim that uses a preimage, and its 12-block estimate otherwise.
+    The wallet never pays over 4 times that estimate.
+  - A claim never pays more than the value of the payments it claims allows.
+  - With `allow_close_fee_above_limit` on, which is the default, claimed
+    inbound payments can raise the limit. Both the close and a claim that uses
+    a preimage may then pay up to their share, by weight, of the claimed value,
+    within 4 times the estimate (a preimage claim is still bounded by its
+    weight share even below the limit). `--no-close-fee-above-limit` turns this
+    off.
+  - A claim that only reclaims a timed-out payment always stays within the
+    limit.
+  - While a transaction is unconfirmed, each new block raises its rate by a
+    quarter, and by 1 sat/vB at least, within the bounds above. A replacement
+    also pays what BIP 125 requires over the transaction it replaces. When it
+    cannot, the wallet broadcasts the earlier transaction again, unchanged.
+  - A replacement may spend the coin that the pending transaction spends, so
+    a wallet with one coin can still raise the fee.
+  - With too few coins for the target, the close pays the highest rate the
+    coins allow. It first tries to keep change for the claims on payments to the
+    wallet, if the rate left is still at least the 144-block estimate.
 - Each limit has a default in the library, and the user can override it. No
   limit has to be set. A default lets ordinary payments through and refuses a
   quote far above what the market charges. Each value below names its source,
   and a limit that another spec owns gives its default there. The defaults for
-  the two on-chain fee rates and the splice-in fee share are in spec 03.
-- The on-chain fee rate has two limits, because only one of the two has a user
-  waiting. An automatic splice-in is bounded at 25 sat/vB
+  the splice-in and send fee rates and the splice-in fee share are in spec 03.
+- A splice and a send have separate on-chain fee-rate limits, because only one
+  of the two has a user waiting. An automatic splice-in is bounded at 25 sat/vB
   (`--max-splice-in-fee-rate-sat-per-vb`), so that deposits are not held up by
   ordinary rises in fees. A send that names no rate is bounded at 15 sat/vB
   (`--max-onchain-send-fee-rate-sat-per-vb`), since its user can name a higher
@@ -340,9 +363,13 @@ daemon does not register a webhook.
 | Failure | What the user sees | Who holds the funds |
 |---|---|---|
 | LSP offline, no payments pending | Cannot send or receive. The balance is still shown | The wallet's. Nothing is at risk while it waits, and nothing closes the channel |
-| LSP goes silent after the wallet revealed the preimage of a payment it received | The payment shows as received but the channel stops updating | At risk: the LSP can wait for the payment's expiry and claim it on chain. To claim it first the wallet has to be running, with confirmed coins it has synced that cover both its commitment and its claim at LDK's target rate (Open questions) |
-| The wallet closes the channel with too few confirmed coins for the child at LDK's target rate | The close waits, though the coins might pay a lower rate. A large enough deposit gets it out once it confirms | The wallet's, but for a payment it has claimed that expires first, as in the row above |
-| The wallet closes the channel while fees are high, or its close stays unconfirmed for many blocks | The close and its claims confirm at LDK's target rate, up to 5 times the estimate, whatever the on-chain fee-rate limits | The wallet's, less a fee that can take every coin it has on chain. The channel's balance does not pay any of it |
+| LSP goes silent after the wallet revealed the preimage of a payment it received | The payment shows as received but the channel stops updating | At risk: the LSP can wait for the payment's expiry and claim it on chain. To claim it first the wallet has to be running, with confirmed coins it has synced that cover both its commitment and its claim (Open questions) |
+| The wallet closes the channel with too few confirmed coins for the target rate | The close goes out at the highest rate the coins allow. With too few for 253 sat/kWu it waits, and a deposit gets it out once it confirms | The wallet's, but for a payment it has claimed that expires first, as in the row above |
+| The wallet closes the channel while fees are high, or its close stays unconfirmed for many blocks | The close and its claims raise their rate up to the limits of Fee limits, then wait | The wallet's, less the fees. The channel's balance does not pay the close's fee |
+| The mempool minimum is above what Fee limits allows for the close | The chain source refuses the close (inference), which the wallet broadcasts again until the minimum falls or the user raises the limit and restarts | The wallet's, but for a payment it has claimed that expires first |
+| Another transaction that spends the same output pays a higher total fee, such as the LSP's commitment with a child of its own | The chain source refuses the wallet's package (inference from BIP 125 rules 3 and 4). The other transaction confirms, or the wallet's does once the other leaves the mempool | The wallet's. It claims its payments from whichever commitment confirms |
+| A force-close holds claimed payments to the wallet, fees are above the limit, and `allow_close_fee_above_limit` is on | The close and the claims pay above the limit, within the bounds of Fee limits | The wallet's, less the fees |
+| As above, with `allow_close_fee_above_limit` off | The close and the claims stay at the limit and may not confirm before the payments expire | The wallet's, but for the payments that expire first, which the LSP can then claim |
 | The LSP goes silent and so does the chain source its operator runs: it drops the wallet's close, hides new blocks or inflates the fee estimates | The close stays unconfirmed however many coins the wallet has, or pays far more than it needs to | The wallet's, but for a payment it has claimed that expires first, which the LSP can then claim. A chain source of the user's own avoids it (What the defaults trust) |
 | The wallet starts on a stale store (a rolled-back server or a restored backup, spec 06) that holds a sent payment at least 3 blocks past its expiry, or a received one it has claimed that expires within 36 blocks or has expired | The wallet closes the channel on a revoked commitment, and broadcasts it at once if it has confirmed coins. With none, the close is saved, across restarts, and goes out if a deposit confirms while the channel's funding is still unspent. An honest LSP the wallet reaches closes on its latest state, and once that confirms a deposit sends nothing, so with no coins at the start the loss takes an LSP that is unreachable, holds its close back or cannot get it confirmed (External evidence) | The LSP can claim the whole channel balance once the revoked commitment confirms. If the LSP's close confirms instead, the wallet is paid its balance |
 | The wallet starts on a stale store, such as when it restarts after halting on the LSP's proof that it is stale (spec 06), after the LSP has closed the channel and before the wallet has seen that close confirm | The LSP no longer knows the channel and answers the wallet's `channel_reestablish` with an invalid one, on which the wallet closes on its own revoked commitment, sent or saved as in the row above. No payment need be near its expiry. A host never starts from an old copy, and after such a halt does not start a wallet with coins on chain until the LSP's close has confirmed (spec 06, External evidence) | The LSP can claim the whole channel balance once the revoked commitment confirms. If the LSP's close confirms instead, the wallet is paid its balance |
@@ -806,7 +833,8 @@ checked on the date in External evidence.
     (`chain/package.rs:1592-1622`). LDK Node caps estimates at 2,000 sat/vB
     (`src/fee_estimator.rs:17-22`), so the target can reach 10,000 sat/vB.
     Inference: the target rises even while the wallet has no coins and nothing
-    is broadcast.
+    is broadcast. The wallet's fork replaces this target with its own rate
+    (LDK Node and LDK Server, Close and claim fee planner).
   - LDK Node drops `BumpTransactionEvent::ChannelClose` for peers in
     `trusted_peers_no_reserve` (`src/event.rs:3741-3757`, `ldk-node#1219`).
     For other peers it spends any confirmed unspent coin, including locked
@@ -816,8 +844,10 @@ checked on the date in External evidence.
     (`AnchorChannelsConfig::default()`, `src/config.rs:551, 569-587, 609`,
     `src/lib.rs:3870-3901` at `5bad9b7`; `ldk-server#322`). Inference: an
     empty `trusted_peers_no_reserve` and `per_channel_reserve_sats = 0` hold
-    no reserve while still broadcasting closes. Because BDK marks a coin spent
-    once a synced transaction spends it (confirmed or not; `bdk` `1028b3f`,
+    no reserve while still broadcasting closes. The wallet's fork selects
+    close and claim coins itself (LDK Node and LDK Server, Close and claim fee
+    planner). Upstream, because BDK marks a coin spent once a synced
+    transaction spends it (confirmed or not; `bdk` `1028b3f`,
     `crates/chain/src/tx_graph.rs:1275-1285`), a wallet with only one
     confirmed coin cannot fee-bump or re-broadcast its close once it syncs the
     child (inference).
@@ -897,6 +927,26 @@ checked on the date in External evidence.
     contributes to, while non-client channels keep LDK's default 6
     (`docs/configuration.md:274-278`). Drops `[electrum]` and refuses it at
     load (`config.rs:766, 1080-1230`).
+- **Close and claim fee planner** (checked 2026-12-29 at `b108638`):
+  - `Builder::set_close_bump_config` takes `CloseBumpConfig
+    { max_fee_rate_sat_per_kwu: Option<u32>,
+    allow_above_limit_for_claimed_htlcs: bool }`, by default `None` and `true`
+    (`src/builder.rs`, `src/wallet/close_bump/planner.rs`). A limit under 253
+    sat/kWu is raised to 253.
+  - Its estimates are `UrgentOnChainSweep` (6 blocks), `OutputSpendingFee`
+    (12) and `ChannelCloseMinimum` (144) (`src/wallet/close_bump/mod.rs`,
+    `src/fee_estimator.rs`).
+  - `plan_channel_close` and `plan_htlc_resolution` apply the ceilings, the 25%
+    step, the BIP 125 floors and the low-coin fallback that Fee limits
+    describes. A timeout claim waits while it would take coins that a preimage
+    claim needs. A later preimage claim waits for an earlier one in the same
+    way until it is 12 blocks from expiry (`planner.rs`).
+  - A keyed-anchor close with no affordable coin broadcasts the commitment
+    alone. A zero-fee commitment waits (`planner.rs`).
+  - Coin selection excludes the locks of opens, of unknown owners, of locked
+    rounds and of rounds on another funding output, and allows unsigned
+    reservations (`signed_or_unattributed_locked_outpoints`,
+    `src/wallet/input_owners.rs`).
 - **Why pinned past LDK Node 0.7.x** (checked 2026-11-16 and 2026-11-22):
   LDK Node 0.7.1 lacks zero-fee commitments (`ldk-node#987`), classified splice
   records (`ldk-node#930`), per-contribution splice depths (`ldk-node#1231`),
@@ -1128,21 +1178,6 @@ checked on the date in External evidence.
   amount. The wallet makes no offers yet. Settled before it does, by a
   proportional cap in LDK Node beside the total, as jkczyz proposed in
   ldk-node#999.
-- **A limit on what the wallet's own close pays.** Holding the close back
-  over an on-chain fee-rate limit would leave the balance in the channel,
-  so a limit should cap the rate and the close go out at it. Settled by an
-  LDK Node setting that caps the rate of the close and its claims, and by
-  whether a claimed payment about to expire may cost more than that limit.
-- **A close with too few coins for LDK's target rate.** LDK broadcasts
-  nothing, though the coins might pay a rate that confirms. Settled by a
-  rust-lightning change that pays the highest rate the coins allow, less what
-  a claimed payment's own claim will need.
-- **Raising the fee of a close with one coin.** Once the wallet has synced
-  the close's child, the coin the child spends is no longer offered, so a
-  wallet with no other confirmed coin cannot raise the fee or send the close
-  again (External evidence, an inference). Settled by an LDK Node change that
-  offers a pending child's own coin to its replacement, for the close and its
-  claims alike.
 - **A close from a stale store.** Nothing holds back a close queued from a
   rolled-back or restored store once the wallet has coins (Failure modes).
   Settled, before mainnet, by whether the wallet pays for a close only from a

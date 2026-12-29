@@ -1,5 +1,5 @@
 //! Spec 03, Fee rate: whole sat/vB rates on surfaces, sat/kWu rates in the core with LDK's floor,
-//! the splice-in and on-chain send fee-rate limits, and bid resolution.
+//! the splice-in, on-chain send and close fee-rate limits, and bid resolution.
 
 use std::fmt;
 use std::str::FromStr;
@@ -176,6 +176,12 @@ macro_rules! fee_rate_limit {
 }
 
 fee_rate_limit!(
+    /// The highest fee rate the wallet's force-close and its claims pay, outside the exception for
+    /// claimed HTLCs (spec 00, Fee limits); defaults to 25 sat/vB.
+    MaxCloseFeeRate = 25
+);
+
+fee_rate_limit!(
     /// The highest on-chain fee rate an automatic splice-in bids; defaults to 25 sat/vB.
     MaxSpliceInFeeRate = 25
 );
@@ -304,6 +310,16 @@ mod tests {
         assert_eq!(FeeRate::from_sat_per_kwu(253).sat_per_kwu(), 253);
         assert_eq!(FeeRate::from_sat_per_kwu(254).sat_per_kwu(), 254);
         assert_eq!(FeeRate::from_sat_per_kwu(500).to_string(), "500 sat/kWu");
+    }
+
+    #[test]
+    fn the_close_fee_rate_limit_defaults_to_25_sat_per_vb() {
+        let default = MaxCloseFeeRate::default();
+        assert_eq!(default.0.get(), 25);
+        assert_eq!(FeeRate::from(default).sat_per_kwu(), 6_250);
+        assert_eq!(default.to_string(), "25 sat/vB");
+        assert_eq!("25".parse(), Ok(default));
+        assert_eq!("0".parse::<MaxCloseFeeRate>(), Err(NotSatPerVb::Zero));
     }
 
     #[test]

@@ -365,8 +365,8 @@ in
         }
       );
 
-      # The layout test with compact-graph on. Its deps are its own: no other build turns the feature
-      # on, so on dev.deps it would recompile LDK Node and lightning on every edit below it.
+      # Layout test with compact-graph on. Its deps layer on dev.deps so edits below tender-node
+      # do not recompile LDK Node and lightning with a feature no other build enables.
       tender-node-compact-graph =
         let
           args = dev.args // {
@@ -384,12 +384,16 @@ in
               # Its deps hold no member, so `just rebuilds` lets it compile the members it is built on.
               compilesMembers = true;
             };
-            cargoArtifacts = craneLib.buildDepsOnly (
-              args
+            # Not buildDepsOnly, which sets cargoArtifacts to null and builds every dependency again.
+            cargoArtifacts = craneLib.mkCargoDerivation (
+              builtins.removeAttrs args [ "cargoExtraArgs" ]
               // {
-                dummySrc = stubs;
-                pname = "tender-compact-graph";
+                pname = "tender-compact-graph-deps";
                 version = "0";
+                src = stubs;
+                cargoArtifacts = dev.deps;
+                doInstallCargoArtifacts = true;
+                buildPhaseCargoCommand = "cargoWithProfile test ${args.cargoExtraArgs} --lib --no-run";
               }
             );
             src = srcFor [ ] (closure [ "crates/node" ] ++ closure (devDeps "crates/node"));

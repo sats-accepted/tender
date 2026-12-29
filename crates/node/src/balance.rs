@@ -358,6 +358,8 @@ fn collect_live_splice_ins(
 /// The node's calls that one balance reads its channels and coins from.
 trait Reads {
     fn channels(&self) -> Vec<ChannelDetails>;
+    /// Whether a closed channel has claims that still need the wallet's coins.
+    fn bump_claims_open(&self) -> bool;
     /// The sweeps that the on-chain wallet has confirmed.
     fn settled(&self) -> BTreeSet<Txid>;
     fn unspent(&self) -> Vec<UnspentOutput>;
@@ -370,6 +372,10 @@ trait Reads {
 impl Reads for Node {
     fn channels(&self) -> Vec<ChannelDetails> {
         self.list_channels()
+    }
+
+    fn bump_claims_open(&self) -> bool {
+        self.has_open_bump_claims()
     }
 
     fn settled(&self) -> BTreeSet<Txid> {
@@ -410,6 +416,7 @@ struct Sample {
     /// Those listed alike at the start and the end of the reads.
     channels: Vec<ChannelDetails>,
     changed: BTreeSet<ChannelId>,
+    has_open_bump_claims: bool,
     settled: BTreeSet<Txid>,
     unspent: Vec<UnspentOutput>,
     held: Vec<OutPoint>,
@@ -465,6 +472,8 @@ fn sample(node: &impl Reads) -> Sample {
     // Spec 03, The balance: coins read after the balances could be in both, and so could an
     // output released between the tip and the balances, were the tip read first.
     let mut channels = node.channels();
+    // After the channels: LDK's monitor creates a force-close's claims before it is delisted.
+    let has_open_bump_claims = node.bump_claims_open();
     // Before the coins: a sweep that confirms after they are read is not among them.
     let settled = node.settled();
     // After the channels: a starting splice-in locks its coins, then adds its candidate.
@@ -477,6 +486,7 @@ fn sample(node: &impl Reads) -> Sample {
     Sample {
         channels,
         changed,
+        has_open_bump_claims,
         settled,
         unspent,
         held,
@@ -564,6 +574,7 @@ fn report(
     let Sample {
         channels,
         changed,
+        has_open_bump_claims,
         settled: _,
         unspent,
         held,
@@ -613,6 +624,7 @@ fn report(
         channels,
         &splice_records.records,
         has_negotiating_send,
+        *has_open_bump_claims,
     );
     let bid = Bid::resolve(None, funding_fee_rate, config.max_splice_in_fee_rate);
 
@@ -822,6 +834,7 @@ mod tests {
         let sample = Sample {
             channels: channels.to_vec(),
             changed: BTreeSet::new(),
+            has_open_bump_claims: false,
             settled: BTreeSet::new(),
             unspent: unspent.to_vec(),
             held: Vec::new(),
@@ -1478,6 +1491,10 @@ mod tests {
     }
 
     impl Reads for Moving {
+        fn bump_claims_open(&self) -> bool {
+            false
+        }
+
         fn channels(&self) -> Vec<ChannelDetails> {
             let listed = self.read().1.listed.map(|state| ChannelDetails {
                 channel_shutdown_state: Some(state),
@@ -2040,6 +2057,7 @@ mod tests {
         let sample = Sample {
             channels: vec![channel],
             changed: BTreeSet::new(),
+            has_open_bump_claims: false,
             settled: BTreeSet::new(),
             unspent: unspent.to_vec(),
             held: held.iter().map(|output| output.outpoint).collect(),
@@ -2210,6 +2228,80 @@ mod tests {
         assert!(unconfirmed_locked.uncounted);
     }
 
+    /// A node whose monitor force-closes, or not, as the channels are first listed.
+    struct ClosesWhileListed {
+        channels: Vec<ChannelDetails>,
+        closes: bool,
+        listed: Cell<bool>,
+    }
+
+    impl Reads for ClosesWhileListed {
+        fn channels(&self) -> Vec<ChannelDetails> {
+            self.listed.set(true);
+            self.channels.clone()
+        }
+
+        fn bump_claims_open(&self) -> bool {
+            self.closes && self.listed.get()
+        }
+
+        fn settled(&self) -> BTreeSet<Txid> {
+            BTreeSet::new()
+        }
+
+        fn unspent(&self) -> Vec<UnspentOutput> {
+            vec![confirmed_utxo(0x20, 50_000, false)]
+        }
+
+        fn held(&self) -> Vec<OutPoint> {
+            Vec::new()
+        }
+
+        fn balances(&self) -> BalanceDetails {
+            balances(Vec::new())
+        }
+
+        fn tip(&self) -> u32 {
+            TIP
+        }
+    }
+
+    #[test]
+    fn coins_wait_while_a_claim_that_appears_during_the_channel_listing_is_open() {
+        // Over the fee-rate limit, so a ready channel and a busy one differ.
+        let pending = |channels, closes| {
+            let node = ClosesWhileListed {
+                channels,
+                closes,
+                listed: Cell::new(false),
+            };
+            super::report(
+                &settled_sample(&node),
+                Vec::new(),
+                StuckSendAfter::default(),
+                FeeRate::from_sat_per_kwu(1_000_000),
+                &SpliceInRecords::default(),
+                false,
+                config(),
+            )
+            .pending
+        };
+        let amount = Msat(50_000_000);
+        let usable = vec![open_channel(1, OTHER)];
+        assert_eq!(
+            pending(usable.clone(), true),
+            vec![PendingPart::Waiting { amount }]
+        );
+        assert!(matches!(
+            pending(usable, false).as_slice(),
+            [PendingPart::FeeOverLimit { .. }]
+        ));
+        assert_eq!(
+            pending(Vec::new(), true),
+            vec![PendingPart::NoChannel { amount }]
+        );
+    }
+
     /// A node whose splice-in starts, coin locked and candidate added, right after the first read.
     struct SpliceInStarts {
         started: Cell<bool>,
@@ -2217,6 +2309,10 @@ mod tests {
     }
 
     impl Reads for SpliceInStarts {
+        fn bump_claims_open(&self) -> bool {
+            false
+        }
+
         fn channels(&self) -> Vec<ChannelDetails> {
             let splice_details = self.started.replace(true).then(|| SpliceDetails {
                 candidates: vec![self.candidate.clone()],
@@ -2328,6 +2424,7 @@ mod tests {
         let sample = Sample {
             channels: vec![open_channel(1, 100_000_000)],
             changed: BTreeSet::new(),
+            has_open_bump_claims: false,
             settled: BTreeSet::new(),
             unspent: vec![coin.clone()],
             held: Vec::new(),

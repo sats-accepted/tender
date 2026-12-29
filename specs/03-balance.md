@@ -98,6 +98,7 @@ state transitions and error semantics.
   - its channel with the LSP is usable;
   - no splice the wallet contributes to is being negotiated or waiting to
     lock;
+  - no closed channel has an open claim that needs its coins (below);
   - no bought invoice holds the coins back (Receives and the splice slot);
   - the fee rate resolved for it (Fee rate, below) is within the limit;
   - the splice's fee is at most the splice-in fee share of the coins;
@@ -112,6 +113,14 @@ state transitions and error semantics.
   the wallet removes its pre-LDK record, raises `splice_in_failed` with
   `contribution_mismatch` once, keeps the event loop running, and waits for
   the next trigger rather than retrying in a loop (Failure modes).
+- A closed channel's claim is open until a confirmed transaction spends the
+  output it claims. The one exception is an anchor claim, which fee-bumps the
+  wallet's own close. It clears once a commitment that spends the channel's
+  funding output confirms. An anchor claim always needs coins. HTLC claims
+  need them only when they are worth enough to pay the minimum relay fee rate
+  (External evidence). While any such claim is open, confirmed coins stay on
+  chain for it and show as `waiting`, even with a usable channel. With no
+  usable channel they show as `no_channel`.
 - The splice-in fee share defaults to 30%, the relative limit lightning-kmp,
   the library behind Phoenix, applies to its own splice-ins (External
   evidence). The daemon's `--max-splice-in-fee-percent` overrides it with a
@@ -487,8 +496,8 @@ or expires.
   - `splicing`: what a splice-in adds, from its negotiation until it locks;
   - `unconfirmed`: an unconfirmed output of the on-chain wallet;
   - `waiting`: confirmed coins waiting for the next splice-in to start, while
-    another splice of the wallet's is unlocked, or while a bought invoice
-    holds them back.
+    another splice of the wallet's is unlocked, while a closed channel has an
+    open claim that needs them, or while a bought invoice holds them back.
 
   A send in flight is in neither number. It has left `spendable_msat`, and
   within seconds it is the payee's or is back. One still in flight after the
@@ -1085,6 +1094,7 @@ earlier can already read the deposit and raise its `splice_in_held` or
 | The node fail-stops before or while a send is made | `503` with the cause. Nothing is recorded if the fail-stop is seen before the attempt is written. If the node fail-stops while LDK Node is asked for a splice-out, the attempt is recorded as `failed`. If it fail-stops while preparing a direct send, the call leaves the record `negotiating`. If the prepared record landed before the fail-stop, `GET` reads `confirming` and the next settle records `signed` live, though broadcast happens only after restart. Otherwise restart repair settles it `interrupted`. After a restart the same `id` tries again if it settled `failed` | Nothing moved unless the direct send's prepared record landed before the fail-stop, in which case restart broadcasts it once |
 | LDK takes a send's splice, and the write of what it built fails | `500`, saying that LDK has the send. The send goes on as `negotiating`, and what LDK built is recorded once it is signed, if LDK lists it then. A `POST` with the same `id` is `409` | As for any send |
 | LDK Node prepares a direct send, and the write of `signed` fails | `500` (`record-failed`), and the call does not broadcast. If the write did not land, the record stays `negotiating` while `GET` reads `confirming` from `prepared_onchain_txs`, and the next sync, same-`id` `POST` (`409`), or restart records `signed` and broadcasts. If the write did land, restart repair or LDK Node's tip-change rebroadcast broadcasts it. Only the same `id` is safe to repeat | As for any send |
+| A closed channel's claim stays open, such as a close that does not confirm or an HTLC the wallet sent that has not reached its expiry | No deposit is spliced in, and with a usable channel `pending` shows the confirmed coins as `waiting` | The wallet's, on chain |
 | Deposits keep confirming less than 6 blocks apart while some bought invoice is always open | Each new deposit restarts the wait, so none is spliced in, and `pending` shows them as `waiting`. A shop with steady deposits and large receives can reach this unprovoked. Someone sending it a coin every few blocks can cause it, at the cost of the coins | The wallet's, on chain |
 | A bought invoice's caller goes away before getting it | Coins wait for an invoice no one can pay, until it expires or the wait ends at 6 confirmations | The wallet's, on chain |
 | A bought invoice is paid while the wallet's splice is unlocked: after the wait's end at 6 confirmations, or after its expiry, which LDK allows for 2 hours | The LSP holds the payment, then forwards it if the splice locks in time, or fails it back and the payer can retry | The payer's until the LSP forwards it |
@@ -1152,6 +1162,8 @@ earlier can already read the deposit and raise its `splice_in_held` or
     - the most a splice-out can send at a rate, a balance too low for one told
       apart from a splice refused for now;
     - pending splices on `ChannelDetails`;
+    - a query (`has_open_bump_claims`) for whether any closed channel has an
+      open anchor or HTLC claim worth funding from the on-chain wallet;
     - tracking external splice-outs' confirmation status, conflicts and reorgs
       across later splices and channel closes;
     - a query for the rounds of the splice-outs made under given
@@ -1208,6 +1220,13 @@ earlier can already read the deposit and raise its `splice_in_held` or
 Checked 2026-12-25 (and `closing_negotiation_ready` on 2026-12-26) at pinned
 fork `b050555cf` (paths under `lightning/src/` unless noted).
 
+- **Claims precede delisting** (checked 2026-12-29 at `750a731ba`). When a
+  channel monitor force-closes on its own, `block_confirmed` generates the
+  holder claims (`chain/channelmonitor.rs:6104-6118`), queues
+  `MonitorEvent::HolderForceClosedWithInfo` (`:4080-4087`) and registers the
+  claims (`update_claims_view_from_requests`, `:6325-6328`).
+  `ChannelManager` processes that event later to drop the channel. Inference:
+  `list_channels` can still list a channel whose claims already exist.
 - **Per-splice RBF compatibility.** Upstream `v0.3-rc4` (`ed992d1e0`) refused
   RBF whenever a channel's `minimum_depth == 0` or either splice depth is 0.
   In fork `b050555cf`, `is_rbf_compatible` (`ln/channel.rs:13733-13754`)
@@ -1368,6 +1387,15 @@ fork `b050555cf` (paths under `lightning/src/` unless noted).
 
 Checked 2026-12-25 at pinned fork `a56fe9d` (paths under `src/`).
 
+- **Open bump claims** (checked 2026-12-29 at `b108638`).
+  `Node::has_open_bump_claims` (`lib.rs:1240-1246`) calls
+  `wallet::close_bump::has_economic_open_bump_claims`
+  (`wallet/close_bump/mod.rs:130-156`) on each channel monitor. It is true when
+  any monitor has an unconfirmed `ChannelCloseAnchor`, or an unconfirmed
+  `HolderHtlc` package (grouped by `claim_id` or outpoint, and by
+  `has_preimage`) whose value ceiling (`htlc_value_ceiling_kwu`,
+  `wallet/close_bump/mod.rs:77-126`) is at least `FEERATE_FLOOR_SATS_PER_KW`
+  (253 sat/kWu).
 - **Splicing, fee estimates, and events.** Fork exposes `Node::funding_fee_rate`
   (`lib.rs:2424`, 12-block `ChannelFunding` estimate, `fee_estimator.rs:102`;
   default max negotiated rate `1.5x` via `max_funding_feerate`, `:182-185`,

@@ -18,9 +18,10 @@ pub const DUST_LIMIT: Sat = Sat(546);
 /// State of the wallet's channel with the LSP, as a splice-in sees it.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Channel {
-    /// A usable channel with the LSP, while a splice the wallet contributes to is unlocked.
+    /// A usable channel with the LSP, while a splice the wallet contributes to is unlocked or a
+    /// closed channel has an open claim that needs coins.
     Busy,
-    /// A usable channel with the LSP, with no unlocked splice the wallet contributes to.
+    /// A usable channel with the LSP, with neither of those.
     Ready,
     /// No usable channel with the LSP (none, opening, offline, or closing).
     Unavailable,
@@ -158,8 +159,8 @@ pub enum Hold {
     NoChannel,
     /// There are no confirmed, unreserved coins to splice in.
     Nothing,
-    /// Another splice the wallet contributes to is negotiating or waiting to lock, or an invoice
-    /// it bought capacity for is open.
+    /// Another splice the wallet contributes to is negotiating or waiting to lock, a closed
+    /// channel has an open claim that needs coins, or an invoice it bought capacity for is open.
     Waiting,
 }
 
@@ -188,7 +189,7 @@ impl fmt::Display for Hold {
             Self::NoChannel => f.write_str("no usable channel with the LSP"),
             Self::Nothing => f.write_str("no confirmed unreserved coins"),
             Self::Waiting => f.write_str(
-                "another splice of the wallet's is unlocked, or an invoice it bought capacity for is open",
+                "another splice of the wallet's is unlocked, a closed channel has an open claim, or an invoice it bought capacity for is open",
             ),
         }
     }

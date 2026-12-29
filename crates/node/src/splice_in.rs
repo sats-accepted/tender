@@ -225,6 +225,7 @@ impl From<&ChannelDetails> for ChannelTarget {
 struct NodeSnapshot {
     channels: Vec<ChannelDetails>,
     has_negotiating_send: bool,
+    has_open_bump_claims: bool,
     unspent: Vec<UnspentOutput>,
     funding_fee_rate: FeeRate,
     /// LDK's best block, which can trail the one `unspent` is synced to.
@@ -257,9 +258,13 @@ fn snapshot_node(
     let has_negotiating_send = has_unrounded_send(negotiating_sends, |splice| {
         !node.splice_out_rounds(vec![splice]).is_empty()
     });
+    let channels = node.list_channels();
+    // After the channels: LDK's monitor creates a force-close's claims before it is delisted.
+    let has_open_bump_claims = node.has_open_bump_claims();
     Ok(NodeSnapshot {
-        channels: node.list_channels(),
+        channels,
         has_negotiating_send,
+        has_open_bump_claims,
         unspent: node.onchain_payment().list_unspent(),
         funding_fee_rate: funding_fee_rate(node),
         tip: node.status().current_best_block.height,
@@ -343,6 +348,7 @@ pub(crate) fn channel_state(
     channels: &[ChannelDetails],
     records: &[SpliceInRecord],
     has_negotiating_send: bool,
+    has_open_bump_claims: bool,
 ) -> (CoreChannel, Option<ChannelTarget>) {
     let Some(channel) = channels.iter().find(|channel| {
         channel.counterparty.node_id == lsp && ChannelState::from(*channel) == ChannelState::Usable
@@ -353,7 +359,7 @@ pub(crate) fn channel_state(
         || records
             .iter()
             .any(|record| matches!(record.state, SpliceInRecordState::Negotiating));
-    if has_wallet_splice(channel) || negotiating {
+    if has_wallet_splice(channel) || negotiating || has_open_bump_claims {
         return (CoreChannel::Busy, None);
     }
     (CoreChannel::Ready, Some(channel.into()))
@@ -486,6 +492,7 @@ async fn decide_on(
         &snapshot.channels,
         &records,
         snapshot.has_negotiating_send,
+        snapshot.has_open_bump_claims,
     );
     let coins = confirmed_unreserved_coins(&snapshot.unspent);
     let bid = Bid::resolve(
@@ -1518,6 +1525,7 @@ pub(crate) mod tests {
             now: NOW,
             channels: vec![usable_channel()],
             has_negotiating_send: false,
+            has_open_bump_claims: false,
             unspent: vec![small, large.clone(), locked, unconfirmed],
             funding_fee_rate: rate,
         };
@@ -1604,6 +1612,7 @@ pub(crate) mod tests {
             now: NOW,
             channels,
             has_negotiating_send: false,
+            has_open_bump_claims: false,
             unspent,
             funding_fee_rate: FeeRate::from_sat_per_kwu(kwu),
         }
@@ -1854,6 +1863,7 @@ pub(crate) mod tests {
             now: NOW,
             channels: vec![usable_channel()],
             has_negotiating_send: false,
+            has_open_bump_claims: false,
             unspent: vec![confirmed_utxo(1, 50_000, false)],
             funding_fee_rate: rate,
         };
@@ -1914,6 +1924,7 @@ pub(crate) mod tests {
             now: NOW,
             channels: vec![usable_channel()],
             has_negotiating_send: false,
+            has_open_bump_claims: false,
             unspent: vec![confirmed_utxo(1, 50_000, false)],
             funding_fee_rate: FeeRate::from_sat_per_kwu(500),
         };
@@ -1950,6 +1961,7 @@ pub(crate) mod tests {
             now: NOW,
             channels: vec![usable_channel()],
             has_negotiating_send: false,
+            has_open_bump_claims: false,
             unspent: vec![confirmed_utxo(0, 50_000, false)],
             funding_fee_rate: FeeRate::from_sat_per_kwu(500),
         };
@@ -2023,7 +2035,7 @@ pub(crate) mod tests {
             kv.write_splice_in(&orphan).await.unwrap();
             let before = kv.list_splice_ins().await.unwrap().records;
             assert_eq!(
-                channel_state(lsp(), &[usable_channel()], &before, false),
+                channel_state(lsp(), &[usable_channel()], &before, false, false),
                 (CoreChannel::Busy, None)
             );
 
@@ -2050,7 +2062,7 @@ pub(crate) mod tests {
             kv.remove_splice_in(live_id).await.unwrap();
             let after = kv.list_splice_ins().await.unwrap().records;
             assert!(matches!(
-                channel_state(lsp(), &[usable_channel()], &after, false),
+                channel_state(lsp(), &[usable_channel()], &after, false, false),
                 (CoreChannel::Ready, Some(_))
             ));
         });
@@ -2399,7 +2411,7 @@ pub(crate) mod tests {
             ..usable_channel()
         };
         assert!(matches!(
-            channel_state(lsp(), &[lsp_only], &[], false),
+            channel_state(lsp(), &[lsp_only], &[], false, false),
             (CoreChannel::Ready, Some(_))
         ));
 
@@ -2422,7 +2434,7 @@ pub(crate) mod tests {
             ..usable_channel()
         };
         assert_eq!(
-            channel_state(lsp(), &[wallet_splice], &[], false),
+            channel_state(lsp(), &[wallet_splice], &[], false, false),
             (CoreChannel::Busy, None)
         );
     }
@@ -2794,6 +2806,7 @@ pub(crate) mod tests {
             now: NOW,
             channels: vec![usable_channel()],
             has_negotiating_send: false,
+            has_open_bump_claims: false,
             unspent: Vec::new(),
             funding_fee_rate: FeeRate::from(SatPerVb::new(2).unwrap()),
         };
@@ -2949,11 +2962,11 @@ pub(crate) mod tests {
     #[test]
     fn a_negotiating_onchain_send_holds_back_a_splice_in_and_emits_no_fee_hold() {
         assert_eq!(
-            channel_state(lsp(), &[usable_channel()], &[], true),
+            channel_state(lsp(), &[usable_channel()], &[], true, false),
             (CoreChannel::Busy, None)
         );
         assert_eq!(
-            channel_state(lsp(), &[], &[], true),
+            channel_state(lsp(), &[], &[], true, false),
             (CoreChannel::Unavailable, None)
         );
 
@@ -2984,5 +2997,47 @@ pub(crate) mod tests {
         });
         assert!(has_unrounded_send(&[UserSpliceId(1)], |_| false));
         assert!(!has_unrounded_send(&[UserSpliceId(1)], |_| true));
+    }
+
+    #[test]
+    fn an_open_bump_claim_holds_back_a_splice_in_until_it_clears() {
+        assert_eq!(
+            channel_state(lsp(), &[usable_channel()], &[], false, true),
+            (CoreChannel::Busy, None)
+        );
+        assert_eq!(
+            channel_state(lsp(), &[], &[], false, true),
+            (CoreChannel::Unavailable, None)
+        );
+
+        let kv = KvStore::in_memory();
+        let mut last_hold = LastHold::default();
+        block_on(async {
+            for (has_open_bump_claims, starts) in [(true, false), (false, true)] {
+                let snapshot = NodeSnapshot {
+                    has_open_bump_claims,
+                    ..due_snapshot()
+                };
+                let decided = decide_on(&kv, config(), &snapshot, &mut last_hold)
+                    .await
+                    .unwrap();
+                assert_eq!(matches!(decided, Decided::Start(_)), starts);
+                assert!(matches!(decided, Decided::Start(_) | Decided::Hold(None)));
+            }
+            // Over the fee-rate limit, a ready channel raises a fee hold.
+            for (has_open_bump_claims, raises) in [(true, false), (false, true)] {
+                let snapshot = NodeSnapshot {
+                    has_open_bump_claims,
+                    ..held_snapshot(
+                        vec![usable_channel()],
+                        vec![confirmed_utxo(0, 50_000, false)],
+                        1_000_000,
+                    )
+                };
+                let event = drive_held(&kv, config(), snapshot, &mut last_hold).await;
+                assert_eq!(matches!(event, Some(SpliceInEvent::Held { .. })), raises);
+                assert_eq!(event.is_some(), raises);
+            }
+        });
     }
 }

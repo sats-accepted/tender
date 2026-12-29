@@ -1125,37 +1125,43 @@ impl Wallet {
         })?
     }
 
-    /// LDK can fail a retry and the event loop record it before the pending entry is written.
-    async fn reconcile_retry(
+    /// Writes the feed entry of a send the node accepted. LDK can settle or fail it first, so the
+    /// record is read and the entry written under the lock the event loop takes.
+    async fn record_handed_over(
         &self,
         payment_id: PaymentId,
         payment_hash: PaymentHash,
         amount: Msat,
     ) {
-        let record = match self
-            .blocking(move |node| node.payment_record(&payment_id))
-            .await
-        {
-            Ok(Ok(record)) => record,
-            Ok(Err(err)) => {
-                log::warn!("reading the record of retried send {payment_hash}: {err}");
-                return;
-            }
-            Err(err) => {
-                log::warn!("reading the record of retried send {payment_hash}: {err}");
-                return;
-            }
-        };
-        if let Err(err) = activity::reconcile_ln_send_retry(
+        if let Err(err) = activity::record_ln_send_handed_over_locked(
             &self.activity,
             payment_hash,
             amount,
-            record.as_ref(),
             activity::unix_now_secs(),
+            || async {
+                match self
+                    .blocking(move |node| node.payment_record(&payment_id))
+                    .await
+                {
+                    Ok(Ok(Some(record))) => Some(record),
+                    Ok(Ok(None)) => {
+                        log::warn!("no record of accepted send {payment_hash}");
+                        None
+                    }
+                    Ok(Err(err)) => {
+                        log::warn!("reading the record of accepted send {payment_hash}: {err}");
+                        None
+                    }
+                    Err(err) => {
+                        log::warn!("reading the record of accepted send {payment_hash}: {err}");
+                        None
+                    }
+                }
+            },
         )
         .await
         {
-            log::warn!("recording failed ln_send {payment_hash} in activity feed: {err}");
+            log::warn!("recording ln_send {payment_hash} in activity feed: {err}");
         }
     }
 
@@ -1193,10 +1199,6 @@ impl Wallet {
     /// an earlier attempt failed cannot be removed, the node refuses the send (naming the RGS
     /// server if no snapshot could be synced), the store cannot be read, or the runtime shuts
     /// down.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "hands off invoice send and records pending activity entry on acceptance"
-    )]
     pub async fn send(
         &self,
         payable: Payable,
@@ -1298,32 +1300,8 @@ impl Wallet {
                 ));
             }
         };
-        let already_terminal = matches!(
-            self.blocking(move |node| node.payment_record(&payment_id))
-                .await,
-            Ok(Ok(Some(ref record))) if activity::is_terminal(record)
-        );
-        if !already_terminal {
-            let mode = match attempt {
-                Attempt::Again => activity::LnSendPendingMode::AllowRetryOfFailed,
-                Attempt::First => activity::LnSendPendingMode::Initial,
-            };
-            if let Err(err) = activity::record_ln_send_pending(
-                &self.activity,
-                payment_hash,
-                amount.into(),
-                mode,
-                activity::unix_now_secs(),
-            )
-            .await
-            {
-                log::warn!("recording pending ln_send {payment_hash} in activity feed: {err}");
-            }
-            if attempt == Attempt::Again {
-                self.reconcile_retry(payment_id, payment_hash, amount.into())
-                    .await;
-            }
-        }
+        self.record_handed_over(payment_id, payment_hash, amount.into())
+            .await;
         Ok(attempt)
     }
 }

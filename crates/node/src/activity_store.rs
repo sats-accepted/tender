@@ -26,7 +26,7 @@ use tender_core::activity::{
 use tender_core::amount::Msat;
 use tender_core::error::ErrorKind;
 use tokio::runtime::Handle;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::invoices::InvalidCursorCause;
@@ -1485,6 +1485,8 @@ impl Drop for ScanGuard {
 #[derive(Clone)]
 pub(crate) struct ActivityStore {
     kv: KvStore,
+    /// Taken before `writer`, never under it.
+    ln_send_lock: Arc<Mutex<()>>,
     scan_in_flight: Arc<AtomicBool>,
     writer: Arc<Mutex<WriterState>>,
 }
@@ -1493,9 +1495,15 @@ impl ActivityStore {
     pub(crate) fn new(kv: KvStore) -> Self {
         Self {
             kv,
+            ln_send_lock: Arc::default(),
             scan_in_flight: Arc::new(AtomicBool::new(false)),
             writer: Arc::new(Mutex::new(WriterState::default())),
         }
+    }
+
+    /// Held from the read of a send's payment record to the `ls_` write that follows from it.
+    pub(crate) async fn lock_ln_send(&self) -> OwnedMutexGuard<()> {
+        Arc::clone(&self.ln_send_lock).lock_owned().await
     }
 
     pub(crate) async fn read_meta(&self) -> Result<ActivityMeta, ActivityStoreError> {

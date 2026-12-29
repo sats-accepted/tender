@@ -14,7 +14,8 @@
 //! both worth it, and one while the fee estimate is over the wallet's limit waits and is reported
 //! with the estimate and the limit. With the LSP gone and a payment past its expiry, the wallet's
 //! own close reaches the chain, paid for by the coins it has or by a deposit made after a restart.
-//! An LSP withholding more than it quoted is not driven. Through `tender web`, a page's session
+//! With `tenderd` killed by SIGKILL while that close is unconfirmed, the restarted daemon finishes
+//! it. An LSP withholding more than it quoted is not driven. Through `tender web`, a page's session
 //! receives, and its code presented again closes it; no route of its bridge sends unless it was
 //! started with `--allow-send`, where a session checks, estimates and makes a send once. On chain,
 //! a page reads a send either way, and with `--allow-send` alone makes one, bumps its fee and
@@ -187,6 +188,24 @@ impl Wallet {
     ) -> Result<(), Box<dyn Error>> {
         let stderr = fs::OpenOptions::new().append(true).open(&self.log)?;
         self.spawn_again(project, stderr.into(), limits)?;
+        serving(&mut self.daemon, &self.dirs, &self.log)
+    }
+
+    /// As [`Self::start_again`], with `flags` on `tenderd`'s command line.
+    fn start_again_with_flags(
+        &mut self,
+        project: &Project,
+        flags: &[&str],
+    ) -> Result<(), Box<dyn Error>> {
+        // A daemon that was killed left its socket behind.
+        let _ = fs::remove_file(&self.dirs.socket);
+        let stderr = fs::OpenOptions::new().append(true).open(&self.log)?;
+        self.daemon = Running(
+            tenderd_command(project, &self.lsp, &self.rgs_url, &self.dirs, &[])?
+                .args(flags)
+                .stderr(stderr)
+                .spawn()?,
+        );
         serving(&mut self.daemon, &self.dirs, &self.log)
     }
 
@@ -436,8 +455,7 @@ fn tenderd() -> PathBuf {
 /// Names the `tenderd` to run: `just e2e-faults` sets it to its `fault-injection` build.
 const TENDERD_VAR: &str = "TENDER_E2E_TENDERD";
 
-/// Spawns `tenderd` on `project` and the wallet in `dirs`, with snapshots from `rgs_url`, its
-/// stderr to `stderr`, with `limits` in its environment.
+/// Spawns [`tenderd_command`] with its stderr to `stderr`.
 fn spawn_tenderd(
     project: &Project,
     lsp: &Lsp,
@@ -447,22 +465,36 @@ fn spawn_tenderd(
     limits: &[(&str, &str)],
 ) -> Result<Running, Box<dyn Error>> {
     Ok(Running(
-        Command::new(tenderd())
-            .env("TENDER_NETWORK", "regtest")
-            .env("TENDER_DATA_DIR", &dirs.data_dir)
-            .env(
-                "TENDER_ESPLORA_URL",
-                format!("http://{}", project.port("esplora", 3002)?),
-            )
-            .env("TENDER_LSP_ADDRESS", &lsp.address)
-            .env("TENDER_LSP_NODE_ID", &lsp.node_id)
-            .env("TENDER_RGS_URL", rgs_url)
-            .env("TENDER_ONCHAIN_SYNC_INTERVAL_SECS", "10")
-            .env("TENDER_SOCKET", &dirs.socket)
-            .envs(limits.iter().copied())
+        tenderd_command(project, lsp, rgs_url, dirs, limits)?
             .stderr(stderr)
             .spawn()?,
     ))
+}
+
+/// `tenderd` on `project` and the wallet in `dirs`, with snapshots from `rgs_url`, with `limits`
+/// in its environment.
+fn tenderd_command(
+    project: &Project,
+    lsp: &Lsp,
+    rgs_url: &str,
+    dirs: &Dirs,
+    limits: &[(&str, &str)],
+) -> Result<Command, Box<dyn Error>> {
+    let mut command = Command::new(tenderd());
+    command
+        .env("TENDER_NETWORK", "regtest")
+        .env("TENDER_DATA_DIR", &dirs.data_dir)
+        .env(
+            "TENDER_ESPLORA_URL",
+            format!("http://{}", project.port("esplora", 3002)?),
+        )
+        .env("TENDER_LSP_ADDRESS", &lsp.address)
+        .env("TENDER_LSP_NODE_ID", &lsp.node_id)
+        .env("TENDER_RGS_URL", rgs_url)
+        .env("TENDER_ONCHAIN_SYNC_INTERVAL_SECS", "10")
+        .env("TENDER_SOCKET", &dirs.socket)
+        .envs(limits.iter().copied());
+    Ok(command)
 }
 
 /// Starts `tenderd` on `project` and the wallet in `dirs`, with snapshots from `rgs_url`,
@@ -5620,7 +5652,11 @@ fn opening_balance(project: &Project, wallet: &Wallet) -> Result<i128, Box<dyn E
 
 /// Mines until both wallets have synced three more times. The node reconciles the feed only on
 /// an event, and books a difference only once two syncs agree on it (spec 03, The activity feed).
-fn mine_past_reconciliation(project: &Project, wallet: &Wallet) -> Result<(), Box<dyn Error>> {
+fn mine_past_reconciliation(
+    project: &Project,
+    wallet: &Wallet,
+    after_each_block: impl Fn(&Project) -> Result<(), Box<dyn Error>>,
+) -> Result<(), Box<dyn Error>> {
     let synced = || -> Result<_, Box<dyn Error>> {
         let balance: tender_api::Balance = wallet.api_get("/balance")?;
         Ok((balance.lightning_synced_at, balance.onchain_synced_at))
@@ -5633,7 +5669,7 @@ fn mine_past_reconciliation(project: &Project, wallet: &Wallet) -> Result<(), Bo
             return Err(format!("the wallets stopped syncing at {last:?}").into());
         }
         project.mine(1)?;
-        lsp_at_tip(project)?;
+        after_each_block(project)?;
         // Past one on-chain sync, so each block is an event of its own.
         thread::sleep(Duration::from_secs(11));
         let now = synced()?;
@@ -5740,7 +5776,7 @@ fn activity_feed_reconciles_to_balance_across_flows_and_restart() -> Result<(), 
     // Six deep, the on-chain entries finalize.
     project.mine(6)?;
     lsp_at_tip(&project)?;
-    mine_past_reconciliation(&project, &wallet)?;
+    mine_past_reconciliation(&project, &wallet, lsp_at_tip)?;
 
     let expected_msat = 49_500_000 - 10_001_000 + added_msat - 20_000_000 - send_fee;
     let settled = |balance: &tender_api::Balance| {
@@ -5806,7 +5842,7 @@ fn activity_feed_reconciles_to_balance_across_flows_and_restart() -> Result<(), 
 
     wallet.restart(&project, &[])?;
     // Again past reconciliation, which must find no difference in what it reloaded.
-    mine_past_reconciliation(&project, &wallet)?;
+    mine_past_reconciliation(&project, &wallet, lsp_at_tip)?;
     let balance = balance_once(
         &wallet,
         expected_msat,
@@ -6023,7 +6059,7 @@ fn an_lsp_force_close_confirms_as_a_v3_package_sweeps_and_reconciles_in_activity
     // Six deep, the sweep's entry finalizes.
     project.mine(6)?;
     lsp_at_tip(&project)?;
-    mine_past_reconciliation(&project, &wallet)?;
+    mine_past_reconciliation(&project, &wallet, lsp_at_tip)?;
     let balance = balance_once(&wallet, OWNED_MSAT, "the sweep settled", coins_alone)?;
     assert_eq!(balance.pending_msat.0.0, swept_msat);
     let (entries, checkpoint) = activity_feed(&wallet)?;
@@ -6055,6 +6091,205 @@ fn an_lsp_force_close_confirms_as_a_v3_package_sweeps_and_reconciles_in_activity
     );
     assert_eq!(close.status, tender_api::ActivityStatus::Settled);
     assert!(close.finalized, "{close:?}");
+    assert_eq!(
+        feed_total(&entries, checkpoint.as_ref())?,
+        i128::from(balance.spendable_msat.0.0 + balance.pending_msat.0.0),
+        "{checkpoint:?} {entries:#?}"
+    );
+    Ok(())
+}
+
+/// The satoshis of a BTC amount as bitcoind prints it.
+fn btc_value_sat(value: &serde_json::Value) -> Result<u64, Box<dyn Error>> {
+    let btc = value
+        .as_f64()
+        .ok_or_else(|| format!("not a BTC amount: {value}"))?;
+    Ok(format!("{btc:.8}").replace('.', "").parse()?)
+}
+
+/// What the wallet keeps of its force-close: the `deposit_sat` its fee coin held, plus every
+/// output of `commitment` that a later transaction spends, less the fees of all of them, read
+/// from the blocks `from` to the tip. Exactly one output, the LSP's, is left unspent.
+fn kept_of_the_close_sat(
+    project: &Project,
+    commitment: &str,
+    from: u32,
+    deposit_sat: u64,
+) -> Result<u64, Box<dyn Error>> {
+    let tip: u32 = project.bitcoin_cli(&["getblockcount"])?.parse()?;
+    let mut descendants = BTreeSet::from([commitment.to_string()]);
+    let mut spent = BTreeSet::new();
+    let mut outputs = Vec::new();
+    let mut fees_sat = 0;
+    for height in from..=tip {
+        let hash = project.bitcoin_cli(&["getblockhash", &height.to_string()])?;
+        let block: serde_json::Value =
+            serde_json::from_str(&project.bitcoin_cli(&["getblock", &hash, "2"])?)?;
+        for transaction in block
+            .get("tx")
+            .and_then(serde_json::Value::as_array)
+            .ok_or("a block with no tx")?
+        {
+            let txid = transaction
+                .get("txid")
+                .and_then(serde_json::Value::as_str)
+                .ok_or("a tx with no txid")?;
+            if txid == commitment {
+                outputs = transaction
+                    .get("vout")
+                    .and_then(serde_json::Value::as_array)
+                    .ok_or("a tx with no vout")?
+                    .iter()
+                    .map(|output| {
+                        btc_value_sat(output.get("value").unwrap_or(&serde_json::Value::Null))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+            } else if spends(transaction).any(|(parent, _)| descendants.contains(parent)) {
+                descendants.insert(txid.to_string());
+                spent.extend(
+                    spends(transaction)
+                        .filter(|(parent, _)| *parent == commitment)
+                        .map(|(_, vout)| vout),
+                );
+                fees_sat += btc_value_sat(transaction.get("fee").ok_or("a tx with no fee")?)?;
+            }
+        }
+    }
+    let (claimed, left): (Vec<_>, Vec<_>) = (0_u64..)
+        .zip(outputs)
+        .partition(|(vout, _)| spent.contains(vout));
+    assert_eq!(left.len(), 1, "unspent commitment outputs: {left:?}");
+    let claimed_sat: u64 = claimed.iter().map(|(_, value)| value).sum();
+    Ok(deposit_sat + claimed_sat - fees_sat)
+}
+
+#[test]
+#[ignore = "needs Docker and just images; run with just e2e"]
+#[expect(clippy::too_many_lines, reason = "one channel's close, stage by stage")]
+fn a_force_close_killed_while_unconfirmed_is_finished_after_the_restart()
+-> Result<(), Box<dyn Error>> {
+    const DEPOSIT_SAT: u64 = 50_000;
+    const OWNED_MSAT: u64 = 49_500_000 + DEPOSIT_SAT * 1_000;
+    /// Above what the child, the claim and the sweeps pay at the harness's fee rates.
+    const MAX_FEES_MSAT: u64 = 5_000_000;
+
+    let (project, mut wallet) = fresh()?;
+    assert_eq!(opening_balance(&project, &wallet)?, 0);
+    assert_eq!(receive(&wallet, &project, FIRST_MSAT)?, FIRST_RECEIVED);
+    let expiry = held_send_expiry(&project, &mut wallet)?;
+    let open: tender_api::Balance = wallet.api_get("/balance")?;
+    let channel = the_api_channel(&wallet)?;
+    let funding = (
+        channel.funding_txid.clone().ok_or("no funding txid")?,
+        u64::from(channel.funding_vout.ok_or("no funding vout")?),
+    );
+
+    // With the LSP gone the close is the wallet's own, and the deposit pays for its child.
+    project.stop("lsp")?;
+    project.send_to_address(&wallet.run(&["address"])?, DEPOSIT_SAT)?;
+    project.mine(1)?;
+    balance_once(&wallet, OWNED_MSAT, "the deposit confirmed", |balance| {
+        balance
+            .pending
+            .iter()
+            .any(|part| matches!(part, tender_api::PendingPart::NoChannel { .. }))
+    })?;
+    mine_until_the_wallet_closes(&project, &wallet, expiry)?;
+    until("the wallet's commitment to be broadcast", WAIT, || {
+        close_in_mempool(&project, &channel)
+    })?;
+    let [commitment, _] = assert_close_package(&project, (&funding.0, funding.1))?;
+    // Spec 03: no part is `closing` until a commitment confirms.
+    let unconfirmed_close = |balance: &tender_api::Balance| {
+        balance.spendable_msat.0.0 == 0
+            && balance.uncounted
+            && !balance.pending.iter().any(is_closing)
+    };
+    balance_once(
+        &wallet,
+        OWNED_MSAT,
+        "the unconfirmed close",
+        unconfirmed_close,
+    )?;
+
+    // `Running::stop` is SIGKILL.
+    wallet.daemon.stop();
+    wallet.start_again_with_flags(&project, &["--max-close-fee-rate-sat-per-vb=10"])?;
+    balance_once(
+        &wallet,
+        OWNED_MSAT,
+        "the unconfirmed close",
+        unconfirmed_close,
+    )?;
+    assert_close_package(&project, (&funding.0, funding.1))?;
+
+    let channel_id = channel.channel_id.clone();
+    assert_the_close_confirms(&project, &wallet, OWNED_MSAT, channel, &open)?;
+    let confirmed: u32 = project.bitcoin_cli(&["getblockcount"])?.parse()?;
+
+    // The held payment is past its expiry, so the wallet claims it back at once.
+    until("the wallet's claim of the held payment", 2 * WAIT, || {
+        Ok(raw_mempool(&project).is_ok_and(|mempool| !mempool.is_empty()))
+    })?;
+    project.mine(1)?;
+    project.mine(TO_SELF_DELAY)?;
+    let coins_alone = |balance: &tender_api::Balance| {
+        matches!(
+            balance.pending.as_slice(),
+            [tender_api::PendingPart::NoChannel { .. }]
+        ) && !balance.uncounted
+            && balance.pending_msat.0.0 >= OWNED_MSAT - MAX_FEES_MSAT
+    };
+    let deadline = Instant::now() + 4 * WAIT;
+    loop {
+        let balance: tender_api::Balance = wallet.api_get("/balance")?;
+        if coins_alone(&balance) {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("the sweeps never settled: {balance:?}").into());
+        }
+        project.mine(1)?;
+        thread::sleep(Duration::from_secs(2));
+    }
+
+    // Six deep, the close's entry finalizes.
+    project.mine(6)?;
+    mine_past_reconciliation(&project, &wallet, |_| Ok(()))?;
+    let balance = balance_once(&wallet, OWNED_MSAT, "the close settled", coins_alone)?;
+    assert_eq!(balance.spendable_msat.0.0, 0, "{balance:?}");
+    let kept_sat = kept_of_the_close_sat(&project, &commitment, confirmed, DEPOSIT_SAT)?;
+    assert_eq!(balance.pending_msat.0.0, kept_sat * 1_000, "{balance:?}");
+
+    let (entries, checkpoint) = activity_feed(&wallet)?;
+    assert!(
+        !entries
+            .iter()
+            .any(|entry| matches!(entry.kind, tender_api::ActivityKind::Unattributed {})),
+        "{entries:#?}"
+    );
+    let closes: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| match &entry.kind {
+            tender_api::ActivityKind::ChannelClose {
+                channel_id,
+                closing_type,
+                state,
+                ..
+            } => Some((channel_id.as_str(), *closing_type, *state, entry.finalized)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        closes,
+        [(
+            channel_id.as_str(),
+            tender_api::ActivityClosingType::LocalForce,
+            tender_api::ActivityCloseState::Settled,
+            true
+        )],
+        "{entries:#?}"
+    );
     assert_eq!(
         feed_total(&entries, checkpoint.as_ref())?,
         i128::from(balance.spendable_msat.0.0 + balance.pending_msat.0.0),

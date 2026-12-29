@@ -251,7 +251,7 @@ footer {
 <header>
 <h1>Tender, explained</h1>
 <p class="lede">Self-custodial Lightning for merchants with one channel to the LSP, one spendable balance, and zero channel management. This page is a visual map; the <a href="../specs/00-overview.md">specs</a> hold the full rules and external evidence.</p>
-<p class="stamp">Checked against the code at <code class="commit" id="checked-against">5d5ebee</code>. See <a href="../README.md">README.md</a> to build and run the local regtest stack.</p>
+<p class="stamp">Checked against the code at <code class="commit" id="checked-against">1a80607</code>. See <a href="../README.md">README.md</a> to build and run the local regtest stack.</p>
 </header>
 
 <nav aria-label="Contents">
@@ -363,7 +363,7 @@ footer {
 
 <section id="mechanisms">
 <h2>Key mechanisms</h2>
-<p>Four flows cover normal wallet operation. Every fee the wallet accepts on its own (liquidity, routing, automatic splice-in, and unnamed on-chain send) is bounded by a configurable limit; force-closes, sweeps, bumps, and user-named on-chain rates are outside those limits.</p>
+<p>Four flows cover normal wallet operation. Every fee the wallet accepts on its own (liquidity, routing, automatic splice-in, and unnamed on-chain send) is bounded by a configurable limit; sweeps, send bumps, and user-named on-chain rates are outside those limits. A force-close by the wallet has a limit of its own, which payments it has claimed can raise.</p>
 
 <h3 id="mech-one-balance">1. One balance: zero-conf JIT receive and automatic deposit splice-in</h3>
 <p>The user sees one spendable balance and never opens or sizes a channel. Inbound Lightning payments grow the channel at zero confirmations; confirmed on-chain deposits splice into the same channel automatically.</p>
@@ -432,7 +432,7 @@ footer {
 <ol class="steps">
 <li><strong>Quote checked first.</strong> When capacity is short, <code>tender-node</code> buys the cheapest LSPS2 quote within <code>MaxLiquidityFee</code> (default 2%) and returns that quoted opening fee with the invoice.</li>
 <li><strong>Counterparty verified.</strong> On payment arrival, the wallet compares what the LSP withheld against the bought quote and fails back any overcharge.</li>
-<li><strong>Automatic splice-in.</strong> Once a deposit confirms, <a href="../crates/core/src/splice_in.rs"><code>splice_in::decide</code></a> checks <code>MaxSpliceInFeeRate</code> (25 sat/vB) and <code>MaxSpliceInFeeShare</code> (30%), leaving out coins worth less than their input fee.</li>
+<li><strong>Automatic splice-in.</strong> Once a deposit confirms, <a href="../crates/core/src/splice_in.rs"><code>splice_in::decide</code></a> checks <code>MaxSpliceInFeeRate</code> (25 sat/vB) and <code>MaxSpliceInFeeShare</code> (30%), leaving out coins worth less than their input fee. The splice also waits while a closed channel has an open claim that needs the coins.</li>
 <li><strong>Single ledger.</strong> Every settled balance change is recorded in <code>GET /activity</code>, where <code>opening + checkpoint + settled entries == spendable + pending</code>.</li>
 </ol>
 <p class="refs">Specs &amp; code: <a href="../specs/00-overview.md#one-balance">spec 00, One balance</a>, <a href="../specs/03-balance.md#addresses-and-deposits">spec 03, Addresses and deposits</a>, <a href="../specs/03-balance.md#the-activity-feed">The activity feed</a>, <a href="../crates/node/src/splice_in.rs"><code>node/splice_in.rs</code></a>.</p>
@@ -706,14 +706,15 @@ footer {
 <!-- Ordered read bar -->
 <rect x="16" y="142" width="728" height="86" rx="6" class="box"/>
 <text x="34" y="166" class="title">No double-counting across monitor, sweeper, and on-chain wallet</text>
-<text x="34" y="186" class="small">Balance reads in fixed order: channels &rarr; confirmed sweeps &rarr; on-chain coins &rarr; monitors &rarr; sweeper &rarr; tip &rarr; channels.</text>
+<text x="34" y="186" class="small">Balance reads in fixed order: channels &rarr; open claims &rarr; confirmed sweeps &rarr; coins &rarr; monitors &rarr; sweeper &rarr; tip &rarr; channels.</text>
 <text x="34" y="204" class="small">Once the sweeper lists a channel's output, the monitor entry is ignored; once the sweep confirms in BDK, the sweeper entry is ignored.</text>
 <text x="34" y="220" class="small">For force closes, activity reconciliation books the exact net closing fee once settled.</text>
 </svg>
-<figcaption>If the wallet itself force-closes with no on-chain coins, it holds the commitment back and retries across restarts until a confirmed deposit can pay for the P2A child.</figcaption>
+<figcaption>The diagram shows the LSP's close. When the wallet closes the channel itself, its confirmed coins pay for the P2A child. With too few for the target rate, it pays the highest rate they allow. With too few for 253 sat/kWu, it holds the commitment back and retries across restarts until a deposit confirms.</figcaption>
 </figure>
 
-<div class="outcome"><strong>Funds &amp; recovery:</strong> Funds remain self-custodial. After an LSP force-close, funds are flagged <code>uncounted</code> until the commitment is 6 blocks deep, then pending as <code>closing</code> while <code>OutputSweeper</code> sweeps them (and <code>uncounted</code> again until the sweep confirms in the on-chain wallet).</div>
+<div class="outcome"><strong>Funds &amp; recovery:</strong> Funds remain self-custodial. After an LSP force-close, funds are flagged <code>uncounted</code> until the commitment is 6 blocks deep, then pending as <code>closing</code> while <code>OutputSweeper</code> sweeps them (and <code>uncounted</code> again until the sweep confirms in the on-chain wallet). After the wallet's own close confirms, its output is <code>closing</code> with an unlock height.</div>
+<p>The wallet's own close and claims pay at most 25 sat/vB (<code>--max-close-fee-rate-sat-per-vb</code>). Nobody can refuse these fees and try later, so the wallet pays the limit when the estimate is higher. Claimed inbound payments can raise the limit, up to their share of the value and 4 times the estimate. <code>--no-close-fee-above-limit</code> turns that exception off, and payments can then expire to the LSP. While a claim needs them, confirmed coins stay on chain. With a usable channel, they show as <code>waiting</code>.</p>
 <p class="refs">Specs &amp; code: <a href="../specs/00-overview.md#channel-type-zero-fee-commitments">spec 00, Zero-fee commitments</a>, <a href="../specs/03-balance.md#the-balance">spec 03, The balance</a>, <a href="../crates/core/src/balance.rs"><code>core/balance.rs</code></a>, <a href="../crates/core/src/activity.rs"><code>core/activity.rs</code></a>.</p>
 
 <h3 id="fail-storage">3. Storage write failure: fail-stop before continuing blindly</h3>
@@ -750,10 +751,10 @@ footer {
 <text x="418" y="46" text-anchor="end" class="small" style="fill: var(--core)">ok</text>
 <text x="418" y="182" text-anchor="end" class="small" style="fill: var(--risk)">err</text>
 </svg>
-<figcaption>Separately, event-loop or activity KV errors stop the event loop before <code>event_handled()</code> (<code>/events</code> answers <code>503</code> while <code>tenderd</code> keeps serving until signalled). Unrecoverable channel-monitor persistence errors halt LDK directly. Local data dirs hold an exclusive flock; remote VSS lease (spec 05) and <code>FreshnessCell</code> (spec 06) are planned.</figcaption>
+<figcaption>Separately, event-loop or activity KV errors stop the event loop before it acknowledges the event (<code>/events</code> answers <code>503</code> while <code>tenderd</code> keeps serving until signalled). Unrecoverable channel-monitor persistence errors halt LDK directly. Local data dirs hold an exclusive flock; remote VSS lease (spec 05) and <code>FreshnessCell</code> (spec 06) are planned.</figcaption>
 </figure>
 
-<div class="outcome"><strong>Funds &amp; recovery:</strong> On a critical send, lock-owner, or prepared-tx write failure, <code>tenderd</code> stops accepting sends and exits rather than acting on uncertain state. On an event-loop write error, the loop stops before <code>event_handled()</code> while <code>tenderd</code> keeps serving until signalled. Restarting after fixing disk health repairs open records and replays unacknowledged events.</div>
+<div class="outcome"><strong>Funds &amp; recovery:</strong> On a critical send, lock-owner, or prepared-tx write failure, <code>tenderd</code> stops accepting sends and exits rather than acting on uncertain state. On an event-loop write error, the loop stops before it acknowledges the event, while <code>tenderd</code> keeps serving until signalled. Restarting after fixing disk health repairs open records and replays unacknowledged events.</div>
 <p class="refs">Specs &amp; code: <a href="../specs/04-store.md#behaviour">spec 04, Storage</a>, <a href="../specs/05-vss-lease.md#behaviour">spec 05, VSS lease</a>, <a href="../specs/06-freshness.md#behaviour">spec 06, Freshness</a>, <a href="../crates/node/src/kv.rs"><code>node/kv.rs</code></a>.</p>
 
 <h3 id="fail-hijack">4. Stolen <code>tender web</code> code or rogue process on a freed port</h3>
@@ -853,6 +854,13 @@ footer {
 <td>Deposits do not stall in moderate fees; sends prompt sooner</td>
 <td>Named send rates bypass the cap; low bids hold the splice slot</td>
 <td><a href="../specs/03-balance.md#fee-rate">spec 03</a></td>
+</tr>
+<tr>
+<td>Force-close fee cap</td>
+<td>25 sat/vB; claimed inbound payments may raise it</td>
+<td>Limits what a fee spike can take from coins on chain</td>
+<td>A close held at the cap may confirm late; with the exception off, claimed payments can be lost to the LSP</td>
+<td><a href="../specs/00-overview.md#fee-limits">spec 00</a></td>
 </tr>
 <tr>
 <td>Routing graph</td>

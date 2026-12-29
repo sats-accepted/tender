@@ -49,8 +49,12 @@ pub const MAX_CONNECTIONS: usize = 64;
 /// The most event streams the bridge relays at once; past it, a stream is answered `503`.
 pub const MAX_STREAMS: usize = 16;
 
-/// How long a request's head, and then its body, may take to arrive; 1 s in this crate's tests.
-pub const READ_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
+/// How long a request's head, and then its body, may take to arrive; 150 ms in this crate's tests.
+pub const READ_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_millis(150)
+} else {
+    Duration::from_secs(30)
+};
 
 const CONTENT_SECURITY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
      img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; \

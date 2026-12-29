@@ -13,22 +13,37 @@ check:
 
 # Fast local commit gate, run by the pre-commit hook (saves `nix flake check` for `just check`)
 pre-commit:
-    @just check-headers
-    @just check-hygiene
-    @just check-hooks
-    @just check-core-graph
-    @just check-embedder-graph
-    @just check-lightning-features
-    @just check-core-build
-    @just rust-check
-    @just web-check
-    cargo clippy --locked -p tender-node --no-default-features --features storage-vss --lib -- --deny warnings
-    cargo hakari generate --diff
-    cargo hakari manage-deps --dry-run
-    cargo hakari verify
-    @just check-nix
-    cargo deny --offline check --hide-inclusion-graph bans licenses sources
-    @just check-docs
+    #!/usr/bin/env bash
+    set -euo pipefail
+    logs=$(mktemp -d)
+    # Background jobs ignore Ctrl-C, so they are waited for before their logs are removed.
+    trap 'wait; rm -rf "$logs"' EXIT
+    names=() pids=()
+    job() {
+        local name=$1
+        shift
+        "$@" > "$logs/$name" 2>&1 &
+        names+=("$name") pids+=($!)
+    }
+    hakari() { cargo hakari generate --diff && cargo hakari manage-deps --dry-run && cargo hakari verify; }
+    for recipe in check-headers check-hygiene check-hooks check-core-graph check-embedder-graph \
+        check-lightning-features check-core-build web-check check-nix check-docs; do
+        job "$recipe" just "$recipe"
+    done
+    job hakari hakari
+    job deny cargo deny --offline check --hide-inclusion-graph bans licenses sources
+    # These share the workspace's target dir, so they run one after another.
+    failed=()
+    cargo fmt --check && just lint \
+        && cargo clippy --locked -p tender-node --no-default-features --features storage-vss --lib -- --deny warnings \
+        && just test || failed+=(rust)
+    for i in "${!pids[@]}"; do
+        wait "${pids[i]}" && continue
+        failed+=("${names[i]}")
+        printf '\n==> pre-commit: %s failed\n' "${names[i]}" >&2
+        cat "$logs/${names[i]}" >&2
+    done
+    [ "${#failed[@]}" -eq 0 ] || { echo "pre-commit: failed: ${failed[*]}" >&2; exit 1; }
 
 # Check Nix formatting and lints, matching flake checks.nix
 check-nix:
@@ -195,9 +210,11 @@ check-embedder-graph:
     root={{quote(justfile_directory())}}
     dir=$(mktemp -d)
     trap 'rm -rf "$dir"' EXIT
-    graph() { cargo tree --quiet --manifest-path "$dir/Cargo.toml" --target all --prefix none "$@"; }
+    graph() { cargo tree --quiet "${offline[@]}" --manifest-path "$dir/Cargo.toml" --target all --prefix none "$@"; }
     for features in '"storage-vss"' '"storage-vss", "compact-graph"'; do
         just embedder-app "$dir" "tender-node = { path = \"$root/crates/node\", default-features = false, features = [$features] }"
+        offline=()
+        if cargo metadata --offline --format-version 1 --manifest-path "$dir/Cargo.toml" > /dev/null 2>&1; then offline=(--offline); fi
         duplicated=$(graph -e normal --format '{p}' -d --depth 0)
         found=$(grep -E '^lightning(-[a-z-]+)? ' <<< "$duplicated" | sort -u || true)
         [ -z "$found" ] || { printf 'check-embedder-graph: with [%s], the app resolves twice\n%s\n' "$features" "$found" >&2; exit 1; }
@@ -256,11 +273,12 @@ check-core-build:
     #!/usr/bin/env bash
     set -euo pipefail
     root={{quote(justfile_directory())}}
-    dir=$(mktemp -d)
-    trap 'rm -rf "$dir"' EXIT
+    dir="$root/target/core-build-src"
     # Not tender-node: LDK Node turns on features tender-core needs, which would hide their absence.
     just embedder-app "$dir" "tender-core = { path = \"$root/crates/core\" }"
-    CARGO_TARGET_DIR="$root/target/core-build" cargo check --quiet --manifest-path "$dir/Cargo.toml" --lib
+    offline=()
+    if cargo metadata --offline --format-version 1 --manifest-path "$dir/Cargo.toml" > /dev/null 2>&1; then offline=(--offline); fi
+    CARGO_TARGET_DIR="$root/target/core-build" cargo check --quiet "${offline[@]}" --manifest-path "$dir/Cargo.toml" --lib
 
 # Write to `dir` an app outside this workspace with one `dependency`, its root patched as README, Embedding says
 [private]
@@ -272,12 +290,18 @@ embedder-app dir dependency:
     # README, Embedding: the app's root carries every [patch.crates-io] entry but the workspace-hack's.
     patches=$(sed -n '/^\[patch\.crates-io\]$/,/^\[/p' "$root/Cargo.toml" | grep -vE '^(\[|#|tender-workspace-hack )')
     mkdir -p "$dir/src"
-    : > "$dir/src/lib.rs"
+    new=$(mktemp -d)
+    trap 'rm -rf "$new"' EXIT
+    : > "$new/lib.rs"
     printf '%s\n' '[package]' 'name = "embedder"' 'version = "0.0.0"' 'edition = "2024"' 'publish = false' \
         '' '[workspace]' '' '[dependencies]' {{quote(dependency)}} \
-        '' '[patch.crates-io]' "$patches" > "$dir/Cargo.toml"
+        '' '[patch.crates-io]' "$patches" > "$new/Cargo.toml"
+    # Cargo rechecks a source with a newer mtime, so an unchanged file is not rewritten.
+    update() { cmp -s "$1" "$2" || cp "$1" "$2"; }
+    update "$new/lib.rs" "$dir/src/lib.rs"
+    update "$new/Cargo.toml" "$dir/Cargo.toml"
     # Seeded so the app resolves the versions this workspace locks.
-    cp "$root/Cargo.lock" "$dir/Cargo.lock"
+    update "$root/Cargo.lock" "$dir/Cargo.lock"
 
 # Each link on docs/index.html, after the id of the last section or heading before it ("top" if none)
 [private]
@@ -398,15 +422,15 @@ images:
         docker image inspect "$ref" > /dev/null 2>&1 || ".regtest-images/${ref%%:*}" | docker load
     done 3<<< "$refs"
 
-# The e2e scenarios, each on a regtest network of its own in Docker; a filter picks some
-e2e filter="": images
+# The e2e scenarios, each on a regtest network of its own in Docker, `threads` at once; a filter picks some
+e2e filter="" threads="4": images
     cargo build -q -p tender-daemon
-    cargo test -p tender-cli --test e2e -- --ignored --skip faults:: {{quote(filter)}}
+    cargo test -p tender-cli --test e2e -- --ignored --skip faults:: --test-threads={{quote(threads)}} {{quote(filter)}}
 
 # Run the scenarios that fail or hold store calls (spec 01, Failure modes) against a tenderd built with fault-injection
-e2e-faults filter="faults::": images
+e2e-faults filter="faults::" threads="4": images
     cargo build -q -p tender-daemon --features fault-injection --target-dir target/faults
-    TENDER_E2E_TENDERD={{quote(justfile_directory() / "target/faults/debug/tenderd")}} cargo test -p tender-cli --test e2e -- --ignored {{quote(filter)}}
+    TENDER_E2E_TENDERD={{quote(justfile_directory() / "target/faults/debug/tenderd")}} cargo test -p tender-cli --test e2e -- --ignored --test-threads={{quote(threads)}} {{quote(filter)}}
 
 # Remove test networks over 30 minutes old (all of them with `all`) and slots nothing holds
 e2e-clean which="":

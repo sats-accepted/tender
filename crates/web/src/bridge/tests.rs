@@ -1365,7 +1365,7 @@ async fn a_connection_that_sends_no_request_head_in_time_is_closed() {
         .await
         .unwrap();
     let mut answer = Vec::new();
-    tokio::time::timeout(READ_TIMEOUT * 5, idle.read_to_end(&mut answer))
+    tokio::time::timeout(READ_TIMEOUT * 10, idle.read_to_end(&mut answer))
         .await
         .unwrap()
         .unwrap();
@@ -1538,10 +1538,12 @@ async fn a_page_body_not_whole_in_time_is_a_408_signed_on_the_api_and_unsigned_o
     let daemon = Daemon::start(&dir.socket(), |_| json(StatusCode::OK, "{}"));
     let (state, stderr) = state(dir.socket());
     let started = Instant::now();
-    let (answer, body) =
-        tokio::time::timeout(READ_TIMEOUT * 5, handled(&state, new_invoice_with(Stalled)))
-            .await
-            .unwrap();
+    let (answer, body) = tokio::time::timeout(
+        READ_TIMEOUT * 10,
+        handled(&state, new_invoice_with(Stalled)),
+    )
+    .await
+    .unwrap();
     assert!(started.elapsed() >= READ_TIMEOUT);
     assert_eq!(answer.status(), StatusCode::REQUEST_TIMEOUT);
     assert_eq!(problem_type(&body), "/problems/web-body-timeout");
@@ -1552,8 +1554,8 @@ async fn a_page_body_not_whole_in_time_is_a_408_signed_on_the_api_and_unsigned_o
     assert_eq!(header(&answer, "tender-mac"), None);
     assert_eq!(
         stderr.text(),
-        "error: the body of POST /api/invoices was not whole within 1 s\nerror: the body of \
-         POST /session was not whole within 1 s; later failures of an exchange's body are not \
+        "error: the body of POST /api/invoices was not whole within 0 s\nerror: the body of \
+         POST /session was not whole within 0 s; later failures of an exchange's body are not \
          said\n"
     );
     assert!(daemon.seen().is_empty());

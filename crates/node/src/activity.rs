@@ -695,10 +695,18 @@ pub(crate) async fn record_ln_send_failed(
     Ok(())
 }
 
+/// Whether an `os_` row may finalize; `Defer` while its send stays in `Sends::open`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum OnchainSendFinalization {
+    Allow,
+    Defer,
+}
+
 pub(crate) fn project_onchain_send(
     id: OnchainSendId,
     send: &OnchainSend,
     view: &SendView,
+    finalization: OnchainSendFinalization,
     existing_created_at: Option<u64>,
     now_secs: u64,
 ) -> ActivityEntry {
@@ -768,7 +776,7 @@ pub(crate) fn project_onchain_send(
     };
     ActivityEntry {
         created_at_secs: existing_created_at.unwrap_or(now_secs),
-        finalized,
+        finalized: finalized && finalization == OnchainSendFinalization::Allow,
         kind: ActivityKind::OnchainSend {
             address,
             amount,
@@ -795,6 +803,7 @@ pub(crate) async fn record_onchain_send(
     send: &OnchainSend,
     view: &SendView,
     mode: OnchainSendWriteMode,
+    finalization: OnchainSendFinalization,
     now_secs: u64,
 ) -> Result<(), ActivityStoreError> {
     let key = ActivityId::OnchainSend(id);
@@ -822,6 +831,7 @@ pub(crate) async fn record_onchain_send(
                 id,
                 send,
                 view,
+                finalization,
                 existing_created_at,
                 now_secs,
             ))
@@ -2263,7 +2273,7 @@ fn snapshot_onchain_for_baseline(
     })
 }
 
-async fn seed_unfinalized_for_baseline_with(
+async fn seed_open_sends(
     source: &impl BaselineNodeSource,
     kv: &KvStore,
     activity: &ActivityStore,
@@ -2271,6 +2281,10 @@ async fn seed_unfinalized_for_baseline_with(
 ) -> Result<(), BaselineSeedError> {
     let ids = kv.onchain_sends.open_ids();
     for id in ids {
+        let held = kv.onchain_sends.lock(id).await;
+        if !kv.onchain_sends.is_open(&held) {
+            continue;
+        }
         let Some(send) = (match kv.onchain_send(id).await {
             Ok(Some(send)) => Some(send),
             Ok(None) => None,
@@ -2289,10 +2303,21 @@ async fn seed_unfinalized_for_baseline_with(
             &send,
             &view,
             OnchainSendWriteMode::Upsert,
+            OnchainSendFinalization::Defer,
             now_secs,
         )
         .await?;
     }
+    Ok(())
+}
+
+async fn seed_unfinalized_for_baseline_with(
+    source: &impl BaselineNodeSource,
+    kv: &KvStore,
+    activity: &ActivityStore,
+    now_secs: u64,
+) -> Result<(), BaselineSeedError> {
+    seed_open_sends(source, kv, activity, now_secs).await?;
     let splice_ins = match kv.list_splice_ins().await {
         Ok(records) => {
             if records.undecodable > 0 {
@@ -2567,6 +2592,7 @@ pub(crate) fn join_live_entries(
                         *id,
                         send,
                         view,
+                        OnchainSendFinalization::Allow,
                         Some(entry.created_at_secs),
                         entry.created_at_secs,
                     );
@@ -3488,6 +3514,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "walks one send through self-send, eviction, bump and splice-out"
+    )]
     fn onchain_send_tracks_self_send_splice_out_eviction_and_rbf_bump() {
         let addr = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
         let id = OnchainSendId([33; 32]);
@@ -3503,7 +3533,14 @@ mod tests {
         self_view
             .tx_deltas
             .insert(tx1, delta(51_000, 50_000, Some(1_000), true));
-        let self_entry = project_onchain_send(id, &direct, &self_view, None, 100);
+        let self_entry = project_onchain_send(
+            id,
+            &direct,
+            &self_view,
+            OnchainSendFinalization::Allow,
+            None,
+            100,
+        );
         assert!(self_entry.finalized);
         assert_eq!(
             self_entry.net_delta().unwrap(),
@@ -3518,7 +3555,14 @@ mod tests {
         evicted_view
             .tx_deltas
             .insert(tx1, delta(51_000, 0, Some(1_000), false));
-        let evicted_entry = project_onchain_send(id, &direct, &evicted_view, None, 101);
+        let evicted_entry = project_onchain_send(
+            id,
+            &direct,
+            &evicted_view,
+            OnchainSendFinalization::Allow,
+            None,
+            101,
+        );
         assert!(!evicted_entry.finalized);
         assert_eq!(
             evicted_entry.net_delta().unwrap(),
@@ -3543,7 +3587,14 @@ mod tests {
         bumped_view
             .tx_deltas
             .insert(tx2, delta(52_500, 0, Some(2_500), true));
-        let bumped_entry = project_onchain_send(id, &bumped, &bumped_view, Some(100), 102);
+        let bumped_entry = project_onchain_send(
+            id,
+            &bumped,
+            &bumped_view,
+            OnchainSendFinalization::Allow,
+            Some(100),
+            102,
+        );
         assert_eq!(bumped_entry.created_at_secs, 100);
         assert_eq!(
             bumped_entry.net_delta().unwrap(),
@@ -3573,7 +3624,14 @@ mod tests {
                 delta(0, 50_000, Some(1_500), false),
             )]),
         };
-        let splice_self = project_onchain_send(id, &splice_send, &splice_view, None, 103);
+        let splice_self = project_onchain_send(
+            id,
+            &splice_send,
+            &splice_view,
+            OnchainSendFinalization::Allow,
+            None,
+            103,
+        );
         assert_eq!(
             splice_self.net_delta().unwrap(),
             Priced::Known(SignedMsat(-1_500_000))
@@ -4579,6 +4637,79 @@ mod tests {
         }
     }
 
+    struct ConfirmedDirect(Txid);
+
+    impl BaselineNodeSource for ConfirmedDirect {
+        fn onchain_seed_snapshot(
+            &self,
+            splice_txids: Vec<Txid>,
+        ) -> impl std::future::Future<Output = Result<OnchainSeedSnapshot, BaselineSeedError>>
+        {
+            EmptyBaseline.onchain_seed_snapshot(splice_txids)
+        }
+
+        fn send_view(
+            &self,
+            _id: OnchainSendId,
+            _query: SendQuery,
+        ) -> impl std::future::Future<Output = Result<SendView, BaselineSeedError>> {
+            let mut view = SendView::default();
+            view.direct
+                .tx_statuses
+                .insert(self.0, confirmed_status(FINALIZATION_DEPTH));
+            std::future::ready(Ok(view))
+        }
+    }
+
+    #[test]
+    fn baseline_seeding_leaves_an_open_send_unfinalized_and_skips_one_closed_under_its_lock() {
+        let (_, kv, activity) = make_store();
+        let id = OnchainSendId([92; 32]);
+        let row = ActivityId::OnchainSend(id);
+        let tx = txid(92);
+        let send = direct_send(
+            "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080",
+            tx,
+            10_000,
+            500,
+        );
+        let source = ConfirmedDirect(tx);
+
+        block_on(async {
+            wait_scan(&activity).await;
+            let held = kv.onchain_sends.lock(id).await;
+            kv.write_onchain_send(&held, &send).await.unwrap();
+            kv.onchain_sends.set_open(&held, true);
+
+            let (seeded, ()) = tokio::join!(
+                biased;
+                seed_unfinalized_for_baseline_with(&source, &kv, &activity, 200),
+                async {
+                    kv.onchain_sends.set_open(&held, false);
+                    drop(held);
+                }
+            );
+            seeded.unwrap();
+            assert_eq!(activity.read_entry(row).await.unwrap(), None);
+
+            let held = kv.onchain_sends.lock(id).await;
+            kv.onchain_sends.set_open(&held, true);
+            drop(held);
+            seed_unfinalized_for_baseline_with(&source, &kv, &activity, 201)
+                .await
+                .unwrap();
+            let entry = activity.read_entry(row).await.unwrap().unwrap();
+            assert!(!entry.finalized);
+            assert!(matches!(
+                entry.kind,
+                ActivityKind::OnchainSend {
+                    status: OnchainSendActivityStatus::Confirmed,
+                    ..
+                }
+            ));
+        });
+    }
+
     #[test]
     fn baseline_seeding_passes_over_an_undecryptable_value_and_stops_on_other_read_errors() {
         let send_id = OnchainSendId([90; 32]);
@@ -4600,7 +4731,7 @@ mod tests {
                             10_000,
                             500,
                         );
-                        let held = kv.onchain_sends.lock_for_test(send_id).await;
+                        let held = kv.onchain_sends.lock(send_id).await;
                         healthy.write_onchain_send(&held, &send).await.unwrap();
                         kv.onchain_sends.set_open(&held, true);
                     } else {
@@ -4702,7 +4833,7 @@ mod tests {
                 (hist_id, &hist_send),
                 (open_id, &open_send),
             ] {
-                let held = kv.onchain_sends.lock_for_test(id).await;
+                let held = kv.onchain_sends.lock(id).await;
                 kv.write_onchain_send(&held, send).await.unwrap();
             }
 
@@ -4712,6 +4843,7 @@ mod tests {
                 &folded_send,
                 &confirmed_view,
                 OnchainSendWriteMode::Upsert,
+                OnchainSendFinalization::Allow,
                 10,
             )
             .await
@@ -4799,6 +4931,7 @@ mod tests {
                 &folded_send,
                 &confirmed_view,
                 OnchainSendWriteMode::Upsert,
+                OnchainSendFinalization::Allow,
                 200,
             )
             .await
@@ -4814,6 +4947,7 @@ mod tests {
                 &folded_send,
                 &reorged_view,
                 OnchainSendWriteMode::Upsert,
+                OnchainSendFinalization::Allow,
                 201,
             )
             .await
@@ -4838,6 +4972,7 @@ mod tests {
                 &failed_send,
                 &SendView::default(),
                 OnchainSendWriteMode::Upsert,
+                OnchainSendFinalization::Allow,
                 202,
             )
             .await
@@ -4860,6 +4995,7 @@ mod tests {
                 &retrying,
                 &SendView::default(),
                 OnchainSendWriteMode::Upsert,
+                OnchainSendFinalization::Allow,
                 203,
             )
             .await
@@ -5285,9 +5421,10 @@ mod tests {
 
         block_on(async {
             wait_scan(&activity).await;
-            let held = kv.onchain_sends.lock_for_test(open_id).await;
+            let held = kv.onchain_sends.lock(open_id).await;
             kv.write_onchain_send(&held, &open_send).await.unwrap();
             kv.onchain_sends.set_open(&held, true);
+            drop(held);
             kv.write_splice_in(&SpliceInRecord {
                 user_splice_id: splice_uid,
                 rate: FeeRate::from_sat_per_kwu(500),

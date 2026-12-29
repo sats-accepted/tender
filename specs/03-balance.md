@@ -606,7 +606,10 @@ There are eight activity kinds, keyed by fixed-width lowercase hex identifiers:
   at least `6` blocks deep (`FINALIZATION_DEPTH = 6`, matching
   `ANTI_REORG_DELAY`), immediately on creation or settlement (`lr_`,
   `ls_::Settled`, and `un_`), or immediately for terminal zero-delta entries
-  (failed `si_`, and non-open failed or conflicted `os_`). Failed `ls_` sends
+  (failed `si_`, and non-open failed or conflicted `os_`). An `os_` entry does
+  not finalise at any depth while its send stays in the open set, including
+  when a request or baseline seeding writes it; it finalises once the send
+  leaves the set. Failed `ls_` sends
   have zero delta and are foldable into the checkpoint, while remaining
   unfinalised so a retry can reuse the key. A `cc_` entry transitions to
   `Settled` under the same predicate that clears `uncounted` for that channel

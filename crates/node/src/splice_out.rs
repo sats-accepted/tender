@@ -1576,6 +1576,7 @@ async fn bump_direct<N: SpliceOutNode>(
                 &signed,
                 &view,
                 activity::OnchainSendWriteMode::Upsert,
+                activity::OnchainSendFinalization::Defer,
                 activity::unix_now_secs(),
             )
             .await
@@ -5705,7 +5706,7 @@ pub(crate) mod tests {
         let (memory, kv) = store();
         let node = FakeNode::usable();
         block_on(begin_unasked(&kv, OTHER_ID, request(), ESTIMATE));
-        let held = block_on(kv.onchain_sends.lock_for_test(OTHER_ID));
+        let held = block_on(kv.onchain_sends.lock(OTHER_ID));
         let before = memory.mutations();
 
         let reason = quoted(&memory, &kv, &node, request()).unwrap_err();

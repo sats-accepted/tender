@@ -33,7 +33,7 @@ use tokio::runtime::Handle;
 use tokio::sync::{OwnedMutexGuard, mpsc};
 use tokio::task::JoinError;
 
-use crate::activity::{self, OnchainSendWriteMode};
+use crate::activity::{self, OnchainSendFinalization, OnchainSendWriteMode};
 use crate::activity_store::{ActivityStore, ActivityStoreError};
 use crate::kv::{
     KvError, KvOperation, KvStore, ONCHAIN_PAYMENTS_SECONDARY, PRIMARY, RecordDecodeError, kv_io,
@@ -390,6 +390,7 @@ impl<N> Decided<N> {
             &send,
             &SendView::default(),
             OnchainSendWriteMode::Upsert,
+            OnchainSendFinalization::Defer,
             false,
         )
         .await;
@@ -459,6 +460,7 @@ async fn record_direct_prepared<N: SpliceOutNode>(
         &signed,
         &SendView::default(),
         OnchainSendWriteMode::Upsert,
+        OnchainSendFinalization::Defer,
         false,
     )
     .await;
@@ -648,6 +650,7 @@ async fn make_splice<N: SpliceOutNode>(
                 &send,
                 &SendView::default(),
                 OnchainSendWriteMode::Upsert,
+                OnchainSendFinalization::Defer,
                 false,
             )
             .await;
@@ -2081,7 +2084,7 @@ pub(crate) struct SendLock {
 }
 
 impl Sends {
-    async fn lock(&self, id: OnchainSendId) -> SendLock {
+    pub(crate) async fn lock(&self, id: OnchainSendId) -> SendLock {
         let lock = {
             let mut locks = self.locks.lock().unwrap_or_else(PoisonError::into_inner);
             locks.retain(|_, lock| lock.strong_count() > 0);
@@ -2114,11 +2117,6 @@ impl Sends {
     fn open(&self) -> Vec<OnchainSendId> {
         let open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
         open.iter().copied().collect()
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn lock_for_test(&self, id: OnchainSendId) -> SendLock {
-        self.lock(id).await
     }
 
     pub(crate) fn open_ids(&self) -> Vec<OnchainSendId> {
@@ -2176,7 +2174,7 @@ impl Sends {
         }
     }
 
-    fn is_open(&self, held: &SendLock) -> bool {
+    pub(crate) fn is_open(&self, held: &SendLock) -> bool {
         let open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
         open.contains(&held.id)
     }
@@ -2265,6 +2263,38 @@ pub(crate) trait SendOracle {
         id: OnchainSendId,
         op_id: OnchainOperationId,
     ) -> impl Future<Output = Result<(), Self::Error>>;
+}
+
+/// Whether `send` is in `Sends::open` once this observation of it is applied. Outside the loop an
+/// open splice send stays open, so that the loop observes its final transition.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "the transition flags the caller derives from the send before and after"
+)]
+fn will_stay_open(
+    was_open: bool,
+    send: &OnchainSend,
+    signed_open: bool,
+    direct_signed_now: bool,
+    direct_bump_signed_now: bool,
+    observe: &Observe<'_>,
+) -> bool {
+    if matches!(send.recorded, Recorded::Negotiating) {
+        return true;
+    }
+    match observe {
+        Observe::Collect(_) | Observe::Replay | Observe::Seed => signed_open,
+        Observe::OutsideLoop => {
+            if matches!(send.recorded, Recorded::Failed(_))
+                || direct_signed_now
+                || direct_bump_signed_now
+            {
+                signed_open
+            } else {
+                signed_open || was_open
+            }
+        }
+    }
 }
 
 /// Whether a send in `state` with LDK answer `view` may still confirm.
@@ -2381,7 +2411,36 @@ impl KvStore {
         } else {
             OnchainSendWriteMode::UpdateExistingOnly
         };
-        record_send_activity(activity, held.id, &send, &view, write_mode, strict).await?;
+        let signed_open = view.is_signed_open(&send);
+        let direct_signed_now = was_negotiating
+            && matches!(send.attempt.kind, AttemptKind::Direct { .. })
+            && send.attempt.built.is_some();
+        let direct_bump_signed_now = was_pending_direct_bump.is_some()
+            && send.pending_direct_bump().is_none()
+            && send.latest_direct_bump() == was_pending_direct_bump;
+        let stays_open = will_stay_open(
+            was_open,
+            &send,
+            signed_open,
+            direct_signed_now,
+            direct_bump_signed_now,
+            &observe,
+        );
+        let finalization = if stays_open {
+            OnchainSendFinalization::Defer
+        } else {
+            OnchainSendFinalization::Allow
+        };
+        record_send_activity(
+            activity,
+            held.id,
+            &send,
+            &view,
+            write_mode,
+            finalization,
+            strict,
+        )
+        .await?;
         if let Some(op_id) = pending_direct_op
             && matches!(view.direct.prepared, PreparedState::Found(_))
             && send.pending_direct_op_id(held.id).is_none()
@@ -2393,7 +2452,9 @@ impl KvStore {
             &send,
             &view,
             was_negotiating,
-            was_pending_direct_bump,
+            direct_signed_now,
+            direct_bump_signed_now,
+            stays_open,
             prior_closed_seen,
             observe,
         );
@@ -2401,6 +2462,7 @@ impl KvStore {
     }
 
     #[expect(
+        clippy::fn_params_excessive_bools,
         clippy::too_many_arguments,
         reason = "keeps prior transition flags together for open/seen event reconciliation"
     )]
@@ -2410,7 +2472,9 @@ impl KvStore {
         send: &OnchainSend,
         view: &SendView,
         was_negotiating: bool,
-        was_pending_direct_bump: Option<u32>,
+        direct_signed_now: bool,
+        direct_bump_signed_now: bool,
+        stays_open: bool,
         prior_closed_seen: Option<SeenSigned>,
         observe: Observe<'_>,
     ) {
@@ -2418,12 +2482,6 @@ impl KvStore {
         let signed_open = view.is_signed_open(send);
         let keep_open = view.is_open(send);
         let retain_seen = if keep_open { Seen::Keep } else { Seen::Drop };
-        let direct_signed_now = was_negotiating
-            && matches!(send.attempt.kind, AttemptKind::Direct { .. })
-            && send.attempt.built.is_some();
-        let direct_bump_signed_now = was_pending_direct_bump.is_some()
-            && send.pending_direct_bump().is_none()
-            && send.latest_direct_bump() == was_pending_direct_bump;
         if matches!(send.recorded, Recorded::Negotiating) {
             for splice in view
                 .splices
@@ -2434,26 +2492,10 @@ impl KvStore {
             {
                 self.onchain_sends.accept(*splice);
             }
-            self.onchain_sends.set_open(held, true);
         } else {
             self.onchain_sends.clear_settled(held, send);
-            match observe {
-                Observe::Collect(_) | Observe::Replay | Observe::Seed => {
-                    self.onchain_sends.set_open(held, signed_open);
-                }
-                Observe::OutsideLoop => {
-                    // Splice sends stay in `open` so the loop observes their final transition.
-                    if matches!(send.recorded, Recorded::Failed(_))
-                        || direct_signed_now
-                        || direct_bump_signed_now
-                    {
-                        self.onchain_sends.set_open(held, signed_open);
-                    } else if signed_open {
-                        self.onchain_sends.set_open(held, true);
-                    }
-                }
-            }
         }
+        self.onchain_sends.set_open(held, stays_open);
         match observe {
             Observe::Collect(events) => match send.shown(view) {
                 OnchainSendState::Failed(_) | OnchainSendState::Negotiating => {
@@ -3407,10 +3449,19 @@ async fn record_send_activity(
     send: &OnchainSend,
     view: &SendView,
     mode: OnchainSendWriteMode,
+    finalization: OnchainSendFinalization,
     strict: bool,
 ) -> Result<(), SettleError> {
-    match activity::record_onchain_send(activity, id, send, view, mode, activity::unix_now_secs())
-        .await
+    match activity::record_onchain_send(
+        activity,
+        id,
+        send,
+        view,
+        mode,
+        finalization,
+        activity::unix_now_secs(),
+    )
+    .await
     {
         Ok(()) => Ok(()),
         Err(source) if strict => Err(SettleError::Activity {
@@ -4807,6 +4858,7 @@ pub(crate) mod tests {
                 &sent,
                 &view,
                 OnchainSendWriteMode::Upsert,
+                OnchainSendFinalization::Allow,
                 10,
             )
             .await
@@ -4844,6 +4896,108 @@ pub(crate) mod tests {
             assert_eq!(
                 activity
                     .reconcile_settled_snapshot(snapshot(112, balance), &mut candidate)
+                    .await
+                    .unwrap(),
+                SettledReconcileResult::Balanced
+            );
+        });
+    }
+
+    #[test]
+    fn an_open_splice_send_six_deep_finalizes_only_once_it_leaves_the_open_set() {
+        let (_, kv) = store();
+        let activity = ActivityStore::new(kv.clone());
+        let mut sent = send_built(versions(&[7]));
+        if let Recorded::Signed(signed) = &mut sent.recorded {
+            signed.bump_splices = vec![SECOND];
+        }
+        let ldk = Ldk::with_rounds(&[confirmed(7, FINALIZATION_DEPTH)]);
+        let row = ActivityId::OnchainSend(ID);
+        let balance = Msat(100_000_000);
+        let snapshot = |secs: u64| SettledReconcileSnapshot {
+            balance_uncounted: false,
+            has_blocking_pending_part: false,
+            has_negotiating_onchain_send: false,
+            has_pending_outbound_htlcs: false,
+            lightning_synced_secs: Some(secs),
+            now_secs: secs,
+            onchain_synced_secs: Some(secs),
+            settled_balance: balance,
+            wallet_started_at_secs: 50,
+        };
+        let fill_and_checkpoint = async |first: u8| {
+            for byte in first..first + 50 {
+                activity::record_ln_receive(
+                    &activity,
+                    PaymentId([byte; 32]),
+                    PaymentHash([byte; 32]),
+                    1_000,
+                    Msat(0),
+                    u64::MAX - 500 + u64::from(byte),
+                )
+                .await
+                .unwrap();
+            }
+            activity
+                .run_checkpoint_step(MaxActivityEntries::new(50).unwrap(), 100)
+                .await
+                .unwrap();
+        };
+
+        block_on(async {
+            activity
+                .spawn_index_scan(&Handle::current())
+                .await
+                .unwrap()
+                .unwrap();
+            let held = kv.onchain_sends.lock(ID).await;
+            kv.write_onchain_send(&held, &sent).await.unwrap();
+            kv.onchain_sends.set_open(&held, true);
+            drop(held);
+
+            kv.settle_onchain_send(
+                &activity,
+                ID,
+                Queued::SinceTheStart,
+                Observe::OutsideLoop,
+                &ldk.oracle(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(kv.onchain_sends.open(), [ID]);
+            assert!(!activity.read_entry(row).await.unwrap().unwrap().finalized);
+            fill_and_checkpoint(100).await;
+            assert!(activity.read_entry(row).await.unwrap().is_some());
+
+            let mut events = Vec::new();
+            kv.settle_onchain_send(
+                &activity,
+                ID,
+                Queued::SinceTheStart,
+                Observe::Collect(&mut events),
+                &ldk.oracle(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(kv.onchain_sends.open(), []);
+            assert!(activity.read_entry(row).await.unwrap().unwrap().finalized);
+            fill_and_checkpoint(160).await;
+            assert_eq!(activity.read_entry(row).await.unwrap(), None);
+
+            let mut candidate = None;
+            for secs in [110, 111] {
+                activity
+                    .reconcile_settled_snapshot(snapshot(secs), &mut candidate)
+                    .await
+                    .unwrap();
+            }
+            handle_event_with(&kv, &activity, &failed_event(SECOND), &ldk.oracle())
+                .await
+                .unwrap();
+            assert_eq!(activity.read_entry(row).await.unwrap(), None);
+            assert_eq!(
+                activity
+                    .reconcile_settled_snapshot(snapshot(112), &mut candidate)
                     .await
                     .unwrap(),
                 SettledReconcileResult::Balanced
@@ -6651,6 +6805,7 @@ pub(crate) mod tests {
             &send(Recorded::Negotiating),
             &SendView::default(),
             OnchainSendWriteMode::Upsert,
+            OnchainSendFinalization::Allow,
             10,
         ))
         .unwrap();

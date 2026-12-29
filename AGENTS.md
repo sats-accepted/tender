@@ -95,7 +95,8 @@ checkout a network of its own to drive by hand with `just tender`, once
   (wallet-enabled `bitcoind` 32.1; in LDK Node, an older `bitcoind` times out
   `rbf_splice_out_max` deterministically, which looks like a regression) and
   `ELECTRS_EXE` (source-built Blockstream `electrs` from `nix/esplora.nix`,
-  `a5e1bd6ed`) alongside the pinned Rust toolchain and `libeatmydata` on Linux.
+  `a5e1bd6ed`) alongside the pinned Rust toolchain, `cargo-nextest` and
+  `libeatmydata` on Linux.
   Fall back to the fork's download script (`scripts/download_bitcoind_electrs.sh`
   in LDK Node, `scripts/download_bitcoind.sh` in LDK Server, or
   `contrib/download_bitcoind_electrs.sh` in rust-lightning) when reproducing an

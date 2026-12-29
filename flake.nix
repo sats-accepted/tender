@@ -214,6 +214,7 @@
           packages = [
             toolchain
             pkgs.bitcoind
+            pkgs.cargo-nextest
             esplora
           ]
           ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [

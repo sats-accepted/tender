@@ -750,7 +750,7 @@ pub(crate) fn replay_queued_events(
         runtime,
         node,
         || node.next_event(),
-        || node.event_handled(),
+        || runtime.block_on(node.event_handled_async()),
         |payment_hash| send_failure(node, payment_hash),
         |id, query| onchain_sends::send_view_on_node(node, id, query),
     )
@@ -978,8 +978,8 @@ async fn handle(
             }
             event = node.next_event_async() => event,
         };
-        on_event(node, kv, &mut state, sender, &event, || {
-            node.event_handled()
+        on_event(node, kv, &mut state, sender, &event, async || {
+            node.event_handled_async().await
         })
         .await?;
     }
@@ -1007,7 +1007,7 @@ async fn on_event(
     state: &mut LoopState,
     sender: &broadcast::Sender<WalletEvent>,
     event: &Event,
-    acknowledge: impl FnOnce() -> Result<(), NodeError>,
+    acknowledge: impl AsyncFnOnce() -> Result<(), NodeError>,
 ) -> Result<(), Unhandled> {
     if let Some(event) = translate(event) {
         if let WalletEvent::PaymentReceived { payment_hash } = event {
@@ -1050,7 +1050,7 @@ async fn on_event(
     }
     // An event not yet marked handled replays on the next start, which subscribers
     // reading the store take in their stride.
-    acknowledge().map_err(Unhandled::EventHandled)?;
+    acknowledge().await.map_err(Unhandled::EventHandled)?;
     // After `acknowledge`: `SpliceNegotiationFailed` stays pending in LDK until handled, so a
     // subscriber reading on `onchain_payment_failed` would otherwise still see `negotiating`.
     while let Ok(send_event) = state.queued_onchain_send_events.try_recv() {
@@ -1877,6 +1877,44 @@ mod tests {
         }
     }
 
+    /// A built node whose chain source is unreachable.
+    fn offline_node() -> Arc<Node> {
+        let mut builder = ldk_node::Builder::from_config(ldk_node::config::Config {
+            network: ldk_node::bitcoin::Network::Regtest,
+            ..ldk_node::config::Config::default()
+        });
+        builder.set_log_facade_logger();
+        builder.set_chain_source_esplora("http://127.0.0.1:1".to_string(), None);
+        Arc::new(
+            builder
+                .build_with_store(
+                    crate::Mnemonic::from_entropy(&[7; 16]).unwrap().entropy(),
+                    PaginatedKVStoreSyncWrapper(Arc::new(Memory::default())),
+                )
+                .unwrap(),
+        )
+    }
+
+    fn loop_state(kv: &KvStore) -> LoopState {
+        let config = SpliceInConfig {
+            lsp: usable_channel().counterparty.node_id,
+            max_splice_in_fee_rate: MaxSpliceInFeeRate::default(),
+            max_splice_in_fee_share: MaxSpliceInFeeShare::default(),
+        };
+        LoopState {
+            activity: ActivityStore::new(kv.clone()),
+            deadlines: Deadlines::default(),
+            driver: Driver::new(config, SpliceSlot::default()),
+            hand_offs: HandOffs::new(crate::StuckSendAfter::default()),
+            max_activity_entries: MaxActivityEntries::default(),
+            pending_reconcile_candidate: None,
+            queued_onchain_send_events: kv.onchain_sends.attach_events(),
+            seen_deposits: HashMap::new(),
+            splice_in_config: config,
+            wallet_started_at_secs: 0,
+        }
+    }
+
     #[test]
     fn a_running_nodes_signature_of_a_send_is_acknowledged_only_once_it_is_recorded() {
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -1893,43 +1931,19 @@ mod tests {
         let txid = Txid::from_byte_array([9; 32]);
         let signed = signature_of_a_send(&kv, handle, txid);
 
-        let mut builder = ldk_node::Builder::from_config(ldk_node::config::Config {
-            network: ldk_node::bitcoin::Network::Regtest,
-            ..ldk_node::config::Config::default()
-        });
-        builder.set_log_facade_logger();
-        builder.set_chain_source_esplora("http://127.0.0.1:1".to_string(), None);
-        let node = Arc::new(
-            builder
-                .build_with_store(
-                    crate::Mnemonic::from_entropy(&[7; 16]).unwrap().entropy(),
-                    PaginatedKVStoreSyncWrapper(Arc::new(Memory::default())),
-                )
-                .unwrap(),
-        );
-        let config = SpliceInConfig {
-            lsp: usable_channel().counterparty.node_id,
-            max_splice_in_fee_rate: MaxSpliceInFeeRate::default(),
-            max_splice_in_fee_share: MaxSpliceInFeeShare::default(),
-        };
-        let mut state = LoopState {
-            activity: ActivityStore::new(kv.clone()),
-            deadlines: Deadlines::default(),
-            driver: Driver::new(config, SpliceSlot::default()),
-            hand_offs: HandOffs::new(crate::StuckSendAfter::default()),
-            max_activity_entries: MaxActivityEntries::default(),
-            pending_reconcile_candidate: None,
-            queued_onchain_send_events: kv.onchain_sends.attach_events(),
-            seen_deposits: HashMap::new(),
-            splice_in_config: config,
-            wallet_started_at_secs: 0,
-        };
+        let node = offline_node();
+        let mut state = loop_state(&kv);
         let (sender, mut receiver) = broadcast::channel(BACKLOG);
 
         is_refusing.store(true, Ordering::SeqCst);
-        let refused = handle.block_on(on_event(&node, &kv, &mut state, &sender, &signed, || {
-            panic!("acknowledged though it was not recorded")
-        }));
+        let refused = handle.block_on(on_event(
+            &node,
+            &kv,
+            &mut state,
+            &sender,
+            &signed,
+            async || panic!("acknowledged though it was not recorded"),
+        ));
         assert!(matches!(
             refused,
             Err(Unhandled::OnchainSend(SettleError::Kv(KvError::Io { .. })))
@@ -1943,7 +1957,7 @@ mod tests {
             reason: OnchainSendFailure::Refused,
         });
         let mut is_acknowledged = false;
-        let acknowledge = || {
+        let acknowledge = async || {
             assert!(receiver.try_recv().is_err());
             is_acknowledged = true;
             Ok(())
@@ -1978,6 +1992,37 @@ mod tests {
             signed.versions.iter().collect::<Vec<_>>(),
             [&SignedVersion { txid, cost: None }]
         );
+    }
+
+    #[test]
+    fn a_failed_acknowledgement_is_awaited_and_ends_the_event_in_error() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = runtime.handle();
+        let kv = KvStore::in_memory();
+        let signed = signature_of_a_send(&kv, handle, Txid::from_byte_array([9; 32]));
+        let node = offline_node();
+        let mut state = loop_state(&kv);
+        let (sender, _) = broadcast::channel(BACKLOG);
+
+        let unacknowledged = handle.block_on(on_event(
+            &node,
+            &kv,
+            &mut state,
+            &sender,
+            &signed,
+            async || {
+                tokio::task::yield_now().await;
+                Err(NodeError::PersistenceFailed)
+            },
+        ));
+        assert!(matches!(
+            unacknowledged,
+            Err(Unhandled::EventHandled(NodeError::PersistenceFailed))
+        ));
     }
 
     #[test]
@@ -2692,9 +2737,14 @@ mod tests {
         let (sender, _) = broadcast::channel(BACKLOG);
 
         let live_err = handle
-            .block_on(on_event(&node, &kv, &mut state, &sender, &recv, || {
-                panic!("acknowledged though activity write failed")
-            }))
+            .block_on(on_event(
+                &node,
+                &kv,
+                &mut state,
+                &sender,
+                &recv,
+                async || panic!("acknowledged though activity write failed"),
+            ))
             .unwrap_err();
         assert!(matches!(
             live_err,
@@ -2725,17 +2775,24 @@ mod tests {
 
         let ack_saw_checkpoint = std::cell::Cell::new(None);
         handle
-            .block_on(on_event(&node, &kv, &mut state, &sender, &recv, || {
-                let err = memory
-                    .read(
-                        kv::PRIMARY,
-                        kv::ACTIVITY_META_SECONDARY,
-                        kv::ACTIVITY_CHECKPOINT_KEY,
-                    )
-                    .unwrap_err();
-                ack_saw_checkpoint.set(Some(err.kind()));
-                Ok(())
-            }))
+            .block_on(on_event(
+                &node,
+                &kv,
+                &mut state,
+                &sender,
+                &recv,
+                async || {
+                    let err = memory
+                        .read(
+                            kv::PRIMARY,
+                            kv::ACTIVITY_META_SECONDARY,
+                            kv::ACTIVITY_CHECKPOINT_KEY,
+                        )
+                        .unwrap_err();
+                    ack_saw_checkpoint.set(Some(err.kind()));
+                    Ok(())
+                },
+            ))
             .unwrap();
         assert_eq!(ack_saw_checkpoint.get(), Some(io::ErrorKind::NotFound));
         let meta_after = handle.block_on(activity.read_meta()).unwrap();

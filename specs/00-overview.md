@@ -366,6 +366,7 @@ daemon does not register a webhook.
 | LSP double-spends its input to a zero-confirmation splice, on purpose or because it reused a coin it had not reserved | The splice never confirms. The old funding output is still unspent, but the wallet's commitments on it were revoked by the updates made after the splice locked, so the channel can only be closed by the LSP or on a revoked state | The LSP can take the whole channel balance, not only what the splice added (inference from how splicing reuses commitment numbers, not traced in LDK's code) |
 | The wallet broadcasts a revoked state | Nothing. Only a buggy or malicious wallet does this, or one on a stale store (above) | The LSP claims the state's outputs with the revocation key. With no reserve the wallet's side of that state may be empty, so the wallet risks nothing by trying. This is the risk the LSP accepts for its clients. On a stale store that side can be the whole channel balance (above) |
 | RGS snapshot unavailable | Sends route on the last snapshot applied. On a cold start a send routes on the invoice's route hints alone, and one they do not reach is refused, naming the RGS server and why the sync failed (Routing) | Unaffected |
+| A store write stalls while the wallet stops | The stop waits. The event loop awaits an event's acknowledgement without blocking a thread, but ends only between events. LDK Node's `stop` still blocks, so the wallet runs it on a blocking thread | Unaffected |
 | Wallet state lost, seed kept | See Open questions | See Open questions |
 
 ## Boundaries & constraints
@@ -639,12 +640,14 @@ checked on the date in External evidence.
 ### LDK and rust-lightning
 
 - **Current fork pins** (`github.com/amackillop/rust-lightning`, branch
-  `wallet-0.3`, based on upstream v0.3.0-rc5; checked 2026-12-23): wallet pins
-  `b050555cf`, LSP (via LDK Server `3c4a656` / LDK Node `8902f23`) pins
+  `wallet-0.3`, based on upstream v0.3.0-rc5; checked 2026-12-29): wallet pins
+  `750a731ba`, LSP (via LDK Server `3c4a656` / LDK Node `8902f23`) pins
   `8653ce2e1`. Wallet-only additions above `8653ce2e1` change no feature bits
   or wire messages: `ChannelManager::has_pending_inbound_payment`,
   `InboundHTLCStateDetails::AwaitingCommitmentToRemoveFulfill` (fork variant
-  253), `UnilateralClose`/`Claim` broadcast tag fixes, and four `OutputSweeper`
+  253), `UnilateralClose`/`Claim` broadcast tag fixes,
+  `ChannelMonitor::{has_payment_preimage, open_bump_claims}`, and four
+  `OutputSweeper`
   commits from upstream PR #5181 (retaining a broadcast sweep until a
   replacement meets LDK's fee rule, plus the fork's fee-bump adjustment;
   spec 03, External evidence). Both ends share the fork patches: per-splice
@@ -841,7 +844,7 @@ checked on the date in External evidence.
 - **Current fork pins** (`github.com/amackillop/ldk-node` and
   `github.com/amackillop/ldk-server`, both branch `wallet-0.3`; checked
   2026-12-29):
-  - **Wallet LDK Node (`333f05c`, on rust-lightning `b050555cf`)**: based on
+  - **Wallet LDK Node (`b108638`, on rust-lightning `750a731ba`)**: based on
     upstream main past `09dc294` plus `ldk-node#1231` (v0.3.0-rc5),
     `ldk-node#1050` (serialised `EventQueue`), and optional `aws-lc-rs` rustls
     provider (`23d1c3b`, spec 01). Carries wallet-only patches
@@ -875,7 +878,10 @@ checked on the date in External evidence.
     broadcast-time splice application and `self_role` provenance,
     `prepared_onchain_txs` namespace and prepare/broadcast/RBF APIs,
     `ChannelClosed` extra fields, `tx_wallet_delta`, sweeper prevouts in
-    wallet graph, read-only send and splice-out estimates, spec 03), and a
+    wallet graph, read-only send and splice-out estimates, spec 03),
+    `Node::event_handled_async`, `Node::has_open_bump_claims`, recording and
+    input reservation for wallet-funded bump transactions, a close and HTLC
+    claim fee planner (`CloseBumpConfig`), and a
     `bdk_wallet = "=3.2.0"` pin (avoiding a
     3.2.1 regression that breaks 8 upstream wallet unit tests).
   - **LSP LDK Server (`3c4a656`, pinning LDK Node `8902f23` on rust-lightning
@@ -1154,15 +1160,16 @@ checked on the date in External evidence.
   commitment feerate would bring back the disagreement this spec rejects.
   Settled by an LDK Node hook that refuses an inbound channel by type, or a
   check once the channel exists and what the wallet does on a mismatch.
-- **Leaving the forks.** The wallet runs the fork's LDK Node `333f05c` on
-  rust-lightning `b050555cf` and the LSP its `8902f23` on rust-lightning
+- **Leaving the forks.** The wallet runs the fork's LDK Node `b108638` on
+  rust-lightning `750a731ba` and the LSP its `8902f23` on rust-lightning
   `8653ce2e1` (both on branch `wallet-0.3`), through LDK Server `3c4a656`. The
   wallet also takes esplora-client, bdk_esplora and
   bitcoin-payment-instructions from forks (External evidence). Settled when
   the upstream projects take the following:
   - Upstream rust-lightning takes `ChannelManager::has_pending_inbound_payment`,
     `InboundHTLCStateDetails::AwaitingCommitmentToRemoveFulfill` (variant 253),
-    the commitment and HTLC claim broadcast tag fixes, PR #5181's sweeper
+    the commitment and HTLC claim broadcast tag fixes, the `ChannelMonitor`
+    preimage and open-claim queries, PR #5181's sweeper
     commits with the fork's fee bump of a batch holding an uneconomic input,
     the in-flight cap following splices
     (`outbound_max_htlc_value_in_flight_msat` at odd TLV `1_000_001`), and the
@@ -1173,6 +1180,8 @@ checked on the date in External evidence.
     253, `OutboundJITChannelState::PendingSplice` at tag 253, and
     `settled_fee_payment_htlcs` at odd TLV `1_000_001`).
   - Upstream LDK Node takes `ldk-node#1231`, `PaymentReceiveFailed`,
+    `event_handled_async`, the open-claim query, bump transaction recording
+    and reservation, the close and claim fee planner,
     `Event::SpliceDiscarded` (variant 249, `FundingTxCandidate.user_splice_id`
     at fork TLV `1_000_001`), `Node::splice_in_with_inputs`,
     `Node::splice_request_pending`, the splice min-depth knobs, the LSPS2

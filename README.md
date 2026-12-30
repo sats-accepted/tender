@@ -64,24 +64,30 @@ unifies features across the app, so the feature applies to the one `lightning`
 that every crate in the app uses
 ([spec 00, External evidence](specs/00-overview.md#external-evidence)).
 
-An app that has its own TLS provider and keeps LDK Node's state in VSS starts
-with `Wallet::start_with_store`:
+An app that has its own TLS provider and keeps LDK Node's state in VSS turns on
+`storage-vss`:
 
 ```toml
 [dependencies]
 tender-node = { git = "https://github.com/sats-accepted/tender", rev = "<commit>", default-features = false, features = ["storage-vss"] }
 ```
 
-Such an app builds its `VssStoreBuilder` with the `store_id` that
-`Mnemonic::vss_store_id` gives.
+It starts with `Wallet::start_with_vss`, which builds the store from a
+`VssConfig`, takes [spec 05](specs/05-vss-lease.md)'s lease and releases it on a
+clean stop. The store needs a `vss-server` that implements the lease. An empty
+store opens only with `VssStartMode::InitializeEmpty`. The app passes a
+lease-loss callback, and unless it builds with `panic = "abort"` it must halt
+from that callback. `VssConfig` also takes a `FreshnessCell`, which lets a later
+start refuse a rolled-back store ([spec 06](specs/06-freshness.md)). `tenderd`
+has no VSS flags yet.
 
 A store that you pass to `Wallet::start_with_store` must keep [spec 04's
 contract](specs/04-store.md#contract-for-a-hosts-own-kvstore) for a host's own
 store. Item 1 comes first: one exclusive writer session, so that no earlier
 instance's write or delete can still commit once the wallet starts. A
-`VssStore` meets that item with [spec 05](specs/05-vss-lease.md)'s lease, which
-needs a `vss-server` that implements it. An empty store opens only with
-`VssStartMode::InitializeEmpty`.
+`VssStore` that the app builds itself meets that item with the same lease, and
+takes the `store_id` that `Mnemonic::vss_store_id` gives. For that store the
+wallet does not release the lease, and it refuses a force-close.
 
 Cargo reads `[patch]` only from the root of the workspace that it builds. The
 app's root `Cargo.toml` therefore needs every `[patch.crates-io]` entry in this

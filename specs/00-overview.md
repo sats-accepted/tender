@@ -1162,6 +1162,12 @@ checked on the date in External evidence.
   5 s idle limit, and a separate cap on error response bodies. LDK Node and
   `vss-client-ng` both name it `rev = "a3c8aa8"`; Cargo builds a second
   `bitreq` for another spelling of the same commit.
+- **`vss-server`** (`github.com/amackillop/vss-server`, branch `wallet-lease`
+  `6b123c1` on upstream `4063706`; checked 2026-12-30): adds the lease tables,
+  the four lease RPCs, write fencing, byte limits on `user_token`, `store_id`
+  and keys (`impls/src/postgres_store.rs`), HTTP keep-alive, and `405` with
+  `Allow: POST` on the lease routes (`server/src/vss_service.rs`). This repo
+  does not build or deploy it.
 - **`bitcoin-payment-instructions`**
   (`github.com/amackillop/bitcoin-payment-instructions`, branch `wallet-0.3`
   `50562a8` on Forgejo `main` `9761188` / 0.9.0-rc1; checked 2026-12-21):

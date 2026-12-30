@@ -251,7 +251,7 @@ footer {
 <header>
 <h1>Tender, explained</h1>
 <p class="lede">Self-custodial Lightning for merchants with one channel to the LSP, one spendable balance, and zero channel management. This page is a visual map; the <a href="../specs/00-overview.md">specs</a> hold the full rules and external evidence.</p>
-<p class="stamp">Checked against the code at <code class="commit" id="checked-against">a39d6bf</code>. See <a href="../README.md">README.md</a> to build and run the local regtest stack.</p>
+<p class="stamp">Checked against the code at <code class="commit" id="checked-against">09b0164</code>. See <a href="../README.md">README.md</a> to build and run the local regtest stack.</p>
 </header>
 
 <nav aria-label="Contents">
@@ -338,7 +338,7 @@ footer {
 <text x="642" y="246" text-anchor="middle" class="small">compact routing graph snapshots</text>
 
 <rect x="540" y="280" width="204" height="62" rx="6" class="box-ext"/>
-<text x="642" y="303" text-anchor="middle" class="title">VSS (planned)</text>
+<text x="642" y="303" text-anchor="middle" class="title">VSS (library only)</text>
 <text x="642" y="320" text-anchor="middle" class="small">encrypted remote KV state</text>
 <text x="642" y="334" text-anchor="middle" class="small">lease &amp; freshness (specs 05–06)</text>
 
@@ -732,7 +732,7 @@ footer {
 <rect x="218" y="66" width="176" height="84" rx="6" class="box-accent"/>
 <text x="306" y="90" text-anchor="middle" class="title">2. Durable KV gate</text>
 <text x="306" y="108" text-anchor="middle" class="small">SQLite WAL + FULL fsync</text>
-<text x="306" y="124" text-anchor="middle" class="small">(remote VSS planned)</text>
+<text x="306" y="124" text-anchor="middle" class="small">(or a host or VSS store)</text>
 <text x="306" y="140" text-anchor="middle" class="small">did the write commit?</text>
 
 <rect x="454" y="18" width="290" height="72" rx="6" class="box-core"/>
@@ -752,7 +752,7 @@ footer {
 <text x="418" y="46" text-anchor="end" class="small" style="fill: var(--core)">ok</text>
 <text x="418" y="182" text-anchor="end" class="small" style="fill: var(--risk)">err</text>
 </svg>
-<figcaption>Separately, event-loop or activity KV errors stop the event loop before it acknowledges the event (<code>/events</code> answers <code>503</code> while <code>tenderd</code> keeps serving until signalled). Unrecoverable channel-monitor persistence errors halt LDK directly. Local data dirs hold an exclusive flock; remote VSS lease (spec 05) and <code>FreshnessCell</code> (spec 06) are planned.</figcaption>
+<figcaption>Separately, event-loop or activity KV errors stop the event loop before it acknowledges the event (<code>/events</code> answers <code>503</code> while <code>tenderd</code> keeps serving until signalled). Unrecoverable channel-monitor persistence errors halt LDK directly. Local data dirs hold an exclusive flock. A VSS store that <code>Wallet::start_with_vss</code> builds is held by a server lease (spec 05). Its keys are checked against a manifest, and only a host that supplies a <code>FreshnessCell</code> also catches a rollback of the whole store (spec 06). <code>tenderd</code> has no VSS flags yet.</figcaption>
 </figure>
 
 <div class="outcome"><strong>Funds &amp; recovery:</strong> On a critical send, lock-owner, or prepared-tx write failure, <code>tenderd</code> stops accepting sends and exits rather than acting on uncertain state. On an event-loop write error, the loop stops before it acknowledges the event, while <code>tenderd</code> keeps serving until signalled. Restarting after fixing disk health repairs open records and replays unacknowledged events.</div>
@@ -872,9 +872,9 @@ footer {
 </tr>
 <tr>
 <td>Storage</td>
-<td>Local SQLite (WAL + FULL); VSS planned</td>
-<td>Crash-safe local state; remote encrypted state planned</td>
-<td>Remote VSS requires planned lease (spec 05) and optional freshness cell (spec 06)</td>
+<td>Local SQLite (WAL + FULL); VSS for library hosts, not yet <code>tenderd</code></td>
+<td>Crash-safe local state, or encrypted remote state</td>
+<td>VSS needs a <code>vss-server</code> with leases (spec 05); without a <code>FreshnessCell</code> it trusts the server not to roll back (spec 06)</td>
 <td><a href="../specs/04-store.md#behaviour">spec 04</a></td>
 </tr>
 </tbody>

@@ -31,7 +31,7 @@ instance from racing the first. The remote store itself must fence stale
 writes and deletes on `lease_epoch` and halt superseded instances on evidence.
 
 **Rejected: relying on VSS's `global_version` or per-key versions alone
-without a server-side `lease_epoch`.** At fork `cc477bc`, `VssStore` sends
+without a server-side `lease_epoch`.** Upstream LDK Node's `VssStore` sends
 `version: -1` and `global_version: None` on every `PutObjectRequest` and
 `version: -1` on every `DeleteObjectRequest`, so it overwrites unconditionally
 (External evidence). Even with real conditional per-key versions (spec 06), upstream
@@ -107,7 +107,7 @@ across two keyspaces and double the internal runtimes and connections of
   The derivation is
   `HMAC-SHA256(key = vss_seed_bytes, msg = "tender-vss-store-id-v1:" || network)`,
   encoded as 64 lowercase ASCII hex characters, which fits within
-  `vss-server`'s 120-character `store_id` column limit (External evidence).
+  `vss-server`'s limit of 120 UTF-8 bytes on a `store_id` (External evidence).
   BIP32 master bytes do not vary by network (spec 02), so including `network`
   keeps networks distinct. The library derives the id from the mnemonic and the
   network, so no embedder repeats the derivation.
@@ -177,6 +177,14 @@ across two keyspaces and double the internal runtimes and connections of
   - An unpatched upstream `vss-server` lacks `/vss/getLease` and
     `/vss/acquireLease` and returns `400 Bad Request` (External evidence).
     `VssStore` refuses to start (`UnsupportedServer`) rather than run unfenced.
+- **Request limits**: a write or delete is refused with
+  `INVALID_REQUEST_EXCEPTION` if its `user_token` or `store_id` is over 120
+  bytes, or a key is over 600 bytes. The limits count UTF-8 bytes, not
+  characters. The four lease RPCs also refuse an empty `store_id`. On a leased
+  store, a direct write or delete of the server's global version key is refused
+  the same way, because it would reset the store's global version counter.
+- **Methods**: a lease route asked with anything but `POST` answers
+  `405 Method Not Allowed` with `Allow: POST`.
 
 ### Acquisition, lease policy and handoff
 
@@ -334,7 +342,8 @@ across two keyspaces and double the internal runtimes and connections of
   `MissingFreshnessManifest` (spec 06), `FreshnessMismatch` (spec 06),
   `FreshnessCellFailed` (spec 06), `UnsupportedServer`, `AuthFailed`,
   `UnsupportedSchemaVersion`, `TransportFailed`, `KeyDerivationFailed`, and
-  `TlsCryptoProviderMissing`.
+  `TlsCryptoProviderMissing`. `Wallet::start_with_vss` reports a store's refusal
+  as `StartError::OpenVssStore`, which carries the `VssStoreBuildError` whole.
 
 ### Transaction fencing, per-key sequence and retry idempotency
 
@@ -409,7 +418,9 @@ across two keyspaces and double the internal runtimes and connections of
   Otherwise it returns `LEASE_EPOCH_MISMATCH_EXCEPTION`.
 - `VssStore` never retries `LEASE_EPOCH_MISMATCH_EXCEPTION`,
   `LEASE_HELD_EXCEPTION`, `CONFLICT_EXCEPTION`, `AuthError`,
-  `InvalidRequestError`, `NoSuchKeyError`, or `VSSVersionMismatchError`.
+  `InvalidRequestError`, `NoSuchKeyError`, `VSSVersionMismatchError`, or
+  `ResponseBodyTooLarge`, a response over the client's cap, which the same
+  request would exceed again.
 
 ### Liveness heartbeat, halt on evidence only and quiescence-gated release
 
@@ -435,7 +446,13 @@ across two keyspaces and double the internal runtimes and connections of
     with `panic = "abort"`, matching LDK Node's `PostgresStore` (External
     evidence). Any embedder that runs on a leased remote store must either
     build with `panic = "abort"` or halt or reset the device immediately on
-    `VssLeaseLost`.
+    `VssLeaseLost`. Halting on `VssLeaseLost` alone does not cover a frozen
+    freshness gate, which it does not report (spec 06, Failure modes).
+  - For a host that does not abort on panic, the store first calls the host's
+    `on_lease_lost` callback, once, on one of its own threads.
+    `Wallet::start_with_vss` requires it, and `Wallet::vss_lease_lost` then
+    reports the loss. A loss first found by `ReleaseLease` is only returned
+    from the release.
 - **Quiescence before `ReleaseLease` (clean shutdown and startup-failure
   cleanup)**:
   1. **Before `Node::start`** (setup, schema, or freshness refusal), no LDK
@@ -448,9 +465,12 @@ across two keyspaces and double the internal runtimes and connections of
      error after start), end Tender's event loop (if started) and call
      `Node::stop()`. Confirm that peer disconnects, all background tasks
      (broadcast and sync loops), and the background processor joined cleanly
-     with no timeout or panic.
+     with no timeout or panic. Then wait up to 10 s for the writes that
+     `Wallet` calls left running (spec 01). A node that had already fail-stopped
+     answers at once without that wait, which counts as writes not ended.
   4. **Fail closed if quiescence is uncertain.** If any task timed out,
-     panicked, or failed to stop, **do not call `ReleaseLease`**. Leave the
+     panicked, or failed to stop, or the wait for `Wallet`'s writes was skipped
+     or ran out, **do not call `ReleaseLease`**. Leave the
      lease `held` and halt or abort.
   5. Once quiescence is confirmed, stop `RenewLease`, drop every `lazy: true`
      removal still waiting its turn so that none takes it, and drain all
@@ -483,7 +503,7 @@ across two keyspaces and double the internal runtimes and connections of
 | The VSS server is unreachable while the node runs | `RenewLease` failures and timeouts are logged without halting the node, so the node rides out transient outages (while `last_heartbeat_at` goes stale). Channel updates stall on remote writes. If persistence fails unrecoverably after `VssStore`'s retry policy, LDK panics or halts (spec 04). When VSS returns, the node continues on its held epoch unless a successor took over during the outage. In that case the next renewal or write returns `LEASE_EPOCH_MISMATCH_EXCEPTION` and halts the node | Unaffected during the outage if no other instance took over, within `to_self_delay` (spec 01, Failure modes). If a successor took over during the outage while this instance stayed alive, BOLT 5 risk applies |
 | `ReleaseLease` fails with a transport error on clean shutdown (the reply may have dropped after commit) | Shutdown logs the ambiguity. Under `Strict`, or `DeviceId` from another device, the next start tries a normal start first and uses `--force-takeover <epoch>` only if `LEASE_HELD_EXCEPTION` names `<epoch>` and the user confirms that no live instance holds it. Under `TakeoverOnStart`, or `DeviceId` on the same device, the next start reclaims directly | Unaffected if no live successor holds the lease. A blind forced takeover over a live successor risks the BOLT 5 penalty |
 | Node quiescence or store drain is uncertain during clean shutdown or startup-failure wind-down | `ReleaseLease` is not called and the process halts or aborts, leaving the lease `held`. Under `Strict`, the user must verify that the process stopped and run `--force-takeover <epoch>` to resume | Unaffected. Failing closed prevents stale signing or broadcast work from surviving behind a cleanly released lease |
-| Two instances run on a host-supplied `KVStore` without exclusive sessions or store-enforced fencing (including unpatched `VssStore` at fork `cc477bc` or a cloned handle) | Nothing refuses the second instance. Both overwrite keys unconditionally | At risk: two instances advance channel state from one base and can broadcast a revoked commitment (BOLT 5) |
+| Two instances run on a host-supplied `KVStore` without exclusive sessions or store-enforced fencing (including upstream LDK Node's unpatched `VssStore` or a cloned handle) | Nothing refuses the second instance. Both overwrite keys unconditionally | At risk: two instances advance channel state from one base and can broadcast a revoked commitment (BOLT 5) |
 | A stateless device (VSS only) is lost, and the mnemonic is kept | To resume with full channel state, a new device on the same mnemonic, network and VSS URL starts directly under `TakeoverOnStart`, or, under `DeviceId` or `Strict`, observes the held epoch and runs `--force-takeover <epoch>` | The wallet's |
 
 ## Boundaries & constraints
@@ -537,8 +557,8 @@ Hard constraints:
   `panic = "abort"` (matching LDK Node's `PostgresStore`), and any embedder on
   a leased remote store must build with `panic = "abort"` or halt or reset the
   device immediately on `VssLeaseLost`.
-- Nothing on the `Wallet::start_with_store` path requires local storage or a
-  data directory.
+- Neither `Wallet::start_with_vss` nor `Wallet::start_with_store` requires
+  local storage or a data directory.
 - LDK Node's `VssStore` spawns an internal two-worker `StoreRuntime` plus a
   scoped setup thread (External evidence). A custom `PaginatedKVStore` can
   avoid `VssStore`'s extra threads, but not LDK Node's requirement for
@@ -548,109 +568,113 @@ Hard constraints:
 
 ### LDK Node
 
-- **Background broadcast without store consultation** (fork `cc477bc`, branch
-  `wallet-0.3`, checked 2026-12-18): `src/tx_broadcaster.rs:38-71, 130-153`
-  and `src/chain/mod.rs:625-660` drain queued transactions in a background
-  loop directly to the chain source without consulting the store.
-- **`VssStore` writes, schema fallback, encryption, runtime, retries and setup
-  errors** (fork `cc477bc`, branch `wallet-0.3`, checked 2026-12-18;
-  `src/io/vss_store.rs` and `src/builder.rs`):
-  - `write_internal` (`:583-599`) sends `version: -1`, `global_version: None`,
-    one item; `remove_internal` (`:627-634`) sends `version: -1`.
-  - `determine_and_write_schema_version` (`:825-935`) runs on a scoped OS
-    thread (`:136-152`) and falls back to `VssSchemaVersion::V0` (empty AAD,
-    unobfuscated namespaces, `:64-66, 565-567, 885-903`) if `bdk_wallet#` keys
-    exist without `vss_schema_version`.
-  - `VssStoreBuilder::build_with_header_provider` (`:1130-1138`) collapses
-    setup errors into `VssStoreBuildError::StoreSetupFailed` (`:957-967`),
-    which becomes `BuildError::KVStoreSetupFailed`
-    (`src/builder.rs:2817-2825`).
-  - `VssSchemaVersion::V1` (`:68`) obfuscates `primary#secondary` and `key`
-    (`:407-414`), passes obfuscated `store_key` as AAD (`:565-567, 586-589`),
-    derives encryption and obfuscation keys via HMAC-SHA256 from `vss_seed`
-    (`:114-116, 796-807`) at BIP32 `m/877'` (`VSS_HARDENED_CHILD_INDEX = 877`,
-    `:79, 1013-1022, 1112-1123`), and `build_with_sigs_auth` (`:1008-1033`)
-    derives `SigsAuthProvider` at `m/877'/139'` (`:80`).
-  - `VssStore` spawns a two-worker `StoreRuntime`
-    (`INTERNAL_RUNTIME_WORKERS = 2`, `:85, 111-112`), paginates at
-    `PAGE_SIZE = 50` (`:77, 697`), and retries errors other than
-    `NoSuchKeyError`, `InvalidRequestError`, `ConflictError`, and
-    `VSSVersionMismatchError` up to 100 attempts / 180 s accumulated sleep
-    delay (`:809-823`). Its doc comment (`:1002-1004`) warns that
-    unrecoverable persistence failure panics LDK.
-- **`vss_seed_bytes` derivation and `NodeEntropy` visibility** (fork `1567da0`,
-  branch `wallet-0.3`, checked 2026-12-21): `VssStoreBuilder::build_with_header_provider`
-  (`src/io/vss_store.rs:1108-1123`, as `:1012-1029` and `:1055-1072`) derives
-  `vss_seed_bytes` via `Xpriv::new_master(network, node_entropy.to_seed_bytes())`
-  at `m/877'`. `NodeEntropy::to_seed_bytes` is `pub(crate)`
-  (`src/entropy.rs:62`), so an embedder cannot read the seed back from
-  `NodeEntropy`.
-- **Startup wind-down, quiescence, empty store and `PostgresStore` lease
-  precedent** (fork `cc477bc`, branch `wallet-0.3`, checked 2026-12-18):
-  - `Node::start` (`src/lib.rs:319-329, 466-490, 595-601`) winds down partial
-    starts via `self.shutdown()` (`:1068-1096`), `Node::stop` (`:1047-1060`)
-    returns `Error::NotRunning` on an unstarted node, and
-    `Runtime::wait_on_background_tasks` / `wait_on_background_processor_task`
-    (`src/runtime.rs:197-267`) abort on timeout without returning quiescence
-    status.
-  - When `ChannelManager` is `NotFound` (`src/builder.rs:2296-2305,
-    2329-2335`), LDK Node silently constructs a fresh `ChannelManager` with no
-    channels.
-  - `PostgresStore` (`src/io/postgres_store/mod.rs:48-51, 134-142, 228-279,
-    342-370, 651-685, 871-915, 933-980`; `src/builder.rs:808-817`) takes a 30 s
-    lease (`BuildError::KVStoreAlreadyInUse` if held), renews every 10 s with a
-    10 s timeout, checks the lease with `FOR KEY SHARE` on every write/remove,
-    releases best-effort on drop, and panics on lease loss, requiring
-    `panic = "abort"`.
-- **Lazy removals** (fork `0624eff`, branch `wallet-0.3`, checked 2026-12-24;
+- **Background broadcast** (fork `596e1da`, checked 2026-12-31):
+  `src/tx_broadcaster.rs:244-262` queues each package and
+  `src/chain/mod.rs:642-682` drains the queue to the chain source in a
+  background loop. Before it sends, it records facts about the package in the
+  store, where a failed write is only logged (`src/wallet/mod.rs:530-545`), and
+  it holds a package back only when the package carries a channel open whose
+  record cannot be written (`src/wallet/owned_locks.rs:662-690`). Inference: a
+  commitment broadcast needs no successful store write.
+- **Upstream `VssStore` writes, schema fallback and setup errors** (upstream
+  `09dc294`, the fork's base, checked 2026-12-31; `src/io/vss_store.rs`):
+  `write_internal` (`:561-603`) sends `version: -1`, `global_version: None` and
+  one item, and `remove_internal` (`:605-640`) sends `version: -1`.
+  `determine_and_write_schema_version` (`:815-915`) falls back to
+  `VssSchemaVersion::V0` if `bdk_wallet#` keys exist without
+  `vss_schema_version`. `build_with_header_provider` (`:1092-1118`) collapses
+  setup errors into `VssStoreBuildError::StoreSetupFailed`, which becomes
+  `BuildError::KVStoreSetupFailed` (`src/builder.rs:931-933`).
+- **`VssStore` encryption, runtime and retries** (fork `596e1da`, checked
+  2026-12-31; `src/io/vss_store.rs`): the `V1` schema obfuscates
+  `primary#secondary` and `key` (`:570-600`), passes the obfuscated key as AAD
+  (`:730, 742`), and derives encryption and obfuscation keys by HMAC-SHA256
+  from `vss_seed` (`:1058-1072`). The only schema it accepts is `V1`
+  (`:1138-1165`). `build_with_sigs_auth` (`:1454-1480`) derives the seed at
+  BIP32 `m/877'` (`VSS_HARDENED_CHILD_INDEX`, `:94`) and `SigsAuthProvider` at
+  `m/877'/139'` (`:95`). The store spawns a two-worker `StoreRuntime`
+  (`:100, 122`), paginates at `PAGE_SIZE = 50` (`:89`), and retries up to 100
+  attempts or 180 s of accumulated delay, except on missing-key,
+  invalid-request, conflict, version-mismatch, lease, authentication and
+  oversized-response errors (`:1077-1112`). Its builder warns that an
+  unrecoverable persistence failure may panic LDK (`:1449`).
+- **`vss_seed_bytes` derivation and `NodeEntropy` visibility** (fork
+  `596e1da`, checked 2026-12-31): `build_with_header_provider`
+  (`src/io/vss_store.rs:1554-1580`) derives `vss_seed_bytes` via
+  `Xpriv::new_master(network, node_entropy.to_seed_bytes())` at `m/877'`.
+  `NodeEntropy::to_seed_bytes` is `pub(crate)` (`src/entropy.rs:62`), so an
+  embedder cannot read the seed back from `NodeEntropy`.
+- **Startup wind-down and quiescence** (upstream `09dc294` and fork `596e1da`,
+  checked 2026-12-31): upstream `Node::start` winds a partial start down with
+  `shutdown()` (`src/lib.rs:303-320`), `Node::stop` returns
+  `Error::NotRunning` on an unstarted node (`:960-976`), and the runtime aborts
+  tasks that time out without reporting it (`src/runtime.rs:197-268`). The
+  fork's `shutdown()` returns whether every task ended
+  (`src/lib.rs:4092-4119`), and `Node::stop_with_quiescence` reports it
+  (`:1087`).
+- **Empty store** (fork `596e1da`, checked 2026-12-31): when `ChannelManager`
+  is not found (`src/builder.rs:2574-2620`), LDK Node constructs a fresh one
+  with no channels.
+- **`PostgresStore` lease precedent** (fork `596e1da`, checked 2026-12-31;
+  `src/io/postgres_store/mod.rs:48-51, 134-142, 228-279, 342-370, 651-685,
+  871-915, 933-980`; `src/builder.rs:978-1000`): takes a 30 s lease
+  (`BuildError::KVStoreAlreadyInUse` if held), renews every 10 s with a 10 s
+  timeout, checks the lease with `FOR KEY SHARE` on every write and remove,
+  releases best-effort on drop, and panics on lease loss, requiring
+  `panic = "abort"`.
+- **Lazy removals** (fork `596e1da`, checked 2026-12-31;
   `src/io/vss_store.rs`): a `lazy: true` `remove` waits for a store-wide
-  permit, then its key's lock, and goes over a second `VssClient` (`:268-303,
-  391`). It is tried three times, 0.5 s and 1.5 s apart with up to 100 ms of
-  jitter each (`:836-846` and `vss-client-ng` `src/util/retry.rs`), and a
-  failure is logged (`:299`). The commit that adds this (`0624eff`) states
-  that `VssClient` keeps one connection per server, on which a write waits for
-  the answers to all earlier requests. LDK Node sets `maximum_pending_updates`
-  to 100 (`src/builder.rs:135`) and does not call `cleanup_stale_updates`.
+  permit, then its key's lock, and goes over a second `VssClient`
+  (`:345-410, 151`), because a client sends everything over one connection, on
+  which a write waits for the answers to earlier requests (`:492-494`). It is
+  tried three times, 0.5 s and 1.5 s apart with up to 100 ms of jitter each
+  (`:1081-1099`), and a failure is logged (`:400-404`). LDK Node sets
+  `maximum_pending_updates` to 100 (`src/builder.rs:137`) and does not call
+  `cleanup_stale_updates`.
 
 ### rust-lightning
 
-- **In-memory commitment broadcast without storage write** (fork `8653ce2e1`,
-  pinned by `cc477bc`, checked 2026-12-18): `lightning/src/chain/channelmonitor.rs:6039-6052,
-  6481-6544` (`should_broadcast_holder_commitment_txn`) decides on block
-  processing whether HTLC timeouts require force-closing and queues the holder
-  commitment from in-memory state without writing to storage (`:2376-2384`
-  notes penalty risk for stale commitments).
-- **Lost lazy removals** (fork `b050555cf`, checked 2026-12-24;
+- **In-memory commitment broadcast without a storage write** (fork
+  `79ba40fef`, checked 2026-12-31; `lightning/src/chain/channelmonitor.rs`):
+  block processing calls `should_broadcast_holder_commitment_txn`
+  (`:6106, 6546-6605`), which decides from in-memory state whether an HTLC
+  timeout requires a force-close, and the holder commitment is queued from
+  memory (`:4137`). The public broadcast method's documentation notes the risk
+  of being punished for a stale commitment (`:2430-2434`).
+- **Lost lazy removals** (fork `79ba40fef`, checked 2026-12-31;
   `lightning/src/util/persist.rs`): after a full monitor write the persister
-  removes the last `maximum_pending_updates + 1` updates lazily (`:1837`, 101
-  with LDK Node's 100). Stale updates are "not a problem for data integrity,
-  since updates are only read that are higher than the stored
-  [`ChannelMonitor`]'s `update_id`" (`:951-952`, filtered at `:1493`).
-  Leftovers stay until the channel is archived; anything left under an archived
-  monitor is removed non-lazily on the next build (`:1258-1259, 1683-1707`).
+  removes the last `maximum_pending_updates + 1` updates lazily
+  (`:1836-1838, 1917-1925`, 101 with LDK Node's 100). Stale updates are "not a
+  problem for data integrity, since updates are only read that are higher than
+  the stored [`ChannelMonitor`]'s `update_id`" (`:950-952`, filtered at
+  `:1493`). Leftovers stay until the channel is archived; anything left under
+  an archived monitor is removed non-lazily on the next build
+  (`:1258-1261, 1683-1704`).
 
 ### vss-client-ng
 
-- **Retries, request timeouts and `SigsAuth`** (0.6.0, `b8dc43ef`, checked
-  2026-12-18 and 2026-12-24):
-  - `MaxTotalDelayRetryPolicy` (`src/util/retry.rs:190-208`) caps accumulated
+- **Retries, request timeouts and `SigsAuth`** (fork `acfc061a`, checked
+  2026-12-31):
+  - `MaxTotalDelayRetryPolicy` (`src/util/retry.rs:208-226`) caps accumulated
     retry delay; the limits are the caller's (LDK Node's are above).
-    `VssClient::put_object` and `delete_object`
-    (`src/client.rs:117-155`) resend request bodies without per-key sequence
-    guards (`vss-server` `postgres_store.rs:391-415, 479-489`).
-  - Per-request timeout is 10 s (`src/client.rs:20, 209`), including each of
-    the two requests of an LNURL-auth login
-    (`src/headers/lnurl_auth_jwt.rs:93, 107`). Inference: a lazy removal to an
-    unresponsive server holds its turn for about 32 s, or at most about 92 s
-    under LNURL auth where an attempt may first log in.
-  - `SigsAuth` (`src/headers/sigs_auth.rs:15-78`) produces the secp256k1
+    `VssClient::put_object` and `delete_object` (`src/client.rs:134-190`)
+    resend the same request, so its `lease_epoch` and `key_seq` reach the
+    server unchanged.
+  - Per-request timeout is 10 s (`src/client.rs:24, 309`) and 5 s for
+    `renewLease` (`:25, 228-233`). Each of the two requests of an LNURL-auth
+    login has 10 s (`src/headers/lnurl_auth_jwt.rs:51, 94, 108`). Inference: a
+    lazy removal to an unresponsive server holds its turn for about 32 s, or at
+    most about 92 s under LNURL auth where an attempt may first log in.
+  - `SigsAuth` (`src/headers/sigs_auth.rs:22-120`) produces the secp256k1
     signature header validated by `vss-server`.
+  - A response body over 16 MiB is refused unless the caller raises the cap
+    (`src/client.rs:26, 87-90, 310`).
 
 ### vss-server
 
-- **Schema, routing, `SigsAuth` and versioning**
-  (`406370659b56dda44cf7c69faf6a0fb7582a731b`, matching `vss-client-ng` 0.6.0,
-  checked 2026-12-18):
+- **Unpatched schema, routing, `SigsAuth` and versioning** (upstream
+  `406370659b56dda44cf7c69faf6a0fb7582a731b`, the fork's base, checked
+  2026-12-18):
   - `impls/src/postgres/sql/v0_create_vss_db.sql:1-11`:
     `PRIMARY KEY (user_token, store_id, key)`; `user_token` and `store_id` are
     `varchar(120)`.
@@ -671,3 +695,11 @@ Hard constraints:
     (`vss.proto:142-168`, `postgres_store.rs:495-519, 627-655`) has no
     `global_version` and its 0-row result does not distinguish an absent key
     from a present key with a mismatched version (`:642-649`).
+- **Leases and write fencing** (fork `6b123c1`, checked 2026-12-31):
+  `server/src/vss_service.rs` adds `/getLease`, `/acquireLease`, `/renewLease`
+  and `/releaseLease`, answers them `405` with `Allow: POST` for any other
+  method (`:105-111, 152-190, 420-428`), and still answers an unknown path
+  `400` (`:191-195`). `impls/src/postgres_store.rs` limits `user_token` and
+  `store_id` to 120 bytes and keys to 600 (`:42-44, 91-103`), and on a leased
+  store tells an absent key from a version mismatch on a conditional
+  `DeleteObject` (`:1190-1222`).

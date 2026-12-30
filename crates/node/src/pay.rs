@@ -1273,10 +1273,9 @@ impl Wallet {
         if attempt == Attempt::Again {
             // Gone before LDK can fail this attempt, so no reason outlives the attempt it was for.
             let kv = self.kv.clone();
-            joined(
-                self.runtime
-                    .spawn(async move { kv.forget_send_failure(payment_hash).await }),
-            )
+            joined(self.detached.spawn_tracked(&self.runtime, async move {
+                kv.forget_send_failure(payment_hash).await
+            }))
             .await
             .map_err(shutdown)?
             .map_err(PayError::Kv)?;

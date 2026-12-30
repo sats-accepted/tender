@@ -388,7 +388,9 @@ or expires.
   its turn when those in flight end, and the event loop never waits for them.
   A receive waits up to 10 s for a start, or for the buys one is queued
   behind, and is then refused with `503`. One whose caller goes away while it
-  waits buys nothing.
+  waits buys nothing. Once the buy has begun it goes on without its caller, so
+  that no invoice goes unrecorded, and a stop waits for it, within a bound
+  (spec 01, Processes).
 - A send's start excludes the others from its first check until LDK's answer
   is on record. No other splice of the wallet's can start in between, so the
   unlocked splice it looks for is still the whole answer when it asks LDK. It

@@ -33,6 +33,7 @@ use tokio::time::Instant;
 use crate::activity;
 use crate::activity_store::ActivityStore;
 use crate::channels::{ChannelState, closing};
+use crate::detached::DetachedTasks;
 use crate::kv::{KvError, KvStore, SpliceInRecordState};
 use crate::onchain_sends::{
     AttemptKind, Observe, OnchainPayment, OnchainSend, OnchainSendEvent, OnchainSendId,
@@ -1061,6 +1062,7 @@ impl Patience {
 #[derive(Clone)]
 struct Sender<N> {
     activity: ActivityStore,
+    detached: DetachedTasks,
     kv: KvStore,
     limit: MaxOnchainSendFeeRate,
     node: N,
@@ -1082,6 +1084,7 @@ impl<N: SpliceOutNode> Sender<N> {
             kv,
             limit,
             node,
+            ..
         } = self;
         // Check `id` itself before other sends so a repeat under `id` reports itself (spec 03).
         kv.no_onchain_send_in_the_way(&activity, id, &request, &node, patience)
@@ -1165,9 +1168,13 @@ impl<N: SpliceOutNode> Sender<N> {
             let _entered = runtime.enter();
             tokio::time::timeout_at(patience.until, slot.start())
         };
+        let detached = self.detached.clone();
         let task = match waiting.await {
-            Err(_) => runtime.spawn(self.not_begun(id, request, patience)),
-            Ok(starting) => runtime.spawn(self.send(starting, id, request, duplicate, patience)),
+            Err(_) => detached.spawn_tracked(runtime, self.not_begun(id, request, patience)),
+            Ok(starting) => detached.spawn_tracked(
+                runtime,
+                self.send(starting, id, request, duplicate, patience),
+            ),
         };
         task.await
             .map_err(|source| OnchainSendError::new(id, OnchainSendReason::Unfinished(source)))?
@@ -1221,6 +1228,7 @@ async fn preflight<N: SpliceOutNode>(
 #[derive(Clone)]
 struct Bumper<N> {
     activity: ActivityStore,
+    detached: DetachedTasks,
     kv: KvStore,
     node: N,
 }
@@ -1242,8 +1250,9 @@ impl<N: SpliceOutNode> Bumper<N> {
         let starting = waiting.await.map_err(|_| {
             BumpOnchainError::new(id, BumpOnchainReason::SlotTaken { waited: wait })
         })?;
-        runtime
-            .spawn(self.bump(starting, id, fee_rate, patience))
+        let detached = self.detached.clone();
+        detached
+            .spawn_tracked(runtime, self.bump(starting, id, fee_rate, patience))
             .await
             .map_err(|source| BumpOnchainError::new(id, BumpOnchainReason::Unfinished(source)))?
     }
@@ -1255,7 +1264,9 @@ impl<N: SpliceOutNode> Bumper<N> {
         fee_rate: SatPerVb,
         patience: Patience,
     ) -> Result<OnchainPayment, BumpOnchainError> {
-        let Self { activity, kv, node } = self;
+        let Self {
+            activity, kv, node, ..
+        } = self;
         let held = kv.lock_onchain_send(id, patience).await.map_err(|err| {
             let reason = match err.into_reason() {
                 OnchainSendReason::StateUnknown { waited } => {
@@ -1969,6 +1980,7 @@ impl Wallet {
     ) -> Result<OnchainPayment, BumpOnchainError> {
         let bumper = Bumper {
             activity: self.activity.clone(),
+            detached: self.detached.clone(),
             kv: self.kv.clone(),
             node: LspNode {
                 node: Arc::clone(&self.node),
@@ -1983,6 +1995,7 @@ impl Wallet {
     fn sender(&self) -> Sender<LspNode> {
         Sender {
             activity: self.activity.clone(),
+            detached: self.detached.clone(),
             kv: self.kv.clone(),
             limit: self.max_onchain_send_fee_rate,
             node: LspNode {
@@ -2478,6 +2491,7 @@ pub(crate) mod tests {
     fn sender(kv: &KvStore, node: &FakeNode) -> Sender<FakeNode> {
         Sender {
             activity: ActivityStore::new(kv.clone()),
+            detached: DetachedTasks::default(),
             kv: kv.clone(),
             limit: MaxOnchainSendFeeRate::default(),
             node: node.clone(),
@@ -4596,6 +4610,7 @@ pub(crate) mod tests {
     ) -> Result<OnchainPayment, BumpOnchainError> {
         let bumper = Bumper {
             activity: ActivityStore::new(kv.clone()),
+            detached: DetachedTasks::default(),
             kv: kv.clone(),
             node: node.clone(),
         };
@@ -5202,6 +5217,7 @@ pub(crate) mod tests {
         let guard = block_on(slot.start());
         let bumper = Bumper {
             activity: ActivityStore::new(kv.clone()),
+            detached: DetachedTasks::default(),
             kv: kv.clone(),
             node: FakeNode::over(Ldk::default()),
         };

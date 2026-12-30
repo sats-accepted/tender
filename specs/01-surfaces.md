@@ -85,13 +85,27 @@ detection.
   04, Failure modes).
 - `Wallet::stop` reports how the event loop ended along with its own result,
   because a stop ends the only handle that could read it. It succeeds only if
-  the loop stopped as told and the node stopped. If the loop ended on an error,
+  the loop stopped as told, the node stopped, and any detached writes finished
+  within the stop timeout. If the loop ended on an error,
   either before the stop or on the event it was handling when told to stop,
   `Wallet::stop` fails with that error. A failure of the node's own stop
   carries the loop's error too, so neither error hides the other. An event of
   the node's that the loop left unhandled replays at the next start, and that
   start's repair takes up an expiry the loop left. The daemon writes the
   failure to stderr and exits 1.
+- A call a host has given up on can leave a write running: a receive's buy and
+  record, a send or fee bump on chain, or the removal of an earlier send's
+  failure before a retry. Once the node has stopped, `Wallet::stop` waits for
+  them for at most 10 s (`DETACHED_STOP_WAIT`), longer than the 5 s LDK Node
+  gives the LSP to answer a buy (External evidence) and short enough that a
+  stalled store cannot hold a stop indefinitely. If any still runs then,
+  `Wallet::stop` fails with `StopError::DetachedTasksTimedOut`, which counts
+  them and carries the loop's error, if it had one. Those writes go on for as
+  long as the runtime does, so an embedder has no signal that they are done
+  before it builds again on the same store. The daemon exits, which counts as
+  a kill for them (spec 04, Failure modes). The wait does not cover the call
+  that hands a Lightning send to LDK Node, which finishes on its own thread if
+  its caller gives up.
 - A daemon that cannot serve, as when another already answers on its
   socket, still stops the wallet it started, then exits 1. If the stop fails
   too, or a second signal quits it, stderr names both errors.
@@ -880,7 +894,8 @@ detection.
   A panic in it is caught, and the node stops itself as if it had returned,
   unless that thread is already unwinding, when the process aborts. The library
   never exits on its own. Once the node has fail-stopped, `Wallet::stop`
-  answers `NotRunning` at once. The node's own stop runs on, detached, and does
+  answers `NotRunning` at once, without the wait for writes left running
+  (Processes). The node's own stop runs on, detached, and does
   not report when it ends, so an embedder has no signal that the old node's
   work is done before it builds again on the same store.
 - The library's `aws-lc-rs` feature, on by default, gives LDK Node its

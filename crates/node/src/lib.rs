@@ -8,6 +8,7 @@ mod balance;
 #[cfg(test)]
 mod bench;
 mod channels;
+mod detached;
 #[cfg(any(test, feature = "fault-injection"))]
 pub mod faults;
 mod follow;
@@ -45,6 +46,7 @@ pub use activity_store::{
 pub use address::AddressError;
 pub use balance::{BalanceError, BalanceReport, WalletSyncTimes};
 pub use channels::{Channel, ChannelState, ChannelsError, Commitments, Funding};
+use detached::{DETACHED_STOP_WAIT, DetachedTasks};
 pub use follow::{FollowError, InvoiceEnd, SendEnd};
 use hand_off::HandOffs;
 pub use invoices::{
@@ -224,6 +226,18 @@ pub enum StartError {
 /// unhandled, to replay at the next start.
 #[derive(Debug, thiserror::Error)]
 pub enum StopError {
+    /// The node stopped, but writes of calls already made were still running when the wait for
+    /// them ran out. They go on for as long as the runtime runs.
+    #[error(
+        "the node stopped, but {remaining} of the wallet's write tasks still ran after {waited:?}{}",
+        loop_ended_on(unhandled.as_deref())
+    )]
+    DetachedTasksTimedOut {
+        remaining: usize,
+        /// The error the event loop ended on, `None` if it stopped as told.
+        unhandled: Option<Arc<Unhandled>>,
+        waited: Duration,
+    },
     /// The node stopped, but the event loop had ended on an error.
     #[error("the event loop ended on an error")]
     Events(#[source] Arc<Unhandled>),
@@ -255,18 +269,34 @@ fn loop_ended_on(unhandled: Option<&Unhandled>) -> String {
 }
 
 impl StopError {
-    /// What a stop came to, from the node's stop and the error the event loop ended on.
-    fn of(
-        stopped: Result<Result<(), NodeError>, JoinError>,
-        unhandled: Option<Arc<Unhandled>>,
-    ) -> Result<(), Self> {
+    /// What a stop came to, from [`stop_then_drain`] and the error the event loop ended on.
+    fn of(stopped: Stopped, unhandled: Option<Arc<Unhandled>>) -> Result<(), Self> {
         match (stopped, unhandled) {
             (Err(source), unhandled) => Err(Self::Shutdown { source, unhandled }),
             (Ok(Err(source)), unhandled) => Err(Self::Node { source, unhandled }),
-            (Ok(Ok(())), None) => Ok(()),
-            (Ok(Ok(())), Some(unhandled)) => Err(Self::Events(unhandled)),
+            (Ok(Ok(Err(remaining))), unhandled) => Err(Self::DetachedTasksTimedOut {
+                remaining,
+                unhandled,
+                waited: DETACHED_STOP_WAIT,
+            }),
+            (Ok(Ok(Ok(()))), None) => Ok(()),
+            (Ok(Ok(Ok(()))), Some(unhandled)) => Err(Self::Events(unhandled)),
         }
     }
+}
+
+/// The runtime's, then the node's stop, then how many write tasks outlasted the wait for them.
+type Stopped = Result<Result<Result<(), usize>, NodeError>, JoinError>;
+
+/// Waits for `detached` only after a node stop that succeeded: a fail-stopped node answers at once.
+async fn stop_then_drain(
+    stop: impl Future<Output = Result<Result<(), NodeError>, JoinError>>,
+    detached: DetachedTasks,
+) -> Stopped {
+    Ok(match stop.await? {
+        Err(source) => Err(source),
+        Ok(()) => Ok(detached.wait_idle_within(DETACHED_STOP_WAIT).await),
+    })
 }
 
 /// The network as LDK Node and `bitcoin` name it, such as for a `VssStoreBuilder`.
@@ -371,6 +401,7 @@ pub struct Wallet {
     node: Arc<Node>,
     events: Events,
     splice_slot: SpliceSlot,
+    detached: DetachedTasks,
 }
 
 /// How long a started node may take to reestablish its channel with the LSP.
@@ -994,6 +1025,7 @@ impl Wallet {
             node,
             events,
             splice_slot,
+            detached: DetachedTasks::default(),
         })
     }
 
@@ -1051,20 +1083,24 @@ impl Wallet {
         self.node.node_id()
     }
 
-    /// Ends the event loop, then stops the node, on the runtime: once begun, it completes
-    /// whether or not anyone waits for it. `None` once begun before.
-    fn shut_down(&mut self) -> Option<JoinHandle<Result<Result<(), NodeError>, JoinError>>> {
+    /// Ends the event loop, stops the node, then waits for the write tasks, on the runtime: once
+    /// begun, it completes whether or not anyone waits for it. `None` once begun before.
+    fn shut_down(&mut self) -> Option<JoinHandle<Stopped>> {
         let loop_ended = self.events.end()?;
         let node = Arc::clone(&self.node);
         let runtime = self.runtime.clone();
+        let detached = self.detached.clone();
         Some(self.runtime.spawn(async move {
             loop_ended.await;
-            joined(runtime.spawn_blocking(move || node.stop())).await
+            let stop = joined(runtime.spawn_blocking(move || node.stop()));
+            stop_then_drain(stop, detached).await
         }))
     }
 
-    /// Ends the event loop, and waits until it has, then stops the node. When started on a local
-    /// data dir, that directory stays locked until the process ends.
+    /// Ends the event loop, and waits until it has, then stops the node, then waits up to 10 s for
+    /// the writes that calls already made left running: a receive's buy and record, a send or bump
+    /// on chain, and the removal of an earlier send's failure. When started on a local data dir,
+    /// that directory stays locked until the process ends.
     ///
     /// Once the node has fail-stopped it answers [`StopError::Node`] with `NotRunning` without
     /// waiting: the node's own stop runs on, detached, and nothing reports when it ends, so a
@@ -1073,8 +1109,9 @@ impl Wallet {
     /// # Errors
     ///
     /// The event loop ended on an error, before or while it was told to stop; LDK Node fails to
-    /// stop or has fail-stopped; or the runtime shuts down first. Each failure of the node's
-    /// stop, a fail-stop's included, also carries how the loop ended.
+    /// stop or has fail-stopped; those writes outlast the wait; or the runtime shuts down first.
+    /// Each failure of the node's stop, a fail-stop's included, and of the wait also carries how
+    /// the loop ended.
     pub async fn stop(mut self) -> Result<(), StopError> {
         let Some(shutting_down) = self.shut_down() else {
             return Ok(());
@@ -2692,7 +2729,13 @@ mod tests {
                 matches!(&refused, Err(PayError::FailStopped { stop, .. }) if stop.operation == ldk_node::FailStopOperation::RollbackWrite),
                 "{refused:?}"
             );
-            let stopped = wallet.stop().await;
+            let stuck = wallet
+                .detached
+                .spawn_tracked(&wallet.runtime, std::future::pending::<()>());
+            let stopped = tokio::time::timeout(DETACHED_STOP_WAIT / 2, wallet.stop())
+                .await
+                .expect("waited for a write task");
+            stuck.abort();
             assert!(
                 matches!(
                     stopped,
@@ -3155,10 +3198,10 @@ mod tests {
     fn a_stop_reports_the_loop_error_alone_once_the_node_stopped() {
         let unhandled = Arc::new(Unhandled::LoopDropped);
         assert!(matches!(
-            StopError::of(Ok(Ok(())), Some(Arc::clone(&unhandled))),
+            StopError::of(Ok(Ok(Ok(()))), Some(Arc::clone(&unhandled))),
             Err(StopError::Events(events)) if Arc::ptr_eq(&events, &unhandled)
         ));
-        assert!(StopError::of(Ok(Ok(())), None).is_ok());
+        assert!(StopError::of(Ok(Ok(Ok(()))), None).is_ok());
     }
 
     #[test]
@@ -3188,6 +3231,31 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn a_stop_whose_write_tasks_outlast_the_wait_counts_them_and_keeps_the_loop_error() {
+        let unhandled = event_unhandled();
+        let stopped = StopError::of(Ok(Ok(Err(2))), Some(Arc::clone(&unhandled)));
+        let Err(error) = stopped else {
+            panic!("{stopped:?}");
+        };
+        assert!(
+            matches!(
+                &error,
+                StopError::DetachedTasksTimedOut { remaining: 2, unhandled: Some(events), waited }
+                    if Arc::ptr_eq(events, &unhandled) && *waited == Duration::from_secs(10)
+            ),
+            "{error:?}"
+        );
+        assert_eq!(
+            report::causes(&error),
+            format!(
+                "the node stopped, but 2 of the wallet's write tasks still ran after 10s (the \
+                 wallet's event loop had ended on: marking an event of the node's handled: {})",
+                NodeError::PersistenceFailed
+            )
+        );
     }
 
     /// A loop error with a cause of its own, which a message must keep.

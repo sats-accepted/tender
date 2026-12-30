@@ -378,7 +378,7 @@ impl Wallet {
         let capacity = Capacity::from(route);
         // Detached on the wallet's runtime so dropping the caller's future never leaves an
         // invoice created by LDK Node unrecorded or unwatched.
-        let task = self.runtime.spawn(async move {
+        let task = self.detached.spawn_tracked(&self.runtime, async move {
             let (invoice, lsp_fee) = joined(handle.spawn_blocking(move || {
                 match route {
                     Route::Channel => node

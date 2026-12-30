@@ -45,7 +45,7 @@ use rustix::process::{Pid, Signal, kill_process};
 use serde::de::DeserializeOwned;
 use tender_core::network::Network;
 use tender_core::scan::scan;
-use tender_regtest::{Project, until};
+use tender_regtest::{Endpoint, Params, Project, until};
 use tokio::net::{TcpStream, UnixStream};
 
 const WAIT: Duration = Duration::from_secs(60);
@@ -834,11 +834,11 @@ fn funding_txid(channel: &serde_json::Value) -> Result<&str, Box<dyn Error>> {
 fn unconfirmed(project: &Project, txid: &str) -> Result<bool, Box<dyn Error>> {
     let mut known = None;
     until("the transaction to reach bitcoind", WAIT, || {
-        match project.bitcoin_cli(&["getrawtransaction", txid, "true"]) {
+        let verbose = Params::Positional(vec![txid.into(), true.into()]);
+        match project.rpc_raw(Endpoint::Node, "getrawtransaction", &verbose) {
             Ok(output) => known = Some(output),
             // RPC_INVALID_ADDRESS_OR_KEY: bitcoind has not seen it yet.
-            Err(tender_regtest::Error::Failed { stderr, .. })
-                if stderr.contains("error code: -5") => {}
+            Err(tender_regtest::Error::Rpc { code: -5, .. }) => {}
             Err(error) => return Err(error),
         }
         Ok(known.is_some())

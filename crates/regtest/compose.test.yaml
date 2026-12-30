@@ -1,7 +1,14 @@
-# Test-only overlay (Kind::Test): bounded tmpfs over /data; never pass to net-up.
+# Test-only overlay (Kind::Test): bounded tmpfs over /data, bitcoind's RPC on a loopback port
+# and quicker healthchecks; never pass to net-up.
 
 services:
   bitcoind:
+    ports: ["127.0.0.1::18443"]
+    healthcheck:
+      interval: 10s
+      retries: 3
+      start_period: 30s
+      start_interval: 200ms
     volumes: !reset []
     tmpfs:
       - /data:size=512m
@@ -10,12 +17,25 @@ services:
     tmpfs:
       - /data:size=512m
   lsp:
+    healthcheck:
+      interval: 10s
+      retries: 3
+      start_interval: 200ms
     volumes: !reset []
     tmpfs:
       - /data:size=256m
   payer:
+    healthcheck:
+      interval: 10s
+      retries: 3
+      start_interval: 200ms
     volumes: !reset []
     tmpfs:
       - /data:size=256m
+  rgs:
+    healthcheck:
+      interval: 10s
+      retries: 3
+      start_interval: 200ms
 
 volumes: !reset {}

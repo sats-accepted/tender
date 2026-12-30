@@ -155,6 +155,14 @@ let
   web = "crates/web";
   pageOf = dirs: lib.optional (lib.elem web dirs) (root + "/${web}/page");
   tscOf = dirs: lib.optional (lib.elem web dirs) typescript;
+  # tender-regtest's tests embed its compose files with include_str!.
+  regtest = "crates/regtest";
+  composeOf =
+    dirs:
+    lib.optionals (lib.elem regtest dirs) [
+      (root + "/${regtest}/compose.yaml")
+      (root + "/${regtest}/compose.test.yaml")
+    ];
 
   common = {
     inherit version;
@@ -252,6 +260,7 @@ let
           [ (root + "/clippy.toml") ]
           ++ lib.optional (lib.elem dir ownLints) (root + "/${dir}/clippy.toml")
           ++ pageOf (closure [ dir ] ++ closure (devDeps dir))
+          ++ composeOf (closure [ dir ] ++ closure (devDeps dir))
         ) (closure [ dir ] ++ closure (devDeps dir));
         nativeBuildInputs = tscOf (closure [ dir ] ++ closure (devDeps dir));
         doInstallCargoArtifacts = lib.elem dir dependedOn;
@@ -279,6 +288,7 @@ let
         src = srcFor (
           [ (lib.fileset.maybeMissing (root + "/${dir}/proptest-regressions")) ]
           ++ pageOf (closure [ dir ] ++ closure (devDeps dir))
+          ++ composeOf (closure [ dir ] ++ closure (devDeps dir))
         ) (closure [ dir ] ++ closure (devDeps dir));
         nativeBuildInputs = tscOf (closure [ dir ] ++ closure (devDeps dir));
         doInstallCargoArtifacts = false;

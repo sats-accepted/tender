@@ -1,7 +1,7 @@
 //! The harness for spec 00's flows on regtest: one network from `compose.yaml`, run as a
-//! Docker Compose project of its own and taken down when dropped. Commands go through the
-//! docker CLI, so the compose file stays the one definition of the network and every
-//! failure carries the command line and docker's stderr.
+//! Docker Compose project of its own and taken down when dropped. A test asks its bitcoind
+//! over RPC on a loopback port; everything else goes through the docker CLI, whose failures
+//! carry the command line and stderr. The compose files stay the one definition of the network.
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
@@ -11,16 +11,19 @@ use std::num::NonZeroU32;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output};
+use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 use std::{fs, io};
 
-use serde_json::Value;
+pub use rpc::{Endpoint, Params};
+use serde_json::{Value, json};
 pub use slot::CAP;
 use slot::Slot;
 pub use status::Service;
 use status::{Needs, Recorded, Seen, Status, status};
 
+mod rpc;
 mod slot;
 mod status;
 
@@ -98,6 +101,22 @@ pub enum Error {
     NotUp { path: PathBuf },
     #[error("`{command}` printed {output:?}, not an address")]
     Port { command: String, output: String },
+    #[error("bitcoind refused {method} with code {code}: {message}")]
+    Rpc {
+        method: String,
+        code: i64,
+        message: String,
+    },
+    #[error("{action} bitcoind at {address} for {method}")]
+    RpcIo {
+        action: &'static str,
+        method: String,
+        address: SocketAddr,
+        #[source]
+        source: io::Error,
+    },
+    #[error("bitcoind answered {method} with {response:?}")]
+    RpcReply { method: String, response: String },
     #[error("bitcoind refused a fee-history sample: {reply}")]
     SampleRefused { reply: String },
     #[error("running `{command}`")]
@@ -175,6 +194,8 @@ pub struct Project {
     kind: Kind,
     name: String,
     env: Vec<(String, String)>,
+    /// Where the host reaches a test's bitcoind, once asked for.
+    bitcoind: OnceLock<SocketAddr>,
     // A test's slot, dropped after `Project::drop` has taken the project down; a person's
     // project holds its slot by name in its state file instead.
     slot: Option<Slot>,
@@ -210,6 +231,7 @@ impl Project {
             kind: Kind::Test,
             name: random_name(),
             env,
+            bitcoind: OnceLock::new(),
             slot: Some(slot),
         };
         project.start(&[], &[], 3)?;
@@ -279,6 +301,7 @@ impl Project {
             kind: Kind::Person,
             name,
             env,
+            bitcoind: OnceLock::new(),
             slot: None,
         };
         project.start(&[], &[], 3)?;
@@ -505,9 +528,12 @@ impl Project {
     pub fn connect_payer(&self, lsp_id: &str) -> Result<(), Error> {
         let wait = Duration::from_secs(60);
         // Ten coins: a splice spends only confirmed ones, so with one a second waits for a block.
-        (0..10).try_for_each(|_| self.send_onchain("lsp", 1_000_000))?;
-        self.send_onchain("payer", 3_000_000)?;
-        self.mine(6)?;
+        let funds = std::iter::repeat_n(("lsp", 1_000_000), 10)
+            .chain([("payer", 3_000_000)])
+            .map(|(node, sats)| Ok((self.onchain_address(node)?, sats)))
+            .collect::<Result<Vec<_>, Error>>()?;
+        self.send_many(&funds)?;
+        self.mine(1)?;
         until("both nodes to see their funds", wait, || {
             let funded = |node| {
                 self.node(node, &["get-balances"]).map(|balances| {
@@ -588,7 +614,11 @@ impl Project {
     }
 
     fn mempool_size(&self) -> Result<u64, Error> {
-        let output = self.bitcoin_cli(&["getmempoolinfo"])?;
+        let output = self.rpc_raw(
+            Endpoint::Node,
+            "getmempoolinfo",
+            &Params::Positional(Vec::new()),
+        )?;
         let command = "getmempoolinfo".to_string();
         let info: Value = serde_json::from_str(&output).map_err(|source| Error::Json {
             command: command.clone(),
@@ -653,13 +683,62 @@ impl Project {
             .map(|output| output.trim().to_string())
     }
 
+    /// Asks bitcoind and returns its result's JSON, amounts with the decimals it wrote. A test's
+    /// network is asked over RPC; a person's publishes no RPC port and runs bitcoin-cli, which
+    /// prints a string result bare.
+    ///
+    /// # Errors
+    ///
+    /// bitcoind refuses, or cannot be asked.
+    pub fn rpc_raw(
+        &self,
+        endpoint: Endpoint,
+        method: &str,
+        params: &Params,
+    ) -> Result<String, Error> {
+        match self.kind {
+            Kind::Person => {
+                let args = rpc::cli_args(endpoint, method, params);
+                self.bitcoin_cli(&args.iter().map(String::as_str).collect::<Vec<_>>())
+            }
+            Kind::Test => rpc::call(self.bitcoind()?, endpoint, method, params),
+        }
+    }
+
+    /// Asks bitcoind for a result that is a string, such as an address or a hash.
+    ///
+    /// # Errors
+    ///
+    /// As `rpc_raw`, or the result is not a string.
+    pub fn rpc_str(
+        &self,
+        endpoint: Endpoint,
+        method: &str,
+        params: &Params,
+    ) -> Result<String, Error> {
+        let result = self.rpc_raw(endpoint, method, params)?;
+        match self.kind {
+            Kind::Person => Ok(result),
+            Kind::Test => rpc::unquoted(method, result),
+        }
+    }
+
+    fn bitcoind(&self) -> Result<SocketAddr, Error> {
+        if let Some(address) = self.bitcoind.get() {
+            return Ok(*address);
+        }
+        let address = self.port(Service::Bitcoind.name(), 18443)?;
+        Ok(*self.bitcoind.get_or_init(|| address))
+    }
+
     /// Runs ldk-server-cli against `node` (lsp or payer) and returns its JSON answer.
     ///
     /// # Errors
     ///
     /// The command fails or does not print JSON.
     pub fn node(&self, node: &str, args: &[&str]) -> Result<Value, Error> {
-        let output = self.compose(&[&node_cli(node)[..], args].concat())?;
+        let (mut command, line) = self.node_command(node, args);
+        let output = run(&mut command, &line)?;
         serde_json::from_str(&output).map_err(|source| Error::Json {
             command: format!("{node} {}", args.join(" ")),
             output,
@@ -675,8 +754,7 @@ impl Project {
     pub fn pay(&self, invoice: &str) -> Result<Payment, Error> {
         // Only the event `--wait` prints carries the reason: LDK Node does not store it.
         let pay = ["pay", invoice, "--wait", "--wait-timeout", "60"];
-        let args = [&node_cli("payer")[..], &pay].concat();
-        let (mut command, line) = self.compose_command(&[], &args);
+        let (mut command, line) = self.node_command("payer", &pay);
         let output = output(&mut command, &line)?;
         // ldk-server-cli exits 2 for a failed payment, and for a usage error, which prints no
         // event (`ldk-server-cli/src/event_wait.rs` at 3c4a656).
@@ -707,11 +785,15 @@ impl Project {
     ///
     /// # Errors
     ///
-    /// bitcoin-cli fails.
+    /// The bitcoind call fails.
     pub fn mine(&self, blocks: u32) -> Result<(), Error> {
-        let address = self.bitcoin_cli(&["-rpcwallet=harness", "getnewaddress"])?;
-        self.bitcoin_cli(&["generatetoaddress", &blocks.to_string(), &address])
-            .map(drop)
+        let address = self.new_address()?;
+        self.rpc_raw(
+            Endpoint::Node,
+            "generatetoaddress",
+            &Params::Positional(vec![json!(blocks), json!(address)]),
+        )
+        .map(drop)
     }
 
     /// Makes the harness's wallet and matures coinbase for it, then waits for the Esplora server
@@ -720,17 +802,20 @@ impl Project {
     ///
     /// # Errors
     ///
-    /// bitcoin-cli fails, or the server does not catch up within a minute.
+    /// The bitcoind call fails, or the server does not catch up within a minute.
     pub fn bootstrap(&self) -> Result<(), Error> {
         // Loaded again if bitcoind restarts, for the miner and a person's sends.
-        let wallet = [
-            "createwallet",
-            "wallet_name=harness",
-            "load_on_startup=true",
-        ];
-        self.bitcoin_cli(&[&["-named"][..], &wallet].concat())?;
+        let wallet = Params::Named(vec![
+            ("wallet_name", json!("harness")),
+            ("load_on_startup", json!(true)),
+        ]);
+        self.rpc_raw(Endpoint::Node, "createwallet", &wallet)?;
         self.mine(101)?;
-        let tip = self.bitcoin_cli(&["getblockcount"])?;
+        let tip = self.rpc_raw(
+            Endpoint::Node,
+            "getblockcount",
+            &Params::Positional(Vec::new()),
+        )?;
         self.esplora_at(&tip)
     }
 
@@ -752,23 +837,26 @@ impl Project {
     ///
     /// # Errors
     ///
-    /// bitcoin-cli fails, or the estimate is not `sat_per_vb` after 6 rounds.
+    /// The bitcoind call fails, or the estimate is not `sat_per_vb` after 6 rounds.
     pub fn settle_fee_estimate(&self, sat_per_vb: u64) -> Result<(), Error> {
         const SENDS: usize = 10;
         const ROUNDS: u32 = 6;
         // Confirmed coins for the rounds' minconf-1 sends: bitcoind counts no transaction with a
         // mempool parent toward its estimate (`src/validation.cpp:1306-1307` at v32.1).
-        self.send_at_exact_rate(SENDS, "0.5", sat_per_vb)?;
+        self.send_at_exact_rate(SENDS, 50_000_000, sat_per_vb)?;
         self.mine(1)?;
         let round = || {
-            (0..SENDS).try_for_each(|_| self.send_at_exact_rate(1, "0.001", sat_per_vb))?;
+            (0..SENDS).try_for_each(|_| self.send_at_exact_rate(1, 100_000, sat_per_vb))?;
             self.mine(1)?;
-            self.bitcoin_cli(&[
+            self.rpc_raw(
+                Endpoint::Node,
                 "estimatesmartfee",
-                "12",
-                "economical",
-                r#"{"fee_rate_estimator":"block_policy"}"#,
-            ])
+                &Params::Positional(vec![
+                    json!(12),
+                    json!("economical"),
+                    json!({"fee_rate_estimator": "block_policy"}),
+                ]),
+            )
         };
         let settled = (0..ROUNDS).try_fold(String::new(), |_, _| match round() {
             Err(err) => ControlFlow::Break(Err(err)),
@@ -791,42 +879,41 @@ impl Project {
         }
     }
 
-    /// Sends `btc` from the harness wallet to each of `outputs` fresh addresses at exactly
+    /// Sends `sats` from the harness wallet to each of `outputs` fresh addresses at exactly
     /// `sat_per_vb`, rebuilding a send that signs shorter than bitcoind priced it
     /// (`src/wallet/spend.cpp:1330-1353` at v32.1).
     ///
     /// # Errors
     ///
-    /// bitcoin-cli fails, bitcoind refuses a build, or no build in 10 pays exactly `sat_per_vb`.
-    fn send_at_exact_rate(&self, outputs: usize, btc: &str, sat_per_vb: u64) -> Result<(), Error> {
+    /// The bitcoind call fails, bitcoind refuses a build, or no build in 10 pays exactly
+    /// `sat_per_vb`.
+    fn send_at_exact_rate(&self, outputs: usize, sats: u64, sat_per_vb: u64) -> Result<(), Error> {
         const ATTEMPTS: u32 = 10;
-        let wallet = |args: &[&str]| {
-            self.bitcoin_cli(&[&["-rpcwallet=harness", "-named"][..], args].concat())
-        };
-        let json = |command: &str, output: String| {
+        let node =
+            |method, params| self.rpc_raw(Endpoint::Node, method, &Params::Positional(params));
+        let json_of = |command: &str, output: String| {
             serde_json::from_str::<Value>(&output).map_err(|source| Error::Json {
                 command: command.to_string(),
                 output,
                 source,
             })
         };
-        let fee_rate = format!("fee_rate={sat_per_vb}");
         let attempt = || -> Result<Option<String>, Error> {
             let to = (0..outputs)
                 .map(|_| {
-                    wallet(&["getnewaddress"]).map(|address| format!("{{\"{address}\":{btc}}}"))
+                    self.new_address()
+                        .map(|address| json!({ address: btc(sats) }))
                 })
-                .collect::<Result<Vec<_>, _>>()?
-                .join(",");
-            let built = json(
-                "send",
-                wallet(&[
-                    "send",
-                    &format!("outputs=[{to}]"),
-                    &fee_rate,
-                    r#"options={"add_to_wallet":false,"lock_unspents":true,"minconf":1}"#,
-                ])?,
-            )?;
+                .collect::<Result<Vec<_>, _>>()?;
+            let send = Params::Named(vec![
+                ("outputs", Value::Array(to)),
+                ("fee_rate", json!(sat_per_vb)),
+                (
+                    "options",
+                    json!({"add_to_wallet": false, "lock_unspents": true, "minconf": 1}),
+                ),
+            ]);
+            let built = json_of("send", self.rpc_raw(Endpoint::Wallet, "send", &send)?)?;
             let hex = built
                 .get("hex")
                 .and_then(Value::as_str)
@@ -834,16 +921,13 @@ impl Project {
                     command: "send".to_string(),
                     field: "hex",
                 })?;
-            let accepted = self.bitcoin_cli(&["testmempoolaccept", &format!("[\"{hex}\"]")])?;
+            let accepted = node("testmempoolaccept", vec![json!([hex])])?;
             if pays_exactly(&accepted, sat_per_vb)? {
-                return self.bitcoin_cli(&["sendrawtransaction", hex]).map(|_| None);
+                return node("sendrawtransaction", vec![json!(hex)]).map(|_| None);
             }
-            let inputs = spent_outpoints(&self.bitcoin_cli(&["decoderawtransaction", hex])?)?;
-            wallet(&[
-                "lockunspent",
-                "unlock=true",
-                &format!("transactions={inputs}"),
-            ])?;
+            let inputs = spent_outpoints(&node("decoderawtransaction", vec![json!(hex)])?)?;
+            let unlock = Params::Named(vec![("unlock", json!(true)), ("transactions", inputs)]);
+            self.rpc_raw(Endpoint::Wallet, "lockunspent", &unlock)?;
             Ok(Some(accepted))
         };
         let sent = (0..ATTEMPTS).try_fold(String::new(), |_, _| match attempt() {
@@ -865,22 +949,44 @@ impl Project {
     ///
     /// # Errors
     ///
-    /// bitcoin-cli fails.
+    /// The bitcoind call fails.
     pub fn send_to_address(&self, address: &str, sats: u64) -> Result<String, Error> {
-        let btc = format!("{}.{:08}", sats / 100_000_000, sats % 100_000_000);
-        self.bitcoin_cli(&["-rpcwallet=harness", "sendtoaddress", address, &btc])
+        self.rpc_str(
+            Endpoint::Wallet,
+            "sendtoaddress",
+            &Params::Positional(vec![json!(address), json!(btc(sats))]),
+        )
     }
 
-    fn send_onchain(&self, node: &str, sats: u64) -> Result<(), Error> {
+    /// Pays each address of `outputs` its satoshis in one transaction from the harness wallet.
+    fn send_many(&self, outputs: &[(String, u64)]) -> Result<(), Error> {
+        let amounts = outputs
+            .iter()
+            .map(|(address, sats)| (address.clone(), json!(btc(*sats))))
+            .collect();
+        let amounts = Params::Named(vec![("amounts", Value::Object(amounts))]);
+        self.rpc_raw(Endpoint::Wallet, "sendmany", &amounts)
+            .map(drop)
+    }
+
+    fn new_address(&self) -> Result<String, Error> {
+        self.rpc_str(
+            Endpoint::Wallet,
+            "getnewaddress",
+            &Params::Positional(Vec::new()),
+        )
+    }
+
+    fn onchain_address(&self, node: &str) -> Result<String, Error> {
         let receive = self.node(node, &["onchain-receive"])?;
-        let address = receive
+        receive
             .get("address")
             .and_then(Value::as_str)
+            .map(ToString::to_string)
             .ok_or(Error::Field {
                 command: format!("{node} onchain-receive"),
                 field: "address",
-            })?;
-        self.send_to_address(address, sats).map(drop)
+            })
     }
 
     /// Sends `node` `sats` on chain and confirms them.
@@ -889,7 +995,7 @@ impl Project {
     ///
     /// A command fails, or the node gives no address.
     pub fn fund(&self, node: &str, sats: u64) -> Result<(), Error> {
-        self.send_onchain(node, sats)?;
+        self.send_to_address(&self.onchain_address(node)?, sats)?;
         self.mine(6)
     }
 
@@ -919,6 +1025,15 @@ impl Project {
             &[("COMPOSE_PROFILES", "*")],
             &["down", "-v", "--remove-orphans", "-t", "0"],
         )
+    }
+
+    /// The `docker exec` that runs ldk-server-cli against `node`, and the line that shows it.
+    fn node_command(&self, node: &str, args: &[&str]) -> (Command, String) {
+        let exec = node_exec(&self.name, node, args);
+        let line = format!("docker {}", exec.join(" "));
+        let mut command = Command::new("docker");
+        command.args(exec);
+        (command, line)
     }
 
     fn compose(&self, args: &[&str]) -> Result<String, Error> {
@@ -1085,6 +1200,7 @@ impl Saved {
             kind: Kind::Person,
             name,
             env: env(Kind::Person, started, network)?,
+            bitcoind: OnceLock::new(),
             slot: None,
         })
     }
@@ -1194,19 +1310,30 @@ fn random_name() -> String {
     )
 }
 
-/// The `exec` arguments that run ldk-server-cli against `node`.
-fn node_cli(node: &str) -> [&str; 8] {
+/// The `docker` arguments that run ldk-server-cli against `node` of compose project `project`.
+fn node_exec(project: &str, node: &str, args: &[&str]) -> Vec<String> {
+    // Compose names a service's single container `<project>-<service>-1`.
+    let container = format!("{project}-{node}-1");
     // The CLI defaults to the config's 0.0.0.0, which the certificate does not name.
     [
         "exec",
-        "-T",
-        node,
+        "-i",
+        &container,
         "ldk-server-cli",
         "-c",
         "/config.toml",
         "-b",
         "localhost:3536",
     ]
+    .iter()
+    .chain(args)
+    .map(ToString::to_string)
+    .collect()
+}
+
+/// `sats` as the BTC amount bitcoind reads, with its 8 decimals.
+fn btc(sats: u64) -> String {
+    format!("{}.{:08}", sats / 100_000_000, sats % 100_000_000)
 }
 
 /// Runs `command`, which `line` shows, and returns what it printed.
@@ -1354,7 +1481,7 @@ fn spent_outpoints(reply: &str) -> Result<Value, Error> {
         .collect()
 }
 
-/// The amount bitcoin-cli prints for `key` in `reply`, in BTC (or BTC/kvB) with 8 decimals, in
+/// The amount bitcoind prints for `key` in `reply`, in BTC (or BTC/kvB) with 8 decimals, in
 /// sat (or sat/kvB).
 fn btc_in_sats(reply: &str, key: &str) -> Option<u64> {
     let (_, rest) = reply.split_once(&format!("\"{key}\":"))?;
@@ -1522,6 +1649,67 @@ mod tests {
             "127.0.0.1:32768".parse().ok()
         );
         assert_eq!(parse_port(""), None);
+    }
+
+    /// The lines of `service`'s block in a compose file's `services`.
+    fn service<'a>(compose: &'a str, service: &str) -> Vec<&'a str> {
+        compose
+            .lines()
+            .skip_while(|line| *line != format!("  {service}:"))
+            .skip(1)
+            .take_while(|line| line.starts_with("    "))
+            .map(str::trim)
+            .collect()
+    }
+
+    #[test]
+    fn a_test_networks_services_are_probed_fast_while_starting_and_seldom_after() {
+        let overlay = include_str!("../compose.test.yaml");
+        for name in ["bitcoind", "lsp", "payer", "rgs"] {
+            let block = service(overlay, name);
+            for setting in ["interval: 10s", "retries: 3", "start_interval: 200ms"] {
+                assert!(block.contains(&setting), "{name} lacks {setting}");
+            }
+        }
+        // The others keep the start period compose.yaml gives them.
+        assert!(service(overlay, "bitcoind").contains(&"start_period: 30s"));
+    }
+
+    #[test]
+    fn only_a_test_network_publishes_bitcoinds_rpc_port_and_only_on_loopback() {
+        let published = r#"ports: ["127.0.0.1::18443"]"#;
+        let overlay = include_str!("../compose.test.yaml");
+        assert!(service(overlay, "bitcoind").contains(&published));
+        let base = include_str!("../compose.yaml");
+        assert!(
+            !service(base, "bitcoind")
+                .iter()
+                .any(|line| line.starts_with("ports:"))
+        );
+    }
+
+    #[test]
+    fn a_node_command_runs_the_cli_in_the_services_container() {
+        assert_eq!(
+            node_exec("p", "payer", &["onchain-receive"]),
+            [
+                "exec",
+                "-i",
+                "p-payer-1",
+                "ldk-server-cli",
+                "-c",
+                "/config.toml",
+                "-b",
+                "localhost:3536",
+                "onchain-receive",
+            ]
+        );
+    }
+
+    #[test]
+    fn satoshis_are_written_as_btc_with_8_decimals() {
+        assert_eq!(btc(20_000), "0.00020000");
+        assert_eq!(btc(100_000_001), "1.00000001");
     }
 
     #[test]

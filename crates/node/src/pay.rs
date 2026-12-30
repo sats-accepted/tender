@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime, SystemTimeError, UNIX_EPOCH};
 use ldk_node::lightning::events::PaymentFailureReason;
 use ldk_node::lightning::ln::channelmanager::PaymentId;
 use ldk_node::lightning::routing::router::RouteParametersConfig;
-use ldk_node::lightning_invoice::{Bolt11Invoice, Currency};
+use ldk_node::lightning_invoice::Currency;
 use ldk_node::lightning_types::payment::PaymentHash;
 use ldk_node::payment::{FailureProvenance, PaymentDirection, PaymentRecord, PaymentStatus};
 use ldk_node::{FailStop, Node, NodeError};
@@ -25,6 +25,7 @@ use tokio::runtime::Handle;
 use tokio::task::{JoinError, JoinHandle};
 
 use crate::activity;
+use crate::activity_store::ActivityStore;
 use crate::channels::payment_limit;
 use crate::kv::KvError;
 use crate::{Channels, RgsUrl, Wallet, joined};
@@ -1125,62 +1126,33 @@ impl Wallet {
         })?
     }
 
-    /// Writes the feed entry of a send the node accepted. LDK can settle or fail it first, so the
-    /// record is read and the entry written under the lock the event loop takes.
-    async fn record_handed_over(
+    /// Gives the node the send through `send` and writes the feed entry of one it accepts, in one
+    /// tracked task: a dropped activity write would freeze a VSS store's money-state gate.
+    pub(crate) async fn hand_over_recorded(
         &self,
-        payment_id: PaymentId,
         payment_hash: PaymentHash,
         amount: Msat,
-    ) {
-        if let Err(err) = activity::record_ln_send_handed_over_locked(
-            &self.activity,
-            payment_hash,
-            amount,
-            activity::unix_now_secs(),
-            || async {
-                match self
-                    .blocking(move |node| node.payment_record(&payment_id))
-                    .await
-                {
-                    Ok(Ok(Some(record))) => Some(record),
-                    Ok(Ok(None)) => {
-                        log::warn!("no record of accepted send {payment_hash}");
-                        None
-                    }
-                    Ok(Err(err)) => {
-                        log::warn!("reading the record of accepted send {payment_hash}: {err}");
-                        None
-                    }
-                    Err(err) => {
-                        log::warn!("reading the record of accepted send {payment_hash}: {err}");
-                        None
-                    }
-                }
-            },
-        )
-        .await
-        {
-            log::warn!("recording ln_send {payment_hash} in activity feed: {err}");
-        }
-    }
-
-    /// Gives the node the send, with the clock its age is read from (spec 03, The balance).
-    async fn hand_over(
-        &self,
-        invoice: Bolt11Invoice,
-        amount: Amount,
-        route: RouteParametersConfig,
+        send: impl FnOnce(&Node) -> Result<PaymentId, NodeError> + Send + 'static,
     ) -> Result<Result<PaymentId, NodeError>, JoinError> {
+        let activity = self.activity.clone();
         let hand_offs = self.hand_offs.clone();
-        self.blocking(move |node| {
-            let payments = node.bolt11_payment();
-            hand_offs.hand_over(invoice.payment_hash(), || match amount {
-                Amount::Given(msat) => payments.send_using_amount(&invoice, msat.0, Some(route)),
-                Amount::Invoice(_) => payments.send(&invoice, Some(route)),
-            })
-        })
-        .await
+        let node = Arc::clone(&self.node);
+        let runtime = self.runtime.clone();
+        joined(self.detached.spawn_tracked(&self.runtime, async move {
+            let sending = Arc::clone(&node);
+            // The node is given the send with the clock its age is read from (spec 03, The balance).
+            let outcome = joined(
+                runtime
+                    .spawn_blocking(move || hand_offs.hand_over(payment_hash, || send(&sending))),
+            )
+            .await?;
+            if let Ok(payment_id) = outcome {
+                record_handed_over(&activity, &runtime, node, payment_id, payment_hash, amount)
+                    .await;
+            }
+            Ok(outcome)
+        }))
+        .await?
     }
 
     /// Sends to `payable`'s invoice, naming `amount` only for an invoice that names none, with
@@ -1281,32 +1253,75 @@ impl Wallet {
             .map_err(PayError::Kv)?;
         }
         let outcome = self
-            .hand_over(invoice, amount, route)
+            .hand_over_recorded(payment_hash, amount.into(), move |node| {
+                let payments = node.bolt11_payment();
+                match amount {
+                    Amount::Given(msat) => {
+                        payments.send_using_amount(&invoice, msat.0, Some(route))
+                    }
+                    Amount::Invoice(_) => payments.send(&invoice, Some(route)),
+                }
+            })
             .await
             .map_err(shutdown)?;
-        let payment_id = match outcome {
-            Ok(payment_id) => payment_id,
-            Err(source) => {
-                // Another sync may have applied one since.
-                let sync_failure = sync_failure.filter(|_| !snapshot_applied(&self.node));
-                return Err(refused(
-                    asked,
-                    &self.rgs_url,
-                    sync_failure,
-                    payment_limit(&self.node.list_channels()),
-                    self.node.fail_stop(),
-                    source,
-                ));
-            }
-        };
-        self.record_handed_over(payment_id, payment_hash, amount.into())
-            .await;
+        if let Err(source) = outcome {
+            // Another sync may have applied one since.
+            let sync_failure = sync_failure.filter(|_| !snapshot_applied(&self.node));
+            return Err(refused(
+                asked,
+                &self.rgs_url,
+                sync_failure,
+                payment_limit(&self.node.list_channels()),
+                self.node.fail_stop(),
+                source,
+            ));
+        }
         Ok(attempt)
+    }
+}
+
+/// Writes the feed entry of a send the node accepted. LDK can settle or fail it first, so the
+/// record is read and the entry written under the lock the event loop takes.
+async fn record_handed_over(
+    activity: &ActivityStore,
+    runtime: &Handle,
+    node: Arc<Node>,
+    payment_id: PaymentId,
+    payment_hash: PaymentHash,
+    amount: Msat,
+) {
+    if let Err(err) = activity::record_ln_send_handed_over_locked(
+        activity,
+        payment_hash,
+        amount,
+        activity::unix_now_secs(),
+        || async {
+            match joined(runtime.spawn_blocking(move || node.payment_record(&payment_id))).await {
+                Ok(Ok(Some(record))) => Some(record),
+                Ok(Ok(None)) => {
+                    log::warn!("no record of accepted send {payment_hash}");
+                    None
+                }
+                Ok(Err(err)) => {
+                    log::warn!("reading the record of accepted send {payment_hash}: {err}");
+                    None
+                }
+                Err(err) => {
+                    log::warn!("reading the record of accepted send {payment_hash}: {err}");
+                    None
+                }
+            }
+        },
+    )
+    .await
+    {
+        log::warn!("recording ln_send {payment_hash} in activity feed: {err}");
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use ldk_node::lightning_invoice::Bolt11Invoice;
     use ldk_node::payment::{PaymentDetails, PaymentKind};
 
     use super::*;

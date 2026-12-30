@@ -1,0 +1,619 @@
+//! Specs 05 and 06 as the wallet applies them, against an in-process VSS server. The server is
+//! adapted from LDK Node's lease tests (`src/io/vss_lease_tests.rs`, MIT OR Apache-2.0).
+
+use std::collections::{BTreeMap, HashMap};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
+
+use ldk_node::vss_client::types::{
+    AcquireLeaseRequest, AcquireLeaseResponse, DeleteObjectRequest, DeleteObjectResponse,
+    ErrorCode, ErrorResponse, GetLeaseResponse, GetObjectRequest, GetObjectResponse, KeyValue,
+    LeaseState, ListKeyVersionsRequest, ListKeyVersionsResponse, PutObjectRequest,
+    PutObjectResponse, ReleaseLeaseRequest, ReleaseLeaseResponse, RenewLeaseResponse,
+};
+use prost::Message;
+
+use super::*;
+use crate::tests::{StubEsplora, settings, unexpected_fail_stop, vector};
+
+#[derive(Default)]
+struct Server {
+    /// `LeaseState::Empty` until the first acquisition.
+    lease: GetLeaseResponse,
+    objects: BTreeMap<String, KeyValue>,
+    released: Vec<u64>,
+    lose_at_renewal: bool,
+    /// Every write from now on conflicts.
+    fail_writes: bool,
+    /// The key of the last value written over `PROBE_BYTES`.
+    probed: Option<String>,
+    stall: Option<Stall>,
+}
+
+/// Holds the next write under `prefix`: it reports its arrival, then is answered once `resume`
+/// yields.
+struct Stall {
+    prefix: String,
+    arrived: mpsc::Sender<()>,
+    resume: mpsc::Receiver<()>,
+}
+
+const PROBE_BYTES: usize = 64 * 1024;
+
+fn refusal(code: ErrorCode) -> (&'static str, Vec<u8>) {
+    let status = match code {
+        ErrorCode::NoSuchKeyException => "404 Not Found",
+        _ => "409 Conflict",
+    };
+    let response = ErrorResponse {
+        error_code: code.into(),
+        message: "refused".to_string(),
+    };
+    (status, response.encode_to_vec())
+}
+
+impl Server {
+    fn answer(&mut self, path: &str, body: &[u8]) -> (&'static str, Vec<u8>) {
+        let reply = match path {
+            "/acquireLease" => {
+                let request = AcquireLeaseRequest::decode(body).unwrap();
+                if self.lease.state == i32::from(LeaseState::Empty) && !request.allow_create {
+                    return refusal(ErrorCode::NoSuchKeyException);
+                }
+                self.lease.state = LeaseState::Held.into();
+                self.lease.lease_epoch += 1;
+                AcquireLeaseResponse {
+                    lease_epoch: self.lease.lease_epoch,
+                    initialized: self.lease.initialized,
+                }
+                .encode_to_vec()
+            }
+            "/deleteObject" => {
+                let request = DeleteObjectRequest::decode(body).unwrap();
+                self.objects.remove(&request.key_value.unwrap().key);
+                DeleteObjectResponse::default().encode_to_vec()
+            }
+            "/getLease" => self.lease.encode_to_vec(),
+            "/getObject" => {
+                let request = GetObjectRequest::decode(body).unwrap();
+                let Some(value) = self.objects.get(&request.key) else {
+                    return refusal(ErrorCode::NoSuchKeyException);
+                };
+                GetObjectResponse {
+                    value: Some(value.clone()),
+                }
+                .encode_to_vec()
+            }
+            "/listKeyVersions" => self.list(body),
+            "/putObjects" => {
+                if self.fail_writes {
+                    return refusal(ErrorCode::ConflictException);
+                }
+                let request = PutObjectRequest::decode(body).unwrap();
+                if let Some(probe) = request
+                    .transaction_items
+                    .iter()
+                    .find(|item| item.value.len() > PROBE_BYTES)
+                {
+                    self.probed = Some(probe.key.clone());
+                }
+                for removed in &request.delete_items {
+                    self.objects.remove(&removed.key);
+                }
+                self.objects
+                    .extend(request.transaction_items.into_iter().map(|item| {
+                        let version = item.version + 1;
+                        (item.key.clone(), KeyValue { version, ..item })
+                    }));
+                self.lease.initialized = true;
+                PutObjectResponse::default().encode_to_vec()
+            }
+            "/releaseLease" => {
+                let request = ReleaseLeaseRequest::decode(body).unwrap();
+                self.released.push(request.lease_epoch.unsigned_abs());
+                self.lease.state = LeaseState::Released.into();
+                ReleaseLeaseResponse {}.encode_to_vec()
+            }
+            "/renewLease" if self.lose_at_renewal => {
+                return refusal(ErrorCode::LeaseEpochMismatchException);
+            }
+            "/renewLease" => RenewLeaseResponse {}.encode_to_vec(),
+            _ => panic!("unexpected VSS route {path}"),
+        };
+        ("200 OK", reply)
+    }
+
+    /// Descending, a page at a time.
+    fn list(&self, body: &[u8]) -> Vec<u8> {
+        let request = ListKeyVersionsRequest::decode(body).unwrap();
+        let prefix = request.key_prefix.unwrap_or_default();
+        let after = request.page_token.filter(|token| !token.is_empty());
+        let mut matching: Vec<KeyValue> = self
+            .objects
+            .values()
+            .rev()
+            .filter(|item| item.key.starts_with(&prefix))
+            .filter(|item| after.as_ref().is_none_or(|after| item.key < *after))
+            .cloned()
+            .collect();
+        let size = request
+            .page_size
+            .map_or(matching.len(), |size| usize::try_from(size).unwrap());
+        let next_page_token = (matching.len() > size).then(|| matching[size - 1].key.clone());
+        matching.truncate(size);
+        ListKeyVersionsResponse {
+            key_versions: matching,
+            next_page_token,
+            ..Default::default()
+        }
+        .encode_to_vec()
+    }
+}
+
+struct MockVss {
+    url: VssUrl,
+    server: Arc<Mutex<Server>>,
+}
+
+fn serve(stream: TcpStream, server: &Mutex<Server>) {
+    let mut writer = stream.try_clone().unwrap();
+    // Buffered across requests: the client pipelines its reads and deletes.
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            return;
+        }
+        let path = line.split_whitespace().nth(1).unwrap().to_string();
+        let mut length = 0;
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                return;
+            }
+            let Some((name, value)) = line.trim_end().split_once(':') else {
+                break;
+            };
+            if name.eq_ignore_ascii_case("content-length") {
+                length = value.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0; length];
+        if reader.read_exact(&mut body).is_err() {
+            return;
+        }
+        let stall = (path == "/putObjects")
+            .then(|| {
+                let request = PutObjectRequest::decode(&body[..]).unwrap();
+                server.lock().unwrap().stall.take_if(|stall| {
+                    request
+                        .transaction_items
+                        .iter()
+                        .any(|item| item.key.starts_with(&stall.prefix))
+                })
+            })
+            .flatten();
+        if let Some(stall) = stall {
+            stall.arrived.send(()).unwrap();
+            stall.resume.recv().unwrap();
+        }
+        let (status, reply) = server.lock().unwrap().answer(&path, &body);
+        let head = format!(
+            "HTTP/1.1 {status}\r\ncontent-length: {}\r\nvss-protocol-version: 0\r\n\r\n",
+            reply.len()
+        );
+        if writer
+            .write_all(&[head.into_bytes(), reply].concat())
+            .is_err()
+        {
+            return;
+        }
+    }
+}
+
+impl MockVss {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let server = Arc::new(Mutex::new(Server::default()));
+        let serving = Arc::clone(&server);
+        // Left running: the test process ends it.
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let serving = Arc::clone(&serving);
+                std::thread::spawn(move || serve(stream.unwrap(), &serving));
+            }
+        });
+        Self { url, server }
+    }
+
+    fn released(&self) -> Vec<u64> {
+        self.server.lock().unwrap().released.clone()
+    }
+}
+
+#[derive(Default)]
+struct Cell(Mutex<Option<FreshnessCellState>>);
+
+impl FreshnessCell for Cell {
+    fn read(&self, _: &StoreIdentity) -> Result<Option<FreshnessCellState>, FreshnessCellError> {
+        Ok(*self.0.lock().unwrap())
+    }
+
+    fn write(
+        &self,
+        _: &StoreIdentity,
+        state: &FreshnessCellState,
+    ) -> Result<(), FreshnessCellError> {
+        *self.0.lock().unwrap() = Some(*state);
+        Ok(())
+    }
+}
+
+/// A multi-threaded runtime, an Esplora stub and a VSS server.
+struct Host {
+    runtime: tokio::runtime::Runtime,
+    settings: Settings,
+    vss: MockVss,
+    _esplora: StubEsplora,
+}
+
+impl Host {
+    fn new() -> Self {
+        let esplora = StubEsplora::start();
+        Self {
+            runtime: tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap(),
+            settings: Settings {
+                esplora_url: esplora.url().parse().unwrap(),
+                log: LogSink::Facade,
+                rgs_url: "http://127.0.0.1:1".parse().unwrap(),
+                ..settings()
+            },
+            vss: MockVss::start(),
+            _esplora: esplora,
+        }
+    }
+
+    fn config(&self, start_mode: VssStartMode) -> VssConfig {
+        VssConfig {
+            url: self.vss.url.clone(),
+            headers: HashMap::new(),
+            lease_policy: LeasePolicy::TakeoverOnStart,
+            start_mode,
+            freshness: None,
+            max_response_body_size: None,
+        }
+    }
+
+    async fn start(
+        &self,
+        settings: &Settings,
+        vss: VssConfig,
+        on_lease_lost: Arc<dyn Fn(VssLeaseLost) + Send + Sync>,
+    ) -> Result<Wallet, StartError> {
+        Wallet::start_with_vss(
+            settings,
+            vector(),
+            vss,
+            self.runtime.handle().clone(),
+            |_: &FailStop| {},
+            on_lease_lost,
+        )
+        .await
+    }
+
+    async fn started(&self, vss: VssConfig) -> Wallet {
+        Wallet::start_with_vss(
+            &self.settings,
+            vector(),
+            vss,
+            self.runtime.handle().clone(),
+            unexpected_fail_stop,
+            Arc::new(|_| {}),
+        )
+        .await
+        .unwrap()
+    }
+}
+
+#[test]
+fn a_renewal_alone_reports_the_lost_lease_of_an_idle_wallet() {
+    let host = Host::new();
+    host.runtime.block_on(async {
+        let (sender, lost) = mpsc::channel();
+        let wallet = host
+            .start(
+                &host.settings,
+                host.config(VssStartMode::InitializeEmpty),
+                Arc::new(move |lease| sender.send(lease).unwrap()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wallet.vss_lease_lost(), None);
+
+        host.vss.server.lock().unwrap().lose_at_renewal = true;
+        // LDK Node renews every 10 s.
+        let expected = VssLeaseLost { lease_epoch: 1 };
+        assert_eq!(lost.recv_timeout(Duration::from_secs(30)), Ok(expected));
+        assert_eq!(wallet.vss_lease_lost(), Some(expected));
+
+        // The node's last writes fail, so how its stop ends is not pinned.
+        let _ = wallet.stop().await;
+        assert_eq!(host.vss.released(), Vec::<u64>::new());
+    });
+}
+
+#[test]
+fn a_start_that_creates_the_store_allows_force_close_and_a_clean_stop_releases_the_lease() {
+    let host = Host::new();
+    host.runtime.block_on(async {
+        let wallet = host
+            .started(host.config(VssStartMode::InitializeEmpty))
+            .await;
+        assert_eq!(wallet.store_freshness, StoreFreshness::VssFreshnessProven);
+        assert!(matches!(
+            wallet.force_close_channel(None).await,
+            Err(CloseError::NoChannel)
+        ));
+        assert_eq!(host.vss.released(), Vec::<u64>::new());
+
+        wallet.stop().await.unwrap();
+        assert_eq!(host.vss.released(), [1]);
+    });
+}
+
+#[test]
+fn a_store_the_cell_has_not_seen_refuses_force_close_until_the_next_verified_start() {
+    let host = Host::new();
+    let cell = Arc::new(Cell::default());
+    let with_cell = |mode| VssConfig {
+        freshness: Some((Arc::clone(&cell) as Arc<dyn FreshnessCell>, mode)),
+        ..host.config(VssStartMode::Normal)
+    };
+    host.runtime.block_on(async {
+        host.started(host.config(VssStartMode::InitializeEmpty))
+            .await
+            .stop()
+            .await
+            .unwrap();
+        let wallet = host.started(host.config(VssStartMode::Normal)).await;
+        assert_eq!(wallet.store_freshness, StoreFreshness::HostStoreUnproven);
+        wallet.stop().await.unwrap();
+
+        for (mode, proven) in [
+            // The cell is empty.
+            (FreshnessStartMode::Normal, false),
+            (FreshnessStartMode::Normal, true),
+            (FreshnessStartMode::ResetCell, false),
+            (FreshnessStartMode::Normal, true),
+        ] {
+            let wallet = host.started(with_cell(mode)).await;
+            let closed = wallet.force_close_channel(None).await;
+            if proven {
+                assert!(matches!(closed, Err(CloseError::NoChannel)), "{closed:?}");
+            } else {
+                assert!(
+                    matches!(closed, Err(CloseError::StoreFreshnessUnproven)),
+                    "{closed:?}"
+                );
+            }
+            wallet.stop().await.unwrap();
+        }
+        assert_eq!(host.vss.released(), [1, 2, 3, 4, 5, 6]);
+    });
+}
+
+#[test]
+fn a_stop_whose_write_tasks_outlast_the_wait_keeps_the_lease() {
+    let host = Host::new();
+    host.runtime.block_on(async {
+        let wallet = host
+            .started(host.config(VssStartMode::InitializeEmpty))
+            .await;
+        drop(
+            wallet
+                .detached
+                .spawn_tracked(host.runtime.handle(), std::future::pending::<()>()),
+        );
+        let stopped = wallet.stop().await;
+        assert!(
+            matches!(
+                stopped,
+                Err(StopError::DetachedTasksTimedOut { remaining: 1, .. })
+            ),
+            "{stopped:?}"
+        );
+        assert_eq!(host.vss.released(), Vec::<u64>::new());
+    });
+}
+
+#[test]
+fn a_fail_stopped_wallet_stops_at_once_and_keeps_the_lease() {
+    use ldk_node::bitcoin::secp256k1::{Secp256k1, SecretKey};
+    use ldk_node::lightning_invoice::InvoiceBuilder;
+    use ldk_node::lightning_types::payment::PaymentSecret;
+
+    let host = Host::new();
+    let secp = Secp256k1::new();
+    let key = SecretKey::from_slice(&[0x42; 32]).unwrap();
+    let invoice = InvoiceBuilder::new(Currency::Regtest)
+        .description("coffee".to_string())
+        .payment_hash(PaymentHash([9; 32]))
+        .payment_secret(PaymentSecret([8; 32]))
+        .duration_since_epoch(SystemTime::now().duration_since(UNIX_EPOCH).unwrap())
+        .min_final_cltv_expiry_delta(144)
+        .amount_milli_satoshis(1_000_000)
+        .build_signed(|digest| secp.sign_ecdsa_recoverable(digest, &key))
+        .unwrap();
+    host.runtime.block_on(async {
+        let wallet = host
+            .start(
+                &host.settings,
+                host.config(VssStartMode::InitializeEmpty),
+                Arc::new(|_| {}),
+            )
+            .await
+            .unwrap();
+        // The send's first write reserves its payment id.
+        host.vss.server.lock().unwrap().fail_writes = true;
+        let sent = wallet
+            .blocking(move |node| node.bolt11_payment().send(&invoice, None))
+            .await
+            .unwrap();
+        assert!(
+            matches!(sent, Err(NodeError::PersistenceFailed)),
+            "{sent:?}"
+        );
+        let stop = wallet.node.fail_stop().map(|stop| stop.operation);
+        assert_eq!(stop, Some(FailStopOperation::IndexWrite));
+        drop(
+            wallet
+                .detached
+                .spawn_tracked(host.runtime.handle(), std::future::pending::<()>()),
+        );
+
+        // A stop that waited for that task would take `DETACHED_STOP_WAIT`.
+        let stopped = tokio::time::timeout(Duration::from_secs(2), wallet.stop()).await;
+        assert!(
+            matches!(
+                stopped,
+                Ok(Err(StopError::Node {
+                    source: NodeError::NotRunning,
+                    ..
+                }))
+            ),
+            "{stopped:?}"
+        );
+        assert_eq!(host.vss.released(), Vec::<u64>::new());
+    });
+}
+
+#[test]
+fn a_start_that_fails_after_the_node_is_built_releases_the_lease() {
+    let host = Host::new();
+    let no_chain = Settings {
+        // Nothing listens there.
+        esplora_url: "http://127.0.0.1:1".parse().unwrap(),
+        ..host.settings.clone()
+    };
+    host.runtime.block_on(async {
+        let started = host
+            .start(
+                &no_chain,
+                host.config(VssStartMode::InitializeEmpty),
+                Arc::new(|_| {}),
+            )
+            .await;
+        assert!(matches!(started, Err(StartError::Start { .. })));
+        assert_eq!(host.vss.released(), [1]);
+    });
+}
+
+#[test]
+fn a_normal_start_on_an_empty_store_names_the_store_it_did_not_find() {
+    let host = Host::new();
+    let store_id = vector().vss_store_id(Network::Regtest).unwrap().to_string();
+    host.runtime.block_on(async {
+        let started = host
+            .start(
+                &host.settings,
+                host.config(VssStartMode::Normal),
+                Arc::new(|_| {}),
+            )
+            .await;
+        let Err(StartError::OpenVssStore { url, source }) = started else {
+            panic!("the start was not refused by the store");
+        };
+        assert_eq!(url, host.vss.url);
+        assert_eq!(
+            *source,
+            VssStoreBuildError::RemoteStoreNotFound {
+                endpoint: host.vss.url.to_string(),
+                store_id,
+            }
+        );
+        assert_eq!(host.vss.released(), Vec::<u64>::new());
+    });
+}
+
+#[test]
+fn a_send_dropped_during_its_activity_write_leaves_the_money_state_gate_open() {
+    let host = Host::new();
+    host.runtime.block_on(async {
+        let wallet = Arc::new(
+            host.started(host.config(VssStartMode::InitializeEmpty))
+                .await,
+        );
+        // The server sees obfuscated keys, so a probe shows which namespace is the feed's.
+        let probe = vec![0; 2 * PROBE_BYTES];
+        wallet
+            .kv
+            .write("tender", "activity", "probe", probe)
+            .await
+            .unwrap();
+        wallet
+            .kv
+            .remove("tender", "activity", "probe")
+            .await
+            .unwrap();
+        let (arrived, arrival) = mpsc::channel();
+        let (resume, resumed) = mpsc::channel();
+        {
+            let mut server = host.vss.server.lock().unwrap();
+            let probed = server.probed.take().unwrap();
+            let (prefix, _) = probed.split_once('#').unwrap();
+            server.stall = Some(Stall {
+                prefix: format!("{prefix}#"),
+                arrived,
+                resume: resumed,
+            });
+        }
+        let accept = |byte: u8| move |_: &Node| Ok(PaymentId([byte; 32]));
+
+        let sending = tokio::spawn({
+            let wallet = Arc::clone(&wallet);
+            async move {
+                wallet
+                    .hand_over_recorded(PaymentHash([1; 32]), Msat(1_000), accept(1))
+                    .await
+            }
+        });
+        arrival.recv_timeout(Duration::from_secs(10)).unwrap();
+        sending.abort();
+        assert!(sending.await.unwrap_err().is_cancelled());
+        // A stop waits for the write the caller left.
+        assert_eq!(
+            wallet.detached.wait_idle_within(Duration::ZERO).await,
+            Err(1)
+        );
+        resume.send(()).unwrap();
+
+        // A frozen gate would refuse this send's entry.
+        wallet
+            .hand_over_recorded(PaymentHash([2; 32]), Msat(2_000), accept(2))
+            .await
+            .unwrap()
+            .unwrap();
+        wallet
+            .detached
+            .wait_idle_within(Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert_eq!(recorded_sends(&wallet).await, 2);
+        Arc::into_inner(wallet).unwrap().stop().await.unwrap();
+        assert_eq!(host.vss.released(), [1]);
+    });
+}
+
+async fn recorded_sends(wallet: &Wallet) -> usize {
+    wallet.activity(None).await.unwrap().entries.len()
+}

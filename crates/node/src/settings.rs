@@ -54,6 +54,8 @@ pub enum SettingsError {
     PrevoutBudgetTooSmall { bytes: u32, min: u32 },
     #[error("the RGS URL {url} is not http:// or https://, a host, an optional port and path")]
     RgsUrl { url: String },
+    #[error("the VSS URL {url} is not http:// or https://, a host, an optional port and path")]
+    VssUrl { url: String },
 }
 
 /// The directory holding a directory per network; never blank.
@@ -171,6 +173,36 @@ impl FromStr for EsploraUrl {
 }
 
 impl fmt::Display for EsploraUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// A VSS server: a base URL (see [`is_base_url`]) to which the VSS client appends each route.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VssUrl(String);
+
+impl VssUrl {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for VssUrl {
+    type Err = SettingsError;
+
+    fn from_str(url: &str) -> Result<Self, Self::Err> {
+        if is_base_url(url) {
+            Ok(Self(url.to_string()))
+        } else {
+            Err(SettingsError::VssUrl {
+                url: url.to_string(),
+            })
+        }
+    }
+}
+
+impl fmt::Display for VssUrl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
@@ -771,6 +803,17 @@ mod tests {
                 url: url.to_string(),
             });
             assert_eq!(url.parse::<RgsUrl>(), error);
+        }
+    }
+
+    #[test]
+    fn a_vss_url_that_is_not_a_base_url_is_refused_by_name() {
+        assert!("https://vss.example/vss".parse::<VssUrl>().is_ok());
+        for url in ["", "vss.example", "https://vss.example/", "https://u@host"] {
+            let error = Err(SettingsError::VssUrl {
+                url: url.to_string(),
+            });
+            assert_eq!(url.parse::<VssUrl>(), error);
         }
     }
 

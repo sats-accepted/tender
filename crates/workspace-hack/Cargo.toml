@@ -29,6 +29,7 @@ lightning-invoice = { git = "https://github.com/amackillop/rust-lightning", rev 
 memchr = { version = "2" }
 num-traits = { version = "0.2", default-features = false, features = ["std"] }
 percent-encoding = { version = "2" }
+prost = { version = "0.11" }
 rustix = { version = "1", default-features = false, features = ["fs", "process", "std", "termios"] }
 rustls = { version = "0.23", default-features = false, features = ["prefer-post-quantum", "ring", "std", "tls12"] }
 rustls-webpki = { version = "0.103", default-features = false, features = ["aws-lc-rs", "ring", "std"] }

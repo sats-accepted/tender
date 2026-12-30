@@ -94,18 +94,19 @@ detection.
   start's repair takes up an expiry the loop left. The daemon writes the
   failure to stderr and exits 1.
 - A call a host has given up on can leave a write running: a receive's buy and
-  record, a send or fee bump on chain, or the removal of an earlier send's
-  failure before a retry. Once the node has stopped, `Wallet::stop` waits for
-  them for at most 10 s (`DETACHED_STOP_WAIT`), longer than the 5 s LDK Node
-  gives the LSP to answer a buy (External evidence) and short enough that a
-  stalled store cannot hold a stop indefinitely. If any still runs then,
-  `Wallet::stop` fails with `StopError::DetachedTasksTimedOut`, which counts
-  them and carries the loop's error, if it had one. Those writes go on for as
-  long as the runtime does, so an embedder has no signal that they are done
-  before it builds again on the same store. The daemon exits, which counts as
-  a kill for them (spec 04, Failure modes). The wait does not cover the call
-  that hands a Lightning send to LDK Node, which finishes on its own thread if
-  its caller gives up.
+  record, a Lightning send's hand-over to LDK Node and its activity entry, a
+  send or fee bump on chain, or the removal of an earlier send's failure before
+  a retry. Each runs on a task of its own, because a dropped write of a money
+  record freezes a VSS store's money-state gate (spec 06). Once the node has
+  stopped, `Wallet::stop` waits for them for at most 10 s
+  (`DETACHED_STOP_WAIT`), longer than the 5 s LDK Node gives the LSP to answer
+  a buy (External evidence) and short enough that a stalled store cannot hold a
+  stop indefinitely. If any still runs then, `Wallet::stop` fails with
+  `StopError::DetachedTasksTimedOut`, which counts them and carries the loop's
+  error, if it had one. Those writes go on for as long as the runtime does, so
+  an embedder has no signal that they are done before it builds again on the
+  same store. The daemon exits, which counts as a kill for them (spec 04,
+  Failure modes).
 - A daemon that cannot serve, as when another already answers on its
   socket, still stops the wallet it started, then exits 1. If the stop fails
   too, or a second signal quits it, stderr names both errors.

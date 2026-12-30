@@ -44,4 +44,6 @@ tender-workspace-hack.workspace = true
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
+# The mock VSS server's messages; the version `vss-client-ng`'s types derive.
+prost = { version = "0.11", default-features = false }
 proptest = { version = "1", default-features = false, features = ["std"] }

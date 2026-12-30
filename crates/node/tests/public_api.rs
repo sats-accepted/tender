@@ -39,11 +39,16 @@ use tender_node::{
 
 #[cfg(feature = "storage-vss")]
 mod vss {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
     use tender_node::{
-        FreshnessCell, FreshnessCellError, FreshnessCellState, FreshnessHandoffState,
-        FreshnessMark, FreshnessStartMode, LeasePolicy, PersistentDeviceId, StoreIdentity,
-        VssLeaseLost, VssStartMode, VssStoreBuildError,
+        FailStop, FreshnessCell, FreshnessCellError, FreshnessCellState, FreshnessHandoffState,
+        FreshnessMark, FreshnessMismatch, FreshnessStartMode, KeyMismatch, LeasePolicy, Mnemonic,
+        PersistentDeviceId, Settings, SettingsError, StartError, StoreIdentity, VssConfig,
+        VssLeaseLost, VssStartMode, VssStoreBuildError, VssStoreIdError, VssUrl, Wallet,
     };
+    use tokio::runtime::Handle;
 
     struct Cell;
 
@@ -71,6 +76,56 @@ mod vss {
         }
     }
 
+    /// A host's start on a remote store, type-checked and never run.
+    #[expect(dead_code, reason = "naming the signature is the check")]
+    async fn start(
+        settings: &Settings,
+        mnemonic: Mnemonic,
+        url: VssUrl,
+        runtime: Handle,
+    ) -> Result<Option<VssLeaseLost>, Box<StartError>> {
+        let vss = VssConfig {
+            url,
+            headers: HashMap::new(),
+            lease_policy: LeasePolicy::default(),
+            start_mode: VssStartMode::InitializeEmpty,
+            freshness: Some((Arc::new(Cell), FreshnessStartMode::Normal)),
+            max_response_body_size: Some(1 << 24),
+        };
+        let wallet = Wallet::start_with_vss(
+            settings,
+            mnemonic,
+            vss,
+            runtime,
+            |_: &FailStop| {},
+            Arc::new(|_: VssLeaseLost| {}),
+        )
+        .await?;
+        Ok(wallet.vss_lease_lost())
+    }
+
+    #[expect(dead_code, reason = "naming the variants is the check")]
+    fn start_refusal(error: StartError) -> Option<FreshnessMismatch> {
+        match error {
+            StartError::OpenVssStore { url: _, source } => match *source {
+                VssStoreBuildError::FreshnessMismatch { mismatch, .. } => Some(mismatch),
+                _ => None,
+            },
+            StartError::VssStoreId(_error @ VssStoreIdError::Derivation(_)) => None,
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_host_is_told_a_vss_url_it_cannot_use() {
+        assert_eq!(
+            "vss.invalid".parse::<VssUrl>(),
+            Err(SettingsError::VssUrl {
+                url: "vss.invalid".to_string(),
+            })
+        );
+    }
+
     #[test]
     fn a_host_can_name_the_lease_and_freshness_types() {
         let id = StoreIdentity::derive("https://vss.invalid", "store");
@@ -81,6 +136,12 @@ mod vss {
             VssLeaseLost { lease_epoch: 1 },
             VssStartMode::ForceTakeover { expected_epoch: 0 },
             VssStoreBuildError::MissingFreshnessManifest,
+            FreshnessMismatch::Key {
+                primary_namespace: String::new(),
+                secondary_namespace: String::new(),
+                key: "manager".to_string(),
+                mismatch: KeyMismatch::Missing,
+            },
         );
     }
 }

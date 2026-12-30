@@ -29,6 +29,11 @@ mod status;
 mod store_mode;
 #[cfg(test)]
 mod temp_data_dir;
+#[cfg(feature = "storage-vss")]
+mod vss;
+#[cfg(test)]
+#[cfg(feature = "storage-vss")]
+mod vss_tests;
 mod wait;
 
 use std::collections::HashMap;
@@ -65,10 +70,12 @@ use ldk_node::config::{
 };
 pub use ldk_node::entropy::NodeEntropy;
 #[cfg(feature = "storage-vss")]
+use ldk_node::io::vss_store::VssStore;
+#[cfg(feature = "storage-vss")]
 pub use ldk_node::io::vss_store::{
     FreshnessCell, FreshnessCellError, FreshnessCellState, FreshnessHandoffState, FreshnessMark,
-    FreshnessStartMode, LeasePolicy, PersistentDeviceId, StoreIdentity, VssLeaseLost, VssStartMode,
-    VssStoreBuildError,
+    FreshnessMismatch, FreshnessStartMode, KeyMismatch, LeasePolicy, PersistentDeviceId,
+    StoreIdentity, VssLeaseLost, VssStartMode, VssStoreBuildError,
 };
 pub use ldk_node::lightning::ln::channelmanager::PaymentId;
 pub use ldk_node::lightning::ln::msgs::{DecodeError, SocketAddress, SocketAddressParseError};
@@ -102,7 +109,7 @@ pub use receive::{Receivable, ReceiveError};
 pub use settings::{
     DataDir, EsploraLimits, EsploraSyncConcurrency, EsploraUrl, LightningSyncInterval, LogFilePath,
     LogSink, Lsp, NetworkDir, NetworkGraphCapacity, OnchainSyncInterval, RgsTimeout, RgsUrl,
-    Settings, SettingsError, TxPrevoutBudget,
+    Settings, SettingsError, TxPrevoutBudget, VssUrl,
 };
 use slot::SpliceSlot;
 use splice_in::{SpliceInConfig, SpliceInEvent, SpliceInStoreError};
@@ -149,6 +156,8 @@ pub use tender_core::splice_in::{FeeShareOutOfRange, HeldPart, MaxSpliceInFeeSha
 pub use tender_core::to_self_delay::{ToSelfDelay, ToSelfDelayTooLow};
 use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::task::{JoinError, JoinHandle};
+#[cfg(feature = "storage-vss")]
+pub use vss::VssConfig;
 pub use wait::{
     DepositConfirmation, EventsEnded, FailedBack, Next, NotFailedBack, Refusal, Subscription,
     Unhandled, WalletEvent,
@@ -204,6 +213,13 @@ pub enum StartError {
         #[source]
         source: std::io::Error,
     },
+    #[cfg(feature = "storage-vss")]
+    #[error("opening the VSS store at {url}")]
+    OpenVssStore {
+        url: VssUrl,
+        #[source]
+        source: Box<VssStoreBuildError>,
+    },
     #[error(transparent)]
     Repair(RepairError),
     #[error("the runtime is {flavor:?}; LDK Node needs a multi-threaded one")]
@@ -229,6 +245,9 @@ pub enum StartError {
     },
     #[error(transparent)]
     StoreMode(StoreModeError),
+    #[cfg(feature = "storage-vss")]
+    #[error(transparent)]
+    VssStoreId(VssStoreIdError),
 }
 
 /// Why [`Wallet::stop`] failed. An event loop that ended on an error left the event it was on
@@ -406,6 +425,9 @@ pub(crate) enum StoreFreshness {
     HostStoreUnproven,
     #[cfg(feature = "storage-sqlite")]
     LocalSqlite,
+    /// A VSS store this session created, or matched against a `FreshnessCell` (spec 06).
+    #[cfg(feature = "storage-vss")]
+    VssFreshnessProven,
 }
 
 impl StoreFreshness {
@@ -414,6 +436,31 @@ impl StoreFreshness {
             Self::HostStoreUnproven => false,
             #[cfg(feature = "storage-sqlite")]
             Self::LocalSqlite => true,
+            #[cfg(feature = "storage-vss")]
+            Self::VssFreshnessProven => true,
+        }
+    }
+}
+
+/// What holds a started wallet's state.
+enum Backing {
+    Host,
+    #[cfg(feature = "storage-sqlite")]
+    LocalSqlite,
+    #[cfg(feature = "storage-vss")]
+    Vss(VssStore),
+}
+
+impl Backing {
+    fn freshness(&self) -> StoreFreshness {
+        match self {
+            Self::Host => StoreFreshness::HostStoreUnproven,
+            #[cfg(feature = "storage-sqlite")]
+            Self::LocalSqlite => StoreFreshness::LocalSqlite,
+            #[cfg(feature = "storage-vss")]
+            Self::Vss(store) if store.is_freshness_proven() => StoreFreshness::VssFreshnessProven,
+            #[cfg(feature = "storage-vss")]
+            Self::Vss(_) => StoreFreshness::HostStoreUnproven,
         }
     }
 }
@@ -440,6 +487,9 @@ pub struct Wallet {
     splice_slot: SpliceSlot,
     detached: DetachedTasks,
     store_freshness: StoreFreshness,
+    /// The store whose lease a stop releases.
+    #[cfg(feature = "storage-vss")]
+    vss: Option<VssStore>,
 }
 
 /// How long a started node may take to reestablish its channel with the LSP.
@@ -661,10 +711,12 @@ struct Started {
 }
 
 /// Initializes `tender`, builds LDK Node, runs exclusive startup repair, and starts the node.
+///
+/// A failure carries whether a remote store's lease may be released: nothing the start spawned
+/// can still write.
 #[expect(
     clippy::too_many_arguments,
-    clippy::too_many_lines,
-    reason = "each start passes its own store and store-mode hook, and runs full ordered startup repair"
+    reason = "each start passes its own store and store-mode hook"
 )]
 fn build_and_start<S: PaginatedKVStore + Send + Sync + 'static>(
     settings: &Settings,
@@ -675,7 +727,46 @@ fn build_and_start<S: PaginatedKVStore + Send + Sync + 'static>(
     store_mode_ready: bool,
     after_schema: impl FnOnce() -> Result<(), StartError>,
     fail_stop: impl Fn(&FailStop) + Send + Sync + 'static,
-) -> Result<Started, StartError> {
+) -> Result<Started, (Box<StartError>, bool)> {
+    let (node, kv) = build_node(
+        settings,
+        storage_dir_path,
+        mnemonic,
+        runtime,
+        kv_store,
+        store_mode_ready,
+        after_schema,
+        fail_stop,
+    )
+    .map_err(|error| (Box::new(error), true))?;
+    match repair_and_start(settings, runtime, &node, &kv) {
+        Ok(repaired) => Ok(Started {
+            activity: repaired.activity,
+            node,
+            kv,
+            initial_deadlines: repaired.initial_deadlines,
+            initial_deposits: repaired.initial_deposits,
+            initial_splice_events: repaired.initial_splice_events,
+            wallet_started_at_secs: repaired.wallet_started_at_secs,
+        }),
+        Err(error) => Err((Box::new(error), node.quiescent_for_lease_release())),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the arguments of `build_and_start`"
+)]
+fn build_node<S: PaginatedKVStore + Send + Sync + 'static>(
+    settings: &Settings,
+    storage_dir_path: Option<&NetworkDir>,
+    mnemonic: &Mnemonic,
+    runtime: &Handle,
+    kv_store: S,
+    store_mode_ready: bool,
+    after_schema: impl FnOnce() -> Result<(), StartError>,
+    fail_stop: impl Fn(&FailStop) + Send + Sync + 'static,
+) -> Result<(Node, KvStore), StartError> {
     let (shared, kv) = SharedStore::pair(kv_store);
     runtime
         .block_on(kv::init_schema(&kv, settings.network, store_mode_ready))
@@ -728,6 +819,23 @@ fn build_and_start<S: PaginatedKVStore + Send + Sync + 'static>(
     if let Some(hook) = BEFORE_REPLAY.lock().ok().and_then(|mut slot| slot.take()) {
         hook(&node);
     }
+    Ok((node, kv))
+}
+
+struct Repaired {
+    activity: ActivityStore,
+    initial_deadlines: Vec<(PaymentHash, Duration)>,
+    initial_deposits: HashMap<bitcoin::Txid, DepositConfirmation>,
+    initial_splice_events: Vec<SpliceInEvent>,
+    wallet_started_at_secs: u64,
+}
+
+fn repair_and_start(
+    settings: &Settings,
+    runtime: &Handle,
+    node: &Node,
+    kv: &KvStore,
+) -> Result<Repaired, StartError> {
     // Exclusive startup repair runs before Node::start and before Wallet is returned (spec 04).
     let activity = ActivityStore::new(kv.clone());
     let now = SystemTime::now()
@@ -742,11 +850,11 @@ fn build_and_start<S: PaginatedKVStore + Send + Sync + 'static>(
         }
         Err(source) => return Err(StartError::Repair(RepairError::Activity(source))),
     }
-    wait::replay_queued_events(&node, &kv, &activity, runtime).map_err(StartError::Repair)?;
+    wait::replay_queued_events(node, kv, &activity, runtime).map_err(StartError::Repair)?;
     let channels = node.list_channels();
     let initial_splice_events = runtime
         .block_on(splice_in::reconcile_orphaned_negotiating(
-            &kv, &activity, &node, &channels,
+            kv, &activity, node, &channels,
         ))
         .map_err(|err| {
             StartError::Repair(match err {
@@ -756,10 +864,10 @@ fn build_and_start<S: PaginatedKVStore + Send + Sync + 'static>(
         })?;
     runtime
         .block_on(onchain_sends::repair(
-            &kv,
+            kv,
             &activity,
-            |id, query| onchain_sends::send_view_on_node(&node, id, query),
-            |id, op_id| onchain_sends::broadcast_prepared_on_node(&node, id, op_id),
+            |id, query| onchain_sends::send_view_on_node(node, id, query),
+            |id, op_id| onchain_sends::broadcast_prepared_on_node(node, id, op_id),
         ))
         .map_err(|source| {
             StartError::Repair(match source {
@@ -769,7 +877,7 @@ fn build_and_start<S: PaginatedKVStore + Send + Sync + 'static>(
             })
         })?;
     let initial_deadlines = runtime
-        .block_on(invoices::repair_open_invoices(&node, &kv, now))
+        .block_on(invoices::repair_open_invoices(node, kv, now))
         .map_err(StartError::Repair)?;
     // Seeded before `Node::start` so first-sync deposits still raise `onchain_received`.
     let initial_deposits = wait::seed_seen_deposits(&node.onchain_payment().list_unspent());
@@ -782,10 +890,8 @@ fn build_and_start<S: PaginatedKVStore + Send + Sync + 'static>(
         settings: Box::new(settings.clone()),
         source,
     })?;
-    Ok(Started {
+    Ok(Repaired {
         activity,
-        node,
-        kv,
         initial_deadlines,
         initial_deposits,
         initial_splice_events,
@@ -892,51 +998,45 @@ impl Wallet {
         fail_stop: impl Fn(&FailStop) + Send + Sync + 'static,
     ) -> Result<Self, StartError> {
         let dir = data_dir.network_dir(settings.network);
-        Self::launched(
-            settings,
-            runtime,
-            StoreFreshness::LocalSqlite,
-            move |settings, handle| {
-                // Spec 02, The mnemonic: the lock creates the dir, so a refusal must come first.
-                if matches!(source, MnemonicSource::DataDir) {
-                    Mnemonic::read(&dir).map_err(StartError::Mnemonic)?;
-                }
-                #[cfg(test)]
-                if let Some(hook) = BEFORE_LOCK.lock().ok().and_then(|mut slot| slot.take()) {
-                    hook();
-                }
-                let lock::Locked { dir, file: lock } =
-                    lock::locked(&dir).map_err(StartError::Lock)?;
-                #[cfg(test)]
-                if let Some(hook) = AFTER_LOCK.lock().ok().and_then(|mut slot| slot.take()) {
-                    hook();
-                }
-                // Read through the locked path: the path as given may name another dir by now.
-                let mnemonic = match source {
-                    MnemonicSource::DataDir => {
-                        Mnemonic::read(&dir).map_err(StartError::Mnemonic)?
-                    }
-                    MnemonicSource::Given(mnemonic) => mnemonic,
-                };
-                let mode_state = prepare_sqlite_dir(&dir)?;
-                restrict_node_sqlite(&dir)?;
-                let sqlite = open_sqlite_store(&dir)?;
-                #[cfg(feature = "fault-injection")]
-                let sqlite = faults::FaultyStore::from_env(sqlite).map_err(StartError::Faults)?;
-                // Held until the process ends: SqliteStore's StoreRuntime::Drop does not drain writes.
-                mem::forget(lock);
-                build_and_start(
-                    settings,
-                    Some(&dir),
-                    &mnemonic,
-                    &handle,
-                    sqlite,
-                    mode_state == StoreModeState::Ready,
-                    || promote_sqlite_ready(&dir, mode_state),
-                    fail_stop,
-                )
-            },
-        )
+        Self::launched(settings, runtime, move |settings, handle| {
+            // Spec 02, The mnemonic: the lock creates the dir, so a refusal must come first.
+            if matches!(source, MnemonicSource::DataDir) {
+                Mnemonic::read(&dir).map_err(StartError::Mnemonic)?;
+            }
+            #[cfg(test)]
+            if let Some(hook) = BEFORE_LOCK.lock().ok().and_then(|mut slot| slot.take()) {
+                hook();
+            }
+            let lock::Locked { dir, file: lock } = lock::locked(&dir).map_err(StartError::Lock)?;
+            #[cfg(test)]
+            if let Some(hook) = AFTER_LOCK.lock().ok().and_then(|mut slot| slot.take()) {
+                hook();
+            }
+            // Read through the locked path: the path as given may name another dir by now.
+            let mnemonic = match source {
+                MnemonicSource::DataDir => Mnemonic::read(&dir).map_err(StartError::Mnemonic)?,
+                MnemonicSource::Given(mnemonic) => mnemonic,
+            };
+            let mode_state = prepare_sqlite_dir(&dir)?;
+            restrict_node_sqlite(&dir)?;
+            let sqlite = open_sqlite_store(&dir)?;
+            #[cfg(feature = "fault-injection")]
+            let sqlite = faults::FaultyStore::from_env(sqlite).map_err(StartError::Faults)?;
+            // Held until the process ends: SqliteStore's StoreRuntime::Drop does not drain writes.
+            mem::forget(lock);
+            build_and_start(
+                settings,
+                Some(&dir),
+                &mnemonic,
+                &handle,
+                sqlite,
+                mode_state == StoreModeState::Ready,
+                || promote_sqlite_ready(&dir, mode_state),
+                fail_stop,
+            )
+            .map(|started| (started, Backing::LocalSqlite))
+            .map_err(|(error, _)| *error)
+        })
         .await
     }
 
@@ -944,7 +1044,7 @@ impl Wallet {
     /// shared `PaginatedKVStore`, and starts it on `runtime`, which must be multi-threaded with
     /// its drivers enabled: LDK Node and the wallet's event loop run on it. The host builds
     /// `store`, such as an `io::vss_store::VssStore` from [`Mnemonic::entropy`]; `mnemonic` is
-    /// the one it was first written with.
+    /// the one it was first written with. [`Self::start_with_vss`] builds a `VssStore` itself.
     ///
     /// Takes and opens no data dir, lock file, or SQLite database, and requires an explicit
     /// [`LogSink`] (`LogSink::Facade` or `LogSink::File` with a path).
@@ -979,45 +1079,95 @@ impl Wallet {
         if matches!(settings.log, LogSink::File { path: None, .. }) {
             return Err(StartError::DefaultLogSinkWithStore);
         }
-        Self::launched(
-            settings,
-            runtime,
-            StoreFreshness::HostStoreUnproven,
-            move |settings, handle| {
-                build_and_start(
-                    settings,
-                    None,
-                    &mnemonic,
-                    &handle,
-                    store,
-                    false,
-                    || Ok(()),
-                    fail_stop,
-                )
-            },
-        )
+        Self::launched(settings, runtime, move |settings, handle| {
+            build_and_start(
+                settings,
+                None,
+                &mnemonic,
+                &handle,
+                store,
+                false,
+                || Ok(()),
+                fail_stop,
+            )
+            .map(|started| (started, Backing::Host))
+            .map_err(|(error, _)| *error)
+        })
+        .await
+    }
+
+    /// [`Self::start_with_store`] on the `VssStore` that `vss` names, which the wallet builds,
+    /// leases and, at [`Self::stop`], releases (spec 05). The store's id derives from `mnemonic`
+    /// and the network.
+    ///
+    /// `on_lease_lost` is called once, on one of the store's threads, if another instance takes
+    /// the lease; [`Self::vss_lease_lost`] then reports it. The store panics on that thread, so a
+    /// host that does not build with `panic = "abort"` must halt or reset the device from the
+    /// callback.
+    ///
+    /// Without a `FreshnessCell` that has seen the store, only a start that creates the store
+    /// lets [`Self::force_close_channel`] through (spec 06).
+    ///
+    /// # Errors
+    ///
+    /// The mnemonic gives no store id, the store refuses to open, or any error of
+    /// [`Self::start_with_store`]. A failed start releases the lease it took, unless the node it
+    /// built may still write.
+    #[cfg(feature = "storage-vss")]
+    pub async fn start_with_vss(
+        settings: &Settings,
+        mnemonic: Mnemonic,
+        vss: VssConfig,
+        runtime: Handle,
+        fail_stop: impl Fn(&FailStop) + Send + Sync + 'static,
+        on_lease_lost: Arc<dyn Fn(VssLeaseLost) + Send + Sync>,
+    ) -> Result<Self, StartError> {
+        if matches!(settings.log, LogSink::File { path: None, .. }) {
+            return Err(StartError::DefaultLogSinkWithStore);
+        }
+        Self::launched(settings, runtime, move |settings, handle| {
+            let store = vss.open(settings.network, &mnemonic, on_lease_lost)?;
+            match build_and_start(
+                settings,
+                None,
+                &mnemonic,
+                &handle,
+                store.clone(),
+                false,
+                || Ok(()),
+                fail_stop,
+            ) {
+                Ok(started) => Ok((started, Backing::Vss(store))),
+                Err((error, quiescent)) => {
+                    handle.block_on(vss::release(&store, quiescent));
+                    Err(*error)
+                }
+            }
+        })
         .await
     }
 
     async fn launched(
         settings: &Settings,
         runtime: Handle,
-        store_freshness: StoreFreshness,
-        start: impl FnOnce(&Settings, Handle) -> Result<Started, StartError> + Send + 'static,
+        start: impl FnOnce(&Settings, Handle) -> Result<(Started, Backing), StartError> + Send + 'static,
     ) -> Result<Self, StartError> {
         let flavor = runtime.runtime_flavor();
         if flavor != RuntimeFlavor::MultiThread {
             return Err(StartError::Runtime { flavor });
         }
-        let Started {
-            activity,
-            node,
-            kv,
-            initial_deadlines,
-            initial_deposits,
-            initial_splice_events,
-            wallet_started_at_secs,
-        } = {
+        let (
+            Started {
+                activity,
+                node,
+                kv,
+                initial_deadlines,
+                initial_deposits,
+                initial_splice_events,
+                wallet_started_at_secs,
+            },
+            backing,
+        ) = {
             let settings = settings.clone();
             let handle = runtime.clone();
             joined(runtime.spawn_blocking(move || start(&settings, handle)))
@@ -1079,7 +1229,14 @@ impl Wallet {
             events,
             splice_slot,
             detached: DetachedTasks::default(),
-            store_freshness,
+            store_freshness: backing.freshness(),
+            #[cfg(feature = "storage-vss")]
+            vss: match backing {
+                Backing::Host => None,
+                #[cfg(feature = "storage-sqlite")]
+                Backing::LocalSqlite => None,
+                Backing::Vss(store) => Some(store),
+            },
         })
     }
 
@@ -1144,11 +1301,29 @@ impl Wallet {
         let node = Arc::clone(&self.node);
         let runtime = self.runtime.clone();
         let detached = self.detached.clone();
+        #[cfg(feature = "storage-vss")]
+        let vss = self.vss.clone();
         Some(self.runtime.spawn(async move {
             loop_ended.await;
-            let stop = joined(runtime.spawn_blocking(move || node.stop()));
-            stop_then_drain(stop, detached).await
+            let stopping = Arc::clone(&node);
+            let stop =
+                joined(runtime.spawn_blocking(move || stopping.stop_with_quiescence().map(drop)));
+            let stopped = stop_then_drain(stop, detached).await;
+            #[cfg(feature = "storage-vss")]
+            if let Some(store) = vss {
+                // A drain that was skipped or ran out leaves writes that may still be made.
+                let drained = matches!(stopped, Ok(Ok(Ok(()))));
+                vss::release(&store, node.quiescent_for_lease_release() && drained).await;
+            }
+            stopped
         }))
+    }
+
+    /// The lease this wallet's VSS store lost to another instance, after which the host must
+    /// halt (spec 05). `None` while it is held, and on any other store.
+    #[cfg(feature = "storage-vss")]
+    pub fn vss_lease_lost(&self) -> Option<VssLeaseLost> {
+        self.vss.as_ref().and_then(VssStore::lease_lost)
     }
 
     /// Ends the event loop, and waits until it has, then stops the node, then waits up to 10 s for
@@ -1159,6 +1334,10 @@ impl Wallet {
     /// Once the node has fail-stopped it answers [`StopError::Node`] with `NotRunning` without
     /// waiting: the node's own stop runs on, detached, and nothing reports when it ends, so a
     /// host has no signal that the old node's work is done before it builds on the same store.
+    ///
+    /// A wallet started with [`Self::start_with_vss`] then releases its lease, only if the node
+    /// stopped with every task joined and those writes ended. Otherwise, or if the release fails,
+    /// the lease stays held and the failure is logged.
     ///
     /// # Errors
     ///
@@ -1213,7 +1392,7 @@ mod tests {
         clippy::disallowed_methods,
         reason = "a test's report before it aborts"
     )]
-    fn unexpected_fail_stop(stop: &FailStop) {
+    pub(crate) fn unexpected_fail_stop(stop: &FailStop) {
         use std::io::Write;
 
         // `std::io::stderr` escapes libtest's capture, which `abort` would never print.
@@ -1223,7 +1402,7 @@ mod tests {
         std::process::abort();
     }
 
-    fn settings() -> Settings {
+    pub(crate) fn settings() -> Settings {
         Settings {
             network: Network::Regtest,
             esplora_url: "http://127.0.0.1:3002".parse().unwrap(),
@@ -1414,7 +1593,7 @@ mod tests {
     }
 
     /// BIP39's first English test vector, entropy 0x00 x 16.
-    fn vector() -> Mnemonic {
+    pub(crate) fn vector() -> Mnemonic {
         "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
             .parse()
             .unwrap()
@@ -2550,7 +2729,7 @@ mod tests {
     }
 
     /// Minimal in-process regtest Esplora stub serving genesis only so `Node::start` completes.
-    struct StubEsplora {
+    pub(crate) struct StubEsplora {
         addr: std::net::SocketAddr,
         stop: Arc<std::sync::atomic::AtomicBool>,
         thread: Option<std::thread::JoinHandle<()>>,
@@ -2637,7 +2816,7 @@ mod tests {
     }
 
     impl StubEsplora {
-        fn start() -> Self {
+        pub(crate) fn start() -> Self {
             Self::start_with(
                 r#"{"1":1.0,"144":1.0}"#.to_string(),
                 r#"{"in_best_chain":true,"height":0,"next_best":null}"#.to_string(),
@@ -2700,7 +2879,7 @@ mod tests {
             }
         }
 
-        fn url(&self) -> String {
+        pub(crate) fn url(&self) -> String {
             format!("http://{}", self.addr)
         }
     }

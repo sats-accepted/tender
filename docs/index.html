@@ -251,7 +251,7 @@ footer {
 <header>
 <h1>Tender, explained</h1>
 <p class="lede">Self-custodial Lightning for merchants with one channel to the LSP, one spendable balance, and zero channel management. This page is a visual map; the <a href="../specs/00-overview.md">specs</a> hold the full rules and external evidence.</p>
-<p class="stamp">Checked against the code at <code class="commit" id="checked-against">3001465</code>. See <a href="../README.md">README.md</a> to build and run the local regtest stack.</p>
+<p class="stamp">Checked against the code at <code class="commit" id="checked-against">a39d6bf</code>. See <a href="../README.md">README.md</a> to build and run the local regtest stack.</p>
 </header>
 
 <nav aria-label="Contents">
@@ -715,6 +715,7 @@ footer {
 
 <div class="outcome"><strong>Funds &amp; recovery:</strong> Funds remain self-custodial. After an LSP force-close, funds are flagged <code>uncounted</code> until the commitment is 6 blocks deep, then pending as <code>closing</code> while <code>OutputSweeper</code> sweeps them (and <code>uncounted</code> again until the sweep confirms in the on-chain wallet). After the wallet's own close confirms, its output is <code>closing</code> with an unlock height.</div>
 <p>The wallet's own close and claims pay at most 25 sat/vB (<code>--max-close-fee-rate-sat-per-vb</code>). Nobody can refuse these fees and try later, so the wallet pays the limit when the estimate is higher. Claimed inbound payments can raise the limit, up to their share of the value and 4 times the estimate. <code>--no-close-fee-above-limit</code> turns that exception off, and payments can then expire to the LSP. While a claim needs them, confirmed coins stay on chain. With a usable channel, they show as <code>waiting</code>.</p>
+<p>You can also close the channel yourself with <code>tender close</code>. A cooperative close needs the LSP connected and pays the wallet's output straight to the on-chain wallet, with the closing fee paid by the LSP. <code>--force --yes</code> closes without the LSP and timelocks the funds. While a close or claim waits for confirmed coins to pay its fee, <code>tender balance</code> says how much to deposit. See <a href="../specs/03-balance.md#closing-the-channel">spec 03, Closing the channel</a>.</p>
 <p class="refs">Specs &amp; code: <a href="../specs/00-overview.md#channel-type-zero-fee-commitments">spec 00, Zero-fee commitments</a>, <a href="../specs/03-balance.md#the-balance">spec 03, The balance</a>, <a href="../crates/core/src/balance.rs"><code>core/balance.rs</code></a>, <a href="../crates/core/src/activity.rs"><code>core/activity.rs</code></a>.</p>
 
 <h3 id="fail-storage">3. Storage write failure: fail-stop before continuing blindly</h3>

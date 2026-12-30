@@ -6314,3 +6314,234 @@ fn a_force_close_killed_while_unconfirmed_is_finished_after_the_restart()
     );
     Ok(())
 }
+
+/// Mines until a closed channel's funds are the wallet's only coins, and returns that balance.
+fn mine_until_the_close_is_coins(
+    project: &Project,
+    wallet: &Wallet,
+    owned_msat: u64,
+) -> Result<tender_api::Balance, Box<dyn Error>> {
+    let deadline = Instant::now() + 4 * WAIT;
+    loop {
+        let balance: tender_api::Balance = wallet.api_get("/balance")?;
+        assert!(
+            balance.spendable_msat.0.0 + balance.pending_msat.0.0 <= owned_msat,
+            "more than the wallet has: {balance:?}"
+        );
+        if matches!(
+            balance.pending.as_slice(),
+            [tender_api::PendingPart::NoChannel { .. }]
+        ) && !balance.uncounted
+        {
+            return Ok(balance);
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("the close never settled: {balance:?}").into());
+        }
+        project.mine(1)?;
+        thread::sleep(Duration::from_secs(2));
+    }
+}
+
+/// The feed holds one settled, finalized close of `channel_id` and no `unattributed` entry.
+fn assert_the_feed_holds_the_close(
+    entries: &[tender_api::ActivityEntry],
+    channel_id: &str,
+    closing_type: tender_api::ActivityClosingType,
+) {
+    assert!(
+        !entries
+            .iter()
+            .any(|entry| matches!(entry.kind, tender_api::ActivityKind::Unattributed {})),
+        "{entries:#?}"
+    );
+    let closes: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| match &entry.kind {
+            tender_api::ActivityKind::ChannelClose {
+                channel_id,
+                closing_type,
+                state,
+                ..
+            } => Some((channel_id.as_str(), *closing_type, *state, entry.finalized)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        closes,
+        [(
+            channel_id,
+            closing_type,
+            tender_api::ActivityCloseState::Settled,
+            true
+        )],
+        "{entries:#?}"
+    );
+}
+
+#[test]
+#[ignore = "needs Docker and just images; run with just e2e"]
+fn a_cooperative_close_the_user_asks_for_returns_the_balance_on_chain() -> Result<(), Box<dyn Error>>
+{
+    const OWNED_MSAT: u64 = 49_500_000;
+    /// More than a cooperative close pays at the harness's fee rates.
+    const MAX_CLOSE_FEE_MSAT: u64 = 2_000_000;
+
+    let (project, wallet) = fresh()?;
+    assert_eq!(opening_balance(&project, &wallet)?, 0);
+    assert_eq!(receive(&wallet, &project, FIRST_MSAT)?, FIRST_RECEIVED);
+    project.mine(1)?;
+    lsp_at_tip(&project)?;
+    let channel_id = the_api_channel(&wallet)?.channel_id;
+
+    let mut events = wallet.subscribe()?;
+    let closed = wallet.run_within(2 * WAIT, &["close"])?;
+    assert!(closed.status.success(), "{}", closed.stderr);
+    assert!(
+        closed
+            .stdout
+            .starts_with(&format!("channel {channel_id} closed cooperatively\n")),
+        "{}",
+        closed.stdout
+    );
+    let event = events.wait_for(&wallet, tender_api::EVENT_CHANNEL_CLOSED)?;
+    assert_eq!(event.channel_id.as_deref(), Some(channel_id.as_str()));
+    assert_eq!(
+        event.closing_type,
+        Some(tender_api::ActivityClosingType::Cooperative)
+    );
+
+    let coins = mine_until_the_close_is_coins(&project, &wallet, OWNED_MSAT)?;
+    assert_eq!(coins.spendable_msat.0.0, 0, "{coins:?}");
+    assert!(
+        coins.pending_msat.0.0 >= OWNED_MSAT - MAX_CLOSE_FEE_MSAT,
+        "{coins:?}"
+    );
+    // Six deep, the close's entry finalizes.
+    project.mine(6)?;
+
+    let recipient = new_harness_address(&project)?;
+    let sent = wallet.run(&["pay", &recipient, "all"])?;
+    parse_onchain_pay_output(&sent)?;
+    project.mine(1)?;
+    balance_once(&wallet, OWNED_MSAT, "everything sent", |balance| {
+        balance.pending.is_empty() && !balance.uncounted && balance.spendable_msat.0.0 == 0
+    })?;
+    mine_past_reconciliation(&project, &wallet, |_| Ok(()))?;
+    let balance: tender_api::Balance = wallet.api_get("/balance")?;
+    let (entries, checkpoint) = activity_feed(&wallet)?;
+    assert_the_feed_holds_the_close(
+        &entries,
+        &channel_id,
+        tender_api::ActivityClosingType::Cooperative,
+    );
+    assert_feed_adds_up(&entries, checkpoint.as_ref(), &balance)
+}
+
+#[test]
+#[ignore = "needs Docker and just images; run with just e2e"]
+fn a_forced_close_with_no_coins_says_what_to_deposit_and_goes_out_once_it_confirms()
+-> Result<(), Box<dyn Error>> {
+    const CHANNEL_MSAT: u64 = 49_500_000;
+    /// LDK Node's dust limit, the least a waiting close asks for.
+    const MIN_DEPOSIT_MSAT: u64 = 546_000;
+    /// Above what the child and the sweep pay at the harness's fee rates.
+    const MAX_FEES_MSAT: u64 = 5_000_000;
+
+    let (project, wallet) = fresh()?;
+    assert_eq!(opening_balance(&project, &wallet)?, 0);
+    assert_eq!(receive(&wallet, &project, FIRST_MSAT)?, FIRST_RECEIVED);
+    // The commitment relays only once the open it spends has confirmed (BIP 431).
+    project.mine(1)?;
+    lsp_at_tip(&project)?;
+    let channel = the_api_channel(&wallet)?;
+    let channel_id = channel.channel_id.clone();
+
+    project.stop("lsp")?;
+    until("the wallet to see the LSP gone", 2 * WAIT, || {
+        Ok(the_api_channel(&wallet)
+            .is_ok_and(|channel| channel.state == tender_api::ChannelState::Offline))
+    })?;
+    let (status, _, problem) = wallet.api_post(
+        &format!("/channels/{channel_id}/close"),
+        &serde_json::json!({ "mode": "cooperative" }),
+    )?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{problem}");
+    assert_eq!(problem["type"], "/problems/peer-disconnected", "{problem}");
+
+    let closed = wallet.run_within(2 * WAIT, &["close", "--force", "--yes"])?;
+    assert!(closed.status.success(), "{}", closed.stderr);
+    assert!(
+        closed.stdout.starts_with(&format!(
+            "channel {channel_id} force-closed (funds are timelocked)\n"
+        )),
+        "{}",
+        closed.stdout
+    );
+    let needy = balance_once(
+        &wallet,
+        CHANNEL_MSAT,
+        "the close needing coins",
+        |balance| balance.close_needs_coins.is_some(),
+    )?;
+    let need = needy.close_needs_coins.ok_or("no close needs coins")?;
+    assert!(need.min_msat.0.0 >= MIN_DEPOSIT_MSAT, "{need:?}");
+    assert!(need.recommended_msat.0.0 >= need.min_msat.0.0, "{need:?}");
+    assert_eq!(need.unconfirmed_msat.0.0, 0, "{need:?}");
+    // `balance` warns on stderr while the close leaves funds uncounted.
+    let shown = wallet.run_within(WAIT, &["balance"])?.stdout;
+    assert!(shown.contains("deposit at least"), "{shown}");
+    assert!(!close_in_mempool(&project, &channel)?);
+
+    let deposit_msat = need.recommended_msat.0.0;
+    let owned_msat = CHANNEL_MSAT + deposit_msat;
+    project.send_to_address(&wallet.run(&["address"])?, deposit_msat / 1_000)?;
+    balance_once(
+        &wallet,
+        owned_msat,
+        "the unconfirmed deposit counted",
+        |balance| {
+            balance
+                .close_needs_coins
+                .is_some_and(|need| need.unconfirmed_msat.0.0 == deposit_msat)
+        },
+    )?;
+    let shown = wallet.run_within(WAIT, &["balance"])?.stdout;
+    assert!(
+        shown.contains("is waiting for your unconfirmed deposit of"),
+        "{shown}"
+    );
+
+    project.mine(1)?;
+    until("the wallet's commitment to be broadcast", 2 * WAIT, || {
+        close_in_mempool(&project, &channel)
+    })?;
+    balance_once(&wallet, owned_msat, "no close needing coins", |balance| {
+        balance.close_needs_coins.is_none()
+    })?;
+    project.mine(1)?;
+    project.mine(TO_SELF_DELAY)?;
+    let coins = mine_until_the_close_is_coins(&project, &wallet, owned_msat)?;
+    assert!(
+        coins.pending_msat.0.0 >= owned_msat - MAX_FEES_MSAT,
+        "{coins:?}"
+    );
+
+    // Six deep, the close's entry finalizes.
+    project.mine(6)?;
+    mine_past_reconciliation(&project, &wallet, |_| Ok(()))?;
+    let balance = mine_until_the_close_is_coins(&project, &wallet, owned_msat)?;
+    assert_eq!(balance.close_needs_coins, None, "{balance:?}");
+    let (entries, checkpoint) = activity_feed(&wallet)?;
+    assert_the_feed_holds_the_close(
+        &entries,
+        &channel_id,
+        tender_api::ActivityClosingType::LocalForce,
+    );
+    assert_eq!(
+        feed_total(&entries, checkpoint.as_ref())?,
+        i128::from(balance.spendable_msat.0.0 + balance.pending_msat.0.0),
+        "{checkpoint:?} {entries:#?}"
+    );
+    Ok(())
+}

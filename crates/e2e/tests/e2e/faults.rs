@@ -15,15 +15,27 @@ use super::*;
 /// sysexits' `EX_IOERR`, which `tenderd` exits with once its node fail-stops.
 const FAIL_STOP_EXIT: i32 = 74;
 
-/// [`with_a_channel`]'s network and wallet, and the wallet's fault files; refused unless
+/// The network and wallet `setup` makes, and the wallet's fault files; refused unless
 /// `just e2e-faults` named the `fault-injection` build of `tenderd`.
-fn faulty_wallet() -> Result<(Project, Wallet, Faults), Box<dyn Error>> {
+fn faulty(
+    setup: impl FnOnce() -> Result<(Project, Wallet), Box<dyn Error>>,
+) -> Result<(Project, Wallet, Faults), Box<dyn Error>> {
     if std::env::var_os(TENDERD_VAR).is_none() {
         return Err(format!("{TENDERD_VAR} is unset; run with just e2e-faults").into());
     }
-    let (project, wallet) = with_a_channel()?;
+    let (project, wallet) = setup()?;
     let faults = Faults::new(&wallet)?;
     Ok((project, wallet, faults))
+}
+
+/// [`faulty`] on [`with_a_channel`].
+fn faulty_wallet() -> Result<(Project, Wallet, Faults), Box<dyn Error>> {
+    faulty(with_a_channel)
+}
+
+/// [`faulty`] on [`with_a_channel_and_rgs`].
+fn faulty_wallet_with_rgs() -> Result<(Project, Wallet, Faults), Box<dyn Error>> {
+    faulty(with_a_channel_and_rgs)
 }
 
 /// Where a wallet's gates signal, and its node's log.
@@ -134,7 +146,7 @@ fn terminated(wallet: &mut Wallet) -> Result<ExitStatus, Box<dyn Error>> {
 #[ignore = "needs Docker, just images and the fault-injection tenderd; run with just e2e-faults"]
 fn a_failed_rollback_write_exits_74_and_a_later_build_releases_the_send()
 -> Result<(), Box<dyn Error>> {
-    let (project, mut wallet, faults) = faulty_wallet()?;
+    let (project, mut wallet, faults) = faulty_wallet_with_rgs()?;
     let (invoice, hash) = payer_invoice(&project, WHOLE_BALANCE)?;
     let record = format!("payments//{hash}");
     // The reserve writes the record Pending, then the rollback writes it Failed.
@@ -199,7 +211,7 @@ fn a_failed_rollback_write_exits_74_and_a_later_build_releases_the_send()
 #[test]
 #[ignore = "needs Docker, just images and the fault-injection tenderd; run with just e2e-faults"]
 fn a_failure_write_that_fails_as_the_node_starts_exits_74() -> Result<(), Box<dyn Error>> {
-    let (project, mut wallet, faults) = faulty_wallet()?;
+    let (project, mut wallet, faults) = faulty_wallet_with_rgs()?;
     let (_, held_id) = held_send(&project, &wallet)?;
     let record = format!("payments//{HELD_HASH}");
     // The failure LDK reports is the record's first write in this run.
@@ -230,7 +242,7 @@ fn a_failure_write_that_fails_as_the_node_starts_exits_74() -> Result<(), Box<dy
 #[test]
 #[ignore = "needs Docker, just images and the fault-injection tenderd; run with just e2e-faults"]
 fn a_failure_write_its_stop_abandons_exits_74_as_cancelled() -> Result<(), Box<dyn Error>> {
-    let (project, mut wallet, faults) = faulty_wallet()?;
+    let (project, mut wallet, faults) = faulty_wallet_with_rgs()?;
     let (_, held_id) = held_send(&project, &wallet)?;
     let plan = format!("write payments//{HELD_HASH} 1 gate:r2");
     // One worker, so the stop's abort of the event handler runs before `main` is woken.
@@ -253,7 +265,7 @@ fn a_failure_write_its_stop_abandons_exits_74_as_cancelled() -> Result<(), Box<d
 #[test]
 #[ignore = "needs Docker, just images and the fault-injection tenderd; run with just e2e-faults"]
 fn a_rollback_write_failing_while_the_only_worker_is_held_exits_74() -> Result<(), Box<dyn Error>> {
-    let (project, mut wallet, faults) = faulty_wallet()?;
+    let (project, mut wallet, faults) = faulty_wallet_with_rgs()?;
     let (invoice, hash) = payer_invoice(&project, WHOLE_BALANCE)?;
     let record = format!("payments//{hash}");
     let plan = format!("write {record} 2 gate:r1");
@@ -279,7 +291,7 @@ fn a_rollback_write_failing_while_the_only_worker_is_held_exits_74() -> Result<(
 #[test]
 #[ignore = "needs Docker, just images and the fault-injection tenderd; run with just e2e-faults"]
 fn a_fail_stop_with_stderr_closed_still_exits_74() -> Result<(), Box<dyn Error>> {
-    let (project, mut wallet, faults) = faulty_wallet()?;
+    let (project, mut wallet, faults) = faulty_wallet_with_rgs()?;
     let (invoice, hash) = payer_invoice(&project, WHOLE_BALANCE)?;
     let plan = format!("write payments//{hash} 2 fail");
     let stopped = terminated(&mut wallet)?;
@@ -298,7 +310,7 @@ fn a_fail_stop_with_stderr_closed_still_exits_74() -> Result<(), Box<dyn Error>>
 #[ignore = "needs Docker, just images and the fault-injection tenderd; run with just e2e-faults"]
 fn a_failed_publish_or_cold_tombstone_read_is_record_failed_and_the_daemon_serves_on()
 -> Result<(), Box<dyn Error>> {
-    let (project, mut wallet, faults) = faulty_wallet()?;
+    let (project, mut wallet, faults) = faulty_wallet_with_rgs()?;
     let (refused, refused_hash) = payer_invoice(&project, WHOLE_BALANCE)?;
     let (fresh, fresh_hash) = payer_invoice(&project, "1000sat")?;
     // The rollback's event publish, then the reserve's read of a tombstone it has not cached.
@@ -372,7 +384,7 @@ fn a_splice_in_due_during_a_buy_starts_once_the_buy_ends() -> Result<(), Box<dyn
     );
 
     // Failed, so no bought invoice is left open.
-    let height = project.bitcoin_cli(&["getblockcount"])?;
+    let height = tip_height(&project)?;
     faults.release("buy", false)?;
     let bought = ended(&mut buying)?;
     assert!(!bought.status.success(), "{}", bought.stdout);
@@ -383,7 +395,7 @@ fn a_splice_in_due_during_a_buy_starts_once_the_buy_ends() -> Result<(), Box<dyn
     );
     let (_, before) = events.wait_past(&wallet, tender_api::EVENT_SPLICE_IN_STARTED)?;
     assert_eq!(before, Vec::<String>::new());
-    assert_eq!(project.bitcoin_cli(&["getblockcount"])?, height);
+    assert_eq!(tip_height(&project)?, height);
     assert_eq!(
         refused(&wallet)?,
         (
@@ -592,6 +604,80 @@ fn verify_kill_at_write_one(
     )
 }
 
+/// The kind of the first event of any of `kinds` for the send at `path`.
+fn wait_for_onchain_any(
+    events: &mut EventStream,
+    wallet: &Wallet,
+    kinds: &[&str],
+    path: &str,
+) -> Result<String, Box<dyn Error>> {
+    loop {
+        let (kind, seen, _) = events.wait_past_any(wallet, kinds)?;
+        if seen.path == path {
+            return Ok(kind);
+        }
+    }
+}
+
+/// Posts the send `id`, last read `negotiating`, again and waits until it is confirming. It may
+/// have failed since that read, or fail later, and a POST of a failed send retries it.
+fn post_while_negotiating(
+    wallet: &Wallet,
+    events: &mut EventStream,
+    id: &str,
+    address: &str,
+) -> Result<(), Box<dyn Error>> {
+    let path = format!("/onchain-payments/{id}");
+    let (status, location, body) = wallet.api_post(
+        "/onchain-payments",
+        &serde_json::json!({ "id": id, "address": address, "amount_msat": "10000000" }),
+    )?;
+    match status {
+        StatusCode::CONFLICT => {
+            assert_eq!(
+                (
+                    location.as_deref(),
+                    body.get("type").and_then(serde_json::Value::as_str)
+                ),
+                (
+                    Some(path.as_str()),
+                    Some(tender_api::PROBLEM_ONCHAIN_PAYMENT_EXISTS)
+                ),
+                "{body}"
+            );
+            let kinds = [
+                tender_api::EVENT_ONCHAIN_PAYMENT_CONFIRMING,
+                tender_api::EVENT_ONCHAIN_PAYMENT_FAILED,
+            ];
+            if wait_for_onchain_any(events, wallet, &kinds, &path)?
+                == tender_api::EVENT_ONCHAIN_PAYMENT_CONFIRMING
+            {
+                return Ok(());
+            }
+            wallet.run(&["pay", address, "10000000", "--id", id])?;
+        }
+        StatusCode::OK => {
+            assert_eq!(
+                (
+                    location.as_deref(),
+                    body.get("id").and_then(serde_json::Value::as_str)
+                ),
+                (Some(path.as_str()), Some(id)),
+                "{body}"
+            );
+        }
+        _ => {
+            return Err(format!("POST of {id} answered {status} {location:?}: {body}").into());
+        }
+    }
+    wait_for_onchain_event(
+        events,
+        wallet,
+        tender_api::EVENT_ONCHAIN_PAYMENT_CONFIRMING,
+        &path,
+    )
+}
+
 /// Write 2 (built): after LDK accepted the splice, before its built contribution commits.
 fn verify_kill_at_write_two(
     project: &Project,
@@ -637,20 +723,7 @@ fn verify_kill_at_write_two(
             )?;
         }
         tender_api::OnchainPaymentState::Negotiating => {
-            assert_onchain_conflict(
-                wallet,
-                &id,
-                &addr,
-                "10000000",
-                tender_api::PROBLEM_ONCHAIN_PAYMENT_EXISTS,
-                &path,
-            )?;
-            wait_for_onchain_event(
-                &mut events,
-                wallet,
-                tender_api::EVENT_ONCHAIN_PAYMENT_CONFIRMING,
-                &path,
-            )?;
+            post_while_negotiating(wallet, &mut events, &id, &addr)?;
         }
         other => {
             return Err(format!("unexpected state after kill at write 2: {other:?}").into());
@@ -734,12 +807,8 @@ fn a_kill_at_each_write_of_an_onchain_send_recovers_and_pays_once() -> Result<()
 }
 
 fn faulty_direct_wallet() -> Result<(Project, Wallet, Faults), Box<dyn Error>> {
-    if std::env::var_os(TENDERD_VAR).is_none() {
-        return Err(format!("{TENDERD_VAR} is unset; run with just e2e-faults").into());
-    }
     let msat = |v| tender_api::MsatString(tender_core::amount::Msat(v));
-    let (project, wallet) = fresh()?;
-    let faults = Faults::new(&wallet)?;
+    let (project, wallet, faults) = faulty(no_payer)?;
     let mut events = wallet.subscribe()?;
     project.send_to_address(&wallet.run(&["address"])?, 200_000)?;
     events.wait_past(&wallet, tender_api::EVENT_ONCHAIN_RECEIVED)?;
@@ -1052,7 +1121,7 @@ fn verify_direct_signed_landed_never_broadcast(
         .txid
         .clone()
         .ok_or_else(|| format!("signed direct send has no txid: {before:?}"))?;
-    let mempool: Vec<String> = serde_json::from_str(&project.bitcoin_cli(&["getrawmempool"])?)?;
+    let mempool: Vec<String> = serde_json::from_str(&rpc(project, "getrawmempool", Vec::new())?)?;
     assert!(
         !mempool.contains(&txid),
         "SignedUnrecorded broadcast before restart: {mempool:?}"
@@ -1068,7 +1137,7 @@ fn verify_direct_signed_landed_never_broadcast(
     );
     assert_eq!(after.txid.as_deref(), Some(txid.as_str()));
     until("startup repair to rebroadcast the signed tx", WAIT, || {
-        Ok(project.bitcoin_cli(&["getrawmempool"])?.contains(&txid))
+        Ok(rpc(project, "getrawmempool", Vec::new())?.contains(&txid))
     })?;
     assert_onchain_conflict(
         wallet,
@@ -1320,7 +1389,7 @@ fn verify_direct_bump_signed_landed_never_broadcast(
         .clone()
         .ok_or_else(|| format!("signed direct bump has no txid: {before:?}"))?;
     assert_ne!(v1_txid, v0_txid);
-    let mempool: Vec<String> = serde_json::from_str(&project.bitcoin_cli(&["getrawmempool"])?)?;
+    let mempool: Vec<String> = serde_json::from_str(&rpc(project, "getrawmempool", Vec::new())?)?;
     assert!(
         mempool.contains(&v0_txid),
         "expected v0 to remain in mempool before restart: {mempool:?}"

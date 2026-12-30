@@ -403,18 +403,30 @@ impl EventStream {
         wallet: &Wallet,
         kind: &str,
     ) -> Result<(tender_api::Changed, Vec<String>), Box<dyn Error>> {
+        self.wait_past_any(wallet, &[kind])
+            .map(|(_, changed, seen)| (changed, seen))
+    }
+
+    /// As [`Self::wait_past`] for the first event of any of `kinds`, which it names first.
+    fn wait_past_any(
+        &mut self,
+        wallet: &Wallet,
+        kinds: &[&str],
+    ) -> Result<(String, tender_api::Changed, Vec<String>), Box<dyn Error>> {
+        let wanted = kinds.join(" or ");
         let mut seen = Vec::new();
         let outcome = wallet.runtime.block_on(async {
             tokio::time::timeout(WAIT, async {
                 loop {
                     while let Some(event) = self.buffered.pop_front() {
-                        if event.kind == kind {
+                        if kinds.contains(&event.kind.as_str()) {
                             let changed = serde_json::from_str(&event.data)?;
-                            return Ok::<_, Box<dyn Error>>((changed, std::mem::take(&mut seen)));
+                            let seen = std::mem::take(&mut seen);
+                            return Ok::<_, Box<dyn Error>>((event.kind, changed, seen));
                         }
                         if event.kind == tender_api::EVENT_LAGGED {
                             return Err(format!(
-                                "event stream lagged before {kind}: {} (seen {seen:?})",
+                                "event stream lagged before {wanted}: {} (seen {seen:?})",
                                 event.data
                             )
                             .into());
@@ -423,7 +435,7 @@ impl EventStream {
                     }
                     let Some(frame) = self.body.frame().await else {
                         return Err(
-                            format!("event stream ended before {kind} (seen {seen:?})").into()
+                            format!("event stream ended before {wanted} (seen {seen:?})").into(),
                         );
                     };
                     if let Some(bytes) = frame?.data_ref() {
@@ -436,7 +448,7 @@ impl EventStream {
         match outcome {
             Ok(result) => result,
             Err(_) => Err(format!(
-                "timed out after {}s waiting for {kind} (seen {seen:?})",
+                "timed out after {}s waiting for {wanted} (seen {seen:?})",
                 WAIT.as_secs()
             )
             .into()),
@@ -504,6 +516,7 @@ fn tenderd_command(
         .env("TENDER_LSP_ADDRESS", &lsp.address)
         .env("TENDER_LSP_NODE_ID", &lsp.node_id)
         .env("TENDER_RGS_URL", rgs_url)
+        .env("TENDER_LIGHTNING_SYNC_INTERVAL_SECS", "10")
         .env("TENDER_ONCHAIN_SYNC_INTERVAL_SECS", "10")
         .env("TENDER_SOCKET", &dirs.socket)
         .envs(limits.iter().copied());
@@ -747,22 +760,54 @@ fn opened_by_lsp(project: &Project) -> Result<Vec<serde_json::Value>, Box<dyn Er
         .collect())
 }
 
-/// A network with the payer connected to the LSP, and the LSP's node ID.
-fn connected() -> Result<(Project, String), Box<dyn Error>> {
-    connected_with(&[])
-}
+/// Nothing listens on port 1, so a wallet given this never has a snapshot.
+const NO_RGS: &str = "http://127.0.0.1:1";
 
-fn connected_with(extra: &[(&str, &str)]) -> Result<(Project, String), Box<dyn Error>> {
+/// A network with no channel between its nodes, and the LSP's node ID.
+fn bootstrapped(extra: &[(&str, &str)]) -> Result<(Project, String), Box<dyn Error>> {
     let project = Project::up_with(extra)?;
     project.bootstrap()?;
     let lsp_id = project.lsp_id()?;
+    Ok((project, lsp_id))
+}
+
+/// A network with a wallet on it, for a scenario that never uses the payer.
+fn no_payer() -> Result<(Project, Wallet), Box<dyn Error>> {
+    let (project, lsp_id) = bootstrapped(&[])?;
+    let wallet = Wallet::new(&project, &lsp_id, NO_RGS, &[])?;
+    Ok((project, wallet))
+}
+
+/// A network with the payer's channel to the LSP unannounced, so no snapshot holds it, and the
+/// LSP's node ID.
+fn connected_direct() -> Result<(Project, String), Box<dyn Error>> {
+    connected_direct_with(&[])
+}
+
+/// As [`connected_direct`], with `extra` in the compose environment.
+fn connected_direct_with(extra: &[(&str, &str)]) -> Result<(Project, String), Box<dyn Error>> {
+    let (project, lsp_id) = bootstrapped(extra)?;
+    project.connect_payer_direct(&lsp_id)?;
+    Ok((project, lsp_id))
+}
+
+/// A network with the payer's channel to the LSP announced, and the LSP's node ID.
+fn connected_announced() -> Result<(Project, String), Box<dyn Error>> {
+    let (project, lsp_id) = bootstrapped(&[])?;
     project.connect_payer(&lsp_id)?;
     Ok((project, lsp_id))
 }
 
-/// A network with a wallet on it that has no channel yet.
+/// A [`connected_direct`] network with a wallet on it that has no channel yet.
 fn fresh() -> Result<(Project, Wallet), Box<dyn Error>> {
-    let (project, lsp_id) = connected()?;
+    let (project, lsp_id) = connected_direct()?;
+    let wallet = Wallet::new(&project, &lsp_id, NO_RGS, &[])?;
+    Ok((project, wallet))
+}
+
+/// As [`fresh`], with a snapshot server from which the wallet can route to the payer.
+fn fresh_with_rgs() -> Result<(Project, Wallet), Box<dyn Error>> {
+    let (project, lsp_id) = connected_announced()?;
     project.serve_gossip(&lsp_id)?;
     let rgs_url = format!("http://{}", project.port("rgs", 8080)?);
     let wallet = Wallet::new(&project, &lsp_id, &rgs_url, &[])?;
@@ -774,17 +819,40 @@ const FIRST_MSAT: &str = "50000000";
 /// What it prints: the LSP's terms charge 1% for the JIT channel.
 const FIRST_RECEIVED: &str = "received 49500000 msat, the LSP withheld 500000 msat";
 
-/// A network with the wallet on it, after a first receive of 50,000 sat opened its channel.
-fn with_a_channel() -> Result<(Project, Wallet), Box<dyn Error>> {
-    let (project, wallet) = fresh()?;
+/// The network and wallet given, after a first receive of 50,000 sat opened the wallet's channel.
+fn opened((project, wallet): (Project, Wallet)) -> Result<(Project, Wallet), Box<dyn Error>> {
     assert_eq!(receive(&wallet, &project, FIRST_MSAT)?, FIRST_RECEIVED);
     Ok((project, wallet))
+}
+
+/// [`fresh`] with the wallet's channel open.
+fn with_a_channel() -> Result<(Project, Wallet), Box<dyn Error>> {
+    opened(fresh()?)
+}
+
+/// [`fresh_with_rgs`] with the wallet's channel open.
+fn with_a_channel_and_rgs() -> Result<(Project, Wallet), Box<dyn Error>> {
+    opened(fresh_with_rgs()?)
+}
+
+/// What bitcoind answers `method`, as the JSON it wrote.
+fn rpc(
+    project: &Project,
+    method: &str,
+    params: Vec<serde_json::Value>,
+) -> Result<String, tender_regtest::Error> {
+    project.rpc_raw(Endpoint::Node, method, &Params::Positional(params))
+}
+
+/// The height of bitcoind's tip.
+fn tip_height(project: &Project) -> Result<u32, Box<dyn Error>> {
+    Ok(rpc(project, "getblockcount", Vec::new())?.parse()?)
 }
 
 /// Waits until the LSP has seen bitcoind's tip, so it can spend what the tip confirmed.
 fn lsp_at_tip(project: &Project) -> Result<(), Box<dyn Error>> {
     until("the LSP to see the tip", WAIT, || {
-        let tip = project.bitcoin_cli(&["getblockcount"])?;
+        let tip = rpc(project, "getblockcount", Vec::new())?;
         let info = project.node("lsp", &["get-node-info"])?;
         Ok(info
             .pointer("/current_best_block/height")
@@ -834,8 +902,7 @@ fn funding_txid(channel: &serde_json::Value) -> Result<&str, Box<dyn Error>> {
 fn unconfirmed(project: &Project, txid: &str) -> Result<bool, Box<dyn Error>> {
     let mut known = None;
     until("the transaction to reach bitcoind", WAIT, || {
-        let verbose = Params::Positional(vec![txid.into(), true.into()]);
-        match project.rpc_raw(Endpoint::Node, "getrawtransaction", &verbose) {
+        match rpc(project, "getrawtransaction", vec![txid.into(), true.into()]) {
             Ok(output) => known = Some(output),
             // RPC_INVALID_ADDRESS_OR_KEY: bitcoind has not seen it yet.
             Err(tender_regtest::Error::Rpc { code: -5, .. }) => {}
@@ -873,7 +940,7 @@ fn zero_conf_and_zero_fee(channel: &serde_json::Value) -> bool {
 #[ignore = "needs Docker and just images; run with just e2e"]
 fn the_first_receive_opens_a_jit_channel_and_the_wallet_pays_over_it() -> Result<(), Box<dyn Error>>
 {
-    let (project, wallet) = with_a_channel()?;
+    let (project, wallet) = with_a_channel_and_rgs()?;
 
     // The LSP over-provisions by 100%, so 2,000 sat fits the channel: no fee, no second one.
     let second = receive(&wallet, &project, "2000000")?;
@@ -896,10 +963,7 @@ fn the_first_receive_opens_a_jit_channel_and_the_wallet_pays_over_it() -> Result
     // The invoice has no route hint, so the send routes on the snapshot's channel from the LSP to
     // the payer, which costs 1,000 msat, within the default limit of 1% plus 50 sat. It is sent
     // as a QR code's alphanumeric mode writes a `lightning:` URI, all in uppercase.
-    let invoice = project.node("payer", &["bolt11-receive", "10000sat", "-d", "e2e"])?;
-    let invoice = invoice["invoice"]
-        .as_str()
-        .ok_or("the payer gave no invoice")?;
+    let invoice = hintless_invoice(&project, &["bolt11-receive", "10000sat", "-d", "e2e"])?;
     let scanned = format!("LIGHTNING:{}", invoice.to_uppercase());
     let paid = wallet.run(&["pay", &scanned])?;
     assert_eq!(paid, "paid 10000000 msat, routing fee 1000 msat");
@@ -911,10 +975,7 @@ fn the_first_receive_opens_a_jit_channel_and_the_wallet_pays_over_it() -> Result
     );
 
     // Spec 01: text naming an invoice the wallet already paid is answered with that send.
-    let other = project.node("payer", &["bolt11-receive", "1000sat"])?;
-    let other = other["invoice"]
-        .as_str()
-        .ok_or("the payer gave no invoice")?;
+    let other = hintless_invoice(&project, &["bolt11-receive", "1000sat"])?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
     let hash = |bolt11: &str| -> Result<String, Box<dyn Error>> {
         Ok(scan(bolt11, Network::Regtest, now)?
@@ -922,7 +983,7 @@ fn the_first_receive_opens_a_jit_channel_and_the_wallet_pays_over_it() -> Result
             .payment_hash()
             .to_string())
     };
-    let (paid_hash, other_hash) = (hash(invoice)?, hash(other)?);
+    let (paid_hash, other_hash) = (hash(&invoice)?, hash(&other)?);
     let text = format!("bitcoin:?%6Cightning={other}#&lightning={invoice}");
     let (status, location, problem) =
         wallet.api_post("/payments", &serde_json::json!({ "bolt11": text }))?;
@@ -964,16 +1025,11 @@ fn a_send_retried_after_expiry_is_answered_with_it(
     project: &Project,
     wallet: &Wallet,
 ) -> Result<(), Box<dyn Error>> {
-    let expiring = || -> Result<String, Box<dyn Error>> {
-        let invoice = project.node(
-            "payer",
+    let expiring = || {
+        hintless_invoice(
+            project,
             &["bolt11-receive", "1000sat", "--expiry-secs", "10"],
-        )?;
-        Ok(invoice
-            .get("invoice")
-            .and_then(serde_json::Value::as_str)
-            .ok_or("the payer gave no invoice")?
-            .to_string())
+        )
     };
     let paid_before = expiring()?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
@@ -1019,8 +1075,8 @@ fn a_held_send_retried_after_expiry_is_answered_with_it(
     project: &Project,
     wallet: &Wallet,
 ) -> Result<(), Box<dyn Error>> {
-    let held = project.node(
-        "payer",
+    let held = hintless_invoice(
+        project,
         &[
             "bolt11-receive-for-hash",
             HELD_HASH,
@@ -1029,11 +1085,6 @@ fn a_held_send_retried_after_expiry_is_answered_with_it(
             "10",
         ],
     )?;
-    let held = held
-        .get("invoice")
-        .and_then(serde_json::Value::as_str)
-        .ok_or("the payer gave no invoice")?
-        .to_string();
     let mut paying = wallet.spawn(&["pay", &held])?;
     std::thread::sleep(Duration::from_secs(12));
     let (status, location, problem) =
@@ -1135,14 +1186,27 @@ fn held_by_payer(project: &Project) -> Result<String, Box<dyn Error>> {
         .ok_or_else(|| format!("the payer holds no payment to {HELD_HASH}: {listed}").into())
 }
 
-/// An invoice of the payer's for `amount`, and its payment hash.
-fn payer_invoice(project: &Project, amount: &str) -> Result<(String, String), Box<dyn Error>> {
-    let invoice = project.node("payer", &["bolt11-receive", amount])?;
+/// The invoice the payer makes for `args`, refused if it carries a route hint: only then does
+/// paying it show that the wallet routed on a snapshot.
+fn hintless_invoice(project: &Project, args: &[&str]) -> Result<String, Box<dyn Error>> {
+    let invoice = project.node("payer", args)?;
     let invoice = invoice
         .get("invoice")
         .and_then(serde_json::Value::as_str)
-        .ok_or("the payer gave no invoice")?
-        .to_string();
+        .ok_or("the payer gave no invoice")?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
+    let hints = scan(invoice, Network::Regtest, now)?
+        .invoice()
+        .route_hints();
+    if !hints.is_empty() {
+        return Err(format!("the payer's invoice carries route hints: {hints:?}").into());
+    }
+    Ok(invoice.to_string())
+}
+
+/// An invoice of the payer's for `amount`, and its payment hash.
+fn payer_invoice(project: &Project, amount: &str) -> Result<(String, String), Box<dyn Error>> {
+    let invoice = hintless_invoice(project, &["bolt11-receive", amount])?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
     let hash = scan(&invoice, Network::Regtest, now)?
         .invoice()
@@ -1158,12 +1222,7 @@ const WHOLE_BALANCE: &str = "49500sat";
 /// Sends to the payer's hold invoice for [`HELD_HASH`], and waits until the payer holds it:
 /// the invoice, and the ID the payer holds the send under.
 fn held_send(project: &Project, wallet: &Wallet) -> Result<(String, String), Box<dyn Error>> {
-    let held = project.node("payer", &["bolt11-receive-for-hash", HELD_HASH, "1000sat"])?;
-    let held = held
-        .get("invoice")
-        .and_then(serde_json::Value::as_str)
-        .ok_or("the payer gave no invoice")?
-        .to_string();
+    let held = hintless_invoice(project, &["bolt11-receive-for-hash", HELD_HASH, "1000sat"])?;
     let (status, _, sent) = wallet.api_post("/payments", &serde_json::json!({ "bolt11": held }))?;
     assert_eq!(status, StatusCode::CREATED, "{sent}");
     let mut held_id = None;
@@ -1237,7 +1296,7 @@ fn mine_until_the_wallet_closes(
 ) -> Result<(), Box<dyn Error>> {
     // LDK closes 3 blocks (`LATENCY_GRACE_PERIOD_BLOCKS`) past the expiry. Mined at once: a block
     // after the close would confirm it before a test sees it in the mempool.
-    let tip: u32 = project.bitcoin_cli(&["getblockcount"])?.parse()?;
+    let tip = tip_height(project)?;
     project.mine(expiry + 3 - tip)?;
     until("the wallet to close its channel", 2 * WAIT, || {
         Ok(wallet
@@ -1256,11 +1315,8 @@ fn close_in_mempool(
         "txid": channel.funding_txid,
         "vout": channel.funding_vout,
     }]);
-    let spend = project.bitcoin_cli(&["gettxspendingprevout", &funding.to_string()])?;
-    Ok(spend.contains("spendingtxid")
-        && project
-            .bitcoin_cli(&["getmempoolinfo"])?
-            .contains("\"size\": 2"))
+    let spend = rpc(project, "gettxspendingprevout", vec![funding])?;
+    Ok(spend.contains("spendingtxid") && project.mempool_size()? == 2)
 }
 
 /// The wallet's `closing` part once its own close, in the mempool, confirms in the next block:
@@ -1273,7 +1329,7 @@ fn assert_the_close_confirms(
     open: &tender_api::Balance,
 ) -> Result<(), Box<dyn Error>> {
     project.mine(1)?;
-    let confirmed: u32 = project.bitcoin_cli(&["getblockcount"])?.parse()?;
+    let confirmed = tip_height(project)?;
     let closing = balance_once(wallet, owned_msat, "a closing part", |balance| {
         balance.pending.iter().any(is_closing)
     })?;
@@ -1305,7 +1361,7 @@ fn a_force_closed_channels_funds_are_closing_until_swept_and_never_counted_twice
     const DEPOSIT_MSAT: u64 = 50_000_000;
     const OWNED_MSAT: u64 = 49_500_000 + DEPOSIT_MSAT;
 
-    let (project, mut wallet) = with_a_channel()?;
+    let (project, mut wallet) = with_a_channel_and_rgs()?;
     let expiry = held_send_expiry(&project, &mut wallet)?;
     let open: tender_api::Balance = wallet.api_get("/balance")?;
     let channel = the_api_channel(&wallet)?;
@@ -1344,7 +1400,7 @@ fn a_close_with_no_coins_goes_out_when_a_deposit_after_a_restart_confirms()
     /// Past LDK's 30 s between its tries at a close (`REBROADCAST_TIMER`).
     const RETRIED: Duration = Duration::from_secs(35);
 
-    let (project, mut wallet) = with_a_channel()?;
+    let (project, mut wallet) = with_a_channel_and_rgs()?;
     let expiry = held_send_expiry(&project, &mut wallet)?;
     let open: tender_api::Balance = wallet.api_get("/balance")?;
     let channel = the_api_channel(&wallet)?;
@@ -1406,9 +1462,7 @@ fn a_channel_the_lsp_force_closes_is_uncounted_then_its_sweep_is_pending_coins()
     assert!(closed.uncounted, "{closed:?}");
     until("the LSP's commitment to be broadcast", WAIT, || {
         // The commitment pays no fee, so it comes with the child that pays for both.
-        Ok(project
-            .bitcoin_cli(&["getmempoolinfo"])?
-            .contains("\"size\": 2"))
+        Ok(project.mempool_size()? == 2)
     })?;
 
     // Six blocks deep, LDK releases the wallet's output to its sweeper.
@@ -1468,7 +1522,7 @@ fn a_stuck_send_is_outgoing_across_a_restart_until_it_fails_back() -> Result<(),
         Ok((amount_msat.0.0, *timeout_height))
     };
 
-    let (project, mut wallet) = with_a_channel()?;
+    let (project, mut wallet) = with_a_channel_and_rgs()?;
     wallet.restart(&project, THRESHOLD)?;
     let (_, held_id) = held_send(&project, &wallet)?;
     let young: tender_api::Balance = wallet.api_get("/balance")?;
@@ -1480,7 +1534,7 @@ fn a_stuck_send_is_outgoing_across_a_restart_until_it_fails_back() -> Result<(),
     let (amount, timeout_height) = stuck(&wallet)?;
     // The payer's 1,000 sat, and the LSP's fee of 1 sat.
     assert_eq!(amount, 1_001_000);
-    let tip: u32 = project.bitcoin_cli(&["getblockcount"])?.parse()?;
+    let tip = tip_height(&project)?;
     assert!(timeout_height > tip, "{timeout_height} at {tip}");
 
     project.node("payer", &["bolt11-fail-for-id", &held_id])?;
@@ -1506,7 +1560,7 @@ fn a_follower_woken_by_a_failure_reads_the_retry_begun_before_its_reread()
 -> Result<(), Box<dyn Error>> {
     use tender_api::PaymentState::{Failed, Pending, Succeeded};
 
-    let (project, wallet) = with_a_channel()?;
+    let (project, wallet) = with_a_channel_and_rgs()?;
     let mut events = wallet.subscribe()?;
     // Spec 01: a send LDK refuses as it takes it is recorded failed with LDK's reason, and
     // raises `payment_failed`.
@@ -1694,7 +1748,6 @@ fn a_buy_made_before_the_channel_and_over_its_value_is_spliced_into_it()
 #[ignore = "needs Docker and just images; run with just e2e"]
 fn a_large_receive_buys_at_1_percent_on_the_default_limit() -> Result<(), Box<dyn Error>> {
     let (project, wallet) = fresh()?;
-    // Below 250,000 sat, the 25% of the payer's announced channel that may be in flight.
     assert_eq!(
         receive(&wallet, &project, "240000000")?,
         "received 237600000 msat, the LSP withheld 2400000 msat"
@@ -1705,7 +1758,7 @@ fn a_large_receive_buys_at_1_percent_on_the_default_limit() -> Result<(), Box<dy
 #[test]
 #[ignore = "needs Docker and just images; run with just e2e"]
 fn a_receive_no_quote_fits_names_the_quote() -> Result<(), Box<dyn Error>> {
-    let (project, mut wallet) = fresh()?;
+    let (project, mut wallet) = no_payer()?;
     // The LSP's terms serve payments of 1,010,102 to 250,000,000 msat.
     let sizes = r#"payment_sizes: [{"max_msat":"250000000","min_msat":"1010102"}]"#;
     for outside in ["1010101", "250000001"] {
@@ -1741,22 +1794,17 @@ fn a_receive_no_quote_fits_names_the_quote() -> Result<(), Box<dyn Error>> {
 #[ignore = "needs Docker and just images; run with just e2e"]
 fn with_the_rgs_server_down_a_cold_start_receives_and_a_send_no_hint_reaches_names_it()
 -> Result<(), Box<dyn Error>> {
-    let (project, lsp_id) = connected()?;
-    // No RGS server: nothing listens on port 1.
-    let rgs_url = "http://127.0.0.1:1";
-    let wallet = Wallet::new(&project, &lsp_id, rgs_url, &[])?;
+    let (project, lsp_id) = connected_announced()?;
+    let wallet = Wallet::new(&project, &lsp_id, NO_RGS, &[])?;
 
     // A receive needs no graph.
     assert_eq!(receive(&wallet, &project, FIRST_MSAT)?, FIRST_RECEIVED);
 
     // The payer's invoice has no route hint, so only a snapshot would reach it.
-    let invoice = project.node("payer", &["bolt11-receive", "10000sat", "-d", "e2e"])?;
-    let invoice = invoice["invoice"]
-        .as_str()
-        .ok_or("the payer gave no invoice")?;
-    let refused = wallet.refused(&["pay", invoice])?;
+    let invoice = hintless_invoice(&project, &["bolt11-receive", "10000sat", "-d", "e2e"])?;
+    let refused = wallet.refused(&["pay", &invoice])?;
     assert!(
-        refused.contains("/problems/no-snapshot") && refused.contains(rgs_url),
+        refused.contains("/problems/no-snapshot") && refused.contains(NO_RGS),
         "{refused}"
     );
     Ok(())
@@ -1816,7 +1864,7 @@ fn an_embedded_wallets_preflight_and_fee_estimate_match_the_send_it_makes()
         RoutingFeeEstimate, SatPerVb, SendEnd, SendState,
     };
 
-    let (project, lsp_id) = connected()?;
+    let (project, lsp_id) = connected_announced()?;
     // Before the wallet's first start reads the estimate, which the Esplora server then caches.
     project.settle_fee_estimate(5)?;
     project.serve_gossip(&lsp_id)?;
@@ -1912,11 +1960,7 @@ fn an_embedded_wallets_preflight_and_fee_estimate_match_the_send_it_makes()
 #[test]
 #[ignore = "needs Docker and just images; run with just e2e"]
 fn a_default_tenderd_serves_no_fault_route() -> Result<(), Box<dyn Error>> {
-    let project = Project::up()?;
-    project.bootstrap()?;
-    let lsp_id = project.lsp_id()?;
-    // No RGS server: nothing listens on port 1.
-    let wallet = Wallet::new(&project, &lsp_id, "http://127.0.0.1:1", &[])?;
+    let (_project, wallet) = no_payer()?;
     let (status, _, problem) = wallet.api_post("/faults/block", &serde_json::json!({}))?;
     assert_eq!(
         (
@@ -1933,11 +1977,7 @@ fn a_default_tenderd_serves_no_fault_route() -> Result<(), Box<dyn Error>> {
 #[ignore = "needs Docker and just images; run with just e2e"]
 fn an_address_is_one_of_the_wallets_network_never_repeats_and_a_deposit_to_it_is_pending_once_both_wallets_sync()
 -> Result<(), Box<dyn Error>> {
-    let project = Project::up()?;
-    project.bootstrap()?;
-    let lsp_id = project.lsp_id()?;
-    // No RGS server: nothing listens on port 1.
-    let mut wallet = Wallet::new(&project, &lsp_id, "http://127.0.0.1:1", &[])?;
+    let (project, mut wallet) = no_payer()?;
 
     let first = wallet.run(&["address"])?;
     let second = wallet.run(&["address"])?;
@@ -1983,7 +2023,7 @@ fn wait_for_mempool_tx(project: &Project, exclude_txid: &str) -> Result<String, 
         "the splice-in transaction to enter the mempool",
         WAIT,
         || {
-            let raw = project.bitcoin_cli(&["getrawmempool"])?;
+            let raw = rpc(project, "getrawmempool", Vec::new())?;
             match serde_json::from_str::<Vec<String>>(&raw) {
                 Ok(txids) => {
                     found = txids.into_iter().find(|txid| txid != exclude_txid);
@@ -2162,7 +2202,7 @@ fn fund_the_way_to_the_payer(project: &Project, sats: u64) -> Result<(), Box<dyn
 #[ignore = "needs Docker and just images; run with just e2e"]
 fn a_lightning_send_above_the_opening_value_succeeds_after_a_splice_in()
 -> Result<(), Box<dyn Error>> {
-    let (project, wallet) = with_a_channel()?;
+    let (project, wallet) = with_a_channel_and_rgs()?;
     let opened = the_channel(&project)?;
     assert_eq!(value(&opened)?, 99_000);
     fund_the_way_to_the_payer(&project, 150_000)?;
@@ -2320,11 +2360,11 @@ fn a_deposit_waits_while_a_bought_invoice_is_open() -> Result<(), Box<dyn Error>
         }]
     );
 
-    let height = project.bitcoin_cli(&["getblockcount"])?;
+    let height = tip_height(&project)?;
     bought.paid(&project)?;
     let (_, before) = events.wait_past(&wallet, tender_api::EVENT_SPLICE_IN_STARTED)?;
     assert_eq!(before, [tender_api::EVENT_INVOICE_PAID]);
-    assert_eq!(project.bitcoin_cli(&["getblockcount"])?, height);
+    assert_eq!(tip_height(&project)?, height);
     Ok(())
 }
 
@@ -2363,11 +2403,7 @@ fn a_deposit_before_any_channel_is_spliced_in_after_the_first_receive() -> Resul
     let (_, before_splice) = events.wait_past(&wallet, tender_api::EVENT_SPLICE_IN_STARTED)?;
     let splice_txid = wait_for_mempool_tx(&project, &opened_txid)?;
     assert!(unconfirmed(&project, &opened_txid)?);
-    let splice: serde_json::Value = serde_json::from_str(&project.bitcoin_cli(&[
-        "getrawtransaction",
-        &splice_txid,
-        "true",
-    ])?)?;
+    let splice = raw_transaction(&project, &splice_txid)?;
     let spent: BTreeSet<&str> = splice["vin"]
         .as_array()
         .ok_or("the splice has no inputs")?
@@ -2471,11 +2507,7 @@ fn a_deposit_too_small_for_its_fee_waits_until_more_arrives() -> Result<(), Box<
     assert_eq!(started.path, "/balance");
 
     let splice_txid = wait_for_mempool_tx(&project, &opened_txid)?;
-    let splice: serde_json::Value = serde_json::from_str(&project.bitcoin_cli(&[
-        "getrawtransaction",
-        &splice_txid,
-        "true",
-    ])?)?;
+    let splice = raw_transaction(&project, &splice_txid)?;
     let spent: BTreeSet<&str> = splice["vin"]
         .as_array()
         .ok_or("the splice has no inputs")?
@@ -2512,15 +2544,13 @@ fn a_deposit_too_small_for_its_fee_waits_until_more_arrives() -> Result<(), Box<
 #[ignore = "needs Docker and just images; run with just e2e"]
 fn a_deposit_over_the_fee_limit_waits_and_is_reported() -> Result<(), Box<dyn Error>> {
     let msat = |v| tender_api::MsatString(tender_core::amount::Msat(v));
-    let (project, lsp_id) = connected()?;
+    let (project, lsp_id) = connected_direct()?;
     // Before the wallet's first start reads the estimate, which the Esplora server then caches.
     project.settle_fee_estimate(5)?;
-    project.serve_gossip(&lsp_id)?;
-    let rgs_url = format!("http://{}", project.port("rgs", 8080)?);
     let wallet = Wallet::new(
         &project,
         &lsp_id,
-        &rgs_url,
+        NO_RGS,
         &[("TENDER_MAX_SPLICE_IN_FEE_RATE_SAT_PER_VB", "4")],
     )?;
     assert_eq!(receive(&wallet, &project, FIRST_MSAT)?, FIRST_RECEIVED);
@@ -2941,7 +2971,7 @@ fn unhex<const N: usize>(text: &str) -> Option<[u8; N]> {
 #[ignore = "needs Docker and just images; run with just e2e"]
 fn a_session_through_the_web_bridge_receives_and_sends_only_when_allowed()
 -> Result<(), Box<dyn Error>> {
-    let (project, wallet) = fresh()?;
+    let (project, wallet) = fresh_with_rgs()?;
     let log = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("{}.tender-web.log", project.name()));
     let (mut web, first) = Web::start(&wallet, &log, &[])?;
@@ -3016,12 +3046,10 @@ fn a_session_through_the_web_bridge_receives_and_sends_only_when_allowed()
 #[ignore = "needs Docker and just images; run with just e2e"]
 fn a_session_through_the_web_bridge_sends_on_chain_only_when_allowed() -> Result<(), Box<dyn Error>>
 {
-    let (project, lsp_id) = connected()?;
+    let (project, lsp_id) = bootstrapped(&[])?;
     // Before the wallet's first start reads the estimate, which the Esplora server then caches.
     project.settle_fee_estimate(5)?;
-    project.serve_gossip(&lsp_id)?;
-    let rgs_url = format!("http://{}", project.port("rgs", 8080)?);
-    let wallet = Wallet::new(&project, &lsp_id, &rgs_url, &[])?;
+    let wallet = Wallet::new(&project, &lsp_id, NO_RGS, &[])?;
     // Three coins, so each send before the first block has a confirmed one of its own.
     for _ in 0..3 {
         project.send_to_address(&wallet.run(&["address"])?, 100_000)?;
@@ -3771,17 +3799,16 @@ fn parse_onchain_pay_output(output: &str) -> Result<(String, String), Box<dyn Er
 }
 
 fn new_harness_address(project: &Project) -> Result<String, Box<dyn Error>> {
-    Ok(project
-        .bitcoin_cli(&["-rpcwallet=harness", "getnewaddress"])?
-        .trim()
-        .to_string())
+    Ok(project.rpc_str(
+        Endpoint::Wallet,
+        "getnewaddress",
+        &Params::Positional(Vec::new()),
+    )?)
 }
 
 fn received_confirmed_btc(project: &Project, address: &str) -> Result<String, Box<dyn Error>> {
-    Ok(project
-        .bitcoin_cli(&["-rpcwallet=harness", "getreceivedbyaddress", address, "1"])?
-        .trim()
-        .to_string())
+    let params = Params::Positional(vec![address.into(), 1.into()]);
+    Ok(project.rpc_raw(Endpoint::Wallet, "getreceivedbyaddress", &params)?)
 }
 
 fn wait_for_onchain_event(
@@ -3953,11 +3980,11 @@ fn a_deposit_during_a_send_waits_then_is_spliced_in_once_the_send_locks()
 
     // Confirm only the deposit so the splice-out stays unlocked in the mempool.
     let miner_addr = new_harness_address(&project)?;
-    project.bitcoin_cli(&[
+    rpc(
+        &project,
         "generateblock",
-        &miner_addr,
-        &format!("[\"{deposit_txid}\"]"),
-    ])?;
+        vec![miner_addr.into(), serde_json::json!([deposit_txid])],
+    )?;
     lsp_at_tip(&project)?;
     events.wait_for(&wallet, tender_api::EVENT_ONCHAIN_RECEIVED)?;
 
@@ -4142,10 +4169,8 @@ fn a_retry_of_a_send_through_a_new_channel_after_a_close_gets_409() -> Result<()
 fn the_lsp_bumps_a_splice_out_and_its_version_confirms() -> Result<(), Box<dyn Error>> {
     // LDK Server defaults contribute_only_to_own_splices to true, blocking counterparty RBF.
     let (project, lsp_id) =
-        connected_with(&[("TENDER_LSP_CONTRIBUTE_ONLY_TO_OWN_SPLICES", "false")])?;
-    project.serve_gossip(&lsp_id)?;
-    let rgs_url = format!("http://{}", project.port("rgs", 8080)?);
-    let wallet = Wallet::new(&project, &lsp_id, &rgs_url, &[])?;
+        connected_direct_with(&[("TENDER_LSP_CONTRIBUTE_ONLY_TO_OWN_SPLICES", "false")])?;
+    let wallet = Wallet::new(&project, &lsp_id, NO_RGS, &[])?;
     assert_eq!(receive(&wallet, &project, FIRST_MSAT)?, FIRST_RECEIVED);
     // Clear the zero-conf open from the mempool so wait_for_mempool_tx sees only the replacement.
     project.mine(1)?;
@@ -4181,7 +4206,7 @@ fn the_lsp_bumps_a_splice_out_and_its_version_confirms() -> Result<(), Box<dyn E
     )?;
     let txid_v2 = wait_for_mempool_tx(&project, &txid_v1)?;
     assert_ne!(txid_v2, txid_v1);
-    let mempool: Vec<String> = serde_json::from_str(&project.bitcoin_cli(&["getrawmempool"])?)?;
+    let mempool: Vec<String> = serde_json::from_str(&rpc(&project, "getrawmempool", Vec::new())?)?;
     assert!(
         !mempool.contains(&txid_v1),
         "v1 still in mempool: {mempool:?}"
@@ -4392,7 +4417,7 @@ fn wait_for_no_channel_balance(
 #[ignore = "needs Docker and just images; run with just e2e"]
 fn an_onchain_send_with_no_channel_spends_the_coins() -> Result<(), Box<dyn Error>> {
     let msat = |v| tender_api::MsatString(tender_core::amount::Msat(v));
-    let (project, wallet) = fresh()?;
+    let (project, wallet) = no_payer()?;
     let mut events = wallet.subscribe()?;
     let recipient1 = new_harness_address(&project)?;
     let recipient2 = new_harness_address(&project)?;
@@ -4512,9 +4537,7 @@ fn lsp_force_close(
         b.spendable_msat.0.0 == 0 && b.uncounted
     })?;
     until("the LSP's commitment to be broadcast", WAIT, || {
-        Ok(project
-            .bitcoin_cli(&["getmempoolinfo"])?
-            .contains("\"size\": 2"))
+        Ok(project.mempool_size()? == 2)
     })?;
     Ok(())
 }
@@ -4782,14 +4805,12 @@ fn assert_onchain_amount_and_network_refusals(
 #[test]
 #[ignore = "needs Docker and just images; run with just e2e"]
 fn a_send_while_a_splice_confirms_is_refused() -> Result<(), Box<dyn Error>> {
-    let (project, lsp_id) = connected()?;
+    let (project, lsp_id) = connected_direct()?;
     project.settle_fee_estimate(5)?;
-    project.serve_gossip(&lsp_id)?;
-    let rgs_url = format!("http://{}", project.port("rgs", 8080)?);
     let wallet = Wallet::new(
         &project,
         &lsp_id,
-        &rgs_url,
+        NO_RGS,
         &[("TENDER_MAX_ONCHAIN_SEND_FEE_RATE_SAT_PER_VB", "4")],
     )?;
     assert_eq!(receive(&wallet, &project, FIRST_MSAT)?, FIRST_RECEIVED);
@@ -5058,7 +5079,7 @@ fn parse_onchain_sent_txid(output: &str) -> Result<String, Box<dyn Error>> {
 }
 
 fn raw_mempool(project: &Project) -> Result<BTreeSet<String>, Box<dyn Error>> {
-    let raw = project.bitcoin_cli(&["getrawmempool"])?;
+    let raw = rpc(project, "getrawmempool", Vec::new())?;
     let txids: Vec<String> = serde_json::from_str(&raw)?;
     Ok(txids.into_iter().collect())
 }
@@ -5111,7 +5132,7 @@ fn assert_refused_all_unchanged_then_confirms(
 fn wait_for_tx_in_mempool(project: &Project, expected_txid: &str) -> Result<(), Box<dyn Error>> {
     let mut mempool_error = None;
     until("the transaction to enter the mempool", WAIT, || {
-        let raw = project.bitcoin_cli(&["getrawmempool"])?;
+        let raw = rpc(project, "getrawmempool", Vec::new())?;
         match serde_json::from_str::<Vec<String>>(&raw) {
             Ok(txids) => Ok(txids.iter().any(|txid| txid == expected_txid)),
             Err(err) => {
@@ -5203,7 +5224,9 @@ fn run_bump(wallet: &Wallet, id: &str, rate: &str) -> Result<(String, String), B
     Ok((parse_onchain_sent_txid(&ended.stdout)?, ended.stderr))
 }
 
-fn verify_splice_out_bump() -> Result<(), Box<dyn Error>> {
+#[test]
+#[ignore = "needs Docker and just images; run with just e2e"]
+fn a_splice_out_bid_low_is_bumped_and_confirms() -> Result<(), Box<dyn Error>> {
     const SEND_MSAT: &str = "20000000";
 
     let (project, wallet) = with_a_channel()?;
@@ -5313,11 +5336,11 @@ fn verify_splice_all_bump_refused(
     all_events.wait_for(wallet, tender_api::EVENT_ONCHAIN_RECEIVED)?;
     // Confirm only the deposit so the all splice-out stays unconfirmed in the mempool.
     let miner_addr = new_harness_address(project)?;
-    project.bitcoin_cli(&[
+    rpc(
+        project,
         "generateblock",
-        &miner_addr,
-        &format!("[\"{deposit_txid}\"]"),
-    ])?;
+        vec![miner_addr.into(), serde_json::json!([deposit_txid])],
+    )?;
     lsp_at_tip(project)?;
     all_events.wait_for(wallet, tender_api::EVENT_ONCHAIN_RECEIVED)?;
     let has_waiting = |w: &Wallet| -> Result<bool, Box<dyn Error>> {
@@ -5410,8 +5433,10 @@ fn verify_direct_all_bump_refused(
     )
 }
 
-fn verify_direct_send_bump() -> Result<(), Box<dyn Error>> {
-    let (project, wallet) = fresh()?;
+#[test]
+#[ignore = "needs Docker and just images; run with just e2e"]
+fn a_direct_send_bid_low_is_bumped_and_confirms() -> Result<(), Box<dyn Error>> {
+    let (project, wallet) = no_payer()?;
     let mut events = wallet.subscribe()?;
     let recipient1 = new_harness_address(&project)?;
     let recipient2 = new_harness_address(&project)?;
@@ -5488,13 +5513,6 @@ fn verify_direct_send_bump() -> Result<(), Box<dyn Error>> {
     assert_eq!(confirmed.fee_rate_sat_per_vb, 5);
 
     verify_direct_all_bump_refused(&project, &wallet, &mut events, &recipient2)
-}
-
-#[test]
-#[ignore = "needs Docker and just images; run with just e2e"]
-fn a_send_bid_low_is_bumped_and_the_bump_confirms() -> Result<(), Box<dyn Error>> {
-    verify_splice_out_bump()?;
-    verify_direct_send_bump()
 }
 
 fn expect_invoice(
@@ -5737,18 +5755,15 @@ fn feed_total(
 #[ignore = "needs Docker and just images; run with just e2e"]
 #[expect(clippy::too_many_lines, reason = "one wallet's history, flow by flow")]
 fn activity_feed_reconciles_to_balance_across_flows_and_restart() -> Result<(), Box<dyn Error>> {
-    let (project, mut wallet) = fresh()?;
+    let (project, mut wallet) = fresh_with_rgs()?;
 
     // Recorded before any money moves, so it can absorb no error in what follows.
     assert_eq!(opening_balance(&project, &wallet)?, 0);
 
     assert_eq!(receive(&wallet, &project, FIRST_MSAT)?, FIRST_RECEIVED);
-    let invoice = project.node("payer", &["bolt11-receive", "10000sat", "-d", "e2e"])?;
-    let invoice = invoice["invoice"]
-        .as_str()
-        .ok_or("the payer gave no invoice")?;
+    let invoice = hintless_invoice(&project, &["bolt11-receive", "10000sat", "-d", "e2e"])?;
     assert_eq!(
-        wallet.run(&["pay", invoice])?,
+        wallet.run(&["pay", &invoice])?,
         "paid 10000000 msat, routing fee 1000 msat"
     );
 
@@ -5909,13 +5924,13 @@ fn wait_for_lightning_sync(wallet: &Wallet) -> Result<(), Box<dyn Error>> {
 }
 
 fn raw_transaction(project: &Project, txid: &str) -> Result<serde_json::Value, Box<dyn Error>> {
-    let printed = project.bitcoin_cli(&["getrawtransaction", txid, "true"])?;
+    let printed = rpc(project, "getrawtransaction", vec![txid.into(), true.into()])?;
     Ok(serde_json::from_str(&printed)?)
 }
 
 /// The fee in BTC that bitcoind's mempool holds `txid` at.
 fn mempool_fee(project: &Project, txid: &str) -> Result<f64, Box<dyn Error>> {
-    let printed = project.bitcoin_cli(&["getmempoolentry", txid])?;
+    let printed = rpc(project, "getmempoolentry", vec![txid.into()])?;
     let entry: serde_json::Value = serde_json::from_str(&printed)?;
     Ok(entry
         .pointer("/fees/base")
@@ -6022,13 +6037,15 @@ fn an_lsp_force_close_confirms_as_a_v3_package_sweeps_and_reconciles_in_activity
     assert_unresolved(&closed);
 
     until("the close package to reach the mempool", WAIT, || {
-        Ok(project
-            .bitcoin_cli(&["getmempoolinfo"])?
-            .contains("\"size\": 2"))
+        Ok(project.mempool_size()? == 2)
     })?;
     let package = assert_close_package(&project, funding)?;
     project.mine(1)?;
-    let block = project.bitcoin_cli(&["getbestblockhash"])?;
+    let block = project.rpc_str(
+        Endpoint::Node,
+        "getbestblockhash",
+        &Params::Positional(Vec::new()),
+    )?;
     for txid in &package {
         let confirmed = raw_transaction(&project, txid)?;
         assert_eq!(
@@ -6134,15 +6151,16 @@ fn kept_of_the_close_sat(
     from: u32,
     deposit_sat: u64,
 ) -> Result<u64, Box<dyn Error>> {
-    let tip: u32 = project.bitcoin_cli(&["getblockcount"])?.parse()?;
+    let tip = tip_height(project)?;
     let mut descendants = BTreeSet::from([commitment.to_string()]);
     let mut spent = BTreeSet::new();
     let mut outputs = Vec::new();
     let mut fees_sat = 0;
     for height in from..=tip {
-        let hash = project.bitcoin_cli(&["getblockhash", &height.to_string()])?;
+        let params = Params::Positional(vec![height.into()]);
+        let hash = project.rpc_str(Endpoint::Node, "getblockhash", &params)?;
         let block: serde_json::Value =
-            serde_json::from_str(&project.bitcoin_cli(&["getblock", &hash, "2"])?)?;
+            serde_json::from_str(&rpc(project, "getblock", vec![hash.into(), 2.into()])?)?;
         for transaction in block
             .get("tx")
             .and_then(serde_json::Value::as_array)
@@ -6191,7 +6209,7 @@ fn a_force_close_killed_while_unconfirmed_is_finished_after_the_restart()
     /// Above what the child, the claim and the sweeps pay at the harness's fee rates.
     const MAX_FEES_MSAT: u64 = 5_000_000;
 
-    let (project, mut wallet) = fresh()?;
+    let (project, mut wallet) = fresh_with_rgs()?;
     assert_eq!(opening_balance(&project, &wallet)?, 0);
     assert_eq!(receive(&wallet, &project, FIRST_MSAT)?, FIRST_RECEIVED);
     let expiry = held_send_expiry(&project, &mut wallet)?;
@@ -6243,7 +6261,7 @@ fn a_force_close_killed_while_unconfirmed_is_finished_after_the_restart()
 
     let channel_id = channel.channel_id.clone();
     assert_the_close_confirms(&project, &wallet, OWNED_MSAT, channel, &open)?;
-    let confirmed: u32 = project.bitcoin_cli(&["getblockcount"])?.parse()?;
+    let confirmed = tip_height(&project)?;
 
     // The held payment is past its expiry, so the wallet claims it back at once.
     until("the wallet's claim of the held payment", 2 * WAIT, || {

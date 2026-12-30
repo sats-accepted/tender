@@ -526,6 +526,31 @@ impl Project {
     ///
     /// A command fails, or a step does not happen within a minute.
     pub fn connect_payer(&self, lsp_id: &str) -> Result<(), Error> {
+        self.open_payer_channel(lsp_id, &["--announce-channel"])?;
+        // LDK announces a channel at 6 confirmations and drops invoice route hints at 7.
+        self.mine(7)?;
+        let scid = self.usable_payer_channel()?;
+        until(
+            "the payer's channel in the LSP's graph",
+            Duration::from_secs(60),
+            || self.in_lsp_graph(scid),
+        )
+    }
+
+    /// As [`Self::connect_payer`] with an unannounced channel: the payer can pay the wallet
+    /// over it, but no snapshot holds it, so the wallet cannot route to the payer on one.
+    ///
+    /// # Errors
+    ///
+    /// A command fails, or a step does not happen within a minute.
+    pub fn connect_payer_direct(&self, lsp_id: &str) -> Result<(), Error> {
+        self.open_payer_channel(lsp_id, &[])?;
+        self.mine(6)?;
+        self.usable_payer_channel().map(drop)
+    }
+
+    /// Funds both nodes and broadcasts the payer's channel to the LSP, opened with `flags`.
+    fn open_payer_channel(&self, lsp_id: &str, flags: &[&str]) -> Result<(), Error> {
         let wait = Duration::from_secs(60);
         // Ten coins: a splice spends only confirmed ones, so with one a second waits for a block.
         let funds = std::iter::repeat_n(("lsp", 1_000_000), 10)
@@ -545,42 +570,39 @@ impl Project {
             };
             Ok(funded("lsp")? && funded("payer")?)
         })?;
-        self.node(
-            "payer",
-            &[
-                "open-channel",
-                lsp_id,
-                "lsp:9735",
-                "1000000sat",
-                "--announce-channel",
-            ],
-        )?;
+        let open = ["open-channel", lsp_id, "lsp:9735", "1000000sat"];
+        self.node("payer", &[&open[..], flags].concat())?;
         until("the payer's funding transaction", wait, || {
             Ok(self.mempool_size()? > 0)
-        })?;
-        // LDK announces a channel at 6 confirmations and drops invoice route hints at 7.
-        self.mine(7)?;
+        })
+    }
+
+    /// Waits for the payer's channel to be usable and returns its short channel ID.
+    fn usable_payer_channel(&self) -> Result<u64, Error> {
         let mut scid = None;
-        until("the payer's channel to be usable", wait, || {
-            let channels = self.node("payer", &["list-channels"])?;
-            scid = channels
-                .get("channels")
-                .and_then(Value::as_array)
-                .and_then(|all| {
-                    all.iter()
-                        .filter(|channel| {
-                            channel.get("is_usable").and_then(Value::as_bool) == Some(true)
-                        })
-                        .find_map(|channel| channel.get("short_channel_id").and_then(Value::as_u64))
-                });
-            Ok(scid.is_some())
-        })?;
-        let scid = scid.ok_or(Error::Field {
+        until(
+            "the payer's channel to be usable",
+            Duration::from_secs(60),
+            || {
+                let channels = self.node("payer", &["list-channels"])?;
+                scid = channels
+                    .get("channels")
+                    .and_then(Value::as_array)
+                    .and_then(|all| {
+                        all.iter()
+                            .filter(|channel| {
+                                channel.get("is_usable").and_then(Value::as_bool) == Some(true)
+                            })
+                            .find_map(|channel| {
+                                channel.get("short_channel_id").and_then(Value::as_u64)
+                            })
+                    });
+                Ok(scid.is_some())
+            },
+        )?;
+        scid.ok_or(Error::Field {
             command: "payer list-channels".to_string(),
             field: "short_channel_id",
-        })?;
-        until("the payer's channel in the LSP's graph", wait, || {
-            self.in_lsp_graph(scid)
         })
     }
 
@@ -613,7 +635,12 @@ impl Project {
         self.start(&[("TENDER_RGS_PEER", &peer)], &args, 3)
     }
 
-    fn mempool_size(&self) -> Result<u64, Error> {
+    /// How many transactions bitcoind's mempool holds.
+    ///
+    /// # Errors
+    ///
+    /// The bitcoind call fails, or its answer has no size.
+    pub fn mempool_size(&self) -> Result<u64, Error> {
         let output = self.rpc_raw(
             Endpoint::Node,
             "getmempoolinfo",

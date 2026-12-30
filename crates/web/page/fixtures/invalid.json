@@ -664,6 +664,11 @@
     "decoder": "balance",
     "kind": "EmptyPendingChannelId",
     "value": {
+      "close_needs_coins": {
+        "min_msat": "546000",
+        "recommended_msat": "1200000",
+        "unconfirmed_msat": "0"
+      },
       "lightning_synced_at": "2026-12-22T10:00:05Z",
       "onchain_synced_at": "2026-12-22T10:00:00Z",
       "pending": [
@@ -748,6 +753,11 @@
     "decoder": "balance",
     "kind": "EmptyPendingPaymentHash",
     "value": {
+      "close_needs_coins": {
+        "min_msat": "546000",
+        "recommended_msat": "1200000",
+        "unconfirmed_msat": "0"
+      },
       "lightning_synced_at": "2026-12-22T10:00:05Z",
       "onchain_synced_at": "2026-12-22T10:00:00Z",
       "pending": [
@@ -832,6 +842,11 @@
     "decoder": "balance",
     "kind": "EmptyPendingTxid",
     "value": {
+      "close_needs_coins": {
+        "min_msat": "546000",
+        "recommended_msat": "1200000",
+        "unconfirmed_msat": "0"
+      },
       "lightning_synced_at": "2026-12-22T10:00:05Z",
       "onchain_synced_at": "2026-12-22T10:00:00Z",
       "pending": [
@@ -916,6 +931,11 @@
     "decoder": "balance",
     "kind": "HalfSignedSplice",
     "value": {
+      "close_needs_coins": {
+        "min_msat": "546000",
+        "recommended_msat": "1200000",
+        "unconfirmed_msat": "0"
+      },
       "lightning_synced_at": "2026-12-22T10:00:05Z",
       "onchain_synced_at": "2026-12-22T10:00:00Z",
       "pending": [
@@ -1000,6 +1020,11 @@
     "decoder": "balance",
     "kind": "InvalidFeeRate",
     "value": {
+      "close_needs_coins": {
+        "min_msat": "546000",
+        "recommended_msat": "1200000",
+        "unconfirmed_msat": "0"
+      },
       "lightning_synced_at": "2026-12-22T10:00:05Z",
       "onchain_synced_at": "2026-12-22T10:00:00Z",
       "pending": [
@@ -1084,6 +1109,11 @@
     "decoder": "balance",
     "kind": "InvalidFeeShare",
     "value": {
+      "close_needs_coins": {
+        "min_msat": "546000",
+        "recommended_msat": "1200000",
+        "unconfirmed_msat": "0"
+      },
       "lightning_synced_at": "2026-12-22T10:00:05Z",
       "onchain_synced_at": "2026-12-22T10:00:00Z",
       "pending": [
@@ -1168,6 +1198,11 @@
     "decoder": "balance",
     "kind": "Malformed",
     "value": {
+      "close_needs_coins": {
+        "min_msat": "546000",
+        "recommended_msat": "1200000",
+        "unconfirmed_msat": "0"
+      },
       "lightning_synced_at": "2026-12-22T10:00:05Z",
       "onchain_synced_at": "2026-12-22T10:00:00Z",
       "pending": [
@@ -1252,6 +1287,11 @@
     "decoder": "balance",
     "kind": "Malformed",
     "value": {
+      "close_needs_coins": {
+        "min_msat": "546000",
+        "recommended_msat": "1200000",
+        "unconfirmed_msat": "0"
+      },
       "lightning_synced_at": "2026-12-22T10:00:05Z",
       "onchain_synced_at": "2026-12-22T10:00:00Z",
       "pending": [
@@ -1336,6 +1376,11 @@
     "decoder": "balance",
     "kind": "Malformed",
     "value": {
+      "close_needs_coins": {
+        "min_msat": "546000",
+        "recommended_msat": "1200000",
+        "unconfirmed_msat": "0"
+      },
       "lightning_synced_at": "2026-12-22T10:00:05Z",
       "onchain_synced_at": "2026-12-22T10:00:00Z",
       "pending": [
@@ -1420,6 +1465,11 @@
     "decoder": "balance",
     "kind": "PendingSumMismatch",
     "value": {
+      "close_needs_coins": {
+        "min_msat": "546000",
+        "recommended_msat": "1200000",
+        "unconfirmed_msat": "0"
+      },
       "lightning_synced_at": "2026-12-22T10:00:05Z",
       "onchain_synced_at": "2026-12-22T10:00:00Z",
       "pending": [
@@ -1502,9 +1552,103 @@
   },
   {
     "decoder": "balance",
+    "kind": "CloseFundingNotWholeSats",
+    "value": {
+      "close_needs_coins": {
+        "min_msat": "546001",
+        "recommended_msat": "1200000",
+        "unconfirmed_msat": "0"
+      },
+      "lightning_synced_at": "2026-12-22T10:00:05Z",
+      "onchain_synced_at": "2026-12-22T10:00:00Z",
+      "pending": [
+        {
+          "added_msat": "2000",
+          "amount_msat": "1000",
+          "limit_msat": "330000",
+          "reason": "below_dust"
+        },
+        {
+          "amount_msat": "5000",
+          "fee_rate_sat_per_vb": 2,
+          "reason": "below_fee"
+        },
+        {
+          "amount_msat": "3000",
+          "channel_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "reason": "closing",
+          "unlock_height": 144
+        },
+        {
+          "amount_msat": "4000",
+          "channel_id": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "reason": "closing",
+          "unlock_height": null
+        },
+        {
+          "amount_msat": "100000",
+          "estimate_sat_per_vb": 60,
+          "limit_sat_per_vb": 50,
+          "reason": "fee_over_limit"
+        },
+        {
+          "amount_msat": "200000",
+          "fee_msat": "30000",
+          "max_share_percent": 10,
+          "reason": "fee_over_share"
+        },
+        {
+          "amount_msat": "7000",
+          "reason": "incoming_payment"
+        },
+        {
+          "amount_msat": "8000",
+          "reason": "no_channel"
+        },
+        {
+          "amount_msat": "13000",
+          "payment_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "reason": "outgoing",
+          "timeout_height": 344
+        },
+        {
+          "amount_msat": "9000",
+          "confirmations": 1,
+          "reason": "splicing",
+          "txid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        {
+          "amount_msat": "10000",
+          "confirmations": null,
+          "reason": "splicing",
+          "txid": null
+        },
+        {
+          "amount_msat": "11000",
+          "reason": "unconfirmed",
+          "txid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
+        {
+          "amount_msat": "12000",
+          "reason": "waiting"
+        }
+      ],
+      "pending_msat": "383000",
+      "spendable_msat": "18446744073709551615",
+      "synced_at": "2026-12-22T10:00:00Z",
+      "uncounted": true
+    }
+  },
+  {
+    "decoder": "balance",
     "field": "lightning_synced_at",
     "kind": "SyncedAt",
     "value": {
+      "close_needs_coins": {
+        "min_msat": "546000",
+        "recommended_msat": "1200000",
+        "unconfirmed_msat": "0"
+      },
       "lightning_synced_at": "2026-02-29T10:00:00Z",
       "onchain_synced_at": "2026-12-22T10:00:00Z",
       "pending": [
@@ -1590,6 +1734,11 @@
     "field": "onchain_synced_at",
     "kind": "SyncedAt",
     "value": {
+      "close_needs_coins": {
+        "min_msat": "546000",
+        "recommended_msat": "1200000",
+        "unconfirmed_msat": "0"
+      },
       "lightning_synced_at": "2026-12-22T10:00:05Z",
       "onchain_synced_at": "2026-02-29T10:00:00Z",
       "pending": [
@@ -1675,6 +1824,11 @@
     "field": "synced_at",
     "kind": "SyncedAt",
     "value": {
+      "close_needs_coins": {
+        "min_msat": "546000",
+        "recommended_msat": "1200000",
+        "unconfirmed_msat": "0"
+      },
       "lightning_synced_at": "2026-12-22T10:00:05Z",
       "onchain_synced_at": "2026-12-22T10:00:00Z",
       "pending": [
@@ -1753,6 +1907,22 @@
       "spendable_msat": "18446744073709551615",
       "synced_at": "2026-02-29T10:00:00Z",
       "uncounted": true
+    }
+  },
+  {
+    "decoder": "event",
+    "kind": "EventMissingClose",
+    "value": {
+      "data": "{\"channel_id\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"path\":\"/channels\"}",
+      "event": "channel_closed"
+    }
+  },
+  {
+    "decoder": "event",
+    "kind": "EventWithUnexpectedClose",
+    "value": {
+      "data": "{\"channel_id\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"path\":\"/invoices/1111111111111111111111111111111111111111111111111111111111111111\"}",
+      "event": "invoice_paid"
     }
   },
   {

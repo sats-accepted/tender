@@ -38,7 +38,7 @@ fn tx_state_wire(status: OnchainActivityStatus) -> ActivityTxState {
     }
 }
 
-fn closing_type_wire(closing_type: ClosingType) -> ActivityClosingType {
+pub(super) fn closing_type_wire(closing_type: ClosingType) -> ActivityClosingType {
     match closing_type {
         ClosingType::Cooperative { .. } => ActivityClosingType::Cooperative,
         ClosingType::LocalForce => ActivityClosingType::LocalForce,

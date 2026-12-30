@@ -1,5 +1,6 @@
 // Spec 01, The web bridge: written by `just web-fixtures` from tender-api's EVENT_NAMES.
 export const EVENT_NAMES = [
+  "channel_closed",
   "invoice_expired",
   "invoice_paid",
   "invoice_payment_failed",

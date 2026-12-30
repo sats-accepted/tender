@@ -168,8 +168,9 @@ detection.
   | `/node` | `GET` | The node's public key (`id`) |
   | `/addresses` | `POST` | A new on-chain address and its QR text (spec 03; Invoices and sends) |
   | `/activity` | `GET` | One page of the activity feed (spec 03, The activity feed; see below) |
-  | `/balance` | `GET` | Spendable and pending balance, pending breakdown, `uncounted` flag, and sync timestamps (spec 00, One balance; spec 03, The balance) |
+  | `/balance` | `GET` | Spendable and pending balance, pending breakdown, `uncounted` flag, sync timestamps, and `close_needs_coins` while a close waits for coins (spec 00, One balance; spec 03, The balance and Closing the channel) |
   | `/channels` | `GET` | The node's channels, excluding any channel whose close is signed or forced |
+  | `/channels/{channel_id}/close` | `POST` | Starts a close of the channel, `mode` `cooperative` or `force` (Closing a channel) |
   | `/invoices` | `GET` | One page of invoices, newest first by creation order (`?cursor=`) |
   | `/invoices` | `POST` | Makes an invoice within the liquidity-fee limit; response carries `lsp_fee_msat` (the quote's opening fee, 0 over a channel; spec 00, Liquidity) |
   | `/invoices/{payment_hash}` | `GET` | An invoice, its QR text, state (`open`, `paid`, `expired`), amounts once paid, and latest failure while open |
@@ -304,7 +305,8 @@ detection.
   library's default. A splice-in, which has no request to carry a rate, has a
   limit of its own, likewise the daemon's or the library's (spec 03, Fee
   rate). The daemon can start without any fee limit configured.
-- A force-close has no request either. Its fee-rate limit is
+- A force-close carries no fee rate, whether the LSP started it or a
+  `POST /channels/{channel_id}/close` did. Its fee-rate limit is
   `--max-close-fee-rate-sat-per-vb` or
   `TENDER_MAX_CLOSE_FEE_RATE_SAT_PER_VB`, 25 sat/vB by default.
   `--no-close-fee-above-limit` or `TENDER_ALLOW_CLOSE_FEE_ABOVE_LIMIT=false`
@@ -325,7 +327,9 @@ detection.
   `/problems/invalid-cursor`, or an unknown, duplicate, or malformed query
   parameter `/problems/malformed-query`), `413` for a body too large, `415` for
   a body that is not JSON, `404` for a resource that does not exist, `405` for
-  a method its resource does not take, `409` for a request the wallet's state
+  a method its resource does not take (a close naming a channel that is not
+  open, or an id that is not 64 lowercase hex digits, is a `404`), `409` for a
+  request the wallet's state
   refuses (no channel with the LSP yet for a Lightning send, a send already
   pending or succeeded, to the invoice or to another the text names, a send on
   chain's `id` reused for a different request, another open send on chain to
@@ -334,7 +338,12 @@ detection.
   (`/problems/onchain-payment-not-confirming`), cannot be bumped
   (`/problems/onchain-payment-not-bumpable`), or already has a splice or bump
   in progress (`/problems/onchain-payment-bump-in-progress`), a send on chain
-  or a receive needing inbound while a splice of the wallet's is unlocked),
+  or a receive needing inbound while a splice of the wallet's is unlocked, a
+  close of a channel that is already closing
+  (`/problems/channel-already-closing`), a cooperative close while a splice of
+  the channel is unlocked (`/problems/splice-unlocked`), a force-close on a
+  store whose freshness is not proven
+  (`/problems/store-freshness-unproven`)),
   `422` for one a rule refuses (an amount of zero, an amount over the most a
   send on chain can carry, an on-chain amount that is not whole satoshis, an
   address of another network, an invoice of another network (External
@@ -358,8 +367,13 @@ detection.
   (`/problems/bump-refused`), a direct bump while a closed channel has
   unresolved funds (`/problems/channel-unusable`), a send the node refused with
   no snapshot of the network after the RGS server failed to give one (spec 00,
-  Routing), the wallet stopping, its node fail-stopped), and `500` for a
-  failure of the wallet's own, such as its node's payment store failing to
+  Routing), a cooperative close while the LSP is offline
+  (`/problems/peer-disconnected`), while the channel has a monitor update or
+  HTLC events pending (`/problems/channel-busy`), or while a buy or the start
+  of a splice keeps the splice slot (`/problems/splice-starting`), the wallet
+  stopping, its node fail-stopped), and `500` for a failure of the wallet's
+  own, such as a close the node could not make
+  (`/problems/channel-close-failed`), its node's payment store failing to
   read, or failing as a send begins, before LDK has it, or its parser of text
   to pay breaking what the wallet relies on. LDK Node returns the same error
   for an LSPS2 request that timed out and for one the LSP refused, so both are
@@ -372,7 +386,9 @@ detection.
   client connected, in the order the wallet saw them. Event type names and
   payloads live in `crates/api` (`EVENT_NAMES` and event DTOs; spec 03,
   Events). Every event's data except `lagged` names the resource it is about by
-  path; `splice_in_held` also carries `held` as it was when the hold began or,
+  path; `channel_closed` also carries `channel_id` and `closing_type`, the
+  type the close actually took (spec 03, Closing the channel), and
+  `splice_in_held` also carries `held` as it was when the hold began or,
   after a restart, at the first decision that holds it (spec 03, Events).
 - An event says that something changed. The API's reads say what a payment or
   invoice is now. A client subscribes before it reads, so a change between the
@@ -411,6 +427,29 @@ detection.
 - A client too slow to keep up with the stream is told it fell behind, by
   an event of type `lagged`, and disconnected. It reconnects and reads
   again.
+
+### Closing a channel
+
+- `POST /channels/{channel_id}/close` with `{"mode": "cooperative"}` or
+  `{"mode": "force"}` starts a close (spec 03, Closing the channel) and
+  answers `200` once the node has accepted it, not once the channel is closed.
+  The answer names the channel, the LSP and the mode asked for. An unknown
+  field is refused.
+- `channel_closed` on `/events` says how the channel closed. It is not replayed
+  after a restart, so a client also reads `/channels` and `/activity`.
+- `tender close [--channel <id>] [--force --yes]` closes cooperatively unless
+  `--force` is given, which needs `--yes`; either alone is refused before the
+  daemon is asked. Without `--channel` it takes the only channel, and refuses
+  to choose between several.
+- It subscribes to `/events` before it asks, then follows until
+  `channel_closed` names the channel. After a lag or a lost stream it reads
+  `/channels`, and once the channel is gone, the feed for how it closed.
+- A cooperative close of a channel already closing is not an error: the CLI
+  follows it, and says that `--force --yes` is the way out if the LSP does not
+  return. Ctrl-C stops the CLI only.
+- It prints how the channel actually closed, a cooperative request that ended
+  as a force-close included, then the balance, with the deposit a waiting close
+  needs.
 
 ### Invoices and sends
 

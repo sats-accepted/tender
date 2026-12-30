@@ -24,10 +24,10 @@ use tender_core::to_self_delay::ToSelfDelay;
 use tender_node::bitcoin::Txid;
 use tender_node::{
     ActivityArithmeticError, ActivityEntryError, ActivityPageError, ActivityPageNext, AddressError,
-    BalanceError, BumpOnchainError, BumpOnchainReason, ChannelsError, Found, InvoiceEntryError,
-    InvoiceError, InvoicesError, Method, OnchainRefused, OnchainSendError, OnchainSendId,
-    OnchainSendReason, OnchainSendState, PageNext, ParseInvoiceError, PayError, PaymentHash,
-    RateRefused, ReceiveError, RoutingFeeError, ScanError, SettleError, SignedSplice,
+    BalanceError, BumpOnchainError, BumpOnchainReason, ChannelsError, CloseError, Found,
+    InvoiceEntryError, InvoiceError, InvoicesError, Method, OnchainRefused, OnchainSendError,
+    OnchainSendId, OnchainSendReason, OnchainSendState, PageNext, ParseInvoiceError, PayError,
+    PaymentHash, RateRefused, ReceiveError, RoutingFeeError, ScanError, SettleError, SignedSplice,
     UnlockedSplice,
 };
 
@@ -137,6 +137,7 @@ impl HttpProblem {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum SpliceWaiter {
     Bump,
+    Close,
     OnchainSend,
     Receive,
 }
@@ -172,6 +173,9 @@ pub(super) enum WalletProblem {
         fee_rate: SatPerVb,
     },
     BumpRefused,
+    ChannelAlreadyClosing,
+    ChannelBusy,
+    ChannelCloseFailed,
     ChannelUnusable {
         waited: bool,
     },
@@ -211,7 +215,11 @@ pub(super) enum WalletProblem {
     MethodUnsupported {
         method: Method,
     },
+    MultipleChannels {
+        count: usize,
+    },
     NoChannel,
+    NoChannelToClose,
     NoQuotes,
     NoSnapshot,
     NothingToSend,
@@ -252,6 +260,7 @@ pub(super) enum WalletProblem {
         payment_hash: PaymentHash,
     },
     PaymentsUnreadable,
+    PeerDisconnected,
     RecordFailed,
     RequiredParameter,
     SendRefused,
@@ -271,6 +280,7 @@ pub(super) enum WalletProblem {
         waiter: SpliceWaiter,
     },
     Stopping,
+    StoreFreshnessUnproven,
     ToSelfDelayTooHigh {
         delay: ToSelfDelay,
         max: u32,
@@ -294,6 +304,9 @@ impl WalletProblem {
             Self::BumpInProgress { .. } => "onchain-payment-bump-in-progress",
             Self::BumpInsufficientFunds { .. } => "bump-insufficient-funds",
             Self::BumpRefused => "bump-refused",
+            Self::ChannelAlreadyClosing => "channel-already-closing",
+            Self::ChannelBusy => "channel-busy",
+            Self::ChannelCloseFailed => "channel-close-failed",
             Self::ChannelUnusable { .. } | Self::CloseUnresolved => "channel-unusable",
             Self::ClaimInProgress => "claim-in-progress",
             Self::ClockBeforeEpoch => "clock-before-epoch",
@@ -314,7 +327,9 @@ impl WalletProblem {
             Self::LiquidityRequestFailed => "liquidity-request-failed",
             Self::LspUnavailable => "lsp-unavailable",
             Self::MethodUnsupported { .. } => "method-unsupported",
+            Self::MultipleChannels { .. } => "multiple-channels",
             Self::NoChannel => "no-channel",
+            Self::NoChannelToClose => "no-channel-to-close",
             Self::NoQuotes => "no-quotes",
             Self::NoSnapshot => "no-snapshot",
             Self::NothingToSend => "nothing-to-send",
@@ -333,6 +348,7 @@ impl WalletProblem {
             Self::ParserContract => "parser-contract",
             Self::PaymentExists { .. } => "payment-exists",
             Self::PaymentsUnreadable => "payments-unreadable",
+            Self::PeerDisconnected => "peer-disconnected",
             Self::RecordFailed => "record-failed",
             Self::RequiredParameter => "required-parameter",
             Self::SendRefused | Self::SendRefusedOverLimit { .. } => "send-refused",
@@ -340,6 +356,7 @@ impl WalletProblem {
             Self::SpliceStarting { .. } => "splice-starting",
             Self::SpliceUnlocked { .. } => "splice-unlocked",
             Self::Stopping => "stopping",
+            Self::StoreFreshnessUnproven => "store-freshness-unproven",
             Self::ToSelfDelayTooHigh { .. } => "to-self-delay-too-high",
             Self::ZeroAmount => "zero-amount",
         }
@@ -366,6 +383,9 @@ impl WalletProblem {
                 "Insufficient funds to bump the send at this fee rate"
             }
             Self::BumpRefused => "The node refused the fee bump",
+            Self::ChannelAlreadyClosing => "The channel is already closing",
+            Self::ChannelBusy => "The channel is busy",
+            Self::ChannelCloseFailed => "Closing the channel failed",
             Self::ChannelUnusable { .. } => "The channel with the LSP is not usable",
             Self::ClaimInProgress => "A payment to this invoice is being claimed",
             Self::ClockBeforeEpoch => "The clock is before the Unix epoch",
@@ -389,7 +409,9 @@ impl WalletProblem {
             Self::MethodUnsupported { .. } => {
                 "The payment is by a method the wallet does not support"
             }
+            Self::MultipleChannels { .. } => "The wallet has more than one channel",
             Self::NoChannel => "The wallet has no channel yet",
+            Self::NoChannelToClose => "The wallet has no channel to close",
             Self::NoQuotes => "The LSP sells no liquidity for now",
             Self::NoSnapshot => "No route without a snapshot of the network",
             Self::NothingToSend => "Nothing can be sent on chain at this fee rate",
@@ -416,6 +438,7 @@ impl WalletProblem {
             Self::ParserContract => "The wallet's payment parser broke its contract",
             Self::PaymentExists { .. } => "A send to this invoice is pending or succeeded",
             Self::PaymentsUnreadable => "The node's payments cannot be read",
+            Self::PeerDisconnected => "The LSP is offline",
             Self::RecordFailed => "A record of the wallet's cannot be read or written",
             Self::RequiredParameter => "The URI requires a parameter the wallet does not implement",
             Self::SendRefused | Self::SendRefusedOverLimit { .. } => "The node refused the send",
@@ -423,6 +446,7 @@ impl WalletProblem {
             Self::SpliceStarting { .. } => "A splice of the wallet's is starting",
             Self::SpliceUnlocked { .. } => "A splice of the wallet's has not locked",
             Self::Stopping => "The wallet is stopping",
+            Self::StoreFreshnessUnproven => "The store's freshness is not proven",
             Self::ToSelfDelayTooHigh { .. } => "The LSP does not allow the wallet's to_self_delay",
             Self::ZeroAmount => "The amount is zero",
         }
@@ -475,6 +499,13 @@ impl WalletProblem {
                 "The node could not bump the on-chain send; read the send or retry once the cause \
                  clears."
             }
+            Self::ChannelAlreadyClosing => {
+                "The close is under way; `channel_closed` on /events reports how it ends."
+            }
+            Self::ChannelBusy => {
+                "The channel has a monitor update or HTLC events still pending; ask again shortly."
+            }
+            Self::ChannelCloseFailed => "The node could not close the channel; its causes say why.",
             Self::ChannelUnusable { waited: false } => {
                 "The channel with the LSP is not usable now; ask again once it is."
             }
@@ -542,7 +573,9 @@ impl WalletProblem {
                 "`bolt11` is paid only by `method`, which the wallet does not support; ask the \
                  payee for a BOLT11 invoice."
             }
+            Self::MultipleChannels { .. } => "Name the channel to close; /channels lists them.",
             Self::NoChannel => "Receive a payment first: the first receive opens the channel.",
+            Self::NoChannelToClose => "There is no open channel; /channels lists them.",
             Self::NoQuotes => {
                 "The LSP answered with no quote that can back an invoice; ask again later."
             }
@@ -609,6 +642,10 @@ impl WalletProblem {
             Self::PaymentsUnreadable => {
                 "The node's payment store could not be read; its causes say why."
             }
+            Self::PeerDisconnected => {
+                "A cooperative close needs the LSP connected; ask again once it is, or force-close \
+                 with `mode: force`, which timelocks the funds."
+            }
             Self::RecordFailed => {
                 "The wallet could not read or write its record of a send; its causes say which."
             }
@@ -633,6 +670,12 @@ impl WalletProblem {
             } => {
                 "A purchase of inbound capacity or the start of another splice kept the splice \
                  slot; retry the bump once it finishes."
+            }
+            Self::SpliceStarting {
+                waiter: SpliceWaiter::Close,
+            } => {
+                "A purchase of inbound capacity or the start of a splice kept the splice slot; \
+                 ask again once it finishes, or force-close with `mode: force`."
             }
             Self::SpliceStarting {
                 waiter: SpliceWaiter::OnchainSend,
@@ -662,6 +705,20 @@ impl WalletProblem {
             }
             Self::SpliceUnlocked {
                 signed: None,
+                waiter: SpliceWaiter::Close,
+            } => {
+                "A splice of the channel is still being negotiated; ask again once it confirms or \
+                 fails, or force-close with `mode: force`."
+            }
+            Self::SpliceUnlocked {
+                signed: Some(_),
+                waiter: SpliceWaiter::Close,
+            } => {
+                "The splice `txid` of the channel has not locked (`confirmations` so far); ask \
+                 again once it has, or force-close with `mode: force`."
+            }
+            Self::SpliceUnlocked {
+                signed: None,
                 waiter: SpliceWaiter::Receive,
             } => {
                 "The receive needs new inbound capacity, which the LSP can add only once the \
@@ -679,6 +736,11 @@ impl WalletProblem {
                  channel has room for."
             }
             Self::Stopping => "The wallet is stopping; ask again once it has started.",
+            Self::StoreFreshnessUnproven => {
+                "A force-close from a rolled-back store can publish a revoked commitment and lose \
+                 the channel balance, so it is refused until the store's freshness is proven. A \
+                 cooperative close is still allowed."
+            }
             Self::ToSelfDelayTooHigh { .. } => {
                 "The receive needs inbound liquidity, and the LSP's quotes allow a to_self_delay \
                  of at most `max_client_to_self_delay_blocks`, below the wallet's \
@@ -703,6 +765,9 @@ impl WalletProblem {
             | Self::Bolt12Unsupported
             | Self::BumpInProgress { .. }
             | Self::BumpRefused
+            | Self::ChannelAlreadyClosing
+            | Self::ChannelBusy
+            | Self::ChannelCloseFailed
             | Self::ChannelUnusable { .. }
             | Self::ClaimInProgress
             | Self::ClockBeforeEpoch
@@ -720,6 +785,7 @@ impl WalletProblem {
             | Self::LiquidityRequestFailed
             | Self::LspUnavailable
             | Self::NoChannel
+            | Self::NoChannelToClose
             | Self::NoQuotes
             | Self::NoSnapshot
             | Self::NothingToSend
@@ -733,6 +799,7 @@ impl WalletProblem {
             | Self::ParserContract
             | Self::PaymentExists { .. }
             | Self::PaymentsUnreadable
+            | Self::PeerDisconnected
             | Self::RecordFailed
             | Self::RequiredParameter
             | Self::SendRefused
@@ -740,6 +807,7 @@ impl WalletProblem {
             | Self::SpliceStarting { .. }
             | Self::SpliceUnlocked { signed: None, .. }
             | Self::Stopping
+            | Self::StoreFreshnessUnproven
             | Self::ZeroAmount => Vec::new(),
             Self::AmountBelowDust { amount, limit } => vec![
                 ("amount_msat", msat(Msat::from(*amount))),
@@ -786,6 +854,7 @@ impl WalletProblem {
                 ("payment_sizes", sizes_value(payment_sizes)),
             ],
             Self::MethodUnsupported { method } => vec![("method", method_code(*method).into())],
+            Self::MultipleChannels { count } => vec![("count", (*count).into())],
             Self::OnchainAmountOverMaximum { max } => {
                 vec![("max_msat", msat(Msat::from(*max)))]
             }
@@ -847,6 +916,9 @@ impl WalletProblem {
             | Self::BumpFeeRateTooLow { .. }
             | Self::BumpInsufficientFunds { .. }
             | Self::BumpRefused
+            | Self::ChannelAlreadyClosing
+            | Self::ChannelBusy
+            | Self::ChannelCloseFailed
             | Self::ChannelUnusable { .. }
             | Self::ClaimInProgress
             | Self::ClockBeforeEpoch
@@ -868,7 +940,9 @@ impl WalletProblem {
             | Self::LiquidityRequestFailed
             | Self::LspUnavailable
             | Self::MethodUnsupported { .. }
+            | Self::MultipleChannels { .. }
             | Self::NoChannel
+            | Self::NoChannelToClose
             | Self::NoQuotes
             | Self::NoSnapshot
             | Self::NothingToSend
@@ -880,6 +954,7 @@ impl WalletProblem {
             | Self::OwnInvoice
             | Self::ParserContract
             | Self::PaymentsUnreadable
+            | Self::PeerDisconnected
             | Self::RecordFailed
             | Self::RequiredParameter
             | Self::SendRefused
@@ -888,6 +963,7 @@ impl WalletProblem {
             | Self::SpliceStarting { .. }
             | Self::SpliceUnlocked { .. }
             | Self::Stopping
+            | Self::StoreFreshnessUnproven
             | Self::ToSelfDelayTooHigh { .. }
             | Self::ZeroAmount => None,
             Self::OnchainPaymentDuplicate { existing_id } => {
@@ -1260,6 +1336,42 @@ impl From<ReceiveError> for Problem {
             ReceiveError::Unusable { .. } => {
                 problem(WalletProblem::ChannelUnusable { waited: true })
             }
+        }
+    }
+}
+
+impl From<CloseError> for Problem {
+    fn from(error: CloseError) -> Self {
+        let problem = |kind| Self::wallet(kind, error.kind(), &error);
+        match &error {
+            CloseError::AlreadyClosing { .. } => problem(WalletProblem::ChannelAlreadyClosing),
+            CloseError::ChannelNotFound { .. } => Self::http_because(HttpProblem::NotFound, &error),
+            CloseError::FailStopped(_) => problem(WalletProblem::FailStopped),
+            CloseError::Failed { .. } => problem(WalletProblem::ChannelCloseFailed),
+            CloseError::MonitorUpdatePending { .. } | CloseError::PendingHtlcEvents { .. } => {
+                problem(WalletProblem::ChannelBusy)
+            }
+            CloseError::MultipleChannels { count } => {
+                problem(WalletProblem::MultipleChannels { count: *count })
+            }
+            CloseError::NoChannel => problem(WalletProblem::NoChannelToClose),
+            CloseError::PeerDisconnected { .. } => problem(WalletProblem::PeerDisconnected),
+            CloseError::Shutdown(_) => problem(WalletProblem::Stopping),
+            CloseError::SpliceInProgress { .. } => problem(WalletProblem::SpliceUnlocked {
+                signed: None,
+                waiter: SpliceWaiter::Close,
+            }),
+            CloseError::SpliceStarting { .. } => problem(WalletProblem::SpliceStarting {
+                waiter: SpliceWaiter::Close,
+            }),
+            CloseError::SpliceUnlocked { splice, .. } => problem(WalletProblem::SpliceUnlocked {
+                signed: match splice {
+                    UnlockedSplice::Negotiating => None,
+                    UnlockedSplice::Signed(signed) => Some(*signed),
+                },
+                waiter: SpliceWaiter::Close,
+            }),
+            CloseError::StoreFreshnessUnproven => problem(WalletProblem::StoreFreshnessUnproven),
         }
     }
 }
@@ -1979,6 +2091,97 @@ mod tests {
             (details.status, details.kind.as_str()),
             (503, "/problems/fail-stopped")
         );
+    }
+
+    #[test]
+    fn every_close_error_maps_to_its_status_and_type() {
+        use tender_node::bitcoin::hashes::Hash as _;
+
+        let channel_id = tender_node::ChannelId([0xcc; 32]);
+        let counterparty: tender_node::bitcoin::secp256k1::PublicKey =
+            "02eec7245d6b7d2ccb30380bfbe2a3648cd7a942653f5aa340edcea1f283686619"
+                .parse()
+                .unwrap();
+        let PayError::FailStopped { stop, .. } = fail_stopped() else {
+            unreachable!("fail_stopped builds that variant")
+        };
+        let signed = SignedSplice {
+            txid: Txid::from_byte_array([0xab; 32]),
+            confirmations: 2,
+        };
+        for (error, status, slug) in [
+            (
+                CloseError::AlreadyClosing { channel_id },
+                409,
+                "channel-already-closing",
+            ),
+            (CloseError::ChannelNotFound { channel_id }, 404, "not-found"),
+            (CloseError::FailStopped(stop), 503, "fail-stopped"),
+            (
+                CloseError::Failed {
+                    channel_id,
+                    source: tender_node::CloseChannelError::Other("refused".to_string()),
+                },
+                500,
+                "channel-close-failed",
+            ),
+            (
+                CloseError::MonitorUpdatePending { channel_id },
+                503,
+                "channel-busy",
+            ),
+            (
+                CloseError::MultipleChannels { count: 2 },
+                409,
+                "multiple-channels",
+            ),
+            (CloseError::NoChannel, 409, "no-channel-to-close"),
+            (
+                CloseError::PeerDisconnected {
+                    channel_id,
+                    counterparty,
+                },
+                503,
+                "peer-disconnected",
+            ),
+            (
+                CloseError::PendingHtlcEvents { channel_id },
+                503,
+                "channel-busy",
+            ),
+            (CloseError::Shutdown(cancelled()), 503, "stopping"),
+            (
+                CloseError::SpliceInProgress { channel_id },
+                409,
+                "splice-unlocked",
+            ),
+            (
+                CloseError::SpliceStarting {
+                    waited: Duration::from_secs(10),
+                },
+                503,
+                "splice-starting",
+            ),
+            (
+                CloseError::SpliceUnlocked {
+                    channel_id,
+                    splice: UnlockedSplice::Signed(signed),
+                },
+                409,
+                "splice-unlocked",
+            ),
+            (
+                CloseError::StoreFreshnessUnproven,
+                409,
+                "store-freshness-unproven",
+            ),
+        ] {
+            let details = Problem::from(error).details();
+            assert_eq!(
+                (details.status, details.kind),
+                (status, format!("/problems/{slug}"))
+            );
+        }
     }
 
     #[test]

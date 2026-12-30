@@ -51,6 +51,7 @@ const bumpFailed: StreamEvent = {
   failure: { reason: "peer_disconnected", lspFee: null },
   held: null,
   bumpId: null,
+  closed: null,
 };
 const lagged: StreamEvent = { kind: "lagged", missed: 1 };
 
@@ -435,6 +436,7 @@ test("a bump-failed event for another send is ignored, and 422 min_fee_rate_sat_
     failure: { reason: "peer_disconnected", lspFee: null },
     held: null,
     bumpId: null,
+    closed: null,
   });
   assert.deepEqual([last().phase, reads.length], ["negotiating", beforeReads]);
 

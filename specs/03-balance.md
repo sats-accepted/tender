@@ -52,8 +52,8 @@ limit of the wallet's would apply. The LSP's side of the channel would also go
 back on chain, so the next receive would need a new channel, a new opening fee
 and another zero-conf open. Splicing out the maximum costs one transaction at
 the user's fee rate and keeps the channel's inbound capacity for the next
-receive. Closing the channel to leave the LSP is a separate act, outside this
-spec.
+receive. Closing the channel to leave the LSP is a separate act
+(Closing the channel).
 
 **Rejected: splicing out at zero confirmations.** The LSP would lock the
 splice before it confirms, at a fee rate the wallet chose. The splice is a
@@ -703,6 +703,7 @@ There are eight activity kinds, keyed by fixed-width lowercase hex identifiers:
 ### Events
 
 The stream (`Changed` and `HeldPart` in `crates/api`) gains these events:
+- `channel_closed`: a channel closed, carrying how (Closing the channel).
 - `onchain_received`: a deposit (Addresses and deposits) is first seen, or
   confirms. Send change, close payouts, claims and sweeps still change
   `/balance` but do not raise `onchain_received`, so the wallet's own channel
@@ -782,6 +783,40 @@ within that one sync only. LDK Node applies a sync to the wallet before it
 queues the sync's event (External evidence), so a decision on an event queued
 earlier can already read the deposit and raise its `splice_in_held` or
 `splice_in_started` before the deposit's `onchain_received`.
+
+### Closing the channel
+
+- A close leaves the LSP, or gets the funds out when the LSP does not answer.
+  It is not a way to sweep the balance: a splice-out is (Motivation). The
+  library offers a cooperative close and a force-close, each naming the channel,
+  or taking the only one.
+- A cooperative close needs the LSP connected. The LSP funded the channel, so
+  it pays the closing fee. The wallet's output goes to the on-chain wallet, to
+  the script the wallet committed to when the channel opened. The funds are
+  spendable on chain once the close confirms, and the next receive opens a new
+  channel.
+- A force-close does not need the LSP. It broadcasts the wallet's own
+  commitment, so the wallet's funds are locked for the LSP's `to_self_delay`,
+  and it needs confirmed on-chain coins for its fee (spec 00, Channel type:
+  zero-fee commitments).
+- A cooperative close is refused while any splice of the channel, the LSP's
+  included, has not locked, and while the LSP is offline. It waits up to 10 s
+  for a buy or the start of a splice to finish. A force-close waits for
+  neither, so that it cannot be held up by the LSP.
+- A close already under way is reported as such, without asking the LSP
+  anything.
+- A force-close is refused on a store whose freshness is not proven (spec 06,
+  Closes the user asks for).
+- A cooperative close the LSP does not finish ends in a force-close. The event
+  that reports the close names how it actually ended.
+- While a force-close or a claim of an HTLC cannot broadcast for want of
+  confirmed coins, the balance reports the deposit it needs: the least that
+  lets it broadcast, the amount that broadcasts it at the target rate, and the
+  unconfirmed coins already arriving. The figures go once it can broadcast.
+  When several claims wait at once, the least amount covers only the first.
+- A force-close made while the channel's open or latest splice is unconfirmed
+  cannot confirm until that transaction does (spec 00, Failure modes). The
+  reported deposit is still what its child transaction needs.
 
 ### Records and restarts
 
@@ -1075,7 +1110,10 @@ earlier can already read the deposit and raise its `splice_in_held` or
   or lagged stream, while still waiting on an open stream until the bump
   settles or Ctrl-C. On an ambiguous transport error after sending it reads
   the send instead of re-posting.
-- `tender balance` prints each pending part with its reason.
+- `tender balance` prints each pending part with its reason, and the deposit a
+  waiting close needs.
+- `tender close` closes the channel and follows it until it is closed
+  (spec 01, Closing a channel).
 
 ## Failure modes
 
@@ -1128,7 +1166,7 @@ earlier can already read the deposit and raise its `splice_in_held` or
 | A send's negotiation fails | `failed` with why. A `POST` with the same `id` tries again, unless LDK still has it or a round of it may still confirm (rows below) | Nothing moved |
 | LDK reports a send as failed though the wallet's signatures left: the process dies after sending them and before LDK persists its channels, or the LSP commits and closes, and the channel is then force-closed | `confirming`. `confirmed` if its transaction confirms. If the close does, `conflicted` at its first confirmation, then `failed` (with LDK's failure reason if reported since the start, else `interrupted`) once it is 6 blocks deep. A `POST` with the same `id` is `409` until then. A client that sends again under a new `id` before then can pay twice | The amount is the recipient's if the transaction confirms, else the wallet's |
 | A channel closes on a splice-out the LSP signs first, after the monitor update that holds the round is queued and before it is written | Stays `negotiating` while running until the monitor write finishes (turning it `confirming`, then as the row above) or a persisted failure arrives or a round is beaten 6 blocks deep. LDK sends the wallet's `tx_signatures` only after the monitor update is persisted, so a restart before that write either resumes `negotiating` from the persisted `ChannelManager` or settles `failed` (`interrupted`) for good | As the row above |
-| The LSP stalls a splice-out for good (known limitation) | The send stays `negotiating`, or `confirming` once the LSP has committed, across reconnects and restarts. It cannot be cancelled once LDK has the wallet's signatures. Other sends, splice-ins and receives needing inbound wait. Only a force-close ends it. The send is `failed` at once if the LSP had not committed, else as two rows above. No surface closes the channel, so the user has no way out | The wallet's, in the channel until a round confirms. The LSP is trusted for liveness |
+| The LSP stalls a splice-out for good (known limitation) | The send stays `negotiating`, or `confirming` once the LSP has committed, across reconnects and restarts. It cannot be cancelled once LDK has the wallet's signatures. Other sends, splice-ins and receives needing inbound wait. Only a force-close ends it, which `tender close --force --yes` makes. The send is `failed` at once if the LSP had not committed, else as two rows above. A cooperative close is refused while the splice has not locked | The wallet's, in the channel until a round confirms. The LSP is trusted for liveness |
 | A splice locks at one confirmation, a later send spends its output, and a reorg removes the splice, on which LDK closes the channel. Another spend of the old funding then confirms. Or a zero-conf funding that a send spends never confirms (known limitation) | The funding the send spends never exists, so nothing can confirm for it or against it. It stays `confirming`, or `negotiating` if its signatures never showed as sent, for good. Its `id` answers `409` for good, and it holds nothing else back once LDK has dropped the splice. Once the user verifies independently on chain that the superseded funding was spent by another confirmed transaction (an absent confirmation alone does not prove it will never confirm), the user may send again under a new `id` | The recipient got nothing. The amount is still part of the balance of the channel LDK closed. A zero-conf funding that never confirms is as spec 00's Failure modes say |
 | The blocking task asking LDK for a splice panics after LDK accepted it, and before the wallet queries LDK the channel persists a resumable round, drops it in memory without persisting the failure, and the process crashes (multi-fault edge case) | Live settling sees no accepted mark, pending id, candidate, or round, so it records `failed`. A retry under the same `id` or a new `id` can pay a second time if the crash restores the earlier round and it confirms | At risk: up to the send's amount (the recipient can be paid twice if both the restored round and the retry confirm, and otherwise the funds are the wallet's) |
 | A send bid low sits unconfirmed | `confirming`. Further splices and receives needing inbound are refused until it confirms and locks. `bump` replaces it. The wallet cannot CPFP it, because it does not own an output of a splice-out, and the new funding is spent only by a TRUC commitment, which BIP 431 forbids an unconfirmed v2 parent (External evidence) | The amount is the recipient's once a version confirms. The rest stays in the channel, the wallet's |

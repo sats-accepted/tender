@@ -22,6 +22,8 @@ pub fn default_socket(network: Network) -> PathBuf {
 
 /// Prefix of every RFC 9457 `type` URI the daemon answers.
 pub const PROBLEM_PREFIX: &str = "/problems/";
+/// RFC 9457 `type` URI when the channel to close is already closing.
+pub const PROBLEM_CHANNEL_ALREADY_CLOSING: &str = "/problems/channel-already-closing";
 /// RFC 9457 `type` URI when another send to the same address and amount may still confirm.
 pub const PROBLEM_ONCHAIN_PAYMENT_DUPLICATE: &str = "/problems/onchain-payment-duplicate";
 /// RFC 9457 `type` URI when a send on chain under this id already exists and cannot be retried.
@@ -35,6 +37,7 @@ pub const PROBLEM_PAYMENT_EXISTS: &str = "/problems/payment-exists";
 /// RFC 9457 `type` URI when the wallet is stopping.
 pub const PROBLEM_STOPPING: &str = "/problems/stopping";
 
+pub const EVENT_CHANNEL_CLOSED: &str = "channel_closed";
 pub const EVENT_INVOICE_EXPIRED: &str = "invoice_expired";
 pub const EVENT_INVOICE_PAID: &str = "invoice_paid";
 pub const EVENT_INVOICE_PAYMENT_FAILED: &str = "invoice_payment_failed";
@@ -54,7 +57,8 @@ pub const EVENT_SPLICE_IN_STARTED: &str = "splice_in_started";
 
 /// Every event type the daemon's stream sends, in the order of the constants above: a client
 /// built from it listens for these and no others.
-pub const EVENT_NAMES: [&str; 16] = [
+pub const EVENT_NAMES: [&str; 17] = [
+    EVENT_CHANNEL_CLOSED,
     EVENT_INVOICE_EXPIRED,
     EVENT_INVOICE_PAID,
     EVENT_INVOICE_PAYMENT_FAILED,
@@ -341,6 +345,50 @@ pub struct Balance {
     pub lightning_synced_at: Option<String>,
     /// When the node's on-chain wallet last synced, as RFC 3339 in UTC; null until it has.
     pub onchain_synced_at: Option<String>,
+    /// Present while a force-close or an HTLC claim cannot broadcast for want of confirmed
+    /// on-chain coins (spec 03, Closing the channel).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub close_needs_coins: Option<CloseFundingNeeded>,
+}
+
+/// The confirmed on-chain coins a waiting close needs before it can broadcast, each a whole
+/// number of satoshis.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct CloseFundingNeeded {
+    /// The least deposit that lets it broadcast.
+    pub min_msat: MsatString,
+    /// The deposit that broadcasts it at the current target fee rate, at least `min_msat`.
+    pub recommended_msat: MsatString,
+    /// Unconfirmed coins already arriving that can fund it once confirmed.
+    pub unconfirmed_msat: MsatString,
+}
+
+/// How to close a channel.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum CloseMode {
+    Cooperative,
+    Force,
+}
+
+/// A channel close to start (spec 01, The API; spec 03, Closing the channel).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct CloseChannelRequest {
+    pub mode: CloseMode,
+}
+
+/// A close the node accepted. A cooperative one can still end as a force-close, which
+/// `channel_closed` reports.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct CloseChannelResponse {
+    pub channel_id: String,
+    pub counterparty: String,
+    pub requested_mode: CloseMode,
 }
 
 /// The wallet's channels.
@@ -799,6 +847,12 @@ pub struct Changed {
     /// On `onchain_payment_bump_failed`: the bump that failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bump_id: Option<String>,
+    /// On `channel_closed`: the channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
+    /// On `channel_closed`: how it closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closing_type: Option<ActivityClosingType>,
 }
 
 /// The `pending` part of coins held over the fee-rate limit or the splice-in fee share as it was
@@ -1066,6 +1120,8 @@ mod tests {
                 failure: None,
                 held: Some(held),
                 bump_id: None,
+                channel_id: None,
+                closing_type: None,
             };
             let encoded = serde_json::to_value(&changed).unwrap();
             assert_eq!(

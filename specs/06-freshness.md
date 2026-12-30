@@ -118,6 +118,26 @@ Rejected:
 - Restoring any historical backup (local or remote) to resume an active channel
   is forbidden unless verified to be the exact latest persisted state.
 
+### Closes the user asks for
+
+- A force-close broadcasts the wallet's latest commitment, which on a
+  rolled-back store is a revoked one that lets the LSP take the whole channel
+  balance. The wallet therefore refuses a force-close the user asks for on any
+  store the host supplies, until that store's freshness is proven. A local
+  SQLite store is trusted: no remote party can roll it back. Restoring an old
+  copy of it and force-closing still loses the balance.
+- A cooperative close is allowed on either. It signs a split of the channel as
+  the wallet knows it, and broadcasts no commitment.
+- **Hard limit:** a cooperative close can end as a force-close. If the two
+  sides do not finish `closing_signed` within two one-minute timer ticks, LDK
+  force-closes on the wallet's own commitment (External evidence). An LSP that
+  colludes with the VSS operator can stall on purpose and so obtain that
+  broadcast from a rolled-back store. This adds no party to the trust the
+  default already places (above, case 2): the same pair can do it by
+  withholding `channel_reestablish`.
+- These refusals cover only closes the user asks for. LDK still closes on its
+  own, from any store (above).
+
 ### Conditional per-key versions and sealed blob versions
 
 - In the same LDK Node fork step as the lease-epoch client (spec 05),
@@ -547,6 +567,15 @@ Constraints:
     `Node::start`.
 
 ### rust-lightning
+
+- **A cooperative close that stalls force-closes** (checked 2026-12-30 at
+  `750a731ba`; `lightning/src/ln/`):
+  `timer_check_closing_negotiation_progress` (`channel.rs:11712`) errors on the
+  second timer tick at which `closing_signed` negotiation is ready and
+  unfinished, `timer_tick_occurred` (`channelmanager.rs:9624`) force-closes the
+  channel on that error with `ClosureReason::ProcessingError`, and the
+  background processor ticks every 60 s
+  (`lightning-background-processor/src/lib.rs`, `FRESHNESS_TIMER`).
 
 - Checked 2026-12-18 at fork `8653ce2e1` (pinned by LDK Node `cc477bc`):
   - `lightning/src/ln/channel.rs:11097-11111, 11146-11160`:

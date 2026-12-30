@@ -17,6 +17,8 @@ import type {
   Channel,
   ChannelState,
   Close,
+  ClosedChannel,
+  CloseFundingNeeded,
   Commitments,
   Failure,
   Funding,
@@ -53,6 +55,7 @@ export type DecodeKind =
   | "ActivityFailureNotFailed"
   | "ActivityId"
   | "CloseFieldRuledOut"
+  | "CloseFundingNotWholeSats"
   | "ConfirmationsWithoutFunding"
   | "EmptyAddress"
   | "EmptyAddressQr"
@@ -63,9 +66,11 @@ export type DecodeKind =
   | "EmptyPendingPaymentHash"
   | "EmptyPendingTxid"
   | "EndedInvoiceWithFailure"
+  | "EventMissingClose"
   | "EventMissingFailure"
   | "EventMissingHeld"
   | "EventWithUnexpectedBumpId"
+  | "EventWithUnexpectedClose"
   | "EventWithUnexpectedFailure"
   | "EventWithUnexpectedHeld"
   | "HalfAFunding"
@@ -392,6 +397,23 @@ export function balance(value: unknown): Balance {
     syncedAt: syncTime(fields, "synced_at"),
     lightningSyncedAt: syncTime(fields, "lightning_synced_at"),
     onchainSyncedAt: syncTime(fields, "onchain_synced_at"),
+    closeNeedsCoins: optional(fields, "close_needs_coins", closeFundingNeeded, "balance"),
+  };
+}
+
+function closeFundingNeeded(value: unknown, at: string): CloseFundingNeeded {
+  const fields = object(value, at);
+  const wholeSats = (name: string): Msat => {
+    const amount = msat(present(fields, name, at), `${at}.${name}`);
+    if (amount % 1000n !== 0n) {
+      throw new DecodeError("CloseFundingNotWholeSats", `${at}.${name} is not a whole number of satoshis`);
+    }
+    return amount;
+  };
+  return {
+    min: wholeSats("min_msat"),
+    recommended: wholeSats("recommended_msat"),
+    unconfirmed: wholeSats("unconfirmed_msat"),
   };
 }
 
@@ -1029,6 +1051,7 @@ const FAILING: ReadonlySet<string> = new Set([
   "splice_in_failed",
 ]);
 const HOLDING = "splice_in_held";
+const CLOSING = "channel_closed";
 
 /** One event of the stream, from its type and its data's text. */
 export function streamEvent(name: string, data: string): StreamEvent {
@@ -1061,5 +1084,16 @@ export function streamEvent(name: string, data: string): StreamEvent {
   if (name !== "onchain_payment_bump_failed" && bumpId !== null) {
     throw new DecodeError("EventWithUnexpectedBumpId", `event ${name} for ${path} carries an unexpected bump_id`);
   }
-  return { kind: "changed", name, path, failure: failed, held, bumpId };
+  const channel = optional(fields, "channel_id", hex32, name);
+  const type = optional(fields, "closing_type", closingType, name);
+  let closed: ClosedChannel | null = null;
+  if (name === CLOSING) {
+    if (channel === null || type === null) {
+      throw new DecodeError("EventMissingClose", `event ${name} for ${path} is missing its channel or closing type`);
+    }
+    closed = { channel, type };
+  } else if (channel !== null || type !== null) {
+    throw new DecodeError("EventWithUnexpectedClose", `event ${name} for ${path} carries an unexpected channel close`);
+  }
+  return { kind: "changed", name, path, failure: failed, held, bumpId, closed };
 }

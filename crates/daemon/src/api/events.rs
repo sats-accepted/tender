@@ -10,13 +10,13 @@ use futures_util::Stream;
 use futures_util::stream;
 use serde::Serialize;
 use tender_api::{
-    Changed, EVENT_INVOICE_EXPIRED, EVENT_INVOICE_PAID, EVENT_INVOICE_PAYMENT_FAILED, EVENT_LAGGED,
-    EVENT_ONCHAIN_PAYMENT_BUMP_FAILED, EVENT_ONCHAIN_PAYMENT_CONFIRMED,
-    EVENT_ONCHAIN_PAYMENT_CONFIRMING, EVENT_ONCHAIN_PAYMENT_CONFLICTED,
-    EVENT_ONCHAIN_PAYMENT_FAILED, EVENT_ONCHAIN_RECEIVED, EVENT_PAYMENT_FAILED,
-    EVENT_PAYMENT_SUCCEEDED, EVENT_SPLICE_IN_CONFIRMED, EVENT_SPLICE_IN_FAILED,
-    EVENT_SPLICE_IN_HELD, EVENT_SPLICE_IN_STARTED, Failure, HeldPart as WireHeldPart, Lagged,
-    MsatString, ProblemDetails,
+    Changed, EVENT_CHANNEL_CLOSED, EVENT_INVOICE_EXPIRED, EVENT_INVOICE_PAID,
+    EVENT_INVOICE_PAYMENT_FAILED, EVENT_LAGGED, EVENT_ONCHAIN_PAYMENT_BUMP_FAILED,
+    EVENT_ONCHAIN_PAYMENT_CONFIRMED, EVENT_ONCHAIN_PAYMENT_CONFIRMING,
+    EVENT_ONCHAIN_PAYMENT_CONFLICTED, EVENT_ONCHAIN_PAYMENT_FAILED, EVENT_ONCHAIN_RECEIVED,
+    EVENT_PAYMENT_FAILED, EVENT_PAYMENT_SUCCEEDED, EVENT_SPLICE_IN_CONFIRMED,
+    EVENT_SPLICE_IN_FAILED, EVENT_SPLICE_IN_HELD, EVENT_SPLICE_IN_STARTED, Failure,
+    HeldPart as WireHeldPart, Lagged, MsatString, ProblemDetails,
 };
 use tender_node::{
     FailedBack, HeldPart, Next, OnchainSendFailure, Reason, SpliceInFailure, Subscription,
@@ -25,6 +25,7 @@ use tender_node::{
 use tokio::sync::watch;
 
 use super::Served;
+use super::activity::closing_type_wire;
 use super::invoices;
 use super::onchain_payments;
 use super::payments;
@@ -85,16 +86,29 @@ fn held_part_wire(held: HeldPart) -> WireHeldPart {
     }
 }
 
-/// An event's type and data, or `None` for events not yet exposed over SSE.
-fn named(event: WalletEvent) -> Option<(&'static str, Changed)> {
+/// An event's type and data.
+#[expect(clippy::too_many_lines, reason = "one arm per event type")]
+fn named(event: WalletEvent) -> (&'static str, Changed) {
     let changed = |path, failure| Changed {
         path,
         failure,
         held: None,
         bump_id: None,
+        channel_id: None,
+        closing_type: None,
     };
-    Some(match event {
-        WalletEvent::ChannelClosed { .. } => return None,
+    match event {
+        WalletEvent::ChannelClosed {
+            channel_id,
+            closing_type,
+        } => (
+            EVENT_CHANNEL_CLOSED,
+            Changed {
+                channel_id: Some(channel_id.to_string()),
+                closing_type: Some(closing_type_wire(closing_type)),
+                ..changed("/channels".to_string(), None)
+            },
+        ),
         WalletEvent::FailedBack {
             payment_hash,
             reason,
@@ -172,17 +186,15 @@ fn named(event: WalletEvent) -> Option<(&'static str, Changed)> {
         WalletEvent::SpliceInHeld { held } => (
             EVENT_SPLICE_IN_HELD,
             Changed {
-                path: "/balance".to_string(),
-                failure: None,
                 held: Some(held_part_wire(held)),
-                bump_id: None,
+                ..changed("/balance".to_string(), None)
             },
         ),
         WalletEvent::SpliceInStarted { .. } => (
             EVENT_SPLICE_IN_STARTED,
             changed("/balance".to_string(), None),
         ),
-    })
+    }
 }
 
 /// Where a stream's events come from.
@@ -219,23 +231,18 @@ fn streamed<S: Source + Send + 'static>(
     // `None` after `lagged`: the subscription must not outlive it.
     stream::unfold(Some(streaming), |streaming| async move {
         let mut streaming = streaming?;
-        loop {
-            let next = tokio::select! {
-                biased;
-                _ = streaming.stopping.wait_for(|stopping| *stopping) => return None,
-                next = streaming.events.next() => next,
-            };
-            match next {
-                Next::Ended => return None,
-                Next::Event(event) => {
-                    if let Some((name, changed)) = named(event) {
-                        return Some((Ok(sse(name, &changed)), Some(streaming)));
-                    }
-                }
-                Next::Lagged(missed) => {
-                    return Some((Ok(sse(EVENT_LAGGED, &Lagged { missed })), None));
-                }
+        let next = tokio::select! {
+            biased;
+            _ = streaming.stopping.wait_for(|stopping| *stopping) => return None,
+            next = streaming.events.next() => next,
+        };
+        match next {
+            Next::Ended => None,
+            Next::Event(event) => {
+                let (name, changed) = named(event);
+                Some((Ok(sse(name, &changed)), Some(streaming)))
             }
+            Next::Lagged(missed) => Some((Ok(sse(EVENT_LAGGED, &Lagged { missed })), None)),
         }
     })
 }
@@ -246,7 +253,7 @@ fn streamed<S: Source + Send + 'static>(
     responses(
         (
             status = OK,
-            description = "Server-Sent Events: invoice_paid, invoice_expired, invoice_payment_failed, \
+            description = "Server-Sent Events: channel_closed, invoice_paid, invoice_expired, invoice_payment_failed, \
                            payment_succeeded, payment_failed, onchain_received, splice_in_started, \
                            splice_in_held, splice_in_confirmed, splice_in_failed, \
                            onchain_payment_bump_failed, onchain_payment_confirming, \
@@ -285,7 +292,7 @@ mod tests {
     const HASH: PaymentHash = PaymentHash([7; 32]);
 
     fn json(event: WalletEvent) -> (&'static str, serde_json::Value) {
-        let (name, changed) = named(event).unwrap();
+        let (name, changed) = named(event);
         (name, serde_json::to_value(changed).unwrap())
     }
 
@@ -543,14 +550,20 @@ mod tests {
     }
 
     #[test]
-    fn channel_closed_is_skipped_without_ending_the_stream() {
-        let closed = Next::Event(WalletEvent::ChannelClosed {
+    fn a_closed_channel_names_itself_and_how_it_closed() {
+        let (name, data) = json(WalletEvent::ChannelClosed {
             channel_id: tender_node::ChannelId([1; 32]),
             closing_type: tender_node::ClosingType::LocalForce,
         });
-        let streamed = names(vec![closed, PAID], false);
-        assert_eq!(streamed.len(), 1);
-        assert!(streamed[0].contains("invoice_paid"), "{streamed:?}");
+        assert_eq!(name, "channel_closed");
+        assert_eq!(
+            data,
+            serde_json::json!({
+                "path": "/channels",
+                "channel_id": "01".repeat(32),
+                "closing_type": "local_force"
+            })
+        );
     }
 
     #[test]

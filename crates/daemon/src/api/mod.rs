@@ -22,7 +22,9 @@ use axum::http::header::CONTENT_TYPE;
 use axum::routing::get;
 use axum::{Json, Router};
 use tender_api::time::rfc3339;
-use tender_api::{Balance, MsatString, Node, PendingPart as WirePendingPart, ProblemDetails};
+use tender_api::{
+    Balance, CloseFundingNeeded, MsatString, Node, PendingPart as WirePendingPart, ProblemDetails,
+};
 use tender_node::bitcoin::Txid;
 use tender_node::{
     BalanceReport, ChannelId, PaymentHash, PendingPart, SignedSplice, Unlocks, Wallet,
@@ -171,6 +173,11 @@ fn balance_wire(report: &BalanceReport) -> Balance {
         synced_at: report.synced.synced_at().map(rfc3339),
         lightning_synced_at: report.synced.lightning.map(rfc3339),
         onchain_synced_at: report.synced.onchain.map(rfc3339),
+        close_needs_coins: report.close_needs_coins.map(|need| CloseFundingNeeded {
+            min_msat: MsatString(need.min.into()),
+            recommended_msat: MsatString(need.recommended.into()),
+            unconfirmed_msat: MsatString(need.unconfirmed.into()),
+        }),
     }
 }
 
@@ -192,6 +199,7 @@ fn routes() -> OpenApiRouter<Served> {
         .routes(routes!(activity::list))
         .routes(routes!(addresses::create))
         .routes(routes!(balance))
+        .routes(routes!(channels::close))
         .routes(routes!(channels::list))
         .routes(routes!(events::subscribe))
         .routes(routes!(invoices::create, invoices::list))
@@ -292,6 +300,7 @@ mod tests {
                 "/addresses",
                 "/balance",
                 "/channels",
+                "/channels/{channel_id}/close",
                 "/events",
                 "/invoices",
                 "/invoices/{payment_hash}",
@@ -369,6 +378,17 @@ mod tests {
             invoices_get["parameters"][0]["in"],
             serde_json::json!("query")
         );
+        for name in [
+            "CloseChannelRequest",
+            "CloseChannelResponse",
+            "CloseFundingNeeded",
+            "CloseMode",
+        ] {
+            assert!(schemas[name].is_object(), "{name}");
+        }
+        for name in ["channel_id", "closing_type"] {
+            assert!(schemas["Changed"]["properties"][name].is_object(), "{name}");
+        }
         assert!(schemas["Invoices"].is_object());
         assert!(schemas["InvoiceEntry"].is_object());
         let activity_get = &document["paths"]["/activity"]["get"];
@@ -463,6 +483,41 @@ mod tests {
         assert_eq!(
             times(balance_wire(&report(Some(30), None))),
             (None, at("0:30"), None)
+        );
+    }
+
+    #[test]
+    fn balance_wire_gives_the_close_deposit_in_msat_and_omits_it_when_none_is_needed() {
+        use tender_node::{CloseFundingNeeded as Need, Msat, Sat};
+
+        let report = |close_needs_coins| BalanceReport {
+            balance: tender_node::Balance {
+                spendable: Msat(0),
+                pending: Msat(0),
+            },
+            close_needs_coins,
+            pending: Vec::new(),
+            uncounted: false,
+            synced: tender_node::WalletSyncTimes::default(),
+        };
+        let need = Need {
+            min: Sat(546),
+            recommended: Sat(1_200),
+            unconfirmed: Sat(0),
+        };
+        assert_eq!(
+            serde_json::to_value(balance_wire(&report(Some(need)))).unwrap()["close_needs_coins"],
+            serde_json::json!({
+                "min_msat": "546000",
+                "recommended_msat": "1200000",
+                "unconfirmed_msat": "0"
+            })
+        );
+        assert!(
+            serde_json::to_value(balance_wire(&report(None)))
+                .unwrap()
+                .get("close_needs_coins")
+                .is_none()
         );
     }
 

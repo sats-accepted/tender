@@ -133,6 +133,7 @@ just tenderd           # run the daemon, until Ctrl-C
 just tender balance    # in another shell
 just tender pay '<text>' [<msat>|all] [--fee-rate <sat/vB> [--below-estimate]]  # pay an invoice or address (msat, unlike net-pay's sats)
 just tender bump <id> <sat/vB>  # fee-bump a confirming on-chain send
+just tender close [--force --yes]  # close the channel, cooperatively unless forced
 just tender invoices [--cursor <token>]  # a page of invoices, newest first
 just tender activity [--cursor <token>]  # a page of every change to the balance
 just web               # serve the web page; enter the code it prints

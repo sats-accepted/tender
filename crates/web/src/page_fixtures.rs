@@ -11,9 +11,9 @@ use serde_json::{Value, json};
 use tender_api::{
     ActivityCheckpoint, ActivityCloseState, ActivityClosingType, ActivityEntry, ActivityKind,
     ActivityPage, ActivityPageItem, ActivitySpliceState, ActivityStatus, ActivityTxState, Address,
-    Balance, Changed, Channel, ChannelState, Channels, Commitments, EVENT_INVOICE_EXPIRED,
-    EVENT_INVOICE_PAID, EVENT_INVOICE_PAYMENT_FAILED, EVENT_LAGGED, EVENT_NAMES,
-    EVENT_ONCHAIN_PAYMENT_BUMP_FAILED, EVENT_ONCHAIN_PAYMENT_CONFIRMED,
+    Balance, Changed, Channel, ChannelState, Channels, CloseFundingNeeded, Commitments,
+    EVENT_CHANNEL_CLOSED, EVENT_INVOICE_EXPIRED, EVENT_INVOICE_PAID, EVENT_INVOICE_PAYMENT_FAILED,
+    EVENT_LAGGED, EVENT_NAMES, EVENT_ONCHAIN_PAYMENT_BUMP_FAILED, EVENT_ONCHAIN_PAYMENT_CONFIRMED,
     EVENT_ONCHAIN_PAYMENT_CONFIRMING, EVENT_ONCHAIN_PAYMENT_CONFLICTED,
     EVENT_ONCHAIN_PAYMENT_FAILED, EVENT_ONCHAIN_RECEIVED, EVENT_PAYMENT_FAILED,
     EVENT_PAYMENT_SUCCEEDED, EVENT_SPLICE_IN_CONFIRMED, EVENT_SPLICE_IN_FAILED,
@@ -180,6 +180,11 @@ fn balances() -> Vec<Balance> {
             synced_at: Some("2026-12-22T10:00:00Z".to_string()),
             lightning_synced_at: Some("2026-12-22T10:00:05Z".to_string()),
             onchain_synced_at: Some("2026-12-22T10:00:00Z".to_string()),
+            close_needs_coins: Some(CloseFundingNeeded {
+                min_msat: msat(546_000),
+                recommended_msat: msat(1_200_000),
+                unconfirmed_msat: msat(0),
+            }),
         },
         Balance {
             spendable_msat: msat(0),
@@ -189,6 +194,7 @@ fn balances() -> Vec<Balance> {
             synced_at: None,
             lightning_synced_at: Some("2026-12-22T10:00:05Z".to_string()),
             onchain_synced_at: None,
+            close_needs_coins: None,
         },
     ]
 }
@@ -1096,6 +1102,8 @@ fn changed(path: String) -> Changed {
         failure: None,
         held: None,
         bump_id: None,
+        channel_id: None,
+        closing_type: None,
     }
 }
 
@@ -1117,6 +1125,11 @@ fn event_data(name: &str) -> Value {
         ..changed(path)
     };
     match name {
+        EVENT_CHANNEL_CLOSED => json!(Changed {
+            channel_id: Some(hash("cc")),
+            closing_type: Some(ActivityClosingType::LocalForce),
+            ..changed("/channels".to_string())
+        }),
         EVENT_INVOICE_EXPIRED | EVENT_INVOICE_PAID => json!(changed(invoice)),
         EVENT_INVOICE_PAYMENT_FAILED => json!(with_failure(invoice, overcharged())),
         EVENT_LAGGED => json!(Lagged { missed: 3 }),
@@ -1230,6 +1243,9 @@ fn invalid_balances() -> Vec<Value> {
             b["pending"][0]["reason"] = json!("refunded");
         }),
         edited("PendingSumMismatch", &|b| b["pending_msat"] = json!("1")),
+        edited("CloseFundingNotWholeSats", &|b| {
+            b["close_needs_coins"]["min_msat"] = json!("546001");
+        }),
         time("lightning_synced_at"),
         time("onchain_synced_at"),
         time("synced_at"),
@@ -1477,6 +1493,16 @@ fn invalid_events() -> Vec<Value> {
         }
     };
     vec![
+        invalid(
+            "EventMissingClose",
+            "event",
+            event(EVENT_CHANNEL_CLOSED, removed("closing_type")),
+        ),
+        invalid(
+            "EventWithUnexpectedClose",
+            "event",
+            event(EVENT_INVOICE_PAID, |d| d["channel_id"] = json!(hash("cc"))),
+        ),
         invalid(
             "EventMissingFailure",
             "event",

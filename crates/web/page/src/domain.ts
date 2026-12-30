@@ -75,6 +75,14 @@ export interface Balance {
   readonly syncedAt: Timestamp | null;
   readonly lightningSyncedAt: Timestamp | null;
   readonly onchainSyncedAt: Timestamp | null;
+  readonly closeNeedsCoins: CloseFundingNeeded | null;
+}
+
+/** The confirmed on-chain coins a waiting close needs before it can broadcast, in whole satoshis. */
+export interface CloseFundingNeeded {
+  readonly min: Msat;
+  readonly recommended: Msat;
+  readonly unconfirmed: Msat;
 }
 
 export type ChannelState = "closing" | "offline" | "opening" | "usable";
@@ -336,6 +344,11 @@ export interface ActivityPage {
   readonly next: string | null;
 }
 
+export interface ClosedChannel {
+  readonly channel: string;
+  readonly type: ActivityClosingType;
+}
+
 /** An event of the stream: a cue to read `path` again, never money (spec 01, The API). */
 export type StreamEvent =
   | {
@@ -345,5 +358,7 @@ export type StreamEvent =
       readonly failure: Failure | null;
       readonly held: HeldPart | null;
       readonly bumpId: string | null;
+      /** Set on `channel_closed` alone. */
+      readonly closed: ClosedChannel | null;
     }
   | { readonly kind: "lagged"; readonly missed: number };

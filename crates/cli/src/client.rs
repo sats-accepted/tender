@@ -17,16 +17,17 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tender_api::sse::{Event, Parser, TooLong};
 use tender_api::{
-    self as wire, MsatString, PROBLEM_ONCHAIN_PAYMENT_DUPLICATE, PROBLEM_ONCHAIN_PAYMENT_EXISTS,
-    PROBLEM_ONCHAIN_PAYMENT_ID_CONFLICT, PROBLEM_OTHER_INVOICE_SENT, PROBLEM_PAYMENT_EXISTS,
-    PROBLEM_STOPPING, ProblemDetails,
+    self as wire, MsatString, PROBLEM_CHANNEL_ALREADY_CLOSING, PROBLEM_ONCHAIN_PAYMENT_DUPLICATE,
+    PROBLEM_ONCHAIN_PAYMENT_EXISTS, PROBLEM_ONCHAIN_PAYMENT_ID_CONFLICT,
+    PROBLEM_OTHER_INVOICE_SENT, PROBLEM_PAYMENT_EXISTS, PROBLEM_STOPPING, ProblemDetails,
 };
 use tokio::net::UnixStream;
 
 use crate::domain::{
-    ActivityPage, Address, Balance, Channel, Cursor, EventError, InvalidResponse, Invoice,
-    InvoicePage, InvoiceRequest, Made, Node, OnchainAmount, OnchainPayment, OnchainPaymentRequest,
-    OnchainSendId, Payment, PaymentHash, PaymentRequest, StreamEvent, parse_event,
+    ActivityPage, Address, Balance, Channel, CloseAccepted, CloseMode, Cursor, EventError, Hex32,
+    InvalidResponse, Invoice, InvoicePage, InvoiceRequest, Made, Node, OnchainAmount,
+    OnchainPayment, OnchainPaymentRequest, OnchainSendId, Payment, PaymentHash, PaymentRequest,
+    StreamEvent, parse_event,
 };
 
 /// RFC 9457 Problem Details as the CLI formats one, with the answer's `Location`.
@@ -186,6 +187,15 @@ pub enum ClientError {
 }
 
 impl ClientError {
+    /// The channel to close is already closing.
+    pub fn already_closing(&self) -> bool {
+        matches!(
+            self,
+            Self::Answered { problem, .. }
+                if problem.details.kind == PROBLEM_CHANNEL_ALREADY_CLOSING
+        )
+    }
+
     /// The daemon is not there to answer, or is stopping, so it may serve again: a request
     /// that cannot be sent or answered in full is one its daemon went away under.
     pub fn unavailable(&self) -> bool {
@@ -471,6 +481,19 @@ impl Client {
             .map(Channel::try_from)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|source| invalid(Method::GET, path, source))
+    }
+
+    /// Asks the daemon to close `channel_id`; `channel_closed` reports how it ends.
+    pub async fn close_channel(
+        &self,
+        channel_id: &Hex32,
+        mode: CloseMode,
+    ) -> Result<CloseAccepted, ClientError> {
+        let path = format!("/channels/{channel_id}/close");
+        let request = wire::CloseChannelRequest { mode: mode.into() };
+        let answer: Answer<wire::CloseChannelResponse> = self.post_wire(&path, &request).await?;
+        CloseAccepted::try_from(answer.resource)
+            .map_err(|source| invalid(Method::POST, &path, source))
     }
 
     pub async fn activity(&self, cursor: Option<&Cursor>) -> Result<ActivityPage, ClientError> {
@@ -1033,45 +1056,47 @@ mod tests {
         );
     }
 
+    struct RemoveOnDrop(PathBuf);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    async fn read_http_request(stream: &mut tokio::net::UnixStream) -> String {
+        use tokio::io::AsyncReadExt;
+
+        let mut buf = Vec::new();
+        let mut chunk = [0_u8; 1024];
+        let header_end = loop {
+            let n = stream.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "unexpected EOF reading request headers");
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let headers = std::str::from_utf8(&buf[..header_end]).unwrap();
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().unwrap())
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end + content_length {
+            let n = stream.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "unexpected EOF reading request body");
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        String::from_utf8(buf).unwrap()
+    }
+
     #[tokio::test]
     async fn bump_onchain_payment_posts_rate_and_decodes_response_and_problem() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
         use tokio::net::UnixListener;
-
-        struct RemoveOnDrop(PathBuf);
-        impl Drop for RemoveOnDrop {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_file(&self.0);
-            }
-        }
-
-        async fn read_http_request(stream: &mut tokio::net::UnixStream) -> String {
-            let mut buf = Vec::new();
-            let mut chunk = [0_u8; 1024];
-            let header_end = loop {
-                let n = stream.read(&mut chunk).await.unwrap();
-                assert!(n > 0, "unexpected EOF reading request headers");
-                buf.extend_from_slice(&chunk[..n]);
-                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                    break pos + 4;
-                }
-            };
-            let headers = std::str::from_utf8(&buf[..header_end]).unwrap();
-            let content_length = headers
-                .lines()
-                .find_map(|line| {
-                    let (name, value) = line.split_once(':')?;
-                    name.eq_ignore_ascii_case("content-length")
-                        .then(|| value.trim().parse::<usize>().unwrap())
-                })
-                .unwrap_or(0);
-            while buf.len() < header_end + content_length {
-                let n = stream.read(&mut chunk).await.unwrap();
-                assert!(n > 0, "unexpected EOF reading request body");
-                buf.extend_from_slice(&chunk[..n]);
-            }
-            String::from_utf8(buf).unwrap()
-        }
 
         let id = "ab".repeat(32);
         let expected_path = format!("/onchain-payments/{id}/bump");
@@ -1139,6 +1164,73 @@ mod tests {
             ClientError::Answered { status: StatusCode::UNPROCESSABLE_ENTITY, path, problem, .. }
                 if path == expected_path && problem.details.kind == "/problems/bump-fee-rate-too-low"
         ));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn close_channel_posts_the_mode_and_reads_already_closing() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::UnixListener;
+
+        let id: Hex32 = "cc".repeat(32).parse().unwrap();
+        let socket =
+            std::env::temp_dir().join(format!("tender-cli-close-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&socket);
+        let _cleanup = RemoveOnDrop(socket.clone());
+        let listener = UnixListener::bind(&socket).unwrap();
+        let client = Client::new(socket);
+
+        let expected = format!("POST /channels/{id}/close HTTP/1.1\r\n");
+        let accepted = serde_json::json!({
+            "channel_id": id.to_string(),
+            "counterparty": "02".repeat(33),
+            "requested_mode": "force",
+        })
+        .to_string();
+        let server = tokio::spawn(async move {
+            let problem = serde_json::json!({
+                "type": PROBLEM_CHANNEL_ALREADY_CLOSING, "title": "t", "status": 409,
+                "detail": "d", "causes": []
+            })
+            .to_string();
+            for (status, kind, body, mode) in [
+                ("200 OK", "application/json", accepted, "force"),
+                (
+                    "409 Conflict",
+                    "application/problem+json",
+                    problem,
+                    "cooperative",
+                ),
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let request = read_http_request(&mut stream).await;
+                assert!(request.starts_with(&expected), "{request}");
+                assert!(
+                    request.ends_with(&format!(r#"{{"mode":"{mode}"}}"#)),
+                    "{request}"
+                );
+                let response = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: {kind}\r\ncontent-length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+
+        let accepted = client.close_channel(&id, CloseMode::Force).await.unwrap();
+        assert_eq!(
+            accepted,
+            CloseAccepted {
+                channel_id: id.clone(),
+                counterparty: "02".repeat(33),
+                requested_mode: CloseMode::Force,
+            }
+        );
+        let refused = client
+            .close_channel(&id, CloseMode::Cooperative)
+            .await
+            .unwrap_err();
+        assert!(refused.already_closing(), "{refused:?}");
         server.await.unwrap();
     }
 }

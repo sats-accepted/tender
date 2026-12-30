@@ -1,5 +1,9 @@
 [
   {
+    "data": "{\"channel_id\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"closing_type\":\"local_force\",\"path\":\"/channels\"}",
+    "event": "channel_closed"
+  },
+  {
     "data": "{\"path\":\"/invoices/1111111111111111111111111111111111111111111111111111111111111111\"}",
     "event": "invoice_expired"
   },

@@ -224,7 +224,11 @@ questions).
   floors), so nobody else can see the commitment and pay for it. It keeps trying
   while it runs, across restarts too, so a deposit made later gets the close
   out once it has confirmed, meets the replacement floor under the fee ceiling,
-  and the wallet has synced it (External evidence).
+  and the wallet has synced it (External evidence). While it waits, the balance
+  names the deposit it needs (spec 03, Closing the channel).
+- The user can close the channel, to leave the LSP or when the LSP does not
+  answer: cooperatively, or by force-close, which is refused on a store whose
+  freshness is not proven (spec 06, Closes the user asks for).
 
 ### One balance
 
@@ -394,6 +398,7 @@ daemon does not register a webhook.
 | LSP double-spends a zero-confirmation open | The new channel and the payment received through it disappear | The LSP. This is the trust the wallet places in it, and the reason it is placed in the LSP only |
 | LSP double-spends its input to a zero-confirmation splice, on purpose or because it reused a coin it had not reserved | The splice never confirms. The old funding output is still unspent, but the wallet's commitments on it were revoked by the updates made after the splice locked, so the channel can only be closed by the LSP or on a revoked state | The LSP can take the whole channel balance, not only what the splice added (inference from how splicing reuses commitment numbers, not traced in LDK's code) |
 | The wallet broadcasts a revoked state | Nothing. Only a buggy or malicious wallet does this, or one on a stale store (above) | The LSP claims the state's outputs with the revocation key. With no reserve the wallet's side of that state may be empty, so the wallet risks nothing by trying. This is the risk the LSP accepts for its clients. On a stale store that side can be the whole channel balance (above) |
+| The LSP and the VSS operator collude to stall a cooperative close on a rolled-back store | After two one-minute timer ticks the wallet force-closes on its own commitment, which is revoked (spec 06, Closes the user asks for) | The LSP can claim the whole channel balance |
 | RGS snapshot unavailable | Sends route on the last snapshot applied. On a cold start a send routes on the invoice's route hints alone, and one they do not reach is refused, naming the RGS server and why the sync failed (Routing) | Unaffected |
 | A store write stalls while the wallet stops | The stop waits. The event loop awaits an event's acknowledgement without blocking a thread, but ends only between events. LDK Node's `stop` still blocks, so the wallet runs it on a blocking thread | Unaffected |
 | Wallet state lost, seed kept | See Open questions | See Open questions |
@@ -1198,8 +1203,9 @@ checked on the date in External evidence.
   amount. The wallet makes no offers yet. Settled before it does, by a
   proportional cap in LDK Node beside the total, as jkczyz proposed in
   ldk-node#999.
-- **A close from a stale store.** Nothing holds back a close queued from a
-  rolled-back or restored store once the wallet has coins (Failure modes).
+- **A close from a stale store.** A force-close the user asks for is refused on
+  an unproven store, but nothing holds back a close LDK queues on its own from
+  a rolled-back or restored one once the wallet has coins (Failure modes).
   Settled, before mainnet, by whether the wallet pays for a close only from a
   store it can show is fresh (spec 06).
 - **Claiming a received payment without coins.** If the LSP goes silent

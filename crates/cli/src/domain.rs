@@ -8,14 +8,15 @@ use std::time::Duration;
 
 use tender_api::time::{NotRfc3339, parse_rfc3339};
 use tender_api::{
-    self as wire, EVENT_INVOICE_EXPIRED, EVENT_INVOICE_PAID, EVENT_INVOICE_PAYMENT_FAILED,
-    EVENT_LAGGED, EVENT_ONCHAIN_PAYMENT_BUMP_FAILED, EVENT_ONCHAIN_PAYMENT_CONFIRMED,
-    EVENT_ONCHAIN_PAYMENT_CONFIRMING, EVENT_ONCHAIN_PAYMENT_CONFLICTED,
-    EVENT_ONCHAIN_PAYMENT_FAILED, EVENT_PAYMENT_FAILED, EVENT_PAYMENT_SUCCEEDED, MsatString,
+    self as wire, EVENT_CHANNEL_CLOSED, EVENT_INVOICE_EXPIRED, EVENT_INVOICE_PAID,
+    EVENT_INVOICE_PAYMENT_FAILED, EVENT_LAGGED, EVENT_ONCHAIN_PAYMENT_BUMP_FAILED,
+    EVENT_ONCHAIN_PAYMENT_CONFIRMED, EVENT_ONCHAIN_PAYMENT_CONFIRMING,
+    EVENT_ONCHAIN_PAYMENT_CONFLICTED, EVENT_ONCHAIN_PAYMENT_FAILED, EVENT_PAYMENT_FAILED,
+    EVENT_PAYMENT_SUCCEEDED, MsatString,
 };
 use tender_core::activity::{ActivityId, ActivityIdError, SignedMsat};
-use tender_core::amount::Msat;
-use tender_core::balance::{PendingPart, SignedSplice};
+use tender_core::amount::{Msat, Sat};
+use tender_core::balance::{CloseFundingNeeded, PendingPart, SignedSplice};
 use tender_core::closing::Unlocks;
 use tender_core::fee_limit::MaxRoutingFee;
 use tender_core::fee_rate::{MaxSpliceInFeeRate, SatPerVb};
@@ -31,6 +32,8 @@ pub enum InvalidResponse {
     ActivityId(#[source] ActivityIdError),
     #[error("channel close {id} carries {field}, which its closing type and state rule out")]
     CloseFieldRuledOut { id: ActivityId, field: &'static str },
+    #[error("close_needs_coins.{field} is {amount}, not a whole number of satoshis")]
+    CloseFundingNotWholeSats { field: &'static str, amount: Msat },
     #[error("channel {channel_id} reports {confirmations} confirmations with no funding output")]
     ConfirmationsWithoutFunding {
         channel_id: String,
@@ -55,10 +58,14 @@ pub enum InvalidResponse {
         payment_hash: String,
         state: &'static str,
     },
+    #[error("event {kind} for {path} is missing its channel or closing type")]
+    EventMissingClose { kind: &'static str, path: String },
     #[error("event {kind} for {path} is missing its failure object")]
     EventMissingFailure { kind: &'static str, path: String },
     #[error("event {kind} for {path} carries an unexpected bump_id")]
     EventWithUnexpectedBumpId { kind: &'static str, path: String },
+    #[error("event {kind} for {path} carries an unexpected channel close")]
+    EventWithUnexpectedClose { kind: &'static str, path: String },
     #[error("event {kind} for {path} carries an unexpected failure")]
     EventWithUnexpectedFailure { kind: &'static str, path: String },
     #[error("event {kind} for {path} carries an unexpected held part")]
@@ -370,6 +377,24 @@ pub struct Balance {
     pub pending_parts: Vec<PendingPart<String>>,
     pub uncounted: bool,
     pub synced_at: Option<Duration>,
+    pub close_needs_coins: Option<CloseFundingNeeded>,
+}
+
+fn close_funding_from_wire(
+    need: wire::CloseFundingNeeded,
+) -> Result<CloseFundingNeeded, InvalidResponse> {
+    let sats = |field, MsatString(amount): MsatString| {
+        if amount.0.is_multiple_of(1_000) {
+            Ok(Sat(amount.0 / 1_000))
+        } else {
+            Err(InvalidResponse::CloseFundingNotWholeSats { field, amount })
+        }
+    };
+    Ok(CloseFundingNeeded {
+        min: sats("min_msat", need.min_msat)?,
+        recommended: sats("recommended_msat", need.recommended_msat)?,
+        unconfirmed: sats("unconfirmed_msat", need.unconfirmed_msat)?,
+    })
 }
 
 #[expect(clippy::too_many_lines, reason = "one arm per kind of part")]
@@ -525,6 +550,10 @@ impl TryFrom<wire::Balance> for Balance {
             pending_parts,
             uncounted: balance.uncounted,
             synced_at,
+            close_needs_coins: balance
+                .close_needs_coins
+                .map(close_funding_from_wire)
+                .transpose()?,
         })
     }
 }
@@ -1098,6 +1127,10 @@ impl TryFrom<wire::OnchainPayment> for OnchainPayment {
 /// A validated event from the daemon's SSE stream.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum StreamEvent {
+    ChannelClosed {
+        channel_id: Hex32,
+        closing_type: ClosingType,
+    },
     InvoiceExpired {
         path: String,
     },
@@ -1159,7 +1192,8 @@ pub enum EventError {
 fn is_known_event(kind: &str) -> bool {
     matches!(
         kind,
-        EVENT_INVOICE_EXPIRED
+        EVENT_CHANNEL_CLOSED
+            | EVENT_INVOICE_EXPIRED
             | EVENT_INVOICE_PAID
             | EVENT_INVOICE_PAYMENT_FAILED
             | EVENT_ONCHAIN_PAYMENT_BUMP_FAILED
@@ -1187,12 +1221,18 @@ fn only_failure(
             kind: name,
             path: changed.path,
         })
+    } else if changed.channel_id.is_some() || changed.closing_type.is_some() {
+        Err(InvalidResponse::EventWithUnexpectedClose {
+            kind: name,
+            path: changed.path,
+        })
     } else {
         Ok(changed)
     }
 }
 
 /// Parses and validates one SSE event into a domain [`StreamEvent`].
+#[expect(clippy::too_many_lines, reason = "one arm per event type")]
 pub fn parse_event(kind: &str, data: &str) -> Result<StreamEvent, EventError> {
     if kind == EVENT_LAGGED {
         let _: wire::Lagged = serde_json::from_str(data).map_err(|source| EventError::Json {
@@ -1237,6 +1277,21 @@ pub fn parse_event(kind: &str, data: &str) -> Result<StreamEvent, EventError> {
         Ok((changed.path, Failure::try_from(failure).map_err(invalid)?))
     };
     match kind {
+        EVENT_CHANNEL_CLOSED => {
+            let mut changed = changed;
+            let (channel, closing_type) = (changed.channel_id.take(), changed.closing_type.take());
+            let path = no_failure(EVENT_CHANNEL_CLOSED, changed)?;
+            let (Some(channel), Some(closing_type)) = (channel, closing_type) else {
+                return Err(invalid(InvalidResponse::EventMissingClose {
+                    kind: EVENT_CHANNEL_CLOSED,
+                    path,
+                }));
+            };
+            Ok(StreamEvent::ChannelClosed {
+                channel_id: Hex32::read("channel_id", channel).map_err(invalid)?,
+                closing_type: closing_type.into(),
+            })
+        }
         EVENT_INVOICE_EXPIRED => Ok(StreamEvent::InvoiceExpired {
             path: no_failure(EVENT_INVOICE_EXPIRED, changed)?,
         }),
@@ -1315,8 +1370,27 @@ impl fmt::Display for Cursor {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Hex32(String);
 
+#[derive(Debug, Eq, PartialEq, thiserror::Error)]
+#[error("{text:?} is not 64 lowercase hex digits")]
+pub struct NotHex32 {
+    text: String,
+}
+
+impl FromStr for Hex32 {
+    type Err = NotHex32;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match tender_api::hex::bytes32(text) {
+            None => Err(NotHex32 {
+                text: text.to_string(),
+            }),
+            Some(_) => Ok(Self(text.to_string())),
+        }
+    }
+}
+
 impl Hex32 {
-    fn read(field: &'static str, value: String) -> Result<Self, InvalidResponse> {
+    pub fn read(field: &'static str, value: String) -> Result<Self, InvalidResponse> {
         match tender_api::hex::bytes32(&value) {
             None => Err(InvalidResponse::NotHex32 { field, value }),
             Some(_) => Ok(Self(value)),
@@ -1362,6 +1436,52 @@ mirrored!(ActivityStatus = ActivityStatus {
     Pending => "pending",
     Settled => "settled",
 });
+mirrored!(ClosingType = ActivityClosingType {
+    Cooperative => "cooperative",
+    LocalForce => "local_force",
+    Other => "other",
+    RemoteForce => "remote_force",
+    Revoked => "revoked",
+});
+mirrored!(CloseMode = CloseMode {
+    Cooperative => "cooperative",
+    Force => "force",
+});
+
+impl From<CloseMode> for wire::CloseMode {
+    fn from(mode: CloseMode) -> Self {
+        match mode {
+            CloseMode::Cooperative => Self::Cooperative,
+            CloseMode::Force => Self::Force,
+        }
+    }
+}
+
+/// A close the daemon has started.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CloseAccepted {
+    pub channel_id: Hex32,
+    /// The node ID of the channel's other end; never empty.
+    pub counterparty: String,
+    pub requested_mode: CloseMode,
+}
+
+impl TryFrom<wire::CloseChannelResponse> for CloseAccepted {
+    type Error = InvalidResponse;
+
+    fn try_from(accepted: wire::CloseChannelResponse) -> Result<Self, Self::Error> {
+        if accepted.counterparty.is_empty() {
+            return Err(InvalidResponse::EmptyField {
+                field: "counterparty",
+            });
+        }
+        Ok(Self {
+            channel_id: Hex32::read("channel_id", accepted.channel_id)?,
+            counterparty: accepted.counterparty,
+            requested_mode: accepted.requested_mode.into(),
+        })
+    }
+}
 mirrored!(CloseState = ActivityCloseState {
     Closing => "closing",
     Settled => "settled",
@@ -1415,6 +1535,18 @@ pub enum Close {
 }
 
 impl Close {
+    pub fn closing_type(self) -> ClosingType {
+        match self {
+            Self::Cooperative { .. } => ClosingType::Cooperative,
+            Self::Forced { how, .. } => match how {
+                Forced::LocalForce => ClosingType::LocalForce,
+                Forced::Other => ClosingType::Other,
+                Forced::RemoteForce => ClosingType::RemoteForce,
+                Forced::Revoked => ClosingType::Revoked,
+            },
+        }
+    }
+
     fn read(
         id: ActivityId,
         closing_type: wire::ActivityClosingType,
@@ -3095,5 +3227,63 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn a_channel_closed_event_needs_its_channel_and_closing_type_and_only_it_may_carry_them() {
+        let id = "cc".repeat(32);
+        let data =
+            format!(r#"{{"path":"/channels","channel_id":"{id}","closing_type":"cooperative"}}"#);
+        assert_eq!(
+            parse_event("channel_closed", &data).unwrap(),
+            StreamEvent::ChannelClosed {
+                channel_id: id.parse().unwrap(),
+                closing_type: ClosingType::Cooperative,
+            }
+        );
+        let missing = parse_event("channel_closed", r#"{"path":"/channels"}"#);
+        assert!(matches!(
+            missing,
+            Err(EventError::Invalid {
+                source: InvalidResponse::EventMissingClose { .. },
+                ..
+            })
+        ));
+        let elsewhere = parse_event("invoice_paid", &data);
+        assert!(matches!(
+            elsewhere,
+            Err(EventError::Invalid {
+                source: InvalidResponse::EventWithUnexpectedClose { .. },
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_balances_close_deposit_is_read_in_whole_satoshis() {
+        let read = |min: &str| {
+            let raw: wire::Balance = serde_json::from_str(&format!(
+                r#"{{"spendable_msat":"0","pending_msat":"0","pending":[],"uncounted":false,
+                "close_needs_coins":{{"min_msat":"{min}","recommended_msat":"1200000",
+                "unconfirmed_msat":"0"}}}}"#
+            ))
+            .unwrap();
+            Balance::try_from(raw).map(|balance| balance.close_needs_coins)
+        };
+        assert_eq!(
+            read("546000"),
+            Ok(Some(CloseFundingNeeded {
+                min: Sat(546),
+                recommended: Sat(1_200),
+                unconfirmed: Sat(0),
+            }))
+        );
+        assert_eq!(
+            read("546001"),
+            Err(InvalidResponse::CloseFundingNotWholeSats {
+                field: "min_msat",
+                amount: Msat(546_001),
+            })
+        );
     }
 }

@@ -19,16 +19,18 @@ use clap::{Parser, Subcommand};
 use client::{Answer, Client, ClientError, EarlierOnchainSend, EarlierSend, Events};
 use domain::{
     ActivityEntry, ActivityItem, ActivityKind, ActivityPage, BumpId, Channel, ChannelState,
-    Checkpoint, Close, Commitments, CooperativeStage, Cursor, Failure, Forced, Funding, Invoice,
-    InvoiceItem, InvoicePage, InvoiceRequest, InvoiceState, ListedInvoice, OnchainAmount,
-    OnchainFeeRate, OnchainPayment, OnchainPaymentRequest, OnchainPaymentState, OnchainSendId,
-    Payment, PaymentHash, PaymentRequest, PaymentState, StreamEvent,
+    Checkpoint, Close, CloseAccepted, CloseMode, ClosingType, Commitments, CooperativeStage,
+    Cursor, Failure, Forced, Funding, Hex32, Invoice, InvoiceItem, InvoicePage, InvoiceRequest,
+    InvoiceState, ListedInvoice, OnchainAmount, OnchainFeeRate, OnchainPayment,
+    OnchainPaymentRequest, OnchainPaymentState, OnchainSendId, Payment, PaymentHash,
+    PaymentRequest, PaymentState, StreamEvent,
 };
 use tender_api::default_socket;
 use tender_api::time::rfc3339;
 use tender_core::amount::{Msat, Sat};
 use tender_core::balance::{
-    DEFAULT_MAX_AGE_SECS, Freshness, MaxAge, PendingPart, SignedSplice, freshness,
+    CloseFundingNeeded, DEFAULT_MAX_AGE_SECS, Freshness, MaxAge, PendingPart, SignedSplice,
+    freshness,
 };
 use tender_core::closing::Unlocks;
 use tender_core::fee_limit::MaxRoutingFee;
@@ -130,6 +132,21 @@ enum Command {
     },
     /// Print the node's channels, one per line
     Channels,
+    /// Close a channel, then follow it until it is closed
+    ///
+    /// A cooperative close needs the LSP online and returns the funds at once. A force-close
+    /// does not, but timelocks them and needs confirmed on-chain coins to pay its fee.
+    Close {
+        /// The channel's ID [default: the only channel]
+        #[arg(long, value_name = "ID")]
+        channel: Option<Hex32>,
+        /// Force-close without the LSP; needs --yes
+        #[arg(long)]
+        force: bool,
+        /// Confirm a force-close
+        #[arg(long)]
+        yes: bool,
+    },
     /// Print the node's ID
     Info,
     /// Print one page of invoices, newest first
@@ -256,6 +273,12 @@ enum CliError {
     #[error("reading the clock to age the balance: it is before the Unix epoch")]
     ClockBeforeEpoch(#[source] SystemTimeError),
     #[error(
+        "stopped following the close of channel {channel}; it goes on in tenderd. If the LSP \
+         stays offline, run `tender close --force --yes`. `tender channels` may still list the \
+         channel while the closing transaction confirms"
+    )]
+    CloseStopped { channel: Hex32 },
+    #[error(
         "another open on-chain send {existing_id} to the same address and amount may still confirm \
          at {path}; pass --send-anyway to pay again"
     )]
@@ -269,11 +292,17 @@ enum CliError {
     Entropy(#[source] getrandom::Error),
     #[error("invoice {path} expired unpaid")]
     Expired { path: String },
+    #[error("--force needs --yes: a force-close timelocks the funds")]
+    ForceWithoutYes,
     #[error("Ctrl-C while posting {request} to {path}; whatever the daemon began goes on there")]
     Interrupted {
         path: Cow<'static, str>,
         request: String,
     },
+    #[error("the wallet has {count} channels; name one with --channel")]
+    MultipleChannels { count: usize },
+    #[error("there is no channel to close")]
+    NoChannelToClose,
     #[error("the daemon gave no Location for the {what} it made")]
     NoLocation { what: &'static str },
     #[error("no --socket is given, nor the --network whose socket it defaults to")]
@@ -330,6 +359,8 @@ enum CliError {
     },
     #[error("the URI asks for {asked}, which conflicts with `all`")]
     UriAmountWithAll { asked: Sat },
+    #[error("--yes confirms only a force-close; pass it with --force")]
+    YesWithoutForce,
 }
 
 fn print(what: impl Into<String>, line: impl Display) -> Result<(), CliError> {
@@ -452,7 +483,8 @@ fn seen_invoice(event: StreamEvent, path: &str) -> Seen<Failure, InvoiceEnd> {
             failure,
         } if event_path == path => Seen::Aside(failure),
         StreamEvent::Lagged => Seen::Lagged,
-        StreamEvent::InvoiceExpired { .. }
+        StreamEvent::ChannelClosed { .. }
+        | StreamEvent::InvoiceExpired { .. }
         | StreamEvent::InvoicePaid { .. }
         | StreamEvent::InvoicePaymentFailed { .. }
         | StreamEvent::OnchainPaymentBumpFailed { .. }
@@ -477,7 +509,8 @@ fn seen_payment(event: StreamEvent, path: &str) -> Seen<Infallible, PaymentEnd> 
         {
             Seen::Ending
         }
-        StreamEvent::InvoiceExpired { .. }
+        StreamEvent::ChannelClosed { .. }
+        | StreamEvent::InvoiceExpired { .. }
         | StreamEvent::InvoicePaid { .. }
         | StreamEvent::InvoicePaymentFailed { .. }
         | StreamEvent::OnchainPaymentBumpFailed { .. }
@@ -500,7 +533,8 @@ fn seen_onchain_payment(event: StreamEvent, path: &str) -> Seen<Infallible, Onch
         | StreamEvent::OnchainPaymentFailed {
             path: event_path, ..
         } if event_path == path => Seen::Ending,
-        StreamEvent::InvoiceExpired { .. }
+        StreamEvent::ChannelClosed { .. }
+        | StreamEvent::InvoiceExpired { .. }
         | StreamEvent::InvoicePaid { .. }
         | StreamEvent::InvoicePaymentFailed { .. }
         | StreamEvent::OnchainPaymentBumpFailed { .. }
@@ -621,6 +655,220 @@ where
             return Ok(done);
         }
     }
+}
+
+fn close_mode(force: bool, yes: bool) -> Result<CloseMode, CliError> {
+    match (force, yes) {
+        (false, false) => Ok(CloseMode::Cooperative),
+        (false, true) => Err(CliError::YesWithoutForce),
+        (true, false) => Err(CliError::ForceWithoutYes),
+        (true, true) => Ok(CloseMode::Force),
+    }
+}
+
+/// The channel `tender close` means when none is named.
+fn sole_channel(channels: &[Channel]) -> Result<Hex32, Box<dyn Error>> {
+    match channels {
+        [] => Err(CliError::NoChannelToClose.into()),
+        [only] => Ok(Hex32::read("channel_id", only.id.clone())?),
+        many => Err(CliError::MultipleChannels { count: many.len() }.into()),
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum PostedClose {
+    Accepted(CloseAccepted),
+    AlreadyClosing,
+}
+
+/// An earlier run's cooperative close is followed rather than reported as a failure.
+fn posted_close(
+    mode: CloseMode,
+    answer: Result<CloseAccepted, ClientError>,
+) -> Result<PostedClose, ClientError> {
+    match answer {
+        Ok(accepted) => Ok(PostedClose::Accepted(accepted)),
+        Err(error) if mode == CloseMode::Cooperative && error.already_closing() => {
+            Ok(PostedClose::AlreadyClosing)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CloseEnd {
+    Closed(ClosingType),
+    /// The channel is gone and the activity feed's first page does not say how.
+    Gone,
+}
+
+fn seen_close(event: StreamEvent, channel: &Hex32) -> Seen<Infallible, CloseEnd> {
+    match event {
+        StreamEvent::ChannelClosed {
+            channel_id,
+            closing_type,
+        } if channel_id == *channel => Seen::Final(CloseEnd::Closed(closing_type)),
+        StreamEvent::Lagged => Seen::Lagged,
+        StreamEvent::ChannelClosed { .. }
+        | StreamEvent::InvoiceExpired { .. }
+        | StreamEvent::InvoicePaid { .. }
+        | StreamEvent::InvoicePaymentFailed { .. }
+        | StreamEvent::OnchainPaymentBumpFailed { .. }
+        | StreamEvent::OnchainPaymentConfirmed { .. }
+        | StreamEvent::OnchainPaymentConfirming { .. }
+        | StreamEvent::OnchainPaymentConflicted { .. }
+        | StreamEvent::OnchainPaymentFailed { .. }
+        | StreamEvent::Other
+        | StreamEvent::PaymentFailed { .. }
+        | StreamEvent::PaymentSucceeded { .. } => Seen::Other,
+    }
+}
+
+/// How the feed says `channel` closed.
+fn recorded_closing(items: &[ActivityItem], channel: &Hex32) -> Option<ClosingType> {
+    items.iter().find_map(|item| match item {
+        ActivityItem::Entry(entry) => match &entry.kind {
+            ActivityKind::ChannelClose {
+                channel_id, close, ..
+            } if channel_id == channel => Some(close.closing_type()),
+            _ => None,
+        },
+        ActivityItem::Problem { .. } => None,
+    })
+}
+
+/// `None` while the daemon still lists the channel.
+async fn closed_end(client: &Client, channel: &Hex32) -> Result<Option<CloseEnd>, ClientError> {
+    let id = channel.to_string();
+    if client
+        .channels()
+        .await?
+        .iter()
+        .any(|listed| listed.id == id)
+    {
+        return Ok(None);
+    }
+    let page = client.activity(None).await?;
+    Ok(Some(
+        recorded_closing(&page.entries, channel).map_or(CloseEnd::Gone, CloseEnd::Closed),
+    ))
+}
+
+/// Unlike [`follow`], the event's closing type ends it without a read, since a close that moved
+/// no money leaves the feed nothing to read.
+async fn follow_close<F>(
+    mut events: impl Stream,
+    channel: &Hex32,
+    read: impl Fn() -> F,
+) -> Result<CloseEnd, Box<dyn Error>>
+where
+    F: Future<Output = Result<Option<CloseEnd>, ClientError>>,
+{
+    loop {
+        match step(received(events.next().await, |event| {
+            seen_close(event, channel)
+        })?) {
+            Step::Aside(never) => match never {},
+            Step::Final(end) => return Ok(end),
+            Step::Read => {}
+            Step::Resubscribe { after } => {
+                if let Some(pause) = after {
+                    tokio::time::sleep(pause).await;
+                }
+                events.resubscribe().await?;
+            }
+            Step::Wait => continue,
+        }
+        if let Some(end) = waiting_out(&read).await? {
+            return Ok(end);
+        }
+    }
+}
+
+fn described_close_end(channel: &Hex32, end: CloseEnd) -> String {
+    match end {
+        CloseEnd::Closed(ClosingType::Cooperative) => {
+            format!("channel {channel} closed cooperatively")
+        }
+        CloseEnd::Closed(ClosingType::LocalForce) => {
+            format!("channel {channel} force-closed (funds are timelocked)")
+        }
+        CloseEnd::Closed(
+            how @ (ClosingType::Other | ClosingType::RemoteForce | ClosingType::Revoked),
+        ) => format!("channel {channel} closed: {how}"),
+        CloseEnd::Gone => format!("channel {channel} is closed; `tender activity` says how"),
+    }
+}
+
+async fn close(
+    client: &Client,
+    channel: Option<Hex32>,
+    mode: CloseMode,
+) -> Result<(), Box<dyn Error>> {
+    let mut interrupts = interrupts();
+    let cancelled = CliError::Cancelled {
+        path: Cow::Borrowed("/channels"),
+    };
+    // Subscribed before the close is asked for, so `channel_closed` is not missed.
+    let (events, channel) = unless_interrupted(&mut interrupts, cancelled, async {
+        let events = client.events().await?;
+        let channel = match channel {
+            Some(channel) => channel,
+            None => sole_channel(&client.channels().await?)?,
+        };
+        Ok((events, channel))
+    })
+    .await?;
+    let path = format!("/channels/{channel}/close");
+    let interrupted = CliError::Interrupted {
+        path: Cow::Owned(path),
+        request: match mode {
+            CloseMode::Cooperative => "a cooperative close".to_string(),
+            CloseMode::Force => "a force-close".to_string(),
+        },
+    };
+    let posted = unless_interrupted(&mut interrupts, interrupted, async {
+        Ok(posted_close(
+            mode,
+            client.close_channel(&channel, mode).await,
+        )?)
+    })
+    .await?;
+    match posted {
+        PostedClose::Accepted(CloseAccepted {
+            channel_id,
+            counterparty,
+            requested_mode: CloseMode::Cooperative,
+        }) => eprintln!(
+            "closing channel {channel_id} with {counterparty} cooperatively; Ctrl-C stops \
+             waiting, not the close"
+        ),
+        PostedClose::Accepted(CloseAccepted {
+            channel_id,
+            counterparty,
+            requested_mode: CloseMode::Force,
+        }) => eprintln!(
+            "force-closing channel {channel_id} with {counterparty}; its funds stay timelocked \
+             until the delay passes"
+        ),
+        PostedClose::AlreadyClosing => eprintln!(
+            "channel {channel} is already closing; following until closed (if the LSP does not \
+             return, run `tender close --force --yes`)"
+        ),
+    }
+    let stopped = CliError::CloseStopped {
+        channel: channel.clone(),
+    };
+    let end = unless_interrupted(
+        &mut interrupts,
+        stopped,
+        follow_close(Subscribed { client, events }, &channel, || {
+            closed_end(client, &channel)
+        }),
+    )
+    .await?;
+    print("the close", described_close_end(&channel, end))?;
+    balance(client, MaxAge(Duration::from_secs(DEFAULT_MAX_AGE_SECS))).await
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -1117,7 +1365,8 @@ fn seen_bump(event: StreamEvent, path: &str, expected: Option<&BumpId>) -> BumpE
         {
             BumpEvent::Changed
         }
-        StreamEvent::InvoiceExpired { .. }
+        StreamEvent::ChannelClosed { .. }
+        | StreamEvent::InvoiceExpired { .. }
         | StreamEvent::InvoicePaid { .. }
         | StreamEvent::InvoicePaymentFailed { .. }
         | StreamEvent::OnchainPaymentBumpFailed { .. }
@@ -1608,6 +1857,30 @@ fn described_pending(part: &PendingPart<String>) -> String {
     }
 }
 
+/// What the user must do for a close that waits for coins.
+fn described_close_need(need: CloseFundingNeeded) -> String {
+    let CloseFundingNeeded {
+        min,
+        recommended,
+        unconfirmed,
+    } = need;
+    if need.covered_by_unconfirmed() {
+        return format!(
+            "a close is waiting for your unconfirmed deposit of {unconfirmed} to confirm before \
+             it broadcasts"
+        );
+    }
+    let arriving = if unconfirmed.0 == 0 {
+        String::new()
+    } else {
+        format!("; {unconfirmed} is unconfirmed so far")
+    };
+    format!(
+        "a close needs confirmed on-chain coins to broadcast: deposit at least {min} \
+         ({recommended} recommended) to an address from `tender address`{arriving}"
+    )
+}
+
 fn or_unknown(value: Option<impl Display>) -> String {
     value.map_or_else(|| "unknown".to_string(), |value| value.to_string())
 }
@@ -1855,6 +2128,9 @@ async fn balance(client: &Client, max_age: MaxAge) -> Result<(), Box<dyn Error>>
             format!("  {}", described_pending(part)),
         )?;
     }
+    if let Some(need) = balance.close_needs_coins {
+        print("the close deposit", described_close_need(need))?;
+    }
     if balance.uncounted {
         eprintln!(
             "warning: some funds of a closing or closed channel, a send in flight that is not \
@@ -1904,6 +2180,11 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
                 .into_iter()
                 .try_for_each(|line| print("the channels", line))?;
         }
+        Command::Close {
+            channel,
+            force,
+            yes,
+        } => close(&client, channel, close_mode(force, yes)?).await?,
         Command::Info => {
             let node = client.node().await?;
             print("the node ID", node.id())?;
@@ -3476,5 +3757,166 @@ mod tests {
                 assert_eq!(parse(refused).unwrap_err().kind(), kind, "{refused:?}");
             }
         }
+    }
+
+    fn channel(byte: &str) -> Hex32 {
+        byte.repeat(32).parse().unwrap()
+    }
+
+    fn listed_channel(byte: &str) -> Channel {
+        Channel {
+            id: byte.repeat(32),
+            counterparty: "02".repeat(33),
+            state: ChannelState::Usable,
+            capacity: Msat(1_000),
+            spendable: Msat(0),
+            receivable: Msat(0),
+            funding: None,
+            zero_conf: None,
+            commitments: None,
+        }
+    }
+
+    fn closed_event(byte: &str, closing_type: &str) -> StreamEvent {
+        let data = json!({
+            "path": "/channels", "channel_id": byte.repeat(32), "closing_type": closing_type,
+        });
+        parse_event("channel_closed", &data.to_string()).unwrap()
+    }
+
+    #[test]
+    fn a_force_close_needs_both_force_and_yes() {
+        assert_eq!(close_mode(false, false).ok(), Some(CloseMode::Cooperative));
+        assert_eq!(close_mode(true, true).ok(), Some(CloseMode::Force));
+        assert!(matches!(
+            close_mode(true, false),
+            Err(CliError::ForceWithoutYes)
+        ));
+        assert!(matches!(
+            close_mode(false, true),
+            Err(CliError::YesWithoutForce)
+        ));
+    }
+
+    #[test]
+    fn close_parses_its_channel_and_flags_and_refuses_a_malformed_id() {
+        let id = "ab".repeat(32);
+        let parsed = Cli::try_parse_from(["tender", "close", "--channel", &id, "--force", "--yes"]);
+        assert!(matches!(
+            parsed.map(|cli| cli.command),
+            Ok(Command::Close {
+                channel: Some(ref given),
+                force: true,
+                yes: true,
+            }) if given.to_string() == id
+        ));
+        assert!(Cli::try_parse_from(["tender", "close", "--channel", "ab"]).is_err());
+    }
+
+    #[test]
+    fn close_without_a_channel_takes_the_only_one() {
+        let sole = sole_channel(&[listed_channel("ab")]).unwrap();
+        assert_eq!(sole, channel("ab"));
+        let none = sole_channel(&[]).unwrap_err();
+        assert!(matches!(
+            none.downcast_ref(),
+            Some(CliError::NoChannelToClose)
+        ));
+        let two = sole_channel(&[listed_channel("ab"), listed_channel("cd")]).unwrap_err();
+        assert!(matches!(
+            two.downcast_ref(),
+            Some(CliError::MultipleChannels { count: 2 })
+        ));
+    }
+
+    #[test]
+    fn only_a_cooperative_close_resumes_one_already_closing() {
+        let already = || {
+            Err(conflict(
+                "/problems/channel-already-closing",
+                &Value::Null,
+                None,
+            ))
+        };
+        assert!(matches!(
+            posted_close(CloseMode::Cooperative, already()),
+            Ok(PostedClose::AlreadyClosing)
+        ));
+        assert!(posted_close(CloseMode::Force, already()).is_err());
+        let refused = Err(conflict("/problems/splice-unlocked", &Value::Null, None));
+        assert!(posted_close(CloseMode::Cooperative, refused).is_err());
+    }
+
+    /// Follows the close of `0xcc..`, the feed reading as `read`.
+    async fn followed(
+        events: Vec<StreamEvent>,
+        read: Option<CloseEnd>,
+    ) -> Result<CloseEnd, Box<dyn Error>> {
+        follow_close(Sent(events.into_iter()), &channel("cc"), || {
+            std::future::ready(Ok(read))
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_close_ends_as_its_event_says_even_when_the_cooperative_one_escalated() {
+        let end = followed(vec![closed_event("cc", "local_force")], None).await;
+        assert_eq!(end.unwrap(), CloseEnd::Closed(ClosingType::LocalForce));
+    }
+
+    #[tokio::test]
+    async fn another_channels_close_does_not_end_a_follow() {
+        let end = followed(vec![closed_event("dd", "cooperative")], None).await;
+        assert!(end.unwrap_err().downcast_ref::<ClientError>().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_follower_that_lagged_reads_whether_the_channel_is_gone() {
+        let lagged = parse_event("lagged", r#"{"missed":1}"#).unwrap();
+        let end = followed(vec![lagged], Some(CloseEnd::Gone)).await;
+        assert_eq!(end.unwrap(), CloseEnd::Gone);
+    }
+
+    #[test]
+    fn a_close_says_how_it_ended() {
+        let id = channel("cc");
+        let said = |end| described_close_end(&id, end);
+        assert_eq!(
+            said(CloseEnd::Closed(ClosingType::Cooperative)),
+            format!("channel {id} closed cooperatively")
+        );
+        assert_eq!(
+            said(CloseEnd::Closed(ClosingType::LocalForce)),
+            format!("channel {id} force-closed (funds are timelocked)")
+        );
+        assert_eq!(
+            said(CloseEnd::Closed(ClosingType::RemoteForce)),
+            format!("channel {id} closed: remote_force")
+        );
+    }
+
+    #[test]
+    fn a_waiting_close_names_the_deposit_it_needs() {
+        let need = |unconfirmed| CloseFundingNeeded {
+            min: Sat(546),
+            recommended: Sat(1_200),
+            unconfirmed: Sat(unconfirmed),
+        };
+        assert_eq!(
+            described_close_need(need(0)),
+            "a close needs confirmed on-chain coins to broadcast: deposit at least 546 sat \
+             (1200 sat recommended) to an address from `tender address`"
+        );
+        assert_eq!(
+            described_close_need(need(545)),
+            "a close needs confirmed on-chain coins to broadcast: deposit at least 546 sat \
+             (1200 sat recommended) to an address from `tender address`; 545 sat is unconfirmed \
+             so far"
+        );
+        assert_eq!(
+            described_close_need(need(546)),
+            "a close is waiting for your unconfirmed deposit of 546 sat to confirm before it \
+             broadcasts"
+        );
     }
 }

@@ -79,9 +79,9 @@ A store that you pass to `Wallet::start_with_store` must keep [spec 04's
 contract](specs/04-store.md#contract-for-a-hosts-own-kvstore) for a host's own
 store. Item 1 comes first: one exclusive writer session, so that no earlier
 instance's write or delete can still commit once the wallet starts. A
-`VssStore` meets that item only once [spec 05](specs/05-vss-lease.md)'s lease
-fences other clients of its store ID. The lease does not do that yet. Until it
-does, run one instance per store ID.
+`VssStore` meets that item with [spec 05](specs/05-vss-lease.md)'s lease, which
+needs a `vss-server` that implements it. An empty store opens only with
+`VssStartMode::InitializeEmpty`.
 
 Cargo reads `[patch]` only from the root of the workspace that it builds. The
 app's root `Cargo.toml` therefore needs every `[patch.crates-io]` entry in this

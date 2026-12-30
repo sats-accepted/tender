@@ -37,6 +37,54 @@ use tender_node::{
     ldk_network, receive_qr,
 };
 
+#[cfg(feature = "storage-vss")]
+mod vss {
+    use tender_node::{
+        FreshnessCell, FreshnessCellError, FreshnessCellState, FreshnessHandoffState,
+        FreshnessMark, FreshnessStartMode, LeasePolicy, PersistentDeviceId, StoreIdentity,
+        VssLeaseLost, VssStartMode, VssStoreBuildError,
+    };
+
+    struct Cell;
+
+    impl FreshnessCell for Cell {
+        fn read(
+            &self,
+            _: &StoreIdentity,
+        ) -> Result<Option<FreshnessCellState>, FreshnessCellError> {
+            Ok(Some(FreshnessCellState {
+                handoff: FreshnessHandoffState::Active,
+                mark: FreshnessMark {
+                    lease_epoch: 1,
+                    freshness_seq: 1,
+                    lineage_hash: [0; 32],
+                },
+            }))
+        }
+
+        fn write(
+            &self,
+            _: &StoreIdentity,
+            _: &FreshnessCellState,
+        ) -> Result<(), FreshnessCellError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_host_can_name_the_lease_and_freshness_types() {
+        let id = StoreIdentity::derive("https://vss.invalid", "store");
+        assert!(matches!(Cell.read(&id), Ok(Some(_))));
+        let _ = (
+            FreshnessStartMode::ResetCell,
+            LeasePolicy::DeviceId(PersistentDeviceId([0; 32])),
+            VssLeaseLost { lease_epoch: 1 },
+            VssStartMode::ForceTakeover { expected_epoch: 0 },
+            VssStoreBuildError::MissingFreshnessManifest,
+        );
+    }
+}
+
 async fn list_invoices(
     wallet: &Wallet,
     cursor: Option<InvoiceCursor>,
@@ -317,7 +365,8 @@ fn match_activity_error(error: &ActivityPageError) -> Option<ActivityPageNext<'_
         | ActivityPageError::InvalidCursor { .. }
         | ActivityPageError::Kv { .. }
         | ActivityPageError::List { .. }
-        | ActivityPageError::Shutdown { .. } => {}
+        | ActivityPageError::Shutdown { .. }
+        | ActivityPageError::Task { .. } => {}
     }
     let _: ErrorKind = error.kind();
     error.next()

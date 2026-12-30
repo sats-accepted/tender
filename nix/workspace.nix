@@ -175,7 +175,15 @@ let
   extraFeatures = {
     "crates/api" = [ "openapi" ];
     "crates/daemon" = [ "fault-injection" ];
-    "crates/node" = [ "fault-injection" ];
+    "crates/node" = [
+      "fault-injection"
+      "storage-vss"
+    ];
+  };
+
+  # The features a member's tests run with besides its defaults.
+  testFeatures = {
+    "crates/node" = [ "storage-vss" ];
   };
 
   # A deps derivation and a chain of member artifacts per cargo profile: the binaries ship
@@ -292,7 +300,9 @@ let
         ) (closure [ dir ] ++ closure (devDeps dir));
         nativeBuildInputs = tscOf (closure [ dir ] ++ closure (devDeps dir));
         doInstallCargoArtifacts = false;
-        cargoExtraArgs = "--locked -p ${pnameOf dir}";
+        cargoExtraArgs =
+          "--locked -p ${pnameOf dir}"
+          + lib.concatMapStrings (f: " --features ${f}") (testFeatures.${dir} or [ ]);
       }
     );
 

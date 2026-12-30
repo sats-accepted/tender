@@ -40,6 +40,6 @@ tender-workspace-hack.workspace = true
 
 [dev-dependencies]
 # The same LDK Node as tender-node's, to build invoices in tests.
-ldk-node = { git = "https://github.com/amackillop/ldk-node", rev = "b89878f084a0acc12fb0edc0cf0bae8173e56283", default-features = false, features = ["aws-lc-rs", "chain-esplora", "storage-sqlite-bundled"] }
+ldk-node = { git = "https://github.com/amackillop/ldk-node", rev = "596e1da7e2eb008557dc28752140934f2d92c15f", default-features = false, features = ["aws-lc-rs", "chain-esplora", "storage-sqlite-bundled"] }
 tokio = { version = "1", default-features = false, features = ["macros", "rt"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }

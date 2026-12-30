@@ -37,6 +37,7 @@ use crate::kv::{
 
 pub(crate) const ACTIVITY_RECORD_VERSION: u8 = 1;
 const SCAN_READ_CONCURRENCY: usize = 8;
+const PAGE_READ_CONCURRENCY: usize = 8;
 
 /// Binary tag field whose byte value failed validation while decoding an activity record.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -236,14 +237,23 @@ pub enum ActivityPageError {
         #[source]
         source: tokio::task::JoinError,
     },
+    #[error("reading activity entries: a read task did not finish")]
+    Task {
+        next: Option<ActivityCursor>,
+        #[source]
+        source: tokio::task::JoinError,
+    },
 }
 
 impl ActivityPageError {
+    #[expect(clippy::match_same_arms, reason = "arms keep the variants' order")]
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::CorruptMeta { .. } | Self::Kv { .. } | Self::List { .. } => ErrorKind::Internal,
             Self::InvalidCursor { .. } => ErrorKind::Rule,
             Self::Shutdown { .. } => ErrorKind::Transient,
+            Self::Task { source, .. } if source.is_cancelled() => ErrorKind::Transient,
+            Self::Task { .. } => ErrorKind::Internal,
         }
     }
 
@@ -254,7 +264,8 @@ impl ActivityPageError {
             Self::InvalidCursor { .. } | Self::List { .. } => None,
             Self::CorruptMeta { next, .. }
             | Self::Kv { next, .. }
-            | Self::Shutdown { next, .. } => Some(
+            | Self::Shutdown { next, .. }
+            | Self::Task { next, .. } => Some(
                 next.as_ref()
                     .map_or(ActivityPageNext::LastPage, ActivityPageNext::Cursor),
             ),
@@ -2062,6 +2073,7 @@ impl ActivityStore {
     pub(crate) async fn read_page(
         &self,
         cursor: Option<ActivityCursor>,
+        runtime: &Handle,
     ) -> Result<ActivityPage<ActivityPageEntry>, ActivityPageError> {
         let page_token = match cursor.as_ref() {
             None => None,
@@ -2123,14 +2135,8 @@ impl ActivityStore {
             Err(MetaReadError::Kv(source)) => return Err(ActivityPageError::Kv { next, source }),
         };
 
-        let mut entries = Vec::with_capacity(response.keys.len());
-        for key in response.keys {
-            if let Some(entry) =
-                read_page_entry(&self.kv, key, &meta.pending_delete, next.as_ref()).await?
-            {
-                entries.push(entry);
-            }
-        }
+        let entries =
+            read_page_entries(&self.kv, &response.keys, &meta, next.as_ref(), runtime).await?;
         let checkpoint = if next.is_none() { meta.summary() } else { None };
         Ok(ActivityPage {
             entries,
@@ -2566,6 +2572,47 @@ async fn read_existing_entry(
     }
 }
 
+/// The entries of `keys` in their order, and the error of the first key that has one.
+async fn read_page_entries(
+    kv: &KvStore,
+    keys: &[String],
+    meta: &ActivityMeta,
+    next: Option<&ActivityCursor>,
+    runtime: &Handle,
+) -> Result<Vec<ActivityPageEntry>, ActivityPageError> {
+    let pending_delete = Arc::new(meta.pending_delete.clone());
+    let mut entries = Vec::with_capacity(keys.len());
+    // Fixed chunks: VSS answers a connection's requests in turn, so a sliding window would hold a
+    // monitor write behind the whole page.
+    for chunk in keys.chunks(PAGE_READ_CONCURRENCY) {
+        let mut set = JoinSet::new();
+        for (offset, key) in chunk.iter().cloned().enumerate() {
+            let kv = kv.clone();
+            let pending_delete = Arc::clone(&pending_delete);
+            let next = next.cloned();
+            set.spawn_on(
+                async move {
+                    let read = read_page_entry(&kv, key, &pending_delete, next.as_ref()).await;
+                    (offset, read)
+                },
+                runtime,
+            );
+        }
+        let mut reads = Vec::with_capacity(chunk.len());
+        while let Some(joined) = set.join_next().await {
+            reads.push(joined.map_err(|source| ActivityPageError::Task {
+                next: next.cloned(),
+                source,
+            })?);
+        }
+        reads.sort_unstable_by_key(|(offset, _)| *offset);
+        for (_, read) in reads {
+            entries.extend(read?);
+        }
+    }
+    Ok(entries)
+}
+
 async fn read_page_entry(
     kv: &KvStore,
     key: String,
@@ -2894,6 +2941,11 @@ async fn scan_one_key(kv: &KvStore, key: &str) -> Result<ScannedKey, ActivitySto
 #[cfg(test)]
 mod tests {
     use std::future::Future;
+    use std::time::Duration;
+
+    use ldk_node::lightning::util::persist::{
+        KVStore, KVStoreSync, PaginatedKVStore, PaginatedKVStoreSync, PaginatedListResponse,
+    };
 
     use tender_core::activity::accounting_residual;
 
@@ -2941,6 +2993,152 @@ mod tests {
             .build()
             .unwrap()
             .block_on(future)
+    }
+
+    /// A store whose activity reads overlap and end out of order, counting how many run at once.
+    #[derive(Default)]
+    struct OverlappingReads {
+        memory: std::sync::Arc<crate::kv::Memory>,
+        running: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        most_running: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        started: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        finished: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl KVStore for OverlappingReads {
+        fn read(
+            &self,
+            primary: &str,
+            secondary: &str,
+            key: &str,
+        ) -> impl Future<Output = Result<Vec<u8>, io::Error>> + 'static + Send {
+            let read = KVStoreSync::read(&*self.memory, primary, secondary, key);
+            let counts = (secondary == ACTIVITY_SECONDARY).then(|| {
+                (
+                    self.running.clone(),
+                    self.most_running.clone(),
+                    self.started.clone(),
+                    self.finished.clone(),
+                )
+            });
+            async move {
+                if let Some((running, most_running, started, finished)) = counts {
+                    most_running
+                        .fetch_max(running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    let nth = started.fetch_add(1, Ordering::SeqCst);
+                    let done = finished.load(Ordering::SeqCst);
+                    assert!(
+                        done >= nth / 8 * 8,
+                        "read {nth} began after only {done} ended"
+                    );
+                    tokio::time::sleep(Duration::from_millis(40 - 2 * (nth as u64 % 8))).await;
+                    running.fetch_sub(1, Ordering::SeqCst);
+                    finished.fetch_add(1, Ordering::SeqCst);
+                }
+                read
+            }
+        }
+
+        fn write(
+            &self,
+            primary: &str,
+            secondary: &str,
+            key: &str,
+            buf: Vec<u8>,
+        ) -> impl Future<Output = Result<(), io::Error>> + 'static + Send {
+            std::future::ready(KVStoreSync::write(
+                &*self.memory,
+                primary,
+                secondary,
+                key,
+                buf,
+            ))
+        }
+
+        fn remove(
+            &self,
+            primary: &str,
+            secondary: &str,
+            key: &str,
+            lazy: bool,
+        ) -> impl Future<Output = Result<(), io::Error>> + 'static + Send {
+            std::future::ready(KVStoreSync::remove(
+                &*self.memory,
+                primary,
+                secondary,
+                key,
+                lazy,
+            ))
+        }
+
+        fn list(
+            &self,
+            primary: &str,
+            secondary: &str,
+        ) -> impl Future<Output = Result<Vec<String>, io::Error>> + 'static + Send {
+            std::future::ready(KVStoreSync::list(&*self.memory, primary, secondary))
+        }
+    }
+
+    /// Lists every key in one page, newest first.
+    impl PaginatedKVStore for OverlappingReads {
+        fn list_paginated(
+            &self,
+            primary: &str,
+            secondary: &str,
+            mut token: Option<PageToken>,
+        ) -> impl Future<Output = Result<PaginatedListResponse, io::Error>> + 'static + Send
+        {
+            let mut keys = Vec::new();
+            let listed = loop {
+                let page =
+                    PaginatedKVStoreSync::list_paginated(&*self.memory, primary, secondary, token);
+                match page {
+                    Ok(page) => {
+                        keys.extend(page.keys);
+                        token = page.next_page_token;
+                        if token.is_none() {
+                            break Ok(PaginatedListResponse {
+                                keys,
+                                next_page_token: None,
+                            });
+                        }
+                    }
+                    Err(error) => break Err(error),
+                }
+            };
+            std::future::ready(listed)
+        }
+    }
+
+    #[test]
+    fn a_page_is_read_eight_entries_at_a_time_and_kept_in_the_listed_order() {
+        let store = OverlappingReads::default();
+        let most_running = store.most_running.clone();
+        let (started, finished) = (store.started.clone(), store.finished.clone());
+        let (_, kv) = crate::kv::SharedStore::pair(store);
+        block_on(async {
+            let activity = ActivityStore::new(kv);
+            for seq in 1..=20 {
+                activity.upsert_entry(lr_entry(seq, 1_000)).await.unwrap();
+            }
+            for counter in [&most_running, &started, &finished] {
+                counter.store(0, Ordering::SeqCst);
+            }
+            let page = activity.read_page(None, &Handle::current()).await.unwrap();
+            let listed: Vec<ActivityEntry> = page
+                .entries
+                .into_iter()
+                .map(|entry| match entry {
+                    ActivityPageEntry::Entry(entry) => entry,
+                    problem @ ActivityPageEntry::Problem { .. } => panic!("{problem:?}"),
+                })
+                .collect();
+            let newest_first: Vec<ActivityEntry> =
+                (1..=20).rev().map(|seq| lr_entry(seq, 1_000)).collect();
+            assert_eq!(listed, newest_first);
+            assert_eq!(most_running.load(Ordering::SeqCst), 8);
+        });
     }
 
     #[test]
@@ -4081,7 +4279,7 @@ mod tests {
                 entered_race.notified().await;
 
                 // read_page serves directly from SQLite while scan is paused.
-                let page = store.read_page(None).await.unwrap();
+                let page = store.read_page(None, &Handle::current()).await.unwrap();
                 assert_eq!(page.entries.len(), 50);
                 assert!(page.next.is_some());
                 assert!(page.checkpoint.is_none());
@@ -4199,7 +4397,7 @@ mod tests {
                     unreadable_key.clone(),
                 ));
 
-                let page = store.read_page(None).await.unwrap();
+                let page = store.read_page(None, &Handle::current()).await.unwrap();
                 assert!(page.next.is_none());
                 assert_eq!(
                     page.checkpoint.unwrap().opening_balance,
@@ -4256,7 +4454,7 @@ mod tests {
                     good1.id().to_string(),
                 ));
                 assert!(matches!(
-                    store.read_page(None).await,
+                    store.read_page(None, &Handle::current()).await,
                     Err(ActivityPageError::Kv { next: None, .. })
                 ));
             });
@@ -4578,7 +4776,7 @@ mod tests {
                         if matches!(*err, CorruptMetaError::Decode(ActivityDecodeError::UnsupportedVersion { found: 9, known: 1 }))
                 ));
                 assert!(matches!(
-                    store.read_page(None).await,
+                    store.read_page(None, &Handle::current()).await,
                     Err(ActivityPageError::CorruptMeta { next: None, source })
                         if matches!(*source, CorruptMetaError::Decode(_))
                 ));
@@ -4621,7 +4819,7 @@ mod tests {
                         if matches!(*err, CorruptMetaError::UnreadableValue(_))
                 ));
                 assert!(matches!(
-                    store_inv.read_page(None).await,
+                    store_inv.read_page(None, &Handle::current()).await,
                     Err(ActivityPageError::CorruptMeta { next: None, source })
                         if matches!(*source, CorruptMetaError::UnreadableValue(_))
                 ));

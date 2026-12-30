@@ -674,13 +674,15 @@ checked on the date in External evidence.
 ### LDK and rust-lightning
 
 - **Current fork pins** (`github.com/amackillop/rust-lightning`, branch
-  `wallet-0.3`, based on upstream v0.3.0-rc5; checked 2026-12-29): wallet pins
-  `750a731ba`, LSP (via LDK Server `3c4a656` / LDK Node `8902f23`) pins
+  `wallet-0.3`, based on upstream v0.3.0-rc5; checked 2026-12-30): wallet pins
+  `79ba40fef`, LSP (via LDK Server `3c4a656` / LDK Node `8902f23`) pins
   `8653ce2e1`. Wallet-only additions above `8653ce2e1` change no feature bits
   or wire messages: `ChannelManager::has_pending_inbound_payment`,
   `InboundHTLCStateDetails::AwaitingCommitmentToRemoveFulfill` (fork variant
   253), `UnilateralClose`/`Claim` broadcast tag fixes,
-  `ChannelMonitor::{has_payment_preimage, open_bump_claims}`, and four
+  `ChannelMonitor::{has_payment_preimage, open_bump_claims}`, the nonlinear
+  success probability computed in `f32` (`lightning/src/routing/scoring.rs`;
+  penalties can differ slightly from upstream's `f64`), and four
   `OutputSweeper`
   commits from upstream PR #5181 (retaining a broadcast sweep until a
   replacement meets LDK's fee rule, plus the fork's fee-bump adjustment;
@@ -881,14 +883,23 @@ checked on the date in External evidence.
 - **Current fork pins** (`github.com/amackillop/ldk-node` and
   `github.com/amackillop/ldk-server`, both branch `wallet-0.3`; checked
   2026-12-30):
-  - **Wallet LDK Node (`b89878f`, on rust-lightning `750a731ba`)**: based on
+  - **Wallet LDK Node (`596e1da`, on rust-lightning `79ba40fef`)**: based on
     upstream main past `09dc294` plus `ldk-node#1231` (v0.3.0-rc5),
     `ldk-node#1050` (serialised `EventQueue`), and optional `aws-lc-rs` rustls
     provider (`23d1c3b`, spec 01). Carries wallet-only patches
-    detailed in specs 01, 03, 04 and 05 and listed in Open questions (Leaving
+    detailed in specs 01, 03, 04, 05 and 06 and listed in Open questions (Leaving
     the forks): Esplora response limits and raw walk; `sqlite-thin` WAL +
     `FULL` durability (`BuildError::KVStoreDurabilityModeUnsupported`, spec
-    04); single-step `VssStore` lazy removals (spec 05); `PaymentReceiveFailed`
+    04); single-step `VssStore` lazy removals, the `VssStore`
+    lease (`LeasePolicy`, `VssStartMode`, `VssLeaseLost`,
+    `VssStore::release_if_quiescent`, spec 05), conditional per-key versions,
+    the `vss_freshness_manifest` and `FreshnessCell` (spec 06), the VSS
+    variants of `BuildError`, `Node::stop_with_quiescence` and
+    `Node::quiescent_for_lease_release`, waiting at stop for monitor writes
+    instead of cancelling them, applying RGS snapshots on a blocking
+    thread, and writing node metrics only for a first-set timestamp or a new
+    announcement or pathfinding-scores time (so `Node::status` can report
+    older sync times after a restart); `PaymentReceiveFailed`
     (variant 255; checked 2026-12-30: the failure reason stays in memory until
     the event is queued, `src/event.rs:1165-1166, 2984-3006`, so the event reports
     `Other` after a restart and for later parts of a refused multi-part payment,
@@ -1142,6 +1153,15 @@ checked on the date in External evidence.
 
 ### Other forks and dependencies
 
+- **`vss-client-ng`** (`github.com/amackillop/vss-client`, branch `wallet-0.6`
+  `acfc061a` on 0.6.0, pinned by LDK Node; checked 2026-12-30): adds the four
+  lease RPCs and the `lease_epoch` and `key_seq` fields, caps response bodies
+  at 16 MiB by default, and depends on the `bitreq` fork below.
+- **`bitreq`** (`github.com/amackillop/corepc`, branch `keep-alive-0.3.8`
+  `a3c8aa8` on 0.3.8; checked 2026-12-30): HTTP/1.1 connection reuse with a
+  5 s idle limit, and a separate cap on error response bodies. LDK Node and
+  `vss-client-ng` both name it `rev = "a3c8aa8"`; Cargo builds a second
+  `bitreq` for another spelling of the same commit.
 - **`bitcoin-payment-instructions`**
   (`github.com/amackillop/bitcoin-payment-instructions`, branch `wallet-0.3`
   `50562a8` on Forgejo `main` `9761188` / 0.9.0-rc1; checked 2026-12-21):
@@ -1221,10 +1241,10 @@ checked on the date in External evidence.
   commitment feerate would bring back the disagreement this spec rejects.
   Settled by an LDK Node hook that refuses an inbound channel by type, or a
   check once the channel exists and what the wallet does on a mismatch.
-- **Leaving the forks.** The wallet runs the fork's LDK Node `b89878f` on
-  rust-lightning `750a731ba` and the LSP its `8902f23` on rust-lightning
+- **Leaving the forks.** The wallet runs the fork's LDK Node `596e1da` on
+  rust-lightning `79ba40fef` and the LSP its `8902f23` on rust-lightning
   `8653ce2e1` (both on branch `wallet-0.3`), through LDK Server `3c4a656`. The
-  wallet also takes esplora-client, bdk_esplora and
+  wallet also takes esplora-client, bdk_esplora, bitreq, vss-client-ng and
   bitcoin-payment-instructions from forks (External evidence). Settled when
   the upstream projects take the following:
   - Upstream rust-lightning takes `ChannelManager::has_pending_inbound_payment`,
@@ -1296,6 +1316,9 @@ checked on the date in External evidence.
     TLV 5), broadcast-time `self_role` provenance facts, `min_confirmations`
     on direct sends, and `EsploraSyncConfig`'s response limits and raw walk
     (once esplora-client and bdk_esplora take theirs).
+  - Upstream rust-lightning takes the `f32` success probability, upstream LDK
+    Node, `vss-client` and `vss-server` take specs 05 and 06's patches, and
+    upstream `corepc` takes the `bitreq` changes.
   - Upstream LDK Server pins a revision with all of it and reads those
     settings.
   - Migration: either end's move needs its event queue drained first (variants

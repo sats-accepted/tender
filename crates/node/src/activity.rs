@@ -2894,13 +2894,14 @@ async fn read_activity_page<F, Fut>(
     activity: &ActivityStore,
     kv: &KvStore,
     cursor: Option<ActivityCursor>,
+    runtime: &Handle,
     fetch: F,
 ) -> Result<ActivityPage<ActivityPageEntry>, ActivityPageError>
 where
     F: FnOnce(Vec<ActivityEntry>, Vec<(OnchainSendId, SendQuery)>) -> Fut,
     Fut: Future<Output = Result<(NodeEventSnapshot, BTreeMap<OnchainSendId, SendView>), JoinError>>,
 {
-    let mut page = activity.read_page(cursor).await?;
+    let mut page = activity.read_page(cursor, runtime).await?;
     let any_live = page.entries.iter().any(|item| match item {
         ActivityPageEntry::Entry(entry) => !entry.finalized,
         ActivityPageEntry::Problem { .. } => false,
@@ -2960,19 +2961,26 @@ impl Wallet {
         &self,
         cursor: Option<ActivityCursor>,
     ) -> Result<ActivityPage<ActivityPageEntry>, ActivityPageError> {
-        read_activity_page(&self.activity, &self.kv, cursor, |entries, queries| {
-            self.blocking(move |node| {
-                let snapshot = snapshot_for_page(node, &entries);
-                let send_views = queries
-                    .into_iter()
-                    .filter_map(|(id, query)| {
-                        let view = send_view_on_node(node, id, query).ok()?;
-                        Some((id, view))
-                    })
-                    .collect();
-                (snapshot, send_views)
-            })
-        })
+        let runtime = &self.runtime;
+        read_activity_page(
+            &self.activity,
+            &self.kv,
+            cursor,
+            runtime,
+            |entries, queries| {
+                self.blocking(move |node| {
+                    let snapshot = snapshot_for_page(node, &entries);
+                    let send_views = queries
+                        .into_iter()
+                        .filter_map(|(id, query)| {
+                            let view = send_view_on_node(node, id, query).ok()?;
+                            Some((id, view))
+                        })
+                        .collect();
+                    (snapshot, send_views)
+                })
+            },
+        )
         .await
     }
 }
@@ -4963,11 +4971,12 @@ mod tests {
             assert_eq!(source.tx_status_calls.get(), 0);
             assert_eq!(source.payment_record_calls.get(), 0);
 
-            let page = read_activity_page(&activity, &kv, None, |entries, _| {
-                std::future::ready(Ok((snapshot_for_page(&source, &entries), BTreeMap::new())))
-            })
-            .await
-            .unwrap();
+            let page =
+                read_activity_page(&activity, &kv, None, &Handle::current(), |entries, _| {
+                    std::future::ready(Ok((snapshot_for_page(&source, &entries), BTreeMap::new())))
+                })
+                .await
+                .unwrap();
             assert_eq!(page.entries.len(), 2);
             let live_on_page = page
                 .entries

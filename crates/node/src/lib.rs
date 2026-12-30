@@ -64,6 +64,12 @@ use ldk_node::config::{
     EsploraTxSource,
 };
 pub use ldk_node::entropy::NodeEntropy;
+#[cfg(feature = "storage-vss")]
+pub use ldk_node::io::vss_store::{
+    FreshnessCell, FreshnessCellError, FreshnessCellState, FreshnessHandoffState, FreshnessMark,
+    FreshnessStartMode, LeasePolicy, PersistentDeviceId, StoreIdentity, VssLeaseLost, VssStartMode,
+    VssStoreBuildError,
+};
 pub use ldk_node::lightning::ln::channelmanager::PaymentId;
 pub use ldk_node::lightning::ln::msgs::{DecodeError, SocketAddress, SocketAddressParseError};
 pub use ldk_node::lightning::ln::types::ChannelId;
@@ -946,9 +952,9 @@ impl Wallet {
     /// `store` must keep spec 04's contract for a host's own store. Item 1: it is one exclusive
     /// writer session from the build until this wallet is retired for good, and every write or
     /// delete from an earlier instance, its handles and detached work included, is visible or can
-    /// never commit. A `VssStore` meets that only once spec 05's lease fences other clients of
-    /// its store ID, which it does not yet. After a write or remove reports an error or is
-    /// abandoned, what it serves before the next build reads it must be what survives a crash.
+    /// never commit. A `VssStore` meets that with spec 05's lease, which [`Self::stop`] leaves
+    /// held. After a write or remove reports an error or is abandoned, what it serves before the
+    /// next build reads it must be what survives a crash.
     ///
     /// `fail_stop` is called once if a write to the node's payment store or to the wallet's lock
     /// records has an unknown outcome: the node then refuses every send with

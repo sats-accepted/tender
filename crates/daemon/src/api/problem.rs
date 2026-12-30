@@ -1172,6 +1172,7 @@ impl From<ActivityEntryError> for Problem {
 }
 
 impl From<ActivityPageError> for Problem {
+    #[expect(clippy::match_same_arms, reason = "arms keep the variants' order")]
     fn from(error: ActivityPageError) -> Self {
         let kind = error.kind();
         let problem = match &error {
@@ -1185,6 +1186,12 @@ impl From<ActivityPageError> for Problem {
             }
             ActivityPageError::Shutdown { .. } => {
                 Self::wallet(WalletProblem::Stopping, kind, &error)
+            }
+            ActivityPageError::Task { source, .. } if source.is_cancelled() => {
+                Self::wallet(WalletProblem::Stopping, kind, &error)
+            }
+            ActivityPageError::Task { .. } => {
+                Self::wallet(WalletProblem::ActivityUnreadable, kind, &error)
             }
         };
         match error.next() {
@@ -1756,6 +1763,17 @@ mod tests {
             let task = tokio::spawn(std::future::pending::<()>());
             task.abort();
             task.await.unwrap_err()
+        })
+    }
+
+    fn panicked() -> tokio::task::JoinError {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            tokio::spawn(async { panic!("a read task's panic") })
+                .await
+                .unwrap_err()
         })
     }
 
@@ -3480,6 +3498,20 @@ mod tests {
                     source: Box::new(tender_node::CorruptMetaError::Decode(
                         tender_node::ActivityDecodeError::Empty
                     )),
+                }),
+                (500, unreadable.clone(), expected.clone())
+            );
+            assert_eq!(
+                read(ActivityPageError::Task {
+                    next: next.clone(),
+                    source: cancelled(),
+                }),
+                (503, "/problems/stopping".to_string(), expected.clone())
+            );
+            assert_eq!(
+                read(ActivityPageError::Task {
+                    next: next.clone(),
+                    source: panicked(),
                 }),
                 (500, unreadable.clone(), expected.clone())
             );

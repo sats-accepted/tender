@@ -325,6 +325,7 @@ async fn bench_http_endpoints(
         network: Network::Regtest,
         esplora_url: esplora_url.parse().unwrap(),
         esplora_limits: tender_node::EsploraLimits::default(),
+        lightning_sync_interval: None,
         onchain_sync_interval: None,
         log: tender_node::LogSink::default(),
         lsp: Lsp {

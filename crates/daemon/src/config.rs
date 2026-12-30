@@ -11,9 +11,10 @@ use tender_core::amount::{Msat, Ppm};
 use tender_core::fee_limit::{MaxLiquidityFee, MaxRoutingFee};
 use tender_core::network::Network;
 use tender_node::{
-    DataDir, EsploraLimits, EsploraUrl, LogSink, Lsp, MaxCloseFeeRate, MaxOnchainSendFeeRate,
-    MaxSpliceInFeeRate, MaxSpliceInFeeShare, NetworkDir, NetworkGraphCapacity, OnchainSyncInterval,
-    PublicKey, RgsUrl, Settings, SocketAddress, StuckSendAfter, ToSelfDelay,
+    DataDir, EsploraLimits, EsploraUrl, LightningSyncInterval, LogSink, Lsp, MaxCloseFeeRate,
+    MaxOnchainSendFeeRate, MaxSpliceInFeeRate, MaxSpliceInFeeShare, NetworkDir,
+    NetworkGraphCapacity, OnchainSyncInterval, PublicKey, RgsUrl, Settings, SocketAddress,
+    StuckSendAfter, ToSelfDelay,
 };
 
 use crate::socket::{SocketPath, SocketPathError};
@@ -174,6 +175,9 @@ pub struct Config {
     /// Seconds a send may be in flight before the balance shows it as `outgoing` [default: 60]
     #[arg(long, env = "TENDER_STUCK_SEND_AFTER_SECS")]
     stuck_send_after_secs: Option<u64>,
+    /// Seconds between background syncs of the Lightning wallet, at least 10 [default: LDK Node's 30]
+    #[arg(long, env = "TENDER_LIGHTNING_SYNC_INTERVAL_SECS")]
+    lightning_sync_interval_secs: Option<LightningSyncInterval>,
     /// Seconds between background syncs of the on-chain wallet, at least 10 [default: LDK Node's 80]
     #[arg(long, env = "TENDER_ONCHAIN_SYNC_INTERVAL_SECS")]
     onchain_sync_interval_secs: Option<OnchainSyncInterval>,
@@ -234,6 +238,7 @@ impl Config {
                 network: self.network,
                 esplora_url: self.esplora_url,
                 esplora_limits: EsploraLimits::default(),
+                lightning_sync_interval: self.lightning_sync_interval_secs,
                 onchain_sync_interval: self.onchain_sync_interval_secs,
                 log: LogSink::default(),
                 lsp: Lsp {
@@ -337,6 +342,7 @@ mod tests {
             "--stuck-send-after-secs=90",
             "--graph-capacity-nodes=1000",
             "--graph-capacity-channels=4000",
+            "--lightning-sync-interval-secs=11",
             "--onchain-sync-interval-secs=10",
         ])
         .daemon(None)
@@ -348,6 +354,7 @@ mod tests {
                 network: Network::Regtest,
                 esplora_url: "http://127.0.0.1:3002".parse().unwrap(),
                 esplora_limits: EsploraLimits::default(),
+                lightning_sync_interval: Some(LightningSyncInterval::new(11).unwrap()),
                 onchain_sync_interval: Some(OnchainSyncInterval::new(10).unwrap()),
                 log: LogSink::default(),
                 lsp: Lsp {
@@ -430,6 +437,60 @@ mod tests {
                 .to_string()
                 .contains("below LDK Node's 10 s minimum")
         );
+    }
+
+    fn lightning_sync_interval(flags: &[&str]) -> Result<Option<u64>, ErrorKind> {
+        let mut args = required();
+        args.extend(flags.iter().map(ToString::to_string));
+        args.push("--socket=/run/tenderd.sock".to_string());
+        let config = parsed(&args.iter().map(String::as_str).collect::<Vec<_>>())
+            .map_err(|error| error.kind())?;
+        let settings = config.daemon(None).unwrap().settings;
+        Ok(settings
+            .lightning_sync_interval
+            .map(LightningSyncInterval::secs))
+    }
+
+    #[test]
+    #[ignore = "run by printed_under in a process of its own"]
+    fn print_lightning_sync_interval() {
+        use std::io::Write;
+
+        let flags = std::env::var(CHILD_FLAGS).unwrap_or_default();
+        let flags: Vec<&str> = flags.split_whitespace().collect();
+        let interval = lightning_sync_interval(&flags);
+        writeln!(std::io::stdout(), "lightning sync: {interval:?}").unwrap();
+    }
+
+    #[test]
+    fn lightning_sync_interval_defaults_to_none_and_refuses_values_below_ldk_nodes_minimum() {
+        assert_eq!(lightning_sync_interval(&[]), Ok(None));
+        assert_eq!(
+            lightning_sync_interval(&["--lightning-sync-interval-secs=10"]),
+            Ok(Some(10))
+        );
+        assert_eq!(
+            lightning_sync_interval(&["--lightning-sync-interval-secs=9"]),
+            Err(ErrorKind::ValueValidation)
+        );
+    }
+
+    #[test]
+    fn the_lightning_sync_interval_variable_is_read_and_a_flag_overrides_it() {
+        let under = |value, flags| {
+            printed_under(
+                "print_lightning_sync_interval",
+                "lightning sync: ",
+                &[(LIGHTNING_VAR, value)],
+                flags,
+            )
+        };
+        assert_eq!(under("15", ""), "Ok(Some(15))");
+        assert_eq!(
+            under("15", "--lightning-sync-interval-secs=20"),
+            "Ok(Some(20))"
+        );
+        assert_eq!(under("9", ""), "Err(ValueValidation)");
     }
 
     #[test]
@@ -671,6 +732,7 @@ mod tests {
     const LIMIT_VAR: &str = "TENDER_MAX_CLOSE_FEE_RATE_SAT_PER_VB";
     const ALLOW_VAR: &str = "TENDER_ALLOW_CLOSE_FEE_ABOVE_LIMIT";
     const CHILD_FLAGS: &str = "TENDERD_TEST_FLAGS";
+    const LIGHTNING_VAR: &str = "TENDER_LIGHTNING_SYNC_INTERVAL_SECS";
 
     fn close_fee_settings(flags: &[&str]) -> Result<(String, bool), ErrorKind> {
         let mut args = required();
@@ -696,14 +758,19 @@ mod tests {
         writeln!(std::io::stdout(), "close fee: {settings:?}").unwrap();
     }
 
-    /// `close_fee_settings` as a process with `vars` set reads it, since setting a variable in this
-    /// one needs `unsafe`.
     fn close_fee_settings_under(vars: &[(&str, &str)], flags: &str) -> String {
+        printed_under("print_close_fee_settings", "close fee: ", vars, flags)
+    }
+
+    /// What `printer` writes after `label` in a process with `vars` set, since setting a variable
+    /// in this one needs `unsafe`.
+    fn printed_under(printer: &str, label: &str, vars: &[(&str, &str)], flags: &str) -> String {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "config::tests::print_close_fee_settings"])
+            .args(["--exact", &format!("config::tests::{printer}")])
             .args(["--ignored", "--nocapture"])
             .env_remove(LIMIT_VAR)
             .env_remove(ALLOW_VAR)
+            .env_remove(LIGHTNING_VAR)
             .envs(vars.iter().copied())
             .env(CHILD_FLAGS, flags)
             .output()
@@ -714,7 +781,7 @@ mod tests {
             output.status.success(),
             "child failed: stdout={stdout:?} stderr={stderr:?}"
         );
-        let (_, shown) = stdout.split_once("close fee: ").expect(&stdout);
+        let (_, shown) = stdout.split_once(label).expect(&stdout);
         shown.lines().next().unwrap().to_string()
     }
 

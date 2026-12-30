@@ -492,6 +492,7 @@ mod tests {
                 network: tender_core::network::Network::Regtest,
                 esplora_url: "http://127.0.0.1:1".parse().unwrap(),
                 esplora_limits: tender_node::EsploraLimits::default(),
+                lightning_sync_interval: None,
                 onchain_sync_interval: None,
                 log: tender_node::LogSink::default(),
                 lsp: tender_node::Lsp {

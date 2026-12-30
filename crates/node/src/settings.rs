@@ -24,6 +24,14 @@ pub enum SettingsError {
     EsploraSyncConcurrency { requests: u32, min: u32, max: u32 },
     #[error("the Esplora URL {url} is not http:// or https://, a host, an optional port and path")]
     EsploraUrl { url: String },
+    #[error("parsing Lightning sync interval {value:?}")]
+    LightningSyncInterval {
+        value: String,
+        #[source]
+        source: ParseIntError,
+    },
+    #[error("the Lightning sync interval of {secs} s is below LDK Node's 10 s minimum")]
+    LightningSyncIntervalTooShort { secs: u64 },
     #[error("the log file path {path:?} names no file")]
     LogFilePath { path: String },
     #[error("the Esplora non-history response cap of {bytes} B is below the {min} B floor")]
@@ -485,6 +493,52 @@ impl fmt::Display for LogSink {
     }
 }
 
+/// How often LDK Node's background loop syncs the Lightning wallet, in seconds: at least 10 s
+/// (LDK Node's `WALLET_SYNC_INTERVAL_MINIMUM_SECS`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LightningSyncInterval(u64);
+
+impl LightningSyncInterval {
+    /// LDK Node's `WALLET_SYNC_INTERVAL_MINIMUM_SECS`, below which it clamps.
+    pub const MIN_SECS: u64 = 10;
+
+    /// # Errors
+    ///
+    /// Returns [`SettingsError::LightningSyncIntervalTooShort`] when `secs` is below
+    /// [`Self::MIN_SECS`].
+    pub const fn new(secs: u64) -> Result<Self, SettingsError> {
+        if secs < Self::MIN_SECS {
+            Err(SettingsError::LightningSyncIntervalTooShort { secs })
+        } else {
+            Ok(Self(secs))
+        }
+    }
+
+    pub const fn secs(self) -> u64 {
+        self.0
+    }
+}
+
+impl FromStr for LightningSyncInterval {
+    type Err = SettingsError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let secs = value
+            .parse::<u64>()
+            .map_err(|source| SettingsError::LightningSyncInterval {
+                value: value.to_string(),
+                source,
+            })?;
+        Self::new(secs)
+    }
+}
+
+impl fmt::Display for LightningSyncInterval {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} s", self.0)
+    }
+}
+
 /// How often LDK Node's background loop syncs the on-chain wallet, in seconds: at least 10 s
 /// (LDK Node's `WALLET_SYNC_INTERVAL_MINIMUM_SECS`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -537,6 +591,8 @@ pub struct Settings {
     pub network: Network,
     pub esplora_url: EsploraUrl,
     pub esplora_limits: EsploraLimits,
+    /// LDK Node's 30 s when `None` (spec 01, Start).
+    pub lightning_sync_interval: Option<LightningSyncInterval>,
     /// LDK Node's 80 s when `None` (spec 01, Start).
     pub onchain_sync_interval: Option<OnchainSyncInterval>,
     pub log: LogSink,
@@ -573,6 +629,9 @@ impl fmt::Display for Settings {
         if self.esplora_limits != EsploraLimits::default() {
             write!(f, ", Esplora limits ({})", self.esplora_limits)?;
         }
+        self.lightning_sync_interval.map_or(Ok(()), |interval| {
+            write!(f, ", Lightning sync every {interval}")
+        })?;
         self.onchain_sync_interval.map_or(Ok(()), |interval| {
             write!(f, ", on-chain sync every {interval}")
         })?;
@@ -800,6 +859,7 @@ mod tests {
                 4_194_304,
             )
             .unwrap(),
+            lightning_sync_interval: None,
             onchain_sync_interval: None,
             log: LogSink::default(),
             lsp: Lsp {
@@ -830,6 +890,7 @@ mod tests {
             "{shown}"
         );
         assert!(!shown.contains("logs to"), "{shown}");
+        assert!(!shown.contains("Lightning sync"), "{shown}");
         assert!(!shown.contains("on-chain sync"), "{shown}");
         assert!(!shown.contains("to_self_delay"), "{shown}");
         assert!(!shown.contains("max splice-in fee rate"), "{shown}");
@@ -839,6 +900,7 @@ mod tests {
         assert!(!shown.contains("max activity entries"), "{shown}");
         assert!(!shown.contains("sends stuck"), "{shown}");
         let with_facade = Settings {
+            lightning_sync_interval: Some(LightningSyncInterval::new(11).unwrap()),
             onchain_sync_interval: Some(OnchainSyncInterval::new(10).unwrap()),
             log: LogSink::Facade,
             our_to_self_delay: ToSelfDelay::new(288).unwrap(),
@@ -853,7 +915,7 @@ mod tests {
         };
         assert!(
             with_facade.to_string().contains(
-                ", on-chain sync every 10 s, logs to log facade, to_self_delay 288 blocks, at most"
+                ", Lightning sync every 11 s, on-chain sync every 10 s, logs to log facade, to_self_delay 288 blocks, at most"
             ),
             "{with_facade}"
         );
@@ -866,6 +928,33 @@ mod tests {
             ),
             "{with_facade}"
         );
+    }
+
+    #[test]
+    fn lightning_sync_interval_requires_at_least_ldk_nodes_minimum() {
+        for secs in [10, 30, 600] {
+            let interval = LightningSyncInterval::new(secs).unwrap();
+            assert_eq!(interval.secs(), secs);
+            assert_eq!(
+                secs.to_string().parse::<LightningSyncInterval>(),
+                Ok(interval)
+            );
+            assert_eq!(interval.to_string(), format!("{secs} s"));
+        }
+        for secs in [0, 1, 9] {
+            let expected = Err(SettingsError::LightningSyncIntervalTooShort { secs });
+            assert_eq!(LightningSyncInterval::new(secs), expected);
+            assert_eq!(secs.to_string().parse::<LightningSyncInterval>(), expected);
+        }
+        for bad in ["", "abc", "-10", "10s", "18446744073709551616"] {
+            assert_eq!(
+                bad.parse::<LightningSyncInterval>(),
+                Err(SettingsError::LightningSyncInterval {
+                    value: bad.to_string(),
+                    source: bad.parse::<u64>().unwrap_err(),
+                })
+            );
+        }
     }
 
     #[test]

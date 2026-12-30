@@ -1779,6 +1779,7 @@ fn embedded_settings(
         network: tender_node::Network::Regtest,
         esplora_url: format!("http://{}", project.port("esplora", 3002)?).parse()?,
         esplora_limits: EsploraLimits::default(),
+        lightning_sync_interval: None,
         onchain_sync_interval: None,
         log: LogSink::File {
             path: Some(format!("{}.node.log", data_dir.display()).parse()?),

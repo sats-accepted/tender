@@ -94,9 +94,9 @@ pub use pay::{
 };
 pub use receive::{Receivable, ReceiveError};
 pub use settings::{
-    DataDir, EsploraLimits, EsploraSyncConcurrency, EsploraUrl, LogFilePath, LogSink, Lsp,
-    NetworkDir, NetworkGraphCapacity, OnchainSyncInterval, RgsTimeout, RgsUrl, Settings,
-    SettingsError, TxPrevoutBudget,
+    DataDir, EsploraLimits, EsploraSyncConcurrency, EsploraUrl, LightningSyncInterval, LogFilePath,
+    LogSink, Lsp, NetworkDir, NetworkGraphCapacity, OnchainSyncInterval, RgsTimeout, RgsUrl,
+    Settings, SettingsError, TxPrevoutBudget,
 };
 use slot::SpliceSlot;
 use splice_in::{SpliceInConfig, SpliceInEvent, SpliceInStoreError};
@@ -357,17 +357,25 @@ fn close_bump_config(settings: &Settings) -> CloseBumpConfig {
 /// wherever the bound gives a payer no way to stop the sync.
 fn esplora_sync_config(
     limits: EsploraLimits,
+    lightning_sync_interval: Option<LightningSyncInterval>,
     onchain_sync_interval: Option<OnchainSyncInterval>,
 ) -> EsploraSyncConfig {
     const MIB: u32 = 1024 * 1024;
     let default = EsploraSyncConfig::default();
     let background_sync_config =
-        onchain_sync_interval.map_or(default.background_sync_config, |interval| {
-            Some(BackgroundSyncConfig {
-                onchain_wallet_sync_interval_secs: interval.secs(),
-                ..BackgroundSyncConfig::default()
-            })
-        });
+        default
+            .background_sync_config
+            .map(|background| BackgroundSyncConfig {
+                lightning_wallet_sync_interval_secs: lightning_sync_interval.map_or(
+                    background.lightning_wallet_sync_interval_secs,
+                    LightningSyncInterval::secs,
+                ),
+                onchain_wallet_sync_interval_secs: onchain_sync_interval.map_or(
+                    background.onchain_wallet_sync_interval_secs,
+                    OnchainSyncInterval::secs,
+                ),
+                ..background
+            });
     EsploraSyncConfig {
         background_sync_config,
         onchain_wallet_tx_source: EsploraTxSource::Raw,
@@ -688,6 +696,7 @@ fn build_and_start<S: PaginatedKVStore + Send + Sync + 'static>(
             settings.esplora_url.to_string(),
             Some(esplora_sync_config(
                 settings.esplora_limits,
+                settings.lightning_sync_interval,
                 settings.onchain_sync_interval,
             )),
         )
@@ -1213,6 +1222,7 @@ mod tests {
             network: Network::Regtest,
             esplora_url: "http://127.0.0.1:3002".parse().unwrap(),
             esplora_limits: EsploraLimits::default(),
+            lightning_sync_interval: None,
             onchain_sync_interval: None,
             log: LogSink::default(),
             lsp: Lsp {
@@ -1314,7 +1324,7 @@ mod tests {
 
     #[test]
     fn the_on_chain_sync_takes_transactions_raw_under_bounds_no_payer_can_stop_it_with() {
-        let config = esplora_sync_config(EsploraLimits::default(), None);
+        let config = esplora_sync_config(EsploraLimits::default(), None, None);
         assert_eq!(config.onchain_wallet_tx_source, EsploraTxSource::Raw);
         assert_eq!(config.onchain_wallet_sync_concurrency, 4);
         assert_eq!(
@@ -1351,12 +1361,17 @@ mod tests {
         .unwrap()
         .with_max_response_bytes(1_048_576)
         .unwrap();
-        let config = esplora_sync_config(limits, Some(OnchainSyncInterval::new(10).unwrap()));
+        let config = esplora_sync_config(
+            limits,
+            Some(LightningSyncInterval::new(11).unwrap()),
+            Some(OnchainSyncInterval::new(10).unwrap()),
+        );
         assert_eq!(config.onchain_wallet_tx_source, EsploraTxSource::Raw);
         assert_eq!(config.onchain_wallet_sync_concurrency, 1);
         assert_eq!(
             config.background_sync_config,
             Some(BackgroundSyncConfig {
+                lightning_wallet_sync_interval_secs: 11,
                 onchain_wallet_sync_interval_secs: 10,
                 ..BackgroundSyncConfig::default()
             })
@@ -1372,6 +1387,24 @@ mod tests {
                 max_history_page_prevout_bytes: Some(4_194_304),
             }
         );
+    }
+
+    #[test]
+    fn each_sync_interval_leaves_the_other_wallets_default() {
+        let intervals = |lightning, onchain| {
+            esplora_sync_config(EsploraLimits::default(), lightning, onchain)
+                .background_sync_config
+                .map(|background| {
+                    (
+                        background.lightning_wallet_sync_interval_secs,
+                        background.onchain_wallet_sync_interval_secs,
+                    )
+                })
+        };
+        let lightning = LightningSyncInterval::new(11).unwrap();
+        let onchain = OnchainSyncInterval::new(12).unwrap();
+        assert_eq!(intervals(Some(lightning), None), Some((11, 80)));
+        assert_eq!(intervals(None, Some(onchain)), Some((30, 12)));
     }
 
     /// BIP39's first English test vector, entropy 0x00 x 16.

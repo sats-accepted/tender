@@ -33,6 +33,7 @@ pub(super) fn with_router(name: &str, test: impl AsyncFnOnce(&Router)) {
         network: Network::Regtest,
         esplora_url: esplora.url().parse().unwrap(),
         esplora_limits: EsploraLimits::default(),
+        lightning_sync_interval: None,
         onchain_sync_interval: None,
         log: LogSink::default(),
         lsp: Lsp {

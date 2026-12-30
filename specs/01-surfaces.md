@@ -951,8 +951,9 @@ detection.
   a bound, then is refused (spec 00, Failure modes).
 - A balance is read from the running node. Its chain view is kept current by
   LDK Node's background sync, not by the read (External evidence). The
-  library's settings let a host override the on-chain wallet's background sync
-  interval (default LDK Node's 80 s, at least LDK Node's 10 s minimum; External
+  library's settings let a host override the background sync interval of the
+  Lightning wallet (default LDK Node's 30 s) and of the on-chain wallet
+  (default LDK Node's 80 s), each at least LDK Node's 10 s minimum (External
   evidence).
 - The library also reports a snapshot of the node's runtime state for
   surfaces that display diagnostics: whether the node is running, whether
@@ -1034,10 +1035,10 @@ does not need any of them (spec 02, Recovery from the mnemonic alone).
 
 The daemon's configuration names the network, the store backend (SQLite or VSS,
 spec 04), its data dir, and the VSS endpoint when using VSS, the chain source,
-the LSP, overrides of LDK's room for a new network graph, of the on-chain
-wallet's sync interval and of the defaults of the liquidity-fee, routing-fee
-and on-chain fee-rate limits, of the close fee-rate limit and its exception,
-and of the splice-in fee share, and the API socket's path. It comes from flags,
+the LSP, overrides of LDK's room for a new network graph, of the Lightning and
+on-chain wallets' sync intervals and of the defaults of the liquidity-fee,
+routing-fee and on-chain fee-rate limits, of the close fee-rate limit and its
+exception, and of the splice-in fee share, and the API socket's path. It comes from flags,
 and an environment variable can set each one instead. The daemon does not read
 a configuration file. A service manager can set flags or variables, and each
 value parses into the library's own type.
@@ -1180,7 +1181,9 @@ freshness are in spec 06, External evidence.
   `BackgroundSyncConfig::default()` (Lightning every 30 s, on-chain every 80 s:
   `src/config.rs:30-31, 768-777` at `7baa665`, checked 2026-12-14; clamped to
   at least 10 s: `src/config.rs:30, 203, 721-729, 893-905` and
-  `src/chain/mod.rs:455-457` at `cc477bc`, checked 2026-12-18). At `7baa665`
+  `src/chain/mod.rs:455-457` at `cc477bc`, checked 2026-12-18; the Lightning
+  interval's clamp: `src/chain/mod.rs:473-475` at `b108638`, checked
+  2026-12-30). At `7baa665`
   (checked 2026-12-14), `Node::start` blocks on fee-rate update,
   zero-fee-commitment support check, and Lightning wallet sync
   (`initialize_wallets`, `src/chain/mod.rs:338-383`, called at

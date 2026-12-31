@@ -14,12 +14,20 @@ if [[ ! -f $file || ! -r $file ]]; then
   exit 1
 fi
 
+# Non-interactive -m/-F commits export GIT_EDITOR=: (githooks(5)) and keep '#' and scissors lines.
+strip_comments=true
+if [[ ${GIT_EDITOR-} == : ]]; then
+  strip_comments=false
+fi
+
 scissors='# ------------------------ >8 ------------------------'
 lines=()
 while IFS= read -r line || [[ -n $line ]]; do
   line=${line%"${line##*[![:space:]]}"}
-  [[ $line != "$scissors" ]] || break
-  [[ $line != '#'* ]] || continue
+  if [[ $strip_comments == true ]]; then
+    [[ $line != "$scissors" ]] || break
+    [[ $line != '#'* ]] || continue
+  fi
   # git's cleanup drops leading blank lines, so the subject is the first non-blank one.
   [[ -n $line || ${#lines[@]} -gt 0 ]] || continue
   lines+=("$line")
@@ -47,7 +55,7 @@ case $subject in
     if [[ $subject =~ ^[a-z] ]]; then
       violations+=("subject line starts with a lowercase letter")
     fi
-    prefix_re='^[A-Za-z0-9_,/-]+(\([^)]+\))?!?:[[:space:]]'
+    prefix_re='^[A-Za-z0-9_.][A-Za-z0-9_./,-]*(\([^)]+\))?!?:[[:space:]]'
     if [[ $subject =~ $prefix_re ]]; then
       violations+=("subject line uses a prefix before ':'")
     fi
@@ -62,11 +70,11 @@ if [[ $message == *$'\xe2\x80\x94'* ]]; then
   violations+=("message contains an em dash (U+2014)")
 fi
 
-if grep -qiE 'co-authored-by:.*(claude|anthropic|gemini|google|openai|codex|cursor)' <<<"$message"; then
+if grep -qiE 'co-authored-by:.*(claude|anthropic|gemini|google|openai|codex|cursor|copilot)' <<<"$message"; then
   violations+=("message has an AI Co-Authored-By trailer")
 fi
 
-if grep -qiF 'generated with' <<<"$message"; then
+if grep -qiE '^[[:space:]]*[^[:alnum:][:space:]]*[[:space:]]*generated with' <<<"$message"; then
   violations+=("message contains 'Generated with'")
 fi
 

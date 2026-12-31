@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Unit tests for .githooks/commit-msg: what it accepts, and the exact rules it names when it refuses.
 set -euo pipefail
+# Clear GIT_EDITOR inherited from non-interactive git commit -m/-F pre-commit hooks.
+unset GIT_EDITOR
 
 hook=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.githooks" && pwd)/commit-msg
 [[ -x $hook ]] || { echo "commit-msg-test: not executable: $hook" >&2; exit 1; }
@@ -68,6 +70,7 @@ for locale in C C.UTF-8; do
     accepts "plain subject" 'Add a hook\n'
     accepts "rust path in subject" 'Wallet::stop waits for recovery\n'
     accepts "colon later in subject" 'Add hook: check messages\n'
+    accepts "generated with mid-line prose" 'Add a hook\n\nReject text generated with a bot.\n'
     accepts "subject and body" 'Add a hook\n\nIt checks messages.\n'
     accepts "no final newline" 'Add a hook'
     accepts "72 characters" "$a72\n"
@@ -95,6 +98,8 @@ for locale in C C.UTF-8; do
     refuses "capitalized subsystem prefix" 'Web: add fee speeds\n' "$prefix_colon"
     refuses "comma subsystem prefix" 'Ui,boot: tidy layout\n' "$prefix_colon"
     refuses "slash subsystem prefix" 'Web/API: add route\n' "$prefix_colon"
+    refuses "dot file prefix" 'Wallet.rs: tidy error\n' "$prefix_colon"
+    refuses "leading dot prefix" '.github: add CI\n' "$prefix_colon"
     refuses "hyphen and digit prefix" 'Phase-2: wire route\n' "$prefix_colon"
     refuses "underscore prefix" 'Ldk_node: bump pin\n' "$prefix_colon"
     refuses "near-miss fixup prefix" "fixup: $a80\n" "$(too_long 87)" "$lowercase" "$prefix_colon"
@@ -104,9 +109,11 @@ for locale in C C.UTF-8; do
     refuses "em dash in subject" "Add $em_dash hook\n" "$dash"
     refuses "em dash in body" "Add a hook\n\nBody $em_dash more\n" "$dash"
     refuses "generated with" 'Add a hook\n\ngenerated WITH a tool\n' "$generated"
-    for who in Claude Anthropic Gemini Google OpenAI Codex Cursor; do
+    refuses "generated with punctuation prefix" 'Add a hook\n\n* Generated with a tool\n' "$generated"
+    for who in Claude Anthropic Gemini Google OpenAI Codex Cursor Copilot; do
         refuses "co-author $who" "Add a hook\n\nco-authored-by: $who <bot@example.com>\n" "$trailer"
     done
+    GIT_EDITOR=: refuses "non-interactive keeps hash lines" "# a comment\n\nBody\n$scissors\nGenerated with x\n" "$generated"
     refuses "fixup keeps the other rules" \
         "fixup! Add $em_dash hook\nGenerated with x\nCo-Authored-By: Claude\n" \
         "$line2" "$dash" "$trailer" "$generated"

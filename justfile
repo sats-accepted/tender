@@ -101,6 +101,24 @@ web-check:
     if [ "${#tests[@]}" -eq 0 ]; then echo "error: tsc wrote no tests to $dir/build" >&2; exit 1; fi
     node --test "${tests[@]}"
 
+# Capture desktop and mobile Chromium screenshots of tender web's key states into `out`
+web-shots out=".drafts/web-shots":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    chromium="${CHROMIUM:-$(command -v chromium || command -v google-chrome || true)}"
+    if [ -z "$chromium" ]; then
+        echo "error: chromium or google-chrome not found in PATH; install one or set CHROMIUM=/path/to/chromium" >&2
+        exit 1
+    fi
+    dir=$(mktemp -d)
+    trap 'rm -rf "$dir"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    cp -r crates/web/page/. "$dir"
+    rm -rf "$dir/build"
+    tsc -b "$dir/tsconfig.json"
+    node nix/web-shots.mjs "$dir" "{{out}}" "$chromium"
+
 # Rewrite the web page's fixtures from tender-api's types
 web-fixtures:
     TENDER_WEB_FIXTURES=write cargo test -p tender-web page_fixtures

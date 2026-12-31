@@ -17,3 +17,8 @@ disallowed-macros = [
     { path = "std::print", reason = "a library leaves the terminal to the surface" },
     { path = "std::println", reason = "a library leaves the terminal to the surface" },
 ]
+
+disallowed-types = [
+    { path = "std::sync::atomic::AtomicI64", reason = "32-bit targets without 64-bit atomics (such as riscv32imafc) lack AtomicI64; use AtomicI32, AtomicIsize, or a Mutex" },
+    { path = "std::sync::atomic::AtomicU64", reason = "32-bit targets without 64-bit atomics (such as riscv32imafc) lack AtomicU64; use AtomicU32, AtomicUsize, or a Mutex" },
+]

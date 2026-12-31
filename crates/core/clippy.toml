@@ -95,6 +95,8 @@ disallowed-types = [
     { path = "std::os::unix::net::UnixListener", reason = "the core is pure: the shell does socket I/O" },
     { path = "std::os::unix::net::UnixStream", reason = "the core is pure: the shell does socket I/O" },
     { path = "std::process::Command", reason = "the core is pure: the shell runs processes" },
+    { path = "std::sync::atomic::AtomicI64", reason = "32-bit targets without 64-bit atomics (such as riscv32imafc) lack AtomicI64; use AtomicI32, AtomicIsize, or a Mutex" },
+    { path = "std::sync::atomic::AtomicU64", reason = "32-bit targets without 64-bit atomics (such as riscv32imafc) lack AtomicU64; use AtomicU32, AtomicUsize, or a Mutex" },
     { path = "std::thread::Builder", reason = "the core is pure: the shell runs threads" },
 ]
 disallowed-macros = [

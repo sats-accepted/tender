@@ -34,7 +34,7 @@ if [[ -z $subject ]]; then
 fi
 
 case $subject in
-  'fixup! '* | 'squash! '* | 'Merge '* | 'Revert "'*) ;;
+  'amend! '* | 'fixup! '* | 'squash! '* | 'Merge '* | 'Revert "'*) ;;
   *)
     # Dropping UTF-8 continuation bytes leaves one byte per code point.
     length=$(printf '%s' "$subject" | tr -d '\200-\277' | wc -c)
@@ -43,6 +43,13 @@ case $subject in
     fi
     if [[ $subject == *. ]]; then
       violations+=("subject line ends with a period")
+    fi
+    if [[ $subject =~ ^[a-z] ]]; then
+      violations+=("subject line starts with a lowercase letter")
+    fi
+    prefix_re='^[A-Za-z0-9_,/-]+(\([^)]+\))?!?:[[:space:]]'
+    if [[ $subject =~ $prefix_re ]]; then
+      violations+=("subject line uses a prefix before ':'")
     fi
     ;;
 esac

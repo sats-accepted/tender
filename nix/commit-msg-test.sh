@@ -46,14 +46,16 @@ chars() {
 em_dash='\xe2\x80\x94'
 e_acute='\xc3\xa9'
 scissors='# ------------------------ >8 ------------------------'
-a72=$(chars 72 a)
-a73=$(chars 73 a)
-a80=$(chars 80 a)
+a72="A$(chars 71 a)"
+a73="A$(chars 72 a)"
+a80="A$(chars 79 a)"
 e72=$(chars 72 "$e_acute")
 e73=$(chars 73 "$e_acute")
 
 empty="subject line is empty"
 period="subject line ends with a period"
+lowercase="subject line starts with a lowercase letter"
+prefix_colon="subject line uses a prefix before ':'"
 line2="line 2 is not blank"
 dash="message contains an em dash (U+2014)"
 trailer="message has an AI Co-Authored-By trailer"
@@ -64,6 +66,8 @@ for locale in C C.UTF-8; do
     export LC_ALL=$locale
 
     accepts "plain subject" 'Add a hook\n'
+    accepts "rust path in subject" 'Wallet::stop waits for recovery\n'
+    accepts "colon later in subject" 'Add hook: check messages\n'
     accepts "subject and body" 'Add a hook\n\nIt checks messages.\n'
     accepts "no final newline" 'Add a hook'
     accepts "72 characters" "$a72\n"
@@ -74,7 +78,7 @@ for locale in C C.UTF-8; do
     accepts "rejected text below scissors" \
         "Add a hook\n$scissors\ndiff $em_dash\n+Co-Authored-By: Claude\n+Generated with\n"
     accepts "human co-author" 'Add a hook\n\nCo-Authored-By: Alice <alice@example.com>\n'
-    for prefix in 'fixup! ' 'squash! ' 'Merge ' 'Revert "'; do
+    for prefix in 'amend! ' 'fixup! ' 'squash! ' 'Merge ' 'Revert "'; do
         accepts "exempt $prefix" "$prefix$a80.\n"
     done
 
@@ -84,7 +88,16 @@ for locale in C C.UTF-8; do
     refuses "73 two-byte characters" "$e73\n" "$(too_long 73)"
     refuses "trailing period" 'Add a hook.\n' "$period"
     refuses "trailing period before whitespace" 'Add a hook. \r\n' "$period"
-    refuses "near-miss fixup prefix" "fixup: $a80\n" "$(too_long 87)"
+    refuses "lowercase subject start" 'add a hook\n' "$lowercase"
+    refuses "conventional prefix" 'feat: add a hook\n' "$lowercase" "$prefix_colon"
+    refuses "scoped conventional prefix" 'fix(core): handle timeout\n' "$lowercase" "$prefix_colon"
+    refuses "breaking conventional prefix" 'feat!: drop old format\n' "$lowercase" "$prefix_colon"
+    refuses "capitalized subsystem prefix" 'Web: add fee speeds\n' "$prefix_colon"
+    refuses "comma subsystem prefix" 'Ui,boot: tidy layout\n' "$prefix_colon"
+    refuses "slash subsystem prefix" 'Web/API: add route\n' "$prefix_colon"
+    refuses "hyphen and digit prefix" 'Phase-2: wire route\n' "$prefix_colon"
+    refuses "underscore prefix" 'Ldk_node: bump pin\n' "$prefix_colon"
+    refuses "near-miss fixup prefix" "fixup: $a80\n" "$(too_long 87)" "$lowercase" "$prefix_colon"
     refuses "near-miss merge prefix" 'Merged the branches.\n' "$period"
     refuses "near-miss revert prefix" 'Revert the hook.\n' "$period"
     refuses "body on line 2" 'Add a hook\nBody\n' "$line2"
@@ -97,7 +110,7 @@ for locale in C C.UTF-8; do
     refuses "fixup keeps the other rules" \
         "fixup! Add $em_dash hook\nGenerated with x\nCo-Authored-By: Claude\n" \
         "$line2" "$dash" "$trailer" "$generated"
-    refuses "every subject rule at once" "$a72.\nBody\n" "$(too_long 73)" "$period" "$line2"
+    refuses "every subject rule at once" "feat: $(chars 67 a).\nBody\n" "$(too_long 74)" "$period" "$lowercase" "$prefix_colon" "$line2"
 done
 
 check "no argument" 1 $'commit-msg: usage: commit-msg <message-file>\n'

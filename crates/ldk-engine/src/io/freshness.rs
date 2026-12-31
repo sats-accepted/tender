@@ -158,20 +158,27 @@ pub enum FreshnessStartMode {
 /// Why a [`FreshnessCell`] failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FreshnessCellError {
-    /// The host's storage failed.
-    Storage {
-        /// The cause.
-        message: String,
+    /// An encoded state of the wrong length.
+    InvalidLength {
+        /// The length found.
+        found: usize,
     },
     /// The call into the host's storage panicked.
     Panicked {
         /// The cause.
         message: String,
     },
-    /// An encoded state of the wrong length.
-    InvalidLength {
-        /// The length found.
-        found: usize,
+    /// The cell already holds a newer, handed-off, divergent, or concurrently changed state.
+    Regressed {
+        /// The state currently in the cell, or `None` if it was erased.
+        current: Option<FreshnessCellState>,
+        /// The mark the write attempted to record.
+        attempted: FreshnessMark,
+    },
+    /// The host's storage failed.
+    Storage {
+        /// The cause.
+        message: String,
     },
     /// An encoded state in a format this version does not read.
     UnknownFormat {
@@ -188,9 +195,43 @@ pub enum FreshnessCellError {
 impl fmt::Display for FreshnessCellError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            Self::Storage { message } => write!(f, "cell storage failed: {}", message),
-            Self::Panicked { message } => write!(f, "cell storage panicked: {}", message),
             Self::InvalidLength { found } => write!(f, "cell state of {} bytes", found),
+            Self::Panicked { message } => write!(f, "cell storage panicked: {}", message),
+            Self::Regressed {
+                current: Some(current),
+                attempted,
+            } => {
+                let reason = if current.handoff != FreshnessHandoffState::Active {
+                    "cell is handed off"
+                } else {
+                    match (attempted.lease_epoch, attempted.freshness_seq)
+                        .cmp(&(current.mark.lease_epoch, current.mark.freshness_seq))
+                    {
+                        std::cmp::Ordering::Less => "older than current mark",
+                        std::cmp::Ordering::Equal => "divergent lineage at equal position",
+                        std::cmp::Ordering::Greater => "cell changed during reset",
+                    }
+                };
+                write!(
+                    f,
+                    "cell write at epoch {}, seq {} refused ({}) against {:?} cell at epoch {}, seq {}",
+                    attempted.lease_epoch,
+                    attempted.freshness_seq,
+                    reason,
+                    current.handoff,
+                    current.mark.lease_epoch,
+                    current.mark.freshness_seq,
+                )
+            }
+            Self::Regressed {
+                current: None,
+                attempted,
+            } => write!(
+                f,
+                "cell write at epoch {}, seq {} refused (cell erased during reset)",
+                attempted.lease_epoch, attempted.freshness_seq,
+            ),
+            Self::Storage { message } => write!(f, "cell storage failed: {}", message),
             Self::UnknownFormat { found } => write!(f, "cell state in unknown format {}", found),
             Self::UnknownHandoffState { found } => {
                 write!(f, "cell state with unknown handoff state {}", found)

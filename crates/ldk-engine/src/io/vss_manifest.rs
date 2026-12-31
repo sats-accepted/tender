@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use bitcoin::hashes::{sha256, Hash, HashEngine};
 use lightning::impl_writeable_tlv_based;
@@ -636,13 +636,34 @@ impl Drop for PendingAck {
     }
 }
 
+static CELL_WRITE_LOCKS: OnceLock<Mutex<HashMap<StoreIdentity, Arc<Mutex<()>>>>> = OnceLock::new();
+
+fn cell_lock(id: StoreIdentity) -> Arc<Mutex<()>> {
+    let locks = CELL_WRITE_LOCKS.get_or_init(Mutex::default);
+    let mut map = locks.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(map.entry(id).or_default())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CellWritePolicy {
+    Monotonic,
+    Reset {
+        expected: Option<FreshnessCellState>,
+    },
+}
+
 #[derive(Clone)]
-struct AttachedCell {
+pub(super) struct AttachedCell {
     cell: Arc<dyn FreshnessCell>,
     id: StoreIdentity,
 }
 
 impl AttachedCell {
+    #[cfg(test)]
+    pub(super) fn new(cell: Arc<dyn FreshnessCell>, id: StoreIdentity) -> Self {
+        Self { cell, id }
+    }
+
     async fn read(&self) -> Result<Option<FreshnessCellState>, FreshnessCellError> {
         let Self { cell, id } = self.clone();
         tokio::task::spawn_blocking(move || cell.read(&id))
@@ -652,17 +673,66 @@ impl AttachedCell {
             })?
     }
 
-    async fn write(&self, mark: FreshnessMark) -> Result<(), FreshnessCellError> {
+    pub(super) async fn write(
+        &self,
+        mark: FreshnessMark,
+        policy: CellWritePolicy,
+    ) -> Result<(), FreshnessCellError> {
         let Self { cell, id } = self.clone();
         let state = FreshnessCellState {
             handoff: FreshnessHandoffState::Active,
             mark,
         };
-        tokio::task::spawn_blocking(move || cell.write(&id, &state))
-            .await
-            .map_err(|e| FreshnessCellError::Panicked {
-                message: e.to_string(),
-            })?
+        tokio::task::spawn_blocking(move || {
+            let lock = cell_lock(id);
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let current = cell.read(&id)?;
+            match policy {
+                CellWritePolicy::Monotonic => {
+                    if let Some(cur) = current {
+                        if cur.handoff != FreshnessHandoffState::Active {
+                            return Err(FreshnessCellError::Regressed {
+                                current: Some(cur),
+                                attempted: mark,
+                            });
+                        }
+                        match (mark.lease_epoch, mark.freshness_seq)
+                            .cmp(&(cur.mark.lease_epoch, cur.mark.freshness_seq))
+                        {
+                            std::cmp::Ordering::Equal => {
+                                if mark.lineage_hash != cur.mark.lineage_hash {
+                                    return Err(FreshnessCellError::Regressed {
+                                        current: Some(cur),
+                                        attempted: mark,
+                                    });
+                                }
+                                return Ok(());
+                            }
+                            std::cmp::Ordering::Greater => {}
+                            std::cmp::Ordering::Less => {
+                                return Err(FreshnessCellError::Regressed {
+                                    current: Some(cur),
+                                    attempted: mark,
+                                });
+                            }
+                        }
+                    }
+                }
+                CellWritePolicy::Reset { expected } => {
+                    if current != expected {
+                        return Err(FreshnessCellError::Regressed {
+                            current,
+                            attempted: mark,
+                        });
+                    }
+                }
+            }
+            cell.write(&id, &state)
+        })
+        .await
+        .map_err(|e| FreshnessCellError::Panicked {
+            message: e.to_string(),
+        })?
     }
 }
 
@@ -754,15 +824,25 @@ impl Freshness {
         check_before_acquire(self.binding(), observed, store_epoch).map_err(|e| self.mismatch(e))
     }
 
-    async fn record(&self, mark: FreshnessMark) -> Result<(), FreshnessCellError> {
+    async fn record(
+        &self,
+        mark: FreshnessMark,
+        policy: CellWritePolicy,
+    ) -> Result<(), FreshnessCellError> {
         match self.cell.as_ref() {
-            Some(cell) => cell.write(mark).await,
+            Some(cell) => cell.write(mark, policy).await,
             None => Ok(()),
         }
     }
 
     async fn record_at_setup(&self, mark: FreshnessMark) -> Result<(), VssStoreBuildError> {
-        self.record(mark)
+        let policy = match self.mode {
+            FreshnessStartMode::Normal => CellWritePolicy::Monotonic,
+            FreshnessStartMode::ResetCell => CellWritePolicy::Reset {
+                expected: self.found,
+            },
+        };
+        self.record(mark, policy)
             .await
             .map_err(|error| VssStoreBuildError::FreshnessCellFailed {
                 operation: "write",
@@ -1227,7 +1307,7 @@ impl VssStoreInner {
         let mark = next.mark();
         *self.freshness.manifest.lock().expect("lock") = next;
         self.freshness
-            .record(mark)
+            .record(mark, CellWritePolicy::Monotonic)
             .await
             .map_err(|error| io::Error::new(ErrorKind::Other, CellWriteFailed { mark, error }))?;
         freeze.disarm();

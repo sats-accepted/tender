@@ -24,8 +24,8 @@ use crate::io::freshness::{
 };
 use crate::io::vss_lease_tests::{no_renewal, open, refused, Fault, MockVss};
 use crate::io::vss_manifest::{
-    check_before_acquire, check_lineage, latest_update_id, Body, CellWriteFailed, Expected,
-    GateFrozen, Manifest, ManifestError, Slot, MANIFEST_KEY,
+    check_before_acquire, check_lineage, latest_update_id, AttachedCell, Body, CellWriteFailed,
+    CellWritePolicy, Expected, GateFrozen, Manifest, ManifestError, Slot, MANIFEST_KEY,
 };
 use crate::io::vss_store::{VssOptions, VssStartMode, VssStore, VssStoreBuildError};
 
@@ -1285,6 +1285,299 @@ fn a_takeover_while_opening_fails_the_build_without_renewing() {
     );
     assert_eq!(server.count("/renewLease"), 0);
     assert_eq!(lost.try_iter().count(), 0);
+}
+
+#[tokio::test]
+async fn a_monotonic_cell_write_refuses_lower_epoch_or_seq_and_freezes_superseded_session() {
+    let server = MockVss::start();
+    let cell = MemoryCell::new(&server);
+    let id = StoreIdentity::derive("https://vss.example/monotonic", "lower");
+    let attached = AttachedCell::new(Arc::clone(&cell) as Arc<dyn FreshnessCell>, id);
+
+    let current_mark = FreshnessMark {
+        lease_epoch: 2,
+        freshness_seq: 3,
+        lineage_hash: [0x23; 32],
+    };
+    let current_state = FreshnessCellState {
+        handoff: FreshnessHandoffState::Active,
+        mark: current_mark,
+    };
+    attached
+        .write(current_mark, CellWritePolicy::Monotonic)
+        .await
+        .unwrap();
+    assert_eq!(cell.writes.lock().unwrap().len(), 1);
+
+    for (lease_epoch, freshness_seq, tag) in [(1, 2, 0x12), (2, 2, 0x22), (1, 9, 0x19)] {
+        let attempted = FreshnessMark {
+            lease_epoch,
+            freshness_seq,
+            lineage_hash: [tag; 32],
+        };
+        assert_eq!(
+            attached.write(attempted, CellWritePolicy::Monotonic).await,
+            Err(FreshnessCellError::Regressed {
+                current: Some(current_state),
+                attempted,
+            })
+        );
+        assert_eq!(cell.state(), Some(current_state));
+    }
+    assert_eq!(cell.writes.lock().unwrap().len(), 1);
+
+    let store_cell = MemoryCell::new(&server);
+    let store = start(&server, Some(&store_cell));
+    store_cell.set(Some(current_state));
+
+    let error = put(&store, MANAGER, b"stale").await.unwrap_err();
+    let failed = error
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<CellWriteFailed>())
+        .expect("a cell write failure");
+    assert_eq!((failed.mark.lease_epoch, failed.mark.freshness_seq), (1, 2));
+    assert_eq!(
+        failed.error,
+        FreshnessCellError::Regressed {
+            current: Some(current_state),
+            attempted: failed.mark,
+        }
+    );
+    assert_eq!(store_cell.state(), Some(current_state));
+    assert_frozen(put(&store, MANAGER, b"after").await);
+}
+
+#[tokio::test]
+async fn a_monotonic_cell_write_checks_lineage_at_equal_position() {
+    let server = MockVss::start();
+    let cell = MemoryCell::new(&server);
+    let id = StoreIdentity::derive("https://vss.example/monotonic", "equal");
+    let attached = AttachedCell::new(Arc::clone(&cell) as Arc<dyn FreshnessCell>, id);
+
+    let mark = FreshnessMark {
+        lease_epoch: 2,
+        freshness_seq: 3,
+        lineage_hash: [0x11; 32],
+    };
+    let state = FreshnessCellState {
+        handoff: FreshnessHandoffState::Active,
+        mark,
+    };
+    attached
+        .write(mark, CellWritePolicy::Monotonic)
+        .await
+        .unwrap();
+    assert_eq!(cell.writes.lock().unwrap().len(), 1);
+
+    let divergent = FreshnessMark {
+        lineage_hash: [0x22; 32],
+        ..mark
+    };
+    assert_eq!(
+        attached.write(divergent, CellWritePolicy::Monotonic).await,
+        Err(FreshnessCellError::Regressed {
+            current: Some(state),
+            attempted: divergent,
+        })
+    );
+    assert_eq!(cell.state(), Some(state));
+    assert_eq!(cell.writes.lock().unwrap().len(), 1);
+
+    assert_eq!(
+        attached.write(mark, CellWritePolicy::Monotonic).await,
+        Ok(())
+    );
+    assert_eq!(cell.state(), Some(state));
+    assert_eq!(cell.writes.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_monotonic_cell_write_refuses_a_handed_off_cell() {
+    let server = MockVss::start();
+    let cell = MemoryCell::new(&server);
+    let id = StoreIdentity::derive("https://vss.example/monotonic", "handed-off");
+    let attached = AttachedCell::new(Arc::clone(&cell) as Arc<dyn FreshnessCell>, id);
+
+    let mark = FreshnessMark {
+        lease_epoch: 2,
+        freshness_seq: 3,
+        lineage_hash: [0x11; 32],
+    };
+    let handed_off = FreshnessCellState {
+        handoff: FreshnessHandoffState::HandedOff,
+        mark,
+    };
+    cell.set(Some(handed_off));
+
+    let higher = FreshnessMark {
+        lease_epoch: 3,
+        freshness_seq: 4,
+        lineage_hash: [0x22; 32],
+    };
+    for attempted in [higher, mark] {
+        assert_eq!(
+            attached.write(attempted, CellWritePolicy::Monotonic).await,
+            Err(FreshnessCellError::Regressed {
+                current: Some(handed_off),
+                attempted,
+            })
+        );
+        assert_eq!(cell.state(), Some(handed_off));
+    }
+    assert_eq!(cell.writes.lock().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn concurrent_cell_writes_never_regress_the_persisted_mark() {
+    struct DelayedCell {
+        state: Mutex<Option<FreshnessCellState>>,
+    }
+
+    impl FreshnessCell for DelayedCell {
+        fn read(
+            &self,
+            _: &StoreIdentity,
+        ) -> Result<Option<FreshnessCellState>, FreshnessCellError> {
+            Ok(*self.state.lock().unwrap())
+        }
+
+        fn write(
+            &self,
+            _: &StoreIdentity,
+            state: &FreshnessCellState,
+        ) -> Result<(), FreshnessCellError> {
+            std::thread::sleep(Duration::from_millis(2));
+            *self.state.lock().unwrap() = Some(*state);
+            Ok(())
+        }
+    }
+
+    let stale = FreshnessMark {
+        lease_epoch: 1,
+        freshness_seq: 5,
+        lineage_hash: [0x15; 32],
+    };
+    let newer = FreshnessMark {
+        lease_epoch: 2,
+        freshness_seq: 6,
+        lineage_hash: [0x26; 32],
+    };
+    let newer_state = FreshnessCellState {
+        handoff: FreshnessHandoffState::Active,
+        mark: newer,
+    };
+
+    for round in 0..16 {
+        let cell = Arc::new(DelayedCell {
+            state: Mutex::default(),
+        });
+        let id = StoreIdentity::derive("https://vss.example/race", &format!("round-{round}"));
+        let a = AttachedCell::new(Arc::clone(&cell) as Arc<dyn FreshnessCell>, id);
+        let b = AttachedCell::new(Arc::clone(&cell) as Arc<dyn FreshnessCell>, id);
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+
+        let b_a = Arc::clone(&barrier);
+        let task_a = tokio::spawn(async move {
+            b_a.wait().await;
+            a.write(stale, CellWritePolicy::Monotonic).await
+        });
+        let b_b = Arc::clone(&barrier);
+        let task_b = tokio::spawn(async move {
+            b_b.wait().await;
+            b.write(newer, CellWritePolicy::Monotonic).await
+        });
+
+        let (res_a, res_b) = tokio::join!(task_a, task_b);
+        assert_eq!(res_b.unwrap(), Ok(()));
+        match res_a.unwrap() {
+            Ok(()) => {}
+            Err(FreshnessCellError::Regressed {
+                current: Some(cur),
+                attempted,
+            }) => {
+                assert_eq!(cur, newer_state);
+                assert_eq!(attempted, stale);
+            }
+            other => panic!("unexpected result for stale writer: {other:?}"),
+        }
+        assert_eq!(*cell.state.lock().unwrap(), Some(newer_state));
+    }
+}
+
+#[tokio::test]
+async fn a_reset_cell_start_refuses_if_the_cell_changed_mid_startup() {
+    struct MutateAfterFirstReadCell {
+        state: Mutex<Option<FreshnessCellState>>,
+        next_after_read: Mutex<Option<Option<FreshnessCellState>>>,
+        writes: Mutex<usize>,
+    }
+
+    impl FreshnessCell for MutateAfterFirstReadCell {
+        fn read(
+            &self,
+            _: &StoreIdentity,
+        ) -> Result<Option<FreshnessCellState>, FreshnessCellError> {
+            let mut state = self.state.lock().unwrap();
+            let observed = *state;
+            if let Some(replacement) = self.next_after_read.lock().unwrap().take() {
+                *state = replacement;
+            }
+            Ok(observed)
+        }
+
+        fn write(
+            &self,
+            _: &StoreIdentity,
+            state: &FreshnessCellState,
+        ) -> Result<(), FreshnessCellError> {
+            *self.writes.lock().unwrap() += 1;
+            *self.state.lock().unwrap() = Some(*state);
+            Ok(())
+        }
+    }
+
+    let newer = FreshnessCellState {
+        handoff: FreshnessHandoffState::Active,
+        mark: FreshnessMark {
+            lease_epoch: 9,
+            freshness_seq: 9,
+            lineage_hash: [0x99; 32],
+        },
+    };
+
+    for concurrent in [Some(newer), None] {
+        let server = MockVss::start();
+        let seed_cell = MemoryCell::new(&server);
+        drop(start(&server, Some(&seed_cell)));
+        let initial = seed_cell.state();
+        release_lease(&server);
+
+        let racing_cell = Arc::new(MutateAfterFirstReadCell {
+            state: Mutex::new(initial),
+            next_after_read: Mutex::new(Some(concurrent)),
+            writes: Mutex::new(0),
+        });
+        let (mut opts, _lost) = no_renewal();
+        opts.lease.start_mode = VssStartMode::InitializeEmpty;
+        opts.freshness = Some(FreshnessOptions {
+            cell: Arc::clone(&racing_cell) as Arc<dyn FreshnessCell>,
+            mode: FreshnessStartMode::ResetCell,
+        });
+
+        let error = refused(&server, opts);
+        match error {
+            VssStoreBuildError::FreshnessCellFailed {
+                operation: "write",
+                error: FreshnessCellError::Regressed { current, attempted },
+            } => {
+                assert_eq!(current, concurrent);
+                assert_eq!((attempted.lease_epoch, attempted.freshness_seq), (2, 2));
+            }
+            other => panic!("expected FreshnessCellFailed::Regressed, got {other}"),
+        }
+        assert_eq!(*racing_cell.state.lock().unwrap(), concurrent);
+        assert_eq!(*racing_cell.writes.lock().unwrap(), 0);
+    }
 }
 
 mod node_stop {

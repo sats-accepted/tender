@@ -4604,9 +4604,13 @@ fn a_direct_send_is_refused_while_a_force_close_is_unresolved() -> Result<(), Bo
         OWNED_MSAT + DEPOSIT_MSAT,
         "the close released to the sweeper",
         |b| {
-            b.pending
-                .iter()
-                .any(|p| matches!(p, tender_api::PendingPart::Unconfirmed { .. }))
+            b.pending.iter().any(|p| {
+                matches!(
+                    p,
+                    tender_api::PendingPart::Unconfirmed { amount_msat, .. }
+                        if amount_msat.0.0 >= OWNED_MSAT - MAX_SWEEP_FEE_MSAT
+                )
+            })
         },
     )?;
     project.mine(1)?;

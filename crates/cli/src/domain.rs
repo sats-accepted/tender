@@ -21,6 +21,7 @@ use tender_core::closing::Unlocks;
 use tender_core::fee_limit::MaxRoutingFee;
 use tender_core::fee_rate::{MaxSpliceInFeeRate, SatPerKvb, SatPerVb};
 use tender_core::invoice::Paid;
+use tender_core::lnurl::LnurlTarget;
 use tender_core::onchain_send::FeeSelection;
 use tender_core::splice_in::MaxSpliceInFeeShare;
 
@@ -111,6 +112,8 @@ pub enum InvalidResponse {
         payment_hash: String,
         state: &'static str,
     },
+    #[error("the daemon's invoice holds a character no invoice has")]
+    NotAnInvoice,
     #[error("{field} {value:?} is not 64 lowercase hex digits")]
     NotHex32 { field: &'static str, value: String },
     #[error("on-chain payment {id} is {state} with {confirmations} confirmations, expected 0")]
@@ -251,9 +254,9 @@ impl BumpId {
     }
 }
 
-/// What amount an on-chain send asks for.
+/// What amount a Lightning or on-chain send asks for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum OnchainAmount {
+pub enum SendAmount {
     All,
     Exact(Msat),
 }
@@ -263,7 +266,7 @@ pub enum OnchainAmount {
 pub struct OnchainPaymentRequest {
     pub id: OnchainSendId,
     pub address: String,
-    pub amount: OnchainAmount,
+    pub amount: SendAmount,
     /// `None` leaves the daemon's default.
     pub fee: Option<FeeSelection>,
     pub send_anyway: bool,
@@ -272,8 +275,8 @@ pub struct OnchainPaymentRequest {
 impl fmt::Display for OnchainPaymentRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.amount {
-            OnchainAmount::All => write!(f, "pay {} all (id {})", self.address, self.id),
-            OnchainAmount::Exact(amount) => {
+            SendAmount::All => write!(f, "pay {} all (id {})", self.address, self.id),
+            SendAmount::Exact(amount) => {
                 write!(f, "pay {} {amount} (id {})", self.address, self.id)
             }
         }
@@ -307,17 +310,53 @@ impl fmt::Display for InvoiceRequest {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PaymentRequest {
     pub bolt11: String,
-    pub amount: Option<Msat>,
+    /// `None` pays the invoice's own amount.
+    pub amount: Option<SendAmount>,
     pub max_routing_fee: Option<MaxRoutingFee>,
 }
 
 impl fmt::Display for PaymentRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "pay {}", self.bolt11)?;
-        if let Some(amount) = self.amount {
-            write!(f, " ({amount})")?;
+        match self.amount {
+            Some(SendAmount::All) => f.write_str(" (all)"),
+            Some(SendAmount::Exact(amount)) => write!(f, " ({amount})"),
+            None => Ok(()),
         }
-        Ok(())
+    }
+}
+
+/// An invoice to ask an LNURL-pay service for.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LnurlInvoiceRequest {
+    pub target: LnurlTarget,
+    pub amount: SendAmount,
+    pub max_routing_fee: Option<MaxRoutingFee>,
+}
+
+/// The invoice the daemon got from the service and checked, not yet paid.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LnurlInvoice {
+    /// Printable ASCII with no space, so it is safe to print and to paste into a command.
+    pub invoice: String,
+    pub amount: Msat,
+    pub max_routing_fee: MaxRoutingFee,
+    pub clamped: bool,
+}
+
+impl TryFrom<wire::LnurlInvoice> for LnurlInvoice {
+    type Error = InvalidResponse;
+
+    fn try_from(invoice: wire::LnurlInvoice) -> Result<Self, Self::Error> {
+        if invoice.invoice.is_empty() || !invoice.invoice.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(InvalidResponse::NotAnInvoice);
+        }
+        Ok(Self {
+            invoice: invoice.invoice,
+            amount: invoice.amount_msat.0,
+            max_routing_fee: MaxRoutingFee(invoice.max_routing_fee_msat.0),
+            clamped: invoice.clamped,
+        })
     }
 }
 

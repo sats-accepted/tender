@@ -44,11 +44,43 @@ fn payment_wire(payment: Payment) -> PaymentResource {
     }
 }
 
-fn named(request: &NewPayment) -> (Option<Msat>, Option<MaxRoutingFee>) {
-    (
-        request.amount_msat.map(|amount| amount.0),
-        request.max_routing_fee_msat.map(|fee| MaxRoutingFee(fee.0)),
-    )
+/// How much a send is to pay.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Sizing {
+    All,
+    /// The amount named, or the invoice's own.
+    Named(Option<Msat>),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+enum NotSizing {
+    #[error("`all` and `amount_msat` cannot both be given")]
+    AllWithAmount,
+    #[error("only `POST /payments` takes `all`")]
+    AllWithoutSend,
+}
+
+fn named(request: &NewPayment) -> Result<(Sizing, Option<MaxRoutingFee>), NotSizing> {
+    let amount = request.amount_msat.map(|amount| amount.0);
+    let sizing = match (request.all, amount) {
+        (true, Some(_)) => return Err(NotSizing::AllWithAmount),
+        (true, None) => Sizing::All,
+        (false, amount) => Sizing::Named(amount),
+    };
+    let max_fee = request.max_routing_fee_msat.map(|fee| MaxRoutingFee(fee.0));
+    Ok((sizing, max_fee))
+}
+
+fn malformed(error: NotSizing) -> Problem {
+    Problem::http_because(HttpProblem::MalformedBody, &error)
+}
+
+/// As [`named`], for the routes that send nothing.
+fn named_amount(request: &NewPayment) -> Result<(Option<Msat>, Option<MaxRoutingFee>), NotSizing> {
+    match named(request)? {
+        (Sizing::All, _) => Err(NotSizing::AllWithoutSend),
+        (Sizing::Named(amount), max_fee) => Ok((amount, max_fee)),
+    }
 }
 
 fn preflight_wire(invoice: &Bolt11Invoice, preflight: SendPreflight) -> PaymentPreflight {
@@ -131,8 +163,18 @@ pub(super) async fn create(
     State(served): State<Served>,
     Body(request): Body<NewPayment>,
 ) -> Result<(StatusCode, [(HeaderName, String); 1], Json<PaymentResource>), Problem> {
-    let (amount, max_fee) = named(&request);
+    let (sizing, max_fee) = named(&request).map_err(malformed)?;
     let payable = served.wallet.parse_invoice(request.bolt11).await?;
+    let (amount, max_fee) = match sizing {
+        Sizing::All => {
+            let plan = served
+                .wallet
+                .prepare_bolt11_send_all(&payable, max_fee)
+                .await?;
+            (Some(plan.amount), Some(plan.max_fee))
+        }
+        Sizing::Named(amount) => (amount, max_fee),
+    };
     let payment_hash = payable.invoice().payment_hash();
     let payment_amount = payable
         .invoice()
@@ -176,7 +218,7 @@ pub(super) async fn estimate_fee(
     State(served): State<Served>,
     Body(request): Body<NewPayment>,
 ) -> Result<Json<WireRoutingFeeEstimate>, Problem> {
-    let (amount, max_fee) = named(&request);
+    let (amount, max_fee) = named_amount(&request).map_err(malformed)?;
     let payable = served.wallet.parse_invoice(request.bolt11).await?;
     let estimate = served
         .wallet
@@ -204,7 +246,7 @@ pub(super) async fn preflight(
     State(served): State<Served>,
     Body(request): Body<NewPayment>,
 ) -> Result<Json<PaymentPreflight>, Problem> {
-    let (amount, max_fee) = named(&request);
+    let (amount, max_fee) = named_amount(&request).map_err(malformed)?;
     let payable = served.wallet.parse_invoice(request.bolt11).await?;
     let preflight = served
         .wallet
@@ -352,18 +394,35 @@ mod tests {
 
     #[test]
     fn a_request_names_its_amount_and_fee_limit_or_neither() {
-        let request = |amount_msat, max_routing_fee_msat| NewPayment {
+        let request = |amount_msat, max_routing_fee_msat, all| NewPayment {
             bolt11: String::new(),
             amount_msat,
             max_routing_fee_msat,
+            all,
         };
-        assert_eq!(named(&request(None, None)), (None, None));
+        let msat = |amount| Some(MsatString(Msat(amount)));
         assert_eq!(
-            named(&request(
-                Some(MsatString(Msat(1_000))),
-                Some(MsatString(Msat(2)))
-            )),
-            (Some(Msat(1_000)), Some(MaxRoutingFee(Msat(2))))
+            named(&request(None, None, false)),
+            Ok((Sizing::Named(None), None))
+        );
+        assert_eq!(
+            named(&request(msat(1_000), msat(2), false)),
+            Ok((
+                Sizing::Named(Some(Msat(1_000))),
+                Some(MaxRoutingFee(Msat(2)))
+            ))
+        );
+        assert_eq!(
+            named(&request(None, msat(2), true)),
+            Ok((Sizing::All, Some(MaxRoutingFee(Msat(2)))))
+        );
+        assert_eq!(
+            named(&request(msat(1_000), None, true)),
+            Err(NotSizing::AllWithAmount)
+        );
+        assert_eq!(
+            named_amount(&request(None, None, true)),
+            Err(NotSizing::AllWithoutSend)
         );
     }
 

@@ -43,6 +43,8 @@ pub struct PreparedLightningSend {
     pub max_fee: MaxRoutingFee,
     /// Whether the service's maximum cut a send of everything short.
     pub clamped: bool,
+    /// The service's `text/plain` description, untrusted text.
+    pub description: String,
 }
 
 /// An HTTP request that got no whole answer. Its `source` can name the address connected to.
@@ -140,11 +142,11 @@ impl LnurlError {
             | Self::Invoice { .. }
             | Self::Params { .. }
             | Self::RedirectRefused { .. }
-            | Self::ServiceRefused { .. }
             | Self::Url { .. } => ErrorKind::Rule,
             Self::Clock { .. } => ErrorKind::Internal,
             Self::Http { .. }
             | Self::HttpStatus { .. }
+            | Self::ServiceRefused { .. }
             | Self::Shutdown(_)
             | Self::TimedOut { .. } => ErrorKind::Transient,
         }
@@ -166,7 +168,7 @@ impl LnurlSendError {
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::Lnurl(error) => error.kind(),
-            Self::NoUsableChannel => ErrorKind::State,
+            Self::NoUsableChannel => ErrorKind::Transient,
             Self::SendAll(_) => ErrorKind::Rule,
         }
     }
@@ -397,6 +399,7 @@ async fn prepare(
         amount,
         max_fee,
         clamped: false,
+        description: params.description().to_string(),
     })
 }
 
@@ -421,6 +424,7 @@ async fn prepare_all(
         amount: plan.amount,
         max_fee: plan.max_fee,
         clamped: plan.clamped,
+        description: params.description().to_string(),
     })
 }
 
@@ -667,6 +671,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(prepared.payable.input(), asked);
+            assert_eq!(prepared.description, "coffee");
             assert_eq!(
                 (prepared.amount, prepared.max_fee, prepared.clamped),
                 (Msat(5_000), fee, false)

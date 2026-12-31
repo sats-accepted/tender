@@ -24,10 +24,11 @@ use tender_core::to_self_delay::ToSelfDelay;
 use tender_node::bitcoin::Txid;
 use tender_node::{
     ActivityArithmeticError, ActivityEntryError, ActivityPageError, ActivityPageNext, AddressError,
-    BalanceError, BumpOnchainError, BumpOnchainReason, ChannelsError, CloseError, Found,
-    InvoiceEntryError, InvoiceError, InvoicesError, Method, OnchainRefused, OnchainSendError,
-    OnchainSendId, OnchainSendReason, OnchainSendState, PageNext, ParseInvoiceError, PayError,
-    PaymentHash, RateRefused, ReceiveError, RecoverError, RoutingFeeError, ScanError, SettleError,
+    BalanceError, Bolt11SendAllError, BumpOnchainError, BumpOnchainReason, ChannelsError,
+    CloseError, Found, InvoiceEntryError, InvoiceError, InvoicesError, LnurlError, LnurlSendError,
+    Method, NameHint, OnchainRefused, OnchainSendError, OnchainSendId, OnchainSendReason,
+    OnchainSendState, PageNext, ParseInvoiceError, PayError, PaymentHash, RateRefused,
+    ReceiveError, RecoverError, RoutingFeeError, ScanError, SendAllError, SettleError,
     SignedSplice, UnlockedSplice,
 };
 
@@ -55,6 +56,7 @@ pub(super) enum HttpProblem {
     MalformedQuery,
     MethodNotAllowed,
     NotFound,
+    TargetUnparseable,
 }
 
 impl HttpProblem {
@@ -66,7 +68,8 @@ impl HttpProblem {
             | Self::InvalidCursor
             | Self::InvoiceUnparseable
             | Self::MalformedBody
-            | Self::MalformedQuery => StatusCode::BAD_REQUEST,
+            | Self::MalformedQuery
+            | Self::TargetUnparseable => StatusCode::BAD_REQUEST,
             Self::BodyNotJson => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             Self::BodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
@@ -87,6 +90,7 @@ impl HttpProblem {
             Self::MalformedQuery => "malformed-query",
             Self::MethodNotAllowed => "method-not-allowed",
             Self::NotFound => "not-found",
+            Self::TargetUnparseable => "target-unparseable",
         }
     }
 
@@ -103,6 +107,7 @@ impl HttpProblem {
             Self::MalformedQuery => "The query string is invalid",
             Self::MethodNotAllowed => "Method not allowed",
             Self::NotFound => "No such resource",
+            Self::TargetUnparseable => "The target does not parse",
         }
     }
 
@@ -134,6 +139,10 @@ impl HttpProblem {
                 "This resource takes only the methods its Allow header lists."
             }
             Self::NotFound => "Nothing is at this path; /openapi.json lists the paths there are.",
+            Self::TargetUnparseable => {
+                "Send a Lightning Address or an `lnurl1...` in `target`; its causes say what is \
+                 wrong."
+            }
         }
     }
 }
@@ -216,6 +225,20 @@ pub(super) enum WalletProblem {
     },
     LiquidityRequestFailed,
     LspUnavailable,
+    LnurlAmountOutsideSendable {
+        amount: Msat,
+        min: Msat,
+        max: Msat,
+    },
+    LnurlBip353,
+    LnurlInvalidAnswer,
+    LnurlInvoiceRefused,
+    LnurlRedirect,
+    LnurlServiceRefused,
+    LnurlTimedOut,
+    LnurlUnreachable {
+        hint: NameHint,
+    },
     MethodUnsupported {
         method: Method,
     },
@@ -226,6 +249,7 @@ pub(super) enum WalletProblem {
     NoChannelToClose,
     NoQuotes,
     NoSnapshot,
+    NoUsableChannel,
     NothingToSend,
     OnchainAmountOverMaximum {
         max: Sat,
@@ -283,6 +307,21 @@ pub(super) enum WalletProblem {
         txid: Txid,
     },
     RequiredParameter,
+    SendAllAmountGiven,
+    SendAllBelowMinimum {
+        available: Msat,
+        min: Msat,
+        required_balance: Option<Msat>,
+    },
+    SendAllInsufficientForFee {
+        limit: Msat,
+        required_fee: MaxRoutingFee,
+    },
+    SendAllNoWholeSat {
+        min: Msat,
+        max: Msat,
+    },
+    SendAllNothing,
     SendRefused,
     /// Of `SendRefused`'s type, with the limits that may be why.
     SendRefusedOverLimit {
@@ -345,12 +384,21 @@ impl WalletProblem {
             Self::LiquidityFeeOverLimit { .. } => "liquidity-fee-over-limit",
             Self::LiquidityRequestFailed => "liquidity-request-failed",
             Self::LspUnavailable => "lsp-unavailable",
+            Self::LnurlAmountOutsideSendable { .. } => "amount-outside-sendable",
+            Self::LnurlBip353 => "bip353-unsupported",
+            Self::LnurlInvalidAnswer => "lnurl-invalid-answer",
+            Self::LnurlInvoiceRefused => "lnurl-invoice-refused",
+            Self::LnurlRedirect => "lnurl-redirect-refused",
+            Self::LnurlServiceRefused => "lnurl-service-refused",
+            Self::LnurlTimedOut => "lnurl-timed-out",
+            Self::LnurlUnreachable { .. } => "lnurl-unreachable",
             Self::MethodUnsupported { .. } => "method-unsupported",
             Self::MultipleChannels { .. } => "multiple-channels",
             Self::NoChannel => "no-channel",
             Self::NoChannelToClose => "no-channel-to-close",
             Self::NoQuotes => "no-quotes",
             Self::NoSnapshot => "no-snapshot",
+            Self::NoUsableChannel => "no-usable-channel",
             Self::NothingToSend => "nothing-to-send",
             Self::OnchainAmountOverMaximum { .. } => "amount-over-maximum",
             Self::OnchainOnly => "onchain-only",
@@ -377,6 +425,11 @@ impl WalletProblem {
             Self::RecoveryFeeRateOverLimit { .. } => "recovery-fee-rate-over-limit",
             Self::RecoveryUnrecorded { .. } => "recovery-unrecorded",
             Self::RequiredParameter => "required-parameter",
+            Self::SendAllAmountGiven => "all-to-fixed-amount",
+            Self::SendAllBelowMinimum { .. } => "below-payee-minimum",
+            Self::SendAllInsufficientForFee { .. } => "insufficient-for-fee",
+            Self::SendAllNoWholeSat { .. } => "no-whole-satoshi",
+            Self::SendAllNothing => "nothing-to-send-over-lightning",
             Self::SendRefused | Self::SendRefusedOverLimit { .. } => "send-refused",
             Self::SpliceOutRefused => "splice-out-refused",
             Self::SpliceStarting { .. } => "splice-starting",
@@ -388,6 +441,10 @@ impl WalletProblem {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm per problem type, each with its own text"
+    )]
     fn title(&self) -> &'static str {
         match self {
             Self::ActivityUnreadable => "The activity feed cannot be read",
@@ -433,6 +490,14 @@ impl WalletProblem {
             Self::LiquidityFeeOverLimit { .. } => "The LSP's fee is over the limit",
             Self::LiquidityRequestFailed => "Buying liquidity from the LSP failed",
             Self::LspUnavailable => "The LSP is not reachable",
+            Self::LnurlAmountOutsideSendable { .. } => "The service does not take this amount",
+            Self::LnurlBip353 => "BIP 353 names are not supported yet",
+            Self::LnurlInvalidAnswer => "The service's answer is not one the wallet can pay",
+            Self::LnurlInvoiceRefused => "The service's invoice is not the one asked for",
+            Self::LnurlRedirect => "The service redirects",
+            Self::LnurlServiceRefused => "The service refused",
+            Self::LnurlTimedOut => "The service did not answer in time",
+            Self::LnurlUnreachable { .. } => "The service cannot be reached",
             Self::MethodUnsupported { .. } => {
                 "The payment is by a method the wallet does not support"
             }
@@ -441,6 +506,7 @@ impl WalletProblem {
             Self::NoChannelToClose => "The wallet has no channel to close",
             Self::NoQuotes => "The LSP sells no liquidity for now",
             Self::NoSnapshot => "No route without a snapshot of the network",
+            Self::NoUsableChannel => "No channel is usable to send over now",
             Self::NothingToSend => "Nothing can be sent on chain at this fee rate",
             Self::OnchainAmountOverMaximum { .. } => {
                 "The amount is over what this wallet can send on chain at this fee rate"
@@ -474,6 +540,11 @@ impl WalletProblem {
             Self::RecoveryFeeRateBelowFloor => "The fee rate is below the relay floor",
             Self::RecoveryUnrecorded { .. } => "The sweep was broadcast but not yet recorded",
             Self::RequiredParameter => "The URI requires a parameter the wallet does not implement",
+            Self::SendAllAmountGiven => "An invoice with an amount cannot take `all`",
+            Self::SendAllBelowMinimum { .. } => "Everything is under the payee's minimum",
+            Self::SendAllInsufficientForFee { .. } => "The fee limit leaves nothing to send",
+            Self::SendAllNoWholeSat { .. } => "The payee takes no whole number of satoshis",
+            Self::SendAllNothing => "There is nothing to send",
             Self::SendRefused | Self::SendRefusedOverLimit { .. } => "The node refused the send",
             Self::SpliceOutRefused => "The node refused the splice-out",
             Self::SpliceStarting { .. } => "A splice of the wallet's is starting",
@@ -603,6 +674,33 @@ impl WalletProblem {
                 "The LSP did not answer, or refused the buy; ask again, or try another amount."
             }
             Self::LspUnavailable => "The wallet cannot reach the LSP; ask again once it can.",
+            Self::LnurlAmountOutsideSendable { .. } => {
+                "Name an amount from `min_msat` to `max_msat`."
+            }
+            Self::LnurlBip353 => {
+                "Names written with a bitcoin sign are BIP 353 ones; use a Lightning Address or \
+                 an LNURL."
+            }
+            Self::LnurlInvalidAnswer => {
+                "Nothing was sent; its causes say what the service answered wrongly."
+            }
+            Self::LnurlInvoiceRefused => {
+                "Nothing was sent; its causes say how the invoice differs from the one asked for."
+            }
+            Self::LnurlRedirect => {
+                "The wallet follows no redirect; give the service's final address or LNURL."
+            }
+            Self::LnurlServiceRefused => "Nothing was sent; its causes give the service's reason.",
+            Self::LnurlTimedOut => "Nothing was sent; ask again later.",
+            Self::LnurlUnreachable {
+                hint: NameHint::Bip353,
+            } => {
+                "Nothing was sent; check the address and ask again. The name may be a BIP 353 or \
+                 BOLT 12 one, such as at phoenixwallet.me, which is not supported yet."
+            }
+            Self::LnurlUnreachable {
+                hint: NameHint::None,
+            } => "Nothing was sent; check the target and ask again later.",
             Self::MethodUnsupported { .. } => {
                 "`bolt11` is paid only by `method`, which the wallet does not support; ask the \
                  payee for a BOLT11 invoice."
@@ -613,6 +711,22 @@ impl WalletProblem {
             Self::NoQuotes => {
                 "The LSP answered with no quote that can back an invoice; ask again later."
             }
+            Self::NoUsableChannel => {
+                "The channel to the LSP is offline or not yet open; ask again once it is usable."
+            }
+            Self::SendAllAmountGiven => "Leave `all` out: this invoice names the amount it asks.",
+            Self::SendAllBelowMinimum { .. } => {
+                "Everything that can be sent, `available_msat`, is under the payee's minimum, \
+                 `min_msat`; `required_balance_msat`, where given, is the balance that reaches it."
+            }
+            Self::SendAllInsufficientForFee { .. } => {
+                "The routing-fee limit, `required_fee_msat`, takes all of `limit_msat`; lower \
+                 `max_routing_fee_msat`, or receive more first."
+            }
+            Self::SendAllNoWholeSat { .. } => {
+                "The payee takes no whole number of satoshis from `min_msat` to `max_msat`."
+            }
+            Self::SendAllNothing => "Under one satoshi can be sent; receive more first.",
             Self::NoSnapshot => {
                 "The wallet could not fetch its first snapshot of the network from its RGS server, \
                  and found no route on the invoice's route hints alone. Ask again once the server \
@@ -840,11 +954,19 @@ impl WalletProblem {
             | Self::InvoiceUnreadable
             | Self::InvoiceUnrecorded
             | Self::LiquidityRequestFailed
+            | Self::LnurlBip353
+            | Self::LnurlInvalidAnswer
+            | Self::LnurlInvoiceRefused
+            | Self::LnurlRedirect
+            | Self::LnurlServiceRefused
+            | Self::LnurlTimedOut
+            | Self::LnurlUnreachable { .. }
             | Self::LspUnavailable
             | Self::NoChannel
             | Self::NoChannelToClose
             | Self::NoQuotes
             | Self::NoSnapshot
+            | Self::NoUsableChannel
             | Self::NothingToSend
             | Self::OnchainOnly
             | Self::OnchainPaymentBusy
@@ -862,6 +984,8 @@ impl WalletProblem {
             | Self::RecoveryFailed
             | Self::RecoveryFeeRateBelowFloor
             | Self::RequiredParameter
+            | Self::SendAllAmountGiven
+            | Self::SendAllNothing
             | Self::SendRefused
             | Self::SpliceOutRefused
             | Self::SpliceStarting { .. }
@@ -877,6 +1001,32 @@ impl WalletProblem {
                 vec![("payment_sizes", sizes_value(payment_sizes))]
             }
             Self::AmountOverLimit { limit } => vec![("limit_msat", msat(*limit))],
+            Self::LnurlAmountOutsideSendable { amount, min, max } => vec![
+                ("amount_msat", msat(*amount)),
+                ("min_msat", msat(*min)),
+                ("max_msat", msat(*max)),
+            ],
+            Self::SendAllBelowMinimum {
+                available,
+                min,
+                required_balance,
+            } => [
+                ("available_msat", msat(*available)),
+                ("min_msat", msat(*min)),
+            ]
+            .into_iter()
+            .chain(required_balance.map(|balance| ("required_balance_msat", msat(balance))))
+            .collect(),
+            Self::SendAllInsufficientForFee {
+                limit,
+                required_fee,
+            } => vec![
+                ("limit_msat", msat(*limit)),
+                ("required_fee_msat", msat(required_fee.0)),
+            ],
+            Self::SendAllNoWholeSat { min, max } => {
+                vec![("min_msat", msat(*min)), ("max_msat", msat(*max))]
+            }
             Self::BumpFeeRateTooLow { fee_rate, min } => vec![
                 ("fee_rate_sat_per_kvb", fee_rate.get().into()),
                 ("min_fee_rate_sat_per_kvb", min.sat_per_kvb().get().into()),
@@ -998,6 +1148,14 @@ impl WalletProblem {
             | Self::InvoiceUnrecorded
             | Self::LiquidityFeeOverLimit { .. }
             | Self::LiquidityRequestFailed
+            | Self::LnurlAmountOutsideSendable { .. }
+            | Self::LnurlBip353
+            | Self::LnurlInvalidAnswer
+            | Self::LnurlInvoiceRefused
+            | Self::LnurlRedirect
+            | Self::LnurlServiceRefused
+            | Self::LnurlTimedOut
+            | Self::LnurlUnreachable { .. }
             | Self::LspUnavailable
             | Self::MethodUnsupported { .. }
             | Self::MultipleChannels { .. }
@@ -1005,6 +1163,7 @@ impl WalletProblem {
             | Self::NoChannelToClose
             | Self::NoQuotes
             | Self::NoSnapshot
+            | Self::NoUsableChannel
             | Self::NothingToSend
             | Self::OnchainAmountOverMaximum { .. }
             | Self::OnchainOnly
@@ -1024,6 +1183,11 @@ impl WalletProblem {
             | Self::RecoveryFeeRateOverLimit { .. }
             | Self::RecoveryUnrecorded { .. }
             | Self::RequiredParameter
+            | Self::SendAllAmountGiven
+            | Self::SendAllBelowMinimum { .. }
+            | Self::SendAllInsufficientForFee { .. }
+            | Self::SendAllNoWholeSat { .. }
+            | Self::SendAllNothing
             | Self::SendRefused
             | Self::SendRefusedOverLimit { .. }
             | Self::SpliceOutRefused
@@ -1799,6 +1963,96 @@ fn onchain_send_problem(reason: &OnchainSendReason) -> WalletProblem {
     }
 }
 
+impl From<LnurlError> for Problem {
+    fn from(error: LnurlError) -> Self {
+        let problem = match &error {
+            LnurlError::Amount(outside) => WalletProblem::LnurlAmountOutsideSendable {
+                amount: outside.amount,
+                min: outside.min,
+                max: outside.max,
+            },
+            LnurlError::BodyTooLarge { .. }
+            | LnurlError::InvalidResponse { .. }
+            | LnurlError::Params { .. }
+            | LnurlError::Url { .. } => WalletProblem::LnurlInvalidAnswer,
+            LnurlError::Clock { .. } => WalletProblem::ClockBeforeEpoch,
+            LnurlError::Http { hint, .. } | LnurlError::HttpStatus { hint, .. } => {
+                WalletProblem::LnurlUnreachable { hint: *hint }
+            }
+            LnurlError::Invoice { .. } => WalletProblem::LnurlInvoiceRefused,
+            LnurlError::RedirectRefused { .. } => WalletProblem::LnurlRedirect,
+            LnurlError::ServiceRefused { .. } => WalletProblem::LnurlServiceRefused,
+            LnurlError::Shutdown(_) => WalletProblem::Stopping,
+            LnurlError::TimedOut { .. } => WalletProblem::LnurlTimedOut,
+        };
+        let mut answer = Self::wallet(problem, error.kind(), &error);
+        // The transport error's own cause can name the address connected to.
+        if let LnurlError::Http { source, .. } = &error {
+            eprintln!("tenderd: warning: {}", chain(&error).join(": "));
+            answer.causes = vec![error.to_string(), source.to_string()];
+        }
+        answer
+    }
+}
+
+impl From<LnurlSendError> for Problem {
+    fn from(error: LnurlSendError) -> Self {
+        let kind = error.kind();
+        match error {
+            LnurlSendError::Lnurl(error) => error.into(),
+            LnurlSendError::NoUsableChannel => {
+                Self::wallet(WalletProblem::NoUsableChannel, kind, &error)
+            }
+            LnurlSendError::SendAll(ref source) => {
+                Self::wallet(send_all_problem(source), kind, &error)
+            }
+        }
+    }
+}
+
+impl From<Bolt11SendAllError> for Problem {
+    fn from(error: Bolt11SendAllError) -> Self {
+        let kind = error.kind();
+        match error {
+            Bolt11SendAllError::AmountGiven { .. } => {
+                Self::wallet(WalletProblem::SendAllAmountGiven, kind, &error)
+            }
+            Bolt11SendAllError::NoUsableChannel { .. } => {
+                Self::wallet(WalletProblem::NoUsableChannel, kind, &error)
+            }
+            Bolt11SendAllError::Refused(refused) => refused.into(),
+            Bolt11SendAllError::SendAll { ref source, .. } => {
+                Self::wallet(send_all_problem(source), kind, &error)
+            }
+        }
+    }
+}
+
+fn send_all_problem(error: &SendAllError) -> WalletProblem {
+    match *error {
+        SendAllError::BelowMinimum {
+            available,
+            min,
+            required_balance,
+        } => WalletProblem::SendAllBelowMinimum {
+            available,
+            min,
+            required_balance,
+        },
+        SendAllError::InsufficientForFee {
+            limit,
+            required_fee,
+        } => WalletProblem::SendAllInsufficientForFee {
+            limit,
+            required_fee,
+        },
+        SendAllError::NoWholeSatInRange { min, max } => {
+            WalletProblem::SendAllNoWholeSat { min, max }
+        }
+        SendAllError::NothingToSend => WalletProblem::SendAllNothing,
+    }
+}
+
 impl From<JsonRejection> for Problem {
     fn from(rejection: JsonRejection) -> Self {
         let kind = match &rejection {
@@ -1815,7 +2069,7 @@ impl From<JsonRejection> for Problem {
 #[cfg(test)]
 mod tests {
     use tender_node::bitcoin::constants::ChainHash;
-    use tender_node::{InvoiceCurrency, InvoiceCursor, NodeError};
+    use tender_node::{InvoiceCurrency, InvoiceCursor, NodeError, SendState};
 
     use super::*;
 
@@ -3699,5 +3953,99 @@ mod tests {
                 (503, "/problems/stopping".to_string(), expected)
             );
         }
+    }
+
+    #[test]
+    fn a_service_that_gives_no_invoice_answers_by_what_it_did() {
+        let host = || "pay.example".to_string();
+        let answer = |error: LnurlError| {
+            let details = Problem::from(error).details();
+            (details.status, details.kind, details.detail)
+        };
+        for (error, status, kind) in [
+            (
+                LnurlError::RedirectRefused { host: host() },
+                422,
+                "/problems/lnurl-redirect-refused",
+            ),
+            (
+                LnurlError::ServiceRefused {
+                    host: host(),
+                    reason: "closed".to_string(),
+                },
+                503,
+                "/problems/lnurl-service-refused",
+            ),
+            (
+                LnurlError::TimedOut {
+                    waited: Duration::from_secs(15),
+                },
+                503,
+                "/problems/lnurl-timed-out",
+            ),
+            (
+                LnurlError::BodyTooLarge { host: host() },
+                422,
+                "/problems/lnurl-invalid-answer",
+            ),
+        ] {
+            let (got_status, got_kind, _) = answer(error);
+            assert_eq!((got_status, got_kind.as_str()), (status, kind));
+        }
+        for (hint, named) in [(NameHint::Bip353, true), (NameHint::None, false)] {
+            let (status, _, detail) = answer(LnurlError::HttpStatus {
+                host: host(),
+                status: 404,
+                hint,
+            });
+            assert_eq!(
+                (status, detail.contains("BIP 353")),
+                (503, named),
+                "{detail}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_send_of_everything_that_cannot_be_sized_names_its_figures() {
+        let below = LnurlSendError::SendAll(SendAllError::BelowMinimum {
+            available: Msat(1_000),
+            min: Msat(5_000),
+            required_balance: Some(Msat(56_050)),
+        });
+        let details = Problem::from(below).details();
+        assert_eq!(details.status, 422);
+        assert_eq!(details.fields["required_balance_msat"], "56050");
+        assert_eq!(details.fields["min_msat"], "5000");
+        let unreachable = LnurlSendError::SendAll(SendAllError::BelowMinimum {
+            available: Msat(0),
+            min: Msat(u64::MAX),
+            required_balance: None,
+        });
+        assert!(
+            !Problem::from(unreachable)
+                .details()
+                .fields
+                .contains_key("required_balance_msat")
+        );
+        let none = Problem::from(LnurlSendError::NoUsableChannel).details();
+        assert_eq!(
+            (none.status, none.kind.as_str()),
+            (503, "/problems/no-usable-channel")
+        );
+        let fixed = Problem::from(Bolt11SendAllError::AmountGiven {
+            payment_hash: HASH,
+            invoice: Msat(1_000),
+        })
+        .details();
+        assert_eq!(
+            (fixed.status, fixed.kind.as_str()),
+            (422, "/problems/all-to-fixed-amount")
+        );
+        let earlier = Problem::from(Bolt11SendAllError::Refused(PayError::Duplicate {
+            payment_hash: HASH,
+            state: SendState::Pending,
+        }));
+        assert_eq!(earlier.details().status, 409);
     }
 }

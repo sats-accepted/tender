@@ -29,9 +29,9 @@ use tender_core::fee_rate::SatPerVb;
 
 use crate::domain::{
     ActivityPage, Address, Balance, Channel, CloseAccepted, CloseMode, Cursor, EventError, Hex32,
-    InvalidResponse, Invoice, InvoicePage, InvoiceRequest, Made, Node, OnchainAmount,
-    OnchainPayment, OnchainPaymentRequest, OnchainSendId, Payment, PaymentHash, PaymentRequest,
-    Recovery, StreamEvent, parse_event,
+    InvalidResponse, Invoice, InvoicePage, InvoiceRequest, LnurlInvoice, LnurlInvoiceRequest, Made,
+    Node, OnchainPayment, OnchainPaymentRequest, OnchainSendId, Payment, PaymentHash,
+    PaymentRequest, Recovery, SendAmount, StreamEvent, parse_event,
 };
 
 /// RFC 9457 Problem Details as the CLI formats one, with the answer's `Location`.
@@ -551,14 +551,34 @@ impl Client {
         Invoice::try_from(raw).map_err(|source| invalid(Method::GET, path, source))
     }
 
+    /// Asks the daemon for an invoice from an LNURL-pay service; nothing is paid.
+    pub async fn create_lnurl_invoice(
+        &self,
+        request: &LnurlInvoiceRequest,
+    ) -> Result<LnurlInvoice, ClientError> {
+        let path = "/lnurl-invoices";
+        let (amount_msat, all) = sized(Some(request.amount));
+        let body = wire::NewLnurlInvoice {
+            target: request.target.to_string(),
+            amount_msat,
+            all,
+            max_routing_fee_msat: request.max_routing_fee.map(|fee| MsatString(fee.0)),
+        };
+        let answer: Answer<wire::LnurlInvoice> = self.post_wire(path, &body).await?;
+        LnurlInvoice::try_from(answer.resource)
+            .map_err(|source| invalid(Method::POST, path, source))
+    }
+
     pub async fn create_payment(
         &self,
         request: &PaymentRequest,
     ) -> Result<Answer<Payment>, ClientError> {
         let path = "/payments";
+        let (amount_msat, all) = sized(request.amount);
         let body = wire::NewPayment {
             bolt11: request.bolt11.clone(),
-            amount_msat: request.amount.map(MsatString),
+            amount_msat,
+            all,
             max_routing_fee_msat: request.max_routing_fee.map(|fee| MsatString(fee.0)),
         };
         let answer: Answer<wire::Payment> = self.post_wire(path, &body).await?;
@@ -581,8 +601,8 @@ impl Client {
     ) -> Result<Answer<OnchainPayment>, ClientError> {
         let path = "/onchain-payments";
         let (amount_msat, all) = match request.amount {
-            OnchainAmount::All => (None, true),
-            OnchainAmount::Exact(amount) => (Some(MsatString(amount)), false),
+            SendAmount::All => (None, true),
+            SendAmount::Exact(amount) => (Some(MsatString(amount)), false),
         };
         let (fee_priority, fee_rate_sat_per_kvb, below_estimate) = match request.fee {
             None => (None, None, false),
@@ -646,6 +666,15 @@ impl Client {
             parser: Parser::default(),
             ready: VecDeque::new(),
         })
+    }
+}
+
+/// `amount` as the `amount_msat` and `all` of a request body.
+fn sized(amount: Option<SendAmount>) -> (Option<MsatString>, bool) {
+    match amount {
+        Some(SendAmount::All) => (None, true),
+        Some(SendAmount::Exact(amount)) => (Some(MsatString(amount)), false),
+        None => (None, false),
     }
 }
 

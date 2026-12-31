@@ -605,6 +605,42 @@ pub struct NewPayment {
     /// of the amount plus 50 sat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_routing_fee_msat: Option<MsatString>,
+    /// Send everything, to an invoice that names no amount; only `POST /payments` takes it, and
+    /// not with `amount_msat`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all: bool,
+}
+
+/// An invoice to ask an LNURL-pay service for, with one of `amount_msat` and `all`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct NewLnurlInvoice {
+    /// A Lightning Address or `lnurl1...`, bare or behind `lightning:`.
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amount_msat: Option<MsatString>,
+    /// Size the invoice to everything the wallet can send.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all: bool,
+    /// As in [`NewPayment`]; with `all`, the amount leaves this much of the balance for fees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_routing_fee_msat: Option<MsatString>,
+}
+
+/// An invoice from an LNURL-pay service, checked and not paid. To pay it at most once, give
+/// `invoice` as `bolt11` and `max_routing_fee_msat` to `POST /payments`, naming no amount.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct LnurlInvoice {
+    pub invoice: String,
+    pub payment_hash: String,
+    pub amount_msat: MsatString,
+    pub max_routing_fee_msat: MsatString,
+    /// Whether the service's maximum cut a send of everything short.
+    pub clamped: bool,
+    /// The service's own description, untrusted text.
+    pub description: String,
 }
 
 /// Where a send is in its life: pending, then succeeded or failed.

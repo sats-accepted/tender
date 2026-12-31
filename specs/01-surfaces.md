@@ -180,7 +180,8 @@ detection.
   | `/invoices` | `GET` | One page of invoices, newest first by creation order (`?cursor=`) |
   | `/invoices` | `POST` | Makes an invoice within the liquidity-fee limit; response carries `lsp_fee_msat` (the quote's opening fee, 0 over a channel; spec 00, Liquidity) |
   | `/invoices/{payment_hash}` | `GET` | An invoice, its QR text, state (`open`, `paid`, `expired`), amounts once paid, and latest failure while open |
-  | `/payments` | `POST` | Sends to a BOLT11 invoice (bare, `lightning:`, or BIP 321 `bitcoin:` URI) within the routing-fee limit, with optional `amount_msat` for amountless invoices |
+  | `/lnurl-invoices` | `POST` | Gets a checked invoice from an LNURL-pay service for `amount_msat` or `all: true` (mutually exclusive), without sending (`NewLnurlInvoice` and `LnurlInvoice` in `crates/api`) |
+  | `/payments` | `POST` | Sends to a BOLT11 invoice (bare, `lightning:`, or BIP 321 `bitcoin:` URI) within the routing-fee limit, with optional `amount_msat` or `all: true` (mutually exclusive) for amountless invoices |
   | `/payments/estimate-fee` | `POST` | Estimates the routing fee of a `POST /payments` request without sending (Invoices and sends) |
   | `/payments/preflight` | `POST` | Checks a `POST /payments` request without sending (Invoices and sends) |
   | `/payments/{payment_hash}` | `GET` | The send to an invoice, every attempt one resource (`pending`, `succeeded`, `failed`) |
@@ -252,6 +253,27 @@ detection.
   or the estimate has the type and status the same refusal of a send has. An
   estimate that the node fails unexpectedly is `500`
   `/problems/fee-estimate-failed`.
+- `POST /payments` with `all: true` sizes a send of everything to an invoice
+  that names no amount (spec 03, A send of everything) and makes it, keyed by
+  the invoice's payment hash as any other send: a repeat is `409` once one is
+  pending or succeeded, whatever the balance is by then. An invoice that names
+  an amount is refused. The preflight and the estimate refuse `all` as a
+  malformed body.
+- `POST /lnurl-invoices` creates and sends nothing and answers `200 OK`
+  (Invoices and sends). The caller pays with `POST /payments`, naming the
+  answer's `invoice` and `max_routing_fee_msat` and no amount. A service cannot
+  be asked through `POST /payments` itself, as each request would get another
+  invoice and a repeat after a lost answer would pay twice.
+  - A `target` that is no Lightning Address or LNURL, or a body naming both or
+    neither of `amount_msat` and `all`, is `400`. A BIP 353 name is `422`.
+  - `503`: no usable channel, or the service cannot be reached, does not
+    answer in time, answers another status than `2xx`, or refuses.
+  - `422`: the service redirects, returns an answer or invoice the wallet does
+    not accept, an amount outside what the service takes, or a send of
+    everything that cannot be sized. One under the service's minimum names
+    `required_balance_msat` where the least balance that would send it fits.
+  - No answer carries the cause of a failed connection, which can name the
+    address connected to; the daemon writes it to its own log.
 - `POST /onchain-payments/preflight` creates nothing and answers `200 OK`. It
   is a `POST` for the same reasons, and takes the fields of
   `POST /onchain-payments` except `id` (`PreflightOnchainPayment` in
@@ -676,7 +698,12 @@ detection.
   send the wallet already made to the invoice reads it at once, because no
   event is replayed for a send that has ended, and follows it while it is
   pending. A `pay` answered with a send to another invoice its text names stops
-  there, naming both. CLI `pay` to an address takes `--fee-priority
+  there, naming both. CLI `pay` to a Lightning Address or LNURL takes an amount
+  or `--all`, asks `/lnurl-invoices`, and prints the invoice on stderr before
+  it posts it to `/payments`. A failure after that names the invoice: `tender
+  pay <invoice>` repeats that send at most once, where the address would get a
+  new invoice. `--all` also pays an invoice that names no amount. CLI `pay` to
+  an address takes `--fee-priority
   <low|medium|high>` or `--fee-rate <sat/vB>`, never both, with up to three
   decimals. CLI `bump <id> <sat/vB>` takes the same decimal rate. It
   subscribes to `/events` and reads the send before posting `/onchain-payments/{id}/bump`. On a direct bump
@@ -1092,6 +1119,7 @@ failures. Spec 05, Failure modes, covers remote VSS lease failures, and spec
 | Failure | What the user sees | Who holds the funds |
 |---|---|---|
 | The daemon is not running | The CLI refuses each command, naming the socket it tried | Unaffected; nothing moved |
+| The answer to a `tender pay` of a Lightning Address or LNURL is lost | The error names the invoice already printed; `tender pay` of that invoice follows the send or makes it, and never a second one. Paying the address again is another send | The payee's if the send settled, else the wallet's |
 | A process of another user connects to the socket | The daemon refuses the connection | Unaffected; nothing moved |
 | The socket's directory is open to other users | The daemon refuses to start, naming the directory | Unaffected; nothing moved |
 | The CLI stops following (Ctrl-C, a closed terminal) | Nothing in the daemon changes: the invoice stays open, the send goes on | Unaffected |

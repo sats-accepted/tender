@@ -1154,9 +1154,11 @@ earlier can already read the deposit and raise its `splice_in_held` or
 ### The CLI
 
 - `tender address` prints a new address.
-- `tender pay <destination> [amount | all] [--fee-priority <low|medium|high> |
-  --fee-rate <sat/vB> [--below-estimate]] [--id <id>] [--send-anyway]` takes
-  a BOLT11 invoice or an address. The library parses which one it is. For an address the CLI makes
+- `tender pay <destination> [amount | all | --all] [--fee-priority
+  <low|medium|high> | --fee-rate <sat/vB> [--below-estimate]] [--id <id>]
+  [--send-anyway]` takes a BOLT11 invoice, a Lightning Address or LNURL (spec
+  01, The API) or an address. The library parses which one it is. The amount is
+  in millisatoshis, and `all` and `--all` are the same. For an address the CLI makes
   the send's `id` (unless `--id` is given), prints it, and follows the send
   until it is `confirming` or `failed`, printing the `txid`, the fee in sat,
   and the rate and estimate in exact sat/vB. A rate is a decimal in sat/vB,

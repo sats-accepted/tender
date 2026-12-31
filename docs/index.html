@@ -251,7 +251,7 @@ footer {
 <header>
 <h1>Tender, explained</h1>
 <p class="lede">Self-custodial Lightning for merchants with one channel to the LSP, one spendable balance, and zero channel management. This page is a visual map; the <a href="../specs/00-overview.md">specs</a> hold the full rules and external evidence.</p>
-<p class="stamp">Checked against the code at <code class="commit" id="checked-against">bd3bb09</code>. See <a href="../README.md">README.md</a> to build and run the local regtest stack.</p>
+<p class="stamp">Checked against the code at <code class="commit" id="checked-against">f8ce9fe</code>. See <a href="../README.md">README.md</a> to build and run the local regtest stack.</p>
 </header>
 
 <nav aria-label="Contents">
@@ -355,7 +355,7 @@ footer {
 <path d="M494,200 L520,200 L520,235 L538,235" class="edge-muted" marker-end="url(#ar-mu)"/>
 <path d="M494,216 L520,216 L520,311 L538,311" class="edge-muted dashed" marker-end="url(#ar-mu)"/>
 </svg>
-<figcaption>All decisions live in <code>tender-core</code> or <code>tender-node</code>. Wire DTOs stay inside <code>crates/api</code> and the HTTP boundary; no daemon listener opens a TCP port. The wallet accepts an inbound channel only from the LSP and only with zero-fee commitments.</figcaption>
+<figcaption>All decisions live in <code>tender-core</code> or <code>tender-node</code>. Wire DTOs stay inside <code>crates/api</code> and the HTTP boundary; no daemon listener opens a TCP port. The wallet accepts an inbound channel only from the LSP and only with zero-fee commitments. To pay a Lightning Address or LNURL, it also asks the payee's service for the invoice over HTTPS, and checks the invoice before paying it.</figcaption>
 </figure>
 
 <p class="refs">Specs: <a href="../specs/00-overview.md#behaviour">spec 00, Behaviour</a>, <a href="../specs/01-surfaces.md#processes">spec 01, Processes</a>, <a href="../specs/02-keys.md#behaviour">spec 02, Keys</a>.</p>
@@ -487,8 +487,9 @@ footer {
 <li><strong>Fail fast before keypad.</strong> <code>Wallet::preflight_send</code> rejects duplicates, expired invoices, own invoices, and missing channels before an amountless keypad appears.</li>
 <li><strong>Non-blocking estimate.</strong> <code>Wallet::estimate_routing_fee</code> runs LDK's router read-only with the exact route parameters of a send and fills in <code>Est. fee</code> when ready.</li>
 <li><strong>Authoritative send.</strong> <code>POST /payments</code> re-runs every check under the payment reservation lock and publishes <code>payment_succeeded</code> or <code>payment_failed</code> over SSE.</li>
+<li><strong>Addresses and LNURL.</strong> A Lightning Address or LNURL first becomes a checked BOLT11 (<code>POST /lnurl-invoices</code>, which sends nothing), and that invoice is paid as any other, so repeating it cannot pay twice. The wallet can size the invoice to everything the fee limit leaves.</li>
 </ol>
-<p class="refs">Specs &amp; code: <a href="../specs/01-surfaces.md#invoices-and-sends">spec 01, Invoices and sends</a>, <a href="../specs/00-overview.md#routing">spec 00, Routing</a>, <a href="../crates/node/src/pay.rs"><code>node/pay.rs</code></a>.</p>
+<p class="refs">Specs &amp; code: <a href="../specs/01-surfaces.md#invoices-and-sends">spec 01, Invoices and sends</a>, <a href="../specs/00-overview.md#routing">spec 00, Routing</a>, <a href="../crates/node/src/pay.rs"><code>node/pay.rs</code></a>, <a href="../crates/node/src/lnurl.rs"><code>node/lnurl.rs</code></a>.</p>
 
 <h3 id="mech-onchain-send">3. On-chain send, splice-out, and RBF fee bump</h3>
 <p>With a usable channel, on-chain sends splice directly out of it. Without a channel, the wallet spends confirmed unlocked on-chain coins via prepare-persist-broadcast.</p>

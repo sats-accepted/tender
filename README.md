@@ -137,7 +137,7 @@ just net-up 30         # bitcoind, an Esplora server, the LSP, a payer, an RGS s
 just tenderd init      # create a wallet, once
 just tenderd           # run the daemon, until Ctrl-C
 just tender balance    # in another shell
-just tender pay '<text>' [<msat>|all] [--fee-priority low|medium|high | --fee-rate <sat/vB> [--below-estimate]]  # pay an invoice or address (msat, unlike net-pay's sats)
+just tender pay '<text>' [<msat>|--all] [--fee-priority low|medium|high | --fee-rate <sat/vB> [--below-estimate]]  # pay an invoice, Lightning Address, LNURL or address (msat, unlike net-pay's sats)
 just tender bump <id> <sat/vB>  # fee-bump a confirming on-chain send; decimals such as 0.5 work
 just tender close [--force --yes]  # close the channel, cooperatively unless forced
 just tender recover [--fee-rate <sat/vB>] [--dry-run]  # after a restore, sweep channels the LSP force-closed

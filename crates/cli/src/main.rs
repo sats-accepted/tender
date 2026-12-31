@@ -21,9 +21,9 @@ use domain::{
     ActivityEntry, ActivityItem, ActivityKind, ActivityPage, BumpId, Channel, ChannelState,
     Checkpoint, Close, CloseAccepted, CloseMode, ClosingType, Commitments, CooperativeStage,
     Cursor, Failure, Forced, Funding, Hex32, Invoice, InvoiceItem, InvoicePage, InvoiceRequest,
-    InvoiceState, ListedInvoice, OnchainAmount, OnchainPayment, OnchainPaymentRequest,
+    InvoiceState, ListedInvoice, LnurlInvoiceRequest, OnchainPayment, OnchainPaymentRequest,
     OnchainPaymentState, OnchainSendId, Payment, PaymentHash, PaymentRequest, PaymentState,
-    Recovery, StreamEvent,
+    Recovery, SendAmount, StreamEvent,
 };
 use tender_api::default_socket;
 use tender_api::time::rfc3339;
@@ -36,6 +36,7 @@ use tender_core::closing::Unlocks;
 use tender_core::fee_limit::MaxRoutingFee;
 use tender_core::fee_rate::{FeePriority, SatPerKvb, SatPerVb};
 use tender_core::invoice::Paid;
+use tender_core::lnurl::LnurlTarget;
 use tender_core::network::Network;
 use tender_core::onchain_send::{FeeSelection, NamedRate};
 use tender_core::report::causes;
@@ -156,16 +157,21 @@ enum Command {
         #[arg(long, value_name = "TOKEN")]
         cursor: Option<Cursor>,
     },
-    /// Pay a BOLT11 invoice or an on-chain address, then follow the payment until it settles
+    /// Pay a BOLT11 invoice, a Lightning Address or LNURL, or an on-chain address, then follow
+    /// the payment until it settles
     Pay {
-        /// The invoice or address as scanned or pasted: bare, behind `lightning:`, or in a BIP 321
-        /// `bitcoin:` URI, in lowercase or uppercase
+        /// The invoice, address or LNURL as scanned or pasted: bare, behind `lightning:`, or (an
+        /// invoice or on-chain address) in a BIP 321 `bitcoin:` URI, in lowercase or uppercase
         destination: String,
-        /// The amount in millisatoshis, or `all` to send everything on chain
+        /// The amount in millisatoshis, or `all` to send everything
         amount: Option<PayAmount>,
-        /// The amount, in millisatoshis, for an invoice that names none (or an on-chain address)
+        /// The amount, in millisatoshis, for an invoice that names none (or an LNURL or on-chain
+        /// address)
         #[arg(long)]
         amount_msat: Option<u64>,
+        /// Send everything, over Lightning or on chain
+        #[arg(long)]
+        all: bool,
         /// The most to pay in routing fees, in millisatoshis [default: the daemon's, else 1% of
         /// the amount plus 50 sat]
         #[arg(long, env = "TENDER_MAX_ROUTING_FEE_MSAT")]
@@ -227,7 +233,7 @@ enum Command {
 
 #[derive(Debug, thiserror::Error)]
 enum CliError {
-    #[error("amount was given both positionally and with --amount-msat; pass it once")]
+    #[error("give one of a positional amount, --amount-msat and --all")]
     AmountGivenTwice,
     #[error("--below-estimate requires --fee-rate")]
     BelowEstimateWithoutRate,
@@ -316,6 +322,21 @@ enum CliError {
         path: Cow<'static, str>,
         request: String,
     },
+    #[error("a Lightning Address or LNURL needs an amount in millisatoshis, or --all")]
+    LnurlAmountMissing,
+    #[error(
+        "paying the service's invoice did not complete; to try again run `tender pay {invoice}`, \
+         which pays it at most once, and not the address or LNURL, which asks for a new invoice"
+    )]
+    LnurlPayment {
+        invoice: String,
+        #[source]
+        source: Box<dyn Error>,
+    },
+    #[error(
+        "the service returned an invoice the wallet already sent to ({path}); nothing new was paid"
+    )]
+    LnurlReusedInvoice { path: String },
     #[error("the wallet has {count} channels; name one with --channel")]
     MultipleChannels { count: usize },
     #[error("there is no channel to close")]
@@ -337,7 +358,7 @@ enum CliError {
         refusal: Box<ClientError>,
     },
     #[error(
-        "on-chain options (`all`, --fee-rate, --fee-priority, --below-estimate, --id, --send-anyway) apply only to on-chain addresses"
+        "on-chain options (--fee-rate, --fee-priority, --below-estimate, --id, --send-anyway) apply only to on-chain addresses"
     )]
     OnchainOptionForLightning,
     #[error("on-chain payment {path} failed: {failure}")]
@@ -353,7 +374,7 @@ enum CliError {
         path: String,
         failure: Option<Failure>,
     },
-    #[error("--max-routing-fee-msat applies only to Lightning invoices")]
+    #[error("--max-routing-fee-msat applies only to Lightning payments")]
     RoutingFeeOnChain,
     #[error(
         "the text pays payment {pays} and also names payment {sent}, which the wallet already \
@@ -1019,6 +1040,14 @@ async fn pay(
     client: &Client,
     request: &PaymentRequest,
 ) -> Result<SucceededPayment, Box<dyn Error>> {
+    pay_with(client, request, true).await
+}
+
+async fn pay_with(
+    client: &Client,
+    request: &PaymentRequest,
+    allow_earlier: bool,
+) -> Result<SucceededPayment, Box<dyn Error>> {
     let mut interrupts = interrupts();
     let cancelled = CliError::Cancelled {
         path: Cow::Borrowed("/payments"),
@@ -1038,6 +1067,9 @@ async fn pay(
     .await?;
     let path = match posted {
         Posted::Earlier(path) => {
+            if !allow_earlier {
+                return Err(CliError::LnurlReusedInvoice { path }.into());
+            }
             eprintln!("a send to this invoice already exists at {path}");
             // Events are not replayed, so a send that already ended is learnt only by reading it.
             let stopped = CliError::Stopped { path: path.clone() };
@@ -1637,6 +1669,7 @@ async fn bump_onchain(
 #[derive(Debug, Eq, PartialEq)]
 enum Target {
     Bolt11,
+    Lnurl(LnurlTarget),
     OnChain { address: String, asked: Option<Sat> },
     Unknown,
 }
@@ -1653,8 +1686,7 @@ fn classify_destination(text: &str, network: Option<Network>, has_amount: bool) 
     for &net in networks {
         match scan_destination(text, net, Duration::ZERO) {
             Ok(Destination::Bolt11(_)) => return Target::Bolt11,
-            // Unknown goes to `/payments`, whose daemon refuses it by name.
-            Ok(Destination::Lnurl(_)) => return Target::Unknown,
+            Ok(Destination::Lnurl(target)) => return Target::Lnurl(target),
             Ok(Destination::OnChain(payee)) => {
                 return Target::OnChain {
                     address: payee.address().to_string(),
@@ -1685,6 +1717,7 @@ struct PayInput {
     destination: String,
     amount: Option<PayAmount>,
     amount_msat: Option<u64>,
+    all: bool,
     max_routing_fee_msat: Option<u64>,
     fee_priority: Option<FeePriority>,
     fee_rate: Option<SatPerKvb>,
@@ -1697,9 +1730,10 @@ struct PayInput {
 #[derive(Debug, Eq, PartialEq)]
 enum PlannedPay {
     Bolt11(PaymentRequest),
+    Lnurl(LnurlInvoiceRequest),
     OnChain {
         address: String,
-        amount: OnchainAmount,
+        amount: SendAmount,
         fee: Option<FeeSelection>,
         id: Option<OnchainSendId>,
         send_anyway: bool,
@@ -1707,18 +1741,25 @@ enum PlannedPay {
 }
 
 fn plan_pay(input: PayInput) -> Result<PlannedPay, CliError> {
-    let amount = match (input.amount, input.amount_msat) {
-        (Some(_), Some(_)) => return Err(CliError::AmountGivenTwice),
-        (Some(amount), None) => Some(amount),
-        (None, Some(msat)) => Some(PayAmount::Msat(Msat(msat))),
-        (None, None) => None,
+    let amount = match (input.amount, input.amount_msat, input.all) {
+        (Some(amount), None, false) => Some(amount),
+        (None, Some(msat), false) => Some(PayAmount::Msat(Msat(msat))),
+        (None, None, true) => Some(PayAmount::All),
+        (None, None, false) => None,
+        _ => return Err(CliError::AmountGivenTwice),
     };
-    let has_onchain_option = matches!(amount, Some(PayAmount::All))
-        || input.fee_priority.is_some()
+    let onchain_flag = input.fee_priority.is_some()
         || input.fee_rate.is_some()
         || input.below_estimate
         || input.id.is_some()
         || input.send_anyway;
+    let lightning_amount = amount.map(|amount| match amount {
+        PayAmount::All => SendAmount::All,
+        PayAmount::Msat(amount) => SendAmount::Exact(amount),
+    });
+    let max_routing_fee = input
+        .max_routing_fee_msat
+        .map(|fee| MaxRoutingFee(Msat(fee)));
     let target = classify_destination(&input.destination, input.network, amount.is_some());
     let plan_onchain = |address: String, asked: Option<Sat>| -> Result<PlannedPay, CliError> {
         if input.max_routing_fee_msat.is_some() {
@@ -1745,11 +1786,11 @@ fn plan_pay(input: PayInput) -> Result<PlannedPay, CliError> {
                         given,
                     });
                 }
-                OnchainAmount::Exact(given)
+                SendAmount::Exact(given)
             }
-            (Some(asked), None) => OnchainAmount::Exact(Msat::from(asked)),
-            (None, Some(PayAmount::All)) => OnchainAmount::All,
-            (None, Some(PayAmount::Msat(given))) => OnchainAmount::Exact(given),
+            (Some(asked), None) => SendAmount::Exact(Msat::from(asked)),
+            (None, Some(PayAmount::All)) => SendAmount::All,
+            (None, Some(PayAmount::Msat(given))) => SendAmount::Exact(given),
             (None, None) => return Err(CliError::OnchainAmountMissing),
         };
         Ok(PlannedPay::OnChain {
@@ -1761,41 +1802,92 @@ fn plan_pay(input: PayInput) -> Result<PlannedPay, CliError> {
         })
     };
     let plan_bolt11 = |bolt11: String| -> Result<PlannedPay, CliError> {
-        if has_onchain_option {
+        if onchain_flag {
             return Err(CliError::OnchainOptionForLightning);
         }
-        let amount = match amount {
-            None => None,
-            Some(PayAmount::All) => return Err(CliError::OnchainOptionForLightning),
-            Some(PayAmount::Msat(amount)) => Some(amount),
-        };
         Ok(PlannedPay::Bolt11(PaymentRequest {
             bolt11,
-            amount,
-            max_routing_fee: input
-                .max_routing_fee_msat
-                .map(|fee| MaxRoutingFee(Msat(fee))),
+            amount: lightning_amount,
+            max_routing_fee,
         }))
     };
-    match (target, has_onchain_option) {
+    let plan_lnurl = |target: LnurlTarget| -> Result<PlannedPay, CliError> {
+        if onchain_flag {
+            return Err(CliError::OnchainOptionForLightning);
+        }
+        Ok(PlannedPay::Lnurl(LnurlInvoiceRequest {
+            target,
+            amount: lightning_amount.ok_or(CliError::LnurlAmountMissing)?,
+            max_routing_fee,
+        }))
+    };
+    match (target, onchain_flag) {
         (Target::Bolt11, _) | (Target::Unknown, false) => plan_bolt11(input.destination),
+        (Target::Lnurl(target), _) => plan_lnurl(target),
         (Target::OnChain { address, asked }, _) => plan_onchain(address, asked),
         (Target::Unknown, true) => plan_onchain(input.destination.trim().to_string(), None),
     }
 }
 
+/// Pays an invoice of the service's, giving it to `tell` before the daemon is asked to pay, so
+/// a send whose outcome is lost can be tried again as that invoice.
+async fn pay_lnurl(
+    client: &Client,
+    request: &LnurlInvoiceRequest,
+    mut tell: impl FnMut(String),
+) -> Result<SucceededPayment, Box<dyn Error>> {
+    let mut interrupts = interrupts();
+    let cancelled = CliError::Cancelled {
+        path: Cow::Borrowed("/lnurl-invoices"),
+    };
+    let invoice = unless_interrupted(&mut interrupts, cancelled, async {
+        Ok(client.create_lnurl_invoice(request).await?)
+    })
+    .await?;
+    tell(format!("invoice {}", invoice.invoice));
+    if invoice.clamped {
+        tell(format!(
+            "the service takes at most {}, so not everything is sent",
+            invoice.amount
+        ));
+    }
+    let payment = PaymentRequest {
+        bolt11: invoice.invoice,
+        amount: None,
+        max_routing_fee: Some(invoice.max_routing_fee),
+    };
+    pay_with(client, &payment, false).await.map_err(|source| {
+        if source
+            .downcast_ref::<CliError>()
+            .is_some_and(|err| matches!(err, CliError::LnurlReusedInvoice { .. }))
+        {
+            return source;
+        }
+        CliError::LnurlPayment {
+            invoice: payment.bolt11,
+            source,
+        }
+        .into()
+    })
+}
+
+fn print_paid(paid: &SucceededPayment) -> Result<(), CliError> {
+    print(
+        "the payment sent",
+        format!(
+            "paid {}, routing fee {}",
+            domain::shown(paid.amount),
+            domain::shown(paid.fee)
+        ),
+    )
+}
+
 async fn run_pay(client: &Client, input: PayInput) -> Result<(), Box<dyn Error>> {
     match plan_pay(input)? {
-        PlannedPay::Bolt11(request) => {
-            let paid = pay(client, &request).await?;
-            print(
-                "the payment sent",
-                format!(
-                    "paid {}, routing fee {}",
-                    domain::shown(paid.amount),
-                    domain::shown(paid.fee)
-                ),
-            )?;
+        PlannedPay::Bolt11(request) => print_paid(&pay(client, &request).await?)?,
+        PlannedPay::Lnurl(request) => {
+            let paid = pay_lnurl(client, &request, |line| eprintln!("{line}")).await?;
+            print_paid(&paid)?;
         }
         PlannedPay::OnChain {
             address,
@@ -2331,6 +2423,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
             destination,
             amount,
             amount_msat,
+            all,
             max_routing_fee_msat,
             fee_priority,
             fee_rate,
@@ -2344,6 +2437,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
                     destination,
                     amount,
                     amount_msat,
+                    all,
                     max_routing_fee_msat,
                     fee_priority,
                     fee_rate,
@@ -2970,6 +3064,7 @@ mod tests {
             destination: destination.to_string(),
             amount: None,
             amount_msat: None,
+            all: false,
             max_routing_fee_msat: None,
             fee_priority: None,
             fee_rate: None,
@@ -3007,7 +3102,7 @@ mod tests {
             bare,
             PlannedPay::OnChain {
                 address: REGTEST_ADDR.to_string(),
-                amount: OnchainAmount::Exact(Msat(50_000_000)),
+                amount: SendAmount::Exact(Msat(50_000_000)),
                 fee: Some(FeeSelection::Custom(NamedRate {
                     rate: SatPerKvb::new(500).unwrap(),
                     below_estimate: true,
@@ -3023,7 +3118,7 @@ mod tests {
             from_uri,
             PlannedPay::OnChain {
                 address: REGTEST_ADDR.to_string(),
-                amount: OnchainAmount::Exact(Msat(50_000_000)),
+                amount: SendAmount::Exact(Msat(50_000_000)),
                 fee: None,
                 id: None,
                 send_anyway: false,
@@ -3132,7 +3227,7 @@ mod tests {
             planned,
             PlannedPay::Bolt11(PaymentRequest {
                 bolt11: invoice.clone(),
-                amount: Some(Msat(1_000_000)),
+                amount: Some(SendAmount::Exact(Msat(1_000_000))),
                 max_routing_fee: None,
             })
         );
@@ -3152,16 +3247,24 @@ mod tests {
                 send_anyway: true,
                 ..pay_input(&invoice)
             },
-            PayInput {
-                amount: Some(PayAmount::All),
-                ..pay_input(&invoice)
-            },
         ] {
             assert!(matches!(
                 plan_pay(bad),
                 Err(CliError::OnchainOptionForLightning)
             ));
         }
+        assert_eq!(
+            plan_pay(PayInput {
+                all: true,
+                ..pay_input(&invoice)
+            })
+            .unwrap(),
+            PlannedPay::Bolt11(PaymentRequest {
+                bolt11: invoice.clone(),
+                amount: Some(SendAmount::All),
+                max_routing_fee: None,
+            })
+        );
     }
 
     #[test]
@@ -3325,6 +3428,278 @@ mod tests {
             plan_pay(input("not an address")),
             Ok(PlannedPay::OnChain { .. })
         ));
+    }
+
+    #[test]
+    fn plan_pay_asks_the_service_of_an_address_or_lnurl() {
+        let planned = |input| plan_pay(input).unwrap();
+        let address = PayInput {
+            amount: Some(PayAmount::Msat(Msat(5_000))),
+            max_routing_fee_msat: Some(7),
+            ..pay_input("Shop@Pay.Example")
+        };
+        assert_eq!(
+            planned(address),
+            PlannedPay::Lnurl(LnurlInvoiceRequest {
+                target: "shop@pay.example".parse().unwrap(),
+                amount: SendAmount::Exact(Msat(5_000)),
+                max_routing_fee: Some(MaxRoutingFee(Msat(7))),
+            })
+        );
+        for input in [
+            PayInput {
+                all: true,
+                ..pay_input("lightning:shop@pay.example")
+            },
+            PayInput {
+                amount: Some(PayAmount::All),
+                ..pay_input("shop@pay.example")
+            },
+        ] {
+            assert!(matches!(
+                planned(input),
+                PlannedPay::Lnurl(LnurlInvoiceRequest {
+                    amount: SendAmount::All,
+                    ..
+                })
+            ));
+        }
+        assert!(matches!(
+            plan_pay(pay_input("shop@pay.example")),
+            Err(CliError::LnurlAmountMissing)
+        ));
+        assert!(matches!(
+            plan_pay(PayInput {
+                all: true,
+                fee_rate: SatPerKvb::new(2_000).ok(),
+                ..pay_input("shop@pay.example")
+            }),
+            Err(CliError::OnchainOptionForLightning)
+        ));
+        assert!(matches!(
+            plan_pay(PayInput {
+                all: true,
+                amount_msat: Some(1),
+                ..pay_input("shop@pay.example")
+            }),
+            Err(CliError::AmountGivenTwice)
+        ));
+    }
+
+    #[test]
+    fn pay_takes_all_as_a_flag() {
+        let parsed = Cli::try_parse_from(["tender", "pay", "shop@pay.example", "--all"]).unwrap();
+        assert!(matches!(parsed.command, Command::Pay { all: true, .. }));
+    }
+
+    /// Reads a request to the end of its headers and the body they announce.
+    async fn read_request(stream: &mut tokio::net::UnixStream) -> String {
+        use tokio::io::AsyncReadExt;
+
+        let mut read = Vec::new();
+        loop {
+            let text = String::from_utf8_lossy(&read).into_owned();
+            if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                let length = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length: "))
+                    .map_or(0, |length| length.parse().unwrap());
+                if body.len() >= length {
+                    return text;
+                }
+            }
+            let mut chunk = [0; 1024];
+            let count = stream.read(&mut chunk).await.unwrap();
+            assert!(count > 0, "the request ended early: {text}");
+            read.extend_from_slice(&chunk[..count]);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_lnurl_invoice_is_told_before_it_is_paid_and_named_if_the_send_is_lost() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::AsyncWriteExt;
+
+        let socket =
+            std::env::temp_dir().join(format!("tender-cli-lnurl-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&socket);
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let told = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = Arc::clone(&told);
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_request(&mut stream).await;
+            assert!(request.starts_with("POST /lnurl-invoices "), "{request}");
+            assert!(
+                request.ends_with(r#"{"target":"shop@pay.example","all":true}"#),
+                "{request}"
+            );
+            let body = json!({
+                "invoice": "lnbcrt1fetched",
+                "payment_hash": "07".repeat(32),
+                "amount_msat": "9000",
+                "max_routing_fee_msat": "50090",
+                "clamped": true,
+                "description": "coffee",
+            })
+            .to_string();
+            let response = |status, kind, body: &str| {
+                format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: {kind}\r\ncontent-length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+            };
+            stream
+                .write_all(response("200 OK", "application/json", &body).as_bytes())
+                .await
+                .unwrap();
+            let (mut events, _) = listener.accept().await.unwrap();
+            read_request(&mut events).await;
+            events
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n")
+                .await
+                .unwrap();
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_request(&mut stream).await;
+            let told_before = seen.lock().unwrap().clone();
+            assert!(request.starts_with("POST /payments "), "{request}");
+            assert!(
+                request.ends_with(r#"{"bolt11":"lnbcrt1fetched","max_routing_fee_msat":"50090"}"#),
+                "{request}"
+            );
+            // Hang up unanswered, as a daemon lost mid-request does.
+            drop(stream);
+            drop(events);
+            told_before
+        });
+
+        let request = LnurlInvoiceRequest {
+            target: "shop@pay.example".parse().unwrap(),
+            amount: SendAmount::All,
+            max_routing_fee: None,
+        };
+        let client = Client::new(socket.clone());
+        let error = pay_lnurl(&client, &request, |line| told.lock().unwrap().push(line))
+            .await
+            .unwrap_err();
+        let told_before = server.await.unwrap();
+        std::fs::remove_file(&socket).unwrap();
+
+        assert_eq!(
+            told_before,
+            [
+                "invoice lnbcrt1fetched".to_string(),
+                format!(
+                    "the service takes at most {}, so not everything is sent",
+                    Msat(9_000)
+                ),
+            ]
+        );
+        assert!(
+            matches!(
+                error.downcast_ref::<CliError>(),
+                Some(CliError::LnurlPayment { invoice, .. }) if invoice == "lnbcrt1fetched"
+            ),
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains("`tender pay lnbcrt1fetched`"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn pay_lnurl_refuses_an_invoice_the_wallet_already_sent_to() {
+        let dir = std::env::temp_dir();
+        let socket = dir.join(format!(
+            "tender-cli-lnurl-reuse-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let existing = format!("/payments/{}", "ab".repeat(32));
+        let location = existing.clone();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await;
+            let body = format!(
+                r#"{{"invoice":"lnbcrt1reused","payment_hash":"{}","amount_msat":"9000","max_routing_fee_msat":"50090","clamped":false,"description":"Shop"}}"#,
+                "ab".repeat(32)
+            );
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            tokio::io::AsyncWriteExt::write_all(&mut stream, answer.as_bytes())
+                .await
+                .unwrap();
+
+            let (mut events, _) = listener.accept().await.unwrap();
+            let _ = tokio::io::AsyncReadExt::read(&mut events, &mut buf).await;
+            tokio::io::AsyncWriteExt::write_all(
+                &mut events,
+                b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n",
+            )
+            .await
+            .unwrap();
+
+            let (mut pay_stream, _) = listener.accept().await.unwrap();
+            let _ = tokio::io::AsyncReadExt::read(&mut pay_stream, &mut buf).await;
+            let problem = r#"{"type":"/problems/payment-exists","title":"A send to this invoice already exists","status":409,"detail":"exists","causes":[]}"#;
+            let conflict = format!(
+                "HTTP/1.1 409 Conflict\r\ncontent-type: application/problem+json\r\nlocation: {location}\r\ncontent-length: {}\r\n\r\n{problem}",
+                problem.len()
+            );
+            tokio::io::AsyncWriteExt::write_all(&mut pay_stream, conflict.as_bytes())
+                .await
+                .unwrap();
+        });
+
+        let request = LnurlInvoiceRequest {
+            target: "shop@pay.example".parse().unwrap(),
+            amount: SendAmount::Exact(Msat(9_000)),
+            max_routing_fee: None,
+        };
+        let client = Client::new(socket.clone());
+        let error = pay_lnurl(&client, &request, |_| {}).await.unwrap_err();
+        server.await.unwrap();
+        std::fs::remove_file(&socket).unwrap();
+
+        assert!(
+            matches!(
+                error.downcast_ref::<CliError>(),
+                Some(CliError::LnurlReusedInvoice { path }) if path == &existing
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn unknown_targets_with_all_stay_on_payments_not_onchain() {
+        for destination in ["\u{20bf}maria@phoenixwallet.me", "lnbc1wrongnetwork"] {
+            let planned = plan_pay(PayInput {
+                destination: destination.to_string(),
+                amount: None,
+                all: true,
+                amount_msat: None,
+                max_routing_fee_msat: None,
+                fee_priority: None,
+                fee_rate: None,
+                below_estimate: false,
+                id: None,
+                send_anyway: false,
+                network: Some(Network::Regtest),
+            })
+            .unwrap();
+            assert!(
+                matches!(&planned, PlannedPay::Bolt11(req) if req.bolt11 == destination && req.amount == Some(SendAmount::All)),
+                "{destination}: {planned:?}"
+            );
+        }
     }
 
     #[test]

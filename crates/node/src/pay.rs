@@ -355,7 +355,7 @@ impl Bolt11SendAllError {
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::AmountGiven { .. } | Self::SendAll { .. } => ErrorKind::Rule,
-            Self::NoUsableChannel { .. } => ErrorKind::State,
+            Self::NoUsableChannel { .. } => ErrorKind::Transient,
             Self::Refused(error) => error.kind(),
         }
     }

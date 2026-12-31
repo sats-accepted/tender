@@ -30,6 +30,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{fs, thread};
@@ -6851,4 +6852,285 @@ fn a_restored_wallet_sweeps_its_static_to_remote_output_after_an_lsp_force_close
     project.mine(1)?;
     wait_for_no_channel_balance(&wallet, sweep.swept_msat.0.0, "the swept coins alone")?;
     Ok(())
+}
+
+/// Answers one `GET` of an LNURL-pay service at `port`, whose invoices are the payer's: `shop` is
+/// honest, `wrong-amount` and `wrong-hash` answer with another invoice than asked, and
+/// `redirect` moves.
+fn lnurl_service(
+    project: &Project,
+    port: u16,
+    stream: &mut std::net::TcpStream,
+) -> Result<(), Box<dyn Error>> {
+    stream.set_nonblocking(false)?;
+    let mut head = String::new();
+    let mut reader = BufReader::new(stream.try_clone()?);
+    while !head.ends_with("\r\n\r\n") {
+        if reader.read_line(&mut head)? == 0 {
+            return Err(format!("the request ended early: {head}").into());
+        }
+    }
+    let target = head.split(' ').nth(1).ok_or("no request target")?;
+    let (status, extra, body) = if let Some(name) = target.strip_prefix("/.well-known/lnurlp/") {
+        if name == "redirect" {
+            let location = "Location: /.well-known/lnurlp/shop\r\n".to_string();
+            ("302 Found", location, String::new())
+        } else {
+            let body = serde_json::json!({
+                "tag": "payRequest",
+                "callback": format!("http://127.0.0.1:{port}/invoice/{name}"),
+                "minSendable": 1_000,
+                "maxSendable": 100_000_000,
+                "metadata": r#"[["text/plain","coffee"]]"#,
+            });
+            ("200 OK", String::new(), body.to_string())
+        }
+    } else {
+        let (name, amount) = target
+            .strip_prefix("/invoice/")
+            .and_then(|rest| rest.split_once("?amount="))
+            .ok_or_else(|| format!("no such path: {target}"))?;
+        let amount: u64 = amount.parse()?;
+        let invoice = match name {
+            "shop" => hintless_invoice(
+                project,
+                &["bolt11-receive", &format!("{}sat", amount / 1000)],
+            )?,
+            "wrong-amount" => signed_invoice(amount + 1_000, None)?,
+            "wrong-hash" => signed_invoice(amount, Some([7; 32]))?,
+            other => return Err(format!("no such name: {other}").into()),
+        };
+        let body = serde_json::json!({ "pr": invoice, "routes": [] });
+        ("200 OK", String::new(), body.to_string())
+    };
+    std::io::Write::write_all(
+        stream,
+        format!(
+            "HTTP/1.1 {status}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .as_bytes(),
+    )?;
+    Ok(())
+}
+
+/// A regtest invoice of `amount_msat` no node of the network made, committing to
+/// `description_hash` if given.
+fn signed_invoice(
+    amount_msat: u64,
+    description_hash: Option<[u8; 32]>,
+) -> Result<String, Box<dyn Error>> {
+    use ldk_node::bitcoin::hashes::{Hash as _, sha256};
+    use ldk_node::bitcoin::secp256k1::{Secp256k1, SecretKey};
+    use ldk_node::lightning_invoice::{
+        Bolt11InvoiceDescription, Currency, Description, InvoiceBuilder, Sha256,
+    };
+    use ldk_node::lightning_types::payment::{PaymentHash, PaymentSecret};
+
+    let description = match description_hash {
+        None => Bolt11InvoiceDescription::Direct(Description::new("coffee".to_string())?),
+        Some(hash) => Bolt11InvoiceDescription::Hash(Sha256(sha256::Hash::from_byte_array(hash))),
+    };
+    let key = SecretKey::from_slice(&[0x42; 32])?;
+    let invoice = InvoiceBuilder::new(Currency::Regtest)
+        .invoice_description(description)
+        .payment_hash(PaymentHash([3; 32]))
+        .payment_secret(PaymentSecret([4; 32]))
+        .current_timestamp()
+        .min_final_cltv_expiry_delta(144)
+        .amount_milli_satoshis(amount_msat)
+        .build_signed(|digest| Secp256k1::new().sign_ecdsa_recoverable(digest, &key))
+        .map_err(|error| format!("building an invoice: {error:?}"))?;
+    Ok(invoice.to_string())
+}
+
+fn field<'a>(value: &'a serde_json::Value, name: &str) -> Option<&'a str> {
+    value.get(name).and_then(serde_json::Value::as_str)
+}
+
+/// Stops a scoped server's accept loop, also when the scenario fails.
+struct StopOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+#[test]
+#[ignore = "needs Docker and just images; run with just e2e"]
+fn an_lnurl_service_is_paid_once_and_its_bad_answers_are_refused() -> Result<(), Box<dyn Error>> {
+    let (project, wallet) = with_a_channel_and_rgs()?;
+    // The LSP's side of the payer's channel holds only what the payer sent the wallet, less its
+    // reserve, which is too little for the payer to receive everything back.
+    let topup = project.node("lsp", &["bolt11-receive", "200000sat"])?;
+    project.pay(field(&topup, "invoice").ok_or("the LSP gave no invoice")?)?;
+
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    listener.set_nonblocking(true)?;
+    let port = listener.local_addr()?.port();
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            while !stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        if let Err(error) = lnurl_service(&project, port, &mut stream) {
+                            eprintln!("the LNURL service failed: {error}");
+                        }
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(10)),
+                }
+            }
+        });
+        let _stop = StopOnDrop(&stop);
+        pays_the_lnurl_service(&project, &wallet, port)
+    })
+}
+
+/// The `invoice` `pay` told on stderr.
+fn told_invoice(stderr: &str) -> Result<&str, Box<dyn Error>> {
+    stderr
+        .lines()
+        .find_map(|line| line.strip_prefix("invoice "))
+        .ok_or_else(|| format!("pay told no invoice: {stderr}").into())
+}
+
+fn spendable(wallet: &Wallet) -> Result<u64, Box<dyn Error>> {
+    let balance: tender_api::Balance = wallet.api_get("/balance")?;
+    Ok(balance.spendable_msat.0.0)
+}
+
+/// `pay` runs to success: what it printed and what it told on stderr.
+fn paid(wallet: &Wallet, args: &[&str]) -> Result<(String, String), Box<dyn Error>> {
+    let ended = wallet.run_within(WAIT, args)?;
+    if !ended.status.success() {
+        return Err(format!("{args:?} exited {}: {}", ended.status, ended.stderr).into());
+    }
+    Ok((ended.stdout.trim().to_string(), ended.stderr))
+}
+
+/// `POST /payments` of `invoice` is refused as already sent.
+fn already_sent(wallet: &Wallet, invoice: &str) -> Result<(), Box<dyn Error>> {
+    let (status, _, problem) =
+        wallet.api_post("/payments", &serde_json::json!({ "bolt11": invoice }))?;
+    assert_eq!(
+        (status, field(&problem, "type")),
+        (StatusCode::CONFLICT, Some("/problems/payment-exists")),
+        "{problem}"
+    );
+    Ok(())
+}
+
+/// `POST /payments` with `all` sends what the fee limit leaves of `left` once.
+fn sends_the_rest_to_an_amountless_invoice(
+    project: &Project,
+    wallet: &Wallet,
+    left: u64,
+) -> Result<(), Box<dyn Error>> {
+    let invoice = hintless_invoice(project, &["bolt11-receive"])?;
+    let body = serde_json::json!({ "bolt11": invoice, "all": true });
+    let (status, _, sent) = wallet.api_post("/payments", &body)?;
+    assert_eq!(status, StatusCode::CREATED, "{sent}");
+    let amount = field(&sent, "amount_msat")
+        .ok_or("no amount")?
+        .parse::<u64>()?;
+    assert!(
+        amount > 0 && amount + amount / 100 + 50_000 <= left,
+        "{amount} of {left}"
+    );
+    let (status, _, problem) = wallet.api_post("/payments", &body)?;
+    assert_eq!(
+        (status, field(&problem, "type")),
+        (StatusCode::CONFLICT, Some("/problems/payment-exists")),
+        "{problem}"
+    );
+    Ok(())
+}
+
+fn pays_the_lnurl_service(
+    project: &Project,
+    wallet: &Wallet,
+    port: u16,
+) -> Result<(), Box<dyn Error>> {
+    let asked = |target: &str| {
+        wallet.api_post(
+            "/lnurl-invoices",
+            &serde_json::json!({ "target": target, "amount_msat": "3000000" }),
+        )
+    };
+    let before = spendable(wallet)?;
+    for (name, status, kind) in [
+        ("wrong-amount", 422, "/problems/lnurl-invoice-refused"),
+        ("wrong-hash", 422, "/problems/lnurl-invoice-refused"),
+        ("redirect", 422, "/problems/lnurl-redirect-refused"),
+    ] {
+        let (got, _, problem) = asked(&format!("{name}@127.0.0.1:{port}"))?;
+        assert_eq!(
+            (got.as_u16(), field(&problem, "type")),
+            (status, Some(kind)),
+            "{name}: {problem}"
+        );
+    }
+    // Nothing listens on port 1: the connection's own error stays out of the answer.
+    let (status, _, problem) = asked("shop@127.0.0.1:1")?;
+    assert_eq!(status.as_u16(), 503, "{problem}");
+    assert_eq!(
+        problem.get("causes"),
+        Some(&serde_json::json!([
+            "requesting 127.0.0.1:1; the name may be a BIP 353 or BOLT 12 one, such as at \
+             phoenixwallet.me, which is not supported yet",
+            "the connection or the HTTP exchange failed",
+        ]))
+    );
+
+    // The same service as an LNURL gives a checked invoice and sends nothing.
+    let url = format!("http://127.0.0.1:{port}/.well-known/lnurlp/shop");
+    let lnurl = ldk_node::bitcoin::bech32::encode::<ldk_node::bitcoin::bech32::Bech32>(
+        ldk_node::bitcoin::bech32::Hrp::parse("lnurl")?,
+        url.as_bytes(),
+    )?;
+    let (status, _, fetched) = asked(&lnurl)?;
+    assert_eq!(status, StatusCode::OK, "{fetched}");
+    assert_eq!(
+        (
+            field(&fetched, "amount_msat"),
+            field(&fetched, "max_routing_fee_msat"),
+            field(&fetched, "description"),
+        ),
+        (Some("3000000"), Some("80000"), Some("coffee"))
+    );
+    assert_eq!(spendable(wallet)?, before);
+
+    let address = format!("shop@127.0.0.1:{port}");
+    let (printed, told) = paid(wallet, &["pay", &address, "10000000"])?;
+    assert_eq!(printed, "paid 10000000 msat, routing fee 1000 msat");
+    let invoice = told_invoice(&told)?;
+    already_sent(wallet, invoice)?;
+    let (again, _) = paid(wallet, &["pay", invoice])?;
+    assert_eq!(again, printed);
+    let balance = before - 10_001_000;
+    assert_eq!(spendable(wallet)?, balance);
+
+    let (printed, told) = paid(wallet, &["pay", &address, "--all"])?;
+    let invoice = told_invoice(&told)?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
+    let amount = scan(invoice, Network::Regtest, now)?
+        .invoice()
+        .amount_milli_satoshis()
+        .ok_or("the invoice names no amount")?;
+    // The most whole satoshis that leave 1% plus 50 sat for the fee.
+    let fits = |amount: u64| amount + amount / 100 + 50_000 <= balance;
+    assert!(
+        amount % 1_000 == 0 && fits(amount) && !fits(amount + 1_000),
+        "{amount} of {balance}"
+    );
+    assert_eq!(
+        printed,
+        format!("paid {amount} msat, routing fee 1000 msat")
+    );
+    already_sent(wallet, invoice)?;
+    let left = balance - amount - 1_000;
+    assert_eq!(spendable(wallet)?, left);
+    sends_the_rest_to_an_amountless_invoice(project, wallet, left)
 }

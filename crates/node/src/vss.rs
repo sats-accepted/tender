@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use ldk_node::io::vss_store::{
+use tender_ldk_engine::io::vss_store::{
     FreshnessCell, FreshnessStartMode, LeasePolicy, VssLeaseLost, VssStartMode, VssStore,
 };
 

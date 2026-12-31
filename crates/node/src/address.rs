@@ -1,7 +1,7 @@
 //! Spec 03, Addresses and deposits: generating new on-chain addresses from the node's wallet.
 
-use ldk_node::{NodeError, bitcoin};
 use tender_core::error::ErrorKind;
+use tender_ldk_engine::{NodeError, bitcoin};
 use tokio::task::JoinError;
 
 use crate::Wallet;

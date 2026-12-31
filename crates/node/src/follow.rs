@@ -265,7 +265,7 @@ async fn until_read<A, T>(
 
 #[cfg(test)]
 mod tests {
-    use ldk_node::lightning::events::PaymentFailureReason;
+    use tender_ldk_engine::lightning::events::PaymentFailureReason;
     use tokio::sync::broadcast;
 
     use super::*;
@@ -275,8 +275,8 @@ mod tests {
     const OTHER: PaymentHash = PaymentHash([2; 32]);
 
     fn every_event(payment_hash: PaymentHash) -> [WalletEvent; 15] {
-        use ldk_node::bitcoin::Txid;
-        use ldk_node::bitcoin::hashes::Hash as _;
+        use tender_ldk_engine::bitcoin::Txid;
+        use tender_ldk_engine::bitcoin::hashes::Hash as _;
 
         let txid = Txid::from_byte_array([0x11; 32]);
         let id = crate::OnchainSendId(payment_hash.0);

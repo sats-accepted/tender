@@ -2,11 +2,11 @@
 
 use std::fmt;
 
-use ldk_node::bitcoin::OutPoint;
-use ldk_node::lightning::ln::msgs::DecodeError;
-use ldk_node::payment::UnspentOutput;
-use ldk_node::{InputOwnersReport, LostRecord};
 use tender_core::amount::Sat;
+use tender_ldk_engine::bitcoin::OutPoint;
+use tender_ldk_engine::lightning::ln::msgs::DecodeError;
+use tender_ldk_engine::payment::UnspentOutput;
+use tender_ldk_engine::{InputOwnersReport, LostRecord};
 use tokio::task::JoinError;
 
 use crate::Wallet;
@@ -117,9 +117,9 @@ impl Wallet {
 
 #[cfg(test)]
 mod tests {
-    use ldk_node::bitcoin::Txid;
-    use ldk_node::bitcoin::hashes::Hash as _;
-    use ldk_node::payment::ConfirmationStatus;
+    use tender_ldk_engine::bitcoin::Txid;
+    use tender_ldk_engine::bitcoin::hashes::Hash as _;
+    use tender_ldk_engine::payment::ConfirmationStatus;
 
     use super::*;
 

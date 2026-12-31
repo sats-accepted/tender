@@ -5,21 +5,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ldk_node::bitcoin::hashes::Hash as _;
-use ldk_node::bitcoin::{OutPoint, Txid};
-use ldk_node::lightning::chain::channelmonitor::BalanceSource;
-use ldk_node::lightning::events::{ClosureReason, PaymentFailureReason};
-use ldk_node::lightning::ln::channelmanager::PaymentId;
-use ldk_node::lightning::ln::types::ChannelId;
-use ldk_node::lightning_types::payment::PaymentHash;
-use ldk_node::payment::{
-    ConfirmationStatus, FailureProvenance, OnchainTxStatus, PaymentDirection, PaymentKind,
-    PaymentRecord, PaymentStatus, TransactionType, UnspentOutput,
-};
-use ldk_node::{
-    BalanceDetails, ChannelDetails, Event, LightningBalance, Node, NodeError, OnchainSyncedTx,
-    PendingSweepBalance, SpliceDiscardReason, UserSpliceId as LdkUserSpliceId, WalletTxDelta,
-};
 use tender_core::activity::{
     ActivityCursor, ActivityEntry, ActivityId, ActivityKind, ActivityPage, BatchSweepInput,
     CloseActivityStatus, ClosingType, FINALIZATION_DEPTH, LnSendActivityStatus,
@@ -30,6 +15,21 @@ use tender_core::activity::{
 };
 use tender_core::amount::{Msat, Sat};
 use tender_core::onchain_send::SignedState;
+use tender_ldk_engine::bitcoin::hashes::Hash as _;
+use tender_ldk_engine::bitcoin::{OutPoint, Txid};
+use tender_ldk_engine::lightning::chain::channelmonitor::BalanceSource;
+use tender_ldk_engine::lightning::events::{ClosureReason, PaymentFailureReason};
+use tender_ldk_engine::lightning::ln::channelmanager::PaymentId;
+use tender_ldk_engine::lightning::ln::types::ChannelId;
+use tender_ldk_engine::lightning_types::payment::PaymentHash;
+use tender_ldk_engine::payment::{
+    ConfirmationStatus, FailureProvenance, OnchainTxStatus, PaymentDirection, PaymentKind,
+    PaymentRecord, PaymentStatus, TransactionType, UnspentOutput,
+};
+use tender_ldk_engine::{
+    BalanceDetails, ChannelDetails, Event, LightningBalance, Node, NodeError, OnchainSyncedTx,
+    PendingSweepBalance, SpliceDiscardReason, UserSpliceId as LdkUserSpliceId, WalletTxDelta,
+};
 use tokio::runtime::Handle;
 use tokio::task::JoinError;
 
@@ -2991,15 +2991,6 @@ mod tests {
     use std::cell::Cell;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use ldk_node::bitcoin::secp256k1::PublicKey;
-    use ldk_node::bitcoin::{Address, BlockHash};
-    use ldk_node::lightning::io;
-    use ldk_node::lightning::util::persist::{
-        KVStoreSync, PageToken, PaginatedKVStoreSync, PaginatedKVStoreSyncWrapper,
-        PaginatedListResponse,
-    };
-    use ldk_node::payment::{Channel as LdkChannel, ConfirmationStatus, PaymentDetails};
-    use ldk_node::{UserChannelId, WalletTxDelta};
     use tender_core::activity::{
         ActivityStatus, MAX_UNATTRIBUTED_ENTRIES, MaxActivityEntries, Priced,
         ReconcileSuspendReason, UnattributedId,
@@ -3007,6 +2998,15 @@ mod tests {
     use tender_core::balance::Balance;
     use tender_core::fee_rate::FeeRate;
     use tender_core::onchain_send::{Amount as SendAmount, ExactAmount, FeeSelection};
+    use tender_ldk_engine::bitcoin::secp256k1::PublicKey;
+    use tender_ldk_engine::bitcoin::{Address, BlockHash};
+    use tender_ldk_engine::lightning::io;
+    use tender_ldk_engine::lightning::util::persist::{
+        KVStoreSync, PageToken, PaginatedKVStoreSync, PaginatedKVStoreSyncWrapper,
+        PaginatedListResponse,
+    };
+    use tender_ldk_engine::payment::{Channel as LdkChannel, ConfirmationStatus, PaymentDetails};
+    use tender_ldk_engine::{UserChannelId, WalletTxDelta};
 
     use super::*;
     use crate::activity_store::{CheckpointStepOutcome, EntriesSum};
@@ -4084,7 +4084,7 @@ mod tests {
         if let Recorded::Signed(ref mut s) = bumped.recorded {
             s.pending_direct_bump = Some(1);
         }
-        bumped = bumped.with_prepared(ldk_node::PreparedOnchainTx {
+        bumped = bumped.with_prepared(tender_ldk_engine::PreparedOnchainTx {
             txid: tx2,
             amount_sats: 50_000,
             fee_sats: 2_500,
@@ -4112,7 +4112,7 @@ mod tests {
             Priced::Known(SignedMsat(-52_500_000))
         );
 
-        let uid = ldk_node::UserSpliceId(77);
+        let uid = tender_ldk_engine::UserSpliceId(77);
         let splice_send = OnchainSend {
             attempt: Attempt {
                 kind: AttemptKind::SpliceOut(uid),
@@ -4157,7 +4157,7 @@ mod tests {
     )]
     fn splice_in_and_anchor_bump_lifecycles_and_anomalous_deltas() {
         let (_, _, activity) = make_store();
-        let uid = ldk_node::UserSpliceId(88);
+        let uid = tender_ldk_engine::UserSpliceId(88);
         let si_tx = txid(5);
         let ab_tx = txid(6);
         let ab_evicted = txid(7);
@@ -4212,7 +4212,7 @@ mod tests {
                 Priced::Known(SignedMsat(-1_200_000))
             );
 
-            let uid_fail = ldk_node::UserSpliceId(89);
+            let uid_fail = tender_ldk_engine::UserSpliceId(89);
             record_splice_in_failed(
                 &activity,
                 uid_fail,
@@ -5183,7 +5183,7 @@ mod tests {
     #[test]
     fn a_baseline_seeds_a_splice_in_from_its_confirmed_candidate_without_finalising_it() {
         let (_, kv, activity) = make_store();
-        let id = ldk_node::UserSpliceId(5);
+        let id = tender_ldk_engine::UserSpliceId(5);
         let candidate = |byte, added| SpliceInCandidate {
             txid: txid(byte),
             contribution: Some(RecordedContribution {
@@ -5332,7 +5332,7 @@ mod tests {
                     } else {
                         healthy
                             .write_splice_in(&SpliceInRecord {
-                                user_splice_id: ldk_node::UserSpliceId(91),
+                                user_splice_id: tender_ldk_engine::UserSpliceId(91),
                                 rate: FeeRate::from_sat_per_kwu(500),
                                 contribution: None,
                                 state: signed(txid(91)),
@@ -5970,7 +5970,7 @@ mod tests {
         let splice_tx = txid(62);
         let deposit_tx = txid(63);
         let deposit_pid = PaymentId(deposit_tx.to_byte_array());
-        let splice_uid = ldk_node::UserSpliceId(123);
+        let splice_uid = tender_ldk_engine::UserSpliceId(123);
 
         let open_send = direct_send(addr, open_tx, 10_000, 500);
         let mut open_view = SendView::default();

@@ -6,13 +6,6 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use ldk_node::bitcoin::hashes::Hash as _;
-use ldk_node::bitcoin::{OutPoint, Txid};
-use ldk_node::lightning::io;
-use ldk_node::lightning::ln::channelmanager::PaymentId;
-use ldk_node::lightning::ln::types::ChannelId;
-use ldk_node::lightning::util::persist::PageToken;
-use ldk_node::lightning_types::payment::PaymentHash;
 use tender_core::activity::{
     ActivityArithmeticError, ActivityCursor, ActivityEntry, ActivityId, ActivityIdError,
     ActivityKind, ActivityMeta, ActivityPage, ActivityStatus, ArithmeticOp, CheckpointPlan,
@@ -25,6 +18,13 @@ use tender_core::activity::{
 };
 use tender_core::amount::Msat;
 use tender_core::error::ErrorKind;
+use tender_ldk_engine::bitcoin::hashes::Hash as _;
+use tender_ldk_engine::bitcoin::{OutPoint, Txid};
+use tender_ldk_engine::lightning::io;
+use tender_ldk_engine::lightning::ln::channelmanager::PaymentId;
+use tender_ldk_engine::lightning::ln::types::ChannelId;
+use tender_ldk_engine::lightning::util::persist::PageToken;
+use tender_ldk_engine::lightning_types::payment::PaymentHash;
 use tokio::runtime::Handle;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio::task::{JoinHandle, JoinSet};
@@ -2943,7 +2943,7 @@ mod tests {
     use std::future::Future;
     use std::time::Duration;
 
-    use ldk_node::lightning::util::persist::{
+    use tender_ldk_engine::lightning::util::persist::{
         KVStore, KVStoreSync, PaginatedKVStore, PaginatedKVStoreSync, PaginatedListResponse,
     };
 
@@ -3647,11 +3647,13 @@ mod tests {
     mod sqlite_tests {
         use std::sync::Mutex as StdMutex;
 
-        use ldk_node::io::sqlite_store::{KV_TABLE_NAME, SQLITE_DB_FILE_NAME, SqliteStore};
-        use ldk_node::lightning::util::persist::{
+        use tender_core::network::Network;
+        use tender_ldk_engine::io::sqlite_store::{
+            KV_TABLE_NAME, SQLITE_DB_FILE_NAME, SqliteStore,
+        };
+        use tender_ldk_engine::lightning::util::persist::{
             KVStore, PaginatedKVStore, PaginatedListResponse,
         };
-        use tender_core::network::Network;
         use tokio::sync::Notify;
 
         use super::*;

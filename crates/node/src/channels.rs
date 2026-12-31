@@ -2,16 +2,16 @@
 
 use std::time::Duration;
 
-use ldk_node::bitcoin::secp256k1::PublicKey;
-use ldk_node::bitcoin::{OutPoint, Txid};
-use ldk_node::lightning::ln::channel_state::ChannelShutdownState;
-use ldk_node::lightning::ln::types::ChannelId;
-use ldk_node::lightning_types::features::ChannelTypeFeatures;
-use ldk_node::{ChannelDetails, CloseChannelError, FailStop};
 use tender_core::amount::{Msat, Sat};
 use tender_core::balance::SignedSplice;
 use tender_core::error::ErrorKind;
 use tender_core::receive::UnlockedSplice;
+use tender_ldk_engine::bitcoin::secp256k1::PublicKey;
+use tender_ldk_engine::bitcoin::{OutPoint, Txid};
+use tender_ldk_engine::lightning::ln::channel_state::ChannelShutdownState;
+use tender_ldk_engine::lightning::ln::types::ChannelId;
+use tender_ldk_engine::lightning_types::features::ChannelTypeFeatures;
+use tender_ldk_engine::{ChannelDetails, CloseChannelError, FailStop};
 use tokio::runtime::Handle;
 use tokio::task::JoinError;
 
@@ -452,11 +452,11 @@ impl Wallet {
 
 #[cfg(test)]
 mod tests {
-    use ldk_node::bitcoin::hashes::Hash;
-    use ldk_node::bitcoin::{OutPoint, Txid};
-    use ldk_node::config::ChannelConfig;
-    use ldk_node::lightning_types::features::InitFeatures;
-    use ldk_node::{ChannelCounterparty, UserChannelId};
+    use tender_ldk_engine::bitcoin::hashes::Hash;
+    use tender_ldk_engine::bitcoin::{OutPoint, Txid};
+    use tender_ldk_engine::config::ChannelConfig;
+    use tender_ldk_engine::lightning_types::features::InitFeatures;
+    use tender_ldk_engine::{ChannelCounterparty, UserChannelId};
 
     use super::*;
 
@@ -639,9 +639,9 @@ mod tests {
     }
 
     fn lsp_splice_candidate(
-        status: ldk_node::lightning::ln::channel_state::SpliceCandidateStatus,
-    ) -> ldk_node::SpliceCandidate {
-        ldk_node::SpliceCandidate {
+        status: tender_ldk_engine::lightning::ln::channel_state::SpliceCandidateStatus,
+    ) -> tender_ldk_engine::SpliceCandidate {
+        tender_ldk_engine::SpliceCandidate {
             contribution: None,
             status,
         }
@@ -681,8 +681,8 @@ mod tests {
 
     #[test]
     fn prepare_cooperative_close_checks_already_closing_before_splice_state() {
-        use ldk_node::SpliceDetails;
-        use ldk_node::lightning::ln::channel_state::SpliceCandidateStatus;
+        use tender_ldk_engine::SpliceDetails;
+        use tender_ldk_engine::lightning::ln::channel_state::SpliceCandidateStatus;
 
         let channel = ChannelDetails {
             channel_shutdown_state: Some(ChannelShutdownState::NegotiatingClosingFee),
@@ -703,10 +703,12 @@ mod tests {
 
     #[test]
     fn prepare_cooperative_close_refuses_own_unlocked_splices() {
-        use ldk_node::lightning::ln::channel_state::{
+        use tender_ldk_engine::lightning::ln::channel_state::{
             ConfirmedSpliceCandidate, SpliceCandidateStatus,
         };
-        use ldk_node::{SpliceCandidate, SpliceContribution, SpliceDetails, SpliceParameters};
+        use tender_ldk_engine::{
+            SpliceCandidate, SpliceContribution, SpliceDetails, SpliceParameters,
+        };
 
         let txid = Txid::from_byte_array([0xab; 32]);
         let own_splice = |status, confirmed_candidate| ChannelDetails {
@@ -776,8 +778,8 @@ mod tests {
 
     #[test]
     fn prepare_cooperative_close_refuses_lsp_and_empty_unlocked_splices() {
-        use ldk_node::SpliceDetails;
-        use ldk_node::lightning::ln::channel_state::{
+        use tender_ldk_engine::SpliceDetails;
+        use tender_ldk_engine::lightning::ln::channel_state::{
             ConfirmedSpliceCandidate, SpliceCandidateStatus,
         };
 
@@ -905,11 +907,11 @@ mod tests {
 
     fn test_fail_stop() -> FailStop {
         FailStop {
-            operation: ldk_node::FailStopOperation::ReserveWrite,
-            record: ldk_node::FailStopRecord::Payment(
-                ldk_node::lightning::ln::channelmanager::PaymentId([9; 32]),
+            operation: tender_ldk_engine::FailStopOperation::ReserveWrite,
+            record: tender_ldk_engine::FailStopRecord::Payment(
+                tender_ldk_engine::lightning::ln::channelmanager::PaymentId([9; 32]),
             ),
-            cause: ldk_node::FailStopCause::Cancelled,
+            cause: tender_ldk_engine::FailStopCause::Cancelled,
         }
     }
 

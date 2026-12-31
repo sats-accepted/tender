@@ -33,4 +33,4 @@ tender-workspace-hack.workspace = true
 
 [dev-dependencies]
 # The same LDK Node as tender-node's, for the BOLT 11 invoices of the unit tests.
-ldk-node = { package = "tender-ldk-engine", path = "../ldk-engine", default-features = false, features = ["aws-lc-rs", "storage-sqlite-bundled"] }
+tender-ldk-engine = { path = "../ldk-engine", default-features = false, features = ["aws-lc-rs", "storage-sqlite-bundled"] }

@@ -199,9 +199,9 @@ mod tests {
     }
 
     fn bolt11() -> tender_node::Bolt11Invoice {
-        use ldk_node::bitcoin::secp256k1::{Secp256k1, SecretKey};
-        use ldk_node::lightning_invoice::{Currency, InvoiceBuilder};
-        use ldk_node::lightning_types::payment::PaymentSecret;
+        use tender_ldk_engine::bitcoin::secp256k1::{Secp256k1, SecretKey};
+        use tender_ldk_engine::lightning_invoice::{Currency, InvoiceBuilder};
+        use tender_ldk_engine::lightning_types::payment::PaymentSecret;
         let secp = Secp256k1::new();
         let key = SecretKey::from_slice(&[0x42; 32]).unwrap();
         InvoiceBuilder::new(Currency::Regtest)
@@ -419,9 +419,9 @@ mod tests {
 
     #[test]
     fn max_description_page_of_50_invoices_fits_under_web_bridge_limit() {
-        use ldk_node::bitcoin::secp256k1::{Secp256k1, SecretKey};
-        use ldk_node::lightning_invoice::{Currency, InvoiceBuilder};
-        use ldk_node::lightning_types::payment::PaymentSecret;
+        use tender_ldk_engine::bitcoin::secp256k1::{Secp256k1, SecretKey};
+        use tender_ldk_engine::lightning_invoice::{Currency, InvoiceBuilder};
+        use tender_ldk_engine::lightning_types::payment::PaymentSecret;
         let secp = Secp256k1::new();
         let key = SecretKey::from_slice(&[0x42; 32]).unwrap();
         let max_desc = "a".repeat(639);

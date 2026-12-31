@@ -8,19 +8,21 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, SystemTimeError, UNIX_EPOCH};
 
-use ldk_node::lightning::events::PaymentFailureReason;
-use ldk_node::lightning::ln::channelmanager::PaymentId;
-use ldk_node::lightning::routing::router::RouteParametersConfig;
-use ldk_node::lightning_invoice::Currency;
-use ldk_node::lightning_types::payment::PaymentHash;
-use ldk_node::payment::{FailureProvenance, PaymentDirection, PaymentRecord, PaymentStatus};
-use ldk_node::{FailStop, Node, NodeError};
 use tender_core::amount::Msat;
 use tender_core::error::ErrorKind;
 use tender_core::fee_limit::MaxRoutingFee;
 use tender_core::network::Network;
 use tender_core::scan::{InvoiceCurrency, Payable, RetrySet, ScanError, scan};
 use tender_core::send::{self, Amount, AmountError, Fit, SendAllError, SendAllPlan};
+use tender_ldk_engine::lightning::events::PaymentFailureReason;
+use tender_ldk_engine::lightning::ln::channelmanager::PaymentId;
+use tender_ldk_engine::lightning::routing::router::RouteParametersConfig;
+use tender_ldk_engine::lightning_invoice::Currency;
+use tender_ldk_engine::lightning_types::payment::PaymentHash;
+use tender_ldk_engine::payment::{
+    FailureProvenance, PaymentDirection, PaymentRecord, PaymentStatus,
+};
+use tender_ldk_engine::{FailStop, Node, NodeError};
 use tokio::runtime::Handle;
 use tokio::task::{JoinError, JoinHandle};
 
@@ -1412,8 +1414,8 @@ async fn record_handed_over(
 
 #[cfg(test)]
 mod tests {
-    use ldk_node::lightning_invoice::Bolt11Invoice;
-    use ldk_node::payment::{PaymentDetails, PaymentKind};
+    use tender_ldk_engine::lightning_invoice::Bolt11Invoice;
+    use tender_ldk_engine::payment::{PaymentDetails, PaymentKind};
 
     use super::*;
 
@@ -1441,9 +1443,9 @@ mod tests {
     /// A regtest invoice for `payment_hash`, issued at `issued` since the Unix epoch, expiring
     /// an hour later.
     fn invoice(payment_hash: PaymentHash, issued: Duration) -> Bolt11Invoice {
-        use ldk_node::bitcoin::secp256k1::{Secp256k1, SecretKey};
-        use ldk_node::lightning_invoice::InvoiceBuilder;
-        use ldk_node::lightning_types::payment::PaymentSecret;
+        use tender_ldk_engine::bitcoin::secp256k1::{Secp256k1, SecretKey};
+        use tender_ldk_engine::lightning_invoice::InvoiceBuilder;
+        use tender_ldk_engine::lightning_types::payment::PaymentSecret;
 
         let secp = Secp256k1::new();
         let key = SecretKey::from_slice(&[0x42; 32]).unwrap();
@@ -1858,9 +1860,9 @@ mod tests {
 
     fn fail_stop() -> FailStop {
         FailStop {
-            operation: ldk_node::FailStopOperation::ReserveWrite,
-            record: ldk_node::FailStopRecord::Payment(PaymentId(HASH.0)),
-            cause: ldk_node::FailStopCause::Cancelled,
+            operation: tender_ldk_engine::FailStopOperation::ReserveWrite,
+            record: tender_ldk_engine::FailStopRecord::Payment(PaymentId(HASH.0)),
+            cause: tender_ldk_engine::FailStopCause::Cancelled,
         }
     }
 
@@ -2193,10 +2195,10 @@ mod tests {
 
     #[test]
     fn parse_invoice_scans_on_the_blocking_pool_for_the_wallets_network_and_clock() {
-        use ldk_node::bitcoin::secp256k1::{Secp256k1, SecretKey};
-        use ldk_node::lightning_invoice::InvoiceBuilder;
-        use ldk_node::lightning_types::payment::PaymentSecret;
         use tender_core::scan::Found;
+        use tender_ldk_engine::bitcoin::secp256k1::{Secp256k1, SecretKey};
+        use tender_ldk_engine::lightning_invoice::InvoiceBuilder;
+        use tender_ldk_engine::lightning_types::payment::PaymentSecret;
 
         let issued = Duration::from_hours(500_000);
         let secp = Secp256k1::new();

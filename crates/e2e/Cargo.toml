@@ -21,7 +21,7 @@ http-body-util = "0.1"
 hyper = { version = "1", default-features = false, features = ["client", "http1"] }
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 # The same LDK Node as tender-node's, to damage a stopped wallet's store in a scenario.
-ldk-node = { package = "tender-ldk-engine", path = "../ldk-engine", default-features = false, features = ["aws-lc-rs", "storage-sqlite-bundled"] }
+tender-ldk-engine = { path = "../ldk-engine", default-features = false, features = ["aws-lc-rs", "storage-sqlite-bundled"] }
 rustix = { version = "1", default-features = false, features = ["process", "std"] }
 serde = "1"
 serde_json = "1"

@@ -287,9 +287,9 @@ mod tests {
     use super::*;
 
     fn invoice() -> Bolt11Invoice {
-        use ldk_node::bitcoin::secp256k1::{Secp256k1, SecretKey};
-        use ldk_node::lightning_invoice::{Currency, InvoiceBuilder};
-        use ldk_node::lightning_types::payment::PaymentSecret;
+        use tender_ldk_engine::bitcoin::secp256k1::{Secp256k1, SecretKey};
+        use tender_ldk_engine::lightning_invoice::{Currency, InvoiceBuilder};
+        use tender_ldk_engine::lightning_types::payment::PaymentSecret;
 
         let key = SecretKey::from_slice(&[0x42; 32]).unwrap();
         InvoiceBuilder::new(Currency::Regtest)

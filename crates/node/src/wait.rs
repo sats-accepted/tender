@@ -10,19 +10,21 @@ use std::str::FromStr;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, SystemTimeError, UNIX_EPOCH};
 
-use ldk_node::bitcoin::Txid;
-use ldk_node::lightning::ln::channelmanager::PaymentId;
-use ldk_node::lightning::ln::types::ChannelId;
-use ldk_node::lightning_types::payment::PaymentHash;
-use ldk_node::payment::{ConfirmationStatus, FailureProvenance, PaymentDirection, UnspentOutput};
-use ldk_node::{
-    ChannelDetails, Event, Node, NodeError, OnchainSyncedTx, PaymentReceiveFailureReason,
-};
 use tender_core::activity::{ClosingType, MaxActivityEntries, PendingCandidate, UserSpliceId};
 use tender_core::amount::{Msat, NotMsat};
 use tender_core::error::ErrorKind;
 use tender_core::invoice::Deadlines;
 use tender_core::splice_in::HeldPart;
+use tender_ldk_engine::bitcoin::Txid;
+use tender_ldk_engine::lightning::ln::channelmanager::PaymentId;
+use tender_ldk_engine::lightning::ln::types::ChannelId;
+use tender_ldk_engine::lightning_types::payment::PaymentHash;
+use tender_ldk_engine::payment::{
+    ConfirmationStatus, FailureProvenance, PaymentDirection, UnspentOutput,
+};
+use tender_ldk_engine::{
+    ChannelDetails, Event, Node, NodeError, OnchainSyncedTx, PaymentReceiveFailureReason,
+};
 use tokio::runtime::Handle;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, mpsc, watch};
@@ -1157,18 +1159,18 @@ impl Wallet {
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use ldk_node::UserChannelId;
-    use ldk_node::bitcoin::hashes::Hash as _;
-    use ldk_node::bitcoin::{Address, OutPoint};
-    use ldk_node::lightning::events::PaymentFailureReason;
-    use ldk_node::lightning::io;
-    use ldk_node::lightning::util::persist::{
-        KVStoreSync, PageToken, PaginatedKVStoreSync, PaginatedKVStoreSyncWrapper,
-        PaginatedListResponse,
-    };
     use tender_core::fee_rate::{FeeRate, MaxSpliceInFeeRate};
     use tender_core::onchain_send::{Amount, FeeSelection};
     use tender_core::splice_in::MaxSpliceInFeeShare;
+    use tender_ldk_engine::UserChannelId;
+    use tender_ldk_engine::bitcoin::hashes::Hash as _;
+    use tender_ldk_engine::bitcoin::{Address, OutPoint};
+    use tender_ldk_engine::lightning::events::PaymentFailureReason;
+    use tender_ldk_engine::lightning::io;
+    use tender_ldk_engine::lightning::util::persist::{
+        KVStoreSync, PageToken, PaginatedKVStoreSync, PaginatedKVStoreSyncWrapper,
+        PaginatedListResponse,
+    };
 
     use super::*;
     use crate::kv::{Capacity, Memory};
@@ -1639,9 +1641,9 @@ mod tests {
         use std::cell::RefCell;
         use std::collections::VecDeque;
 
-        use ldk_node::bitcoin::secp256k1::{Secp256k1, SecretKey};
-        use ldk_node::lightning_invoice::{Currency, InvoiceBuilder};
-        use ldk_node::lightning_types::payment::PaymentSecret;
+        use tender_ldk_engine::bitcoin::secp256k1::{Secp256k1, SecretKey};
+        use tender_ldk_engine::lightning_invoice::{Currency, InvoiceBuilder};
+        use tender_ldk_engine::lightning_types::payment::PaymentSecret;
 
         let secp = Secp256k1::new();
         let secret_key = SecretKey::from_slice(&[0x42; 32]).unwrap();
@@ -1747,8 +1749,8 @@ mod tests {
             0
         }
 
-        fn list_balances(&self) -> ldk_node::BalanceDetails {
-            ldk_node::BalanceDetails {
+        fn list_balances(&self) -> tender_ldk_engine::BalanceDetails {
+            tender_ldk_engine::BalanceDetails {
                 total_onchain_balance_sats: 0,
                 spendable_onchain_balance_sats: 0,
                 total_anchor_channels_reserve_sats: 0,
@@ -1769,15 +1771,15 @@ mod tests {
         fn payment_record(
             &self,
             _payment_id: &PaymentId,
-        ) -> Result<Option<ldk_node::payment::PaymentRecord>, NodeError> {
+        ) -> Result<Option<tender_ldk_engine::payment::PaymentRecord>, NodeError> {
             Ok(None)
         }
 
-        fn tx_status(&self, _txid: &Txid) -> Option<ldk_node::payment::OnchainTxStatus> {
+        fn tx_status(&self, _txid: &Txid) -> Option<tender_ldk_engine::payment::OnchainTxStatus> {
             None
         }
 
-        fn tx_wallet_delta(&self, _txid: &Txid) -> Option<ldk_node::WalletTxDelta> {
+        fn tx_wallet_delta(&self, _txid: &Txid) -> Option<tender_ldk_engine::WalletTxDelta> {
             None
         }
     }
@@ -1895,10 +1897,11 @@ mod tests {
 
     /// A built node whose chain source is unreachable.
     fn offline_node() -> Arc<Node> {
-        let mut builder = ldk_node::Builder::from_config(ldk_node::config::Config {
-            network: ldk_node::bitcoin::Network::Regtest,
-            ..ldk_node::config::Config::default()
-        });
+        let mut builder =
+            tender_ldk_engine::Builder::from_config(tender_ldk_engine::config::Config {
+                network: tender_ldk_engine::bitcoin::Network::Regtest,
+                ..tender_ldk_engine::config::Config::default()
+            });
         builder.set_log_facade_logger();
         builder.set_chain_source_esplora("http://127.0.0.1:1".to_string(), None);
         Arc::new(
@@ -2086,8 +2089,8 @@ mod tests {
         use std::cell::RefCell;
         use std::collections::VecDeque;
 
-        use ldk_node::lightning::io;
-        use ldk_node::lightning::util::persist::{
+        use tender_ldk_engine::lightning::io;
+        use tender_ldk_engine::lightning::util::persist::{
             KVStoreSync, PageToken, PaginatedKVStoreSync, PaginatedKVStoreSyncWrapper,
             PaginatedListResponse,
         };
@@ -2304,11 +2307,13 @@ mod tests {
 
     #[test]
     fn startup_replay_updates_and_removes_splice_in_records_and_skips_corrupt() {
-        use ldk_node::bitcoin::hashes::Hash as _;
-        use ldk_node::bitcoin::{OutPoint, Txid};
-        use ldk_node::lightning::ln::types::ChannelId;
-        use ldk_node::{SpliceDiscardReason, SpliceFailureReason, UserChannelId, UserSpliceId};
         use tender_core::fee_rate::FeeRate;
+        use tender_ldk_engine::bitcoin::hashes::Hash as _;
+        use tender_ldk_engine::bitcoin::{OutPoint, Txid};
+        use tender_ldk_engine::lightning::ln::types::ChannelId;
+        use tender_ldk_engine::{
+            SpliceDiscardReason, SpliceFailureReason, UserChannelId, UserSpliceId,
+        };
 
         use crate::kv::{SpliceInRecord, SpliceInRecordState, signed};
 
@@ -2317,17 +2322,12 @@ mod tests {
             .build()
             .unwrap();
         let handle = runtime.handle();
-        let lsp: ldk_node::bitcoin::secp256k1::PublicKey =
+        let lsp: tender_ldk_engine::bitcoin::secp256k1::PublicKey =
             "02eec7245d6b7d2ccb30380bfbe2a3648cd7a942653f5aa340edcea1f283686619"
                 .parse()
                 .unwrap();
 
-        let (signed_id, failed_id, locked_id, corrupt_id) = (
-            UserSpliceId(1),
-            UserSpliceId(2),
-            UserSpliceId(3),
-            UserSpliceId(4),
-        );
+        let [signed_id, failed_id, locked_id, corrupt_id] = [1, 2, 3, 4].map(UserSpliceId);
         let (signed_txid, locked_txid) = (
             Txid::from_byte_array([0x11; 32]),
             Txid::from_byte_array([0x33; 32]),
@@ -2410,8 +2410,8 @@ mod tests {
     }
 
     fn unspent_output(txid: Txid, vout: u32, confirmed: bool, is_internal: bool) -> UnspentOutput {
-        use ldk_node::bitcoin::hashes::Hash as _;
-        use ldk_node::bitcoin::{BlockHash, OutPoint};
+        use tender_ldk_engine::bitcoin::hashes::Hash as _;
+        use tender_ldk_engine::bitcoin::{BlockHash, OutPoint};
 
         UnspentOutput {
             outpoint: OutPoint::new(txid, vout),
@@ -2441,7 +2441,7 @@ mod tests {
 
     #[test]
     fn onchain_received_emits_when_a_deposit_is_first_seen_or_confirms() {
-        use ldk_node::bitcoin::hashes::Hash as _;
+        use tender_ldk_engine::bitcoin::hashes::Hash as _;
 
         let tx_a = Txid::from_byte_array([0x11; 32]);
         let tx_b = Txid::from_byte_array([0x22; 32]);
@@ -2499,10 +2499,10 @@ mod tests {
 
     #[test]
     fn onchain_received_excludes_change_closes_claims_and_sweeps() {
-        use ldk_node::bitcoin::hashes::Hash as _;
-        use ldk_node::bitcoin::secp256k1::PublicKey;
-        use ldk_node::lightning::ln::types::ChannelId;
-        use ldk_node::payment::TransactionType;
+        use tender_ldk_engine::bitcoin::hashes::Hash as _;
+        use tender_ldk_engine::bitcoin::secp256k1::PublicKey;
+        use tender_ldk_engine::lightning::ln::types::ChannelId;
+        use tender_ldk_engine::payment::TransactionType;
 
         let counterparty =
             PublicKey::from_slice(&[2_u8; 33]).expect("valid compressed test pubkey");
@@ -2576,7 +2576,7 @@ mod tests {
 
     #[test]
     fn startup_seeded_deposits_do_not_reemit_until_they_confirm() {
-        use ldk_node::bitcoin::hashes::Hash as _;
+        use tender_ldk_engine::bitcoin::hashes::Hash as _;
 
         let already_confirmed = Txid::from_byte_array([0x44; 32]);
         let was_unconfirmed = Txid::from_byte_array([0x55; 32]);
@@ -2621,8 +2621,8 @@ mod tests {
         reason = "verifies pre-ack IO stop for replay and live loop plus post-ack pruning order"
     )]
     fn activity_kv_io_error_stops_replay_and_live_loop_before_ack_and_pruning_runs_after_ack() {
-        use ldk_node::lightning::util::persist::PaginatedKVStoreSyncWrapper;
         use tender_core::activity::{ActivityEntry, ActivityKind, PRUNE_BATCH};
+        use tender_ldk_engine::lightning::util::persist::PaginatedKVStoreSyncWrapper;
 
         struct FailActivityOnly {
             memory: Arc<Memory>,
@@ -2719,10 +2719,11 @@ mod tests {
             RepairError::Activity(ActivityStoreError::Kv(KvError::Io { .. }))
         ));
 
-        let mut builder = ldk_node::Builder::from_config(ldk_node::config::Config {
-            network: ldk_node::bitcoin::Network::Regtest,
-            ..ldk_node::config::Config::default()
-        });
+        let mut builder =
+            tender_ldk_engine::Builder::from_config(tender_ldk_engine::config::Config {
+                network: tender_ldk_engine::bitcoin::Network::Regtest,
+                ..tender_ldk_engine::config::Config::default()
+            });
         builder.set_log_facade_logger();
         builder.set_chain_source_esplora("http://127.0.0.1:1".to_string(), None);
         let node = Arc::new(
@@ -2817,7 +2818,7 @@ mod tests {
 
     fn channel_closed_event(
         channel_id: ChannelId,
-        reason: ldk_node::lightning::events::ClosureReason,
+        reason: tender_ldk_engine::lightning::events::ClosureReason,
         last_local_balance_msat: u64,
     ) -> Event {
         Event::ChannelClosed {
@@ -2835,8 +2836,8 @@ mod tests {
 
     #[test]
     fn channel_closed_persists_before_ack_and_emits_matching_type_after_ack() {
-        use ldk_node::lightning::events::ClosureReason;
         use tender_core::activity::{ActivityId, ActivityKind};
+        use tender_ldk_engine::lightning::events::ClosureReason;
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -2902,7 +2903,7 @@ mod tests {
 
     #[test]
     fn channel_closed_emits_nothing_when_ack_fails_and_emits_on_retry() {
-        use ldk_node::lightning::events::ClosureReason;
+        use tender_ldk_engine::lightning::events::ClosureReason;
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)

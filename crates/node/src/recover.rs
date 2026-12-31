@@ -5,14 +5,14 @@ use std::error::Error;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ldk_node::bitcoin::{FeeRate as WeightRate, OutPoint, Txid, io};
-use ldk_node::lightning::ln::msgs::DecodeError;
-use ldk_node::{
-    ChainQuery, FailStop, NodeError, RequestError, StaticRemoteSweepError, StaticRemoteSweepReport,
-};
 use tender_core::amount::{Msat, Sat};
 use tender_core::error::ErrorKind;
 use tender_core::fee_rate::{FeeRate, MaxOnchainSendFeeRate, SatPerVb};
+use tender_ldk_engine::bitcoin::{FeeRate as WeightRate, OutPoint, Txid, io};
+use tender_ldk_engine::lightning::ln::msgs::DecodeError;
+use tender_ldk_engine::{
+    ChainQuery, FailStop, NodeError, RequestError, StaticRemoteSweepError, StaticRemoteSweepReport,
+};
 use tokio::task::JoinError;
 
 use crate::Wallet;
@@ -195,7 +195,7 @@ fn fee_bounds(
     }
 }
 
-fn swept(batch: &ldk_node::SweptBatch) -> RecoveredSweep {
+fn swept(batch: &tender_ldk_engine::SweptBatch) -> RecoveredSweep {
     RecoveredSweep {
         txid: batch.txid,
         swept: Sat(batch.swept_sats).into(),
@@ -353,7 +353,7 @@ impl Wallet {
 mod tests {
     use std::str::FromStr;
 
-    use ldk_node::SweptBatch;
+    use tender_ldk_engine::SweptBatch;
 
     use super::*;
 
@@ -392,7 +392,7 @@ mod tests {
             outputs_found: 5,
             new_sweeps: vec![batch(10)],
             pending_sweeps: vec![batch(20)],
-            previewed_sweeps: vec![ldk_node::PreviewedSweep {
+            previewed_sweeps: vec![tender_ldk_engine::PreviewedSweep {
                 inputs: 3,
                 swept_sats: 30,
                 fee_sats: 4,
@@ -468,9 +468,9 @@ mod tests {
     #[test]
     fn a_fail_stop_after_broadcast_keeps_the_sweeps_txid() {
         let stop = FailStop {
-            operation: ldk_node::FailStopOperation::InputOwnersWrite,
-            record: ldk_node::FailStopRecord::InputOwners,
-            cause: ldk_node::FailStopCause::Cancelled,
+            operation: tender_ldk_engine::FailStopOperation::InputOwnersWrite,
+            record: tender_ldk_engine::FailStopRecord::InputOwners,
+            cause: tender_ldk_engine::FailStopCause::Cancelled,
         };
         let limit = MaxOnchainSendFeeRate::default();
         let unrecorded = refusal(

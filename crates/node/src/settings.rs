@@ -5,9 +5,6 @@ use std::num::{NonZeroU64, ParseIntError};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use ldk_node::bitcoin::secp256k1::PublicKey;
-use ldk_node::lightning::ln::msgs::SocketAddress;
-use ldk_node::logger::LogLevel;
 use tender_core::activity::MaxActivityEntries;
 use tender_core::fee_limit::{MaxLiquidityFee, MaxRoutingFee};
 use tender_core::fee_rate::{MaxCloseFeeRate, MaxOnchainSendFeeRate, MaxSpliceInFeeRate};
@@ -15,6 +12,9 @@ use tender_core::network::Network;
 use tender_core::outgoing::StuckSendAfter;
 use tender_core::splice_in::MaxSpliceInFeeShare;
 use tender_core::to_self_delay::ToSelfDelay;
+use tender_ldk_engine::bitcoin::secp256k1::PublicKey;
+use tender_ldk_engine::lightning::ln::msgs::SocketAddress;
+use tender_ldk_engine::logger::LogLevel;
 
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum SettingsError {

@@ -9,20 +9,6 @@ use std::num::NonZeroU32;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
-use ldk_node::bitcoin::address::NetworkUnchecked;
-use ldk_node::bitcoin::hashes::Hash as _;
-use ldk_node::bitcoin::{Address, Txid};
-use ldk_node::lightning::chain::channelmonitor::ANTI_REORG_DELAY;
-use ldk_node::lightning::ln::channel_state::SpliceCandidateStatus;
-use ldk_node::lightning::ln::channelmanager::PaymentId;
-use ldk_node::lightning::util::persist::PageToken;
-use ldk_node::lightning_types::payment::PaymentHash;
-use ldk_node::payment::OnchainTxStatus;
-use ldk_node::{
-    ChannelDetails, Event, Node, NodeError, OnchainOperationId, PreparedBroadcastOutcome,
-    PreparedOnchainTx, SpliceContribution, SpliceFailureReason, SpliceOutRound,
-    SpliceOutRoundState, SpliceParameters, SpliceTxStatus, UserSpliceId, WalletTxDelta,
-};
 use tender_core::activity::UserSpliceId as BumpId;
 use tender_core::amount::{Msat, Sat};
 use tender_core::fee_rate::{
@@ -30,6 +16,20 @@ use tender_core::fee_rate::{
 };
 use tender_core::onchain_send::{
     self, Amount, Cost, FeeSelection, NamedRate, Observation, SignedSend, SignedState, Version,
+};
+use tender_ldk_engine::bitcoin::address::NetworkUnchecked;
+use tender_ldk_engine::bitcoin::hashes::Hash as _;
+use tender_ldk_engine::bitcoin::{Address, Txid};
+use tender_ldk_engine::lightning::chain::channelmonitor::ANTI_REORG_DELAY;
+use tender_ldk_engine::lightning::ln::channel_state::SpliceCandidateStatus;
+use tender_ldk_engine::lightning::ln::channelmanager::PaymentId;
+use tender_ldk_engine::lightning::util::persist::PageToken;
+use tender_ldk_engine::lightning_types::payment::PaymentHash;
+use tender_ldk_engine::payment::OnchainTxStatus;
+use tender_ldk_engine::{
+    ChannelDetails, Event, Node, NodeError, OnchainOperationId, PreparedBroadcastOutcome,
+    PreparedOnchainTx, SpliceContribution, SpliceFailureReason, SpliceOutRound,
+    SpliceOutRoundState, SpliceParameters, SpliceTxStatus, UserSpliceId, WalletTxDelta,
 };
 use tokio::runtime::Handle;
 use tokio::sync::{OwnedMutexGuard, mpsc};
@@ -3770,17 +3770,19 @@ pub(crate) mod tests {
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use ldk_node::bitcoin::{BlockHash, OutPoint};
-    use ldk_node::lightning::io;
-    use ldk_node::lightning::util::persist::{
-        KVStore, KVStoreSync as _, PaginatedKVStore, PaginatedKVStoreSyncWrapper,
-        PaginatedListResponse,
-    };
-    use ldk_node::lightning_types::string::UntrustedString;
-    use ldk_node::{NodeError, SpliceCandidate, SpliceDetails, SpliceOutput, UserChannelId};
     use proptest::prelude::*;
     use tender_core::activity::{
         ActivityId, ActivityKind, FINALIZATION_DEPTH, MaxActivityEntries, OnchainSendActivityStatus,
+    };
+    use tender_ldk_engine::bitcoin::{BlockHash, OutPoint};
+    use tender_ldk_engine::lightning::io;
+    use tender_ldk_engine::lightning::util::persist::{
+        KVStore, KVStoreSync as _, PaginatedKVStore, PaginatedKVStoreSyncWrapper,
+        PaginatedListResponse,
+    };
+    use tender_ldk_engine::lightning_types::string::UntrustedString;
+    use tender_ldk_engine::{
+        NodeError, SpliceCandidate, SpliceDetails, SpliceOutput, UserChannelId,
     };
     use tokio::runtime::Handle;
 
@@ -6923,7 +6925,7 @@ pub(crate) mod tests {
 
     #[test]
     fn activity_write_io_error_returns_settle_activity_in_live_and_replay_hooks() {
-        use ldk_node::lightning::util::persist::{KVStoreSync, PaginatedKVStoreSync};
+        use tender_ldk_engine::lightning::util::persist::{KVStoreSync, PaginatedKVStoreSync};
 
         struct FailActivity {
             memory: Arc<Memory>,

@@ -5,16 +5,16 @@ use std::cell::LazyCell;
 use std::future::Future;
 use std::time::{Duration, SystemTime, SystemTimeError, UNIX_EPOCH};
 
-use ldk_node::lightning::io;
-use ldk_node::lightning::util::persist::PageToken;
-use ldk_node::lightning_invoice::Bolt11Invoice;
-use ldk_node::lightning_types::payment::PaymentHash;
-use ldk_node::payment::{InboundPaymentBatchItem, InboundPaymentLookup};
-use ldk_node::{Node, NodeError};
 use tender_core::cursor::InvoiceCursor;
 use tender_core::error::ErrorKind;
 use tender_core::invoice::{InvoiceState as CoreState, Paid, WAKE_CAP, deadline, state, unexpired};
 use tender_core::scan::description_of;
+use tender_ldk_engine::lightning::io;
+use tender_ldk_engine::lightning::util::persist::PageToken;
+use tender_ldk_engine::lightning_invoice::Bolt11Invoice;
+use tender_ldk_engine::lightning_types::payment::PaymentHash;
+use tender_ldk_engine::payment::{InboundPaymentBatchItem, InboundPaymentLookup};
+use tender_ldk_engine::{Node, NodeError};
 use tokio::task::JoinError;
 
 use crate::Wallet;
@@ -1106,16 +1106,18 @@ mod tests {
     use std::future::Future;
     use std::sync::{Arc, Mutex};
 
-    use ldk_node::bitcoin::secp256k1::{Secp256k1, SecretKey};
-    use ldk_node::lightning::io;
-    use ldk_node::lightning::ln::channelmanager::PaymentId;
-    use ldk_node::lightning::util::persist::{
+    use tender_ldk_engine::bitcoin::secp256k1::{Secp256k1, SecretKey};
+    use tender_ldk_engine::lightning::io;
+    use tender_ldk_engine::lightning::ln::channelmanager::PaymentId;
+    use tender_ldk_engine::lightning::util::persist::{
         KVStoreSync, PageToken, PaginatedKVStoreSync, PaginatedKVStoreSyncWrapper,
         PaginatedListResponse,
     };
-    use ldk_node::lightning_invoice::{Currency, InvoiceBuilder};
-    use ldk_node::lightning_types::payment::PaymentSecret;
-    use ldk_node::payment::{PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus};
+    use tender_ldk_engine::lightning_invoice::{Currency, InvoiceBuilder};
+    use tender_ldk_engine::lightning_types::payment::PaymentSecret;
+    use tender_ldk_engine::payment::{
+        PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus,
+    };
 
     use super::*;
     use crate::kv::{
@@ -2811,7 +2813,7 @@ mod tests {
             initial in 55_u16..=110,
             added_between in 1_u16..=5,
         ) {
-            use ldk_node::io::sqlite_store::{KV_TABLE_NAME, SQLITE_DB_FILE_NAME, SqliteStore};
+            use tender_ldk_engine::io::sqlite_store::{KV_TABLE_NAME, SQLITE_DB_FILE_NAME, SqliteStore};
 
             let dir = crate::temp_data_dir::TempDataDir::new("invoices-page-prop");
             let open = || {

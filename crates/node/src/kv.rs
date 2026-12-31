@@ -8,21 +8,21 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ldk_node::UserSpliceId;
-use ldk_node::bitcoin::Txid;
-use ldk_node::bitcoin::address::ParseError;
-use ldk_node::bitcoin::hashes::Hash as _;
-use ldk_node::lightning::io;
-use ldk_node::lightning::util::persist::{
-    KVStore, PageToken, PaginatedKVStore, PaginatedListResponse,
-};
-use ldk_node::lightning_invoice::{Bolt11Invoice, ParseOrSemanticError};
-use ldk_node::lightning_types::payment::PaymentHash;
 use tender_core::amount::Sat;
 use tender_core::fee_rate::{FeeRate, SatPerKvbTooLow, SatPerVbZero};
 use tender_core::network::{Network, NotNetwork};
 use tender_core::onchain_send::NotExactAmount;
 use tender_core::receive::Route;
+use tender_ldk_engine::UserSpliceId;
+use tender_ldk_engine::bitcoin::Txid;
+use tender_ldk_engine::bitcoin::address::ParseError;
+use tender_ldk_engine::bitcoin::hashes::Hash as _;
+use tender_ldk_engine::lightning::io;
+use tender_ldk_engine::lightning::util::persist::{
+    KVStore, PageToken, PaginatedKVStore, PaginatedListResponse,
+};
+use tender_ldk_engine::lightning_invoice::{Bolt11Invoice, ParseOrSemanticError};
+use tender_ldk_engine::lightning_types::payment::PaymentHash;
 
 use crate::onchain_sends::{NotOnchainSendFailure, OnchainSendTag, Sends};
 use crate::pay::{NotReason, Reason};
@@ -1528,7 +1528,7 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    use ldk_node::lightning::util::persist::{
+    use tender_ldk_engine::lightning::util::persist::{
         KVStoreSync, PageToken, PaginatedKVStoreSync, PaginatedKVStoreSyncWrapper,
         PaginatedListResponse,
     };
@@ -2116,7 +2116,7 @@ mod tests {
 
     #[test]
     fn payment_hash_key_and_tender_namespaces_conform_to_kvstore_alphabet() {
-        use ldk_node::lightning::util::persist::{
+        use tender_ldk_engine::lightning::util::persist::{
             KVSTORE_NAMESPACE_KEY_ALPHABET, KVSTORE_NAMESPACE_KEY_MAX_LEN,
         };
 
@@ -2152,7 +2152,7 @@ mod tests {
 
     #[test]
     fn a_send_failure_is_versioned_replaced_and_forgotten_in_tender_sends() {
-        use ldk_node::lightning::events::PaymentFailureReason;
+        use tender_ldk_engine::lightning::events::PaymentFailureReason;
 
         let hash = PaymentHash([7; 32]);
         let key = payment_hash_key(hash);
@@ -2242,7 +2242,7 @@ mod tests {
 
     #[test]
     fn set_send_failure_refuses_to_overwrite_corrupt_or_unsupported_records() {
-        use ldk_node::lightning::events::PaymentFailureReason;
+        use tender_ldk_engine::lightning::events::PaymentFailureReason;
 
         let hash = PaymentHash([2; 32]);
         let key = payment_hash_key(hash);
@@ -2341,10 +2341,10 @@ mod tests {
 
     #[test]
     fn invoice_record_round_trips_and_refuses_corrupt_or_unsupported_bytes() {
-        use ldk_node::bitcoin::secp256k1::{Secp256k1, SecretKey};
-        use ldk_node::lightning_invoice::{Currency, InvoiceBuilder};
-        use ldk_node::lightning_types::payment::PaymentSecret;
         use tender_core::amount::Msat;
+        use tender_ldk_engine::bitcoin::secp256k1::{Secp256k1, SecretKey};
+        use tender_ldk_engine::lightning_invoice::{Currency, InvoiceBuilder};
+        use tender_ldk_engine::lightning_types::payment::PaymentSecret;
 
         let secp = Secp256k1::new();
         let key = SecretKey::from_slice(&[0x42; 32]).unwrap();
@@ -2437,9 +2437,9 @@ mod tests {
 
     #[test]
     fn invoice_record_refuses_non_utf8_and_truncated_payloads() {
-        use ldk_node::bitcoin::secp256k1::{Secp256k1, SecretKey};
-        use ldk_node::lightning_invoice::{Currency, InvoiceBuilder};
-        use ldk_node::lightning_types::payment::PaymentSecret;
+        use tender_ldk_engine::bitcoin::secp256k1::{Secp256k1, SecretKey};
+        use tender_ldk_engine::lightning_invoice::{Currency, InvoiceBuilder};
+        use tender_ldk_engine::lightning_types::payment::PaymentSecret;
 
         let secp = Secp256k1::new();
         let key = SecretKey::from_slice(&[0x42; 32]).unwrap();
@@ -2726,13 +2726,13 @@ mod tests {
         let memory = Arc::new(Memory::default());
         let healthy = kv_with(Arc::clone(&memory));
         let good = SpliceInRecord {
-            user_splice_id: ldk_node::UserSpliceId(1),
+            user_splice_id: tender_ldk_engine::UserSpliceId(1),
             rate: FeeRate::from_sat_per_kwu(500),
             contribution: None,
-            state: signed(ldk_node::bitcoin::Txid::from_byte_array([1; 32])),
+            state: signed(tender_ldk_engine::bitcoin::Txid::from_byte_array([1; 32])),
         };
         let unreadable = SpliceInRecord {
-            user_splice_id: ldk_node::UserSpliceId(2),
+            user_splice_id: tender_ldk_engine::UserSpliceId(2),
             ..good.clone()
         };
         block_on(async {

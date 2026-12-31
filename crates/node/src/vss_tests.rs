@@ -7,13 +7,13 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use ldk_node::vss_client::types::{
+use prost::Message;
+use tender_ldk_engine::vss_client::types::{
     AcquireLeaseRequest, AcquireLeaseResponse, DeleteObjectRequest, DeleteObjectResponse,
     ErrorCode, ErrorResponse, GetLeaseResponse, GetObjectRequest, GetObjectResponse, KeyValue,
     LeaseState, ListKeyVersionsRequest, ListKeyVersionsResponse, PutObjectRequest,
     PutObjectResponse, ReleaseLeaseRequest, ReleaseLeaseResponse, RenewLeaseResponse,
 };
-use prost::Message;
 
 use super::*;
 use crate::tests::{StubEsplora, settings, unexpected_fail_stop, vector};
@@ -438,9 +438,9 @@ fn a_stop_whose_write_tasks_outlast_the_wait_keeps_the_lease() {
 
 #[test]
 fn a_fail_stopped_wallet_stops_at_once_and_keeps_the_lease() {
-    use ldk_node::bitcoin::secp256k1::{Secp256k1, SecretKey};
-    use ldk_node::lightning_invoice::InvoiceBuilder;
-    use ldk_node::lightning_types::payment::PaymentSecret;
+    use tender_ldk_engine::bitcoin::secp256k1::{Secp256k1, SecretKey};
+    use tender_ldk_engine::lightning_invoice::InvoiceBuilder;
+    use tender_ldk_engine::lightning_types::payment::PaymentSecret;
 
     let host = Host::new();
     let secp = Secp256k1::new();

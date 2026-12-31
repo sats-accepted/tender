@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use ldk_node::lightning_types::payment::PaymentHash;
 use tender_core::outgoing::StuckSendAfter;
+use tender_ldk_engine::lightning_types::payment::PaymentHash;
 
 /// One clock per hand-off, oldest first. A payment hash has several if it was tried again.
 type Clocks = Vec<(PaymentHash, Instant)>;

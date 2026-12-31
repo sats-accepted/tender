@@ -532,10 +532,12 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::Mutex;
 
-    use ldk_node::bitcoin::hashes::{Hash as _, sha256};
-    use ldk_node::bitcoin::secp256k1::{Secp256k1, SecretKey};
-    use ldk_node::lightning_invoice::{Bolt11InvoiceDescription, Currency, InvoiceBuilder, Sha256};
-    use ldk_node::lightning_types::payment::{PaymentHash, PaymentSecret};
+    use tender_ldk_engine::bitcoin::hashes::{Hash as _, sha256};
+    use tender_ldk_engine::bitcoin::secp256k1::{Secp256k1, SecretKey};
+    use tender_ldk_engine::lightning_invoice::{
+        Bolt11InvoiceDescription, Currency, InvoiceBuilder, Sha256,
+    };
+    use tender_ldk_engine::lightning_types::payment::{PaymentHash, PaymentSecret};
 
     use super::*;
 
@@ -547,7 +549,8 @@ mod tests {
         let description = hash.map_or_else(
             || {
                 Bolt11InvoiceDescription::Direct(
-                    ldk_node::lightning_invoice::Description::new("coffee".to_string()).unwrap(),
+                    tender_ldk_engine::lightning_invoice::Description::new("coffee".to_string())
+                        .unwrap(),
                 )
             },
             |hash| Bolt11InvoiceDescription::Hash(Sha256(sha256::Hash::from_byte_array(hash))),

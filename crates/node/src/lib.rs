@@ -65,34 +65,6 @@ pub use invoices::{
 };
 pub use kv::{KvError, KvOperation, NamedRateTooLow, RecordDecodeError, WipeEvidence};
 use kv::{KvStore, SharedStore};
-pub use ldk_node::bitcoin::secp256k1::PublicKey;
-use ldk_node::config::{
-    AnchorChannelsConfig, BackgroundSyncConfig, Config, EsploraResponseLimits, EsploraSyncConfig,
-    EsploraTxSource, ZeroFeeCommitmentsPolicy,
-};
-pub use ldk_node::entropy::NodeEntropy;
-#[cfg(feature = "storage-vss")]
-use ldk_node::io::vss_store::VssStore;
-#[cfg(feature = "storage-vss")]
-pub use ldk_node::io::vss_store::{
-    FreshnessCell, FreshnessCellError, FreshnessCellState, FreshnessHandoffState, FreshnessMark,
-    FreshnessMismatch, FreshnessStartMode, KeyMismatch, LeasePolicy, PersistentDeviceId,
-    StoreIdentity, VssLeaseLost, VssStartMode, VssStoreBuildError,
-};
-pub use ldk_node::lightning::ln::channelmanager::PaymentId;
-pub use ldk_node::lightning::ln::msgs::{DecodeError, SocketAddress, SocketAddressParseError};
-pub use ldk_node::lightning::ln::types::ChannelId;
-pub use ldk_node::lightning::util::persist::PaginatedKVStore;
-pub use ldk_node::lightning_invoice::{
-    Bolt11Invoice, CreationError, Currency, ParseOrSemanticError,
-};
-pub use ldk_node::lightning_types::payment::PaymentHash;
-pub use ldk_node::logger::LogLevel;
-pub use ldk_node::{
-    BuildError, ChainQuery, CloseChannelError, FailStop, FailStopCause, FailStopOperation,
-    FailStopRecord, NodeError, bip39, bitcoin, io,
-};
-use ldk_node::{Builder, ChannelDetails, CloseBumpConfig, Node};
 pub use lnurl::{LnurlError, LnurlSendError, LnurlTransportError, NameHint, PreparedLightningSend};
 pub use lock::LockError;
 pub use locks::{HeldCoin, LockReport, LockReportError, LostLockRecord};
@@ -168,6 +140,36 @@ pub use tender_core::scan::{
 pub use tender_core::send::{SendAllError, SendAllPlan};
 pub use tender_core::splice_in::{FeeShareOutOfRange, HeldPart, MaxSpliceInFeeShare, NotFeeShare};
 pub use tender_core::to_self_delay::{ToSelfDelay, ToSelfDelayTooLow};
+pub use tender_ldk_engine::bitcoin::secp256k1::PublicKey;
+use tender_ldk_engine::config::{
+    AnchorChannelsConfig, BackgroundSyncConfig, Config, EsploraResponseLimits, EsploraSyncConfig,
+    EsploraTxSource, ZeroFeeCommitmentsPolicy,
+};
+pub use tender_ldk_engine::entropy::NodeEntropy;
+#[cfg(feature = "storage-vss")]
+use tender_ldk_engine::io::vss_store::VssStore;
+#[cfg(feature = "storage-vss")]
+pub use tender_ldk_engine::io::vss_store::{
+    FreshnessCell, FreshnessCellError, FreshnessCellState, FreshnessHandoffState, FreshnessMark,
+    FreshnessMismatch, FreshnessStartMode, KeyMismatch, LeasePolicy, PersistentDeviceId,
+    StoreIdentity, VssLeaseLost, VssStartMode, VssStoreBuildError,
+};
+pub use tender_ldk_engine::lightning::ln::channelmanager::PaymentId;
+pub use tender_ldk_engine::lightning::ln::msgs::{
+    DecodeError, SocketAddress, SocketAddressParseError,
+};
+pub use tender_ldk_engine::lightning::ln::types::ChannelId;
+pub use tender_ldk_engine::lightning::util::persist::PaginatedKVStore;
+pub use tender_ldk_engine::lightning_invoice::{
+    Bolt11Invoice, CreationError, Currency, ParseOrSemanticError,
+};
+pub use tender_ldk_engine::lightning_types::payment::PaymentHash;
+pub use tender_ldk_engine::logger::LogLevel;
+pub use tender_ldk_engine::{
+    BuildError, ChainQuery, CloseChannelError, FailStop, FailStopCause, FailStopOperation,
+    FailStopRecord, NodeError, bip39, bitcoin, io,
+};
+use tender_ldk_engine::{Builder, ChannelDetails, CloseBumpConfig, Node};
 use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::task::{JoinError, JoinHandle};
 #[cfg(feature = "storage-vss")]
@@ -523,7 +525,7 @@ pub(crate) enum Channels {
 #[cfg(feature = "storage-sqlite")]
 fn check_no_legacy_fs_store(dir: &NetworkDir) -> Result<(), StartError> {
     let fs_store = dir.file("fs_store");
-    let sqlite_path = dir.file(ldk_node::io::sqlite_store::SQLITE_DB_FILE_NAME);
+    let sqlite_path = dir.file(tender_ldk_engine::io::sqlite_store::SQLITE_DB_FILE_NAME);
     let check = |path: &std::path::Path| {
         path.try_exists()
             .map_err(|source| StartError::NodeStoreCheck {
@@ -551,7 +553,7 @@ fn prepare_sqlite_dir(dir: &NetworkDir) -> Result<StoreModeState, StartError> {
             source,
         }
     })?;
-    let sqlite_path = dir.file(ldk_node::io::sqlite_store::SQLITE_DB_FILE_NAME);
+    let sqlite_path = dir.file(tender_ldk_engine::io::sqlite_store::SQLITE_DB_FILE_NAME);
     match store_mode::read(dir).map_err(StartError::StoreMode)? {
         None => {
             check_no_legacy_fs_store(dir)?;
@@ -644,7 +646,7 @@ pub(crate) fn restrict_sqlite_files(
 
 #[cfg(feature = "storage-sqlite")]
 fn restrict_node_sqlite(dir: &NetworkDir) -> Result<(), StartError> {
-    let file = ldk_node::io::sqlite_store::SQLITE_DB_FILE_NAME;
+    let file = tender_ldk_engine::io::sqlite_store::SQLITE_DB_FILE_NAME;
     restrict_sqlite_files(dir, file).map_err(|(path, source)| StartError::NodeStoreMode {
         path: path.display().to_string(),
         source,
@@ -663,8 +665,11 @@ fn synchronous_level_name(code: i64) -> &'static str {
 }
 
 #[cfg(feature = "storage-sqlite")]
-fn map_sqlite_open_error(path: String, source: ldk_node::lightning::io::Error) -> StartError {
-    use ldk_node::io::sqlite_store::DurabilityModeError;
+fn map_sqlite_open_error(
+    path: String,
+    source: tender_ldk_engine::lightning::io::Error,
+) -> StartError {
+    use tender_ldk_engine::io::sqlite_store::DurabilityModeError;
 
     if let Some(mismatch) = source
         .get_ref()
@@ -705,8 +710,8 @@ fn map_sqlite_open_error(path: String, source: ldk_node::lightning::io::Error) -
 #[cfg(feature = "storage-sqlite")]
 fn open_sqlite_store(
     dir: &NetworkDir,
-) -> Result<ldk_node::io::sqlite_store::SqliteStore, StartError> {
-    use ldk_node::io::sqlite_store::{KV_TABLE_NAME, SQLITE_DB_FILE_NAME, SqliteStore};
+) -> Result<tender_ldk_engine::io::sqlite_store::SqliteStore, StartError> {
+    use tender_ldk_engine::io::sqlite_store::{KV_TABLE_NAME, SQLITE_DB_FILE_NAME, SqliteStore};
 
     let path = dir.file(SQLITE_DB_FILE_NAME).display().to_string();
     SqliteStore::new(
@@ -1394,15 +1399,15 @@ pub(crate) fn cancelled() -> JoinError {
 mod tests {
     use std::collections::btree_map::Entry;
 
-    use ldk_node::lightning::io;
-    use ldk_node::lightning::util::persist::{
+    use tender_ldk_engine::lightning::io;
+    use tender_ldk_engine::lightning::util::persist::{
         KVStoreSync, PageToken, PaginatedKVStoreSync, PaginatedKVStoreSyncWrapper,
         PaginatedListResponse,
     };
 
     use super::*;
     use crate::temp_data_dir::TempDataDir;
-    use ldk_node::lightning::events::PaymentFailureReason;
+    use tender_ldk_engine::lightning::events::PaymentFailureReason;
 
     /// The handler these tests start with: none fails a payment-store write.
     #[expect(
@@ -1669,7 +1674,7 @@ mod tests {
         );
         assert!(
             !dir.0
-                .file(ldk_node::io::sqlite_store::SQLITE_DB_FILE_NAME)
+                .file(tender_ldk_engine::io::sqlite_store::SQLITE_DB_FILE_NAME)
                 .exists()
         );
         assert!(!dir.0.file(store_mode::FILE).exists());
@@ -1679,8 +1684,11 @@ mod tests {
     fn a_data_dir_is_free_once_a_start_fails_before_the_store_is_open() {
         let dir = TempDataDir::new("unopenable-store");
         let settings = settings();
-        std::fs::create_dir_all(dir.0.file(ldk_node::io::sqlite_store::SQLITE_DB_FILE_NAME))
-            .unwrap();
+        std::fs::create_dir_all(
+            dir.0
+                .file(tender_ldk_engine::io::sqlite_store::SQLITE_DB_FILE_NAME),
+        )
+        .unwrap();
         let runtime = tokio::runtime::Builder::new_multi_thread().build().unwrap();
         let started = runtime.block_on(Wallet::start(
             &settings,
@@ -1700,7 +1708,7 @@ mod tests {
 
         let dir = TempDataDir::new("sqlite-mode-tighten");
         std::fs::create_dir_all(dir.0.as_ref()).unwrap();
-        let file = ldk_node::io::sqlite_store::SQLITE_DB_FILE_NAME;
+        let file = tender_ldk_engine::io::sqlite_store::SQLITE_DB_FILE_NAME;
         let paths = [
             dir.0.file(file),
             dir.0.file(&format!("{file}-wal")),
@@ -1723,7 +1731,9 @@ mod tests {
         let dir = TempDataDir::new("sqlite-open-fail");
         let settings = settings();
         std::fs::create_dir_all(&dir.0).unwrap();
-        let sqlite_path = dir.0.file(ldk_node::io::sqlite_store::SQLITE_DB_FILE_NAME);
+        let sqlite_path = dir
+            .0
+            .file(tender_ldk_engine::io::sqlite_store::SQLITE_DB_FILE_NAME);
         std::fs::write(&sqlite_path, b"not a sqlite database").unwrap();
         let runtime = tokio::runtime::Builder::new_multi_thread().build().unwrap();
         let started = runtime.block_on(Wallet::start(
@@ -1802,7 +1812,7 @@ mod tests {
 
     #[test]
     fn sqlite_durability_mismatches_map_to_named_pragma_errors() {
-        use ldk_node::io::sqlite_store::DurabilityModeError;
+        use tender_ldk_engine::io::sqlite_store::DurabilityModeError;
 
         let journal_err = map_sqlite_open_error(
             "/wallet/ldk_node_data.sqlite".to_string(),
@@ -1867,7 +1877,7 @@ mod tests {
                     && sqlite_path
                         == dir
                             .0
-                            .file(ldk_node::io::sqlite_store::SQLITE_DB_FILE_NAME)
+                            .file(tender_ldk_engine::io::sqlite_store::SQLITE_DB_FILE_NAME)
                             .display()
                             .to_string()
         ));
@@ -1875,7 +1885,7 @@ mod tests {
         assert!(!dir.0.file(store_mode::FILE).exists());
         assert!(
             !dir.0
-                .file(ldk_node::io::sqlite_store::SQLITE_DB_FILE_NAME)
+                .file(tender_ldk_engine::io::sqlite_store::SQLITE_DB_FILE_NAME)
                 .exists()
         );
         assert!(lock::locked(&dir.0).is_ok());
@@ -1945,7 +1955,7 @@ mod tests {
         ));
         assert!(
             !dir.0
-                .file(ldk_node::io::sqlite_store::SQLITE_DB_FILE_NAME)
+                .file(tender_ldk_engine::io::sqlite_store::SQLITE_DB_FILE_NAME)
                 .exists()
         );
         assert!(lock::locked(&dir.0).is_ok());
@@ -1972,7 +1982,9 @@ mod tests {
             runtime.handle().clone(),
             unexpected_fail_stop,
         ));
-        let sqlite_path = dir.0.file(ldk_node::io::sqlite_store::SQLITE_DB_FILE_NAME);
+        let sqlite_path = dir
+            .0
+            .file(tender_ldk_engine::io::sqlite_store::SQLITE_DB_FILE_NAME);
         assert!(matches!(
             started,
             Err(StartError::StoreMode(StoreModeError::StoreMissing { store_path, .. }))
@@ -2057,7 +2069,9 @@ mod tests {
             esplora_url: "http://127.0.0.1:1".parse().unwrap(),
             ..settings()
         };
-        let sqlite_path = dir.0.file(ldk_node::io::sqlite_store::SQLITE_DB_FILE_NAME);
+        let sqlite_path = dir
+            .0
+            .file(tender_ldk_engine::io::sqlite_store::SQLITE_DB_FILE_NAME);
         std::fs::create_dir_all(&dir.0).unwrap();
         std::fs::write(&sqlite_path, []).unwrap();
         std::fs::set_permissions(&sqlite_path, std::fs::Permissions::from_mode(0o644)).unwrap();
@@ -2111,7 +2125,7 @@ mod tests {
         std::fs::create_dir_all(dir.0.as_ref()).unwrap();
         let wal = dir.0.file(&format!(
             "{}-wal",
-            ldk_node::io::sqlite_store::SQLITE_DB_FILE_NAME
+            tender_ldk_engine::io::sqlite_store::SQLITE_DB_FILE_NAME
         ));
         symlink(&wal, &wal).unwrap();
         let err = restrict_node_sqlite(&dir.0).unwrap_err();
@@ -2235,7 +2249,7 @@ mod tests {
     fn holds_store(under: &std::path::Path) -> bool {
         under
             .join("regtest")
-            .join(ldk_node::io::sqlite_store::SQLITE_DB_FILE_NAME)
+            .join(tender_ldk_engine::io::sqlite_store::SQLITE_DB_FILE_NAME)
             .exists()
     }
 
@@ -2498,7 +2512,7 @@ mod tests {
         };
         let created = Mnemonic::create(&dir.0).unwrap();
         let words: Vec<String> = created.words().map(String::from).collect();
-        let seed = ldk_node::bip39::Mnemonic::parse(words.join(" "))
+        let seed = tender_ldk_engine::bip39::Mnemonic::parse(words.join(" "))
             .unwrap()
             .to_seed("");
         let hex = |bytes: &[u8]| -> Vec<u8> {
@@ -2507,9 +2521,11 @@ mod tests {
                 .flat_map(|byte| format!("{byte:02x}").into_bytes())
                 .collect()
         };
-        let master =
-            ldk_node::bitcoin::bip32::Xpriv::new_master(ldk_node::bitcoin::Network::Regtest, &seed)
-                .unwrap();
+        let master = tender_ldk_engine::bitcoin::bip32::Xpriv::new_master(
+            tender_ldk_engine::bitcoin::Network::Regtest,
+            &seed,
+        )
+        .unwrap();
         let keys_seed = master.private_key.secret_bytes();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -2532,7 +2548,7 @@ mod tests {
         let sidecars = ["-wal", "-shm"].map(|suffix| {
             dir.0.file(&format!(
                 "{}{suffix}",
-                ldk_node::io::sqlite_store::SQLITE_DB_FILE_NAME
+                tender_ldk_engine::io::sqlite_store::SQLITE_DB_FILE_NAME
             ))
         });
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -2858,8 +2874,8 @@ mod tests {
             use std::net::TcpListener;
             use std::sync::atomic::{AtomicBool, Ordering};
 
-            use ldk_node::bitcoin::consensus::encode::serialize;
-            use ldk_node::bitcoin::constants::genesis_block;
+            use tender_ldk_engine::bitcoin::consensus::encode::serialize;
+            use tender_ldk_engine::bitcoin::constants::genesis_block;
 
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
@@ -2957,9 +2973,9 @@ mod tests {
 
     #[test]
     fn a_fail_stopped_node_refuses_a_send_before_its_cached_record_answers() {
-        use ldk_node::bitcoin::secp256k1::{Secp256k1, SecretKey};
-        use ldk_node::lightning_invoice::InvoiceBuilder;
-        use ldk_node::lightning_types::payment::PaymentSecret;
+        use tender_ldk_engine::bitcoin::secp256k1::{Secp256k1, SecretKey};
+        use tender_ldk_engine::lightning_invoice::InvoiceBuilder;
+        use tender_ldk_engine::lightning_types::payment::PaymentSecret;
 
         let esplora = StubEsplora::start();
         let settings = Settings {
@@ -3009,11 +3025,11 @@ mod tests {
                 .unwrap();
             assert!(matches!(sent, Err(NodeError::PersistenceFailed)), "{sent:?}");
             let operations: Vec<_> = stops.lock().unwrap().iter().map(|stop| stop.operation).collect();
-            assert_eq!(operations, [ldk_node::FailStopOperation::RollbackWrite]);
+            assert_eq!(operations, [tender_ldk_engine::FailStopOperation::RollbackWrite]);
             // The record is still Pending, which would answer `Duplicate` without the check.
             let refused = wallet.send(payable, None, None).await;
             assert!(
-                matches!(&refused, Err(PayError::FailStopped { stop, .. }) if stop.operation == ldk_node::FailStopOperation::RollbackWrite),
+                matches!(&refused, Err(PayError::FailStopped { stop, .. }) if stop.operation == tender_ldk_engine::FailStopOperation::RollbackWrite),
                 "{refused:?}"
             );
             let stuck = wallet
@@ -3154,10 +3170,12 @@ mod tests {
     }
 
     /// A regtest invoice for `payment_hash` that names no amount.
-    fn amountless(payment_hash: PaymentHash) -> ldk_node::lightning_invoice::Bolt11Invoice {
-        use ldk_node::bitcoin::secp256k1::{Secp256k1, SecretKey};
-        use ldk_node::lightning_invoice::InvoiceBuilder;
-        use ldk_node::lightning_types::payment::PaymentSecret;
+    fn amountless(
+        payment_hash: PaymentHash,
+    ) -> tender_ldk_engine::lightning_invoice::Bolt11Invoice {
+        use tender_ldk_engine::bitcoin::secp256k1::{Secp256k1, SecretKey};
+        use tender_ldk_engine::lightning_invoice::InvoiceBuilder;
+        use tender_ldk_engine::lightning_types::payment::PaymentSecret;
 
         let secp = Secp256k1::new();
         let key = SecretKey::from_slice(&[0x42; 32]).unwrap();
@@ -3199,7 +3217,7 @@ mod tests {
         reason = "one send, its repair and its retry, in order"
     )]
     fn a_send_the_build_releases_has_no_reason_and_its_retry_reads_from_one_record() {
-        use ldk_node::payment::{FailureProvenance, PaymentStatus};
+        use tender_ldk_engine::payment::{FailureProvenance, PaymentStatus};
 
         if !in_child(
             "tests::a_send_the_build_releases_has_no_reason_and_its_retry_reads_from_one_record",
@@ -3210,7 +3228,7 @@ mod tests {
         let settings = offline(&esplora);
         let hash = PaymentHash([9; 32]);
         let invoice = amountless(hash);
-        let payment_id = ldk_node::lightning::ln::channelmanager::PaymentId(hash.0);
+        let payment_id = tender_ldk_engine::lightning::ln::channelmanager::PaymentId(hash.0);
         let memory = Arc::new(Memory::default());
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -3326,9 +3344,11 @@ mod tests {
 
     #[test]
     fn a_send_older_code_failed_reads_its_reason_from_the_wallets_row() {
-        use ldk_node::lightning::ln::channelmanager::PaymentId;
-        use ldk_node::lightning::util::ser::Writeable;
-        use ldk_node::payment::{FailureProvenance, PaymentDetails, PaymentKind, PaymentStatus};
+        use tender_ldk_engine::lightning::ln::channelmanager::PaymentId;
+        use tender_ldk_engine::lightning::util::ser::Writeable;
+        use tender_ldk_engine::payment::{
+            FailureProvenance, PaymentDetails, PaymentKind, PaymentStatus,
+        };
 
         let esplora = StubEsplora::start();
         let settings = offline(&esplora);
@@ -3358,7 +3378,7 @@ mod tests {
             },
             amount_msat: Some(1_000_000),
             fee_paid_msat: None,
-            direction: ldk_node::payment::PaymentDirection::Outbound,
+            direction: tender_ldk_engine::payment::PaymentDirection::Outbound,
             status: PaymentStatus::Failed,
             latest_update_timestamp: 0,
         };
@@ -3752,9 +3772,9 @@ mod tests {
 
     #[test]
     fn a_start_with_a_hosts_store_runs_exclusive_startup_repair_before_start() {
-        use ldk_node::bitcoin::secp256k1::{Secp256k1, SecretKey};
-        use ldk_node::lightning_invoice::InvoiceBuilder;
-        use ldk_node::lightning_types::payment::PaymentSecret;
+        use tender_ldk_engine::bitcoin::secp256k1::{Secp256k1, SecretKey};
+        use tender_ldk_engine::lightning_invoice::InvoiceBuilder;
+        use tender_ldk_engine::lightning_types::payment::PaymentSecret;
 
         let settings = Settings {
             esplora_url: "http://127.0.0.1:1".parse().unwrap(),
@@ -3844,8 +3864,8 @@ mod tests {
 
     #[test]
     fn a_start_passes_over_an_unreadable_splice_in_record_and_balance_shows_uncounted() {
-        use ldk_node::UserSpliceId;
         use tender_core::fee_rate::FeeRate;
+        use tender_ldk_engine::UserSpliceId;
 
         use crate::kv::{SpliceInRecord, SpliceInRecordState};
 
@@ -4162,7 +4182,7 @@ mod tests {
             .await;
             assert!(refused_with_no_chain_source(&started));
         });
-        let sqlite_file = ldk_node::io::sqlite_store::SQLITE_DB_FILE_NAME;
+        let sqlite_file = tender_ldk_engine::io::sqlite_store::SQLITE_DB_FILE_NAME;
         let written = files(std::path::Path::new(dir.data_dir().as_ref()));
         for name in [
             lock::LOCK_FILE,
@@ -4227,7 +4247,7 @@ mod tests {
     fn regtest_runs_ldk_node_on_regtest_in_its_own_directory() {
         let data_dir: DataDir = "/wallet".parse().unwrap();
         let config = on(Network::Regtest, Some(&data_dir));
-        assert_eq!(config.network, ldk_node::bitcoin::Network::Regtest);
+        assert_eq!(config.network, tender_ldk_engine::bitcoin::Network::Regtest);
         assert_eq!(config.storage_dir_path, "/wallet/regtest");
     }
 
@@ -4235,7 +4255,7 @@ mod tests {
     fn signet_runs_ldk_node_on_signet_in_its_own_directory() {
         let data_dir: DataDir = "/wallet".parse().unwrap();
         let config = on(Network::Signet, Some(&data_dir));
-        assert_eq!(config.network, ldk_node::bitcoin::Network::Signet);
+        assert_eq!(config.network, tender_ldk_engine::bitcoin::Network::Signet);
         assert_eq!(config.storage_dir_path, "/wallet/signet");
     }
 
@@ -4330,7 +4350,7 @@ mod tests {
 
     #[test]
     fn the_network_graph_is_laid_out_for_size_only_with_compact_graph() {
-        use ldk_node::lightning::routing::gossip::{ChannelInfo, ChannelUpdateInfo};
+        use tender_ldk_engine::lightning::routing::gossip::{ChannelInfo, ChannelUpdateInfo};
 
         let alignments = (align_of::<ChannelInfo>(), align_of::<ChannelUpdateInfo>());
         if cfg!(feature = "compact-graph") {

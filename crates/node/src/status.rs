@@ -2,9 +2,9 @@
 
 use std::time::Duration;
 
-use ldk_node::bitcoin::secp256k1::PublicKey;
-use ldk_node::{NodeStatus, PeerDetails};
 use tender_core::error::ErrorKind;
+use tender_ldk_engine::bitcoin::secp256k1::PublicKey;
+use tender_ldk_engine::{NodeStatus, PeerDetails};
 use tokio::task::JoinError;
 
 use crate::Wallet;
@@ -100,11 +100,11 @@ impl Wallet {
 
 #[cfg(test)]
 mod tests {
-    use ldk_node::BestBlock;
-    use ldk_node::bitcoin::hashes::Hash;
-    use ldk_node::bitcoin::secp256k1::{Secp256k1, SecretKey};
-    use ldk_node::bitcoin::{BlockHash, Network};
-    use ldk_node::lightning_types::features::NodeFeatures;
+    use tender_ldk_engine::BestBlock;
+    use tender_ldk_engine::bitcoin::hashes::Hash;
+    use tender_ldk_engine::bitcoin::secp256k1::{Secp256k1, SecretKey};
+    use tender_ldk_engine::bitcoin::{BlockHash, Network};
+    use tender_ldk_engine::lightning_types::features::NodeFeatures;
 
     use super::*;
 

@@ -10,8 +10,8 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use ldk_node::lightning::io;
-use ldk_node::lightning::util::persist::{
+use tender_ldk_engine::lightning::io;
+use tender_ldk_engine::lightning::util::persist::{
     KVStore, PageToken, PaginatedKVStore, PaginatedListResponse,
 };
 use tokio::sync::oneshot;
@@ -403,7 +403,7 @@ fn owned(primary: &str, secondary: &str, key: &str) -> (String, String, String) 
 
 #[cfg(test)]
 mod tests {
-    use ldk_node::lightning::util::persist::{KVStoreSync, PaginatedKVStoreSyncWrapper};
+    use tender_ldk_engine::lightning::util::persist::{KVStoreSync, PaginatedKVStoreSyncWrapper};
 
     use super::*;
     use crate::kv::Memory;

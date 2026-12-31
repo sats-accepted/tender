@@ -9,15 +9,15 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::str::FromStr;
 use std::sync::OnceLock;
 
-use ldk_node::bip39::{self, Language, WordCount};
-use ldk_node::bitcoin::NetworkKind;
-use ldk_node::bitcoin::bip32::{self, ChildNumber, Xpriv};
-use ldk_node::bitcoin::hashes::hmac::{Hmac, HmacEngine};
-use ldk_node::bitcoin::hashes::{Hash, HashEngine, sha256};
-use ldk_node::bitcoin::hex::DisplayHex;
-use ldk_node::bitcoin::secp256k1::Secp256k1;
-use ldk_node::entropy::NodeEntropy;
 use tender_core::network::Network;
+use tender_ldk_engine::bip39::{self, Language, WordCount};
+use tender_ldk_engine::bitcoin::NetworkKind;
+use tender_ldk_engine::bitcoin::bip32::{self, ChildNumber, Xpriv};
+use tender_ldk_engine::bitcoin::hashes::hmac::{Hmac, HmacEngine};
+use tender_ldk_engine::bitcoin::hashes::{Hash, HashEngine, sha256};
+use tender_ldk_engine::bitcoin::hex::DisplayHex;
+use tender_ldk_engine::bitcoin::secp256k1::Secp256k1;
+use tender_ldk_engine::entropy::NodeEntropy;
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use crate::NetworkDir;
@@ -473,7 +473,7 @@ impl Mnemonic {
 
 #[cfg(test)]
 mod tests {
-    use ldk_node::bitcoin::secp256k1::SecretKey;
+    use tender_ldk_engine::bitcoin::secp256k1::SecretKey;
 
     use super::*;
     use crate::temp_data_dir::TempDataDir;
@@ -640,13 +640,14 @@ mod tests {
         let node_id = |entropy: NodeEntropy| {
             use std::sync::Arc;
 
-            use ldk_node::lightning::util::persist::PaginatedKVStoreSyncWrapper;
+            use tender_ldk_engine::lightning::util::persist::PaginatedKVStoreSyncWrapper;
 
-            let mut builder = ldk_node::Builder::from_config(ldk_node::config::Config {
-                storage_dir_path: String::new(),
-                network: ldk_node::bitcoin::Network::Regtest,
-                ..ldk_node::config::Config::default()
-            });
+            let mut builder =
+                tender_ldk_engine::Builder::from_config(tender_ldk_engine::config::Config {
+                    storage_dir_path: String::new(),
+                    network: tender_ldk_engine::bitcoin::Network::Regtest,
+                    ..tender_ldk_engine::config::Config::default()
+                });
             builder.set_log_facade_logger();
             builder.set_chain_source_esplora("http://127.0.0.1:1".to_string(), None);
             builder

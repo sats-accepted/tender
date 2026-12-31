@@ -3201,9 +3201,11 @@ mod tests {
 
     #[test]
     fn plan_pay_routes_expired_bolt11_to_payments_and_refuses_onchain_options() {
-        use ldk_node::bitcoin::secp256k1::{Secp256k1, SecretKey};
-        use ldk_node::lightning_invoice::{Currency, InvoiceBuilder};
-        use ldk_node::lightning_types::payment::{PaymentHash as LdkPaymentHash, PaymentSecret};
+        use tender_ldk_engine::bitcoin::secp256k1::{Secp256k1, SecretKey};
+        use tender_ldk_engine::lightning_invoice::{Currency, InvoiceBuilder};
+        use tender_ldk_engine::lightning_types::payment::{
+            PaymentHash as LdkPaymentHash, PaymentSecret,
+        };
 
         let secp = Secp256k1::new();
         let key = SecretKey::from_slice(&[0x42; 32]).unwrap();

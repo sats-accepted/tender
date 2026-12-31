@@ -4,22 +4,22 @@
 
 use std::time::Duration;
 
-use ldk_node::bitcoin::Txid;
-use ldk_node::lightning_invoice::{
-    Bolt11Invoice, Bolt11InvoiceDescription, CreationError, Description,
-};
-use ldk_node::lightning_types::payment::PaymentHash;
-use ldk_node::liquidity::LSPS2Offer;
-use ldk_node::payment::{
-    InboundPaymentLookup, PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus,
-};
-use ldk_node::{ChannelDetails, Node, NodeError};
 use tender_core::amount::{Msat, Ppm};
 use tender_core::error::ErrorKind;
 use tender_core::fee_limit::MaxLiquidityFee;
 use tender_core::invoice::Paid;
 use tender_core::quote::{Chosen, PaymentSizes, Quote, Refusal, ToSelfDelaySupport, choose};
 use tender_core::to_self_delay::ToSelfDelay;
+use tender_ldk_engine::bitcoin::Txid;
+use tender_ldk_engine::lightning_invoice::{
+    Bolt11Invoice, Bolt11InvoiceDescription, CreationError, Description,
+};
+use tender_ldk_engine::lightning_types::payment::PaymentHash;
+use tender_ldk_engine::liquidity::LSPS2Offer;
+use tender_ldk_engine::payment::{
+    InboundPaymentLookup, PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus,
+};
+use tender_ldk_engine::{ChannelDetails, Node, NodeError};
 use tokio::runtime::Handle;
 use tokio::task::JoinError;
 
@@ -415,11 +415,13 @@ impl Wallet {
 mod tests {
     use std::collections::BTreeSet;
 
-    use ldk_node::lightning::ln::channel_state::{ChannelShutdownState, SpliceCandidateStatus};
-    use ldk_node::lightning::ln::channelmanager::PaymentId;
-    use ldk_node::lightning_liquidity::lsps2::msgs::LSPS2OpeningFeeParams;
-    use ldk_node::lightning_liquidity::lsps2::utils::compute_opening_fee;
     use proptest::prelude::*;
+    use tender_ldk_engine::lightning::ln::channel_state::{
+        ChannelShutdownState, SpliceCandidateStatus,
+    };
+    use tender_ldk_engine::lightning::ln::channelmanager::PaymentId;
+    use tender_ldk_engine::lightning_liquidity::lsps2::msgs::LSPS2OpeningFeeParams;
+    use tender_ldk_engine::lightning_liquidity::lsps2::utils::compute_opening_fee;
 
     use super::*;
     use crate::slot::Starts;
@@ -953,16 +955,16 @@ mod tests {
 
     #[test]
     fn a_receive_needing_inbound_is_refused_while_a_splice_out_is_unlocked() {
-        use ldk_node::bitcoin::hashes::Hash as _;
         use tender_core::balance::SignedSplice;
+        use tender_ldk_engine::bitcoin::hashes::Hash as _;
 
         let txid = Txid::from_byte_array([0x99; 32]);
-        let candidate = |status| ldk_node::SpliceCandidate {
-            contribution: Some(ldk_node::SpliceContribution {
-                parameters: ldk_node::SpliceParameters::Out { outputs: vec![] },
+        let candidate = |status| tender_ldk_engine::SpliceCandidate {
+            contribution: Some(tender_ldk_engine::SpliceContribution {
+                parameters: tender_ldk_engine::SpliceParameters::Out { outputs: vec![] },
                 estimated_fee_sats: 400,
                 feerate_sat_per_kwu: 500,
-                user_splice_id: Some(ldk_node::UserSpliceId(7)),
+                user_splice_id: Some(tender_ldk_engine::UserSpliceId(7)),
             }),
             status,
         };

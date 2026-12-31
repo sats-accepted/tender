@@ -2079,9 +2079,9 @@ mod tests {
     /// `bitcoin:?lightning=<HASH>&lightning=<SENT>`, regtest invoices issued at `issued` since
     /// the Unix epoch and expiring an hour later.
     fn two_invoices(issued: Duration) -> String {
-        use ldk_node::bitcoin::secp256k1::{Secp256k1, SecretKey};
-        use ldk_node::lightning_invoice::{Currency, InvoiceBuilder};
-        use ldk_node::lightning_types::payment::PaymentSecret;
+        use tender_ldk_engine::bitcoin::secp256k1::{Secp256k1, SecretKey};
+        use tender_ldk_engine::lightning_invoice::{Currency, InvoiceBuilder};
+        use tender_ldk_engine::lightning_types::payment::PaymentSecret;
 
         let secp = Secp256k1::new();
         let key = SecretKey::from_slice(&[0x42; 32]).unwrap();
@@ -2494,12 +2494,12 @@ mod tests {
         PayError::FailStopped {
             payment_hash: HASH,
             stop: Box::new(tender_node::FailStop {
-                operation: ldk_node::FailStopOperation::ReserveWrite,
-                record: ldk_node::FailStopRecord::Payment(
-                    ldk_node::lightning::ln::channelmanager::PaymentId(HASH.0),
+                operation: tender_ldk_engine::FailStopOperation::ReserveWrite,
+                record: tender_ldk_engine::FailStopRecord::Payment(
+                    tender_ldk_engine::lightning::ln::channelmanager::PaymentId(HASH.0),
                 ),
-                cause: ldk_node::FailStopCause::Io {
-                    kind: ldk_node::lightning::io::ErrorKind::Other,
+                cause: tender_ldk_engine::FailStopCause::Io {
+                    kind: tender_ldk_engine::lightning::io::ErrorKind::Other,
                     message: "disk".to_string(),
                 },
             }),
@@ -3779,9 +3779,9 @@ mod tests {
         };
         let rate = SatPerKvb::new(10_000).unwrap();
         let stop = tender_node::FailStop {
-            operation: ldk_node::FailStopOperation::PreparedOnchainTxWrite,
-            record: ldk_node::FailStopRecord::Wallet,
-            cause: ldk_node::FailStopCause::Cancelled,
+            operation: tender_ldk_engine::FailStopOperation::PreparedOnchainTxWrite,
+            record: tender_ldk_engine::FailStopRecord::Wallet,
+            cause: tender_ldk_engine::FailStopCause::Cancelled,
         };
         for (reason, expected_kind) in [
             (

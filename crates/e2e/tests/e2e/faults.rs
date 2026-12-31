@@ -7,8 +7,8 @@
 use std::io::Write as _;
 use std::os::unix::net::UnixStream as StdUnixStream;
 
-use ldk_node::io::sqlite_store::{KV_TABLE_NAME, SQLITE_DB_FILE_NAME, SqliteStore};
-use ldk_node::lightning::util::persist::KVStore;
+use tender_ldk_engine::io::sqlite_store::{KV_TABLE_NAME, SQLITE_DB_FILE_NAME, SqliteStore};
+use tender_ldk_engine::lightning::util::persist::KVStore;
 
 use super::*;
 

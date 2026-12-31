@@ -6920,12 +6920,12 @@ fn signed_invoice(
     amount_msat: u64,
     description_hash: Option<[u8; 32]>,
 ) -> Result<String, Box<dyn Error>> {
-    use ldk_node::bitcoin::hashes::{Hash as _, sha256};
-    use ldk_node::bitcoin::secp256k1::{Secp256k1, SecretKey};
-    use ldk_node::lightning_invoice::{
+    use tender_ldk_engine::bitcoin::hashes::{Hash as _, sha256};
+    use tender_ldk_engine::bitcoin::secp256k1::{Secp256k1, SecretKey};
+    use tender_ldk_engine::lightning_invoice::{
         Bolt11InvoiceDescription, Currency, Description, InvoiceBuilder, Sha256,
     };
-    use ldk_node::lightning_types::payment::{PaymentHash, PaymentSecret};
+    use tender_ldk_engine::lightning_types::payment::{PaymentHash, PaymentSecret};
 
     let description = match description_hash {
         None => Bolt11InvoiceDescription::Direct(Description::new("coffee".to_string())?),
@@ -7086,10 +7086,11 @@ fn pays_the_lnurl_service(
 
     // The same service as an LNURL gives a checked invoice and sends nothing.
     let url = format!("http://127.0.0.1:{port}/.well-known/lnurlp/shop");
-    let lnurl = ldk_node::bitcoin::bech32::encode::<ldk_node::bitcoin::bech32::Bech32>(
-        ldk_node::bitcoin::bech32::Hrp::parse("lnurl")?,
-        url.as_bytes(),
-    )?;
+    let lnurl =
+        tender_ldk_engine::bitcoin::bech32::encode::<tender_ldk_engine::bitcoin::bech32::Bech32>(
+            tender_ldk_engine::bitcoin::bech32::Hrp::parse("lnurl")?,
+            url.as_bytes(),
+        )?;
     let (status, _, fetched) = asked(&lnurl)?;
     assert_eq!(status, StatusCode::OK, "{fetched}");
     assert_eq!(

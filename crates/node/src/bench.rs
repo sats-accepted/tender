@@ -6,19 +6,19 @@ use std::fs;
 use std::hint::black_box;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use ldk_node::Builder;
-use ldk_node::bitcoin::Network as BitcoinNetwork;
-use ldk_node::bitcoin::secp256k1::{Secp256k1, SecretKey};
-use ldk_node::config::Config;
-use ldk_node::io::sqlite_store::{KV_TABLE_NAME, SQLITE_DB_FILE_NAME, SqliteStore};
-use ldk_node::lightning::ln::channelmanager::PaymentId;
-use ldk_node::lightning::util::ser::Writeable;
-use ldk_node::lightning_invoice::{Bolt11Invoice, Currency, InvoiceBuilder};
-use ldk_node::lightning_types::payment::{PaymentHash, PaymentPreimage, PaymentSecret};
-use ldk_node::payment::{PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus};
 use tender_core::amount::Msat;
 use tender_core::invoice::{DEFAULT_EXPIRY_SECS, deadline};
 use tender_core::network::Network;
+use tender_ldk_engine::Builder;
+use tender_ldk_engine::bitcoin::Network as BitcoinNetwork;
+use tender_ldk_engine::bitcoin::secp256k1::{Secp256k1, SecretKey};
+use tender_ldk_engine::config::Config;
+use tender_ldk_engine::io::sqlite_store::{KV_TABLE_NAME, SQLITE_DB_FILE_NAME, SqliteStore};
+use tender_ldk_engine::lightning::ln::channelmanager::PaymentId;
+use tender_ldk_engine::lightning::util::ser::Writeable;
+use tender_ldk_engine::lightning_invoice::{Bolt11Invoice, Currency, InvoiceBuilder};
+use tender_ldk_engine::lightning_types::payment::{PaymentHash, PaymentPreimage, PaymentSecret};
+use tender_ldk_engine::payment::{PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus};
 
 use crate::invoices::{self, Change, ExpiryOutcome, InvoiceState};
 use crate::kv::{self, Capacity, KvStore, SharedStore};
@@ -118,7 +118,7 @@ fn tagged_bytes(tag: u8, index: usize) -> [u8; 32] {
 }
 
 fn signed_invoice(
-    secp: &Secp256k1<ldk_node::bitcoin::secp256k1::All>,
+    secp: &Secp256k1<tender_ldk_engine::bitcoin::secp256k1::All>,
     key: &SecretKey,
     hash: PaymentHash,
     secret: PaymentSecret,
@@ -137,7 +137,7 @@ fn signed_invoice(
 }
 
 /// Returns `(pages, total_payments)` across a full `list_payments` scan.
-fn page_count(node: &ldk_node::Node) -> (usize, usize) {
+fn page_count(node: &tender_ldk_engine::Node) -> (usize, usize) {
     let mut pages = 0;
     let mut total = 0;
     let mut token = None;
@@ -153,7 +153,7 @@ fn page_count(node: &ldk_node::Node) -> (usize, usize) {
 }
 
 struct Seeded {
-    node: ldk_node::Node,
+    node: tender_ldk_engine::Node,
     kv: KvStore,
     paid_hash: PaymentHash,
     open_hash: PaymentHash,

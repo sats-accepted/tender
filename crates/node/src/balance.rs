@@ -5,18 +5,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use ldk_node::bitcoin::{OutPoint, Txid};
-use ldk_node::lightning::chain::channelmonitor::BalanceSource;
-use ldk_node::lightning::ln::channel_state::SpliceCandidateStatus;
-use ldk_node::lightning::ln::channelmanager::PaymentId;
-use ldk_node::lightning::ln::types::ChannelId;
-use ldk_node::lightning_types::payment::PaymentHash;
-use ldk_node::payment::{ConfirmationStatus, OnchainTxStatus, PaymentStatus, UnspentOutput};
-use ldk_node::{
-    BalanceDetails, ChannelDetails, InboundHTLCDetails, InboundHTLCStateDetails, LightningBalance,
-    Node, OutboundHTLCDetails, OutboundHTLCStateDetails, PendingSweepBalance, SpliceCandidate,
-    SpliceParameters, UserSpliceId,
-};
 use tender_core::amount::{Msat, Sat};
 use tender_core::balance::{
     Balance, BalanceSnapshot, CloseFundingNeeded, LiveSpliceIn, PendingPart, UnconfirmedCoin,
@@ -26,6 +14,20 @@ use tender_core::closing::{ChannelClaim, Claim, Listing};
 use tender_core::error::ErrorKind;
 use tender_core::fee_rate::{Bid, FeeRate};
 use tender_core::outgoing::{Htlc, HtlcState, SendInFlight, SendStatus, StuckSendAfter};
+use tender_ldk_engine::bitcoin::{OutPoint, Txid};
+use tender_ldk_engine::lightning::chain::channelmonitor::BalanceSource;
+use tender_ldk_engine::lightning::ln::channel_state::SpliceCandidateStatus;
+use tender_ldk_engine::lightning::ln::channelmanager::PaymentId;
+use tender_ldk_engine::lightning::ln::types::ChannelId;
+use tender_ldk_engine::lightning_types::payment::PaymentHash;
+use tender_ldk_engine::payment::{
+    ConfirmationStatus, OnchainTxStatus, PaymentStatus, UnspentOutput,
+};
+use tender_ldk_engine::{
+    BalanceDetails, ChannelDetails, InboundHTLCDetails, InboundHTLCStateDetails, LightningBalance,
+    Node, OutboundHTLCDetails, OutboundHTLCStateDetails, PendingSweepBalance, SpliceCandidate,
+    SpliceParameters, UserSpliceId,
+};
 use tokio::task::JoinError;
 
 use crate::Wallet;
@@ -808,22 +810,24 @@ mod tests {
     use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
 
-    use ldk_node::bitcoin::BlockHash;
-    use ldk_node::bitcoin::hashes::Hash as _;
-    use ldk_node::bitcoin::secp256k1::PublicKey;
-    use ldk_node::config::ChannelConfig;
-    use ldk_node::lightning::ln::channel_state::{ChannelShutdownState, ConfirmedSpliceCandidate};
-    use ldk_node::lightning_types::features::{ChannelTypeFeatures, InitFeatures};
-    use ldk_node::lightning_types::payment::PaymentPreimage;
-    use ldk_node::{
-        ChannelCounterparty, SpliceCandidate, SpliceContribution, SpliceDetails, UserChannelId,
-        UserSpliceId,
-    };
     use proptest::prelude::*;
     use tender_core::balance::SignedSplice;
     use tender_core::closing::Unlocks;
     use tender_core::fee_rate::MaxSpliceInFeeRate;
     use tender_core::splice_in::MaxSpliceInFeeShare;
+    use tender_ldk_engine::bitcoin::BlockHash;
+    use tender_ldk_engine::bitcoin::hashes::Hash as _;
+    use tender_ldk_engine::bitcoin::secp256k1::PublicKey;
+    use tender_ldk_engine::config::ChannelConfig;
+    use tender_ldk_engine::lightning::ln::channel_state::{
+        ChannelShutdownState, ConfirmedSpliceCandidate,
+    };
+    use tender_ldk_engine::lightning_types::features::{ChannelTypeFeatures, InitFeatures};
+    use tender_ldk_engine::lightning_types::payment::PaymentPreimage;
+    use tender_ldk_engine::{
+        ChannelCounterparty, SpliceCandidate, SpliceContribution, SpliceDetails, UserChannelId,
+        UserSpliceId,
+    };
 
     use super::*;
     use crate::kv::{KvOperation, RecordedContribution};

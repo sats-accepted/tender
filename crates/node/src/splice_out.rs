@@ -6,17 +6,6 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ldk_node::bitcoin::address::{NetworkUnchecked, ParseError};
-use ldk_node::bitcoin::secp256k1::PublicKey;
-use ldk_node::bitcoin::{self, Address, Txid};
-use ldk_node::lightning::ln::channel_state::SpliceCandidateStatus;
-use ldk_node::lightning::ln::channelmanager::PaymentId;
-use ldk_node::payment::ConfirmationStatus;
-use ldk_node::{
-    ChannelDetails, DirectBumpOutcome, FailStop, Node, NodeError, OnchainOperationId,
-    OnchainSendEstimate, PreparedBroadcastOutcome, PreparedOnchainTx, SpliceBumpOutcome,
-    SpliceContribution, SpliceOutRoundState, UserSpliceId,
-};
 use tender_core::amount::Sat;
 use tender_core::error::ErrorKind;
 use tender_core::fee_rate::{
@@ -29,6 +18,17 @@ use tender_core::onchain_send::{
     RateRefused, Refused, SignedSend, SignedState, Unspent,
 };
 use tender_core::receive::UnlockedSplice;
+use tender_ldk_engine::bitcoin::address::{NetworkUnchecked, ParseError};
+use tender_ldk_engine::bitcoin::secp256k1::PublicKey;
+use tender_ldk_engine::bitcoin::{self, Address, Txid};
+use tender_ldk_engine::lightning::ln::channel_state::SpliceCandidateStatus;
+use tender_ldk_engine::lightning::ln::channelmanager::PaymentId;
+use tender_ldk_engine::payment::ConfirmationStatus;
+use tender_ldk_engine::{
+    ChannelDetails, DirectBumpOutcome, FailStop, Node, NodeError, OnchainOperationId,
+    OnchainSendEstimate, PreparedBroadcastOutcome, PreparedOnchainTx, SpliceBumpOutcome,
+    SpliceContribution, SpliceOutRoundState, UserSpliceId,
+};
 use tokio::runtime::Handle;
 use tokio::task::JoinError;
 use tokio::time::Instant;
@@ -616,12 +616,12 @@ const fn ldk_rate(rate: FeeRate) -> bitcoin::FeeRate {
 }
 
 /// LDK Node's cached funding estimate, raised to LDK's floor.
-pub(crate) fn funding_fee_rate(node: &ldk_node::Node) -> FeeRate {
+pub(crate) fn funding_fee_rate(node: &tender_ldk_engine::Node) -> FeeRate {
     FeeRate::from_ldk_sat_per_kwu(node.funding_fee_rate().to_sat_per_kwu())
 }
 
 /// LDK Node's cached estimates for sends on chain.
-fn onchain_fee_estimates(node: &ldk_node::Node) -> OnchainFeeEstimates {
+fn onchain_fee_estimates(node: &tender_ldk_engine::Node) -> OnchainFeeEstimates {
     let rate = |estimate: bitcoin::FeeRate| {
         FeeRate::from_sat_per_kwu(estimate.to_sat_per_kwu()).sat_per_kvb()
     };
@@ -2216,15 +2216,17 @@ pub(crate) mod tests {
     use std::sync::{Mutex, MutexGuard, PoisonError, mpsc};
     use std::task::Poll;
 
-    use ldk_node::bitcoin::BlockHash;
-    use ldk_node::bitcoin::hashes::Hash as _;
-    use ldk_node::lightning::ln::channel_state::{ChannelShutdownState, SpliceCandidateStatus};
-    use ldk_node::lightning::ln::channelmanager::PaymentId;
-    use ldk_node::lightning::util::persist::KVStoreSync;
-    use ldk_node::payment::OnchainTxStatus;
-    use ldk_node::{Event, UserChannelId};
     use tender_core::amount::Msat;
     use tender_core::onchain_send::{LeftOut, NamedRate, SignedState};
+    use tender_ldk_engine::bitcoin::BlockHash;
+    use tender_ldk_engine::bitcoin::hashes::Hash as _;
+    use tender_ldk_engine::lightning::ln::channel_state::{
+        ChannelShutdownState, SpliceCandidateStatus,
+    };
+    use tender_ldk_engine::lightning::ln::channelmanager::PaymentId;
+    use tender_ldk_engine::lightning::util::persist::KVStoreSync;
+    use tender_ldk_engine::payment::OnchainTxStatus;
+    use tender_ldk_engine::{Event, UserChannelId};
 
     use super::*;
     use crate::kv::Memory;
@@ -2239,7 +2241,7 @@ pub(crate) mod tests {
     use crate::pay::Attempt as SendAttempt;
     use crate::slot::Starts;
     use crate::splice_in::tests::usable_channel;
-    use ldk_node::SpliceOutRoundState::{Dead, Signed, Undecided};
+    use tender_ldk_engine::SpliceOutRoundState::{Dead, Signed, Undecided};
 
     /// What LDK does when it is asked for a splice.
     #[derive(Clone, Copy, Debug)]
@@ -3719,9 +3721,9 @@ pub(crate) mod tests {
     #[test]
     fn a_fail_stopped_node_is_asked_for_no_send_and_its_cause_is_kept() {
         let stop = FailStop {
-            operation: ldk_node::FailStopOperation::InputOwnersWrite,
-            record: ldk_node::FailStopRecord::InputOwners,
-            cause: ldk_node::FailStopCause::Cancelled,
+            operation: tender_ldk_engine::FailStopOperation::InputOwnersWrite,
+            record: tender_ldk_engine::FailStopRecord::InputOwners,
+            cause: tender_ldk_engine::FailStopCause::Cancelled,
         };
         let is_kept = |error: &OnchainSendError| {
             assert_eq!(error.kind(), ErrorKind::Transient);
@@ -3844,12 +3846,12 @@ pub(crate) mod tests {
         assert_eq!(node.asked().len(), 1);
     }
 
-    fn confirmed_round(tx_byte: u8) -> ldk_node::SpliceOutRound {
-        use ldk_node::bitcoin::BlockHash;
-        use ldk_node::bitcoin::hashes::Hash as _;
-        ldk_node::SpliceOutRound {
+    fn confirmed_round(tx_byte: u8) -> tender_ldk_engine::SpliceOutRound {
+        use tender_ldk_engine::bitcoin::BlockHash;
+        use tender_ldk_engine::bitcoin::hashes::Hash as _;
+        tender_ldk_engine::SpliceOutRound {
             txid: Txid::from_byte_array([tx_byte; 32]),
-            status: ldk_node::SpliceTxStatus::Confirmed {
+            status: tender_ldk_engine::SpliceTxStatus::Confirmed {
                 height: 100,
                 block_hash: BlockHash::all_zeros(),
                 confirmations: 1,
@@ -3858,11 +3860,11 @@ pub(crate) mod tests {
         }
     }
 
-    fn conflicted_round(tx_byte: u8, by_byte: u8) -> ldk_node::SpliceOutRound {
-        use ldk_node::bitcoin::hashes::Hash as _;
-        ldk_node::SpliceOutRound {
+    fn conflicted_round(tx_byte: u8, by_byte: u8) -> tender_ldk_engine::SpliceOutRound {
+        use tender_ldk_engine::bitcoin::hashes::Hash as _;
+        tender_ldk_engine::SpliceOutRound {
             txid: Txid::from_byte_array([tx_byte; 32]),
-            status: ldk_node::SpliceTxStatus::Conflicted {
+            status: tender_ldk_engine::SpliceTxStatus::Conflicted {
                 by: Txid::from_byte_array([by_byte; 32]),
                 height: 100,
             },
@@ -4195,9 +4197,9 @@ pub(crate) mod tests {
         assert_eq!(block_on(kv.onchain_send(ID)).unwrap(), None);
 
         let with_signed = crate::kv::SpliceInRecord {
-            state: signed(<Txid as ldk_node::bitcoin::hashes::Hash>::from_byte_array(
-                [0x11; 32],
-            )),
+            state: signed(
+                <Txid as tender_ldk_engine::bitcoin::hashes::Hash>::from_byte_array([0x11; 32]),
+            ),
             ..splice_in
         };
         block_on(kv.write_splice_in(&with_signed)).unwrap();
@@ -4545,9 +4547,9 @@ pub(crate) mod tests {
         let (_, kv) = store();
         let node = FakeNode::direct(vec![coin(80_000, true, false)], 79_300);
         let stop = FailStop {
-            operation: ldk_node::FailStopOperation::PreparedOnchainTxWrite,
-            record: ldk_node::FailStopRecord::Payment(PaymentId(ID.0)),
-            cause: ldk_node::FailStopCause::Cancelled,
+            operation: tender_ldk_engine::FailStopOperation::PreparedOnchainTxWrite,
+            record: tender_ldk_engine::FailStopRecord::Payment(PaymentId(ID.0)),
+            cause: tender_ldk_engine::FailStopCause::Cancelled,
         };
         node.set(|fake| {
             fake.direct_answer = DirectAnswer::Refuses(NodeError::FailStopped);
@@ -4604,9 +4606,9 @@ pub(crate) mod tests {
         node_stop.set(|fake| {
             fake.direct_answer = DirectAnswer::Panics;
             fake.stops_with = Some(FailStop {
-                operation: ldk_node::FailStopOperation::PreparedOnchainTxWrite,
-                record: ldk_node::FailStopRecord::Payment(PaymentId(ID.0)),
-                cause: ldk_node::FailStopCause::Cancelled,
+                operation: tender_ldk_engine::FailStopOperation::PreparedOnchainTxWrite,
+                record: tender_ldk_engine::FailStopRecord::Payment(PaymentId(ID.0)),
+                cause: tender_ldk_engine::FailStopCause::Cancelled,
             });
         });
         let stopped = block_on(make(&kv_stop, &node_stop, ID, request())).unwrap_err();
@@ -5146,9 +5148,9 @@ pub(crate) mod tests {
         let node = FakeNode::over(Ldk::default());
         seed_direct_confirming(&kv, 0, 1, 7);
         let stop = FailStop {
-            operation: ldk_node::FailStopOperation::PreparedOnchainTxWrite,
-            record: ldk_node::FailStopRecord::Wallet,
-            cause: ldk_node::FailStopCause::Cancelled,
+            operation: tender_ldk_engine::FailStopOperation::PreparedOnchainTxWrite,
+            record: tender_ldk_engine::FailStopRecord::Wallet,
+            cause: tender_ldk_engine::FailStopCause::Cancelled,
         };
         node.set(|fake| {
             fake.direct_bump_answer = DirectBumpAnswer::Refuses(NodeError::FailStopped);
@@ -5337,9 +5339,9 @@ pub(crate) mod tests {
         seed_splice_confirming(&kv, uid, Recorded::Negotiating);
         let node = FakeNode::over(ready_ldk());
         let stop = FailStop {
-            operation: ldk_node::FailStopOperation::OwnedLockWrite,
-            record: ldk_node::FailStopRecord::Wallet,
-            cause: ldk_node::FailStopCause::Cancelled,
+            operation: tender_ldk_engine::FailStopOperation::OwnedLockWrite,
+            record: tender_ldk_engine::FailStopRecord::Wallet,
+            cause: tender_ldk_engine::FailStopCause::Cancelled,
         };
         node.set(|fake| {
             fake.bump_answer = SpliceBumpAnswer::Refuses(NodeError::FailStopped);
@@ -5488,7 +5490,7 @@ pub(crate) mod tests {
             .splice_details
             .as_mut()
             .unwrap()
-            .confirmed_candidate = Some(ldk_node::ConfirmedSpliceCandidate {
+            .confirmed_candidate = Some(tender_ldk_engine::ConfirmedSpliceCandidate {
             txid: Txid::from_byte_array([7; 32]),
             confirmations: 1,
             confirmations_required: 6,
@@ -5670,9 +5672,9 @@ pub(crate) mod tests {
 
     fn fail_stopped() -> FailStop {
         FailStop {
-            operation: ldk_node::FailStopOperation::InputOwnersWrite,
-            record: ldk_node::FailStopRecord::InputOwners,
-            cause: ldk_node::FailStopCause::Cancelled,
+            operation: tender_ldk_engine::FailStopOperation::InputOwnersWrite,
+            record: tender_ldk_engine::FailStopRecord::InputOwners,
+            cause: tender_ldk_engine::FailStopCause::Cancelled,
         }
     }
 

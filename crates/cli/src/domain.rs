@@ -1545,11 +1545,12 @@ pub struct Sweep {
 }
 
 /// A sweep a dry run would make.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SweepPreview {
     pub inputs: u32,
     pub swept: Sat,
     pub fee: Sat,
+    pub replaces: Option<Hex32>,
 }
 
 fn whole_sats(field: &'static str, amount: MsatString) -> Result<Sat, InvalidResponse> {
@@ -1581,6 +1582,10 @@ impl TryFrom<wire::RecoverPreview> for SweepPreview {
             inputs: preview.inputs,
             swept: whole_sats("swept_msat", preview.swept_msat)?,
             fee: whole_sats("fee_msat", preview.fee_msat)?,
+            replaces: preview
+                .replaces
+                .map(|txid| Hex32::read("replaces", txid))
+                .transpose()?,
         })
     }
 }
@@ -3422,15 +3427,33 @@ mod tests {
             Recovery::try_from(raw)
         };
         let valid = parse(&format!(
-            r#"{{"scanned_scripts":2000,"outputs_found":2,"new_sweeps":[{{"txid":"{txid}","swept_msat":"49000000","fee_msat":"1000000"}}],"pending_sweeps":[],"previewed_sweeps":[{{"inputs":1,"swept_msat":"49000000","fee_msat":"1000000"}}],"skipped_uneconomic_outputs":0,"unconfirmed_outputs_count":1,"unconfirmed_msat":"5000000"}}"#
+            r#"{{"scanned_scripts":2000,"outputs_found":2,"new_sweeps":[{{"txid":"{txid}","swept_msat":"49000000","fee_msat":"1000000"}}],"pending_sweeps":[],"previewed_sweeps":[{{"inputs":1,"swept_msat":"49000000","fee_msat":"1000000"}},{{"inputs":1,"swept_msat":"48000000","fee_msat":"2000000","replaces":"{txid}"}}],"skipped_uneconomic_outputs":0,"unconfirmed_outputs_count":1,"unconfirmed_msat":"5000000"}}"#
         ))
         .unwrap();
         assert_eq!(valid.new_sweeps.len(), 1);
         assert_eq!(valid.new_sweeps[0].swept, Sat(49_000));
         assert_eq!(valid.new_sweeps[0].fee, Sat(1_000));
         assert_eq!(valid.previewed_sweeps[0].inputs, 1);
+        assert_eq!(valid.previewed_sweeps[0].replaces, None);
+        assert_eq!(
+            valid.previewed_sweeps[1]
+                .replaces
+                .as_ref()
+                .map(ToString::to_string),
+            Some(txid.clone())
+        );
         assert_eq!(valid.unconfirmed_outputs_count, 1);
         assert_eq!(valid.unconfirmed, Sat(5_000));
+
+        assert!(matches!(
+            parse(
+                r#"{"scanned_scripts":2000,"outputs_found":1,"new_sweeps":[],"pending_sweeps":[],"previewed_sweeps":[{"inputs":1,"swept_msat":"48000000","fee_msat":"2000000","replaces":"not-a-txid"}],"skipped_uneconomic_outputs":0,"unconfirmed_outputs_count":0,"unconfirmed_msat":"0"}"#
+            ),
+            Err(InvalidResponse::NotHex32 {
+                field: "replaces",
+                ..
+            })
+        ));
 
         assert_eq!(
             parse(&format!(

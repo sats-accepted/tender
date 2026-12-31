@@ -6849,6 +6849,43 @@ fn a_restored_wallet_sweeps_its_static_to_remote_output_after_an_lsp_force_close
         "{again}"
     );
 
+    let rbf_preview = recovered(
+        &wallet,
+        &serde_json::json!({"dry_run": true, "fee_rate_sat_per_vb": 25}),
+    )?;
+    assert_eq!(rbf_preview.new_sweeps, [], "{rbf_preview:?}");
+    assert_eq!(
+        rbf_preview.pending_sweeps.as_slice(),
+        std::slice::from_ref(sweep),
+        "{rbf_preview:?}"
+    );
+    let [replacement] = rbf_preview.previewed_sweeps.as_slice() else {
+        return Err(format!("not one previewed replacement: {rbf_preview:?}").into());
+    };
+    assert_eq!(replacement.inputs, 1, "{replacement:?}");
+    assert_eq!(
+        replacement.replaces.as_deref(),
+        Some(sweep.txid.as_str()),
+        "{replacement:?}"
+    );
+    assert!(
+        replacement.fee_msat.0.0 > sweep.fee_msat.0.0,
+        "{replacement:?} vs {sweep:?}"
+    );
+    assert_eq!(
+        replacement.swept_msat.0.0 + replacement.fee_msat.0.0,
+        OWNED_MSAT
+    );
+    let cli_rbf_preview = wallet.run(&["recover", "--dry-run", "--fee-rate", "25"])?;
+    assert!(
+        cli_rbf_preview.contains("waiting to confirm: ")
+            && cli_rbf_preview.contains(&format!(
+                "preview, nothing broadcast: would replace {} with ",
+                sweep.txid
+            )),
+        "{cli_rbf_preview}"
+    );
+
     project.mine(1)?;
     wait_for_no_channel_balance(&wallet, sweep.swept_msat.0.0, "the swept coins alone")?;
     Ok(())

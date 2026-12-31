@@ -30,7 +30,8 @@ pub struct StaticRemoteRecoveryReport {
     pub new_sweeps: Vec<RecoveredSweep>,
     /// Sweeps of earlier calls which have not confirmed.
     pub pending_sweeps: Vec<RecoveredSweep>,
-    /// What a dry run would broadcast; empty otherwise.
+    /// What a dry run would broadcast, including BIP 125 replacements of eligible pending sweeps
+    /// when a `fee_rate` was requested; empty otherwise.
     pub previewed_sweeps: Vec<PreviewedRecoverySweep>,
     /// Confirmed outputs worth less than the fee to spend them.
     pub skipped_uneconomic_outputs: u32,
@@ -55,6 +56,8 @@ pub struct PreviewedRecoverySweep {
     /// What it would pay the on-chain wallet, after the fee.
     pub swept: Msat,
     pub fee: Msat,
+    /// The pending sweep this dry-run sweep would replace under BIP 125, if any.
+    pub replaces: Option<Txid>,
 }
 
 /// Which half of the record of pending sweeps failed.
@@ -216,6 +219,7 @@ fn report(found: StaticRemoteSweepReport) -> StaticRemoteRecoveryReport {
                 inputs: preview.inputs,
                 swept: Sat(preview.swept_sats).into(),
                 fee: Sat(preview.fee_sats).into(),
+                replaces: preview.replaces,
             })
             .collect(),
         skipped_uneconomic_outputs: found.skipped_uneconomic_outputs,
@@ -315,7 +319,9 @@ impl Wallet {
     ///
     /// Without `fee_rate` the node's estimate is bid, and refused over the on-chain send limit.
     /// A named `fee_rate` is bid as it is, and replaces a pending sweep if high enough for
-    /// BIP 125. With `dry_run` nothing is signed, written or broadcast.
+    /// BIP 125. With `dry_run` nothing is signed, written or broadcast; with a named `fee_rate`,
+    /// eligible pending-sweep replacements are previewed in `previewed_sweeps` with `replaces`
+    /// naming the replaced transaction while `pending_sweeps` still lists every unconfirmed sweep.
     ///
     /// # Errors
     ///
@@ -392,11 +398,20 @@ mod tests {
             outputs_found: 5,
             new_sweeps: vec![batch(10)],
             pending_sweeps: vec![batch(20)],
-            previewed_sweeps: vec![tender_ldk_engine::PreviewedSweep {
-                inputs: 3,
-                swept_sats: 30,
-                fee_sats: 4,
-            }],
+            previewed_sweeps: vec![
+                tender_ldk_engine::PreviewedSweep {
+                    inputs: 3,
+                    swept_sats: 30,
+                    fee_sats: 4,
+                    replaces: None,
+                },
+                tender_ldk_engine::PreviewedSweep {
+                    inputs: 1,
+                    swept_sats: 18,
+                    fee_sats: 2,
+                    replaces: Some(txid()),
+                },
+            ],
             skipped_uneconomic_outputs: 6,
             unconfirmed_outputs_count: 7,
             unconfirmed_sats: 8,
@@ -408,11 +423,20 @@ mod tests {
                 outputs_found: 5,
                 new_sweeps: vec![sweep(10_000)],
                 pending_sweeps: vec![sweep(20_000)],
-                previewed_sweeps: vec![PreviewedRecoverySweep {
-                    inputs: 3,
-                    swept: Msat(30_000),
-                    fee: Msat(4_000),
-                }],
+                previewed_sweeps: vec![
+                    PreviewedRecoverySweep {
+                        inputs: 3,
+                        swept: Msat(30_000),
+                        fee: Msat(4_000),
+                        replaces: None,
+                    },
+                    PreviewedRecoverySweep {
+                        inputs: 1,
+                        swept: Msat(18_000),
+                        fee: Msat(2_000),
+                        replaces: Some(txid()),
+                    },
+                ],
                 skipped_uneconomic_outputs: 6,
                 unconfirmed_outputs_count: 7,
                 unconfirmed: Msat(8_000),

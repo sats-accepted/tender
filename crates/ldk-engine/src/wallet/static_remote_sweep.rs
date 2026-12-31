@@ -79,6 +79,8 @@ pub struct PreviewedSweep {
     pub swept_sats: u64,
     /// The on-chain fee of the sweep.
     pub fee_sats: u64,
+    /// The pending sweep this dry-run sweep would replace under BIP 125, if any.
+    pub replaces: Option<Txid>,
 }
 
 /// The result of [`Node::sweep_v2_static_remote_outputs`].
@@ -96,7 +98,8 @@ pub struct StaticRemoteSweepReport {
     pub new_sweeps: Vec<SweptBatch>,
     /// Sweeps of earlier calls which have not confirmed yet.
     pub pending_sweeps: Vec<SweptBatch>,
-    /// Sweeps a dry run would make. Empty otherwise.
+    /// Sweeps a dry run would make, including BIP 125 replacements of eligible pending sweeps when
+    /// a `fee_rate` was requested. Empty otherwise.
     pub previewed_sweeps: Vec<PreviewedSweep>,
     /// Confirmed outputs left alone as they are worth less than the fee to spend them.
     pub skipped_uneconomic_outputs: u32,
@@ -749,6 +752,54 @@ impl PendingSweep {
     }
 }
 
+/// Decides which pending sweeps BIP 125 allows replacing at `fee_rate` when the caller named a
+/// rate.
+fn plan_pending_replacements(
+    pending: &[PendingSweep],
+    requested_fee_rate: Option<FeeRate>,
+    fee_rate: FeeRate,
+) -> Result<Vec<(usize, Option<Batch>)>, StaticRemoteSweepError> {
+    pending
+        .iter()
+        .enumerate()
+        .map(|(index, previous)| {
+            let replacement = match requested_fee_rate {
+                Some(_) => previous.replacement(fee_rate)?,
+                None => None,
+            };
+            Ok((index, replacement))
+        })
+        .collect()
+}
+
+fn preview_sweeps(
+    pending: &[PendingSweep],
+    batches: &[Batch],
+    requested_fee_rate: Option<FeeRate>,
+    fee_rate: FeeRate,
+) -> Result<(Vec<SweptBatch>, Vec<PreviewedSweep>), StaticRemoteSweepError> {
+    let pending_sweeps = pending.iter().map(PendingSweep::batch).collect();
+    let mut previewed_sweeps: Vec<PreviewedSweep> =
+        plan_pending_replacements(pending, requested_fee_rate, fee_rate)?
+            .into_iter()
+            .filter_map(|(index, replacement)| {
+                replacement.map(|batch| PreviewedSweep {
+                    inputs: batch.outputs.len() as u32,
+                    swept_sats: batch.swept_sats,
+                    fee_sats: batch.fee_sats,
+                    replaces: Some(pending[index].tx.compute_txid()),
+                })
+            })
+            .collect();
+    previewed_sweeps.extend(batches.iter().map(|batch| PreviewedSweep {
+        inputs: batch.outputs.len() as u32,
+        swept_sats: batch.swept_sats,
+        fee_sats: batch.fee_sats,
+        replaces: None,
+    }));
+    Ok((pending_sweeps, previewed_sweeps))
+}
+
 fn checked_fee_rate(
     fee_rate: FeeRate,
     limit: Option<FeeRate>,
@@ -926,25 +977,18 @@ impl Node {
         report.skipped_uneconomic_outputs = skipped;
 
         if dry_run {
-            report.pending_sweeps = pending.sweeps.iter().map(PendingSweep::batch).collect();
-            report.previewed_sweeps = batches
-                .iter()
-                .map(|batch| PreviewedSweep {
-                    inputs: batch.outputs.len() as u32,
-                    swept_sats: batch.swept_sats,
-                    fee_sats: batch.fee_sats,
-                })
-                .collect();
+            let (pending_sweeps, previewed_sweeps) =
+                preview_sweeps(&pending.sweeps, &batches, requested_fee_rate, fee_rate)?;
+            report.pending_sweeps = pending_sweeps;
+            report.previewed_sweeps = previewed_sweeps;
             return Ok(report);
         }
 
         let height = self.channel_manager.current_best_block().height;
-        for index in 0..pending.sweeps.len() {
+        let planned_replacements =
+            plan_pending_replacements(&pending.sweeps, requested_fee_rate, fee_rate)?;
+        for (index, replacement) in planned_replacements {
             let previous = pending.sweeps[index].clone();
-            let replacement = match requested_fee_rate {
-                Some(_) => previous.replacement(fee_rate)?,
-                None => None,
-            };
             match replacement {
                 Some(batch) => {
                     let destination = previous.tx.output[0].script_pubkey.clone();
@@ -1331,6 +1375,55 @@ mod tests {
         let replacement = at(1_260).unwrap();
         assert!(replacement.fee_sats >= sweep.fee_sats() + sweep.tx.weight().to_wu() * 253 / 1000);
         assert_eq!(replacement.outputs, outputs);
+    }
+
+    #[test]
+    fn dry_run_previews_pending_replacements_only_for_eligible_requested_rate() {
+        let pending_outputs = [output(0, 100_000, V2StaticPaymentScriptKind::P2wpkh)];
+        let new_outputs = [output(1, 50_000, V2StaticPaymentScriptKind::P2wpkh)];
+        let low_rate = FeeRate::from_sat_per_kwu(253);
+        let high_rate = FeeRate::from_sat_per_kwu(6_250);
+        let sweep = pending(&pending_outputs, low_rate);
+        let old_txid = sweep.tx.compute_txid();
+        let expected_pending = vec![sweep.batch()];
+
+        let (pending_none, previewed_none) =
+            preview_sweeps(std::slice::from_ref(&sweep), &[], None, high_rate).unwrap();
+        assert_eq!(pending_none, expected_pending);
+        assert!(previewed_none.is_empty());
+
+        let (pending_low, previewed_low) =
+            preview_sweeps(std::slice::from_ref(&sweep), &[], Some(low_rate), low_rate).unwrap();
+        assert_eq!(pending_low, expected_pending);
+        assert!(previewed_low.is_empty());
+
+        let new_batch = Batch::new(new_outputs.to_vec(), high_rate).unwrap();
+        let expected_replacement = sweep.replacement(high_rate).unwrap().unwrap();
+        let (pending_high, previewed_high) = preview_sweeps(
+            std::slice::from_ref(&sweep),
+            std::slice::from_ref(&new_batch),
+            Some(high_rate),
+            high_rate,
+        )
+        .unwrap();
+        assert_eq!(pending_high, expected_pending);
+        assert_eq!(
+            previewed_high,
+            vec![
+                PreviewedSweep {
+                    inputs: expected_replacement.outputs.len() as u32,
+                    swept_sats: expected_replacement.swept_sats,
+                    fee_sats: expected_replacement.fee_sats,
+                    replaces: Some(old_txid),
+                },
+                PreviewedSweep {
+                    inputs: new_batch.outputs.len() as u32,
+                    swept_sats: new_batch.swept_sats,
+                    fee_sats: new_batch.fee_sats,
+                    replaces: None,
+                },
+            ]
+        );
     }
 
     #[test]

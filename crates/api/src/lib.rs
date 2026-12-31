@@ -417,13 +417,16 @@ pub struct RecoverSweep {
 }
 
 /// A sweep a dry run would make.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct RecoverPreview {
     pub inputs: u32,
     /// What it would pay the on-chain wallet, after the fee.
     pub swept_msat: MsatString,
     pub fee_msat: MsatString,
+    /// The pending sweep txid this dry-run sweep would replace under BIP 125, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<String>,
 }
 
 /// What a recovery found and did.
@@ -437,7 +440,8 @@ pub struct RecoverResponse {
     pub new_sweeps: Vec<RecoverSweep>,
     /// Sweeps of earlier requests which have not confirmed.
     pub pending_sweeps: Vec<RecoverSweep>,
-    /// Empty unless the request was a dry run.
+    /// Empty unless the request was a dry run. With a named fee rate, includes BIP 125
+    /// replacements of eligible pending sweeps with `replaces` set.
     pub previewed_sweeps: Vec<RecoverPreview>,
     /// Confirmed outputs worth less than the fee to spend them.
     pub skipped_uneconomic_outputs: u32,
@@ -1844,6 +1848,47 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<ActivityPage>(encoded).unwrap(),
             last
+        );
+    }
+
+    #[test]
+    fn recover_preview_omits_absent_replaces_and_round_trips_replacement() {
+        let fresh = RecoverPreview {
+            inputs: 2,
+            swept_msat: MsatString(Msat(7_000)),
+            fee_msat: MsatString(Msat(2_000)),
+            replaces: None,
+        };
+        let fresh_json = serde_json::to_value(&fresh).unwrap();
+        assert_eq!(
+            fresh_json,
+            serde_json::json!({"inputs": 2, "swept_msat": "7000", "fee_msat": "2000"})
+        );
+        assert_eq!(
+            serde_json::from_value::<RecoverPreview>(fresh_json).unwrap(),
+            fresh
+        );
+
+        let txid = "ab".repeat(32);
+        let replacement = RecoverPreview {
+            inputs: 1,
+            swept_msat: MsatString(Msat(48_000)),
+            fee_msat: MsatString(Msat(2_000)),
+            replaces: Some(txid.clone()),
+        };
+        let replacement_json = serde_json::to_value(&replacement).unwrap();
+        assert_eq!(
+            replacement_json,
+            serde_json::json!({
+                "inputs": 1,
+                "swept_msat": "48000",
+                "fee_msat": "2000",
+                "replaces": txid,
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<RecoverPreview>(replacement_json).unwrap(),
+            replacement
         );
     }
 }

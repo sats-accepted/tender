@@ -24,6 +24,7 @@ fn preview_wire(preview: PreviewedRecoverySweep) -> RecoverPreview {
         inputs: preview.inputs,
         swept_msat: MsatString(preview.swept),
         fee_msat: MsatString(preview.fee),
+        replaces: preview.replaces.map(|txid| txid.to_string()),
     }
 }
 
@@ -98,11 +99,20 @@ mod tests {
             outputs_found: 4,
             new_sweeps: vec![sweep(5_000)],
             pending_sweeps: vec![sweep(6_000)],
-            previewed_sweeps: vec![PreviewedRecoverySweep {
-                inputs: 2,
-                swept: Msat(7_000),
-                fee: Msat(2_000),
-            }],
+            previewed_sweeps: vec![
+                PreviewedRecoverySweep {
+                    inputs: 2,
+                    swept: Msat(7_000),
+                    fee: Msat(2_000),
+                    replaces: None,
+                },
+                PreviewedRecoverySweep {
+                    inputs: 1,
+                    swept: Msat(5_000),
+                    fee: Msat(2_000),
+                    replaces: Some(txid),
+                },
+            ],
             skipped_uneconomic_outputs: 1,
             unconfirmed_outputs_count: 3,
             unconfirmed: Msat(8_000),
@@ -115,7 +125,10 @@ mod tests {
                 "outputs_found": 4,
                 "new_sweeps": [sweep("5000")],
                 "pending_sweeps": [sweep("6000")],
-                "previewed_sweeps": [{"inputs": 2, "swept_msat": "7000", "fee_msat": "2000"}],
+                "previewed_sweeps": [
+                    {"inputs": 2, "swept_msat": "7000", "fee_msat": "2000"},
+                    {"inputs": 1, "swept_msat": "5000", "fee_msat": "2000", "replaces": "ab".repeat(32)},
+                ],
                 "skipped_uneconomic_outputs": 1,
                 "unconfirmed_outputs_count": 3,
                 "unconfirmed_msat": "8000",

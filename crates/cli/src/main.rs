@@ -1984,12 +1984,19 @@ fn described_recovery(found: &Recovery) -> Vec<String> {
             sweep.swept, sweep.txid, sweep.fee
         )
     });
-    let previewed = found.previewed_sweeps.iter().map(|preview| {
-        format!(
-            "preview, nothing broadcast: {} from {} output(s), fee {}",
-            preview.swept, preview.inputs, preview.fee
-        )
-    });
+    let previewed = found
+        .previewed_sweeps
+        .iter()
+        .map(|preview| match &preview.replaces {
+            Some(txid) => format!(
+                "preview, nothing broadcast: would replace {txid} with {} from {} output(s), fee {}",
+                preview.swept, preview.inputs, preview.fee
+            ),
+            None => format!(
+                "preview, nothing broadcast: {} from {} output(s), fee {}",
+                preview.swept, preview.inputs, preview.fee
+            ),
+        });
     let unconfirmed = (found.unconfirmed_outputs_count > 0).then(|| {
         format!(
             "Found {} unconfirmed force-close output(s) ({}) waiting for 1 confirmation; re-run \
@@ -4593,11 +4600,20 @@ mod tests {
                 swept: Sat(800),
                 fee: Sat(200),
             }],
-            previewed_sweeps: vec![domain::SweepPreview {
-                inputs: 2,
-                swept: Sat(700),
-                fee: Sat(300),
-            }],
+            previewed_sweeps: vec![
+                domain::SweepPreview {
+                    inputs: 2,
+                    swept: Sat(700),
+                    fee: Sat(300),
+                    replaces: None,
+                },
+                domain::SweepPreview {
+                    inputs: 1,
+                    swept: Sat(650),
+                    fee: Sat(350),
+                    replaces: Some(txid("bb")),
+                },
+            ],
             skipped_uneconomic_outputs: 1,
             unconfirmed_outputs_count: 3,
             unconfirmed: Sat(5_000),
@@ -4611,6 +4627,11 @@ mod tests {
                     "bb".repeat(32)
                 ),
                 "preview, nothing broadcast: 700 sat from 2 output(s), fee 300 sat".to_string(),
+                format!(
+                    "preview, nothing broadcast: would replace {} with 650 sat from 1 output(s), \
+                     fee 350 sat",
+                    "bb".repeat(32)
+                ),
                 "Found 3 unconfirmed force-close output(s) (5000 sat) waiting for 1 confirmation; \
                  re-run tender recover once confirmed."
                     .to_string(),

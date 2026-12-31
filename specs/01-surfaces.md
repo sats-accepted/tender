@@ -505,9 +505,10 @@ detection.
   above zero, and `dry_run`, false by default. An unknown field is refused.
 - The answer comes once the recovery ends, which can take ten minutes. It
   lists the sweeps this call broadcast, those of earlier calls still
-  unconfirmed and, for a dry run, what would be swept, each with the amount
-  swept and the fee. It counts the outputs found, those too small to spend and
-  those unconfirmed, with their amount.
+  unconfirmed and, for a dry run, what would be swept (including eligible
+  replacements at a named rate, per spec 02), each with the amount swept and
+  the fee (DTO shapes in `crates/api`). It counts the outputs found, those too
+  small to spend and those unconfirmed, with their amount.
 - An estimate over the send limit answers `422`, naming the daemon's limit and
   the CLI's `--fee-rate`. A rate under the floor answers `422` too. A failed
   broadcast or wallet record names the sweep's txid, and asking again is safe.

@@ -250,7 +250,9 @@ state. A channel still open has no such output.
   253 sat/kWu signing floor, and any rate below that floor is refused. An
   output worth less than the fee to spend it is left and counted.
 - **Dry run.** Reports newly discovered outputs that would be swept alongside
-  existing pending sweeps. Signs, writes and broadcasts nothing.
+  existing unconfirmed sweeps; at a named rate, it also previews the
+  replacements a live run would make, naming each replaced sweep while keeping
+  every unconfirmed sweep listed. Signs, writes and broadcasts nothing.
 - **A sweep is stored before it is broadcast**, in the node's store (spec 00,
   External evidence). Until it confirms, each later call makes a best-effort
   rebroadcast (ignoring chain-source refusals such as already-in-mempool). A

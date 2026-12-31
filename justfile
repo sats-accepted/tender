@@ -371,13 +371,22 @@ lint:
     cargo clippy --workspace --all-targets --features tender-node/storage-vss -- --deny warnings
     cargo clippy -p tender-daemon --features fault-injection --all-targets -- --deny warnings
 
+[private]
+[positional-arguments]
+_cargo-test *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tmp=$(mktemp -d "$(git rev-parse --path-format=absolute --git-common-dir)/t.XXXX")
+    trap 'rm -rf "$tmp"' EXIT
+    TMPDIR="$tmp" cargo test --workspace --features tender-node/storage-vss "$@"
+
 # Run tests
 test:
-    cargo test --workspace --features tender-node/storage-vss
+    @just _cargo-test
 
 # Run tests matching a name (e.g. just test-one fee_limit)
 test-one name:
-    cargo test --workspace --features tender-node/storage-vss {{quote(name)}}
+    @just _cargo-test {{quote(name)}}
 
 # Benchmark SqliteStore + tender namespace scaling at P = 100, 1_000, 5_000
 bench-store:
@@ -407,7 +416,7 @@ test-explore cases="10000" seed="":
     within "$cases" 4294967295 && ((cases > 0)) || { echo "test-explore: cases is 1 to 4294967295" >&2; exit 1; }
     within "$seed" 18446744073709551615 || { echo "test-explore: seed is 0 to 18446744073709551615" >&2; exit 1; }
     echo "test-explore: replay with just test-explore $cases $seed"
-    PROPTEST_RNG_SEED=$seed PROPTEST_CASES=$cases cargo test --workspace --features tender-node/storage-vss
+    PROPTEST_RNG_SEED=$seed PROPTEST_CASES=$cases just _cargo-test
 
 # Auto-fix lint issues
 fix:

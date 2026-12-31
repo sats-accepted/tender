@@ -9,7 +9,6 @@
 
 use std::fmt;
 use std::num::NonZeroUsize;
-use std::str::FromStr;
 use std::time::Duration;
 
 use bitcoin::secp256k1::PublicKey;
@@ -230,29 +229,6 @@ pub(crate) const LIQUIDITY_DISCOVERY_RETRY_INITIAL_DELAY: Duration = Duration::f
 // thereafter until every configured LSP has been discovered.
 pub(crate) const LIQUIDITY_DISCOVERY_RETRY_MAX_DELAY: Duration = Duration::from_secs(60 * 60);
 
-/// The mode used for tracking forwarded payments.
-///
-/// In either mode, a forward is tracked only when it has exactly one incoming HTLC and one outgoing
-/// HTLC, and LDK reports both the outbound amount and total fee.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum ForwardedPaymentTrackingMode {
-    /// Track eligible new forwarded payments only as per-channel aggregate statistics.
-    ///
-    /// Any detailed records left by a previous configuration are aggregated and removed after their
-    /// current one-hour bucket closes.
-    Stats,
-    /// Store eligible individual forwarded payments for the current and previous one-hour buckets.
-    ///
-    /// Payments from older buckets are aggregated into channel-pair statistics and removed.
-    Detailed,
-}
-
-impl Default for ForwardedPaymentTrackingMode {
-    fn default() -> Self {
-        Self::Stats
-    }
-}
-
 #[derive(Debug, Clone)]
 /// Represents the configuration of an [`Node`] instance.
 ///
@@ -276,7 +252,6 @@ impl Default for ForwardedPaymentTrackingMode {
 /// | `route_parameters`                     | None                                 |
 /// | `tor_config`                           | None                                 |
 /// | `manually_handle_unknown_bolt11_payments` | false                              |
-/// | `forwarded_payment_tracking_mode`      | Stats                               |
 /// | `inbound_splice_min_depth`             | None                                |
 /// | `outbound_splice_min_depth`            | None                                |
 /// | `contribute_only_to_own_splices`       | None                                |
@@ -284,8 +259,8 @@ impl Default for ForwardedPaymentTrackingMode {
 /// | `emit_onchain_wallet_synced_events`    | false                               |
 /// | `emit_splice_tx_status_changed_events` | false                               |
 ///
-/// See [`AnchorChannelsConfig`], [`RouteParametersConfig`], and
-/// [`ForwardedPaymentTrackingMode`] for more information regarding their respective default values.
+/// See [`AnchorChannelsConfig`] and [`RouteParametersConfig`] for more information regarding their
+/// respective default values.
 ///
 /// [`Node`]: crate::Node
 pub struct Config {
@@ -384,8 +359,6 @@ pub struct Config {
     ///
     /// [`Event::PaymentClaimable`]: crate::Event::PaymentClaimable
     pub manually_handle_unknown_bolt11_payments: bool,
-    /// The mode used for tracking forwarded payments.
-    pub forwarded_payment_tracking_mode: ForwardedPaymentTrackingMode,
     /// Default minimum confirmations required before sending `splice_locked` for splices this
     /// node does not contribute inputs or outputs to. When set, applied to new channels and to
     /// existing channels at [`Node::start`].
@@ -447,7 +420,6 @@ impl Default for Config {
             route_parameters: None,
             node_alias: None,
             manually_handle_unknown_bolt11_payments: false,
-            forwarded_payment_tracking_mode: ForwardedPaymentTrackingMode::default(),
             inbound_splice_min_depth: None,
             outbound_splice_min_depth: None,
             contribute_only_to_own_splices: None,
@@ -466,59 +438,6 @@ impl Config {
     pub(crate) fn negotiates_zero_fee_commitments(&self) -> bool {
         self.anchor_channels_config.enable_zero_fee_commitments
             || self.zero_fee_commitments_policy == ZeroFeeCommitmentsPolicy::RequiredForInbound
-    }
-}
-
-/// Configuration options for how our node resolves Human-Readable Names (BIP 353).
-///
-/// [BIP 353]: https://github.com/bitcoin/bips/blob/master/bip-0353.mediawiki
-#[derive(Debug, Clone)]
-pub enum HRNResolverConfig {
-    /// Use [bLIP-32] to ask other nodes to resolve names for us.
-    ///
-    /// [bLIP-32]: https://github.com/lightning/blips/blob/master/blip-0032.md
-    Blip32,
-    /// Resolve names locally using a specific DNS server.
-    Dns {
-        /// The IP and port of the DNS server.
-        ///
-        /// **Default:** `8.8.8.8:53` (Google Public DNS)
-        dns_server_address: SocketAddress,
-        /// If set to true, this allows others to use our node for HRN resolutions.
-        ///
-        /// **Default:** `false`
-        ///
-        /// **Note:** Enabling `enable_hrn_resolution_service` allows your node to act
-        /// as a resolver for the rest of the network. For this to work, your node must
-        /// be announceable (publicly visible in the network graph) so that other nodes
-        /// can route resolution requests to you via Onion Messages. This does not affect
-        /// your node's ability to resolve names for its own outgoing payments.
-        enable_hrn_resolution_service: bool,
-    },
-}
-
-/// Configuration options for Human-Readable Names ([BIP 353]).
-///
-/// [BIP 353]: https://github.com/bitcoin/bips/blob/master/bip-0353.mediawiki
-#[derive(Debug, Clone)]
-pub struct HumanReadableNamesConfig {
-    /// This sets how our node resolves names when we want to send a payment.
-    ///
-    /// By default, this uses the `Dns` variant with the following settings:
-    /// * **DNS Server**: `8.8.8.8:53` (Google Public DNS)
-    /// * **Resolution Service**: Disabled (`false`)
-    pub resolution_config: HRNResolverConfig,
-}
-
-impl Default for HumanReadableNamesConfig {
-    fn default() -> Self {
-        HumanReadableNamesConfig {
-            resolution_config: HRNResolverConfig::Dns {
-                dns_server_address: SocketAddress::from_str("8.8.8.8:53")
-                    .expect("Socket address conversion failed."),
-                enable_hrn_resolution_service: false,
-            },
-        }
     }
 }
 
@@ -930,15 +849,6 @@ pub(crate) fn apply_route_parameters_config(
         .max_channel_saturation_power_of_half = config.max_channel_saturation_power_of_half;
 }
 
-/// Configuration for syncing with Bitcoin Core backend via REST.
-#[derive(Debug, Clone)]
-pub struct BitcoindRestClientConfig {
-    /// Host URL.
-    pub rest_host: String,
-    /// Host port.
-    pub rest_port: u16,
-}
-
 /// Configuration for connecting to peers via the Tor Network.
 #[derive(Debug, Clone)]
 pub struct TorConfig {
@@ -1190,19 +1100,6 @@ impl From<MaxDustHTLCExposure> for LdkMaxDustHTLCExposure {
             }
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-/// The role of the node in an asynchronous payments context.
-///
-/// See <https://github.com/lightning/bolts/pull/1149> for more information about the async payments protocol.
-pub enum AsyncPaymentsRole {
-    /// Node acts a client in an async payments context. This means that if possible, it will instruct its peers to hold
-    /// HTLCs for it, so that it can go offline.
-    Client,
-    /// Node acts as a server in an async payments context. This means that it will hold async payments HTLCs and onion
-    /// messages for its peers.
-    Server,
 }
 
 #[cfg(test)]

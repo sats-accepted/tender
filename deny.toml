@@ -55,9 +55,9 @@ exceptions = [
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-# Spec 00, Boundaries & constraints: LDK Node and LDK from our forks, carrying our patches, and
-# esplora-client and bdk_esplora from forks for the Esplora bounds; spec 00, External evidence:
-# bitreq (in corepc) and vss-client-ng from forks, under LDK Node; spec 01, External evidence:
+# Spec 00, Boundaries & constraints: LDK from our fork, carrying our patches, and esplora-client
+# and bdk_esplora from forks for the Esplora bounds; spec 00, External evidence: bitreq (in corepc)
+# and vss-client-ng from forks, under tender-ldk-engine; spec 01, External evidence:
 # bitcoin-payment-instructions from our fork.
 allow-git = [
   "https://github.com/amackillop/bdk",

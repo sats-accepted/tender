@@ -1,5 +1,5 @@
 //! Spec 01, Start: external callers build `Settings` and use `tender_node`'s public API without
-//! depending on `tender_core` or `ldk_node` directly.
+//! depending on `tender_core` or `tender_ldk_engine` directly.
 
 use std::num::NonZeroU64;
 use std::time::Duration;

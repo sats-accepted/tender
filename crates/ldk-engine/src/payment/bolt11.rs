@@ -246,12 +246,32 @@ impl Bolt11Payment {
             declared_total_mpp_value_msat_override,
             ..Default::default()
         };
-        match self.channel_manager.pay_for_bolt11_invoice(
+        #[cfg(test)]
+        let hand_off = if self
+            .fail_stop
+            .hooks
+            .force_duplicate_hand_off
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            Err(Bolt11PaymentError::SendingFailed(
+                RetryableSendFailure::DuplicatePayment,
+            ))
+        } else {
+            self.channel_manager.pay_for_bolt11_invoice(
+                invoice,
+                attempt_id(&payment_hash, attempt),
+                amount_msat,
+                optional_params,
+            )
+        };
+        #[cfg(not(test))]
+        let hand_off = self.channel_manager.pay_for_bolt11_invoice(
             invoice,
             attempt_id(&payment_hash, attempt),
             amount_msat,
             optional_params,
-        ) {
+        );
+        match hand_off {
             Ok(()) => {
                 let payee_pubkey = invoice.recover_payee_pub_key();
                 log_info!(

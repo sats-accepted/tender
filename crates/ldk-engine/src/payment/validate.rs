@@ -5,8 +5,6 @@
 // http://opensource.org/licenses/MIT>, at your option. You may not use this file except in
 // accordance with one or both of these licenses.
 
-#![allow(dead_code)]
-
 //! What a send checks before it writes anything: the refusals LDK makes synchronously for a bad
 //! call, so that such a call leaves no record, index entry or event (D8, G6).
 
@@ -21,6 +19,7 @@ use crate::Error;
 
 /// The most a payment can carry: 21 million bitcoin. LDK's own constant is crate-private
 /// (`lightning/src/ln/msgs.rs`, `MAX_VALUE_MSAT`).
+#[allow(dead_code)]
 pub(crate) const MAX_VALUE_MSAT: u64 = 21_000_000 * 100_000_000 * 1_000;
 
 /// Why a BOLT11 send is refused before anything is written, mirroring
@@ -87,6 +86,7 @@ pub(crate) fn check_invoice(
 
 /// Why a BOLT 12 send is refused before anything is written, mirroring what
 /// `InvoiceRequestBuilder` refuses (`lightning/src/offers/invoice_request.rs`, `build_with_checks`).
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OfferRefusal {
     /// The amount is below the offer's amount times the quantity.
@@ -125,6 +125,7 @@ impl From<OfferRefusal> for Error {
 ///
 /// A `None` quantity is never refused: LDK requests one item for an offer that expects a
 /// quantity (`ChannelManager::pay_for_offer`).
+#[allow(dead_code)]
 pub(crate) fn check_offer(
     offer: &Offer,
     network: Network,

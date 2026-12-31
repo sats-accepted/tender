@@ -5,8 +5,6 @@
 // http://opensource.org/licenses/MIT>, at your option. You may not use this file except in
 // accordance with one or both of these licenses.
 
-#![allow(dead_code)]
-
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::marker::PhantomData;
@@ -126,6 +124,7 @@ pub(crate) enum DataStoreUpdateResult {
 #[derive(PartialEq, Eq, Debug, Clone, Copy)]
 pub(crate) enum CacheLimit {
     /// Do not keep objects in memory.
+    #[allow(dead_code)]
     Disabled,
     /// Keep every object in memory.
     Unbounded,
@@ -147,8 +146,10 @@ pub(crate) trait CachePolicy: Send + Sync + 'static {
 ///
 /// Reads always go to the [`KVStore`]. Suitable for namespaces that can grow without bound and do
 /// not need a cached working set.
+#[cfg(test)]
 pub(crate) struct KeepNoEntries;
 
+#[cfg(test)]
 impl CachePolicy for KeepNoEntries {
     fn cache_limit(&self) -> CacheLimit {
         CacheLimit::Disabled
@@ -874,12 +875,14 @@ where
     }
 
     /// Returns whether an object is stored under `id`.
+    #[cfg(test)]
     pub(crate) async fn contains_key(&self, id: &SO::Id) -> Result<bool, Error> {
         let _guard = self.mutation_lock.read().await;
         self.contains(id).await
     }
 
     /// Returns whether this store contains no objects.
+    #[cfg(test)]
     pub(crate) async fn is_empty(&self) -> Result<bool, Error> {
         Ok(self.list_keys_page(None).await?.keys.is_empty())
     }
@@ -1060,6 +1063,7 @@ where
     /// Returns whether an object is stored under `id`, without deserializing it or caching it.
     ///
     /// The caller must hold `mutation_lock`.
+    #[cfg(test)]
     async fn contains(&self, id: &SO::Id) -> Result<bool, Error> {
         let (is_cached, is_keep_all) = {
             let locked_cache = self.cache.lock().expect("lock");

@@ -5,8 +5,6 @@
 // http://opensource.org/licenses/MIT>, at your option. You may not use this file except in
 // accordance with one or both of these licenses.
 
-#![allow(dead_code)]
-
 //! The client side of the LSPS2 just-in-time channel protocol.
 //!
 //! Receiving over a just-in-time channel requires negotiating a payment lease with an LSP, i.e.,
@@ -75,6 +73,7 @@ where
     }
 }
 
+#[allow(dead_code)]
 const DEFAULT_BOLT12_INVOICE_EXPIRY_SECS: u32 = 2 * 60 * 60;
 const LEASE_NEGOTIATION_MAX_ATTEMPTS: usize = 3;
 
@@ -234,8 +233,10 @@ where
 ///
 /// A payer may request any amount at or above the offer's, so each such amount would otherwise leave
 /// behind a target that is refilled for as long as the offer is valid.
+#[allow(dead_code)]
 const INVOICE_REQUEST_CACHE_TARGET_EXPIRY_SECS: u64 = 24 * 60 * 60;
 
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum JitInvoiceRequest {
     Fixed {
@@ -248,6 +249,7 @@ pub(crate) enum JitInvoiceRequest {
     },
 }
 
+#[allow(dead_code)]
 impl JitInvoiceRequest {
     pub(crate) fn allow_mpp(&self) -> bool {
         matches!(self, Self::Fixed { .. })
@@ -334,6 +336,7 @@ where
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub(crate) async fn register_cache_target(
         &self,
         id: LeaseCacheTargetId,
@@ -352,6 +355,7 @@ where
 
     /// Returns whether any configured LSP supports LSPS2, or may support it once protocol
     /// discovery completes.
+    #[allow(dead_code)]
     fn may_have_lsps2_nodes(&self) -> bool {
         self.lsp_nodes.read().expect("lock").iter().any(|lsp_node| {
             lsp_node
@@ -367,6 +371,7 @@ where
 
     /// Records a cache target and starts negotiating a matching lease in the background, so that
     /// the first payer does not have to wait for the negotiation.
+    #[allow(dead_code)]
     pub(crate) async fn register_cache_target_and_refill(
         self: &Arc<Self>,
         id: LeaseCacheTargetId,
@@ -392,6 +397,7 @@ where
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub(crate) async fn commit_invoice_cache_target(
         self: &Arc<Self>,
         request: JitInvoiceRequest,
@@ -410,6 +416,7 @@ where
         self.schedule_lease_refill(target_id, connection_manager);
     }
 
+    #[allow(dead_code)]
     pub(crate) async fn prepare_invoice_response(
         self: Arc<Self>,
         request: JitInvoiceRequest,

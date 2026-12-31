@@ -5,8 +5,6 @@
 // http://opensource.org/licenses/MIT>, at your option. You may not use this file except in
 // accordance with one or both of these licenses.
 
-#![allow(dead_code)]
-
 use std::collections::BTreeMap;
 
 use lightning::impl_writeable_tlv_based;
@@ -27,6 +25,7 @@ pub(crate) struct PaymentMetadata {
 }
 
 impl PaymentMetadata {
+    #[allow(dead_code)]
     pub(crate) fn encode_as_bolt12_payment_metadata(&self) -> BTreeMap<u64, Vec<u8>> {
         let mut metadata = BTreeMap::new();
         metadata.insert(LDK_NODE_BOLT12_PAYMENT_METADATA_KEY, self.encode());

@@ -4847,6 +4847,87 @@ pub(crate) mod fail_stop_tests {
     }
 
     #[test]
+    fn an_event_queued_after_the_cause_never_holds_the_only_worker_from_the_self_stop() {
+        let (done, finished) = channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap();
+            let mut setup = Setup::new(140);
+            setup.handler = Some(Box::new(|_: &FailStop| {}));
+            setup.runtime = Some(runtime.handle().clone());
+            let (node, _) = setup.build();
+            let mut peer = Setup::new(142);
+            peer.listen = true;
+            let (peer, peer_address) = peer.build();
+            node.start().unwrap();
+            peer.start().unwrap();
+            node.connect(peer.node_id(), peer_address, false).unwrap();
+            let id = PaymentId(node.keys_manager.get_secure_random_bytes());
+            let absolute_expiry = (std::time::SystemTime::now()
+                + std::time::Duration::from_secs(3600))
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+            let record = PaymentDetails::new(
+                id,
+                PaymentKind::Bolt12Refund {
+                    hash: None,
+                    preimage: None,
+                    secret: None,
+                    payer_note: None,
+                    quantity: None,
+                },
+                Some(1_000),
+                None,
+                PaymentDirection::Outbound,
+                crate::payment::PaymentStatus::Pending,
+            );
+            node.runtime
+                .block_on(node.reservations.reserve(record, None, None))
+                .unwrap();
+            node.runtime
+                .block_on(node.reservations.admit_hand_off())
+                .unwrap();
+            node.channel_manager
+                .create_refund_builder(
+                    1_000,
+                    absolute_expiry,
+                    id,
+                    node.config.payment_retry_strategy,
+                    lightning::routing::router::RouteParametersConfig::default(),
+                )
+                .unwrap()
+                .build()
+                .unwrap();
+            let payments = node.list_payments(None).unwrap().payments;
+            let [refund] = payments.as_slice() else {
+                panic!("{:?}", payments)
+            };
+            let release = gate_claim(&node);
+            let stopped = watch_stopped(&node);
+
+            // LDK queues PaymentFailed for the abandoned refund, which the handler now replays.
+            fail_a_write(&node.fail_stop);
+            node.channel_manager
+                .abandon_payment(lightning::ln::channelmanager::PaymentId(refund.id.0));
+            release.send(()).unwrap();
+            stopped.recv_timeout(DEADLINE).unwrap();
+            assert_eq!(node.next_event(), None);
+            assert_eq!(
+                node.payment(&refund.id).unwrap().unwrap().status,
+                crate::payment::PaymentStatus::Pending
+            );
+            peer.stop().unwrap();
+            done.send(()).unwrap();
+        });
+        finished
+            .recv_timeout(DEADLINE)
+            .expect("the self-stop never completed");
+    }
+
+    #[test]
     fn a_host_stop_after_the_cause_leaves_the_shutdown_to_the_stop_task() {
         let (node, _) = Setup::new(3).build();
         node.start().unwrap();
@@ -6417,6 +6498,32 @@ pub(crate) mod fail_stop_tests {
             assert_eq!(node.runtime.block_on(reserve), Ok(2));
         }
 
+        #[test]
+        fn a_hand_off_ldk_refuses_as_a_duplicate_keeps_pending_and_ends_its_entry() {
+            let Pair { payee, node, store } = pair(102);
+            let invoice = invoice_from(&payee);
+            let id = record_id(&invoice);
+            let reserved = gate(&node.fail_stop.hooks.after_reserve);
+            let sending = send_in_thread(&node, &invoice);
+            arrive(&node, &reserved);
+            assert_eq!(
+                stored(&store, id),
+                (Some((Some(1), PaymentStatus::Pending)), Some(1))
+            );
+            node.fail_stop
+                .hooks
+                .force_duplicate_hand_off
+                .store(true, Ordering::SeqCst);
+            reserved.1.notify_one();
+            assert_eq!(sending.join().unwrap(), Err(Error::DuplicatePayment));
+            assert_eq!(
+                stored(&store, id),
+                (Some((Some(1), PaymentStatus::Pending)), None)
+            );
+            assert!(node.fail_stop().is_none());
+            assert!(failures(&node).is_empty());
+        }
+
         /// What the next build does with what an earlier session left (r3).
         mod rebuilds {
             use lightning::util::ser::Writeable;
@@ -6846,6 +6953,112 @@ pub(crate) mod fail_stop_tests {
                     stored(&store, id),
                     (Some((Some(1), PaymentStatus::Failed)), None)
                 );
+            }
+
+            /// Every key `store` holds, copied into a new store: a crash snapshot.
+            fn snapshot(store: &SharedBarrierTestStore) -> SharedBarrierTestStore {
+                use lightning::util::persist::MigratableKVStore;
+
+                let runtime = runtime();
+                let copy = SharedBarrierTestStore::new();
+                for (primary, secondary, key) in
+                    runtime.block_on(store.inner.list_all_keys()).unwrap()
+                {
+                    let bytes = runtime
+                        .block_on(store.inner.read(&primary, &secondary, &key))
+                        .unwrap();
+                    runtime
+                        .block_on(copy.inner.write(&primary, &secondary, &key, bytes))
+                        .unwrap();
+                }
+                copy
+            }
+
+            /// Copies `namespace` from `from` over `to`.
+            fn copy_namespace(
+                from: &SharedBarrierTestStore,
+                to: &SharedBarrierTestStore,
+                namespace: &str,
+            ) {
+                let runtime = runtime();
+                for key in runtime.block_on(from.inner.list(namespace, "")).unwrap() {
+                    let bytes = runtime
+                        .block_on(from.inner.read(namespace, "", &key))
+                        .unwrap();
+                    runtime
+                        .block_on(to.inner.write(namespace, "", &key, bytes))
+                        .unwrap();
+                }
+            }
+
+            #[test]
+            fn a_build_keeps_a_reservation_the_restored_manager_lists() {
+                // `pair` builds the paying node from seed 127.
+                let Pair { node, store, .. } = pair(126);
+                let mut peer = Setup::new(128);
+                peer.listen = true;
+                let (peer, peer_address) = peer.build();
+                peer.start().unwrap();
+                node.connect(peer.node_id(), peer_address, false).unwrap();
+                let before = snapshot(&store);
+
+                let id = PaymentId(node.keys_manager.get_secure_random_bytes());
+                let absolute_expiry = (std::time::SystemTime::now()
+                    + std::time::Duration::from_secs(3600))
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap();
+                let record = PaymentDetails::new(
+                    id,
+                    PaymentKind::Bolt12Refund {
+                        hash: None,
+                        preimage: None,
+                        secret: None,
+                        payer_note: None,
+                        quantity: None,
+                    },
+                    Some(1_000),
+                    None,
+                    PaymentDirection::Outbound,
+                    PaymentStatus::Pending,
+                );
+                node.runtime
+                    .block_on(node.reservations.reserve(record, None, None))
+                    .unwrap();
+                node.runtime
+                    .block_on(node.reservations.admit_hand_off())
+                    .unwrap();
+                node.channel_manager
+                    .create_refund_builder(
+                        1_000,
+                        absolute_expiry,
+                        id,
+                        node.config.payment_retry_strategy,
+                        lightning::routing::router::RouteParametersConfig::default(),
+                    )
+                    .unwrap()
+                    .build()
+                    .unwrap();
+                node.stop().unwrap();
+                drop(Arc::try_unwrap(node).ok().expect("the only handle"));
+
+                // The manager written after the refund lists it, so the reservation stays (J0).
+                let rebuilt = rebuild_on(127, &store, None).unwrap();
+                assert_eq!(
+                    stored(&store, id),
+                    (Some((Some(0), PaymentStatus::Pending)), Some(0))
+                );
+                assert!(released(&rebuilt, id).is_empty());
+                drop(rebuilt);
+
+                // A manager from before the refund does not, so the reservation is released.
+                copy_namespace(&store, &before, PAYMENTS);
+                copy_namespace(&store, &before, RESERVATIONS);
+                let stale = rebuild_on(127, &before, None).unwrap();
+                assert_eq!(
+                    stored(&before, id),
+                    (Some((Some(0), PaymentStatus::Failed)), None)
+                );
+                assert_eq!(released(&stale, id), vec![None]);
             }
         }
     }

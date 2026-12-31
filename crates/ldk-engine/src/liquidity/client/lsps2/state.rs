@@ -5,8 +5,6 @@
 // http://opensource.org/licenses/MIT>, at your option. You may not use this file except in
 // accordance with one or both of these licenses.
 
-#![allow(dead_code)]
-
 //! Single-use LSPS2 payment leases.
 //!
 //! A payment lease is the outcome of a successful LSPS2 `buy` request: the opening fee parameters
@@ -90,6 +88,7 @@ pub(crate) struct LeaseCacheTarget {
 }
 
 impl LeaseCacheTarget {
+    #[allow(dead_code)]
     pub(crate) fn new(id: LeaseCacheTargetId, absolute_expiry: Option<u64>) -> Self {
         Self {
             id,
@@ -117,6 +116,7 @@ impl_writeable_tlv_based!(LeaseCacheTargets, {
 #[derive(Clone)]
 pub(crate) struct LeaseCacheTargetState {
     targets: HashMap<LeaseCacheTargetId, LeaseCacheTarget>,
+    #[allow(dead_code)]
     capacity: usize,
 }
 
@@ -147,6 +147,7 @@ impl LeaseCacheTargetState {
         (Self { targets, capacity }, removed)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn register(&mut self, mut target: LeaseCacheTarget) -> Option<LeaseCacheTargetId> {
         let last_accessed = self.next_access_timestamp(target.last_accessed);
         if let Some(existing) = self.targets.get_mut(&target.id) {
@@ -192,6 +193,7 @@ impl LeaseCacheTargetState {
         removed
     }
 
+    #[allow(dead_code)]
     fn next_access_timestamp(&self, now: u64) -> u64 {
         self.targets
             .values()
@@ -227,6 +229,7 @@ where
     }
 
     /// Registers the given target, returning the target evicted to make room for it, if any.
+    #[allow(dead_code)]
     pub(crate) async fn register(
         &self,
         target: LeaseCacheTarget,
@@ -328,6 +331,7 @@ fn least_recently_used(
         .map(|target| target.id)
 }
 
+#[allow(dead_code)]
 fn merge_absolute_expiry(current: Option<u64>, new: Option<u64>) -> Option<u64> {
     match (current, new) {
         (None, _) | (_, None) => None,

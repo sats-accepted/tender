@@ -55,7 +55,7 @@ tender-workspace-hack.workspace = true
 
 [dev-dependencies]
 lightning = { git = "https://github.com/amackillop/rust-lightning", rev = "1e8a300cc08e0f77ef37f724a8301eefa583a524", features = ["std", "_test_utils"] }
-proptest = "1.0.0"
+proptest = { version = "1.0.0", default-features = false, features = ["std"] }
 
 [lints.rust]
 unsafe_code = "forbid"

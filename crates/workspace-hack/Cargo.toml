@@ -30,7 +30,6 @@ lightning-invoice = { git = "https://github.com/amackillop/rust-lightning", rev 
 memchr = { version = "2" }
 num-traits = { version = "0.2", default-features = false, features = ["std"] }
 percent-encoding = { version = "2" }
-proptest = { version = "1" }
 prost = { version = "0.11" }
 rustix = { version = "1", default-features = false, features = ["fs", "process", "std", "termios"] }
 rustls = { version = "0.23", default-features = false, features = ["prefer-post-quantum", "ring", "std", "tls12"] }
@@ -52,11 +51,9 @@ syn-7b89eefb6aaa9bf3 = { package = "syn", version = "3", features = ["extra-trai
 syn-f595c2ba2a3f28df = { package = "syn", version = "2", features = ["extra-traits", "full", "visit"] }
 
 [target.aarch64-apple-darwin.dependencies]
-errno = { version = "0.3" }
 futures-channel = { version = "0.3" }
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "client-proxy"] }
 libc = { version = "0.2" }
-rustix = { version = "1" }
 sync_wrapper = { version = "1", default-features = false, features = ["futures"] }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
 
@@ -67,8 +64,6 @@ libc = { version = "0.2" }
 futures-channel = { version = "0.3" }
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "client-proxy"] }
 libc = { version = "0.2" }
-linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "ioctl", "no_std", "prctl"] }
-rustix = { version = "1" }
 sync_wrapper = { version = "1", default-features = false, features = ["futures"] }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
 
@@ -76,11 +71,9 @@ tower = { version = "0.5", default-features = false, features = ["make", "retry"
 libc = { version = "0.2" }
 
 [target.x86_64-apple-darwin.dependencies]
-errno = { version = "0.3" }
 futures-channel = { version = "0.3" }
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "client-proxy"] }
 libc = { version = "0.2" }
-rustix = { version = "1" }
 sync_wrapper = { version = "1", default-features = false, features = ["futures"] }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
 
@@ -91,8 +84,6 @@ libc = { version = "0.2" }
 futures-channel = { version = "0.3" }
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "client-proxy"] }
 libc = { version = "0.2" }
-linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "ioctl", "no_std", "prctl"] }
-rustix = { version = "1" }
 sync_wrapper = { version = "1", default-features = false, features = ["futures"] }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
 
@@ -101,8 +92,9 @@ libc = { version = "0.2" }
 
 ### END HAKARI SECTION
 
-# Spec 00, External evidence: hakari skips lightning, so this gives every member the dnssec that
-# bitcoin-payment-instructions turns on; without it, tender-regtest compiles LDK Node a second time.
+# Spec 00, External evidence: hakari skips lightning, so this adds the `dnssec` feature that
+# bitcoin-payment-instructions turns on (while `std` is already on); without it, tender-regtest
+# compiles tender-ldk-engine a second time.
 [dependencies.lightning]
 version = "0.3.0-rc5"
 features = ["dnssec", "std"]

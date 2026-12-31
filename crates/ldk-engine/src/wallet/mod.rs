@@ -19137,6 +19137,24 @@ mod tests {
         assert!(is_in_wallet_view(&reloaded, txid));
     }
 
+    #[tokio::test]
+    async fn a_sync_keeps_the_send_of_a_corrupt_payment_record() {
+        let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+        let (wallet, txid, pid) = wallet_with_an_uncached_send(Arc::clone(&store)).await;
+        KVStore::write(
+            &*store,
+            PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE,
+            PAYMENT_INFO_PERSISTENCE_SECONDARY_NAMESPACE,
+            &pid.encode_to_hex_str(),
+            vec![0xff, 0x02, 0x03],
+        )
+        .await
+        .unwrap();
+
+        sync_evicting(&wallet, txid, 1_000_000_000).await;
+        assert!(is_in_wallet_view(&wallet, txid));
+    }
+
     /// A chain source that has yet to see a send the node just made reports it as gone, which
     /// must not free the send's inputs for another spend.
     #[tokio::test]

@@ -196,6 +196,8 @@ pub(crate) struct TestHooks {
     /// Sets the cause after a unified send's method returns, as a failure inside it would.
     #[allow(dead_code)]
     pub(crate) fail_after_unified_method: std::sync::atomic::AtomicBool,
+    /// Returns `DuplicatePayment` from the next BOLT 11 hand-off without needing a funded channel.
+    pub(crate) force_duplicate_hand_off: std::sync::atomic::AtomicBool,
     /// Passed by a send after its reserve, before its last admission check.
     pub(crate) after_reserve: std::sync::Mutex<Option<Gate>>,
     /// Passed by a send, a release or `PaymentSent` before it ends its reservation.

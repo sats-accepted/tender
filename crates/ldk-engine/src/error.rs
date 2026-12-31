@@ -145,12 +145,6 @@ pub enum Error {
     AsyncPaymentServicesDisabled,
     /// Parsing a Human-Readable Name has failed.
     HrnParsingFailed,
-    /// LNURL-auth authentication failed.
-    LnurlAuthFailed,
-    /// LNURL-auth authentication timed out.
-    LnurlAuthTimeout,
-    /// The provided lnurl is invalid.
-    InvalidLnurl,
     /// The configured chain source is not supported.
     ChainSourceNotSupported,
     /// The provided payer proof is invalid.
@@ -314,9 +308,6 @@ impl fmt::Display for Error {
             Self::HrnParsingFailed => {
                 write!(f, "Failed to parse a human-readable name.")
             }
-            Self::LnurlAuthFailed => write!(f, "LNURL-auth authentication failed."),
-            Self::LnurlAuthTimeout => write!(f, "LNURL-auth authentication timed out."),
-            Self::InvalidLnurl => write!(f, "The provided lnurl is invalid."),
             Self::ChainSourceNotSupported => {
                 write!(f, "The configured chain source is not supported.")
             }

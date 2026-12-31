@@ -45,11 +45,11 @@ use std::panic::resume_unwind;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use activity_store::ActivityStore;
 pub use activity_store::{
     ActivityDecodeError, ActivityEntryError, ActivityPageEntry, ActivityPageError,
     ActivityPageNext, ActivityStoreError, ActivityTagField, CorruptMetaError, CorruptRowError,
 };
+use activity_store::{ActivityStore, IndexScanTask};
 pub use address::AddressError;
 pub use balance::{BalanceError, BalanceReport, WalletSyncTimes};
 pub use channels::{
@@ -503,6 +503,7 @@ pub struct Wallet {
     runtime: Handle,
     node: Arc<Node>,
     events: Events,
+    index_scan: IndexScanTask,
     splice_slot: SpliceSlot,
     detached: DetachedTasks,
     store_freshness: StoreFreshness,
@@ -1207,15 +1208,9 @@ impl Wallet {
             max_splice_in_fee_share: settings.max_splice_in_fee_share,
         };
         let splice_slot = SpliceSlot::default();
+        let index_scan = IndexScanTask::default();
         let queued_onchain_send_events = kv.onchain_sends.attach_events();
-        let scan = activity.spawn_index_scan(&runtime);
-        drop(runtime.spawn(async move {
-            match scan.await {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => log::warn!("initial activity index scan failed: {err}"),
-                Err(err) => log::warn!("initial activity index scan task did not finish: {err}"),
-            }
-        }));
+        index_scan.spawn(&runtime, activity.clone(), "initial activity index scan");
         let events = Events::start(
             &runtime,
             Arc::clone(&node),
@@ -1224,6 +1219,7 @@ impl Wallet {
                 activity: activity.clone(),
                 deadlines: initial_deadlines,
                 hand_offs: hand_offs.clone(),
+                index_scan: index_scan.clone(),
                 max_activity_entries: settings.max_activity_entries,
                 queued_onchain_send_events,
                 seen_deposits: initial_deposits,
@@ -1249,6 +1245,7 @@ impl Wallet {
             runtime,
             node,
             events,
+            index_scan,
             splice_slot,
             detached: DetachedTasks::default(),
             store_freshness: backing.freshness(),
@@ -1323,10 +1320,12 @@ impl Wallet {
         let node = Arc::clone(&self.node);
         let runtime = self.runtime.clone();
         let detached = self.detached.clone();
+        let index_scan = self.index_scan.clone();
         #[cfg(feature = "storage-vss")]
         let vss = self.vss.clone();
         Some(self.runtime.spawn(async move {
             loop_ended.await;
+            index_scan.cancel_and_wait().await;
             let stopping = Arc::clone(&node);
             let stop =
                 joined(runtime.spawn_blocking(move || stopping.stop_with_quiescence().map(drop)));
@@ -4440,6 +4439,178 @@ mod tests {
             assert!(started.elapsed() < Duration::from_secs(1));
             drop(slot_held);
             wallet.stop().await.unwrap();
+        });
+    }
+
+    #[cfg(feature = "storage-sqlite")]
+    #[test]
+    fn a_clean_stop_checkpoints_and_unlinks_sqlite_wal_before_returning() {
+        let esplora = StubEsplora::start();
+        let dir = TempDataDir::new("sqlite-clean-stop-wal");
+        let regtest = dir.data_dir().network_dir(Network::Regtest);
+        let settings = Settings {
+            esplora_url: esplora.url().parse().unwrap(),
+            log: LogSink::Facade,
+            rgs_url: "http://127.0.0.1:1".parse().unwrap(),
+            ..settings()
+        };
+        let created = Mnemonic::create(&regtest).unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+        let db_name = tender_ldk_engine::io::sqlite_store::SQLITE_DB_FILE_NAME;
+        let db_path = regtest.file(db_name);
+        let wal_path = regtest.file(&format!("{db_name}-wal"));
+        let shm_path = regtest.file(&format!("{db_name}-shm"));
+        runtime.block_on(async move {
+            let wallet = Wallet::start(
+                &settings,
+                &dir.data_dir(),
+                created,
+                handle,
+                unexpected_fail_stop,
+            )
+            .await
+            .unwrap();
+            assert!(db_path.exists());
+            assert!(wal_path.exists());
+            assert!(shm_path.exists());
+
+            wallet.stop().await.unwrap();
+
+            assert!(db_path.exists());
+            assert!(!wal_path.exists());
+            assert!(!shm_path.exists());
+        });
+    }
+
+    struct BlockingActivityScanStore {
+        inner: PaginatedKVStoreSyncWrapper<Arc<Memory>>,
+        scan_started: Arc<tokio::sync::Notify>,
+        scan_dropped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl tender_ldk_engine::lightning::util::persist::KVStore for BlockingActivityScanStore {
+        fn read(
+            &self,
+            primary_namespace: &str,
+            secondary_namespace: &str,
+            key: &str,
+        ) -> impl Future<Output = io::Result<Vec<u8>>> + 'static + Send {
+            self.inner.read(primary_namespace, secondary_namespace, key)
+        }
+
+        fn write(
+            &self,
+            primary_namespace: &str,
+            secondary_namespace: &str,
+            key: &str,
+            buf: Vec<u8>,
+        ) -> impl Future<Output = io::Result<()>> + 'static + Send {
+            self.inner
+                .write(primary_namespace, secondary_namespace, key, buf)
+        }
+
+        fn remove(
+            &self,
+            primary_namespace: &str,
+            secondary_namespace: &str,
+            key: &str,
+            lazy: bool,
+        ) -> impl Future<Output = io::Result<()>> + 'static + Send {
+            self.inner
+                .remove(primary_namespace, secondary_namespace, key, lazy)
+        }
+
+        fn list(
+            &self,
+            primary_namespace: &str,
+            secondary_namespace: &str,
+        ) -> impl Future<Output = io::Result<Vec<String>>> + 'static + Send {
+            self.inner.list(primary_namespace, secondary_namespace)
+        }
+    }
+
+    impl PaginatedKVStore for BlockingActivityScanStore {
+        fn list_paginated(
+            &self,
+            primary_namespace: &str,
+            secondary_namespace: &str,
+            page_token: Option<PageToken>,
+        ) -> impl Future<Output = io::Result<PaginatedListResponse>> + 'static + Send {
+            use std::sync::atomic::{AtomicBool, Ordering};
+
+            struct DropFlag(Arc<AtomicBool>);
+            impl Drop for DropFlag {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+
+            let block =
+                primary_namespace == kv::PRIMARY && secondary_namespace == kv::ACTIVITY_SECONDARY;
+            let scan_started = Arc::clone(&self.scan_started);
+            let scan_dropped = Arc::clone(&self.scan_dropped);
+            let fallback = (!block).then(|| {
+                self.inner
+                    .list_paginated(primary_namespace, secondary_namespace, page_token)
+            });
+            async move {
+                if let Some(future) = fallback {
+                    return future.await;
+                }
+                let _flag = DropFlag(scan_dropped);
+                scan_started.notify_one();
+                std::future::pending().await
+            }
+        }
+    }
+
+    #[test]
+    fn a_clean_stop_cancels_a_blocked_activity_index_scan_and_releases_the_store() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::sync::Notify;
+
+        let esplora = StubEsplora::start();
+        let settings = Settings {
+            esplora_url: esplora.url().parse().unwrap(),
+            log: LogSink::Facade,
+            rgs_url: "http://127.0.0.1:1".parse().unwrap(),
+            ..settings()
+        };
+        let memory = Arc::new(Memory::default());
+        let scan_started = Arc::new(Notify::new());
+        let scan_dropped = Arc::new(AtomicBool::new(false));
+        let store = BlockingActivityScanStore {
+            inner: PaginatedKVStoreSyncWrapper(Arc::clone(&memory)),
+            scan_started: Arc::clone(&scan_started),
+            scan_dropped: Arc::clone(&scan_dropped),
+        };
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+        runtime.block_on(async move {
+            let started = scan_started.notified();
+            let wallet =
+                Wallet::start_with_store(&settings, vector(), store, handle, unexpected_fail_stop)
+                    .await
+                    .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), started)
+                .await
+                .unwrap();
+            assert!(!scan_dropped.load(Ordering::Acquire));
+
+            let stop_began = Instant::now();
+            wallet.stop().await.unwrap();
+            assert!(stop_began.elapsed() < Duration::from_secs(5));
+            assert!(scan_dropped.load(Ordering::Acquire));
+            assert_eq!(Arc::strong_count(&memory), 1);
         });
     }
 }

@@ -32,7 +32,7 @@ use tokio::task::{JoinError, JoinHandle};
 
 use crate::Wallet;
 use crate::activity::{self, ActivityHookError, ActivitySource};
-use crate::activity_store::{ActivityStore, ActivityStoreError};
+use crate::activity_store::{ActivityStore, ActivityStoreError, IndexScanTask};
 use crate::balance;
 use crate::hand_off::HandOffs;
 use crate::invoices::{
@@ -480,6 +480,7 @@ pub(crate) struct StartupState {
     pub(crate) activity: ActivityStore,
     pub(crate) deadlines: Vec<(PaymentHash, Duration)>,
     pub(crate) hand_offs: HandOffs,
+    pub(crate) index_scan: IndexScanTask,
     pub(crate) max_activity_entries: MaxActivityEntries,
     pub(crate) queued_onchain_send_events: mpsc::UnboundedReceiver<OnchainSendEvent>,
     pub(crate) seen_deposits: HashMap<Txid, DepositConfirmation>,
@@ -916,6 +917,7 @@ struct LoopState {
     deadlines: Deadlines<PaymentHash>,
     driver: Driver,
     hand_offs: HandOffs,
+    index_scan: IndexScanTask,
     max_activity_entries: MaxActivityEntries,
     pending_reconcile_candidate: Option<PendingCandidate>,
     queued_onchain_send_events: mpsc::UnboundedReceiver<OnchainSendEvent>,
@@ -944,6 +946,7 @@ async fn handle(
         deadlines,
         driver,
         hand_offs: startup.hand_offs,
+        index_scan: startup.index_scan,
         max_activity_entries: startup.max_activity_entries,
         pending_reconcile_candidate: None,
         queued_onchain_send_events: startup.queued_onchain_send_events,
@@ -1079,14 +1082,11 @@ async fn on_event(
     }
     // Background index retry, pruning, and reconciliation run strictly after acknowledgement.
     if !state.activity.index_snapshot().await.index_ready {
-        let scan = state.activity.spawn_index_scan(&Handle::current());
-        drop(tokio::spawn(async move {
-            match scan.await {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => log::warn!("activity index scan retry failed: {err}"),
-                Err(err) => log::warn!("activity index scan retry task did not finish: {err}"),
-            }
-        }));
+        state.index_scan.spawn(
+            &Handle::current(),
+            state.activity.clone(),
+            "activity index scan retry",
+        );
     }
     if let Err(err) = state
         .activity
@@ -1925,6 +1925,7 @@ mod tests {
             deadlines: Deadlines::default(),
             driver: Driver::new(config, SpliceSlot::default()),
             hand_offs: HandOffs::new(crate::StuckSendAfter::default()),
+            index_scan: IndexScanTask::default(),
             max_activity_entries: MaxActivityEntries::default(),
             pending_reconcile_candidate: None,
             queued_onchain_send_events: kv.onchain_sends.attach_events(),
@@ -2744,6 +2745,7 @@ mod tests {
             deadlines: Deadlines::default(),
             driver: Driver::new(config, SpliceSlot::default()),
             hand_offs: HandOffs::new(crate::StuckSendAfter::default()),
+            index_scan: IndexScanTask::default(),
             max_activity_entries: MaxActivityEntries::new(PRUNE_BATCH).unwrap(),
             pending_reconcile_candidate: None,
             queued_onchain_send_events: kv.onchain_sends.attach_events(),

@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use tender_core::activity::{
     ActivityArithmeticError, ActivityCursor, ActivityEntry, ActivityId, ActivityIdError,
@@ -36,8 +37,54 @@ use crate::kv::{
 };
 
 pub(crate) const ACTIVITY_RECORD_VERSION: u8 = 1;
+const INDEX_SCAN_STOP_WAIT: Duration = Duration::from_secs(2);
 const SCAN_READ_CONCURRENCY: usize = 8;
 const PAGE_READ_CONCURRENCY: usize = 8;
+
+/// Tracks the active read-only activity index scan so shutdown can cancel it without failing
+/// `Wallet::stop` or withholding a VSS lease release.
+#[derive(Clone, Default)]
+pub(crate) struct IndexScanTask(Arc<std::sync::Mutex<Option<JoinHandle<()>>>>);
+
+impl IndexScanTask {
+    /// Spawns `activity.run_index_scan()` unless a previous scan is still running.
+    pub(crate) fn spawn(&self, runtime: &Handle, activity: ActivityStore, label: &'static str) {
+        let mut slot = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.as_ref().is_some_and(|handle| !handle.is_finished()) {
+            return;
+        }
+        let task = runtime.spawn(async move {
+            if let Err(err) = activity.run_index_scan().await {
+                log::warn!("{label} failed: {err}");
+            }
+        });
+        *slot = Some(task);
+    }
+
+    /// Aborts any active scan task and waits up to 2 s for that task to exit.
+    pub(crate) async fn cancel_and_wait(&self) {
+        let handle = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(handle) = handle {
+            handle.abort();
+            match tokio::time::timeout(INDEX_SCAN_STOP_WAIT, handle).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) if err.is_cancelled() => {}
+                Ok(Err(err)) => log::warn!("activity index scan task did not finish: {err}"),
+                Err(_) => log::warn!(
+                    "activity index scan did not finish within {}s on stop",
+                    INDEX_SCAN_STOP_WAIT.as_secs()
+                ),
+            }
+        }
+    }
+}
 
 /// Binary tag field whose byte value failed validation while decoding an activity record.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2267,6 +2314,7 @@ impl ActivityStore {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn spawn_index_scan(
         &self,
         handle: &Handle,

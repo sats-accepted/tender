@@ -20,7 +20,7 @@ use tender_core::error::ErrorKind;
 use tender_core::fee_limit::MaxRoutingFee;
 use tender_core::network::Network;
 use tender_core::scan::{InvoiceCurrency, Payable, RetrySet, ScanError, scan};
-use tender_core::send::{self, Amount, AmountError, Fit};
+use tender_core::send::{self, Amount, AmountError, Fit, SendAllError, SendAllPlan};
 use tokio::runtime::Handle;
 use tokio::task::{JoinError, JoinHandle};
 
@@ -325,6 +325,69 @@ impl PayError {
             | Self::Unusable { .. } => ErrorKind::Transient,
         }
     }
+}
+
+/// Why no send of everything to an amountless invoice was sized. Nothing was sent.
+#[derive(Debug, thiserror::Error)]
+pub enum Bolt11SendAllError {
+    #[error(
+        "the invoice for payment {payment_hash} names {invoice}, so a send to it cannot send \
+         everything"
+    )]
+    AmountGiven {
+        payment_hash: PaymentHash,
+        invoice: Msat,
+    },
+    #[error("no channel is usable to send payment {payment_hash} over now")]
+    NoUsableChannel { payment_hash: PaymentHash },
+    /// What [`Wallet::send`] would answer: an earlier send, another network or a failed store.
+    #[error(transparent)]
+    Refused(#[from] PayError),
+    #[error("sizing a send of everything for payment {payment_hash}")]
+    SendAll {
+        payment_hash: PaymentHash,
+        #[source]
+        source: SendAllError,
+    },
+}
+
+impl Bolt11SendAllError {
+    pub fn kind(&self) -> ErrorKind {
+        match self {
+            Self::AmountGiven { .. } | Self::SendAll { .. } => ErrorKind::Rule,
+            Self::NoUsableChannel { .. } => ErrorKind::State,
+            Self::Refused(error) => error.kind(),
+        }
+    }
+}
+
+/// A send of everything to the invoice of `payment_hash`, which names `invoiced`, under
+/// `max_fee`. An earlier send `records` hold answers before the balance is read, as that send may
+/// be what emptied it.
+async fn send_all_plan<F, Fut>(
+    input: &str,
+    payment_hash: PaymentHash,
+    invoiced: Option<Msat>,
+    max_fee: Option<MaxRoutingFee>,
+    records: F,
+    limit: impl FnOnce() -> Option<Msat>,
+) -> Result<SendAllPlan, Bolt11SendAllError>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<Records, PayError>>,
+{
+    if let Some(invoice) = invoiced {
+        return Err(Bolt11SendAllError::AmountGiven {
+            payment_hash,
+            invoice,
+        });
+    }
+    attempt(input, &records().await?)?;
+    let limit = limit().ok_or(Bolt11SendAllError::NoUsableChannel { payment_hash })?;
+    send::send_all_amount(limit, max_fee, None).map_err(|source| Bolt11SendAllError::SendAll {
+        payment_hash,
+        source,
+    })
 }
 
 /// Whether a send is the first to its invoice or tries a failed one again.
@@ -1153,6 +1216,34 @@ impl Wallet {
             Ok(outcome)
         }))
         .await?
+    }
+
+    /// What a send of everything to `payable`'s amountless invoice would send, with routing fees
+    /// held to `max_fee`, else to the configured limit, else to the default. Sends nothing: give
+    /// [`Wallet::send`] the plan's amount and fee limit.
+    ///
+    /// # Errors
+    ///
+    /// The invoice names an amount or is of another network, a send to it or to another invoice
+    /// its text names is pending or succeeded, it is the wallet's own, no channel is usable,
+    /// there is nothing to send, the store cannot be read, or the runtime shuts down.
+    pub async fn prepare_bolt11_send_all(
+        &self,
+        payable: &Payable,
+        max_fee: Option<MaxRoutingFee>,
+    ) -> Result<SendAllPlan, Bolt11SendAllError> {
+        let invoice = payable.invoice();
+        let payment_hash = invoice.payment_hash();
+        on_network(payment_hash, self.network, invoice.currency())?;
+        send_all_plan(
+            payable.input(),
+            payment_hash,
+            invoice.amount_milli_satoshis().map(Msat),
+            max_fee.or(self.max_routing_fee),
+            || self.records(payable.retry_set()),
+            || payment_limit(&self.node.list_channels()),
+        )
+        .await
     }
 
     /// Sends to `payable`'s invoice, naming `amount` only for an invoice that names none, with
@@ -2027,6 +2118,77 @@ mod tests {
             ),
             PayError::NoSnapshot { .. }
         ));
+    }
+
+    /// [`send_all_plan`]'s answer, with whether it read the balance.
+    fn sized_all(
+        invoiced: Option<u64>,
+        records: Records,
+        limit: Option<u64>,
+    ) -> (Result<SendAllPlan, Bolt11SendAllError>, bool) {
+        let read = std::cell::Cell::new(false);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let planned = runtime.block_on(send_all_plan(
+            TEXT,
+            HASH,
+            invoiced.map(Msat),
+            None,
+            || async { Ok(records) },
+            || {
+                read.set(true);
+                limit.map(Msat)
+            },
+        ));
+        (planned, read.get())
+    }
+
+    #[test]
+    fn a_repeated_send_of_everything_is_answered_before_the_balance_is_read() {
+        let records = |chosen| Records {
+            chosen: (HASH, chosen),
+            others: Vec::new(),
+        };
+        let pending = records(sent(HASH, SendState::Pending));
+        // The first send emptied the balance.
+        let (refused, read) = sized_all(None, pending, Some(0));
+        assert!(
+            matches!(
+                refused,
+                Err(Bolt11SendAllError::Refused(PayError::Duplicate { .. }))
+            ),
+            "{refused:?}"
+        );
+        assert!(!read);
+    }
+
+    #[test]
+    fn a_send_of_everything_takes_an_amountless_invoice_and_a_usable_channel() {
+        let fresh = || Records {
+            chosen: (HASH, Record::Nothing),
+            others: Vec::new(),
+        };
+        assert!(matches!(
+            sized_all(Some(5), fresh(), Some(1_000_000)).0,
+            Err(Bolt11SendAllError::AmountGiven {
+                invoice: Msat(5),
+                ..
+            })
+        ));
+        assert!(matches!(
+            sized_all(None, fresh(), None).0,
+            Err(Bolt11SendAllError::NoUsableChannel { .. })
+        ));
+        assert!(matches!(
+            sized_all(None, fresh(), Some(50_000)).0,
+            Err(Bolt11SendAllError::SendAll {
+                source: SendAllError::InsufficientForFee { .. },
+                ..
+            })
+        ));
+        let plan = sized_all(None, fresh(), Some(1_060_000)).0.unwrap();
+        assert_eq!(plan.amount, Msat(1_000_000));
     }
 
     #[test]

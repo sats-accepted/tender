@@ -583,6 +583,36 @@ or expires.
   tracks it, or, for an output that pays the on-chain wallet directly, until
   that wallet's next sync (Failure modes).
 
+### A send of everything
+
+A Lightning send of everything pays an amountless BOLT11, or the invoice an
+LNURL-pay service gives for the amount asked (spec 01, Invoices and sends). The
+wallet sizes it against the most one payment can carry now, routing fees
+included (The balance). Sizing sends nothing: the send that follows names the
+plan's amount and routing-fee limit, and is checked as any other.
+
+- The routing-fee limit is the request's, else the configured one, else 1% of
+  the amount plus 50 sat (spec 00, Fee limits). The amount is the most whole
+  satoshis that, with that limit, fit within what one payment can carry. The
+  whole limit is held back without estimating the route's fee, so what a
+  cheaper route leaves stays in the balance.
+- A service's maximum cuts the amount to the most whole satoshis not over it, and
+  the plan says it was cut. A range holding no whole satoshi is refused, as is
+  an amount under the service's minimum, which is refused naming the least
+  amount one payment would have to carry to send it.
+- With no usable channel the send is refused as that, never as an empty
+  balance. The wallet does not wait for the channel.
+- For an LNURL-pay target, the wallet sizes the send without the service's
+  range before it makes any request, and makes none if that leaves nothing. It
+  sizes it again, with the range, against the balance read after the service
+  answered.
+- For an amountless invoice, an earlier send to any invoice the text names is
+  answered before the balance is read, as that send may be what emptied it.
+- Nothing is reserved. Two sends of everything prepared before either is sent
+  are sized against the same balance, and the second can fail for it. A caller
+  that sweeps repeatedly prepares the next only once the last one's send is
+  over.
+
 ### The activity feed
 
 The wallet records a durable, append-and-update activity ledger in
@@ -1160,6 +1190,8 @@ earlier can already read the deposit and raise its `splice_in_held` or
 | The wallet's splice locks at one confirmation, a reorg removes it and LDK closes the channel, and a fee-bump round that spends none of its coins, or another spend of the old funding, confirms instead (known limitation) | The coins only its rounds spent, the dead splice's and every losing fee bump's, stay locked, missing from `pending`, with `uncounted` true while no other splice-in is in progress (row below). Nothing releases them. LDK Node keeps a signed round's coins until a confirmed transaction spends one of them, since releasing them while a round can still confirm could double-spend them, and here none ever does. The lock removed the splice-in's record, so its `si_` entry names the dead splice and finalises `conflicted`, whichever round confirmed | The wallet's, on chain, unspent |
 | The LSP fails the wallet's splice after sending its `commitment_signed` | LDK closes the channel (External evidence). The splice's coins stay locked, missing from `pending`, with `uncounted` true while no other splice-in is in progress (row below), until the close is 6 blocks deep, because the round may already carry this node's signatures, and LDK keeps committed funding reserved until then | The wallet's, on chain, if the close confirms on the old funding. If the LSP broadcasts the splice after the close and it confirms, they are in the closed channel's new funding, which LDK's monitor adopts once it is 6 blocks deep |
 | Coins stay locked by a dead round (rows above) while another splice-in is in progress (known limitation) | While the later splice-in is negotiating with no LDK candidate yet, the locked coins are counted in `pending` as part of it. Once it has a candidate, they are in neither number and `uncounted` is false. The balance flags these coins only while no splice-in candidate is live | The wallet's, on chain |
+| The balance falls between sizing a send of everything and sending it | The send is refused as over the limit, or for no route. Preparing again sizes it anew | The wallet's |
+| A send of everything is under the service's minimum, or the routing-fee limit leaves nothing | Refused before an invoice is asked for, naming the minimum or the limit | The wallet's |
 | The daemon restarts while a splice-in or send is negotiated | Once LDK reports nothing pending for the `id` across its channels and queued events, and for a send LDK Node has no round that may still confirm, a send is `failed` with `interrupted` (with LDK's reason if LDK Node had queued its failure) and a splice-in removes its record and raises `splice_in_failed` with `interrupted`, deciding on its coins again at start. A splice-in whose failure LDK still holds raises it with LDK's reason once that event is handled, and counts as negotiating until then | The wallet's. Nothing was signed |
 | A channel closes once a splice's signatures can leave, and the daemon restarts while LDK's `SpliceNegotiated` is still inside `ChannelManager` (known limitation) | `splice_in_failed` with `interrupted`, although the splice can still confirm. The later event finds no record and raises nothing | The wallet's |
 | A send is recorded as `negotiating` and LDK never got it, with the daemon still running, because the write returned an error though the store kept it, or LDK refused the splice and recording that failed | The send stays `negotiating` until it is next settled, at the latest at the next start, and is then `interrupted`. A `POST` with its `id` settles it and tries again. Until then any other send answers `409`, and no splice-in starts | The wallet's. Nothing was signed |

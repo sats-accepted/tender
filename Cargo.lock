@@ -2175,12 +2175,15 @@ name = "tender-node"
 version = "0.0.1"
 dependencies = [
  "bip39",
+ "bitreq",
  "getrandom 0.3.4",
  "ldk-node",
  "lightning",
  "log",
  "proptest",
  "prost",
+ "serde",
+ "serde_json",
  "tender-core",
  "tender-workspace-hack",
  "thiserror",

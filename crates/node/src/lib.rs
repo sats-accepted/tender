@@ -15,6 +15,7 @@ mod follow;
 mod hand_off;
 mod invoices;
 mod kv;
+mod lnurl;
 mod lock;
 mod locks;
 mod mnemonic;
@@ -92,6 +93,7 @@ pub use ldk_node::{
     FailStopRecord, NodeError, bip39, bitcoin, io,
 };
 use ldk_node::{Builder, ChannelDetails, CloseBumpConfig, Node};
+pub use lnurl::{LnurlError, LnurlSendError, LnurlTransportError, NameHint, PreparedLightningSend};
 pub use lock::LockError;
 pub use locks::{HeldCoin, LockReport, LockReportError, LostLockRecord};
 pub use mnemonic::{
@@ -103,8 +105,9 @@ pub use onchain_sends::{
     OnchainSendTag, SettleError,
 };
 pub use pay::{
-    Attempt, NotReason, ParseInvoiceError, PayError, Payment, PreflightDetail, PreflightFit,
-    PreflightHeadroom, Reason, RoutingFeeError, RoutingFeeEstimate, SendPreflight, SendState,
+    Attempt, Bolt11SendAllError, NotReason, ParseInvoiceError, PayError, Payment, PreflightDetail,
+    PreflightFit, PreflightHeadroom, Reason, RoutingFeeError, RoutingFeeEstimate, SendPreflight,
+    SendState,
 };
 pub use receive::{Receivable, ReceiveError};
 pub use recover::{
@@ -3028,6 +3031,45 @@ mod tests {
                 "{stopped:?}"
             );
         });
+    }
+
+    #[test]
+    fn a_wallet_with_no_channel_prepares_no_send_of_everything_and_asks_no_service() {
+        let esplora = StubEsplora::start();
+        let memory = Arc::new(Memory::default());
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let wallet = runtime
+            .block_on(Wallet::start_with_store(
+                &offline(&esplora),
+                vector(),
+                PaginatedKVStoreSyncWrapper(memory),
+                runtime.handle().clone(),
+                unexpected_fail_stop,
+            ))
+            .unwrap();
+        // The caller may be on another runtime, which has no timer.
+        let elsewhere = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        elsewhere.block_on(async {
+            // Nothing listens on port 1, so a request would fail as `Lnurl`.
+            let target: LnurlTarget = "shop@127.0.0.1:1".parse().unwrap();
+            let refused = wallet.prepare_lnurl_send_all(&target, None).await;
+            assert!(
+                matches!(refused, Err(LnurlSendError::NoUsableChannel)),
+                "{refused:?}"
+            );
+            let unreached = wallet.resolve_lnurl(&target).await;
+            assert!(
+                matches!(unreached, Err(LnurlError::Http { .. })),
+                "{unreached:?}"
+            );
+        });
+        runtime.block_on(wallet.stop()).unwrap();
     }
 
     #[test]

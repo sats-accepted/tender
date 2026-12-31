@@ -39,6 +39,10 @@ use tender_node::{
     bip39, bitcoin, destination, ldk_network, receive_qr,
 };
 use tender_node::{
+    Bolt11SendAllError, LnurlError, LnurlSendError, LnurlTransportError, NameHint,
+    PreparedLightningSend,
+};
+use tender_node::{
     CallbackUrl, LightningAddress, LnurlParamsError, LnurlPayParams, LnurlPayUrl, LnurlTarget,
     LnurlTargetError, LnurlVerifyError, OutsideSendable, SendAllError, SendAllPlan, UrlError,
 };
@@ -570,6 +574,18 @@ const _: Option<
 > = None;
 
 fn lnurl_types_are_accessible() {
+    let _ = Wallet::resolve_lnurl;
+    let _ = Wallet::prepare_lnurl_send;
+    let _ = Wallet::prepare_lnurl_send_all;
+    let _ = Wallet::prepare_bolt11_send_all;
+    let _: Option<(
+        PreparedLightningSend,
+        LnurlError,
+        LnurlSendError,
+        LnurlTransportError,
+        NameHint,
+        Bolt11SendAllError,
+    )> = None;
     let _ = lnurl_parts as fn(&LnurlTarget) -> (Option<&LightningAddress>, Option<&LnurlPayUrl>);
     let _ = "a@b".parse::<LnurlTarget>() as Result<LnurlTarget, LnurlTargetError>;
     let _ = LnurlPayParams::callback_url

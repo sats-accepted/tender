@@ -61,6 +61,11 @@ surface. HTTP with JSON bodies needs neither, and Server-Sent Events carry the
 event stream over plain HTTP. A client needs only an HTTP client that can dial
 a Unix socket.
 
+**Rejected: following an LNURL service's redirects.** `bitreq` follows them
+itself, without keeping each hop to `https`, and at its limit drops the answer,
+so the wallet cannot follow them one by one and check each (External
+evidence). A service behind a redirect is given by its final URL.
+
 **Rejected: LDK Node's `UnifiedPayment` for scanned text.** It sends the
 payment and does not expose a parse step, so a send through it bypasses the
 wallet's own checks and records (Invoices and sends), and its feature needs a
@@ -596,6 +601,23 @@ detection.
     network, unexpired, naming exactly the amount asked for. A description
     hash, where it has one, must be the SHA-256 of the `metadata` string as
     sent; an invoice with no hash is accepted (External evidence).
+- The library asks a service in two steps, and neither sends anything: it
+  resolves a target to what the service takes, then prepares an invoice for an
+  amount the service takes, or for everything (spec 03, A send of everything).
+  A prepared send is its BOLT11, the amount and the routing-fee limit. The
+  caller keeps the BOLT11 and sends it as any other, so a send repeated after a
+  lost answer is refused as a duplicate (below).
+  - Each of these calls has 15 s for all its requests. A caller that
+    drops it cancels them.
+  - A redirect of any kind is refused. An answer's body is at most 256 KiB, its
+    headers 16 KiB and its status line 1 KiB.
+  - An answer of `{"status":"ERROR"}` is the service's refusal under any HTTP
+    status (LUD-01), and its reason is kept, without control characters, to
+    256 characters. Any other answer outside `2xx` is an error naming the
+    status.
+  - Where a Lightning Address's first request gets no answer or answers
+    `404`, the error says the name may be a BIP 353 or BOLT 12 one, which the
+    wallet cannot pay yet.
 - A send is pending until it succeeds or fails, and pending again when a failed
   send is tried again. LDK Node records why its latest attempt failed with the
   failure, as LDK gave it. It records no reason where LDK gave none, as for an
@@ -1429,6 +1451,16 @@ freshness are in spec 06, External evidence.
 
 ### Rust HTTP crates
 
+- **`bitreq` requests** (checked 2026-12-31, fork `a3c8aa8`, spec 00, External
+  evidence): a request follows up to 100 redirects by default
+  (`src/request.rs`, `Request::new`), on `301`, `302`, `303` and `307` but not
+  `308`, to whatever scheme `Location` names (`src/connection.rs`,
+  `redirect_utils!`; `src/request.rs`, `redirect_to`). Over the limit it returns
+  `TooManyRedirections` and no response, so no `Location`. `send_async` needs a
+  tokio runtime, and its TLS takes rustls' process-wide provider
+  (`src/connection/rustls_stream.rs`, `ClientConfig::builder`), which LDK Node
+  installs or requires as it builds a node (`src/builder.rs` at `6d3123f`,
+  `TlsCryptoProviderMissing`).
 - **axum, tokio and utoipa** (checked 2026-11-19): `axum` 0.8.9 serves
   `tokio::net::UnixListener` via `Listener` (`src/serve/listener.rs:46-63`),
   allowing peer rejection at accept using `tokio` 1.54.1

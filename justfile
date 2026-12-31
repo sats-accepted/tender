@@ -3,13 +3,34 @@ default:
 
 # Run all checks: the full hermetic validation and merge gate
 check:
-    @just check-headers
-    @just check-hygiene
-    @just check-core-graph
-    @just check-lightning-features
+    @just parallel check-headers check-hygiene check-core-graph check-lightning-features audit check-docs
     nix flake check
-    @just audit
-    @just check-docs
+
+# Run the recipes at once, then print each one's output in order; exits with the first failure's status
+[private]
+[positional-arguments]
+parallel +recipes:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    logs=$(mktemp -d)
+    # Background jobs ignore Ctrl-C, so they are waited for before their logs are removed.
+    trap 'wait; rm -rf "$logs"' EXIT
+    pids=()
+    for recipe in "$@"; do
+        just "$recipe" > "$logs/$recipe" 2>&1 &
+        pids+=($!)
+    done
+    status=0 failed=() i=0
+    for recipe in "$@"; do
+        code=0
+        wait "${pids[i++]}" || code=$?
+        cat "$logs/$recipe" >&2
+        [ "$code" -eq 0 ] && continue
+        failed+=("$recipe")
+        [ "$status" -ne 0 ] || status=$code
+    done
+    [ "$status" -eq 0 ] || echo "failed: ${failed[*]}" >&2
+    exit "$status"
 
 # Fast local commit gate, run by the pre-commit hook (saves `nix flake check` for `just check`)
 pre-commit:

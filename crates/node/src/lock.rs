@@ -58,8 +58,19 @@ pub enum LockError {
 #[derive(Debug)]
 pub(crate) struct Locked {
     pub(crate) dir: NetworkDir,
-    /// The lock lasts as long as this is open.
-    pub(crate) file: File,
+    /// The lock lasts until this is dropped (or forgotten to hold it for the process lifetime).
+    pub(crate) file: LockFile,
+}
+
+/// Holds `wallet.lock` open and releases `flock(2)` explicitly on drop so a parallel `fork(2)`
+/// cannot keep the open file description locked past drop while waiting to `exec(2)`.
+#[derive(Debug)]
+pub(crate) struct LockFile(File);
+
+impl Drop for LockFile {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
 }
 
 /// Refuses `path` unless it is UTF-8.
@@ -109,6 +120,40 @@ pub(crate) fn locked(data_dir: &NetworkDir) -> Result<Locked, LockError> {
     match file.try_lock() {
         Err(TryLockError::Error(source)) => Err(LockError::Lock { path, source }),
         Err(TryLockError::WouldBlock) => Err(LockError::InUse { path }),
-        Ok(()) => Ok(Locked { dir, file }),
+        Ok(()) => Ok(Locked {
+            dir,
+            file: LockFile(file),
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use crate::{DataDir, Network};
+
+    use super::*;
+
+    #[test]
+    fn dropping_a_lock_releases_it_even_while_a_duplicate_fd_is_open() {
+        let root = std::env::temp_dir().join(format!(
+            "tender-lock-dup-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let data_dir: DataDir = root.display().to_string().parse().unwrap();
+        let dir = data_dir.network_dir(Network::Regtest);
+
+        let held = locked(&dir).unwrap();
+        let duplicate = held.file.0.try_clone().unwrap();
+        drop(held);
+
+        let reacquired = locked(&dir);
+        drop(duplicate);
+        let _ = fs::remove_dir_all(PathBuf::from(data_dir.as_ref()));
+
+        assert!(reacquired.is_ok(), "{reacquired:?}");
     }
 }

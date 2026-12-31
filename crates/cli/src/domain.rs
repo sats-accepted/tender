@@ -31,6 +31,8 @@ pub enum InvalidResponse {
     ActivityFailureNotFailed { id: ActivityId },
     #[error("an entry's id is not an activity id")]
     ActivityId(#[source] ActivityIdError),
+    #[error("{field} is {amount}, not a whole number of satoshis")]
+    AmountNotWholeSats { field: &'static str, amount: Msat },
     #[error("channel close {id} carries {field}, which its closing type and state rule out")]
     CloseFieldRuledOut { id: ActivityId, field: &'static str },
     #[error("close_needs_coins.{field} is {amount}, not a whole number of satoshis")]
@@ -1480,6 +1482,91 @@ impl TryFrom<wire::CloseChannelResponse> for CloseAccepted {
             channel_id: Hex32::read("channel_id", accepted.channel_id)?,
             counterparty: accepted.counterparty,
             requested_mode: accepted.requested_mode.into(),
+        })
+    }
+}
+
+/// What a recovery from the seed found and did.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Recovery {
+    pub new_sweeps: Vec<Sweep>,
+    pub pending_sweeps: Vec<Sweep>,
+    pub previewed_sweeps: Vec<SweepPreview>,
+    pub skipped_uneconomic_outputs: u32,
+    pub unconfirmed_outputs_count: u32,
+    pub unconfirmed: Sat,
+}
+
+/// A sweep transaction the daemon handed to its chain source.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Sweep {
+    pub txid: Hex32,
+    pub swept: Sat,
+    pub fee: Sat,
+}
+
+/// A sweep a dry run would make.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SweepPreview {
+    pub inputs: u32,
+    pub swept: Sat,
+    pub fee: Sat,
+}
+
+fn whole_sats(field: &'static str, amount: MsatString) -> Result<Sat, InvalidResponse> {
+    let amount = amount.0;
+    if amount.0.is_multiple_of(1_000) {
+        Ok(Sat(amount.0 / 1_000))
+    } else {
+        Err(InvalidResponse::AmountNotWholeSats { field, amount })
+    }
+}
+
+impl TryFrom<wire::RecoverSweep> for Sweep {
+    type Error = InvalidResponse;
+
+    fn try_from(sweep: wire::RecoverSweep) -> Result<Self, Self::Error> {
+        Ok(Self {
+            txid: Hex32::read("txid", sweep.txid)?,
+            swept: whole_sats("swept_msat", sweep.swept_msat)?,
+            fee: whole_sats("fee_msat", sweep.fee_msat)?,
+        })
+    }
+}
+
+impl TryFrom<wire::RecoverPreview> for SweepPreview {
+    type Error = InvalidResponse;
+
+    fn try_from(preview: wire::RecoverPreview) -> Result<Self, Self::Error> {
+        Ok(Self {
+            inputs: preview.inputs,
+            swept: whole_sats("swept_msat", preview.swept_msat)?,
+            fee: whole_sats("fee_msat", preview.fee_msat)?,
+        })
+    }
+}
+
+impl TryFrom<wire::RecoverResponse> for Recovery {
+    type Error = InvalidResponse;
+
+    fn try_from(found: wire::RecoverResponse) -> Result<Self, Self::Error> {
+        let sweeps = |sweeps: Vec<wire::RecoverSweep>| {
+            sweeps
+                .into_iter()
+                .map(Sweep::try_from)
+                .collect::<Result<Vec<_>, _>>()
+        };
+        Ok(Self {
+            new_sweeps: sweeps(found.new_sweeps)?,
+            pending_sweeps: sweeps(found.pending_sweeps)?,
+            previewed_sweeps: found
+                .previewed_sweeps
+                .into_iter()
+                .map(SweepPreview::try_from)
+                .collect::<Result<Vec<_>, _>>()?,
+            skipped_uneconomic_outputs: found.skipped_uneconomic_outputs,
+            unconfirmed_outputs_count: found.unconfirmed_outputs_count,
+            unconfirmed: whole_sats("unconfirmed_msat", found.unconfirmed_msat)?,
         })
     }
 }
@@ -3286,5 +3373,41 @@ mod tests {
                 amount: Msat(546_001),
             })
         );
+    }
+
+    #[test]
+    fn a_recovery_response_validates_txids_and_whole_satoshis() {
+        let txid = "ab".repeat(32);
+        let parse = |body: &str| {
+            let raw: wire::RecoverResponse = serde_json::from_str(body).unwrap();
+            Recovery::try_from(raw)
+        };
+        let valid = parse(&format!(
+            r#"{{"scanned_scripts":2000,"outputs_found":2,"new_sweeps":[{{"txid":"{txid}","swept_msat":"49000000","fee_msat":"1000000"}}],"pending_sweeps":[],"previewed_sweeps":[{{"inputs":1,"swept_msat":"49000000","fee_msat":"1000000"}}],"skipped_uneconomic_outputs":0,"unconfirmed_outputs_count":1,"unconfirmed_msat":"5000000"}}"#
+        ))
+        .unwrap();
+        assert_eq!(valid.new_sweeps.len(), 1);
+        assert_eq!(valid.new_sweeps[0].swept, Sat(49_000));
+        assert_eq!(valid.new_sweeps[0].fee, Sat(1_000));
+        assert_eq!(valid.previewed_sweeps[0].inputs, 1);
+        assert_eq!(valid.unconfirmed_outputs_count, 1);
+        assert_eq!(valid.unconfirmed, Sat(5_000));
+
+        assert_eq!(
+            parse(&format!(
+                r#"{{"scanned_scripts":2000,"outputs_found":1,"new_sweeps":[{{"txid":"{txid}","swept_msat":"49000001","fee_msat":"1000000"}}],"pending_sweeps":[],"previewed_sweeps":[],"skipped_uneconomic_outputs":0,"unconfirmed_outputs_count":0,"unconfirmed_msat":"0"}}"#
+            )),
+            Err(InvalidResponse::AmountNotWholeSats {
+                field: "swept_msat",
+                amount: Msat(49_000_001),
+            })
+        );
+
+        assert!(matches!(
+            parse(
+                r#"{"scanned_scripts":2000,"outputs_found":1,"new_sweeps":[{"txid":"not-a-txid","swept_msat":"49000000","fee_msat":"1000000"}],"pending_sweeps":[],"previewed_sweeps":[],"skipped_uneconomic_outputs":0,"unconfirmed_outputs_count":0,"unconfirmed_msat":"0"}"#
+            ),
+            Err(InvalidResponse::NotHex32 { field: "txid", .. })
+        ));
     }
 }

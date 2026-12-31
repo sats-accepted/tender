@@ -25,11 +25,13 @@ use tender_core::fee_rate::SatPerKvb;
 use tender_core::onchain_send::FeeSelection;
 use tokio::net::UnixStream;
 
+use tender_core::fee_rate::SatPerVb;
+
 use crate::domain::{
     ActivityPage, Address, Balance, Channel, CloseAccepted, CloseMode, Cursor, EventError, Hex32,
     InvalidResponse, Invoice, InvoicePage, InvoiceRequest, Made, Node, OnchainAmount,
     OnchainPayment, OnchainPaymentRequest, OnchainSendId, Payment, PaymentHash, PaymentRequest,
-    StreamEvent, parse_event,
+    Recovery, StreamEvent, parse_event,
 };
 
 /// RFC 9457 Problem Details as the CLI formats one, with the answer's `Location`.
@@ -496,6 +498,21 @@ impl Client {
         let answer: Answer<wire::CloseChannelResponse> = self.post_wire(&path, &request).await?;
         CloseAccepted::try_from(answer.resource)
             .map_err(|source| invalid(Method::POST, &path, source))
+    }
+
+    /// Asks the daemon to sweep the outputs of force-closed channels from the seed.
+    pub async fn recover(
+        &self,
+        fee_rate: Option<SatPerVb>,
+        dry_run: bool,
+    ) -> Result<Recovery, ClientError> {
+        let path = "/recover";
+        let request = wire::RecoverRequest {
+            fee_rate_sat_per_vb: fee_rate.map(SatPerVb::get),
+            dry_run,
+        };
+        let answer: Answer<wire::RecoverResponse> = self.post_wire(path, &request).await?;
+        Recovery::try_from(answer.resource).map_err(|source| invalid(Method::POST, path, source))
     }
 
     pub async fn activity(&self, cursor: Option<&Cursor>) -> Result<ActivityPage, ClientError> {

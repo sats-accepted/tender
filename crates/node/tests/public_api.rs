@@ -9,32 +9,34 @@ use tender_node::{
     ActivityEntryError, ActivityId, ActivityIdError, ActivityKind, ActivityPage, ActivityPageEntry,
     ActivityPageError, ActivityPageNext, ActivityStatus, ActivityStoreError, ActivityTagField,
     ArithmeticOp, Balance, BalanceReport, BarkAddress, Bolt11Invoice, BuildError, BumpOnchainError,
-    BumpOnchainReason, CashuRequest, Channel, ChannelId, CheckpointSummary, CloseAccepted,
-    CloseActivityStatus, CloseChannelError, CloseError, CloseFundingNeeded, CloseMode, ClosingType,
-    CorruptMetaError, CorruptRowError, CreationError, Currency, CursorError, DEFAULT_EXPIRY_SECS,
-    DecodeError, DepositConfirmation, Destination, DuplicateSend, EntropyError, ErrorKind,
-    EsploraLimits, EsploraSyncConcurrency, EsploraUrl, ExactAmount, FINALIZATION_DEPTH, FailStop,
-    FailStopCause, FailStopOperation, FailStopRecord, FailedBack, FeePriority, FeeRate,
-    FeeSelection, Found, HeldCoin, HeldPart, InvalidCursorCause, Invoice, InvoiceCurrency,
-    InvoiceCursor, InvoiceEnd, InvoiceEntry, InvoiceEntryError, InvoiceError, InvoicePage,
-    InvoiceState, InvoicesError, LeftOut, LightningSyncInterval, LnSendActivityStatus, LockReport,
-    LockReportError, LogFilePath, LogLevel, LogSink, LostLockRecord, Lsp, MAX_UNATTRIBUTED_ENTRIES,
-    Malformed, MaxActivityEntries, MaxActivityEntriesTooLow, MaxCloseFeeRate, MaxLiquidityFee,
-    MaxOnchainSendFeeRate, MaxRoutingFee, MaxSpliceInFeeRate, MaxSpliceInFeeShare, Method,
-    Mnemonic, Msat, NamedRate, Network, NetworkGraphCapacity, NodeEntropy, NodeError,
-    NotExactAmount, NotFailedBack, NotMsat, NotNetwork, NotSendFailure, OnchainActivityStatus,
-    OnchainAmount, OnchainFeeEstimates, OnchainPayee, OnchainPayment, OnchainPreflight,
-    OnchainRefused, OnchainSendActivityStatus, OnchainSendError, OnchainSendFailure, OnchainSendId,
-    OnchainSendReason, OnchainSendSource, OnchainSendState, OnchainSyncInterval,
-    OnchainTierPreflight, OnchainTierQuote, PRUNE_BATCH, PageNext, Paid, ParseInvoiceError,
-    ParseOrSemanticError, ParserContract, PayError, Payable, Payment, PaymentHash, PaymentId,
-    PaymentSizes, PendingPart, Ppm, Priced, PublicKey, QuoteRefusal, RateRefused, Receivable,
-    ReceiveError, RecordDecodeError, Refusal, ResolvedRate, RetrySet, RgsTimeout, RgsUrl, Sat,
-    SatPerKvb, SatPerVb, ScanError, SendEnd, SendFailure, SendState, Settings, SignedMsat,
-    SignedSend, SignedSplice, SocketAddress, SocketAddressParseError, SpliceInActivityStatus,
-    SpliceInError, SpliceInFailure, StartError, StuckSendAfter, TierQuoteOutcome, ToSelfDelay,
-    TxPrevoutBudget, UnattributedId, Unlocks, UserSpliceId, VssStoreId, VssStoreIdError, Wallet,
-    WalletEvent, WalletSyncTimes, address_qr, bip39, bitcoin, destination, ldk_network, receive_qr,
+    BumpOnchainReason, CashuRequest, ChainQuery, ChainRequestError, Channel, ChannelId,
+    CheckpointSummary, CloseAccepted, CloseActivityStatus, CloseChannelError, CloseError,
+    CloseFundingNeeded, CloseMode, ClosingType, CorruptMetaError, CorruptRowError, CreationError,
+    Currency, CursorError, DEFAULT_EXPIRY_SECS, DecodeError, DepositConfirmation, Destination,
+    DuplicateSend, EntropyError, ErrorKind, EsploraLimits, EsploraSyncConcurrency, EsploraUrl,
+    ExactAmount, FINALIZATION_DEPTH, FailStop, FailStopCause, FailStopOperation, FailStopRecord,
+    FailedBack, FeePriority, FeeRate, FeeSelection, Found, HeldCoin, HeldPart, InvalidCursorCause,
+    Invoice, InvoiceCurrency, InvoiceCursor, InvoiceEnd, InvoiceEntry, InvoiceEntryError,
+    InvoiceError, InvoicePage, InvoiceState, InvoicesError, LeftOut, LightningSyncInterval,
+    LnSendActivityStatus, LockReport, LockReportError, LogFilePath, LogLevel, LogSink,
+    LostLockRecord, Lsp, MAX_UNATTRIBUTED_ENTRIES, Malformed, MaxActivityEntries,
+    MaxActivityEntriesTooLow, MaxCloseFeeRate, MaxLiquidityFee, MaxOnchainSendFeeRate,
+    MaxRoutingFee, MaxSpliceInFeeRate, MaxSpliceInFeeShare, Method, Mnemonic, Msat, NamedRate,
+    Network, NetworkGraphCapacity, NodeEntropy, NodeError, NotExactAmount, NotFailedBack, NotMsat,
+    NotNetwork, NotSendFailure, OnchainActivityStatus, OnchainAmount, OnchainFeeEstimates,
+    OnchainPayee, OnchainPayment, OnchainPreflight, OnchainRefused, OnchainSendActivityStatus,
+    OnchainSendError, OnchainSendFailure, OnchainSendId, OnchainSendReason, OnchainSendSource,
+    OnchainSendState, OnchainSyncInterval, OnchainTierPreflight, OnchainTierQuote, PRUNE_BATCH,
+    PageNext, Paid, ParseInvoiceError, ParseOrSemanticError, ParserContract, PayError, Payable,
+    Payment, PaymentHash, PaymentId, PaymentSizes, PendingPart, Ppm, PreviewedRecoverySweep,
+    Priced, PublicKey, QuoteRefusal, RateRefused, Receivable, ReceiveError, RecordAccess,
+    RecordDecodeError, RecoverError, RecoveredSweep, Refusal, ResolvedRate, RetrySet, RgsTimeout,
+    RgsUrl, Sat, SatPerKvb, SatPerVb, ScanError, SendEnd, SendFailure, SendState, Settings,
+    SignedMsat, SignedSend, SignedSplice, SocketAddress, SocketAddressParseError,
+    SpliceInActivityStatus, SpliceInError, SpliceInFailure, StartError, StaticRemoteRecoveryReport,
+    StuckSendAfter, TierQuoteOutcome, ToSelfDelay, TxPrevoutBudget, UnattributedId, Unlocks,
+    UserSpliceId, VssStoreId, VssStoreIdError, Wallet, WalletEvent, WalletSyncTimes, address_qr,
+    bip39, bitcoin, destination, ldk_network, receive_qr,
 };
 
 #[cfg(feature = "storage-vss")]
@@ -653,6 +655,71 @@ fn settings_and_public_api_types_are_accessible_from_tender_node_alone() {
             &RecordDecodeError,
             &EntropyError,
         ) -> (ChannelId, ErrorKind);
+}
+
+/// The recovery's report and errors, named from `tender_node` alone.
+#[expect(dead_code, reason = "naming the signature is the check")]
+async fn recovery_api(
+    wallet: &Wallet,
+    fee_rate: Option<SatPerVb>,
+) -> Result<
+    (
+        Vec<RecoveredSweep>,
+        Vec<PreviewedRecoverySweep>,
+        Option<Msat>,
+    ),
+    RecoverError,
+> {
+    let report: StaticRemoteRecoveryReport =
+        wallet.recover_static_remote_outputs(fee_rate, true).await?;
+    Ok((
+        report.new_sweeps,
+        report.previewed_sweeps,
+        Some(report.unconfirmed),
+    ))
+}
+
+fn recovery_causes(error: &RecoverError) -> Option<&ChainRequestError> {
+    match error {
+        RecoverError::BroadcastAmbiguous { source, .. }
+        | RecoverError::BroadcastFailed { source, .. }
+        | RecoverError::ChainQuery { source, .. } => Some(source),
+        RecoverError::ChainSourceNotSupported
+        | RecoverError::Client(_)
+        | RecoverError::CorruptRecord { .. }
+        | RecoverError::Destination(_)
+        | RecoverError::FailStopped(_)
+        | RecoverError::FeeRateBelowFloor { .. }
+        | RecoverError::FeeRateOverLimit { .. }
+        | RecoverError::Node(_)
+        | RecoverError::OutpointNotSupported { .. }
+        | RecoverError::ScanTimeout { .. }
+        | RecoverError::Shutdown(_)
+        | RecoverError::Signing { .. }
+        | RecoverError::Store { .. }
+        | RecoverError::WalletRecord { .. } => None,
+    }
+}
+
+#[test]
+fn a_recovery_error_is_usable_from_tender_node_alone() {
+    let query = ChainQuery::SweepStatus {
+        txid: "ab".repeat(32).parse().unwrap(),
+    };
+    let error = RecoverError::ChainQuery {
+        query,
+        attempts: 8,
+        source: ChainRequestError::TimedOut {
+            waited: Duration::from_secs(10),
+        },
+    };
+    assert!(recovery_causes(&error).is_some());
+    assert_eq!(error.kind(), ErrorKind::Transient);
+    let store = RecoverError::Store {
+        access: RecordAccess::Write,
+        source: bitcoin::io::Error::from(bitcoin::io::ErrorKind::Other),
+    };
+    assert_eq!(store.kind(), ErrorKind::Internal);
 }
 
 fn close_channel_api<'a>(

@@ -65,9 +65,9 @@ three LDK changes before it backs anything up.
 outpoint and the channel's keys id, so a restored node can ask the peer to
 force-close and sign for its output. The wallet has one peer, named in its
 configuration, and the output's key is one of a fixed set from the seed
-(External evidence). The seed lacks only the keys id that LDK signs with
-today. An API that signs by the static key's index makes the keys id unneeded
-(Open questions). An SCB would be a second backup that the user keeps current
+(External evidence). The seed lacks only the keys id, and signing by the
+static key's index makes it unneeded (Recovering force-closed channels from
+the seed). An SCB would be a second backup that the user keeps current
 at every channel open, and it would give only what that API gives from the
 seed alone.
 
@@ -194,10 +194,8 @@ state was lost:
   one whose commitment numbers are 0, and BOLT 2 has the LSP fail the channel
   and broadcast its latest commitment (External evidence). The wallet's balance
   in that commitment pays the `to_remote` output, a P2WPKH to one of the 1000
-  static payment keys. The restored node does not watch those scripts, so
-  recovering the balance needs a scan and a sweep that the node does not have
-  (Open questions). This is inference from the code. It is not yet run on the
-  harness.
+  static payment keys. The restored node does not watch those scripts, so the
+  balance comes back when the user asks for a recovery (below).
 - **HTLCs pending at the loss.** Claiming an HTLC output needs the channel's
   HTLC key, which the mnemonic does not give, so the wallet cannot claim one.
   An incoming HTLC returns to the LSP at its expiry (inference).
@@ -230,12 +228,51 @@ restore. Clients must not reuse prior `id`s after store loss without
 independent confirmation, since absence on chain cannot exclude a signed or
 in-flight payment (spec 03, Failure modes).
 
+### Recovering force-closed channels from the seed
+
+`Wallet::recover_static_remote_outputs`, `POST /recover` and `tender recover`
+(spec 01) look for the `to_remote` outputs of channels the LSP has
+force-closed and sweep them into the on-chain wallet. They need no channel
+state. A channel still open has no such output.
+
+- **Only on request.** No start and no restore runs it. One call looks up
+  2,000 scripts on the Esplora server, the P2WPKH and the keyed-anchor script
+  of each of the 1000 keys, and can take ten minutes on a rate-limited server.
+  Calls run one after another.
+- **What is left alone.** The script of every channel monitor the node holds,
+  and every output its output sweeper tracks. LDK sweeps those itself.
+- **One confirmation.** An unconfirmed output is counted and its amount
+  reported, and a later call sweeps it.
+- **Fee.** Without a named rate the sweep pays the node's channel-funding
+  estimate, and the whole call is refused, a dry run included, if the estimate
+  is over the on-chain send limit (spec 03, Fee rate). A named rate is bid as
+  it is, over the limit included, as for a send; `1 sat/vB` is raised to LDK's
+  253 sat/kWu signing floor, and any rate below that floor is refused. An
+  output worth less than the fee to spend it is left and counted.
+- **Dry run.** Reports newly discovered outputs that would be swept alongside
+  existing pending sweeps. Signs, writes and broadcasts nothing.
+- **A sweep is stored before it is broadcast**, in the node's store (spec 00,
+  External evidence). Until it confirms, each later call makes a best-effort
+  rebroadcast (ignoring chain-source refusals such as already-in-mempool). A
+  later call with a named rate that BIP 125 allows replaces it instead. A new
+  sweep or replacement the chain source refuses is dropped from the record.
+- **A stop.** A sweep goes on if its caller goes away. `Wallet::stop` waits for
+  it as for the other writes it tracks, at most 10 s (spec 01, Processes).
+- **Balance.** A broadcast sweep is a payment to the on-chain wallet and counts
+  as one (spec 03).
+
 ## Failure modes
 
 | Failure | What the user sees | Who holds the funds |
 |---|---|---|
-| The data dir is lost, the mnemonic written down | A restore and a start bring back the node key and the on-chain wallet; the LSP force-closes the channel when the wallet connects | On-chain funds: the wallet's. The channel balance: the wallet's once the commitment confirms, but unswept until the wallet can scan for its `to_remote` output (Open questions). HTLCs pending at the loss: not the wallet's |
+| The data dir is lost, the mnemonic written down | A restore and a start bring back the node key and the on-chain wallet; the LSP force-closes the channel when the wallet connects | On-chain funds: the wallet's. The channel balance: the wallet's once the commitment confirms, and swept when the user runs a recovery. HTLCs pending at the loss: not the wallet's |
 | The data dir is lost, the LSP broadcasts a revoked commitment that pays it more | Nothing the wallet can act on: the revocation secrets were in the store | The LSP's, for what the revoked state gave it. The bogus `channel_reestablish` tells the LSP the wallet lost its state, so this is trust the wallet places in it |
+| A recovery before the LSP's commitment confirms | It reports the unconfirmed output and sweeps nothing; run it again after one block | The wallet's |
+| A recovery cannot read the chain source, or does not finish in ten minutes | An error; nothing broadcast | Unaffected; run it again |
+| The chain source gives no clear answer to a sweep's broadcast | An error naming the sweep; it is on record, and the next recovery sends it again | The wallet's: the sweep pays its own on-chain wallet, and unswept outputs stay on the seed's scripts |
+| The chain source refuses a new sweep or replacement | An error naming the sweep, which is dropped from the record | The wallet's, unswept; run it again |
+| A recovery's sweep does not confirm at its rate | Each recovery lists it as waiting; one with a higher named rate replaces it | The wallet's |
+| A channel the node holds pays the same static key as a lost one, one chance in 1000 for each pair | The recovery does not find the lost channel's output while the monitor of the held channel is kept | The wallet's, unswept until that monitor is gone |
 | The data dir is lost and the LSP never comes back | The on-chain funds return; the channel stays open on chain | On-chain funds: the wallet's. The channel balance: no one's, until the LSP's key or the lost state turns up |
 | The mnemonic is lost, the data dir kept | Nothing until the data dir goes too; show-seed prints the phrase again | The wallet's |
 | `mnemonic` is not a valid phrase | The start refuses, naming the file and what is wrong with it | Unaffected; the node does not start |
@@ -457,13 +494,6 @@ Checked 2026-11-23 at `d7e7a2e`.
 
 ## Open questions
 
-- **Sweeping the `to_remote` output after a restore.** LDK lists the scripts
-  but signs for one only with the channel's keys id, which the state held, and
-  LDK Node neither watches the scripts nor exposes the `KeysManager` (External
-  evidence). This is settled by an LDK API, upstream, that signs for a static
-  payment script by its index, and an LDK Node call that scans for the 2000
-  scripts and sweeps what it finds to the on-chain wallet. Re-deriving
-  `m/8'/i'` in the wallet would copy LDK's private derivation, and is rejected.
 - **A copy of the channel state.** Recovery is whole only with the node's
   store. One candidate is LDK Node's VSS store: alpha, remote-only, on a server
   that sees ciphertext and its timing. A host that serves a stale version gets
@@ -473,10 +503,6 @@ Checked 2026-11-23 at `d7e7a2e`.
   settles VSS leasing and spec 06 documents the stateless rollback limit and
   opt-in `FreshnessCell`. Choosing between VSS and peer storage for mainnet
   backups waits on mainnet readiness.
-- **The restored wallet's force-close on the harness.** The chain from a
-  restore to the LSP's force-close and a `to_remote` output at a static script
-  is read from code, not run. This is settled by an e2e scenario that restores
-  a funded wallet into an empty data dir.
 - **Encryption at rest.** The mnemonic is to be encrypted at rest. The open
   part is where the key comes from for an unattended start: a passphrase typed
   at every start, or a credential that the service manager holds for the

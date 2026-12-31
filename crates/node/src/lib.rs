@@ -21,6 +21,7 @@ mod mnemonic;
 mod onchain_sends;
 mod pay;
 mod receive;
+mod recover;
 mod settings;
 mod slot;
 mod splice_in;
@@ -87,8 +88,8 @@ pub use ldk_node::lightning_invoice::{
 pub use ldk_node::lightning_types::payment::PaymentHash;
 pub use ldk_node::logger::LogLevel;
 pub use ldk_node::{
-    BuildError, CloseChannelError, FailStop, FailStopCause, FailStopOperation, FailStopRecord,
-    NodeError, bip39, bitcoin, io,
+    BuildError, ChainQuery, CloseChannelError, FailStop, FailStopCause, FailStopOperation,
+    FailStopRecord, NodeError, bip39, bitcoin, io,
 };
 use ldk_node::{Builder, ChannelDetails, CloseBumpConfig, Node};
 pub use lock::LockError;
@@ -106,6 +107,10 @@ pub use pay::{
     PreflightHeadroom, Reason, RoutingFeeError, RoutingFeeEstimate, SendPreflight, SendState,
 };
 pub use receive::{Receivable, ReceiveError};
+pub use recover::{
+    ChainRequestError, PreviewedRecoverySweep, RecordAccess, RecoverError, RecoveredSweep,
+    StaticRemoteRecoveryReport,
+};
 pub use settings::{
     DataDir, EsploraLimits, EsploraSyncConcurrency, EsploraUrl, LightningSyncInterval, LogFilePath,
     LogSink, Lsp, NetworkDir, NetworkGraphCapacity, OnchainSyncInterval, RgsTimeout, RgsUrl,
@@ -1332,8 +1337,8 @@ impl Wallet {
 
     /// Ends the event loop, and waits until it has, then stops the node, then waits up to 10 s for
     /// the writes that calls already made left running: a receive's buy and record, a send or bump
-    /// on chain, and the removal of an earlier send's failure. When started on a local data dir,
-    /// that directory stays locked until the process ends.
+    /// on chain, a recovery sweep, and the removal of an earlier send's failure. When started on a
+    /// local data dir, that directory stays locked until the process ends.
     ///
     /// Once the node has fail-stopped it answers [`StopError::Node`] with `NotRunning` without
     /// waiting: the node's own stop runs on, detached, and nothing reports when it ends, so a

@@ -392,6 +392,60 @@ pub struct CloseChannelResponse {
     pub requested_mode: CloseMode,
 }
 
+/// A sweep of the static `to_remote` outputs of force-closed channels, from the seed (spec 01,
+/// The API; spec 02).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct RecoverRequest {
+    /// At least 1 sat/vB; if left out, the node's estimate, held to the on-chain send limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fee_rate_sat_per_vb: Option<u64>,
+    /// True to preview: nothing is signed or broadcast.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// A sweep transaction handed to the chain source.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct RecoverSweep {
+    pub txid: String,
+    /// What it pays the on-chain wallet, after the fee.
+    pub swept_msat: MsatString,
+    pub fee_msat: MsatString,
+}
+
+/// A sweep a dry run would make.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct RecoverPreview {
+    pub inputs: u32,
+    /// What it would pay the on-chain wallet, after the fee.
+    pub swept_msat: MsatString,
+    pub fee_msat: MsatString,
+}
+
+/// What a recovery found and did.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct RecoverResponse {
+    pub scanned_scripts: u32,
+    /// Unspent outputs found, confirmed or not.
+    pub outputs_found: u32,
+    /// Broadcast by this request, replacements of earlier sweeps included.
+    pub new_sweeps: Vec<RecoverSweep>,
+    /// Sweeps of earlier requests which have not confirmed.
+    pub pending_sweeps: Vec<RecoverSweep>,
+    /// Empty unless the request was a dry run.
+    pub previewed_sweeps: Vec<RecoverPreview>,
+    /// Confirmed outputs worth less than the fee to spend them.
+    pub skipped_uneconomic_outputs: u32,
+    /// Outputs a later request can sweep, once they have one confirmation.
+    pub unconfirmed_outputs_count: u32,
+    pub unconfirmed_msat: MsatString,
+}
+
 /// The wallet's channels.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]

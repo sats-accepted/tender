@@ -251,7 +251,7 @@ footer {
 <header>
 <h1>Tender, explained</h1>
 <p class="lede">Self-custodial Lightning for merchants with one channel to the LSP, one spendable balance, and zero channel management. This page is a visual map; the <a href="../specs/00-overview.md">specs</a> hold the full rules and external evidence.</p>
-<p class="stamp">Checked against the code at <code class="commit" id="checked-against">01c9834</code>. See <a href="../README.md">README.md</a> to build and run the local regtest stack.</p>
+<p class="stamp">Checked against the code at <code class="commit" id="checked-against">bd3bb09</code>. See <a href="../README.md">README.md</a> to build and run the local regtest stack.</p>
 </header>
 
 <nav aria-label="Contents">
@@ -355,7 +355,7 @@ footer {
 <path d="M494,200 L520,200 L520,235 L538,235" class="edge-muted" marker-end="url(#ar-mu)"/>
 <path d="M494,216 L520,216 L520,311 L538,311" class="edge-muted dashed" marker-end="url(#ar-mu)"/>
 </svg>
-<figcaption>All decisions live in <code>tender-core</code> or <code>tender-node</code>. Wire DTOs stay inside <code>crates/api</code> and the HTTP boundary; no daemon listener opens a TCP port.</figcaption>
+<figcaption>All decisions live in <code>tender-core</code> or <code>tender-node</code>. Wire DTOs stay inside <code>crates/api</code> and the HTTP boundary; no daemon listener opens a TCP port. The wallet accepts an inbound channel only from the LSP and only with zero-fee commitments.</figcaption>
 </figure>
 
 <p class="refs">Specs: <a href="../specs/00-overview.md#behaviour">spec 00, Behaviour</a>, <a href="../specs/01-surfaces.md#processes">spec 01, Processes</a>, <a href="../specs/02-keys.md#behaviour">spec 02, Keys</a>.</p>
@@ -716,6 +716,7 @@ footer {
 <div class="outcome"><strong>Funds &amp; recovery:</strong> Funds remain self-custodial. After an LSP force-close, funds are flagged <code>uncounted</code> until the commitment is 6 blocks deep, then pending as <code>closing</code> while <code>OutputSweeper</code> sweeps them (and <code>uncounted</code> again until the sweep confirms in the on-chain wallet). After the wallet's own close confirms, its output is <code>closing</code> with an unlock height.</div>
 <p>The wallet's own close and claims pay at most 25 sat/vB (<code>--max-close-fee-rate-sat-per-vb</code>). Nobody can refuse these fees and try later, so the wallet pays the limit when the estimate is higher. Claimed inbound payments can raise the limit, up to their share of the value and 4 times the estimate. <code>--no-close-fee-above-limit</code> turns that exception off, and payments can then expire to the LSP. While a claim needs them, confirmed coins stay on chain. With a usable channel, they show as <code>waiting</code>.</p>
 <p>You can also close the channel yourself with <code>tender close</code>. A cooperative close needs the LSP connected and pays the wallet's output straight to the on-chain wallet, with the closing fee paid by the LSP. <code>--force --yes</code> closes without the LSP and timelocks the funds. While a close or claim waits for confirmed coins to pay its fee, <code>tender balance</code> says how much to deposit. See <a href="../specs/03-balance.md#closing-the-channel">spec 03, Closing the channel</a>.</p>
+<p>A wallet restored from its words has no channel state, so it does not see the output the LSP's force-close pays it. Once that close confirms, <code>tender recover</code> looks up the seed's static <code>to_remote</code> scripts and sweeps what it finds into the on-chain wallet (<code>--dry-run</code> only reports). A channel the LSP has not closed has nothing to sweep. See <a href="../specs/02-keys.md#recovering-force-closed-channels-from-the-seed">spec 02, Recovering force-closed channels from the seed</a>.</p>
 <p class="refs">Specs &amp; code: <a href="../specs/00-overview.md#channel-type-zero-fee-commitments">spec 00, Zero-fee commitments</a>, <a href="../specs/03-balance.md#the-balance">spec 03, The balance</a>, <a href="../crates/core/src/balance.rs"><code>core/balance.rs</code></a>, <a href="../crates/core/src/activity.rs"><code>core/activity.rs</code></a>.</p>
 
 <h3 id="fail-storage">3. Storage write failure: fail-stop before continuing blindly</h3>
@@ -894,7 +895,7 @@ footer {
 <tbody>
 <tr><td><a href="../specs/00-overview.md"><code>specs/00-overview.md</code></a></td><td>One channel, one balance, zero-conf trust table, fee limits, fork pins</td></tr>
 <tr><td><a href="../specs/01-surfaces.md"><code>specs/01-surfaces.md</code></a></td><td>Daemon processes, HTTP/SSE API, preflight routes, <code>tender web</code> security</td></tr>
-<tr><td><a href="../specs/02-keys.md"><code>specs/02-keys.md</code></a></td><td>BIP 39 mnemonic, key derivation, init/restore, seed-only recovery bounds</td></tr>
+<tr><td><a href="../specs/02-keys.md"><code>specs/02-keys.md</code></a></td><td>BIP 39 mnemonic, key derivation, init/restore, seed-only recovery</td></tr>
 <tr><td><a href="../specs/03-balance.md"><code>specs/03-balance.md</code></a></td><td>Deposits, auto splice-in, on-chain sends, RBF bump, balance, activity feed</td></tr>
 <tr><td><a href="../specs/04-store.md"><code>specs/04-store.md</code></a></td><td>SQLite WAL + FULL, schema versions, startup repair, host <code>KVStore</code> contract</td></tr>
 <tr><td><a href="../specs/05-vss-lease.md"><code>specs/05-vss-lease.md</code></a></td><td>Single-writer lease fencing for remote VSS stores</td></tr>

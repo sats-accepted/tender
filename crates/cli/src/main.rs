@@ -23,7 +23,7 @@ use domain::{
     Cursor, Failure, Forced, Funding, Hex32, Invoice, InvoiceItem, InvoicePage, InvoiceRequest,
     InvoiceState, ListedInvoice, OnchainAmount, OnchainPayment, OnchainPaymentRequest,
     OnchainPaymentState, OnchainSendId, Payment, PaymentHash, PaymentRequest, PaymentState,
-    StreamEvent,
+    Recovery, StreamEvent,
 };
 use tender_api::default_socket;
 use tender_api::time::rfc3339;
@@ -34,7 +34,7 @@ use tender_core::balance::{
 };
 use tender_core::closing::Unlocks;
 use tender_core::fee_limit::MaxRoutingFee;
-use tender_core::fee_rate::{FeePriority, SatPerKvb};
+use tender_core::fee_rate::{FeePriority, SatPerKvb, SatPerVb};
 use tender_core::invoice::Paid;
 use tender_core::network::Network;
 use tender_core::onchain_send::{FeeSelection, NamedRate};
@@ -197,6 +197,18 @@ enum Command {
         /// How long the invoice stays payable, in seconds [default: the daemon's]
         #[arg(long)]
         expiry_secs: Option<u32>,
+    },
+    /// Sweep the funds of channels the LSP force-closed, from the seed alone
+    ///
+    /// For a wallet restored from its seed. It can take several minutes.
+    Recover {
+        /// The fee rate to sweep at, over any limit; also replaces a pending sweep
+        /// [default: the node's estimate, within the on-chain send limit]
+        #[arg(long, value_name = "SAT_PER_VB")]
+        fee_rate: Option<SatPerVb>,
+        /// Print what a sweep would do, and broadcast nothing
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Serve a web page of the wallet on 127.0.0.1, printing its address and a code to enter there
     ///
@@ -1854,6 +1866,67 @@ fn described(channel: &Channel) -> String {
     )
 }
 
+async fn recover(
+    client: &Client,
+    fee_rate: Option<SatPerVb>,
+    dry_run: bool,
+) -> Result<(), Box<dyn Error>> {
+    let found = client.recover(fee_rate, dry_run).await?;
+    described_recovery(&found)
+        .into_iter()
+        .try_for_each(|line| print("the recovery", line))?;
+    Ok(())
+}
+
+/// A recovery's lines (spec 01, The CLI).
+fn described_recovery(found: &Recovery) -> Vec<String> {
+    let new = found
+        .new_sweeps
+        .iter()
+        .map(|sweep| format!("swept {} in {}, fee {}", sweep.swept, sweep.txid, sweep.fee));
+    let pending = found.pending_sweeps.iter().map(|sweep| {
+        format!(
+            "waiting to confirm: {} in {}, fee {}",
+            sweep.swept, sweep.txid, sweep.fee
+        )
+    });
+    let previewed = found.previewed_sweeps.iter().map(|preview| {
+        format!(
+            "preview, nothing broadcast: {} from {} output(s), fee {}",
+            preview.swept, preview.inputs, preview.fee
+        )
+    });
+    let unconfirmed = (found.unconfirmed_outputs_count > 0).then(|| {
+        format!(
+            "Found {} unconfirmed force-close output(s) ({}) waiting for 1 confirmation; re-run \
+             tender recover once confirmed.",
+            found.unconfirmed_outputs_count, found.unconfirmed
+        )
+    });
+    let skipped = (found.skipped_uneconomic_outputs > 0).then(|| {
+        format!(
+            "skipped {} output(s) worth less than the fee to spend them",
+            found.skipped_uneconomic_outputs
+        )
+    });
+    let lines: Vec<String> = new
+        .chain(pending)
+        .chain(previewed)
+        .chain(unconfirmed)
+        .chain(skipped)
+        .collect();
+    if lines.is_empty() {
+        vec![
+            "Nothing to recover. Recovery from the seed sweeps only channels the LSP has already \
+             force-closed; a channel still open needs its channel state, or wait for the LSP to \
+             force-close it."
+                .to_string(),
+        ]
+    } else {
+        lines
+    }
+}
+
 /// What `tender channels` prints: a line per channel, or one saying there are none.
 fn listed(channels: &[Channel]) -> Vec<String> {
     if channels.is_empty() {
@@ -2299,21 +2372,25 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
                 ),
             )?;
         }
-        Command::Web { port, allow_send } => {
-            let options = Options {
-                allow_send,
-                port,
-                socket,
-                assets: tender_web::ASSETS,
-            };
-            let terminal = Terminal {
-                stdin: io::BufReader::new(io::stdin()),
-                stdout: io::stdout(),
-                stderr: io::stderr(),
-            };
-            bridge::serve(options, terminal, stops()).await?;
-        }
+        Command::Recover { fee_rate, dry_run } => recover(&client, fee_rate, dry_run).await?,
+        Command::Web { port, allow_send } => serve_web(port, allow_send, socket).await?,
     }
+    Ok(())
+}
+
+async fn serve_web(port: Port, allow_send: bool, socket: PathBuf) -> Result<(), Box<dyn Error>> {
+    let options = Options {
+        allow_send,
+        port,
+        socket,
+        assets: tender_web::ASSETS,
+    };
+    let terminal = Terminal {
+        stdin: io::BufReader::new(io::stdin()),
+        stdout: io::stdout(),
+        stderr: io::stderr(),
+    };
+    bridge::serve(options, terminal, stops()).await?;
     Ok(())
 }
 
@@ -4086,5 +4163,88 @@ mod tests {
             "a close is waiting for your unconfirmed deposit of 546 sat to confirm before it \
              broadcasts"
         );
+    }
+
+    #[test]
+    fn recover_parses_its_flags() {
+        let parsed = |args: &[&str]| {
+            Cli::try_parse_from(["tender", "recover"].iter().chain(args)).map(|cli| cli.command)
+        };
+        assert!(matches!(
+            parsed(&[]),
+            Ok(Command::Recover {
+                fee_rate: None,
+                dry_run: false
+            })
+        ));
+        assert!(matches!(
+            parsed(&["--fee-rate", "7", "--dry-run"]),
+            Ok(Command::Recover {
+                fee_rate: Some(rate),
+                dry_run: true
+            }) if rate.get() == 7
+        ));
+        for refused in [["--fee-rate", "0"], ["--fee-rate", "1.5"]] {
+            assert!(parsed(&refused).is_err(), "{refused:?}");
+        }
+    }
+
+    fn nothing_found() -> Recovery {
+        Recovery {
+            new_sweeps: Vec::new(),
+            pending_sweeps: Vec::new(),
+            previewed_sweeps: Vec::new(),
+            skipped_uneconomic_outputs: 0,
+            unconfirmed_outputs_count: 0,
+            unconfirmed: Sat(0),
+        }
+    }
+
+    #[test]
+    fn a_recovery_prints_each_sweep_and_what_it_left() {
+        let txid = |byte: &str| Hex32::read("txid", byte.repeat(32)).unwrap();
+        let found = Recovery {
+            new_sweeps: vec![domain::Sweep {
+                txid: txid("aa"),
+                swept: Sat(900),
+                fee: Sat(100),
+            }],
+            pending_sweeps: vec![domain::Sweep {
+                txid: txid("bb"),
+                swept: Sat(800),
+                fee: Sat(200),
+            }],
+            previewed_sweeps: vec![domain::SweepPreview {
+                inputs: 2,
+                swept: Sat(700),
+                fee: Sat(300),
+            }],
+            skipped_uneconomic_outputs: 1,
+            unconfirmed_outputs_count: 3,
+            unconfirmed: Sat(5_000),
+        };
+        assert_eq!(
+            described_recovery(&found),
+            [
+                format!("swept 900 sat in {}, fee 100 sat", "aa".repeat(32)),
+                format!(
+                    "waiting to confirm: 800 sat in {}, fee 200 sat",
+                    "bb".repeat(32)
+                ),
+                "preview, nothing broadcast: 700 sat from 2 output(s), fee 300 sat".to_string(),
+                "Found 3 unconfirmed force-close output(s) (5000 sat) waiting for 1 confirmation; \
+                 re-run tender recover once confirmed."
+                    .to_string(),
+                "skipped 1 output(s) worth less than the fee to spend them".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_recovery_that_found_nothing_says_what_it_cannot_reach() {
+        let lines = described_recovery(&nothing_found());
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with("Nothing to recover."), "{lines:?}");
+        assert!(lines[0].contains("still open"), "{lines:?}");
     }
 }

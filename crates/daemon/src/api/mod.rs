@@ -11,6 +11,7 @@ mod onchain_payments;
 mod payments;
 mod problem;
 mod query;
+mod recover;
 #[cfg(test)]
 mod test_router;
 
@@ -215,6 +216,7 @@ fn routes() -> OpenApiRouter<Served> {
         .routes(routes!(payments::estimate_fee))
         .routes(routes!(payments::preflight))
         .routes(routes!(payments::read))
+        .routes(routes!(recover::recover))
 }
 
 /// The API's routes on `served`, and `/openapi.json` describing them.
@@ -316,7 +318,8 @@ mod tests {
                 "/payments",
                 "/payments/estimate-fee",
                 "/payments/preflight",
-                "/payments/{payment_hash}"
+                "/payments/{payment_hash}",
+                "/recover"
             ]
         );
     }

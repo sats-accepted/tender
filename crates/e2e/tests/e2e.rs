@@ -4511,11 +4511,8 @@ fn an_onchain_send_with_no_channel_spends_the_coins() -> Result<(), Box<dyn Erro
     Ok(())
 }
 
-fn lsp_force_close(
-    project: &Project,
-    wallet: &Wallet,
-    owned_msat: u64,
-) -> Result<(), Box<dyn Error>> {
+/// Confirms the channel's funding and has the LSP force-close it.
+fn force_close_at_the_lsp(project: &Project) -> Result<(), Box<dyn Error>> {
     project.mine(1)?;
     lsp_at_tip(project)?;
     let channel = the_channel(project)?;
@@ -4533,6 +4530,15 @@ fn lsp_force_close(
             field("counterparty_node_id")?,
         ],
     )?;
+    Ok(())
+}
+
+fn lsp_force_close(
+    project: &Project,
+    wallet: &Wallet,
+    owned_msat: u64,
+) -> Result<(), Box<dyn Error>> {
+    force_close_at_the_lsp(project)?;
     balance_once(wallet, owned_msat, "the channel closed", |b| {
         b.spendable_msat.0.0 == 0 && b.uncounted
     })?;
@@ -6728,5 +6734,121 @@ fn a_forced_close_with_no_coins_says_what_to_deposit_and_goes_out_once_it_confir
         i128::from(balance.spendable_msat.0.0 + balance.pending_msat.0.0),
         "{checkpoint:?} {entries:#?}"
     );
+    Ok(())
+}
+
+/// `POST /recover` with `body`, which must succeed.
+fn recovered(
+    wallet: &Wallet,
+    body: &serde_json::Value,
+) -> Result<tender_api::RecoverResponse, Box<dyn Error>> {
+    let (status, _, answer) = wallet.api_post("/recover", body)?;
+    if status != StatusCode::OK {
+        return Err(format!("POST /recover {body} answered {status}: {answer}").into());
+    }
+    Ok(serde_json::from_value(answer)?)
+}
+
+/// [`recovered`] until the chain source shows what `ready` looks for.
+fn recovery_once(
+    wallet: &Wallet,
+    body: &serde_json::Value,
+    what: &str,
+    ready: impl Fn(&tender_api::RecoverResponse) -> bool,
+) -> Result<tender_api::RecoverResponse, Box<dyn Error>> {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let found = recovered(wallet, body)?;
+        if ready(&found) {
+            return Ok(found);
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("the recovery never found {what}: {found:?}").into());
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// Stops the daemon, replaces its data dir with one `tenderd restore` makes from the seed words
+/// alone, and leaves it stopped.
+fn restore_from_the_words(wallet: &mut Wallet) -> Result<(), Box<dyn Error>> {
+    kill_process(Pid::from_child(&wallet.daemon.0), Signal::TERM)?;
+    let stopped = exited(&mut wallet.daemon, "tenderd", "tenderd to stop")?;
+    if !stopped.success() {
+        return Err(format!("tenderd stopped with {stopped}").into());
+    }
+    let words = fs::read(wallet.dirs.data_dir.join("regtest").join("mnemonic"))?;
+    fs::remove_dir_all(&wallet.dirs.data_dir)?;
+    let log = fs::OpenOptions::new().append(true).open(&wallet.log)?;
+    let mut restore = Command::new(tenderd())
+        .arg("restore")
+        .env("TENDER_NETWORK", "regtest")
+        .env("TENDER_DATA_DIR", &wallet.dirs.data_dir)
+        .stdin(Stdio::piped())
+        .stderr(log)
+        .spawn()?;
+    // Dropped after the write, which ends the input.
+    std::io::Write::write_all(&mut restore.stdin.take().ok_or("no stdin")?, &words)?;
+    let restored = restore.wait()?;
+    if !restored.success() {
+        return Err(format!("tenderd restore exited {restored}").into());
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs Docker and just images; run with just e2e"]
+fn a_restored_wallet_sweeps_its_static_to_remote_output_after_an_lsp_force_close()
+-> Result<(), Box<dyn Error>> {
+    const OWNED_MSAT: u64 = 49_500_000;
+    let (project, mut wallet) = with_a_channel()?;
+    restore_from_the_words(&mut wallet)?;
+    // Closed while the wallet is down: the LSP would close anyway once the restored wallet,
+    // which does not know the channel, connected.
+    force_close_at_the_lsp(&project)?;
+    until("the LSP's commitment to be broadcast", WAIT, || {
+        Ok(project.mempool_size()? == 2)
+    })?;
+    wallet.start_again(&project, &[])?;
+
+    let live = serde_json::json!({});
+    let waiting = recovery_once(&wallet, &live, "the unconfirmed output", |found| {
+        found.unconfirmed_outputs_count > 0
+    })?;
+    assert_eq!(waiting.unconfirmed_outputs_count, 1, "{waiting:?}");
+    assert_eq!(waiting.unconfirmed_msat.0.0, OWNED_MSAT, "{waiting:?}");
+    assert_eq!(waiting.new_sweeps, [], "{waiting:?}");
+
+    project.mine(1)?;
+    let preview = recovery_once(
+        &wallet,
+        &serde_json::json!({"dry_run": true}),
+        "the confirmed output",
+        |found| !found.previewed_sweeps.is_empty(),
+    )?;
+    let [previewed] = preview.previewed_sweeps.as_slice() else {
+        return Err(format!("not one previewed sweep: {preview:?}").into());
+    };
+    assert_eq!(preview.new_sweeps, [], "{preview:?}");
+    assert!(previewed.swept_msat.0.0 > 0 && previewed.fee_msat.0.0 > 0);
+    assert_eq!(
+        previewed.swept_msat.0.0 + previewed.fee_msat.0.0,
+        OWNED_MSAT
+    );
+
+    let swept = recovered(&wallet, &live)?;
+    let [sweep] = swept.new_sweeps.as_slice() else {
+        return Err(format!("not one new sweep: {swept:?}").into());
+    };
+    assert!(sweep.swept_msat.0.0 > 0 && sweep.fee_msat.0.0 > 0);
+    assert_eq!(sweep.swept_msat.0.0 + sweep.fee_msat.0.0, OWNED_MSAT);
+    let again = wallet.run(&["recover"])?;
+    assert!(
+        again.starts_with("waiting to confirm: ") && again.contains(&sweep.txid),
+        "{again}"
+    );
+
+    project.mine(1)?;
+    wait_for_no_channel_balance(&wallet, sweep.swept_msat.0.0, "the swept coins alone")?;
     Ok(())
 }

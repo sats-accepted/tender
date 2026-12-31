@@ -95,8 +95,8 @@ detection.
   failure to stderr and exits 1.
 - A call a host has given up on can leave a write running: a receive's buy and
   record, a Lightning send's hand-over to LDK Node and its activity entry, a
-  send or fee bump on chain, or the removal of an earlier send's failure before
-  a retry. Each runs on a task of its own, because a dropped write of a money
+  send or fee bump on chain, the removal of an earlier send's failure before a
+  retry, or a recovery's sweep (spec 02). Each runs on a task of its own, because a dropped write of a money
   record freezes a VSS store's money-state gate (spec 06). Once the node has
   stopped, `Wallet::stop` waits for them for at most 10 s
   (`DETACHED_STOP_WAIT`), longer than the 5 s LDK Node gives the LSP to answer
@@ -185,6 +185,7 @@ detection.
   | `/onchain-fee-estimates` | `GET` | The wallet's estimate at each priority (`OnchainFeeEstimates` in `crates/api`; spec 03, Fee rate) |
   | `/onchain-payments/{id}` | `GET` | An on-chain send's state (`negotiating`, `confirming`, `confirmed`, `conflicted`, `failed`), fee estimate, and tx details once signed |
   | `/onchain-payments/{id}/bump` | `POST` | Replaces a `confirming` send at `fee_rate_sat_per_kvb` (spec 03), returning `200 OK` (for a direct send, after recording and best-effort broadcast; for a splice-out, the pre-bump payment while negotiating) |
+  | `/recover` | `POST` | Sweeps the outputs of force-closed channels that the seed alone finds (Recovering from the seed) |
   | `/events` | `GET` | The Server-Sent Events stream |
   | `/openapi.json` | `GET` | OpenAPI document generated from the routes served |
 
@@ -469,6 +470,26 @@ detection.
 - It prints how the channel actually closed, a cooperative request that ended
   as a force-close included, then the balance, with the deposit a waiting close
   needs.
+
+### Recovering from the seed
+
+- `POST /recover` runs a recovery (spec 02, Recovering force-closed channels
+  from the seed). Both fields are optional: `fee_rate_sat_per_vb`, which is
+  above zero, and `dry_run`, false by default. An unknown field is refused.
+- The answer comes once the recovery ends, which can take ten minutes. It
+  lists the sweeps this call broadcast, those of earlier calls still
+  unconfirmed and, for a dry run, what would be swept, each with the amount
+  swept and the fee. It counts the outputs found, those too small to spend and
+  those unconfirmed, with their amount.
+- An estimate over the send limit answers `422`, naming the daemon's limit and
+  the CLI's `--fee-rate`. A rate under the floor answers `422` too. A failed
+  broadcast or wallet record names the sweep's txid, and asking again is safe.
+- A stop waits for the request in flight, as for any request, unless a second
+  signal quits the daemon.
+- `tender web` does not forward it.
+- `tender recover [--fee-rate <sat/vB>] [--dry-run]` prints each sweep, what is
+  waiting for a confirmation and what was left as too small. When it finds
+  nothing, it says that only channels the LSP has force-closed can be swept.
 
 ### Invoices and sends
 
@@ -1034,6 +1055,7 @@ failures. Spec 05, Failure modes, covers remote VSS lease failures, and spec
 | A balance is read just after the daemon starts | The Lightning wallet syncs as the node starts; until the on-chain wallet's first background sync ends, the balance is the on-chain view the node last persisted, and `synced_at` and `onchain_synced_at` are from the run before, or null on a node's first start. The CLI warns if `synced_at` is older than the age the user sets, or null | Unaffected |
 | Two daemons of different stores or networks, given one socket path, start together | One of them can replace the other's socket file, and the CLI reaches only the daemon that bound last. When the other stops, it removes that socket file, and neither is reachable | Unaffected; each daemon has its own store |
 | A send to an invoice, offer or address of another network | Refused with `422` before the node sees it, naming what it found (an invoice's currency as BOLT 11's prefix gives it, `tbs` of `lntbs`; an offer's chains; the address; whether a Bark address is of mainnet) and the wallet's network | Unaffected; nothing moved |
+| A client of `POST /recover` goes away | The recovery goes on; asking again waits its turn and reports the sweeps still unconfirmed | Unaffected |
 | A client falls behind the event stream | It is told so and disconnected. It reconnects and reads again | Unaffected |
 | A send whose record an older version lost, once LDK has pruned its payment | If it succeeded, the balance dropped and no send shows. A retry begins a new send. While LDK still tracks the payment, the retry is refused, or the send recorded succeeded if LDK lists it fulfilled. A send refused as a duplicate at its hand-off whose reservation then fails to clear can reach this case at a later start | If it succeeded, the payee's. A retry that settles pays the payee twice, and only the payee can return the second (External evidence) |
 | A failed record an older version wrote over a succeeded send, once LDK has pruned its payment | A retry begins a new attempt | If it settles, the payee holds both payments (External evidence) |

@@ -27,8 +27,8 @@ use tender_node::{
     BalanceError, BumpOnchainError, BumpOnchainReason, ChannelsError, CloseError, Found,
     InvoiceEntryError, InvoiceError, InvoicesError, Method, OnchainRefused, OnchainSendError,
     OnchainSendId, OnchainSendReason, OnchainSendState, PageNext, ParseInvoiceError, PayError,
-    PaymentHash, RateRefused, ReceiveError, RoutingFeeError, ScanError, SettleError, SignedSplice,
-    UnlockedSplice,
+    PaymentHash, RateRefused, ReceiveError, RecoverError, RoutingFeeError, ScanError, SettleError,
+    SignedSplice, UnlockedSplice,
 };
 
 /// Maps the library's failure kind to its HTTP status.
@@ -266,6 +266,22 @@ pub(super) enum WalletProblem {
     PaymentsUnreadable,
     PeerDisconnected,
     RecordFailed,
+    RecoveryBroadcastAmbiguous {
+        txid: Txid,
+    },
+    RecoveryBroadcastRefused {
+        txid: Txid,
+    },
+    RecoveryChainUnavailable,
+    RecoveryFailed,
+    RecoveryFeeRateBelowFloor,
+    RecoveryFeeRateOverLimit {
+        estimate: FeeRate,
+        limit: MaxOnchainSendFeeRate,
+    },
+    RecoveryUnrecorded {
+        txid: Txid,
+    },
     RequiredParameter,
     SendRefused,
     /// Of `SendRefused`'s type, with the limits that may be why.
@@ -353,6 +369,13 @@ impl WalletProblem {
             Self::PaymentsUnreadable => "payments-unreadable",
             Self::PeerDisconnected => "peer-disconnected",
             Self::RecordFailed => "record-failed",
+            Self::RecoveryBroadcastAmbiguous { .. } => "recovery-broadcast-unknown",
+            Self::RecoveryBroadcastRefused { .. } => "recovery-broadcast-refused",
+            Self::RecoveryChainUnavailable => "recovery-chain-unavailable",
+            Self::RecoveryFailed => "recovery-failed",
+            Self::RecoveryFeeRateBelowFloor => "recovery-fee-rate-below-floor",
+            Self::RecoveryFeeRateOverLimit { .. } => "recovery-fee-rate-over-limit",
+            Self::RecoveryUnrecorded { .. } => "recovery-unrecorded",
             Self::RequiredParameter => "required-parameter",
             Self::SendRefused | Self::SendRefusedOverLimit { .. } => "send-refused",
             Self::SpliceOutRefused => "splice-out-refused",
@@ -400,7 +423,9 @@ impl WalletProblem {
             Self::FailStopped => "The node stopped after a write it cannot confirm",
             Self::FeeEstimateFailed => "Estimating the routing fee failed",
             Self::FeeRateBelowEstimate { .. } => "The fee rate is below the estimate",
-            Self::FeeRateOverLimit { .. } => "The on-chain fee rate is over the limit",
+            Self::FeeRateOverLimit { .. } | Self::RecoveryFeeRateOverLimit { .. } => {
+                "The on-chain fee rate is over the limit"
+            }
             Self::InvoiceExpired => "The invoice has expired",
             Self::InvoiceFailed => "Making the invoice failed",
             Self::InvoiceUnreadable => "The invoice's record cannot be read",
@@ -442,6 +467,12 @@ impl WalletProblem {
             Self::PaymentsUnreadable => "The node's payments cannot be read",
             Self::PeerDisconnected => "The LSP is offline",
             Self::RecordFailed => "A record of the wallet's cannot be read or written",
+            Self::RecoveryBroadcastAmbiguous { .. } => "Whether the sweep was broadcast is unknown",
+            Self::RecoveryBroadcastRefused { .. } => "The chain source refused the sweep",
+            Self::RecoveryChainUnavailable => "The chain source could not be scanned",
+            Self::RecoveryFailed => "The recovery failed",
+            Self::RecoveryFeeRateBelowFloor => "The fee rate is below the relay floor",
+            Self::RecoveryUnrecorded { .. } => "The sweep was broadcast but not yet recorded",
             Self::RequiredParameter => "The URI requires a parameter the wallet does not implement",
             Self::SendRefused | Self::SendRefusedOverLimit { .. } => "The node refused the send",
             Self::SpliceOutRefused => "The node refused the splice-out",
@@ -652,6 +683,30 @@ impl WalletProblem {
             Self::RecordFailed => {
                 "The wallet could not read or write its record of a send; its causes say which."
             }
+            Self::RecoveryBroadcastAmbiguous { .. } => {
+                "The sweep `txid` is on record and may be in the mempool. Run the recovery again: \
+                 it sends the same sweep."
+            }
+            Self::RecoveryBroadcastRefused { .. } => {
+                "The sweep `txid` was not broadcast; its causes say why. It is safe to run the \
+                 recovery again."
+            }
+            Self::RecoveryChainUnavailable => {
+                "Nothing was broadcast; its causes say what failed. Run the recovery again."
+            }
+            Self::RecoveryFailed => "The recovery could not be made; its causes say why.",
+            Self::RecoveryFeeRateBelowFloor => {
+                "Name a rate with `tender recover --fee-rate` (`fee_rate_sat_per_vb`)."
+            }
+            Self::RecoveryFeeRateOverLimit { .. } => {
+                "The estimate `estimate_sat_per_vb` is over `limit_sat_per_vb`; wait for fees to \
+                 fall, raise --max-onchain-send-fee-rate-sat-per-vb, or name a rate with \
+                 `tender recover --fee-rate` (`fee_rate_sat_per_vb`)."
+            }
+            Self::RecoveryUnrecorded { .. } => {
+                "The sweep `txid` was broadcast; the next on-chain sync records it. It is safe to \
+                 run the recovery again."
+            }
             Self::RequiredParameter => {
                 "The BIP 321 URI in `bolt11` has a `req-` parameter the wallet does not implement, \
                  which makes it one the wallet must not pay; ask the payee for a BOLT11 invoice."
@@ -803,6 +858,9 @@ impl WalletProblem {
             | Self::PaymentsUnreadable
             | Self::PeerDisconnected
             | Self::RecordFailed
+            | Self::RecoveryChainUnavailable
+            | Self::RecoveryFailed
+            | Self::RecoveryFeeRateBelowFloor
             | Self::RequiredParameter
             | Self::SendRefused
             | Self::SpliceOutRefused
@@ -867,6 +925,16 @@ impl WalletProblem {
             Self::OtherNetwork { found, network } => vec![
                 found_field(found),
                 ("wallet_network", network.to_string().into()),
+            ],
+            Self::RecoveryBroadcastAmbiguous { txid }
+            | Self::RecoveryBroadcastRefused { txid }
+            | Self::RecoveryUnrecorded { txid } => vec![("txid", txid.to_string().into())],
+            Self::RecoveryFeeRateOverLimit { estimate, limit } => vec![
+                (
+                    "estimate_sat_per_vb",
+                    estimate.sat_per_vb_ceil().get().into(),
+                ),
+                ("limit_sat_per_vb", limit.0.get().into()),
             ],
             Self::SendRefusedOverLimit { limit, max_fee } => vec![
                 ("limit_msat", msat(*limit)),
@@ -948,6 +1016,13 @@ impl WalletProblem {
             | Self::PaymentsUnreadable
             | Self::PeerDisconnected
             | Self::RecordFailed
+            | Self::RecoveryBroadcastAmbiguous { .. }
+            | Self::RecoveryBroadcastRefused { .. }
+            | Self::RecoveryChainUnavailable
+            | Self::RecoveryFailed
+            | Self::RecoveryFeeRateBelowFloor
+            | Self::RecoveryFeeRateOverLimit { .. }
+            | Self::RecoveryUnrecorded { .. }
             | Self::RequiredParameter
             | Self::SendRefused
             | Self::SendRefusedOverLimit { .. }
@@ -1371,6 +1446,44 @@ impl From<CloseError> for Problem {
                 waiter: SpliceWaiter::Close,
             }),
             CloseError::StoreFreshnessUnproven => problem(WalletProblem::StoreFreshnessUnproven),
+        }
+    }
+}
+
+impl From<RecoverError> for Problem {
+    fn from(error: RecoverError) -> Self {
+        let problem = |kind| Self::wallet(kind, error.kind(), &error);
+        match &error {
+            RecoverError::BroadcastAmbiguous { txid, .. } => {
+                problem(WalletProblem::RecoveryBroadcastAmbiguous { txid: *txid })
+            }
+            RecoverError::BroadcastFailed { txid, .. } => {
+                problem(WalletProblem::RecoveryBroadcastRefused { txid: *txid })
+            }
+            RecoverError::ChainQuery { .. } | RecoverError::ScanTimeout { .. } => {
+                problem(WalletProblem::RecoveryChainUnavailable)
+            }
+            RecoverError::ChainSourceNotSupported
+            | RecoverError::Client(_)
+            | RecoverError::CorruptRecord { .. }
+            | RecoverError::Destination(_)
+            | RecoverError::OutpointNotSupported { .. }
+            | RecoverError::Signing { .. }
+            | RecoverError::Store { .. } => problem(WalletProblem::RecoveryFailed),
+            RecoverError::FailStopped(_) => problem(WalletProblem::FailStopped),
+            RecoverError::FeeRateBelowFloor { .. } => {
+                problem(WalletProblem::RecoveryFeeRateBelowFloor)
+            }
+            RecoverError::FeeRateOverLimit { estimate, limit } => {
+                problem(WalletProblem::RecoveryFeeRateOverLimit {
+                    estimate: *estimate,
+                    limit: *limit,
+                })
+            }
+            RecoverError::Node(_) | RecoverError::Shutdown(_) => problem(WalletProblem::Stopping),
+            RecoverError::WalletRecord { txid, .. } => {
+                problem(WalletProblem::RecoveryUnrecorded { txid: *txid })
+            }
         }
     }
 }
@@ -1981,6 +2094,75 @@ mod tests {
     fn a_problem_with_no_resource_of_its_own_has_no_location() {
         let response = Problem::from(ReceiveError::AmountZero).into_response();
         assert!(response.headers().get(LOCATION).is_none());
+    }
+
+    #[test]
+    fn a_recovery_error_says_its_status_and_the_sweep_it_concerns() {
+        let txid: Txid = "ab".repeat(32).parse().unwrap();
+        let timed_out = || tender_node::ChainRequestError::TimedOut {
+            waited: Duration::from_secs(10),
+        };
+        let limit = MaxOnchainSendFeeRate::default();
+        let named = serde_json::json!({"txid": "ab".repeat(32)});
+        for (error, status, slug, fields) in [
+            (
+                RecoverError::BroadcastAmbiguous {
+                    txid,
+                    source: timed_out(),
+                },
+                503,
+                "recovery-broadcast-unknown",
+                named.clone(),
+            ),
+            (
+                RecoverError::BroadcastFailed {
+                    txid,
+                    source: timed_out(),
+                },
+                503,
+                "recovery-broadcast-refused",
+                named.clone(),
+            ),
+            (
+                RecoverError::WalletRecord {
+                    txid,
+                    source: NodeError::PersistenceFailed,
+                },
+                503,
+                "recovery-unrecorded",
+                named,
+            ),
+            (
+                RecoverError::ScanTimeout {
+                    waited: Duration::from_secs(600),
+                },
+                503,
+                "recovery-chain-unavailable",
+                serde_json::json!({}),
+            ),
+            (
+                RecoverError::FeeRateOverLimit {
+                    estimate: FeeRate::from_sat_per_kwu(5_000),
+                    limit,
+                },
+                422,
+                "recovery-fee-rate-over-limit",
+                serde_json::json!({"estimate_sat_per_vb": 20, "limit_sat_per_vb": 15}),
+            ),
+            (
+                RecoverError::ChainSourceNotSupported,
+                500,
+                "recovery-failed",
+                serde_json::json!({}),
+            ),
+        ] {
+            let details = Problem::from(error).details();
+            assert_eq!(
+                (details.status, details.kind, Value::Object(details.fields)),
+                (status, format!("/problems/{slug}"), fields),
+                "{slug}"
+            );
+        }
     }
 
     #[test]

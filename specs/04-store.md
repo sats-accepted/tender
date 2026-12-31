@@ -638,7 +638,8 @@ It does not own:
 LDK Node, `rust-lightning` and `lightning-liquidity` own their KV namespaces;
 Tender owns `tender`. Every pin update rechecks their primary namespaces to
 confirm that `tender` remains unused. The files to check are `src/io/mod.rs`,
-LDK Node's `src/payment/reservation.rs` and `src/payment/tombstone.rs`,
+LDK Node's `src/payment/reservation.rs`, `src/payment/tombstone.rs` and
+`src/wallet/static_remote_sweep.rs`,
 `lightning/src/util/persist.rs`, and `lightning-liquidity/src/persist.rs`. The
 wipe guard lists every one of those namespaces.
 
@@ -807,6 +808,9 @@ Hard constraints:
   `replay_markers`, `channel_stats`, `channel_pair_stats`), `lsps2_leases`,
   `lsps2_cache_targets`, `bdk_wallet`, `static_invoices`, `input_owners`, and
   `prepared_onchain_txs`. None uses `tender`.
+  Fork `6d3123f` (checked 2026-12-31; `src/wallet/static_remote_sweep.rs`) adds
+  `static_remote_sweeps`, whose one key `pending` holds signed sweeps stored
+  before broadcast.
 - **Upstream `TierStore` PR stack** (`github.com/lightningdevkit/ldk-node`
   `#692`, `#1074`, `#1073`, `#871`, checked 2026-12-19): internally
   `TierStore::set_backup_store` accepts any `Arc<DynStore>`, whereas `Builder`

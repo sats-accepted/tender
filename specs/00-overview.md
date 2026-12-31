@@ -93,6 +93,10 @@ LSP's node, it is reopened by rbitcoin 1.0.
 - The wallet has at most one usable channel, and it is with the LSP. The
   wallet never opens a channel to anyone else, and only accepts channels from
   the LSP.
+- An open from any other peer, or one that does not use zero-fee commitments,
+  the LSP's included, is refused before it is accepted: the opener gets an
+  error naming the reason, the wallet logs a warning, and nothing reaches the
+  chain.
 - The LSP adds capacity to that channel by splicing. It opens a new channel
   only when the wallet has none.
 
@@ -212,6 +216,8 @@ questions).
   and has coins can get it confirmed by spending that output in a child
   transaction. Neither side ever proposes a commitment feerate, so the two
   cannot disagree on one.
+- The wallet does not offer keyed anchors and accepts no inbound channel
+  without zero-fee commitments (One channel).
 - The wallet holds on-chain coins only until they splice into the channel
   (spec 03), and does not keep any as a fee reserve. Without them, it relies
   on the LSP to get a force-close confirmed, the same trust Phoenix users
@@ -413,6 +419,7 @@ to:
 
 - be a public node of its own, with announced channels, so that payers can
   route to the wallet through it;
+- open zero-fee commitment channels, any other type being refused;
 - serve LSPS0 and LSPS2, and LSPS5 to a wallet that registers a webhook;
 - open its channel to the wallet at zero confirmations, and accept splices on
   it;
@@ -674,8 +681,8 @@ checked on the date in External evidence.
 ### LDK and rust-lightning
 
 - **Current fork pins** (`github.com/amackillop/rust-lightning`, branch
-  `wallet-0.3`, based on upstream v0.3.0-rc5; checked 2026-12-30): wallet pins
-  `79ba40fef`, LSP (via LDK Server `3c4a656` / LDK Node `8902f23`) pins
+  `wallet-0.3`, based on upstream v0.3.0-rc5; checked 2026-12-31): wallet pins
+  `1e8a300cc`, LSP (via LDK Server `3c4a656` / LDK Node `8902f23`) pins
   `8653ce2e1`. Wallet-only additions above `8653ce2e1` change no feature bits
   or wire messages: `ChannelManager::has_pending_inbound_payment`,
   `InboundHTLCStateDetails::AwaitingCommitmentToRemoveFulfill` (fork variant
@@ -686,7 +693,12 @@ checked on the date in External evidence.
   `OutputSweeper`
   commits from upstream PR #5181 (retaining a broadcast sweep until a
   replacement meets LDK's fee rule, plus the fork's fee-bump adjustment;
-  spec 03, External evidence). Both ends share the fork patches: per-splice
+  spec 03, External evidence). Also wallet-only:
+  `KeysManager::{v2_counterparty_closed_balance_spks,
+  sign_v2_static_payment_outputs}`, which list and sweep the static
+  `to_remote` scripts from the seed, and a public
+  `ChannelMonitor::get_counterparty_payment_script`. Both ends share the fork
+  patches: per-splice
   RBF eligibility (`24fb1e247`), contribute-only-to-own-splices, the in-flight
   cap that follows splices (`outbound_max_htlc_value_in_flight_msat` at odd
   TLV `1_000_001`), per-attempt `user_splice_id`,
@@ -883,7 +895,7 @@ checked on the date in External evidence.
 - **Current fork pins** (`github.com/amackillop/ldk-node` and
   `github.com/amackillop/ldk-server`, both branch `wallet-0.3`; checked
   2026-12-31):
-  - **Wallet LDK Node (`a533ce2`, on rust-lightning `79ba40fef`)**: based on
+  - **Wallet LDK Node (`6d3123f`, on rust-lightning `1e8a300cc`)**: based on
     upstream main past `09dc294` plus `ldk-node#1231` (v0.3.0-rc5),
     `ldk-node#1050` (serialised `EventQueue`), and optional `aws-lc-rs` rustls
     provider (`23d1c3b`, spec 01). Carries wallet-only patches
@@ -940,7 +952,19 @@ checked on the date in External evidence.
     splice-round pre-emption), a `lib`-only `crate-type` build (`3f12d31`,
     avoiding unused `staticlib`/`cdylib` artefacts), and a
     `bdk_wallet = "=3.2.0"` pin (avoiding a
-    3.2.1 regression that breaks 8 upstream wallet unit tests).
+    3.2.1 regression that breaks 8 upstream wallet unit tests). Also
+    `Node::sweep_v2_static_remote_outputs`, which scans the Esplora server for
+    the static `to_remote` scripts and stores each signed sweep before
+    broadcasting it (`src/wallet/static_remote_sweep.rs`), and two inbound
+    channel settings, both off by default:
+    `Config::inbound_channel_peer_allowlist` and
+    `Config::zero_fee_commitments_policy`. A refused request is failed with
+    `force_close_broadcasting_latest_txn` on its temporary channel id before
+    acceptance (`src/event.rs`, `src/inbound_channel_policy.rs`).
+    `RequiredForInbound` negotiates zero-fee commitments whatever
+    `enable_zero_fee_commitments` says and stops offering
+    `option_anchors_zero_fee_htlc_tx`, for outbound opens too
+    (`src/config.rs`).
   - **LSP LDK Server (`3c4a656`, pinning LDK Node `8902f23` on rust-lightning
     `8653ce2e1`)**: built with `experimental-lsps2-support`; exposes
     `enable_zero_fee_commitments`, `disable_client_reserve`
@@ -1244,13 +1268,8 @@ checked on the date in External evidence.
   (Delving Bitcoin 1453). Both ends are ours, so it can ship before it is a
   bLIP. Settled by a spec for force-closes, and by whether LDK can carry the
   extra signatures.
-- **Refusing a channel that is not zero-fee.** LDK Node accepts the LSP's
-  channel whatever its type (External evidence), so a channel with a
-  commitment feerate would bring back the disagreement this spec rejects.
-  Settled by an LDK Node hook that refuses an inbound channel by type, or a
-  check once the channel exists and what the wallet does on a mismatch.
-- **Leaving the forks.** The wallet runs the fork's LDK Node `a533ce2` on
-  rust-lightning `79ba40fef` and the LSP its `8902f23` on rust-lightning
+- **Leaving the forks.** The wallet runs the fork's LDK Node `6d3123f` on
+  rust-lightning `1e8a300cc` and the LSP its `8902f23` on rust-lightning
   `8653ce2e1` (both on branch `wallet-0.3`), through LDK Server `3c4a656`. The
   wallet also takes esplora-client, bdk_esplora, bitreq, vss-client-ng and
   bitcoin-payment-instructions from forks (External evidence). Settled when
@@ -1267,7 +1286,9 @@ checked on the date in External evidence.
     `pending_reestablish_forwards` at odd TLV `1_000_001`,
     `OutboundHTLCStateDetails::AwaitingCommitmentToRemoveSuccess` at variant
     253, `OutboundJITChannelState::PendingSplice` at tag 253, and
-    `settled_fee_payment_htlcs` at odd TLV `1_000_001`).
+    `settled_fee_payment_htlcs` at odd TLV `1_000_001`), the `KeysManager`
+    static `to_remote` script list and sweep signing, and the public
+    `get_counterparty_payment_script`.
   - Upstream LDK Node takes `ldk-node#1231`, `PaymentReceiveFailed`,
     `event_handled_async`, the open-claim query, bump transaction recording
     and reservation, the close and claim fee planner,
@@ -1325,7 +1346,10 @@ checked on the date in External evidence.
     `UnspentOutput::is_internal`, `Event::OnchainWalletSynced` (`txs` at odd
     TLV 5), broadcast-time `self_role` provenance facts, `min_confirmations`
     on direct sends, and `EsploraSyncConfig`'s response limits and raw walk
-    (once esplora-client and bdk_esplora take theirs).
+    (once esplora-client and bdk_esplora take theirs),
+    `Node::sweep_v2_static_remote_outputs` with its `static_remote_sweeps` KV
+    namespace, `inbound_channel_peer_allowlist` and
+    `zero_fee_commitments_policy`.
   - Upstream rust-lightning takes the `f32` success probability, upstream LDK
     Node, `vss-client` and `vss-server` take specs 05 and 06's patches, and
     upstream `corepc` takes the `bitreq` changes.

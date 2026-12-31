@@ -594,16 +594,16 @@ Constraints:
   `determine_and_write_schema_version` (`:901-904`) seal `-1` through
   `StorableBuilder::build`, and `read_internal` (`:557`) keeps
   `deconstruct(...).0`, discarding `PlaintextBlob.version`.
-- **Start order** (fork `a533ce2`, checked 2026-12-31): `Builder::build` loads
+- **Start order** (fork `6d3123f`, checked 2026-12-31): `Builder::build` loads
   `ChannelMonitor`s with their updates and the `ChannelManager`
-  (`src/builder.rs:2404-2440, 2574-2612`, with
-  `PERSISTER_MAX_PENDING_UPDATES = 100` at `:137`) before `Node::start`, which
+  (`src/builder.rs:2433-2469, 2603-2641`, with
+  `PERSISTER_MAX_PENDING_UPDATES = 100` at `:138`) before `Node::start`, which
   runs `chain_source.initialize_wallets` before peers connect
-  (`src/lib.rs:491-500`).
+  (`src/lib.rs:499-508`).
 
 ### rust-lightning
 
-All at fork `79ba40fef`, checked 2026-12-31, under `lightning/src/` unless the
+All at fork `1e8a300cc`, checked 2026-12-31, under `lightning/src/` unless the
 path names another crate.
 
 - **A cooperative close that stalls force-closes**:
@@ -618,7 +618,7 @@ path names another crate.
   `your_last_per_commitment_secret` calls `panic_on_stale_state`
   (`ln/channel.rs:11172-11188`). A stale `ChannelMonitor` with an expired HTLC
   can broadcast before that message arrives
-  (`chain/channelmonitor.rs:6106, 6546-6605`), and a colluding LSP can withhold
+  (`chain/channelmonitor.rs:6108, 6548-6607`), and a colluding LSP can withhold
   it.
 - **Messages wait for monitor persistence**: while a monitor update is in
   progress the manager holds its messages (`ln/channelmanager.rs:11447-11455`)
@@ -649,7 +649,7 @@ path names another crate.
   channel that receives a `next_commitment_number` of zero closes
   (`ln/channel.rs:11164-11170`), and its monitor then queues the latest holder
   commitment unless it has seen a spend of the funding confirm
-  (`chain/channelmonitor.rs:4510-4530`).
+  (`chain/channelmonitor.rs:4512-4532`).
 
 ### vss-client-ng
 

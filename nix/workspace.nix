@@ -178,14 +178,14 @@ let
           "sha256-Tw6YuFOWEkV1xG/ALbnQ9jkZ3pU476s3Ij3T4YDR3/s=";
         "git+https://github.com/amackillop/corepc.git?rev=a3c8aa8#a3c8aa81b77b6f0a71c0b61f91948c7b57c200f2" =
           "sha256-ZwTBYCIlSduMQnp0InCSJfrfGJeS4Ak9lsSo0hUaTIQ=";
-        "git+https://github.com/amackillop/ldk-node?rev=a533ce27d13d30cd59a04964b56eedff4d8786e1#a533ce27d13d30cd59a04964b56eedff4d8786e1" =
-          "sha256-NyOqRG5M3Sl5DLvqX66wVFZUSek4JRp8YPF02DY/4Gg=";
+        "git+https://github.com/amackillop/ldk-node?rev=6d3123f1c2b49c141b160b7742f2b022c79bcc64#6d3123f1c2b49c141b160b7742f2b022c79bcc64" =
+          "sha256-viLnEgg2Ys82ltqBy7dXkRNKwHraKkVOQ+xp1iLtCZw=";
         "git+https://github.com/amackillop/rust-esplora-client?rev=1dcd91d090ebe2ac8c4194bdb3cbbab66b6ddcf6#1dcd91d090ebe2ac8c4194bdb3cbbab66b6ddcf6" =
           "sha256-EeKST8HtzKk6cgBfg2uzH0sZTaJP6vmw+GHii1/7WkQ=";
         "git+https://github.com/amackillop/rust-esplora-client?rev=6ad227829479b675c4cbdb3e21909e2858da2a65#6ad227829479b675c4cbdb3e21909e2858da2a65" =
           "sha256-UBnNENOZc4D8AMas3biG7XwCtNyvHKK8pomQ+Bb2FT4=";
-        "git+https://github.com/amackillop/rust-lightning?rev=79ba40fef2da99edb177842e615fcf00dbef186b#79ba40fef2da99edb177842e615fcf00dbef186b" =
-          "sha256-c4CpZmVbPdYrxM/ZZe2rnMtYJGEDmg0nkkMjLAd1auI=";
+        "git+https://github.com/amackillop/rust-lightning?rev=1e8a300cc08e0f77ef37f724a8301eefa583a524#1e8a300cc08e0f77ef37f724a8301eefa583a524" =
+          "sha256-R1QeM50C/dXp2zdPKzQms7VLTCKVAlB/fSStV3ypzqQ=";
         "git+https://github.com/amackillop/vss-client.git?rev=acfc061a77e805c54ca56972cf65886b907d9362#acfc061a77e805c54ca56972cf65886b907d9362" =
           "sha256-LNeIf1iQ8bKCCUdsf1LdKdvPEV778Fon69gmpuO8bGs=";
       };

@@ -66,7 +66,7 @@ use kv::{KvStore, SharedStore};
 pub use ldk_node::bitcoin::secp256k1::PublicKey;
 use ldk_node::config::{
     AnchorChannelsConfig, BackgroundSyncConfig, Config, EsploraResponseLimits, EsploraSyncConfig,
-    EsploraTxSource,
+    EsploraTxSource, ZeroFeeCommitmentsPolicy,
 };
 pub use ldk_node::entropy::NodeEntropy;
 #[cfg(feature = "storage-vss")]
@@ -345,7 +345,10 @@ fn config(settings: &Settings, storage_dir_path: Option<&NetworkDir>) -> Config 
         storage_dir_path: storage_dir_path.map_or_else(String::new, ToString::to_string),
         network: ldk_network(settings.network),
         listening_addresses: None,
-        trusted_peers_0conf: lsp,
+        trusted_peers_0conf: lsp.clone(),
+        // Spec 00, Channel type: any other inbound channel is refused before it is accepted.
+        inbound_channel_peer_allowlist: Some(lsp),
+        zero_fee_commitments_policy: ZeroFeeCommitmentsPolicy::RequiredForInbound,
         // Spec 00, Zero confirmations: the LSP's splices lock at once, the wallet's own after a
         // confirmation, bumpable until then (spec 03).
         inbound_splice_min_depth: Some(0),
@@ -1484,6 +1487,19 @@ mod tests {
         assert_eq!(
             config(&settings(), None).trusted_peers_0conf,
             vec![settings().lsp.node_id]
+        );
+    }
+
+    #[test]
+    fn inbound_channels_are_accepted_from_the_lsp_alone_and_only_with_zero_fee_commitments() {
+        let config = config(&settings(), None);
+        assert_eq!(
+            config.inbound_channel_peer_allowlist,
+            Some(vec![settings().lsp.node_id])
+        );
+        assert_eq!(
+            config.zero_fee_commitments_policy,
+            ZeroFeeCommitmentsPolicy::RequiredForInbound
         );
     }
 

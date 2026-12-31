@@ -64,7 +64,7 @@ const KNOWN_SECONDARIES: [&str; 7] = [
 
 /// LDK Node, `rust-lightning`, and `lightning-liquidity` `(primary, secondary)` namespaces
 /// checked by the `tender`-wipe guard (spec 04, External evidence).
-const LDK_NAMESPACES: [(&str, &str); 26] = [
+const LDK_NAMESPACES: [(&str, &str); 27] = [
     ("", ""),
     ("archived_monitors", ""),
     ("bdk_wallet", ""),
@@ -91,6 +91,7 @@ const LDK_NAMESPACES: [(&str, &str); 26] = [
     ("splice_watch", ""),
     ("splice_watch", "settled"),
     ("static_invoices", ""),
+    ("static_remote_sweeps", ""),
 ];
 
 /// Written by VSS init before `tender / "" / schema_version`; ignored in `("", "")` while
@@ -1922,6 +1923,7 @@ mod tests {
             ("outbound_tombstones", "", "03"),
             ("prepared_onchain_txs", "", "op1"),
             ("splice_watch", "settled", "tx1"),
+            ("static_remote_sweeps", "", "pending"),
         ] {
             let memory = Arc::new(Memory::default());
             memory.write(primary, secondary, key, vec![1]).unwrap();

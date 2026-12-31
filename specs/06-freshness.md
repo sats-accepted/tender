@@ -594,12 +594,12 @@ Constraints:
   `determine_and_write_schema_version` (`:901-904`) seal `-1` through
   `StorableBuilder::build`, and `read_internal` (`:557`) keeps
   `deconstruct(...).0`, discarding `PlaintextBlob.version`.
-- **Start order** (fork `596e1da`, checked 2026-12-31): `Builder::build` loads
+- **Start order** (fork `a533ce2`, checked 2026-12-31): `Builder::build` loads
   `ChannelMonitor`s with their updates and the `ChannelManager`
   (`src/builder.rs:2404-2440, 2574-2612`, with
   `PERSISTER_MAX_PENDING_UPDATES = 100` at `:137`) before `Node::start`, which
   runs `chain_source.initialize_wallets` before peers connect
-  (`src/lib.rs:486-495`).
+  (`src/lib.rs:491-500`).
 
 ### rust-lightning
 

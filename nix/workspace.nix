@@ -178,8 +178,8 @@ let
           "sha256-Tw6YuFOWEkV1xG/ALbnQ9jkZ3pU476s3Ij3T4YDR3/s=";
         "git+https://github.com/amackillop/corepc.git?rev=a3c8aa8#a3c8aa81b77b6f0a71c0b61f91948c7b57c200f2" =
           "sha256-ZwTBYCIlSduMQnp0InCSJfrfGJeS4Ak9lsSo0hUaTIQ=";
-        "git+https://github.com/amackillop/ldk-node?rev=596e1da7e2eb008557dc28752140934f2d92c15f#596e1da7e2eb008557dc28752140934f2d92c15f" =
-          "sha256-EvDOycdqGn4WfxjdiNChNMutYbnzHmfoChzBLatjQtg=";
+        "git+https://github.com/amackillop/ldk-node?rev=a533ce27d13d30cd59a04964b56eedff4d8786e1#a533ce27d13d30cd59a04964b56eedff4d8786e1" =
+          "sha256-NyOqRG5M3Sl5DLvqX66wVFZUSek4JRp8YPF02DY/4Gg=";
         "git+https://github.com/amackillop/rust-esplora-client?rev=1dcd91d090ebe2ac8c4194bdb3cbbab66b6ddcf6#1dcd91d090ebe2ac8c4194bdb3cbbab66b6ddcf6" =
           "sha256-EeKST8HtzKk6cgBfg2uzH0sZTaJP6vmw+GHii1/7WkQ=";
         "git+https://github.com/amackillop/rust-esplora-client?rev=6ad227829479b675c4cbdb3e21909e2858da2a65#6ad227829479b675c4cbdb3e21909e2858da2a65" =

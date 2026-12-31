@@ -1147,7 +1147,7 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 [[package]]
 name = "ldk-node"
 version = "0.8.0+git"
-source = "git+https://github.com/amackillop/ldk-node?rev=596e1da7e2eb008557dc28752140934f2d92c15f#596e1da7e2eb008557dc28752140934f2d92c15f"
+source = "git+https://github.com/amackillop/ldk-node?rev=a533ce27d13d30cd59a04964b56eedff4d8786e1#a533ce27d13d30cd59a04964b56eedff4d8786e1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",

@@ -1587,8 +1587,9 @@ Checked 2026-12-25 at pinned fork `a56fe9d` (paths under `src/`).
   record and payment entries commits the send: a later chain-tip update can
   rebroadcast it, and it cannot be cancelled. Repeating a call with the same
   `(op_id, params)` is idempotent (`Option<FeeRate>` compared); mismatches fail
-  with `PreparedOnchainTxMismatch`, rates below 253 sat/kWu with
-  `InvalidFeeRate`, undecodable records with `CorruptPreparedOnchainTx`.
+  with `PreparedOnchainTxMismatch`, rates below 25 sat/kWu (`a533ce2`, checked
+  2026-12-31) with `InvalidFeeRate`, undecodable records with
+  `CorruptPreparedOnchainTx`.
   `prepared_onchain_tx` is callable before `Node::start` and after a fail-stop,
   while `broadcast_prepared_onchain_tx` (`PreparedBroadcastOutcome::{Broadcast,
   Skipped}`) is callable before `Node::start` for startup recovery and refused

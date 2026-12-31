@@ -882,8 +882,8 @@ checked on the date in External evidence.
 
 - **Current fork pins** (`github.com/amackillop/ldk-node` and
   `github.com/amackillop/ldk-server`, both branch `wallet-0.3`; checked
-  2026-12-30):
-  - **Wallet LDK Node (`596e1da`, on rust-lightning `79ba40fef`)**: based on
+  2026-12-31):
+  - **Wallet LDK Node (`a533ce2`, on rust-lightning `79ba40fef`)**: based on
     upstream main past `09dc294` plus `ldk-node#1231` (v0.3.0-rc5),
     `ldk-node#1050` (serialised `EventQueue`), and optional `aws-lc-rs` rustls
     provider (`23d1c3b`, spec 01). Carries wallet-only patches
@@ -927,7 +927,9 @@ checked on the date in External evidence.
     broadcast-time splice application and `self_role` provenance,
     `prepared_onchain_txs` namespace and prepare/broadcast/RBF APIs,
     `ChannelClosed` extra fields, `tx_wallet_delta`, sweeper prevouts in
-    wallet graph, read-only send and splice-out estimates, spec 03),
+    wallet graph, read-only send and splice-out estimates, 25 sat/kWu on-chain
+    send floor, `Node::onchain_fee_estimates`, and the +2 sat/kWu splice bump
+    RBF margin, spec 03),
     `Node::event_handled_async`, `Node::has_open_bump_claims`,
     `Node::close_bump_status` (`CloseBumpFundingNeeded`),
     `CloseChannelError` and
@@ -1247,7 +1249,7 @@ checked on the date in External evidence.
   commitment feerate would bring back the disagreement this spec rejects.
   Settled by an LDK Node hook that refuses an inbound channel by type, or a
   check once the channel exists and what the wallet does on a mismatch.
-- **Leaving the forks.** The wallet runs the fork's LDK Node `596e1da` on
+- **Leaving the forks.** The wallet runs the fork's LDK Node `a533ce2` on
   rust-lightning `79ba40fef` and the LSP its `8902f23` on rust-lightning
   `8653ce2e1` (both on branch `wallet-0.3`), through LDK Server `3c4a656`. The
   wallet also takes esplora-client, bdk_esplora, bitreq, vss-client-ng and
@@ -1271,7 +1273,9 @@ checked on the date in External evidence.
     and reservation, the close and claim fee planner,
     `Node::close_bump_status` with `CloseBumpFundingNeeded`,
     `CloseChannelError` with `Node::{close_channel_detailed,
-    force_close_channel_detailed}`, `Event::SpliceDiscarded` (variant 249, `FundingTxCandidate.user_splice_id`
+    force_close_channel_detailed}`, 25 sat/kWu on-chain send floor,
+    `Node::onchain_fee_estimates`, and the +2 sat/kWu splice bump RBF margin,
+    `Event::SpliceDiscarded` (variant 249, `FundingTxCandidate.user_splice_id`
     at fork TLV `1_000_001`), `Node::splice_in_with_inputs`,
     `Node::splice_request_pending`, the splice min-depth knobs, the LSPS2
     splice-in service with its advertised-cap planner,

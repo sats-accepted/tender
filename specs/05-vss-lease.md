@@ -568,7 +568,7 @@ Hard constraints:
 
 ### LDK Node
 
-- **Background broadcast** (fork `596e1da`, checked 2026-12-31):
+- **Background broadcast** (fork `a533ce2`, checked 2026-12-31):
   `src/tx_broadcaster.rs:244-262` queues each package and
   `src/chain/mod.rs:642-682` drains the queue to the chain source in a
   background loop. Before it sends, it records facts about the package in the
@@ -585,7 +585,7 @@ Hard constraints:
   `vss_schema_version`. `build_with_header_provider` (`:1092-1118`) collapses
   setup errors into `VssStoreBuildError::StoreSetupFailed`, which becomes
   `BuildError::KVStoreSetupFailed` (`src/builder.rs:931-933`).
-- **`VssStore` encryption, runtime and retries** (fork `596e1da`, checked
+- **`VssStore` encryption, runtime and retries** (fork `a533ce2`, checked
   2026-12-31; `src/io/vss_store.rs`): the `V1` schema obfuscates
   `primary#secondary` and `key` (`:570-600`), passes the obfuscated key as AAD
   (`:730, 742`), and derives encryption and obfuscation keys by HMAC-SHA256
@@ -599,30 +599,30 @@ Hard constraints:
   oversized-response errors (`:1077-1112`). Its builder warns that an
   unrecoverable persistence failure may panic LDK (`:1449`).
 - **`vss_seed_bytes` derivation and `NodeEntropy` visibility** (fork
-  `596e1da`, checked 2026-12-31): `build_with_header_provider`
+  `a533ce2`, checked 2026-12-31): `build_with_header_provider`
   (`src/io/vss_store.rs:1554-1580`) derives `vss_seed_bytes` via
   `Xpriv::new_master(network, node_entropy.to_seed_bytes())` at `m/877'`.
   `NodeEntropy::to_seed_bytes` is `pub(crate)` (`src/entropy.rs:62`), so an
   embedder cannot read the seed back from `NodeEntropy`.
-- **Startup wind-down and quiescence** (upstream `09dc294` and fork `596e1da`,
+- **Startup wind-down and quiescence** (upstream `09dc294` and fork `a533ce2`,
   checked 2026-12-31): upstream `Node::start` winds a partial start down with
   `shutdown()` (`src/lib.rs:303-320`), `Node::stop` returns
   `Error::NotRunning` on an unstarted node (`:960-976`), and the runtime aborts
   tasks that time out without reporting it (`src/runtime.rs:197-268`). The
   fork's `shutdown()` returns whether every task ended
-  (`src/lib.rs:4092-4119`), and `Node::stop_with_quiescence` reports it
-  (`:1087`).
-- **Empty store** (fork `596e1da`, checked 2026-12-31): when `ChannelManager`
+  (`src/lib.rs:4109-4136`), and `Node::stop_with_quiescence` reports it
+  (`:1092`).
+- **Empty store** (fork `a533ce2`, checked 2026-12-31): when `ChannelManager`
   is not found (`src/builder.rs:2574-2620`), LDK Node constructs a fresh one
   with no channels.
-- **`PostgresStore` lease precedent** (fork `596e1da`, checked 2026-12-31;
+- **`PostgresStore` lease precedent** (fork `a533ce2`, checked 2026-12-31;
   `src/io/postgres_store/mod.rs:48-51, 134-142, 228-279, 342-370, 651-685,
   871-915, 933-980`; `src/builder.rs:978-1000`): takes a 30 s lease
   (`BuildError::KVStoreAlreadyInUse` if held), renews every 10 s with a 10 s
   timeout, checks the lease with `FOR KEY SHARE` on every write and remove,
   releases best-effort on drop, and panics on lease loss, requiring
   `panic = "abort"`.
-- **Lazy removals** (fork `596e1da`, checked 2026-12-31;
+- **Lazy removals** (fork `a533ce2`, checked 2026-12-31;
   `src/io/vss_store.rs`): a `lazy: true` `remove` waits for a store-wide
   permit, then its key's lock, and goes over a second `VssClient`
   (`:345-410, 151`), because a client sends everything over one connection, on

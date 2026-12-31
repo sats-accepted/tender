@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+    branches:
+      - master
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  commit-msg:
+    name: Commit messages
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Check PR commit messages
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp)
+          trap 'rm -f "$tmp"' EXIT
+          failed=0
+          mapfile -t commits < <(git rev-list "${BASE}..${HEAD}")
+          if [[ ${#commits[@]} -eq 0 ]]; then
+            echo "commit-msg: no commits found in ${BASE}..${HEAD}" >&2
+            exit 1
+          fi
+          for sha in "${commits[@]}"; do
+            git log -1 --format=%B "$sha" > "$tmp"
+            if ! GIT_EDITOR=: bash .githooks/commit-msg "$tmp"; then
+              echo "commit-msg: failed for $sha" >&2
+              failed=1
+            fi
+          done
+          exit "$failed"
+
+  check:
+    name: Repository and flake checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+
+      - name: Setup Cachix
+        uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d # v18.0.0
+        with:
+          name: sats-accepted
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+
+      - name: Run repository checks
+        run: nix develop --command just parallel check-headers check-hygiene check-core-graph check-lightning-features check-docs
+
+      - name: Run Nix flake check
+        run: nix flake check --print-build-logs

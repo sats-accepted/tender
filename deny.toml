@@ -17,7 +17,7 @@ ignore = [
 multiple-versions = "warn"
 deny = [
     # RUSTSEC-2026-0543 is ignored only for these parents (spec 00, External evidence).
-    { crate = "chrono", wrappers = ["ldk-node", "lightning-liquidity"] },
+    { crate = "chrono", wrappers = ["tender-ldk-engine", "lightning-liquidity"] },
 ]
 
 [licenses]
@@ -63,7 +63,6 @@ allow-git = [
   "https://github.com/amackillop/bdk",
   "https://github.com/amackillop/bitcoin-payment-instructions",
   "https://github.com/amackillop/corepc",
-  "https://github.com/amackillop/ldk-node",
   "https://github.com/amackillop/rust-esplora-client",
   "https://github.com/amackillop/rust-lightning",
   "https://github.com/amackillop/vss-client",

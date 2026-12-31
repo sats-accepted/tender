@@ -118,6 +118,7 @@
           inherit (pkgs)
             lib
             runCommand
+            stdenv
             cargo-hakari
             nodejs
             typescript
@@ -213,6 +214,13 @@
 
             echo "Development Environment Ready."
             echo "================================================================================"
+          ''
+          + pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+            export LD_LIBRARY_PATH="${
+              pkgs.lib.makeLibraryPath [
+                pkgs.stdenv.cc.cc.lib
+              ]
+            }''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           '';
         };
 

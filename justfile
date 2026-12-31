@@ -164,8 +164,8 @@ check-headers:
     fail() { echo "$1: $2" >&2; failed=1; }
     # Captured first, so a failing listing stops the recipe instead of checking nothing.
     listed=$(git ls-files 'crates/*.rs')
-    # cargo hakari generates the workspace-hack, and regenerates over any edit.
-    files=$(grep -vE '^crates/workspace-hack/' <<< "$listed" || true)
+    # cargo hakari generates the workspace-hack, and crates/ldk-engine carries upstream MIT/Apache-2.0 headers at line 1.
+    files=$(grep -vE '^crates/(workspace-hack|ldk-engine)/' <<< "$listed" || true)
     [ -n "$files" ] || { echo "check-headers: no module to check" >&2; exit 1; }
     while IFS= read -r file; do
         # Captured first: sed quits early, and pipefail would fail on git's SIGPIPE.
@@ -278,11 +278,13 @@ check-lightning-features:
     mapfile -t members <<< "$names"
     sets=
     for m in "${members[@]}"; do
-        features=$(cargo tree --locked -p "$m" -e features -i lightning --target all --prefix none \
+        features=$(cargo tree --locked -p "$m" -e normal,features -i lightning --target all --prefix none \
             | sed -n 's/^lightning feature "\([^"]*\)".*/\1/p' | sort -u | paste -sd ' ')
         [ -n "$features" ] || { echo "check-lightning-features: $m builds lightning with no feature" >&2; exit 1; }
         [[ " $features " != *" compact-graph "* ]] \
             || { echo "check-lightning-features: $m builds lightning with compact-graph: $features" >&2; exit 1; }
+        [[ " $features " != *" _test_utils "* ]] \
+            || { echo "check-lightning-features: $m builds lightning with _test_utils: $features" >&2; exit 1; }
         sets+="$m: $features"$'\n'
     done
     sets=${sets%$'\n'}

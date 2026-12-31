@@ -3,6 +3,7 @@
 {
   lib,
   runCommand,
+  stdenv,
   craneLib,
   cargo-hakari,
   nodejs,
@@ -178,16 +179,14 @@ let
           "sha256-Tw6YuFOWEkV1xG/ALbnQ9jkZ3pU476s3Ij3T4YDR3/s=";
         "git+https://github.com/amackillop/corepc.git?rev=a3c8aa8#a3c8aa81b77b6f0a71c0b61f91948c7b57c200f2" =
           "sha256-ZwTBYCIlSduMQnp0InCSJfrfGJeS4Ak9lsSo0hUaTIQ=";
-        "git+https://github.com/amackillop/ldk-node?rev=6d3123f1c2b49c141b160b7742f2b022c79bcc64#6d3123f1c2b49c141b160b7742f2b022c79bcc64" =
-          "sha256-viLnEgg2Ys82ltqBy7dXkRNKwHraKkVOQ+xp1iLtCZw=";
         "git+https://github.com/amackillop/rust-esplora-client?rev=1dcd91d090ebe2ac8c4194bdb3cbbab66b6ddcf6#1dcd91d090ebe2ac8c4194bdb3cbbab66b6ddcf6" =
           "sha256-EeKST8HtzKk6cgBfg2uzH0sZTaJP6vmw+GHii1/7WkQ=";
         "git+https://github.com/amackillop/rust-esplora-client?rev=6ad227829479b675c4cbdb3e21909e2858da2a65#6ad227829479b675c4cbdb3e21909e2858da2a65" =
           "sha256-UBnNENOZc4D8AMas3biG7XwCtNyvHKK8pomQ+Bb2FT4=";
         "git+https://github.com/amackillop/rust-lightning?rev=1e8a300cc08e0f77ef37f724a8301eefa583a524#1e8a300cc08e0f77ef37f724a8301eefa583a524" =
           "sha256-R1QeM50C/dXp2zdPKzQms7VLTCKVAlB/fSStV3ypzqQ=";
-        "git+https://github.com/amackillop/vss-client.git?rev=acfc061a77e805c54ca56972cf65886b907d9362#acfc061a77e805c54ca56972cf65886b907d9362" =
-          "sha256-LNeIf1iQ8bKCCUdsf1LdKdvPEV778Fon69gmpuO8bGs=";
+        "git+https://github.com/amackillop/vss-client.git?rev=e724f4f3d53c98b5c95c9b595c272ae1ebdabf1c#e724f4f3d53c98b5c95c9b595c272ae1ebdabf1c" =
+          "sha256-/RbyMik+cL1kTU7es8I9DXDmxlBEPDsPSjeTRvYjvdg=";
       };
     };
   };
@@ -196,6 +195,7 @@ let
   extraFeatures = {
     "crates/api" = [ "openapi" ];
     "crates/daemon" = [ "fault-injection" ];
+    "crates/ldk-engine" = [ "storage-vss" ];
     "crates/node" = [
       "fault-injection"
       "storage-vss"
@@ -204,6 +204,7 @@ let
 
   # The features a member's tests run with besides its defaults.
   testFeatures = {
+    "crates/ldk-engine" = [ "storage-vss" ];
     "crates/node" = [ "storage-vss" ];
   };
 
@@ -271,6 +272,7 @@ let
   ownLints = [
     "crates/api"
     "crates/core"
+    "crates/ldk-engine"
     "crates/node"
     "crates/web"
   ];
@@ -328,6 +330,10 @@ let
         cargoExtraArgs =
           "--locked -p ${pnameOf dir}"
           + lib.concatMapStrings (f: " --features ${f}") (testFeatures.${dir} or [ ]);
+      }
+      // lib.optionalAttrs (dir == "crates/ldk-engine" && stdenv.hostPlatform.isLinux) {
+        # lightning/_test_utils pulls bitcoinconsensus, which links libstdc++.
+        LD_LIBRARY_PATH = lib.makeLibraryPath [ stdenv.cc.cc.lib ];
       }
     );
 

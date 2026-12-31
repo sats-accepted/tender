@@ -19,16 +19,18 @@ bitcoin = { version = "0.32", features = ["base64", "rand-std", "serde"] }
 bitcoin-units = { version = "0.1", default-features = false, features = ["serde", "std"] }
 bitcoin_hashes = { version = "0.14", features = ["io", "serde"] }
 bitflags = { version = "2", default-features = false, features = ["std"] }
+futures-channel = { version = "0.3", default-features = false, features = ["sink", "std"] }
+futures-sink = { version = "0.3" }
 futures-util = { version = "0.3", features = ["channel", "io", "sink"] }
 getrandom = { version = "0.3", default-features = false, features = ["std"] }
 hex-conservative = { version = "0.2" }
 hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["http1", "server", "service", "tokio"] }
-ldk-node = { git = "https://github.com/amackillop/ldk-node", rev = "6d3123f1c2b49c141b160b7742f2b022c79bcc64", default-features = false, features = ["aws-lc-rs", "chain-esplora", "storage-sqlite-bundled", "storage-vss"] }
 lightning-invoice = { git = "https://github.com/amackillop/rust-lightning", rev = "1e8a300cc08e0f77ef37f724a8301eefa583a524", default-features = false, features = ["serde", "std"] }
 memchr = { version = "2" }
 num-traits = { version = "0.2", default-features = false, features = ["std"] }
 percent-encoding = { version = "2" }
+proptest = { version = "1" }
 prost = { version = "0.11" }
 rustix = { version = "1", default-features = false, features = ["fs", "process", "std", "termios"] }
 rustls = { version = "0.23", default-features = false, features = ["prefer-post-quantum", "ring", "std", "tls12"] }
@@ -50,32 +52,48 @@ syn-7b89eefb6aaa9bf3 = { package = "syn", version = "3", features = ["extra-trai
 syn-f595c2ba2a3f28df = { package = "syn", version = "2", features = ["extra-traits", "full", "visit"] }
 
 [target.aarch64-apple-darwin.dependencies]
+errno = { version = "0.3" }
+futures-channel = { version = "0.3" }
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "client-proxy"] }
 libc = { version = "0.2" }
+rustix = { version = "1" }
+sync_wrapper = { version = "1", default-features = false, features = ["futures"] }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
 
 [target.aarch64-apple-darwin.build-dependencies]
 libc = { version = "0.2" }
 
 [target.aarch64-unknown-linux-gnu.dependencies]
+futures-channel = { version = "0.3" }
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "client-proxy"] }
 libc = { version = "0.2" }
+linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "ioctl", "no_std", "prctl"] }
+rustix = { version = "1" }
+sync_wrapper = { version = "1", default-features = false, features = ["futures"] }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
 
 [target.aarch64-unknown-linux-gnu.build-dependencies]
 libc = { version = "0.2" }
 
 [target.x86_64-apple-darwin.dependencies]
+errno = { version = "0.3" }
+futures-channel = { version = "0.3" }
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "client-proxy"] }
 libc = { version = "0.2" }
+rustix = { version = "1" }
+sync_wrapper = { version = "1", default-features = false, features = ["futures"] }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
 
 [target.x86_64-apple-darwin.build-dependencies]
 libc = { version = "0.2" }
 
 [target.x86_64-unknown-linux-gnu.dependencies]
+futures-channel = { version = "0.3" }
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "client-proxy"] }
 libc = { version = "0.2" }
+linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "ioctl", "no_std", "prctl"] }
+rustix = { version = "1" }
+sync_wrapper = { version = "1", default-features = false, features = ["futures"] }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
 
 [target.x86_64-unknown-linux-gnu.build-dependencies]
@@ -87,5 +105,4 @@ libc = { version = "0.2" }
 # bitcoin-payment-instructions turns on; without it, tender-regtest compiles LDK Node a second time.
 [dependencies.lightning]
 version = "0.3.0-rc5"
-default-features = false
-features = ["dnssec"]
+features = ["dnssec", "std"]

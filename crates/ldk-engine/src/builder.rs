@@ -2050,25 +2050,6 @@ fn build_with_store_internal(
         close_bump_config,
     ));
 
-    let stop_sequence = StopSequence {
-        runtime: Arc::clone(&runtime),
-        stop_sender: stop_sender.clone(),
-        background_processor_stop_sender: background_processor_stop_sender.clone(),
-        peer_manager: Arc::clone(&peer_manager),
-        logger: Arc::clone(&logger),
-    };
-    spawn_fail_stop_task(
-        fail_stop_woken,
-        Arc::downgrade(&fail_stop),
-        Arc::clone(&is_running),
-        Arc::clone(&run_state),
-        stop_sequence,
-    )
-    .map_err(|e| {
-        log_error!(logger, "Failed to spawn the fail-stop task: {}", e);
-        BuildError::RuntimeSetupFailed
-    })?;
-
     let reservations = Arc::new(Reservations::new(
         Arc::clone(&payment_store),
         Arc::clone(&tombstones),
@@ -2085,6 +2066,25 @@ fn build_with_store_internal(
             None => BuildError::ReadFailed,
         });
     }
+
+    let stop_sequence = StopSequence {
+        runtime: Arc::clone(&runtime),
+        stop_sender: stop_sender.clone(),
+        background_processor_stop_sender: background_processor_stop_sender.clone(),
+        peer_manager: Arc::clone(&peer_manager),
+        logger: Arc::clone(&logger),
+    };
+    let fail_stop_task = spawn_fail_stop_task(
+        fail_stop_woken,
+        Arc::downgrade(&fail_stop),
+        Arc::clone(&is_running),
+        Arc::clone(&run_state),
+        stop_sequence,
+    )
+    .map_err(|e| {
+        log_error!(logger, "Failed to spawn the fail-stop task: {}", e);
+        BuildError::RuntimeSetupFailed
+    })?;
 
     Ok(Node {
         runtime,
@@ -2120,6 +2120,7 @@ fn build_with_store_internal(
         inbound_payment_hash_index,
         is_running,
         fail_stop,
+        fail_stop_task: Some(fail_stop_task),
         run_state,
         node_metrics,
         pending_funding_fee_rates: Arc::new(Mutex::new(std::collections::HashMap::new())),

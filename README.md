@@ -31,8 +31,11 @@ it with mainnet funds.
 
 - `tender-core`: the pure core, with amounts, limits, and rules. It does not
   do I/O.
-- `tender-node`: the library, which wraps LDK Node. The daemon embeds it, as
-  an app would.
+- `tender-ldk-engine`: the internal LDK and BDK engine, extracted from LDK
+  Node and trimmed to the stores, Esplora chain source, and LSPS2 client
+  Tender uses.
+- `tender-node`: the library, which wraps `tender-ldk-engine`. The daemon
+  embeds it, as an app would.
 - `tender-daemon`: `tenderd`, which runs the library and serves an HTTP API
   on a Unix socket.
 - `tender-cli`: `tender`, a command-line client of that API.

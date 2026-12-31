@@ -251,7 +251,7 @@ footer {
 <header>
 <h1>Tender, explained</h1>
 <p class="lede">Self-custodial Lightning for merchants with one channel to the LSP, one spendable balance, and zero channel management. This page is a visual map; the <a href="../specs/00-overview.md">specs</a> hold the full rules and external evidence.</p>
-<p class="stamp">Checked against the code at <code class="commit" id="checked-against">f8ce9fe</code>. See <a href="../README.md">README.md</a> to build and run the local regtest stack.</p>
+<p class="stamp">Checked against the code at <code class="commit" id="checked-against">0254ee2</code>. See <a href="../README.md">README.md</a> to build and run the local regtest stack.</p>
 </header>
 
 <nav aria-label="Contents">
@@ -913,7 +913,8 @@ footer {
 <tbody>
 <tr><td><a href="../crates/core/src/lib.rs"><code>crates/core</code></a></td><td>Pure domain types, fee limits, splice-in/out decisions, balance &amp; activity math</td></tr>
 <tr><td><a href="../crates/api/src/lib.rs"><code>crates/api</code></a></td><td>HTTP JSON wire DTOs, RFC 9457 problems, SSE parser</td></tr>
-<tr><td><a href="../crates/node/src/lib.rs"><code>crates/node</code></a></td><td>Embeddable wallet library wrapping our LDK Node fork, event loop, and store</td></tr>
+<tr><td><a href="../crates/ldk-engine/src/lib.rs"><code>crates/ldk-engine</code></a></td><td>Internal LDK/BDK engine extracted from LDK Node (Esplora, SQLite/VSS, LSPS2 client)</td></tr>
+<tr><td><a href="../crates/node/src/lib.rs"><code>crates/node</code></a></td><td>Embeddable wallet library wrapping <code>tender-ldk-engine</code>, event loop, and store</td></tr>
 <tr><td><a href="../crates/daemon/src/main.rs"><code>crates/daemon</code></a></td><td><code>tenderd</code> Unix-socket HTTP + SSE daemon and CLI configuration</td></tr>
 <tr><td><a href="../crates/cli/src/main.rs"><code>crates/cli</code></a></td><td><code>tender</code> command-line client and <code>tender web</code> launcher</td></tr>
 <tr><td><a href="../crates/web/src/bridge.rs"><code>crates/web</code></a></td><td><code>127.0.0.1</code> signed HTTP bridge and TypeScript web page (<code>crates/web/page/</code>)</td></tr>

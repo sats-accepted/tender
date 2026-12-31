@@ -653,7 +653,7 @@ path names another crate.
 
 ### vss-client-ng
 
-- Fork `acfc061a`, checked 2026-12-31:
+- Fork `e724f4f`, checked 2026-12-31:
   - `src/util/storable_builder.rs:46-104`: authenticates `PlaintextBlob {
     value, version }` under ChaCha20-Poly1305 with `aad`.
   - `src/types.rs:48-66, 112-130, 146-177, 222-258, 435-441`:

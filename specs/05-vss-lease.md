@@ -653,13 +653,17 @@ Hard constraints:
 
 ### vss-client-ng
 
-- **Retries, request timeouts and `SigsAuth`** (fork `acfc061a`, checked
+- **Retries, request timeouts and `SigsAuth`** (fork `e724f4f`, checked
   2026-12-31):
   - `MaxTotalDelayRetryPolicy` (`src/util/retry.rs:208-226`) caps accumulated
     retry delay; the limits are the caller's (LDK Node's are above).
     `VssClient::put_object` and `delete_object` (`src/client.rs:134-190`)
     resend the same request, so its `lease_epoch` and `key_seq` reach the
-    server unchanged.
+    server unchanged. `VssClient::send_once` (`src/client.rs:324-332`) maps
+    headerless HTTP 429, 500, 502, 503 and 504 responses to
+    `VssError::InternalServerError` before checking `vss-protocol-version`, so
+    proxy-generated transient errors retry instead of failing as
+    `VSSVersionMismatchError`.
   - Per-request timeout is 10 s (`src/client.rs:24, 309`) and 5 s for
     `renewLease` (`:25, 228-233`). Each of the two requests of an LNURL-auth
     login has 10 s (`src/headers/lnurl_auth_jwt.rs:51, 94, 108`). Inference: a

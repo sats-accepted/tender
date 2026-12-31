@@ -895,10 +895,15 @@ checked on the date in External evidence.
 - **Current fork pins** (`github.com/amackillop/ldk-node` and
   `github.com/amackillop/ldk-server`, both branch `wallet-0.3`; checked
   2026-12-31):
-  - **Wallet LDK Node (`6d3123f`, on rust-lightning `1e8a300cc`)**: based on
+  - **Wallet engine (`crates/ldk-engine`, extracted from `amackillop/ldk-node`
+    `6d3123f` on rust-lightning `1e8a300cc`, checked 2026-12-31)**: based on
     upstream main past `09dc294` plus `ldk-node#1231` (v0.3.0-rc5),
     `ldk-node#1050` (serialised `EventQueue`), and optional `aws-lc-rs` rustls
-    provider (`23d1c3b`, spec 01). Carries wallet-only patches
+    provider (`23d1c3b`, spec 01), trimmed in-repo to Esplora, SQLite/VSS, and
+    LSPS2 client (UniFFI, bitcoind, filesystem/postgres stores, LSPS1, LSPS2
+    service, probing, LNURL-auth, and BOLT 12 wrappers removed; `OnionMessenger`,
+    `LSPS2Router`, `LSPS2Client`, `PaymentMetadata`, and `PaymentKind` TLV
+    compatibility preserved). Carries wallet-only patches
     detailed in specs 01, 03, 04, 05 and 06 and listed in Open questions (Leaving
     the forks): Esplora response limits and raw walk; `sqlite-thin` WAL +
     `FULL` durability (`BuildError::KVStoreDurabilityModeUnsupported`, spec
@@ -1180,9 +1185,11 @@ checked on the date in External evidence.
 ### Other forks and dependencies
 
 - **`vss-client-ng`** (`github.com/amackillop/vss-client`, branch `wallet-0.6`
-  `acfc061a` on 0.6.0, pinned by LDK Node; checked 2026-12-30): adds the four
-  lease RPCs and the `lease_epoch` and `key_seq` fields, caps response bodies
-  at 16 MiB by default, and depends on the `bitreq` fork below.
+  `e724f4f` on 0.6.0, pinned by `crates/ldk-engine`; checked 2026-12-31): adds
+  the four lease RPCs and the `lease_epoch` and `key_seq` fields, caps response
+  bodies at 16 MiB by default, maps headerless HTTP 429/500/502/503/504
+  responses to `InternalServerError` so retries proceed, and depends on the
+  `bitreq` fork below.
 - **`bitreq`** (`github.com/amackillop/corepc`, branch `keep-alive-0.3.8`
   `a3c8aa8` on 0.3.8; checked 2026-12-30): HTTP/1.1 connection reuse with a
   5 s idle limit, and a separate cap on error response bodies. LDK Node and

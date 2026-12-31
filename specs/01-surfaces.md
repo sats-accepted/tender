@@ -1227,8 +1227,10 @@ freshness are in spec 06, External evidence.
 
 ### rust-lightning
 
-- **Inbound claim window** (checked 2026-11-19, `d7a9806`; Bitcoin Core
-  `6b83576`): LDK claims a payment to an invoice it made until
+All at fork `1e8a300cc`, checked 2027-01-01.
+
+- **Inbound claim window** (Bitcoin Core `6b83576` checked 2026-11-19): LDK
+  claims a payment to an invoice it made until
   `highest_seen_timestamp + invoice_expiry_delta_secs as u64 + 7200`, adding
   two hours as a buffer (`calculate_absolute_expiry`,
   `lightning/src/ln/inbound_payment.rs:271-279`). `highest_seen_timestamp` is
@@ -1237,122 +1239,127 @@ freshness are in spec 06, External evidence.
   Inference: no payment is claimed later than four hours past the invoice's
   stated expiry, provided header-time skew at creation plus sync lag at arrival
   do not exceed two hours and the host clock does not jump past the deadline.
-- **Network validation** (checked 2026-12-21, `9eddac4ff`):
-  `pay_for_bolt11_invoice` rejects wrong-network invoices as `UnsupportedChain`
-  before amount or route checks (`lightning/src/ln/outbound_payment.rs:1087-1090`),
-  but `is_valid_for_network` treats simnet as valid on regtest
+- **Network validation**: `pay_for_bolt11_invoice` rejects wrong-network
+  invoices as `UnsupportedChain` before amount or route checks
+  (`lightning/src/ln/outbound_payment.rs:1087-1090`), but
+  `is_valid_for_network` treats simnet as valid on regtest
   (`lightning-invoice/src/lib.rs:1649-1655`). Inference: the wallet keeps its
   own network check so simnet is rejected on regtest and the found currency is
   named.
-- **Preimage replay on startup** (checked 2026-12-21, `9eddac4ff`):
-  `ChannelManager::read` re-queues `Event::PaymentClaimed` while a
-  `ChannelMonitor` still stores the payment preimage
-  (`lightning/src/ln/channelmanager.rs:21759-21765, 21795-21799`), pruned by
+- **Preimage replay on startup**: `ChannelManager::read` re-queues
+  `Event::PaymentClaimed` while a `ChannelMonitor` still stores the payment
+  preimage (`lightning/src/ln/channelmanager.rs:21759-21800`,
+  `queue_payment_claimed_event` at `:21795`), pruned by
   `ChannelMonitorImpl::provide_secret`
-  (`lightning/src/chain/channelmonitor.rs:3558-3586`) once the HTLC leaves
+  (`lightning/src/chain/channelmonitor.rs:3588-3616`) once the HTLC leaves
   current and previous holder commitments and unrevoked counterparty
   commitments.
-- **Outbound pruning and expiry** (checked 2026-12-22, `9eddac4ff`): LDK keeps
-  a succeeded payment with no HTLC left for seven timer ticks and prunes it on
-  the eighth (`lightning/src/ln/outbound_payment.rs:59, 2549-2551`), and drops
-  an abandoned one once no parts remain (`:2695-2706`). Until then, a send to
-  its ID is refused as a duplicate. Inbound expiry fails an HTLC only once its
-  expiry is before the latest block timestamp (`inbound_payment.rs:497-500`,
-  lagging wall time per `channelmanager.rs:3037-3040`), while outbound refuses
-  past wall-clock expiry (`outbound_payment.rs:1706-1712`).
+- **Outbound pruning and expiry**: LDK keeps a succeeded payment with no HTLC
+  left for seven timer ticks and prunes it on the eighth
+  (`lightning/src/ln/outbound_payment.rs:59, 2549-2551`), and drops an
+  abandoned one once no parts remain (`:2695-2708`). Until then, a send to its
+  ID is refused as a duplicate. Inbound expiry fails an HTLC only once its
+  expiry is before the latest block timestamp
+  (`lightning/src/ln/inbound_payment.rs:498-501`, lagging wall time per
+  `lightning/src/ln/channelmanager.rs:3040`), while outbound refuses past
+  wall-clock expiry (`lightning/src/ln/outbound_payment.rs:1707-1713`).
 
 ### LDK Node
 
+Wallet-engine references below are in `crates/ldk-engine` (extracted from
+`amackillop/ldk-node` `6d3123f`, checked 2027-01-01).
+
 - **BOLT11 sends and failure reasons**: a BOLT11 send takes the payment hash as
   its `PaymentId`; pending or succeeded records return `DuplicatePayment`, and
-  immediate LDK refusals record `Failed` and return `PaymentSendingFailed`
-  (`send_internal`, `src/payment/bolt11.rs:156-254` at `ef03aee`, checked
-  2026-11-19) or `RouteNotFound` (at `4bd5aaa`, spec 00, External evidence).
-  `send_internal` maps `UnsupportedChain` to `Error::InvalidNetwork` after
-  checking duplicates (`src/payment/bolt11.rs:168, 233-238` at `1567da0`,
-  checked 2026-12-21). Upstream `PaymentDetails` has no failure-reason field
-  (`src/payment/store.rs:61-91` at `ef03aee`, checked 2026-11-17); the fork
-  stores the failure reason beside the attempt, outside `PaymentDetails` (at
-  `c7cb3aa`, checked 2026-12-23): a new attempt starts with none
-  (`src/payment/store.rs:155-162`), rollback and attempt-bound LDK failures
-  write the reason atomically with the failure (`:556-576`,
-  `src/event.rs:2715-2732`), `Node::payment_record` reads details and failure
-  together (`src/lib.rs:3203-3214`), and legacy failed records without an
-  attempt carry `FailureProvenance::Legacy` (`src/payment/store.rs:343-375`).
+  immediate LDK refusals record `Failed` and return `PaymentSendingFailed` or
+  `RouteNotFound` (`send_internal`,
+  `crates/ldk-engine/src/payment/bolt11.rs:191-310`, `DuplicatePayment` at
+  `:285`, `RouteNotFound` via `refused_hand_off` at `:300` and
+  `crates/ldk-engine/src/payment/reservation.rs:299-314`). `send_internal` maps
+  `UnsupportedChain` to `Error::InvalidNetwork` after checking duplicates
+  (`crates/ldk-engine/src/payment/bolt11.rs:299`). Upstream `PaymentDetails`
+  has no failure-reason field (`crates/ldk-engine/src/payment/store.rs:69-99`);
+  `tender-ldk-engine` stores the failure reason beside the attempt, outside
+  `PaymentDetails`: a new attempt starts with none (`new_attempt`,
+  `crates/ldk-engine/src/payment/store.rs:168-175`), rollback (`roll_back`,
+  `:664-696`) and attempt-bound LDK failures
+  (`crates/ldk-engine/src/event.rs:2914-2960`) write the reason atomically with
+  the failure, `Node::payment_record` reads details and failure together
+  (`crates/ldk-engine/src/lib.rs:3619-3625`), and legacy failed records without
+  an attempt carry `FailureProvenance::Legacy`
+  (`crates/ldk-engine/src/payment/store.rs:401`).
 - **Inbound BOLT11 records and claims**: `receive_inner` creates no payment
-  record (`src/payment/bolt11.rs:90-114` at `ef03aee`, checked 2026-11-17). A
-  record is created only when a payment is claimable (at `5138502`, checked
-  2026-11-26: `src/event.rs:1583, 1630-1665`), after skimmed-fee
-  (`src/event.rs:1448-1507`) and unknown-TLV (`:1377-1394`) checks, with the
-  amount net of the LSP's withheld fee (`src/event.rs:1652`,
-  `src/payment/store.rs:68-76`). An arriving payment carries its preimage in
-  `PaymentPurpose::Bolt11InvoicePayment`, so claiming needs no wallet record
-  (`src/event.rs:1529-1548` at `5138502`, checked 2026-11-26).
-  `PaymentClaimable` claims again with the stored preimage on a `Succeeded`
-  record or any `Spontaneous` record (`src/event.rs:1919-1941` at `c7cb3aa`,
-  checked 2026-12-22). Inference: the wallet must store open invoices and
-  first-attempt failure reasons itself, and a duplicate payment that settles is
-  kept by an LDK Node payee.
-- **Claim event deduplication** (checked 2026-12-21, `1567da0`): `PaymentStore`
-  persists `emitted_claim_ids: Vec<PaymentId>` at fork-private odd TLV
-  `1_000_001` (`src/payment/store.rs:114-396`). Under
+  record (`crates/ldk-engine/src/payment/bolt11.rs:114-141`). A record is
+  created only when a payment is claimable (`LdkEvent::PaymentClaimable`,
+  `crates/ldk-engine/src/event.rs:2074-2490`), after unknown-TLV (`:2101`) and
+  skimmed-fee (`:2196-2235`) checks, with the amount net of the LSP's withheld
+  fee. An arriving payment carries its preimage in
+  `PaymentPurpose::Bolt11InvoicePayment` (`:2361-2403`), so claiming needs no
+  wallet record. `PaymentClaimable` claims again with the stored preimage on a
+  `Succeeded` record or any `Spontaneous` record (`:2128-2150`). Inference: the
+  wallet must store open invoices and first-attempt failure reasons itself, and
+  a duplicate payment that settles is kept by an LDK Node payee.
+- **Claim event deduplication**: `PaymentStore` persists
+  `emitted_claim_ids: Vec<PaymentId>` at fork-private odd TLV `1_000_001`
+  (`crates/ldk-engine/src/payment/store.rs:141, 212, 236, 304`). Under
   `inbound_payment_hash_index.lock_claim` (shared with `Node::remove_payment`,
-  which Tender does not call; removing a payment while a monitor still holds its
-  preimage would let LDK Node replay it on the next start), `PaymentClaimed`
-  skips queuing when an `Inbound` record already contains `claim_id`, and
-  otherwise uses `EventQueue::add_event_then` to suppress duplicates in
+  `crates/ldk-engine/src/lib.rs:3673`, which Tender does not call; removing a
+  payment while a monitor still holds its preimage would let LDK Node replay it
+  on the next start), `PaymentClaimed`
+  (`crates/ldk-engine/src/event.rs:2555-2758`) skips queuing when an `Inbound`
+  record already contains `claim_id`, and otherwise uses
+  `EventQueue::add_event_then` to suppress duplicates in
   `published_in_process_claims` (at most one copy per process during sustained
   `payment_store` write failures) or already unhandled in the queue, persisting
   `Event::PaymentReceived` before updating `payment_store` with
   `emitted_claim_id`, and publishing to memory and waking waiters once queue
   persistence succeeds even if `payment_store` returns an error
-  (`src/event.rs:806-809, 831, 854-930, 1386-1412, 2214-2419`;
-  `src/lib.rs:3182-3203`).
-- **LSPS2 client and LSP quotes**: both timed-out and LSP-refused LSPS2 requests
-  return `Error::LiquidityRequestFailed` (at `ef03aee`, checked 2026-11-19:
-  `src/liquidity/client/lsps2/mod.rs:100-107, 904-916, 961-973`). Quote
-  negotiation retries timeouts and bLIP-52 error 201 up to 3 times
-  (`LEASE_NEGOTIATION_MAX_ATTEMPTS`, `mod.rs:76, 85-91, 483-505`), each with a
-  5 s timeout (`src/liquidity/mod.rs:52`). The client accepts only quotes valid
-  for the invoice's expiry plus 10 minutes and the 5 s timeout (`mod.rs:133-155`);
-  the LSP's LDK Node quotes 48 hours ahead (`LSPS2_GETINFO_REQUEST_EXPIRY`,
-  `src/liquidity/service/lsps2.rs:48` at `ed9f725`, as at `5138502` and
-  `98e4856`, checked 2026-11-26).
-- **Entropy redaction and TLS provider** (checked 2026-12-16, `c3eb0b6`):
-  `NodeEntropy` formats as `NODE ENTROPY` in `Display` and `Debug`
-  (`src/entropy.rs:115-125`). With `aws-lc-rs` off and no rustls
-  `CryptoProvider` installed, building fails with
-  `BuildError::TlsCryptoProviderMissing` (`src/builder.rs:247-251, 1615-1618`).
-- **Storage dir, logging, sync and status**: LDK Node uses
-  `Config::storage_dir_path` as given, opens `fs_store` under it
-  (`src/builder.rs:826-827`), and checks the network only when loading BDK
-  (`.check_network(config.network)`, `src/builder.rs:1847`; at `21aee69`,
-  checked 2026-12-13). Logging defaults to `<storage_dir_path>/ldk_node.log` at
-  `LogLevel::Debug` (`Builder::set_filesystem_logger`, `src/builder.rs:629-634,
-  2828-2856`; `Builder::set_log_facade_logger`, `:637-640`; at `cc477bc`,
-  checked 2026-12-18). `EsploraSyncConfig::default` enables
-  `BackgroundSyncConfig::default()` (Lightning every 30 s, on-chain every 80 s:
-  `src/config.rs:30-31, 768-777` at `7baa665`, checked 2026-12-14; clamped to
-  at least 10 s: `src/config.rs:30, 203, 721-729, 893-905` and
-  `src/chain/mod.rs:455-457` at `cc477bc`, checked 2026-12-18; the Lightning
-  interval's clamp: `src/chain/mod.rs:473-475` at `b108638`, checked
-  2026-12-30). At `7baa665`
-  (checked 2026-12-14), `Node::start` blocks on fee-rate update,
-  zero-fee-commitment support check, and Lightning wallet sync
-  (`initialize_wallets`, `src/chain/mod.rs:338-383`, called at
-  `src/lib.rs:468-476`), failing the start if any fails, but not on-chain sync;
-  the background loop drops sync errors after logging them
-  (`src/chain/mod.rs:466-489`, `src/chain/esplora.rs:186-220, 351-356`). A sync
-  that succeeds sets the wallet's timestamp in `NodeStatus`
-  (`src/chain/esplora.rs:168-177, 339-346`), documented as `None` until the
-  wallet has synced (`src/lib.rs:3211-3220`), and persists them across restarts
-  (`src/io/utils.rs:481`, `src/builder.rs:1649`). Because
-  `tokio::time::interval`'s first tick fires immediately (tokio 1.54.1,
-  `src/time/interval.rs:8-9`), a fresh start serves the last persisted on-chain
-  view until that first sync finishes. `Node::status`, `Node::list_peers`,
-  `NetworkGraph::node_count` and `channel_count` expose runtime diagnostics
-  (`src/lib.rs:1099-1130, 3165-3204, 3364-3400`; `src/graph.rs:42-44, 57-59` at
-  `6372e94`, checked 2026-12-18).
+  (`crates/ldk-engine/src/event.rs:847, 885-960`).
+- **LSPS2 client and LSP quotes**: both timed-out and LSP-refused LSPS2
+  requests return `Error::LiquidityRequestFailed`
+  (`crates/ldk-engine/src/liquidity/client/lsps2/mod.rs:87-106, 467, 583,
+  792`). Quote negotiation retries timeouts and bLIP-52 error 201 up to 3 times
+  (`LEASE_NEGOTIATION_MAX_ATTEMPTS`, `:78, 126-127`), each with a 5 s timeout
+  (`LIQUIDITY_REQUEST_TIMEOUT_SECS`, `crates/ldk-engine/src/liquidity/mod.rs:44`).
+  The client accepts only quotes valid for the invoice's expiry plus 10 minutes
+  (`LEASE_EXPIRY_MARGIN_SECS`, `mod.rs:147, 155-185`) and the 5 s timeout; the
+  LSP's LDK Node quotes 48 hours ahead (`LSPS2_GETINFO_REQUEST_EXPIRY`,
+  `src/liquidity/service/lsps2.rs:48` at `ed9f725`, checked 2026-11-26).
+- **Entropy redaction and TLS provider**: `NodeEntropy` formats as
+  `NODE ENTROPY` in `Display` and `Debug`
+  (`crates/ldk-engine/src/entropy.rs:86-96`). With `aws-lc-rs` off and no
+  rustls `CryptoProvider` installed, building fails with
+  `BuildError::TlsCryptoProviderMissing`
+  (`crates/ldk-engine/src/builder.rs:261, 1084, 2137`).
+- **Storage dir, logging, sync and status**: `tender-ldk-engine` uses
+  `Config::storage_dir_path` as given and checks the network when loading BDK
+  (`.check_network(config.network)`,
+  `crates/ldk-engine/src/builder.rs:1319, 1436`). Logging defaults to
+  `<storage_dir_path>/ldk_node.log` at `LogLevel::Debug`
+  (`Builder::set_filesystem_logger`, `crates/ldk-engine/src/builder.rs:695,
+  2183`; `Builder::set_log_facade_logger`, `:708`). `EsploraSyncConfig::default`
+  enables `BackgroundSyncConfig::default()` (Lightning every 30 s, on-chain
+  every 80 s: `crates/ldk-engine/src/config.rs:30-31, 645-653`; clamped to at
+  least 10 s: `WALLET_SYNC_INTERVAL_MINIMUM_SECS`, `:197`, and
+  `crates/ldk-engine/src/chain/mod.rs:283-306`). `Node::start` blocks on
+  fee-rate update, zero-fee-commitment support check, and Lightning wallet sync
+  (`initialize_wallets`, `crates/ldk-engine/src/chain/mod.rs:198-230`, called
+  at `crates/ldk-engine/src/lib.rs:468-476`), failing the start if any fails,
+  but not on-chain sync; the background loop drops sync errors after logging
+  them (`crates/ldk-engine/src/chain/mod.rs:318-325`,
+  `crates/ldk-engine/src/chain/esplora.rs:242-250, 429-438`). A sync that
+  succeeds sets the wallet's timestamp in `NodeStatus`
+  (`crates/ldk-engine/src/chain/esplora.rs:231-238, 420-427`), documented as
+  `None` until the wallet has synced
+  (`crates/ldk-engine/src/lib.rs:4224-4248`), and persists them across restarts
+  (`crates/ldk-engine/src/io/utils.rs:518`,
+  `crates/ldk-engine/src/builder.rs:1159`). Because `tokio::time::interval`'s
+  first tick fires immediately (tokio 1.54.1, `src/time/interval.rs:8-9`), a
+  fresh start serves the last persisted on-chain view until that first sync
+  finishes. `Node::status`, `Node::list_peers`, `NetworkGraph::node_count` and
+  `channel_count` expose runtime diagnostics
+  (`crates/ldk-engine/src/lib.rs:1086, 3815`;
+  `crates/ldk-engine/src/graph.rs:39, 64`).
 
 ### LDK Server
 
@@ -1391,7 +1398,7 @@ freshness are in spec 06, External evidence.
   - `50562a8`: ignores a single valid optional `pop` that would not open a
     local app (BIP 321 appendix), while still rejecting duplicate or malformed
     `pop`/`req-pop`.
-- **Amount consistency and async/no-std behaviour** (checked 2026-12-21,
+- **Amount consistency and async/no-std behaviour** (checked 2027-01-01,
   `50562a8`): Lightning methods must match to the msat (`src/lib.rs:1047-1055`),
   Cashu `sat`/`msat` methods must match (`:115-123, 1057-1065`), and any two
   amounts (including `amount=`) may differ by at most `MAX_AMOUNT_DIFFERENCE`
@@ -1399,17 +1406,16 @@ freshness are in spec 06, External evidence.
   fallbacks must match the rounded-up satoshi amount exactly (`:595-600,
   866-871, 979-982`); amountless or other-unit methods conflict with fixed
   amounts (`:157, 1079-1087`). Parsing awaits only `resolve_hrn` and
-  `resolve_lnurl` (`src/lib.rs:1162, 1211` at `9761188`), finishing on the first
-  poll with a ready resolver. Without `std`, expiry is not checked (`:536` at
-  `9761188`) and tokio is not pulled in; `Bolt11Invoice::expires_at` (not
-  `std`-gated) is `None` only for an expiry past `Duration`'s range, which
-  `would_expire` treats as never passing (`lightning-invoice/src/lib.rs:1526,
-  1570` at `9eddac4ff`), and the wallet compares it against its own clock. The
-  crate asks crates.io for `lightning` 0.3.0-rc5 and `lightning-invoice`
-  0.35.0-rc5, so both must be patched to LDK Node's `rust-lightning` revision to
-  keep one `lightning` graph. LDK Node's `unified-payments` feature pulls a
-  different fork revision (`b787f0b`) and `lightning-dns-resolver`, so Tender
-  disables it.
+  `resolve_lnurl` (`src/lib.rs:1287, 1336`), finishing on the first poll with a
+  ready resolver. Without `std`, expiry is not checked (`:559`) and tokio is
+  not pulled in; `Bolt11Invoice::expires_at` (not `std`-gated) is `None` only
+  for an expiry past `Duration`'s range, which `would_expire` treats as never
+  passing (`lightning-invoice/src/lib.rs:1526, 1570` at `1e8a300cc`), and the
+  wallet compares it against its own clock. The crate asks crates.io for
+  `lightning` 0.3.0-rc5 and `lightning-invoice` 0.35.0-rc5, so both must be
+  patched to `tender-ldk-engine`'s `rust-lightning` revision to keep one
+  `lightning` graph. LDK Node's `unified-payments` feature pulls a different
+  fork revision (`b787f0b`) and `lightning-dns-resolver`, so Tender disables it.
 
 ### Bitcoin and Lightning protocols
 
@@ -1498,16 +1504,16 @@ freshness are in spec 06, External evidence.
 
 ### Rust HTTP crates
 
-- **`bitreq` requests** (checked 2026-12-31, fork `a3c8aa8`, spec 00, External
+- **`bitreq` requests** (checked 2027-01-01, fork `a3c8aa8`, spec 00, External
   evidence): a request follows up to 100 redirects by default
   (`src/request.rs`, `Request::new`), on `301`, `302`, `303` and `307` but not
   `308`, to whatever scheme `Location` names (`src/connection.rs`,
   `redirect_utils!`; `src/request.rs`, `redirect_to`). Over the limit it returns
   `TooManyRedirections` and no response, so no `Location`. `send_async` needs a
   tokio runtime, and its TLS takes rustls' process-wide provider
-  (`src/connection/rustls_stream.rs`, `ClientConfig::builder`), which LDK Node
-  installs or requires as it builds a node (`src/builder.rs` at `6d3123f`,
-  `TlsCryptoProviderMissing`).
+  (`src/connection/rustls_stream.rs`, `ClientConfig::builder`), which
+  `tender-ldk-engine` installs or requires as it builds a node
+  (`crates/ldk-engine/src/builder.rs:261, 1084`, `TlsCryptoProviderMissing`).
 - **axum, tokio and utoipa** (checked 2026-11-19): `axum` 0.8.9 serves
   `tokio::net::UnixListener` via `Listener` (`src/serve/listener.rs:46-63`),
   allowing peer rejection at accept using `tokio` 1.54.1

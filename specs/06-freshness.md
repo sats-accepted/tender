@@ -595,16 +595,16 @@ Constraints:
   `determine_and_write_schema_version` (`:901-904`) seal `-1` through
   `StorableBuilder::build`, and `read_internal` (`:557`) keeps
   `deconstruct(...).0`, discarding `PlaintextBlob.version`.
-- **Start order** (fork `6d3123f`, checked 2026-12-31): `Builder::build` loads
-  `ChannelMonitor`s with their updates and the `ChannelManager`
-  (`src/builder.rs:2433-2469, 2603-2641`, with
-  `PERSISTER_MAX_PENDING_UPDATES = 100` at `:138`) before `Node::start`, which
-  runs `chain_source.initialize_wallets` before peers connect
-  (`src/lib.rs:499-508`).
+- **Start order** (`crates/ldk-engine`, extracted from fork `6d3123f`, checked
+  2027-01-01): `Builder::build` loads `ChannelMonitor`s with their updates and
+  the `ChannelManager` (`crates/ldk-engine/src/builder.rs:1590-1612,
+  1752-1775`, with `PERSISTER_MAX_PENDING_UPDATES = 100` at `:109`) before
+  `Node::start`, which runs `chain_source.initialize_wallets` before peers
+  connect (`crates/ldk-engine/src/lib.rs:468-476`).
 
 ### rust-lightning
 
-All at fork `1e8a300cc`, checked 2026-12-31, under `lightning/src/` unless the
+All at fork `1e8a300cc`, checked 2027-01-01, under `lightning/src/` unless the
 path names another crate.
 
 - **A cooperative close that stalls force-closes**:
@@ -654,10 +654,10 @@ path names another crate.
 
 ### vss-client-ng
 
-- Fork `e724f4f`, checked 2026-12-31:
+- Fork `e724f4f`, checked 2027-01-01:
   - `src/util/storable_builder.rs:46-104`: authenticates `PlaintextBlob {
     value, version }` under ChaCha20-Poly1305 with `aad`.
-  - `src/types.rs:48-66, 112-130, 146-177, 222-258, 435-441`:
+  - `src/types.rs:39-66, 112-130, 146-177, 222-258, 377-441`:
     `PutObjectRequest.global_version` enforces store-wide conditional writes;
     `KeyValue.version` enforces per-key conditional writes and deletes
     (`delete_items` fails with `CONFLICT_EXCEPTION` on absent keys);

@@ -379,109 +379,109 @@ Checked 2026-11-23 at `1914628`.
 
 ### LDK Node
 
-- Raw seed file (`681da29`, checked 2026-12-05): 64 bytes from `getrandom`,
-  created `create_new` with mode 0400 (`read_or_generate_seed_file`,
-  `src/io/utils.rs:64-100`, mode at line 91). `NodeEntropy::from_seed_path`
-  maps every failure to `EntropyError::InvalidSeedFile`, dropping the cause
-  (`src/entropy.rs:107-112`).
-- `NodeEntropy` (`f6de704`, checked 2026-12-20):
-  `NodeEntropy::from_bip39_mnemonic(mnemonic, passphrase)` takes
-  `mnemonic.to_seed("")` when `passphrase` is `None` (`src/entropy.rs:74-80`),
-  and `NodeEntropy::from_seed_bytes(seed_bytes)` builds `NodeEntropy` directly
-  from `[u8; 64]` (`src/entropy.rs:58-60`). LDK Node re-exports `bip39`
-  (`src/lib.rs:124` at `ef03aee`, `src/lib.rs:127` at `681da29`). `NodeEntropy`
-  is `Copy` without `Zeroize`, and its `Debug` and `Display` write
-  `NODE ENTROPY` (`src/entropy.rs:48-50`, 115-125).
-- Master key and `KeysManager` (`681da29`, checked 2026-12-05): builds the
-  master key with `Xpriv::new_master(config.network, &seed_bytes)` and the
-  on-chain wallet from `Bip84(xprv, External)` and `Bip84(xprv, Internal)`
-  (`src/builder.rs:1795-1807`). Seeds LDK's `KeysManager` with
-  `xprv.private_key.secret_bytes()` (`src/builder.rs:2039-2041`), and sets
-  `v2_remote_key_derivation` (`src/wallet/mod.rs:4740`).
-- Persisted wallet mismatch (`c3eb0b6`, checked 2026-12-16): loads a persisted
-  on-chain wallet with `BdkWallet::load()` given the descriptors from the
-  node's entropy, logs the load error (`src/builder.rs:1902`), and fails the
-  build with `BuildError::WalletSetupFailed` when they do not match the stored
-  ones (`src/builder.rs:1876-1903`).
-- Address pool and full scan (`ef03aee`, checked 2026-11-23; text re-read at
-  `681da29`, 2026-12-05): pays channel destination and shutdown scripts to
+All wallet-engine references below are in `crates/ldk-engine` (extracted from
+`amackillop/ldk-node` `6d3123f`, checked 2027-01-01).
+
+- Raw seed file: 64 bytes from `getrandom`, created `create_new` with mode 0400
+  (`read_or_generate_seed_file`, `crates/ldk-engine/src/io/utils.rs:64-105`,
+  mode at line 94). `NodeEntropy::from_seed_path` maps every failure to
+  `EntropyError::InvalidSeedFile`, dropping the cause
+  (`crates/ldk-engine/src/entropy.rs:78-83`).
+- `NodeEntropy`: `NodeEntropy::from_bip39_mnemonic(mnemonic, passphrase)` takes
+  `mnemonic.to_seed("")` when `passphrase` is `None`
+  (`crates/ldk-engine/src/entropy.rs:65-70`), and
+  `NodeEntropy::from_seed_bytes(seed_bytes)` builds `NodeEntropy` directly from
+  `[u8; 64]` (`crates/ldk-engine/src/entropy.rs:51-53`). `tender-ldk-engine`
+  re-exports `bip39` (`crates/ldk-engine/src/lib.rs:119`). `NodeEntropy` is
+  `Copy` without `Zeroize`, and its `Display` and `Debug` write `NODE ENTROPY`
+  (`crates/ldk-engine/src/entropy.rs:43-44, 86-96`).
+- Master key and `KeysManager`: builds the master key with
+  `Xpriv::new_master(config.network, &seed_bytes)` and the on-chain wallet from
+  `Bip84(xprv, External)` and `Bip84(xprv, Internal)`
+  (`crates/ldk-engine/src/builder.rs:1290-1307`). Seeds LDK's `KeysManager`
+  with `xprv.private_key.secret_bytes()`
+  (`crates/ldk-engine/src/builder.rs:1566-1573`), and sets
+  `v2_remote_key_derivation` (`crates/ldk-engine/src/wallet/mod.rs:7667`).
+- Persisted wallet mismatch: loads a persisted on-chain wallet with
+  `BdkWallet::load()` given the descriptors from the node's entropy, logs the
+  load error (`crates/ldk-engine/src/builder.rs:1440`), and fails the build with
+  `BuildError::WalletSetupFailed` when they do not match the stored ones
+  (`crates/ldk-engine/src/builder.rs:1433-1447`).
+- Address pool and full scan: pays channel destination and shutdown scripts to
   addresses from its on-chain wallet's pool (`get_destination_script`,
-  `get_shutdown_scriptpubkey`, `src/wallet/mod.rs:4856`, 4865 at `7baa665`,
-  checked 2026-12-14). Keeps 16 addresses revealed ahead of use, "where it
-  cannot hide funds from a full scan's stop gap", and "After a restore from
-  seed, the pool refills from the keychain's first indices before the initial
-  full scan runs" (`ADDRESS_POOL_SIZE`, `src/config.rs:158-172`). The stop gap
-  defaults to 20 (`DEFAULT_FULL_SCAN_STOP_GAP`, line 146) and may be set as
-  low as 1 (`MIN_FULL_SCAN_STOP_GAP`, line 151;
-  `EsploraSyncConfig::full_scan_stop_gap`, line 760). "If no `sync_config` is
+  `get_shutdown_scriptpubkey`, `crates/ldk-engine/src/wallet/mod.rs:7777,
+  7789`). Keeps 16 addresses revealed ahead of use, "where it cannot hide funds
+  from a full scan's stop gap", and "After a restore from seed, the pool
+  refills from the keychain's first indices before the initial full scan runs"
+  (`ADDRESS_POOL_SIZE`, `crates/ldk-engine/src/config.rs:152-166`). The stop
+  gap defaults to 20 (`DEFAULT_FULL_SCAN_STOP_GAP`, line 140) and may be set as
+  low as 1 (`MIN_FULL_SCAN_STOP_GAP`, line 145;
+  `EsploraSyncConfig::full_scan_stop_gap`, line 723). "If no `sync_config` is
   given, default values are used" (`set_chain_source_esplora`,
-  `src/builder.rs:403-408`), and "If this is our first sync, do a full scan
-  with the configured gap limit" (`src/chain/esplora.rs:148-153`).
-- LSP reconnect (`ef03aee`, checked 2026-11-23; text re-read at `681da29`,
-  2026-12-05): connects to each configured LSP at start
-  (`connect_and_discover_lsp`, `src/lib.rs:879-890`).
-- VSS store (`681da29`, checked 2026-12-05): `build_with_vss_store`
-  (`src/builder.rs:838-866`, behind `storage-vss`) encrypts under a key from
-  `m/877'` of the master key (`src/io/vss_store.rs:78`). Docs state: "VSS
-  support is in **alpha** and is considered experimental. Using VSS (or any
-  remote persistence) may cause LDK to panic if persistence failures are
-  unrecoverable" (`src/builder.rs:833-835`).
+  `crates/ldk-engine/src/builder.rs:561-574`), and "If this is our first sync,
+  do a full scan with the configured gap limit"
+  (`crates/ldk-engine/src/chain/esplora.rs:192-201`).
+- LSP reconnect: connects to each configured LSP at start
+  (`connect_and_discover_lsp`, `crates/ldk-engine/src/lib.rs:4438-4455`).
+- VSS store: `build_with_vss_store`
+  (`crates/ldk-engine/src/builder.rs:854-869`, behind `storage-vss`) encrypts
+  under a key from `m/877'` of the master key
+  (`crates/ldk-engine/src/io/vss_store.rs:94, 1651`). Docs state: "VSS support
+  is in **alpha** and is considered experimental. Using VSS (or any remote
+  persistence) may cause LDK to panic if persistence failures are
+  unrecoverable" (`crates/ldk-engine/src/builder.rs:848-850`).
 
 ### rust-lightning
 
-- `KeysManager` derivation (`d94367cbb`, `wallet-0.3`, checked 2026-12-05):
-  `KeysManager::new` derives the node secret at `m/0'`, inbound payment key at
-  `m/5'`, peer storage key at `m/6'` and static payment key at `m/8'` from
-  `Xpriv::new_master(Network::Testnet, seed)`, noting that "when we aren't
-  serializing the key, network doesn't matter"
-  (`lightning/src/sign/mod.rs:2030-2120`). A channel's keys id is the channel's
+All at fork `1e8a300cc` (`wallet-0.3`), checked 2027-01-01.
+
+- `KeysManager` derivation: `KeysManager::new` derives the node secret at
+  `m/0'`, inbound payment key at `m/5'`, peer storage key at `m/6'` and static
+  payment key at `m/8'` from `Xpriv::new_master(Network::Testnet, seed)`,
+  noting that "when we aren't serializing the key, network doesn't matter"
+  (`lightning/src/sign/mod.rs:2103-2195`). A channel's keys id is the channel's
   index since start, the start time in seconds and nanoseconds, and the user
-  channel id (`generate_channel_keys_id`, lines 2477-2491).
-- Static remote keys (`d94367cbb`, checked 2026-12-05): with
-  `v2_remote_key_derivation` (introduced in rust-lightning#4117, merged
-  2025-10-10, for "new and spliced channels if a new `KeysManager::new`
-  argument is set"), "the `script_pubkey`s which receive funds on-chain when
-  our counterparty force-closes will be one of a static set of
-  [`STATIC_PAYMENT_KEY_COUNT`]*2 possible `script_pubkey`s"
-  (`lightning/src/sign/mod.rs:2024-2027`). The count is 1000 (line 161), and
+  channel id (`generate_channel_keys_id`, lines 2643-2657).
+- Static remote keys: with `v2_remote_key_derivation` (introduced in
+  rust-lightning#4117, merged 2025-10-10, for "new and spliced channels if a
+  new `KeysManager::new` argument is set"), "the `script_pubkey`s which receive
+  funds on-chain when our counterparty force-closes will be one of a static set
+  of [`STATIC_PAYMENT_KEY_COUNT`]*2 possible `script_pubkey`s"
+  (`lightning/src/sign/mod.rs:2097-2100`). The count is 1000 (line 177), and
   the key is `m/8'/i'` for `i` the first 8 bytes of the channel's commitment
-  seed modulo 1000 (`derive_payment_key_v2`, lines 2173-2182; index at lines
-  2229-2230). `InMemorySigner::pubkeys` picks the payment key by the flag alone
-  (`lightning/src/sign/mod.rs:1575-1578`), and LDK Node sets the flag, so every
-  channel uses the v2 key from its open.
+  seed modulo 1000 (`derive_payment_key_v2`, lines 2339-2348; index at lines
+  2395-2396). `InMemorySigner::pubkeys` picks the payment key by the flag alone
+  (`lightning/src/sign/mod.rs:1647-1656`), and `tender-ldk-engine` sets the
+  flag, so every channel uses the v2 key from its open.
   `possible_v2_counterparty_closed_balance_spks` lists the static remote key
   and keyed-anchor scripts for use "if you've lost all data except your seed"
-  (lines 2140-2171). Signing through `sign_spendable_outputs_psbt` re-derives
-  the signer from the channel keys id (lines 2254-2290), which only channel
+  (lines 2223-2227). Signing through `sign_spendable_outputs_psbt` re-derives
+  the signer from the channel keys id (lines 2420-2465), which only channel
   state holds.
-- Commitment `to_remote` output (`d94367cbb`, checked 2026-12-05): pays to a
-  keyed-anchor P2WSH only on `anchors_zero_fee_htlc_tx` channels, and to a
-  P2WPKH of the payment point otherwise
-  (`lightning/src/ln/chan_utils.rs:1911-1916`). Inference: a zero-fee
+- Commitment `to_remote` output: pays to a keyed-anchor P2WSH only on
+  `anchors_zero_fee_htlc_tx` channels, and to a P2WPKH of the payment point
+  otherwise (`lightning/src/ln/chan_utils.rs:1911-1916`). Inference: a zero-fee
   commitment channel's `to_remote` is the static remote key P2WPKH script in
   the set above.
-- Stored node key mismatch (`8653ce2e1`, checked 2026-12-16):
-  `ChannelManager::read` returns `DecodeError::InvalidValue` ("Key that was
-  generated does not match the existing key.") when the stored node key differs
-  from the signer's (`lightning/src/ln/channelmanager.rs:21270-21279`).
-- Unknown-channel reestablish (`d7a9806`, checked 2026-11-23; text re-read at
-  `d94367cbb`, 2026-12-05): answers a `channel_reestablish` for an unknown
+- Stored node key mismatch: `ChannelManager::read` returns
+  `DecodeError::InvalidValue` ("Key that was generated does not match the
+  existing key.") when the stored node key differs from the signer's
+  (`lightning/src/ln/channelmanager.rs:21330-21340`).
+- Unknown-channel reestablish: answers a `channel_reestablish` for an unknown
   channel with "bogus ChannelReestablish for unknown channel to force channel
   closure", its commitment numbers 0
-  (`lightning/src/ln/channelmanager.rs:13626-13651`), and on receiving one
+  (`lightning/src/ln/channelmanager.rs:14240-14266`), and on receiving one
   closes the channel: "Peer sent an invalid channel_reestablish to force close
-  in a non-standard way" (`lightning/src/ln/channel.rs:10860-10868`).
-- Peer storage (`d7a9806` and `main` `c1ad32e7c` (2026-11-21), checked
-  2026-11-23; text re-read at `d94367cbb`, 2026-12-05): offers
-  `option_provide_storage` (`channelmanager.rs:18114`), stores a peer's blob
-  only with a funded channel and only up to 1024 bytes
-  (`MAX_PEER_STORAGE_SIZE`, lines 3296-3302; `internal_peer_storage`, lines
-  12180-12212), persisted with the manager (TLV 19, line 18838).
-  `ChainMonitor::send_peer_storage` (serialising whole channel monitors up to
-  65531 bytes) is behind `#[cfg(peer_storage)]`
-  (`lightning/src/chain/chainmonitor.rs:985-1066`, set only by
+  in a non-standard way" (`lightning/src/ln/channel.rs:11164-11170`).
+- Peer storage: offers `option_provide_storage`
+  (`channelmanager.rs:18833`), stores a peer's blob only with a funded channel
+  and only up to 1024 bytes (`MAX_PEER_STORAGE_SIZE`, line 3388;
+  `internal_peer_storage`, lines 12783-12815), persisted with the manager (TLV
+  19, line 19564). `ChainMonitor::send_peer_storage` (serialising whole channel
+  monitors up to 65531 bytes) is behind `#[cfg(peer_storage)]`
+  (`lightning/src/chain/chainmonitor.rs:1036-1117`, set only by
   `ci/ci-tests-cfg-flags.sh:10`). On retrieval LDK only panics if the copy is
-  newer than its state (`channelmanager.rs:12099-12177`), pointing to a
+  newer than its state (`channelmanager.rs:12702-12780`), pointing to a
   non-existent `FundRecoverer` (`lightning/src/ln/our_peer_storage.rs:161`).
 
 ### LDK Server

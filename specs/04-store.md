@@ -693,128 +693,140 @@ Hard constraints:
 
 ### LDK Node
 
-- **Builders, features, runtime and logger** (fork `cc477bc`, checked
-  2026-12-18; logger path re-verified at `f6de704`, 2026-12-20):
-  `Builder` exposes `build` (`storage-sqlite`), `build_with_postgres_store`
-  (`storage-postgres`), `build_with_fs_store` (`storage-filesystem`, returns
-  `Result<Node, BuildError>` without a `KVStore` handle),
-  `build_with_vss_store*` (`storage-vss`), and `build_with_store<S:
-  PaginatedKVStore + Send + Sync + 'static>` (`src/builder.rs`). Cargo features
-  (`Cargo.toml:50-53`): `storage-sqlite = ["dep:sqlite-thin"]`,
-  `storage-sqlite-bundled = ["storage-sqlite", "sqlite-thin/bundled"]`,
-  `storage-filesystem = ["dep:lightning-persister"]`, `storage-vss =
-  ["dep:vss-client", "dep:prost"]`. `sqlite_store` and `vss_store` are
-  `pub mod` (`src/io/mod.rs:15, 20`); `fs_store` is `pub(crate)` (`:11`) and
-  `lightning_persister` is not re-exported (`src/lib.rs:90-210`). `setup_runtime`
-  rejects any runtime other than `RuntimeFlavor::MultiThread` on every builder
-  path. `Config::storage_dir_path` (`src/config.rs:305, 444`, default
-  `"/tmp/ldk_node"` at `:137`) is read by `setup_logger` when the logger is
-  `None` or `LogWriterConfig::File { log_file_path: None, .. }`
-  (`src/builder.rs:2859-2879`), which defaults to
-  `<storage_dir_path>/ldk_node.log` (`src/logger.rs:315-326`), and is never read
-  on `build_with_store` (`src/builder.rs:1006-1012`) when the logger is `Log`,
-  `Custom`, or `File` with an explicit path.
-- **SQLite durability, permissions, runtime, lazy removals and pagination**
-  (fork `cc477bc`, checked 2026-12-18; `a85058b`, checked 2026-12-18 and
-  re-verified 2026-12-19; `c7cb3aa`, checked 2026-12-22; lazy removals at
-  `66690f5`, 2026-12-24; pagination at `4cd3712`, 2026-12-25): LDK Node
-  `cc477bc` (`src/io/sqlite_store/mod.rs:34, 48, 53-80, 128-185, 246-340,
-  609-625`; `src/builder.rs:782`) previously inherited SQLite's `DELETE` +
-  `FULL` defaults. At `a85058b`, `Builder::build` (`src/builder.rs:792-807`)
-  opens `SqliteStore` at `ldk_node_data.sqlite` (`SQLITE_DB_FILE_NAME`,
-  `src/io/sqlite_store/mod.rs:35`) inside `create_dir_all_private`
-  (`src/io/utils.rs:56-62`, `0o700` on newly created dirs only), creates new DB
-  files mode `0600` on Unix without tightening existing ones
-  (`src/io/sqlite_store/mod.rs:402-411`), and takes no OS file lock. On open it
-  sets `PRAGMA main.journal_mode = 'wal'` and `PRAGMA main.synchronous = 'FULL'`
-  before reading `user_version` or running migrations, reads both effective
-  values back, and refuses to open with `DurabilityModeError`
-  (`configure_durability`, `src/io/sqlite_store/mod.rs:59-99, 134-166, 419`),
-  which `Builder::build` maps to `BuildError::KVStoreDurabilityModeUnsupported`
-  (`src/builder.rs:256-263, 797-805, 2905-2934`). It holds one
+Wallet-engine references below are in `crates/ldk-engine` (extracted from
+`amackillop/ldk-node` `6d3123f`, checked 2027-01-01).
+
+- **Builders, features, runtime and logger**: `Builder` exposes `build`
+  (`storage-sqlite`, `crates/ldk-engine/src/builder.rs:811`),
+  `build_with_vss_store*` (`storage-vss`, `:854`), and `build_with_store<S:
+  PaginatedKVStore + Send + Sync + 'static>` (`:996`); our LDK Node fork
+  (`6d3123f`, checked 2027-01-01; previously checked at `cc477bc` on
+  2026-12-18) also had `build_with_postgres_store` (`storage-postgres`) and
+  `build_with_fs_store` (`storage-filesystem`, returning
+  `Result<Node, BuildError>` without a `KVStore` handle, with `fs_store`
+  `pub(crate)` and `lightning_persister` not re-exported). Cargo features
+  (`crates/ldk-engine/Cargo.toml:13-17`): `storage-sqlite =
+  ["dep:sqlite-thin"]`, `storage-sqlite-bundled = ["storage-sqlite",
+  "sqlite-thin/bundled"]`, `storage-vss = ["dep:vss-client", "dep:prost"]`.
+  `sqlite_store` and `vss_store` are `pub mod`
+  (`crates/ldk-engine/src/io/mod.rs:13, 26`). `setup_runtime`
+  (`crates/ldk-engine/src/builder.rs:1006`) rejects any runtime other than
+  `RuntimeFlavor::MultiThread` on every builder path.
+  `Config::storage_dir_path` (`crates/ldk-engine/src/config.rs:268, 405`,
+  default `"/tmp/ldk_node"` at `:131`) is read by `setup_logger`
+  (`crates/ldk-engine/src/builder.rs:2183-2207`) when the logger is `None` or
+  `LogWriterConfig::File { log_file_path: None, .. }`, which defaults to
+  `<storage_dir_path>/ldk_node.log` (`DEFAULT_LOG_FILENAME`,
+  `crates/ldk-engine/src/config.rs:128`), and is never read on
+  `build_with_store` (`:996`) when the logger is `Log`, `Custom`, or `File`
+  with an explicit path.
+- **SQLite durability, permissions, runtime, lazy removals and pagination**:
+  our LDK Node fork `cc477bc` (checked 2026-12-18;
+  `src/io/sqlite_store/mod.rs:34, 48, 53-80, 128-185, 246-340, 609-625`;
+  `src/builder.rs:782`) previously inherited SQLite's `DELETE` + `FULL`
+  defaults. In `crates/ldk-engine`, `Builder::build`
+  (`crates/ldk-engine/src/builder.rs:811`) opens `SqliteStore` at
+  `ldk_node_data.sqlite` (`SQLITE_DB_FILE_NAME`,
+  `crates/ldk-engine/src/io/sqlite_store/mod.rs:38`) inside
+  `create_dir_all_private` (`crates/ldk-engine/src/io/utils.rs:56`, `0o700` on
+  newly created dirs only), creates new DB files mode `0600` on Unix without
+  tightening existing ones (`crates/ldk-engine/src/io/sqlite_store/mod.rs:546`),
+  and takes no OS file lock. On open it sets `PRAGMA main.journal_mode = 'wal'`
+  and `PRAGMA main.synchronous = 'FULL'` before reading `user_version` or
+  running migrations, reads both effective values back, and refuses to open
+  with `DurabilityModeError` (`configure_durability`,
+  `crates/ldk-engine/src/io/sqlite_store/mod.rs:62-160, 570`), which
+  `Builder::build` maps to `BuildError::KVStoreDurabilityModeUnsupported`
+  (`crates/ldk-engine/src/builder.rs:266, 2241-2250`). It holds one
   `Arc<Mutex<Connection>>` and dispatches blocking I/O on `StoreRuntime`
-  (`src/runtime.rs:363-376`, `Drop` calls `shutdown_background`; an abandoned
-  write job continues on the blocking pool, `c7cb3aa`
-  `src/io/sqlite_store/mod.rs:250-275`). `lazy: true` removals are queued
-  (`src/io/sqlite_store/mod.rs:235`) and deleted in one background transaction
-  (`:707, 776`); non-lazy removals still finish before they return. A failed
+  (`crates/ldk-engine/src/runtime.rs:488-499`, `Drop` calls
+  `shutdown_background`; an abandoned write job continues on the blocking pool,
+  `crates/ldk-engine/src/io/sqlite_store/mod.rs:344-376`). `lazy: true`
+  removals are queued (`queue_lazy_removal`, `:263-296`, called from `remove`
+  at `:378`) and deleted in one background transaction (`run_lazy_removals`,
+  `:796-818`); non-lazy removals still finish before they return. A failed
   batch is rolled back and logged and its keys stay, and dropping the store
-  drops queued removals while waiting for the active connection op (`:274`).
-  `list_paginated` (`src/io/sqlite_store/mod.rs:52, 550-569, 651-658, 922-1024`)
-  uses `PAGE_SIZE = 50` and `idx_*_paginated` (`ORDER BY sort_order DESC, key
-  ASC LIMIT 51`); `sort_order` initialises to `MAX(sort_order) + 1`, upserts
-  preserve `sort_order`, tokens are decimal `i64` strings, and unparseable
-  tokens return `io::ErrorKind::InvalidInput`.
-- **`VssStore` pagination and decode errors** (fork `4cd3712`, checked
-  2026-12-25; `src/io/vss_store.rs:78, 530-590, 698-725`): `PAGE_SIZE = 50`;
-  `list_keys` maps `VssError::InvalidRequestError` (when a token was supplied)
-  to `io::ErrorKind::InvalidInput` and filters empty `next_page_token` to
-  `None`; `read_internal` maps `Storable::decode` failures to
-  `io::ErrorKind::InvalidData`.
-- **Persistence failure, `ChainMonitor`, BDK sync and `EventQueue`** (fork
-  `5138502`, checked 2026-11-26; `cc477bc`, checked 2026-12-18; `EventQueue` at
-  `a7bb688`, 2026-12-20): `process_events_async` panics on unrecoverable
-  persistence failure (`src/lib.rs:894-922`). `ChainMonitor` is built deferred
-  (`ChainMonitor::new_async_beta(..., true)`, `src/builder.rs:2159-2173` at
-  `cc477bc`), and `Node::stop` cancels monitor-write tasks (`src/lib.rs:1020` at
-  `5138502`, checked 2026-11-26) while `spawn_blocking` writes outlive stop on
-  the store's blocking pool (`common.rs:663-689`; `SqliteStore`'s `StoreRuntime`
-  at `cc477bc`). BDK wallet sync defaults to 80 s (`src/config.rs:30`,
+  drops queued removals while waiting for the active connection op (`:311`).
+  `list_paginated` (`:52, 446, 622-633, 1035-1135`) uses `PAGE_SIZE = 50` and
+  `idx_*_paginated` (`ORDER BY sort_order DESC, key ASC LIMIT 51`);
+  `sort_order` initialises to `MAX(sort_order) + 1`, upserts preserve
+  `sort_order`, tokens are decimal `i64` strings, and unparseable tokens return
+  `io::ErrorKind::InvalidInput` (`:1057`).
+- **`VssStore` pagination and decode errors**
+  (`crates/ldk-engine/src/io/vss_store.rs:89, 739-781, 784-821, 1376-1379`):
+  `PAGE_SIZE = 50`; `list_keys` maps `VssError::InvalidRequestError` (when a
+  token was supplied) to `io::ErrorKind::InvalidInput` (`:761-764`) and filters
+  empty `next_page_token` to `None` (`:780`); `read_internal` maps
+  `Storable::decode` failures (`:821`) to `io::ErrorKind::InvalidData`
+  (`:1376-1379`).
+- **Persistence failure, `ChainMonitor`, BDK sync and `EventQueue`**:
+  `process_events_async` panics on unrecoverable persistence failure
+  (`crates/ldk-engine/src/lib.rs:880`). `ChainMonitor` is built deferred
+  (`ChainMonitor::new_async_beta(..., true)`,
+  `crates/ldk-engine/src/builder.rs:1618-1632`); `Node::stop` cancels
+  monitor-write tasks at `5138502` (checked 2026-11-26, `src/lib.rs:1020`;
+  `crates/ldk-engine` now waits on `PersisterSpawner` tasks in
+  `wait_on_persister_tasks`, `crates/ldk-engine/src/runtime.rs:352-376,
+  532-557`, `crates/ldk-engine/src/lib.rs:4142`) while `spawn_blocking` writes
+  outlive stop on the store's blocking pool (`SqliteStore`'s `StoreRuntime`,
+  `crates/ldk-engine/src/runtime.rs:488-499`).
+  BDK wallet sync defaults to 80 s (`crates/ldk-engine/src/config.rs:30`,
   `DEFAULT_BDK_WALLET_SYNC_INTERVAL_SECS`) and `persist_inner`
-  (`src/wallet/persist.rs:180-184`) merges changes into
+  (`crates/ldk-engine/src/wallet/persist.rs:111`) merges changes into
   `latest_change_set.tx_graph` and rewrites the whole `tx_graph` key on every
-  non-empty `tx_graph` change. `EventQueue`
-  (`f341db2` cherry-picking upstream `lightningdevkit/ldk-node#1050`, fixing
-  `#1027`) serialises `add_event` and `event_handled` under one
-  `operation_lock: tokio::sync::Mutex<()>` across snapshot computation,
-  `persist_queue`, and committing to `self.queue` (`src/event.rs:738-820`).
-- **Inbound payment-hash index and pre-`claim_funds` barrier** (fork `cc477bc`,
-  checked 2026-12-18; `f6de704`, checked 2026-12-20): at `cc477bc`,
-  `resolve_inbound_payment_id` (`src/event.rs:1159-1184`) uses LDK's
-  event-supplied `PaymentId` (differing from `PaymentId(payment_hash.0)`) and
-  can return `ReplayEvent()` inside `PaymentClaimed` (`:1946-1947`), and
-  `Event::PaymentReceived` (`src/event.rs:347-355, 1946-1947, 2037-2087`)
-  carries the resolved `payment_id` after updating `payment_store`, returning
-  `Err(ReplayEvent())` on a store or queue failure. At `f6de704`,
-  `InboundPaymentHashIndex` (`src/payment/inbound_hash_index.rs`),
+  non-empty `tx_graph` change. `EventQueue` (cherry-picking upstream
+  `lightningdevkit/ldk-node#1050`, fixing `#1027`) serialises `add_event` and
+  `event_handled` under one `operation_lock: tokio::sync::Mutex<()>` across
+  snapshot computation, `persist_queue`, and committing to `self.queue`
+  (`crates/ldk-engine/src/event.rs:843, 877-1050`).
+- **Inbound payment-hash index and pre-`claim_funds` barrier**:
+  `resolve_inbound_payment_id_stored` (`crates/ldk-engine/src/event.rs:1620`)
+  uses LDK's event-supplied `PaymentId` (differing from
+  `PaymentId(payment_hash.0)`) and can return `ReplayEvent()` inside
+  `PaymentClaimed` (`:2566-2568`), and `Event::PaymentReceived`
+  (`:344, 2700-2758`) carries the resolved `payment_id` after updating
+  `payment_store`, with `PaymentClaimed` returning `Err(ReplayEvent())` on a
+  store or queue failure. `InboundPaymentHashIndex`
+  (`crates/ldk-engine/src/payment/inbound_hash_index.rs`),
   `InboundPaymentLookup::{Claimed { details }, ClaimInProgress { payment_id },
-  None}`, and `Node::inbound_payment_by_hash` (`src/lib.rs:3058-3066`) expose
-  the O(1) lookup; the `PaymentClaimable` handler (`src/event.rs`) persists the
-  barrier immediately before calling `claim_funds` (`:1908-1909` at `cc477bc`,
-  after rejecting invalid TLVs `:1503-1520`, outbound collisions `:1522`,
-  overcharges, or unknown preimages `:1910-1934`), the `PaymentClaimed` handler
-  (`src/event.rs`) confirms the index entry, and `build_with_store_internal`
-  runs a one-time version-guarded startup backfill
-  (`inbound_payments_by_hash / meta / version`, `src/builder.rs:2772`).
-- **Manual-claim path** (fork `a85058b`, checked 2026-12-19): `claim_for_id` and
-  `fail_for_id` (`src/payment/bolt11.rs:389-497`) look up `payment_id` in
+  None}`, and `Node::inbound_payment_by_hash` / `inbound_payments_by_hash`
+  (`crates/ldk-engine/src/lib.rs:3634-3665`) expose the O(1) lookup; the
+  `PaymentClaimable` handler (`crates/ldk-engine/src/event.rs:2074-2490`)
+  persists the barrier immediately before calling `claim_funds` (`:1678-1702`,
+  after rejecting invalid TLVs `:2101`, outbound collisions, overcharges
+  `:2196-2235`, or unknown preimages), the `PaymentClaimed` handler
+  (`:2555-2758`) confirms the index entry, and `build_with_store_internal` runs
+  a one-time version-guarded startup backfill
+  (`inbound_payments_by_hash / meta / version`,
+  `crates/ldk-engine/src/builder.rs:2043`).
+- **Manual-claim path**: `claim_for_id` and `fail_for_id`
+  (`crates/ldk-engine/src/payment/bolt11.rs:506-600`) look up `payment_id` in
   `payment_store` and then act on `ChannelManager` by `payment_hash` only.
   `HTLCHandlingFailed` emits `Event::PaymentReceiveFailed` by `payment_hash`
   without updating `payment_store` to `Failed` (leaving `Pending`,
-  `src/event.rs:1137-1156, 1574-1633, 1677-1743, 2237-2265`),
+  `crates/ldk-engine/src/event.rs:3070-3102`),
   `Event::PaymentClaimable.claimable_amount_msat` is net of
   `counterparty_skimmed_fee_msat`, and
-  `Config::manually_handle_unknown_bolt11_payments` (`src/config.rs:388-398`)
-  warns that invoice holders can tie up inbound HTLC slots and grow the
-  persisted event queue while unhandled. `receive_via_jit_channel_with_offer`
-  hardcodes `payment_hash: None` (`src/payment/bolt11.rs:116-145, 728-744` and
-  `src/liquidity/client/lsps2/mod.rs:440-469, 1272-1288`). Manual zero-conf
-  LSPS2 JIT receives hold funding transaction broadcast until `claim_for_id`
-  releases the preimage (`tests/integration_tests_rust.rs:9206-9229`).
-- **KV namespaces** (fork `c7cb3aa`, checked 2026-12-22; `45974b5`, 2026-12-23;
-  `815c1c3`, 2026-12-25; `src/io/mod.rs`, `src/payment/reservation.rs`,
-  `src/payment/tombstone.rs`): `""` (`events`, `peers`, `node_metrics`,
-  `vss_schema_version`, `external_pathfinding_scores_cache`), `payments`
-  (carrying `emitted_claim_ids` at odd TLV `1_000_001`),
-  `inbound_payments_by_hash` (`""`, `meta`), `pending_payments`,
-  `outbound_reservations`, `outbound_tombstones`, `channel_tx_facts`,
-  `splice_watch` (`""`, `settled`), `forwarded_payments` (`details`,
-  `replay_markers`, `channel_stats`, `channel_pair_stats`), `lsps2_leases`,
-  `lsps2_cache_targets`, `bdk_wallet`, `static_invoices`, `input_owners`, and
-  `prepared_onchain_txs`. None uses `tender`.
-  Fork `6d3123f` (checked 2026-12-31; `src/wallet/static_remote_sweep.rs`) adds
-  `static_remote_sweeps`, whose one key `pending` holds signed sweeps stored
-  before broadcast.
+  `Config::manually_handle_unknown_bolt11_payments`
+  (`crates/ldk-engine/src/config.rs:361`) warns that invoice holders can tie up
+  inbound HTLC slots and grow the persisted event queue while unhandled.
+  `receive_via_jit_channel_with_offer`
+  (`crates/ldk-engine/src/payment/bolt11.rs:906`) hardcodes `payment_hash:
+  None` (`receive_inner`, `:114-141`). Manual zero-conf LSPS2 JIT receives
+  hold funding transaction broadcast until `claim_for_id` releases the preimage
+  (checked 2026-12-19 at fork `a85058b`, `tests/integration_tests_rust.rs:9206-9229`).
+- **KV namespaces** (`crates/ldk-engine/src/io/mod.rs:31-142`,
+  `crates/ldk-engine/src/payment/reservation.rs:40`,
+  `crates/ldk-engine/src/payment/tombstone.rs:25`,
+  `crates/ldk-engine/src/wallet/static_remote_sweep.rs:42`): `""` (`events`,
+  `peers`, `node_metrics`, `vss_schema_version`,
+  `external_pathfinding_scores_cache`), `payments` (carrying `emitted_claim_ids`
+  at odd TLV `1_000_001`), `inbound_payments_by_hash` (`""`, `meta`),
+  `pending_payments`, `outbound_reservations`, `outbound_tombstones`,
+  `channel_tx_facts`, `splice_watch` (`""`, `settled`), `lsps2_leases`,
+  `lsps2_cache_targets`, `bdk_wallet`, `input_owners`, `prepared_onchain_txs`,
+  and `static_remote_sweeps` (whose one key `pending` holds signed sweeps
+  stored before broadcast). None uses `tender`.
 - **Upstream `TierStore` PR stack** (`github.com/lightningdevkit/ldk-node`
   `#692`, `#1074`, `#1073`, `#871`, checked 2026-12-19): internally
   `TierStore::set_backup_store` accepts any `Arc<DynStore>`, whereas `Builder`
@@ -839,10 +851,11 @@ Hard constraints:
 
 ### rust-lightning and lightning-liquidity
 
-- **`KVStore`, `PaginatedKVStore` and `PageToken`** (fork `8653ce2e1`, checked
-  2026-12-18; `PageToken` at `b050555cf`, 2026-12-25;
-  `lightning/src/util/persist.rs`): `KVSTORE_NAMESPACE_KEY_ALPHABET` is ASCII
-  letters, digits, `_` and `-`; `KVSTORE_NAMESPACE_KEY_MAX_LEN = 120`.
+All at fork `1e8a300cc`, checked 2027-01-01.
+
+- **`KVStore`, `PaginatedKVStore` and `PageToken`**
+  (`lightning/src/util/persist.rs:49-53`): `KVSTORE_NAMESPACE_KEY_ALPHABET` is
+  ASCII letters, digits, `_` and `-`; `KVSTORE_NAMESPACE_KEY_MAX_LEN = 120`.
   `KVStore` is single-key only; synchronous call order defines total per-key
   order, `remove` returns `Ok(())` on an absent key, a later `write` cancels or
   overwrites a pending `lazy: true` removal, and docs recommend separating
@@ -852,34 +865,30 @@ Hard constraints:
   validity across deleted entries "within a reasonable timeframe" (not across
   restarts). Blanket `Deref` impls exist for `KVStore` and `MigratableKVStore`,
   not `PaginatedKVStore`.
-- **`FilesystemStoreV2`** (fork `8653ce2e1`, checked 2026-12-18;
-  `lightning-persister/src/fs_store/v2.rs:141, 148-222`, `common.rs:266-325`):
-  writes via temp file (`fs::File::create`, inheriting umask, `common.rs:295`),
-  `sync_all`, `rename` and leaf-dir `sync_all` (ancestor dirs from
-  `create_dir_all` at `:284` unsynced), preserves `mtime`, takes no file lock,
-  and implements `list_paginated` (`PAGE_SIZE = 50`) by reading the full
+- **`FilesystemStoreV2`**
+  (`lightning-persister/src/fs_store/v2.rs:141, 147-220`, `common.rs:284,
+  295`): writes via temp file (`fs::File::create`, inheriting umask,
+  `common.rs:295`), `sync_all`, `rename` and leaf-dir `sync_all` (ancestor dirs
+  from `create_dir_all` at `:284` unsynced), preserves `mtime`, takes no file
+  lock, and implements `list_paginated` (`PAGE_SIZE = 50`) by reading the full
   directory, `stat()`ing every file's millisecond `mtime` and sorting in RAM per
   page.
-- **`ChannelManager` and persistence ordering** (carried from spec 01,
-  2026-11-17 / 2026-11-19 / `5138502` 2026-11-26; fork `8653ce2e1`, checked
-  2026-12-18 and 2026-12-19; `5db304c7b`, checked 2026-12-20):
-  `ChannelManager` requires durable `ChannelMonitorUpdate` persistence before
-  completing (`lightning/src/ln/channelmanager.rs:2840-2848`), and
+- **`ChannelManager` and persistence ordering**: `ChannelManager` requires
+  durable `ChannelMonitorUpdate` persistence before completing
+  (`lightning/src/ln/channelmanager.rs:2840-2848`), and
   `lightning-background-processor` persists `ChannelManager` before flushing
-  deferred monitor updates (`chainmonitor.rs:405-421`,
-  `lightning-background-processor/src/lib.rs:1133-1150`). `claim_funds` and
-  `fail_htlc_backwards` key by `payment_hash` only
-  (`lightning/src/ln/channelmanager.rs:1451, 1475-1514, 9896-9911, 10245-10279,
-  17458-17480`); `ChannelManager` persists `claimable_payments` and unconsumed
-  `PaymentClaimable` events (`lightning/src/events/mod.rs:1118-1120, 2224-2235`,
-  `lightning/src/ln/channelmanager.rs:9053, 9109, 19302-19316, 19382-19396,
-  21558-21579, 21605-21779`) but does not regenerate `PaymentClaimable` after
-  consumption and rejects duplicate HTLCs for a `pending_claiming_payments` hash
-  with `HTLCHandlingFailed`. `ChannelManager::has_pending_inbound_payment`
-  (`5db304c7b`) lets `InboundPaymentHashIndex::lookup` clear stale barriers only
-  when no pending inbound HTLC, claim, or queued claim event remains.
-- **KV namespaces** (fork `9eddac4ff`, checked 2026-12-20;
-  `lightning/src/util/persist.rs:58-121`;
+  deferred monitor updates (`lightning/src/chain/chainmonitor.rs:405-424`,
+  `lightning-background-processor/src/lib.rs:1123-1150`). `claim_funds`
+  (`lightning/src/ln/channelmanager.rs:10283`) and `fail_htlc_backwards`
+  (`:9942`) key by `payment_hash` only; `ChannelManager` persists
+  `claimable_payments` (`:19366`) and unconsumed `PaymentClaimable` events but
+  does not regenerate `PaymentClaimable` after consumption and rejects
+  duplicate HTLCs for a `pending_claiming_payments` hash with
+  `HTLCHandlingFailed` (`:9108-9110`).
+  `ChannelManager::has_pending_inbound_payment` (`:4496`) lets
+  `InboundPaymentHashIndex::lookup` clear stale barriers only when no pending
+  inbound HTLC, claim, or queued claim event remains.
+- **KV namespaces** (`lightning/src/util/persist.rs:58-85`;
   `lightning-liquidity/src/persist.rs:31`): `""` (`manager`, `network_graph`,
   `scorer`, `output_sweeper`), `monitors`, `monitor_updates`,
   `archived_monitor_updates`, `archived_monitors`, `lightning_liquidity_state`.

@@ -568,13 +568,14 @@ Hard constraints:
 
 ### LDK Node
 
-- **Background broadcast** (fork `6d3123f`, checked 2026-12-31):
-  `src/tx_broadcaster.rs:244-262` queues each package and
-  `src/chain/mod.rs:657-697` drains the queue to the chain source in a
-  background loop. Before it sends, it records facts about the package in the
-  store, where a failed write is only logged (`src/wallet/mod.rs:532-547`), and
-  it holds a package back only when the package carries a channel open whose
-  record cannot be written (`src/wallet/owned_locks.rs:662-690`). Inference: a
+- **Background broadcast** (`crates/ldk-engine`, extracted from fork `6d3123f`,
+  checked 2027-01-01): `crates/ldk-engine/src/tx_broadcaster.rs:283-289` queues
+  each package and `crates/ldk-engine/src/chain/mod.rs:445-483` drains the
+  queue to the chain source in a background loop. Before it sends, it records
+  facts about the package in the store, where a failed write is only logged
+  (`crates/ldk-engine/src/wallet/mod.rs:574-585`), and it holds a package back
+  only when the package carries a channel open whose record cannot be written
+  (`crates/ldk-engine/src/wallet/owned_locks.rs:784-811`). Inference: a
   commitment broadcast needs no successful store write.
 - **Upstream `VssStore` writes, schema fallback and setup errors** (upstream
   `09dc294`, the fork's base, checked 2026-12-31; `src/io/vss_store.rs`):
@@ -585,78 +586,81 @@ Hard constraints:
   `vss_schema_version`. `build_with_header_provider` (`:1092-1118`) collapses
   setup errors into `VssStoreBuildError::StoreSetupFailed`, which becomes
   `BuildError::KVStoreSetupFailed` (`src/builder.rs:931-933`).
-- **`VssStore` encryption, runtime and retries** (fork `6d3123f`, checked
-  2026-12-31; `src/io/vss_store.rs`): the `V1` schema obfuscates
-  `primary#secondary` and `key` (`:570-600`), passes the obfuscated key as AAD
-  (`:730, 742`), and derives encryption and obfuscation keys by HMAC-SHA256
-  from `vss_seed` (`:1058-1072`). The only schema it accepts is `V1`
-  (`:1138-1165`). `build_with_sigs_auth` (`:1454-1480`) derives the seed at
-  BIP32 `m/877'` (`VSS_HARDENED_CHILD_INDEX`, `:94`) and `SigsAuthProvider` at
-  `m/877'/139'` (`:95`). The store spawns a two-worker `StoreRuntime`
-  (`:100, 122`), paginates at `PAGE_SIZE = 50` (`:89`), and retries up to 100
+- **`VssStore` encryption, runtime and retries** (`crates/ldk-engine`, checked
+  2027-01-01; `crates/ldk-engine/src/io/vss_store.rs`): the `V1` schema
+  obfuscates `primary#secondary` and `key` (`:637-670`), passes the obfuscated
+  key as AAD (`:824, 839`), and derives encryption and obfuscation keys by
+  HMAC-SHA256 from `vss_seed` (`:1211-1224`). The only schema it accepts is
+  `V1` (`:1298-1320`). `build_with_sigs_auth` (`:1638-1665`) derives the seed
+  at BIP32 `m/877'` (`VSS_HARDENED_CHILD_INDEX`, `:94`) and `SigsAuthProvider`
+  at `m/877'/139'` (`:95`). The store spawns a two-worker `StoreRuntime`
+  (`:100, 126`), paginates at `PAGE_SIZE = 50` (`:89`), and retries up to 100
   attempts or 180 s of accumulated delay, except on missing-key,
   invalid-request, conflict, version-mismatch, lease, authentication and
-  oversized-response errors (`:1077-1112`). Its builder warns that an
-  unrecoverable persistence failure may panic LDK (`:1449`).
-- **`vss_seed_bytes` derivation and `NodeEntropy` visibility** (fork
-  `6d3123f`, checked 2026-12-31): `build_with_header_provider`
-  (`src/io/vss_store.rs:1554-1580`) derives `vss_seed_bytes` via
-  `Xpriv::new_master(network, node_entropy.to_seed_bytes())` at `m/877'`.
-  `NodeEntropy::to_seed_bytes` is `pub(crate)` (`src/entropy.rs:62`), so an
-  embedder cannot read the seed back from `NodeEntropy`.
-- **Startup wind-down and quiescence** (upstream `09dc294` and fork `6d3123f`,
-  checked 2026-12-31): upstream `Node::start` winds a partial start down with
-  `shutdown()` (`src/lib.rs:303-320`), `Node::stop` returns
-  `Error::NotRunning` on an unstarted node (`:960-976`), and the runtime aborts
-  tasks that time out without reporting it (`src/runtime.rs:197-268`). The
-  fork's `shutdown()` returns whether every task ended
-  (`src/lib.rs:4117-4144`), and `Node::stop_with_quiescence` reports it
-  (`:1100`).
-- **Empty store** (fork `6d3123f`, checked 2026-12-31): when `ChannelManager`
-  is not found (`src/builder.rs:2603-2649`), LDK Node constructs a fresh one
-  with no channels.
-- **`PostgresStore` lease precedent** (fork `6d3123f`, checked 2026-12-31;
-  `src/io/postgres_store/mod.rs:48-51, 134-142, 228-279, 342-370, 651-685,
-  871-915, 933-980`; `src/builder.rs:997-1019`): takes a 30 s lease
+  oversized-response errors (`:1230-1267`). Its builder warns that an
+  unrecoverable persistence failure may panic LDK (`:1632-1634`).
+- **`vss_seed_bytes` derivation and `NodeEntropy` visibility**
+  (`crates/ldk-engine`, checked 2027-01-01): `build_with_header_provider`
+  (`crates/ldk-engine/src/io/vss_store.rs:1750-1783`) derives `vss_seed_bytes`
+  via `Xpriv::new_master(network, node_entropy.to_seed_bytes())` at `m/877'`.
+  `NodeEntropy::to_seed_bytes` is `pub(crate)`
+  (`crates/ldk-engine/src/entropy.rs:55`), so an embedder cannot read the seed
+  back from `NodeEntropy`.
+- **Startup wind-down and quiescence** (upstream `09dc294`, checked 2026-12-31,
+  and `crates/ldk-engine`, checked 2027-01-01): upstream `Node::start` winds a
+  partial start down with `shutdown()` (`src/lib.rs:303-320`), `Node::stop`
+  returns `Error::NotRunning` on an unstarted node (`:960-976`), and the
+  runtime aborts tasks that time out without reporting it
+  (`src/runtime.rs:197-268`). `tender-ldk-engine`'s `shutdown()` returns
+  whether every task ended (`crates/ldk-engine/src/lib.rs:1056-1058`), and
+  `Node::stop_with_quiescence` reports it (`:1019-1038`).
+- **Empty store** (`crates/ldk-engine`, checked 2027-01-01): when
+  `ChannelManager` is not found (`crates/ldk-engine/src/builder.rs:1776-1795`),
+  `tender-ldk-engine` constructs a fresh one with no channels.
+- **`PostgresStore` lease precedent** (fork `6d3123f`, trimmed from
+  `crates/ldk-engine`, checked 2026-12-31; `src/io/postgres_store/mod.rs:48-51,
+  134-142, 228-279, 342-370, 651-685, 871-915, 933-980`;
+  `src/builder.rs:997-1019`): takes a 30 s lease
   (`BuildError::KVStoreAlreadyInUse` if held), renews every 10 s with a 10 s
   timeout, checks the lease with `FOR KEY SHARE` on every write and remove,
   releases best-effort on drop, and panics on lease loss, requiring
   `panic = "abort"`.
-- **Lazy removals** (fork `6d3123f`, checked 2026-12-31;
-  `src/io/vss_store.rs`): a `lazy: true` `remove` waits for a store-wide
-  permit, then its key's lock, and goes over a second `VssClient`
-  (`:345-410, 151`), because a client sends everything over one connection, on
-  which a write waits for the answers to earlier requests (`:492-494`). It is
+- **Lazy removals** (`crates/ldk-engine`, checked 2027-01-01;
+  `crates/ldk-engine/src/io/vss_store.rs`): a `lazy: true` `remove` waits for a
+  store-wide permit, then its key's lock, and goes over a second `VssClient`
+  (`:380-450, 155`), because a client sends everything over one connection, on
+  which a write waits for the answers to earlier requests (`:554-556`). It is
   tried three times, 0.5 s and 1.5 s apart with up to 100 ms of jitter each
-  (`:1081-1099`), and a failure is logged (`:400-404`). LDK Node sets
-  `maximum_pending_updates` to 100 (`src/builder.rs:138`) and does not call
+  (`:1236-1238, 1245-1267`), and a failure is logged (`:450`).
+  `tender-ldk-engine` sets `maximum_pending_updates` to 100
+  (`crates/ldk-engine/src/builder.rs:109`) and does not call
   `cleanup_stale_updates`.
 
 ### rust-lightning
 
 - **In-memory commitment broadcast without a storage write** (fork
-  `1e8a300cc`, checked 2026-12-31; `lightning/src/chain/channelmonitor.rs`):
+  `1e8a300cc`, checked 2027-01-01; `lightning/src/chain/channelmonitor.rs`):
   block processing calls `should_broadcast_holder_commitment_txn`
   (`:6108, 6548-6607`), which decides from in-memory state whether an HTLC
   timeout requires a force-close, and the holder commitment is queued from
   memory (`:4139`). The public broadcast method's documentation notes the risk
   of being punished for a stale commitment (`:2430-2434`).
-- **Lost lazy removals** (fork `1e8a300cc`, checked 2026-12-31;
+- **Lost lazy removals** (fork `1e8a300cc`, checked 2027-01-01;
   `lightning/src/util/persist.rs`): after a full monitor write the persister
   removes the last `maximum_pending_updates + 1` updates lazily
-  (`:1836-1838, 1917-1925`, 101 with LDK Node's 100). Stale updates are "not a
-  problem for data integrity, since updates are only read that are higher than
-  the stored [`ChannelMonitor`]'s `update_id`" (`:950-952`, filtered at
-  `:1493`). Leftovers stay until the channel is archived; anything left under
-  an archived monitor is removed non-lazily on the next build
+  (`:1836-1838, 1917-1925`, 101 with `tender-ldk-engine`'s 100). Stale updates
+  are "not a problem for data integrity, since updates are only read that are
+  higher than the stored [`ChannelMonitor`]'s `update_id`" (`:950-952`,
+  filtered at `:1493`). Leftovers stay until the channel is archived; anything
+  left under an archived monitor is removed non-lazily on the next build
   (`:1258-1261, 1683-1704`).
 
 ### vss-client-ng
 
 - **Retries, request timeouts and `SigsAuth`** (fork `e724f4f`, checked
-  2026-12-31):
+  2027-01-01):
   - `MaxTotalDelayRetryPolicy` (`src/util/retry.rs:208-226`) caps accumulated
-    retry delay; the limits are the caller's (LDK Node's are above).
+    retry delay; the limits are the caller's (`tender-ldk-engine`'s are above).
     `VssClient::put_object` and `delete_object` (`src/client.rs:134-190`)
     resend the same request, so its `lease_epoch` and `key_seq` reach the
     server unchanged. `VssClient::send_once` (`src/client.rs:324-332`) maps
@@ -669,7 +673,7 @@ Hard constraints:
     login has 10 s (`src/headers/lnurl_auth_jwt.rs:51, 94, 108`). Inference: a
     lazy removal to an unresponsive server holds its turn for about 32 s, or at
     most about 92 s under LNURL auth where an attempt may first log in.
-  - `SigsAuth` (`src/headers/sigs_auth.rs:22-120`) produces the secp256k1
+  - `SigsAuth` (`src/headers/sigs_auth.rs:65-120`) produces the secp256k1
     signature header validated by `vss-server`.
   - A response body over 16 MiB is refused unless the caller raises the cap
     (`src/client.rs:26, 87-90, 310`).

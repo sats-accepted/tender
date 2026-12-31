@@ -807,88 +807,87 @@ checked on the date in External evidence.
   (`FinalIncorrectHTLCAmount`, `lightning/src/ln/onion_payment.rs:412-419`).
   The fork's `63710873e` persists it at odd TLV 17 (`config.rs:833, 860`,
   defaulting to false).
-- **`to_self_delay` bounds** (checked 2026-12-18 at `8653ce2e1`;
+- **`to_self_delay` bounds** (checked 2027-01-01 at `1e8a300cc`;
   `lightning/src/ln/channelmanager.rs:3295, 3298`,
-  `channel.rs:4312, 4816, 5344`): `BREAKDOWN_TIMEOUT` is 144 blocks (default
-  `our_to_self_delay`, minimum enforced); `MAX_LOCAL_BREAKDOWN_TIMEOUT` is
-  2,016 blocks (opener caps peer's delay at
+  `lightning/src/ln/channel.rs:4366, 5344`): `BREAKDOWN_TIMEOUT` is 144 blocks
+  (default `our_to_self_delay`, minimum enforced);
+  `MAX_LOCAL_BREAKDOWN_TIMEOUT` is 2,016 blocks (opener caps peer's delay at
   `min(their_to_self_delay, MAX_LOCAL_BREAKDOWN_TIMEOUT)`).
-- **Routing fee default and router errors** (checked 2026-12-04):
-  `RouteParameters` defaults `max_total_routing_fee_msat` to 1% + 50 sat when
-  unset (`lightning/src/routing/router.rs:935-938` and
-  `ln/outbound_payment.rs:1100-1105` at `1040fee89`); docs warn values below
-  a few sats may spuriously ignore paths
-  (`lightning/src/routing/router.rs:1340-1348` at `d7a9806`). The router
-  reports no route without distinguishing fee-limit rejection from
-  insufficient liquidity.
-- **RGS client, network graph sizing and `compact-graph`** (checked 2026-12-16
-  and 2026-12-21 at `8653ce2e1` / `9eddac4ff`): `lightning-rapid-gossip-sync`
-  records a snapshot's timestamp only if the snapshot contains an update
-  (`processing.rs:357-359, 488`); inference: an empty snapshot causes a
-  resync before every send. `NetworkGraph::new` pre-allocates 20,000 nodes and
-  63,000 channels on mainnet and none on other networks (`gossip.rs:1778-1818`),
-  which OOMed on a 32 MB PSRAM ESP32-P4; `with_capacity` overrides it for new
-  graphs. Fork feature `compact-graph` (`c541875f2`, off by default) removes
-  `repr(C, align(32))` / `repr(align(128), C)` on `ChannelUpdateInfo` (64 to
-  40 B) and `ChannelInfo` (384 to 216 B on x86_64) without changing TLV
-  serialisation.
+- **Routing fee default and router errors** (checked 2027-01-01 at
+  `1e8a300cc`): `RouteParameters` defaults `max_total_routing_fee_msat` to 1% +
+  50 sat when unset (`lightning/src/routing/router.rs:935-938`); docs warn
+  values below a few sats may spuriously ignore paths
+  (`lightning/src/routing/router.rs:928, 1351`). The router reports no route
+  without distinguishing fee-limit rejection from insufficient liquidity.
+- **RGS client, network graph sizing and `compact-graph`** (checked 2027-01-01
+  at `1e8a300cc`): `lightning-rapid-gossip-sync` records a snapshot's timestamp
+  only if the snapshot contains an update (`processing.rs:357-359, 488`);
+  inference: an empty snapshot causes a resync before every send.
+  `NetworkGraph::new` pre-allocates 20,000 nodes and 63,000 channels on mainnet
+  and none on other networks (`gossip.rs:1778-1818`), which OOMed on a 32 MB
+  PSRAM ESP32-P4; `with_capacity` overrides it for new graphs. Fork feature
+  `compact-graph` (`c541875f2`, off by default) removes `repr(C, align(32))` /
+  `repr(align(128), C)` on `ChannelUpdateInfo` (64 to 40 B) and `ChannelInfo`
+  (384 to 216 B on x86_64) without changing TLV serialisation.
 - **Zero-fee commitment force-close and fee-bumping mechanics** (checked
-  2026-12-23 at `b050555cf` and LDK Node `5bad9b7`; `lightning/src/`):
+  2027-01-01 at `1e8a300cc` and `crates/ldk-engine`; `lightning/src/`):
   - An anchor/zero-fee close emits `BumpTransactionEvent::ChannelClose`
-    (`chain/onchaintx.rs:711-725`). Commitment and child are broadcast
-    together (`events/bump_transaction/mod.rs:539-545`), and neither is
-    broadcast when coin selection fails at the target rate on a zero-fee
-    commitment (`:401-418`). The child weighs at most 1,000 vB (`:392`,
-    `ln/chan_utils.rs:103`), so many small coins can fail where one larger
-    coin succeeds.
-  - The event re-fires on each new chain tip (`chain/package.rs:1512-1518`),
-    at startup and every 30 s (`lightning-background-processor/src/lib.rs:169,
-    1016-1017, 1376-1382`), from a claim saved in the channel monitor
-    (`chain/onchaintx.rs:385-389`).
-  - Target feerate starts at LDK Node's 6-block estimate while either side's
-    current or previous commitment holds an HTLC or a revoked commitment is on
-    chain, and the 12-block estimate otherwise
-    (`chain/channelmonitor.rs:3485-3515`, LDK Node
-    `src/fee_estimator.rs:104-111`). Each bump without a higher estimate adds
-    25%, up to 5x the estimate, and never decreases
-    (`chain/package.rs:1592-1622`). LDK Node caps estimates at 2,000 sat/vB
-    (`src/fee_estimator.rs:17-22`), so the target can reach 10,000 sat/vB.
-    Inference: the target rises even while the wallet has no coins and nothing
-    is broadcast. The wallet's fork replaces this target with its own rate
-    (LDK Node and LDK Server, Close and claim fee planner).
-  - LDK Node drops `BumpTransactionEvent::ChannelClose` for peers in
-    `trusted_peers_no_reserve` (`src/event.rs:3741-3757`, `ldk-node#1219`).
-    For other peers it spends any confirmed unspent coin, including locked
-    ones ("may not wait for a funding that is still being negotiated",
-    `src/wallet/mod.rs:3500-3511`), while holding back
-    `per_channel_reserve_sats` per channel, 25,000 sat unless set
-    (`AnchorChannelsConfig::default()`, `src/config.rs:551, 569-587, 609`,
-    `src/lib.rs:3870-3901` at `5bad9b7`; `ldk-server#322`). Inference: an
-    empty `trusted_peers_no_reserve` and `per_channel_reserve_sats = 0` hold
-    no reserve while still broadcasting closes. The wallet's fork selects
-    close and claim coins itself (LDK Node and LDK Server, Close and claim fee
-    planner). Upstream, because BDK marks a coin spent once a synced
-    transaction spends it (confirmed or not; `bdk` `1028b3f`,
-    `crates/chain/src/tx_graph.rs:1275-1285`), a wallet with only one
-    confirmed coin cannot fee-bump or re-broadcast its close once it syncs the
-    child (inference).
-- **Stale-store close and `channel_reestablish` mechanics** (checked
-  2026-12-23 at `b050555cf`; `lightning/src/`): a channel monitor force-closes
-  for a sent HTLC 3 blocks past expiry or a claimed received HTLC within 36
-  blocks of expiry, unless a funding spend has already confirmed
-  (`chain/channelmonitor.rs:326, 339, 6481-6541`). Once dropped by
-  `ChannelManager` (`ln/channelmanager.rs:14738-14766`), the peer's
-  `channel_reestablish` is answered with an invalid one "to force channel
-  closure" (`:14241-14264`), on which an LDK peer force-closes
-  (`ln/channel.rs:11164-11169`); `panic_on_stale_state` fires only while the
-  channel is still present (`:11172-11188`). A claim on a spent output is
-  dropped after `ANTI_REORG_DELAY` (`chain/onchaintx.rs:1099-1122`).
-  Inference: a queued revoked close loses to an honest LSP's close once that
-  confirms.
-- **Signet chain-hash checks** (checked 2026-12-13 at `d94367cbb` and
+    (`chain/onchaintx.rs:724-738`). Commitment and child are broadcast together
+    (`events/bump_transaction/mod.rs:539-545`), and neither is broadcast when
+    coin selection fails at the target rate on a zero-fee commitment
+    (`:401-418`). The child weighs at most 1,000 vB (`:123, 392`,
+    `ln/chan_utils.rs:103`), so many small coins can fail where one larger coin
+    succeeds.
+  - The event re-fires on each new chain tip (`chain/package.rs:1538-1544`), at
+    startup and every 30 s (`lightning-background-processor/src/lib.rs:169,
+    1016-1017, 1377-1382`), from a claim saved in the channel monitor
+    (`chain/onchaintx.rs:407-411`).
+  - Target feerate starts at `tender-ldk-engine`'s 6-block estimate while
+    either side's current or previous commitment holds an HTLC or a revoked
+    commitment is on chain, and the 12-block estimate otherwise
+    (`chain/channelmonitor.rs:3552-3581`,
+    `crates/ldk-engine/src/fee_estimator.rs:123-130`). Each bump without a
+    higher estimate adds 25%, up to 5x the estimate, and never decreases
+    (`chain/package.rs:1618-1647`). `tender-ldk-engine` caps estimates at
+    2,000 sat/vB (`crates/ldk-engine/src/fee_estimator.rs:24, 101`), so the
+    target can reach 10,000 sat/vB. Inference: the target rises even while the
+    wallet has no coins and nothing is broadcast. `tender-ldk-engine` replaces
+    this target with its own rate (LDK Node and LDK Server, Close and claim fee
+    planner).
+  - `tender-ldk-engine` drops `BumpTransactionEvent::ChannelClose` for peers in
+    `trusted_peers_no_reserve` (`crates/ldk-engine/src/event.rs:3970-3981`,
+    `ldk-node#1219`). For other peers it spends any confirmed unspent coin,
+    including locked ones ("may not wait for a funding that is still being
+    negotiated", `crates/ldk-engine/src/wallet/mod.rs:5389-5393`), while
+    holding back `per_channel_reserve_sats` per channel, 25,000 sat unless set
+    (`AnchorChannelsConfig::default()`,
+    `crates/ldk-engine/src/config.rs:467, 502, 520-526`; `ldk-server#322`).
+    Inference: an empty `trusted_peers_no_reserve` and
+    `per_channel_reserve_sats = 0` hold no reserve while still broadcasting
+    closes. `tender-ldk-engine` selects close and claim coins itself (LDK Node
+    and LDK Server, Close and claim fee planner). Upstream, because BDK marks a
+    coin spent once a synced transaction spends it (confirmed or not; `bdk`
+    `1028b3f`, `crates/chain/src/tx_graph.rs:1275-1285`), a wallet with only
+    one confirmed coin cannot fee-bump or re-broadcast its close once it syncs
+    the child (inference).
+- **Stale-store close and `channel_reestablish` mechanics** (checked 2027-01-01
+  at `1e8a300cc`; `lightning/src/`): a channel monitor force-closes for a sent
+  HTLC 3 blocks past expiry or a claimed received HTLC within 36 blocks of
+  expiry, unless a funding spend has already confirmed
+  (`chain/channelmonitor.rs:377, 390, 6548-6607`). Once dropped by
+  `ChannelManager` (`ln/channelmanager.rs:20391`, `OutdatedChannelManager`),
+  the peer's `channel_reestablish` is answered with an invalid one "to force
+  channel closure" (`ln/channelmanager.rs:14240-14266`),
+  on which an LDK peer force-closes (`ln/channel.rs:11164-11170`);
+  `panic_on_stale_state` fires only while the channel is still present
+  (`:11172-11188`). A claim on a spent output is dropped after
+  `ANTI_REORG_DELAY` (`chain/onchaintx.rs:1102-1130`). Inference: a queued
+  revoked close loses to an honest LSP's close once that confirms.
+- **Signet chain-hash checks** (checked 2027-01-01 at `1e8a300cc` and
   `rust-bitcoin` 0.32.102): `ChainHash::SIGNET` is the shared BIP 325 genesis
   hash; `ChannelManager` checks only that single chain hash on peer `init`
-  (`peer_handler.rs:2283-2299`) and RGS snapshots (`processing.rs:81-90`).
+  (`lightning/src/ln/peer_handler.rs:2335`) and RGS snapshots
+  (`lightning-rapid-gossip-sync/src/processing.rs:81-90`).
 
 ### LDK Node and LDK Server
 
@@ -918,10 +917,10 @@ checked on the date in External evidence.
     thread, and writing node metrics only for a first-set timestamp or a new
     announcement or pathfinding-scores time (so `Node::status` can report
     older sync times after a restart); `PaymentReceiveFailed`
-    (variant 255; checked 2026-12-30: the failure reason stays in memory until
-    the event is queued, `src/event.rs:1165-1166, 2984-3006`, so the event reports
-    `Other` after a restart and for later parts of a refused multi-part payment,
-    `src/event.rs:371-372`), `PaymentReceived` replay deduplication (`emitted_claim_ids`
+    (variant 255; checked 2027-01-01: the failure reason stays in memory until
+    the event is queued, `crates/ldk-engine/src/event.rs:1436-1445, 3070-3102`,
+    so the event reports `Other` after a restart and for later parts of a
+    refused multi-part payment, `crates/ldk-engine/src/event.rs:362`), `PaymentReceived` replay deduplication (`emitted_claim_ids`
     at fork TLV `1_000_001`), `inbound_payment_by_hash` /
     `inbound_payments_by_hash`, `Error::CorruptPaymentRecord`, outbound
     double-pay reservation with tombstones, attempt numbers/failure reasons
@@ -1040,7 +1039,7 @@ checked on the date in External evidence.
     the fee as `max_total_opening_fee_msat` in invoice metadata. On arrival,
     overcharges fail back as `ExcessiveSkimmedFee` and any skim on a
     channel-routed invoice fails back as `UnexpectedSkimmedFee`
-    (`src/event.rs:1851-1905`).
+    (`crates/ldk-engine/src/event.rs:2196-2235`, checked 2027-01-01).
   - LDK Node updates its payment store before queuing `PaymentReceived`,
     `PaymentSent`, and `PaymentFailed`, and the fork's `PaymentReceiveFailed`
     covers all inbound refusal paths (skimmed fees, unknown preimage/hash/TLV,
@@ -1107,10 +1106,10 @@ checked on the date in External evidence.
   counter (including Vec doubling from 2,048 to 4,096 72-byte slots; realistic
   signature max ~0.40 MB held / 0.55 MB doubling -> ~41 txs per 16 MiB). The
   library therefore enforces a 640 KiB (655,360 B) per-tx floor, page >=
-  per-tx, and LDK Node `cc477bc` clamps `onchain_wallet_sync_concurrency` to
-  1..=64 (`src/config.rs:179-188, 911-913`).
-- **Esplora bounds and raw-walk forks** (checked 2026-12-20 at LDK Node
-  `f6de704`): `github.com/amackillop/rust-esplora-client` branches
+  per-tx, and `tender-ldk-engine` clamps `onchain_wallet_sync_concurrency` to
+  1..=64 (`crates/ldk-engine/src/config.rs:182, 831-836`, checked 2027-01-01).
+- **Esplora bounds and raw-walk forks** (checked 2027-01-01 at
+  `crates/ldk-engine`): `github.com/amackillop/rust-esplora-client` branches
   `bounds-0.12` (`1dcd91d`, on v0.12.3: `max_redirects`,
   `max_raw_response_size`, `max_response_size`, `max_error_message_len`,
   `max_history_prevout_bytes`, `max_history_page_prevout_bytes`, streamed
@@ -1118,25 +1117,26 @@ checked on the date in External evidence.
   `github.com/amackillop/bdk` branch `esplora-raw-walk` (`1028b3f`, on
   0.22.3: `TxSource::Raw`, `full_scan_with_source`, `sync_with_source`,
   `ScanResponse::prevouts_dropped`, plus matching `bdk_chain` and `bdk_core`).
-  LDK Node forwards all six `response_limits` fields to the on-chain client
-  (`bdk_client_builder`, `src/chain/esplora.rs:584-607`) and only the first
-  four (`max_redirects`, `max_raw_response_size`, `max_response_size`,
-  `max_error_message_len`) to the Lightning client (`ldk_client_builder`,
-  `src/chain/esplora.rs:610-631`). Under `EsploraTxSource::Raw`,
-  script history (`scripthash_history`) and summaries (`get_tx_summary`)
-  stream without `max_response_size`, raw txs use `max_raw_response_size`, and
-  `max_response_size` bounds only fixed-shape or logarithmic endpoints
-  (`/blocks` ~4-6 KiB, `/block-height/:h`, `/tx/:txid/outspend/:vout`,
-  `/fee-estimates`, `/blocks/tip/hash`, `/block/:hash/header`,
-  `/block/:hash/status`, `/tx/:txid/merkleblock-proof` <= ~1.3 KiB hex),
-  justifying the 64 KiB floor on `with_max_response_bytes`. `submit_package`
-  in `1dcd91d` (`src/async.rs:421-449`) does not apply `max_response_size` to
-  its 2xx body.
-- **Blockstream `electrs` package relay and pin** (checked 2026-12-15):
+  `tender-ldk-engine` forwards all six `response_limits` fields to the on-chain
+  client (`bdk_client_builder`, `crates/ldk-engine/src/chain/esplora.rs:664`)
+  and only the first four (`max_redirects`, `max_raw_response_size`,
+  `max_response_size`, `max_error_message_len`) to the Lightning client
+  (`ldk_client_builder`, `crates/ldk-engine/src/chain/esplora.rs:692`). Under
+  `EsploraTxSource::Raw`, script history (`scripthash_history`) and summaries
+  (`get_tx_summary`) stream without `max_response_size`, raw txs use
+  `max_raw_response_size`, and `max_response_size` bounds only fixed-shape or
+  logarithmic endpoints (`/blocks` ~4-6 KiB, `/block-height/:h`,
+  `/tx/:txid/outspend/:vout`, `/fee-estimates`, `/blocks/tip/hash`,
+  `/block/:hash/header`, `/block/:hash/status`, `/tx/:txid/merkleblock-proof`
+  <= ~1.3 KiB hex), justifying the 64 KiB floor on `with_max_response_bytes`.
+  `submit_package` in `1dcd91d` (`src/async.rs:421-449`) does not apply
+  `max_response_size` to its 2xx body.
+- **Blockstream `electrs` package relay and pin** (checked 2027-01-01):
   `electrs` serves `POST /txs/package` forwarding to `submitpackage` since
-  `5e36b935a` (`src/rest.rs:1686-1743`). With zero-fee commitments on, LDK
-  Node submits a dummy TRUC package at start (404 -> `ChainSourceNotSupported`,
-  other error -> `ConnectionFailed`; `src/chain/esplora.rs:97-121`).
+  `5e36b935a` (`src/rest.rs:1686-1743`). With zero-fee commitments on,
+  `tender-ldk-engine` submits a dummy TRUC package at start (404 ->
+  `ChainSourceNotSupported`, other error -> `ConnectionFailed`;
+  `crates/ldk-engine/src/chain/esplora.rs:150`).
   Blockstream `electrs` README at `503b740` states "Bitcoin Core (no `txindex`
   needed)" and its `doc/usage.md` runs bitcoind with `-txindex=0 -prune=0`.
   `electrs` `503b740` segfaulted on startup compaction with system RocksDB

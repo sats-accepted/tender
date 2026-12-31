@@ -68,7 +68,6 @@ check-cfg = [
     "cfg(tokio_unstable)",
     "cfg(cycle_tests)",
     "cfg(docsrs)",
-    "cfg(feature, values(\"uniffi\", \"chain-esplora\", \"chain-bitcoind\", \"unified-payments\", \"storage-filesystem\", \"storage-postgres\"))",
 ]
 
 [lints.clippy]

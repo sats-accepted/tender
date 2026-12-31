@@ -9,10 +9,6 @@ use std::collections::HashMap;
 use std::convert::TryInto;
 use std::default::Default;
 use std::fmt;
-#[cfg(feature = "unified-payments")]
-use std::net::ToSocketAddrs;
-#[cfg(feature = "storage-filesystem")]
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::SystemTime;
 
@@ -23,10 +19,6 @@ use bdk_wallet::{AsyncWalletPersister, KeychainKind, Wallet as BdkWallet};
 use bitcoin::key::Secp256k1;
 use bitcoin::secp256k1::PublicKey;
 use bitcoin::Network;
-#[cfg(feature = "unified-payments")]
-use bitcoin_payment_instructions::dns_resolver::DNSHrnResolver;
-#[cfg(feature = "unified-payments")]
-use bitcoin_payment_instructions::onion_message_resolver::LDKOnionMessageDNSSECHrnResolver;
 use lightning::chain::channelmonitor::ANTI_REORG_DELAY;
 use lightning::chain::{chainmonitor, BlockLocator};
 use lightning::ln::channelmanager::{self, ChainParameters, ChannelManagerReadArgs};
@@ -47,14 +39,10 @@ use lightning::util::persist::{
 };
 use lightning::util::ser::ReadableArgs;
 use lightning::util::sweep::OutputSweeper;
-#[cfg(feature = "unified-payments")]
-use lightning_dns_resolver::OMDomainResolver;
 #[cfg(feature = "storage-vss")]
 use vss_client::headers::VssHeaderProvider;
 
 use crate::chain::ChainSource;
-#[cfg(feature = "chain-bitcoind")]
-use crate::config::BitcoindRestClientConfig;
 use crate::config::{
     default_user_config, may_announce_channel, AnnounceError, Config, EsploraSyncConfig, TorConfig,
     ZeroFeeCommitmentsPolicy, CHANNEL_TX_FACTS_CACHE_CAPACITY, CHANNEL_TX_FACTS_CACHE_WARMUP_COUNT,
@@ -70,8 +58,6 @@ use crate::fee_estimator::OnchainFeeEstimator;
 use crate::gossip::GossipSource;
 #[cfg(feature = "storage-sqlite")]
 use crate::io;
-#[cfg(feature = "storage-filesystem")]
-use crate::io::fs_store::open_or_migrate_fs_store;
 #[cfg(feature = "storage-sqlite")]
 use crate::io::sqlite_store::SqliteStore;
 #[cfg(feature = "storage-sqlite")]
@@ -102,8 +88,6 @@ use crate::payment::reservation::{
 use crate::payment::tombstone::{
     OUTBOUND_TOMBSTONES_PRIMARY_NAMESPACE, OUTBOUND_TOMBSTONES_SECONDARY_NAMESPACE,
 };
-#[cfg(feature = "unified-payments")]
-use crate::payment::HRNResolver;
 use crate::peer_store::PeerStore;
 use crate::run_state::RunStateCell;
 use crate::runtime::{PersisterSpawner, Runtime};
@@ -133,15 +117,6 @@ enum ChainDataSourceConfig {
         server_url: String,
         headers: HashMap<String, String>,
         sync_config: Option<EsploraSyncConfig>,
-    },
-    #[cfg(feature = "chain-bitcoind")]
-    Bitcoind {
-        rpc_host: String,
-        rpc_port: u16,
-        rpc_user: String,
-        rpc_password: String,
-        rest_client_config: Option<BitcoindRestClientConfig>,
-        wallet_rescan_from_height: Option<u32>,
     },
 }
 
@@ -199,7 +174,6 @@ impl std::fmt::Debug for LogWriterConfig {
 ///
 /// [`Node`]: crate::Node
 #[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Error))]
 pub enum BuildError {
     /// The current system time is invalid, clocks might have gone backwards.
     InvalidSystemTime,
@@ -225,12 +199,7 @@ pub enum BuildError {
     WriteFailed,
     /// A payment write the build made to settle an earlier session's sends has no known outcome.
     /// A new build decides again from the store.
-    #[cfg(not(feature = "uniffi"))]
     PaymentWriteFailed(crate::FailStop),
-    /// A payment write the build made to settle an earlier session's sends has no known outcome.
-    /// A new build decides again from the store.
-    #[cfg(feature = "uniffi")]
-    PaymentWriteFailed,
     /// We failed to access the given `storage_dir_path`.
     StoragePathAccessFailed,
     /// We failed to setup our [`KVStore`].
@@ -324,12 +293,9 @@ impl fmt::Display for BuildError {
             Self::RuntimeSetupFailed => write!(f, "Failed to setup a runtime."),
             Self::ReadFailed => write!(f, "Failed to read from store."),
             Self::WriteFailed => write!(f, "Failed to write to store."),
-            #[cfg(not(feature = "uniffi"))]
             Self::PaymentWriteFailed(stop) => {
                 write!(f, "A payment write has no known outcome: {}", stop)
             }
-            #[cfg(feature = "uniffi")]
-            Self::PaymentWriteFailed => write!(f, "A payment write has no known outcome."),
             Self::StoragePathAccessFailed => write!(f, "Failed to access the given storage path."),
             Self::KVStoreSetupFailed => write!(f, "Failed to setup KVStore."),
             Self::KVStoreAlreadyInUse {
@@ -418,7 +384,6 @@ impl fmt::Display for BuildError {
 impl std::error::Error for BuildError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            #[cfg(not(feature = "uniffi"))]
             Self::PaymentWriteFailed(stop) => Some(stop),
             _ => None,
         }
@@ -438,7 +403,6 @@ impl std::error::Error for BuildError {
 ///
 /// Several `build` methods are available depending on the desired storage backend:
 /// - [`build`] uses an SQLite database (recommended default).
-/// - [`build_with_fs_store`] uses a filesystem-based store.
 /// - [`build_with_vss_store`] and variants use a [VSS] remote store (**experimental**).
 /// - [`build_with_store`] allows providing a custom [`PaginatedKVStore`] implementation.
 ///
@@ -466,7 +430,6 @@ impl std::error::Error for BuildError {
 /// a custom [`LogWriter`] via [`set_custom_logger`].
 ///
 /// [`build`]: Self::build
-/// [`build_with_fs_store`]: Self::build_with_fs_store
 /// [`build_with_vss_store`]: Self::build_with_vss_store
 /// [`build_with_store`]: Self::build_with_store
 /// [VSS]: https://github.com/lightningdevkit/vss-server/blob/main/README.md
@@ -491,11 +454,6 @@ pub struct NodeBuilder {
     fail_stop_handler: Option<FailStopHandler>,
 }
 
-#[cfg(feature = "uniffi")]
-fn saturating(count: u64) -> usize {
-    usize::try_from(count).unwrap_or(usize::MAX)
-}
-
 /// Room to reserve in a new network graph, set with [`NodeBuilder::set_network_graph_capacity`].
 #[derive(Debug, Clone, Copy)]
 struct NetworkGraphCapacity {
@@ -503,7 +461,6 @@ struct NetworkGraphCapacity {
     channels: usize,
 }
 
-#[cfg(not(feature = "uniffi"))]
 pub use self::NodeBuilder as Builder;
 
 impl NodeBuilder {
@@ -549,7 +506,6 @@ impl NodeBuilder {
     /// unwinding, when it aborts the process.
     ///
     /// [`Error::FailStopped`]: crate::NodeError::FailStopped
-    #[cfg_attr(feature = "uniffi", allow(dead_code))]
     pub fn set_fail_stop_handler(
         &mut self,
         handler: impl Fn(&FailStop) + Send + Sync + 'static,
@@ -559,7 +515,6 @@ impl NodeBuilder {
     }
 
     /// Sets [`Config::inbound_channel_peer_allowlist`].
-    #[cfg_attr(feature = "uniffi", allow(dead_code))]
     pub fn set_inbound_channel_peer_allowlist(
         &mut self,
         peers: Option<Vec<PublicKey>>,
@@ -569,7 +524,6 @@ impl NodeBuilder {
     }
 
     /// Sets [`Config::zero_fee_commitments_policy`].
-    #[cfg_attr(feature = "uniffi", allow(dead_code))]
     pub fn set_zero_fee_commitments_policy(
         &mut self,
         policy: ZeroFeeCommitmentsPolicy,
@@ -579,7 +533,6 @@ impl NodeBuilder {
     }
 
     /// Configures fee-bumping limits for unilateral channel closes and HTLC claims.
-    #[cfg_attr(feature = "uniffi", allow(dead_code))]
     pub fn set_close_bump_config(&mut self, config: CloseBumpConfig) -> &mut Self {
         self.close_bump_config = config;
         self
@@ -591,7 +544,6 @@ impl NodeBuilder {
     /// can detect.
     ///
     /// Note we require the given runtime to be of the `multithreaded` flavor.
-    #[cfg_attr(feature = "uniffi", allow(dead_code))]
     pub fn set_runtime(
         &mut self,
         runtime_handle: tokio::runtime::Handle,
@@ -639,87 +591,6 @@ impl NodeBuilder {
             headers,
             sync_config,
         });
-        self
-    }
-
-    /// Configures the [`Node`] instance to connect to a Bitcoin Core node via RPC.
-    ///
-    /// This method establishes an RPC connection that enables all essential chain operations including
-    /// transaction broadcasting and chain data synchronization.
-    ///
-    /// ## Parameters:
-    /// * `rpc_host`, `rpc_port`, `rpc_user`, `rpc_password` - Required parameters for the Bitcoin Core RPC
-    ///   connection.
-    /// * `wallet_rescan_from_height` - Optional wallet birthday height to rescan from (inclusive) on
-    ///   first startup, before wallet state exists. Existing wallets are not rewound. The height
-    ///   must be at or below the current tip. Passing `Some(0)` rescans from genesis; passing `None`
-    ///   checkpoints 12 blocks behind the current tip, or at genesis on shorter chains. Explicit
-    ///   heights also scan at least this window, starting earlier if needed to include the
-    ///   requested height.
-    ///
-    /// This margin does not guarantee recovery from deeper reorgs. If a reorg removes the
-    /// birthday checkpoint, the wallet may stop synchronizing and require recovery.
-    #[cfg(feature = "chain-bitcoind")]
-    pub fn set_chain_source_bitcoind_rpc(
-        &mut self,
-        rpc_host: String,
-        rpc_port: u16,
-        rpc_user: String,
-        rpc_password: String,
-        wallet_rescan_from_height: Option<u32>,
-    ) -> &mut Self {
-        self.chain_data_source_config = Some(ChainDataSourceConfig::Bitcoind {
-            rpc_host,
-            rpc_port,
-            rpc_user,
-            rpc_password,
-            rest_client_config: None,
-            wallet_rescan_from_height,
-        });
-        self
-    }
-
-    /// Configures the [`Node`] instance to synchronize chain data from a Bitcoin Core REST endpoint.
-    ///
-    /// This method enables chain data synchronization via Bitcoin Core's REST interface. We pass
-    /// additional RPC configuration to non-REST-supported API calls like transaction broadcasting.
-    ///
-    /// ## Parameters:
-    /// * `rest_host`, `rest_port` - Required parameters for the Bitcoin Core REST connection.
-    /// * `rpc_host`, `rpc_port`, `rpc_user`, `rpc_password` - Required parameters for the Bitcoin Core RPC
-    ///   connection
-    /// * `wallet_rescan_from_height` - Optional wallet birthday height to rescan from (inclusive) on
-    ///   first startup, before wallet state exists. Existing wallets are not rewound. The height
-    ///   must be at or below the current tip. Passing `Some(0)` rescans from genesis; passing `None`
-    ///   checkpoints 12 blocks behind the current tip, or at genesis on shorter chains. Explicit
-    ///   heights also scan at least this window, starting earlier if needed to include the
-    ///   requested height.
-    ///
-    /// This margin does not guarantee recovery from deeper reorgs. If a reorg removes the
-    /// birthday checkpoint, the wallet may stop synchronizing and require recovery.
-    #[cfg(feature = "chain-bitcoind")]
-    pub fn set_chain_source_bitcoind_rest(
-        &mut self,
-        rest_host: String,
-        rest_port: u16,
-        rpc_host: String,
-        rpc_port: u16,
-        rpc_user: String,
-        rpc_password: String,
-        wallet_rescan_from_height: Option<u32>,
-    ) -> &mut Self {
-        self.chain_data_source_config = Some(ChainDataSourceConfig::Bitcoind {
-            rpc_host,
-            rpc_port,
-            rpc_user,
-            rpc_password,
-            rest_client_config: Some(BitcoindRestClientConfig {
-                rest_host,
-                rest_port,
-            }),
-            wallet_rescan_from_height,
-        });
-
         self
     }
 
@@ -953,93 +824,6 @@ impl NodeBuilder {
         })?
         .with_logger(Arc::clone(&logger));
         self.build_with_store_and_logger(node_entropy, kv_store, logger)
-    }
-
-    /// Builds a [`Node`] instance with a [PostgreSQL] backend and according to the options
-    /// previously configured.
-    ///
-    /// The store must have this node as its only writer; see [One writer](#one-writer).
-    ///
-    /// Connects to the PostgreSQL database at the given `connection_string`, e.g.,
-    /// `"postgres://user:password@localhost/ldk_db"`.
-    ///
-    /// The given `db_name` will be used or default to
-    /// [`DEFAULT_DB_NAME`](io::postgres_store::DEFAULT_DB_NAME). The `connection_string` must
-    /// not include a `dbname` when `db_name` is set, providing both is an error. The database
-    /// will be created automatically if it doesn't already exist. The initial connection is
-    /// made to the target database, and if it fails we fall back to the default `postgres`
-    /// database to create it.
-    ///
-    /// The given `kv_table_name` will be used or default to
-    /// [`DEFAULT_KV_TABLE_NAME`](io::postgres_store::DEFAULT_KV_TABLE_NAME).
-    ///
-    /// Returns [`BuildError::KVStoreAlreadyInUse`] while another store holds the lease. Callers may
-    /// retry building after a delay.
-    ///
-    /// # Warning
-    ///
-    /// This acquires an exclusive lease for the selected KV table before reading persisted node
-    /// state. Nodes may share a database when each node identity uses a distinct `kv_table_name`.
-    /// Detected lease loss or failed or timed-out background renewals panic. Applications must set
-    /// `panic = "abort"` in their own Cargo profiles so these panics terminate the process. Recovery
-    /// requires restarting the process and constructing a fresh node from persisted state.
-    ///
-    /// If `certificate_pem` is `Some`, TLS will be used for database connections and the
-    /// provided PEM-encoded CA certificate will be added to the system's default root
-    /// certificates (it does not replace them). If `certificate_pem` is `None`, connections
-    /// will be unencrypted.
-    ///
-    /// [PostgreSQL]: https://www.postgresql.org
-    #[cfg(feature = "storage-postgres")]
-    pub fn build_with_postgres_store(
-        &self,
-        node_entropy: NodeEntropy,
-        connection_string: String,
-        db_name: Option<String>,
-        kv_table_name: Option<String>,
-        certificate_pem: Option<String>,
-    ) -> Result<Node, BuildError> {
-        let logger = setup_logger(&self.log_writer_config, &self.config)?;
-        let runtime = self.setup_runtime(&logger)?;
-        let kv_store = runtime
-            .block_on(io::postgres_store::PostgresStore::new_with_logger(
-                connection_string,
-                db_name,
-                kv_table_name,
-                certificate_pem,
-                Some(Arc::clone(&logger)),
-            ))
-            .map_err(|e| {
-                if e.kind() == lightning::io::ErrorKind::AlreadyExists {
-                    return BuildError::KVStoreAlreadyInUse {
-                        lease_epoch: None,
-                        last_heartbeat_secs: None,
-                    };
-                }
-                log_error!(logger, "Failed to set up Postgres store: {e}");
-                BuildError::KVStoreSetupFailed
-            })?;
-        self.build_with_store_runtime_and_logger(node_entropy, kv_store, runtime, logger)
-    }
-
-    /// Builds a [`Node`] instance with a [`FilesystemStoreV2`] backend and according to the options
-    /// previously configured.
-    ///
-    /// The store must have this node as its only writer; see [One writer](#one-writer).
-    ///
-    /// If the storage directory contains data from a v1 filesystem store, it will be
-    /// automatically migrated to the v2 format.
-    ///
-    /// [`FilesystemStoreV2`]: lightning_persister::fs_store::v2::FilesystemStoreV2
-    #[cfg(feature = "storage-filesystem")]
-    pub fn build_with_fs_store(&self, node_entropy: NodeEntropy) -> Result<Node, BuildError> {
-        let logger = setup_logger(&self.log_writer_config, &self.config)?;
-        let runtime = self.setup_runtime(&logger)?;
-        let mut storage_dir_path: PathBuf = self.config.storage_dir_path.clone().into();
-        storage_dir_path.push("fs_store");
-
-        let kv_store = runtime.block_on(open_or_migrate_fs_store(storage_dir_path, &logger))?;
-        self.build_with_store_runtime_and_logger(node_entropy, kv_store, runtime, logger)
     }
 
     /// Builds a [`Node`] instance with a [VSS] backend and according to the options
@@ -1277,713 +1061,6 @@ impl NodeBuilder {
     }
 }
 
-/// A builder for an [`Node`] instance, allowing to set some configuration and module choices from
-/// the getgo.
-///
-/// ### Defaults
-/// - See [`Config`] for the default values of all configuration options.
-/// - Chain data is sourced from the Esplora endpoint `https://blockstream.info/api`
-/// - Gossip data is sourced via the peer-to-peer network
-/// - Logs are written to the filesystem (see [Logging] below)
-///
-/// ### Storage
-///
-/// Several `build` methods are available depending on the desired storage backend:
-/// - [`build`] uses an SQLite database (recommended default).
-/// - [`build_with_fs_store`] uses a filesystem-based store.
-/// - [`build_with_vss_store`] and variants use a [VSS] remote store (**experimental**).
-/// - [`build_with_store`] allows providing a custom [`PaginatedKVStore`] implementation.
-///
-/// ### One writer
-///
-/// A built [`Node`] must be its store's only writer, from the build's first read until the node
-/// is retired for good, its handles and detached work included. Every write and delete an
-/// earlier instance made, whether it was stopped, dropped, never started or failed to build,
-/// must be visible to the build or never commit, and the build must read the store fresh. A
-/// lock held for the life of the process meets this only for a local store: a write a remote
-/// store accepted before the process exited can still commit, so the server must fence the old
-/// session.
-///
-/// After a write or remove reports an error or is abandoned, what the store shows must equal
-/// what it has made durable before the next build reads it, so the build sees only what
-/// survives a crash. The build settles an earlier session's sends from what it reads.
-///
-/// ### Logging
-///
-/// By default, logs are written to the filesystem via an internal file logger at
-/// [`DEFAULT_LOG_LEVEL`]. The log file path and level can be customized via
-/// [`set_filesystem_logger`].
-///
-/// Alternatively, logs can be written to the [`log`] facade via [`set_log_facade_logger`], or to
-/// a custom [`LogWriter`] via [`set_custom_logger`].
-///
-/// [`build`]: Self::build
-/// [`build_with_fs_store`]: Self::build_with_fs_store
-/// [`build_with_vss_store`]: Self::build_with_vss_store
-/// [`build_with_store`]: Self::build_with_store
-/// [VSS]: https://github.com/lightningdevkit/vss-server/blob/main/README.md
-/// [`PaginatedKVStore`]: lightning::util::persist::PaginatedKVStore
-/// [`DEFAULT_LOG_LEVEL`]: crate::config::DEFAULT_LOG_LEVEL
-/// [`set_filesystem_logger`]: Self::set_filesystem_logger
-/// [`set_log_facade_logger`]: Self::set_log_facade_logger
-/// [`set_custom_logger`]: Self::set_custom_logger
-/// [`log`]: https://crates.io/crates/log
-/// [Logging]: #logging
-/// [Storage]: #storage
-#[derive(Debug)]
-#[cfg(feature = "uniffi")]
-pub struct ArcedNodeBuilder {
-    inner: RwLock<NodeBuilder>,
-}
-
-#[cfg(feature = "uniffi")]
-pub use self::ArcedNodeBuilder as Builder;
-
-#[cfg(feature = "uniffi")]
-#[uniffi::export]
-impl Builder {
-    /// Creates a new builder instance with the default configuration.
-    #[uniffi::constructor]
-    pub fn new() -> Self {
-        let inner = RwLock::new(NodeBuilder::new());
-        Self { inner }
-    }
-
-    /// Creates a new builder instance from an [`Config`].
-    #[uniffi::constructor]
-    pub fn from_config(config: Config) -> Self {
-        let inner = RwLock::new(NodeBuilder::from_config(config));
-        Self { inner }
-    }
-}
-
-#[cfg(all(feature = "uniffi", feature = "chain-esplora"))]
-#[uniffi::export]
-impl Builder {
-    /// Configures the [`Node`] instance to source its chain data from the given Esplora server.
-    ///
-    /// If no `sync_config` is given, default values are used. See [`EsploraSyncConfig`] for more
-    /// information.
-    pub fn set_chain_source_esplora(
-        &self,
-        server_url: String,
-        sync_config: Option<EsploraSyncConfig>,
-    ) {
-        self.inner
-            .write()
-            .expect("lock")
-            .set_chain_source_esplora(server_url, sync_config);
-    }
-
-    /// Configures the [`Node`] instance to source its chain data from the given Esplora server.
-    ///
-    /// The given `headers` will be included in all requests to the Esplora server, typically used for
-    /// authentication purposes.
-    ///
-    /// If no `sync_config` is given, default values are used. See [`EsploraSyncConfig`] for more
-    /// information.
-    pub fn set_chain_source_esplora_with_headers(
-        &self,
-        server_url: String,
-        headers: HashMap<String, String>,
-        sync_config: Option<EsploraSyncConfig>,
-    ) {
-        self.inner
-            .write()
-            .expect("lock")
-            .set_chain_source_esplora_with_headers(server_url, headers, sync_config);
-    }
-}
-
-#[cfg(all(feature = "uniffi", feature = "chain-bitcoind"))]
-#[uniffi::export]
-impl Builder {
-    /// Configures the [`Node`] instance to connect to a Bitcoin Core node via RPC.
-    ///
-    /// This method establishes an RPC connection that enables all essential chain operations including
-    /// transaction broadcasting and chain data synchronization.
-    ///
-    /// ## Parameters:
-    /// * `rpc_host`, `rpc_port`, `rpc_user`, `rpc_password` - Required parameters for the Bitcoin Core RPC
-    ///   connection.
-    /// * `wallet_rescan_from_height` - Optional wallet birthday height to rescan from (inclusive) on
-    ///   first startup, before wallet state exists. Existing wallets are not rewound. The height
-    ///   must be at or below the current tip. Passing `Some(0)` rescans from genesis; passing `None`
-    ///   checkpoints 12 blocks behind the current tip, or at genesis on shorter chains. Explicit
-    ///   heights also scan at least this window, starting earlier if needed to include the
-    ///   requested height.
-    ///
-    /// This margin does not guarantee recovery from deeper reorgs. If a reorg removes the
-    /// birthday checkpoint, the wallet may stop synchronizing and require recovery.
-    pub fn set_chain_source_bitcoind_rpc(
-        &self,
-        rpc_host: String,
-        rpc_port: u16,
-        rpc_user: String,
-        rpc_password: String,
-        wallet_rescan_from_height: Option<u32>,
-    ) {
-        self.inner
-            .write()
-            .expect("lock")
-            .set_chain_source_bitcoind_rpc(
-                rpc_host,
-                rpc_port,
-                rpc_user,
-                rpc_password,
-                wallet_rescan_from_height,
-            );
-    }
-
-    /// Configures the [`Node`] instance to synchronize chain data from a Bitcoin Core REST endpoint.
-    ///
-    /// This method enables chain data synchronization via Bitcoin Core's REST interface. We pass
-    /// additional RPC configuration to non-REST-supported API calls like transaction broadcasting.
-    ///
-    /// ## Parameters:
-    /// * `rest_host`, `rest_port` - Required parameters for the Bitcoin Core REST connection.
-    /// * `rpc_host`, `rpc_port`, `rpc_user`, `rpc_password` - Required parameters for the Bitcoin Core RPC
-    ///   connection
-    /// * `wallet_rescan_from_height` - Optional wallet birthday height to rescan from (inclusive) on
-    ///   first startup, before wallet state exists. Existing wallets are not rewound. The height
-    ///   must be at or below the current tip. Passing `Some(0)` rescans from genesis; passing `None`
-    ///   checkpoints 12 blocks behind the current tip, or at genesis on shorter chains. Explicit
-    ///   heights also scan at least this window, starting earlier if needed to include the
-    ///   requested height.
-    ///
-    /// This margin does not guarantee recovery from deeper reorgs. If a reorg removes the
-    /// birthday checkpoint, the wallet may stop synchronizing and require recovery.
-    pub fn set_chain_source_bitcoind_rest(
-        &self,
-        rest_host: String,
-        rest_port: u16,
-        rpc_host: String,
-        rpc_port: u16,
-        rpc_user: String,
-        rpc_password: String,
-        wallet_rescan_from_height: Option<u32>,
-    ) {
-        self.inner
-            .write()
-            .expect("lock")
-            .set_chain_source_bitcoind_rest(
-                rest_host,
-                rest_port,
-                rpc_host,
-                rpc_port,
-                rpc_user,
-                rpc_password,
-                wallet_rescan_from_height,
-            );
-    }
-}
-
-#[cfg(feature = "uniffi")]
-#[uniffi::export]
-impl Builder {
-    /// Configures the [`Node`] instance to source its gossip data from the Lightning peer-to-peer
-    /// network.
-    pub fn set_gossip_source_p2p(&self) {
-        self.inner.write().expect("lock").set_gossip_source_p2p();
-    }
-
-    /// Configures the [`Node`] instance to source its gossip data from the given RapidGossipSync
-    /// server.
-    pub fn set_gossip_source_rgs(&self, rgs_server_url: String) {
-        self.inner
-            .write()
-            .expect("lock")
-            .set_gossip_source_rgs(rgs_server_url);
-    }
-
-    /// Configures the [`Node`] instance to source its gossip data from the given RapidGossipSync
-    /// server, giving each snapshot download `timeout_secs` seconds.
-    ///
-    /// See [`NodeBuilder::set_gossip_source_rgs_with_timeout`].
-    pub fn set_gossip_source_rgs_with_timeout(&self, rgs_server_url: String, timeout_secs: u64) {
-        self.inner
-            .write()
-            .expect("lock")
-            .set_gossip_source_rgs_with_timeout(rgs_server_url, timeout_secs);
-    }
-
-    /// Configures the [`Node`] instance to source its external scores from the given URL.
-    ///
-    /// The external scores are merged into the local scoring system to improve routing.
-    pub fn set_pathfinding_scores_source(&self, url: String) {
-        self.inner
-            .write()
-            .expect("lock")
-            .set_pathfinding_scores_source(url);
-    }
-
-    /// Configures the [`Node`] instance to source inbound liquidity from the given LSP.
-    ///
-    /// The node will discover the LSP's supported protocols (LSPS1/LSPS2) on startup via [bLIP-50 / LSPS0]
-    /// and select the appropriate protocol per request automatically.
-    ///
-    /// The given `token` will be used by the LSP to authenticate the user.
-    /// `trust_peer_0conf` controls whether the node will additionally accept
-    /// 0-confirmation channels opened by this LSP. If `false`, 0-confirmation
-    /// acceptance for this peer falls back to [`Config::trusted_peers_0conf`].
-    ///
-    /// May be called multiple times to register several LSPs. Duplicate `node_id`s are ignored.
-    ///
-    /// [bLIP-50 / LSPS0]: https://github.com/lightning/blips/blob/master/blip-0050.md
-    pub fn add_liquidity_source(
-        &self,
-        node_id: PublicKey,
-        address: SocketAddress,
-        token: Option<String>,
-        trust_peer_0conf: bool,
-    ) {
-        self.inner.write().expect("lock").add_liquidity_source(
-            node_id,
-            address,
-            token,
-            trust_peer_0conf,
-        );
-    }
-
-    /// Configures the [`Node`] instance to provide an [LSPS2] service, issuing just-in-time
-    /// channels to clients.
-    ///
-    /// **Caution**: LSP service support is in **alpha** and is considered an experimental feature.
-    ///
-    /// [LSPS2]: https://github.com/BitcoinAndLightningLayerSpecs/lsp/blob/main/LSPS2/README.md
-    pub fn enable_liquidity_provider(&self, lsps2_service_config: LSPS2ServiceConfig) {
-        self.inner
-            .write()
-            .expect("lock")
-            .enable_liquidity_provider(lsps2_service_config);
-    }
-}
-
-#[cfg(feature = "uniffi")]
-#[uniffi::export]
-impl Builder {
-    /// Sets the used storage directory path.
-    pub fn set_storage_dir_path(&self, storage_dir_path: String) {
-        self.inner
-            .write()
-            .expect("lock")
-            .set_storage_dir_path(storage_dir_path);
-    }
-
-    /// Configures the [`Node`] instance to write logs to the filesystem.
-    ///
-    /// The `log_file_path` defaults to [`DEFAULT_LOG_FILENAME`] in the configured
-    /// [`Config::storage_dir_path`] if set to `None`.
-    ///
-    /// If set, the `max_log_level` sets the maximum log level. Otherwise, the latter defaults to
-    /// [`DEFAULT_LOG_LEVEL`].
-    ///
-    /// **Note:** Log rotation and pruning are the responsibility of the user and are not handled
-    /// internally. For example, UNIX system tooling such as `logrotate` and `cron` can be used to
-    /// manage log file sizes and retention.
-    ///
-    /// [`DEFAULT_LOG_FILENAME`]: crate::config::DEFAULT_LOG_FILENAME
-    pub fn set_filesystem_logger(
-        &self,
-        log_file_path: Option<String>,
-        log_level: Option<LogLevel>,
-    ) {
-        self.inner
-            .write()
-            .expect("lock")
-            .set_filesystem_logger(log_file_path, log_level);
-    }
-
-    /// Configures the [`Node`] instance to write logs to the [`log`](https://crates.io/crates/log) facade.
-    pub fn set_log_facade_logger(&self) {
-        self.inner.write().expect("lock").set_log_facade_logger();
-    }
-
-    /// Configures the [`Node`] instance to write logs to the provided custom [`LogWriter`].
-    pub fn set_custom_logger(&self, log_writer: Arc<dyn LogWriter>) {
-        self.inner
-            .write()
-            .expect("lock")
-            .set_custom_logger(log_writer);
-    }
-
-    /// Sets the Bitcoin network used.
-    pub fn set_network(&self, network: Network) {
-        self.inner.write().expect("lock").set_network(network);
-    }
-
-    /// Sets whether to disable all Lightning peer-to-peer (P2P) connections.
-    ///
-    /// Updates [`Config::disable_lightning_connections`].
-    ///
-    /// Defaults to `false`. If `true`, automatic reconnections and explicit outbound connection
-    /// attempts are disabled for the built node. Inbound listening must also be disabled by
-    /// setting [`Config::listening_addresses`] to `None` or an empty list;
-    /// otherwise building fails with [`BuildError::InvalidListeningAddresses`].
-    pub fn set_disable_lightning_connections(&self, disable: bool) {
-        self.inner
-            .write()
-            .expect("lock")
-            .set_disable_lightning_connections(disable);
-    }
-
-    /// Sets the IP address and TCP port on which [`Node`] will listen for incoming network connections.
-    pub fn set_listening_addresses(
-        &self,
-        listening_addresses: Vec<SocketAddress>,
-    ) -> Result<(), BuildError> {
-        self.inner
-            .write()
-            .expect("lock")
-            .set_listening_addresses(listening_addresses)
-            .map(|_| ())
-    }
-
-    /// Sets the IP address and TCP port which [`Node`] will announce to the gossip network that it accepts connections on.
-    ///
-    /// **Note**: If unset, the [`listening_addresses`] will be used as the list of addresses to announce.
-    ///
-    /// [`listening_addresses`]: Self::set_listening_addresses
-    pub fn set_announcement_addresses(
-        &self,
-        announcement_addresses: Vec<SocketAddress>,
-    ) -> Result<(), BuildError> {
-        self.inner
-            .write()
-            .expect("lock")
-            .set_announcement_addresses(announcement_addresses)
-            .map(|_| ())
-    }
-
-    /// Configures the [`Node`] instance to use a Tor SOCKS proxy for outbound connections to peers with OnionV3 addresses.
-    /// Connections to clearnet addresses are not affected, and are not made over Tor.
-    /// The proxy address must not itself be an onion address.
-    ///
-    /// **Note**: If unset, connecting to peer OnionV3 addresses will fail.
-    pub fn set_tor_config(&self, tor_config: TorConfig) -> Result<(), BuildError> {
-        self.inner
-            .write()
-            .expect("lock")
-            .set_tor_config(tor_config)
-            .map(|_| ())
-    }
-
-    /// Sets the node alias that will be used when broadcasting announcements to the gossip
-    /// network.
-    ///
-    /// The provided alias must be a valid UTF-8 string and no longer than 32 bytes in total.
-    pub fn set_node_alias(&self, node_alias: String) -> Result<(), BuildError> {
-        self.inner
-            .write()
-            .expect("lock")
-            .set_node_alias(node_alias)
-            .map(|_| ())
-    }
-
-    /// Sets [`Config::inbound_channel_peer_allowlist`].
-    pub fn set_inbound_channel_peer_allowlist(&self, peers: Option<Vec<PublicKey>>) {
-        self.inner
-            .write()
-            .expect("lock")
-            .set_inbound_channel_peer_allowlist(peers);
-    }
-
-    /// Sets [`Config::zero_fee_commitments_policy`].
-    pub fn set_zero_fee_commitments_policy(&self, policy: ZeroFeeCommitmentsPolicy) {
-        self.inner
-            .write()
-            .expect("lock")
-            .set_zero_fee_commitments_policy(policy);
-    }
-
-    /// Sets the role of the node in an asynchronous payments context.
-    pub fn set_async_payments_role(
-        &self,
-        role: Option<AsyncPaymentsRole>,
-    ) -> Result<(), BuildError> {
-        self.inner
-            .write()
-            .expect("lock")
-            .set_async_payments_role(role)
-            .map(|_| ())
-    }
-
-    /// Configures background probing.
-    ///
-    /// Use [`ProbingConfigBuilder`] to build the configuration.
-    ///
-    /// [`ProbingConfigBuilder`]: crate::probing::ProbingConfigBuilder
-    pub fn set_probing_config(&self, config: Arc<ProbingConfig>) {
-        self.inner
-            .write()
-            .expect("lock")
-            .set_probing_config((*config).clone());
-    }
-
-    /// Sets the room a new network graph reserves for nodes and channels.
-    ///
-    /// See [`NodeBuilder::set_network_graph_capacity`].
-    pub fn set_network_graph_capacity(&self, nodes: u64, channels: u64) {
-        self.inner
-            .write()
-            .expect("lock")
-            .set_network_graph_capacity(saturating(nodes), saturating(channels));
-    }
-}
-
-#[cfg(all(feature = "uniffi", feature = "storage-sqlite"))]
-#[uniffi::export]
-impl Builder {
-    /// Builds a [`Node`] instance with a [`SqliteStore`] backend and according to the options
-    /// previously configured.
-    ///
-    /// The store must have this node as its only writer; see [One writer](#one-writer).
-    pub fn build(&self, node_entropy: Arc<NodeEntropy>) -> Result<Arc<Node>, BuildError> {
-        self.inner
-            .read()
-            .expect("lock")
-            .build(*node_entropy)
-            .map(Arc::new)
-    }
-}
-
-#[cfg(all(feature = "uniffi", feature = "storage-postgres"))]
-#[uniffi::export]
-impl Builder {
-    /// Builds a [`Node`] instance with a [PostgreSQL] backend and according to the options
-    /// previously configured.
-    ///
-    /// The store must have this node as its only writer; see [One writer](#one-writer).
-    ///
-    /// Connects to the PostgreSQL database at the given `connection_string`, e.g.,
-    /// `"postgres://user:password@localhost/ldk_db"`.
-    ///
-    /// The given `db_name` will be used or default to
-    /// [`DEFAULT_DB_NAME`](io::postgres_store::DEFAULT_DB_NAME). The `connection_string` must
-    /// not include a `dbname` when `db_name` is set, providing both is an error. The database
-    /// will be created automatically if it doesn't already exist. The initial connection is
-    /// made to the target database, and if it fails we fall back to the default `postgres`
-    /// database to create it.
-    ///
-    /// The given `kv_table_name` will be used or default to
-    /// [`DEFAULT_KV_TABLE_NAME`](io::postgres_store::DEFAULT_KV_TABLE_NAME).
-    ///
-    /// Returns [`BuildError::KVStoreAlreadyInUse`] while another store holds the lease. Callers may
-    /// retry building after a delay.
-    ///
-    /// # Warning
-    ///
-    /// This acquires an exclusive lease for the selected KV table before reading persisted node
-    /// state. Nodes may share a database when each node identity uses a distinct `kv_table_name`.
-    /// Detected lease loss or failed or timed-out background renewals panic. Applications must set
-    /// `panic = "abort"` in their own Cargo profiles so these panics terminate the process. Recovery
-    /// requires restarting the process and constructing a fresh node from persisted state.
-    ///
-    /// If `certificate_pem` is `Some`, TLS will be used for database connections and the
-    /// provided PEM-encoded CA certificate will be added to the system's default root
-    /// certificates (it does not replace them). If `certificate_pem` is `None`, connections
-    /// will be unencrypted.
-    ///
-    /// [PostgreSQL]: https://www.postgresql.org
-    pub fn build_with_postgres_store(
-        &self,
-        node_entropy: Arc<NodeEntropy>,
-        connection_string: String,
-        db_name: Option<String>,
-        kv_table_name: Option<String>,
-        certificate_pem: Option<String>,
-    ) -> Result<Arc<Node>, BuildError> {
-        self.inner
-            .read()
-            .unwrap()
-            .build_with_postgres_store(
-                *node_entropy,
-                connection_string,
-                db_name,
-                kv_table_name,
-                certificate_pem,
-            )
-            .map(Arc::new)
-    }
-}
-
-#[cfg(all(feature = "uniffi", feature = "storage-filesystem"))]
-#[uniffi::export]
-impl Builder {
-    /// Builds a [`Node`] instance with a [`FilesystemStoreV2`] backend and according to the options
-    /// previously configured.
-    ///
-    /// The store must have this node as its only writer; see [One writer](#one-writer).
-    pub fn build_with_fs_store(
-        &self,
-        node_entropy: Arc<NodeEntropy>,
-    ) -> Result<Arc<Node>, BuildError> {
-        self.inner
-            .read()
-            .expect("lock")
-            .build_with_fs_store(*node_entropy)
-            .map(Arc::new)
-    }
-}
-
-#[cfg(all(feature = "uniffi", feature = "storage-vss"))]
-#[uniffi::export]
-impl Builder {
-    /// Builds a [`Node`] instance with a [VSS] backend and according to the options
-    /// previously configured.
-    ///
-    /// The store must have this node as its only writer; see [One writer](#one-writer).
-    ///
-    /// Uses a simple authentication scheme proving knowledge of a secret key.
-    ///
-    /// `fixed_headers` are included as it is in all the requests made to VSS and LNURL auth server.
-    ///
-    /// `store_id` allows you to segment LDK Node storage from other storage accessed with
-    /// [`VssStoreBuilder`] using the same [`NodeEntropy`] (as storage with different keys is
-    /// obviously segmented to prevent wallets from reading data for unrelated wallets). It can be
-    /// any value.
-    ///
-    /// **Caution**: VSS support is in **alpha** and is considered experimental.
-    /// Using VSS (or any remote persistence) may cause LDK to panic if persistence failures are
-    /// unrecoverable, i.e., if they remain unresolved after internal retries are exhausted.
-    ///
-    /// [VSS]: https://github.com/lightningdevkit/vss-server/blob/main/README.md
-    pub fn build_with_vss_store(
-        &self,
-        node_entropy: Arc<NodeEntropy>,
-        vss_url: String,
-        store_id: String,
-        fixed_headers: HashMap<String, String>,
-    ) -> Result<Arc<Node>, BuildError> {
-        self.inner
-            .read()
-            .expect("lock")
-            .build_with_vss_store(*node_entropy, vss_url, store_id, fixed_headers)
-            .map(Arc::new)
-    }
-
-    /// Builds a [`Node`] instance with a [VSS] backend and according to the options
-    /// previously configured.
-    ///
-    /// The store must have this node as its only writer; see [One writer](#one-writer).
-    ///
-    /// Uses [LNURL-auth] based authentication scheme as default method for authentication/authorization.
-    ///
-    /// The LNURL challenge will be retrieved by making a request to the given `lnurl_auth_server_url`.
-    /// The returned JWT token in response to the signed LNURL request, will be used for
-    /// authentication/authorization of all the requests made to VSS.
-    ///
-    /// `fixed_headers` are included as it is in all the requests made to VSS and LNURL auth server.
-    ///
-    /// `store_id` allows you to segment LDK Node storage from other storage accessed with
-    /// [`VssStoreBuilder`] using the same authentication (as storage with different keys is
-    /// obviously segmented to prevent wallets from reading data for unrelated wallets). It can be
-    /// any value.
-    ///
-    /// **Caution**: VSS support is in **alpha** and is considered experimental.
-    /// Using VSS (or any remote persistence) may cause LDK to panic if persistence failures are
-    /// unrecoverable, i.e., if they remain unresolved after internal retries are exhausted.
-    ///
-    /// [VSS]: https://github.com/lightningdevkit/vss-server/blob/main/README.md
-    /// [LNURL-auth]: https://github.com/lnurl/luds/blob/luds/04.md
-    pub fn build_with_vss_store_and_lnurl_auth(
-        &self,
-        node_entropy: Arc<NodeEntropy>,
-        vss_url: String,
-        store_id: String,
-        lnurl_auth_server_url: String,
-        fixed_headers: HashMap<String, String>,
-    ) -> Result<Arc<Node>, BuildError> {
-        self.inner
-            .read()
-            .expect("lock")
-            .build_with_vss_store_and_lnurl_auth(
-                *node_entropy,
-                vss_url,
-                store_id,
-                lnurl_auth_server_url,
-                fixed_headers,
-            )
-            .map(Arc::new)
-    }
-
-    /// Builds a [`Node`] instance with a [VSS] backend and according to the options
-    /// previously configured.
-    ///
-    /// The store must have this node as its only writer; see [One writer](#one-writer).
-    ///
-    /// Uses [`FixedHeaders`] as default method for authentication/authorization.
-    ///
-    /// Given `fixed_headers` are included as it is in all the requests made to VSS.
-    ///
-    /// **Caution**: VSS support is in **alpha** and is considered experimental.
-    /// Using VSS (or any remote persistence) may cause LDK to panic if persistence failures are
-    /// unrecoverable, i.e., if they remain unresolved after internal retries are exhausted.
-    ///
-    /// [VSS]: https://github.com/lightningdevkit/vss-server/blob/main/README.md
-    pub fn build_with_vss_store_and_fixed_headers(
-        &self,
-        node_entropy: Arc<NodeEntropy>,
-        vss_url: String,
-        store_id: String,
-        fixed_headers: HashMap<String, String>,
-    ) -> Result<Arc<Node>, BuildError> {
-        self.inner
-            .read()
-            .expect("lock")
-            .build_with_vss_store_and_fixed_headers(*node_entropy, vss_url, store_id, fixed_headers)
-            .map(Arc::new)
-    }
-
-    /// Builds a [`Node`] instance with a [VSS] backend and according to the options
-    /// previously configured.
-    ///
-    /// The store must have this node as its only writer; see [One writer](#one-writer).
-    ///
-    /// Given `header_provider` is used to attach headers to every request made
-    /// to VSS.
-    ///
-    /// **Caution**: VSS support is in **alpha** and is considered experimental.
-    /// Using VSS (or any remote persistence) may cause LDK to panic if persistence failures are
-    /// unrecoverable, i.e., if they remain unresolved after internal retries are exhausted.
-    ///
-    /// [VSS]: https://github.com/lightningdevkit/vss-server/blob/main/README.md
-    pub fn build_with_vss_store_and_header_provider(
-        &self,
-        node_entropy: Arc<NodeEntropy>,
-        vss_url: String,
-        store_id: String,
-        header_provider: Arc<dyn crate::ffi::VssHeaderProvider>,
-    ) -> Result<Arc<Node>, BuildError> {
-        let adapter = Arc::new(crate::ffi::VssHeaderProviderAdapter::new(header_provider));
-        self.inner
-            .read()
-            .expect("lock")
-            .build_with_vss_store_and_header_provider(*node_entropy, vss_url, store_id, adapter)
-            .map(Arc::new)
-    }
-}
-
-#[cfg(feature = "uniffi")]
-impl ArcedNodeBuilder {
-    /// Builds a [`Node`] instance according to the options previously configured.
-    ///
-    /// The store must have this node as its only writer; see [One writer](#one-writer).
-    // Note that the generics here don't actually work for Uniffi, but we don't currently expose
-    // this so its not needed.
-    pub fn build_with_store<S: PaginatedKVStore + Send + Sync + 'static>(
-        &self,
-        node_entropy: Arc<NodeEntropy>,
-        kv_store: S,
-    ) -> Result<Arc<Node>, BuildError> {
-        self.inner
-            .read()
-            .expect("lock")
-            .build_with_store(*node_entropy, kv_store)
-            .map(Arc::new)
-    }
-}
-
 /// Builds a [`Node`] instance according to the options previously configured.
 fn build_with_store_internal(
     config: Arc<Config>,
@@ -2207,22 +1284,7 @@ fn build_with_store_internal(
         }
     };
     let chain_source = Arc::new(chain_source);
-    let wallet_rescan_from_height = {
-        #[cfg(feature = "chain-bitcoind")]
-        {
-            match chain_data_source_config {
-                Some(ChainDataSourceConfig::Bitcoind {
-                    wallet_rescan_from_height,
-                    ..
-                }) => *wallet_rescan_from_height,
-                _ => None,
-            }
-        }
-        #[cfg(not(feature = "chain-bitcoind"))]
-        {
-            None::<u32>
-        }
-    };
+    let wallet_rescan_from_height: Option<u32> = None;
 
     // Initialize the on-chain wallet and chain access
     let xprv = bitcoin::bip32::Xpriv::new_master(config.network, &seed_bytes).map_err(|e| {
@@ -2324,42 +1386,7 @@ fn build_with_store_internal(
             };
             let checkpoint_block: Option<BlockLocator> = match checkpoint_height {
                 None => None,
-                #[cfg(feature = "chain-bitcoind")]
-                Some(height) => {
-                    let utxo_source = chain_source.as_utxo_source().ok_or_else(|| {
-                        log_error!(
-							logger,
-							"Wallet checkpoint requested but the chain source does not support block-by-height lookups."
-						);
-                        BuildError::WalletSetupFailed
-                    })?;
-                    let hash = match runtime.block_on(async {
-                        tokio::time::timeout(
-                            std::time::Duration::from_secs(
-                                crate::chain::bitcoind::CHAIN_POLLING_TIMEOUT_SECS,
-                            ),
-                            lightning_block_sync::gossip::UtxoSource::get_block_hash_by_height(
-                                &utxo_source,
-                                height,
-                            ),
-                        )
-                        .await
-                    }) {
-                        Ok(Ok(hash)) => hash,
-                        failure => {
-                            log_error!(
-                                logger,
-                                "Failed to resolve the wallet birthday hash at height {}: {:?}",
-                                height,
-                                failure
-                            );
-                            return Err(BuildError::ChainTipFetchFailed);
-                        }
-                    };
-                    Some(BlockLocator::new(hash, height))
-                }
-                #[cfg(not(feature = "chain-bitcoind"))]
-                Some(_) => unreachable!("wallet checkpoints require the chain-bitcoind feature"),
+                Some(_) => unreachable!("wallet checkpoints require a bitcoind chain source"),
             };
 
             if let Some(best_block) = checkpoint_block {
@@ -2785,66 +1812,6 @@ fn build_with_store_internal(
             })?;
     }
 
-    #[cfg(feature = "unified-payments")]
-    let (om_resolver, hrn_resolver, blip32_resolver) = {
-        let hrn_resolver;
-        let mut blip32_resolver = None;
-        let runtime_handle = runtime.handle();
-
-        let om_resolver: Arc<dyn DNSResolverMessageHandler + Send + Sync> = match &config
-            .hrn_config
-            .resolution_config
-        {
-            HRNResolverConfig::Blip32 => {
-                let hrn_res = Arc::new(LDKOnionMessageDNSSECHrnResolver::new(Arc::clone(
-                    &network_graph,
-                )));
-                hrn_resolver = HRNResolver::Onion(Arc::clone(&hrn_res));
-                blip32_resolver = Some(Arc::clone(&hrn_res));
-
-                hrn_res as Arc<dyn DNSResolverMessageHandler + Send + Sync>
-            }
-            HRNResolverConfig::Dns {
-                dns_server_address,
-                enable_hrn_resolution_service,
-                ..
-            } => {
-                let addr = dns_server_address
-                    .to_socket_addrs()
-                    .map_err(|_| BuildError::DNSResolverSetupFailed)?
-                    .next()
-                    .ok_or_else(|| {
-                        log_error!(logger, "No valid address found for: {}", dns_server_address);
-                        BuildError::DNSResolverSetupFailed
-                    })?;
-                let hrn_res = Arc::new(DNSHrnResolver(addr));
-                hrn_resolver = HRNResolver::Local(hrn_res);
-
-                if *enable_hrn_resolution_service {
-                    if let Err(_) = may_announce_channel(&config) {
-                        log_error!(
-                            logger,
-                            "HRN resolution service enabled, but node is not announceable."
-                        );
-                        return Err(BuildError::DNSResolverSetupFailed);
-                    }
-
-                    Arc::new(OMDomainResolver::<IgnoringMessageHandler>::with_runtime(
-                        addr,
-                        None,
-                        Some(runtime_handle.clone()),
-                    )) as Arc<dyn DNSResolverMessageHandler + Send + Sync>
-                } else {
-                    // The user wants to use DNS to pay others, but NOT provide a service to others.
-                    Arc::new(IgnoringMessageHandler {})
-                        as Arc<dyn DNSResolverMessageHandler + Send + Sync>
-                }
-            }
-        };
-
-        (om_resolver, hrn_resolver, blip32_resolver)
-    };
-    #[cfg(not(feature = "unified-payments"))]
     let om_resolver: Arc<dyn DNSResolverMessageHandler + Send + Sync> =
         Arc::new(IgnoringMessageHandler {});
 
@@ -2956,16 +1923,6 @@ fn build_with_store_internal(
         Arc::clone(&logger),
         Arc::clone(&keys_manager),
     ));
-
-    #[cfg(feature = "unified-payments")]
-    if let Some(res) = blip32_resolver {
-        let pm_weak = Arc::downgrade(&peer_manager);
-        res.register_post_queue_action(Box::new(move || {
-            if let Some(upgraded_pm) = pm_weak.upgrade() {
-                upgraded_pm.process_events();
-            }
-        }));
-    }
 
     let connection_manager = Arc::new(ConnectionManager::new(
         Arc::clone(&peer_manager),
@@ -3124,10 +2081,7 @@ fn build_with_store_internal(
     if let Err(e) = runtime.block_on(reservations.reconcile()) {
         log_error!(logger, "Failed to settle the payment reservations: {}", e);
         return Err(match fail_stop.get() {
-            #[cfg(not(feature = "uniffi"))]
             Some(stop) => BuildError::PaymentWriteFailed(stop.clone()),
-            #[cfg(feature = "uniffi")]
-            Some(_) => BuildError::PaymentWriteFailed,
             None => BuildError::ReadFailed,
         });
     }
@@ -3171,8 +2125,6 @@ fn build_with_store_internal(
         pending_funding_fee_rates: Arc::new(Mutex::new(std::collections::HashMap::new())),
         close_bump_executor,
         static_remote_sweep_lock: tokio::sync::Mutex::new(()),
-        #[cfg(feature = "unified-payments")]
-        hrn_resolver,
         #[cfg(cycle_tests)]
         _leak_checker,
     })
@@ -3419,10 +2371,7 @@ mod tests {
     fn channel_manager_read_failure_fails_build() {
         let builder = NodeBuilder::new();
         let logger = Arc::new(Logger::new_log_facade());
-        #[cfg(not(feature = "uniffi"))]
         let node_entropy = NodeEntropy::from_seed_bytes([42; 64]);
-        #[cfg(feature = "uniffi")]
-        let node_entropy = NodeEntropy::from_seed_bytes(vec![42; 64]).unwrap();
 
         let result = builder.build_with_store_and_logger(
             node_entropy,
@@ -3446,10 +2395,7 @@ mod tests {
     #[test]
     fn a_failed_owners_read_fails_the_build() {
         let build = |key, kind| {
-            #[cfg(not(feature = "uniffi"))]
             let node_entropy = NodeEntropy::from_seed_bytes([42; 64]);
-            #[cfg(feature = "uniffi")]
-            let node_entropy = NodeEntropy::from_seed_bytes(vec![42; 64]).unwrap();
             let failing = (
                 INPUT_OWNERS_PERSISTENCE_PRIMARY_NAMESPACE,
                 INPUT_OWNERS_PERSISTENCE_SECONDARY_NAMESPACE,
@@ -3481,10 +2427,7 @@ mod tests {
     fn build_without_a_tls_crypto_provider_fails() {
         let builder = NodeBuilder::new();
         let logger = Arc::new(Logger::new_log_facade());
-        #[cfg(not(feature = "uniffi"))]
         let node_entropy = NodeEntropy::from_seed_bytes([42; 64]);
-        #[cfg(feature = "uniffi")]
-        let node_entropy = NodeEntropy::from_seed_bytes(vec![42; 64]).unwrap();
 
         let result =
             builder.build_with_store_and_logger(node_entropy, InMemoryStore::new(), logger);
@@ -3497,10 +2440,7 @@ mod tests {
     fn vss_build_without_a_tls_crypto_provider_fails() {
         let mut builder = NodeBuilder::new();
         builder.set_log_facade_logger();
-        #[cfg(not(feature = "uniffi"))]
         let node_entropy = NodeEntropy::from_seed_bytes([42; 64]);
-        #[cfg(feature = "uniffi")]
-        let node_entropy = NodeEntropy::from_seed_bytes(vec![42; 64]).unwrap();
 
         let result = builder.build_with_vss_store_and_fixed_headers(
             node_entropy,
@@ -3526,10 +2466,7 @@ mod tests {
 
         let builder = NodeBuilder::new();
         let logger = Arc::new(Logger::new_log_facade());
-        #[cfg(not(feature = "uniffi"))]
         let node_entropy = NodeEntropy::from_seed_bytes([42; 64]);
-        #[cfg(feature = "uniffi")]
-        let node_entropy = NodeEntropy::from_seed_bytes(vec![42; 64]).unwrap();
         let node = builder
             .build_with_store_and_logger(node_entropy, InMemoryStore::new(), logger)
             .unwrap();

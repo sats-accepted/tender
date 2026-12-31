@@ -9,13 +9,12 @@
 
 use std::sync::{Arc, RwLock};
 
-use bitcoin::{Address, BlockHash, OutPoint, Txid};
+use bitcoin::{Address, BlockHash, FeeRate, OutPoint, Txid};
 use lightning::ln::channelmanager::PaymentId;
 
 use crate::config::Config;
 use crate::error::Error;
 use crate::fail_stop::FailStopCell;
-use crate::ffi::{maybe_map_fee_rate, maybe_map_fee_rate_opt, FfiFeeRate};
 use crate::logger::{log_info, LdkLogger, Logger};
 use crate::payment::ConfirmationStatus;
 use crate::runtime::Runtime;
@@ -24,7 +23,6 @@ use crate::wallet::{OnchainSendAmount, PreparedSendAmount};
 
 /// Caller-supplied durable operation identifier for a prepared direct on-chain send.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct OnchainOperationId {
     /// Caller's payment identifier.
     pub payment_id: PaymentId,
@@ -34,7 +32,6 @@ pub struct OnchainOperationId {
 
 /// Amount and fee an on-chain send or splice-out would have if made now.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct OnchainSendEstimate {
     /// Value the destination would receive, in satoshis.
     pub amount_sats: u64,
@@ -44,7 +41,6 @@ pub struct OnchainSendEstimate {
 
 /// Metadata of a signed, persisted direct on-chain transaction ready for idempotent broadcast.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct PreparedOnchainTx {
     /// The signed transaction's identifier.
     pub txid: Txid,
@@ -58,7 +54,6 @@ pub struct PreparedOnchainTx {
 
 /// Outcome of [`OnchainPayment::prepare_bump_fee_rbf`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum DirectBumpOutcome {
     /// The replacement transaction was signed, validated, persisted, and applied to the wallet
     /// unless already resolved or blocked by a conflict or missing parent, without broadcasting.
@@ -76,7 +71,6 @@ pub enum DirectBumpOutcome {
 
 /// Outcome of [`OnchainPayment::broadcast_prepared_onchain_tx`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum PreparedBroadcastOutcome {
     /// The prepared transaction was queued for broadcast.
     Broadcast {
@@ -95,7 +89,6 @@ pub enum PreparedBroadcastOutcome {
 ///
 /// [`Node::bump_splice_out_fee`]: crate::Node::bump_splice_out_fee
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum SpliceBumpOutcome {
     /// The replacement contribution was handed off to LDK for negotiation.
     Bumped(SpliceContribution),
@@ -112,7 +105,6 @@ pub enum SpliceBumpOutcome {
 
 /// An unspent output of the on-chain wallet, as returned by [`OnchainPayment::list_unspent`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct UnspentOutput {
     /// The outpoint identifying this output.
     pub outpoint: OutPoint,
@@ -130,7 +122,6 @@ pub struct UnspentOutput {
 /// Where a transaction known to the on-chain wallet stands on chain, as returned by
 /// [`OnchainPayment::tx_status`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum OnchainTxStatus {
     /// Neither this transaction nor any transaction conflicting with it has confirmed.
     Unconfirmed,
@@ -156,7 +147,6 @@ pub enum OnchainTxStatus {
 /// Net balance effect, fee, and canonical status of a wallet transaction as returned by
 /// [`OnchainPayment::tx_wallet_delta`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct WalletTxDelta {
     /// Sum of wallet-owned inputs spent by the transaction, in satoshis.
     pub sent_sats: u64,
@@ -173,7 +163,6 @@ pub struct WalletTxDelta {
 /// Should be retrieved by calling [`Node::onchain_payment`].
 ///
 /// [`Node::onchain_payment`]: crate::Node::onchain_payment
-#[cfg_attr(feature = "uniffi", derive(uniffi::Object))]
 pub struct OnchainPayment {
     wallet: Arc<Wallet>,
     channel_manager: Arc<ChannelManager>,
@@ -232,7 +221,6 @@ impl OnchainPayment {
     }
 }
 
-#[cfg_attr(feature = "uniffi", uniffi::export)]
 impl OnchainPayment {
     /// Retrieve a new on-chain/funding address.
     pub fn new_address(&self) -> Result<Address, Error> {
@@ -286,7 +274,7 @@ impl OnchainPayment {
         op_id: OnchainOperationId,
         address: &bitcoin::Address,
         amount_sats: u64,
-        fee_rate: Option<FfiFeeRate>,
+        fee_rate: Option<FeeRate>,
         min_confirmations: Option<u32>,
     ) -> Result<PreparedOnchainTx, Error> {
         self.fail_stop.admit()?;
@@ -300,7 +288,7 @@ impl OnchainPayment {
             amount_sats,
             cur_anchor_reserve_sats,
         };
-        let fee_rate_opt = maybe_map_fee_rate_opt(fee_rate);
+        let fee_rate_opt = fee_rate;
         self.runtime.block_on(self.wallet.prepare_send_to_address(
             op_id,
             address,
@@ -322,7 +310,7 @@ impl OnchainPayment {
         &self,
         op_id: OnchainOperationId,
         address: &bitcoin::Address,
-        fee_rate: Option<FfiFeeRate>,
+        fee_rate: Option<FeeRate>,
         min_confirmations: Option<u32>,
     ) -> Result<PreparedOnchainTx, Error> {
         self.fail_stop.admit()?;
@@ -330,7 +318,7 @@ impl OnchainPayment {
             return Err(Error::NotRunning);
         }
 
-        let fee_rate_opt = maybe_map_fee_rate_opt(fee_rate);
+        let fee_rate_opt = fee_rate;
         self.runtime.block_on(self.wallet.prepare_send_to_address(
             op_id,
             address,
@@ -364,7 +352,7 @@ impl OnchainPayment {
         replaces_txids: Vec<Txid>,
         recipient_address: &bitcoin::Address,
         recipient_amount_sats: u64,
-        fee_rate: FfiFeeRate,
+        fee_rate: FeeRate,
         min_confirmations: Option<u32>,
     ) -> Result<DirectBumpOutcome, Error> {
         self.fail_stop.admit()?;
@@ -374,7 +362,6 @@ impl OnchainPayment {
 
         let cur_anchor_reserve_sats =
             crate::total_anchor_channels_reserve_sats(&self.channel_manager, &self.config);
-        let fee_rate = maybe_map_fee_rate(fee_rate);
         self.runtime.block_on(self.wallet.prepare_bump_fee_rbf(
             op_id,
             replaces_txids,
@@ -430,7 +417,7 @@ impl OnchainPayment {
         &self,
         address: &bitcoin::Address,
         amount_sats: u64,
-        fee_rate: Option<FfiFeeRate>,
+        fee_rate: Option<FeeRate>,
         min_confirmations: Option<u32>,
     ) -> Result<Txid, Error> {
         self.fail_stop.admit()?;
@@ -438,7 +425,7 @@ impl OnchainPayment {
             return Err(Error::NotRunning);
         }
 
-        let fee_rate_opt = maybe_map_fee_rate_opt(fee_rate);
+        let fee_rate_opt = fee_rate;
         self.runtime.block_on(self.send_to_address_inner(
             address,
             amount_sats,
@@ -470,7 +457,7 @@ impl OnchainPayment {
         &self,
         address: &bitcoin::Address,
         retain_reserves: bool,
-        fee_rate: Option<FfiFeeRate>,
+        fee_rate: Option<FeeRate>,
         min_confirmations: Option<u32>,
     ) -> Result<Txid, Error> {
         self.fail_stop.admit()?;
@@ -488,7 +475,7 @@ impl OnchainPayment {
             OnchainSendAmount::AllDrainingReserve
         };
 
-        let fee_rate_opt = maybe_map_fee_rate_opt(fee_rate);
+        let fee_rate_opt = fee_rate;
         self.runtime.block_on(self.wallet.send_to_address(
             address,
             send_amount,
@@ -512,7 +499,7 @@ impl OnchainPayment {
         &self,
         address: &bitcoin::Address,
         retain_reserves: bool,
-        fee_rate: Option<FfiFeeRate>,
+        fee_rate: Option<FeeRate>,
         min_confirmations: Option<u32>,
     ) -> Result<u64, Error> {
         if !*self.is_running.read().expect("lock") {
@@ -520,7 +507,7 @@ impl OnchainPayment {
         }
 
         let cur_anchor_reserve_sats = self.retained_reserve_sats(retain_reserves);
-        let fee_rate_opt = maybe_map_fee_rate_opt(fee_rate);
+        let fee_rate_opt = fee_rate;
         self.wallet.max_send_amount(
             address,
             retain_reserves,
@@ -557,7 +544,7 @@ impl OnchainPayment {
         address: &bitcoin::Address,
         amount_sats: u64,
         retain_reserves: bool,
-        fee_rate: Option<FfiFeeRate>,
+        fee_rate: Option<FeeRate>,
         min_confirmations: Option<u32>,
     ) -> Result<u64, Error> {
         if !*self.is_running.read().expect("lock") {
@@ -565,7 +552,7 @@ impl OnchainPayment {
         }
 
         let cur_anchor_reserve_sats = self.retained_reserve_sats(retain_reserves);
-        let fee_rate_opt = maybe_map_fee_rate_opt(fee_rate);
+        let fee_rate_opt = fee_rate;
         self.wallet.estimate_send_fee(
             address,
             amount_sats,
@@ -588,7 +575,7 @@ impl OnchainPayment {
         &self,
         address: &bitcoin::Address,
         retain_reserves: bool,
-        fee_rate: Option<FfiFeeRate>,
+        fee_rate: Option<FeeRate>,
         min_confirmations: Option<u32>,
     ) -> Result<OnchainSendEstimate, Error> {
         if !*self.is_running.read().expect("lock") {
@@ -596,7 +583,7 @@ impl OnchainPayment {
         }
 
         let cur_anchor_reserve_sats = self.retained_reserve_sats(retain_reserves);
-        let fee_rate_opt = maybe_map_fee_rate_opt(fee_rate);
+        let fee_rate_opt = fee_rate;
         self.wallet.estimate_send_all(
             address,
             retain_reserves,
@@ -623,7 +610,7 @@ impl OnchainPayment {
     pub fn bump_fee_rbf(
         &self,
         payment_id: PaymentId,
-        fee_rate: Option<FfiFeeRate>,
+        fee_rate: Option<FeeRate>,
     ) -> Result<Txid, Error> {
         self.fail_stop.admit()?;
         if !*self.is_running.read().expect("lock") {
@@ -632,7 +619,7 @@ impl OnchainPayment {
 
         let cur_anchor_reserve_sats =
             crate::total_anchor_channels_reserve_sats(&self.channel_manager, &self.config);
-        let fee_rate_opt = maybe_map_fee_rate_opt(fee_rate);
+        let fee_rate_opt = fee_rate;
         self.runtime.block_on(self.wallet.bump_fee_rbf(
             payment_id,
             fee_rate_opt,

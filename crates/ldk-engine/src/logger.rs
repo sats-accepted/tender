@@ -75,7 +75,6 @@ fn open_log_file(file_path: &str) -> std::io::Result<fs::File> {
 
 /// A unit of logging output with metadata to enable filtering `module_path`,
 /// `file`, and `line` to inform on log's source.
-#[cfg(not(feature = "uniffi"))]
 pub struct LogRecord<'a> {
     /// The verbosity level of the message.
     pub level: LogLevel,
@@ -145,47 +144,6 @@ impl fmt::Display for LogContext<'_> {
     }
 }
 
-/// A unit of logging output with metadata to enable filtering `module_path`,
-/// `file`, and `line` to inform on log's source.
-///
-/// This version is used when the `uniffi` feature is enabled.
-/// It is similar to the non-`uniffi` version, but it omits the lifetime parameter
-/// for the `LogRecord`, as the Uniffi-exposed interface cannot handle lifetimes.
-#[cfg(feature = "uniffi")]
-#[derive(uniffi::Record)]
-pub struct LogRecord {
-    /// The verbosity level of the message.
-    pub level: LogLevel,
-    /// The message body.
-    pub args: String,
-    /// The module path of the message.
-    pub module_path: String,
-    /// The line containing the message.
-    pub line: u32,
-    /// The node id of the peer pertaining to the logged record.
-    pub peer_id: Option<PublicKey>,
-    /// The channel id of the channel pertaining to the logged record.
-    pub channel_id: Option<ChannelId>,
-    /// The payment hash pertaining to the logged record.
-    pub payment_hash: Option<PaymentHash>,
-}
-
-#[cfg(feature = "uniffi")]
-impl<'a> From<LdkRecord<'a>> for LogRecord {
-    fn from(record: LdkRecord) -> Self {
-        Self {
-            level: record.level,
-            args: record.args.to_string(),
-            module_path: record.module_path.to_string(),
-            line: record.line,
-            peer_id: record.peer_id,
-            channel_id: record.channel_id,
-            payment_hash: record.payment_hash,
-        }
-    }
-}
-
-#[cfg(not(feature = "uniffi"))]
 impl<'a> From<LdkRecord<'a>> for LogRecord<'a> {
     fn from(record: LdkRecord<'a>) -> Self {
         Self {
@@ -205,24 +163,9 @@ impl<'a> From<LdkRecord<'a>> for LogRecord<'a> {
 /// Implementors of this trait are responsible for handling log messages,
 /// which may involve formatting, filtering, and forwarding them to specific
 /// outputs.
-#[cfg(not(feature = "uniffi"))]
 pub trait LogWriter: Send + Sync {
     /// Log the record.
     fn log<'a>(&self, record: LogRecord<'a>);
-}
-
-/// Defines the behavior required for writing log records.
-///
-/// Implementors of this trait are responsible for handling log messages,
-/// which may involve formatting, filtering, and forwarding them to specific
-/// outputs.
-/// This version is used when the `uniffi` feature is enabled.
-/// It is similar to the non-`uniffi` version, but it omits the lifetime parameter
-/// for the `LogRecord`, as the Uniffi-exposed interface cannot handle lifetimes.
-#[cfg(feature = "uniffi")]
-pub trait LogWriter: Send + Sync {
-    /// Log the record.
-    fn log(&self, record: LogRecord);
 }
 
 /// Defines a writer for [`Logger`].
@@ -291,20 +234,10 @@ impl LogWriter for Writer {
                 let mut builder = LogFacadeRecord::builder();
                 builder.level(level);
 
-                #[cfg(not(feature = "uniffi"))]
                 log::logger().log(
                     &builder
                         .target(record.module_path)
                         .module_path(Some(record.module_path))
-                        .line(Some(record.line))
-                        .args(format_args!("{}{}", record.args, context))
-                        .build(),
-                );
-                #[cfg(feature = "uniffi")]
-                log::logger().log(
-                    &builder
-                        .target(&record.module_path)
-                        .module_path(Some(&record.module_path))
                         .line(Some(record.line))
                         .args(format_args!("{}{}", record.args, context))
                         .build(),
@@ -513,22 +446,10 @@ mod tests {
         ])
         .unwrap();
 
-        #[cfg(not(feature = "uniffi"))]
         let record = LogRecord {
             level: LogLevel::Info,
             args: format_args!("Test message"),
             module_path: "test_module",
-            line: 42,
-            peer_id: Some(peer_id),
-            channel_id: Some(channel_id),
-            payment_hash: None,
-        };
-
-        #[cfg(feature = "uniffi")]
-        let record = LogRecord {
-            level: LogLevel::Info,
-            args: "Test message".to_string(),
-            module_path: "test_module".to_string(),
             line: 42,
             peer_id: Some(peer_id),
             channel_id: Some(channel_id),

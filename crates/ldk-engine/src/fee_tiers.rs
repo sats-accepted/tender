@@ -11,7 +11,6 @@
 use bitcoin::FeeRate;
 
 use crate::fee_estimator::ConfirmationTarget;
-use crate::ffi::{maybe_wrap, FfiFeeRate};
 
 /// Lowest fee rate of an on-chain payment: 100 sat/kvB (0.1 sat/vB), the default `minrelaytxfee`
 /// of Bitcoin Core 29.1 and later.
@@ -22,16 +21,14 @@ pub const MIN_ONCHAIN_FEERATE_SAT_PER_KWU: u64 = 25;
 pub const MIN_SPLICE_RBF_EXTRA_SAT_PER_KWU: u64 = 2;
 
 /// Fee rate estimates for on-chain payments, with `low <= medium <= high`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(not(feature = "uniffi"), derive(Copy))]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OnchainFeeEstimates {
     /// Economical: confirmation within 144 blocks, about a day.
-    pub low: FfiFeeRate,
+    pub low: FeeRate,
     /// Standard: confirmation within 6 blocks, about an hour.
-    pub medium: FfiFeeRate,
+    pub medium: FeeRate,
     /// Priority: confirmation in the next block, about 10 minutes.
-    pub high: FfiFeeRate,
+    pub high: FeeRate,
 }
 
 /// Raises each tier to at least the one below it, as separate estimates can cross.
@@ -42,11 +39,7 @@ pub(crate) fn monotonic_estimates(
 ) -> OnchainFeeEstimates {
     let medium = medium.max(low);
     let high = high.max(medium);
-    OnchainFeeEstimates {
-        low: maybe_wrap(low),
-        medium: maybe_wrap(medium),
-        high: maybe_wrap(high),
-    }
+    OnchainFeeEstimates { low, medium, high }
 }
 
 /// The lowest feerate a splice-out fee bump may pay, given LDK's RBF minimum.
@@ -89,7 +82,6 @@ mod tests {
     use crate::fee_estimator::{
         apply_post_estimation_adjustments, get_all_conf_targets, FeeEstimator, OnchainFeeEstimator,
     };
-    use crate::ffi::maybe_map_fee_rate;
     use crate::wallet::prepared_tx::{
         PreparedOnchainTxRecord, PreparedSendKind, PreparedSendRequest,
     };
@@ -99,8 +91,7 @@ mod tests {
     }
 
     fn tiers(estimates: OnchainFeeEstimates) -> [u64; 3] {
-        [estimates.low, estimates.medium, estimates.high]
-            .map(|rate| maybe_map_fee_rate(rate).to_sat_per_kwu())
+        [estimates.low, estimates.medium, estimates.high].map(|rate| rate.to_sat_per_kwu())
     }
 
     #[test]

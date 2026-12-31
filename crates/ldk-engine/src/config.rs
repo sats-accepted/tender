@@ -235,7 +235,6 @@ pub(crate) const LIQUIDITY_DISCOVERY_RETRY_MAX_DELAY: Duration = Duration::from_
 /// In either mode, a forward is tracked only when it has exactly one incoming HTLC and one outgoing
 /// HTLC, and LDK reports both the outbound amount and total fee.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum ForwardedPaymentTrackingMode {
     /// Track eligible new forwarded payments only as per-channel aggregate statistics.
     ///
@@ -255,7 +254,6 @@ impl Default for ForwardedPaymentTrackingMode {
 }
 
 #[derive(Debug, Clone)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 /// Represents the configuration of an [`Node`] instance.
 ///
 /// ### Defaults
@@ -277,10 +275,6 @@ impl Default for ForwardedPaymentTrackingMode {
 /// | `payment_retry_strategy`               | Timeout(10s)                         |
 /// | `route_parameters`                     | None                                 |
 /// | `tor_config`                           | None                                 |
-#[cfg_attr(
-    feature = "unified-payments",
-    doc = "| `hrn_config`                           | HumanReadableNamesConfig::default()  |"
-)]
 /// | `manually_handle_unknown_bolt11_payments` | false                              |
 /// | `forwarded_payment_tracking_mode`      | Stats                               |
 /// | `inbound_splice_min_depth`             | None                                |
@@ -379,11 +373,6 @@ pub struct Config {
     ///
     /// **Note**: If unset, connecting to peer OnionV3 addresses will fail.
     pub tor_config: Option<TorConfig>,
-    /// Configuration options for Human-Readable Names ([BIP 353]).
-    ///
-    /// [BIP 353]: https://github.com/bitcoin/bips/blob/master/bip-0353.mediawiki
-    #[cfg(feature = "unified-payments")]
-    pub hrn_config: HumanReadableNamesConfig,
     /// Whether to emit [`Event::PaymentClaimable`] for unknown BOLT 11 payments that were created
     /// with a user-provided payment hash and therefore need to be manually claimed.
     ///
@@ -457,8 +446,6 @@ impl Default for Config {
             tor_config: None,
             route_parameters: None,
             node_alias: None,
-            #[cfg(feature = "unified-payments")]
-            hrn_config: HumanReadableNamesConfig::default(),
             manually_handle_unknown_bolt11_payments: false,
             forwarded_payment_tracking_mode: ForwardedPaymentTrackingMode::default(),
             inbound_splice_min_depth: None,
@@ -486,7 +473,6 @@ impl Config {
 ///
 /// [BIP 353]: https://github.com/bitcoin/bips/blob/master/bip-0353.mediawiki
 #[derive(Debug, Clone)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum HRNResolverConfig {
     /// Use [bLIP-32] to ask other nodes to resolve names for us.
     ///
@@ -515,7 +501,6 @@ pub enum HRNResolverConfig {
 ///
 /// [BIP 353]: https://github.com/bitcoin/bips/blob/master/bip-0353.mediawiki
 #[derive(Debug, Clone)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct HumanReadableNamesConfig {
     /// This sets how our node resolves names when we want to send a payment.
     ///
@@ -566,7 +551,6 @@ impl Default for HumanReadableNamesConfig {
 ///
 /// [BOLT 3]: https://github.com/lightning/bolts/blob/master/03-transactions.md#htlc-timeout-and-htlc-success-transactions
 #[derive(Debug, Clone)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct AnchorChannelsConfig {
     /// A list of peers that we trust to get the required channel closing transactions confirmed
     /// on-chain.
@@ -722,7 +706,6 @@ pub(crate) fn default_user_config(config: &Config) -> UserConfig {
 /// | `lightning_wallet_sync_interval_secs`  | 30                 |
 /// | `fee_rate_cache_update_interval_secs`  | 600                |
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct BackgroundSyncConfig {
     /// The time in-between background sync attempts of the onchain wallet, in seconds.
     ///
@@ -762,7 +745,6 @@ impl Default for BackgroundSyncConfig {
 /// | `tx_broadcast_timeout_secs`            | 10                 |
 /// | `per_request_timeout_secs`             | 10                 |
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct SyncTimeoutsConfig {
     /// The timeout after which we abort syncing the onchain wallet.
     pub onchain_wallet_sync_timeout_secs: u64,
@@ -793,7 +775,6 @@ impl Default for SyncTimeoutsConfig {
 /// Background syncing is enabled by default, using the default values specified in
 /// [`BackgroundSyncConfig`].
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct EsploraSyncConfig {
     /// Background sync configuration.
     ///
@@ -846,7 +827,6 @@ pub struct EsploraSyncConfig {
 
 /// Where the on-chain wallet's Esplora sync takes each transaction of a script's history from.
 #[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum EsploraTxSource {
     /// From the script's history pages, which hold each transaction as JSON.
     ///
@@ -874,7 +854,6 @@ pub enum EsploraTxSource {
 /// wallet's client, on bitreq, reads a body of up to 1 GiB and follows up to 100 redirects, and
 /// the on-chain wallet's, on reqwest, reads a body of any size and follows up to 10.
 #[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct EsploraResponseLimits {
     /// The number of redirects followed for a request, or `None` for the HTTP library's default.
     ///
@@ -962,7 +941,6 @@ pub struct BitcoindRestClientConfig {
 
 /// Configuration for connecting to peers via the Tor Network.
 #[derive(Debug, Clone)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct TorConfig {
     /// Tor daemon SOCKS proxy address. Only connections to OnionV3 peers will be made
     /// via this proxy; other connections (IPv4 peers, chain data sources) will not be
@@ -973,7 +951,6 @@ pub struct TorConfig {
 /// Options which apply on a per-channel basis and may change at runtime or based on negotiation
 /// with our counterparty.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct ChannelConfig {
     /// Amount (in millionths of a satoshi) charged per satoshi for payments forwarded outbound
     /// over the channel.
@@ -1176,7 +1153,6 @@ impl Default for ChannelConfig {
 ///
 /// See [`LdkChannelConfig::max_dust_htlc_exposure`] for details.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum MaxDustHTLCExposure {
     /// This sets a fixed limit on the total dust exposure in millisatoshis.
     ///
@@ -1217,7 +1193,6 @@ impl From<MaxDustHTLCExposure> for LdkMaxDustHTLCExposure {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 /// The role of the node in an asynchronous payments context.
 ///
 /// See <https://github.com/lightning/bolts/pull/1149> for more information about the async payments protocol.

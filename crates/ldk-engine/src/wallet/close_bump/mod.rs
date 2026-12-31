@@ -3342,44 +3342,6 @@ mod tests {
                 .has_unfinished_sync());
         }
 
-        #[cfg(feature = "chain-bitcoind")]
-        #[test]
-        fn apply_mempool_txs_flushes_pending_bump_syncs_fifo() {
-            let node = test_node();
-            let wallet = Arc::clone(&node.wallet);
-            let coins = set_confirmed_coins(&wallet, &[(0, 0x15, 50_000), (1, 0x16, 50_000)], 100);
-            let anchor_op = OutPoint::new(Txid::from_byte_array([0xb5; 32]), 0);
-            let t_bump = bump_tx(&[coins[0]], &[anchor_op], 49_000, foreign_script(1), 0);
-            let t_mempool = bump_tx(&[coins[1]], &[], 48_000, foreign_script(2), 0);
-            let (bump_id, mem_id) = (t_bump.compute_txid(), t_mempool.compute_txid());
-            let broadcaster =
-                BumpBroadcaster::new(Arc::new(RecordingBroadcaster::new()), Arc::clone(&wallet));
-            broadcaster.broadcast_transactions(&[(
-                &t_bump,
-                LdkTransactionType::AnchorBump {
-                    counterparty_node_id: test_pubkey(2),
-                    channel_id: ChannelId([1; 32]),
-                },
-            )]);
-            node.runtime
-                .block_on(wallet.apply_mempool_txs(vec![(t_mempool, 200)], vec![]))
-                .unwrap();
-            assert!(wallet.pending_bump_syncs.lock().unwrap().is_empty());
-            let mut order = Vec::new();
-            while let Some(ev) = node.next_event() {
-                if let Event::OnchainWalletSynced { txids, .. } = ev {
-                    order.push(txids);
-                }
-                let _ = node.event_handled();
-            }
-            let bump_pos = order.iter().position(|txids| txids.contains(&bump_id));
-            let mem_pos = order.iter().position(|txids| txids.contains(&mem_id));
-            assert!(
-                bump_pos.is_some() && mem_pos.is_some() && bump_pos.unwrap() < mem_pos.unwrap(),
-                "expected bump sync before mempool sync, got {order:?}"
-            );
-        }
-
         #[test]
         fn finish_bump_broadcast_swallows_store_error_and_retries_successfully() {
             let store = ToggleFailStore::new();

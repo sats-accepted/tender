@@ -21,8 +21,6 @@
 //! controlled via commands such as [`start`], [`stop`], [`open_channel`], [`send`], etc.:
 //!
 //! ```no_run
-//! # #[cfg(not(feature = "uniffi"))]
-//! # {
 //! use std::str::FromStr;
 //!
 //! use tender_ldk_engine::bip39::{Mnemonic, WordCount};
@@ -64,7 +62,6 @@
 //!
 //! 	node.stop().unwrap();
 //! }
-//! # }
 //! ```
 //!
 //! [`build`]: Builder::build
@@ -72,7 +69,7 @@
 //! [`stop`]: Node::stop
 //! [`open_channel`]: Node::open_channel
 //! [`send`]: Bolt11Payment::send
-#![cfg_attr(not(feature = "uniffi"), deny(missing_docs))]
+#![deny(missing_docs)]
 #![deny(rustdoc::broken_intra_doc_links)]
 #![deny(rustdoc::private_intra_doc_links)]
 #![allow(bare_trait_objects)]
@@ -93,24 +90,6 @@ mod event;
 mod fail_stop;
 mod fee_estimator;
 mod fee_tiers;
-mod ffi {
-    pub fn maybe_deref<T>(value: &T) -> &T {
-        value
-    }
-    pub fn maybe_try_convert_enum<T>(value: &T) -> Result<&T, crate::error::Error> {
-        Ok(value)
-    }
-    pub fn maybe_wrap<T>(value: T) -> T {
-        value
-    }
-    pub(crate) type FfiFeeRate = bitcoin::FeeRate;
-    pub(crate) fn maybe_map_fee_rate(fee_rate: FfiFeeRate) -> bitcoin::FeeRate {
-        fee_rate
-    }
-    pub(crate) fn maybe_map_fee_rate_opt(fee_rate: Option<FfiFeeRate>) -> Option<bitcoin::FeeRate> {
-        fee_rate
-    }
-}
 mod gossip;
 pub mod graph;
 mod hex_utils;
@@ -140,9 +119,7 @@ pub use balance::{BalanceDetails, LightningBalance, PendingSweepBalance};
 pub use bip39;
 pub use bitcoin;
 use bitcoin::secp256k1::PublicKey;
-#[cfg(feature = "uniffi")]
-pub use bitcoin::FeeRate;
-use bitcoin::{Address, Amount, BlockHash, Network, Txid};
+use bitcoin::{Address, Amount, BlockHash, FeeRate, Network, Txid};
 pub use builder::{BuildError, Builder};
 use chain::ChainSource;
 pub use close_channel::CloseChannelError;
@@ -170,8 +147,6 @@ use fee_tiers::{min_splice_bump_feerate, monotonic_estimates};
 pub use fee_tiers::{
     OnchainFeeEstimates, MIN_ONCHAIN_FEERATE_SAT_PER_KWU, MIN_SPLICE_RBF_EXTRA_SAT_PER_KWU,
 };
-#[cfg(feature = "uniffi")]
-use ffi::*;
 use gossip::GossipSource;
 use graph::NetworkGraph;
 use io::utils::update_and_persist_node_metrics;
@@ -241,19 +216,12 @@ pub use wallet::static_remote_sweep::{
 };
 
 use crate::config::{LIQUIDITY_DISCOVERY_RETRY_INITIAL_DELAY, LIQUIDITY_DISCOVERY_RETRY_MAX_DELAY};
-use crate::ffi::{maybe_deref, maybe_map_fee_rate, maybe_map_fee_rate_opt, maybe_wrap, FfiFeeRate};
 use crate::liquidity::Liquidity;
 use crate::scoring::setup_background_pathfinding_scores_sync;
 use crate::wallet::input_owners::{read_channels, read_monitors};
 use crate::wallet::{FundingAmount, DUST_LIMIT_SATS};
 
-#[cfg(not(feature = "uniffi"))]
 type NodeFeatures = LdkNodeFeatures;
-#[cfg(feature = "uniffi")]
-type NodeFeatures = Arc<crate::ffi::NodeFeatures>;
-
-#[cfg(feature = "uniffi")]
-uniffi::include_scaffolding!("ldk_node");
 
 #[cfg(cycle_tests)]
 /// A list of [`Weak`]s which can be used to check that a [`Node`]'s inner fields are being
@@ -1134,7 +1102,7 @@ impl Node {
             locked_node_metrics.latest_pathfinding_scores_sync_timestamp;
         let latest_node_announcement_broadcast_timestamp =
             locked_node_metrics.latest_node_announcement_broadcast_timestamp;
-        let node_features = maybe_wrap(self.node_features());
+        let node_features = self.node_features();
 
         NodeStatus {
             is_running,
@@ -1289,7 +1257,6 @@ impl Node {
     /// Returns a payment handler allowing to create and pay [BOLT 11] invoices.
     ///
     /// [BOLT 11]: https://github.com/lightning/bolts/blob/master/11-payment-encoding.md
-    #[cfg(not(feature = "uniffi"))]
     pub fn bolt11_payment(&self) -> Bolt11Payment {
         Bolt11Payment::new(
             Arc::clone(&self.runtime),
@@ -1308,30 +1275,7 @@ impl Node {
         )
     }
 
-    /// Returns a payment handler allowing to create and pay [BOLT 11] invoices.
-    ///
-    /// [BOLT 11]: https://github.com/lightning/bolts/blob/master/11-payment-encoding.md
-    #[cfg(feature = "uniffi")]
-    pub fn bolt11_payment(&self) -> Arc<Bolt11Payment> {
-        Arc::new(Bolt11Payment::new(
-            Arc::clone(&self.runtime),
-            Arc::clone(&self.channel_manager),
-            Arc::clone(&self.connection_manager),
-            Arc::clone(&self.liquidity_source),
-            Arc::clone(&self.payment_store),
-            Arc::clone(&self.reservations),
-            Arc::clone(&self.inbound_payment_hash_index),
-            Arc::clone(&self.router),
-            Arc::clone(&self.peer_store),
-            Arc::clone(&self.config),
-            Arc::clone(&self.is_running),
-            Arc::clone(&self.fail_stop),
-            Arc::clone(&self.logger),
-        ))
-    }
-
     /// Returns a payment handler allowing to send and receive on-chain payments.
-    #[cfg(not(feature = "uniffi"))]
     pub fn onchain_payment(&self) -> OnchainPayment {
         OnchainPayment::new(
             Arc::clone(&self.wallet),
@@ -1343,25 +1287,10 @@ impl Node {
             Arc::clone(&self.logger),
         )
     }
-
-    /// Returns a payment handler allowing to send and receive on-chain payments.
-    #[cfg(feature = "uniffi")]
-    pub fn onchain_payment(&self) -> Arc<OnchainPayment> {
-        Arc::new(OnchainPayment::new(
-            Arc::clone(&self.wallet),
-            Arc::clone(&self.channel_manager),
-            Arc::clone(&self.config),
-            Arc::clone(&self.is_running),
-            Arc::clone(&self.fail_stop),
-            Arc::clone(&self.runtime),
-            Arc::clone(&self.logger),
-        ))
-    }
 }
 
 impl Node {
     /// Returns a liquidity handler allowing to manage LSP connections and request channels.
-    #[cfg(not(feature = "uniffi"))]
     pub fn liquidity(&self) -> Liquidity {
         Liquidity::new(
             Arc::clone(&self.runtime),
@@ -1370,18 +1299,6 @@ impl Node {
             Arc::clone(&self.is_running),
             Arc::clone(&self.logger),
         )
-    }
-
-    /// Returns a liquidity handler allowing to manage LSP connections and request channels.
-    #[cfg(feature = "uniffi")]
-    pub fn liquidity(&self) -> Arc<Liquidity> {
-        Arc::new(Liquidity::new(
-            Arc::clone(&self.runtime),
-            Arc::clone(&self.connection_manager),
-            Arc::clone(&self.liquidity_source),
-            Arc::clone(&self.is_running),
-            Arc::clone(&self.logger),
-        ))
     }
 
     /// Retrieve a list of known channels.
@@ -1803,14 +1720,14 @@ impl Node {
         address: SocketAddress,
         channel_amount_sats: u64,
         push_to_counterparty_msat: Option<u64>,
-        fee_rate: Option<FfiFeeRate>,
+        fee_rate: Option<FeeRate>,
         channel_config: Option<ChannelConfig>,
     ) -> Result<UserChannelId, Error> {
         if !*self.is_running.read().expect("lock") {
             return Err(Error::NotRunning);
         }
 
-        let fee_rate_opt = maybe_map_fee_rate_opt(fee_rate);
+        let fee_rate_opt = fee_rate;
         self.open_channel_inner(
             node_id,
             address,
@@ -1857,7 +1774,7 @@ impl Node {
         address: SocketAddress,
         channel_amount_sats: u64,
         push_to_counterparty_msat: Option<u64>,
-        fee_rate: Option<FfiFeeRate>,
+        fee_rate: Option<FeeRate>,
         channel_config: Option<ChannelConfig>,
     ) -> Result<UserChannelId, Error> {
         if !*self.is_running.read().expect("lock") {
@@ -1869,7 +1786,7 @@ impl Node {
             return Err(Error::ChannelCreationFailed);
         }
 
-        let fee_rate_opt = maybe_map_fee_rate_opt(fee_rate);
+        let fee_rate_opt = fee_rate;
         self.open_channel_inner(
             node_id,
             address,
@@ -1906,14 +1823,14 @@ impl Node {
         node_id: PublicKey,
         address: SocketAddress,
         push_to_counterparty_msat: Option<u64>,
-        fee_rate: Option<FfiFeeRate>,
+        fee_rate: Option<FeeRate>,
         channel_config: Option<ChannelConfig>,
     ) -> Result<UserChannelId, Error> {
         if !*self.is_running.read().expect("lock") {
             return Err(Error::NotRunning);
         }
 
-        let fee_rate_opt = maybe_map_fee_rate_opt(fee_rate);
+        let fee_rate_opt = fee_rate;
         self.open_channel_inner(
             node_id,
             address,
@@ -1952,7 +1869,7 @@ impl Node {
         node_id: PublicKey,
         address: SocketAddress,
         push_to_counterparty_msat: Option<u64>,
-        fee_rate: Option<FfiFeeRate>,
+        fee_rate: Option<FeeRate>,
         channel_config: Option<ChannelConfig>,
     ) -> Result<UserChannelId, Error> {
         if !*self.is_running.read().expect("lock") {
@@ -1964,7 +1881,7 @@ impl Node {
             return Err(Error::ChannelCreationFailed);
         }
 
-        let fee_rate_opt = maybe_map_fee_rate_opt(fee_rate);
+        let fee_rate_opt = fee_rate;
         self.open_channel_inner(
             node_id,
             address,
@@ -2007,14 +1924,14 @@ impl Node {
         address: SocketAddress,
         channel_amount_sats: u64,
         push_to_counterparty_msat: Option<u64>,
-        fee_rate: Option<FfiFeeRate>,
+        fee_rate: Option<FeeRate>,
         channel_config: Option<ChannelConfig>,
     ) -> Result<UserChannelId, Error> {
         if !*self.is_running.read().expect("lock") {
             return Err(Error::NotRunning);
         }
 
-        let fee_rate_opt = maybe_map_fee_rate_opt(fee_rate);
+        let fee_rate_opt = fee_rate;
         self.open_channel_inner(
             node_id,
             address,
@@ -2051,14 +1968,14 @@ impl Node {
         node_id: PublicKey,
         address: SocketAddress,
         push_to_counterparty_msat: Option<u64>,
-        fee_rate: Option<FfiFeeRate>,
+        fee_rate: Option<FeeRate>,
         channel_config: Option<ChannelConfig>,
     ) -> Result<UserChannelId, Error> {
         if !*self.is_running.read().expect("lock") {
             return Err(Error::NotRunning);
         }
 
-        let fee_rate_opt = maybe_map_fee_rate_opt(fee_rate);
+        let fee_rate_opt = fee_rate;
         self.open_channel_inner(
             node_id,
             address,
@@ -2426,11 +2343,9 @@ impl Node {
 
     /// Returns our feerate estimate for channel funding transactions, which splices and their fee
     /// bumps use when no `min_fee_rate` is given.
-    pub fn funding_fee_rate(&self) -> FfiFeeRate {
-        maybe_wrap(
-            self.fee_estimator
-                .estimate_fee_rate(ConfirmationTarget::ChannelFunding),
-        )
+    pub fn funding_fee_rate(&self) -> FeeRate {
+        self.fee_estimator
+            .estimate_fee_rate(ConfirmationTarget::ChannelFunding)
     }
 
     /// Returns our feerate estimates for on-chain payments at three priorities.
@@ -2475,8 +2390,8 @@ impl Node {
         user_channel_id: &UserChannelId,
         counterparty_node_id: PublicKey,
         splice_amount_sats: u64,
-        min_fee_rate: Option<FfiFeeRate>,
-        max_fee_rate: Option<FfiFeeRate>,
+        min_fee_rate: Option<FeeRate>,
+        max_fee_rate: Option<FeeRate>,
         user_splice_id: UserSpliceId,
     ) -> Result<SpliceContribution, Error> {
         self.fail_stop.admit()?;
@@ -2490,8 +2405,8 @@ impl Node {
             SpliceInSource::Exact {
                 amount_sats: splice_amount_sats,
             },
-            maybe_map_fee_rate_opt(min_fee_rate),
-            maybe_map_fee_rate_opt(max_fee_rate),
+            min_fee_rate,
+            max_fee_rate,
             user_splice_id,
         )
     }
@@ -2534,8 +2449,8 @@ impl Node {
         &self,
         user_channel_id: &UserChannelId,
         counterparty_node_id: PublicKey,
-        min_fee_rate: Option<FfiFeeRate>,
-        max_fee_rate: Option<FfiFeeRate>,
+        min_fee_rate: Option<FeeRate>,
+        max_fee_rate: Option<FeeRate>,
         excluded_outpoints: Vec<bitcoin::OutPoint>,
         user_splice_id: UserSpliceId,
     ) -> Result<SpliceContribution, Error> {
@@ -2549,8 +2464,8 @@ impl Node {
             SpliceInSource::Max {
                 excluded_outpoints: &excluded_outpoints,
             },
-            maybe_map_fee_rate_opt(min_fee_rate),
-            maybe_map_fee_rate_opt(max_fee_rate),
+            min_fee_rate,
+            max_fee_rate,
             user_splice_id,
         )
     }
@@ -2578,8 +2493,8 @@ impl Node {
         user_channel_id: &UserChannelId,
         counterparty_node_id: PublicKey,
         outpoints: Vec<bitcoin::OutPoint>,
-        min_fee_rate: Option<FfiFeeRate>,
-        max_fee_rate: Option<FfiFeeRate>,
+        min_fee_rate: Option<FeeRate>,
+        max_fee_rate: Option<FeeRate>,
         expected_contribution: Option<ExpectedSpliceInContribution>,
         user_splice_id: UserSpliceId,
     ) -> Result<SpliceContribution, Error> {
@@ -2594,8 +2509,8 @@ impl Node {
                 outpoints: &outpoints,
                 expected: expected_contribution,
             },
-            maybe_map_fee_rate_opt(min_fee_rate),
-            maybe_map_fee_rate_opt(max_fee_rate),
+            min_fee_rate,
+            max_fee_rate,
             user_splice_id,
         )
     }
@@ -2666,8 +2581,8 @@ impl Node {
         counterparty_node_id: PublicKey,
         address: &Address,
         splice_amount_sats: u64,
-        min_fee_rate: Option<FfiFeeRate>,
-        max_fee_rate: Option<FfiFeeRate>,
+        min_fee_rate: Option<FeeRate>,
+        max_fee_rate: Option<FeeRate>,
         user_splice_id: UserSpliceId,
     ) -> Result<SpliceContribution, Error> {
         self.fail_stop.admit()?;
@@ -2682,8 +2597,8 @@ impl Node {
             FundingAmount::Exact {
                 amount_sats: splice_amount_sats,
             },
-            maybe_map_fee_rate_opt(min_fee_rate),
-            maybe_map_fee_rate_opt(max_fee_rate),
+            min_fee_rate,
+            max_fee_rate,
             user_splice_id,
         )
     }
@@ -2729,8 +2644,8 @@ impl Node {
         user_channel_id: &UserChannelId,
         counterparty_node_id: PublicKey,
         address: &Address,
-        min_fee_rate: Option<FfiFeeRate>,
-        max_fee_rate: Option<FfiFeeRate>,
+        min_fee_rate: Option<FeeRate>,
+        max_fee_rate: Option<FeeRate>,
         user_splice_id: UserSpliceId,
     ) -> Result<SpliceContribution, Error> {
         self.fail_stop.admit()?;
@@ -2742,8 +2657,8 @@ impl Node {
             counterparty_node_id,
             address,
             FundingAmount::Max,
-            maybe_map_fee_rate_opt(min_fee_rate),
-            maybe_map_fee_rate_opt(max_fee_rate),
+            min_fee_rate,
+            max_fee_rate,
             user_splice_id,
         )
     }
@@ -3035,8 +2950,8 @@ impl Node {
         user_channel_id: &UserChannelId,
         counterparty_node_id: PublicKey,
         address: &Address,
-        min_fee_rate: Option<FfiFeeRate>,
-        max_fee_rate: Option<FfiFeeRate>,
+        min_fee_rate: Option<FeeRate>,
+        max_fee_rate: Option<FeeRate>,
     ) -> Result<u64, Error> {
         self.estimate_splice_out(
             user_channel_id,
@@ -3057,8 +2972,8 @@ impl Node {
         user_channel_id: &UserChannelId,
         counterparty_node_id: PublicKey,
         address: &Address,
-        min_fee_rate: Option<FfiFeeRate>,
-        max_fee_rate: Option<FfiFeeRate>,
+        min_fee_rate: Option<FeeRate>,
+        max_fee_rate: Option<FeeRate>,
     ) -> Result<OnchainSendEstimate, Error> {
         if !*self.is_running.read().expect("lock") {
             return Err(Error::NotRunning);
@@ -3068,8 +2983,8 @@ impl Node {
             &channel_details,
             address,
             FundingAmount::Max,
-            maybe_map_fee_rate_opt(min_fee_rate),
-            maybe_map_fee_rate_opt(max_fee_rate),
+            min_fee_rate,
+            max_fee_rate,
         )?;
         let amount_sats = output.value.to_sat();
         // `max_splice_out_output` returns the channel's maximum less the fee.
@@ -3115,17 +3030,14 @@ impl Node {
         &self,
         user_channel_id: &UserChannelId,
         counterparty_node_id: PublicKey,
-        min_fee_rate: Option<FfiFeeRate>,
-        max_fee_rate: Option<FfiFeeRate>,
+        min_fee_rate: Option<FeeRate>,
+        max_fee_rate: Option<FeeRate>,
         user_splice_id: Option<UserSpliceId>,
     ) -> Result<SpliceContribution, Error> {
         self.fail_stop.admit()?;
         if !*self.is_running.read().expect("lock") {
             return Err(Error::NotRunning);
         }
-
-        let min_fee_rate = maybe_map_fee_rate_opt(min_fee_rate);
-        let max_fee_rate = maybe_map_fee_rate_opt(max_fee_rate);
 
         // Dropped before LDK takes the contribution, it lets another selection take its inputs.
         let selection = self.runtime.block_on(self.wallet.begin_selection())?;
@@ -3269,7 +3181,7 @@ impl Node {
         user_channel_id: &UserChannelId,
         counterparty_node_id: PublicKey,
         expected_prior_ids: Vec<UserSpliceId>,
-        fee_rate: FfiFeeRate,
+        fee_rate: FeeRate,
         user_splice_id: UserSpliceId,
     ) -> Result<SpliceBumpOutcome, Error> {
         self.fail_stop.admit()?;
@@ -3277,7 +3189,7 @@ impl Node {
             return Err(Error::NotRunning);
         }
 
-        let feerate = maybe_map_fee_rate(fee_rate);
+        let feerate = fee_rate;
         if u32::try_from(feerate.to_sat_per_kwu()).is_err() {
             return Err(Error::InsufficientFunds);
         }
@@ -3855,7 +3767,6 @@ impl Node {
     ///
     /// For example, you could retrieve all stored outbound payments as follows:
     /// ```
-    /// # #[cfg(not(feature = "uniffi"))]
     /// # fn main() -> Result<(), tender_ldk_engine::NodeError> {
     /// # use tender_ldk_engine::Builder;
     /// # use tender_ldk_engine::config::Config;
@@ -3886,20 +3797,17 @@ impl Node {
     /// }
     /// # Ok(())
     /// # }
-    /// # #[cfg(feature = "uniffi")]
-    /// # fn main() {}
     /// ```
     pub fn list_payments(
         &self,
         page_token: Option<payment::PageToken>,
     ) -> Result<PaymentDetailsPage, Error> {
-        let ldk_page_token = page_token.as_ref().map(|token| maybe_deref(token).clone());
         let page = self
             .runtime
-            .block_on(self.payment_store.list_page(ldk_page_token))?;
+            .block_on(self.payment_store.list_page(page_token))?;
         Ok(PaymentDetailsPage {
             payments: page.objects,
-            next_page_token: page.next_page_token.map(maybe_wrap),
+            next_page_token: page.next_page_token,
         })
     }
 
@@ -3955,15 +3863,8 @@ impl Node {
     }
 
     /// Returns a handler allowing to query the network graph.
-    #[cfg(not(feature = "uniffi"))]
     pub fn network_graph(&self) -> NetworkGraph {
         NetworkGraph::new(Arc::clone(&self.network_graph))
-    }
-
-    /// Returns a handler allowing to query the network graph.
-    #[cfg(feature = "uniffi")]
-    pub fn network_graph(&self) -> Arc<NetworkGraph> {
-        Arc::new(NetworkGraph::new(Arc::clone(&self.network_graph)))
     }
 
     /// Creates a digital ECDSA signature of a message with the node's secret key.
@@ -4302,7 +4203,6 @@ pub(crate) fn spawn_fail_stop_task(
 
 /// The best known block as identified by its hash and height.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct BestBlock {
     /// The block's hash.
     pub block_hash: BlockHash,
@@ -4321,7 +4221,6 @@ impl From<BlockLocator> for BestBlock {
 
 /// Represents the status of the [`Node`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct NodeStatus {
     /// Indicates whether the [`Node`] is running.
     pub is_running: bool,
@@ -4712,7 +4611,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, not(feature = "uniffi")))]
+#[cfg(test)]
 pub(crate) mod fail_stop_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::{channel, Receiver, Sender};
@@ -5348,7 +5247,7 @@ pub(crate) mod fail_stop_tests {
                 )],
                 &address,
                 10_000,
-                maybe_wrap(bitcoin::FeeRate::from_sat_per_kwu(500)),
+                bitcoin::FeeRate::from_sat_per_kwu(500),
                 None,
             ),
             Err(Error::FailStopped)
@@ -5363,7 +5262,7 @@ pub(crate) mod fail_stop_tests {
                 &UserChannelId(1),
                 payee_id,
                 Vec::new(),
-                maybe_wrap(bitcoin::FeeRate::from_sat_per_kwu(500)),
+                bitcoin::FeeRate::from_sat_per_kwu(500),
                 UserSpliceId(1),
             ),
             Err(Error::FailStopped)
@@ -5377,104 +5276,6 @@ pub(crate) mod fail_stop_tests {
             splices(&node, payee_id, &address),
             vec![Err(Error::FailStopped); 6]
         );
-        #[cfg(feature = "unified-payments")]
-        {
-            let unified = node.unified_payment();
-            let uri = format!("bitcoin:{}?lightning={}", address, invoice);
-            let sent = node.runtime.block_on(unified.send(&uri, None, None));
-            assert_eq!(sent.map(|_| ()), Err(Error::FailStopped));
-            let hrn = node
-                .runtime
-                .block_on(unified.send("\u{20bf}alice@example.com", None, None));
-            assert_eq!(hrn.map(|_| ()), Err(Error::FailStopped));
-        }
-        payee.stop().unwrap();
-    }
-
-    #[cfg(feature = "unified-payments")]
-    struct UnifiedTwice {
-        healthy: Result<(), Error>,
-        poisoned: Result<(), Error>,
-        bolt11_ran_healthy: bool,
-        bolt11_ran_poisoned: bool,
-    }
-
-    /// Sends to `uri` from a new node, healthy and then with the cause set right after the first
-    /// method returns.
-    #[cfg(feature = "unified-payments")]
-    fn unified_twice(
-        seed: u8,
-        uri: impl Fn(&bitcoin::Address) -> String,
-        invoice: &Bolt11Invoice,
-    ) -> UnifiedTwice {
-        let (node, _) = Setup::new(seed).build();
-        node.start().unwrap();
-        let address = node.onchain_payment().new_address().unwrap();
-        let uri = uri(&address);
-        let unified = node.unified_payment();
-        let healthy = node
-            .runtime
-            .block_on(unified.send(&uri, None, None))
-            .map(|_| ());
-
-        let record = PaymentId(invoice.payment_hash().0);
-        let stored = || {
-            node.runtime
-                .block_on(node.payment_store.get_stored(&record))
-                .unwrap()
-        };
-        let before = stored();
-        node.fail_stop
-            .hooks
-            .fail_after_unified_method
-            .store(true, Ordering::SeqCst);
-        let poisoned = node
-            .runtime
-            .block_on(unified.send(&uri, None, None))
-            .map(|_| ());
-        assert!(node.fail_stop().is_some());
-        UnifiedTwice {
-            healthy,
-            poisoned,
-            bolt11_ran_healthy: before.is_some(),
-            bolt11_ran_poisoned: stored() != before,
-        }
-    }
-
-    #[cfg(feature = "unified-payments")]
-    #[test]
-    fn a_unified_send_never_falls_through_after_the_cause() {
-        let (payee, _) = Setup::new(10).build();
-        payee.start().unwrap();
-        let invoice = invoice_from(&payee);
-
-        // With no channel BOLT11 fails, and a healthy send falls through to the chain, where the
-        // node cannot build the transaction. Once the cause is set, BOLT11's error is returned.
-        let uri = |address: &bitcoin::Address| {
-            format!("bitcoin:{}?amount=0.0000001&lightning={}", address, invoice)
-        };
-        let sent = unified_twice(11, uri, &invoice);
-        assert_eq!(sent.healthy, Err(Error::OnchainTxCreationFailed));
-        assert_eq!(sent.poisoned, Err(Error::RouteNotFound));
-
-        // BOLT 12 runs first, and fails to request an invoice from a payee it cannot reach. A
-        // healthy send then tries BOLT11 and the chain; once the cause is set, neither runs.
-        let offer = lightning::offers::offer::OfferBuilder::new(payee.node_id())
-            .chain(bitcoin::Network::Testnet)
-            .amount_msats(10_000)
-            .build()
-            .unwrap();
-        let uri = |address: &bitcoin::Address| {
-            format!(
-                "bitcoin:{}?amount=0.0000001&lightning={}&lno={}",
-                address, invoice, offer
-            )
-        };
-        let sent = unified_twice(12, uri, &invoice);
-        assert_eq!(sent.healthy, Err(Error::OnchainTxCreationFailed));
-        assert!(sent.bolt11_ran_healthy);
-        assert_eq!(sent.poisoned, Err(Error::InvoiceRequestCreationFailed));
-        assert!(!sent.bolt11_ran_poisoned);
         payee.stop().unwrap();
     }
 
@@ -6614,101 +6415,6 @@ pub(crate) mod fail_stop_tests {
             );
             let reserve = node.reservations.reserve(details, Some(hash), None);
             assert_eq!(node.runtime.block_on(reserve), Ok(2));
-        }
-
-        #[cfg(feature = "unified-payments")]
-        #[test]
-        fn a_unified_send_returns_its_arms_error_when_the_rollback_fail_stops() {
-            let offer = |payee: &Node| {
-                lightning::offers::offer::OfferBuilder::new(payee.node_id())
-                    .chain(bitcoin::Network::Testnet)
-                    .amount_msats(10_000)
-                    .build()
-                    .unwrap()
-            };
-            let cases: [(u8, bool, Option<u64>, Error); 3] = [
-                (110, false, None, Error::RouteNotFound),
-                (112, true, None, Error::InvoiceRequestCreationFailed),
-                (114, true, Some(20_000), Error::PaymentSendingFailed),
-            ];
-            for (seed, bolt12, amount, arms_error) in cases {
-                let Pair { payee, node, store } = pair(seed);
-                let invoice = invoice_from(&payee);
-                let address = node.onchain_payment().new_address().unwrap();
-                let mut uri = format!("bitcoin:{}?amount=0.0000001&lightning={}", address, invoice);
-                if bolt12 {
-                    uri = format!("{}&lno={}", uri, offer(&payee));
-                }
-                let _release = gate_claim(&node);
-                store.fail(RESERVATIONS, KvCall::Remove, Fault::BeforeCommit);
-                let sent = node
-                    .runtime
-                    .block_on(node.unified_payment().send(&uri, amount, None));
-                assert_eq!(sent.map(|_| ()), Err(arms_error), "seed {}", seed);
-                assert_eq!(operation(&node), Some(FailStopOperation::IndexRemoval));
-                assert_eq!(hand_offs(&node), 1);
-                if bolt12 {
-                    assert_eq!(stored(&store, record_id(&invoice)), (None, None));
-                }
-            }
-        }
-
-        #[cfg(feature = "unified-payments")]
-        #[test]
-        fn a_unified_retry_of_an_amountless_invoice_never_falls_back_on_chain() {
-            for (seed, status) in [
-                (144, PaymentStatus::Pending),
-                (146, PaymentStatus::Succeeded),
-            ] {
-                let Pair { payee, node, .. } = pair(seed);
-                let description = Bolt11InvoiceDescription::Direct(
-                    lightning_invoice::Description::new("x".to_string()).unwrap(),
-                );
-                let invoice = payee
-                    .bolt11_payment()
-                    .receive_variable_amount(&description, 3600)
-                    .unwrap();
-                let hash = invoice.payment_hash();
-                let id = record_id(&invoice);
-                let kind = PaymentKind::Bolt11 {
-                    hash,
-                    preimage: None,
-                    secret: None,
-                    counterparty_skimmed_fee_msat: None,
-                };
-                let details = PaymentDetails::new(
-                    id,
-                    kind,
-                    Some(10_000),
-                    None,
-                    PaymentDirection::Outbound,
-                    status,
-                );
-                let stored = StoredPaymentDetails {
-                    attempt: Some(0),
-                    ..StoredPaymentDetails::new_unemitted(details)
-                };
-                node.runtime
-                    .block_on(node.payment_store.insert_stored(stored))
-                    .unwrap();
-
-                let address = node.onchain_payment().new_address().unwrap();
-                let uri = format!("bitcoin:{}?lightning={}", address, invoice);
-                // The pinned parser makes this 1,000 sat on chain, so a fallback reaches the wallet.
-                let amount = Some(1_000_000_000);
-                let sent = node
-                    .runtime
-                    .block_on(node.unified_payment().send(&uri, amount, None));
-                assert_eq!(
-                    sent.map(|_| ()),
-                    Err(Error::DuplicatePayment),
-                    "{:?}",
-                    status
-                );
-                assert_eq!(hand_offs(&node), 0);
-                let payments = node.list_payments(None).unwrap().payments;
-                assert_eq!(payments.iter().map(|p| p.id).collect::<Vec<_>>(), vec![id]);
-            }
         }
 
         /// What the next build does with what an earlier session left (r3).

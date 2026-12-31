@@ -17,7 +17,6 @@ use bitcoin::{Amount, FeeRate, OutPoint, ScriptBuf, Transaction, Txid};
 use lightning::chain::chaininterface::FundingCandidate;
 use lightning::chain::transaction::OutPoint as LdkOutPoint;
 use lightning::events::bump_transaction::BumpTransactionEvent;
-#[cfg(not(feature = "uniffi"))]
 use lightning::events::PaidBolt12Invoice;
 use lightning::events::{
     ClosureReason, Event as LdkEvent, FundingInfo, HTLCHandlingFailureType,
@@ -49,8 +48,6 @@ use crate::connection::ConnectionManager;
 use crate::data_store::{DataStoreUpdateResult, UpdatableObject};
 use crate::fail_stop::{FailStopCell, FailStopOperation};
 use crate::fee_estimator::ConfirmationTarget;
-#[cfg(feature = "uniffi")]
-use crate::ffi::PaidBolt12Invoice;
 use crate::inbound_channel_policy::check_inbound_channel;
 use crate::io::{
     EVENT_QUEUE_PERSISTENCE_KEY, EVENT_QUEUE_PERSISTENCE_PRIMARY_NAMESPACE,
@@ -86,7 +83,6 @@ use crate::{
 
 /// Identifies the channel and counterparty that a HTLC was processed with.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct HTLCLocator {
     /// The channel that the HTLC was sent or received on.
     pub channel_id: ChannelId,
@@ -137,7 +133,6 @@ impl From<LdkOutboundHtlcLocator> for HTLCLocator {
 
 /// The reason a channel splice failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum SpliceFailureReason {
     /// The reason was not available.
     Unknown,
@@ -213,7 +208,6 @@ impl_writeable_tlv_based_enum_upgradable!(SpliceFailureReason,
 
 /// An output paid from a channel by a splice-out.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct SpliceOutput {
     /// The amount paid to the output, in satoshis.
     pub amount_sats: u64,
@@ -233,7 +227,6 @@ impl_writeable_tlv_based!(SpliceOutput, {
 ///
 /// [`Node`]: crate::Node
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum SpliceParameters {
     /// Funds are added to the channel, via [`Node::splice_in`] or [`Node::splice_in_with_all`].
     ///
@@ -304,7 +297,6 @@ impl_writeable_tlv_based_enum_upgradable!(SpliceParameters,
 ///
 /// [`Node`]: [`crate::Node`]
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum Event {
     /// A sent payment was successful.
     PaymentSuccessful {
@@ -735,7 +727,6 @@ impl_writeable_tlv_based_enum!(Event,
 /// Direction and channel classification of a wallet transaction reported by
 /// [`Event::OnchainWalletSynced`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct OnchainSyncedTx {
     /// The transaction id.
     pub txid: Txid,
@@ -758,7 +749,6 @@ impl_writeable_tlv_based!(OnchainSyncedTx, {
 /// Why a negotiated or signed channel splice round with local inputs or outputs was discarded
 /// without confirming, in [`Event::SpliceDiscarded`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum SpliceDiscardReason {
     /// The round was signed while awaiting broadcast and abandoned before confirming.
     Abandoned,
@@ -779,7 +769,6 @@ impl_writeable_tlv_based_enum!(SpliceDiscardReason,
 
 /// Why an inbound payment was failed back, in [`Event::PaymentReceiveFailed`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum PaymentReceiveFailureReason {
     /// The payment was for a payment this node itself sent; circular payments are unsupported.
     CircularPayment,
@@ -4708,10 +4697,7 @@ pub(crate) mod tests {
     fn test_node_and_event_handler() -> (crate::Node, EventHandler<Arc<Logger>>) {
         let mut builder = NodeBuilder::from_config(Config::default());
         builder.set_log_facade_logger();
-        #[cfg(not(feature = "uniffi"))]
         let entropy = NodeEntropy::from_seed_bytes([42; 64]);
-        #[cfg(feature = "uniffi")]
-        let entropy = NodeEntropy::from_seed_bytes(vec![42; 64]).unwrap();
         let node = builder
             .build_with_store(entropy, InMemoryStore::new())
             .unwrap();
@@ -6334,19 +6320,10 @@ pub(crate) mod tests {
                 builder.set_log_facade_logger();
             }
         }
-        #[cfg(not(feature = "uniffi"))]
         if let Some(handler) = fail_stop_handler {
             builder.set_fail_stop_handler(handler);
         }
-        #[cfg(feature = "uniffi")]
-        assert!(
-            fail_stop_handler.is_none(),
-            "ArcedNodeBuilder takes no fail-stop handler"
-        );
-        #[cfg(not(feature = "uniffi"))]
         let entropy = NodeEntropy::from_seed_bytes([42; 64]);
-        #[cfg(feature = "uniffi")]
-        let entropy = NodeEntropy::from_seed_bytes(vec![42; 64]).unwrap();
         let node = builder.build_with_store(entropy, store).unwrap();
         let event_handler = event_handler_for(&node);
         (node, event_handler)
@@ -8803,7 +8780,6 @@ pub(crate) mod tests {
         assert_eq!(restarted.next_event(), None);
     }
 
-    #[cfg(not(feature = "uniffi"))]
     mod tombstones {
         use bitcoin::hashes::sha256::Hash as Sha256;
         use bitcoin::hashes::Hash;
@@ -10155,7 +10131,6 @@ pub(crate) mod tests {
         }
     }
 
-    #[cfg(not(feature = "uniffi"))]
     mod fail_stop_events {
         use std::sync::atomic::AtomicBool;
 

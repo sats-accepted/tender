@@ -36,7 +36,6 @@ use lightning::util::ser::{Readable, Writeable, Writer};
 use lightning::util::sweep::OutputSweeper;
 use lightning_liquidity::utils::time::DefaultTimeProvider;
 use lightning_net_tokio::SocketDescriptor;
-#[cfg(not(feature = "uniffi"))]
 use lightning_types::features::ChannelTypeFeatures;
 
 use crate::chain::ChainSource;
@@ -44,7 +43,6 @@ use crate::config::{AnchorChannelsConfig, ChannelConfig};
 use crate::data_store::{DataStore, KeepAllEntries, KeepLeastRecentlyUsed};
 use crate::event::SpliceParameters;
 use crate::fee_estimator::OnchainFeeEstimator;
-use crate::ffi::maybe_wrap;
 use crate::liquidity::client::lsps2::router::LSPS2Router;
 use crate::logger::Logger;
 use crate::message_handler::NodeCustomMessageHandler;
@@ -52,12 +50,7 @@ use crate::runtime::PersisterSpawner;
 use crate::wallet::payment_tracker::TrackedOnchainPayment;
 use crate::wallet::provenance::ChannelTxFacts;
 
-#[cfg(feature = "uniffi")]
-type ChannelTypeFeatures = Arc<crate::ffi::ChannelTypeFeatures>;
-#[cfg(not(feature = "uniffi"))]
 type InitFeatures = lightning::types::features::InitFeatures;
-#[cfg(feature = "uniffi")]
-type InitFeatures = Arc<crate::ffi::InitFeatures>;
 
 pub(crate) trait DynStoreTrait: Send + Sync {
     fn read_async(
@@ -491,7 +484,6 @@ impl fmt::Display for UserSpliceId {
 /// Channel parameters which apply to our counterparty. These are split out from [`ChannelDetails`]
 /// to better separate parameters.
 #[derive(Clone, Debug, PartialEq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct ChannelCounterparty {
     /// The node_id of our counterparty
     pub node_id: PublicKey,
@@ -529,7 +521,6 @@ pub struct ChannelCounterparty {
 ///
 /// [`AnchorChannelsConfig`]: crate::config::AnchorChannelsConfig
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum ReserveType {
     /// An anchor outputs channel where we maintain a per-channel on-chain reserve for fee
     /// bumping force-close transactions.
@@ -568,7 +559,6 @@ pub enum ReserveType {
 ///
 /// [`Node::list_channels`]: crate::Node::list_channels
 #[derive(Debug, Clone)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct ChannelDetails {
     /// The channel's ID (prior to initial channel setup this is a random 32 bytes, thereafter it
     /// is derived from channel funding or key material).
@@ -768,7 +758,6 @@ pub struct ChannelDetails {
 /// The splice and RBF rounds on a channel that have not yet locked, as reported in
 /// [`ChannelDetails::splice_details`].
 #[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct SpliceDetails {
     /// The rounds that have not yet locked, in order: any negotiated candidates awaiting
     /// confirmation (oldest first), the round under negotiation (if any), and a contribution we
@@ -787,7 +776,6 @@ pub struct SpliceDetails {
 
 /// A splice or RBF round on a channel, as reported in [`SpliceDetails::candidates`].
 #[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct SpliceCandidate {
     /// Our contribution to this round, or `None` if only the counterparty contributes to it.
     pub contribution: Option<SpliceContribution>,
@@ -797,7 +785,6 @@ pub struct SpliceCandidate {
 
 /// Expected contribution bounds verified before locking inputs or passing a splice-in to LDK.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct ExpectedSpliceInContribution {
     /// Total value of the selected inputs, in satoshis.
     ///
@@ -810,7 +797,6 @@ pub struct ExpectedSpliceInContribution {
 
 /// Our contribution to a splice round, as reported in [`SpliceCandidate::contribution`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct SpliceContribution {
     /// What the contribution does with this node's funds.
     pub parameters: SpliceParameters,
@@ -885,7 +871,7 @@ impl ChannelDetails {
             channel_id: value.channel_id,
             counterparty: ChannelCounterparty {
                 node_id: value.counterparty.node_id,
-                features: maybe_wrap(value.counterparty.features),
+                features: value.counterparty.features,
                 unspendable_punishment_reserve: value.counterparty.unspendable_punishment_reserve,
                 forwarding_info: value.counterparty.forwarding_info,
                 outbound_htlc_minimum_msat: value.counterparty.outbound_htlc_minimum_msat,
@@ -925,7 +911,7 @@ impl ChannelDetails {
                 .expect("value is set for objects serialized with LDK v0.0.109+"),
             channel_shutdown_state: value.channel_shutdown_state,
             reserve_type,
-            channel_type: value.channel_type.map(maybe_wrap),
+            channel_type: value.channel_type,
             pending_inbound_htlcs: value.pending_inbound_htlcs,
             pending_outbound_htlcs: value.pending_outbound_htlcs,
             current_dust_exposure_msat: value.current_dust_exposure_msat,
@@ -938,7 +924,6 @@ impl ChannelDetails {
 ///
 /// [`Node::list_peers`]: crate::Node::list_peers
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct PeerDetails {
     /// The node ID of the peer.
     pub node_id: PublicKey,
@@ -952,7 +937,6 @@ pub struct PeerDetails {
 
 /// Custom TLV entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct CustomTlvRecord {
     /// Type number.
     pub type_num: u64,

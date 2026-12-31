@@ -40,7 +40,6 @@ use crate::wallet::input_owners::{LdkChannel, LdkMonitor, LdkView};
 ///
 /// [`Node::splice_tx_status`]: crate::Node::splice_tx_status
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum SpliceTxStatus {
     /// Neither this transaction nor any other spending the funding it replaces has confirmed.
     Unconfirmed,
@@ -68,7 +67,6 @@ pub enum SpliceTxStatus {
 ///
 /// [`Node::splice_out_rounds`]: crate::Node::splice_out_rounds
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct SpliceOutRound {
     /// The transaction.
     pub txid: Txid,
@@ -80,7 +78,6 @@ pub struct SpliceOutRound {
 
 /// Whether a transaction of a splice-out can still confirm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum SpliceOutRoundState {
     /// It can no longer confirm: our signatures never left the node, or another transaction spending
     /// the same funding is `ANTI_REORG_DELAY` deep. See [`Node::splice_out_rounds`] for how a crash
@@ -718,19 +715,6 @@ impl SpliceWatch {
             .watches
             .iter()
             .any(|watch| watch.versions.iter().any(|version| txids.contains(version)))
-    }
-
-    /// The block to resume from: the last one the live watches saw, or `fallback` if none is live,
-    /// as there is then nothing a missed block could change.
-    #[cfg(feature = "chain-bitcoind")]
-    pub(crate) fn current_best_block(&self, fallback: BlockLocator) -> BlockLocator {
-        let state = self.state.lock().expect("lock");
-        match state.live.tip_hash {
-            Some(block_hash) if !state.live.watches.is_empty() => {
-                BlockLocator::new(block_hash, state.live.tip_height)
-            }
-            _ => fallback,
-        }
     }
 
     /// Applies `update`, raises [`Event::SpliceTxStatusChanged`] for each txid whose status
@@ -1688,12 +1672,8 @@ mod tests {
         config.emit_splice_tx_status_changed_events = true;
         let mut builder = crate::Builder::from_config(config);
         builder.set_log_facade_logger();
-        #[cfg(not(feature = "uniffi"))]
         let entropy = NodeEntropy::from_seed_bytes([42; 64]);
-        #[cfg(feature = "uniffi")]
-        let entropy = Arc::new(NodeEntropy::from_seed_bytes(vec![42; 64]).unwrap());
         let node = builder.build_with_store(entropy, store).unwrap();
-        #[cfg(not(feature = "uniffi"))]
         let node = Arc::new(node);
         node
     }

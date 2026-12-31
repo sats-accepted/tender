@@ -45,21 +45,12 @@ use crate::{hex_utils, Error};
 /// See [`Node::list_payments`] for how to use it.
 ///
 /// [`Node::list_payments`]: crate::Node::list_payments
-#[cfg(not(feature = "uniffi"))]
 pub type PageToken = lightning::util::persist::PageToken;
-/// An opaque token used to continue a paginated listing.
-///
-/// See [`Node::list_payments`] for how to use it.
-///
-/// [`Node::list_payments`]: crate::Node::list_payments
-#[cfg(feature = "uniffi")]
-pub type PageToken = std::sync::Arc<crate::ffi::PageToken>;
 
 /// A page of payments, as returned by [`Node::list_payments`].
 ///
 /// [`Node::list_payments`]: crate::Node::list_payments
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct PaymentDetailsPage {
     /// The payments in this page, ordered from most recently created to least recently created.
     ///
@@ -75,7 +66,6 @@ pub struct PaymentDetailsPage {
 
 /// Represents a payment.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct PaymentDetails {
     /// The identifier of this payment.
     pub id: PaymentId,
@@ -966,7 +956,6 @@ impl UpdatableObject for PaymentDetails {
 
 /// Represents the direction of a payment.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum PaymentDirection {
     /// The payment is inbound.
     Inbound,
@@ -981,7 +970,6 @@ impl_writeable_tlv_based_enum!(PaymentDirection,
 
 /// Represents the current status of a payment.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum PaymentStatus {
     /// The payment is still pending.
     Pending,
@@ -999,7 +987,6 @@ impl_writeable_tlv_based_enum!(PaymentStatus,
 
 /// A channel referenced by a [`TransactionType`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct Channel {
     /// The `node_id` of the channel counterparty.
     pub counterparty_node_id: PublicKey,
@@ -1026,7 +1013,6 @@ impl_writeable_tlv_based!(Channel, {
 /// keeps its classification — expiry never takes a label back, it only leaves a later one
 /// unwritten.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum TransactionType {
     /// A funding transaction establishing one or more new channels.
     Funding {
@@ -1104,7 +1090,6 @@ impl_writeable_tlv_based_enum!(TransactionType,
 
 /// Represents the kind of a payment.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum PaymentKind {
     /// An on-chain payment.
     ///
@@ -1277,7 +1262,6 @@ impl_writeable_tlv_based_enum!(PaymentKind,
 
 /// Represents the confirmation status of a transaction.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum ConfirmationStatus {
     /// The transaction is confirmed in the best chain.
     Confirmed {
@@ -1307,7 +1291,6 @@ impl_writeable_tlv_based_enum!(ConfirmationStatus,
 ///
 /// [`LdkChannelConfig::accept_underpaying_htlcs`]: lightning::util::config::ChannelConfig::accept_underpaying_htlcs
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct LSPS2Parameters {
     /// The maximal total amount we allow any configured LSP withhold from us when forwarding the
     /// payment.

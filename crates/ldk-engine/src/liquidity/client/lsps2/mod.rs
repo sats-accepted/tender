@@ -169,7 +169,6 @@ fn opening_fee_params_valid_for(params: &LSPS2OpeningFeeParams, min_remaining_se
 ///
 /// [`Bolt11Payment::lsps2_offers`]: crate::payment::Bolt11Payment::lsps2_offers
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct LSPS2Offer {
     /// The node id of the LSP making the offer.
     pub lsp_node_id: PublicKey,
@@ -1757,10 +1756,7 @@ mod tests {
             None,
             false,
         );
-        #[cfg(not(feature = "uniffi"))]
         let entropy = NodeEntropy::from_seed_bytes([42; 64]);
-        #[cfg(feature = "uniffi")]
-        let entropy = NodeEntropy::from_seed_bytes(vec![42; 64]).unwrap();
         let node = builder
             .build_with_store(entropy, InMemoryStore::new())
             .unwrap();
@@ -2204,10 +2200,7 @@ mod tests {
             None,
             false,
         );
-        #[cfg(not(feature = "uniffi"))]
         let entropy = NodeEntropy::from_seed_bytes([42; 64]);
-        #[cfg(feature = "uniffi")]
-        let entropy = NodeEntropy::from_seed_bytes(vec![42; 64]).unwrap();
         let node = builder
             .build_with_store(entropy, InMemoryStore::new())
             .unwrap();
@@ -2318,10 +2311,7 @@ mod tests {
                     false,
                 );
             }
-            #[cfg(not(feature = "uniffi"))]
             let entropy = NodeEntropy::from_seed_bytes([42; 64]);
-            #[cfg(feature = "uniffi")]
-            let entropy = NodeEntropy::from_seed_bytes(vec![42; 64]).unwrap();
             let node = builder
                 .build_with_store(entropy, InMemoryStore::new())
                 .unwrap();

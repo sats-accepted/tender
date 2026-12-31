@@ -1287,8 +1287,6 @@ fn a_takeover_while_opening_fails_the_build_without_renewing() {
     assert_eq!(lost.try_iter().count(), 0);
 }
 
-// `fake_esplora` and this form of `Builder` exist only without `uniffi`.
-#[cfg(not(feature = "uniffi"))]
 mod node_stop {
     use lightning::util::native_async::FutureSpawner;
 

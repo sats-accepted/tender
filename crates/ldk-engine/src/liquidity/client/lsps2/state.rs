@@ -1273,10 +1273,7 @@ mod tests {
 
         let mut builder = NodeBuilder::new();
         builder.set_log_facade_logger();
-        #[cfg(not(feature = "uniffi"))]
         let entropy = NodeEntropy::from_seed_bytes([42; 64]);
-        #[cfg(feature = "uniffi")]
-        let entropy = NodeEntropy::from_seed_bytes(vec![42; 64]).unwrap();
         let node = builder.build_with_store(entropy, store).unwrap();
 
         let mut remaining = node
@@ -1423,10 +1420,7 @@ mod tests {
 
         let mut builder = NodeBuilder::new();
         builder.set_log_facade_logger();
-        #[cfg(not(feature = "uniffi"))]
         let entropy = NodeEntropy::from_seed_bytes([42; 64]);
-        #[cfg(feature = "uniffi")]
-        let entropy = NodeEntropy::from_seed_bytes(vec![42; 64]).unwrap();
         let res = builder.build_with_store(entropy, LeaseRemovalFailingStore(Arc::clone(&store)));
         assert!(matches!(res, Err(BuildError::WriteFailed)));
 

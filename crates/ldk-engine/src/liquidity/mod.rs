@@ -154,7 +154,6 @@ fn select_all_lsps_for_protocol(
 /// Should be retrieved by calling [`Node::liquidity`].
 ///
 /// [`Node::liquidity`]: crate::Node::liquidity
-#[cfg_attr(feature = "uniffi", derive(uniffi::Object))]
 pub struct Liquidity {
     runtime: Arc<Runtime>,
     connection_manager: Arc<ConnectionManager<Arc<Logger>>>,
@@ -181,7 +180,6 @@ impl Liquidity {
     }
 }
 
-#[cfg_attr(feature = "uniffi", uniffi::export)]
 impl Liquidity {
     /// Adds an LSP as an inbound liquidity source at runtime.
     ///

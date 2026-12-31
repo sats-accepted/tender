@@ -1006,37 +1006,6 @@ impl Wallet {
             .build()
     }
 
-    #[cfg(feature = "chain-bitcoind")]
-    pub(crate) fn get_unconfirmed_txids(&self) -> Vec<Txid> {
-        self.inner
-            .lock()
-            .expect("lock")
-            .transactions()
-            .filter(|t| t.chain_position.is_unconfirmed())
-            .map(|t| t.tx_node.txid)
-            .collect()
-    }
-
-    #[cfg(feature = "chain-bitcoind")]
-    pub(crate) fn current_best_block(&self) -> BlockLocator {
-        let checkpoint = self.inner.lock().expect("lock").latest_checkpoint();
-        let mut current_block = Some(checkpoint.clone());
-        let previous_blocks = std::array::from_fn(|_| {
-            let child = current_block.take()?;
-            // BDK's checkpoint chain may be sparse; only accept contiguous parents.
-            let parent = child
-                .prev()
-                .filter(|cp| cp.height() + 1 == child.height())?;
-            current_block = Some(parent.clone());
-            Some(parent.hash())
-        });
-        BlockLocator {
-            block_hash: checkpoint.hash(),
-            height: checkpoint.height(),
-            previous_blocks,
-        }
-    }
-
     pub(crate) async fn apply_update(&self, update: impl Into<Update>) -> Result<(), Error> {
         let update: Update = update.into();
         let reported: Vec<Txid> = update
@@ -1331,73 +1300,6 @@ impl Wallet {
             .await
             .map(|facts| facts.locked_inputs)
             .unwrap_or_default()
-    }
-
-    #[cfg(feature = "chain-bitcoind")]
-    pub(crate) async fn apply_mempool_txs(
-        &self,
-        unconfirmed_txs: Vec<(Transaction, u64)>,
-        evicted_txids: Vec<(Txid, u64)>,
-    ) -> Result<(), Error> {
-        let mut locked_persister = self.persister.lock().await;
-        if unconfirmed_txs.is_empty() && evicted_txids.is_empty() {
-            {
-                let _locked_wallet = self.inner.lock().expect("lock");
-                self.flush_pending_bump_syncs_locked(&mut locked_persister);
-            }
-            return self.drain_unfinished_syncs(&mut locked_persister).await;
-        }
-
-        let reported: Vec<Txid> = unconfirmed_txs
-            .iter()
-            .map(|(tx, _)| tx.compute_txid())
-            .collect();
-        // Evictions need a drained payment store to restore pending sends; unconfirmed
-        // txs still apply because the mempool poll emits each one only once.
-        let mut first_drain_failed = false;
-        let (pending_sends, evicted_txids, eviction_err) = if evicted_txids.is_empty() {
-            (Vec::new(), evicted_txids, Ok(()))
-        } else if let Err(e) = self.drain_unfinished_syncs(&mut locked_persister).await {
-            first_drain_failed = true;
-            (Vec::new(), Vec::new(), Err(e))
-        } else {
-            match self.pending_send_txids().await {
-                Ok(pending_sends) => (pending_sends, evicted_txids, Ok(())),
-                Err(e) => (Vec::new(), Vec::new(), Err(e)),
-            }
-        };
-        if !(unconfirmed_txs.is_empty() && evicted_txids.is_empty()) {
-            let mut locked_wallet = self.inner.lock().expect("lock");
-            if let Some(staged) = locked_wallet.take_staged() {
-                locked_persister.stage(staged);
-            }
-            let events = locked_wallet
-                .events_helper(|wallet| -> Result<(), std::convert::Infallible> {
-                    wallet.apply_unconfirmed_txs(unconfirmed_txs);
-                    wallet.apply_evicted_txs(evicted_txids);
-                    Self::restore_evicted_sends(wallet, &pending_sends);
-                    Ok(())
-                })
-                .expect("applying mempool updates cannot fail");
-            self.drop_unreported(&locked_wallet, reported);
-            self.flush_pending_bump_syncs_locked(&mut locked_persister);
-            let change_set = locked_wallet.take_staged().unwrap_or_default();
-            if !events.is_empty() || !change_set.is_empty() {
-                locked_persister.push_unfinished_sync(UnfinishedSync {
-                    txids: synced_event_txids(&events),
-                    events,
-                    tip_height: locked_wallet.latest_checkpoint().height(),
-                    unlock_confirmed: false,
-                    bump_facts: Vec::new(),
-                    change_set,
-                });
-            }
-        }
-        if !first_drain_failed {
-            self.drain_unfinished_syncs(&mut locked_persister).await?;
-        }
-
-        eviction_err
     }
 
     /// Applies `events` to the payment stores. Returns the synced transactions and the payments
@@ -19235,136 +19137,6 @@ mod tests {
         assert!(is_in_wallet_view(&reloaded, txid));
     }
 
-    #[cfg(feature = "chain-bitcoind")]
-    #[tokio::test]
-    async fn a_sync_that_cannot_read_a_pending_send_does_not_evict_it() {
-        let fail_store = FailSwitchStore::new();
-        let store: Arc<DynStore> = Arc::new(DynStoreWrapper(fail_store.clone()));
-        let (wallet, txid, pid) = wallet_with_an_uncached_send(Arc::clone(&store)).await;
-        fail_store
-            .failing_reads_of
-            .lock()
-            .unwrap()
-            .insert(pid.encode_to_hex_str(), io::ErrorKind::Other);
-        let incoming = wallet_paying_tx(&wallet, 0x55);
-        let incoming_txid = incoming.compute_txid();
-
-        assert_eq!(
-            wallet
-                .apply_mempool_txs(vec![(incoming, 200)], vec![(txid, 1_000_000_000)])
-                .await,
-            Err(Error::PersistenceFailed)
-        );
-        assert!(is_in_wallet_view(&wallet, txid));
-        assert!(is_in_wallet_view(&wallet, incoming_txid));
-
-        // A poll without evictions has no use for the pending sends, so it reads none.
-        let unevicting = wallet_paying_tx(&wallet, 0x56);
-        assert_eq!(
-            wallet
-                .apply_mempool_txs(vec![(unevicting, 300)], Vec::new())
-                .await,
-            Ok(())
-        );
-
-        fail_store.failing_reads_of.lock().unwrap().clear();
-        let reloaded = new_test_wallet(store, true).await;
-        assert!(is_in_wallet_view(&reloaded, txid));
-        assert!(is_in_wallet_view(&reloaded, incoming_txid));
-    }
-
-    #[cfg(feature = "chain-bitcoind")]
-    #[tokio::test]
-    async fn a_sync_keeps_the_send_of_a_corrupt_payment_record() {
-        let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
-        let (wallet, txid, pid) = wallet_with_an_uncached_send(Arc::clone(&store)).await;
-        KVStore::write(
-            &*store,
-            PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE,
-            PAYMENT_INFO_PERSISTENCE_SECONDARY_NAMESPACE,
-            &pid.encode_to_hex_str(),
-            vec![0xff, 0x02, 0x03],
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(
-            wallet
-                .apply_mempool_txs(Vec::new(), vec![(txid, 1_000_000_000)])
-                .await,
-            Ok(())
-        );
-        assert!(is_in_wallet_view(&wallet, txid));
-    }
-
-    #[cfg(feature = "chain-bitcoind")]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_mempool_poll_does_not_evict_a_send_whose_reorg_is_unfinished() {
-        let fail_store = FailSwitchStore::failing_only(PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE);
-        let store: Arc<DynStore> = Arc::new(DynStoreWrapper(fail_store.clone()));
-        let wallet = new_test_wallet(store, false).await;
-        let coin = fund_confirmed_wallet(&wallet, 0x58).await;
-        let coin = OutPoint::new(coin.compute_txid(), 0);
-        let mut send = tx_spending(&wallet, coin);
-        send.output[0].script_pubkey = non_wallet_address(0x58).script_pubkey();
-        let send = sign_wallet_inputs(&wallet, send);
-        let txid = send.compute_txid();
-        let id = PaymentId(txid.to_byte_array());
-        let mut tx_update = TxUpdate::default();
-        tx_update.seen_ats = [(txid, 100)].into();
-        tx_update.txs = vec![Arc::new(send.clone())];
-        wallet
-            .apply_update(Update {
-                tx_update,
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        let fork_point = wallet.inner.lock().unwrap().latest_checkpoint().block_id();
-        connect_next_block(&wallet, vec![send]);
-        wallet
-            .drain_unfinished_syncs(&mut *wallet.persister.lock().await)
-            .await
-            .unwrap();
-
-        fail_store.fail_writes.store(true, Ordering::Release);
-        connect_block_on(&wallet, fork_point, 0xff, Vec::new());
-        let incoming = wallet_paying_tx(&wallet, 0x59);
-        let incoming_txid = incoming.compute_txid();
-        assert_eq!(
-            wallet
-                .apply_mempool_txs(vec![(incoming, 200)], vec![(txid, 1_000_000_000)])
-                .await,
-            Err(Error::PersistenceFailed)
-        );
-        assert!(is_in_wallet_view(&wallet, txid));
-        assert!(is_in_wallet_view(&wallet, incoming_txid));
-        assert!(matches!(
-            record_of(&wallet, &id).await.expect("record").kind,
-            PaymentKind::Onchain {
-                status: ConfirmationStatus::Confirmed { .. },
-                ..
-            }
-        ));
-
-        fail_store.fail_writes.store(false, Ordering::Release);
-        assert_eq!(
-            wallet
-                .apply_mempool_txs(Vec::new(), vec![(txid, 1_000_000_000)])
-                .await,
-            Ok(())
-        );
-        assert_eq!(unfinished_sync_count(&wallet).await, 0);
-        assert!(matches!(
-            record_of(&wallet, &id).await.expect("record").kind,
-            PaymentKind::Onchain {
-                status: ConfirmationStatus::Unconfirmed,
-                ..
-            }
-        ));
-        assert!(is_in_wallet_view(&wallet, txid));
-    }
-
     /// A chain source that has yet to see a send the node just made reports it as gone, which
     /// must not free the send's inputs for another spend.
     #[tokio::test]
@@ -21863,25 +21635,6 @@ mod tests {
                 tx_update,
                 ..Default::default()
             })
-            .await
-            .unwrap();
-
-        test_send(&wallet, 10_000).await.unwrap();
-    }
-
-    #[cfg(feature = "chain-bitcoind")]
-    #[tokio::test]
-    async fn a_mempool_poll_that_lists_the_round_frees_its_change() {
-        let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
-        let (wallet, round) = wallet_with_applied_round(store).await;
-        let later = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-            + 60;
-
-        wallet
-            .apply_mempool_txs(vec![(round, later)], Vec::new())
             .await
             .unwrap();
 
@@ -25239,38 +24992,6 @@ mod tests {
         let reloaded = new_test_wallet(store, true).await;
         assert_eq!(reloaded.latest_checkpoint_height(), 2);
         assert!(is_in_wallet_view(&reloaded, incoming.compute_txid()));
-    }
-
-    /// An idle mempool poll still retries the wallet write of a sync that was already reported.
-    #[cfg(feature = "chain-bitcoind")]
-    #[tokio::test]
-    async fn an_empty_mempool_poll_persists_a_staged_sync() {
-        let fail_store = FailSwitchStore::failing_only(BDK_WALLET_DESCRIPTOR_PRIMARY_NAMESPACE);
-        let store: Arc<DynStore> = Arc::new(DynStoreWrapper(fail_store.clone()));
-        let (wallet, queue) = new_reporting_wallet(&store).await;
-        fund_confirmed_wallet(&wallet, 0x71).await;
-        let incoming = wallet_paying_tx(&wallet, 0x72);
-
-        fail_store.fail_writes.store(true, Ordering::Release);
-        assert_eq!(
-            wallet
-                .apply_update(confirming_update(&wallet, &incoming, 1))
-                .await,
-            Err(Error::PersistenceFailed)
-        );
-        assert_eq!(
-            wallet.apply_mempool_txs(Vec::new(), Vec::new()).await,
-            Err(Error::PersistenceFailed)
-        );
-
-        fail_store.fail_writes.store(false, Ordering::Release);
-        assert_eq!(
-            wallet.apply_mempool_txs(Vec::new(), Vec::new()).await,
-            Ok(())
-        );
-        assert_eq!(take_synced_heights(&queue).await, vec![2]);
-        let reloaded = new_test_wallet(store, true).await;
-        assert_eq!(reloaded.latest_checkpoint_height(), 2);
     }
 
     /// Finishing one block while the next is queued must not unlock a coin the next one spends: its

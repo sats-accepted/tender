@@ -35,7 +35,6 @@ const INBOUND_PAYMENT_HASH_INDEX_BACKFILL_VERSION: u8 = 1;
 ///
 /// [`Node::inbound_payment_by_hash`]: crate::Node::inbound_payment_by_hash
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum InboundPaymentLookup {
     /// A qualifying inbound BOLT11 payment for this hash has been claimed and persisted as
     /// [`PaymentStatus::Succeeded`].
@@ -1542,10 +1541,7 @@ mod tests {
         config.network = bitcoin::Network::Regtest;
         let mut builder = Builder::from_config(config);
         builder.set_log_facade_logger();
-        #[cfg(not(feature = "uniffi"))]
         let entropy = NodeEntropy::from_seed_bytes([42; 64]);
-        #[cfg(feature = "uniffi")]
-        let entropy = NodeEntropy::from_seed_bytes(vec![42; 64]).unwrap();
 
         let node = builder.build_with_store(entropy, store).unwrap();
         assert_eq!(

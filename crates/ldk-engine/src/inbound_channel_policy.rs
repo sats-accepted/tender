@@ -14,7 +14,6 @@ use lightning_types::features::ChannelTypeFeatures;
 
 /// Which channel types inbound channels may use.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum ZeroFeeCommitmentsPolicy {
     /// Any channel type LDK accepts.
     /// [`AnchorChannelsConfig::enable_zero_fee_commitments`] decides whether zero-fee

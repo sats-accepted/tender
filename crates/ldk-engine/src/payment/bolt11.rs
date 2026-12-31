@@ -32,7 +32,6 @@ use crate::connection::ConnectionManager;
 use crate::data_store::UpdatableObject;
 use crate::error::Error;
 use crate::fail_stop::FailStopCell;
-use crate::ffi::{maybe_deref, maybe_try_convert_enum, maybe_wrap};
 use crate::liquidity::{LSPS2Offer, LiquiditySource};
 use crate::logger::{log_debug, log_error, log_info, LdkLogger, Logger};
 use crate::payment::attempt::attempt_id;
@@ -46,15 +45,9 @@ use crate::peer_store::{PeerInfo, PeerStore};
 use crate::runtime::Runtime;
 use crate::types::{ChannelManager, PaymentStore, Router};
 
-#[cfg(not(feature = "uniffi"))]
 type Bolt11Invoice = LdkBolt11Invoice;
-#[cfg(feature = "uniffi")]
-type Bolt11Invoice = Arc<crate::ffi::Bolt11Invoice>;
 
-#[cfg(not(feature = "uniffi"))]
 type Bolt11InvoiceDescription = LdkBolt11InvoiceDescription;
-#[cfg(feature = "uniffi")]
-type Bolt11InvoiceDescription = crate::ffi::Bolt11InvoiceDescription;
 
 /// A payment handler allowing to create and pay [BOLT 11] invoices.
 ///
@@ -62,7 +55,6 @@ type Bolt11InvoiceDescription = crate::ffi::Bolt11InvoiceDescription;
 ///
 /// [BOLT 11]: https://github.com/lightning/bolts/blob/master/11-payment-encoding.md
 /// [`Node::bolt11_payment`]: crate::Node::bolt11_payment
-#[cfg_attr(feature = "uniffi", derive(uniffi::Object))]
 pub struct Bolt11Payment {
     runtime: Arc<Runtime>,
     channel_manager: Arc<ChannelManager>,
@@ -362,7 +354,6 @@ impl Bolt11Payment {
     }
 }
 
-#[cfg_attr(feature = "uniffi", uniffi::export)]
 impl Bolt11Payment {
     /// Send a payment given an invoice.
     ///
@@ -378,7 +369,6 @@ impl Bolt11Payment {
             return Err(Error::NotRunning);
         }
 
-        let invoice = maybe_deref(invoice);
         self.send_internal(
 			invoice,
 			None,
@@ -408,7 +398,6 @@ impl Bolt11Payment {
             return Err(Error::NotRunning);
         }
 
-        let invoice = maybe_deref(invoice);
         if let Some(invoice_amount_msat) = invoice.amount_milli_satoshis() {
             if amount_msat < invoice_amount_msat {
                 log_error!(
@@ -450,7 +439,6 @@ impl Bolt11Payment {
             return Err(Error::NotRunning);
         }
 
-        let invoice = maybe_deref(invoice);
         let invoice_amount_msat = invoice.amount_milli_satoshis().ok_or_else(|| {
             log_error!(
                 self.logger,
@@ -661,10 +649,9 @@ impl Bolt11Payment {
         description: &Bolt11InvoiceDescription,
         expiry_secs: u32,
     ) -> Result<Bolt11Invoice, Error> {
-        let description = maybe_try_convert_enum(description)?;
         let invoice =
             self.receive_inner(Some(amount_msat), &description, expiry_secs, None, None)?;
-        Ok(maybe_wrap(invoice))
+        Ok(invoice)
     }
 
     /// Returns a payable invoice that can be used to request a payment of the amount
@@ -694,7 +681,6 @@ impl Bolt11Payment {
         expiry_secs: u32,
         payment_hash: PaymentHash,
     ) -> Result<Bolt11Invoice, Error> {
-        let description = maybe_try_convert_enum(description)?;
         let invoice = self.receive_inner(
             Some(amount_msat),
             &description,
@@ -702,7 +688,7 @@ impl Bolt11Payment {
             Some(payment_hash),
             None,
         )?;
-        Ok(maybe_wrap(invoice))
+        Ok(invoice)
     }
 
     /// Same as [`receive_for_hash`], but requires the payment's final HTLC to leave at least
@@ -724,7 +710,6 @@ impl Bolt11Payment {
         payment_hash: PaymentHash,
         min_final_cltv_expiry_delta: u16,
     ) -> Result<Bolt11Invoice, Error> {
-        let description = maybe_try_convert_enum(description)?;
         let invoice = self.receive_inner(
             Some(amount_msat),
             &description,
@@ -732,7 +717,7 @@ impl Bolt11Payment {
             Some(payment_hash),
             Some(min_final_cltv_expiry_delta),
         )?;
-        Ok(maybe_wrap(invoice))
+        Ok(invoice)
     }
 
     /// Returns a payable invoice that can be used to request and receive a payment for which the
@@ -744,9 +729,8 @@ impl Bolt11Payment {
         description: &Bolt11InvoiceDescription,
         expiry_secs: u32,
     ) -> Result<Bolt11Invoice, Error> {
-        let description = maybe_try_convert_enum(description)?;
         let invoice = self.receive_inner(None, &description, expiry_secs, None, None)?;
-        Ok(maybe_wrap(invoice))
+        Ok(invoice)
     }
 
     /// Returns a payable invoice that can be used to request a payment for the given payment hash
@@ -775,10 +759,9 @@ impl Bolt11Payment {
         expiry_secs: u32,
         payment_hash: PaymentHash,
     ) -> Result<Bolt11Invoice, Error> {
-        let description = maybe_try_convert_enum(description)?;
         let invoice =
             self.receive_inner(None, &description, expiry_secs, Some(payment_hash), None)?;
-        Ok(maybe_wrap(invoice))
+        Ok(invoice)
     }
 
     /// Returns a payable invoice that can use a just-in-time (JIT) channel to receive a payment of
@@ -804,7 +787,6 @@ impl Bolt11Payment {
         if !*self.is_running.read().expect("lock") {
             return Err(Error::NotRunning);
         }
-        let description = maybe_try_convert_enum(description)?;
         let invoice = self.receive_via_jit_channel_inner(
             Some(amount_msat),
             &description,
@@ -812,7 +794,7 @@ impl Bolt11Payment {
             None,
             None,
         )?;
-        Ok(maybe_wrap(invoice))
+        Ok(invoice)
     }
 
     /// Returns a payable invoice that can use a just-in-time (JIT) channel to receive a payment of
@@ -858,7 +840,6 @@ impl Bolt11Payment {
         if !*self.is_running.read().expect("lock") {
             return Err(Error::NotRunning);
         }
-        let description = maybe_try_convert_enum(description)?;
         let invoice = self.receive_via_jit_channel_inner(
             Some(amount_msat),
             &description,
@@ -866,7 +847,7 @@ impl Bolt11Payment {
             Some(payment_hash),
             None,
         )?;
-        Ok(maybe_wrap(invoice))
+        Ok(invoice)
     }
 
     /// Fetches the offers of the configured [LSPS2]-compliant LSPs to open a just-in-time (JIT)
@@ -912,7 +893,6 @@ impl Bolt11Payment {
         if !*self.is_running.read().expect("lock") {
             return Err(Error::NotRunning);
         }
-        let description = maybe_try_convert_enum(description)?;
         let invoice = self.receive_via_jit_channel_inner(
             Some(amount_msat),
             &description,
@@ -920,7 +900,7 @@ impl Bolt11Payment {
             None,
             Some(offer),
         )?;
-        Ok(maybe_wrap(invoice))
+        Ok(invoice)
     }
 
     /// Returns a payable invoice that can use a just-in-time (JIT) channel to receive a variable
@@ -945,10 +925,9 @@ impl Bolt11Payment {
         if !*self.is_running.read().expect("lock") {
             return Err(Error::NotRunning);
         }
-        let description = maybe_try_convert_enum(description)?;
         let invoice =
             self.receive_via_jit_channel_inner(None, &description, expiry_secs, None, None)?;
-        Ok(maybe_wrap(invoice))
+        Ok(invoice)
     }
 
     /// Returns a payable invoice that can use a just-in-time (JIT) channel to receive a variable
@@ -993,7 +972,6 @@ impl Bolt11Payment {
         if !*self.is_running.read().expect("lock") {
             return Err(Error::NotRunning);
         }
-        let description = maybe_try_convert_enum(description)?;
         let invoice = self.receive_via_jit_channel_inner(
             None,
             &description,
@@ -1001,7 +979,7 @@ impl Bolt11Payment {
             Some(payment_hash),
             None,
         )?;
-        Ok(maybe_wrap(invoice))
+        Ok(invoice)
     }
 
     /// Returns the routing fee, in millisatoshis, of a route that would pay the given invoice now.
@@ -1017,7 +995,6 @@ impl Bolt11Payment {
         invoice: &Bolt11Invoice,
         route_parameters: Option<RouteParametersConfig>,
     ) -> Result<u64, Error> {
-        let invoice = maybe_deref(invoice);
         self.estimate_routing_fee_internal(invoice, None, route_parameters)
     }
 
@@ -1035,7 +1012,6 @@ impl Bolt11Payment {
             return Err(Error::NotRunning);
         }
 
-        let invoice = maybe_deref(invoice);
         if let Some(invoice_amount_msat) = invoice.amount_milli_satoshis() {
             if amount_msat < invoice_amount_msat {
                 log_error!(
@@ -1076,7 +1052,6 @@ impl Bolt11Payment {
             return Err(Error::NotRunning);
         }
 
-        let invoice = maybe_deref(invoice);
         let payment_params = PaymentParameters::from_bolt11_invoice(invoice);
 
         let amount_msat = invoice.amount_milli_satoshis().ok_or_else(|| {
@@ -1126,7 +1101,6 @@ impl Bolt11Payment {
             return Err(Error::NotRunning);
         }
 
-        let invoice = maybe_deref(invoice);
         let payment_params = PaymentParameters::from_bolt11_invoice(invoice);
 
         if let Some(invoice_amount_msat) = invoice.amount_milli_satoshis() {

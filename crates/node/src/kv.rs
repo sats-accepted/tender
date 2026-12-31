@@ -19,7 +19,7 @@ use ldk_node::lightning::util::persist::{
 use ldk_node::lightning_invoice::{Bolt11Invoice, ParseOrSemanticError};
 use ldk_node::lightning_types::payment::PaymentHash;
 use tender_core::amount::Sat;
-use tender_core::fee_rate::{FeeRate, SatPerVbZero};
+use tender_core::fee_rate::{FeeRate, SatPerKvbTooLow, SatPerVbZero};
 use tender_core::network::{Network, NotNetwork};
 use tender_core::onchain_send::NotExactAmount;
 use tender_core::receive::Route;
@@ -44,7 +44,7 @@ pub(crate) const SCHEMA_VERSION_KEY: &str = "schema_version";
 pub(crate) const MIGRATION_KEY: &str = "migration";
 
 pub(crate) const RECORD_VERSION: u8 = 1;
-pub(crate) const SCHEMA_VERSION: u32 = 5;
+pub(crate) const SCHEMA_VERSION: u32 = 6;
 /// The version of an `open_invoices` record whose invoice the wallet bought capacity for.
 pub(crate) const BOUGHT_OPEN_INVOICE_VERSION: u8 = 2;
 /// The version of a `splice_ins` record that this wallet writes; 1 is still read.
@@ -805,9 +805,9 @@ pub(crate) fn decode_splice_in_record(
     let len = bytes.len();
     let sat_per_kwu = u64::from_be_bytes(take(&mut rest, len)?);
     if sat_per_kwu < FeeRate::LDK_FLOOR_SAT_PER_KWU {
-        return Err(RecordDecodeError::FeeRateBelowFloor { sat_per_kwu });
+        return Err(RecordDecodeError::FeeRateBelowLdkFloor { sat_per_kwu });
     }
-    let rate = FeeRate::from_sat_per_kwu(sat_per_kwu);
+    let rate = FeeRate::from_ldk_sat_per_kwu(sat_per_kwu);
     let contribution = take_contribution(&mut rest, len)?;
     let state = match take::<1>(&mut rest, len)? {
         [0] => SpliceInRecordState::Negotiating,
@@ -1035,6 +1035,17 @@ pub(crate) fn decode_send_failure(bytes: &[u8]) -> Result<Reason, RecordDecodeEr
         .map_err(RecordDecodeError::UnknownSendReason)
 }
 
+/// A send record's named fee rate below the minimum of the unit its version holds it in.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum NamedRateTooLow {
+    /// Version 4.
+    #[error(transparent)]
+    SatPerKvb(SatPerKvbTooLow),
+    /// Versions 1 to 3.
+    #[error(transparent)]
+    SatPerVb(SatPerVbZero),
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum RecordDecodeError {
     #[error("record holds bump splice ids without a splice-out attempt")]
@@ -1050,7 +1061,9 @@ pub enum RecordDecodeError {
     #[error("record is empty")]
     Empty,
     #[error("record fee rate {sat_per_kwu} sat/kWu is below LDK's 253 sat/kWu floor")]
-    FeeRateBelowFloor { sat_per_kwu: u64 },
+    FeeRateBelowLdkFloor { sat_per_kwu: u64 },
+    #[error("record fee rate {sat_per_kwu} sat/kWu is below the 25 sat/kWu floor of a send")]
+    FeeRateBelowOnchainFloor { sat_per_kwu: u64 },
     #[error("record holds no valid Bitcoin address")]
     InvalidAddress(#[source] Box<ParseError>),
     #[error("record holds no valid amount on chain")]
@@ -1062,7 +1075,7 @@ pub enum RecordDecodeError {
     #[error("record failure flag {tag} is invalid (expected 0 or 1)")]
     InvalidFailureTag { tag: u8 },
     #[error("record holds no valid fee rate")]
-    InvalidFeeRate(#[source] SatPerVbZero),
+    InvalidFeeRate(#[source] NamedRateTooLow),
     #[error(
         "record latest_direct_bump {latest} is invalid for base {base}, next {next}, and {version_count} version(s)"
     )]
@@ -1805,8 +1818,8 @@ mod tests {
     }
 
     #[test]
-    fn a_store_on_schema_1_2_3_or_4_advances_to_5_keeping_its_records() {
-        for initial in [1_u32, 2, 3, 4] {
+    fn a_store_on_an_older_schema_advances_to_6_keeping_its_records() {
+        for initial in [1_u32, 2, 3, 4, 5] {
             let memory = Arc::new(Memory::default());
             let kv = kv_with(Arc::clone(&memory));
             let hash = PaymentHash([7; 32]);
@@ -1822,7 +1835,7 @@ mod tests {
                     memory
                         .read(PRIMARY, META_SECONDARY, SCHEMA_VERSION_KEY)
                         .unwrap(),
-                    schema(5)
+                    schema(6)
                 );
                 assert_eq!(
                     memory.list(PRIMARY, META_SECONDARY).unwrap(),
@@ -1848,7 +1861,7 @@ mod tests {
     }
 
     #[test]
-    fn a_fresh_store_names_schema_5_in_the_form_a_build_on_4_reads_and_refuses() {
+    fn a_fresh_store_names_schema_6_in_the_form_a_build_on_5_reads_and_refuses() {
         let memory = Arc::new(Memory::default());
         let kv = kv_with(Arc::clone(&memory));
         block_on(init_schema(&kv, Network::Regtest, false)).unwrap();
@@ -1856,7 +1869,7 @@ mod tests {
             memory
                 .read(PRIMARY, META_SECONDARY, SCHEMA_VERSION_KEY)
                 .unwrap(),
-            [&[1, 0, 0, 0, 5], b"regtest".as_slice()].concat()
+            [&[1, 0, 0, 0, 6], b"regtest".as_slice()].concat()
         );
     }
 
@@ -2019,7 +2032,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             block_on(init_schema(&kv, Network::Regtest, true)),
-            Err(KvError::NewerSchema { found: 6, known: 5 })
+            Err(KvError::NewerSchema { found: 7, known: 6 })
         ));
     }
 
@@ -2043,8 +2056,8 @@ mod tests {
             block_on(init_schema(&kv, Network::Regtest, false)),
             Err(KvError::NewerMigration {
                 from: 1,
-                to: 6,
-                known: 5
+                to: 7,
+                known: 6
             })
         ));
 
@@ -2082,8 +2095,8 @@ mod tests {
                 META_SECONDARY,
                 MIGRATION_KEY,
                 MigrationMarker {
-                    from_version: 4,
-                    to_version: 5,
+                    from_version: 5,
+                    to_version: 6,
                 }
                 .encode(),
             )
@@ -2092,9 +2105,9 @@ mod tests {
         assert!(matches!(
             block_on(init_schema(&kv, Network::Regtest, true)),
             Err(KvError::UnexpectedMigration {
-                current: 5,
-                from: 4,
-                to: 5
+                current: 6,
+                from: 5,
+                to: 6
             })
         ));
     }
@@ -2593,7 +2606,7 @@ mod tests {
         below_floor[1..9].copy_from_slice(&252_u64.to_be_bytes());
         assert_eq!(
             decode_splice_in_record(id, &below_floor),
-            Err(RecordDecodeError::FeeRateBelowFloor { sat_per_kwu: 252 })
+            Err(RecordDecodeError::FeeRateBelowLdkFloor { sat_per_kwu: 252 })
         );
 
         let mut bad_contrib_tag = valid_negotiating.clone();

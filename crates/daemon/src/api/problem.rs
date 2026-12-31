@@ -15,7 +15,7 @@ use tender_api::{OnchainPaymentState, PROBLEM_PREFIX, ProblemDetails};
 use tender_core::amount::{Msat, Sat};
 use tender_core::error::ErrorKind;
 use tender_core::fee_limit::MaxRoutingFee;
-use tender_core::fee_rate::{FeeRate, MaxOnchainSendFeeRate, SatPerVb};
+use tender_core::fee_rate::{FeeRate, MaxOnchainSendFeeRate, SatPerKvb};
 use tender_core::network::Network;
 use tender_core::onchain_send::SignedState;
 use tender_core::quote::{PaymentSizes, Refusal};
@@ -163,14 +163,14 @@ pub(super) enum WalletProblem {
     },
     Bolt12Unsupported,
     BumpFeeRateTooLow {
-        fee_rate: SatPerVb,
+        fee_rate: SatPerKvb,
         min: FeeRate,
     },
     BumpInProgress {
         id: OnchainSendId,
     },
     BumpInsufficientFunds {
-        fee_rate: SatPerVb,
+        fee_rate: SatPerKvb,
     },
     BumpRefused,
     ChannelAlreadyClosing,
@@ -192,7 +192,7 @@ pub(super) enum WalletProblem {
     FeeEstimateFailed,
     FeeRateBelowEstimate {
         estimate: FeeRate,
-        named: SatPerVb,
+        named: SatPerKvb,
     },
     FeeRateOverLimit {
         estimate: FeeRate,
@@ -818,20 +818,26 @@ impl WalletProblem {
             }
             Self::AmountOverLimit { limit } => vec![("limit_msat", msat(*limit))],
             Self::BumpFeeRateTooLow { fee_rate, min } => vec![
-                ("fee_rate_sat_per_vb", fee_rate.get().into()),
+                (
+                    "fee_rate_sat_per_vb",
+                    fee_rate.sat_per_vb_ceil().get().into(),
+                ),
                 (
                     "min_fee_rate_sat_per_vb",
                     min.sat_per_vb_ceil().get().into(),
                 ),
             ],
             Self::BumpInsufficientFunds { fee_rate } => {
-                vec![("fee_rate_sat_per_vb", fee_rate.get().into())]
+                vec![(
+                    "fee_rate_sat_per_vb",
+                    fee_rate.sat_per_vb_ceil().get().into(),
+                )]
             }
             Self::ExpiryTooLong { longest_expiry } => {
                 vec![("longest_expiry_secs", longest_expiry.as_secs().into())]
             }
             Self::FeeRateBelowEstimate { estimate, named } => vec![
-                ("fee_rate_sat_per_vb", named.get().into()),
+                ("fee_rate_sat_per_vb", named.sat_per_vb_ceil().get().into()),
                 (
                     "estimate_sat_per_vb",
                     estimate.sat_per_vb_ceil().get().into(),
@@ -3052,7 +3058,7 @@ mod tests {
 
         let below = onchain_problem(
             &OnchainSendReason::Rate(RateRefused::BelowEstimate {
-                named: SatPerVb::new(1).unwrap(),
+                named: SatPerKvb::new(1_000).unwrap(),
                 estimate: FeeRate::from_sat_per_kwu(1_000),
             }),
             ErrorKind::Rule,
@@ -3262,7 +3268,7 @@ mod tests {
         let too_low = bump(
             BumpOnchainReason::FeeRateBelowMinimum {
                 min: FeeRate::from_sat_per_kwu(2_501),
-                rate: SatPerVb::new(5).unwrap(),
+                rate: SatPerKvb::new(5_000).unwrap(),
             },
             ErrorKind::Rule,
         )
@@ -3274,7 +3280,7 @@ mod tests {
 
         let funds = bump(
             BumpOnchainReason::InsufficientFunds {
-                rate: SatPerVb::new(10).unwrap(),
+                rate: SatPerKvb::new(10_000).unwrap(),
             },
             ErrorKind::Rule,
         )
@@ -3347,7 +3353,7 @@ mod tests {
         let bump = |reason| {
             Problem::wallet(bump_onchain_problem(&reason), ErrorKind::Transient, &reason).details()
         };
-        let rate = SatPerVb::new(10).unwrap();
+        let rate = SatPerKvb::new(10_000).unwrap();
         let stop = tender_node::FailStop {
             operation: ldk_node::FailStopOperation::PreparedOnchainTxWrite,
             record: ldk_node::FailStopRecord::Wallet,
@@ -3435,7 +3441,7 @@ mod tests {
                 BumpOnchainReason::Unsettled {
                     source: SettleError::Kv(kv_io()),
                     why: Box::new(BumpOnchainReason::InsufficientFunds {
-                        rate: SatPerVb::new(10).unwrap(),
+                        rate: SatPerKvb::new(10_000).unwrap(),
                     }),
                 },
                 "/problems/record-failed",

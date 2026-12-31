@@ -3006,7 +3006,7 @@ mod tests {
     };
     use tender_core::balance::Balance;
     use tender_core::fee_rate::FeeRate;
-    use tender_core::onchain_send::{Amount as SendAmount, ExactAmount};
+    use tender_core::onchain_send::{Amount as SendAmount, ExactAmount, FeeSelection};
 
     use super::*;
     use crate::activity_store::{CheckpointStepOutcome, EntriesSum};
@@ -3158,7 +3158,7 @@ mod tests {
                 amount: SendAmount::Exact(
                     ExactAmount::try_from(Msat::from(Sat(amount_sats))).unwrap(),
                 ),
-                fee_rate: None,
+                fee: FeeSelection::default(),
             },
             attempt: Attempt {
                 estimate: FeeRate::from_sat_per_kwu(500),

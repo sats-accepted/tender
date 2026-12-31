@@ -14,27 +14,27 @@ use tender_node::{
     CorruptMetaError, CorruptRowError, CreationError, Currency, CursorError, DEFAULT_EXPIRY_SECS,
     DecodeError, DepositConfirmation, Destination, DuplicateSend, EntropyError, ErrorKind,
     EsploraLimits, EsploraSyncConcurrency, EsploraUrl, ExactAmount, FINALIZATION_DEPTH, FailStop,
-    FailStopCause, FailStopOperation, FailStopRecord, FailedBack, FeeRate, Found, HeldCoin,
-    HeldPart, InvalidCursorCause, Invoice, InvoiceCurrency, InvoiceCursor, InvoiceEnd,
-    InvoiceEntry, InvoiceEntryError, InvoiceError, InvoicePage, InvoiceState, InvoicesError,
-    LeftOut, LightningSyncInterval, LnSendActivityStatus, LockReport, LockReportError, LogFilePath,
-    LogLevel, LogSink, LostLockRecord, Lsp, MAX_UNATTRIBUTED_ENTRIES, Malformed,
-    MaxActivityEntries, MaxActivityEntriesTooLow, MaxCloseFeeRate, MaxLiquidityFee,
+    FailStopCause, FailStopOperation, FailStopRecord, FailedBack, FeePriority, FeeRate,
+    FeeSelection, Found, HeldCoin, HeldPart, InvalidCursorCause, Invoice, InvoiceCurrency,
+    InvoiceCursor, InvoiceEnd, InvoiceEntry, InvoiceEntryError, InvoiceError, InvoicePage,
+    InvoiceState, InvoicesError, LeftOut, LightningSyncInterval, LnSendActivityStatus, LockReport,
+    LockReportError, LogFilePath, LogLevel, LogSink, LostLockRecord, Lsp, MAX_UNATTRIBUTED_ENTRIES,
+    Malformed, MaxActivityEntries, MaxActivityEntriesTooLow, MaxCloseFeeRate, MaxLiquidityFee,
     MaxOnchainSendFeeRate, MaxRoutingFee, MaxSpliceInFeeRate, MaxSpliceInFeeShare, Method,
     Mnemonic, Msat, NamedRate, Network, NetworkGraphCapacity, NodeEntropy, NodeError,
     NotExactAmount, NotFailedBack, NotMsat, NotNetwork, NotSendFailure, OnchainActivityStatus,
-    OnchainAmount, OnchainPayee, OnchainPayment, OnchainPreflight, OnchainRefused,
-    OnchainSendActivityStatus, OnchainSendError, OnchainSendFailure, OnchainSendId,
-    OnchainSendReason, OnchainSendSource, OnchainSendState, OnchainSyncInterval, PRUNE_BATCH,
-    PageNext, Paid, ParseInvoiceError, ParseOrSemanticError, ParserContract, PayError, Payable,
-    Payment, PaymentHash, PaymentId, PaymentSizes, PendingPart, Ppm, Priced, PublicKey,
-    QuoteRefusal, RateRefused, Receivable, ReceiveError, RecordDecodeError, Refusal, ResolvedRate,
-    RetrySet, RgsTimeout, RgsUrl, Sat, SatPerVb, ScanError, SendEnd, SendFailure, SendState,
-    Settings, SignedMsat, SignedSend, SignedSplice, SocketAddress, SocketAddressParseError,
-    SpliceInActivityStatus, SpliceInError, SpliceInFailure, StartError, StuckSendAfter,
-    ToSelfDelay, TxPrevoutBudget, UnattributedId, Unlocks, UserSpliceId, VssStoreId,
-    VssStoreIdError, Wallet, WalletEvent, WalletSyncTimes, address_qr, bip39, bitcoin, destination,
-    ldk_network, receive_qr,
+    OnchainAmount, OnchainFeeEstimates, OnchainPayee, OnchainPayment, OnchainPreflight,
+    OnchainRefused, OnchainSendActivityStatus, OnchainSendError, OnchainSendFailure, OnchainSendId,
+    OnchainSendReason, OnchainSendSource, OnchainSendState, OnchainSyncInterval,
+    OnchainTierPreflight, OnchainTierQuote, PRUNE_BATCH, PageNext, Paid, ParseInvoiceError,
+    ParseOrSemanticError, ParserContract, PayError, Payable, Payment, PaymentHash, PaymentId,
+    PaymentSizes, PendingPart, Ppm, Priced, PublicKey, QuoteRefusal, RateRefused, Receivable,
+    ReceiveError, RecordDecodeError, Refusal, ResolvedRate, RetrySet, RgsTimeout, RgsUrl, Sat,
+    SatPerKvb, SatPerVb, ScanError, SendEnd, SendFailure, SendState, Settings, SignedMsat,
+    SignedSend, SignedSplice, SocketAddress, SocketAddressParseError, SpliceInActivityStatus,
+    SpliceInError, SpliceInFailure, StartError, StuckSendAfter, TierQuoteOutcome, ToSelfDelay,
+    TxPrevoutBudget, UnattributedId, Unlocks, UserSpliceId, VssStoreId, VssStoreIdError, Wallet,
+    WalletEvent, WalletSyncTimes, address_qr, bip39, bitcoin, destination, ldk_network, receive_qr,
 };
 
 #[cfg(feature = "storage-vss")]
@@ -219,15 +219,15 @@ async fn send_on_chain(
     id: OnchainSendId,
     to: bitcoin::Address<bitcoin::address::NetworkUnchecked>,
     amount: Option<ExactAmount>,
-    rate: SatPerVb,
+    rate: SatPerKvb,
 ) -> Result<(Option<Sat>, ResolvedRate, Option<SignedSend<bitcoin::Txid>>), OnchainSendReason> {
     let amount = amount.map_or(OnchainAmount::All, OnchainAmount::Exact);
-    let named = NamedRate {
+    let named = FeeSelection::Custom(NamedRate {
         rate,
         below_estimate: false,
-    };
+    });
     let sent = wallet
-        .send_onchain(id, to, amount, Some(named), DuplicateSend::Refuse)
+        .send_onchain(id, to, amount, named, DuplicateSend::Refuse)
         .await;
     let payment: OnchainPayment = match sent.map_err(OnchainSendError::into_reason) {
         Err(
@@ -268,10 +268,10 @@ async fn preflight_on_chain(
     wallet: &Wallet,
     to: bitcoin::Address<bitcoin::address::NetworkUnchecked>,
     amount: OnchainAmount,
-    named: Option<NamedRate>,
+    fee: FeeSelection,
 ) -> Result<(Sat, Sat, FeeRate, ResolvedRate, Option<LeftOut>), ErrorKind> {
     let preflight: OnchainPreflight = wallet
-        .preflight_onchain(to, amount, named, DuplicateSend::Refuse)
+        .preflight_onchain(to, amount, fee, DuplicateSend::Refuse)
         .await
         .map_err(|reason: OnchainSendReason| reason.kind())?;
     let left_out = match preflight.source {
@@ -284,6 +284,54 @@ async fn preflight_on_chain(
         preflight.estimate,
         preflight.rate,
         left_out,
+    ))
+}
+
+type TierParts = (
+    FeePriority,
+    SatPerKvb,
+    bool,
+    Option<(Sat, Sat)>,
+    Option<OnchainRefused<bitcoin::Txid>>,
+);
+
+async fn preflight_tiers_on_chain(
+    wallet: &Wallet,
+    to: bitcoin::Address<bitcoin::address::NetworkUnchecked>,
+    amount: OnchainAmount,
+) -> Result<
+    (
+        bool,
+        bool,
+        MaxOnchainSendFeeRate,
+        OnchainSendSource,
+        [TierParts; 3],
+    ),
+    ErrorKind,
+> {
+    let preflight: OnchainTierPreflight = wallet
+        .preflight_onchain_tiers(to, amount, DuplicateSend::Refuse)
+        .await
+        .map_err(|reason: OnchainSendReason| reason.kind())?;
+    let tiers = preflight.tiers.map(|quote: OnchainTierQuote| {
+        let (available, refused) = match quote.outcome {
+            TierQuoteOutcome::Available { amount, fee } => (Some((amount, fee)), None),
+            TierQuoteOutcome::Refused(refused) => (None, Some(refused)),
+        };
+        (
+            quote.priority,
+            quote.rate,
+            quote.over_limit,
+            available,
+            refused,
+        )
+    });
+    Ok((
+        preflight.all_tiers_equal,
+        preflight.at_minimum,
+        preflight.limit,
+        preflight.source,
+        tiers,
     ))
 }
 
@@ -589,6 +637,8 @@ fn settings_and_public_api_types_are_accessible_from_tender_node_alone() {
     );
     let _ = "invoices.".parse::<InvoiceCursor>().unwrap_err() as CursorError;
     let _ = (send_on_chain, preflight_on_chain, onchain_refusal);
+    let _ = preflight_tiers_on_chain;
+    let _ = Wallet::onchain_fee_estimates as fn(&Wallet) -> OnchainFeeEstimates;
     let _ = Wallet::onchain_fee_estimate as fn(&Wallet) -> SatPerVb;
     assert_eq!(ExactAmount::try_from(Msat(0)), Err(NotExactAmount::Zero));
     let _ = destination as fn(&str, Network, Duration) -> Result<Destination, ScanError>;

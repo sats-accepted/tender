@@ -1167,7 +1167,7 @@ mod tests {
         PaginatedListResponse,
     };
     use tender_core::fee_rate::{FeeRate, MaxSpliceInFeeRate};
-    use tender_core::onchain_send::Amount;
+    use tender_core::onchain_send::{Amount, FeeSelection};
     use tender_core::splice_in::MaxSpliceInFeeShare;
 
     use super::*;
@@ -1841,7 +1841,7 @@ mod tests {
                 .unwrap()
                 .assume_checked(),
             amount: Amount::All,
-            fee_rate: None,
+            fee: FeeSelection::default(),
         };
         let estimate = FeeRate::from_sat_per_kwu(500);
         let user_splice_id = handle.block_on(begin_unasked(kv, SEND, request, estimate));

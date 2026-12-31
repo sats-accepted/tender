@@ -192,7 +192,7 @@ Rejected:
 
   | Secondary namespace | Key | Value | Lifetime |
   |---|---|---|---|
-  | `""` | `schema_version` | Version byte (`1`), schema version integer (`5`), canonical network name | Permanent |
+  | `""` | `schema_version` | Version byte (`1`), schema version integer (`6`), canonical network name | Permanent |
   | `""` | `migration` | Version byte (`1`), `from_version` and `to_version` integers | Present only while migrating |
   | `activity` | `<activity_id>` (`ab_`, `cc_`, `lr_`, `ls_`, `od_`, `os_`, `si_`, or `un_` followed by fixed-width lowercase hex) | Version byte (`1`), 1-byte kind tag (`0..=7`), 8-byte big-endian Unix timestamp (seconds), 1-byte finalised flag (`0` or `1`), and kind-specific big-endian binary payload (1-byte `0`/`1` option/bool tags, 8-byte big-endian UTF-8 lengths) | Folded into `checkpoint` once finalised (or failed for `ls_` sends) beyond cap |
   | `activity_meta` | `checkpoint` | Version byte (`1`), optional 16-byte big-endian signed `opening_balance`, 16-byte big-endian signed `checkpoint_balance`, 8-byte big-endian `checkpoint_count`, 8-byte big-endian `updated_at_secs`, 8-byte big-endian `pending_delete` count followed by each entry's 8-byte big-endian key byte length, `<activity_id>` UTF-8 key, and 16-byte big-endian signed folded delta | Permanent once written |
@@ -201,7 +201,7 @@ Rejected:
   | `open_invoices` | `<payment_hash_hex>` (64 lowercase hex) | Version byte (`2` for an invoice the wallet bought capacity for, else `1`), 8-byte big-endian Unix timestamp (seconds) of expiry deadline (`expires_at + 4 h`, spec 01) | Removed when paid or expired |
   | `sends` | `<payment_hash_hex>` (64 lowercase hex) | Version byte (`1`), latest send failure reason code, written only for a send whose failed record older code wrote (spec 01, Invoices and sends) | Removed on retry |
   | `splice_ins` | `<user_splice_id_hex>` (32 lowercase hex) | Version byte (`1` or `2`, written as `2`), 8-byte big-endian fee rate in sat/kWu (`>= 253`), 1-byte contribution tag (`0` absent, `1` present followed by 8-byte big-endian added satoshis and 8-byte big-endian estimated fee satoshis), 1-byte state tag (`0` negotiating, `1` signed). After `1`, version `1` holds one 32-byte raw txid; version `2` holds a 2-byte big-endian count (`>= 1`), then per candidate, oldest first and each txid once, the 32-byte raw txid and a contribution tag as above (spec 03, Records and restarts) | Removed once locked or failed |
-  | `onchain_payments` | `<id_hex>` (64 lowercase hex) | Version byte (`3`; versions `1` and `2` remain readable on upgrade with empty bump metadata, and `1` with `next_direct_version = 0`), then with every count/amount/rate integer 8-byte big-endian and every option a 1-byte tag (`0` absent, `1` present): the immutable request (address byte length and UTF-8 text; optional amount in msat, absent for `all`; optional named fee rate in sat/vB, followed if present by 1-byte `below_estimate`), the attempt (estimate in sat/kWu, `>= 253`; 1-byte kind: `1` a splice-out followed by its 16-byte big-endian `user_splice_id`, or `2` a direct send followed by its 4-byte big-endian `version`; optional built amount and fee in satoshis), in versions `2` and `3` a 4-byte big-endian `next_direct_version` (when kind is `2`: exactly `version + 1` while no amount is built, else strictly greater than `version`), the number of splice-out attempts that retries replaced and the 16-byte `user_splice_id` of each, oldest first, 1-byte state (`0` negotiating; `1` failed before signing, followed by the UTF-8 reason code; `2` signed, followed by the number of signed versions, at least 1, and each version, those of one funding oldest first (spec 03, Records and restarts): 32-byte raw txid, optional fee in satoshis and rate in sat/kWu, absent if LDK no longer listed the round when it was recorded, and in version `3` the number of `bump_splices` and the 16-byte `user_splice_id` of each, optional 4-byte `pending_direct_bump` (exactly `next_direct_version - 1`), and optional 4-byte `latest_direct_bump`). The attempt's rate is the named one, else the estimate | Permanent (idempotency ledger) |
+  | `onchain_payments` | `<id_hex>` (64 lowercase hex) | Version byte (`4`; versions `1` to `3` remain readable on upgrade, `1` and `2` with empty bump metadata, and `1` with `next_direct_version = 0`), then with every count/amount/rate integer 8-byte big-endian and every option a 1-byte tag (`0` absent, `1` present): the immutable request (address byte length and UTF-8 text; optional amount in msat, absent for `all`; optional named fee rate in sat/kvB, `>= 100`, followed if present by 1-byte `below_estimate` and if absent by a 1-byte priority, `0` low, `1` medium or `2` high; versions `1` to `3` hold the named rate in sat/vB and no priority, so a request without a rate is medium), the attempt (estimate in sat/kWu, `>= 25`; 1-byte kind: `1` a splice-out followed by its 16-byte big-endian `user_splice_id`, or `2` a direct send followed by its 4-byte big-endian `version`; optional built amount and fee in satoshis), from version `2` a 4-byte big-endian `next_direct_version` (when kind is `2`: exactly `version + 1` while no amount is built, else strictly greater than `version`), the number of splice-out attempts that retries replaced and the 16-byte `user_splice_id` of each, oldest first, 1-byte state (`0` negotiating; `1` failed before signing, followed by the UTF-8 reason code; `2` signed, followed by the number of signed versions, at least 1, and each version, those of one funding oldest first (spec 03, Records and restarts): 32-byte raw txid, optional fee in satoshis and rate in sat/kWu (`>= 25`), absent if LDK no longer listed the round when it was recorded, and from version `3` the number of `bump_splices` and the 16-byte `user_splice_id` of each, optional 4-byte `pending_direct_bump` (exactly `next_direct_version - 1`), and optional 4-byte `latest_direct_bump`). The attempt's rate is the named one, else the estimate, which is that of the request's priority; with a named rate the estimate is the medium one | Permanent (idempotency ledger) |
 
 - At start, under exclusive store ownership and before `Node::start`, startup
   reads `tender / "" / migration` and `tender / "" / schema_version`:
@@ -230,7 +230,7 @@ Rejected:
       `MissingInitializedState` (spec 05) catches wiped VSS keys on an
       initialised store earlier;
     - otherwise the store is genuinely fresh: write `tender / "" /
-      schema_version` (`5`, `network`).
+      schema_version` (`6`, `network`).
 - A wallet record is undecodable if it has version byte `0`, malformed bytes,
   trailing bytes, or a version byte greater than known. Reading that resource
   answers `500` naming the record and version. A collection read carries that
@@ -278,6 +278,12 @@ Rejected:
   existing record and writes only `schema_version`. Both new namespaces start
   empty with `opening_balance` unset, so the first settled snapshot records the
   baseline.
+- Schema 6 adds version `4` `onchain_payments` records, whose request holds a
+  priority or a rate in sat/kvB, and whose rates may be as low as 25 sat/kWu,
+  as may LDK Node's `prepared_onchain_txs`. A build on schema 5 cannot decode a
+  version `4` record and passes over it, acknowledging events without updating
+  it. Existing records are read as before, so the step from 5 to 6 changes none
+  and writes only `schema_version`.
 - A change to the format of an `onchain_payments` record moves `schema_version`
   too, for the same reason: an older build passes over a record it cannot read,
   and acknowledges that send's events without recording them. A new failure

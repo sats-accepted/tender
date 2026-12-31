@@ -61,7 +61,7 @@ pub use invoices::{
     InvalidCursorCause, Invoice, InvoiceEntry, InvoiceEntryError, InvoiceError, InvoicePage,
     InvoiceState, InvoicesError, PageNext, RecordError, RepairError,
 };
-pub use kv::{KvError, KvOperation, RecordDecodeError, WipeEvidence};
+pub use kv::{KvError, KvOperation, NamedRateTooLow, RecordDecodeError, WipeEvidence};
 use kv::{KvStore, SharedStore};
 pub use ldk_node::bitcoin::secp256k1::PublicKey;
 use ldk_node::config::{
@@ -116,7 +116,7 @@ use splice_in::{SpliceInConfig, SpliceInEvent, SpliceInStoreError};
 pub use splice_in::{SpliceInError, SpliceInFailure};
 pub use splice_out::{
     BumpOnchainError, BumpOnchainReason, DuplicateSend, OnchainPreflight, OnchainSendError,
-    OnchainSendReason, OnchainSendSource,
+    OnchainSendReason, OnchainSendSource, OnchainTierPreflight, OnchainTierQuote, TierQuoteOutcome,
 };
 pub use status::{GraphSize, StatusError, SyncTimes, WalletStatus};
 pub use store_mode::{StoreBackend, StoreModeError, StoreModeParseError, StoreModeState};
@@ -135,14 +135,15 @@ pub use tender_core::cursor::{ActivityCursor, CursorError, InvoiceCursor};
 pub use tender_core::error::ErrorKind;
 pub use tender_core::fee_limit::{MaxLiquidityFee, MaxRoutingFee};
 pub use tender_core::fee_rate::{
-    FeeRate, MaxCloseFeeRate, MaxOnchainSendFeeRate, MaxSpliceInFeeRate, NotSatPerVb, ResolvedRate,
-    SatPerVb, SatPerVbZero,
+    FeePriority, FeeRate, MaxCloseFeeRate, MaxOnchainSendFeeRate, MaxSpliceInFeeRate,
+    NotFeePriority, NotSatPerKvb, NotSatPerVb, OnchainFeeEstimates, ResolvedRate, SatPerKvb,
+    SatPerKvbTooLow, SatPerVb, SatPerVbZero,
 };
 pub use tender_core::invoice::{DEFAULT_EXPIRY_SECS, Paid, address_qr, receive_qr};
 pub use tender_core::network::{Network, NotNetwork};
 pub use tender_core::onchain_send::{
-    Amount as OnchainAmount, Cost, ExactAmount, LeftOut, NamedRate, NotExactAmount, RateRefused,
-    Refused as OnchainRefused, SignedSend, SignedState, Version,
+    Amount as OnchainAmount, Cost, ExactAmount, FeeSelection, LeftOut, NamedRate, NotExactAmount,
+    RateRefused, Refused as OnchainRefused, SignedSend, SignedState, Version,
 };
 pub use tender_core::outgoing::StuckSendAfter;
 pub use tender_core::quote::{PaymentSizes, Refusal as QuoteRefusal};
@@ -3029,7 +3030,8 @@ mod tests {
             let id = OnchainSendId([7; 32]);
             let amount = OnchainAmount::Exact(Msat(50_000_000).try_into().unwrap());
             let send = |to: &str| {
-                wallet.send_onchain(id, to.parse().unwrap(), amount, None, DuplicateSend::Refuse)
+                let fee = FeeSelection::default();
+                wallet.send_onchain(id, to.parse().unwrap(), amount, fee, DuplicateSend::Refuse)
             };
             let refused = send("bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080").await;
             let refused = refused.unwrap_err();
@@ -3859,7 +3861,7 @@ mod tests {
     #[test]
     fn a_start_on_a_schema_1_store_interrupts_an_unsigned_send_and_passes_over_an_unreadable_one() {
         use tender_core::fee_rate::FeeRate;
-        use tender_core::onchain_send::Amount;
+        use tender_core::onchain_send::{Amount, FeeSelection};
 
         use crate::onchain_sends::tests::begin_unasked;
         use crate::onchain_sends::{
@@ -3886,7 +3888,7 @@ mod tests {
                 .unwrap()
                 .assume_checked(),
             amount: Amount::All,
-            fee_rate: None,
+            fee: FeeSelection::default(),
         };
         let estimate = FeeRate::from_sat_per_kwu(500);
         let memory = Arc::new(Memory::default());
@@ -3935,7 +3937,7 @@ mod tests {
             read(kv::ONCHAIN_PAYMENTS_SECONDARY, &unreadable.to_string()),
             [0]
         );
-        assert_eq!(read(kv::META_SECONDARY, kv::SCHEMA_VERSION_KEY), schema(5));
+        assert_eq!(read(kv::META_SECONDARY, kv::SCHEMA_VERSION_KEY), schema(6));
     }
 
     #[test]

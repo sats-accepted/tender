@@ -13,8 +13,10 @@ use tender_api::{
 };
 use tender_core::amount::{Msat, Sat};
 use tender_core::error::ErrorKind;
-use tender_core::fee_rate::SatPerVb;
-use tender_core::onchain_send::{Amount, ExactAmount, NamedRate, NotExactAmount, SignedState};
+use tender_core::fee_rate::{SatPerKvb, SatPerVb};
+use tender_core::onchain_send::{
+    Amount, ExactAmount, FeeSelection, NamedRate, NotExactAmount, SignedState,
+};
 use tender_node::bitcoin::Address;
 use tender_node::bitcoin::address::NetworkUnchecked;
 use tender_node::{
@@ -47,7 +49,7 @@ struct ParsedSend {
     address: Address<NetworkUnchecked>,
     amount: Amount,
     duplicate: DuplicateSend,
-    fee_rate: Option<NamedRate>,
+    fee: FeeSelection,
 }
 
 /// The fields a send's body and its preflight's share.
@@ -146,20 +148,20 @@ fn parse_send(request: &SendFields<'_>) -> Result<ParsedSend, Problem> {
             }
         },
     };
-    let fee_rate = match (request.fee_rate_sat_per_vb, request.below_estimate) {
+    let fee = match (request.fee_rate_sat_per_vb, request.below_estimate) {
         (None, true) => {
             return Err(Problem::http_because(
                 HttpProblem::MalformedBody,
                 &MalformedOnchainPayment::BelowEstimateWithoutRate,
             ));
         }
-        (None, false) => None,
+        (None, false) => FeeSelection::default(),
         (Some(sat_per_vb), below_estimate) => {
             let rate = SatPerVb::new(sat_per_vb).map_err(|error| {
                 Problem::wallet(WalletProblem::FeeRateTooLow, ErrorKind::Rule, &error)
             })?;
-            Some(NamedRate {
-                rate,
+            FeeSelection::Custom(NamedRate {
+                rate: SatPerKvb::from_sat_per_vb(rate),
                 below_estimate,
             })
         }
@@ -173,7 +175,7 @@ fn parse_send(request: &SendFields<'_>) -> Result<ParsedSend, Problem> {
         address,
         amount,
         duplicate,
-        fee_rate,
+        fee,
     })
 }
 
@@ -190,7 +192,7 @@ fn onchain_preflight_wire(preflight: &OnchainPreflight) -> OnchainPaymentPreflig
         source,
         amount_msat: msat(preflight.amount),
         fee_msat: msat(preflight.fee),
-        fee_rate_sat_per_vb: preflight.rate.sat_per_vb().get(),
+        fee_rate_sat_per_vb: preflight.rate.sat_per_vb_ceil().get(),
         estimate_sat_per_vb: preflight.estimate.sat_per_vb_ceil().get(),
         left_out: (left_out != (Sat(0), Sat(0))).then(|| LeftOutCoins {
             locked_msat: msat(left_out.0),
@@ -204,7 +206,7 @@ fn onchain_payment_wire(payment: &OnchainPayment) -> OnchainPaymentResource {
         Amount::All => payment.built_amount.map(|sat| MsatString(Msat::from(sat))),
         Amount::Exact(exact) => Some(MsatString(Msat::from(exact.sat()))),
     };
-    let base_rate = payment.rate.sat_per_vb().get();
+    let base_rate = payment.rate.sat_per_vb_ceil().get();
     let (fee_rate_sat_per_vb, state, txid, fee_msat, confirmations, failure) = match payment.state {
         OnchainSendState::Failed(reason) => (
             base_rate,
@@ -322,12 +324,12 @@ pub(super) async fn create(
                 address,
                 amount,
                 duplicate,
-                fee_rate,
+                fee,
             },
     } = parse_request(&request)?;
     let (attempt, payment) = served
         .wallet
-        .send_onchain(id, address, amount, fee_rate, duplicate)
+        .send_onchain(id, address, amount, fee, duplicate)
         .await?;
     Ok(created(id, attempt, &payment))
 }
@@ -355,17 +357,18 @@ pub(super) async fn preflight(
         address,
         amount,
         duplicate,
-        fee_rate,
+        fee,
     } = parse_send(&(&request).into())?;
     let preflight = served
         .wallet
-        .preflight_onchain(address, amount, fee_rate, duplicate)
+        .preflight_onchain(address, amount, fee, duplicate)
         .await?;
     Ok(Json(onchain_preflight_wire(&preflight)))
 }
 
-fn parse_bump_request(request: BumpOnchainPayment) -> Result<SatPerVb, Problem> {
+fn parse_bump_request(request: BumpOnchainPayment) -> Result<SatPerKvb, Problem> {
     SatPerVb::new(request.fee_rate_sat_per_vb)
+        .map(SatPerKvb::from_sat_per_vb)
         .map_err(|error| Problem::wallet(WalletProblem::FeeRateTooLow, ErrorKind::Rule, &error))
 }
 
@@ -541,9 +544,9 @@ mod tests {
         .unwrap();
         assert_eq!(parsed.send.duplicate, DuplicateSend::Allow);
         assert_eq!(
-            parsed.send.fee_rate,
-            Some(NamedRate {
-                rate: SatPerVb::new(1).unwrap(),
+            parsed.send.fee,
+            FeeSelection::Custom(NamedRate {
+                rate: SatPerKvb::new(1_000).unwrap(),
                 below_estimate: true,
             })
         );
@@ -577,7 +580,7 @@ mod tests {
     #[test]
     fn onchain_payment_wire_maps_every_state_and_fee_rate_rule() {
         let txid = Txid::from_byte_array([0xcd; 32]);
-        let named_one = ResolvedRate::Named(SatPerVb::new(1).unwrap());
+        let named_one = ResolvedRate::Named(SatPerKvb::new(1_000).unwrap());
 
         let negotiating = payment(named_one, OnchainSendState::Negotiating);
         assert_eq!(negotiating["state"], "negotiating");
@@ -596,7 +599,7 @@ mod tests {
                     txid,
                     cost: Some(Cost {
                         fee: Sat(700),
-                        rate: FeeRate::from_sat_per_kwu(253),
+                        rate: FeeRate::from_sat_per_kwu(250),
                     }),
                 },
             }),
@@ -713,7 +716,7 @@ mod tests {
                 amount: Sat(50_000),
                 estimate: FeeRate::from_sat_per_kwu(501),
                 fee: Sat(321),
-                rate: ResolvedRate::Named(SatPerVb::new(5).unwrap()),
+                rate: ResolvedRate::Named(SatPerKvb::new(5_000).unwrap()),
                 source,
             }))
             .unwrap()
@@ -852,7 +855,7 @@ mod tests {
                     fee_rate_sat_per_vb: rate,
                 })
                 .ok(),
-                Some(SatPerVb::new(rate).unwrap())
+                Some(SatPerKvb::new(rate * 1_000).unwrap())
             );
         }
     }

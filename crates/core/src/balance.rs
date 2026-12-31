@@ -242,7 +242,7 @@ fn push_below_fee_partition<Tx, Ch, Ph>(
     if !left_out.is_empty() {
         pending.push(PendingPart::BelowFee {
             amount: sum_sats(&left_out),
-            rate: resolved.sat_per_vb(),
+            rate: resolved.sat_per_vb_ceil(),
         });
     }
     kept
@@ -276,7 +276,7 @@ fn push_confirmed_parts<Tx, Ch, Ph>(
         Decision::Hold(Hold::BelowFee { rate }) => {
             pending.push(PendingPart::BelowFee {
                 amount: sum_sats(confirmed),
-                rate: rate.sat_per_vb(),
+                rate: rate.sat_per_vb_ceil(),
             });
         }
         Decision::Hold(Hold::FeeOverLimit { estimate, limit }) => {
@@ -404,7 +404,7 @@ mod tests {
 
     use super::*;
     use crate::closing::{Claim, Listing};
-    use crate::fee_rate::FeeRate;
+    use crate::fee_rate::{FeeRate, SatPerKvb};
     use crate::outgoing::{Htlc, HtlcState, SendStatus};
     use crate::splice_in::DUST_LIMIT;
 
@@ -609,15 +609,16 @@ mod tests {
             }]
         );
 
+        // A named 1 sat/vB is 250 sat/kWu, under the estimate's floor, so one input costs 68 sat.
         let named_one = compute_balance(BalanceSnapshot {
-            confirmed: vec![Sat(69)],
-            bid: Bid::Named(SatPerVb::new(1).unwrap()),
+            confirmed: vec![Sat(68)],
+            bid: Bid::Named(SatPerKvb::new(1_000).unwrap()),
             ..empty_snapshot()
         });
         assert_eq!(
             named_one.pending,
             vec![PendingPart::BelowFee {
-                amount: Msat(69_000),
+                amount: Msat(68_000),
                 rate: SatPerVb::new(1).unwrap(),
             }]
         );

@@ -440,6 +440,7 @@ mod tests {
 
     use super::*;
     use crate::balance::{BalanceSnapshot, PendingPart, compute_balance};
+    use crate::fee_rate::SatPerKvb;
 
     fn coin(id: u32, sats: u64) -> Coin<u32> {
         Coin {
@@ -626,7 +627,7 @@ mod tests {
         );
         assert_eq!(
             held.to_string(),
-            "every confirmed coin is at most its input fee at 2 sat/vB"
+            "every confirmed coin is at most its input fee at 1.012 sat/vB"
         );
     }
 
@@ -834,7 +835,8 @@ mod tests {
         let sat_vb = prop_oneof![3 => 1..=100_u64, 1 => 1..=u64::MAX]
             .prop_map(|v| SatPerVb::new(v).unwrap());
         let limit = sat_vb.clone().prop_map(MaxSpliceInFeeRate);
-        (proptest::option::of(sat_vb), rate, limit)
+        let named = sat_vb.prop_map(SatPerKvb::from_sat_per_vb);
+        (proptest::option::of(named), rate, limit)
             .prop_map(|(named, estimate, limit)| Bid::resolve(named, estimate, limit))
     }
 

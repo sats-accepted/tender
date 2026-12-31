@@ -25,9 +25,11 @@ use ldk_node::{
 };
 use tender_core::activity::UserSpliceId as BumpId;
 use tender_core::amount::{Msat, Sat};
-use tender_core::fee_rate::{FeeRate, MaxOnchainSendFeeRate, ResolvedRate, SatPerVb};
+use tender_core::fee_rate::{
+    FeePriority, FeeRate, MaxOnchainSendFeeRate, ResolvedRate, SatPerKvb, SatPerVb,
+};
 use tender_core::onchain_send::{
-    self, Amount, Cost, NamedRate, Observation, SignedSend, SignedState, Version,
+    self, Amount, Cost, FeeSelection, NamedRate, Observation, SignedSend, SignedState, Version,
 };
 use tokio::runtime::Handle;
 use tokio::sync::{OwnedMutexGuard, mpsc};
@@ -36,8 +38,8 @@ use tokio::task::JoinError;
 use crate::activity::{self, OnchainSendFinalization, OnchainSendWriteMode};
 use crate::activity_store::{ActivityStore, ActivityStoreError};
 use crate::kv::{
-    KvError, KvOperation, KvStore, ONCHAIN_PAYMENTS_SECONDARY, PRIMARY, RecordDecodeError, kv_io,
-    parse_payment_hash_key, read_error,
+    KvError, KvOperation, KvStore, NamedRateTooLow, ONCHAIN_PAYMENTS_SECONDARY, PRIMARY,
+    RecordDecodeError, kv_io, parse_payment_hash_key, read_error,
 };
 use crate::pay::Attempt as SendAttempt;
 use crate::slot::Starting;
@@ -54,7 +56,7 @@ pub use tender_core::onchain_send::OnchainSendId;
 pub(crate) struct Request {
     pub(crate) address: Address,
     pub(crate) amount: Amount,
-    pub(crate) fee_rate: Option<NamedRate>,
+    pub(crate) fee: FeeSelection,
 }
 
 /// How an attempt at a send on chain is executed.
@@ -67,7 +69,7 @@ pub(crate) enum AttemptKind {
 /// One try at a request, on record before LDK is asked for its splice or prepared transaction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Attempt {
-    /// LDK's estimate when the attempt was made.
+    /// The estimate the attempt was made against, as [`FeeSelection::estimate`] picks it.
     pub(crate) estimate: FeeRate,
     pub(crate) kind: AttemptKind,
     /// `None` until LDK has built the transaction.
@@ -996,7 +998,8 @@ pub struct OnchainPayment {
     /// What arrives at the address once recorded or listed by LDK; `None` before then or if lost
     /// before signing.
     pub built_amount: Option<Sat>,
-    /// LDK's estimate when the latest attempt was made.
+    /// The estimate the latest attempt was made against: its priority's, or for a named rate the
+    /// medium one.
     pub estimate: FeeRate,
     /// What the latest attempt bid.
     pub rate: ResolvedRate,
@@ -1068,11 +1071,10 @@ fn splices_live_ended(splices: &Splices, accepted: &[UserSpliceId], reported: &[
 impl OnchainSend {
     /// The rate the attempt bid (spec 03, Fee rate).
     fn rate(&self) -> ResolvedRate {
-        self.request
-            .fee_rate
-            .map_or(ResolvedRate::Estimate(self.attempt.estimate), |named| {
-                ResolvedRate::Named(named.rate)
-            })
+        match self.request.fee {
+            FeeSelection::Custom(named) => ResolvedRate::Named(named.rate),
+            FeeSelection::Priority(_) => ResolvedRate::Estimate(self.attempt.estimate),
+        }
     }
 
     /// Whether this send is a retry of an earlier splice-out or direct attempt under the same id.
@@ -1557,6 +1559,7 @@ pub enum OnchainSendTag {
     BelowEstimate,
     Built,
     Cost,
+    FeePriority,
     FeeRate,
     LatestDirectBump,
     PendingDirectBump,
@@ -1571,6 +1574,7 @@ impl fmt::Display for OnchainSendTag {
             Self::BelowEstimate => "below-estimate",
             Self::Built => "built splice",
             Self::Cost => "version cost",
+            Self::FeePriority => "fee priority",
             Self::FeeRate => "fee rate",
             Self::LatestDirectBump => "latest direct bump",
             Self::PendingDirectBump => "pending direct bump",
@@ -1579,9 +1583,17 @@ impl fmt::Display for OnchainSendTag {
     }
 }
 
-pub(crate) const ONCHAIN_SEND_RECORD_VERSION: u8 = 3;
+pub(crate) const ONCHAIN_SEND_RECORD_VERSION: u8 = 4;
 const SPLICE_OUT: u8 = 1;
 const DIRECT: u8 = 2;
+
+const fn priority_tag(priority: FeePriority) -> u8 {
+    match priority {
+        FeePriority::High => 2,
+        FeePriority::Low => 0,
+        FeePriority::Medium => 1,
+    }
+}
 
 fn encode_optional<const N: usize>(out: &mut Vec<u8>, fields: Option<[u64; N]>) {
     match fields {
@@ -1629,9 +1641,12 @@ fn encode(send: &OnchainSend) -> Vec<u8> {
             Amount::Exact(exact) => Some([Msat::from(exact.sat()).0]),
         },
     );
-    encode_optional(&mut out, request.fee_rate.map(|named| [named.rate.get()]));
-    if let Some(named) = request.fee_rate {
-        out.push(u8::from(named.below_estimate));
+    match request.fee {
+        FeeSelection::Custom(named) => {
+            encode_optional(&mut out, Some([named.rate.get()]));
+            out.push(u8::from(named.below_estimate));
+        }
+        FeeSelection::Priority(priority) => out.extend_from_slice(&[0, priority_tag(priority)]),
     }
     out.extend_from_slice(&attempt.estimate.sat_per_kwu().to_be_bytes());
     match attempt.kind {
@@ -1767,13 +1782,50 @@ impl<'a> Reader<'a> {
 }
 
 fn fee_rate(sat_per_kwu: u64) -> Result<FeeRate, RecordDecodeError> {
-    if sat_per_kwu < FeeRate::LDK_FLOOR_SAT_PER_KWU {
-        return Err(RecordDecodeError::FeeRateBelowFloor { sat_per_kwu });
+    if sat_per_kwu < FeeRate::MIN_ONCHAIN_SAT_PER_KWU {
+        return Err(RecordDecodeError::FeeRateBelowOnchainFloor { sat_per_kwu });
     }
     Ok(FeeRate::from_sat_per_kwu(sat_per_kwu))
 }
 
-fn decode_request(reader: &mut Reader<'_>) -> Result<Request, RecordDecodeError> {
+/// The rate a request names, in sat/kvB from version 4 and whole sat/vB before.
+fn decode_named_rate(rate: u64, version: u8) -> Result<SatPerKvb, NamedRateTooLow> {
+    if version >= 4 {
+        SatPerKvb::new(rate).map_err(NamedRateTooLow::SatPerKvb)
+    } else {
+        SatPerVb::new(rate)
+            .map(SatPerKvb::from_sat_per_vb)
+            .map_err(NamedRateTooLow::SatPerVb)
+    }
+}
+
+/// Versions 1 to 3 hold no priority: a request that named no rate bid what is now the medium one.
+fn decode_fee(reader: &mut Reader<'_>, version: u8) -> Result<FeeSelection, RecordDecodeError> {
+    let named = reader.optional(OnchainSendTag::FeeRate)?;
+    if let Some([rate]) = named {
+        return Ok(FeeSelection::Custom(NamedRate {
+            rate: decode_named_rate(rate, version).map_err(RecordDecodeError::InvalidFeeRate)?,
+            below_estimate: reader.flag(OnchainSendTag::BelowEstimate)?,
+        }));
+    }
+    if version < 4 {
+        return Ok(FeeSelection::default());
+    }
+    let priority = match reader.array()? {
+        [0] => FeePriority::Low,
+        [1] => FeePriority::Medium,
+        [2] => FeePriority::High,
+        [tag] => {
+            return Err(RecordDecodeError::InvalidOnchainSendTag {
+                field: OnchainSendTag::FeePriority,
+                tag,
+            });
+        }
+    };
+    Ok(FeeSelection::Priority(priority))
+}
+
+fn decode_request(reader: &mut Reader<'_>, version: u8) -> Result<Request, RecordDecodeError> {
     // A length past `usize` is past the record's end too.
     let address_len = usize::try_from(reader.u64()?).unwrap_or(usize::MAX);
     let address = reader
@@ -1791,19 +1843,10 @@ fn decode_request(reader: &mut Reader<'_>) -> Result<Request, RecordDecodeError>
                     .map(Amount::Exact)
                     .map_err(RecordDecodeError::InvalidAmount)
             })?;
-    let fee_rate = reader
-        .optional(OnchainSendTag::FeeRate)?
-        .map(|[sat_per_vb]: [u64; 1]| {
-            Ok(NamedRate {
-                rate: SatPerVb::new(sat_per_vb).map_err(RecordDecodeError::InvalidFeeRate)?,
-                below_estimate: reader.flag(OnchainSendTag::BelowEstimate)?,
-            })
-        })
-        .transpose()?;
     Ok(Request {
         address,
         amount,
-        fee_rate,
+        fee: decode_fee(reader, version)?,
     })
 }
 
@@ -1894,7 +1937,7 @@ fn decode(bytes: &[u8]) -> Result<OnchainSend, RecordDecodeError> {
         rest,
         len: bytes.len(),
     };
-    let request = decode_request(&mut reader)?;
+    let request = decode_request(&mut reader, found)?;
     let attempt = decode_attempt(&mut reader, found)?;
     let next_direct_version = if found >= 2 { reader.u32()? } else { 0 };
     // An unbuilt attempt is the latest to take a version; bumps take later ones once it is built.
@@ -3741,6 +3784,8 @@ pub(crate) mod tests {
     };
     use tokio::runtime::Handle;
 
+    use tender_core::fee_rate::{SatPerKvbTooLow, SatPerVbZero};
+
     use super::OnchainSendState as Shown;
     use super::*;
     use crate::activity_store::{SettledReconcileResult, SettledReconcileSnapshot};
@@ -3774,13 +3819,13 @@ pub(crate) mod tests {
         Request {
             address: address("bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080"),
             amount: Amount::Exact(Msat(50_000_000).try_into().unwrap()),
-            fee_rate: None,
+            fee: FeeSelection::default(),
         }
     }
 
     fn named(sat_per_vb: u64, below_estimate: bool) -> NamedRate {
         NamedRate {
-            rate: SatPerVb::new(sat_per_vb).unwrap(),
+            rate: SatPerKvb::new(sat_per_vb * 1_000).unwrap(),
             below_estimate,
         }
     }
@@ -4346,8 +4391,8 @@ pub(crate) mod tests {
     #[test]
     fn a_record_has_the_layout_of_spec_04() {
         let address = request().address.to_string();
-        let mut head_v3 = vec![ONCHAIN_SEND_RECORD_VERSION, 0, 0, 0, 0, 0, 0, 0, 44];
-        head_v3.extend_from_slice(address.as_bytes());
+        let mut head_v4 = vec![ONCHAIN_SEND_RECORD_VERSION, 0, 0, 0, 0, 0, 0, 0, 44];
+        head_v4.extend_from_slice(address.as_bytes());
         let mut head_v1 = vec![1, 0, 0, 0, 0, 0, 0, 0, 44];
         head_v1.extend_from_slice(address.as_bytes());
         let mut splice = vec![0, 0, 0, 0, 0, 0, 1, 0xf4, 1];
@@ -4361,9 +4406,9 @@ pub(crate) mod tests {
             },
             ..send(Recorded::Failed(OnchainSendFailure::Interrupted))
         };
-        let expected_v3 = [
-            &head_v3[..],
-            &[0, 0],
+        let expected_v4 = [
+            &head_v4[..],
+            &[0, 0, 1],
             &splice,
             &[0],
             &0_u32.to_be_bytes(),
@@ -4372,7 +4417,7 @@ pub(crate) mod tests {
             b"interrupted",
         ]
         .concat();
-        assert_eq!(encode(&bare), expected_v3);
+        assert_eq!(encode(&bare), expected_v4);
         // A v1 record on disk decodes cleanly as splice-out with `next_direct_version = 0`.
         let v1_bare = [
             &head_v1[..],
@@ -4388,9 +4433,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_signed_record_has_the_v3_layout_and_decodes_v1_and_v2() {
+    fn a_signed_record_has_the_v4_layout_and_decodes_v1_to_v3() {
         let address = request().address.to_string();
-        let mut head_v3 = vec![ONCHAIN_SEND_RECORD_VERSION, 0, 0, 0, 0, 0, 0, 0, 44];
+        let mut head_v4 = vec![ONCHAIN_SEND_RECORD_VERSION, 0, 0, 0, 0, 0, 0, 0, 44];
+        head_v4.extend_from_slice(address.as_bytes());
+        let mut head_v3 = vec![3, 0, 0, 0, 0, 0, 0, 0, 44];
         head_v3.extend_from_slice(address.as_bytes());
         let mut head_v2 = vec![2, 0, 0, 0, 0, 0, 0, 0, 44];
         head_v2.extend_from_slice(address.as_bytes());
@@ -4402,7 +4449,7 @@ pub(crate) mod tests {
 
         let full = OnchainSend {
             request: Request {
-                fee_rate: Some(named(3, true)),
+                fee: FeeSelection::Custom(named(3, true)),
                 ..request()
             },
             next_direct_version: 2,
@@ -4410,9 +4457,9 @@ pub(crate) mod tests {
             ..send_built(versions(&[7]))
         };
         let expected = [
-            &head_v3[..],
+            &head_v4[..],
             &[1, 0, 0, 0, 0, 2, 0xfa, 0xf0, 0x80],
-            &[1, 0, 0, 0, 0, 0, 0, 0, 3, 1],
+            &[1, 0, 0, 0, 0, 0, 0, 0x0b, 0xb8, 1],
             &splice,
             &[1, 0, 0, 0, 0, 0, 0, 0xc3, 0x50],
             &[0, 0, 0, 0, 0, 0, 0x02, 0xbc],
@@ -4429,6 +4476,13 @@ pub(crate) mod tests {
         ]
         .concat();
         assert_eq!(encode(&full), expected);
+        assert_eq!(decode(&expected), Ok(full.clone()));
+        // Version 3 differs only in its named rate, in whole sat/vB.
+        let mut v3_full = expected.clone();
+        v3_full[..head_v3.len()].copy_from_slice(&head_v3);
+        let rate = head_v3.len() + 9;
+        v3_full[rate..rate + 9].copy_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 3]);
+        assert_eq!(decode(&v3_full), Ok(full.clone()));
         let v2_full = [
             &head_v2[..],
             &[1, 0, 0, 0, 0, 2, 0xfa, 0xf0, 0x80],
@@ -4471,10 +4525,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_direct_record_has_the_v2_layout_of_spec_04() {
+    fn a_direct_record_has_the_layout_of_spec_04() {
         let address = request().address.to_string();
-        let mut head_v3 = vec![ONCHAIN_SEND_RECORD_VERSION, 0, 0, 0, 0, 0, 0, 0, 44];
-        head_v3.extend_from_slice(address.as_bytes());
+        let mut head_v4 = vec![ONCHAIN_SEND_RECORD_VERSION, 0, 0, 0, 0, 0, 0, 0, 44];
+        head_v4.extend_from_slice(address.as_bytes());
         let direct = OnchainSend {
             request: Request {
                 amount: Amount::All,
@@ -4486,8 +4540,8 @@ pub(crate) mod tests {
             recorded: Recorded::Negotiating,
         };
         let expected_direct = [
-            &head_v3[..],
-            &[0, 0],
+            &head_v4[..],
+            &[0, 0, 1],
             &[0, 0, 0, 0, 0, 0, 1, 0xf4, 2],
             &0_u32.to_be_bytes(),
             &[0],
@@ -4502,11 +4556,12 @@ pub(crate) mod tests {
 
     #[test]
     fn a_record_with_a_value_no_send_has_is_undecodable() {
-        // Offsets in the v3 record of 'all' at no named rate, after the version, the length and the
-        // address of 44 characters.
+        // Offsets in the v4 record of 'all' at the medium priority, after the version, the length
+        // and the address of 44 characters.
         const AMOUNT: usize = 53;
         const FEE_RATE: usize = AMOUNT + 1;
-        const ESTIMATE: usize = FEE_RATE + 1;
+        const PRIORITY: usize = FEE_RATE + 1;
+        const ESTIMATE: usize = PRIORITY + 1;
         const ATTEMPT: usize = ESTIMATE + 8;
         const BUILT: usize = ATTEMPT + 17;
         const NEXT_DIRECT: usize = BUILT + 1;
@@ -4528,6 +4583,7 @@ pub(crate) mod tests {
         for (at, tag, field) in [
             (AMOUNT, 2, OnchainSendTag::Amount),
             (FEE_RATE, 2, OnchainSendTag::FeeRate),
+            (PRIORITY, 3, OnchainSendTag::FeePriority),
             (ATTEMPT, 0, OnchainSendTag::Attempt),
             (ATTEMPT, 3, OnchainSendTag::Attempt),
             (BUILT, 2, OnchainSendTag::Built),
@@ -4547,9 +4603,11 @@ pub(crate) mod tests {
                 })
             );
         }
+        let mut below = good.clone();
+        below[ESTIMATE..ESTIMATE + 8].copy_from_slice(&24_u64.to_be_bytes());
         assert_eq!(
-            bad_tag(ESTIMATE + 6, 0),
-            Err(RecordDecodeError::FeeRateBelowFloor { sat_per_kwu: 0xf4 })
+            decode(&below),
+            Err(RecordDecodeError::FeeRateBelowOnchainFloor { sat_per_kwu: 24 })
         );
         assert!(matches!(
             bad_tag(9, b'x'),
@@ -4563,17 +4621,6 @@ pub(crate) mod tests {
             with(AMOUNT, &[1, 0, 0, 0, 0, 0, 0, 0, 1]),
             Err(RecordDecodeError::InvalidAmount(_))
         ));
-        assert!(matches!(
-            with(FEE_RATE, &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
-            Err(RecordDecodeError::InvalidFeeRate(_))
-        ));
-        assert_eq!(
-            with(FEE_RATE, &[1, 0, 0, 0, 0, 0, 0, 0, 1, 2]),
-            Err(RecordDecodeError::InvalidOnchainSendTag {
-                field: OnchainSendTag::BelowEstimate,
-                tag: 2
-            })
-        );
         assert_eq!(
             with(STATE, &[2, 0, 0, 0, 0, 0, 0, 0, 0]),
             Err(RecordDecodeError::NoSignedVersion)
@@ -4590,8 +4637,47 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_named_rate_below_the_minimum_of_its_versions_unit_is_undecodable() {
+        let all = OnchainSend {
+            request: Request {
+                amount: Amount::All,
+                ..request()
+            },
+            ..send(Recorded::Negotiating)
+        };
+        let good = encode(&all);
+        // The flag and priority of 'all' follow the version, the address and the amount; a named
+        // rate replaces both.
+        let fee = 1 + 8 + 44 + 1;
+        let named_rate = |version: u8, inserted: &[u8]| {
+            let mut bytes = [&good[..fee], inserted, &good[fee + 2..]].concat();
+            bytes[0] = version;
+            decode(&bytes)
+        };
+        assert_eq!(
+            named_rate(4, &[1, 0, 0, 0, 0, 0, 0, 0, 99, 0]),
+            Err(RecordDecodeError::InvalidFeeRate(
+                NamedRateTooLow::SatPerKvb(SatPerKvbTooLow)
+            ))
+        );
+        assert_eq!(
+            named_rate(3, &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            Err(RecordDecodeError::InvalidFeeRate(
+                NamedRateTooLow::SatPerVb(SatPerVbZero)
+            ))
+        );
+        assert_eq!(
+            named_rate(4, &[1, 0, 0, 0, 0, 0, 0, 0, 100, 2]),
+            Err(RecordDecodeError::InvalidOnchainSendTag {
+                field: OnchainSendTag::BelowEstimate,
+                tag: 2
+            })
+        );
+    }
+
+    #[test]
     fn a_v2_record_refuses_invalid_direct_version_and_v1_refuses_direct_tag() {
-        const ATTEMPT: usize = 53 + 1 + 1 + 8;
+        const ATTEMPT: usize = 53 + 1 + 1 + 1 + 8;
         let all = OnchainSend {
             request: Request {
                 amount: Amount::All,
@@ -4601,7 +4687,9 @@ pub(crate) mod tests {
         };
         let mut v1_direct = encode(&all);
         v1_direct[0] = 1;
-        v1_direct[ATTEMPT] = DIRECT;
+        // Version 1 holds no priority byte.
+        v1_direct.remove(53 + 1 + 1);
+        v1_direct[ATTEMPT - 1] = DIRECT;
         assert_eq!(
             decode(&v1_direct),
             Err(RecordDecodeError::InvalidOnchainSendTag {
@@ -4692,6 +4780,82 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_v4_record_round_trips_each_priority_and_a_named_rate_of_100_sat_per_kvb() {
+        let least = FeeSelection::Custom(NamedRate {
+            rate: SatPerKvb::MIN,
+            below_estimate: true,
+        });
+        for fee in [
+            least,
+            FeeSelection::Priority(FeePriority::High),
+            FeeSelection::Priority(FeePriority::Low),
+            FeeSelection::Priority(FeePriority::Medium),
+        ] {
+            let send = OnchainSend {
+                request: Request { fee, ..request() },
+                attempt: Attempt {
+                    estimate: FeeRate::from_sat_per_kwu(25),
+                    ..attempt(FIRST)
+                },
+                ..send(Recorded::Negotiating)
+            };
+            assert_eq!(decode(&encode(&send)), Ok(send), "{fee:?}");
+        }
+    }
+
+    #[test]
+    fn a_v3_record_at_ldks_floor_reads_as_1_012_sat_per_vb() {
+        let unnamed = OnchainSend {
+            attempt: Attempt {
+                estimate: FeeRate::from_sat_per_kwu(253),
+                ..attempt(FIRST)
+            },
+            ..send(Recorded::Negotiating)
+        };
+        // The request's flag is followed by no priority before version 4.
+        let mut v3 = encode(&unnamed);
+        v3[0] = 3;
+        let fee = 1 + 8 + 44 + 9;
+        assert_eq!(v3.remove(fee + 1), 1);
+        let read = decode(&v3).unwrap();
+        assert_eq!(read, unnamed);
+        assert_eq!(read.rate().to_string(), "1.012 sat/vB");
+
+        // A named 1 sat/vB was bid at 253 sat/kWu: the request keeps the name, the cost the bid.
+        let named_one = OnchainSend {
+            request: Request {
+                fee: FeeSelection::Custom(named(1, false)),
+                ..request()
+            },
+            ..unnamed
+        };
+        assert_eq!(named_one.rate().to_string(), "1 sat/vB");
+        assert_eq!(
+            named_one.attempt.estimate.sat_per_kvb().to_string(),
+            "1.012 sat/vB"
+        );
+    }
+
+    #[test]
+    fn a_retry_at_another_priority_is_another_request() {
+        let (memory, kv) = store();
+        let low = OnchainSend {
+            request: Request {
+                fee: FeeSelection::Priority(FeePriority::Low),
+                ..request()
+            },
+            ..send(Recorded::Negotiating)
+        };
+        put(&memory, ID, encode(&low));
+        let ldk = Ldk::with_pending(&[FIRST]);
+        assert_eq!(
+            begin(&kv, &ldk, request()).unwrap_err(),
+            Existing::OtherRequest(payment(&low, &ldk))
+        );
+        assert_eq!(read(&kv, ID), low);
+    }
+
+    #[test]
     fn an_attempt_bids_the_named_rate_and_otherwise_the_estimate() {
         let estimate = send(Recorded::Negotiating);
         assert_eq!(
@@ -4700,14 +4864,14 @@ pub(crate) mod tests {
         );
         let named_rate = OnchainSend {
             request: Request {
-                fee_rate: Some(named(1, true)),
+                fee: FeeSelection::Custom(named(1, true)),
                 ..request()
             },
             ..estimate
         };
         assert_eq!(
             named_rate.rate(),
-            ResolvedRate::Named(SatPerVb::new(1).unwrap())
+            ResolvedRate::Named(SatPerKvb::new(1_000).unwrap())
         );
     }
 
@@ -4752,7 +4916,7 @@ pub(crate) mod tests {
         assert_eq!(read(&kv, ID), expected);
 
         let other = Request {
-            fee_rate: Some(named(2, false)),
+            fee: FeeSelection::Custom(named(2, false)),
             ..request()
         };
         assert!(matches!(
@@ -4785,11 +4949,11 @@ pub(crate) mod tests {
                 ..request()
             },
             Request {
-                fee_rate: Some(named(2, false)),
+                fee: FeeSelection::Custom(named(2, false)),
                 ..request()
             },
             Request {
-                fee_rate: Some(named(2, true)),
+                fee: FeeSelection::Custom(named(2, true)),
                 ..request()
             },
         ];
@@ -6980,13 +7144,22 @@ pub(crate) mod tests {
                 Amount::Exact(Msat(sats * 1_000).try_into().unwrap())
             })
         });
-        let fee_rate = proptest::option::of(
-            (1..=u64::MAX, any::<bool>()).prop_map(|(rate, below)| named(rate, below)),
-        );
-        (any_address(), amount, fee_rate).prop_map(|(address, amount, fee_rate)| Request {
+        let custom = (100..=u64::MAX, any::<bool>()).prop_map(|(rate, below_estimate)| {
+            FeeSelection::Custom(NamedRate {
+                rate: SatPerKvb::new(rate).unwrap(),
+                below_estimate,
+            })
+        });
+        let fee = prop_oneof![
+            custom,
+            Just(FeeSelection::Priority(FeePriority::High)),
+            Just(FeeSelection::Priority(FeePriority::Low)),
+            Just(FeeSelection::Priority(FeePriority::Medium)),
+        ];
+        (any_address(), amount, fee).prop_map(|(address, amount, fee)| Request {
             address,
             amount,
-            fee_rate,
+            fee,
         })
     }
 
@@ -7599,7 +7772,7 @@ pub(crate) mod tests {
                 Move::Requests(outcome) => self.request(outcome, request()),
                 Move::RequestsOther => {
                     let other = Request {
-                        fee_rate: Some(named(3, false)),
+                        fee: FeeSelection::Custom(named(3, false)),
                         ..request()
                     };
                     self.request(Outcome::Taken, other);
@@ -9017,6 +9190,20 @@ pub(crate) mod tests {
         }
     }
 
+    /// The request's fee as versions 1 to 3 hold it.
+    fn encode_fee_in_sat_per_vb(out: &mut Vec<u8>, fee: FeeSelection) {
+        match fee {
+            FeeSelection::Custom(named) => {
+                encode_optional(out, Some([named.rate.sat_per_vb_ceil().get()]));
+                out.push(u8::from(named.below_estimate));
+            }
+            FeeSelection::Priority(priority) => {
+                assert_eq!(priority, FeePriority::Medium);
+                out.push(0);
+            }
+        }
+    }
+
     fn v1_bytes_of(send: &OnchainSend) -> Vec<u8> {
         let AttemptKind::SpliceOut(uid) = send.attempt.kind else {
             panic!("v1 only encodes splice-out");
@@ -9032,13 +9219,7 @@ pub(crate) mod tests {
                 Amount::Exact(exact) => Some([Msat::from(exact.sat()).0]),
             },
         );
-        encode_optional(
-            &mut out,
-            send.request.fee_rate.map(|named| [named.rate.get()]),
-        );
-        if let Some(named) = send.request.fee_rate {
-            out.push(u8::from(named.below_estimate));
-        }
+        encode_fee_in_sat_per_vb(&mut out, send.request.fee);
         out.extend_from_slice(&send.attempt.estimate.sat_per_kwu().to_be_bytes());
         out.push(SPLICE_OUT);
         out.extend_from_slice(&uid.0.to_be_bytes());
@@ -9070,6 +9251,15 @@ pub(crate) mod tests {
     fn v2_bytes_of(send: &OnchainSend) -> Vec<u8> {
         let mut bytes = encode(send);
         bytes[0] = 2;
+        // The request's fee follows the version, the address and the amount.
+        let amount = if send.request.amount == Amount::All {
+            1
+        } else {
+            9
+        };
+        let fee = 1 + 8 + send.request.address.to_string().len() + amount;
+        assert_eq!(send.request.fee, FeeSelection::default());
+        assert_eq!(bytes.remove(fee + 1), 1);
         if let Recorded::Signed(_) = &send.recorded {
             // Strip v3 tail: bump_splices count (8) + pending Option<u32> (1) + latest Option<u32> (1).
             bytes.truncate(bytes.len() - 10);

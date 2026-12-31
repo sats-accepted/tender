@@ -7,7 +7,9 @@ use std::num::NonZeroU32;
 use bitcoin::Address;
 
 use crate::amount::{Msat, Sat};
-use crate::fee_rate::{Bid, FeeRate, MaxOnchainSendFeeRate, ResolvedRate, SatPerVb};
+use crate::fee_rate::{
+    FeePriority, FeeRate, MaxOnchainSendFeeRate, OnchainFeeEstimates, ResolvedRate, SatPerKvb,
+};
 use crate::receive::UnlockedSplice;
 
 /// A send on chain, by the 32 bytes its client chose.
@@ -24,48 +26,81 @@ impl fmt::Display for OnchainSendId {
 /// A fee rate the send's request names.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NamedRate {
-    pub rate: SatPerVb,
+    pub rate: SatPerKvb,
     /// Whether the request allows `rate` to be under the estimate.
     pub below_estimate: bool,
+}
+
+/// How a send's request sets its fee rate.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FeeSelection {
+    Custom(NamedRate),
+    Priority(FeePriority),
+}
+
+impl Default for FeeSelection {
+    fn default() -> Self {
+        Self::Priority(FeePriority::Medium)
+    }
+}
+
+impl FeeSelection {
+    /// The estimate the selection is taken against: its tier's, or for a named rate the medium.
+    pub const fn estimate(self, estimates: OnchainFeeEstimates) -> SatPerKvb {
+        match self {
+            Self::Custom(_) => estimates.medium,
+            Self::Priority(priority) => estimates.rate(priority),
+        }
+    }
 }
 
 /// Why a send has no fee rate to bid.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum RateRefused {
     /// The request names `named`, under `estimate`, without allowing it.
-    #[error("{named} is below the estimate of {}", .estimate.sat_per_vb_ceil())]
-    BelowEstimate { named: SatPerVb, estimate: FeeRate },
-    /// The request names no rate, and the estimate is over the wallet's limit.
-    #[error("the estimate of {} is over the limit of {limit}", .estimate.sat_per_vb_ceil())]
+    #[error("{named} is below the estimate of {}", .estimate.sat_per_kvb())]
+    BelowEstimate { named: SatPerKvb, estimate: FeeRate },
+    /// The request names no rate, and its tier's estimate is over the wallet's limit.
+    #[error("the estimate of {} is over the limit of {limit}", .estimate.sat_per_kvb())]
     OverLimit {
         estimate: FeeRate,
         limit: MaxOnchainSendFeeRate,
     },
 }
 
-/// The rate a send bids: the one it names, with no limit check, else the estimate.
+/// The rate a send bids: the one it names, with no limit check, else its tier's estimate.
 ///
 /// # Errors
 ///
-/// The named rate is below the estimate without allowing it, or none is named and the estimate is
-/// over `limit`.
+/// The named rate is below the medium estimate without allowing it, or none is named and the
+/// tier's estimate is over `limit`.
 pub fn rate(
-    named: Option<NamedRate>,
-    estimate: FeeRate,
+    selection: FeeSelection,
+    estimates: OnchainFeeEstimates,
     limit: MaxOnchainSendFeeRate,
 ) -> Result<ResolvedRate, RateRefused> {
-    if let Some(NamedRate {
-        rate: named,
-        below_estimate: false,
-    }) = named
-        && FeeRate::from(named) < estimate
-    {
-        return Err(RateRefused::BelowEstimate { named, estimate });
-    }
-    match Bid::resolve(named.map(|named| named.rate), estimate, limit) {
-        Bid::Estimate(rate) => Ok(ResolvedRate::Estimate(rate)),
-        Bid::Named(rate) => Ok(ResolvedRate::Named(rate)),
-        Bid::OverLimit { estimate, limit } => Err(RateRefused::OverLimit { estimate, limit }),
+    let estimate = FeeRate::from(selection.estimate(estimates));
+    match selection {
+        FeeSelection::Custom(NamedRate {
+            rate,
+            below_estimate,
+        }) => {
+            if !below_estimate && FeeRate::from(rate) < estimate {
+                Err(RateRefused::BelowEstimate {
+                    named: rate,
+                    estimate,
+                })
+            } else {
+                Ok(ResolvedRate::Named(rate))
+            }
+        }
+        FeeSelection::Priority(_) => {
+            if estimate > FeeRate::from(limit) {
+                Err(RateRefused::OverLimit { estimate, limit })
+            } else {
+                Ok(ResolvedRate::Estimate(estimate))
+            }
+        }
     }
 }
 
@@ -483,7 +518,7 @@ pub fn state<Tx: Copy + Eq>(versions: &[(Version<Tx>, Observation<Tx>)]) -> Opti
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 #[error("bump fee rate {rate} exceeds u32 sat/kWu")]
 pub struct BumpRateTooHigh {
-    pub rate: SatPerVb,
+    pub rate: SatPerKvb,
 }
 
 /// Converts a bump fee rate to [`FeeRate`] if its sat/kWu fits in `u32`.
@@ -491,7 +526,7 @@ pub struct BumpRateTooHigh {
 /// # Errors
 ///
 /// Returns [`BumpRateTooHigh`] when `FeeRate::from(rate).sat_per_kwu()` does not fit in `u32`.
-pub fn check_bump_rate(rate: SatPerVb) -> Result<FeeRate, BumpRateTooHigh> {
+pub fn check_bump_rate(rate: SatPerKvb) -> Result<FeeRate, BumpRateTooHigh> {
     let fee_rate = FeeRate::from(rate);
     if u32::try_from(fee_rate.sat_per_kwu()).is_err() {
         return Err(BumpRateTooHigh { rate });
@@ -562,6 +597,7 @@ mod tests {
 
     use super::*;
     use crate::balance::SignedSplice;
+    use crate::fee_rate::SatPerVb;
 
     /// The least a P2WPKH output can carry, at Bitcoin Core's default dust relay fee.
     const P2WPKH_DUST: u64 = 294;
@@ -577,8 +613,27 @@ mod tests {
         SatPerVb::new(value).unwrap()
     }
 
+    fn kvb(value: u64) -> SatPerKvb {
+        SatPerKvb::new(value).unwrap()
+    }
+
     fn at(value: u64) -> ResolvedRate {
-        ResolvedRate::Named(sat_vb(value))
+        ResolvedRate::Named(kvb(value * 1_000))
+    }
+
+    fn estimates(low: u64, medium: u64, high: u64) -> OnchainFeeEstimates {
+        OnchainFeeEstimates {
+            low: kvb(low),
+            medium: kvb(medium),
+            high: kvb(high),
+        }
+    }
+
+    fn custom(rate: u64, below_estimate: bool) -> FeeSelection {
+        FeeSelection::Custom(NamedRate {
+            rate: kvb(rate),
+            below_estimate,
+        })
     }
 
     fn exactly(sats: u64) -> Amount {
@@ -630,57 +685,62 @@ mod tests {
     }
 
     #[test]
-    fn a_named_rate_at_or_over_the_estimate_is_bid_with_no_limit_check() {
+    fn a_named_rate_at_or_over_the_medium_estimate_is_bid_with_no_limit_check() {
         let limit = MaxOnchainSendFeeRate(sat_vb(1));
-        let estimate = FeeRate::from_sat_per_kwu(500);
-        for named in [2, 3, 1_000] {
-            let named = NamedRate {
-                rate: sat_vb(named),
-                below_estimate: false,
-            };
+        let tiers = estimates(100, 2_000, 9_000);
+        for named in [2_000, 2_001, 1_000_000] {
             assert_eq!(
-                rate(Some(named), estimate, limit),
-                Ok(ResolvedRate::Named(named.rate))
+                rate(custom(named, false), tiers, limit),
+                Ok(ResolvedRate::Named(kvb(named)))
             );
         }
     }
 
     #[test]
-    fn a_named_rate_under_the_estimate_is_refused_unless_the_request_allows_it() {
-        let estimate = FeeRate::from_sat_per_kwu(501);
-        let named = |below_estimate| {
-            Some(NamedRate {
-                rate: sat_vb(2),
-                below_estimate,
-            })
-        };
+    fn a_named_rate_under_the_medium_estimate_is_refused_unless_the_request_allows_it() {
+        let tiers = estimates(100, 2_004, 9_000);
         let refused = RateRefused::BelowEstimate {
-            named: sat_vb(2),
-            estimate,
+            named: kvb(2_000),
+            estimate: FeeRate::from_sat_per_kwu(501),
         };
         let limit = MaxOnchainSendFeeRate::default();
-        assert_eq!(rate(named(false), estimate, limit), Err(refused));
+        assert_eq!(rate(custom(2_000, false), tiers, limit), Err(refused));
         assert_eq!(
             refused.to_string(),
-            "2 sat/vB is below the estimate of 3 sat/vB"
+            "2 sat/vB is below the estimate of 2.004 sat/vB"
         );
-        assert_eq!(rate(named(true), estimate, limit), Ok(at(2)));
+        assert_eq!(rate(custom(2_000, true), tiers, limit), Ok(at(2)));
     }
 
     #[test]
-    fn a_send_that_names_no_rate_is_refused_once_the_estimate_is_over_the_limit() {
+    fn a_priority_bids_its_tiers_estimate_up_to_the_limit() {
         let limit = MaxOnchainSendFeeRate::default();
-        let within = FeeRate::from_sat_per_kwu(3_750);
+        let tiers = estimates(100, 15_000, 15_004);
+        for (priority, kwu) in [(FeePriority::Low, 25), (FeePriority::Medium, 3_750)] {
+            assert_eq!(
+                rate(FeeSelection::Priority(priority), tiers, limit),
+                Ok(ResolvedRate::Estimate(FeeRate::from_sat_per_kwu(kwu)))
+            );
+        }
+        let refused = RateRefused::OverLimit {
+            estimate: FeeRate::from_sat_per_kwu(3_751),
+            limit,
+        };
         assert_eq!(
-            rate(None, within, limit),
-            Ok(ResolvedRate::Estimate(within))
+            rate(FeeSelection::Priority(FeePriority::High), tiers, limit),
+            Err(refused)
         );
-        let estimate = FeeRate::from_sat_per_kwu(3_751);
-        let refused = RateRefused::OverLimit { estimate, limit };
-        assert_eq!(rate(None, estimate, limit), Err(refused));
         assert_eq!(
             refused.to_string(),
-            "the estimate of 16 sat/vB is over the limit of 15 sat/vB"
+            "the estimate of 15.004 sat/vB is over the limit of 15 sat/vB"
+        );
+    }
+
+    #[test]
+    fn a_send_that_selects_nothing_bids_the_medium_tier() {
+        assert_eq!(
+            FeeSelection::default(),
+            FeeSelection::Priority(FeePriority::Medium)
         );
     }
 
@@ -1002,8 +1062,24 @@ mod tests {
         prop_oneof![3 => 1..=200_u64, 1 => 1..=u64::MAX].prop_map(sat_vb)
     }
 
-    fn any_estimate() -> impl Strategy<Value = FeeRate> {
-        prop_oneof![3 => 0..=50_000_u64, 1 => any::<u64>()].prop_map(FeeRate::from_sat_per_kwu)
+    fn any_sat_per_kvb() -> impl Strategy<Value = SatPerKvb> {
+        prop_oneof![3 => 100..=200_000_u64, 1 => 100..=u64::MAX].prop_map(kvb)
+    }
+
+    fn any_estimates() -> impl Strategy<Value = OnchainFeeEstimates> {
+        [any_sat_per_kvb(), any_sat_per_kvb(), any_sat_per_kvb()].prop_map(|mut rates| {
+            rates.sort();
+            let [low, medium, high] = rates;
+            OnchainFeeEstimates { low, medium, high }
+        })
+    }
+
+    fn any_priority() -> impl Strategy<Value = FeePriority> {
+        prop_oneof![
+            Just(FeePriority::High),
+            Just(FeePriority::Low),
+            Just(FeePriority::Medium)
+        ]
     }
 
     fn any_unspent() -> impl Strategy<Value = Unspent> {
@@ -1046,11 +1122,13 @@ mod tests {
 
     proptest! {
         #[test]
-        fn a_rate_the_wallet_chooses_is_never_over_the_limit(
-            estimate in any_estimate(),
+        fn a_rate_the_wallet_chooses_is_its_tiers_and_never_over_the_limit(
+            priority in any_priority(),
+            tiers in any_estimates(),
             limit in any_sat_per_vb().prop_map(MaxOnchainSendFeeRate),
         ) {
-            match rate(None, estimate, limit) {
+            let estimate = FeeRate::from(tiers.rate(priority));
+            match rate(FeeSelection::Priority(priority), tiers, limit) {
                 Ok(chosen) => {
                     prop_assert_eq!(chosen, ResolvedRate::Estimate(estimate));
                     prop_assert!(chosen.fee_rate() <= FeeRate::from(limit));
@@ -1064,22 +1142,21 @@ mod tests {
 
         #[test]
         fn a_named_rate_is_bid_as_given_or_refused_and_the_estimate_as_shown_never_is(
-            named in any_sat_per_vb(),
+            named in any_sat_per_kvb(),
             below_estimate: bool,
-            estimate in any_estimate(),
+            tiers in any_estimates(),
             limit in any_sat_per_vb().prop_map(MaxOnchainSendFeeRate),
         ) {
-            let naming = |rate| Some(NamedRate { rate, below_estimate });
+            let naming = |rate| FeeSelection::Custom(NamedRate { rate, below_estimate });
+            let estimate = FeeRate::from(tiers.medium);
             let expected = if !below_estimate && FeeRate::from(named) < estimate {
                 Err(RateRefused::BelowEstimate { named, estimate })
             } else {
                 Ok(ResolvedRate::Named(named))
             };
-            prop_assert_eq!(rate(naming(named), estimate, limit), expected);
-            // Past this, converting back to sat/kWu saturates.
-            prop_assume!(estimate.sat_per_kwu() <= u64::MAX - 250);
-            let shown = estimate.sat_per_vb_ceil();
-            prop_assert_eq!(rate(naming(shown), estimate, limit), Ok(ResolvedRate::Named(shown)));
+            prop_assert_eq!(rate(naming(named), tiers, limit), expected);
+            let shown = estimate.sat_per_kvb();
+            prop_assert_eq!(rate(naming(shown), tiers, limit), Ok(ResolvedRate::Named(shown)));
         }
 
         #[test]
@@ -1190,27 +1267,18 @@ mod tests {
 
     #[test]
     fn check_bump_rate_accepts_u32_kwu_and_refuses_overflow() {
-        let max_vb = u64::from(u32::MAX) / FeeRate::SAT_PER_KWU_PER_SAT_PER_VB;
+        let most = u64::from(u32::MAX) * 4;
+        assert_eq!(check_bump_rate(kvb(100)), Ok(FeeRate::from_sat_per_kwu(25)));
         assert_eq!(
-            check_bump_rate(sat_vb(1)),
-            Ok(FeeRate::from_sat_per_kwu(253))
+            check_bump_rate(kvb(most)),
+            Ok(FeeRate::from_sat_per_kwu(u64::from(u32::MAX)))
         );
-        assert_eq!(
-            check_bump_rate(sat_vb(max_vb)),
-            Ok(FeeRate::from_sat_per_kwu(max_vb * 250))
-        );
-        assert_eq!(
-            check_bump_rate(sat_vb(max_vb + 1)),
-            Err(BumpRateTooHigh {
-                rate: sat_vb(max_vb + 1),
-            })
-        );
-        assert_eq!(
-            check_bump_rate(sat_vb(u64::MAX)),
-            Err(BumpRateTooHigh {
-                rate: sat_vb(u64::MAX),
-            })
-        );
+        for over in [most + 1, u64::MAX] {
+            assert_eq!(
+                check_bump_rate(kvb(over)),
+                Err(BumpRateTooHigh { rate: kvb(over) })
+            );
+        }
     }
 
     #[test]

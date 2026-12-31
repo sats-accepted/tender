@@ -183,8 +183,8 @@ state transitions and error semantics.
     output and its fee at that rate (`422`);
   - the resolved fee rate is over the limit (`422`, with the estimate and the
     limit);
-  - a named rate is below 1 sat/vB, or below the estimate without
-    `below_estimate` (`422`, with the estimate);
+  - a named rate is below 0.1 sat/vB (100 sat/kvB), or below the medium
+    estimate without `below_estimate` (`422`, with the estimate);
   - the address is not of the wallet's network, or the amount is not a whole
     number of satoshis (`422`);
   - the channel is offline, opening or closing, or with no channel listed a
@@ -217,6 +217,13 @@ state transitions and error semantics.
   - It reserves nothing. The send decides again from the balance, the coins and
     the estimate it finds, and can pay a different fee, move a different `all`
     or be refused. With no rate named it stays within the limit.
+  - All three priorities can be previewed at once
+    (`Wallet::preflight_onchain_tiers`), from one read of the funds and the
+    estimates. Each gives its rate, whether that rate is over the limit, and
+    what would arrive and the fee, or why that rate cannot pay. A rate over the
+    limit is still priced, so a surface can show what it would cost. The
+    preview also says whether the three rates are equal, and whether none is
+    above 0.1 sat/vB.
 - A send is in one of five states (`OnchainPaymentState` in `crates/api`):
   - `negotiating`: being negotiated with the LSP, or waiting for a round that
     nothing shows was sent and nothing rules out;
@@ -254,7 +261,11 @@ state transitions and error semantics.
     state if broadcast was skipped because the send already resolved).
 
   The rate must be one the replacement can carry: above the transaction's own
-  rate and enough for the replacement rules (External evidence). Anything less
+  rate and enough for the replacement rules (External evidence). A splice-out's
+  replacement needs at least 27 sat/kWu (about 0.11 sat/vB) more than the last
+  round, or 25/24 of it plus 2 sat/kWu if that is higher. A direct send's needs at least
+  250 sat/kWu (1 sat/vB) more, which is BDK's fixed increment (External
+  evidence). Anything less
   is `422` (`/problems/bump-fee-rate-too-low`, with `fee_rate_sat_per_vb` and
   `min_fee_rate_sat_per_vb`). Insufficient channel or on-chain funds is `422`
   (`/problems/bump-insufficient-funds`, with `fee_rate_sat_per_vb`). A bump
@@ -271,15 +282,27 @@ state transitions and error semantics.
 
 - Two numbers set an on-chain fee: the rate the wallet bids, and the limit on
   that bid when the wallet chooses it.
-- The wallet bids LDK's funding-fee estimate, which targets confirmation
-  within 12 blocks (External evidence). A send may name its own rate instead.
+- A splice-in bids LDK's funding-fee estimate, which targets confirmation
+  within 12 blocks (External evidence).
+- A send bids the estimate of one of three priorities, or names its own rate:
+
+  | Priority | Confirmation target |
+  |---|---|
+  | low | 144 blocks, about a day |
+  | medium, the default | 6 blocks, about an hour |
+  | high | 1 block, about 10 minutes |
+
+  The estimates are unadjusted, never cross (low is at most medium, medium at
+  most high), and can go as low as 0.1 sat/vB.
 - A rate the send names is used as given, with no limit check, as long as it
-  is at least 1 sat/vB. LDK carries a splice's rate in 32 bits of sat/kWu
-  (External evidence), so at a higher one, from 17,179,870 sat/vB, the most a
-  send can pay is zero. One below the estimate is `422`, naming the estimate,
-  unless the request also sets `below_estimate`. Such a send can hold the
-  channel's splice slot, and with it receives that need new inbound, until it
-  confirms.
+  is at least 0.1 sat/vB, the default minimum relay fee rate of Bitcoin Core
+  (External evidence). It has a resolution of 0.001 sat/vB (1 sat/kvB), and is
+  bid rounded up to whole sat/kWu. LDK carries a splice's rate in 32 bits of
+  sat/kWu (External evidence), so from about 17,179,870 sat/vB the most a send
+  can pay is zero. One below the medium estimate is `422`, naming the
+  estimate, unless the request also sets `below_estimate`. Such a send can hold
+  the channel's splice slot, and with it receives that need new inbound, until
+  it confirms.
 - A rate the wallet chooses is checked against the limit:
   - a send over the limit is refused, naming the estimate and the limit;
   - a splice-in over the limit is held and reported, naming both, and decided
@@ -288,7 +311,8 @@ state transitions and error semantics.
   00, Fee limits):
   - a splice-in's defaults to 25 sat/vB, and the daemon's
     `--max-splice-in-fee-rate-sat-per-vb` overrides it;
-  - a send's, when it names no rate, defaults to 15 sat/vB, and the daemon's
+  - a send's, when it names no rate, applies to every priority, defaults to
+    15 sat/vB, and the daemon's
     `--max-onchain-send-fee-rate-sat-per-vb` overrides it.
 
   They are split because the two differ in who is waiting. A splice-in runs
@@ -311,19 +335,24 @@ state transitions and error semantics.
   `--max-onchain-fee-rate-sat-per-vb` or
   `TENDER_MAX_ONCHAIN_FEE_RATE_SAT_PER_VB` is set, naming both replacements.
   Ignoring it would raise a tighter limit to the defaults without a word.
-- A rate on a surface is whole sat/vB. The core holds it as sat/kWu
-  (1 sat/vB = 250 sat/kWu), and raises it to LDK's floor of 253 sat/kWu
-  (External evidence). When displayed on a surface, a rate the user named and
-  the limit show exactly as given (a named 1 sat/vB stays 1 even though the
-  core raised it to 253 sat/kWu), while an estimate converted from sat/kWu
-  rounds up (`ceil`), so a shown estimate is never below what would be paid
-  and `fee_over_limit` always shows the estimate above the limit.
+- The library takes and reports a send's rate in sat/kvB. The limits and
+  `/balance` are in whole sat/vB. The core bids in sat/kWu
+  (1 sat/vB = 250 sat/kWu) and has two floors:
+  - a send, direct or spliced out, is at least 25 sat/kWu (0.1 sat/vB);
+  - a splice-in, its limit and the close limit are at least LDK's 253 sat/kWu
+    (External evidence), so a limit of 1 sat/vB is 253 sat/kWu and never holds
+    an estimate at LDK's floor.
+
+  A named rate and a limit show exactly as given. An estimate shows exactly in
+  sat/kvB (253 sat/kWu is 1.012 sat/vB). One shown in whole sat/vB rounds up,
+  so it is never below what would be paid.
 - The maximum rate LDK may accept in negotiation is the bid itself. The
   wallet's contribution does not join any other splice, so nothing should
   raise the rate.
-- A send bid below the estimate keeps the channel's splice slot busy until it
-  confirms and locks. The send's resource carries the rate and the estimate it
-  was made against, so a surface can say so before the user waits.
+- A send bid below the medium estimate keeps the channel's splice slot busy
+  until it confirms and locks. The send's resource carries the rate and the
+  estimate it was made against (its priority's, or for a named rate the medium
+  one), so a surface can say so before the user waits.
 
 ### Zero confirmations and fee bumping
 
@@ -848,10 +877,11 @@ earlier can already read the deposit and raise its `splice_in_held` or
     splice-out, with those before it kept), or a caller-supplied durable
     operation ID `(id, version)` for a direct send or direct bump;
   - for a send, the complete immutable request (`address`, `amount` or `all`,
-    explicit `fee_rate_sat_per_vb` if the request named one, and
-    `below_estimate`) for retry-equivalence checks, plus the resolved rate and
-    `estimate_sat_per_vb` the attempt was made against (returned by
-    `GET /onchain-payments/{id}`, spec 01);
+    either the priority or the named rate with its `below_estimate`) for
+    retry-equivalence checks, plus the estimate the attempt was made against,
+    from which and the request the rate follows (both returned by
+    `GET /onchain-payments/{id}`, spec 01). A retry at another priority is
+    another request;
   - the amount the splice adds or removes, and its fee, once LDK has built the
     contribution.
 
@@ -1141,6 +1171,7 @@ earlier can already read the deposit and raise its `splice_in_held` or
 | A sync drops the parent of a coin the wallet signed into a splice from its view between the signing and its record, or before a start adopts the splice | The record takes every coin LDK Node signed, whatever the view says, so the coin stays locked until the splice or a conflicting spend is 6 blocks deep (External evidence) | The wallet's, in the channel once the splice locks |
 | LDK reloads an older signing session for a coin the wallet has since committed to another channel or a channel open (unreachable while the wallet has one channel and does not open any) | LDK Node checks every input against the other owners again, refuses to sign and cancels the splice, so no second spend leaves the node. The coin stays locked by both owners until both have retired (External evidence) | The wallet's, on chain |
 | A splice round's promotion is queued in LDK's deferred monitor updates as the channel force-closes, and the wallet reads the monitor while it flushes | LDK Node reads the monitor's funding before and after the outputs it watches, and keeps the round's coins locked if the funding moved, until the winning round is 6 blocks deep (External evidence) | The wallet's, on chain |
+| A send under 1 sat/vB reaches nodes whose minimum relay fee rate is higher, or a mempool whose minimum has risen above it | The send reads `confirming` and may never confirm. A splice-out holds the splice slot, so receives that need new inbound and further sends are refused until the user bumps it (Bumping, above) or it confirms | The wallet's, in the channel or in its coins |
 | The chain backend refuses LDK's fee bump of a closed channel's sweep: its relay policy asks for more than LDK's 253 sat/kW on top of the old fee, a fee spike raised its mempool minimum, or it counts the fee of an unconfirmed spend of the sweep's own output | Nothing changes in the balance: the closed channel's funds stay behind `uncounted` until a sweep confirms, as for any sweep. LDK records the replacement before broadcasting it and is never told of the refusal, so it rebroadcasts the replacement, not the original, at each new block, and bumps from the replacement's fee. LDK Node's own report names a refused replacement as the latest spend meanwhile (External evidence; Open questions) | The wallet's. The original or a replacement confirms and pays the wallet, and the sweeper then records that transaction as the spend |
 | Fees are high for what a closed channel's outputs are worth: an output, new or left behind when only part of its sweep confirmed, is worth no more than its own input fee, or a new batch of outputs cannot pay its fee and a non-dust output (known limitation) | The sweep waits for fees to fall, with no event and no log line, however long that takes. A new output is `closing` with no `unlock_height` meanwhile, and one left behind stays behind `uncounted`. While the wait is for a batch or an output left behind, LDK also rewrites its whole sweeper state every 30 s and tries one waiting output or batch per run, which can delay other sweeps by a run each (External evidence) | The wallet's, on chain in outputs only it can spend |
 | Fees rise while a sweep of several outputs is unconfirmed, past what some of them are worth (known limitation) | LDK bumps the whole batch, so the larger outputs pay for the smaller ones. Compared with sweeping the larger ones alone, the wallet loses the sum, over the smaller ones, of each one's input fee minus its value. Two things bound that: the sweep must still pay a non-dust output, and LDK Node caps every fee estimate at 2,000 sat/vB, a rate it does not expect to reach. None of the wallet's own fee limits covers a sweep (Open questions). The alternative, leaving the sweep at its old fee, would hold back the larger outputs' full value until fees fall (External evidence) | The wallet's, less the fee |
@@ -1274,8 +1305,8 @@ earlier can already read the deposit and raise its `splice_in_held` or
   fee, in a splice whose fee is within the splice-in fee share and that adds
   at least LDK Node's 546 sat dust limit.
 - The wallet never closes the channel to make a send.
-- Rates are integers, in whole sat/vB on a surface and sat/kWu in the core.
-  There are no floats.
+- Rates are integers: sat/kvB or whole sat/vB on a surface and sat/kWu in the
+  core. There are no floats.
 - A send that names its rate pays exactly that rate. One that does not is held
   to the limit.
 - The wallet's splice depths are 0 inbound and 1 outbound. The LSP's inbound
@@ -1321,6 +1352,9 @@ fork `b050555cf` (paths under `lightning/src/` unless noted).
   absence). Splice transactions are version 2 (`ln/interactivetxs.rs:334`).
   Fee estimates floor at `FEERATE_FLOOR_SATS_PER_KW = 253`
   (`chain/chaininterface.rs:373-390`).
+- **Splice RBF increment** (checked 2026-12-31 at `79ba40fef`).
+  `PendingFunding::min_rbf_feerate_above` (`ln/channel.rs:3455-3459`) is the
+  larger of the last rate plus 25 sat/kWu and 25/24 of it.
 - **Queued contributions and counterparty RBF.** `funding_contributed` queues
   contributions while busy (`ln/channel.rs:13891-14032`); without the fork
   setting, `resolve_queued_contribution` (`:14405-14450`) merges into the
@@ -1611,10 +1645,19 @@ Checked 2026-12-25 at pinned fork `a56fe9d` (paths under `src/`).
   amount, which the replaced transaction must already pay.
   `prepare_bump_fee_rbf` enforces ownership,
   channel safety, no confirmed replaced tx, no in-view descendant or locked
-  output, conflict with target, `FEERATE_FLOOR_SATS_PER_KW`, `u32` bounds,
+  output, conflict with target, a 25 sat/kWu floor, `u32` bounds,
   `old_fee_rate + FeeRate::BROADCAST_MIN`, anchor reserve, and BIP 125 Rules 3
   and 4 on signed weight. `DataStore::mutate_with` (`data_store.rs:495-512`)
   serialises RMW transitions.
+- **Fee rates of sends** (checked 2026-12-31 at `a533ce2`).
+  `Node::onchain_fee_estimates` (`src/lib.rs:2502-2509`) returns the
+  `OnchainPaymentLow`, `OnchainPayment` and `OnchainPaymentHigh` targets (144,
+  6 and 1 blocks, `src/fee_estimator.rs:108-112`), each raised to at least the
+  one below it. Those three are clamped from below at
+  `MIN_ONCHAIN_FEERATE_SAT_PER_KWU = 25`, while `ChannelFunding` and LDK's
+  targets stay at 253 (`src/fee_estimator.rs:85-97`). `bump_splice_out_fee`
+  refuses a rate under LDK's RBF minimum plus 2 sat/kWu as `FeeRateTooLow`
+  (`src/fee_tiers.rs`, `MIN_SPLICE_RBF_EXTRA_SAT_PER_KWU`).
 - **Broadcast-round application and `input_owners` locks.**
   `ChainSource::continuously_process_broadcast_queue` (`chain/mod.rs:642-678`)
   hands accepted broadcasts to `Wallet::queue_broadcast_rounds` /
@@ -1699,6 +1742,10 @@ Checked 2026-12-25 at pinned LSP LDK Server `3c4a656` (pinning LDK Node
 
 ### BDK
 
+- **Replacement increment** (checked 2026-12-31, `bdk_wallet` 3.2.0):
+  `build_fee_bump` requires the old rate plus `FeeRate::BROADCAST_MIN`, 250
+  sat/kWu (`src/wallet/mod.rs:1449-1456`), and sets
+  `incremental_relay_feerate` to the same (`:3668`).
 Checked 2026-12-25 at `bdk_wallet` 3.2.0 / `bdk` `1028b3f`.
 
 - `bdk_esplora` evicts every expected txid absent from a script's history
@@ -1746,6 +1793,9 @@ BIP 125, and BIP 431.
 
 ### Bitcoin Core and electrs
 
+- **Relay fee defaults** (checked 2026-12-31, `bitcoind` 32.1
+  `--help-debug`): `-minrelaytxfee` and `-incrementalrelayfee` both default to
+  0.000001 BTC/kvB, 100 sat/kvB.
 - **Bitcoin Core `v32.2` (`361336edc`), checked 2026-12-23.**
   `doc/policy/mempool-replacements.md` includes in-mempool descendants among
   the replaced originals for BIP 125 Rule 3 and uses `-incrementalrelayfee`
@@ -1815,8 +1865,8 @@ fee rates).
 - **One splice for a send and the coins waiting.** A send could also spend
   coins held over the limit in the same splice. Settled by whether held coins
   prove common.
-- **The mempool's own floor.** A rate of 1 sat/vB may sit under the chain
-  source's current mempool minimum and never relay. LDK Node reads that
+- **The mempool's own floor.** A rate, down to 0.1 sat/vB, may sit under the
+  chain source's current mempool minimum and never relay. LDK Node reads that
   minimum only from bitcoind, and Blockstream's electrs does not serve a route
   for it (External evidence). Settled by an endpoint for it upstream.
 - **RBF on a zero-conf channel, upstream.** The per-splice rule reads BOLT 2's

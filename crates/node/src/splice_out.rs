@@ -19,11 +19,14 @@ use ldk_node::{
 };
 use tender_core::amount::Sat;
 use tender_core::error::ErrorKind;
-use tender_core::fee_rate::{FeeRate, MaxOnchainSendFeeRate, ResolvedRate, SatPerVb};
+use tender_core::fee_rate::{
+    FeePriority, FeeRate, MaxOnchainSendFeeRate, OnchainFeeEstimates, ResolvedRate, SatPerKvb,
+    SatPerVb,
+};
 use tender_core::network::Network;
 use tender_core::onchain_send::{
-    self, Amount, BumpChannel, BumpChannelState, BumpChannelView, LeftOut, NamedRate, RateRefused,
-    Refused, SignedSend, SignedState, Unspent,
+    self, Amount, BumpChannel, BumpChannelState, BumpChannelView, FeeSelection, LeftOut,
+    RateRefused, Refused, SignedSend, SignedState, Unspent,
 };
 use tender_core::receive::UnlockedSplice;
 use tokio::runtime::Handle;
@@ -307,13 +310,13 @@ pub enum BumpOnchainReason {
     BumpInProgress { existing: Box<OnchainPayment> },
     #[error("LDK Node refused to bump the direct send to {fee_rate}")]
     CannotBumpDirect {
-        fee_rate: SatPerVb,
+        fee_rate: SatPerKvb,
         #[source]
         source: NodeError,
     },
     #[error("LDK Node refused to bump the splice-out to {fee_rate}")]
     CannotBumpSplice {
-        fee_rate: SatPerVb,
+        fee_rate: SatPerKvb,
         #[source]
         source: NodeError,
     },
@@ -329,11 +332,11 @@ pub enum BumpOnchainReason {
     FailStopped(#[source] Box<FailStop>),
     #[error(
         "{rate} is below the minimum replacement fee rate of {}",
-        .min.sat_per_vb_ceil()
+        .min.sat_per_kvb()
     )]
-    FeeRateBelowMinimum { min: FeeRate, rate: SatPerVb },
+    FeeRateBelowMinimum { min: FeeRate, rate: SatPerKvb },
     #[error("insufficient funds to bump the send to {rate}")]
-    InsufficientFunds { rate: SatPerVb },
+    InsufficientFunds { rate: SatPerKvb },
     #[error("asking LDK to bump the send: the task did not finish")]
     Lost(#[source] JoinError),
     #[error("the send cannot be fee-bumped")]
@@ -407,13 +410,46 @@ pub enum OnchainSendSource {
 pub struct OnchainPreflight {
     /// What would arrive at the address.
     pub amount: Sat,
-    /// LDK Node's funding fee estimate.
+    /// The estimate the send would be made against: its priority's, or for a named rate the
+    /// medium one.
     pub estimate: FeeRate,
     /// The on-chain fee, paid on top of `amount`.
     pub fee: Sat,
     /// The rate the send would bid.
     pub rate: ResolvedRate,
     pub source: OnchainSendSource,
+}
+
+/// What a send at each priority would do if made now.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OnchainTierPreflight {
+    pub all_tiers_equal: bool,
+    /// Whether no tier is above the least a send bids.
+    pub at_minimum: bool,
+    pub limit: MaxOnchainSendFeeRate,
+    pub source: OnchainSendSource,
+    /// Low, medium and high, in that order.
+    pub tiers: [OnchainTierQuote; 3],
+}
+
+/// What a send at `priority` would do.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OnchainTierQuote {
+    pub priority: FeePriority,
+    pub rate: SatPerKvb,
+    /// Whether a send naming this priority is refused for its rate.
+    pub over_limit: bool,
+    pub outcome: TierQuoteOutcome,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TierQuoteOutcome {
+    /// What would arrive and the on-chain fee on top, also for a tier over the limit.
+    Available {
+        amount: Sat,
+        fee: Sat,
+    },
+    Refused(Refused<Txid>),
 }
 
 /// The channel with the LSP, as a send sees it.
@@ -494,8 +530,8 @@ pub(crate) enum Plan {
 pub(crate) trait SpliceOutNode: Clone + Send + Sync + 'static {
     /// Every channel with the LSP.
     fn channels(&self) -> Vec<ChannelDetails>;
-    /// LDK's funding-fee estimate.
-    fn estimate(&self) -> FeeRate;
+    /// The estimate of each priority.
+    fn estimates(&self) -> OnchainFeeEstimates;
     /// Why the node refuses every send, once it does.
     fn fail_stop(&self) -> Option<FailStop>;
     /// Whether LDK Node's splice watch has any round for `user_splice_id`.
@@ -581,7 +617,20 @@ const fn ldk_rate(rate: FeeRate) -> bitcoin::FeeRate {
 
 /// LDK Node's cached funding estimate, raised to LDK's floor.
 pub(crate) fn funding_fee_rate(node: &ldk_node::Node) -> FeeRate {
-    FeeRate::from_sat_per_kwu(node.funding_fee_rate().to_sat_per_kwu())
+    FeeRate::from_ldk_sat_per_kwu(node.funding_fee_rate().to_sat_per_kwu())
+}
+
+/// LDK Node's cached estimates for sends on chain.
+fn onchain_fee_estimates(node: &ldk_node::Node) -> OnchainFeeEstimates {
+    let rate = |estimate: bitcoin::FeeRate| {
+        FeeRate::from_sat_per_kwu(estimate.to_sat_per_kwu()).sat_per_kvb()
+    };
+    let estimates = node.onchain_fee_estimates();
+    OnchainFeeEstimates {
+        low: rate(estimates.low),
+        medium: rate(estimates.medium),
+        high: rate(estimates.high),
+    }
 }
 
 impl SpliceOutNode for LspNode {
@@ -591,8 +640,8 @@ impl SpliceOutNode for LspNode {
         channels
     }
 
-    fn estimate(&self) -> FeeRate {
-        funding_fee_rate(&self.node)
+    fn estimates(&self) -> OnchainFeeEstimates {
+        onchain_fee_estimates(&self.node)
     }
 
     fn fail_stop(&self) -> Option<FailStop> {
@@ -901,52 +950,73 @@ fn payer<N: SpliceOutNode>(
     }
 }
 
-/// What `request` would send and cost, decided as [`decide`] does, with each amount and its fee
-/// read together. Blocks.
-fn quote<N: SpliceOutNode>(
+/// What a send is quoted against, read once.
+enum Funds {
+    Channel(ChannelTarget),
+    Coins(Vec<Unspent>),
+}
+
+impl Funds {
+    /// Blocks.
+    fn read<N: SpliceOutNode>(
+        node: &N,
+        negotiating: &Negotiating,
+    ) -> Result<Self, OnchainSendReason> {
+        Ok(match payer(node, negotiating)? {
+            Payer::Channel(target) => Self::Channel(target),
+            Payer::Coins => Self::Coins(node.unspent()),
+        })
+    }
+
+    fn source(&self) -> OnchainSendSource {
+        match self {
+            Self::Channel(_) => OnchainSendSource::SpliceOut,
+            Self::Coins(unspent) => OnchainSendSource::Direct {
+                left_out: onchain_send::left_out(unspent),
+            },
+        }
+    }
+}
+
+/// What would arrive at `to` and the fee on top, sending `amount` at `rate` from `funds`, with
+/// each pair read together. No limit is checked. Blocks.
+fn price<N: SpliceOutNode>(
     node: &N,
-    request: &Request,
-    limit: MaxOnchainSendFeeRate,
-    negotiating: &Negotiating,
-) -> Result<OnchainPreflight, OnchainSendReason> {
-    let payer = payer(node, negotiating)?;
-    let estimate = node.estimate();
-    let rate =
-        onchain_send::rate(request.fee_rate, estimate, limit).map_err(OnchainSendReason::Rate)?;
+    funds: &Funds,
+    to: &Address,
+    amount: Amount,
+    rate: ResolvedRate,
+) -> Result<(Sat, Sat), OnchainSendReason> {
     let at = rate.fee_rate();
-    let to = &request.address;
     let refused = OnchainSendReason::Refused;
-    let (amount, fee, source) = match payer {
-        Payer::Channel(target) => {
+    match funds {
+        Funds::Channel(target) => {
             let most = affordable(at, NOTHING_TO_SEND, || {
-                node.estimate_splice_out(target, to, at)
+                node.estimate_splice_out(*target, to, at)
             })
             .map_err(|source| match stopped(node, source) {
                 None => OnchainSendReason::CannotSplice { rate, source },
                 Some(stop) => OnchainSendReason::FailStopped(stop),
             })?;
             let max = Sat(most.amount_sats);
-            let amount =
-                match onchain_send::splice_out(max, to, request.amount, rate).map_err(refused)? {
-                    onchain_send::SpliceOut::All { .. } => max,
-                    onchain_send::SpliceOut::Exact { amount, .. } => amount,
-                };
-            (amount, Sat(most.fee_sats), OnchainSendSource::SpliceOut)
+            let arrives = match onchain_send::splice_out(max, to, amount, rate).map_err(refused)? {
+                onchain_send::SpliceOut::All { .. } => max,
+                onchain_send::SpliceOut::Exact { amount, .. } => amount,
+            };
+            Ok((arrives, Sat(most.fee_sats)))
         }
-        Payer::Coins => {
+        Funds::Coins(unspent) => {
             let cannot = |source| match stopped(node, source) {
                 None => OnchainSendReason::CannotSendDirect { rate, source },
                 Some(stop) => OnchainSendReason::FailStopped(stop),
             };
-            let unspent = node.unspent();
             let most = affordable(at, NOTHING_TO_SEND, || node.estimate_direct_all(to, at))
                 .map_err(cannot)?;
             let max = Sat(most.amount_sats);
-            let left_out = onchain_send::left_out(&unspent);
-            let source = OnchainSendSource::Direct { left_out };
-            let most_spendable = max.min(onchain_send::spendable(&unspent));
-            match onchain_send::direct(&unspent, max, to, request.amount, rate).map_err(refused)? {
-                onchain_send::Direct::All { .. } => (most_spendable, Sat(most.fee_sats), source),
+            let left_out = onchain_send::left_out(unspent);
+            let most_spendable = max.min(onchain_send::spendable(unspent));
+            match onchain_send::direct(unspent, max, to, amount, rate).map_err(refused)? {
+                onchain_send::Direct::All { .. } => Ok((most_spendable, Sat(most.fee_sats))),
                 onchain_send::Direct::Exact { amount, .. } => {
                     let fee =
                         node.estimate_direct_fee(to, amount, at)
@@ -959,22 +1029,89 @@ fn quote<N: SpliceOutNode>(
                                 }),
                                 error => cannot(error),
                             })?;
-                    (amount, fee, source)
+                    Ok((amount, fee))
                 }
             }
         }
-    };
+    }
+}
+
+/// What `request` would send and cost, decided as [`decide`] does. Blocks.
+fn quote<N: SpliceOutNode>(
+    node: &N,
+    request: &Request,
+    limit: MaxOnchainSendFeeRate,
+    negotiating: &Negotiating,
+) -> Result<OnchainPreflight, OnchainSendReason> {
+    let funds = Funds::read(node, negotiating)?;
+    let estimates = node.estimates();
+    let rate =
+        onchain_send::rate(request.fee, estimates, limit).map_err(OnchainSendReason::Rate)?;
+    let (amount, fee) = price(node, &funds, &request.address, request.amount, rate)?;
     Ok(OnchainPreflight {
         amount,
-        estimate,
+        estimate: FeeRate::from(request.fee.estimate(estimates)),
         fee,
         rate,
-        source,
+        source: funds.source(),
     })
 }
 
-/// Decides how `request` is sent, from the channel and coins as they are now, and LDK's estimate
-/// then. Blocks.
+/// What `amount` to `to` would send and cost at each priority, over the limit or not, from one
+/// read of the funds and the estimates. Tiers at one rate are priced once. Blocks.
+fn quote_tiers<N: SpliceOutNode>(
+    node: &N,
+    to: &Address,
+    amount: Amount,
+    limit: MaxOnchainSendFeeRate,
+    negotiating: &Negotiating,
+) -> Result<OnchainTierPreflight, OnchainSendReason> {
+    let funds = Funds::read(node, negotiating)?;
+    let estimates = node.estimates();
+    let outcome = |rate: SatPerKvb| {
+        let rate = ResolvedRate::Estimate(FeeRate::from(rate));
+        match price(node, &funds, to, amount, rate) {
+            Ok((amount, fee)) => Ok(TierQuoteOutcome::Available { amount, fee }),
+            Err(OnchainSendReason::Refused(refused)) => Ok(TierQuoteOutcome::Refused(refused)),
+            Err(reason) => Err(reason),
+        }
+    };
+    let tier = |priority, outcome| {
+        let rate = estimates.rate(priority);
+        OnchainTierQuote {
+            priority,
+            rate,
+            over_limit: onchain_send::rate(FeeSelection::Priority(priority), estimates, limit)
+                .is_err(),
+            outcome,
+        }
+    };
+    let low = outcome(estimates.low)?;
+    let medium = if estimates.medium == estimates.low {
+        low
+    } else {
+        outcome(estimates.medium)?
+    };
+    let high = if estimates.high == estimates.medium {
+        medium
+    } else {
+        outcome(estimates.high)?
+    };
+    Ok(OnchainTierPreflight {
+        all_tiers_equal: estimates.all_equal(),
+        at_minimum: estimates.at_minimum(),
+        limit,
+        source: funds.source(),
+        tiers: [
+            tier(FeePriority::Low, low),
+            tier(FeePriority::Medium, medium),
+            tier(FeePriority::High, high),
+        ],
+    })
+}
+
+/// Decides how `request` is sent, from the channel and coins as they are now, and the estimate it
+/// is decided against. Blocks.
 pub(crate) fn decide<N: SpliceOutNode>(
     node: &N,
     request: &Request,
@@ -984,8 +1121,9 @@ pub(crate) fn decide<N: SpliceOutNode>(
     let refused = OnchainSendReason::Refused;
     match payer(node, negotiating)? {
         Payer::Coins => {
-            let estimate = node.estimate();
-            let rate = onchain_send::rate(request.fee_rate, estimate, limit)
+            let estimates = node.estimates();
+            let estimate = FeeRate::from(request.fee.estimate(estimates));
+            let rate = onchain_send::rate(request.fee, estimates, limit)
                 .map_err(OnchainSendReason::Rate)?;
             let unspent = node.unspent();
             let max =
@@ -1010,8 +1148,9 @@ pub(crate) fn decide<N: SpliceOutNode>(
             }
         }
         Payer::Channel(target) => {
-            let estimate = node.estimate();
-            let rate = onchain_send::rate(request.fee_rate, estimate, limit)
+            let estimates = node.estimates();
+            let estimate = FeeRate::from(request.fee.estimate(estimates));
+            let rate = onchain_send::rate(request.fee, estimates, limit)
                 .map_err(OnchainSendReason::Rate)?;
             let max = most(node, target, &request.address, rate.fee_rate()).map_err(|source| {
                 match stopped(node, source) {
@@ -1181,15 +1320,15 @@ impl<N: SpliceOutNode> Sender<N> {
     }
 }
 
-/// What `request` would do if sent now, from reads alone: no send's lock, no splice slot, no write.
-async fn preflight<N: SpliceOutNode>(
-    kv: KvStore,
-    node: N,
-    limit: MaxOnchainSendFeeRate,
-    request: Request,
+/// What the other sends and splices on record say of `request`, from reads alone: no send's lock,
+/// no splice slot, no write.
+async fn inspect<N: SpliceOutNode>(
+    kv: &KvStore,
+    node: &N,
+    request: &Request,
     duplicate: DuplicateSend,
-) -> Result<OnchainPreflight, OnchainSendReason> {
-    let stop = blocking(&node, N::fail_stop)
+) -> Result<Negotiating, OnchainSendReason> {
+    let stop = blocking(node, N::fail_stop)
         .await
         .map_err(OnchainSendReason::Decide)?;
     if let Some(stop) = stop {
@@ -1197,13 +1336,13 @@ async fn preflight<N: SpliceOutNode>(
     }
     let match_request = match duplicate {
         DuplicateSend::Allow => None,
-        DuplicateSend::Refuse => Some(&request),
+        DuplicateSend::Refuse => Some(request),
     };
     let OtherSends {
         duplicate,
         negotiating: sends,
     } = kv
-        .inspect_other_onchain_sends_readonly(match_request, &oracle(&node))
+        .inspect_other_onchain_sends_readonly(match_request, &oracle(node))
         .await
         .map_err(OnchainSendReason::Unread)?;
     if let Some(existing) = duplicate {
@@ -1216,9 +1355,43 @@ async fn preflight<N: SpliceOutNode>(
         .records
         .iter()
         .any(|record| matches!(record.state, SpliceInRecordState::Negotiating));
-    let negotiating = Negotiating { sends, splice_in };
+    Ok(Negotiating { sends, splice_in })
+}
+
+/// What `request` would do if sent now.
+async fn preflight<N: SpliceOutNode>(
+    kv: KvStore,
+    node: N,
+    limit: MaxOnchainSendFeeRate,
+    request: Request,
+    duplicate: DuplicateSend,
+) -> Result<OnchainPreflight, OnchainSendReason> {
+    let negotiating = inspect(&kv, &node, &request, duplicate).await?;
     blocking(&node, move |node| {
         quote(node, &request, limit, &negotiating)
+    })
+    .await
+    .map_err(OnchainSendReason::Decide)?
+}
+
+/// What `amount` to `to` would do if sent now at each priority.
+async fn preflight_tiers<N: SpliceOutNode>(
+    kv: KvStore,
+    node: N,
+    limit: MaxOnchainSendFeeRate,
+    to: Address,
+    amount: Amount,
+    duplicate: DuplicateSend,
+) -> Result<OnchainTierPreflight, OnchainSendReason> {
+    // Another send is a duplicate by its address and amount, whatever its fee.
+    let request = Request {
+        address: to,
+        amount,
+        fee: FeeSelection::default(),
+    };
+    let negotiating = inspect(&kv, &node, &request, duplicate).await?;
+    blocking(&node, move |node| {
+        quote_tiers(node, &request.address, amount, limit, &negotiating)
     })
     .await
     .map_err(OnchainSendReason::Decide)?
@@ -1240,7 +1413,7 @@ impl<N: SpliceOutNode> Bumper<N> {
         slot: &SpliceSlot,
         wait: Duration,
         id: OnchainSendId,
-        fee_rate: SatPerVb,
+        fee_rate: SatPerKvb,
     ) -> Result<OnchainPayment, BumpOnchainError> {
         let patience = Patience::from_now(wait);
         let waiting = {
@@ -1261,7 +1434,7 @@ impl<N: SpliceOutNode> Bumper<N> {
         self,
         _starting: Starting,
         id: OnchainSendId,
-        fee_rate: SatPerVb,
+        fee_rate: SatPerKvb,
         patience: Patience,
     ) -> Result<OnchainPayment, BumpOnchainError> {
         let Self {
@@ -1520,7 +1693,7 @@ async fn bump_direct<N: SpliceOutNode>(
     mut send: OnchainSend,
     view: SendView,
     payment: OnchainPayment,
-    fee_rate: SatPerVb,
+    fee_rate: SatPerKvb,
     checked_rate: FeeRate,
 ) -> Result<OnchainPayment, BumpOnchainError> {
     let id = held.id;
@@ -1726,7 +1899,7 @@ async fn bump_splice<N: SpliceOutNode>(
     mut send: OnchainSend,
     view: SendView,
     payment: OnchainPayment,
-    fee_rate: SatPerVb,
+    fee_rate: SatPerKvb,
     checked_rate: FeeRate,
 ) -> Result<OnchainPayment, BumpOnchainError> {
     let id = held.id;
@@ -1836,15 +2009,20 @@ fn on_network(
 }
 
 impl Wallet {
-    /// LDK Node's cached funding fee estimate, rounded up to whole sat/vB. It does not block, and
-    /// still returns the cached value after a fail-stop.
+    /// LDK Node's cached estimate of each priority for a send on chain. It does not block, and
+    /// still returns the cached values after a fail-stop.
+    pub fn onchain_fee_estimates(&self) -> OnchainFeeEstimates {
+        onchain_fee_estimates(&self.node)
+    }
+
+    /// The medium one of [`Wallet::onchain_fee_estimates`], rounded up to whole sat/vB.
     pub fn onchain_fee_estimate(&self) -> SatPerVb {
-        funding_fee_rate(&self.node).sat_per_vb_ceil()
+        self.onchain_fee_estimates().medium.sat_per_vb_ceil()
     }
 
     /// Sends `amount` (an exact amount, fee on top, or [`Amount::All`] for the most the channel
-    /// allows or every confirmed, unlocked on-chain coin when there is no channel) to `to`, at
-    /// `fee_rate` if given and else at LDK's estimate within the configured limit. Returns once
+    /// allows or every confirmed, unlocked on-chain coin when there is no channel) to `to`, at the
+    /// rate `fee` names, or at its priority's estimate within the configured limit. Returns once
     /// LDK has the splice or has prepared the direct transaction, which is then queued for
     /// broadcast, best-effort.
     ///
@@ -1875,7 +2053,7 @@ impl Wallet {
         id: OnchainSendId,
         to: Address<NetworkUnchecked>,
         amount: Amount,
-        fee_rate: Option<NamedRate>,
+        fee: FeeSelection,
         duplicate: DuplicateSend,
     ) -> Result<(Attempt, OnchainPayment), OnchainSendError> {
         let address =
@@ -1883,7 +2061,7 @@ impl Wallet {
         let request = Request {
             address,
             amount,
-            fee_rate,
+            fee,
         };
         self.sender()
             .send_on(
@@ -1914,19 +2092,43 @@ impl Wallet {
         &self,
         to: Address<NetworkUnchecked>,
         amount: Amount,
-        fee_rate: Option<NamedRate>,
+        fee: FeeSelection,
         duplicate: DuplicateSend,
     ) -> Result<OnchainPreflight, OnchainSendReason> {
         let request = Request {
             address: on_network(to, self.network)?,
             amount,
-            fee_rate,
+            fee,
         };
         let Sender {
             kv, limit, node, ..
         } = self.sender();
         self.runtime
             .spawn(preflight(kv, node, limit, request, duplicate))
+            .await
+            .map_err(OnchainSendReason::Unfinished)?
+    }
+
+    /// What [`Wallet::send_onchain`] of `amount` to `to` would send and cost at each priority if
+    /// called now, including a priority over the limit. As [`Wallet::preflight_onchain`] it
+    /// changes nothing and waits for nothing.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Wallet::preflight_onchain`] that do not depend on the rate. A priority at which
+    /// the amount cannot be paid says so in its [`TierQuoteOutcome`].
+    pub async fn preflight_onchain_tiers(
+        &self,
+        to: Address<NetworkUnchecked>,
+        amount: Amount,
+        duplicate: DuplicateSend,
+    ) -> Result<OnchainTierPreflight, OnchainSendReason> {
+        let to = on_network(to, self.network)?;
+        let Sender {
+            kv, limit, node, ..
+        } = self.sender();
+        self.runtime
+            .spawn(preflight_tiers(kv, node, limit, to, amount, duplicate))
             .await
             .map_err(OnchainSendReason::Unfinished)?
     }
@@ -1976,7 +2178,7 @@ impl Wallet {
     pub async fn bump_onchain(
         &self,
         id: OnchainSendId,
-        fee_rate: SatPerVb,
+        fee_rate: SatPerKvb,
     ) -> Result<OnchainPayment, BumpOnchainError> {
         let bumper = Bumper {
             activity: self.activity.clone(),
@@ -2022,8 +2224,7 @@ pub(crate) mod tests {
     use ldk_node::payment::OnchainTxStatus;
     use ldk_node::{Event, UserChannelId};
     use tender_core::amount::Msat;
-    use tender_core::fee_rate::SatPerVb;
-    use tender_core::onchain_send::{LeftOut, SignedState};
+    use tender_core::onchain_send::{LeftOut, NamedRate, SignedState};
 
     use super::*;
     use crate::kv::Memory;
@@ -2095,7 +2296,10 @@ pub(crate) mod tests {
         direct_bump_asked: Vec<(OnchainOperationId, Vec<Txid>, FeeRate, Option<u32>)>,
         direct_bump_recipients: Vec<(Address, Sat)>,
         direct_confirm_on_broadcast: Option<Txid>,
+        /// The medium estimate, and every priority's unless `low` or `high` says otherwise.
         estimate: FeeRate,
+        low: Option<FeeRate>,
+        high: Option<FeeRate>,
         /// Told of a splice LDK is asked for, and waited for before it answers.
         gate: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
         fail_stop: Option<FailStop>,
@@ -2150,6 +2354,8 @@ pub(crate) mod tests {
                 direct_bump_recipients: Vec::new(),
                 direct_confirm_on_broadcast: None,
                 estimate: ESTIMATE,
+                low: None,
+                high: None,
                 gate: None,
                 fail_stop: None,
                 has_unresolved_close: false,
@@ -2205,8 +2411,13 @@ pub(crate) mod tests {
             self.fake().ldk.channels.clone()
         }
 
-        fn estimate(&self) -> FeeRate {
-            self.fake().estimate
+        fn estimates(&self) -> OnchainFeeEstimates {
+            let fake = self.fake();
+            OnchainFeeEstimates {
+                low: fake.low.unwrap_or(fake.estimate).sat_per_kvb(),
+                medium: fake.estimate.sat_per_kvb(),
+                high: fake.high.unwrap_or(fake.estimate).sat_per_kvb(),
+            }
         }
 
         fn fail_stop(&self) -> Option<FailStop> {
@@ -2551,7 +2762,7 @@ pub(crate) mod tests {
 
     fn named(sat_per_vb: u64) -> NamedRate {
         NamedRate {
-            rate: SatPerVb::new(sat_per_vb).unwrap(),
+            rate: SatPerKvb::new(sat_per_vb.saturating_mul(1_000)).unwrap(),
             below_estimate: false,
         }
     }
@@ -2559,7 +2770,7 @@ pub(crate) mod tests {
     /// The request as it was, at another rate.
     fn other() -> Request {
         Request {
-            fee_rate: Some(named(3)),
+            fee: FeeSelection::Custom(named(3)),
             ..request()
         }
     }
@@ -2649,17 +2860,20 @@ pub(crate) mod tests {
     #[test]
     fn a_send_hands_ldk_the_amount_the_address_and_its_bid_and_is_then_on_record() {
         let bids = [
-            (None, ESTIMATE),
-            (Some(named(3)), FeeRate::from_sat_per_kwu(750)),
-            (Some(named(1_000)), FeeRate::from_sat_per_kwu(250_000)),
+            (FeeSelection::default(), ESTIMATE),
+            (
+                FeeSelection::Custom(named(3)),
+                FeeRate::from_sat_per_kwu(750),
+            ),
+            (
+                FeeSelection::Custom(named(1_000)),
+                FeeRate::from_sat_per_kwu(250_000),
+            ),
         ];
-        for (fee_rate, bid) in bids {
+        for (fee, bid) in bids {
             let (_, kv) = store();
             let node = FakeNode::usable();
-            let asked = Request {
-                fee_rate,
-                ..request()
-            };
+            let asked = Request { fee, ..request() };
             let payment = block_on(make(&kv, &node, ID, asked.clone())).unwrap();
             let [(splice, user_splice_id)] = node.asked().try_into().unwrap();
             assert_eq!(
@@ -2711,6 +2925,28 @@ pub(crate) mod tests {
         assert_eq!(block_on(kv.onchain_send(ID)).unwrap(), None, "{refused}");
         assert!(node.asked().is_empty(), "{refused}");
         refused
+    }
+
+    #[test]
+    fn a_send_records_its_priority_estimate_or_for_a_named_rate_the_medium_one() {
+        let low = FeeRate::from_sat_per_kwu(25);
+        let high = FeeRate::from_sat_per_kwu(900);
+        for (fee, estimate) in [
+            (FeeSelection::Priority(FeePriority::High), high),
+            (FeeSelection::Priority(FeePriority::Low), low),
+            (FeeSelection::Priority(FeePriority::Medium), ESTIMATE),
+            (FeeSelection::Custom(named(3)), ESTIMATE),
+        ] {
+            let (_, kv) = store();
+            let node = FakeNode::usable();
+            node.set(|fake| {
+                fake.low = Some(low);
+                fake.high = Some(high);
+            });
+            let payment = block_on(make(&kv, &node, ID, Request { fee, ..request() })).unwrap();
+            assert_eq!(read(&kv, ID).attempt.estimate, estimate, "{fee:?}");
+            assert_eq!(payment.estimate, estimate, "{fee:?}");
+        }
     }
 
     #[test]
@@ -2768,7 +3004,7 @@ pub(crate) mod tests {
         let below = refused(
             &FakeNode::usable(),
             Request {
-                fee_rate: Some(named(1)),
+                fee: FeeSelection::Custom(named(1)),
                 ..request()
             },
         );
@@ -2946,16 +3182,10 @@ pub(crate) mod tests {
 
     #[test]
     fn a_channel_that_cannot_pay_the_fee_sends_at_most_zero_and_any_other_error_is_no_maximum() {
-        let over = |max: Result<u64, NodeError>, fee_rate, expected: u64| {
+        let over = |max: Result<u64, NodeError>, fee, expected: u64| {
             let node = FakeNode::usable();
             node.set(|fake| fake.max = max);
-            let error = refused(
-                &node,
-                Request {
-                    fee_rate,
-                    ..request()
-                },
-            );
+            let error = refused(&node, Request { fee, ..request() });
             assert_eq!(error.kind(), ErrorKind::Rule);
             let reason = error.into_reason();
             let OnchainSendReason::Refused(Refused::OverMaximum { max, left_out, .. }) = reason
@@ -2970,12 +3200,28 @@ pub(crate) mod tests {
             assert_eq!(left_out, nothing);
             node.fake().max_asked.len()
         };
-        assert_eq!(over(Ok(49_999), None, 49_999), 1);
-        assert_eq!(over(Err(NodeError::InsufficientFunds), None, 0), 1);
+        assert_eq!(over(Ok(49_999), FeeSelection::default(), 49_999), 1);
+        assert_eq!(
+            over(
+                Err(NodeError::InsufficientFunds),
+                FeeSelection::default(),
+                0
+            ),
+            1
+        );
         // 2^32 sat/kWu is 17,179,869.184 sat/vB: LDK is not asked about what it cannot bid.
-        assert_eq!(over(Ok(50_000), Some(named(17_179_870)), 0), 0);
-        assert_eq!(over(Ok(50_000), Some(named(u64::MAX)), 0), 0);
-        assert_eq!(over(Ok(49_999), Some(named(17_179_869)), 49_999), 1);
+        assert_eq!(
+            over(Ok(50_000), FeeSelection::Custom(named(17_179_870)), 0),
+            0
+        );
+        assert_eq!(
+            over(Ok(50_000), FeeSelection::Custom(named(u64::MAX)), 0),
+            0
+        );
+        assert_eq!(
+            over(Ok(49_999), FeeSelection::Custom(named(17_179_869)), 49_999),
+            1
+        );
 
         for error in [NodeError::ChannelSplicingFailed, NodeError::NotRunning] {
             let node = FakeNode::usable();
@@ -3643,7 +3889,7 @@ pub(crate) mod tests {
         let (_, first_splice) = node.asked()[0].clone();
 
         let different_rate = Request {
-            fee_rate: Some(named(4)),
+            fee: FeeSelection::Custom(named(4)),
             ..request()
         };
         let refused = block_on(make_with(
@@ -4543,7 +4789,7 @@ pub(crate) mod tests {
     fn direct_send_caps_rates_past_u32_sat_per_kwu_without_asking_ldk() {
         let node = FakeNode::direct(vec![coin(80_000, true, false)], 79_300);
         let absurd = Request {
-            fee_rate: Some(named(u64::from(u32::MAX))),
+            fee: FeeSelection::Custom(named(u64::from(u32::MAX))),
             ..request()
         };
         let err = refused(&node, absurd);
@@ -4622,7 +4868,7 @@ pub(crate) mod tests {
                     &slot,
                     WAIT,
                     id,
-                    SatPerVb::new(rate).unwrap(),
+                    SatPerKvb::new(rate.saturating_mul(1_000)).unwrap(),
                 )
                 .await
         })
@@ -5228,7 +5474,7 @@ pub(crate) mod tests {
                     &slot,
                     Duration::from_millis(10),
                     ID,
-                    SatPerVb::new(10).unwrap(),
+                    SatPerKvb::new(10_000).unwrap(),
                 )
                 .await
         })
@@ -5567,13 +5813,108 @@ pub(crate) mod tests {
         quoted(&memory, &kv, node, request).unwrap_err()
     }
 
+    fn tiers_of(
+        node: &FakeNode,
+        amount: Amount,
+    ) -> Result<OnchainTierPreflight, OnchainSendReason> {
+        let (memory, kv) = store();
+        let quoted = block_on(preflight_tiers(
+            kv,
+            node.clone(),
+            MaxOnchainSendFeeRate::default(),
+            request().address,
+            amount,
+            DuplicateSend::Refuse,
+        ));
+        assert_eq!(memory.mutations(), 0);
+        assert_eq!(node.asked(), vec![]);
+        quoted
+    }
+
+    #[test]
+    fn a_tier_preflight_prices_each_priority_and_marks_the_ones_over_the_limit() {
+        let node = FakeNode::usable();
+        node.set(|fake| {
+            fake.low = Some(FeeRate::from_sat_per_kwu(25));
+            fake.high = Some(FeeRate::from_sat_per_kwu(3_751));
+        });
+        let tiers = tiers_of(&node, exactly(50_000)).unwrap();
+        let tier = |priority, kwu, over_limit| OnchainTierQuote {
+            priority,
+            rate: FeeRate::from_sat_per_kwu(kwu).sat_per_kvb(),
+            over_limit,
+            outcome: TierQuoteOutcome::Available {
+                amount: Sat(50_000),
+                fee: Sat(321),
+            },
+        };
+        assert_eq!(
+            tiers,
+            OnchainTierPreflight {
+                all_tiers_equal: false,
+                at_minimum: false,
+                limit: MaxOnchainSendFeeRate::default(),
+                source: OnchainSendSource::SpliceOut,
+                tiers: [
+                    tier(FeePriority::Low, 25, false),
+                    tier(FeePriority::Medium, 500, false),
+                    tier(FeePriority::High, 3_751, true),
+                ],
+            }
+        );
+        assert_eq!(
+            node.fake().max_asked,
+            [25, 500, 3_751].map(FeeRate::from_sat_per_kwu)
+        );
+    }
+
+    #[test]
+    fn a_tier_preflight_prices_tiers_at_one_rate_once() {
+        let node = FakeNode::usable();
+        let tiers = tiers_of(&node, exactly(50_000)).unwrap();
+        assert!(tiers.all_tiers_equal);
+        assert!(!tiers.at_minimum);
+        assert_eq!(node.fake().max_asked, [ESTIMATE]);
+
+        let quiet = FakeNode::usable();
+        quiet.set(|fake| fake.estimate = FeeRate::from_sat_per_kwu(25));
+        assert!(tiers_of(&quiet, exactly(50_000)).unwrap().at_minimum);
+    }
+
+    #[test]
+    fn a_tier_preflight_says_which_priority_cannot_pay_and_what_coins_are_left_out() {
+        let node = FakeNode::direct(coins(), 79_300);
+        let tiers = tiers_of(&node, exactly(79_301)).unwrap();
+        assert_eq!(
+            tiers.source,
+            OnchainSendSource::Direct { left_out: LEFT_OUT }
+        );
+        for tier in tiers.tiers {
+            assert!(
+                matches!(
+                    tier.outcome,
+                    TierQuoteOutcome::Refused(Refused::OverMaximum {
+                        max: Sat(79_300),
+                        ..
+                    })
+                ),
+                "{tier:?}"
+            );
+        }
+        node.set(|fake| fake.max_direct = Err(NodeError::OnchainTxCreationFailed));
+        assert!(matches!(
+            tiers_of(&node, Amount::All),
+            Err(OnchainSendReason::CannotSendDirect { .. })
+        ));
+    }
+
     #[test]
     fn a_preflight_refuses_a_rate_or_an_amount_as_the_send_would() {
         let node = FakeNode::usable();
         let below = not_quoted(
             &node,
             Request {
-                fee_rate: Some(named(1)),
+                fee: FeeSelection::Custom(named(1)),
                 ..request()
             },
         );
@@ -5661,7 +6002,7 @@ pub(crate) mod tests {
         let (memory, kv) = store();
         for node in [FakeNode::usable(), FakeNode::direct(coins(), 79_300)] {
             let dear = Request {
-                fee_rate: Some(named(u64::from(u32::MAX))),
+                fee: FeeSelection::Custom(named(u64::from(u32::MAX))),
                 ..request()
             };
             let reason = quoted(&memory, &kv, &node, dear).unwrap_err();

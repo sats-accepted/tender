@@ -168,6 +168,7 @@ const EVERY_KIND: Record<decode.DecodeKind, true> = {
   OnchainSignedMissingConfirmations: true,
   OnchainSignedMissingFee: true,
   OnchainSignedMissingTxid: true,
+  OnchainTiersOrder: true,
   OnchainUnsignedWithBumpId: true,
   OnchainUnsignedWithSignedFields: true,
   PaidMissingAmounts: true,
@@ -197,11 +198,12 @@ test("each invariant's fixture is refused with its own error", () => {
     node: decode.node,
     onchainPayment: decode.onchainPayment,
     onchainPreflight: decode.onchainPreflight,
+    onchainTiers: decode.onchainTiers,
     payment: decode.payment,
     preflight: decode.preflight,
   };
   const invalid = fixture("invalid") as { kind: decode.DecodeKind; decoder: string; value: unknown; field?: string }[];
-  assert.equal(invalid.length, 90);
+  assert.equal(invalid.length, 96);
   assert.deepEqual([...new Set(invalid.map(({ kind }) => kind))].sort(), Object.keys(EVERY_KIND).sort());
   for (const { kind, decoder, value, field } of invalid) {
     const run = decoders[decoder];

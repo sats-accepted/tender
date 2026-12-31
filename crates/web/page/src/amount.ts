@@ -27,10 +27,19 @@ export function sats(text: string): Sats {
 /** The least fee rate of a send on chain, 0.1 sat/vB (spec 03, Fee rate). */
 export const MIN_SAT_PER_KVB = 100;
 
-/** A named on-chain fee rate typed as whole sat/vB, at least 1, as decimal digits; null for anything else. */
-export function wholeRate(text: string): SatPerKvb | null {
-  const rate = Number(text) * 1000;
-  return /^[0-9]+$/.test(text) && Number.isSafeInteger(rate) && rate >= 1000 ? (rate as SatPerKvb) : null;
+/**
+ * A fee rate typed in sat/vB with at most three decimals, as sat/kvB; null for anything else
+ * and below `MIN_SAT_PER_KVB`. No float is made of the text.
+ */
+export function decimalRate(text: string): SatPerKvb | null {
+  const match = /^([0-9]+)(?:\.([0-9]{1,3}))?$/.exec(text);
+  if (match === null) {
+    return null;
+  }
+  const rate = BigInt(`${match[1]}${(match[2] ?? "").padEnd(3, "0")}`);
+  return rate >= BigInt(MIN_SAT_PER_KVB) && rate <= BigInt(Number.MAX_SAFE_INTEGER)
+    ? (Number(rate) as SatPerKvb)
+    : null;
 }
 
 /** Exact sat/vB with no trailing zeros: `0.1 sat/vB`, `15 sat/vB`. */

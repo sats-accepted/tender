@@ -34,6 +34,34 @@ input[name="invoice"] {
   font-weight: 600;
 }
 
+.speeds {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-bottom: 0.5rem;
+}
+
+/* `display` above would otherwise override the `hidden` attribute. */
+.speeds[hidden] {
+  display: none;
+}
+
+.speeds button {
+  flex: 1 1 10rem;
+  padding: 0.5rem;
+  text-align: left;
+}
+
+.speeds button[aria-pressed="true"] {
+  border: 2px solid currentColor;
+  font-weight: 600;
+}
+
+.speeds span {
+  display: block;
+  font-weight: 400;
+}
+
 .copy {
   display: block;
   font-family: ui-monospace, monospace;

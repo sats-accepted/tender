@@ -251,7 +251,7 @@ footer {
 <header>
 <h1>Tender, explained</h1>
 <p class="lede">Self-custodial Lightning for merchants with one channel to the LSP, one spendable balance, and zero channel management. This page is a visual map; the <a href="../specs/00-overview.md">specs</a> hold the full rules and external evidence.</p>
-<p class="stamp">Checked against the code at <code class="commit" id="checked-against">09b0164</code>. See <a href="../README.md">README.md</a> to build and run the local regtest stack.</p>
+<p class="stamp">Checked against the code at <code class="commit" id="checked-against">01c9834</code>. See <a href="../README.md">README.md</a> to build and run the local regtest stack.</p>
 </header>
 
 <nav aria-label="Contents">
@@ -494,13 +494,13 @@ footer {
 <p>With a usable channel, on-chain sends splice directly out of it. Without a channel, the wallet spends confirmed unlocked on-chain coins via prepare-persist-broadcast.</p>
 
 <figure>
-<svg viewBox="0 0 760 318" role="img" aria-label="On-chain send lifecycle: read-only Preflight returns source, resolved amount, and fee under 15 sat/vB limit; Send persists under client id; during 0-to-1 conf Confirming, Lightning payments keep working while new splices wait; RBF Bump replaces unconfirmed tx at a higher rate.">
+<svg viewBox="0 0 760 318" role="img" aria-label="On-chain send lifecycle: read-only Preflight returns source, resolved amount, and fee at low, medium and high speeds under a 15 sat/vB limit; Send persists under client id; during 0-to-1 conf Confirming, Lightning payments keep working while new splices wait; RBF Bump replaces unconfirmed tx at a higher rate.">
 <!-- Top pipeline -->
 <rect x="16" y="24" width="164" height="84" rx="6" class="box-core"/>
 <text x="98" y="46" text-anchor="middle" class="title">1. Read-only preflight</text>
 <text x="98" y="63" text-anchor="middle" class="mono">POST .../preflight</text>
 <text x="98" y="80" text-anchor="middle" class="small">source · resolved all</text>
-<text x="98" y="95" text-anchor="middle" class="small">Est. fee · cap 15 sat/vB</text>
+<text x="98" y="95" text-anchor="middle" class="small">3 speeds · cap 15 sat/vB</text>
 
 <rect x="208" y="24" width="164" height="84" rx="6" class="box-shell"/>
 <text x="290" y="46" text-anchor="middle" class="title">2. Persist &amp; send</text>
@@ -543,11 +543,11 @@ footer {
 <text x="412" y="258" class="small">Only one splice may be unlocked at a time.</text>
 <text x="412" y="280" class="small">Low bids hold this slot until confirmed; bump speeds it up.</text>
 </svg>
-<figcaption>Unnamed fee rates cap at 15 sat/vB (<code>--max-onchain-send-fee-rate-sat-per-vb</code>), separate from automatic splice-ins (25 sat/vB). Named rates bypass the cap; rates below the estimate require <code>below_estimate: true</code>.</figcaption>
+<figcaption>A send names a speed (<code>low</code>, <code>medium</code> by default, <code>high</code>) or its own rate, from 0.1 sat/vB. Speeds cap at 15 sat/vB (<code>--max-onchain-send-fee-rate-sat-per-vb</code>), separate from automatic splice-ins (25 sat/vB). Named rates bypass the cap; rates below the <code>medium</code> estimate require <code>below_estimate: true</code>.</figcaption>
 </figure>
 
 <ol class="steps">
-<li><strong>Single-snapshot estimate.</strong> <code>Wallet::preflight_onchain</code> reads one channel or BDK snapshot with zero KV writes and returns the source, resolved <code>all</code> amount, and fee.</li>
+<li><strong>Single-snapshot estimate.</strong> <code>Wallet::preflight_onchain_tiers</code> prices all three speeds from one read of the funds and estimates, and <code>preflight_onchain</code> prices a named rate. Neither writes to the store.</li>
 <li><strong>Overrides bound to the request.</strong> In <code>tender web</code>, <code>below_estimate</code> and <code>send_anyway</code> appear only after their refusal and clear on any form edit.</li>
 <li><strong>One splice slot.</strong> A splice-out locks at 1 confirmation so it remains replaceable by RBF until mined.</li>
 <li><strong>Channel-only splice RBF.</strong> Bumping a splice-out pays additional fees from the channel balance alone rather than sweeping unrelated coins.</li>

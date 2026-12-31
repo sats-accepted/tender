@@ -5224,6 +5224,172 @@ fn run_bump(wallet: &Wallet, id: &str, rate: &str) -> Result<(String, String), B
     Ok((parse_onchain_sent_txid(&ended.stdout)?, ended.stderr))
 }
 
+/// Spec 01, The API: the estimates, and a send priced at each of them without being made.
+fn assert_fee_tiers(wallet: &Wallet, recipient: &str) -> Result<(), Box<dyn Error>> {
+    let estimates: tender_api::OnchainFeeEstimates = wallet.api_get("/onchain-fee-estimates")?;
+    let (low, medium, high) = (
+        estimates.low_sat_per_kvb,
+        estimates.medium_sat_per_kvb,
+        estimates.high_sat_per_kvb,
+    );
+    assert_eq!(estimates.medium_sat_per_kvb, 5_000, "{estimates:?}");
+    assert!(
+        100 <= low && low <= medium && medium <= high,
+        "{estimates:?}"
+    );
+    assert_eq!(estimates.all_tiers_equal, low == high);
+    assert!(!estimates.at_minimum, "{estimates:?}");
+
+    let (status, _, body) = wallet.api_post(
+        "/onchain-payments/preflight-tiers",
+        &serde_json::json!({ "address": recipient, "amount_msat": "10000000" }),
+    )?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let tiers: tender_api::OnchainPaymentTierPreflight = serde_json::from_value(body)?;
+    assert_eq!(tiers.source, tender_api::OnchainTierSource::SpliceOut);
+    assert_eq!(tiers.limit_sat_per_kvb, 15_000);
+    assert_eq!(
+        tiers
+            .tiers
+            .each_ref()
+            .map(|tier| (tier.priority, tier.rate_sat_per_kvb, tier.over_limit)),
+        [
+            (tender_api::FeePriority::Low, low, low > 15_000),
+            (tender_api::FeePriority::Medium, medium, false),
+            (tender_api::FeePriority::High, high, high > 15_000),
+        ]
+    );
+    let [_, quoted, _] = &tiers.tiers;
+    assert!(
+        matches!(
+            quoted.outcome,
+            tender_api::OnchainTierOutcome::Available { .. }
+        ),
+        "{tiers:?}"
+    );
+    Ok(())
+}
+
+/// Spec 03, Fee rate: 100 sat/kvB (0.1 sat/vB) is the least a send, its preflight or a bump
+/// takes.
+fn assert_under_the_minimum_is_malformed(
+    wallet: &Wallet,
+    recipient: &str,
+    id: &str,
+) -> Result<(), Box<dyn Error>> {
+    let send = serde_json::json!({
+        "address": recipient,
+        "amount_msat": "10000000",
+        "fee_rate_sat_per_kvb": 99,
+        "below_estimate": true,
+    });
+    let new = serde_json::json!({
+        "id": id,
+        "address": recipient,
+        "amount_msat": "10000000",
+        "fee_rate_sat_per_kvb": 99,
+        "below_estimate": true,
+    });
+    for (path, body) in [
+        ("/onchain-payments/preflight".to_string(), send),
+        ("/onchain-payments".to_string(), new),
+        (
+            format!("/onchain-payments/{id}/bump"),
+            serde_json::json!({ "fee_rate_sat_per_kvb": 99 }),
+        ),
+    ] {
+        let (status, _, problem) = wallet.api_post(&path, &body)?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {problem}");
+        let field = |name: &str| problem.get(name).and_then(serde_json::Value::as_str);
+        assert_eq!(field("type"), Some("/problems/fee-rate-too-low"), "{path}");
+        assert!(
+            field("detail").is_some_and(|detail| detail.contains("100 sat/kvB (0.1 sat/vB)")),
+            "{path}: {problem}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs Docker and just images; run with just e2e"]
+fn a_splice_out_below_one_sat_per_vbyte_is_bumped_and_confirms() -> Result<(), Box<dyn Error>> {
+    const SEND_MSAT: &str = "20000000";
+
+    let (project, lsp_id) = connected_direct()?;
+    project.settle_fee_estimate(5)?;
+    let wallet = Wallet::new(&project, &lsp_id, NO_RGS, &[])?;
+    assert_eq!(receive(&wallet, &project, FIRST_MSAT)?, FIRST_RECEIVED);
+    project.mine(1)?;
+    lsp_at_tip(&project)?;
+    let opened_txid = funding_txid(&the_channel(&project)?)?.to_string();
+    let recipient = new_harness_address(&project)?;
+    let mut events = wallet.subscribe()?;
+
+    assert_fee_tiers(&wallet, &recipient)?;
+    let id = "73".repeat(32);
+    let path = format!("/onchain-payments/{id}");
+    assert_under_the_minimum_is_malformed(&wallet, &recipient, &id)?;
+
+    let (status, _, sent) = wallet.api_post(
+        "/onchain-payments",
+        &serde_json::json!({
+            "id": id,
+            "address": recipient,
+            "amount_msat": SEND_MSAT,
+            "fee_rate_sat_per_kvb": 200,
+            "below_estimate": true,
+        }),
+    )?;
+    assert_eq!(status, StatusCode::CREATED, "{sent}");
+    wait_for_onchain_event(
+        &mut events,
+        &wallet,
+        tender_api::EVENT_ONCHAIN_PAYMENT_CONFIRMING,
+        &path,
+    )?;
+    let low: tender_api::OnchainPayment = wallet.api_get(&path)?;
+    assert_eq!(low.fee_rate_sat_per_kvb, 200, "{low:?}");
+    let old_txid = low.txid.ok_or("a confirming send without a txid")?;
+    wait_for_tx_in_mempool(&project, &old_txid)?;
+
+    let mut bump_events = wallet.subscribe()?;
+    let (new_txid, _) = run_bump(&wallet, &id, "0.31")?;
+    assert_ne!(new_txid, old_txid);
+    wait_for_onchain_event(
+        &mut bump_events,
+        &wallet,
+        tender_api::EVENT_ONCHAIN_PAYMENT_CONFIRMING,
+        &path,
+    )?;
+    wait_for_tx_in_mempool(&project, &new_txid)?;
+    assert!(!raw_mempool(&project)?.contains(&old_txid));
+
+    project.mine(1)?;
+    lsp_at_tip(&project)?;
+    wait_for_onchain_event(
+        &mut bump_events,
+        &wallet,
+        tender_api::EVENT_ONCHAIN_PAYMENT_CONFIRMED,
+        &path,
+    )?;
+    let confirmed: tender_api::OnchainPayment = wallet.api_get(&path)?;
+    // 310 sat/kvB rounds up to 78 sat/kWu.
+    assert_eq!(
+        (
+            confirmed.state,
+            confirmed.txid,
+            confirmed.fee_rate_sat_per_kvb
+        ),
+        (
+            tender_api::OnchainPaymentState::Confirmed,
+            Some(new_txid.clone()),
+            312
+        )
+    );
+    assert_eq!(received_confirmed_btc(&project, &recipient)?, "0.00020000");
+    wait_for_splice_locked(&project, &wallet, &opened_txid, &new_txid)
+}
+
 #[test]
 #[ignore = "needs Docker and just images; run with just e2e"]
 fn a_splice_out_bid_low_is_bumped_and_confirms() -> Result<(), Box<dyn Error>> {

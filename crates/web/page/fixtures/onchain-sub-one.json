@@ -1,0 +1,24 @@
+[
+  {
+    "id": "3333333333333333333333333333333333333333333333333333333333333333",
+    "address": "bcrt1qfixtureaddress",
+    "amount_msat": "50000000",
+    "fee_rate_sat_per_kvb": 200,
+    "estimate_sat_per_kvb": 500,
+    "state": "confirming",
+    "txid": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    "fee_msat": null,
+    "confirmations": 0
+  },
+  {
+    "id": "3333333333333333333333333333333333333333333333333333333333333333",
+    "address": "bcrt1qfixtureaddress",
+    "amount_msat": null,
+    "fee_rate_sat_per_kvb": 200,
+    "estimate_sat_per_kvb": 500,
+    "state": "failed",
+    "failure": {
+      "reason": "counterparty_aborted"
+    }
+  }
+]

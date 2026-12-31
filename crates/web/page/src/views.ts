@@ -3,9 +3,24 @@
 
 import type { View } from "./activity.js";
 import { formatSatPerKvb, formatted } from "./amount.js";
-import type { ActivityEntry, Balance, Channel, Invoice, Msat, OnchainPayment, Payment } from "./domain.js";
+import type {
+  ActivityEntry,
+  Balance,
+  Channel,
+  FeePriority,
+  Invoice,
+  Msat,
+  OnchainPayment,
+  Payment,
+} from "./domain.js";
 import type { View as DetailView } from "./onchain_detail.js";
-import type { Fields as OnchainFields, View as OnchainView } from "./onchain_send.js";
+import {
+  type Fields as OnchainFields,
+  type View as OnchainView,
+  chosenQuote,
+  repriceable,
+  selectable,
+} from "./onchain_send.js";
 import { bars, encode } from "./qr.js";
 import type { Fields, Note, SendView } from "./send.js";
 import * as text from "./text.js";
@@ -119,7 +134,12 @@ function definitions(lines: readonly text.Line[]): HTMLDListElement {
 }
 
 export function onchainPayment(read: OnchainPayment): Node[] {
-  return [el("h2", "On-chain payment"), definitions(text.onchainLines(read))];
+  const hint = text.subOneHint(read);
+  return [
+    el("h2", "On-chain payment"),
+    definitions(text.onchainLines(read)),
+    ...(hint === null ? [] : [el("p", hint)]),
+  ];
 }
 
 export interface DetailActions {
@@ -132,7 +152,7 @@ export function onchainDetail(
   actions: DetailActions,
 ): { readonly root: HTMLElement; show(view: DetailView, canSend: boolean): void } {
   const read = el("section", el("h2", "On-chain payment"));
-  const rate = input("fee-rate", true);
+  const rate = rateInput("fee-rate");
   const bump = button("Bump fee", "submit");
   const form = submitted(el("form", el("label", "New fee rate, in sat/vB ", rate), bump), () => actions.bump(rate.value));
   form.hidden = true;
@@ -236,6 +256,12 @@ function input(name: string, numeric: boolean): HTMLInputElement {
   return made;
 }
 
+function rateInput(name: string): HTMLInputElement {
+  const made = input(name, false);
+  made.inputMode = "decimal";
+  return made;
+}
+
 function button(label: string, type: "button" | "submit", press?: () => void): HTMLButtonElement {
   const made = el("button", label);
   made.type = type;
@@ -330,6 +356,9 @@ export interface OnchainActions {
   review(fields: OnchainFields): void;
   edited(): void;
   takeOverride(): void;
+  choose(priority: FeePriority): void;
+  custom(typed: string): void;
+  useBelowEstimate(): void;
   back(): void;
   send(): void;
   sendAnyway(): void;
@@ -347,7 +376,6 @@ export function onchainForm(actions: OnchainActions): { readonly root: HTMLEleme
   all.addEventListener("change", () => {
     amount.disabled = all.checked;
   });
-  const feeRate = input("fee-rate", true);
   const review = button("Review", "submit");
   const taken = button("", "button", () => actions.takeOverride());
   const enter = submitted(
@@ -356,14 +384,13 @@ export function onchainForm(actions: OnchainActions): { readonly root: HTMLEleme
       el("label", "Address ", address),
       el("label", "Amount, in sats ", amount),
       el("label", all, " Send all"),
-      el("label", "Fee rate, in sat/vB (empty for the wallet's estimate) ", feeRate),
       review,
       " ",
       taken,
     ),
-    () => actions.review({ address: address.value, amount: amount.value, all: all.checked, feeRate: feeRate.value }),
+    () => actions.review({ address: address.value, amount: amount.value, all: all.checked }),
   );
-  [address, amount, feeRate].forEach((each) => each.addEventListener("input", () => actions.edited()));
+  [address, amount].forEach((each) => each.addEventListener("input", () => actions.edited()));
   all.addEventListener("change", () => actions.edited());
   const lines = el("section");
   const send = button("Send", "button", () => actions.send());
@@ -372,7 +399,20 @@ export function onchainForm(actions: OnchainActions): { readonly root: HTMLEleme
   const renewed = button("Send under a new id", "button", () => actions.sendUnderNewId());
   const check = button("Check the send", "button", () => actions.check());
   const back = button("Back", "button", () => actions.back());
-  const confirm = el("div", lines, send, anyway, below, renewed, " ", check, " ", back);
+  const notice = el("p");
+  const cards = el("div");
+  cards.className = "speeds";
+  const rate = rateInput("custom-fee-rate");
+  const useRate = button("Use this rate", "submit");
+  const useBelow = button("", "button", () => actions.useBelowEstimate());
+  const custom = el(
+    "details",
+    el("summary", "Custom rate"),
+    submitted(el("form", el("label", "Fee rate, in sat/vB ", rate), useRate, " ", useBelow), () =>
+      actions.custom(rate.value),
+    ),
+  );
+  const confirm = el("div", notice, cards, custom, lines, send, anyway, below, renewed, " ", check, " ", back);
   const note = el("p");
   note.setAttribute("role", "alert");
   const steps = el("div");
@@ -381,12 +421,13 @@ export function onchainForm(actions: OnchainActions): { readonly root: HTMLEleme
     root: el("div", steps, note),
     show: (view) => {
       const form = view.step === "confirm" ? confirm : enter;
-      if (form !== shown) {
+      const entered = form !== shown;
+      if (entered) {
         shown = form;
         steps.replaceChildren(form);
       }
       const checking = view.step === "checking";
-      [address, all, feeRate, review, taken].forEach((each) => (each.disabled = checking));
+      [address, all, review, taken].forEach((each) => (each.disabled = checking));
       amount.disabled = checking || all.checked;
       const named = (id: string | null, label: string): Node[] =>
         id === null ? [] : [link(`#/onchain-payments/${id}`, label)];
@@ -402,22 +443,39 @@ export function onchainForm(actions: OnchainActions): { readonly root: HTMLEleme
       if (view.step === "enter") {
         const { override } = view;
         taken.hidden = override === null;
-        taken.textContent =
-          override === null
-            ? ""
-            : override.kind === "belowEstimate"
-              ? `Review at ${formatSatPerKvb(override.rate)} anyway`
-              : "Review anyway";
+        taken.textContent = "Review anyway";
         note.replaceChildren(...said);
         return;
       }
-      const { offer, pending, busy } = view;
+      const { offer, pending, busy, tiers, belowRate } = view;
+      const open = repriceable(view);
+      const noticed = text.speedsNotice(tiers);
+      notice.textContent = noticed ?? "";
+      notice.hidden = noticed === null;
+      cards.hidden = text.oneSpeed(tiers);
+      cards.replaceChildren(
+        ...tiers.tiers.map((tier) => {
+          const card = button(text.speed(tier.priority), "button", () => actions.choose(tier.priority));
+          card.append(...text.speedCard(tier, tiers, pending.base.all === true).map((line) => el("span", line)));
+          card.ariaPressed = String(pending.fee?.kind === "priority" && pending.fee.priority === tier.priority);
+          card.disabled = !open || !selectable(tier);
+          return card;
+        }),
+      );
+      if (entered) {
+        rate.value = "";
+        custom.open = !text.oneSpeed(tiers) || pending.fee === null;
+      }
+      [rate, useRate].forEach((each) => (each.disabled = !open));
+      useBelow.hidden = belowRate === null;
+      useBelow.disabled = !open;
+      useBelow.textContent = belowRate === null ? "" : `Use ${formatSatPerKvb(belowRate)} anyway`;
       lines.replaceChildren(
-        ...text.onchainConfirmation(pending, view.preflight).map((line) => el("p", line)),
+        ...text.onchainConfirmation(pending, tiers).map((line) => el("p", line)),
         ...named(view.duplicateLink, "Show the earlier send"),
       );
       note.replaceChildren(...said);
-      send.hidden = offer.kind !== "none";
+      send.hidden = offer.kind !== "none" || chosenQuote(pending.fee, tiers) === null;
       send.textContent = pending.mayExist ? "Try again" : "Send";
       anyway.hidden = offer.kind !== "sendAnyway";
       below.hidden = offer.kind !== "belowEstimate";

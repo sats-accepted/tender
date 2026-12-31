@@ -21,6 +21,7 @@ import type {
   CloseFundingNeeded,
   Commitments,
   Failure,
+  FeePriority,
   Funding,
   HeldPart,
   Invoice,
@@ -35,6 +36,7 @@ import type {
   OnchainPaymentSource,
   OnchainPaymentState,
   OnchainSendState,
+  OnchainTierPreflight,
   Outpoint,
   Payment,
   PaymentPreflight,
@@ -49,6 +51,8 @@ import type {
   SharePercent,
   SignedMsat,
   StreamEvent,
+  TierOutcome,
+  TierQuote,
   Timestamp,
 } from "./domain.js";
 import { MIN_SAT_PER_KVB } from "./amount.js";
@@ -97,6 +101,7 @@ export type DecodeKind =
   | "OnchainSignedMissingConfirmations"
   | "OnchainSignedMissingFee"
   | "OnchainSignedMissingTxid"
+  | "OnchainTiersOrder"
   | "OnchainUnsignedWithBumpId"
   | "OnchainUnsignedWithSignedFields"
   | "PaidMissingAmounts"
@@ -1031,6 +1036,69 @@ export function onchainPreflight(value: unknown): OnchainPaymentPreflight {
     fee: msat(present(fields, "fee_msat", at), `${at}.fee_msat`),
     feeRate: rateOf("fee_rate_sat_per_kvb"),
     estimate: rateOf("estimate_sat_per_kvb"),
+  };
+  if (source === "direct") {
+    return { ...read, source, leftOut };
+  }
+  if (leftOut !== null) {
+    throw malformed(`${at}.left_out`, "absent for a splice-out");
+  }
+  return { ...read, source, leftOut };
+}
+
+function tierOutcome(value: unknown, at: string): TierOutcome {
+  const fields = object(value, at);
+  const kind = oneOf<TierOutcome["kind"]>(["available", "refused"], "a tier outcome")(
+    present(fields, "kind", at),
+    `${at}.kind`,
+  );
+  if (kind === "available") {
+    return {
+      kind,
+      amount: msat(present(fields, "amount_msat", at), `${at}.amount_msat`),
+      fee: msat(present(fields, "fee_msat", at), `${at}.fee_msat`),
+    };
+  }
+  const problem = object(present(fields, "problem", at), `${at}.problem`);
+  return {
+    kind,
+    title: string(present(problem, "title", `${at}.problem`), `${at}.problem.title`),
+    detail: string(present(problem, "detail", `${at}.problem`), `${at}.problem.detail`),
+  };
+}
+
+function tierQuote<P extends FeePriority>(value: unknown, priority: P, at: string): TierQuote<P> {
+  const fields = object(value, at);
+  const named = string(present(fields, "priority", at), `${at}.priority`);
+  if (named !== priority) {
+    throw new DecodeError("OnchainTiersOrder", `${at} is ${JSON.stringify(named)}, not ${priority}`);
+  }
+  return {
+    priority,
+    rate: sendRate(fields, "rate_sat_per_kvb", at, `on-chain ${priority} tier`),
+    overLimit: boolean(present(fields, "over_limit", at), `${at}.over_limit`),
+    outcome: tierOutcome(present(fields, "outcome", at), `${at}.outcome`),
+  };
+}
+
+export function onchainTiers(value: unknown): OnchainTierPreflight {
+  const at = "onchain_tiers";
+  const fields = object(value, at);
+  const source = onchainSource(present(fields, "source", at), `${at}.source`);
+  const leftOut = optional(fields, "left_out", leftOutCoins, at);
+  const tiers = present(fields, "tiers", at);
+  if (!Array.isArray(tiers) || tiers.length !== 3) {
+    throw malformed(`${at}.tiers`, "three tiers");
+  }
+  const read = {
+    limit: sendRate(fields, "limit_sat_per_kvb", at, "on-chain tier preflight"),
+    allTiersEqual: boolean(present(fields, "all_tiers_equal", at), `${at}.all_tiers_equal`),
+    atMinimum: boolean(present(fields, "at_minimum", at), `${at}.at_minimum`),
+    tiers: [
+      tierQuote(tiers[0], "low", `${at}.tiers[0]`),
+      tierQuote(tiers[1], "medium", `${at}.tiers[1]`),
+      tierQuote(tiers[2], "high", `${at}.tiers[2]`),
+    ] as const,
   };
   if (source === "direct") {
     return { ...read, source, leftOut };

@@ -147,9 +147,11 @@ pub enum Route {
     NewOnchainPayment,
     NewPayment,
     Node,
+    OnchainFeeEstimates,
     OnchainPayment(OnchainSendId),
     Payment(PaymentHash),
     PreflightOnchainPayment,
+    PreflightOnchainTiers,
     PreflightSend,
 }
 
@@ -161,6 +163,7 @@ impl Route {
             | Self::Channels
             | Self::Invoice(_)
             | Self::Node
+            | Self::OnchainFeeEstimates
             | Self::OnchainPayment(_)
             | Self::Payment(_) => Method::GET,
             Self::BumpOnchainPayment(_)
@@ -170,6 +173,7 @@ impl Route {
             | Self::NewOnchainPayment
             | Self::NewPayment
             | Self::PreflightOnchainPayment
+            | Self::PreflightOnchainTiers
             | Self::PreflightSend => Method::POST,
         }
     }
@@ -189,9 +193,11 @@ impl Route {
             Self::NewOnchainPayment => "/onchain-payments".to_string(),
             Self::NewPayment => "/payments".to_string(),
             Self::Node => "/node".to_string(),
+            Self::OnchainFeeEstimates => "/onchain-fee-estimates".to_string(),
             Self::OnchainPayment(id) => format!("/onchain-payments/{id}"),
             Self::Payment(hash) => format!("/payments/{hash}"),
             Self::PreflightOnchainPayment => "/onchain-payments/preflight".to_string(),
+            Self::PreflightOnchainTiers => "/onchain-payments/preflight-tiers".to_string(),
             Self::PreflightSend => "/payments/preflight".to_string(),
         }
     }
@@ -206,6 +212,7 @@ impl Route {
                 | Self::NewOnchainPayment
                 | Self::NewPayment
                 | Self::PreflightOnchainPayment
+                | Self::PreflightOnchainTiers
                 | Self::PreflightSend
         )
     }
@@ -407,11 +414,13 @@ enum Resource<'a> {
     Invoice(&'a str),
     Invoices,
     Node,
+    OnchainFeeEstimates,
     OnchainPayment(&'a str),
     OnchainPayments,
     Payment(&'a str),
     Payments,
     PreflightOnchainPayment,
+    PreflightOnchainTiers,
     PreflightSend,
     Session,
     Ticket,
@@ -430,10 +439,14 @@ impl<'a> Resource<'a> {
             "/api/events/ticket" => Some(Self::Ticket),
             "/api/invoices" => Some(Self::Invoices),
             "/api/node" => Some(Self::Node),
+            "/api/onchain-fee-estimates" => allow_send.then_some(Self::OnchainFeeEstimates),
             "/api/onchain-payments" => allow_send.then_some(Self::OnchainPayments),
             // Not left to the `/api/onchain-payments/` segment below, which would read it as an id.
             "/api/onchain-payments/preflight" => {
                 allow_send.then_some(Self::PreflightOnchainPayment)
+            }
+            "/api/onchain-payments/preflight-tiers" => {
+                allow_send.then_some(Self::PreflightOnchainTiers)
             }
             // Not left to the `/api/payments/` segment below, which would answer them 405 or 400.
             "/api/payments" => allow_send.then_some(Self::Payments),
@@ -474,6 +487,7 @@ impl<'a> Resource<'a> {
             | Self::Events
             | Self::Invoice(_)
             | Self::Node
+            | Self::OnchainFeeEstimates
             | Self::OnchainPayment(_)
             | Self::Payment(_) => "GET",
             Self::Addresses
@@ -483,6 +497,7 @@ impl<'a> Resource<'a> {
             | Self::OnchainPayments
             | Self::Payments
             | Self::PreflightOnchainPayment
+            | Self::PreflightOnchainTiers
             | Self::PreflightSend
             | Self::Session
             | Self::Ticket => "POST",
@@ -498,6 +513,7 @@ impl<'a> Resource<'a> {
             | Self::Events
             | Self::Invoice(_)
             | Self::Node
+            | Self::OnchainFeeEstimates
             | Self::OnchainPayment(_)
             | Self::Payment(_) => method == Method::GET,
             Self::Addresses
@@ -507,6 +523,7 @@ impl<'a> Resource<'a> {
             | Self::OnchainPayments
             | Self::Payments
             | Self::PreflightOnchainPayment
+            | Self::PreflightOnchainTiers
             | Self::PreflightSend
             | Self::Session
             | Self::Ticket => method == Method::POST,
@@ -524,6 +541,7 @@ impl<'a> Resource<'a> {
                 | Self::OnchainPayments
                 | Self::Payments
                 | Self::PreflightOnchainPayment
+                | Self::PreflightOnchainTiers
                 | Self::PreflightSend
                 | Self::Session
         )
@@ -732,11 +750,13 @@ fn check(head: &Parts, credentials: &Credentials, config: &Config) -> Result<Adm
         Resource::Invoice(segment) => Route::Invoice(PaymentHash(hex32(segment)?)),
         Resource::Invoices => Route::NewInvoice,
         Resource::Node => Route::Node,
+        Resource::OnchainFeeEstimates => Route::OnchainFeeEstimates,
         Resource::OnchainPayment(segment) => Route::OnchainPayment(OnchainSendId(hex32(segment)?)),
         Resource::OnchainPayments => Route::NewOnchainPayment,
         Resource::Payment(segment) => Route::Payment(PaymentHash(hex32(segment)?)),
         Resource::Payments => Route::NewPayment,
         Resource::PreflightOnchainPayment => Route::PreflightOnchainPayment,
+        Resource::PreflightOnchainTiers => Route::PreflightOnchainTiers,
         Resource::PreflightSend => Route::PreflightSend,
         Resource::Session => {
             return nonce
@@ -791,9 +811,11 @@ pub fn bridge_location(daemon: &str) -> Option<String> {
         | Resource::EstimateRoutingFee
         | Resource::Events
         | Resource::Invoices
+        | Resource::OnchainFeeEstimates
         | Resource::OnchainPayments
         | Resource::Payments
         | Resource::PreflightOnchainPayment
+        | Resource::PreflightOnchainTiers
         | Resource::PreflightSend
         | Resource::Session
         | Resource::Ticket => false,

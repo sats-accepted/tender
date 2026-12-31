@@ -641,8 +641,8 @@ detection.
 - `tender web` serves a web page of the wallet, and the part of the API the
   page uses, for the life of the command. Bare, it reads and receives; with
   `--allow-send` it also forwards a send (over Lightning or on chain), a
-  Lightning send's preflight and fee estimate, and an on-chain send's preflight
-  and bump,
+  Lightning send's preflight and fee estimate, and an on-chain send's fee
+  estimates, preflights and bump,
   and says on stderr at the start that its codes open sessions that can send.
   It is a client of the daemon's socket, as every CLI command is. The daemon
   does not serve anything else and does not hold a credential (Motivation). It
@@ -762,10 +762,12 @@ detection.
   `/api/channels`, `/api/invoices/{payment_hash}`,
   `/api/onchain-payments/{id}`, `/api/payments/{payment_hash}` and
   `/api/events`; `POST /api/invoices` and `/api/addresses`; and, only with
-  `--allow-send`, `POST /api/onchain-payments`,
-  `/api/onchain-payments/preflight`, `/api/onchain-payments/{id}/bump`,
-  `/api/payments`, `/api/payments/preflight` and `/api/payments/estimate-fee`.
-  Each of these six takes a JSON body under a session's token and a nonce. Without
+  `--allow-send`, `GET /api/onchain-fee-estimates` and
+  `POST /api/onchain-payments`, `/api/onchain-payments/preflight`,
+  `/api/onchain-payments/preflight-tiers`,
+  `/api/onchain-payments/{id}/bump`, `/api/payments`,
+  `/api/payments/preflight` and `/api/payments/estimate-fee`. Each of these
+  `POST`s takes a JSON body under a session's token and a nonce. Without
   `--allow-send` the bridge answers their paths as paths it does not serve
   (`404`, and `OPTIONS` gets `405` with an empty `Allow`), never with a
   `405` that names `POST`. It never forwards `/openapi.json`.
@@ -818,20 +820,34 @@ detection.
   It knows the event names of the `tender` it was built with, so another
   event of a newer daemon reaches it only through those reads.
 - The page sends on chain from a form apart from its Lightning send: an
-  address, an amount in whole sats or everything, and an optional fee rate.
-  It checks the form with `POST /api/onchain-payments/preflight` and posts
-  only from a confirmation of that answer: what would arrive, the fee and its
-  rate, whether the channel or on-chain coins pay, and for everything, any
-  coins left out (spec 03, Sends on chain). The send decides again, so these
-  can differ from what is sent. The page mints the send's `id` once for that
-  confirmation and never posts the send again by itself.
+  address and an amount in whole sats or everything. It checks the form with
+  `POST /api/onchain-payments/preflight-tiers` and posts only from a
+  confirmation of that answer: what would arrive, the fee and its rate,
+  whether the channel or on-chain coins pay, and for everything, any coins
+  left out (spec 03, Sends on chain). The send decides again, so these can
+  differ from what is sent.
+  - The confirmation offers the three speeds, each with its fee and rate, and
+    starts at `medium`, or `low` where `medium` is over the limit or refused,
+    or none. A speed over the limit cannot be chosen. Where the three rates are
+    equal, one sentence replaces them.
+  - A custom rate, at least 0.1 sat/vB with up to three decimals, is checked
+    with `POST /api/onchain-payments/preflight` before it can be sent.
+  - A splice-out's confirmation says that larger Lightning receives, another
+    send on chain and new deposits wait until it confirms, and below `medium`
+    that it can take a day.
+  - The page of a send below 1 sat/vB says to bump it while it is
+    `confirming`, and to retry at 1 sat/vB or more where it failed
+    `counterparty_aborted`.
+  - The page mints the send's `id` for a confirmation, a new one each time the
+    fee is chosen again, and never posts the send again by itself. The fee
+    cannot be chosen again while the send may exist or its `id` conflicts.
   - `send_anyway` and `below_estimate` are not on the form. The page offers
     each only after the refusal it answers, a
     `/problems/onchain-payment-duplicate` or a
-    `/problems/fee-rate-below-estimate`, and keeps both once chosen. An edit
-    of the form withdraws an offer not yet taken. A `send_anyway` offered by
-    the send, not the check, takes one new `id`, which every later retry
-    reuses.
+    `/problems/fee-rate-below-estimate`, and keeps `send_anyway` once chosen,
+    and `below_estimate` for as long as its rate is chosen. An edit of the form
+    withdraws an offer not yet taken. A `send_anyway` offered by the send, not
+    the check, takes one new `id`, which every later retry reuses.
   - On `/problems/onchain-payment-id-conflict` the page takes a new `id` only
     after a read shows that the send under the old one has `failed`.
   - The send may exist after any answer to the `POST` that is neither a
@@ -847,8 +863,9 @@ detection.
     them proves that an earlier attempt did not make the send.
   - Back and the switch are also disabled while a `POST` is in flight.
 - The page of a send on chain offers a fee bump while the send is
-  `confirming`, where the session can send. It takes a whole rate of at least
-  1 sat/vB and leaves the minimum for a replacement to the daemon.
+  `confirming`, where the session can send. It takes a rate of at least
+  0.1 sat/vB with up to three decimals and leaves the minimum for a
+  replacement to the daemon.
   - On a press the page reads the send, to learn the `txid` the bump sets out
     to replace. It posts nothing if that read fails or the send is no longer
     `confirming`. It posts once, never again by itself, and reads the send

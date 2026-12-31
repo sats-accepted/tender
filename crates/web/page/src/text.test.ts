@@ -9,7 +9,9 @@ import type {
   ActivityKind,
   Channel,
   Msat,
+  OnchainTierPreflight as Tiers,
   PendingPart,
+  SatPerKvb,
   SatPerVb,
   SharePercent,
   SignedMsat,
@@ -317,8 +319,8 @@ test("an on-chain send says pending only while negotiating, and an unknown or ze
     [
       ["negotiating", "Pending", undefined, undefined],
       ["confirming", "50000 sat", "unknown", "0"],
-      ["confirmed", "50000 sat", "0 sat", "3"],
-      ["conflicted", "50000 sat", "1410 sat", "0"],
+      ["confirmed", "50000 sat", "0 sat (12 sat/vB)", "3"],
+      ["conflicted", "50000 sat", "1410 sat (12 sat/vB)", "0"],
       ["failed", "Unknown", undefined, undefined],
     ],
   );
@@ -327,35 +329,116 @@ test("an on-chain send says pending only while negotiating, and an unknown or ze
   assert.equal(shown[4]?.get("Failure"), "peer_disconnected");
 });
 
-test("on-chain confirmation lines name the amount, fee, source and what was overridden", () => {
-  const [splice, , direct] = (fixture("onchain-preflight") as unknown[]).map(decode.onchainPreflight);
-  assert.ok(splice && direct);
+const [NORMAL, AT_MINIMUM, FLAT, HIGH_OVER, MEDIUM_OVER, ALL_OVER, DIRECT] = (
+  fixture("onchain-tiers") as unknown[]
+).map(decode.onchainTiers) as [Tiers, Tiers, Tiers, Tiers, Tiers, Tiers, Tiers];
+
+const WAIT =
+  "While this on-chain send waits to confirm, smaller Lightning payments still work, but you can't request " +
+  "larger Lightning payments, or make another on-chain send, until it confirms. New deposits are added after that.";
+const SLOW = "Low speed can take up to a day to confirm.";
+
+test("quiet or high fees are said above the speeds, and a normal mempool says nothing", () => {
+  assert.deepEqual([NORMAL, AT_MINIMUM, FLAT, HIGH_OVER, MEDIUM_OVER, ALL_OVER].map(text.speedsNotice), [
+    null,
+    "Network fees are at minimum (0.1 sat/vB).",
+    "All speeds are the same right now (2 sat/vB).",
+    null,
+    "Network fees are high right now (standard speed 20 sat/vB exceeds your 15 sat/vB limit). " +
+      "Choose Low or enter a custom rate to proceed.",
+    "Network fees are high right now (even Low at 16 sat/vB exceeds your 15 sat/vB limit). " +
+      "Wait for fees to drop or enter a custom rate to proceed.",
+  ]);
+  assert.deepEqual([NORMAL, AT_MINIMUM, FLAT, MEDIUM_OVER].map(text.oneSpeed), [false, true, true, false]);
+});
+
+test("a speed's card says its fee and rate, what all of it sends, and why it cannot be chosen", () => {
+  assert.deepEqual(["low", "medium", "high"].map((each) => text.speed(each as "low")), [
+    "Low · ~1 day",
+    "Medium · ~1 hour",
+    "High · ~10 min",
+  ]);
+  assert.deepEqual(text.speedCard(NORMAL.tiers[0], NORMAL, false), ["91 sat · 0.5 sat/vB"]);
+  assert.deepEqual(text.speedCard(NORMAL.tiers[1], NORMAL, true), ["142 sat · 0.782 sat/vB", "Send all: 50000 sat"]);
+  assert.deepEqual(text.speedCard(HIGH_OVER.tiers[2], HIGH_OVER, false), [
+    "3620 sat · 20 sat/vB",
+    "Exceeds your 15 sat/vB limit - use Custom rate to override",
+  ]);
+  assert.deepEqual(text.speedCard(DIRECT.tiers[2], DIRECT, true), ["A detail."]);
+});
+
+test("on-chain confirmation lines name the amount, fee, source and what a splice-out holds up", () => {
   const pending = { id: "aa".repeat(32), belowEstimate: false, sendAnyway: false, mayExist: false };
-  const all = { ...pending, base: { address: "bcrt1qtest", all: true } as const };
-  assert.deepEqual(text.onchainConfirmation(all, direct), [
+  const medium = { kind: "priority", priority: "medium" } as const;
+  const all = { ...pending, fee: medium, base: { address: "bcrt1qtest", all: true } as const };
+  assert.deepEqual(text.onchainConfirmation(all, DIRECT), [
     "To bcrt1qtest.",
     "Amount: All (50000 sat).",
     "Not included: 5000 sat locked.",
-    "Est. fee: ~321 sat (12 sat/vB).",
+    "Est. fee: ~142 sat (0.782 sat/vB).",
     "Sent from on-chain coins.",
   ]);
-  assert.deepEqual(text.onchainConfirmation(all, splice).slice(-1), ["Spliced out of the channel, which stays open."]);
-  const exact = { ...pending, base: { address: "bcrt1qtest", amount_msat: "50000000" } };
+  assert.deepEqual(text.onchainConfirmation(all, NORMAL).slice(-2), [
+    "Spliced out of the channel, which stays open.",
+    WAIT,
+  ]);
+  assert.deepEqual(text.onchainConfirmation({ ...all, fee: null }, ALL_OVER), [
+    "To bcrt1qtest.",
+    "Amount: All.",
+    "Spliced out of the channel, which stays open.",
+    WAIT,
+  ]);
+  const exact = { ...pending, fee: medium, base: { address: "bcrt1qtest", amount_msat: "50000000" } };
+  assert.deepEqual(text.onchainConfirmation({ ...exact, fee: { kind: "priority", priority: "low" } }, NORMAL), [
+    "To bcrt1qtest.",
+    "Amount 50000 sat, and the fee on top.",
+    "Est. fee: ~91 sat (0.5 sat/vB).",
+    "Spliced out of the channel.",
+    WAIT,
+    SLOW,
+  ]);
+
+  const [quote] = (fixture("onchain-preflight") as unknown[]).map(decode.onchainPreflight);
+  assert.ok(quote);
+  const custom = (rate: number, estimate: number) => ({
+    kind: "rate" as const,
+    rate: rate as SatPerKvb,
+    quote: { ...quote, feeRate: rate as SatPerKvb, estimate: estimate as SatPerKvb },
+  });
   assert.deepEqual(
     text.onchainConfirmation(
-      { ...exact, belowEstimate: true, sendAnyway: true },
-      { ...splice, estimate: 20_000 as typeof splice.estimate },
+      { ...exact, fee: custom(600, 782), belowEstimate: true, sendAnyway: true },
+      NORMAL,
     ),
     [
       "To bcrt1qtest.",
       "Amount 50000 sat, and the fee on top.",
-      "Est. fee: ~321 sat (12 sat/vB).",
+      "Est. fee: ~321 sat (0.6 sat/vB).",
       "Spliced out of the channel.",
-      "Below the estimate of 20 sat/vB, so it may take long to confirm.",
+      WAIT,
+      SLOW,
+      "Below the estimate of 0.782 sat/vB, so it may take long to confirm.",
       "Sent although an earlier send to this address and amount may still confirm.",
     ],
   );
-  assert.deepEqual(text.onchainConfirmation({ ...exact, belowEstimate: true }, splice).slice(-1), [
-    "Below the estimate, so it may take long to confirm.",
-  ]);
+  assert.deepEqual(
+    text.onchainConfirmation({ ...exact, fee: custom(2000, 782), belowEstimate: true }, NORMAL).slice(-2),
+    [WAIT, "Below the estimate, so it may take long to confirm."],
+  );
+});
+
+test("a send below 1 sat/vB says what to do while unconfirmed, and after the LSP aborts it", () => {
+  const [confirming, aborted] = (fixture("onchain-sub-one") as unknown[]).map(decode.onchainPayment);
+  assert.ok(confirming && aborted);
+  assert.equal(
+    text.subOneHint(confirming),
+    "Sub-1 sat/vB sends may not relay on all nodes. If this does not confirm, bump the fee above 1 sat/vB.",
+  );
+  assert.equal(
+    text.subOneHint(aborted),
+    "The LSP aborted this splice. If it does not accept sub-1 sat/vB rates, retry at 1 sat/vB or higher.",
+  );
+  const others = (fixture("onchain-payments") as unknown[]).map(decode.onchainPayment);
+  assert.deepEqual(others.map(text.subOneHint), others.map(() => null));
+  assert.equal(text.subOneHint({ ...confirming, feeRate: 1000 as SatPerKvb }), null);
 });

@@ -752,11 +752,15 @@ fn a_ticket_past_30_s_is_refused() {
     assert_eq!(refused(&mut run, &req), (Refusal::Unauthorized, false));
 }
 
-const SENDS: [(&str, &str); 6] = [
+const SENDS: [(&str, &str); 7] = [
     ("/api/onchain-payments", "/onchain-payments"),
     (
         "/api/onchain-payments/preflight",
         "/onchain-payments/preflight",
+    ),
+    (
+        "/api/onchain-payments/preflight-tiers",
+        "/onchain-payments/preflight-tiers",
     ),
     (
         "/api/onchain-payments/abababababababababababababababababababababababababababababababab/bump",
@@ -1258,15 +1262,17 @@ enum Kind {
     NewOnchainPayment,
     NewPayment,
     Node,
+    OnchainFeeEstimates,
     OnchainPayment,
     Page,
     Payment,
+    PreflightOnchainTiers,
     PreflightSend,
     Ticket,
 }
 
 impl Kind {
-    const ALL: [Self; 19] = [
+    const ALL: [Self; 21] = [
         Self::Activity,
         Self::Addresses,
         Self::Asset,
@@ -1281,27 +1287,34 @@ impl Kind {
         Self::NewOnchainPayment,
         Self::NewPayment,
         Self::Node,
+        Self::OnchainFeeEstimates,
         Self::OnchainPayment,
         Self::Page,
         Self::Payment,
+        Self::PreflightOnchainTiers,
         Self::PreflightSend,
         Self::Ticket,
     ];
 
     /// Whether it exists only with `--allow-send`.
     fn sends(self) -> bool {
+        self.sends_by_post() || matches!(self, Self::OnchainFeeEstimates)
+    }
+
+    fn sends_by_post(self) -> bool {
         matches!(
             self,
             Self::BumpOnchainPayment
                 | Self::EstimateRoutingFee
                 | Self::NewOnchainPayment
                 | Self::NewPayment
+                | Self::PreflightOnchainTiers
                 | Self::PreflightSend
         )
     }
 
     fn post(self) -> bool {
-        self.sends()
+        self.sends_by_post()
             || matches!(
                 self,
                 Self::Addresses | Self::Exchange | Self::Invoices | Self::Ticket
@@ -1320,7 +1333,7 @@ impl Kind {
     }
 
     fn json(self) -> bool {
-        self.sends() || matches!(self, Self::Exchange | Self::Invoices)
+        self.sends_by_post() || matches!(self, Self::Exchange | Self::Invoices)
     }
 
     fn allow(self) -> &'static str {
@@ -1346,8 +1359,10 @@ impl Kind {
             Self::NewOnchainPayment => Some("/onchain-payments".to_string()),
             Self::NewPayment => Some("/payments".to_string()),
             Self::Node => Some("/node".to_string()),
+            Self::OnchainFeeEstimates => Some("/onchain-fee-estimates".to_string()),
             Self::OnchainPayment => Some(format!("/onchain-payments/{}", hash())),
             Self::Payment => Some(format!("/payments/{}", hash())),
+            Self::PreflightOnchainTiers => Some("/onchain-payments/preflight-tiers".to_string()),
             Self::PreflightSend => Some("/payments/preflight".to_string()),
         }
     }
@@ -1373,9 +1388,11 @@ impl Kind {
             Self::NewOnchainPayment => "/api/onchain-payments".to_string(),
             Self::NewPayment => "/api/payments".to_string(),
             Self::Node => "/api/node".to_string(),
+            Self::OnchainFeeEstimates => "/api/onchain-fee-estimates".to_string(),
             Self::OnchainPayment => format!("/api/onchain-payments/{parameter}"),
             Self::Page => "/".to_string(),
             Self::Payment => format!("/api/payments/{parameter}"),
+            Self::PreflightOnchainTiers => "/api/onchain-payments/preflight-tiers".to_string(),
             Self::PreflightSend => "/api/payments/preflight".to_string(),
             Self::Ticket => "/api/events/ticket".to_string(),
         }

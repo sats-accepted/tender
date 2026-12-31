@@ -135,11 +135,11 @@ test("a bump reads the send, posts once, and reads it again", async () => {
   assert.deepEqual([gets.length, posts.length], [2, 1]);
 });
 
-test("a rate that is not a whole positive sat/vB reads and posts nothing", async () => {
+test("a rate under 0.1 sat/vB or finer than sat/kvB reads and posts nothing", async () => {
   const { flow, gets, last } = await shown();
-  for (const rate of ["", "0", "1.5", "-1", "1e3", "9007199254740992"]) {
+  for (const rate of ["", "0", "0.099", "0.1234", "-1", "1e3", "9007199254740992"]) {
     void flow.bump(rate);
-    assert.deepEqual([last().phase, last().note], ["idle", "The fee rate is a whole number of sat/vB, at least 1."]);
+    assert.deepEqual([last().phase, last().note], ["idle", "Enter at least 0.1 sat/vB."]);
   }
   assert.equal(gets.length, 0);
 });

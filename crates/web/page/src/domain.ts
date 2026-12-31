@@ -249,6 +249,33 @@ export type OnchainPaymentPreflight = {
   | { readonly source: Extract<OnchainPaymentSource, "splice_out">; readonly leftOut: null }
 );
 
+export type FeePriority = "high" | "low" | "medium";
+
+/** What a send at one priority would do: its cost, or why it would be refused. */
+export type TierOutcome =
+  | { readonly kind: "available"; readonly amount: Msat; readonly fee: Msat }
+  | { readonly kind: "refused"; readonly title: string; readonly detail: string };
+
+export interface TierQuote<P extends FeePriority = FeePriority> {
+  readonly priority: P;
+  readonly rate: SatPerKvb;
+  /** A send naming this priority is refused for its rate. */
+  readonly overLimit: boolean;
+  readonly outcome: TierOutcome;
+}
+
+/** A checked on-chain send priced at each priority; nothing of it is made. */
+export type OnchainTierPreflight = {
+  /** The most a priority may bid. */
+  readonly limit: SatPerKvb;
+  readonly allTiersEqual: boolean;
+  readonly atMinimum: boolean;
+  readonly tiers: readonly [TierQuote<"low">, TierQuote<"medium">, TierQuote<"high">];
+} & (
+  | { readonly source: Extract<OnchainPaymentSource, "direct">; readonly leftOut: LeftOutCoins | null }
+  | { readonly source: Extract<OnchainPaymentSource, "splice_out">; readonly leftOut: null }
+);
+
 /** How a channel was closed; only a cooperative close has a balance from before it, and a loss once settled. */
 export type Close =
   | { readonly type: "cooperative"; readonly state: "closing"; readonly balance: Msat | null }

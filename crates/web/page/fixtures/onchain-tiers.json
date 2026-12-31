@@ -1,0 +1,277 @@
+[
+  {
+    "source": "splice_out",
+    "limit_sat_per_kvb": 15000,
+    "all_tiers_equal": false,
+    "at_minimum": false,
+    "tiers": [
+      {
+        "priority": "low",
+        "rate_sat_per_kvb": 500,
+        "over_limit": false,
+        "outcome": {
+          "kind": "available",
+          "amount_msat": "50000000",
+          "fee_msat": "91000"
+        }
+      },
+      {
+        "priority": "medium",
+        "rate_sat_per_kvb": 782,
+        "over_limit": false,
+        "outcome": {
+          "kind": "available",
+          "amount_msat": "50000000",
+          "fee_msat": "142000"
+        }
+      },
+      {
+        "priority": "high",
+        "rate_sat_per_kvb": 3000,
+        "over_limit": false,
+        "outcome": {
+          "kind": "available",
+          "amount_msat": "50000000",
+          "fee_msat": "543000"
+        }
+      }
+    ]
+  },
+  {
+    "source": "splice_out",
+    "limit_sat_per_kvb": 15000,
+    "all_tiers_equal": true,
+    "at_minimum": true,
+    "tiers": [
+      {
+        "priority": "low",
+        "rate_sat_per_kvb": 100,
+        "over_limit": false,
+        "outcome": {
+          "kind": "available",
+          "amount_msat": "50000000",
+          "fee_msat": "19000"
+        }
+      },
+      {
+        "priority": "medium",
+        "rate_sat_per_kvb": 100,
+        "over_limit": false,
+        "outcome": {
+          "kind": "available",
+          "amount_msat": "50000000",
+          "fee_msat": "19000"
+        }
+      },
+      {
+        "priority": "high",
+        "rate_sat_per_kvb": 100,
+        "over_limit": false,
+        "outcome": {
+          "kind": "available",
+          "amount_msat": "50000000",
+          "fee_msat": "19000"
+        }
+      }
+    ]
+  },
+  {
+    "source": "splice_out",
+    "limit_sat_per_kvb": 15000,
+    "all_tiers_equal": true,
+    "at_minimum": false,
+    "tiers": [
+      {
+        "priority": "low",
+        "rate_sat_per_kvb": 2000,
+        "over_limit": false,
+        "outcome": {
+          "kind": "available",
+          "amount_msat": "50000000",
+          "fee_msat": "362000"
+        }
+      },
+      {
+        "priority": "medium",
+        "rate_sat_per_kvb": 2000,
+        "over_limit": false,
+        "outcome": {
+          "kind": "available",
+          "amount_msat": "50000000",
+          "fee_msat": "362000"
+        }
+      },
+      {
+        "priority": "high",
+        "rate_sat_per_kvb": 2000,
+        "over_limit": false,
+        "outcome": {
+          "kind": "available",
+          "amount_msat": "50000000",
+          "fee_msat": "362000"
+        }
+      }
+    ]
+  },
+  {
+    "source": "splice_out",
+    "limit_sat_per_kvb": 15000,
+    "all_tiers_equal": false,
+    "at_minimum": false,
+    "tiers": [
+      {
+        "priority": "low",
+        "rate_sat_per_kvb": 2000,
+        "over_limit": false,
+        "outcome": {
+          "kind": "available",
+          "amount_msat": "50000000",
+          "fee_msat": "362000"
+        }
+      },
+      {
+        "priority": "medium",
+        "rate_sat_per_kvb": 8000,
+        "over_limit": false,
+        "outcome": {
+          "kind": "available",
+          "amount_msat": "50000000",
+          "fee_msat": "1448000"
+        }
+      },
+      {
+        "priority": "high",
+        "rate_sat_per_kvb": 20000,
+        "over_limit": true,
+        "outcome": {
+          "kind": "available",
+          "amount_msat": "50000000",
+          "fee_msat": "3620000"
+        }
+      }
+    ]
+  },
+  {
+    "source": "splice_out",
+    "limit_sat_per_kvb": 15000,
+    "all_tiers_equal": false,
+    "at_minimum": false,
+    "tiers": [
+      {
+        "priority": "low",
+        "rate_sat_per_kvb": 2000,
+        "over_limit": false,
+        "outcome": {
+          "kind": "available",
+          "amount_msat": "50000000",
+          "fee_msat": "362000"
+        }
+      },
+      {
+        "priority": "medium",
+        "rate_sat_per_kvb": 20000,
+        "over_limit": true,
+        "outcome": {
+          "kind": "available",
+          "amount_msat": "50000000",
+          "fee_msat": "3620000"
+        }
+      },
+      {
+        "priority": "high",
+        "rate_sat_per_kvb": 30000,
+        "over_limit": true,
+        "outcome": {
+          "kind": "available",
+          "amount_msat": "50000000",
+          "fee_msat": "5430000"
+        }
+      }
+    ]
+  },
+  {
+    "source": "splice_out",
+    "limit_sat_per_kvb": 15000,
+    "all_tiers_equal": false,
+    "at_minimum": false,
+    "tiers": [
+      {
+        "priority": "low",
+        "rate_sat_per_kvb": 16000,
+        "over_limit": true,
+        "outcome": {
+          "kind": "available",
+          "amount_msat": "50000000",
+          "fee_msat": "2896000"
+        }
+      },
+      {
+        "priority": "medium",
+        "rate_sat_per_kvb": 20000,
+        "over_limit": true,
+        "outcome": {
+          "kind": "available",
+          "amount_msat": "50000000",
+          "fee_msat": "3620000"
+        }
+      },
+      {
+        "priority": "high",
+        "rate_sat_per_kvb": 30000,
+        "over_limit": true,
+        "outcome": {
+          "kind": "available",
+          "amount_msat": "50000000",
+          "fee_msat": "5430000"
+        }
+      }
+    ]
+  },
+  {
+    "source": "direct",
+    "left_out": {
+      "locked_msat": "5000000",
+      "unconfirmed_msat": "0"
+    },
+    "limit_sat_per_kvb": 15000,
+    "all_tiers_equal": false,
+    "at_minimum": false,
+    "tiers": [
+      {
+        "priority": "low",
+        "rate_sat_per_kvb": 500,
+        "over_limit": false,
+        "outcome": {
+          "kind": "available",
+          "amount_msat": "50000000",
+          "fee_msat": "91000"
+        }
+      },
+      {
+        "priority": "medium",
+        "rate_sat_per_kvb": 782,
+        "over_limit": false,
+        "outcome": {
+          "kind": "available",
+          "amount_msat": "50000000",
+          "fee_msat": "142000"
+        }
+      },
+      {
+        "priority": "high",
+        "rate_sat_per_kvb": 3000,
+        "over_limit": false,
+        "outcome": {
+          "kind": "refused",
+          "problem": {
+            "type": "/problems/amount-over-maximum",
+            "title": "A title",
+            "status": 422,
+            "detail": "A detail.",
+            "causes": []
+          }
+        }
+      }
+    ]
+  }
+]

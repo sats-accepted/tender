@@ -17,11 +17,11 @@ use tender_api::{
     EVENT_ONCHAIN_PAYMENT_CONFIRMING, EVENT_ONCHAIN_PAYMENT_CONFLICTED,
     EVENT_ONCHAIN_PAYMENT_FAILED, EVENT_ONCHAIN_RECEIVED, EVENT_PAYMENT_FAILED,
     EVENT_PAYMENT_SUCCEEDED, EVENT_SPLICE_IN_CONFIRMED, EVENT_SPLICE_IN_FAILED,
-    EVENT_SPLICE_IN_HELD, EVENT_SPLICE_IN_STARTED, Failure, Fee, HeldPart, Invoice, InvoiceState,
-    Lagged, LeftOutCoins, MsatString, Node, OnchainPayment, OnchainPaymentPreflight,
-    OnchainPaymentSource, OnchainPaymentState, Payment, PaymentPreflight, PaymentState,
-    PendingPart, PreflightAttempt, PreflightFit, ProblemDetails, RoutingFeeEstimate,
-    SignedMsatString,
+    EVENT_SPLICE_IN_HELD, EVENT_SPLICE_IN_STARTED, Failure, Fee, FeePriority, HeldPart, Invoice,
+    InvoiceState, Lagged, LeftOutCoins, MsatString, Node, OnchainPayment, OnchainPaymentPreflight,
+    OnchainPaymentSource, OnchainPaymentState, OnchainPaymentTierPreflight, OnchainTierOutcome,
+    OnchainTierQuote, OnchainTierSource, Payment, PaymentPreflight, PaymentState, PendingPart,
+    PreflightAttempt, PreflightFit, ProblemDetails, RoutingFeeEstimate, SignedMsatString,
 };
 use tender_core::activity::SignedMsat;
 use tender_core::amount::Msat;
@@ -561,6 +561,124 @@ fn onchain_preflights() -> Vec<OnchainPaymentPreflight> {
         2,
     );
     preflights
+}
+
+/// Tiers at `rates`, over a 15 sat/vB limit where above it.
+fn tier_preflight(source: OnchainTierSource, rates: [u64; 3]) -> OnchainPaymentTierPreflight {
+    let limit_sat_per_kvb = 15_000;
+    let tier = |priority, rate_sat_per_kvb: u64| {
+        // A splice-out of one input and output is about 181 vB.
+        let fee_sat = (rate_sat_per_kvb * 181).div_ceil(1_000);
+        OnchainTierQuote {
+            priority,
+            rate_sat_per_kvb,
+            over_limit: rate_sat_per_kvb > limit_sat_per_kvb,
+            outcome: OnchainTierOutcome::Available {
+                amount_msat: msat(50_000_000),
+                fee_msat: msat(fee_sat * 1_000),
+            },
+        }
+    };
+    let [low, medium, high] = rates;
+    OnchainPaymentTierPreflight {
+        source,
+        limit_sat_per_kvb,
+        all_tiers_equal: low == high,
+        at_minimum: high <= 100,
+        tiers: [
+            tier(FeePriority::Low, low),
+            tier(FeePriority::Medium, medium),
+            tier(FeePriority::High, high),
+        ],
+    }
+}
+
+/// In the order the page's tests name them: normal, at the minimum, flat, `high` over the
+/// limit, `medium` over, every tier over, and a direct send with a tier refused.
+fn onchain_tiers() -> Vec<OnchainPaymentTierPreflight> {
+    let splice = |rates| tier_preflight(OnchainTierSource::SpliceOut, rates);
+    let mut direct = tier_preflight(
+        OnchainTierSource::Direct {
+            left_out: Some(LeftOutCoins {
+                locked_msat: msat(5_000_000),
+                unconfirmed_msat: msat(0),
+            }),
+        },
+        [500, 782, 3_000],
+    );
+    if let Some(high) = direct.tiers.last_mut() {
+        high.outcome = OnchainTierOutcome::Refused {
+            problem: ProblemDetails {
+                kind: "/problems/amount-over-maximum".to_string(),
+                title: "A title".to_string(),
+                status: 422,
+                detail: "A detail.".to_string(),
+                causes: Vec::new(),
+                fields: serde_json::Map::new(),
+            },
+        };
+    }
+    let tiers = vec![
+        splice([500, 782, 3_000]),
+        splice([100, 100, 100]),
+        splice([2_000, 2_000, 2_000]),
+        splice([2_000, 8_000, 20_000]),
+        splice([2_000, 20_000, 30_000]),
+        splice([16_000, 20_000, 30_000]),
+        direct,
+    ];
+    covers(
+        &tiers,
+        |preflight| match preflight.source {
+            OnchainTierSource::Direct { .. } => 0,
+            OnchainTierSource::SpliceOut => 1,
+        },
+        2,
+    );
+    tiers
+}
+
+/// Sends below 1 sat/vB: one unconfirmed, and one the LSP aborted.
+fn sub_one_payments() -> Vec<OnchainPayment> {
+    let at_200 = |payment: OnchainPayment| OnchainPayment {
+        fee_rate_sat_per_kvb: 200,
+        estimate_sat_per_kvb: 500,
+        ..payment
+    };
+    vec![
+        at_200(onchain_payment(OnchainPaymentState::Confirming)),
+        OnchainPayment {
+            failure: Some(plain("counterparty_aborted")),
+            ..at_200(onchain_payment(OnchainPaymentState::Failed))
+        },
+    ]
+}
+
+fn invalid_onchain_tiers() -> Vec<Value> {
+    let normal = json!(onchain_tiers().first());
+    let refused = |kind: &str, edit: fn(&mut Value)| {
+        invalid(kind, "onchainTiers", with(normal.clone(), edit))
+    };
+    vec![
+        refused("OnchainTiersOrder", |p| {
+            p["tiers"][0]["priority"] = json!("high");
+        }),
+        refused("OnchainInvalidRate", |p| {
+            p["tiers"][1]["rate_sat_per_kvb"] = json!(99);
+        }),
+        refused("OnchainInvalidRate", |p| {
+            p["limit_sat_per_kvb"] = json!(0);
+        }),
+        refused("Malformed", |p| {
+            p["tiers"][2]["outcome"]["kind"] = json!("maybe");
+        }),
+        refused("Malformed", |p| {
+            p["tiers"] = json!([]);
+        }),
+        refused("Malformed", |p| {
+            p["left_out"] = json!({ "locked_msat": "1", "unconfirmed_msat": "0" });
+        }),
+    ]
 }
 
 /// Problems with the numbers the page reads, under the fields the daemon writes them in.
@@ -1632,6 +1750,7 @@ fn invalids() -> Vec<Value> {
         invalid_invoices(),
         invalid_onchain_payments(),
         invalid_onchain_preflights(),
+        invalid_onchain_tiers(),
         invalid_others(),
         invalid_payments(),
         invalid_sends(),
@@ -1694,6 +1813,8 @@ fn the_pages_fixtures_are_what_tender_api_serializes() {
     );
     json_fixture("onchain-payments", &onchain_payments());
     json_fixture("onchain-preflight", &onchain_preflights());
+    json_fixture("onchain-sub-one", &sub_one_payments());
+    json_fixture("onchain-tiers", &onchain_tiers());
     json_fixture("payments", &payments());
     json_fixture("preflight", &preflights());
     json_fixture("problems", &problems());

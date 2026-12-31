@@ -16,14 +16,18 @@ import type {
   OnchainPayment,
   OnchainPaymentPreflight,
   OnchainSendState,
+  OnchainTierPreflight,
+  TierQuote,
+  FeePriority,
   PaymentPreflight,
   PaymentState,
   PendingPart,
   RoutingFeeEstimate,
+  SatPerKvb,
   SignedSplice,
   Timestamp,
 } from "./domain.js";
-import type { Pending } from "./onchain_send.js";
+import { type Pending, chosenQuote } from "./onchain_send.js";
 
 /** A time as `YYYY-MM-DDTHH:MM:SSZ`, as the API wrote it. */
 export function time(at: Timestamp): string {
@@ -126,19 +130,85 @@ export function channel(open: Channel): readonly string[] {
   ];
 }
 
+const SPEEDS: Record<FeePriority, string> = {
+  high: "High · ~10 min",
+  low: "Low · ~1 day",
+  medium: "Medium · ~1 hour",
+};
+
+export function speed(priority: FeePriority): string {
+  return SPEEDS[priority];
+}
+
+/** Whether the speeds are one and the same, so a choice between them says nothing. */
+export function oneSpeed({ allTiersEqual, atMinimum }: OnchainTierPreflight): boolean {
+  return allTiersEqual || atMinimum;
+}
+
+/** What the lines of one speed's card say under its name. */
+export function speedCard(tier: TierQuote, tiers: OnchainTierPreflight, all: boolean): readonly string[] {
+  const { outcome, rate } = tier;
+  return [
+    ...(outcome.kind === "refused"
+      ? [outcome.detail]
+      : [
+          `${formatted(outcome.fee)} · ${formatSatPerKvb(rate)}`,
+          ...(all ? [`Send all: ${formatted(outcome.amount)}`] : []),
+        ]),
+    ...(tier.overLimit ? [`Exceeds your ${formatSatPerKvb(tiers.limit)} limit - use Custom rate to override`] : []),
+  ];
+}
+
+/** What is said above the speeds: that fees are high or quiet; null where the cards say enough. */
+export function speedsNotice(tiers: OnchainTierPreflight): string | null {
+  const [low, medium] = tiers.tiers;
+  const limit = formatSatPerKvb(tiers.limit);
+  if (low.overLimit) {
+    return (
+      `Network fees are high right now (even Low at ${formatSatPerKvb(low.rate)} exceeds your ${limit} limit). ` +
+      "Wait for fees to drop or enter a custom rate to proceed."
+    );
+  }
+  if (medium.overLimit) {
+    return (
+      `Network fees are high right now (standard speed ${formatSatPerKvb(medium.rate)} exceeds your ${limit} limit). ` +
+      "Choose Low or enter a custom rate to proceed."
+    );
+  }
+  if (tiers.atMinimum) {
+    return `Network fees are at minimum (${formatSatPerKvb(medium.rate)}).`;
+  }
+  return tiers.allTiersEqual ? `All speeds are the same right now (${formatSatPerKvb(medium.rate)}).` : null;
+}
+
+const SPLICE_OUT_WAIT =
+  "While this on-chain send waits to confirm, smaller Lightning payments still work, but you can't request " +
+  "larger Lightning payments, or make another on-chain send, until it confirms. New deposits are added after that.";
+
 /** What the payer confirms of an on-chain send, a line each. */
-export function onchainConfirmation(pending: Pending, preflight: OnchainPaymentPreflight): readonly string[] {
-  const { base } = pending;
+export function onchainConfirmation(pending: Pending, tiers: OnchainTierPreflight): readonly string[] {
+  const { base, fee } = pending;
+  const quote = chosenQuote(fee, tiers);
+  const [, medium] = tiers.tiers;
+  const slow =
+    fee !== null && (fee.kind === "priority" ? fee.priority === "low" : fee.rate < medium.rate);
+  // With one speed there are no cards to say why it cannot be sent.
+  const refusal = quote === null && oneSpeed(tiers) && medium.outcome.kind === "refused" ? [medium.outcome.detail] : [];
   return [
     `To ${base.address}.`,
     ...(base.all === true
-      ? [`Amount: All (${formatted(preflight.amount)}).`, ...leftOut(preflight)]
+      ? quote === null
+        ? ["Amount: All."]
+        : [`Amount: All (${formatted(quote.amount)}).`, ...leftOut(quote)]
       : [`Amount ${formatted(BigInt(base.amount_msat) as Msat)}, and the fee on top.`]),
-    `Est. fee: ~${formatted(preflight.fee)} (${formatSatPerKvb(preflight.feeRate)}).`,
-    preflight.source === "direct"
+    ...(quote === null ? [] : [`Est. fee: ~${formatted(quote.fee)} (${formatSatPerKvb(quote.feeRate)}).`]),
+    ...refusal,
+    tiers.source === "direct"
       ? "Sent from on-chain coins."
       : `Spliced out of the channel${base.all === true ? ", which stays open" : ""}.`,
-    ...belowEstimate(pending, preflight),
+    ...(tiers.source === "splice_out" ? [SPLICE_OUT_WAIT] : []),
+    ...(tiers.source === "splice_out" && slow ? ["Low speed can take up to a day to confirm."] : []),
+    ...(quote === null ? [] : belowEstimate(pending, quote)),
     ...(pending.sendAnyway ? ["Sent although an earlier send to this address and amount may still confirm."] : []),
   ];
 }
@@ -267,14 +337,14 @@ function amountLine(label: string, amount: Msat | null): Line {
   return line(label, amount === null ? "not known" : formatted(amount));
 }
 
-function signedLines(state: OnchainSendState): Line[] {
+function signedLines(state: OnchainSendState, feeRate: SatPerKvb): Line[] {
   switch (state.kind) {
     case "confirmed":
     case "confirming":
     case "conflicted":
       return [
         ...copied("Transaction", state.txid),
-        line("Fee", state.fee === null ? "unknown" : formatted(state.fee)),
+        line("Fee", state.fee === null ? "unknown" : `${formatted(state.fee)} (${formatSatPerKvb(feeRate)})`),
         line("Confirmations", String(state.confirmations)),
       ];
     case "failed":
@@ -282,6 +352,19 @@ function signedLines(state: OnchainSendState): Line[] {
     case "negotiating":
       return [];
   }
+}
+
+/** What to do about a send below 1 sat/vB that is stuck, or that the LSP aborted. */
+export function subOneHint({ feeRate, state }: OnchainPayment): string | null {
+  if (feeRate >= 1000) {
+    return null;
+  }
+  if (state.kind === "confirming") {
+    return "Sub-1 sat/vB sends may not relay on all nodes. If this does not confirm, bump the fee above 1 sat/vB.";
+  }
+  return state.kind === "failed" && state.failure.reason === "counterparty_aborted"
+    ? "The LSP aborted this splice. If it does not accept sub-1 sat/vB rates, retry at 1 sat/vB or higher."
+    : null;
 }
 
 /** An on-chain send's own resource; a failed one never says its amount is still to come. */
@@ -292,7 +375,7 @@ export function onchainLines(read: OnchainPayment): readonly Line[] {
     ...copied("Address", read.address),
     line("Amount", amount),
     line("Fee rate", `${formatSatPerKvb(read.feeRate)} (estimate ${formatSatPerKvb(read.estimate)})`),
-    ...signedLines(read.state),
+    ...signedLines(read.state, read.feeRate),
     ...copied("On-chain payment", read.id),
   ];
 }

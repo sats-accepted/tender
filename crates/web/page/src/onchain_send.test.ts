@@ -10,6 +10,7 @@ import {
   type NewOnchainPayment,
   OnchainSendFlow,
   type PreflightOnchainPayment,
+  type PreflightOnchainTiers,
   type View,
   onchainRequest,
   proof,
@@ -17,7 +18,7 @@ import {
 
 const EXISTING = "3".repeat(64);
 const [FIRST, SECOND, THIRD] = ["01", "02", "03"].map((byte) => byte.repeat(32)) as [string, string, string];
-const FIELDS: Fields = { address: "bcrt1qaddress", amount: "500", all: false, feeRate: "" };
+const FIELDS: Fields = { address: "bcrt1qaddress", amount: "500", all: false };
 
 const DUPLICATE = "/problems/onchain-payment-duplicate";
 const BELOW = "/problems/fee-rate-below-estimate";
@@ -25,6 +26,7 @@ const CONFLICT = "/problems/onchain-payment-id-conflict";
 const EXISTS = "/problems/onchain-payment-exists";
 
 const [QUOTE] = fixture("onchain-preflight") as unknown[];
+const [NORMAL, AT_MINIMUM, , HIGH_OVER, MEDIUM_OVER, ALL_OVER, DIRECT] = fixture("onchain-tiers") as unknown[];
 const payments = fixture("onchain-payments") as { id: string; state: string }[];
 const confirming = payments.find((payment) => payment.state === "confirming");
 const failedPayment = payments.find((payment) => payment.state === "failed");
@@ -46,7 +48,8 @@ interface Call {
 /** A flow whose requests wait until a test answers them, and whose ids count up. */
 function harness() {
   const posts: (Call & { path: string; body: NewOnchainPayment })[] = [];
-  const checks: (Call & { body: PreflightOnchainPayment })[] = [];
+  const checks: (Call & { body: PreflightOnchainTiers })[] = [];
+  const priced: (Call & { body: PreflightOnchainPayment })[] = [];
   const gets: (Call & { path: string })[] = [];
   const views: { view: View; locked: boolean }[] = [];
   const sent: string[] = [];
@@ -55,8 +58,10 @@ function harness() {
   const flow = new OnchainSendFlow({
     post: (path, body) =>
       new Promise((answer, fail) => {
-        if (path === "/api/onchain-payments/preflight") {
-          checks.push({ body, answer, fail });
+        if (path === "/api/onchain-payments/preflight-tiers") {
+          checks.push({ body: body as PreflightOnchainTiers, answer, fail });
+        } else if (path === "/api/onchain-payments/preflight") {
+          priced.push({ body: body as PreflightOnchainPayment, answer, fail });
         } else {
           posts.push({ path, body: body as NewOnchainPayment, answer, fail });
         }
@@ -91,47 +96,158 @@ function harness() {
     assert.ok(view?.step === "enter");
     return view;
   };
-  /** Answers the latest preflight. */
-  const quote = async (given: Answer = ok(QUOTE)): Promise<void> => {
+  /** Presses `run` for a custom rate and answers its check. */
+  const price = async (run: () => Promise<void>, given: Answer = ok(QUOTE)): Promise<PreflightOnchainPayment> => {
+    const before = priced.length;
+    void run.call(flow);
+    assert.equal(priced.length, before + 1);
+    priced[before]?.answer(given);
+    await settle();
+    return priced[before]!.body;
+  };
+  /** Answers the latest check of the speeds. */
+  const quote = async (given: Answer = ok(NORMAL)): Promise<void> => {
     checks.at(-1)?.answer(given);
     await settle();
   };
-  return { flow, posts, checks, gets, views, sent, failures, confirm, entered, press, check, quote };
+  return { flow, posts, checks, priced, gets, views, sent, failures, confirm, entered, press, check, price, quote };
 }
 
 /** A harness at the confirmation of `fields`. */
-async function reviewed(fields: Partial<Fields> = {}) {
+async function reviewed(fields: Partial<Fields> = {}, tiers: unknown = NORMAL) {
   const made = harness();
   made.flow.review({ ...FIELDS, ...fields });
-  await made.quote();
+  await made.quote(ok(tiers));
   return made;
 }
 
-test("the request is an amount or all, with an optional whole rate", () => {
-  assert.deepEqual(onchainRequest({ address: " a ", amount: "500", all: false, feeRate: " " }), {
+/** A harness at the confirmation, with 2 sat/vB chosen as a custom rate. */
+async function custom() {
+  const made = await reviewed();
+  await made.price(() => made.flow.custom("2"));
+  return made;
+}
+
+const BASE = { address: "bcrt1qaddress", amount_msat: "500000" };
+
+test("the request is an amount or all", () => {
+  assert.deepEqual(onchainRequest({ address: " a ", amount: "500", all: false }), {
     kind: "ok",
     body: { address: "a", amount_msat: "500000" },
   });
-  assert.deepEqual(onchainRequest({ address: "a", amount: "junk", all: true, feeRate: " 2 " }), {
+  assert.deepEqual(onchainRequest({ address: "a", amount: "junk", all: true }), {
     kind: "ok",
-    body: { address: "a", all: true, fee_rate_sat_per_kvb: 2000 },
+    body: { address: "a", all: true },
   });
 });
 
-test("an empty address, a zero or partial amount and a bad rate are refused", () => {
+test("an empty address and a zero or partial amount are refused", () => {
   const cases: [Partial<Fields>, string, string][] = [
     [{ address: "  " }, "address", "empty"],
     [{ amount: "" }, "amount", "empty"],
     [{ amount: "0" }, "amount", "zero"],
     [{ amount: "1.5" }, "amount", "notWholeSats"],
     [{ amount: "-1" }, "amount", "notWholeSats"],
-    [{ feeRate: "0" }, "feeRate", "notWholeRate"],
-    [{ feeRate: "1.5" }, "feeRate", "notWholeRate"],
-    [{ feeRate: "1e3" }, "feeRate", "notWholeRate"],
-    [{ feeRate: "9007199254740992" }, "feeRate", "notWholeRate"],
   ];
   for (const [fields, field, reason] of cases) {
     assert.deepEqual(onchainRequest({ ...FIELDS, ...fields }), { kind: "refused", field, reason });
+  }
+});
+
+test("medium is chosen, else low, else nothing", async () => {
+  for (const [tiers, fee] of [
+    [NORMAL, { kind: "priority", priority: "medium" }],
+    [AT_MINIMUM, { kind: "priority", priority: "medium" }],
+    [HIGH_OVER, { kind: "priority", priority: "medium" }],
+    [MEDIUM_OVER, { kind: "priority", priority: "low" }],
+    [ALL_OVER, null],
+    [DIRECT, { kind: "priority", priority: "medium" }],
+  ]) {
+    const { confirm } = await reviewed({}, tiers);
+    assert.deepEqual(confirm().pending.fee, fee);
+  }
+});
+
+test("with no speed to send and no custom rate, nothing is posted", async () => {
+  const { flow, posts, priced } = await reviewed({}, ALL_OVER);
+  void flow.send();
+  flow.choose("low");
+  void flow.send();
+  assert.deepEqual([posts.length, priced.length], [0, 0]);
+});
+
+test("a chosen speed is sent by name under a new id; one over the limit or refused is not chosen", async () => {
+  const { flow, press, confirm } = await reviewed();
+  flow.choose("high");
+  const sent = await press(flow.send, refusal("/problems/amount-over-maximum", 422));
+  assert.deepEqual(sent, { id: SECOND, ...BASE, fee_priority: "high" });
+  for (const tiers of [HIGH_OVER, DIRECT]) {
+    const made = await reviewed({}, tiers);
+    made.flow.choose("high");
+    assert.deepEqual(made.confirm().pending.fee, { kind: "priority", priority: "medium" });
+    assert.equal(confirm().pending.id, SECOND);
+  }
+});
+
+test("a custom rate is checked, then sent in sat/kvB under a new id", async () => {
+  const { flow, price, press, confirm } = await reviewed({}, ALL_OVER);
+  const checked = await price(() => flow.custom(" 0.2 "));
+  assert.deepEqual(checked, { ...BASE, fee_rate_sat_per_kvb: 200 });
+  assert.equal(confirm().pending.fee?.kind, "rate");
+  assert.deepEqual(await press(flow.send, refusal(DAEMON_FAILED, 502)), {
+    id: SECOND,
+    ...BASE,
+    fee_rate_sat_per_kvb: 200,
+  });
+});
+
+test("a rate that cannot be read is checked nowhere and leaves the choice", async () => {
+  const { flow, priced, confirm } = await reviewed();
+  await flow.custom("0.05");
+  assert.equal(priced.length, 0);
+  assert.equal(confirm().note, "Enter at least 0.1 sat/vB.");
+  assert.deepEqual(confirm().pending.fee, { kind: "priority", priority: "medium" });
+});
+
+test("a custom rate below the estimate is used only once allowed", async () => {
+  const { flow, price, press, confirm } = await reviewed();
+  await price(() => flow.custom("0.2"), refusal(BELOW, 422));
+  assert.equal(confirm().belowRate, 200);
+  assert.deepEqual(confirm().pending.fee, { kind: "priority", priority: "medium" });
+  const allowed = await price(flow.useBelowEstimate);
+  assert.deepEqual(allowed, { ...BASE, fee_rate_sat_per_kvb: 200, below_estimate: true });
+  assert.deepEqual([confirm().belowRate, confirm().pending.belowEstimate], [null, true]);
+  assert.deepEqual(await press(flow.send, refusal(DAEMON_FAILED, 502)), { id: SECOND, ...allowed });
+});
+
+test("a refused or failed custom check keeps the choice, and a late one is dropped", async () => {
+  const { flow, price, priced, views, failures, confirm } = await reviewed();
+  await price(() => flow.custom("2"), refusal("/problems/amount-over-maximum", 422));
+  assert.deepEqual([confirm().note, confirm().busy], ["t: d", false]);
+  assert.deepEqual(confirm().pending.fee, { kind: "priority", priority: "medium" });
+  void flow.custom("3");
+  void flow.send();
+  flow.choose("low");
+  priced.at(-1)?.fail(new Error("broke"));
+  await settle();
+  assert.deepEqual([confirm().note, failures.length], ["The check failed.", 1]);
+  void flow.custom("3");
+  flow.back();
+  const shown = views.length;
+  priced.at(-1)?.answer(ok(QUOTE));
+  await settle();
+  assert.equal(views.length, shown);
+});
+
+test("the fee is not chosen again while a send may exist or its id is another's", async () => {
+  for (const given of [refusal(DAEMON_FAILED, 502), refusal(CONFLICT, 409, FIRST)]) {
+    const { flow, priced, press, confirm } = await reviewed();
+    await press(flow.send, given);
+    const before = confirm().pending;
+    flow.choose("low");
+    void flow.custom("2");
+    assert.deepEqual(confirm().pending, before);
+    assert.equal(priced.length, 0);
   }
 });
 
@@ -155,7 +271,7 @@ test("a confirmation posts one id, once while in flight, and goes to the payment
   flow.back();
   assert.equal(posts.length, 1);
   assert.equal(posts[0]?.path, "/api/onchain-payments");
-  assert.deepEqual(posts[0]?.body, { id: FIRST, address: "bcrt1qaddress", amount_msat: "500000" });
+  assert.deepEqual(posts[0]?.body, { id: FIRST, ...BASE, fee_priority: "medium" });
   assert.ok(confirm().busy && confirm().locked);
   posts[0]?.answer(ok(confirming, 201));
   await settle();
@@ -272,15 +388,14 @@ test("send anyway mints one id, however often it is pressed after a failure", as
 });
 
 test("duplicate then below estimate keeps both overrides under one id", async () => {
-  const { flow, press, confirm } = await reviewed({ feeRate: "2" });
+  const { flow, press, confirm } = await custom();
   await press(flow.send, refusal(DUPLICATE, 409, EXISTING));
   await press(flow.sendAnyway, refusal(BELOW, 422));
   assert.deepEqual(confirm().offer, { kind: "belowEstimate", rate: 2000 });
   const both = await press(flow.sendBelowEstimate, refusal(DAEMON_FAILED, 502));
   assert.deepEqual(both, {
-    id: SECOND,
-    address: "bcrt1qaddress",
-    amount_msat: "500000",
+    id: THIRD,
+    ...BASE,
     fee_rate_sat_per_kvb: 2000,
     below_estimate: true,
     send_anyway: true,
@@ -297,7 +412,7 @@ test("an override not offered posts nothing", async () => {
 });
 
 test("below estimate is offered by its type, not by a problem naming an estimate", async () => {
-  const { flow, press, confirm } = await reviewed({ feeRate: "2" });
+  const { flow, press, confirm } = await custom();
   const overLimit = parsed(
     422,
     new TextEncoder().encode(
@@ -368,9 +483,9 @@ test("a check blocks a second one, mints nothing until answered, and is dropped 
     flow.review(FIELDS);
     flow.takeOverride();
     assert.equal(checks.length, 1);
-    assert.deepEqual(checks[0]?.body, { address: "bcrt1qaddress", amount_msat: "500000" });
+    assert.deepEqual(checks[0]?.body, BASE);
     assert.deepEqual(views.at(-1), {
-      view: { step: "checking", base: { address: "bcrt1qaddress", amount_msat: "500000" } },
+      view: { step: "checking", base: BASE },
       locked: false,
     });
     left(flow);
@@ -385,7 +500,6 @@ test("a check that is refused returns to the form with what the answer says", as
     ["/problems/fee-rate-over-limit", 422],
     ["/problems/amount-over-maximum", 422],
     ["/problems/channel-unusable", 503],
-    [BELOW, 422],
   ] as const) {
     const { flow, posts, entered, quote } = harness();
     flow.review(FIELDS);
@@ -404,26 +518,18 @@ test("a check that throws returns to the form and is reported", async () => {
   assert.equal(failures.length, 1);
 });
 
-test("overrides taken at the form accumulate and reach the confirmation and the send", async () => {
-  const orders = [
-    [refusal(DUPLICATE, 409, EXISTING), refusal(BELOW, 422)],
-    [refusal(BELOW, 422), refusal(DUPLICATE, 409, EXISTING)],
-  ];
-  for (const refusals of orders) {
-    const { flow, checks, entered, press, confirm, quote } = harness();
-    flow.review({ ...FIELDS, feeRate: "2" });
-    for (const given of refusals) {
-      await quote(given);
-      assert.ok(entered().override !== null);
-      flow.takeOverride();
-    }
-    await quote();
-    const overrides = { below_estimate: true, send_anyway: true };
-    const base = { address: "bcrt1qaddress", amount_msat: "500000", fee_rate_sat_per_kvb: 2000 };
-    assert.deepEqual(checks.at(-1)?.body, { ...base, ...overrides });
-    assert.equal(confirm().duplicateLink, EXISTING);
-    assert.deepEqual(await press(flow.send, refusal(DAEMON_FAILED, 502)), { id: FIRST, ...base, ...overrides });
-  }
+test("the duplicate override taken at the form reaches the confirmation, a custom check and the send", async () => {
+  const { flow, checks, entered, price, press, confirm, quote } = harness();
+  flow.review(FIELDS);
+  await quote(refusal(DUPLICATE, 409, EXISTING));
+  assert.ok(entered().override !== null);
+  flow.takeOverride();
+  await quote();
+  assert.deepEqual(checks.at(-1)?.body, { ...BASE, send_anyway: true });
+  assert.equal(confirm().duplicateLink, EXISTING);
+  const checked = await price(() => flow.custom("2"));
+  assert.deepEqual(checked, { ...BASE, fee_rate_sat_per_kvb: 2000, send_anyway: true });
+  assert.deepEqual(await press(flow.send, refusal(DAEMON_FAILED, 502)), { id: SECOND, ...checked });
 });
 
 test("an edit of the form drops the override, so it never applies to another request", async () => {

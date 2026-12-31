@@ -1,9 +1,10 @@
 // Spec 01, The web bridge: an on-chain send's page: its state, and the fee bump posted from it.
 
-import { wholeRate } from "./amount.js";
+import { decimalRate } from "./amount.js";
 import { type Answer, DAEMON_UNREACHABLE } from "./api.js";
 import * as decode from "./decode.js";
 import type { Failure, OnchainPayment, SatPerKvb, StreamEvent } from "./domain.js";
+import { ENTER_A_RATE } from "./onchain_send.js";
 import { type Outcome, outcome } from "./outcome.js";
 import * as text from "./text.js";
 
@@ -188,9 +189,9 @@ export class OnchainDetailFlow {
     if (busy || !this.source.canSend || this.#payment?.state.kind !== "confirming") {
       return;
     }
-    const rate = wholeRate(typed.trim());
+    const rate = decimalRate(typed.trim());
     if (rate === null) {
-      this.#note = "The fee rate is a whole number of sat/vB, at least 1.";
+      this.#note = ENTER_A_RATE;
       this.#show();
       return;
     }

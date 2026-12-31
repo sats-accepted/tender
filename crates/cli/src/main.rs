@@ -325,7 +325,7 @@ enum CliError {
         refusal: Box<ClientError>,
     },
     #[error(
-        "on-chain options (`all`, --fee-rate, --below-estimate, --id, --send-anyway) apply only to on-chain addresses"
+        "on-chain options (`all`, --fee-rate, --fee-priority, --below-estimate, --id, --send-anyway) apply only to on-chain addresses"
     )]
     OnchainOptionForLightning,
     #[error("on-chain payment {path} failed: {failure}")]

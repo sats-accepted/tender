@@ -607,6 +607,50 @@ async fn an_onchain_preflight_is_forwarded_and_a_duplicates_location_is_moved_un
 }
 
 #[tokio::test]
+async fn the_fee_estimates_and_tier_preflight_exist_only_with_allow_send() {
+    let dir = Dir::new("fee-tiers");
+    let daemon = Daemon::start(&dir.socket(), |_| json(StatusCode::OK, "{}"));
+    let requests = || {
+        [
+            empty_body(api(Method::GET, "/api/onchain-fee-estimates")),
+            api(Method::POST, "/api/onchain-payments/preflight-tiers")
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from_static(br#"{"all":true}"#)))
+                .unwrap(),
+        ]
+    };
+    let (receive_only, _) = state(dir.socket());
+    for request in requests() {
+        let (answer, body) = handled(&receive_only, request).await;
+        assert_eq!(answer.status(), StatusCode::NOT_FOUND);
+        assert_eq!(problem_type(&body), "/problems/web-not-found");
+    }
+    assert!(daemon.seen().is_empty());
+
+    let (sending, _) = state_allowing(dir.socket(), true);
+    for request in requests() {
+        let (answer, body) = handled(&sending, request).await;
+        assert_eq!(answer.status(), StatusCode::OK);
+        assert!(verifies(&answer, &body, SignedBy::Session(&session())));
+    }
+    let seen: Vec<(Method, String)> = daemon
+        .seen()
+        .iter()
+        .map(|seen| (seen.method.clone(), seen.target.clone()))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (Method::GET, "/onchain-fee-estimates".to_string()),
+            (
+                Method::POST,
+                "/onchain-payments/preflight-tiers".to_string()
+            ),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn activity_forwards_its_cursor_and_signs_the_daemons_answer() {
     let dir = Dir::new("activity");
     let daemon = Daemon::start(&dir.socket(), |seen| match seen.target.as_str() {
@@ -1823,7 +1867,7 @@ async fn without_allow_send_an_onchain_send_is_read_but_neither_made_nor_bumped(
 
 #[tokio::test]
 async fn with_allow_send_an_onchain_send_and_its_bump_forward_their_json_and_move_location() {
-    let request: &[u8] = br#"{"fee_rate_sat_per_vb":5}"#;
+    let request: &[u8] = br#"{"fee_rate_sat_per_kvb":5000}"#;
     for status in [StatusCode::CREATED, StatusCode::OK, StatusCode::CONFLICT] {
         let dir = Dir::new(&format!("onchain-{}", status.as_u16()));
         let daemon = Daemon::start(&dir.socket(), move |_| Reply::Json {

@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { balanceFormatted, formatSatPerKvb, formatted, MAX_SATS, sats, signedFormatted, wholeRate } from "./amount.js";
+import { balanceFormatted, decimalRate, formatSatPerKvb, formatted, MAX_SATS, sats, signedFormatted } from "./amount.js";
 import type { Msat, SatPerKvb, SignedMsat } from "./domain.js";
 
 test("whole sats are millisatoshis a thousand times over, from 0 up to u64::MAX / 1000", () => {
@@ -41,8 +41,17 @@ test("a change shows its sign, to the millisatoshi, and zero shows none", () => 
   assert.equal(balanceFormatted(-5_000n as SignedMsat), "-5 sat");
 });
 
-test("a send's fee rate is typed in whole sat/vB and shown as exact sat/vB", () => {
-  assert.deepEqual(["1", "25", "0", "1.5", "9007199254741"].map(wholeRate), [1000, 25_000, null, null, null]);
+test("a send's fee rate is typed in sat/vB to three decimals, from 0.1, as exact sat/kvB", () => {
+  assert.deepEqual(
+    ["0.1", "0.100", "0.2", "0.31", "1", "1.012", "1.5", "25"].map(decimalRate),
+    [100, 100, 200, 310, 1000, 1012, 1500, 25_000],
+  );
+  for (const typed of ["", "0", "0.099", "0.1000", ".5", "1.", "-1", "1e3", "1,5", " 1", "9007199254741"]) {
+    assert.equal(decimalRate(typed), null, typed);
+  }
+});
+
+test("a rate is shown as exact sat/vB", () => {
   assert.deepEqual(
     [100, 150, 1000, 1012, 15_000].map((rate) => formatSatPerKvb(rate as SatPerKvb)),
     ["0.1 sat/vB", "0.15 sat/vB", "1 sat/vB", "1.012 sat/vB", "15 sat/vB"],

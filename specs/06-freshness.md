@@ -149,10 +149,10 @@ the `VssStoreBuildError` named below.
 
 ### Conditional per-key versions and sealed blob versions
 
-- In the same LDK Node fork step as the lease-epoch client (spec 05),
-  `VssStore` replaces per-key `version = -1` with real conditional per-key
-  versions while keeping `global_version = None` so unrelated non-money writes
-  run concurrently:
+- In `crates/ldk-engine` (`tender-ldk-engine`), alongside the lease-epoch
+  client (spec 05), `VssStore` replaces per-key `version = -1` with real
+  conditional per-key versions while keeping `global_version = None` so
+  unrelated non-money writes run concurrently:
   - on open, `VssStore` caches per-key versions from startup reads and manifest
     lookups. For any other key mutated later with no cached version, `VssStore`
     queries `ListKeyVersions(key_prefix = obfuscated_key, page_size = 1)` once
@@ -281,8 +281,9 @@ the `VssStoreBuildError` named below.
 ### Opt-in `FreshnessCell`, write order and write classes
 
 - **Trait**: `FreshnessCell`, with `read` and `write` keyed by
-  `StoreIdentity`. LDK Node owns it and its types
-  (`ldk_node::io::vss_store`), and `tender-node` re-exports them.
+  `StoreIdentity`. `tender-ldk-engine` owns it and its types
+  (`tender_ldk_engine::io::vss_store`), and `tender-node` re-exports them
+  (`tender_node::io::vss_store`).
 - **Failure-atomicity and durability contract**: `write` must be both
   **failure-atomic** (crash, reset or power loss during `write` leaves either
   the complete previous or complete new `FreshnessCellState`, never torn or
@@ -559,12 +560,12 @@ It does not own:
 - Seed-only recovery when a store is genuinely lost or stale (spec 02).
 - Prepared direct-send reconciliation semantics (spec 03).
 
-This spec requires an LDK Node fork patch implementing the `VssStore` rules
-under Behaviour (conditional per-key versions, sealed blob versions, atomic
-`vss_freshness_manifest`, money-state freshness-gate freezing, pre-build
-verification with pinned snapshot consumption, `n + 1` cell catch-up, and
-optional `FreshnessCell` / `HandedOff` integration), delivered in the same fork
-step as spec 05's lease-epoch client and offered upstream.
+This spec requires `crates/ldk-engine` (`tender-ldk-engine`) to implement the
+`VssStore` rules under Behaviour (conditional per-key versions, sealed blob
+versions, atomic `vss_freshness_manifest`, money-state freshness-gate freezing,
+pre-build verification with pinned snapshot consumption, `n + 1` cell catch-up,
+and optional `FreshnessCell` / `HandedOff` integration), alongside spec 05's
+lease-epoch client and offered upstream to LDK Node.
 
 Constraints:
 - Running VSS without a `FreshnessCell` is the default stateless VSS mode. It

@@ -24,9 +24,9 @@ channel. The wallet splices in every confirmed coin itself, and no surface
 has a command for it.
 
 **Rejected: checking for new coins on a timer.** That is a poll for
-something LDK Node knows the moment its on-chain sync applies. The wallet's
-LDK Node fork raises an event instead (External evidence), and the patch is
-offered upstream.
+something `tender-ldk-engine` knows the moment its on-chain sync applies.
+`crates/ldk-engine` raises an event instead (External evidence), and the
+patch is offered upstream to LDK Node.
 
 **Rejected: splicing in unconfirmed coins.** LDK Node funds splices from
 confirmed coins only (External evidence). If the sender replaces an
@@ -922,8 +922,8 @@ earlier can already read the deposit and raise its `splice_in_held` or
   signed transaction before returning its `txid` to the caller (External
   evidence), which would let a crash in between look unsigned on restart and
   allow a duplicate send on retry. Instead, direct sends and direct bumps use
-  a prepare-persist-broadcast flow in our LDK Node fork (Boundaries &
-  constraints):
+  a prepare-persist-broadcast flow in `crates/ldk-engine` (`tender-ldk-engine`,
+  Boundaries & constraints):
   1. under the per-`id` lock, Tender persists the unsigned intent (or pending
      bump) in `onchain_payments/<id>` before calling LDK Node;
   2. LDK Node builds and signs the transaction, persists the
@@ -1083,7 +1083,7 @@ earlier can already read the deposit and raise its `splice_in_held` or
   signed versions and pre-signing failure (`failed`), never a final `confirmed`
   or `conflicted` state. Whether a signed send is `confirming`, `confirmed` or
   `conflicted` is derived on read from the node's current chain view and
-  pending splices (including external splice-outs tracked by the LDK Node fork
+  pending splices (including external splice-outs tracked by `crates/ldk-engine`
   across later splices and channel closes, Boundaries & constraints), over the
   versions on record and the rounds LDK Node calls signed, whose fee and rate
   are known only while LDK lists them. It reports the confirmed version's

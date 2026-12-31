@@ -901,7 +901,8 @@ checked on the date in External evidence.
     `ldk-node#1050` (serialised `EventQueue`), and optional `aws-lc-rs` rustls
     provider (`23d1c3b`, spec 01), trimmed in-repo to Esplora, SQLite/VSS, and
     LSPS2 client (UniFFI, bitcoind, filesystem/postgres stores, LSPS1, LSPS2
-    service, probing, LNURL-auth, and BOLT 12 wrappers removed; `OnionMessenger`,
+    service, probing, forwarding, keysend, HRN/unified, async payments,
+    LNURL-auth, and BOLT 12 wrappers removed; `OnionMessenger`,
     `LSPS2Router`, `LSPS2Client`, `PaymentMetadata`, and `PaymentKind` TLV
     compatibility preserved). Carries wallet-only patches
     detailed in specs 01, 03, 04, 05 and 06 and listed in Open questions (Leaving
@@ -1192,9 +1193,10 @@ checked on the date in External evidence.
   `bitreq` fork below.
 - **`bitreq`** (`github.com/amackillop/corepc`, branch `keep-alive-0.3.8`
   `a3c8aa8` on 0.3.8; checked 2026-12-30): HTTP/1.1 connection reuse with a
-  5 s idle limit, and a separate cap on error response bodies. LDK Node and
-  `vss-client-ng` both name it `rev = "a3c8aa8"`; Cargo builds a second
-  `bitreq` for another spelling of the same commit.
+  5 s idle limit, and a separate cap on error response bodies.
+  `vss-client-ng` and our workspace `[patch.crates-io]` both name it
+  `rev = "a3c8aa8"`; Cargo builds a second `bitreq` for another spelling of
+  the same commit.
 - **`vss-server`** (`github.com/amackillop/vss-server`, branch `wallet-lease`
   `6b123c1` on upstream `4063706`; checked 2026-12-30): adds the lease tables,
   the four lease RPCs, write fencing, byte limits on `user_token`, `store_id`
@@ -1221,9 +1223,10 @@ checked on the date in External evidence.
   versions to `VersionReq::STAR` (`src/graph/summaries/package_set.rs:235-236`),
   which matches no prerelease (`lightning` is `0.3.0-rc5`). Because hakari
   then omits `lightning` from the workspace-hack, the workspace-hack lists
-  `lightning` with `dnssec` (the feature `bitcoin-payment-instructions` turns
-  on) so members reaching `lightning` only through LDK Node do not compile
-  `lightning` and LDK Node a second time.
+  `lightning` with `features = ["dnssec", "std"]` (`dnssec` is the feature
+  `bitcoin-payment-instructions` turns on) so members reaching `lightning` only
+  through `tender-ldk-engine` do not compile `lightning` and `tender-ldk-engine`
+  a second time.
 - **`orange-sdk`** (checked 2026-11-15 at `main` `4acb3bc`): not on crates.io
   (last tag `v0.1.0-alpha.1`, 2025-09-15); builds Spark with `spark_config:
   None`, wiring it to hosted operators on every network.
@@ -1275,9 +1278,10 @@ checked on the date in External evidence.
   (Delving Bitcoin 1453). Both ends are ours, so it can ship before it is a
   bLIP. Settled by a spec for force-closes, and by whether LDK can carry the
   extra signatures.
-- **Leaving the forks.** The wallet runs the fork's LDK Node `6d3123f` on
-  rust-lightning `1e8a300cc` and the LSP its `8902f23` on rust-lightning
-  `8653ce2e1` (both on branch `wallet-0.3`), through LDK Server `3c4a656`. The
+- **Leaving the forks.** The wallet extracts the fork's LDK Node `6d3123f` into
+  the internal `crates/ldk-engine` crate on rust-lightning `1e8a300cc`, and the
+  LSP runs its `8902f23` on rust-lightning `8653ce2e1` (both on branch
+  `wallet-0.3`), through LDK Server `3c4a656`. The
   wallet also takes esplora-client, bdk_esplora, bitreq, vss-client-ng and
   bitcoin-payment-instructions from forks (External evidence). Settled when
   the upstream projects take the following:

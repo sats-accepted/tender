@@ -95,10 +95,10 @@ wallet does not release the lease, and it refuses a force-close.
 
 Cargo reads `[patch]` only from the root of the workspace that it builds. The
 app's root `Cargo.toml` therefore needs every `[patch.crates-io]` entry in this
-repository's root `Cargo.toml` except the one for `tender-workspace-hack`. LDK
-Node's fork needs those forks to build. `tender-core`'s
-bitcoin-payment-instructions needs `lightning` and `lightning-invoice` at LDK
-Node's revision so that `Bolt11Invoice` is one type. `just
+repository's root `Cargo.toml` except the one for `tender-workspace-hack`.
+`crates/ldk-engine` needs those forks to build. `tender-core`'s
+bitcoin-payment-instructions needs `lightning` and `lightning-invoice` at
+`crates/ldk-engine`'s revision so that `Bolt11Invoice` is one type. `just
 check-embedder-graph` inspects the dependency graphs of such an app, with and
 without `compact-graph`. It fails if any lightning crate resolves twice. It
 also fails if `lightning` has `compact-graph` when the app does not ask for it,

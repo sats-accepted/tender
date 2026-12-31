@@ -44,8 +44,9 @@ Rejected:
 - **Per-record files (`FilesystemStoreV2`) in the daemon or library.** The
   daemon initially used `FilesystemStoreV2` only while LDK Node pinned
   `rusqlite <0.40` (under `RUSTSEC-2026-0459`, spec 00, External evidence). LDK
-  Node's move to `sqlite-thin` removed that constraint. `SqliteStore` is LDK
-  Node's default (`Builder::build`) and is exported publicly in `ldk_node::io`.
+  Node's move to `sqlite-thin` removed that constraint. `SqliteStore` is
+  `tender-ldk-engine`'s default (`Builder::build`) and is exported publicly in
+  `tender_ldk_engine::io` (re-exported by `tender_node::io`).
   It keeps one database instead of one file per key and serves `list_paginated`
   from a composite index in O(log N + page size), whereas `FilesystemStoreV2`
   walks the directory, `stat()`s every file and sorts in RAM for each page
@@ -137,11 +138,11 @@ Rejected:
     4. checks or initialises `tender / "" / schema_version`;
     5. promotes `store.mode` to `ready`;
   - it defaults the log sink to `<data_dir>/<network>/ldk_node.log`.
-- **SQLite durability pragmas.** `SqliteStore` (LDK Node fork) sets `PRAGMA
+- **SQLite durability pragmas.** `SqliteStore` (`crates/ldk-engine`) sets `PRAGMA
   journal_mode = WAL` and `PRAGMA synchronous = FULL` on open and reads back
   both effective pragmas. It refuses to open if the effective `journal_mode` is
   not `wal` or the effective `synchronous` is below `FULL` (`2`).
-- **Lazy removals on SQLite** (LDK Node fork). A `lazy: true` removal joins a
+- **Lazy removals on SQLite** (`crates/ldk-engine`). A `lazy: true` removal joins a
   queue, and a background task deletes all waiting removals in one transaction.
   A batch that fails is rolled back, logged and dropped. Removals still waiting
   when the store is dropped or the process ends are lost. Losing them leaves
@@ -362,7 +363,7 @@ Rejected:
       `deadline` into the in-memory deadline set);
   - on any backend or transport error, fail startup rather than drop index
     entries.
-- **Durable event acknowledgement.** `EventQueue` (LDK Node fork) serialises
+- **Durable event acknowledgement.** `EventQueue` (`crates/ldk-engine`) serialises
   `add_event` and `event_handled` under one async lock across `read/encode ->
   persist_queue -> publish to memory`. A failure before commit replays on
   restart. If a reply is lost after a remote commit, the event may already be
@@ -415,7 +416,7 @@ Rejected:
 
 ### Queries and pagination
 
-- **Inbound payment-hash index and pre-`claim_funds` barrier** (LDK Node fork).
+- **Inbound payment-hash index and pre-`claim_funds` barrier** (`crates/ldk-engine`).
   LDK Node persists `inbound_payments_by_hash / <payment_hash_hex> -> 32-byte
   PaymentId` in its `KVStore`. The index is restored before startup reads and
   repair, and is serialised with `Node::inbound_payment_by_hash` under a claim
@@ -635,15 +636,18 @@ It does not own:
 - Mnemonic storage and seed-only recovery (spec 02).
 - Daemon directory layout `<data_dir>/<network>/` (spec 01, The data dir).
 
-LDK Node, `rust-lightning` and `lightning-liquidity` own their KV namespaces;
-Tender owns `tender`. Every pin update rechecks their primary namespaces to
-confirm that `tender` remains unused. The files to check are `src/io/mod.rs`,
-LDK Node's `src/payment/reservation.rs`, `src/payment/tombstone.rs` and
-`src/wallet/static_remote_sweep.rs`,
+`tender-ldk-engine`, `rust-lightning` and `lightning-liquidity` own their KV
+namespaces; Tender owns `tender`. Every pin update rechecks their primary
+namespaces to confirm that `tender` remains unused. The files to check are
+`crates/ldk-engine/src/io/mod.rs`,
+`crates/ldk-engine/src/payment/reservation.rs`,
+`crates/ldk-engine/src/payment/tombstone.rs`,
+`crates/ldk-engine/src/wallet/static_remote_sweep.rs`,
 `lightning/src/util/persist.rs`, and `lightning-liquidity/src/persist.rs`. The
 wipe guard lists every one of those namespaces.
 
-LDK Node fork patches required by this spec (each offered upstream):
+`crates/ldk-engine` (`tender-ldk-engine`) patches beyond upstream LDK Node
+required by this spec (each offered upstream):
 
 - **`SqliteStore`**:
   - set `PRAGMA journal_mode = WAL` and `PRAGMA synchronous = FULL`, verify the

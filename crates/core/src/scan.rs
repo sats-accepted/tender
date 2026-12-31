@@ -1,6 +1,7 @@
 //! Spec 01, Invoices and sends: text a payer scanned or pasted, parsed to the BOLT11 invoice a
 //! send pays, or why the wallet cannot pay it. Spec 03, The CLI: the same text, parsed to an invoice
-//! or an on-chain address.
+//! or an on-chain address. Spec 01, Invoices and sends: or to a target an LNURL-pay service
+//! turns into an invoice.
 
 use std::cell::Cell;
 use std::fmt;
@@ -29,6 +30,7 @@ use lightning_invoice::{
 
 use crate::amount::Sat;
 use crate::error::ErrorKind;
+use crate::lnurl::{LnurlTarget, LnurlTargetError, UrlError};
 use crate::network::Network;
 
 impl From<Network> for bitcoin::Network {
@@ -44,8 +46,10 @@ impl From<Network> for bitcoin::Network {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Method {
     Bark,
+    /// A BIP 353 name, written with a bitcoin sign.
+    Bip353,
     Cashu,
-    /// A BIP 353 or Lightning Address name, which the wallet does not resolve.
+    /// A Lightning Address, or a name the parser reads, which a send does not resolve.
     HumanReadableName,
     Lnurl,
 }
@@ -54,6 +58,7 @@ impl fmt::Display for Method {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Bark => "Bark",
+            Self::Bip353 => "a BIP 353 name",
             Self::Cashu => "Cashu",
             Self::HumanReadableName => "a human-readable name",
             Self::Lnurl => "LNURL",
@@ -416,6 +421,7 @@ impl OnchainPayee {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Destination {
     Bolt11(Payable),
+    Lnurl(LnurlTarget),
     OnChain(OnchainPayee),
 }
 
@@ -470,22 +476,73 @@ impl HrnResolver for Refuse {
 /// another network, has an expired invoice, has parts that disagree or requires a parameter the
 /// wallet does not implement.
 pub fn scan(text: &str, network: Network, now: Duration) -> Result<Payable, ScanError> {
-    match destination(text, network, now)? {
+    let input = text.trim();
+    let unsupported = |method| {
+        Err(ScanError::UnsupportedMethod {
+            input: input.to_string(),
+            method,
+        })
+    };
+    match destination(input, network, now)? {
         Destination::Bolt11(payable) => Ok(payable),
+        Destination::Lnurl(LnurlTarget::Address(_)) => unsupported(Method::HumanReadableName),
+        Destination::Lnurl(LnurlTarget::Url(_)) => unsupported(Method::Lnurl),
         Destination::OnChain(_) => Err(ScanError::OnChainOnly {
-            input: text.trim().to_string(),
+            input: input.to_string(),
         }),
     }
 }
 
 /// What `text`, as a payer scanned or pasted it, pays: the BOLT11 invoice [`scan`] finds in it,
-/// else its first on-chain address, bare or in a BIP 321 `bitcoin:` URI with no BOLT 12 offer.
+/// else its first on-chain address, bare or in a BIP 321 `bitcoin:` URI with no BOLT 12 offer. Text
+/// that is wholly a Lightning Address or an LNURL, bare or behind `lightning:`, is that target,
+/// which nothing here resolves.
 ///
 /// # Errors
 ///
 /// As [`scan`], but never [`ScanError::OnChainOnly`].
 pub fn destination(text: &str, network: Network, now: Duration) -> Result<Destination, ScanError> {
     let input = text.trim();
+    let malformed = |why| {
+        Err(ScanError::Malformed {
+            input: input.to_string(),
+            cause: Malformed::Lnurl(why),
+        })
+    };
+    match input.parse::<LnurlTarget>() {
+        Err(LnurlTargetError::Bip353Unsupported) => Err(ScanError::UnsupportedMethod {
+            input: input.to_string(),
+            method: Method::Bip353,
+        }),
+        Err(LnurlTargetError::Encoding(_)) => malformed("it is not valid bech32"),
+        Err(LnurlTargetError::NotUtf8) => malformed("it does not decode to UTF-8"),
+        Err(LnurlTargetError::Url(error)) => malformed(refused_url(error)),
+        Err(
+            LnurlTargetError::Domain(_) | LnurlTargetError::NotATarget | LnurlTargetError::Username,
+        ) => instructed(input, network, now),
+        Ok(target) => match target.request_url(network) {
+            Ok(_) => Ok(Destination::Lnurl(target)),
+            Err(error) => malformed(refused_url(error)),
+        },
+    }
+}
+
+/// Why an LNURL's URL is refused, as [`Malformed::Lnurl`] holds it.
+fn refused_url(error: UrlError) -> &'static str {
+    match error {
+        UrlError::Character => "its URL holds a character a URL cannot",
+        UrlError::Cleartext => "it names a cleartext http URL",
+        UrlError::Credentials => "its URL holds credentials",
+        UrlError::Fragment => "its URL has a fragment",
+        UrlError::Host => "its URL's host is not a name or an IPv4 address",
+        UrlError::Onion => "it names an onion service",
+        UrlError::Port => "its URL's port is not a port",
+        UrlError::Scheme => "its URL is neither http nor https",
+    }
+}
+
+/// What bitcoin-payment-instructions reads in `input`; never [`Destination::Lnurl`].
+fn instructed(input: &str, network: Network, now: Duration) -> Result<Destination, ScanError> {
     let refuse = Refuse::default();
     let parsing = pin!(PaymentInstructions::parse(
         input,
@@ -1127,12 +1184,101 @@ mod tests {
             format!("bitcoin:{ADDRESS}?lno={}", offer(None)),
             format!("bitcoin:{ADDRESS}?req-unknown=1"),
             format!("bitcoin:?creq={CREQ}"),
-            LNURL.to_string(),
             "not a payment".to_string(),
         ] {
             let refused = named(&text).unwrap_err();
             assert!(!matches!(refused, ScanError::OnChainOnly { .. }), "{text}");
             assert_eq!(scanned(&text), Err(refused), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_lightning_address_or_lnurl_is_a_destination_scan_still_refuses() {
+        for (text, method) in [
+            (
+                " Alice@Example.com\n".to_string(),
+                Method::HumanReadableName,
+            ),
+            (
+                "lightning:alice@example.com".to_string(),
+                Method::HumanReadableName,
+            ),
+            (LNURL.to_string(), Method::Lnurl),
+            (format!("LIGHTNING:{LNURL}"), Method::Lnurl),
+        ] {
+            let trimmed = text.trim().to_string();
+            assert_eq!(
+                named(&text),
+                Ok(Destination::Lnurl(trimmed.parse().unwrap())),
+                "{text}"
+            );
+            assert_eq!(
+                scanned(&text),
+                Err(ScanError::UnsupportedMethod {
+                    input: trimmed,
+                    method
+                }),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cleartext_lnurl_is_no_destination_off_regtest() {
+        let cleartext = bitcoin::bech32::encode::<bitcoin::bech32::Bech32>(
+            bitcoin::bech32::Hrp::parse("lnurl").unwrap(),
+            b"http://127.0.0.1/pay",
+        )
+        .unwrap();
+        assert!(matches!(
+            destination(&cleartext, Network::Regtest, NOW),
+            Ok(Destination::Lnurl(_))
+        ));
+        assert_eq!(
+            destination(&cleartext, Network::Signet, NOW),
+            Err(ScanError::Malformed {
+                input: cleartext,
+                cause: Malformed::Lnurl("it names a cleartext http URL"),
+            })
+        );
+    }
+
+    #[test]
+    fn a_bip_353_name_is_refused_as_one() {
+        for text in [
+            "\u{20bf}alice@example.com",
+            "lightning:\u{20bf}alice@example.com",
+        ] {
+            let refused = Err(ScanError::UnsupportedMethod {
+                input: text.to_string(),
+                method: Method::Bip353,
+            });
+            assert_eq!(named(text), refused);
+            assert_eq!(scanned(text).map(Destination::Bolt11), refused);
+        }
+    }
+
+    #[test]
+    fn a_refused_lnurl_is_malformed_and_says_why() {
+        for (url, why) in [
+            ("http://example.com/pay", "it names a cleartext http URL"),
+            ("https://example.onion/pay", "it names an onion service"),
+            ("https://a@example.com/pay", "its URL holds credentials"),
+            ("https://example.com/pay#x", "its URL has a fragment"),
+        ] {
+            let text = bitcoin::bech32::encode::<bitcoin::bech32::Bech32>(
+                bitcoin::bech32::Hrp::parse("lnurl").unwrap(),
+                url.as_bytes(),
+            )
+            .unwrap();
+            assert_eq!(
+                destination(&text, Network::Regtest, NOW),
+                Err(ScanError::Malformed {
+                    input: text.clone(),
+                    cause: Malformed::Lnurl(why),
+                }),
+                "{url}"
+            );
         }
     }
 
@@ -1157,7 +1303,7 @@ mod tests {
     fn names_and_lnurl_are_unsupported_methods_and_never_resolved() {
         for (text, method) in [
             ("alice@example.com".to_string(), Method::HumanReadableName),
-            ("₿alice@example.com".to_string(), Method::HumanReadableName),
+            ("₿alice@example.com".to_string(), Method::Bip353),
             (LNURL.to_string(), Method::Lnurl),
             (format!("lightning:{LNURL}"), Method::Lnurl),
         ] {

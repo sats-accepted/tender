@@ -1071,6 +1071,7 @@ fn found_field(found: &Found) -> (&'static str, Value) {
 fn method_code(method: Method) -> &'static str {
     match method {
         Method::Bark => "bark",
+        Method::Bip353 => "bip353",
         Method::Cashu => "cashu",
         Method::HumanReadableName => "human-readable-name",
         Method::Lnurl => "lnurl",
@@ -2996,6 +2997,7 @@ mod tests {
     fn an_unsupported_method_is_named_in_method() {
         for (method, code) in [
             (Method::Bark, "bark"),
+            (Method::Bip353, "bip353"),
             (Method::Cashu, "cashu"),
             (Method::HumanReadableName, "human-readable-name"),
             (Method::Lnurl, "lnurl"),

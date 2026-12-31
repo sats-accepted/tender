@@ -1653,6 +1653,8 @@ fn classify_destination(text: &str, network: Option<Network>, has_amount: bool) 
     for &net in networks {
         match scan_destination(text, net, Duration::ZERO) {
             Ok(Destination::Bolt11(_)) => return Target::Bolt11,
+            // Unknown goes to `/payments`, whose daemon refuses it by name.
+            Ok(Destination::Lnurl(_)) => return Target::Unknown,
             Ok(Destination::OnChain(payee)) => {
                 return Target::OnChain {
                     address: payee.address().to_string(),

@@ -564,14 +564,38 @@ detection.
   expired, which the wallet checks itself. Only then is the first BOLT11 taken.
   Text with no BOLT11 is refused, naming why in this order: a BOLT 12 offer,
   then an on-chain address, then another method (Bark, Cashu, LNURL, or a BIP
-  353 or Lightning Address name). The wallet does not resolve names or LNURL,
-  so parsing never reaches the network. In a `bitcoin:` URI an LNURL is never a
+  353 or Lightning Address name). A send does not resolve names or LNURL, so
+  parsing never reaches the network. In a `bitcoin:` URI an LNURL is never a
   method. `lightning=` holds a BOLT11 (BIP 321), so an LNURL there is a
   malformed invoice, with or without an address beside it. An LNURL in an
   optional parameter that does not hold a method, such as `label`, `message` or
   `lnurl`, is ignored. The wallet does not open proof-of-payment callbacks, so
   it also ignores a single optional `pop` with a valid value. Each refusal names
   the text it acted on, and one of another network also names what it found.
+- The library also reads scanned text as a destination, which is a BOLT11, an
+  on-chain address or an LNURL-pay target. It is a target only if the whole
+  trimmed text, bare or behind `lightning:`, is a Lightning Address (LUD-16) or
+  a bech32 `lnurl1...` (LUD-01). Recognising one does not reach the network,
+  and `POST /payments` still refuses it, so a send's text stays BOLT11 only.
+  - An address is read in any ASCII case and lowercased. Its name holds only
+    `a-z`, `0-9`, `-`, `_`, `.` and `+`, and is not `.` or `..`, which would
+    change the path requested. `@domain` means `_@domain`. The domain is a
+    host name or IPv4 address, with an optional port. A BIP 353 name, written
+    with a bitcoin sign (U+20BF) in front, is not a Lightning Address: it is
+    refused as a BIP 353 name. An `lnurl1...` whose URL the wallet would not
+    request is refused as a malformed LNURL, saying why.
+  - Every URL the wallet would request, the LNURL's and the callback's, is
+    `https`, has no credentials or fragment and does not name an onion
+    service. On regtest alone it may be `http` to `127.0.0.1` or `localhost`,
+    and an address at either is requested that way.
+  - A service's first answer is accepted only with tag `payRequest`, a
+    `minSendable` above zero and at most `maxSendable`, a non-empty
+    `text/plain` description and no mandatory `payerData` field (LUD-18). The
+    callback may be on another host.
+  - The callback's `pr` is accepted only as a bare BOLT11 of the wallet's
+    network, unexpired, naming exactly the amount asked for. A description
+    hash, where it has one, must be the SHA-256 of the `metadata` string as
+    sent; an invoice with no hash is accepted (External evidence).
 - A send is pending until it succeeds or fails, and pending again when a failed
   send is tried again. LDK Node records why its latest attempt failed with the
   failure, as LDK gave it. It records no reason where LDK gave none, as for an
@@ -1337,6 +1361,18 @@ freshness are in spec 06, External evidence.
   case-sensitive (`base58ck` 0.1.101 `BASE58_CHARS`, `src/lib.rs:24`);
   `rust-bitcoin` 0.32.102 `Address::to_qr_uri` (`bitcoin/src/address/mod.rs:606-633`)
   uppercases bech32 and preserves base58 case.
+- **LNURL** (checked 2026-12-31, bkb `bkb_lookup_lud` 1, 6, 16 and 18): an
+  LNURL is a bech32 URL, "both be uppercase or lowercase, but not mixed case",
+  and its Scala and JavaScript decoding examples include one with a limit of
+  2000 (LUD-01). `minSendable` "can not be less than 1 or more than
+  `maxSendable`", and `metadata` "must contain one `text/plain` entry"; before
+  paying, the wallet "Verifies that amount in provided invoice equals the
+  amount previously specified by user", with no check of a description hash
+  (LUD-06, pay flow). An address's name is "limited to `a-z0-9-_.` (and `+` if
+  the `SERVICE` supports tags)", is requested at
+  `https://<domain>/.well-known/lnurlp/<username>`, and `@domain` may stand for
+  `_@domain` (LUD-16). A wallet must not proceed if it cannot send a
+  `payerData` field marked mandatory (LUD-18, section 2).
 
 ### Unix sockets and XDG
 

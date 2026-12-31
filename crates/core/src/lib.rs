@@ -11,6 +11,7 @@ pub mod fee_limit;
 pub mod fee_rate;
 pub(crate) mod hex;
 pub mod invoice;
+pub mod lnurl;
 pub mod network;
 pub mod onchain_send;
 pub mod outgoing;

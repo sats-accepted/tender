@@ -38,6 +38,10 @@ use tender_node::{
     UserSpliceId, VssStoreId, VssStoreIdError, Wallet, WalletEvent, WalletSyncTimes, address_qr,
     bip39, bitcoin, destination, ldk_network, receive_qr,
 };
+use tender_node::{
+    CallbackUrl, LightningAddress, LnurlParamsError, LnurlPayParams, LnurlPayUrl, LnurlTarget,
+    LnurlTargetError, LnurlVerifyError, OutsideSendable, SendAllError, SendAllPlan, UrlError,
+};
 
 #[cfg(feature = "storage-vss")]
 mod vss {
@@ -337,10 +341,24 @@ async fn preflight_tiers_on_chain(
     ))
 }
 
-fn destination_parts(parsed: &Destination) -> (Option<&Payable>, Option<&OnchainPayee>) {
+type DestinationParts<'a> = (
+    Option<&'a Payable>,
+    Option<&'a LnurlTarget>,
+    Option<&'a OnchainPayee>,
+);
+
+fn destination_parts(parsed: &Destination) -> DestinationParts<'_> {
     match parsed {
-        Destination::Bolt11(payable) => (Some(payable), None),
-        Destination::OnChain(payee) => (None, Some(payee)),
+        Destination::Bolt11(payable) => (Some(payable), None, None),
+        Destination::Lnurl(target) => (None, Some(target), None),
+        Destination::OnChain(payee) => (None, None, Some(payee)),
+    }
+}
+
+fn lnurl_parts(target: &LnurlTarget) -> (Option<&LightningAddress>, Option<&LnurlPayUrl>) {
+    match target {
+        LnurlTarget::Address(address) => (Some(address), None),
+        LnurlTarget::Url(url) => (None, Some(url)),
     }
 }
 
@@ -551,6 +569,16 @@ const _: Option<
     ),
 > = None;
 
+fn lnurl_types_are_accessible() {
+    let _ = lnurl_parts as fn(&LnurlTarget) -> (Option<&LightningAddress>, Option<&LnurlPayUrl>);
+    let _ = "a@b".parse::<LnurlTarget>() as Result<LnurlTarget, LnurlTargetError>;
+    let _ = LnurlPayParams::callback_url
+        as fn(&LnurlPayParams, Msat) -> Result<String, OutsideSendable>;
+    let _: Option<LnurlParamsError> = None;
+    let _ = CallbackUrl::new as fn(&str, Network) -> Result<CallbackUrl, UrlError>;
+    let _: Option<(LnurlVerifyError, SendAllPlan, SendAllError)> = None;
+}
+
 #[test]
 fn settings_and_public_api_types_are_accessible_from_tender_node_alone() {
     let address: SocketAddress = "127.0.0.1:9735".parse().unwrap();
@@ -644,7 +672,8 @@ fn settings_and_public_api_types_are_accessible_from_tender_node_alone() {
     let _ = Wallet::onchain_fee_estimate as fn(&Wallet) -> SatPerVb;
     assert_eq!(ExactAmount::try_from(Msat(0)), Err(NotExactAmount::Zero));
     let _ = destination as fn(&str, Network, Duration) -> Result<Destination, ScanError>;
-    let _ = destination_parts as fn(&Destination) -> (Option<&Payable>, Option<&OnchainPayee>);
+    let _ = destination_parts as fn(&Destination) -> DestinationParts<'_>;
+    lnurl_types_are_accessible();
     let _ = payable_parts as fn(&Payable) -> (&str, &Bolt11Invoice, PaymentHash, Vec<PaymentHash>);
     let _ = match_public_errors
         as fn(

@@ -145,6 +145,10 @@ pub use tender_core::fee_rate::{
     SatPerKvbTooLow, SatPerVb, SatPerVbZero,
 };
 pub use tender_core::invoice::{DEFAULT_EXPIRY_SECS, Paid, address_qr, receive_qr};
+pub use tender_core::lnurl::{
+    CallbackUrl, LightningAddress, LnurlParamsError, LnurlPayParams, LnurlPayUrl, LnurlTarget,
+    LnurlTargetError, LnurlVerifyError, OutsideSendable, UrlError,
+};
 pub use tender_core::network::{Network, NotNetwork};
 pub use tender_core::onchain_send::{
     Amount as OnchainAmount, Cost, ExactAmount, FeeSelection, LeftOut, NamedRate, NotExactAmount,
@@ -158,6 +162,7 @@ pub use tender_core::scan::{
     BarkAddress, CashuRequest, Destination, Found, InvoiceCurrency, Malformed, Method,
     OnchainPayee, ParserContract, Payable, RetrySet, ScanError, destination,
 };
+pub use tender_core::send::{SendAllError, SendAllPlan};
 pub use tender_core::splice_in::{FeeShareOutOfRange, HeldPart, MaxSpliceInFeeShare, NotFeeShare};
 pub use tender_core::to_self_delay::{ToSelfDelay, ToSelfDelayTooLow};
 use tokio::runtime::{Handle, RuntimeFlavor};

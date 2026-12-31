@@ -561,9 +561,11 @@ pub enum Event {
     ///
     /// Transactions this node broadcasts enter the wallet when broadcast, not by a sync, so their
     /// appearance and their replacement by a fee bump are not reported; their confirmation,
-    /// unconfirmation or drop is.
+    /// unconfirmation or drop is. Static-remote sweeps and their replacements recorded by
+    /// [`Node::sweep_v2_static_remote_outputs`] are an exception and are reported when recorded.
     ///
     /// [`Config::emit_onchain_wallet_synced_events`]: crate::config::Config::emit_onchain_wallet_synced_events
+    /// [`Node::sweep_v2_static_remote_outputs`]: crate::Node::sweep_v2_static_remote_outputs
     OnchainWalletSynced {
         /// The wallet transactions the sync saw appear, confirm, unconfirm, be replaced or be
         /// dropped, each once. Empty if only the chain tip moved.

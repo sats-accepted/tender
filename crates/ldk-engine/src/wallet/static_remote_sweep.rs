@@ -34,7 +34,8 @@ use lightning::{impl_writeable_tlv_based, io};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
-use super::{Wallet, WalletKeysManager};
+use super::persist::UnfinishedSync;
+use super::{synced_event_txids, Wallet, WalletKeysManager};
 use crate::fee_estimator::{ConfirmationTarget, FeeEstimator};
 use crate::logger::{log_info, log_warn, LdkLogger};
 use crate::{Error, Node};
@@ -791,38 +792,29 @@ impl WalletKeysManager {
 
 impl Wallet {
     /// Makes a sweep, whose inputs are not the wallet's, known to it ahead of the next sync.
-    async fn record_static_remote_sweep(&self, tx: Transaction) -> Result<(), Error> {
+    pub(super) async fn record_static_remote_sweep(&self, tx: Transaction) -> Result<(), Error> {
         let mut locked_persister = self.persister.lock().await;
         self.input_owners.fail_stop().admit()?;
-        let (events, tip_height, change_set) = {
+        self.drain_unfinished_syncs(&mut locked_persister).await?;
+        self.input_owners.fail_stop().admit()?;
+        {
             let mut locked_wallet = self.inner.lock().expect("lock");
+            if let Some(staged) = locked_wallet.take_staged() {
+                locked_persister.stage(staged);
+            }
             let seen_at = Self::next_seen_at(&locked_wallet, &tx);
             let events = locked_wallet.apply_unconfirmed_txs_events([(tx, seen_at)]);
-            let tip_height = locked_wallet.latest_checkpoint().height();
-            (
+            self.flush_pending_bump_syncs_locked(&mut locked_persister);
+            locked_persister.push_unfinished_sync(UnfinishedSync {
+                txids: synced_event_txids(&events),
                 events,
-                tip_height,
-                locked_wallet.take_staged().unwrap_or_default(),
-            )
-        };
-        locked_persister
-            .persist_changeset(change_set)
-            .await
-            .map_err(|e| {
-                log_warn!(self.logger, "Failed to persist wallet: {}", e);
-                Error::PersistenceFailed
-            })?;
-        let (_, settled_ids) = self
-            .update_payment_store(events, tip_height)
-            .await
-            .map_err(|e| {
-                log_warn!(self.logger, "Failed to update payment store: {}", e);
-                Error::PersistenceFailed
-            })?;
-        for id in settled_ids {
-            self.remove_entry_of_settled_payment(id).await;
+                tip_height: locked_wallet.latest_checkpoint().height(),
+                unlock_confirmed: false,
+                bump_facts: Vec::new(),
+                change_set: locked_wallet.take_staged().unwrap_or_default(),
+            });
         }
-        Ok(())
+        self.drain_unfinished_syncs(&mut locked_persister).await
     }
 }
 

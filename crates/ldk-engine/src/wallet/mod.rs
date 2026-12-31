@@ -25057,6 +25057,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn record_static_remote_sweep_does_not_persist_bdk_ahead_of_payment_store() {
+        let fail_store = FailSwitchStore::failing_only(PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE);
+        let store: Arc<DynStore> = Arc::new(DynStoreWrapper(fail_store.clone()));
+        let (wallet, queue) = new_reporting_wallet(&store).await;
+        fund_confirmed_wallet(&wallet, 0x71).await;
+
+        let sweep_v1 = wallet_paying_tx(&wallet, 0x91);
+        let mut sweep_v2 = sweep_v1.clone();
+        sweep_v2.output[0].value = Amount::from_sat(85_000);
+        let v1_txid = sweep_v1.compute_txid();
+        let v2_txid = sweep_v2.compute_txid();
+        let v1_id = PaymentId(v1_txid.to_byte_array());
+        let v2_id = PaymentId(v2_txid.to_byte_array());
+
+        wallet.record_static_remote_sweep(sweep_v1).await.unwrap();
+        assert_eq!(unfinished_sync_count(&wallet).await, 0);
+        assert_eq!(
+            record_of(&wallet, &v1_id).await.map(|r| r.status),
+            Some(PaymentStatus::Pending)
+        );
+        let _ = take_synced_heights(&queue).await;
+
+        fail_store.fail_writes.store(true, Ordering::Release);
+        assert_eq!(
+            wallet.record_static_remote_sweep(sweep_v2).await,
+            Err(Error::PersistenceFailed)
+        );
+        assert_eq!(unfinished_sync_count(&wallet).await, 1);
+        assert_eq!(take_synced_heights(&queue).await, Vec::<u32>::new());
+
+        let reloaded_before_drain = new_test_wallet(Arc::clone(&store), true).await;
+        assert!(is_in_wallet_view(&reloaded_before_drain, v1_txid));
+        assert!(!is_in_wallet_view(&reloaded_before_drain, v2_txid));
+        let before_record = record_of(&wallet, &v1_id).await.unwrap();
+        assert_eq!(before_record.amount_msat, Some(90_000_000));
+        assert!(matches!(
+            before_record.kind,
+            PaymentKind::Onchain { txid, .. } if txid == v1_txid
+        ));
+
+        fail_store.fail_writes.store(false, Ordering::Release);
+        wallet
+            .drain_unfinished_syncs(&mut *wallet.persister.lock().await)
+            .await
+            .unwrap();
+        assert_eq!(unfinished_sync_count(&wallet).await, 0);
+        assert_eq!(take_synced_heights(&queue).await, vec![1]);
+        let after_record = record_of(&wallet, &v1_id).await.unwrap();
+        assert_eq!(after_record.status, PaymentStatus::Pending);
+        assert_eq!(after_record.amount_msat, Some(85_000_000));
+        assert!(matches!(
+            after_record.kind,
+            PaymentKind::Onchain { txid, .. } if txid == v2_txid
+        ));
+        assert!(record_of(&wallet, &v2_id).await.is_none());
+
+        let reloaded_after_drain = new_test_wallet(store, true).await;
+        assert!(!is_in_wallet_view(&reloaded_after_drain, v1_txid));
+        assert!(is_in_wallet_view(&reloaded_after_drain, v2_txid));
+    }
+
+    #[tokio::test]
     async fn prepare_write_io_error_and_cancellation_fail_stop() {
         let fail_store = FailSwitchStore::failing_only(
             crate::io::PREPARED_ONCHAIN_TX_PERSISTENCE_PRIMARY_NAMESPACE,

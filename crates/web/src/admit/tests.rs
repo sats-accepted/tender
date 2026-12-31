@@ -752,7 +752,8 @@ fn a_ticket_past_30_s_is_refused() {
     assert_eq!(refused(&mut run, &req), (Refusal::Unauthorized, false));
 }
 
-const SENDS: [(&str, &str); 7] = [
+const SENDS: [(&str, &str); 8] = [
+    ("/api/lnurl-invoices", "/lnurl-invoices"),
     ("/api/onchain-payments", "/onchain-payments"),
     (
         "/api/onchain-payments/preflight",
@@ -1259,6 +1260,7 @@ enum Kind {
     Exchange,
     Invoice,
     Invoices,
+    NewLnurlInvoice,
     NewOnchainPayment,
     NewPayment,
     Node,
@@ -1272,7 +1274,7 @@ enum Kind {
 }
 
 impl Kind {
-    const ALL: [Self; 21] = [
+    const ALL: [Self; 22] = [
         Self::Activity,
         Self::Addresses,
         Self::Asset,
@@ -1284,6 +1286,7 @@ impl Kind {
         Self::Exchange,
         Self::Invoice,
         Self::Invoices,
+        Self::NewLnurlInvoice,
         Self::NewOnchainPayment,
         Self::NewPayment,
         Self::Node,
@@ -1306,6 +1309,7 @@ impl Kind {
             self,
             Self::BumpOnchainPayment
                 | Self::EstimateRoutingFee
+                | Self::NewLnurlInvoice
                 | Self::NewOnchainPayment
                 | Self::NewPayment
                 | Self::PreflightOnchainTiers
@@ -1356,6 +1360,7 @@ impl Kind {
             Self::EstimateRoutingFee => Some("/payments/estimate-fee".to_string()),
             Self::Invoice => Some(format!("/invoices/{}", hash())),
             Self::Invoices => Some("/invoices".to_string()),
+            Self::NewLnurlInvoice => Some("/lnurl-invoices".to_string()),
             Self::NewOnchainPayment => Some("/onchain-payments".to_string()),
             Self::NewPayment => Some("/payments".to_string()),
             Self::Node => Some("/node".to_string()),
@@ -1385,6 +1390,7 @@ impl Kind {
             Self::Exchange => "/session".to_string(),
             Self::Invoice => format!("/api/invoices/{parameter}"),
             Self::Invoices => "/api/invoices".to_string(),
+            Self::NewLnurlInvoice => "/api/lnurl-invoices".to_string(),
             Self::NewOnchainPayment => "/api/onchain-payments".to_string(),
             Self::NewPayment => "/api/payments".to_string(),
             Self::Node => "/api/node".to_string(),

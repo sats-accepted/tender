@@ -144,6 +144,7 @@ pub enum Route {
     Invoice(PaymentHash),
     NewAddress,
     NewInvoice,
+    NewLnurlInvoice,
     NewOnchainPayment,
     NewPayment,
     Node,
@@ -170,6 +171,7 @@ impl Route {
             | Self::EstimateRoutingFee
             | Self::NewAddress
             | Self::NewInvoice
+            | Self::NewLnurlInvoice
             | Self::NewOnchainPayment
             | Self::NewPayment
             | Self::PreflightOnchainPayment
@@ -190,6 +192,7 @@ impl Route {
             Self::Invoice(hash) => format!("/invoices/{hash}"),
             Self::NewAddress => "/addresses".to_string(),
             Self::NewInvoice => "/invoices".to_string(),
+            Self::NewLnurlInvoice => "/lnurl-invoices".to_string(),
             Self::NewOnchainPayment => "/onchain-payments".to_string(),
             Self::NewPayment => "/payments".to_string(),
             Self::Node => "/node".to_string(),
@@ -209,6 +212,7 @@ impl Route {
             Self::BumpOnchainPayment(_)
                 | Self::EstimateRoutingFee
                 | Self::NewInvoice
+                | Self::NewLnurlInvoice
                 | Self::NewOnchainPayment
                 | Self::NewPayment
                 | Self::PreflightOnchainPayment
@@ -413,6 +417,7 @@ enum Resource<'a> {
     Events,
     Invoice(&'a str),
     Invoices,
+    LnurlInvoices,
     Node,
     OnchainFeeEstimates,
     OnchainPayment(&'a str),
@@ -438,6 +443,7 @@ impl<'a> Resource<'a> {
             "/api/events" => Some(Self::Events),
             "/api/events/ticket" => Some(Self::Ticket),
             "/api/invoices" => Some(Self::Invoices),
+            "/api/lnurl-invoices" => allow_send.then_some(Self::LnurlInvoices),
             "/api/node" => Some(Self::Node),
             "/api/onchain-fee-estimates" => allow_send.then_some(Self::OnchainFeeEstimates),
             "/api/onchain-payments" => allow_send.then_some(Self::OnchainPayments),
@@ -494,6 +500,7 @@ impl<'a> Resource<'a> {
             | Self::BumpOnchainPayment(_)
             | Self::EstimateRoutingFee
             | Self::Invoices
+            | Self::LnurlInvoices
             | Self::OnchainPayments
             | Self::Payments
             | Self::PreflightOnchainPayment
@@ -520,6 +527,7 @@ impl<'a> Resource<'a> {
             | Self::BumpOnchainPayment(_)
             | Self::EstimateRoutingFee
             | Self::Invoices
+            | Self::LnurlInvoices
             | Self::OnchainPayments
             | Self::Payments
             | Self::PreflightOnchainPayment
@@ -538,6 +546,7 @@ impl<'a> Resource<'a> {
             Self::BumpOnchainPayment(_)
                 | Self::EstimateRoutingFee
                 | Self::Invoices
+                | Self::LnurlInvoices
                 | Self::OnchainPayments
                 | Self::Payments
                 | Self::PreflightOnchainPayment
@@ -749,6 +758,7 @@ fn check(head: &Parts, credentials: &Credentials, config: &Config) -> Result<Adm
         }
         Resource::Invoice(segment) => Route::Invoice(PaymentHash(hex32(segment)?)),
         Resource::Invoices => Route::NewInvoice,
+        Resource::LnurlInvoices => Route::NewLnurlInvoice,
         Resource::Node => Route::Node,
         Resource::OnchainFeeEstimates => Route::OnchainFeeEstimates,
         Resource::OnchainPayment(segment) => Route::OnchainPayment(OnchainSendId(hex32(segment)?)),
@@ -811,6 +821,7 @@ pub fn bridge_location(daemon: &str) -> Option<String> {
         | Resource::EstimateRoutingFee
         | Resource::Events
         | Resource::Invoices
+        | Resource::LnurlInvoices
         | Resource::OnchainFeeEstimates
         | Resource::OnchainPayments
         | Resource::Payments

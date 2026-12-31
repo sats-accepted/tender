@@ -857,7 +857,8 @@ detection.
   `/api/onchain-payments/{id}`, `/api/payments/{payment_hash}` and
   `/api/events`; `POST /api/invoices` and `/api/addresses`; and, only with
   `--allow-send`, `GET /api/onchain-fee-estimates` and
-  `POST /api/onchain-payments`, `/api/onchain-payments/preflight`,
+  `POST /api/lnurl-invoices`, `/api/onchain-payments`,
+  `/api/onchain-payments/preflight`,
   `/api/onchain-payments/preflight-tiers`,
   `/api/onchain-payments/{id}/bump`, `/api/payments`,
   `/api/payments/preflight` and `/api/payments/estimate-fee`. Each of these

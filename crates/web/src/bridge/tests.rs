@@ -617,6 +617,12 @@ async fn the_fee_estimates_and_tier_preflight_exist_only_with_allow_send() {
                 .header("content-type", "application/json")
                 .body(Full::new(Bytes::from_static(br#"{"all":true}"#)))
                 .unwrap(),
+            api(Method::POST, "/api/lnurl-invoices")
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from_static(
+                    br#"{"target":"alice@example.com","all":true}"#,
+                )))
+                .unwrap(),
         ]
     };
     let (receive_only, _) = state(dir.socket());
@@ -646,6 +652,7 @@ async fn the_fee_estimates_and_tier_preflight_exist_only_with_allow_send() {
                 Method::POST,
                 "/onchain-payments/preflight-tiers".to_string()
             ),
+            (Method::POST, "/lnurl-invoices".to_string()),
         ]
     );
 }

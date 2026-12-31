@@ -18,10 +18,11 @@ use tender_api::{
     EVENT_ONCHAIN_PAYMENT_FAILED, EVENT_ONCHAIN_RECEIVED, EVENT_PAYMENT_FAILED,
     EVENT_PAYMENT_SUCCEEDED, EVENT_SPLICE_IN_CONFIRMED, EVENT_SPLICE_IN_FAILED,
     EVENT_SPLICE_IN_HELD, EVENT_SPLICE_IN_STARTED, Failure, Fee, FeePriority, HeldPart, Invoice,
-    InvoiceState, Lagged, LeftOutCoins, MsatString, Node, OnchainPayment, OnchainPaymentPreflight,
-    OnchainPaymentSource, OnchainPaymentState, OnchainPaymentTierPreflight, OnchainTierOutcome,
-    OnchainTierQuote, OnchainTierSource, Payment, PaymentPreflight, PaymentState, PendingPart,
-    PreflightAttempt, PreflightFit, ProblemDetails, RoutingFeeEstimate, SignedMsatString,
+    InvoiceState, Lagged, LeftOutCoins, LnurlInvoice, MsatString, Node, OnchainPayment,
+    OnchainPaymentPreflight, OnchainPaymentSource, OnchainPaymentState,
+    OnchainPaymentTierPreflight, OnchainTierOutcome, OnchainTierQuote, OnchainTierSource, Payment,
+    PaymentPreflight, PaymentState, PendingPart, PreflightAttempt, PreflightFit, ProblemDetails,
+    RoutingFeeEstimate, SignedMsatString,
 };
 use tender_core::activity::SignedMsat;
 use tender_core::amount::Msat;
@@ -1804,6 +1805,27 @@ fn the_pages_fixtures_are_what_tender_api_serializes() {
     json_fixture("events", &events());
     json_fixture("invalid", &invalids());
     json_fixture("invoices", &invoices());
+    json_fixture(
+        "lnurl-invoices",
+        &[
+            LnurlInvoice {
+                invoice: "lnbcrt100n1p0testexact".to_string(),
+                payment_hash: hash("aa"),
+                amount_msat: msat(10_000_000),
+                max_routing_fee_msat: msat(150_000),
+                clamped: false,
+                description: "Coffee at Alice's".to_string(),
+            },
+            LnurlInvoice {
+                invoice: "lnbcrt500n1p0testclamped".to_string(),
+                payment_hash: hash("bb"),
+                amount_msat: msat(50_000_000),
+                max_routing_fee_msat: msat(550_000),
+                clamped: true,
+                description: String::new(),
+            },
+        ],
+    );
     json_fixture("made", &made());
     json_fixture(
         "node",

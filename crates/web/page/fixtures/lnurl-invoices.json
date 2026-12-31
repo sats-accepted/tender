@@ -1,0 +1,18 @@
+[
+  {
+    "invoice": "lnbcrt100n1p0testexact",
+    "payment_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "amount_msat": "10000000",
+    "max_routing_fee_msat": "150000",
+    "clamped": false,
+    "description": "Coffee at Alice's"
+  },
+  {
+    "invoice": "lnbcrt500n1p0testclamped",
+    "payment_hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "amount_msat": "50000000",
+    "max_routing_fee_msat": "550000",
+    "clamped": true,
+    "description": ""
+  }
+]

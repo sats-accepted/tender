@@ -298,9 +298,15 @@ test("a number of a problem that does not read is absent, and the problem still 
     assert.deepEqual([read?.estimateSatPerKvb, read?.minFeeRateSatPerKvb, read?.limitSatPerKvb], [null, null, null], String(value));
   }
   for (const value of [1000, "-1", "1.5", "", "18446744073709551616", null]) {
-    const read = readProblem({ ...body, limit_msat: value, max_msat: value });
-    assert.deepEqual([read?.limitMsat, read?.maxMsat], [null, null], String(value));
+    const read = readProblem({ ...body, limit_msat: value, min_msat: value, max_msat: value, required_balance_msat: value });
+    assert.deepEqual([read?.limitMsat, read?.minMsat, read?.maxMsat, read?.requiredBalanceMsat], [null, null, null, null], String(value));
   }
+  const lnurlRange = readProblem({ ...body, min_msat: "1000", max_msat: "50000", required_balance_msat: "51000" });
+  assert.ok(lnurlRange);
+  assert.equal(
+    said(lnurlRange),
+    "t: d Minimum: 1 sat. Maximum: 50 sat. Required balance: 51 sat.",
+  );
 });
 
 test("a Location names a payment or an on-chain send only by its exact path", () => {

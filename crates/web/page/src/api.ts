@@ -36,7 +36,9 @@ export interface Problem {
   readonly minFeeRateSatPerKvb: SatPerKvb | null;
   readonly limitSatPerKvb: SatPerKvb | null;
   readonly limitMsat: Msat | null;
+  readonly minMsat: Msat | null;
   readonly maxMsat: Msat | null;
+  readonly requiredBalanceMsat: Msat | null;
 }
 
 export type Answer =
@@ -139,7 +141,9 @@ export function problem(value: unknown): Problem | null {
         minFeeRateSatPerKvb: rate(fields["min_fee_rate_sat_per_kvb"]),
         limitSatPerKvb: rate(fields["limit_sat_per_kvb"]),
         limitMsat: amount(fields["limit_msat"]),
+        minMsat: amount(fields["min_msat"]),
         maxMsat: amount(fields["max_msat"]),
+        requiredBalanceMsat: amount(fields["required_balance_msat"]),
       }
     : null;
 }

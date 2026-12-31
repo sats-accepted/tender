@@ -28,6 +28,7 @@ import type {
   Timestamp,
 } from "./domain.js";
 import { type Pending, chosenQuote } from "./onchain_send.js";
+import type { LnurlContext, SendAllContext } from "./send.js";
 
 /** A time as `YYYY-MM-DDTHH:MM:SSZ`, as the API wrote it. */
 export function time(at: Timestamp): string {
@@ -235,14 +236,47 @@ function belowEstimate(pending: Pending, { feeRate, estimate }: OnchainPaymentPr
 }
 
 /** What the payer confirms of a checked send, a line each. */
-export function preflight(read: PaymentPreflight): readonly string[] {
+export function preflight(
+  read: PaymentPreflight,
+  options?: { readonly lnurl?: LnurlContext | null; readonly sendAll?: SendAllContext | null },
+): readonly string[] {
   const { quote } = read;
+  const lnurl = options?.lnurl ?? null;
+  const sendAll = options?.sendAll ?? null;
+  const amountLine =
+    quote !== null
+      ? `Amount ${formatted(quote.amount)}.`
+      : sendAll !== null
+        ? read.limit === null
+          ? "Send all spendable Lightning balance."
+          : `Send all spendable Lightning balance (up to ${formatted(read.limit)}).`
+        : "The invoice names no amount.";
+  const descriptions =
+    lnurl !== null
+      ? [...new Set([lnurl.description, read.description].filter((each) => each !== ""))].map(
+          (each) => `Recipient says: ${each}`,
+        )
+      : read.description === ""
+        ? []
+        : [read.description];
+  const sendAllFee =
+    quote === null && sendAll !== null
+      ? [
+          sendAll.maxFee === null
+            ? "Max fee: daemon default (reserved from balance)."
+            : `Max fee ${formatted(sendAll.maxFee)} (reserved from balance).`,
+        ]
+      : [];
   return [
-    quote === null ? "The invoice names no amount." : `Amount ${formatted(quote.amount)}.`,
-    ...(read.description === "" ? [] : [read.description]),
+    ...(lnurl === null ? [] : [`To ${lnurl.target}.`]),
+    amountLine,
+    ...(lnurl?.clamped
+      ? ["The recipient's maximum is lower than your balance, so this sends the most they accept."]
+      : []),
+    ...descriptions,
     ...(read.expiresAt === null ? [] : [`Payable until ${time(read.expiresAt)}.`]),
     ...(read.attempt === "again" ? ["An earlier send to this invoice failed; paying tries again."] : []),
-    ...(quote === null ? [] : [`Max fee ${formatted(quote.maxFee)}.`]),
+    ...(quote === null ? sendAllFee : [`Max fee ${formatted(quote.maxFee)}.`]),
     ...(quote?.fit === "over_with_fee"
       ? ["The amount fits what can be sent now only without the full routing-fee limit, so the payment may fail."]
       : []),

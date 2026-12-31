@@ -442,3 +442,52 @@ test("a send below 1 sat/vB says what to do while unconfirmed, and after the LSP
   assert.deepEqual(others.map(text.subOneHint), others.map(() => null));
   assert.equal(text.subOneHint({ ...confirming, feeRate: 1000 as SatPerKvb }), null);
 });
+
+test("preflight confirmation lines show LNURL target, clamped notice, and send-all balance", () => {
+  const [fits, , amountless] = (fixture("preflight") as unknown[]).map(decode.preflight);
+  assert.ok(fits && amountless);
+  assert.deepEqual(
+    text.preflight(fits, {
+      lnurl: {
+        target: "alice@example.com",
+        invoice: "lnbcrt100n1p0testexact",
+        clamped: true,
+        description: "Coffee at Alice's",
+      },
+    }),
+    [
+      "To alice@example.com.",
+      "Amount 50 sat.",
+      "The recipient's maximum is lower than your balance, so this sends the most they accept.",
+      "Recipient says: Coffee at Alice's",
+      "Recipient says: coffee",
+      "Payable until 2026-12-28T12:00:00Z.",
+      "Max fee 50.5 sat.",
+    ],
+  );
+  assert.deepEqual(
+    text.preflight(fits, {
+      lnurl: {
+        target: "alice@example.com",
+        invoice: "lnbcrt100n1p0testexact",
+        clamped: false,
+        description: "coffee",
+      },
+    }),
+    [
+      "To alice@example.com.",
+      "Amount 50 sat.",
+      "Recipient says: coffee",
+      "Payable until 2026-12-28T12:00:00Z.",
+      "Max fee 50.5 sat.",
+    ],
+  );
+  assert.deepEqual(text.preflight(amountless, { sendAll: { maxFee: null } }), [
+    "Send all spendable Lightning balance (up to 1000 sat).",
+    "Max fee: daemon default (reserved from balance).",
+  ]);
+  assert.deepEqual(text.preflight(amountless, { sendAll: { maxFee: 2000n as Msat } }), [
+    "Send all spendable Lightning balance (up to 1000 sat).",
+    "Max fee 2 sat (reserved from balance).",
+  ]);
+});

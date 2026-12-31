@@ -914,6 +914,23 @@ detection.
 
   It knows the event names of the `tender` it was built with, so another
   event of a newer daemon reaches it only through those reads.
+- The page's Lightning send form takes a BOLT 11 invoice (or `bitcoin:` URI
+  carrying one), a Lightning Address (including `@domain`), or an `lnurl1...`
+  string, and refuses `₿` BIP 353 addresses at entry until BOLT 12 sends land.
+  - A Lightning Address or `lnurl1...` moves to an amount step (whole satoshis
+    or Send all), fetches a checked invoice through `POST /api/lnurl-invoices`,
+    preflights it with `POST /api/payments/preflight` and estimates its fee
+    with `POST /api/payments/estimate-fee`, shows the fetched invoice, any
+    recipient description labelled as untrusted text, and any send-all clamp
+    notice, and posts the fetched invoice once to `POST /api/payments`. After
+    an ambiguous failure (`web-daemon-failed` or an unreadable success), the
+    confirmation disables both Pay and Back, warns that starting over with the
+    Lightning Address could pay twice, and expands the fetched BOLT 11 invoice
+    to copy before leaving or reloading.
+  - An amountless BOLT 11 invoice offers whole satoshis or Send all on its
+    amount step; Send all confirms directly with the spendable headroom and
+    routing-fee limit and posts `all: true` to `POST /api/payments` without
+    calling `/preflight` or `/estimate-fee`.
 - The page sends on chain from a form apart from its Lightning send: an
   address and an amount in whole sats or everything. It checks the form with
   `POST /api/onchain-payments/preflight-tiers` and posts only from a
@@ -1154,6 +1171,7 @@ failures. Spec 05, Failure modes, covers remote VSS lease failures, and spec
 | The daemon is not running while `tender web` is | The page shows `502` naming the socket, and retries its reads | Unaffected; nothing moved |
 | A send, preflight, estimate or bump reaches `tender web` run without `--allow-send` | `404`, and the daemon sees nothing | Unaffected; nothing moved |
 | The daemon's answer to a forwarded send is lost or not whole | `502` of type `/problems/web-daemon-failed`, signed: the send may have been made. Posting the invoice again answers `409` with its path if it is pending or succeeded | With the user, or with the payee once the send succeeds |
+| The browser tab reloads, navigates away, or the `tender web` session ends while a Lightning Address or LNURL send is in flight | The daemon may still settle the payment, and the page no longer holds the fetched invoice unless copied from confirmation. Check the activity feed or `tender payments` before paying the address again; re-entering the address fetches a new invoice | With the user, or with the payee if the send settled (and twice if the address is paid again without checking) |
 | The port given to `tender web` is taken | `tender web` refuses to start, naming the port | Unaffected; nothing moved |
 
 ## Boundaries & constraints

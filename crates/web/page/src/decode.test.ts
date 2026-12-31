@@ -79,6 +79,40 @@ test("every fixture tender-api serializes decodes", () => {
   const made = decode.made(fixture("made"));
   assert.deepEqual([made.amount, made.lspFee], [1_000_000n, 10_000n]);
   assert.deepEqual(
+    (fixture("lnurl-invoices") as unknown[]).map(decode.lnurlInvoice),
+    [
+      {
+        invoice: "lnbcrt100n1p0testexact",
+        paymentHash: "aa".repeat(32),
+        amount: 10_000_000n,
+        maxRoutingFee: 150_000n,
+        clamped: false,
+        description: "Coffee at Alice's",
+      },
+      {
+        invoice: "lnbcrt500n1p0testclamped",
+        paymentHash: "bb".repeat(32),
+        amount: 50_000_000n,
+        maxRoutingFee: 550_000n,
+        clamped: true,
+        description: "",
+      },
+    ],
+  );
+  refused(
+    () =>
+      decode.lnurlInvoice({
+        invoice: "",
+        payment_hash: "aa".repeat(32),
+        amount_msat: "1000",
+        max_routing_fee_msat: "500",
+        clamped: false,
+        description: "",
+      }),
+    "EmptyField",
+    "lnurl_invoice.invoice",
+  );
+  assert.deepEqual(
     (fixture("payments") as unknown[]).map((item) => decode.payment(item).state),
     [
       { kind: "failed", failure: null },

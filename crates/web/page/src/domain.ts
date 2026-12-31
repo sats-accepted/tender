@@ -153,6 +153,16 @@ export interface Payment {
   readonly state: PaymentState;
 }
 
+/** An invoice fetched from an LNURL-pay service, checked and not yet paid. */
+export interface LnurlInvoice {
+  readonly invoice: string;
+  readonly paymentHash: string;
+  readonly amount: Msat;
+  readonly maxRoutingFee: Msat;
+  readonly clamped: boolean;
+  readonly description: string;
+}
+
 export type PreflightAttempt = "again" | "first";
 export type PreflightFit = "fits" | "over_with_fee";
 

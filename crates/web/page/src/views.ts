@@ -240,7 +240,8 @@ export function activity(view: View, nowMs: number, actions: ActivityActions): N
 
 export interface SendActions {
   check(fields: Fields): void;
-  amount(typed: string): void;
+  lnurlAmount(typed: string, all: boolean): void;
+  amount(typed: string, all: boolean): void;
   back(): void;
   pay(): void;
 }
@@ -295,28 +296,64 @@ function noted(note: Note | null): Child[] {
 export function sendForm(actions: SendActions): { readonly root: HTMLElement; show(view: SendView): void } {
   const invoice = input("invoice", false);
   const maxFee = input("max-fee", true);
+  const lnurlAmount = input("lnurl-amount", true);
+  const lnurlAll = el("input");
+  lnurlAll.type = "checkbox";
+  lnurlAll.addEventListener("change", () => {
+    lnurlAmount.disabled = lnurlAll.checked;
+  });
   const amount = input("amount", true);
-  const check = button("Check invoice", "submit");
+  const amountAll = el("input");
+  amountAll.type = "checkbox";
+  amountAll.addEventListener("change", () => {
+    amount.disabled = amountAll.checked;
+  });
+  const check = button("Continue", "submit");
+  const lnurlProceed = button("Continue", "submit");
   const proceed = button("Continue", "submit");
   const pay = button("Pay", "button", () => actions.pay());
+  const backFromLnurl = button("Back", "button", () => actions.back());
   const backFromAmount = button("Back", "button", () => actions.back());
   const backFromConfirm = button("Back", "button", () => actions.back());
   const enter = submitted(
     el(
       "form",
-      el("label", "BOLT 11 invoice ", invoice),
-      el("label", "Max routing fee, in sats (empty for the daemon's default) ", maxFee),
+      el("label", "Invoice or Lightning Address ", invoice),
+      el("label", "Max routing fee, in sats (optional) ", maxFee),
       check,
     ),
     () => actions.check({ invoice: invoice.value, maxFee: maxFee.value }),
   );
+  const lnurlTarget = el("p");
+  const lnurlForm = submitted(
+    el(
+      "form",
+      lnurlTarget,
+      el("label", "Amount, in sats ", lnurlAmount),
+      el("label", lnurlAll, " Send all"),
+      lnurlProceed,
+      " ",
+      backFromLnurl,
+    ),
+    () => actions.lnurlAmount(lnurlAmount.value, lnurlAll.checked),
+  );
   const quoted = el("section");
   const amountForm = submitted(
-    el("form", el("label", "Amount, in sats ", amount), proceed, " ", backFromAmount),
-    () => actions.amount(amount.value),
+    el(
+      "form",
+      el("label", "Amount, in sats ", amount),
+      el("label", amountAll, " Send all"),
+      proceed,
+      " ",
+      backFromAmount,
+    ),
+    () => actions.amount(amount.value, amountAll.checked),
   );
   const estimateLine = el("p");
-  const confirm = el("section", estimateLine, pay, " ", backFromConfirm);
+  const retryInvoiceCode = copyable("");
+  const retryInvoice = el("details", el("summary", "Fetched invoice"), retryInvoiceCode);
+  retryInvoice.hidden = true;
+  const confirm = el("section", estimateLine, pay, " ", backFromConfirm, retryInvoice);
   const note = el("p");
   note.setAttribute("role", "alert");
   const steps = el("div");
@@ -328,24 +365,60 @@ export function sendForm(actions: SendActions): { readonly root: HTMLElement; sh
         step = view.step;
         if (view.step === "enter") {
           amount.value = "";
+          amountAll.checked = false;
+          amount.disabled = false;
+          lnurlAmount.value = "";
+          lnurlAll.checked = false;
+          lnurlAmount.disabled = false;
+          retryInvoice.hidden = true;
+          retryInvoice.open = false;
+          retryInvoiceCode.textContent = "";
           steps.replaceChildren(enter);
-        } else {
+        } else if (view.step === "lnurlAmount") {
+          lnurlTarget.textContent = `To ${view.target}.`;
+          steps.replaceChildren(lnurlForm);
+        } else if (view.step === "amount") {
           quoted.replaceChildren(...text.preflight(view.preflight).map((line) => el("p", line)));
-          steps.replaceChildren(quoted, view.step === "amount" ? amountForm : confirm);
+          steps.replaceChildren(quoted, amountForm);
+        } else {
+          quoted.replaceChildren(
+            ...text.preflight(view.preflight, { lnurl: view.lnurl, sendAll: view.sendAll }).map((line) => el("p", line)),
+          );
+          if (view.lnurl !== null) {
+            retryInvoiceCode.textContent = view.lnurl.invoice;
+            retryInvoice.hidden = false;
+            retryInvoice.open = view.unsure;
+          } else {
+            retryInvoice.hidden = true;
+            retryInvoice.open = false;
+            retryInvoiceCode.textContent = "";
+          }
+          steps.replaceChildren(quoted, confirm);
         }
       }
       note.replaceChildren(...noted(view.note));
       switch (view.step) {
         case "amount":
           proceed.disabled = view.busy;
+          amountAll.disabled = view.busy;
+          amount.disabled = view.busy || amountAll.checked;
           break;
         case "confirm":
           estimateLine.textContent = view.estimate;
+          estimateLine.hidden = view.estimate === "";
           pay.disabled = view.busy || view.unsure;
-          backFromConfirm.disabled = view.busy;
+          backFromConfirm.disabled = view.busy || (view.unsure && view.lnurl !== null);
+          if (view.unsure && view.lnurl !== null) {
+            retryInvoice.open = true;
+          }
           break;
         case "enter":
           check.disabled = view.busy;
+          break;
+        case "lnurlAmount":
+          lnurlProceed.disabled = view.busy;
+          lnurlAll.disabled = view.busy;
+          lnurlAmount.disabled = view.busy || lnurlAll.checked;
           break;
       }
     },

@@ -27,6 +27,7 @@ import type {
   Invoice,
   InvoiceState,
   LeftOutCoins,
+  LnurlInvoice,
   LspFee,
   Made,
   Msat,
@@ -619,6 +620,23 @@ export function payment(value: unknown): Payment {
       throw malformed(`${at}.state`, "a payment state");
   }
   return { paymentHash: hash, amount: optional(fields, "amount_msat", msat, at), state };
+}
+
+export function lnurlInvoice(value: unknown): LnurlInvoice {
+  const at = "lnurl_invoice";
+  const fields = object(value, at);
+  const invoice = string(present(fields, "invoice", at), `${at}.invoice`);
+  if (invoice === "") {
+    throw new DecodeError("EmptyField", "lnurl invoice is empty", `${at}.invoice`);
+  }
+  return {
+    invoice,
+    paymentHash: hex32(present(fields, "payment_hash", at), `${at}.payment_hash`),
+    amount: msat(present(fields, "amount_msat", at), `${at}.amount_msat`),
+    maxRoutingFee: msat(present(fields, "max_routing_fee_msat", at), `${at}.max_routing_fee_msat`),
+    clamped: boolean(present(fields, "clamped", at), `${at}.clamped`),
+    description: string(present(fields, "description", at), `${at}.description`),
+  };
 }
 
 const preflightAttempt = (value: unknown, at: string): PreflightAttempt =>

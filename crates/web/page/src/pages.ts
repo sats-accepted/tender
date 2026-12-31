@@ -285,7 +285,8 @@ function send(container: HTMLElement, shell: Shell): Page {
   }
   const form = views.sendForm({
     check: (fields) => flow.check(fields),
-    amount: (typed) => flow.amount(typed),
+    lnurlAmount: (typed, all) => flow.lnurlAmount(typed, all),
+    amount: (typed, all) => flow.amount(typed, all),
     back: () => flow.back(),
     pay: () => void flow.pay(),
   });

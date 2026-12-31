@@ -168,7 +168,28 @@ let
     inherit version;
     strictDeps = true;
     # From the path source: reading Cargo.lock out of a derivation would import from it.
-    cargoVendorDir = craneLib.vendorCargoDeps { inherit src; };
+    cargoVendorDir = craneLib.vendorCargoDeps {
+      inherit src;
+      # A new rev is a new key: add its hash, or crane warns and fetches it at eval time.
+      outputHashes = {
+        "git+https://github.com/amackillop/bdk?rev=1028b3fa89c6c5386065a56ca3c2ad7700a3d767#1028b3fa89c6c5386065a56ca3c2ad7700a3d767" =
+          "sha256-VVFqd3etOcYQekHmUvrfJxaewqQShVaXCSnrKIdo3Vg=";
+        "git+https://github.com/amackillop/bitcoin-payment-instructions?rev=50562a8abd5804140d8363972b1e0218eea042ca#50562a8abd5804140d8363972b1e0218eea042ca" =
+          "sha256-Tw6YuFOWEkV1xG/ALbnQ9jkZ3pU476s3Ij3T4YDR3/s=";
+        "git+https://github.com/amackillop/corepc.git?rev=a3c8aa8#a3c8aa81b77b6f0a71c0b61f91948c7b57c200f2" =
+          "sha256-ZwTBYCIlSduMQnp0InCSJfrfGJeS4Ak9lsSo0hUaTIQ=";
+        "git+https://github.com/amackillop/ldk-node?rev=596e1da7e2eb008557dc28752140934f2d92c15f#596e1da7e2eb008557dc28752140934f2d92c15f" =
+          "sha256-EvDOycdqGn4WfxjdiNChNMutYbnzHmfoChzBLatjQtg=";
+        "git+https://github.com/amackillop/rust-esplora-client?rev=1dcd91d090ebe2ac8c4194bdb3cbbab66b6ddcf6#1dcd91d090ebe2ac8c4194bdb3cbbab66b6ddcf6" =
+          "sha256-EeKST8HtzKk6cgBfg2uzH0sZTaJP6vmw+GHii1/7WkQ=";
+        "git+https://github.com/amackillop/rust-esplora-client?rev=6ad227829479b675c4cbdb3e21909e2858da2a65#6ad227829479b675c4cbdb3e21909e2858da2a65" =
+          "sha256-UBnNENOZc4D8AMas3biG7XwCtNyvHKK8pomQ+Bb2FT4=";
+        "git+https://github.com/amackillop/rust-lightning?rev=79ba40fef2da99edb177842e615fcf00dbef186b#79ba40fef2da99edb177842e615fcf00dbef186b" =
+          "sha256-c4CpZmVbPdYrxM/ZZe2rnMtYJGEDmg0nkkMjLAd1auI=";
+        "git+https://github.com/amackillop/vss-client.git?rev=acfc061a77e805c54ca56972cf65886b907d9362#acfc061a77e805c54ca56972cf65886b907d9362" =
+          "sha256-LNeIf1iQ8bKCCUdsf1LdKdvPEV778Fon69gmpuO8bGs=";
+      };
+    };
   };
 
   # Each dependent's non-default --features set must appear here or downstream builds recompile the member.
@@ -191,9 +212,13 @@ let
   profiled =
     profile:
     let
-      args = common // {
-        CARGO_PROFILE = profile;
-      };
+      args =
+        common
+        // {
+          CARGO_PROFILE = profile;
+        }
+        # Line tables keep file and line in backtraces at a fraction of full debuginfo's size.
+        // lib.optionalAttrs (profile == "dev") { CARGO_PROFILE_DEV_DEBUG = "line-tables-only"; };
       deps = craneLib.buildDepsOnly (
         args
         // {

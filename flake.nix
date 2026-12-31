@@ -56,6 +56,18 @@
           pname = "ldk-server";
           version = "0-unstable-${builtins.substring 0 8 ldk-server.rev}";
           src = ldk-server;
+          cargoVendorDir = craneLib.vendorCargoDeps {
+            src = ldk-server;
+            # A new rev is a new key: add its hash, or crane warns and fetches it at eval time.
+            outputHashes = {
+              "git+https://github.com/amackillop/ldk-node?rev=8902f239a85e0d76fd16dc2541c4e7e07d638da2#8902f239a85e0d76fd16dc2541c4e7e07d638da2" =
+                "sha256-6RHsf1DxG/XvG9pWSBq4ruXKXqE/XoMOUJUGMmQfNsk=";
+              "git+https://github.com/amackillop/rust-lightning?rev=8653ce2e17a32b679326e2e181c2318968190385#8653ce2e17a32b679326e2e181c2318968190385" =
+                "sha256-Iq5tMD6wTTOX1kZ3CK0wWnA3WLrMOsq3vjapXdX69NA=";
+              "git+https://github.com/benthecarman/bitcoin-payment-instructions?rev=b787f0baf7e8c82a64b578eb81bf358a40b731f8#b787f0baf7e8c82a64b578eb81bf358a40b731f8" =
+                "sha256-NBkCTwfBCqwU/Bkvd/SXxXPfa7HDXYVZaYX1GaSCMhU=";
+            };
+          };
           strictDeps = true;
           cargoExtraArgs = "--locked -p ldk-server -p ldk-server-cli --features ldk-server/experimental-lsps2-support";
           # Its build scripts read the hash from git, which a store path lacks.

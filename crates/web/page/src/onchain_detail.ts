@@ -3,7 +3,7 @@
 import { wholeRate } from "./amount.js";
 import { type Answer, DAEMON_UNREACHABLE } from "./api.js";
 import * as decode from "./decode.js";
-import type { Failure, OnchainPayment, StreamEvent } from "./domain.js";
+import type { Failure, OnchainPayment, SatPerKvb, StreamEvent } from "./domain.js";
 import { type Outcome, outcome } from "./outcome.js";
 import * as text from "./text.js";
 
@@ -20,7 +20,7 @@ export interface Source {
   read(): Promise<OnchainPayment | null>;
   /** One request, answered as the daemon is now. */
   get(path: string): Promise<Answer>;
-  post(path: string, body: { readonly fee_rate_sat_per_vb: number }): Promise<Answer>;
+  post(path: string, body: { readonly fee_rate_sat_per_kvb: SatPerKvb }): Promise<Answer>;
   show(view: View): void;
   failed(error: unknown): void;
 }
@@ -220,7 +220,7 @@ export class OnchainDetailFlow {
       }
       before = state.txid;
       const answer = await this.source.post(`/api/onchain-payments/${this.source.id}/bump`, {
-        fee_rate_sat_per_vb: rate,
+        fee_rate_sat_per_kvb: rate,
       });
       if (!this.#left) {
         await this.#answered(before, answer);

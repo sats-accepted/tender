@@ -44,12 +44,14 @@ import type {
   PreflightFit,
   PreflightQuote,
   RoutingFeeEstimate,
+  SatPerKvb,
   SatPerVb,
   SharePercent,
   SignedMsat,
   StreamEvent,
   Timestamp,
 } from "./domain.js";
+import { MIN_SAT_PER_KVB } from "./amount.js";
 
 export type DecodeKind =
   | "ActivityFailureNotFailed"
@@ -971,6 +973,15 @@ function bumpIdText(value: unknown, at: string): string {
   return read;
 }
 
+/** A send's fee rate; the API writes none below 100 sat/kvB. */
+function sendRate(fields: Fields, name: string, at: string, of: string): SatPerKvb {
+  const read = u64(present(fields, name, at), `${at}.${name}`);
+  if (read < MIN_SAT_PER_KVB) {
+    throw new DecodeError("OnchainInvalidRate", `${of} has ${name} below ${MIN_SAT_PER_KVB}`);
+  }
+  return read as SatPerKvb;
+}
+
 export function onchainPayment(value: unknown): OnchainPayment {
   const at = "onchain_payment";
   const fields = object(value, at);
@@ -982,19 +993,13 @@ export function onchainPayment(value: unknown): OnchainPayment {
   if (address === "") {
     throw new DecodeError("OnchainEmptyAddress", `on-chain payment ${id} has an empty address`);
   }
-  const feeRate = (name: string): SatPerVb => {
-    const read = u64(present(fields, name, at), `${at}.${name}`);
-    if (read === 0) {
-      throw new DecodeError("OnchainInvalidRate", `on-chain payment ${id} has zero ${name}`);
-    }
-    return read as SatPerVb;
-  };
+  const feeRate = (name: string): SatPerKvb => sendRate(fields, name, at, `on-chain payment ${id}`);
   const read = {
     id,
     address,
     amount: optional(fields, "amount_msat", msat, at),
-    feeRate: feeRate("fee_rate_sat_per_vb"),
-    estimate: feeRate("estimate_sat_per_vb"),
+    feeRate: feeRate("fee_rate_sat_per_kvb"),
+    estimate: feeRate("estimate_sat_per_kvb"),
     state: onchainSendState(fields, id, at),
     bumpId: optional(fields, "bump_id", bumpIdText, at),
   };
@@ -1018,20 +1023,14 @@ function leftOutCoins(value: unknown, at: string): LeftOutCoins {
 export function onchainPreflight(value: unknown): OnchainPaymentPreflight {
   const at = "onchain_preflight";
   const fields = object(value, at);
-  const positive = (name: string): SatPerVb => {
-    const read = u64(present(fields, name, at), `${at}.${name}`);
-    if (read === 0) {
-      throw new DecodeError("OnchainInvalidRate", `on-chain preflight has zero ${name}`);
-    }
-    return read as SatPerVb;
-  };
+  const rateOf = (name: string): SatPerKvb => sendRate(fields, name, at, "on-chain preflight");
   const source = onchainSource(present(fields, "source", at), `${at}.source`);
   const leftOut = optional(fields, "left_out", leftOutCoins, at);
   const read = {
     amount: msat(present(fields, "amount_msat", at), `${at}.amount_msat`),
     fee: msat(present(fields, "fee_msat", at), `${at}.fee_msat`),
-    feeRate: positive("fee_rate_sat_per_vb"),
-    estimate: positive("estimate_sat_per_vb"),
+    feeRate: rateOf("fee_rate_sat_per_kvb"),
+    estimate: rateOf("estimate_sat_per_kvb"),
   };
   if (source === "direct") {
     return { ...read, source, leftOut };

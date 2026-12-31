@@ -2,7 +2,7 @@
 // of the API's becomes markup.
 
 import type { View } from "./activity.js";
-import { formatted } from "./amount.js";
+import { formatSatPerKvb, formatted } from "./amount.js";
 import type { ActivityEntry, Balance, Channel, Invoice, Msat, OnchainPayment, Payment } from "./domain.js";
 import type { View as DetailView } from "./onchain_detail.js";
 import type { Fields as OnchainFields, View as OnchainView } from "./onchain_send.js";
@@ -406,7 +406,7 @@ export function onchainForm(actions: OnchainActions): { readonly root: HTMLEleme
           override === null
             ? ""
             : override.kind === "belowEstimate"
-              ? `Review at ${override.rate} sat/vB anyway`
+              ? `Review at ${formatSatPerKvb(override.rate)} anyway`
               : "Review anyway";
         note.replaceChildren(...said);
         return;
@@ -421,7 +421,7 @@ export function onchainForm(actions: OnchainActions): { readonly root: HTMLEleme
       send.textContent = pending.mayExist ? "Try again" : "Send";
       anyway.hidden = offer.kind !== "sendAnyway";
       below.hidden = offer.kind !== "belowEstimate";
-      below.textContent = offer.kind === "belowEstimate" ? `Send at ${offer.rate} sat/vB anyway` : "";
+      below.textContent = offer.kind === "belowEstimate" ? `Send at ${formatSatPerKvb(offer.rate)} anyway` : "";
       renewed.hidden = !(offer.kind === "idConflict" && offer.failed);
       check.hidden = !(pending.mayExist || offer.kind === "idConflict");
       [send, anyway, below, renewed, check].forEach((each) => (each.disabled = busy));

@@ -344,7 +344,7 @@ test("on-chain confirmation lines name the amount, fee, source and what was over
   assert.deepEqual(
     text.onchainConfirmation(
       { ...exact, belowEstimate: true, sendAnyway: true },
-      { ...splice, estimate: 20 as typeof splice.estimate },
+      { ...splice, estimate: 20_000 as typeof splice.estimate },
     ),
     [
       "To bcrt1qtest.",

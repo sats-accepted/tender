@@ -1,17 +1,17 @@
 // Spec 01, The web bridge: what a signed answer came to for the page that asked.
 
-import { formatted } from "./amount.js";
+import { formatSatPerKvb, formatted } from "./amount.js";
 import { type Answer, type Problem, mayHaveBeenMade } from "./api.js";
 import * as decode from "./decode.js";
 
 /** The problem, then its numbers, which its detail only names. */
 export function said(problem: Problem): string {
-  const { estimateSatPerVb, minFeeRateSatPerVb, limitSatPerVb, limitMsat, maxMsat } = problem;
+  const { estimateSatPerKvb, minFeeRateSatPerKvb, limitSatPerKvb, limitMsat, maxMsat } = problem;
   return [
     `${problem.title}: ${problem.detail}`,
-    estimateSatPerVb === null ? null : `Estimate: ${estimateSatPerVb} sat/vB.`,
-    minFeeRateSatPerVb === null ? null : `Minimum fee rate: ${minFeeRateSatPerVb} sat/vB.`,
-    limitSatPerVb === null ? null : `Fee rate limit: ${limitSatPerVb} sat/vB.`,
+    estimateSatPerKvb === null ? null : `Estimate: ${formatSatPerKvb(estimateSatPerKvb)}.`,
+    minFeeRateSatPerKvb === null ? null : `Minimum fee rate: ${formatSatPerKvb(minFeeRateSatPerKvb)}.`,
+    limitSatPerKvb === null ? null : `Fee rate limit: ${formatSatPerKvb(limitSatPerKvb)}.`,
     limitMsat === null ? null : `Limit: ${formatted(limitMsat)}.`,
     maxMsat === null ? null : `Maximum: ${formatted(maxMsat)}.`,
   ]

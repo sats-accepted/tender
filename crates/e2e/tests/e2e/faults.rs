@@ -1257,7 +1257,7 @@ fn verify_direct_bump_kill_after_pending(
     let after: tender_api::OnchainPayment = wallet.api_get(&path)?;
     assert_eq!(after.state, tender_api::OnchainPaymentState::Confirming);
     assert_eq!(after.txid.as_deref(), Some(v0_txid.as_str()));
-    assert_eq!(after.fee_rate_sat_per_vb, 1);
+    assert_eq!(after.fee_rate_sat_per_kvb, 1_000);
     wait_for_tx_in_mempool(project, &v0_txid)?;
 
     let mut events = wallet.subscribe()?;
@@ -1274,7 +1274,7 @@ fn verify_direct_bump_kill_after_pending(
         &addr,
         DIRECT_SEND_MSAT,
     )?;
-    assert_eq!(confirmed.fee_rate_sat_per_vb, 5);
+    assert_eq!(confirmed.fee_rate_sat_per_kvb, 5_000);
     spent_msat(&confirmed)
 }
 
@@ -1288,7 +1288,7 @@ fn verify_reconciled_direct_bump(
     let mut events = wallet.subscribe()?;
     let after: tender_api::OnchainPayment = wallet.api_get(path)?;
     assert_eq!(after.state, tender_api::OnchainPaymentState::Confirming);
-    assert_eq!(after.fee_rate_sat_per_vb, 5);
+    assert_eq!(after.fee_rate_sat_per_kvb, 5_000);
     let v1_txid = after
         .txid
         .as_deref()
@@ -1304,7 +1304,7 @@ fn verify_reconciled_direct_bump(
         addr,
         DIRECT_SEND_MSAT,
     )?;
-    assert_eq!(confirmed.fee_rate_sat_per_vb, 5);
+    assert_eq!(confirmed.fee_rate_sat_per_kvb, 5_000);
     spent_msat(&confirmed)
 }
 
@@ -1372,7 +1372,7 @@ fn verify_direct_bump_signed_landed_never_broadcast(
     wallet.restart(project, &faults.env(&plan))?;
     let (status, location, problem) = wallet.api_post(
         &format!("{path}/bump"),
-        &serde_json::json!({ "fee_rate_sat_per_vb": 5 }),
+        &serde_json::json!({ "fee_rate_sat_per_kvb": 5_000 }),
     )?;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{problem}");
     assert_eq!(location, None);
@@ -1383,7 +1383,7 @@ fn verify_direct_bump_signed_landed_never_broadcast(
     );
     let before: tender_api::OnchainPayment = wallet.api_get(&path)?;
     assert_eq!(before.state, tender_api::OnchainPaymentState::Confirming);
-    assert_eq!(before.fee_rate_sat_per_vb, 5);
+    assert_eq!(before.fee_rate_sat_per_kvb, 5_000);
     let v1_txid = before
         .txid
         .clone()
@@ -1414,7 +1414,7 @@ fn verify_direct_bump_signed_landed_never_broadcast(
         &addr,
         DIRECT_SEND_MSAT,
     )?;
-    assert_eq!(confirmed.fee_rate_sat_per_vb, 5);
+    assert_eq!(confirmed.fee_rate_sat_per_kvb, 5_000);
     spent_msat(&confirmed)
 }
 

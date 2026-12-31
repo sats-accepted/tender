@@ -469,8 +469,8 @@ fn onchain_payment(state: OnchainPaymentState) -> OnchainPayment {
         id: hash("33"),
         address: "bcrt1qfixtureaddress".to_string(),
         amount_msat: Some(msat(50_000_000)),
-        fee_rate_sat_per_vb: 12,
-        estimate_sat_per_vb: 10,
+        fee_rate_sat_per_kvb: 12_000,
+        estimate_sat_per_kvb: 10_000,
         state,
         txid: None,
         fee_msat: Fee::NotYet,
@@ -533,8 +533,8 @@ fn onchain_preflights() -> Vec<OnchainPaymentPreflight> {
         source: OnchainPaymentSource::SpliceOut,
         amount_msat: msat(50_000_000),
         fee_msat: msat(321_000),
-        fee_rate_sat_per_vb: 12,
-        estimate_sat_per_vb: 10,
+        fee_rate_sat_per_kvb: 12_000,
+        estimate_sat_per_kvb: 10_000,
         left_out: None,
     };
     let direct = OnchainPaymentPreflight {
@@ -568,15 +568,15 @@ fn problems() -> Vec<ProblemDetails> {
     [
         (
             "fee-rate-below-estimate",
-            json!({ "fee_rate_sat_per_vb": 1, "estimate_sat_per_vb": 10 }),
+            json!({ "fee_rate_sat_per_kvb": 1_000, "estimate_sat_per_kvb": 10_000 }),
         ),
         (
             "fee-rate-over-limit",
-            json!({ "estimate_sat_per_vb": 60, "limit_sat_per_vb": 50 }),
+            json!({ "estimate_sat_per_kvb": 60_000, "limit_sat_per_kvb": 50_000 }),
         ),
         (
             "bump-fee-rate-too-low",
-            json!({ "fee_rate_sat_per_vb": 5, "min_fee_rate_sat_per_vb": 11 }),
+            json!({ "fee_rate_sat_per_kvb": 5_000, "min_fee_rate_sat_per_kvb": 11_000 }),
         ),
         (
             "amount-below-dust",
@@ -1366,13 +1366,13 @@ fn invalid_onchain_payments() -> Vec<Value> {
         set(
             "OnchainInvalidRate",
             &negotiating,
-            "fee_rate_sat_per_vb",
+            "fee_rate_sat_per_kvb",
             json!(0),
         ),
         set(
             "OnchainInvalidRate",
             &negotiating,
-            "estimate_sat_per_vb",
+            "estimate_sat_per_kvb",
             json!(0),
         ),
         set(
@@ -1472,10 +1472,10 @@ fn invalid_onchain_preflights() -> Vec<Value> {
             p["left_out"] = json!({ "locked_msat": "1", "unconfirmed_msat": "0" });
         }),
         refused("OnchainInvalidRate", &splice_out, |p| {
-            p["fee_rate_sat_per_vb"] = json!(0);
+            p["fee_rate_sat_per_kvb"] = json!(0);
         }),
         refused("OnchainInvalidRate", &splice_out, |p| {
-            p["estimate_sat_per_vb"] = json!(0);
+            p["estimate_sat_per_kvb"] = json!(0);
         }),
         refused("Malformed", &left_out, |p| {
             p["left_out"]["locked_msat"] = json!("-1");

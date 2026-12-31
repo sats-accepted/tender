@@ -7,21 +7,23 @@ use axum::http::header::LOCATION;
 use axum::http::{HeaderName, StatusCode};
 use tender_api::hex::bytes32;
 use tender_api::{
-    BumpOnchainPayment, Fee, LeftOutCoins, MsatString, NewOnchainPayment,
-    OnchainPayment as OnchainPaymentResource, OnchainPaymentPreflight, OnchainPaymentSource,
-    OnchainPaymentState, PreflightOnchainPayment, ProblemDetails,
+    BumpOnchainPayment, Fee, FeePriority, LeftOutCoins, MsatString, NewOnchainPayment,
+    OnchainFeeEstimates, OnchainPayment as OnchainPaymentResource, OnchainPaymentPreflight,
+    OnchainPaymentSource, OnchainPaymentState, OnchainPaymentTierPreflight, OnchainTierOutcome,
+    OnchainTierQuote as OnchainTierQuoteResource, OnchainTierSource, PreflightOnchainPayment,
+    PreflightOnchainTiers, ProblemDetails,
 };
 use tender_core::amount::{Msat, Sat};
 use tender_core::error::ErrorKind;
-use tender_core::fee_rate::{SatPerKvb, SatPerVb};
+use tender_core::fee_rate::SatPerKvb;
 use tender_core::onchain_send::{
     Amount, ExactAmount, FeeSelection, NamedRate, NotExactAmount, SignedState,
 };
 use tender_node::bitcoin::Address;
 use tender_node::bitcoin::address::NetworkUnchecked;
 use tender_node::{
-    Attempt, DuplicateSend, OnchainPayment, OnchainPreflight, OnchainSendId, OnchainSendSource,
-    OnchainSendState,
+    Attempt, DuplicateSend, OnchainPayment, OnchainPreflight, OnchainSendId, OnchainSendReason,
+    OnchainSendSource, OnchainSendState, OnchainTierPreflight, OnchainTierQuote, TierQuoteOutcome,
 };
 
 use super::Served;
@@ -58,7 +60,8 @@ struct SendFields<'a> {
     all: bool,
     amount_msat: Option<MsatString>,
     below_estimate: bool,
-    fee_rate_sat_per_vb: Option<u64>,
+    fee_priority: Option<FeePriority>,
+    fee_rate_sat_per_kvb: Option<u64>,
     send_anyway: bool,
 }
 
@@ -69,7 +72,8 @@ impl<'a> From<&'a NewOnchainPayment> for SendFields<'a> {
             all: request.all,
             amount_msat: request.amount_msat,
             below_estimate: request.below_estimate,
-            fee_rate_sat_per_vb: request.fee_rate_sat_per_vb,
+            fee_priority: request.fee_priority,
+            fee_rate_sat_per_kvb: request.fee_rate_sat_per_kvb,
             send_anyway: request.send_anyway,
         }
     }
@@ -82,7 +86,22 @@ impl<'a> From<&'a PreflightOnchainPayment> for SendFields<'a> {
             all: request.all,
             amount_msat: request.amount_msat,
             below_estimate: request.below_estimate,
-            fee_rate_sat_per_vb: request.fee_rate_sat_per_vb,
+            fee_priority: request.fee_priority,
+            fee_rate_sat_per_kvb: request.fee_rate_sat_per_kvb,
+            send_anyway: request.send_anyway,
+        }
+    }
+}
+
+impl<'a> From<&'a PreflightOnchainTiers> for SendFields<'a> {
+    fn from(request: &'a PreflightOnchainTiers) -> Self {
+        Self {
+            address: &request.address,
+            all: request.all,
+            amount_msat: request.amount_msat,
+            below_estimate: false,
+            fee_priority: None,
+            fee_rate_sat_per_kvb: None,
             send_anyway: request.send_anyway,
         }
     }
@@ -94,8 +113,10 @@ enum MalformedOnchainPayment {
     AmountAndAll,
     #[error("either `amount_msat` or `all: true` must be set")]
     AmountOrAllMissing,
-    #[error("`below_estimate` requires `fee_rate_sat_per_vb`")]
+    #[error("`below_estimate` requires `fee_rate_sat_per_kvb`")]
     BelowEstimateWithoutRate,
+    #[error("`fee_priority` and `fee_rate_sat_per_kvb` cannot both be set")]
+    FeePriorityAndRate,
     #[error("`id` must be 64 lowercase hex characters")]
     InvalidId,
 }
@@ -109,6 +130,11 @@ fn parse_request(request: &NewOnchainPayment) -> Result<ParsedRequest, Problem> 
     })?;
     let send = parse_send(&request.into())?;
     Ok(ParsedRequest { id, send })
+}
+
+fn parse_rate(sat_per_kvb: u64) -> Result<SatPerKvb, Problem> {
+    SatPerKvb::new(sat_per_kvb)
+        .map_err(|error| Problem::http_because(HttpProblem::FeeRateTooLow, &error))
 }
 
 fn parse_send(request: &SendFields<'_>) -> Result<ParsedSend, Problem> {
@@ -148,23 +174,29 @@ fn parse_send(request: &SendFields<'_>) -> Result<ParsedSend, Problem> {
             }
         },
     };
-    let fee = match (request.fee_rate_sat_per_vb, request.below_estimate) {
-        (None, true) => {
+    let fee = match (
+        request.fee_priority,
+        request.fee_rate_sat_per_kvb,
+        request.below_estimate,
+    ) {
+        (Some(_), Some(_), _) => {
+            return Err(Problem::http_because(
+                HttpProblem::MalformedBody,
+                &MalformedOnchainPayment::FeePriorityAndRate,
+            ));
+        }
+        (_, None, true) => {
             return Err(Problem::http_because(
                 HttpProblem::MalformedBody,
                 &MalformedOnchainPayment::BelowEstimateWithoutRate,
             ));
         }
-        (None, false) => FeeSelection::default(),
-        (Some(sat_per_vb), below_estimate) => {
-            let rate = SatPerVb::new(sat_per_vb).map_err(|error| {
-                Problem::wallet(WalletProblem::FeeRateTooLow, ErrorKind::Rule, &error)
-            })?;
-            FeeSelection::Custom(NamedRate {
-                rate: SatPerKvb::from_sat_per_vb(rate),
-                below_estimate,
-            })
-        }
+        (None, None, false) => FeeSelection::default(),
+        (Some(priority), None, false) => FeeSelection::Priority(priority.into()),
+        (None, Some(sat_per_kvb), below_estimate) => FeeSelection::Custom(NamedRate {
+            rate: parse_rate(sat_per_kvb)?,
+            below_estimate,
+        }),
     };
     let duplicate = if request.send_anyway {
         DuplicateSend::Allow
@@ -192,12 +224,51 @@ fn onchain_preflight_wire(preflight: &OnchainPreflight) -> OnchainPaymentPreflig
         source,
         amount_msat: msat(preflight.amount),
         fee_msat: msat(preflight.fee),
-        fee_rate_sat_per_vb: preflight.rate.sat_per_vb_ceil().get(),
-        estimate_sat_per_vb: preflight.estimate.sat_per_vb_ceil().get(),
+        fee_rate_sat_per_kvb: preflight.rate.sat_per_kvb().get(),
+        estimate_sat_per_kvb: preflight.estimate.sat_per_kvb().get(),
         left_out: (left_out != (Sat(0), Sat(0))).then(|| LeftOutCoins {
             locked_msat: msat(left_out.0),
             unconfirmed_msat: msat(left_out.1),
         }),
+    }
+}
+
+fn tier_quote_wire(quote: OnchainTierQuote) -> OnchainTierQuoteResource {
+    OnchainTierQuoteResource {
+        priority: quote.priority.into(),
+        rate_sat_per_kvb: quote.rate.get(),
+        over_limit: quote.over_limit,
+        outcome: match quote.outcome {
+            TierQuoteOutcome::Available { amount, fee } => OnchainTierOutcome::Available {
+                amount_msat: MsatString(Msat::from(amount)),
+                fee_msat: MsatString(Msat::from(fee)),
+            },
+            TierQuoteOutcome::Refused(refused) => OnchainTierOutcome::Refused {
+                problem: Problem::from(OnchainSendReason::Refused(refused)).details(),
+            },
+        },
+    }
+}
+
+fn tier_preflight_wire(preflight: &OnchainTierPreflight) -> OnchainPaymentTierPreflight {
+    let msat = |sat| MsatString(Msat::from(sat));
+    let source = match preflight.source {
+        OnchainSendSource::Direct { left_out } => OnchainTierSource::Direct {
+            left_out: ((left_out.locked, left_out.unconfirmed) != (Sat(0), Sat(0))).then(|| {
+                LeftOutCoins {
+                    locked_msat: msat(left_out.locked),
+                    unconfirmed_msat: msat(left_out.unconfirmed),
+                }
+            }),
+        },
+        OnchainSendSource::SpliceOut => OnchainTierSource::SpliceOut,
+    };
+    OnchainPaymentTierPreflight {
+        source,
+        limit_sat_per_kvb: SatPerKvb::from(preflight.limit).get(),
+        all_tiers_equal: preflight.all_tiers_equal,
+        at_minimum: preflight.at_minimum,
+        tiers: preflight.tiers.map(tier_quote_wire),
     }
 }
 
@@ -206,8 +277,9 @@ fn onchain_payment_wire(payment: &OnchainPayment) -> OnchainPaymentResource {
         Amount::All => payment.built_amount.map(|sat| MsatString(Msat::from(sat))),
         Amount::Exact(exact) => Some(MsatString(Msat::from(exact.sat()))),
     };
-    let base_rate = payment.rate.sat_per_vb_ceil().get();
-    let (fee_rate_sat_per_vb, state, txid, fee_msat, confirmations, failure) = match payment.state {
+    let base_rate = payment.rate.sat_per_kvb().get();
+    let (fee_rate_sat_per_kvb, state, txid, fee_msat, confirmations, failure) = match payment.state
+    {
         OnchainSendState::Failed(reason) => (
             base_rate,
             OnchainPaymentState::Failed,
@@ -233,7 +305,7 @@ fn onchain_payment_wire(payment: &OnchainPayment) -> OnchainPaymentResource {
                     let fee_rate = if cost.rate == payment.rate.fee_rate() {
                         base_rate
                     } else {
-                        cost.rate.sat_per_vb_ceil().get()
+                        cost.rate.sat_per_kvb().get()
                     };
                     (fee_rate, Fee::Known(MsatString(Msat::from(cost.fee))))
                 }
@@ -259,8 +331,8 @@ fn onchain_payment_wire(payment: &OnchainPayment) -> OnchainPaymentResource {
         id: payment.id.to_string(),
         address: payment.address.to_string(),
         amount_msat,
-        fee_rate_sat_per_vb,
-        estimate_sat_per_vb: payment.estimate.sat_per_vb_ceil().get(),
+        fee_rate_sat_per_kvb,
+        estimate_sat_per_kvb: payment.estimate.sat_per_kvb().get(),
         state,
         txid,
         fee_msat,
@@ -367,9 +439,57 @@ pub(super) async fn preflight(
 }
 
 fn parse_bump_request(request: BumpOnchainPayment) -> Result<SatPerKvb, Problem> {
-    SatPerVb::new(request.fee_rate_sat_per_vb)
-        .map(SatPerKvb::from_sat_per_vb)
-        .map_err(|error| Problem::wallet(WalletProblem::FeeRateTooLow, ErrorKind::Rule, &error))
+    parse_rate(request.fee_rate_sat_per_kvb)
+}
+
+#[utoipa::path(
+    post,
+    path = "/onchain-payments/preflight-tiers",
+    request_body = PreflightOnchainTiers,
+    responses(
+        (status = OK, description = "What the send would do now at each priority; nothing is sent", body = OnchainPaymentTierPreflight),
+        (status = BAD_REQUEST, body = ProblemDetails, content_type = "application/problem+json"),
+        (status = CONFLICT, body = ProblemDetails, content_type = "application/problem+json"),
+        (status = PAYLOAD_TOO_LARGE, body = ProblemDetails, content_type = "application/problem+json"),
+        (status = UNSUPPORTED_MEDIA_TYPE, body = ProblemDetails, content_type = "application/problem+json"),
+        (status = UNPROCESSABLE_ENTITY, body = ProblemDetails, content_type = "application/problem+json"),
+        (status = INTERNAL_SERVER_ERROR, body = ProblemDetails, content_type = "application/problem+json"),
+        (status = SERVICE_UNAVAILABLE, body = ProblemDetails, content_type = "application/problem+json"),
+    )
+)]
+pub(super) async fn preflight_tiers(
+    State(served): State<Served>,
+    Body(request): Body<PreflightOnchainTiers>,
+) -> Result<Json<OnchainPaymentTierPreflight>, Problem> {
+    let ParsedSend {
+        address,
+        amount,
+        duplicate,
+        fee: _,
+    } = parse_send(&(&request).into())?;
+    let preflight = served
+        .wallet
+        .preflight_onchain_tiers(address, amount, duplicate)
+        .await?;
+    Ok(Json(tier_preflight_wire(&preflight)))
+}
+
+#[utoipa::path(
+    get,
+    path = "/onchain-fee-estimates",
+    responses(
+        (status = OK, description = "The wallet's current estimate at each priority", body = OnchainFeeEstimates),
+    )
+)]
+pub(super) async fn fee_estimates(State(served): State<Served>) -> Json<OnchainFeeEstimates> {
+    let estimates = served.wallet.onchain_fee_estimates();
+    Json(OnchainFeeEstimates {
+        low_sat_per_kvb: estimates.low.get(),
+        medium_sat_per_kvb: estimates.medium.get(),
+        high_sat_per_kvb: estimates.high.get(),
+        all_tiers_equal: estimates.all_equal(),
+        at_minimum: estimates.at_minimum(),
+    })
 }
 
 #[utoipa::path(
@@ -450,7 +570,8 @@ mod tests {
             address: ADDRESS.to_string(),
             amount_msat: Some(MsatString(Msat(50_000_000))),
             all: false,
-            fee_rate_sat_per_vb: None,
+            fee_priority: None,
+            fee_rate_sat_per_kvb: None,
             below_estimate: false,
             send_anyway: false,
         }
@@ -495,6 +616,22 @@ mod tests {
                 },
                 "/problems/malformed-body",
             ),
+            (
+                NewOnchainPayment {
+                    fee_priority: Some(FeePriority::Low),
+                    below_estimate: true,
+                    ..valid_request()
+                },
+                "/problems/malformed-body",
+            ),
+            (
+                NewOnchainPayment {
+                    fee_priority: Some(FeePriority::Low),
+                    fee_rate_sat_per_kvb: Some(1_000),
+                    ..valid_request()
+                },
+                "/problems/malformed-body",
+            ),
         ];
         for (req, expected_kind) in cases {
             let details = parse_request(&req).err().unwrap().details();
@@ -520,13 +657,6 @@ mod tests {
                 },
                 "/problems/amount-not-whole-satoshis",
             ),
-            (
-                NewOnchainPayment {
-                    fee_rate_sat_per_vb: Some(0),
-                    ..valid_request()
-                },
-                "/problems/fee-rate-too-low",
-            ),
         ];
         for (req, expected_kind) in cases {
             let details = parse_request(&req).err().unwrap().details();
@@ -534,8 +664,32 @@ mod tests {
             assert_eq!(details.kind, expected_kind);
         }
 
+        let too_low = parse_request(&NewOnchainPayment {
+            fee_rate_sat_per_kvb: Some(99),
+            ..valid_request()
+        })
+        .err()
+        .unwrap()
+        .details();
+        assert_eq!(too_low.status, 400);
+        assert_eq!(too_low.kind, "/problems/fee-rate-too-low");
+        assert_eq!(
+            too_low.detail,
+            "fee rate must be at least 100 sat/kvB (0.1 sat/vB)"
+        );
+
+        for priority in [FeePriority::High, FeePriority::Low, FeePriority::Medium] {
+            let parsed = parse_request(&NewOnchainPayment {
+                fee_priority: Some(priority),
+                ..valid_request()
+            })
+            .ok()
+            .unwrap();
+            assert_eq!(parsed.send.fee, FeeSelection::Priority(priority.into()));
+        }
+
         let parsed = parse_request(&NewOnchainPayment {
-            fee_rate_sat_per_vb: Some(1),
+            fee_rate_sat_per_kvb: Some(100),
             below_estimate: true,
             send_anyway: true,
             ..valid_request()
@@ -546,7 +700,7 @@ mod tests {
         assert_eq!(
             parsed.send.fee,
             FeeSelection::Custom(NamedRate {
-                rate: SatPerKvb::new(1_000).unwrap(),
+                rate: SatPerKvb::MIN,
                 below_estimate: true,
             })
         );
@@ -584,8 +738,8 @@ mod tests {
 
         let negotiating = payment(named_one, OnchainSendState::Negotiating);
         assert_eq!(negotiating["state"], "negotiating");
-        assert_eq!(negotiating["fee_rate_sat_per_vb"], 1);
-        assert_eq!(negotiating["estimate_sat_per_vb"], 2);
+        assert_eq!(negotiating["fee_rate_sat_per_kvb"], 1_000);
+        assert_eq!(negotiating["estimate_sat_per_kvb"], 2_000);
         assert!(negotiating.get("txid").is_none());
         assert!(negotiating.get("fee_msat").is_none());
         assert!(negotiating.get("confirmations").is_none());
@@ -605,7 +759,7 @@ mod tests {
             }),
         );
         assert_eq!(confirming["state"], "confirming");
-        assert_eq!(confirming["fee_rate_sat_per_vb"], 1);
+        assert_eq!(confirming["fee_rate_sat_per_kvb"], 1_000);
         assert_eq!(confirming["fee_msat"], "700000");
         assert_eq!(confirming["confirmations"], 0);
         assert_eq!(confirming["txid"], txid.to_string());
@@ -626,7 +780,7 @@ mod tests {
             }),
         );
         assert_eq!(confirmed["state"], "confirmed");
-        assert_eq!(confirmed["fee_rate_sat_per_vb"], 4);
+        assert_eq!(confirmed["fee_rate_sat_per_kvb"], 4_000);
         assert_eq!(confirmed["fee_msat"], "1400000");
         assert_eq!(confirmed["confirmations"], 3);
 
@@ -733,8 +887,8 @@ mod tests {
             "source": "splice_out",
             "amount_msat": "50000000",
             "fee_msat": "321000",
-            "fee_rate_sat_per_vb": 5,
-            "estimate_sat_per_vb": 3,
+            "fee_rate_sat_per_kvb": 5000,
+            "estimate_sat_per_kvb": 2004,
         });
         assert_eq!(preflight(OnchainSendSource::SpliceOut), splice_out);
         let mut nothing_left_out = splice_out;
@@ -814,6 +968,20 @@ mod tests {
                 preflight(serde_json::json!({"address": testnet, "all": true})).await,
                 is(422, "/problems/other-network")
             );
+            let tiers = async |body| {
+                let (status, kind, _) =
+                    call(Method::POST, "/onchain-payments/preflight-tiers", body).await;
+                (status, kind)
+            };
+            assert_eq!(
+                tiers(serde_json::json!({"address": testnet, "all": true})).await,
+                is(422, "/problems/other-network")
+            );
+            assert_eq!(
+                tiers(serde_json::json!({"address": ADDRESS, "all": true, "fee_priority": "low"}))
+                    .await,
+                is(400, "/problems/malformed-body")
+            );
             for body in [
                 serde_json::json!({"address": ADDRESS}),
                 serde_json::json!({"address": ADDRESS, "all": true, "id": "ab".repeat(32)}),
@@ -839,23 +1007,76 @@ mod tests {
     }
 
     #[test]
-    fn bump_request_validation_refuses_zero_and_accepts_positive_rates() {
+    fn a_tier_preflight_carries_each_quote_and_the_problem_of_a_refused_one() {
+        use tender_core::fee_rate::FeePriority as Priority;
+
+        let quote = |priority, outcome| OnchainTierQuote {
+            priority,
+            rate: SatPerKvb::new(20_000).unwrap(),
+            over_limit: true,
+            outcome,
+        };
+        let available = TierQuoteOutcome::Available {
+            amount: Sat(50_000),
+            fee: Sat(321),
+        };
+        let refused = TierQuoteOutcome::Refused(tender_core::onchain_send::Refused::BelowDust {
+            amount: Sat(100),
+            limit: Sat(294),
+        });
+        let wire = serde_json::to_value(tier_preflight_wire(&OnchainTierPreflight {
+            all_tiers_equal: true,
+            at_minimum: false,
+            limit: tender_node::MaxOnchainSendFeeRate::default(),
+            source: OnchainSendSource::Direct {
+                left_out: LeftOut {
+                    locked: Sat(7),
+                    unconfirmed: Sat(0),
+                },
+            },
+            tiers: [
+                quote(Priority::Low, available),
+                quote(Priority::Medium, available),
+                quote(Priority::High, refused),
+            ],
+        }))
+        .unwrap();
+        assert_eq!(wire["source"], "direct");
+        assert_eq!(wire["left_out"]["locked_msat"], "7000");
+        assert_eq!(wire["limit_sat_per_kvb"], 15_000);
+        assert_eq!(
+            wire["tiers"][0],
+            serde_json::json!({"priority": "low", "rate_sat_per_kvb": 20000, "over_limit": true,
+                "outcome": {"kind": "available", "amount_msat": "50000000", "fee_msat": "321000"}})
+        );
+        assert_eq!(
+            wire["tiers"][2]["outcome"]["problem"]["type"],
+            "/problems/amount-below-dust"
+        );
+        assert_eq!(
+            wire["tiers"][2]["outcome"]["problem"]["limit_msat"],
+            "294000"
+        );
+    }
+
+    #[test]
+    fn bump_request_validation_refuses_under_100_sat_per_kvb() {
         let details = parse_bump_request(BumpOnchainPayment {
-            fee_rate_sat_per_vb: 0,
+            fee_rate_sat_per_kvb: 99,
         })
         .err()
         .unwrap()
         .details();
-        assert_eq!(details.status, 422);
+        assert_eq!(details.status, 400);
         assert_eq!(details.kind, "/problems/fee-rate-too-low");
 
-        for rate in [1, 25] {
+        for rate in [100, 25_000] {
             assert_eq!(
                 parse_bump_request(BumpOnchainPayment {
-                    fee_rate_sat_per_vb: rate,
+                    fee_rate_sat_per_kvb: rate,
                 })
                 .ok(),
-                Some(SatPerKvb::new(rate * 1_000).unwrap())
+                Some(SatPerKvb::new(rate).unwrap())
             );
         }
     }

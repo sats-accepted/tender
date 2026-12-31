@@ -155,8 +155,8 @@ state transitions and error semantics.
 
 - `POST /onchain-payments` (`NewOnchainPayment` in `crates/api`) sends to a
   Bitcoin address of the wallet's network, for an amount or `all` and an
-  optional fee rate. Its `id` is chosen by the client, so a retried request
-  pays once.
+  optional priority or fee rate. Its `id` is chosen by the client, so a retried
+  request pays once.
 - With a usable channel, a send is a splice-out from the channel. The amount
   goes to the address, and the fee comes out of the channel balance on top.
   `all` splices out the most the channel allows at that fee rate. With no
@@ -183,7 +183,7 @@ state transitions and error semantics.
     output and its fee at that rate (`422`);
   - the resolved fee rate is over the limit (`422`, with the estimate and the
     limit);
-  - a named rate is below 0.1 sat/vB (100 sat/kvB), or below the medium
+  - a named rate is below 0.1 sat/vB (100 sat/kvB) (`400`), or below the medium
     estimate without `below_estimate` (`422`, with the estimate);
   - the address is not of the wallet's network, or the amount is not a whole
     number of satoshis (`422`);
@@ -266,12 +266,12 @@ state transitions and error semantics.
   round, or 25/24 of it plus 2 sat/kWu if that is higher. A direct send's needs at least
   250 sat/kWu (1 sat/vB) more, which is BDK's fixed increment (External
   evidence). Anything less
-  is `422` (`/problems/bump-fee-rate-too-low`, with `fee_rate_sat_per_vb` and
-  `min_fee_rate_sat_per_vb`). Insufficient channel or on-chain funds is `422`
-  (`/problems/bump-insufficient-funds`, with `fee_rate_sat_per_vb`). A bump
+  is `422` (`/problems/bump-fee-rate-too-low`, with `fee_rate_sat_per_kvb` and
+  `min_fee_rate_sat_per_kvb`). Insufficient channel or on-chain funds is `422`
+  (`/problems/bump-insufficient-funds`, with `fee_rate_sat_per_kvb`). A bump
   names its rate, so no limit applies to it. An `id` with no send (or invalid
-  hex) is `404`. A rate of `0` is `422` (`/problems/fee-rate-too-low`). A send
-  not `confirming` is `409` (`/problems/onchain-payment-not-confirming`). One
+  hex) is `404`. A rate under 0.1 sat/vB is `400`
+  (`/problems/fee-rate-too-low`). A send not `confirming` is `409` (`/problems/onchain-payment-not-confirming`). One
   that cannot be bumped is `409` (`/problems/onchain-payment-not-bumpable`). A
   channel with an active splice or bump is `409`
   (`/problems/onchain-payment-bump-in-progress`). A direct bump while a closed
@@ -1124,12 +1124,15 @@ earlier can already read the deposit and raise its `splice_in_held` or
 ### The CLI
 
 - `tender address` prints a new address.
-- `tender pay <destination> [amount | all] [--fee-rate <sat/vB>
-  [--below-estimate]] [--id <id>] [--send-anyway]` takes a BOLT11 invoice or
-  an address. The library parses which one it is. For an address the CLI makes
+- `tender pay <destination> [amount | all] [--fee-priority <low|medium|high> |
+  --fee-rate <sat/vB> [--below-estimate]] [--id <id>] [--send-anyway]` takes
+  a BOLT11 invoice or an address. The library parses which one it is. For an address the CLI makes
   the send's `id` (unless `--id` is given), prints it, and follows the send
-  until it is `confirming` or `failed`, printing the `txid`, the fee, and the
-  rate against the estimate.
+  until it is `confirming` or `failed`, printing the `txid`, the fee in sat,
+  and the rate and estimate in exact sat/vB. A rate is a decimal in sat/vB,
+  such as `0.5`. Under 1 sat/vB, a send left `confirming` also prints that it
+  may not relay on every node and can be bumped, and one that failed as
+  `counterparty_aborted` prints that the LSP may not accept the rate.
 - `tender bump <id> <sat/vB>` subscribes to `/events`, reads the send, and
   posts `/onchain-payments/{id}/bump`. It prints the replacement when returned
   immediately, otherwise waits on `/events` for a new `txid`, a terminal

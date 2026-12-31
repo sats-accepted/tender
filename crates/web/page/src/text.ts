@@ -1,7 +1,7 @@
 // Spec 01, The web bridge: what the page says of each value, in words: rendering for one medium,
 // as the CLI's output is for a terminal.
 
-import { balanceFormatted, formatted, signedFormatted } from "./amount.js";
+import { balanceFormatted, formatSatPerKvb, formatted, signedFormatted } from "./amount.js";
 import type {
   ActivityCheckpoint,
   ActivityClosingType,
@@ -134,7 +134,7 @@ export function onchainConfirmation(pending: Pending, preflight: OnchainPaymentP
     ...(base.all === true
       ? [`Amount: All (${formatted(preflight.amount)}).`, ...leftOut(preflight)]
       : [`Amount ${formatted(BigInt(base.amount_msat) as Msat)}, and the fee on top.`]),
-    `Est. fee: ~${formatted(preflight.fee)} (${preflight.feeRate} sat/vB).`,
+    `Est. fee: ~${formatted(preflight.fee)} (${formatSatPerKvb(preflight.feeRate)}).`,
     preflight.source === "direct"
       ? "Sent from on-chain coins."
       : `Spliced out of the channel${base.all === true ? ", which stays open" : ""}.`,
@@ -159,7 +159,7 @@ function leftOut({ leftOut }: OnchainPaymentPreflight): readonly string[] {
 // `belowEstimate` can be chosen after the check, on a refused send whose estimate has risen.
 function belowEstimate(pending: Pending, { feeRate, estimate }: OnchainPaymentPreflight): readonly string[] {
   if (feeRate < estimate) {
-    return [`Below the estimate of ${estimate} sat/vB, so it may take long to confirm.`];
+    return [`Below the estimate of ${formatSatPerKvb(estimate)}, so it may take long to confirm.`];
   }
   return pending.belowEstimate ? ["Below the estimate, so it may take long to confirm."] : [];
 }
@@ -291,7 +291,7 @@ export function onchainLines(read: OnchainPayment): readonly Line[] {
     line("State", read.state.kind),
     ...copied("Address", read.address),
     line("Amount", amount),
-    line("Fee rate", `${read.feeRate} sat/vB (estimate ${read.estimate} sat/vB)`),
+    line("Fee rate", `${formatSatPerKvb(read.feeRate)} (estimate ${formatSatPerKvb(read.estimate)})`),
     ...signedLines(read.state),
     ...copied("On-chain payment", read.id),
   ];

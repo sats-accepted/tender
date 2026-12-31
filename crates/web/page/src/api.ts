@@ -2,7 +2,7 @@
 // body is read, and the rule that ends a session for good.
 
 import { DecodeError, msat } from "./decode.js";
-import type { Msat, SatPerVb } from "./domain.js";
+import type { Msat, SatPerKvb } from "./domain.js";
 
 /** The parts of Web Storage the page keeps a session in. */
 export interface Store {
@@ -32,9 +32,9 @@ export interface Problem {
   readonly status: number;
   readonly detail: string;
   /** The problem's own numbers, each null where it has none or one that does not read. */
-  readonly estimateSatPerVb: SatPerVb | null;
-  readonly minFeeRateSatPerVb: SatPerVb | null;
-  readonly limitSatPerVb: SatPerVb | null;
+  readonly estimateSatPerKvb: SatPerKvb | null;
+  readonly minFeeRateSatPerKvb: SatPerKvb | null;
+  readonly limitSatPerKvb: SatPerKvb | null;
   readonly limitMsat: Msat | null;
   readonly maxMsat: Msat | null;
 }
@@ -105,8 +105,8 @@ export async function verifies(
   return subtle.verify("HMAC", key, signature, signed);
 }
 
-function rate(value: unknown): SatPerVb | null {
-  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? (value as SatPerVb) : null;
+function rate(value: unknown): SatPerKvb | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? (value as SatPerKvb) : null;
 }
 
 function amount(value: unknown): Msat | null {
@@ -135,9 +135,9 @@ export function problem(value: unknown): Problem | null {
         title,
         status,
         detail,
-        estimateSatPerVb: rate(fields["estimate_sat_per_vb"]),
-        minFeeRateSatPerVb: rate(fields["min_fee_rate_sat_per_vb"]),
-        limitSatPerVb: rate(fields["limit_sat_per_vb"]),
+        estimateSatPerKvb: rate(fields["estimate_sat_per_kvb"]),
+        minFeeRateSatPerKvb: rate(fields["min_fee_rate_sat_per_kvb"]),
+        limitSatPerKvb: rate(fields["limit_sat_per_kvb"]),
         limitMsat: amount(fields["limit_msat"]),
         maxMsat: amount(fields["max_msat"]),
       }

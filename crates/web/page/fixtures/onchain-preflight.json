@@ -3,22 +3,22 @@
     "source": "splice_out",
     "amount_msat": "50000000",
     "fee_msat": "321000",
-    "fee_rate_sat_per_vb": 12,
-    "estimate_sat_per_vb": 10
+    "fee_rate_sat_per_kvb": 12000,
+    "estimate_sat_per_kvb": 10000
   },
   {
     "source": "direct",
     "amount_msat": "50000000",
     "fee_msat": "321000",
-    "fee_rate_sat_per_vb": 12,
-    "estimate_sat_per_vb": 10
+    "fee_rate_sat_per_kvb": 12000,
+    "estimate_sat_per_kvb": 10000
   },
   {
     "source": "direct",
     "amount_msat": "50000000",
     "fee_msat": "321000",
-    "fee_rate_sat_per_vb": 12,
-    "estimate_sat_per_vb": 10,
+    "fee_rate_sat_per_kvb": 12000,
+    "estimate_sat_per_kvb": 10000,
     "left_out": {
       "locked_msat": "5000000",
       "unconfirmed_msat": "0"

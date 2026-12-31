@@ -47,6 +47,7 @@ pub(super) enum HttpProblem {
     AddressUnparseable,
     BodyNotJson,
     BodyTooLarge,
+    FeeRateTooLow,
     InstructionsInconsistent,
     InvalidCursor,
     InvoiceUnparseable,
@@ -60,6 +61,7 @@ impl HttpProblem {
     fn status(self) -> StatusCode {
         match self {
             Self::AddressUnparseable
+            | Self::FeeRateTooLow
             | Self::InstructionsInconsistent
             | Self::InvalidCursor
             | Self::InvoiceUnparseable
@@ -77,6 +79,7 @@ impl HttpProblem {
             Self::AddressUnparseable => "address-unparseable",
             Self::BodyNotJson => "body-not-json",
             Self::BodyTooLarge => "body-too-large",
+            Self::FeeRateTooLow => "fee-rate-too-low",
             Self::InstructionsInconsistent => "instructions-inconsistent",
             Self::InvalidCursor => "invalid-cursor",
             Self::InvoiceUnparseable => "invoice-unparseable",
@@ -92,6 +95,7 @@ impl HttpProblem {
             Self::AddressUnparseable => "The address does not parse",
             Self::BodyNotJson => "The body is not JSON",
             Self::BodyTooLarge => "The body is too large",
+            Self::FeeRateTooLow => "The fee rate is below 0.1 sat/vB",
             Self::InstructionsInconsistent => "The payment methods disagree",
             Self::InvalidCursor => "The cursor is invalid",
             Self::InvoiceUnparseable => "The invoice does not parse",
@@ -109,6 +113,7 @@ impl HttpProblem {
             }
             Self::BodyNotJson => "Send the body as JSON, with Content-Type: application/json.",
             Self::BodyTooLarge => "Send a smaller body.",
+            Self::FeeRateTooLow => "fee rate must be at least 100 sat/kvB (0.1 sat/vB)",
             Self::InstructionsInconsistent => {
                 "The payment methods in `bolt11` disagree, such as on the amount; its causes say \
                  how. Ask the payee for a BOLT11 invoice."
@@ -198,7 +203,6 @@ pub(super) enum WalletProblem {
         estimate: FeeRate,
         limit: MaxOnchainSendFeeRate,
     },
-    FeeRateTooLow,
     InvoiceExpired,
     InvoiceFailed,
     InvoiceUnreadable,
@@ -318,7 +322,6 @@ impl WalletProblem {
             Self::FeeEstimateFailed => "fee-estimate-failed",
             Self::FeeRateBelowEstimate { .. } => "fee-rate-below-estimate",
             Self::FeeRateOverLimit { .. } => "fee-rate-over-limit",
-            Self::FeeRateTooLow => "fee-rate-too-low",
             Self::InvoiceExpired => "invoice-expired",
             Self::InvoiceFailed => "invoice-failed",
             Self::InvoiceUnreadable => "invoice-unreadable",
@@ -398,7 +401,6 @@ impl WalletProblem {
             Self::FeeEstimateFailed => "Estimating the routing fee failed",
             Self::FeeRateBelowEstimate { .. } => "The fee rate is below the estimate",
             Self::FeeRateOverLimit { .. } => "The on-chain fee rate is over the limit",
-            Self::FeeRateTooLow => "The fee rate is below 1 sat/vB",
             Self::InvoiceExpired => "The invoice has expired",
             Self::InvoiceFailed => "Making the invoice failed",
             Self::InvoiceUnreadable => "The invoice's record cannot be read",
@@ -484,7 +486,8 @@ impl WalletProblem {
                 "`bolt11` holds a BOLT 12 offer and no BOLT11 invoice; ask the payee for one."
             }
             Self::BumpFeeRateTooLow { .. } => {
-                "Raise `fee_rate_sat_per_vb` to at least `min_fee_rate_sat_per_vb`."
+                "A replacement has to pay more than what it replaces; raise `fee_rate_sat_per_kvb` \
+                 to at least `min_fee_rate_sat_per_kvb`."
             }
             Self::BumpInProgress { .. } => {
                 "Wait for the in-flight splice or bump to finish, then read the send at Location \
@@ -492,7 +495,7 @@ impl WalletProblem {
             }
             Self::BumpInsufficientFunds { .. } => {
                 "The channel or on-chain wallet cannot cover the extra fee for \
-                 `fee_rate_sat_per_vb`; try a lower fee rate or wait for the transaction to \
+                 `fee_rate_sat_per_kvb`; try a lower fee rate or wait for the transaction to \
                  confirm."
             }
             Self::BumpRefused => {
@@ -542,14 +545,14 @@ impl WalletProblem {
                 "The node could not estimate the routing fee; its causes say why."
             }
             Self::FeeRateBelowEstimate { .. } => {
-                "`fee_rate_sat_per_vb` is below `estimate_sat_per_vb`; raise the rate or set \
-                 `below_estimate: true`."
+                "`fee_rate_sat_per_kvb` is below the current `estimate_sat_per_kvb`, so the send \
+                 may take longer to confirm; raise the rate or set `below_estimate: true`."
             }
             Self::FeeRateOverLimit { .. } => {
-                "The estimate `estimate_sat_per_vb` is over `limit_sat_per_vb`; wait for fees to \
-                 fall, raise --max-onchain-send-fee-rate-sat-per-vb, or name `fee_rate_sat_per_vb`."
+                "Network fees are high right now: `estimate_sat_per_kvb` is over your limit of \
+                 `limit_sat_per_kvb`. Wait for fees to drop, choose a slower `fee_priority`, name \
+                 `fee_rate_sat_per_kvb`, or raise --max-onchain-send-fee-rate-sat-per-vb."
             }
-            Self::FeeRateTooLow => "Name a `fee_rate_sat_per_vb` of at least 1 sat/vB.",
             Self::InvoiceExpired => "Ask the payee for a new invoice.",
             Self::InvoiceFailed => "The node could not make the invoice; its causes say why.",
             Self::InvoiceUnreadable => {
@@ -777,7 +780,6 @@ impl WalletProblem {
             | Self::EventsEnded
             | Self::FailStopped
             | Self::FeeEstimateFailed
-            | Self::FeeRateTooLow
             | Self::InvoiceExpired
             | Self::InvoiceFailed
             | Self::InvoiceUnreadable
@@ -818,37 +820,22 @@ impl WalletProblem {
             }
             Self::AmountOverLimit { limit } => vec![("limit_msat", msat(*limit))],
             Self::BumpFeeRateTooLow { fee_rate, min } => vec![
-                (
-                    "fee_rate_sat_per_vb",
-                    fee_rate.sat_per_vb_ceil().get().into(),
-                ),
-                (
-                    "min_fee_rate_sat_per_vb",
-                    min.sat_per_vb_ceil().get().into(),
-                ),
+                ("fee_rate_sat_per_kvb", fee_rate.get().into()),
+                ("min_fee_rate_sat_per_kvb", min.sat_per_kvb().get().into()),
             ],
             Self::BumpInsufficientFunds { fee_rate } => {
-                vec![(
-                    "fee_rate_sat_per_vb",
-                    fee_rate.sat_per_vb_ceil().get().into(),
-                )]
+                vec![("fee_rate_sat_per_kvb", fee_rate.get().into())]
             }
             Self::ExpiryTooLong { longest_expiry } => {
                 vec![("longest_expiry_secs", longest_expiry.as_secs().into())]
             }
             Self::FeeRateBelowEstimate { estimate, named } => vec![
-                ("fee_rate_sat_per_vb", named.sat_per_vb_ceil().get().into()),
-                (
-                    "estimate_sat_per_vb",
-                    estimate.sat_per_vb_ceil().get().into(),
-                ),
+                ("fee_rate_sat_per_kvb", named.get().into()),
+                ("estimate_sat_per_kvb", estimate.sat_per_kvb().get().into()),
             ],
             Self::FeeRateOverLimit { estimate, limit } => vec![
-                (
-                    "estimate_sat_per_vb",
-                    estimate.sat_per_vb_ceil().get().into(),
-                ),
-                ("limit_sat_per_vb", limit.0.get().into()),
+                ("estimate_sat_per_kvb", estimate.sat_per_kvb().get().into()),
+                ("limit_sat_per_kvb", SatPerKvb::from(*limit).get().into()),
             ],
             Self::LiquidityFeeOverLimit {
                 fee,
@@ -937,7 +924,6 @@ impl WalletProblem {
             | Self::FeeEstimateFailed
             | Self::FeeRateBelowEstimate { .. }
             | Self::FeeRateOverLimit { .. }
-            | Self::FeeRateTooLow
             | Self::InvoiceExpired
             | Self::InvoiceFailed
             | Self::InvoiceUnreadable
@@ -3066,8 +3052,8 @@ mod tests {
         .details();
         assert_eq!(below.status, 422);
         assert_eq!(below.kind, "/problems/fee-rate-below-estimate");
-        assert_eq!(below.fields["fee_rate_sat_per_vb"], 1);
-        assert_eq!(below.fields["estimate_sat_per_vb"], 4);
+        assert_eq!(below.fields["fee_rate_sat_per_kvb"], 1_000);
+        assert_eq!(below.fields["estimate_sat_per_kvb"], 4_000);
 
         let over = onchain_problem(
             &OnchainSendReason::Rate(RateRefused::OverLimit {
@@ -3079,8 +3065,8 @@ mod tests {
         .details();
         assert_eq!(over.status, 422);
         assert_eq!(over.kind, "/problems/fee-rate-over-limit");
-        assert_eq!(over.fields["estimate_sat_per_vb"], 30);
-        assert_eq!(over.fields["limit_sat_per_vb"], 15);
+        assert_eq!(over.fields["estimate_sat_per_kvb"], 30_000);
+        assert_eq!(over.fields["limit_sat_per_kvb"], 15_000);
 
         let nothing = onchain_problem(
             &OnchainSendReason::Refused(OnchainRefused::NothingToSend {
@@ -3275,8 +3261,8 @@ mod tests {
         .details();
         assert_eq!(too_low.status, 422);
         assert_eq!(too_low.kind, "/problems/bump-fee-rate-too-low");
-        assert_eq!(too_low.fields["fee_rate_sat_per_vb"], 5);
-        assert_eq!(too_low.fields["min_fee_rate_sat_per_vb"], 11);
+        assert_eq!(too_low.fields["fee_rate_sat_per_kvb"], 5_000);
+        assert_eq!(too_low.fields["min_fee_rate_sat_per_kvb"], 10_004);
 
         let funds = bump(
             BumpOnchainReason::InsufficientFunds {
@@ -3287,7 +3273,7 @@ mod tests {
         .details();
         assert_eq!(funds.status, 422);
         assert_eq!(funds.kind, "/problems/bump-insufficient-funds");
-        assert_eq!(funds.fields["fee_rate_sat_per_vb"], 10);
+        assert_eq!(funds.fields["fee_rate_sat_per_kvb"], 10_000);
 
         for (in_progress, expected_kind) in [
             (true, "/problems/onchain-payment-bump-in-progress"),

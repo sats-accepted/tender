@@ -4,7 +4,7 @@
 import { type SatsRefusal, sats, wholeRate } from "./amount.js";
 import { type Answer, DAEMON_UNREACHABLE, hex } from "./api.js";
 import * as decode from "./decode.js";
-import type { OnchainPayment, OnchainPaymentPreflight } from "./domain.js";
+import type { OnchainPayment, OnchainPaymentPreflight, SatPerKvb } from "./domain.js";
 import { outcome } from "./outcome.js";
 import * as text from "./text.js";
 
@@ -18,7 +18,7 @@ export interface Fields {
 /** What one confirmation sends, apart from its id and the overrides a refusal offers. */
 export type BaseRequest = {
   readonly address: string;
-  readonly fee_rate_sat_per_vb?: number;
+  readonly fee_rate_sat_per_kvb?: SatPerKvb;
 } & ({ readonly all: true; readonly amount_msat?: never } | { readonly all?: never; readonly amount_msat: string });
 
 /** The body of `POST /api/onchain-payments/preflight`. */
@@ -48,7 +48,7 @@ export function onchainRequest(fields: Fields): Request {
   if (typedRate !== "" && rate === null) {
     return { kind: "refused", field: "feeRate", reason: "notWholeRate" };
   }
-  const named = rate === null ? {} : { fee_rate_sat_per_vb: rate };
+  const named = rate === null ? {} : { fee_rate_sat_per_kvb: rate };
   if (fields.all) {
     return { kind: "ok", body: { address, all: true, ...named } };
   }
@@ -111,7 +111,7 @@ export function proof(answer: Answer): Proof {
 
 /** The step a refusal offers beyond posting the same body again. */
 export type Offer =
-  | { readonly kind: "belowEstimate"; readonly rate: number }
+  | { readonly kind: "belowEstimate"; readonly rate: SatPerKvb }
   /** The id is another request's; a new one only once a read shows that send failed. */
   | { readonly kind: "idConflict"; readonly failed: boolean }
   | { readonly kind: "none" }
@@ -146,7 +146,7 @@ function offered(pending: Chosen, answer: Answer): Offer {
   if (answer.kind !== "problem") {
     return { kind: "none" };
   }
-  const rate = pending.base.fee_rate_sat_per_vb;
+  const rate = pending.base.fee_rate_sat_per_kvb;
   switch (answer.problem.type) {
     case "/problems/fee-rate-below-estimate":
       return answer.status === 422 && rate !== undefined && !pending.belowEstimate
@@ -170,7 +170,7 @@ export interface Approved {
 
 /** The override a refused check offers for `base`, which an edit of the form drops. */
 export type EnterOverride = { readonly base: BaseRequest; readonly approved: Approved } & (
-  | { readonly kind: "belowEstimate"; readonly rate: number }
+  | { readonly kind: "belowEstimate"; readonly rate: SatPerKvb }
   | { readonly kind: "sendAnyway"; readonly link: string | null }
 );
 

@@ -128,7 +128,7 @@ test("a bump reads the send, posts once, and reads it again", async () => {
   assert.equal(gets[0]?.path, `/api/onchain-payments/${ID}`);
   await get(ok());
   assert.equal(posts[0]?.path, `/api/onchain-payments/${ID}/bump`);
-  assert.deepEqual(posts[0]?.body, { fee_rate_sat_per_vb: 7 });
+  assert.deepEqual(posts[0]?.body, { fee_rate_sat_per_kvb: 7000 });
   await post(ok());
   await get(ok(REPLACED));
   assert.deepEqual([last().phase, last().note], ["idle", `Replaced with txid ${REPLACED.txid}.`]);
@@ -426,7 +426,7 @@ test("a newer refresh overtaking the pre-bump read prevents stale posts and stal
   assert.equal(replaced.last().phase, "negotiating");
 });
 
-test("a bump-failed event for another send is ignored, and 422 min_fee_rate_sat_per_vb is surfaced", async () => {
+test("a bump-failed event for another send is ignored, and 422 min_fee_rate_sat_per_kvb is surfaced", async () => {
   const { flow, last, reads } = await negotiating();
   const beforeReads = reads.length;
   flow.event({
@@ -446,8 +446,8 @@ test("a bump-failed event for another send is ignored, and 422 min_fee_rate_sat_
       type: "/problems/bump-fee-rate-too-low",
       title: "The bump fee rate is below the replacement minimum",
       status: 422,
-      detail: "Raise fee_rate_sat_per_vb to at least min_fee_rate_sat_per_vb.",
-      min_fee_rate_sat_per_vb: 14,
+      detail: "Raise fee_rate_sat_per_kvb to at least min_fee_rate_sat_per_kvb.",
+      min_fee_rate_sat_per_kvb: 14000,
     }),
   );
   await post(parsed(422, body, null));

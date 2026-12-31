@@ -856,8 +856,8 @@ impl Project {
         )
     }
 
-    /// Builds bitcoind a fee history all at `sat_per_vb` until its 12-block estimate, which the
-    /// Esplora server serves, is exactly that rate.
+    /// Builds bitcoind a fee history all at `sat_per_vb` until its 6 and 12-block estimates, which
+    /// the Esplora server serves, are exactly that rate.
     ///
     /// Call it before anything reads the Esplora server's `/fee-estimates`: electrs caches that
     /// map, an empty one included, for 60 s (`src/new_index/query.rs:27` at `a5e1bd6ed`).
@@ -875,26 +875,31 @@ impl Project {
         let round = || {
             (0..SENDS).try_for_each(|_| self.send_at_exact_rate(1, 100_000, sat_per_vb))?;
             self.mine(1)?;
-            self.rpc_raw(
-                Endpoint::Node,
-                "estimatesmartfee",
-                &Params::Positional(vec![
-                    json!(12),
-                    json!("economical"),
-                    json!({"fee_rate_estimator": "block_policy"}),
-                ]),
-            )
+            [6, 12]
+                .into_iter()
+                .map(|target| {
+                    self.rpc_raw(
+                        Endpoint::Node,
+                        "estimatesmartfee",
+                        &Params::Positional(vec![
+                            json!(target),
+                            json!("economical"),
+                            json!({"fee_rate_estimator": "block_policy"}),
+                        ]),
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()
         };
+        let want = sat_per_vb.checked_mul(1_000);
         let settled = (0..ROUNDS).try_fold(String::new(), |_, _| match round() {
             Err(err) => ControlFlow::Break(Err(err)),
-            Ok(reply)
-                if sat_per_vb
-                    .checked_mul(1_000)
-                    .is_some_and(|want| btc_in_sats(&reply, "feerate") == Some(want)) =>
+            Ok(replies) => match replies
+                .into_iter()
+                .find(|reply| want.is_none() || btc_in_sats(reply, "feerate") != want)
             {
-                ControlFlow::Break(Ok(()))
-            }
-            Ok(reply) => ControlFlow::Continue(reply),
+                None => ControlFlow::Break(Ok(())),
+                Some(unsettled) => ControlFlow::Continue(unsettled),
+            },
         });
         match settled {
             ControlFlow::Break(result) => result,

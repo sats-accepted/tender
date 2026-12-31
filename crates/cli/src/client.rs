@@ -21,6 +21,8 @@ use tender_api::{
     PROBLEM_ONCHAIN_PAYMENT_EXISTS, PROBLEM_ONCHAIN_PAYMENT_ID_CONFLICT,
     PROBLEM_OTHER_INVOICE_SENT, PROBLEM_PAYMENT_EXISTS, PROBLEM_STOPPING, ProblemDetails,
 };
+use tender_core::fee_rate::SatPerKvb;
+use tender_core::onchain_send::FeeSelection;
 use tokio::net::UnixStream;
 
 use crate::domain::{
@@ -565,16 +567,20 @@ impl Client {
             OnchainAmount::All => (None, true),
             OnchainAmount::Exact(amount) => (Some(MsatString(amount)), false),
         };
-        let (fee_rate_sat_per_vb, below_estimate) = match request.fee_rate {
-            None => (None, false),
-            Some(rate) => (Some(rate.sat_per_vb), rate.below_estimate),
+        let (fee_priority, fee_rate_sat_per_kvb, below_estimate) = match request.fee {
+            None => (None, None, false),
+            Some(FeeSelection::Custom(named)) => {
+                (None, Some(named.rate.get()), named.below_estimate)
+            }
+            Some(FeeSelection::Priority(priority)) => (Some(priority.into()), None, false),
         };
         let body = wire::NewOnchainPayment {
             id: request.id.to_string(),
             address: request.address.clone(),
             amount_msat,
             all,
-            fee_rate_sat_per_vb,
+            fee_priority,
+            fee_rate_sat_per_kvb,
             below_estimate,
             send_anyway: request.send_anyway,
         };
@@ -595,11 +601,11 @@ impl Client {
     pub async fn bump_onchain_payment(
         &self,
         id: &str,
-        fee_rate_sat_per_vb: u64,
+        fee_rate: SatPerKvb,
     ) -> Result<OnchainPayment, ClientError> {
         let path = format!("/onchain-payments/{id}/bump");
         let body = wire::BumpOnchainPayment {
-            fee_rate_sat_per_vb,
+            fee_rate_sat_per_kvb: fee_rate.get(),
         };
         let answer: Answer<wire::OnchainPayment> = self.post_wire(&path, &body).await?;
         OnchainPayment::try_from(answer.resource)
@@ -1113,13 +1119,13 @@ mod tests {
             let (mut stream, _) = listener.accept().await.unwrap();
             let req = read_http_request(&mut stream).await;
             assert!(req.starts_with(&format!("POST {expected_path_clone} HTTP/1.1\r\n")));
-            assert!(req.ends_with(r#"{"fee_rate_sat_per_vb":15}"#));
+            assert!(req.ends_with(r#"{"fee_rate_sat_per_kvb":15000}"#));
             let body = serde_json::json!({
                 "id": id_clone,
                 "address": "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080",
                 "amount_msat": "50000000",
-                "fee_rate_sat_per_vb": 15,
-                "estimate_sat_per_vb": 4,
+                "fee_rate_sat_per_kvb": 15000,
+                "estimate_sat_per_kvb": 4000,
                 "state": "confirming",
                 "txid": "cd".repeat(32),
                 "fee_msat": "2100000",
@@ -1140,8 +1146,8 @@ mod tests {
                 "status": 422,
                 "detail": "raise it",
                 "causes": [],
-                "fee_rate_sat_per_vb": 2,
-                "min_fee_rate_sat_per_vb": 5
+                "fee_rate_sat_per_kvb": 2000,
+                "min_fee_rate_sat_per_kvb": 5000
             })
             .to_string();
             let resp = format!(
@@ -1151,14 +1157,18 @@ mod tests {
             stream.write_all(resp.as_bytes()).await.unwrap();
         });
 
-        let ok = client.bump_onchain_payment(&id, 15).await.unwrap();
-        assert_eq!(ok.fee_rate.get(), 15);
+        let kvb = |rate| SatPerKvb::new(rate).unwrap();
+        let ok = client.bump_onchain_payment(&id, kvb(15_000)).await.unwrap();
+        assert_eq!(ok.fee_rate, kvb(15_000));
         assert!(matches!(
             ok.state,
             crate::domain::OnchainPaymentState::Confirming { .. }
         ));
 
-        let err = client.bump_onchain_payment(&id, 2).await.unwrap_err();
+        let err = client
+            .bump_onchain_payment(&id, kvb(2_000))
+            .await
+            .unwrap_err();
         assert!(matches!(
             err,
             ClientError::Answered { status: StatusCode::UNPROCESSABLE_ENTITY, path, problem, .. }

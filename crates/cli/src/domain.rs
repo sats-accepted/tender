@@ -19,8 +19,9 @@ use tender_core::amount::{Msat, Sat};
 use tender_core::balance::{CloseFundingNeeded, PendingPart, SignedSplice};
 use tender_core::closing::Unlocks;
 use tender_core::fee_limit::MaxRoutingFee;
-use tender_core::fee_rate::{MaxSpliceInFeeRate, SatPerVb};
+use tender_core::fee_rate::{MaxSpliceInFeeRate, SatPerKvb, SatPerVb};
 use tender_core::invoice::Paid;
+use tender_core::onchain_send::FeeSelection;
 use tender_core::splice_in::MaxSpliceInFeeShare;
 
 /// A response or event that parsed as JSON but broke the API's invariants.
@@ -255,20 +256,14 @@ pub enum OnchainAmount {
     Exact(Msat),
 }
 
-/// A named on-chain fee rate, optionally allowed below the current estimate.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct OnchainFeeRate {
-    pub sat_per_vb: u64,
-    pub below_estimate: bool,
-}
-
 /// Outgoing on-chain send parameters.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OnchainPaymentRequest {
     pub id: OnchainSendId,
     pub address: String,
     pub amount: OnchainAmount,
-    pub fee_rate: Option<OnchainFeeRate>,
+    /// `None` leaves the daemon's default.
+    pub fee: Option<FeeSelection>,
     pub send_anyway: bool,
 }
 
@@ -699,6 +694,12 @@ impl TryFrom<wire::Failure> for Failure {
     }
 }
 
+impl Failure {
+    pub fn aborted_by_counterparty(&self) -> bool {
+        self.reason == "counterparty_aborted"
+    }
+}
+
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.reason)?;
@@ -927,8 +928,8 @@ pub struct OnchainPayment {
     pub id: OnchainSendId,
     pub address: String,
     pub amount: Option<Msat>,
-    pub fee_rate: SatPerVb,
-    pub estimate: SatPerVb,
+    pub fee_rate: SatPerKvb,
+    pub estimate: SatPerKvb,
     pub state: OnchainPaymentState,
     /// `None` from a daemon that does not name bumps, or before any splice bump.
     pub bump_id: Option<BumpId>,
@@ -1078,16 +1079,16 @@ impl TryFrom<wire::OnchainPayment> for OnchainPayment {
         if payment.address.is_empty() {
             return Err(InvalidResponse::OnchainEmptyAddress { id: payment.id });
         }
-        let fee_rate = SatPerVb::new(payment.fee_rate_sat_per_vb).map_err(|_| {
+        let fee_rate = SatPerKvb::new(payment.fee_rate_sat_per_kvb).map_err(|_| {
             InvalidResponse::OnchainInvalidRate {
                 id: payment.id.clone(),
-                field: "fee_rate_sat_per_vb",
+                field: "fee_rate_sat_per_kvb",
             }
         })?;
-        let estimate = SatPerVb::new(payment.estimate_sat_per_vb).map_err(|_| {
+        let estimate = SatPerKvb::new(payment.estimate_sat_per_kvb).map_err(|_| {
             InvalidResponse::OnchainInvalidRate {
                 id: payment.id.clone(),
-                field: "estimate_sat_per_vb",
+                field: "estimate_sat_per_kvb",
             }
         })?;
         let state = onchain_state_from_wire(
@@ -2588,7 +2589,7 @@ mod tests {
         let id = "ab".repeat(32);
         let raw: wire::OnchainPayment = serde_json::from_str(&format!(
             r#"{{"id":"{id}","address":"bcrt1qexample","amount_msat":"50000000",
-            "fee_rate_sat_per_vb":2,"estimate_sat_per_vb":3,{extra}}}"#
+            "fee_rate_sat_per_kvb":2000,"estimate_sat_per_kvb":3000,{extra}}}"#
         ))
         .unwrap();
         OnchainPayment::try_from(raw)

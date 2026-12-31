@@ -212,7 +212,7 @@ test("each invariant's fixture is refused with its own error", () => {
 
 test("an on-chain preflight's fixtures decode its source, fee, rates and the coins left out", () => {
   const read = (fixture("onchain-preflight") as unknown[]).map(decode.onchainPreflight);
-  const quoted = { amount: 50_000_000n, fee: 321_000n, feeRate: 12, estimate: 10 };
+  const quoted = { amount: 50_000_000n, fee: 321_000n, feeRate: 12_000, estimate: 10_000 };
   assert.deepEqual(read, [
     { ...quoted, source: "splice_out", leftOut: null },
     { ...quoted, source: "direct", leftOut: null },
@@ -232,7 +232,7 @@ test("an on-chain payment's fixtures decode to each state, its amount and its fe
       [null, { kind: "failed", failure: { reason: "peer_disconnected", lspFee: null } }],
     ],
   );
-  assert.deepEqual([read[0]?.id, read[0]?.feeRate, read[0]?.estimate], ["33".repeat(32), 12, 10]);
+  assert.deepEqual([read[0]?.id, read[0]?.feeRate, read[0]?.estimate], ["33".repeat(32), 12_000, 10_000]);
   assert.deepEqual(
     read.map((each) => each.bumpId),
     [null, null, "44".repeat(16), null, null],

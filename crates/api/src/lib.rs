@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
+use tender_core::fee_rate;
 use tender_core::network::Network;
 
 pub use self::amount::{MsatString, SignedMsatString};
@@ -595,13 +596,126 @@ impl<'de> Deserialize<'de> for Fee {
     }
 }
 
+/// How soon a send on chain should confirm (spec 03, Fee rate).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum FeePriority {
+    High,
+    Low,
+    Medium,
+}
+
+impl From<FeePriority> for fee_rate::FeePriority {
+    fn from(priority: FeePriority) -> Self {
+        match priority {
+            FeePriority::High => Self::High,
+            FeePriority::Low => Self::Low,
+            FeePriority::Medium => Self::Medium,
+        }
+    }
+}
+
+impl From<fee_rate::FeePriority> for FeePriority {
+    fn from(priority: fee_rate::FeePriority) -> Self {
+        match priority {
+            fee_rate::FeePriority::High => Self::High,
+            fee_rate::FeePriority::Low => Self::Low,
+            fee_rate::FeePriority::Medium => Self::Medium,
+        }
+    }
+}
+
+/// The estimated rate of each [`FeePriority`] (spec 01, The API).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct OnchainFeeEstimates {
+    pub low_sat_per_kvb: u64,
+    pub medium_sat_per_kvb: u64,
+    pub high_sat_per_kvb: u64,
+    pub all_tiers_equal: bool,
+    /// Whether no tier is above 100 sat/kvB (0.1 sat/vB).
+    pub at_minimum: bool,
+}
+
+/// A send on chain to price at every [`FeePriority`] without making it (spec 01, The API).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct PreflightOnchainTiers {
+    /// The destination Bitcoin address of the wallet's network.
+    pub address: String,
+    /// What to send, a whole number of satoshis; omit when `all` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amount_msat: Option<MsatString>,
+    /// Send everything the wallet can; omit or false when `amount_msat` is set.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all: bool,
+    /// True to pass an earlier send to the same address and amount that may still confirm.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub send_anyway: bool,
+}
+
+/// [`OnchainPaymentSource`], with what a direct send leaves out.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(tag = "source", rename_all = "snake_case")]
+pub enum OnchainTierSource {
+    Direct {
+        /// For a direct send that cannot spend some coins.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        left_out: Option<LeftOutCoins>,
+    },
+    SpliceOut,
+}
+
+/// What a send at one priority would do.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum OnchainTierOutcome {
+    /// What would arrive and the on-chain fee on top, also for a tier over the limit.
+    Available {
+        amount_msat: MsatString,
+        fee_msat: MsatString,
+    },
+    /// The problem `POST /onchain-payments/preflight` would answer at this tier's rate.
+    Refused { problem: ProblemDetails },
+}
+
+/// One priority's quote.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct OnchainTierQuote {
+    pub priority: FeePriority,
+    pub rate_sat_per_kvb: u64,
+    /// Whether a send naming this priority is refused for its rate.
+    pub over_limit: bool,
+    pub outcome: OnchainTierOutcome,
+}
+
+/// What a send on chain would do at each priority, none of it made (spec 01, The API).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct OnchainPaymentTierPreflight {
+    #[serde(flatten)]
+    pub source: OnchainTierSource,
+    /// The most a priority may bid.
+    pub limit_sat_per_kvb: u64,
+    pub all_tiers_equal: bool,
+    /// Whether no tier is above 100 sat/kvB (0.1 sat/vB).
+    pub at_minimum: bool,
+    /// Low, medium and high, in that order.
+    pub tiers: [OnchainTierQuote; 3],
+}
+
 /// A fee bump of a confirming on-chain send (spec 01, The API; spec 03, Sends on chain).
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct BumpOnchainPayment {
-    /// Replacement fee rate in whole sat/vB.
-    pub fee_rate_sat_per_vb: u64,
+    /// Replacement fee rate in sat/kvB, at least 100 (0.1 sat/vB).
+    pub fee_rate_sat_per_kvb: u64,
 }
 
 /// A send on chain to make (spec 01, The API; spec 03, Sends on chain).
@@ -619,10 +733,13 @@ pub struct NewOnchainPayment {
     /// Send everything the wallet can; omit or false when `amount_msat` is set.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub all: bool,
-    /// Explicit fee rate in whole sat/vB; omitted, the wallet uses LDK's estimate within its limit.
+    /// The priority to bid at, within the limit; `medium` when neither this nor a rate is named.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fee_rate_sat_per_vb: Option<u64>,
-    /// True to allow a named `fee_rate_sat_per_vb` below LDK's estimate.
+    pub fee_priority: Option<FeePriority>,
+    /// Explicit fee rate in sat/kvB, at least 100 (0.1 sat/vB); not with `fee_priority`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fee_rate_sat_per_kvb: Option<u64>,
+    /// True to allow a named `fee_rate_sat_per_kvb` below the `medium` estimate.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub below_estimate: bool,
     /// True to send under a new `id` even when an earlier send to the same address and amount
@@ -645,10 +762,13 @@ pub struct PreflightOnchainPayment {
     /// Send everything the wallet can; omit or false when `amount_msat` is set.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub all: bool,
-    /// Explicit fee rate in whole sat/vB; omitted, the wallet uses LDK's estimate within its limit.
+    /// The priority to bid at, within the limit; `medium` when neither this nor a rate is named.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fee_rate_sat_per_vb: Option<u64>,
-    /// True to allow a named `fee_rate_sat_per_vb` below LDK's estimate.
+    pub fee_priority: Option<FeePriority>,
+    /// Explicit fee rate in sat/kvB, at least 100 (0.1 sat/vB); not with `fee_priority`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fee_rate_sat_per_kvb: Option<u64>,
+    /// True to allow a named `fee_rate_sat_per_kvb` below the `medium` estimate.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub below_estimate: bool,
     /// True to pass an earlier send to the same address and amount that may still confirm.
@@ -686,10 +806,10 @@ pub struct OnchainPaymentPreflight {
     pub amount_msat: MsatString,
     /// The on-chain fee, paid on top of `amount_msat`.
     pub fee_msat: MsatString,
-    /// The rate the send would bid, in whole sat/vB.
-    pub fee_rate_sat_per_vb: u64,
-    /// LDK's funding-fee estimate, in whole sat/vB.
-    pub estimate_sat_per_vb: u64,
+    /// The rate the send would bid, in sat/kvB.
+    pub fee_rate_sat_per_kvb: u64,
+    /// The estimate the rate is taken against: the priority's, or `medium`'s for a named rate.
+    pub estimate_sat_per_kvb: u64,
     /// For a direct send that cannot spend some coins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub left_out: Option<LeftOutCoins>,
@@ -717,10 +837,10 @@ pub struct OnchainPayment {
     /// What the request asked to send, or for `all` what the send pays once recorded or listed
     /// (null before then, or if lost before signing).
     pub amount_msat: Option<MsatString>,
-    /// The fee rate of the shown signed version, else what the latest attempt bid, in whole sat/vB.
-    pub fee_rate_sat_per_vb: u64,
-    /// LDK's funding-fee estimate when the latest attempt was made, in whole sat/vB.
-    pub estimate_sat_per_vb: u64,
+    /// The fee rate of the shown signed version, else what the latest attempt bid, in sat/kvB.
+    pub fee_rate_sat_per_kvb: u64,
+    /// The latest attempt's priority estimate, or `medium`'s for a named rate, in sat/kvB.
+    pub estimate_sat_per_kvb: u64,
     pub state: OnchainPaymentState,
     /// Once signed: the confirmed version's txid, else the latest signed version's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -935,8 +1055,8 @@ mod tests {
             id: "ab".repeat(32),
             address: "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080".to_string(),
             amount_msat: Some(MsatString(Msat(50_000_000))),
-            fee_rate_sat_per_vb: 2,
-            estimate_sat_per_vb: 2,
+            fee_rate_sat_per_kvb: 2_000,
+            estimate_sat_per_kvb: 2_000,
             state: OnchainPaymentState::Negotiating,
             txid: None,
             fee_msat: Fee::NotYet,
@@ -1161,16 +1281,16 @@ mod tests {
     #[test]
     fn bump_onchain_payment_round_trips_and_denies_unknown_fields() {
         let req = BumpOnchainPayment {
-            fee_rate_sat_per_vb: 12,
+            fee_rate_sat_per_kvb: 12_000,
         };
         let encoded = serde_json::to_value(req).unwrap();
-        assert_eq!(encoded, serde_json::json!({"fee_rate_sat_per_vb": 12}));
+        assert_eq!(encoded, serde_json::json!({"fee_rate_sat_per_kvb": 12000}));
         assert_eq!(
             serde_json::from_value::<BumpOnchainPayment>(encoded).unwrap(),
             req
         );
         let refused = serde_json::from_value::<BumpOnchainPayment>(serde_json::json!({
-            "fee_rate_sat_per_vb": 12,
+            "fee_rate_sat_per_kvb": 12000,
             "extra": true,
         }))
         .unwrap_err();
@@ -1424,22 +1544,24 @@ mod tests {
                 address: "bcrt1q".to_string(),
                 amount_msat: Some(MsatString(Msat(1_000))),
                 all: false,
-                fee_rate_sat_per_vb: Some(2),
+                fee_priority: None,
+                fee_rate_sat_per_kvb: Some(150),
                 below_estimate: true,
                 send_anyway: true,
             },
-            &serde_json::json!({"address": "bcrt1q", "amount_msat": "1000", "fee_rate_sat_per_vb": 2, "below_estimate": true, "send_anyway": true}),
+            &serde_json::json!({"address": "bcrt1q", "amount_msat": "1000", "fee_rate_sat_per_kvb": 150, "below_estimate": true, "send_anyway": true}),
         );
         check_round_trip(
             &PreflightOnchainPayment {
                 address: "bcrt1q".to_string(),
                 amount_msat: None,
                 all: true,
-                fee_rate_sat_per_vb: None,
+                fee_priority: Some(FeePriority::Low),
+                fee_rate_sat_per_kvb: None,
                 below_estimate: false,
                 send_anyway: false,
             },
-            &serde_json::json!({"address": "bcrt1q", "all": true}),
+            &serde_json::json!({"address": "bcrt1q", "all": true, "fee_priority": "low"}),
         );
         let refused = serde_json::from_value::<PreflightOnchainPayment>(
             serde_json::json!({"address": "bcrt1q", "all": true, "id": "ab"}),
@@ -1459,13 +1581,13 @@ mod tests {
             source: OnchainPaymentSource::SpliceOut,
             amount_msat: msat(50_000_000),
             fee_msat: msat(321_000),
-            fee_rate_sat_per_vb: 2,
-            estimate_sat_per_vb: 2,
+            fee_rate_sat_per_kvb: 500,
+            estimate_sat_per_kvb: 500,
             left_out: None,
         };
         check_round_trip(
             &splice_out,
-            &serde_json::json!({"source": "splice_out", "amount_msat": "50000000", "fee_msat": "321000", "fee_rate_sat_per_vb": 2, "estimate_sat_per_vb": 2}),
+            &serde_json::json!({"source": "splice_out", "amount_msat": "50000000", "fee_msat": "321000", "fee_rate_sat_per_kvb": 500, "estimate_sat_per_kvb": 500}),
         );
         check_round_trip(
             &OnchainPaymentPreflight {
@@ -1476,7 +1598,69 @@ mod tests {
                 }),
                 ..splice_out
             },
-            &serde_json::json!({"source": "direct", "amount_msat": "50000000", "fee_msat": "321000", "fee_rate_sat_per_vb": 2, "estimate_sat_per_vb": 2, "left_out": {"locked_msat": "5000000", "unconfirmed_msat": "0"}}),
+            &serde_json::json!({"source": "direct", "amount_msat": "50000000", "fee_msat": "321000", "fee_rate_sat_per_kvb": 500, "estimate_sat_per_kvb": 500, "left_out": {"locked_msat": "5000000", "unconfirmed_msat": "0"}}),
+        );
+    }
+
+    #[test]
+    fn an_onchain_tier_preflight_tags_its_source_and_each_outcome() {
+        let msat = |v| MsatString(Msat(v));
+        let quote = |priority, outcome| OnchainTierQuote {
+            priority,
+            rate_sat_per_kvb: 100,
+            over_limit: false,
+            outcome,
+        };
+        let available = OnchainTierOutcome::Available {
+            amount_msat: msat(50_000_000),
+            fee_msat: msat(19_000),
+        };
+        let refused = OnchainTierOutcome::Refused {
+            problem: ProblemDetails {
+                kind: "/problems/nothing-to-send".to_string(),
+                title: "t".to_string(),
+                status: 422,
+                detail: "d".to_string(),
+                causes: Vec::new(),
+                fields: Map::new(),
+            },
+        };
+        let tiers = [
+            quote(FeePriority::Low, available.clone()),
+            quote(FeePriority::Medium, available),
+            quote(FeePriority::High, refused),
+        ];
+        let priced = |priority: &str| {
+            serde_json::json!({"priority": priority, "rate_sat_per_kvb": 100, "over_limit": false,
+                "outcome": {"kind": "available", "amount_msat": "50000000", "fee_msat": "19000"}})
+        };
+        let tiers_json = serde_json::json!([priced("low"), priced("medium"), {
+            "priority": "high", "rate_sat_per_kvb": 100, "over_limit": false,
+            "outcome": {"kind": "refused", "problem": {"type": "/problems/nothing-to-send",
+                "title": "t", "status": 422, "detail": "d", "causes": []}}}]);
+        let preflight = |source| OnchainPaymentTierPreflight {
+            source,
+            limit_sat_per_kvb: 15_000,
+            all_tiers_equal: true,
+            at_minimum: true,
+            tiers: tiers.clone(),
+        };
+        check_round_trip(
+            &preflight(OnchainTierSource::SpliceOut),
+            &serde_json::json!({"source": "splice_out", "limit_sat_per_kvb": 15000,
+                "all_tiers_equal": true, "at_minimum": true, "tiers": tiers_json}),
+        );
+        check_round_trip(
+            &preflight(OnchainTierSource::Direct {
+                left_out: Some(LeftOutCoins {
+                    locked_msat: msat(7_000),
+                    unconfirmed_msat: msat(0),
+                }),
+            }),
+            &serde_json::json!({"source": "direct",
+                "left_out": {"locked_msat": "7000", "unconfirmed_msat": "0"},
+                "limit_sat_per_kvb": 15000, "all_tiers_equal": true, "at_minimum": true,
+                "tiers": tiers_json}),
         );
     }
 

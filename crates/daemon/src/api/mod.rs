@@ -207,7 +207,9 @@ fn routes() -> OpenApiRouter<Served> {
         .routes(routes!(node))
         .routes(routes!(onchain_payments::bump))
         .routes(routes!(onchain_payments::create))
+        .routes(routes!(onchain_payments::fee_estimates))
         .routes(routes!(onchain_payments::preflight))
+        .routes(routes!(onchain_payments::preflight_tiers))
         .routes(routes!(onchain_payments::read))
         .routes(routes!(payments::create))
         .routes(routes!(payments::estimate_fee))
@@ -305,8 +307,10 @@ mod tests {
                 "/invoices",
                 "/invoices/{payment_hash}",
                 "/node",
+                "/onchain-fee-estimates",
                 "/onchain-payments",
                 "/onchain-payments/preflight",
+                "/onchain-payments/preflight-tiers",
                 "/onchain-payments/{id}",
                 "/onchain-payments/{id}/bump",
                 "/payments",
@@ -338,6 +342,23 @@ mod tests {
             "#/components/schemas/PreflightOnchainPayment"
         );
         assert!(document["components"]["schemas"]["OnchainPaymentPreflight"].is_object());
+        assert_eq!(
+            document["paths"]["/onchain-payments/preflight-tiers"]["post"]["requestBody"]["content"]
+                ["application/json"]["schema"]["$ref"],
+            "#/components/schemas/PreflightOnchainTiers"
+        );
+        for name in [
+            "OnchainPaymentTierPreflight",
+            "OnchainTierOutcome",
+            "OnchainTierQuote",
+            "OnchainTierSource",
+        ] {
+            assert!(
+                document["components"]["schemas"][name].is_object(),
+                "{name}"
+            );
+        }
+        assert!(document["components"]["schemas"]["OnchainFeeEstimates"].is_object());
     }
 
     #[test]
@@ -366,7 +387,7 @@ mod tests {
         assert_eq!(schemas["Lagged"]["required"], serde_json::json!(["missed"]));
         assert_eq!(
             schemas["BumpOnchainPayment"]["required"],
-            serde_json::json!(["fee_rate_sat_per_vb"])
+            serde_json::json!(["fee_rate_sat_per_kvb"])
         );
         let invoices_get = &document["paths"]["/invoices"]["get"];
         assert!(document["paths"]["/invoices"]["post"].is_object());

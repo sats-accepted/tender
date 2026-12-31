@@ -270,11 +270,11 @@ test("after a daemon restart, two paths retrying settle into one sleep each, and
 test("a problem's numbers are read from the daemon's fields and said after its detail", () => {
   const read = (fixture("problems") as unknown[]).map(readProblem);
   assert.deepEqual(
-    read.map((each) => [each?.estimateSatPerVb, each?.minFeeRateSatPerVb, each?.limitSatPerVb, each?.limitMsat, each?.maxMsat]),
+    read.map((each) => [each?.estimateSatPerKvb, each?.minFeeRateSatPerKvb, each?.limitSatPerKvb, each?.limitMsat, each?.maxMsat]),
     [
-      [10, null, null, null, null],
-      [60, null, 50, null, null],
-      [null, 11, null, null, null],
+      [10_000, null, null, null, null],
+      [60_000, null, 50_000, null, null],
+      [null, 11_000, null, null, null],
       [null, null, null, 294_000n, null],
       [null, null, null, null, 80_000_000n],
     ],
@@ -294,8 +294,8 @@ test("a problem's numbers are read from the daemon's fields and said after its d
 test("a number of a problem that does not read is absent, and the problem still reads", () => {
   const body = { type: "t", title: "t", status: 422, detail: "d" };
   for (const value of [0, -1, 1.5, "7", null, Number.MAX_SAFE_INTEGER + 1]) {
-    const read = readProblem({ ...body, estimate_sat_per_vb: value, min_fee_rate_sat_per_vb: value, limit_sat_per_vb: value });
-    assert.deepEqual([read?.estimateSatPerVb, read?.minFeeRateSatPerVb, read?.limitSatPerVb], [null, null, null], String(value));
+    const read = readProblem({ ...body, estimate_sat_per_kvb: value, min_fee_rate_sat_per_kvb: value, limit_sat_per_kvb: value });
+    assert.deepEqual([read?.estimateSatPerKvb, read?.minFeeRateSatPerKvb, read?.limitSatPerKvb], [null, null, null], String(value));
   }
   for (const value of [1000, "-1", "1.5", "", "18446744073709551616", null]) {
     const read = readProblem({ ...body, limit_msat: value, max_msat: value });

@@ -114,7 +114,7 @@ test("the request is an amount or all, with an optional whole rate", () => {
   });
   assert.deepEqual(onchainRequest({ address: "a", amount: "junk", all: true, feeRate: " 2 " }), {
     kind: "ok",
-    body: { address: "a", all: true, fee_rate_sat_per_vb: 2 },
+    body: { address: "a", all: true, fee_rate_sat_per_kvb: 2000 },
   });
 });
 
@@ -275,13 +275,13 @@ test("duplicate then below estimate keeps both overrides under one id", async ()
   const { flow, press, confirm } = await reviewed({ feeRate: "2" });
   await press(flow.send, refusal(DUPLICATE, 409, EXISTING));
   await press(flow.sendAnyway, refusal(BELOW, 422));
-  assert.deepEqual(confirm().offer, { kind: "belowEstimate", rate: 2 });
+  assert.deepEqual(confirm().offer, { kind: "belowEstimate", rate: 2000 });
   const both = await press(flow.sendBelowEstimate, refusal(DAEMON_FAILED, 502));
   assert.deepEqual(both, {
     id: SECOND,
     address: "bcrt1qaddress",
     amount_msat: "500000",
-    fee_rate_sat_per_vb: 2,
+    fee_rate_sat_per_kvb: 2000,
     below_estimate: true,
     send_anyway: true,
   });
@@ -301,7 +301,7 @@ test("below estimate is offered by its type, not by a problem naming an estimate
   const overLimit = parsed(
     422,
     new TextEncoder().encode(
-      JSON.stringify({ type: "/problems/fee-rate-over-limit", title: "t", status: 422, detail: "d", estimate_sat_per_vb: 9 }),
+      JSON.stringify({ type: "/problems/fee-rate-over-limit", title: "t", status: 422, detail: "d", estimate_sat_per_kvb: 9000 }),
     ),
     null,
   );
@@ -419,7 +419,7 @@ test("overrides taken at the form accumulate and reach the confirmation and the 
     }
     await quote();
     const overrides = { below_estimate: true, send_anyway: true };
-    const base = { address: "bcrt1qaddress", amount_msat: "500000", fee_rate_sat_per_vb: 2 };
+    const base = { address: "bcrt1qaddress", amount_msat: "500000", fee_rate_sat_per_kvb: 2000 };
     assert.deepEqual(checks.at(-1)?.body, { ...base, ...overrides });
     assert.equal(confirm().duplicateLink, EXISTING);
     assert.deepEqual(await press(flow.send, refusal(DAEMON_FAILED, 502)), { id: FIRST, ...base, ...overrides });

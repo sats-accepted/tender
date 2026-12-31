@@ -3,8 +3,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { MAX_SATS, balanceFormatted, formatted, sats, signedFormatted } from "./amount.js";
-import type { Msat, SignedMsat } from "./domain.js";
+import { balanceFormatted, formatSatPerKvb, formatted, MAX_SATS, sats, signedFormatted, wholeRate } from "./amount.js";
+import type { Msat, SatPerKvb, SignedMsat } from "./domain.js";
 
 test("whole sats are millisatoshis a thousand times over, from 0 up to u64::MAX / 1000", () => {
   assert.deepEqual(sats("0"), { kind: "ok", amount: 0n });
@@ -39,4 +39,12 @@ test("a change shows its sign, to the millisatoshi, and zero shows none", () => 
   assert.equal(signed(-1_500n), "-1.5 sat");
   assert.equal(balanceFormatted(5_000n as SignedMsat), "5 sat");
   assert.equal(balanceFormatted(-5_000n as SignedMsat), "-5 sat");
+});
+
+test("a send's fee rate is typed in whole sat/vB and shown as exact sat/vB", () => {
+  assert.deepEqual(["1", "25", "0", "1.5", "9007199254741"].map(wholeRate), [1000, 25_000, null, null, null]);
+  assert.deepEqual(
+    [100, 150, 1000, 1012, 15_000].map((rate) => formatSatPerKvb(rate as SatPerKvb)),
+    ["0.1 sat/vB", "0.15 sat/vB", "1 sat/vB", "1.012 sat/vB", "15 sat/vB"],
+  );
 });

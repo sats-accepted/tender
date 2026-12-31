@@ -13,6 +13,10 @@ declare const rateBrand: unique symbol;
 /** A fee rate in sat/vB, above zero. */
 export type SatPerVb = number & { readonly [rateBrand]: true };
 
+declare const sendRateBrand: unique symbol;
+/** The fee rate of a send on chain in sat/kvB, above zero. */
+export type SatPerKvb = number & { readonly [sendRateBrand]: true };
+
 declare const shareBrand: unique symbol;
 /** A share of a splice-in's amount its fee may take, in percent, 1 to 99. */
 export type SharePercent = number & { readonly [shareBrand]: true };
@@ -219,8 +223,8 @@ export interface OnchainPayment {
   readonly id: string;
   readonly address: string;
   readonly amount: Msat | null;
-  readonly feeRate: SatPerVb;
-  readonly estimate: SatPerVb;
+  readonly feeRate: SatPerKvb;
+  readonly estimate: SatPerKvb;
   readonly state: OnchainSendState;
   /** The latest splice fee bump recorded at a signed send; null without one, or from a daemon that names none. */
   readonly bumpId: string | null;
@@ -238,8 +242,8 @@ export interface LeftOutCoins {
 export type OnchainPaymentPreflight = {
   readonly amount: Msat;
   readonly fee: Msat;
-  readonly feeRate: SatPerVb;
-  readonly estimate: SatPerVb;
+  readonly feeRate: SatPerKvb;
+  readonly estimate: SatPerKvb;
 } & (
   | { readonly source: Extract<OnchainPaymentSource, "direct">; readonly leftOut: LeftOutCoins | null }
   | { readonly source: Extract<OnchainPaymentSource, "splice_out">; readonly leftOut: null }

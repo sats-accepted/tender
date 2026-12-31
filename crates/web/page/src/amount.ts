@@ -1,6 +1,6 @@
 // Spec 01, The web bridge: amounts as the page shows them, and as its receive form takes them.
 
-import type { Msat, SignedMsat } from "./domain.js";
+import type { Msat, SatPerKvb, SignedMsat } from "./domain.js";
 
 const U64_MAX = 18_446_744_073_709_551_615n;
 /** The most whole sats whose millisatoshis a `u64` holds. */
@@ -24,10 +24,20 @@ export function sats(text: string): Sats {
     : { kind: "ok", amount: (whole * 1000n) as Msat };
 }
 
-/** A named on-chain fee rate: whole sat/vB, at least 1, as decimal digits; null for anything else. */
-export function wholeRate(text: string): number | null {
-  const rate = Number(text);
-  return /^[0-9]+$/.test(text) && Number.isSafeInteger(rate) && rate >= 1 ? rate : null;
+/** The least fee rate of a send on chain, 0.1 sat/vB (spec 03, Fee rate). */
+export const MIN_SAT_PER_KVB = 100;
+
+/** A named on-chain fee rate typed as whole sat/vB, at least 1, as decimal digits; null for anything else. */
+export function wholeRate(text: string): SatPerKvb | null {
+  const rate = Number(text) * 1000;
+  return /^[0-9]+$/.test(text) && Number.isSafeInteger(rate) && rate >= 1000 ? (rate as SatPerKvb) : null;
+}
+
+/** Exact sat/vB with no trailing zeros: `0.1 sat/vB`, `15 sat/vB`. */
+export function formatSatPerKvb(rate: SatPerKvb): string {
+  const rest = rate % 1000;
+  const whole = (rate - rest) / 1000;
+  return rest === 0 ? `${whole} sat/vB` : `${whole}.${rest.toString().padStart(3, "0").replace(/0+$/, "")} sat/vB`;
 }
 
 /** Sats, with any millisatoshis after the point and no trailing zeros: `1.5 sat`, `0.001 sat`. */

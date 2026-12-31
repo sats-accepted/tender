@@ -5,8 +5,8 @@
     "status": 422,
     "detail": "A detail.",
     "causes": [],
-    "estimate_sat_per_vb": 10,
-    "fee_rate_sat_per_vb": 1
+    "estimate_sat_per_kvb": 10000,
+    "fee_rate_sat_per_kvb": 1000
   },
   {
     "type": "/problems/fee-rate-over-limit",
@@ -14,8 +14,8 @@
     "status": 422,
     "detail": "A detail.",
     "causes": [],
-    "estimate_sat_per_vb": 60,
-    "limit_sat_per_vb": 50
+    "estimate_sat_per_kvb": 60000,
+    "limit_sat_per_kvb": 50000
   },
   {
     "type": "/problems/bump-fee-rate-too-low",
@@ -23,8 +23,8 @@
     "status": 422,
     "detail": "A detail.",
     "causes": [],
-    "fee_rate_sat_per_vb": 5,
-    "min_fee_rate_sat_per_vb": 11
+    "fee_rate_sat_per_kvb": 5000,
+    "min_fee_rate_sat_per_kvb": 11000
   },
   {
     "type": "/problems/amount-below-dust",

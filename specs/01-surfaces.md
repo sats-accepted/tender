@@ -179,10 +179,12 @@ detection.
   | `/payments/estimate-fee` | `POST` | Estimates the routing fee of a `POST /payments` request without sending (Invoices and sends) |
   | `/payments/preflight` | `POST` | Checks a `POST /payments` request without sending (Invoices and sends) |
   | `/payments/{payment_hash}` | `GET` | The send to an invoice, every attempt one resource (`pending`, `succeeded`, `failed`) |
-  | `/onchain-payments` | `POST` | Sends on chain to `address` for `amount_msat` (whole satoshis) or `all: true` (mutually exclusive), keyed by client `id` (32 bytes hex), with optional fee rate, `below_estimate`, and `send_anyway` (spec 03) |
+  | `/onchain-payments` | `POST` | Sends on chain to `address` for `amount_msat` (whole satoshis) or `all: true` (mutually exclusive), keyed by client `id` (32 bytes hex), with optional `fee_priority` or `fee_rate_sat_per_kvb`, `below_estimate`, and `send_anyway` (spec 03) |
   | `/onchain-payments/preflight` | `POST` | Checks a `POST /onchain-payments` request without an `id` and without sending: what would arrive, its fee and what would pay it (`OnchainPaymentPreflight` in `crates/api`; spec 03) |
+  | `/onchain-payments/preflight-tiers` | `POST` | Prices the send at the low, medium and high priorities from one read of the funds and estimates, without sending (`OnchainPaymentTierPreflight` in `crates/api`; spec 03) |
+  | `/onchain-fee-estimates` | `GET` | The wallet's estimate at each priority (`OnchainFeeEstimates` in `crates/api`; spec 03, Fee rate) |
   | `/onchain-payments/{id}` | `GET` | An on-chain send's state (`negotiating`, `confirming`, `confirmed`, `conflicted`, `failed`), fee estimate, and tx details once signed |
-  | `/onchain-payments/{id}/bump` | `POST` | Replaces a `confirming` send at `fee_rate_sat_per_vb` (spec 03), returning `200 OK` (for a direct send, after recording and best-effort broadcast; for a splice-out, the pre-bump payment while negotiating) |
+  | `/onchain-payments/{id}/bump` | `POST` | Replaces a `confirming` send at `fee_rate_sat_per_kvb` (spec 03), returning `200 OK` (for a direct send, after recording and best-effort broadcast; for a splice-out, the pre-bump payment while negotiating) |
   | `/events` | `GET` | The Server-Sent Events stream |
   | `/openapi.json` | `GET` | OpenAPI document generated from the routes served |
 
@@ -252,6 +254,16 @@ detection.
   type, status and `Location` that the same refusal of a send has, among them
   `409` `/problems/onchain-payment-duplicate` with the earlier send's path
   unless `send_anyway` is true.
+- `POST /onchain-payments/preflight-tiers` creates nothing and answers
+  `200 OK`. It takes the address, the amount or `all`, and `send_anyway`
+  (`PreflightOnchainTiers` in `crates/api`), and no fee field. A priority over
+  the limit is still priced and marked `over_limit`. A priority whose send
+  would be refused carries the problem that the preflight would answer at that
+  rate, in place of an amount and fee. A refusal that does not depend on the
+  rate is the request's error.
+- `GET /onchain-fee-estimates` answers the estimate at each priority,
+  `all_tiers_equal`, and `at_minimum`, which is true when no priority is above
+  100 sat/kvB (0.1 sat/vB).
 - A `POST` returns without waiting for a payment to settle: `201 Created` and
   the resource, with the new resource's path in `Location` when the API gives
   it a path to read back (`/invoices/{payment_hash}`,
@@ -293,19 +305,24 @@ detection.
   are lowercase strings. Hashes are lowercase hex, as Lightning and Bitcoin
   tools write them. Amounts are integer millisatoshis in fields ending `_msat`,
   written as decimal strings, because a JSON number is exact only to 2^53 and
-  an amount in millisatoshis can exceed it (External evidence). An on-chain fee
-  rate is a whole number of sat/vB, in a field ending `_sat_per_vb`. Times are
-  RFC 3339 strings in UTC (External evidence). A duration is whole seconds, in
-  a field ending `_secs`.
+  an amount in millisatoshis can exceed it (External evidence). The fee rate of
+  a send on chain, its estimates and its limit are integer sat/kvB
+  (1,000 = 1 sat/vB), in fields ending `_sat_per_kvb`. `/balance` and the
+  splice-in holds it reports are whole sat/vB, in fields ending `_sat_per_vb`.
+  Times are RFC 3339 strings in UTC (External evidence). A duration is whole
+  seconds, in a field ending `_secs`.
 - A send may carry its routing-fee limit (spec 00, Fee limits). When the
   request leaves it out, the daemon's configured limit applies, or the
   library's default if none is configured. An invoice request does not carry a
   liquidity-fee limit: the daemon's configured limit, or the library's default,
-  applies to every receive. A send on chain may carry its own fee rate. Without
-  one, the on-chain send fee-rate limit applies, either the daemon's or the
-  library's default. A splice-in, which has no request to carry a rate, has a
-  limit of its own, likewise the daemon's or the library's (spec 03, Fee
-  rate). The daemon can start without any fee limit configured.
+  applies to every receive. A send on chain may carry a `fee_priority` (`low`,
+  `medium` or `high`; `medium` without one) or its own
+  `fee_rate_sat_per_kvb`, never both (`400`). A named rate under 100 sat/kvB
+  (0.1 sat/vB) is `400` `/problems/fee-rate-too-low`, on a send, its preflight
+  and a bump. A send that names no rate is held to the on-chain send fee-rate
+  limit, either the daemon's or the library's default. A splice-in, which has
+  no request to carry a rate, has a limit of its own, likewise the daemon's or
+  the library's (spec 03, Fee rate). The daemon can start without any fee limit configured.
 - A force-close carries no fee rate, whether the LSP started it or a
   `POST /channels/{channel_id}/close` did. Its fee-rate limit is
   `--max-close-fee-rate-sat-per-vb` or
@@ -326,7 +343,8 @@ detection.
   whose body or query has the wrong shape (a `bolt11` that does not parse or
   whose payment methods disagree, an invalid list cursor
   `/problems/invalid-cursor`, or an unknown, duplicate, or malformed query
-  parameter `/problems/malformed-query`), `413` for a body too large, `415` for
+  parameter `/problems/malformed-query`, a send's fee rate under 0.1 sat/vB
+  `/problems/fee-rate-too-low`), `413` for a body too large, `415` for
   a body that is not JSON, `404` for a resource that does not exist, `405` for
   a method its resource does not take (a close naming a channel that is not
   open, or an id that is not 64 lowercase hex digits, is a `404`), `409` for a
@@ -351,10 +369,10 @@ detection.
   evidence), or an offer, address or Bark address of one, text to pay holding
   no BOLT11 invoice (a BOLT 12 offer, an address alone, or a method the wallet
   does not support) or a BIP 321 `req-` parameter it does not implement, a fee
-  rate below 1 sat/vB, too low to replace (`/problems/bump-fee-rate-too-low`,
-  with `fee_rate_sat_per_vb` and `min_fee_rate_sat_per_vb`), insufficient funds
-  for a bump (`/problems/bump-insufficient-funds`, with `fee_rate_sat_per_vb`),
-  or under the estimate without `below_estimate`, an amount named for an
+  rate too low to replace (`/problems/bump-fee-rate-too-low`, with
+  `fee_rate_sat_per_kvb` and `min_fee_rate_sat_per_kvb`), insufficient funds
+  for a bump (`/problems/bump-insufficient-funds`, with
+  `fee_rate_sat_per_kvb`), or under the estimate without `below_estimate`, an amount named for an
   invoice that names its own or missing for one that names none, a send to an
   invoice the wallet made, a fee over its limit, a receive needing inbound
   whose `our_to_self_delay`, amount or expiry no quote of the LSP's allows or
@@ -591,8 +609,10 @@ detection.
   send the wallet already made to the invoice reads it at once, because no
   event is replayed for a send that has ended, and follows it while it is
   pending. A `pay` answered with a send to another invoice its text names stops
-  there, naming both. CLI `bump <id> <sat/vB>` subscribes to `/events` and
-  reads the send before posting `/onchain-payments/{id}/bump`. On a direct bump
+  there, naming both. CLI `pay` to an address takes `--fee-priority
+  <low|medium|high>` or `--fee-rate <sat/vB>`, never both, with up to three
+  decimals. CLI `bump <id> <sat/vB>` takes the same decimal rate. It
+  subscribes to `/events` and reads the send before posting `/onchain-payments/{id}/bump`. On a direct bump
   or fast splice bump, it prints the replacement and exits `0`. On an
   asynchronous splice bump, it waits on `/events` for a new `txid`, a terminal
   state, or `onchain_payment_bump_failed` naming the `bump_id` the `POST`

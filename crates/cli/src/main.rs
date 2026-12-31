@@ -21,9 +21,9 @@ use domain::{
     ActivityEntry, ActivityItem, ActivityKind, ActivityPage, BumpId, Channel, ChannelState,
     Checkpoint, Close, CloseAccepted, CloseMode, ClosingType, Commitments, CooperativeStage,
     Cursor, Failure, Forced, Funding, Hex32, Invoice, InvoiceItem, InvoicePage, InvoiceRequest,
-    InvoiceState, ListedInvoice, OnchainAmount, OnchainFeeRate, OnchainPayment,
-    OnchainPaymentRequest, OnchainPaymentState, OnchainSendId, Payment, PaymentHash,
-    PaymentRequest, PaymentState, StreamEvent,
+    InvoiceState, ListedInvoice, OnchainAmount, OnchainPayment, OnchainPaymentRequest,
+    OnchainPaymentState, OnchainSendId, Payment, PaymentHash, PaymentRequest, PaymentState,
+    StreamEvent,
 };
 use tender_api::default_socket;
 use tender_api::time::rfc3339;
@@ -34,9 +34,10 @@ use tender_core::balance::{
 };
 use tender_core::closing::Unlocks;
 use tender_core::fee_limit::MaxRoutingFee;
-use tender_core::fee_rate::SatPerVb;
+use tender_core::fee_rate::{FeePriority, SatPerKvb};
 use tender_core::invoice::Paid;
 use tender_core::network::Network;
+use tender_core::onchain_send::{FeeSelection, NamedRate};
 use tender_core::report::causes;
 use tender_core::scan::{Destination, Found, ScanError, destination as scan_destination};
 use tender_web::admit::Port;
@@ -126,9 +127,9 @@ enum Command {
     Bump {
         /// The send's 64-character lowercase hex id
         id: OnchainSendId,
-        /// Replacement fee rate, in whole sat/vB
+        /// Replacement fee rate, in sat/vB, such as 0.5 or 15
         #[arg(value_name = "SAT_PER_VB")]
-        fee_rate: u64,
+        fee_rate: SatPerKvb,
     },
     /// Print the node's channels, one per line
     Channels,
@@ -169,10 +170,14 @@ enum Command {
         /// the amount plus 50 sat]
         #[arg(long, env = "TENDER_MAX_ROUTING_FEE_MSAT")]
         max_routing_fee_msat: Option<u64>,
-        /// The on-chain fee rate, in sat/vB [default: the daemon's estimate, within its limit]
+        /// How soon an on-chain send should confirm: low (about a day), medium (about an hour)
+        /// or high (about 10 minutes), within the daemon's limit [default: medium]
+        #[arg(long, value_name = "low|medium|high", conflicts_with = "fee_rate")]
+        fee_priority: Option<FeePriority>,
+        /// The on-chain fee rate, in sat/vB, such as 0.5 or 15
         #[arg(long, value_name = "SAT_PER_VB")]
-        fee_rate: Option<u64>,
-        /// Allow a named `--fee-rate` below the current estimate
+        fee_rate: Option<SatPerKvb>,
+        /// Allow a named `--fee-rate` below the medium estimate
         #[arg(long)]
         below_estimate: bool,
         /// Retry or follow an earlier on-chain send under this 64-character lowercase hex id
@@ -1056,15 +1061,20 @@ async fn pay(
 struct SentOnchain {
     txid: String,
     fee: Option<Msat>,
-    fee_rate: SatPerVb,
-    estimate: SatPerVb,
+    fee_rate: SatPerKvb,
+    estimate: SatPerKvb,
     confirmations: Option<NonZeroU32>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
 enum OnchainPaymentEnd {
-    Conflicted { txid: String },
-    Failed(Failure),
+    Conflicted {
+        txid: String,
+    },
+    Failed {
+        failure: Failure,
+        fee_rate: SatPerKvb,
+    },
     Sent(SentOnchain),
 }
 
@@ -1095,7 +1105,9 @@ fn onchain_payment_end(payment: OnchainPayment) -> Option<OnchainPaymentEnd> {
         OnchainPaymentState::Conflicted { txid, .. } => {
             Some(OnchainPaymentEnd::Conflicted { txid })
         }
-        OnchainPaymentState::Failed { failure } => Some(OnchainPaymentEnd::Failed(failure)),
+        OnchainPaymentState::Failed { failure } => {
+            Some(OnchainPaymentEnd::Failed { failure, fee_rate })
+        }
         OnchainPaymentState::Negotiating => None,
     }
 }
@@ -1148,7 +1160,10 @@ fn sent_onchain(path: String, end: OnchainPaymentEnd) -> Result<SentOnchain, Box
         OnchainPaymentEnd::Conflicted { txid } => {
             Err(CliError::OnchainConflicted { path, txid }.into())
         }
-        OnchainPaymentEnd::Failed(failure) => {
+        OnchainPaymentEnd::Failed { failure, fee_rate } => {
+            if let Some(hint) = aborted_hint(&failure, fee_rate) {
+                eprintln!("{hint}");
+            }
             Err(CliError::OnchainPaymentFailed { path, failure }.into())
         }
         OnchainPaymentEnd::Sent(sent) => Ok(sent),
@@ -1156,21 +1171,50 @@ fn sent_onchain(path: String, end: OnchainPaymentEnd) -> Result<SentOnchain, Box
 }
 
 fn described_onchain_sent(sent: &SentOnchain) -> String {
-    let fee = domain::shown(sent.fee);
-    match sent.confirmations.map(NonZeroU32::get) {
-        None => format!(
-            "sent {}, fee {fee}, fee rate {} (estimate {})",
-            sent.txid, sent.fee_rate, sent.estimate
-        ),
-        Some(1) => format!(
-            "sent {} (1 confirmation), fee {fee}, fee rate {} (estimate {})",
-            sent.txid, sent.fee_rate, sent.estimate
-        ),
-        Some(confirmations) => format!(
-            "sent {} ({confirmations} confirmations), fee {fee}, fee rate {} (estimate {})",
-            sent.txid, sent.fee_rate, sent.estimate
-        ),
+    let fee = match sent.fee {
+        Some(msat) if msat.0 % 1_000 == 0 => Sat(msat.0 / 1_000).to_string(),
+        other => domain::shown(other),
+    };
+    let confirmations = match sent.confirmations.map(NonZeroU32::get) {
+        None => String::new(),
+        Some(1) => " (1 confirmation)".to_string(),
+        Some(confirmations) => format!(" ({confirmations} confirmations)"),
+    };
+    format!(
+        "sent {}{confirmations}, fee {fee} ({}), estimate {}",
+        sent.txid, sent.fee_rate, sent.estimate
+    )
+}
+
+/// Under 1 sat/vB, below the floor of nodes older than Bitcoin Core's 0.1 sat/vB default.
+fn under_one_sat_per_vb(fee_rate: SatPerKvb) -> bool {
+    fee_rate.get() < SatPerKvb::SAT_PER_KVB_PER_SAT_PER_VB
+}
+
+fn confirming_hint(sent: &SentOnchain) -> Option<&'static str> {
+    (sent.confirmations.is_none() && under_one_sat_per_vb(sent.fee_rate)).then_some(
+        "Sub-1 sat/vB sends may not relay on all nodes. If this does not confirm, bump the fee \
+         above 1 sat/vB.",
+    )
+}
+
+fn aborted_hint(failure: &Failure, fee_rate: SatPerKvb) -> Option<&'static str> {
+    (failure.aborted_by_counterparty() && under_one_sat_per_vb(fee_rate)).then_some(
+        "The LSP aborted this splice. If it does not accept sub-1 sat/vB rates, retry at 1 \
+         sat/vB or higher.",
+    )
+}
+
+fn print_sent_onchain(
+    what: &'static str,
+    sent: &SentOnchain,
+    line: String,
+) -> Result<(), CliError> {
+    print(what, line)?;
+    if let Some(hint) = confirming_hint(sent) {
+        eprintln!("{hint}");
     }
+    Ok(())
 }
 
 async fn pay_onchain(
@@ -1498,10 +1542,22 @@ fn described_bump_outcome(outcome: &BumpOutcome) -> String {
     }
 }
 
+fn print_bump_outcome(outcome: &BumpOutcome) -> Result<(), CliError> {
+    let line = described_bump_outcome(outcome);
+    match outcome {
+        BumpOutcome::Bumped(sent) | BumpOutcome::Confirmed(sent) => {
+            print_sent_onchain("the fee bump", sent, line)
+        }
+        BumpOutcome::Conflicted { .. } | BumpOutcome::Failed(_) | BumpOutcome::Negotiating => {
+            print("the fee bump", line)
+        }
+    }
+}
+
 async fn bump_onchain(
     client: &Client,
     id: OnchainSendId,
-    fee_rate: u64,
+    fee_rate: SatPerKvb,
 ) -> Result<BumpOutcome, Box<dyn Error>> {
     let mut interrupts = interrupts();
     let path = format!("/onchain-payments/{id}");
@@ -1523,7 +1579,7 @@ async fn bump_onchain(
     .await?;
     let interrupted = CliError::Interrupted {
         path: Cow::Owned(bump_path),
-        request: format!("bump {id} to {fee_rate} sat/vB"),
+        request: format!("bump {id} to {fee_rate}"),
     };
     let posted = unless_interrupted(&mut interrupts, interrupted, async {
         Ok(client.bump_onchain_payment(&id_hex, fee_rate).await)
@@ -1616,7 +1672,8 @@ struct PayInput {
     amount: Option<PayAmount>,
     amount_msat: Option<u64>,
     max_routing_fee_msat: Option<u64>,
-    fee_rate: Option<u64>,
+    fee_priority: Option<FeePriority>,
+    fee_rate: Option<SatPerKvb>,
     below_estimate: bool,
     id: Option<OnchainSendId>,
     send_anyway: bool,
@@ -1629,7 +1686,7 @@ enum PlannedPay {
     OnChain {
         address: String,
         amount: OnchainAmount,
-        fee_rate: Option<OnchainFeeRate>,
+        fee: Option<FeeSelection>,
         id: Option<OnchainSendId>,
         send_anyway: bool,
     },
@@ -1643,6 +1700,7 @@ fn plan_pay(input: PayInput) -> Result<PlannedPay, CliError> {
         (None, None) => None,
     };
     let has_onchain_option = matches!(amount, Some(PayAmount::All))
+        || input.fee_priority.is_some()
         || input.fee_rate.is_some()
         || input.below_estimate
         || input.id.is_some()
@@ -1652,13 +1710,13 @@ fn plan_pay(input: PayInput) -> Result<PlannedPay, CliError> {
         if input.max_routing_fee_msat.is_some() {
             return Err(CliError::RoutingFeeOnChain);
         }
-        let fee_rate = match (input.fee_rate, input.below_estimate) {
+        let fee = match (input.fee_rate, input.below_estimate) {
             (None, true) => return Err(CliError::BelowEstimateWithoutRate),
-            (None, false) => None,
-            (Some(sat_per_vb), below_estimate) => Some(OnchainFeeRate {
-                sat_per_vb,
+            (None, false) => input.fee_priority.map(FeeSelection::Priority),
+            (Some(rate), below_estimate) => Some(FeeSelection::Custom(NamedRate {
+                rate,
                 below_estimate,
-            }),
+            })),
         };
         let resolved_amount = match (asked, amount) {
             (Some(asked), Some(PayAmount::All)) => {
@@ -1683,7 +1741,7 @@ fn plan_pay(input: PayInput) -> Result<PlannedPay, CliError> {
         Ok(PlannedPay::OnChain {
             address,
             amount: resolved_amount,
-            fee_rate,
+            fee,
             id: input.id,
             send_anyway: input.send_anyway,
         })
@@ -1728,7 +1786,7 @@ async fn run_pay(client: &Client, input: PayInput) -> Result<(), Box<dyn Error>>
         PlannedPay::OnChain {
             address,
             amount,
-            fee_rate,
+            fee,
             id,
             send_anyway,
         } => {
@@ -1740,11 +1798,15 @@ async fn run_pay(client: &Client, input: PayInput) -> Result<(), Box<dyn Error>>
                 id,
                 address,
                 amount,
-                fee_rate,
+                fee,
                 send_anyway,
             };
             let sent = pay_onchain(client, &request).await?;
-            print("the on-chain payment sent", described_onchain_sent(&sent))?;
+            print_sent_onchain(
+                "the on-chain payment sent",
+                &sent,
+                described_onchain_sent(&sent),
+            )?;
         }
     }
     Ok(())
@@ -2172,7 +2234,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
         }
         Command::Bump { id, fee_rate } => {
             let outcome = bump_onchain(&client, id, fee_rate).await?;
-            print("the fee bump", described_bump_outcome(&outcome))?;
+            print_bump_outcome(&outcome)?;
         }
         Command::Channels => {
             let channels = client.channels().await?;
@@ -2195,6 +2257,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
             amount,
             amount_msat,
             max_routing_fee_msat,
+            fee_priority,
             fee_rate,
             below_estimate,
             id,
@@ -2207,6 +2270,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
                     amount,
                     amount_msat,
                     max_routing_fee_msat,
+                    fee_priority,
                     fee_rate,
                     below_estimate,
                     id,
@@ -2828,6 +2892,7 @@ mod tests {
             amount: None,
             amount_msat: None,
             max_routing_fee_msat: None,
+            fee_priority: None,
             fee_rate: None,
             below_estimate: false,
             id: None,
@@ -2853,7 +2918,7 @@ mod tests {
     fn plan_pay_routes_addresses_and_bip321_uris_and_refuses_mismatched_amounts() {
         let bare = plan_pay(PayInput {
             amount: Some(PayAmount::Msat(Msat(50_000_000))),
-            fee_rate: Some(4),
+            fee_rate: SatPerKvb::new(500).ok(),
             below_estimate: true,
             send_anyway: true,
             ..pay_input(REGTEST_ADDR)
@@ -2864,10 +2929,10 @@ mod tests {
             PlannedPay::OnChain {
                 address: REGTEST_ADDR.to_string(),
                 amount: OnchainAmount::Exact(Msat(50_000_000)),
-                fee_rate: Some(OnchainFeeRate {
-                    sat_per_vb: 4,
+                fee: Some(FeeSelection::Custom(NamedRate {
+                    rate: SatPerKvb::new(500).unwrap(),
                     below_estimate: true,
-                }),
+                })),
                 id: None,
                 send_anyway: true,
             }
@@ -2880,7 +2945,7 @@ mod tests {
             PlannedPay::OnChain {
                 address: REGTEST_ADDR.to_string(),
                 amount: OnchainAmount::Exact(Msat(50_000_000)),
-                fee_rate: None,
+                fee: None,
                 id: None,
                 send_anyway: false,
             }
@@ -3001,7 +3066,7 @@ mod tests {
 
         for bad in [
             PayInput {
-                fee_rate: Some(2),
+                fee_rate: SatPerKvb::new(2_000).ok(),
                 ..pay_input(&invoice)
             },
             PayInput {
@@ -3055,14 +3120,14 @@ mod tests {
         let sent = SentOnchain {
             txid: "ef".repeat(32),
             fee: Some(Msat(700_000)),
-            fee_rate: SatPerVb::new(2).unwrap(),
-            estimate: SatPerVb::new(4).unwrap(),
+            fee_rate: SatPerKvb::new(500).unwrap(),
+            estimate: SatPerKvb::new(4_000).unwrap(),
             confirmations: None,
         };
         assert_eq!(
             described_onchain_sent(&sent),
             format!(
-                "sent {}, fee 700000 msat, fee rate 2 sat/vB (estimate 4 sat/vB)",
+                "sent {}, fee 700 sat (0.5 sat/vB), estimate 4 sat/vB",
                 "ef".repeat(32)
             )
         );
@@ -3074,10 +3139,113 @@ mod tests {
         assert_eq!(
             described_onchain_sent(&confirmed),
             format!(
-                "sent {} (1 confirmation), fee unknown, fee rate 2 sat/vB (estimate 4 sat/vB)",
+                "sent {} (1 confirmation), fee unknown (0.5 sat/vB), estimate 4 sat/vB",
                 "ef".repeat(32)
             )
         );
+    }
+
+    #[test]
+    fn sub_one_sat_per_vb_hints_show_only_while_confirming_or_after_a_counterparty_abort() {
+        let kvb = |rate| SatPerKvb::new(rate).unwrap();
+        let sent = |rate, confirmations| SentOnchain {
+            txid: "ef".repeat(32),
+            fee: None,
+            fee_rate: kvb(rate),
+            estimate: kvb(1_000),
+            confirmations,
+        };
+        assert_eq!(
+            confirming_hint(&sent(999, None)),
+            Some(
+                "Sub-1 sat/vB sends may not relay on all nodes. If this does not confirm, bump \
+                 the fee above 1 sat/vB."
+            )
+        );
+        assert_eq!(confirming_hint(&sent(1_000, None)), None);
+        assert_eq!(confirming_hint(&sent(999, NonZeroU32::new(1))), None);
+
+        let failure = |reason: &str| {
+            Failure::try_from(tender_api::Failure {
+                reason: reason.to_string(),
+                withheld_msat: None,
+                quoted_msat: None,
+            })
+            .unwrap()
+        };
+        let aborted = failure("counterparty_aborted");
+        assert_eq!(
+            aborted_hint(&aborted, kvb(999)),
+            Some(
+                "The LSP aborted this splice. If it does not accept sub-1 sat/vB rates, retry at \
+                 1 sat/vB or higher."
+            )
+        );
+        assert_eq!(aborted_hint(&aborted, kvb(1_000)), None);
+        assert_eq!(aborted_hint(&failure("peer_disconnected"), kvb(999)), None);
+    }
+
+    #[test]
+    fn cli_takes_a_decimal_fee_rate_or_a_priority_but_not_both() {
+        let parse = |args: &[&str]| {
+            let command = ["tender", "pay", REGTEST_ADDR, "50000000"];
+            Cli::try_parse_from(command.iter().chain(args))
+        };
+        for (args, priority, rate) in [
+            (["--fee-rate", "0.1"], None, Some(100)),
+            (["--fee-rate", "1.5"], None, Some(1_500)),
+            (["--fee-priority", "low"], Some(FeePriority::Low), None),
+        ] {
+            let Command::Pay {
+                fee_priority,
+                fee_rate,
+                ..
+            } = parse(&args).unwrap().command
+            else {
+                panic!("{args:?} is not a pay");
+            };
+            assert_eq!(
+                (fee_priority, fee_rate.map(SatPerKvb::get)),
+                (priority, rate),
+                "{args:?}"
+            );
+        }
+        for (args, kind) in [
+            (
+                &["--fee-priority", "low", "--fee-rate", "1"][..],
+                clap::error::ErrorKind::ArgumentConflict,
+            ),
+            (
+                &["--fee-rate", "0.099"][..],
+                clap::error::ErrorKind::ValueValidation,
+            ),
+            (
+                &["--fee-priority", "urgent"][..],
+                clap::error::ErrorKind::ValueValidation,
+            ),
+        ] {
+            assert_eq!(parse(args).err().unwrap().kind(), kind, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn plan_pay_names_a_priority_only_for_a_send_on_chain() {
+        let input = |destination: &str| PayInput {
+            amount: Some(PayAmount::Msat(Msat(50_000_000))),
+            fee_priority: Some(FeePriority::High),
+            ..pay_input(destination)
+        };
+        assert!(matches!(
+            plan_pay(input(REGTEST_ADDR)),
+            Ok(PlannedPay::OnChain {
+                fee: Some(FeeSelection::Priority(FeePriority::High)),
+                ..
+            })
+        ));
+        assert!(matches!(
+            plan_pay(input("not an address")),
+            Ok(PlannedPay::OnChain { .. })
+        ));
     }
 
     #[test]
@@ -3121,8 +3289,8 @@ mod tests {
             id: OnchainSendId::from_str(&"ab".repeat(32)).unwrap(),
             address: REGTEST_ADDR.to_string(),
             amount: Some(Msat(50_000_000)),
-            fee_rate: SatPerVb::new(rate).unwrap(),
-            estimate: SatPerVb::new(4).unwrap(),
+            fee_rate: SatPerKvb::new(rate * 1_000).unwrap(),
+            estimate: SatPerKvb::new(4_000).unwrap(),
             state,
             bump_id: None,
         }
@@ -3131,10 +3299,10 @@ mod tests {
     #[test]
     fn cli_parses_bump_subcommand_and_rejects_invalid_id() {
         let id_hex = "ab".repeat(32);
-        let parsed = Cli::try_parse_from(["tender", "bump", &id_hex, "15"]).unwrap();
+        let parsed = Cli::try_parse_from(["tender", "bump", &id_hex, "0.5"]).unwrap();
         assert!(matches!(
             parsed.command,
-            Command::Bump { id, fee_rate: 15 } if id.to_string() == id_hex
+            Command::Bump { id, fee_rate } if id.to_string() == id_hex && fee_rate.get() == 500
         ));
         assert!(Cli::try_parse_from(["tender", "bump", "not-hex", "15"]).is_err());
     }

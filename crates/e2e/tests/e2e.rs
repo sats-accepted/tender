@@ -3106,7 +3106,7 @@ fn a_bridge_without_allow_send_only_reads_on_chain(
         ),
         (
             format!("/api/onchain-payments/{id}/bump"),
-            serde_json::json!({ "fee_rate_sat_per_vb": 10 }),
+            serde_json::json!({ "fee_rate_sat_per_kvb": 10_000 }),
         ),
     ];
     for (path, body) in refused_posts {
@@ -3224,7 +3224,7 @@ fn a_send_bid_below_the_estimate_is_bumped(
             "id": id,
             "address": recipient,
             "amount_msat": amount_msat.to_string(),
-            "fee_rate_sat_per_vb": 1,
+            "fee_rate_sat_per_kvb": 1_000,
             "below_estimate": below_estimate,
         })
     };
@@ -3239,9 +3239,9 @@ fn a_send_bid_below_the_estimate_is_bumped(
     assert_eq!(
         below
             .json::<serde_json::Value>()?
-            .get("estimate_sat_per_vb")
+            .get("estimate_sat_per_kvb")
             .and_then(serde_json::Value::as_u64),
-        Some(5)
+        Some(5_000)
     );
     let (status, _, _) = wallet.api(Method::GET, &path, Bytes::new())?;
     assert_eq!(status, StatusCode::NOT_FOUND);
@@ -3252,7 +3252,7 @@ fn a_send_bid_below_the_estimate_is_bumped(
         serde_json::json!({
             "address": recipient,
             "amount_msat": amount_msat.to_string(),
-            "fee_rate_sat_per_vb": 1,
+            "fee_rate_sat_per_kvb": 1_000,
             "below_estimate": true,
         }),
     )?;
@@ -3272,7 +3272,7 @@ fn a_send_bid_below_the_estimate_is_bumped(
         wallet,
         session,
         &format!("/api{path}/bump"),
-        serde_json::json!({ "fee_rate_sat_per_vb": 10 }),
+        serde_json::json!({ "fee_rate_sat_per_kvb": 10_000 }),
     )?;
     assert_eq!(
         bumped.status,
@@ -3282,8 +3282,8 @@ fn a_send_bid_below_the_estimate_is_bumped(
     );
     let replaced: tender_api::OnchainPayment = web.read(wallet, session, &format!("/api{path}"))?;
     assert_eq!(
-        (replaced.state, replaced.fee_rate_sat_per_vb),
-        (tender_api::OnchainPaymentState::Confirming, 10)
+        (replaced.state, replaced.fee_rate_sat_per_kvb),
+        (tender_api::OnchainPaymentState::Confirming, 10_000)
     );
     let replacement = replaced.txid.ok_or("a bumped send without a txid")?;
     assert_ne!(replacement, txid);
@@ -4676,16 +4676,16 @@ fn assert_onchain_rate_refusals(wallet: &Wallet, recipient: &str) -> Result<(), 
     )?;
     assert_eq!(
         over_limit
-            .get("estimate_sat_per_vb")
+            .get("estimate_sat_per_kvb")
             .and_then(serde_json::Value::as_u64),
-        Some(5),
+        Some(5_000),
         "{over_limit}"
     );
     assert_eq!(
         over_limit
-            .get("limit_sat_per_vb")
+            .get("limit_sat_per_kvb")
             .and_then(serde_json::Value::as_u64),
-        Some(4),
+        Some(4_000),
         "{over_limit}"
     );
 
@@ -4695,23 +4695,23 @@ fn assert_onchain_rate_refusals(wallet: &Wallet, recipient: &str) -> Result<(), 
             "id": "62".repeat(32),
             "address": recipient,
             "amount_msat": "15000000",
-            "fee_rate_sat_per_vb": 1,
+            "fee_rate_sat_per_kvb": 1_000,
         }),
         StatusCode::UNPROCESSABLE_ENTITY,
         "/problems/fee-rate-below-estimate",
     )?;
     assert_eq!(
         below_est
-            .get("fee_rate_sat_per_vb")
+            .get("fee_rate_sat_per_kvb")
             .and_then(serde_json::Value::as_u64),
-        Some(1),
+        Some(1_000),
         "{below_est}"
     );
     assert_eq!(
         below_est
-            .get("estimate_sat_per_vb")
+            .get("estimate_sat_per_kvb")
             .and_then(serde_json::Value::as_u64),
-        Some(5),
+        Some(5_000),
         "{below_est}"
     );
     Ok(())
@@ -4727,7 +4727,7 @@ fn assert_onchain_amount_and_network_refusals(
             "id": "63".repeat(32),
             "address": recipient,
             "amount_msat": "100000000",
-            "fee_rate_sat_per_vb": 5,
+            "fee_rate_sat_per_kvb": 5_000,
         }),
         StatusCode::UNPROCESSABLE_ENTITY,
         "/problems/amount-over-maximum",
@@ -4748,7 +4748,7 @@ fn assert_onchain_amount_and_network_refusals(
             "id": "64".repeat(32),
             "address": recipient,
             "amount_msat": "100000",
-            "fee_rate_sat_per_vb": 5,
+            "fee_rate_sat_per_kvb": 5_000,
         }),
         StatusCode::UNPROCESSABLE_ENTITY,
         "/problems/amount-below-dust",
@@ -4772,7 +4772,7 @@ fn assert_onchain_amount_and_network_refusals(
             "id": "65".repeat(32),
             "address": recipient,
             "amount_msat": "1000500",
-            "fee_rate_sat_per_vb": 5,
+            "fee_rate_sat_per_kvb": 5_000,
         }),
         StatusCode::UNPROCESSABLE_ENTITY,
         "/problems/amount-not-whole-satoshis",
@@ -4784,7 +4784,7 @@ fn assert_onchain_amount_and_network_refusals(
             "id": "66".repeat(32),
             "address": "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
             "amount_msat": "15000000",
-            "fee_rate_sat_per_vb": 5,
+            "fee_rate_sat_per_kvb": 5_000,
         }),
         StatusCode::UNPROCESSABLE_ENTITY,
         "/problems/other-network",
@@ -4840,8 +4840,8 @@ fn a_send_while_a_splice_confirms_is_refused() -> Result<(), Box<dyn Error>> {
         &path1,
     )?;
     let confirming1: tender_api::OnchainPayment = wallet.api_get(&path1)?;
-    assert_eq!(confirming1.fee_rate_sat_per_vb, 1, "{confirming1:?}");
-    assert_eq!(confirming1.estimate_sat_per_vb, 5, "{confirming1:?}");
+    assert_eq!(confirming1.fee_rate_sat_per_kvb, 1_000, "{confirming1:?}");
+    assert_eq!(confirming1.estimate_sat_per_kvb, 5_000, "{confirming1:?}");
 
     let recipient2 = new_harness_address(&project)?;
     let id2 = "67".repeat(32);
@@ -4851,7 +4851,7 @@ fn a_send_while_a_splice_confirms_is_refused() -> Result<(), Box<dyn Error>> {
             "id": id2,
             "address": recipient2,
             "amount_msat": "10000000",
-            "fee_rate_sat_per_vb": 5,
+            "fee_rate_sat_per_kvb": 5_000,
         }),
         StatusCode::CONFLICT,
         "/problems/splice-unlocked",
@@ -5105,7 +5105,7 @@ fn assert_refused_all_unchanged_then_confirms(
     let still: tender_api::OnchainPayment = wallet.api_get(path)?;
     assert_eq!(still.state, tender_api::OnchainPaymentState::Confirming);
     assert_eq!(still.txid.as_deref(), Some(expected_txid));
-    assert_eq!(still.fee_rate_sat_per_vb, 1);
+    assert_eq!(still.fee_rate_sat_per_kvb, 1_000);
     project.mine(1)?;
     lsp_at_tip(project)?;
     wait_for_onchain_event(
@@ -5117,7 +5117,7 @@ fn assert_refused_all_unchanged_then_confirms(
     let confirmed: tender_api::OnchainPayment = wallet.api_get(path)?;
     assert_eq!(confirmed.state, tender_api::OnchainPaymentState::Confirmed);
     assert_eq!(confirmed.txid.as_deref(), Some(expected_txid));
-    assert_eq!(confirmed.fee_rate_sat_per_vb, 1);
+    assert_eq!(confirmed.fee_rate_sat_per_kvb, 1_000);
     let msat = confirmed
         .amount_msat
         .map(|a| a.0.0)
@@ -5150,13 +5150,13 @@ fn wait_for_tx_in_mempool(project: &Project, expected_txid: &str) -> Result<(), 
 fn assert_bump_problem(
     wallet: &Wallet,
     path: &str,
-    fee_rate_sat_per_vb: u64,
+    fee_rate_sat_per_kvb: u64,
     expected_status: StatusCode,
     expected_type: &str,
 ) -> Result<(Option<String>, serde_json::Value), Box<dyn Error>> {
     let (status, location, problem) = wallet.api_post(
         path,
-        &serde_json::json!({ "fee_rate_sat_per_vb": fee_rate_sat_per_vb }),
+        &serde_json::json!({ "fee_rate_sat_per_kvb": fee_rate_sat_per_kvb }),
     )?;
     assert_eq!(status, expected_status, "{path}: {problem}");
     assert_eq!(
@@ -5172,42 +5172,42 @@ fn assert_splice_bump_refusals(wallet: &Wallet, bump_path: &str) -> Result<(), B
     assert_bump_problem(
         wallet,
         &unknown_path,
-        5,
+        5_000,
         StatusCode::NOT_FOUND,
         "/problems/not-found",
     )?;
     assert_bump_problem(
         wallet,
         "/onchain-payments/not-hex/bump",
-        5,
+        5_000,
         StatusCode::NOT_FOUND,
         "/problems/not-found",
     )?;
     assert_bump_problem(
         wallet,
         bump_path,
-        0,
-        StatusCode::UNPROCESSABLE_ENTITY,
+        99,
+        StatusCode::BAD_REQUEST,
         "/problems/fee-rate-too-low",
     )?;
     let (_, too_low) = assert_bump_problem(
         wallet,
         bump_path,
-        1,
+        1_000,
         StatusCode::UNPROCESSABLE_ENTITY,
         "/problems/bump-fee-rate-too-low",
     )?;
     assert_eq!(
         too_low
-            .get("fee_rate_sat_per_vb")
+            .get("fee_rate_sat_per_kvb")
             .and_then(serde_json::Value::as_u64),
-        Some(1)
+        Some(1_000)
     );
     assert_eq!(
         too_low
-            .get("min_fee_rate_sat_per_vb")
+            .get("min_fee_rate_sat_per_kvb")
             .and_then(serde_json::Value::as_u64),
-        Some(2),
+        Some(1_108),
         "{too_low}"
     );
     Ok(())
@@ -5284,14 +5284,14 @@ fn a_splice_out_bid_low_is_bumped_and_confirms() -> Result<(), Box<dyn Error>> {
     let confirmed: tender_api::OnchainPayment = wallet.api_get(&path1)?;
     assert_eq!(confirmed.state, tender_api::OnchainPaymentState::Confirmed);
     assert_eq!(confirmed.txid.as_deref(), Some(new_txid.as_str()));
-    assert_eq!(confirmed.fee_rate_sat_per_vb, 5);
+    assert_eq!(confirmed.fee_rate_sat_per_kvb, 5_000);
     assert_eq!(received_confirmed_btc(&project, &recipient1)?, "0.00020000");
     wait_for_splice_locked(&project, &wallet, &opened_txid, &new_txid)?;
 
     let (location, not_confirming) = assert_bump_problem(
         &wallet,
         &bump_path1,
-        10,
+        10_000,
         StatusCode::CONFLICT,
         "/problems/onchain-payment-not-confirming",
     )?;
@@ -5362,15 +5362,15 @@ fn verify_splice_all_bump_refused(
     let (_, funds) = assert_bump_problem(
         wallet,
         &format!("{all_path}/bump"),
-        50,
+        50_000,
         StatusCode::UNPROCESSABLE_ENTITY,
         "/problems/bump-insufficient-funds",
     )?;
     assert_eq!(
         funds
-            .get("fee_rate_sat_per_vb")
+            .get("fee_rate_sat_per_kvb")
             .and_then(serde_json::Value::as_u64),
-        Some(50)
+        Some(50_000)
     );
     assert!(
         has_waiting(wallet)?,
@@ -5412,15 +5412,15 @@ fn verify_direct_all_bump_refused(
     let (_, funds) = assert_bump_problem(
         wallet,
         &format!("{all_path}/bump"),
-        5,
+        5_000,
         StatusCode::UNPROCESSABLE_ENTITY,
         "/problems/bump-insufficient-funds",
     )?;
     assert_eq!(
         funds
-            .get("fee_rate_sat_per_vb")
+            .get("fee_rate_sat_per_kvb")
             .and_then(serde_json::Value::as_u64),
-        Some(5)
+        Some(5_000)
     );
     assert_refused_all_unchanged_then_confirms(
         project,
@@ -5467,21 +5467,21 @@ fn a_direct_send_bid_low_is_bumped_and_confirms() -> Result<(), Box<dyn Error>> 
     let (_, too_low) = assert_bump_problem(
         &wallet,
         &bump_path1,
-        1,
+        1_000,
         StatusCode::UNPROCESSABLE_ENTITY,
         "/problems/bump-fee-rate-too-low",
     )?;
     assert_eq!(
         too_low
-            .get("fee_rate_sat_per_vb")
+            .get("fee_rate_sat_per_kvb")
             .and_then(serde_json::Value::as_u64),
-        Some(1)
+        Some(1_000)
     );
     assert_eq!(
         too_low
-            .get("min_fee_rate_sat_per_vb")
+            .get("min_fee_rate_sat_per_kvb")
             .and_then(serde_json::Value::as_u64),
-        Some(3),
+        Some(2_004),
         "{too_low}"
     );
 
@@ -5510,7 +5510,7 @@ fn a_direct_send_bid_low_is_bumped_and_confirms() -> Result<(), Box<dyn Error>> 
         &recipient1,
         20_000_000,
     )?;
-    assert_eq!(confirmed.fee_rate_sat_per_vb, 5);
+    assert_eq!(confirmed.fee_rate_sat_per_kvb, 5_000);
 
     verify_direct_all_bump_refused(&project, &wallet, &mut events, &recipient2)
 }

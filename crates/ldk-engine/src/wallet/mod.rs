@@ -81,8 +81,8 @@ use crate::payment::{
 use crate::runtime::Runtime;
 use crate::tx_broadcaster::BroadcastPackage;
 use crate::types::{
-    Broadcaster, ChannelTxFactsStore, OnchainPaymentTracker, PaymentStore, TombstoneStore,
-    UserSpliceId,
+    Broadcaster, ChannelTxFactsStore, DynStore, OnchainPaymentTracker, PaymentStore,
+    TombstoneStore, UserSpliceId,
 };
 use crate::wallet::payment_tracker::{tracks_channel, FundingTxCandidate, TrackedOnchainPayment};
 use crate::wallet::prepared_tx::{PreparedOnchainTxRecord, PreparedSendKind, PreparedSendRequest};
@@ -282,6 +282,7 @@ pub(crate) struct Wallet {
     inner: Mutex<PersistedWallet<KVStoreWalletPersister>>,
     // External and internal signing keys are kept outside the BDK wallet.
     signers: [SignersContainer; 2],
+    kv_store: Arc<DynStore>,
     persister: tokio::sync::Mutex<KVStoreWalletPersister>,
     address_pool: Mutex<AddressPool>,
     // Serializes refill runs so concurrent pops never over-reveal.
@@ -355,11 +356,13 @@ impl Wallet {
         let address_pool = Mutex::new(AddressPool::new(persisted_pool_indices, &wallet, &logger));
         let unreported_rounds = Mutex::new(unreported_rounds);
         let inner = Mutex::new(wallet);
+        let kv_store = wallet_persister.kv_store();
         let persister = tokio::sync::Mutex::new(wallet_persister);
         let address_pool_refill_lock = tokio::sync::Mutex::new(());
         Self {
             inner,
             signers,
+            kv_store,
             persister,
             address_pool,
             address_pool_refill_lock,
@@ -5102,11 +5105,11 @@ impl Wallet {
         &self,
         op_id: OnchainOperationId,
     ) -> Result<Option<PreparedOnchainTx>, Error> {
-        let locked_persister = self.persister.lock().await;
-        Ok(locked_persister
-            .read_prepared_onchain_tx(op_id)
-            .await?
-            .map(|r| r.summary()))
+        Ok(
+            persist::read_prepared_onchain_tx_from_store(&*self.kv_store, &*self.logger, op_id)
+                .await?
+                .map(|r| r.summary()),
+        )
     }
 
     pub(crate) async fn broadcast_prepared_onchain_tx(

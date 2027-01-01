@@ -324,46 +324,15 @@ impl KVStoreWalletPersister {
         })
     }
 
+    pub(super) fn kv_store(&self) -> Arc<DynStore> {
+        Arc::clone(&self.kv_store)
+    }
+
     pub(super) async fn read_prepared_onchain_tx(
         &self,
         op_id: OnchainOperationId,
     ) -> Result<Option<PreparedOnchainTxRecord>, Error> {
-        let key = prepared_tx_key(op_id);
-        let bytes = match KVStore::read(
-            &*self.kv_store,
-            PREPARED_ONCHAIN_TX_PERSISTENCE_PRIMARY_NAMESPACE,
-            PREPARED_ONCHAIN_TX_PERSISTENCE_SECONDARY_NAMESPACE,
-            &key,
-        )
-        .await
-        {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == lightning::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => {
-                log_error!(
-                    self.logger,
-                    "Failed to read prepared on-chain tx {}: {}",
-                    key,
-                    e
-                );
-                return Err(if e.kind() == lightning::io::ErrorKind::InvalidData {
-                    Error::CorruptPreparedOnchainTx
-                } else {
-                    Error::PersistenceFailed
-                });
-            }
-        };
-        PreparedOnchainTxRecord::decode(&bytes)
-            .map(Some)
-            .map_err(|e| {
-                log_error!(
-                    self.logger,
-                    "Failed to decode prepared on-chain tx {}: {}",
-                    key,
-                    e
-                );
-                Error::CorruptPreparedOnchainTx
-            })
+        read_prepared_onchain_tx_from_store(&*self.kv_store, &*self.logger, op_id).await
     }
 
     pub(super) async fn write_prepared_onchain_tx(
@@ -381,6 +350,46 @@ impl KVStoreWalletPersister {
         )
         .await
     }
+}
+
+/// Reads a persisted prepared on-chain transaction record directly from `kv_store` without
+/// acquiring the wallet persister lock.
+pub(super) async fn read_prepared_onchain_tx_from_store(
+    kv_store: &DynStore,
+    logger: &Logger,
+    op_id: OnchainOperationId,
+) -> Result<Option<PreparedOnchainTxRecord>, Error> {
+    let key = prepared_tx_key(op_id);
+    let bytes = match KVStore::read(
+        kv_store,
+        PREPARED_ONCHAIN_TX_PERSISTENCE_PRIMARY_NAMESPACE,
+        PREPARED_ONCHAIN_TX_PERSISTENCE_SECONDARY_NAMESPACE,
+        &key,
+    )
+    .await
+    {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == lightning::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            log_error!(logger, "Failed to read prepared on-chain tx {}: {}", key, e);
+            return Err(if e.kind() == lightning::io::ErrorKind::InvalidData {
+                Error::CorruptPreparedOnchainTx
+            } else {
+                Error::PersistenceFailed
+            });
+        }
+    };
+    PreparedOnchainTxRecord::decode(&bytes)
+        .map(Some)
+        .map_err(|e| {
+            log_error!(
+                logger,
+                "Failed to decode prepared on-chain tx {}: {}",
+                key,
+                e
+            );
+            Error::CorruptPreparedOnchainTx
+        })
 }
 
 /// Reads the persisted address-pool derivation indices, or an empty list if none were

@@ -110,7 +110,7 @@ mod util;
 mod wallet;
 
 use std::default::Default;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[cfg(cycle_tests)]
 use std::{any::Any, sync::Weak};
@@ -133,7 +133,8 @@ use data_store::DataStoreReadError;
 pub use error::Error as NodeError;
 use error::Error;
 pub use event::{
-    Event, OnchainSyncedTx, PaymentReceiveFailureReason, SpliceDiscardReason, SpliceFailureReason,
+    decode_legacy_event_queue, Event, EventCommit, EventDelivery, EventSink, EventSinkError,
+    OnchainSyncedTx, PaymentReceiveFailureReason, SpliceDiscardReason, SpliceFailureReason,
     SpliceOutput, SpliceParameters,
 };
 use event::{EventHandler, EventQueue};
@@ -274,6 +275,7 @@ pub struct Node {
     tx_broadcaster: Arc<Broadcaster>,
     fee_estimator: Arc<OnchainFeeEstimator>,
     event_queue: Arc<EventQueue<Arc<Logger>>>,
+    event_sink: Arc<OnceLock<Arc<dyn EventSink>>>,
     channel_manager: Arc<ChannelManager>,
     chain_monitor: Arc<ChainMonitor>,
     output_sweeper: Arc<Sweeper>,
@@ -311,6 +313,18 @@ pub struct Node {
 }
 
 impl Node {
+    /// Installs the direct [`EventSink`] that receives events from this [`Node`].
+    ///
+    /// Must be called at most once, before [`Node::start`]. Returns [`Error::AlreadyRunning`] if
+    /// the node is already running, or [`Error::InvalidInput`] if a sink was already installed.
+    pub fn set_event_sink(&self, sink: Arc<dyn EventSink>) -> Result<(), Error> {
+        let _lifecycle = self.runtime.block_on(self.lifecycle.lock());
+        if *self.is_running.read().expect("lock") {
+            return Err(Error::AlreadyRunning);
+        }
+        self.event_sink.set(sink).map_err(|_| Error::InvalidInput)
+    }
+
     /// Starts the necessary background tasks, such as handling events coming from user input,
     /// LDK/BDK, and the peer-to-peer network.
     ///
@@ -1104,14 +1118,16 @@ impl Node {
         outcome
     }
 
-    /// Whether every background task this [`Node`] ever spawned is known to have ended, which a
-    /// remote store's lease must not be released without.
+    /// Whether every background task this [`Node`] ever spawned is known to have ended and the
+    /// node has not fail-stopped, which a remote store's lease must not be released without.
     ///
-    /// `true` only if the node never started, or if its last start failed or it was stopped with
-    /// every task joined. Once a task panicked or outlasted its timeout this stays `false`. It
+    /// `true` only if the node has not fail-stopped, no peer disconnect timed out, and either the
+    /// node never started or its last start failed or it was stopped with every task joined. Once
+    /// a task panicked or outlasted its timeout, or the node fail-stopped, this stays `false`. It
     /// does not cover API calls still in flight or writes already handed to the store.
     pub fn quiescent_for_lease_release(&self) -> bool {
-        self.run_state.is_quiescent(self.fail_stop.is_set())
+        !self.fail_stop.is_set()
+            && self.run_state.is_quiescent(false)
             && !self.connection_manager.disconnect_timed_out()
     }
 
@@ -3680,6 +3696,46 @@ impl Node {
         self.runtime.block_on(self.payment_store.get(payment_id))
     }
 
+    /// Returns whether `claim_id` for `payment_hash` is durably recorded as already claimed in the
+    /// payment store, matching the duplicate-claim check in the event handler.
+    pub fn is_claim_committed(
+        &self,
+        payment_hash: PaymentHash,
+        claim_id: PaymentId,
+    ) -> Result<bool, Error> {
+        self.runtime
+            .block_on(self.is_claim_committed_async(payment_hash, claim_id))
+    }
+
+    /// Async counterpart to [`Self::is_claim_committed`] that reads the payment store directly
+    /// without blocking a Tokio worker or blocking-pool thread.
+    pub async fn is_claim_committed_async(
+        &self,
+        payment_hash: PaymentHash,
+        claim_id: PaymentId,
+    ) -> Result<bool, Error> {
+        let stored = match self
+            .payment_store
+            .get_stored_classified(&claim_id)
+            .await
+            .map_err(DataStoreReadError::into_payment_error)?
+        {
+            Some(stored) => Some(stored),
+            None => {
+                let legacy_id = PaymentId(payment_hash.0);
+                if legacy_id == claim_id {
+                    None
+                } else {
+                    self.payment_store
+                        .get_stored_classified(&legacy_id)
+                        .await
+                        .map_err(DataStoreReadError::into_payment_error)?
+                }
+            }
+        };
+        Ok(stored.is_some_and(|s| event::is_already_claimed(&s, claim_id)))
+    }
+
     /// Retrieve the details of a specific payment and, for a failed outbound Lightning payment,
     /// why it failed, both from one read of its record.
     ///
@@ -5573,9 +5629,15 @@ pub(crate) mod fail_stop_tests {
 
         assert_eq!(node.start(), Err(Error::FailStopped));
         assert!(!node.quiescent_for_lease_release());
+        assert!(!node.run_state.is_quiescent(true));
         release.send(()).unwrap();
         stopped.recv_timeout(DEADLINE).unwrap();
-        assert!(node.quiescent_for_lease_release());
+        assert_eq!(
+            node.runtime.block_on(node.wait_fail_stop_done()),
+            FailStopWaitOutcome::Completed { quiescent: true }
+        );
+        assert!(node.run_state.is_quiescent(false));
+        assert!(!node.quiescent_for_lease_release());
     }
 
     #[test]
@@ -5587,9 +5649,15 @@ pub(crate) mod fail_stop_tests {
 
         fail_a_write(&node.fail_stop);
         assert!(!node.quiescent_for_lease_release());
+        assert!(!node.run_state.is_quiescent(true));
         release.send(()).unwrap();
         stopped.recv_timeout(DEADLINE).unwrap();
-        assert!(node.quiescent_for_lease_release());
+        assert_eq!(
+            node.runtime.block_on(node.wait_fail_stop_done()),
+            FailStopWaitOutcome::Completed { quiescent: true }
+        );
+        assert!(node.run_state.is_quiescent(false));
+        assert!(!node.quiescent_for_lease_release());
     }
 
     #[test]

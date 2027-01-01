@@ -10,6 +10,7 @@
 //! splices of the channel.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bitcoin::block::Header;
@@ -602,6 +603,9 @@ pub(crate) struct SpliceWatch {
     pending_confirm_ops: Mutex<Vec<ConfirmOp>>,
     // Held by one update at a time, across its events and writes. Taken before `state`.
     writer: tokio::sync::Mutex<Writer>,
+    // True whenever `live_persisted` is false or an unraised update remains; lets quiet-chain
+    // syncs retry persistence even when `pending_confirm_ops` is empty.
+    dirty: AtomicBool,
     kv_store: Arc<DynStore>,
     chain_source: Arc<ChainSource>,
     // Where status changes are raised. Unraised while unset.
@@ -665,6 +669,7 @@ impl SpliceWatch {
             state: Mutex::new(State { live, settled }),
             pending_confirm_ops: Mutex::new(Vec::new()),
             writer: tokio::sync::Mutex::new(Writer::new(live_persisted)),
+            dirty: AtomicBool::new(!live_persisted),
             kv_store,
             chain_source,
             event_queue,
@@ -696,7 +701,9 @@ impl SpliceWatch {
 
     /// Drains and applies any buffered [`Confirm`] callbacks under the writer lock.
     pub(crate) async fn apply_confirm_ops(&self) -> Result<(), io::Error> {
-        if self.pending_confirm_ops.lock().expect("lock").is_empty() {
+        if self.pending_confirm_ops.lock().expect("lock").is_empty()
+            && !self.dirty.load(Ordering::Acquire)
+        {
             return Ok(());
         }
         self.update_async(|_| {}).await
@@ -766,6 +773,7 @@ impl SpliceWatch {
         let mut writer = self.writer.lock().await;
         // Cleared before the state changes, so that a panic or cancellation leaves it clear.
         let live_persisted = std::mem::replace(&mut writer.live_persisted, false);
+        self.dirty.store(true, Ordering::Release);
         let (previous, live) = {
             let mut state = self.state.lock().expect("lock");
             let pending = std::mem::take(&mut *self.pending_confirm_ops.lock().expect("lock"));
@@ -829,6 +837,9 @@ impl SpliceWatch {
             .await?;
         }
         writer.live_persisted = true;
+        if writer.unraised.is_empty() {
+            self.dirty.store(false, Ordering::Release);
+        }
         Ok(())
     }
 

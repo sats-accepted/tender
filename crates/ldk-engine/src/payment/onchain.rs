@@ -380,8 +380,16 @@ impl OnchainPayment {
         &self,
         op_id: OnchainOperationId,
     ) -> Result<Option<PreparedOnchainTx>, Error> {
-        self.runtime
-            .block_on(self.wallet.prepared_onchain_tx(op_id))
+        self.runtime.block_on(self.prepared_onchain_tx_async(op_id))
+    }
+
+    /// Async counterpart to [`Self::prepared_onchain_tx`] that reads the KV store directly without
+    /// blocking a Tokio worker or blocking-pool thread.
+    pub async fn prepared_onchain_tx_async(
+        &self,
+        op_id: OnchainOperationId,
+    ) -> Result<Option<PreparedOnchainTx>, Error> {
+        self.wallet.prepared_onchain_tx(op_id).await
     }
 
     /// Ensures a prepared direct on-chain transaction is recorded in the wallet and payment

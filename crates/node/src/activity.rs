@@ -4644,6 +4644,7 @@ mod tests {
             amount_msat: 25_000,
             custom_records: Vec::new(),
             claim_id: None,
+            counterparty_skimmed_fee_msat: None,
         };
         let corrupt_id = ActivityId::LnReceive(PaymentId([99; 32]));
         let raw_bad = vec![9, 9, 9];
@@ -5063,6 +5064,7 @@ mod tests {
             amount_msat: 5_000,
             custom_records: Vec::new(),
             claim_id: None,
+            counterparty_skimmed_fee_msat: None,
         };
         let err = block_on(handle_node_event_with(
             &KvStore::in_memory(),
@@ -5091,6 +5093,7 @@ mod tests {
                     amount_msat: 5_000,
                     custom_records: Vec::new(),
                     claim_id: Some(claim_id),
+                    counterparty_skimmed_fee_msat: None,
                 };
                 handle_node_event_with(
                     &KvStore::in_memory(),

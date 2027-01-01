@@ -6,8 +6,10 @@
 // accordance with one or both of these licenses.
 
 use core::future::Future;
+use core::pin::Pin;
 use core::task::{Poll, Waker};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::fmt;
 use std::ops::Deref;
 use std::sync::{Arc, Mutex};
 
@@ -355,6 +357,12 @@ pub enum Event {
         ///
         /// This will be `None` for events queued before it was recorded.
         claim_id: Option<PaymentId>,
+        /// The fee, in milli-satoshis, withheld by the counterparty when opening a channel for
+        /// this payment.
+        ///
+        /// `Some(0)` when no fee was withheld on a live event; `None` only for legacy events
+        /// decoded without this field.
+        counterparty_skimmed_fee_msat: Option<u64>,
     },
     /// An inbound payment was failed back to the payer instead of being claimed.
     ///
@@ -632,6 +640,8 @@ impl_writeable_tlv_based_enum!(Event,
         (3, custom_records, optional_vec),
         // Fork-private: odd so older readers skip it, high so upstream will not take it.
         (1_000_001, claim_id, option),
+        // Fork-private: odd so older readers skip it, high so upstream will not take it.
+        (1_000_003, counterparty_skimmed_fee_msat, option),
     },
     (3, ChannelReady) => {
         (0, channel_id, required),
@@ -821,7 +831,99 @@ impl_writeable_tlv_based_enum!(PaymentReceiveFailureReason,
     },
 );
 
-fn is_already_claimed(stored: &StoredPaymentDetails, claim_id: PaymentId) -> bool {
+/// Whether an [`Event`] is delivered during pre-start reconciliation or live execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventDelivery {
+    /// Normal live delivery from `EventHandler`, `Wallet`, or `Reservations::roll_back`.
+    Live,
+    /// Pre-start repair or reconciliation inside [`crate::Node::start`].
+    PreStart,
+}
+
+/// Error returned by [`EventSink::on_event`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EventSinkError {
+    /// Permanent unrecoverable failure; the caller discards the failed event and continues.
+    Permanent(String),
+    /// Transient failure; the caller retains the event and retries later.
+    Transient(String),
+}
+
+impl fmt::Display for EventSinkError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Permanent(msg) => write!(f, "permanent event sink error: {msg}"),
+            Self::Transient(msg) => write!(f, "transient event sink error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for EventSinkError {}
+
+/// Type-erased post-commit handoff returned by [`EventSink::on_event`] and released synchronously
+/// once the engine commits its own durable state.
+#[must_use = "retain until engine commit succeeds, then call release()"]
+pub struct EventCommit(Option<Box<dyn FnOnce() + Send>>);
+
+impl fmt::Debug for EventCommit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EventCommit")
+            .field("has_action", &self.0.is_some())
+            .finish()
+    }
+}
+
+impl EventCommit {
+    /// Creates a no-op commit.
+    pub fn empty() -> Self {
+        Self(None)
+    }
+
+    /// Creates a commit carrying a synchronous post-commit handoff closure.
+    pub fn new(action: impl FnOnce() + Send + 'static) -> Self {
+        Self(Some(Box::new(action)))
+    }
+
+    /// Returns `true` when this commit carries no action.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+
+    /// Synchronously runs the post-commit handoff after the engine has committed and released its
+    /// locks.
+    pub fn release(mut self) {
+        if let Some(action) = self.0.take() {
+            action();
+        }
+    }
+}
+
+/// Direct consumer of [`Event`]s produced by [`crate::Node`].
+pub trait EventSink: Send + Sync + 'static {
+    /// Durably and idempotently records `event` before the engine commits its own state.
+    fn on_event<'a>(
+        &'a self,
+        event: &'a Event,
+        delivery: EventDelivery,
+    ) -> Pin<Box<dyn Future<Output = Result<EventCommit, EventSinkError>> + Send + 'a>>;
+
+    /// Coalesced synchronous wakeup from `SpliceWatch` after its writer lock is dropped.
+    fn on_splice_watch_changed(&self);
+}
+
+/// Decodes a legacy serialized event queue blob into its FIFO events.
+pub fn decode_legacy_event_queue(
+    bytes: &[u8],
+) -> Result<Vec<Event>, lightning::ln::msgs::DecodeError> {
+    let mut cursor = bytes;
+    let wrapper: EventQueueDeserWrapper = Readable::read(&mut cursor)?;
+    if !cursor.is_empty() {
+        return Err(lightning::ln::msgs::DecodeError::InvalidValue);
+    }
+    Ok(wrapper.0.into_iter().collect())
+}
+
+pub(crate) fn is_already_claimed(stored: &StoredPaymentDetails, claim_id: PaymentId) -> bool {
     stored.details.direction == PaymentDirection::Inbound
         && stored.emitted_claim_ids.contains(&claim_id)
 }
@@ -2700,6 +2802,23 @@ where
                     }
                 };
 
+                let counterparty_skimmed_fee_msat = existing
+                    .as_ref()
+                    .and_then(|stored| match &stored.details.kind {
+                        PaymentKind::Bolt11 {
+                            counterparty_skimmed_fee_msat,
+                            ..
+                        }
+                        | PaymentKind::Bolt12Offer {
+                            counterparty_skimmed_fee_msat,
+                            ..
+                        } => *counterparty_skimmed_fee_msat,
+                        PaymentKind::Bolt12Refund { .. }
+                        | PaymentKind::Onchain { .. }
+                        | PaymentKind::Spontaneous { .. } => None,
+                    })
+                    .unwrap_or(0);
+
                 let event = Event::PaymentReceived {
                     payment_id,
                     payment_hash,
@@ -2708,6 +2827,7 @@ where
                         .map(|cf| cf.custom_tlvs().into_iter().map(|tlv| tlv.into()).collect())
                         .unwrap_or_default(),
                     claim_id: Some(claim_id),
+                    counterparty_skimmed_fee_msat: Some(counterparty_skimmed_fee_msat),
                 };
                 let payment_store = &self.payment_store;
                 let logger = &self.logger;
@@ -7375,17 +7495,29 @@ pub(crate) mod tests {
 
     #[test]
     fn payment_received_round_trips_claim_id_and_decodes_legacy_as_none() {
-        let event = |claim_id| Event::PaymentReceived {
+        let event = |claim_id, counterparty_skimmed_fee_msat| Event::PaymentReceived {
             payment_id: PaymentId([0x01; 32]),
             payment_hash: PaymentHash([0x02; 32]),
             amount_msat: 1_000,
             custom_records: Vec::new(),
             claim_id,
+            counterparty_skimmed_fee_msat,
         };
-        for claim_id in [Some(PaymentId([0x03; 32])), None] {
-            let encoded = event(claim_id).encode();
-            assert_eq!(Event::read(&mut &encoded[..]).unwrap(), event(claim_id));
+        for (claim_id, skimmed_fee) in [
+            (Some(PaymentId([0x03; 32])), Some(1_500)),
+            (Some(PaymentId([0x03; 32])), Some(0)),
+            (Some(PaymentId([0x03; 32])), None),
+            (None, None),
+        ] {
+            let ev = event(claim_id, skimmed_fee);
+            let encoded = ev.encode();
+            assert_eq!(Event::read(&mut &encoded[..]).unwrap(), ev);
+            let mut queue = VecDeque::new();
+            queue.push_back(ev.clone());
+            let queue_bytes = EventQueueSerWrapper(&queue).encode();
+            assert_eq!(decode_legacy_event_queue(&queue_bytes).unwrap(), vec![ev]);
         }
+        assert!(decode_legacy_event_queue(&[0xff]).is_err());
     }
 
     #[test]
@@ -7476,6 +7608,7 @@ pub(crate) mod tests {
                 amount_msat,
                 custom_records: Vec::new(),
                 claim_id: Some(payment_id),
+                counterparty_skimmed_fee_msat: Some(0),
             }),
         );
         assert_eq!(
@@ -7530,6 +7663,7 @@ pub(crate) mod tests {
                 amount_msat: 40_000,
                 custom_records: Vec::new(),
                 claim_id: Some(b12_offer_id),
+                counterparty_skimmed_fee_msat: Some(0),
             }),
         );
         node.event_handled().unwrap();
@@ -7568,6 +7702,7 @@ pub(crate) mod tests {
                 amount_msat: 45_000,
                 custom_records: Vec::new(),
                 claim_id: Some(b12_refund_id),
+                counterparty_skimmed_fee_msat: Some(0),
             }),
         );
         node.event_handled().unwrap();
@@ -7600,6 +7735,7 @@ pub(crate) mod tests {
                 amount_msat: 50_000,
                 custom_records: Vec::new(),
                 claim_id: Some(spont_id),
+                counterparty_skimmed_fee_msat: Some(0),
             }),
         );
         node.event_handled().unwrap();
@@ -7649,6 +7785,7 @@ pub(crate) mod tests {
                 amount_msat: 30_000,
                 custom_records: Vec::new(),
                 claim_id: Some(keysend_claim_id),
+                counterparty_skimmed_fee_msat: Some(0),
             }),
         );
         node.event_handled().unwrap();
@@ -7709,6 +7846,7 @@ pub(crate) mod tests {
             amount_msat,
             custom_records: Vec::new(),
             claim_id: Some(payment_id),
+            counterparty_skimmed_fee_msat: Some(0),
         };
 
         let (upgraded, upgraded_handler) = node_and_event_handler_with_store(store.clone());
@@ -7818,6 +7956,7 @@ pub(crate) mod tests {
             amount_msat,
             custom_records: Vec::new(),
             claim_id: Some(payment_id),
+            counterparty_skimmed_fee_msat: Some(0),
         };
 
         // (a) Unacked replays leave 1 copy in memory and on disk.
@@ -7949,6 +8088,7 @@ pub(crate) mod tests {
             amount_msat,
             custom_records: Vec::new(),
             claim_id: Some(legacy_claim_id),
+            counterparty_skimmed_fee_msat: Some(0),
         };
 
         store.fail_payment_writes.store(true, Ordering::SeqCst);
@@ -8021,6 +8161,7 @@ pub(crate) mod tests {
             amount_msat,
             custom_records: Vec::new(),
             claim_id: Some(payment_id),
+            counterparty_skimmed_fee_msat: Some(0),
         };
 
         store
@@ -8066,6 +8207,7 @@ pub(crate) mod tests {
             amount_msat,
             custom_records: Vec::new(),
             claim_id: Some(miss_id),
+            counterparty_skimmed_fee_msat: Some(0),
         };
         store
             .fail_payment_writes_after_commit
@@ -8132,6 +8274,7 @@ pub(crate) mod tests {
             amount_msat,
             custom_records: Vec::new(),
             claim_id: Some(evict_id),
+            counterparty_skimmed_fee_msat: Some(0),
         };
         store
             .fail_payment_writes_after_commit
@@ -8202,6 +8345,7 @@ pub(crate) mod tests {
             amount_msat,
             custom_records: Vec::new(),
             claim_id: Some(crash_id),
+            counterparty_skimmed_fee_msat: Some(0),
         };
 
         store
@@ -8325,6 +8469,7 @@ pub(crate) mod tests {
                             amount_msat,
                             custom_records: Vec::new(),
                             claim_id: Some(claim_id),
+                            counterparty_skimmed_fee_msat: Some(0),
                         };
 
                         match (target, fault) {
@@ -8441,6 +8586,7 @@ pub(crate) mod tests {
             amount_msat,
             custom_records: Vec::new(),
             claim_id: Some(payment_id),
+            counterparty_skimmed_fee_msat: Some(0),
         };
         node.runtime
             .block_on(handler.handle_event(ev.clone()))
@@ -8514,6 +8660,7 @@ pub(crate) mod tests {
                 amount_msat,
                 custom_records: Vec::new(),
                 claim_id: Some(legacy_id),
+                counterparty_skimmed_fee_msat: Some(0),
             }),
         );
         node.event_handled().unwrap();
@@ -8568,6 +8715,7 @@ pub(crate) mod tests {
                 amount_msat,
                 custom_records: Vec::new(),
                 claim_id: Some(first_claim_id),
+                counterparty_skimmed_fee_msat: Some(0),
             }),
         );
         node.event_handled().unwrap();
@@ -8579,6 +8727,7 @@ pub(crate) mod tests {
                 amount_msat,
                 custom_records: Vec::new(),
                 claim_id: Some(second_claim_id),
+                counterparty_skimmed_fee_msat: Some(0),
             }),
         );
         node.event_handled().unwrap();
@@ -8590,6 +8739,7 @@ pub(crate) mod tests {
                 amount_msat: third_amount_msat,
                 custom_records: Vec::new(),
                 claim_id: Some(third_claim_id),
+                counterparty_skimmed_fee_msat: Some(0),
             }),
         );
         node.event_handled().unwrap();
@@ -8668,6 +8818,7 @@ pub(crate) mod tests {
                 amount_msat,
                 custom_records: Vec::new(),
                 claim_id: Some(pending_claim_id),
+                counterparty_skimmed_fee_msat: Some(0),
             }),
         );
         restarted.event_handled().unwrap();
@@ -8685,6 +8836,7 @@ pub(crate) mod tests {
             amount_msat,
             custom_records: Vec::new(),
             claim_id,
+            counterparty_skimmed_fee_msat: Some(0),
         };
         let commit = |claim_id: PaymentId| {
             restarted2
@@ -8735,6 +8887,7 @@ pub(crate) mod tests {
             amount_msat,
             custom_records: Vec::new(),
             claim_id: Some(payment_id),
+            counterparty_skimmed_fee_msat: Some(0),
         };
 
         let entered = Arc::new(tokio::sync::Notify::new());

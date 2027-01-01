@@ -1680,6 +1680,7 @@ mod tests {
                 amount_msat: 50_000_000,
                 custom_records: Vec::new(),
                 claim_id: None,
+                counterparty_skimmed_fee_msat: None,
             },
             Event::PaymentFailed {
                 payment_id: PaymentId([3; 32]),
@@ -2696,6 +2697,7 @@ mod tests {
             amount_msat: 5_000,
             custom_records: Vec::new(),
             claim_id: None,
+            counterparty_skimmed_fee_msat: None,
         };
 
         let replay_acked = std::cell::Cell::new(false);

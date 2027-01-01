@@ -179,6 +179,8 @@ pub enum Error {
     ChannelCloseUnresolved,
     /// A runtime task failed unexpectedly, leaving the node unable to proceed.
     RuntimeSetupFailed,
+    /// An argument or lifecycle precondition was invalid for the requested operation.
+    InvalidInput,
 }
 
 impl fmt::Display for Error {
@@ -216,6 +218,7 @@ impl fmt::Display for Error {
             Self::RuntimeSetupFailed => {
                 write!(f, "A runtime task failed unexpectedly.")
             }
+            Self::InvalidInput => write!(f, "Invalid input or precondition."),
             Self::OnchainTxCreationFailed => {
                 write!(f, "On-chain transaction could not be created.")
             }

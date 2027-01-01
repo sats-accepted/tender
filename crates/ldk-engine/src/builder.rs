@@ -2073,6 +2073,8 @@ fn build_with_store_internal(
     let (background_processor_stop_sender, _) = tokio::sync::watch::channel(());
     let is_running = Arc::new(RwLock::new(false));
     let run_state = Arc::new(RunStateCell::new());
+    let event_sink: Arc<std::sync::OnceLock<Arc<dyn crate::EventSink>>> =
+        Arc::new(std::sync::OnceLock::new());
 
     let pathfinding_scores_sync_url = pathfinding_scores_sync_config.map(|c| c.url.clone());
 
@@ -2092,6 +2094,9 @@ fn build_with_store_internal(
         _leak_checker
             .0
             .push(Arc::downgrade(&wallet) as Weak<dyn Any + Send + Sync>);
+        _leak_checker
+            .0
+            .push(Arc::downgrade(&event_sink) as Weak<dyn Any + Send + Sync>);
     }
 
     runtime.block_on(inbound_payment_hash_index.backfill_if_needed(&payment_store))?;
@@ -2151,6 +2156,7 @@ fn build_with_store_internal(
         tx_broadcaster,
         fee_estimator,
         event_queue,
+        event_sink,
         channel_manager,
         chain_monitor,
         output_sweeper,

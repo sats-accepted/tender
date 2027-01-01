@@ -2698,6 +2698,7 @@ pub(crate) mod tests {
                 amount_msat: 1_000,
                 custom_records: Vec::new(),
                 claim_id: None,
+                counterparty_skimmed_fee_msat: None,
             },
             Event::SpliceDiscarded {
                 channel_id,

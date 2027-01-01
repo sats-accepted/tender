@@ -177,6 +177,8 @@ pub enum Error {
     /// No channel is open while a closed one still has an unresolved balance, so no new on-chain
     /// send or fee bump is prepared.
     ChannelCloseUnresolved,
+    /// A runtime task failed unexpectedly, leaving the node unable to proceed.
+    RuntimeSetupFailed,
 }
 
 impl fmt::Display for Error {
@@ -210,6 +212,9 @@ impl fmt::Display for Error {
             }
             Self::ChannelCloseUnresolved => {
                 write!(f, "A channel close has not resolved yet.")
+            }
+            Self::RuntimeSetupFailed => {
+                write!(f, "A runtime task failed unexpectedly.")
             }
             Self::OnchainTxCreationFailed => {
                 write!(f, "On-chain transaction could not be created.")

@@ -172,7 +172,8 @@ pub use tender_ldk_engine::lightning_types::payment::PaymentHash;
 pub use tender_ldk_engine::logger::LogLevel;
 pub use tender_ldk_engine::{
     BuildError, ChainQuery, CloseChannelError, FailStop, FailStopCause, FailStopOperation,
-    FailStopRecord, GraphSyncBoundError, NodeError, RgsSyncStatus, bip39, bitcoin, io,
+    FailStopRecord, FailStopWaitOutcome, GraphSyncBoundError, NodeError, RgsSyncStatus, bip39,
+    bitcoin, io,
 };
 use tender_ldk_engine::{Builder, ChannelDetails, CloseBumpConfig, Node};
 use tokio::runtime::{Handle, RuntimeFlavor};
@@ -287,13 +288,27 @@ pub enum StopError {
         unhandled: Option<Arc<Unhandled>>,
         waited: Duration,
     },
-    /// The node stopped, but the event loop had ended on an error.
+    /// The node stopped cleanly, but the event loop had ended on an error.
     #[error("the event loop ended on an error")]
     Events(#[source] Arc<Unhandled>),
     #[error("stopping the node{}", loop_ended_on(unhandled.as_deref()))]
     Node {
+        /// Whether the node's own background tasks all joined cleanly (for fail-stop, whether the
+        /// fail-stop task completed with every node task joined). Separate from runtime safety for
+        /// unrelated host tasks, and fail-stop never releases a VSS lease.
+        quiescent: bool,
         #[source]
         source: NodeError,
+        /// The error the event loop ended on, `None` if it stopped as told.
+        unhandled: Option<Arc<Unhandled>>,
+    },
+    /// The node stopped and detached writes drained, but at least one of the node's background
+    /// tasks panicked or outlasted its shutdown timeout.
+    #[error(
+        "the node stopped, but its background tasks did not all finish cleanly{}",
+        loop_ended_on(unhandled.as_deref())
+    )]
+    NotQuiescent {
         /// The error the event loop ended on, `None` if it stopped as told.
         unhandled: Option<Arc<Unhandled>>,
     },
@@ -318,34 +333,58 @@ fn loop_ended_on(unhandled: Option<&Unhandled>) -> String {
 }
 
 impl StopError {
-    /// What a stop came to, from [`stop_then_drain`] and the error the event loop ended on.
-    fn of(stopped: Stopped, unhandled: Option<Arc<Unhandled>>) -> Result<(), Self> {
+    /// Whether the node's background tasks are known to have all ended cleanly without timing out
+    /// or panicking.
+    ///
+    /// On a fail-stop (`StopError::Node { source: NodeError::NotRunning, .. }`), `true` means the
+    /// fail-stop task finished with every node task joined so dropping the runtime will not race
+    /// its timers. It does not cover unrelated tasks spawned by the host, and fail-stop never
+    /// releases a VSS lease.
+    pub fn is_quiescent(&self) -> bool {
+        match self {
+            Self::DetachedTasksTimedOut { .. }
+            | Self::NotQuiescent { .. }
+            | Self::Shutdown { .. } => false,
+            Self::Events(_) => true,
+            Self::Node { quiescent, .. } => *quiescent,
+        }
+    }
+
+    /// What a stop came to, from [`Wallet::shut_down`] and the error the event loop ended on.
+    fn of(
+        stopped: Result<StopOutcome, JoinError>,
+        unhandled: Option<Arc<Unhandled>>,
+    ) -> Result<(), Self> {
         match (stopped, unhandled) {
             (Err(source), unhandled) => Err(Self::Shutdown { source, unhandled }),
-            (Ok(Err(source)), unhandled) => Err(Self::Node { source, unhandled }),
-            (Ok(Ok(Err(remaining))), unhandled) => Err(Self::DetachedTasksTimedOut {
-                remaining,
+            (Ok(StopOutcome::NodeFailed { quiescent, source }), unhandled) => Err(Self::Node {
+                quiescent,
+                source,
                 unhandled,
-                waited: DETACHED_STOP_WAIT,
             }),
-            (Ok(Ok(Ok(()))), None) => Ok(()),
-            (Ok(Ok(Ok(()))), Some(unhandled)) => Err(Self::Events(unhandled)),
+            (Ok(StopOutcome::DetachedTimedOut { remaining }), unhandled) => {
+                Err(Self::DetachedTasksTimedOut {
+                    remaining,
+                    unhandled,
+                    waited: DETACHED_STOP_WAIT,
+                })
+            }
+            (Ok(StopOutcome::Drained { quiescent: false }), unhandled) => {
+                Err(Self::NotQuiescent { unhandled })
+            }
+            (Ok(StopOutcome::Drained { quiescent: true }), None) => Ok(()),
+            (Ok(StopOutcome::Drained { quiescent: true }), Some(unhandled)) => {
+                Err(Self::Events(unhandled))
+            }
         }
     }
 }
 
-/// The runtime's, then the node's stop, then how many write tasks outlasted the wait for them.
-type Stopped = Result<Result<Result<(), usize>, NodeError>, JoinError>;
-
-/// Waits for `detached` only after a node stop that succeeded: a fail-stopped node answers at once.
-async fn stop_then_drain(
-    stop: impl Future<Output = Result<Result<(), NodeError>, JoinError>>,
-    detached: DetachedTasks,
-) -> Stopped {
-    Ok(match stop.await? {
-        Err(source) => Err(source),
-        Ok(()) => Ok(detached.wait_idle_within(DETACHED_STOP_WAIT).await),
-    })
+/// Outcome of stopping the node and draining detached wallet write tasks.
+enum StopOutcome {
+    DetachedTimedOut { remaining: usize },
+    Drained { quiescent: bool },
+    NodeFailed { quiescent: bool, source: NodeError },
 }
 
 /// The network as LDK Node and `bitcoin` name it, such as for a `VssStoreBuilder`.
@@ -1325,10 +1364,9 @@ impl Wallet {
 
     /// Ends the event loop, stops the node, then waits for the write tasks, on the runtime: once
     /// begun, it completes whether or not anyone waits for it. `None` once begun before.
-    fn shut_down(&mut self) -> Option<JoinHandle<Stopped>> {
+    fn shut_down(&mut self) -> Option<JoinHandle<StopOutcome>> {
         let loop_ended = self.events.end()?;
         let node = Arc::clone(&self.node);
-        let runtime = self.runtime.clone();
         let detached = self.detached.clone();
         let index_scan = self.index_scan.clone();
         #[cfg(feature = "storage-vss")]
@@ -1336,17 +1374,64 @@ impl Wallet {
         Some(self.runtime.spawn(async move {
             loop_ended.await;
             index_scan.cancel_and_wait().await;
-            let stopping = Arc::clone(&node);
-            let stop =
-                joined(runtime.spawn_blocking(move || stopping.stop_with_quiescence().map(drop)));
-            let stopped = stop_then_drain(stop, detached).await;
+            let stop_res = node.stop_async().await;
+            let outcome = if node.fail_stop().is_some() {
+                let waited = node.wait_fail_stop_done().await;
+                let quiescent =
+                    matches!(waited, FailStopWaitOutcome::Completed { quiescent: true });
+                StopOutcome::NodeFailed {
+                    quiescent,
+                    source: NodeError::NotRunning,
+                }
+            } else {
+                match stop_res {
+                    Err(source) => StopOutcome::NodeFailed {
+                        quiescent: node.quiescent_for_lease_release(),
+                        source,
+                    },
+                    Ok(quiescent) => tokio::select! {
+                        biased;
+                        waited = node.wait_fail_stop_done() => {
+                            let quiescent = matches!(
+                                waited,
+                                FailStopWaitOutcome::Completed { quiescent: true }
+                            );
+                            StopOutcome::NodeFailed {
+                                quiescent,
+                                source: NodeError::NotRunning,
+                            }
+                        }
+                        drained = detached.wait_idle_within(DETACHED_STOP_WAIT) => {
+                            if node.fail_stop().is_some() {
+                                let waited = node.wait_fail_stop_done().await;
+                                let quiescent = matches!(
+                                    waited,
+                                    FailStopWaitOutcome::Completed { quiescent: true }
+                                );
+                                StopOutcome::NodeFailed {
+                                    quiescent,
+                                    source: NodeError::NotRunning,
+                                }
+                            } else {
+                                match drained {
+                                    Ok(()) => StopOutcome::Drained { quiescent },
+                                    Err(remaining) => StopOutcome::DetachedTimedOut { remaining },
+                                }
+                            }
+                        }
+                    },
+                }
+            };
             #[cfg(feature = "storage-vss")]
             if let Some(store) = vss {
-                // A drain that was skipped or ran out leaves writes that may still be made.
-                let drained = matches!(stopped, Ok(Ok(Ok(()))));
-                vss::release(&store, node.quiescent_for_lease_release() && drained).await;
+                if node.fail_stop().is_some() {
+                    log::warn!("the VSS lease stays held: the node fail-stopped");
+                } else {
+                    let release_ok = matches!(outcome, StopOutcome::Drained { quiescent: true });
+                    vss::release(&store, release_ok).await;
+                }
             }
-            stopped
+            outcome
         }))
     }
 
@@ -1357,30 +1442,36 @@ impl Wallet {
         self.vss.as_ref().and_then(VssStore::lease_lost)
     }
 
-    /// Ends the event loop, and waits until it has, then stops the node, then waits up to 10 s for
-    /// the writes that calls already made left running: a receive's buy and record, a send or bump
-    /// on chain, a recovery sweep, and the removal of an earlier send's failure. When started on a
-    /// local data dir, that directory stays locked until the process ends.
+    /// Ends the event loop, cancels the activity index scan (up to 2 s), runs the node's async
+    /// stop sequence (up to 5 s for cancellable tasks, 5 s per background task, 30 s for the
+    /// background processor, and 30 s for persister tasks), and on a healthy stop waits up to
+    /// 10 s for the writes that calls already made left running: a receive's buy and record, a
+    /// send or bump on chain, a recovery sweep, and the removal of an earlier send's failure. When
+    /// started on a local data dir, that directory stays locked until the process ends.
     ///
-    /// Once the node has fail-stopped it answers [`StopError::Node`] with `NotRunning` without
-    /// waiting: the node's own stop runs on, detached, and nothing reports when it ends, so a
-    /// host has no signal that the old node's work is done before it builds on the same store.
+    /// Once the node has fail-stopped (before `stop`, during the node's stop sequence, or during
+    /// the detached-write drain), this skips any remaining detached-write wait and lease release,
+    /// awaits the node's fail-stop task to completion (provided the host's fail-stop handler
+    /// returns without blocking), and returns [`StopError::Node`] with `NotRunning`. Inspect
+    /// [`StopError::is_quiescent`] to distinguish a quiescent fail-stop completion from a timed-out
+    /// or aborted one; node quiescence is separate from any unrelated tasks the host spawned on
+    /// the same runtime.
     ///
     /// A wallet started with [`Self::start_with_vss`] then releases its lease, only if the node
-    /// stopped with every task joined and those writes ended. Otherwise, or if the release fails,
-    /// the lease stays held and the failure is logged.
+    /// stopped without fail-stopping, with every task joined, and those writes ended. Otherwise,
+    /// or if the release fails, the lease stays held and the failure is logged.
     ///
     /// # Errors
     ///
     /// The event loop ended on an error, before or while it was told to stop; LDK Node fails to
-    /// stop or has fail-stopped; those writes outlast the wait; or the runtime shuts down first.
-    /// Each failure of the node's stop, a fail-stop's included, and of the wait also carries how
-    /// the loop ended.
+    /// stop, has fail-stopped, or stopped unquiescently; those writes outlast the wait; or the
+    /// runtime shuts down first. Each failure of the node's stop, a fail-stop's included, and of
+    /// the wait also carries how the loop ended.
     pub async fn stop(mut self) -> Result<(), StopError> {
         let Some(shutting_down) = self.shut_down() else {
             return Ok(());
         };
-        let stopped = joined(shutting_down).await.and_then(|stopped| stopped);
+        let stopped = joined(shutting_down).await;
         StopError::of(stopped, self.events.unhandled())
     }
 }
@@ -3053,7 +3144,92 @@ mod tests {
             assert!(
                 matches!(
                     stopped,
-                    Err(StopError::Node { source: NodeError::NotRunning, unhandled: None })
+                    Err(StopError::Node {
+                        quiescent: true,
+                        source: NodeError::NotRunning,
+                        unhandled: None,
+                    })
+                ),
+                "{stopped:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn a_mid_drain_fail_stop_skips_remaining_detached_wait() {
+        use tender_ldk_engine::bitcoin::secp256k1::{Secp256k1, SecretKey};
+        use tender_ldk_engine::lightning_invoice::InvoiceBuilder;
+        use tender_ldk_engine::lightning_types::payment::PaymentSecret;
+
+        let esplora = StubEsplora::start();
+        let settings = offline(&esplora);
+        let memory = Arc::new(Memory::default());
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let secp = Secp256k1::new();
+        let key = SecretKey::from_slice(&[0x44; 32]).unwrap();
+        let hash = PaymentHash([14; 32]);
+        let invoice = InvoiceBuilder::new(Currency::Regtest)
+            .description("mid-drain".to_string())
+            .payment_hash(hash)
+            .payment_secret(PaymentSecret([15; 32]))
+            .duration_since_epoch(now)
+            .min_final_cltv_expiry_delta(144)
+            .amount_milli_satoshis(1_000_000)
+            .build_signed(|digest| secp.sign_ecdsa_recoverable(digest, &key))
+            .unwrap();
+        let payment_id = PaymentId(hash.0);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+        runtime.block_on(async move {
+            let wallet = Wallet::start_with_store(
+                &settings,
+                vector(),
+                PaginatedKVStoreSyncWrapper(Arc::clone(&memory)),
+                handle.clone(),
+                |_: &FailStop| {},
+            )
+            .await
+            .unwrap();
+            let sent = wallet
+                .blocking(move |node| node.bolt11_payment().send(&invoice, None))
+                .await
+                .unwrap();
+            assert!(matches!(sent, Err(NodeError::RouteNotFound)), "{sent:?}");
+
+            let stuck = wallet
+                .detached
+                .spawn_tracked(&wallet.runtime, std::future::pending::<()>());
+            let node = Arc::clone(&wallet.node);
+            let fail_memory = Arc::clone(&memory);
+            let trip_runtime = handle.clone();
+            drop(wallet.detached.spawn_tracked(&wallet.runtime, async move {
+                while node.status().is_running || !node.quiescent_for_lease_release() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                *fail_memory.1.lock().unwrap() = Some(("outbound_tombstones", 0));
+                let removed = trip_runtime
+                    .spawn_blocking(move || node.remove_payment(&payment_id))
+                    .await
+                    .unwrap();
+                assert_eq!(removed, Err(NodeError::PersistenceFailed));
+            }));
+
+            let stopped = tokio::time::timeout(DETACHED_STOP_WAIT / 2, wallet.stop())
+                .await
+                .expect("mid-drain fail-stop waited for the stalled detached task");
+            stuck.abort();
+            assert!(
+                matches!(
+                    stopped,
+                    Err(StopError::Node {
+                        quiescent: true,
+                        source: NodeError::NotRunning,
+                        unhandled: None,
+                    })
                 ),
                 "{stopped:?}"
             );
@@ -3558,26 +3734,62 @@ mod tests {
     fn a_stop_reports_the_loop_error_alone_once_the_node_stopped() {
         let unhandled = Arc::new(Unhandled::LoopDropped);
         assert!(matches!(
-            StopError::of(Ok(Ok(Ok(()))), Some(Arc::clone(&unhandled))),
+            StopError::of(
+                Ok(StopOutcome::Drained { quiescent: true }),
+                Some(Arc::clone(&unhandled)),
+            ),
             Err(StopError::Events(events)) if Arc::ptr_eq(&events, &unhandled)
         ));
-        assert!(StopError::of(Ok(Ok(Ok(()))), None).is_ok());
+        assert!(StopError::of(Ok(StopOutcome::Drained { quiescent: true }), None).is_ok());
+        let unquiescent = StopError::of(
+            Ok(StopOutcome::Drained { quiescent: false }),
+            Some(Arc::clone(&unhandled)),
+        )
+        .unwrap_err();
+        assert!(!unquiescent.is_quiescent());
+        assert!(matches!(
+            unquiescent,
+            StopError::NotQuiescent { unhandled: Some(events) }
+                if Arc::ptr_eq(&events, &unhandled)
+        ));
     }
 
     #[test]
     fn a_failed_node_stop_carries_how_the_loop_ended() {
         let unhandled = Arc::new(Unhandled::LoopDropped);
-        assert!(matches!(
-            StopError::of(Ok(Err(NodeError::NotRunning)), Some(Arc::clone(&unhandled))),
-            Err(StopError::Node { source: NodeError::NotRunning, unhandled: Some(events) })
-                if Arc::ptr_eq(&events, &unhandled)
-        ));
-        assert!(matches!(
-            StopError::of(Ok(Err(NodeError::NotRunning)), None),
-            Err(StopError::Node {
+        let with_events = StopError::of(
+            Ok(StopOutcome::NodeFailed {
+                quiescent: true,
                 source: NodeError::NotRunning,
-                unhandled: None
-            })
+            }),
+            Some(Arc::clone(&unhandled)),
+        )
+        .unwrap_err();
+        assert!(with_events.is_quiescent());
+        assert!(matches!(
+            with_events,
+            StopError::Node {
+                quiescent: true,
+                source: NodeError::NotRunning,
+                unhandled: Some(events),
+            } if Arc::ptr_eq(&events, &unhandled)
+        ));
+        let unquiescent = StopError::of(
+            Ok(StopOutcome::NodeFailed {
+                quiescent: false,
+                source: NodeError::NotRunning,
+            }),
+            None,
+        )
+        .unwrap_err();
+        assert!(!unquiescent.is_quiescent());
+        assert!(matches!(
+            unquiescent,
+            StopError::Node {
+                quiescent: false,
+                source: NodeError::NotRunning,
+                unhandled: None,
+            }
         ));
         assert!(matches!(
             StopError::of(Err(cancelled()), Some(Arc::clone(&unhandled))),
@@ -3596,10 +3808,14 @@ mod tests {
     #[test]
     fn a_stop_whose_write_tasks_outlast_the_wait_counts_them_and_keeps_the_loop_error() {
         let unhandled = event_unhandled();
-        let stopped = StopError::of(Ok(Ok(Err(2))), Some(Arc::clone(&unhandled)));
+        let stopped = StopError::of(
+            Ok(StopOutcome::DetachedTimedOut { remaining: 2 }),
+            Some(Arc::clone(&unhandled)),
+        );
         let Err(error) = stopped else {
             panic!("{stopped:?}");
         };
+        assert!(!error.is_quiescent());
         assert!(
             matches!(
                 &error,
@@ -3625,8 +3841,10 @@ mod tests {
 
     #[test]
     fn a_loop_error_alone_is_reported_with_its_causes() {
+        let error = StopError::Events(event_unhandled());
+        assert!(error.is_quiescent());
         assert_eq!(
-            report::causes(&StopError::Events(event_unhandled())),
+            report::causes(&error),
             format!(
                 "the event loop ended on an error: marking an event of the node's handled: {}",
                 NodeError::PersistenceFailed
@@ -3638,6 +3856,7 @@ mod tests {
     fn a_failed_node_stop_is_reported_with_the_causes_of_both_errors() {
         let failed = |unhandled| {
             report::causes(&StopError::Node {
+                quiescent: false,
                 source: NodeError::NotRunning,
                 unhandled,
             })

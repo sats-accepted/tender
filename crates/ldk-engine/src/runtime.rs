@@ -35,6 +35,8 @@ pub(crate) struct Runtime {
     logger: Arc<Logger>,
     #[cfg(test)]
     pub(crate) cancellation_begun: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    #[cfg(test)]
+    pub(crate) persister_shutdown_timeout: Mutex<Option<Duration>>,
 }
 
 struct CancellableBackgroundTasks {
@@ -82,7 +84,7 @@ impl Runtime {
                 #[cfg(tokio_unstable)]
                 runtime_builder.enable_eager_driver_handoff();
                 let rt = runtime_builder.build()?;
-                RuntimeMode::Owned(rt)
+                RuntimeMode::Owned(Some(rt))
             }
         };
         let background_tasks = Mutex::new(JoinSet::new());
@@ -100,6 +102,8 @@ impl Runtime {
             logger,
             #[cfg(test)]
             cancellation_begun: Mutex::new(None),
+            #[cfg(test)]
+            persister_shutdown_timeout: Mutex::new(None),
         })
     }
 
@@ -120,6 +124,8 @@ impl Runtime {
             logger,
             #[cfg(test)]
             cancellation_begun: Mutex::new(None),
+            #[cfg(test)]
+            persister_shutdown_timeout: Mutex::new(None),
         }
     }
 
@@ -168,7 +174,7 @@ impl Runtime {
         );
     }
 
-    fn spawn_persister_task<F>(&self, future: F)
+    pub(crate) fn spawn_persister_task<F>(&self, future: F)
     where
         F: Future<Output = ()> + Send + 'static,
     {
@@ -224,13 +230,26 @@ impl Runtime {
     /// Cancels all cancellable background tasks and waits for them to end.
     ///
     /// Returns `false` if one of them outlasted the timeout, in which case it may still be running.
+    #[cfg(test)]
     pub fn abort_cancellable_background_tasks(&self) -> bool {
         self.abort_cancellable_background_tasks_within(Duration::from_secs(
             BACKGROUND_TASK_SHUTDOWN_TIMEOUT_SECS,
         ))
     }
 
+    pub async fn abort_cancellable_background_tasks_async(&self) -> bool {
+        self.abort_cancellable_background_tasks_within_async(Duration::from_secs(
+            BACKGROUND_TASK_SHUTDOWN_TIMEOUT_SECS,
+        ))
+        .await
+    }
+
+    #[cfg(test)]
     fn abort_cancellable_background_tasks_within(&self, timeout: Duration) -> bool {
+        self.block_on(self.abort_cancellable_background_tasks_within_async(timeout))
+    }
+
+    async fn abort_cancellable_background_tasks_within_async(&self, timeout: Duration) -> bool {
         let tasks = {
             let cancellable_background_tasks =
                 self.cancellable_background_tasks.lock().expect("lock");
@@ -239,10 +258,13 @@ impl Runtime {
             cancellable_background_tasks.tasks.clone()
         };
         #[cfg(test)]
-        if let Some(begun) = self.cancellation_begun.lock().expect("lock").take() {
-            let _ = begun.send(());
+        {
+            let begun = self.cancellation_begun.lock().expect("lock").take();
+            if let Some(begun) = begun {
+                let _ = begun.send(());
+            }
         }
-        match self.block_on(async { tokio::time::timeout(timeout, tasks.wait()).await }) {
+        match tokio::time::timeout(timeout, tasks.wait()).await {
             Ok(()) => true,
             Err(e) => {
                 log_error!(
@@ -262,35 +284,38 @@ impl Runtime {
     ///
     /// Note this may find no tasks at all, as it's also reached when winding down a startup that
     /// failed before spawning any.
+    #[cfg(test)]
     pub fn wait_on_background_tasks(&self) -> bool {
+        self.block_on(self.wait_on_background_tasks_async())
+    }
+
+    pub async fn wait_on_background_tasks_async(&self) -> bool {
         let mut tasks = core::mem::take(&mut *self.background_tasks.lock().expect("lock"));
-        let joined = self.block_on(async {
-            loop {
-                let timeout_fut = tokio::time::timeout(
-                    Duration::from_secs(BACKGROUND_TASK_SHUTDOWN_TIMEOUT_SECS),
-                    tasks.join_next_with_id(),
-                );
-                match timeout_fut.await {
-                    Ok(Some(Ok((id, _)))) => {
-                        log_trace!(self.logger, "Stopped background task with id {}", id);
-                    }
-                    Ok(Some(Err(e))) => {
-                        tasks.abort_all();
-                        log_error!(self.logger, "Stopping background task failed: {}", e);
-                        break false;
-                    }
-                    Ok(None) => {
-                        log_debug!(self.logger, "Stopped all background tasks");
-                        break true;
-                    }
-                    Err(e) => {
-                        tasks.abort_all();
-                        log_error!(self.logger, "Stopping background task timed out: {}", e);
-                        break false;
-                    }
+        let joined = loop {
+            let timeout_fut = tokio::time::timeout(
+                Duration::from_secs(BACKGROUND_TASK_SHUTDOWN_TIMEOUT_SECS),
+                tasks.join_next_with_id(),
+            );
+            match timeout_fut.await {
+                Ok(Some(Ok((id, _)))) => {
+                    log_trace!(self.logger, "Stopped background task with id {}", id);
+                }
+                Ok(Some(Err(e))) => {
+                    tasks.abort_all();
+                    log_error!(self.logger, "Stopping background task failed: {}", e);
+                    break false;
+                }
+                Ok(None) => {
+                    log_debug!(self.logger, "Stopped all background tasks");
+                    break true;
+                }
+                Err(e) => {
+                    tasks.abort_all();
+                    log_error!(self.logger, "Stopping background task timed out: {}", e);
+                    break false;
                 }
             }
-        });
+        };
         let cancellable_task_panicked = self.cancellable_task_panicked.load(Ordering::Acquire);
         if cancellable_task_panicked {
             log_error!(self.logger, "A cancellable background task panicked.");
@@ -304,22 +329,30 @@ impl Runtime {
     ///
     /// Note this may find no task at all, as it's also reached when winding down a startup that
     /// failed before spawning it.
+    #[cfg(test)]
     pub fn wait_on_background_processor_task(&self) -> bool {
         self.wait_on_background_processor_task_within(Duration::from_secs(
             LDK_EVENT_HANDLER_SHUTDOWN_TIMEOUT_SECS,
         ))
     }
 
+    pub async fn wait_on_background_processor_task_async(&self) -> bool {
+        self.wait_on_background_processor_task_within_async(Duration::from_secs(
+            LDK_EVENT_HANDLER_SHUTDOWN_TIMEOUT_SECS,
+        ))
+        .await
+    }
+
+    #[cfg(test)]
     fn wait_on_background_processor_task_within(&self, timeout: Duration) -> bool {
-        if let Some(background_processor_task) =
-            self.background_processor_task.lock().expect("lock").take()
-        {
+        self.block_on(self.wait_on_background_processor_task_within_async(timeout))
+    }
+
+    async fn wait_on_background_processor_task_within_async(&self, timeout: Duration) -> bool {
+        let background_processor_task = self.background_processor_task.lock().expect("lock").take();
+        if let Some(background_processor_task) = background_processor_task {
             let abort_handle = background_processor_task.abort_handle();
-            // Since it seems to make a difference to `tokio` (see
-            // https://docs.rs/tokio/latest/tokio/time/fn.timeout.html#panics) we make sure the futures
-            // are always put in an `async` / `.await` closure.
-            let timeout_res = self
-                .block_on(async { tokio::time::timeout(timeout, background_processor_task).await });
+            let timeout_res = tokio::time::timeout(timeout, background_processor_task).await;
 
             match timeout_res {
                 Ok(Ok(())) => {
@@ -349,17 +382,33 @@ impl Runtime {
     ///
     /// Returns `false` if one of them outlasted the timeout, in which case it is still running, or
     /// if any has ever panicked.
+    #[cfg(test)]
     pub fn wait_on_persister_tasks(&self) -> bool {
-        self.wait_on_persister_tasks_within(Duration::from_secs(
-            PERSISTER_TASK_SHUTDOWN_TIMEOUT_SECS,
-        ))
+        self.wait_on_persister_tasks_within(self.persister_timeout())
     }
 
+    pub async fn wait_on_persister_tasks_async(&self) -> bool {
+        self.wait_on_persister_tasks_within_async(self.persister_timeout())
+            .await
+    }
+
+    fn persister_timeout(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(timeout) = *self.persister_shutdown_timeout.lock().expect("lock") {
+            return timeout;
+        }
+        Duration::from_secs(PERSISTER_TASK_SHUTDOWN_TIMEOUT_SECS)
+    }
+
+    #[cfg(test)]
     fn wait_on_persister_tasks_within(&self, timeout: Duration) -> bool {
+        self.block_on(self.wait_on_persister_tasks_within_async(timeout))
+    }
+
+    pub(crate) async fn wait_on_persister_tasks_within_async(&self, timeout: Duration) -> bool {
         // `TaskTracker::wait` only returns once closed. Closing does not refuse later spawns.
         self.persister_tasks.close();
-        let waited = self
-            .block_on(async { tokio::time::timeout(timeout, self.persister_tasks.wait()).await });
+        let waited = tokio::time::timeout(timeout, self.persister_tasks.wait()).await;
         if let Err(e) = &waited {
             log_error!(
                 self.logger,
@@ -387,8 +436,8 @@ impl Runtime {
 
     pub(crate) fn handle(&self) -> &tokio::runtime::Handle {
         match &self.mode {
-            RuntimeMode::Owned(rt) => rt.handle(),
             RuntimeMode::Handle(handle) => handle,
+            RuntimeMode::Owned(rt) => rt.as_ref().expect("runtime must be available").handle(),
         }
     }
 }
@@ -404,8 +453,21 @@ impl Drop for PanicFlag {
 }
 
 enum RuntimeMode {
-    Owned(tokio::runtime::Runtime),
     Handle(tokio::runtime::Handle),
+    Owned(Option<tokio::runtime::Runtime>),
+}
+
+impl Drop for RuntimeMode {
+    fn drop(&mut self) {
+        if let Self::Owned(slot) = self {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                // Dropping a `tokio::runtime::Runtime` inside an async worker panics.
+                if let Some(rt) = slot.take() {
+                    rt.shutdown_background();
+                }
+            }
+        }
+    }
 }
 
 /// Runtime used by async store backends while ldk-node still exposes synchronous APIs.

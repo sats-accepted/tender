@@ -138,7 +138,9 @@ pub use event::{
 };
 use event::{EventHandler, EventQueue};
 use fail_stop::FailStopCell;
-pub use fail_stop::{FailStop, FailStopCause, FailStopOperation, FailStopRecord};
+pub use fail_stop::{
+    FailStop, FailStopCause, FailStopOperation, FailStopRecord, FailStopWaitOutcome,
+};
 use fee_estimator::{
     rbf_splice_feerate, splice_bid_feerate, splice_max_feerate, ConfirmationTarget, FeeEstimator,
     OnchainFeeEstimator,
@@ -294,8 +296,11 @@ pub struct Node {
     reservations: Arc<Reservations>,
     inbound_payment_hash_index: Arc<InboundPaymentHashIndex>,
     is_running: Arc<RwLock<bool>>,
+    lifecycle: Arc<tokio::sync::Mutex<()>>,
     fail_stop: Arc<FailStopCell>,
-    fail_stop_task: Option<std::thread::JoinHandle<()>>,
+    fail_stop_sequence: Arc<Mutex<Option<StopSequence>>>,
+    fail_stop_task: Option<tokio::task::JoinHandle<()>>,
+    fail_stop_done: tokio::sync::watch::Receiver<Option<FailStopWaitOutcome>>,
     run_state: Arc<RunStateCell>,
     node_metrics: Arc<PersistedNodeMetrics>,
     pending_funding_fee_rates: Arc<Mutex<std::collections::HashMap<u128, bitcoin::FeeRate>>>,
@@ -315,38 +320,47 @@ impl Node {
     /// After this returns, the [`Node`] instance can be controlled via the provided API methods in
     /// a thread-safe manner.
     pub fn start(&self) -> Result<(), Error> {
-        // Acquire a run lock and hold it until we're setup.
-        let mut is_running_lock = self.is_running.write().expect("lock");
         self.fail_stop.admit()?;
-        if *is_running_lock {
+        let lifecycle = self.runtime.block_on(self.lifecycle.lock());
+        self.fail_stop.admit()?;
+        if self.run_state.is_stop_panicked() {
+            return Err(Error::RuntimeSetupFailed);
+        }
+        if *self.is_running.read().expect("lock") {
             return Err(Error::AlreadyRunning);
         }
 
+        // Declared after `lifecycle` so a panic marks `StopPanicked` before `lifecycle` unlocks.
+        let mut guard = LifecyclePanicGuard(Some(Arc::clone(&self.run_state)));
         // Before any spawn, so a fail-stop mid-start never reads as never started.
         self.run_state.running();
 
-        match self.start_inner(&mut is_running_lock) {
+        match self.start_inner() {
             Ok(()) => {
-                drop(is_running_lock);
-                // Outside the run lock: a panicking log line must not poison it (J11).
+                guard.disarm();
+                drop(lifecycle);
+                // Outside the lifecycle lock: a panicking log line must not hold it.
                 log_info!(self.logger, "Startup complete.");
                 Ok(())
             }
-            // The fail-stop task owns the shutdown: it waits for runtime tasks only once it no
-            // longer holds the run lock (J11).
-            Err(_) if self.fail_stop.is_set() => Err(Error::FailStopped),
+            // The fail-stop task owns the shutdown and acquires `lifecycle` once we return.
+            Err(_) if self.fail_stop.is_set() => {
+                guard.disarm();
+                Err(Error::FailStopped)
+            }
             Err(e) => {
                 // Startup spawns background tasks before it can fail, e.g., when binding our
                 // listening addresses. Wind them all back down rather than leaving them running
                 // behind a node that never came up.
                 let quiescent = self.shutdown();
                 self.run_state.start_failed(quiescent);
+                guard.disarm();
                 Err(e)
             }
         }
     }
 
-    fn start_inner(&self, is_running_lock: &mut bool) -> Result<(), Error> {
+    fn start_inner(&self) -> Result<(), Error> {
         log_info!(
             self.logger,
             "Starting up LDK Node with node ID {} on network: {}",
@@ -355,6 +369,7 @@ impl Node {
         );
 
         self.runtime.allow_cancellable_background_task_spawns();
+        self.connection_manager.allow_connections();
 
         let manager_owns_any_0fc_channels =
             self.channel_manager
@@ -1009,7 +1024,7 @@ impl Node {
 
         // The startup decision point: a cause set after this check is the stop task's to act on.
         self.fail_stop.admit()?;
-        *is_running_lock = true;
+        *self.is_running.write().expect("lock") = true;
         Ok(())
     }
 
@@ -1026,9 +1041,18 @@ impl Node {
 
     /// [`Node::stop`], returning [`Node::quiescent_for_lease_release`] as it stands afterwards.
     pub fn stop_with_quiescence(&self) -> Result<bool, Error> {
-        let mut is_running_lock = self.is_running.write().expect("lock");
-        // Once the cause is set the stop task owns the shutdown, and runs it without this lock.
-        if !*is_running_lock || self.fail_stop.is_set() {
+        self.runtime.block_on(self.stop_async())
+    }
+
+    /// Async [`Node::stop_with_quiescence`]. Cancel-safe: once shutdown begins, a spawned task
+    /// holds the lifecycle lock until the stop sequence finishes.
+    pub async fn stop_async(&self) -> Result<bool, Error> {
+        if self.fail_stop.is_set() {
+            return Err(Error::NotRunning);
+        }
+        let lifecycle = Arc::clone(&self.lifecycle).lock_owned().await;
+        // Once the cause is set the fail-stop task owns the shutdown.
+        if !*self.is_running.read().expect("lock") || self.fail_stop.is_set() {
             return Err(Error::NotRunning);
         }
 
@@ -1037,13 +1061,47 @@ impl Node {
             "Shutting down LDK Node with node ID {}...",
             self.node_id()
         );
+        *self.is_running.write().expect("lock") = false;
 
-        let quiescent = self.shutdown();
-        self.run_state.stopped(quiescent);
+        let sequence = self.stop_sequence();
+        let run_state = Arc::clone(&self.run_state);
+        let logger = Arc::clone(&self.logger);
+        let task = self.runtime.handle().spawn(async move {
+            // Declared before `guard` so a panic records `StopPanicked` before `_lifecycle` unlocks.
+            let _lifecycle = lifecycle;
+            let mut guard = LifecyclePanicGuard(Some(Arc::clone(&run_state)));
+            let quiescent = sequence.run_async().await;
+            run_state.stopped(quiescent);
+            guard.disarm();
+            log_info!(logger, "Shutdown complete.");
+        });
 
-        log_info!(self.logger, "Shutdown complete.");
-        *is_running_lock = false;
-        Ok(self.quiescent_for_lease_release())
+        match task.await {
+            Ok(()) => {
+                if self.fail_stop.is_set() {
+                    Err(Error::NotRunning)
+                } else {
+                    Ok(self.quiescent_for_lease_release())
+                }
+            }
+            Err(e) => {
+                log_error!(self.logger, "Node stop task failed: {}", e);
+                Err(Error::RuntimeSetupFailed)
+            }
+        }
+    }
+
+    /// Waits for the fail-stop task to finish stopping the node.
+    ///
+    /// Call after [`Self::fail_stop`] returns `Some(_)`; on a healthy node this waits until the
+    /// node is dropped and its fail-stop task is retired.
+    pub async fn wait_fail_stop_done(&self) -> FailStopWaitOutcome {
+        let mut done = self.fail_stop_done.clone();
+        let outcome = match done.wait_for(Option::is_some).await {
+            Ok(outcome) => outcome.unwrap_or(FailStopWaitOutcome::Aborted),
+            Err(_) => FailStopWaitOutcome::Aborted,
+        };
+        outcome
     }
 
     /// Whether every background task this [`Node`] ever spawned is known to have ended, which a
@@ -1054,6 +1112,7 @@ impl Node {
     /// does not cover API calls still in flight or writes already handed to the store.
     pub fn quiescent_for_lease_release(&self) -> bool {
         self.run_state.is_quiescent(self.fail_stop.is_set())
+            && !self.connection_manager.disconnect_timed_out()
     }
 
     /// Winds down everything [`Node::start_inner`] may have brought up.
@@ -1071,6 +1130,7 @@ impl Node {
             runtime: Arc::clone(&self.runtime),
             stop_sender: self.stop_sender.clone(),
             background_processor_stop_sender: self.background_processor_stop_sender.clone(),
+            connection_manager: Arc::clone(&self.connection_manager),
             peer_manager: Arc::clone(&self.peer_manager),
             logger: Arc::clone(&self.logger),
         }
@@ -4096,17 +4156,39 @@ impl Drop for Node {
             let _ = arrived.send(());
             let _ = release.recv();
         }
-        let _ = self.stop();
+        if *self.is_running.read().unwrap_or_else(|e| e.into_inner()) {
+            let _ = self.stop();
+        }
         // A stop that found the cause left the shutdown to the stop task, which retiring ends.
         if self.fail_stop.is_set() {
             return;
         }
         if self.fail_stop.retire() {
+            drop(
+                self.fail_stop_sequence
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take(),
+            );
             if let Some(handle) = self.fail_stop_task.take() {
-                if handle.thread().id() != std::thread::current().id() {
-                    let _ = handle.join();
-                }
+                handle.abort();
             }
+        }
+    }
+}
+
+struct LifecyclePanicGuard(Option<Arc<RunStateCell>>);
+
+impl LifecyclePanicGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for LifecyclePanicGuard {
+    fn drop(&mut self) {
+        if let Some(run_state) = self.0.take() {
+            run_state.stop_panicked();
         }
     }
 }
@@ -4116,6 +4198,7 @@ pub(crate) struct StopSequence {
     pub(crate) runtime: Arc<Runtime>,
     pub(crate) stop_sender: tokio::sync::watch::Sender<()>,
     pub(crate) background_processor_stop_sender: tokio::sync::watch::Sender<()>,
+    pub(crate) connection_manager: Arc<ConnectionManager<Arc<Logger>>>,
     pub(crate) peer_manager: Arc<PeerManager>,
     pub(crate) logger: Arc<Logger>,
 }
@@ -4127,6 +4210,12 @@ impl StopSequence {
     ///
     /// Returns whether every task it waited on ended without panicking or timing out.
     fn run(&self) -> bool {
+        self.runtime.block_on(self.run_async())
+    }
+
+    async fn run_async(&self) -> bool {
+        self.connection_manager.disallow_connections();
+
         // Stop background tasks.
         match self.stop_sender.send(()) {
             Ok(()) => log_trace!(self.logger, "Sent shutdown signal to background tasks."),
@@ -4134,14 +4223,20 @@ impl StopSequence {
         }
 
         // Cancel cancellable background tasks
-        let cancellable_quiescent = self.runtime.abort_cancellable_background_tasks();
+        let cancellable_quiescent = self
+            .runtime
+            .abort_cancellable_background_tasks_async()
+            .await;
 
         // Disconnect all peers.
         self.peer_manager.disconnect_all_peers();
         log_debug!(self.logger, "Disconnected all network peers.");
 
         // Wait until non-cancellable background tasks (mod LDK's background processor) are done.
-        let tasks_quiescent = self.runtime.wait_on_background_tasks();
+        let tasks_quiescent = self.runtime.wait_on_background_tasks_async().await;
+
+        // Disconnect any peer that completed outbound setup while background tasks were exiting.
+        self.peer_manager.disconnect_all_peers();
 
         // Stop the background processor.
         match self.background_processor_stop_sender.send(()) {
@@ -4153,68 +4248,86 @@ impl StopSequence {
         }
 
         // Finally, wait until background processing stopped, at least until a timeout is reached.
-        let processor_quiescent = self.runtime.wait_on_background_processor_task();
+        let processor_quiescent = self.runtime.wait_on_background_processor_task_async().await;
 
         // After the processor, whose final flush spawns more monitor writes.
-        let persister_quiescent = self.runtime.wait_on_persister_tasks();
+        let persister_quiescent = self.runtime.wait_on_persister_tasks_async().await;
+
+        let disconnect_quiescent = !self.connection_manager.disconnect_timed_out();
 
         #[cfg(tokio_unstable)]
         self.runtime.log_metrics();
 
-        cancellable_quiescent && tasks_quiescent && processor_quiescent && persister_quiescent
+        cancellable_quiescent
+            && tasks_quiescent
+            && processor_quiescent
+            && persister_quiescent
+            && disconnect_quiescent
     }
 }
 
-/// Spawns the thread that stops the node once its fail-stop cell is set (J11, rule 4). It
-/// returns without stopping anything when the session's cell is dropped unset.
+/// Spawns the async task that stops the node once its fail-stop cell is set. Returns without
+/// stopping anything when retired on healthy drop.
 pub(crate) fn spawn_fail_stop_task(
-    woken: std::sync::mpsc::Receiver<fail_stop::StopTaskWake>,
+    runtime_handle: &tokio::runtime::Handle,
+    woken: fail_stop::FailStopWake,
     cell: std::sync::Weak<FailStopCell>,
+    lifecycle: Arc<tokio::sync::Mutex<()>>,
     is_running: Arc<RwLock<bool>>,
     run_state: Arc<RunStateCell>,
-    sequence: StopSequence,
-) -> std::io::Result<std::thread::JoinHandle<()>> {
-    std::thread::Builder::new()
-        .name("ldk-node-fail-stop".to_string())
-        .spawn(move || {
-            if woken.recv() != Ok(fail_stop::StopTaskWake::FailStopped) {
-                return;
+    sequence: Arc<Mutex<Option<StopSequence>>>,
+) -> (
+    tokio::task::JoinHandle<()>,
+    tokio::sync::watch::Receiver<Option<FailStopWaitOutcome>>,
+) {
+    let (done_tx, done_rx) = tokio::sync::watch::channel(None);
+    let handle = runtime_handle.spawn(async move {
+        if woken.wait().await != fail_stop::StopTaskWake::FailStopped {
+            return;
+        }
+        // Held to the end, so the cause and test hooks outlive the node's drop.
+        let cell = cell.upgrade();
+        #[cfg(test)]
+        if let Some(cell) = &cell {
+            let gate = cell.hooks.claim_gate.lock().expect("lock").take();
+            if let Some(gate) = gate {
+                let _ = gate.await;
             }
-            // Held to the end, so the cause and test hooks outlive the node's drop.
-            let cell = cell.upgrade();
-            if let Some(cell) = &cell {
-                if let Some(stop) = cell.get() {
-                    log_error!(
-                        sequence.logger,
-                        "Stopping: the {} for {} has an unknown outcome: {}",
-                        stop.operation,
-                        stop.record,
-                        stop.cause
-                    );
-                }
-                #[cfg(test)]
-                let gate = cell.hooks.claim_gate.lock().expect("lock").take();
-                #[cfg(test)]
-                if let Some(gate) = gate {
-                    let _ = gate.recv();
-                }
+        }
+        let _lifecycle = lifecycle.lock().await;
+        {
+            let mut is_running = is_running.write().unwrap_or_else(|e| e.into_inner());
+            *is_running = false;
+        }
+        let sequence = sequence.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(sequence) = sequence {
+            if let Some(stop) = cell.as_ref().and_then(|c| c.get()) {
+                log_error!(
+                    sequence.logger,
+                    "Stopping: the {} for {} has an unknown outcome: {}",
+                    stop.operation,
+                    stop.record,
+                    stop.cause
+                );
             }
-            // Released before the sequence waits: a task blocked on this lock may be one it waits
-            // for. A lock poisoned by a panicking start is claimed all the same.
-            {
-                let mut is_running = is_running.write().unwrap_or_else(|e| e.into_inner());
-                *is_running = false;
+            if !run_state.is_stopped() {
+                let quiescent = sequence.run_async().await;
+                run_state.stopped(quiescent);
+                log_info!(sequence.logger, "Shutdown after a fail-stop complete.");
             }
-            let quiescent = sequence.run();
-            run_state.stopped(quiescent);
-            log_info!(sequence.logger, "Shutdown after a fail-stop complete.");
-            #[cfg(test)]
-            if let Some(stopped) =
-                cell.and_then(|cell| cell.hooks.stopped.lock().expect("lock").take())
-            {
-                let _ = stopped.send(());
-            }
-        })
+            drop(sequence);
+        }
+        drop(_lifecycle);
+        #[cfg(test)]
+        if let Some(stopped) = cell.and_then(|cell| cell.hooks.stopped.lock().expect("lock").take())
+        {
+            let _ = stopped.send(());
+        }
+        let _ = done_tx.send(Some(FailStopWaitOutcome::Completed {
+            quiescent: run_state.is_quiescent(false),
+        }));
+    });
+    (handle, done_rx)
 }
 
 /// The best known block as identified by its hash and height.
@@ -4632,7 +4745,7 @@ mod tests {
 #[cfg(test)]
 pub(crate) mod fail_stop_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::mpsc::{channel, Receiver, Sender};
+    use std::sync::mpsc::{channel, Receiver};
     use std::sync::Weak;
 
     use lightning::io;
@@ -4769,8 +4882,8 @@ pub(crate) mod fail_stop_tests {
             .observe::<()>(Err(error));
     }
 
-    fn gate_claim(node: &Node) -> Sender<()> {
-        let (release, gate) = channel();
+    fn gate_claim(node: &Node) -> tokio::sync::oneshot::Sender<()> {
+        let (release, gate) = tokio::sync::oneshot::channel();
         *node.fail_stop.hooks.claim_gate.lock().unwrap() = Some(gate);
         release
     }
@@ -4833,14 +4946,15 @@ pub(crate) mod fail_stop_tests {
             *node.runtime.cancellation_begun.lock().unwrap() = Some(begun);
             let stopped = watch_stopped(&node);
 
-            // Hold the only worker synchronously until the stop sequence waits on cancellation.
+            // Keep a background task awaiting release until cancellation begins, then read
+            // `status().is_running` on the single worker to verify the stop task released the lock.
             let (entered, worker_held) = channel();
-            let (release, released) = channel::<()>();
+            let (release, released) = tokio::sync::oneshot::channel::<()>();
             let (status_tx, status) = channel();
             let status_node = Arc::clone(&node);
-            runtime.spawn(async move {
+            node.runtime.spawn_background_task(async move {
                 entered.send(()).unwrap();
-                released.recv().unwrap();
+                let _ = released.await;
                 status_tx.send(status_node.status().is_running).unwrap();
             });
             worker_held.recv_timeout(DEADLINE).unwrap();
@@ -4862,6 +4976,481 @@ pub(crate) mod fail_stop_tests {
         finished
             .recv_timeout(DEADLINE)
             .expect("the self-stop deadlocked");
+    }
+
+    #[test]
+    fn a_cancelled_stop_async_still_finishes_before_a_later_start() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut setup = Setup::new(170);
+        setup.runtime = Some(runtime.handle().clone());
+        let (node, _) = setup.build();
+        let node = Arc::new(node);
+        node.start().unwrap();
+
+        let (entered, entered_rx) = channel();
+        let (release_bg, release_bg_rx) = tokio::sync::oneshot::channel::<()>();
+        let (bg_done, bg_done_rx) = channel();
+        node.runtime.spawn_background_task(async move {
+            entered.send(()).unwrap();
+            let _ = release_bg_rx.await;
+            bg_done.send(()).unwrap();
+        });
+        entered_rx.recv_timeout(DEADLINE).unwrap();
+
+        let (begun, begun_rx) = tokio::sync::oneshot::channel();
+        let (begun_sync_tx, begun_sync_rx) = channel();
+        *node.runtime.cancellation_begun.lock().unwrap() = Some(begun_sync_tx);
+        std::thread::spawn(move || {
+            if begun_sync_rx.recv().is_ok() {
+                let _ = begun.send(());
+            }
+        });
+
+        // Cancel `stop_async` once the spawned stop task has begun running `StopSequence`.
+        runtime.block_on(async {
+            tokio::select! {
+                _ = node.stop_async() => panic!("stop_async finished before background task was released"),
+                _ = begun_rx => {}
+            }
+        });
+
+        let start_node = Arc::clone(&node);
+        let (started_tx, started_rx) = channel();
+        let starter = std::thread::spawn(move || {
+            let res = start_node.start();
+            started_tx.send(res).unwrap();
+        });
+
+        // `start()` must block on `lifecycle` until the detached stop task completes.
+        assert!(started_rx.recv_timeout(Duration::from_millis(100)).is_err());
+        assert!(!node.status().is_running);
+
+        release_bg.send(()).unwrap();
+        bg_done_rx.recv_timeout(DEADLINE).unwrap();
+        assert_eq!(started_rx.recv_timeout(DEADLINE), Ok(Ok(())));
+        starter.join().unwrap();
+        assert!(node.status().is_running);
+        assert_eq!(runtime.block_on(node.stop_async()), Ok(true));
+    }
+
+    #[test]
+    fn a_panicking_stop_async_latches_unquiescent_and_refuses_restart() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let panicked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let panicked_hook = Arc::clone(&panicked);
+        let mut setup = Setup::new(171);
+        setup.runtime = Some(runtime.handle().clone());
+        setup.on_line = Some(Box::new(move |line: &str| {
+            if line == "Disconnected all network peers."
+                && !panicked_hook.swap(true, Ordering::SeqCst)
+            {
+                panic!("injected stop sequence logger panic");
+            }
+        }));
+        let (node, _) = setup.build();
+        node.start().unwrap();
+
+        assert_eq!(
+            runtime.block_on(node.stop_async()),
+            Err(Error::RuntimeSetupFailed)
+        );
+        assert!(!node.quiescent_for_lease_release());
+        assert_eq!(node.start(), Err(Error::RuntimeSetupFailed));
+    }
+
+    #[test]
+    fn a_panicking_start_latches_unquiescent_and_refuses_restart() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let panicked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let panicked_hook = Arc::clone(&panicked);
+        let mut setup = Setup::new(176);
+        setup.runtime = Some(runtime.handle().clone());
+        setup.on_line = Some(Box::new(move |line: &str| {
+            if line.starts_with("Starting up LDK Node")
+                && !panicked_hook.swap(true, Ordering::SeqCst)
+            {
+                panic!("injected startup logger panic");
+            }
+        }));
+        let (node, _) = setup.build();
+
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| node.start()));
+        assert!(caught.is_err(), "expected start to panic");
+        assert!(!node.quiescent_for_lease_release());
+        assert_eq!(node.start(), Err(Error::RuntimeSetupFailed));
+    }
+
+    #[test]
+    fn a_fail_stop_mid_stop_async_skips_second_sequence_and_completes_on_wait() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let disconnects = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&disconnects);
+        let mut setup = Setup::new(172);
+        setup.runtime = Some(runtime.handle().clone());
+        setup.on_line = Some(Box::new(move |line: &str| {
+            if line == "Disconnected all network peers." {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
+        let (node, _) = setup.build();
+        let node = Arc::new(node);
+        node.start().unwrap();
+
+        let (entered, entered_rx) = channel();
+        let (release_bg, release_bg_rx) = tokio::sync::oneshot::channel::<()>();
+        node.runtime.spawn_background_task(async move {
+            entered.send(()).unwrap();
+            let _ = release_bg_rx.await;
+        });
+        entered_rx.recv_timeout(DEADLINE).unwrap();
+
+        let (begun, begun_rx) = channel();
+        *node.runtime.cancellation_begun.lock().unwrap() = Some(begun);
+        let stop_node = Arc::clone(&node);
+        let stop_handle = runtime.spawn(async move { stop_node.stop_async().await });
+
+        begun_rx.recv_timeout(DEADLINE).unwrap();
+        fail_a_write(&node.fail_stop);
+        release_bg.send(()).unwrap();
+
+        assert_eq!(
+            runtime.block_on(stop_handle).unwrap(),
+            Err(Error::NotRunning)
+        );
+        assert_eq!(
+            runtime.block_on(node.wait_fail_stop_done()),
+            FailStopWaitOutcome::Completed { quiescent: true }
+        );
+        assert_eq!(disconnects.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_fail_stop_wait_reports_unquiescent_when_persister_times_out() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut setup = Setup::new(173);
+        setup.runtime = Some(runtime.handle().clone());
+        let (node, _) = setup.build();
+        node.start().unwrap();
+        *node.runtime.persister_shutdown_timeout.lock().unwrap() = Some(Duration::from_millis(50));
+        node.runtime.spawn_persister_task(std::future::pending());
+
+        fail_a_write(&node.fail_stop);
+        assert_eq!(
+            runtime.block_on(node.wait_fail_stop_done()),
+            FailStopWaitOutcome::Completed { quiescent: false }
+        );
+        assert!(!node.quiescent_for_lease_release());
+    }
+
+    #[test]
+    fn a_fail_stop_wait_completes_before_runtime_shutdown_without_timer_panic() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut setup = Setup::new(174);
+        setup.runtime = Some(runtime.handle().clone());
+        let (node, _) = setup.build();
+        let mut peer = Setup::new(175);
+        peer.listen = true;
+        let (peer, peer_address) = peer.build();
+        node.start().unwrap();
+        peer.start().unwrap();
+        node.connect(peer.node_id(), peer_address, false).unwrap();
+
+        fail_a_write(&node.fail_stop);
+        assert_eq!(
+            runtime.block_on(node.wait_fail_stop_done()),
+            FailStopWaitOutcome::Completed { quiescent: true }
+        );
+        drop(node);
+        runtime.shutdown_timeout(Duration::from_secs(5));
+        peer.stop().unwrap();
+
+        // Also verify owned-runtime drop from inside the fail-stop task does not panic.
+        let (owned, _) = Setup::new(176).build();
+        owned.start().unwrap();
+        let release = gate_claim(&owned);
+        let stopped = watch_stopped(&owned);
+        fail_a_write(&owned.fail_stop);
+        drop(owned);
+        release.send(()).unwrap();
+        stopped.recv_timeout(DEADLINE).unwrap();
+    }
+
+    #[test]
+    fn a_late_outbound_connection_does_not_survive_stop_async() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let disconnected_tx = Arc::new(Mutex::new(None::<std::sync::mpsc::Sender<()>>));
+        let disconnected_hook = Arc::clone(&disconnected_tx);
+        let mut setup = Setup::new(177);
+        setup.runtime = Some(runtime.handle().clone());
+        setup.on_line = Some(Box::new(move |line: &str| {
+            if line == "Disconnected all network peers." {
+                if let Some(tx) = disconnected_hook.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+            }
+        }));
+        let (node, _) = setup.build();
+        let node = Arc::new(node);
+        let mut peer = Setup::new(178);
+        peer.listen = true;
+        let (peer, peer_address) = peer.build();
+        peer.start().unwrap();
+
+        let baseline_pm_refs = Arc::strong_count(&node.peer_manager);
+
+        node.start().unwrap();
+        let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *node
+            .connection_manager
+            .before_connect_outbound_gate
+            .lock()
+            .unwrap() = Some((arrived_tx, release_rx));
+
+        let (disc_tx, disc_rx) = channel();
+        *disconnected_tx.lock().unwrap() = Some(disc_tx);
+
+        let cm = Arc::clone(&node.connection_manager);
+        let peer_id = peer.node_id();
+        let addr = peer_address.clone();
+        let (connect_res_tx, connect_res_rx) = channel();
+        node.runtime.spawn_background_task(async move {
+            let res = cm.do_connect_peer(peer_id, addr).await;
+            let _ = connect_res_tx.send(res);
+        });
+        runtime.block_on(arrived_rx).unwrap();
+
+        let stop_node = Arc::clone(&node);
+        let stop_handle = runtime.spawn(async move { stop_node.stop_async().await });
+        disc_rx.recv_timeout(DEADLINE).unwrap();
+        release_tx.send(()).unwrap();
+
+        assert_eq!(runtime.block_on(stop_handle).unwrap(), Ok(true));
+        assert_eq!(
+            connect_res_rx.recv_timeout(DEADLINE),
+            Ok(Err(Error::ConnectionFailed))
+        );
+        assert!(node.list_peers().is_empty());
+        assert_eq!(Arc::strong_count(&node.peer_manager), baseline_pm_refs);
+
+        node.start().unwrap();
+        let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *node
+            .connection_manager
+            .after_connect_outbound_gate
+            .lock()
+            .unwrap() = Some((arrived_tx, release_rx));
+
+        let (disc_tx, disc_rx) = channel();
+        *disconnected_tx.lock().unwrap() = Some(disc_tx);
+
+        let cm = Arc::clone(&node.connection_manager);
+        let addr = peer_address.clone();
+        let (connect_res_tx, connect_res_rx) = channel();
+        node.runtime.spawn_background_task(async move {
+            let res = cm.do_connect_peer(peer_id, addr).await;
+            let _ = connect_res_tx.send(res);
+        });
+        runtime.block_on(arrived_rx).unwrap();
+        assert!(Arc::strong_count(&node.peer_manager) > baseline_pm_refs);
+
+        let stop_node = Arc::clone(&node);
+        let stop_handle = runtime.spawn(async move { stop_node.stop_async().await });
+        disc_rx.recv_timeout(DEADLINE).unwrap();
+        release_tx.send(()).unwrap();
+
+        assert_eq!(runtime.block_on(stop_handle).unwrap(), Ok(true));
+        assert_eq!(
+            connect_res_rx.recv_timeout(DEADLINE),
+            Ok(Err(Error::ConnectionFailed))
+        );
+        assert!(node.list_peers().is_empty());
+        assert_eq!(Arc::strong_count(&node.peer_manager), baseline_pm_refs);
+
+        node.start().unwrap();
+        node.connect(peer_id, peer_address, false).unwrap();
+        assert_eq!(node.list_peers().len(), 1);
+        assert_eq!(runtime.block_on(node.stop_async()), Ok(true));
+        peer.stop().unwrap();
+    }
+
+    #[test]
+    fn a_stalled_peer_disconnect_makes_stop_async_unquiescent() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let peer_id: PublicKey =
+            "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+                .parse()
+                .unwrap();
+        let peer_addr: SocketAddress = "127.0.0.1:9735".parse().unwrap();
+
+        // Path 1: disconnect stalls at the pre-loop shutdown check.
+        let disconnected_tx = Arc::new(Mutex::new(None::<std::sync::mpsc::Sender<()>>));
+        let disconnected_hook = Arc::clone(&disconnected_tx);
+        let mut setup = Setup::new(179);
+        setup.runtime = Some(runtime.handle().clone());
+        setup.on_line = Some(Box::new(move |line: &str| {
+            if line == "Disconnected all network peers." {
+                if let Some(tx) = disconnected_hook.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+            }
+        }));
+        let (node, _) = setup.build();
+        let node = Arc::new(node);
+        let baseline_pm_refs = Arc::strong_count(&node.peer_manager);
+        *node.connection_manager.disconnect_timeout.lock().unwrap() = Duration::from_millis(50);
+
+        node.start().unwrap();
+        let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *node
+            .connection_manager
+            .after_connect_outbound_gate
+            .lock()
+            .unwrap() = Some((arrived_tx, release_rx));
+        let (disc_tx, disc_rx) = channel();
+        *disconnected_tx.lock().unwrap() = Some(disc_tx);
+
+        // Hold a peer_manager clone in a detached task that simulates the stalled peer socket task.
+        let (stall_tx, stall_rx) = tokio::sync::oneshot::channel::<()>();
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel::<()>();
+        let stalled_pm = Arc::clone(&node.peer_manager);
+        let stalled_task = runtime.spawn(async move {
+            let _pm = stalled_pm;
+            let _ = stall_rx.await;
+            let _ = closed_tx.send(());
+        });
+
+        let cm = Arc::clone(&node.connection_manager);
+        let addr = peer_addr.clone();
+        let (connect_res_tx, connect_res_rx) = channel();
+        node.runtime.spawn_background_task(async move {
+            let res = cm
+                .await_connection(
+                    async move {
+                        Some(async move {
+                            let _ = closed_rx.await;
+                        })
+                    },
+                    peer_id,
+                    addr,
+                )
+                .await;
+            let _ = connect_res_tx.send(res);
+        });
+        runtime.block_on(arrived_rx).unwrap();
+
+        let stop_node = Arc::clone(&node);
+        let stop_handle = runtime.spawn(async move { stop_node.stop_async().await });
+        disc_rx.recv_timeout(DEADLINE).unwrap();
+        release_tx.send(()).unwrap();
+
+        assert_eq!(runtime.block_on(stop_handle).unwrap(), Ok(false));
+        assert_eq!(
+            connect_res_rx.recv_timeout(DEADLINE),
+            Ok(Err(Error::ConnectionFailed))
+        );
+        assert!(node.connection_manager.disconnect_timed_out());
+        assert!(!node.quiescent_for_lease_release());
+        assert!(Arc::strong_count(&node.peer_manager) > baseline_pm_refs);
+
+        // Unquiescence stays latched across a restart even after the stalled peer finishes.
+        let _ = stall_tx.send(());
+        runtime.block_on(stalled_task).unwrap();
+        node.start().unwrap();
+        assert_eq!(runtime.block_on(node.stop_async()), Ok(false));
+        assert!(!node.quiescent_for_lease_release());
+        assert_eq!(Arc::strong_count(&node.peer_manager), baseline_pm_refs);
+
+        // Path 2: disconnect stalls after entering the handshake wait loop.
+        let mut setup = Setup::new(180);
+        setup.runtime = Some(runtime.handle().clone());
+        let (node, _) = setup.build();
+        let node = Arc::new(node);
+        let baseline_pm_refs = Arc::strong_count(&node.peer_manager);
+        *node.connection_manager.disconnect_timeout.lock().unwrap() = Duration::from_millis(50);
+
+        node.start().unwrap();
+        let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *node
+            .connection_manager
+            .after_connect_outbound_gate
+            .lock()
+            .unwrap() = Some((arrived_tx, release_rx));
+
+        let (stall_tx, stall_rx) = tokio::sync::oneshot::channel::<()>();
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel::<()>();
+        let stalled_pm = Arc::clone(&node.peer_manager);
+        let stalled_task = runtime.spawn(async move {
+            let _pm = stalled_pm;
+            let _ = stall_rx.await;
+            let _ = closed_tx.send(());
+        });
+
+        let cm = Arc::clone(&node.connection_manager);
+        let (connect_res_tx, connect_res_rx) = channel();
+        node.runtime.spawn_background_task(async move {
+            let res = cm
+                .await_connection(
+                    async move {
+                        Some(async move {
+                            let _ = closed_rx.await;
+                        })
+                    },
+                    peer_id,
+                    peer_addr,
+                )
+                .await;
+            let _ = connect_res_tx.send(res);
+        });
+        runtime.block_on(arrived_rx).unwrap();
+        release_tx.send(()).unwrap();
+
+        assert_eq!(runtime.block_on(node.stop_async()), Ok(false));
+        assert_eq!(
+            connect_res_rx.recv_timeout(DEADLINE),
+            Ok(Err(Error::ConnectionFailed))
+        );
+        assert!(node.connection_manager.disconnect_timed_out());
+        assert!(!node.quiescent_for_lease_release());
+        assert!(Arc::strong_count(&node.peer_manager) > baseline_pm_refs);
+
+        let _ = stall_tx.send(());
+        runtime.block_on(stalled_task).unwrap();
     }
 
     #[test]

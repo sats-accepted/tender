@@ -448,7 +448,7 @@ daemon does not register a webhook.
 | The LSP and the VSS operator collude to stall a cooperative close on a rolled-back store | After two one-minute timer ticks the wallet force-closes on its own commitment, which is revoked (spec 06, Closes the user asks for) | The LSP can claim the whole channel balance |
 | RGS snapshot unavailable | Sends route on the last snapshot applied. On a cold start a send routes on the invoice's route hints alone, and one they do not reach is refused, naming the RGS server and why the sync failed (Routing) | Unaffected |
 | RGS snapshot exceeds bounds (built-in 15 MiB download cap or configured `RgsLimits`) | The previous valid graph and sync timestamp stay unchanged. Receives are unaffected. `WalletStatus::rgs_sync` reports `RgsSyncStatus::Rejected` with the exceeded bound; sends route on the prior graph if one exists, or on route hints alone on a cold start, refusing with `PayError::NoSnapshot` carrying `NodeError::GossipUpdateBoundExceeded` if no route is found | Unaffected |
-| A store write stalls while the wallet stops | The stop waits. The event loop awaits an event's acknowledgement without blocking a thread, but ends only between events. LDK Node's `stop` still blocks, so the wallet runs it on a blocking thread | Unaffected |
+| A store write stalls while the wallet stops | The stop waits. The event loop awaits an event's acknowledgement without blocking a thread, but ends only between events. `Wallet::stop` awaits `Node::stop_async` on the runtime without blocking a thread, up to each phase's stop timeout | Unaffected |
 | Wallet state lost, seed kept | See Open questions | See Open questions |
 
 ## Boundaries & constraints

@@ -482,17 +482,99 @@ fn a_fail_stopped_wallet_stops_at_once_and_keeps_the_lease() {
         );
 
         // A stop that waited for that task would take `DETACHED_STOP_WAIT`.
+        // `fail_writes` stays on so the background processor's final flush panics, which
+        // `is_quiescent()` reports as `false`.
         let stopped = tokio::time::timeout(Duration::from_secs(2), wallet.stop()).await;
         assert!(
             matches!(
                 stopped,
                 Ok(Err(StopError::Node {
+                    quiescent: false,
                     source: NodeError::NotRunning,
                     ..
                 }))
             ),
             "{stopped:?}"
         );
+        assert_eq!(host.vss.released(), Vec::<u64>::new());
+    });
+}
+
+#[test]
+fn a_fail_stop_during_detached_drain_awaits_stop_and_releases_no_lease() {
+    use tender_ldk_engine::bitcoin::secp256k1::{Secp256k1, SecretKey};
+    use tender_ldk_engine::lightning_invoice::InvoiceBuilder;
+    use tender_ldk_engine::lightning_types::payment::PaymentSecret;
+
+    let host = Host::new();
+    let secp = Secp256k1::new();
+    let key = SecretKey::from_slice(&[0x43; 32]).unwrap();
+    let hash = PaymentHash([11; 32]);
+    let invoice = InvoiceBuilder::new(Currency::Regtest)
+        .description("drain".to_string())
+        .payment_hash(hash)
+        .payment_secret(PaymentSecret([12; 32]))
+        .duration_since_epoch(SystemTime::now().duration_since(UNIX_EPOCH).unwrap())
+        .min_final_cltv_expiry_delta(144)
+        .amount_milli_satoshis(1_000_000)
+        .build_signed(|digest| secp.sign_ecdsa_recoverable(digest, &key))
+        .unwrap();
+    let payment_id = PaymentId(hash.0);
+    host.runtime.block_on(async {
+        let wallet = host
+            .start(
+                &host.settings,
+                host.config(VssStartMode::InitializeEmpty),
+                Arc::new(|_| {}),
+            )
+            .await
+            .unwrap();
+        // Record a failed outbound payment so `remove_payment` writes a tombstone (`/putObjects`).
+        let sent = wallet
+            .blocking(move |node| node.bolt11_payment().send(&invoice, None))
+            .await
+            .unwrap();
+        assert!(matches!(sent, Err(NodeError::RouteNotFound)), "{sent:?}");
+
+        let stuck = wallet
+            .detached
+            .spawn_tracked(host.runtime.handle(), std::future::pending::<()>());
+        let node = Arc::clone(&wallet.node);
+        let server = Arc::clone(&host.vss.server);
+        let runtime = host.runtime.handle().clone();
+        drop(
+            wallet
+                .detached
+                .spawn_tracked(host.runtime.handle(), async move {
+                    // Wait until `stop_async` has stopped the node and `shut_down` is draining detached.
+                    while node.status().is_running || !node.quiescent_for_lease_release() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    server.lock().unwrap().fail_writes = true;
+                    let removed = runtime
+                        .spawn_blocking(move || node.remove_payment(&payment_id))
+                        .await
+                        .unwrap();
+                    assert_eq!(removed, Err(NodeError::PersistenceFailed));
+                }),
+        );
+
+        let stopped = tokio::time::timeout(DETACHED_STOP_WAIT / 2, wallet.stop())
+            .await
+            .expect("mid-drain fail-stop waited for the stalled detached task");
+        stuck.abort();
+        assert!(
+            matches!(
+                stopped,
+                Err(StopError::Node {
+                    quiescent: true,
+                    source: NodeError::NotRunning,
+                    unhandled: None,
+                })
+            ),
+            "{stopped:?}"
+        );
+        assert!(stopped.unwrap_err().is_quiescent());
         assert_eq!(host.vss.released(), Vec::<u64>::new());
     });
 }

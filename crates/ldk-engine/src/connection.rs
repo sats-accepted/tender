@@ -7,6 +7,8 @@
 
 use std::collections::hash_map::{self, HashMap};
 use std::ops::Deref;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -17,6 +19,8 @@ use crate::config::TorConfig;
 use crate::logger::{log_debug, log_error, log_info, log_warn, LdkLogger};
 use crate::types::{KeysManager, PeerManager};
 use crate::Error;
+
+const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 type PendingConnections =
     Mutex<HashMap<PublicKey, Vec<tokio::sync::oneshot::Sender<Result<(), Error>>>>>;
@@ -55,6 +59,14 @@ impl Drop for PendingConnectionGuard<'_> {
     }
 }
 
+#[cfg(test)]
+type TestGate = Mutex<
+    Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
+>;
+
 pub(crate) struct ConnectionManager<L: Deref + Clone + Sync + Send>
 where
     L::Target: LdkLogger,
@@ -64,6 +76,14 @@ where
     disable_lightning_connections: bool,
     tor_proxy_config: Option<TorConfig>,
     keys_manager: Arc<KeysManager>,
+    stopping: tokio::sync::watch::Sender<bool>,
+    disconnect_timed_out: AtomicBool,
+    #[cfg(test)]
+    pub(crate) before_connect_outbound_gate: TestGate,
+    #[cfg(test)]
+    pub(crate) after_connect_outbound_gate: TestGate,
+    #[cfg(test)]
+    pub(crate) disconnect_timeout: Mutex<Duration>,
     logger: L,
 }
 
@@ -79,6 +99,7 @@ where
         logger: L,
     ) -> Self {
         let pending_connections = Mutex::new(HashMap::new());
+        let (stopping, _) = tokio::sync::watch::channel(false);
 
         Self {
             pending_connections,
@@ -86,8 +107,58 @@ where
             disable_lightning_connections,
             tor_proxy_config,
             keys_manager,
+            stopping,
+            disconnect_timed_out: AtomicBool::new(false),
+            #[cfg(test)]
+            before_connect_outbound_gate: Mutex::new(None),
+            #[cfg(test)]
+            after_connect_outbound_gate: Mutex::new(None),
+            #[cfg(test)]
+            disconnect_timeout: Mutex::new(DISCONNECT_TIMEOUT),
             logger,
         }
+    }
+
+    pub(crate) fn allow_connections(&self) {
+        self.disconnect_timed_out.store(false, Ordering::SeqCst);
+        self.stopping.send_replace(false);
+    }
+
+    pub(crate) fn disallow_connections(&self) {
+        self.stopping.send_replace(true);
+    }
+
+    pub(crate) fn disconnect_timed_out(&self) -> bool {
+        self.disconnect_timed_out.load(Ordering::SeqCst)
+    }
+
+    async fn disconnect_and_await_close<CF>(&self, connection_closed_future: &mut Pin<Box<CF>>)
+    where
+        CF: std::future::Future<Output = ()>,
+    {
+        self.peer_manager.disconnect_all_peers();
+        #[cfg(test)]
+        let timeout = *self.disconnect_timeout.lock().expect("lock");
+        #[cfg(not(test))]
+        let timeout = DISCONNECT_TIMEOUT;
+        if tokio::time::timeout(timeout, connection_closed_future)
+            .await
+            .is_err()
+        {
+            self.disconnect_timed_out.store(true, Ordering::SeqCst);
+            log_warn!(
+                self.logger,
+                "Timed out waiting for peer connection to close during shutdown."
+            );
+        }
+    }
+
+    fn is_stopping(&self) -> bool {
+        *self.stopping.borrow()
+    }
+
+    async fn wait_stopping(stopping: &mut tokio::sync::watch::Receiver<bool>) {
+        let _ = stopping.wait_for(|&s| s).await;
     }
 
     pub(crate) async fn connect_peer_if_necessary(
@@ -95,6 +166,9 @@ where
         node_id: PublicKey,
         addr: SocketAddress,
     ) -> Result<(), Error> {
+        if self.is_stopping() {
+            return Err(Error::ConnectionFailed);
+        }
         if self.peer_manager.peer_by_node_id(&node_id).is_some() {
             return Ok(());
         }
@@ -140,6 +214,9 @@ where
             log_warn!(self.logger, "Lightning peer connections are disabled.");
             return Err(Error::ConnectionFailed);
         }
+        if self.is_stopping() {
+            return Err(Error::ConnectionFailed);
+        }
 
         log_info!(self.logger, "Connecting to peer: {}@{}", node_id, addr);
 
@@ -161,19 +238,26 @@ where
                     );
                     Error::InvalidSocketAddress
                 })?;
-                let resolved_addrs: Vec<_> =
-                    tokio::net::lookup_host(proxy_config.proxy_address.to_string())
-                        .await
-                        .map_err(|e| {
-                            log_error!(
-                                self.logger,
-                                "Failed to resolve Tor proxy network address {}: {}",
-                                proxy_config.proxy_address,
-                                e
-                            );
-                            Error::InvalidSocketAddress
-                        })?
-                        .collect();
+                let mut stopping = self.stopping.subscribe();
+                if *stopping.borrow_and_update() {
+                    return Err(Error::ConnectionFailed);
+                }
+                let lookup_res = tokio::select! {
+                    biased;
+                    _ = Self::wait_stopping(&mut stopping) => return Err(Error::ConnectionFailed),
+                    res = tokio::net::lookup_host(proxy_config.proxy_address.to_string()) => res,
+                };
+                let resolved_addrs: Vec<_> = lookup_res
+                    .map_err(|e| {
+                        log_error!(
+                            self.logger,
+                            "Failed to resolve Tor proxy network address {}: {}",
+                            proxy_config.proxy_address,
+                            e
+                        );
+                        Error::InvalidSocketAddress
+                    })?
+                    .collect();
 
                 if resolved_addrs.is_empty() {
                     log_error!(
@@ -187,6 +271,9 @@ where
                 let mut res = Err(Error::ConnectionFailed);
                 let mut had_failures = false;
                 for proxy_addr in resolved_addrs {
+                    if self.is_stopping() {
+                        return Err(Error::ConnectionFailed);
+                    }
                     let connection_future = lightning_net_tokio::tor_connect_outbound(
                         Arc::clone(&self.peer_manager),
                         node_id,
@@ -207,6 +294,9 @@ where
                         }
                         break;
                     }
+                    if self.is_stopping() {
+                        return Err(Error::ConnectionFailed);
+                    }
                     had_failures = true;
                     log_debug!(
                         self.logger,
@@ -219,8 +309,16 @@ where
                 res
             }
             _ => {
-                let resolved_addrs: Vec<_> = tokio::net::lookup_host(addr.to_string())
-                    .await
+                let mut stopping = self.stopping.subscribe();
+                if *stopping.borrow_and_update() {
+                    return Err(Error::ConnectionFailed);
+                }
+                let lookup_res = tokio::select! {
+                    biased;
+                    _ = Self::wait_stopping(&mut stopping) => return Err(Error::ConnectionFailed),
+                    res = tokio::net::lookup_host(addr.to_string()) => res,
+                };
+                let resolved_addrs: Vec<_> = lookup_res
                     .map_err(|e| {
                         log_error!(
                             self.logger,
@@ -240,6 +338,21 @@ where
                 let mut res = Err(Error::ConnectionFailed);
                 let mut had_failures = false;
                 for socket_addr in resolved_addrs {
+                    #[cfg(test)]
+                    {
+                        let gate = self
+                            .before_connect_outbound_gate
+                            .lock()
+                            .expect("lock")
+                            .take();
+                        if let Some((arrived, release)) = gate {
+                            let _ = arrived.send(());
+                            let _ = release.await;
+                        }
+                    }
+                    if self.is_stopping() {
+                        return Err(Error::ConnectionFailed);
+                    }
                     let connection_future = lightning_net_tokio::connect_outbound(
                         Arc::clone(&self.peer_manager),
                         node_id,
@@ -258,6 +371,9 @@ where
                         }
                         break;
                     }
+                    if self.is_stopping() {
+                        return Err(Error::ConnectionFailed);
+                    }
                     had_failures = true;
                     log_debug!(
                         self.logger,
@@ -272,7 +388,7 @@ where
         }
     }
 
-    async fn await_connection<F, CF>(
+    pub(crate) async fn await_connection<F, CF>(
         &self,
         connection_future: F,
         node_id: PublicKey,
@@ -282,11 +398,46 @@ where
         F: std::future::Future<Output = Option<CF>>,
         CF: std::future::Future<Output = ()>,
     {
-        match connection_future.await {
+        let mut stopping = self.stopping.subscribe();
+        if *stopping.borrow_and_update() {
+            return Err(Error::ConnectionFailed);
+        }
+        let connection_closed_future = tokio::select! {
+            biased;
+            _ = Self::wait_stopping(&mut stopping) => {
+                self.peer_manager.disconnect_all_peers();
+                return Err(Error::ConnectionFailed);
+            }
+            res = connection_future => res,
+        };
+        match connection_closed_future {
             Some(connection_closed_future) => {
                 let mut connection_closed_future = Box::pin(connection_closed_future);
+                #[cfg(test)]
+                {
+                    let gate = self
+                        .after_connect_outbound_gate
+                        .lock()
+                        .expect("lock")
+                        .take();
+                    if let Some((arrived, release)) = gate {
+                        let _ = arrived.send(());
+                        let _ = release.await;
+                    }
+                }
+                if self.is_stopping() {
+                    self.disconnect_and_await_close(&mut connection_closed_future)
+                        .await;
+                    return Err(Error::ConnectionFailed);
+                }
                 loop {
                     tokio::select! {
+                        biased;
+                        _ = Self::wait_stopping(&mut stopping) => {
+                            self.disconnect_and_await_close(&mut connection_closed_future)
+                                .await;
+                            break Err(Error::ConnectionFailed);
+                        }
                         _ = &mut connection_closed_future => {
                             log_info!(self.logger, "Peer connection closed: {}@{}", node_id, addr);
                             break Err(Error::ConnectionFailed);
@@ -294,6 +445,11 @@ where
                         _ = tokio::time::sleep(Duration::from_millis(10)) => {},
                     };
 
+                    if self.is_stopping() {
+                        self.disconnect_and_await_close(&mut connection_closed_future)
+                            .await;
+                        break Err(Error::ConnectionFailed);
+                    }
                     match self.peer_manager.peer_by_node_id(&node_id) {
                         Some(_) => break Ok(()),
                         None => continue,

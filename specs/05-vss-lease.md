@@ -462,12 +462,15 @@ across two keyspaces and double the internal runtimes and connections of
      LDK Node's internal partial-start `shutdown()`. Never call `Node::stop()`
      on an unstarted node (External evidence).
   3. **After `Node::start` succeeded** (clean shutdown, or a startup repair
-     error after start), end Tender's event loop (if started) and call
-     `Node::stop()`. Confirm that peer disconnects, all background tasks
-     (broadcast and sync loops), and the background processor joined cleanly
-     with no timeout or panic. Then wait up to 10 s for the writes that
-     `Wallet` calls left running (spec 01). A node that had already fail-stopped
-     answers at once without that wait, which counts as writes not ended.
+     error after start), end Tender's event loop (if started), cancel and wait
+     for the activity index scan, and run the node's async stop sequence.
+     Confirm that peer disconnects, all background tasks (broadcast and sync
+     loops), the background processor, and persister tasks joined cleanly with
+     no timeout or panic. Then wait up to 10 s for the writes that `Wallet`
+     calls left running (spec 01). A node that fail-stopped before or during
+     shutdown awaits its fail-stop task to finish instead of waiting on
+     `Wallet`'s detached writes, and never calls `ReleaseLease` (including when
+     the fail-stop occurs during the detached-write drain).
   4. **Fail closed if quiescence is uncertain.** If any task timed out,
      panicked, or failed to stop, or the wait for `Wallet`'s writes was skipped
      or ran out, **do not call `ReleaseLease`**. Leave the

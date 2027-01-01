@@ -14,11 +14,11 @@
 
 use std::fmt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, OnceLock};
 
 use lightning::io;
 use lightning::ln::channelmanager::PaymentId;
+use tokio::sync::Notify;
 
 use crate::Error;
 
@@ -167,8 +167,20 @@ impl fmt::Debug for FailStopHandler {
     }
 }
 
+/// What waiting on the fail-stop task observed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailStopWaitOutcome {
+    /// The fail-stop task was retired, cancelled, or panicked before finishing shutdown.
+    Aborted,
+    /// The fail-stop task finished running the stop sequence (or observed shutdown already done).
+    Completed {
+        /// Whether every background task the node spawned is known to have ended cleanly.
+        quiescent: bool,
+    },
+}
+
 /// What the stop task is woken for.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StopTaskWake {
     /// The cause is set: stop the node.
     FailStopped,
@@ -176,12 +188,38 @@ pub(crate) enum StopTaskWake {
     Retired,
 }
 
+/// Async wake handle awaited by the fail-stop task.
+pub(crate) struct FailStopWake {
+    decision: Arc<OnceLock<StopTaskWake>>,
+    notify: Arc<Notify>,
+}
+
+impl FailStopWake {
+    pub(crate) async fn wait(&self) -> StopTaskWake {
+        loop {
+            if let Some(&decision) = self.decision.get() {
+                return decision;
+            }
+            let notified = self.notify.notified();
+            if let Some(&decision) = self.decision.get() {
+                return decision;
+            }
+            notified.await;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_get(&self) -> Option<StopTaskWake> {
+        self.decision.get().copied()
+    }
+}
+
 /// The session's one fail-stop cause, set at most once.
 pub(crate) struct FailStopCell {
     cause: OnceLock<FailStop>,
     handler: Option<FailStopHandler>,
-    wake_decision: OnceLock<StopTaskWake>,
-    wake: SyncSender<StopTaskWake>,
+    wake_decision: Arc<OnceLock<StopTaskWake>>,
+    wake_notify: Arc<Notify>,
     #[cfg(test)]
     pub(crate) hooks: TestHooks,
 }
@@ -190,8 +228,8 @@ pub(crate) struct FailStopCell {
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct TestHooks {
-    /// Received from by the stop task before it claims the shutdown.
-    pub(crate) claim_gate: std::sync::Mutex<Option<Receiver<()>>>,
+    /// Awaited by the stop task before it claims the shutdown.
+    pub(crate) claim_gate: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     /// Sent to once the stop task has run the stop sequence.
     pub(crate) stopped: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
     /// Sets the cause after a unified send's method returns, as a failure inside it would.
@@ -211,7 +249,7 @@ pub(crate) struct TestHooks {
     pub(crate) hand_offs: std::sync::atomic::AtomicUsize,
     /// Sent to by a healthy node's drop before it stops the node, which then waits to receive.
     pub(crate) before_drop_stop:
-        std::sync::Mutex<Option<(std::sync::mpsc::Sender<()>, Receiver<()>)>>,
+        std::sync::Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
 }
 
 /// A pause: notified on arrival, then waits to be released.
@@ -230,14 +268,19 @@ impl TestHooks {
 }
 
 impl FailStopCell {
-    /// A cell for one session, and the receiver its stop task waits on.
-    pub(crate) fn new(handler: Option<FailStopHandler>) -> (Arc<Self>, Receiver<StopTaskWake>) {
-        let (wake, woken) = std::sync::mpsc::sync_channel(1);
+    /// A cell for one session, and the wake handle its stop task awaits.
+    pub(crate) fn new(handler: Option<FailStopHandler>) -> (Arc<Self>, FailStopWake) {
+        let wake_decision = Arc::new(OnceLock::new());
+        let wake_notify = Arc::new(Notify::new());
+        let woken = FailStopWake {
+            decision: Arc::clone(&wake_decision),
+            notify: Arc::clone(&wake_notify),
+        };
         let cell = Self {
             cause: OnceLock::new(),
             handler,
-            wake_decision: OnceLock::new(),
-            wake,
+            wake_decision,
+            wake_notify,
             #[cfg(test)]
             hooks: TestHooks::default(),
         };
@@ -250,7 +293,7 @@ impl FailStopCell {
         if self.wake_decision.set(StopTaskWake::Retired).is_err() {
             return false;
         }
-        let _ = self.wake.try_send(StopTaskWake::Retired);
+        self.wake_notify.notify_one();
         true
     }
 
@@ -318,9 +361,7 @@ impl FailStopCell {
             let _ = catch_unwind(AssertUnwindSafe(|| (handler.0)(stop)));
         }
         if self.wake_decision.set(StopTaskWake::FailStopped).is_ok() {
-            match self.wake.try_send(StopTaskWake::FailStopped) {
-                Ok(()) | Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {}
-            }
+            self.wake_notify.notify_one();
         }
     }
 }
@@ -405,13 +446,14 @@ mod tests {
         };
         assert_eq!(cell.get(), Some(&expected));
         assert_eq!(*seen.lock().unwrap(), vec![expected.clone()]);
-        assert_eq!(woken.try_recv(), Ok(StopTaskWake::FailStopped));
+        assert_eq!(woken.try_get(), Some(StopTaskWake::FailStopped));
 
         // The first cause wins, and a later failure neither replaces it nor runs the handler.
         drop(cell.arm(FailStopOperation::PaymentFailedWrite, ID));
         assert_eq!(cell.get(), Some(&expected));
         assert_eq!(seen.lock().unwrap().len(), 1);
-        assert!(woken.try_recv().is_err());
+        assert_eq!(woken.try_get(), Some(StopTaskWake::FailStopped));
+        assert!(!cell.retire());
     }
 
     #[test]
@@ -421,7 +463,7 @@ mod tests {
             .observe(Ok(()))
             .unwrap();
         assert!(!cell.is_set());
-        assert!(woken.try_recv().is_err());
+        assert_eq!(woken.try_get(), None);
     }
 
     #[test]
@@ -452,7 +494,7 @@ mod tests {
             Some(&FailStopCause::Cancelled)
         );
         assert_eq!(cell.admit(), Err(Error::FailStopped));
-        assert_eq!(woken.try_recv(), Ok(StopTaskWake::FailStopped));
+        assert_eq!(woken.try_get(), Some(StopTaskWake::FailStopped));
     }
 
     #[test]
@@ -465,7 +507,7 @@ mod tests {
             Some(&FailStopCause::Cancelled)
         );
         assert_eq!(seen.lock().unwrap().len(), 1);
-        assert_eq!(woken.try_recv(), Ok(StopTaskWake::FailStopped));
+        assert_eq!(woken.try_get(), Some(StopTaskWake::FailStopped));
     }
 
     #[test]
@@ -483,7 +525,7 @@ mod tests {
             .observe::<()>(Err(error));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(cell.is_set());
-        assert_eq!(woken.try_recv(), Ok(StopTaskWake::FailStopped));
+        assert_eq!(woken.try_get(), Some(StopTaskWake::FailStopped));
     }
 
     #[test]
@@ -501,16 +543,16 @@ mod tests {
     fn retire_and_set_arbitrate_the_single_wake_slot() {
         let (cell, woken) = FailStopCell::new(None);
         assert!(cell.retire());
-        assert_eq!(woken.try_recv(), Ok(StopTaskWake::Retired));
+        assert_eq!(woken.try_get(), Some(StopTaskWake::Retired));
         assert!(!cell.retire());
         drop(cell.arm(FailStopOperation::PaymentFailedWrite, ID));
-        assert!(woken.try_recv().is_err());
+        assert_eq!(woken.try_get(), Some(StopTaskWake::Retired));
 
         let (cell, woken) = FailStopCell::new(None);
         drop(cell.arm(FailStopOperation::PaymentFailedWrite, ID));
-        assert_eq!(woken.try_recv(), Ok(StopTaskWake::FailStopped));
-        // Even after the receiver drained the one-slot channel, retirement must not claim it.
+        assert_eq!(woken.try_get(), Some(StopTaskWake::FailStopped));
+        // Even after reading the wake decision, retirement must not claim it.
         assert!(!cell.retire());
-        assert!(woken.try_recv().is_err());
+        assert_eq!(woken.try_get(), Some(StopTaskWake::FailStopped));
     }
 }

@@ -2098,24 +2098,24 @@ fn build_with_store_internal(
         });
     }
 
-    let stop_sequence = StopSequence {
+    let lifecycle = Arc::new(tokio::sync::Mutex::new(()));
+    let fail_stop_sequence = Arc::new(Mutex::new(Some(StopSequence {
         runtime: Arc::clone(&runtime),
         stop_sender: stop_sender.clone(),
         background_processor_stop_sender: background_processor_stop_sender.clone(),
+        connection_manager: Arc::clone(&connection_manager),
         peer_manager: Arc::clone(&peer_manager),
         logger: Arc::clone(&logger),
-    };
-    let fail_stop_task = spawn_fail_stop_task(
+    })));
+    let (fail_stop_task, fail_stop_done) = spawn_fail_stop_task(
+        runtime.handle(),
         fail_stop_woken,
         Arc::downgrade(&fail_stop),
+        Arc::clone(&lifecycle),
         Arc::clone(&is_running),
         Arc::clone(&run_state),
-        stop_sequence,
-    )
-    .map_err(|e| {
-        log_error!(logger, "Failed to spawn the fail-stop task: {}", e);
-        BuildError::RuntimeSetupFailed
-    })?;
+        Arc::clone(&fail_stop_sequence),
+    );
 
     Ok(Node {
         runtime,
@@ -2150,8 +2150,11 @@ fn build_with_store_internal(
         reservations,
         inbound_payment_hash_index,
         is_running,
+        lifecycle,
         fail_stop,
+        fail_stop_sequence,
         fail_stop_task: Some(fail_stop_task),
+        fail_stop_done,
         run_state,
         node_metrics,
         pending_funding_fee_rates: Arc::new(Mutex::new(std::collections::HashMap::new())),

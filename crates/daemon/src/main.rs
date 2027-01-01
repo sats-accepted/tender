@@ -596,6 +596,7 @@ mod tests {
                 data_dir: data_dir(),
             }),
             Err(ShutdownError::Stop(StopError::Node {
+                quiescent: false,
                 source: tender_node::NodeError::NotRunning,
                 unhandled: None,
             })),
